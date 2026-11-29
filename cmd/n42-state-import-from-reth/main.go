@@ -38,6 +38,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -131,6 +132,11 @@ func main() {
 	commitEvery := flag.Uint64("commit-every", 1_000_000, "tx commit interval (entries per txn)")
 	flag.Parse()
 
+	if err := refuseProfile1(*n42Dir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	logger := log.New()
 	logger.Info("n42-state-import-from-reth starting",
 		"n42", *n42Dir, "reth", *rethDir, "headBlock", *headBlock,
@@ -199,4 +205,9 @@ func main() {
 
 	logger.Info("all phases complete", "elapsed", time.Since(t0))
 	runtime.GC()
+}
+
+// refuseProfile1 is the AM41 offline-rollback guard; it runs before any write.
+func refuseProfile1(dir string) error {
+	return offlineguard.RefuseOnProfile1(dir, "n42-state-import-from-reth")
 }
