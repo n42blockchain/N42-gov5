@@ -31,6 +31,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/internal/mpttrie"
 	"github.com/n42blockchain/N42/lib/kv"
 	mdbxkv "github.com/n42blockchain/N42/lib/kv/mdbx"
@@ -59,6 +60,9 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "scan + size-check sources, don't write dest")
 	flag.Parse()
 
+	if err := refuseProfile1(*dst); err != nil {
+		fatal("%v", err)
+	}
 	if err := os.MkdirAll(*dst, 0o755); err != nil {
 		fatal("mkdir dst: %v", err)
 	}
@@ -357,4 +361,9 @@ func migrateTable(logger log.Logger, srcMapGB int, dstDB kv.RwDB, m migration, d
 func fatal(format string, a ...interface{}) {
 	fmt.Fprintf(os.Stderr, "FATAL: "+format+"\n", a...)
 	os.Exit(1)
+}
+
+// refuseProfile1 is the AM41 offline-rollback guard; it runs before any write.
+func refuseProfile1(dir string) error {
+	return offlineguard.RefuseOnProfile1(dir, "n42-mpt-migrate")
 }

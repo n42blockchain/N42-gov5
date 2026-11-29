@@ -16,6 +16,7 @@ import (
 	"os"
 
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/log/v3"
@@ -56,6 +57,16 @@ func writeExclusiveBackup(path string, data []byte) (retErr error) {
 	return nil
 }
 
+// guardApply is the AM41 check: deleting the journal of a Profile-1 validator
+// (AM35 vote/lock journal, AM38-9 restart state, E7a timed-out view) risks a
+// double vote, so -apply is refused there. The read-only dry run stays allowed.
+func guardApply(datadir string, apply bool) error {
+	if !apply {
+		return nil
+	}
+	return offlineguard.RefuseOnProfile1Validator(datadir, "hotstuff-reset")
+}
+
 func main() {
 	dataDir := flag.String("datadir", "", "node data dir (the one holding chaindata)")
 	apply := flag.Bool("apply", false, "delete the journal after all safety checks")
@@ -69,6 +80,11 @@ func main() {
 	if err := validateApplyFlags(*apply, *force, *backup); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+
+	if err := guardApply(*dataDir, *apply); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	ctx := context.Background()
