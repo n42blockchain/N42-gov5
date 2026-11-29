@@ -232,6 +232,12 @@ type BlockChain struct {
 	qmdbHistoryReseed    bool
 	qmdbHistoryActive    atomic.Bool
 
+	// Range catch-up pipelining (catchup_pipeline.go): the switch
+	// (--sync.catchup-pipeline, default off), and the barrier a failed tree
+	// reload after a failed pipelined write leaves until a reload succeeds.
+	catchUpPipe          atomic.Bool
+	catchUpPipeReloadBad atomic.Bool
+
 	// S11 diagnostics (N42_BUILD_STALL_DIAG=1 only; see docs/QS_BLOCK_TIME_BUDGET.md
 	// 6by). buildStallLockWaitNs accumulates the time AlignAppliedBranch and
 	// InsertChainAuthorized spend blocked on bc.lock -- the mutex both the
