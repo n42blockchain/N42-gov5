@@ -986,6 +986,15 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}
 
 	sealed := b.WithSeal(sealedHeader)
+	// AM38 item 6: record the header view of this node's own sealed block,
+	// so onBlockReady can refuse to propose it once the lock reaches it.
+	if h.chainConfig.IsProfile1() {
+		if ce := h.Engine(); ce != nil {
+			if view, _, _, derr := decodeProfile1Extra(sealedHeader.Extra); derr == nil {
+				ce.noteProfile1HeaderView(sealedHeader.Hash(), view)
+			}
+		}
+	}
 
 	// Deliver the sealed block to the miner's resultLoop. The Proposal is NOT
 	// started here — it is started from resultLoop via NotifyBlockSealed, AFTER

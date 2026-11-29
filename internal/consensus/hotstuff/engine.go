@@ -104,6 +104,11 @@ const (
 	// wrong never affects safety (the parked block is proposed only if the
 	// real trigger confirms the same parent).
 	OutputSpeculativeBuild EngineOutputType = 10
+	// OutputRebuild asks the block producer for a freshly sealed block for
+	// view View, extending the lock's block Hash: onBlockReady dropped this
+	// leader's re-proposal because its header view fell outside (justify
+	// view, proposal view] (AM38 item 6). Emitted at most once per view.
+	OutputRebuild EngineOutputType = 11
 )
 
 // ConsensusEngine is the HotStuff-2 consensus state machine.
@@ -229,6 +234,10 @@ type ConsensusEngine struct {
 	// p1HeaderViewRefused is the last view whose proposal was refused for a
 	// header-view mismatch, so the refusal is logged and counted once.
 	p1HeaderViewRefused ViewNumber
+	// p1RebuildView is the last view for which onBlockReady asked the
+	// producer for a fresh block (OutputRebuild), so it asks at most once
+	// per view. Guarded by e.mu.
+	p1RebuildView ViewNumber
 	// viewHint mirrors roundState's current view for readers that do not
 	// hold e.mu (the gossip topic validator). It only ever lags the real
 	// view, never leads it, so a message it calls stale is stale. Zero means
