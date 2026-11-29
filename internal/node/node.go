@@ -220,6 +220,7 @@ type Node struct {
 	coprocessorService *dcoprocessor.Service       // ZK coprocessor (nil if disabled)
 	messagingService   *dmessaging.Service         // Decentralized messaging (nil if disabled)
 	txIndexer          *txindexer.Indexer          // Live tx-hash lookup tiers (nil when the MDBX table owns them)
+	txLookupRepair     <-chan struct{}             // Closed when the startup TxLookup repair ends
 	eraStore           *ancientera.Store           // Read-only sealed history (nil when no era dir present)
 	storageBridge      *dstorage.Bridge            // IPFS/Filecoin storage bridge (nil if disabled)
 	storageResolver    *dstorage.UniversalResolver // Multi-protocol content resolver (nil if disabled)
@@ -569,6 +570,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	var chainKv kv.RwDB
 	// Attached to the Node once it exists, so shutdown can stop its sealer.
 	var nodeTxIndexer *txindexer.Indexer
+	// Closed when the startup TxLookup repair ends; shutdown waits on it.
+	var nodeTxLookupRepairDone <-chan struct{}
 	// Read-only sealed-history store, attached for shutdown cleanup.
 	var nodeEraStore *ancientera.Store
 	var dirLockNode Node // tracks dirLock for cleanup
@@ -901,6 +904,10 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if ix.Start() {
 			realBC.SetTxIndexer(ix)
 			nodeTxIndexer = ix
+		}
+		// After the tail tier is up: blocks it answers for are left alone.
+		if cur := realBC.CurrentBlock(); cur != nil {
+			nodeTxLookupRepairDone = startTxLookupRepair(ctx, chainKv, cur.Number64().Uint64())
 		}
 		// Era store (sealed ancient history, read-only). Auto-detected at
 		// <datadir>/ancient-era; produced offline by the seal pipeline —
@@ -1442,6 +1449,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		genesisBlock:    genesisBlock,
 		blockChain:      bc,
 		txIndexer:       nodeTxIndexer,
+		txLookupRepair:  nodeTxLookupRepairDone,
 		eraStore:        nodeEraStore,
 		db:              chainKv,
 		shutDown:        make(chan struct{}),
@@ -3426,6 +3434,11 @@ func (n *Node) stopServices() []error {
 			}
 			if n.ddnSigner != nil {
 				n.ddnSigner.Close()
+			}
+			// The repair reads through the tail tier's resolver and writes
+			// the table: let it stop (the context is cancelled) first.
+			if n.txLookupRepair != nil {
+				<-n.txLookupRepair
 			}
 			// Before the database closes: the sealer may be mid-write.
 			if n.txIndexer != nil {
