@@ -118,6 +118,18 @@ type NodeConfig struct {
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
 
+	// SyncDeferHistory (--sync.defer-history): during an anchor-enforced range
+	// catch-up, stage each block's changesets in one row and skip the history
+	// index, then backfill both in the background once the node follows the
+	// head. Node-local (no consensus effect); historical state and snapshot
+	// serving are refused until the backfill completes. Default off.
+	SyncDeferHistory bool `json:"sync_defer_history,omitempty" yaml:"sync_defer_history,omitempty"`
+	// SyncHistoryBackfillRate (--sync.history-backfill-rate) caps the
+	// deferred-history backfill at this many blocks per second in each of its
+	// two phases (restore staged changesets, then index them), bounding the
+	// IO it adds to a production node. 0 = unthrottled (default).
+	SyncHistoryBackfillRate uint64 `json:"sync_history_backfill_rate,omitempty" yaml:"sync_history_backfill_rate,omitempty"`
+
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`
 

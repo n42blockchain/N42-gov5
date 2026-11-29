@@ -319,6 +319,15 @@ const (
 	// value: qmdb.BlockUndo (compact binary, typically a few hundred bytes)
 	QMDBUndoWindow = "QMDBUndoWindow"
 
+	// ChangeSetStaged holds the changesets of blocks imported during a range
+	// catch-up with history deferred: one row per block instead of thousands
+	// of DupSort rows. The background history backfill moves each row into
+	// AccountChangeSet/StorageChangeSet and deletes it. While any row exists
+	// the node's history is incomplete and historical queries are refused.
+	// key: block number (8 bytes, big-endian)
+	// value: changeset.EncodeStagedBlock blob
+	ChangeSetStaged = "ChangeSetStaged"
+
 	// ContentStore stores content-addressed blobs for the CAS precompile.
 	// key: keccak256(data) (32 bytes)
 	// value: raw data (up to 24KB)
@@ -423,6 +432,7 @@ var n42Tables = []string{
 	ConsensusEvidence,
 	CommitteeRegistration,
 	QMDBUndoWindow,
+	ChangeSetStaged,
 	HashedAccounts,
 	HashedStorage,
 	TrieOfAccounts,

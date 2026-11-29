@@ -69,6 +69,7 @@ import (
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 	event "github.com/n42blockchain/N42/modules/event/v2"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
 	"github.com/n42blockchain/N42/modules/state"
@@ -3405,6 +3406,13 @@ func highestChangesetBlock(tx kv.Tx) (uint64, error) {
 				last = n
 			}
 		}
+	}
+	// Blocks imported with deferred catch-up history hold their changesets
+	// in ChangeSetStaged until the backfill restores them.
+	if _, to, ok, err := changeset.StagedRange(tx); err != nil {
+		return 0, err
+	} else if ok && to > last {
+		last = to
 	}
 	return last, nil
 }

@@ -265,6 +265,25 @@ func (w *ChangeSetWriter) WriteChangeSets() error {
 	})
 }
 
+// WriteStagedChangeSets stores this block's changesets as one staged row
+// (changeset.WriteStaged) instead of the canonical DupSort rows: the deferred
+// catch-up history path. The background backfill restores them later.
+func (w *ChangeSetWriter) WriteStagedChangeSets() error {
+	rwTx, ok := w.db.(kv.RwTx)
+	if !ok {
+		return fmt.Errorf("WriteStagedChangeSets requires a kv.RwTx; got %T", w.db)
+	}
+	accountChanges, err := w.GetAccountChanges()
+	if err != nil {
+		return err
+	}
+	storageChanges, err := w.GetStorageChanges()
+	if err != nil {
+		return err
+	}
+	return changeset.WriteStaged(rwTx, w.blockNumber, accountChanges, storageChanges)
+}
+
 // SetHistoryAggregator routes WriteHistory into a batch-level aggregator
 // instead of the per-block read-modify-write (see HistoryAggregator).
 func (w *ChangeSetWriter) SetHistoryAggregator(agg *HistoryAggregator) { w.historyAgg = agg }

@@ -203,8 +203,12 @@ type Node struct {
 	rateLimiter       *jsonrpc.RateLimiter
 	pruner            *Pruner
 	historyBackfiller *internal.HistoryBackfiller
-	historyExpirer    *HistoryExpirer
-	snapshotMgr       *snapshot.Manager
+	// historyGapBackfiller restores deferred catch-up history
+	// (--sync.defer-history). Always started: a gap left by an earlier run
+	// must complete even when the flag is now off.
+	historyGapBackfiller *internal.HistoryGapBackfiller
+	historyExpirer       *HistoryExpirer
+	snapshotMgr          *snapshot.Manager
 
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
@@ -820,6 +824,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	// Enable parallel EVM execution, state prefetching, and ancient DB if configured.
 	if realBC, ok := bc.(*internal.BlockChain); ok {
+		if cfg.NodeCfg.SyncDeferHistory {
+			realBC.SetCatchUpDeferHistory(true)
+			log.Info("deferred catch-up history enabled (--sync.defer-history): anchor-enforced range catch-up " +
+				"stages changesets and backfills history after the head; historical state is refused until then")
+		}
 		if cfg.NodeCfg.ParallelEVM {
 			// EXPERIMENTAL. Off by default; only reachable via the config key,
 			// cmd/n42 exposes no CLI flag for it.
@@ -2254,6 +2263,12 @@ func (n *Node) Start() error {
 	// pages its scattered rows dirty. Whether moving it off the block's
 	// critical section keeps that saving -- or the backfiller gives it back
 	// competing for the same MDBX write lock -- is what this mode measures.
+	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
+		n.historyGapBackfiller = internal.NewHistoryGapBackfiller(n.db, realBC.CatchUpHistoryDeferralActive)
+		n.historyGapBackfiller.SetRate(float64(n.config.NodeCfg.SyncHistoryBackfillRate))
+		n.historyGapBackfiller.Start()
+	}
+
 	if state.HistoryIndexDeferred() {
 		log.Warn("history index DEFERRED — rebuilt off the commit path from changesets; " +
 			"historical queries are refused until the backfill marker reaches the snapshot head")
@@ -3487,6 +3502,9 @@ func (n *Node) stopServices() []error {
 		{"History backfiller", func() error {
 			if n.historyBackfiller != nil {
 				n.historyBackfiller.Stop()
+			}
+			if n.historyGapBackfiller != nil {
+				n.historyGapBackfiller.Stop()
 			}
 			return nil
 		}},
