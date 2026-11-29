@@ -1,0 +1,712 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package internal
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/blspool"
+	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
+	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/modules/state/commitment"
+	"github.com/n42blockchain/N42/params"
+
+	"github.com/holiman/uint256"
+)
+
+// cupChain is a profile-1 (QMDB, deferred execution at depth 1) chain built
+// and executed by a source node through the serial InsertChain: blocks[i] is
+// block i+1, results[i] its executed result, and block i+1 carries the
+// commit QC of block i.
+type cupChain struct {
+	cfg     *params.ChainConfig
+	genesis *block.Block
+	hs      *hotstuff.HotStuff
+	blocks  []*block.Block
+	results []rawdb.ExecutedResult
+}
+
+func cupGenesis(t *testing.T) *conf.Genesis {
+	t.Helper()
+	g := new(conf.Genesis)
+	if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {
+		t.Fatal(err)
+	}
+	_, sender := v3Key(t)
+	g.Alloc[sender] = conf.GenesisAccount{Balance: v3SenderBalanceWei}
+	return g
+}
+
+// cupOpen opens dir as a profile-1 node: the genesis is written on first use.
+func cupOpen(t *testing.T, dir string, c *cupChain) *p1Node {
+	t.Helper()
+	db := openP1DB(t, dir)
+	var stored types.Hash
+	_ = db.View(context.Background(), func(tx kv.Tx) error {
+		stored, _ = rawdb.ReadCanonicalHash(tx, 0)
+		return nil
+	})
+	if stored == (types.Hash{}) {
+		g := cupGenesis(t)
+		if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+			gb, _, err := (&GenesisBlock{GenesisConfig: g}).Write(tx)
+			if err != nil {
+				return err
+			}
+			if c != nil && gb.Hash() != c.genesis.Hash() {
+				return fmt.Errorf("genesis %x differs from the chain's %x", gb.Hash(), c.genesis.Hash())
+			}
+			return rawdb.WriteChainConfig(tx, gb.Hash(), g.Config)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return startP1Node(t, db, c.genesis, c.cfg, c.hs)
+}
+
+// buildCupChain builds n blocks: contract storage written, overwritten and
+// cleared (a block reading the slot its parent wrote), new accounts, a
+// contract that self-destructs in its creation, empty blocks, and the
+// profile-1 system calls every block makes on empty system accounts.
+func buildCupChain(t *testing.T, n int) *cupChain {
+	t.Helper()
+	saved := block.UseEthereumTxRoot
+	t.Cleanup(func() { block.UseEthereumTxRoot = saved })
+	modules.N42Init()
+	prevCfg := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prevCfg })
+
+	g := cupGenesis(t)
+	cfg := g.Config
+	var genesis *block.Block
+	srcDB := openP1DB(t, filepath.Join(t.TempDir(), "src"))
+	if err := srcDB.Update(context.Background(), func(tx kv.RwTx) error {
+		var err error
+		if genesis, _, err = (&GenesisBlock{GenesisConfig: g}).Write(tx); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, genesis.Hash(), cfg)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hs := hotstuff.New(cfg.HotStuff, cfg)
+	cp := cfg.HotStuff.CommitteePool
+	seed, err := hexutil.Decode(cp.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := blspool.NewSimulatedPool(blspool.PoolConfig{Seed: [32]byte(seed), PoolSize: cp.PoolSize, CommitteeSize: cp.CommitteeSize, RampBlocks: cp.RampBlocks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.SetCommitteeEvidence(pool, nil)
+	hs.SetRewardFunc(func(*params.ChainConfig, *state.IntraBlockState, *block.Header, consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
+		return nil, nil, nil
+	})
+	key, sender := v3Key(t)
+	b := &p1Builder{t: t, cfg: cfg, hs: hs, pool: pool, sks: v1SecretKeys(t),
+		identity: hotstuff.H2V4ChainIdentity{ChainID: cfg.ChainID.Uint64(), GenesisHash: genesis.Hash()},
+		key:      key, signer: transaction.LatestSignerForChainID(cfg.ChainID)}
+	c := &cupChain{cfg: cfg, genesis: genesis, hs: hs}
+	src := startP1Node(t, srcDB, genesis, cfg, hs)
+
+	contract := crypto.CreateAddress(sender, 0)
+	fresh := func(i int) *types.Address { a := types.Address{0xcc, byte(i), byte(i >> 8)}; return &a }
+	parent := genesis.Header().(*block.Header)
+	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
+	for i := 0; i < n; i++ {
+		var txs []*transaction.Transaction
+		slot := uint64(i % 7)
+		switch {
+		case i == 0:
+			txs = append(txs, b.sign(nil, 0, v3StoreInitcode))
+		case i%5 == 1:
+			txs = append(txs, b.sign(&contract, 0, storeCall(slot, uint64(i))), b.sign(fresh(i), 7, nil))
+		case i%5 == 2:
+			// Overwrites the slot the parent wrote, then clears another.
+			txs = append(txs, b.sign(&contract, 0, storeCall(uint64((i-1)%7), uint64(i)*3)), b.sign(&contract, 0, storeCall(slot, 0)))
+		case i%5 == 3:
+			// CALLER SELFDESTRUCT in the initcode: created and destroyed
+			// in one transaction.
+			txs = append(txs, b.sign(nil, 1, []byte{0x33, 0xff}), b.sign(fresh(i-2), 1, nil))
+		case i%5 == 4:
+			// empty block
+		default:
+			txs = append(txs, b.sign(fresh(i), 2, nil), b.sign(&contract, 0, storeCall(slot, 9)))
+		}
+		blk := b.child(parent, carried, txs)
+		c.blocks = append(c.blocks, blk)
+		parent = blk.Header().(*block.Header)
+		carried = src.insert(t, blk)
+		c.results = append(c.results, carried)
+		if i > 0 {
+			if err := src.bc.CommitToCanonical(c.blocks[i-1].Hash()); err != nil {
+				t.Fatalf("source commit %d: %v", i, err)
+			}
+		}
+	}
+	return c
+}
+
+// cupSerial imports blocks[from:] one at a time through InsertChain and runs
+// the header-QC commit after each, as the serial catch-up loop and
+// NotifyBlockImported do.
+func cupSerial(t *testing.T, n *p1Node, c *cupChain, from int) {
+	t.Helper()
+	for i := from; i < len(c.blocks); i++ {
+		if _, err := n.bc.InsertChain([]block.IBlock{c.blocks[i]}); err != nil {
+			t.Fatalf("serial insert %d: %v", i+1, err)
+		}
+		if i > 0 {
+			if err := n.bc.CommitToCanonical(c.blocks[i-1].Hash()); err != nil {
+				t.Fatalf("serial commit %d: %v", i, err)
+			}
+		}
+	}
+}
+
+// cupNotice is one onDurable call as the test's notifier saw it.
+type cupNotice struct {
+	index   int    // in c.blocks
+	applied uint64 // the store's applied marker when the notice was queued
+}
+
+// cupPipe imports blocks[from:to] through InsertChainCatchUpPipelined in
+// calls of at most chunk blocks, delivering each durable notice on its own
+// goroutine (the header-QC commit of the parent), as the sync layer does,
+// and draining the notices before the next call.
+func cupPipe(t *testing.T, n *p1Node, c *cupChain, from, to, chunk int, notices *[]cupNotice) (int, error) {
+	t.Helper()
+	done := from
+	for start := from; start < to; {
+		end := start + chunk
+		if end > to {
+			end = to
+		}
+		seg := make([]block.IBlock, 0, end-start)
+		for _, b := range c.blocks[start:end] {
+			seg = append(seg, b)
+		}
+		ch := make(chan int, len(seg))
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for g := range ch {
+				if g > 0 {
+					if err := n.bc.CommitToCanonical(c.blocks[g-1].Hash()); err != nil {
+						t.Errorf("pipelined commit %d: %v", g, err)
+					}
+				}
+			}
+		}()
+		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
+			g := start + i
+			var applied uint64
+			_ = n.db.View(context.Background(), func(tx kv.Tx) error {
+				applied, _, _, _ = rawdb.ReadQMDBApplied(tx)
+				return nil
+			})
+			if notices != nil {
+				*notices = append(*notices, cupNotice{index: g, applied: applied})
+			}
+			ch <- g
+		})
+		close(ch)
+		wg.Wait()
+		done = start + k
+		if err != nil {
+			return done, err
+		}
+		start = end
+	}
+	return done, nil
+}
+
+// cupDump returns every row of every chaindata table.
+func cupDump(t *testing.T, db kv.RwDB) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		for table := range kv.ChaindataTablesCfg {
+			var rows []string
+			if err := tx.ForEach(table, nil, func(k, v []byte) error {
+				rows = append(rows, fmt.Sprintf("%x=%x", k, v))
+				return nil
+			}); err != nil {
+				continue // table not created in this database
+			}
+			if len(rows) > 0 {
+				out[table] = rows
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func cupRequireSameTables(t *testing.T, want, got map[string][]string) {
+	t.Helper()
+	tables := make([]string, 0, len(want))
+	for table := range want {
+		tables = append(tables, table)
+	}
+	for table := range got {
+		if _, ok := want[table]; !ok {
+			tables = append(tables, table)
+		}
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		w, g := want[table], got[table]
+		if len(w) != len(g) {
+			t.Fatalf("table %s: %d rows serial, %d pipelined", table, len(w), len(g))
+		}
+		for i := range w {
+			if w[i] != g[i] {
+				t.Fatalf("table %s row %d differs:\n serial    %s\n pipelined %s", table, i, w[i], g[i])
+			}
+		}
+	}
+	for _, table := range []string{kv.HeaderCanonical, kv.TxLookup, modules.Storage, modules.Account} {
+		if len(got[table]) == 0 {
+			t.Fatalf("table %s not dumped", table)
+		}
+	}
+}
+
+func cupApplied(t *testing.T, n *p1Node) (uint64, types.Hash) {
+	t.Helper()
+	var num uint64
+	var h types.Hash
+	_ = n.db.View(context.Background(), func(tx kv.Tx) error {
+		an, ah, _, _ := rawdb.ReadQMDBApplied(tx)
+		num, h = an, types.Hash(ah)
+		return nil
+	})
+	return num, h
+}
+
+const cupBlocks = 24
+
+// TestCatchUpPipelineMatchesSerial range-imports one profile-1 chain
+// serially and pipelined (in calls of several sizes) and requires every
+// chaindata table -- QMDB entries, twigs, leaves, undo and applied marker,
+// executed results, changesets, history, lookups -- byte-identical. It also
+// checks the AM35 order: each notice after its block's commit, in block
+// order, and no early executed hook.
+func TestCatchUpPipelineMatchesSerial(t *testing.T) {
+	c := buildCupChain(t, cupBlocks)
+
+	serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
+	cupSerial(t, serial, c, 0)
+	want := cupDump(t, serial.db)
+
+	for _, chunk := range []int{cupBlocks, 7, 1} {
+		t.Run(fmt.Sprintf("chunk%d", chunk), func(t *testing.T) {
+			n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
+			n.bc.SetCatchUpPipeline(true)
+			var early atomic.Int32
+			n.bc.SetExecutedHook(func(_, _, _ types.Hash, _ uint64, _ []byte) { early.Add(1) })
+			layered0 := catchUpPipeLayered.Load()
+			var notices []cupNotice
+			done, err := cupPipe(t, n, c, 0, len(c.blocks), chunk, &notices)
+			if err != nil || done != len(c.blocks) {
+				t.Fatalf("pipelined import: %d of %d, %v", done, len(c.blocks), err)
+			}
+			if early.Load() != 0 {
+				t.Fatalf("the early executed hook fired %d times on the pipelined path", early.Load())
+			}
+			if len(notices) != len(c.blocks) {
+				t.Fatalf("%d notices for %d blocks", len(notices), len(c.blocks))
+			}
+			for k, nt := range notices {
+				if nt.index != k {
+					t.Fatalf("notice %d is for block index %d: out of order", k, nt.index)
+				}
+				if nt.applied < c.blocks[k].Number64().Uint64() {
+					t.Fatalf("notice for block %d before its write committed (applied %d)", k+1, nt.applied)
+				}
+			}
+			if chunk > 1 && catchUpPipeLayered.Load() == layered0 {
+				t.Fatal("no block executed on a layered post-state: nothing overlapped")
+			}
+			cupRequireSameTables(t, want, cupDump(t, n.db))
+			if got, want := n.bc.qmdbRootComputer.Root(), c.results[len(c.results)-1].Root; got != want {
+				t.Fatalf("live tree root %x, want %x", got, want)
+			}
+		})
+	}
+}
+
+// TestCatchUpPipelineOffByDefault: without the switch the chain refuses the
+// pipelined call (the sync layer then imports serially).
+func TestCatchUpPipelineOffByDefault(t *testing.T) {
+	c := buildCupChain(t, 3)
+	n := cupOpen(t, filepath.Join(t.TempDir(), "n"), c)
+	if n.bc.CatchUpPipelineEnabled() {
+		t.Fatal("catch-up pipelining is on by default")
+	}
+}
+
+var errCupInjected = errors.New("injected write failure")
+
+// TestCatchUpPipelineWriteFailure fails block K's write while K+1 executes:
+// K+1 is discarded, the tree is reloaded, the store stays at K-1, nothing
+// from K on is reported, and a retry imports to the end with tables
+// identical to the serial import's.
+func TestCatchUpPipelineWriteFailure(t *testing.T) {
+	c := buildCupChain(t, 14)
+	serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
+	cupSerial(t, serial, c, 0)
+	want := cupDump(t, serial.db)
+
+	const failIdx = 8 // block 9
+	n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
+	n.bc.SetCatchUpPipeline(true)
+	failNum := c.blocks[failIdx].Number64().Uint64()
+	catchUpPipeBeforeCommitForTest = func(num uint64) error {
+		if num == failNum {
+			return errCupInjected
+		}
+		return nil
+	}
+	defer func() { catchUpPipeBeforeCommitForTest = nil }()
+	var notices []cupNotice
+	done, err := cupPipe(t, n, c, 0, len(c.blocks), len(c.blocks), &notices)
+	if !errors.Is(err, errCupInjected) || done != failIdx {
+		t.Fatalf("pipelined import returned %d, %v; want %d, the injected failure", done, err, failIdx)
+	}
+	if len(notices) != failIdx || notices[len(notices)-1].index != failIdx-1 {
+		t.Fatalf("notices %+v: want blocks 1..%d only", notices, failIdx)
+	}
+	if an, ah := cupApplied(t, n); an != failNum-1 || ah != c.blocks[failIdx-1].Hash() {
+		t.Fatalf("store applied at %d %x, want block %d", an, ah, failNum-1)
+	}
+	if got, want := n.bc.qmdbRootComputer.Root(), c.results[failIdx-1].Root; got != want {
+		t.Fatalf("tree after the reload at %x, want block %d's root %x", got, failNum-1, want)
+	}
+	if n.bc.qmdbRootComputer.LastUndo() != nil {
+		t.Fatal("an undo record survived the reload")
+	}
+	catchUpPipeBeforeCommitForTest = nil
+	if done, err = cupPipe(t, n, c, failIdx, len(c.blocks), len(c.blocks), nil); err != nil || done != len(c.blocks) {
+		t.Fatalf("retry: %d, %v", done, err)
+	}
+	cupRequireSameTables(t, want, cupDump(t, n.db))
+}
+
+// TestCatchUpPipelineExecFailure: block K+1 fails execution (its header
+// carries a wrong deferred result) while K's write is in flight. K is made
+// durable and reported, K+1 goes to the serial path, which rejects it as
+// invalid, and the tree stays at K.
+func TestCatchUpPipelineExecFailure(t *testing.T) {
+	c := buildCupChain(t, 10)
+	const goodIdx = 6
+	// A sealed sibling of block goodIdx+2 that carries a wrong result of its
+	// parent: it verifies as a header and fails the deferred check.
+	bad := cupBadChild(t, c, goodIdx)
+
+	n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
+	n.bc.SetCatchUpPipeline(true)
+	var early atomic.Int32
+	n.bc.SetExecutedHook(func(_, _, _ types.Hash, _ uint64, _ []byte) { early.Add(1) })
+	chain := make([]block.IBlock, 0, goodIdx+2)
+	for _, b := range c.blocks[:goodIdx+1] {
+		chain = append(chain, b)
+	}
+	chain = append(chain, bad)
+	var notified []int
+	done, err := n.bc.InsertChainCatchUpPipelined(chain, false, func(i int) { notified = append(notified, i) })
+	if !errors.Is(err, ErrCatchUpPipeFallback) || done != goodIdx+1 {
+		t.Fatalf("pipelined call returned %d, %v; want %d and a hand-over to the serial path", done, err, goodIdx+1)
+	}
+	if len(notified) != goodIdx+1 || notified[goodIdx] != goodIdx {
+		t.Fatalf("notices %v: want 0..%d", notified, goodIdx)
+	}
+	if early.Load() != 0 {
+		t.Fatal("early executed hook fired on the pipelined path")
+	}
+	if an, ah := cupApplied(t, n); an != c.blocks[goodIdx].Number64().Uint64() || ah != c.blocks[goodIdx].Hash() {
+		t.Fatalf("applied %d %x, want block %d", an, ah, goodIdx+1)
+	}
+	if got, want := n.bc.qmdbRootComputer.Root(), c.results[goodIdx].Root; got != want {
+		t.Fatalf("tree at %x, want the last durable block's root %x", got, want)
+	}
+	// The serial path's verdict on the bad block.
+	if _, err := n.bc.InsertChain([]block.IBlock{bad}); !errors.Is(err, consensus.ErrExecutionInvalid) {
+		t.Fatalf("serial import of the bad block: %v, want ErrExecutionInvalid", err)
+	}
+	if got, want := n.bc.qmdbRootComputer.Root(), c.results[goodIdx].Root; got != want {
+		t.Fatalf("tree at %x after the bad block, want %x", got, want)
+	}
+	// And the good chain continues pipelined.
+	if done, err := cupPipe(t, n, c, goodIdx+1, len(c.blocks), len(c.blocks), nil); err != nil || done != len(c.blocks) {
+		t.Fatalf("continue: %d, %v", done, err)
+	}
+}
+
+// cupBadChild seals a child of blocks[idx] whose header carries a deferred
+// result that is not the parent's (gas used off by one).
+func cupBadChild(t *testing.T, c *cupChain, idx int) *block.Block {
+	t.Helper()
+	g := cupGenesis(t)
+	cp := g.Config.HotStuff.CommitteePool
+	seed, err := hexutil.Decode(cp.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := blspool.NewSimulatedPool(blspool.PoolConfig{Seed: [32]byte(seed), PoolSize: cp.PoolSize, CommitteeSize: cp.CommitteeSize, RampBlocks: cp.RampBlocks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := v3Key(t)
+	b := &p1Builder{t: t, cfg: c.cfg, hs: c.hs, pool: pool, sks: v1SecretKeys(t),
+		identity: hotstuff.H2V4ChainIdentity{ChainID: c.cfg.ChainID.Uint64(), GenesisHash: c.genesis.Hash()},
+		key:      key, signer: transaction.LatestSignerForChainID(c.cfg.ChainID)}
+	wrong := c.results[idx]
+	wrong.GasUsed++
+	return b.child(c.blocks[idx].Header().(*block.Header), wrong, nil)
+}
+
+const (
+	cupCrashDirEnv = "N42_CUP_CRASH_DIR"
+	cupCrashBlocks = 40
+)
+
+// TestCatchUpPipelineCrashChild is the child process of
+// TestCatchUpPipelineCrash: it imports pipelined into a durable MDBX
+// directory, resuming at the applied marker, printing each durable block,
+// until it is killed. Writes are held open a little so kills land inside
+// them.
+func TestCatchUpPipelineCrashChild(t *testing.T) {
+	dir := os.Getenv(cupCrashDirEnv)
+	if dir == "" {
+		t.Skip("child process of TestCatchUpPipelineCrash")
+	}
+	c := buildCupChain(t, cupCrashBlocks)
+	fmt.Printf("tip %x\n", c.blocks[len(c.blocks)-1].Hash())
+	n := cupOpen(t, dir, c)
+	n.bc.SetCatchUpPipeline(true)
+	an, _ := cupApplied(t, n)
+	fmt.Printf("resume %d\n", an)
+	catchUpPipeBeforeCommitForTest = func(uint64) error {
+		time.Sleep(3 * time.Millisecond)
+		return nil
+	}
+	start := int(an)
+	for start < len(c.blocks) {
+		end := start + 5
+		if end > len(c.blocks) {
+			end = len(c.blocks)
+		}
+		seg := make([]block.IBlock, 0, end-start)
+		for _, b := range c.blocks[start:end] {
+			seg = append(seg, b)
+		}
+		s0 := start
+		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
+			g := s0 + i
+			if g > 0 {
+				_ = n.bc.CommitToCanonical(c.blocks[g-1].Hash())
+			}
+			fmt.Printf("durable %d\n", g+1)
+		})
+		if err != nil {
+			fmt.Printf("error %v\n", err)
+			t.Fatal(err)
+		}
+		start += k
+	}
+	fmt.Println("done")
+	time.Sleep(time.Hour)
+}
+
+// cupCrashCheck reopens dir and checks it is consistent: the applied
+// marker names a stored block whose executed result is the reloaded tree's
+// root; the canonical head is committed, linked and indexed below it.
+func cupCrashCheck(t *testing.T, dir string, c *cupChain) uint64 {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return modules.N42TableCfg }).Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	bcI, err := NewBlockChain(context.Background(), c.genesis, c.hs, db, nil, c.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc := bcI.(*BlockChain)
+	defer bc.Close()
+	rc := commitment.NewQMDBRootComputer()
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
+		return rc.LoadFrom(tx)
+	}); err != nil {
+		t.Fatalf("reload QMDB forest: %v", err)
+	}
+	rc.EnableUndoRecording()
+	bc.SetQMDBRootComputer(rc)
+	n := &p1Node{db: db, bc: bc}
+	an, ah := cupApplied(t, n)
+	if an > 0 {
+		if ah != c.blocks[an-1].Hash() {
+			t.Fatalf("applied marker %d %x is not the chain's block", an, ah)
+		}
+		if got, want := n.bc.qmdbRootComputer.Root(), c.results[an-1].Root; got != want {
+			t.Fatalf("reloaded tree root %x, want block %d's executed root %x", got, an, want)
+		}
+	}
+	if err := n.db.View(context.Background(), func(tx kv.Tx) error {
+		if an > 0 {
+			r, ok, err := rawdb.ReadExecutedResult(tx, ah)
+			if err != nil || !ok || r != c.results[an-1] {
+				t.Fatalf("executed result of block %d: %+v %v %v", an, r, ok, err)
+			}
+		}
+		head := rawdb.ReadHeadBlockHash(tx)
+		hn := rawdb.ReadHeaderNumber(tx, head)
+		if hn == nil {
+			t.Fatal("head header missing")
+		}
+		if *hn > an {
+			t.Fatalf("canonical head %d above the applied block %d", *hn, an)
+		}
+		var prev types.Hash
+		for i := uint64(0); i <= *hn; i++ {
+			h, err := rawdb.ReadCanonicalHash(tx, i)
+			if err != nil {
+				return err
+			}
+			b := rawdb.ReadBlock(tx, h, i)
+			if b == nil {
+				t.Fatalf("canonical block %d not stored", i)
+			}
+			if i > 0 {
+				if b.ParentHash() != prev {
+					t.Fatalf("canonical %d not linked", i)
+				}
+				for _, txn := range b.Transactions() {
+					num, lerr := rawdb.ReadTxLookupEntry(tx, txn.Hash())
+					if lerr != nil || num == nil || *num != i {
+						t.Fatalf("lookup for block %d: %v %v", i, num, lerr)
+					}
+				}
+			}
+			prev = h
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return an
+}
+
+// TestCatchUpPipelineCrash SIGKILLs a pipelined range import several times,
+// between and inside block writes, reopens the database after each kill and
+// checks it, resumes to the end, and requires the final tables to equal a
+// serial import's.
+func TestCatchUpPipelineCrash(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns child processes")
+	}
+	c := buildCupChain(t, cupCrashBlocks)
+	tip := fmt.Sprintf("%x", c.blocks[len(c.blocks)-1].Hash())
+	dir := filepath.Join(t.TempDir(), "crash")
+	run := func(killAfter int, delay time.Duration) (finished bool) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCatchUpPipelineCrashChild$", "-test.v")
+		cmd.Env = append(os.Environ(), cupCrashDirEnv+"="+dir)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = cmd.Process.Signal(syscall.SIGKILL)
+			_ = cmd.Wait()
+		}()
+		sc := bufio.NewScanner(out)
+		seen := 0
+		for sc.Scan() {
+			line := sc.Text()
+			switch {
+			case strings.HasPrefix(line, "tip "):
+				if strings.TrimPrefix(line, "tip ") != tip {
+					t.Fatalf("child built a different chain: %s", line)
+				}
+			case strings.HasPrefix(line, "error "):
+				t.Fatalf("child: %s", line)
+			case line == "done":
+				return true
+			case strings.HasPrefix(line, "durable "):
+				seen++
+				if seen >= killAfter {
+					time.Sleep(delay)
+					_ = cmd.Process.Signal(syscall.SIGKILL)
+					return false
+				}
+			}
+		}
+		return false
+	}
+	var last uint64
+	kills := []struct {
+		after int
+		delay time.Duration
+	}{{4, 0}, {3, 1 * time.Millisecond}, {5, 2500 * time.Microsecond}, {2, 4 * time.Millisecond}, {6, 1500 * time.Microsecond}, {3, 0}}
+	for i, k := range kills {
+		if run(k.after, k.delay) {
+			t.Fatalf("child finished before kill %d", i)
+		}
+		an := cupCrashCheck(t, dir, c)
+		if an < last {
+			t.Fatalf("applied block went back from %d to %d after kill %d", last, an, i)
+		}
+		last = an
+	}
+	if !run(1<<30, 0) {
+		t.Fatal("resumed import did not finish")
+	}
+	if an := cupCrashCheck(t, dir, c); an != uint64(cupCrashBlocks) {
+		t.Fatalf("applied %d after the last run, want %d", an, cupCrashBlocks)
+	}
+	serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
+	cupSerial(t, serial, c, 0)
+	want := cupDump(t, serial.db)
+	db := openP1DB(t, dir)
+	cupRequireSameTables(t, want, cupDump(t, db))
+}
