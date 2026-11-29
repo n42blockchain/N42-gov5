@@ -45,6 +45,22 @@ type Pacemaker struct {
 	// committeeSize is the validator-set size n the backoff group is
 	// derived from (AM33); 0 = unset (group 1).
 	committeeSize int
+
+	// rearm is signalled whenever the deadline is reset (AM42), so a loop
+	// waiting on TimeoutChan re-reads it: an EARLIER deadline -- the base
+	// timeout after a long back-off -- takes effect at once instead of
+	// after the old timer fires.
+	rearm chan struct{}
+}
+
+// RearmChan returns the channel signalled when the deadline is reset.
+func (p *Pacemaker) RearmChan() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.rearm == nil {
+		p.rearm = make(chan struct{}, 1)
+	}
+	return p.rearm
 }
 
 // BackoffGroupSize is AM33's group g = min(f+1, 3), f = floor((n-1)/3): the
@@ -152,6 +168,13 @@ func (p *Pacemaker) ResetForView(view ViewNumber, consecutiveTimeouts uint32) {
 	duration := p.TimeoutDuration(consecutiveTimeouts)
 	p.mu.Lock()
 	p.deadline = time.Now().Add(duration)
+	if p.rearm == nil {
+		p.rearm = make(chan struct{}, 1)
+	}
+	select {
+	case p.rearm <- struct{}{}:
+	default:
+	}
 	p.mu.Unlock()
 }
 

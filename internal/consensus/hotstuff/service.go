@@ -442,6 +442,15 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		if s.blockFetcher != nil {
 			go s.blockFetcher.CatchUp()
 		}
+		// AM42: give the view up now rather than sit it out under back-off;
+		// the TC moves the fleet on while this node catches up.
+		if ce := s.engine.Engine(); ce != nil {
+			go func() {
+				if err := ce.TimeoutViewNow(view); err != nil {
+					log.Warn("hotstuff: behind-leader timeout failed", "view", view, "err", err)
+				}
+			}()
+		}
 		return
 	}
 	dBehind = time.Since(tGate)
@@ -1513,9 +1522,12 @@ func (s *Service) pacemakerLoop() {
 		}
 
 		pm := ce.Pacemaker()
+		rearm := pm.RearmChan()
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-rearm:
+			continue // AM42: the deadline moved; re-arm the timer to it
 		case <-pm.TimeoutChan():
 			if err := ce.OnTimeout(); err != nil {
 				log.Warn("hotstuff: timeout handling error", "err", err)
@@ -2464,4 +2476,17 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		return fmt.Errorf("journal AM43 vote floor: %w", err)
 	}
 	return nil
+}
+
+// NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
+// node left catch-up, so consensus re-arms its view timer at the base
+// timeout, votes on a standing proposal if it may, or announces its view.
+func (s *Service) NotifyCaughtUp() {
+	ce := s.engine.Engine()
+	if ce == nil {
+		return
+	}
+	if err := ce.OnCaughtUp(); err != nil {
+		log.Warn("hotstuff: caught-up handling failed", "err", err)
+	}
 }

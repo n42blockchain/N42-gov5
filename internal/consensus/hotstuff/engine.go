@@ -325,6 +325,10 @@ type ConsensusEngine struct {
 	voteFloor    ViewNumber
 	floorPending bool
 	w0Reports    map[ValidatorIndex]ViewNumber
+
+	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
+	// report of the same catch-up exit does nothing. Guarded by e.mu.
+	caughtUpView ViewNumber
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the

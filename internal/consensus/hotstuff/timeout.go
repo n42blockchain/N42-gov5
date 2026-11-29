@@ -34,16 +34,37 @@ func (e *ConsensusEngine) onTimeout() error {
 	if !e.pacemaker.IsTimedOut() {
 		return nil
 	}
+	return e.sendTimeout(view)
+}
+
+// rearmBase arms the view timer at the base timeout (AM42 item 2): once this
+// node has sent Timeout(view) the timer only paces re-broadcasts, and a node
+// in back-off still re-broadcasts at least once per base timeout -- back-off
+// delays giving up on a view, not telling laggards where the fleet is. The
+// consecutive-timeout count is left as it is (AM33). Caller must hold e.mu.
+func (e *ConsensusEngine) rearmBase(view ViewNumber) {
+	e.syncPacemakerCommittee()
+	e.pacemaker.ResetForView(view, 0)
+}
+
+// sendTimeout sends Timeout(view) now: the first one for the view, or a
+// re-broadcast once this node already timed out in it. onTimeout calls it
+// when the view timer has expired, OnCaughtUp (AM42) without waiting for the
+// timer. Caller must hold e.mu.
+func (e *ConsensusEngine) sendTimeout(view ViewNumber) error {
 	// AM34: no timeout is signed for the last view; a TC for it is invalid.
 	if !certViewValid(view) {
 		log.Error("hotstuff: view 2^64-1 reached, not signing a timeout (AM34)")
 		return nil
 	}
 
-	if e.roundState.Phase() == PhaseTimedOut {
+	// A repeat also when the phase moved on (a proposal arriving after the
+	// timeout re-enters Voting) or the timeout was restored after a restart:
+	// Timeout(view) has been sent, so this is a re-broadcast (E7a).
+	if e.roundState.Phase() == PhaseTimedOut || e.roundState.TimedOutInView(view) {
 		// Already timed out: re-broadcast timeout for late arrivals.
 		log.Warn("view timed out (repeat, re-broadcasting)", "view", view)
-		e.resetPacemaker(view)
+		e.rearmBase(view)
 
 		// E7a: the Timeout is durable before it leaves (a no-op once the
 		// first send of this view journalled it).
@@ -110,7 +131,8 @@ func (e *ConsensusEngine) onTimeout() error {
 	}
 
 	e.roundState.Timeout()
-	e.resetPacemaker(view)
+	// AM42 item 2: from here the timer paces re-broadcasts at the base rate.
+	e.rearmBase(view)
 
 	// E7a: from here on this node casts no Round-1 vote and no CommitVote in
 	// view. A held CommitVote for the view is dropped; a pending deferred
@@ -678,4 +700,78 @@ func (e *ConsensusEngine) countTCAdvance(tcView ViewNumber) {
 	}
 	e.tcCounted, e.tcCountedView = true, tcView
 	metricN42TCFormed.Inc()
+}
+
+// OnCaughtUp is AM42 item 1: this node left catch-up for live operation. For
+// its current view v, in this order: (a) the view timer is reset to the base
+// timeout; (b) a pending or standing proposal for v is evaluated under the
+// vote rules, E7a and the AM43 floor (the ordinary vote paths, which carry
+// those gates), and voted on if allowed; (c) only if no vote was cast,
+// Timeout(v) is broadcast at once. A node that already sent Timeout(v) during
+// the pull cannot vote in v: it re-sends its Timeout and waits for TC(v).
+// Repeated calls in the same view do nothing (the hook is edge-triggered, but
+// two sync paths may both report the same exit).
+func (e *ConsensusEngine) OnCaughtUp() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() {
+		return nil
+	}
+	view := e.roundState.CurrentView()
+	if e.caughtUpView == view {
+		return nil
+	}
+	e.caughtUpView = view
+	e.rearmBase(view) // (a)
+	if e.roundState.TimedOutInView(view) {
+		log.Info("hotstuff: caught up in a view this node already timed out in; re-sending its Timeout (AM42)", "view", view)
+		return e.sendTimeout(view)
+	}
+	if e.roundState.HasVotedInView(view) {
+		return nil // already voted in v: nothing to announce
+	}
+	voted, err := e.tryStandingVote(view) // (b)
+	if err != nil || voted {
+		log.Info("hotstuff: caught up, voted on the standing proposal (AM42)", "view", view, "err", err)
+		return err
+	}
+	log.Info("hotstuff: caught up, no vote possible; announcing the view with a Timeout (AM42)", "view", view)
+	return e.sendTimeout(view) // (c)
+}
+
+// TimeoutViewNow sends Timeout(view) at once if view is still the current
+// view and this node has not timed out in it yet (AM42: a leader that is
+// behind gives up on its view instead of sitting it out).
+func (e *ConsensusEngine) TimeoutViewNow(view ViewNumber) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() || e.roundState.CurrentView() != view || e.roundState.TimedOutInView(view) ||
+		e.roundState.Phase() == PhaseTimedOut {
+		return nil
+	}
+	log.Warn("hotstuff: leader behind, timing out its view now (AM42)", "view", view)
+	return e.sendTimeout(view)
+}
+
+// tryStandingVote casts the Round-1 vote for view's pending proposal through
+// the ordinary vote paths, if one of them allows it now. Caller must hold e.mu.
+func (e *ConsensusEngine) tryStandingVote(view ViewNumber) (bool, error) {
+	if voted, err := e.tryHeaderVote(view); voted || err != nil {
+		return voted, err
+	}
+	if voted, err := e.tryDeferredVote(view); voted || err != nil {
+		return voted, err
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok || e.profile1() || !e.importedBlocks[pending] || e.roundState.HasVotedInView(view) {
+		return false, nil
+	}
+	// Import-gated voting (not profile 1), as onBlockImported casts it.
+	if !e.extendsJustify(view, pending) || e.voteRefusedAfterTimeout(view, "prepare") {
+		return false, nil
+	}
+	if err := e.journalPrepareVote(view, pending); err != nil {
+		return false, err
+	}
+	return true, e.sendVote(view, pending)
 }
