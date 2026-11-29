@@ -30,3 +30,12 @@ func TestDefaultBuildStartup(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultBuildSetHead(t *testing.T) {
+	if SetHeadAllowed(4242, true) == nil || SetHeadAllowed(ProductionChainID, false) == nil {
+		t.Fatal("release build served debug_setHead on Profile 1")
+	}
+	if err := SetHeadAllowed(4242, false); err != nil {
+		t.Fatalf("non-Profile-1 chain refused: %v", err)
+	}
+}

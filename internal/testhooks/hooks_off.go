@@ -53,3 +53,14 @@ func SyncRangeServeOff(uint64) bool { ignored(EnvSyncRangeServe); return false }
 
 // NoCommit is always false in a default build.
 func NoCommit(uint64) bool { ignored(EnvNoCommit); return false }
+
+// SetHeadAllowed reports whether debug_setHead may rewind the chain. A
+// release build refuses it on every Profile-1 chain: a rewind below the
+// committed head can break a validator's own lock and AM35 durability.
+// Other chains keep serving it.
+func SetHeadAllowed(chainID uint64, profile1 bool) error {
+	if profile1 || chainID == ProductionChainID {
+		return errSetHeadRelease
+	}
+	return nil
+}

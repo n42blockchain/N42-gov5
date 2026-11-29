@@ -34,3 +34,12 @@ func TestTestHooksBuildStartup(t *testing.T) {
 		t.Fatal("production chain id admitted injection")
 	}
 }
+
+func TestTestHooksBuildSetHead(t *testing.T) {
+	if err := SetHeadAllowed(4242, true); err != nil {
+		t.Fatalf("test chain 4242 refused: %v", err)
+	}
+	if SetHeadAllowed(ProductionChainID, true) == nil || SetHeadAllowed(0, true) == nil {
+		t.Fatal("debug_setHead admitted on chain 1144 or an unknown Profile-1 chain")
+	}
+}

@@ -23,10 +23,12 @@
 // and any other chain logs that the variable is ignored.
 //
 // In a testhooks build the runtime gate never admits ProductionChainID:
-// injection rounds run on a genesis with a test chain id.
+// injection rounds run on a genesis with the shared test chain id 4242.
+// debug_setHead on a Profile-1 chain is gated the same way (SetHeadAllowed).
 package testhooks
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -73,6 +75,11 @@ func InjectorEnv(environ []string) []string {
 func chainAdmitted(chainID uint64) bool {
 	return chainID != 0 && chainID != ProductionChainID
 }
+
+var (
+	errSetHeadRelease    = errors.New("debug_setHead is refused on a Profile-1 chain: a rewind below the committed head breaks the validator's lock and AM35 durability; it needs a binary built with -tags testhooks on a test chain id (AM41)")
+	errSetHeadProduction = fmt.Errorf("debug_setHead is never served on chain id %d, the Profile-1 production chain (AM41)", ProductionChainID)
+)
 
 func refusedOnProduction(set []string) error {
 	return fmt.Errorf("chain id %d is the Profile-1 production chain: fault injection is never admitted on it (AM41); unset: %s",

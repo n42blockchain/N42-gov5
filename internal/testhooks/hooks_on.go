@@ -39,3 +39,13 @@ func SyncRangeServeOff(chainID uint64) bool {
 func NoCommit(chainID uint64) bool {
 	return chainAdmitted(chainID) && os.Getenv(EnvNoCommit) == "1"
 }
+
+// SetHeadAllowed reports whether debug_setHead may rewind the chain. A
+// testhooks build serves it on a Profile-1 test chain, never on chain 1144
+// (or on a Profile-1 chain whose id is unknown).
+func SetHeadAllowed(chainID uint64, profile1 bool) error {
+	if chainID == ProductionChainID || (profile1 && !chainAdmitted(chainID)) {
+		return errSetHeadProduction
+	}
+	return nil
+}
