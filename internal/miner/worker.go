@@ -117,6 +117,14 @@ func (w *worker) reproposalSuperseded(blk block.IBlock) bool {
 	return ok && g.ReproposalSuperseded(blk.Header())
 }
 
+// sealedPushGate is implemented by the HotStuff engine: on profile 1 a member
+// that may not vote in the view a sealed block's header names (AM43
+// abstention, E7a own Timeout sent) must not push or propose that block, nor
+// re-push another block in its place.
+type sealedPushGate interface {
+	SealedPushRefused(header block.IHeader) bool
+}
+
 // leaderAware is implemented by leader-driven consensus engines (HotStuff) so
 // the miner can gate block production on leadership.
 type leaderAware interface {
@@ -623,6 +631,11 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	blockNumber, err := requireBlockNumber(blk, "block number unavailable")
 	if err != nil {
 		log.Error("Ignoring sealed block", "err", err, "hash", blk.Hash())
+		return
+	}
+	if g, ok := w.engine.(sealedPushGate); ok && g.SealedPushRefused(blk.Header()) {
+		log.Warn("miner: sealed block not pushed, this member may not vote in its view",
+			"number", blockNumber.Uint64(), "hash", blk.Hash().Hex()[:12])
 		return
 	}
 

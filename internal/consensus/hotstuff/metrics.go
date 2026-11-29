@@ -87,6 +87,15 @@ func metricVoteRefused(reason, round string) prometheus.Counter {
 		`hotstuff_votes_refused_total{reason=%q,round=%q}`, reason, round))
 }
 
+// metricProductionRefused counts blocks a profile-1 member refused to build,
+// seal or push for a view it may not vote in (AM43 abstention or vote floor,
+// E7a own Timeout sent), by reason and stage (trigger, speculative, seal,
+// push).
+func metricProductionRefused(reason, stage string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(
+		`hotstuff_production_refused_total{reason=%q,stage=%q}`, reason, stage))
+}
+
 // Per-view stage latencies of committed views, in seconds (Prometheus base
 // unit, so the default buckets .005s–10s cover the whole consensus range).
 // See ViewPhases in view_timing.go for what each stage spans; propose is

@@ -69,3 +69,41 @@ func (e *ConsensusEngine) VoteFloor() (ViewNumber, bool) {
 	defer e.mu.Unlock()
 	return e.voteFloor, e.floorPending
 }
+
+// ProductionRefused reports why this member may not build, seal or push a
+// block for view, or "" when it may. On profile 1 a block for view is the
+// leader's Round-1 commitment in view (the proposal is signed over the vote
+// message), so a member that may not vote in view -- AM43 abstention, a view
+// at or below the vote floor, or E7a (its own Timeout(view) already sent) --
+// must not produce it either: a sealed block that is pushed but never
+// proposed is still a valid block of view's leader, and peers would import
+// it and could propose it. Always "" on other chains.
+func (e *ConsensusEngine) ProductionRefused(view ViewNumber) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.productionRefusedLocked(view)
+}
+
+// productionRefusedLocked is ProductionRefused with e.mu held.
+func (e *ConsensusEngine) productionRefusedLocked(view ViewNumber) string {
+	if !e.profile1() {
+		return ""
+	}
+	switch {
+	case e.roundState.TimedOutInView(view):
+		return "timed_out_view"
+	case e.floorPending:
+		return "no_journal_abstain"
+	case view <= e.voteFloor:
+		return "vote_floor"
+	}
+	return ""
+}
+
+// noteProductionRefused logs and counts one refused production step for view
+// (stage: trigger, speculative, seal or push).
+func noteProductionRefused(view ViewNumber, reason, stage string) {
+	metricProductionRefused(reason, stage).Inc()
+	log.Warn("hotstuff: not producing a block for a view this member may not vote in (profile 1)",
+		"view", view, "reason", reason, "stage", stage)
+}

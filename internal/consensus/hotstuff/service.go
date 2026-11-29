@@ -421,6 +421,14 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		log.Warn("hotstuff: not producing, node halted on a conflicting commit", "view", uint64(view))
 		return
 	}
+	// Profile 1: a member that may not vote in view builds nothing for it.
+	if ce := s.consensusEngine(); ce != nil {
+		if reason := ce.ProductionRefused(view); reason != "" {
+			s.pendingProduction = nil
+			noteProductionRefused(view, reason, "trigger")
+			return
+		}
+	}
 	s.pendingProduction = &productionRequest{view: view, parent: parentHash}
 	tGate := time.Now()
 	var dBehind, dCommitted, dApplied time.Duration
@@ -479,6 +487,14 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 	logGates("trigger")
 	s.pendingProduction = nil
 	s.blockProducer.TriggerBlockProduction(parentHash)
+}
+
+// consensusEngine is the engine behind s.engine, nil when either is unset.
+func (s *Service) consensusEngine() *ConsensusEngine {
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.Engine()
 }
 
 type productionRequest struct {
@@ -818,6 +834,12 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// Advisory: this node leads the next view; start building on the block
 		// it just voted for so the proposal is ready at the view change. The
 		// producer may drop or abort the guess at any time.
+		if ce := s.consensusEngine(); ce != nil {
+			if reason := ce.ProductionRefused(output.View); reason != "" {
+				noteProductionRefused(output.View, reason, "speculative")
+				break
+			}
+		}
 		if sp, ok := s.blockProducer.(SpeculativeBlockProducer); ok && sp != nil {
 			sp.PrepareSpeculativeBlock(output.Hash)
 		}
