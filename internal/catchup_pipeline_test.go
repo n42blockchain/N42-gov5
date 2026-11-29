@@ -107,7 +107,7 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 	g := cupGenesis(t)
 	cfg := g.Config
 	var genesis *block.Block
-	srcDB := openP1DB(t, filepath.Join(t.TempDir(), "src"))
+	srcDB := openP1DB(t, cupScratch(t, "src"))
 	if err := srcDB.Update(context.Background(), func(tx kv.RwTx) error {
 		var err error
 		if genesis, _, err = (&GenesisBlock{GenesisConfig: g}).Write(tx); err != nil {
@@ -648,6 +648,10 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns child processes")
 	}
+	// Registered first, so it runs last: after every t.TempDir() is gone,
+	// no crash child may have left a directory of its own behind.
+	started := time.Now()
+	t.Cleanup(func() { cupRequireNoChildTempDirs(t, started) })
 	c := buildCupChain(t, cupCrashBlocks)
 	t.Run("plain", func(t *testing.T) { cupCrash(t, c, false) })
 	t.Run("deferHistory", func(t *testing.T) { cupCrash(t, c, true) })
@@ -785,5 +789,32 @@ func TestCatchUpPipelineDeferredHistory(t *testing.T) {
 			}
 			cupRequireSameTables(t, wantPlain, cupDump(t, n.db))
 		})
+	}
+}
+
+// cupScratch is a fresh directory for a test database. In the crash child it
+// lies under the parent's t.TempDir() (the directory the parent passed in
+// N42_CUP_CRASH_DIR), never under the child's own t.TempDir(): a SIGKILLed
+// child runs no cleanup, and every leaked chain is ~2 GB.
+func cupScratch(t *testing.T, name string) string {
+	t.Helper()
+	if dir := os.Getenv(cupCrashDirEnv); dir != "" {
+		p := filepath.Join(filepath.Dir(dir), fmt.Sprintf("child-%d-%s", os.Getpid(), name))
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	return filepath.Join(t.TempDir(), name)
+}
+
+// cupRequireNoChildTempDirs fails if a crash child of this run left a
+// directory of its own in the temp root.
+func cupRequireNoChildTempDirs(t *testing.T, since time.Time) {
+	left, _ := filepath.Glob(filepath.Join(os.TempDir(), "TestCatchUpPipelineCrashChild*"))
+	for _, d := range left {
+		if fi, err := os.Stat(d); err == nil && !fi.ModTime().Before(since) {
+			t.Errorf("crash child left %s behind", d)
+		}
 	}
 }
