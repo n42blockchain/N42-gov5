@@ -75,35 +75,38 @@ var hexEncoded = []any{
 	conf.Genesis{},
 }
 
-func implementsMarshaler(t reflect.Type) bool {
-	for _, x := range []reflect.Type{t, reflect.PointerTo(t)} {
-		if x.Implements(jsonMarshalerT) || x.Implements(textMarshalerT) {
-			return true
-		}
+// implementsMarshaler mirrors encoding/json: a pointer-receiver marshaler
+// is used only when the value is addressable.
+func implementsMarshaler(t reflect.Type, addressable bool) bool {
+	if t.Implements(jsonMarshalerT) || t.Implements(textMarshalerT) {
+		return true
 	}
-	return false
+	pt := reflect.PointerTo(t)
+	return addressable && (pt.Implements(jsonMarshalerT) || pt.Implements(textMarshalerT))
 }
 
 // walk reports every path from t to a uint256.Int that encoding/json would
 // encode with the uint256 methods (decimal from v1.3).
-func walk(t reflect.Type, path string, seen map[reflect.Type]bool, report func(string)) {
+func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, report func(string)) {
 	if t == u256T || (t.Kind() == reflect.Pointer && t.Elem() == u256T) {
 		report(path)
 		return
 	}
-	if seen[t] {
+	if seen[seenKey{t, addressable}] {
 		return
 	}
-	seen[t] = true
-	if implementsMarshaler(t) {
+	seen[seenKey{t, addressable}] = true
+	if implementsMarshaler(t, addressable) {
 		return
 	}
 	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array:
-		walk(t.Elem(), path+"[]", seen, report)
+	case reflect.Pointer, reflect.Slice:
+		walk(t.Elem(), true, path+"[]", seen, report)
+	case reflect.Array:
+		walk(t.Elem(), addressable, path+"[]", seen, report)
 	case reflect.Map:
-		walk(t.Key(), path+"{key}", seen, report)
-		walk(t.Elem(), path+"{}", seen, report)
+		walk(t.Key(), false, path+"{key}", seen, report)
+		walk(t.Elem(), false, path+"{}", seen, report)
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
@@ -113,9 +116,14 @@ func walk(t reflect.Type, path string, seen map[reflect.Type]bool, report func(s
 			if tag := f.Tag.Get("json"); tag == "-" {
 				continue
 			}
-			walk(f.Type, path+"."+f.Name, seen, report)
+			walk(f.Type, addressable, path+"."+f.Name, seen, report)
 		}
 	}
+}
+
+type seenKey struct {
+	t    reflect.Type
+	addr bool
 }
 
 // TestRPCResultTypesHaveNoRawUint256 walks the result type of every method of
@@ -133,13 +141,13 @@ func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
 				if out == errorT {
 					continue
 				}
-				walk(out, st.Elem().String()+"."+m.Name, map[reflect.Type]bool{}, report)
+				walk(out, false, st.Elem().String()+"."+m.Name, map[seenKey]bool{}, report)
 			}
 		}
 	}
 	for _, p := range pushedPayloads {
 		t := reflect.TypeOf(p)
-		walk(t, "push "+t.String(), map[reflect.Type]bool{}, report)
+		walk(t, false, "push "+t.String(), map[seenKey]bool{}, report)
 	}
 	for _, p := range hexEncoded {
 		t := reflect.TypeOf(p)
@@ -151,7 +159,7 @@ func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
 				(f.Type.Kind() == reflect.Slice && f.Type.Elem() == u256T) {
 				continue
 			}
-			walk(f.Type, t.String()+"."+f.Name, map[reflect.Type]bool{}, report)
+			walk(f.Type, false, t.String()+"."+f.Name, map[seenKey]bool{}, report)
 		}
 	}
 	sort.Strings(bad)
