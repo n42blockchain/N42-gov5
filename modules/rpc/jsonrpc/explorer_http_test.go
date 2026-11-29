@@ -199,3 +199,54 @@ func TestAppendResponsesMatchesEncoder(t *testing.T) {
 		}
 	}
 }
+
+// TestServeHTTP_Batch500: Blockscout v12 splits node requests into HTTP
+// batches of up to 500 calls (ETHEREUM_JSONRPC_HTTP_BATCH_SIZE, PR 14319).
+// A full batch, plain and gzip-encoded, must answer every id in order.
+func TestServeHTTP_Batch500(t *testing.T) {
+	const n = 500
+	if n > maxBatchSize {
+		t.Fatalf("maxBatchSize %d below Blockscout batch size %d", maxBatchSize, n)
+	}
+	srv := newG49HTTPServer(t)
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"jsonrpc":"2.0","id":%d,"method":"g49http_echo","params":["m%d"]}`, i, i)
+	}
+	sb.WriteByte(']')
+	for _, gz := range []bool{false, true} {
+		body := []byte(sb.String())
+		if gz {
+			body = gzipBytes(t, body)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		if gz {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("gzip=%v: status %d", gz, w.Code)
+		}
+		var out []struct {
+			ID     int    `json:"id"`
+			Result string `json:"result"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("gzip=%v: malformed response: %v", gz, err)
+		}
+		if len(out) != n {
+			t.Fatalf("gzip=%v: got %d responses, want %d", gz, len(out), n)
+		}
+		for i, r := range out {
+			if r.ID != i || r.Result != fmt.Sprintf("m%d", i) {
+				t.Fatalf("gzip=%v: response %d = %+v", gz, i, r)
+			}
+		}
+	}
+}
