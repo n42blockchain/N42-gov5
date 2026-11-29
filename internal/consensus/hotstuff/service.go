@@ -787,6 +787,19 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		if s.blockFetcher != nil {
 			s.blockFetcher.FetchBlockByHash(output.Hash)
 		}
+	case OutputRebuild:
+		// AM38 item 6: the engine dropped this leader's re-proposal (header
+		// view at or below the lock) and wants a fresh block for the same
+		// view. Only while that view is still current and led by this node;
+		// the parent is the lock's block, as at a view change.
+		if s.blockProducer != nil {
+			ce := s.engine.Engine()
+			if ce.CurrentView() == output.View && ce.IsCurrentLeader() {
+				log.Info("hotstuff: re-proposal superseded, building a fresh block for the view (AM38)",
+					"view", uint64(output.View), "parent", output.Hash)
+				s.triggerBlockProduction(output.View, ce.LockedQC().BlockHash)
+			}
+		}
 	case OutputSpeculativeBuild:
 		// Advisory: this node leads the next view; start building on the block
 		// it just voted for so the proposal is ready at the view change. The
