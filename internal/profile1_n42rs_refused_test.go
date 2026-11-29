@@ -23,7 +23,7 @@ const profile1N42rsRefusedDir = "testdata/profile1/vectors/V8/refused-n42rs"
 // produce: the refusal names the case's own change.
 var profile1N42rsRefusals = map[string]string{
 	"refused_depth_not_implemented.json":          "deferredExecutionDepth 3 is not implemented",
-	"refused_extra_data.json":                     "extraData must be empty",
+	"refused_extra_data.json":                     "extraData must be the 32-byte configDigest",
 	"refused_gas_limit_mismatch.json":             "differs from config.hotstuff.gasLimit",
 	"refused_legacy_alt_sig_tx.json":              "unknown field(s) altSigTx",
 	"refused_legacy_deferred_execution_time.json": "legacy/activation field(s) deferredExecutionTime",
