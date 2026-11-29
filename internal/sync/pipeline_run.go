@@ -115,8 +115,7 @@ func (s *Service) usePipeline(target uint64) bool {
 	if s.syncModes.current() == syncModeRange {
 		return true
 	}
-	head := currentBlockNumberOrZero(s.cfg.chain)
-	return target > head && target-head > defaultSyncModeParams().enterGap
+	return s.farBehind(target, currentBlockNumberOrZero(s.cfg.chain))
 }
 
 // pipelineCatchUp runs the pipeline towards target (raised by targets that

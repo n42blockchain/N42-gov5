@@ -92,7 +92,7 @@ func TestFutureInsertedBlockIsNotifiedAndChecked(t *testing.T) {
 // exit notifies again; a worker that never ran a pass does not notify.
 func TestCatchUpExitNotifiesOncePerExit(t *testing.T) {
 	svc, chain, n := newCaughtUpService(100)
-	svc.verifiedCommitTarget.Store(106)
+	svc.verifiedCommitTarget.Store(120)
 	release := make(chan struct{})
 	started := make(chan struct{}, 4)
 	passes := 0
@@ -104,9 +104,9 @@ func TestCatchUpExitNotifiesOncePerExit(t *testing.T) {
 		return true
 	}
 	done := make(chan struct{})
-	go func() { svc.enqueueCatchUpNow(105); close(done) }()
+	go func() { svc.enqueueCatchUpNow(115); close(done) }()
 	<-started
-	svc.enqueueCatchUpNow(106) // coalesced into the running worker
+	svc.enqueueCatchUpNow(120) // coalesced into the running worker
 	release <- struct{}{}
 	<-started
 	release <- struct{}{}
@@ -119,52 +119,69 @@ func TestCatchUpExitNotifiesOncePerExit(t *testing.T) {
 		t.Fatalf("passes=%d notices=%d, want 2 passes and 1 notice", passes, n.count())
 	}
 	close(release)
-	svc.verifiedCommitTarget.Store(110)
-	svc.enqueueCatchUpNow(110)
+	svc.verifiedCommitTarget.Store(130)
+	svc.enqueueCatchUpNow(130)
 	if n.count() != 2 {
 		t.Fatalf("second exit: %d notices, want 2", n.count())
 	}
 	svc.catchUpRunner = func(uint64) bool { return false }
-	svc.enqueueCatchUpNow(120)
+	svc.enqueueCatchUpNow(140)
 	if n.count() != 2 {
 		t.Fatal("a worker that ran no pass notified")
 	}
 }
 
-// AM42, stk1 B1: a worker that only pulled the block a just-arrived CommitQC
-// certified (head+1, "committed block not executed locally") -- or any
-// block at the head -- ran while the node was live. Its exit is not a
-// catch-up exit and must not make consensus announce the view with a
-// Timeout. Neither does a worker that started behind but imported nothing.
-func TestCatchUpAtHeadDoesNotNotify(t *testing.T) {
+// AM42, stk1 B1: the worker exit notifies exactly when a pass was a real
+// catch-up mode entry, by the entry rule itself (farBehind: target more than
+// the Range entry gap above the head, or S5 Range mode). A worker that only
+// pulled the block a just-arrived CommitQC certified (head+1, "committed
+// block not executed locally") -- or any gap within the live window -- ran
+// while the node was live. Its exit is not a catch-up exit and must not make
+// consensus announce the view with a Timeout. Neither does a worker that
+// entered but imported nothing.
+func TestCatchUpExitMirrorsEntry(t *testing.T) {
 	svc, chain, n := newCaughtUpService(110)
-	svc.verifiedCommitTarget.Store(111)
-	svc.catchUpRunner = func(target uint64) bool {
+	gap := svc.syncModes.enterGap()
+	pull := func(target uint64) bool {
 		chain.head = testBlock(target, types.Hash{0x01})
 		return true
 	}
-	svc.enqueueCatchUpNow(111) // lag 1: the just-committed block
-	svc.verifiedCommitTarget.Store(113)
-	svc.enqueueCatchUpNow(113) // lag 2: still at the head
+	svc.catchUpRunner = pull
+	for _, lag := range []uint64{1, 2, gap} { // within the live window
+		target := currentBlockNumberOrZero(chain) + lag
+		svc.verifiedCommitTarget.Store(target)
+		svc.enqueueCatchUpNow(target)
+	}
 	if n.count() != 0 {
-		t.Fatalf("an at-head fetch notified consensus %d times", n.count())
+		t.Fatalf("a live-window fetch notified consensus %d times", n.count())
 	}
 
-	svc.verifiedCommitTarget.Store(120)
+	target := currentBlockNumberOrZero(chain) + gap + 1 // the entry gap
+	svc.verifiedCommitTarget.Store(target)
 	svc.catchUpRunner = func(uint64) bool { return true } // ran, imported nothing
-	svc.enqueueCatchUpNow(120)
+	svc.enqueueCatchUpNow(target)
 	if n.count() != 0 {
 		t.Fatal("a worker that imported nothing notified")
 	}
 
-	// Control: behind by more than caughtUpGap and pulled up to the head.
-	svc.catchUpRunner = func(target uint64) bool {
-		chain.head = testBlock(target, types.Hash{0x01})
-		return true
-	}
-	svc.enqueueCatchUpNow(120)
+	// Control: entered (gap > enterGap) and pulled up to the head.
+	svc.catchUpRunner = pull
+	svc.enqueueCatchUpNow(target)
 	if n.count() != 1 {
 		t.Fatalf("a real catch-up exit notified %d times, want 1", n.count())
+	}
+
+	// S5 Range mode is a catch-up entry whatever the pass's own gap.
+	defer setPipelineForTest(true)()
+	m := &svc.syncModes
+	m.mu.Lock()
+	m.enterLocked(syncModeRange, time.Now())
+	m.mu.Unlock()
+	target = currentBlockNumberOrZero(chain) + 1
+	svc.verifiedCommitTarget.Store(target)
+	svc.enqueueCatchUpNow(target)
+	if n.count() != 2 {
+		t.Fatalf("a Range-mode pass exit notified %d times, want 2", n.count()-1)
 	}
 }
 

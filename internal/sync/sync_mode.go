@@ -107,6 +107,15 @@ func (m *syncModeMachine) initLocked() {
 	}
 }
 
+// enterGap is the Live -> Range entry gap, also the catch-up entry rule of
+// the worker (farBehind).
+func (m *syncModeMachine) enterGap() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.initLocked()
+	return m.p.enterGap
+}
+
 func (m *syncModeMachine) current() syncMode {
 	m.mu.Lock()
 	defer m.mu.Unlock()
