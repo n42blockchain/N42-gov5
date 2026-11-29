@@ -232,6 +232,12 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	if e.voteCollector == nil || !e.voteCollector.HasQuorum(vs.QuorumSize()) || e.prepareQC != nil {
 		return nil
 	}
+	// E7a: the leader's PrepareQC step carries its own CommitVote (the
+	// self commit-vote below), so a leader that already sent Timeout(view)
+	// does not take it -- no CommitVote, no PrepareQC broadcast in view.
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
 
 	qc, err := e.voteCollector.BuildQCWithMessage(vs, e.voteSigningMessage(view, e.voteCollector.BlockHash()))
 	if err != nil {

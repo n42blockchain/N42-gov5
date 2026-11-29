@@ -14,6 +14,8 @@
 package hotstuff
 
 import (
+	"fmt"
+
 	prometheus "github.com/n42blockchain/N42/common/metrics"
 )
 
@@ -73,6 +75,16 @@ var (
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)
 	metricCommitVotes  = prometheus.GetOrCreateCounter("hotstuff_commit_votes", true)
 )
+
+// metricVoteRefusedTimedOut counts votes this node refused to cast because it
+// had already sent a Timeout for the view (E7a), by refused step: prepare
+// (Round-1 vote), commit (CommitVote, including the leader's self commit-vote
+// with its PrepareQC), resend (the Round-1 re-send on a repeat timeout),
+// propose (a leader's proposal, its Round-1 commitment).
+func metricVoteRefusedTimedOut(round string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(
+		`hotstuff_votes_refused_total{reason="timed_out_view",round=%q}`, round))
+}
 
 // Per-view stage latencies of committed views, in seconds (Prometheus base
 // unit, so the default buckets .005s–10s cover the whole consensus range).

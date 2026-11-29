@@ -142,6 +142,11 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// signed or broadcast; if the journal fails we must not propose at all —
 	// the view times out and another leader takes over, which is recoverable,
 	// whereas an unjournalled commitment is not.
+	if e.voteRefusedAfterTimeout(view, "propose") {
+		log.Warn("hotstuff: sealed block dropped — own timeout already sent for this view (E7a)",
+			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
 		return err
 	}
@@ -329,6 +334,11 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		log.Debug("suppressing duplicate prepare vote", "view", view)
 		return nil
 	}
+	// E7a: no Round-1 vote in a view this node already sent a Timeout for.
+	// The block is still executed (above): it is typically re-proposed.
+	if e.voteRefusedAfterTimeout(view, "prepare") {
+		return nil
+	}
 
 	e.pendingProposals[view] = proposal.BlockHash
 	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
@@ -411,6 +421,9 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+		return false, nil
+	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
 		return false, err // abstain: the commitment is not durable
 	}
@@ -449,6 +462,9 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	}
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
+	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a: pending vote dropped
+		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
 		return false, err // abstain: the commitment is not durable
@@ -641,6 +657,11 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		log.Debug("suppressing duplicate commit vote", "view", view)
 		return nil
 	}
+	// E7a: no CommitVote in a view this node already sent a Timeout for;
+	// the QC is neither held for later nor used to move the lock here.
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
 
 	// Two-phase R2 gate: the CommitVote is the execution attestation — hold
 	// it until the block is imported locally, so a CommitQC still proves
@@ -719,6 +740,12 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error {
 	if !e.isMember() {
 		return nil // observer/removed nodes do not cast votes
+	}
+	// E7a: no Round-1 vote leaves after Timeout(view), a re-send included.
+	// A first send is already refused before its journal write; what reaches
+	// here refused is the repeat-timeout re-send.
+	if e.voteRefusedAfterTimeout(view, "resend") {
+		return nil
 	}
 	leader := e.LeaderForView(view, e.validatorSet())
 	voteMsg := e.voteSigningMessage(view, blockHash)
@@ -898,6 +925,9 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 		!e.roundState.HasVotedInView(view) && !e.profile1() {
 		if !e.extendsJustify(view, blockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+			return nil
 		}
 		if err := e.journalPrepareVote(view, blockHash); err != nil {
 			return err // abstain: the commitment is not durable
