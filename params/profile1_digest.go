@@ -668,17 +668,21 @@ func profile1ScanValue(dec *json.Decoder, path string) error {
 	case json.Delim:
 		switch t {
 		case '{':
-			seen := make(map[string]bool)
+			seen := make(map[string]string)
 			for dec.More() {
 				kt, err := dec.Token()
 				if err != nil {
 					return fmt.Errorf("%s: %w", profile1Where(path), err)
 				}
 				key, _ := kt.(string)
-				if seen[key] {
-					return fmt.Errorf("%s: duplicate key %q refused (AM39)", profile1Where(path), key)
+				id := profile1KeyIdentity(path, key)
+				if prev, dup := seen[id]; dup {
+					if prev == key {
+						return fmt.Errorf("%s: duplicate key %q refused (AM39)", profile1Where(path), key)
+					}
+					return fmt.Errorf("%s: duplicate key %q refused: names the same %s as %q (AM39)", profile1Where(path), key, profile1KeyKind(path), prev)
 				}
-				seen[key] = true
+				seen[id] = key
 				if err := checkProfile1KeyCase(key, path); err != nil {
 					return err
 				}
@@ -717,4 +721,41 @@ func profile1ChildPath(path, key string) string {
 		return path + ".*"
 	}
 	return path + "." + key
+}
+
+// profile1KeyIdentity is what a key names, for the duplicate-key rule (AM39
+// 3a): an alloc key is a 20-byte address (with or without 0x, any letter
+// case), a storage key a 32-byte slot ("0x1" and "0x00..01" are one slot).
+// Any other key, or one that does not decode, is compared as written.
+func profile1KeyIdentity(path, key string) string {
+	var n int
+	switch path {
+	case "alloc":
+		n = 20
+	case "alloc.*.storage":
+		n = 32
+	default:
+		return key
+	}
+	h := key
+	if strings.HasPrefix(h, "0x") || strings.HasPrefix(h, "0X") {
+		h = h[2:]
+	}
+	if len(h)%2 == 1 {
+		h = "0" + h
+	}
+	b, err := hex.DecodeString(h)
+	if err != nil || len(b) > n || (n == 20 && len(b) != 20) {
+		return key
+	}
+	out := make([]byte, n)
+	copy(out[n-len(b):], b)
+	return "\x00" + string(out) // cannot equal a key compared as written
+}
+
+func profile1KeyKind(path string) string {
+	if path == "alloc" {
+		return "address"
+	}
+	return "storage slot"
 }
