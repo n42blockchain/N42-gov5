@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -308,6 +309,13 @@ type ConsensusEngine struct {
 	// returned latch OUTSIDE e.mu. See write_latch.go.
 	writeLatchMu sync.Mutex
 	writeLatches map[types.Hash]*writeLatch
+
+	// E7a: journalledTimeoutView is the highest Timeout view known durable;
+	// e7aRefusedView/e7aRefusedRounds dedupe the refusal log and metric per
+	// (view, round). Guarded by e.mu.
+	journalledTimeoutView ViewNumber
+	e7aRefusedView        ViewNumber
+	e7aRefusedRounds      uint8
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the
@@ -341,6 +349,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		LastVotedHash:       votedHash,
 		LastCommitVotedView: commitVotedView,
 		LastCommitVotedHash: commitVotedHash,
+		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
@@ -396,12 +405,71 @@ func (e *ConsensusEngine) SnapshotState() *ConsensusState {
 	return e.snapshotState()
 }
 
+// errTimedOutView is returned by the vote journal helpers when E7a forbids
+// the vote: this node already sent a Timeout for the view.
+var errTimedOutView = errors.New("hotstuff: no vote after own timeout in this view (E7a)")
+
+// voteRefusedAfterTimeout enforces E7a: after sending Timeout(v) this node
+// casts no Round-1 vote and no CommitVote in view v (and, as the proposal is
+// the leader's Round-1 commitment, does not propose in v either). round names
+// the refused step for the log and the metric. Each (view, round) is logged
+// and counted once; repeated refusals of the same step log at Debug.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string) bool {
+	if !e.roundState.TimedOutInView(view) {
+		return false
+	}
+	bit, ok := e7aRoundBits[round]
+	if !ok {
+		bit = e7aRoundBits["other"]
+	}
+	if e.e7aRefusedView != view {
+		e.e7aRefusedView, e.e7aRefusedRounds = view, 0
+	}
+	if e.e7aRefusedRounds&bit != 0 {
+		log.Debug("hotstuff: vote refused, own timeout already sent for this view (E7a)",
+			"view", view, "round", round)
+		return true
+	}
+	e.e7aRefusedRounds |= bit
+	metricVoteRefusedTimedOut(round).Inc()
+	log.Info("hotstuff: vote refused, own timeout already sent for this view (E7a)",
+		"view", view, "round", round, "highestTimeoutView", e.roundState.HighestTimeoutView(),
+		"reason", "timed_out_view")
+	return true
+}
+
+var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "propose": 8, "other": 16}
+
+// journalTimeout records Timeout(view) as sent and makes it durable BEFORE the
+// Timeout leaves this node (E7a, AM35 ordering, AM38 item 9). The in-memory
+// mark is raised first and kept even if the write fails: refusing votes is the
+// safe direction. Returns an error when the record could not be persisted --
+// the caller MUST then not send the Timeout. Caller must hold e.mu.
+func (e *ConsensusEngine) journalTimeout(view ViewNumber) error {
+	e.roundState.RecordTimeoutView(view)
+	if e.voteJournal == nil || !e.isMember() || e.journalledTimeoutView >= view {
+		return nil
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		log.Error("hotstuff: NOT SENDING TIMEOUT — could not journal it first",
+			"view", view, "err", err)
+		return err
+	}
+	e.journalledTimeoutView = view
+	return nil
+}
+
 // journalPrepareVote durably records a Round 1 vote commitment and, only once it
 // is on disk, marks it in the round state. Returns an error when the commitment
 // could not be persisted — the caller MUST then abstain: releasing a vote that
 // is not on disk is exactly the failure that lets a restart equivocate.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) error {
+	// E7a, defense in depth: every caller checks voteRefusedAfterTimeout first.
+	if e.voteRefusedAfterTimeout(view, "prepare") {
+		return errTimedOutView
+	}
 	// Non-members never release a vote (sendVote gates on isMember), so there is
 	// no commitment to make durable — skip the write, keep the in-memory
 	// bookkeeping exactly as it was before the journal existed.
@@ -435,6 +503,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 // journalCommitVote is journalPrepareVote for the Round 2 (Commit) vote.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) error {
+	if e.voteRefusedAfterTimeout(view, "commit") { // E7a, defense in depth
+		return errTimedOutView
+	}
 	if e.voteJournal == nil || !e.isMember() {
 		e.roundState.RecordCommitVoteHash(view, hash)
 		return nil
@@ -699,7 +770,9 @@ func (e *ConsensusEngine) SetSelfAddress(addr types.Address) {
 func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC QuorumCertificate, consecutiveTimeouts uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	prevTimeoutView := e.roundState.HighestTimeoutView()
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
+	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.persistedLock = lockedQC.Clone() // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a
@@ -741,6 +814,19 @@ func (e *ConsensusEngine) RestoreVoteCommitments(votedView ViewNumber, votedHash
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.roundState.RestoreVoteCommitments(votedView, votedHash, commitVotedView, commitVotedHash)
+}
+
+// RestoreHighestTimeoutView reinstates the journalled highest timed-out view
+// (E7a) after a restart, so no vote is cast in a view this node timed out in
+// before the restart. Never lowers it. Must only be called before the engine
+// starts processing events.
+func (e *ConsensusEngine) RestoreHighestTimeoutView(view ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roundState.RecordTimeoutView(view)
+	if view > e.journalledTimeoutView {
+		e.journalledTimeoutView = view // it came from disk
+	}
 }
 
 func (e *ConsensusEngine) ValidatorCount() uint32 {

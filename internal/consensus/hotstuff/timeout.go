@@ -45,6 +45,11 @@ func (e *ConsensusEngine) onTimeout() error {
 		log.Warn("view timed out (repeat, re-broadcasting)", "view", view)
 		e.resetPacemaker(view)
 
+		// E7a: the Timeout is durable before it leaves (a no-op once the
+		// first send of this view journalled it).
+		if err := e.journalTimeout(view); err != nil {
+			return err
+		}
 		message := e.timeoutSigningMessage(view)
 		signature := e.secretKey.Sign(message)
 		timeoutMsg := &TimeoutMessage{
@@ -64,6 +69,8 @@ func (e *ConsensusEngine) onTimeout() error {
 			return err
 		}
 
+		// E7a: sendVote refuses this re-send, since this node has already
+		// sent Timeout(view); it is kept so the refusal is metered.
 		// Re-send this view's vote alongside the timeout re-broadcast: votes are
 		// single-shot; on a lossy/degraded mesh the leader may have missed the
 		// vote even though this node cast it (observed live: all nodes logged
@@ -104,6 +111,20 @@ func (e *ConsensusEngine) onTimeout() error {
 
 	e.roundState.Timeout()
 	e.resetPacemaker(view)
+
+	// E7a: from here on this node casts no Round-1 vote and no CommitVote in
+	// view. A held CommitVote for the view is dropped; a pending deferred
+	// Round-1 vote stays recorded but every vote path refuses it
+	// (voteRefusedAfterTimeout). The record is durable before the Timeout is
+	// sent (AM35 ordering); if it cannot be written, the Timeout is not sent.
+	if e.pendingCommitQC != nil && e.pendingCommitQC.View <= view {
+		log.Info("hotstuff: dropping held commit vote, view timed out (E7a)",
+			"view", view, "blockHash", e.pendingCommitQC.BlockHash)
+		e.pendingCommitQC = nil
+	}
+	if err := e.journalTimeout(view); err != nil {
+		return err
+	}
 
 	// Keep importedBlocks/pendingTxRoots across the timeout: a block we imported
 	// we still have, and the new-view leader re-proposes it. Wiping here caused
@@ -417,6 +438,14 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		}
 	}
 
+	// E7a: this is a Timeout(targetView) too -- durable before it is sent,
+	// and no vote in targetView afterwards.
+	if e.pendingCommitQC != nil && e.pendingCommitQC.View <= targetView {
+		e.pendingCommitQC = nil
+	}
+	if err := e.journalTimeout(targetView); err != nil {
+		return err
+	}
 	ownSignature := e.secretKey.Sign(e.timeoutSigningMessage(targetView))
 	ownTimeout := &TimeoutMessage{
 		View:      targetView,

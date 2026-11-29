@@ -1720,7 +1720,8 @@ func (s *Service) recoverState() error {
 	log.Info("hotstuff: recovering persisted state",
 		"view", state.View, "timeouts", state.ConsecutiveTimeouts,
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
-		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView)
+		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
+		"highestTimeoutView", state.HighestTimeoutView)
 
 	// The engine was already created by adapter.New(). We need to reinitialize
 	// with recovered state if the persisted view is ahead.
@@ -1740,6 +1741,8 @@ func (s *Service) recoverState() error {
 	// treats as a slashable offence.
 	ce.RestoreVoteCommitments(state.LastVotedView, state.LastVotedHash,
 		state.LastCommitVotedView, state.LastCommitVotedHash)
+	// E7a: likewise unconditional -- no vote in a view this node timed out in.
+	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
 
 	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
