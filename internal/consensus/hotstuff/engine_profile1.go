@@ -39,6 +39,66 @@ func (e *ConsensusEngine) SetProfile1(set *ValidatorSet) {
 // profile1 reports whether the engine runs profile-1 rules.
 func (e *ConsensusEngine) profile1() bool { return e.p1Set != nil }
 
+// noteProfile1HeaderView records the view a checked block header carries
+// (AM38 item 6). Called by the vote-time header check, which every
+// profile-1 block passes before the engine hears it was checked.
+func (e *ConsensusEngine) noteProfile1HeaderView(blockHash types.Hash, view ViewNumber) {
+	e.p1HeaderMu.Lock()
+	defer e.p1HeaderMu.Unlock()
+	if e.p1HeaderViews == nil {
+		e.p1HeaderViews = make(map[types.Hash]ViewNumber)
+	}
+	if _, known := e.p1HeaderViews[blockHash]; !known {
+		if len(e.p1HeaderFIFO) >= MaxImportedBlocks {
+			delete(e.p1HeaderViews, e.p1HeaderFIFO[0])
+			e.p1HeaderFIFO = e.p1HeaderFIFO[1:]
+		}
+		e.p1HeaderFIFO = append(e.p1HeaderFIFO, blockHash)
+	}
+	e.p1HeaderViews[blockHash] = view
+}
+
+// profile1HeaderView returns the recorded header view of blockHash.
+func (e *ConsensusEngine) profile1HeaderView(blockHash types.Hash) (ViewNumber, bool) {
+	e.p1HeaderMu.Lock()
+	defer e.p1HeaderMu.Unlock()
+	v, ok := e.p1HeaderViews[blockHash]
+	return v, ok
+}
+
+// profile1HeaderViewInRange is the AM38 item 6 vote rule: on profile 1 the
+// Round-1 vote for view's proposal requires the view the block header
+// carries to satisfy justify.view < header.view <= view. A fresh proposal
+// has header.view == view; a re-proposal (F6) keeps the header sealed in an
+// earlier view, which still lies above the QC it extends. A header at or
+// below the justify view, or above the proposal view, is refused and
+// counted under n42_blocks_refused_total{reason="header_view"}. A block
+// with no recorded header view has not passed the vote-time header check
+// and gets no vote either, nor does a view without a recorded proposal
+// justify. Caller must hold e.mu.
+func (e *ConsensusEngine) profile1HeaderViewInRange(view ViewNumber, blockHash types.Hash) bool {
+	headerView, known := e.profile1HeaderView(blockHash)
+	if !known {
+		log.Debug("profile 1: no vote yet, block header view not recorded by the vote-time check",
+			"view", view, "blockHash", blockHash)
+		return false
+	}
+	justifyView, ok := e.pendingJustifyViews[view]
+	if !ok {
+		return false
+	}
+	if justifyView < headerView && headerView <= view {
+		return true
+	}
+	if e.p1HeaderViewRefused != view {
+		e.p1HeaderViewRefused = view
+		countProfile1HeaderViewRefusal()
+		log.Warn("profile 1: vote REFUSED, block header view outside (justify view, proposal view]",
+			"view", view, "headerView", headerView, "justifyView", justifyView, "blockHash", blockHash)
+	}
+	return false
+}
+
 // profile1ExtendsGenesis is the extends rule for a proposal justified by the
 // genesis QC (zero block hash) on profile 1: the block's parent must be the
 // chain's genesis block. There is no fail-open: an unknown parent, or an

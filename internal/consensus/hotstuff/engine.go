@@ -179,6 +179,10 @@ type ConsensusEngine struct {
 	// voters certify a chain conflicting with the justified one (observed live:
 	// a dead same-height sibling re-proposed at a committed height).
 	pendingJustifyBlocks      map[ViewNumber]types.Hash
+	// pendingJustifyViews records, per view, the proposal's JustifyQC.View
+	// for the profile-1 header-view range check (AM38 item 6). Allocated on
+	// first use.
+	pendingJustifyViews map[ViewNumber]ViewNumber
 	equivocationTracker       map[ValidatorIndex]types.Hash
 	// First verified signature per voter behind the trackers, kept so
 	// equivocation evidence carries both signed messages (RPC n42_equivocations).
@@ -215,6 +219,16 @@ type ConsensusEngine struct {
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
+	// p1HeaderViews (AM38 item 6) holds the view that each block header
+	// passing the profile-1 vote-time header check carries in its extraData,
+	// recorded by VoteGateHeaderCheck off the engine goroutine. Guarded by
+	// its own leaf lock, never taken with it held. Bounded by p1HeaderFIFO.
+	p1HeaderMu    sync.Mutex
+	p1HeaderViews map[types.Hash]ViewNumber
+	p1HeaderFIFO  []types.Hash
+	// p1HeaderViewRefused is the last view whose proposal was refused for a
+	// header-view mismatch, so the refusal is logged and counted once.
+	p1HeaderViewRefused ViewNumber
 	// viewHint mirrors roundState's current view for readers that do not
 	// hold e.mu (the gossip topic validator). It only ever lags the real
 	// view, never leads it, so a message it calls stale is stale. Zero means
@@ -1277,6 +1291,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	for v := range e.pendingJustifyBlocks {
 		if v < newView {
 			delete(e.pendingJustifyBlocks, v)
+		}
+	}
+	for v := range e.pendingJustifyViews {
+		if v < newView {
+			delete(e.pendingJustifyViews, v)
 		}
 	}
 	e.equivocationTracker = make(map[ValidatorIndex]types.Hash)
