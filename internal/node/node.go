@@ -907,7 +907,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		}
 		// After the tail tier is up: blocks it answers for are left alone.
 		if cur := realBC.CurrentBlock(); cur != nil {
-			nodeTxLookupRepairDone = startTxLookupRepair(ctx, chainKv, cur.Number64().Uint64())
+			nodeTxLookupRepairDone = startTxLookupRepair(ctx, chainKv, cur.Number64().Uint64(), cfg.NodeCfg.TxLookupRepairOff)
 		}
 		// Era store (sealed ancient history, read-only). Auto-detected at
 		// <datadir>/ancient-era; produced offline by the seal pipeline —

@@ -5,8 +5,6 @@ package node
 
 import (
 	"context"
-	"os"
-	"strconv"
 
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
@@ -24,10 +22,11 @@ const txLookupRepairInlineBlocks = 4096
 // since. A short range is repaired before it returns; a long one runs in the
 // background, off consensus, and the returned channel closes when it ends.
 // Call it after the tail tier's resolver is installed: blocks that tier
-// answers for are found there and left alone. N42_TXLOOKUP_REPAIR=0 skips it.
-func startTxLookupRepair(ctx context.Context, db kv.RwDB, head uint64) <-chan struct{} {
+// answers for are found there and left alone. off (config
+// txlookup_repair_off, CLI --txlookup.repair=false) skips it.
+func startTxLookupRepair(ctx context.Context, db kv.RwDB, head uint64, off bool) <-chan struct{} {
 	done := make(chan struct{})
-	if v, err := strconv.ParseBool(os.Getenv("N42_TXLOOKUP_REPAIR")); err == nil && !v {
+	if off {
 		close(done)
 		return done
 	}

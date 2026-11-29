@@ -94,6 +94,16 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.NodeCfg.ParallelEVM,
 	},
 	&cli.BoolFlag{
+		Name:     "txlookup.repair",
+		Usage:    "At startup, fill transaction-lookup rows that canonical blocks are missing (scans only blocks above the last completed repair; long scans run in the background)",
+		Category: "NODE",
+		Value:    true,
+		Action: func(_ *cli.Context, on bool) error {
+			DefaultConfig.NodeCfg.TxLookupRepairOff = !on
+			return nil
+		},
+	},
+	&cli.BoolFlag{
 		Name:        "state.qmdb-history",
 		Usage:       "Keep the QMDB full-history journal so eth_getProof serves verifiable proofs at any height from the journal start (QMDB chains; more disk; see docs/QMDB_HISTORICAL_PROOFS.md)",
 		Category:    "NODE",
