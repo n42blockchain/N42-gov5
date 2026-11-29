@@ -31,6 +31,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"golang.org/x/crypto/sha3"
 
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/internal/cscompact"
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/internal/txlookup"
@@ -312,6 +313,9 @@ func main() {
 					&cli.Uint64Flag{Name: "target", Usage: "Block number to set as last-committed", Required: true},
 				},
 				Action: func(c *cli.Context) error {
+					if err := refuseProfile1(c.String("datadir"), "ethexec reset-progress"); err != nil {
+						return err
+					}
 					logger := log2.New()
 					db, err := mdbx.NewMDBX(logger).
 						Path(c.String("datadir")).
@@ -1892,6 +1896,9 @@ func runVerifyIncremental(c *cli.Context) error {
 	endBlock := c.Uint64("end")
 	commitEvery := c.Uint64("commit-every")
 
+	if err := refuseProfile1(datadir, "ethexec unwind"); err != nil {
+		return err
+	}
 	if leavesDir == "" {
 		leavesDir = filepath.Join(datadir, "chain", "freezer")
 	}
@@ -2755,4 +2762,9 @@ func ethelBodyTxHashes(bodyData []byte) ([]types.Hash, error) {
 		out[i] = tx.Hash()
 	}
 	return out, nil
+}
+
+// refuseProfile1 is the AM41 offline-rollback guard; it runs before any write.
+func refuseProfile1(dir, tool string) error {
+	return offlineguard.RefuseOnProfile1(dir, tool)
 }
