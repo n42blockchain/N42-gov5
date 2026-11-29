@@ -252,8 +252,8 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		}
 	}
 
-	// AM43 W0: the proposer is authenticated and its JustifyQC verified.
-	e.observeFloorCert(proposal.Proposer, proposal.JustifyQC.View)
+	// AM43 W0: the proposer's signature over view and its JustifyQC verified.
+	e.observeFloorCert(proposal.Proposer, proposal.View, proposal.JustifyQC.View)
 
 	// HotStuff-2 safety rule.
 	if !e.roundState.IsSafeToVote(&proposal.JustifyQC) {

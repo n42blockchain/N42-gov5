@@ -80,13 +80,30 @@ func (e *ConsensusEngine) w0Need() int {
 	return 2*int(e.validatorSet().FaultTolerance()) + 1
 }
 
-// observeFloorCert records that member sender carried a verified certificate
-// of view certView (AM43 rule 1). Once 2f+1 distinct members other than this
-// node have reported, W0 is the highest view among their reports and the
-// floor becomes W0+2. The caller has authenticated sender and verified the
-// certificate. Caller must hold e.mu.
-func (e *ConsensusEngine) observeFloorCert(sender ValidatorIndex, certView ViewNumber) {
+// observeFloorCert records one W0 report (AM43 rule 1): member sender signed
+// a message for view signedView (a Timeout, or a proposal as proposer) that
+// carried a certificate (QC or TC) of view certView whose aggregate
+// signature verified. The caller has verified both.
+//
+// The report counts only if certView >= signedView-1. The certificate itself
+// is not covered by the sender's signature (a Timeout signs only its view),
+// so a relay can swap in an OLDER valid certificate; without this check that
+// lowers W0 below C_max-1 and the floor below a view this key may have voted
+// in. A correct member at view v entered it holding a certificate of at
+// least v-1, so its untouched reports pass; a swapped one is ignored and the
+// node waits for another report. The signed view is never used as W0 itself
+// (a faulty member can sign any view); only verified certificates raise it.
+//
+// Each member contributes its best counted report; once 2f+1 distinct
+// members other than this node have one, W0 is the highest of them and the
+// floor becomes W0+2. Caller must hold e.mu.
+func (e *ConsensusEngine) observeFloorCert(sender ValidatorIndex, signedView, certView ViewNumber) {
 	if !e.floorPending || sender == e.myIndex || !e.validatorSet().Contains(sender) {
+		return
+	}
+	if signedView > 0 && certView < signedView-1 {
+		log.Debug("hotstuff: W0 report ignored, certificate below the signed view - 1 (AM43)",
+			"sender", sender, "signedView", signedView, "certView", certView)
 		return
 	}
 	if prev, ok := e.w0Reports[sender]; !ok || certView > prev {
@@ -134,16 +151,20 @@ func (e *ConsensusEngine) observeFloorTimeout(timeout *TimeoutMessage) {
 	if !e.verifyTimeoutSignature(vs, timeout) {
 		return
 	}
-	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
-		return
+	// The best certificate whose aggregate verifies: the high QC, or the
+	// high TC when it is higher.
+	certView, ok := ViewNumber(0), false
+	if err := e.verifyEmbeddedQC(&timeout.HighQC); err == nil {
+		certView, ok = timeout.HighQC.View, true
 	}
-	certView := timeout.HighQC.View
-	if tc := timeout.HighTC; tc != nil && tc.View > certView {
+	if tc := timeout.HighTC; tc != nil && (!ok || tc.View > certView) {
 		if err := e.verifyTCWithSet(tc, e.resolveQCValidatorSet(tc.View, len(tc.Signers))); err == nil {
-			certView = tc.View
+			certView, ok = tc.View, true
 		}
 	}
-	e.observeFloorCert(timeout.Sender, certView)
+	if ok {
+		e.observeFloorCert(timeout.Sender, timeout.View, certView)
+	}
 }
 
 func itoa(v uint64) string {

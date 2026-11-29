@@ -216,7 +216,7 @@ func TestAM43W0CountsOnlyAuthenticatedOthers(t *testing.T) {
 	am43Cert(t, e, setup, 2, 0)
 	am43Cert(t, e, setup, 3, 0)
 	e.mu.Lock()
-	e.observeFloorCert(0, 9) // self
+	e.observeFloorCert(0, 9, 9) // self
 	e.mu.Unlock()
 	if _, pending := e.VoteFloor(); !pending {
 		t.Fatal("W0 established from a forged sender or from itself")
@@ -280,5 +280,51 @@ func TestAM43OperatorFloorZero(t *testing.T) {
 	v := e7aFollowerView(t, setup)
 	if !am43VotesAt(t, e, out, setup, v, GenesisQC(), 0xE0) {
 		t.Fatal("no vote with operator floor 0")
+	}
+}
+
+// am43Report feeds one Timeout(signedView) from sender carrying a QC of
+// certView to the W0 collection (0 = genesis QC).
+func am43Report(t *testing.T, e *ConsensusEngine, setup *testSetup, sender int, signedView, certView ViewNumber) {
+	t.Helper()
+	qc := GenesisQC()
+	if certView > 0 {
+		qc = buildPaperTestQC(t, setup, certView, types.Hash{0x60, byte(certView)}).Clone()
+	}
+	tm := am38Timeout(setup, e, signedView, sender, qc)
+	e.mu.Lock()
+	e.observeFloorTimeout(tm)
+	e.mu.Unlock()
+}
+
+// W0 integrity: a report counts only with a verified certificate of at
+// least its signed view - 1; each member counts once with its best report;
+// the floor is the highest counted certificate + 2.
+func TestAM43W0ReportIntegrity(t *testing.T) {
+	setup := newTestSetup(t, 4) // 2f+1 = 3 other members
+	base, _ := newTestServiceWithDB(t, setup)
+	e, _ := am43Start(t, setup, base, -1)
+	pending := func() bool { _, p := e.VoteFloor(); return p }
+
+	// Relay-swapped older QC: valid, but below the signed view - 1.
+	am43Report(t, e, setup, 1, 9, 3)
+	// A faulty member signs a huge view with an old certificate.
+	am43Report(t, e, setup, 2, 1_000_000, 4)
+	// Duplicate counted reports from one member count once.
+	am43Report(t, e, setup, 3, 6, 5)
+	am43Report(t, e, setup, 3, 7, 6)
+	am43Report(t, e, setup, 3, 6, 5)
+	if !pending() {
+		t.Fatal("W0 established from ignored or duplicate reports")
+	}
+	// Member 1's untouched report arrives: counted.
+	am43Report(t, e, setup, 1, 9, 8)
+	if !pending() {
+		t.Fatal("W0 established from two members")
+	}
+	// Member 2 with a consistent report; its huge signed view is not W0.
+	am43Report(t, e, setup, 2, 5, 4)
+	if floor, p := e.VoteFloor(); p || floor != 10 {
+		t.Fatalf("floor %d pending %v, want 10 (max counted cert 8 + 2)", floor, p)
 	}
 }
