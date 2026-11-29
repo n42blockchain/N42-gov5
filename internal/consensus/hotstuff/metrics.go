@@ -70,14 +70,15 @@ var (
 	metricCommitVotes  = prometheus.GetOrCreateCounter("hotstuff_commit_votes", true)
 )
 
-// metricVoteRefusedTimedOut counts votes this node refused to cast because it
-// had already sent a Timeout for the view (E7a), by refused step: prepare
+// metricVoteRefused counts votes this node refused to cast, by reason --
+// timed_out_view (E7a: it had already sent a Timeout for the view),
+// vote_floor / vote_floor_pending (AM43) -- and refused step: prepare
 // (Round-1 vote), commit (CommitVote, including the leader's self commit-vote
 // with its PrepareQC), resend (the Round-1 re-send on a repeat timeout),
 // propose (a leader's proposal, its Round-1 commitment).
-func metricVoteRefusedTimedOut(round string) prometheus.Counter {
+func metricVoteRefused(reason, round string) prometheus.Counter {
 	return prometheus.GetOrCreateCounter(fmt.Sprintf(
-		`hotstuff_votes_refused_total{reason="timed_out_view",round=%q}`, round))
+		`hotstuff_votes_refused_total{reason=%q,round=%q}`, reason, round))
 }
 
 // Per-view stage latencies of committed views, in seconds (Prometheus base

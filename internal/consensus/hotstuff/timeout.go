@@ -181,6 +181,9 @@ func (e *ConsensusEngine) processTimeout(timeout *TimeoutMessage) error {
 // verified signatures. own marks this node's own signature.
 func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) error {
 	view := e.roundState.CurrentView()
+	if !own {
+		e.observeFloorTimeout(timeout) // AM43 W0; a no-op unless collecting
+	}
 
 	if !certViewValid(timeout.View) {
 		return &InvalidTCError{View: timeout.View, Reason: errCertViewOverflow}
