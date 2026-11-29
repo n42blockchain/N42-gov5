@@ -351,6 +351,8 @@ func TestDeferredCatchUpHistoryUnwindRestoresStaged(t *testing.T) {
 // and is killed at random points several times; the parent then finishes it
 // and byte-compares the tables with the inline reference.
 func TestDeferredCatchUpHistoryBackfillHelper(t *testing.T) {
+	// The database directory belongs to the parent test (its t.TempDir);
+	// the child creates no directory of its own.
 	dir := os.Getenv("N42_GAP_BACKFILL_CHILD_DB")
 	if dir == "" {
 		t.Skip("subprocess helper")
@@ -394,10 +396,20 @@ func TestDeferredCatchUpHistorySIGKILLResumes(t *testing.T) {
 	bc.Close()
 	db.Close()
 
+	// The parent owns every directory: the child gets the database path and
+	// a TMPDIR inside the parent's t.TempDir, and must leave the latter
+	// empty, so a SIGKILLed child can never leak into the shared /tmp.
+	childTmp := t.TempDir()
+	defer func() {
+		left, err := os.ReadDir(childTmp)
+		require.NoError(t, err)
+		require.Empty(t, left, "child process left files in its TMPDIR")
+	}()
+
 	kills := 0
 	for round, delay := range []time.Duration{40, 120, 60, 200, 90, 150, 70} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestDeferredCatchUpHistoryBackfillHelper$", "-test.v")
-		cmd.Env = append(os.Environ(), "N42_GAP_BACKFILL_CHILD_DB="+dir)
+		cmd.Env = append(os.Environ(), "N42_GAP_BACKFILL_CHILD_DB="+dir, "TMPDIR="+childTmp, "GOTMPDIR="+childTmp)
 		pr, pw, err := os.Pipe()
 		require.NoError(t, err)
 		cmd.Stdout, cmd.Stderr = pw, pw

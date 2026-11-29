@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
@@ -106,6 +107,9 @@ func EncodeStagedBlock(accounts, storage *ChangeSet) []byte {
 	}
 	buf := make([]byte, 0, size)
 	for _, cs := range []*ChangeSet{accounts, storage} {
+		// The writer collects changes from a map: sort (as EncodeAccounts /
+		// EncodeStorage do) so a block's staged row is one byte string.
+		sort.Sort(cs)
 		buf = binary.AppendUvarint(buf, uint64(len(cs.Changes)))
 		for _, c := range cs.Changes {
 			buf = append(buf, c.Key...)
