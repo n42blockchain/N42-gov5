@@ -280,6 +280,12 @@ func ProcessExecutionBlockStart(parentBeaconRoot *types.Hash, chainConfig *param
 //
 // Must be called BEFORE transaction execution, after ProcessBeaconBlockRoot.
 func ProcessPragueBlockStart(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header) error {
+	return ProcessPragueBlockStartWithWriter(chainConfig, ibs, header, state.NewNoopWriter())
+}
+
+// ProcessPragueBlockStartWithWriter is ProcessPragueBlockStart finalizing the
+// EIP-2935 write through the supplied writer.
+func ProcessPragueBlockStartWithWriter(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, writer state.StateWriter) error {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil
 	}
@@ -300,10 +306,10 @@ func ProcessPragueBlockStart(chainConfig *params.ChainConfig, ibs *state.IntraBl
 	}
 	if rules.IsGlamsterdam {
 		historySystemCall(registry.historyStorage, chainConfig, ibs, header)
-		return ibs.FinalizeTx(rules, state.NewNoopWriter())
+		return ibs.FinalizeTx(rules, writer)
 	}
 	vm.StoreParentBlockHash(ibs, headerNumber.Uint64()-1, header.ParentHash)
-	return ibs.FinalizeTx(rules, state.NewNoopWriter())
+	return ibs.FinalizeTx(rules, writer)
 }
 
 // historySystemCall makes the EIP-2935 system call the way geth's

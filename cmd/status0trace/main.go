@@ -149,7 +149,23 @@ func main() {
 	noAms := flag.Bool("pre-amsterdam", false, "counterfactual: disable Amsterdam rules")
 	noOsaka := flag.Bool("pre-osaka", false, "counterfactual: disable Osaka and Amsterdam rules")
 	level := flag.Int("level", -1, "fork ladder: 0 London, 1 +Shanghai, 2 +Cancun, 3 +Prague, 4 +Osaka, 5 +Amsterdam")
+	prestate := flag.String("prestate", "", "write a self-contained re-execution sample for the first (block, idx) of -list to this JSON file, then verify it from the file alone")
+	verify := flag.String("verify", "", "re-execute a sample JSON from its content alone (no database) and compare")
 	flag.Parse()
+	if *verify != "" {
+		raw, err := os.ReadFile(*verify)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		msg, err := verifySample(raw)
+		if err != nil {
+			fmt.Println("VERIFY FAIL:", msg, "|", err)
+			os.Exit(2)
+		}
+		fmt.Println("VERIFY OK:", msg)
+		return
+	}
 	if os.Getenv("S0_DB_ONLYCFG") != "" {
 		dumpCfg(*target)
 		return
@@ -228,6 +244,26 @@ func main() {
 		}
 		if j, err := json.Marshal(cfg); err == nil {
 			fmt.Fprintln(os.Stderr, "CONFIG", string(j))
+		}
+		if *prestate != "" {
+			k := order[0]
+			smp, err := capture(tx, cfg, k.blk, k.idx)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "capture:", err)
+				os.Exit(1)
+			}
+			raw, err := writeSample(*prestate, smp)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			msg, err := verifySample(raw)
+			if err != nil {
+				fmt.Println("SELF-CONSISTENCY FAIL:", msg, "|", err)
+				os.Exit(2)
+			}
+			fmt.Println("SELF-CONSISTENCY OK:", msg)
+			return nil
 		}
 		for _, n := range blocks {
 			blk, err := rawdb.ReadBlockByNumber(tx, n)
