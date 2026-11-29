@@ -6,6 +6,7 @@ package hotstuff
 import (
 	"testing"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -27,9 +28,10 @@ func am38RecertProposal(outs []EngineOutput) *Proposal {
 // proposal justifies with the lock read at proposal time, QC(P, q), so
 // justify.view < header.view fails at every honest voter.
 //
-// This test documents the current behaviour: the leader proposes B anyway
-// and the voter refuses it under reason="header_view"; the view can only
-// time out.
+// The voters' refusal is the rule; the leader must not spend its view on
+// it. onBlockReady drops B (the lock is read there, after the adoption),
+// the phase stays WaitingForProposal, and the fresh block the leader seals
+// for this view (header view v) is proposed with justify QC(P, q) and voted.
 func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 	const (
 		view       ViewNumber = 6 // the re-proposing leader's view
@@ -81,39 +83,97 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			}
 			drainOutputs(out)
 
-			// The re-proposal reaches the engine after the lock moved.
+			// The re-proposal reaches the engine after the lock moved: dropped.
+			before := metricProposalHeaderView.Get()
 			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: b}); err != nil {
 				t.Fatalf("onBlockReady: %v", err)
 			}
-			proposal := am38RecertProposal(drainOutputs(out))
-			if proposal == nil {
-				t.Fatal("leader did not propose B")
+			if p := am38RecertProposal(drainOutputs(out)); p != nil {
+				t.Fatalf("leader proposed B (justify view %d, header view %d): no honest voter can vote it", p.JustifyQC.View, headerView)
 			}
-			if proposal.JustifyQC.View != recert || proposal.JustifyQC.BlockHash != parent {
-				t.Fatalf("proposal justify = (view %d, %x), want QC(P, %d)", proposal.JustifyQC.View, proposal.JustifyQC.BlockHash[:2], recert)
+			if metricProposalHeaderView.Get()-before != 1 {
+				t.Fatal("hotstuff_proposal_header_view_total not counted")
+			}
+			if ph := e.roundState.Phase(); ph != PhaseWaitingForProposal {
+				t.Fatalf("phase %v after the drop, want WaitingForProposal", ph)
 			}
 
-			// An honest voter refuses it: justify view >= header view.
-			voter, vout := newP1Engine(t, setup, sender)
-			voter.mu.Lock()
-			if err := voter.advanceToView(view); err != nil {
-				t.Fatal(err)
-			}
-			voter.mu.Unlock()
-			drainOutputs(vout)
-			if err := p1Deliver(voter, MsgProposal, proposal); err != nil {
+			// Had it gone out, an honest voter would refuse it.
+			voter, vout := am38RecertVoter(t, setup, sender, view)
+			if err := p1Deliver(voter, MsgProposal, p1Proposal(setup, p1TestIdentity, view, b, p1VoteQC(t, setup, p1TestIdentity, recert, parent), leader)); err != nil {
 				t.Fatalf("voter: %v", err)
 			}
-			before := refusedCount("header_view")
+			refusedBefore := refusedCount("header_view")
 			voter.noteProfile1HeaderView(b, headerView) // the vote-time header check
 			p1Event(t, voter, EventBlockImported, parent, types.Hash{})
 			p1Event(t, voter, EventBlockChecked, b, parent)
 			if n := p1Votes(vout, MsgVote); n != 0 {
 				t.Fatalf("voter cast %d votes for an out-of-range re-proposal", n)
 			}
-			if refusedCount("header_view")-before != 1 {
+			if refusedCount("header_view")-refusedBefore != 1 {
 				t.Fatal("header_view refusal not counted")
 			}
+
+			// The fresh block for this view goes out and is voted.
+			fresh := types.Hash{0xF1, byte(recert)}
+			e.noteProfile1HeaderView(fresh, view)
+			e.rememberImported(fresh, parent)
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: fresh}); err != nil {
+				t.Fatalf("onBlockReady(fresh): %v", err)
+			}
+			proposal := am38RecertProposal(drainOutputs(out))
+			if proposal == nil || proposal.BlockHash != fresh {
+				t.Fatal("leader did not propose the fresh block")
+			}
+			if proposal.JustifyQC.View != recert || proposal.JustifyQC.BlockHash != parent {
+				t.Fatalf("fresh justify = (view %d, %x), want QC(P, %d)", proposal.JustifyQC.View, proposal.JustifyQC.BlockHash[:2], recert)
+			}
+			voter2, vout2 := am38RecertVoter(t, setup, sender, view)
+			if err := p1Deliver(voter2, MsgProposal, proposal); err != nil {
+				t.Fatalf("voter: %v", err)
+			}
+			p1Event(t, voter2, EventBlockImported, parent, types.Hash{})
+			p1Event(t, voter2, EventBlockChecked, fresh, parent)
+			if n := p1Votes(vout2, MsgVote); n != 1 {
+				t.Fatalf("voter cast %d votes for the fresh block, want 1", n)
+			}
 		})
+	}
+}
+
+// am38RecertVoter is a profile-1 validator at view.
+func am38RecertVoter(t *testing.T, setup *testSetup, idx int, view ViewNumber) (*ConsensusEngine, chan EngineOutput) {
+	t.Helper()
+	v, out := newP1Engine(t, setup, idx)
+	v.mu.Lock()
+	err := v.advanceToView(view)
+	v.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainOutputs(out)
+	return v, out
+}
+
+// Seal records the header view of this node's own profile-1 block, which
+// onBlockReady reads back.
+func TestAM38SealRecordsHeaderView(t *testing.T) {
+	f := newP1Fixture(t)
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	const view = 3
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+
+	parent := f.chainOf(1)[1]
+	results := make(chan block.IBlock, 1)
+	if err := f.hs.Seal(f.chain, block.NewBlock(f.child(parent, view, nil), nil), results, make(chan struct{})); err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	sealed := <-results
+	if v, ok := e.profile1HeaderView(sealed.Hash()); !ok || v != view {
+		t.Fatalf("recorded header view = (%d, %v), want (%d, true)", v, ok, view)
 	}
 }

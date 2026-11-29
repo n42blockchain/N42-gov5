@@ -41,7 +41,8 @@ func (e *ConsensusEngine) profile1() bool { return e.p1Set != nil }
 
 // noteProfile1HeaderView records the view a checked block header carries
 // (AM38 item 6). Called by the vote-time header check, which every
-// profile-1 block passes before the engine hears it was checked.
+// profile-1 block passes before the engine hears it was checked, and by
+// Seal for this node's own blocks (read back by onBlockReady).
 func (e *ConsensusEngine) noteProfile1HeaderView(blockHash types.Hash, view ViewNumber) {
 	e.p1HeaderMu.Lock()
 	defer e.p1HeaderMu.Unlock()

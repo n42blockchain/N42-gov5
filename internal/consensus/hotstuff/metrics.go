@@ -63,6 +63,12 @@ var (
 	// happening upstream.
 	metricProposalSelfJustify = prometheus.GetOrCreateCounter("hotstuff_proposal_self_justify_total", false)
 
+	// AM38 item 6: a profile-1 sealed block dropped at proposal time because
+	// its header view is outside (justify view, proposal view] -- the lock
+	// moved to a QC at or above the header view (the parent re-certified)
+	// after the miner's re-proposal gate let the block through.
+	metricProposalHeaderView = prometheus.GetOrCreateCounter("hotstuff_proposal_header_view_total", false)
+
 	// Vote counts of the last committed view (gauges).
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)
 	metricCommitVotes  = prometheus.GetOrCreateCounter("hotstuff_commit_votes", true)
