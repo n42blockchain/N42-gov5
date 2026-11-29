@@ -893,6 +893,9 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 		if err := rawdb.CheckHistoricalState(uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
 			return err
 		}
+		if err := plainStateGapRefusal(t, uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
+			return err
+		}
 		stateReader := state.NewPlainState(t, uint256ToUint64OrZero(baseHeader.Number64()))
 		ibs = state.New(stateReader)
 		return nil
