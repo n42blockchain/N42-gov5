@@ -2435,8 +2435,9 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 }
 
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
-// (or pending collection), raised by the operator floor, never lowered by
-// it; with no journal and no operator floor the node collects W0 first.
+// (or abstention), raised by the operator floor, never lowered by it; with
+// no journal and no operator floor the node abstains (interim rule: no
+// network floor source until a signed status extension exists).
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4).
 func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
@@ -2453,7 +2454,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		return nil
 	}
 	if s.operatorVoteFloor == nil {
-		ce.StartVoteFloorCollection()
+		ce.StartNoJournalAbstain()
 	}
 	ce.mu.Lock()
 	st := ce.snapshotState()

@@ -68,12 +68,12 @@ type ConsensusState struct {
 	// field of the v2 record; a record without it decodes as zero.
 	HighestTimeoutView ViewNumber
 
-	// VoteFloor is the AM43 vote floor: no vote in a view <= it. Taken as
-	// W0+2 by a node that started without a journal, or from the operator
-	// knob. VoteFloorPending marks a node that started without a journal and
-	// has not learned W0 yet: it casts no vote at all, and a restart resumes
-	// the collection instead of treating the record as a full journal. Both
-	// are optional trailing fields after HighestTimeoutView.
+	// VoteFloor is the AM43 vote floor: no vote in a view <= it, taken from
+	// the operator knob (--consensus.vote-floor). VoteFloorPending marks a
+	// node that started without a journal and without the knob: it abstains
+	// (no vote at all), and a restart without the knob keeps abstaining
+	// instead of treating the record as a full journal. Both are optional
+	// trailing fields after HighestTimeoutView.
 	VoteFloor        ViewNumber
 	VoteFloorPending bool
 
@@ -209,8 +209,8 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	if prev.HighestTimeoutView > merged.HighestTimeoutView {
 		merged.HighestTimeoutView = prev.HighestTimeoutView
 	}
-	// AM43: the floor only rises; an established floor ends a pending
-	// collection, so a stale pending snapshot cannot re-open it.
+	// AM43: the floor only rises; an established floor ends an abstention,
+	// so a stale abstaining snapshot cannot re-open it.
 	if prev.VoteFloor > merged.VoteFloor {
 		merged.VoteFloor = prev.VoteFloor
 	}
