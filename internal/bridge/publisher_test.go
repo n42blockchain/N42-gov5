@@ -27,6 +27,7 @@ import (
 	"github.com/n42blockchain/N42/common"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/params"
 )
 
 // scriptedChain is a minimal IBlockChain mock for publisher tests.
@@ -57,6 +58,10 @@ func (c *scriptedChain) appendBlocks(n int) {
 		c.appendBlock()
 	}
 }
+
+// Config returns nil: the scripted chain is not a profile-1 chain, so
+// verifyHeaderChainFor takes the plain verification path.
+func (c *scriptedChain) Config() *params.ChainConfig { return nil }
 
 func (c *scriptedChain) CurrentBlock() block.IBlock {
 	c.mu.Lock()
