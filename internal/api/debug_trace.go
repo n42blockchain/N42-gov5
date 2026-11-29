@@ -174,6 +174,9 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 		if err := rawdb.CheckHistoricalState(blockNum); err != nil {
 			return err
 		}
+		if err := plainStateGapRefusal(t, blockNum); err != nil {
+			return err
+		}
 		stateReader := state.NewPlainState(t, blockNum)
 		ibs = state.New(stateReader)
 		return nil
@@ -418,6 +421,9 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 		if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
 			return err
 		}
+		if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
+			return err
+		}
 		stateReader := state.NewPlainState(t, headerNumber.Uint64())
 		ibs = state.New(stateReader)
 		return nil
@@ -570,6 +576,9 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 		var ibs *state.IntraBlockState
 		err = s.api.Database().View(ctx, func(t kv.Tx) error {
 			if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
+				return err
+			}
+			if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
 				return err
 			}
 			stateReader := state.NewPlainState(t, headerNumber.Uint64())

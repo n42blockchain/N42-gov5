@@ -10,6 +10,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/syncanchor"
 )
 
 // rejectBadBlock reports whether a block or its parent is already known bad.
@@ -70,6 +71,9 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 	// reconfigurations. Verify/execute of a single sequential block is equivalent
 	// to the batch; only the ordering relative to engine advancement changes.
 	notifier := s.cfg.blockImportNotifier
+	if release := s.deferCatchUpHistory(blocks); release != nil {
+		defer release()
+	}
 	stopPrewarm := s.prewarmCatchUpHeaders(blocks)
 	defer stopPrewarm()
 	total, start := 0, 0
@@ -140,4 +144,31 @@ func (s *Service) prewarmCatchUpHeaders(blocks []block.IBlock) (wait func()) {
 		p.PrewarmHeaders(headers)
 	}()
 	return func() { <-done }
+}
+
+// catchUpDeferHistoryMinBlocks is the smallest catch-up batch that defers its
+// history: a node a few blocks behind is effectively at the head, and its
+// history should stay inline.
+const catchUpDeferHistoryMinBlocks = 16
+
+// catchUpHistoryDeferrer is implemented by a chain that can stage the
+// changesets and history of a range catch-up (--sync.defer-history).
+type catchUpHistoryDeferrer interface {
+	DeferHistoryForCatchUp() (release func())
+}
+
+// deferCatchUpHistory asks the chain to defer history for this batch. Only an
+// anchor-enforced range catch-up qualifies: its blocks are authenticated by a
+// CommitQC, so they are final and the deferral never meets a reorg in the
+// common case (an unwind still restores staged rows first). Returns nil when
+// the batch does not qualify or the feature is off.
+func (s *Service) deferCatchUpHistory(blocks []block.IBlock) (release func()) {
+	if len(blocks) < catchUpDeferHistoryMinBlocks || syncanchor.Current() != syncanchor.Enforce {
+		return nil
+	}
+	d, ok := s.cfg.chain.(catchUpHistoryDeferrer)
+	if !ok {
+		return nil
+	}
+	return d.DeferHistoryForCatchUp()
 }

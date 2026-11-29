@@ -129,6 +129,12 @@ var nodeFlg = []cli.Flag{
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.QMDBUndoWindow,
 	},
+	&cli.BoolFlag{
+		Name:        "sync.defer-history",
+		Usage:       "During anchor-enforced range catch-up, defer changesets and history index to a background backfill (historical state refused until it completes)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncDeferHistory,
+	},
 }
 
 var rpcFlags = []cli.Flag{

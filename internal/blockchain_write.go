@@ -252,6 +252,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		dChgTruncate time.Duration
 		dChgSets     time.Duration
 		dChgHistory  time.Duration
+		// histStaged: this block's changesets went to ChangeSetStaged
+		// (deferred catch-up history).
+		histStaged bool
 		dRoot2       time.Duration
 		dQMDBFlush   time.Duration
 		dQMDBMeta    time.Duration
@@ -386,14 +389,43 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			if err := changeset.Truncate(tx, blockNumber.Uint64()); err != nil {
 				return fmt.Errorf("truncating stale changesets for block %d failed: %w", blockNumber.Uint64(), err)
 			}
+			if err := changeset.TruncateStaged(tx, blockNumber.Uint64()); err != nil {
+				return fmt.Errorf("truncating stale staged changesets for block %d failed: %w", blockNumber.Uint64(), err)
+			}
 			dChgTruncate = time.Since(tSub)
 			tSub = time.Now()
-			if err := stateWriter.WriteChangeSets(); err != nil {
+			// Range catch-up with deferred history: one staged row instead of
+			// the DupSort changeset rows and the index update. Node-local; the
+			// background backfill restores both (see changeset.staged.go).
+			csw := plainWriter.ChangeSetWriter()
+			histStaged = csw != nil && bc.catchUpHistoryDeferred()
+			if histStaged {
+				if err := csw.WriteStagedChangeSets(); err != nil {
+					return fmt.Errorf("staging changesets for block %d failed: %w", blockNumber.Uint64(), err)
+				}
+			} else if err := stateWriter.WriteChangeSets(); err != nil {
 				return fmt.Errorf("writing changesets for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dChgSets = time.Since(tSub)
 			tSub = time.Now()
-			if err := stateWriter.WriteHistory(); err != nil {
+			// The index is built in block order: once a block's index update
+			// is deferred, every later one is too until the backfill clears
+			// the lag marker (only when the index is maintained inline here).
+			lagging := false
+			if !state.HistoryIndexDisabled() && !state.HistoryIndexDeferred() {
+				lagging = histStaged
+				if !lagging {
+					_, lagging, err = changeset.ReadHistoryLag(tx)
+					if err != nil {
+						return fmt.Errorf("reading history lag for block %d failed: %w", blockNumber.Uint64(), err)
+					}
+				}
+			}
+			if lagging {
+				if err := changeset.ExtendHistoryLag(tx, blockNumber.Uint64()); err != nil {
+					return fmt.Errorf("recording deferred history for block %d failed: %w", blockNumber.Uint64(), err)
+				}
+			} else if err := stateWriter.WriteHistory(); err != nil {
 				return fmt.Errorf("writing history for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dChgHistory = time.Since(tSub)
@@ -732,6 +764,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		// by this is the amplification per changed account.
 		if nAccts > 0 || nSlots > 0 {
 			fields = append(fields, "accts", nAccts, "slots", nSlots)
+		}
+		if histStaged {
+			fields = append(fields, "histDeferred", true)
 		}
 		if dTotal >= slowBlockThreshold {
 			log.Info("blockwrite phases", fields...)

@@ -23,6 +23,7 @@ package sync
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 
 	libp2pcore "github.com/libp2p/go-libp2p/core"
 	"github.com/pkg/errors"
@@ -33,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/p2ptypes"
 	"github.com/n42blockchain/N42/internal/snapshot"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -52,6 +54,12 @@ func (s *Service) snapshotInfoRPCHandler(ctx context.Context, msg interface{}, s
 	resp := &sync_pb.SnapshotInfoResponse{}
 
 	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
+		// Deferred catch-up history: snapshot ranges are served from the
+		// history index, which is incomplete until the backfill finishes.
+		// Advertise nothing rather than a snapshot this node cannot serve.
+		if gap, err := changeset.ReadHistoryGap(tx); err != nil || gap.Active {
+			return err
+		}
 		snapshots, err := snapshot.ListSnapshots(tx)
 		if err != nil {
 			return err
@@ -109,6 +117,9 @@ func (s *Service) snapshotAccountRangeRPCHandler(ctx context.Context, msg interf
 	resp := &sync_pb.CompressedBatchResponse{}
 
 	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
+		if err := refuseDuringHistoryGap(tx); err != nil {
+			return err
+		}
 		// Validate snapshot exists.
 		m, err := snapshot.LoadSnapshot(tx, req.SnapshotBlock)
 		if err != nil {
@@ -200,6 +211,9 @@ func (s *Service) snapshotStorageRangeRPCHandler(ctx context.Context, msg interf
 	resp := &sync_pb.CompressedBatchResponse{}
 
 	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
+		if err := refuseDuringHistoryGap(tx); err != nil {
+			return err
+		}
 		m, err := snapshot.LoadSnapshot(tx, req.SnapshotBlock)
 		if err != nil {
 			return err
@@ -284,6 +298,12 @@ func (s *Service) changeSetRangeRPCHandler(ctx context.Context, msg interface{},
 	}
 
 	if err := s.cfg.chain.DB().View(ctx, func(tx kv.Tx) error {
+		// Staged (deferred) changesets are not in AccountChangeSet yet.
+		if sFrom, sTo, ok, err := changeset.StagedRange(tx); err != nil {
+			return err
+		} else if ok && req.FromBlock <= sTo && toBlock > sFrom {
+			return fmt.Errorf("%w: changesets %d-%d are being backfilled", changeset.ErrHistoryNotYetAvailable, sFrom, sTo)
+		}
 		entries, err := snapshot.ReadAccountChangeSets(tx, req.FromBlock, toBlock, 8192)
 		if err != nil {
 			return err
@@ -316,5 +336,19 @@ func (s *Service) changeSetRangeRPCHandler(ctx context.Context, msg interface{},
 		return err
 	}
 	closeStream(stream)
+	return nil
+}
+
+// refuseDuringHistoryGap refuses a snapshot range while deferred catch-up
+// history is being backfilled: the as-of walk would read an incomplete index
+// and serve wrong values.
+func refuseDuringHistoryGap(tx kv.Tx) error {
+	gap, err := changeset.ReadHistoryGap(tx)
+	if err != nil {
+		return err
+	}
+	if gap.Active {
+		return fmt.Errorf("%w: blocks %d-%d are being backfilled", changeset.ErrHistoryNotYetAvailable, gap.From, gap.To)
+	}
 	return nil
 }
