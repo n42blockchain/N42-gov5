@@ -88,6 +88,12 @@ type HistoryGapBackfiller struct {
 	mu      sync.Mutex
 	started bool
 
+	// rate caps the backfill at this many blocks per second, separately for
+	// the restore and the index phase (0 = unthrottled); paceNext is when
+	// the pacer allows the next step (loop goroutine only).
+	rate     float64
+	paceNext time.Time
+
 	// progress (loop goroutine only)
 	running   bool
 	startedAt time.Time
@@ -110,6 +116,51 @@ func NewHistoryGapBackfiller(db kv.RwDB, busy func() bool) *HistoryGapBackfiller
 		stagedBatch: 16, foldBatch: 256,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
+}
+
+// SetRate bounds the backfill to blocksPerSec blocks per second in each of
+// its two phases (restoring staged changesets, then indexing them), so a
+// production node can cap the IO it spends; 0 leaves it unthrottled. Call
+// before Start.
+func (b *HistoryGapBackfiller) SetRate(blocksPerSec float64) {
+	if blocksPerSec < 0 {
+		blocksPerSec = 0
+	}
+	b.rate = blocksPerSec
+	if blocksPerSec > 0 {
+		// About one second of work per index fold, so the pacing stays smooth
+		// instead of one 256-block burst followed by a long sleep.
+		fb := uint64(blocksPerSec)
+		if fb < 1 {
+			fb = 1
+		}
+		if fb < b.foldBatch {
+			b.foldBatch = fb
+		}
+		if sb := int(blocksPerSec); sb < b.stagedBatch {
+			if sb < 1 {
+				sb = 1
+			}
+			b.stagedBatch = sb
+		}
+	}
+}
+
+// paceDelay returns how long to wait after a step that started at start and
+// processed n blocks, so that the average rate since the pacer last caught
+// up stays at or below b.rate. Without a rate it is zero.
+func (b *HistoryGapBackfiller) paceDelay(start, now time.Time, n int) time.Duration {
+	if b.rate <= 0 || n <= 0 {
+		return 0
+	}
+	if b.paceNext.Before(start) {
+		b.paceNext = start // idle time is not banked as credit
+	}
+	b.paceNext = b.paceNext.Add(time.Duration(float64(n) / b.rate * float64(time.Second)))
+	if d := b.paceNext.Sub(now); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // Start launches the background loop.
@@ -178,8 +229,9 @@ func (b *HistoryGapBackfiller) runUntilIdle() {
 		if !b.running {
 			b.running, b.startedAt, b.startGap, b.restored, b.folded = true, time.Now(), gap, 0, 0
 			b.lastLog = b.startedAt
-			log.Info("history backfill started", "from", gap.From, "to", gap.To)
+			log.Info("history backfill started", "from", gap.From, "to", gap.To, "rateBlocksPerSec", b.rate)
 		}
+		stepStart := time.Now()
 		n, err := b.Step()
 		if err != nil {
 			log.Warn("history backfill step failed; will retry", "err", err)
@@ -194,10 +246,14 @@ func (b *HistoryGapBackfiller) runUntilIdle() {
 		if n == 0 {
 			return // nothing this step could do (e.g. waiting for the head)
 		}
+		wait := b.pause
+		if d := b.paceDelay(stepStart, time.Now(), n); d > wait {
+			wait = d
+		}
 		select {
 		case <-b.ctx.Done():
 			return
-		case <-time.After(b.pause):
+		case <-time.After(wait):
 		}
 	}
 }

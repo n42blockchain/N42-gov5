@@ -207,8 +207,8 @@ type Node struct {
 	// (--sync.defer-history). Always started: a gap left by an earlier run
 	// must complete even when the flag is now off.
 	historyGapBackfiller *internal.HistoryGapBackfiller
-	historyExpirer    *HistoryExpirer
-	snapshotMgr       *snapshot.Manager
+	historyExpirer       *HistoryExpirer
+	snapshotMgr          *snapshot.Manager
 
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
@@ -2254,6 +2254,7 @@ func (n *Node) Start() error {
 	// competing for the same MDBX write lock -- is what this mode measures.
 	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 		n.historyGapBackfiller = internal.NewHistoryGapBackfiller(n.db, realBC.CatchUpHistoryDeferralActive)
+		n.historyGapBackfiller.SetRate(float64(n.config.NodeCfg.SyncHistoryBackfillRate))
 		n.historyGapBackfiller.Start()
 	}
 
