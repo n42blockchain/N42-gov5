@@ -431,3 +431,42 @@ func TestDecideTopicValidator(t *testing.T) {
 		t.Fatalf("commits %v, want b1 once", chain.committed)
 	}
 }
+
+type vtfSelfP2P struct {
+	P2PPublisher
+	id peer.ID
+}
+
+func (p vtfSelfP2P) PeerID() peer.ID { return p.id }
+
+// An ordinary publish does not set m.Local: this node's own Timeout, judged
+// after a TC it completed moved the view, is recognised by ReceivedFrom and
+// accepted, while the same stale message from another peer is ignored.
+func TestConsensusTopicValidatorOwnPublishAfterViewMoved(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.SetProfile1(setup.vs)
+	e.mu.Lock()
+	if err := e.advanceToView(20); err != nil {
+		e.mu.Unlock()
+		t.Fatal(err)
+	}
+	e.mu.Unlock()
+	s := vtfService(t, e)
+	s.p2p = vtfSelfP2P{id: "self"}
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
+
+	tm := &TimeoutMessage{View: 18, HighQC: GenesisQC(), Sender: 0,
+		Signature: setup.keys[0].Sign(e.timeoutSigningMessage(18)).Marshal()}
+	data := vtfGossip(t, &ConsensusMsg{Type: MsgTimeout, Payload: tm})
+	own := vtfPubsubMsg(data, false)
+	own.ReceivedFrom = "self"
+	if r := val(context.Background(), "self", own); r != pubsub.ValidationAccept {
+		t.Fatalf("own Timeout after the view moved: %v, want accept", r)
+	}
+	other := vtfPubsubMsg(data, false)
+	other.ReceivedFrom = "other"
+	if r := val(context.Background(), "other", other); r == pubsub.ValidationAccept {
+		t.Fatal("a stale Timeout from another peer was accepted")
+	}
+}
