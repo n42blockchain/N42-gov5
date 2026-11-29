@@ -150,6 +150,14 @@ func checkQMDBLeaderSealParent(tx kv.Tx, blockNumber uint64, parentHash types.Ha
 // (HeaderGasUsed); under deferred execution it is stored with the block's
 // result.
 func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64) (status WriteStatus, retErr error) {
+	return bc.writeBlockWithStateFold(blk, receipts, ibs, nopay, blockGas, nil)
+}
+
+// writeBlockWithStateFold is writeBlockWithState that, given a range
+// catch-up fold, also moves the canonical head to the block certified by this
+// block's header CommitQC inside the same write transaction
+// (catchup_commit_fold.go). The caller runs finishHeaderCommitFold after.
+func (bc *BlockChain) writeBlockWithStateFold(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64, fold *headerCommitFold) (status WriteStatus, retErr error) {
 	concreteBlock, err := requireConcreteBlock(blk, "unexpected block type")
 	if err != nil {
 		return NonStatTy, err
@@ -236,12 +244,18 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		dQMDBMeta    time.Duration
 		dSnapshot    time.Duration
 		dPost        time.Duration
+		// Canonical move folded in from the header CommitQC (range catch-up).
+		dCanon time.Duration
 		// Distinct accounts and slots the block changed, captured inside the
 		// write closure so the log line outside it can report them.
 		nAccts int
 		nSlots int
 	)
 
+	if fold != nil {
+		// Before the writer is taken: never wait on consensus while holding it.
+		fold.await()
+	}
 	if err := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		if traceNativeCommit {
@@ -626,6 +640,13 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 				}
 			}
 		}
+		if fold != nil {
+			tPhase = time.Now()
+			if err := bc.applyHeaderCommitFold(tx, fold); err != nil {
+				return fmt.Errorf("folded commit-to-canonical in block %d: %w", blockNumber.Uint64(), err)
+			}
+			dCanon = time.Since(tPhase)
+		}
 		dInClosure = time.Since(tClosureStart)
 		return nil
 	}); err != nil {
@@ -688,6 +709,9 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 			"root2", dRoot2,
 			"qflush", dQMDBFlush, "qmeta", dQMDBMeta, "snap", dSnapshot,
 			"commit", dCommit, "post", dPost, "total", dTotal,
+		}
+		if fold != nil {
+			fields = append(fields, "canon", dCanon, "folded", fold.applied)
 		}
 		if traceNativeCommit {
 			// Join native stage timings to this exact block and write transaction.

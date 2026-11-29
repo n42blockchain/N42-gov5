@@ -1802,6 +1802,17 @@ func (bc *BlockChain) InsertChain(chain []block.IBlock) (int, error) {
 	if len(chain) == 0 {
 		return 0, nil
 	}
+	if err := checkContiguousInsert(chain); err != nil {
+		return 0, err
+	}
+	bc.lock.Lock()
+	defer bc.lock.Unlock()
+	return bc.insertChain(chain, false)
+}
+
+// checkContiguousInsert rejects a batch whose blocks do not each extend the
+// previous one.
+func checkContiguousInsert(chain []block.IBlock) error {
 	for i := 1; i < len(chain); i++ {
 		blk, prev := chain[i], chain[i-1]
 		if blk.Number64().Cmp(uint256.NewInt(0).Add(prev.Number64(), uint256.NewInt(1))) != 0 || blk.ParentHash() != prev.Hash() {
@@ -1810,13 +1821,11 @@ func (bc *BlockChain) InsertChain(chain []block.IBlock) (int, error) {
 				"parent", blk.ParentHash(),
 				"prev number", prev.Number64(), "prev hash", prev.Hash(),
 			)
-			return 0, fmt.Errorf("non contiguous insert: item %d is #%s [%x..], item %d is #%s [%x..] (parent [%x..])", i-1, prev.Number64().String(),
+			return fmt.Errorf("non contiguous insert: item %d is #%s [%x..], item %d is #%s [%x..] (parent [%x..])", i-1, prev.Number64().String(),
 				prev.Hash().Bytes()[:4], i, blk.Number64().String(), blk.Hash().Bytes()[:4], blk.ParentHash().Bytes()[:4])
 		}
 	}
-	bc.lock.Lock()
-	defer bc.lock.Unlock()
-	return bc.insertChain(chain, false)
+	return nil
 }
 
 // InsertChainAuthorized imports blocks WITH branch-switch authority: if a
@@ -2073,6 +2082,9 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		// captured here and added back into the total below.
 		tIter := time.Now()
 		dHdr, dBody := it.lastVerifyWait, it.lastBodyCheck
+		// Range catch-up: verify the CommitQC this header carries while the
+		// block executes, so its canonical move can join the block write.
+		fold := bc.startHeaderCommitFold(blk)
 		var dAlign, dProcess, dValidate, dWrite time.Duration
 		var procPhases ProcessPhases
 
@@ -2340,12 +2352,20 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		if bc.executedHook != nil {
 			if hdr, ok := blk.Header().(*block.Header); ok && hdr != nil {
 				h, th, ph, num, extra := blk.Hash(), blk.TxHash(), hdr.ParentHash, hdr.Number.Uint64(), hdr.Extra
+				if fold != nil {
+					// The header QC is handled by the fold (or its fallback
+					// after the write); the hook keeps the vote notice only.
+					extra = nil
+				}
 				go bc.executedHook(h, th, ph, num, extra)
 			}
+		} else {
+			fold = nil
 		}
 
 		wstart := time.Now()
-		status, err := bc.writeBlockWithState(blk, receipts, ibs, nopay, &usedGas)
+		status, err := bc.writeBlockWithStateFold(blk, receipts, ibs, nopay, &usedGas, fold)
+		bc.finishHeaderCommitFold(fold, err)
 		if err != nil {
 			// writeBlockWithState rolled its tx back, but execution above already
 			// put this block's appends on the non-transactional live QMDB tree

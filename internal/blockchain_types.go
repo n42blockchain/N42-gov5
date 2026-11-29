@@ -266,6 +266,13 @@ type BlockChain struct {
 	futureGate         futureInsertGate
 	futureQueuePassive bool
 
+	// headerCommitCertifier verifies the CommitQC a block header carries, so
+	// a range catch-up insert can fold the canonical move it certifies into
+	// the block's own write transaction (catchup_commit_fold.go).
+	// foldCatchUpCommits is set, under bc.lock, while such an insert runs.
+	headerCommitCertifier HeaderCommitCertifier
+	foldCatchUpCommits    bool
+
 	procInterrupt int32
 	futureBlocks  *lru.Cache[types.Hash, *block.Block]
 	receiptCache  *receiptsCache
