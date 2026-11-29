@@ -189,3 +189,49 @@ func TestTailSealRangeKeepTx(t *testing.T) {
 		t.Fatal("keepTx 1 sealed the newest block")
 	}
 }
+
+// TestTailReAddReplacesWithoutReset: re-adding a held height (a repeated
+// commit, or a re-org from that height) replaces it and everything above it,
+// and keeps the older unsealed blocks; a height below the tail is ignored.
+func TestTailReAddReplacesWithoutReset(t *testing.T) {
+	tl := NewTail()
+	for n := uint64(10); n < 15; n++ {
+		tl.Add(n, tailBlock(n, 3))
+	}
+	// Repeated add of the newest block: idempotent.
+	tl.Add(14, tailBlock(14, 3))
+	if tl.Len() != 5 || tl.TxCount() != 15 {
+		t.Fatalf("repeated add: len %d txs %d, want 5/15", tl.Len(), tl.TxCount())
+	}
+	// Re-org at 12: a different block replaces 12, and 13-14 leave.
+	other := []types.Hash{{0xee, 1}, {0xee, 2}}
+	tl.Add(12, other)
+	if tl.Len() != 3 || tl.TxCount() != 8 {
+		t.Fatalf("re-org add: len %d txs %d, want 3/8", tl.Len(), tl.TxCount())
+	}
+	for _, h := range tailBlock(12, 3) {
+		if _, ok := tl.Lookup(h); ok {
+			t.Fatalf("displaced block 12 transaction %x still resolves", h)
+		}
+	}
+	for _, h := range tailBlock(13, 3) {
+		if _, ok := tl.Lookup(h); ok {
+			t.Fatalf("dropped block 13 transaction %x still resolves", h)
+		}
+	}
+	if n, ok := tl.Lookup(other[1]); !ok || n != 12 {
+		t.Fatalf("replacement transaction: %d %v", n, ok)
+	}
+	if n, ok := tl.Lookup(hashFor(10, 0)); !ok || n != 10 {
+		t.Fatalf("older block 10 lost: %d %v", n, ok)
+	}
+	// Below the tail: ignored, nothing dropped.
+	tl.Add(5, tailBlock(5, 3))
+	if first, _ := tl.FirstBlock(); first != 10 || tl.Len() != 3 {
+		t.Fatalf("below-tail add changed the tail: first %d len %d", first, tl.Len())
+	}
+	tl.Add(13, tailBlock(13, 1))
+	if tl.Len() != 4 {
+		t.Fatalf("successor after re-org: len %d, want 4", tl.Len())
+	}
+}
