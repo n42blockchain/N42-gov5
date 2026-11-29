@@ -254,3 +254,10 @@ Same machinery, the job holds K blocks:
 - Not a safety-gate change: anchor gate, header/QC verification, deferred-result checks, applied
   probe and AM35 all keep their current inputs; only the timing of the write relative to the
   next block's execution changes.
+
+## Coordinator notes (n42-58, 2026-11-29)
+
+- Switches are config flags (A21 local knobs, not genesis fields). They default to OFF until CU1 and AM37 evidence
+  exists, and are inert outside anchor-gated range runs.
+- Extra 2b test: the anchor QC arrives mid-batch for a block inside a K=8 batch, and the node is asked to vote at
+  that moment. It must not vote on any block of a batch that has not committed.
