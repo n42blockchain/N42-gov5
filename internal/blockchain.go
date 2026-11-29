@@ -3390,7 +3390,9 @@ func realignAppliedToTree(tx kv.RwTx, target uint64, targetHash types.Hash, hist
 // realignAppliedToTree). 0 when both tables are empty.
 func highestChangesetBlock(tx kv.Tx) (uint64, error) {
 	var last uint64
-	for _, table := range []string{modules.AccountChangeSet, modules.StorageChangeSet} {
+	// ChangeSetStaged: blocks imported with deferred catch-up history hold
+	// their changesets there until the backfill restores them.
+	for _, table := range []string{modules.AccountChangeSet, modules.StorageChangeSet, modules.ChangeSetStaged} {
 		c, err := tx.Cursor(table)
 		if err != nil {
 			return 0, err

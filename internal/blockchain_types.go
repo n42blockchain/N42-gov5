@@ -159,6 +159,11 @@ type BlockChain struct {
 	badSiblingsMu sync.RWMutex
 	badSiblings   map[types.Hash]struct{}
 
+	// catchUpHistDefer counts range catch-up imports in flight that asked
+	// for deferred history (see DeferHistoryForCatchUp).
+	catchUpHistDefer      atomic.Int32
+	catchUpDeferHistoryOn atomic.Bool
+
 	chainConfig  *params.ChainConfig
 	ctx          context.Context
 	cancel       context.CancelFunc
