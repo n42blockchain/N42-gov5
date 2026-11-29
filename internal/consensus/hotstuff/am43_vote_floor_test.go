@@ -59,70 +59,14 @@ func am43VotesAt(t *testing.T, e *ConsensusEngine, out chan EngineOutput, setup 
 	return v != nil && v.View == view
 }
 
-func am43Cert(t *testing.T, e *ConsensusEngine, setup *testSetup, sender int, highQCView ViewNumber) {
-	t.Helper()
-	qc := GenesisQC()
-	if highQCView > 0 {
-		qc = buildPaperTestQC(t, setup, highQCView, types.Hash{0x40, byte(highQCView)}).Clone()
-	}
-	if err := am38Deliver(t, e, am38Timeout(setup, e, e.CurrentView(), sender, qc)); err != nil {
-		t.Fatalf("deliver timeout from %d: %v", sender, err)
-	}
-}
-
-// No journal plus certificates from 2f+1 others: floor W0+2, persisted; no
-// vote at or below it, a vote above it; the floor survives a restart.
-func TestAM43FloorFromW0(t *testing.T) {
-	setup := newTestSetup(t, 4) // f = 1: W0 needs 3 other members
-	base, _ := newTestServiceWithDB(t, setup)
-	e, out := am43Start(t, setup, base, -1)
-	if floor, pending := e.VoteFloor(); floor != 0 || !pending {
-		t.Fatalf("no journal: floor %d pending %v, want collecting", floor, pending)
-	}
-	if st := am43Load(t, base); st == nil || !st.VoteFloorPending {
-		t.Fatalf("pending collection not journalled at start: %+v", st)
-	}
-	// Two members are not enough; the third sets W0 = max = 5.
-	am43Cert(t, e, setup, 1, 3)
-	am43Cert(t, e, setup, 2, 5)
-	if _, pending := e.VoteFloor(); !pending {
-		t.Fatal("floor set from only 2 members")
-	}
-	am43Cert(t, e, setup, 3, 4)
-	if floor, pending := e.VoteFloor(); floor != 7 || pending {
-		t.Fatalf("floor %d pending %v, want 7 (W0 5 + 2)", floor, pending)
-	}
-	if st := am43Load(t, base); st.VoteFloor != 7 || st.VoteFloorPending {
-		t.Fatalf("floor not journalled: %+v", st)
-	}
-	justify := buildPaperTestQC(t, setup, 5, types.Hash{0x40, 5}).Clone()
-	if am43VotesAt(t, e, out, setup, 7, justify, 0xA0) {
-		t.Fatal("voted at the floor (view 7)")
-	}
-	if !am43VotesAt(t, e, out, setup, 8, justify, 0xA1) {
-		t.Fatal("no vote above the floor (view 8)")
-	}
-
-	// Restart: the journal now exists and carries the floor.
-	e2, out2 := am43Start(t, setup, base, -1)
-	if floor, pending := e2.VoteFloor(); floor != 7 || pending {
-		t.Fatalf("after restart: floor %d pending %v, want 7", floor, pending)
-	}
-	if am43VotesAt(t, e2, out2, setup, 9, justify, 0xA2) == false {
-		t.Fatal("restarted node refused a vote above its floor")
-	}
-}
-
-// Fewer than 2f+1 others: no vote at all, Timeouts still go out, and the
-// pending collection survives a restart; the operator floor then unblocks.
-func TestAM43NoVoteUntilW0OrKnob(t *testing.T) {
+// Journal-less without the flag: no vote, Timeouts still go out, and the
+// abstention survives a restart; the operator floor then unblocks.
+func TestAM43NoVoteUntilKnob(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
 	e, out := am43Start(t, setup, base, -1)
-	am43Cert(t, e, setup, 1, 0)
-	am43Cert(t, e, setup, 2, 0)
 	if am43VotesAt(t, e, out, setup, 20, GenesisQC(), 0xB0) {
-		t.Fatal("voted before W0 was known")
+		t.Fatal("voted without a journal or an operator floor")
 	}
 	if err := timeoutNow(e); err != nil {
 		t.Fatalf("timeout: %v", err)
@@ -134,10 +78,10 @@ func TestAM43NoVoteUntilW0OrKnob(t *testing.T) {
 	// Crash while collecting: the restart collects again, it is not a journal.
 	e2, out2 := am43Start(t, setup, base, -1)
 	if _, pending := e2.VoteFloor(); !pending {
-		t.Fatal("restart during collection lost the pending state")
+		t.Fatal("restart without the flag stopped abstaining")
 	}
 	if am43VotesAt(t, e2, out2, setup, 21, GenesisQC(), 0xB1) {
-		t.Fatal("restarted node voted before W0")
+		t.Fatal("restarted node voted without the flag")
 	}
 
 	// The operator floor sets it directly.
@@ -204,29 +148,6 @@ func TestAM43ExistingJournal(t *testing.T) {
 	}
 }
 
-// Members other than this node only: its own reports and forged senders do
-// not count toward W0.
-func TestAM43W0CountsOnlyAuthenticatedOthers(t *testing.T) {
-	setup := newTestSetup(t, 4)
-	base, _ := newTestServiceWithDB(t, setup)
-	e, _ := am43Start(t, setup, base, -1)
-	forged := am38Timeout(setup, e, e.CurrentView(), 1, GenesisQC())
-	forged.Signature = setup.keys[2].Sign(e.timeoutSigningMessage(e.CurrentView())).Marshal()
-	_ = am38Deliver(t, e, forged)
-	am43Cert(t, e, setup, 2, 0)
-	am43Cert(t, e, setup, 3, 0)
-	e.mu.Lock()
-	e.observeFloorCert(0, 9, 9) // self
-	e.mu.Unlock()
-	if _, pending := e.VoteFloor(); !pending {
-		t.Fatal("W0 established from a forged sender or from itself")
-	}
-	am43Cert(t, e, setup, 1, 0)
-	if floor, pending := e.VoteFloor(); floor != 2 || pending {
-		t.Fatalf("fresh fleet: floor %d pending %v, want 2 (W0 0 + 2)", floor, pending)
-	}
-}
-
 // AM43 rule 5: a partial consensus store refuses to start. Chaindata that
 // references a separate vote store which is missing, and a vote store left
 // next to chaindata that does not reference it, are both refused.
@@ -283,48 +204,67 @@ func TestAM43OperatorFloorZero(t *testing.T) {
 	}
 }
 
-// am43Report feeds one Timeout(signedView) from sender carrying a QC of
-// certView to the W0 collection (0 = genesis QC).
-func am43Report(t *testing.T, e *ConsensusEngine, setup *testSetup, sender int, signedView, certView ViewNumber) {
-	t.Helper()
-	qc := GenesisQC()
-	if certView > 0 {
-		qc = buildPaperTestQC(t, setup, certView, types.Hash{0x60, byte(certView)}).Clone()
-	}
-	tm := am38Timeout(setup, e, signedView, sender, qc)
-	e.mu.Lock()
-	e.observeFloorTimeout(tm)
-	e.mu.Unlock()
-}
-
-// W0 integrity: a report counts only with a verified certificate of at
-// least its signed view - 1; each member counts once with its best report;
-// the floor is the highest counted certificate + 2.
-func TestAM43W0ReportIntegrity(t *testing.T) {
-	setup := newTestSetup(t, 4) // 2f+1 = 3 other members
+// Interim rule: without the flag a journal-less node never votes or
+// proposes, whatever the network shows it (gossip is no floor source), and
+// keeps sending Timeouts. With the flag it votes above the floor, and the
+// floor survives a restart without the flag.
+func TestAM43AbstainsWithoutFlag(t *testing.T) {
+	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
-	e, _ := am43Start(t, setup, base, -1)
-	pending := func() bool { _, p := e.VoteFloor(); return p }
+	e, out := am43Start(t, setup, base, -1)
+	if st := am43Load(t, base); st == nil || !st.VoteFloorPending {
+		t.Fatalf("abstention not journalled at start: %+v", st)
+	}
+	// Timeouts from every other member carrying real QCs set no floor.
+	for sender := 1; sender < 4; sender++ {
+		qc := buildPaperTestQC(t, setup, 3, types.Hash{0x40, 3}).Clone()
+		_ = am38Deliver(t, e, am38Timeout(setup, e, e.CurrentView(), sender, qc))
+	}
+	if floor, pending := e.VoteFloor(); floor != 0 || !pending {
+		t.Fatalf("gossip set a floor: %d pending %v", floor, pending)
+	}
+	justify := buildPaperTestQC(t, setup, 3, types.Hash{0x40, 3}).Clone()
+	for v := ViewNumber(4); v < 40; v++ {
+		if LeaderForView(v, setup.vs) == 0 {
+			e7aAdvance(t, e, v)
+			drainOutputs(out)
+			e.rememberImported(types.Hash{0xF0, byte(v)}, types.Hash{0x40, 3})
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: types.Hash{0xF0, byte(v)}}); err != nil {
+				t.Fatal(err)
+			}
+			if countOutputs(drainOutputs(out), OutputBroadcast, MsgProposal) != 0 {
+				t.Fatalf("proposed in view %d while abstaining", v)
+			}
+			continue
+		}
+		if am43VotesAt(t, e, out, setup, v, justify, 0xF1) {
+			t.Fatalf("voted in view %d while abstaining", v)
+		}
+		e7aPrepareQC(t, e, setup, v, types.Hash{0xF1, byte(v)})
+		if countOutputs(drainOutputs(out), OutputSendToValidator, MsgCommitVote) != 0 {
+			t.Fatalf("commit-voted in view %d while abstaining", v)
+		}
+		if v%7 == 0 {
+			if err := timeoutNow(e); err != nil {
+				t.Fatal(err)
+			}
+			if countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout) != 1 {
+				t.Fatalf("no Timeout in view %d while abstaining", v)
+			}
+		}
+	}
 
-	// Relay-swapped older QC: valid, but below the signed view - 1.
-	am43Report(t, e, setup, 1, 9, 3)
-	// A faulty member signs a huge view with an old certificate.
-	am43Report(t, e, setup, 2, 1_000_000, 4)
-	// Duplicate counted reports from one member count once.
-	am43Report(t, e, setup, 3, 6, 5)
-	am43Report(t, e, setup, 3, 7, 6)
-	am43Report(t, e, setup, 3, 6, 5)
-	if !pending() {
-		t.Fatal("W0 established from ignored or duplicate reports")
+	// With the flag: floor 50, a vote above it; the floor is journalled and
+	// a later restart without the flag keeps it.
+	e2, out2 := am43Start(t, setup, base, 50)
+	if am43VotesAt(t, e2, out2, setup, 50, justify, 0xF2) {
+		t.Fatal("voted at the operator floor")
 	}
-	// Member 1's untouched report arrives: counted.
-	am43Report(t, e, setup, 1, 9, 8)
-	if !pending() {
-		t.Fatal("W0 established from two members")
+	if !am43VotesAt(t, e2, out2, setup, 51, justify, 0xF3) {
+		t.Fatal("no vote above the operator floor")
 	}
-	// Member 2 with a consistent report; its huge signed view is not W0.
-	am43Report(t, e, setup, 2, 5, 4)
-	if floor, p := e.VoteFloor(); p || floor != 10 {
-		t.Fatalf("floor %d pending %v, want 10 (max counted cert 8 + 2)", floor, p)
+	e3, _ := am43Start(t, setup, base, -1)
+	if floor, pending := e3.VoteFloor(); floor != 50 || pending {
+		t.Fatalf("after restart without the flag: floor %d pending %v, want 50", floor, pending)
 	}
 }
