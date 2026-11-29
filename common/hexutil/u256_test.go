@@ -31,3 +31,36 @@ func TestU256JSON(t *testing.T) {
 		}
 	}
 }
+
+type hexViewSample struct {
+	Name    string        `json:"name"`
+	Value   *uint256.Int  `json:"value,omitempty"`
+	Fixed   uint256.Int   `json:"fixed"`
+	Stack   []uint256.Int `json:"stack"`
+	Untag   *uint256.Int
+	Skip    *uint256.Int `json:"-"`
+	Nil     *uint256.Int `json:"nil"`
+	private int
+}
+
+func TestMarshalJSONHexU256(t *testing.T) {
+	s := hexViewSample{Name: "x", Value: uint256.NewInt(16), Fixed: *uint256.NewInt(1),
+		Stack: []uint256.Int{*uint256.NewInt(2), *uint256.NewInt(255)}, Untag: uint256.NewInt(10), Skip: uint256.NewInt(3), private: 1}
+	enc, err := MarshalJSONHexU256(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"name":"x","value":"0x10","fixed":"0x1","stack":["0x2","0xff"],"Untag":"0xa","nil":null}`
+	if string(enc) != want {
+		t.Fatalf("got  %s\nwant %s", enc, want)
+	}
+	if enc2, _ := MarshalJSONHexU256(&s); string(enc2) != want {
+		t.Fatalf("pointer form differs: %s", enc2)
+	}
+	if enc3, _ := MarshalJSONHexU256(hexViewSample{}); string(enc3) != `{"name":"","fixed":"0x0","stack":null,"Untag":null,"nil":null}` {
+		t.Fatalf("zero value: %s", enc3)
+	}
+	if _, err := MarshalJSONHexU256(struct{ hexViewSample }{}); err == nil {
+		t.Fatal("embedded field accepted")
+	}
+}
