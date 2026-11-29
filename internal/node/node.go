@@ -607,6 +607,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := params.RefuseBuiltInProfile1(cfg.NodeCfg.Chain, configuredGenesis.chainConfig); err != nil {
+		return nil, err
+	}
 
 	// Apply storage tier configuration before opening any databases.
 	if cfg.StorageTierCfg.Enabled {
@@ -762,6 +765,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if chainConfig != nil && chainConfig.N42Profile != 0 {
 		if err := chainConfig.ValidateProfile1(); err != nil {
 			return nil, fmt.Errorf("profile-1 chain config refused: %w", err)
+		}
+		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
+			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
 		}
 		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
 			return nil, err

@@ -22,6 +22,7 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/params"
@@ -68,4 +69,25 @@ func checkTestHooksStartup(chainConfig *params.ChainConfig, environ []string) er
 		profile1 = chainConfig.N42Profile != 0
 	}
 	return testhooks.CheckStartup(chainID, profile1, environ)
+}
+
+// checkProfile1GenesisDigest refuses to start a Profile-1 chain whose stored
+// genesis header extraData is not the configDigest of the stored config
+// (AM39). Runs on every start, after the config passed ValidateProfile1.
+func checkProfile1GenesisDigest(chainConfig *params.ChainConfig, genesis block.IBlock) error {
+	if !chainConfig.IsProfile1() {
+		return nil
+	}
+	if genesis == nil {
+		return fmt.Errorf("profile 1: genesis block missing")
+	}
+	head, ok := genesis.Header().(*block.Header)
+	if !ok {
+		return fmt.Errorf("profile 1: unexpected genesis header type %T", genesis.Header())
+	}
+	digest, _, err := chainConfig.Profile1ConfigDigest()
+	if err != nil {
+		return fmt.Errorf("profile 1: configDigest: %w", err)
+	}
+	return params.CheckProfile1ExtraData(head.Extra, digest)
 }
