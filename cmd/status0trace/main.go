@@ -151,6 +151,7 @@ func main() {
 	level := flag.Int("level", -1, "fork ladder: 0 London, 1 +Shanghai, 2 +Cancun, 3 +Prague, 4 +Osaka, 5 +Amsterdam")
 	prestate := flag.String("prestate", "", "write a self-contained re-execution sample for the first (block, idx) of -list to this JSON file, then verify it from the file alone")
 	genesisCfg := flag.String("genesis-config", "", "with -prestate: emit `config` as the config object of this Profile-1 genesis file (hotstuff section dropped)")
+	hotstuffFrom := flag.String("hotstuff-from", "", "with -genesis-config: genesis file whose config.hotstuff replaces the target's (public test set)")
 	bucket := flag.String("bucket", "", "with -prestate: bucket label stored in the sample")
 	describe := flag.String("describe", "", "with -prestate: description stored in the sample")
 	verify := flag.String("verify", "", "re-execute a sample JSON from its content alone (no database) and compare")
@@ -250,7 +251,7 @@ func main() {
 		}
 		if *prestate != "" {
 			k := order[0]
-			smp, err := capture(tx, cfg, k.blk, k.idx, *genesisCfg)
+			smp, err := capture(tx, cfg, k.blk, k.idx, *genesisCfg, *hotstuffFrom)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "capture:", err)
 				os.Exit(1)
