@@ -264,8 +264,11 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 	}
 
 	ran := false
+	startHead := currentBlockNumberOrZero(s.cfg.chain)
+	var maxTarget uint64
 	for {
 		nextTarget := s.catchUpTarget.Swap(0)
+		maxTarget = max(maxTarget, nextTarget)
 		if nextTarget > 0 && s.catchUpRunner != nil {
 			ran = s.catchUpRunner(nextTarget) || ran // test seam
 		} else if nextTarget > 0 {
@@ -288,12 +291,27 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 		// the enqueuer acquired ownership and will do so.
 		s.catchUpInProgress.Store(false)
 		if s.catchUpTarget.Load() == 0 || !s.catchUpInProgress.CompareAndSwap(false, true) {
-			if ran {
+			if ran && s.catchUpWasBehind(startHead, maxTarget) {
 				s.notifyCaughtUp("catch-up exit") // AM42, once per worker exit
 			}
 			return
 		}
 	}
+}
+
+// catchUpWasBehind reports whether a catch-up worker that started at head
+// startHead and drained targets up to maxTarget was a real catch-up episode
+// (AM42): it started more than caughtUpGap blocks behind and it actually
+// imported blocks. A worker that only pulled the block a just-arrived
+// CommitQC certified (head+1, "committed block not executed locally") or a
+// gossiped or pushed block at the head ran while this node was live; its
+// exit is not a transition out of catch-up and must not announce the view
+// with a Timeout (stk1 B1: node0 lost views 125, 133 and 141 that way).
+func (s *Service) catchUpWasBehind(startHead, maxTarget uint64) bool {
+	if maxTarget <= startHead+caughtUpGap {
+		return false
+	}
+	return currentBlockNumberOrZero(s.cfg.chain) > startHead
 }
 
 // catchUpTo runs catch-up rounds towards target while they make progress.

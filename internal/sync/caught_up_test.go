@@ -91,21 +91,22 @@ func TestFutureInsertedBlockIsNotifiedAndChecked(t *testing.T) {
 // worker drained (a target enqueued while it ran is coalesced); the next
 // exit notifies again; a worker that never ran a pass does not notify.
 func TestCatchUpExitNotifiesOncePerExit(t *testing.T) {
-	svc, _, n := newCaughtUpService(100)
-	svc.verifiedCommitTarget.Store(101)
+	svc, chain, n := newCaughtUpService(100)
+	svc.verifiedCommitTarget.Store(106)
 	release := make(chan struct{})
 	started := make(chan struct{}, 4)
 	passes := 0
-	svc.catchUpRunner = func(uint64) bool {
+	svc.catchUpRunner = func(target uint64) bool {
 		passes++
 		started <- struct{}{}
 		<-release
+		chain.head = testBlock(target, types.Hash{0x01})
 		return true
 	}
 	done := make(chan struct{})
-	go func() { svc.enqueueCatchUpNow(101); close(done) }()
+	go func() { svc.enqueueCatchUpNow(105); close(done) }()
 	<-started
-	svc.enqueueCatchUpNow(102) // coalesced into the running worker
+	svc.enqueueCatchUpNow(106) // coalesced into the running worker
 	release <- struct{}{}
 	<-started
 	release <- struct{}{}
@@ -118,14 +119,52 @@ func TestCatchUpExitNotifiesOncePerExit(t *testing.T) {
 		t.Fatalf("passes=%d notices=%d, want 2 passes and 1 notice", passes, n.count())
 	}
 	close(release)
-	svc.enqueueCatchUpNow(103)
+	svc.verifiedCommitTarget.Store(110)
+	svc.enqueueCatchUpNow(110)
 	if n.count() != 2 {
 		t.Fatalf("second exit: %d notices, want 2", n.count())
 	}
 	svc.catchUpRunner = func(uint64) bool { return false }
-	svc.enqueueCatchUpNow(104)
+	svc.enqueueCatchUpNow(120)
 	if n.count() != 2 {
 		t.Fatal("a worker that ran no pass notified")
+	}
+}
+
+// AM42, stk1 B1: a worker that only pulled the block a just-arrived CommitQC
+// certified (head+1, "committed block not executed locally") -- or any
+// block at the head -- ran while the node was live. Its exit is not a
+// catch-up exit and must not make consensus announce the view with a
+// Timeout. Neither does a worker that started behind but imported nothing.
+func TestCatchUpAtHeadDoesNotNotify(t *testing.T) {
+	svc, chain, n := newCaughtUpService(110)
+	svc.verifiedCommitTarget.Store(111)
+	svc.catchUpRunner = func(target uint64) bool {
+		chain.head = testBlock(target, types.Hash{0x01})
+		return true
+	}
+	svc.enqueueCatchUpNow(111) // lag 1: the just-committed block
+	svc.verifiedCommitTarget.Store(113)
+	svc.enqueueCatchUpNow(113) // lag 2: still at the head
+	if n.count() != 0 {
+		t.Fatalf("an at-head fetch notified consensus %d times", n.count())
+	}
+
+	svc.verifiedCommitTarget.Store(120)
+	svc.catchUpRunner = func(uint64) bool { return true } // ran, imported nothing
+	svc.enqueueCatchUpNow(120)
+	if n.count() != 0 {
+		t.Fatal("a worker that imported nothing notified")
+	}
+
+	// Control: behind by more than caughtUpGap and pulled up to the head.
+	svc.catchUpRunner = func(target uint64) bool {
+		chain.head = testBlock(target, types.Hash{0x01})
+		return true
+	}
+	svc.enqueueCatchUpNow(120)
+	if n.count() != 1 {
+		t.Fatalf("a real catch-up exit notified %d times, want 1", n.count())
 	}
 }
 
