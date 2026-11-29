@@ -500,7 +500,8 @@ func cupBadChild(t *testing.T, c *cupChain, idx int) *block.Block {
 }
 
 const (
-	cupCrashDirEnv = "N42_CUP_CRASH_DIR"
+	cupCrashDirEnv   = "N42_CUP_CRASH_DIR"
+	cupCrashDeferEnv = "N42_CUP_CRASH_DEFER"
 	cupCrashBlocks = 40
 )
 
@@ -518,6 +519,11 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 	fmt.Printf("tip %x\n", c.blocks[len(c.blocks)-1].Hash())
 	n := cupOpen(t, dir, c)
 	n.bc.SetCatchUpPipeline(true)
+	if os.Getenv(cupCrashDeferEnv) != "" {
+		// --sync.defer-history: every block stages its changesets.
+		n.bc.SetCatchUpDeferHistory(true)
+		defer n.bc.DeferHistoryForCatchUp()()
+	}
 	an, _ := cupApplied(t, n)
 	fmt.Printf("resume %d\n", an)
 	catchUpPipeBeforeCommitForTest = func(uint64) error {
@@ -643,11 +649,19 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 		t.Skip("spawns child processes")
 	}
 	c := buildCupChain(t, cupCrashBlocks)
+	t.Run("plain", func(t *testing.T) { cupCrash(t, c, false) })
+	t.Run("deferHistory", func(t *testing.T) { cupCrash(t, c, true) })
+}
+
+func cupCrash(t *testing.T, c *cupChain, deferHist bool) {
 	tip := fmt.Sprintf("%x", c.blocks[len(c.blocks)-1].Hash())
 	dir := filepath.Join(t.TempDir(), "crash")
 	run := func(killAfter int, delay time.Duration) (finished bool) {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestCatchUpPipelineCrashChild$", "-test.v")
 		cmd.Env = append(os.Environ(), cupCrashDirEnv+"="+dir)
+		if deferHist {
+			cmd.Env = append(cmd.Env, cupCrashDeferEnv+"=1")
+		}
 		out, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -705,8 +719,71 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 		t.Fatalf("applied %d after the last run, want %d", an, cupCrashBlocks)
 	}
 	serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
+	if deferHist {
+		serial.bc.SetCatchUpDeferHistory(true)
+		defer serial.bc.DeferHistoryForCatchUp()()
+	}
 	cupSerial(t, serial, c, 0)
 	want := cupDump(t, serial.db)
 	db := openP1DB(t, dir)
 	cupRequireSameTables(t, want, cupDump(t, db))
+}
+
+// TestCatchUpPipelineDeferredHistory: with --sync.defer-history as well, the
+// pipelined import writes each block's staged changeset row and the history
+// lag marker in that block's own transaction on the writer: its tables equal
+// a serial deferred import's, and after the gap backfill they equal a plain
+// serial import's.
+func TestCatchUpPipelineDeferredHistory(t *testing.T) {
+	c := buildCupChain(t, cupBlocks)
+
+	plain := cupOpen(t, filepath.Join(t.TempDir(), "plain"), c)
+	cupSerial(t, plain, c, 0)
+	wantPlain := cupDump(t, plain.db)
+
+	deferred := cupOpen(t, filepath.Join(t.TempDir(), "deferred"), c)
+	deferred.bc.SetCatchUpDeferHistory(true)
+	release := deferred.bc.DeferHistoryForCatchUp()
+	cupSerial(t, deferred, c, 0)
+	release()
+	wantDeferred := cupDump(t, deferred.db)
+	if len(wantDeferred[modules.ChangeSetStaged]) == 0 {
+		t.Fatal("the serial deferred import staged nothing")
+	}
+
+	for _, chunk := range []int{cupBlocks, 7} {
+		t.Run(fmt.Sprintf("chunk%d", chunk), func(t *testing.T) {
+			n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
+			n.bc.SetCatchUpPipeline(true)
+			n.bc.SetCatchUpDeferHistory(true)
+			release := n.bc.DeferHistoryForCatchUp()
+			var notices []cupNotice
+			done, err := cupPipe(t, n, c, 0, len(c.blocks), chunk, &notices)
+			release()
+			if err != nil || done != len(c.blocks) {
+				t.Fatalf("pipelined import: %d of %d, %v", done, len(c.blocks), err)
+			}
+			for k, nt := range notices {
+				if nt.index != k || nt.applied < c.blocks[k].Number64().Uint64() {
+					t.Fatalf("notice %d: %+v", k, nt)
+				}
+			}
+			cupRequireSameTables(t, wantDeferred, cupDump(t, n.db))
+
+			bf := NewHistoryGapBackfiller(n.db, func() bool { return false })
+			for i := 0; ; i++ {
+				k, err := bf.Step()
+				if err != nil {
+					t.Fatalf("backfill step %d: %v", i, err)
+				}
+				if k == 0 {
+					break
+				}
+				if i > 10000 {
+					t.Fatal("backfill does not finish")
+				}
+			}
+			cupRequireSameTables(t, wantPlain, cupDump(t, n.db))
+		})
+	}
 }
