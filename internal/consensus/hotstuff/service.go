@@ -2401,6 +2401,36 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 	}
 }
 
+// CertifiedHeaderCommit returns the block that the CommitQC embedded in a
+// header extra certifies, and true only when that QC verifies in the commit
+// domain -- the same proof maybeCommitFromHeaderQC requires. It lets a range
+// catch-up import move the canonical head inside the block's own write
+// transaction instead of a second one (internal/catchup_commit_fold.go). It
+// reads nothing from the database and takes no service lock.
+func (s *Service) CertifiedHeaderCommit(extra []byte) (types.Hash, bool) {
+	if s.blockProducer == nil || s.db == nil || s.engine == nil || len(extra) == 0 {
+		return types.Hash{}, false
+	}
+	qc, err := ExtractHeaderQC(extra)
+	if err != nil || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
+		return types.Hash{}, false
+	}
+	ce := s.engine.Engine()
+	if ce == nil {
+		return types.Hash{}, false
+	}
+	if verr := ce.VerifyCommitQCWithResolvedSet(qc); verr != nil {
+		return types.Hash{}, false
+	}
+	return qc.BlockHash, true
+}
+
+// CommitFromHeaderExtra is the unfolded header-QC canonicalization, for a
+// catch-up block whose commit could not be folded into its write.
+func (s *Service) CommitFromHeaderExtra(extra []byte) {
+	s.maybeCommitFromHeaderQC(extra)
+}
+
 // maxNotifiedImports bounds the NotifyBlockImported dedup set (see notifiedImports).
 // It MUST stay below the engine's MaxImportedBlocks (64): the sync dedup must
 // forget a hash BEFORE the engine forgets it, so that if a long-uncommitted

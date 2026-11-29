@@ -2015,6 +2015,9 @@ func (n *Node) Start() error {
 		// above).
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetExecutedHook(svc.NotifyBlockExecuted)
+			// Range catch-up folds the header-QC canonical move into the
+			// block write; the certifier is the same commit-domain check.
+			realBC.SetHeaderCommitCertifier(svc)
 		}
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
