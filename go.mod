@@ -74,7 +74,7 @@ require (
 	github.com/crate-crypto/go-ipa v0.0.0-20240724233137-53bbb0ceb27a
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/edsrzf/mmap-go v1.2.0
-	github.com/erigontech/fastkeccak v0.1.0
+	github.com/erigontech/fastkeccak v1.1.0
 	github.com/erigontech/interfaces v0.0.0-20260309190044-b1ca32817912
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/erigontech/speedtest v0.0.2
