@@ -67,9 +67,31 @@ func p1Deliver(e *ConsensusEngine, msgType ConsensusMsgType, payload interface{}
 
 func p1Event(t *testing.T, e *ConsensusEngine, typ ConsensusEventType, hash, parent types.Hash) {
 	t.Helper()
+	if typ == EventBlockChecked {
+		p1NoteHonestHeaderView(e, hash)
+	}
 	if err := e.ProcessEvent(ConsensusEvent{Type: typ, Hash: hash, ParentHash: parent}); err != nil {
 		t.Fatalf("event %d: %v", typ, err)
 	}
+}
+
+// p1NoteHonestHeaderView stands in for the vote-time header check, which
+// records the view a checked header carries (AM38 item 6): an honest header
+// carries the view of the proposal it belongs to (the current view when no
+// proposal names it yet). A view noted earlier is kept.
+func p1NoteHonestHeaderView(e *ConsensusEngine, hash types.Hash) {
+	if _, known := e.profile1HeaderView(hash); known {
+		return
+	}
+	e.mu.Lock()
+	view := e.roundState.CurrentView()
+	for v, h := range e.pendingProposals {
+		if h == hash {
+			view = v
+		}
+	}
+	e.mu.Unlock()
+	e.noteProfile1HeaderView(hash, view)
 }
 
 func p1Votes(ch chan EngineOutput, mt ConsensusMsgType) int {

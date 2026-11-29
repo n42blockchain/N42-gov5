@@ -303,6 +303,10 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 
 	e.pendingProposals[view] = proposal.BlockHash
 	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+	if e.pendingJustifyViews == nil {
+		e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+	}
+	e.pendingJustifyViews[view] = proposal.JustifyQC.View
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
@@ -407,6 +411,10 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 		// Profile 1: the parent must be positively known, so the extends
 		// rule below never takes its fail-open branch.
 		if parent, known := e.importedParents[pending]; !known || parent == (types.Hash{}) {
+			return false, nil
+		}
+		// AM38 item 6: justify.view < header.view <= view.
+		if !e.profile1HeaderViewInRange(view, pending) {
 			return false, nil
 		}
 	}

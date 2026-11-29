@@ -59,11 +59,26 @@ func Profile1RefusalReason(err error) string {
 // ErrProfile1* reason and counted in n42_blocks_refused_total{reason} (J2).
 func (h *HotStuff) VoteGateHeaderCheck(chain consensus.ChainHeaderReader, header *block.Header, now time.Time) error {
 	err := h.StaticHeaderCheck(chain, header, now)
-	if err == nil || errors.Is(err, consensus.ErrUnknownAncestor) {
+	if err == nil {
+		// AM38 item 6: the engine checks this view against the proposal's.
+		if ce := h.Engine(); ce != nil && h.chainConfig.IsProfile1() {
+			if view, _, _, derr := decodeProfile1Extra(header.Extra); derr == nil {
+				ce.noteProfile1HeaderView(header.Hash(), view)
+			}
+		}
+		return nil
+	}
+	if errors.Is(err, consensus.ErrUnknownAncestor) {
 		return err
 	}
 	reason := Profile1RefusalReason(err)
 	prometheus.GetOrCreateCounter(fmt.Sprintf(`n42_blocks_refused_total{reason=%q}`, reason)).Inc()
 	log.Warn("profile 1: block refused at the vote gate, not voting", "number", header.Number, "hash", header.Hash(), "reason", reason, "err", err)
 	return err
+}
+
+// countProfile1HeaderViewRefusal counts a Round-1 vote refused because the
+// block header's view is outside (justify view, proposal view] (AM38 item 6).
+func countProfile1HeaderViewRefusal() {
+	prometheus.GetOrCreateCounter(`n42_blocks_refused_total{reason="header_view"}`).Inc()
 }

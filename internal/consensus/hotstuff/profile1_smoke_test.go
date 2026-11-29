@@ -24,6 +24,7 @@ type p1Smoke struct {
 	chans    []chan EngineOutput
 	parent   map[types.Hash]types.Hash
 	txs      map[types.Hash]int
+	view     map[types.Hash]ViewNumber // the view each block header was sealed for
 	commits  [][]types.Hash
 	seen     []map[types.Hash]bool
 	proposed map[ViewNumber]bool
@@ -33,7 +34,7 @@ type p1Smoke struct {
 func newP1Smoke(t *testing.T) *p1Smoke {
 	s := &p1Smoke{
 		t: t, setup: newTestSetup(t, 4),
-		parent: map[types.Hash]types.Hash{}, txs: map[types.Hash]int{},
+		parent: map[types.Hash]types.Hash{}, txs: map[types.Hash]int{}, view: map[types.Hash]ViewNumber{},
 		proposed: map[ViewNumber]bool{},
 	}
 	for i := 0; i < 4; i++ {
@@ -49,6 +50,8 @@ func newP1Smoke(t *testing.T) *p1Smoke {
 // imported queues the deferred check and the import of h at node i.
 func (s *p1Smoke) imported(i int, h types.Hash) {
 	p := s.parent[h]
+	// The vote-time header check records the sealed view (AM38 item 6).
+	s.engines[i].noteProfile1HeaderView(h, s.view[h])
 	s.queue = append(s.queue,
 		rotDelivery{to: i, ev: ConsensusEvent{Type: EventBlockChecked, Hash: h, ParentHash: p}},
 		rotDelivery{to: i, ev: ConsensusEvent{Type: EventBlockImported, Hash: h, ParentHash: p}})
@@ -122,7 +125,7 @@ func (s *p1Smoke) propose() bool {
 			buf = binary.BigEndian.AppendUint64(buf, uint64(v)<<16|uint64(k)) // a transaction
 		}
 		h := crypto.Keccak256Hash(buf)
-		s.parent[h], s.txs[h] = parent, ntx
+		s.parent[h], s.txs[h], s.view[h] = parent, ntx, v
 		s.imported(i, h) // the leader holds its own block
 		s.pump()
 		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
