@@ -87,6 +87,10 @@ var catchUpPipeLayered atomic.Uint64
 // it open for a kill).
 var catchUpPipeBeforeCommitForTest func(number uint64) error
 
+// catchUpPipeBlockWrittenForTest, when set, runs after each block of a batch
+// was written into the batch transaction (tests: kill points inside a batch).
+var catchUpPipeBlockWrittenForTest func(number uint64)
+
 // SetCatchUpPipeline switches range catch-up pipelining (the
 // --sync.catchup-pipeline flag; off by default).
 func (bc *BlockChain) SetCatchUpPipeline(on bool) {
@@ -183,7 +187,46 @@ func (bc *BlockChain) catchUpPipeUsable() bool {
 	return rc.FlushPersistsAll()
 }
 
-// pipeJob is one block handed to the writer goroutine.
+// catchUpPipeMaxBatch bounds --sync.catchup-pipeline-batch: K post-states,
+// receipts and bodies stay in memory until their transaction commits.
+const catchUpPipeMaxBatch = 64
+
+// SetCatchUpPipelineBatch sets how many pipelined blocks one write
+// transaction carries (2b); values below 1 mean 1.
+func (bc *BlockChain) SetCatchUpPipelineBatch(k int) {
+	if k < 1 {
+		k = 1
+	}
+	if k > catchUpPipeMaxBatch {
+		k = catchUpPipeMaxBatch
+	}
+	bc.catchUpPipeBatch.Store(int32(k))
+	if k > 1 {
+		log.Info("range catch-up pipelining writes several blocks per transaction (--sync.catchup-pipeline-batch)", "blocks", k)
+	}
+}
+
+// SetCatchUpCoalesceCommit switches the coalesced canonical commit of
+// pipelined catch-up (2c, --sync.catchup-coalesce-commit): the import notices
+// of one batch canonicalize once, through the newest block's header QC.
+func (bc *BlockChain) SetCatchUpCoalesceCommit(on bool) {
+	bc.catchUpCoalesce.Store(on)
+	if on {
+		log.Info("range catch-up coalesces the canonical commits of a batch (--sync.catchup-coalesce-commit)")
+	}
+}
+
+// CatchUpCoalesceCommitEnabled reports whether 2c is on.
+func (bc *BlockChain) CatchUpCoalesceCommitEnabled() bool { return bc.catchUpCoalesce.Load() }
+
+func (bc *BlockChain) catchUpPipeBatchSize() int {
+	if k := int(bc.catchUpPipeBatch.Load()); k > 1 {
+		return k
+	}
+	return 1
+}
+
+// pipeJob is one executed, rooted block waiting for (or in) a write.
 type pipeJob struct {
 	index    int // in the call's chain
 	blk      *block.Block
@@ -195,32 +238,43 @@ type pipeJob struct {
 	nopay    map[types.Address]*uint256.Int
 	usedGas  uint64
 	post     *state.PostState
-	root     types.Hash // the live tree's root at the hand-off
+	root     types.Hash // the live tree's root right after this block
 	pw       pipeWrite
+}
+
+// pipeBatch is one write transaction: K consecutive blocks, one captured
+// QMDB flush (taken when the batch was sealed, after the previous batch's
+// write committed and its window was adopted and evicted: r95a).
+type pipeBatch struct {
+	jobs  []*pipeJob
+	flush qmdbFlushRows
 
 	done   chan struct{}
 	err    error
 	dWrite time.Duration
 }
 
+func (b *pipeBatch) last() *pipeJob { return b.jobs[len(b.jobs)-1] }
+
 // pipeHeaderReader is the chain as the consensus engine's header check sees
-// it during a pipelined call: the block whose write is in flight is visible
-// by hash (its child's parent lookups), everything else is the store.
+// it during a pipelined call: the blocks not yet written (in flight or
+// waiting in the open batch) are visible by hash, everything else is the
+// store.
 type pipeHeaderReader struct {
 	*BlockChain
-	p *pipeJob
+	unwritten map[types.Hash]*pipeJob
 }
 
 func (r pipeHeaderReader) GetHeader(h types.Hash, number *uint256.Int) block.IHeader {
-	if r.p != nil && h == r.p.hash && number != nil && number.Uint64() == r.p.number {
-		return r.p.hdr
+	if j, ok := r.unwritten[h]; ok && number != nil && number.Uint64() == j.number {
+		return j.hdr
 	}
 	return r.BlockChain.GetHeader(h, number)
 }
 
 func (r pipeHeaderReader) GetHeaderByHash(h types.Hash) (block.IHeader, error) {
-	if r.p != nil && h == r.p.hash {
-		return r.p.hdr, nil
+	if j, ok := r.unwritten[h]; ok {
+		return j.hdr, nil
 	}
 	return r.BlockChain.GetHeaderByHash(h)
 }
@@ -229,15 +283,29 @@ func (r pipeHeaderReader) GetHeaderByHash(h types.Hash) (block.IHeader, error) {
 type catchUpPipe struct {
 	bc        *BlockChain
 	onDurable func(i int)
-	pending   *pipeJob
-	durable   int // blocks [0, durable) are written and reported
+	k         int
+	pending   *pipeBatch // the write in flight
+	open      []*pipeJob // executed and rooted, not handed to a writer yet
+	durable   int        // blocks [0, durable) are written and reported
 
-	// observability
-	joinWait time.Duration
+	unwritten map[types.Hash]*pipeJob // pending + open, by hash
+	joinWait  time.Duration
+}
+
+// lastUnwritten is the newest block executed but not yet durable.
+func (p *catchUpPipe) lastUnwritten() *pipeJob {
+	if len(p.open) > 0 {
+		return p.open[len(p.open)-1]
+	}
+	if p.pending != nil {
+		return p.pending.last()
+	}
+	return nil
 }
 
 // InsertChainCatchUpPipelined imports a contiguous range of anchor-gated
-// catch-up blocks with block N's write overlapping block N+1's execution.
+// catch-up blocks with each write overlapping the next blocks' execution
+// (one block per transaction, or --sync.catchup-pipeline-batch blocks).
 // onDurable(i) is called, in order, once block i is durable; it runs on the
 // importing goroutine with bc.lock held and must not block on the chain
 // (the sync layer queues the engine notice). It returns how many blocks are
@@ -261,27 +329,68 @@ func (bc *BlockChain) InsertChainCatchUpPipelined(chain []block.IBlock, authoriz
 	if bc.insertStopped() || !bc.catchUpPipeUsable() {
 		return 0, ErrCatchUpPipeFallback
 	}
-	p := &catchUpPipe{bc: bc, onDurable: onDurable}
+	p := &catchUpPipe{bc: bc, onDurable: onDurable, k: bc.catchUpPipeBatchSize(),
+		unwritten: make(map[types.Hash]*pipeJob)}
 	for i := range chain {
 		fallback, err := p.importOne(i, chain[i], authorized)
 		if err != nil || fallback {
-			if derr := p.join(); derr != nil {
+			if derr := p.drain(); derr != nil {
 				return p.durable, derr
 			}
 			if err != nil {
 				return p.durable, err
 			}
-			if p.durable != i {
-				// Every block before i is durable; i itself was not written.
-				return p.durable, fmt.Errorf("catch-up pipeline: %d durable at fallback index %d", p.durable, i)
-			}
+			// Every block before p.durable is durable and reported; the
+			// serial path continues there (before i only when a failed
+			// peel discarded unwritten blocks).
 			return p.durable, ErrCatchUpPipeFallback
 		}
 	}
-	if err := p.join(); err != nil {
+	if err := p.drain(); err != nil {
 		return p.durable, err
 	}
 	return p.durable, nil
+}
+
+// drain writes the open batch and waits for every write.
+func (p *catchUpPipe) drain() error {
+	if err := p.seal(); err != nil {
+		return err
+	}
+	return p.join()
+}
+
+// seal hands the open batch to a writer: the previous batch is joined
+// first, so the flush is captured from the adopted cursor (r95a).
+func (p *catchUpPipe) seal() error {
+	if len(p.open) == 0 {
+		return nil
+	}
+	if err := p.join(); err != nil {
+		return err
+	}
+	rc := p.bc.qmdbRootComputer
+	b := &pipeBatch{jobs: p.open, done: make(chan struct{})}
+	if _, err := rc.FlushTo(&b.flush); err != nil {
+		rc.AbortFlushed()
+		p.discardOpen()
+		if rerr := p.bc.reloadQMDBTreeFromStore(); rerr != nil {
+			p.bc.catchUpPipeReloadBad.Store(true)
+		}
+		return fmt.Errorf("catch-up pipeline: capturing QMDB rows of blocks %d-%d: %w",
+			b.jobs[0].number, b.last().number, err)
+	}
+	p.open = nil
+	p.pending = b
+	go p.bc.runPipeWrite(b)
+	return nil
+}
+
+func (p *catchUpPipe) discardOpen() {
+	for _, j := range p.open {
+		delete(p.unwritten, j.hash)
+	}
+	p.open = nil
 }
 
 // catchUpPipeReloadBarrier retries the tree reload a failed pipelined write
@@ -314,43 +423,92 @@ func (bc *BlockChain) reloadQMDBTreeFromStore() error {
 }
 
 // join waits for the write in flight and settles the live tree: on success
-// the flushed window is adopted and evicted and the block reported durable;
-// on failure the tree (and the child applied on it since) is reloaded from
-// the store and the write's error returned.
+// the flushed window is adopted and evicted and every block of the batch
+// reported durable, in order; on failure the tree (and the open blocks
+// applied on it since) is reloaded from the store and the write's error
+// returned.
 func (p *catchUpPipe) join() error {
-	j := p.pending
-	if j == nil {
+	b := p.pending
+	if b == nil {
 		return nil
 	}
 	t0 := time.Now()
-	<-j.done
-	p.joinWait = time.Since(t0)
+	<-b.done
+	p.joinWait += time.Since(t0)
 	p.pending = nil
 	bc := p.bc
 	rc := bc.qmdbRootComputer
-	if j.err != nil {
+	first, last := b.jobs[0].number, b.last().number
+	if b.err != nil {
+		for _, j := range b.jobs {
+			delete(p.unwritten, j.hash)
+		}
+		p.discardOpen()
 		rc.AbortFlushed()
 		rc.TakeUndo()
 		if rerr := bc.reloadQMDBTreeFromStore(); rerr != nil {
 			bc.catchUpPipeReloadBad.Store(true)
 			log.Error("catch-up pipeline: reloading the QMDB tree after a failed write FAILED -- imports wait for a reload",
-				"number", j.number, "err", rerr)
-			return fmt.Errorf("catch-up pipeline: block %d not written (%w); tree reload failed: %v", j.number, j.err, rerr)
+				"from", first, "to", last, "err", rerr)
+			return fmt.Errorf("catch-up pipeline: blocks %d-%d not written (%w); tree reload failed: %v", first, last, b.err, rerr)
 		}
-		log.Warn("catch-up pipeline: block write failed; QMDB tree reloaded from the store", "number", j.number, "err", j.err)
-		return fmt.Errorf("catch-up pipeline: block %d not written: %w", j.number, j.err)
+		log.Warn("catch-up pipeline: block write failed; QMDB tree reloaded from the store", "from", first, "to", last, "err", b.err)
+		return fmt.Errorf("catch-up pipeline: blocks %d-%d not written: %w", first, last, b.err)
 	}
 	rc.CommitFlushed()
 	rc.EvictFlushed()
-	p.durable = j.index + 1
-	if p.onDurable != nil {
-		p.onDurable(j.index)
+	for _, j := range b.jobs {
+		// Only now is the block stored: the caches that answer HasBlock and
+		// the td lookups may hold it.
+		if bc.blockCache != nil {
+			bc.blockCache.Add(j.hash, j.blk)
+		}
+		if j.pw.td != nil {
+			bc.tdCache.Add(j.hash, j.pw.td)
+		}
+		delete(p.unwritten, j.hash)
+		p.durable = j.index + 1
+		if p.onDurable != nil {
+			p.onDurable(j.index)
+		}
 	}
 	return nil
 }
 
-// importOne verifies, executes and hands off chain[i]. fallback reports that
-// the block was not imported and the rest goes to the serial path.
+// peelLast reverts the newest block's appends off the live tree (its undo
+// is the tree's last; every earlier unwritten block's was taken). The staged
+// flush of the batch in flight is left alone. On failure the open batch is
+// discarded and, once the write in flight settled, the tree reloaded.
+func (p *catchUpPipe) peelLast(n uint64) error {
+	bc := p.bc
+	rc := bc.qmdbRootComputer
+	undo := rc.TakeUndo()
+	if undo == nil {
+		return nil
+	}
+	err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
+		return rc.ApplyUndo(undo)
+	})
+	if err == nil {
+		return nil
+	}
+	log.Warn("catch-up pipeline: peeling a failed block's QMDB appends failed; reloading the tree", "number", n, "err", err)
+	p.discardOpen()
+	if jerr := p.join(); jerr != nil {
+		return jerr
+	}
+	if rerr := bc.reloadQMDBTreeFromStore(); rerr != nil {
+		bc.catchUpPipeReloadBad.Store(true)
+		return fmt.Errorf("catch-up pipeline: tree reload after a failed peel at %d: %w", n, rerr)
+	}
+	return nil
+}
+
+// importOne verifies, executes and roots chain[i] and adds it to the open
+// batch (sealing it when full). fallback reports that the block was not
+// imported and the rest goes to the serial path.
 func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fallback bool, err error) {
 	bc := p.bc
 	if bc.insertStopped() {
@@ -367,12 +525,12 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	}
 	n := hdr.Number.Uint64()
 	hash := blk.Hash()
-	pj := p.pending
+	last := p.lastUnwritten()
 
-	// Header: the engine's check, with the in-flight parent visible.
+	// Header: the engine's check, with the unwritten ancestors visible.
 	var reader consensus.ChainHeaderReader = bc
-	if pj != nil {
-		reader = pipeHeaderReader{BlockChain: bc, p: pj}
+	if len(p.unwritten) > 0 {
+		reader = pipeHeaderReader{BlockChain: bc, unwritten: p.unwritten}
 	}
 	if err := bc.engine.VerifyHeader(reader, hdr, true); err != nil {
 		log.Debug("catch-up pipeline: header check failed, handing over to the serial path", "number", n, "err", err)
@@ -388,31 +546,31 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	if bc.HasBlockAndState(hash, n) {
 		return true, nil
 	}
-	if pj != nil {
-		if blk.ParentHash() != pj.hash {
+	if last != nil {
+		if blk.ParentHash() != last.hash {
 			return true, nil
 		}
 	} else if !bc.HasBlock(blk.ParentHash(), n-1) {
 		return true, nil
 	}
 	dBody := time.Since(tBody)
-	if pj != nil && len(pj.nopay) > 0 {
+	if last != nil && len(last.nopay) > 0 {
 		// The parent pays rewards into a table execution may read.
-		if err := p.join(); err != nil {
+		if err := p.drain(); err != nil {
 			return false, err
 		}
-		pj = nil
+		last = nil
 	}
 	if bc.HasAppliedBlock(hash, n) {
 		return true, nil
 	}
 
-	// Alignment: nothing in flight -> the serial path's checks; in flight ->
-	// the live tree must be exactly the in-flight block (qs/5m-int
+	// Alignment: nothing unwritten -> the serial path's checks; otherwise
+	// the live tree must be exactly the newest unwritten block (qs/5m-int
 	// lagWriteFastReady): no appends waiting to be peeled, the same root.
 	tAlign := time.Now()
 	rc := bc.qmdbRootComputer
-	if pj == nil {
+	if last == nil {
 		if uerr := bc.unwindForReimport(n, blk.ParentHash(), authorized); uerr != nil {
 			return true, nil
 		}
@@ -420,14 +578,14 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 		if qerr := bc.ensureQMDBTreeAtParent(blk); qerr != nil {
 			return true, nil
 		}
-	} else if rc.LastUndo() != nil || rc.Root() != pj.root {
-		log.Warn("catch-up pipeline: live tree is not at the in-flight block; draining", "number", n)
+	} else if rc.LastUndo() != nil || rc.Root() != last.root {
+		log.Warn("catch-up pipeline: live tree is not at the newest unwritten block; draining", "number", n)
 		return true, nil
 	}
 	dAlign := time.Since(tAlign)
 
 	// Execution: the store as of the last committed block, plus the
-	// in-flight block's post-state when the store does not hold it yet.
+	// post-states of the blocks it does not hold yet (newest first).
 	roTx, err := bc.ChainDB.BeginRo(bc.ctx)
 	if err != nil {
 		return true, nil
@@ -440,34 +598,46 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	}
 	var layers []*state.PostState
 	var parent *importParent
-	if pj == nil {
+	if last == nil {
 		if an != n-1 || ah != blk.ParentHash() {
 			return true, nil
 		}
 	} else {
-		parent = &importParent{hash: pj.hash, hdr: pj.hdr, result: pj.pw.result}
-		switch {
-		case an == pj.number && ah == pj.hash:
-			// Already committed (not joined yet): the store has it.
-		case an == pj.number-1 && ah == pj.hdr.ParentHash:
-			layers = []*state.PostState{pj.post}
-			catchUpPipeLayered.Add(1)
-		default:
-			log.Warn("catch-up pipeline: applied marker is neither the in-flight block nor its parent; draining",
-				"number", n, "marker", an)
+		parent = &importParent{hash: last.hash, hdr: last.hdr, result: last.pw.result}
+		var unwritten []*pipeJob
+		if p.pending != nil {
+			first := p.pending.jobs[0]
+			switch {
+			case an == p.pending.last().number && ah == p.pending.last().hash:
+				// Committed (not joined yet): the store has the batch.
+			case an == first.number-1 && ah == first.hdr.ParentHash:
+				unwritten = append(unwritten, p.pending.jobs...)
+			default:
+				log.Warn("catch-up pipeline: applied marker is neither the batch in flight nor its parent; draining",
+					"number", n, "marker", an)
+				return true, nil
+			}
+		} else if first := p.open[0]; an != first.number-1 || ah != first.hdr.ParentHash {
+			log.Warn("catch-up pipeline: applied marker is not the open batch's parent; draining", "number", n, "marker", an)
 			return true, nil
+		}
+		unwritten = append(unwritten, p.open...)
+		for k := len(unwritten) - 1; k >= 0; k-- {
+			layers = append(layers, unwritten[k].post)
+		}
+		if len(layers) > 0 {
+			catchUpPipeLayered.Add(1)
 		}
 	}
 	ibs, sreader := bc.importState(bc.ctx, bc.ChainDB, roTx, blk.Time(), layers)
 	res, xerr := bc.executeImportBlock(roTx, ibs, sreader, state.NewNoopWriter(), blk, hdr, parent)
 	if xerr != nil {
-		// The in-flight parent is fine: make it durable and report it, then
-		// peel this block's appends (its undo is the tree's last) and let the
-		// serial path execute and classify it as it always has.
-		if err := p.join(); err != nil {
+		// The unwritten ancestors are fine: peel this block's appends, let
+		// the caller write them (durable, reported), and the serial path
+		// execute and classify this block as it always has.
+		if err := p.peelLast(n); err != nil {
 			return false, err
 		}
-		bc.revertUncommittedQMDBAppends(n)
 		log.Debug("catch-up pipeline: execution failed, handing over to the serial path", "number", n, "err", xerr)
 		return true, nil
 	}
@@ -476,40 +646,36 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	var result rawdb.ExecutedResult
 	if bc.chainConfig != nil && bc.chainConfig.IsDeferredExecution(hdr.Time) {
 		if result, err = bc.executedResultForWrite(blk, hdr, ibs, res.receipts, &res.usedGas); err != nil {
-			if jerr := p.join(); jerr != nil {
-				return false, jerr
+			if perr := p.peelLast(n); perr != nil {
+				return false, perr
 			}
-			bc.revertUncommittedQMDBAppends(n)
 			return true, nil
 		}
 	}
-	dCapture := time.Since(tCap)
-
-	// Hand-off: join the previous write, then capture this block's rows
-	// from the adopted cursor (r95a), and start its write.
-	tJoin := time.Now()
-	if err := p.join(); err != nil {
-		return false, err
-	}
-	dJoin := time.Since(tJoin)
-	tHand := time.Now()
 	j := &pipeJob{index: i, blk: blk, hdr: hdr, hash: hash, number: n, receipts: res.receipts, ibs: ibs,
-		nopay: res.nopay, usedGas: res.usedGas, post: post, done: make(chan struct{})}
-	if _, err := rc.FlushTo(&j.pw.flush); err != nil {
-		rc.AbortFlushed()
-		bc.revertUncommittedQMDBAppends(n)
-		return false, fmt.Errorf("catch-up pipeline: capturing QMDB rows of block %d: %w", n, err)
-	}
+		nopay: res.nopay, usedGas: res.usedGas, post: post}
 	j.pw.undo = rc.TakeUndo()
 	if j.pw.undo == nil {
 		j.pw.undo = &qmdb.BlockUndo{PrevNextSlot: rc.Tree().NextSlot()}
 	}
 	j.root = rc.Root()
 	j.pw.result = result
-	j.pw.beforeCommit = catchUpPipeBeforeCommitForTest
-	p.pending = j
-	go bc.runPipeWrite(j)
-	dHand := time.Since(tHand)
+	dCapture := time.Since(tCap)
+
+	// Into the open batch; a full batch (or one whose last block pays
+	// rewards the next block may read) goes to a writer, after the previous
+	// write joined.
+	tHand := time.Now()
+	waited := p.joinWait
+	p.open = append(p.open, j)
+	p.unwritten[hash] = j
+	if len(p.open) >= p.k || len(j.nopay) > 0 {
+		if err := p.seal(); err != nil {
+			return false, err
+		}
+	}
+	dJoin := p.joinWait - waited
+	dHand := time.Since(tHand) - dJoin
 
 	fields := []interface{}{
 		"n", n, "txs", len(blk.Transactions()), "gas", res.usedGas, "mode", "pipe",
@@ -518,7 +684,7 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 		"exec", res.phases.Exec, "root", res.phases.Finalize,
 		"setup", res.phases.Setup, "collect", res.phases.Collect,
 		"proc", res.dProcess, "valid", res.dValidate,
-		"capture", dCapture, "join", dJoin, "handoff", dHand, "layered", len(layers) > 0,
+		"capture", dCapture, "join", dJoin, "handoff", dHand, "layered", len(layers),
 		"total", time.Since(tStart), "tMs", time.Now().UnixMilli(),
 	}
 	if time.Since(tStart) >= slowBlockThreshold {
@@ -529,15 +695,48 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	return false, nil
 }
 
-// runPipeWrite is the writer goroutine of one block: the serial path's
-// write, with the QMDB rows, undo record and executed result the hand-off
-// captured.
-func (bc *BlockChain) runPipeWrite(j *pipeJob) {
+// runPipeWrite is the writer goroutine of one batch: one transaction, each
+// block written as the serial path writes it, in order, with the QMDB rows
+// (replayed with the last block), undo records and executed results the
+// import captured.
+func (bc *BlockChain) runPipeWrite(b *pipeBatch) {
 	t0 := time.Now()
-	_, j.err = bc.writeBlockWithStateMode(j.blk, j.receipts, j.ibs, j.nopay, &j.usedGas, &j.pw)
-	j.dWrite = time.Since(t0)
-	if j.err == nil {
-		blockWriteTimer.Observe(float64(j.dWrite))
+	last := b.last()
+	var dBlocks time.Duration
+	b.err = bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
+		tb := time.Now()
+		for _, j := range b.jobs {
+			j.pw.tx = tx
+			if j == last {
+				j.pw.flush = b.flush
+			}
+			if _, err := bc.writeBlockWithStateMode(j.blk, j.receipts, j.ibs, j.nopay, &j.usedGas, &j.pw); err != nil {
+				return err
+			}
+			j.pw.tx = nil
+			if catchUpPipeBlockWrittenForTest != nil {
+				catchUpPipeBlockWrittenForTest(j.number)
+			}
+		}
+		dBlocks = time.Since(tb)
+		if catchUpPipeBeforeCommitForTest != nil {
+			return catchUpPipeBeforeCommitForTest(last.number)
+		}
+		return nil
+	})
+	b.dWrite = time.Since(t0)
+	if b.err == nil {
+		per := b.dWrite / time.Duration(len(b.jobs))
+		for range b.jobs {
+			blockWriteTimer.Observe(float64(per))
+		}
+		fields := []interface{}{"from", b.jobs[0].number, "to", last.number, "blocks", len(b.jobs),
+			"rows", len(b.flush.rows), "blocksIn", dBlocks, "commit", b.dWrite - dBlocks, "total", b.dWrite}
+		if b.dWrite >= slowBlockThreshold {
+			log.Info("blockwrite batch", fields...)
+		} else {
+			log.Debug("blockwrite batch", fields...)
+		}
 	}
-	close(j.done)
+	close(b.done)
 }

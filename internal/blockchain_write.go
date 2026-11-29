@@ -166,6 +166,12 @@ type pipeWrite struct {
 	// beforeCommit, when set, runs at the end of the write transaction
 	// (tests: a failed write rolls back every row of the block).
 	beforeCommit func(number uint64) error
+	// tx, when set, is a batch transaction several blocks are written into
+	// (2b); the batch commits it. The block is then neither added to the
+	// block cache nor its total difficulty to the td cache here: both make
+	// a block look stored, so the batch adds them after its commit (td).
+	tx kv.RwTx
+	td *uint256.Int
 }
 
 // writeBlockWithStateMode is writeBlockWithState; with pw set it is a range
@@ -188,8 +194,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		tracing.Int64Attr("block.tx_count", int64(len(blk.Body().Transactions()))),
 		tracing.Int64Attr("block.receipt_count", int64(len(receipts))),
 	)
+	inBatch := pw != nil && pw.tx != nil
 	defer func() {
-		if retErr == nil && bc.blockCache != nil {
+		if retErr == nil && bc.blockCache != nil && !inBatch {
 			// Commit-to-canonical of this block runs two views later and looks
 			// in the block cache first; nothing added the imported (or sealed)
 			// instance, so every commit decoded 163k transactions from MDBX
@@ -266,7 +273,11 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		nSlots int
 	)
 
-	if err := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
+	update := bc.ChainDB.Update
+	if inBatch {
+		update = func(_ context.Context, f func(kv.RwTx) error) error { return f(pw.tx) }
+	}
+	if err := update(bc.ctx, func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		if traceNativeCommit {
 			writeTxID = tx.ViewID()
@@ -780,7 +791,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		bc.jmtStoreRefresh()
 	}
 
-	if externTd != nil {
+	if inBatch {
+		pw.td = externTd
+	} else if externTd != nil {
 		bc.tdCache.Add(blk.Hash(), externTd)
 	}
 
