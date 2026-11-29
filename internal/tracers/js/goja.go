@@ -664,7 +664,7 @@ func (do *dbObj) GetBalance(addrSlice goja.Value) goja.Value {
 	}
 	addr := common.BytesToAddress(a)
 	value := do.db.GetBalance(addr)
-	res, err := do.toBig(do.vm, value.String())
+	res, err := do.toBig(do.vm, value.Dec())
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -771,7 +771,7 @@ func (co *contractObj) GetAddress() goja.Value {
 
 func (co *contractObj) GetValue() goja.Value {
 	value := co.contract.Value()
-	res, err := co.toBig(co.vm, value.String())
+	res, err := co.toBig(co.vm, value.Dec())
 	if err != nil {
 		co.vm.Interrupt(err)
 		return nil
