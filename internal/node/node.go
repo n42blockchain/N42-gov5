@@ -1145,6 +1145,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			}
 			qmdbRC.EnableUndoRecording()
 			realBC.SetQMDBRootComputer(qmdbRC)
+			realBC.SetCatchUpPipeline(cfg.NodeCfg.CatchUpPipeline)
 			undoWindow := internal.SetQMDBUndoWindow(cfg.NodeCfg.QMDBUndoWindow)
 			proofProvider := internal.NewQMDBStateProofProvider(realBC.Config())
 			if cfg.NodeCfg.QMDBHistory {

@@ -117,6 +117,10 @@ type NodeConfig struct {
 	// are kept (recent-heights proofs, sibling-switch unwinds). 0 = default
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
+	// CatchUpPipeline overlaps each block's write with the next block's
+	// execution during anchor-gated range catch-up (QMDB chains; off by
+	// default; inert on every other import path).
+	CatchUpPipeline bool `json:"catchup_pipeline,omitempty" yaml:"catchup_pipeline,omitempty"`
 
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`

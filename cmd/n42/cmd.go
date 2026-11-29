@@ -100,6 +100,12 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.NodeCfg.QMDBHistory,
 	},
 	&cli.BoolFlag{
+		Name:        "sync.catchup-pipeline",
+		Usage:       "Range catch-up below a verified CommitQC (anchor gate, enforce): write block N while block N+1 executes (QMDB chains; import notices still follow each durable write in order)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpPipeline,
+	},
+	&cli.BoolFlag{
 		Name:        "state.qmdb-history.reseed",
 		Usage:       "With --state.qmdb-history: discard a journal that cannot continue (node ran without the flag) and start a new one at the current head instead of refusing to start",
 		Category:    "NODE",
