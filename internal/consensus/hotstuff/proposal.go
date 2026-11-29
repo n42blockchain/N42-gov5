@@ -143,7 +143,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// the view times out and another leader takes over, which is recoverable,
 	// whereas an unjournalled commitment is not.
 	if e.voteRefusedAfterTimeout(view, "propose") {
-		log.Warn("hotstuff: sealed block dropped — own timeout already sent for this view (E7a)",
+		log.Warn("hotstuff: sealed block dropped — own timeout sent for this view (E7a) or AM43 vote floor",
 			"view", view, "block", blockHash.Hex()[:12])
 		return nil
 	}
@@ -280,6 +280,9 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			return vErr
 		}
 	}
+
+	// AM43 W0: the proposer's signature over view and its JustifyQC verified.
+	e.observeFloorCert(proposal.Proposer, proposal.View, proposal.JustifyQC.View)
 
 	// HotStuff-2 safety rule.
 	if !e.roundState.IsSafeToVote(&proposal.JustifyQC) {

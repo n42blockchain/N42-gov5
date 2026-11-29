@@ -263,11 +263,15 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 		return
 	}
 
+	ran := false
 	for {
 		nextTarget := s.catchUpTarget.Swap(0)
-		if nextTarget > 0 {
+		if nextTarget > 0 && s.catchUpRunner != nil {
+			ran = s.catchUpRunner(nextTarget) || ran // test seam
+		} else if nextTarget > 0 {
 			peers := s.catchUpPeerSet()
 			if len(peers) > 0 {
+				ran = true
 				// S2: a gap beyond the live window (or Range mode) runs the
 				// parallel pipeline; it hands forks, unknown ancestors and
 				// evicted tails back to the serial path.
@@ -284,6 +288,9 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 		// the enqueuer acquired ownership and will do so.
 		s.catchUpInProgress.Store(false)
 		if s.catchUpTarget.Load() == 0 || !s.catchUpInProgress.CompareAndSwap(false, true) {
+			if ran {
+				s.notifyCaughtUp("catch-up exit") // AM42, once per worker exit
+			}
 			return
 		}
 	}

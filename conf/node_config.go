@@ -142,6 +142,13 @@ type NodeConfig struct {
 	// IO it adds to a production node. 0 = unthrottled (default).
 	SyncHistoryBackfillRate uint64 `json:"sync_history_backfill_rate,omitempty" yaml:"sync_history_backfill_rate,omitempty"`
 
+	// ConsensusVoteFloor is the AM43 rule 7 operator vote floor
+	// (--consensus.vote-floor): this validator key signed nothing above this
+	// view. It sets the HotStuff vote floor directly (no W0 collection) and
+	// never lowers a floor taken from an existing journal. nil = unset; zero
+	// is valid (the key never signed anything).
+	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
+
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`
 

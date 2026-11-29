@@ -248,8 +248,17 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 //     (classifyGossipAge), after a late one is queued for the engine;
 //   - Accept: everything else, including future views (the engine buffers
 //     or view-jumps on them) and every Decide / NewView. A message this node
-//     published itself is accepted once it decodes.
+//     published itself is accepted once it decodes: it is judged against the
+//     view it names, not against the view this node has moved to since. An
+//     ordinary publish does not set m.Local (pubsub v0.18), so own messages
+//     are recognised by ReceivedFrom == this node's peer ID. Without that a
+//     Timeout that completed a TC locally -- moving the view before the async
+//     publish ran -- was dropped here as stale and never left the node.
 func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan<- lateGossip) pubsub.ValidatorEx {
+	var self peer.ID
+	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
+		self = p.PeerID()
+	}
 	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		var rxAt time.Time
 		if contentionDiagEnabled {
@@ -271,7 +280,8 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			s.noteDecodeFailure("fields", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
-		if !m.Local {
+		own := m.Local || (self != "" && m.ReceivedFrom == self)
+		if !own {
 			switch classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) {
 			case gossipLate:
 				select {

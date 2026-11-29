@@ -136,3 +136,19 @@ func (bc *BlockChain) SetFutureInsertGate(hold func(number uint64) bool) {
 	}
 	bc.futureGate.hold.Store(&hold)
 }
+
+// SetFutureInsertHook installs fn, called after the future queue inserts a
+// block (AM42): an import there used to reach neither the consensus import
+// notice nor the profile-1 proposal check, so a proposal queued during
+// catch-up was never voted. nil removes it.
+func (bc *BlockChain) SetFutureInsertHook(fn func(block.IBlock)) {
+	if fn == nil {
+		bc.futureHook.Store(nil)
+		return
+	}
+	bc.futureHook.Store(&fn)
+}
+
+// RetryFutureBlocks runs one pass of the future queue now instead of at the
+// next timer tick (AM42: on leaving catch-up).
+func (bc *BlockChain) RetryFutureBlocks() { bc.processFutureBlocks() }

@@ -443,6 +443,15 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		if s.blockFetcher != nil {
 			go s.blockFetcher.CatchUp()
 		}
+		// AM42: give the view up now rather than sit it out under back-off;
+		// the TC moves the fleet on while this node catches up.
+		if ce := s.engine.Engine(); ce != nil {
+			go func() {
+				if err := ce.TimeoutViewNow(view); err != nil {
+					log.Warn("hotstuff: behind-leader timeout failed", "view", view, "err", err)
+				}
+			}()
+		}
 		return
 	}
 	dBehind = time.Since(tGate)
@@ -510,10 +519,14 @@ type Service struct {
 	voteStorePath      string
 	voteStoreBinding   []byte
 	voteStoreRequested bool
-	voteStoreClose     sync.Once
-	engine             *HotStuff
-	p2p                P2PPublisher
-	db                 kv.RwDB
+	// operatorVoteFloor is the AM43 rule 7 operator floor
+	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
+	// that never signed anything (a fresh key on a fresh datadir).
+	operatorVoteFloor *ViewNumber
+	voteStoreClose    sync.Once
+	engine            *HotStuff
+	p2p               P2PPublisher
+	db                kv.RwDB
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -1523,9 +1536,12 @@ func (s *Service) pacemakerLoop() {
 		}
 
 		pm := ce.Pacemaker()
+		rearm := pm.RearmChan()
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-rearm:
+			continue // AM42: the deadline moved; re-arm the timer to it
 		case <-pm.TimeoutChan():
 			if err := ce.OnTimeout(); err != nil {
 				log.Warn("hotstuff: timeout handling error", "err", err)
@@ -1710,6 +1726,9 @@ func (s *Service) recoverState() error {
 	}); err != nil {
 		return err
 	}
+	// AM43: no record at all is "no journal" (an unreadable or partial one
+	// already failed above or in openVoteStore, rule 5).
+	noJournal := state == nil
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
@@ -1757,6 +1776,9 @@ func (s *Service) recoverState() error {
 		state.LastCommitVotedView, state.LastCommitVotedHash)
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
+	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
+		return err
+	}
 
 	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
@@ -2501,4 +2523,62 @@ func catchUpEpochOf(view, epochLength uint64) uint64 {
 		return 0
 	}
 	return (view - 1) / epochLength
+}
+
+// SetOperatorVoteFloor sets the AM43 rule 7 operator floor
+// (--consensus.vote-floor): this key signed nothing above floor. Zero is
+// valid (the key never signed). Call before Start, only when the operator
+// set the knob.
+func (s *Service) SetOperatorVoteFloor(floor uint64) error {
+	if !certViewValid(ViewNumber(floor)) {
+		return fmt.Errorf("consensus.vote-floor %d is not a valid view", floor)
+	}
+	f := ViewNumber(floor)
+	s.operatorVoteFloor = &f
+	return nil
+}
+
+// applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
+// (or pending collection), raised by the operator floor, never lowered by
+// it; with no journal and no operator floor the node collects W0 first.
+// When no journal existed, the floor state is journalled at once, before
+// this node signs anything (AM43 item 4).
+func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
+	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
+	if s.operatorVoteFloor != nil {
+		op := *s.operatorVoteFloor
+		before, _ := ce.VoteFloor()
+		ce.SetOperatorVoteFloor(op)
+		after, _ := ce.VoteFloor()
+		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
+			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+	}
+	if !noJournal {
+		return nil
+	}
+	if s.operatorVoteFloor == nil {
+		ce.StartVoteFloorCollection()
+	}
+	ce.mu.Lock()
+	st := ce.snapshotState()
+	ce.mu.Unlock()
+	// The main store; seedVoteStore copies the same snapshot into a separate
+	// vote store right after recovery, still before any message is signed.
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+		return fmt.Errorf("journal AM43 vote floor: %w", err)
+	}
+	return nil
+}
+
+// NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
+// node left catch-up, so consensus re-arms its view timer at the base
+// timeout, votes on a standing proposal if it may, or announces its view.
+func (s *Service) NotifyCaughtUp() {
+	ce := s.engine.Engine()
+	if ce == nil {
+		return
+	}
+	if err := ce.OnCaughtUp(); err != nil {
+		log.Warn("hotstuff: caught-up handling failed", "err", err)
+	}
 }

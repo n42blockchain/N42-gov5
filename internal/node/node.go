@@ -2015,6 +2015,11 @@ func (n *Node) Start() error {
 			n.p2pGenesisHash, os.Getenv("N42_SEPARATE_VOTE_DB") == "1"); err != nil {
 			return fmt.Errorf("configure hotstuff vote store: %w", err)
 		}
+		if f := n.config.NodeCfg.ConsensusVoteFloor; f != nil {
+			if err := svc.SetOperatorVoteFloor(*f); err != nil {
+				return fmt.Errorf("configure hotstuff vote floor: %w", err)
+			}
+		}
 		svc.SetBlockProducer(n.miner)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip

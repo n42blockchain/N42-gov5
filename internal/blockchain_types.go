@@ -278,6 +278,9 @@ type BlockChain struct {
 	// futureGate: optional sync-mode hold on future-queue retries
 	// (SetFutureInsertGate, sync S5 Range handover).
 	futureGate         futureInsertGate
+	// futureHook (AM42) is told about each block the future queue inserted,
+	// so the sync layer can notify consensus and run the profile-1 check.
+	futureHook atomic.Pointer[func(block.IBlock)]
 	futureQueuePassive bool
 
 	procInterrupt int32
