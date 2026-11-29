@@ -30,7 +30,7 @@ require (
 	github.com/hashicorp/golang-lru v1.0.2
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/holiman/bloomfilter/v2 v2.0.3
-	github.com/holiman/uint256 v1.3.2 // resolved via replace below to v1.2.3 to preserve current MarshalJSON/MainnetGenesisHash semantics
+	github.com/holiman/uint256 v1.3.2
 	github.com/kr/pretty v0.3.1
 	github.com/libp2p/go-libp2p v0.50.0
 	github.com/libp2p/go-libp2p-pubsub v0.18.0
@@ -63,8 +63,6 @@ require (
 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce
 	gopkg.in/yaml.v2 v2.4.0
 )
-
-replace github.com/holiman/uint256 => github.com/holiman/uint256 v1.2.3
 
 require (
 	github.com/anacrolix/torrent v1.61.0
