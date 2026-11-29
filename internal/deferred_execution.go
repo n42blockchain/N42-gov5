@@ -58,7 +58,23 @@ var ErrDeferredResultUnknown = fmt.Errorf("deferred execution: parent result unk
 // checkDeferredHeader verifies that header's execution fields are this
 // node's result of the parent. parent is the parent's header.
 func checkDeferredHeader(config *params.ChainConfig, tx kv.Getter, header, parent *block.Header) error {
-	want, err := ExecutedResultOfHeader(config, tx, parent)
+	return checkDeferredHeaderAgainst(config, header, parent, func() (rawdb.ExecutedResult, error) {
+		return ExecutedResultOfHeader(config, tx, parent)
+	})
+}
+
+// checkDeferredHeaderAgainst is checkDeferredHeader with the parent's stored
+// result supplied by stored (range catch-up pipelining: the parent's write
+// is in flight and its result is the one the hand-off computed). A parent
+// before the fork, or the genesis, still answers with its own header fields.
+func checkDeferredHeaderAgainst(config *params.ChainConfig, header, parent *block.Header, stored func() (rawdb.ExecutedResult, error)) error {
+	var want rawdb.ExecutedResult
+	var err error
+	if config == nil || !config.IsDeferredExecution(parent.Time) || parent.Number.Uint64() == 0 {
+		want, err = ExecutedResultOfHeader(config, nil, parent)
+	} else {
+		want, err = stored()
+	}
 	if err != nil {
 		return err
 	}
