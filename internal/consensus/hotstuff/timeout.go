@@ -166,6 +166,7 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	}
 
 	if timeout.View < view {
+		e.adoptLateTimeoutHighQC(timeout)
 		return nil
 	}
 
@@ -198,6 +199,17 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return err
 	}
 
+	// AM38 item 1: adopt a high QC above our lock. The signature is
+	// batch-verified only at TC time (AM22(b)), so a timeout that would raise
+	// the lock pays one individual check first; any other timeout keeps the
+	// batch path.
+	if !own && timeout.HighQC.View > e.roundState.LockedQC().View {
+		if !e.verifyTimeoutSignature(vs, timeout) {
+			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
+		}
+		e.adoptTimeoutHighQC(timeout)
+	}
+
 	nValidators := vs.Len()
 	quorumSize := vs.QuorumSize()
 	nextView := e.viewAfterTC(view)
@@ -227,6 +239,71 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	}
 
 	return nil
+}
+
+// adoptTimeoutHighQC (AM38 item 1) raises the lock to the high QC of one
+// received timeout whose sender signature and high QC have both been
+// verified by the caller. Every timeout counts, not only the 2f+1 a TC
+// aggregates: a QC that only some honest node holds (a hidden lock) would
+// otherwise stay hidden from the next leader whenever its holder's timeout
+// is not among those picked, and that leader's proposal would fail the
+// holder's safety rule view after view. UpdateLockedQC is monotonic, so a
+// lower QC never lowers the lock, and the consecutive-timeout count is left
+// alone (AM33).
+//
+// The raised lock is not journalled here. Adopting a QC only narrows what
+// this node will vote for; losing it in a crash restores the older, lower
+// lock, which every honest node may hold anyway. Commit safety rests on the
+// lock written with each commit vote (journalCommitVote writes the full
+// in-memory lock), and the next snapshot persists the raised lock as usual
+// (persistableLock). This matches the TC, NewView and SyncInfo adoptions.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) {
+	if timeout.HighQC.View <= e.roundState.LockedQC().View {
+		return
+	}
+	log.Debug("hotstuff: lock raised from a timeout's high QC (AM38)",
+		"timeoutView", timeout.View, "sender", timeout.Sender,
+		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View)
+	e.roundState.UpdateLockedQC(&timeout.HighQC)
+}
+
+// verifyTimeoutSignature checks one timeout's BLS signature against the
+// sender's key in vs.
+func (e *ConsensusEngine) verifyTimeoutSignature(vs *ValidatorSet, timeout *TimeoutMessage) bool {
+	if vs == nil {
+		return false
+	}
+	pk, err := vs.GetPublicKey(timeout.Sender)
+	if err != nil {
+		return false
+	}
+	return VerifyBLSSignature(timeout.Signature, pk, e.timeoutSigningMessage(timeout.View))
+}
+
+// adoptLateTimeoutHighQC handles a timeout for a view this node has already
+// left (AM38 item 1): it is not counted anywhere, but its high QC is adopted
+// once the sender's signature (against the set of that view) and the QC
+// verify. Only a QC above the lock costs any crypto. Caller must hold e.mu.
+func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
+	if timeout == nil || timeout.HighQC.View <= e.roundState.LockedQC().View {
+		return
+	}
+	vs := e.p1Set
+	if vs == nil {
+		vs = e.validatorSetForView(timeout.View)
+	}
+	if !e.verifyTimeoutSignature(vs, timeout) {
+		log.Debug("hotstuff: late timeout with an invalid signature, high QC not adopted",
+			"timeoutView", timeout.View, "sender", timeout.Sender)
+		return
+	}
+	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
+		log.Debug("hotstuff: late timeout with an invalid high QC, not adopted",
+			"timeoutView", timeout.View, "sender", timeout.Sender, "err", err)
+		return
+	}
+	e.adoptTimeoutHighQC(timeout)
 }
 
 // handleFutureViewTimeout handles a timeout from a future view.
@@ -261,6 +338,8 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		return err
 	}
+	// AM38 item 1: signature and high QC both verified.
+	e.adoptTimeoutHighQC(timeout)
 
 	if e.futureTimeouts == nil {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
