@@ -266,7 +266,9 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 	ran := false
 	for {
 		nextTarget := s.catchUpTarget.Swap(0)
-		if nextTarget > 0 {
+		if nextTarget > 0 && s.catchUpRunner != nil {
+			ran = s.catchUpRunner(nextTarget) || ran // test seam
+		} else if nextTarget > 0 {
 			peers := s.catchUpPeerSet()
 			if len(peers) > 0 {
 				ran = true
