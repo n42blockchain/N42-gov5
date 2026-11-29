@@ -29,6 +29,8 @@ import (
 // Sample is the self-contained re-execution package written by -prestate.
 type Sample struct {
 	Format   string                `json:"format"`
+	Bucket   string                `json:"bucket,omitempty"`
+	Describe string                `json:"description,omitempty"`
 	Note     string                `json:"note"`
 	Env      Env                   `json:"env"`
 	Config   json.RawMessage       `json:"config"`
@@ -93,7 +95,8 @@ type PostJS struct {
 type Expected struct {
 	Status     uint64             `json:"status"`
 	GasUsed    uint64             `json:"gasUsed"`
-	ReturnData string             `json:"returnData"`
+	ReturnData string             `json:"returnData,omitempty"`
+	RetNote    string             `json:"returnDataNote,omitempty"`
 	Logs       []LogJS            `json:"logs"`
 	Post       map[string]*PostJS `json:"post"`
 	RecStatus  uint64             `json:"receiptStatus"`
@@ -327,7 +330,7 @@ func (d *diffWriter) post() map[string]*PostJS {
 func lower(a types.Address) string { return strings.ToLower(a.String()) }
 
 // capture builds the sample for (block n, tx index idx) of the database view.
-func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int) (*Sample, error) {
+func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int, genesisCfg string) (*Sample, error) {
 	blk, err := rawdb.ReadBlockByNumber(tx, n)
 	if err != nil || blk == nil {
 		return nil, fmt.Errorf("no block %d: %v", n, err)
@@ -492,7 +495,15 @@ func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int) (*Sample, err
 		}
 	}
 	s.Env = e
-	s.Config, _ = json.Marshal(cfg)
+	if genesisCfg != "" {
+		gc, err := genesisConfigJSON(genesisCfg)
+		if err != nil {
+			return nil, err
+		}
+		s.Config = gc
+	} else {
+		s.Config, _ = json.Marshal(cfg)
+	}
 	s.Rules, _ = json.Marshal(cfg.RulesWithTimestamp(n, hdr.Time))
 	var logs []LogJS
 	for _, l := range rc.Logs {
@@ -505,8 +516,13 @@ func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int) (*Sample, err
 	if logs == nil {
 		logs = []LogJS{}
 	}
-	s.Expected = Expected{Status: rc.Status, GasUsed: rc.GasUsed, ReturnData: hx(ret), Logs: logs, Post: dw.post(),
+	s.Expected = Expected{Status: rc.Status, GasUsed: rc.GasUsed, Logs: logs, Post: dw.post(),
 		RecStatus: recs[idx].Status, RecGasUsed: recs[idx].GasUsed}
+	if rc.Status == 1 {
+		s.Expected.ReturnData = hx(ret)
+	} else {
+		s.Expected.RetNote = "returnData omitted on failure: not consensus-relevant (gov5 reports the unstored runtime code after a code-deposit OOG; the spec output of an exceptional halt is empty)"
+	}
 	s.Note = "pre = state immediately before the tx (after the block's earlier txs and system calls); " +
 		"accounts in `absent` were read and do not exist; storage slots not listed read as zero"
 	return s, nil
@@ -521,6 +537,12 @@ func verifySample(raw []byte) (string, error) {
 	var cfg params.ChainConfig
 	if err := json.Unmarshal(s.Config, &cfg); err != nil {
 		return "", fmt.Errorf("config: %w", err)
+	}
+	params.NormalizeConsensus(&cfg)
+	var haveRules bytes.Buffer
+	_ = json.Compact(&haveRules, s.Rules)
+	if wantRules, err := json.Marshal(cfg.RulesWithTimestamp(s.Env.Block, s.Env.Timestamp)); err != nil || !bytes.Equal(wantRules, haveRules.Bytes()) {
+		return string(wantRules) + "\n" + string(s.Rules), fmt.Errorf("config does not reproduce the sample's rules")
 	}
 	m := newMem(nil)
 	for ak, aj := range s.Pre {
@@ -597,7 +619,7 @@ func verifySample(raw []byte) (string, error) {
 	if rc.GasUsed != s.Expected.GasUsed {
 		problems = append(problems, fmt.Sprintf("gasUsed %d != %d", rc.GasUsed, s.Expected.GasUsed))
 	}
-	if hx(ret) != s.Expected.ReturnData {
+	if s.Expected.ReturnData != "" && hx(ret) != s.Expected.ReturnData {
 		problems = append(problems, "returnData differs")
 	}
 	gotLogs, _ := json.Marshal(func() []LogJS {
@@ -637,3 +659,21 @@ func writeSample(path string, s *Sample) ([]byte, error) {
 }
 
 var _ = big.NewInt
+
+// genesisConfigJSON returns the `config` object of a Profile-1 genesis file
+// (same keys and notation) without the hotstuff section: the consensus engine
+// parameters (validator keys, committee seed) play no role in executing a tx.
+func genesisConfigJSON(path string) (json.RawMessage, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var g struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &g); err != nil || g.Config == nil {
+		return nil, fmt.Errorf("genesis config: %v", err)
+	}
+	delete(g.Config, "hotstuff")
+	return json.Marshal(g.Config)
+}
