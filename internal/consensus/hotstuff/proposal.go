@@ -116,15 +116,21 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// view, and the re-proposal could then never be voted. Drop it, like
 	// the stale-parent check above: the phase stays WaitingForProposal, so a
 	// freshly sealed block for this view can still be proposed, and the
-	// miner's gate now reports the block superseded. A block whose header
-	// view this node never recorded (Seal records its own) is not judged
-	// here; the voters' rule still applies to it.
+	// miner's gate now reports the block superseded. The producer is asked
+	// once per view (OutputRebuild) for that fresh block, extending the
+	// lock's block; the phase check above admits only one proposal per view.
+	// A block whose header view this node never recorded (Seal records its
+	// own) is not judged here; the voters' rule still applies to it.
 	if e.profile1() {
 		if headerView, known := e.profile1HeaderView(blockHash); known {
 			if justifyView := e.roundState.LockedQC().View; !(justifyView < headerView && headerView <= view) {
 				log.Warn("hotstuff: sealed block dropped — header view outside (justify view, proposal view] (AM38)",
 					"view", view, "block", blockHash.Hex()[:12], "headerView", headerView, "justifyView", justifyView)
 				metricProposalHeaderView.Inc()
+				if e.p1RebuildView != view {
+					e.p1RebuildView = view
+					return e.emit(EngineOutput{Type: OutputRebuild, View: view, Hash: e.roundState.LockedQC().BlockHash})
+				}
 				return nil
 			}
 		}

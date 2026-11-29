@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -88,10 +89,22 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: b}); err != nil {
 				t.Fatalf("onBlockReady: %v", err)
 			}
-			if p := am38RecertProposal(drainOutputs(out)); p != nil {
+			dropOuts := drainOutputs(out)
+			if p := am38RecertProposal(dropOuts); p != nil {
 				t.Fatalf("leader proposed B (justify view %d, header view %d): no honest voter can vote it", p.JustifyQC.View, headerView)
 			}
-			if metricProposalHeaderView.Get()-before != 1 {
+			// The producer is asked once for a fresh block on the lock's block.
+			if r := am38Rebuilds(dropOuts); len(r) != 1 || r[0].View != view || r[0].Hash != parent {
+				t.Fatalf("rebuild requests %+v, want one for view %d on P", r, view)
+			}
+			// (a) no loop: a second drop in the same view asks again never.
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: b}); err != nil {
+				t.Fatalf("onBlockReady again: %v", err)
+			}
+			if again := drainOutputs(out); am38RecertProposal(again) != nil || len(am38Rebuilds(again)) != 0 {
+				t.Fatal("second drop in the view proposed or asked for another rebuild")
+			}
+			if metricProposalHeaderView.Get()-before != 2 { // both drops
 				t.Fatal("hotstuff_proposal_header_view_total not counted")
 			}
 			if ph := e.roundState.Phase(); ph != PhaseWaitingForProposal {
@@ -114,7 +127,8 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 				t.Fatal("header_view refusal not counted")
 			}
 
-			// The fresh block for this view goes out and is voted.
+			// The fresh block for this view, sealed by the rebuild, goes out
+			// in the same view (no timeout) and is voted.
 			fresh := types.Hash{0xF1, byte(recert)}
 			e.noteProfile1HeaderView(fresh, view)
 			e.rememberImported(fresh, parent)
@@ -124,6 +138,19 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			proposal := am38RecertProposal(drainOutputs(out))
 			if proposal == nil || proposal.BlockHash != fresh {
 				t.Fatal("leader did not propose the fresh block")
+			}
+			if e.CurrentView() != view {
+				t.Fatalf("view moved to %d before the fresh proposal", e.CurrentView())
+			}
+			// (b) no double proposal: a further seal in this view is dropped.
+			late := types.Hash{0xF2, byte(recert)}
+			e.noteProfile1HeaderView(late, view)
+			e.rememberImported(late, parent)
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: late}); err != nil {
+				t.Fatalf("onBlockReady(late): %v", err)
+			}
+			if again := drainOutputs(out); am38RecertProposal(again) != nil || len(am38Rebuilds(again)) != 0 {
+				t.Fatal("a second block was proposed, or a rebuild requested, after the fresh proposal")
 			}
 			if proposal.JustifyQC.View != recert || proposal.JustifyQC.BlockHash != parent {
 				t.Fatalf("fresh justify = (view %d, %x), want QC(P, %d)", proposal.JustifyQC.View, proposal.JustifyQC.BlockHash[:2], recert)
@@ -138,6 +165,48 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 				t.Fatalf("voter cast %d votes for the fresh block, want 1", n)
 			}
 		})
+	}
+}
+
+// am38Rebuilds returns the OutputRebuild requests in outs.
+func am38Rebuilds(outs []EngineOutput) []EngineOutput {
+	var r []EngineOutput
+	for _, o := range outs {
+		if o.Type == OutputRebuild {
+			r = append(r, o)
+		}
+	}
+	return r
+}
+
+// The service turns OutputRebuild into a block production on the lock's
+// block, only while its view is current and led by this node.
+func TestAM38ServiceRebuildTriggersProduction(t *testing.T) {
+	s, _, producer := hsTNewOutputService(t)
+	ce := s.engine.Engine()
+	view := ce.CurrentView()
+	if !ce.IsCurrentLeader() {
+		for v := view + 1; ; v++ {
+			ce.mu.Lock()
+			err := ce.advanceToView(v)
+			ce.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ce.IsCurrentLeader() {
+				view = v
+				break
+			}
+		}
+	}
+	lock := ce.LockedQC().BlockHash
+	s.handleOutput(EngineOutput{Type: OutputRebuild, View: view - 1, Hash: lock}, time.Time{})
+	if len(producer.triggered) != 0 {
+		t.Fatal("rebuild for a past view triggered production")
+	}
+	s.handleOutput(EngineOutput{Type: OutputRebuild, View: view, Hash: lock}, time.Time{})
+	if len(producer.triggered) != 1 || producer.triggered[0] != lock {
+		t.Fatalf("triggered %v, want one build on the lock's block", producer.triggered)
 	}
 }
 
