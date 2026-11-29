@@ -13,9 +13,9 @@ import "github.com/n42blockchain/N42/common/hexutil"
 // decoder, which accepts hex under every uint256 version.
 
 // MarshalJSON implements json.Marshaler.
-func (h *Header) MarshalJSON() ([]byte, error) {
+func (h Header) MarshalJSON() ([]byte, error) {
 	type plain Header
-	return hexutil.MarshalJSONHexU256((*plain)(h))
+	return hexutil.MarshalJSONHexU256((*plain)(&h))
 }
 
 // MarshalJSON implements json.Marshaler.
