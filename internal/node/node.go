@@ -763,6 +763,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if err := chainConfig.ValidateProfile1(); err != nil {
 			return nil, fmt.Errorf("profile-1 chain config refused: %w", err)
 		}
+		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
+			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
 		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
 			return nil, err
 		}
