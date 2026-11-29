@@ -470,6 +470,14 @@ var (
 		Usage:       "Enable only local network p2p and do not connect to cloud bootstrap nodes.",
 		Destination: &DefaultConfig.P2PCfg.NoDiscovery,
 	}
+	P2PIdentifyPrivate = &cli.BoolFlag{
+		Name: "p2p.identify-private",
+		Usage: "Announce no listen addresses in identify and dial peers only at configured addresses " +
+			"(--p2p.peer, --p2p.bootstrap-node, --p2p.relay-node, admin_addPeer). Addresses learned from " +
+			"identify, peer exchange or discovery are never stored, so redials always use the configured " +
+			"address (e.g. a netfault proxy). Discovered nodes are not dialed. Default off.",
+		Destination: &DefaultConfig.P2PCfg.IdentifyPrivate,
+	}
 	P2PStaticPeers = &cli.StringSliceFlag{
 		Name:        "p2p.peer",
 		Usage:       "Connect with this peer. This flag may be used multiple times.",
@@ -770,6 +778,7 @@ var (
 	p2pFlags = []cli.Flag{
 		P2PTxGossip,
 		P2PNoDiscovery,
+		P2PIdentifyPrivate,
 		P2PAllowList,
 		P2PBootstrapNode,
 		P2PDenyList,
