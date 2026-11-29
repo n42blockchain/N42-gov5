@@ -121,10 +121,11 @@ type Service struct {
 	// again once their parent is applied (keyed by parent hash).
 	deferredMu       sync.Mutex
 	deferredPending  map[types.Hash][]block.IBlock
+	deferredAttempts map[types.Hash]int
+
 	// catchUpRunner replaces one catch-up pass in tests (nil in production);
 	// it reports whether a pass ran.
 	catchUpRunner func(target uint64) bool
-	deferredAttempts map[types.Hash]int
 
 	// p1Verdicts: final deferred-check verdicts on a profile-1 chain
 	// (profile1_vote_check.go).
