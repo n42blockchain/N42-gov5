@@ -153,6 +153,19 @@ func DecodeStagedBlock(blob []byte) (accounts, storage *ChangeSet, err error) {
 	return accounts, storage, nil
 }
 
+// stagedTableAbsent reports a database opened without ChangeSetStaged (an
+// older or foreign table set, e.g. a test database): nothing can be staged
+// there, so readers and truncation treat it as empty. Transactions that
+// cannot answer are assumed to have it.
+func stagedTableAbsent(tx kv.Tx) bool {
+	m, ok := tx.(interface{ ExistsBucket(string) (bool, error) })
+	if !ok {
+		return false
+	}
+	exists, err := m.ExistsBucket(modules.ChangeSetStaged)
+	return err == nil && !exists
+}
+
 // WriteStaged stores block n's staged changesets.
 func WriteStaged(tx kv.RwTx, n uint64, accounts, storage *ChangeSet) error {
 	return tx.Put(modules.ChangeSetStaged, modules.EncodeBlockNumber(n), EncodeStagedBlock(accounts, storage))
@@ -161,6 +174,9 @@ func WriteStaged(tx kv.RwTx, n uint64, accounts, storage *ChangeSet) error {
 // TruncateStaged removes staged rows at or after block from (a re-import of a
 // height rewrites them, like Truncate for the canonical tables).
 func TruncateStaged(tx kv.RwTx, from uint64) error {
+	if stagedTableAbsent(tx) {
+		return nil
+	}
 	c, err := tx.RwCursor(modules.ChangeSetStaged)
 	if err != nil {
 		return err
@@ -179,6 +195,9 @@ func TruncateStaged(tx kv.RwTx, from uint64) error {
 
 // StagedRange returns the lowest and highest staged block, ok=false when none.
 func StagedRange(tx kv.Tx) (from, to uint64, ok bool, err error) {
+	if stagedTableAbsent(tx) {
+		return 0, 0, false, nil
+	}
 	c, err := tx.Cursor(modules.ChangeSetStaged)
 	if err != nil {
 		return 0, 0, false, err
@@ -200,6 +219,9 @@ func StagedRange(tx kv.Tx) (from, to uint64, ok bool, err error) {
 // StorageChangeSet and deletes it. Rows go in with Put, not AppendDup: later
 // blocks may already be in the tables. restored=false when n was not staged.
 func RestoreStaged(tx kv.RwTx, n uint64) (restored bool, err error) {
+	if stagedTableAbsent(tx) {
+		return false, nil
+	}
 	key := modules.EncodeBlockNumber(n)
 	blob, err := tx.GetOne(modules.ChangeSetStaged, key)
 	if err != nil || blob == nil {
