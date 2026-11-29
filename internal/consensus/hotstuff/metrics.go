@@ -78,7 +78,7 @@ var (
 
 // metricVoteRefused counts votes this node refused to cast, by reason --
 // timed_out_view (E7a: it had already sent a Timeout for the view),
-// vote_floor / vote_floor_pending (AM43) -- and refused step: prepare
+// vote_floor / no_journal_abstain (AM43) -- and refused step: prepare
 // (Round-1 vote), commit (CommitVote, including the leader's self commit-vote
 // with its PrepareQC), resend (the Round-1 re-send on a repeat timeout),
 // propose (a leader's proposal, its Round-1 commitment).

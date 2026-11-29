@@ -327,13 +327,11 @@ type ConsensusEngine struct {
 	e7aRefusedRounds      uint8
 
 	// AM43 vote floor: no vote and no proposal in a view <= voteFloor; while
-	// floorPending (started without a journal, W0 not yet learned) no vote or
-	// proposal at all. w0Reports holds, per other member, the highest
-	// verified certificate view seen from it. Journalled with the snapshot.
+	// floorPending (started without a journal and without the operator
+	// floor) no vote or proposal at all. Journalled with the snapshot.
 	// Guarded by e.mu.
 	voteFloor    ViewNumber
 	floorPending bool
-	w0Reports    map[ValidatorIndex]ViewNumber
 
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
@@ -437,8 +435,8 @@ var errTimedOutView = errors.New("hotstuff: vote refused (E7a timed-out view or 
 // journals a vote: E7a -- after sending Timeout(v) this node casts no Round-1
 // vote and no CommitVote in view v (and, as the proposal is the leader's
 // Round-1 commitment, does not propose in v) -- and the AM43 vote floor: no
-// vote or proposal in a view <= the floor, none at all while W0 is still
-// being collected. round names the refused step for the log and the metric.
+// vote or proposal in a view <= the floor, none at all while abstaining
+// (journal missing, no operator floor). round names the refused step for the log and the metric.
 // Each (view, round) is logged and counted once; repeats log at Debug.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string) bool {
@@ -447,7 +445,7 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 	case e.roundState.TimedOutInView(view):
 		reason = "timed_out_view"
 	case e.floorPending:
-		reason = "vote_floor_pending"
+		reason = "no_journal_abstain"
 	case view <= e.voteFloor:
 		reason = "vote_floor"
 	default:
@@ -471,9 +469,9 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 		log.Info("hotstuff: vote refused, own timeout already sent for this view (E7a)",
 			"view", view, "round", round, "highestTimeoutView", e.roundState.HighestTimeoutView(),
 			"reason", reason)
-	case "vote_floor_pending":
-		log.Info("hotstuff: vote refused, journal missing and W0 not yet known; waiting for 2f+1 members (AM43)",
-			"view", view, "round", round, "members", len(e.w0Reports), "need", e.w0Need(), "reason", reason)
+	case "no_journal_abstain":
+		log.Warn("journal missing, no floor source, abstaining",
+			"view", view, "round", round, "reason", reason)
 	default:
 		log.Info("hotstuff: vote refused, view at or below the vote floor (AM43)",
 			"view", view, "round", round, "floor", e.voteFloor, "reason", reason)
