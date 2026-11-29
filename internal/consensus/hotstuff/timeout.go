@@ -34,7 +34,7 @@ func (e *ConsensusEngine) onTimeout() error {
 	if !e.pacemaker.IsTimedOut() {
 		return nil
 	}
-	return e.sendTimeout(view)
+	return e.sendTimeout(view, timeoutCauseTimer)
 }
 
 // rearmBase arms the view timer at the base timeout (AM42 item 2): once this
@@ -51,7 +51,7 @@ func (e *ConsensusEngine) rearmBase(view ViewNumber) {
 // re-broadcast once this node already timed out in it. onTimeout calls it
 // when the view timer has expired, OnCaughtUp (AM42) without waiting for the
 // timer. Caller must hold e.mu.
-func (e *ConsensusEngine) sendTimeout(view ViewNumber) error {
+func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	// AM34: no timeout is signed for the last view; a TC for it is invalid.
 	if !certViewValid(view) {
 		log.Error("hotstuff: view 2^64-1 reached, not signing a timeout (AM34)")
@@ -89,6 +89,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber) error {
 		}); err != nil {
 			return err
 		}
+		metricTimeoutSent(cause).Inc()
 
 		// E7a: sendVote refuses this re-send, since this node has already
 		// sent Timeout(view); it is kept so the refusal is metered.
@@ -178,6 +179,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber) error {
 	}); err != nil {
 		return err
 	}
+	metricTimeoutSent(cause).Inc()
 
 	return e.processOwnTimeout(timeoutMsg)
 }
@@ -722,7 +724,7 @@ func (e *ConsensusEngine) OnCaughtUp() error {
 	e.rearmBase(view) // (a)
 	if e.roundState.TimedOutInView(view) {
 		log.Info("hotstuff: caught up in a view this node already timed out in; re-sending its Timeout (AM42)", "view", view)
-		return e.sendTimeout(view)
+		return e.sendTimeout(view, timeoutCauseCatchup)
 	}
 	if e.roundState.HasVotedInView(view) {
 		return nil // already voted in v: nothing to announce
@@ -733,7 +735,7 @@ func (e *ConsensusEngine) OnCaughtUp() error {
 		return err
 	}
 	log.Info("hotstuff: caught up, no vote possible; announcing the view with a Timeout (AM42)", "view", view)
-	return e.sendTimeout(view) // (c)
+	return e.sendTimeout(view, timeoutCauseCatchup) // (c)
 }
 
 // TimeoutViewNow sends Timeout(view) at once if view is still the current
@@ -747,7 +749,7 @@ func (e *ConsensusEngine) TimeoutViewNow(view ViewNumber) error {
 		return nil
 	}
 	log.Warn("hotstuff: leader behind, timing out its view now (AM42)", "view", view)
-	return e.sendTimeout(view)
+	return e.sendTimeout(view, timeoutCauseAnnounce)
 }
 
 // tryStandingVote casts the Round-1 vote for view's pending proposal through

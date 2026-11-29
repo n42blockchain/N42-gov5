@@ -96,6 +96,20 @@ func metricProductionRefused(reason, stage string) prometheus.Counter {
 		`hotstuff_production_refused_total{reason=%q,stage=%q}`, reason, stage))
 }
 
+// Causes of a Timeout this node sends (hotstuff_timeout_sent_total{cause}).
+const (
+	timeoutCauseTimer    = "timer"    // the view timer expired (OnTimeout), first send or re-broadcast
+	timeoutCauseAnnounce = "announce" // a leader behind gives its view up at once (TimeoutViewNow, AM42)
+	timeoutCauseCatchup  = "catchup"  // the catch-up exit announced the view (OnCaughtUp, AM42)
+)
+
+// metricTimeoutSent counts every Timeout message this node broadcasts, by
+// cause. hotstuff_timeouts counts timer fires only; this one also counts the
+// AM42 sends that do not go through the timer.
+func metricTimeoutSent(cause string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_timeout_sent_total{cause=%q}`, cause))
+}
+
 // Per-view stage latencies of committed views, in seconds (Prometheus base
 // unit, so the default buckets .005s–10s cover the whole consensus range).
 // See ViewPhases in view_timing.go for what each stage spans; propose is
