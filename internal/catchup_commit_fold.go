@@ -36,11 +36,11 @@ package internal
 // lineage, a verification that has not finished in time) falls back to the
 // unchanged separate-transaction path after the write. The resulting rows are
 // the same either way; only the number of write transactions changes. The
-// live path never folds: only the range catch-up insert sets the flag.
+// live path never folds: only the range catch-up insert sets the flag. Off by
+// default (see catchUpFoldEnabled for the measurement).
 
 import (
 	"os"
-	"sync"
 	"time"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -71,24 +71,22 @@ func (bc *BlockChain) SetHeaderCommitCertifier(c HeaderCommitCertifier) {
 	bc.headerCommitCertifier = c
 }
 
-var (
-	catchUpFoldOnce sync.Once
-	catchUpFoldOn   bool
-)
-
 // catchUpFoldEnabled reports whether range catch-up folds the canonical move
-// into the block write. On by default; N42_CATCHUP_FOLD_COMMIT=0 restores the
-// separate transaction.
+// into the block write. Off by default: N42_CATCHUP_FOLD_COMMIT=1 turns it on.
+//
+// Measured on CU1 (10,799 blocks, ~1,150 tx/block) the fold is SLOWER: 23.1
+// against 26.3 blk/s. The separate CommitToCanonicalWith transaction was not
+// on the import's critical path -- it ran while the next block executed, and
+// the next write waited only ~1.3 ms for the writer. Folding it moves its
+// transaction-lookup rows (~1,150 random-key inserts) into the block's own
+// write and commit, which ARE on the critical path: block write 25.9 -> 32.0
+// ms. It stays available for configurations where that trade differs.
 func catchUpFoldEnabled() bool {
-	catchUpFoldOnce.Do(func() {
-		switch os.Getenv("N42_CATCHUP_FOLD_COMMIT") {
-		case "0", "false", "FALSE", "no", "off":
-			catchUpFoldOn = false
-		default:
-			catchUpFoldOn = true
-		}
-	})
-	return catchUpFoldOn
+	switch os.Getenv("N42_CATCHUP_FOLD_COMMIT") {
+	case "1", "true", "TRUE", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // InsertChainFoldCommits is the range catch-up insert: InsertChain (or, with

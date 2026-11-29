@@ -322,6 +322,7 @@ func foldTestDump(tb testing.TB, db kv.RwDB) map[string][]string {
 // the old path (canonical move in the executed hook's own transaction) and
 // through the fold, and requires every table to end up byte-identical.
 func TestCatchUpFoldMatchesSeparateCommit(t *testing.T) {
+	t.Setenv("N42_CATCHUP_FOLD_COMMIT", "1")
 	const n = 12
 	blocks := foldTestSourceChain(t, n)
 
@@ -387,11 +388,26 @@ func TestCatchUpFoldMatchesSeparateCommit(t *testing.T) {
 // TestCatchUpFoldLiveInsertDoesNotFold: a plain InsertChain on a chain with a
 // certifier attached keeps the old behaviour (the hook gets the extra).
 func TestCatchUpFoldLiveInsertDoesNotFold(t *testing.T) {
+	t.Setenv("N42_CATCHUP_FOLD_COMMIT", "1")
 	blocks := foldTestSourceChain(t, 4)
 	imp := newFoldTestImporter(t, memdb.NewTestDB(t), true)
 	defer imp.bc.Close()
 	for _, b := range blocks {
 		imp.importOne(t, b, false)
+	}
+	require.Equal(t, int32(0), imp.cert.fallbacks.Load())
+	require.Equal(t, blocks[2].Hash(), imp.bc.CurrentBlock().Hash())
+}
+
+// TestCatchUpFoldOffByDefault: without the switch the catch-up insert takes
+// the separate-transaction path (the hook sees every extra).
+func TestCatchUpFoldOffByDefault(t *testing.T) {
+	t.Setenv("N42_CATCHUP_FOLD_COMMIT", "")
+	blocks := foldTestSourceChain(t, 4)
+	imp := newFoldTestImporter(t, memdb.NewTestDB(t), true)
+	defer imp.bc.Close()
+	for _, b := range blocks {
+		imp.importOne(t, b, true)
 	}
 	require.Equal(t, int32(0), imp.cert.fallbacks.Load())
 	require.Equal(t, blocks[2].Hash(), imp.bc.CurrentBlock().Hash())
@@ -414,6 +430,7 @@ func TestCatchUpFoldCrashChild(t *testing.T) {
 	if dir == "" {
 		t.Skip("child process of TestCatchUpFoldCrash")
 	}
+	t.Setenv("N42_CATCHUP_FOLD_COMMIT", "1")
 	blocks := foldTestSourceChain(t, foldCrashBlocks)
 	db := foldCrashOpen(dir)
 	imp := newFoldTestImporter(t, db, true)
@@ -492,6 +509,7 @@ func TestCatchUpFoldCrash(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns child processes")
 	}
+	t.Setenv("N42_CATCHUP_FOLD_COMMIT", "1")
 	dir := t.TempDir()
 	run := func(killAfter int, delay time.Duration) (resumed uint64, finished bool) {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestCatchUpFoldCrashChild$", "-test.v")
