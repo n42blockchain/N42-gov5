@@ -67,18 +67,28 @@ func (e *ConsensusEngine) profile1HeaderView(blockHash types.Hash) (ViewNumber, 
 	return v, ok
 }
 
-// profile1HeaderViewInRange is the AM38 item 6 vote rule, tightened to own
-// proposals only: on profile 1 the Round-1 vote for view's proposal requires
-// the block header's view to be view itself -- the block the proposer built
-// and sealed for this view, so its coinbase and seal are the proposer's (B1,
-// B2, B3, E6). A header at or below the justify view, or above the proposal
-// view, is refused and counted under
-// n42_blocks_refused_total{reason="header_view"}; a header in (justify view,
-// view) -- another view's block re-proposed -- is refused and counted under
-// hotstuff_votes_refused_total{reason="not_proposer_block",round="prepare"}. A block
-// with no recorded header view has not passed the vote-time header check
-// and gets no vote either, nor does a view without a recorded proposal
-// justify. Caller must hold e.mu.
+// profile1SameProposer reports whether the leader of headerView is the
+// leader of view on the fixed genesis set (AM38 item 6 clarification). With
+// B2 (seal by leader(header.view)) and B3 (coinbase = leader(header.view)),
+// a block whose header view has the proposal view's leader was built and
+// sealed by the proposer itself, possibly in an earlier view of its tenure.
+func (e *ConsensusEngine) profile1SameProposer(headerView, view ViewNumber) bool {
+	return e.LeaderForView(headerView, e.p1Set) == e.LeaderForView(view, e.p1Set)
+}
+
+// profile1HeaderViewInRange is the AM38 item 6 vote rule with its
+// proposer clarification: on profile 1 the Round-1 vote for view's proposal
+// requires justify.view < header.view <= view AND leader(header.view) ==
+// leader(view). A fresh proposal has header.view == view; a re-proposal (F6)
+// keeps the header the proposer sealed in an earlier view of its own tenure.
+// A header at or below the justify view, or above the proposal view, is
+// refused and counted under n42_blocks_refused_total{reason="header_view"};
+// an in-range header sealed by another leader (B1, B2, B3, E6) is refused
+// and counted under
+// hotstuff_votes_refused_total{reason="not_proposer_block",round="prepare"}.
+// A block with no recorded header view has not passed the vote-time header
+// check and gets no vote either, nor does a view without a recorded
+// proposal justify. Caller must hold e.mu.
 func (e *ConsensusEngine) profile1HeaderViewInRange(view ViewNumber, blockHash types.Hash) bool {
 	headerView, known := e.profile1HeaderView(blockHash)
 	if !known {
@@ -90,29 +100,27 @@ func (e *ConsensusEngine) profile1HeaderViewInRange(view ViewNumber, blockHash t
 	if !ok {
 		return false
 	}
-	if justifyView < headerView && headerView < view {
-		// In range, but not the proposer's own block for this view: the
-		// header's coinbase and seal are the leader of headerView (B2), not
-		// of the proposal (B1, B3, E6). A profile-1 leader proposes only the
-		// block it built and sealed for its own view.
+	if !(justifyView < headerView && headerView <= view) {
+		if e.p1HeaderViewRefused != view {
+			e.p1HeaderViewRefused = view
+			countProfile1HeaderViewRefusal()
+			log.Warn("profile 1: vote REFUSED, block header view outside (justify view, proposal view]",
+				"view", view, "headerView", headerView, "justifyView", justifyView, "blockHash", blockHash)
+		}
+		return false
+	}
+	if !e.profile1SameProposer(headerView, view) {
+		// In range, but sealed by the leader of headerView (B2), who is
+		// not this view's proposer (B1, B3, E6).
 		if e.p1HeaderViewRefused != view {
 			e.p1HeaderViewRefused = view
 			metricVoteRefused("not_proposer_block", "prepare").Inc()
-			log.Warn("profile 1: vote REFUSED, block was not built and sealed by the proposer for this view",
+			log.Warn("profile 1: vote REFUSED, block was not built and sealed by the proposer",
 				"view", view, "headerView", headerView, "blockHash", blockHash)
 		}
 		return false
 	}
-	if justifyView < headerView && headerView <= view {
-		return true
-	}
-	if e.p1HeaderViewRefused != view {
-		e.p1HeaderViewRefused = view
-		countProfile1HeaderViewRefusal()
-		log.Warn("profile 1: vote REFUSED, block header view outside (justify view, proposal view]",
-			"view", view, "headerView", headerView, "justifyView", justifyView, "blockHash", blockHash)
-	}
-	return false
+	return true
 }
 
 // profile1ExtendsGenesis is the extends rule for a proposal justified by the
