@@ -24,6 +24,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/lib/kv"
 	mdbxkv "github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -41,6 +42,10 @@ func main() {
 		dryRun       = flag.Bool("dry-run", false, "report only, no clear")
 	)
 	flag.Parse()
+
+	if err := refuseProfile1(*chaindataDir); err != nil {
+		fatal("%v", err)
+	}
 
 	logger := log.New()
 
@@ -119,4 +124,9 @@ func tableCount(tx kv.Tx, table string) (int64, error) {
 func fatal(format string, a ...interface{}) {
 	fmt.Fprintf(os.Stderr, "FATAL: "+format+"\n", a...)
 	os.Exit(1)
+}
+
+// refuseProfile1 is the AM41 offline-rollback guard; it runs before any write.
+func refuseProfile1(dir string) error {
+	return offlineguard.RefuseOnProfile1(dir, "n42-mpt-clear-hashed")
 }

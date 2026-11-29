@@ -143,7 +143,12 @@ func buildTinyArchive(t *testing.T) (*scenario, string) {
 	sc := generate(genCfg{blocks: 20, eoas: 30, bigN: 1, bigSlots: 20, smallN: 4, smSlots: 6, seed: 11})
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
-	out := t.TempDir()
+	// A child that dies via os.Exit never runs t.Cleanup, so the parent
+	// owns the directory and hands it over through DATC_TEST_DIR.
+	out := os.Getenv("DATC_TEST_DIR")
+	if out == "" {
+		out = t.TempDir()
+	}
 	db, err := openDatcDB(log.New(), out, 2, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -159,8 +164,9 @@ func buildTinyArchive(t *testing.T) (*scenario, string) {
 
 func TestRunVerifyDieOnTamperedRoot(t *testing.T) {
 	if os.Getenv("DATC_HELPER") != "verifytamper" {
+		assertNoTmpLeak(t, "TestRunVerifyDieOnTamperedRoot")
 		cmd := exec.Command(os.Args[0], "-test.run=^TestRunVerifyDieOnTamperedRoot$")
-		cmd.Env = append(os.Environ(), "DATC_HELPER=verifytamper")
+		cmd.Env = append(os.Environ(), "DATC_HELPER=verifytamper", "DATC_TEST_DIR="+t.TempDir())
 		out, err := cmd.CombinedOutput()
 		exitErr, ok := err.(*exec.ExitError)
 		if !ok {
