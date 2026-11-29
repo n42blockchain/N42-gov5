@@ -364,6 +364,10 @@ func TestAM39CorrectGenesisInits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Cross-client pin: n42-rs (feat/am39-config-digest 964a3edf6) computes the same hash.
+	if got, want := blk.Hash().Hex(), "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01"; got != want {
+		t.Fatalf("mxa1-am39 genesis hash %s, want %s (n42-rs)", got, want)
+	}
 	head := blk.Header().(*block.Header)
 	if !bytes.Equal(head.Extra, digest[:]) {
 		t.Fatalf("genesis header extra %x, want configDigest %s", head.Extra, digest.Hex())
