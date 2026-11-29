@@ -1407,7 +1407,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	// writing one TxLookup row per transaction) are what set the block cycle at
 	// a high gas ceiling -- measured at 2.7 s mean of a 3.53 s cycle.
 	var dRead, dWalk, dLookup, dLock, dBody time.Duration
-	var indexed *block.Block
+	var indexed []*block.Block
 	tCommit := time.Now()
 	// The committed block is two views old and almost always the instance
 	// this node imported, still in the block cache with every transaction
@@ -1520,11 +1520,11 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// Ancestors this walk made canonical: their own commit never ran
 		// (a crash between their import and their commit, or one commit for
 		// a whole catch-up batch), so their TxLookup rows are written below
-		// with the committed block's.
-		var walked []struct {
-			num  uint64
-			hash types.Hash
-		}
+		// with the committed block's. Collected newest first.
+		var walked []numHash
+		// Blocks the walk displaced from a height: their TxLookup rows still
+		// name that height and are removed below, before the new rows land.
+		var replaced []numHash
 		for {
 			existing, rerr := rawdb.ReadCanonicalHash(tx, curNum)
 			if rerr != nil {
@@ -1536,10 +1536,10 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 				}
 				rewrote = true
 				if curHash != hash && curNum > 0 {
-					walked = append(walked, struct {
-						num  uint64
-						hash types.Hash
-					}{curNum, curHash})
+					walked = append(walked, numHash{curNum, curHash})
+				}
+				if existing != (types.Hash{}) && curNum > 0 {
+					replaced = append(replaced, numHash{curNum, existing})
 				}
 			}
 			if curNum == 0 {
@@ -1600,15 +1600,35 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// per transaction keyed by transaction hash dirtied thousands of
 		// scattered pages and made mdbx_txn_commit 94.6% of this phase.
 		tLookup := time.Now()
+		// A displaced block's rows point at a height whose canonical block no
+		// longer holds those transactions. Table rows exist on either path
+		// (legacy import-time writers, or a node that ran without the tail
+		// tier), so they are removed on both.
+		if err := deleteDisplacedTxLookup(tx, replaced); err != nil {
+			return err
+		}
+		// Every block this commit made canonical is indexed, oldest first:
+		// the tail tier requires consecutive heights, and a gap reset it.
+		ancestors := make([]*block.Block, 0, len(walked))
+		for i := len(walked) - 1; i >= 0; i-- {
+			anc := bc.cachedOrReadBlock(tx, walked[i])
+			if anc == nil {
+				// Not an error: failing the commit over an index row would
+				// stall consensus. The startup TxLookup repair (table) or the
+				// tail rebuild (tail tier) fills it once the body is local.
+				log.Warn("commit-to-canonical: walked ancestor has no local body, its transactions stay unindexed until repaired",
+					"number", walked[i].num, "hash", walked[i].hash)
+				continue
+			}
+			ancestors = append(ancestors, anc)
+		}
 		if bc.txIndexer == nil {
-			for i := len(walked) - 1; i >= 0; i-- {
-				if anc := rawdb.ReadBlock(tx, walked[i].hash, walked[i].num); anc != nil {
-					rawdb.WriteTxLookupEntries(tx, anc)
-				}
+			for _, anc := range ancestors {
+				rawdb.WriteTxLookupEntries(tx, anc)
 			}
 			rawdb.WriteTxLookupEntries(tx, blk)
 		} else {
-			indexed = blk
+			indexed = append(ancestors, blk)
 		}
 		dLookup = time.Since(tLookup)
 		// currentBlock is published AFTER the MDBX commit below succeeds —
@@ -1652,8 +1672,8 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	// closure dirtied, which for one TxLookup row per transaction is thousands
 	// of random-key B-tree inserts.
 	total := time.Since(tCommit)
-	if indexed != nil {
-		txs := indexed.Transactions()
+	for _, ib := range indexed {
+		txs := ib.Transactions()
 		hashes := make([]types.Hash, len(txs))
 		// Memoised on the cached instance; a fresh decode still hashes, but
 		// across the cores rather than one.
@@ -1678,7 +1698,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 			}
 			wg.Wait()
 		}
-		bc.txIndexer.Add(indexed.Number64().Uint64(), hashes)
+		bc.txIndexer.Add(ib.Number64().Uint64(), hashes)
 	}
 	log.Info("commit-to-canonical phases",
 		"number", committedNumber, "lock", dLock, "read", dRead, "walk", dWalk,
@@ -1692,6 +1712,52 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// head subscribers. A local seal is only a speculative candidate on
 		// HotStuff; followers never emit that miner event at all.
 		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+	}
+	return nil
+}
+
+// numHash names a block by height and hash.
+type numHash struct {
+	num  uint64
+	hash types.Hash
+}
+
+// cachedOrReadBlock returns the block from the in-process cache when it is
+// there (the steady case: this process imported it), else from the database.
+func (bc *BlockChain) cachedOrReadBlock(tx kv.Getter, nh numHash) *block.Block {
+	if bc.blockCache != nil {
+		if b, ok := bc.blockCache.Get(nh.hash); ok && b != nil {
+			return b
+		}
+	}
+	return rawdb.ReadBlock(tx, nh.hash, nh.num)
+}
+
+// deleteDisplacedTxLookup removes the TxLookup rows of blocks a canonical walk
+// displaced. A row is keyed by transaction hash and holds only a height, so a
+// displaced block's row would send a lookup to the new canonical block at that
+// height, which does not hold the transaction. Only rows still naming the
+// displaced height are removed: a transaction the new chain also carries gets
+// its row back when the new blocks are indexed right after this.
+func deleteDisplacedTxLookup(tx kv.RwTx, displaced []numHash) error {
+	for _, d := range displaced {
+		old := rawdb.ReadBlock(tx, d.hash, d.num)
+		if old == nil {
+			continue
+		}
+		for _, txn := range old.Transactions() {
+			key := txn.Hash()
+			v, err := tx.GetOne(modules.TxLookup, key.Bytes())
+			if err != nil {
+				return err
+			}
+			if len(v) == 0 || new(uint256.Int).SetBytes(v).Uint64() != d.num {
+				continue
+			}
+			if err := rawdb.DeleteTxLookupEntry(tx, key); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
