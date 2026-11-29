@@ -150,7 +150,7 @@ func (r *Reward) GetRewards(addr types.Address, from *uint256.Int, to *uint256.I
 				resp.Data = append(resp.Data, &RewardResponseValue{
 					Value:       *reward.Amount,
 					Timestamp:   hexutil.Uint64(ts),
-					BlockNumber: blockNr.String(),
+					BlockNumber: blockNr.Hex(),
 				})
 				resp.Total = resp.Total.Add(resp.Total, reward.Amount)
 			}
