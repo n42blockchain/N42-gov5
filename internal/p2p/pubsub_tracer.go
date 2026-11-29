@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"sync/atomic"
+	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -102,6 +103,9 @@ func (g gossipTracer) RecvRPC(rpc *pubsub.RPC) {
 func (g gossipTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 	recordRPCMetrics(pubsubRPCSubSent, pubsubRPCSent, rpc)
 }
+
+// SendRPCCompleted is a no-op; required by pubsub.RawTracer since go-libp2p-pubsub v0.19.
+func (g gossipTracer) SendRPCCompleted(_ *pubsub.RPC, _ peer.ID, _ time.Duration) {}
 
 func (g gossipTracer) DropRPC(rpc *pubsub.RPC, _ peer.ID) {
 	recordRPCMetrics(pubsubRPCSubDrop, pubsubRPCDrop, rpc)
