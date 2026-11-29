@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -251,7 +252,10 @@ func runBackfillToCompletion(tb testing.TB, db kv.RwDB) {
 
 func openGapDiskDB(tb testing.TB, dir string) kv.RwDB {
 	tb.Helper()
+	// A small map: the default geometry reserves gigabytes, which counts
+	// against the quota of a tmpfs TMPDIR.
 	db, err := mdbx.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).
+		MapSize(256 * datasize.MB).GrowthStep(4 * datasize.MB).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return modules.N42TableCfg }).Open(context.Background())
 	require.NoError(tb, err)
 	return db
@@ -501,4 +505,86 @@ func TestCatchUpHistoryDeferralQuietPeriod(t *testing.T) {
 	require.True(t, bc.CatchUpHistoryDeferralActive(), "quiet period after the last batch")
 	bc.catchUpHistDeferEnd.Store(time.Now().Add(-2 * catchUpQuietPeriod).UnixNano())
 	require.False(t, bc.CatchUpHistoryDeferralActive())
+}
+
+func gapStagedDB(t *testing.T, n, deferN int) kv.RwDB {
+	t.Helper()
+	spec := newGapChainSpec(t)
+	refDB := openGapDiskDB(t, t.TempDir())
+	ref := spec.open(t, refDB)
+	blocks := spec.build(t, ref, refDB, n)
+	ref.Close()
+	refDB.Close()
+	db := openGapDiskDB(t, t.TempDir())
+	t.Cleanup(db.Close)
+	bc := spec.open(t, db)
+	importDeferred(t, bc, blocks, deferN)
+	bc.Close()
+	return db
+}
+
+// runLoopUntilDone drives the real loop body (pacing included) to completion.
+func runLoopUntilDone(t *testing.T, b *HistoryGapBackfiller, db kv.RwDB) time.Duration {
+	t.Helper()
+	start := time.Now()
+	for readGap(t, db).Active {
+		require.Less(t, time.Since(start), 60*time.Second, "backfill did not finish")
+		b.runUntilIdle()
+	}
+	return time.Since(start)
+}
+
+// --sync.history-backfill-rate: each phase is paced to the rate on average.
+func TestHistoryGapBackfillRate(t *testing.T) {
+	const (
+		n    = 100
+		rate = 200.0 // blocks/s per phase
+	)
+	db := gapStagedDB(t, n, n)
+	b := NewHistoryGapBackfiller(db, nil)
+	b.SetRate(rate)
+	elapsed := runLoopUntilDone(t, b, db)
+	work := float64(b.restored + b.folded)
+	want := time.Duration(work / rate * float64(time.Second))
+	t.Logf("restored %d, indexed %d at %.0f blk/s: %s (paced minimum %s)", b.restored, b.folded, rate, elapsed, want)
+	require.EqualValues(t, n, b.restored)
+	require.GreaterOrEqual(t, b.folded, uint64(n))
+	// The last step's sleep is the only slack the pacer may leave unspent.
+	require.GreaterOrEqual(t, elapsed, want-time.Duration(float64(b.foldBatch)/rate*float64(time.Second)))
+	require.Less(t, elapsed, want*3/2+500*time.Millisecond)
+}
+
+func TestHistoryGapBackfillRateZeroUnthrottled(t *testing.T) {
+	b := NewHistoryGapBackfiller(nil, nil)
+	b.SetRate(0)
+	require.Equal(t, 16, b.stagedBatch)
+	require.EqualValues(t, 256, b.foldBatch)
+	now := time.Now()
+	require.Zero(t, b.paceDelay(now, now, 1000))
+
+	db := gapStagedDB(t, 100, 100)
+	u := NewHistoryGapBackfiller(db, nil)
+	elapsed := runLoopUntilDone(t, u, db)
+	// Unthrottled: well under what even a generous rate would impose.
+	require.Less(t, elapsed, 2*time.Second)
+}
+
+func TestHistoryGapPaceDelay(t *testing.T) {
+	b := NewHistoryGapBackfiller(nil, nil)
+	b.SetRate(10)
+	require.EqualValues(t, 10, b.foldBatch)
+	require.Equal(t, 10, b.stagedBatch)
+	t0 := time.Now()
+	// 5 blocks at 10/s: due 500 ms after the step started.
+	require.Equal(t, 400*time.Millisecond, b.paceDelay(t0, t0.Add(100*time.Millisecond), 5))
+	// The next step starts on time and runs 100 ms: its 5 blocks are due
+	// 500 ms after its own start.
+	require.Equal(t, 400*time.Millisecond, b.paceDelay(t0.Add(600*time.Millisecond), t0.Add(700*time.Millisecond), 5))
+	// A step that starts early (before its slot) is charged from the slot.
+	require.Equal(t, 1200*time.Millisecond, b.paceDelay(t0.Add(800*time.Millisecond), t0.Add(900*time.Millisecond), 10))
+	// A step slower than its budget does not sleep.
+	require.Zero(t, b.paceDelay(t0.Add(3*time.Second), t0.Add(5*time.Second), 5))
+	// Idle time is not banked as credit.
+	later := t0.Add(10 * time.Second)
+	require.Equal(t, 500*time.Millisecond, b.paceDelay(later, later, 5))
 }
