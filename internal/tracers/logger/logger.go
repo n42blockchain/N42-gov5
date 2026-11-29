@@ -386,7 +386,7 @@ func (t *mdLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, scope
 	if !t.cfg.DisableStack {
 		elems := make([]string, len(scope.Stack.Data))
 		for i, elem := range scope.Stack.Data {
-			elems[i] = elem.String()
+			elems[i] = elem.Hex()
 		}
 		fmt.Fprintf(t.out, "%10v |", "["+strings.Join(elems, ",")+"]")
 	}
