@@ -5,6 +5,7 @@ package sync
 
 import (
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -48,6 +49,10 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 		}
 		return splitter.CatchUpPipelineSplit(a, b)
 	}
+	coalesce := false
+	if cc, ok := pc.(catchUpCommitCoalescer); ok {
+		coalesce = cc.CatchUpCoalesceCommitEnabled()
+	}
 	var below block.IHeader
 	if h, err := s.cfg.chain.GetHeaderByHash(blocks[0].ParentHash()); err == nil {
 		below = h
@@ -67,7 +72,7 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 			end++
 		}
 		seg := blocks[start:end]
-		q := newCatchUpNotifyQueue(notifier, seg)
+		q := newCatchUpNotifyQueue(notifier, seg, coalesce)
 		n, err := pc.InsertChainCatchUpPipelined(seg, authorized, q.push)
 		q.drain()
 		total += n
@@ -89,17 +94,38 @@ type catchUpNotifyQueue struct {
 	done chan struct{}
 }
 
-func newCatchUpNotifyQueue(n BlockImportNotifier, seg []block.IBlock) *catchUpNotifyQueue {
+// With coalesce (2c) a notice that has a newer one queued behind it -- the
+// notices of one batch commit arrive together -- leaves the canonical
+// advance to the newest: one canonical commit per run of queued notices
+// instead of one per block, with the same canonical rows and lookups.
+func newCatchUpNotifyQueue(n BlockImportNotifier, seg []block.IBlock, coalesce bool) *catchUpNotifyQueue {
 	q := &catchUpNotifyQueue{ch: make(chan int, len(seg)), done: make(chan struct{})}
+	lc, _ := n.(catchUpLeaveCanonicalNotifier)
 	go func() {
 		defer close(q.done)
 		for i := range q.ch {
-			if n != nil {
+			switch {
+			case n == nil:
+			case coalesce && lc != nil && len(q.ch) > 0:
+				lc.NotifyBlockImportedLeaveCanonical(seg[i].Hash(), seg[i].TxHash())
+			default:
 				n.NotifyBlockImported(seg[i].Hash(), seg[i].TxHash())
 			}
 		}
 	}()
 	return q
+}
+
+// catchUpCommitCoalescer is implemented by a chain that can switch the
+// coalesced canonical commit of pipelined catch-up (--sync.catchup-coalesce-commit).
+type catchUpCommitCoalescer interface {
+	CatchUpCoalesceCommitEnabled() bool
+}
+
+// catchUpLeaveCanonicalNotifier is implemented by the hotstuff service: an
+// import notice that leaves the canonical advance to a newer one.
+type catchUpLeaveCanonicalNotifier interface {
+	NotifyBlockImportedLeaveCanonical(hash, txHash types.Hash)
 }
 
 // push queues block i's notice (never blocks: the buffer holds the call).

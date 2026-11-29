@@ -271,3 +271,50 @@ func (c *pipeFailChain) InsertChainCatchUpPipelined(chain []block.IBlock, author
 	}
 	return len(chain), nil
 }
+
+// leaveCanonNotifier also records which notices left the canonical advance
+// to a newer one (2c).
+type leaveCanonNotifier struct {
+	pipeTestNotifier
+	left []types.Hash
+}
+
+func (n *leaveCanonNotifier) NotifyBlockImportedLeaveCanonical(hash, _ types.Hash) {
+	n.mu.Lock()
+	n.imported = append(n.imported, hash)
+	n.left = append(n.left, hash)
+	n.mu.Unlock()
+}
+
+type coalesceChain struct {
+	*pipeTestChain
+	on bool
+}
+
+func (c *coalesceChain) CatchUpCoalesceCommitEnabled() bool { return c.on }
+
+// TestCatchUpPipelineCoalescedCommit: with 2c every block is still reported
+// once, in order; only notices with a newer one queued behind them leave
+// the canonical advance, so the newest of every call canonicalizes. Without
+// the switch no notice leaves it.
+func TestCatchUpPipelineCoalescedCommit(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		n := &leaveCanonNotifier{}
+		chain := &coalesceChain{pipeTestChain: &pipeTestChain{enabled: true, n: &n.pipeTestNotifier, fallbackAt: -1}, on: on}
+		s := newBadBlockTestService(t, chain)
+		s.cfg.blockImportNotifier = n
+		blocks := pipeTestBlocks(20)
+		if _, total, err := s.insertCatchUpBlocksAnchored(context.Background(), blocks, false); err != nil || total != len(blocks) {
+			t.Fatalf("imported %d, %v", total, err)
+		}
+		requireNotices(t, &n.pipeTestNotifier, blocks)
+		if !on && len(n.left) != 0 {
+			t.Fatalf("switch off: %d notices left the canonical advance", len(n.left))
+		}
+		for _, h := range n.left {
+			if h == blocks[len(blocks)-1].Hash() {
+				t.Fatal("the newest notice of the call left the canonical advance")
+			}
+		}
+	}
+}
