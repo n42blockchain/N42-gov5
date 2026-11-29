@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 
@@ -167,6 +168,13 @@ func profile1Digest(f *profile1DigestFields) (types.Hash, []byte) {
 // decimal string or a 0x hex string; the same integer encodes the same. It
 // returns the digest and its pre-image.
 func Profile1ConfigDigestJSON(rawConfig []byte) (types.Hash, []byte, error) {
+	// Key and literal rules over the config subtree (duplicate keys, case
+	// variants, number literals above 2^53-1), before any decoding.
+	dec := json.NewDecoder(bytes.NewReader(rawConfig))
+	dec.UseNumber()
+	if err := profile1ScanValue(dec, "config"); err != nil {
+		return types.Hash{}, nil, err
+	}
 	cfg, err := decodeStrictObject(rawConfig, "config")
 	if err != nil {
 		return types.Hash{}, nil, err
@@ -480,10 +488,15 @@ func CheckProfile1ExtraData(extra []byte, digest types.Hash) error {
 	return nil
 }
 
-// profile1JSONUint reads a non-negative integer of at most bits bits written
-// as a JSON number (integer grammar only), a decimal string or a 0x hex
-// string. A decimal string with a leading zero is refused, as Python's
-// int(s, 0) refuses it in the reference script.
+// Profile1MaxJSONNumber is the largest JSON number literal a Profile-1
+// genesis may hold (AM39 integer rule 2): 2^53-1, above which common JSON
+// parsers round through float64. Larger values must be strings.
+const Profile1MaxJSONNumber = 1<<53 - 1
+
+// profile1JSONUint reads a non-negative integer of at most bits bits in the
+// AM39 canonical forms: a JSON number literal up to 2^53-1, a decimal string
+// ("0" or digits without a leading zero) or a hex string (lowercase "0x",
+// at least one digit, no leading zero; the digits themselves in any case).
 func profile1JSONUint(raw json.RawMessage, bits int) (*big.Int, error) {
 	v := bytes.TrimSpace(raw)
 	var (
@@ -496,23 +509,37 @@ func profile1JSONUint(raw json.RawMessage, bits int) (*big.Int, error) {
 			return nil, err
 		}
 		switch {
-		case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
-			if isDigits(s[2:], 16) {
+		case strings.HasPrefix(s, "0x"):
+			if canonicalDigits(s[2:], 16) {
 				n, ok = new(big.Int).SetString(s[2:], 16)
 			}
-		case isDigits(s, 10) && (s[0] != '0' || strings.Trim(s, "0") == ""):
+		case canonicalDigits(s, 10):
 			n, ok = new(big.Int).SetString(s, 10)
 		}
-	} else if isDigits(string(v), 10) && (v[0] != '0' || len(v) == 1) {
-		n, ok = new(big.Int).SetString(string(v), 10)
-	}
-	if !ok {
-		return nil, fmt.Errorf("%s is not a non-negative integer (JSON number, decimal or 0x hex string)", v)
+		if !ok {
+			return nil, fmt.Errorf("string integer %s is not canonical: decimal \"0\" or digits without a leading zero, or lowercase 0x hex without a leading zero (AM39)", v)
+		}
+	} else {
+		if canonicalDigits(string(v), 10) {
+			n, ok = new(big.Int).SetString(string(v), 10)
+		}
+		if !ok {
+			return nil, fmt.Errorf("%s is not a non-negative integer (AM39)", v)
+		}
+		if n.Cmp(big.NewInt(Profile1MaxJSONNumber)) > 0 {
+			return nil, fmt.Errorf("JSON number %s exceeds 2^53-1; write it as a string (AM39)", v)
+		}
 	}
 	if n.BitLen() > bits {
 		return nil, fmt.Errorf("%s does not fit %d bits", v, bits)
 	}
 	return n, nil
+}
+
+// canonicalDigits reports whether s is "0" or a non-empty digit string in
+// the base without a leading zero.
+func canonicalDigits(s string, base int) bool {
+	return isDigits(s, base) && (s == "0" || s[0] != '0')
 }
 
 func fixedHexInto(s string, dst []byte) error {
@@ -561,4 +588,133 @@ func isASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// profile1GenesisTopKeys are the top-level genesis keys gov5 reads.
+var profile1GenesisTopKeys = []string{
+	"config", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
+	"stateRoot", "transactionsTrie", "receiptTrie", "hash", "miners", "alloc", "number", "gasUsed",
+	"parentHash", "baseFeePerGas", "blobGasUsed", "excessBlobGas", "slotNumber",
+}
+
+// profile1SpecKeys returns the key names the specification gives the object
+// at path, for the case-variant rule; nil where the keys are data (alloc
+// addresses, storage slots).
+func profile1SpecKeys(path string) []string {
+	switch path {
+	case "":
+		return profile1GenesisTopKeys
+	case "config":
+		return append(append([]string(nil), profile1ConfigKeys...), profile1ConfigOptionalKeys...)
+	case "config.hotstuff":
+		return profile1HotStuffKeys
+	case "config.hotstuff.committeePool":
+		return profile1CommitteePoolKeys
+	case "config.hotstuff.validators[]":
+		return profile1ValidatorKeys
+	case "config.blobSchedule":
+		return profile1DigestBlobForks
+	case "config.blobSchedule.cancun", "config.blobSchedule.prague", "config.blobSchedule.osaka":
+		return profile1DigestBlobKeys
+	case "alloc.*":
+		return []string{"balance", "code", "storage", "nonce"}
+	}
+	return nil
+}
+
+// checkProfile1KeyCase refuses a key that differs only in case from a key
+// the specification names for this object (AM39 key rule): refused, never
+// normalised.
+func checkProfile1KeyCase(key, path string) error {
+	for _, k := range profile1SpecKeys(path) {
+		if key != k && strings.EqualFold(key, k) {
+			return fmt.Errorf("%s: key %q differs only in case from %q: refused, not normalised (AM39)", profile1Where(path), key, k)
+		}
+	}
+	return nil
+}
+
+func profile1Where(path string) string {
+	if path == "" {
+		return "genesis"
+	}
+	return path
+}
+
+// CheckProfile1GenesisJSON applies the AM39 file-level rules to a whole
+// Profile-1 genesis file, token by token, before any struct decoding (Go's
+// encoding/json keeps the last of two equal keys and matches struct fields
+// case-insensitively): a key repeated within one object is refused anywhere
+// in the file, a key that differs only in case from a specified key is
+// refused, and a JSON number literal above 2^53-1 is refused in any field.
+func CheckProfile1GenesisJSON(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := profile1ScanValue(dec, ""); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("genesis: trailing data after the object")
+	}
+	return nil
+}
+
+func profile1ScanValue(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%s: %w", profile1Where(path), err)
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			seen := make(map[string]bool)
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("%s: %w", profile1Where(path), err)
+				}
+				key, _ := kt.(string)
+				if seen[key] {
+					return fmt.Errorf("%s: duplicate key %q refused (AM39)", profile1Where(path), key)
+				}
+				seen[key] = true
+				if err := checkProfile1KeyCase(key, path); err != nil {
+					return err
+				}
+				if err := profile1ScanValue(dec, profile1ChildPath(path, key)); err != nil {
+					return err
+				}
+			}
+		case '[':
+			for dec.More() {
+				if err := profile1ScanValue(dec, path+"[]"); err != nil {
+					return err
+				}
+			}
+		}
+		_, err := dec.Token() // closing delimiter
+		return err
+	case json.Number:
+		f, _, err := big.ParseFloat(t.String(), 10, 256, big.ToNearestEven)
+		if err != nil {
+			return fmt.Errorf("%s: number %s: %w", profile1Where(path), t, err)
+		}
+		if f.Abs(f).Cmp(new(big.Float).SetInt64(Profile1MaxJSONNumber)) > 0 {
+			return fmt.Errorf("%s: JSON number %s exceeds 2^53-1; write it as a string (AM39)", profile1Where(path), t)
+		}
+	}
+	return nil
+}
+
+func profile1ChildPath(path, key string) string {
+	switch {
+	case path == "":
+		return key
+	case path == "alloc":
+		return "alloc.*"
+	case path == "alloc.*.storage":
+		return path + ".*"
+	}
+	return path + "." + key
 }
