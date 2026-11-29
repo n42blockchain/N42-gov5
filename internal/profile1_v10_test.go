@@ -25,9 +25,9 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
-	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/crypto"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/modules/state"
 )
 
 // Vector V10 of the mixed production standard (Profile 1): EIP-7708 ETH
@@ -59,10 +59,10 @@ type v10Tx struct {
 }
 
 type v10Case struct {
-	Case         string     `json:"case"`
-	Description  string     `json:"description"`
-	Header       v3Header   `json:"header"`
-	Txs          []v10Tx    `json:"transactions"`
+	Case         string         `json:"case"`
+	Description  string         `json:"description"`
+	Header       v3Header       `json:"header"`
+	Txs          []v10Tx        `json:"transactions"`
 	ReceiptsRoot types.Hash     `json:"receiptsRoot"`
 	StateRoot    types.Hash     `json:"qmdbStateRoot"`
 	PostState    []v10PostState `json:"postState,omitempty"`
