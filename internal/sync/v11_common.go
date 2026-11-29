@@ -9,7 +9,6 @@ package sync
 
 import (
 	"context"
-	"os"
 	"runtime/debug"
 	"strings"
 	gosync "sync"
@@ -22,7 +21,9 @@ import (
 
 	"github.com/n42blockchain/N42/internal/p2p"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
+	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/params"
 )
 
 // v11StreamQuota bounds concurrent serving streams of one class, per peer
@@ -246,9 +247,29 @@ func (s *Service) v11Handlers() []v11Entry {
 // rangeServingEnabled reports whether this node serves range sync
 // (/rpc/bodies_by_range/1 and /2) and commit_qc/1. N42_SYNC_RANGE_SERVE=off
 // leaves those protocols unregistered, so peers must sync from another
-// client; it exists for mixed-client server tests and is on by default.
-func rangeServingEnabled() bool {
-	return os.Getenv("N42_SYNC_RANGE_SERVE") != "off"
+// client; it is a fault-injection hook for mixed-client server tests,
+// compiled in only with -tags testhooks and never admitted on chain 1144
+// (AM41). Serving is on by default.
+func (s *Service) rangeServingEnabled() bool {
+	return !testhooks.SyncRangeServeOff(s.chainID())
+}
+
+// chainID returns the chain id of the configured chain, or 0 when the chain
+// or its config cannot be read (a partial stand-in).
+func (s *Service) chainID() (id uint64) {
+	c, ok := s.cfg.chain.(interface{ Config() *params.ChainConfig })
+	if !ok {
+		return 0
+	}
+	defer func() {
+		if recover() != nil {
+			id = 0
+		}
+	}()
+	if cfg := c.Config(); cfg != nil && cfg.ChainID != nil && cfg.ChainID.IsUint64() {
+		return cfg.ChainID.Uint64()
+	}
+	return 0
 }
 
 // rangeServingProtocol reports whether proto is switched off by
@@ -258,11 +279,12 @@ func rangeServingProtocol(proto string) bool {
 }
 
 func (s *Service) registerV11Handlers() {
-	if !rangeServingEnabled() {
+	serving := s.rangeServingEnabled()
+	if !serving {
 		log.Warn("sync: range serving disabled (N42_SYNC_RANGE_SERVE=off): bodies_by_range/1, /2 and commit_qc/1 are not served")
 	}
 	for _, e := range s.v11Handlers() {
-		if !rangeServingEnabled() && rangeServingProtocol(e.proto) {
+		if !serving && rangeServingProtocol(e.proto) {
 			continue
 		}
 		s.registerV11(e.proto, e.maxReq, e.quota, e.h)
