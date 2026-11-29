@@ -365,7 +365,7 @@ func TestE7aTimeoutViewPersistence(t *testing.T) {
 	}
 
 	full := encodeStateForTest(t, st)
-	old, err := decodeConsensusStateV2(full[:len(full)-8])
+	old, err := decodeConsensusStateV2(full[:len(full)-17])
 	if err != nil || old.HighestTimeoutView != 0 || old.View != 9 {
 		t.Fatalf("pre-E7a record: %+v, %v", old, err)
 	}
