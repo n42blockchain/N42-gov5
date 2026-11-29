@@ -487,3 +487,18 @@ func TestDeferredCatchUpHistoryDefersIndexInOrder(t *testing.T) {
 		require.Equal(t, gapTableDump(t, genesisOnly, table), gapTableDump(t, db, table), "%s: only genesis entries", table)
 	}
 }
+
+func TestCatchUpHistoryDeferralQuietPeriod(t *testing.T) {
+	bc := &BlockChain{}
+	require.Nil(t, bc.DeferHistoryForCatchUp(), "off by default")
+	require.False(t, bc.CatchUpHistoryDeferralActive())
+	bc.SetCatchUpDeferHistory(true)
+	rel := bc.DeferHistoryForCatchUp()
+	require.True(t, bc.catchUpHistoryDeferred())
+	rel()
+	rel() // idempotent
+	require.False(t, bc.catchUpHistoryDeferred())
+	require.True(t, bc.CatchUpHistoryDeferralActive(), "quiet period after the last batch")
+	bc.catchUpHistDeferEnd.Store(time.Now().Add(-2 * catchUpQuietPeriod).UnixNano())
+	require.False(t, bc.CatchUpHistoryDeferralActive())
+}

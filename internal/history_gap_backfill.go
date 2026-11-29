@@ -42,8 +42,18 @@ func (bc *BlockChain) DeferHistoryForCatchUp() (release func()) {
 	}
 	bc.catchUpHistDefer.Add(1)
 	var once sync.Once
-	return func() { once.Do(func() { bc.catchUpHistDefer.Add(-1) }) }
+	return func() {
+		once.Do(func() {
+			bc.catchUpHistDeferEnd.Store(time.Now().UnixNano())
+			bc.catchUpHistDefer.Add(-1)
+		})
+	}
 }
+
+// catchUpQuietPeriod is how long after the last deferring catch-up batch the
+// backfill waits: range catch-up imports one batch after another, and the
+// backfill must not take the writer between two of them.
+const catchUpQuietPeriod = 3 * time.Second
 
 // catchUpHistoryDeferred reports whether a block written now should stage its
 // changesets.
@@ -52,8 +62,15 @@ func (bc *BlockChain) catchUpHistoryDeferred() bool {
 }
 
 // CatchUpHistoryDeferralActive reports whether a deferring catch-up import is
-// in flight (the backfiller stays out of its way).
-func (bc *BlockChain) CatchUpHistoryDeferralActive() bool { return bc.catchUpHistoryDeferred() }
+// in flight or ended less than catchUpQuietPeriod ago (the backfiller stays
+// out of its way until the node follows the head).
+func (bc *BlockChain) CatchUpHistoryDeferralActive() bool {
+	if bc.catchUpHistoryDeferred() {
+		return true
+	}
+	end := bc.catchUpHistDeferEnd.Load()
+	return end != 0 && time.Since(time.Unix(0, end)) < catchUpQuietPeriod
+}
 
 // HistoryGapBackfiller restores deferred catch-up history in the background.
 type HistoryGapBackfiller struct {

@@ -163,6 +163,7 @@ type BlockChain struct {
 	// for deferred history (see DeferHistoryForCatchUp).
 	catchUpHistDefer      atomic.Int32
 	catchUpDeferHistoryOn atomic.Bool
+	catchUpHistDeferEnd   atomic.Int64 // unix nanos of the last deferral release
 
 	chainConfig  *params.ChainConfig
 	ctx          context.Context
