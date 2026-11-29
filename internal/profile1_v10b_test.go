@@ -51,14 +51,26 @@ type v10bTx struct {
 }
 
 type v10bCase struct {
-	Case         string         `json:"case"`
-	Description  string         `json:"description"`
-	Expect       []string       `json:"expect"`
-	Header       v3Header       `json:"header"`
-	Txs          []v10bTx       `json:"transactions"`
-	ReceiptsRoot types.Hash     `json:"receiptsRoot"`
-	StateRoot    types.Hash     `json:"qmdbStateRoot"`
-	PostState    []v10PostState `json:"postState"`
+	Case         string          `json:"case"`
+	Description  string          `json:"description"`
+	Expect       []string        `json:"expect"`
+	Header       v3Header        `json:"header"`
+	Txs          []v10bTx        `json:"transactions"`
+	ReceiptsRoot types.Hash      `json:"receiptsRoot"`
+	StateRoot    types.Hash      `json:"qmdbStateRoot"`
+	PostState    []v10bPostState `json:"postState"`
+}
+
+// v10bPostState is an account after the block with every field explicit: for
+// an existing account nonce, code (hex; "0x" = empty) and codeHash are always
+// present (codeHash of empty code = keccak256("")).
+type v10bPostState struct {
+	Address  types.Address  `json:"address"`
+	Exists   bool           `json:"exists"`
+	Balance  string         `json:"balanceWei,omitempty"`
+	Nonce    *uint64        `json:"nonce,omitempty"`
+	Code     *hexutil.Bytes `json:"code,omitempty"`
+	CodeHash *types.Hash    `json:"codeHash,omitempty"`
 }
 
 type v10bFile struct {
@@ -210,13 +222,19 @@ func TestProfile1VectorV10b(t *testing.T) {
 		}
 		ibs := state.New(state.NewPlainStateReader(r.tx))
 		for _, w := range post {
-			have := v10PostState{Address: w.addr, Exists: ibs.Exist(w.addr)}
+			have := v10bPostState{Address: w.addr, Exists: ibs.Exist(w.addr)}
 			if have.Exists {
-				have.Balance, have.Nonce, have.HasCode = ibs.GetBalance(w.addr).Dec(), ibs.GetNonce(w.addr), len(ibs.GetCode(w.addr)) > 0
+				nonce, code, hash := ibs.GetNonce(w.addr), hexutil.Bytes(append([]byte{}, ibs.GetCode(w.addr)...)), ibs.GetCodeHash(w.addr)
+				have.Balance, have.Nonce, have.Code, have.CodeHash = ibs.GetBalance(w.addr).Dec(), &nonce, &code, &hash
 			}
 			if w.balance != "" || !w.exists {
-				if want := (v10PostState{Address: w.addr, Exists: w.exists, Balance: w.balance, Nonce: w.nonce, HasCode: w.code}); have != want {
-					t.Errorf("%s: post state %+v, want %+v", name, have, want)
+				bad := have.Exists != w.exists
+				if have.Exists && !bad {
+					bad = have.Balance != w.balance || *have.Nonce != w.nonce || (len(*have.Code) > 0) != w.code ||
+						(!w.code && *have.CodeHash != crypto.Keccak256Hash(nil))
+				}
+				if bad {
+					t.Errorf("%s: post state %+v, want %+v", name, have, w)
 				}
 			}
 			c.PostState = append(c.PostState, have)
