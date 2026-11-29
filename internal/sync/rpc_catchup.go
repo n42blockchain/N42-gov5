@@ -516,6 +516,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		// S1 anchor gate: observe counts what enforce would refuse; enforce
 		// executes only the prefix hash-linked to a verified CommitQC.
 		heldTail := false
+		anchored := false
 		if mode := syncanchor.Current(); mode != syncanchor.Off {
 			gate := s.anchorScreen(pid, blocks, mode)
 			if gate.active && mode == syncanchor.Enforce {
@@ -526,6 +527,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 					continue
 				}
 				blocks = gate.exec
+				anchored = true
 				heldTail = s.anchors.tailLen() > 0
 				if len(blocks) == 0 {
 					// Not a fault (an honest stretch led by producers that do
@@ -551,7 +553,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			cutNext = last.Number64().Uint64() + 1
 			s.startCatchUpPrefetch(pid, cutNext, target)
 		}
-		blocks, imported, ierr := s.insertCatchUpBlocks(s.ctx, blocks, authorized)
+		blocks, imported, ierr := s.insertCatchUpBlocksMode(s.ctx, blocks, authorized, anchored)
 		if ierr == nil && imported == len(blocks) {
 			s.catchUpWindowCut = cutNext
 		}

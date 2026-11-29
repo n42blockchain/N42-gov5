@@ -515,6 +515,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 	}
 
 	exec := blocks
+	anchored := false
 	if r.mode != syncanchor.Off {
 		gate := r.s.anchorScreen(pid, blocks, r.mode)
 		if gate.active && r.mode == syncanchor.Enforce {
@@ -532,10 +533,11 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 				return pipeFallbackEvicted
 			}
 			exec = gate.exec
+			anchored = true
 		}
 	}
 
-	imported, knownBad, err := r.insert(exec)
+	imported, knownBad, err := r.insert(exec, anchored)
 	r.s.observeSyncMode(false)
 	r.mu.Lock()
 	if imported > 0 {
@@ -583,7 +585,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 // insert executes blocks one per transaction, skipping blocks the live path
 // already applied (no double import). knownBad reports a run that starts with
 // a block of a branch already known bad.
-func (r *pipeRun) insert(blocks []block.IBlock) (imported int, knownBad bool, err error) {
+func (r *pipeRun) insert(blocks []block.IBlock, anchored bool) (imported int, knownBad bool, err error) {
 	todo := make([]block.IBlock, 0, len(blocks))
 	for _, b := range blocks {
 		if r.s.blockApplied(b.Hash(), b.Number64().Uint64()) {
@@ -597,7 +599,7 @@ func (r *pipeRun) insert(blocks []block.IBlock) (imported int, knownBad bool, er
 	if r.s.rejectBadBlock(r.ctx, todo[0]) {
 		return 0, true, nil
 	}
-	_, imported, err = r.s.insertCatchUpBlocks(r.ctx, todo, false)
+	_, imported, err = r.s.insertCatchUpBlocksMode(r.ctx, todo, false, anchored)
 	return imported, false, err
 }
 

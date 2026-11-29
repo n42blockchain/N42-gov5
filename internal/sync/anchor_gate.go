@@ -348,7 +348,7 @@ func (s *Service) releaseAnchoredTail(authorized bool) int {
 	if len(released) == 0 {
 		return 0
 	}
-	_, imported, err := s.insertCatchUpBlocks(s.ctx, released, authorized)
+	_, imported, err := s.insertCatchUpBlocksAnchored(s.ctx, released, authorized)
 	syncAnchorOK.Add(float64(imported))
 	if err != nil {
 		log.Warn("sync anchor: releasing the anchored tail failed", "err", err,

@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 )
 
@@ -41,6 +42,18 @@ func (s *Service) filterBadBlocks(ctx context.Context, blocks []block.IBlock) []
 // only deterministic execution failures. The returned index identifies the
 // first unimported block in the filtered slice.
 func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock, authorized bool) ([]block.IBlock, int, error) {
+	return s.insertCatchUpBlocksMode(ctx, blocks, authorized, false)
+}
+
+// insertCatchUpBlocksAnchored is insertCatchUpBlocks for a range the anchor
+// gate released in enforce mode (every block hash-linked to a verified
+// CommitQC): with --sync.catchup-pipeline it is imported with each block's
+// write overlapping the next block's execution (catchup_pipeline.go).
+func (s *Service) insertCatchUpBlocksAnchored(ctx context.Context, blocks []block.IBlock, authorized bool) ([]block.IBlock, int, error) {
+	return s.insertCatchUpBlocksMode(ctx, blocks, authorized, true)
+}
+
+func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IBlock, authorized, anchored bool) ([]block.IBlock, int, error) {
 	blocks = s.filterBadBlocks(ctx, blocks)
 	if len(blocks) == 0 {
 		return blocks, 0, nil
@@ -59,8 +72,20 @@ func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock
 	notifier := s.cfg.blockImportNotifier
 	stopPrewarm := s.prewarmCatchUpHeaders(blocks)
 	defer stopPrewarm()
-	total := 0
-	for i := range blocks {
+	total, start := 0, 0
+	if anchored {
+		if pc, ok := s.cfg.chain.(catchUpPipeliner); ok && pc.CatchUpPipelineEnabled() {
+			n, err := s.insertCatchUpPipelined(pc, blocks, authorized)
+			total, start = n, n
+			if err != nil && !errors.Is(err, internal.ErrCatchUpPipeFallback) {
+				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
+					s.setBadBlock(ctx, blocks[n].Hash())
+				}
+				return blocks, total, err
+			}
+		}
+	}
+	for i := start; i < len(blocks); i++ {
 		var (
 			imported int
 			err      error
