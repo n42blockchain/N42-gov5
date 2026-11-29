@@ -12,19 +12,22 @@ import (
 
 // AM38 item 6: on profile 1 the Round-1 vote for a view-v proposal justified
 // by a view-j QC requires the block header's view h to satisfy j < h <= v.
-// A re-proposal (F6) keeps its older header and is still voted.
+// A re-proposal of an earlier view's block (header view in (j, v)) is not
+// the proposer's own block for v and is refused on profile 1 (own
+// proposals only), counted under votes_refused{not_proposer_block}.
 func TestAM38Profile1HeaderViewRange(t *testing.T) {
 	const view, justifyView = 4, 2
 	for _, tc := range []struct {
 		name       string
 		headerView ViewNumber
 		votes      int
+		notOwn     uint64
 	}{
-		{"fresh", view, 1},
-		{"re-proposal", view - 1, 1},
-		{"at justify view", justifyView, 0},
-		{"below justify view", justifyView - 1, 0},
-		{"above proposal view", view + 1, 0},
+		{"fresh", view, 1, 0},
+		{"re-proposal", view - 1, 0, 1},
+		{"at justify view", justifyView, 0, 0},
+		{"below justify view", justifyView - 1, 0, 0},
+		{"above proposal view", view + 1, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := newTestSetup(t, 4)
@@ -43,6 +46,7 @@ func TestAM38Profile1HeaderViewRange(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := refusedCount("header_view")
+			notOwnBefore := metricVoteRefused("not_proposer_block", "prepare").Get()
 			e.noteProfile1HeaderView(block, tc.headerView) // the vote-time header check
 			p1Event(t, e, EventBlockImported, parent, types.Hash{})
 			p1Event(t, e, EventBlockChecked, block, parent)
@@ -51,8 +55,11 @@ func TestAM38Profile1HeaderViewRange(t *testing.T) {
 					tc.headerView, justifyView, view, n, tc.votes)
 			}
 			refused := refusedCount("header_view") - before
-			if want := uint64(1 - tc.votes); refused != want {
+			if want := uint64(1-tc.votes) - tc.notOwn; refused != want {
 				t.Fatalf("header_view refusals counted %d, want %d", refused, want)
+			}
+			if got := metricVoteRefused("not_proposer_block", "prepare").Get() - notOwnBefore; got != tc.notOwn {
+				t.Fatalf("not_proposer_block refusals counted %d, want %d", got, tc.notOwn)
 			}
 		})
 	}
