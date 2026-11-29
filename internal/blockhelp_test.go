@@ -72,7 +72,12 @@ func TestCollectDepositExecutionRequestsExtractsDepositEventsAmongExtraLogs(t *t
 }
 
 func makeValidDepositLogData() []byte {
-	data := make([]byte, 832)
+	data := make([]byte, 576)
+	// EIP-6110 head offsets of pubkey, withdrawal_credentials, amount,
+	// signature and index.
+	for i, off := range []uint64{160, 256, 320, 384, 512} {
+		binary.BigEndian.PutUint64(data[i*32+24:i*32+32], off)
+	}
 	offset := 160
 
 	binary.BigEndian.PutUint64(data[offset+24:offset+32], 48)
