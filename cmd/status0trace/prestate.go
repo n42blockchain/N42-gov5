@@ -55,7 +55,8 @@ type Env struct {
 	ExcessBlobGas     *uint64           `json:"excessBlobGas,omitempty"`
 	BlobGasUsed       *uint64           `json:"blobGasUsed,omitempty"`
 	SlotNumber        *uint64           `json:"slotNumber,omitempty"`
-	GasPoolRemaining  uint64            `json:"gasPoolRemaining"`
+	ExecRemaining     uint64            `json:"execRemaining"`
+	StateRemaining    uint64            `json:"stateRemaining"`
 	AmsterdamExecGas  uint64            `json:"blockExecGasBefore"`
 	AmsterdamStateGas uint64            `json:"blockStateGasBefore"`
 	CumulativeBefore  uint64            `json:"cumulativeGasUsedBefore"`
@@ -373,7 +374,6 @@ func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int, genesisCfg st
 	hashes = map[uint64]types.Hash{}
 	t := txs[idx]
 	execB, stateB := gp.AmsterdamCounters()
-	poolB := gp.Gas()
 	usedB := used
 
 	rec := newRec(mem)
@@ -476,7 +476,7 @@ func capture(tx kv.Tx, cfg *params.ChainConfig, n uint64, idx int, genesisCfg st
 	e := Env{Block: n, TxIndex: idx, Timestamp: hdr.Time, Coinbase: lower(hdr.Coinbase), GasLimit: hdr.GasLimit,
 		Difficulty: "0x0", PrevRandao: hdr.MixDigest.Hex(), ParentHash: hdr.ParentHash.Hex(),
 		ExcessBlobGas: hdr.ExcessBlobGas, BlobGasUsed: hdr.BlobGasUsed, SlotNumber: hdr.SlotNumber,
-		GasPoolRemaining: poolB, AmsterdamExecGas: execB, AmsterdamStateGas: stateB, CumulativeBefore: usedB}
+		ExecRemaining: hdr.GasLimit - execB, StateRemaining: hdr.GasLimit - stateB, AmsterdamExecGas: execB, AmsterdamStateGas: stateB, CumulativeBefore: usedB}
 	if hdr.Difficulty != nil {
 		e.Difficulty = h32(hdr.Difficulty)
 	}
@@ -596,12 +596,15 @@ func verifySample(raw []byte) (string, error) {
 		return h
 	}
 	rules := cfg.RulesWithTimestamp(e.Block, e.Timestamp)
+	if e.ExecRemaining != e.GasLimit-e.AmsterdamExecGas || e.StateRemaining != e.GasLimit-e.AmsterdamStateGas {
+		return "", fmt.Errorf("execRemaining/stateRemaining inconsistent with the before-meters")
+	}
 	gp := common.NewGasPool(e.GasLimit)
 	if rules.IsGlamsterdam {
 		if err := gp.ChargeGasAmsterdam(e.AmsterdamExecGas, e.AmsterdamStateGas); err != nil {
 			return "", err
 		}
-	} else if err := gp.SubGas(e.GasLimit - e.GasPoolRemaining); err != nil {
+	} else if err := gp.SubGas(e.GasLimit - e.ExecRemaining); err != nil {
 		return "", err
 	}
 	used := e.CumulativeBefore
