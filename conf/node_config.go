@@ -72,6 +72,11 @@ type NodeConfig struct {
 	// using optimistic concurrency with automatic conflict detection.
 	ParallelEVM bool `json:"parallel_evm" yaml:"parallel_evm"`
 
+	// TxLookupRepairOff skips the startup TxLookup repair (internal/node/
+	// txlookup_repair.go), which fills lookup rows canonical blocks are
+	// missing. Zero keeps it on. CLI: --txlookup.repair=false.
+	TxLookupRepairOff bool `json:"txlookup_repair_off" yaml:"txlookup_repair_off"`
+
 	// Prefetch enables state prefetching before block execution.
 	// Pre-loads sender, recipient, and access list state into cache.
 	Prefetch bool `json:"prefetch" yaml:"prefetch"`
