@@ -1,7 +1,7 @@
 {
   "vector": "V9",
   "standard": "N42 mixed production standard profile 1; vector V9 (GossipSub parameters: G2, G3, G4, B15)",
-  "library": "github.com/libp2p/go-libp2p-pubsub v0.18.0",
+  "library": "github.com/libp2p/go-libp2p-pubsub v0.19.0",
   "genesisHash": "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc",
   "forkDigest": "188e9d93",
   "topics": [
