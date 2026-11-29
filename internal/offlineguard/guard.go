@@ -73,7 +73,13 @@ func Inspect(datadir string) (Info, error) {
 	info := Info{HasConsensusJournal: voteStoreExists(datadir)}
 	dir, ok := chaindataDir(datadir)
 	if !ok {
-		return info, nil
+		// Fail closed: only a missing or empty datadir is "not Profile 1".
+		// Any other layout (layered DB, other DB files) cannot be read here.
+		entries, err := os.ReadDir(datadir)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
+			return info, nil
+		}
+		return info, fmt.Errorf("cannot determine profile of %s; refusing (AM41)", datadir)
 	}
 	info.Exists = true
 	db, err := mdbx.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).

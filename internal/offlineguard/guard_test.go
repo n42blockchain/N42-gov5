@@ -78,3 +78,20 @@ func TestProtectedTable(t *testing.T) {
 		t.Fatal("Account")
 	}
 }
+
+func TestInspectFailsClosed(t *testing.T) {
+	empty := t.TempDir()
+	if info, err := Inspect(empty); err != nil || info.IsProfile1 {
+		t.Fatalf("empty datadir: %+v %v", info, err)
+	}
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "chaindata", "layer0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefuseOnProfile1(other, "x"); err == nil || errors.Is(err, ErrRefused) {
+		t.Fatalf("unreadable layout must error (not a plain refusal): %v", err)
+	}
+	if _, err := Inspect(other); err == nil {
+		t.Fatal("unreadable layout accepted as not-P1")
+	}
+}
