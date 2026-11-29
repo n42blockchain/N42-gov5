@@ -373,3 +373,59 @@ func TestCommitToCanonicalWalkRemovesDisplacedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRepairTxLookupHealsCrashDatadir: a datadir left by the pre-fix commit
+// path, where the walk made the crash-skipped block canonical without its
+// TxLookup rows. The startup repair fills them, and a second run fills none.
+func TestRepairTxLookupHealsCrashDatadir(t *testing.T) {
+	c := tlwBuildChain(t, 8)
+	n := tlwOpen(t, filepath.Join(t.TempDir(), "n"), c)
+	skip := tlwFirstWithTxs(c, 2, len(c.blocks)-1)
+	for i, b := range c.blocks {
+		if _, err := n.bc.InsertChain([]block.IBlock{b}); err != nil {
+			t.Fatalf("insert %d: %v", i+1, err)
+		}
+		if i > 0 && i-1 != skip {
+			if err := n.bc.CommitToCanonical(c.blocks[i-1].Hash()); err != nil {
+				t.Fatalf("commit %d: %v", i, err)
+			}
+		}
+	}
+	// The pre-fix walk wrote no rows for the skipped block: remove the ones
+	// the fixed walk wrote, leaving the table exactly as the old code did.
+	lost := c.blocks[skip]
+	num := lost.Number64().Uint64()
+	ctx := context.Background()
+	if err := n.db.Update(ctx, func(tx kv.RwTx) error {
+		for _, txn := range lost.Transactions() {
+			if err := rawdb.DeleteTxLookupEntry(tx, txn.Hash()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	head := c.blocks[len(c.blocks)-2].Number64().Uint64()
+	st, err := rawdb.RepairTxLookup(ctx, n.db, 1, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.FilledBlocks != 1 || st.FilledEntries != uint64(len(lost.Transactions())) {
+		t.Fatalf("repair %+v, want block %d's %d entries", st, num, len(lost.Transactions()))
+	}
+	if err := n.db.View(ctx, func(tx kv.Tx) error {
+		for _, txn := range lost.Transactions() {
+			found, _, bn, _, err := rawdb.ReadTransactionByHash(tx, txn.Hash())
+			if err != nil || found == nil || bn != num {
+				t.Fatalf("transaction %x of block %d not found after repair: %v", txn.Hash(), num, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = rawdb.RepairTxLookup(ctx, n.db, 1, head); err != nil || st.FilledEntries != 0 || st.FilledBlocks != 0 {
+		t.Fatalf("second run: %+v %v, want nothing filled", st, err)
+	}
+}
