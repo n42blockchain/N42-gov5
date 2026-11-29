@@ -227,3 +227,149 @@ func tlwSerial(t *testing.T, n *p1Node, c *tlwChain, from int) {
 		}
 	}
 }
+
+// tlwRecorder is a TxIndexer that records every Add.
+type tlwRecorder struct {
+	nums   []uint64
+	hashes map[uint64][]types.Hash
+}
+
+func (r *tlwRecorder) Add(number uint64, hashes []types.Hash) {
+	r.nums = append(r.nums, number)
+	if r.hashes == nil {
+		r.hashes = make(map[uint64][]types.Hash)
+	}
+	r.hashes[number] = append([]types.Hash(nil), hashes...)
+}
+
+// tlwFirstWithTxs returns the first block index >= from that carries
+// transactions, or -1.
+func tlwFirstWithTxs(c *tlwChain, from, below int) int {
+	for i := from; i < below; i++ {
+		if len(c.blocks[i].Transactions()) > 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestCommitToCanonicalTailIndexerGetsWalkedAncestors: the same crash window
+// as TestCommitToCanonicalIndexesWalkedAncestors, with the tail tier
+// attached. The indexer must receive every block the walk made canonical, in
+// ascending order and once each: a skipped height is a gap, which resets the
+// tail and drops every unsealed block it held. A repeated commit of the head
+// must not add it again.
+func TestCommitToCanonicalTailIndexerGetsWalkedAncestors(t *testing.T) {
+	c := tlwBuildChain(t, 8)
+	n := tlwOpen(t, filepath.Join(t.TempDir(), "n"), c)
+	rec := &tlwRecorder{}
+	n.bc.SetTxIndexer(rec)
+	skip := tlwFirstWithTxs(c, 2, len(c.blocks)-1)
+	if skip < 0 {
+		t.Fatal("no block with transactions to skip")
+	}
+	for i, b := range c.blocks {
+		if _, err := n.bc.InsertChain([]block.IBlock{b}); err != nil {
+			t.Fatalf("insert %d: %v", i+1, err)
+		}
+		if i > 0 && i-1 != skip {
+			if err := n.bc.CommitToCanonical(c.blocks[i-1].Hash()); err != nil {
+				t.Fatalf("commit %d: %v", i, err)
+			}
+		}
+	}
+	head := c.blocks[len(c.blocks)-2]
+	if err := n.bc.CommitToCanonical(head.Hash()); err != nil {
+		t.Fatalf("repeated commit: %v", err)
+	}
+	want := len(c.blocks) - 1
+	if len(rec.nums) != want {
+		t.Fatalf("indexer got %d adds %v, want %d (one per committed block)", len(rec.nums), rec.nums, want)
+	}
+	for i, num := range rec.nums {
+		b := c.blocks[i]
+		if num != b.Number64().Uint64() {
+			t.Fatalf("add %d is block %d, want %d (adds %v)", i, num, b.Number64().Uint64(), rec.nums)
+		}
+		txs := b.Transactions()
+		if len(rec.hashes[num]) != len(txs) {
+			t.Fatalf("block %d: indexer got %d hashes, want %d", num, len(rec.hashes[num]), len(txs))
+		}
+		for j, txn := range txs {
+			if rec.hashes[num][j] != txn.Hash() {
+				t.Fatalf("block %d tx %d: hash mismatch", num, j)
+			}
+		}
+	}
+}
+
+// TestCommitToCanonicalWalkRemovesDisplacedRows: a canonical row at a height
+// names a block that is not on the committed lineage (a legacy import-time
+// writer stamped it, with its TxLookup rows). The next commit's walk replaces
+// it; the displaced block's rows must not keep pointing at that height, while
+// a transaction both blocks carry must resolve to the new block.
+func TestCommitToCanonicalWalkRemovesDisplacedRows(t *testing.T) {
+	c := tlwBuildChain(t, 8)
+	n := tlwOpen(t, filepath.Join(t.TempDir(), "n"), c)
+	// blocks[0] committed; blocks[1] is displaced-then-walked; blocks[2] is
+	// committed; later carries a transaction the stale block took.
+	mid, top := c.blocks[1], c.blocks[2]
+	later := c.blocks[tlwFirstWithTxs(c, 3, len(c.blocks))]
+	if len(mid.Transactions()) == 0 || len(later.Transactions()) == 0 {
+		t.Fatal("chain shape changed: need transactions in blocks 1 and later")
+	}
+	for i, b := range c.blocks {
+		if _, err := n.bc.InsertChain([]block.IBlock{b}); err != nil {
+			t.Fatalf("insert %d: %v", i+1, err)
+		}
+		if i == 1 {
+			if err := n.bc.CommitToCanonical(c.blocks[0].Hash()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	num := mid.Number64().Uint64()
+	shared := mid.Transactions()[0]
+	moved := later.Transactions()[0]
+	staleHdr := *mid.Header().(*block.Header)
+	staleHdr.Extra = append(append([]byte(nil), staleHdr.Extra...), 0x5a)
+	stale := block.NewBlockFromStorage(staleHdr.Hash(), &staleHdr, &block.Body{Txs: []*transaction.Transaction{shared, moved}})
+	if err := n.db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, stale); err != nil {
+			return err
+		}
+		if err := rawdb.WriteCanonicalHash(tx, stale.Hash(), num); err != nil {
+			return err
+		}
+		rawdb.WriteTxLookupEntries(tx, stale)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.bc.CommitToCanonical(top.Hash()); err != nil {
+		t.Fatalf("commit over the stale row: %v", err)
+	}
+	if err := n.db.View(context.Background(), func(tx kv.Tx) error {
+		if h, _ := rawdb.ReadCanonicalHash(tx, num); h != mid.Hash() {
+			t.Fatalf("height %d canonical %x, want the committed lineage's %x", num, h, mid.Hash())
+		}
+		if v, _ := tx.GetOne(modules.TxLookup, moved.Hash().Bytes()); len(v) != 0 {
+			t.Fatalf("displaced block's transaction %x still has a row (%x)", moved.Hash(), v)
+		}
+		for _, b := range []*block.Block{mid, top} {
+			bn := b.Number64().Uint64()
+			for _, txn := range b.Transactions() {
+				got, err := rawdb.ReadTxLookupEntry(tx, txn.Hash())
+				if err != nil || got == nil || *got != bn {
+					t.Fatalf("block %d transaction %x: row %v %v", bn, txn.Hash(), got, err)
+				}
+			}
+		}
+		if got, _ := rawdb.ReadTxLookupEntry(tx, shared.Hash()); got == nil || *got != num {
+			t.Fatalf("shared transaction lost its row: %v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
