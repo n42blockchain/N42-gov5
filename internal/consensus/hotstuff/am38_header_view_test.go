@@ -107,13 +107,19 @@ func TestAM38VoteGateRecordsHeaderView(t *testing.T) {
 func TestAM38ReproposalSupersededByLock(t *testing.T) {
 	f := newP1Fixture(t)
 	setup := newTestSetup(t, 4)
-	e, _ := newP1Engine(t, setup, 0)
+	probe, _ := newP1Engine(t, setup, 0)
+	e, _ := newP1Engine(t, setup, int(probe.LeaderForView(3, setup.vs)))
+	e.mu.Lock()
+	if err := e.advanceToView(3); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Unlock()
 	f.hs.lock.Lock()
 	f.hs.engine = e
 	f.hs.lock.Unlock()
 
 	parent := f.chainOf(1)[1]
-	sealed := f.seal(f.child(parent, 3, nil)) // header view 3
+	sealed := f.seal(f.child(parent, 3, nil)) // header view 3, built in view 3
 	for _, tc := range []struct {
 		lockView   ViewNumber
 		superseded bool
@@ -124,5 +130,16 @@ func TestAM38ReproposalSupersededByLock(t *testing.T) {
 		if got := f.hs.ReproposalSuperseded(sealed); got != tc.superseded {
 			t.Fatalf("lock view %d, header view 3: superseded = %v, want %v", tc.lockView, got, tc.superseded)
 		}
+	}
+	// Profile 1, own proposals only: once this leader builds for a later
+	// view, the view-3 block is superseded whatever the lock.
+	e.mu.Lock()
+	e.roundState.lockedQC = QuorumCertificate{View: 0, BlockHash: parent.Hash()}
+	if err := e.advanceToView(7); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Unlock()
+	if e.BuildView() != 3 && !f.hs.ReproposalSuperseded(sealed) {
+		t.Fatalf("view-3 block not superseded while building for view %d", e.BuildView())
 	}
 }

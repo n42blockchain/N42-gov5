@@ -66,9 +66,12 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			e.noteProfile1HeaderView(b, headerView) // recorded when B was sealed
 			e.rememberImported(b, parent)
 
-			// The miner's gate at decision time: B is still proposable.
-			if f.hs.ReproposalSuperseded(bHdr) {
-				t.Fatal("B superseded under lock view 2; the gate should let the re-proposal through")
+			// The miner's gate at decision time: on profile 1 B is already
+			// superseded -- its header view is not the view this leader
+			// builds for (own proposals only) -- although the lock (view 2)
+			// is still below its header view.
+			if !f.hs.ReproposalSuperseded(bHdr) {
+				t.Fatal("B (header view 3) not superseded at view 6; a leader proposes only its own block for its view")
 			}
 
 			// A late timeout re-certifies P at view recert >= h.

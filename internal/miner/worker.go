@@ -125,6 +125,20 @@ type sealedPushGate interface {
 	SealedPushRefused(header block.IHeader) bool
 }
 
+// ownViewProposer is implemented by the HotStuff engine: on profile 1 a
+// leader proposes only the block it built and sealed for its own current
+// view (B1, B2, B3, E6), so lowest-hash sibling convergence is off there.
+type ownViewProposer interface {
+	OwnViewProposalsOnly() bool
+}
+
+// siblingConvergenceOff reports whether the engine forbids re-proposing
+// another leader's block.
+func (w *worker) siblingConvergenceOff() bool {
+	p, ok := w.engine.(ownViewProposer)
+	return ok && p.OwnViewProposalsOnly()
+}
+
 // leaderAware is implemented by leader-driven consensus engines (HotStuff) so
 // the miner can gate block production on leadership.
 type leaderAware interface {
@@ -684,7 +698,10 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// conflicting with the committed block (observed live at 13014242:
 	// sibling re-proposal at a committed height seeded a canonical-chain
 	// discontinuity). Let the normal import/duplicate path absorb it.
-	if sl, ok := w.chain.(siblingLookup); ok &&
+	// Off on profile 1: there a leader proposes only its own block for its
+	// own view; a lower-hash sibling is some other view's block (stk1 B1:
+	// peers re-proposed an abstaining node's pushed blocks this way).
+	if sl, ok := w.chain.(siblingLookup); ok && !w.siblingConvergenceOff() &&
 		blockNumber.Uint64() == w.chain.CurrentBlock().Number64().Uint64()+1 {
 		if low, exists := sl.LowestSiblingAtHeight(blockNumber.Uint64(), parentHash); exists &&
 			low.Hash() != blk.Hash() &&
