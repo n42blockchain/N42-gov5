@@ -117,6 +117,18 @@ type NodeConfig struct {
 	// are kept (recent-heights proofs, sibling-switch unwinds). 0 = default
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
+	// CatchUpPipeline overlaps each block's write with the next block's
+	// execution during anchor-gated range catch-up (QMDB chains; off by
+	// default; inert on every other import path).
+	CatchUpPipeline bool `json:"catchup_pipeline,omitempty" yaml:"catchup_pipeline,omitempty"`
+	// CatchUpPipelineBatch writes that many pipelined catch-up blocks in one
+	// transaction (1, the default, is one block per transaction). Only with
+	// CatchUpPipeline.
+	CatchUpPipelineBatch int `json:"catchup_pipeline_batch,omitempty" yaml:"catchup_pipeline_batch,omitempty"`
+	// CatchUpCoalesceCommit canonicalizes a pipelined catch-up batch with
+	// one commit (the newest block's header QC) instead of one per block.
+	// Only with CatchUpPipeline.
+	CatchUpCoalesceCommit bool `json:"catchup_coalesce_commit,omitempty" yaml:"catchup_coalesce_commit,omitempty"`
 
 	// SyncDeferHistory (--sync.defer-history): during an anchor-enforced range
 	// catch-up, stage each block's changesets in one row and skip the history

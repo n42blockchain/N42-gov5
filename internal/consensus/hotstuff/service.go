@@ -22,6 +22,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/synclegacy"
@@ -2092,6 +2093,22 @@ func (s *Service) NotifyBlockHeaderKnown(hash types.Hash, parent types.Hash, num
 // Called by the sync layer after a gossip block is successfully imported.
 // Matches against pending execution requests and notifies the engine.
 func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
+	s.notifyBlockImported(hash, txHash, true)
+}
+
+// NotifyBlockImportedLeaveCanonical is NotifyBlockImported without the
+// canonical advance from the block's header-embedded CommitQC: range
+// catch-up (--sync.catchup-coalesce-commit) delivers it for every block of a
+// run of durable notices but the newest, whose notice canonicalizes the run
+// in one transaction (the walk makes its committed ancestors canonical and
+// indexes them). Everything else a notice does -- pending commits and
+// production, the engine's import event, epochs and reconfiguration -- runs
+// for every block, in order.
+func (s *Service) NotifyBlockImportedLeaveCanonical(hash types.Hash, txHash types.Hash) {
+	s.notifyBlockImported(hash, txHash, false)
+}
+
+func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canonicalize bool) {
 	// Import notifications are execution retry opportunities for a committed
 	// block. A successful applied probe clears the production guard; a body-only
 	// or future-queued notification counts as another failed observation.
@@ -2241,7 +2258,9 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 	// catch-up, future-queue drain) sees views that are long gone, so this is its
 	// only legitimate way to advance the canonical head — import-time fork choice
 	// is disabled on leader-driven chains (canonical is commit-authority-only).
-	s.maybeCommitFromHeaderQC(headerExtra)
+	if canonicalize {
+		s.maybeCommitFromHeaderQC(headerExtra)
+	}
 	if ce := s.engine.Engine(); ce != nil {
 		// Observer/removed-node reconfig commit MUST run BEFORE processing the
 		// imported block. Such a node produces no commits, so its reconfigMgr never
@@ -2420,3 +2439,63 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 // block is somehow re-proposed after the engine evicted it, the next re-gossip
 // re-notifies and re-populates the engine instead of being deduped into a stall.
 const maxNotifiedImports = 32
+
+// CatchUpPipelineSplit implements the sync layer's barrier rule for
+// pipelined range catch-up: true when b's header must not be verified before
+// a's import notice was delivered. The notice of an imported block advances
+// the engine's epoch and applies a staged reconfiguration (the serial loop
+// verifies the next header only after it), so a and b must not share a
+// pipelined call when their views lie in different epochs, while a
+// reconfiguration is pending, or when either view cannot be read.
+func (s *Service) CatchUpPipelineSplit(a, b block.IHeader) bool {
+	if s == nil || s.engine == nil {
+		return true
+	}
+	ce := s.engine.Engine()
+	if ce == nil {
+		return true
+	}
+	if rm := ce.ReconfigManager(); rm != nil && rm.HasPendingChanges() {
+		return true
+	}
+	em := ce.EpochManager()
+	if em == nil {
+		return true
+	}
+	el := em.EpochLength()
+	if el == 0 {
+		return false
+	}
+	va, okA := catchUpHeaderView(a)
+	vb, okB := catchUpHeaderView(b)
+	if !okA || !okB {
+		return true
+	}
+	return catchUpEpochOf(va, el) != catchUpEpochOf(vb, el)
+}
+
+// catchUpHeaderView is the consensus view a header was produced in (the
+// genesis: view 0).
+func catchUpHeaderView(h block.IHeader) (uint64, bool) {
+	hd, ok := h.(*block.Header)
+	if !ok || hd == nil || hd.Number == nil {
+		return 0, false
+	}
+	if hd.Number.IsZero() {
+		return 0, true
+	}
+	v, err := ExtractViewFromExtra(hd.Extra)
+	if err != nil {
+		return 0, false
+	}
+	return uint64(v), true
+}
+
+// catchUpEpochOf numbers epochs the way EpochManager.IsEpochBoundary places
+// their first views: views 1+k*epochLength (k >= 1) start epoch k.
+func catchUpEpochOf(view, epochLength uint64) uint64 {
+	if view <= 1 {
+		return 0
+	}
+	return (view - 1) / epochLength
+}

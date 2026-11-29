@@ -543,7 +543,16 @@ func (t *Tree) deactivate(slot uint64) {
 			t.entries[i].active = false
 		}
 	}
-	if slot < t.entriesBase || (slot < max(t.flushedThrough, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
+	onDisk := t.flushedThrough
+	if t.stagedFlushValid && t.stagedFlushThrough > onDisk {
+		// A flush staged by a write still in flight (range catch-up
+		// pipelining executes the next block meanwhile): its rows land with
+		// that write, which commits before this deactivation's own flush
+		// runs, and a failed one reloads the whole tree. A row it carries is
+		// a row on disk, as it is when the blocks run one after another.
+		onDisk = t.stagedFlushThrough
+	}
+	if slot < t.entriesBase || (slot < max(onDisk, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
 		// A committed row can still be resident in a retained hot window.
 		// Disk reclamation must not depend on whether RAM was evicted.
 		t.deadFlushed = append(t.deadFlushed, slot)
