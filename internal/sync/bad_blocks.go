@@ -9,6 +9,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/synclegacy"
 )
 
 // rejectBadBlock reports whether a block or its parent is already known bad.
@@ -65,12 +66,7 @@ func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock
 			imported int
 			err      error
 		)
-		one := blocks[i : i+1]
-		if authorized {
-			imported, err = s.insertCatchUpAuthorized(one)
-		} else {
-			imported, err = s.cfg.chain.InsertChain(one)
-		}
+		imported, err = s.insertCatchUpOne(blocks[i:i+1], authorized)
 		if imported > 0 {
 			total++
 			if notifier != nil {
@@ -87,6 +83,31 @@ func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock
 		}
 	}
 	return blocks, total, nil
+}
+
+// catchUpFoldInserter is implemented by a chain that can fold the canonical
+// move a block's header CommitQC certifies into the block's own write
+// transaction (internal.BlockChain.InsertChainFoldCommits).
+type catchUpFoldInserter interface {
+	InsertChainFoldCommits(blocks []block.IBlock, authorized bool) (int, error)
+}
+
+// insertCatchUpOne imports one catch-up block. Authority is unchanged: an
+// authorized insert keeps the per-call switch authority of
+// insertCatchUpAuthorized, a passive one stays passive.
+func (s *Service) insertCatchUpOne(one []block.IBlock, authorized bool) (int, error) {
+	if f, ok := s.cfg.chain.(catchUpFoldInserter); ok {
+		if !authorized {
+			return f.InsertChainFoldCommits(one, false)
+		}
+		if !synclegacy.FutureAuthority.On() {
+			return f.InsertChainFoldCommits(one, true)
+		}
+	}
+	if authorized {
+		return s.insertCatchUpAuthorized(one)
+	}
+	return s.cfg.chain.InsertChain(one)
 }
 
 // headerPrewarmer is implemented by a chain whose consensus engine can run
