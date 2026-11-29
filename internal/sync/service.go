@@ -264,6 +264,10 @@ func (s *Service) RegisterHandlers() {
 
 // Start begins periodic sync maintenance tasks. Call AFTER p2p.Start().
 func (s *Service) Start() {
+	// AM42: blocks the chain's future queue inserts reach consensus too.
+	if h, ok := s.cfg.chain.(interface{ SetFutureInsertHook(func(block.IBlock)) }); ok {
+		h.SetFutureInsertHook(s.onFutureInserted)
+	}
 	if PipelineOn() {
 		// S5 handover: the chain's future queue leaves Range-owned heights
 		// to the sync importer.

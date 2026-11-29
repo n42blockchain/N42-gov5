@@ -210,6 +210,7 @@ func (s *Service) observeSyncMode(commit bool) syncMode {
 	if head := s.cfg.chain.CurrentBlock(); head != nil {
 		go s.retryDeferredChildren(head.Hash())
 	}
+	go s.notifyCaughtUp("range to live") // AM42
 	return mode
 }
 

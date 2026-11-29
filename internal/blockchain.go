@@ -1290,6 +1290,9 @@ func (bc *BlockChain) processFutureBlocks() {
 		bc.futureBlocks.Remove(b.Hash())
 		bc.futureAuth.drop(b.Hash())
 		inserted++
+		if hook := bc.futureHook.Load(); hook != nil {
+			(*hook)(b)
+		}
 	}
 	if inserted > 0 {
 		log.Infof("insert %d future block(s) success from %d queued", inserted, len(blocks))
