@@ -76,19 +76,9 @@ func readPlainStateForQMDB(tx kv.Tx) (
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(k) < 52 {
-			continue
-		}
-		var addr types.Address
-		copy(addr[:], k[:20])
-		var slot types.Hash
-		switch {
-		case len(k) == 54:
-			copy(slot[:], k[22:54])
-		case len(k) >= 60:
-			copy(slot[:], k[28:60])
-		default:
-			continue
+		addr, slot, ok := modules.SplitPlainStorageKey(k)
+		if !ok {
+			return nil, nil, fmt.Errorf("qmdb genesis: storage key %x has length %d, want 52", k, len(k))
 		}
 		val := new(uint256.Int)
 		if len(v) > 0 {
