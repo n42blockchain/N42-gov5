@@ -984,6 +984,13 @@ func (e *ConsensusEngine) LeaderForView(view ViewNumber, vs *ValidatorSet) Valid
 	return LeaderForViewWithTenure(view, vs, e.leaderTenure)
 }
 
+// LeadsView reports whether this node is the leader of view.
+func (e *ConsensusEngine) LeadsView(view ViewNumber) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.isLeader(e.myIndex, view, e.validatorSetForView(view))
+}
+
 // SetRotateOnTimeout configures the rotate-on-timeout chain rule: from the
 // given TC view on, a timeout moves to the next leader-tenure window. Must
 // be called before the engine starts (consensus-critical, like the tenure).

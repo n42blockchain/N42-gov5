@@ -22,8 +22,8 @@ func am38RecertProposal(outs []EngineOutput) *Proposal {
 }
 
 // AM38 item 6, re-proposal edge: block B (header view h) was sealed on
-// parent P while the lock was a QC for P below h. The leader of a later view
-// v decides to re-propose B (the miner's gate passes: lock view < h), and
+// parent P while the lock was a QC for P below h. The same leader, in a later
+// view v of its tenure (leader(h) == leader(v)), decides to re-propose B (the miner's gate passes: lock view < h), and
 // before the proposal goes out a late Timeout HighQC re-certifies P at a
 // view q >= h (AM38 item 1 adopts it without rotating the view). The
 // proposal justifies with the lock read at proposal time, QC(P, q), so
@@ -35,9 +35,10 @@ func am38RecertProposal(outs []EngineOutput) *Proposal {
 // for this view (header view v) is proposed with justify QC(P, q) and voted.
 func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 	const (
-		view       ViewNumber = 6 // the re-proposing leader's view
-		headerView ViewNumber = 3 // B was sealed in view 3
-		oldLock    ViewNumber = 2 // QC(P) when B was sealed
+		tenure     uint64     = 4 // views 4-7 have one leader
+		view       ViewNumber = 7 // the re-proposing leader's view
+		headerView ViewNumber = 5 // B was sealed in view 5, same tenure
+		oldLock    ViewNumber = 3 // QC(P) when B was sealed
 	)
 	for _, recert := range []ViewNumber{headerView, headerView + 1} {
 		t.Run("", func(t *testing.T) {
@@ -48,8 +49,12 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			parent, b := parentHdr.Hash(), bHdr.Hash()
 
 			setup := newTestSetup(t, 4)
-			leader := int(LeaderForView(view, setup.vs))
+			leader := int(LeaderForViewWithTenure(view, setup.vs, tenure))
 			e, out := newP1Engine(t, setup, leader)
+			e.leaderTenure = tenure
+			if leader != int(e.LeaderForView(headerView, setup.vs)) {
+				t.Fatal("test setup: B's header view is not in the leader's tenure")
+			}
 			if leader != int(e.LeaderForView(view, setup.vs)) {
 				t.Fatal("engine leader rule differs from LeaderForView")
 			}
@@ -66,12 +71,9 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			e.noteProfile1HeaderView(b, headerView) // recorded when B was sealed
 			e.rememberImported(b, parent)
 
-			// The miner's gate at decision time: on profile 1 B is already
-			// superseded -- its header view is not the view this leader
-			// builds for (own proposals only) -- although the lock (view 2)
-			// is still below its header view.
-			if !f.hs.ReproposalSuperseded(bHdr) {
-				t.Fatal("B (header view 3) not superseded at view 6; a leader proposes only its own block for its view")
+			// The miner's gate at decision time: B is still proposable.
+			if f.hs.ReproposalSuperseded(bHdr) {
+				t.Fatal("B superseded under lock view 2; the gate should let the re-proposal through")
 			}
 
 			// A late timeout re-certifies P at view recert >= h.
@@ -115,7 +117,7 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			}
 
 			// Had it gone out, an honest voter would refuse it.
-			voter, vout := am38RecertVoter(t, setup, sender, view)
+			voter, vout := am38RecertVoter(t, setup, sender, view, tenure)
 			if err := p1Deliver(voter, MsgProposal, p1Proposal(setup, p1TestIdentity, view, b, p1VoteQC(t, setup, p1TestIdentity, recert, parent), leader)); err != nil {
 				t.Fatalf("voter: %v", err)
 			}
@@ -158,7 +160,7 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			if proposal.JustifyQC.View != recert || proposal.JustifyQC.BlockHash != parent {
 				t.Fatalf("fresh justify = (view %d, %x), want QC(P, %d)", proposal.JustifyQC.View, proposal.JustifyQC.BlockHash[:2], recert)
 			}
-			voter2, vout2 := am38RecertVoter(t, setup, sender, view)
+			voter2, vout2 := am38RecertVoter(t, setup, sender, view, tenure)
 			if err := p1Deliver(voter2, MsgProposal, proposal); err != nil {
 				t.Fatalf("voter: %v", err)
 			}
@@ -213,10 +215,11 @@ func TestAM38ServiceRebuildTriggersProduction(t *testing.T) {
 	}
 }
 
-// am38RecertVoter is a profile-1 validator at view.
-func am38RecertVoter(t *testing.T, setup *testSetup, idx int, view ViewNumber) (*ConsensusEngine, chan EngineOutput) {
+// am38RecertVoter is a profile-1 validator at view under tenure.
+func am38RecertVoter(t *testing.T, setup *testSetup, idx int, view ViewNumber, tenure uint64) (*ConsensusEngine, chan EngineOutput) {
 	t.Helper()
 	v, out := newP1Engine(t, setup, idx)
+	v.leaderTenure = tenure
 	v.mu.Lock()
 	err := v.advanceToView(view)
 	v.mu.Unlock()

@@ -88,10 +88,11 @@ func countProfile1HeaderViewRefusal() {
 // LockedQC view -- the justify the next proposal carries -- fails
 // justify.view < header.view and can never be voted, so the leader must
 // propose a freshly sealed block instead of re-proposing it. So is a block
-// whose header view is not the view this leader builds for now (BuildView):
-// a profile-1 proposal carries the leader's own block for its own view. A
-// header whose view does not decode is superseded too. Always false on other
-// chains.
+// sealed for a view this node does not lead (never this node's own block),
+// or for a view after the one it builds for now: a profile-1 proposal
+// carries the proposer's own block, sealed in this view or an earlier view
+// of its tenure. A header whose view does not decode is superseded too.
+// Always false on other chains.
 func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
 	if !h.chainConfig.IsProfile1() {
 		return false
@@ -108,15 +109,15 @@ func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
 	if err != nil {
 		return true
 	}
-	// Own proposals only: a block sealed for another view than the one this
-	// leader builds for now is never re-proposed (onBlockReady drops it).
-	return ce.LockedQC().View >= view || ce.BuildView() != view
+	// Own proposals only: a block whose header view another member leads
+	// is never re-proposed (onBlockReady drops it).
+	return ce.LockedQC().View >= view || !ce.LeadsView(view) || view > ce.BuildView()
 }
 
 // OwnViewProposalsOnly implements the miner's profile-1 switch: on profile 1
-// a leader proposes only the block it built and sealed for its own current
-// view, so lowest-hash sibling convergence (re-proposing another leader's
-// pushed block) is off. False on other chains.
+// a leader proposes only a block it built and sealed itself (this view or an
+// earlier view of its tenure), so lowest-hash sibling convergence
+// (re-proposing another leader's pushed block) is off. False on other chains.
 func (h *HotStuff) OwnViewProposalsOnly() bool {
 	return h.chainConfig != nil && h.chainConfig.IsProfile1()
 }

@@ -120,18 +120,19 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// once per view (OutputRebuild) for that fresh block, extending the
 	// lock's block; the phase check above admits only one proposal per view.
 	//
-	// Own proposals only (B1, B2, B3, E6): a profile-1 proposal for view
-	// carries a block this leader built and sealed for view itself -- the
-	// header's view IS the proposal view, so its coinbase and seal are this
-	// leader's for this view. A block sealed in another view (a sibling some
-	// other leader pushed, or this node's own block of an earlier view) is
-	// never proposed: every honest voter refuses it (profile1HeaderViewInRange).
+	// Own proposals only (B1, B2, B3, E6, AM38 item 6 clarification): a
+	// profile-1 proposal for view carries a block this leader built and
+	// sealed itself -- leader(header.view) == leader(view), the header view
+	// in (justify view, view] -- for this view or an earlier view of its own
+	// tenure. A block sealed by another leader (a sibling it pushed) is never
+	// proposed: every honest voter refuses it (profile1HeaderViewInRange).
 	// A block whose header view this node never recorded was not sealed here
 	// (Seal records every own block) and is dropped too.
 	if e.profile1() {
 		headerView, known := e.profile1HeaderView(blockHash)
-		if justifyView := e.roundState.LockedQC().View; !known || headerView != view || justifyView >= headerView {
-			log.Warn("hotstuff: sealed block dropped — not this leader's own block for the view (profile 1)",
+		justifyView := e.roundState.LockedQC().View
+		if !known || !(justifyView < headerView && headerView <= view) || !e.profile1SameProposer(headerView, view) {
+			log.Warn("hotstuff: sealed block dropped — not this leader's own block in (justify view, view] (profile 1)",
 				"view", view, "block", blockHash.Hex()[:12], "headerView", headerView, "headerViewKnown", known,
 				"justifyView", justifyView)
 			metricProposalHeaderView.Inc()

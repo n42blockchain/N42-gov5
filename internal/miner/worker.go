@@ -126,8 +126,8 @@ type sealedPushGate interface {
 }
 
 // ownViewProposer is implemented by the HotStuff engine: on profile 1 a
-// leader proposes only the block it built and sealed for its own current
-// view (B1, B2, B3, E6), so lowest-hash sibling convergence is off there.
+// leader proposes only a block it built and sealed itself (B1, B2, B3, E6),
+// so lowest-hash sibling convergence is off there.
 type ownViewProposer interface {
 	OwnViewProposalsOnly() bool
 }
@@ -698,8 +698,8 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// conflicting with the committed block (observed live at 13014242:
 	// sibling re-proposal at a committed height seeded a canonical-chain
 	// discontinuity). Let the normal import/duplicate path absorb it.
-	// Off on profile 1: there a leader proposes only its own block for its
-	// own view; a lower-hash sibling is some other view's block (stk1 B1:
+	// Off on profile 1: there a leader proposes only a block it sealed
+	// itself; a lower-hash sibling is another member's block (stk1 B1:
 	// peers re-proposed an abstaining node's pushed blocks this way).
 	if sl, ok := w.chain.(siblingLookup); ok && !w.siblingConvergenceOff() &&
 		blockNumber.Uint64() == w.chain.CurrentBlock().Number64().Uint64()+1 {
