@@ -1518,6 +1518,14 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		curHash := hash
 		curParent := blk.ParentHash()
 		rewrote := false
+		// Ancestors this walk made canonical: their own commit never ran
+		// (a crash between their import and their commit, or one commit for
+		// a whole catch-up batch), so their TxLookup rows are written below
+		// with the committed block's.
+		var walked []struct {
+			num  uint64
+			hash types.Hash
+		}
 		for {
 			existing, rerr := rawdb.ReadCanonicalHash(tx, curNum)
 			if rerr != nil {
@@ -1528,6 +1536,12 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 					return werr
 				}
 				rewrote = true
+				if curHash != hash && curNum > 0 {
+					walked = append(walked, struct {
+						num  uint64
+						hash types.Hash
+					}{curNum, curHash})
+				}
 			}
 			if curNum == 0 {
 				break
@@ -1588,6 +1602,11 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// scattered pages and made mdbx_txn_commit 94.6% of this phase.
 		tLookup := time.Now()
 		if bc.txIndexer == nil {
+			for i := len(walked) - 1; i >= 0; i-- {
+				if anc := rawdb.ReadBlock(tx, walked[i].hash, walked[i].num); anc != nil {
+					rawdb.WriteTxLookupEntries(tx, anc)
+				}
+			}
 			rawdb.WriteTxLookupEntries(tx, blk)
 		} else {
 			indexed = blk
