@@ -48,7 +48,7 @@ func (s *TransactionAPI) GetTransactionCount(ctx context.Context, address avmcom
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	nonce := state.GetNonce(*avmtypes.ToastAddress(&address))
 	return (*hexutil.Uint64)(&nonce), nil

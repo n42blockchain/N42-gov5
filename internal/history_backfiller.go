@@ -240,6 +240,21 @@ func (b *HistoryBackfiller) stepFold() (folded bool, err error) {
 	if to > head {
 		to = head
 	}
+	// Blocks imported with deferred catch-up history keep their changesets
+	// in ChangeSetStaged until the gap backfiller restores them; folding past
+	// the first one would claim them indexed with no entries.
+	if err := b.db.View(b.ctx, func(tx kv.Tx) error {
+		sFrom, _, ok, err := changeset.StagedRange(tx)
+		if err == nil && ok && sFrom <= to {
+			to = sFrom - 1
+		}
+		return err
+	}); err != nil {
+		return false, err
+	}
+	if to <= from {
+		return false, nil
+	}
 
 	agg := state.NewHistoryAggregator()
 	var prepared *state.PreparedHistory
