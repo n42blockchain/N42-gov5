@@ -237,6 +237,7 @@ type BlockChain struct {
 	// reload after a failed pipelined write leaves until a reload succeeds.
 	catchUpPipe          atomic.Bool
 	catchUpPipeReloadBad atomic.Bool
+	catchUpPipeBatch     atomic.Int32
 
 	// S11 diagnostics (N42_BUILD_STALL_DIAG=1 only; see docs/QS_BLOCK_TIME_BUDGET.md
 	// 6by). buildStallLockWaitNs accumulates the time AlignAppliedBranch and

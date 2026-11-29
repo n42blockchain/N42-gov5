@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -332,10 +333,14 @@ func TestCatchUpPipelineMatchesSerial(t *testing.T) {
 	cupSerial(t, serial, c, 0)
 	want := cupDump(t, serial.db)
 
-	for _, chunk := range []int{cupBlocks, 7, 1} {
-		t.Run(fmt.Sprintf("chunk%d", chunk), func(t *testing.T) {
+	for _, tc := range []struct{ k, chunk int }{
+		{1, cupBlocks}, {1, 7}, {1, 1}, {3, cupBlocks}, {3, 7}, {8, cupBlocks}, {8, 7},
+	} {
+		k, chunk := tc.k, tc.chunk
+		t.Run(fmt.Sprintf("batch%d/chunk%d", k, chunk), func(t *testing.T) {
 			n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
 			n.bc.SetCatchUpPipeline(true)
+			n.bc.SetCatchUpPipelineBatch(k)
 			var early atomic.Int32
 			n.bc.SetExecutedHook(func(_, _, _ types.Hash, _ uint64, _ []byte) { early.Add(1) })
 			layered0 := catchUpPipeLayered.Load()
@@ -390,10 +395,19 @@ func TestCatchUpPipelineWriteFailure(t *testing.T) {
 	serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
 	cupSerial(t, serial, c, 0)
 	want := cupDump(t, serial.db)
+	// Batches of 3 end at blocks 3, 6, 9: the failed batch is 7-9 and the
+	// open batch 10-12 executing on it is discarded.
+	for _, k := range []int{1, 3} {
+		t.Run(fmt.Sprintf("batch%d", k), func(t *testing.T) { cupWriteFailure(t, c, want, k) })
+	}
+}
 
-	const failIdx = 8 // block 9
+func cupWriteFailure(t *testing.T, c *cupChain, want map[string][]string, k int) {
+	const failIdx = 8 // block 9, the last of its batch for k = 1 and 3
 	n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
 	n.bc.SetCatchUpPipeline(true)
+	n.bc.SetCatchUpPipelineBatch(k)
+	durable := failIdx - failIdx%k
 	failNum := c.blocks[failIdx].Number64().Uint64()
 	catchUpPipeBeforeCommitForTest = func(num uint64) error {
 		if num == failNum {
@@ -404,23 +418,28 @@ func TestCatchUpPipelineWriteFailure(t *testing.T) {
 	defer func() { catchUpPipeBeforeCommitForTest = nil }()
 	var notices []cupNotice
 	done, err := cupPipe(t, n, c, 0, len(c.blocks), len(c.blocks), &notices)
-	if !errors.Is(err, errCupInjected) || done != failIdx {
-		t.Fatalf("pipelined import returned %d, %v; want %d, the injected failure", done, err, failIdx)
+	if !errors.Is(err, errCupInjected) || done != durable {
+		t.Fatalf("pipelined import returned %d, %v; want %d, the injected failure", done, err, durable)
 	}
-	if len(notices) != failIdx || notices[len(notices)-1].index != failIdx-1 {
-		t.Fatalf("notices %+v: want blocks 1..%d only", notices, failIdx)
+	if len(notices) != durable || notices[len(notices)-1].index != durable-1 {
+		t.Fatalf("notices %+v: want blocks 1..%d only", notices, durable)
 	}
-	if an, ah := cupApplied(t, n); an != failNum-1 || ah != c.blocks[failIdx-1].Hash() {
-		t.Fatalf("store applied at %d %x, want block %d", an, ah, failNum-1)
+	for i := durable; i < len(c.blocks); i++ {
+		if n.bc.HasBlock(c.blocks[i].Hash(), c.blocks[i].Number64().Uint64()) {
+			t.Fatalf("block %d of the failed or discarded batch looks stored", i+1)
+		}
 	}
-	if got, want := n.bc.qmdbRootComputer.Root(), c.results[failIdx-1].Root; got != want {
-		t.Fatalf("tree after the reload at %x, want block %d's root %x", got, failNum-1, want)
+	if an, ah := cupApplied(t, n); an != uint64(durable) || ah != c.blocks[durable-1].Hash() {
+		t.Fatalf("store applied at %d %x, want block %d", an, ah, durable)
+	}
+	if got, want := n.bc.qmdbRootComputer.Root(), c.results[durable-1].Root; got != want {
+		t.Fatalf("tree after the reload at %x, want block %d's root %x", got, durable, want)
 	}
 	if n.bc.qmdbRootComputer.LastUndo() != nil {
 		t.Fatal("an undo record survived the reload")
 	}
 	catchUpPipeBeforeCommitForTest = nil
-	if done, err = cupPipe(t, n, c, failIdx, len(c.blocks), len(c.blocks), nil); err != nil || done != len(c.blocks) {
+	if done, err = cupPipe(t, n, c, durable, len(c.blocks), len(c.blocks), nil); err != nil || done != len(c.blocks) {
 		t.Fatalf("retry: %d, %v", done, err)
 	}
 	cupRequireSameTables(t, want, cupDump(t, n.db))
@@ -436,9 +455,17 @@ func TestCatchUpPipelineExecFailure(t *testing.T) {
 	// A sealed sibling of block goodIdx+2 that carries a wrong result of its
 	// parent: it verifies as a header and fails the deferred check.
 	bad := cupBadChild(t, c, goodIdx)
+	// Batch 3: blocks 1-3 and 4-6 written, 7 open when 8 fails (a shorter
+	// batch); batch 8: all seven good blocks still open.
+	for _, k := range []int{1, 3, 8} {
+		t.Run(fmt.Sprintf("batch%d", k), func(t *testing.T) { cupExecFailure(t, c, bad, goodIdx, k) })
+	}
+}
 
+func cupExecFailure(t *testing.T, c *cupChain, bad *block.Block, goodIdx, k int) {
 	n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
 	n.bc.SetCatchUpPipeline(true)
+	n.bc.SetCatchUpPipelineBatch(k)
 	var early atomic.Int32
 	n.bc.SetExecutedHook(func(_, _, _ types.Hash, _ uint64, _ []byte) { early.Add(1) })
 	chain := make([]block.IBlock, 0, goodIdx+2)
@@ -500,7 +527,8 @@ func cupBadChild(t *testing.T, c *cupChain, idx int) *block.Block {
 }
 
 const (
-	cupCrashDirEnv = "N42_CUP_CRASH_DIR"
+	cupCrashDirEnv   = "N42_CUP_CRASH_DIR"
+	cupCrashBatchEnv = "N42_CUP_CRASH_BATCH"
 	cupCrashBlocks = 40
 )
 
@@ -518,6 +546,8 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 	fmt.Printf("tip %x\n", c.blocks[len(c.blocks)-1].Hash())
 	n := cupOpen(t, dir, c)
 	n.bc.SetCatchUpPipeline(true)
+	k, _ := strconv.Atoi(os.Getenv(cupCrashBatchEnv))
+	n.bc.SetCatchUpPipelineBatch(k)
 	an, _ := cupApplied(t, n)
 	fmt.Printf("resume %d\n", an)
 	catchUpPipeBeforeCommitForTest = func(uint64) error {
@@ -526,7 +556,7 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 	}
 	start := int(an)
 	for start < len(c.blocks) {
-		end := start + 5
+		end := start + 12
 		if end > len(c.blocks) {
 			end = len(c.blocks)
 		}
@@ -643,11 +673,17 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 		t.Skip("spawns child processes")
 	}
 	c := buildCupChain(t, cupCrashBlocks)
+	for _, k := range []int{1, 8} {
+		t.Run(fmt.Sprintf("batch%d", k), func(t *testing.T) { cupCrash(t, c, k) })
+	}
+}
+
+func cupCrash(t *testing.T, c *cupChain, k int) {
 	tip := fmt.Sprintf("%x", c.blocks[len(c.blocks)-1].Hash())
 	dir := filepath.Join(t.TempDir(), "crash")
 	run := func(killAfter int, delay time.Duration) (finished bool) {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestCatchUpPipelineCrashChild$", "-test.v")
-		cmd.Env = append(os.Environ(), cupCrashDirEnv+"="+dir)
+		cmd.Env = append(os.Environ(), cupCrashDirEnv+"="+dir, fmt.Sprintf("%s=%d", cupCrashBatchEnv, k))
 		out, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -709,4 +745,83 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 	want := cupDump(t, serial.db)
 	db := openP1DB(t, dir)
 	cupRequireSameTables(t, want, cupDump(t, db))
+}
+
+// TestCatchUpPipelineBatchInvisibleUntilCommit: while a batch of 8 is in its
+// write transaction -- the moment an anchor QC for one of its blocks could
+// arrive and the node be asked to vote -- none of its blocks is applied,
+// stored or reported: the vote's durability checks (the applied probe,
+// NotifyBlockImported) see nothing of it until the one commit, after which
+// all eight are reported in order.
+func TestCatchUpPipelineBatchInvisibleUntilCommit(t *testing.T) {
+	c := buildCupChain(t, 16)
+	n := cupOpen(t, filepath.Join(t.TempDir(), "pipe"), c)
+	n.bc.SetCatchUpPipeline(true)
+	n.bc.SetCatchUpPipelineBatch(8)
+	var early atomic.Int32
+	n.bc.SetExecutedHook(func(_, _, _ types.Hash, _ uint64, _ []byte) { early.Add(1) })
+	var mu sync.Mutex
+	var notices []cupNotice
+	probed := 0
+	catchUpPipeBeforeCommitForTest = func(last uint64) error {
+		mu.Lock()
+		delivered := len(notices)
+		mu.Unlock()
+		first := int(last) - 8 // index of the batch's first block
+		// Probe from another goroutine, as the consensus engine would.
+		errc := make(chan error, 1)
+		go func() {
+			for i := first; i < int(last); i++ {
+				b := c.blocks[i]
+				num := b.Number64().Uint64()
+				if n.bc.HasAppliedBlock(b.Hash(), num) {
+					errc <- fmt.Errorf("block %d applied before its batch committed", num)
+					return
+				}
+				if n.bc.HasBlock(b.Hash(), num) {
+					errc <- fmt.Errorf("block %d stored before its batch committed", num)
+					return
+				}
+			}
+			errc <- nil
+		}()
+		if err := <-errc; err != nil {
+			t.Error(err)
+		}
+		if delivered != first {
+			t.Errorf("batch ending at %d: %d notices delivered before its commit, want %d", last, delivered, first)
+		}
+		if early.Load() != 0 {
+			t.Error("early executed hook fired")
+		}
+		probed++
+		return nil
+	}
+	defer func() { catchUpPipeBeforeCommitForTest = nil }()
+	seg := make([]block.IBlock, 0, len(c.blocks))
+	for _, b := range c.blocks {
+		seg = append(seg, b)
+	}
+	done, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
+		var applied uint64
+		_ = n.db.View(context.Background(), func(tx kv.Tx) error {
+			applied, _, _, _ = rawdb.ReadQMDBApplied(tx)
+			return nil
+		})
+		mu.Lock()
+		notices = append(notices, cupNotice{index: i, applied: applied})
+		mu.Unlock()
+	})
+	if err != nil || done != len(c.blocks) {
+		t.Fatalf("pipelined import: %d, %v", done, err)
+	}
+	if probed != 2 {
+		t.Fatalf("%d batch commits, want 2", probed)
+	}
+	for k, nt := range notices {
+		// Each notice follows the commit of its whole batch.
+		if nt.index != k || nt.applied != uint64((k/8+1)*8) {
+			t.Fatalf("notice %d: %+v, want block index %d after the commit of blocks to %d", k, nt, k, (k/8+1)*8)
+		}
+	}
 }
