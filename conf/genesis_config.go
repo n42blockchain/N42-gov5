@@ -122,8 +122,22 @@ func (g *Genesis) UnmarshalJSON(input []byte) error {
 		return err
 	}
 	profile := params.ConfigJSONDeclaresProfile(rawCfg.Config)
+	// AM39 key and literal rules over the whole file, token by token, before
+	// any struct decoding. A file naming n42Profile anywhere (any case) is
+	// scanned, so a duplicate or case-variant "config" cannot hide it.
+	if profile || bytes.Contains(bytes.ToLower(input), []byte("n42profile")) {
+		if err := params.CheckProfile1GenesisJSON(input); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+	}
 	if profile {
 		if err := params.ValidateProfile1ConfigJSON(rawCfg.Config); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+		// AM39 field rules (every table field present, canonical integers,
+		// widths) on the raw config, before struct decoding can read a
+		// non-canonical value its own way.
+		if _, _, err := params.Profile1ConfigDigestJSON(rawCfg.Config); err != nil {
 			return fmt.Errorf("profile-1 genesis refused: %w", err)
 		}
 	}
