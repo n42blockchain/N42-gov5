@@ -170,9 +170,11 @@ func (s *Service) authenticatedGap() (gap, target uint64) {
 	}
 	cur := self.Uint64()
 	target = s.verifiedCommitTarget.Load()
-	quorum := s.catchUpClaimQuorum(len(s.cfg.p2p.Peers().Connected()))
-	if q, _ := s.cfg.p2p.Peers().QuorumHeight(quorum, self); q != nil && q.Uint64() > target {
-		target = q.Uint64()
+	if s.cfg.p2p != nil {
+		quorum := s.catchUpClaimQuorum(len(s.cfg.p2p.Peers().Connected()))
+		if q, _ := s.cfg.p2p.Peers().QuorumHeight(quorum, self); q != nil && q.Uint64() > target {
+			target = q.Uint64()
+		}
 	}
 	if target > cur {
 		gap = target - cur
