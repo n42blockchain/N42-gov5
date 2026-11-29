@@ -118,6 +118,15 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.PruneCfg.BlockRetention,
 	},
 	&cli.Uint64Flag{
+		Name:        "consensus.vote-floor",
+		Usage:       "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor)",
+		Category:    "NODE",
+		Action: func(_ *cli.Context, v uint64) error {
+			DefaultConfig.NodeCfg.ConsensusVoteFloor = &v
+			return nil
+		},
+	},
+	&cli.Uint64Flag{
 		Name:        "state.qmdb-undo-window",
 		Usage:       "Recent blocks whose QMDB undo records are kept (recent-heights eth_getProof and sibling-switch reach); default and minimum 256, maximum 8192",
 		Category:    "NODE",

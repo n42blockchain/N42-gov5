@@ -509,6 +509,10 @@ type Service struct {
 	voteStorePath      string
 	voteStoreBinding   []byte
 	voteStoreRequested bool
+	// operatorVoteFloor is the AM43 rule 7 operator floor
+	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
+	// that never signed anything (a fresh key on a fresh datadir).
+	operatorVoteFloor *ViewNumber
 	voteStoreClose     sync.Once
 	engine             *HotStuff
 	p2p                P2PPublisher
@@ -1696,6 +1700,9 @@ func (s *Service) recoverState() error {
 	}); err != nil {
 		return err
 	}
+	// AM43: no record at all is "no journal" (an unreadable or partial one
+	// already failed above or in openVoteStore, rule 5).
+	noJournal := state == nil
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
@@ -1743,6 +1750,9 @@ func (s *Service) recoverState() error {
 		state.LastCommitVotedView, state.LastCommitVotedHash)
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
+	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
+		return err
+	}
 
 	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
@@ -2410,3 +2420,48 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 // block is somehow re-proposed after the engine evicted it, the next re-gossip
 // re-notifies and re-populates the engine instead of being deduped into a stall.
 const maxNotifiedImports = 32
+
+// SetOperatorVoteFloor sets the AM43 rule 7 operator floor
+// (--consensus.vote-floor): this key signed nothing above floor. Zero is
+// valid (the key never signed). Call before Start, only when the operator
+// set the knob.
+func (s *Service) SetOperatorVoteFloor(floor uint64) error {
+	if !certViewValid(ViewNumber(floor)) {
+		return fmt.Errorf("consensus.vote-floor %d is not a valid view", floor)
+	}
+	f := ViewNumber(floor)
+	s.operatorVoteFloor = &f
+	return nil
+}
+
+// applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
+// (or pending collection), raised by the operator floor, never lowered by
+// it; with no journal and no operator floor the node collects W0 first.
+// When no journal existed, the floor state is journalled at once, before
+// this node signs anything (AM43 item 4).
+func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
+	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
+	if s.operatorVoteFloor != nil {
+		op := *s.operatorVoteFloor
+		before, _ := ce.VoteFloor()
+		ce.SetOperatorVoteFloor(op)
+		after, _ := ce.VoteFloor()
+		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
+			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+	}
+	if !noJournal {
+		return nil
+	}
+	if s.operatorVoteFloor == nil {
+		ce.StartVoteFloorCollection()
+	}
+	ce.mu.Lock()
+	st := ce.snapshotState()
+	ce.mu.Unlock()
+	// The main store; seedVoteStore copies the same snapshot into a separate
+	// vote store right after recovery, still before any message is signed.
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+		return fmt.Errorf("journal AM43 vote floor: %w", err)
+	}
+	return nil
+}

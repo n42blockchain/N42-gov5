@@ -118,6 +118,13 @@ type NodeConfig struct {
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
 
+	// ConsensusVoteFloor is the AM43 rule 7 operator vote floor
+	// (--consensus.vote-floor): this validator key signed nothing above this
+	// view. It sets the HotStuff vote floor directly (no W0 collection) and
+	// never lowers a floor taken from an existing journal. nil = unset; zero
+	// is valid (the key never signed anything).
+	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
+
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`
 
