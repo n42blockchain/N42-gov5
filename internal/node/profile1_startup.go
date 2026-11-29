@@ -23,6 +23,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -52,4 +53,19 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
 	return nil
+}
+
+// checkTestHooksStartup applies AM41 at start: a release build refuses a
+// fault-injection variable on a Profile-1 chain and logs it elsewhere; a
+// -tags testhooks build refuses it on the production chain id 1144.
+func checkTestHooksStartup(chainConfig *params.ChainConfig, environ []string) error {
+	var chainID uint64
+	profile1 := false
+	if chainConfig != nil {
+		if chainConfig.ChainID != nil && chainConfig.ChainID.IsUint64() {
+			chainID = chainConfig.ChainID.Uint64()
+		}
+		profile1 = chainConfig.N42Profile != 0
+	}
+	return testhooks.CheckStartup(chainID, profile1, environ)
 }

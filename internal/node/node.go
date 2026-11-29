@@ -768,6 +768,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		}
 		applyProfile1Limits(chainConfig)
 	}
+	// Fault-injection hooks exist only in a -tags testhooks build and never
+	// on chain 1144; a release Profile-1 start refuses an injector (AM41).
+	if err := checkTestHooksStartup(chainConfig, os.Environ()); err != nil {
+		return nil, err
+	}
 
 	// Use the hardcoded genesis hash for P2P fork digest when a known chain is
 	// configured. The actual genesis block hash may differ due to Header struct
