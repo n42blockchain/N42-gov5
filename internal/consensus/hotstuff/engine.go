@@ -1472,6 +1472,11 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				e.checkLateVote(v)
 			}
 		}
+		if msg.Type == MsgTimeout {
+			if tm, ok := msg.Payload.(*TimeoutMessage); ok && tm != nil && certViewValid(tm.View) {
+				e.adoptLateTimeoutHighQC(tm)
+			}
+		}
 		return nil
 	}
 
