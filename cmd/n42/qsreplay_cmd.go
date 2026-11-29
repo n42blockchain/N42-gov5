@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus/apos"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/node"
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
@@ -60,6 +62,13 @@ func qsReplay(cliCtx *cli.Context) error {
 		return fmt.Errorf("replay.depth must be 1..256 (undo window), got %d", depth)
 	}
 
+	datadir := DefaultConfig.NodeCfg.DataDir
+	// AM41: a Profile-1 validator's journal must never meet an offline rewind.
+	// Checked before the node (and its DB) is opened, so nothing is written.
+	if err := qsReplayRefuse(datadir); err != nil {
+		return err
+	}
+
 	stack, err := node.NewNode(cliCtx, &DefaultConfig)
 	if err != nil {
 		return err
@@ -70,6 +79,11 @@ func qsReplay(cliCtx *cli.Context) error {
 		return fmt.Errorf("qs-replay needs the native BlockChain, got %T", stack.BlockChain())
 	}
 	db := stack.Database()
+	// A previous run killed hard (SIGKILL, power loss) left the original
+	// committed head in a marker file: put it back before anything else.
+	if err := recoverQsReplayMarker(cliCtx.Context, db, datadir); err != nil {
+		return err
+	}
 	// A fleet member wires the reward function when it authorizes the miner;
 	// Finalize needs it on the import path too (the first replay stopped at
 	// "reward function not set"). Same delegate as authorizeMiningEngine.
@@ -136,77 +150,83 @@ func qsReplay(cliCtx *cli.Context) error {
 
 	// The unwind refuses to revert a 2-chain-committed block. Offline, the
 	// consensus marker is meaningless; pin the floor at the base so the range
-	// above it is revertible. (On the copy only -- this is why the tool must
-	// never run against a live datadir.)
-	if err := db.Update(cliCtx.Context, func(tx kv.RwTx) error {
-		return rawdb.WriteHotStuffCommittedHead(tx, baseHash)
+	// above it is revertible. The original value is restored when the run ends,
+	// fails or is interrupted (see withPinnedFloor); the tool still must never
+	// run against a live datadir.
+	if err := withPinnedFloor(cliCtx.Context, db, datadir, baseHash, func(ctx context.Context) error {
+		type sample struct {
+			n    uint64
+			txs  int
+			wall time.Duration
+		}
+		for cycle := 1; cycle <= repeat; cycle++ {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("interrupted before cycle %d: %w", cycle, err)
+			}
+			tUnwind := time.Now()
+			// HasAppliedBlock answers "on the applied lineage"; the skip needs
+			// "the applied head IS the base" (cycle 2 of the first run skipped its
+			// unwind because the base was an ancestor of the head).
+			if !bc.AppliedHeadIsExactly(baseHash, base) {
+				if err := bc.AlignAppliedBranch(base+1, baseHash); err != nil {
+					return fmt.Errorf("cycle %d: unwind to %d: %w", cycle, base, err)
+				}
+			}
+			dUnwind := time.Since(tUnwind)
+			if !bc.AppliedHeadIsExactly(baseHash, base) {
+				return fmt.Errorf("cycle %d: unwind did not land on %d", cycle, base)
+			}
+			fmt.Printf("cycle %d: applied state at %d after %s\n", cycle, base, dUnwind.Round(time.Millisecond))
+
+			samples := make([]sample, 0, len(refs))
+			tAll := time.Now()
+			for _, r := range refs {
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("cycle %d: interrupted before block %d: %w", cycle, r.n, err)
+				}
+				blk, err := bc.GetBlockByNumber(uint256.NewInt(r.n))
+				if err != nil || blk == nil || blk.Hash() != r.hash {
+					return fmt.Errorf("cycle %d: block %d changed under the replay: %v", cycle, r.n, err)
+				}
+				t := time.Now()
+				if _, err := bc.InsertChainAuthorized([]block.IBlock{blk}); err != nil {
+					return fmt.Errorf("cycle %d: import %d: %w", cycle, r.n, err)
+				}
+				d := time.Since(t)
+				if !bc.HasAppliedBlock(r.hash, r.n) {
+					return fmt.Errorf("cycle %d: block %d imported but not applied", cycle, r.n)
+				}
+				samples = append(samples, sample{n: r.n, txs: r.txs, wall: d})
+				fmt.Printf("  %d txs=%d wall=%s\n", r.n, r.txs, d.Round(time.Millisecond))
+			}
+			dAll := time.Since(tAll)
+
+			// Report: the full-block set (>= min-txs) is what the fleet's B legs
+			// measure; per-transaction cost is the number to compare across builds.
+			var full []time.Duration
+			var fullTxs int
+			for _, s := range samples {
+				if s.txs >= minTxs {
+					full = append(full, s.wall)
+					fullTxs += s.txs
+				}
+			}
+			fmt.Printf("cycle %d: %d blocks in %s (%.0f ms/block)\n", cycle, len(samples), dAll.Round(time.Millisecond), float64(dAll.Milliseconds())/float64(len(samples)))
+			if len(full) > 0 {
+				sort.Slice(full, func(i, j int) bool { return full[i] < full[j] })
+				var sum time.Duration
+				for _, d := range full {
+					sum += d
+				}
+				mean := sum / time.Duration(len(full))
+				fmt.Printf("cycle %d: full blocks (>=%d txs): %d, mean %s, median %s, p90 %s, %.2f us/tx\n",
+					cycle, minTxs, len(full), mean.Round(time.Millisecond), full[len(full)/2].Round(time.Millisecond),
+					full[len(full)*9/10].Round(time.Millisecond), float64(sum.Microseconds())/float64(fullTxs))
+			}
+		}
+		return nil
 	}); err != nil {
-		return fmt.Errorf("pin committed floor at %d: %w", base, err)
-	}
-
-	type sample struct {
-		n    uint64
-		txs  int
-		wall time.Duration
-	}
-	for cycle := 1; cycle <= repeat; cycle++ {
-		tUnwind := time.Now()
-		// HasAppliedBlock answers "on the applied lineage"; the skip needs
-		// "the applied head IS the base" (cycle 2 of the first run skipped its
-		// unwind because the base was an ancestor of the head).
-		if !bc.AppliedHeadIsExactly(baseHash, base) {
-			if err := bc.AlignAppliedBranch(base+1, baseHash); err != nil {
-				return fmt.Errorf("cycle %d: unwind to %d: %w", cycle, base, err)
-			}
-		}
-		dUnwind := time.Since(tUnwind)
-		if !bc.AppliedHeadIsExactly(baseHash, base) {
-			return fmt.Errorf("cycle %d: unwind did not land on %d", cycle, base)
-		}
-		fmt.Printf("cycle %d: applied state at %d after %s\n", cycle, base, dUnwind.Round(time.Millisecond))
-
-		samples := make([]sample, 0, len(refs))
-		tAll := time.Now()
-		for _, r := range refs {
-			blk, err := bc.GetBlockByNumber(uint256.NewInt(r.n))
-			if err != nil || blk == nil || blk.Hash() != r.hash {
-				return fmt.Errorf("cycle %d: block %d changed under the replay: %v", cycle, r.n, err)
-			}
-			t := time.Now()
-			if _, err := bc.InsertChainAuthorized([]block.IBlock{blk}); err != nil {
-				return fmt.Errorf("cycle %d: import %d: %w", cycle, r.n, err)
-			}
-			d := time.Since(t)
-			if !bc.HasAppliedBlock(r.hash, r.n) {
-				return fmt.Errorf("cycle %d: block %d imported but not applied", cycle, r.n)
-			}
-			samples = append(samples, sample{n: r.n, txs: r.txs, wall: d})
-			fmt.Printf("  %d txs=%d wall=%s\n", r.n, r.txs, d.Round(time.Millisecond))
-		}
-		dAll := time.Since(tAll)
-
-		// Report: the full-block set (>= min-txs) is what the fleet's B legs
-		// measure; per-transaction cost is the number to compare across builds.
-		var full []time.Duration
-		var fullTxs int
-		for _, s := range samples {
-			if s.txs >= minTxs {
-				full = append(full, s.wall)
-				fullTxs += s.txs
-			}
-		}
-		fmt.Printf("cycle %d: %d blocks in %s (%.0f ms/block)\n", cycle, len(samples), dAll.Round(time.Millisecond), float64(dAll.Milliseconds())/float64(len(samples)))
-		if len(full) > 0 {
-			sort.Slice(full, func(i, j int) bool { return full[i] < full[j] })
-			var sum time.Duration
-			for _, d := range full {
-				sum += d
-			}
-			mean := sum / time.Duration(len(full))
-			fmt.Printf("cycle %d: full blocks (>=%d txs): %d, mean %s, median %s, p90 %s, %.2f us/tx\n",
-				cycle, minTxs, len(full), mean.Round(time.Millisecond), full[len(full)/2].Round(time.Millisecond),
-				full[len(full)*9/10].Round(time.Millisecond), float64(sum.Microseconds())/float64(fullTxs))
-		}
+		return err
 	}
 	fmt.Fprintln(os.Stderr, "qs-replay: done; per-phase lines are the \"blockimport phases\" entries in the node log")
 	return nil
@@ -262,4 +282,11 @@ func qsReplayCanonical(cliCtx *cli.Context, db kv.RwDB, n uint64) (types.Hash, e
 		err = fmt.Errorf("no canonical hash at %d", n)
 	}
 	return h, err
+}
+
+// qsReplayRefuse is the AM41 guard: refuse a Profile-1 datadir that holds a
+// consensus journal or vote store. A Profile-1 follower or replay target
+// (no journal) may run.
+func qsReplayRefuse(datadir string) error {
+	return offlineguard.RefuseOnProfile1Validator(datadir, "qs-replay")
 }
