@@ -747,6 +747,8 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 // GetStorageAt returns the storage from the state at the given address, key and
 // block number. The rpc.LatestBlockNumber and rpc.PendingBlockNumber metadata block
 // numbers are also allowed.
+// The value is 32-byte, zero-padded DATA as the execution-apis spec requires
+// (a zero slot is 0x000...000, not "0x").
 func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address, key string, blockNrOrHash jsonrpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	tx, err := s.api.db.BeginRo(ctx)
 	if err != nil {
@@ -761,7 +763,8 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 	var va uint256.Int
 	k := types.HexToHash(key)
 	state.GetState(address, &k, &va)
-	return va.Bytes(), nil
+	b32 := va.Bytes32()
+	return b32[:], nil
 }
 
 // GetStorageValues returns multiple storage values for a contract in a single call.
