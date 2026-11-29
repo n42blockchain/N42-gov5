@@ -82,3 +82,28 @@ func (h *HotStuff) VoteGateHeaderCheck(chain consensus.ChainHeaderReader, header
 func countProfile1HeaderViewRefusal() {
 	prometheus.GetOrCreateCounter(`n42_blocks_refused_total{reason="header_view"}`).Inc()
 }
+
+// ReproposalSuperseded implements the miner's re-proposal gate (AM38 item
+// 6): on profile 1 a block whose header view is at or below the current
+// LockedQC view -- the justify the next proposal carries -- fails
+// justify.view < header.view and can never be voted, so the leader must
+// propose a freshly sealed block instead of re-proposing it. A header whose
+// view does not decode is superseded too. Always false on other chains.
+func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
+	if !h.chainConfig.IsProfile1() {
+		return false
+	}
+	ce := h.Engine()
+	if ce == nil {
+		return false
+	}
+	hdr, ok := header.(*block.Header)
+	if !ok {
+		return true
+	}
+	view, _, _, err := decodeProfile1Extra(hdr.Extra)
+	if err != nil {
+		return true
+	}
+	return ce.LockedQC().View >= view
+}

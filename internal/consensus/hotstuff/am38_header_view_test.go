@@ -101,3 +101,28 @@ func TestAM38VoteGateRecordsHeaderView(t *testing.T) {
 		t.Fatalf("recorded header view = (%d, %v), want (2, true)", v, ok)
 	}
 }
+
+// The miner's re-proposal gate: a sealed block is superseded once the lock
+// (the next proposal's justify) reaches its header view.
+func TestAM38ReproposalSupersededByLock(t *testing.T) {
+	f := newP1Fixture(t)
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+
+	parent := f.chainOf(1)[1]
+	sealed := f.seal(f.child(parent, 3, nil)) // header view 3
+	for _, tc := range []struct {
+		lockView   ViewNumber
+		superseded bool
+	}{{0, false}, {2, false}, {3, true}, {4, true}} {
+		e.mu.Lock()
+		e.roundState.lockedQC = QuorumCertificate{View: tc.lockView, BlockHash: parent.Hash()}
+		e.mu.Unlock()
+		if got := f.hs.ReproposalSuperseded(sealed); got != tc.superseded {
+			t.Fatalf("lock view %d, header view 3: superseded = %v, want %v", tc.lockView, got, tc.superseded)
+		}
+	}
+}
