@@ -1570,6 +1570,11 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// chain prefix, or the by-number range server hands catching-up peers a
 		// non-linked tail. TruncateCanonicalHash deletes every row >= from, so
 		// one call self-heals a previously poisoned table.
+		//
+		// Follow-up, deliberately open: the truncated blocks' TxLookup rows
+		// stay. They give no wrong answer (a row names only a height and the
+		// reader checks that canonical block's transactions), but they are
+		// not cleaned up, unlike the rows of blocks the walk above displaces.
 		headNum := blk.Number64().Uint64()
 		if above, aerr := rawdb.ReadCanonicalHash(tx, headNum+1); aerr != nil {
 			return aerr
