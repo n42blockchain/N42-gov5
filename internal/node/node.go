@@ -607,6 +607,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := params.RefuseBuiltInProfile1(cfg.NodeCfg.Chain, configuredGenesis.chainConfig); err != nil {
+		return nil, err
+	}
 
 	// Apply storage tier configuration before opening any databases.
 	if cfg.StorageTierCfg.Enabled {

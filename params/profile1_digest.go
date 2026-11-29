@@ -725,7 +725,8 @@ func profile1ChildPath(path, key string) string {
 
 // profile1KeyIdentity is what a key names, for the duplicate-key rule (AM39
 // 3a): an alloc key is a 20-byte address (with or without 0x, any letter
-// case), a storage key a 32-byte slot ("0x1" and "0x00..01" are one slot).
+// case, left-padded like the reference script), a storage key a 32-byte slot
+// ("0x1" and "0x00..01" are one slot).
 // Any other key, or one that does not decode, is compared as written.
 func profile1KeyIdentity(path, key string) string {
 	var n int
@@ -745,7 +746,7 @@ func profile1KeyIdentity(path, key string) string {
 		h = "0" + h
 	}
 	b, err := hex.DecodeString(h)
-	if err != nil || len(b) > n || (n == 20 && len(b) != 20) {
+	if err != nil || len(b) > n {
 		return key
 	}
 	out := make([]byte, n)
@@ -758,4 +759,15 @@ func profile1KeyKind(path string) string {
 		return "address"
 	}
 	return "storage slot"
+}
+
+// RefuseBuiltInProfile1 refuses a built-in (named or code-constructed) chain
+// config that declares Profile 1. AM39 built-in specs: a Profile-1 source is
+// only a canonical genesis JSON text that passes the raw-text checks; gov5
+// embeds none, so a built-in Profile-1 config is never started.
+func RefuseBuiltInProfile1(name string, cfg *ChainConfig) error {
+	if cfg != nil && cfg.N42Profile != 0 {
+		return fmt.Errorf("built-in chain %q declares n42Profile %d: a spec without its canonical genesis JSON text is not a Profile-1 source (AM39 built-in specs)", name, cfg.N42Profile)
+	}
+	return nil
 }
