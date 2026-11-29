@@ -44,7 +44,7 @@ var profile1N42rsRefusals = map[string]string{
 	"refused_profile_2.json":                      "config.n42Profile 2 is not implemented",
 	"refused_profile_string.json":                 "config.n42Profile \"1\" is not implemented",
 	"refused_reward_above_u64_gwei.json":          "exceeds 2^64-1 gwei",
-	"refused_reward_json_number.json":             "devBlockReward must be a decimal string",
+	"refused_reward_json_number.json":             "devBlockReward: JSON number 1000000000000000000 exceeds 2^53-1",
 	"refused_reward_not_whole_gwei.json":          "not a whole number of gwei",
 	"refused_storage_only_alloc.json":             "storage-only entry",
 	"refused_three_validators.json":               "validators needs at least 4 entries, got 3",

@@ -155,15 +155,14 @@ func TestAM39NotationNormalised(t *testing.T) {
 	same := map[string]func(map[string]any){
 		"chainId decimal string":  func(c map[string]any) { c["chainId"] = "1144" },
 		"chainId hex string":      func(c map[string]any) { c["chainId"] = "0x478" },
-		"chainId upper hex":       func(c map[string]any) { c["chainId"] = "0X478" },
 		"n42Profile string":       func(c map[string]any) { c["n42Profile"] = "0x1" },
 		"fork hex zero":           func(c map[string]any) { c["osakaTime"] = "0x0" },
 		"fork decimal zero":       func(c map[string]any) { c["londonBlock"] = "0" },
-		"ttd hex":                 func(c map[string]any) { c["terminalTotalDifficulty"] = "0x00" },
 		"epochLength hex":         func(c map[string]any) { hs(c)["epochLength"] = "0x2a30" },
+		"hex digits upper case":   func(c map[string]any) { hs(c)["epochLength"] = "0x2A30" },
+		"ttd hex zero":            func(c map[string]any) { c["terminalTotalDifficulty"] = "0x0" },
 		"gasLimit decimal string": func(c map[string]any) { hs(c)["gasLimit"] = "480000000" },
 		"devBlockReward hex":      func(c map[string]any) { hs(c)["devBlockReward"] = "0xde0b6b3a7640000" },
-		"devBlockReward number":   func(c map[string]any) { hs(c)["devBlockReward"] = json.Number("1000000000000000000") },
 		"poolSize string":         func(c map[string]any) { hs(c)["committeePool"].(map[string]any)["poolSize"] = "0x30d40" },
 		"blob target hex": func(c map[string]any) {
 			c["blobSchedule"].(map[string]any)["cancun"].(map[string]any)["target"] = "0x3"
@@ -181,6 +180,9 @@ func TestAM39NotationNormalised(t *testing.T) {
 		}
 	}
 	differ := map[string]func(map[string]any){
+		"number at 2^53-1": func(c map[string]any) {
+			hs(c)["committeePool"].(map[string]any)["rampBlocks"] = json.Number("9007199254740991")
+		},
 		"chainId":         func(c map[string]any) { c["chainId"] = "0x479" },
 		"epochLength":     func(c map[string]any) { hs(c)["epochLength"] = 10801 },
 		"validator order": func(c map[string]any) { v := hs(c)["validators"].([]any); v[0], v[1] = v[1], v[0] },
@@ -204,17 +206,28 @@ func TestAM39NotationNormalised(t *testing.T) {
 	}
 	refused := map[string]func(map[string]any){
 		"leading zero decimal": func(c map[string]any) { c["chainId"] = "01144" },
-		"negative":             func(c map[string]any) { c["chainId"] = json.Number("-1") },
-		"fraction":             func(c map[string]any) { hs(c)["epochLength"] = json.Number("10800.0") },
-		"exponent":             func(c map[string]any) { hs(c)["epochLength"] = json.Number("1e4") },
-		"u64 overflow":         func(c map[string]any) { hs(c)["gasLimit"] = "0x10000000000000000" },
-		"u8 overflow":          func(c map[string]any) { c["n42Profile"] = 256 },
-		"empty hex":            func(c map[string]any) { c["chainId"] = "0x" },
-		"bool as string":       func(c map[string]any) { c["terminalTotalDifficultyPassed"] = "true" },
-		"short address":        func(c map[string]any) { hs(c)["devFaucetAddress"] = "0x42e9" },
-		"short blsKey":         func(c map[string]any) { hs(c)["validators"].([]any)[0].(map[string]any)["blsKey"] = "0xafd0" },
-		"short seed":           func(c map[string]any) { hs(c)["committeePool"].(map[string]any)["seedHex"] = "0x01" },
-		"non-ASCII consensus":  func(c map[string]any) { c["consensus"] = "hotstüff" },
+		"double zero":          func(c map[string]any) { c["chainId"] = "00" },
+		"hex leading zero":     func(c map[string]any) { c["terminalTotalDifficulty"] = "0x00" },
+		"upper hex prefix":     func(c map[string]any) { c["chainId"] = "0X478" },
+		"plus sign":            func(c map[string]any) { c["chainId"] = "+1144" },
+		"whitespace":           func(c map[string]any) { c["chainId"] = " 1144" },
+		"number 2^53": func(c map[string]any) {
+			hs(c)["committeePool"].(map[string]any)["rampBlocks"] = json.Number("9007199254740992")
+		},
+		"reward number literal":      func(c map[string]any) { hs(c)["devBlockReward"] = json.Number("1000000000000000000") },
+		"case-variant key":           func(c map[string]any) { hs(c)["EpochLength"] = hs(c)["epochLength"]; delete(hs(c), "epochLength") },
+		"case-variant key alongside": func(c map[string]any) { c["ChainId"] = 1144 },
+		"negative":                   func(c map[string]any) { c["chainId"] = json.Number("-1") },
+		"fraction":                   func(c map[string]any) { hs(c)["epochLength"] = json.Number("10800.0") },
+		"exponent":                   func(c map[string]any) { hs(c)["epochLength"] = json.Number("1e4") },
+		"u64 overflow":               func(c map[string]any) { hs(c)["gasLimit"] = "0x10000000000000000" },
+		"u8 overflow":                func(c map[string]any) { c["n42Profile"] = 256 },
+		"empty hex":                  func(c map[string]any) { c["chainId"] = "0x" },
+		"bool as string":             func(c map[string]any) { c["terminalTotalDifficultyPassed"] = "true" },
+		"short address":              func(c map[string]any) { hs(c)["devFaucetAddress"] = "0x42e9" },
+		"short blsKey":               func(c map[string]any) { hs(c)["validators"].([]any)[0].(map[string]any)["blsKey"] = "0xafd0" },
+		"short seed":                 func(c map[string]any) { hs(c)["committeePool"].(map[string]any)["seedHex"] = "0x01" },
+		"non-ASCII consensus":        func(c map[string]any) { c["consensus"] = "hotstüff" },
 		"extra blob key": func(c map[string]any) {
 			c["blobSchedule"].(map[string]any)["bpo1"] = map[string]any{"target": 1, "max": 2, "baseFeeUpdateFraction": 3}
 		},
