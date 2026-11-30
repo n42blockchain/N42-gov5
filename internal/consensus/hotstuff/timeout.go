@@ -283,7 +283,36 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return e.tryFormTCAndAdvance(view, nextView)
 	}
 
+	if !own {
+		return e.joinTimeoutAtFPlusOne(view, vs, msg)
+	}
 	return nil
+}
+
+// joinTimeoutAtFPlusOne (AM33(b), profile 1): a member that holds f+1 valid
+// Timeouts for its current view and has not timed out in it times out now
+// (c += 1), however it entered the view -- a QC, a TC, or a TC embedded in
+// a Timeout. At least one of the f+1 is honest, so the view is already
+// failing for an honest member; waiting for the local timer only delays the
+// TC. The f+1 are counted after the pending signatures are batch-verified,
+// so forged timeouts cannot trigger it. Caller must hold e.mu.
+func (e *ConsensusEngine) joinTimeoutAtFPlusOne(view ViewNumber, vs *ValidatorSet, msg []byte) error {
+	if !e.profile1() || !e.isMember() || e.removed || e.timeoutCollector == nil {
+		return nil
+	}
+	if e.roundState.Phase() == PhaseTimedOut || e.roundState.TimedOutInView(view) {
+		return nil
+	}
+	threshold := int(vs.FaultTolerance()) + 1
+	if e.timeoutCollector.TimeoutCount() < threshold {
+		return nil
+	}
+	if e.timeoutCollector.VerifiedTimeoutCount(vs, msg) < threshold {
+		return nil
+	}
+	log.Warn("hotstuff: f+1 timeouts for the current view, timing out now (AM33(b))",
+		"view", view, "threshold", threshold)
+	return e.sendTimeout(view, "fplus1")
 }
 
 // adoptTimeoutHighQC (AM38 item 1) raises the lock to the high QC of one
@@ -436,6 +465,11 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		return err
 	}
 	if e.roundState.CurrentView() != targetView || e.removed {
+		return nil
+	}
+	// The entered view's seeds may already have timed this node out in it
+	// (AM33(b), advanceToView); it then counts no second timeout.
+	if e.roundState.TimedOutInView(targetView) {
 		return nil
 	}
 
