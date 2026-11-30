@@ -256,6 +256,14 @@ second JSON encode.
 - `ETHEREUM_JSONRPC_GETH_TRACE_BY_BLOCK=true` — the default per-transaction
   debug_traceTransaction replays the block prefix for every transaction
   (O(n^2): 0.87 s vs 12 ms per block). Or use `ETHEREUM_JSONRPC_VARIANT=erigon`.
+- `INDEXER_INTERNAL_TRANSACTIONS_TRACER_TYPE=call_tracer` (geth variant) — the exact
+  spelling matters. Blockscout's default is `call_tracer`
+  (blockscout v9.0.2 `config/runtime.exs:239`). Any other value that is not `js`,
+  `opcode` or `polygon_edge`, e.g. `callTracer`, still sends `{"tracer":"callTracer"}`
+  (`apps/ethereum_jsonrpc/lib/ethereum_jsonrpc/geth.ex:224-240`) but skips the
+  call-tracer parser, which only runs for the literal `call_tracer` (`geth.ex:398-402`):
+  every internal-transaction batch then crashes (`BadMapError`, found by n42-26's
+  Blockscout 9.0.2 e2e). Set it explicitly or leave it unset; never `callTracer`.
 
 ---
 
