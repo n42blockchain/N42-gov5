@@ -121,6 +121,12 @@ func SeedQMDBGenesis(tx kv.RwTx) (types.Hash, error) {
 	if err != nil {
 		return types.Hash{}, err
 	}
+	// Attach the store before flushing so FlushTo also writes every twig's
+	// leaf blob. A genesis alloc larger than one twig seals twig 0 here; the
+	// node later evicts it and, on a blob-less store, reclaiming the rows of
+	// its dead slots would destroy the frozen leaves (restart failure
+	// "twig metadata inconsistent", 2026-11-30).
+	rc.SetCold(tx)
 	if _, err := rc.FlushTo(tx); err != nil {
 		return types.Hash{}, fmt.Errorf("qmdb genesis: flush forest: %w", err)
 	}
