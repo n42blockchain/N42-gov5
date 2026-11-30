@@ -7,6 +7,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -135,5 +136,113 @@ func TestV131LeaderCommitVoteImmediateWhenDurable(t *testing.T) {
 	}
 	if n := v131SelfCommitVotes(e); n != 1 {
 		t.Fatalf("durable leader block: %d self commit votes, want 1", n)
+	}
+}
+
+// v131FlakyCommitJournal fails the next failCommit commit-vote writes, then
+// records like recordingJournal.
+type v131FlakyCommitJournal struct {
+	recordingJournal
+	failCommit int
+}
+
+func (j *v131FlakyCommitJournal) JournalVote(st *ConsensusState) error {
+	if st.LastCommitVotedView != 0 && j.failCommit > 0 {
+		j.failCommit--
+		return errors.New("journal write failed")
+	}
+	return j.recordingJournal.JournalVote(st)
+}
+
+// v1.3.1b: the leader's own Timeout drops its held commit vote; a later
+// durable import casts nothing.
+func TestV131LeaderHoldDroppedByOwnTimeout(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	block, parent := types.Hash{0x63}, types.Hash{0x60}
+	e, out, _ := v131LeaderWithPrepareQC(t, setup, view, block)
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	drainOutputs(out)
+	if e.pendingCommitQC != nil {
+		t.Fatal("hold survived the leader's own Timeout")
+	}
+	p1Event(t, e, EventBlockImported, block, parent)
+	if n := v131SelfCommitVotes(e); n != 0 {
+		t.Fatalf("self commit vote after the Timeout: %d", n)
+	}
+}
+
+// v1.3.1b: a view change drops the hold (the lock keeps the PrepareQC).
+func TestV131LeaderHoldDroppedByViewChange(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	block, parent := types.Hash{0x64}, types.Hash{0x60}
+	e, _, j := v131LeaderWithPrepareQC(t, setup, view, block)
+	e.mu.Lock()
+	err := e.advanceToView(view + 1)
+	held := e.pendingCommitQC
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held != nil {
+		t.Fatal("hold survived the view change")
+	}
+	p1Event(t, e, EventBlockImported, block, parent)
+	if n := v131CommitJournalled(j, view); n != 0 {
+		t.Fatalf("commit vote journalled for a left view: %d", n)
+	}
+	if l := e.LockedQC(); l.View != view || l.BlockHash != block {
+		t.Fatalf("lock view %d, want %d", l.View, view)
+	}
+}
+
+// v1.3.1b: the E7a check runs at release: a timeout recorded for the view
+// while the hold stands refuses the vote at the durable import.
+func TestV131LeaderHoldReleaseChecksE7a(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	block, parent := types.Hash{0x65}, types.Hash{0x60}
+	e, _, j := v131LeaderWithPrepareQC(t, setup, view, block)
+	e.mu.Lock()
+	e.roundState.RecordTimeoutView(view) // the hold itself is left in place
+	e.mu.Unlock()
+	p1Event(t, e, EventBlockImported, block, parent)
+	if n := v131SelfCommitVotes(e); n != 0 {
+		t.Fatalf("self commit vote in a timed-out view: %d", n)
+	}
+	if n := v131CommitJournalled(j, view); n != 0 {
+		t.Fatalf("commit vote journalled in a timed-out view: %d", n)
+	}
+}
+
+// v1.3.1b: a journal failure at release restores the hold; the next import
+// notice retries and the vote is cast exactly once.
+func TestV131LeaderHoldJournalFailureRetries(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	block, parent := types.Hash{0x66}, types.Hash{0x60}
+	e, _, _ := v131LeaderWithPrepareQC(t, setup, view, block)
+	j := &v131FlakyCommitJournal{failCommit: 1}
+	e.SetVoteJournal(j)
+	p1Event(t, e, EventBlockImported, block, parent) // durable, journal fails
+	if n := v131SelfCommitVotes(e); n != 0 {
+		t.Fatalf("self commit vote despite the journal failure: %d", n)
+	}
+	if e.pendingCommitQC == nil {
+		t.Fatal("hold lost on the journal failure")
+	}
+	p1Event(t, e, EventBlockImported, block, parent) // the next notice retries
+	if n := v131SelfCommitVotes(e); n != 1 {
+		t.Fatalf("after the retry: %d self commit votes, want 1", n)
+	}
+	p1Event(t, e, EventBlockImported, block, parent)
+	if n := v131SelfCommitVotes(e); n != 1 {
+		t.Fatalf("after another notice: %d self commit votes, want 1", n)
+	}
+	if n := v131CommitJournalled(&j.recordingJournal, view); n != 1 {
+		t.Fatalf("commit journals %d, want 1", n)
 	}
 }
