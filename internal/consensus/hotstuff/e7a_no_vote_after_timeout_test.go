@@ -302,10 +302,15 @@ func TestE7aRestartKeepsTimedOutView(t *testing.T) {
 		t.Fatalf("restarted node voted in timed-out view %d: %+v", v, got)
 	}
 
+	// The refused PrepareQC still raised the lock (AM38 item 1, v1.3.1
+	// G2(a)); the view v+1 proposal justifies with it.
+	if lock := e.LockedQC(); lock.View != v || lock.BlockHash != block {
+		t.Fatalf("lock after the refused PrepareQC: view %d, want %d", lock.View, v)
+	}
 	e7aAdvance(t, e, v+1)
 	drainOutputs(out)
 	next := types.Hash{0xD2}
-	e7aPropose(t, e, setup, v+1, next, true)
+	e7aProposeJustified(t, e, setup, v+1, next, true, buildPaperTestQC(t, setup, v, block).Clone())
 	if vote := findVote(drainOutputs(out)); vote == nil || vote.View != v+1 {
 		t.Fatalf("no Round-1 vote in view %d after the restart", v+1)
 	}

@@ -540,10 +540,11 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 		return
 	}
 	held := e.pendingCommitQC
-	e.pendingCommitQC = nil
 	if held.View != e.roundState.CurrentView() {
+		e.dropHeldCommitQC("held-prepareqc-stale")
 		return
 	}
+	e.pendingCommitQC = nil
 	if contentionDiagEnabled {
 		e.viewTiming.Contention.commitVoteGate = gate
 	}
@@ -681,9 +682,11 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		log.Debug("suppressing duplicate commit vote", "view", view)
 		return nil
 	}
-	// E7a: no CommitVote in a view this node already sent a Timeout for;
-	// the QC is neither held for later nor used to move the lock here.
+	// E7a: no CommitVote in a view this node already sent a Timeout for,
+	// and the QC is not held for later. It is verified above, so it still
+	// raises the lock (AM38 item 1, v1.3.1 G2(a)); no vote is cast.
 	if e.voteRefusedAfterTimeout(view, "commit") {
+		e.adoptVerifiedQC(&pqc.QC, "prepareqc-e7a")
 		return nil
 	}
 

@@ -1438,7 +1438,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	e.commitCollector = nil
 	e.timeoutCollector = nil
 	e.prepareQC = nil
-	e.pendingCommitQC = nil // a held two-phase CommitVote is view-scoped
+	e.dropHeldCommitQC("held-prepareqc-view-change") // a held two-phase CommitVote is view-scoped
 	// Keep importedBlocks/importedFIFO across the view change: a block we have
 	// imported we still have, and the next leader typically RE-proposes the same
 	// (uncommitted) block in the new view. Wiping it made the re-proposed block
@@ -1662,6 +1662,9 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 	// still checked against the view's recorded first proposal so a double
 	// proposal arriving after the view advanced is caught as equivocation.
 	if msgView > 0 && msgView < currentView && msg.Type != MsgDecide && msg.Type != MsgNewView {
+		// v1.3.1 G2: a late PrepareQC or proposal still carries verifiable
+		// certificates; those above the lock raise it.
+		e.adoptLateMessageQC(&msg)
 		if msg.Type == MsgProposal {
 			if p, ok := msg.Payload.(*Proposal); ok {
 				e.checkStaleProposal(p)
@@ -1894,12 +1897,22 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 		return false, nil
 	}
 
-	// Verify QC. Decide uses commit signing domain.
+	// Verify QC in the domain its carrier implies: a Decide carries a
+	// CommitQC (commit domain), a PrepareQC message a PrepareQC (vote
+	// domain). A proposal's JustifyQC, a timeout's and a NewView's high QC
+	// are the sender's lock, which may be a CommitQC adopted from a Decide:
+	// those verify in either domain, as every embedded QC does
+	// (verifyEmbeddedQC). v1.3.1 G2(e): checking them only in the vote
+	// domain dropped a valid commit-domain QC and the jump with it.
 	var verifyErr error
-	if msg.Type == MsgDecide {
-		verifyErr = e.verifyCommitQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers)))
-	} else {
-		verifyErr = e.verifyQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers)))
+	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
+	switch msg.Type {
+	case MsgDecide:
+		verifyErr = e.verifyCommitQCWithSet(qc, vs)
+	case MsgPrepareQC:
+		verifyErr = e.verifyQCWithSet(qc, vs)
+	default:
+		verifyErr = e.verifyQCAnyDomainWithSet(qc, vs)
 	}
 	if verifyErr != nil {
 		return false, nil
