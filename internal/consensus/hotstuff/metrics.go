@@ -106,6 +106,10 @@ const (
 // metricTimeoutSent counts every Timeout message this node broadcasts, by
 // cause. hotstuff_timeouts counts timer fires only; this one also counts the
 // AM42 sends that do not go through the timer.
+// metricViewEntryJournalFailed counts entered views whose durable record
+// (AM38 item 9) could not be written.
+var metricViewEntryJournalFailed = prometheus.GetOrCreateCounter(`hotstuff_view_entry_journal_failed_total`)
+
 func metricTimeoutSent(cause string) prometheus.Counter {
 	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_timeout_sent_total{cause=%q}`, cause))
 }
