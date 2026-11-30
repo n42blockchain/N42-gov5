@@ -244,3 +244,41 @@ func TestV131G2TimeoutBadSenderHighQCRaisesLock(t *testing.T) {
 		})
 	}
 }
+
+// v1.3.1b (2a): a far-future message whose verified QC does not move the
+// view (qc.view+1 <= current view) still raises the lock.
+func TestV131G2QCViewJumpNoAdvanceRaisesLock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out, v := v131FollowerAt(t, setup, 6)
+	blk := types.Hash{0xA1}
+	msgView := v + FutureViewWindow + 10
+	p := p1Proposal(setup, p1TestIdentity, msgView, types.Hash{0xA2},
+		p1VoteQC(t, setup, p1TestIdentity, v-2, blk), int(LeaderForView(msgView, setup.vs)))
+	_ = p1Deliver(e, MsgProposal, p)
+	if e.CurrentView() != v {
+		t.Fatalf("view moved to %d", e.CurrentView())
+	}
+	v131WantLock(t, e, v-2, blk)
+	v131NoVotes(t, out)
+}
+
+// v1.3.1b (2b): a PrepareQC refused by the extends rule (verified, block
+// durable, but not on the justify's branch) still raises the lock.
+func TestV131G2PrepareQCRefusedByExtendsRaisesLock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out, v := v131FollowerAt(t, setup, 4)
+	blk, parent, other := types.Hash{0xA3}, types.Hash{0xA4}, types.Hash{0xA5}
+	leader := int(LeaderForView(v, setup.vs))
+	if err := p1Deliver(e, MsgProposal, p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, v-2, parent), leader)); err != nil {
+		t.Fatal(err)
+	}
+	p1Event(t, e, EventBlockImported, other, types.Hash{})
+	p1Event(t, e, EventBlockImported, blk, other) // durable, parent != justify block
+	drainOutputs(out)
+	pqc := &PrepareQCMsg{View: v, BlockHash: blk, QC: p1VoteQC(t, setup, p1TestIdentity, v, blk)}
+	if err := p1Deliver(e, MsgPrepareQC, pqc); err != nil {
+		t.Fatal(err)
+	}
+	v131WantLock(t, e, v, blk)
+	v131NoVotes(t, out)
+}

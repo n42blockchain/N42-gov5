@@ -1944,6 +1944,9 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 	// processEmbeddedTC, never by a bare view number.
 	targetView := qc.View + 1
 	if targetView <= currentView {
+		// v1.3.1b G2: no jump, but the QC verified above still raises the
+		// lock if it is above it (AM38 item 1).
+		e.adoptVerifiedQC(qc, "qc-view-jump-no-advance")
 		return false, nil
 	}
 

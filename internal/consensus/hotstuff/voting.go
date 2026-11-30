@@ -12,8 +12,6 @@ package hotstuff
 import (
 	"time"
 
-	"github.com/n42blockchain/N42/common/types"
-
 	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
@@ -278,6 +276,13 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 				Payload: prepareQCMsg,
 			},
 		}); err != nil {
+			// v1.3.1b: like the unheld path, release the formed-QC latch
+			// so the next arriving vote rebuilds and re-broadcasts the
+			// PrepareQC and sets the hold then. Keeping prepareQC set
+			// without a hold would leave the view wedged: no re-broadcast
+			// (the latch blocks it) and no self vote (nothing is held).
+			// The lock raised above stays (it is monotonic and verified).
+			e.prepareQC = nil
 			return err
 		}
 		held := PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}
@@ -336,8 +341,12 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 // castLeaderSelfCommitVote releases the leader's own CommitVote held by
 // tryFormPrepareQC (v1.3.1 G1) once its block is imported and durable. It
 // journals the commitment first, exactly like the unheld path, and adds the
-// vote to the local collector at most once per view. Caller must hold e.mu.
-func (e *ConsensusEngine) castLeaderSelfCommitVote(view ViewNumber, blockHash types.Hash) error {
+// vote to the local collector at most once per view. If the journal write
+// fails, the hold is restored (v1.3.1b) so the next import notice retries;
+// the caller has already taken it out of pendingCommitQC. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
+	view, blockHash := held.View, held.BlockHash
 	if e.commitCollector == nil || e.commitCollector.BlockHash() != blockHash {
 		return nil
 	}
@@ -348,7 +357,10 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(view ViewNumber, blockHash ty
 		return nil
 	}
 	if err := e.journalCommitVote(view, blockHash); err != nil {
-		return err // abstain: the commitment is not durable
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == view {
+			e.pendingCommitQC = held
+		}
+		return err // abstain for now: the commitment is not durable
 	}
 	log.Info("two-phase vote: leader casting its held commit vote", "view", view, "blockHash", blockHash)
 	commitSig := e.secretKey.Sign(e.commitSigningMessage(view, blockHash))
