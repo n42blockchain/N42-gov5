@@ -189,6 +189,9 @@ type ConsensusEngine struct {
 	// for the profile-1 header-view range check (AM38 item 6). Allocated on
 	// first use.
 	pendingJustifyViews map[ViewNumber]ViewNumber
+	// g4RefusedView is the last view whose held prepare vote was dropped
+	// because the lock moved above its justify (log/metric once per view).
+	g4RefusedView ViewNumber
 	equivocationTracker       map[ValidatorIndex]types.Hash
 	// First verified signature per voter behind the trackers, kept so
 	// equivocation evidence carries both signed messages (RPC n42_equivocations).

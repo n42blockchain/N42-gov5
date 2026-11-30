@@ -446,6 +446,9 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
 	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
 		return false, nil
 	}
@@ -488,6 +491,9 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
 	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a: pending vote dropped
 		return false, nil
 	}
@@ -496,6 +502,30 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	}
 	log.Info("deferred vote: block checked and parent imported, voting", "view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
 	return true, e.sendVote(view, pending)
+}
+
+// deferredVoteSafe (v1.3.1 G4) re-runs the HotStuff-2 safety rule for a
+// Round-1 vote cast after processProposal returned (a held vote: header,
+// check or import gated) against the CURRENT lock. processProposal checked
+// IsSafeToVote at arrival; a QC adopted since (a timeout high QC, a late
+// Decide, a NewView) may have moved the lock above the proposal's justify,
+// and the vote is then no longer safe. Caller must hold e.mu.
+func (e *ConsensusEngine) deferredVoteSafe(view ViewNumber) bool {
+	jv, ok := e.pendingJustifyViews[view]
+	if !ok {
+		return true // no recorded justify: the extends rule decides (legacy)
+	}
+	jqc := QuorumCertificate{View: jv, BlockHash: e.pendingJustifyBlocks[view]}
+	if e.roundState.IsSafeToVote(&jqc) {
+		return true
+	}
+	if e.g4RefusedView != view {
+		e.g4RefusedView = view
+		metricVoteRefused("lock_moved", "prepare").Inc()
+		log.Warn("held prepare vote DROPPED: the lock moved above the proposal's justify",
+			"view", view, "justifyView", jv, "lockView", e.roundState.LockedQC().View)
+	}
+	return false
 }
 
 // deferredAttested reports whether this node's execution guarantee for a block
@@ -961,6 +991,9 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 		!e.roundState.HasVotedInView(view) && !e.profile1() {
 		if !e.extendsJustify(view, blockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		if !e.deferredVoteSafe(view) { // v1.3.1 G4
+			return nil
 		}
 		if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
 			return nil

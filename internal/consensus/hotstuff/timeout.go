@@ -934,7 +934,7 @@ func (e *ConsensusEngine) tryStandingVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	// Import-gated voting (not profile 1), as onBlockImported casts it.
-	if !e.extendsJustify(view, pending) || e.voteRefusedAfterTimeout(view, "prepare") {
+	if !e.extendsJustify(view, pending) || !e.deferredVoteSafe(view) || e.voteRefusedAfterTimeout(view, "prepare") {
 		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
