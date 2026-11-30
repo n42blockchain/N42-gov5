@@ -330,6 +330,19 @@ func (tc *TimeoutCollector) verifyPending(vs *ValidatorSet, message []byte) []Va
 	return bad
 }
 
+// VerifiedTimeoutCount verifies the pending timeouts (verifyPending) and
+// returns how many collected timeouts carry a verified signature.
+func (tc *TimeoutCollector) VerifiedTimeoutCount(vs *ValidatorSet, message []byte) int {
+	tc.verifyPending(vs, message)
+	n := 0
+	for idx := range tc.timeouts {
+		if tc.verified[idx] {
+			n++
+		}
+	}
+	return n
+}
+
 // TimeoutCount returns the number of collected timeouts.
 func (tc *TimeoutCollector) TimeoutCount() int {
 	return len(tc.timeouts)

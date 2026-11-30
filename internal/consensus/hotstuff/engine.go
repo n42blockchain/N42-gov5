@@ -1466,10 +1466,17 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	// them here can strand a node after the first weak jump. Validator indexes
 	// can change at an epoch boundary, however, so observations verified under
 	// the old set must not survive that transition.
+	// Observations for exactly the entered view are verified Timeout(newView)
+	// messages: they seed the new view's collector after the replay below
+	// (AM33(b): they count toward f+1 however this view was entered).
+	var enteredViewTimeouts []*TimeoutMessage
 	if epochBoundary {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
 	} else {
 		for sender, observed := range e.futureTimeouts {
+			if observed.View == newView && e.profile1() {
+				enteredViewTimeouts = append(enteredViewTimeouts, observed)
+			}
 			if observed.View <= newView {
 				delete(e.futureTimeouts, sender)
 			}
@@ -1507,6 +1514,16 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		// (S14) are correctly left unmeasured rather than misattributed.
 		if err := e.dispatchMessage(msg, msgTiming{}); err != nil {
 			log.Debug("buffered message replay failed", "view", newView, "err", err)
+		}
+	}
+
+	for _, observed := range enteredViewTimeouts {
+		if e.roundState.CurrentView() != newView {
+			break // the seeds or the replay already moved the view on
+		}
+		if err := e.processTimeout(observed); err != nil {
+			log.Debug("hotstuff: entered-view timeout seed not counted",
+				"view", newView, "sender", observed.Sender, "err", err)
 		}
 	}
 
