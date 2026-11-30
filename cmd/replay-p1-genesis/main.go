@@ -209,11 +209,19 @@ func main() {
 		am[a.Hex()] = e
 	}
 	doc["alloc"] = am
+	// AM39: the genesis extraData is the 32-byte configDigest of the config
+	// exactly as written; a profile-1 node refuses any other genesis.
+	rawCfg, err := json.Marshal(doc["config"])
+	must(err)
+	digest, _, err := params.Profile1ConfigDigestJSON(rawCfg)
+	must(err)
+	doc["extraData"] = hexutil.Encode(digest[:])
 	enc, err := json.MarshalIndent(doc, "", "  ")
 	must(err)
 	back := new(conf.Genesis)
 	must(json.Unmarshal(enc, back))
 	must(back.Config.ValidateProfile1())
+	must(back.CheckProfile1ConfigDigest())
 	mode := os.FileMode(0o644)
 	if secret {
 		mode = 0o600
