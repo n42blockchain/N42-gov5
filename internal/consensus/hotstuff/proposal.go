@@ -220,7 +220,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// microsecond timestamp also rides in "hotstuff view timing"'s us=...
 	// JSON (ProposalSent), this line exists for the case a view never
 	// commits (publishCommittedTiming only fires on commit).
-	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "tUs", now.UnixMicro())
+	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "justifyView", proposal.JustifyQC.View, "tUs", now.UnixMicro())
 
 	// Same-leader speculative build: with a leader tenure above one this
 	// node also leads view+1, and the vote-time hint never fires for its

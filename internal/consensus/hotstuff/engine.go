@@ -1873,7 +1873,7 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",
-		"currentView", currentView, "targetView", targetView, "tcView", tc.View)
+		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
 
 	e.roundState.UpdateHighestTC(tc)
 	e.roundState.UpdateLockedQC(&tc.HighQC)
