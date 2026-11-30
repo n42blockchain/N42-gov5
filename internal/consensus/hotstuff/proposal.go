@@ -547,6 +547,14 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 	if contentionDiagEnabled {
 		e.viewTiming.Contention.commitVoteGate = gate
 	}
+	// v1.3.1 G1: the held vote is this leader's own (tryFormPrepareQC).
+	if e.prepareQC != nil && e.prepareQC.View == held.View && e.prepareQC.BlockHash == blockHash &&
+		e.isLeader(e.myIndex, held.View, e.validatorSet()) {
+		if err := e.castLeaderSelfCommitVote(held.View, blockHash); err != nil {
+			log.Debug("two-phase held leader commit vote failed", "err", err)
+		}
+		return
+	}
 	log.Info("two-phase vote: casting held commit vote", "view", held.View, "blockHash", blockHash,
 		"deferred", !e.importedBlocks[blockHash], "tMs", time.Now().UnixMilli())
 	if err := e.processPrepareQC(held, msgTiming{}); err != nil {
