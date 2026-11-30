@@ -248,6 +248,16 @@ func (bc *BlockChain) SetExecutedHook(h func(hash, txHash, parentHash types.Hash
 	log.Info("Executed hook attached; consensus votes will not wait for block persistence")
 }
 
+// SetUnwoundHook attaches the unwind notification: after a branch-switch
+// unwind's transaction commits, h receives the hashes of the applied blocks
+// it reverted (head first). It is called synchronously, under the chain
+// mutation lock and outside any database transaction, so the consensus
+// marks are dropped before the incoming block (or a re-import of a reverted
+// one) can deliver a new import notice. A rolled-back unwind never calls it.
+func (bc *BlockChain) SetUnwoundHook(h func(hashes []types.Hash)) {
+	bc.unwoundHook = h
+}
+
 // WaitBlockPersisted blocks until the given block's header is readable (its
 // write transaction committed — headers land atomically with state) or the
 // timeout passes. The early-vote path lets a view advance while the previous
@@ -3715,7 +3725,8 @@ func (bc *BlockChain) unwindForReimport(n uint64, parentHash types.Hash, authori
 		return nil
 	}
 	mutated := false
-	err := bc.unwindForReimportTx(n, parentHash, authorizedSwitch, &mutated)
+	var reverted []types.Hash
+	err := bc.unwindForReimportTx(n, parentHash, authorizedSwitch, &mutated, &reverted)
 	// The speculative computer is NOT voided here any more (359e1f89 did,
 	// and ea76069e narrowed it to this path): the post-switch bad roots
 	// were builds on a persisted-but-unapplied sibling, fixed by waiting
@@ -3770,6 +3781,12 @@ func (bc *BlockChain) unwindForReimport(n uint64, parentHash types.Hash, authori
 		// durable. (A mutated failure took the reload branch above, which resets
 		// the staged state; a pre-mutation reject staged nothing.)
 		bc.qmdbRootComputer.CommitFlushed()
+		// The unwind is durable: tell consensus which applied blocks it
+		// reverted, so their import marks no longer stand in for a durable
+		// execution (AM35).
+		if len(reverted) > 0 && bc.unwoundHook != nil {
+			bc.unwoundHook(reverted)
+		}
 	}
 	return err
 }
@@ -3817,8 +3834,12 @@ func appliedHeadForUnwind(tx kv.Getter, n uint64, parentHash types.Hash) (applie
 	return appliedNum, appliedHash, false, nil
 }
 
-func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, authorizedSwitch bool, mutated *bool) error {
+// unwindForReimportTx reverts the applied blocks above n-1 in one write
+// transaction. reverted receives their hashes (head first); it is valid only
+// when the call returns nil, i.e. once the transaction has committed.
+func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, authorizedSwitch bool, mutated *bool, reverted *[]types.Hash) error {
 	return bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
+		*reverted = (*reverted)[:0]
 		appliedNum, appliedHash, noop, err := appliedHeadForUnwind(tx, n, parentHash)
 		if err != nil || noop {
 			return err
@@ -3978,6 +3999,9 @@ func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, autho
 			if err := tx.Delete(modules.ConsensusEvidence, key); err != nil {
 				return err
 			}
+			// lineage[i] passed the committed-block floor above: it is never
+			// a committed block.
+			*reverted = append(*reverted, lineage[i])
 			appliedNum--
 			appliedHash = lineage[i+1]
 			if err := rawdb.WriteQMDBApplied(tx, appliedNum, appliedHash); err != nil {
