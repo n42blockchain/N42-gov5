@@ -18,13 +18,17 @@
 // Structure (three layers):
 //
 //	worldRoot  = binary Merkle over twig roots (the "upper tree", in memory)
-//	twigRoot_i = binary Merkle over 2048 leaf hashes (one twig = an 11-level
-//	             binary subtree; empty/dead slots hash to nullHash)
-//	leaf       = Blake3(0x01 || keyHash || value) for the LIVE entry in a slot
+//	twigRoot_i = hashNode(leafRoot, bitsRoot): leafRoot is the binary Merkle
+//	             over the twig's 2048 leaf hashes (an 11-level subtree; only
+//	             never-written slots hash to nullHash), bitsRoot commits the
+//	             twig's activeBits liveness bitmap
+//	leaf       = Blake3(0x01 || keyHash || value) of the entry in a slot
 //
 // Updates are append-only: setting a key appends a new entry to the next free
-// slot and deactivates the key's previous slot (its leaf becomes nullHash; the
-// entry record is never rewritten). The root therefore commits to exactly the
+// slot and deactivates the key's previous slot by clearing its activeBits bit.
+// The dead slot's leaf keeps its entry hash (the leaf tree is frozen once
+// written); liveness lives only in the bits. The entry record is never
+// rewritten. The root therefore commits to exactly the
 // set of live (key,value) entries AT THEIR SLOTS. Consequently the root is a
 // deterministic function of the update HISTORY (not of the live key set alone):
 // two histories ending in the same key set but inserting in a different order
@@ -192,6 +196,11 @@ type twig struct {
 	// "evicted ⇒ unchanged since its last flush" stopped holding — FlushTo now
 	// skips an evicted twig only when its meta is clean.
 	metaDirty bool
+	// blobOnDisk: a leaf blob for this twig was observed in the leaf store
+	// (hydrated from it, or found by FlushTo's presence check). FlushTo only
+	// reclaims a sealed twig's dead entry rows once its blob is known to be
+	// persisted, since the blob is then the only record of the frozen leaves.
+	blobOnDisk bool
 }
 
 var bitsDomain = [1]byte{0x03}

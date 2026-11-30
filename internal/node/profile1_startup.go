@@ -51,6 +51,9 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 		return fmt.Errorf("profile-1 chain: consensus-visible overrides are refused, the genesis is the only source (P3); unset: %s",
 			strings.Join(refused, ", "))
 	}
+	if err := checkProfile1PersistentValidator(&cfg.NodeCfg); err != nil {
+		return err
+	}
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
 	return nil
@@ -90,4 +93,30 @@ func checkProfile1GenesisDigest(chainConfig *params.ChainConfig, genesis block.I
 		return fmt.Errorf("profile 1: configDigest: %w", err)
 	}
 	return params.CheckProfile1ExtraData(head.Extra, digest)
+}
+
+// checkProfile1PersistentValidator (v1.3.1 G8) refuses a Profile-1
+// validator (--engine.miner) without persistent storage: with no datadir
+// the chaindata, and with it the vote journal, live in an in-memory
+// database (OpenDatabase), and the keystore falls back to a fresh temp dir
+// (getKeyStoreDir). Such a node forgets its votes, lock and timeouts on
+// every restart and could sign twice in a view. A fresh but persistent
+// datadir that simply has no journal yet is not refused here: that is
+// AM43 (abstain, or --consensus.vote-floor).
+func checkProfile1PersistentValidator(nodeCfg *conf.NodeConfig) error {
+	if nodeCfg == nil || !nodeCfg.Miner {
+		return nil
+	}
+	if strings.TrimSpace(nodeCfg.DataDir) == "" {
+		return fmt.Errorf("profile-1 validator (--engine.miner) refused: no persistent --data.dir " +
+			"(the chaindata and vote journal would be in memory and the keystore in a temp dir)")
+	}
+	keydir, err := nodeCfg.KeyDirConfig()
+	if err != nil {
+		return fmt.Errorf("profile-1 validator (--engine.miner) refused: keystore dir: %w", err)
+	}
+	if strings.TrimSpace(keydir) == "" {
+		return fmt.Errorf("profile-1 validator (--engine.miner) refused: the keystore would fall back to a temp dir")
+	}
+	return nil
 }

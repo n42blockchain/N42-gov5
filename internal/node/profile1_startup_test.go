@@ -83,3 +83,39 @@ func TestProfile1StartupRefusesFlags(t *testing.T) {
 		t.Fatalf("config-file genesis override: %v", err)
 	}
 }
+
+// v1.3.1 G8: a profile-1 validator without a persistent datadir refuses to
+// start; a fresh persistent datadir (no journal yet, AM43) and a
+// non-validator without one are not refused here.
+func TestProfile1ValidatorNeedsPersistentDatadir(t *testing.T) {
+	cfg, chain := profile1StartupConfig()
+	cfg.NodeCfg.Miner = true
+	cfg.NodeCfg.DataDir = ""
+	cfg.NodeCfg.KeyStoreDir = ""
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err == nil || !strings.Contains(err.Error(), "data.dir") {
+		t.Fatalf("validator without a datadir: %v", err)
+	}
+	// An explicit keystore does not make the in-memory chaindata durable.
+	cfg, chain = profile1StartupConfig()
+	cfg.NodeCfg.Miner = true
+	cfg.NodeCfg.DataDir = "  "
+	cfg.NodeCfg.KeyStoreDir = t.TempDir()
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err == nil {
+		t.Fatal("validator with a keystore but no datadir started")
+	}
+	// Fresh, empty, persistent datadir: allowed (AM43 governs the vote floor).
+	cfg, chain = profile1StartupConfig()
+	cfg.NodeCfg.Miner = true
+	cfg.NodeCfg.DataDir = t.TempDir()
+	cfg.NodeCfg.KeyStoreDir = ""
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err != nil {
+		t.Fatalf("fresh persistent datadir refused: %v", err)
+	}
+	// A non-validator without a datadir is not refused here.
+	cfg, chain = profile1StartupConfig()
+	cfg.NodeCfg.Miner = false
+	cfg.NodeCfg.DataDir = ""
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err != nil {
+		t.Fatalf("non-validator refused: %v", err)
+	}
+}

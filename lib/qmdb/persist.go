@@ -193,6 +193,12 @@ func (l leafStoreGetter) LeavesInto(id int, dst *[2 * TwigSize]Hash) bool {
 	return decodeSparseLeavesInto(v, dst)
 }
 
+// HasLeaves implements LeafPresence.
+func (l leafStoreGetter) HasLeaves(id int) bool {
+	v, err := l.g.GetOne(LeavesTable, be8(uint64(id)))
+	return err == nil && len(v) > 0
+}
+
 // LeafStoreFromGetter wraps a Getter (kv.Tx / map store) as a LeafStore.
 func LeafStoreFromGetter(g Getter) LeafStore { return leafStoreGetter{g} }
 
@@ -265,14 +271,27 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	// dead slots' frozen hashes, so their rows are never needed again. Without
 	// a leaf store the rows are the only leaf-recovery source — keep them.
 	if d, ok := p.(Deleter); ok && t.leafStore != nil && !t.retainDeadRows() && len(t.deadFlushed) > 0 {
+		// A sealed, evicted twig may have NO persisted blob: the genesis seed
+		// flushes without a leaf store, so a genesis alloc larger than one twig
+		// leaves twig 0 with entry rows only. Deleting its dead rows then
+		// destroys the frozen leaves for good and the next reload fails with
+		// errTwigMetaInconsistent. Make sure the blob exists first (rebuilding
+		// it from the still-present rows), and keep the rows when it cannot.
+		keep := t.ensureBlobsForReclaim()
 		for _, s := range t.deadFlushed {
+			if _, hold := keep[int(s/TwigSize)]; hold {
+				// No blob and none could be rebuilt: the row stays on disk
+				// as the frozen leaf's only source.
+				continue
+			}
 			if err := d.Delete(EntryTable, be8(s)); err != nil {
 				return flushedThrough, bytesW, err
 			}
+			// Stage instead of dropping: the deletes live in the caller's tx,
+			// which may still roll back. CommitFlush finalizes, AbortFlush
+			// re-queues.
+			t.stagedDead = append(t.stagedDead, s)
 		}
-		// Stage instead of dropping: the deletes live in the caller's tx, which
-		// may still roll back. CommitFlush finalizes, AbortFlush re-queues.
-		t.stagedDead = append(t.stagedDead, t.deadFlushed...)
 		t.deadFlushed = t.deadFlushed[:0]
 	}
 	// Twig metadata v2: root + leafRoot + activeBits. Skip twigs whose leaves
@@ -715,6 +734,7 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 		return nil
 	}
 	tw.recompute() // one full rebuild from the bulk-written leaves
+	tw.blobOnDisk = hydrated
 	if haveMeta && tw.root != storedRoot {
 		// Detach before returning: on the shared-scratch path this twig would
 		// otherwise alias a buffer the next twig is about to overwrite.

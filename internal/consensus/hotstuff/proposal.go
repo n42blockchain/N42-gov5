@@ -356,6 +356,15 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		return nil
 	}
 
+	// v1.3.1 G3: the FIRST justify accepted for the view is kept. The
+	// proposal signature covers (view, block) only, so a relayed repeat of
+	// the same signed proposal may carry another justify; it must not
+	// overwrite what the extends rule and the AM38 item 6 range check
+	// (pendingJustifyBlocks/Views) were evaluated against.
+	if _, seen := e.pendingJustifyBlocks[view]; seen && e.pendingProposals[view] == proposal.BlockHash {
+		log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
+		return nil
+	}
 	e.pendingProposals[view] = proposal.BlockHash
 	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
 	if e.pendingJustifyViews == nil {
@@ -437,6 +446,9 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
 	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
 		return false, nil
 	}
@@ -479,6 +491,9 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
 	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a: pending vote dropped
 		return false, nil
 	}
@@ -487,6 +502,73 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	}
 	log.Info("deferred vote: block checked and parent imported, voting", "view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
 	return true, e.sendVote(view, pending)
+}
+
+// deferredVoteSafe (v1.3.1 G4, AM44 item 3) re-runs the HotStuff-2 voting
+// rule for a Round-1 vote cast after processProposal returned (a held vote:
+// header, check or import gated) against the CURRENT lock. processProposal
+// checked IsSafeToVote at arrival; a QC adopted since may have moved the
+// lock. The rule is HotStuff-2's rank rule (justify.view >= lock.view) plus,
+// at cast time only, the classic safe extends clause: vote if
+// justify.view >= lock.view OR the proposed block extends the lock block.
+// processProposal keeps the rank rule alone, as in the paper; the extends
+// clause matters here because the lock can move onto the voted block itself
+// after the proposal was accepted. "Extends" is decided only
+// from hash links: the lock block is the proposed block itself, its justify
+// block, or an ancestor reached through importedParents (the recorded parent
+// of each block). Heights are never used; with the ancestry unknown only the
+// two equality cases and the view rule remain. Without a recorded justify a
+// profile-1 engine refuses; the legacy engine keeps its old pass. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) deferredVoteSafe(view ViewNumber) bool {
+	lock := e.roundState.LockedQC()
+	jv, ok := e.pendingJustifyViews[view]
+	if !ok {
+		return !e.profile1() // legacy: the extends rule decides
+	}
+	if jv >= lock.View {
+		return true
+	}
+	if e.extendsLockBlock(view, lock.BlockHash) {
+		return true
+	}
+	if e.g4RefusedView != view {
+		e.g4RefusedView = view
+		metricVoteRefused("lock_moved", "prepare").Inc()
+		log.Warn("held prepare vote DROPPED: the lock moved above the proposal's justify to a block it does not extend",
+			"view", view, "justifyView", jv, "lockView", lock.View, "lockBlock", lock.BlockHash)
+	}
+	return false
+}
+
+// extendsLockBlock reports whether view's pending proposal is, or descends
+// by hash links from, lockBlock: equal to the proposed block or its justify
+// block, or found walking importedParents up from the proposed block. The
+// walk is bounded by MaxImportedBlocks and stops at the first unknown
+// parent. Caller must hold e.mu.
+func (e *ConsensusEngine) extendsLockBlock(view ViewNumber, lockBlock types.Hash) bool {
+	if lockBlock == (types.Hash{}) {
+		return false
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok {
+		return false
+	}
+	if lockBlock == pending || lockBlock == e.pendingJustifyBlocks[view] {
+		return true
+	}
+	h := pending
+	for i := 0; i < MaxImportedBlocks; i++ {
+		parent, known := e.importedParents[h]
+		if !known || parent == (types.Hash{}) {
+			return false
+		}
+		if parent == lockBlock {
+			return true
+		}
+		h = parent
+	}
+	return false
 }
 
 // deferredAttested reports whether this node's execution guarantee for a block
@@ -540,17 +622,34 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 		return
 	}
 	held := e.pendingCommitQC
-	e.pendingCommitQC = nil
 	if held.View != e.roundState.CurrentView() {
+		e.dropHeldCommitQC("held-prepareqc-stale")
 		return
 	}
+	e.pendingCommitQC = nil
 	if contentionDiagEnabled {
 		e.viewTiming.Contention.commitVoteGate = gate
+	}
+	// v1.3.1 G1: the held vote is this leader's own (tryFormPrepareQC).
+	if e.prepareQC != nil && e.prepareQC.View == held.View && e.prepareQC.BlockHash == blockHash &&
+		e.isLeader(e.myIndex, held.View, e.validatorSet()) {
+		if err := e.castLeaderSelfCommitVote(held); err != nil {
+			log.Debug("two-phase held leader commit vote failed", "err", err)
+		}
+		return
 	}
 	log.Info("two-phase vote: casting held commit vote", "view", held.View, "blockHash", blockHash,
 		"deferred", !e.importedBlocks[blockHash], "tMs", time.Now().UnixMilli())
 	if err := e.processPrepareQC(held, msgTiming{}); err != nil {
 		log.Debug("two-phase held commit vote failed", "err", err)
+		// v1.3.1c: a failure before the vote was recorded (the journal
+		// write) must not lose it: restore the hold so the next import
+		// notice retries. HasCommitVotedInView keeps it at most once, and
+		// a timeout or view change still drops the hold as usual.
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == held.View &&
+			!e.roundState.HasCommitVotedInView(held.View) && !e.roundState.TimedOutInView(held.View) {
+			e.pendingCommitQC = held
+		}
 	}
 }
 
@@ -673,9 +772,11 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		log.Debug("suppressing duplicate commit vote", "view", view)
 		return nil
 	}
-	// E7a: no CommitVote in a view this node already sent a Timeout for;
-	// the QC is neither held for later nor used to move the lock here.
+	// E7a: no CommitVote in a view this node already sent a Timeout for,
+	// and the QC is not held for later. It is verified above, so it still
+	// raises the lock (AM38 item 1, v1.3.1 G2(a)); no vote is cast.
 	if e.voteRefusedAfterTimeout(view, "commit") {
+		e.adoptVerifiedQC(&pqc.QC, "prepareqc-e7a")
 		return nil
 	}
 
@@ -706,6 +807,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	if !e.extendsJustify(view, pqc.BlockHash) {
 		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block",
 			"view", view, "blockHash", pqc.BlockHash)
+		// v1.3.1b G2: the PrepareQC was verified above; it still raises
+		// the lock (AM38 item 1). No vote.
+		e.adoptVerifiedQC(&pqc.QC, "prepareqc-extends-refused")
 		return nil
 	}
 
@@ -941,6 +1045,9 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 		!e.roundState.HasVotedInView(view) && !e.profile1() {
 		if !e.extendsJustify(view, blockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		if !e.deferredVoteSafe(view) { // v1.3.1 G4
+			return nil
 		}
 		if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
 			return nil

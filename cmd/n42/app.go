@@ -78,6 +78,10 @@ func appRun(ctx *cli.Context) error {
 	log.Init(DefaultConfig.NodeCfg, DefaultConfig.LoggerCfg)
 	mdbx.SetWriteProbeLogger(log.Info)
 
+	if err := applySecretKeyFlags(ctx, &DefaultConfig); err != nil {
+		return err
+	}
+
 	releasePID, err := acquirePIDFile(DefaultConfig.NodeCfg.DataDir, os.Getpid())
 	if err != nil {
 		return err

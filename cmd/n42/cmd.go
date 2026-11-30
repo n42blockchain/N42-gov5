@@ -61,7 +61,7 @@ var networkFlags = []cli.Flag{
 
 	&cli.StringFlag{
 		Name:        "p2p.key",
-		Usage:       "P2P 节点私钥",
+		Usage:       "已废弃且被忽略 (私钥会暴露在进程命令行中); 网络私钥请用 --p2p.priv-key <文件>",
 		Category:    "P2P NETWORK",
 		Value:       "",
 		Destination: &DefaultConfig.NetworkCfg.LocalPeerKey,
@@ -75,7 +75,7 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.StringFlag{
 		Name:        "node.key",
-		Usage:       "节点私钥",
+		Usage:       "已废弃且被忽略 (私钥会暴露在进程命令行中)",
 		Category:    "NODE",
 		Value:       "",
 		Destination: &DefaultConfig.NodeCfg.NodePrivate,
@@ -856,6 +856,7 @@ var (
 		DevTxGenFlag,
 		DevTxGenMaxFlag,
 		DevTxGenKeyFlag,
+		DevTxGenKeyFileFlag,
 		IngestFlag,
 		IngestAddrFlag,
 		IngestHintOnlyFlag,
@@ -909,4 +910,14 @@ var (
 		Value:       "",
 		Destination: &DefaultConfig.DevCfg.TxGenKey,
 	}
+	DevTxGenKeyFileFlag = &cli.StringFlag{
+		Name:        "dev.txgen.key-file",
+		Usage:       "faucet/coinbase 的 secp256k1 私钥文件 (hex; 须为 0600 且属于本进程用户)。优先于 --dev.txgen.key, 后者会把私钥暴露在进程命令行中",
+		Category:    "DEVELOPMENT",
+		Value:       "",
+		Destination: &devTxGenKeyFile,
+	}
 )
+
+// devTxGenKeyFile is the --dev.txgen.key-file path.
+var devTxGenKeyFile string

@@ -254,6 +254,47 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	blockHash := qc.BlockHash
 	prepareQCMsg := &PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}
 
+	// v1.3.1 G1 (profile 1): the leader's own CommitVote passes the same
+	// Round-2 gate as a follower's (commitVoteAttested: imported AND
+	// durable). A leader whose sealed block's write failed (ErrStaleSeal
+	// after recordSealedOnParent) may still re-propose it in a later view;
+	// it must not certify a block it does not hold durably. The PrepareQC
+	// is still broadcast so the followers can vote; the self CommitVote is
+	// parked in pendingCommitQC and released by the durable import event
+	// (castHeldCommitVoteIfAttested -> castLeaderSelfCommitVote).
+	if e.twoPhaseVote && e.profile1() && !e.commitVoteAttested(blockHash) {
+		// The parked write (N42_LEADER_WRITE_AFTER_JOURNAL) is what makes the
+		// block durable here; it must not wait on a commit vote that in turn
+		// waits on it.
+		if leaderWriteAfterJournalEnabled {
+			e.fireWriteLatch(blockHash, "held")
+		}
+		if err := e.emit(EngineOutput{
+			Type: OutputBroadcast,
+			Message: &ConsensusMsg{
+				Type:    MsgPrepareQC,
+				Payload: prepareQCMsg,
+			},
+		}); err != nil {
+			// v1.3.1b: like the unheld path, release the formed-QC latch
+			// so the next arriving vote rebuilds and re-broadcasts the
+			// PrepareQC and sets the hold then. Keeping prepareQC set
+			// without a hold would leave the view wedged: no re-broadcast
+			// (the latch blocks it) and no self vote (nothing is held).
+			// The lock raised above stays (it is monotonic and verified).
+			e.prepareQC = nil
+			return err
+		}
+		held := PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}
+		e.pendingCommitQC = &held
+		if contentionDiagEnabled {
+			e.viewTiming.Contention.commitVoteHeld = true
+		}
+		log.Info("two-phase vote: leader holding its own commit vote until the block is durable",
+			"view", view, "blockHash", blockHash)
+		return nil
+	}
+
 	// Journal the lock just advanced above together with the Round 2 commitment
 	// the leader is about to make (its self commit-vote, which counts toward the
 	// CommitQC) — before either leaves this node. Abstaining on a journal failure
@@ -294,6 +335,36 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	}
 
+	return e.tryFormCommitQC()
+}
+
+// castLeaderSelfCommitVote releases the leader's own CommitVote held by
+// tryFormPrepareQC (v1.3.1 G1) once its block is imported and durable. It
+// journals the commitment first, exactly like the unheld path, and adds the
+// vote to the local collector at most once per view. If the journal write
+// fails, the hold is restored (v1.3.1b) so the next import notice retries;
+// the caller has already taken it out of pendingCommitQC. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
+	view, blockHash := held.View, held.BlockHash
+	if e.commitCollector == nil || e.commitCollector.BlockHash() != blockHash {
+		return nil
+	}
+	if e.roundState.HasCommitVotedInView(view) {
+		return nil
+	}
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
+	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == view {
+			e.pendingCommitQC = held
+		}
+		return err // abstain for now: the commitment is not durable
+	}
+	log.Info("two-phase vote: leader casting its held commit vote", "view", view, "blockHash", blockHash)
+	commitSig := e.secretKey.Sign(e.commitSigningMessage(view, blockHash))
+	_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	return e.tryFormCommitQC()
 }
 

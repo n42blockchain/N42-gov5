@@ -178,7 +178,9 @@ qs_build_args() {
   # Simulated transactions on node 0 ONLY: one faucet key, and parallel senders
   # would race its nonce.
   if (( txgen > 0 && i == 0 )) && [[ -n ${N42_DEV_FAUCET_KEY:-} ]]; then
-    QS_ARGS+=(--dev.txgen --dev.txgen.max "$txgen" --dev.txgen.key "$N42_DEV_FAUCET_KEY")
+    # The key goes in a 0600 file: a flag value shows in ps / /proc/<pid>/cmdline.
+    ( umask 077; printf '%s' "$N42_DEV_FAUCET_KEY" > "$QS_NODE_ROOT$i/faucet.key" )
+    QS_ARGS+=(--dev.txgen --dev.txgen.max "$txgen" --dev.txgen.key-file "$QS_NODE_ROOT$i/faucet.key")
   fi
 }
 
@@ -189,7 +191,7 @@ qs_place_keys() {
   local i=$1 d="$QS_NODE_ROOT$1"
   mkdir -p "$d/keystore"
   ( umask 077; printf '%s' "${QS_BLS[$i]}" > "$d/keystore/bls_${QS_ADDRS[$i]}.key" )
-  printf '%s' "${QS_NETKEYS[$i]}" > "$d/network-keys"
+  ( umask 077; rm -f "$d/network-keys"; printf '%s' "${QS_NETKEYS[$i]}" > "$d/network-keys" )
 }
 
 # qs_launch_node <index> <binary> [txgen_max]

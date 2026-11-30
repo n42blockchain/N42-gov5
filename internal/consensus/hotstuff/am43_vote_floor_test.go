@@ -228,7 +228,7 @@ func TestAM43AbstainsWithoutFlag(t *testing.T) {
 		if LeaderForView(v, setup.vs) == 0 {
 			e7aAdvance(t, e, v)
 			drainOutputs(out)
-			e.rememberImported(types.Hash{0xF0, byte(v)}, types.Hash{0x40, 3})
+			e.rememberImported(types.Hash{0xF0, byte(v)}, justify.BlockHash)
 			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: types.Hash{0xF0, byte(v)}}); err != nil {
 				t.Fatal(err)
 			}
@@ -244,6 +244,9 @@ func TestAM43AbstainsWithoutFlag(t *testing.T) {
 		if countOutputs(drainOutputs(out), OutputSendToValidator, MsgCommitVote) != 0 {
 			t.Fatalf("commit-voted in view %d while abstaining", v)
 		}
+		// The refused PrepareQC still raises the lock (AM38 item 1, v1.3.1
+		// G2(a)); the next proposal justifies with it.
+		justify = buildPaperTestQC(t, setup, v, types.Hash{0xF1, byte(v)}).Clone()
 		if v%7 == 0 {
 			if err := timeoutNow(e); err != nil {
 				t.Fatal(err)
