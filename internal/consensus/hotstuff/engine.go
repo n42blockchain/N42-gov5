@@ -222,6 +222,9 @@ type ConsensusEngine struct {
 	// every other chain): it switches on the profile-1 vote gates and
 	// certificate strictness (engine_profile1.go). Set once before Start.
 	p1Set *ValidatorSet
+	// journalledEntryView is the highest view whose entry was journalled
+	// (AM38 item 9, journalViewEntry).
+	journalledEntryView ViewNumber
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
@@ -480,6 +483,27 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 }
 
 var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "propose": 8, "other": 16}
+
+// journalViewEntry makes the entered view durable (AM38 item 9, profile 1):
+// a SIGKILL after it restores at least this view, so the node does not
+// re-enter views it already left and does not lose the back-off count those
+// views carry. Votes and Timeouts journal the full state themselves; this
+// covers the views a node enters and leaves without sending either (the TC
+// and QC jumps, a view whose proposal it never saw). Liveness only: a
+// failed write is logged and counted, and the node goes on -- its next vote
+// or Timeout journal fails the same way and is refused there. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
+	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
+		return
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		metricViewEntryJournalFailed.Inc()
+		log.Error("hotstuff: could not journal the entered view (AM38 item 9)", "view", view, "err", err)
+		return
+	}
+	e.journalledEntryView = view
+}
 
 // journalTimeout records Timeout(view) as sent and makes it durable BEFORE the
 // Timeout leaves this node (E7a, AM35 ordering, AM38 item 9). The in-memory
@@ -1459,6 +1483,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		e.publishCommittedTiming(e.viewTiming)
 	}
 	e.viewTiming = newViewTiming(newView)
+
+	// AM38 item 9: the entered view is durable before this node acts in it
+	// (replayed votes below, the leader's proposal and timer on the
+	// OutputViewChanged the caller emits next).
+	e.journalViewEntry(newView)
 
 	// Replay buffered messages for the new view.
 	drained := e.futureMsgBuffer
