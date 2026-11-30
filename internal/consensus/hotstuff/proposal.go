@@ -508,8 +508,12 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 // rule for a Round-1 vote cast after processProposal returned (a held vote:
 // header, check or import gated) against the CURRENT lock. processProposal
 // checked IsSafeToVote at arrival; a QC adopted since may have moved the
-// lock. The rule is the paper's full one: vote if justify.view >= lock.view
-// OR the proposed block extends the lock block. "Extends" is decided only
+// lock. The rule is HotStuff-2's rank rule (justify.view >= lock.view) plus,
+// at cast time only, the classic safe extends clause: vote if
+// justify.view >= lock.view OR the proposed block extends the lock block.
+// processProposal keeps the rank rule alone, as in the paper; the extends
+// clause matters here because the lock can move onto the voted block itself
+// after the proposal was accepted. "Extends" is decided only
 // from hash links: the lock block is the proposed block itself, its justify
 // block, or an ancestor reached through importedParents (the recorded parent
 // of each block). Heights are never used; with the ancestry unknown only the
