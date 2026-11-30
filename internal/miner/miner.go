@@ -196,6 +196,18 @@ func (m *Miner) PendingBlockAndReceipts() (block.IBlock, block.Receipts) {
 // TriggerBlockProduction triggers an immediate block production attempt.
 // Used by BFT consensus (e.g., HotStuff) to start block building when the
 // node becomes the leader for a new view.
+// SetLeaderBuildFailedHook registers fn to be told when a leader build pinned
+// to a parent is abandoned because that parent is no longer the applied head
+// (a passive import moved it mid-build). fn runs on the worker goroutine and
+// must not block. nil clears it.
+func (m *Miner) SetLeaderBuildFailedHook(fn func(parent types.Hash, err error)) {
+	if fn == nil {
+		m.worker.leaderBuildFailed.Store(nil)
+		return
+	}
+	m.worker.leaderBuildFailed.Store(&fn)
+}
+
 func (m *Miner) TriggerBlockProduction(parentHash types.Hash) {
 	if !m.worker.isRunning() {
 		log.Warn("miner: build trigger while worker not running")

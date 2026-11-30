@@ -651,8 +651,8 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	// trigger aligns the applied head to the parent and builds again.
 	if parentRoot != (types.Hash{}) {
 		if got := rc.Root(); got != parentRoot {
-			return nil, fmt.Errorf("miner tree reloaded at root %x, build parent root %x: parent is not the applied head and its build is not on the tree",
-				got[:6], parentRoot[:6])
+			return nil, fmt.Errorf("miner tree reloaded at root %x, build parent root %x: %w",
+				got[:6], parentRoot[:6], ErrMinerParentNotApplied)
 		}
 	}
 	return rc, nil

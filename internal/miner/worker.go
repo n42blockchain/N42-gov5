@@ -357,6 +357,11 @@ type worker struct {
 	specTask       *task
 	specParent     types.Hash
 	activeSpecWork atomic.Pointer[newWorkReq]
+	// leaderBuildFailed, when set, is told about a leader (non-speculative,
+	// parent-pinned) build abandoned because its parent stopped being the
+	// applied head mid-build, so consensus can re-run its leader gate and
+	// build again within the view. Must not block.
+	leaderBuildFailed atomic.Pointer[func(parent types.Hash, err error)]
 
 	// sealedOnParent records the FIRST block this node sealed on a given parent
 	// (keyed by parentHash). A leader re-elected across several views at the same
@@ -577,8 +582,24 @@ func (w *worker) runLoop() error {
 			}
 			if err != nil {
 				log.Error("runLoop error", "err", err)
+				w.noteLeaderBuildFailed(req, err)
 			}
 		}
+	}
+}
+
+// noteLeaderBuildFailed hands a leader build lost to a parent that is no
+// longer the applied head to the consensus hook. Other failures, speculative
+// builds and unpinned (local-head) builds are not reported.
+func (w *worker) noteLeaderBuildFailed(req *newWorkReq, err error) {
+	if req == nil || req.speculative || req.parentHash == (types.Hash{}) {
+		return
+	}
+	if !errors.Is(err, internal.ErrMinerParentNotApplied) && !errors.Is(err, internal.ErrDeferredParentNotApplied) {
+		return
+	}
+	if fn := w.leaderBuildFailed.Load(); fn != nil {
+		(*fn)(req.parentHash, err)
 	}
 }
 
