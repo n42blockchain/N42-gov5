@@ -21,7 +21,11 @@
 
 package qmdb
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/n42blockchain/N42/log"
+)
 
 // LeafStore serves a twig's persisted leaf array (TwigSize*32 raw bytes) so an
 // evicted twig rehydrates in ONE read instead of a 2048-entry cold scan. Optional:
@@ -97,6 +101,9 @@ func (t *Tree) ensureHydrated(id int) error {
 	}
 	// Proven identical to the retained root: commit the scratch heap.
 	tw.nodes = a
+	if hydrated {
+		tw.blobOnDisk = true
+	}
 	tw.leafRoot = leafRoot
 	tw.bitsRoot = bitsRoot
 	// live derives from the resident bitmap, not leaf nullness (dead leaves are
@@ -108,6 +115,67 @@ func (t *Tree) ensureHydrated(id int) error {
 	tw.live = live
 	tw.dirty = false
 	return nil
+}
+
+// LeafPresence is an optional LeafStore extension: report whether a twig has a
+// persisted leaf blob without decoding it.
+type LeafPresence interface {
+	HasLeaves(id int) bool
+}
+
+// hasLeafBlob reports whether the leaf store holds a blob for twig id.
+func (t *Tree) hasLeafBlob(id int) bool {
+	if t.leafStore == nil {
+		return false
+	}
+	if lp, ok := t.leafStore.(LeafPresence); ok {
+		return lp.HasLeaves(id)
+	}
+	_, ok := t.leafStore.Leaves(id)
+	return ok
+}
+
+// ensureBlobsForReclaim runs before FlushTo deletes the rows of slots in
+// deadFlushed. Those deletes are safe only when the slot's twig has a
+// persisted leaf blob: under the split commitment a dead slot's leaf stays in
+// the frozen leaf tree, and once its row is gone the blob is the only record of
+// it. A sealed twig that was never flushed with a leaf store (a genesis alloc
+// larger than one twig is seeded without one) has rows but no blob. For such
+// a twig the heap is rebuilt from the rows, which are all still on disk, and
+// marked so this flush writes its blob in the same transaction as the deletes.
+// A twig whose heap cannot be rebuilt is returned in the hold set: its rows
+// are kept.
+func (t *Tree) ensureBlobsForReclaim() map[int]struct{} {
+	var hold map[int]struct{}
+	last := -1
+	for _, s := range t.deadFlushed {
+		id := int(s / TwigSize)
+		if id == last || id >= len(t.twigs) {
+			continue
+		}
+		last = id
+		tw := t.twigs[id]
+		// Resident twigs get their blob written by this flush; pruned twigs
+		// carry no leaves to protect.
+		if tw == nil || tw.nodes != nil || tw.pruned || tw.blobOnDisk {
+			continue
+		}
+		if t.hasLeafBlob(id) {
+			tw.blobOnDisk = true
+			continue
+		}
+		if err := t.ensureHydrated(id); err != nil || tw.nodes == nil {
+			log.Warn("qmdb: sealed twig has no leaf blob and cannot be rebuilt; keeping its dead rows",
+				"twig", id, "err", err)
+			if hold == nil {
+				hold = make(map[int]struct{})
+			}
+			hold[id] = struct{}{}
+			continue
+		}
+		tw.metaDirty = true // resident now: the twig loop below writes meta + blob
+	}
+	return hold
 }
 
 func popcount8(b byte) int {
