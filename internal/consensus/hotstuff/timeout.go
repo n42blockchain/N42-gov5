@@ -310,8 +310,11 @@ func (e *ConsensusEngine) joinTimeoutAtFPlusOne(view ViewNumber, vs *ValidatorSe
 	if e.timeoutCollector.VerifiedTimeoutCount(vs, msg) < threshold {
 		return nil
 	}
+	// The (f+1)th Timeout was received in this same call: tMs is its
+	// processing time and the join time.
 	log.Warn("hotstuff: f+1 timeouts for the current view, timing out now (AM33(b))",
-		"view", view, "threshold", threshold)
+		"view", view, "threshold", threshold, "count", e.timeoutCollector.TimeoutCount(),
+		"tMs", time.Now().UnixMilli())
 	return e.sendTimeout(view, "fplus1")
 }
 
@@ -336,9 +339,10 @@ func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) {
 	if timeout.HighQC.View <= e.roundState.LockedQC().View {
 		return
 	}
-	log.Debug("hotstuff: lock raised from a timeout's high QC (AM38)",
+	log.Info("hotstuff: lock raised from a timeout's high QC (AM38)",
 		"timeoutView", timeout.View, "sender", timeout.Sender,
-		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View)
+		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View,
+		"tMs", time.Now().UnixMilli())
 	e.roundState.UpdateLockedQC(&timeout.HighQC)
 }
 
@@ -573,7 +577,8 @@ func (e *ConsensusEngine) processNewView(nv *NewViewMsg) error {
 	e.roundState.UpdateHighestTC(&nv.TimeoutCert)
 	e.countTCAdvance(nv.TimeoutCert.View)
 
-	log.Info("received NewView, advancing", "oldView", view, "newView", nv.View)
+	log.Info("received NewView, advancing", "oldView", view, "newView", nv.View,
+		"tcView", nv.TimeoutCert.View, "highQCView", nv.TimeoutCert.HighQC.View)
 
 	if err := e.advanceToView(nv.View); err != nil {
 		return err
@@ -692,7 +697,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 	// re-broadcasting timeouts forever (observed live: 5/7 nodes wedged on
 	// view 5408, +0 blocks in 4 minutes, timeout counters climbing).
 	if e.LeaderForView(nextView, e.validatorSet()) == e.myIndex {
-		log.Info("TC formed, I am the new leader", "view", currentView, "nextView", nextView)
+		log.Info("TC formed, I am the new leader", "view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
 
 		nvMessage := e.newViewSigningMessage(nextView)
 		nvSig := e.secretKey.Sign(nvMessage)
@@ -715,7 +720,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 		}
 	} else {
 		log.Info("TC formed locally, advancing without the next leader",
-			"view", currentView, "nextView", nextView)
+			"view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
 	}
 
 	if err := e.advanceToView(nextView); err != nil {
