@@ -356,6 +356,15 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		return nil
 	}
 
+	// v1.3.1 G3: the FIRST justify accepted for the view is kept. The
+	// proposal signature covers (view, block) only, so a relayed repeat of
+	// the same signed proposal may carry another justify; it must not
+	// overwrite what the extends rule and the AM38 item 6 range check
+	// (pendingJustifyBlocks/Views) were evaluated against.
+	if _, seen := e.pendingJustifyBlocks[view]; seen && e.pendingProposals[view] == proposal.BlockHash {
+		log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
+		return nil
+	}
 	e.pendingProposals[view] = proposal.BlockHash
 	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
 	if e.pendingJustifyViews == nil {
