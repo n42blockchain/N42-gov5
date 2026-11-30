@@ -599,6 +599,14 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 		"deferred", !e.importedBlocks[blockHash], "tMs", time.Now().UnixMilli())
 	if err := e.processPrepareQC(held, msgTiming{}); err != nil {
 		log.Debug("two-phase held commit vote failed", "err", err)
+		// v1.3.1c: a failure before the vote was recorded (the journal
+		// write) must not lose it: restore the hold so the next import
+		// notice retries. HasCommitVotedInView keeps it at most once, and
+		// a timeout or view change still drops the hold as usual.
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == held.View &&
+			!e.roundState.HasCommitVotedInView(held.View) && !e.roundState.TimedOutInView(held.View) {
+			e.pendingCommitQC = held
+		}
 	}
 }
 
