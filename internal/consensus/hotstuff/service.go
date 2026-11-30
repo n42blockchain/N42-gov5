@@ -66,6 +66,15 @@ type BlockProducer interface {
 	CommitToCanonical(hash types.Hash) error
 }
 
+// LeaderBuildFailureSource is the optional extension of BlockProducer that
+// reports a leader build abandoned because its parent stopped being the
+// applied head mid-build (a passive import applied a block on top of it).
+// The service then re-runs the leader gate on the same parent and builds
+// again while the view still allows a proposal.
+type LeaderBuildFailureSource interface {
+	SetLeaderBuildFailedHook(fn func(parent types.Hash, err error))
+}
+
 // CanonicalCommitterWithTx is the optional extension of BlockProducer that
 // exposes the canonicalization transaction, so the consensus state can be
 // persisted in the SAME transaction instead of one of its own. Probed by type
@@ -486,7 +495,72 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 	dApplied = time.Since(tA)
 	logGates("trigger")
 	s.pendingProduction = nil
+	if lt := s.lastTrigger; lt == nil || lt.view != view || lt.parent != parentHash {
+		s.lastTrigger = &productionRequest{view: view, parent: parentHash}
+	}
 	s.blockProducer.TriggerBlockProduction(parentHash)
+}
+
+// leaderBuildRetryBackoff spaces the re-runs of a leader build lost to a
+// passive apply, so a burst of late imports cannot spin the worker.
+var leaderBuildRetryBackoff = 200 * time.Millisecond
+
+// noteLeaderBuildFailed is the miner's hook (worker goroutine): a leader build
+// on parent was abandoned because the parent is no longer the applied head.
+// It only schedules a wakeup; the output loop decides.
+func (s *Service) noteLeaderBuildFailed(parent types.Hash, err error) {
+	log.Warn("hotstuff: leader build lost its parent as the applied head; scheduling a rebuild",
+		"parent", parent.Hex()[:12], "err", err, "tMs", time.Now().UnixMilli())
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		t := time.NewTimer(leaderBuildRetryBackoff)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		select {
+		case s.leaderBuildRetry <- parent:
+		default:
+		}
+	}()
+}
+
+// retryLeaderBuild runs only on the output loop. It re-runs the leader gate
+// and the build for the view that triggered the lost build, on exactly the
+// parent that trigger used (the highQC block; AM38 -- never re-chosen here),
+// as long as this member still leads that view, has not proposed in it and
+// may still produce (ProductionRefused: no own Timeout, entry journalled, not
+// abstaining). The view's own timeout is the deadline.
+func (s *Service) retryLeaderBuild(parent types.Hash) {
+	req := s.lastTrigger
+	if req == nil || req.parent != parent || s.blockProducer == nil {
+		return
+	}
+	ce := s.consensusEngine()
+	if ce == nil {
+		return
+	}
+	ce.mu.Lock()
+	ok := !ce.removed && ce.isMember() && ce.roundState.CurrentView() == req.view &&
+		ce.isLeader(ce.myIndex, req.view, ce.validatorSet()) &&
+		ce.roundState.Phase() == PhaseWaitingForProposal && ce.productionRefusedLocked(req.view) == ""
+	ce.mu.Unlock()
+	if !ok || (s.ctx != nil && s.ctx.Err() != nil) {
+		log.Info("hotstuff: lost leader build not rebuilt, the view no longer allows a proposal",
+			"view", uint64(req.view), "parent", parent.Hex()[:12], "retries", req.retries)
+		s.lastTrigger = nil
+		return
+	}
+	req.retries++
+	metricLeaderBuildRetried.Inc()
+	log.Warn("hotstuff: rebuilding a leader block lost to a passive apply",
+		"view", uint64(req.view), "parent", parent.Hex()[:12], "retry", req.retries, "tMs", time.Now().UnixMilli())
+	s.triggerBlockProduction(req.view, req.parent)
 }
 
 // consensusEngine is the engine behind s.engine, nil when either is unset.
@@ -498,8 +572,9 @@ func (s *Service) consensusEngine() *ConsensusEngine {
 }
 
 type productionRequest struct {
-	view   ViewNumber
-	parent types.Hash
+	view    ViewNumber
+	parent  types.Hash
+	retries int // lost-build rebuilds for this trigger (lastTrigger only)
 }
 
 // retryBlockProduction runs only on the output loop. Import notifications are
@@ -559,6 +634,11 @@ type Service struct {
 	// early execution notification already populated the vote dedup cache.
 	pendingProduction *productionRequest
 	productionRetry   chan struct{}
+	// lastTrigger is the last leader build handed to the producer (output
+	// loop only); leaderBuildRetry carries the parent of a build the miner
+	// lost to a passive apply (see retryLeaderBuild).
+	lastTrigger      *productionRequest
+	leaderBuildRetry chan types.Hash
 
 	// Rotor single-hop relay for proposal broadcast.
 	rotor *Rotor
@@ -649,12 +729,16 @@ func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpc
 		notifiedImports:   make(map[types.Hash]struct{}),
 		notifiedEarly:     make(map[types.Hash]struct{}),
 		productionRetry:   make(chan struct{}, 1),
+		leaderBuildRetry:  make(chan types.Hash, 4),
 	}
 }
 
 // SetBlockProducer sets the block producer for leader-driven block production.
 func (s *Service) SetBlockProducer(bp BlockProducer) {
 	s.blockProducer = bp
+	if src, ok := bp.(LeaderBuildFailureSource); ok {
+		src.SetLeaderBuildFailedHook(s.noteLeaderBuildFailed)
+	}
 }
 
 // SetBlockFetcher sets the fetch-on-miss block fetcher (sync layer).
@@ -772,6 +856,8 @@ func (s *Service) processOutputs() {
 			s.handleOutput(output, tDeq)
 		case <-s.productionRetry:
 			s.retryBlockProduction()
+		case parent := <-s.leaderBuildRetry:
+			s.retryLeaderBuild(parent)
 		}
 	}
 }

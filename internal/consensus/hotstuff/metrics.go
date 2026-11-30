@@ -47,6 +47,10 @@ var (
 	// whole fleet is the restart wedge: consensus locked on a block the startup
 	// speculative revert rolled back (see Service.ensureParentApplied).
 	metricParentReapplied = prometheus.GetOrCreateCounter("hotstuff_parent_reapplied_total", false)
+	// A leader build abandoned because a passive import moved the applied
+	// head off its parent mid-build, rebuilt on the same parent in the same
+	// view (mxc3 J-rs view 70).
+	metricLeaderBuildRetried = prometheus.GetOrCreateCounter("hotstuff_leader_build_retried_total", false)
 	// A sealed block dropped because a QC arrived during the build and moved
 	// LockedQC past the parent the block was built on. Proposing it anyway
 	// would be refused by every voter's extends-check and stall the view, so a
