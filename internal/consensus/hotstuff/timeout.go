@@ -825,28 +825,9 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 	// allowed to act on — the whole network spun on a single view
 	// re-broadcasting timeouts forever (observed live: 5/7 nodes wedged on
 	// view 5408, +0 blocks in 4 minutes, timeout counters climbing).
-	if e.LeaderForView(nextView, e.validatorSet()) == e.myIndex {
+	isNewLeader := e.LeaderForView(nextView, e.validatorSet()) == e.myIndex
+	if isNewLeader {
 		log.Info("TC formed, I am the new leader", "view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
-
-		nvMessage := e.newViewSigningMessage(nextView)
-		nvSig := e.secretKey.Sign(nvMessage)
-
-		newView := &NewViewMsg{
-			View:        nextView,
-			TimeoutCert: *tc,
-			Leader:      e.myIndex,
-			Signature:   nvSig.Marshal(),
-		}
-
-		if err := e.emit(EngineOutput{
-			Type: OutputBroadcast,
-			Message: &ConsensusMsg{
-				Type:    MsgNewView,
-				Payload: newView,
-			},
-		}); err != nil {
-			return err
-		}
 	} else {
 		log.Info("TC formed locally, advancing without the next leader",
 			"view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
@@ -855,6 +836,35 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 	if err := e.advanceToView(nextView); err != nil {
 		return err
 	}
+
+	// AM38 item 9, v1.3.1 G5: the NewView announces this node acting in
+	// nextView, so it leaves only after advanceToView journalled the view
+	// entry. A failed entry journal sends no NewView (the TC still travels
+	// as SyncInfo on later votes and timeouts).
+	if isNewLeader && !e.removed {
+		if !e.viewEntryDurable(nextView) {
+			log.Warn("hotstuff: NOT SENDING NEWVIEW — the view entry could not be journalled (AM38 item 9)",
+				"view", nextView)
+		} else {
+			nvSig := e.secretKey.Sign(e.newViewSigningMessage(nextView))
+			newView := &NewViewMsg{
+				View:        nextView,
+				TimeoutCert: *tc,
+				Leader:      e.myIndex,
+				Signature:   nvSig.Marshal(),
+			}
+			if err := e.emit(EngineOutput{
+				Type: OutputBroadcast,
+				Message: &ConsensusMsg{
+					Type:    MsgNewView,
+					Payload: newView,
+				},
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
 	actualView := e.roundState.CurrentView()
 	return e.emit(EngineOutput{Type: OutputViewChanged, View: actualView})
 }

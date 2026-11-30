@@ -515,6 +515,17 @@ func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
 	e.journalledEntryView = view
 }
 
+// viewEntryDurable reports whether this node's entry into view is on disk
+// as journalViewEntry requires it (AM38 item 9): always true where that
+// journal does not apply (not profile 1, no journal, not a member).
+// Caller must hold e.mu.
+func (e *ConsensusEngine) viewEntryDurable(view ViewNumber) bool {
+	if !e.profile1() || e.voteJournal == nil || !e.isMember() {
+		return true
+	}
+	return e.journalledEntryView >= view
+}
+
 // journalTimeout records Timeout(view) as sent and makes it durable BEFORE the
 // Timeout leaves this node (E7a, AM35 ordering, AM38 item 9). The in-memory
 // mark is raised first and kept even if the write fails: refusing votes is the
