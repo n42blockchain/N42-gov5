@@ -107,6 +107,15 @@ func (m *syncModeMachine) initLocked() {
 	}
 }
 
+// enterGap is the Live -> Range entry gap, also the catch-up entry rule of
+// the worker (farBehind).
+func (m *syncModeMachine) enterGap() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.initLocked()
+	return m.p.enterGap
+}
+
 func (m *syncModeMachine) current() syncMode {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -170,9 +179,11 @@ func (s *Service) authenticatedGap() (gap, target uint64) {
 	}
 	cur := self.Uint64()
 	target = s.verifiedCommitTarget.Load()
-	quorum := s.catchUpClaimQuorum(len(s.cfg.p2p.Peers().Connected()))
-	if q, _ := s.cfg.p2p.Peers().QuorumHeight(quorum, self); q != nil && q.Uint64() > target {
-		target = q.Uint64()
+	if s.cfg.p2p != nil {
+		quorum := s.catchUpClaimQuorum(len(s.cfg.p2p.Peers().Connected()))
+		if q, _ := s.cfg.p2p.Peers().QuorumHeight(quorum, self); q != nil && q.Uint64() > target {
+			target = q.Uint64()
+		}
 	}
 	if target > cur {
 		gap = target - cur
@@ -210,6 +221,7 @@ func (s *Service) observeSyncMode(commit bool) syncMode {
 	if head := s.cfg.chain.CurrentBlock(); head != nil {
 		go s.retryDeferredChildren(head.Hash())
 	}
+	go s.notifyCaughtUp("range to live") // AM42
 	return mode
 }
 

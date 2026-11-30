@@ -203,8 +203,12 @@ type Node struct {
 	rateLimiter       *jsonrpc.RateLimiter
 	pruner            *Pruner
 	historyBackfiller *internal.HistoryBackfiller
-	historyExpirer    *HistoryExpirer
-	snapshotMgr       *snapshot.Manager
+	// historyGapBackfiller restores deferred catch-up history
+	// (--sync.defer-history). Always started: a gap left by an earlier run
+	// must complete even when the flag is now off.
+	historyGapBackfiller *internal.HistoryGapBackfiller
+	historyExpirer       *HistoryExpirer
+	snapshotMgr          *snapshot.Manager
 
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
@@ -220,6 +224,7 @@ type Node struct {
 	coprocessorService *dcoprocessor.Service       // ZK coprocessor (nil if disabled)
 	messagingService   *dmessaging.Service         // Decentralized messaging (nil if disabled)
 	txIndexer          *txindexer.Indexer          // Live tx-hash lookup tiers (nil when the MDBX table owns them)
+	txLookupRepair     <-chan struct{}             // Closed when the startup TxLookup repair ends
 	eraStore           *ancientera.Store           // Read-only sealed history (nil when no era dir present)
 	storageBridge      *dstorage.Bridge            // IPFS/Filecoin storage bridge (nil if disabled)
 	storageResolver    *dstorage.UniversalResolver // Multi-protocol content resolver (nil if disabled)
@@ -358,6 +363,16 @@ func resolveBridgeValidatorSet(engine consensus.Engine) *hotstuff.ValidatorSet {
 // key whose validator set is known without a consensus engine (profile 1)
 // gets a nil signer and a working verifier: verify-only. The validator set is
 // read fresh on every verification so epoch rotations are honoured.
+// cohortPublisher is the gossip layer the cohort relay uses: none when the
+// cohort topics are not gossip topics (Profile 1, G2/AM34), so the relay
+// neither subscribes to nor publishes on them.
+func cohortPublisher(pub p2p.P2P) mobileverify.PacketPublisher {
+	if pub == nil || !p2p.IsGossipTopic(p2p.MobileCohortIndexTopicFormat) {
+		return nil
+	}
+	return pub
+}
+
 func (n *Node) buildCohortAuth() (mobileverify.CohortSigner, mobileverify.CohortVerifier, error) {
 	if _, ok := resolveHotStuffEngine(n.engine); !ok {
 		return nil, nil, nil
@@ -559,6 +574,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	var chainKv kv.RwDB
 	// Attached to the Node once it exists, so shutdown can stop its sealer.
 	var nodeTxIndexer *txindexer.Indexer
+	// Closed when the startup TxLookup repair ends; shutdown waits on it.
+	var nodeTxLookupRepairDone <-chan struct{}
 	// Read-only sealed-history store, attached for shutdown cleanup.
 	var nodeEraStore *ancientera.Store
 	var dirLockNode Node // tracks dirLock for cleanup
@@ -595,6 +612,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
+		return nil, err
+	}
+	if err := params.RefuseBuiltInProfile1(cfg.NodeCfg.Chain, configuredGenesis.chainConfig); err != nil {
 		return nil, err
 	}
 
@@ -753,10 +773,18 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if err := chainConfig.ValidateProfile1(); err != nil {
 			return nil, fmt.Errorf("profile-1 chain config refused: %w", err)
 		}
+		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
+			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
 		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
 			return nil, err
 		}
 		applyProfile1Limits(chainConfig)
+	}
+	// Fault-injection hooks exist only in a -tags testhooks build and never
+	// on chain 1144; a release Profile-1 start refuses an injector (AM41).
+	if err := checkTestHooksStartup(chainConfig, os.Environ()); err != nil {
+		return nil, err
 	}
 
 	// Use the hardcoded genesis hash for P2P fork digest when a known chain is
@@ -799,6 +827,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	// Enable parallel EVM execution, state prefetching, and ancient DB if configured.
 	if realBC, ok := bc.(*internal.BlockChain); ok {
+		if cfg.NodeCfg.SyncDeferHistory {
+			realBC.SetCatchUpDeferHistory(true)
+			log.Info("deferred catch-up history enabled (--sync.defer-history): anchor-enforced range catch-up " +
+				"stages changesets and backfills history after the head; historical state is refused until then")
+		}
 		if cfg.NodeCfg.ParallelEVM {
 			// EXPERIMENTAL. Off by default; only reachable via the config key,
 			// cmd/n42 exposes no CLI flag for it.
@@ -886,6 +919,10 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if ix.Start() {
 			realBC.SetTxIndexer(ix)
 			nodeTxIndexer = ix
+		}
+		// After the tail tier is up: blocks it answers for are left alone.
+		if cur := realBC.CurrentBlock(); cur != nil {
+			nodeTxLookupRepairDone = startTxLookupRepair(ctx, chainKv, cur.Number64().Uint64(), cfg.NodeCfg.TxLookupRepairOff)
 		}
 		// Era store (sealed ancient history, read-only). Auto-detected at
 		// <datadir>/ancient-era; produced offline by the seal pipeline —
@@ -1135,6 +1172,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			}
 			qmdbRC.EnableUndoRecording()
 			realBC.SetQMDBRootComputer(qmdbRC)
+			realBC.SetCatchUpPipeline(cfg.NodeCfg.CatchUpPipeline)
+			realBC.SetCatchUpPipelineBatch(cfg.NodeCfg.CatchUpPipelineBatch)
+			realBC.SetCatchUpCoalesceCommit(cfg.NodeCfg.CatchUpCoalesceCommit)
 			undoWindow := internal.SetQMDBUndoWindow(cfg.NodeCfg.QMDBUndoWindow)
 			proofProvider := internal.NewQMDBStateProofProvider(realBC.Config())
 			if cfg.NodeCfg.QMDBHistory {
@@ -1427,6 +1467,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		genesisBlock:    genesisBlock,
 		blockChain:      bc,
 		txIndexer:       nodeTxIndexer,
+		txLookupRepair:  nodeTxLookupRepairDone,
 		eraStore:        nodeEraStore,
 		db:              chainKv,
 		shutDown:        make(chan struct{}),
@@ -1982,6 +2023,11 @@ func (n *Node) Start() error {
 			n.p2pGenesisHash, os.Getenv("N42_SEPARATE_VOTE_DB") == "1"); err != nil {
 			return fmt.Errorf("configure hotstuff vote store: %w", err)
 		}
+		if f := n.config.NodeCfg.ConsensusVoteFloor; f != nil {
+			if err := svc.SetOperatorVoteFloor(*f); err != nil {
+				return fmt.Errorf("configure hotstuff vote floor: %w", err)
+			}
+		}
 		svc.SetBlockProducer(n.miner)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
@@ -2233,6 +2279,12 @@ func (n *Node) Start() error {
 	// pages its scattered rows dirty. Whether moving it off the block's
 	// critical section keeps that saving -- or the backfiller gives it back
 	// competing for the same MDBX write lock -- is what this mode measures.
+	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
+		n.historyGapBackfiller = internal.NewHistoryGapBackfiller(n.db, realBC.CatchUpHistoryDeferralActive)
+		n.historyGapBackfiller.SetRate(float64(n.config.NodeCfg.SyncHistoryBackfillRate))
+		n.historyGapBackfiller.Start()
+	}
+
 	if state.HistoryIndexDeferred() {
 		log.Warn("history index DEFERRED — rebuilt off the commit path from changesets; " +
 			"historical queries are refused until the backfill marker reaches the snapshot head")
@@ -2586,6 +2638,10 @@ func (n *Node) startMobileVerify() error {
 		topic += n.p2p.Encoding().ProtocolSuffix()
 	}
 	svc := mobileverify.NewPacketService(cache, n.p2p, topic)
+	if n.config.ChainCfg.IsProfile1() {
+		// AM36: forward a packet only after it decodes and self-certifies.
+		svc.EnableGossipValidation()
+	}
 	svc.SetHeadNumber(func() uint64 {
 		if head := n.blockChain.CurrentBlock(); head != nil && head.Number64() != nil {
 			return head.Number64().Uint64()
@@ -2735,7 +2791,7 @@ func (n *Node) startMobileVerify() error {
 		}
 		log.Warn("mobileverify: cohort reporter authentication disabled", "err", authErr)
 	}
-	cohortRelay := mobileverify.NewCohortRelayWithAuth(n.mobileCohort, n.p2p, n.mobileRegistry, cohortIndexTopic, cohortRevealTopic, cohortCertTopic, cohortSign, cohortVerify)
+	cohortRelay := mobileverify.NewCohortRelayWithAuth(n.mobileCohort, cohortPublisher(n.p2p), n.mobileRegistry, cohortIndexTopic, cohortRevealTopic, cohortCertTopic, cohortSign, cohortVerify)
 	if n.p2p != nil {
 		if err := cohortRelay.Start(); err != nil {
 			log.Error("mobileverify: cohort relay failed to start", "err", err)
@@ -2750,6 +2806,10 @@ func (n *Node) startMobileVerify() error {
 		regTopic += n.p2p.Encoding().ProtocolSuffix()
 	}
 	regSvc := mobileverify.NewRegistrationService(n.mobileRegistry, n.p2p, regTopic)
+	if n.config.ChainCfg.IsProfile1() {
+		// AM36: forward an announcement only after it decodes.
+		regSvc.EnableGossipValidation()
+	}
 	if n.p2p != nil {
 		if err := regSvc.Start(); err != nil {
 			log.Error("mobileverify: registration replication failed to start", "err", err)
@@ -2856,7 +2916,13 @@ func (n *Node) startDistributedRuntime() {
 		n.messagingService.Start()
 
 		// Wire P2P relay if enabled and P2P layer is available.
-		if n.config.MessagingCfg.P2PRelayEnabled && n.p2p != nil {
+		relayOnProfile1 := n.config.MessagingCfg.P2PRelayEnabled && n.config.ChainCfg.IsProfile1()
+		if relayOnProfile1 {
+			// The /n42/msg/shard topics are not G2 topics: a Profile-1 node
+			// does not subscribe to them (AM34 item 4), so it cannot relay.
+			log.Warn("Messaging P2P relay is not available on a Profile-1 chain; running local-only")
+		}
+		if n.config.MessagingCfg.P2PRelayEnabled && n.p2p != nil && !relayOnProfile1 {
 			relay := dmessaging.NewRelay(&n.config.MessagingCfg, n.messagingService, n.p2p, nil)
 			if err := relay.Start(); err != nil {
 				log.Error("Failed to start messaging relay", "err", err)
@@ -3398,6 +3464,11 @@ func (n *Node) stopServices() []error {
 			if n.ddnSigner != nil {
 				n.ddnSigner.Close()
 			}
+			// The repair reads through the tail tier's resolver and writes
+			// the table: let it stop (the context is cancelled) first.
+			if n.txLookupRepair != nil {
+				<-n.txLookupRepair
+			}
 			// Before the database closes: the sealer may be mid-write.
 			if n.txIndexer != nil {
 				n.txIndexer.Stop()
@@ -3452,6 +3523,9 @@ func (n *Node) stopServices() []error {
 		{"History backfiller", func() error {
 			if n.historyBackfiller != nil {
 				n.historyBackfiller.Stop()
+			}
+			if n.historyGapBackfiller != nil {
+				n.historyGapBackfiller.Stop()
 			}
 			return nil
 		}},
@@ -3814,7 +3888,8 @@ func OpenDatabase(ctx context.Context, cfg *conf.Config, logger log2.Logger, nam
 		WriteMergeThreshold(4 * 8192).
 		Path(dbPath).Label(kv.ChainDB).
 		DBVerbosity(kv.DBVerbosityLvl(2)).RoTxsLimiter(roTxsLimiter).
-		MapSize(mdbxMapSizeOr(8 * datasize.TB))
+		MapSize(mdbxMapSizeOr(8 * datasize.TB)).
+		GrowthStep(chaindataGrowthStep(dbPath))
 	if gb := mdbxDirtyGB(); gb > 0 {
 		chainOpts = chainOpts.DirtySpace(gb * uint64(datasize.GB))
 	}
@@ -3848,6 +3923,10 @@ func OpenDatabase(ctx context.Context, cfg *conf.Config, logger log2.Logger, nam
 //	              or power loss rolls the DB back to the last checkpoint,
 //	              losing recent commits but not integrity. A validator that
 //	              loses blocks this way re-syncs them from its peers.
+//
+// A profile-1 chain refuses the variable unless it reads "durable"
+// (params.Profile1ForbiddenEnv, AM35): its commit votes certify durably
+// written blocks, so the opt-out never reaches this function there.
 func mdbxSyncModeOr(opts mdbx.MdbxOpts, logger log2.Logger) mdbx.MdbxOpts {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("N42_MDBX_SYNC"))); v {
 	case "", "durable":
@@ -3914,6 +3993,38 @@ func mdbxDirtyGB() uint64 {
 		}
 	}
 	return 0
+}
+
+// Chaindata growth step bounds (see chaindataGrowthStep).
+const (
+	minChaindataGrowth = 128 * datasize.MB
+	maxChaindataGrowth = mdbx.DefaultGrowthStep // 2 GiB
+)
+
+// chaindataGrowthStep is the MDBX growth step for the chaindata at dir: an
+// eighth of the existing data file, clamped to [128 MiB, 2 GiB], or
+// N42_MDBX_GROWTH_MB. The fixed 2 GiB step made a fresh or small datadir
+// look up to 2 GiB larger than its data (MDBX allocates the file a step at a
+// time): 2.0 GiB for 470 MiB of data after a 609-block catch-up. The step is
+// geometry only, chosen at every open; the on-disk format is unchanged, and
+// a large database keeps the 2 GiB step.
+func chaindataGrowthStep(dir string) datasize.ByteSize {
+	if v := os.Getenv("N42_MDBX_GROWTH_MB"); v != "" {
+		if mb, err := strconv.ParseUint(v, 10, 64); err == nil && mb > 0 {
+			return datasize.ByteSize(mb) * datasize.MB
+		}
+	}
+	var size datasize.ByteSize
+	if st, err := os.Stat(filepath.Join(dir, "mdbx.dat")); err == nil && st.Size() > 0 {
+		size = datasize.ByteSize(st.Size())
+	}
+	return growthStepFor(size)
+}
+
+func growthStepFor(size datasize.ByteSize) datasize.ByteSize {
+	step := size / 8
+	step -= step % datasize.MB
+	return min(max(step, minChaindataGrowth), maxChaindataGrowth)
 }
 
 // mdbxMapSizeOr returns sz, or an override from N42_MDBX_MAPSIZE_GB when set.

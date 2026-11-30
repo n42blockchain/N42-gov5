@@ -99,6 +99,10 @@ type pipeRun struct {
 	// runsSinceProgress counts runs whose insert reported blocks taken
 	// since the head last advanced.
 	runsSinceProgress int
+	// execTop / execHash is the highest block this run executed (observe /
+	// off); the canonical head may trail it (see resetCursor).
+	execTop  uint64
+	execHash types.Hash
 }
 
 // usePipeline decides whether a catch-up to target runs the pipeline: the
@@ -111,8 +115,7 @@ func (s *Service) usePipeline(target uint64) bool {
 	if s.syncModes.current() == syncModeRange {
 		return true
 	}
-	head := currentBlockNumberOrZero(s.cfg.chain)
-	return target > head && target-head > defaultSyncModeParams().enterGap
+	return s.farBehind(target, currentBlockNumberOrZero(s.cfg.chain))
 }
 
 // pipelineCatchUp runs the pipeline towards target (raised by targets that
@@ -194,22 +197,32 @@ func (r *pipeRun) end() {
 }
 
 // resetCursor places the cursor above the held S1 tail when it extends the
-// applied head, else above the head.
+// executed frontier, else above the frontier. In enforce mode the frontier
+// is the highest executed, authenticated block (appliedAuthedFrontier): the
+// canonical head trails it while the CommitQC of the newest executed blocks
+// sits in the held tail, and a cursor at the canonical head would re-fetch
+// the executed blocks and the tail forever. In observe / off it is the
+// highest block this run executed, while still applied.
 func (r *pipeRun) resetCursor() {
 	head := r.s.cfg.chain.CurrentBlock()
 	r.cursor, r.prevHash = head.Number64().Uint64()+1, head.Hash()
 	if r.mode != syncanchor.Enforce {
+		if r.execTop >= r.cursor && r.s.blockApplied(r.execHash, r.execTop) {
+			r.cursor, r.prevHash = r.execTop+1, r.execHash
+		}
 		return
 	}
+	top, topHash := r.s.appliedAuthedFrontier(head.Number64().Uint64(), head.Hash())
+	r.cursor, r.prevHash = top+1, topHash
 	b := &r.s.anchors
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.tail) == 0 {
 		return
 	}
-	first, top := b.tail[0], b.tail[len(b.tail)-1]
-	if first.ParentHash() == head.Hash() && first.Number64().Uint64() == r.cursor {
-		r.cursor, r.prevHash = top.Number64().Uint64()+1, top.Hash()
+	first, last := b.tail[0], b.tail[len(b.tail)-1]
+	if first.ParentHash() == r.prevHash && first.Number64().Uint64() == r.cursor {
+		r.cursor, r.prevHash = last.Number64().Uint64()+1, last.Hash()
 	}
 }
 
@@ -501,6 +514,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 	}
 
 	exec := blocks
+	anchored := false
 	if r.mode != syncanchor.Off {
 		gate := r.s.anchorScreen(pid, blocks, r.mode)
 		if gate.active && r.mode == syncanchor.Enforce {
@@ -518,18 +532,31 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 				return pipeFallbackEvicted
 			}
 			exec = gate.exec
+			anchored = true
 		}
 	}
 
-	imported, knownBad, err := r.insert(exec)
+	imported, knownBad, err := r.insert(exec, anchored)
 	r.s.observeSyncMode(false)
 	r.mu.Lock()
 	if imported > 0 {
 		r.runsSinceProgress++ // reset below if the head moved
 	}
 	r.noteHeadLocked()
+	if n := len(exec); n > 0 {
+		last := exec[n-1]
+		if num := last.Number64().Uint64(); num > r.execTop && r.s.blockApplied(last.Hash(), num) {
+			r.execTop, r.execHash = num, last.Hash()
+		}
+	}
 	// The cursor follows the executed head, or the top of the held S1 tail.
 	r.resetCursor()
+	if r.cursor <= blocks[0].Number64().Uint64() {
+		// The run moved nothing: counted like an insert without progress,
+		// so a cursor that keeps re-taking the same range ends the run at
+		// pipeStallTimeout instead of re-fetching it forever.
+		r.runsSinceProgress++
+	}
 	r.buf.dropBelow(r.cursor)
 	if knownBad {
 		r.s.noteCatchUpInvalid(pid)
@@ -557,7 +584,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 // insert executes blocks one per transaction, skipping blocks the live path
 // already applied (no double import). knownBad reports a run that starts with
 // a block of a branch already known bad.
-func (r *pipeRun) insert(blocks []block.IBlock) (imported int, knownBad bool, err error) {
+func (r *pipeRun) insert(blocks []block.IBlock, anchored bool) (imported int, knownBad bool, err error) {
 	todo := make([]block.IBlock, 0, len(blocks))
 	for _, b := range blocks {
 		if r.s.blockApplied(b.Hash(), b.Number64().Uint64()) {
@@ -571,7 +598,7 @@ func (r *pipeRun) insert(blocks []block.IBlock) (imported int, knownBad bool, er
 	if r.s.rejectBadBlock(r.ctx, todo[0]) {
 		return 0, true, nil
 	}
-	_, imported, err = r.s.insertCatchUpBlocks(r.ctx, todo, false)
+	_, imported, err = r.s.insertCatchUpBlocksMode(r.ctx, todo, false, anchored)
 	return imported, false, err
 }
 

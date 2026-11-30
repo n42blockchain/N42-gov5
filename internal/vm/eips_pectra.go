@@ -321,6 +321,13 @@ type DepositRequest struct {
 // DepositRequestSize is the size of a serialized deposit request
 const DepositRequestSize = 48 + 32 + 8 + 96 + 8 // 192 bytes
 
+// depositLogDataSize is the exact length of DepositEvent data (EIP-6110).
+const depositLogDataSize = 576
+
+// depositLogOffsets are the head offsets of pubkey, withdrawal_credentials,
+// amount, signature and index in DepositEvent data (EIP-6110).
+var depositLogOffsets = [5]uint64{160, 256, 320, 384, 512}
+
 // ParseDepositLog parses a deposit log into a DepositRequest
 func ParseDepositLog(topics []types.Hash, data []byte) (*DepositRequest, error) {
 	// Verify event signature
@@ -328,9 +335,18 @@ func ParseDepositLog(topics []types.Hash, data []byte) (*DepositRequest, error) 
 		return nil, errInvalidDepositLog
 	}
 
-	// Minimum data length check
-	if len(data) < 576 { // 5 * 32 (offsets) + minimum data
+	// EIP-6110: the log data is exactly the mainnet deposit contract's ABI
+	// encoding, 576 bytes with the five head offsets fixed; any other layout
+	// makes the block invalid.
+	if len(data) != depositLogDataSize {
 		return nil, errInvalidDepositLog
+	}
+	for i, want := range depositLogOffsets {
+		word := data[i*32 : i*32+32]
+		got, overflow := new(uint256.Int).SetBytes(word).Uint64WithOverflow()
+		if overflow || got != want {
+			return nil, errInvalidDepositLog
+		}
 	}
 
 	deposit := &DepositRequest{}

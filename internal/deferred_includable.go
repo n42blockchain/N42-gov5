@@ -26,6 +26,13 @@ import (
 // includability check; retry after the next import.
 var ErrDeferredParentNotApplied = errors.New("deferred execution: parent is not the applied head yet")
 
+// ErrMinerParentNotApplied: a leader build's parent is no longer the applied
+// head and its build is not on the miner tree -- typically a passive import
+// applied another block on top of the parent while the build ran. The build
+// is abandoned; consensus re-runs the leader gate (which aligns the applied
+// head to the same parent) and builds again.
+var ErrMinerParentNotApplied = errors.New("parent is not the applied head and its build is not on the tree")
+
 // CheckDeferredBlock is the follower's vote check under deferred execution,
 // run when a proposed block arrives and before it executes: the header's
 // execution fields are this node's result of the parent, and the block's

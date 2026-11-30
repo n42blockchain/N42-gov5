@@ -9,7 +9,6 @@ package sync
 
 import (
 	"context"
-	"os"
 	"runtime/debug"
 	"strings"
 	gosync "sync"
@@ -20,8 +19,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
+	"github.com/n42blockchain/N42/internal/p2p"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
+	"github.com/n42blockchain/N42/internal/testhooks"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/params"
 )
 
 // v11StreamQuota bounds concurrent serving streams of one class, per peer
@@ -135,20 +137,40 @@ func v11MarkUnsupported(pid peer.ID, proto string) {
 	v11Unsupported.until[string(pid)+proto] = time.Now().Add(time.Hour)
 }
 
-// peerSpeaks reports whether pid listed proto in identify and has not
-// refused it in the last hour.
-func peerSpeaks(h host.Host, pid peer.ID, proto string) bool {
-	if h == nil {
-		return false
-	}
+// v11Refused reports whether pid's multistream refused proto in the last hour.
+func v11Refused(pid peer.ID, proto string) bool {
 	v11Unsupported.mu.Lock()
 	until, marked := v11Unsupported.until[string(pid)+proto]
 	v11Unsupported.mu.Unlock()
-	if marked && time.Now().Before(until) {
+	return marked && time.Now().Before(until)
+}
+
+// peerSpeaks reports whether pid listed proto in identify and has not
+// refused it in the last hour.
+func peerSpeaks(h host.Host, pid peer.ID, proto string) bool {
+	if h == nil || v11Refused(pid, proto) {
 		return false
 	}
 	got, err := h.Peerstore().SupportsProtocols(pid, protocol.ID(proto))
 	return err == nil && len(got) > 0
+}
+
+// rangeV1Protocol is the full bodies_by_range/1 protocol id on p's encoding.
+func rangeV1Protocol(p p2p.EncodingProvider) string {
+	return p2p.RPCBodiesDataTopicV1 + p.Encoding().ProtocolSuffix()
+}
+
+// peerRefusesRange reports whether pid cannot serve range requests at all:
+// its multistream refused bodies_by_range/1 in the last hour and it does not
+// speak /2. Not a fault (§3.5): catch-up only skips it while the mark lasts.
+func peerRefusesRange(h host.Host, p p2p.EncodingProvider, pid peer.ID) bool {
+	return v11Refused(pid, rangeV1Protocol(p)) && !peerSpeaks(h, pid, syncwire.ProtocolBodiesByRangeV2)
+}
+
+// peerListsRange reports whether pid lists bodies_by_range/2 or /1 in
+// identify (§5.0 capability discovery); peer selection prefers such peers.
+func peerListsRange(h host.Host, p p2p.EncodingProvider, pid peer.ID) bool {
+	return peerSpeaks(h, pid, syncwire.ProtocolBodiesByRangeV2) || peerSpeaks(h, pid, rangeV1Protocol(p))
 }
 
 // openV11 opens a stream for proto, writes the framed request and closes
@@ -225,9 +247,29 @@ func (s *Service) v11Handlers() []v11Entry {
 // rangeServingEnabled reports whether this node serves range sync
 // (/rpc/bodies_by_range/1 and /2) and commit_qc/1. N42_SYNC_RANGE_SERVE=off
 // leaves those protocols unregistered, so peers must sync from another
-// client; it exists for mixed-client server tests and is on by default.
-func rangeServingEnabled() bool {
-	return os.Getenv("N42_SYNC_RANGE_SERVE") != "off"
+// client; it is a fault-injection hook for mixed-client server tests,
+// compiled in only with -tags testhooks and never admitted on chain 1144
+// (AM41). Serving is on by default.
+func (s *Service) rangeServingEnabled() bool {
+	return !testhooks.SyncRangeServeOff(s.chainID())
+}
+
+// chainID returns the chain id of the configured chain, or 0 when the chain
+// or its config cannot be read (a partial stand-in).
+func (s *Service) chainID() (id uint64) {
+	c, ok := s.cfg.chain.(interface{ Config() *params.ChainConfig })
+	if !ok {
+		return 0
+	}
+	defer func() {
+		if recover() != nil {
+			id = 0
+		}
+	}()
+	if cfg := c.Config(); cfg != nil && cfg.ChainID != nil && cfg.ChainID.IsUint64() {
+		return cfg.ChainID.Uint64()
+	}
+	return 0
 }
 
 // rangeServingProtocol reports whether proto is switched off by
@@ -237,11 +279,12 @@ func rangeServingProtocol(proto string) bool {
 }
 
 func (s *Service) registerV11Handlers() {
-	if !rangeServingEnabled() {
+	serving := s.rangeServingEnabled()
+	if !serving {
 		log.Warn("sync: range serving disabled (N42_SYNC_RANGE_SERVE=off): bodies_by_range/1, /2 and commit_qc/1 are not served")
 	}
 	for _, e := range s.v11Handlers() {
-		if !rangeServingEnabled() && rangeServingProtocol(e.proto) {
+		if !serving && rangeServingProtocol(e.proto) {
 			continue
 		}
 		s.registerV11(e.proto, e.maxReq, e.quota, e.h)

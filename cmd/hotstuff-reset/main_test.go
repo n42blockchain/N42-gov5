@@ -5,7 +5,30 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/n42blockchain/N42/internal/offlineguard/guardtest"
 )
+
+func TestGuardApply(t *testing.T) {
+	p1j := filepath.Join(t.TempDir(), "chaindata")
+	guardtest.MakeDatadir(t, p1j, 1, true)
+	p1 := filepath.Join(t.TempDir(), "chaindata")
+	guardtest.MakeDatadir(t, p1, 1, false)
+	old := filepath.Join(t.TempDir(), "chaindata")
+	guardtest.MakeDatadir(t, old, 0, true)
+	if err := guardApply(p1j, true); err == nil {
+		t.Fatal("Profile-1 validator not refused")
+	}
+	if err := guardApply(p1j, false); err != nil {
+		t.Fatalf("dry run refused: %v", err)
+	}
+	if err := guardApply(p1, true); err != nil {
+		t.Fatalf("Profile-1 without journal refused: %v", err)
+	}
+	if err := guardApply(old, true); err != nil {
+		t.Fatalf("non-Profile-1 refused: %v", err)
+	}
+}
 
 func TestValidateApplyFlags(t *testing.T) {
 	if err := validateApplyFlags(false, false, ""); err != nil {

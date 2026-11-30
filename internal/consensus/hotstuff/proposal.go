@@ -20,6 +20,10 @@ import (
 // onBlockReady is called when this node (as leader) has a block ready to propose.
 func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Hash) error {
 	view := e.roundState.CurrentView()
+	if !certViewValid(view) {
+		log.Error("hotstuff: view 2^64-1 reached, not proposing (AM34)", "block", blockHash.Hex()[:12])
+		return nil
+	}
 
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
 		// The build was triggered for an earlier view we led; by seal time the
@@ -27,6 +31,14 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		// never be proposed and the view can only time out.
 		log.Warn("hotstuff: sealed block dropped — not leader for current view",
 			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
+
+	// Profile 1: a member that may not produce in this view (entry not
+	// journalled, own Timeout sent, abstaining, at or below the floor) does
+	// not propose either -- the last gate after trigger, seal and push.
+	if reason := e.productionRefusedLocked(view); reason != "" {
+		noteProductionRefused(view, reason, "propose")
 		return nil
 	}
 
@@ -103,12 +115,54 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 
+	// AM38 item 6 at proposal time: on profile 1 every honest voter needs
+	// justify.view < header.view <= view, and the justify is the lock read
+	// NOW. The miner's re-proposal gate (ReproposalSuperseded) checked the
+	// lock when it chose to re-propose a sealed block, but a QC adopted
+	// since then -- a late Timeout HighQC re-certifying the parent at a
+	// view >= the block's header view -- moves the lock without rotating the
+	// view, and the re-proposal could then never be voted. Drop it, like
+	// the stale-parent check above: the phase stays WaitingForProposal, so a
+	// freshly sealed block for this view can still be proposed, and the
+	// miner's gate now reports the block superseded. The producer is asked
+	// once per view (OutputRebuild) for that fresh block, extending the
+	// lock's block; the phase check above admits only one proposal per view.
+	//
+	// Own proposals only (B1, B2, B3, E6, AM38 item 6 clarification): a
+	// profile-1 proposal for view carries a block this leader built and
+	// sealed itself -- leader(header.view) == leader(view), the header view
+	// in (justify view, view] -- for this view or an earlier view of its own
+	// tenure. A block sealed by another leader (a sibling it pushed) is never
+	// proposed: every honest voter refuses it (profile1HeaderViewInRange).
+	// A block whose header view this node never recorded was not sealed here
+	// (Seal records every own block) and is dropped too.
+	if e.profile1() {
+		headerView, known := e.profile1HeaderView(blockHash)
+		justifyView := e.roundState.LockedQC().View
+		if !known || !(justifyView < headerView && headerView <= view) || !e.profile1SameProposer(headerView, view) {
+			log.Warn("hotstuff: sealed block dropped — not this leader's own block in (justify view, view] (profile 1)",
+				"view", view, "block", blockHash.Hex()[:12], "headerView", headerView, "headerViewKnown", known,
+				"justifyView", justifyView)
+			metricProposalHeaderView.Inc()
+			if e.p1RebuildView != view {
+				e.p1RebuildView = view
+				return e.emit(EngineOutput{Type: OutputRebuild, View: view, Hash: e.roundState.LockedQC().BlockHash})
+			}
+			return nil
+		}
+	}
+
 	// The proposal is signed over the SAME message as a Round 1 vote
 	// (SigningMessage(view, blockHash)) and the leader immediately self-votes
 	// with it, so proposing IS a vote commitment. Journal it before anything is
 	// signed or broadcast; if the journal fails we must not propose at all —
 	// the view times out and another leader takes over, which is recoverable,
 	// whereas an unjournalled commitment is not.
+	if e.voteRefusedAfterTimeout(view, "propose") {
+		log.Warn("hotstuff: sealed block dropped — own timeout sent for this view (E7a) or AM43 vote floor",
+			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
 		return err
 	}
@@ -166,7 +220,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// microsecond timestamp also rides in "hotstuff view timing"'s us=...
 	// JSON (ProposalSent), this line exists for the case a view never
 	// commits (publishCommittedTiming only fires on commit).
-	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "tUs", now.UnixMicro())
+	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "justifyView", proposal.JustifyQC.View, "tUs", now.UnixMicro())
 
 	// Same-leader speculative build: with a leader tenure above one this
 	// node also leads view+1, and the vote-time hint never fires for its
@@ -207,6 +261,9 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 
 	if proposal.View != view {
 		return &ViewMismatchError{Current: view, Received: proposal.View}
+	}
+	if !certViewValid(view) {
+		return &InvalidQCError{View: view, Reason: errCertViewOverflow}
 	}
 
 	expectedLeader := e.LeaderForView(view, e.validatorSet())
@@ -293,9 +350,18 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		log.Debug("suppressing duplicate prepare vote", "view", view)
 		return nil
 	}
+	// E7a: no Round-1 vote in a view this node already sent a Timeout for.
+	// The block is still executed (above): it is typically re-proposed.
+	if e.voteRefusedAfterTimeout(view, "prepare") {
+		return nil
+	}
 
 	e.pendingProposals[view] = proposal.BlockHash
 	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+	if e.pendingJustifyViews == nil {
+		e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+	}
+	e.pendingJustifyViews[view] = proposal.JustifyQC.View
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
@@ -371,6 +437,9 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+		return false, nil
+	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
 		return false, err // abstain: the commitment is not durable
 	}
@@ -402,9 +471,16 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 		if parent, known := e.importedParents[pending]; !known || parent == (types.Hash{}) {
 			return false, nil
 		}
+		// AM38 item 6: justify.view < header.view <= view.
+		if !e.profile1HeaderViewInRange(view, pending) {
+			return false, nil
+		}
 	}
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
+	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a: pending vote dropped
+		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
 		return false, err // abstain: the commitment is not durable
@@ -432,6 +508,25 @@ func (e *ConsensusEngine) deferredAttested(blockHash types.Hash) bool {
 	return ok && parent != (types.Hash{}) && e.importedBlocks[parent]
 }
 
+// commitVoteAttested is the Round-2 gate: whether this node may send its
+// commit vote for blockHash. Outside profile 1 that is the block's import
+// (the early executed notice counts) or the deferred-execution attestation.
+//
+// Profile 1 (AM35): the block must be imported AND its write durable — the
+// early executed notice alone is not enough. Durability of the block covers
+// its ancestors: a block is executed and written only on top of its applied
+// parent (insertChain future-queues an unknown ancestor; the leader seal
+// checks the applied marker), every block's write is one chaindata MDBX
+// transaction holding block, state and applied marker, and profile 1 refuses
+// N42_MDBX_SYNC, so each commit is fsynced in order and a durable child
+// implies durable ancestors.
+func (e *ConsensusEngine) commitVoteAttested(blockHash types.Hash) bool {
+	if e.profile1() {
+		return e.importedBlocks[blockHash] && !e.notDurable[blockHash]
+	}
+	return e.importedBlocks[blockHash] || e.deferredAttested(blockHash)
+}
+
 // castHeldCommitVoteIfAttested fires a parked Round-2 vote once its block is
 // attested (imported, or checked with the parent imported). gate names which
 // caller/condition is releasing it -- "own-import" | "parent-import" |
@@ -441,7 +536,7 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 	if !e.twoPhaseVote || e.pendingCommitQC == nil || e.pendingCommitQC.BlockHash != blockHash {
 		return
 	}
-	if !e.importedBlocks[blockHash] && !e.deferredAttested(blockHash) {
+	if !e.commitVoteAttested(blockHash) {
 		return
 	}
 	held := e.pendingCommitQC
@@ -578,12 +673,18 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		log.Debug("suppressing duplicate commit vote", "view", view)
 		return nil
 	}
+	// E7a: no CommitVote in a view this node already sent a Timeout for;
+	// the QC is neither held for later nor used to move the lock here.
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
 
 	// Two-phase R2 gate: the CommitVote is the execution attestation — hold
 	// it until the block is imported locally, so a CommitQC still proves
 	// 2f+1 validators EXECUTED the block. onBlockImported re-enters this
 	// function with the held message once the import lands.
-	if e.twoPhaseVote && !e.importedBlocks[pqc.BlockHash] && !e.deferredAttested(pqc.BlockHash) {
+	// Profile 1 (AM35) also requires the block's write to be durable.
+	if e.twoPhaseVote && !e.commitVoteAttested(pqc.BlockHash) {
 		held := *pqc
 		e.pendingCommitQC = &held
 		if contentionDiagEnabled {
@@ -656,6 +757,12 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 	if !e.isMember() {
 		return nil // observer/removed nodes do not cast votes
 	}
+	// E7a: no Round-1 vote leaves after Timeout(view), a re-send included.
+	// A first send is already refused before its journal write; what reaches
+	// here refused is the repeat-timeout re-send.
+	if e.voteRefusedAfterTimeout(view, "resend") {
+		return nil
+	}
 	leader := e.LeaderForView(view, e.validatorSet())
 	voteMsg := e.voteSigningMessage(view, blockHash)
 	voteSig := e.secretKey.Sign(voteMsg)
@@ -705,9 +812,20 @@ func (e *ConsensusEngine) hintNextBuild(view ViewNumber, blockHash types.Hash) {
 // new import is always recorded (a stuck round re-imports the SAME hash, which
 // occupies one slot, so the recent-block window is never starved).
 func (e *ConsensusEngine) rememberImported(h types.Hash, parent types.Hash) {
+	e.rememberImportedAt(h, parent, false)
+}
+
+// rememberImportedAt is rememberImported with the notice's durability.
+// prePersist marks a block first learned from the early executed notice as
+// not yet durable (AM35); a later durable notice for it clears the mark. A
+// block already imported is never marked again: a durable notice is final.
+func (e *ConsensusEngine) rememberImportedAt(h types.Hash, parent types.Hash, prePersist bool) {
 	if e.importedBlocks[h] {
 		if parent != (types.Hash{}) {
 			e.importedParents[h] = parent // backfill if the first notify lacked it
+		}
+		if !prePersist {
+			delete(e.notDurable, h)
 		}
 		return
 	}
@@ -716,8 +834,12 @@ func (e *ConsensusEngine) rememberImported(h types.Hash, parent types.Hash) {
 		e.importedFIFO = e.importedFIFO[1:]
 		delete(e.importedBlocks, oldest)
 		delete(e.importedParents, oldest)
+		delete(e.notDurable, oldest)
 	}
 	e.importedBlocks[h] = true
+	if prePersist {
+		e.notDurable[h] = true
+	}
 	if parent != (types.Hash{}) {
 		e.importedParents[h] = parent
 	}
@@ -754,9 +876,17 @@ func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) 
 	return true
 }
 
-// onBlockImported handles the BlockImported event and verifies DA commitment.
+// onBlockImported handles a durable BlockImported event and verifies the DA
+// commitment.
 func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash) error {
-	e.rememberImported(blockHash, parentHash)
+	return e.onBlockImportedAt(blockHash, actualTxRoot, parentHash, false)
+}
+
+// onBlockImportedAt is onBlockImported with the notice's durability:
+// prePersist is set by the early executed notice, which may release the
+// prepare vote but, on profile 1, never the commit vote (AM35).
+func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash, prePersist bool) error {
+	e.rememberImportedAt(blockHash, parentHash, prePersist)
 
 	// Baby Raptr DA verification: compare the proposal's TxRootHash with
 	// the actual transaction root computed during block import.
@@ -811,6 +941,9 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 		!e.roundState.HasVotedInView(view) && !e.profile1() {
 		if !e.extendsJustify(view, blockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+			return nil
 		}
 		if err := e.journalPrepareVote(view, blockHash); err != nil {
 			return err // abstain: the commitment is not durable

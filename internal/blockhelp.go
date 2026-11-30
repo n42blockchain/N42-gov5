@@ -283,9 +283,8 @@ func ProcessPragueBlockStart(chainConfig *params.ChainConfig, ibs *state.IntraBl
 	return ProcessPragueBlockStartWithWriter(chainConfig, ibs, header, state.NewNoopWriter())
 }
 
-// ProcessPragueBlockStartWithWriter is ProcessPragueBlockStart finalizing its
-// writes through writer, for callers that persist state through the
-// finalize journal (replay).
+// ProcessPragueBlockStartWithWriter is ProcessPragueBlockStart finalizing the
+// EIP-2935 write through the supplied writer.
 func ProcessPragueBlockStartWithWriter(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, writer state.StateWriter) error {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil

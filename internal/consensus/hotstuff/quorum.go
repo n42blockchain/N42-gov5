@@ -330,6 +330,19 @@ func (tc *TimeoutCollector) verifyPending(vs *ValidatorSet, message []byte) []Va
 	return bad
 }
 
+// VerifiedTimeoutCount verifies the pending timeouts (verifyPending) and
+// returns how many collected timeouts carry a verified signature.
+func (tc *TimeoutCollector) VerifiedTimeoutCount(vs *ValidatorSet, message []byte) int {
+	tc.verifyPending(vs, message)
+	n := 0
+	for idx := range tc.timeouts {
+		if tc.verified[idx] {
+			n++
+		}
+	}
+	return n
+}
+
 // TimeoutCount returns the number of collected timeouts.
 func (tc *TimeoutCollector) TimeoutCount() int {
 	return len(tc.timeouts)
@@ -457,6 +470,9 @@ func (tc *TimeoutCollector) buildTC(
 	}, nil
 }
 
+// errCertViewOverflow is the AM34 refusal of a certificate for MaxCertView.
+const errCertViewOverflow = "view 2^64-1 is not certifiable (AM34)"
+
 // VerifyQC verifies a QuorumCertificate (Round 1 prepare) against the validator set.
 func VerifyQC(qc *QuorumCertificate, vs *ValidatorSet) error {
 	msg := SigningMessage(qc.View, qc.BlockHash)
@@ -486,6 +502,9 @@ func VerifyTC(tc *TimeoutCertificate, vs *ValidatorSet) error {
 }
 
 func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte) error {
+	if !certViewValid(tc.View) {
+		return &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
+	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(tc.Signers) {
@@ -530,6 +549,9 @@ func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte
 
 // verifyAggregateSignature is a shared helper for verifying QC aggregate signatures.
 func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message []byte, certKind string) error {
+	if !certViewValid(qc.View) {
+		return &InvalidQCError{View: qc.View, Reason: errCertViewOverflow}
+	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(qc.Signers) {

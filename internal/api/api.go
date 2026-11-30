@@ -51,6 +51,7 @@ import (
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
@@ -385,6 +386,14 @@ func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.
 		return nil
 	}
 
+	// Deferred catch-up history (--sync.defer-history): until the background
+	// backfill completes, changesets or index entries are missing for a range
+	// of blocks, and any as-of lookup below the head may need one of them.
+	if err := historyGapRefusal(tx, *blockNr); err != nil {
+		log.Debug("historical state refused", "block", *blockNr, "err", err)
+		return nil
+	}
+
 	// Same rule, different cause: with N42_NO_HISTORY_INDEX the inverted index
 	// is not being written, so NewPlainState cannot resolve a past height and
 	// would answer from whatever PlainState currently holds — the wrong value,
@@ -423,6 +432,49 @@ func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.
 
 	stateReader := state.NewPlainState(tx, *blockNr+1)
 	return state.New(stateReader)
+}
+
+// historyGapRefusal returns changeset.ErrHistoryNotYetAvailable for a query
+// below the head while deferred catch-up history is being backfilled. The head
+// is read through tx, the same snapshot as the gap.
+func historyGapRefusal(tx kv.Tx, blockNr uint64) error {
+	gap, err := changeset.ReadHistoryGap(tx)
+	if err != nil {
+		return err
+	}
+	if !gap.Active {
+		return nil
+	}
+	head := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
+	if head != nil && blockNr >= *head {
+		return nil // latest reads PlainState, which is complete
+	}
+	return fmt.Errorf("%w: block %d (deferred catch-up history %d-%d is being backfilled)",
+		changeset.ErrHistoryNotYetAvailable, blockNr, gap.From, gap.To)
+}
+
+// plainStateGapRefusal is historyGapRefusal for a state.NewPlainState(tx, h)
+// reader, which reads the state as of the end of block h-1.
+func plainStateGapRefusal(tx kv.Tx, h uint64) error {
+	if h > 0 {
+		h--
+	}
+	return historyGapRefusal(tx, h)
+}
+
+// StateUnavailableError explains a nil State: it returns the deferred-history
+// refusal for blockNrOrHash, or nil when State was nil for another reason
+// (those keep their existing null result).
+func (n *API) StateUnavailableError(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) error {
+	_, blockHash, err := rpchelper.GetCanonicalBlockNumber(blockNrOrHash, tx)
+	if err != nil {
+		return nil
+	}
+	blockNr := rawdb.ReadHeaderNumber(tx, blockHash)
+	if blockNr == nil {
+		return nil
+	}
+	return historyGapRefusal(tx, *blockNr)
 }
 
 // deferredRefusesQuery decides whether the deferred-index gate refuses a query.
@@ -671,7 +723,7 @@ func (s *BlockChainAPI) GetBalance(ctx context.Context, address avmcommon.Addres
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	balance := state.GetBalance(*avmtypes.ToastAddress(&address))
 	return (*hexutil.Big)(balance.ToBig()), nil
@@ -738,7 +790,7 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	code := state.GetCode(*avmtypes.ToastAddress(&address))
 	return code, nil
@@ -747,6 +799,8 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 // GetStorageAt returns the storage from the state at the given address, key and
 // block number. The rpc.LatestBlockNumber and rpc.PendingBlockNumber metadata block
 // numbers are also allowed.
+// The value is 32-byte, zero-padded DATA as the execution-apis spec requires
+// (a zero slot is 0x000...000, not "0x").
 func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address, key string, blockNrOrHash jsonrpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	tx, err := s.api.db.BeginRo(ctx)
 	if err != nil {
@@ -756,12 +810,13 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	var va uint256.Int
 	k := types.HexToHash(key)
 	state.GetState(address, &k, &va)
-	return va.Bytes(), nil
+	b32 := va.Bytes32()
+	return b32[:], nil
 }
 
 // GetStorageValues returns multiple storage values for a contract in a single call.
@@ -789,6 +844,9 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 
 	ibs := s.api.State(tx, bnOrHash)
 	if ibs == nil {
+		if err := s.api.StateUnavailableError(tx, bnOrHash); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("state not available")
 	}
 
@@ -983,6 +1041,9 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 
 	ibs := api.State(tx, blockNrOrHash)
 	if ibs == nil {
+		if err := api.StateUnavailableError(tx, blockNrOrHash); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("cannot load state")
 	}
 	if concreteState, ok := ibs.(*state.IntraBlockState); ok {
@@ -1165,6 +1226,9 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 		defer tx.Rollback()
 		statedb := n.State(tx, blockNrOrHash)
 		if statedb == nil {
+			if err := n.StateUnavailableError(tx, blockNrOrHash); err != nil {
+				return 0, err
+			}
 			return 0, errors.New("cannot load stateDB")
 		}
 		balance := statedb.GetBalance(*avmtypes.ToastAddress(args.From)) // from

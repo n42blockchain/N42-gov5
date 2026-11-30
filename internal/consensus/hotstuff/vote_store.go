@@ -187,7 +187,23 @@ func (s *Service) openVoteStore() (retErr error) {
 	}); err != nil {
 		return err
 	}
+	// AM43 rule 5: a partial consensus store refuses to start; only an absent
+	// store counts as "no journal". A vote store left in the datadir while
+	// chaindata has no marker (chaindata wiped or replaced) is the journal of
+	// this key, not something to ignore.
+	present := false
+	if s.voteStorePath != "" {
+		if _, err := os.Stat(s.voteStorePath); err == nil {
+			present = true
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("independent vote store %s unreadable: %w", s.voteStorePath, err)
+		}
+	}
 	if !marked && !s.voteStoreRequested {
+		if present {
+			return fmt.Errorf("independent vote store %s exists but chaindata does not reference it: "+
+				"refusing to start without the journal (set N42_SEPARATE_VOTE_DB=1 to reconcile it, AM43 rule 5)", s.voteStorePath)
+		}
 		return nil
 	}
 	if s.voteStorePath == "" || len(s.voteStoreBinding) == 0 {
@@ -195,6 +211,11 @@ func (s *Service) openVoteStore() (retErr error) {
 	}
 	if marked && !bytes.Equal(marker, s.voteStoreBinding) {
 		return fmt.Errorf("vote store marker identity mismatch")
+	}
+	if marked && !present {
+		// Opening would create an empty store and hide the loss.
+		return fmt.Errorf("chaindata references independent vote store %s but it is missing: "+
+			"refusing to start (AM43 rule 5)", s.voteStorePath)
 	}
 	db, err := mdbx.NewMDBX(log.New()).Path(s.voteStorePath).MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{modules.HotStuffState: kv.TableCfgItem{}} }).Open(s.ctx)

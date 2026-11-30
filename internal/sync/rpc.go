@@ -28,7 +28,7 @@ func (s *Service) registerRPCHandlers() {
 	s.registerRPC(p2p.RPCStatusTopicV1, s.statusRPCHandler)
 	s.registerRPC(p2p.RPCGoodByeTopicV1, s.goodbyeRPCHandler)
 	s.registerRPC(p2p.RPCPingTopicV1, s.pingHandler)
-	if rangeServingEnabled() {
+	if s.rangeServingEnabled() {
 		s.registerRPC(p2p.RPCBodiesDataTopicV1, s.bodiesByRangeRPCHandler)
 	}
 

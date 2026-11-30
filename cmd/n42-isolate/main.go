@@ -16,6 +16,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -43,6 +44,10 @@ func main() {
 	dump := flag.String("dump", `C:/tmp/dirty157.gob`, "dirty-set dump")
 	flag.Parse()
 
+	if err := refuseProfile1(*dir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	f, err := os.Open(*dump)
 	ck(err, "open dump")
 	var d commitment.DirtyDump
@@ -132,4 +137,9 @@ func main() {
 	} else {
 		fmt.Println(">>> per-account ALL OK → whole-tree divergence is CROSS-account (shared cursor)")
 	}
+}
+
+// refuseProfile1 is the AM41 offline-rollback guard; it runs before any write.
+func refuseProfile1(dir string) error {
+	return offlineguard.RefuseOnProfile1(dir, "n42-isolate")
 }

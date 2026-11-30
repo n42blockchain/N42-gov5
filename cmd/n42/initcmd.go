@@ -105,15 +105,9 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 		utils.Fatalf("Must supply path to genesis JSON file")
 	}
 
-	file, err := os.Open(genesisPath)
+	genesis, err := readInitGenesisFile(genesisPath)
 	if err != nil {
-		utils.Fatalf("Failed to read genesis file: %v", err)
-	}
-	defer file.Close()
-
-	genesis := new(conf.Genesis)
-	if err := json.NewDecoder(file).Decode(genesis); err != nil {
-		utils.Fatalf("invalid genesis file: %v", err)
+		utils.Fatalf("%v", err)
 	}
 	if genesis.Config.IsProfile1() {
 		// Profile 1: the genesis file is the only source (P3). Report every
@@ -150,6 +144,26 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 		utils.Fatalf("Failed to validate datadir network binding: %v", err)
 	}
 	return genesis, preset
+}
+
+// readInitGenesisFile reads and parses the genesis file of init. A Profile-1
+// genesis whose extraData is not the configDigest of its config is refused
+// here, before any datadir is opened (AM39).
+func readInitGenesisFile(path string) (*conf.Genesis, error) {
+	file, err := os.Open(path) // #nosec G304 -- operator-supplied genesis path
+	if err != nil {
+		return nil, fmt.Errorf("failed to read genesis file: %w", err)
+	}
+	defer file.Close()
+
+	genesis := new(conf.Genesis)
+	if err := json.NewDecoder(file).Decode(genesis); err != nil {
+		return nil, fmt.Errorf("invalid genesis file: %w", err)
+	}
+	if err := genesis.CheckProfile1ConfigDigest(); err != nil {
+		return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+	}
+	return genesis, nil
 }
 
 func resolveInitNetworkPreset(cliCtx *cli.Context, chainCfg *params.ChainConfig) (params.NetworkPreset, error) {

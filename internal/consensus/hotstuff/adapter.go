@@ -110,6 +110,9 @@ type HotStuff struct {
 
 	// Caches
 	signatures *lru.ARCCache
+	// p1QCs holds profile-1 header CommitQC signatures already verified
+	// (header_prewarm.go); nil disables it.
+	p1QCs *lru.ARCCache
 
 	// Core consensus engine (nil until Start() is called with validator set)
 	engine       *ConsensusEngine
@@ -166,6 +169,7 @@ func New(config *params.HotStuffConfig, chainConfig *params.ChainConfig) *HotStu
 	// NewARC only fails for invalid capacities. This adapter uses a fixed
 	// positive constant, so there is no meaningful runtime recovery path here.
 	signatures, _ := lru.NewARC(inmemorySignatures)
+	p1QCs, _ := lru.NewARC(inmemoryP1QCs)
 
 	conf := config
 	if conf == nil {
@@ -181,6 +185,7 @@ func New(config *params.HotStuffConfig, chainConfig *params.ChainConfig) *HotStu
 		ctx:         ctx,
 		cancel:      cancel,
 		signatures:  signatures,
+		p1QCs:       p1QCs,
 		outputCh:    make(chan EngineOutput, 1024),
 	}
 }
@@ -949,6 +954,10 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
 	}
+	// Profile 1: no seal for a view this member may not vote in.
+	if view, refused := h.productionRefusedFor(header, "seal"); refused {
+		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not vote in", view)
+	}
 
 	// Sign the seal hash with BLS.
 	sealDigest := h.SealHash(b.Header())
@@ -981,6 +990,15 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}
 
 	sealed := b.WithSeal(sealedHeader)
+	// AM38 item 6: record the header view of this node's own sealed block,
+	// so onBlockReady can refuse to propose it once the lock reaches it.
+	if h.chainConfig.IsProfile1() {
+		if ce := h.Engine(); ce != nil {
+			if view, _, _, derr := decodeProfile1Extra(sealedHeader.Extra); derr == nil {
+				ce.noteProfile1HeaderView(sealedHeader.Hash(), view)
+			}
+		}
+	}
 
 	// Deliver the sealed block to the miner's resultLoop. The Proposal is NOT
 	// started here — it is started from resultLoop via NotifyBlockSealed, AFTER
@@ -997,6 +1015,41 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}()
 
 	return nil
+}
+
+// productionRefusedFor reports whether the engine refuses production for the
+// view header's extra-data names (ProductionRefused), counting the refusal
+// under stage. A header whose view does not decode is not judged here.
+func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (ViewNumber, bool) {
+	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+		return 0, false
+	}
+	ce := h.Engine()
+	if ce == nil || header == nil {
+		return 0, false
+	}
+	view, err := ExtractViewFromExtra(header.(*block.Header).Extra)
+	if err != nil {
+		return 0, false
+	}
+	reason := ce.ProductionRefused(view)
+	if reason == "" {
+		return view, false
+	}
+	noteProductionRefused(view, reason, stage)
+	return view, true
+}
+
+// SealedPushRefused implements the miner's push gate: on profile 1 a sealed
+// block is neither written nor pushed nor proposed once this member may not
+// vote in the view its header names (it timed out in that view, or abstains
+// under AM43, between Seal and the push).
+func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
+	if _, ok := header.(*block.Header); !ok {
+		return false
+	}
+	_, refused := h.productionRefusedFor(header, "push")
+	return refused
 }
 
 // NotifyBlockPersisted records a fresh local block only after WriteBlockWithState

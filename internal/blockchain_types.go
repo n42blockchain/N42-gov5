@@ -88,9 +88,9 @@ var (
 // =============================================================================
 
 var (
-	headBlockGauge        = prometheus.GetOrCreateCounter("chain_head_block", true)
+	headBlockGauge = prometheus.GetOrCreateCounter("chain_head_block", true)
 	// n42_head_number is the profile-1 J2 common metric: the canonical head block number.
-	n42HeadNumberGauge = prometheus.GetOrCreateCounter("n42_head_number", true)
+	n42HeadNumberGauge    = prometheus.GetOrCreateCounter("n42_head_number", true)
 	headGasUsedGauge      = prometheus.GetOrCreateCounter("chain_head_gas_used", true)
 	headGasLimitGauge     = prometheus.GetOrCreateCounter("chain_head_gas_limit", true)
 	headTransactionsGauge = prometheus.GetOrCreateCounter("chain_head_transactions", true)
@@ -158,6 +158,12 @@ type BlockChain struct {
 	// badSiblings: blocks this process failed to validate (see markBadSibling).
 	badSiblingsMu sync.RWMutex
 	badSiblings   map[types.Hash]struct{}
+
+	// catchUpHistDefer counts range catch-up imports in flight that asked
+	// for deferred history (see DeferHistoryForCatchUp).
+	catchUpHistDefer      atomic.Int32
+	catchUpDeferHistoryOn atomic.Bool
+	catchUpHistDeferEnd   atomic.Int64 // unix nanos of the last deferral release
 
 	chainConfig  *params.ChainConfig
 	ctx          context.Context
@@ -232,6 +238,14 @@ type BlockChain struct {
 	qmdbHistoryReseed    bool
 	qmdbHistoryActive    atomic.Bool
 
+	// Range catch-up pipelining (catchup_pipeline.go): the switch
+	// (--sync.catchup-pipeline, default off), and the barrier a failed tree
+	// reload after a failed pipelined write leaves until a reload succeeds.
+	catchUpPipe          atomic.Bool
+	catchUpPipeReloadBad atomic.Bool
+	catchUpPipeBatch     atomic.Int32
+	catchUpCoalesce      atomic.Bool
+
 	// S11 diagnostics (N42_BUILD_STALL_DIAG=1 only; see docs/QS_BLOCK_TIME_BUDGET.md
 	// 6by). buildStallLockWaitNs accumulates the time AlignAppliedBranch and
 	// InsertChainAuthorized spend blocked on bc.lock -- the mutex both the
@@ -264,12 +278,15 @@ type BlockChain struct {
 	// futureGate: optional sync-mode hold on future-queue retries
 	// (SetFutureInsertGate, sync S5 Range handover).
 	futureGate         futureInsertGate
+	// futureHook (AM42) is told about each block the future queue inserted,
+	// so the sync layer can notify consensus and run the profile-1 check.
+	futureHook atomic.Pointer[func(block.IBlock)]
 	futureQueuePassive bool
 
 	procInterrupt int32
 	futureBlocks  *lru.Cache[types.Hash, *block.Block]
-	receiptCache  *lru.Cache[types.Hash, []*block.Receipt]
-	blockCache    *lru.Cache[types.Hash, *block.Block]
+	receiptCache  *receiptsCache
+	blockCache    *blockLRU
 	// executedHints: under deferred execution, the result the leader's build
 	// computed for a block it sealed, taken by that block's write
 	// (RememberExecutedResult / takeExecutedResultHint).

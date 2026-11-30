@@ -64,29 +64,8 @@ func (v *BlockValidator) ValidateBody(b block.IBlock) error {
 		return err
 	}
 
-	// Check Signature valid
-	vfs := b.Body().Verifier()
-	addrs := make([]types.Address, len(vfs))
-	ss := make([]bls.PublicKey, len(vfs))
-	for i, p := range vfs {
-		addrs[i] = p.Address
-		blsP, err := bls.PublicKeyFromBytes(p.PublicKey[:])
-		if err != nil {
-			return err
-		}
-		ss[i] = blsP
-	}
-
-	// APoS aggregate signature verification (skip for HotStuff — it uses
-	// per-block BLS seal in extra-data, not header.Signature aggregate).
-	if v.config.IsBeijing(blockNumber.Uint64()) && v.config.Consensus.UsesBeijingAggregateBodySignature() {
-		// Signature verification now uses ConsensusEvidence table.
-		// Legacy APoS signature was in Header.Signature (removed).
-		// TODO: read from ConsensusEvidence table and verify.
-		_ = b.Header()
-		if false { // skip legacy sig verification — signature moved to ConsensusEvidence table
-			return errors.New("aggregate signature verification failed")
-		}
+	if err := v.validateBodySignatures(b, blockNumber.Uint64()); err != nil {
+		return err
 	}
 
 	// Check whether the block's known, and if not, that it's linkable
@@ -95,20 +74,9 @@ func (v *BlockValidator) ValidateBody(b block.IBlock) error {
 	}
 
 	blockNum := blockNumber.Uint64()
-	txHash := block.TxRootAt(b.Transactions(), b.Time())
-	if txHash != b.TxHash() {
-		return fmt.Errorf("transaction root hash mismatch: have %x, want %x", txHash, b.TxHash())
+	if err := v.validateBodyTxs(b, blockNum); err != nil {
+		return err
 	}
-	if v.config.IsProfile1() {
-		// Standard Profile 1: a block carrying a type outside 0, 1, 2, 4
-		// is invalid (C1-C4).
-		for i, tx := range b.Transactions() {
-			if err := CheckProfile1TxType(v.config, tx.Type()); err != nil {
-				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
-			}
-		}
-	}
-
 	if blockNum == 0 {
 		return nil
 	}
@@ -130,6 +98,66 @@ func (v *BlockValidator) ValidateBody(b block.IBlock) error {
 			return nil
 		}
 		return ErrPrunedAncestor
+	}
+	return nil
+}
+
+// ValidateBodyContent runs ValidateBody's checks of the block's own content
+// (verifier keys, transaction root, profile-1 transaction types) without the
+// known-block and ancestor lookups, which a range catch-up pipeline answers
+// itself while the parent's write is in flight.
+func (v *BlockValidator) ValidateBodyContent(b block.IBlock) error {
+	blockNumber, err := requireBlockNumber(b, "block number unavailable")
+	if err != nil {
+		return err
+	}
+	if err := v.validateBodySignatures(b, blockNumber.Uint64()); err != nil {
+		return err
+	}
+	return v.validateBodyTxs(b, blockNumber.Uint64())
+}
+
+func (v *BlockValidator) validateBodySignatures(b block.IBlock, blockNum uint64) error {
+	// Check Signature valid
+	vfs := b.Body().Verifier()
+	addrs := make([]types.Address, len(vfs))
+	ss := make([]bls.PublicKey, len(vfs))
+	for i, p := range vfs {
+		addrs[i] = p.Address
+		blsP, err := bls.PublicKeyFromBytes(p.PublicKey[:])
+		if err != nil {
+			return err
+		}
+		ss[i] = blsP
+	}
+
+	// APoS aggregate signature verification (skip for HotStuff — it uses
+	// per-block BLS seal in extra-data, not header.Signature aggregate).
+	if v.config.IsBeijing(blockNum) && v.config.Consensus.UsesBeijingAggregateBodySignature() {
+		// Signature verification now uses ConsensusEvidence table.
+		// Legacy APoS signature was in Header.Signature (removed).
+		// TODO: read from ConsensusEvidence table and verify.
+		_ = b.Header()
+		if false { // skip legacy sig verification — signature moved to ConsensusEvidence table
+			return errors.New("aggregate signature verification failed")
+		}
+	}
+	return nil
+}
+
+func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error {
+	txHash := block.TxRootAt(b.Transactions(), b.Time())
+	if txHash != b.TxHash() {
+		return fmt.Errorf("transaction root hash mismatch: have %x, want %x", txHash, b.TxHash())
+	}
+	if v.config.IsProfile1() {
+		// Standard Profile 1: a block carrying a type outside 0, 1, 2, 4
+		// is invalid (C1-C4).
+		for i, tx := range b.Transactions() {
+			if err := CheckProfile1TxType(v.config, tx.Type()); err != nil {
+				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
+			}
+		}
 	}
 	return nil
 }

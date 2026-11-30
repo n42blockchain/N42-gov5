@@ -63,7 +63,7 @@ func runRebuildMPT(cliCtx *cli.Context) error {
 	kv.ChaindataTablesCfg = modules.N42TableCfg
 
 	db, err := mdbx.NewMDBX(logger).
-		Path(dataDir+"/chaindata").
+		Path(dataDir + "/chaindata").
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
 		MapSize(4 * datasize.TB).
 		Open(ctx)
@@ -164,18 +164,9 @@ func runRebuildMPT(cliCtx *cli.Context) error {
 			if err != nil {
 				return err
 			}
-			if len(k) < 52 {
-				continue
-			}
-			var addr types.Address
-			copy(addr[:], k[:20])
-			var slot types.Hash
-			if len(k) == 54 {
-				copy(slot[:], k[22:54])
-			} else if len(k) >= 60 {
-				copy(slot[:], k[28:60])
-			} else {
-				continue
+			addr, slot, ok := modules.SplitPlainStorageKey(k)
+			if !ok {
+				return fmt.Errorf("rebuild-mpt: storage key %x has length %d, want 52", k, len(k))
 			}
 			val := new(uint256.Int)
 			if len(v) > 0 {
@@ -245,4 +236,3 @@ func runRebuildMPT(cliCtx *cli.Context) error {
 
 	return nil
 }
-

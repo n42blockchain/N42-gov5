@@ -108,11 +108,24 @@ func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
 // Service is responsible for handling all runtime p2p related operations as the
 // main entry point for network messages.
 type Service struct {
+	// statusKick: a catchUpOnStatus kicker is running (rpc_status.go).
+	statusKick atomic.Bool
+	// catchUpPrefetch: the window fetched ahead of the import (catchup_prefetch.go).
+	catchUpPrefetch catchUpPrefetcher
+	// catchUpWindowCut: the height above the full window below its target
+	// that the current catch-up round's last response imported, 0 if none
+	// (owner goroutine only, rpc_catchup.go).
+	catchUpWindowCut uint64
+
 	// deferredPending: pushed blocks whose deferred-execution check must run
 	// again once their parent is applied (keyed by parent hash).
 	deferredMu       sync.Mutex
 	deferredPending  map[types.Hash][]block.IBlock
 	deferredAttempts map[types.Hash]int
+
+	// catchUpRunner replaces one catch-up pass in tests (nil in production);
+	// it reports whether a pass ran.
+	catchUpRunner func(target uint64) bool
 
 	// p1Verdicts: final deferred-check verdicts on a profile-1 chain
 	// (profile1_vote_check.go).
@@ -183,6 +196,9 @@ type Service struct {
 	// anchors is the S1 anchor book: authenticated hashes, the parent-link
 	// skeleton and the held unanchored tail (anchor_book.go).
 	anchors anchorBook
+	// commitQCAnchorOverride replaces the commit_qc/1 network exchange
+	// (request + strict QC verification) in tests; nil in production.
+	commitQCAnchorOverride commitQCAnchorFn
 	// catchUpBook remembers per-peer catch-up failures, back-off and latency.
 	catchUpBook catchUpPeerBook
 	// syncModes is the S5 Live/Range mode machine and rangeEnd the highest
@@ -252,6 +268,10 @@ func (s *Service) RegisterHandlers() {
 
 // Start begins periodic sync maintenance tasks. Call AFTER p2p.Start().
 func (s *Service) Start() {
+	// AM42: blocks the chain's future queue inserts reach consensus too.
+	if h, ok := s.cfg.chain.(interface{ SetFutureInsertHook(func(block.IBlock)) }); ok {
+		h.SetFutureInsertHook(s.onFutureInserted)
+	}
 	if PipelineOn() {
 		// S5 handover: the chain's future queue leaves Range-owned heights
 		// to the sync importer.

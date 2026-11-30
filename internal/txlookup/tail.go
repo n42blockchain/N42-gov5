@@ -58,17 +58,27 @@ func NewTail() *Tail {
 
 // Add records a block's transaction hashes, in the block's own order.
 //
-// A block that is not the immediate successor of the last one resets the tail:
-// the tail's whole value is that it covers a contiguous range, so a gap would
-// make "not in the tail" stop meaning "older than the tail" and lookups would
+// A block past the immediate successor of the last one resets the tail: the
+// tail's whole value is that it covers a contiguous range, so a gap would make
+// "not in the tail" stop meaning "older than the tail" and lookups would
 // silently fall through to segments that do not have it either.
+//
+// A block at a height the tail already holds replaces that height and every
+// one above it: a repeated add is idempotent and a re-org re-indexes from the
+// fork, both without dropping the older, still unsealed blocks. A block below
+// the tail is ignored: that height is sealed (or in the table) already, and
+// resetting to it would lose every unsealed block the tail holds.
 func (t *Tail) Add(number uint64, hashes []types.Hash) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if len(t.blocks) == 0 {
 		t.firstBlock = number
-	} else if number != t.firstBlock+uint64(len(t.blocks)) {
+	} else if next := t.firstBlock + uint64(len(t.blocks)); number < t.firstBlock {
+		return
+	} else if number < next {
+		t.truncateFrom(number)
+	} else if number > next {
 		t.reset()
 		t.firstBlock = number
 	}
@@ -79,6 +89,23 @@ func (t *Tail) Add(number uint64, hashes []types.Hash) {
 	for _, h := range held {
 		t.byHash[h] = number
 	}
+}
+
+// truncateFrom drops the blocks at number and above; number must lie inside
+// the held range.
+func (t *Tail) truncateFrom(number uint64) {
+	keep := int(number - t.firstBlock)
+	for i := keep; i < len(t.blocks); i++ {
+		n := t.firstBlock + uint64(i)
+		for _, h := range t.blocks[i] {
+			if t.byHash[h] == n {
+				delete(t.byHash, h)
+			}
+		}
+		t.txCount -= len(t.blocks[i])
+		t.blocks[i] = nil
+	}
+	t.blocks = t.blocks[:keep]
 }
 
 func (t *Tail) reset() {

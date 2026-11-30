@@ -81,7 +81,7 @@ func (s *Service) haltDropsOutput(output EngineOutput) bool {
 		return false
 	}
 	switch output.Type {
-	case OutputBroadcast, OutputSendToValidator, OutputSpeculativeBuild:
+	case OutputBroadcast, OutputSendToValidator, OutputSpeculativeBuild, OutputRebuild:
 		return true
 	}
 	return false

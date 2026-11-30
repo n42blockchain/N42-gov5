@@ -101,6 +101,44 @@ type siblingLookup interface {
 	BadSibling(hash types.Hash) bool
 }
 
+// reproposalGate is implemented by the HotStuff engine (AM38 item 6): a
+// profile-1 vote needs justify.view < header.view <= proposal.view, and a
+// re-proposal keeps its old header, so once the lock (the justify the
+// proposal will carry) reaches the sealed block's header view, re-proposing
+// it can never be voted. The leader then proposes the fresh block instead.
+type reproposalGate interface {
+	ReproposalSuperseded(header block.IHeader) bool
+}
+
+// reproposalSuperseded reports whether re-proposing blk would fail the
+// header-view range rule; false when the engine has no such rule.
+func (w *worker) reproposalSuperseded(blk block.IBlock) bool {
+	g, ok := w.engine.(reproposalGate)
+	return ok && g.ReproposalSuperseded(blk.Header())
+}
+
+// sealedPushGate is implemented by the HotStuff engine: on profile 1 a member
+// that may not vote in the view a sealed block's header names (AM43
+// abstention, E7a own Timeout sent) must not push or propose that block, nor
+// re-push another block in its place.
+type sealedPushGate interface {
+	SealedPushRefused(header block.IHeader) bool
+}
+
+// ownViewProposer is implemented by the HotStuff engine: on profile 1 a
+// leader proposes only a block it built and sealed itself (B1, B2, B3, E6),
+// so lowest-hash sibling convergence is off there.
+type ownViewProposer interface {
+	OwnViewProposalsOnly() bool
+}
+
+// siblingConvergenceOff reports whether the engine forbids re-proposing
+// another leader's block.
+func (w *worker) siblingConvergenceOff() bool {
+	p, ok := w.engine.(ownViewProposer)
+	return ok && p.OwnViewProposalsOnly()
+}
+
 // leaderAware is implemented by leader-driven consensus engines (HotStuff) so
 // the miner can gate block production on leadership.
 type leaderAware interface {
@@ -319,6 +357,11 @@ type worker struct {
 	specTask       *task
 	specParent     types.Hash
 	activeSpecWork atomic.Pointer[newWorkReq]
+	// leaderBuildFailed, when set, is told about a leader (non-speculative,
+	// parent-pinned) build abandoned because its parent stopped being the
+	// applied head mid-build, so consensus can re-run its leader gate and
+	// build again within the view. Must not block.
+	leaderBuildFailed atomic.Pointer[func(parent types.Hash, err error)]
 
 	// sealedOnParent records the FIRST block this node sealed on a given parent
 	// (keyed by parentHash). A leader re-elected across several views at the same
@@ -539,8 +582,24 @@ func (w *worker) runLoop() error {
 			}
 			if err != nil {
 				log.Error("runLoop error", "err", err)
+				w.noteLeaderBuildFailed(req, err)
 			}
 		}
+	}
+}
+
+// noteLeaderBuildFailed hands a leader build lost to a parent that is no
+// longer the applied head to the consensus hook. Other failures, speculative
+// builds and unpinned (local-head) builds are not reported.
+func (w *worker) noteLeaderBuildFailed(req *newWorkReq, err error) {
+	if req == nil || req.speculative || req.parentHash == (types.Hash{}) {
+		return
+	}
+	if !errors.Is(err, internal.ErrMinerParentNotApplied) && !errors.Is(err, internal.ErrDeferredParentNotApplied) {
+		return
+	}
+	if fn := w.leaderBuildFailed.Load(); fn != nil {
+		(*fn)(req.parentHash, err)
 	}
 }
 
@@ -609,6 +668,11 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Error("Ignoring sealed block", "err", err, "hash", blk.Hash())
 		return
 	}
+	if g, ok := w.engine.(sealedPushGate); ok && g.SealedPushRefused(blk.Header()) {
+		log.Warn("miner: sealed block not pushed, this member may not vote in its view",
+			"number", blockNumber.Uint64(), "hash", blk.Hash().Hex()[:12])
+		return
+	}
 
 	// Short circuit when receiving duplicate result caused by resubmitting.
 	if w.chain.HasBlock(blk.Hash(), blockNumber.Uint64()) {
@@ -655,11 +719,15 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// conflicting with the committed block (observed live at 13014242:
 	// sibling re-proposal at a committed height seeded a canonical-chain
 	// discontinuity). Let the normal import/duplicate path absorb it.
-	if sl, ok := w.chain.(siblingLookup); ok &&
+	// Off on profile 1: there a leader proposes only a block it sealed
+	// itself; a lower-hash sibling is another member's block (stk1 B1:
+	// peers re-proposed an abstaining node's pushed blocks this way).
+	if sl, ok := w.chain.(siblingLookup); ok && !w.siblingConvergenceOff() &&
 		blockNumber.Uint64() == w.chain.CurrentBlock().Number64().Uint64()+1 {
 		if low, exists := sl.LowestSiblingAtHeight(blockNumber.Uint64(), parentHash); exists &&
 			low.Hash() != blk.Hash() &&
-			bytes.Compare(low.Hash().Bytes(), blk.Hash().Bytes()) < 0 {
+			bytes.Compare(low.Hash().Bytes(), blk.Hash().Bytes()) < 0 &&
+			!w.reproposalSupersededLog(low, blk, "lowest-hash sibling") {
 			log.Info("miner: converging on lowest-hash sibling; re-proposing it",
 				"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
 				"kept", low.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
@@ -680,7 +748,8 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// unwind between the two siblings forever. Re-propose the kept block for
 	// THIS view instead — it is already imported and is what consensus is
 	// building on. Checked BEFORE import so the sibling never touches state.
-	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() {
+	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() &&
+		!w.reproposalSupersededLog(kept, blk, "first sealed block") {
 		// S34 (docs/OPEN_ISSUES.md, the stale-re-proposal item;
 		// docs/QS_BLOCK_TIME_BUDGET.md 6dk): "kept" is only ever the FIRST
 		// block sealed on parentHash -- it says nothing about whether that
@@ -1212,6 +1281,26 @@ func (w *worker) ownPendingSpeculation(speculative bool, parent types.Hash, bc *
 	return !bc.AppliedHeadIsExactly(parent, own.Number64().Uint64())
 }
 
+// reproposalSupersededLog is reproposalSuperseded for a sealed sibling the
+// leader would re-propose in place of the fresh block. When the sibling is
+// superseded (AM38 item 6), the fresh block replaces it as the parent's sole
+// candidate: the sibling can never gather a vote again, since every later
+// proposal from this leader justifies with a QC at or above its header view.
+func (w *worker) reproposalSupersededLog(old, fresh block.IBlock, what string) bool {
+	if !w.reproposalSuperseded(old) {
+		return false
+	}
+	log.Info("miner: sealed "+what+" superseded by the lock (AM38: header view <= justify view); proposing the fresh block",
+		"number", fresh.Number64().Uint64(), "parent", fresh.ParentHash().Hex()[:12],
+		"superseded", old.Hash().Hex()[:12], "fresh", fresh.Hash().Hex()[:12])
+	w.mu.Lock()
+	if cur, ok := w.sealedOnParent[fresh.ParentHash()]; ok && cur.Hash() == old.Hash() {
+		delete(w.sealedOnParent, fresh.ParentHash())
+	}
+	w.mu.Unlock()
+	return true
+}
+
 func (w *worker) firstSealedOnParent(parent types.Hash) block.IBlock {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -1230,9 +1319,11 @@ func (w *worker) recordSealedOnParent(parent types.Hash, blk block.IBlock) {
 	if _, ok := w.sealedOnParent[parent]; !ok {
 		w.sealedOnParent[parent] = blk
 	}
-	if len(w.sealedOnParent) <= 512 {
-		return
-	}
+	// Prune on every seal, not only past a 512-entry slack: each entry is a
+	// full sealed block with its transactions, and with N validators the
+	// slack let 512 own blocks (~2,048 heights at N=4, ~180 MB of 1,200-tx
+	// blocks) accumulate before the first prune. The map holds at most the
+	// node's own seals inside the 256-height window, so the scan is short.
 	number := blk.Number64().Uint64()
 	if number <= 256 {
 		return

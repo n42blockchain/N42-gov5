@@ -528,6 +528,7 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 		}
 		drainOutputs(lch)
 		x := types.Hash{0x0b}
+		l.noteProfile1HeaderView(x, nvView) // Seal records the leader's own block
 		if err := l.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: x}); err != nil {
 			t.Fatal(err)
 		}

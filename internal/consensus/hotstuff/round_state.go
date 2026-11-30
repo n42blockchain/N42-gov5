@@ -34,6 +34,9 @@ type RoundState struct {
 	commitVotedInView ViewNumber // Round 2 (Commit) vote sent for this view
 	votedHash         types.Hash // block hash voted for in votedInView
 	commitVotedHash   types.Hash // block hash commit-voted for in commitVotedInView
+	// highestTimeoutView is the highest view this node sent a Timeout for
+	// (E7a); journalled before the Timeout is sent and restored on restart.
+	highestTimeoutView ViewNumber
 }
 
 // NewRoundState creates a new round state starting at view 1.
@@ -169,6 +172,25 @@ func (rs *RoundState) RestoreVoteCommitments(votedView ViewNumber, votedHash typ
 	if commitVotedView > rs.commitVotedInView {
 		rs.commitVotedInView = commitVotedView
 		rs.commitVotedHash = commitVotedHash
+	}
+}
+
+// TimedOutInView reports whether this node sent a Timeout for view or a later
+// one (E7a): it then casts no Round-1 vote and no CommitVote in view.
+func (rs *RoundState) TimedOutInView(view ViewNumber) bool {
+	return view > 0 && rs.highestTimeoutView >= view
+}
+
+// HighestTimeoutView returns the highest view this node sent a Timeout for.
+func (rs *RoundState) HighestTimeoutView() ViewNumber {
+	return rs.highestTimeoutView
+}
+
+// RecordTimeoutView raises the highest timed-out view; it never moves down,
+// so a stale restore cannot re-open a view this process already timed out.
+func (rs *RoundState) RecordTimeoutView(view ViewNumber) {
+	if view > rs.highestTimeoutView {
+		rs.highestTimeoutView = view
 	}
 }
 

@@ -14,6 +14,8 @@
 package hotstuff
 
 import (
+	"fmt"
+
 	prometheus "github.com/n42blockchain/N42/common/metrics"
 )
 
@@ -45,6 +47,10 @@ var (
 	// whole fleet is the restart wedge: consensus locked on a block the startup
 	// speculative revert rolled back (see Service.ensureParentApplied).
 	metricParentReapplied = prometheus.GetOrCreateCounter("hotstuff_parent_reapplied_total", false)
+	// A leader build abandoned because a passive import moved the applied
+	// head off its parent mid-build, rebuilt on the same parent in the same
+	// view (mxc3 J-rs view 70).
+	metricLeaderBuildRetried = prometheus.GetOrCreateCounter("hotstuff_leader_build_retried_total", false)
 	// A sealed block dropped because a QC arrived during the build and moved
 	// LockedQC past the parent the block was built on. Proposing it anyway
 	// would be refused by every voter's extends-check and stall the view, so a
@@ -63,10 +69,54 @@ var (
 	// happening upstream.
 	metricProposalSelfJustify = prometheus.GetOrCreateCounter("hotstuff_proposal_self_justify_total", false)
 
+	// AM38 item 6: a profile-1 sealed block dropped at proposal time because
+	// its header view is outside (justify view, proposal view] -- the lock
+	// moved to a QC at or above the header view (the parent re-certified)
+	// after the miner's re-proposal gate let the block through.
+	metricProposalHeaderView = prometheus.GetOrCreateCounter("hotstuff_proposal_header_view_total", false)
+
 	// Vote counts of the last committed view (gauges).
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)
 	metricCommitVotes  = prometheus.GetOrCreateCounter("hotstuff_commit_votes", true)
 )
+
+// metricVoteRefused counts votes this node refused to cast, by reason --
+// timed_out_view (E7a: it had already sent a Timeout for the view),
+// vote_floor / no_journal_abstain (AM43) -- and refused step: prepare
+// (Round-1 vote), commit (CommitVote, including the leader's self commit-vote
+// with its PrepareQC), resend (the Round-1 re-send on a repeat timeout),
+// propose (a leader's proposal, its Round-1 commitment).
+func metricVoteRefused(reason, round string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(
+		`hotstuff_votes_refused_total{reason=%q,round=%q}`, reason, round))
+}
+
+// metricProductionRefused counts blocks a profile-1 member refused to build,
+// seal or push for a view it may not vote in (AM43 abstention or vote floor,
+// E7a own Timeout sent), by reason and stage (trigger, speculative, seal,
+// push).
+func metricProductionRefused(reason, stage string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(
+		`hotstuff_production_refused_total{reason=%q,stage=%q}`, reason, stage))
+}
+
+// Causes of a Timeout this node sends (hotstuff_timeout_sent_total{cause}).
+const (
+	timeoutCauseTimer    = "timer"    // the view timer expired (OnTimeout), first send or re-broadcast
+	timeoutCauseAnnounce = "announce" // a leader behind gives its view up at once (TimeoutViewNow, AM42)
+	timeoutCauseCatchup  = "catchup"  // the catch-up exit announced the view (OnCaughtUp, AM42)
+)
+
+// metricTimeoutSent counts every Timeout message this node broadcasts, by
+// cause. hotstuff_timeouts counts timer fires only; this one also counts the
+// AM42 sends that do not go through the timer.
+// metricViewEntryJournalFailed counts entered views whose durable record
+// (AM38 item 9) could not be written.
+var metricViewEntryJournalFailed = prometheus.GetOrCreateCounter(`hotstuff_view_entry_journal_failed_total`)
+
+func metricTimeoutSent(cause string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_timeout_sent_total{cause=%q}`, cause))
+}
 
 // Per-view stage latencies of committed views, in seconds (Prometheus base
 // unit, so the default buckets .005s–10s cover the whole consensus range).

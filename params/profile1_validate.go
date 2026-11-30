@@ -73,15 +73,21 @@ var (
 )
 
 // ConfigJSONDeclaresProfile reports whether a raw genesis "config" object
-// carries the n42Profile key at all (whatever its value): such a config is
+// carries the n42Profile key at all (whatever its value or key case): such a config is
 // held to the profile rules and refused if the value is not implemented.
 func ConfigJSONDeclaresProfile(raw []byte) bool {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return false
 	}
-	_, ok := m["n42Profile"]
-	return ok
+	// Any case: Go's struct decoding would read "N42Profile" as the profile,
+	// so such a config must reach the profile checks (which refuse it).
+	for k := range m {
+		if strings.EqualFold(k, "n42Profile") {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateProfile1ConfigJSON checks the raw genesis "config" object of a

@@ -10,8 +10,10 @@
 package hotstuff
 
 import (
+	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -103,6 +105,11 @@ const (
 	// wrong never affects safety (the parked block is proposed only if the
 	// real trigger confirms the same parent).
 	OutputSpeculativeBuild EngineOutputType = 10
+	// OutputRebuild asks the block producer for a freshly sealed block for
+	// view View, extending the lock's block Hash: onBlockReady dropped this
+	// leader's re-proposal because its header view fell outside (justify
+	// view, proposal view] (AM38 item 6). Emitted at most once per view.
+	OutputRebuild EngineOutputType = 11
 )
 
 // ConsensusEngine is the HotStuff-2 consensus state machine.
@@ -146,6 +153,19 @@ type ConsensusEngine struct {
 	importedBlocks  map[types.Hash]bool
 	importedParents map[types.Hash]types.Hash // imported blockHash → its parent hash (extends-check at vote time)
 	importedFIFO    []types.Hash              // insertion order for bounded eviction; blocks stay known-imported across view changes
+	// notDurable (AM35): imported blocks known only through the EARLY
+	// execution notice (EventBlockImported with PrePersist set), whose write
+	// has not been reported durable yet. A profile-1 commit vote waits until
+	// the block leaves this set. Entries are evicted with importedFIFO.
+	notDurable map[types.Hash]bool
+	// persistedLock (AM35 lock pitfall, profile 1): the highest lock this
+	// node may write to disk. A lock names a block that, after a whole-set
+	// crash, every restarted member's timeouts carry as their high QC and
+	// the next leader must extend; persisting a lock on a block this node
+	// does not hold durably can therefore restart the set locked on a block
+	// nobody can serve. snapshotState writes this instead of the in-memory
+	// lock; the in-memory lock still governs every vote.
+	persistedLock QuorumCertificate
 	// checkedBlocks: under deferred execution, blocks the service verified
 	// without executing them (the header carries this node's result of the
 	// parent; the transactions are includable). Such a block is voted for
@@ -165,6 +185,10 @@ type ConsensusEngine struct {
 	// voters certify a chain conflicting with the justified one (observed live:
 	// a dead same-height sibling re-proposed at a committed height).
 	pendingJustifyBlocks      map[ViewNumber]types.Hash
+	// pendingJustifyViews records, per view, the proposal's JustifyQC.View
+	// for the profile-1 header-view range check (AM38 item 6). Allocated on
+	// first use.
+	pendingJustifyViews map[ViewNumber]ViewNumber
 	equivocationTracker       map[ValidatorIndex]types.Hash
 	// First verified signature per voter behind the trackers, kept so
 	// equivocation evidence carries both signed messages (RPC n42_equivocations).
@@ -175,10 +199,16 @@ type ConsensusEngine struct {
 	tcCounted     bool
 	voteStats                 voteIntakeStats
 	commitEquivocationTracker map[ValidatorIndex]types.Hash
+	// R1 and commit votes of the last views this node led, for conflicting
+	// votes that arrive after the view closed (late_votes.go).
+	closedLedViews []*closedLedView
 	// First verified proposal per view for proposal equivocation detection,
 	// bounded to the last proposalEquivocationWindow views (FIFO order).
 	proposalSeen      map[ViewNumber]*proposalRecord
 	proposalSeenOrder []ViewNumber
+	// Proposals first seen after their view closed, unverified, for the
+	// last lateProposalWindow views (proposal_equivocation.go).
+	lateProposals map[ViewNumber]*Proposal
 
 	// twoPhaseVote (chainspec hotstuff.twoPhaseVoteGate) moves the execution
 	// guarantee from Round 1 to Round 2 — the order-then-execute shape every
@@ -192,6 +222,35 @@ type ConsensusEngine struct {
 	// every other chain): it switches on the profile-1 vote gates and
 	// certificate strictness (engine_profile1.go). Set once before Start.
 	p1Set *ValidatorSet
+	// journalledEntryView is the highest view whose entry was journalled
+	// (AM38 item 9, journalViewEntry).
+	journalledEntryView ViewNumber
+	// entryJournalFailedView is a view whose entry could not be journalled:
+	// this member builds, seals, pushes and proposes nothing in it (a
+	// restart could restore below it and propose a second block, E15).
+	entryJournalFailedView ViewNumber
+	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
+	// topic validator, gossip_validator.go).
+	p1SetHint atomic.Pointer[ValidatorSet]
+	// p1HeaderViews (AM38 item 6) holds the view that each block header
+	// passing the profile-1 vote-time header check carries in its extraData,
+	// recorded by VoteGateHeaderCheck off the engine goroutine. Guarded by
+	// its own leaf lock, never taken with it held. Bounded by p1HeaderFIFO.
+	p1HeaderMu    sync.Mutex
+	p1HeaderViews map[types.Hash]ViewNumber
+	p1HeaderFIFO  []types.Hash
+	// p1HeaderViewRefused is the last view whose proposal was refused for a
+	// header-view mismatch, so the refusal is logged and counted once.
+	p1HeaderViewRefused ViewNumber
+	// p1RebuildView is the last view for which onBlockReady asked the
+	// producer for a fresh block (OutputRebuild), so it asks at most once
+	// per view. Guarded by e.mu.
+	p1RebuildView ViewNumber
+	// viewHint mirrors roundState's current view for readers that do not
+	// hold e.mu (the gossip topic validator). It only ever lags the real
+	// view, never leads it, so a message it calls stale is stale. Zero means
+	// unknown.
+	viewHint atomic.Uint64
 	// certCache remembers certificates (QC / TC) that verified, so the
 	// copies carried by many timeouts, votes and NewViews cost one pairing
 	// check, not one each (AM22(b), cert_cache.go). Nil caches nothing.
@@ -266,6 +325,24 @@ type ConsensusEngine struct {
 	// returned latch OUTSIDE e.mu. See write_latch.go.
 	writeLatchMu sync.Mutex
 	writeLatches map[types.Hash]*writeLatch
+
+	// E7a: journalledTimeoutView is the highest Timeout view known durable;
+	// e7aRefusedView/e7aRefusedRounds dedupe the refusal log and metric per
+	// (view, round). Guarded by e.mu.
+	journalledTimeoutView ViewNumber
+	e7aRefusedView        ViewNumber
+	e7aRefusedRounds      uint8
+
+	// AM43 vote floor: no vote and no proposal in a view <= voteFloor; while
+	// floorPending (started without a journal and without the operator
+	// floor) no vote or proposal at all. Journalled with the snapshot.
+	// Guarded by e.mu.
+	voteFloor    ViewNumber
+	floorPending bool
+
+	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
+	// report of the same catch-up exit does nothing. Guarded by e.mu.
+	caughtUpView ViewNumber
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the
@@ -293,17 +370,57 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 	state := &ConsensusState{
 		View:                e.roundState.CurrentView(),
 		ConsecutiveTimeouts: e.roundState.ConsecutiveTimeouts(),
-		LockedQC:            e.roundState.LockedQC().Clone(),
+		LockedQC:            e.persistableLock(),
 		LastCommittedQC:     e.roundState.LastCommittedQC().Clone(),
 		LastVotedView:       votedView,
 		LastVotedHash:       votedHash,
 		LastCommitVotedView: commitVotedView,
 		LastCommitVotedHash: commitVotedHash,
+		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
+		VoteFloor:           e.voteFloor,
+		VoteFloorPending:    e.floorPending,
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
 	}
 	return state
+}
+
+// persistableLock is the lock snapshotState may write. Outside profile 1 it
+// is the in-memory lock. On profile 1 (AM35) it is the in-memory lock only
+// when this node holds the locked block durably (imported through a durable
+// notice) or it is the genesis QC; otherwise it is the highest lock that
+// qualified earlier, and never below the last committed QC (a commit QC
+// certifies q durable holders).
+//
+// Safety does not depend on the lock left out. HotStuff-2's commit safety
+// rests on the members that sent a commit vote for the committed block
+// keeping a lock at least that high, and journalCommitVote writes the full
+// in-memory lock with every commit vote (whose block is durable here by
+// the AM35 gate). A lower persisted lock only makes a restarted member
+// accept more proposals by the view rule, never conflicting ones a commit
+// voter's lock excludes; the merge on disk never lowers a stored lock.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) persistableLock() QuorumCertificate {
+	lock := e.roundState.LockedQC()
+	if !e.profile1() {
+		return lock.Clone()
+	}
+	// The committed QC always qualifies, so the persisted lock never falls
+	// below the committed block.
+	e.raisePersistedLock(e.roundState.LastCommittedQC())
+	if h := lock.BlockHash; lock.View == 0 || (e.importedBlocks[h] && !e.notDurable[h]) {
+		e.raisePersistedLock(lock)
+	}
+	return e.persistedLock.Clone()
+}
+
+// raisePersistedLock records qc as written (or writable) to disk if it is
+// higher than the current persisted lock. Caller must hold e.mu.
+func (e *ConsensusEngine) raisePersistedLock(qc *QuorumCertificate) {
+	if qc != nil && qc.View > e.persistedLock.View {
+		e.persistedLock = qc.Clone()
+	}
 }
 
 // SnapshotState returns the persistable consensus state under the engine lock,
@@ -317,12 +434,113 @@ func (e *ConsensusEngine) SnapshotState() *ConsensusState {
 	return e.snapshotState()
 }
 
+// errTimedOutView is returned by the vote journal helpers when a vote is
+// refused by E7a (own timeout sent for the view) or the AM43 vote floor.
+var errTimedOutView = errors.New("hotstuff: vote refused (E7a timed-out view or AM43 vote floor)")
+
+// voteRefusedAfterTimeout is the gate every vote path checks before it
+// journals a vote: E7a -- after sending Timeout(v) this node casts no Round-1
+// vote and no CommitVote in view v (and, as the proposal is the leader's
+// Round-1 commitment, does not propose in v) -- and the AM43 vote floor: no
+// vote or proposal in a view <= the floor, none at all while abstaining
+// (journal missing, no operator floor). round names the refused step for the log and the metric.
+// Each (view, round) is logged and counted once; repeats log at Debug.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string) bool {
+	var reason string
+	switch {
+	case e.roundState.TimedOutInView(view):
+		reason = "timed_out_view"
+	case e.floorPending:
+		reason = "no_journal_abstain"
+	case view <= e.voteFloor:
+		reason = "vote_floor"
+	default:
+		return false
+	}
+	bit, ok := e7aRoundBits[round]
+	if !ok {
+		bit = e7aRoundBits["other"]
+	}
+	if e.e7aRefusedView != view {
+		e.e7aRefusedView, e.e7aRefusedRounds = view, 0
+	}
+	if e.e7aRefusedRounds&bit != 0 {
+		log.Debug("hotstuff: vote refused", "view", view, "round", round, "reason", reason)
+		return true
+	}
+	e.e7aRefusedRounds |= bit
+	metricVoteRefused(reason, round).Inc()
+	switch reason {
+	case "timed_out_view":
+		log.Info("hotstuff: vote refused, own timeout already sent for this view (E7a)",
+			"view", view, "round", round, "highestTimeoutView", e.roundState.HighestTimeoutView(),
+			"reason", reason)
+	case "no_journal_abstain":
+		log.Warn("journal missing, no floor source, abstaining",
+			"view", view, "round", round, "reason", reason)
+	default:
+		log.Info("hotstuff: vote refused, view at or below the vote floor (AM43)",
+			"view", view, "round", round, "floor", e.voteFloor, "reason", reason)
+	}
+	return true
+}
+
+var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "propose": 8, "other": 16}
+
+// journalViewEntry makes the entered view durable (AM38 item 9, profile 1):
+// a SIGKILL after it restores at least this view, so the node does not
+// re-enter views it already left and does not lose the back-off count those
+// views carry. Votes and Timeouts journal the full state themselves; this
+// covers the views a node enters and leaves without sending either (the TC
+// and QC jumps, a view whose proposal it never saw). Liveness only: a
+// failed write is logged and counted, and the node goes on -- its next vote
+// or Timeout journal fails the same way and is refused there -- but it
+// produces nothing in that view (productionRefusedLocked:
+// view_journal_failed): a restart could restore below the view and propose
+// a second block in it. Caller must hold e.mu.
+func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
+	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
+		return
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		metricViewEntryJournalFailed.Inc()
+		e.entryJournalFailedView = view
+		log.Error("hotstuff: could not journal the entered view (AM38 item 9)", "view", view, "err", err)
+		return
+	}
+	e.journalledEntryView = view
+}
+
+// journalTimeout records Timeout(view) as sent and makes it durable BEFORE the
+// Timeout leaves this node (E7a, AM35 ordering, AM38 item 9). The in-memory
+// mark is raised first and kept even if the write fails: refusing votes is the
+// safe direction. Returns an error when the record could not be persisted --
+// the caller MUST then not send the Timeout. Caller must hold e.mu.
+func (e *ConsensusEngine) journalTimeout(view ViewNumber) error {
+	e.roundState.RecordTimeoutView(view)
+	if e.voteJournal == nil || !e.isMember() || e.journalledTimeoutView >= view {
+		return nil
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		log.Error("hotstuff: NOT SENDING TIMEOUT — could not journal it first",
+			"view", view, "err", err)
+		return err
+	}
+	e.journalledTimeoutView = view
+	return nil
+}
+
 // journalPrepareVote durably records a Round 1 vote commitment and, only once it
 // is on disk, marks it in the round state. Returns an error when the commitment
 // could not be persisted — the caller MUST then abstain: releasing a vote that
 // is not on disk is exactly the failure that lets a restart equivocate.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) error {
+	// E7a, defense in depth: every caller checks voteRefusedAfterTimeout first.
+	if e.voteRefusedAfterTimeout(view, "prepare") {
+		return errTimedOutView
+	}
 	// Non-members never release a vote (sendVote gates on isMember), so there is
 	// no commitment to make durable — skip the write, keep the in-memory
 	// bookkeeping exactly as it was before the journal existed.
@@ -356,11 +574,18 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 // journalCommitVote is journalPrepareVote for the Round 2 (Commit) vote.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) error {
+	if e.voteRefusedAfterTimeout(view, "commit") { // E7a, defense in depth
+		return errTimedOutView
+	}
 	if e.voteJournal == nil || !e.isMember() {
 		e.roundState.RecordCommitVoteHash(view, hash)
 		return nil
 	}
 	st := e.snapshotState()
+	// The lock this commit vote rests on is written in full, never clamped:
+	// it is the one commit safety depends on (see persistableLock).
+	st.LockedQC = e.roundState.LockedQC().Clone()
+	e.raisePersistedLock(&st.LockedQC)
 	st.LastCommitVotedView, st.LastCommitVotedHash = view, hash
 	// S18: same as journalPrepareVote above; jcvAt is the absolute start
 	// time (unix ms) of this call -- on the leader this IS the self-
@@ -477,6 +702,7 @@ func NewConsensusEngineWithEpochManager(
 		pacemaker:                 NewPacemaker(baseTimeoutMs, maxTimeoutMs),
 		outputCh:                  outputCh,
 		importedBlocks:            make(map[types.Hash]bool),
+		notDurable:                make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
 		pendingTxRoots:            make(map[types.Hash]types.Hash),
@@ -493,8 +719,28 @@ func NewConsensusEngineWithEpochManager(
 	// Seed the first view's timing from the round state so the very first
 	// committed view is reported under its real view number.
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
+	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
+	e.syncPacemakerCommittee()
 	return e
+}
+
+// syncPacemakerCommittee hands the current validator-set size to the
+// pacemaker, whose backoff group (AM33) derives from it.
+func (e *ConsensusEngine) syncPacemakerCommittee() {
+	if e.epochManager == nil {
+		return
+	}
+	if vs := e.epochManager.CurrentValidatorSet(); vs != nil {
+		e.pacemaker.SetCommitteeSize(int(vs.Len()))
+	}
+}
+
+// resetPacemaker restarts the view timer for view with the current
+// consecutive-timeout count and committee size.
+func (e *ConsensusEngine) resetPacemaker(view ViewNumber) {
+	e.syncPacemakerCommittee()
+	e.pacemaker.ResetForView(view, e.roundState.ConsecutiveTimeouts())
 }
 
 // WithRecoveredState creates an engine with recovered state from a persisted snapshot.
@@ -522,6 +768,7 @@ func WithRecoveredState(
 		pacemaker:                 NewPacemaker(baseTimeoutMs, maxTimeoutMs),
 		outputCh:                  outputCh,
 		importedBlocks:            make(map[types.Hash]bool),
+		notDurable:                make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
 		pendingTxRoots:            make(map[types.Hash]types.Hash),
@@ -536,7 +783,9 @@ func WithRecoveredState(
 		certCache:                 newVerifiedCertCache(verifiedCertCacheSize),
 	}
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
+	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
+	e.syncPacemakerCommittee()
 	return e
 }
 
@@ -592,8 +841,15 @@ func (e *ConsensusEngine) SetSelfAddress(addr types.Address) {
 func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC QuorumCertificate, consecutiveTimeouts uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	prevTimeoutView := e.roundState.HighestTimeoutView()
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
-	e.pacemaker.ResetForView(view, consecutiveTimeouts)
+	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
+	e.viewHint.Store(e.roundState.CurrentView())
+	e.persistedLock = lockedQC.Clone() // it came from disk
+	// AM33: c is restored from the snapshot, but the first view timer after a
+	// restart is base_eff; later arms use timeout(c).
+	e.syncPacemakerCommittee()
+	e.pacemaker.ResetForView(view, 0)
 	e.viewTiming = newViewTiming(view)
 	// Align the epoch counter with the recovered view. A mid-chain restart with
 	// epochs enabled would otherwise leave currentEpoch at 0 while the view is far
@@ -629,6 +885,19 @@ func (e *ConsensusEngine) RestoreVoteCommitments(votedView ViewNumber, votedHash
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.roundState.RestoreVoteCommitments(votedView, votedHash, commitVotedView, commitVotedHash)
+}
+
+// RestoreHighestTimeoutView reinstates the journalled highest timed-out view
+// (E7a) after a restart, so no vote is cast in a view this node timed out in
+// before the restart. Never lowers it. Must only be called before the engine
+// starts processing events.
+func (e *ConsensusEngine) RestoreHighestTimeoutView(view ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roundState.RecordTimeoutView(view)
+	if view > e.journalledTimeoutView {
+		e.journalledTimeoutView = view // it came from disk
+	}
 }
 
 func (e *ConsensusEngine) ValidatorCount() uint32 {
@@ -746,6 +1015,13 @@ func (e *ConsensusEngine) LeaderForView(view ViewNumber, vs *ValidatorSet) Valid
 	return LeaderForViewWithTenure(view, vs, e.leaderTenure)
 }
 
+// LeadsView reports whether this node is the leader of view.
+func (e *ConsensusEngine) LeadsView(view ViewNumber) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.isLeader(e.myIndex, view, e.validatorSetForView(view))
+}
+
 // SetRotateOnTimeout configures the rotate-on-timeout chain rule: from the
 // given TC view on, a timeout moves to the next leader-tenure window. Must
 // be called before the engine starts (consensus-critical, like the tenure).
@@ -812,7 +1088,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	case EventBlockReady:
 		return e.onBlockReady(event.Hash, event.TxRootHash)
 	case EventBlockImported:
-		return e.onBlockImported(event.Hash, event.TxRootHash, event.ParentHash)
+		return e.onBlockImportedAt(event.Hash, event.TxRootHash, event.ParentHash, event.PrePersist)
 	case EventBlockChecked:
 		return e.onBlockChecked(event.Hash, event.ParentHash)
 	case EventBlockRejected:
@@ -858,6 +1134,12 @@ type ConsensusEvent struct {
 	TxRootHash types.Hash // DA commitment: transaction root hash (Baby Raptr)
 	ParentHash types.Hash // EventBlockImported / EventBlockChecked / EventBlockHeaderKnown: the block's parent (extends-check; zero = unknown, check skipped)
 	Number     uint64     // EventBlockHeaderKnown: the block's own height, for logging only (extendsJustify never reads it)
+	// PrePersist (AM35), EventBlockImported only: the block executed and
+	// validated but its write is not yet durable (the blockchain's early
+	// executed hook). The zero value means the notice follows a durable
+	// write. A profile-1 commit vote waits for a durable notice; the prepare
+	// vote does not.
+	PrePersist bool
 	// ReceivedAt is S14's diagnostic arrival stamp for an EventMessage: the
 	// first line of the network handler (processGossipMessage), before
 	// decode. Zero unless N42_CONTENTION_DIAG=1; every downstream contention
@@ -1095,6 +1377,9 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	if newView <= e.roundState.CurrentView() {
 		return nil
 	}
+	// Keep the closing view's R1 and commit votes (if this node led it)
+	// before the trackers are reset and before an epoch boundary changes the set.
+	e.closeLedView()
 
 	// S19 (6co): the view this node (possibly as leader) is about to leave is
 	// ending, one way or another. If it proposed a block that never reached
@@ -1147,7 +1432,8 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	}
 	e.logVoteIntake()
 	e.roundState.AdvanceView(newView)
-	e.pacemaker.ResetForView(newView, e.roundState.ConsecutiveTimeouts())
+	e.viewHint.Store(e.roundState.CurrentView())
+	e.resetPacemaker(newView)
 	e.voteCollector = nil
 	e.commitCollector = nil
 	e.timeoutCollector = nil
@@ -1171,6 +1457,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 			delete(e.pendingJustifyBlocks, v)
 		}
 	}
+	for v := range e.pendingJustifyViews {
+		if v < newView {
+			delete(e.pendingJustifyViews, v)
+		}
+	}
 	e.equivocationTracker = make(map[ValidatorIndex]types.Hash)
 	e.commitEquivocationTracker = make(map[ValidatorIndex]types.Hash)
 	e.equivocationSigs = make(map[ValidatorIndex][]byte)
@@ -1182,10 +1473,17 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	// them here can strand a node after the first weak jump. Validator indexes
 	// can change at an epoch boundary, however, so observations verified under
 	// the old set must not survive that transition.
+	// Observations for exactly the entered view are verified Timeout(newView)
+	// messages: they seed the new view's collector after the replay below
+	// (AM33(b): they count toward f+1 however this view was entered).
+	var enteredViewTimeouts []*TimeoutMessage
 	if epochBoundary {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
 	} else {
 		for sender, observed := range e.futureTimeouts {
+			if observed.View == newView && e.profile1() {
+				enteredViewTimeouts = append(enteredViewTimeouts, observed)
+			}
 			if observed.View <= newView {
 				delete(e.futureTimeouts, sender)
 			}
@@ -1199,6 +1497,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		e.publishCommittedTiming(e.viewTiming)
 	}
 	e.viewTiming = newViewTiming(newView)
+
+	// AM38 item 9: the entered view is durable before this node acts in it
+	// (replayed votes below, the leader's proposal and timer on the
+	// OutputViewChanged the caller emits next).
+	e.journalViewEntry(newView)
 
 	// Replay buffered messages for the new view.
 	drained := e.futureMsgBuffer
@@ -1218,6 +1521,16 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		// (S14) are correctly left unmeasured rather than misattributed.
 		if err := e.dispatchMessage(msg, msgTiming{}); err != nil {
 			log.Debug("buffered message replay failed", "view", newView, "err", err)
+		}
+	}
+
+	for _, observed := range enteredViewTimeouts {
+		if e.roundState.CurrentView() != newView {
+			break // the seeds or the replay already moved the view on
+		}
+		if err := e.processTimeout(observed); err != nil {
+			log.Debug("hotstuff: entered-view timeout seed not counted",
+				"view", newView, "sender", observed.Sender, "err", err)
 		}
 	}
 
@@ -1352,6 +1665,21 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		if msg.Type == MsgProposal {
 			if p, ok := msg.Payload.(*Proposal); ok {
 				e.checkStaleProposal(p)
+			}
+		}
+		if msg.Type == MsgCommitVote {
+			if cv, ok := msg.Payload.(*CommitVote); ok && cv != nil {
+				e.checkLateCommitVote(cv)
+			}
+		}
+		if msg.Type == MsgVote {
+			if v, ok := msg.Payload.(*Vote); ok && v != nil {
+				e.checkLateVote(v)
+			}
+		}
+		if msg.Type == MsgTimeout {
+			if tm, ok := msg.Payload.(*TimeoutMessage); ok && tm != nil && certViewValid(tm.View) {
+				e.adoptLateTimeoutHighQC(tm)
 			}
 		}
 		return nil
@@ -1520,7 +1848,7 @@ func extractHighTCFromMessage(msg *ConsensusMsg) *TimeoutCertificate {
 // views never violates the voting rule.
 func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	tc := extractHighTCFromMessage(msg)
-	if tc == nil || tc.View == 0 {
+	if tc == nil || tc.View == 0 || !certViewValid(tc.View) {
 		return nil
 	}
 
@@ -1545,11 +1873,12 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",
-		"currentView", currentView, "targetView", targetView, "tcView", tc.View)
+		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
 
 	e.roundState.UpdateHighestTC(tc)
 	e.roundState.UpdateLockedQC(&tc.HighQC)
-	e.roundState.ResetConsecutiveTimeouts()
+	// AM33: a TC, including one adopted from SyncInfo, never resets the
+	// consecutive-timeout count; only a commit or a QC-based jump does.
 
 	if err := e.advanceToView(targetView); err != nil {
 		return err

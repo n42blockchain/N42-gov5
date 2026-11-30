@@ -72,6 +72,11 @@ type NodeConfig struct {
 	// using optimistic concurrency with automatic conflict detection.
 	ParallelEVM bool `json:"parallel_evm" yaml:"parallel_evm"`
 
+	// TxLookupRepairOff skips the startup TxLookup repair (internal/node/
+	// txlookup_repair.go), which fills lookup rows canonical blocks are
+	// missing. Zero keeps it on. CLI: --txlookup.repair=false.
+	TxLookupRepairOff bool `json:"txlookup_repair_off" yaml:"txlookup_repair_off"`
+
 	// Prefetch enables state prefetching before block execution.
 	// Pre-loads sender, recipient, and access list state into cache.
 	Prefetch bool `json:"prefetch" yaml:"prefetch"`
@@ -117,6 +122,37 @@ type NodeConfig struct {
 	// are kept (recent-heights proofs, sibling-switch unwinds). 0 = default
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
+	// CatchUpPipeline overlaps each block's write with the next block's
+	// execution during anchor-gated range catch-up (QMDB chains; off by
+	// default; inert on every other import path).
+	CatchUpPipeline bool `json:"catchup_pipeline,omitempty" yaml:"catchup_pipeline,omitempty"`
+	// CatchUpPipelineBatch writes that many pipelined catch-up blocks in one
+	// transaction (1, the default, is one block per transaction). Only with
+	// CatchUpPipeline.
+	CatchUpPipelineBatch int `json:"catchup_pipeline_batch,omitempty" yaml:"catchup_pipeline_batch,omitempty"`
+	// CatchUpCoalesceCommit canonicalizes a pipelined catch-up batch with
+	// one commit (the newest block's header QC) instead of one per block.
+	// Only with CatchUpPipeline.
+	CatchUpCoalesceCommit bool `json:"catchup_coalesce_commit,omitempty" yaml:"catchup_coalesce_commit,omitempty"`
+
+	// SyncDeferHistory (--sync.defer-history): during an anchor-enforced range
+	// catch-up, stage each block's changesets in one row and skip the history
+	// index, then backfill both in the background once the node follows the
+	// head. Node-local (no consensus effect); historical state and snapshot
+	// serving are refused until the backfill completes. Default off.
+	SyncDeferHistory bool `json:"sync_defer_history,omitempty" yaml:"sync_defer_history,omitempty"`
+	// SyncHistoryBackfillRate (--sync.history-backfill-rate) caps the
+	// deferred-history backfill at this many blocks per second in each of its
+	// two phases (restore staged changesets, then index them), bounding the
+	// IO it adds to a production node. 0 = unthrottled (default).
+	SyncHistoryBackfillRate uint64 `json:"sync_history_backfill_rate,omitempty" yaml:"sync_history_backfill_rate,omitempty"`
+
+	// ConsensusVoteFloor is the AM43 rule 7 operator vote floor
+	// (--consensus.vote-floor): this validator key signed nothing above this
+	// view. It sets the HotStuff vote floor directly (no W0 collection) and
+	// never lowers a floor taken from an existing journal. nil = unset; zero
+	// is valid (the key never signed anything).
+	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
 
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`

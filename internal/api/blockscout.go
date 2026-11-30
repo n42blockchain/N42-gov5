@@ -340,6 +340,7 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 	}
 	baseFee := headerBaseFee.ToBig()
 
+	prewarmRPCSenders(txs)
 	result := make([]*BlockReceipt, len(receipts))
 	for i, receipt := range receipts {
 		tx := txs[i]
@@ -371,7 +372,8 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 			br.ContractAddress = addr
 		}
 
-		if receipt.Logs != nil {
+		// geth serves "logs": [] for a receipt without logs, never null.
+		if len(receipt.Logs) > 0 {
 			br.Logs = avmtypes.FromastLogs(receipt.Logs)
 		} else {
 			br.Logs = []*avmtypes.Log{}
@@ -889,6 +891,9 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	var ibs *state.IntraBlockState
 	err := s.api.Database().View(ctx, func(t kv.Tx) error {
 		if err := rawdb.CheckHistoricalState(uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
+			return err
+		}
+		if err := plainStateGapRefusal(t, uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
 			return err
 		}
 		stateReader := state.NewPlainState(t, uint256ToUint64OrZero(baseHeader.Number64()))

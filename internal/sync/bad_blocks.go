@@ -8,7 +8,9 @@ import (
 	"errors"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/syncanchor"
 )
 
 // rejectBadBlock reports whether a block or its parent is already known bad.
@@ -41,6 +43,18 @@ func (s *Service) filterBadBlocks(ctx context.Context, blocks []block.IBlock) []
 // only deterministic execution failures. The returned index identifies the
 // first unimported block in the filtered slice.
 func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock, authorized bool) ([]block.IBlock, int, error) {
+	return s.insertCatchUpBlocksMode(ctx, blocks, authorized, false)
+}
+
+// insertCatchUpBlocksAnchored is insertCatchUpBlocks for a range the anchor
+// gate released in enforce mode (every block hash-linked to a verified
+// CommitQC): with --sync.catchup-pipeline it is imported with each block's
+// write overlapping the next block's execution (catchup_pipeline.go).
+func (s *Service) insertCatchUpBlocksAnchored(ctx context.Context, blocks []block.IBlock, authorized bool) ([]block.IBlock, int, error) {
+	return s.insertCatchUpBlocksMode(ctx, blocks, authorized, true)
+}
+
+func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IBlock, authorized, anchored bool) ([]block.IBlock, int, error) {
 	blocks = s.filterBadBlocks(ctx, blocks)
 	if len(blocks) == 0 {
 		return blocks, 0, nil
@@ -57,8 +71,25 @@ func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock
 	// reconfigurations. Verify/execute of a single sequential block is equivalent
 	// to the batch; only the ordering relative to engine advancement changes.
 	notifier := s.cfg.blockImportNotifier
-	total := 0
-	for i := range blocks {
+	if release := s.deferCatchUpHistory(blocks); release != nil {
+		defer release()
+	}
+	stopPrewarm := s.prewarmCatchUpHeaders(blocks)
+	defer stopPrewarm()
+	total, start := 0, 0
+	if anchored {
+		if pc, ok := s.cfg.chain.(catchUpPipeliner); ok && pc.CatchUpPipelineEnabled() {
+			n, err := s.insertCatchUpPipelined(pc, blocks, authorized)
+			total, start = n, n
+			if err != nil && !errors.Is(err, internal.ErrCatchUpPipeFallback) {
+				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
+					s.setBadBlock(ctx, blocks[n].Hash())
+				}
+				return blocks, total, err
+			}
+		}
+	}
+	for i := start; i < len(blocks); i++ {
 		var (
 			imported int
 			err      error
@@ -85,4 +116,59 @@ func (s *Service) insertCatchUpBlocks(ctx context.Context, blocks []block.IBlock
 		}
 	}
 	return blocks, total, nil
+}
+
+// headerPrewarmer is implemented by a chain whose consensus engine can run
+// header signature checks ahead of the one-block-at-a-time import.
+type headerPrewarmer interface {
+	PrewarmHeaders(headers []block.IHeader)
+}
+
+// prewarmCatchUpHeaders starts the header signature checks of a catch-up
+// batch in the background, ahead of the per-block insert loop below (whose
+// VerifyHeader then finds them cached instead of running two BLS pairings
+// a block in series with execution). The returned function waits for the
+// prewarm, so a batch never outlives its import.
+func (s *Service) prewarmCatchUpHeaders(blocks []block.IBlock) (wait func()) {
+	p, ok := s.cfg.chain.(headerPrewarmer)
+	if !ok || len(blocks) < 2 {
+		return func() {}
+	}
+	headers := make([]block.IHeader, 0, len(blocks))
+	for _, b := range blocks {
+		headers = append(headers, b.Header())
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.PrewarmHeaders(headers)
+	}()
+	return func() { <-done }
+}
+
+// catchUpDeferHistoryMinBlocks is the smallest catch-up batch that defers its
+// history: a node a few blocks behind is effectively at the head, and its
+// history should stay inline.
+const catchUpDeferHistoryMinBlocks = 16
+
+// catchUpHistoryDeferrer is implemented by a chain that can stage the
+// changesets and history of a range catch-up (--sync.defer-history).
+type catchUpHistoryDeferrer interface {
+	DeferHistoryForCatchUp() (release func())
+}
+
+// deferCatchUpHistory asks the chain to defer history for this batch. Only an
+// anchor-enforced range catch-up qualifies: its blocks are authenticated by a
+// CommitQC, so they are final and the deferral never meets a reorg in the
+// common case (an unwind still restores staged rows first). Returns nil when
+// the batch does not qualify or the feature is off.
+func (s *Service) deferCatchUpHistory(blocks []block.IBlock) (release func()) {
+	if len(blocks) < catchUpDeferHistoryMinBlocks || syncanchor.Current() != syncanchor.Enforce {
+		return nil
+	}
+	d, ok := s.cfg.chain.(catchUpHistoryDeferrer)
+	if !ok {
+		return nil
+	}
+	return d.DeferHistoryForCatchUp()
 }

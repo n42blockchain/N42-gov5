@@ -150,6 +150,33 @@ func checkQMDBLeaderSealParent(tx kv.Tx, blockNumber uint64, parentHash types.Ha
 // (HeaderGasUsed); under deferred execution it is stored with the block's
 // result.
 func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64) (status WriteStatus, retErr error) {
+	return bc.writeBlockWithStateMode(blk, receipts, ibs, nopay, blockGas, nil)
+}
+
+// pipeWrite is what a range catch-up pipeline's hand-off captured for one
+// block's write on the importing goroutine, while the live QMDB tree was
+// exactly at the block: the tree's flush rows, the undo record and the
+// block's executed result. The writer goroutine replays them instead of
+// touching the tree, and leaves CommitFlushed / EvictFlushed / TakeUndo to
+// the join on the importing goroutine (catchup_pipeline.go).
+type pipeWrite struct {
+	flush  qmdbFlushRows
+	undo   *qmdb.BlockUndo
+	result rawdb.ExecutedResult
+	// beforeCommit, when set, runs at the end of the write transaction
+	// (tests: a failed write rolls back every row of the block).
+	beforeCommit func(number uint64) error
+	// tx, when set, is a batch transaction several blocks are written into
+	// (2b); the batch commits it. The block is then neither added to the
+	// block cache nor its total difficulty to the td cache here: both make
+	// a block look stored, so the batch adds them after its commit (td).
+	tx kv.RwTx
+	td *uint256.Int
+}
+
+// writeBlockWithStateMode is writeBlockWithState; with pw set it is a range
+// catch-up pipeline's write (see pipeWrite).
+func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64, pw *pipeWrite) (status WriteStatus, retErr error) {
 	concreteBlock, err := requireConcreteBlock(blk, "unexpected block type")
 	if err != nil {
 		return NonStatTy, err
@@ -167,8 +194,9 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		tracing.Int64Attr("block.tx_count", int64(len(blk.Body().Transactions()))),
 		tracing.Int64Attr("block.receipt_count", int64(len(receipts))),
 	)
+	inBatch := pw != nil && pw.tx != nil
 	defer func() {
-		if retErr == nil && bc.blockCache != nil {
+		if retErr == nil && bc.blockCache != nil && !inBatch {
 			// Commit-to-canonical of this block runs two views later and looks
 			// in the block cache first; nothing added the imported (or sealed)
 			// instance, so every commit decoded 163k transactions from MDBX
@@ -231,6 +259,9 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		dChgTruncate time.Duration
 		dChgSets     time.Duration
 		dChgHistory  time.Duration
+		// histStaged: this block's changesets went to ChangeSetStaged
+		// (deferred catch-up history).
+		histStaged bool
 		dRoot2       time.Duration
 		dQMDBFlush   time.Duration
 		dQMDBMeta    time.Duration
@@ -242,7 +273,11 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		nSlots int
 	)
 
-	if err := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
+	update := bc.ChainDB.Update
+	if inBatch {
+		update = func(_ context.Context, f func(kv.RwTx) error) error { return f(pw.tx) }
+	}
+	if err := update(bc.ctx, func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		if traceNativeCommit {
 			writeTxID = tx.ViewID()
@@ -365,14 +400,43 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 			if err := changeset.Truncate(tx, blockNumber.Uint64()); err != nil {
 				return fmt.Errorf("truncating stale changesets for block %d failed: %w", blockNumber.Uint64(), err)
 			}
+			if err := changeset.TruncateStaged(tx, blockNumber.Uint64()); err != nil {
+				return fmt.Errorf("truncating stale staged changesets for block %d failed: %w", blockNumber.Uint64(), err)
+			}
 			dChgTruncate = time.Since(tSub)
 			tSub = time.Now()
-			if err := stateWriter.WriteChangeSets(); err != nil {
+			// Range catch-up with deferred history: one staged row instead of
+			// the DupSort changeset rows and the index update. Node-local; the
+			// background backfill restores both (see changeset.staged.go).
+			csw := plainWriter.ChangeSetWriter()
+			histStaged = csw != nil && bc.catchUpHistoryDeferred()
+			if histStaged {
+				if err := csw.WriteStagedChangeSets(); err != nil {
+					return fmt.Errorf("staging changesets for block %d failed: %w", blockNumber.Uint64(), err)
+				}
+			} else if err := stateWriter.WriteChangeSets(); err != nil {
 				return fmt.Errorf("writing changesets for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dChgSets = time.Since(tSub)
 			tSub = time.Now()
-			if err := stateWriter.WriteHistory(); err != nil {
+			// The index is built in block order: once a block's index update
+			// is deferred, every later one is too until the backfill clears
+			// the lag marker (only when the index is maintained inline here).
+			lagging := false
+			if !state.HistoryIndexDisabled() && !state.HistoryIndexDeferred() {
+				lagging = histStaged
+				if !lagging {
+					_, lagging, err = changeset.ReadHistoryLag(tx)
+					if err != nil {
+						return fmt.Errorf("reading history lag for block %d failed: %w", blockNumber.Uint64(), err)
+					}
+				}
+			}
+			if lagging {
+				if err := changeset.ExtendHistoryLag(tx, blockNumber.Uint64()); err != nil {
+					return fmt.Errorf("recording deferred history for block %d failed: %w", blockNumber.Uint64(), err)
+				}
+			} else if err := stateWriter.WriteHistory(); err != nil {
 				return fmt.Errorf("writing history for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dChgHistory = time.Since(tSub)
@@ -511,7 +575,13 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 				dRoot2 = time.Since(tPhase)
 			}
 			tPhase = time.Now()
-			if _, err := bc.qmdbRootComputer.FlushTo(tx); err != nil {
+			if pw != nil {
+				// The rows FlushTo produced at the hand-off, when the tree was
+				// exactly at this block.
+				if err := pw.flush.replay(tx); err != nil {
+					return fmt.Errorf("writing captured QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
+				}
+			} else if _, err := bc.qmdbRootComputer.FlushTo(tx); err != nil {
 				return fmt.Errorf("flushing QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			dQMDBFlush = time.Since(tPhase)
@@ -526,9 +596,14 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 			// cursor pointing past rows that never reached disk, and evicted
 			// entries recoverable from nowhere. Peek at the undo without
 			// consuming it; the failure path needs it intact.
-			undo := bc.qmdbRootComputer.LastUndo()
-			if undo == nil {
-				undo = &qmdb.BlockUndo{PrevNextSlot: bc.qmdbRootComputer.Tree().NextSlot()}
+			var undo *qmdb.BlockUndo
+			if pw != nil {
+				undo = pw.undo
+			} else {
+				undo = bc.qmdbRootComputer.LastUndo()
+				if undo == nil {
+					undo = &qmdb.BlockUndo{PrevNextSlot: bc.qmdbRootComputer.Tree().NextSlot()}
+				}
 			}
 			if err := rawdb.WriteQMDBUndo(tx, blockNumber.Uint64(), undo); err != nil {
 				return fmt.Errorf("writing QMDB undo for block %d failed: %w", blockNumber.Uint64(), err)
@@ -555,26 +630,14 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 				return fmt.Errorf("writing QMDB applied marker for block %d failed: %w", blockNumber.Uint64(), err)
 			}
 			if hdr, ok := blk.Header().(*block.Header); ok && bc.chainConfig != nil && bc.chainConfig.IsDeferredExecution(hdr.Time) {
-				root, ok := ibs.LastIntermediateRoot()
-				if !ok {
-					return fmt.Errorf("deferred execution: block %d has no computed root to store", blockNumber.Uint64())
-				}
-				// The leader's build already computed this block's result (the
-				// receipts root and bloom over every receipt): the same state and
-				// the same receipts. Take it when its root agrees; otherwise
-				// derive it here as a follower does.
-				result, hinted := bc.takeExecutedResultHint(blk.Hash())
-				if !hinted || result.Root != root {
-					gasUsed, err := executedGasForWrite(bc.chainConfig, hdr, receipts, blockGas, result, hinted)
-					if err != nil {
+				var result rawdb.ExecutedResult
+				if pw != nil {
+					result = pw.result
+				} else {
+					var err error
+					if result, err = bc.executedResultForWrite(blk, hdr, ibs, receipts, blockGas); err != nil {
 						return err
 					}
-					ownRequests, ownRequestsSet := ibs.BlockRequestsHash()
-					requestsHash, err := executedRequestsHashForWrite(bc.chainConfig, hdr, ownRequests, ownRequestsSet, result, hinted)
-					if err != nil {
-						return err
-					}
-					result = ExecutedResultFor(bc.chainConfig, blockNumber.Uint64(), root, receipts, gasUsed, requestsHash)
 				}
 				if err := rawdb.WriteExecutedResult(tx, blk.Hash(), result); err != nil {
 					return fmt.Errorf("storing execution result of block %d: %w", blockNumber.Uint64(), err)
@@ -626,10 +689,18 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 				}
 			}
 		}
+		if pw != nil && pw.beforeCommit != nil {
+			if err := pw.beforeCommit(blockNumber.Uint64()); err != nil {
+				return err
+			}
+		}
 		dInClosure = time.Since(tClosureStart)
 		return nil
 	}); err != nil {
-		if bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		if pw == nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+			// A pipelined write leaves the tree to its join (the importing
+			// goroutine), which reloads it from the store.
+			//
 			// The tx rolled back: discard the staged flush cursor and re-queue
 			// the staged dead-row reclaims. lastUndo is intentionally KEPT —
 			// the peel (revertUncommittedQMDBAppends / the next import's
@@ -650,7 +721,8 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 	// Captured the instant Update returns, so `dUpdate - begin - inClosure`
 	// isolates the aggregate commit path from everything the closure did.
 	dUpdate := time.Since(tUpdateStart)
-	if ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+	if pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		// (A pipelined write's join does this on the importing goroutine.)
 		// The tx is durable: adopt the staged flush cursor, then evict the
 		// flushed window (its rows are now recoverable from cold) and consume
 		// the undo so a LATER failure can't peel this committed block's appends
@@ -704,6 +776,9 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		if nAccts > 0 || nSlots > 0 {
 			fields = append(fields, "accts", nAccts, "slots", nSlots)
 		}
+		if histStaged {
+			fields = append(fields, "histDeferred", true)
+		}
 		if dTotal >= slowBlockThreshold {
 			log.Info("blockwrite phases", fields...)
 		} else {
@@ -716,7 +791,9 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 		bc.jmtStoreRefresh()
 	}
 
-	if externTd != nil {
+	if inBatch {
+		pw.td = externTd
+	} else if externTd != nil {
 		bc.tdCache.Add(blk.Hash(), externTd)
 	}
 
@@ -866,4 +943,34 @@ func (bc *BlockChain) writeKnownBlock(tx kv.RwTx, blk block.IBlock) error {
 		}
 	}
 	return nil
+}
+
+// executedResultForWrite is the deferred-execution result stored with blk:
+// the root its execution computed on ibs, the receipts root and bloom of
+// receipts, its gas figure and requests hash -- or the leader's build hint
+// for the same block when its root agrees.
+func (bc *BlockChain) executedResultForWrite(blk block.IBlock, hdr *block.Header, ibs *state.IntraBlockState, receipts []*block.Receipt, blockGas *uint64) (rawdb.ExecutedResult, error) {
+	number := hdr.Number.Uint64()
+	root, ok := ibs.LastIntermediateRoot()
+	if !ok {
+		return rawdb.ExecutedResult{}, fmt.Errorf("deferred execution: block %d has no computed root to store", number)
+	}
+	// The leader's build already computed this block's result (the
+	// receipts root and bloom over every receipt): the same state and
+	// the same receipts. Take it when its root agrees; otherwise
+	// derive it here as a follower does.
+	result, hinted := bc.takeExecutedResultHint(blk.Hash())
+	if !hinted || result.Root != root {
+		gasUsed, err := executedGasForWrite(bc.chainConfig, hdr, receipts, blockGas, result, hinted)
+		if err != nil {
+			return rawdb.ExecutedResult{}, err
+		}
+		ownRequests, ownRequestsSet := ibs.BlockRequestsHash()
+		requestsHash, err := executedRequestsHashForWrite(bc.chainConfig, hdr, ownRequests, ownRequestsSet, result, hinted)
+		if err != nil {
+			return rawdb.ExecutedResult{}, err
+		}
+		result = ExecutedResultFor(bc.chainConfig, number, root, receipts, gasUsed, requestsHash)
+	}
+	return result, nil
 }

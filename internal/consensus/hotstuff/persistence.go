@@ -61,6 +61,22 @@ type ConsensusState struct {
 	LastCommitVotedView ViewNumber
 	LastCommitVotedHash types.Hash
 
+	// HighestTimeoutView is the highest view this node sent a Timeout for
+	// (E7a): no Round-1 vote and no CommitVote is cast in a view at or below
+	// it. Journalled before the Timeout leaves the node, like a vote (AM35,
+	// AM38 item 9). Zero = never timed out. Stored as an optional trailing
+	// field of the v2 record; a record without it decodes as zero.
+	HighestTimeoutView ViewNumber
+
+	// VoteFloor is the AM43 vote floor: no vote in a view <= it, taken from
+	// the operator knob (--consensus.vote-floor). VoteFloorPending marks a
+	// node that started without a journal and without the knob: it abstains
+	// (no vote at all), and a restart without the knob keeps abstaining
+	// instead of treating the record as a full journal. Both are optional
+	// trailing fields after HighestTimeoutView.
+	VoteFloor        ViewNumber
+	VoteFloorPending bool
+
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
 	VoteEpoch *voteEpochSnapshot
@@ -91,11 +107,13 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 		return fmt.Errorf("encode committed_qc: %w", err)
 	}
 
-	// v2: header + lockedQC_len(4) + lockedQC + committedQC_len(4) + committedQC.
-	// Both QCs are length-prefixed (v1 length-prefixed only the first and let the
-	// second run to the end of the buffer), so a future revision can append new
-	// trailing fields without breaking this decoder.
-	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes)
+	// v2: header + lockedQC_len(4) + lockedQC + committedQC_len(4) + committedQC
+	// + highestTimeoutView(8). Both QCs are length-prefixed (v1 length-prefixed
+	// only the first and let the second run to the end of the buffer), so new
+	// trailing fields append without breaking an older decoder, which ignores
+	// them. highestTimeoutView (E7a) is the first such trailing field.
+	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending).
+	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
 	buf := make([]byte, size)
 
 	pos := copy(buf, consensusStateMagicV2)
@@ -115,7 +133,14 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	pos += copy(buf[pos:], lockedQCBytes)
 	binary.LittleEndian.PutUint32(buf[pos:], uint32(len(committedQCBytes)))
 	pos += 4
-	copy(buf[pos:], committedQCBytes)
+	pos += copy(buf[pos:], committedQCBytes)
+	binary.LittleEndian.PutUint64(buf[pos:], state.HighestTimeoutView)
+	pos += 8
+	binary.LittleEndian.PutUint64(buf[pos:], state.VoteFloor)
+	pos += 8
+	if state.VoteFloorPending {
+		buf[pos] = 1
+	}
 
 	return tx.Put(modules.HotStuffState, hotstuffStateKey, buf)
 }
@@ -180,6 +205,16 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	} else if prev.View == merged.View && prev.ConsecutiveTimeouts > merged.ConsecutiveTimeouts {
 		merged.ConsecutiveTimeouts = prev.ConsecutiveTimeouts
 	}
+	// E7a: a sent Timeout is never withdrawn either.
+	if prev.HighestTimeoutView > merged.HighestTimeoutView {
+		merged.HighestTimeoutView = prev.HighestTimeoutView
+	}
+	// AM43: the floor only rises; an established floor ends an abstention,
+	// so a stale abstaining snapshot cannot re-open it.
+	if prev.VoteFloor > merged.VoteFloor {
+		merged.VoteFloor = prev.VoteFloor
+	}
+	merged.VoteFloorPending = (merged.VoteFloorPending || prev.VoteFloorPending) && merged.VoteFloor == 0
 	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
 		return nil, err
 	}
@@ -290,9 +325,25 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode locked_qc: %w", err)
 	}
-	committedQCBytes, _, err := readLenPrefixed(val, next, "committed_qc")
+	committedQCBytes, next, err := readLenPrefixed(val, next, "committed_qc")
 	if err != nil {
 		return nil, err
+	}
+	// Optional trailing field (E7a); absent in records written before it.
+	switch rest := len(val) - next; {
+	case rest >= 8:
+		st.HighestTimeoutView = binary.LittleEndian.Uint64(val[next:])
+		next += 8
+	case rest != 0:
+		return nil, fmt.Errorf("hotstuff state corrupted: truncated highest_timeout_view (%d bytes)", rest)
+	}
+	// Optional trailing fields (AM43): voteFloor(8) + flags(1).
+	switch rest := len(val) - next; {
+	case rest >= 9:
+		st.VoteFloor = binary.LittleEndian.Uint64(val[next:])
+		st.VoteFloorPending = val[next+8]&1 != 0
+	case rest != 0:
+		return nil, fmt.Errorf("hotstuff state corrupted: truncated vote_floor (%d bytes)", rest)
 	}
 	committedQC, err := decodeQC(committedQCBytes)
 	if err != nil {

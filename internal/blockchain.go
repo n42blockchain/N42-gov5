@@ -53,8 +53,8 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/common/utils"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/exex"
 	"github.com/n42blockchain/N42/internal/p2p"
@@ -68,6 +68,7 @@ import (
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
@@ -123,9 +124,9 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		return nil, err
 	}
 
-	blockCache, _ := lru.New[types.Hash, *block.Block](blockCacheLimit)
+	blockCache := newBlockLRU(blockCacheLimit, blockCacheMaxTxs, blockCacheMinBlocks)
 	futureBlocks, _ := lru.New[types.Hash, *block.Block](maxFutureBlocks)
-	receiptsCache, _ := lru.New[types.Hash, []*block.Receipt](receiptsCacheLimit)
+	receiptsCache := newReceiptsCache(receiptsCacheLimit, receiptsCacheBudget)
 	tdCache, _ := lru.New[types.Hash, *uint256.Int](tdCacheLimit)
 	numberCache, _ := lru.New[types.Hash, uint64](numberCacheLimit)
 	headerCache, _ := lru.New[types.Hash, *block.Header](headerCacheLimit)
@@ -239,7 +240,9 @@ func (bc *BlockChain) SetSenderHintSource(s SenderHintSource) {
 
 // SetExecutedHook attaches the early-vote notification: fired the moment a
 // block's execution and state validation succeed during import, before the
-// block is persisted, so consensus voting can overlap the MDBX commit.
+// block is persisted, so consensus voting can overlap the MDBX commit. On a
+// profile-1 chain only the prepare vote may follow it; the commit vote waits
+// for the post-persist import notice (AM35).
 func (bc *BlockChain) SetExecutedHook(h func(hash, txHash, parentHash types.Hash, number uint64, extra []byte)) {
 	bc.executedHook = h
 	log.Info("Executed hook attached; consensus votes will not wait for block persistence")
@@ -648,8 +651,8 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	// trigger aligns the applied head to the parent and builds again.
 	if parentRoot != (types.Hash{}) {
 		if got := rc.Root(); got != parentRoot {
-			return nil, fmt.Errorf("miner tree reloaded at root %x, build parent root %x: parent is not the applied head and its build is not on the tree",
-				got[:6], parentRoot[:6])
+			return nil, fmt.Errorf("miner tree reloaded at root %x, build parent root %x: %w",
+				got[:6], parentRoot[:6], ErrMinerParentNotApplied)
 		}
 	}
 	return rc, nil
@@ -1288,6 +1291,9 @@ func (bc *BlockChain) processFutureBlocks() {
 		bc.futureBlocks.Remove(b.Hash())
 		bc.futureAuth.drop(b.Hash())
 		inserted++
+		if hook := bc.futureHook.Load(); hook != nil {
+			(*hook)(b)
+		}
 	}
 	if inserted > 0 {
 		log.Infof("insert %d future block(s) success from %d queued", inserted, len(blocks))
@@ -1405,7 +1411,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	// writing one TxLookup row per transaction) are what set the block cycle at
 	// a high gas ceiling -- measured at 2.7 s mean of a 3.53 s cycle.
 	var dRead, dWalk, dLookup, dLock, dBody time.Duration
-	var indexed *block.Block
+	var indexed []*block.Block
 	tCommit := time.Now()
 	// The committed block is two views old and almost always the instance
 	// this node imported, still in the block cache with every transaction
@@ -1515,6 +1521,14 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		curHash := hash
 		curParent := blk.ParentHash()
 		rewrote := false
+		// Ancestors this walk made canonical: their own commit never ran
+		// (a crash between their import and their commit, or one commit for
+		// a whole catch-up batch), so their TxLookup rows are written below
+		// with the committed block's. Collected newest first.
+		var walked []numHash
+		// Blocks the walk displaced from a height: their TxLookup rows still
+		// name that height and are removed below, before the new rows land.
+		var replaced []numHash
 		for {
 			existing, rerr := rawdb.ReadCanonicalHash(tx, curNum)
 			if rerr != nil {
@@ -1525,6 +1539,12 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 					return werr
 				}
 				rewrote = true
+				if curHash != hash && curNum > 0 {
+					walked = append(walked, numHash{curNum, curHash})
+				}
+				if existing != (types.Hash{}) && curNum > 0 {
+					replaced = append(replaced, numHash{curNum, existing})
+				}
 			}
 			if curNum == 0 {
 				break
@@ -1554,6 +1574,11 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// chain prefix, or the by-number range server hands catching-up peers a
 		// non-linked tail. TruncateCanonicalHash deletes every row >= from, so
 		// one call self-heals a previously poisoned table.
+		//
+		// Follow-up, deliberately open: the truncated blocks' TxLookup rows
+		// stay. They give no wrong answer (a row names only a height and the
+		// reader checks that canonical block's transactions), but they are
+		// not cleaned up, unlike the rows of blocks the walk above displaces.
 		headNum := blk.Number64().Uint64()
 		if above, aerr := rawdb.ReadCanonicalHash(tx, headNum+1); aerr != nil {
 			return aerr
@@ -1584,10 +1609,35 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// per transaction keyed by transaction hash dirtied thousands of
 		// scattered pages and made mdbx_txn_commit 94.6% of this phase.
 		tLookup := time.Now()
+		// A displaced block's rows point at a height whose canonical block no
+		// longer holds those transactions. Table rows exist on either path
+		// (legacy import-time writers, or a node that ran without the tail
+		// tier), so they are removed on both.
+		if err := deleteDisplacedTxLookup(tx, replaced); err != nil {
+			return err
+		}
+		// Every block this commit made canonical is indexed, oldest first:
+		// the tail tier requires consecutive heights, and a gap reset it.
+		ancestors := make([]*block.Block, 0, len(walked))
+		for i := len(walked) - 1; i >= 0; i-- {
+			anc := bc.cachedOrReadBlock(tx, walked[i])
+			if anc == nil {
+				// Not an error: failing the commit over an index row would
+				// stall consensus. The startup TxLookup repair (table) or the
+				// tail rebuild (tail tier) fills it once the body is local.
+				log.Warn("commit-to-canonical: walked ancestor has no local body, its transactions stay unindexed until repaired",
+					"number", walked[i].num, "hash", walked[i].hash)
+				continue
+			}
+			ancestors = append(ancestors, anc)
+		}
 		if bc.txIndexer == nil {
+			for _, anc := range ancestors {
+				rawdb.WriteTxLookupEntries(tx, anc)
+			}
 			rawdb.WriteTxLookupEntries(tx, blk)
 		} else {
-			indexed = blk
+			indexed = append(ancestors, blk)
 		}
 		dLookup = time.Since(tLookup)
 		// currentBlock is published AFTER the MDBX commit below succeeds —
@@ -1631,8 +1681,8 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	// closure dirtied, which for one TxLookup row per transaction is thousands
 	// of random-key B-tree inserts.
 	total := time.Since(tCommit)
-	if indexed != nil {
-		txs := indexed.Transactions()
+	for _, ib := range indexed {
+		txs := ib.Transactions()
 		hashes := make([]types.Hash, len(txs))
 		// Memoised on the cached instance; a fresh decode still hashes, but
 		// across the cores rather than one.
@@ -1657,7 +1707,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 			}
 			wg.Wait()
 		}
-		bc.txIndexer.Add(indexed.Number64().Uint64(), hashes)
+		bc.txIndexer.Add(ib.Number64().Uint64(), hashes)
 	}
 	log.Info("commit-to-canonical phases",
 		"number", committedNumber, "lock", dLock, "read", dRead, "walk", dWalk,
@@ -1671,6 +1721,52 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// head subscribers. A local seal is only a speculative candidate on
 		// HotStuff; followers never emit that miner event at all.
 		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+	}
+	return nil
+}
+
+// numHash names a block by height and hash.
+type numHash struct {
+	num  uint64
+	hash types.Hash
+}
+
+// cachedOrReadBlock returns the block from the in-process cache when it is
+// there (the steady case: this process imported it), else from the database.
+func (bc *BlockChain) cachedOrReadBlock(tx kv.Getter, nh numHash) *block.Block {
+	if bc.blockCache != nil {
+		if b, ok := bc.blockCache.Get(nh.hash); ok && b != nil {
+			return b
+		}
+	}
+	return rawdb.ReadBlock(tx, nh.hash, nh.num)
+}
+
+// deleteDisplacedTxLookup removes the TxLookup rows of blocks a canonical walk
+// displaced. A row is keyed by transaction hash and holds only a height, so a
+// displaced block's row would send a lookup to the new canonical block at that
+// height, which does not hold the transaction. Only rows still naming the
+// displaced height are removed: a transaction the new chain also carries gets
+// its row back when the new blocks are indexed right after this.
+func deleteDisplacedTxLookup(tx kv.RwTx, displaced []numHash) error {
+	for _, d := range displaced {
+		old := rawdb.ReadBlock(tx, d.hash, d.num)
+		if old == nil {
+			continue
+		}
+		for _, txn := range old.Transactions() {
+			key := txn.Hash()
+			v, err := tx.GetOne(modules.TxLookup, key.Bytes())
+			if err != nil {
+				return err
+			}
+			if len(v) == 0 || new(uint256.Int).SetBytes(v).Uint64() != d.num {
+				continue
+			}
+			if err := rawdb.DeleteTxLookupEntry(tx, key); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -2236,60 +2332,7 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		}
 		defer tx.Rollback()
 
-		plainReader := state.NewPlainStateReader(tx)
-		var stateReader state.StateReader = plainReader
-		// The optional batch reader is limited to a single MDBX database and the
-		// serial plain-state path; wrapper caches and the experimental shared-reader
-		// parallel executor retain their existing behavior.
-		if _, directMDBX := db.(*mdbx.MdbxKV); directMDBX && accountPrefetchWorkers > 0 &&
-			!bc.parallelEVM && !bc.prefetchEnabled && commitment.QMDBStateReadMode() == commitment.QMDBReadOff {
-			stateReader = &blockAccountPrefetchReader{PlainStateReader: plainReader, ctx: ctx, db: db, viewID: tx.ViewID(), workers: accountPrefetchWorkers}
-		}
-		if cache := layered.ExtractCache(db); cache != nil {
-			stateReader = state.NewCachedStateReader(stateReader, cache)
-		}
-		// N42_STATE_READ_QMDB (default off) reads accounts and storage slots
-		// from the QMDB tree instead of the address-keyed `Account` table.
-		// Round 19's write probe put `Account` at 16,096 random-keyed rows a
-		// block -- ~64.4 MB of the 71.0 MB MDBX dirties, 90% of the bytes from
-		// 10% of the payload -- and the tree already holds the same values in
-		// the same encoding. `verify` reads both and reports divergence while
-		// still ANSWERING from the plain reader, so an equivalence round cannot
-		// change a block's outcome; nothing here stops the plain write.
-		if mode := commitment.QMDBStateReadMode(); mode != commitment.QMDBReadOff &&
-			bc.qmdbEnabled && bc.qmdbRootComputer != nil {
-			if src := bc.qmdbRootComputer.ValueSource(); src != nil {
-				stateReader = commitment.NewQMDBStateReader(src, stateReader, mode)
-			}
-		}
-		// The parallel processor seeds this layer with the block's
-		// delta-credited recipients, read across its workers, so the
-		// block-end fold does not read them from the store one by one.
-		prefetch := state.NewAccountPrefetch(stateReader)
-		stateReader = prefetch
-		ibs := state.New(stateReader)
-		ibs.SetAccountPrefetch(prefetch)
-		// Inject root computer for tree-based state root computation.
-		// JMT: only for fresh chains where all blocks use JMT from genesis.
-		// MPT: always inject when enabled (branches persisted in MDBX).
-		if bc.rootComputer != nil && bc.jmtForBlockProcessing {
-			ibs.SetRootComputer(bc.rootComputer)
-		}
-		if bc.mptEnabled && bc.mptRootComputer != nil {
-			bc.mptRootComputer.SetReadTx(tx)
-			bc.mptRootComputer.SetStateReader(commitment.NewPlainStateMPTReader(tx))
-			ibs.SetRootComputer(bc.mptRootComputer)
-		}
-		if bc.qmdbEnabled && bc.qmdbRootComputer != nil {
-			// QMDB faults flushed entries back from the committed positional log
-			// via this block's read tx; the in-RAM index keeps key->slot resident.
-			bc.qmdbRootComputer.SetCold(tx)
-			ibs.SetRootComputer(bc.qmdbRootComputer)
-		}
-		// The unchanged-account rule (UnchangedAccountNoOpTime) for this
-		// block, decided as block production, HotStuff's Finalize and replay
-		// decide it, so an APoS engine's Finalize computes the same root.
-		ibs.ApplyUnchangedAccountRule(bc.chainConfig, blockTime)
+		ibs, stateReader := bc.importState(ctx, db, tx, blockTime, nil)
 		stateWriter := state.NewNoopWriter()
 
 		nopay, err := f(tx, ibs, stateReader, stateWriter)
@@ -2464,83 +2507,10 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		}
 		dAlign = time.Since(tAlign)
 		ibs, nopay, err := evmRecord(bc.ctx, bc.ChainDB, blockNumber.Uint64(), blk.Time(), func(tx kv.Tx, ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (map[types.Address]*uint256.Int, error) {
-			getHeader := func(hash types.Hash, number uint64) *block.Header {
-				return rawdb.ReadHeader(tx, hash, number)
-			}
-			blockHashFunc := GetHashFn(concreteHeader, getHeader)
-
-			// Start state prefetching in background if cache is available.
-			if bc.prefetchEnabled {
-				prefetcher := NewStatePrefetcher(bc.chainConfig)
-				if bc.prefetchPredictor != nil {
-					prefetcher.SetPredictor(bc.prefetchPredictor)
-				}
-				prefetcher.Prefetch(concreteBlock, reader)
-				defer prefetcher.Close()
-			}
-
-			if bc.chainConfig != nil && bc.chainConfig.IsDeferredExecution(concreteBlock.Header().(*block.Header).Time) {
-				hdr := concreteBlock.Header().(*block.Header)
-				parentHdr := rawdb.ReadHeader(tx, hdr.ParentHash, hdr.Number.Uint64()-1)
-				if parentHdr == nil {
-					return nil, fmt.Errorf("%w: parent header %x of block %d not stored", ErrDeferredResultUnknown, hdr.ParentHash[:8], hdr.Number.Uint64())
-				}
-				if err := checkDeferredHeader(bc.chainConfig, tx, hdr, parentHdr); err != nil {
-					if errors.Is(err, ErrDeferredResultUnknown) {
-						// The parent is stored but not applied here yet: queue
-						// and retry after it lands, like a missing ancestor.
-						return nil, fmt.Errorf("%w: %w", ErrPrunedAncestor, err)
-					}
-					bc.reportBlock(blk, nil, err)
-					return nil, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
-				}
-			}
-			pstart := time.Now()
-			var nopay map[types.Address]*uint256.Int
-			if bc.parallelEVM {
-				if sp, ok := bc.process.(*StateProcessor); ok {
-					receipts, nopay, logs, usedGas, err = sp.ProcessParallel(concreteBlock, ibs, reader, writer, blockHashFunc)
-				} else {
-					receipts, nopay, logs, usedGas, err = bc.process.Process(concreteBlock, ibs, reader, writer, blockHashFunc)
-				}
-			} else {
-				receipts, nopay, logs, usedGas, err = bc.process.Process(concreteBlock, ibs, reader, writer, blockHashFunc)
-			}
-			if err != nil {
-				// Only a deterministic execution / consensus violation is a bad
-				// block. Transient/internal failures — a nonce-too-high ordering
-				// gap (block ran ahead of the executed state), context
-				// cancellation, an unavailable ancestor, or a DB/IO error wrapped
-				// as consensus.ErrInternal — are RETRYABLE: the outer loop queues
-				// or retries them. Marking those BAD cached a healthy block as bad
-				// until a restart cleared the LRU (the recurring QMDB pain); the
-				// is_validation_error split (mirroring reth) prevents it.
-				if consensus.IsInternalError(err) || strings.Contains(err.Error(), "nonce too high") {
-					return nil, err
-				}
-				bc.reportBlock(blk, receipts, err)
-				return nil, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
-			}
-			ptime := time.Since(pstart)
-			dProcess = ptime
-			// Split Process into EVM execution vs state root #3. Both the serial
-			// Process and the strict parallel run publish their breakdown (the
-			// parallel one adds setup and collect).
-			if sp, ok := bc.process.(*StateProcessor); ok {
-				procPhases = sp.LastPhases()
-			}
-
-			vstart := time.Now()
-			if err := bc.validator.ValidateState(blk, ibs, receipts, usedGas); err != nil {
-				bc.reportBlock(blk, receipts, err)
-				return nil, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
-			}
-			vtime := time.Since(vstart)
-			dValidate = vtime
-
-			blockExecutionTimer.Observe(float64(ptime))
-			blockValidationTimer.Observe(float64(vtime))
-			return nopay, nil
+			res, xerr := bc.executeImportBlock(tx, ibs, reader, writer, concreteBlock, concreteHeader, nil)
+			receipts, logs, usedGas = res.receipts, res.logs, res.usedGas
+			procPhases, dProcess, dValidate = res.phases, res.dProcess, res.dValidate
+			return res.nopay, xerr
 		})
 		if err != nil {
 			// The execution tx above rolled back, but the live QMDB tree is
@@ -2714,6 +2684,196 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 	}
 	stats.ignored += it.remaining()
 	return it.index, err
+}
+
+// importExec is what executing an imported block produced.
+type importExec struct {
+	receipts  block.Receipts
+	nopay     map[types.Address]*uint256.Int
+	logs      []*block.Log
+	usedGas   uint64
+	phases    ProcessPhases
+	dProcess  time.Duration
+	dValidate time.Duration
+}
+
+// importParent is an imported block's parent whose write is still in flight
+// (range catch-up pipelining): its header and executed result are not in the
+// store yet. nil on every other path.
+type importParent struct {
+	hash   types.Hash
+	hdr    *block.Header
+	result rawdb.ExecutedResult
+}
+
+// executeImportBlock runs an imported block on ibs: the deferred-execution
+// header check, Process (state root included) and ValidateState. Errors are
+// classified as insertChain has always classified them: a deterministic
+// violation is wrapped in consensus.ErrExecutionInvalid (and reported), a
+// transient one is returned as is.
+func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets,
+	concreteBlock *block.Block, concreteHeader *block.Header, parent *importParent) (res importExec, _ error) {
+	var blk block.IBlock = concreteBlock
+	getHeader := func(hash types.Hash, number uint64) *block.Header {
+		if parent != nil && parent.hdr != nil && hash == parent.hash && number == parent.hdr.Number.Uint64() {
+			return parent.hdr
+		}
+		return rawdb.ReadHeader(tx, hash, number)
+	}
+	blockHashFunc := GetHashFn(concreteHeader, getHeader)
+
+	// Start state prefetching in background if cache is available.
+	if bc.prefetchEnabled {
+		prefetcher := NewStatePrefetcher(bc.chainConfig)
+		if bc.prefetchPredictor != nil {
+			prefetcher.SetPredictor(bc.prefetchPredictor)
+		}
+		prefetcher.Prefetch(concreteBlock, reader)
+		defer prefetcher.Close()
+	}
+
+	if bc.chainConfig != nil && bc.chainConfig.IsDeferredExecution(concreteBlock.Header().(*block.Header).Time) {
+		hdr := concreteBlock.Header().(*block.Header)
+		var derr error
+		if parent != nil && parent.hdr != nil && hdr.ParentHash == parent.hash {
+			// The parent's write is in flight: its header and executed
+			// result come from the import that handed it off.
+			derr = checkDeferredHeaderAgainst(bc.chainConfig, hdr, parent.hdr, func() (rawdb.ExecutedResult, error) {
+				return parent.result, nil
+			})
+		} else {
+			parentHdr := rawdb.ReadHeader(tx, hdr.ParentHash, hdr.Number.Uint64()-1)
+			if parentHdr == nil {
+				return res, fmt.Errorf("%w: parent header %x of block %d not stored", ErrDeferredResultUnknown, hdr.ParentHash[:8], hdr.Number.Uint64())
+			}
+			derr = checkDeferredHeader(bc.chainConfig, tx, hdr, parentHdr)
+		}
+		if derr != nil {
+			if errors.Is(derr, ErrDeferredResultUnknown) {
+				// The parent is stored but not applied here yet: queue
+				// and retry after it lands, like a missing ancestor.
+				return res, fmt.Errorf("%w: %w", ErrPrunedAncestor, derr)
+			}
+			bc.reportBlock(blk, nil, derr)
+			return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, derr)
+		}
+	}
+	pstart := time.Now()
+	var err error
+	if bc.parallelEVM {
+		if sp, ok := bc.process.(*StateProcessor); ok {
+			res.receipts, res.nopay, res.logs, res.usedGas, err = sp.ProcessParallel(concreteBlock, ibs, reader, writer, blockHashFunc)
+		} else {
+			res.receipts, res.nopay, res.logs, res.usedGas, err = bc.process.Process(concreteBlock, ibs, reader, writer, blockHashFunc)
+		}
+	} else {
+		res.receipts, res.nopay, res.logs, res.usedGas, err = bc.process.Process(concreteBlock, ibs, reader, writer, blockHashFunc)
+	}
+	if err != nil {
+		// Only a deterministic execution / consensus violation is a bad
+		// block. Transient/internal failures — a nonce-too-high ordering
+		// gap (block ran ahead of the executed state), context
+		// cancellation, an unavailable ancestor, or a DB/IO error wrapped
+		// as consensus.ErrInternal — are RETRYABLE: the outer loop queues
+		// or retries them. Marking those BAD cached a healthy block as bad
+		// until a restart cleared the LRU (the recurring QMDB pain); the
+		// is_validation_error split (mirroring reth) prevents it.
+		if consensus.IsInternalError(err) || strings.Contains(err.Error(), "nonce too high") {
+			return res, err
+		}
+		bc.reportBlock(blk, res.receipts, err)
+		return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
+	}
+	ptime := time.Since(pstart)
+	res.dProcess = ptime
+	// Split Process into EVM execution vs state root #3. Both the serial
+	// Process and the strict parallel run publish their breakdown (the
+	// parallel one adds setup and collect).
+	if sp, ok := bc.process.(*StateProcessor); ok {
+		res.phases = sp.LastPhases()
+	}
+
+	vstart := time.Now()
+	if err := bc.validator.ValidateState(blk, ibs, res.receipts, res.usedGas); err != nil {
+		bc.reportBlock(blk, res.receipts, err)
+		return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
+	}
+	vtime := time.Since(vstart)
+	res.dValidate = vtime
+
+	blockExecutionTimer.Observe(float64(ptime))
+	blockValidationTimer.Observe(float64(vtime))
+	return res, nil
+}
+
+// importState builds the IntraBlockState an imported block executes on:
+// the plain state of tx, the configured read wrappers, and the live root
+// computers. layers, when set, are unwritten ancestors' post-states laid
+// over the store (range catch-up pipelining); nil everywhere else.
+func (bc *BlockChain) importState(ctx context.Context, db kv.RwDB, tx kv.Tx, blockTime uint64, layers []*state.PostState) (*state.IntraBlockState, state.StateReader) {
+	plainReader := state.NewPlainStateReader(tx)
+	var stateReader state.StateReader = plainReader
+	// The optional batch reader is limited to a single MDBX database and the
+	// serial plain-state path; wrapper caches and the experimental shared-reader
+	// parallel executor retain their existing behavior.
+	if _, directMDBX := db.(*mdbx.MdbxKV); directMDBX && accountPrefetchWorkers > 0 &&
+		!bc.parallelEVM && !bc.prefetchEnabled && commitment.QMDBStateReadMode() == commitment.QMDBReadOff {
+		stateReader = &blockAccountPrefetchReader{PlainStateReader: plainReader, ctx: ctx, db: db, viewID: tx.ViewID(), workers: accountPrefetchWorkers}
+	}
+	if cache := layered.ExtractCache(db); cache != nil {
+		stateReader = state.NewCachedStateReader(stateReader, cache)
+	}
+	// N42_STATE_READ_QMDB (default off) reads accounts and storage slots
+	// from the QMDB tree instead of the address-keyed `Account` table.
+	// Round 19's write probe put `Account` at 16,096 random-keyed rows a
+	// block -- ~64.4 MB of the 71.0 MB MDBX dirties, 90% of the bytes from
+	// 10% of the payload -- and the tree already holds the same values in
+	// the same encoding. `verify` reads both and reports divergence while
+	// still ANSWERING from the plain reader, so an equivalence round cannot
+	// change a block's outcome; nothing here stops the plain write.
+	if mode := commitment.QMDBStateReadMode(); mode != commitment.QMDBReadOff &&
+		bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		if src := bc.qmdbRootComputer.ValueSource(); src != nil {
+			stateReader = commitment.NewQMDBStateReader(src, stateReader, mode)
+		}
+	}
+	// Range catch-up pipelining: the parent's unwritten post-state, layered
+	// over the store (nil on every other path).
+	if len(layers) > 0 {
+		stateReader = state.LayerPostStates(layers, stateReader)
+	}
+	// The parallel processor seeds this layer with the block's
+	// delta-credited recipients, read across its workers, so the
+	// block-end fold does not read them from the store one by one.
+	prefetch := state.NewAccountPrefetch(stateReader)
+	stateReader = prefetch
+	ibs := state.New(stateReader)
+	ibs.SetAccountPrefetch(prefetch)
+	if len(layers) > 0 {
+		ibs.SetPostStateLayers(layers)
+	}
+	// Inject root computer for tree-based state root computation.
+	// JMT: only for fresh chains where all blocks use JMT from genesis.
+	// MPT: always inject when enabled (branches persisted in MDBX).
+	if bc.rootComputer != nil && bc.jmtForBlockProcessing {
+		ibs.SetRootComputer(bc.rootComputer)
+	}
+	if bc.mptEnabled && bc.mptRootComputer != nil {
+		bc.mptRootComputer.SetReadTx(tx)
+		bc.mptRootComputer.SetStateReader(commitment.NewPlainStateMPTReader(tx))
+		ibs.SetRootComputer(bc.mptRootComputer)
+	}
+	if bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		// QMDB faults flushed entries back from the committed positional log
+		// via this block's read tx; the in-RAM index keeps key->slot resident.
+		bc.qmdbRootComputer.SetCold(tx)
+		ibs.SetRootComputer(bc.qmdbRootComputer)
+	}
+	// The unchanged-account rule (UnchangedAccountNoOpTime) for this
+	// block, decided as block production, HotStuff's Finalize and replay
+	// decide it, so an APoS engine's Finalize computes the same root.
+	ibs.ApplyUnchangedAccountRule(bc.chainConfig, blockTime)
+	return ibs, stateReader
 }
 
 // =============================================================================
@@ -3404,6 +3564,13 @@ func highestChangesetBlock(tx kv.Tx) (uint64, error) {
 			}
 		}
 	}
+	// Blocks imported with deferred catch-up history hold their changesets
+	// in ChangeSetStaged until the backfill restores them.
+	if _, to, ok, err := changeset.StagedRange(tx); err != nil {
+		return 0, err
+	} else if ok && to > last {
+		last = to
+	}
 	return last, nil
 }
 
@@ -3536,6 +3703,17 @@ func (bc *BlockChain) unwindForReimport(n uint64, parentHash types.Hash, authori
 	// as "undo record is ahead of this tree" followed by a disk reload whose
 	// root matched no header in the undo window. Peel before unwinding.
 	bc.PeelDanglingQMDBAppends()
+	// Plain forward import (the incoming block extends the applied head, the
+	// common case of every catch-up and follower import): decide it in a
+	// read-only transaction. The write transaction below would change nothing
+	// on this path, but under the default durable sync mode each one still
+	// costs a write-lock round and a commit with fsync (~2.5 ms a block on a
+	// from-genesis catch-up). The answer is the one unwindForReimportTx
+	// would give at its top, read from the same committed state.
+	if fwd, ferr := bc.forwardImportNoop(n, parentHash); ferr == nil && fwd {
+		bc.qmdbRootComputer.CommitFlushed()
+		return nil
+	}
 	mutated := false
 	err := bc.unwindForReimportTx(n, parentHash, authorizedSwitch, &mutated)
 	// The speculative computer is NOT voided here any more (359e1f89 did,
@@ -3596,30 +3774,54 @@ func (bc *BlockChain) unwindForReimport(n uint64, parentHash types.Hash, authori
 	return err
 }
 
+// forwardImportNoop reports, from a read-only transaction, whether
+// unwindForReimportTx would return at its top without touching anything for
+// block n on parentHash (see appliedHeadForUnwind).
+func (bc *BlockChain) forwardImportNoop(n uint64, parentHash types.Hash) (noop bool, err error) {
+	err = bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		_, _, noop, err = appliedHeadForUnwind(tx, n, parentHash)
+		return err
+	})
+	return noop, err
+}
+
+// appliedHeadForUnwind reads the applied head (the QMDB applied marker, or
+// the stored head on fresh replay data) and reports whether block n on
+// parentHash needs no unwind: it extends the applied head (plain forward
+// import), its parent's state is not applied yet (ValidateBody / the future
+// queue handle it), or nothing is stored.
+func appliedHeadForUnwind(tx kv.Getter, n uint64, parentHash types.Hash) (appliedNum uint64, appliedHash types.Hash, noop bool, err error) {
+	appliedNum, appliedHash, ok, err := rawdb.ReadQMDBApplied(tx)
+	if err != nil {
+		return 0, types.Hash{}, false, err
+	}
+	if !ok {
+		// Fresh replay data: the applied chain is the stored head.
+		hn := rawdb.ReadCurrentBlockNumber(tx)
+		if hn == nil {
+			return 0, types.Hash{}, true, nil
+		}
+		appliedNum = *hn
+		ch, cerr := rawdb.ReadCanonicalHash(tx, appliedNum)
+		if cerr != nil {
+			return 0, types.Hash{}, false, cerr
+		}
+		appliedHash = ch
+	}
+	if appliedNum == n-1 && appliedHash == parentHash {
+		return appliedNum, appliedHash, true, nil // plain forward import — the incoming block extends the applied head
+	}
+	if appliedNum < n-1 {
+		return appliedNum, appliedHash, true, nil // parent's state not applied yet — ValidateBody/future-queue handles it
+	}
+	return appliedNum, appliedHash, false, nil
+}
+
 func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, authorizedSwitch bool, mutated *bool) error {
 	return bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
-		appliedNum, appliedHash, ok, err := rawdb.ReadQMDBApplied(tx)
-		if err != nil {
+		appliedNum, appliedHash, noop, err := appliedHeadForUnwind(tx, n, parentHash)
+		if err != nil || noop {
 			return err
-		}
-		if !ok {
-			// Fresh replay data: the applied chain is the stored head.
-			hn := rawdb.ReadCurrentBlockNumber(tx)
-			if hn == nil {
-				return nil
-			}
-			appliedNum = *hn
-			ch, cerr := rawdb.ReadCanonicalHash(tx, appliedNum)
-			if cerr != nil {
-				return cerr
-			}
-			appliedHash = ch
-		}
-		if appliedNum == n-1 && appliedHash == parentHash {
-			return nil // plain forward import — the incoming block extends the applied head
-		}
-		if appliedNum < n-1 {
-			return nil // parent's state not applied yet — ValidateBody/future-queue handles it
 		}
 		// Committed-BLOCK floor (HotStuff-2: only the 2-chain-committed block is
 		// final): a block ON the committed chain must never be reverted.

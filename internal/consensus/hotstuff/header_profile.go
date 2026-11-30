@@ -102,6 +102,9 @@ var Profile1RequestsHash = types.Hash(sha256.Sum256(nil))
 // profile1ClockSkew is B4's vote-time bound in seconds above floor(now).
 const profile1ClockSkew = 2
 
+// Profile1ClockSkew exports B4's bound for the gossip gate.
+const Profile1ClockSkew = profile1ClockSkew
+
 // profile1Validators is the profile-1 validator set: the genesis set, fixed
 // for the chain's life (AM5). Parsed once from the chain config so the header
 // checks work on nodes that run no consensus engine.
@@ -211,7 +214,7 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
 	}
 	msg := H2V4CommitSigningMessage(identity, qc.View, qc.BlockHash, types.Hash{})
-	if err := verifyAggregateSignature(qc, vs, msg, "CommitQC"); err != nil {
+	if err := h.verifyProfile1QCSig(qc, vs, msg); err != nil {
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
 	}
 

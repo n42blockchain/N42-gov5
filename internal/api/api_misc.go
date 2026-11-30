@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/params"
 	"github.com/n42blockchain/N42/internal/api/rpchelper"
+	"github.com/n42blockchain/N42/internal/testhooks"
 )
 
 // n42API provides an API to access metadata related information.
@@ -198,9 +199,23 @@ func NewDebugAPI(api *API) *DebugAPI {
 	return &DebugAPI{api: api}
 }
 
-// SetHead rewinds the head of the blockchain to a previous block.
-func (api *DebugAPI) SetHead(number hexutil.Uint64) {
-	api.api.BlockChain().SetHead(uint64(number))
+// SetHead rewinds the head of the blockchain to a previous block. On a
+// Profile-1 chain only a -tags testhooks build serves it, and never on chain
+// id 1144 (AM41): a rewind below the committed head can break a validator's
+// own lock and AM35 durability.
+func (api *DebugAPI) SetHead(number hexutil.Uint64) error {
+	var chainID uint64
+	profile1 := false
+	if cfg := api.api.chainConfig; cfg != nil {
+		if cfg.ChainID != nil && cfg.ChainID.IsUint64() {
+			chainID = cfg.ChainID.Uint64()
+		}
+		profile1 = cfg.N42Profile != 0
+	}
+	if err := testhooks.SetHeadAllowed(chainID, profile1); err != nil {
+		return err
+	}
+	return api.api.BlockChain().SetHead(uint64(number))
 }
 
 func (debug *DebugAPI) GetAccount(ctx context.Context, address types.Address) {

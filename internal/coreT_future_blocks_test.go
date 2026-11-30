@@ -70,3 +70,31 @@ func TestCoreTProcessFutureBlocks_InsertsReadyBlock(t *testing.T) {
 	require.Equal(t, 0, bc.futureBlocks.Len(), "ready block should leave the queue")
 	require.Equal(t, nextBlock.Hash(), bc.CurrentBlock().Hash(), "head should advance to the inserted block")
 }
+
+// AM42: the future-insert hook sees exactly the blocks the queue inserted,
+// and nothing for a block left queued.
+func TestCoreTProcessFutureBlocks_InsertHook(t *testing.T) {
+	f := coreTNewChainFixture(t)
+	bc := f.Chain
+	var seen []block.IBlock
+	bc.SetFutureInsertHook(func(b block.IBlock) { seen = append(seen, b) })
+
+	head := bc.CurrentBlock()
+	headHeader, ok := head.Header().(*block.Header)
+	require.True(t, ok)
+	nextBlock := coreTBuildEmptyChildBlock(headHeader, 10)
+	far := coreTBuildEmptyChildBlock(headHeader, 20)
+	farHeader := far.Header().(*block.Header)
+	farHeader.Number = uint256.NewInt(0).Add(headHeader.Number, uint256.NewInt(100))
+	farBlock := block.NewBlockFromReceipt(farHeader, nil, nil, nil, nil).(*block.Block)
+	bc.futureBlocks.Add(nextBlock.Hash(), nextBlock)
+	bc.futureBlocks.Add(farBlock.Hash(), farBlock)
+
+	bc.RetryFutureBlocks()
+
+	require.Len(t, seen, 1)
+	require.Equal(t, nextBlock.Hash(), seen[0].Hash())
+	bc.SetFutureInsertHook(nil)
+	bc.processFutureBlocks() // no hook, no panic
+	require.Len(t, seen, 1)
+}

@@ -34,12 +34,43 @@ func (e *ConsensusEngine) onTimeout() error {
 	if !e.pacemaker.IsTimedOut() {
 		return nil
 	}
+	return e.sendTimeout(view, timeoutCauseTimer)
+}
 
-	if e.roundState.Phase() == PhaseTimedOut {
+// rearmBase arms the view timer at the base timeout (AM42 item 2): once this
+// node has sent Timeout(view) the timer only paces re-broadcasts, and a node
+// in back-off still re-broadcasts at least once per base timeout -- back-off
+// delays giving up on a view, not telling laggards where the fleet is. The
+// consecutive-timeout count is left as it is (AM33). Caller must hold e.mu.
+func (e *ConsensusEngine) rearmBase(view ViewNumber) {
+	e.syncPacemakerCommittee()
+	e.pacemaker.ResetForView(view, 0)
+}
+
+// sendTimeout sends Timeout(view) now: the first one for the view, or a
+// re-broadcast once this node already timed out in it. onTimeout calls it
+// when the view timer has expired, OnCaughtUp (AM42) without waiting for the
+// timer. Caller must hold e.mu.
+func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
+	// AM34: no timeout is signed for the last view; a TC for it is invalid.
+	if !certViewValid(view) {
+		log.Error("hotstuff: view 2^64-1 reached, not signing a timeout (AM34)")
+		return nil
+	}
+
+	// A repeat also when the phase moved on (a proposal arriving after the
+	// timeout re-enters Voting) or the timeout was restored after a restart:
+	// Timeout(view) has been sent, so this is a re-broadcast (E7a).
+	if e.roundState.Phase() == PhaseTimedOut || e.roundState.TimedOutInView(view) {
 		// Already timed out: re-broadcast timeout for late arrivals.
 		log.Warn("view timed out (repeat, re-broadcasting)", "view", view)
-		e.pacemaker.ResetForView(view, e.roundState.ConsecutiveTimeouts())
+		e.rearmBase(view)
 
+		// E7a: the Timeout is durable before it leaves (a no-op once the
+		// first send of this view journalled it).
+		if err := e.journalTimeout(view); err != nil {
+			return err
+		}
 		message := e.timeoutSigningMessage(view)
 		signature := e.secretKey.Sign(message)
 		timeoutMsg := &TimeoutMessage{
@@ -58,7 +89,10 @@ func (e *ConsensusEngine) onTimeout() error {
 		}); err != nil {
 			return err
 		}
+		metricTimeoutSent(cause).Inc()
 
+		// E7a: sendVote refuses this re-send, since this node has already
+		// sent Timeout(view); it is kept so the refusal is metered.
 		// Re-send this view's vote alongside the timeout re-broadcast: votes are
 		// single-shot; on a lossy/degraded mesh the leader may have missed the
 		// vote even though this node cast it (observed live: all nodes logged
@@ -98,7 +132,22 @@ func (e *ConsensusEngine) onTimeout() error {
 	}
 
 	e.roundState.Timeout()
-	e.pacemaker.ResetForView(view, e.roundState.ConsecutiveTimeouts())
+	// AM42 item 2: from here the timer paces re-broadcasts at the base rate.
+	e.rearmBase(view)
+
+	// E7a: from here on this node casts no Round-1 vote and no CommitVote in
+	// view. A held CommitVote for the view is dropped; a pending deferred
+	// Round-1 vote stays recorded but every vote path refuses it
+	// (voteRefusedAfterTimeout). The record is durable before the Timeout is
+	// sent (AM35 ordering); if it cannot be written, the Timeout is not sent.
+	if e.pendingCommitQC != nil && e.pendingCommitQC.View <= view {
+		log.Info("hotstuff: dropping held commit vote, view timed out (E7a)",
+			"view", view, "blockHash", e.pendingCommitQC.BlockHash)
+		e.pendingCommitQC = nil
+	}
+	if err := e.journalTimeout(view); err != nil {
+		return err
+	}
 
 	// Keep importedBlocks/pendingTxRoots across the timeout: a block we imported
 	// we still have, and the new-view leader re-proposes it. Wiping here caused
@@ -130,6 +179,7 @@ func (e *ConsensusEngine) onTimeout() error {
 	}); err != nil {
 		return err
 	}
+	metricTimeoutSent(cause).Inc()
 
 	return e.processOwnTimeout(timeoutMsg)
 }
@@ -156,7 +206,12 @@ func (e *ConsensusEngine) processTimeout(timeout *TimeoutMessage) error {
 func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) error {
 	view := e.roundState.CurrentView()
 
+	if !certViewValid(timeout.View) {
+		return &InvalidTCError{View: timeout.View, Reason: errCertViewOverflow}
+	}
+
 	if timeout.View < view {
+		e.adoptLateTimeoutHighQC(timeout)
 		return nil
 	}
 
@@ -189,6 +244,17 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return err
 	}
 
+	// AM38 item 1: adopt a high QC above our lock. The signature is
+	// batch-verified only at TC time (AM22(b)), so a timeout that would raise
+	// the lock pays one individual check first; any other timeout keeps the
+	// batch path.
+	if !own && timeout.HighQC.View > e.roundState.LockedQC().View {
+		if !e.verifyTimeoutSignature(vs, timeout) {
+			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
+		}
+		e.adoptTimeoutHighQC(timeout)
+	}
+
 	nValidators := vs.Len()
 	quorumSize := vs.QuorumSize()
 	nextView := e.viewAfterTC(view)
@@ -209,6 +275,9 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		}
 		return addErr
 	}
+	if !own && e.profile1() {
+		noteTimeoutReceived(view, timeout.Sender, e.timeoutCollector.TimeoutCount())
+	}
 
 	// ANY node holding a timeout quorum forms the TC and advances — view
 	// progression must not depend on the next leader being alive (see
@@ -217,7 +286,114 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return e.tryFormTCAndAdvance(view, nextView)
 	}
 
+	if !own {
+		return e.joinTimeoutAtFPlusOne(view, vs, msg)
+	}
 	return nil
+}
+
+// noteTimeoutReceived logs one line per newly collected current-view Timeout
+// from another member (profile 1), so a leg report can time the (f+1)th
+// receipt against the AM33(b) join. Logging only; a variable so tests can
+// observe it.
+var noteTimeoutReceived = func(view ViewNumber, sender ValidatorIndex, count int) {
+	log.Info("hotstuff: timeout received", "view", view, "sender", sender, "count", count,
+		"tMs", time.Now().UnixMilli())
+}
+
+// joinTimeoutAtFPlusOne (AM33(b), profile 1): a member that holds f+1 valid
+// Timeouts for its current view and has not timed out in it times out now
+// (c += 1), however it entered the view -- a QC, a TC, or a TC embedded in
+// a Timeout. At least one of the f+1 is honest, so the view is already
+// failing for an honest member; waiting for the local timer only delays the
+// TC. The f+1 are counted after the pending signatures are batch-verified,
+// so forged timeouts cannot trigger it. Caller must hold e.mu.
+func (e *ConsensusEngine) joinTimeoutAtFPlusOne(view ViewNumber, vs *ValidatorSet, msg []byte) error {
+	if !e.profile1() || !e.isMember() || e.removed || e.timeoutCollector == nil {
+		return nil
+	}
+	if e.roundState.Phase() == PhaseTimedOut || e.roundState.TimedOutInView(view) {
+		return nil
+	}
+	threshold := int(vs.FaultTolerance()) + 1
+	if e.timeoutCollector.TimeoutCount() < threshold {
+		return nil
+	}
+	if e.timeoutCollector.VerifiedTimeoutCount(vs, msg) < threshold {
+		return nil
+	}
+	// The (f+1)th Timeout was received in this same call: tMs is its
+	// processing time and the join time.
+	log.Warn("hotstuff: f+1 timeouts for the current view, timing out now (AM33(b))",
+		"view", view, "threshold", threshold, "count", e.timeoutCollector.TimeoutCount(),
+		"tMs", time.Now().UnixMilli())
+	return e.sendTimeout(view, "fplus1")
+}
+
+// adoptTimeoutHighQC (AM38 item 1) raises the lock to the high QC of one
+// received timeout whose sender signature and high QC have both been
+// verified by the caller. Every timeout counts, not only the 2f+1 a TC
+// aggregates: a QC that only some honest node holds (a hidden lock) would
+// otherwise stay hidden from the next leader whenever its holder's timeout
+// is not among those picked, and that leader's proposal would fail the
+// holder's safety rule view after view. UpdateLockedQC is monotonic, so a
+// lower QC never lowers the lock, and the consecutive-timeout count is left
+// alone (AM33).
+//
+// The raised lock is not journalled here. Adopting a QC only narrows what
+// this node will vote for; losing it in a crash restores the older, lower
+// lock, which every honest node may hold anyway. Commit safety rests on the
+// lock written with each commit vote (journalCommitVote writes the full
+// in-memory lock), and the next snapshot persists the raised lock as usual
+// (persistableLock). This matches the TC, NewView and SyncInfo adoptions.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) {
+	if timeout.HighQC.View <= e.roundState.LockedQC().View {
+		return
+	}
+	log.Info("hotstuff: lock raised from a timeout's high QC (AM38)",
+		"timeoutView", timeout.View, "sender", timeout.Sender,
+		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View,
+		"tMs", time.Now().UnixMilli())
+	e.roundState.UpdateLockedQC(&timeout.HighQC)
+}
+
+// verifyTimeoutSignature checks one timeout's BLS signature against the
+// sender's key in vs.
+func (e *ConsensusEngine) verifyTimeoutSignature(vs *ValidatorSet, timeout *TimeoutMessage) bool {
+	if vs == nil {
+		return false
+	}
+	pk, err := vs.GetPublicKey(timeout.Sender)
+	if err != nil {
+		return false
+	}
+	return VerifyBLSSignature(timeout.Signature, pk, e.timeoutSigningMessage(timeout.View))
+}
+
+// adoptLateTimeoutHighQC handles a timeout for a view this node has already
+// left (AM38 item 1): it is not counted anywhere, but its high QC is adopted
+// once the sender's signature (against the set of that view) and the QC
+// verify. Only a QC above the lock costs any crypto. Caller must hold e.mu.
+func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
+	if timeout == nil || timeout.HighQC.View <= e.roundState.LockedQC().View {
+		return
+	}
+	vs := e.p1Set
+	if vs == nil {
+		vs = e.validatorSetForView(timeout.View)
+	}
+	if !e.verifyTimeoutSignature(vs, timeout) {
+		log.Debug("hotstuff: late timeout with an invalid signature, high QC not adopted",
+			"timeoutView", timeout.View, "sender", timeout.Sender)
+		return
+	}
+	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
+		log.Debug("hotstuff: late timeout with an invalid high QC, not adopted",
+			"timeoutView", timeout.View, "sender", timeout.Sender, "err", err)
+		return
+	}
+	e.adoptTimeoutHighQC(timeout)
 }
 
 // handleFutureViewTimeout handles a timeout from a future view.
@@ -252,6 +428,8 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		return err
 	}
+	// AM38 item 1: signature and high QC both verified.
+	e.adoptTimeoutHighQC(timeout)
 
 	if e.futureTimeouts == nil {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
@@ -305,11 +483,16 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if e.roundState.CurrentView() != targetView || e.removed {
 		return nil
 	}
+	// The entered view's seeds may already have timed this node out in it
+	// (AM33(b), advanceToView); it then counts no second timeout.
+	if e.roundState.TimedOutInView(targetView) {
+		return nil
+	}
 
 	// This is a timeout-driven catch-up, not a proposal view: enter timed-out
 	// phase immediately and help the target view form its strong TC.
 	e.roundState.Timeout()
-	e.pacemaker.ResetForView(targetView, e.roundState.ConsecutiveTimeouts())
+	e.resetPacemaker(targetView)
 	e.timeoutCollector = NewTimeoutCollector(targetView, e.validatorSet().Len())
 
 	for _, observed := range targetTimeouts {
@@ -329,6 +512,14 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		}
 	}
 
+	// E7a: this is a Timeout(targetView) too -- durable before it is sent,
+	// and no vote in targetView afterwards.
+	if e.pendingCommitQC != nil && e.pendingCommitQC.View <= targetView {
+		e.pendingCommitQC = nil
+	}
+	if err := e.journalTimeout(targetView); err != nil {
+		return err
+	}
 	ownSignature := e.secretKey.Sign(e.timeoutSigningMessage(targetView))
 	ownTimeout := &TimeoutMessage{
 		View:      targetView,
@@ -372,6 +563,10 @@ func (e *ConsensusEngine) processNewView(nv *NewViewMsg) error {
 		return &InvalidSignatureError{View: nv.View, ValidatorIndex: nv.Leader}
 	}
 
+	if !certViewValid(nv.TimeoutCert.View) {
+		return &InvalidTCError{View: nv.TimeoutCert.View, Reason: errCertViewOverflow}
+	}
+
 	// The TC must be for the view this NewView succeeds: nv.view - 1, or,
 	// under rotate-on-timeout, the view whose successor is nv.view
 	// (ViewAfterTimeout).
@@ -394,7 +589,8 @@ func (e *ConsensusEngine) processNewView(nv *NewViewMsg) error {
 	e.roundState.UpdateHighestTC(&nv.TimeoutCert)
 	e.countTCAdvance(nv.TimeoutCert.View)
 
-	log.Info("received NewView, advancing", "oldView", view, "newView", nv.View)
+	log.Info("received NewView, advancing", "oldView", view, "newView", nv.View,
+		"tcView", nv.TimeoutCert.View, "highQCView", nv.TimeoutCert.HighQC.View)
 
 	if err := e.advanceToView(nv.View); err != nil {
 		return err
@@ -513,7 +709,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 	// re-broadcasting timeouts forever (observed live: 5/7 nodes wedged on
 	// view 5408, +0 blocks in 4 minutes, timeout counters climbing).
 	if e.LeaderForView(nextView, e.validatorSet()) == e.myIndex {
-		log.Info("TC formed, I am the new leader", "view", currentView, "nextView", nextView)
+		log.Info("TC formed, I am the new leader", "view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
 
 		nvMessage := e.newViewSigningMessage(nextView)
 		nvSig := e.secretKey.Sign(nvMessage)
@@ -536,7 +732,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 		}
 	} else {
 		log.Info("TC formed locally, advancing without the next leader",
-			"view", currentView, "nextView", nextView)
+			"view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
 	}
 
 	if err := e.advanceToView(nextView); err != nil {
@@ -554,4 +750,78 @@ func (e *ConsensusEngine) countTCAdvance(tcView ViewNumber) {
 	}
 	e.tcCounted, e.tcCountedView = true, tcView
 	metricN42TCFormed.Inc()
+}
+
+// OnCaughtUp is AM42 item 1: this node left catch-up for live operation. For
+// its current view v, in this order: (a) the view timer is reset to the base
+// timeout; (b) a pending or standing proposal for v is evaluated under the
+// vote rules, E7a and the AM43 floor (the ordinary vote paths, which carry
+// those gates), and voted on if allowed; (c) only if no vote was cast,
+// Timeout(v) is broadcast at once. A node that already sent Timeout(v) during
+// the pull cannot vote in v: it re-sends its Timeout and waits for TC(v).
+// Repeated calls in the same view do nothing (the hook is edge-triggered, but
+// two sync paths may both report the same exit).
+func (e *ConsensusEngine) OnCaughtUp() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() {
+		return nil
+	}
+	view := e.roundState.CurrentView()
+	if e.caughtUpView == view {
+		return nil
+	}
+	e.caughtUpView = view
+	e.rearmBase(view) // (a)
+	if e.roundState.TimedOutInView(view) {
+		log.Info("hotstuff: caught up in a view this node already timed out in; re-sending its Timeout (AM42)", "view", view)
+		return e.sendTimeout(view, timeoutCauseCatchup)
+	}
+	if e.roundState.HasVotedInView(view) {
+		return nil // already voted in v: nothing to announce
+	}
+	voted, err := e.tryStandingVote(view) // (b)
+	if err != nil || voted {
+		log.Info("hotstuff: caught up, voted on the standing proposal (AM42)", "view", view, "err", err)
+		return err
+	}
+	log.Info("hotstuff: caught up, no vote possible; announcing the view with a Timeout (AM42)", "view", view)
+	return e.sendTimeout(view, timeoutCauseCatchup) // (c)
+}
+
+// TimeoutViewNow sends Timeout(view) at once if view is still the current
+// view and this node has not timed out in it yet (AM42: a leader that is
+// behind gives up on its view instead of sitting it out).
+func (e *ConsensusEngine) TimeoutViewNow(view ViewNumber) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() || e.roundState.CurrentView() != view || e.roundState.TimedOutInView(view) ||
+		e.roundState.Phase() == PhaseTimedOut {
+		return nil
+	}
+	log.Warn("hotstuff: leader behind, timing out its view now (AM42)", "view", view)
+	return e.sendTimeout(view, timeoutCauseAnnounce)
+}
+
+// tryStandingVote casts the Round-1 vote for view's pending proposal through
+// the ordinary vote paths, if one of them allows it now. Caller must hold e.mu.
+func (e *ConsensusEngine) tryStandingVote(view ViewNumber) (bool, error) {
+	if voted, err := e.tryHeaderVote(view); voted || err != nil {
+		return voted, err
+	}
+	if voted, err := e.tryDeferredVote(view); voted || err != nil {
+		return voted, err
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok || e.profile1() || !e.importedBlocks[pending] || e.roundState.HasVotedInView(view) {
+		return false, nil
+	}
+	// Import-gated voting (not profile 1), as onBlockImported casts it.
+	if !e.extendsJustify(view, pending) || e.voteRefusedAfterTimeout(view, "prepare") {
+		return false, nil
+	}
+	if err := e.journalPrepareVote(view, pending); err != nil {
+		return false, err
+	}
+	return true, e.sendVote(view, pending)
 }

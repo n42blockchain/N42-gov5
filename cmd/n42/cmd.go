@@ -94,10 +94,39 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.NodeCfg.ParallelEVM,
 	},
 	&cli.BoolFlag{
+		Name:     "txlookup.repair",
+		Usage:    "At startup, fill transaction-lookup rows that canonical blocks are missing (scans only blocks above the last completed repair; long scans run in the background)",
+		Category: "NODE",
+		Value:    true,
+		Action: func(_ *cli.Context, on bool) error {
+			DefaultConfig.NodeCfg.TxLookupRepairOff = !on
+			return nil
+		},
+	},
+	&cli.BoolFlag{
 		Name:        "state.qmdb-history",
 		Usage:       "Keep the QMDB full-history journal so eth_getProof serves verifiable proofs at any height from the journal start (QMDB chains; more disk; see docs/QMDB_HISTORICAL_PROOFS.md)",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.QMDBHistory,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.catchup-pipeline",
+		Usage:       "Range catch-up below a verified CommitQC (anchor gate, enforce): write block N while block N+1 executes (QMDB chains; import notices still follow each durable write in order)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpPipeline,
+	},
+	&cli.IntFlag{
+		Name:        "sync.catchup-pipeline-batch",
+		Usage:       "With --sync.catchup-pipeline: write this many catch-up blocks in one transaction, their import notices after its commit (1 = one block per transaction; max 64)",
+		Value:       1,
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpPipelineBatch,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.catchup-coalesce-commit",
+		Usage:       "With --sync.catchup-pipeline: canonicalize the blocks of one catch-up batch with one commit (the newest block's header QC) instead of one per block",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpCoalesceCommit,
 	},
 	&cli.BoolFlag{
 		Name:        "state.qmdb-history.reseed",
@@ -118,10 +147,31 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.PruneCfg.BlockRetention,
 	},
 	&cli.Uint64Flag{
+		Name:     "consensus.vote-floor",
+		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor)",
+		Category: "NODE",
+		Action: func(_ *cli.Context, v uint64) error {
+			DefaultConfig.NodeCfg.ConsensusVoteFloor = &v
+			return nil
+		},
+	},
+	&cli.Uint64Flag{
 		Name:        "state.qmdb-undo-window",
 		Usage:       "Recent blocks whose QMDB undo records are kept (recent-heights eth_getProof and sibling-switch reach); default and minimum 256, maximum 8192",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.QMDBUndoWindow,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.defer-history",
+		Usage:       "During anchor-enforced range catch-up, defer changesets and history index to a background backfill (historical state refused until it completes)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncDeferHistory,
+	},
+	&cli.Uint64Flag{
+		Name:        "sync.history-backfill-rate",
+		Usage:       "Cap the deferred-history backfill at this many blocks per second per phase (restore, then index), to bound its IO; 0 = unthrottled",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncHistoryBackfillRate,
 	},
 }
 
@@ -470,6 +520,14 @@ var (
 		Usage:       "Enable only local network p2p and do not connect to cloud bootstrap nodes.",
 		Destination: &DefaultConfig.P2PCfg.NoDiscovery,
 	}
+	P2PIdentifyPrivate = &cli.BoolFlag{
+		Name: "p2p.identify-private",
+		Usage: "Announce no listen addresses in identify and dial peers only at configured addresses " +
+			"(--p2p.peer, --p2p.bootstrap-node, --p2p.relay-node, admin_addPeer). Addresses learned from " +
+			"identify, peer exchange or discovery are never stored, so redials always use the configured " +
+			"address (e.g. a netfault proxy). Discovered nodes are not dialed. Default off.",
+		Destination: &DefaultConfig.P2PCfg.IdentifyPrivate,
+	}
 	P2PStaticPeers = &cli.StringSliceFlag{
 		Name:        "p2p.peer",
 		Usage:       "Connect with this peer. This flag may be used multiple times.",
@@ -770,6 +828,7 @@ var (
 	p2pFlags = []cli.Flag{
 		P2PTxGossip,
 		P2PNoDiscovery,
+		P2PIdentifyPrivate,
 		P2PAllowList,
 		P2PBootstrapNode,
 		P2PDenyList,

@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/n42blockchain/N42/lib/kv"
@@ -211,6 +212,7 @@ func TestDieExitsNonZero(t *testing.T) {
 // output. Shared by every die()/os.Exit subprocess test in this package.
 func runHelperSubprocess(t *testing.T, pattern string, env ...string) (int, string) {
 	t.Helper()
+	assertNoTmpLeak(t, strings.Trim(pattern, "^$"))
 	cmd := exec.Command(os.Args[0], "-test.run="+pattern)
 	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.CombinedOutput()

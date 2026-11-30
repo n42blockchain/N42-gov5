@@ -1758,18 +1758,9 @@ func (e *EngineV2) readAllState(tx kv.Tx) (
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(k) < 52 {
-			continue
-		}
-		var addr types.Address
-		copy(addr[:], k[:20])
-		var slot types.Hash
-		if len(k) == 54 {
-			copy(slot[:], k[22:54])
-		} else if len(k) >= 60 {
-			copy(slot[:], k[28:60])
-		} else {
-			continue
+		addr, slot, ok := modules.SplitPlainStorageKey(k)
+		if !ok {
+			return nil, nil, fmt.Errorf("replay-v2: storage key %x has length %d, want 52", k, len(k))
 		}
 		val := new(uint256.Int)
 		if len(v) > 0 {
