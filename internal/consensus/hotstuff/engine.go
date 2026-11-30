@@ -225,6 +225,10 @@ type ConsensusEngine struct {
 	// journalledEntryView is the highest view whose entry was journalled
 	// (AM38 item 9, journalViewEntry).
 	journalledEntryView ViewNumber
+	// entryJournalFailedView is a view whose entry could not be journalled:
+	// this member builds, seals, pushes and proposes nothing in it (a
+	// restart could restore below it and propose a second block, E15).
+	entryJournalFailedView ViewNumber
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
@@ -491,14 +495,17 @@ var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "pro
 // covers the views a node enters and leaves without sending either (the TC
 // and QC jumps, a view whose proposal it never saw). Liveness only: a
 // failed write is logged and counted, and the node goes on -- its next vote
-// or Timeout journal fails the same way and is refused there. Caller must
-// hold e.mu.
+// or Timeout journal fails the same way and is refused there -- but it
+// produces nothing in that view (productionRefusedLocked:
+// view_journal_failed): a restart could restore below the view and propose
+// a second block in it. Caller must hold e.mu.
 func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
 	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
 		return
 	}
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
 		metricViewEntryJournalFailed.Inc()
+		e.entryJournalFailedView = view
 		log.Error("hotstuff: could not journal the entered view (AM38 item 9)", "view", view, "err", err)
 		return
 	}
