@@ -162,3 +162,32 @@ func TestLeaderRebuildRefusedWhenStale(t *testing.T) {
 		})
 	}
 }
+
+// mxv131 view 430: a restarted member leads the first view after its restart
+// before the miner worker runs. The miner keeps the trigger and, once the
+// worker starts, reports it through the lost-build hook; the leader then
+// builds on the same parent in the same view. Once the view has moved on,
+// the replayed trigger builds nothing.
+func TestRestartedLeaderBuildsFirstViewAfterWorkerStarts(t *testing.T) {
+	notStarted := fmt.Errorf("miner worker not started when the leader build was triggered")
+	t.Run("same-view", func(t *testing.T) {
+		f, e, p := newLeaderBuildRetryFixture(t)
+		f.svc.triggerBlockProduction(4, f.locked)
+		<-p.parents // the trigger the not-yet-running worker dropped
+		p.hook(f.locked, notStarted)
+		expectBuild(t, p, f.locked, "build after the worker started")
+		if v := e.roundState.CurrentView(); v != 4 {
+			t.Fatalf("build left view 4 (now %d)", v)
+		}
+	})
+	t.Run("view-moved", func(t *testing.T) {
+		f, e, p := newLeaderBuildRetryFixture(t)
+		f.svc.triggerBlockProduction(4, f.locked)
+		<-p.parents
+		e.mu.Lock()
+		e.roundState.AdvanceView(5)
+		e.mu.Unlock()
+		p.hook(f.locked, notStarted)
+		expectNoBuild(t, p, "replay after the view moved")
+	})
+}
