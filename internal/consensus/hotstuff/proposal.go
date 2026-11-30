@@ -756,6 +756,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	if !e.extendsJustify(view, pqc.BlockHash) {
 		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block",
 			"view", view, "blockHash", pqc.BlockHash)
+		// v1.3.1b G2: the PrepareQC was verified above; it still raises
+		// the lock (AM38 item 1). No vote.
+		e.adoptVerifiedQC(&pqc.QC, "prepareqc-extends-refused")
 		return nil
 	}
 
