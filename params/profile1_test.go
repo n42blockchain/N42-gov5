@@ -305,6 +305,23 @@ func TestProfile1RefusesProposeBeforeWrite(t *testing.T) {
 	}
 }
 
+// AM44: no switch that reorders or skips the vote-time check, or relaxes
+// the sync anchor, is accepted on profile 1, whatever its value.
+func TestProfile1RefusesAM44Relaxations(t *testing.T) {
+	env := []string{
+		"N42_DEFERRED_CHECK_CONCURRENT=0",
+		"N42_SYNC_ANCHOR=off",
+		"N42_SYNC_LEGACY_FUTURE_AUTHORITY=1",
+		"N42_LEADER_WRITE_ASYNC=1",    // proposal still follows the durable write
+		"N42_BLOCK_GOSSIP_FALLBACK=0", // delivery only
+	}
+	got := Profile1ForbiddenEnv(env)
+	want := []string{"N42_DEFERRED_CHECK_CONCURRENT", "N42_SYNC_ANCHOR", "N42_SYNC_LEGACY_FUTURE_AUTHORITY"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("forbidden = %v, want %v", got, want)
+	}
+}
+
 func TestProfile1RefusesMDBXSafeNoSync(t *testing.T) {
 	for _, v := range []string{"safe-nosync", "SAFE-NOSYNC", "", "nosync"} {
 		got := Profile1ForbiddenEnv([]string{"N42_MDBX_SYNC=" + v})
