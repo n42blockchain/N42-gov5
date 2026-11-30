@@ -10,8 +10,10 @@ import (
 )
 
 // goldenNoFlagsSHA256 is the hash of the genesis the tool wrote before the
-// prelude flags existed (default test validators, no source, no prelude).
-const goldenNoFlagsSHA256 = "9cb46e618c1599c4685e5587cd5c730ee9e71a95d6ea74a2e7a52b61015b4887"
+// prelude flags existed (default test validators, no source, no prelude),
+// re-pinned when the tool started writing the AM39 configDigest into
+// extraData (v1.3 standard genesis).
+const goldenNoFlagsSHA256 = "81afbd7b62d03c4656bc1664f2608b65bb58a4ecf9078321171dac78b461b10b"
 
 func TestMain(m *testing.M) {
 	if os.Getenv("REPLAY_P1_GENESIS_AS_MAIN") == "1" {
