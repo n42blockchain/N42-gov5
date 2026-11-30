@@ -275,6 +275,9 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		}
 		return addErr
 	}
+	if !own && e.profile1() {
+		noteTimeoutReceived(view, timeout.Sender, e.timeoutCollector.TimeoutCount())
+	}
 
 	// ANY node holding a timeout quorum forms the TC and advances — view
 	// progression must not depend on the next leader being alive (see
@@ -287,6 +290,15 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return e.joinTimeoutAtFPlusOne(view, vs, msg)
 	}
 	return nil
+}
+
+// noteTimeoutReceived logs one line per newly collected current-view Timeout
+// from another member (profile 1), so a leg report can time the (f+1)th
+// receipt against the AM33(b) join. Logging only; a variable so tests can
+// observe it.
+var noteTimeoutReceived = func(view ViewNumber, sender ValidatorIndex, count int) {
+	log.Info("hotstuff: timeout received", "view", view, "sender", sender, "count", count,
+		"tMs", time.Now().UnixMilli())
 }
 
 // joinTimeoutAtFPlusOne (AM33(b), profile 1): a member that holds f+1 valid
