@@ -8,6 +8,8 @@ package hotstuff
 
 import (
 	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
 )
 
 // p1TestTC is a TC for view signed by validators 0, 1, 2 in the H2-v4
@@ -131,5 +133,50 @@ func TestAM38i9JournalFailureCounted(t *testing.T) {
 	}
 	if metricViewEntryJournalFailed.Get() != before+1 {
 		t.Fatal("failed view-entry write not counted")
+	}
+}
+
+// A leader whose entry into view v could not be journalled builds, seals,
+// pushes and proposes nothing in v: a restart could restore below v and
+// propose a second block there (E15). The next view, journalled, is normal.
+func TestAM38i9JournalFailureRefusesProduction(t *testing.T) {
+	const view ViewNumber = 5 // tenure 1, n = 4: the same leader again at 9
+	setup := newTestSetup(t, 4)
+	probe, _ := newP1Engine(t, setup, 0)
+	e, out := newP1Engine(t, setup, int(probe.LeaderForView(view, setup.vs)))
+	e.SetVoteJournal(failingVoteJournal{})
+	e.mu.Lock()
+	err := e.advanceToView(view)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainOutputs(out)
+	if r := e.ProductionRefused(view); r != "view_journal_failed" {
+		t.Fatalf("ProductionRefused(%d) = %q, want view_journal_failed", view, r)
+	}
+	before := productionRefusedCount("view_journal_failed", "propose")
+	own := types.Hash{0xD5}
+	e.noteProfile1HeaderView(own, view)
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: own}); err != nil {
+		t.Fatal(err)
+	}
+	if p := am38RecertProposal(drainOutputs(out)); p != nil {
+		t.Fatalf("proposed %x in a view whose entry was not journalled", p.BlockHash[:2])
+	}
+	if productionRefusedCount("view_journal_failed", "propose") != before+1 {
+		t.Fatal("refused proposal not counted")
+	}
+
+	// The journal works again: the leader's next view is not refused.
+	e.SetVoteJournal(&recordingJournal{})
+	e.mu.Lock()
+	err = e.advanceToView(view + 4)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := e.ProductionRefused(view + 4); r != "" {
+		t.Fatalf("ProductionRefused(%d) = %q after a journalled entry", view+4, r)
 	}
 }

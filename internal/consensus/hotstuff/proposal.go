@@ -34,6 +34,14 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 
+	// Profile 1: a member that may not produce in this view (entry not
+	// journalled, own Timeout sent, abstaining, at or below the floor) does
+	// not propose either -- the last gate after trigger, seal and push.
+	if reason := e.productionRefusedLocked(view); reason != "" {
+		noteProductionRefused(view, reason, "propose")
+		return nil
+	}
+
 	if e.roundState.Phase() != PhaseWaitingForProposal {
 		log.Warn("hotstuff: sealed block dropped — phase left WaitingForProposal",
 			"view", view, "phase", e.roundState.Phase(), "block", blockHash.Hex()[:12])

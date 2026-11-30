@@ -75,7 +75,9 @@ func (e *ConsensusEngine) VoteFloor() (ViewNumber, bool) {
 // leader's Round-1 commitment in view (the proposal is signed over the vote
 // message), so a member that may not vote in view -- AM43 abstention, a view
 // at or below the vote floor, or E7a (its own Timeout(view) already sent) --
-// must not produce it either: a sealed block that is pushed but never
+// must not produce it either, nor may a member whose entry into view could
+// not be journalled (AM38 item 9; a restart could restore below view and
+// propose a second block in it): a sealed block that is pushed but never
 // proposed is still a valid block of view's leader, and peers would import
 // it and could propose it. Always "" on other chains.
 func (e *ConsensusEngine) ProductionRefused(view ViewNumber) string {
@@ -90,6 +92,8 @@ func (e *ConsensusEngine) productionRefusedLocked(view ViewNumber) string {
 		return ""
 	}
 	switch {
+	case view != 0 && view == e.entryJournalFailedView:
+		return "view_journal_failed"
 	case e.roundState.TimedOutInView(view):
 		return "timed_out_view"
 	case e.floorPending:
