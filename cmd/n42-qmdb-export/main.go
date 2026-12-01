@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/n42blockchain/N42/internal/snapshotjoin"
@@ -33,9 +34,13 @@ func main() {
 	leafForm := flag.Bool("leaf-form", false, "write the v2 leaf-form snapshot (per-twig leaf hashes and live entries); the only form a node that reclaims dead entry rows can write")
 	format := flag.String("format", "v1", "portable layout: v1 (every slot's key and value), v2 (the canonical tombstone layout, N42QMDB\\x03: every dead slot as its leaf hash, every full twig without a live slot as its leaf root; the same tree writes the same bytes on gov5 and n42-rs; n42-rs docs/QMDB_COMPACTION_DESIGN.md section 6), or leaf-form (same as --leaf-form)")
 	wholeDeadTwigs := flag.Bool("whole-dead-twigs", false, "deprecated, no effect: --format v2 always writes a full twig without a live slot as one kind-3 record")
+	unanchored := flag.Bool("unanchored-invalid", false, "diagnostics only: skip the post-state header check (for a stopped deferred-chain copy whose header N+1 is not stored); the output path must contain INVALID and the file must never be imported")
 	flag.Parse()
 	if *wholeDeadTwigs {
 		fmt.Fprintln(os.Stderr, "warning: --whole-dead-twigs is deprecated and has no effect; the v2 export always writes whole dead twigs as kind-3 records")
+	}
+	if *unanchored && !strings.Contains(filepath.Base(*outputPath), "INVALID") {
+		fatalf("--unanchored-invalid needs an output file name containing INVALID")
 	}
 	if *dbPath == "" || *outputPath == "" {
 		fatalf("usage: n42-qmdb-export --db <chaindata> --out <snapshot> [--format v1|v2|leaf-form]")
@@ -103,12 +108,16 @@ func main() {
 	root := computer.Tree().Root()
 	// Under deferred execution (profile 1, k = 1) the applied state of N is
 	// header(N+1).Root; header(N).Root is the state after N-1 (SYNC §5.3.1).
-	post, err := snapshotjoin.PostStateHeader(tx, chainConfig, header)
-	if err != nil {
-		fatalf("%v (on a deferred chain export a bundle with n42-reth-state-dump --bundle from a running node)", err)
-	}
-	if root != qmdb.Hash(post.Root) {
-		fatalf("QMDB root %x does not match header(%d).Root %x, the applied state of block %d", root, post.Number.Uint64(), post.Root, blockNumber)
+	if *unanchored {
+		fmt.Fprintf(os.Stderr, "WARNING: --unanchored-invalid: root %x of applied block %d is NOT checked against any header; diagnostics only, never import\n", root, blockNumber)
+	} else {
+		post, err := snapshotjoin.PostStateHeader(tx, chainConfig, header)
+		if err != nil {
+			fatalf("%v (on a deferred chain export a bundle with n42-reth-state-dump --bundle from a running node)", err)
+		}
+		if root != qmdb.Hash(post.Root) {
+			fatalf("QMDB root %x does not match header(%d).Root %x, the applied state of block %d", root, post.Number.Uint64(), post.Root, blockNumber)
+		}
 	}
 	metadata := qmdb.PortableSnapshotMetadata{
 		ChainID:     chainConfig.ChainID.Uint64(),
