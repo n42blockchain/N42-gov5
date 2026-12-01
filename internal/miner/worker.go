@@ -2571,12 +2571,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			tPickP := time.Now()
 			budget := env.gasPool.Gas()
-			// The executor may drop candidates afterwards; a credit from a
-			// dropped transfer must not vouch for a later sender, so this
-			// pick ignores in-block credits (a subset of what it accepts
-			// then passes the vote check too).
+			// The executor may drop candidates afterwards; every rule of the
+			// check is monotone (a subset of what it accepts passes too),
+			// provided a dropped nonce fails its sender's later candidates.
 			pincl := internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
-			pincl.SetNoCredit()
 			candidates := make([]*transaction.Transaction, 0, estCap)
 			for {
 				tx := txSet.Peek()
@@ -2741,6 +2739,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			}
 		} else if err = commitTx(tx); err == nil {
 			incl.Take(adm)
+		} else if fillExecRefusalHook != nil {
+			fillExecRefusalHook(tx, len(env.txs), err)
 		}
 		dCommit += time.Since(tExec)
 		tShift := time.Now()
@@ -2821,10 +2821,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 // Test hooks of the deferred includability admission (fillTransactions):
 // fillIncludabilityOff skips the check (the unfixed builder), and
 // fillRefusalHook sees every transaction the check refused with the number
-// of transactions packed before it. Never set outside tests.
+// of transactions packed before it; fillExecRefusalHook sees every
+// transaction the check accepted and execution then refused. Never set
+// outside tests.
 var (
 	fillIncludabilityOff bool
 	fillRefusalHook      func(tx *transaction.Transaction, at int, err error)
+	fillExecRefusalHook  func(tx *transaction.Transaction, at int, err error)
 )
 
 // buildTimestamp is the timestamp prepareWork stamps on a child of a parent

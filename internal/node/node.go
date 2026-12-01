@@ -2441,6 +2441,8 @@ func (n *Node) startTxGenerator() {
 	coinbase := n.etherbase
 
 	n.txGenerator = txgen.New(n.ctx, txgenConfig, n.txspool, chainID, coinbase, n.accman)
+	// Test accounts spend only after their funding landed in a block.
+	n.txGenerator.SetBalanceReader(txspool.StateClient(n.ctx, n.db).GetBalance)
 
 	n.txGenerator.FundAccounts()
 	n.txGenerator.Start()

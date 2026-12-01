@@ -4,6 +4,8 @@
 package miner
 
 import (
+	"bytes"
+	"crypto/ecdsa"
 	"errors"
 	"math/rand"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
@@ -35,12 +38,20 @@ type propRefusal struct {
 // every transaction the includability check refused, the vote check's
 // verdict on the block prefix packed before it plus that transaction.
 func (d *twoDimFixture) propFill(t *testing.T, w *worker, pending map[types.Address][]*transaction.Transaction) (built []*transaction.Transaction, soundErr error, refusals []propRefusal, refusedVerdicts []error) {
-	built, soundErr, refusals, refusedVerdicts, _ = d.propFillTimed(t, w, pending)
+	built, soundErr, refusals, refusedVerdicts, _, _, _ = d.propFillFull(t, w, pending)
 	return
 }
 
 // propFillTimed is propFill also returning the time fillTransactions took.
 func (d *twoDimFixture) propFillTimed(t *testing.T, w *worker, pending map[types.Address][]*transaction.Transaction) (built []*transaction.Transaction, soundErr error, refusals []propRefusal, refusedVerdicts []error, fillDur time.Duration) {
+	built, soundErr, refusals, refusedVerdicts, _, _, fillDur = d.propFillFull(t, w, pending)
+	return
+}
+
+// propFillFull is propFill also returning the transactions the check
+// accepted and execution refused, with the vote check's verdict on the block
+// prefix before each plus that transaction, and the fill's time.
+func (d *twoDimFixture) propFillFull(t *testing.T, w *worker, pending map[types.Address][]*transaction.Transaction) (built []*transaction.Transaction, soundErr error, refusals []propRefusal, refusedVerdicts []error, execRefusals []propRefusal, execVerdicts []error, fillDur time.Duration) {
 	t.Helper()
 	env, err := w.prepareWork(&generateParams{timestamp: uint64(time.Now().Unix()), coinbase: d.f.Coinbase})
 	if err != nil {
@@ -61,7 +72,10 @@ func (d *twoDimFixture) propFillTimed(t *testing.T, w *worker, pending map[types
 	fillRefusalHook = func(tx *transaction.Transaction, at int, err error) {
 		refusals = append(refusals, propRefusal{tx: tx, at: at, err: err})
 	}
-	defer func() { fillRefusalHook = nil }()
+	fillExecRefusalHook = func(tx *transaction.Transaction, at int, err error) {
+		execRefusals = append(execRefusals, propRefusal{tx: tx, at: at, err: err})
+	}
+	defer func() { fillRefusalHook, fillExecRefusalHook = nil, nil }()
 	getHeader := func(types.Hash, uint64) *block.Header { return nil }
 	tFill := time.Now()
 	if err := w.fillTransactions(nil, env, ibs, getHeader, nil, newBuildStallWatchdog(false, ""), nil); err != nil {
@@ -73,7 +87,11 @@ func (d *twoDimFixture) propFillTimed(t *testing.T, w *worker, pending map[types
 		cand := append(append([]*transaction.Transaction(nil), env.txs[:r.at]...), r.tx)
 		refusedVerdicts = append(refusedVerdicts, internal.CheckDeferredTxs(w.chainConfig, env.header, cand, reader))
 	}
-	return env.txs, soundErr, refusals, refusedVerdicts, fillDur
+	for _, r := range execRefusals {
+		cand := append(append([]*transaction.Transaction(nil), env.txs[:r.at]...), r.tx)
+		execVerdicts = append(execVerdicts, internal.CheckDeferredTxs(w.chainConfig, env.header, cand, reader))
+	}
+	return env.txs, soundErr, refusals, refusedVerdicts, execRefusals, execVerdicts, fillDur
 }
 
 // The property fixture's senders: tier 0 (empty) at i%9 == 0, the two
@@ -102,11 +120,77 @@ func (d *twoDimFixture) voteCheckWith(t *testing.T, w *worker, txs []*transactio
 	return internal.CheckDeferredTxs(w.chainConfig, env.header, txs, state.NewPlainStateReader(rtx))
 }
 
+// propFloor is the EIP-7623/7976 calldata floor of a call with n non-zero
+// calldata bytes and no access list on the EIP-2780 base (execution's
+// floorDataGasAmsterdam): 12000 + 3000 for the recipient (none for a
+// self-transfer) + 6000 for a value, plus 64 gas per byte.
+func propFloor(from types.Address, to *types.Address, value *uint256.Int, n int) uint64 {
+	base := uint64(12_000)
+	self := *to == from
+	if !self {
+		base += 3_000
+	}
+	if !value.IsZero() && !self {
+		base += 6_000
+	}
+	return base + uint64(n)*64
+}
+
+// propOutsiders are authority keys that never send.
+var propOutsiders = func() []*ecdsa.PrivateKey {
+	var out []*ecdsa.PrivateKey
+	for i := 0; i < 4; i++ {
+		k, err := crypto.ToECDSA(crypto.Keccak256([]byte{0x0a, byte(i)}))
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, k)
+	}
+	return out
+}()
+
+// signAuth signs an EIP-7702 authorization by key delegating to 0xcc.
+func (d *twoDimFixture) signAuth(t *testing.T, key *ecdsa.PrivateKey, nonce uint64) *transaction.Authorization {
+	t.Helper()
+	auth := &transaction.Authorization{ChainID: *uint256.MustFromBig(d.f.Config.ChainID), Address: types.Address{0xcc}, Nonce: nonce}
+	h := auth.SigningHash()
+	sig, err := crypto.Sign(h[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.R = new(uint256.Int).SetBytes(sig[:32])
+	auth.S = new(uint256.Int).SetBytes(sig[32:64])
+	auth.V = uint256.NewInt(uint64(sig[64]))
+	return auth
+}
+
+// signSetCode signs a set-code transaction from sender i.
+func (d *twoDimFixture) signSetCode(t *testing.T, i int, nonce, tipGwei, gas uint64, to types.Address, value *uint256.Int, feeCapGwei uint64, auths transaction.AuthorizationList) *transaction.Transaction {
+	t.Helper()
+	tx, err := transaction.SignTx(transaction.NewTx(&transaction.SetCodeTx{
+		ChainID:   uint256.MustFromBig(d.f.Config.ChainID),
+		Nonce:     nonce,
+		GasTipCap: uint256.NewInt(tipGwei * 1_000_000_000),
+		GasFeeCap: uint256.NewInt(feeCapGwei * 1_000_000_000),
+		Gas:       gas,
+		To:        &to,
+		Value:     value,
+		AuthList:  auths,
+	}), transaction.LatestSignerForChainID(d.f.Config.ChainID), d.keys[i])
+	if err != nil {
+		t.Fatalf("SignTx: %v", err)
+	}
+	tx.SetFrom(d.addr[i])
+	return tx
+}
+
 // propPool is seed's random pending pool over the fixture's senders: 2-8
 // senders, 1-5 transactions each with occasional nonce gaps, gas limits from
 // 21k to 480M (many near the remaining declared sum), values against the
-// balance tiers, transfers between the pool's senders (in-block credit),
-// creations, and fee caps around the base fee.
+// balance tiers, transfers between the pool's senders, fund-then-spend
+// pairs, creations, set-code transactions whose authorities are pool
+// senders, the sender itself or outsiders, calldata at the floor and at the
+// 2^24 cap, and fee caps around the base fee.
 func (d *twoDimFixture) propPool(t *testing.T, seed int64) map[types.Address][]*transaction.Transaction {
 	rng := rand.New(rand.NewSource(seed))
 	perm := rng.Perm(len(d.addr))
@@ -193,7 +277,45 @@ func (d *twoDimFixture) propPool(t *testing.T, seed int64) map[types.Address][]*
 			if rng.Intn(25) == 0 {
 				tipK = feeCap + 1 // tip above the cap
 			}
-			pending[d.addr[i]] = append(pending[d.addr[i]], d.signTx(t, i, nonce, tipK, gas, to, value, feeCap, data))
+			var tx *transaction.Transaction
+			switch r := rng.Intn(60); {
+			case to != nil && r < 8:
+				// Set-code transaction: authorities that are senders of the
+				// pool, the sender itself, or outsiders.
+				var auths transaction.AuthorizationList
+				for a := 0; a < 1+rng.Intn(2); a++ {
+					var key *ecdsa.PrivateKey
+					switch q := rng.Intn(20); {
+					case q < 8:
+						key = d.keys[chosen[rng.Intn(len(chosen))]]
+					case q < 13:
+						key = d.keys[i]
+					default:
+						key = propOutsiders[rng.Intn(len(propOutsiders))]
+					}
+					auths = append(auths, d.signAuth(t, key, uint64(rng.Intn(3))))
+				}
+				if gas < 100_000 {
+					gas += 100_000
+				}
+				tx = d.signSetCode(t, i, nonce, tipK, gas, *to, value, feeCap, auths)
+			case to != nil && r < 16:
+				// Calldata floor edge: 100 non-zero bytes, gas at the floor
+				// or one either side (intrinsic is below the floor).
+				data = bytes.Repeat([]byte{0xff}, 100)
+				floor := propFloor(d.addr[i], to, value, len(data))
+				gas = floor - 1 + uint64(rng.Intn(3))
+			case to != nil && r < 18:
+				// Cap edge: a floor at or just above 2^24.
+				base := propFloor(d.addr[i], to, value, 0)
+				l := int((1<<24 - base) / 64)
+				data = bytes.Repeat([]byte{0x01}, l+rng.Intn(2))
+				gas = 20_000_000
+			}
+			if tx == nil {
+				tx = d.signTx(t, i, nonce, tipK, gas, to, value, feeCap, data)
+			}
+			pending[d.addr[i]] = append(pending[d.addr[i]], tx)
 			nonce++
 		}
 	}
@@ -201,7 +323,10 @@ func (d *twoDimFixture) propPool(t *testing.T, seed int64) map[types.Address][]*
 }
 
 // Property over thousands of seeded pools, both directions:
-//   - soundness: every built block passes the follower vote check;
+//   - soundness: every built block passes the follower vote check, and every
+//     transaction the check accepted but execution then refused makes the
+//     vote check fail when added, at that point, to the block packed so far
+//     (the vote check accepts no near-miss execution rejects);
 //   - exactness: every transaction the builder's includability check refused
 //     makes the vote check fail when added, at the point it was refused, to
 //     the block packed so far (the check refuses nothing the followers would
@@ -232,10 +357,19 @@ func TestFillProfile1PropertyDeferredVoteCheck(t *testing.T) {
 	w.setCoinbase(d.f.Coinbase)
 
 	start := time.Now()
-	var unsound, inexact, packed, refused int
+	var unsound, inexact, packed, refused, execRefused, voteUnsound int
 	reasons := map[string]int{}
 	for seed := int64(0); seed < int64(seeds); seed++ {
-		built, soundErr, refusals, verdicts := d.propFill(t, w, d.propPool(t, seed))
+		built, soundErr, refusals, verdicts, execRefusals, execVerdicts, _ := d.propFillFull(t, w, d.propPool(t, seed))
+		for k, v := range execVerdicts {
+			execRefused++
+			if v == nil {
+				voteUnsound++
+				if voteUnsound <= 5 {
+					t.Logf("seed %d: the vote check accepts tx (nonce %d gas %d) at %d that execution refuses: %v", seed, execRefusals[k].tx.Nonce(), execRefusals[k].tx.Gas(), execRefusals[k].at, execRefusals[k].err)
+				}
+			}
+		}
 		packed += len(built)
 		refused += len(refusals)
 		if soundErr != nil {
@@ -258,9 +392,9 @@ func TestFillProfile1PropertyDeferredVoteCheck(t *testing.T) {
 	}
 	t.Logf("%d seeds in %v: %d txs packed, %d checker refusals; unsound blocks %d, inexact refusals %d",
 		seeds, time.Since(start).Round(time.Millisecond), packed, refused, unsound, inexact)
-	t.Logf("refusals by reason: %v", reasons)
-	if unsound != 0 || inexact != 0 {
-		t.Fatalf("unsound blocks %d, inexact refusals %d", unsound, inexact)
+	t.Logf("refusals by reason: %v; execution refusals %d, of them accepted by the vote check %d", reasons, execRefused, voteUnsound)
+	if unsound != 0 || inexact != 0 || voteUnsound != 0 {
+		t.Fatalf("unsound blocks %d, inexact refusals %d, vote check accepting execution refusals %d", unsound, inexact, voteUnsound)
 	}
 }
 
@@ -278,6 +412,14 @@ func propReason(err error) string {
 		return "balance"
 	case strings.Contains(err.Error(), "intrinsic gas"):
 		return "intrinsic"
+	case strings.Contains(err.Error(), "intrinsic cost"):
+		return "cap"
+	case strings.Contains(err.Error(), "floor data gas"):
+		return "floor"
+	case strings.Contains(err.Error(), "authorit"):
+		return "authority"
+	case strings.Contains(err.Error(), "has code"):
+		return "code"
 	}
 	return "other"
 }
