@@ -185,6 +185,10 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 			if t == nil {
 				continue // reported below
 			}
+			// tx_decode first: a fee field past 128 bits.
+			if err := CheckProfile1FeeWidth(config, t); err != nil {
+				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
+			}
 			if err := CheckProfile1TxType(config, t.Type()); err != nil {
 				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 			}
