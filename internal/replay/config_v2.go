@@ -44,6 +44,13 @@ type ConfigV2 struct {
 	// entry-row retention. See lib/qmdb/history.go.
 	QMDBHistory bool
 
+	// VerifyPlainQMDB (qmdb tree only): at the end of the run, check the
+	// target's plain state against the QMDB tree with the snapshot
+	// exporter's authentication (snapshotjoin.VerifyPlainQMDB) and fail the
+	// run on any mismatch. The replay-v2 command turns it on for
+	// --p1-genesis runs unless --verify-plain-qmdb says otherwise.
+	VerifyPlainQMDB bool
+
 	FillGaps     bool
 	GapPeriod    uint64
 	GapTolerance uint64

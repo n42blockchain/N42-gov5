@@ -33,6 +33,7 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/bmt"
 	bmtstore "github.com/n42blockchain/N42/lib/bmt/store"
@@ -380,6 +381,12 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		}
 	}
 
+	if e.cfg.VerifyPlainQMDB {
+		if err := e.verifyPlainQMDB(ctx); err != nil {
+			return e.stats, fmt.Errorf("replay-v2: %w", err)
+		}
+	}
+
 	// Final flush: write current BMT tree nodes to MDBX (only the latest
 	// state — ~35K nodes after prune). This is the complete tree that the
 	// node loads at startup for consensus, block production, and proofs.
@@ -440,6 +447,42 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 			"addresses", len(e.p1Repair.Entries), "totalWei", e.p1Repair.Total().Dec())
 	}
 	return e.stats, nil
+}
+
+// verifyPlainQMDB checks the target's plain state against the replay's QMDB
+// tree after the last batch committed (snapshotjoin.VerifyPlainQMDB): every
+// plain account and slot must be a live leaf with the same bytes and every
+// live leaf covered by plain state. Any mismatch fails the run: the roots the
+// replay committed would not describe the state it executed.
+func (e *EngineV2) verifyPlainQMDB(ctx context.Context) error {
+	if e.cfg.TreeType != "qmdb" {
+		return fmt.Errorf("plain/QMDB check: --tree %q is not qmdb", e.cfg.TreeType)
+	}
+	rc := e.qmdbRC
+	if rc == nil {
+		e.log.Warn("plain/QMDB check skipped: no QMDB tree was loaded (nothing replayed in this run)")
+		return nil
+	}
+	started := time.Now()
+	// Read-only use of a write transaction: the tree's MDBX index takes one.
+	// Nothing is written; the transaction commits empty.
+	return e.dstDB.Update(ctx, func(tx kv.RwTx) error {
+		rc.SetCold(tx)
+		rc.SetIndexTx(tx)
+		defer rc.SetCold(nil)
+		r, err := snapshotjoin.VerifyPlainQMDB(tx, rc.Tree(), 16)
+		if err != nil {
+			return fmt.Errorf("plain/QMDB check: %w", err)
+		}
+		e.log.Info("plain/QMDB check",
+			"ok", r.OK(), "accounts", r.Accounts, "slots", r.Slots, "liveKeys", r.Live,
+			"plainOnly", r.Missing, "differ", r.Differ, "qmdbOnly", r.Extra,
+			"elapsed", time.Since(started).Round(time.Millisecond))
+		if err := r.Err(); err != nil {
+			return fmt.Errorf("plain/QMDB check failed: %w", err)
+		}
+		return nil
+	})
 }
 
 // processBatchV2 reads a range of source blocks, replays them with JMT+LtHash
