@@ -371,3 +371,102 @@ func TestTenure8TCEntryJournalsEnterAtLeastW(t *testing.T) {
 		t.Fatalf("report %+v err %v, want TC(9) enter 16 v_m 16", rep, err)
 	}
 }
+
+// TestTenure8TCSlotSurvivesHigherViewQC pins the per-kind journal slots
+// against enter() order: at tenure 8 a node holds TC(40) (enter
+// VAT(40) = 48) and then adopts QC(41), a higher view with the lower enter
+// 42. The journal keeps the TC slot, even against a record whose lock is
+// QC(41) and which carries no TC, and V14-1 still reports TC(40) with
+// v_m = min(view, 48). Both hold again after a restart (recoverState into a
+// fresh engine on the same journal).
+func TestTenure8TCSlotSurvivesHigherViewQC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	id := p1TestIdentity
+	base, _ := newTestServiceWithDB(t, setup)
+	node := func() (*Service, *ConsensusEngine) {
+		s, e, _ := e7aService(t, setup, base)
+		e.EnableH2V4(id)
+		e.SetProfile1(setup.vs)
+		e.mu.Lock()
+		e.leaderTenure = 8
+		e.mu.Unlock()
+		e.SetRotateOnTimeout(true, 0)
+		if err := s.recoverState(); err != nil {
+			t.Fatal(err)
+		}
+		return s, e
+	}
+	report := func(e *ConsensusEngine, when string) {
+		t.Helper()
+		nonce := types.Hash{0x48}
+		body, err := e.BuildViewReport(nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := VerifyViewReport(body, nonce, 1, id, setup.vs, e.EnterRule())
+		if err != nil || rep.Kind != ViewReportKindTC || rep.CertView != 40 || rep.Enter != 48 ||
+			rep.VM != min(uint64(e.CurrentView()), 48) {
+			t.Fatalf("%s: report %+v err %v, want TC(40) enter 48 v_m min(view, 48)", when, rep, err)
+		}
+	}
+	journalTC := func(when string) {
+		t.Helper()
+		if st := am43Load(t, base); st.EntryTC == nil || st.EntryTC.View != 40 {
+			t.Fatalf("%s: journal entry TC %+v, want TC(40)", when, st.EntryTC)
+		}
+	}
+
+	_, e := node()
+	qc39 := p1VoteQC(t, setup, id, 39, types.Hash{0x39})
+	qc41 := p1VoteQC(t, setup, id, 41, types.Hash{0x41})
+	tc40 := p1TC(t, setup, 40, qc39)
+	if r := e.EnterRule(); r.Enter(ViewReportKindTC, 40) != 48 || r.Enter(ViewReportKindQCVote, 41) != 42 {
+		t.Fatalf("enter: TC(40) %d, QC(41) %d", r.Enter(ViewReportKindTC, 40), r.Enter(ViewReportKindQCVote, 41))
+	}
+	e.RestoreState(48, qc39, GenesisQC(), 0)
+	e.RestoreEntryCertificates(&tc40, nil)
+	e.mu.Lock()
+	err := e.voteJournal.JournalVote(e.snapshotState())
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalTC("after the TC entry")
+
+	// Adopt the later QC(41): higher view, lower enter.
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 41, QC: &qc41}); err != nil {
+		t.Fatal(err)
+	}
+	if e.roundState.LockedQC().View != 41 {
+		t.Fatalf("lock %d after adopting QC(41)", e.roundState.LockedQC().View)
+	}
+	e.mu.Lock()
+	err = e.voteJournal.JournalVote(e.snapshotState())
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A writer whose record has the lock QC(41) and no TC (a stale or
+	// TC-less snapshot) must not displace the TC slot.
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveConsensusState(tx, &ConsensusState{View: 48, LockedQC: qc41, LastCommittedQC: GenesisQC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	journalTC("after QC(41)")
+	if st := am43Load(t, base); st.LockedQC.View != 41 {
+		t.Fatalf("journal lock %d, want 41", st.LockedQC.View)
+	}
+	report(e, "before restart")
+
+	// Restart on the same journal.
+	_, e2 := node()
+	if e2.CurrentView() != 48 || e2.roundState.LockedQC().View != 41 {
+		t.Fatalf("restart: view %d lock %d, want 48 / 41", e2.CurrentView(), e2.roundState.LockedQC().View)
+	}
+	if tc := e2.roundState.HighestTC(); tc == nil || tc.View != 40 {
+		t.Fatalf("restart: highest TC %+v, want TC(40)", tc)
+	}
+	journalTC("after restart")
+	report(e2, "after restart")
+}
