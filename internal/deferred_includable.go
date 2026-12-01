@@ -15,6 +15,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
@@ -133,12 +134,6 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 type deferredSender struct {
 	addr types.Address
 	txs  []*transaction.Transaction
-	// credit is value this block pays the sender BEFORE its first transaction,
-	// which execution will have credited by the time those transactions run. A
-	// block that funds an account and spends from it -- what the bench's
-	// generators do on every leg -- is includable, and checking it against the
-	// parent alone rejected it (35zzx: "worst-case cost exceeds balance").
-	credit uint256.Int
 }
 
 // deferredTxPlan recovers every transaction's sender (across goroutines),
@@ -220,7 +215,6 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 
 	r := newDeferredTxRules(config, hdr)
 	bySender := make(map[types.Address]*deferredSender, len(txs)/8+1)
-	incoming := make(map[types.Address]*uint256.Int, len(txs)/8+1)
 	var plan []*deferredSender
 	for i, t := range txs {
 		from := senders[i]
@@ -228,18 +222,14 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 		if err != nil {
 			return nil, err
 		}
-		r.blockGas += t.Gas()
+		r.take(t, from, kind)
 		st := bySender[from]
 		if st == nil {
 			st = &deferredSender{addr: from}
-			if c := incoming[from]; c != nil {
-				st.credit.Set(c)
-			}
 			bySender[from] = st
 			plan = append(plan, st)
 		}
 		st.txs = append(st.txs, t)
-		deferredRecordCredit(incoming, t, from, kind)
 	}
 	return plan, nil
 }
@@ -258,8 +248,12 @@ type deferredTxRules struct {
 	baseFee  *uint256.Int
 	rules    *params.Rules
 	// blockGas is the declared gas of the transactions accepted so far; the
-	// caller adds a transaction's gas once it takes it.
+	// caller adds a transaction's gas once it takes it (take).
 	blockGas uint64
+	// senders and authorities are the senders and the recovered EIP-7702
+	// authorities of the transactions accepted so far (the authority rule).
+	senders     map[types.Address]struct{}
+	authorities map[types.Address]struct{}
 }
 
 func newDeferredTxRules(config *params.ChainConfig, hdr *block.Header) *deferredTxRules {
@@ -270,13 +264,54 @@ func newDeferredTxRules(config *params.ChainConfig, hdr *block.Header) *deferred
 		gasLimit: hdr.GasLimit,
 		baseFee:  hdr.BaseFee,
 		rules:    config.RulesWithTimestamp(number, hdr.Time),
+
+		senders:     make(map[types.Address]struct{}),
+		authorities: make(map[types.Address]struct{}),
 	}
 }
 
-// deferredTxKind is what the credit bookkeeping needs to know about an
-// accepted transaction.
+// take records an accepted transaction: its declared gas, its sender and
+// its authorities.
+func (r *deferredTxRules) take(t *transaction.Transaction, from types.Address, kind deferredTxKind) {
+	r.blockGas += t.Gas()
+	r.senders[from] = struct{}{}
+	for _, a := range kind.authorities {
+		r.authorities[a] = struct{}{}
+	}
+}
+
+// deferredTxKind is what check learned about an accepted transaction that
+// take records.
 type deferredTxKind struct {
-	create, hasValue, selfTransfer bool
+	// authorities are the recovered authorities of a set-code transaction's
+	// authorization list (see deferredAuthorities).
+	authorities []types.Address
+}
+
+// deferredAuthorities recovers the authority of every authorization in
+// list. An authorization whose signature does not recover is skipped, as
+// execution skips it (applyAuthorizationsAmsterdam,
+// state_transition_amsterdam.go: RecoverSigner error -> continue), so it
+// can move no nonce or code. Every other authorization counts, including
+// ones execution would skip for a wrong chain id, a wrong nonce or a nonce
+// overflow: the rule is decided without state, so it does not ask whether
+// the authorization would apply.
+func deferredAuthorities(list transaction.AuthorizationList) []types.Address {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]types.Address, 0, len(list))
+	for _, auth := range list {
+		if auth == nil {
+			continue
+		}
+		a, err := auth.RecoverSigner()
+		if err != nil {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 // check applies the stateless rules to transaction i (sender from) after
@@ -327,27 +362,35 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 	if ig > t.Gas() {
 		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: intrinsic gas %d exceeds gas limit %d", number, i, ig, t.Gas())
 	}
-	return deferredTxKind{create: create, hasValue: hasValue, selfTransfer: selfTransfer}, nil
-}
-
-// deferredRecordCredit records what an accepted transaction pays its
-// recipient, for senders that appear later in the block. A self-transfer
-// changes nothing, and a creation has no recipient.
-func deferredRecordCredit(incoming map[types.Address]*uint256.Int, t *transaction.Transaction, from types.Address, kind deferredTxKind) {
-	if kind.create || !kind.hasValue || kind.selfTransfer {
-		return
+	if rules.IsGlamsterdam {
+		// The EIP-7623/7976 calldata floor and the cap on the intrinsic
+		// cost and the floor, as execution applies them
+		// (transitionAmsterdam, same helper).
+		floor, err := floorDataGasAmsterdam(from, t.To(), value, t.Data(), t.AccessList())
+		if err != nil {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: floor data gas: %w", number, i, err)
+		}
+		if t.Gas() < floor {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: have %d, want %d", number, i, ErrFloorDataGas, t.Gas(), floor)
+		}
+		if max(ig, floor) > fixedgas.MaxTxnGasLimit {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: intrinsic cost %d, floor %d", number, i, ErrFloorDataGas, ig, floor)
+		}
 	}
-	to := *t.To()
-	c := incoming[to]
-	if c == nil {
-		c = new(uint256.Int)
-		incoming[to] = c
+	// Authority rule: no authority of an authorization in the block is also
+	// a sender in the block, in either order and self-sponsored included.
+	// An authorization moves its authority's nonce and code at execution,
+	// which the per-sender check against the parent cannot model.
+	if _, ok := r.authorities[from]; ok {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: sender %x is an authority of an earlier authorization", number, i, from[:4])
 	}
-	if _, over := c.AddOverflow(c, t.Value()); over {
-		// Unreachable with real balances; treat as no credit rather
-		// than claiming one.
-		c.Clear()
+	auths := deferredAuthorities(t.AuthList())
+	for _, a := range auths {
+		if _, ok := r.senders[a]; ok || a == from {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: authority %x is a sender in the block", number, i, a[:4])
+		}
 	}
+	return deferredTxKind{authorities: auths}, nil
 }
 
 // checkSenderStates verifies each sender's nonces and worst-case cost
@@ -421,11 +464,6 @@ func checkDeferredSender(number uint64, st *deferredSender, reader state.StateRe
 			return err
 		}
 	}
-	if !st.credit.IsZero() {
-		if _, over := balance.AddOverflow(balance, &st.credit); over {
-			balance.SetAllOne()
-		}
-	}
 	return deferredSenderCovers(number, from, cost, balance)
 }
 
@@ -482,8 +520,10 @@ func deferredSenderTx(number uint64, from types.Address, t *transaction.Transact
 }
 
 // deferredSenderCovers refuses a sender whose worst-case cost exceeds its
-// balance (parent balance plus the credit received before its first
-// transaction).
+// balance in the parent's post-state. Value the block pays the sender is
+// not counted: whether execution delivers it (a transfer that runs out of
+// state gas, a reverting delegate, a halted set-code transaction) is not
+// decidable without execution.
 func deferredSenderCovers(number uint64, from types.Address, cost, balance *uint256.Int) error {
 	if cost.Gt(balance) {
 		return fmt.Errorf("deferred execution: block %d sender %x worst-case cost %s exceeds balance %s", number, from[:4], cost.String(), balance.String())

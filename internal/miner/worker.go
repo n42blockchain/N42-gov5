@@ -2571,12 +2571,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			tPickP := time.Now()
 			budget := env.gasPool.Gas()
-			// The executor may drop candidates afterwards; a credit from a
-			// dropped transfer must not vouch for a later sender, so this
-			// pick ignores in-block credits (a subset of what it accepts
-			// then passes the vote check too).
+			// The executor may drop candidates afterwards; every rule of the
+			// check is monotone (a subset of what it accepts passes too),
+			// provided a dropped nonce fails its sender's later candidates.
 			pincl := internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
-			pincl.SetNoCredit()
 			candidates := make([]*transaction.Transaction, 0, estCap)
 			for {
 				tx := txSet.Peek()

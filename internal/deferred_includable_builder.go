@@ -31,21 +31,20 @@ var ErrDeferredNotIncludable = errors.New("not includable under deferred executi
 // that the block's own transactions refund or credit mid-block, an
 // authority nonce bumped by an EIP-7702 authorization) cannot be relied on:
 // the vote check sums DECLARED gas limits, charges every transaction its
-// worst case against the parent's balance plus the credit received before
-// the sender's first transaction, and takes nonces from the parent.
+// worst case against the parent's balance alone, takes nonces from the
+// parent, refuses a sender that is also an authority in the block, and
+// applies the calldata floor.
 //
 // A nil *DeferredIncludability (a chain without deferred execution) accepts
 // everything.
 type DeferredIncludability struct {
-	rules    *deferredTxRules
-	signer   transaction.Signer
-	reader   state.StateReader
-	noCredit bool
-	count    int // transactions taken; the next one's index
-	incoming map[types.Address]*uint256.Int
-	senders  map[types.Address]*deferredBuildSender
-	journal  []func()
-	gasCost  uint256.Int
+	rules   *deferredTxRules
+	signer  transaction.Signer
+	reader  state.StateReader
+	count   int // transactions taken; the next one's index
+	senders map[types.Address]*deferredBuildSender
+	journal []func()
+	gasCost uint256.Int
 }
 
 type deferredBuildSender struct {
@@ -71,21 +70,10 @@ func NewDeferredIncludability(config *params.ChainConfig, hdr *block.Header, rea
 		return nil
 	}
 	return &DeferredIncludability{
-		rules:    newDeferredTxRules(config, hdr),
-		signer:   transaction.MakeSignerWithTimestamp(config, hdr.Number.ToBig(), hdr.Time),
-		reader:   reader,
-		incoming: make(map[types.Address]*uint256.Int),
-		senders:  make(map[types.Address]*deferredBuildSender),
-	}
-}
-
-// SetNoCredit makes the checker ignore value paid to a sender earlier in the
-// block. For a builder that may drop accepted transactions afterwards (the
-// parallel fill): a credit from a dropped transaction would otherwise vouch
-// for a balance the block does not provide.
-func (c *DeferredIncludability) SetNoCredit() {
-	if c != nil {
-		c.noCredit = true
+		rules:   newDeferredTxRules(config, hdr),
+		signer:  transaction.MakeSignerWithTimestamp(config, hdr.Number.ToBig(), hdr.Time),
+		reader:  reader,
+		senders: make(map[types.Address]*deferredBuildSender),
 	}
 }
 
@@ -129,11 +117,6 @@ func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmi
 		}
 		a.st.nonce = nonce
 		a.st.balance.Set(balance)
-		if credit := c.incoming[from]; credit != nil && !c.noCredit {
-			if _, over := a.st.balance.AddOverflow(&a.st.balance, credit); over {
-				a.st.balance.SetAllOne()
-			}
-		}
 	}
 	switch {
 	case t.Nonce() < a.st.nonce:
@@ -156,28 +139,28 @@ func (c *DeferredIncludability) Take(a *DeferredAdmit) {
 	if c == nil || a == nil {
 		return
 	}
-	prevGas, prevCount := c.rules.blockGas, c.count
+	r := c.rules
+	prevGas, prevCount := r.blockGas, c.count
 	prevSender, had := c.senders[a.from]
-	st := a.st
-	c.senders[a.from] = &st
-	c.rules.blockGas += a.tx.Gas()
-	c.count++
-	var undoCredit func()
-	if !a.kind.create && a.kind.hasValue && !a.kind.selfTransfer {
-		to := *a.tx.To()
-		if old := c.incoming[to]; old != nil {
-			saved := *old
-			undoCredit = func() { c.incoming[to].Set(&saved) }
-		} else {
-			undoCredit = func() { delete(c.incoming, to) }
+	_, senderSeen := r.senders[a.from]
+	var newAuths []types.Address
+	for _, au := range a.kind.authorities {
+		if _, ok := r.authorities[au]; !ok {
+			newAuths = append(newAuths, au)
 		}
 	}
-	deferredRecordCredit(c.incoming, a.tx, a.from, a.kind)
+	st := a.st
+	c.senders[a.from] = &st
+	r.take(a.tx, a.from, a.kind)
+	c.count++
 	c.journal = append(c.journal, func() {
-		if undoCredit != nil {
-			undoCredit()
+		r.blockGas, c.count = prevGas, prevCount
+		if !senderSeen {
+			delete(r.senders, a.from)
 		}
-		c.rules.blockGas, c.count = prevGas, prevCount
+		for _, au := range newAuths {
+			delete(r.authorities, au)
+		}
 		if had {
 			c.senders[a.from] = prevSender
 		} else {
