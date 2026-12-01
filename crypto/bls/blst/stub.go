@@ -155,3 +155,8 @@ func RandKey() (common.SecretKey, error) {
 func VerifyCompressed(_, _, _ []byte) bool {
 	panic(err)
 }
+
+// AggregateVerifyMessages -- stub
+func AggregateVerifyMessages(_ common.Signature, _ []common.PublicKey, _ [][]byte) bool {
+	panic(err)
+}
