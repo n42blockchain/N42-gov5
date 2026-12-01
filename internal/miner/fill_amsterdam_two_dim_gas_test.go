@@ -39,10 +39,24 @@ type twoDimFixture struct {
 	f    *mnTChainFixture
 	keys []*ecdsa.PrivateKey
 	addr []types.Address
+	// voteErr is the follower vote check's verdict on the last fill.
+	voteErr error
 }
 
 func newTwoDimFixture(t *testing.T, senders int) *twoDimFixture {
 	t.Helper()
+	balances := make([]string, senders)
+	for i := range balances {
+		balances[i] = "0xd3c21bcecceda1000000" // 1M ETH
+	}
+	return newTwoDimFixtureBalances(t, balances)
+}
+
+// newTwoDimFixtureBalances is newTwoDimFixture with one sender per balance
+// (hex wei).
+func newTwoDimFixtureBalances(t *testing.T, balances []string) *twoDimFixture {
+	t.Helper()
+	senders := len(balances)
 	d := &twoDimFixture{}
 	for i := 0; i < senders; i++ {
 		k, err := crypto.GenerateKey()
@@ -61,8 +75,8 @@ func newTwoDimFixture(t *testing.T, senders int) *twoDimFixture {
 		alloc[params.BeaconRootsAddress] = conf.GenesisAccount{Balance: "0x0", Nonce: 1, Code: params.BeaconRootsCode}
 		alloc[vm2.BuilderDepositRequestsAddress] = conf.GenesisAccount{Balance: "0x0", Nonce: 1, Code: []byte{0x00}}
 		alloc[vm2.BuilderExitRequestsAddress] = conf.GenesisAccount{Balance: "0x0", Nonce: 1, Code: []byte{0x00}}
-		for _, a := range d.addr {
-			alloc[a] = conf.GenesisAccount{Balance: "0xd3c21bcecceda1000000"} // 1M ETH
+		for i, a := range d.addr {
+			alloc[a] = conf.GenesisAccount{Balance: balances[i]}
 		}
 	})
 	return d
@@ -111,6 +125,9 @@ func (d *twoDimFixture) fill(t *testing.T, pending map[types.Address][]*transact
 	if err := w.fillTransactions(nil, env, ibs, getHeader, nil, newBuildStallWatchdog(false, ""), nil); err != nil {
 		t.Fatalf("fillTransactions: %v", err)
 	}
+	// The follower's Round-1 vote check (CheckDeferredBlock's transaction
+	// rules) against the parent state the fill read.
+	d.voteErr = internal.CheckDeferredTxs(w.chainConfig, env.header, env.txs, ibs.GetStateReader())
 	return env
 }
 
@@ -141,12 +158,14 @@ func (d *twoDimFixture) insertRaw(t *testing.T, txs []*transaction.Transaction) 
 }
 
 // Five pending 65,536-byte creations, 100,453,680 state gas each (502.3M in
-// all, above the 480M limit). The builder admits a transaction only while
-// its whole gas limit fits what is left of the state dimension (EIP-8037,
-// CheckGasAmsterdam(min(gas, 2^24), gas)), so how many fit depends on the
-// transactions' gas limit, not only on the state they grow:
-//   - gas 200M: after three, 480M - 301.4M = 178.6M < 200M, so three fit;
-//   - gas 110M: after four, 480M - 401.8M = 78.2M < 110M, so four fit.
+// all, above the 480M limit). Under deferred execution the builder admits a
+// transaction only while the DECLARED gas limits of the block stay within
+// the header's limit (the follower vote check, AM19), and then by EIP-8037
+// (CheckGasAmsterdam(min(gas, 2^24), gas)):
+//   - gas 200M: two (400M declared; a third would declare 600M, which
+//     the two-dimension rule alone admitted);
+//   - gas 110M: after four, 480M - 401.8M = 78.2M < 110M, so four fit
+//     (440M declared).
 //
 // The refused ones are skipped (account popped) and the build succeeds.
 func TestFillTransactionsProfile1StateGasDimension(t *testing.T) {
@@ -154,7 +173,7 @@ func TestFillTransactionsProfile1StateGasDimension(t *testing.T) {
 		gas  uint64
 		want int
 	}{
-		{200_000_000, 3},
+		{200_000_000, 2},
 		{110_000_000, 4},
 	} {
 		d := newTwoDimFixture(t, 5)
@@ -163,6 +182,9 @@ func TestFillTransactionsProfile1StateGasDimension(t *testing.T) {
 			pending[d.addr[i]] = []*transaction.Transaction{d.sign(t, i, 0, uint64(10-i), c.gas, nil, create64KInitcode)}
 		}
 		env := d.fill(t, pending)
+		if d.voteErr != nil {
+			t.Fatalf("gas %d: built block fails the vote check: %v", c.gas, d.voteErr)
+		}
 		exec, st := env.gasPool.AmsterdamCounters()
 		t.Logf("gas %d: included %d, exec %d, state %d, header gasUsed %d", c.gas, len(env.txs), exec, st, env.header.GasUsed)
 		if len(env.txs) != c.want {
