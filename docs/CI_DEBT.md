@@ -110,3 +110,13 @@ gosec also prints "missing function body" build errors for the assembly stub pac
 (crypto/blake2b, crypto/kyber, lib/crypto/bn256/cloudflare, ...); these are an artifact
 of its type-checking without the asm files, not findings.
 
+
+## Known races (quarantined tests)
+
+- `internal` `TestPrefetcher_ConcurrentPrefetchCalls`: shared MDBX cursor race
+  (`internal/prefetcher.go`, "RACE, UNFIXED"). Skipped only under `-race`.
+- `modules/state/commitment` `TestQMDBLatestAccountSource_ConcurrentWithWriter`:
+  reader-vs-eviction race in `modules/state/commitment/qmdb_latest_source.go`
+  ("live entry ... not recoverable from the store", ~12% of runs). Only reachable
+  with the experimental `N42_STATE_READ_QMDB=1` mode, which profile 1 refuses.
+  Skipped unless `N42_RUN_KNOWN_RACES=1`.
