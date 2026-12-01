@@ -405,6 +405,16 @@ func TestSnapshotJoinRoundTrip(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// CP1 section 7: the pivot marker names block P+1 and its hash.
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		b, ok, err := rawdb.ReadSnapshotBounds(tx)
+		if err != nil || !ok || b != rawdb.SnapshotBoundsFor(f.pivot, f.blocks[f.pivot].Hash()) {
+			t.Fatalf("snapshot bounds %+v ok=%v err=%v", b, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// The joiner starts at head P and continues: every block above the
 	// pivot passes the deferred check and executes to the source's result.
 	node := startP1Node(t, db, f.genesis, f.cfg, f.b.hs)

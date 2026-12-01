@@ -394,20 +394,56 @@ func (t *Tree) slotRow(slot uint64, cold ColdReader) (keyHash Hash, value []byte
 // blobs and may be nil for an in-memory tree. The records are produced twice
 // -- once to count the tombstones the header carries.
 func WritePortableSnapshotTombstone(w io.Writer, metadata PortableSnapshotMetadata, t *Tree, g Getter) (int64, error) {
+	n, _, err := WritePortableSnapshotTombstoneStats(w, metadata, t, g)
+	return n, err
+}
+
+// TombstoneStats describes what a tombstone export wrote. It is gathered in
+// the counting pass and never changes an output byte.
+type TombstoneStats struct {
+	Twigs            uint64 `json:"twigs"`
+	DeadTwigRecords  uint64 `json:"kind3_dead_twigs"`  // full twigs with no live slot, one kind-3 record
+	PartlyDeadTwigs  uint64 `json:"partly_dead_twigs"` // full twigs with >=1 dead and >=1 live slot
+	FullyLiveTwigs   uint64 `json:"fully_live_twigs"`  // full twigs with every slot live
+	TrailingPartial  uint64 `json:"trailing_partial"`  // 1 if the last twig is not full
+	DeadFromNodes    uint64 `json:"dead_leaf_from_twig_nodes"`
+	DeadFromLeafBlob uint64 `json:"dead_leaf_from_leaf_store"`
+	DeadFromRowHash  uint64 `json:"dead_leaf_from_row_hash"` // no twig leaves; hashLeaf of a kept entry row
+	LiveSlots        uint64 `json:"live_slots"`
+	TotalSlots       uint64 `json:"total_slots"`
+	Kind1Bytes       uint64 `json:"kind1_bytes"`
+	Kind2Bytes       uint64 `json:"kind2_bytes"`
+	Kind3Bytes       uint64 `json:"kind3_bytes"`
+}
+
+// DeadSlotsWritten is the number of kind-2 records.
+func (s *TombstoneStats) DeadSlotsWritten() uint64 {
+	return s.DeadFromNodes + s.DeadFromLeafBlob + s.DeadFromRowHash
+}
+
+// WritePortableSnapshotTombstoneStats is WritePortableSnapshotTombstone that
+// also returns the export's statistics.
+func WritePortableSnapshotTombstoneStats(w io.Writer, metadata PortableSnapshotMetadata, t *Tree, g Getter) (int64, *TombstoneStats, error) {
 	if t == nil {
-		return 0, errors.New("qmdb: nil tree for the tombstone portable snapshot")
+		return 0, nil, errors.New("qmdb: nil tree for the tombstone portable snapshot")
 	}
 	if t.Root() != metadata.Root {
-		return 0, fmt.Errorf("qmdb: tree root %x is not the snapshot root %x", t.Root(), metadata.Root)
+		return 0, nil, fmt.Errorf("qmdb: tree root %x is not the snapshot root %x", t.Root(), metadata.Root)
 	}
 	if t.nextSlot != metadata.NextSlot {
-		return 0, fmt.Errorf("qmdb: tree next slot %d is not the snapshot next slot %d", t.nextSlot, metadata.NextSlot)
+		return 0, nil, fmt.Errorf("qmdb: tree next slot %d is not the snapshot next slot %d", t.nextSlot, metadata.NextSlot)
 	}
 	counter := &countingWriter{w: io.Discard}
-	tombstones, err := t.writeTombstoneRecords(counter, metadata, g)
+	stats := &TombstoneStats{}
+	tombstones, err := t.writeTombstoneRecords(counter, metadata, g, stats)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	n, err := t.writeTombstoneStream(w, metadata, g, tombstones)
+	return n, stats, err
+}
+
+func (t *Tree) writeTombstoneStream(w io.Writer, metadata PortableSnapshotMetadata, g Getter, tombstones uint64) (int64, error) {
 	hasher := blake3.New(32, nil)
 	payload := &countingWriter{w: io.MultiWriter(w, hasher)}
 	header := make([]byte, 0, portableTombstoneHeaderSize)
@@ -423,14 +459,18 @@ func WritePortableSnapshotTombstone(w io.Writer, metadata PortableSnapshotMetada
 	if _, err := payload.Write(header); err != nil {
 		return payload.n, err
 	}
-	if _, err := t.writeTombstoneRecords(payload, metadata, g); err != nil {
+	if _, err := t.writeTombstoneRecords(payload, metadata, g, nil); err != nil {
 		return payload.n, err
 	}
 	n, err := w.Write(hasher.Sum(nil))
 	return payload.n + int64(n), err
 }
 
-func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetadata, g Getter) (uint64, error) {
+func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetadata, g Getter, st *TombstoneStats) (uint64, error) {
+	if st == nil {
+		st = new(TombstoneStats)
+	}
+	st.TotalSlots = metadata.NextSlot
 	var leafStore LeafStore = t.leafStore
 	if leafStore == nil && g != nil {
 		leafStore = LeafStoreFromGetter(g)
@@ -452,6 +492,17 @@ func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetad
 		if appended > TwigSize {
 			appended = TwigSize
 		}
+		st.Twigs++
+		switch {
+		case appended < TwigSize:
+			st.TrailingPartial++
+		case tw.live == 0:
+			st.DeadTwigRecords++
+		case tw.live == TwigSize:
+			st.FullyLiveTwigs++
+		default:
+			st.PartlyDeadTwigs++
+		}
 		// A full twig without a live slot: one kind-3 record, its leaves
 		// and rows not consulted. Root() above left no twig dirty.
 		if appended == TwigSize && tw.live == 0 {
@@ -467,12 +518,15 @@ func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetad
 				return tombstones, err
 			}
 			tombstones++
+			st.Kind3Bytes += 43
 			continue
 		}
 		var leaves *[2 * TwigSize]Hash
+		leafSrc := 0 // 1 twig nodes, 2 leaf store
 		switch {
 		case tw.nodes != nil:
 			leaves = tw.nodes
+			leafSrc = 1
 		case leafStore != nil:
 			clear(scratch[:])
 			if li, ok := leafStore.(LeafStoreInto); ok && li.LeavesInto(id, scratch) {
@@ -484,6 +538,7 @@ func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetad
 				leaves = scratch
 			}
 			if leaves != nil {
+				leafSrc = 2
 				for start := TwigSize - 1; start >= 1; start-- {
 					scratch[start] = hashNode(scratch[start*2], scratch[start*2+1])
 				}
@@ -512,14 +567,22 @@ func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetad
 				if _, err := w.Write(value); err != nil {
 					return tombstones, err
 				}
+				st.LiveSlots++
+				st.Kind1Bytes += 45 + uint64(len(value))
 				continue
 			}
 			var leaf Hash
 			switch {
 			case leaves != nil:
 				leaf = leaves[TwigSize+local]
+				if leafSrc == 1 {
+					st.DeadFromNodes++
+				} else {
+					st.DeadFromLeafBlob++
+				}
 			case has:
 				leaf = hashLeaf(keyHash, value)
+				st.DeadFromRowHash++
 			default:
 				return tombstones, fmt.Errorf("qmdb: dead slot %d has neither a row nor a leaf hash", slot)
 			}
@@ -529,6 +592,7 @@ func (t *Tree) writeTombstoneRecords(w io.Writer, metadata PortableSnapshotMetad
 				return tombstones, err
 			}
 			tombstones++
+			st.Kind2Bytes += 41
 		}
 	}
 	return tombstones, nil

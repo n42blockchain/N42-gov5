@@ -30,6 +30,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
@@ -62,7 +63,20 @@ const (
 	PendingBlockNumber   = BlockNumber(-2)
 	LatestBlockNumber    = BlockNumber(-1)
 	EarliestBlockNumber  = BlockNumber(0)
+
+	// EarliestTagBlockNumber is what the "earliest" tag parses to once
+	// SetEarliestTagDistinct(true) is in force: a node that holds no history
+	// below a snapshot must tell the tag (the lowest block it can serve)
+	// from an explicit block 0.
+	EarliestTagBlockNumber = BlockNumber(-5)
 )
+
+var earliestTagDistinct atomic.Bool
+
+// SetEarliestTagDistinct makes "earliest" parse to EarliestTagBlockNumber
+// instead of block 0. It is off by default so genesis-synced nodes keep
+// treating the tag as block 0.
+func SetEarliestTagDistinct(on bool) { earliestTagDistinct.Store(on) }
 
 func (bn *BlockNumber) UnmarshalJSON(data []byte) error {
 	input := strings.TrimSpace(string(data))
@@ -73,6 +87,9 @@ func (bn *BlockNumber) UnmarshalJSON(data []byte) error {
 	switch input {
 	case "earliest":
 		*bn = EarliestBlockNumber
+		if earliestTagDistinct.Load() {
+			*bn = EarliestTagBlockNumber
+		}
 		return nil
 	case "latest":
 		*bn = LatestBlockNumber

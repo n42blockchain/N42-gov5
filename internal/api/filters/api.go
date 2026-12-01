@@ -380,6 +380,10 @@ func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([
 		// (latest=-1), so the naive end-begin check never trips for the common
 		// {fromBlock:0, toBlock:latest} filter and it fell through to a full-
 		// chain scan (result count is capped downstream, CPU/IO is not).
+		begin, err := filterApi.gateRangeStart(begin)
+		if err != nil {
+			return nil, err
+		}
 		if err := filterApi.checkBlockRange(begin, end); err != nil {
 			return nil, err
 		}
@@ -438,6 +442,10 @@ func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([
 		// Bound the block range like GetLogs (resolving latest/pending
 		// sentinels first): a filter installed with {fromBlock:0,toBlock:latest}
 		// would otherwise force an unbounded full-chain scan here.
+		begin, err := filterApi.gateRangeStart(begin)
+		if err != nil {
+			return nil, err
+		}
 		if err := filterApi.checkBlockRange(begin, end); err != nil {
 			return nil, err
 		}
@@ -500,4 +508,17 @@ func returnLogs(logs []*block.Log) []*block.Log {
 		return []*block.Log{}
 	}
 	return logs
+}
+
+// logsRangeGate is implemented by backends that hold no history below a
+// snapshot (CP1 section 7): it maps the first block of a range, or refuses it.
+type logsRangeGate interface {
+	LogsRangeGate(begin int64) (int64, error)
+}
+
+func (filterApi *FilterAPI) gateRangeStart(begin int64) (int64, error) {
+	if g, ok := filterApi.api.(logsRangeGate); ok {
+		return g.LogsRangeGate(begin)
+	}
+	return begin, nil
 }

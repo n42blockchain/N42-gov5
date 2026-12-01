@@ -65,8 +65,11 @@ func TestCertCacheAnyDomainCommitQC(t *testing.T) {
 	}
 }
 
-// Invalid certificates are never cached, and a forgery that shares view,
-// block hash and bitmap with a cached valid QC does not hit its entry.
+// An invalid certificate never enters the success cache; its failed
+// aggregate check is remembered (V14-3), so a replay costs no pairing. A
+// forgery that shares view, block hash and bitmap with a valid QC does not
+// hit the valid QC's entry, and the valid QC is not refused by the
+// forgery's entry.
 func TestCertCacheInvalidNotCached(t *testing.T) {
 	setup := newTestSetup(t, 7)
 	e, _ := newTestEngine(t, setup, 0)
@@ -76,13 +79,13 @@ func TestCertCacheInvalidNotCached(t *testing.T) {
 	// Same view, hash and bitmap, but signed over another block.
 	forged := buildSignedQC(setup.keys, 5, h, e.voteSigningMessage(5, types.Hash{0xdd}), q, 7)
 
-	for i := 0; i < 2; i++ {
+	for i, want := range []uint64{1, 0} {
 		if n := pairingsOf(func() {
 			if err := e.verifyQC(&forged); err == nil {
 				t.Fatal("forged QC verified")
 			}
-		}); n != 1 {
-			t.Fatalf("invalid verify %d ran %d pairing checks, want 1 (no negative or positive caching)", i, n)
+		}); n != want {
+			t.Fatalf("invalid verify %d ran %d pairing checks, want %d", i, n, want)
 		}
 	}
 	if err := e.verifyQC(&valid); err != nil {
@@ -92,11 +95,14 @@ func TestCertCacheInvalidNotCached(t *testing.T) {
 		if err := e.verifyQC(&forged); err == nil {
 			t.Fatal("forged QC verified after the valid one was cached")
 		}
-	}); n != 1 {
-		t.Fatalf("forged verify after caching ran %d pairing checks, want 1", n)
+	}); n != 0 {
+		t.Fatalf("forged verify after caching ran %d pairing checks, want 0 (failed-aggregate hit)", n)
 	}
 	if e.certCache.len() != 1 {
 		t.Fatalf("cache holds %d entries, want 1 (only the valid QC)", e.certCache.len())
+	}
+	if n := e.certCache.failed.len(); n != 1 {
+		t.Fatalf("failed cache holds %d entries, want 1 (only the forgery)", n)
 	}
 }
 

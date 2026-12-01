@@ -241,6 +241,10 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if err := rawdb.WriteQMDBApplied(tx, pivot, pivotHash); err != nil {
 		return nil, err
 	}
+	// CP1 section 7: what history this node holds, for n42_lowestAvailableBlock.
+	if err := rawdb.WriteSnapshotPivot(tx, pivot, nextHdr.Hash()); err != nil {
+		return nil, err
+	}
 	// SYNC §5.3.1: the executed result of P is what header(P+1) carries.
 	rh := rawdb.EmptyRequestsHash
 	if nextHdr.RequestsHash != nil {
