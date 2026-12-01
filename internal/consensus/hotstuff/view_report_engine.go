@@ -101,18 +101,40 @@ func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReport
 	return viewReportCert{kind: ViewReportKindTC, view: c.View, cert: b}, true
 }
 
+// viewReportJCLocked is the held join certificate as a kind-4 candidate,
+// re-checked against the genesis set as a requester checks it (DecodeJC,
+// VerifyJC). Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportJCLocked(jc *JoinCertificate) (viewReportCert, bool) {
+	if jc == nil {
+		return viewReportCert{}, false
+	}
+	b, err := EncodeJC(jc)
+	if err != nil {
+		return viewReportCert{}, false
+	}
+	dec, err := DecodeJC(b, int(e.p1Set.Len()))
+	if err != nil || VerifyJC(*e.h2V4Identity, e.p1Set, dec) != nil {
+		return viewReportCert{}, false
+	}
+	return viewReportCert{kind: ViewReportKindJC, view: dec.View(), cert: b}, true
+}
+
 // viewReportCandidatesLocked lists the non-QC certificates this node may
-// report, each verified: today the highest TC. Caller must hold e.mu.
+// report, each verified, in tie order: the highest TC, then the join
+// certificate. Caller must hold e.mu.
 func (e *ConsensusEngine) viewReportCandidatesLocked() []viewReportCert {
 	var out []viewReportCert
 	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok {
 		out = append(out, tc)
 	}
+	if jc, ok := e.viewReportJCLocked(e.joinCert); ok {
+		out = append(out, jc)
+	}
 	return out
 }
 
 // BuildViewReport is the responder (V14-1): this member's highest-view
-// verified certificate, QC or TC (on a tie the QC), with
+// verified certificate, QC, TC or JC (on a tie the QC, then the TC), with
 // v_m = min(current view, cert.view + 1), signed over nonce. A node that
 // holds only the genesis QC reports it. A journal-less node answers too: it
 // reports only certificates it verified.
@@ -136,7 +158,7 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 		}
 	}
 	// Other certificate kinds compete by view; on a tie the earlier
-	// candidate wins (the QC: one aggregate check fewer).
+	// candidate wins (QC, then TC, then JC: fewest pairings first).
 	for _, c := range e.viewReportCandidatesLocked() {
 		if c.view > best.view {
 			best = c
@@ -158,7 +180,8 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 // (verified, AM44 item 2) through the normal certificate paths (AM38 item
 // 1): a QC above the current view is a QC view jump -- lock on it, request
 // sync, move to qc.view + 1; a QC at or below the view only raises the lock;
-// a TC moves the node past tc.view and its HighQC raises the lock. None of
+// a TC moves the node past tc.view and its HighQC raises the lock; a JC is
+// used for W0 only (v1.4 adds no way to enter a view on a received JC). None of
 // this casts a vote: an abstaining node keeps abstaining until its floor is
 // journalled. Only call with a VerifiedViewReport from VerifyViewReport
 // against this engine's ViewReportParams.
@@ -180,6 +203,8 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 		if rep.TC != nil {
 			return e.adoptViewReportTCLocked(rep.TC)
 		}
+	case ViewReportKindJC:
+		// W0 only: a received JC enters no view and raises no lock.
 	}
 	return nil
 }
