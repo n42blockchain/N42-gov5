@@ -1,0 +1,334 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// V14-1 signed view report (v1.4 spec, AM43's deferred extension): the body
+// codec, the signed preimage and the requester's acceptance checks 1-5.
+//
+// Response body (integers little-endian):
+//
+//	version(1) = 1 ‖ member m (u32) ‖ v_m (u64) ‖ cert_kind (1) ‖
+//	changes_hash (32) ‖ cert_len (u32) ‖ cert ‖ signature (96)
+//
+// Signed preimage (130 bytes), with m's consensus key:
+//
+//	base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash ‖ cert)
+
+package hotstuff
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+)
+
+const (
+	// h2V4ViewReport is the H2-v4 signing phase of a view report (phase 7).
+	h2V4ViewReport byte = 7
+
+	// ViewReportVersion is the only body version.
+	ViewReportVersion byte = 1
+
+	// ViewReportKindQCVote: a QC in the Vote domain, also the genesis QC.
+	ViewReportKindQCVote byte = 1
+	// ViewReportKindQCCommit: a QC in the Commit domain with the carried changes_hash.
+	ViewReportKindQCCommit byte = 2
+	// ViewReportKindTC: a TC; changes_hash belongs to a Commit-domain HighQC.
+	ViewReportKindTC byte = 3
+
+	// ViewReportRequestSize is the request body: the round's nonce.
+	ViewReportRequestSize = 32
+	// ViewReportFixed is the body without the certificate (146 bytes).
+	ViewReportFixed = 1 + 4 + 8 + 1 + 32 + 4 + 96
+	// ViewReportBodyCap is the largest body: REPORT_FIXED plus a TC at
+	// 4,096 validators (1,292 bytes).
+	ViewReportBodyCap = 1438
+	// ViewReportPreimageSize is the length of the signed preimage.
+	ViewReportPreimageSize = 56 + 10 + 32 + 32
+)
+
+var viewReportTag = []byte("N42VIEWRPT")
+
+// The requester's checks. The check also decides peer scoring: a refusal at
+// check 1, 3 or 4 counts like one gossip Reject (ViewReportPenalizes); a
+// refusal at check 2 or 5 is dropped without a penalty.
+var (
+	ErrViewReportDecode = errors.New("view report check 1: decode")
+	ErrViewReportMember = errors.New("view report check 2: not a member, or this node")
+	ErrViewReportSig    = errors.New("view report check 3: signature")
+	ErrViewReportCert   = errors.New("view report check 4: certificate")
+	ErrViewReportBound  = errors.New("view report check 5: bound")
+)
+
+// ViewReportPenalizes reports whether a refusal counts against the peer that
+// sent the reply (checks 1, 3 and 4: a provably bad message).
+func ViewReportPenalizes(err error) bool {
+	return errors.Is(err, ErrViewReportDecode) || errors.Is(err, ErrViewReportSig) || errors.Is(err, ErrViewReportCert)
+}
+
+// ViewReport is one decoded response body.
+type ViewReport struct {
+	Version byte
+	Member  uint32
+	VM      uint64
+	Kind    byte
+	Changes types.Hash
+	Cert    []byte
+	Sig     []byte
+}
+
+// DecodeViewReport decodes a response body: the cap, version 1, and the
+// exact length the cert_len implies (no trailing bytes).
+func DecodeViewReport(b []byte) (*ViewReport, error) {
+	if len(b) > ViewReportBodyCap {
+		return nil, fmt.Errorf("%w: body %d bytes above the cap %d", ErrViewReportDecode, len(b), ViewReportBodyCap)
+	}
+	if len(b) < ViewReportFixed {
+		return nil, fmt.Errorf("%w: truncated", ErrViewReportDecode)
+	}
+	r := &ViewReport{
+		Version: b[0],
+		Member:  binary.LittleEndian.Uint32(b[1:5]),
+		VM:      binary.LittleEndian.Uint64(b[5:13]),
+		Kind:    b[13],
+	}
+	if r.Version != ViewReportVersion {
+		return nil, fmt.Errorf("%w: version %d", ErrViewReportDecode, r.Version)
+	}
+	copy(r.Changes[:], b[14:46])
+	n := uint64(binary.LittleEndian.Uint32(b[46:50]))
+	switch want := 50 + n + 96; {
+	case uint64(len(b)) < want:
+		return nil, fmt.Errorf("%w: truncated", ErrViewReportDecode)
+	case uint64(len(b)) > want:
+		return nil, fmt.Errorf("%w: trailing bytes", ErrViewReportDecode)
+	}
+	r.Cert = append([]byte(nil), b[50:50+n]...)
+	r.Sig = append([]byte(nil), b[50+n:]...)
+	return r, nil
+}
+
+// Encode returns the body bytes.
+func (r *ViewReport) Encode() []byte {
+	out := make([]byte, 0, ViewReportFixed+len(r.Cert))
+	out = append(out, r.Version)
+	out = binary.LittleEndian.AppendUint32(out, r.Member)
+	out = binary.LittleEndian.AppendUint64(out, r.VM)
+	out = append(out, r.Kind)
+	out = append(out, r.Changes[:]...)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(r.Cert)))
+	out = append(out, r.Cert...)
+	return append(out, r.Sig...)
+}
+
+// ViewReportPreimage is the 130-byte message m signs:
+// base(7, v_m) ‖ "N42VIEWRPT" ‖ nonce ‖ keccak256(cert_kind ‖ changes_hash ‖ cert).
+func ViewReportPreimage(id H2V4ChainIdentity, nonce types.Hash, vm uint64, kind byte, changes types.Hash, cert []byte) []byte {
+	msg := h2V4Base(id, h2V4ViewReport, vm, len(viewReportTag)+32+32)
+	msg = append(msg, viewReportTag...)
+	msg = append(msg, nonce[:]...)
+	return append(msg, crypto.Keccak256([]byte{kind}, changes[:], cert)...)
+}
+
+// VerifiedViewReport is a reply that passed checks 1-5.
+type VerifiedViewReport struct {
+	Member   uint32
+	VM       uint64
+	Kind     byte
+	Changes  types.Hash
+	CertView ViewNumber
+	QC       *QuorumCertificate  // kinds 1 and 2
+	TC       *TimeoutCertificate // kind 3
+}
+
+// isCanonicalGenesisQC: view 0, zero hash, empty aggregate, empty bitmap.
+// Call on a QC whose bytes passed the canonical re-encode check.
+func isCanonicalGenesisQC(q *QuorumCertificate) bool {
+	return q.View == 0 && q.BlockHash == (types.Hash{}) && len(q.AggregateSignature) == 0 && len(q.Signers) == 0
+}
+
+// decodeCanonicalQC decodes a QC and refuses bytes the codec does not
+// re-encode to exactly (trailing bytes, a set padding bit, a bitmap count
+// that differs from the set size, the in-memory [0,0] genesis bitmap).
+func decodeCanonicalQC(b []byte) (*QuorumCertificate, error) {
+	qc, err := DecodeQC(b)
+	if err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if enc, err := EncodeQC(qc); err != nil || !bytes.Equal(enc, b) {
+		return nil, errors.New("non-canonical QC bytes")
+	}
+	return qc, nil
+}
+
+// decodeCanonicalTC is decodeCanonicalQC for a TC.
+func decodeCanonicalTC(b []byte) (*TimeoutCertificate, error) {
+	tc, err := decodeTC(b)
+	if err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if enc, err := encodeTC(tc); err != nil || !bytes.Equal(enc, b) {
+		return nil, errors.New("non-canonical TC bytes")
+	}
+	return tc, nil
+}
+
+// verifyViewReportEmbeddedQC: an embedded QC (a TC's HighQC) is the genesis
+// QC, or verifies in the Vote domain, or in the Commit domain with the
+// carried changes_hash; it is refused only after every domain failed.
+func verifyViewReportEmbeddedQC(id H2V4ChainIdentity, vs *ValidatorSet, q *QuorumCertificate, changes types.Hash) error {
+	if q.View == 0 {
+		if isCanonicalGenesisQC(q) {
+			return nil
+		}
+		return errors.New("view-0 QC that is not the genesis QC")
+	}
+	errVote := verifyAggregateSignature(q, vs, H2V4VoteSigningMessage(id, q.View, q.BlockHash), "QC")
+	if errVote == nil {
+		return nil
+	}
+	if err := verifyAggregateSignature(q, vs, H2V4CommitSigningMessage(id, q.View, q.BlockHash, changes), "QC"); err != nil {
+		return fmt.Errorf("vote: %v; commit: %v", errVote, err)
+	}
+	return nil
+}
+
+// VerifyViewReport applies the requester's checks 1-5 to a reply body,
+// in that order, against this round's nonce. self is this node's index in
+// vs (a node never counts its own reply); vs is the validator set (Profile
+// 1: the genesis set).
+func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet) (*VerifiedViewReport, error) {
+	// 1. decode.
+	r, err := DecodeViewReport(body)
+	if err != nil {
+		return nil, err
+	}
+	// 2. m is a member and not this node.
+	if vs == nil || r.Member >= vs.Len() || ValidatorIndex(r.Member) == self {
+		return nil, ErrViewReportMember
+	}
+	pk, err := vs.GetPublicKey(ValidatorIndex(r.Member))
+	if err != nil {
+		return nil, ErrViewReportMember
+	}
+	// 3. m's signature over this round's preimage.
+	if !VerifyBLSSignature(r.Sig, pk, ViewReportPreimage(id, nonce, r.VM, r.Kind, r.Changes, r.Cert)) {
+		return nil, ErrViewReportSig
+	}
+	// 4. the certificate is canonical and verifies.
+	out := &VerifiedViewReport{Member: r.Member, VM: r.VM, Kind: r.Kind, Changes: r.Changes}
+	switch r.Kind {
+	case ViewReportKindQCVote, ViewReportKindQCCommit:
+		qc, err := decodeCanonicalQC(r.Cert)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
+		}
+		if r.Kind == ViewReportKindQCVote && r.Changes != (types.Hash{}) {
+			return nil, fmt.Errorf("%w: changes_hash must be zero for kind 1", ErrViewReportCert)
+		}
+		switch {
+		case qc.View == 0:
+			if r.Kind != ViewReportKindQCVote || !isCanonicalGenesisQC(qc) {
+				return nil, fmt.Errorf("%w: view-0 certificate is not the kind-1 genesis QC", ErrViewReportCert)
+			}
+		case r.Kind == ViewReportKindQCVote:
+			if err := verifyAggregateSignature(qc, vs, H2V4VoteSigningMessage(id, qc.View, qc.BlockHash), "QC"); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
+			}
+		default:
+			if err := verifyAggregateSignature(qc, vs, H2V4CommitSigningMessage(id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
+			}
+		}
+		out.QC, out.CertView = qc, qc.View
+	case ViewReportKindTC:
+		tc, err := decodeCanonicalTC(r.Cert)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
+		}
+		if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
+			return nil, fmt.Errorf("%w: TC aggregate: %v", ErrViewReportCert, err)
+		}
+		if tc.HighQC.View >= tc.View {
+			return nil, fmt.Errorf("%w: high_qc.view %d >= tc.view %d", ErrViewReportCert, tc.HighQC.View, tc.View)
+		}
+		if err := verifyViewReportEmbeddedQC(id, vs, &tc.HighQC, r.Changes); err != nil {
+			return nil, fmt.Errorf("%w: TC HighQC: %v", ErrViewReportCert, err)
+		}
+		out.TC, out.CertView = tc, tc.View
+	default:
+		return nil, fmt.Errorf("%w: cert_kind %d", ErrViewReportCert, r.Kind)
+	}
+	// 5. cert.view + 1 >= v_m (no underflow at v_m = 0).
+	if out.CertView+1 < r.VM {
+		return nil, fmt.Errorf("%w: %d + 1 < %d", ErrViewReportBound, out.CertView, r.VM)
+	}
+	return out, nil
+}
+
+// ViewReportRound collects the replies of one round: one nonce sent to every
+// member. A reply counts only for the nonce of its own round, and W0 needs
+// counted replies from 2f+1 distinct other members of that one
+// round; replies of different rounds are never combined.
+type ViewReportRound struct {
+	nonce types.Hash
+	self  ValidatorIndex
+	id    H2V4ChainIdentity
+	vs    *ValidatorSet
+	need  int
+	got   map[uint32]ViewNumber
+	w0    ViewNumber
+	done  bool
+}
+
+// NewViewReportRound starts a round for nonce.
+func NewViewReportRound(nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet) *ViewReportRound {
+	return &ViewReportRound{nonce: nonce, self: self, id: id, vs: vs, need: ViewReportQuorum(vs), got: make(map[uint32]ViewNumber)}
+}
+
+// Nonce is the round's nonce.
+func (r *ViewReportRound) Nonce() types.Hash { return r.nonce }
+
+// Add verifies one reply body against this round's nonce. It returns the
+// verified report (nil and the refusal otherwise). A second reply of the
+// same member does not count twice.
+func (r *ViewReportRound) Add(body []byte) (*VerifiedViewReport, error) {
+	rep, err := VerifyViewReport(body, r.nonce, r.self, r.id, r.vs)
+	if err != nil {
+		return nil, err
+	}
+	if _, dup := r.got[rep.Member]; !dup {
+		r.got[rep.Member] = rep.CertView
+		r.w0 = max(r.w0, rep.CertView)
+		if len(r.got) >= r.need {
+			r.done = true
+		}
+	}
+	return rep, nil
+}
+
+// Counted is the number of distinct members counted so far.
+func (r *ViewReportRound) Counted() int { return len(r.got) }
+
+// W0 returns the highest certificate view among the counted replies and
+// whether the round is complete (2f+1 distinct other members).
+func (r *ViewReportRound) W0() (ViewNumber, bool) { return r.w0, r.done }
+
+// ViewReportQuorum is the number of distinct other members a round needs:
+// 2f+1 of the set (not n-f: at n > 3f+1 the spec's bound is 2f+1).
+func ViewReportQuorum(vs *ValidatorSet) int {
+	return 2*int(vs.FaultTolerance()) + 1
+}
+
+// ViewReportFloor is the floor a completed round gives: W0 + 2 always (a
+// genesis-only W0 gives 2), never below minFloor (CP1: q + 2).
+func ViewReportFloor(w0, minFloor ViewNumber) ViewNumber {
+	floor := w0 + 2
+	if floor < w0 { // saturate: no view above the floor is left anyway
+		floor = ^ViewNumber(0)
+	}
+	return max(floor, minFloor)
+}

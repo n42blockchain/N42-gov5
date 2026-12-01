@@ -9,8 +9,8 @@
 // gov5's blst wrapper from the draft's key rule and compared, and every
 // accept/refuse result (with the check that refuses it) is replayed.
 //
-// gov5 implements none of V14-1/2/3 yet. The view-report codec and
-// acceptance check (here), the ProposalV2 kind-8 codec and preimage
+// The view-report codec and acceptance check are gov5's production code
+// (view_report.go). The ProposalV2 kind-8 codec and preimage
 // (v14_proposal_v2_test.go) and the failed-check cache
 // (v14_fail_cache_test.go) are test-local, written from the draft's text.
 
@@ -363,12 +363,8 @@ func TestV14DraftCommonInputs(t *testing.T) {
 
 const (
 	v14PhaseProposalV2 byte = 6
-	v14PhaseViewReport byte = 7
-	v14ReportFixed          = 1 + 4 + 8 + 1 + 32 + 4 + 96 // 146
-	v14ReportBodyCap        = 1438
-	v14KindQCVote      byte = 1
-	v14KindQCCommit    byte = 2
-	v14KindTC          byte = 3
+	v14ReportFixed          = ViewReportFixed
+	v14ReportBodyCap        = ViewReportBodyCap
 )
 
 // TestV14DraftSizeCaps recomputes the caps at 4,096 validators with gov5's
@@ -395,156 +391,29 @@ func TestV14DraftSizeCaps(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// V14-1: signed view report (test-local codec and acceptance check)
+// V14-1: signed view report (production codec and acceptance check,
+// view_report.go)
 // ---------------------------------------------------------------------------
 
-type v14ViewReport struct {
-	Version byte
-	Member  uint32
-	VM      uint64
-	Kind    byte
-	Changes types.Hash
-	Cert    []byte
-	Sig     []byte
-}
-
-// The requester's checks (draft "Requester", 1-5). The check number also
-// decides peer scoring: 1, 3 and 4 penalise like one gossip Reject; 2 and 5
-// drop without penalty.
-var (
-	errV14Decode = errors.New("check 1: decode")
-	errV14Member = errors.New("check 2: not a member, or this node")
-	errV14Sig    = errors.New("check 3: signature")
-	errV14Cert   = errors.New("check 4: certificate")
-	errV14Bound  = errors.New("check 5: bound")
-)
-
-func decodeV14ViewReport(b []byte) (*v14ViewReport, error) {
-	if len(b) > v14ReportBodyCap {
-		return nil, fmt.Errorf("%w: body %d bytes above the cap %d", errV14Decode, len(b), v14ReportBodyCap)
-	}
-	if len(b) < v14ReportFixed {
-		return nil, fmt.Errorf("%w: truncated", errV14Decode)
-	}
-	r := &v14ViewReport{
-		Version: b[0],
-		Member:  binary.LittleEndian.Uint32(b[1:5]),
-		VM:      binary.LittleEndian.Uint64(b[5:13]),
-		Kind:    b[13],
-	}
-	if r.Version != 1 {
-		return nil, fmt.Errorf("%w: version %d", errV14Decode, r.Version)
-	}
-	copy(r.Changes[:], b[14:46])
-	n := uint64(binary.LittleEndian.Uint32(b[46:50]))
-	switch want := 50 + n + 96; {
-	case uint64(len(b)) < want:
-		return nil, fmt.Errorf("%w: truncated", errV14Decode)
-	case uint64(len(b)) > want:
-		return nil, fmt.Errorf("%w: trailing bytes", errV14Decode)
-	}
-	r.Cert = append([]byte(nil), b[50:50+n]...)
-	r.Sig = append([]byte(nil), b[50+n:]...)
-	return r, nil
-}
-
-func (r *v14ViewReport) encode() []byte {
-	out := []byte{r.Version}
-	out = binary.LittleEndian.AppendUint32(out, r.Member)
-	out = binary.LittleEndian.AppendUint64(out, r.VM)
-	out = append(out, r.Kind)
-	out = append(out, r.Changes[:]...)
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(r.Cert)))
-	out = append(out, r.Cert...)
-	return append(out, r.Sig...)
-}
-
-// v14ViewReportPreimage: base(7, v_m) || "N42VIEWRPT" || nonce ||
-// keccak256(cert_kind || changes_hash || cert), 130 bytes.
 func v14ViewReportPreimage(id H2V4ChainIdentity, nonce types.Hash, vm uint64, kind byte, changes types.Hash, cert []byte) []byte {
-	msg := h2V4Base(id, v14PhaseViewReport, vm, 10+32+32)
-	msg = append(msg, "N42VIEWRPT"...)
-	msg = append(msg, nonce[:]...)
-	return append(msg, crypto.Keccak256([]byte{kind}, changes[:], cert)...)
+	return ViewReportPreimage(id, nonce, vm, kind, changes, cert)
 }
 
-func (f *v14Fixture) signReport(signer int, nonce types.Hash, member uint32, vm uint64, kind byte, changes types.Hash, cert []byte) *v14ViewReport {
-	return &v14ViewReport{
+func (f *v14Fixture) signReport(signer int, nonce types.Hash, member uint32, vm uint64, kind byte, changes types.Hash, cert []byte) *ViewReport {
+	return &ViewReport{
 		Version: 1, Member: member, VM: vm, Kind: kind, Changes: changes, Cert: cert,
-		Sig: f.sks[signer].Sign(v14ViewReportPreimage(f.id, nonce, vm, kind, changes, cert)).Marshal(),
+		Sig: f.sks[signer].Sign(ViewReportPreimage(f.id, nonce, vm, kind, changes, cert)).Marshal(),
 	}
 }
 
-// checkViewReport applies the requester's checks 1-5 and returns the
+// checkViewReport runs the production checks 1-5 and returns the
 // certificate view the reply contributes to W0.
 func (f *v14Fixture) checkViewReport(body []byte, nonce types.Hash, self uint32) (uint64, error) {
-	r, err := decodeV14ViewReport(body)
+	rep, err := VerifyViewReport(body, nonce, ValidatorIndex(self), f.id, f.vs)
 	if err != nil {
 		return 0, err
 	}
-	if r.Member >= f.vs.Len() || r.Member == self {
-		return 0, errV14Member
-	}
-	pk, err := f.vs.GetPublicKey(ValidatorIndex(r.Member))
-	if err != nil {
-		return 0, errV14Member
-	}
-	if !VerifyBLSSignature(r.Sig, pk, v14ViewReportPreimage(f.id, nonce, r.VM, r.Kind, r.Changes, r.Cert)) {
-		return 0, errV14Sig
-	}
-	var certView uint64
-	switch r.Kind {
-	case v14KindQCVote, v14KindQCCommit:
-		qc, err := DecodeQC(r.Cert)
-		if err != nil {
-			return 0, fmt.Errorf("%w: decode: %v", errV14Cert, err)
-		}
-		if enc, err := EncodeQC(qc); err != nil || !bytes.Equal(enc, r.Cert) {
-			return 0, fmt.Errorf("%w: non-canonical QC bytes", errV14Cert)
-		}
-		if r.Kind == v14KindQCVote && r.Changes != (types.Hash{}) {
-			return 0, fmt.Errorf("%w: changes_hash must be zero for kind 1", errV14Cert)
-		}
-		switch {
-		case qc.View == 0:
-			if r.Kind != v14KindQCVote || !v14IsGenesisQC(qc) {
-				return 0, fmt.Errorf("%w: view-0 certificate is not the kind-1 genesis QC", errV14Cert)
-			}
-		case r.Kind == v14KindQCVote:
-			if err := verifyAggregateSignature(qc, f.vs, H2V4VoteSigningMessage(f.id, qc.View, qc.BlockHash), "QC"); err != nil {
-				return 0, fmt.Errorf("%w: %v", errV14Cert, err)
-			}
-		default:
-			if err := verifyAggregateSignature(qc, f.vs, H2V4CommitSigningMessage(f.id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
-				return 0, fmt.Errorf("%w: %v", errV14Cert, err)
-			}
-		}
-		certView = qc.View
-	case v14KindTC:
-		tc, err := decodeTC(r.Cert)
-		if err != nil {
-			return 0, fmt.Errorf("%w: decode: %v", errV14Cert, err)
-		}
-		if enc, err := encodeTC(tc); err != nil || !bytes.Equal(enc, r.Cert) {
-			return 0, fmt.Errorf("%w: non-canonical TC bytes", errV14Cert)
-		}
-		if err := verifyTCAgainstMessage(tc, f.vs, H2V4TimeoutSigningMessage(f.id, tc.View)); err != nil {
-			return 0, fmt.Errorf("%w: TC aggregate: %v", errV14Cert, err)
-		}
-		if tc.HighQC.View >= tc.View {
-			return 0, fmt.Errorf("%w: high_qc.view %d >= tc.view %d", errV14Cert, tc.HighQC.View, tc.View)
-		}
-		if err := f.verifyEmbedded(&tc.HighQC, r.Changes); err != nil {
-			return 0, fmt.Errorf("%w: TC HighQC: %v", errV14Cert, err)
-		}
-		certView = tc.View
-	default:
-		return 0, fmt.Errorf("%w: cert_kind %d", errV14Cert, r.Kind)
-	}
-	if certView+1 < r.VM {
-		return 0, fmt.Errorf("%w: %d + 1 < %d", errV14Bound, certView, r.VM)
-	}
-	return certView, nil
+	return rep.CertView, nil
 }
 
 // v14RsCheck maps n42-rs's refusal reason (check_report in the generator)
@@ -553,15 +422,15 @@ func v14RsCheck(reason string) error {
 	switch {
 	case strings.HasPrefix(reason, "body "), reason == "truncated", strings.HasPrefix(reason, "version "),
 		reason == "trailing bytes":
-		return errV14Decode
+		return ErrViewReportDecode
 	case reason == "not a member":
-		return errV14Member
+		return ErrViewReportMember
 	case reason == "signature", reason == "bad signature encoding":
-		return errV14Sig
+		return ErrViewReportSig
 	case strings.HasPrefix(reason, "bound: "):
-		return errV14Bound
+		return ErrViewReportBound
 	default: // cert: ..., non-canonical, changes_hash, certificate, TC ..., cert_kind
-		return errV14Cert
+		return ErrViewReportCert
 	}
 }
 
@@ -625,7 +494,7 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_kind1_nonzero_changes_hash":   {signer: 2, member: 2, vm: 41, kind: 1, changes: changes40, cert: qc40},
 		"refuse_unknown_kind":                 {signer: 2, member: 2, vm: 41, kind: 4, cert: qc40},
 	}
-	accept := f.signReport(2, nonce, 2, 41, 1, zero, qc40).encode()
+	accept := f.signReport(2, nonce, 2, 41, 1, zero, qc40).Encode()
 	overCert := append(append([]byte(nil), qc40...), make([]byte, f.v.SizeCaps.CertCap+1-len(qc40))...)
 	padded := append([]byte(nil), qc40...)
 	padded[len(padded)-1] |= 0x80 // bitmap count 4: bit 7 is padding
@@ -634,8 +503,8 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_version_2":          append([]byte{2}, accept[1:]...),
 		"refuse_truncated":          accept[:len(accept)-1],
 		"refuse_trailing_byte":      append(append([]byte(nil), accept...), 0),
-		"refuse_over_cap":           f.signReport(2, nonce, 2, 41, 1, zero, overCert).encode(),
-		"refuse_bitmap_padding_bit": f.signReport(2, nonce, 2, 41, 1, zero, padded).encode(),
+		"refuse_over_cap":           f.signReport(2, nonce, 2, 41, 1, zero, overCert).Encode(),
+		"refuse_bitmap_padding_bit": f.signReport(2, nonce, 2, 41, 1, zero, padded).Encode(),
 	}
 
 	var names []string
@@ -681,13 +550,13 @@ func TestV14DraftViewReport(t *testing.T) {
 				}
 				sig := f.sks[exp.signer].Sign(v14ViewReportPreimage(f.id, nonce, exp.vm, sigKind, exp.changes, sigCert)).Marshal()
 				v14Bytes(t, "signature (gov5 blst)", sig, v14Hex(t, "signature", e.Signature))
-				rep := &v14ViewReport{Version: 1, Member: exp.member, VM: exp.vm, Kind: exp.kind, Changes: exp.changes, Cert: exp.cert, Sig: sig}
-				v14Bytes(t, "response_body (test codec)", rep.encode(), body)
-				got, err := decodeV14ViewReport(body)
+				rep := &ViewReport{Version: 1, Member: exp.member, VM: exp.vm, Kind: exp.kind, Changes: exp.changes, Cert: exp.cert, Sig: sig}
+				v14Bytes(t, "response_body (test codec)", rep.Encode(), body)
+				got, err := DecodeViewReport(body)
 				if err != nil {
 					t.Fatalf("decode body: %v", err)
 				}
-				v14Bytes(t, "response_body round trip", got.encode(), body)
+				v14Bytes(t, "response_body round trip", got.Encode(), body)
 			} else {
 				v14Bytes(t, "response_body (rebuilt by gov5)", body, raw[name])
 				if name == "refuse_wrong_nonce" {
@@ -720,7 +589,7 @@ func TestV14DraftViewReport(t *testing.T) {
 	t.Logf("item1: %d accepted, %d refused", accepts, refuses)
 
 	// gov5-only extras. A node never counts its own reply.
-	if _, err := f.checkViewReport(accept, nonce, 2); !errors.Is(err, errV14Member) {
+	if _, err := f.checkViewReport(accept, nonce, 2); !errors.Is(err, ErrViewReportMember) {
 		t.Errorf("own reply: expected check 2, got %v", err)
 	}
 	// gov5's codec decodes a padding-bit or trailing-byte QC; only the
@@ -732,12 +601,12 @@ func TestV14DraftViewReport(t *testing.T) {
 	if _, err := DecodeQC(trail); err != nil {
 		t.Errorf("gov5 DecodeQC on a cert with a trailing byte: %v (expected it to decode)", err)
 	}
-	if _, err := f.checkViewReport(f.signReport(2, nonce, 2, 41, 1, zero, trail).encode(), nonce, 99); !errors.Is(err, errV14Cert) {
+	if _, err := f.checkViewReport(f.signReport(2, nonce, 2, 41, 1, zero, trail).Encode(), nonce, 99); !errors.Is(err, ErrViewReportCert) {
 		t.Errorf("trailing-byte cert signed by m: expected check 4, got %v", err)
 	}
 	// The in-memory [0,0] genesis bitmap is not canonical.
 	g00 := append(append([]byte(nil), genesis[:len(genesis)-4]...), 2, 0, 0, 0, 0, 0)
-	if _, err := f.checkViewReport(f.signReport(0, nonce, 0, 0, 1, zero, g00).encode(), nonce, 99); !errors.Is(err, errV14Cert) {
+	if _, err := f.checkViewReport(f.signReport(0, nonce, 0, 0, 1, zero, g00).Encode(), nonce, 99); !errors.Is(err, ErrViewReportCert) {
 		t.Errorf("genesis QC with a [0,0] bitmap: expected check 4, got %v", err)
 	}
 	// The TC bytes are exactly NewView.timeout_certificate in gov5's codec,
