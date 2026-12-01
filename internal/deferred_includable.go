@@ -4,6 +4,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,10 +12,15 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
@@ -68,7 +74,7 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 	// from the range fetch, then the direct push arrived and the check failed
 	// it, "nonce 0, state expects 4096", and the round was aborted).
 	if bc.HasAppliedBlock(blk.Hash(), number) {
-		return true, false, nil
+		return bc.checkAppliedBlock(hdr, blk)
 	}
 	tx, err := bc.ChainDB.BeginRo(context.Background())
 	if err != nil {
@@ -306,6 +312,12 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 // across goroutines with their own read transactions. The caller holds the
 // tree's readers lock.
 func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) error {
+	return bc.checkSenderStatesWith(number, plan, nil)
+}
+
+// checkSenderStatesWith is checkSenderStates reading the senders through
+// parent when it is set (a reader safe for concurrent use).
+func (bc *BlockChain) checkSenderStatesWith(number uint64, plan []*deferredSender, parent state.StateReader) error {
 	if len(plan) == 0 {
 		return nil
 	}
@@ -338,6 +350,9 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 			var reader state.StateReader = state.NewPlainStateReader(rtx)
 			if useQMDB {
 				reader = commitment.NewQMDBStateReader(commitment.NewLookupSourceLocked(bc.qmdbRootComputer, rtx), reader, mode)
+			}
+			if parent != nil {
+				reader = parent
 			}
 			cost := new(uint256.Int)
 			gasCost := new(uint256.Int)
@@ -412,4 +427,134 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 		}
 	}
 	return nil
+}
+
+// checkAppliedBlock runs the transaction rules of the vote check on a block
+// this node has already applied. Its post-state reads the block's own
+// transactions as spent, so the senders are read as they were before the
+// block, from the block's account changeset (every sender changed in the
+// block: its nonce moved). Passing such a block on the header rules alone
+// let a block refused before its import pass once imported (after the
+// refusal left the verdict memory). A node that keeps no changeset for the
+// block cannot tell and passes it, as before.
+func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (checked, retry bool, err error) {
+	profile1 := bc.chainConfig.IsProfile1()
+	refuse := func(err error) (bool, bool, error) {
+		if profile1 {
+			err = profile1DeferredRefusal("includability", err)
+		}
+		return true, false, err
+	}
+	plan, err := deferredTxPlan(bc.chainConfig, hdr, blk.Transactions())
+	if err != nil {
+		return refuse(err)
+	}
+	if len(plan) == 0 {
+		return true, false, nil
+	}
+	number := hdr.Number.Uint64()
+	tx, err := bc.ChainDB.BeginRo(context.Background())
+	if err != nil {
+		return true, true, err
+	}
+	defer tx.Rollback()
+	senders := make([]types.Address, len(plan))
+	for i, st := range plan {
+		senders[i] = st.addr
+	}
+	parent, known, err := preBlockAccounts(tx, number, senders)
+	if err != nil {
+		return true, true, err
+	}
+	if !known {
+		log.Debug("deferred check: no changeset for an applied block, passing it on the header rules", "number", number)
+		return true, false, nil
+	}
+	if err := bc.checkSenderStatesWith(number, plan, parent); err != nil {
+		return refuse(err)
+	}
+	return true, false, nil
+}
+
+// preBlockReader serves the accounts as they were before a block, read from
+// the block's changeset; safe for concurrent use. Only ReadAccountData is
+// served.
+type preBlockReader struct {
+	state.StateReader
+	accounts map[types.Address]*account.StateAccount
+	number   uint64
+}
+
+func (r *preBlockReader) ReadAccountData(addr types.Address) (*account.StateAccount, error) {
+	acc, ok := r.accounts[addr]
+	if !ok {
+		return nil, fmt.Errorf("deferred execution: block %d sender %x is not in the block's changeset", r.number, addr[:4])
+	}
+	return acc, nil
+}
+
+// preBlockAccounts reads addrs as they were before block number from its
+// account changeset (canonical rows, or the staged row of a range catch-up).
+// known=false when the block has no changeset rows at all. An address the
+// changeset does not hold is left out (the reader then refuses it: a sender
+// always changes).
+func preBlockAccounts(tx kv.Tx, number uint64, addrs []types.Address) (state.StateReader, bool, error) {
+	out := &preBlockReader{accounts: make(map[types.Address]*account.StateAccount, len(addrs)), number: number}
+	decode := func(addr types.Address, enc []byte) error {
+		if len(enc) == 0 {
+			out.accounts[addr] = nil // absent before the block
+			return nil
+		}
+		var a account.StateAccount
+		if err := a.DecodeForStorage(enc); err != nil {
+			return fmt.Errorf("block %d changeset account %x: %w", number, addr[:4], err)
+		}
+		out.accounts[addr] = &a
+		return nil
+	}
+	key := modules.EncodeBlockNumber(number)
+	if blob, err := tx.GetOne(modules.ChangeSetStaged, key); err == nil && blob != nil {
+		accounts, _, err := changeset.DecodeStagedBlock(bytes.Clone(blob))
+		if err != nil {
+			return nil, false, fmt.Errorf("block %d staged changeset: %w", number, err)
+		}
+		want := make(map[types.Address]struct{}, len(addrs))
+		for _, a := range addrs {
+			want[a] = struct{}{}
+		}
+		for _, c := range accounts.Changes {
+			addr := types.BytesToAddress(c.Key)
+			if _, ok := want[addr]; ok {
+				if err := decode(addr, c.Value); err != nil {
+					return nil, false, err
+				}
+			}
+		}
+		return out, true, nil
+	}
+	c, err := tx.CursorDupSort(modules.AccountChangeSet)
+	if err != nil {
+		return nil, false, err
+	}
+	defer c.Close()
+	k, _, err := c.SeekExact(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if k == nil {
+		return nil, false, nil
+	}
+	for _, addr := range addrs {
+		v, err := c.SeekBothRange(key, addr[:])
+		if err != nil {
+			return nil, false, err
+		}
+		if v == nil || !bytes.HasPrefix(v, addr[:]) {
+			continue
+		}
+		if err := decode(addr, v[types.AddressLength:]); err != nil {
+			return nil, false, err
+		}
+	}
+	return out, true, nil
 }
