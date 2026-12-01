@@ -24,6 +24,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/qmdb"
@@ -44,7 +45,11 @@ type Result struct {
 	LiveLeaves   uint64
 	AnchorView   uint64
 	AnchorNumber uint64
-	Headers      int
+	// FloorQ is CP1's q: the highest view of any verified certificate in
+	// the bundle (the anchor QC and every QC embedded in a header above the
+	// pivot). The node refuses a vote floor below q + 2.
+	FloorQ  uint64
+	Headers int
 }
 
 // stateTables are replaced wholesale by an import: the plain state, the
@@ -246,14 +251,41 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}); err != nil {
 		return nil, err
 	}
+	// CP1 section 6: q, the bound under the node's first vote floor.
+	q := BundleFloorView(id, anchor, pivot)
+	if err := hotstuff.WriteCP1AnchorView(tx, q); err != nil {
+		return nil, fmt.Errorf("record the CP1 anchor view: %w", err)
+	}
 	res := &Result{
-		Pivot: pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
+		FloorQ: q,
+		Pivot:  pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
 		LiveLeaves: uint64(tree.LiveCount()), AnchorView: anchor.QC.View, AnchorNumber: anchor.Headers[0].Number.Uint64(), Headers: written,
 	}
 	logger.Info("snapshot bundle verified and installed", "pivot", pivot, "hash", pivotHash, "postStateRoot", root,
 		"accounts", accounts, "storageSlots", slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
-		"anchorBlock", res.AnchorNumber, "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
+		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", q+2, "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
 	return res, nil
+}
+
+// BundleFloorView is CP1's q: the highest view of any verified certificate
+// in the bundle -- the anchor's commit QC (already verified) and every
+// commit QC embedded in a header above the pivot that verifies against the
+// genesis set. A QC that does not verify adds nothing.
+func BundleFloorView(id *Identity, a *Anchor, pivot uint64) uint64 {
+	q := a.QC.View
+	for _, h := range a.Headers {
+		if h.Number == nil || h.Number.Uint64() <= pivot {
+			continue
+		}
+		qc, err := hotstuff.ExtractHeaderQC(h.Extra)
+		if err != nil || qc == nil || qc.View <= q {
+			continue
+		}
+		if id.VerifyQC(qc) == nil {
+			q = qc.View
+		}
+	}
+	return q
 }
 
 // requireFreshDatabase refuses a database that holds anything beyond the
