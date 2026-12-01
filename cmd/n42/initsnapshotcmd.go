@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/urfave/cli/v2"
@@ -66,10 +67,24 @@ verified piece by piece as it arrives, and then installed as above.`,
 	}
 )
 
+// refuseProfile1ForbiddenEnv applies the node's start-time refusal (P3) to
+// init-snapshot: a consensus-visible override in the environment is refused
+// before anything is written.
+func refuseProfile1ForbiddenEnv(environ []string) error {
+	if refused := params.Profile1ForbiddenEnv(environ); len(refused) > 0 {
+		return fmt.Errorf("profile-1 chain: consensus-visible overrides are refused, the genesis is the only source (P3); unset: %s",
+			strings.Join(refused, ", "))
+	}
+	return nil
+}
+
 func initSnapshot(cliCtx *cli.Context) error {
 	genesis, _ := prepareInitGenesis(cliCtx)
 	if !genesis.Config.IsProfile1() {
 		utils.Fatalf("init-snapshot: the genesis is not a profile-1 chain")
+	}
+	if err := refuseProfile1ForbiddenEnv(os.Environ()); err != nil {
+		utils.Fatalf("init-snapshot: %v", err)
 	}
 	bundle := cliCtx.String(snapshotBundleFlag.Name)
 	fromPeers := cliCtx.StringSlice(snapshotFromPeersFlag.Name)
