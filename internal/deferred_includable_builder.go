@@ -91,8 +91,9 @@ func (c *DeferredIncludability) SetNoCredit() {
 
 // Check reports whether t, after the transactions taken so far, keeps the
 // block includable. The error wraps ErrGasLimitReached (declared gas over the
-// header limit), ErrNonceTooLow / ErrNonceTooHigh (nonce against the parent
-// plus the sender's taken transactions) or ErrDeferredNotIncludable.
+// header limit), ErrFeeCapTooLow (fee cap under the base fee),
+// ErrNonceTooLow / ErrNonceTooHigh (nonce against the parent plus the
+// sender's taken transactions) or ErrDeferredNotIncludable.
 func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmit, error) {
 	if c == nil {
 		return nil, nil
@@ -109,8 +110,12 @@ func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmi
 	gasOver := t.Gas() > r.gasLimit-r.blockGas
 	kind, err := r.check(c.count, t, from)
 	if err != nil {
-		if gasOver {
+		switch {
+		case gasOver:
 			return nil, fmt.Errorf("%w: %v", ErrGasLimitReached, err)
+		case errors.Is(err, ErrFeeCapTooLow):
+			// Priced out by the base fee: the builder's priceOut case.
+			return nil, fmt.Errorf("%w: %v", ErrFeeCapTooLow, err)
 		}
 		return nil, fmt.Errorf("%w: %v", ErrDeferredNotIncludable, err)
 	}
