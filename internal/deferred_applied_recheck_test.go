@@ -5,6 +5,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -25,6 +26,14 @@ import (
 // pre-block account with that balance in the block's account changeset.
 func appliedRecheck(t *testing.T, preBalance int64, otherRowOnly bool) (checked, retry bool, err error) {
 	t.Helper()
+	return appliedRecheckPruned(t, preBalance, otherRowOnly, 0)
+}
+
+// appliedRecheckPruned is appliedRecheck with the prune horizon raised to
+// prunedBelow (0: never pruned).
+func appliedRecheckPruned(t *testing.T, preBalance int64, otherRowOnly bool, prunedBelow uint64) (checked, retry bool, err error) {
+	t.Helper()
+	t.Cleanup(rawdb.ResetStatePrunedBelowForTesting)
 	bc, _, child := guardChain(t, false)
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -47,6 +56,11 @@ func appliedRecheck(t *testing.T, preBalance int64, otherRowOnly bool) (checked,
 	}
 	if err := rawdb.WriteQMDBApplied(rw, 11, blk.Hash()); err != nil {
 		t.Fatal(err)
+	}
+	if prunedBelow > 0 {
+		if err := rawdb.RaiseStatePrunedBelow(rw, prunedBelow); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if preBalance >= 0 {
 		cs := changeset.NewAccountChangeSet()
@@ -88,8 +102,32 @@ func TestDeferredCheckRechecksAnAppliedBlock(t *testing.T) {
 	if !checked || retry || err == nil || !strings.Contains(err.Error(), "not in the block's changeset") {
 		t.Fatalf("sender missing from the changeset: checked=%v retry=%v err=%v", checked, retry, err)
 	}
-	// No changeset kept for the block: passed on the header rules, as before.
-	if checked, retry, err := appliedRecheck(t, -1, false); !checked || retry || err != nil {
-		t.Fatalf("no changeset: checked=%v retry=%v err=%v", checked, retry, err)
+	// No changeset kept for the block (a snapshot join's pivot): not a pass.
+	// The block is left unchecked, so no verdict and no pre-import vote.
+	checked, retry, err = appliedRecheck(t, -1, false)
+	if checked || retry || !errors.Is(err, ErrAppliedBlockUnchecked) || !strings.Contains(err.Error(), "no changeset") {
+		t.Fatalf("no changeset: checked=%v retry=%v err=%v, want unchecked", checked, retry, err)
+	}
+}
+
+// An applied block below the prune horizon is left unchecked even when some
+// of its rows survive (the pruner raises the horizon before deleting); one at
+// or above the horizon is checked as usual.
+func TestDeferredCheckLeavesAPrunedAppliedBlockUnchecked(t *testing.T) {
+	const worst = 21_000*10 + 5
+	checked, retry, err := appliedRecheckPruned(t, worst, false, 12)
+	if checked || retry || !errors.Is(err, ErrAppliedBlockUnchecked) || !strings.Contains(err.Error(), "prune horizon") {
+		t.Fatalf("pruned with rows: checked=%v retry=%v err=%v, want unchecked", checked, retry, err)
+	}
+	checked, retry, err = appliedRecheckPruned(t, -1, false, 12)
+	if checked || retry || !errors.Is(err, ErrAppliedBlockUnchecked) {
+		t.Fatalf("pruned without rows: checked=%v retry=%v err=%v, want unchecked", checked, retry, err)
+	}
+	if checked, retry, err := appliedRecheckPruned(t, worst, false, 11); !checked || retry || err != nil {
+		t.Fatalf("at the horizon: checked=%v retry=%v err=%v", checked, retry, err)
+	}
+	checked, retry, err = appliedRecheckPruned(t, worst-1, false, 11)
+	if !checked || retry || err == nil || !strings.Contains(err.Error(), "exceeds balance") {
+		t.Fatalf("at the horizon, one wei short: checked=%v retry=%v err=%v", checked, retry, err)
 	}
 }
