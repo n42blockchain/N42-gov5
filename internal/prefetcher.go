@@ -63,6 +63,13 @@ type StatePrefetcher struct {
 	ioWg      sync.WaitGroup // tracks I/O worker goroutines
 	cancel    context.CancelFunc
 	ioChan    chan prefetchRequest // bounded channel for async dispatch
+	// feedDone is closed when the current run's feeder goroutine has waited
+	// for genWg and closed ioChan. A new run (and Close) must wait for it
+	// before touching genWg or ioChan again: the feeder's genWg.Wait may still
+	// be in progress after another Wait on genWg returned, and reusing the
+	// WaitGroup then panics ("WaitGroup is reused before previous Wait has
+	// returned").
+	feedDone chan struct{}
 
 	// Metrics.
 	accountsPrefetched  atomic.Int64
@@ -106,8 +113,7 @@ func (p *StatePrefetcher) Prefetch(blk *block.Block, stateReader state.StateRead
 	// Cancel any previous prefetch to avoid goroutine leak.
 	if p.cancel != nil {
 		p.cancel()
-		p.genWg.Wait()
-		p.ioWg.Wait()
+		p.waitRun()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -122,6 +128,9 @@ func (p *StatePrefetcher) Prefetch(blk *block.Block, stateReader state.StateRead
 		chanSize = 4096
 	}
 	p.ioChan = make(chan prefetchRequest, chanSize)
+	ioChan := p.ioChan
+	feedDone := make(chan struct{})
+	p.feedDone = feedDone
 
 	// RACE, UNFIXED: every worker below shares the ONE stateReader this method
 	// was handed, and the caller goes on to use that same reader for the block's
@@ -204,6 +213,7 @@ func (p *StatePrefetcher) Prefetch(blk *block.Block, stateReader state.StateRead
 
 	// Feed transactions to generators, then close ioChan when all generators finish.
 	go func() {
+		defer close(feedDone)
 	feed:
 		for _, tx := range txs {
 			select {
@@ -214,7 +224,7 @@ func (p *StatePrefetcher) Prefetch(blk *block.Block, stateReader state.StateRead
 		}
 		close(work)
 		p.genWg.Wait()
-		close(p.ioChan)
+		close(ioChan)
 	}()
 }
 
@@ -307,13 +317,22 @@ func (p *StatePrefetcher) ioWorker(ctx context.Context, reader state.StateReader
 	}
 }
 
+// waitRun waits for every goroutine of the current run: the feeder (which
+// itself waits for the generators) and the I/O workers.
+func (p *StatePrefetcher) waitRun() {
+	if p.feedDone != nil {
+		<-p.feedDone
+	}
+	p.genWg.Wait()
+	p.ioWg.Wait()
+}
+
 // Close cancels prefetching and waits for all goroutines to finish.
 func (p *StatePrefetcher) Close() {
 	if p.cancel != nil {
 		p.cancel()
 	}
-	p.genWg.Wait()
-	p.ioWg.Wait()
+	p.waitRun()
 
 	accounts := p.accountsPrefetched.Load()
 	storage := p.storagePrefetched.Load()
