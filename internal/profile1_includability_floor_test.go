@@ -27,7 +27,7 @@ func TestP1FloorDataGasIsChecked(t *testing.T) {
 	// No value, so the EIP-2780 base is 12,000 + 3,000: intrinsic
 	// 15,000 + 100*16 = 16,600; floor 15,000 + 100*4*16 = 21,400.
 	tx := isoundDynamic(t, r, key, 0, types.Address{0x01, 0x02}, uint256.NewInt(0), 20_000, data)
-	refusedAndFails(t, r, []*transaction.Transaction{tx}, "floor data gas", 0, ErrFloorDataGas)
+	refusedAndFails(t, r, []*transaction.Transaction{tx}, "floor data gas", ErrProfile1FloorGas, 0, ErrFloorDataGas)
 }
 
 // The cap: execution refuses max(intrinsic, floor) above TX_MAX_GAS_LIMIT
@@ -42,5 +42,5 @@ func TestP1FloorAboveTxCapIsChecked(t *testing.T) {
 	}
 	to := types.Address{0x01, 0x02}
 	tx := isoundDynamic(t, r, key, 0, to, uint256.NewInt(0), 20_000_000, data)
-	refusedAndFails(t, r, []*transaction.Transaction{tx}, "intrinsic cost", 0, ErrFloorDataGas)
+	refusedAndFails(t, r, []*transaction.Transaction{tx}, "intrinsic cost", ErrProfile1ExecutionGasCap, 0, ErrFloorDataGas)
 }

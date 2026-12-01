@@ -34,6 +34,19 @@ var ErrDeferredParentNotApplied = errors.New("deferred execution: parent is not 
 // head to the same parent) and builds again.
 var ErrMinerParentNotApplied = errors.New("parent is not the applied head and its build is not on the tree")
 
+// Refusals of the final includability rule, each its own sentinel so a
+// caller tells them apart without reading the message. The floor and cap
+// refusals also wrap execution's ErrFloorDataGas.
+var (
+	// ErrProfile1FloorGas: gas below the EIP-7623/7976 calldata floor.
+	ErrProfile1FloorGas = errors.New("gas below the calldata floor")
+	// ErrProfile1ExecutionGasCap: max(intrinsic, floor) above 2^24.
+	ErrProfile1ExecutionGasCap = errors.New("intrinsic or floor gas above the transaction gas cap")
+	// ErrProfile1AuthorityIsSender: an EIP-7702 authority that is also a
+	// sender in the block.
+	ErrProfile1AuthorityIsSender = errors.New("authority is a sender in the block")
+)
+
 // CheckDeferredBlock is the follower's vote check under deferred execution,
 // run when a proposed block arrives and before it executes: the header's
 // execution fields are this node's result of the parent, and the block's
@@ -383,10 +396,10 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: floor data gas: %w", number, i, err)
 		}
 		if t.Gas() < floor {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: have %d, want %d", number, i, ErrFloorDataGas, t.Gas(), floor)
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: %w: have %d, want %d", number, i, ErrProfile1FloorGas, ErrFloorDataGas, t.Gas(), floor)
 		}
 		if max(ig, floor) > fixedgas.MaxTxnGasLimit {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: intrinsic cost %d, floor %d", number, i, ErrFloorDataGas, ig, floor)
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: %w: intrinsic cost %d, floor %d", number, i, ErrProfile1ExecutionGasCap, ErrFloorDataGas, ig, floor)
 		}
 	}
 	// Authority rule: no authority of an authorization in the block is also
@@ -394,12 +407,12 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 	// An authorization moves its authority's nonce and code at execution,
 	// which the per-sender check against the parent cannot model.
 	if _, ok := r.authorities[from]; ok {
-		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: sender %x is an authority of an earlier authorization", number, i, from[:4])
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: sender %x is an authority of an earlier authorization", number, i, ErrProfile1AuthorityIsSender, from[:4])
 	}
 	auths := deferredAuthorities(t.AuthList())
 	for _, a := range auths {
 		if _, ok := r.senders[a]; ok || a == from {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: authority %x is a sender in the block", number, i, a[:4])
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: authority %x is a sender in the block", number, i, ErrProfile1AuthorityIsSender, a[:4])
 		}
 	}
 	return deferredTxKind{authorities: auths}, nil

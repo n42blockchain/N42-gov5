@@ -138,15 +138,18 @@ func isoundAuth(t *testing.T, r *v3Runner, key *ecdsa.PrivateKey, nonce uint64, 
 }
 
 // refusedAndFails asserts the vote check refuses the block with an error
-// containing why, and that the block would indeed fail import at
+// containing why (wrapping sentinel when it is not nil), and that the block would indeed fail import at
 // transaction wantIdx with an error wrapping want (the refusal is needed).
-func refusedAndFails(t *testing.T, r *v3Runner, txs []*transaction.Transaction, why string, wantIdx int, want error) ([]*block.Receipt, *state.IntraBlockState) {
+func refusedAndFails(t *testing.T, r *v3Runner, txs []*transaction.Transaction, why string, sentinel error, wantIdx int, want error) ([]*block.Receipt, *state.IntraBlockState) {
 	t.Helper()
 	hdr := isoundHeader(r)
 	err := isoundCheck(r, hdr, txs)
 	t.Logf("vote check: %v", err)
 	if err == nil || !strings.Contains(err.Error(), why) {
 		t.Fatalf("vote check: %v, want a refusal containing %q", err, why)
+	}
+	if sentinel != nil && !errors.Is(err, sentinel) {
+		t.Fatalf("vote check: %v, want it to wrap %v", err, sentinel)
 	}
 	receipts, idx, err, ibs := isoundImport(r, hdr, txs)
 	t.Logf("import: failing tx %d: %v", idx, err)
@@ -183,7 +186,7 @@ func TestP1CreditToFreshAccountIsNotDelivered(t *testing.T) {
 		isoundDynamic(t, r, payKey, 0, b, uint256.NewInt(oneEther), 21_000, nil), // fund fresh B
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),      // B spends the credit
 	}
-	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", 1, ErrInsufficientFunds)
+	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", nil, 1, ErrInsufficientFunds)
 	if receipts[0].Status != 0 || receipts[0].GasUsed != 21_000 {
 		t.Fatalf("funding receipt status %d gasUsed %d, want a failed receipt charged 21000", receipts[0].Status, receipts[0].GasUsed)
 	}
@@ -229,7 +232,7 @@ func TestP1CreditFromHaltedSetCodeTxIsNotDelivered(t *testing.T) {
 		isoundSetCode(t, r, payKey, 0, b, uint256.NewInt(oneEther), ig, auth),
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),
 	}
-	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", 1, ErrInsufficientFunds)
+	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", nil, 1, ErrInsufficientFunds)
 	if receipts[0].Status != 0 {
 		t.Fatalf("set-code payment receipt status %d, want failed", receipts[0].Status)
 	}
@@ -257,7 +260,7 @@ func TestP1CreditToInBlockDelegatedPayeeReverts(t *testing.T) {
 		isoundDynamic(t, r, payKey, 1, b, uint256.NewInt(oneEther), 100_000, nil),
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),
 	}
-	receipts, ibs := refusedAndFails(t, r, txs, "is an authority of an earlier authorization", 2, ErrNonceTooLow)
+	receipts, ibs := refusedAndFails(t, r, txs, "is an authority of an earlier authorization", ErrProfile1AuthorityIsSender, 2, ErrNonceTooLow)
 	if receipts[1].Status != 0 {
 		t.Fatalf("payment to the delegated B: status %d, want reverted", receipts[1].Status)
 	}

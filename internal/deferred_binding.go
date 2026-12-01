@@ -47,8 +47,8 @@ type deferredBindingRule struct {
 var deferredBindingRules = []deferredBindingRule{
 	{"tx_root", bindTxRoot},
 	{"rewards_root", bindRewardsRoot},
+	{"rewards_body", bindRewardsBody},
 	{"body_verifiers", bindBodyVerifiers},
-	{"body_zkproof", bindBodyZkProof},
 }
 
 // checkDeferredBinding runs the binding stage. On a refusal it returns the
@@ -68,11 +68,9 @@ func bindBodyVerifiers(cfg *params.ChainConfig, _ *block.Header, blk block.IBloc
 	return checkProfile1BodyVerifiers(cfg, blk)
 }
 
-// bindBodyZkProof: on Profile 1 the body carries no ZK proof
-// (checkProfile1BodyZkProof, which import applies too).
-func bindBodyZkProof(cfg *params.ChainConfig, _ *block.Header, blk block.IBlock) error {
-	return checkProfile1BodyZkProof(cfg, blk)
-}
+// The body's fifth RLP slot (decoded as ZkProof) carries no rule: n42-rs
+// writes the EIP-7928 block access list there, so a P1 rule on it is on
+// hold.
 
 // bindTxRoot: the transactions the node checks are the ones the header's
 // transactions root commits to, by the derivation ValidateBody uses
@@ -101,6 +99,27 @@ func bindRewardsRoot(cfg *params.ChainConfig, hdr *block.Header, _ block.IBlock)
 	}
 	if got := hash.DeriveSha(block.Rewards(rewards)); got != *hdr.WithdrawalsHash {
 		return fmt.Errorf("withdrawalsRoot %x, rewards %x", *hdr.WithdrawalsHash, got)
+	}
+	return nil
+}
+
+// bindRewardsBody: on Profile 1 the body's rewards list is the one the
+// header implies, compared as import compares it (checkProfile1Rewards:
+// the derived root of the list).
+func bindRewardsBody(cfg *params.ChainConfig, hdr *block.Header, blk block.IBlock) error {
+	if !cfg.IsProfile1() {
+		return nil
+	}
+	rewards, ok := Profile1HeaderRewards(cfg, hdr)
+	if !ok {
+		return nil
+	}
+	var body []*block.Reward
+	if b := blk.Body(); b != nil {
+		body = b.Reward()
+	}
+	if got, want := hash.DeriveSha(block.Rewards(body)), hash.DeriveSha(block.Rewards(rewards)); got != want {
+		return fmt.Errorf("body rewards %x (%d), header rewards %x (%d)", got, len(body), want, len(rewards))
 	}
 	return nil
 }

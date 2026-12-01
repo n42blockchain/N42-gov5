@@ -634,6 +634,11 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if err := internal.CheckProfile1TxType(pool.chainconfig, tx.Type()); err != nil {
 		return err
 	}
+	// Profile 1 refuses a legacy transaction without a chain id, as the
+	// builder and the vote check do.
+	if err := internal.CheckProfile1Protected(pool.chainconfig, tx); err != nil {
+		return err
+	}
 	gasPrice := tx.GasPrice()
 
 	fromPtr := tx.From()
