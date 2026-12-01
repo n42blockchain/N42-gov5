@@ -1,0 +1,122 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package internal
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/lib/rlp"
+)
+
+// The header/body binding stage of the vote check (deferred_binding.go),
+// which CheckDeferredBlock runs before the per-transaction stages.
+
+// bindingBlock is hdr with txs as a follower decodes it from the wire (the
+// decode keeps the sender's header as is).
+func bindingBlock(t *testing.T, hdr *block.Header, txs []*transaction.Transaction) *block.Block {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := block.NewBlock(hdr, txs).(*block.Block).EncodeRLP(&buf); err != nil {
+		t.Fatal(err)
+	}
+	blk := new(block.Block)
+	if err := rlp.DecodeBytes(buf.Bytes(), blk); err != nil {
+		t.Fatal(err)
+	}
+	if blk.TxHash() != hdr.TxHash {
+		t.Fatal("decode changed the header's transactions root")
+	}
+	return blk
+}
+
+// bindingHeader is a header committing to txs and to the block's rewards.
+func bindingHeader(r *v3Runner, txs []*transaction.Transaction) *block.Header {
+	hdr := isoundHeader(r)
+	hdr.TxHash = block.TxRootAt(txs, hdr.Time)
+	root := hash.DeriveSha(block.Rewards([]*block.Reward{
+		{Address: r.coinbase, Amount: r.reward}, {Address: r.faucet, Amount: r.reward}}))
+	hdr.WithdrawalsHash = &root
+	return hdr
+}
+
+// A leader shows followers a body Y under a header whose root commits to
+// another body X. Y passes the includability check, and import would refuse
+// the body (ValidateBody); the binding stage refuses it at the vote.
+func TestP1VoteCheckBindsBodyToTxRoot(t *testing.T) {
+	key, sender := v3Key(t)
+	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{sender: {Balance: v3SenderBalanceWei}})
+	shown := []*transaction.Transaction{isoundDynamic(t, r, key, 0, types.Address{0x01}, uint256.NewInt(1), 21_000, nil)}
+	committed := []*transaction.Transaction{isoundDynamic(t, r, key, 5, types.Address{0x02}, uint256.NewInt(1), 21_000, nil)}
+	hdr := bindingHeader(r, committed)
+	blk := bindingBlock(t, hdr, shown)
+	if err := isoundCheck(r, hdr, blk.Transactions()); err != nil {
+		t.Fatalf("includability refused the shown body: %v", err)
+	}
+	err := checkDeferredBinding(r.cfg, hdr, blk)
+	t.Logf("binding: %v", err)
+	if !errors.Is(err, ErrDeferredBinding) || !strings.Contains(err.Error(), "tx_root") {
+		t.Fatalf("binding = %v, want the tx_root refusal", err)
+	}
+	err = NewBlockValidator(r.cfg, nil, nil).ValidateBodyContent(blk)
+	if err == nil || !strings.Contains(err.Error(), "transaction root hash mismatch") {
+		t.Fatalf("ValidateBodyContent = %v, want the root mismatch", err)
+	}
+}
+
+// The header's withdrawalsRoot commits to the block's rewards, which on P1
+// are the fixed devBlockReward to the coinbase and the faucet. Import
+// compares it with the executed rewards; the binding stage computes them
+// from the header and refuses a root that does not match.
+func TestP1VoteCheckVerifiesRewardsRoot(t *testing.T) {
+	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{})
+	hdr := bindingHeader(r, nil)
+	bogus := types.Hash{0xba, 0xd0}
+	hdr.WithdrawalsHash = &bogus
+	err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil))
+	t.Logf("binding: %v", err)
+	if !errors.Is(err, ErrDeferredBinding) || !strings.Contains(err.Error(), "rewards_root") {
+		t.Fatalf("binding = %v, want the rewards_root refusal", err)
+	}
+	rewards := []*block.Reward{{Address: r.coinbase, Amount: r.reward}, {Address: r.faucet, Amount: r.reward}}
+	if err := checkProfile1Rewards(r.cfg, hdr, rewards, rewards); !errors.Is(err, ErrProfile1Rewards) {
+		t.Fatalf("checkProfile1Rewards = %v, want ErrProfile1Rewards", err)
+	}
+	hdr.WithdrawalsHash = nil
+	if err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil)); !errors.Is(err, ErrDeferredBinding) {
+		t.Fatalf("absent withdrawalsRoot: %v, want the rewards_root refusal", err)
+	}
+}
+
+// A block whose header commits to its body and its rewards passes the
+// binding stage, and its rewards root is the one import accepts.
+func TestP1VoteCheckBindingPassesMatchingBlock(t *testing.T) {
+	key, sender := v3Key(t)
+	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{sender: {Balance: v3SenderBalanceWei}})
+	txs := []*transaction.Transaction{isoundDynamic(t, r, key, 0, types.Address{0x01}, uint256.NewInt(1), 21_000, nil)}
+	hdr := bindingHeader(r, txs)
+	blk := bindingBlock(t, hdr, txs)
+	if err := checkDeferredBinding(r.cfg, hdr, blk); err != nil {
+		t.Fatalf("binding refused a matching block: %v", err)
+	}
+	if err := NewBlockValidator(r.cfg, nil, nil).ValidateBodyContent(blk); err != nil && strings.Contains(err.Error(), "root") {
+		t.Fatalf("ValidateBodyContent: %v", err)
+	}
+	computed, ok := Profile1HeaderRewards(r.cfg, hdr)
+	if !ok {
+		t.Fatal("P1 rewards not computable from the header")
+	}
+	if err := checkProfile1Rewards(r.cfg, hdr, computed, computed); err != nil {
+		t.Fatalf("import rewards check on the header's rewards: %v", err)
+	}
+}
