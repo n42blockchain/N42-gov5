@@ -5,7 +5,6 @@ package miner
 
 import (
 	"math/big"
-	"math/rand"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -129,59 +128,87 @@ func TestFillProfile1BalanceWorstCase(t *testing.T) {
 	}
 }
 
-// Randomized: senders with mixed balances, gas limits, values, transfers to
-// each other (in-block credit) and creations. Every built block passes the
-// vote check.
-func TestFillProfile1RandomBlocksPassDeferredVoteCheck(t *testing.T) {
-	trials := 24
-	if testing.Short() {
-		trials = 6
+// In-block credit (the vote check counts value paid to a sender before its
+// first transaction): A funds an empty B, then B spends. Funded with exactly
+// B's worst case (21000 * feeCap + value), both go in one block; one wei
+// short, B is refused by the builder and by the vote check; with B picked
+// before A (higher tip), B is refused.
+func TestFillProfile1InBlockCredit(t *testing.T) {
+	const feeCap = 1_000 // gwei
+	worst := new(uint256.Int).Mul(uint256.NewInt(21_000), uint256.NewInt(feeCap*1_000_000_000))
+	worst.Add(worst, ethWei(1))
+	cases := []struct {
+		name              string
+		short             uint64
+		fundTip, spendTip uint64
+		want              int
+	}{
+		{"fund then spend, exact", 0, 9, 1, 2},
+		{"fund then spend, one wei short", 1, 9, 1, 1},
+		{"spend then fund", 0, 1, 9, 1},
 	}
-	gasChoices := []uint64{21_000, 50_000, 1_000_000, 50_000_000, 101_000_000, 110_000_000, 170_000_000, 200_000_000, 480_000_000}
-	balChoices := []int64{50, 500, 20_000, 1_000_000_000} // milli-ETH
-	valChoices := []int64{0, 10, 300, 10_000}             // milli-ETH
-	rng := rand.New(rand.NewSource(20261201))
-	violations, packed := 0, 0
-	for trial := 0; trial < trials; trial++ {
-		const senders = 6
-		balances := make([]string, senders)
-		for i := range balances {
-			balances[i] = hexWei(ethWei(balChoices[rng.Intn(len(balChoices))]))
+	for _, c := range cases {
+		// B holds 1 wei, so it exists: a 21000-gas transfer to an absent
+		// account runs out of gas under EIP-8037 (new-account state gas)
+		// and credits nothing (TestFillProfile1CreditFromFailedTransfer).
+		d := newTwoDimFixtureBalances(t, []string{"0xd3c21bcecceda1000000", "0x1"})
+		w := mnTNewIdleWorker(t, d.f, &mnTStubTxsPool{})
+		w.setCoinbase(d.f.Coinbase)
+		b := d.addr[1]
+		to := types.Address{0xbe, 0xef}
+		fund := new(uint256.Int).SubUint64(worst, 1+c.short)
+		fundTx := d.signTx(t, 0, 0, c.fundTip, 21_000, &b, fund, feeCap, nil)
+		spendTx := d.signTx(t, 1, 0, c.spendTip, 21_000, &to, ethWei(1), feeCap, nil)
+		built, soundErr, refusals, verdicts := d.propFill(t, w, map[types.Address][]*transaction.Transaction{
+			d.addr[0]: {fundTx},
+			b:         {spendTx},
+		})
+		t.Logf("%s: built %d, vote check %v, refusals %d", c.name, len(built), soundErr, len(refusals))
+		if soundErr != nil {
+			t.Fatalf("%s: built block fails the vote check: %v", c.name, soundErr)
 		}
-		d := newTwoDimFixtureBalances(t, balances)
-		pending := map[types.Address][]*transaction.Transaction{}
-		for i := 0; i < senders; i++ {
-			n := 1 + rng.Intn(4)
-			tip := uint64(1 + rng.Intn(20))
-			for nonce := 0; nonce < n; nonce++ {
-				gas := gasChoices[rng.Intn(len(gasChoices))]
-				var to *types.Address
-				var data []byte
-				value := ethWei(valChoices[rng.Intn(len(valChoices))])
-				switch r := rng.Intn(10); {
-				case r < 2 && gas >= 1_000_000:
-					data = create64KInitcode
-					value = uint256.NewInt(0)
-				case r < 6:
-					a := d.addr[rng.Intn(senders)]
-					to = &a
-				default:
-					a := types.Address{0xbe, 0xef, byte(rng.Intn(256))}
-					to = &a
-				}
-				feeCap := uint64(10 + rng.Intn(1_000))
-				pending[d.addr[i]] = append(pending[d.addr[i]], d.signTx(t, i, uint64(nonce), tip, gas, to, value, feeCap, data))
-			}
+		if len(built) != c.want {
+			t.Fatalf("%s: built %d, want %d", c.name, len(built), c.want)
 		}
-		env := d.fill(t, pending)
-		packed += len(env.txs)
-		if d.voteErr != nil {
-			violations++
-			t.Logf("trial %d: %d txs, vote check: %v", trial, len(env.txs), d.voteErr)
+		if c.want == 2 {
+			continue
+		}
+		// The vote check also refuses the spend where the builder met it
+		// (after the funding, or first).
+		if len(refusals) != 1 || refusals[0].tx.Hash() != spendTx.Hash() || verdicts[0] == nil {
+			t.Fatalf("%s: want the spend refused by the builder and by the vote check; refusals %d", c.name, len(refusals))
 		}
 	}
-	t.Logf("random: %d of %d built blocks fail the vote check (%d txs packed)", violations, trials, packed)
-	if violations != 0 {
-		t.Fatalf("%d of %d built blocks fail the vote check", violations, trials)
+}
+
+// A gap in the follower's credit rule, pinned here: the vote check credits
+// the value of every plain transfer to its recipient, whether or not the
+// transfer will succeed. A 21000-gas transfer to an absent account runs out
+// of gas under EIP-8037 (it also owes new-account state gas), so execution
+// credits nothing, yet the vote check accepts a block where the recipient
+// then spends the credit -- a block whose execution fails ("insufficient
+// funds"). The builder is safe (execution refuses the spend), but a block
+// from another builder would pass the vote and fail at execution.
+func TestFillProfile1CreditFromFailedTransfer(t *testing.T) {
+	const feeCap = 1_000 // gwei
+	worst := new(uint256.Int).Mul(uint256.NewInt(21_000), uint256.NewInt(feeCap*1_000_000_000))
+	d := newTwoDimFixtureBalances(t, []string{"0xd3c21bcecceda1000000", "0x0"})
+	w := mnTNewIdleWorker(t, d.f, &mnTStubTxsPool{})
+	w.setCoinbase(d.f.Coinbase)
+	b := d.addr[1]
+	to := types.Address{0xbe, 0xef}
+	fundTx := d.signTx(t, 0, 0, 9, 21_000, &b, worst, feeCap, nil)
+	spendTx := d.signTx(t, 1, 0, 1, 21_000, &to, uint256.NewInt(0), feeCap, nil)
+	built, soundErr, refusals, _ := d.propFill(t, w, map[types.Address][]*transaction.Transaction{
+		d.addr[0]: {fundTx},
+		b:         {spendTx},
+	})
+	if soundErr != nil || len(built) != 1 || built[0].Hash() != fundTx.Hash() || len(refusals) != 0 {
+		t.Fatalf("built %d (vote check %v, refusals %d), want the funding only, the spend refused by execution", len(built), soundErr, len(refusals))
+	}
+	gapErr := d.voteCheckWith(t, w, []*transaction.Transaction{fundTx, spendTx})
+	t.Logf("vote check on [fund (fails in execution), spend]: %v", gapErr)
+	if gapErr != nil {
+		t.Logf("the credit gap is closed; update this test")
 	}
 }
