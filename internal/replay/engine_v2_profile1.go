@@ -18,6 +18,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal"
@@ -155,74 +156,11 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	pbr := rawdb.ParentBeaconRoot(dstTx, number)
 	h.ParentBeaconRoot = &pbr
 
-	// State plumbing as in the legacy path: PlainState -> cache -> witness.
-	if e.replayCache == nil {
-		e.replayCache = layered.NewShardedCache(256, 512*1024)
-	}
-	cachedReader := state.NewCachedStateReader(state.NewPlainStateReader(dstTx), e.replayCache)
-	if e.witnessReader == nil {
-		e.witnessReader = NewWitnessStateReader(cachedReader)
-	} else {
-		e.witnessReader.inner = cachedReader
-		e.witnessReader.Reset()
-	}
-	csWriter := state.NewPlainStateWriter(dstTx, dstTx, number)
-	csWriter.SetHistoryAggregator(histAgg)
-	w := state.NewCachedStateWriter(csWriter, e.replayCache)
-	ibs := state.New(e.witnessReader)
-	ibs.SetRootComputer(qmdbRC)
-	if e.cfg.QMDBHistory {
-		if err := qmdbRC.BeginBlockHistory(number); err != nil {
-			return nil, fmt.Errorf("qmdb history begin block %d: %w", number, err)
-		}
-	}
-	rules := cfg.RulesWithTimestamp(number, h.Time)
-
-	if err := internal.ProcessBeaconBlockRootWithWriter(&pbr, cfg, ibs, h, w); err != nil {
-		return nil, fmt.Errorf("block %d start (EIP-4788): %w", number, err)
-	}
-	if err := internal.ProcessPragueBlockStartWithWriter(cfg, ibs, h, w); err != nil {
-		return nil, fmt.Errorf("block %d start (EIP-2935): %w", number, err)
-	}
-	applied, receipts, _, gasFigure := e.replayTxs(ibs, w, txs, types.Hash{}, h, dstTx)
-	if prelude {
-		// Every prelude transfer must apply and succeed, or the delta
-		// addresses would not hold their credits.
-		if len(applied) != len(txs) {
-			return nil, fmt.Errorf("replay profile 1: prelude block %d: %d of %d transfers applied", number, len(applied), len(txs))
-		}
-		for i, r := range receipts {
-			if r.Status != block.ReceiptStatusSuccessful {
-				return nil, fmt.Errorf("replay profile 1: prelude block %d: transfer %d (nonce %d) failed", number, i, txs[i].Nonce())
-			}
-		}
-	}
-	requests, err := internal.ProcessExecutionBlockEndWithWriter(receipts, cfg, ibs, h, nil, w)
+	x, err := e.p1Execute(dstTx, histAgg, qmdbRC, number, h, pbr, src, txs, prelude)
 	if err != nil {
-		return nil, fmt.Errorf("block %d end (requests): %w", number, err)
+		return nil, err
 	}
-	rewards := p1Rewards(cfg, ibs, h.Coinbase)
-	if e.cfg.Profile1SourceRewards && src != nil {
-		if bd, ok := src.Body().(*block.Body); ok && bd != nil {
-			for _, r := range bd.Rewards {
-				if r.Amount != nil && !r.Amount.IsZero() {
-					ibs.AddBalance(r.Address, r.Amount)
-					rewards = append(rewards, &block.Reward{Address: r.Address, Amount: r.Amount.Clone()})
-				}
-			}
-		}
-	}
-	if err := ibs.FinalizeTx(rules, w); err != nil {
-		return nil, fmt.Errorf("finalize block %d: %w", number, err)
-	}
-	if err := csWriter.WriteChangeSets(); err != nil {
-		return nil, fmt.Errorf("write changesets block %d: %w", number, err)
-	}
-	if err := csWriter.WriteHistory(); err != nil {
-		return nil, fmt.Errorf("write history block %d: %w", number, err)
-	}
-	ibs.ApplyUnchangedAccountRule(cfg, h.Time)
-	root := ibs.IntermediateRoot()
+	applied, receipts, gasFigure, requests, rewards, root := x.applied, x.receipts, x.gasFigure, x.requests, x.rewards, x.root
 	if e.cfg.QMDBHistory {
 		if err := qmdbRC.EndBlockHistory(); err != nil {
 			return nil, fmt.Errorf("qmdb history end block %d: %w", number, err)
@@ -300,4 +238,111 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 		return nil, fmt.Errorf("write block witness %d: %w", number, err)
 	}
 	return blk, nil
+}
+
+// p1Exec is the state transition of one profile-1 block (p1Execute).
+type p1Exec struct {
+	applied   []*transaction.Transaction
+	receipts  block.Receipts
+	gasFigure uint64
+	requests  []hexutil.Bytes
+	rewards   []*block.Reward
+	root      types.Hash
+}
+
+// p1Execute executes a profile-1 block's state transition on dstTx: the
+// block-start system calls, txs, the block-end requests calls and the
+// rewards, then computes the QMDB state root and writes the block's plain
+// state, changesets and history.
+//
+// It runs the block the way a profile-1 node does (StateProcessor.Process,
+// then writeBlockWithState): every transaction and system call is finalized
+// with a no-op writer, the root is computed, and only then is the block's
+// state written to the plain tables with CommitBlock. The state reader is
+// the plain table being written, so it must still show the start of the
+// block when the root is computed: the storage net-change rule (D5) reads a
+// slot's pre-block value from it when none was captured (a slot first
+// stored by its contract's constructor), and the storage-wipe capture
+// enumerates it. Writing each transaction through the plain writer made
+// that read return the block's own write, so constructor-only slots were
+// left out of the QMDB tree.
+func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
+	number uint64, h *block.Header, pbr types.Hash, src *block.Block, txs []*transaction.Transaction, prelude bool) (p1Exec, error) {
+
+	cfg := e.cfg.ChainConfig
+	// State plumbing as in the legacy path: PlainState -> cache -> witness.
+	if e.replayCache == nil {
+		e.replayCache = layered.NewShardedCache(256, 512*1024)
+	}
+	cachedReader := state.NewCachedStateReader(state.NewPlainStateReader(dstTx), e.replayCache)
+	if e.witnessReader == nil {
+		e.witnessReader = NewWitnessStateReader(cachedReader)
+	} else {
+		e.witnessReader.inner = cachedReader
+		e.witnessReader.Reset()
+	}
+	csWriter := state.NewPlainStateWriter(dstTx, dstTx, number)
+	csWriter.SetHistoryAggregator(histAgg)
+	w := state.NewCachedStateWriter(csWriter, e.replayCache)
+	// Per-transaction finalization writes nothing; w is used once, below.
+	noop := state.NewNoopWriter()
+	ibs := state.New(e.witnessReader)
+	ibs.SetRootComputer(qmdbRC)
+	if e.cfg.QMDBHistory {
+		if err := qmdbRC.BeginBlockHistory(number); err != nil {
+			return p1Exec{}, fmt.Errorf("qmdb history begin block %d: %w", number, err)
+		}
+	}
+	rules := cfg.RulesWithTimestamp(number, h.Time)
+
+	if err := internal.ProcessBeaconBlockRootWithWriter(&pbr, cfg, ibs, h, noop); err != nil {
+		return p1Exec{}, fmt.Errorf("block %d start (EIP-4788): %w", number, err)
+	}
+	if err := internal.ProcessPragueBlockStartWithWriter(cfg, ibs, h, noop); err != nil {
+		return p1Exec{}, fmt.Errorf("block %d start (EIP-2935): %w", number, err)
+	}
+	applied, receipts, _, gasFigure := e.replayTxs(ibs, noop, txs, types.Hash{}, h, dstTx)
+	if prelude {
+		// Every prelude transfer must apply and succeed, or the delta
+		// addresses would not hold their credits.
+		if len(applied) != len(txs) {
+			return p1Exec{}, fmt.Errorf("replay profile 1: prelude block %d: %d of %d transfers applied", number, len(applied), len(txs))
+		}
+		for i, r := range receipts {
+			if r.Status != block.ReceiptStatusSuccessful {
+				return p1Exec{}, fmt.Errorf("replay profile 1: prelude block %d: transfer %d (nonce %d) failed", number, i, txs[i].Nonce())
+			}
+		}
+	}
+	requests, err := internal.ProcessExecutionBlockEndWithWriter(receipts, cfg, ibs, h, nil, noop)
+	if err != nil {
+		return p1Exec{}, fmt.Errorf("block %d end (requests): %w", number, err)
+	}
+	rewards := p1Rewards(cfg, ibs, h.Coinbase)
+	if e.cfg.Profile1SourceRewards && src != nil {
+		if bd, ok := src.Body().(*block.Body); ok && bd != nil {
+			for _, r := range bd.Rewards {
+				if r.Amount != nil && !r.Amount.IsZero() {
+					ibs.AddBalance(r.Address, r.Amount)
+					rewards = append(rewards, &block.Reward{Address: r.Address, Amount: r.Amount.Clone()})
+				}
+			}
+		}
+	}
+	if err := ibs.FinalizeTx(rules, noop); err != nil {
+		return p1Exec{}, fmt.Errorf("finalize block %d: %w", number, err)
+	}
+	// Root first, over the start-of-block reader; then the block's writes.
+	ibs.ApplyUnchangedAccountRule(cfg, h.Time)
+	root := ibs.IntermediateRoot()
+	if err := ibs.CommitBlock(rules, w); err != nil {
+		return p1Exec{}, fmt.Errorf("commit block %d: %w", number, err)
+	}
+	if err := csWriter.WriteChangeSets(); err != nil {
+		return p1Exec{}, fmt.Errorf("write changesets block %d: %w", number, err)
+	}
+	if err := csWriter.WriteHistory(); err != nil {
+		return p1Exec{}, fmt.Errorf("write history block %d: %w", number, err)
+	}
+	return p1Exec{applied: applied, receipts: receipts, gasFigure: gasFigure, requests: requests, rewards: rewards, root: root}, nil
 }
