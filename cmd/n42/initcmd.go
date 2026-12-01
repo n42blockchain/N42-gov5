@@ -110,6 +110,11 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 		utils.Fatalf("%v", err)
 	}
 	if genesis.Config.IsProfile1() {
+		// Profile 1 allows only the allowlisted N42_* variables (an
+		// N42_MDBX_SYNC=safe-nosync would open the database unsafely).
+		if err := refuseProfile1ForbiddenEnv(os.Environ()); err != nil {
+			utils.Fatalf("init: %v", err)
+		}
 		// Profile 1: the genesis file is the only source (P3). Report every
 		// HIVE_* input that would rewrite it instead of applying any.
 		var set []string

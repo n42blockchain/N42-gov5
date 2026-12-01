@@ -17,6 +17,16 @@ func TestRefuseProfile1ForbiddenEnv(t *testing.T) {
 	}
 }
 
+func TestRefuseProfile1EnvAllowlist(t *testing.T) {
+	if err := refuseProfile1ForbiddenEnv([]string{"N42_SYNC_ANCHOR=enforce", "N42_MDBX_SYNC=durable"}); err != nil {
+		t.Fatalf("allowed variables refused: %v", err)
+	}
+	err := refuseProfile1ForbiddenEnv([]string{"N42_ZED=1", "N42_MDBX_SYNC=safe-nosync", "N42_A="})
+	if err == nil || !strings.Contains(err.Error(), "N42_A, N42_MDBX_SYNC, N42_ZED") || !strings.Contains(err.Error(), "allows only") {
+		t.Fatalf("got %v, want every offender sorted and the allowlist rule", err)
+	}
+}
+
 func TestRefuseNonEmptyChaindata(t *testing.T) {
 	dir := t.TempDir()
 	if err := refuseNonEmptyChaindata(dir); err != nil {
