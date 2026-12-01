@@ -6,6 +6,7 @@ package internal
 import (
 	"crypto/ecdsa"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -27,7 +28,9 @@ import (
 // standard genesis (Amsterdam active), runs the two functions the vote check
 // runs on the parent's post-state, then executes the block the way
 // StateProcessor.Process does (ApplyTransaction per transaction; an error
-// there fails the block).
+// there fails the block). Each shape here once passed the check and failed
+// import; the final rule (no in-block credit, the authority rule, the
+// calldata floor) refuses all of them.
 
 func isoundKey(t *testing.T, seed string) (*ecdsa.PrivateKey, types.Address) {
 	t.Helper()
@@ -134,15 +137,17 @@ func isoundAuth(t *testing.T, r *v3Runner, key *ecdsa.PrivateKey, nonce uint64, 
 	return signAuthorization(t, key, &transaction.Authorization{ChainID: *chainID, Address: delegate, Nonce: nonce})
 }
 
-// passesButFails asserts the block passes the vote check and fails import
-// at transaction wantIdx with an error wrapping want.
-func passesButFails(t *testing.T, r *v3Runner, txs []*transaction.Transaction, wantIdx int, want error) ([]*block.Receipt, *state.IntraBlockState) {
+// refusedAndFails asserts the vote check refuses the block with an error
+// containing why, and that the block would indeed fail import at
+// transaction wantIdx with an error wrapping want (the refusal is needed).
+func refusedAndFails(t *testing.T, r *v3Runner, txs []*transaction.Transaction, why string, wantIdx int, want error) ([]*block.Receipt, *state.IntraBlockState) {
 	t.Helper()
 	hdr := isoundHeader(r)
-	if err := isoundCheck(r, hdr, txs); err != nil {
-		t.Fatalf("vote check refused the block: %v", err)
+	err := isoundCheck(r, hdr, txs)
+	t.Logf("vote check: %v", err)
+	if err == nil || !strings.Contains(err.Error(), why) {
+		t.Fatalf("vote check: %v, want a refusal containing %q", err, why)
 	}
-	t.Logf("vote check: PASS")
 	receipts, idx, err, ibs := isoundImport(r, hdr, txs)
 	t.Logf("import: failing tx %d: %v", idx, err)
 	if idx != wantIdx || !errors.Is(err, want) {
@@ -161,8 +166,9 @@ const oneEther = 1_000_000_000_000_000_000
 // needs the EIP-8037 new-account state gas 183,600, the budget is empty,
 // the top frame halts and the snapshot is reverted: the receipt fails,
 // 21,000 gas is charged, the value is NOT delivered. The check credited it
-// (deferred_includable.go:287-299, :396-400), so the payee's own transaction
-// fails buyGas with insufficient funds and the block is invalid.
+// (the old credit rule), so the payee's own transaction failed buyGas with
+// insufficient funds and the block was invalid. No in-block credit is
+// counted now: the spend is refused against B's parent balance.
 func TestP1CreditToFreshAccountIsNotDelivered(t *testing.T) {
 	payKey, payer := v3Key(t)
 	bKey, b := isoundKey(t, "isound-fresh-B")
@@ -177,7 +183,7 @@ func TestP1CreditToFreshAccountIsNotDelivered(t *testing.T) {
 		isoundDynamic(t, r, payKey, 0, b, uint256.NewInt(oneEther), 21_000, nil), // fund fresh B
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),      // B spends the credit
 	}
-	receipts, ibs := passesButFails(t, r, txs, 1, ErrInsufficientFunds)
+	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", 1, ErrInsufficientFunds)
 	if receipts[0].Status != 0 || receipts[0].GasUsed != 21_000 {
 		t.Fatalf("funding receipt status %d gasUsed %d, want a failed receipt charged 21000", receipts[0].Status, receipts[0].GasUsed)
 	}
@@ -223,7 +229,7 @@ func TestP1CreditFromHaltedSetCodeTxIsNotDelivered(t *testing.T) {
 		isoundSetCode(t, r, payKey, 0, b, uint256.NewInt(oneEther), ig, auth),
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),
 	}
-	receipts, ibs := passesButFails(t, r, txs, 1, ErrInsufficientFunds)
+	receipts, ibs := refusedAndFails(t, r, txs, "exceeds balance", 1, ErrInsufficientFunds)
 	if receipts[0].Status != 0 {
 		t.Fatalf("set-code payment receipt status %d, want failed", receipts[0].Status)
 	}
@@ -251,7 +257,7 @@ func TestP1CreditToInBlockDelegatedPayeeReverts(t *testing.T) {
 		isoundDynamic(t, r, payKey, 1, b, uint256.NewInt(oneEther), 100_000, nil),
 		isoundDynamic(t, r, bKey, 0, payer, uint256.NewInt(1), 21_000, nil),
 	}
-	receipts, ibs := passesButFails(t, r, txs, 2, ErrNonceTooLow)
+	receipts, ibs := refusedAndFails(t, r, txs, "is an authority of an earlier authorization", 2, ErrNonceTooLow)
 	if receipts[1].Status != 0 {
 		t.Fatalf("payment to the delegated B: status %d, want reverted", receipts[1].Status)
 	}
