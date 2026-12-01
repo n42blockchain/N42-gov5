@@ -99,3 +99,35 @@ func TestValidateTx_Profile1InitCodeCap(t *testing.T) {
 		})
 	}
 }
+
+// The pool of a Profile-1 chain refuses a legacy transaction without a
+// chain id at admission; a protected one is not refused for that reason,
+// and outside the profile neither is.
+func TestValidateTx_Profile1RefusesUnprotectedLegacy(t *testing.T) {
+	profile1, outside := profile1PoolConfigs()
+	key, from := generateTestKey()
+	legacy := func(s transaction.Signer) *transaction.Transaction {
+		tx, err := transaction.SignTx(transaction.NewTx(&transaction.LegacyTx{GasPrice: uint256.NewInt(10), Gas: 21_000,
+			To: &from, Value: uint256.NewInt(0)}), s, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.SetFrom(from)
+		return tx
+	}
+	unprotected := legacy(transaction.HomesteadSigner{})
+	protected := legacy(transaction.NewEIP155Signer(profile1.ChainID))
+	pool := g49NewValidationPool()
+	pool.currentState.(*mockReadState).balances[from] = new(uint256.Int).Lsh(uint256.NewInt(1), 100)
+	pool.chainconfig = profile1
+	if err := pool.validateTx(unprotected, true, nil); !errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("profile 1, unprotected: err = %v, want ErrProfile1Unprotected", err)
+	}
+	if err := pool.validateTx(protected, true, nil); errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("profile 1, protected: err = %v", err)
+	}
+	pool.chainconfig = outside
+	if err := pool.validateTx(unprotected, true, nil); errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("outside the profile: err = %v", err)
+	}
+}
