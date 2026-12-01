@@ -311,11 +311,10 @@ func TestJCEntryCertificatesPersist(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := base.db.View(context.Background(), func(tx kv.Tx) error {
-		_, err := LoadConsensusState(tx)
-		return err
-	}); err == nil {
-		t.Fatal("a byte after entry_jc was accepted")
+	// A byte after entry_jc is a later version's field: ignored, the entry
+	// certificates still load (TestJournalForwardCompatTrailingBytes).
+	if st := am43Load(t, base); st.EntryTC == nil || st.EntryTC.View != 6 || st.EntryJC == nil || st.EntryJC.View() != 8 {
+		t.Fatalf("a byte after entry_jc: tc %+v jc %+v", st.EntryTC, st.EntryJC)
 	}
 }
 

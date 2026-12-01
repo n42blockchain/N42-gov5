@@ -133,3 +133,43 @@ func TestJournalUpgradeLoadsPinRecord(t *testing.T) {
 		t.Fatalf("pin record loads %+v", st)
 	}
 }
+
+// TestJournalForwardCompatTrailingBytes: a record a later version wrote,
+// with unknown fields after entry_jc, loads on v1.4 with every field it
+// knows (rolling back from that version keeps the journal), while a record
+// cut inside the entry section is still refused as corrupt.
+func TestJournalForwardCompatTrailingBytes(t *testing.T) {
+	setup := detTestSetup(t, 4)
+	want := downgradeState(t, setup)
+	tc := p1TC(t, setup, 8, want.LockedQC)
+	jc, err := FormJC([]*TimeoutMessage{p1FutureTimeout(setup, 1, 9), p1FutureTimeout(setup, 3, 11)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.EntryTC, want.EntryJC = &tc, jc
+	v14 := journalRaw(t, want)
+	future := append(append([]byte(nil), v14...), 0x01, 0x00, 0x00, 0x00, 0xfe, 0xed, 0xfa, 0xce, 0x07)
+
+	got := journalDecode(t, future)
+	tcWant, _ := encodeTC(&tc)
+	tcGot, _ := encodeTC(got.EntryTC)
+	jcWant, _ := EncodeJC(jc)
+	jcGot, _ := EncodeJC(got.EntryJC)
+	lockWant, _ := encodeQC(&want.LockedQC)
+	lockGot, _ := encodeQC(&got.LockedQC)
+	comWant, _ := encodeQC(&want.LastCommittedQC)
+	comGot, _ := encodeQC(&got.LastCommittedQC)
+	if got.View != want.View || got.ConsecutiveTimeouts != want.ConsecutiveTimeouts ||
+		got.LastVotedView != want.LastVotedView || got.LastVotedHash != want.LastVotedHash ||
+		got.LastCommitVotedView != want.LastCommitVotedView || got.LastCommitVotedHash != want.LastCommitVotedHash ||
+		got.HighestTimeoutView != want.HighestTimeoutView || got.VoteFloor != want.VoteFloor ||
+		got.VoteFloorPending != want.VoteFloorPending ||
+		!bytes.Equal(lockGot, lockWant) || !bytes.Equal(comGot, comWant) ||
+		!bytes.Equal(tcGot, tcWant) || !bytes.Equal(jcGot, jcWant) {
+		t.Fatalf("record with trailing bytes loads %+v", got)
+	}
+	// Cut inside entry_jc: corrupt, not a later field.
+	if _, err := decodeConsensusStateV2(v14[:len(v14)-1]); err == nil {
+		t.Fatal("a record cut inside entry_jc loaded")
+	}
+}

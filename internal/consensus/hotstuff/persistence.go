@@ -124,7 +124,8 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// trailing fields append without breaking an older decoder, which ignores
 	// them. highestTimeoutView (E7a) is the first such trailing field.
 	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending), and
-	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc.
+	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc. A decoder
+	// ignores whatever follows the last field it knows.
 	var tcBytes, jcBytes []byte
 	if state.EntryTC != nil {
 		if tcBytes, err = encodeTC(state.EntryTC); err != nil {
@@ -399,12 +400,12 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 		if err != nil {
 			return nil, err
 		}
-		jcBytes, end, err := readLenPrefixed(val, after, "entry_jc")
+		// Bytes after entry_jc are a later version's trailing fields: ignored,
+		// as every earlier decoder ignores the fields appended after it (the
+		// pin ignores this section), so a rollback still loads the record.
+		jcBytes, _, err := readLenPrefixed(val, after, "entry_jc")
 		if err != nil {
 			return nil, err
-		}
-		if end != len(val) {
-			return nil, fmt.Errorf("hotstuff state corrupted: %d bytes after entry_jc", len(val)-end)
 		}
 		if len(tcBytes) > 0 {
 			if st.EntryTC, err = decodeTC(tcBytes); err != nil {
