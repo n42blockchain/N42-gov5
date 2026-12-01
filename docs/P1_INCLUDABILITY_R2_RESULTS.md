@@ -36,8 +36,9 @@ Per vector, as a whole block, in a follower's order:
    against the stored execution of the parent, `deferredTxPlan`, `checkSenderStates`.
 
 Import (soundness half): `HotStuff.VerifyHeader`, `BlockValidator.ValidateBodyContent`, `StateProcessor.Process`
-on the parent state (execution, Finalize rewards, `checkProfile1Rewards`). The import column does not run the
-deferred-field comparison, so the `refuse_deferred_*` rows import as `accept`; the vote check refuses them.
+on the parent state (execution, Finalize rewards, `checkProfile1Rewards`). Since the r3.1 update the import also runs
+`ValidateBody` and the deferred-field comparison in the node's order (see `docs/P1_INCLUDABILITY_R3_RESULTS.md`);
+the table below is regenerated with it, so the `refuse_deferred_*` rows now refuse at import.
 
 Harness setup (the vectors leave it to each client):
 
@@ -111,11 +112,11 @@ mismatch not in `p1R2Known` fails the test and is listed in the log and the tabl
 | 4 | `refuse_tx_decode` | refuse | `tx_decode` | refuse/tx_decode | decode | refuse/tx_decode | PASS |
 | 5 | `refuse_tx_type_blob` | refuse | `tx_type` | refuse/tx_type | check | refuse/tx_type | PASS |
 | 6 | `refuse_tx_type_altsig` | refuse | `chain_id`, `tx_decode`, `tx_type` | refuse/tx_decode | decode | refuse/tx_decode | PASS |
-| 7 | `refuse_signature_y_parity_2` | refuse | `signature`, `tx_decode` | refuse/signature | check | refuse/import | PASS |
+| 7 | `refuse_signature_y_parity_2` | refuse | `signature`, `tx_decode` | refuse/signature | check | refuse/signature | PASS |
 | 8 | `refuse_tx_unknown_type_byte` | refuse | `tx_decode`, `tx_type` | refuse/tx_decode | decode | refuse/tx_decode | PASS |
 | 9 | `refuse_chain_id` | refuse | `chain_id` | refuse/chain_id | check | refuse/chain_id | PASS |
 | 10 | `refuse_legacy_without_chain_id` | refuse | `chain_id` | refuse/chain_id | check | accept | PASS |
-| 11 | `refuse_signature_high_s` | refuse | `signature` | refuse/signature | check | refuse/import | PASS |
+| 11 | `refuse_signature_high_s` | refuse | `signature` | refuse/signature | check | refuse/signature | PASS |
 | 12 | `accept_priority_fee_equal_fee_cap` | accept | - | accept | - | accept | PASS |
 | 13 | `refuse_priority_fee_above_fee_cap` | refuse | `priority_fee_above_fee_cap` | refuse/priority_fee_above_fee_cap | check | refuse/priority_fee_above_fee_cap | PASS |
 | 14 | `accept_fee_cap_equal_base_fee` | accept | - | accept | - | accept | PASS |
@@ -123,47 +124,47 @@ mismatch not in `p1R2Known` fails the test and is listed in the log and the tabl
 | 16 | `refuse_empty_authorization_list` | refuse | `empty_authorization_list` | refuse/empty_authorization_list | check | refuse/empty_authorization_list | PASS |
 | 17 | `accept_initcode_at_cap` | accept | - | accept | - | accept | PASS |
 | 18 | `refuse_initcode_over_cap` | refuse | `initcode_size` | refuse/initcode_size | check | refuse/initcode_size | PASS |
-| 19 | `refuse_nonce_max` | refuse | `nonce_max` | refuse/nonce_max | check | refuse/import | PASS |
+| 19 | `refuse_nonce_max` | refuse | `nonce_max` | refuse/nonce_max | check | refuse/nonce_max | PASS |
 | 20 | `accept_intrinsic_transfer_exact` | accept | - | accept | - | accept | PASS |
 | 21 | `refuse_intrinsic_transfer_short` | refuse | `floor_gas`, `intrinsic_gas` | refuse/intrinsic_gas | check | refuse/intrinsic_gas | PASS |
 | 22 | `accept_intrinsic_self_transfer_exact` | accept | - | accept | - | accept | PASS |
 | 23 | `refuse_intrinsic_self_transfer_short` | refuse | `floor_gas`, `intrinsic_gas` | refuse/intrinsic_gas | check | refuse/intrinsic_gas | PASS |
 | 24 | `accept_floor_gas_exact` | accept | - | accept | - | accept | PASS |
-| 25 | `refuse_floor_gas_short` | refuse | `floor_gas` | refuse/floor_gas | check | refuse/import | PASS |
+| 25 | `refuse_floor_gas_short` | refuse | `floor_gas` | refuse/floor_gas | check | refuse/floor_gas | PASS |
 | 26 | `accept_intrinsic_access_list_exact` | accept | - | accept | - | accept | PASS |
 | 27 | `refuse_intrinsic_access_list_short` | refuse | `intrinsic_gas` | refuse/intrinsic_gas | check | refuse/intrinsic_gas | PASS |
 | 28 | `accept_intrinsic_authorization_exact` | accept | - | accept | - | accept | PASS |
 | 29 | `refuse_intrinsic_authorization_short` | refuse | `intrinsic_gas` | refuse/intrinsic_gas | check | refuse/intrinsic_gas | PASS |
 | 30 | `accept_execution_gas_at_cap` | accept | - | accept | - | accept | PASS |
-| 31 | `refuse_execution_gas_over_cap` | refuse | `execution_gas_cap` | refuse/execution_gas_cap | check | refuse/import | PASS |
+| 31 | `refuse_execution_gas_over_cap` | refuse | `execution_gas_cap` | refuse/execution_gas_cap | check | refuse/execution_gas_cap | PASS |
 | 32 | `accept_block_gas_at_limit` | accept | - | accept | - | accept | PASS |
 | 33 | `refuse_block_gas_over_by_one` | refuse | `block_gas` | refuse/block_gas | check | accept | PASS |
 | 34 | `refuse_three_170m_transfers` | refuse | `block_gas` | refuse/block_gas | check | accept | PASS |
 | 35 | `accept_two_170m_one_140m` | accept | - | accept | - | accept | PASS |
 | 36 | `accept_relayed_authorization` | accept | - | accept | - | accept | PASS |
-| 37 | `refuse_authority_then_sender` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/import | PASS |
+| 37 | `refuse_authority_then_sender` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/nonce | PASS |
 | 38 | `refuse_sender_then_authority` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | accept | PASS |
 | 39 | `refuse_sender_then_authority_next_nonce` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | accept | PASS |
-| 40 | `refuse_self_sponsored_authorization` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/import | PASS |
+| 40 | `refuse_self_sponsored_authorization` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/nonce | PASS |
 | 41 | `refuse_self_sponsored_authorization_alone` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | accept | PASS |
 | 42 | `accept_unrecoverable_authorization_ignored` | accept | - | accept | - | accept | PASS |
-| 43 | `refuse_sender_with_code` | refuse | `sender_code` | refuse/sender_code | check | refuse/import | PASS |
+| 43 | `refuse_sender_with_code` | refuse | `sender_code` | refuse/sender_code | check | refuse/sender_code | PASS |
 | 44 | `refuse_delegated_sender` | refuse | `sender_code` | refuse/sender_code | check | accept | PASS |
 | 45 | `refuse_delegated_sender_second` | refuse | `sender_code` | refuse/sender_code | check | accept | PASS |
 | 46 | `accept_nonces_contiguous` | accept | - | accept | - | accept | PASS |
 | 47 | `accept_nonces_interleaved` | accept | - | accept | - | accept | PASS |
-| 48 | `refuse_nonce_gap_first` | refuse | `nonce` | refuse/nonce | check | refuse/import | PASS |
-| 49 | `refuse_nonce_too_low` | refuse | `nonce` | refuse/nonce | check | refuse/import | PASS |
-| 50 | `refuse_nonce_duplicate` | refuse | `nonce` | refuse/nonce | check | refuse/import | PASS |
-| 51 | `refuse_nonce_gap_later` | refuse | `nonce` | refuse/nonce | check | refuse/import | PASS |
-| 52 | `refuse_nonce_unknown_sender` | refuse | `balance`, `nonce` | refuse/nonce | check | refuse/import | PASS |
+| 48 | `refuse_nonce_gap_first` | refuse | `nonce` | refuse/nonce | check | refuse/nonce | PASS |
+| 49 | `refuse_nonce_too_low` | refuse | `nonce` | refuse/nonce | check | refuse/nonce | PASS |
+| 50 | `refuse_nonce_duplicate` | refuse | `nonce` | refuse/nonce | check | refuse/nonce | PASS |
+| 51 | `refuse_nonce_gap_later` | refuse | `nonce` | refuse/nonce | check | refuse/nonce | PASS |
+| 52 | `refuse_nonce_unknown_sender` | refuse | `balance`, `nonce` | refuse/nonce | check | refuse/nonce | PASS |
 | 53 | `accept_balance_exact` | accept | - | accept | - | accept | PASS |
-| 54 | `refuse_balance_one_wei_short` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
+| 54 | `refuse_balance_one_wei_short` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
 | 55 | `accept_balance_two_transactions_exact` | accept | - | accept | - | accept | PASS |
 | 56 | `refuse_balance_two_transactions_one_wei_short` | refuse | `balance` | refuse/balance | check | accept | PASS |
 | 57 | `accept_balance_worst_case_at_fee_cap` | accept | - | accept | - | accept | PASS |
-| 58 | `refuse_balance_worst_case_at_fee_cap` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
-| 59 | `refuse_fund_then_spend` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
+| 58 | `refuse_balance_worst_case_at_fee_cap` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
+| 59 | `refuse_fund_then_spend` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
 | 60 | `refuse_fund_then_spend_partial` | refuse | `balance` | refuse/balance | check | accept | PASS |
 | 61 | `accept_spend_then_receive` | accept | - | accept | - | accept | PASS |
 | 62 | `accept_binding_consistent` | accept | - | accept | - | accept | PASS |
@@ -188,11 +189,11 @@ mismatch not in `p1R2Known` fails the test and is listed in the log and the tabl
 | 81 | `refuse_header_link_base_fee` | refuse | `header_link` | refuse/header_link | check | refuse/header_link | PASS |
 | 82 | `refuse_payload_header` | refuse | `payload_header` | refuse/payload_header | payload | refuse/payload_header | PASS |
 | 83 | `refuse_committee_evidence` | refuse | `committee_evidence` | refuse/committee_evidence | committee (emulated) | refuse/committee_evidence | PASS |
-| 84 | `refuse_deferred_state_root` | refuse | `deferred_fields` | refuse/deferred_fields | check | accept | PASS |
-| 85 | `refuse_deferred_receipts_root` | refuse | `deferred_fields` | refuse/deferred_fields | check | accept | PASS |
-| 86 | `refuse_deferred_logs_bloom` | refuse | `deferred_fields` | refuse/deferred_fields | check | accept | PASS |
-| 87 | `refuse_deferred_gas_used` | refuse | `deferred_fields` | refuse/deferred_fields | check | accept | PASS |
-| 88 | `refuse_deferred_requests_hash` | refuse | `deferred_fields` | refuse/deferred_fields | check | accept | PASS |
+| 84 | `refuse_deferred_state_root` | refuse | `deferred_fields` | refuse/deferred_fields | check | refuse/deferred_fields | PASS |
+| 85 | `refuse_deferred_receipts_root` | refuse | `deferred_fields` | refuse/deferred_fields | check | refuse/deferred_fields | PASS |
+| 86 | `refuse_deferred_logs_bloom` | refuse | `deferred_fields` | refuse/deferred_fields | check | refuse/deferred_fields | PASS |
+| 87 | `refuse_deferred_gas_used` | refuse | `deferred_fields` | refuse/deferred_fields | check | refuse/deferred_fields | PASS |
+| 88 | `refuse_deferred_requests_hash` | refuse | `deferred_fields` | refuse/deferred_fields | check | refuse/deferred_fields | PASS |
 | 89 | `refuse_tx_root_dropped_tx` | refuse | `tx_root` | refuse/tx_root | check | refuse/tx_root | PASS |
 | 90 | `refuse_tx_root_added_tx` | refuse | `tx_root` | refuse/tx_root | check | refuse/tx_root | PASS |
 | 91 | `refuse_tx_root_reordered` | refuse | `tx_root` | refuse/tx_root | check | refuse/tx_root | PASS |
@@ -215,24 +216,24 @@ mismatch not in `p1R2Known` fails the test and is listed in the log and the tabl
 | 108 | `accept_high_s_authorization_of_a_sender` | accept | - | accept | - | accept | PASS |
 | 109 | `accept_parity_2_authorization_of_a_sender` | accept | - | accept | - | accept | PASS |
 | 110 | `accept_r_zero_authorization` | accept | - | accept | - | accept | PASS |
-| 111 | `refuse_balance_value_overflow` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
+| 111 | `refuse_balance_value_overflow` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
 | 112 | `refuse_balance_sum_overflow` | refuse | `balance` | refuse/balance | check | accept | PASS |
 | 113 | `accept_balance_max_fee_u128_max` | accept | - | accept | - | accept | PASS |
-| 114 | `refuse_balance_max_fee_u128_max` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
+| 114 | `refuse_balance_max_fee_u128_max` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
 | 115 | `refuse_tx_decode_fee_wider_than_128_bits` | refuse | `tx_decode` | refuse/tx_decode | check | refuse/tx_decode | PASS |
 | 116 | `refuse_tx_decode_fee_near_2_256_over_gas` | refuse | `tx_decode` | refuse/tx_decode | check | refuse/tx_decode | PASS |
-| 117 | `gov5_shape1_credit_to_fresh_account` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
-| 118 | `gov5_shape2_credit_from_underfunded_type4` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
-| 119 | `gov5_shape3_credit_to_payee_delegated_in_block` | refuse | `authority_is_sender`, `balance` | refuse/authority_is_sender | check | refuse/import | PASS |
-| 120 | `gov5_shape4_authority_then_sender` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/import | PASS |
-| 121 | `gov5_shape4_self_sponsored` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/import | PASS |
-| 122 | `gov5_shape5_gas_between_intrinsic_and_floor` | refuse | `floor_gas` | refuse/floor_gas | check | refuse/import | PASS |
-| 123 | `gov5_shape5_floor_over_cap` | refuse | `execution_gas_cap` | refuse/execution_gas_cap | check | refuse/import | PASS |
+| 117 | `gov5_shape1_credit_to_fresh_account` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
+| 118 | `gov5_shape2_credit_from_underfunded_type4` | refuse | `balance` | refuse/balance | check | refuse/balance | PASS |
+| 119 | `gov5_shape3_credit_to_payee_delegated_in_block` | refuse | `authority_is_sender`, `balance` | refuse/authority_is_sender | check | refuse/balance | PASS |
+| 120 | `gov5_shape4_authority_then_sender` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/nonce | PASS |
+| 121 | `gov5_shape4_self_sponsored` | refuse | `authority_is_sender` | refuse/authority_is_sender | check | refuse/nonce | PASS |
+| 122 | `gov5_shape5_gas_between_intrinsic_and_floor` | refuse | `floor_gas` | refuse/floor_gas | check | refuse/floor_gas | PASS |
+| 123 | `gov5_shape5_floor_over_cap` | refuse | `execution_gas_cap` | refuse/execution_gas_cap | check | refuse/execution_gas_cap | PASS |
 | 124 | `order_envelope_before_transaction` | refuse | `chain_id`, `fee_cap_below_base_fee` | refuse/chain_id | check | refuse/fee_cap_below_base_fee | PASS |
 | 125 | `order_transaction_lowest_index` | refuse | `fee_cap_below_base_fee`, `floor_gas`, `intrinsic_gas` | refuse/intrinsic_gas | check | refuse/intrinsic_gas | PASS |
 | 126 | `order_within_transaction` | refuse | `fee_cap_below_base_fee`, `priority_fee_above_fee_cap` | refuse/priority_fee_above_fee_cap | check | refuse/priority_fee_above_fee_cap | PASS |
 | 127 | `order_transaction_before_block_gas` | refuse | `block_gas`, `priority_fee_above_fee_cap` | refuse/block_gas | check | refuse/priority_fee_above_fee_cap | PASS |
-| 128 | `order_block_gas_before_state` | refuse | `block_gas`, `nonce` | refuse/block_gas | check | refuse/import | PASS |
-| 129 | `order_authority_before_state` | refuse | `authority_is_sender`, `nonce` | refuse/authority_is_sender | check | refuse/import | PASS |
-| 130 | `order_code_before_nonce` | refuse | `nonce`, `sender_code` | refuse/sender_code | check | refuse/import | PASS |
-| 131 | `order_state_before_balance` | refuse | `balance`, `nonce` | refuse/balance | check | refuse/import | PASS |
+| 128 | `order_block_gas_before_state` | refuse | `block_gas`, `nonce` | refuse/block_gas | check | refuse/nonce | PASS |
+| 129 | `order_authority_before_state` | refuse | `authority_is_sender`, `nonce` | refuse/authority_is_sender | check | refuse/nonce | PASS |
+| 130 | `order_code_before_nonce` | refuse | `nonce`, `sender_code` | refuse/sender_code | check | refuse/nonce | PASS |
+| 131 | `order_state_before_balance` | refuse | `balance`, `nonce` | refuse/balance | check | refuse/balance | PASS |
