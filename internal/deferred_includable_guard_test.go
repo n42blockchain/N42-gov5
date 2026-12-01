@@ -91,8 +91,10 @@ func TestDeferredCheckPassesWithTheTreeAtTheParent(t *testing.T) {
 	}
 }
 
-// A block this node has already applied is not re-checked: its senders' state
-// is the block's own post-state, where its transactions read as spent nonces.
+// A block this node has already applied is not checked against the live
+// state: its senders' state is the block's own post-state, where its
+// transactions read as spent nonces. Without transactions there is nothing to
+// read (TestDeferredCheckRechecksAnAppliedBlock covers the senders).
 func TestDeferredCheckSkipsABlockAlreadyApplied(t *testing.T) {
 	bc, _, child := guardChain(t, false) // the tree has moved on, as it has after applying
 	blk := block.NewBlock(child, nil)
