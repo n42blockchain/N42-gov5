@@ -1,13 +1,12 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM43 vote floor (interim rule). A validator that starts without its
-// consensus journal votes only when the operator gives --consensus.vote-floor:
-// the floor is that value, and the node casts no vote and makes no proposal
-// in a view at or below it. Without the flag it abstains -- it sends
-// Timeouts, never votes or proposes. The floor is journalled, so a restart
-// keeps it. Learning the floor from the network (W0) waits for a signed,
-// non-replayable status extension; gossip reports are replayable.
+// AM43 vote floor. A validator that starts without its consensus journal
+// casts no vote and makes no proposal in a view at or below its floor. The
+// floor comes from the operator (--consensus.vote-floor) or, on profile 1,
+// from V14-1 signed view reports (W0 + 2, view_report_service.go). Until one
+// of them gives it, the node abstains -- it sends Timeouts, never votes or
+// proposes. The floor is journalled, so a restart keeps it.
 
 package hotstuff
 
@@ -27,7 +26,7 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	}
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
-		"detail", "Timeouts only, no votes, no proposals; restart with --consensus.vote-floor <view> (AM43)")
+		"detail", "Timeouts only, no votes, no proposals, until 2f+1 signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)")
 }
 
 // RestoreVoteFloor reinstates a journalled floor (AM43): an established

@@ -614,10 +614,13 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
-	voteStoreClose    sync.Once
-	engine            *HotStuff
-	p2p               P2PPublisher
-	db                kv.RwDB
+	// viewReportMinFloor is CP1's q + 2 on a datadir started from a
+	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
+	viewReportMinFloor ViewNumber
+	voteStoreClose     sync.Once
+	engine             *HotStuff
+	p2p                P2PPublisher
+	db                 kv.RwDB
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -806,6 +809,9 @@ func (s *Service) Start() error {
 
 	// Register Rotor relay stream handler for direct validator messaging.
 	s.setupRotorStreamHandler()
+
+	// V14-1: serve view reports; request them while abstaining (AM43).
+	s.startViewReports()
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -2648,8 +2654,8 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
 // (or abstention), raised by the operator floor, never lowered by it; with
-// no journal and no operator floor the node abstains (interim rule: no
-// network floor source until a signed status extension exists).
+// no journal and no operator floor the node abstains until V14-1 signed
+// view reports give it W0 + 2 (startViewReports).
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4).
 func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
@@ -2677,6 +2683,31 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		return fmt.Errorf("journal AM43 vote floor: %w", err)
 	}
 	return nil
+}
+
+// startViewReports serves V14-1 view reports on a profile-1 member, and,
+// while the engine abstains (AM43), runs the requester rounds until a floor
+// is journalled. A transport without the protocol keeps the v1.3 behaviour.
+func (s *Service) startViewReports() {
+	net, ok := s.p2p.(ViewReportNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil {
+		return
+	}
+	if _, _, _, err := ce.ViewReportParams(); err != nil {
+		return
+	}
+	net.ServeViewReports(NewViewReportServer(ce, 0).Serve)
+	if _, pending := ce.VoteFloor(); !pending {
+		return
+	}
+	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give the vote floor (V14-1)",
+		"minFloor", s.viewReportMinFloor)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor})
+	}()
 }
 
 // NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
