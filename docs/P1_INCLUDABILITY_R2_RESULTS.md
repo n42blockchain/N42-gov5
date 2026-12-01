@@ -92,8 +92,11 @@ GOTOOLCHAIN=local TMPDIR=/data/blockchain/gov5-work/tmp/inclr2 GOTMPDIR=/data/bl
 N42_P1_INCL_VECTORS=/abs/path/p1_includability_vectors_r3.json \
 N42_P1_INCL_VECTORS_SHA256=<published sha256> \
 N42_P1_INCL_RESULTS_MD=/abs/path/results.md \
-go test -count=1 -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ -run TestP1IncludabilityVectorsR2 -v
+go test -count=1 -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ -run TestP1IncludabilityVectorsR3 -v
 ```
+
+Since round 3 the overrides apply to `TestP1IncludabilityVectorsR3` (the newest round); `TestP1IncludabilityVectorsR2`
+always runs its pinned file. Round 3 results: `docs/P1_INCLUDABILITY_R3_RESULTS.md`.
 
 Schema `n42-p1-includability-vectors-2` or later is accepted. With an override the count pins are off, and every
 mismatch not in `p1R2Known` fails the test and is listed in the log and the table.
