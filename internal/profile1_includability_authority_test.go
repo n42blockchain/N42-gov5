@@ -4,6 +4,7 @@
 package internal
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 			isoundSetCode(t, r, bKey, 0, bAddr, uint256.NewInt(0), setCodeGas, isoundAuth(t, r, aKey, 0, delegate)),
 			isoundDynamic(t, r, aKey, 0, bAddr, uint256.NewInt(1), 21_000, nil),
 		}
-		refusedAndFails(t, r, txs, "is an authority of an earlier authorization", 1, ErrNonceTooLow)
+		refusedAndFails(t, r, txs, "is an authority of an earlier authorization", ErrProfile1AuthorityIsSender, 1, ErrNonceTooLow)
 	})
 	t.Run("self-sponsored authorization: refused, import fails", func(t *testing.T) {
 		r, _ := newV3Runner(t, alloc)
@@ -54,7 +55,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 			isoundSetCode(t, r, aKey, 0, bAddr, uint256.NewInt(0), setCodeGas, isoundAuth(t, r, aKey, 1, delegate)),
 			isoundDynamic(t, r, aKey, 1, bAddr, uint256.NewInt(1), 21_000, nil),
 		}
-		refusedAndFails(t, r, txs, "is a sender in the block", 1, ErrNonceTooLow)
+		refusedAndFails(t, r, txs, "is a sender in the block", ErrProfile1AuthorityIsSender, 1, ErrNonceTooLow)
 	})
 	t.Run("authority tx then authorization: refused, import succeeds", func(t *testing.T) {
 		r, _ := newV3Runner(t, alloc)
@@ -63,7 +64,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 			isoundSetCode(t, r, bKey, 0, bAddr, uint256.NewInt(0), setCodeGas, isoundAuth(t, r, aKey, 1, delegate)),
 		}
 		hdr := isoundHeader(r)
-		if err := isoundCheck(r, hdr, txs); err == nil || !strings.Contains(err.Error(), "authority") {
+		if err := isoundCheck(r, hdr, txs); err == nil || !errors.Is(err, ErrProfile1AuthorityIsSender) {
 			t.Fatalf("check: %v, want the authority refusal", err)
 		}
 		if _, idx, err, ibs := isoundImport(r, hdr, txs); idx != -1 {
@@ -81,7 +82,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 		hdr := isoundHeader(r)
 		err := isoundCheck(r, hdr, txs)
 		t.Logf("check: %v", err)
-		if err == nil || !strings.Contains(err.Error(), "authority") {
+		if err == nil || !errors.Is(err, ErrProfile1AuthorityIsSender) {
 			t.Fatalf("check: %v, want the authority refusal", err)
 		}
 		if _, idx, err, _ := isoundImport(r, hdr, txs); idx != -1 {
@@ -95,7 +96,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 			isoundDynamic(t, r, aKey, 0, bAddr, uint256.NewInt(1), 21_000, nil),
 		}
 		hdr := isoundHeader(r)
-		if err := isoundCheck(r, hdr, txs); err == nil || !strings.Contains(err.Error(), "authority") {
+		if err := isoundCheck(r, hdr, txs); err == nil || !errors.Is(err, ErrProfile1AuthorityIsSender) {
 			t.Fatalf("check: %v, want the authority refusal", err)
 		}
 		if _, idx, err, ibs := isoundImport(r, hdr, txs); idx != -1 {
@@ -116,7 +117,7 @@ func TestP1AuthorizationBumpsSenderNonce(t *testing.T) {
 			isoundDynamic(t, r, aKey, 0, bAddr, uint256.NewInt(1), 21_000, nil),
 		}
 		hdr := isoundHeader(r)
-		if err := isoundCheck(r, hdr, txs); err == nil || !strings.Contains(err.Error(), "authority") {
+		if err := isoundCheck(r, hdr, txs); err == nil || !errors.Is(err, ErrProfile1AuthorityIsSender) {
 			t.Fatalf("check: %v, want the authority refusal", err)
 		}
 		if _, idx, err, _ := isoundImport(r, hdr, txs); idx != -1 {
