@@ -42,6 +42,32 @@ type JoinCertificate struct {
 	AggregateSignature []byte
 }
 
+// JC refusals: one sentinel per rule, so a caller (and the cross-client
+// vector test) maps a refusal to its check by errors.Is, not by text. The
+// texts follow the n42-rs generator (decode_jc).
+var (
+	ErrJCTruncated    = errors.New("JC: truncated")
+	ErrJCNoGroup      = errors.New("JC: no group")
+	ErrJCViewsOrder   = errors.New("JC: views not ascending")
+	ErrJCEmptyGroup   = errors.New("JC: empty group")
+	ErrJCDuplicate    = errors.New("JC: duplicate signer")
+	ErrJCSignersOrder = errors.New("JC: signers not ascending")
+	ErrJCTrailing     = errors.New("JC: trailing bytes")
+	ErrJCCount        = errors.New("JC: entry count is not f+1")
+	ErrJCNonMember    = errors.New("JC: signer not a member")
+	ErrJCViewZero     = errors.New("JC: view 0")
+	ErrJCAggregate    = errors.New("JC aggregate")
+)
+
+// jcCountError is ErrJCCount with the generator's text
+// ("JC: <k> entries, needs f+1 = <need>").
+type jcCountError struct{ got, need int }
+
+func (e *jcCountError) Error() string {
+	return fmt.Sprintf("JC: %d entries, needs f+1 = %d", e.got, e.need)
+}
+func (e *jcCountError) Unwrap() error { return ErrJCCount }
+
 // jcAggregateSize is the length of the JC's aggregate (a compressed G2 point).
 const jcAggregateSize = 96
 
@@ -145,14 +171,14 @@ func DecodeJC(b []byte, n int) (*JoinCertificate, error) {
 		return nil, err
 	}
 	if need := JCEntriesFor(n); len(jc.Entries) != need {
-		return nil, fmt.Errorf("JC: %d entries, needs f+1 = %d", len(jc.Entries), need)
+		return nil, &jcCountError{got: len(jc.Entries), need: need}
 	}
 	for _, e := range jc.Entries {
 		if int(e.Signer) >= n {
-			return nil, errors.New("JC: signer not a member")
+			return nil, ErrJCNonMember
 		}
 		if e.View == 0 {
-			return nil, errors.New("JC: view 0")
+			return nil, ErrJCViewZero
 		}
 	}
 	return jc, nil
@@ -162,7 +188,7 @@ func DecodeJC(b []byte, n int) (*JoinCertificate, error) {
 // count, membership) and the view-0 check: the journal stores a JC this
 // node formed and re-reads it with the layout rules only.
 func decodeJCLayout(b []byte) (*JoinCertificate, error) {
-	errTruncated := errors.New("JC: truncated")
+	errTruncated := ErrJCTruncated
 	at := 0
 	u16 := func() (uint16, bool) {
 		if len(b)-at < 2 {
@@ -177,7 +203,7 @@ func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 		return nil, errTruncated
 	}
 	if groups == 0 {
-		return nil, errors.New("JC: no group")
+		return nil, ErrJCNoGroup
 	}
 	seen := make(map[uint16]struct{})
 	var entries []JoinCertEntry
@@ -189,7 +215,7 @@ func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 		view := binary.LittleEndian.Uint64(b[at:])
 		at += 8
 		if g > 0 && view <= lastView {
-			return nil, errors.New("JC: views not ascending")
+			return nil, ErrJCViewsOrder
 		}
 		lastView = view
 		count, ok := u16()
@@ -197,7 +223,7 @@ func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 			return nil, errTruncated
 		}
 		if count == 0 {
-			return nil, errors.New("JC: empty group")
+			return nil, ErrJCEmptyGroup
 		}
 		for i := 0; i < int(count); i++ {
 			signer, ok := u16()
@@ -205,10 +231,10 @@ func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 				return nil, errTruncated
 			}
 			if _, dup := seen[signer]; dup {
-				return nil, errors.New("JC: duplicate signer")
+				return nil, ErrJCDuplicate
 			}
 			if i > 0 && signer < uint16(entries[len(entries)-1].Signer) {
-				return nil, errors.New("JC: signers not ascending")
+				return nil, ErrJCSignersOrder
 			}
 			seen[signer] = struct{}{}
 			entries = append(entries, JoinCertEntry{Signer: ValidatorIndex(signer), View: view})
@@ -218,7 +244,7 @@ func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 		return nil, errTruncated
 	}
 	if len(b)-at != jcAggregateSize {
-		return nil, errors.New("JC: trailing bytes")
+		return nil, ErrJCTrailing
 	}
 	return &JoinCertificate{Entries: entries, AggregateSignature: append([]byte(nil), b[at:]...)}, nil
 }
@@ -237,7 +263,7 @@ func VerifyJC(id H2V4ChainIdentity, vs *ValidatorSet, jc *JoinCertificate) error
 	}
 	sig, err := bls.SignatureFromBytes(jc.AggregateSignature)
 	if err != nil {
-		return fmt.Errorf("JC aggregate: %v", err)
+		return fmt.Errorf("%w: %v", ErrJCAggregate, err)
 	}
 	byView := make(map[ViewNumber][]common.PublicKey)
 	var views []ViewNumber
@@ -259,7 +285,7 @@ func VerifyJC(id H2V4ChainIdentity, vs *ValidatorSet, jc *JoinCertificate) error
 	}
 	notePairingCheck()
 	if !bls.AggregateVerifyMessages(sig, pks, msgs) {
-		return errors.New("JC aggregate")
+		return ErrJCAggregate
 	}
 	return nil
 }
