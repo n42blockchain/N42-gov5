@@ -32,6 +32,7 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
 // ---------------------------------------------------------------------------
@@ -723,14 +724,14 @@ func TestV14DraftViewReport(t *testing.T) {
 	if _, err := f.checkViewReport(accept, nonce, 2); !errors.Is(err, errV14Member) {
 		t.Errorf("own reply: expected check 2, got %v", err)
 	}
-	// gov5's codec decodes a padding-bit or trailing-byte QC; only the
-	// draft's re-encode compare refuses it (rs's codec refuses at decode).
-	if q, err := DecodeQC(padded); err != nil || fmt.Sprint(q.Signers) != fmt.Sprint(v14Signers(0, 1, 2)) {
-		t.Errorf("gov5 DecodeQC on the padding-bit cert: %v (expected it to decode)", err)
+	// gov5's codec refuses a padding-bit or trailing-byte QC at decode, as
+	// rs's codec does (canonical-encoding MUST).
+	if _, err := DecodeQC(padded); !errors.Is(err, ErrNonCanonicalCert) {
+		t.Errorf("gov5 DecodeQC on the padding-bit cert: %v, want ErrNonCanonicalCert", err)
 	}
 	trail := append(append([]byte(nil), qc40...), 0xee)
-	if _, err := DecodeQC(trail); err != nil {
-		t.Errorf("gov5 DecodeQC on a cert with a trailing byte: %v (expected it to decode)", err)
+	if _, err := DecodeQC(trail); !errors.Is(err, sync_pb.ErrTrailingBytes) {
+		t.Errorf("gov5 DecodeQC on a cert with a trailing byte: %v, want ErrTrailingBytes", err)
 	}
 	if _, err := f.checkViewReport(f.signReport(2, nonce, 2, 41, 1, zero, trail).encode(), nonce, 99); !errors.Is(err, errV14Cert) {
 		t.Errorf("trailing-byte cert signed by m: expected check 4, got %v", err)
