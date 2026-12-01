@@ -80,7 +80,16 @@ func pqCheck(t *testing.T, plain, tree pqState) *PlainQMDBReport {
 		}
 		var err error
 		report, err = VerifyPlainQMDB(tx, rc.Tree(), 4)
-		return err
+		if err != nil {
+			return err
+		}
+		// The persisted tree, reloaded, gives the same verdict.
+		at, err := VerifyPlainQMDBAt(tx, 4)
+		if err != nil {
+			return err
+		}
+		require.Equal(t, report, at, "VerifyPlainQMDBAt on the persisted tree")
+		return nil
 	}))
 	return report
 }
