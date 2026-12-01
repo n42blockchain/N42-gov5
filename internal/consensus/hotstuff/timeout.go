@@ -11,6 +11,7 @@ package hotstuff
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -475,6 +476,35 @@ func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
 	e.adoptTimeoutHighQC(timeout)
 }
 
+// formJoinCertLocked forms the JC of a weak-sync join to targetView from
+// the verified future Timeouts held (e.futureTimeouts): the f + 1 senders
+// at the highest views (f = ⌊(n - 1)/3⌋, ties by sender), whose lowest view
+// is targetView, so JC.view = targetView - 1. Caller must hold e.mu.
+func (e *ConsensusEngine) formJoinCertLocked(targetView ViewNumber) (*JoinCertificate, error) {
+	need := JCEntriesFor(int(e.validatorSet().Len()))
+	held := make([]*TimeoutMessage, 0, len(e.futureTimeouts))
+	for _, observed := range e.futureTimeouts {
+		held = append(held, observed)
+	}
+	if len(held) < need {
+		return nil, fmt.Errorf("%d future timeouts, a JC needs %d", len(held), need)
+	}
+	sort.Slice(held, func(i, j int) bool {
+		if held[i].View != held[j].View {
+			return held[i].View > held[j].View
+		}
+		return held[i].Sender < held[j].Sender
+	})
+	jc, err := FormJC(held[:need])
+	if err != nil {
+		return nil, err
+	}
+	if jc.View()+1 != targetView {
+		return nil, fmt.Errorf("JC of view %d does not enter view %d", jc.View(), targetView)
+	}
+	return jc, nil
+}
+
 // handleFutureViewTimeout handles a timeout from a future view.
 //
 // A single raw future timeout is not enough to advance: one Byzantine
@@ -556,9 +586,27 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		}
 	}
 
+	// V14-1 (JC amendment): the join's certificate. The f + 1 Timeouts it
+	// joins on (the top f + 1 senders, so min(view_i) = targetView) become a
+	// JC of targetView - 1, held before the view is entered: advanceToView
+	// journals the view entry with it, and the Timeout(targetView) record
+	// below follows, both before anything signed in targetView is sent.
+	// Outside profile 1 (V14-1 does not apply) a join without a JC goes on
+	// as before.
+	jc, err := e.formJoinCertLocked(targetView)
+	switch {
+	case err == nil:
+		e.keepJoinCertLocked(jc)
+	case e.profile1():
+		log.Warn("hotstuff: weak-sync join refused, no join certificate", "targetView", targetView, "err", err)
+		return nil
+	default:
+		log.Debug("hotstuff: weak-sync join without a join certificate", "targetView", targetView, "err", err)
+	}
+
 	log.Warn("f+1 future timeouts observed; advancing weak synchronizer",
 		"currentView", currentView, "targetView", targetView,
-		"observed", len(views), "required", threshold, "targetRank", threshold)
+		"observed", len(views), "required", threshold, "targetRank", threshold, "jc", jc != nil)
 	if err := e.advanceToView(targetView); err != nil {
 		return err
 	}
