@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -168,7 +169,11 @@ func main() {
 			return qmdb.WritePortableSnapshotV2(w, metadata, computer.Tree(), tx)
 		}
 		if tombstone {
-			return qmdb.WritePortableSnapshotTombstone(w, metadata, computer.Tree(), tx)
+			n, st, err := qmdb.WritePortableSnapshotTombstoneStats(w, metadata, computer.Tree(), tx)
+			if err == nil {
+				reportTombstoneStats(st)
+			}
+			return n, err
 		}
 		return qmdb.WritePortableSnapshot(w, metadata, source)
 	})
@@ -186,6 +191,17 @@ func main() {
 	}
 	fmt.Printf("exported chain_id=%d genesis=%x block=%d hash=%x root=%x slots=%d live=%d bytes=%d to %s\n",
 		metadata.ChainID, metadata.GenesisHash, blockNumber, blockHash, root, metadata.NextSlot, computer.Tree().LiveCount(), written, *outputPath)
+}
+
+// reportTombstoneStats prints the tombstone export's statistics on stderr,
+// once as text and once as a JSON line.
+func reportTombstoneStats(st *qmdb.TombstoneStats) {
+	fmt.Fprintf(os.Stderr, "tombstone stats: twigs=%d kind3=%d partly_dead=%d fully_live=%d trailing_partial=%d dead_slots=%d (twig_nodes=%d leaf_store=%d row_hash=%d) live=%d total_slots=%d bytes kind1=%d kind2=%d kind3=%d\n",
+		st.Twigs, st.DeadTwigRecords, st.PartlyDeadTwigs, st.FullyLiveTwigs, st.TrailingPartial, st.DeadSlotsWritten(),
+		st.DeadFromNodes, st.DeadFromLeafBlob, st.DeadFromRowHash, st.LiveSlots, st.TotalSlots, st.Kind1Bytes, st.Kind2Bytes, st.Kind3Bytes)
+	if js, err := json.Marshal(st); err == nil {
+		fmt.Fprintf(os.Stderr, "%s\n", js)
+	}
 }
 
 func writeAtomic(path string, write func(io.Writer) (int64, error)) (int64, error) {
