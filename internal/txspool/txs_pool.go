@@ -629,9 +629,19 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if !pool.eip1559 && tx.Type() == transaction.DynamicFeeTxType {
 		return internal.ErrTxTypeNotSupported
 	}
+	// Profile 1 holds every fee field in 128 bits (tx_decode); block
+	// validity and the vote check refuse a wider one, so the pool does too.
+	if err := internal.CheckProfile1FeeWidth(pool.chainconfig, tx); err != nil {
+		return err
+	}
 	// Standard Profile 1 admits types 0, 1, 2 and 4 only; block validity
 	// refuses the rest, so the pool (and the ingest, which feeds it) does too.
 	if err := internal.CheckProfile1TxType(pool.chainconfig, tx.Type()); err != nil {
+		return err
+	}
+	// Profile 1 refuses a legacy transaction without a chain id, as the
+	// builder and the vote check do.
+	if err := internal.CheckProfile1Protected(pool.chainconfig, tx); err != nil {
 		return err
 	}
 	gasPrice := tx.GasPrice()

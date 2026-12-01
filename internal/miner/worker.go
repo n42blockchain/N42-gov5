@@ -2394,6 +2394,32 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		return nil
 	}
 
+	// Under deferred execution followers vote for a block only if it passes
+	// the includability check (internal.CheckDeferredBlock): declared gas
+	// limits summed against the header's, parent nonces, every transaction's
+	// worst-case cost against the parent balance plus credit received before
+	// the sender's first transaction. Execution admits by other rules
+	// (EIP-8037 two-dimension gas on USED gas, a balance refunded or credited
+	// mid-block), so a block packed by execution alone can be one no
+	// follower votes for. Admit each transaction through the same check
+	// first; incl is nil (no-op) on other chains. Read the parent post-state
+	// below the recorder, as the stale trim does.
+	var incl *internal.DeferredIncludability
+	if !fillIncludabilityOff {
+		incl = internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
+	}
+	commitChecked := func(txn *transaction.Transaction) error {
+		adm, err := incl.Check(txn)
+		if err != nil {
+			return err
+		}
+		if err := commitTx(txn); err != nil {
+			return err
+		}
+		incl.Take(adm)
+		return nil
+	}
+
 	blockNumber := headerNumber.Uint64()
 
 	// Phase 1: Execute MEV bundles at block top (highest-paying first).
@@ -2426,6 +2452,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			startTxCount := len(env.txs)
 			startReceiptCount := len(env.receipts)
 			startTCount := env.tcount
+			inclSnap := incl.Snapshot()
 			balSnap := 0
 			if balCap != nil {
 				balSnap = balCap.Snapshot()
@@ -2433,7 +2460,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			bundleOk := true
 
 			for _, tx := range bundle.Txs {
-				err := commitTx(tx)
+				err := commitChecked(tx)
 				if err != nil {
 					if bundle.IsRevertAllowed(tx.Hash()) {
 						continue // Allowed to fail
@@ -2455,6 +2482,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				env.txs = env.txs[:startTxCount]
 				env.receipts = env.receipts[:startReceiptCount]
 				env.tcount = startTCount
+				incl.RevertToSnapshot(inclSnap)
 				if balCap != nil {
 					balCap.RevertToSnapshot(balSnap)
 				}
@@ -2543,6 +2571,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			tPickP := time.Now()
 			budget := env.gasPool.Gas()
+			// The executor may drop candidates afterwards; every rule of the
+			// check is monotone (a subset of what it accepts passes too),
+			// provided a dropped nonce fails its sender's later candidates.
+			pincl := internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
 			candidates := make([]*transaction.Transaction, 0, estCap)
 			for {
 				tx := txSet.Peek()
@@ -2556,7 +2588,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					}
 					continue
 				}
-				if internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+				if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
+					internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
 					txSet.Pop() // invalid on a Profile-1 chain: never packed
 					continue
 				}
@@ -2568,6 +2601,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					txSet.Pop() // packSkipAccount, or unencodable: skip the account
 					continue
 				}
+				adm, ierr := pincl.Check(tx)
+				if ierr != nil {
+					if errors.Is(ierr, internal.ErrNonceTooLow) {
+						txSet.Shift()
+					} else {
+						txSet.Pop()
+					}
+					continue
+				}
+				pincl.Take(adm)
 				sizeLimiter.add(txSize)
 				budget -= tx.Gas()
 				candidates = append(candidates, tx)
@@ -2579,6 +2622,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			markReadLogDiverged(ibs)
 			tRun := time.Now()
 			included, receipts, usedGas, failed, perr := bc.BuildParallel(header, candidates, ibs, internal.GetHashFn(header, getHeader))
+			if perr == nil && failed > 0 && w.chainConfig.IsDeferredExecution(header.Time) {
+				// Diagnostic: the pick admitted every candidate by the vote
+				// check; a dropped one must not have broken it.
+				if cerr := internal.CheckDeferredTxs(w.chainConfig, header, included, staleTrimReader(env, ibs)); cerr != nil {
+					log.Error("miner: parallel fill dropped candidates and the block fails the deferred vote check", "failed", failed, "err", cerr)
+				}
+			}
 			if perr == nil {
 				env.txs = append(env.txs, included...)
 				env.receipts = append(env.receipts, receipts...)
@@ -2631,7 +2681,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// the difference is the whole diagnosis.
 	priceOut := 0
 	// Why accounts left the set (round 28: a 10k pack from a 449k pool).
-	var popGas, popNonceHigh, skipNonceLow, popOther int
+	var popGas, popNonceHigh, skipNonceLow, popOther, popIncl int
 	lookupWait0 := commitment.QMDBLookupWaitNanos()
 	// fillTx phase accumulators — see the breakdown log below the loop.
 	var dPick, dCommit, dHeap time.Duration
@@ -2656,7 +2706,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			break
 		}
 
-		if internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+		if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
+			internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
 			// Invalid on a Profile-1 chain (block validity refuses it): skip
 			// the account without executing it, as the parallel fill does.
 			txSet.Pop()
@@ -2683,7 +2734,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		tExec := time.Now()
 		dPick += tExec.Sub(tSpan)
 
-		err := commitTx(tx)
+		adm, err := incl.Check(tx)
+		if err != nil {
+			if fillRefusalHook != nil {
+				fillRefusalHook(tx, len(env.txs), err)
+			}
+		} else if err = commitTx(tx); err == nil {
+			incl.Take(adm)
+		} else if fillExecRefusalHook != nil {
+			fillExecRefusalHook(tx, len(env.txs), err)
+		}
 		dCommit += time.Since(tExec)
 		tShift := time.Now()
 		switch {
@@ -2694,6 +2754,12 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		case errors.Is(err, internal.ErrGasLimitReached):
 			popGas++
 			txSet.Pop() // Skip this account entirely
+		case errors.Is(err, internal.ErrDeferredNotIncludable):
+			// A block carrying it fails the deferred vote check (worst-case
+			// cost over the parent balance, sender with code, ...); its
+			// later nonces are gated behind it.
+			popIncl++
+			txSet.Pop()
 		case errors.Is(err, internal.ErrNonceTooHigh):
 			popNonceHigh++
 			txSet.Pop() // Nonce gap, skip account
@@ -2735,7 +2801,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	if env.tcount > 1000 {
 		log.Info("miner: fillTx breakdown", "pendingAccts", len(pending), "pendingRawAccts", pendingRawAccts, "pendingTxs", pendingTxs, "priceOut", priceOut,
 			"pendingSnapshot", dPending, "trim", dTrim,
-			"popGas", popGas, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow, "staleTrimmed", staleTrimmed, "popOther", popOther, "lookupWait", lookupWait,
+			"popGas", popGas, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow, "staleTrimmed", staleTrimmed, "popOther", popOther, "popIncl", popIncl, "lookupWait", lookupWait,
 			"txs", env.tcount, "pick", dPick, "commit", dCommit, "heap", dHeap)
 	}
 
@@ -2753,6 +2819,18 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// transactions. Once the fork is active the header field is mandatory.
 	return nil
 }
+
+// Test hooks of the deferred includability admission (fillTransactions):
+// fillIncludabilityOff skips the check (the unfixed builder), and
+// fillRefusalHook sees every transaction the check refused with the number
+// of transactions packed before it; fillExecRefusalHook sees every
+// transaction the check accepted and execution then refused. Never set
+// outside tests.
+var (
+	fillIncludabilityOff bool
+	fillRefusalHook      func(tx *transaction.Transaction, at int, err error)
+	fillExecRefusalHook  func(tx *transaction.Transaction, at int, err error)
+)
 
 // buildTimestamp is the timestamp prepareWork stamps on a child of a parent
 // at parentTime when the build was triggered at now (unix seconds, floored).

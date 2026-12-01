@@ -146,6 +146,7 @@ func v3Key(t *testing.T) (*ecdsa.PrivateKey, types.Address) {
 // QMDB root computer carried from the genesis.
 type v3Runner struct {
 	t        *testing.T
+	db       kv.RwDB
 	cfg      *params.ChainConfig
 	tx       kv.RwTx
 	rc       *commitment.QMDBRootComputer
@@ -224,6 +225,7 @@ func newV3RunnerFrom(t *testing.T, g *conf.Genesis) (*v3Runner, types.Hash) {
 	cfg := g.Config
 	r := &v3Runner{
 		t:        t,
+		db:       db,
 		cfg:      cfg,
 		rc:       rc,
 		parent:   genesis.Header().(*block.Header),

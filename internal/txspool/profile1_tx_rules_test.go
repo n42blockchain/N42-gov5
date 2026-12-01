@@ -99,3 +99,83 @@ func TestValidateTx_Profile1InitCodeCap(t *testing.T) {
 		})
 	}
 }
+
+// The pool of a Profile-1 chain refuses a legacy transaction without a
+// chain id at admission; a protected one is not refused for that reason,
+// and outside the profile neither is.
+func TestValidateTx_Profile1RefusesUnprotectedLegacy(t *testing.T) {
+	profile1, outside := profile1PoolConfigs()
+	key, from := generateTestKey()
+	legacy := func(s transaction.Signer) *transaction.Transaction {
+		tx, err := transaction.SignTx(transaction.NewTx(&transaction.LegacyTx{GasPrice: uint256.NewInt(10), Gas: 21_000,
+			To: &from, Value: uint256.NewInt(0)}), s, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.SetFrom(from)
+		return tx
+	}
+	unprotected := legacy(transaction.HomesteadSigner{})
+	protected := legacy(transaction.NewEIP155Signer(profile1.ChainID))
+	pool := g49NewValidationPool()
+	pool.currentState.(*mockReadState).balances[from] = new(uint256.Int).Lsh(uint256.NewInt(1), 100)
+	pool.chainconfig = profile1
+	if err := pool.validateTx(unprotected, true, nil); !errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("profile 1, unprotected: err = %v, want ErrProfile1Unprotected", err)
+	}
+	if err := pool.validateTx(protected, true, nil); errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("profile 1, protected: err = %v", err)
+	}
+	pool.chainconfig = outside
+	if err := pool.validateTx(unprotected, true, nil); errors.Is(err, internal.ErrProfile1Unprotected) {
+		t.Fatalf("outside the profile: err = %v", err)
+	}
+}
+
+// The pool of a Profile-1 chain refuses a transaction whose fee field is
+// wider than 128 bits (2^128) and does not refuse 2^128 - 1 for its width;
+// outside the profile the width is not refused.
+func TestValidateTx_Profile1RefusesWideFee(t *testing.T) {
+	profile1, outside := profile1PoolConfigs()
+	key, from := generateTestKey()
+	over := new(uint256.Int).Lsh(uint256.NewInt(1), 128)
+	atMax := new(uint256.Int).Sub(over, uint256.NewInt(1))
+	signer := transaction.LatestSignerForChainID(profile1.ChainID)
+	build := map[string]func(v *uint256.Int) transaction.TxData{
+		"legacy gasPrice": func(v *uint256.Int) transaction.TxData {
+			return &transaction.LegacyTx{GasPrice: v, Gas: 21_000, To: &from, Value: uint256.NewInt(0)}
+		},
+		"2930 gasPrice": func(v *uint256.Int) transaction.TxData {
+			return &transaction.AccessListTx{ChainID: uint256.MustFromBig(profile1.ChainID), GasPrice: v, Gas: 21_000, To: &from, Value: uint256.NewInt(0)}
+		},
+		"1559 maxFeePerGas": func(v *uint256.Int) transaction.TxData {
+			return &transaction.DynamicFeeTx{ChainID: uint256.MustFromBig(profile1.ChainID), GasTipCap: uint256.NewInt(1), GasFeeCap: v, Gas: 21_000, To: &from, Value: uint256.NewInt(0)}
+		},
+		"1559 maxPriorityFeePerGas": func(v *uint256.Int) transaction.TxData {
+			return &transaction.DynamicFeeTx{ChainID: uint256.MustFromBig(profile1.ChainID), GasTipCap: v, GasFeeCap: atMax.Clone(), Gas: 21_000, To: &from, Value: uint256.NewInt(0)}
+		},
+	}
+	for name, b := range build {
+		sign := func(v *uint256.Int) *transaction.Transaction {
+			tx, err := transaction.SignTx(transaction.NewTx(b(v)), signer, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.SetFrom(from)
+			return tx
+		}
+		pool := g49NewValidationPool()
+		pool.currentState.(*mockReadState).balances[from] = new(uint256.Int).Lsh(uint256.NewInt(1), 200)
+		pool.chainconfig = profile1
+		if err := pool.validateTx(sign(over), true, nil); !errors.Is(err, internal.ErrProfile1FeeWidth) {
+			t.Fatalf("%s: profile 1, 2^128: err = %v, want ErrProfile1FeeWidth", name, err)
+		}
+		if err := pool.validateTx(sign(atMax), true, nil); errors.Is(err, internal.ErrProfile1FeeWidth) {
+			t.Fatalf("%s: profile 1, 2^128-1: err = %v", name, err)
+		}
+		pool.chainconfig = outside
+		if err := pool.validateTx(sign(over), true, nil); errors.Is(err, internal.ErrProfile1FeeWidth) {
+			t.Fatalf("%s: outside the profile: err = %v", name, err)
+		}
+	}
+}

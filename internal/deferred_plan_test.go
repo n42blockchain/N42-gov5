@@ -13,10 +13,12 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -105,12 +107,18 @@ func signTo(t *testing.T, key *ecdsa.PrivateKey, nonce uint64, to types.Address,
 	return signed
 }
 
-// A block that pays an account and then spends from it is includable: the
-// payment lands before the spend when the block executes. The plan records
-// what the block pays a sender BEFORE its first transaction, so the balance
-// check can add it (35zzx aborted a round on exactly this shape -- the
-// generators fund a sender and it submits in the same block).
-func TestDeferredTxPlanCreditsEarlierPaymentsInTheBlock(t *testing.T) {
+// absentReader reads every account as absent (a parent where no sender
+// holds anything).
+type absentReader struct{ state.StateReader }
+
+func (absentReader) ReadAccountData(types.Address) (*account.StateAccount, error) { return nil, nil }
+
+// A payment earlier in the block does not pay for its recipient's own
+// transaction: the vote check charges the worst case against the parent's
+// balance alone, because whether execution delivers the payment (a transfer
+// short of new-account state gas, a reverting delegate) is not decidable
+// without execution. The generators fund a sender in an earlier block.
+func TestDeferredTxPlanCountsNoInBlockCredit(t *testing.T) {
 	payerKey, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +130,7 @@ func TestDeferredTxPlanCreditsEarlierPaymentsInTheBlock(t *testing.T) {
 	spender := crypto.PubkeyToAddress(spenderKey.PublicKey)
 	sink := types.Address{0xCC}
 
-	fund := signTo(t, payerKey, 0, spender, 5_000_000)
+	fund := signTo(t, payerKey, 0, spender, 5_000_000_000_000_000)
 	spend := signTo(t, spenderKey, 0, sink, 1)
 	hdr := &block.Header{Number: uint256.NewInt(10), Time: 1, GasLimit: 21000 * 10, BaseFee: uint256.NewInt(1_000_000_000)}
 
@@ -130,45 +138,15 @@ func TestDeferredTxPlanCreditsEarlierPaymentsInTheBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got *deferredSender
 	for _, st := range plan {
-		if st.addr == spender {
-			got = st
+		if st.addr != spender {
+			continue
 		}
-	}
-	if got == nil {
-		t.Fatal("the spender is not in the plan")
-	}
-	if got.credit.Uint64() != 5_000_000 {
-		t.Fatalf("credit = %s, want 5000000", got.credit.String())
-	}
-}
-
-// The other order earns nothing: a payment that lands AFTER the sender's own
-// transaction cannot pay for it.
-func TestDeferredTxPlanIgnoresLaterPayments(t *testing.T) {
-	payerKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	spenderKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	spender := crypto.PubkeyToAddress(spenderKey.PublicKey)
-	sink := types.Address{0xCD}
-
-	spend := signTo(t, spenderKey, 0, sink, 1)
-	fund := signTo(t, payerKey, 0, spender, 5_000_000)
-	hdr := &block.Header{Number: uint256.NewInt(10), Time: 1, GasLimit: 21000 * 10, BaseFee: uint256.NewInt(1_000_000_000)}
-
-	plan, err := deferredTxPlan(deferredTestConfig(), hdr, []*transaction.Transaction{spend, fund})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, st := range plan {
-		if st.addr == spender && !st.credit.IsZero() {
-			t.Fatalf("a later payment was credited: %s", st.credit.String())
+		err := checkDeferredSender(10, st, absentReader{}, new(uint256.Int), new(uint256.Int))
+		if err == nil || !strings.Contains(err.Error(), "exceeds balance") {
+			t.Fatalf("spender funded earlier in the block: %v, want the balance refusal", err)
 		}
+		return
 	}
+	t.Fatal("the spender is not in the plan")
 }
