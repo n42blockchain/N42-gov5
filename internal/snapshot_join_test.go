@@ -391,6 +391,30 @@ func TestSnapshotJoinRoundTrip(t *testing.T) {
 	if res.Pivot != f.pivot || res.Root != f.results[f.pivot-1].Root || res.Headers != int(f.pivot) {
 		t.Fatalf("import result %+v", res)
 	}
+	// CP1 section 6: q (the bundle's highest verified certificate view) is
+	// recorded for the node's vote-floor bound.
+	if res.FloorQ < res.AnchorView || res.AnchorView == 0 {
+		t.Fatalf("floor q %d below the anchor view %d", res.FloorQ, res.AnchorView)
+	}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		q, ok, err := hotstuff.ReadCP1AnchorView(tx)
+		if err != nil || !ok || q != res.FloorQ {
+			t.Fatalf("recorded q %d ok %v err %v, want %d", q, ok, err, res.FloorQ)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// CP1 section 7: the pivot marker names block P+1 and its hash.
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		b, ok, err := rawdb.ReadSnapshotBounds(tx)
+		if err != nil || !ok || b != rawdb.SnapshotBoundsFor(f.pivot, f.blocks[f.pivot].Hash()) {
+			t.Fatalf("snapshot bounds %+v ok=%v err=%v", b, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// The joiner starts at head P and continues: every block above the
 	// pivot passes the deferred check and executes to the source's result.
 	node := startP1Node(t, db, f.genesis, f.cfg, f.b.hs)
@@ -479,6 +503,42 @@ func rewrite(t *testing.T, dir, name string, data []byte) {
 	raw, _ = json.MarshalIndent(&m, "", "  ")
 	if err := os.WriteFile(filepath.Join(dir, snapshotjoin.FileManifest), raw, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func setManifestFormat(t *testing.T, dir, format string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, snapshotjoin.FileManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m snapshotjoin.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Format = format
+	raw, _ = json.MarshalIndent(&m, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, snapshotjoin.FileManifest), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The pre-CP1 manifest name is read by non-profile-1 tooling only.
+func TestReadBundleLegacyManifestName(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	if got := snapshotjoin.ManifestFormat; got != "n42-cp1-bundle/1" {
+		t.Fatalf("exported format %q", got)
+	}
+	dir := copyBundle(t, f.bundle)
+	if _, err := snapshotjoin.ReadBundle(dir, true); err != nil {
+		t.Fatalf("new name on profile 1: %v", err)
+	}
+	setManifestFormat(t, dir, snapshotjoin.LegacyManifestFormat)
+	if _, err := snapshotjoin.ReadBundle(dir, false); err != nil {
+		t.Fatalf("old name off profile 1: %v", err)
+	}
+	if _, err := snapshotjoin.ReadBundle(dir, true); err == nil || !strings.Contains(err.Error(), "pre-CP1 name") {
+		t.Fatalf("old name on profile 1: %v", err)
 	}
 }
 
@@ -637,6 +697,15 @@ func TestSnapshotJoinRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, nil, "damaged copy"},
+		{"manifest-legacy-name", func(dir string) { setManifestFormat(t, dir, snapshotjoin.LegacyManifestFormat) },
+			nil, "pre-CP1 name"},
+		{"manifest-unknown-name", func(dir string) { setManifestFormat(t, dir, "something-else/1") },
+			nil, "this importer reads"},
+		{"qmdb-v1-format", func(dir string) {
+			data := append([]byte(nil), read(snapshotjoin.FileQMDB)...)
+			data[7] = byte(qmdb.PortableFormatV1)
+			rewrite(t, dir, snapshotjoin.FileQMDB, data)
+		}, nil, "requires the tombstone layout"},
 		{"wrong-genesis", nil, func() *params.ChainConfig {
 			g := new(conf.Genesis)
 			if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {

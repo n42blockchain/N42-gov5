@@ -2051,6 +2051,10 @@ func (n *Node) Start() error {
 		// above).
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetExecutedHook(svc.NotifyBlockExecuted)
+			// Unwind notice (v1.4 item 1): a branch switch that reverts
+			// applied blocks drops their import marks, so a re-proposal of
+			// one waits for a new durable import (AM35, profile 1).
+			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 		}
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
@@ -2437,6 +2441,8 @@ func (n *Node) startTxGenerator() {
 	coinbase := n.etherbase
 
 	n.txGenerator = txgen.New(n.ctx, txgenConfig, n.txspool, chainID, coinbase, n.accman)
+	// Test accounts spend only after their funding landed in a block.
+	n.txGenerator.SetBalanceReader(txspool.StateClient(n.ctx, n.db).GetBalance)
 
 	n.txGenerator.FundAccounts()
 	n.txGenerator.Start()

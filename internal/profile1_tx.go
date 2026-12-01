@@ -17,8 +17,10 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/params"
 )
@@ -37,6 +39,59 @@ func CheckProfile1TxType(config *params.ChainConfig, typ uint8) error {
 		return fmt.Errorf("%w: %w: %w", ErrTxTypeNotSupported, ErrTxTypeNotInProfile1, ErrBlobTxOnNativeChain)
 	}
 	return fmt.Errorf("%w: %w: type 0x%02x", ErrTxTypeNotSupported, ErrTxTypeNotInProfile1, typ)
+}
+
+// ErrProfile1Unprotected: a legacy transaction without a chain id
+// (pre-EIP-155, v = 27 or 28) on a Standard Profile 1 chain.
+var ErrProfile1Unprotected = errors.New("profile 1: legacy transaction without a chain id")
+
+// CheckProfile1Protected refuses, on a Standard Profile 1 chain, a legacy
+// transaction signed without a chain id. The signer would recover it
+// through the Homestead fallback (transaction_signing.go), so it replays
+// across chains; the deferred includability check refuses it before any
+// sender is recovered. A chain outside the profile is never refused here.
+func CheckProfile1Protected(config *params.ChainConfig, t *transaction.Transaction) error {
+	if !config.IsProfile1() || t.Type() != transaction.LegacyTxType || t.Protected() {
+		return nil
+	}
+	return ErrProfile1Unprotected
+}
+
+// ErrProfile1BodyVerifiers: a Profile-1 block body carrying verifiers,
+// which the header does not commit to; on Profile 1 they must be empty.
+var ErrProfile1BodyVerifiers = errors.New("profile 1: block body carries verifiers")
+
+// checkProfile1BodyVerifiers refuses, on Profile 1, a body with verifiers
+// (vote check binding stage and ValidateBody).
+func checkProfile1BodyVerifiers(config *params.ChainConfig, b block.IBlock) error {
+	if !config.IsProfile1() || b.Body() == nil {
+		return nil
+	}
+	if n := len(b.Body().Verifier()); n != 0 {
+		return fmt.Errorf("%w: %d", ErrProfile1BodyVerifiers, n)
+	}
+	return nil
+}
+
+// ErrProfile1BodyZkProof: a Profile-1 block body whose fifth slot (decoded
+// as ZkProof) is present, even empty.
+var ErrProfile1BodyZkProof = errors.New("profile 1: block body carries a fifth slot")
+
+// checkProfile1BodyZkProof refuses, on Profile 1, a body whose fifth slot is
+// present (vote check binding stage and ValidateBody). The slot must be
+// ABSENT, not merely empty: the RLP decoder keeps an explicit empty (0x80)
+// as a non-nil empty slice, so presence is tested, and a block has one body
+// encoding. (The protobuf fallback, which cannot tell the two apart, is off
+// on Profile 1.) n42-rs never writes the slot on Profile 1: it carries the
+// EIP-7928 block access list only under Amsterdam, which is unscheduled.
+func checkProfile1BodyZkProof(config *params.ChainConfig, b block.IBlock) error {
+	if !config.IsProfile1() || b.Body() == nil {
+		return nil
+	}
+	if p := b.Body().ZKProof(); p != nil {
+		return fmt.Errorf("%w: %d bytes", ErrProfile1BodyZkProof, len(p))
+	}
+	return nil
 }
 
 // CheckProfile1InitCode refuses, on a Standard Profile 1 chain, a creation

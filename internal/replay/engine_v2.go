@@ -32,6 +32,8 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/bmt"
 	bmtstore "github.com/n42blockchain/N42/lib/bmt/store"
@@ -84,6 +86,26 @@ type EngineV2 struct {
 	witnessReader *WitnessStateReader          // records per-block state access
 	leafJournal   *LeafJournal                 // per-block leaf changes for tree building
 	resealer      *BLSResealer                 // BLS mobile-voter re-seal (nil = disabled)
+
+	// Profile-1 re-derivation (cfg.Profile1Genesis): the sealer, the CommitQC
+	// of the last replayed block and the source time of the last source block.
+	p1        *P1Sealer
+	p1LastQC  *hotstuff.QuorumCertificate
+	p1SrcTime uint64
+	// Profile-1 outcome diagnostics (engine_v2_p1diag.go): the source
+	// receipts of the block being replayed, the senders that lost a
+	// transaction, and the recipients of transfers that halted on the
+	// new-account state gas.
+	p1SrcReceipts block.Receipts
+	p1Dropped     map[types.Address]struct{}
+	p1Unfunded    map[types.Address]struct{}
+	// p1Repair accumulates the genesis alloc delta of a repair pass (nil
+	// when cfg.Profile1RepairOut is empty).
+	p1Repair *P1AllocDelta
+	// p1PreludeBlock holds the funder transfers of the prelude block being
+	// built (engine_v2_p1prelude.go); nil outside the prelude.
+	p1PreludeBlock   []*transaction.Transaction
+	p1PreludeChecked bool
 
 	// lastRegistryRoot is the most recent source MobileRegistryRoot seen, the
 	// value a target header carries when the target config puts the root in
@@ -153,6 +175,9 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		stats:  NewStats(),
 		log:    logger,
 		topups: make(map[types.Address]*uint256.Int),
+
+		p1Dropped:  make(map[types.Address]struct{}),
+		p1Unfunded: make(map[types.Address]struct{}),
 	}
 
 	// Open leaf journal if configured.
@@ -168,11 +193,28 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		logger.Info("leaf journal enabled", "path", cfg.LeafJournal)
 	}
 
+	if cfg.Profile1Genesis != nil {
+		if err := applyProfile1Config(&cfg); err != nil {
+			return nil, err
+		}
+		block.DeferredExecutionTime = 1 // deferred from block 0 (A10), as NewBlockChain sets it
+		block.UseEthereumTxRoot = true  // Ethereum transactions trie (A12)
+		block.TxRootBlake3Time = 0
+		e.cfg = cfg
+		logger.Info("profile-1 re-derivation enabled",
+			"chainId", cfg.ChainConfig.ChainID, "validators", len(cfg.Profile1Keys),
+			"gasLimit", cfg.ChainConfig.HotStuff.GasLimit, "blockIntervalMs", cfg.ChainConfig.HotStuff.BlockIntervalMs)
+	} else if err := applyCommitteePoolConfig(&cfg); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	} else {
+		e.cfg = cfg
+	}
+
 	// Build the BLS mobile-voter re-sealer if enabled (derives the key pool).
 	if cfg.BLSReseal {
 		t0 := time.Now()
 		rs, err := NewBLSResealer(BLSResealConfig{
-			Seed:          cfg.BLSSeed,
+			Seed:          e.cfg.BLSSeed,
 			PoolSize:      cfg.BLSPoolSize,
 			CommitteeSize: cfg.BLSCommitteeSize,
 			RampBlocks:    cfg.BLSRampBlocks,
@@ -298,6 +340,10 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		return nil, fmt.Errorf("replay-v2: read resume point: %w", err)
 	}
 
+	if err := e.p1RepairOpen(resumeBlock); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+
 	startBlock := e.cfg.FromBlock
 	if resumeBlock > 0 && resumeBlock >= startBlock {
 		startBlock = resumeBlock + 1
@@ -325,10 +371,19 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		if err := e.processBatchV2(ctx, batchStart, batchEnd); err != nil {
 			return e.stats, fmt.Errorf("replay-v2: batch %d-%d: %w", batchStart, batchEnd, err)
 		}
+		if err := e.p1RepairFlush(); err != nil {
+			return e.stats, err
+		}
 
 		if e.cfg.ProgressFn != nil {
 			e.stats.CurrentBlock = batchEnd
 			e.cfg.ProgressFn(batchEnd, e.cfg.ToBlock, e.stats.BlocksPerSecond())
+		}
+	}
+
+	if e.cfg.VerifyPlainQMDB {
+		if err := e.verifyPlainQMDB(ctx); err != nil {
+			return e.stats, fmt.Errorf("replay-v2: %w", err)
 		}
 	}
 
@@ -387,7 +442,47 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		"elapsed", e.stats.Elapsed(),
 	)
 	e.dumpTopups()
+	if e.p1Repair != nil {
+		e.log.Info("profile-1 genesis repair written", "out", e.cfg.Profile1RepairOut,
+			"addresses", len(e.p1Repair.Entries), "totalWei", e.p1Repair.Total().Dec())
+	}
 	return e.stats, nil
+}
+
+// verifyPlainQMDB checks the target's plain state against the replay's QMDB
+// tree after the last batch committed (snapshotjoin.VerifyPlainQMDB): every
+// plain account and slot must be a live leaf with the same bytes and every
+// live leaf covered by plain state. Any mismatch fails the run: the roots the
+// replay committed would not describe the state it executed.
+func (e *EngineV2) verifyPlainQMDB(ctx context.Context) error {
+	if e.cfg.TreeType != "qmdb" {
+		return fmt.Errorf("plain/QMDB check: --tree %q is not qmdb", e.cfg.TreeType)
+	}
+	rc := e.qmdbRC
+	if rc == nil {
+		e.log.Warn("plain/QMDB check skipped: no QMDB tree was loaded (nothing replayed in this run)")
+		return nil
+	}
+	started := time.Now()
+	// Read-only use of a write transaction: the tree's MDBX index takes one.
+	// Nothing is written; the transaction commits empty.
+	return e.dstDB.Update(ctx, func(tx kv.RwTx) error {
+		rc.SetCold(tx)
+		rc.SetIndexTx(tx)
+		defer rc.SetCold(nil)
+		r, err := snapshotjoin.VerifyPlainQMDB(tx, rc.Tree(), 16)
+		if err != nil {
+			return fmt.Errorf("plain/QMDB check: %w", err)
+		}
+		e.log.Info("plain/QMDB check",
+			"ok", r.OK(), "accounts", r.Accounts, "slots", r.Slots, "liveKeys", r.Live,
+			"plainOnly", r.Missing, "differ", r.Differ, "qmdbOnly", r.Extra,
+			"elapsed", time.Since(started).Round(time.Millisecond))
+		if err := r.Err(); err != nil {
+			return fmt.Errorf("plain/QMDB check failed: %w", err)
+		}
+		return nil
+	})
 }
 
 // processBatchV2 reads a range of source blocks, replays them with JMT+LtHash
@@ -538,9 +633,14 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 		if useQMDB {
 			resumeTable = modules.QMDBMeta
 		}
+		if e.profile1() {
+			// A profile-1 target numbers its blocks from its own genesis,
+			// whatever source block the run starts at.
+			newBlockNum = 1
+		}
 		if headData, _ := dstTx.GetOne(resumeTable, []byte("replay_chain_head")); len(headData) >= 8 {
 			head := binary.BigEndian.Uint64(headData)
-			if head > 0 && head >= from {
+			if head > 0 && (head >= from || e.profile1()) {
 				newBlockNum = head + 1
 			}
 		}
@@ -571,13 +671,16 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 		} else {
 			treeEmpty = tree == nil || tree.Root() == jmt.EmptyHash
 		}
-		if from <= 1 && (treeEmpty || !e.cfg.EnableJMT) {
+		if (from <= 1 || e.profile1()) && (treeEmpty || !e.cfg.EnableJMT) && (newBlockNum == 1 || !e.profile1()) {
 			chainName := e.cfg.ChainName
 			if chainName == "" {
 				chainName = "mainnet_v2"
 			}
 			genesis := internal.GenesisByChainName(chainName)
-			if genesis != nil {
+			if e.profile1() {
+				genesis = e.cfg.Profile1Genesis
+			}
+			if genesis != nil && !e.profile1() {
 				// Extract APoS signers from source genesis Extra → inject into genesis.Miners.
 				// buildConsensusExtraData will produce the correct Extra for snapshot init.
 				if err := e.srcDB.View(ctx, func(srcTx kv.Tx) error {
@@ -604,7 +707,8 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				}); err != nil {
 					e.log.Warn("failed to read source genesis signers", "err", err)
 				}
-
+			}
+			if genesis != nil {
 				gb := &internal.GenesisBlock{GenesisConfig: genesis}
 				if _, _, err := gb.Write(dstTx); err != nil {
 					return fmt.Errorf("write genesis: %w", err)
@@ -761,6 +865,33 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 			}
 		}
 
+		if e.profile1() {
+			if !useQMDB || qmdbRC == nil {
+				return fmt.Errorf("replay profile 1: QMDB root computer unavailable")
+			}
+			if err := e.p1Init(dstTx); err != nil {
+				return err
+			}
+			// Gap fill compares source times; target times are slot times.
+			prevTime = e.p1SrcTime
+			genesisHeader := rawdb.ReadHeaderByNumber(dstTx, 0)
+			if genesisHeader == nil {
+				return fmt.Errorf("replay profile 1: target has no genesis header")
+			}
+			if newBlockNum == 1 {
+				// readParentInfo ran before the genesis was written.
+				if parentHash, err = rawdb.ReadCanonicalHash(dstTx, 0); err != nil {
+					return err
+				}
+				// A fresh target: the prelude blocks come first.
+				if parentHash, newBlockNum, err = e.p1Prelude(dstTx, histAgg, qmdbRC, genesisHeader.BaseFee, parentHash); err != nil {
+					return err
+				}
+			} else if err := e.p1PreludeCheckResume(dstTx, genesisHeader.BaseFee); err != nil {
+				return err
+			}
+		}
+
 		// Set MPT StateReader once per batch (dstTx is constant within batch).
 		if useMPT && mptRC != nil {
 			if rc, ok := mptRC.(*commitment.MPTRootComputer); ok {
@@ -782,6 +913,31 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 
 				srcHeader := srcBlk.Header().(*block.Header)
 				srcTime := srcHeader.Time
+
+				if e.profile1() {
+					if e.cfg.FillGaps && prevTime > 0 {
+						for _, gapTime := range CalcGapBlockTimesCapped(prevTime, srcTime, e.cfg.GapPeriod, e.cfg.GapTolerance, e.cfg.GapMaxBlocks) {
+							gb, err := e.p1Block(dstTx, histAgg, qmdbRC, newBlockNum, parentHash, nil, gapTime)
+							if err != nil {
+								return err
+							}
+							parentHash = gb.Hash()
+							newBlockNum++
+						}
+					}
+					e.p1SrcReceipts = nil
+					if len(srcBlk.Transactions()) > 0 {
+						e.p1SrcReceipts = rawdb.ReadRawReceipts(srcTx, num)
+					}
+					nb, err := e.p1Block(dstTx, histAgg, qmdbRC, newBlockNum, parentHash, srcBlk, srcTime)
+					if err != nil {
+						return err
+					}
+					parentHash = nb.Hash()
+					prevTime, e.p1SrcTime = srcTime, srcTime
+					newBlockNum++
+					continue
+				}
 
 				// Gap filling: insert empty blocks for timeline gaps.
 				if e.cfg.FillGaps && prevTime > 0 {
@@ -1211,6 +1367,12 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				}
 			}
 
+			if e.profile1() {
+				if err := e.p1Flush(dstTx); err != nil {
+					return err
+				}
+			}
+
 			// End of batch: flush the aggregated history indices (one read+union+
 			// write per distinct key, sorted), then write recovery metadata.
 			if err := histAgg.Flush(dstTx); err != nil {
@@ -1441,12 +1603,36 @@ func (e *EngineV2) replayBlockTxs(
 	srcHeader *block.Header,
 	dstTx kv.Tx,
 ) ([]*transaction.Transaction, block.Receipts, uint64) {
-	txs := srcBlk.Transactions()
-	if len(txs) == 0 {
-		return nil, nil, 0
-	}
+	txs, receipts, usedGas, _ := e.replayTxs(ibs, stateWriter, srcBlk.Transactions(), srcBlk.Hash(), srcHeader, dstTx)
+	return txs, receipts, usedGas
+}
 
+// txRulesConfig is the chain config transactions execute under: the target
+// config, or on a profile-1 replay with Profile1TxRules set, that config
+// (diagnostic: the source chain's own fork rules).
+func (e *EngineV2) txRulesConfig() *params.ChainConfig {
+	if e.cfg.Profile1TxRules != nil {
+		return e.cfg.Profile1TxRules
+	}
+	return e.cfg.ChainConfig
+}
+
+// replayTxs executes txs with srcHeader as the block context and returns the
+// transactions that applied, their receipts, the receipts' cumulative gas and
+// the header gas figure (internal.HeaderGasUsed: EIP-8037 under Amsterdam).
+func (e *EngineV2) replayTxs(
+	ibs *state.IntraBlockState,
+	stateWriter state.StateWriter,
+	txs []*transaction.Transaction,
+	blockHash types.Hash,
+	srcHeader *block.Header,
+	dstTx kv.Tx,
+) ([]*transaction.Transaction, block.Receipts, uint64, uint64) {
 	gp := new(common.GasPool).AddGas(srcHeader.GasLimit)
+	if len(txs) == 0 {
+		return nil, nil, 0, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, 0)
+	}
+	srcBlkHash := blockHash
 	var (
 		usedGas  uint64
 		replayed []*transaction.Transaction
@@ -1461,12 +1647,26 @@ func (e *EngineV2) replayBlockTxs(
 
 	vmCfg := vm2.Config{}
 
+	// Prelude transfers are not source transactions: no outcome
+	// diagnostics, no repair, no source counters.
+	prelude := e.p1PreludeBlock != nil
+	p1 := e.profile1() && !prelude
 	for i, tx := range txs {
-		e.stats.TxTotal.Add(1)
+		if !prelude {
+			e.stats.TxTotal.Add(1)
+		}
 
-		ibs.Prepare(tx.Hash(), srcBlk.Hash(), i)
+		var pre p1TxState
+		if p1 {
+			pre = e.p1PreTx(ibs, tx)
+			if e.p1Repair != nil && pre.shortGas {
+				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
+				pre.shortGas = false
+			}
+		}
+		ibs.Prepare(tx.Hash(), srcBlkHash, i)
 		receipt, _, err := internal.ApplyTransaction(
-			e.cfg.ChainConfig, blockHashFunc, nil, &srcHeader.Coinbase,
+			e.txRulesConfig(), blockHashFunc, nil, &srcHeader.Coinbase,
 			gp, ibs, stateWriter, srcHeader, tx, &usedGas, vmCfg,
 		)
 		// AutoTopup diagnostic: if the tx cannot pay (insufficient funds), credit
@@ -1476,7 +1676,7 @@ func (e *EngineV2) replayBlockTxs(
 		// the insufficient-funds error specifically — buyGas raises it BEFORE
 		// gp.SubGas, so the retry never double-charges gas; other "have…want…"
 		// errors (e.g. intrinsic-gas) are post-SubGas and must NOT be retried.
-		if err != nil && e.cfg.AutoTopup && strings.Contains(err.Error(), "insufficient funds") {
+		if err != nil && (e.cfg.AutoTopup || e.p1Repair != nil) && strings.Contains(err.Error(), "insufficient funds") {
 			for tries := 0; tries < 4 && err != nil; tries++ {
 				have, want, ok := parseHaveWant(err.Error())
 				if !ok || want.Cmp(have) <= 0 {
@@ -1494,16 +1694,24 @@ func (e *EngineV2) replayBlockTxs(
 					e.topups[*from] = acc
 				}
 				acc.Add(acc, deficit)
-				ibs.Prepare(tx.Hash(), srcBlk.Hash(), i)
+				if e.p1Repair != nil {
+					e.p1Repair.AddTopup(*from, deficit, srcHeader.Number.Uint64())
+					e.stats.P1Diag.Add("repair_topup", 1)
+				}
+				ibs.Prepare(tx.Hash(), srcBlkHash, i)
 				receipt, _, err = internal.ApplyTransaction(
-					e.cfg.ChainConfig, blockHashFunc, nil, &srcHeader.Coinbase,
+					e.txRulesConfig(), blockHashFunc, nil, &srcHeader.Coinbase,
 					gp, ibs, stateWriter, srcHeader, tx, &usedGas, vmCfg,
 				)
+			}
+			if err != nil && e.p1Repair != nil {
+				e.stats.P1Diag.Add("repair_topup_unresolved", 1)
 			}
 		}
 		if err != nil {
 			e.stats.TxFailed.Add(1)
 			e.stats.skipReason("evm_error")
+			e.stats.skipReason(txErrorClass(err))
 			// Log failures with the sending address + nonce. The default path keeps
 			// the original small cap; the AutoTopup diagnostic raises it to capture
 			// the (rare) residual failures it cannot fund, without spamming normal
@@ -1525,13 +1733,21 @@ func (e *EngineV2) replayBlockTxs(
 					"err", err,
 				)
 			}
+			if p1 {
+				e.p1PostTx(i, tx, pre, nil, err)
+			}
 			continue
+		}
+		if p1 {
+			e.p1PostTx(i, tx, pre, receipt, nil)
 		}
 		replayed = append(replayed, tx)
 		receipts = append(receipts, receipt)
-		e.stats.TxReplayed.Add(1)
+		if !prelude {
+			e.stats.TxReplayed.Add(1)
+		}
 	}
-	return replayed, receipts, usedGas
+	return replayed, receipts, usedGas, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, usedGas)
 }
 
 // readParentInfo reads the parent hash and timestamp for the block before `from`.

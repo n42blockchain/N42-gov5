@@ -39,6 +39,14 @@ import (
 
 const fundingSettlementGrace = 5 * time.Minute
 
+// FundingGasLimit is the gas limit of a faucet transfer. Under Profile 1
+// (EIP-8037) a transfer that creates its recipient owes new-account state
+// gas on top of the 21,000 intrinsic: 21,000 + 183,600 = 204,600. A
+// 21,000-gas funding transfer to a fresh test account runs out of gas and
+// delivers nothing. 250,000 covers it with margin; only the gas used is
+// charged, so the limit is harmless before Profile 1.
+const FundingGasLimit = 250_000
+
 // Config holds configuration for the transaction generator.
 type Config struct {
 	Enabled        bool          // Whether tx generation is enabled
@@ -48,6 +56,7 @@ type Config struct {
 	GasLimit       uint64        // Gas limit per transaction
 	Value          uint64        // Value to transfer in wei
 	FaucetAmount   uint64        // Amount to fund each test account (in wei)
+	FundingGas     uint64        // Gas limit of a funding transfer; 0 means FundingGasLimit
 	CoinbaseKey    string        // Hex secp256k1 private key for the coinbase (faucet); bypasses the keystore
 }
 
@@ -79,6 +88,16 @@ type Generator struct {
 	accounts []*testAccount
 	funded   atomic.Bool // Whether test accounts have been funded
 	funding  atomic.Bool // Whether funding is in progress (prevent duplicate runs)
+
+	// balanceOf reads an account's balance at the chain head. When set, a
+	// funding batch counts as funded only once every test account's head
+	// balance has risen above what it held when the batch was submitted, so
+	// a test account spends only in a block after its funding landed: the
+	// Profile-1 vote check counts no credit from earlier in the same block.
+	balanceOf    func(types.Address) *uint256.Int
+	fundingMu    sync.Mutex
+	fundingPre   map[types.Address]*uint256.Int // head balances at submission; nil when no batch waits
+	fundingSince time.Time
 	// fundingSubmittedAt keeps a just-accepted faucet batch from being mistaken
 	// for account depletion before the batch is mined. Without this guard every
 	// tick submitted another ten funding transactions during startup/restart.
@@ -139,6 +158,35 @@ func New(ctx context.Context, config *Config, txPool common.ITxsPool, chainID *u
 	return g
 }
 
+// SetBalanceReader sets the head-state balance reader that confirms a
+// funding batch has landed before the test accounts spend.
+func (g *Generator) SetBalanceReader(f func(types.Address) *uint256.Int) {
+	g.balanceOf = f
+}
+
+// fundingLanded reports whether the waiting funding batch has landed: every
+// test account's head balance is above its balance at submission. A batch
+// that has not landed within fundingSettlementGrace is given up, so the
+// next tick submits a fresh one.
+func (g *Generator) fundingLanded() bool {
+	g.fundingMu.Lock()
+	defer g.fundingMu.Unlock()
+	if g.fundingPre == nil {
+		return false
+	}
+	for addr, pre := range g.fundingPre {
+		if g.balanceOf(addr).Cmp(pre) <= 0 {
+			if time.Since(g.fundingSince) > fundingSettlementGrace {
+				log.Warn("TxGen: funding batch did not land, resubmitting", "account", addr.Hex())
+				g.fundingPre = nil
+			}
+			return false
+		}
+	}
+	g.fundingPre = nil
+	return true
+}
+
 // generateTestAccounts creates test accounts with private keys.
 func (g *Generator) generateTestAccounts(count int) {
 	g.accounts = make([]*testAccount, count)
@@ -188,9 +236,17 @@ func (g *Generator) Start() {
 			case <-g.ctx.Done():
 				return
 			case <-ticker.C:
-				// Fund test accounts once
+				// Fund test accounts, then wait for the funding to land
+				// in a block before they spend.
 				if !g.funded.Load() {
-					g.fundTestAccounts()
+					if g.waitingForFunding() {
+						if g.fundingLanded() {
+							g.funded.Store(true)
+							log.Info("TxGen: funding landed")
+						}
+					} else {
+						g.fundTestAccounts()
+					}
 				}
 				if !g.funded.Load() {
 					continue
@@ -226,7 +282,7 @@ func (g *Generator) fundTestAccounts() {
 	// (validator deployments carry only BLS keys) or when the coinbase balance
 	// was still zero (dev reward accrues one leader turn at a time) — observed
 	// live: "TxGen started" then 300+ blocks of zero transactions.
-	if !g.funding.CompareAndSwap(false, true) {
+	if g.waitingForFunding() || !g.funding.CompareAndSwap(false, true) {
 		return
 	}
 	defer g.funding.Store(false)
@@ -250,6 +306,14 @@ func (g *Generator) fundTestAccounts() {
 		return wallet.SignTx(accounts.Account{Address: g.coinbase}, tx, g.chainID.ToBig())
 	}
 
+	pre := make(map[types.Address]*uint256.Int, len(g.accounts))
+	if g.balanceOf != nil {
+		for _, acc := range g.accounts {
+			if acc != nil {
+				pre[acc.address] = g.balanceOf(acc.address)
+			}
+		}
+	}
 	nonce := g.txPool.Nonce(g.coinbase)
 	successCount := 0
 	var lastErr error
@@ -272,13 +336,36 @@ func (g *Generator) fundTestAccounts() {
 	}
 
 	if successCount == len(g.accounts) {
-		g.funded.Store(true)
 		g.fundingSubmittedAt.Store(time.Now().UnixNano())
+		if g.balanceOf != nil {
+			g.fundingMu.Lock()
+			g.fundingPre, g.fundingSince = pre, time.Now()
+			g.fundingMu.Unlock()
+			log.Info("Auto-faucet batch submitted, waiting for it to land", "funded", successCount)
+			return
+		}
+		g.funded.Store(true)
 		log.Info("Auto-faucet batch submitted", "funded", successCount)
 		return
 	}
 	log.Warn("TxGen: faucet incomplete, will retry", "funded", successCount,
 		"total", len(g.accounts), "err", lastErr)
+}
+
+// waitingForFunding reports whether a submitted funding batch is waiting
+// to land.
+func (g *Generator) waitingForFunding() bool {
+	g.fundingMu.Lock()
+	defer g.fundingMu.Unlock()
+	return g.fundingPre != nil
+}
+
+// fundingGas is the funding transfer's gas limit.
+func (g *Generator) fundingGas() uint64 {
+	if g.config.FundingGas != 0 {
+		return g.config.FundingGas
+	}
+	return FundingGasLimit
 }
 
 // createFundingTx creates a transaction to fund a test account from coinbase.
@@ -289,7 +376,7 @@ func (g *Generator) createFundingTx(to types.Address, nonce uint64) *transaction
 	innerTx := &transaction.LegacyTx{
 		Nonce:    nonce,
 		GasPrice: gasPrice,
-		Gas:      g.config.GasLimit,
+		Gas:      g.fundingGas(),
 		To:       &to,
 		Value:    value,
 		Data:     nil,

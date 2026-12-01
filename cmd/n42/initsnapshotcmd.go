@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/urfave/cli/v2"
@@ -66,10 +70,39 @@ verified piece by piece as it arrives, and then installed as above.`,
 	}
 )
 
+// refuseProfile1ForbiddenEnv applies the node's start-time refusal (P3) to
+// init-snapshot: a consensus-visible override in the environment is refused
+// before anything is written.
+func refuseProfile1ForbiddenEnv(environ []string) error {
+	if refused := params.Profile1ForbiddenEnv(environ); len(refused) > 0 {
+		return fmt.Errorf("profile-1 chain: consensus-visible overrides are refused, the genesis is the only source (P3); unset: %s",
+			strings.Join(refused, ", "))
+	}
+	return nil
+}
+
+// refuseNonEmptyChaindata refuses a datadir whose chain database directory
+// already holds anything: an importer installs only into an empty datadir,
+// and this runs before the database is opened.
+func refuseNonEmptyChaindata(dataDir string) error {
+	dir := filepath.Join(dataDir, kv.ChainDB.String())
+	entries, err := os.ReadDir(dir)
+	switch {
+	case err == nil && len(entries) > 0:
+		return fmt.Errorf("the datadir is not empty: %s holds %d entries; init-snapshot needs an empty datadir", dir, len(entries))
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	return nil
+}
+
 func initSnapshot(cliCtx *cli.Context) error {
 	genesis, _ := prepareInitGenesis(cliCtx)
 	if !genesis.Config.IsProfile1() {
 		utils.Fatalf("init-snapshot: the genesis is not a profile-1 chain")
+	}
+	if err := refuseProfile1ForbiddenEnv(os.Environ()); err != nil {
+		utils.Fatalf("init-snapshot: %v", err)
 	}
 	bundle := cliCtx.String(snapshotBundleFlag.Name)
 	fromPeers := cliCtx.StringSlice(snapshotFromPeersFlag.Name)
@@ -77,6 +110,9 @@ func initSnapshot(cliCtx *cli.Context) error {
 		utils.Fatalf("init-snapshot: give exactly one of --bundle and --from-peers")
 	}
 
+	if err := refuseNonEmptyChaindata(DefaultConfig.NodeCfg.DataDir); err != nil {
+		utils.Fatalf("init-snapshot refused, nothing written: %v", err)
+	}
 	chaindb, err := node.OpenDatabase(cliCtx.Context, &DefaultConfig, nil, kv.ChainDB.String())
 	if err != nil {
 		utils.Fatalf("Failed to open database: %v", err)

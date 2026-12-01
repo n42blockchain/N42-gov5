@@ -12,8 +12,10 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
@@ -27,6 +29,10 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/crypto/bls"
+	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/node"
 	"github.com/n42blockchain/N42/internal/replay"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -77,6 +83,14 @@ var replayV2Command = &cli.Command{
 		&cli.IntFlag{Name: "bls-pool-size", Usage: "Total mobile-voter pool size", Value: 200000},
 		&cli.IntFlag{Name: "bls-committee", Usage: "Per-block committee size (ETH sync-committee reference)", Value: 512},
 		&cli.Uint64Flag{Name: "bls-ramp-blocks", Usage: "Blocks over which the active pool ramps from one committee up to pool-size", Value: 1000000},
+		&cli.StringFlag{Name: "p1-genesis", Usage: "Profile-1 genesis JSON (n42Profile 1): re-derive every replayed block to the mixed production standard, profile 1, on this genesis; implies --tree qmdb and the committee evidence of its committeePool"},
+		&cli.StringFlag{Name: "p1-validator-keys", Usage: "JSON array of hex BLS secret keys of the p1 genesis's hotstuff.validators, in list order (header seals and CommitQCs)"},
+		&cli.BoolFlag{Name: "p1-source-tx-rules", Usage: "profile 1 diagnostic: execute the source transactions under the --chain config's fork rules instead of profile 1's (all forks at 0, Amsterdam)"},
+		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
+		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
+		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
+		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
+		&cli.BoolFlag{Name: "p1-source-rewards", Usage: "profile 1: credit each source block's body rewards (historic APoS rewards) and list them in the replayed body"},
 		&cli.IntFlag{Name: "pprof.port", Usage: "If >0, serve net/http/pprof on this port for profiling", Value: 0},
 	},
 	Action: runReplayV2,
@@ -103,13 +117,35 @@ func runReplayV2(cliCtx *cli.Context) error {
 	if cfg.ChainConfig == nil {
 		return fmt.Errorf("unknown replay target chain %q", chainName)
 	}
-	if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
+	if path := cliCtx.String("p1-genesis"); path != "" {
+		g, keys, err := loadReplayProfile1(path, cliCtx.String("p1-validator-keys"))
+		if err != nil {
+			return err
+		}
+		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
+		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
+		cfg.Profile1RepairOut = cliCtx.String("p1-repair-out")
+		deltas, key, err := loadReplayProfile1Prelude(cliCtx.StringSlice("p1-prelude"), cliCtx.String("p1-prelude-funder-key"))
+		if err != nil {
+			return err
+		}
+		cfg.Profile1PreludeDeltas, cfg.Profile1PreludeKey = deltas, key
+		if cliCtx.Bool("p1-source-tx-rules") {
+			cfg.Profile1TxRules = cfg.ChainConfig
+		}
+	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" {
+		return fmt.Errorf("--p1-repair-out and --p1-prelude need --p1-genesis")
+	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
 
 	cfg.TreeType = cliCtx.String("tree")
 	cfg.QMDBUndoWindow = cliCtx.Int("qmdb-undo-window")
 	cfg.QMDBHistory = cliCtx.Bool("qmdb-history")
+	cfg.VerifyPlainQMDB = cfg.Profile1Genesis != nil
+	if cliCtx.IsSet("verify-plain-qmdb") {
+		cfg.VerifyPlainQMDB = cliCtx.Bool("verify-plain-qmdb")
+	}
 	cfg.EnableJMT = cliCtx.Bool("jmt")
 	cfg.EnableLtHash = cliCtx.Bool("lthash")
 	cfg.DisableGC = cliCtx.Bool("no-gc")
@@ -192,7 +228,14 @@ func runReplayV2(cliCtx *cli.Context) error {
 	if exportErr := engine.RunPostExport(ctx); exportErr != nil {
 		return fmt.Errorf("post-export: %w", exportErr)
 	}
-	if bindErr := persistReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); bindErr != nil {
+	if cfg.Profile1Genesis != nil {
+		// A profile-1 target is a private chain (its genesis is the
+		// --p1-genesis file): bind it as "n42 init --chain private" does, so
+		// a node opens it with --chain private --profile n42.
+		if bindErr := persistReplayProfile1Binding(cfg.TargetPath, cfg.Profile1Genesis); bindErr != nil {
+			return fmt.Errorf("persist replay target network binding: %w", bindErr)
+		}
+	} else if bindErr := persistReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); bindErr != nil {
 		return fmt.Errorf("persist replay target network binding: %w", bindErr)
 	}
 
@@ -243,4 +286,95 @@ func persistReplayTargetNetworkBinding(targetPath, chainName string, chainCfg *p
 		return err
 	}
 	return node.PersistDataDirNetworkBinding(cfg, chainCfg, *genesisHash)
+}
+
+// persistReplayProfile1Binding writes the datadir network binding of a
+// profile-1 replay target: chain private, profile n42, the genesis's chain
+// config and hash.
+func persistReplayProfile1Binding(targetPath string, g *conf.Genesis) error {
+	gb, _, err := (&internalcore.GenesisBlock{GenesisConfig: g}).ToBlock()
+	if err != nil {
+		return err
+	}
+	cfg := DefaultConfig
+	cfg.NodeCfg.DataDir = targetPath
+	cfg.NodeCfg.Chain = "private"
+	cfg.NodeCfg.Profile = string(params.ExecutionProfileN42)
+	cfg.ChainCfg = g.Config
+	return node.PersistDataDirNetworkBinding(&cfg, g.Config, gb.Hash())
+}
+
+// loadReplayProfile1 reads the profile-1 genesis and the validators' BLS
+// secret keys for replay-v2 --p1-genesis.
+func loadReplayProfile1(genesisPath, keysPath string) (*conf.Genesis, []blscommon.SecretKey, error) {
+	g, err := loadReplayProfile1Genesis(genesisPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if keysPath == "" {
+		return nil, nil, errors.New("--p1-genesis needs --p1-validator-keys")
+	}
+	raw, err := os.ReadFile(keysPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--p1-validator-keys: %w", err)
+	}
+	var hexKeys []string
+	if json.Unmarshal(raw, &hexKeys) != nil {
+		return nil, nil, fmt.Errorf("--p1-validator-keys %s: not a JSON list of hex keys", keysPath)
+	}
+	keys := make([]blscommon.SecretKey, 0, len(hexKeys))
+	for i, h := range hexKeys {
+		// Errors never quote key material.
+		b, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(h), "0x"))
+		if err != nil || len(b) != 32 {
+			return nil, nil, fmt.Errorf("--p1-validator-keys: key %d is not 32 bytes of hex", i)
+		}
+		sk, err := bls.SecretKeyFromBytes(b)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--p1-validator-keys: key %d is not a valid BLS secret key", i)
+		}
+		keys = append(keys, sk)
+	}
+	return g, keys, nil
+}
+
+// loadReplayProfile1Genesis reads a profile-1 genesis JSON.
+func loadReplayProfile1Genesis(path string) (*conf.Genesis, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--p1-genesis: %w", err)
+	}
+	g := new(conf.Genesis)
+	if err := json.Unmarshal(raw, g); err != nil {
+		return nil, fmt.Errorf("--p1-genesis %s: %w", path, err)
+	}
+	if g.Config == nil || !g.Config.IsProfile1() {
+		return nil, fmt.Errorf("--p1-genesis %s: not a profile-1 genesis", path)
+	}
+	return g, nil
+}
+
+// loadReplayProfile1Prelude reads the prelude deltas and the funder key of
+// replay-v2 --p1-prelude. Both or neither must be given. Errors never quote
+// key material.
+func loadReplayProfile1Prelude(deltaPaths []string, keyPath string) ([]*replay.P1AllocDelta, *ecdsa.PrivateKey, error) {
+	if len(deltaPaths) == 0 && keyPath == "" {
+		return nil, nil, nil
+	}
+	if len(deltaPaths) == 0 || keyPath == "" {
+		return nil, nil, errors.New("--p1-prelude and --p1-prelude-funder-key go together")
+	}
+	key, err := crypto.LoadECDSA(keyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--p1-prelude-funder-key %s: not a 64-hex secp256k1 key", keyPath)
+	}
+	deltas := make([]*replay.P1AllocDelta, 0, len(deltaPaths))
+	for _, p := range deltaPaths {
+		d, err := replay.ReadP1AllocDelta(p)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--p1-prelude: %w", err)
+		}
+		deltas = append(deltas, d)
+	}
+	return deltas, key, nil
 }

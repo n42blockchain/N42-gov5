@@ -119,6 +119,9 @@ var RPCTopicMappings = map[string]interface{}{
 
 	// Witness protocol mapping.
 	RPCGetBlockWitnessTopicV1: new(sync_pb.GetBlockWitnessRequest),
+
+	// V14-1 signed view report (the body is not SSZ; see view_report.go).
+	RPCViewReportTopicV1: new(ViewReportRequest),
 }
 
 // Lookup tables for topic deconstruction.
@@ -144,6 +147,7 @@ var (
 		GetChangeSetRangeMessageName:       true,
 		HotStuffDirectMessageName:          true,
 		GetBlockWitnessMessageName:         true,
+		ViewReportMessageName:              true,
 	}
 	versionMapping = map[string]bool{
 		SchemaVersionV1: true,

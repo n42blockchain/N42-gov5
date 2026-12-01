@@ -4,12 +4,15 @@
 package hotstuff
 
 import (
+	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -20,7 +23,7 @@ import (
 
 func am35EarlyImport(t *testing.T, e *ConsensusEngine, hash, parent types.Hash) {
 	t.Helper()
-	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: hash, ParentHash: parent, PrePersist: true}); err != nil {
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: hash, ParentHash: parent, PrePersist: true, Executed: true}); err != nil {
 		t.Fatalf("early import: %v", err)
 	}
 }
@@ -98,8 +101,9 @@ func TestAM35DurableNoticeIsFinal(t *testing.T) {
 	}
 }
 
-// R1 is unaffected: the early executed notice of the parent still releases
-// the prepare vote of a checked child on profile 1.
+// R1 follows the early notices: once the parent and the checked child have
+// both been executed (the early, not yet durable notice), the prepare vote
+// is released on profile 1. Durability is not a Round-1 requirement.
 func TestAM35PrepareVoteStillFollowsEarlyNotice(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	blk, parent := types.Hash{0xD4}, types.Hash{0xC4}
@@ -120,8 +124,12 @@ func TestAM35PrepareVoteStillFollowsEarlyNotice(t *testing.T) {
 		t.Fatalf("voted before the parent executed: %d", n)
 	}
 	am35EarlyImport(t, e, parent, types.Hash{})
+	if n := p1Votes(ch, MsgVote); n != 0 {
+		t.Fatalf("voted before the block itself executed: %d", n)
+	}
+	am35EarlyImport(t, e, blk, parent)
 	if n := p1Votes(ch, MsgVote); n != 1 {
-		t.Fatalf("after the parent's early notice: %d prepare votes, want 1", n)
+		t.Fatalf("after the block's early notice: %d prepare votes, want 1", n)
 	}
 }
 
@@ -213,5 +221,68 @@ func TestAM35ServiceLegacyUnchanged(t *testing.T) {
 	}
 	if _, early := s.notifiedEarly[blk]; early {
 		t.Fatal("legacy chain armed the durable upgrade")
+	}
+}
+
+// Service level (v1.4 item 1): the blockchain's unwind notice drops the
+// engine's import mark and the notify dedup entry of a reverted block, so the
+// re-import's notice reaches the engine again. A block on the committed chain
+// is never dropped, and a legacy chain ignores the notice.
+func TestServiceUnwindNoticeDropsImportMarks(t *testing.T) {
+	s, setup, _, _ := hsTNewNotifyService(t)
+	s.engine.chainConfig = &params.ChainConfig{N42Profile: params.N42Profile1}
+	e := s.engine.Engine()
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+
+	committedHdr := &block.Header{Number: uint256.NewInt(1), Difficulty: uint256.NewInt(0), ParentHash: p1TestIdentity.GenesisHash}
+	committed := hsTWriteHeader(t, s, committedHdr)
+	revertedHdr := &block.Header{Number: uint256.NewInt(2), Difficulty: uint256.NewInt(0), ParentHash: committed}
+	reverted := hsTWriteHeader(t, s, revertedHdr)
+	if err := s.db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, committed, 1); err != nil {
+			return err
+		}
+		return rawdb.WriteHotStuffCommittedHead(tx, committed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.NotifyBlockImported(committed, types.Hash{})
+	s.NotifyBlockImported(reverted, types.Hash{})
+
+	marked := func(h types.Hash) (engine, notified bool) {
+		e.mu.Lock()
+		engine = e.importedBlocks[h]
+		e.mu.Unlock()
+		s.pendingMu.Lock()
+		_, notified = s.notifiedImports[h]
+		s.pendingMu.Unlock()
+		return
+	}
+	s.NotifyBlocksUnwound([]types.Hash{reverted, committed})
+	if eng, n := marked(reverted); eng || n {
+		t.Fatalf("reverted block still marked: engine=%v notified=%v", eng, n)
+	}
+	if eng, n := marked(committed); !eng || !n {
+		t.Fatalf("committed block lost its marks: engine=%v notified=%v", eng, n)
+	}
+	for _, h := range s.notifiedFIFO {
+		if h == reverted {
+			t.Fatal("reverted block left in notifiedFIFO")
+		}
+	}
+	// The re-import is not deduplicated away.
+	s.NotifyBlockImported(reverted, types.Hash{})
+	if eng, n := marked(reverted); !eng || !n {
+		t.Fatalf("re-import not delivered: engine=%v notified=%v", eng, n)
+	}
+
+	// Legacy chain: the notice is ignored.
+	ls, _, _, _ := hsTNewNotifyService(t)
+	lblk := hsTWriteHeader(t, ls, revertedHdr)
+	ls.NotifyBlockImported(lblk, types.Hash{})
+	ls.NotifyBlocksUnwound([]types.Hash{lblk})
+	if _, ok := ls.notifiedImports[lblk]; !ok || !ls.engine.Engine().importedBlocks[lblk] {
+		t.Fatal("legacy chain dropped import marks on the unwind notice")
 	}
 }

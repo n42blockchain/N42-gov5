@@ -43,8 +43,13 @@ const (
 	FileManifest = "bundle.json"
 )
 
-// ManifestFormat names the bundle layout.
-const ManifestFormat = "n42-profile1-snapshot-bundle/1"
+// ManifestFormat names the bundle layout (CP1, the cross-client checkpoint
+// start). It is the only name a profile-1 import accepts.
+const ManifestFormat = "n42-cp1-bundle/1"
+
+// LegacyManifestFormat is the name earlier gov5 builds wrote. Only
+// non-profile-1 tooling reads it; a profile-1 import refuses it.
+const LegacyManifestFormat = "n42-profile1-snapshot-bundle/1"
 
 // Manifest is bundle.json. It is descriptive: an importer authenticates the
 // bundle from the anchor, not from the manifest, and checks the file digests
@@ -89,7 +94,9 @@ type Bundle struct {
 }
 
 // ReadBundle reads dir and checks every file against the manifest digests.
-func ReadBundle(dir string) (*Bundle, error) {
+// profile1 says the target chain is profile 1, which accepts only
+// ManifestFormat; other tooling also accepts LegacyManifestFormat.
+func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 	b := &Bundle{Dir: dir}
 	raw, err := os.ReadFile(filepath.Join(dir, FileManifest))
 	if err != nil {
@@ -99,8 +106,8 @@ func ReadBundle(dir string) (*Bundle, error) {
 	if err := json.Unmarshal(raw, m); err != nil {
 		return nil, fmt.Errorf("bundle manifest: %w", err)
 	}
-	if m.Format != ManifestFormat {
-		return nil, fmt.Errorf("bundle manifest: format %q, this importer reads %q", m.Format, ManifestFormat)
+	if err := checkManifestFormat(m.Format, profile1); err != nil {
+		return nil, err
 	}
 	b.Manifest = m
 	for _, f := range []struct {
@@ -117,6 +124,18 @@ func ReadBundle(dir string) (*Bundle, error) {
 		*f.dst = data
 	}
 	return b, nil
+}
+
+func checkManifestFormat(format string, profile1 bool) error {
+	switch {
+	case format == ManifestFormat:
+		return nil
+	case format == LegacyManifestFormat && !profile1:
+		return nil
+	case format == LegacyManifestFormat:
+		return fmt.Errorf("bundle manifest: format %q is the pre-CP1 name, a profile-1 import reads only %q (re-export the bundle)", format, ManifestFormat)
+	}
+	return fmt.Errorf("bundle manifest: format %q, this importer reads %q", format, ManifestFormat)
 }
 
 func checkDigest(m *Manifest, name string, data []byte) error {

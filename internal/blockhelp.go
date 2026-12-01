@@ -353,6 +353,10 @@ func historySystemCall(contract types.Address, chainConfig *params.ChainConfig, 
 // EIP-7002 (withdrawal requests) and EIP-7251 (consolidation requests) system
 // contracts MUST have code deployed at their addresses; otherwise the block is invalid.
 func ProcessPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine) ([]hexutil.Bytes, error) {
+	return processPragueSystemCalls(chainConfig, ibs, header, engine, state.NewNoopWriter())
+}
+
+func processPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine, noop state.StateWriter) ([]hexutil.Bytes, error) {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil, nil
 	}
@@ -366,7 +370,6 @@ func ProcessPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraB
 	}
 	registry := resolvePragueSystemContractRegistry(chainConfig, rules, header.Time)
 
-	noop := state.NewNoopWriter()
 	requests := make([]hexutil.Bytes, 0, 2)
 	for _, systemCall := range registry.executionRequests {
 		if ibs.GetCodeSize(systemCall.contract) == 0 {
@@ -387,6 +390,12 @@ func ProcessPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraB
 // ProcessExecutionBlockEnd applies shared end-of-block execution hooks and
 // returns any execution requests emitted by the active fork.
 func ProcessExecutionBlockEnd(receipts block.Receipts, chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine) ([]hexutil.Bytes, error) {
+	return ProcessExecutionBlockEndWithWriter(receipts, chainConfig, ibs, header, engine, state.NewNoopWriter())
+}
+
+// ProcessExecutionBlockEndWithWriter is ProcessExecutionBlockEnd finalizing
+// the system calls' writes through writer (replay).
+func ProcessExecutionBlockEndWithWriter(receipts block.Receipts, chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine, writer state.StateWriter) ([]hexutil.Bytes, error) {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil, nil
 	}
@@ -403,7 +412,7 @@ func ProcessExecutionBlockEnd(receipts block.Receipts, chainConfig *params.Chain
 	if err != nil {
 		return nil, err
 	}
-	pragueRequests, err := ProcessPragueSystemCalls(chainConfig, ibs, header, engine)
+	pragueRequests, err := processPragueSystemCalls(chainConfig, ibs, header, engine, writer)
 	if err != nil {
 		return nil, err
 	}

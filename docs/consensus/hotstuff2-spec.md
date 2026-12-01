@@ -534,6 +534,18 @@ lock above the proposal's justify. A refused vote increments
 (`proposal.go:524`, once per view) and logs a warning. Test:
 `TestV131HeldPrepareVoteRechecksLock` (`v131_held_vote_safety_test.go:15`).
 
+v1.3.1c (AM44 item 3): the cast-time check is the rank rule plus the classic
+safe extends clause — vote if `justify.view >= lock.view` OR the proposed
+block extends the lock block, decided by hash links only (the block itself,
+its justify block, or an ancestor through `importedParents`); unknown
+ancestry falls back to the rank rule, and a profile-1 engine without a
+recorded justify refuses. `processProposal` keeps the rank rule alone, as in
+the paper (coordinator ruling 2026-11-30: no change there). Tests:
+`TestV131G4LockOnVotedBlockStillVotes`,
+`TestV131G4PrepareQCBeforeImportStillVotesOnce`,
+`TestV131G4LockOnAncestorStillVotes`, `TestV131G4LockOnConflictingBlockDrops`,
+`TestV131G4UnknownAncestryBelowLockRefuses`.
+
 ### G5 — NewView only after the view entry is durable (AM38 item 9)
 
 `tryFormTCAndAdvance` (`timeout.go:788`) sends the new leader's NewView only

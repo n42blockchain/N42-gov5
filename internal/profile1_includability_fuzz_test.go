@@ -675,19 +675,9 @@ floor:
 			break
 		}
 	}
-	if plan, err := deferredTxPlan(w.r.cfg, hdr, txs); err == nil {
-		credited := false
-		for _, sd := range plan {
-			if !sd.credit.IsZero() {
-				credited = true
-			}
-			sd.credit.Clear()
-		}
-		bc := &BlockChain{ChainDB: w.r.db, chainConfig: w.r.cfg}
-		if credited && bc.checkSenderStates(hdr.Number.Uint64(), plan) != nil {
-			causes = append(causes, "credit("+w.creditWhy(txs, st, failAt)+")")
-		}
-	}
+	// The final rule counts no in-block credit, so the old "credit" cause
+	// cannot occur; an unsound block it would have explained is UNEXPLAINED.
+	_ = w.creditWhy
 	if len(causes) == 0 {
 		return "UNEXPLAINED " + w.shape(txs, st, failAt)
 	}

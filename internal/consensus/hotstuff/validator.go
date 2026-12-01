@@ -15,8 +15,10 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
@@ -33,6 +35,9 @@ type ValidatorInfo struct {
 type ValidatorSet struct {
 	validators     []ValidatorInfo
 	faultTolerance uint32 // f = (n-1)/3
+	// id memoizes SetID; the validators slice is never mutated after
+	// construction, so the digest is computed at most once per set.
+	id atomic.Pointer[types.Hash]
 }
 
 // NewValidatorSet creates a new validator set.
@@ -80,6 +85,25 @@ func (vs *ValidatorSet) QuorumSize() int {
 // FaultTolerance returns f.
 func (vs *ValidatorSet) FaultTolerance() uint32 {
 	return vs.faultTolerance
+}
+
+// SetID is the v1.4 set_id of the set: keccak256 of the 48-byte compressed
+// public keys in index order (V14-3). ok is false when a validator has no
+// public key; such a set has no identity and nothing is keyed on it.
+func (vs *ValidatorSet) SetID() (id types.Hash, ok bool) {
+	if p := vs.id.Load(); p != nil {
+		return *p, true
+	}
+	h := crypto.NewKeccakState()
+	for _, v := range vs.validators {
+		if v.PublicKey == nil {
+			return types.Hash{}, false
+		}
+		h.Write(v.PublicKey.Marshal())
+	}
+	_, _ = h.Read(id[:])
+	vs.id.Store(&id)
+	return id, true
 }
 
 // GetPublicKey returns the BLS public key for a validator by index.

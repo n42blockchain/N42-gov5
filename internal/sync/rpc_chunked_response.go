@@ -144,8 +144,15 @@ var legacyProtoBlocks atomic.Bool
 // would silently start losing the field at the fork. Being wrong in the other
 // direction only costs compatibility with peers that predate RLP, which is why
 // the default is off.
+//
+// A Profile-1 chain never takes the fallback: every gov5 block writer on it
+// emits RLP (range, by-hash, push, gossip, v11 range, torrent export), and
+// protobuf cannot tell an absent body field from a present empty one, nor
+// does it refuse unknown fields, so a block would have more than one wire
+// encoding there. HasMobileAnchor already reports true on Profile 1; the
+// explicit test keeps the rule if that ever changes.
 func AllowLegacyProtoBlocks(cfg *params.ChainConfig) {
-	legacyProtoBlocks.Store(cfg != nil && cfg.BALTime == nil && !cfg.HasMobileAnchor())
+	legacyProtoBlocks.Store(cfg != nil && !cfg.IsProfile1() && cfg.BALTime == nil && !cfg.HasMobileAnchor())
 }
 
 // decodeChunkedBlock accepts both generations of the block-range wire payload.

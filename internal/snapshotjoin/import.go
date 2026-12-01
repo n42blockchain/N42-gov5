@@ -24,6 +24,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/qmdb"
@@ -44,7 +45,11 @@ type Result struct {
 	LiveLeaves   uint64
 	AnchorView   uint64
 	AnchorNumber uint64
-	Headers      int
+	// FloorQ is CP1's q: the highest view of any verified certificate in
+	// the bundle (the anchor QC and every QC embedded in a header above the
+	// pivot). The node refuses a vote floor below VAT(q + 1).
+	FloorQ  uint64
+	Headers int
 }
 
 // stateTables are replaced wholesale by an import: the plain state, the
@@ -82,7 +87,10 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		logger = log.New()
 	}
 	started := time.Now()
-	b, err := ReadBundle(dir)
+	if err := requireFreshDatabase(tx, genesisHash); err != nil {
+		return nil, err
+	}
+	b, err := ReadBundle(dir, cfg.IsProfile1())
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +164,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 
 	// The forest.
+	if err := checkPortableFormat(cfg, b.QMDB); err != nil {
+		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
+	}
 	tree, verification, err := qmdb.ImportPortableSnapshot(b.QMDB, id.ChainID, qmdb.Hash(genesisHash))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
@@ -230,6 +241,10 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if err := rawdb.WriteQMDBApplied(tx, pivot, pivotHash); err != nil {
 		return nil, err
 	}
+	// CP1 section 7: what history this node holds, for n42_lowestAvailableBlock.
+	if err := rawdb.WriteSnapshotPivot(tx, pivot, nextHdr.Hash()); err != nil {
+		return nil, err
+	}
 	// SYNC §5.3.1: the executed result of P is what header(P+1) carries.
 	rh := rawdb.EmptyRequestsHash
 	if nextHdr.RequestsHash != nil {
@@ -240,28 +255,80 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}); err != nil {
 		return nil, err
 	}
+	// CP1 section 6: q, the bound under the node's first vote floor.
+	q := BundleFloorView(id, anchor, pivot)
+	if err := hotstuff.WriteCP1AnchorView(tx, q); err != nil {
+		return nil, fmt.Errorf("record the CP1 anchor view: %w", err)
+	}
 	res := &Result{
-		Pivot: pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
+		FloorQ: q,
+		Pivot:  pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
 		LiveLeaves: uint64(tree.LiveCount()), AnchorView: anchor.QC.View, AnchorNumber: anchor.Headers[0].Number.Uint64(), Headers: written,
 	}
 	logger.Info("snapshot bundle verified and installed", "pivot", pivot, "hash", pivotHash, "postStateRoot", root,
 		"accounts", accounts, "storageSlots", slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
-		"anchorBlock", res.AnchorNumber, "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
+		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", uint64(hotstuff.CP1MinFloor(q, hotstuff.EnterRuleForChain(cfg))), "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
 	return res, nil
 }
 
-func decodeHeader(data []byte, name string) (*block.Header, error) {
-	text := strings.TrimSpace(string(data))
-	if strings.HasPrefix(text, "0x") {
-		raw, err := hexutil.Decode(text)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+// BundleFloorView is CP1's q: the highest view of any verified certificate
+// in the bundle -- the anchor's commit QC (already verified) and every
+// commit QC embedded in a header above the pivot that verifies against the
+// genesis set. A QC that does not verify adds nothing.
+func BundleFloorView(id *Identity, a *Anchor, pivot uint64) uint64 {
+	q := a.QC.View
+	for _, h := range a.Headers {
+		if h.Number == nil || h.Number.Uint64() <= pivot {
+			continue
 		}
-		data = raw
+		qc, err := hotstuff.ExtractHeaderQC(h.Extra)
+		if err != nil || qc == nil || qc.View <= q {
+			continue
+		}
+		if id.VerifyQC(qc) == nil {
+			q = qc.View
+		}
+	}
+	return q
+}
+
+// requireFreshDatabase refuses a database that holds anything beyond the
+// genesis of genesisHash: a block above genesis, a chain head other than the
+// genesis, or an applied QMDB marker above block 0. Nothing is written
+// before this check.
+func requireFreshDatabase(tx kv.Getter, genesisHash types.Hash) error {
+	if g, err := rawdb.ReadCanonicalHash(tx, 0); err != nil {
+		return err
+	} else if g != genesisHash {
+		return fmt.Errorf("the datadir has no genesis %x to install over (canonical block 0 is %x)", genesisHash, g)
+	}
+	if h, err := rawdb.ReadCanonicalHash(tx, 1); err != nil {
+		return err
+	} else if h != (types.Hash{}) {
+		return fmt.Errorf("the datadir is not empty: it already holds block 1 (%x); a snapshot install needs a fresh datadir", h)
+	}
+	if h := rawdb.ReadHeadBlockHash(tx); h != (types.Hash{}) && h != genesisHash {
+		return fmt.Errorf("the datadir is not empty: its head block is %x, not the genesis", h)
+	}
+	if n, _, ok, err := rawdb.ReadQMDBApplied(tx); err != nil {
+		return err
+	} else if ok && n != 0 {
+		return fmt.Errorf("the datadir is not empty: QMDB is applied at block %d", n)
+	}
+	return nil
+}
+
+func decodeHeader(data []byte, name string) (*block.Header, error) {
+	// Raw canonical RLP only (CP1): a hex text file is refused.
+	if text := bytes.TrimSpace(data); bytes.HasPrefix(text, []byte("0x")) || bytes.HasPrefix(text, []byte("0X")) {
+		return nil, fmt.Errorf("%s: hex-encoded header; the bundle carries raw canonical RLP only", name)
 	}
 	h := new(block.Header)
 	if err := rlp.DecodeBytes(data, h); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if enc, err := rlp.EncodeToBytes(h); err != nil || !bytes.Equal(enc, data) {
+		return nil, fmt.Errorf("%s: not canonical RLP (it does not re-encode to the same bytes)", name)
 	}
 	if h.Number == nil || !h.Number.IsUint64() {
 		return nil, fmt.Errorf("%s: header without a number", name)
@@ -440,4 +507,20 @@ func parseHash32(s string) (types.Hash, error) {
 		return types.Hash{}, fmt.Errorf("%d bytes", len(raw))
 	}
 	return types.BytesToHash(raw), nil
+}
+
+// checkPortableFormat refuses, on profile 1, a portable snapshot that is not
+// the v2 tombstone layout (CP1).
+func checkPortableFormat(cfg *params.ChainConfig, encoded []byte) error {
+	if !cfg.IsProfile1() {
+		return nil
+	}
+	f, ok := qmdb.DetectPortableFormat(encoded)
+	if !ok {
+		return errors.New("not a QMDB portable snapshot (unknown magic)")
+	}
+	if f != qmdb.PortableFormatTombstone {
+		return fmt.Errorf("portable snapshot format is %s (version byte %d); profile 1 requires the tombstone layout (version byte %d)", f, byte(f), byte(qmdb.PortableFormatTombstone))
+	}
+	return nil
 }

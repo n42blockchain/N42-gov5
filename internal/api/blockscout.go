@@ -116,6 +116,10 @@ func (s *BlockChainAPI) Hashrate() hexutil.Uint64 {
 // PendingBlockNumber and LatestBlockNumber both return the current head block.
 // Negative numbers (other than the two special values above) are rejected.
 func (s *BlockChainAPI) getBlockByNumber(number jsonrpc.BlockNumber) (block.IBlock, error) {
+	number, err := s.api.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, s.api.BlockChain())
 	if err != nil {
 		return nil, err
@@ -200,6 +204,10 @@ func (s *BlockChainAPI) GetUncleByBlockNumberAndIndex(ctx context.Context, block
 
 // getBlockByNumber resolves a block by its jsonrpc.BlockNumber for TransactionAPI.
 func (s *TransactionAPI) getBlockByNumber(number jsonrpc.BlockNumber) (block.IBlock, error) {
+	number, err := s.api.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, s.api.BlockChain())
 	if err != nil {
 		return nil, err
@@ -420,6 +428,10 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 	}
 	defer tx.Rollback()
 
+	blockNrOrHash, err = s.api.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
 	if src := s.api.proofSource; src != nil {
 		if n, ok := proofBlockNumber(tx, blockNrOrHash); ok {
 			res, err := src.ProveAt(ctx, tx, address, storageKeys, n)
