@@ -14,6 +14,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
+	prometheus "github.com/n42blockchain/N42/common/metrics"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
@@ -46,7 +47,9 @@ var ErrMinerParentNotApplied = errors.New("parent is not the applied head and it
 // nonces contiguous from the state, worst-case cost within the balance,
 // intrinsic gas within the gas limit, block gas within the header's
 // limit) -- the rule that keeps execution from ever failing a committed
-// block. Returns checked=false when the block is before the fork; retry
+// block. Returns checked=false when the block is before the fork, and when
+// it is already applied here but cannot be re-checked
+// (ErrAppliedBlockUnchecked); retry
 // asks the caller to run the check again once the parent is applied.
 func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool, err error) {
 	hdr, ok := blk.Header().(*block.Header)
@@ -436,7 +439,10 @@ func (bc *BlockChain) checkSenderStatesWith(number uint64, plan []*deferredSende
 // block: its nonce moved). Passing such a block on the header rules alone
 // let a block refused before its import pass once imported (after the
 // refusal left the verdict memory). A node that keeps no changeset for the
-// block cannot tell and passes it, as before.
+// block (a snapshot join's pivot and the headers below it) or has pruned it
+// cannot tell: the block is returned NOT checked (checked=false with
+// ErrAppliedBlockUnchecked), so no verdict is recorded and no pre-import vote
+// is unlocked. The node already imported the block, so nothing is lost.
 func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (checked, retry bool, err error) {
 	profile1 := bc.chainConfig.IsProfile1()
 	refuse := func(err error) (bool, bool, error) {
@@ -462,18 +468,41 @@ func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (ch
 	for i, st := range plan {
 		senders[i] = st.addr
 	}
+	// Below the prune horizon the rows are gone or half-deleted: the pruner
+	// raises the horizon before it deletes anything.
+	if below, ok, err := rawdb.ReadStatePrunedBelow(tx); err != nil {
+		return true, true, err
+	} else if ok && number < below {
+		return appliedBlockUnchecked("applied_pruned", number, blk,
+			fmt.Errorf("%w: block %d is below the prune horizon %d", ErrAppliedBlockUnchecked, number, below))
+	}
 	parent, known, err := preBlockAccounts(tx, number, senders)
 	if err != nil {
 		return true, true, err
 	}
 	if !known {
-		log.Debug("deferred check: no changeset for an applied block, passing it on the header rules", "number", number)
-		return true, false, nil
+		return appliedBlockUnchecked("applied_no_changeset", number, blk,
+			fmt.Errorf("%w: no changeset kept for block %d", ErrAppliedBlockUnchecked, number))
 	}
 	if err := bc.checkSenderStatesWith(number, plan, parent); err != nil {
 		return refuse(err)
 	}
 	return true, false, nil
+}
+
+// ErrAppliedBlockUnchecked: the block is applied here, but this node holds no
+// pre-block state for its senders (no changeset kept, or pruned), so its
+// transactions cannot be checked. Returned with checked=false: not a pass and
+// not a refusal.
+var ErrAppliedBlockUnchecked = errors.New("deferred execution: applied block cannot be re-checked")
+
+// appliedBlockUnchecked logs and counts an applied block left unchecked and
+// returns it as not checked.
+func appliedBlockUnchecked(reason string, number uint64, blk block.IBlock, err error) (bool, bool, error) {
+	prometheus.GetOrCreateCounter(fmt.Sprintf(`n42_blocks_unchecked_total{reason=%q}`, reason)).Inc()
+	log.Warn("deferred check: applied block left unchecked, no pre-import vote", "reason", reason,
+		"number", number, "hash", blk.Hash().Hex()[:12], "err", err)
+	return false, false, err
 }
 
 // preBlockReader serves the accounts as they were before a block, read from
