@@ -135,9 +135,10 @@ func TestJournalUpgradeLoadsPinRecord(t *testing.T) {
 }
 
 // TestJournalForwardCompatTrailingBytes: a record a later version wrote,
-// with unknown fields after entry_jc, loads on v1.4 with every field it
-// knows (rolling back from that version keeps the journal), while a record
-// cut inside the entry section is still refused as corrupt.
+// with unknown fields after the entry section (entry_tc, entry_jc,
+// entry_qc), loads on v1.4 with every field it knows (rolling back from
+// that version keeps the journal), while a record cut inside the entry
+// section is still refused as corrupt.
 func TestJournalForwardCompatTrailingBytes(t *testing.T) {
 	setup := detTestSetup(t, 4)
 	want := downgradeState(t, setup)
@@ -146,7 +147,8 @@ func TestJournalForwardCompatTrailingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want.EntryTC, want.EntryJC = &tc, jc
+	qc := p1QC(t, setup.keys, setup.vs, 10, types.Hash{0x0a}, H2V4VoteSigningMessage(p1TestIdentity, 10, types.Hash{0x0a}), 0, 1, 2)
+	want.EntryTC, want.EntryJC, want.EntryQC = &tc, jc, &qc
 	v14 := journalRaw(t, want)
 	future := append(append([]byte(nil), v14...), 0x01, 0x00, 0x00, 0x00, 0xfe, 0xed, 0xfa, 0xce, 0x07)
 
@@ -159,6 +161,14 @@ func TestJournalForwardCompatTrailingBytes(t *testing.T) {
 	lockGot, _ := encodeQC(&got.LockedQC)
 	comWant, _ := encodeQC(&want.LastCommittedQC)
 	comGot, _ := encodeQC(&got.LastCommittedQC)
+	if got.EntryQC == nil {
+		t.Fatal("entry_qc lost")
+	}
+	eqWant, _ := encodeQC(&qc)
+	eqGot, _ := encodeQC(got.EntryQC)
+	if !bytes.Equal(eqGot, eqWant) {
+		t.Fatal("entry_qc differs")
+	}
 	if got.View != want.View || got.ConsecutiveTimeouts != want.ConsecutiveTimeouts ||
 		got.LastVotedView != want.LastVotedView || got.LastVotedHash != want.LastVotedHash ||
 		got.LastCommitVotedView != want.LastCommitVotedView || got.LastCommitVotedHash != want.LastCommitVotedHash ||
@@ -168,8 +178,51 @@ func TestJournalForwardCompatTrailingBytes(t *testing.T) {
 		!bytes.Equal(tcGot, tcWant) || !bytes.Equal(jcGot, jcWant) {
 		t.Fatalf("record with trailing bytes loads %+v", got)
 	}
-	// Cut inside entry_jc: corrupt, not a later field.
+	// Cut inside entry_qc: corrupt, not a later field.
 	if _, err := decodeConsensusStateV2(v14[:len(v14)-1]); err == nil {
-		t.Fatal("a record cut inside entry_jc loaded")
+		t.Fatal("a record cut inside entry_qc loaded")
+	}
+}
+
+// TestJournalEntryQCIsAnAppendedSlot: entry_qc is appended after entry_jc
+// and nothing before it moves, so a reader that knows only entry_tc and
+// entry_jc (v1.4 up to b74d12ac) skips it and reads the same entry TC and
+// JC, and the pin, which stops at the vote floor, reads the same state.
+// With only an entry_qc the section still carries empty entry_tc and
+// entry_jc slots.
+func TestJournalEntryQCIsAnAppendedSlot(t *testing.T) {
+	setup := detTestSetup(t, 4)
+	base := downgradeState(t, setup)
+	tc := p1TC(t, setup, 8, base.LockedQC)
+	jc, err := FormJC([]*TimeoutMessage{p1FutureTimeout(setup, 1, 9), p1FutureTimeout(setup, 3, 11)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qc := p1QC(t, setup.keys, setup.vs, 10, types.Hash{0x0a}, H2V4VoteSigningMessage(p1TestIdentity, 10, types.Hash{0x0a}), 0, 1, 2)
+	qcBytes, _ := encodeQC(&qc)
+
+	withTCJC := *base
+	withTCJC.EntryTC, withTCJC.EntryJC = &tc, jc
+	withAll := withTCJC
+	withAll.EntryQC = &qc
+	a, b := journalRaw(t, &withTCJC), journalRaw(t, &withAll)
+	if !bytes.HasPrefix(b, a) || len(b) != len(a)+4+len(qcBytes) {
+		t.Fatalf("entry_qc is not a slot appended after entry_jc: %d -> %d bytes", len(a), len(b))
+	}
+
+	onlyQC := *base
+	onlyQC.EntryQC = &qc
+	pinLayout, c := journalRaw(t, base), journalRaw(t, &onlyQC)
+	if !bytes.HasPrefix(c, pinLayout) || len(c) != len(pinLayout)+4+4+4+len(qcBytes) {
+		t.Fatalf("entry_qc alone: %d bytes after a %d-byte pin layout", len(c), len(pinLayout))
+	}
+	st := journalDecode(t, c)
+	if st.EntryTC != nil || st.EntryJC != nil || st.EntryQC == nil || st.EntryQC.View != 10 || st.LockedQC.View != 7 {
+		t.Fatalf("entry_qc alone loads tc %v jc %v qc %+v lock %d", st.EntryTC, st.EntryJC, st.EntryQC, st.LockedQC.View)
+	}
+	if path := os.Getenv("N42_V14_JOURNAL_DUMP_QC"); path != "" {
+		if err := os.WriteFile(path, []byte(hex.EncodeToString(b)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

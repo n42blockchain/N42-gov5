@@ -87,6 +87,15 @@ type ConsensusState struct {
 	// only.
 	EntryTC *TimeoutCertificate
 	EntryJC *JoinCertificate
+	// EntryQC is the highest verified QC this node entered a view by
+	// ("entered by QC": a QC view jump, a view-report QC), written
+	// unclamped. The lock above is clamped to a durably held block on
+	// profile 1 (AM35, persistableLock), so it may sit below the QC the
+	// view was entered by; EntryQC keeps enter(cert) >= w for such views.
+	// It counts for enter() and V14-1 reports only and is never restored
+	// as the lock. Third optional field of the entry section, after
+	// entry_jc.
+	EntryQC *QuorumCertificate
 
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
@@ -124,9 +133,10 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// trailing fields append without breaking an older decoder, which ignores
 	// them. highestTimeoutView (E7a) is the first such trailing field.
 	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending), and
-	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc. A decoder
-	// ignores whatever follows the last field it knows.
-	var tcBytes, jcBytes []byte
+	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc + qcLen(4)
+	// + qc. A decoder ignores whatever follows the last field it knows (a
+	// reader that knows only entry_tc and entry_jc skips entry_qc).
+	var tcBytes, jcBytes, qcBytes []byte
 	if state.EntryTC != nil {
 		if tcBytes, err = encodeTC(state.EntryTC); err != nil {
 			return fmt.Errorf("encode entry_tc: %w", err)
@@ -137,9 +147,18 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			return fmt.Errorf("encode entry_jc: %w", err)
 		}
 	}
+	if state.EntryQC != nil {
+		if qcBytes, err = encodeQC(state.EntryQC); err != nil {
+			return fmt.Errorf("encode entry_qc: %w", err)
+		}
+	}
+	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil
 	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
-	if tcBytes != nil || jcBytes != nil {
+	if entrySection {
 		size += 4 + len(tcBytes) + 4 + len(jcBytes)
+		if qcBytes != nil {
+			size += 4 + len(qcBytes)
+		}
 	}
 	buf := make([]byte, size)
 
@@ -169,13 +188,18 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 		buf[pos] = 1
 	}
 	pos++
-	if tcBytes != nil || jcBytes != nil {
+	if entrySection {
 		binary.LittleEndian.PutUint32(buf[pos:], uint32(len(tcBytes)))
 		pos += 4
 		pos += copy(buf[pos:], tcBytes)
 		binary.LittleEndian.PutUint32(buf[pos:], uint32(len(jcBytes)))
 		pos += 4
-		copy(buf[pos:], jcBytes)
+		pos += copy(buf[pos:], jcBytes)
+		if qcBytes != nil {
+			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(qcBytes)))
+			pos += 4
+			copy(buf[pos:], qcBytes)
+		}
 	}
 
 	return tx.Put(modules.HotStuffState, hotstuffStateKey, buf)
@@ -262,6 +286,9 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	}
 	if prev.EntryJC != nil && (merged.EntryJC == nil || prev.EntryJC.View() > merged.EntryJC.View()) {
 		merged.EntryJC = prev.EntryJC
+	}
+	if prev.EntryQC != nil && (merged.EntryQC == nil || prev.EntryQC.View > merged.EntryQC.View) {
+		merged.EntryQC = prev.EntryQC
 	}
 	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
 		return nil, err
@@ -394,18 +421,30 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 	case rest != 0:
 		return nil, fmt.Errorf("hotstuff state corrupted: truncated vote_floor (%d bytes)", rest)
 	}
-	// Optional trailing fields (V14-1): entry TC and entry JC.
+	// Optional trailing fields (V14-1): entry TC, entry JC, entry QC.
 	if len(val) > next {
 		tcBytes, after, err := readLenPrefixed(val, next, "entry_tc")
 		if err != nil {
 			return nil, err
 		}
-		// Bytes after entry_jc are a later version's trailing fields: ignored,
-		// as every earlier decoder ignores the fields appended after it (the
-		// pin ignores this section), so a rollback still loads the record.
-		jcBytes, _, err := readLenPrefixed(val, after, "entry_jc")
+		jcBytes, end, err := readLenPrefixed(val, after, "entry_jc")
 		if err != nil {
 			return nil, err
+		}
+		// entry_qc is absent in records written before it. Bytes after it
+		// are a later version's trailing fields: ignored, as every earlier
+		// decoder ignores the fields appended after it (the pin ignores this
+		// whole section), so a rollback still loads the record.
+		if end < len(val) {
+			qcBytes, _, err := readLenPrefixed(val, end, "entry_qc")
+			if err != nil {
+				return nil, err
+			}
+			if len(qcBytes) > 0 {
+				if st.EntryQC, err = decodeQC(qcBytes); err != nil {
+					return nil, fmt.Errorf("decode entry_qc: %w", err)
+				}
+			}
 		}
 		if len(tcBytes) > 0 {
 			if st.EntryTC, err = decodeTC(tcBytes); err != nil {

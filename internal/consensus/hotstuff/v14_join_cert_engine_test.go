@@ -307,14 +307,15 @@ func TestJCEntryCertificatesPersist(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return tx.Put(modules.HotStuffState, hotstuffStateKey, append(append([]byte(nil), v...), 0))
+		// An empty entry_qc, then one byte of a later version's field.
+		return tx.Put(modules.HotStuffState, hotstuffStateKey, append(append([]byte(nil), v...), 0, 0, 0, 0, 0x5a))
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// A byte after entry_jc is a later version's field: ignored, the entry
-	// certificates still load (TestJournalForwardCompatTrailingBytes).
-	if st := am43Load(t, base); st.EntryTC == nil || st.EntryTC.View != 6 || st.EntryJC == nil || st.EntryJC.View() != 8 {
-		t.Fatalf("a byte after entry_jc: tc %+v jc %+v", st.EntryTC, st.EntryJC)
+	// A byte after the entry section is a later version's field: ignored,
+	// the entry certificates still load (TestJournalForwardCompatTrailingBytes).
+	if st := am43Load(t, base); st.EntryTC == nil || st.EntryTC.View != 6 || st.EntryJC == nil || st.EntryJC.View() != 8 || st.EntryQC != nil {
+		t.Fatalf("a byte after the entry section: tc %+v jc %+v qc %+v", st.EntryTC, st.EntryJC, st.EntryQC)
 	}
 }
 
