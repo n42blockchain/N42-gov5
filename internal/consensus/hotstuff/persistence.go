@@ -77,6 +77,17 @@ type ConsensusState struct {
 	VoteFloor        ViewNumber
 	VoteFloorPending bool
 
+	// EntryTC and EntryJC are the V14-1 durability records (JC amendment,
+	// AM38 item 9): the highest TC this node holds ("entered by TC") and the
+	// highest join certificate it formed ("entered by JC"). The record that
+	// enters view w is written with the view entry, before anything signed
+	// in w (the JC also before the Timeout(w) record), so a restart still
+	// holds a QC, TC or JC of view >= w - 1. Optional trailing fields after
+	// the vote floor, each u32-length-prefixed (length 0: none). Profile 1
+	// only.
+	EntryTC *TimeoutCertificate
+	EntryJC *JoinCertificate
+
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
 	VoteEpoch *voteEpochSnapshot
@@ -112,8 +123,23 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// only the first and let the second run to the end of the buffer), so new
 	// trailing fields append without breaking an older decoder, which ignores
 	// them. highestTimeoutView (E7a) is the first such trailing field.
-	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending).
+	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending), and
+	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc.
+	var tcBytes, jcBytes []byte
+	if state.EntryTC != nil {
+		if tcBytes, err = encodeTC(state.EntryTC); err != nil {
+			return fmt.Errorf("encode entry_tc: %w", err)
+		}
+	}
+	if state.EntryJC != nil {
+		if jcBytes, err = EncodeJC(state.EntryJC); err != nil {
+			return fmt.Errorf("encode entry_jc: %w", err)
+		}
+	}
 	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
+	if tcBytes != nil || jcBytes != nil {
+		size += 4 + len(tcBytes) + 4 + len(jcBytes)
+	}
 	buf := make([]byte, size)
 
 	pos := copy(buf, consensusStateMagicV2)
@@ -140,6 +166,15 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	pos += 8
 	if state.VoteFloorPending {
 		buf[pos] = 1
+	}
+	pos++
+	if tcBytes != nil || jcBytes != nil {
+		binary.LittleEndian.PutUint32(buf[pos:], uint32(len(tcBytes)))
+		pos += 4
+		pos += copy(buf[pos:], tcBytes)
+		binary.LittleEndian.PutUint32(buf[pos:], uint32(len(jcBytes)))
+		pos += 4
+		copy(buf[pos:], jcBytes)
 	}
 
 	return tx.Put(modules.HotStuffState, hotstuffStateKey, buf)
@@ -215,6 +250,13 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 		merged.VoteFloor = prev.VoteFloor
 	}
 	merged.VoteFloorPending = (merged.VoteFloorPending || prev.VoteFloorPending) && merged.VoteFloor == 0
+	// V14-1: the entry certificates are never lowered either.
+	if prev.EntryTC != nil && (merged.EntryTC == nil || prev.EntryTC.View > merged.EntryTC.View) {
+		merged.EntryTC = prev.EntryTC
+	}
+	if prev.EntryJC != nil && (merged.EntryJC == nil || prev.EntryJC.View() > merged.EntryJC.View()) {
+		merged.EntryJC = prev.EntryJC
+	}
 	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
 		return nil, err
 	}
@@ -342,8 +384,33 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 	case rest >= 9:
 		st.VoteFloor = binary.LittleEndian.Uint64(val[next:])
 		st.VoteFloorPending = val[next+8]&1 != 0
+		next += 9
 	case rest != 0:
 		return nil, fmt.Errorf("hotstuff state corrupted: truncated vote_floor (%d bytes)", rest)
+	}
+	// Optional trailing fields (V14-1): entry TC and entry JC.
+	if len(val) > next {
+		tcBytes, after, err := readLenPrefixed(val, next, "entry_tc")
+		if err != nil {
+			return nil, err
+		}
+		jcBytes, end, err := readLenPrefixed(val, after, "entry_jc")
+		if err != nil {
+			return nil, err
+		}
+		if end != len(val) {
+			return nil, fmt.Errorf("hotstuff state corrupted: %d bytes after entry_jc", len(val)-end)
+		}
+		if len(tcBytes) > 0 {
+			if st.EntryTC, err = decodeTC(tcBytes); err != nil {
+				return nil, fmt.Errorf("decode entry_tc: %w", err)
+			}
+		}
+		if len(jcBytes) > 0 {
+			if st.EntryJC, err = decodeJCLayout(jcBytes); err != nil {
+				return nil, fmt.Errorf("decode entry_jc: %w", err)
+			}
+		}
 	}
 	committedQC, err := decodeQC(committedQCBytes)
 	if err != nil {

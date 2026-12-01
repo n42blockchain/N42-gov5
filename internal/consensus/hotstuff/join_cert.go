@@ -140,6 +140,28 @@ func EncodeJC(jc *JoinCertificate) ([]byte, error) {
 // encoding the rules above do not allow. The error texts follow the n42-rs
 // generator (decode_jc).
 func DecodeJC(b []byte, n int) (*JoinCertificate, error) {
+	jc, err := decodeJCLayout(b)
+	if err != nil {
+		return nil, err
+	}
+	if need := JCEntriesFor(n); len(jc.Entries) != need {
+		return nil, fmt.Errorf("JC: %d entries, needs f+1 = %d", len(jc.Entries), need)
+	}
+	for _, e := range jc.Entries {
+		if int(e.Signer) >= n {
+			return nil, errors.New("JC: signer not a member")
+		}
+		if e.View == 0 {
+			return nil, errors.New("JC: view 0")
+		}
+	}
+	return jc, nil
+}
+
+// decodeJCLayout is DecodeJC without the checks that need the set (entry
+// count, membership) and the view-0 check: the journal stores a JC this
+// node formed and re-reads it with the layout rules only.
+func decodeJCLayout(b []byte) (*JoinCertificate, error) {
 	errTruncated := errors.New("JC: truncated")
 	at := 0
 	u16 := func() (uint16, bool) {
@@ -197,17 +219,6 @@ func DecodeJC(b []byte, n int) (*JoinCertificate, error) {
 	}
 	if len(b)-at != jcAggregateSize {
 		return nil, errors.New("JC: trailing bytes")
-	}
-	if need := JCEntriesFor(n); len(entries) != need {
-		return nil, fmt.Errorf("JC: %d entries, needs f+1 = %d", len(entries), need)
-	}
-	for _, e := range entries {
-		if int(e.Signer) >= n {
-			return nil, errors.New("JC: signer not a member")
-		}
-		if e.View == 0 {
-			return nil, errors.New("JC: view 0")
-		}
 	}
 	return &JoinCertificate{Entries: entries, AggregateSignature: append([]byte(nil), b[at:]...)}, nil
 }
