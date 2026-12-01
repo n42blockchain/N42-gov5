@@ -267,7 +267,7 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 	logger.Info("snapshot bundle verified and installed", "pivot", pivot, "hash", pivotHash, "postStateRoot", root,
 		"accounts", accounts, "storageSlots", slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
-		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", q+2, "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
+		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", uint64(hotstuff.CP1MinFloor(q, hotstuff.EnterRuleForChain(cfg))), "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
 	return res, nil
 }
 

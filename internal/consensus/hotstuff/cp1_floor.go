@@ -17,6 +17,7 @@ import (
 
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/params"
 )
 
 // cp1AnchorViewKey holds q (u64 LE) in the HotStuffState table.
@@ -56,6 +57,24 @@ func CP1MinFloor(q uint64, rule EnterRule) ViewNumber {
 		return ^ViewNumber(0)
 	}
 	return rule.VAT(q + 1)
+}
+
+// EnterRuleForChain is the view-entry rule a hotstuff engine on this chain
+// runs with (the adapter's tenure, epoch length and rotate-on-timeout
+// setting), for callers that have the chain config but no engine, e.g. the
+// snapshot import reporting CP1MinFloor. TestEnterRuleForChainMatchesEngine
+// keeps it equal to ConsensusEngine.EnterRule.
+func EnterRuleForChain(chainConfig *params.ChainConfig) EnterRule {
+	cfg := chainConfig.HotStuff
+	rule := EnterRule{Tenure: 1}
+	if cfg != nil {
+		rule.Tenure = max(cfg.LeaderTenure, 1)
+		rule.EpochLength = cfg.EpochLength
+	}
+	if on, from := rotateOnTimeoutFor(chainConfig, cfg); on {
+		rule.Rotate, rule.RotateFrom = true, from
+	}
+	return rule
 }
 
 // CheckCP1OperatorFloor refuses an operator floor below VAT(q + 1) (CP1

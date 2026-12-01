@@ -55,7 +55,7 @@ type ViewReportNetwork interface {
 type ViewReportConfig struct {
 	RoundInterval time.Duration // a new round while none completed (default 2 s)
 	ReplyTimeout  time.Duration // how long a round waits for replies (default 5 s)
-	MinFloor      ViewNumber    // CP1: q + 2 when the node started from a bundle
+	MinFloor      ViewNumber    // CP1: VAT(q + 1) (CP1MinFloor) when the node started from a bundle
 	// NonceSource draws a round's nonce; nil = crypto/rand.
 	NonceSource func() (types.Hash, error)
 }
