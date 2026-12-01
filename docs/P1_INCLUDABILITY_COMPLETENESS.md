@@ -104,6 +104,7 @@ An error here fails the block (`state_processor.go:291-297`).
 | # | Import error (file:line) | Vote check |
 |---|---|---|
 | 31 | `ValidateBody` transactions root (`blockchain_insert.go:104`, `block_validator.go:148-152`) | **NOT COVERED** **[NEW]**. The vote checks the transactions it received but never binds them to `header.TxHash`, and the wire decode keeps the sender's header (`common/block/block.go:207-221`). A leader can show followers a passing body under a header that commits to another body; the votes go to the header hash. Test: `TestP1VoteCheckDoesNotBindBodyToTxRoot`. |
+| 36 | `ValidateBody` body verifier keys (`blockchain_insert.go:104`, `block_validator.go:67` -> `validateBodySignatures` `:120-131`, `bls.PublicKeyFromBytes` at `:127`) | **NOT COVERED** **[NEW]**, found by the header/body fuzz. The body's `Verifiers` list travels in both block encodings (`common/block/block.go:175`, `body.go:56-63`) and is outside the header hash. A malformed or infinite BLS key passes the vote and fails import. |
 | 32 | `ValidateBody` P1 types (`block_validator.go:153-162`) | **covered:** `deferred_includable.go:154-166`. |
 | 33 | `ValidateState` (`blockchain.go:2797`) | **cannot occur:** skipped under deferred execution (`block_validator.go:174-179`). |
 | 34 | Parallel processor (`blockchain.go:2763-2768`; strict at `parallel_processor.go:533-536`) | **Same rules assumed:** the same transaction semantics, not separately fuzzed. |
@@ -156,5 +157,132 @@ unexplained was found. The final-rule experiment (no credit, the authority
 rule and the floor rule; branch `test/p1-includability-final-rule-fuzz`,
 `internal/deferred_includable.go`) produced no violation.
 
-Rows 30 and 31 are header and body rules that are outside the fuzz's scope;
-the generator varies transactions only.
+Rows 30 and 31 are header and body rules that are outside this fuzz's
+scope; the header/body fuzz below covers them.
+
+## Header and body mutation fuzz
+
+`internal/profile1_includability_hdrfuzz_test.go`,
+`TestP1IncludabilityHeaderBodyFuzz`. Block 1 on the 8-second V1 genesis
+(`v1GenesisJSON`), with the world of the transaction fuzz added to its alloc.
+
+- **Leader model:** malicious. Every mutated header is re-sealed with the
+  leader's BLS key; 1 block in 20 is left unsealed as a control.
+- **Vote side:**
+  - `HotStuff.StaticHeaderCheck` (`consensus/hotstuff/header_profile.go:426-434`, the
+    engine part of `profile1VoteHeaderCheck`, `deferred_includable.go:57-62`), with the
+    clock at the header's time;
+  - `deferredTxPlan` + `checkSenderStates` on the body as received;
+  - plus `fzVoteBinding`, which is nil at the pin.
+- **Import side:**
+  - `VerifyHeader` (`adapter.go:423`, run by `VerifyHeaders` at `blockchain.go:2202`);
+  - `ValidateBodyContent` (`block_validator.go:109-118`, the content part of
+    `ValidateBody` at `blockchain_insert.go:104`);
+  - execution (block start, `ApplyTransaction`, block end);
+  - `checkProfile1Rewards` (`state_processor.go:367`).
+- **Left out of both sides:** `checkDeferredHeader` (`deferred_includable.go:82`,
+  import at `blockchain.go:2735-2759`). It is the same function on both sides, so the
+  deferred fields (stateRoot, receiptsRoot, logsBloom, gasUsed) are not mutated.
+- **Mutations:** one or two per block, and a third of the blocks are empty:
+  - body:
+    - drop, add, swap or reorder a transaction under the unchanged header;
+    - change the reward list;
+    - a malformed verifier key;
+    - an 8.5 MB transaction (EIP-7934 size), committed in the tx root;
+  - header:
+    - txHash, withdrawalsRoot (changed or absent) and requestsHash absent;
+    - ommersHash, blob gas fields (set or absent), blockAccessListHash;
+    - extraData (tail length, view), gasLimit (±1, 0, +2^32), timestamp,
+      baseFee ±1, coinbase, difficulty, mixHash, nonce, number, slotNumber,
+      parentBeaconRoot, mobileRegistryRoot.
+- **Property:** the vote passes ⇒ import succeeds.
+- **Run:** `N42_ISOUND_HFUZZ_BLOCKS` (default 200) and `N42_ISOUND_FUZZ_SEED`;
+  100,000 blocks take about 1.5 min.
+
+### Results
+
+| Check | Blocks (seed) | Passed the vote | Violations |
+|---|---|---|---|
+| Pin | 100,000 (20261201) | 17,240 | 8,574 (8,246 header/body; 328 the known transaction classes) |
+| Final rule + body binding (experiment) | 100,000 × 2 (20261201, 7) | 7,770 / 7,807 | **0** |
+
+**Refused at the vote and at import (agree):** baseFee, blob gas, blob gas
+absent, blockAccessListHash, coinbase, difficulty, gasLimit, mixHash, nonce,
+number, ommersHash, requestsHash absent, withdrawalsRoot absent, and every
+unsealed header.
+
+**Accepted at both:** extraData tail and view, timestamp, slotNumber,
+parentBeaconRoot and mobileRegistryRoot, within the ranges mutated. At
+block 1 neither side rejects a random parentBeaconRoot or mobileRegistryRoot.
+This is consistent between the two sides, so it is not a soundness gap.
+Whether these fields should be pinned is a separate question.
+
+**Pin violations from header and body mutation.** Every class is named by
+the field and the import check that refuses it. These are the new binding
+stages:
+
+| Proposed stage id | Field | Import check that refuses (file:line) | Pin blocks |
+|---|---|---|---|
+| `body_tx_root` | `header.TxHash` versus the body transactions (drop/add/swap/reorder, or a changed txHash) | `ValidateBody` -> `validateBodyTxs`, `block_validator.go:149-152` (from `blockchain_insert.go:104`) | 3,167 |
+| `body_rewards_root` | `header.WithdrawalsHash` versus the executed rewards, and versus the body reward list | `checkProfile1Rewards`, `profile1_rewards.go:34-41` (from `state_processor.go:367`) | 3,374 |
+| `body_verifier_keys` | body `Verifiers` (not in the header) | `ValidateBody` -> `validateBodySignatures`, `block_validator.go:127` (from `:67`) | 1,705 |
+
+The rest of the pin violations are the known transaction classes (nonce from
+an authorization, floor, credit), which ride on any mutation.
+
+**EIP-7934 (RLP size cap).** P1 has no block size rule on either side; the
+cap is enforced only on eth-el and Engine API paths
+(`internal/ethel/block_size.go`, `internal/api/engine_payload_validation.go:164`).
+At the pin an 8.5 MB zero-calldata transaction passes the vote (the intrinsic
+gas is 34 M) and fails import on the floor (544 M), so it is row 16, not a
+size class.
+
+Under the final rule the floor bounds a block's data: 64 gas per calldata or
+access-list byte and 480 M block gas give at most about 7.5 MB, below the
+8 MiB cap. Authorizations cost more per byte. No size rule is needed for
+soundness; if the standard adopts EIP-7934, the vote and import must apply it
+together.
+
+**Experiment rule.** On branch `test/p1-includability-final-rule-fuzz`,
+`checkDeferredBodyBinding` (`internal/deferred_includable.go`) runs at the
+vote right after the header check and does two things:
+
+1. `ValidateBodyContent`: verifier keys, the tx root and P1 types.
+2. `checkProfile1Rewards` against the fixed P1 rewards (dev reward to the
+   coinbase and the faucet, mirroring `adapter.go:812-822`) and the body list.
+
+With it, plus the transaction final rule, both seeds gave 0 violations.
+The transaction fuzz rerun on the same branch (200,000 blocks, seed
+20261201, 29,992 passed) also gave 0 violations.
+
+## Panics on P1 import (v1.5 item)
+
+No panic is reachable from known block or transaction content in
+`Process`/`ApplyTransaction` on P1:
+
+- **The fuzz:** neither fuzz hit a panic. That covers over 1.2 M transaction-fuzz
+  blocks and 300 k header/body blocks, with panics on both sides caught as
+  test-only findings.
+- **State transition and processor:** no `panic(` in
+  `internal/state_transition*.go`, `state_processor.go` or `blockhelp.go`
+  (the system calls). The only content-indexed access is the blob versioned
+  hash (`state_transition.go:574`), and type 3 is refused on P1.
+- **EVM:** the only explicit panics in `internal/vm` are:
+  - the jump table construction checks (`jump_table.go:91,100`, at init);
+  - `absint_cfg_proof_gen.go`, which is not on the execution path.
+
+  The P1 precompile set is the Osaka set (`contracts.go:205-223`). Its
+  backends (`crypto/bn256`, `crypto/bls12381`, `crypto/kzg`, gnark-crypto,
+  secp256k1) have no explicit panics; modexp lengths are capped by EIP-7823.
+- **State:** the panics in `modules/state` are not reachable from content:
+  - `intra_block_state.go:1212`: a bad revert id, a programming error;
+  - `:1628/1634/1850/1864`: root computation or DB failures;
+  - `journal.go:74`: a journal entry type without a record form.
+
+**Residual risk.** An implicit runtime panic (index or nil) in N42-specific
+code, for example the EIP-8037 state gas or the deferred pipeline, is not
+excluded by a grep. There is no `recover` anywhere on the import path or in
+the HotStuff engine. A panic would crash every honest node on the same block,
+and the restart would replay it, so the chain halts in a crash loop. Per the
+ruling no recover is added. A fuzz of the precompile inputs and of EIP-8037
+edge cases on P1 is the v1.5 follow-up.
