@@ -19,6 +19,58 @@ import (
 // reports (not profile 1, no H2-v4 identity, or not a member).
 var ErrViewReportUnavailable = errors.New("view report: not a profile-1 member with an H2-v4 identity")
 
+// ErrViewReportWithheld: the V14-1 start rule found E < S in the journal
+// and this node holds no certificate with enter() >= S yet; it answers no
+// view request (WithholdViewReportsBelow).
+var ErrViewReportWithheld = errors.New("view report: withheld, E < S since the start")
+
+// JournalEnter is E of the V14-1 start rule: the maximal enter() over the
+// certificates a journal record holds (lock, committed QC, entry TC, entry
+// JC, entry QC) under rule.
+func JournalEnter(st *ConsensusState, rule EnterRule) ViewNumber {
+	if st == nil {
+		return rule.Enter(ViewReportKindQCVote, 0)
+	}
+	e := max(rule.Enter(ViewReportKindQCVote, st.LockedQC.View), rule.Enter(ViewReportKindQCVote, st.LastCommittedQC.View))
+	if st.EntryTC != nil {
+		e = max(e, rule.Enter(ViewReportKindTC, st.EntryTC.View))
+	}
+	if st.EntryJC != nil {
+		e = max(e, rule.Enter(ViewReportKindJC, st.EntryJC.View()))
+	}
+	if st.EntryQC != nil {
+		e = max(e, rule.Enter(ViewReportKindQCVote, st.EntryQC.View))
+	}
+	return e
+}
+
+// JournalSigned is S of the V14-1 start rule: the highest view the record
+// says this node signed in (Round-1 vote, commit vote, Timeout).
+func JournalSigned(st *ConsensusState) ViewNumber {
+	if st == nil {
+		return 0
+	}
+	return max(st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView)
+}
+
+// WithholdViewReportsBelow makes the responder answer no view request
+// until it holds a certificate with enter() >= s (the V14-1 start rule for
+// a journal with E < S). Must only be called before the engine starts
+// processing events.
+func (e *ConsensusEngine) WithholdViewReportsBelow(s ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reportsWithheldBelow = s
+}
+
+// ViewReportsWithheld reports whether the responder still withholds
+// (E < S since the start).
+func (e *ConsensusEngine) ViewReportsWithheld() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.reportsWithheldBelow > 0
+}
+
 // viewReportReadyLocked reports whether V14-1 applies to this engine.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) viewReportReadyLocked() bool {
@@ -203,6 +255,18 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 		if betterViewReportCert(rule, c, best) {
 			best = c
 		}
+	}
+	if s := e.reportsWithheldBelow; s > 0 {
+		enter := rule.Enter(best.kind, best.view)
+		if enter < s {
+			if enter != e.reportsWithheldLoggedE {
+				e.reportsWithheldLoggedE = enter
+				log.Warn("hotstuff: view report refused: E<S", "E", enter, "S", s, "view", e.roundState.CurrentView())
+			}
+			return nil, ErrViewReportWithheld
+		}
+		log.Warn("hotstuff: view reports resumed: E>=S", "E", enter, "S", s, "view", e.roundState.CurrentView())
+		e.reportsWithheldBelow = 0
 	}
 	vm := min(e.roundState.CurrentView(), rule.Enter(best.kind, best.view))
 	var zero types.Hash

@@ -357,6 +357,17 @@ type ConsensusEngine struct {
 	// Guarded by e.mu.
 	entryQC *QuorumCertificate
 
+	// reportsWithheldBelow is S of the V14-1 start rule when the journal
+	// started with E < S (first upgrade from v1.3, a v1.3 interlude, a
+	// damaged entry section): this node signs by its vote record as the pin
+	// does but answers no view request, like a v1.3 member, until it holds
+	// a certificate with enter() >= S again. 0: not withholding. Guarded by
+	// e.mu.
+	reportsWithheldBelow ViewNumber
+	// reportsWithheldLoggedE is the E of the last "view report refused:
+	// E<S" line, so each E is logged once. Guarded by e.mu.
+	reportsWithheldLoggedE ViewNumber
+
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
 	caughtUpView ViewNumber
