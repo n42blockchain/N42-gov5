@@ -492,12 +492,22 @@ func getBalanceAt(url string, a types.Address, tag string) (*big.Int, error) {
 	return nil, lastErr
 }
 
+// fundingGasLimit is the gas limit of a funding transfer. Under Profile 1
+// (EIP-8037) a transfer that creates its recipient owes new-account state
+// gas on top of the 21,000 intrinsic: 21,000 + 120 bytes x 1530 = 204,600.
+// A 21,000-gas funding transfer to a fresh sender runs out of gas and
+// delivers nothing. 250,000 covers it with margin; only the gas used is
+// charged, so the limit is harmless before Profile 1.
+const fundingGasLimit = 250_000
+
 func fundingAmounts(senders, perTx int, gasPrice uint64) (*uint256.Int, *big.Int) {
 	perTransferGas := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(gasPrice))
 	fundValBig := new(big.Int).Mul(big.NewInt(int64(perTx+10)), perTransferGas)
 	// Besides the value credited to every derived sender, the faucet pays gas
-	// for the funding transfer itself.
-	perSenderCost := new(big.Int).Add(new(big.Int).Set(fundValBig), perTransferGas)
+	// for the funding transfer itself, at worst its whole gas limit (the
+	// pool and the Profile-1 vote check both charge the limit).
+	fundingGas := new(big.Int).Mul(big.NewInt(fundingGasLimit), new(big.Int).SetUint64(gasPrice))
+	perSenderCost := new(big.Int).Add(new(big.Int).Set(fundValBig), fundingGas)
 	totalCost := new(big.Int).Mul(perSenderCost, big.NewInt(int64(senders)))
 	return new(uint256.Int).SetBytes(fundValBig.Bytes()), totalCost
 }
@@ -832,7 +842,7 @@ func main() {
 		fundVal, fundingCost := fundingAmounts(*senders, *perTx, *gasPrice)
 		if fundPrice > *gasPrice {
 			// The transfer itself is paid at the funding price.
-			extra := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(fundPrice-*gasPrice))
+			extra := new(big.Int).Mul(big.NewInt(fundingGasLimit), new(big.Int).SetUint64(fundPrice-*gasPrice))
 			fundingCost.Add(fundingCost, extra.Mul(extra, big.NewInt(int64(*senders))))
 		}
 		fmt.Printf("funding %d senders (nonce %d..), value=%s wei each...\n", *senders, fn, fundVal.Dec())
@@ -858,7 +868,7 @@ func main() {
 		for attempt := 0; !*skipFunding && attempt < 3; attempt++ {
 			restart := false
 			for i := 0; i < *senders; i++ {
-				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, 21000, fundPrice, false)
+				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, fundingGasLimit, fundPrice, false)
 				r, err := rpcCall(urls[0], "eth_sendRawTransaction", []interface{}{raw})
 				if err != nil {
 					if i == 0 && strings.Contains(err.Error(), "nonce too low") && attempt < 2 {
