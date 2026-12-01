@@ -1,9 +1,9 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Cross-client check of the adopted v1.4 draft with the JC amendment (n42-rs
-// docs/V14_SPEC_DRAFT.md at rs commit fc80d6a48, vectors schema
-// n42-v14-draft-vectors-3, file sha256 fd29e27d...2a01): every
+// Cross-client check of the adopted v1.4 draft with the JC and tenure
+// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 1071d87df, vectors
+// schema n42-v14-draft-vectors-4, file sha256 ac5172ec...2cc1): every
 // vector of testdata/v14_draft_vectors.json is decoded with gov5's own codec,
 // re-encoded byte for byte, its preimages are rebuilt from gov5's H2-v4
 // domain (h2V4Base), its certificates and signatures are regenerated with
@@ -68,6 +68,7 @@ type v14ReportEntry struct {
 	Result              struct {
 		Accept   bool    `json:"accept"`
 		CertView *uint64 `json:"cert_view"`
+		Enter    *uint64 `json:"enter"`
 		Reason   string  `json:"reason"`
 	} `json:"result"`
 }
@@ -105,7 +106,15 @@ type v14Vectors struct {
 		RequestBody     int `json:"request_body"`
 	} `json:"size_caps_4096_validators"`
 
-	Item1 map[string]json.RawMessage `json:"item1_view_report"`
+	Item1   map[string]json.RawMessage `json:"item1_view_report"`
+	Item1T8 map[string]json.RawMessage `json:"item1_view_report_tenure8"`
+	VAT     struct {
+		Fields          []string             `json:"fields"`
+		Rule            string               `json:"rule"`
+		Standard104     [][5]json.RawMessage `json:"standard_10_4"`
+		Tenure1         [][2]uint64          `json:"tenure1"`
+		Tenure8Epoch200 [][2]uint64          `json:"tenure8_epoch200"`
+	} `json:"view_after_timeout"`
 
 	Item2 struct {
 		View                   uint64                `json:"view"`
@@ -194,7 +203,7 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	if err := dec.Decode(&f.v); err != nil {
 		t.Fatalf("decode vectors: %v", err)
 	}
-	if f.v.Schema != "n42-v14-draft-vectors-3" {
+	if f.v.Schema != "n42-v14-draft-vectors-4" {
 		t.Fatalf("schema %q", f.v.Schema)
 	}
 	f.id = H2V4ChainIdentity{ChainID: f.v.ChainID, GenesisHash: v14Hash(t, "genesis_hash", f.v.GenesisHash)}
@@ -221,8 +230,8 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 }
 
 // v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
-// adopted (schema 3, the JC amendment).
-const v14VectorsSHA256 = "fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01"
+// adopted (schema 4, the tenure amendment; rs 1071d87df).
+const v14VectorsSHA256 = "ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -438,7 +447,7 @@ func (f *v14Fixture) signReport(signer int, nonce types.Hash, member uint32, vm 
 // checkViewReport runs the production checks 1-5 and returns the
 // certificate view the reply contributes to W0.
 func (f *v14Fixture) checkViewReport(body []byte, nonce types.Hash, self uint32) (uint64, error) {
-	rep, err := VerifyViewReport(body, nonce, ValidatorIndex(self), f.id, f.vs)
+	rep, err := VerifyViewReport(body, nonce, ValidatorIndex(self), f.id, f.vs, EnterRule{})
 	if err != nil {
 		return 0, err
 	}
@@ -461,6 +470,31 @@ func v14RsCheck(reason string) error {
 	default: // cert: ..., non-canonical, changes_hash, certificate, TC ..., cert_kind
 		return ErrViewReportCert
 	}
+}
+
+// v14CheckIDs maps gov5's refusal sentinels to stable check ids (the most
+// specific first), ready for the schema-5 "check" field.
+var v14CheckIDs = []struct {
+	err error
+	id  string
+}{
+	{ErrJCCount, "jc_count"}, {ErrJCViewsOrder, "jc_order"}, {ErrJCSignersOrder, "jc_order"},
+	{ErrJCDuplicate, "jc_duplicate"}, {ErrJCViewZero, "jc_view_zero"}, {ErrJCNonMember, "jc_non_member"},
+	{ErrJCEmptyGroup, "jc_empty_group"}, {ErrJCNoGroup, "jc_empty_group"}, {ErrJCTruncated, "jc_truncated"},
+	{ErrJCTrailing, "jc_trailing"}, {ErrJCAggregate, "jc_aggregate"},
+	{ErrViewReportUnknownKind, "unknown_kind"}, {ErrViewReportOverCap, "over_cap"},
+	{ErrViewReportDecode, "decode"}, {ErrViewReportMember, "member"}, {ErrViewReportSig, "signature"},
+	{ErrViewReportCert, "certificate"}, {ErrViewReportBound, "check5"},
+}
+
+// v14CheckID is the check id of a refusal ("" for none).
+func v14CheckID(err error) string {
+	for _, c := range v14CheckIDs {
+		if errors.Is(err, c.err) {
+			return c.id
+		}
+	}
+	return ""
 }
 
 // v14ReportExpect is what gov5 rebuilds independently for a report entry:
@@ -539,6 +573,8 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_jc_empty_group":           v14JCGroups([]v14JCGroup{{41, []uint16{1, 3}}, {43, nil}}, both41),
 		"refuse_jc_bound":                 f.jc(t, [2]int{1, 40}, [2]int{3, 42}),
 		"refuse_jc_bad_aggregate":         v14JCGroups([]v14JCGroup{{41, []uint16{1}}, {43, []uint16{3}}}, f.jcAggregate([2]int{1, 41}, [2]int{3, 42})),
+		"refuse_jc_view_0":                v14JCGroups([]v14JCGroup{{0, []uint16{0, 3}}}, f.jcAggregate([2]int{0, 41}, [2]int{3, 41})),
+		"refuse_jc_signer_not_a_member":   v14JCGroups([]v14JCGroup{{41, []uint16{0, 4}}}, f.jcAggregate([2]int{0, 41}, [2]int{3, 41})),
 	}
 	for name, cert := range jcSigned {
 		signed[name] = v14ReportExpect{signer: 2, member: 2, vm: 41, kind: ViewReportKindJC, cert: cert}
@@ -632,6 +668,8 @@ func TestV14DraftViewReport(t *testing.T) {
 				t.Errorf("result: rs refuses at %v (%q), gov5 at: %v", want, e.Result.Reason, err)
 			} else if strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasSuffix(err.Error(), e.Result.Reason) {
 				t.Errorf("result: rs refuses the JC with %q, gov5 with: %v", e.Result.Reason, err)
+			} else if id := v14CheckID(err); id == "" || (strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasPrefix(id, "jc_")) {
+				t.Errorf("result: refusal %v has no specific check id (%q)", err, id)
 			} else {
 				t.Logf("refused at %v (rs: %q)", err, e.Result.Reason)
 			}
