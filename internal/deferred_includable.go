@@ -218,59 +218,17 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 		return nil, errVal
 	}
 
-	rules := config.RulesWithTimestamp(number, hdr.Time)
-	baseFee := hdr.BaseFee
-	var blockGas uint64
+	r := newDeferredTxRules(config, hdr)
 	bySender := make(map[types.Address]*deferredSender, len(txs)/8+1)
 	incoming := make(map[types.Address]*uint256.Int, len(txs)/8+1)
 	var plan []*deferredSender
 	for i, t := range txs {
 		from := senders[i]
-		if t.Gas() > hdr.GasLimit-blockGas {
-			return nil, fmt.Errorf("deferred execution: block %d exceeds its gas limit at tx %d", number, i)
-		}
-		blockGas += t.Gas()
-		if len(t.BlobHashes()) > 0 {
-			// Blob fees and their balance charge are not modelled here.
-			return nil, fmt.Errorf("deferred execution: block %d tx %d: blob transactions are not includable under deferred execution", number, i)
-		}
-		feeCap, tip := t.GasFeeCap(), t.GasTipCap()
-		if feeCap == nil {
-			feeCap = t.GasPrice()
-		}
-		if tip == nil {
-			tip = feeCap
-		}
-		if feeCap == nil {
-			return nil, fmt.Errorf("deferred execution: block %d tx %d has no fee cap", number, i)
-		}
-		if err := CheckEip1559TxGasFeeCap(from, feeCap, tip, baseFee, false); err != nil {
-			return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
-		}
-		create := t.To() == nil
-		value := t.Value()
-		hasValue := value != nil && !value.IsZero()
-		selfTransfer := !create && *t.To() == from
-		if config.IsProfile1() && t.Type() == transaction.SetCodeTxType {
-			// Profile 1 holds a set-code transaction to the EIP-7702 shape
-			// in execution (C3); one execution refuses is not includable.
-			if create {
-				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrSetCodeTxCreate)
-			}
-			if len(t.AuthList()) == 0 {
-				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrEmptyAuthList)
-			}
-		}
-		if err := CheckProfile1InitCode(config, rules.IsGlamsterdam, create, len(t.Data())); err != nil {
-			return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
-		}
-		ig, err := IntrinsicGas(t.Data(), t.AccessList(), t.AuthList(), create, rules.IsHomestead, rules.IsIstanbul, rules.IsShanghai, rules.IsPrague, rules.IsGlamsterdam, hasValue, selfTransfer)
+		kind, err := r.check(i, t, from)
 		if err != nil {
-			return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
+			return nil, err
 		}
-		if ig > t.Gas() {
-			return nil, fmt.Errorf("deferred execution: block %d tx %d: intrinsic gas %d exceeds gas limit %d", number, i, ig, t.Gas())
-		}
+		r.blockGas += t.Gas()
 		st := bySender[from]
 		if st == nil {
 			st = &deferredSender{addr: from}
@@ -281,24 +239,115 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 			plan = append(plan, st)
 		}
 		st.txs = append(st.txs, t)
-		// Record what this transaction pays its recipient, for senders that
-		// appear later in the block. A self-transfer changes nothing, and a
-		// creation has no recipient.
-		if !create && hasValue && !selfTransfer {
-			to := *t.To()
-			c := incoming[to]
-			if c == nil {
-				c = new(uint256.Int)
-				incoming[to] = c
-			}
-			if _, over := c.AddOverflow(c, value); over {
-				// Unreachable with real balances; treat as no credit rather
-				// than claiming one.
-				c.Clear()
-			}
-		}
+		deferredRecordCredit(incoming, t, from, kind)
 	}
 	return plan, nil
+}
+
+// deferredTxRules applies, in block order, the per-transaction rules of the
+// deferred-execution includability check that need no state: block gas by
+// declared gas limits, blob refusal, fee cap against the base fee and the
+// tip, the Profile-1 set-code shape and init-code bound, and intrinsic gas
+// under the block timestamp's fork rules. The follower's vote check
+// (deferredTxPlan) and the builder (DeferredIncludability) share it, so a
+// block the builder assembles passes the vote check by construction.
+type deferredTxRules struct {
+	config   *params.ChainConfig
+	number   uint64
+	gasLimit uint64
+	baseFee  *uint256.Int
+	rules    *params.Rules
+	// blockGas is the declared gas of the transactions accepted so far; the
+	// caller adds a transaction's gas once it takes it.
+	blockGas uint64
+}
+
+func newDeferredTxRules(config *params.ChainConfig, hdr *block.Header) *deferredTxRules {
+	number := hdr.Number.Uint64()
+	return &deferredTxRules{
+		config:   config,
+		number:   number,
+		gasLimit: hdr.GasLimit,
+		baseFee:  hdr.BaseFee,
+		rules:    config.RulesWithTimestamp(number, hdr.Time),
+	}
+}
+
+// deferredTxKind is what the credit bookkeeping needs to know about an
+// accepted transaction.
+type deferredTxKind struct {
+	create, hasValue, selfTransfer bool
+}
+
+// check applies the stateless rules to transaction i (sender from) after
+// the transactions accepted so far. It does not add the transaction's gas.
+func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Address) (deferredTxKind, error) {
+	number, config, rules := r.number, r.config, r.rules
+	if t.Gas() > r.gasLimit-r.blockGas {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d exceeds its gas limit at tx %d", number, i)
+	}
+	if len(t.BlobHashes()) > 0 {
+		// Blob fees and their balance charge are not modelled here.
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: blob transactions are not includable under deferred execution", number, i)
+	}
+	feeCap, tip := t.GasFeeCap(), t.GasTipCap()
+	if feeCap == nil {
+		feeCap = t.GasPrice()
+	}
+	if tip == nil {
+		tip = feeCap
+	}
+	if feeCap == nil {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d has no fee cap", number, i)
+	}
+	if err := CheckEip1559TxGasFeeCap(from, feeCap, tip, r.baseFee, false); err != nil {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
+	}
+	create := t.To() == nil
+	value := t.Value()
+	hasValue := value != nil && !value.IsZero()
+	selfTransfer := !create && *t.To() == from
+	if config.IsProfile1() && t.Type() == transaction.SetCodeTxType {
+		// Profile 1 holds a set-code transaction to the EIP-7702 shape
+		// in execution (C3); one execution refuses is not includable.
+		if create {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrSetCodeTxCreate)
+		}
+		if len(t.AuthList()) == 0 {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrEmptyAuthList)
+		}
+	}
+	if err := CheckProfile1InitCode(config, rules.IsGlamsterdam, create, len(t.Data())); err != nil {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
+	}
+	ig, err := IntrinsicGas(t.Data(), t.AccessList(), t.AuthList(), create, rules.IsHomestead, rules.IsIstanbul, rules.IsShanghai, rules.IsPrague, rules.IsGlamsterdam, hasValue, selfTransfer)
+	if err != nil {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
+	}
+	if ig > t.Gas() {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: intrinsic gas %d exceeds gas limit %d", number, i, ig, t.Gas())
+	}
+	return deferredTxKind{create: create, hasValue: hasValue, selfTransfer: selfTransfer}, nil
+}
+
+// deferredRecordCredit records what an accepted transaction pays its
+// recipient, for senders that appear later in the block. A self-transfer
+// changes nothing, and a creation has no recipient.
+func deferredRecordCredit(incoming map[types.Address]*uint256.Int, t *transaction.Transaction, from types.Address, kind deferredTxKind) {
+	if kind.create || !kind.hasValue || kind.selfTransfer {
+		return
+	}
+	to := *t.To()
+	c := incoming[to]
+	if c == nil {
+		c = new(uint256.Int)
+		incoming[to] = c
+	}
+	if _, over := c.AddOverflow(c, t.Value()); over {
+		// Unreachable with real balances; treat as no credit rather
+		// than claiming one.
+		c.Clear()
+	}
 }
 
 // checkSenderStates verifies each sender's nonces and worst-case cost
@@ -342,64 +391,8 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 			cost := new(uint256.Int)
 			gasCost := new(uint256.Int)
 			for i := lo; i < hi; i++ {
-				st := plan[i]
-				from := st.addr
-				acc, err := reader.ReadAccountData(from)
-				if err != nil {
+				if err := checkDeferredSender(number, plan[i], reader, cost, gasCost); err != nil {
 					errs[w] = err
-					return
-				}
-				var nonce uint64
-				balance := new(uint256.Int)
-				if acc != nil {
-					nonce = acc.Nonce
-					balance.Set(&acc.Balance)
-					// EIP-3607: a sender with code cannot originate.
-					if acc.CodeHash != (types.Hash{}) && acc.CodeHash != crypto.EmptyCodeHash {
-						errs[w] = fmt.Errorf("deferred execution: block %d sender %x has code", number, from[:4])
-						return
-					}
-				}
-				cost.Clear()
-				for _, t := range st.txs {
-					if t.Nonce() != nonce {
-						errs[w] = fmt.Errorf("deferred execution: block %d sender %x nonce %d, state expects %d", number, from[:4], t.Nonce(), nonce)
-						return
-					}
-					if nonce == ^uint64(0) {
-						errs[w] = fmt.Errorf("deferred execution: block %d sender %x nonce at its maximum", number, from[:4])
-						return
-					}
-					nonce++
-					feeCap := t.GasFeeCap()
-					if feeCap == nil {
-						feeCap = t.GasPrice()
-					}
-					gasCost.SetUint64(t.Gas())
-					if feeCap != nil {
-						if _, over := gasCost.MulOverflow(gasCost, feeCap); over {
-							errs[w] = fmt.Errorf("deferred execution: block %d sender %x gas cost overflows", number, from[:4])
-							return
-						}
-					}
-					if _, over := cost.AddOverflow(cost, gasCost); over {
-						errs[w] = fmt.Errorf("deferred execution: block %d sender %x cost overflows", number, from[:4])
-						return
-					}
-					if v := t.Value(); v != nil {
-						if _, over := cost.AddOverflow(cost, v); over {
-							errs[w] = fmt.Errorf("deferred execution: block %d sender %x cost overflows", number, from[:4])
-							return
-						}
-					}
-				}
-				if !st.credit.IsZero() {
-					if _, over := balance.AddOverflow(balance, &st.credit); over {
-						balance.SetAllOne()
-					}
-				}
-				if cost.Gt(balance) {
-					errs[w] = fmt.Errorf("deferred execution: block %d sender %x worst-case cost %s exceeds balance %s", number, from[:4], cost.String(), balance.String())
 					return
 				}
 			}
@@ -410,6 +403,90 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 		if err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkDeferredSender verifies one sender's nonces and worst-case cost
+// against reader (the parent's post-state). cost and gasCost are scratch.
+func checkDeferredSender(number uint64, st *deferredSender, reader state.StateReader, cost, gasCost *uint256.Int) error {
+	from := st.addr
+	nonce, balance, err := deferredSenderAccount(number, from, reader)
+	if err != nil {
+		return err
+	}
+	cost.Clear()
+	for _, t := range st.txs {
+		if err := deferredSenderTx(number, from, t, &nonce, cost, gasCost); err != nil {
+			return err
+		}
+	}
+	if !st.credit.IsZero() {
+		if _, over := balance.AddOverflow(balance, &st.credit); over {
+			balance.SetAllOne()
+		}
+	}
+	return deferredSenderCovers(number, from, cost, balance)
+}
+
+// deferredSenderAccount reads a sender's nonce and balance from the parent's
+// post-state and refuses a sender with code (EIP-3607).
+func deferredSenderAccount(number uint64, from types.Address, reader state.StateReader) (uint64, *uint256.Int, error) {
+	acc, err := reader.ReadAccountData(from)
+	if err != nil {
+		return 0, nil, err
+	}
+	var nonce uint64
+	balance := new(uint256.Int)
+	if acc != nil {
+		nonce = acc.Nonce
+		balance.Set(&acc.Balance)
+		// EIP-3607: a sender with code cannot originate.
+		if acc.CodeHash != (types.Hash{}) && acc.CodeHash != crypto.EmptyCodeHash {
+			return 0, nil, fmt.Errorf("deferred execution: block %d sender %x has code", number, from[:4])
+		}
+	}
+	return nonce, balance, nil
+}
+
+// deferredSenderTx checks a sender's next transaction against its expected
+// nonce, advances the nonce and adds the transaction's worst-case cost
+// (gasLimit * feeCap + value) to cost.
+func deferredSenderTx(number uint64, from types.Address, t *transaction.Transaction, nonce *uint64, cost, gasCost *uint256.Int) error {
+	if t.Nonce() != *nonce {
+		return fmt.Errorf("deferred execution: block %d sender %x nonce %d, state expects %d", number, from[:4], t.Nonce(), *nonce)
+	}
+	if *nonce == ^uint64(0) {
+		return fmt.Errorf("deferred execution: block %d sender %x nonce at its maximum", number, from[:4])
+	}
+	*nonce++
+	feeCap := t.GasFeeCap()
+	if feeCap == nil {
+		feeCap = t.GasPrice()
+	}
+	gasCost.SetUint64(t.Gas())
+	if feeCap != nil {
+		if _, over := gasCost.MulOverflow(gasCost, feeCap); over {
+			return fmt.Errorf("deferred execution: block %d sender %x gas cost overflows", number, from[:4])
+		}
+	}
+	if _, over := cost.AddOverflow(cost, gasCost); over {
+		return fmt.Errorf("deferred execution: block %d sender %x cost overflows", number, from[:4])
+	}
+	if v := t.Value(); v != nil {
+		if _, over := cost.AddOverflow(cost, v); over {
+			return fmt.Errorf("deferred execution: block %d sender %x cost overflows", number, from[:4])
+		}
+	}
+	return nil
+}
+
+// deferredSenderCovers refuses a sender whose worst-case cost exceeds its
+// balance (parent balance plus the credit received before its first
+// transaction).
+func deferredSenderCovers(number uint64, from types.Address, cost, balance *uint256.Int) error {
+	if cost.Gt(balance) {
+		return fmt.Errorf("deferred execution: block %d sender %x worst-case cost %s exceeds balance %s", number, from[:4], cost.String(), balance.String())
 	}
 	return nil
 }
