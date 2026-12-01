@@ -49,6 +49,7 @@ var deferredBindingRules = []deferredBindingRule{
 	{"rewards_root", bindRewardsRoot},
 	{"rewards_body", bindRewardsBody},
 	{"body_verifiers", bindBodyVerifiers},
+	{"body_zkproof", bindBodyZkProof},
 }
 
 // checkDeferredBinding runs the binding stage. On a refusal it returns the
@@ -68,9 +69,11 @@ func bindBodyVerifiers(cfg *params.ChainConfig, _ *block.Header, blk block.IBloc
 	return checkProfile1BodyVerifiers(cfg, blk)
 }
 
-// The body's fifth RLP slot (decoded as ZkProof) carries no rule: n42-rs
-// writes the EIP-7928 block access list there, so a P1 rule on it is on
-// hold.
+// bindBodyZkProof: on Profile 1 the body's fifth slot is absent
+// (checkProfile1BodyZkProof, which import applies too).
+func bindBodyZkProof(cfg *params.ChainConfig, _ *block.Header, blk block.IBlock) error {
+	return checkProfile1BodyZkProof(cfg, blk)
+}
 
 // bindTxRoot: the transactions the node checks are the ones the header's
 // transactions root commits to, by the derivation ValidateBody uses

@@ -118,9 +118,13 @@ func (v *BlockValidator) ValidateBodyContent(b block.IBlock) error {
 }
 
 func (v *BlockValidator) validateBodySignatures(b block.IBlock, blockNum uint64) error {
-	// Profile 1: the body carries no verifiers (the header does not commit
-	// to them); the vote check's binding stage applies the same rule.
+	// Profile 1: the body carries no verifiers and no fifth slot (the header
+	// commits to neither); the vote check's binding stage applies the same
+	// rules.
 	if err := checkProfile1BodyVerifiers(v.config, b); err != nil {
+		return fmt.Errorf("block %d: %w", blockNum, err)
+	}
+	if err := checkProfile1BodyZkProof(v.config, b); err != nil {
 		return fmt.Errorf("block %d: %w", blockNum, err)
 	}
 	// Check Signature valid
