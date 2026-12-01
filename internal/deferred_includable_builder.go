@@ -91,6 +91,9 @@ func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmi
 	if err := CheckProfile1TxType(r.config, t.Type()); err != nil {
 		return nil, fmt.Errorf("%w: deferred execution: block %d tx %d: %v", ErrDeferredNotIncludable, number, c.count, err)
 	}
+	if err := CheckProfile1Protected(r.config, t); err != nil {
+		return nil, fmt.Errorf("%w: deferred execution: block %d tx %d: %v", ErrDeferredNotIncludable, number, c.count, err)
+	}
 	from, err := transaction.Sender(c.signer, t)
 	if err != nil {
 		return nil, fmt.Errorf("%w: deferred execution: block %d tx %d sender: %v", ErrDeferredNotIncludable, number, c.count, err)

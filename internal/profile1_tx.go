@@ -17,6 +17,7 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/common/transaction"
@@ -37,6 +38,22 @@ func CheckProfile1TxType(config *params.ChainConfig, typ uint8) error {
 		return fmt.Errorf("%w: %w: %w", ErrTxTypeNotSupported, ErrTxTypeNotInProfile1, ErrBlobTxOnNativeChain)
 	}
 	return fmt.Errorf("%w: %w: type 0x%02x", ErrTxTypeNotSupported, ErrTxTypeNotInProfile1, typ)
+}
+
+// ErrProfile1Unprotected: a legacy transaction without a chain id
+// (pre-EIP-155, v = 27 or 28) on a Standard Profile 1 chain.
+var ErrProfile1Unprotected = errors.New("profile 1: legacy transaction without a chain id")
+
+// CheckProfile1Protected refuses, on a Standard Profile 1 chain, a legacy
+// transaction signed without a chain id. The signer would recover it
+// through the Homestead fallback (transaction_signing.go), so it replays
+// across chains; the deferred includability check refuses it before any
+// sender is recovered. A chain outside the profile is never refused here.
+func CheckProfile1Protected(config *params.ChainConfig, t *transaction.Transaction) error {
+	if !config.IsProfile1() || t.Type() != transaction.LegacyTxType || t.Protected() {
+		return nil
+	}
+	return ErrProfile1Unprotected
 }
 
 // CheckProfile1InitCode refuses, on a Standard Profile 1 chain, a creation
