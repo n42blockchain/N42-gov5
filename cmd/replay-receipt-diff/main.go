@@ -35,12 +35,14 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -59,6 +61,27 @@ type flip struct {
 	Src, Dst uint64
 	Idx      int
 	Tx       types.Hash
+}
+
+// occ is the first few sightings of one address (as a creation or a callee).
+type occ struct {
+	n       int64 // sightings
+	nData   int64 // sightings carrying calldata
+	first   [3]flip
+	nf      int
+	made    bool // seen as the created address of a source-successful creation
+	flipped bool // a creation whose status went ok -> fail on the target
+}
+
+func (o *occ) add(f flip, hasData bool) {
+	o.n++
+	if hasData {
+		o.nData++
+	}
+	if o.nf < len(o.first) {
+		o.first[o.nf] = f
+		o.nf++
+	}
 }
 
 type stats struct {
@@ -157,6 +180,7 @@ func main() {
 	from := flag.Uint64("from", 1, "first source block")
 	to := flag.Uint64("to", 0, "last source block (0 = source head)")
 	workers := flag.Int("workers", 14, "parallel workers (keep <= 16)")
+	contracts := flag.Bool("contracts", true, "also report contracts present on the source but missing on the target, and txs to them (loads block bodies: slower)")
 	flag.Parse()
 	if *workers > 16 {
 		*workers = 16
@@ -216,6 +240,7 @@ func main() {
 	dtx.Rollback()
 
 	st := &stats{}
+	addrs := map[types.Address]*occ{}
 	var mapErr atomic.Int64
 	var wg sync.WaitGroup
 	chunk := (*to - *from + 1 + uint64(*workers) - 1) / uint64(*workers)
@@ -235,6 +260,36 @@ func main() {
 			dtx, _ := dst.BeginRo(context.Background())
 			defer stx.Rollback()
 			defer dtx.Rollback()
+			local := map[types.Address]*occ{}
+			defer func() {
+				st.mu.Lock()
+				for a, o := range local {
+					g := addrs[a]
+					if g == nil {
+						addrs[a] = o
+						continue
+					}
+					g.n += o.n
+					g.nData += o.nData
+					g.made = g.made || o.made
+					g.flipped = g.flipped || o.flipped
+					all := append(append([]flip{}, g.first[:g.nf]...), o.first[:o.nf]...)
+					sort.Slice(all, func(i, j int) bool {
+						return all[i].Src < all[j].Src || (all[i].Src == all[j].Src && all[i].Idx < all[j].Idx)
+					})
+					g.nf = copy(g.first[:], all)
+				}
+				st.mu.Unlock()
+			}()
+			note := func(a types.Address, f flip, hasData bool) *occ {
+				o := local[a]
+				if o == nil {
+					o = &occ{}
+					local[a] = o
+				}
+				o.add(f, hasData)
+				return o
+			}
 			for n := lo; n <= hi; n++ {
 				if sc[n] == 0 {
 					continue
@@ -265,6 +320,28 @@ func main() {
 				if len(drec) != int(dc[m]) {
 					mapErr.Add(1)
 					continue
+				}
+				var sblk *block.Block
+				if *contracts {
+					sblk = rawdb.ReadBlock(stx, rawdbHash(stx, n), n)
+					if sblk != nil {
+						for i, t := range sblk.Transactions() {
+							f := flip{n, m, i, t.Hash()}
+							if t.To() != nil {
+								note(*t.To(), f, len(t.Data()) > 0)
+								continue
+							}
+							// creation: the created address from the source receipt, else derived from the sender nonce is not available here
+							if i < len(srec) && srec[i].ContractAddress != (types.Address{}) &&
+								(srec[i].Status == block.ReceiptStatusSuccessful || len(srec[i].PostState) > 0) {
+								o := note(srec[i].ContractAddress, f, true)
+								o.made = true
+								if i < len(drec) && drec[i].Status != block.ReceiptStatusSuccessful {
+									o.flipped = true
+								}
+							}
+						}
+					}
 				}
 				if len(srec) == 0 { // block-level check only
 					hd := hdrBlock()
@@ -346,6 +423,9 @@ func main() {
 		}(lo, hi)
 	}
 	wg.Wait()
+	if *contracts {
+		contractReport(src, dst, addrs, *workers)
+	}
 	fmt.Printf("blocks with txs compared: %d (no source receipts, hash-only: %d, hash match after removing 7708 logs: %d, first hash mismatch: %d)\n",
 		st.blocks, st.hashOnlyBlocks, st.hashOnlyMatch, st.firstHashOnlyMismatch)
 	fmt.Printf("per-tx compared: %d; txs with 7708 system logs (expected): %d\n", st.txs, st.sysLogTxs)
@@ -368,4 +448,106 @@ func main() {
 func rawdbHash(tx kv.Getter, n uint64) types.Hash {
 	h, _ := rawdb.ReadCanonicalHash(tx, n)
 	return h
+}
+
+// hasCode reports whether address a has contract code in the latest state of
+// tx. The source stores protobuf accounts (their first byte defeats the
+// auto-detection of DecodeForStorage), the replay target the V2 record.
+func hasCode(tx kv.Tx, a types.Address, proto bool) (bool, bool) {
+	enc, err := tx.GetOne(modules.Account, a[:])
+	if err != nil || len(enc) == 0 {
+		return false, false
+	}
+	var acc account.StateAccount
+	if proto {
+		err = acc.Unmarshal(enc)
+	} else {
+		err = acc.DecodeForStorage(enc)
+	}
+	if err != nil {
+		return false, false
+	}
+	return !acc.IsEmptyCodeHash(), true
+}
+
+// contractReport compares code presence at the head of both chains for every
+// address seen as a callee or as a created address.
+func contractReport(src, dst kv.RwDB, addrs map[types.Address]*occ, workers int) {
+	list := make([]types.Address, 0, len(addrs))
+	for a := range addrs {
+		list = append(list, a)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var missing []types.Address
+	chunk := (len(list) + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		lo, hi := w*chunk, (w+1)*chunk
+		if hi > len(list) {
+			hi = len(list)
+		}
+		if lo >= hi {
+			break
+		}
+		wg.Add(1)
+		go func(part []types.Address) {
+			defer wg.Done()
+			stx, _ := src.BeginRo(context.Background())
+			dtx, _ := dst.BeginRo(context.Background())
+			defer stx.Rollback()
+			defer dtx.Rollback()
+			var mine []types.Address
+			for _, a := range part {
+				sc, _ := hasCode(stx, a, true)
+				if !sc {
+					continue
+				}
+				if dc, _ := hasCode(dtx, a, false); !dc {
+					mine = append(mine, a)
+				}
+			}
+			mu.Lock()
+			missing = append(missing, mine...)
+			mu.Unlock()
+		}(list[lo:hi])
+	}
+	wg.Wait()
+	firstOf := func(a types.Address) flip { return addrs[a].first[0] }
+	sort.Slice(missing, func(i, j int) bool { return firstOf(missing[i]).Src < firstOf(missing[j]).Src })
+	var txsTo, txsToData, flippedCreations int64
+	for _, a := range missing {
+		o := addrs[a]
+		txsTo += o.n
+		txsToData += o.nData
+		if o.flipped {
+			flippedCreations++
+		}
+	}
+	fmt.Printf("addresses checked (callees + created): %d\n", len(list))
+	fmt.Printf("CONTRACTS with code on the source head but none on the target head: %d (of which creation tx flipped ok->fail: %d)\n", len(missing), flippedCreations)
+	for i, a := range missing {
+		if i >= 20 {
+			break
+		}
+		o := addrs[a]
+		f := o.first[0]
+		kind := "callee"
+		if o.made {
+			kind = "created"
+		}
+		fmt.Printf("  MISSING %s %s first seen src=%d dst=%d idx=%d tx=%x flippedCreation=%v sightings=%d\n", a.Hex(), kind, f.Src, f.Dst, f.Idx, f.Tx, o.flipped, o.n)
+	}
+	fmt.Printf("TXS whose `to` is a missing contract: %d (with calldata: %d). Includes txs sent before the contract existed on the source.\n", txsTo, txsToData)
+	var ex []flip
+	for _, a := range missing {
+		o := addrs[a]
+		ex = append(ex, o.first[:o.nf]...)
+	}
+	sort.Slice(ex, func(i, j int) bool { return ex[i].Src < ex[j].Src })
+	for i, f := range ex {
+		if i >= 20 {
+			break
+		}
+		fmt.Printf("  TX-TO-MISSING src=%d dst=%d idx=%d tx=%x\n", f.Src, f.Dst, f.Idx, f.Tx)
+	}
 }
