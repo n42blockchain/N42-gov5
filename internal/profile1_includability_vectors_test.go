@@ -157,11 +157,11 @@ func p1InclGov5ID(err error) string {
 		return "initcode_size"
 	case errors.Is(err, ErrGasUintOverflow), strings.Contains(msg, "intrinsic gas"):
 		return "intrinsic_gas"
-	case errors.Is(err, ErrFloorDataGas) && strings.Contains(msg, "intrinsic cost"):
+	case errors.Is(err, ErrProfile1ExecutionGasCap):
 		return "execution_gas_cap"
-	case errors.Is(err, ErrFloorDataGas), strings.Contains(msg, "floor data gas"):
+	case errors.Is(err, ErrProfile1FloorGas):
 		return "floor_gas"
-	case strings.Contains(msg, "is an authority of an earlier authorization"), strings.Contains(msg, "is a sender in the block"):
+	case errors.Is(err, ErrProfile1AuthorityIsSender):
 		return "authority_is_sender"
 	case strings.Contains(msg, "exceeds its gas limit at tx"):
 		return "block_gas"
