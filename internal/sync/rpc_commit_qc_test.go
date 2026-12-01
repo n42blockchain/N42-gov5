@@ -228,6 +228,39 @@ func TestCommitQCClientRejects(t *testing.T) {
 	}
 }
 
+// TestCommitQCClientRejectsNonCanonicalQC: the commit_qc reply's QC must be
+// canonical (v1.4): a trailing byte or a set bitmap padding bit is a fault.
+func TestCommitQCClientRejectsNonCanonicalQC(t *testing.T) {
+	f := newQCFixture(t, 12, nil)
+	req := syncwire.CommitQCRequest{Number: 10, Hash: f.blocks[10].Hash()}
+	q, err := hotstuff.EncodeQC(f.commitQC(t, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := [][]byte{mustRLP(t, f.blocks[10].Header())}
+	wire := func(qc []byte) []byte {
+		p, err := syncwire.CommitQCResponse{QC: qc, Headers: hdr}.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return syncwire.AppendChunk(nil, 0, nil, p)
+	}
+	if _, err := v11.ReadCommitQC(bytes.NewReader(wire(q)), req); err != nil {
+		t.Fatalf("canonical QC: %v", err)
+	}
+	trailing := append(append([]byte(nil), q...), 0)
+	if _, err := v11.ReadCommitQC(bytes.NewReader(wire(trailing)), req); !errors.Is(err, v11.ErrCommitQCFault) {
+		t.Fatalf("trailing byte: %v", err)
+	}
+	if n := f.vs.Len(); n%8 != 0 {
+		padded := append([]byte(nil), q...)
+		padded[len(padded)-1] |= 0x80
+		if _, err := v11.ReadCommitQC(bytes.NewReader(wire(padded)), req); !errors.Is(err, v11.ErrCommitQCFault) {
+			t.Fatalf("padding bit: %v", err)
+		}
+	}
+}
+
 // A verified commit_qc reply authenticates a held tail without QCs.
 func TestCommitQCReleasesHeldTail(t *testing.T) {
 	f := newQCFixture(t, 12, nil)
