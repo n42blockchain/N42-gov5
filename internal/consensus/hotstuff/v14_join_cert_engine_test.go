@@ -1,0 +1,318 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// V14-1 JC amendment on the engine: the weak-sync join journals its join
+// certificate with the view entry, before the Timeout(w) record and before
+// the Timeout is sent; a restart recovers the JC and reports it; a
+// journal-less node times out only the view it is in, always holding a
+// QC, TC or JC of view >= w - 1.
+
+package hotstuff
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
+)
+
+// jcJournalRec is one journal write as the JC tests see it.
+type jcJournalRec struct {
+	view, timeoutView ViewNumber
+	cert              ViewNumber // highest QC, TC or JC view in the record
+	jc                *JoinCertificate
+	outputs           int // engine outputs emitted before the write
+}
+
+// jcRecorder wraps a journal and records every write with the number of
+// engine outputs already emitted (the output channel is drained only after
+// the action under test).
+type jcRecorder struct {
+	inner VoteJournal
+	out   chan EngineOutput
+	recs  []jcJournalRec
+}
+
+func (r *jcRecorder) JournalVote(st *ConsensusState) error {
+	cert := max(st.LockedQC.View, st.LastCommittedQC.View)
+	if st.EntryTC != nil {
+		cert = max(cert, st.EntryTC.View)
+	}
+	if st.EntryJC != nil {
+		cert = max(cert, st.EntryJC.View())
+	}
+	r.recs = append(r.recs, jcJournalRec{
+		view: st.View, timeoutView: st.HighestTimeoutView, cert: cert,
+		jc: st.EntryJC.Clone(), outputs: len(r.out),
+	})
+	return r.inner.JournalVote(st)
+}
+
+// p1FutureTimeout is a signed profile-1 Timeout(view) from sender.
+func p1FutureTimeout(setup *testSetup, sender int, view ViewNumber) *TimeoutMessage {
+	return &TimeoutMessage{
+		View: view, HighQC: GenesisQC(), Sender: ValidatorIndex(sender),
+		Signature: setup.keys[sender].Sign(H2V4TimeoutSigningMessage(p1TestIdentity, view)).Marshal(),
+	}
+}
+
+// jcJournalLessNode is validator 0 started without a journal (AM43
+// abstention) on a kv-backed journal, profile 1, with a recorder.
+func jcJournalLessNode(t *testing.T, setup *testSetup, base *Service) (*Service, *ConsensusEngine, chan EngineOutput, *jcRecorder) {
+	t.Helper()
+	s, e, out := e7aService(t, setup, base)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &jcRecorder{inner: s, out: out}
+	e.SetVoteJournal(rec)
+	return s, e, out, rec
+}
+
+// checkSignedTimeouts checks every Timeout(w) this node broadcast in outs:
+// w is the view the node was in, and a journal write before it holds a QC,
+// TC or JC of view >= w - 1 and the Timeout(w) record. It returns the
+// views timed out, in order.
+func checkSignedTimeouts(t *testing.T, outs []EngineOutput, rec *jcRecorder, firstOutput int) []ViewNumber {
+	t.Helper()
+	var views []ViewNumber
+	for i, o := range outs {
+		if o.Type != OutputBroadcast || o.Message == nil || o.Message.Type != MsgTimeout {
+			continue
+		}
+		tm := o.Message.Payload.(*TimeoutMessage)
+		if tm.Sender != 0 {
+			continue
+		}
+		w := tm.View
+		views = append(views, w)
+		durable := false
+		for _, r := range rec.recs {
+			if r.outputs <= firstOutput+i && r.view >= w && r.timeoutView >= w && r.cert+1 >= w {
+				durable = true
+				break
+			}
+		}
+		if !durable {
+			t.Errorf("Timeout(%d) sent with no journal record before it holding a certificate >= %d: %+v", w, w-1, rec.recs)
+		}
+	}
+	return views
+}
+
+// TestJCWeakJoinJournalsJCBeforeTimeout: f + 1 = 2 verified future Timeouts
+// at views 5 and 7 make node 0 join view 5 (the (f+1)-th highest). Its JC
+// {(1,5),(3,7)} of view 4 is in the view-entry record and in every
+// Timeout(5) record, all written before Timeout(5) is sent, and V14-1
+// reports it (kind 4, view 4, v_m 5).
+func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	_, e, out, rec := jcJournalLessNode(t, setup, base)
+	if _, pending := e.VoteFloor(); !pending {
+		t.Fatal("journal-less start does not abstain")
+	}
+
+	for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
+		if err := p1Deliver(e, MsgTimeout, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.CurrentView(); got != 5 {
+		t.Fatalf("view %d after the weak-sync join, want 5", got)
+	}
+	outs := drainOutputs(out)
+	if views := checkSignedTimeouts(t, outs, rec, 0); fmt.Sprint(views) != "[5]" {
+		t.Fatalf("timed out %v, want [5]", views)
+	}
+	entry := -1
+	for i, r := range rec.recs {
+		if r.view >= 5 {
+			entry = i
+			break
+		}
+	}
+	if entry < 0 || rec.recs[entry].jc == nil || rec.recs[entry].jc.View() != 4 {
+		t.Fatalf("view-entry record %d does not carry the JC of view 4: %+v", entry, rec.recs)
+	}
+	for i, r := range rec.recs {
+		if r.timeoutView >= 5 && (i < entry || r.jc == nil || r.jc.View() < 4) {
+			t.Fatalf("Timeout(5) record %d before the JC record %d or without it: %+v", i, entry, rec.recs)
+		}
+	}
+	jc := rec.recs[entry].jc
+	if fmt.Sprint(jc.Entries) != "[{1 5} {3 7}]" {
+		t.Fatalf("JC entries %v, want the top f+1 senders", jc.Entries)
+	}
+	b, err := EncodeJC(jc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := DecodeJC(b, 4)
+	if err != nil || VerifyJC(p1TestIdentity, setup.vs, dec) != nil {
+		t.Fatalf("journalled JC does not verify: %v", err)
+	}
+
+	// The responder reports it.
+	nonce := types.Hash{0x4a}
+	body, err := e.BuildViewReport(nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyViewReport(body, nonce, 1, p1TestIdentity, setup.vs)
+	if err != nil || rep.Kind != ViewReportKindJC || rep.CertView != 4 || rep.VM != 5 || rep.JC == nil {
+		t.Fatalf("report: %+v err %v, want kind 4 view 4 v_m 5", rep, err)
+	}
+	// A received JC is used for W0 only: adopting it moves nothing.
+	before := e.CurrentView()
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindJC, CertView: 40, JC: jc}); err != nil || e.CurrentView() != before {
+		t.Fatalf("adopting a JC moved the view %d -> %d (%v)", before, e.CurrentView(), err)
+	}
+}
+
+// TestJCRestartAfterWeakJoinRecoversJC: after the weak join to view 5 the
+// node restarts on its journal. The JC comes back from the journal, the
+// node is in view 5 timed out, and V14-1 still reports the JC.
+func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	_, e, _, _ := jcJournalLessNode(t, setup, base)
+	for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
+		if err := p1Deliver(e, MsgTimeout, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := am43Load(t, base); st.EntryJC == nil || st.EntryJC.View() != 4 {
+		t.Fatalf("journal entry JC %+v, want view 4", st.EntryJC)
+	}
+
+	// Restart on the same journal.
+	_, e2, out2, rec2 := jcJournalLessNode(t, setup, base)
+	if e2.CurrentView() != 5 || !e2.roundState.TimedOutInView(5) {
+		t.Fatalf("restart: view %d timed out %v, want view 5 timed out", e2.CurrentView(), e2.roundState.TimedOutInView(5))
+	}
+	e2.mu.Lock()
+	held := e2.joinCert.Clone()
+	e2.mu.Unlock()
+	if held == nil || held.View() != 4 {
+		t.Fatalf("restart holds JC %+v, want view 4", held)
+	}
+	nonce := types.Hash{0x4b}
+	body, err := e2.BuildViewReport(nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyViewReport(body, nonce, 2, p1TestIdentity, setup.vs)
+	if err != nil || rep.Kind != ViewReportKindJC || rep.CertView != 4 || rep.VM != 5 {
+		t.Fatalf("report after restart: %+v err %v, want kind 4 view 4 v_m 5", rep, err)
+	}
+	// Its re-broadcast Timeout(5) still rests on the journalled JC (the
+	// record it restarted from counts as written before it).
+	st := am43Load(t, base)
+	rec2.recs = append([]jcJournalRec{{view: st.View, timeoutView: st.HighestTimeoutView, cert: st.EntryJC.View(), jc: st.EntryJC}}, rec2.recs...)
+	if err := e2.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	if views := checkSignedTimeouts(t, drainOutputs(out2), rec2, 0); fmt.Sprint(views) != "[5]" {
+		t.Fatalf("after restart timed out %v, want [5]", views)
+	}
+}
+
+// TestJCJournalLessNodeTimesOutOnlyItsView (AM43 rule-3 erratum): a
+// journal-less node in view 1 sees one Timeout for view 9 (f of them): it
+// signs no Timeout for view 9 and times out view 1 only. With f + 1 it
+// (views 9 and 11) it joins view 9 by the weak-sync join and then times
+// out 9, holding the JC of view 8. Every Timeout it sends is for the view it is in and rests on
+// a journalled certificate >= w - 1.
+func TestJCJournalLessNodeTimesOutOnlyItsView(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	_, e, out, rec := jcJournalLessNode(t, setup, base)
+	start := e.CurrentView()
+	if err := p1Deliver(e, MsgTimeout, p1FutureTimeout(setup, 1, 9)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	if e.CurrentView() != start {
+		t.Fatalf("one future Timeout moved the node %d -> %d", start, e.CurrentView())
+	}
+	outs := drainOutputs(out)
+	if views := checkSignedTimeouts(t, outs, rec, 0); fmt.Sprint(views) != fmt.Sprint([]ViewNumber{start}) {
+		t.Fatalf("journal-less node timed out %v, want only its view %d", views, start)
+	}
+	if err := p1Deliver(e, MsgTimeout, p1FutureTimeout(setup, 2, 11)); err != nil {
+		t.Fatal(err)
+	}
+	if e.CurrentView() != 9 {
+		t.Fatalf("f+1 future Timeouts: view %d, want 9", e.CurrentView())
+	}
+	if views := checkSignedTimeouts(t, drainOutputs(out), rec, len(outs)); fmt.Sprint(views) != "[9]" {
+		t.Fatalf("after the join timed out %v, want [9]", views)
+	}
+	if _, pending := e.VoteFloor(); !pending {
+		t.Fatal("the join ended the abstention")
+	}
+}
+
+// TestJCEntryCertificatesPersist: the entry TC and JC round-trip through
+// the journal record, a later write with lower ones does not lower them,
+// a record without them loads none, and bytes after them are refused.
+func TestJCEntryCertificatesPersist(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	tc := p1TC(t, setup, 6, GenesisQC())
+	mkJC := func(a, b ViewNumber) *JoinCertificate {
+		jc, err := FormJC([]*TimeoutMessage{p1FutureTimeout(setup, 1, a), p1FutureTimeout(setup, 3, b)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jc
+	}
+	save := func(st *ConsensusState) {
+		t.Helper()
+		if err := base.db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plain := &ConsensusState{View: 3, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
+	save(plain)
+	if st := am43Load(t, base); st.EntryTC != nil || st.EntryJC != nil {
+		t.Fatalf("record without entry certificates loads %+v / %+v", st.EntryTC, st.EntryJC)
+	}
+	full := *plain
+	full.View, full.EntryTC, full.EntryJC = 9, &tc, mkJC(9, 12)
+	save(&full)
+	st := am43Load(t, base)
+	if st.EntryTC == nil || st.EntryTC.View != 6 || st.EntryJC == nil || st.EntryJC.View() != 8 ||
+		fmt.Sprint(st.EntryJC.Entries) != "[{1 9} {3 12}]" {
+		t.Fatalf("round trip: tc %+v jc %+v", st.EntryTC, st.EntryJC)
+	}
+	low := *plain
+	low.View, low.EntryJC = 9, mkJC(4, 5)
+	save(&low)
+	if st := am43Load(t, base); st.EntryTC == nil || st.EntryTC.View != 6 || st.EntryJC.View() != 8 {
+		t.Fatalf("a lower write lowered the entry certificates: tc %+v jc %v", st.EntryTC, st.EntryJC.View())
+	}
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+		v, err := tx.GetOne(modules.HotStuffState, hotstuffStateKey)
+		if err != nil {
+			return err
+		}
+		return tx.Put(modules.HotStuffState, hotstuffStateKey, append(append([]byte(nil), v...), 0))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.db.View(context.Background(), func(tx kv.Tx) error {
+		_, err := LoadConsensusState(tx)
+		return err
+	}); err == nil {
+		t.Fatal("a byte after entry_jc was accepted")
+	}
+}
