@@ -38,14 +38,20 @@ const (
 	ViewReportKindQCCommit byte = 2
 	// ViewReportKindTC: a TC; changes_hash belongs to a Commit-domain HighQC.
 	ViewReportKindTC byte = 3
+	// ViewReportKindJC: a join certificate (join_cert.go); changes_hash is zero.
+	ViewReportKindJC byte = 4
 
 	// ViewReportRequestSize is the request body: the round's nonce.
 	ViewReportRequestSize = 32
 	// ViewReportFixed is the body without the certificate (146 bytes).
 	ViewReportFixed = 1 + 4 + 8 + 1 + 32 + 4 + 96
-	// ViewReportBodyCap is the largest body: REPORT_FIXED plus a TC at
-	// 4,096 validators (1,292 bytes).
-	ViewReportBodyCap = 1438
+	// ViewReportJCCap is the largest certificate: a JC at 4,096 validators
+	// with f + 1 = 1,366 entries, all at distinct views (the TC cap is 1,292,
+	// the QC cap 662).
+	ViewReportJCCap = 2 + 1366*12 + 96
+	// ViewReportBodyCap is the largest body: REPORT_FIXED plus the largest
+	// certificate (16,636 bytes; 1,438 before the JC amendment).
+	ViewReportBodyCap = ViewReportFixed + ViewReportJCCap
 	// ViewReportPreimageSize is the length of the signed preimage.
 	ViewReportPreimageSize = 56 + 10 + 32 + 32
 )
@@ -142,6 +148,7 @@ type VerifiedViewReport struct {
 	CertView ViewNumber
 	QC       *QuorumCertificate  // kinds 1 and 2
 	TC       *TimeoutCertificate // kind 3
+	JC       *JoinCertificate    // kind 4
 }
 
 // isCanonicalGenesisQC: view 0, zero hash, empty aggregate, empty bitmap.
@@ -201,12 +208,13 @@ func verifyViewReportEmbeddedQC(id H2V4ChainIdentity, vs *ValidatorSet, q *Quoru
 type viewReportCertVerifier func(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error
 
 // viewReportCertKinds maps each accepted cert_kind to its check 4. A new
-// kind (the amendment's join certificate) adds an entry here, a candidate
-// in the responder (BuildViewReport) and a case in AdoptViewReport.
+// kind adds an entry here, a candidate in the responder (BuildViewReport)
+// and a case in AdoptViewReport.
 var viewReportCertKinds = map[byte]viewReportCertVerifier{
 	ViewReportKindQCVote:   verifyViewReportQC,
 	ViewReportKindQCCommit: verifyViewReportQC,
 	ViewReportKindTC:       verifyViewReportTC,
+	ViewReportKindJC:       verifyViewReportJC,
 }
 
 // verifyViewReportQC is check 4 for kinds 1 and 2: kind 1 carries a zero
@@ -256,6 +264,25 @@ func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 		return fmt.Errorf("TC HighQC: %v", err)
 	}
 	out.TC, out.CertView = tc, tc.View
+	return nil
+}
+
+// verifyViewReportJC is check 4 for kind 4: changes_hash is zero, the JC
+// decodes canonically against the set (DecodeJC) and its aggregate
+// verifies (VerifyJC). Its view is min(view_i) - 1; check 5 then reads
+// min(view_i) >= v_m.
+func verifyViewReportJC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
+	if r.Changes != (types.Hash{}) {
+		return errors.New("changes_hash must be zero for kind 4")
+	}
+	jc, err := DecodeJC(r.Cert, int(vs.Len()))
+	if err != nil {
+		return err
+	}
+	if err := VerifyJC(id, vs, jc); err != nil {
+		return err
+	}
+	out.JC, out.CertView = jc, jc.View()
 	return nil
 }
 

@@ -1,8 +1,9 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Cross-client check of the adopted v1.4 draft (n42-rs docs/V14_SPEC_DRAFT.md
-// at rs commit 20dc9b60f, vectors schema n42-v14-draft-vectors-1): every
+// Cross-client check of the adopted v1.4 draft with the JC amendment (n42-rs
+// docs/V14_SPEC_DRAFT.md at rs commit fc80d6a48, vectors schema
+// n42-v14-draft-vectors-3, file sha256 fd29e27d...2a01): every
 // vector of testdata/v14_draft_vectors.json is decoded with gov5's own codec,
 // re-encoded byte for byte, its preimages are rebuilt from gov5's H2-v4
 // domain (h2V4Base), its certificates and signatures are regenerated with
@@ -20,6 +21,7 @@ package hotstuff
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -97,6 +99,7 @@ type v14Vectors struct {
 	SizeCaps struct {
 		QCBytes         int `json:"qc_bytes"`
 		TCBytes         int `json:"tc_bytes"`
+		JCBytes         int `json:"jc_bytes"`
 		CertCap         int `json:"cert_cap"`
 		ResponseBodyCap int `json:"response_body_cap"`
 		RequestBody     int `json:"request_body"`
@@ -182,13 +185,16 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != v14VectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s (rs fc80d6a48)", sum, v14VectorsSHA256)
+	}
 	f := &v14Fixture{}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f.v); err != nil {
 		t.Fatalf("decode vectors: %v", err)
 	}
-	if f.v.Schema != "n42-v14-draft-vectors-1" {
+	if f.v.Schema != "n42-v14-draft-vectors-3" {
 		t.Fatalf("schema %q", f.v.Schema)
 	}
 	f.id = H2V4ChainIdentity{ChainID: f.v.ChainID, GenesisHash: v14Hash(t, "genesis_hash", f.v.GenesisHash)}
@@ -213,6 +219,10 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	f.vs = NewValidatorSet(infos, 1)
 	return f
 }
+
+// v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
+// adopted (schema 3, the JC amendment).
+const v14VectorsSHA256 = "fd29e27de6e815491b40eec1a6462df9766b6295948c4fbda016803b56fa2a01"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -385,11 +395,27 @@ func TestV14DraftSizeCaps(t *testing.T) {
 	maxQC := QuorumCertificate{View: ^uint64(0), BlockHash: ff, AggregateSignature: bytes.Repeat([]byte{0xff}, 96), Signers: all}
 	qcBytes := v14EncQC(t, maxQC)
 	tcBytes := v14EncTC(t, TimeoutCertificate{View: ^uint64(0), AggregateSignature: bytes.Repeat([]byte{0xff}, 96), Signers: all, HighQC: maxQC})
+	// The largest JC: f + 1 = 1,366 entries at 4,096 members, all views
+	// distinct (one group each).
+	need := JCEntriesFor(MaxValidators)
+	maxJC := &JoinCertificate{AggregateSignature: bytes.Repeat([]byte{0xff}, 96)}
+	for i := 0; i < need; i++ {
+		maxJC.Entries = append(maxJC.Entries, JoinCertEntry{Signer: ValidatorIndex(i), View: ViewNumber(i + 1)})
+	}
+	jcBytes, err := EncodeJC(maxJC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certCap := max(len(qcBytes), len(tcBytes), len(jcBytes))
 	c := f.v.SizeCaps
-	if len(qcBytes) != c.QCBytes || len(tcBytes) != c.TCBytes || c.CertCap != len(tcBytes) ||
-		c.ResponseBodyCap != v14ReportFixed+len(tcBytes) || c.ResponseBodyCap != v14ReportBodyCap || c.RequestBody != 32 {
-		t.Errorf("size caps: file qc %d tc %d cert %d body %d request %d; gov5 computes qc %d tc %d body %d",
-			c.QCBytes, c.TCBytes, c.CertCap, c.ResponseBodyCap, c.RequestBody, len(qcBytes), len(tcBytes), v14ReportFixed+len(tcBytes))
+	if need != 1366 || len(jcBytes) != ViewReportJCCap {
+		t.Errorf("JC at 4,096: %d entries, %d bytes; gov5 cap %d", need, len(jcBytes), ViewReportJCCap)
+	}
+	if len(qcBytes) != c.QCBytes || len(tcBytes) != c.TCBytes || len(jcBytes) != c.JCBytes || c.CertCap != certCap ||
+		c.ResponseBodyCap != v14ReportFixed+certCap || c.ResponseBodyCap != v14ReportBodyCap || c.RequestBody != 32 {
+		t.Errorf("size caps: file qc %d tc %d jc %d cert %d body %d request %d; gov5 computes qc %d tc %d jc %d body %d",
+			c.QCBytes, c.TCBytes, c.JCBytes, c.CertCap, c.ResponseBodyCap, c.RequestBody,
+			len(qcBytes), len(tcBytes), len(jcBytes), v14ReportFixed+certCap)
 	}
 }
 
@@ -496,6 +522,26 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_commit_qc_wrong_changes_hash": {signer: 3, member: 3, vm: 41, kind: 2, changes: v14Keccak("n42-v14-vector-other-changes"), cert: commit40},
 		"refuse_kind1_nonzero_changes_hash":   {signer: 2, member: 2, vm: 41, kind: 1, changes: changes40, cert: qc40},
 		"refuse_unknown_kind":                 {signer: 2, member: 2, vm: 41, kind: 4, cert: qc40},
+		"refuse_unknown_kind_5":               {signer: 2, member: 2, vm: 41, kind: 5, cert: qc40},
+	}
+	// Kind 4 (JC): m = 2, v_m 41, f + 1 = 2 at n = 4. The canonical ones
+	// come from gov5's FormJC + EncodeJC; the refusals that no canonical
+	// encoder writes from f.jcGroups.
+	mixed := f.jc(t, [2]int{1, 41}, [2]int{3, 43})
+	both41 := f.jcAggregate([2]int{1, 41}, [2]int{3, 41})
+	jcSigned := map[string][]byte{
+		"accept_jc_mixed_views":           mixed,
+		"accept_jc_one_view":              f.jc(t, [2]int{0, 41}, [2]int{3, 41}),
+		"refuse_jc_f_signers":             f.jc(t, [2]int{1, 41}),
+		"refuse_jc_duplicate_signer":      v14JCGroups([]v14JCGroup{{41, []uint16{1}}, {43, []uint16{1}}}, f.jcAggregate([2]int{1, 41}, [2]int{1, 43})),
+		"refuse_jc_non_ascending_signers": v14JCGroups([]v14JCGroup{{41, []uint16{3, 1}}}, both41),
+		"refuse_jc_views_not_ascending":   v14JCGroups([]v14JCGroup{{43, []uint16{3}}, {41, []uint16{1}}}, mixed[len(mixed)-96:]),
+		"refuse_jc_empty_group":           v14JCGroups([]v14JCGroup{{41, []uint16{1, 3}}, {43, nil}}, both41),
+		"refuse_jc_bound":                 f.jc(t, [2]int{1, 40}, [2]int{3, 42}),
+		"refuse_jc_bad_aggregate":         v14JCGroups([]v14JCGroup{{41, []uint16{1}}, {43, []uint16{3}}}, f.jcAggregate([2]int{1, 41}, [2]int{3, 42})),
+	}
+	for name, cert := range jcSigned {
+		signed[name] = v14ReportExpect{signer: 2, member: 2, vm: 41, kind: ViewReportKindJC, cert: cert}
 	}
 	accept := f.signReport(2, nonce, 2, 41, 1, zero, qc40).Encode()
 	overCert := append(append([]byte(nil), qc40...), make([]byte, f.v.SizeCaps.CertCap+1-len(qc40))...)
@@ -584,6 +630,8 @@ func TestV14DraftViewReport(t *testing.T) {
 				t.Errorf("result: expected refusal (%q), gov5 accepted (view %d)", e.Result.Reason, view)
 			} else if !errors.Is(err, want) {
 				t.Errorf("result: rs refuses at %v (%q), gov5 at: %v", want, e.Result.Reason, err)
+			} else if strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasSuffix(err.Error(), e.Result.Reason) {
+				t.Errorf("result: rs refuses the JC with %q, gov5 with: %v", e.Result.Reason, err)
 			} else {
 				t.Logf("refused at %v (rs: %q)", err, e.Result.Reason)
 			}
@@ -624,4 +672,54 @@ func TestV14DraftViewReport(t *testing.T) {
 	if err != nil || !bytes.Contains(nvWire, append(binary.LittleEndian.AppendUint32(nil, uint32(len(tc40))), tc40...)) {
 		t.Errorf("tc_ssz is not the length-prefixed TC field of a gov5 NewView: %v", err)
 	}
+}
+
+// jcAggregate aggregates each (signer, view) entry's Timeout signature over
+// base(4, view), in the given order.
+func (f *v14Fixture) jcAggregate(entries ...[2]int) []byte {
+	sigs := make([]common.Signature, 0, len(entries))
+	for _, e := range entries {
+		sigs = append(sigs, f.sks[e[0]].Sign(H2V4TimeoutSigningMessage(f.id, ViewNumber(e[1]))))
+	}
+	return bls.AggregateSignatures(sigs).Marshal()
+}
+
+// jc builds a canonical JC from (signer, view) entries with gov5's FormJC
+// (the signatures aggregated as they are) and EncodeJC.
+func (f *v14Fixture) jc(t *testing.T, entries ...[2]int) []byte {
+	t.Helper()
+	timeouts := make([]*TimeoutMessage, 0, len(entries))
+	for _, e := range entries {
+		timeouts = append(timeouts, &TimeoutMessage{
+			View: ViewNumber(e[1]), Sender: ValidatorIndex(e[0]),
+			Signature: f.sks[e[0]].Sign(H2V4TimeoutSigningMessage(f.id, ViewNumber(e[1]))).Marshal(),
+		})
+	}
+	jc, err := FormJC(timeouts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := EncodeJC(jc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+type v14JCGroup struct {
+	view    uint64
+	signers []uint16
+}
+
+// v14JCGroups writes groups in the order given (refusal vectors).
+func v14JCGroups(groups []v14JCGroup, aggregate []byte) []byte {
+	out := binary.LittleEndian.AppendUint16(nil, uint16(len(groups)))
+	for _, g := range groups {
+		out = binary.LittleEndian.AppendUint64(out, g.view)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(g.signers)))
+		for _, s := range g.signers {
+			out = binary.LittleEndian.AppendUint16(out, s)
+		}
+	}
+	return append(out, aggregate...)
 }
