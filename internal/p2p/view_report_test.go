@@ -96,17 +96,17 @@ func TestViewReportResponseRoundTripAndCaps(t *testing.T) {
 	// payload here is not even valid snappy).
 	over := append([]byte{0}, encoder.EncodeVarint(ViewReportResponseCap+1)...)
 	over = append(over, 0xde, 0xad)
-	if _, err := ReadViewReportResponse(bytes.NewReader(over)); !errors.Is(err, ErrViewReportWire) {
+	if _, err := ReadViewReportResponse(bytes.NewReader(over)); !errors.Is(err, ErrViewReportWire) || !errors.Is(err, ErrViewReportOversize) {
 		t.Fatalf("over-cap varint: %v", err)
 	}
 	// Decompressed length must equal the varint.
 	long := append([]byte{0}, frame(t, 100, make([]byte, 101))...)
-	if _, err := ReadViewReportResponse(bytes.NewReader(long)); !errors.Is(err, ErrViewReportWire) {
+	if _, err := ReadViewReportResponse(bytes.NewReader(long)); !errors.Is(err, ErrViewReportOversize) {
 		t.Fatalf("payload longer than the varint: %v", err)
 	}
 	short := append([]byte{0}, frame(t, 100, make([]byte, 99))...)
-	if _, err := ReadViewReportResponse(bytes.NewReader(short)); !errors.Is(err, ErrViewReportWire) {
-		t.Fatalf("payload shorter than the varint: %v", err)
+	if _, err := ReadViewReportResponse(bytes.NewReader(short)); !errors.Is(err, ErrViewReportWire) || errors.Is(err, ErrViewReportOversize) {
+		t.Fatalf("payload shorter than the varint (a truncated stream, no penalty): %v", err)
 	}
 	// Any other response code is a no-reply.
 	for _, code := range []byte{1, 2, 3} {

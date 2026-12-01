@@ -45,6 +45,11 @@ var (
 	ErrViewReportWire = errors.New("view report wire")
 	// ErrViewReportNoReply: a response code other than 0 (a no-reply).
 	ErrViewReportNoReply = errors.New("view report: no reply")
+	// ErrViewReportOversize: a declared or decompressed length beyond the
+	// cap or the varint -- a provably bad frame (the requester's check 1),
+	// as opposed to a truncated or timed-out stream (a no-reply). Always
+	// wrapped together with ErrViewReportWire.
+	ErrViewReportOversize = errors.New("view report: frame over its cap or its varint")
 )
 
 // ViewReportRequest is the request body (the nonce) as an SSZ-shaped type.
@@ -167,7 +172,7 @@ func readExactChunk(r io.Reader, cap uint64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: bad varint", ErrViewReportWire)
 	}
 	if length > cap {
-		return nil, fmt.Errorf("%w: length %d above the cap %d", ErrViewReportWire, length, cap)
+		return nil, fmt.Errorf("%w: %w: length %d above the cap %d", ErrViewReportWire, ErrViewReportOversize, length, cap)
 	}
 	sr := snappy.NewReader(io.LimitReader(r, int64(snappy.MaxEncodedLen(int(cap))+64)))
 	out := make([]byte, length)
@@ -177,7 +182,7 @@ func readExactChunk(r io.Reader, cap uint64) ([]byte, error) {
 	var extra [1]byte
 	switch k, err := sr.Read(extra[:]); {
 	case k > 0:
-		return nil, fmt.Errorf("%w: decompressed payload longer than the varint %d", ErrViewReportWire, length)
+		return nil, fmt.Errorf("%w: %w: decompressed payload longer than the varint %d", ErrViewReportWire, ErrViewReportOversize, length)
 	case err != nil && !errors.Is(err, io.EOF):
 		return nil, fmt.Errorf("%w: after payload: %v", ErrViewReportWire, err)
 	}
