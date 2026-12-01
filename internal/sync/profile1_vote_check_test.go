@@ -73,3 +73,29 @@ func TestNonProfileImportedBlockIsNotChecked(t *testing.T) {
 		t.Fatalf("calls=%d checked=%d on a non-profile chain", chain.callCount(), notifier.checkedCount())
 	}
 }
+
+// The refused-verdict memory is a FIFO of maxProfile1Verdicts hashes with no
+// TTL. Once a refused block is evicted, an import path checks it again, and
+// whatever the second check says stands: here it passes (on a real chain an
+// already-applied block passes CheckDeferredBlock after the header and clock
+// rules alone), so the engine is told the block is checked.
+func TestProfile1EvictedRefusalIsCheckedAgain(t *testing.T) {
+	notifier := &recordingNotifier{}
+	svc, chain := newP1CheckService(p1Config, []deferredResult{
+		{checked: true, err: errors.New("deferred execution: block 24 exceeds its gas limit at tx 2")},
+		{checked: true},
+	}, notifier)
+	blk := testBlock(24, types.Hash{0xA4})
+
+	svc.deferredCheck(blk)
+	for i := 0; i < maxProfile1Verdicts; i++ {
+		svc.p1Verdicts.put(types.Hash{0xEE, byte(i), byte(i >> 8)}, true)
+	}
+	if _, known := svc.p1Verdicts.get(blk.Hash()); known {
+		t.Fatal("the refusal was not evicted")
+	}
+	svc.profile1CheckImported(blk)
+	if chain.callCount() != 2 || notifier.checkedCount() != 1 {
+		t.Fatalf("calls=%d checked=%d, want 2 and 1", chain.callCount(), notifier.checkedCount())
+	}
+}
