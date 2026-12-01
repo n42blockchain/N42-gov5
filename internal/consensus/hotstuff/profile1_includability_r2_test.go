@@ -411,11 +411,14 @@ func p1R2ID(err error) string {
 	return p1R2TxID(err)
 }
 
-// p1R2TxID is r1's p1InclGov5ID for the per-transaction stages.
+// p1R2TxID is r1's p1InclGov5ID for the per-transaction stages, plus
+// internal.ErrProfile1FeeWidth (a fee field wider than 128 bits) -> tx_decode.
 func p1R2TxID(err error) string {
 	msg := err.Error()
 	switch {
 	case errors.Is(err, internal.ErrSetCodeTxCreate), strings.Contains(msg, " is nil"):
+		return "tx_decode"
+	case errors.Is(err, internal.ErrProfile1FeeWidth):
 		return "tx_decode"
 	case errors.Is(err, internal.ErrTxTypeNotSupported), strings.Contains(msg, "blob transactions are not includable"):
 		return "tx_type"
@@ -739,15 +742,7 @@ func p1R2ImportID(err error) string {
 // p1R2Known: vectors where gov5's outcome or id is known to differ, with
 // gov5's verdict. Each entry is a finding, not a patch; a change to gov5
 // that moves any of them fails the test until the table follows.
-var p1R2Known = map[string]string{
-	// The draft refuses a fee field wider than 128 bits at tx_decode
-	// ("every client's decoder holds fees in 128 bits"). gov5's does not:
-	// GasFeeCap and GasTipCap are uint256 (common/transaction/dynamic_fee_tx.go),
-	// the block decodes, and with a balance of 2^256 - 1 both the vote check
-	// and the import accept it.
-	"refuse_tx_decode_fee_wider_than_128_bits": "accept",
-	"refuse_tx_decode_fee_near_2_256_over_gas": "accept",
-}
+var p1R2Known = map[string]string{}
 
 func p1R2Contains(set []string, id string) bool {
 	for _, s := range set {
