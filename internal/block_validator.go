@@ -161,8 +161,12 @@ func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error 
 	}
 	if v.config.IsProfile1() {
 		// Standard Profile 1: a block carrying a type outside 0, 1, 2, 4
-		// is invalid (C1-C4).
+		// is invalid (C1-C4), and so is one with a fee field past 128 bits
+		// (tx_decode, checked first).
 		for i, tx := range b.Transactions() {
+			if err := CheckProfile1FeeWidth(v.config, tx); err != nil {
+				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
+			}
 			if err := CheckProfile1TxType(v.config, tx.Type()); err != nil {
 				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
 			}
