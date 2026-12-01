@@ -275,3 +275,18 @@ func TestJoinLivenessFaultToleranceMismatchRefusesJoin(t *testing.T) {
 		t.Fatalf("profile 1 with f = 1 (JC needs 3): view %d jc %v sent %v; the coupling changed, update this test", v14.view, v14.jc, v14.sent)
 	}
 }
+
+// TestJoinCertSizeFollowsJoinThreshold: the JC of a join carries exactly the
+// f + 1 Timeouts the join counted, f the set's FaultTolerance(), even on a
+// set whose f is not ⌊(n - 1)/3⌋ (a legacy chain; profile 1 refuses such a
+// set at init). Two Timeouts at f = 1, n = 7 join and form a 2-entry JC.
+func TestJoinCertSizeFollowsJoinThreshold(t *testing.T) {
+	full := newTestSetup(t, 7)
+	setup := &testSetup{keys: full.keys, pubKeys: full.pubKeys, validators: full.validators, f: 1,
+		vs: NewValidatorSet(full.validators, 1)}
+	c := joinCase{n: 7, start: 1, dels: []joinDelivery{{1, 5}, {2, 6}}, joinAt: 1, want: 5}
+	r := runJoinCase(t, setup, c, false)
+	if r.view != 5 || r.jc == nil || len(r.jc.Entries) != 2 || r.jc.View() != 4 {
+		t.Fatalf("f = 1, n = 7: view %d JC %+v, want view 5 and a 2-entry JC of view 4", r.view, r.jc)
+	}
+}

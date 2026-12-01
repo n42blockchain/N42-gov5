@@ -478,10 +478,14 @@ func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
 
 // formJoinCertLocked forms the JC of a weak-sync join to targetView from
 // the verified future Timeouts held (e.futureTimeouts): the f + 1 senders
-// at the highest views (f = ⌊(n - 1)/3⌋, ties by sender), whose lowest view
-// is targetView, so JC.view = targetView - 1. Caller must hold e.mu.
+// at the highest views (ties by sender), whose lowest view is targetView,
+// so JC.view = targetView - 1. f is the set's FaultTolerance(), the same f
+// the join threshold uses (weakJoinThreshold), so the JC can never need
+// more Timeouts than the join counted. On profile 1 that f is
+// ⌊(n - 1)/3⌋ (checkProfile1FaultTolerance), the count DecodeJC requires.
+// Caller must hold e.mu.
 func (e *ConsensusEngine) formJoinCertLocked(targetView ViewNumber) (*JoinCertificate, error) {
-	need := JCEntriesFor(int(e.validatorSet().Len()))
+	need := weakJoinThreshold(e.validatorSet())
 	held := make([]*TimeoutMessage, 0, len(e.futureTimeouts))
 	for _, observed := range e.futureTimeouts {
 		held = append(held, observed)
@@ -504,6 +508,10 @@ func (e *ConsensusEngine) formJoinCertLocked(targetView ViewNumber) (*JoinCertif
 	}
 	return jc, nil
 }
+
+// weakJoinThreshold is f + 1 distinct senders for a weak-sync join, f the
+// set's FaultTolerance(). The join and its JC both use it.
+func weakJoinThreshold(vs *ValidatorSet) int { return int(vs.FaultTolerance()) + 1 }
 
 // handleFutureViewTimeout handles a timeout from a future view.
 //
@@ -555,7 +563,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		}
 	}
 
-	threshold := int(e.validatorSet().FaultTolerance()) + 1
+	threshold := weakJoinThreshold(e.validatorSet())
 	views := make([]ViewNumber, 0, len(e.futureTimeouts))
 	for sender, observed := range e.futureTimeouts {
 		if observed.View <= currentView {
