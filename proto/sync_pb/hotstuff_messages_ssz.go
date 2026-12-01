@@ -6,6 +6,13 @@ package sync_pb
 // Hand-written SSZ codecs for HotStuff-2 consensus wire-format messages.
 // Follows the same length-prefixed binary pattern as snap_messages_ssz.go.
 
+import "errors"
+
+// ErrTrailingBytes refuses a certificate (HotStuffQC, HotStuffTC) with bytes
+// after its last field. Certificates are hashed, cached and signed over, so
+// their encoding must be canonical (v1.4, canonical-encoding MUST).
+var ErrTrailingBytes = errors.New("hotstuff_ssz: trailing bytes after certificate")
+
 // ============================================================================
 // HotStuffQC
 // ============================================================================
@@ -40,8 +47,11 @@ func (m *HotStuffQC) UnmarshalSSZ(buf []byte) error {
 	if m.AggregateSignature, off, err = readBytes(buf, off); err != nil {
 		return err
 	}
-	if m.SignersBitmap, _, err = readBytes(buf, off); err != nil {
+	if m.SignersBitmap, off, err = readBytes(buf, off); err != nil {
 		return err
+	}
+	if off != len(buf) {
+		return ErrTrailingBytes
 	}
 	return nil
 }
@@ -80,8 +90,11 @@ func (m *HotStuffTC) UnmarshalSSZ(buf []byte) error {
 	if m.SignersBitmap, off, err = readBytes(buf, off); err != nil {
 		return err
 	}
-	if m.HighQC, _, err = readBytes(buf, off); err != nil {
+	if m.HighQC, off, err = readBytes(buf, off); err != nil {
 		return err
+	}
+	if off != len(buf) {
+		return ErrTrailingBytes
 	}
 	return nil
 }
