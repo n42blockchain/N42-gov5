@@ -677,6 +677,11 @@ func TestSnapshotJoinRefusals(t *testing.T) {
 			nil, "pre-CP1 name"},
 		{"manifest-unknown-name", func(dir string) { setManifestFormat(t, dir, "something-else/1") },
 			nil, "this importer reads"},
+		{"qmdb-v1-format", func(dir string) {
+			data := append([]byte(nil), read(snapshotjoin.FileQMDB)...)
+			data[7] = byte(qmdb.PortableFormatV1)
+			rewrite(t, dir, snapshotjoin.FileQMDB, data)
+		}, nil, "requires the tombstone layout"},
 		{"wrong-genesis", nil, func() *params.ChainConfig {
 			g := new(conf.Genesis)
 			if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {

@@ -156,6 +156,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 
 	// The forest.
+	if err := checkPortableFormat(cfg, b.QMDB); err != nil {
+		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
+	}
 	tree, verification, err := qmdb.ImportPortableSnapshot(b.QMDB, id.ChainID, qmdb.Hash(genesisHash))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
@@ -440,4 +443,20 @@ func parseHash32(s string) (types.Hash, error) {
 		return types.Hash{}, fmt.Errorf("%d bytes", len(raw))
 	}
 	return types.BytesToHash(raw), nil
+}
+
+// checkPortableFormat refuses, on profile 1, a portable snapshot that is not
+// the v2 tombstone layout (CP1).
+func checkPortableFormat(cfg *params.ChainConfig, encoded []byte) error {
+	if !cfg.IsProfile1() {
+		return nil
+	}
+	f, ok := qmdb.DetectPortableFormat(encoded)
+	if !ok {
+		return errors.New("not a QMDB portable snapshot (unknown magic)")
+	}
+	if f != qmdb.PortableFormatTombstone {
+		return fmt.Errorf("portable snapshot format is %s (version byte %d); profile 1 requires the tombstone layout (version byte %d)", f, byte(f), byte(qmdb.PortableFormatTombstone))
+	}
+	return nil
 }
