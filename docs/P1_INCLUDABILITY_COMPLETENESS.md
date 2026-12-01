@@ -212,10 +212,31 @@ number, ommersHash, requestsHash absent, withdrawalsRoot absent, and every
 unsealed header.
 
 **Accepted at both:** extraData tail and view, timestamp, slotNumber,
-parentBeaconRoot and mobileRegistryRoot, within the ranges mutated. At
-block 1 neither side rejects a random parentBeaconRoot or mobileRegistryRoot.
+mobileRegistryRoot, and an absent parentBeaconRoot at block 1, within the
+ranges mutated. At block 1 neither side rejects a random mobileRegistryRoot.
 This is consistent between the two sides, so it is not a soundness gap.
 Whether these fields should be pinned is a separate question.
+
+The harness engine has the genesis committee pool set. At block 1 there is
+no parent evidence, so a non-zero parentBeaconRoot is refused on both sides
+(`adapter.go:572-573`), and nil or zero is accepted on both.
+
+**parentBeaconRoot past block 1** (`TestP1ParentBeaconRootMutationRefusedAtVoteAndImport`,
+`internal/profile1_includability_pbr_test.go`, pin). The test builds an honest
+chain of 256 blocks with commit QCs. At each of blocks 2-256 it re-seals the
+header with parentBeaconRoot set to one of:
+
+- absent or zero;
+- the right value with one bit flipped;
+- random;
+- an older block's evidence;
+- evidence over the wrong parent hash;
+- evidence at the wrong height;
+- evidence over another receipts root.
+
+All 2,039 mutations were refused by the vote (`StaticHeaderCheck`) and by
+import (`VerifyHeader`), both with the committee-evidence link error
+(`adapter.go:557-577`). None passed either side, and the run takes 9 s.
 
 **Pin violations from header and body mutation.** Every class is named by
 the field and the import check that refuses it. These are the new binding
