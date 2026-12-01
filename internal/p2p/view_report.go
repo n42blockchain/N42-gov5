@@ -33,8 +33,9 @@ const (
 
 	// ViewReportRequestBytes is the request body: the round's nonce.
 	ViewReportRequestBytes = 32
-	// ViewReportResponseCap is the largest response body.
-	ViewReportResponseCap = 1438
+	// ViewReportResponseCap is the largest response body: REPORT_FIXED 146
+	// plus a JC at 4,096 validators (16,490; 1,438 before the JC amendment).
+	ViewReportResponseCap = 16636
 
 	// viewReportSuccess is the only response code that carries a body.
 	viewReportSuccess byte = 0x00
