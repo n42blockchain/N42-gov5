@@ -38,6 +38,7 @@ var profile1ForbiddenFlags = []string{"miner.gasceil", "block-interval-ms", "p2p
 // takes the miner's gas ceiling and block interval from the genesis.
 func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *params.ChainConfig, environ []string) error {
 	refused := params.Profile1ForbiddenEnv(environ)
+	envRefused := len(refused) > 0
 	for _, name := range profile1ForbiddenFlags {
 		if cliCtx != nil && cliCtx.IsSet(name) {
 			refused = append(refused, "--"+name)
@@ -49,7 +50,7 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	}
 	if len(refused) > 0 {
 		return fmt.Errorf("profile-1 chain: consensus-visible overrides are refused, the genesis is the only source (P3); unset: %s",
-			strings.Join(refused, ", "))
+			strings.Join(refused, ", ")+envAllowlistHint(envRefused))
 	}
 	if err := checkProfile1PersistentValidator(&cfg.NodeCfg); err != nil {
 		return err
@@ -57,6 +58,15 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
 	return nil
+}
+
+// envAllowlistHint appends the allowlist rule when an environment variable
+// was among the refusals.
+func envAllowlistHint(envRefused bool) string {
+	if !envRefused {
+		return ""
+	}
+	return "; " + params.Profile1EnvAllowlistMessage
 }
 
 // checkTestHooksStartup applies AM41 at start: a release build refuses a

@@ -39,7 +39,7 @@ func profile1StartupConfig() (*conf.Config, *params.ChainConfig) {
 
 func TestProfile1StartupTakesMinerValuesFromGenesis(t *testing.T) {
 	cfg, chain := profile1StartupConfig()
-	if err := enforceProfile1Startup(nil, cfg, chain, []string{"N42_PARALLEL_WORKERS=8"}); err != nil {
+	if err := enforceProfile1Startup(nil, cfg, chain, []string{"N42_SYNC_ANCHOR=enforce", "GODEBUG=cpu.avx512f=off"}); err != nil {
 		t.Fatalf("clean start refused: %v", err)
 	}
 	if cfg.Miner.GasCeil != 480000000 || cfg.Miner.BlockIntervalMs != 500 {
@@ -52,6 +52,18 @@ func TestProfile1StartupRefusesEnvOverrides(t *testing.T) {
 	err := enforceProfile1Startup(nil, cfg, chain, []string{"N42_HOTSTUFF_ROTATE_ON_TIMEOUT=1", "N42_MAX_GOSSIP_MB=64"})
 	if err == nil || !strings.Contains(err.Error(), "N42_HOTSTUFF_ROTATE_ON_TIMEOUT") || !strings.Contains(err.Error(), "N42_MAX_GOSSIP_MB") {
 		t.Fatalf("env overrides: %v", err)
+	}
+	if cfg.Miner.GasCeil != 30000000 {
+		t.Fatal("refused start still rewrote the miner config")
+	}
+}
+
+func TestProfile1StartupRefusesUnknownN42Env(t *testing.T) {
+	cfg, chain := profile1StartupConfig()
+	err := enforceProfile1Startup(nil, cfg, chain, []string{"N42_STATE_READ_QMDB=1", "N42_FOO=", "N42_SYNC_ANCHOR=enforce"})
+	if err == nil || !strings.Contains(err.Error(), "N42_FOO, N42_STATE_READ_QMDB") || strings.Contains(err.Error(), "N42_SYNC_ANCHOR,") ||
+		!strings.Contains(err.Error(), "allows only") {
+		t.Fatalf("unknown N42_ names: %v", err)
 	}
 	if cfg.Miner.GasCeil != 30000000 {
 		t.Fatal("refused start still rewrote the miner config")

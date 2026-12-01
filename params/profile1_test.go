@@ -282,51 +282,56 @@ func TestProfile1ForbiddenEnv(t *testing.T) {
 		"N42_DEFERRED_DEPTH_EXTRA=2",
 		"N42_SYNC_LEGACY_HEIGHT_GATE=1",
 		"N42_SYNC_ANCHOR=observe",
-		"N42_PARALLEL_WORKERS=8", // permitted bench knob
+		"N42_PARALLEL_WORKERS=8", // a bench knob: refused by the allowlist
 		"N42_STRESS_GASLIMIT=",   // set, even if empty
 	}
 	got := Profile1ForbiddenEnv(env)
-	want := []string{"N42_DEFERRED_DEPTH_EXTRA", "N42_HOTSTUFF_LEADER_TENURE", "N42_STRESS_GASLIMIT", "N42_SYNC_ANCHOR", "N42_SYNC_LEGACY_HEIGHT_GATE"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("forbidden = %v, want %v", got, want)
-	}
-	if got := Profile1ForbiddenEnv([]string{"N42_SYNC_ANCHOR=enforce", "N42_MINER_FILL_GAS=1", "N42_MDBX_SYNC=durable"}); len(got) != 0 {
-		t.Fatalf("permitted settings refused: %v", got)
-	}
-}
-
-// AM35: a commit vote certifies a durable block, so profile 1 refuses the
-// chaindata fsync opt-out (and any spelling other than the default).
-// AM35: the Proposal must not precede the leader's durable write.
-func TestProfile1RefusesProposeBeforeWrite(t *testing.T) {
-	got := Profile1ForbiddenEnv([]string{"N42_PROPOSE_BEFORE_WRITE=1", "N42_PUSH_BEFORE_WRITE=1"})
-	if !reflect.DeepEqual(got, []string{"N42_PROPOSE_BEFORE_WRITE"}) {
-		t.Fatalf("forbidden = %v, want only N42_PROPOSE_BEFORE_WRITE", got)
-	}
-}
-
-// AM44: no switch that reorders or skips the vote-time check, or relaxes
-// the sync anchor, is accepted on profile 1, whatever its value.
-func TestProfile1RefusesAM44Relaxations(t *testing.T) {
-	env := []string{
-		"N42_DEFERRED_CHECK_CONCURRENT=0",
-		"N42_SYNC_ANCHOR=off",
-		"N42_SYNC_LEGACY_FUTURE_AUTHORITY=1",
-		"N42_LEADER_WRITE_ASYNC=1",    // proposal still follows the durable write
-		"N42_BLOCK_GOSSIP_FALLBACK=0", // delivery only
-	}
-	got := Profile1ForbiddenEnv(env)
-	want := []string{"N42_DEFERRED_CHECK_CONCURRENT", "N42_SYNC_ANCHOR", "N42_SYNC_LEGACY_FUTURE_AUTHORITY"}
+	want := []string{"N42_DEFERRED_DEPTH_EXTRA", "N42_HOTSTUFF_LEADER_TENURE", "N42_PARALLEL_WORKERS", "N42_STRESS_GASLIMIT", "N42_SYNC_ANCHOR", "N42_SYNC_LEGACY_HEIGHT_GATE"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("forbidden = %v, want %v", got, want)
 	}
 }
 
-func TestProfile1RefusesMDBXSafeNoSync(t *testing.T) {
-	for _, v := range []string{"safe-nosync", "SAFE-NOSYNC", "", "nosync"} {
-		got := Profile1ForbiddenEnv([]string{"N42_MDBX_SYNC=" + v})
-		if !reflect.DeepEqual(got, []string{"N42_MDBX_SYNC"}) {
-			t.Fatalf("N42_MDBX_SYNC=%q: forbidden = %v, want refused", v, got)
+func TestProfile1EnvAllowlist(t *testing.T) {
+	for name, env := range map[string][]string{
+		"none":   nil,
+		"anchor": {"N42_SYNC_ANCHOR=enforce"},
+		"mdbx":   {"N42_MDBX_SYNC=durable"},
+		"both":   {"N42_SYNC_ANCHOR=enforce", "N42_MDBX_SYNC=durable", "PATH=/bin"},
+	} {
+		if got := Profile1ForbiddenEnv(env); len(got) != 0 {
+			t.Fatalf("%s: allowed settings refused: %v", name, got)
 		}
+	}
+}
+
+func TestProfile1EnvRefusesUnknownN42Names(t *testing.T) {
+	for _, kv := range []string{"N42_STATE_READ_QMDB=1", "N42_FOO=", "N42_PUSH_BEFORE_WRITE=1", "N42_=x", "N42_SYNC_ANCHOR_X=enforce"} {
+		key, _, _ := strings.Cut(kv, "=")
+		got := Profile1ForbiddenEnv([]string{"PATH=/bin", kv})
+		if !reflect.DeepEqual(got, []string{key}) {
+			t.Fatalf("%s: forbidden = %v, want [%s]", kv, got, key)
+		}
+	}
+	got := Profile1ForbiddenEnv([]string{"N42_ZED=1", "N42_FOO=", "N42_STATE_READ_QMDB=1", "N42_MDBX_SYNC=durable"})
+	want := []string{"N42_FOO", "N42_STATE_READ_QMDB", "N42_ZED"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("forbidden = %v, want sorted %v", got, want)
+	}
+}
+
+func TestProfile1EnvWrongValuesOfAllowedNames(t *testing.T) {
+	for _, kv := range []string{"N42_SYNC_ANCHOR=off", "N42_SYNC_ANCHOR=", "N42_SYNC_ANCHOR=ENFORCE", "N42_MDBX_SYNC=safe-nosync", "N42_MDBX_SYNC=", "N42_MDBX_SYNC=SAFE-NOSYNC", "N42_MDBX_SYNC=nosync"} {
+		key, _, _ := strings.Cut(kv, "=")
+		if got := Profile1ForbiddenEnv([]string{kv}); !reflect.DeepEqual(got, []string{key}) {
+			t.Fatalf("%s: forbidden = %v, want refused", kv, got)
+		}
+	}
+}
+
+func TestProfile1EnvIgnoresNonN42Names(t *testing.T) {
+	env := []string{"GODEBUG=cpu.avx512f=off", "GOMAXPROCS=4", "PATH=/bin", "XN42_A=1", "n42_lower=1", "N42=1", "N42X_A=1"}
+	if got := Profile1ForbiddenEnv(env); len(got) != 0 {
+		t.Fatalf("non-N42_ names refused: %v", got)
 	}
 }
