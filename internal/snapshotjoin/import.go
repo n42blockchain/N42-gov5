@@ -47,7 +47,7 @@ type Result struct {
 	AnchorNumber uint64
 	// FloorQ is CP1's q: the highest view of any verified certificate in
 	// the bundle (the anchor QC and every QC embedded in a header above the
-	// pivot). The node refuses a vote floor below q + 2.
+	// pivot). The node refuses a vote floor below VAT(q + 1).
 	FloorQ  uint64
 	Headers int
 }

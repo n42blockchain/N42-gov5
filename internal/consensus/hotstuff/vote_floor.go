@@ -4,7 +4,7 @@
 // AM43 vote floor. A validator that starts without its consensus journal
 // casts no vote and makes no proposal in a view at or below its floor. The
 // floor comes from the operator (--consensus.vote-floor) or, on profile 1,
-// from V14-1 signed view reports (W0 + 2, view_report_service.go). Until one
+// from V14-1 signed view reports (VAT(N0), view_report_service.go). Until one
 // of them gives it, the node abstains -- it sends Timeouts, never votes or
 // proposes. The floor is journalled, so a restart keeps it.
 

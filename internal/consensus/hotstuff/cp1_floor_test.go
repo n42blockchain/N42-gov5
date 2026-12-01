@@ -2,8 +2,8 @@
 // This file is part of the N42 library.
 //
 // CP1 section 6: on a datadir started from a snapshot bundle the node
-// refuses any vote floor below q + 2 (q: the bundle's highest verified
-// certificate view), from the operator or from V14-1.
+// refuses any vote floor below VAT(q + 1) (q: the bundle's highest verified
+// certificate view; q + 2 at tenure 1), from the operator or from V14-1.
 
 package hotstuff
 
@@ -34,7 +34,7 @@ func TestCP1OperatorFloorBelowQPlus2Refused(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := s.recoverState()
-		if err == nil || !strings.Contains(err.Error(), "below q + 2") {
+		if err == nil || !strings.Contains(err.Error(), "below VAT(q + 1)") {
 			t.Fatalf("operator floor %d with q %d: start not refused (%v)", op, q, err)
 		}
 		if st := am43Load(t, base); st != nil {
@@ -107,5 +107,52 @@ func TestCP1DamagedQRecordRefused(t *testing.T) {
 	s, _, _ := e7aService(t, setup, base)
 	if err := s.recoverState(); err == nil {
 		t.Fatal("damaged CP1 q record accepted")
+	}
+}
+
+// At tenure 8 (rotation from view 0, no epochs) the CP1 minimum is
+// VAT(q + 1) = 104 for q = 100, not q + 2 = 102: an operator floor of 102
+// is refused, 104 starts, and an abstaining start's V14-1 floor of a
+// genesis-only round is 104.
+func TestCP1MinFloorIsVATOfQPlus1AtTenure8(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const q = 100
+	tenure8 := func(e *ConsensusEngine) {
+		e.mu.Lock()
+		e.leaderTenure = 8
+		e.mu.Unlock()
+		e.SetRotateOnTimeout(true, 0)
+	}
+	if got := CP1MinFloor(q, EnterRule{Tenure: 8, Rotate: true}); got != 104 {
+		t.Fatalf("CP1MinFloor(100) at tenure 8 = %d, want 104", got)
+	}
+	for _, c := range []struct {
+		op uint64
+		ok bool
+	}{{q + 2, false}, {103, false}, {104, true}} {
+		base, _ := newTestServiceWithDB(t, setup)
+		cp1WriteQ(t, base, q)
+		s, e, _ := e7aService(t, setup, base)
+		tenure8(e)
+		if err := s.SetOperatorVoteFloor(c.op); err != nil {
+			t.Fatal(err)
+		}
+		err := s.recoverState()
+		if c.ok != (err == nil) {
+			t.Fatalf("operator floor %d at tenure 8: err %v, want ok %v", c.op, err, c.ok)
+		}
+	}
+	base, _ := newTestServiceWithDB(t, setup)
+	cp1WriteQ(t, base, q)
+	s, e, _ := e7aService(t, setup, base)
+	tenure8(e)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if s.viewReportMinFloor != 104 {
+		t.Fatalf("view-report minimum floor %d, want 104", s.viewReportMinFloor)
+	}
+	if floor, set, err := e.SetViewReportFloor(1, s.viewReportMinFloor); err != nil || !set || floor != 104 {
+		t.Fatalf("floor %d set %v err %v, want 104", floor, set, err)
 	}
 }

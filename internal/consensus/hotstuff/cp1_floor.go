@@ -4,9 +4,10 @@
 // CP1 section 6: a validator started from a snapshot bundle has no
 // consensus journal, and q -- the highest view of any verified certificate
 // in the bundle -- is a hard lower bound on its vote floor: the node
-// refuses any floor below q + 2, whether the operator gives it
-// (--consensus.vote-floor) or V14-1 derives it (W0 + 2). init-snapshot
-// records q; the node reads it at every start.
+// refuses any floor below VAT(q + 1) (V14-1 tenure amendment; q + 2 at
+// tenure 1), whether the operator gives it (--consensus.vote-floor) or
+// V14-1 derives it (VAT(N0)). init-snapshot records q; the node reads it at
+// every start.
 
 package hotstuff
 
@@ -47,18 +48,21 @@ func ReadCP1AnchorView(tx kv.Getter) (uint64, bool, error) {
 	return binary.LittleEndian.Uint64(v), true, nil
 }
 
-// CP1MinFloor is the hard lower bound q + 2 (saturating).
-func CP1MinFloor(q uint64) ViewNumber {
-	if q+2 < q {
+// CP1MinFloor is the hard lower bound VAT(q + 1) under the chain's rule:
+// the bundle's QC of view q enters q + 1, and the key may have signed up to
+// VAT of that (q + 2 at tenure 1). Saturating.
+func CP1MinFloor(q uint64, rule EnterRule) ViewNumber {
+	if q+1 < q {
 		return ^ViewNumber(0)
 	}
-	return q + 2
+	return rule.VAT(q + 1)
 }
 
-// CheckCP1OperatorFloor refuses an operator floor below q + 2 (CP1 ruling 3).
-func CheckCP1OperatorFloor(operatorFloor, q uint64) error {
-	if min := CP1MinFloor(q); operatorFloor < min {
-		return fmt.Errorf("consensus.vote-floor %d is below q + 2 = %d (q = %d, the highest verified certificate view of the snapshot bundle; CP1 section 6)",
+// CheckCP1OperatorFloor refuses an operator floor below VAT(q + 1) (CP1
+// ruling 3, tenure amendment).
+func CheckCP1OperatorFloor(operatorFloor, q uint64, rule EnterRule) error {
+	if min := CP1MinFloor(q, rule); operatorFloor < min {
+		return fmt.Errorf("consensus.vote-floor %d is below VAT(q + 1) = %d (q = %d, the highest verified certificate view of the snapshot bundle; CP1 section 6)",
 			operatorFloor, min, q)
 	}
 	return nil

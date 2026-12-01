@@ -3,7 +3,7 @@
 //
 // V14-1 on the consensus engine: the responder's signed report, the
 // requester's adoption of reported certificates (AM38 item 1), and the
-// floor W0 + 2, journalled before the AM43 abstention ends. Profile 1 only.
+// floor VAT(N0), journalled before the AM43 abstention ends. Profile 1 only.
 
 package hotstuff
 
@@ -26,15 +26,15 @@ func (e *ConsensusEngine) viewReportReadyLocked() bool {
 }
 
 // ViewReportParams returns what a requester checks replies against: the
-// chain identity, the validator set (profile 1: the genesis set) and this
-// node's own index.
-func (e *ConsensusEngine) ViewReportParams() (H2V4ChainIdentity, *ValidatorSet, ValidatorIndex, error) {
+// chain identity, the validator set (profile 1: the genesis set), this
+// node's own index and the chain's view-entry rule (check 5, N0).
+func (e *ConsensusEngine) ViewReportParams() (H2V4ChainIdentity, *ValidatorSet, ValidatorIndex, EnterRule, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.viewReportReadyLocked() {
-		return H2V4ChainIdentity{}, nil, 0, ErrViewReportUnavailable
+		return H2V4ChainIdentity{}, nil, 0, EnterRule{}, ErrViewReportUnavailable
 	}
-	return *e.h2V4Identity, e.p1Set, e.myIndex, nil
+	return *e.h2V4Identity, e.p1Set, e.myIndex, e.enterRuleLocked(), nil
 }
 
 // viewReportCert is a certificate the responder may report.
@@ -42,6 +42,32 @@ type viewReportCert struct {
 	kind byte
 	view ViewNumber
 	cert []byte
+}
+
+// viewReportKindRank orders kinds on an enter() and view tie: QC, then TC,
+// then JC (fewest pairings first).
+func viewReportKindRank(kind byte) int {
+	switch kind {
+	case ViewReportKindQCVote, ViewReportKindQCCommit:
+		return 0
+	case ViewReportKindTC:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// betterViewReportCert reports whether a beats b for the responder: the
+// higher enter(), then the higher view, then QC, TC, JC (tenure amendment).
+func betterViewReportCert(rule EnterRule, a, b viewReportCert) bool {
+	ea, eb := rule.Enter(a.kind, a.view), rule.Enter(b.kind, b.view)
+	if ea != eb {
+		return ea > eb
+	}
+	if a.view != b.view {
+		return a.view > b.view
+	}
+	return viewReportKindRank(a.kind) < viewReportKindRank(b.kind)
 }
 
 // viewReportQCLocked classifies a QC this node holds for a report: the
@@ -133,9 +159,10 @@ func (e *ConsensusEngine) viewReportCandidatesLocked() []viewReportCert {
 	return out
 }
 
-// BuildViewReport is the responder (V14-1): this member's highest-view
-// verified certificate, QC, TC or JC (on a tie the QC, then the TC), with
-// v_m = min(current view, cert.view + 1), signed over nonce. A node that
+// BuildViewReport is the responder (V14-1): this member's verified
+// certificate, QC, TC or JC, with the maximal enter() (ties: the higher
+// view, then QC, TC, JC; tenure amendment), with
+// v_m = min(current view, enter(cert)), signed over nonce. A node that
 // holds only the genesis QC reports it. A journal-less node answers too: it
 // reports only certificates it verified.
 func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
@@ -157,17 +184,20 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 			best, _ = e.viewReportQCLocked(&QuorumCertificate{})
 		}
 	}
-	// Other certificate kinds compete by view; on a tie the earlier
-	// candidate wins (QC, then TC, then JC: fewest pairings first).
+	// Every held certificate competes by enter(): a TC that entered a later
+	// tenure window beats a QC of a higher view. The held certificates only
+	// rise (lock, committed QC, highest TC, JC), so the reported enter()
+	// never goes down.
+	rule := e.enterRuleLocked()
+	if c, ok := e.viewReportQCLocked(second); ok && betterViewReportCert(rule, c, best) {
+		best = c
+	}
 	for _, c := range e.viewReportCandidatesLocked() {
-		if c.view > best.view {
+		if betterViewReportCert(rule, c, best) {
 			best = c
 		}
 	}
-	vm := e.roundState.CurrentView()
-	if best.view+1 > best.view && best.view+1 < vm {
-		vm = best.view + 1
-	}
+	vm := min(e.roundState.CurrentView(), rule.Enter(best.kind, best.view))
 	var zero types.Hash
 	r := &ViewReport{
 		Version: ViewReportVersion, Member: uint32(e.myIndex), VM: vm, Kind: best.kind, Cert: best.cert,
@@ -181,7 +211,7 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 // 1): a QC above the current view is a QC view jump -- lock on it, request
 // sync, move to qc.view + 1; a QC at or below the view only raises the lock;
 // a TC moves the node past tc.view and its HighQC raises the lock; a JC is
-// used for W0 only (v1.4 adds no way to enter a view on a received JC). None of
+// used for N0 only (v1.4 adds no way to enter a view on a received JC). None of
 // this casts a vote: an abstaining node keeps abstaining until its floor is
 // journalled. Only call with a VerifiedViewReport from VerifyViewReport
 // against this engine's ViewReportParams.
@@ -204,7 +234,7 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 			return e.adoptViewReportTCLocked(rep.TC)
 		}
 	case ViewReportKindJC:
-		// W0 only: a received JC enters no view and raises no lock.
+		// N0 only: a received JC enters no view and raises no lock.
 	}
 	return nil
 }
@@ -261,12 +291,13 @@ func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error 
 }
 
 // SetViewReportFloor ends the AM43 abstention with the V14-1 floor
-// W0 + 2 (never below minFloor, CP1's q + 2). The floor is journalled
+// VAT(N0) under this engine's rule (never below minFloor, CP1's
+// VAT(q + 1)). The floor is journalled
 // BEFORE the abstention ends: on a journal failure the node keeps
 // abstaining and the error is returned. It does nothing when the node is
 // not abstaining (a journal or the operator already gave the floor, which
 // is final). It returns the floor in force and whether this call set it.
-func (e *ConsensusEngine) SetViewReportFloor(w0, minFloor ViewNumber) (ViewNumber, bool, error) {
+func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumber, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.floorPending {
@@ -275,7 +306,7 @@ func (e *ConsensusEngine) SetViewReportFloor(w0, minFloor ViewNumber) (ViewNumbe
 	if e.voteJournal == nil {
 		return 0, false, errors.New("view report floor: no vote journal; the floor cannot be persisted")
 	}
-	floor := ViewReportFloor(w0, minFloor)
+	floor := ViewReportFloor(n0, minFloor, e.enterRuleLocked())
 	prevFloor := e.voteFloor
 	e.voteFloor, e.floorPending = max(floor, prevFloor), false
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
@@ -283,6 +314,6 @@ func (e *ConsensusEngine) SetViewReportFloor(w0, minFloor ViewNumber) (ViewNumbe
 		return 0, false, fmt.Errorf("journal the view-report floor %d: %w", floor, err)
 	}
 	log.Warn("hotstuff: vote floor from signed view reports (V14-1)",
-		"floor", e.voteFloor, "w0", w0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView())
+		"floor", e.voteFloor, "n0", n0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView())
 	return e.voteFloor, true, nil
 }

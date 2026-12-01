@@ -4,9 +4,9 @@
 // V14-1 rounds and serving: a profile-1 validator that starts abstaining
 // (AM43: no journal floor, no operator floor) asks every peer for a signed
 // view report over a fresh nonce, one round every 2 s, until one round has
-// 2f+1 valid replies from distinct other members. W0 is the highest
-// certificate view of that round, and the floor W0 + 2 is journalled before
-// the abstention ends. Every member serves reports, one per peer per second.
+// 2f+1 valid replies from distinct other members. N0 is the highest
+// enter(cert) of that round, and the floor VAT(N0) is journalled before the
+// abstention ends. Every member serves reports, one per peer per second.
 
 package hotstuff
 
@@ -77,15 +77,16 @@ func (c *ViewReportConfig) defaults() {
 }
 
 // runViewReportRound sends one nonce and counts the replies of this round
-// only. It returns W0 and true when 2f+1 distinct other members counted.
+// only. It returns N0 (the highest enter(cert)) and true when 2f+1
+// distinct other members counted.
 // Every reply that passes checks 1-5 has its certificate adopted (AM38 item
 // 1); a reply refused at check 1, 3 or 4 is penalised.
 func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, nonce types.Hash, timeout time.Duration) (ViewNumber, bool) {
-	id, vs, self, err := e.ViewReportParams()
+	id, vs, self, rule, err := e.ViewReportParams()
 	if err != nil {
 		return 0, false
 	}
-	round := NewViewReportRound(nonce, self, id, vs)
+	round := NewViewReportRound(nonce, self, id, vs, rule)
 	replies := net.RequestViewReports(ctx, nonce, timeout)
 	for reply := range replies {
 		rep, err := round.Add(reply.Body)
@@ -99,13 +100,13 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 		if err := e.AdoptViewReport(rep); err != nil {
 			log.Warn("hotstuff: adopting a view report certificate failed", "certView", rep.CertView, "err", err)
 		}
-		if w0, done := round.W0(); done {
+		if n0, done := round.N0(); done {
 			// Drain the rest in the background so the transport never blocks.
 			go func() {
 				for range replies {
 				}
 			}()
-			return w0, true
+			return n0, true
 		}
 	}
 	return 0, false
@@ -131,9 +132,9 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if w0, ok := runViewReportRound(ctx, e, net, nonce, cfg.ReplyTimeout); ok {
+			if n0, ok := runViewReportRound(ctx, e, net, nonce, cfg.ReplyTimeout); ok {
 				select {
-				case results <- w0:
+				case results <- n0:
 				case <-ctx.Done():
 				}
 			}
@@ -151,15 +152,15 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 			return
 		case <-ticker.C:
 			start()
-		case w0 := <-results:
-			floor, set, err := e.SetViewReportFloor(w0, cfg.MinFloor)
+		case n0 := <-results:
+			floor, set, err := e.SetViewReportFloor(n0, cfg.MinFloor)
 			if err != nil {
-				log.Error("hotstuff: view report floor not journalled, still abstaining", "w0", w0, "err", err)
+				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue
 			}
 			if set {
 				log.Warn("hotstuff: AM43 abstention ended by signed view reports (V14-1)",
-					"floor", floor, "w0", w0, "minFloor", cfg.MinFloor)
+					"floor", floor, "n0", n0, "minFloor", cfg.MinFloor)
 			}
 			return
 		}

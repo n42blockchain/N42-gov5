@@ -614,7 +614,7 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
-	// viewReportMinFloor is CP1's q + 2 on a datadir started from a
+	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
 	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
 	viewReportMinFloor ViewNumber
 	voteStoreClose     sync.Once
@@ -2657,14 +2657,14 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
 // (or abstention), raised by the operator floor, never lowered by it; with
 // no journal and no operator floor the node abstains until V14-1 signed
-// view reports give it W0 + 2 (startViewReports).
+// view reports give it VAT(N0) (startViewReports).
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4).
 //
 // CP1 section 6: on a datadir initialised from a snapshot bundle, q (the
 // bundle's highest verified certificate view) bounds the floor from below:
-// an operator floor below q + 2 refuses the start, and the V14-1 floor is
-// never below q + 2. The start log names the floor, q and its source.
+// an operator floor below VAT(q + 1) refuses the start, and the V14-1 floor
+// is never below it. The start log names the floor, q and its source.
 func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
 	var (
 		q     uint64
@@ -2678,9 +2678,10 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
 	}
 	if fromQ {
-		s.viewReportMinFloor = CP1MinFloor(q)
+		rule := ce.EnterRule()
+		s.viewReportMinFloor = CP1MinFloor(q, rule)
 		if s.operatorVoteFloor != nil {
-			if err := CheckCP1OperatorFloor(*s.operatorVoteFloor, q); err != nil {
+			if err := CheckCP1OperatorFloor(*s.operatorVoteFloor, q, rule); err != nil {
 				log.Error("hotstuff: vote floor refused (CP1)", "operatorFloor", *s.operatorVoteFloor, "q", q,
 					"minFloor", s.viewReportMinFloor, "source", "operator")
 				return err
@@ -2734,7 +2735,7 @@ func (s *Service) startViewReports() {
 	if !ok || ce == nil {
 		return
 	}
-	if _, _, _, err := ce.ViewReportParams(); err != nil {
+	if _, _, _, _, err := ce.ViewReportParams(); err != nil {
 		return
 	}
 	net.ServeViewReports(NewViewReportServer(ce, 0).Serve)

@@ -136,7 +136,7 @@ func TestViewReportRefusalPerCheck(t *testing.T) {
 			Sig: setup.keys[signer].Sign(ViewReportPreimage(id, n, vm, kind, changes, cert)).Marshal()}).Encode()
 	}
 	good := sign(2, 2, 41, ViewReportKindQCVote, types.Hash{}, qc40, nonce)
-	if rep, err := VerifyViewReport(good, nonce, 3, id, vs); err != nil || rep.CertView != 40 || rep.QC == nil {
+	if rep, err := VerifyViewReport(good, nonce, 3, id, vs, EnterRule{}); err != nil || rep.CertView != 40 || rep.QC == nil {
 		t.Fatalf("good reply refused: %v", err)
 	}
 	forged := p1VoteQC(t, setup, id, 40, block)
@@ -164,7 +164,7 @@ func TestViewReportRefusalPerCheck(t *testing.T) {
 		{"5 bound", sign(2, 2, 42, ViewReportKindQCVote, types.Hash{}, qc40, nonce), 3, ErrViewReportBound, false},
 	}
 	for _, c := range cases {
-		_, err := VerifyViewReport(c.body, nonce, c.self, id, vs)
+		_, err := VerifyViewReport(c.body, nonce, c.self, id, vs, EnterRule{})
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: expected %v, got %v", c.name, c.want, err)
 			continue
@@ -191,7 +191,7 @@ func TestViewReportResponderCertificate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: build: %v", name, err)
 		}
-		rep, err := VerifyViewReport(body, nonce, 3, id, vs)
+		rep, err := VerifyViewReport(body, nonce, 3, id, vs, EnterRule{})
 		if err != nil {
 			t.Fatalf("%s: own report refused: %v", name, err)
 		}
@@ -371,7 +371,7 @@ func TestViewReportFloorJournalledFirst(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, _, j := v14Requester(t, setup, 3)
 	j.fail = errors.New("disk full")
-	if _, _, err := e.SetViewReportFloor(10, 0); err == nil {
+	if _, _, err := e.SetViewReportFloor(11, 0); err == nil {
 		t.Fatal("floor set although the journal write failed")
 	}
 	if floor, pending := e.VoteFloor(); !pending || floor != 0 {
@@ -381,7 +381,7 @@ func TestViewReportFloorJournalledFirst(t *testing.T) {
 		t.Fatalf("production at view 20: %q", got)
 	}
 	j.fail = nil
-	floor, set, err := e.SetViewReportFloor(10, 0)
+	floor, set, err := e.SetViewReportFloor(11, 0)
 	if err != nil || !set || floor != 12 {
 		t.Fatalf("floor %d set %v err %v", floor, set, err)
 	}
@@ -392,7 +392,7 @@ func TestViewReportFloorJournalledFirst(t *testing.T) {
 	if floor, set, _ := e.SetViewReportFloor(50, 0); set || floor != 12 {
 		t.Fatalf("floor moved to %d (set %v)", floor, set)
 	}
-	// minFloor (CP1 q + 2) wins over a lower W0 + 2.
+	// minFloor (CP1 VAT(q + 1)) wins over a lower VAT(N0).
 	e2, _, _ := v14Requester(t, setup, 3)
 	if floor, _, _ := e2.SetViewReportFloor(0, 77); floor != 77 {
 		t.Fatalf("floor %d, want the CP1 minimum 77", floor)

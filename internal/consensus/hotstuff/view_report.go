@@ -58,6 +58,38 @@ const (
 
 var viewReportTag = []byte("N42VIEWRPT")
 
+// EnterRule is the chain's view-entry rule (V14-1 tenure amendment): the
+// view a certificate lets its holder enter. A QC of view c enters c + 1
+// (the genesis QC 1), a TC of view t >= 1 enters VAT(t) =
+// ViewAfterTimeout(t, tenure, epochLength, rotate), a JC enters
+// min(view_i) = JC.view + 1. The zero value is tenure 1 (VAT(t) = t + 1).
+// The engine's rule is the one viewAfterTC uses.
+type EnterRule struct {
+	Tenure      uint64
+	EpochLength uint64
+	Rotate      bool
+	RotateFrom  ViewNumber
+}
+
+// VAT is ViewAfterTimeout under the rule. For t >= 1 it is >= t + 1 and
+// non-decreasing (TestEnterRuleVATSweep).
+func (r EnterRule) VAT(t ViewNumber) ViewNumber {
+	return ViewAfterTimeout(t, r.Tenure, r.EpochLength, r.Rotate && t >= r.RotateFrom)
+}
+
+// Enter is enter(cert) for a certificate of kind and view (kinds as the
+// view-report cert_kind; for a JC, view is JC.view). It saturates at the
+// last view.
+func (r EnterRule) Enter(kind byte, view ViewNumber) ViewNumber {
+	if kind == ViewReportKindTC {
+		return r.VAT(view)
+	}
+	if view+1 < view {
+		return view
+	}
+	return view + 1
+}
+
 // The requester's checks. The check also decides peer scoring: a refusal at
 // check 1, 3 or 4 counts like one gossip Reject (ViewReportPenalizes); a
 // refusal at check 2 or 5 is dropped without a penalty.
@@ -67,6 +99,10 @@ var (
 	ErrViewReportSig    = errors.New("view report check 3: signature")
 	ErrViewReportCert   = errors.New("view report check 4: certificate")
 	ErrViewReportBound  = errors.New("view report check 5: bound")
+
+	// Finer refusal kinds, wrapped inside the check errors above.
+	ErrViewReportOverCap     = errors.New("over the body cap")
+	ErrViewReportUnknownKind = errors.New("unknown cert_kind")
 )
 
 // ViewReportPenalizes reports whether a refusal counts against the peer that
@@ -90,7 +126,7 @@ type ViewReport struct {
 // exact length the cert_len implies (no trailing bytes).
 func DecodeViewReport(b []byte) (*ViewReport, error) {
 	if len(b) > ViewReportBodyCap {
-		return nil, fmt.Errorf("%w: body %d bytes above the cap %d", ErrViewReportDecode, len(b), ViewReportBodyCap)
+		return nil, fmt.Errorf("%w: %w: body %d bytes above the cap %d", ErrViewReportDecode, ErrViewReportOverCap, len(b), ViewReportBodyCap)
 	}
 	if len(b) < ViewReportFixed {
 		return nil, fmt.Errorf("%w: truncated", ErrViewReportDecode)
@@ -146,6 +182,7 @@ type VerifiedViewReport struct {
 	Kind     byte
 	Changes  types.Hash
 	CertView ViewNumber
+	Enter    ViewNumber          // enter(cert) under the requester's EnterRule
 	QC       *QuorumCertificate  // kinds 1 and 2
 	TC       *TimeoutCertificate // kind 3
 	JC       *JoinCertificate    // kind 4
@@ -257,6 +294,9 @@ func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 	if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
 		return fmt.Errorf("TC aggregate: %v", err)
 	}
+	if tc.View == 0 {
+		return errors.New("TC of view 0")
+	}
 	if tc.HighQC.View >= tc.View {
 		return fmt.Errorf("high_qc.view %d >= tc.view %d", tc.HighQC.View, tc.View)
 	}
@@ -289,8 +329,8 @@ func verifyViewReportJC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 // VerifyViewReport applies the requester's checks 1-5 to a reply body,
 // in that order, against this round's nonce. self is this node's index in
 // vs (a node never counts its own reply); vs is the validator set (Profile
-// 1: the genesis set).
-func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet) (*VerifiedViewReport, error) {
+// 1: the genesis set); rule is the genesis's view-entry rule (check 5).
+func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet, rule EnterRule) (*VerifiedViewReport, error) {
 	// 1. decode.
 	r, err := DecodeViewReport(body)
 	if err != nil {
@@ -312,20 +352,25 @@ func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V
 	out := &VerifiedViewReport{Member: r.Member, VM: r.VM, Kind: r.Kind, Changes: r.Changes}
 	verify, ok := viewReportCertKinds[r.Kind]
 	if !ok {
-		return nil, fmt.Errorf("%w: cert_kind %d", ErrViewReportCert, r.Kind)
+		return nil, fmt.Errorf("%w: %w: cert_kind %d", ErrViewReportCert, ErrViewReportUnknownKind, r.Kind)
 	}
 	if err := verify(id, vs, r, out); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
+		return nil, fmt.Errorf("%w: %w", ErrViewReportCert, err)
 	}
-	// 5. cert.view + 1 >= v_m (no underflow at v_m = 0).
-	if out.CertView+1 < r.VM {
-		return nil, fmt.Errorf("%w: %d + 1 < %d", ErrViewReportBound, out.CertView, r.VM)
+	// 5. enter(cert) >= v_m (tenure amendment; cert.view + 1 >= v_m at
+	// tenure 1). The reason text follows the n42-rs generator.
+	out.Enter = rule.Enter(r.Kind, out.CertView)
+	if out.Enter < r.VM {
+		if out.Enter == out.CertView+1 {
+			return nil, fmt.Errorf("%w: %d + 1 < %d", ErrViewReportBound, out.CertView, r.VM)
+		}
+		return nil, fmt.Errorf("%w: enter %d < %d", ErrViewReportBound, out.Enter, r.VM)
 	}
 	return out, nil
 }
 
 // ViewReportRound collects the replies of one round: one nonce sent to every
-// member. A reply counts only for the nonce of its own round, and W0 needs
+// member. A reply counts only for the nonce of its own round, and N0 needs
 // counted replies from 2f+1 distinct other members of that one
 // round; replies of different rounds are never combined.
 type ViewReportRound struct {
@@ -333,15 +378,16 @@ type ViewReportRound struct {
 	self  ValidatorIndex
 	id    H2V4ChainIdentity
 	vs    *ValidatorSet
+	rule  EnterRule
 	need  int
 	got   map[uint32]ViewNumber
-	w0    ViewNumber
+	n0    ViewNumber
 	done  bool
 }
 
 // NewViewReportRound starts a round for nonce.
-func NewViewReportRound(nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet) *ViewReportRound {
-	return &ViewReportRound{nonce: nonce, self: self, id: id, vs: vs, need: ViewReportQuorum(vs), got: make(map[uint32]ViewNumber)}
+func NewViewReportRound(nonce types.Hash, self ValidatorIndex, id H2V4ChainIdentity, vs *ValidatorSet, rule EnterRule) *ViewReportRound {
+	return &ViewReportRound{nonce: nonce, self: self, id: id, vs: vs, rule: rule, need: ViewReportQuorum(vs), got: make(map[uint32]ViewNumber)}
 }
 
 // Nonce is the round's nonce.
@@ -351,13 +397,13 @@ func (r *ViewReportRound) Nonce() types.Hash { return r.nonce }
 // verified report (nil and the refusal otherwise). A second reply of the
 // same member does not count twice.
 func (r *ViewReportRound) Add(body []byte) (*VerifiedViewReport, error) {
-	rep, err := VerifyViewReport(body, r.nonce, r.self, r.id, r.vs)
+	rep, err := VerifyViewReport(body, r.nonce, r.self, r.id, r.vs, r.rule)
 	if err != nil {
 		return nil, err
 	}
 	if _, dup := r.got[rep.Member]; !dup {
-		r.got[rep.Member] = rep.CertView
-		r.w0 = max(r.w0, rep.CertView)
+		r.got[rep.Member] = rep.Enter
+		r.n0 = max(r.n0, rep.Enter)
 		if len(r.got) >= r.need {
 			r.done = true
 		}
@@ -368,9 +414,10 @@ func (r *ViewReportRound) Add(body []byte) (*VerifiedViewReport, error) {
 // Counted is the number of distinct members counted so far.
 func (r *ViewReportRound) Counted() int { return len(r.got) }
 
-// W0 returns the highest certificate view among the counted replies and
-// whether the round is complete (2f+1 distinct other members).
-func (r *ViewReportRound) W0() (ViewNumber, bool) { return r.w0, r.done }
+// N0 returns the highest enter(cert) among the counted replies and whether
+// the round is complete (2f+1 distinct other members). At tenure 1 it is
+// W0 + 1.
+func (r *ViewReportRound) N0() (ViewNumber, bool) { return r.n0, r.done }
 
 // ViewReportQuorum is the number of distinct other members a round needs:
 // 2f+1 of the set (not n-f: at n > 3f+1 the spec's bound is 2f+1).
@@ -378,12 +425,9 @@ func ViewReportQuorum(vs *ValidatorSet) int {
 	return 2*int(vs.FaultTolerance()) + 1
 }
 
-// ViewReportFloor is the floor a completed round gives: W0 + 2 always (a
-// genesis-only W0 gives 2), never below minFloor (CP1: q + 2).
-func ViewReportFloor(w0, minFloor ViewNumber) ViewNumber {
-	floor := w0 + 2
-	if floor < w0 { // saturate: no view above the floor is left anyway
-		floor = ^ViewNumber(0)
-	}
-	return max(floor, minFloor)
+// ViewReportFloor is the floor a completed round gives: VAT(N0) (tenure
+// amendment; W0 + 2 at tenure 1, and VAT(1) for a genesis-only round),
+// never below minFloor (CP1: VAT(q + 1)).
+func ViewReportFloor(n0, minFloor ViewNumber, rule EnterRule) ViewNumber {
+	return max(rule.VAT(max(n0, 1)), minFloor)
 }

@@ -899,7 +899,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 
 // RestoreEntryCertificates reinstates the journalled entry certificates
 // (V14-1): the TC becomes the highest TC held, the JC the join certificate
-// held, so the invariant (a QC, TC or JC of view >= w - 1 for every view w
+// held, so the invariant (a QC, TC or JC with enter() >= w for every view w
 // this node signed in) survives the restart and V14-1 reports them. Never
 // lowers either. Must only be called before the engine starts processing
 // events.
@@ -1093,6 +1093,24 @@ func (e *ConsensusEngine) viewAfterTC(tcView ViewNumber) ViewNumber {
 		epochLength = e.epochManager.EpochLength()
 	}
 	return ViewAfterTimeout(tcView, e.leaderTenure, epochLength, rotate)
+}
+
+// enterRuleLocked is this engine's view-entry rule (V14-1 tenure
+// amendment): the same tenure, epoch length and rotation viewAfterTC uses.
+// Caller must hold e.mu (or own the engine before it starts).
+func (e *ConsensusEngine) enterRuleLocked() EnterRule {
+	var epochLength uint64
+	if e.epochManager != nil {
+		epochLength = e.epochManager.EpochLength()
+	}
+	return EnterRule{Tenure: e.leaderTenure, EpochLength: epochLength, Rotate: e.rotateOnTimeout, RotateFrom: e.rotateOnTimeoutFrom}
+}
+
+// EnterRule returns the engine's view-entry rule (see enterRuleLocked).
+func (e *ConsensusEngine) EnterRule() EnterRule {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.enterRuleLocked()
 }
 
 func (e *ConsensusEngine) isLeader(index ValidatorIndex, view ViewNumber, vs *ValidatorSet) bool {

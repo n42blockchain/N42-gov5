@@ -82,7 +82,7 @@ type ConsensusState struct {
 	// highest join certificate it formed ("entered by JC"). The record that
 	// enters view w is written with the view entry, before anything signed
 	// in w (the JC also before the Timeout(w) record), so a restart still
-	// holds a QC, TC or JC of view >= w - 1. Optional trailing fields after
+	// holds a QC, TC or JC with enter(cert) >= w. Optional trailing fields after
 	// the vote floor, each u32-length-prefixed (length 0: none). Profile 1
 	// only.
 	EntryTC *TimeoutCertificate
@@ -250,7 +250,12 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 		merged.VoteFloor = prev.VoteFloor
 	}
 	merged.VoteFloorPending = (merged.VoteFloorPending || prev.VoteFloorPending) && merged.VoteFloor == 0
-	// V14-1: the entry certificates are never lowered either.
+	// V14-1: the entry certificates are never lowered either. Each kind is
+	// kept at its highest view, which is also its highest enter(): a TC of
+	// t enters VAT(t), non-decreasing in t, and a JC min(view_i). So the
+	// record always holds the maximal-enter() certificate among the lock,
+	// the TC and the JC (tenure amendment), and a later QC of a lower
+	// enter() never displaces a TC entry.
 	if prev.EntryTC != nil && (merged.EntryTC == nil || prev.EntryTC.View > merged.EntryTC.View) {
 		merged.EntryTC = prev.EntryTC
 	}

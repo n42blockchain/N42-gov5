@@ -16,13 +16,14 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
 )
 
 // jcJournalRec is one journal write as the JC tests see it.
 type jcJournalRec struct {
 	view, timeoutView ViewNumber
-	cert              ViewNumber // highest QC, TC or JC view in the record
+	enter             ViewNumber // maximal enter() of the QC, TC and JC in the record
 	jc                *JoinCertificate
 	outputs           int // engine outputs emitted before the write
 }
@@ -33,19 +34,20 @@ type jcJournalRec struct {
 type jcRecorder struct {
 	inner VoteJournal
 	out   chan EngineOutput
+	rule  EnterRule // the engine's view-entry rule (zero: tenure 1)
 	recs  []jcJournalRec
 }
 
 func (r *jcRecorder) JournalVote(st *ConsensusState) error {
-	cert := max(st.LockedQC.View, st.LastCommittedQC.View)
+	enter := r.rule.Enter(ViewReportKindQCVote, max(st.LockedQC.View, st.LastCommittedQC.View))
 	if st.EntryTC != nil {
-		cert = max(cert, st.EntryTC.View)
+		enter = max(enter, r.rule.Enter(ViewReportKindTC, st.EntryTC.View))
 	}
 	if st.EntryJC != nil {
-		cert = max(cert, st.EntryJC.View())
+		enter = max(enter, r.rule.Enter(ViewReportKindJC, st.EntryJC.View()))
 	}
 	r.recs = append(r.recs, jcJournalRec{
-		view: st.View, timeoutView: st.HighestTimeoutView, cert: cert,
+		view: st.View, timeoutView: st.HighestTimeoutView, enter: enter,
 		jc: st.EntryJC.Clone(), outputs: len(r.out),
 	})
 	return r.inner.JournalVote(st)
@@ -75,8 +77,8 @@ func jcJournalLessNode(t *testing.T, setup *testSetup, base *Service) (*Service,
 }
 
 // checkSignedTimeouts checks every Timeout(w) this node broadcast in outs:
-// w is the view the node was in, and a journal write before it holds a QC,
-// TC or JC of view >= w - 1 and the Timeout(w) record. It returns the
+// a journal write before it holds the Timeout(w) record and a QC, TC or JC
+// with enter(cert) >= w (the tenure amendment's invariant). It returns the
 // views timed out, in order.
 func checkSignedTimeouts(t *testing.T, outs []EngineOutput, rec *jcRecorder, firstOutput int) []ViewNumber {
 	t.Helper()
@@ -93,13 +95,13 @@ func checkSignedTimeouts(t *testing.T, outs []EngineOutput, rec *jcRecorder, fir
 		views = append(views, w)
 		durable := false
 		for _, r := range rec.recs {
-			if r.outputs <= firstOutput+i && r.view >= w && r.timeoutView >= w && r.cert+1 >= w {
+			if r.outputs <= firstOutput+i && r.view >= w && r.timeoutView >= w && r.enter >= w {
 				durable = true
 				break
 			}
 		}
 		if !durable {
-			t.Errorf("Timeout(%d) sent with no journal record before it holding a certificate >= %d: %+v", w, w-1, rec.recs)
+			t.Errorf("Timeout(%d) sent with no journal record before it holding a certificate with enter() >= %d: %+v", w, w, rec.recs)
 		}
 	}
 	return views
@@ -164,7 +166,7 @@ func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := VerifyViewReport(body, nonce, 1, p1TestIdentity, setup.vs)
+	rep, err := VerifyViewReport(body, nonce, 1, p1TestIdentity, setup.vs, EnterRule{})
 	if err != nil || rep.Kind != ViewReportKindJC || rep.CertView != 4 || rep.VM != 5 || rep.JC == nil {
 		t.Fatalf("report: %+v err %v, want kind 4 view 4 v_m 5", rep, err)
 	}
@@ -207,14 +209,14 @@ func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := VerifyViewReport(body, nonce, 2, p1TestIdentity, setup.vs)
+	rep, err := VerifyViewReport(body, nonce, 2, p1TestIdentity, setup.vs, EnterRule{})
 	if err != nil || rep.Kind != ViewReportKindJC || rep.CertView != 4 || rep.VM != 5 {
 		t.Fatalf("report after restart: %+v err %v, want kind 4 view 4 v_m 5", rep, err)
 	}
 	// Its re-broadcast Timeout(5) still rests on the journalled JC (the
 	// record it restarted from counts as written before it).
 	st := am43Load(t, base)
-	rec2.recs = append([]jcJournalRec{{view: st.View, timeoutView: st.HighestTimeoutView, cert: st.EntryJC.View(), jc: st.EntryJC}}, rec2.recs...)
+	rec2.recs = append([]jcJournalRec{{view: st.View, timeoutView: st.HighestTimeoutView, enter: st.EntryJC.View() + 1, jc: st.EntryJC}}, rec2.recs...)
 	if err := e2.OnCaughtUp(); err != nil {
 		t.Fatal(err)
 	}
@@ -314,5 +316,58 @@ func TestJCEntryCertificatesPersist(t *testing.T) {
 		return err
 	}); err == nil {
 		t.Fatal("a byte after entry_jc was accepted")
+	}
+}
+
+// TestTenure8TCEntryJournalsEnterAtLeastW: at tenure 8 (rotation from view
+// 0) node 0, in view 9 by QC(8), collects Timeout(9) from 1, 2 and 3, forms
+// TC(9) and enters VAT(9) = 16, not 10. Its view-entry record holds TC(9)
+// (enter 16) and every Timeout it sends, Timeout(9) and Timeout(16), rests
+// on a journalled certificate with enter() >= w; the lock QC(8) alone
+// (enter 9) would not cover 16. V14-1 then reports TC(9), v_m 16.
+func TestTenure8TCEntryJournalsEnterAtLeastW(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out := newP1Engine(t, setup, 0)
+	e.mu.Lock()
+	e.leaderTenure = 8
+	e.mu.Unlock()
+	e.SetRotateOnTimeout(true, 0)
+	rule := e.EnterRule()
+	if rule.VAT(9) != 16 {
+		t.Fatalf("VAT(9) = %d at tenure 8, want 16", rule.VAT(9))
+	}
+	qc8 := p1VoteQC(t, setup, p1TestIdentity, 8, types.Hash{0x08})
+	e.RestoreState(9, qc8, GenesisQC(), 0)
+	rec := &jcRecorder{inner: &dbVoteJournal{db: memdb.NewTestDB(t)}, out: out, rule: rule}
+	e.SetVoteJournal(rec)
+
+	for _, sender := range []int{1, 2, 3} {
+		if err := p1Deliver(e, MsgTimeout, p1FutureTimeout(setup, sender, 9)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.CurrentView() != 16 {
+		t.Fatalf("view %d after TC(9), want VAT(9) = 16", e.CurrentView())
+	}
+	if err := e.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	views := checkSignedTimeouts(t, drainOutputs(out), rec, 0)
+	if fmt.Sprint(views) != "[9 16]" {
+		t.Fatalf("timed out %v, want [9 16]", views)
+	}
+	for _, r := range rec.recs {
+		if r.view >= 16 && r.enter < 16 {
+			t.Fatalf("record in view %d holds enter %d < 16: %+v", r.view, r.enter, rec.recs)
+		}
+	}
+	nonce := types.Hash{0x16}
+	body, err := e.BuildViewReport(nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyViewReport(body, nonce, 1, p1TestIdentity, setup.vs, rule)
+	if err != nil || rep.Kind != ViewReportKindTC || rep.CertView != 9 || rep.Enter != 16 || rep.VM != 16 {
+		t.Fatalf("report %+v err %v, want TC(9) enter 16 v_m 16", rep, err)
 	}
 }
