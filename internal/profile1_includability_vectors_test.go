@@ -122,9 +122,18 @@ func (v p1InclVerdict) String() string {
 //	"nonce at its maximum" (deferredSenderTx, stateful)     -> nonce_max
 //	"cost overflows", "worst-case cost ... exceeds balance" -> balance
 //
-// gov5 has no floor_gas, execution_gas_cap or authority_is_sender refusal
-// in the check, so no gov5 error maps to them. Anything else is "unmapped",
-// which the test reports as a failure.
+// Added by the final rule (fix/p1-includability-final-rule):
+//
+//	ErrProfile1Unprotected (legacy without a chain id)      -> chain_id
+//	ErrFloorDataGas "have %d, want %d" (gas under the floor) -> floor_gas
+//	ErrFloorDataGas "intrinsic cost %d, floor %d" (> 2^24)   -> execution_gas_cap
+//	"is an authority of an earlier authorization",
+//	"is a sender in the block"                              -> authority_is_sender
+//
+// The header/body binding stage (tx_root, rewards_root, body verifiers and
+// zk proof) runs in CheckDeferredBlock before deferredTxPlan; the vectors
+// carry no body to bind, so this harness does not reach it. Anything else
+// is "unmapped", which the test reports as a failure.
 func p1InclGov5ID(err error) string {
 	msg := err.Error()
 	switch {
@@ -134,7 +143,7 @@ func p1InclGov5ID(err error) string {
 		return "tx_decode"
 	case errors.Is(err, ErrTxTypeNotSupported), strings.Contains(msg, "blob transactions are not includable"):
 		return "tx_type"
-	case errors.Is(err, transaction.ErrInvalidChainId):
+	case errors.Is(err, transaction.ErrInvalidChainId), errors.Is(err, ErrProfile1Unprotected):
 		return "chain_id"
 	case strings.Contains(msg, " sender: "):
 		return "signature"
@@ -148,6 +157,12 @@ func p1InclGov5ID(err error) string {
 		return "initcode_size"
 	case errors.Is(err, ErrGasUintOverflow), strings.Contains(msg, "intrinsic gas"):
 		return "intrinsic_gas"
+	case errors.Is(err, ErrFloorDataGas) && strings.Contains(msg, "intrinsic cost"):
+		return "execution_gas_cap"
+	case errors.Is(err, ErrFloorDataGas), strings.Contains(msg, "floor data gas"):
+		return "floor_gas"
+	case strings.Contains(msg, "is an authority of an earlier authorization"), strings.Contains(msg, "is a sender in the block"):
+		return "authority_is_sender"
 	case strings.Contains(msg, "exceeds its gas limit at tx"):
 		return "block_gas"
 	case strings.Contains(msg, " has code"):
@@ -320,36 +335,15 @@ func p1InclGov5Execute(t *testing.T, cfg *params.ChainConfig, v *p1InclVector) (
 }
 
 // p1InclKnownMismatch is gov5's answer where its OUTCOME differs from a
-// vector, at this branch's base (fix/p1-builder-includability 8e387c3e; the
-// pin 9d2c521a answers the same). Coordinator ruling 2026-12-01: the outcome
+// vector. Empty since the merge of fix/p1-includability-final-rule
+// 63ed5258; before it (fix/p1-builder-includability 8e387c3e and the pin
+// 9d2c521a) 17 vectors differed by outcome, see the branch history. Coordinator ruling 2026-12-01: the outcome
 // binds; a refusal's id must be one of the conditions the block really
 // violates (p1InclViolations), exact for a single-fault vector, any member
 // of the set for a multi-fault one; gov5's order is not restructured. Each
 // entry is a finding, not a patch. A change to gov5's check that moves any
 // of these fails the test until the table follows.
-var p1InclKnownMismatch = map[string]string{
-	// O1 (ruled: refused under chain_id): the signer falls back to Homestead.
-	"refuse_legacy_without_chain_id": "accept",
-	// floor_gas and execution_gas_cap: not in the check (gov5 shape 5).
-	"refuse_floor_gas_short":                      "accept",
-	"gov5_shape5_gas_between_intrinsic_and_floor": "accept",
-	"refuse_execution_gas_over_cap":               "accept",
-	"gov5_shape5_floor_over_cap":                  "accept",
-	// authority_is_sender: not in the check (gov5 shapes 3 and 4).
-	"refuse_authority_then_sender":                   "accept",
-	"refuse_sender_then_authority":                   "accept",
-	"refuse_sender_then_authority_next_nonce":        "accept",
-	"refuse_self_sponsored_authorization":            "accept",
-	"refuse_self_sponsored_authorization_alone":      "accept",
-	"gov5_shape4_authority_then_sender":              "accept",
-	"gov5_shape4_self_sponsored":                     "accept",
-	"gov5_shape3_credit_to_payee_delegated_in_block": "accept",
-	// The in-block credit (gov5 shapes 1 and 2).
-	"refuse_fund_then_spend":                    "accept",
-	"refuse_fund_then_spend_partial":            "accept",
-	"gov5_shape1_credit_to_fresh_account":       "accept",
-	"gov5_shape2_credit_from_underfunded_type4": "accept",
-}
+var p1InclKnownMismatch = map[string]string{}
 
 // p1InclMultiFault is the local table of the vectors whose block violates
 // more than one condition, with every id it violates (sorted), until the
