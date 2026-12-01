@@ -212,9 +212,15 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	}
 	e.p1LastQC = e.p1.Commit(h, exec)
 
-	// Outcome check against the source: the source receipts root in the
-	// source's own encoding. A mismatch means the re-derived context changed
-	// an outcome (status, gas or logs) of this block.
+	// Observation against the source: the replayed receipts root in the
+	// source's encoding versus the source header's ReceiptHash. This is a
+	// counter, not a gate. Profile 1 runs the source transactions under its
+	// own rules from genesis, so most blocks with transactions differ by
+	// design: EIP-7708 adds a transfer log to every value-moving tx, and
+	// EIP-8037/8038 reprice gas. A small, deterministic share also differs in
+	// outcome: the repricing can make a source-successful contract creation
+	// run out of gas, and later calls to that missing contract then change
+	// status or logs. cmd/replay-receipt-diff separates these classes.
 	if srcHeader != nil {
 		if hash.DeriveSha(block.Receipts(receipts)) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
