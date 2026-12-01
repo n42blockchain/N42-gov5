@@ -502,13 +502,29 @@ func VerifyTC(tc *TimeoutCertificate, vs *ValidatorSet) error {
 }
 
 func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte) error {
+	_, err := checkTCAggregate(tc, vs, msg)
+	return err
+}
+
+// tcAggregateFailed is the refusal of a TC whose aggregate pairing check
+// returned false (also returned for a failed-aggregate cache hit, V14-3).
+func tcAggregateFailed(view ViewNumber) error {
+	return &InvalidTCError{View: view, Reason: "aggregated signature verification failed"}
+}
+
+// checkTCAggregate is verifyTCAgainstMessage that also reports whether the
+// refusal came from the aggregate pairing check itself (pairingFailed), as
+// opposed to a cheap refusal (view, bitmap width, quorum, signature decode)
+// or a local fault (public-key lookup). Only a pairing failure may enter the
+// failed-aggregate cache (V14-3).
+func checkTCAggregate(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte) (pairingFailed bool, err error) {
 	if !certViewValid(tc.View) {
-		return &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
+		return false, &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
 	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(tc.Signers) {
-		return &InvalidTCError{
+		return false, &InvalidTCError{
 			View:   tc.View,
 			Reason: fmt.Sprintf("signers bitmap length mismatch: got %d, expected %d", len(tc.Signers), vs.Len()),
 		}
@@ -521,14 +537,14 @@ func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte
 			signerCount++
 			pk, err := vs.GetPublicKey(ValidatorIndex(i))
 			if err != nil {
-				return err
+				return false, err
 			}
 			pubKeys = append(pubKeys, pk)
 		}
 	}
 
 	if signerCount < quorumSize {
-		return &InvalidTCError{
+		return false, &InvalidTCError{
 			View:   tc.View,
 			Reason: fmt.Sprintf("insufficient signers: have %d, need %d", signerCount, quorumSize),
 		}
@@ -536,26 +552,39 @@ func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte
 
 	sig, err := bls.SignatureFromBytes(tc.AggregateSignature)
 	if err != nil {
-		return &InvalidTCError{View: tc.View, Reason: "failed to deserialize aggregate signature"}
+		return false, &InvalidTCError{View: tc.View, Reason: "failed to deserialize aggregate signature"}
 	}
 
 	aggPK := bls.AggregateMultiplePubkeys(pubKeys)
 	notePairingCheck()
 	if !sig.Verify(aggPK, msg) {
-		return &InvalidTCError{View: tc.View, Reason: "aggregated signature verification failed"}
+		return true, tcAggregateFailed(tc.View)
 	}
-	return nil
+	return false, nil
 }
 
 // verifyAggregateSignature is a shared helper for verifying QC aggregate signatures.
 func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message []byte, certKind string) error {
+	_, err := checkQCAggregate(qc, vs, message, certKind)
+	return err
+}
+
+// qcAggregateFailed is the refusal of a QC whose aggregate pairing check
+// returned false (also returned for a failed-aggregate cache hit, V14-3).
+func qcAggregateFailed(view ViewNumber, certKind string) error {
+	return &InvalidQCError{View: view, Reason: fmt.Sprintf("%s aggregated signature verification failed", certKind)}
+}
+
+// checkQCAggregate is verifyAggregateSignature that also reports whether the
+// refusal came from the aggregate pairing check itself; see checkTCAggregate.
+func checkQCAggregate(qc *QuorumCertificate, vs *ValidatorSet, message []byte, certKind string) (pairingFailed bool, err error) {
 	if !certViewValid(qc.View) {
-		return &InvalidQCError{View: qc.View, Reason: errCertViewOverflow}
+		return false, &InvalidQCError{View: qc.View, Reason: errCertViewOverflow}
 	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(qc.Signers) {
-		return &InvalidQCError{
+		return false, &InvalidQCError{
 			View:   qc.View,
 			Reason: fmt.Sprintf("signers bitmap length mismatch: got %d, expected %d", len(qc.Signers), vs.Len()),
 		}
@@ -568,14 +597,14 @@ func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message [
 			signerCount++
 			pk, err := vs.GetPublicKey(ValidatorIndex(i))
 			if err != nil {
-				return err
+				return false, err
 			}
 			pubKeys = append(pubKeys, pk)
 		}
 	}
 
 	if signerCount < quorumSize {
-		return &InvalidQCError{
+		return false, &InvalidQCError{
 			View:   qc.View,
 			Reason: fmt.Sprintf("insufficient signers: have %d, need %d", signerCount, quorumSize),
 		}
@@ -583,13 +612,13 @@ func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message [
 
 	sig, err := bls.SignatureFromBytes(qc.AggregateSignature)
 	if err != nil {
-		return &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("failed to deserialize aggregate signature: %v", err)}
+		return false, &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("failed to deserialize aggregate signature: %v", err)}
 	}
 
 	aggPK := bls.AggregateMultiplePubkeys(pubKeys)
 	notePairingCheck()
 	if !sig.Verify(aggPK, message) {
-		return &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("%s aggregated signature verification failed", certKind)}
+		return true, qcAggregateFailed(qc.View, certKind)
 	}
-	return nil
+	return false, nil
 }

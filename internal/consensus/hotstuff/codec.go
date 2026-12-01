@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/proto/sync_pb"
@@ -109,10 +110,22 @@ func EncodeQC(qc *QuorumCertificate) ([]byte, error) { return encodeQC(qc) }
 // Exported for use by the cross-chain bridge (QC extraction from block headers).
 func DecodeQC(data []byte) (*QuorumCertificate, error) { return decodeQC(data) }
 
+// decodeQC decodes a QC and refuses every non-canonical encoding (v1.4,
+// canonical-encoding MUST): trailing bytes, a block hash that is not 32
+// bytes, and a non-canonical signer bitmap (see unpackCanonicalBitmap). Each
+// QC it accepts re-encodes (encodeQC) to exactly the input bytes, so the
+// digests and cache keys taken over a QC are well defined.
 func decodeQC(data []byte) (*QuorumCertificate, error) {
 	wire := &sync_pb.HotStuffQC{}
 	if err := wire.UnmarshalSSZ(data); err != nil {
 		return nil, err
+	}
+	if len(wire.BlockHash) != types.HashLength {
+		return nil, fmt.Errorf("%w: QC block hash is %d bytes", ErrNonCanonicalCert, len(wire.BlockHash))
+	}
+	signers, err := unpackCanonicalBitmap(wire.SignersBitmap)
+	if err != nil {
+		return nil, fmt.Errorf("QC signers: %w", err)
 	}
 	var hash types.Hash
 	copy(hash[:], wire.BlockHash)
@@ -120,7 +133,7 @@ func decodeQC(data []byte) (*QuorumCertificate, error) {
 		View:               wire.View,
 		BlockHash:          hash,
 		AggregateSignature: wire.AggregateSignature,
-		Signers:            unpackBoolBitmap(wire.SignersBitmap),
+		Signers:            signers,
 	}, nil
 }
 
@@ -138,10 +151,16 @@ func encodeTC(tc *TimeoutCertificate) ([]byte, error) {
 	return wire.MarshalSSZ()
 }
 
+// decodeTC decodes a TC with the same canonical-encoding rules as decodeQC,
+// for the TC's own fields and for its embedded HighQC.
 func decodeTC(data []byte) (*TimeoutCertificate, error) {
 	wire := &sync_pb.HotStuffTC{}
 	if err := wire.UnmarshalSSZ(data); err != nil {
 		return nil, err
+	}
+	signers, err := unpackCanonicalBitmap(wire.SignersBitmap)
+	if err != nil {
+		return nil, fmt.Errorf("TC signers: %w", err)
 	}
 	highQC, err := decodeQC(wire.HighQC)
 	if err != nil {
@@ -150,7 +169,7 @@ func decodeTC(data []byte) (*TimeoutCertificate, error) {
 	return &TimeoutCertificate{
 		View:               wire.View,
 		AggregateSignature: wire.AggregateSignature,
-		Signers:            unpackBoolBitmap(wire.SignersBitmap),
+		Signers:            signers,
 		HighQC:             *highQC,
 	}, nil
 }
@@ -460,6 +479,37 @@ func packBoolBitmap(bools []bool) []byte {
 
 // MaxValidators is the maximum number of validators supported in a bitmap.
 const MaxValidators = 4096
+
+// ErrNonCanonicalCert refuses a QC or TC whose bytes decode but are not the
+// codec's canonical encoding of the decoded value.
+var ErrNonCanonicalCert = errors.New("non-canonical certificate encoding")
+
+// unpackCanonicalBitmap unpacks a signer bitmap and refuses every encoding
+// packBoolBitmap would not produce: the empty bitmap is zero bytes (not the
+// [0, 0] count-only form); otherwise a u16 LE count in 1..MaxValidators,
+// exactly (count+7)/8 bit bytes, and every padding bit above count zero.
+func unpackCanonicalBitmap(data []byte) ([]bool, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if len(data) < 2 {
+		return nil, fmt.Errorf("%w: bitmap of %d byte(s)", ErrNonCanonicalCert, len(data))
+	}
+	count := int(data[0]) | int(data[1])<<8
+	if count == 0 {
+		return nil, fmt.Errorf("%w: zero-count bitmap (the empty bitmap is zero bytes)", ErrNonCanonicalCert)
+	}
+	if count > MaxValidators {
+		return nil, fmt.Errorf("%w: bitmap count %d above %d", ErrNonCanonicalCert, count, MaxValidators)
+	}
+	if want := 2 + (count+7)/8; len(data) != want {
+		return nil, fmt.Errorf("%w: bitmap of count %d is %d bytes, want %d", ErrNonCanonicalCert, count, len(data), want)
+	}
+	if rem := count % 8; rem != 0 && data[len(data)-1]>>uint(rem) != 0 {
+		return nil, fmt.Errorf("%w: bitmap padding bit set above count %d", ErrNonCanonicalCert, count)
+	}
+	return unpackBoolBitmap(data), nil
+}
 
 // unpackBoolBitmap unpacks a compact byte bitmap into []bool.
 func unpackBoolBitmap(data []byte) []bool {
