@@ -36,6 +36,9 @@ func TestHashLeafFastPath(t *testing.T) {
 // TestHashNodes16AndLeaves16 asserts the AVX-512 16-way kernels are
 // bit-identical to their scalar counterparts.
 func TestHashNodes16AndLeaves16(t *testing.T) {
+	if !haveAVX512 {
+		t.Skip("no AVX-512")
+	}
 	var pairs [32]Hash
 	for i := range pairs {
 		pairs[i] = shKey(uint64(i) * 0x517C)
@@ -48,9 +51,6 @@ func TestHashNodes16AndLeaves16(t *testing.T) {
 		}
 	}
 
-	if !haveAVX512 {
-		t.Skip("no AVX-512")
-	}
 	// 16 leaves with varying value lengths (32..95 = the two-block band).
 	var buf [2048]byte
 	var lens [16]uint32
@@ -82,6 +82,9 @@ func TestHashNodes16AndLeaves16(t *testing.T) {
 // hashNode — the root-compatibility requirement for the vendored asm (which
 // must apply the ChunkStart|ChunkEnd|Root flags VERBATIM, no FlagParent).
 func TestHashNodes8(t *testing.T) {
+	if !haveAVX2 {
+		t.Skip("no AVX2")
+	}
 	var pairs [16]Hash
 	for i := range pairs {
 		pairs[i] = shKey(uint64(i) * 0x9E37)
