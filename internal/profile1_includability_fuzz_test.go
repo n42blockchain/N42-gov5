@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -44,6 +45,9 @@ import (
 // second); N42_ISOUND_FUZZ_SEED the seed (default fixed). Each distinct
 // failure class is minimized and reported once.
 
+// fzCheckPanics counts panics inside the vote check (reported by the tests).
+var fzCheckPanics atomic.Int64
+
 const (
 	fzSenders = 12
 	fzExtra   = 3 // authority-only keys
@@ -71,6 +75,7 @@ type fzWorld struct {
 	r        *v3Runner
 	accounts []*fzAccount // senders first, then the authority-only keys, then the delegated sender
 	labels   map[types.Address]string
+	baseFee  uint64 // the block's base fee the generator aims its fee caps at
 }
 
 func fzBalanceFor(i int) *uint256.Int {
@@ -90,10 +95,13 @@ func fzBalanceFor(i int) *uint256.Int {
 	}
 }
 
-func newFzWorld(t *testing.T) *fzWorld {
+func newFzWorld(t *testing.T) *fzWorld { return newFzWorldOn(t, nil) }
+
+// newFzWorldOn builds the world on base (nil: the P1 standard genesis).
+func newFzWorldOn(t *testing.T, base *conf.Genesis) *fzWorld {
 	t.Helper()
 	alloc := map[types.Address]conf.GenesisAccount{}
-	w := &fzWorld{labels: map[types.Address]string{}}
+	w := &fzWorld{labels: map[types.Address]string{}, baseFee: v3BaseFee}
 	for i := 0; i < fzSenders+fzExtra+1; i++ {
 		seed := fmt.Sprintf("fuzz-sender-%d", i)
 		if i == fzSenders+fzExtra {
@@ -133,7 +141,15 @@ func newFzWorld(t *testing.T) *fzWorld {
 	for addr, l := range map[types.Address]string{fzRevert: "REVERT", fzForward: "FORWARD", fzDrain: "DRAIN", fzSelfDest: "SELFDESTRUCT", fzSink: "SINK", fz7002: "7002", fz7251: "7251"} {
 		w.labels[addr] = l
 	}
-	r, _ := newV3Runner(t, alloc)
+	var r *v3Runner
+	if base == nil {
+		r, _ = newV3Runner(t, alloc)
+	} else {
+		for addr, acct := range alloc {
+			base.Alloc[addr] = acct
+		}
+		r, _ = newV3RunnerFrom(t, base)
+	}
 	if err := r.tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +169,13 @@ func (w *fzWorld) label(a *types.Address) string {
 }
 
 // fzCheck is the transaction part of CheckDeferredBlock on the parent state.
-func (w *fzWorld) check(hdr *block.Header, txs []*transaction.Transaction) error {
+func (w *fzWorld) check(hdr *block.Header, txs []*transaction.Transaction) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("CHECK PANIC: %v", p)
+			fzCheckPanics.Add(1)
+		}
+	}()
 	plan, err := deferredTxPlan(w.r.cfg, hdr, txs)
 	if err != nil {
 		return err
@@ -171,7 +193,13 @@ func (w *fzWorld) importBlock(hdr *block.Header, txs []*transaction.Transaction)
 
 // importStatuses is importBlock that also returns the receipt statuses of the
 // transactions that applied.
-func (w *fzWorld) importStatuses(hdr *block.Header, txs []*transaction.Transaction) (int, error, []uint64) {
+func (w *fzWorld) importStatuses(hdr *block.Header, txs []*transaction.Transaction) (idx int, err error, st []uint64) {
+	// Test-only: a panic is reported as a violation class, not a crash.
+	defer func() {
+		if p := recover(); p != nil {
+			idx, err, st = -4, fmt.Errorf("PANIC: %v", p), nil
+		}
+	}()
 	rtx, err := w.r.db.BeginRo(context.Background())
 	if err != nil {
 		return -1, err, nil
@@ -457,8 +485,8 @@ func (g *fzGen) tx() *transaction.Transaction {
 	acc := w.accounts[sender]
 	typ := []byte{0, 1, 2, 2, 4, 4}[g.pick(6)]
 	nonce := g.nonceFor(sender)
-	base := uint256.NewInt(v3BaseFee)
-	feeCap := []*uint256.Int{new(uint256.Int).SubUint64(base, 1), base, uint256.NewInt(v3FeeCap), uint256.NewInt(3 * v3BaseFee)}[g.pick(4)]
+	base := uint256.NewInt(w.baseFee)
+	feeCap := []*uint256.Int{new(uint256.Int).SubUint64(base, 1), base, uint256.NewInt(v3FeeCap), uint256.NewInt(3 * w.baseFee)}[g.pick(4)]
 	if !g.adv() {
 		feeCap = uint256.NewInt(v3FeeCap)
 	}
