@@ -15,6 +15,8 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	vm2 "github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
@@ -222,7 +224,6 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 	baseFee := hdr.BaseFee
 	var blockGas uint64
 	bySender := make(map[types.Address]*deferredSender, len(txs)/8+1)
-	incoming := make(map[types.Address]*uint256.Int, len(txs)/8+1)
 	var plan []*deferredSender
 	for i, t := range txs {
 		from := senders[i]
@@ -271,30 +272,35 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 		if ig > t.Gas() {
 			return nil, fmt.Errorf("deferred execution: block %d tx %d: intrinsic gas %d exceeds gas limit %d", number, i, ig, t.Gas())
 		}
+		// EXPERIMENT (final rule): the calldata floor and the 2^24 cap as
+		// execution applies them.
+		if rules.IsGlamsterdam {
+			floor, err := floorDataGasAmsterdam(from, t.To(), value, t.Data(), t.AccessList())
+			if err != nil || t.Gas() < floor || max(ig, floor) > fixedgas.MaxTxnGasLimit {
+				return nil, fmt.Errorf("deferred execution: block %d tx %d: floor data gas %d (intrinsic %d) for gas limit %d", number, i, floor, ig, t.Gas())
+			}
+		} else if rules.IsPrague {
+			if floor := vm2.FloorDataGas(t.Data(), false); t.Gas() < floor {
+				return nil, fmt.Errorf("deferred execution: block %d tx %d: floor data gas %d for gas limit %d", number, i, floor, t.Gas())
+			}
+		}
 		st := bySender[from]
 		if st == nil {
 			st = &deferredSender{addr: from}
-			if c := incoming[from]; c != nil {
-				st.credit.Set(c)
-			}
 			bySender[from] = st
 			plan = append(plan, st)
 		}
 		st.txs = append(st.txs, t)
-		// Record what this transaction pays its recipient, for senders that
-		// appear later in the block. A self-transfer changes nothing, and a
-		// creation has no recipient.
-		if !create && hasValue && !selfTransfer {
-			to := *t.To()
-			c := incoming[to]
-			if c == nil {
-				c = new(uint256.Int)
-				incoming[to] = c
+	}
+	// EXPERIMENT (final rule): no authorization authority may be a sender
+	// of the block.
+	for i, t := range txs {
+		for _, a := range t.AuthList() {
+			if a == nil {
+				continue
 			}
-			if _, over := c.AddOverflow(c, value); over {
-				// Unreachable with real balances; treat as no credit rather
-				// than claiming one.
-				c.Clear()
+			if auth, err := a.RecoverSigner(); err == nil && bySender[auth] != nil {
+				return nil, fmt.Errorf("deferred execution: block %d tx %d: authorization authority %x is a sender of the block", number, i, auth[:4])
 			}
 		}
 	}
