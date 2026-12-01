@@ -26,8 +26,18 @@ import (
 // decode keeps the sender's header as is).
 func bindingBlock(t *testing.T, hdr *block.Header, txs []*transaction.Transaction) *block.Block {
 	t.Helper()
+	return bindingBlockWith(t, hdr, &block.Body{Txs: txs, Rewards: bindingRewards})
+}
+
+// bindingRewards are the P1 rewards of the runner's chain, set by
+// bindingHeader (devBlockReward to the coinbase and the faucet).
+var bindingRewards []*block.Reward
+
+// bindingBlockWith is hdr with body as a follower decodes it from the wire.
+func bindingBlockWith(t *testing.T, hdr *block.Header, body *block.Body) *block.Block {
+	t.Helper()
 	var buf bytes.Buffer
-	if err := block.NewBlock(hdr, txs).(*block.Block).EncodeRLP(&buf); err != nil {
+	if err := block.NewBlockFromStorage(hdr.Hash(), hdr, body).EncodeRLP(&buf); err != nil {
 		t.Fatal(err)
 	}
 	blk := new(block.Block)
@@ -44,8 +54,8 @@ func bindingBlock(t *testing.T, hdr *block.Header, txs []*transaction.Transactio
 func bindingHeader(r *v3Runner, txs []*transaction.Transaction) *block.Header {
 	hdr := isoundHeader(r)
 	hdr.TxHash = block.TxRootAt(txs, hdr.Time)
-	root := hash.DeriveSha(block.Rewards([]*block.Reward{
-		{Address: r.coinbase, Amount: r.reward}, {Address: r.faucet, Amount: r.reward}}))
+	bindingRewards = []*block.Reward{{Address: r.coinbase, Amount: r.reward}, {Address: r.faucet, Amount: r.reward}}
+	root := hash.DeriveSha(block.Rewards(bindingRewards))
 	hdr.WithdrawalsHash = &root
 	return hdr
 }
@@ -134,9 +144,9 @@ func TestP1BodyVerifiersAndZkProofMustBeEmpty(t *testing.T) {
 		reason string
 		want   error
 	}{
-		{"empty", &block.Body{}, "", nil},
-		{"verifiers", &block.Body{Verifiers: []*block.Verify{{Address: types.Address{0x01}}}}, "body_verifiers", ErrProfile1BodyVerifiers},
-		{"zkproof", &block.Body{ZkProof: []byte{0x01}}, "body_zkproof", ErrProfile1BodyZkProof},
+		{"empty", &block.Body{Rewards: bindingRewards}, "", nil},
+		{"verifiers", &block.Body{Rewards: bindingRewards, Verifiers: []*block.Verify{{Address: types.Address{0x01}}}}, "body_verifiers", ErrProfile1BodyVerifiers},
+		{"zkproof", &block.Body{Rewards: bindingRewards, ZkProof: []byte{0x01}}, "body_zkproof", ErrProfile1BodyZkProof},
 	} {
 		blk := block.NewBlockFromStorage(hdr.Hash(), hdr, c.body)
 		reason, err := checkDeferredBinding(r.cfg, hdr, blk)
@@ -148,6 +158,38 @@ func TestP1BodyVerifiersAndZkProofMustBeEmpty(t *testing.T) {
 		t.Logf("%s: import %v", c.name, err)
 		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
 			t.Fatalf("%s: import %v, want %v", c.name, err, c.want)
+		}
+	}
+}
+
+// On Profile 1 the body's rewards list must be the one the header implies
+// (the vote check's rewards_body rule; import compares the same root). A
+// body with no rewards, another amount, or the two entries swapped is
+// refused even though the header's withdrawalsRoot is right.
+func TestP1VoteCheckBindsBodyRewards(t *testing.T) {
+	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{})
+	hdr := bindingHeader(r, nil)
+	right := bindingRewards
+	other := new(uint256.Int).AddUint64(r.reward, 1)
+	for _, c := range []struct {
+		name    string
+		rewards []*block.Reward
+		ok      bool
+	}{
+		{"header's rewards", right, true},
+		{"none", nil, false},
+		{"other amount", []*block.Reward{{Address: r.coinbase, Amount: other}, right[1]}, false},
+		{"swapped", []*block.Reward{right[1], right[0]}, false},
+	} {
+		blk := bindingBlockWith(t, hdr, &block.Body{Rewards: c.rewards})
+		reason, err := checkDeferredBinding(r.cfg, hdr, blk)
+		t.Logf("%s: %q %v", c.name, reason, err)
+		if c.ok != (err == nil) || (!c.ok && reason != "rewards_body") {
+			t.Fatalf("%s: %q %v", c.name, reason, err)
+		}
+		ierr := checkProfile1Rewards(r.cfg, hdr, right, c.rewards)
+		if c.ok != (ierr == nil) {
+			t.Fatalf("%s: import rewards check %v disagrees with the vote check", c.name, ierr)
 		}
 	}
 }
