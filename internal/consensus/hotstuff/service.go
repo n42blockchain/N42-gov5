@@ -1892,6 +1892,7 @@ func (s *Service) recoverState() error {
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
 	// V14-1: the TC or JC this node entered its last views by.
 	ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
+	ce.RestoreEntryQC(state.EntryQC)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
 	}

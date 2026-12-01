@@ -350,6 +350,13 @@ type ConsensusEngine struct {
 	// Guarded by e.mu.
 	joinCert *JoinCertificate
 
+	// entryQC is the highest verified QC this node entered a view by (a QC
+	// view jump, a view-report QC): journalled unclamped with the view
+	// entry (V14-1, EntryQC) and counted for enter() and V14-1 reports. It
+	// is never the lock: the lock written to disk stays AM35-clamped.
+	// Guarded by e.mu.
+	entryQC *QuorumCertificate
+
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
 	caughtUpView ViewNumber
@@ -399,6 +406,10 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 			state.EntryTC = &c
 		}
 		state.EntryJC = e.joinCert.Clone()
+		if e.entryQC != nil {
+			qc := e.entryQC.Clone()
+			state.EntryQC = &qc
+		}
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
@@ -908,6 +919,25 @@ func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *J
 	defer e.mu.Unlock()
 	e.roundState.UpdateHighestTC(tc)
 	e.keepJoinCertLocked(jc)
+}
+
+// RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry
+// QC held, for enter() and V14-1 reports. It does not touch the lock.
+// Never lowers it. Must only be called before the engine starts
+// processing events.
+func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.keepEntryQCLocked(qc)
+}
+
+// keepEntryQCLocked keeps qc as the entry QC held when it is above the
+// one held. Caller must hold e.mu.
+func (e *ConsensusEngine) keepEntryQCLocked(qc *QuorumCertificate) {
+	if qc != nil && qc.View > 0 && (e.entryQC == nil || qc.View > e.entryQC.View) {
+		c := qc.Clone()
+		e.entryQC = &c
+	}
 }
 
 // keepJoinCertLocked keeps jc as the join certificate held when it is above
@@ -2012,6 +2042,9 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
 
 	e.roundState.UpdateLockedQC(qc)
+	// V14-1: the view is entered by this QC; advanceToView journals it with
+	// the view entry (the lock written there may be AM35-clamped below it).
+	e.keepEntryQCLocked(qc)
 	e.roundState.ResetConsecutiveTimeouts()
 
 	if err := e.emit(EngineOutput{

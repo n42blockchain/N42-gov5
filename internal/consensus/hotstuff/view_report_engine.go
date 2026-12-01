@@ -192,6 +192,13 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	if c, ok := e.viewReportQCLocked(second); ok && betterViewReportCert(rule, c, best) {
 		best = c
 	}
+	// The QC a view was entered by (EntryQC): above a lock clamped on disk
+	// after a restart (AM35).
+	if e.entryQC != nil {
+		if c, ok := e.viewReportQCLocked(e.entryQC); ok && betterViewReportCert(rule, c, best) {
+			best = c
+		}
+	}
 	for _, c := range e.viewReportCandidatesLocked() {
 		if betterViewReportCert(rule, c, best) {
 			best = c
@@ -254,6 +261,8 @@ func (e *ConsensusEngine) adoptViewReportQCLocked(qc *QuorumCertificate) error {
 	log.Info("hotstuff: QC view jump from a view report (V14-1, AM38 item 1)",
 		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
 	e.roundState.UpdateLockedQC(qc)
+	// V14-1: entered by this QC, journalled with the view entry (EntryQC).
+	e.keepEntryQCLocked(qc)
 	e.roundState.ResetConsecutiveTimeouts()
 	if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: currentView, TargetView: targetView}); err != nil {
 		return err
