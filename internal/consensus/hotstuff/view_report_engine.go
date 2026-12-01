@@ -101,6 +101,16 @@ func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReport
 	return viewReportCert{kind: ViewReportKindTC, view: c.View, cert: b}, true
 }
 
+// viewReportCandidatesLocked lists the non-QC certificates this node may
+// report, each verified: today the highest TC. Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportCandidatesLocked() []viewReportCert {
+	var out []viewReportCert
+	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok {
+		out = append(out, tc)
+	}
+	return out
+}
+
 // BuildViewReport is the responder (V14-1): this member's highest-view
 // verified certificate, QC or TC (on a tie the QC), with
 // v_m = min(current view, cert.view + 1), signed over nonce. A node that
@@ -125,8 +135,12 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 			best, _ = e.viewReportQCLocked(&QuorumCertificate{})
 		}
 	}
-	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok && tc.view > best.view {
-		best = tc
+	// Other certificate kinds compete by view; on a tie the earlier
+	// candidate wins (the QC: one aggregate check fewer).
+	for _, c := range e.viewReportCandidatesLocked() {
+		if c.view > best.view {
+			best = c
+		}
 	}
 	vm := e.roundState.CurrentView()
 	if best.view+1 > best.view && best.view+1 < vm {
@@ -157,11 +171,15 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 	if !e.profile1() {
 		return nil
 	}
-	switch {
-	case rep.QC != nil:
-		return e.adoptViewReportQCLocked(rep.QC)
-	case rep.TC != nil:
-		return e.adoptViewReportTCLocked(rep.TC)
+	switch rep.Kind {
+	case ViewReportKindQCVote, ViewReportKindQCCommit:
+		if rep.QC != nil {
+			return e.adoptViewReportQCLocked(rep.QC)
+		}
+	case ViewReportKindTC:
+		if rep.TC != nil {
+			return e.adoptViewReportTCLocked(rep.TC)
+		}
 	}
 	return nil
 }

@@ -196,6 +196,69 @@ func verifyViewReportEmbeddedQC(id H2V4ChainIdentity, vs *ValidatorSet, q *Quoru
 	return nil
 }
 
+// viewReportCertVerifier is check 4 for one cert_kind: it decodes r.Cert
+// canonically, verifies it and fills out's certificate and CertView.
+type viewReportCertVerifier func(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error
+
+// viewReportCertKinds maps each accepted cert_kind to its check 4. A new
+// kind (the amendment's join certificate) adds an entry here, a candidate
+// in the responder (BuildViewReport) and a case in AdoptViewReport.
+var viewReportCertKinds = map[byte]viewReportCertVerifier{
+	ViewReportKindQCVote:   verifyViewReportQC,
+	ViewReportKindQCCommit: verifyViewReportQC,
+	ViewReportKindTC:       verifyViewReportTC,
+}
+
+// verifyViewReportQC is check 4 for kinds 1 and 2: kind 1 carries a zero
+// changes_hash and is the genesis QC or verifies in the Vote domain; kind 2
+// verifies in the Commit domain with the carried changes_hash (view > 0).
+func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
+	qc, err := decodeCanonicalQC(r.Cert)
+	if err != nil {
+		return err
+	}
+	if r.Kind == ViewReportKindQCVote && r.Changes != (types.Hash{}) {
+		return errors.New("changes_hash must be zero for kind 1")
+	}
+	switch {
+	case qc.View == 0:
+		if r.Kind != ViewReportKindQCVote || !isCanonicalGenesisQC(qc) {
+			return errors.New("view-0 certificate is not the kind-1 genesis QC")
+		}
+	case r.Kind == ViewReportKindQCVote:
+		if err := verifyAggregateSignature(qc, vs, H2V4VoteSigningMessage(id, qc.View, qc.BlockHash), "QC"); err != nil {
+			return err
+		}
+	default:
+		if err := verifyAggregateSignature(qc, vs, H2V4CommitSigningMessage(id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
+			return err
+		}
+	}
+	out.QC, out.CertView = qc, qc.View
+	return nil
+}
+
+// verifyViewReportTC is check 4 for kind 3: the TC aggregate over
+// base(4, tc.view), high_qc.view < tc.view, and the HighQC admissible as an
+// embedded QC (genesis, Vote, or Commit with the carried changes_hash).
+func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
+	tc, err := decodeCanonicalTC(r.Cert)
+	if err != nil {
+		return err
+	}
+	if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
+		return fmt.Errorf("TC aggregate: %v", err)
+	}
+	if tc.HighQC.View >= tc.View {
+		return fmt.Errorf("high_qc.view %d >= tc.view %d", tc.HighQC.View, tc.View)
+	}
+	if err := verifyViewReportEmbeddedQC(id, vs, &tc.HighQC, r.Changes); err != nil {
+		return fmt.Errorf("TC HighQC: %v", err)
+	}
+	out.TC, out.CertView = tc, tc.View
+	return nil
+}
+
 // VerifyViewReport applies the requester's checks 1-5 to a reply body,
 // in that order, against this round's nonce. self is this node's index in
 // vs (a node never counts its own reply); vs is the validator set (Profile
@@ -218,49 +281,14 @@ func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V
 	if !VerifyBLSSignature(r.Sig, pk, ViewReportPreimage(id, nonce, r.VM, r.Kind, r.Changes, r.Cert)) {
 		return nil, ErrViewReportSig
 	}
-	// 4. the certificate is canonical and verifies.
+	// 4. the certificate is canonical and verifies, by its kind.
 	out := &VerifiedViewReport{Member: r.Member, VM: r.VM, Kind: r.Kind, Changes: r.Changes}
-	switch r.Kind {
-	case ViewReportKindQCVote, ViewReportKindQCCommit:
-		qc, err := decodeCanonicalQC(r.Cert)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
-		}
-		if r.Kind == ViewReportKindQCVote && r.Changes != (types.Hash{}) {
-			return nil, fmt.Errorf("%w: changes_hash must be zero for kind 1", ErrViewReportCert)
-		}
-		switch {
-		case qc.View == 0:
-			if r.Kind != ViewReportKindQCVote || !isCanonicalGenesisQC(qc) {
-				return nil, fmt.Errorf("%w: view-0 certificate is not the kind-1 genesis QC", ErrViewReportCert)
-			}
-		case r.Kind == ViewReportKindQCVote:
-			if err := verifyAggregateSignature(qc, vs, H2V4VoteSigningMessage(id, qc.View, qc.BlockHash), "QC"); err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
-			}
-		default:
-			if err := verifyAggregateSignature(qc, vs, H2V4CommitSigningMessage(id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
-			}
-		}
-		out.QC, out.CertView = qc, qc.View
-	case ViewReportKindTC:
-		tc, err := decodeCanonicalTC(r.Cert)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
-		}
-		if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
-			return nil, fmt.Errorf("%w: TC aggregate: %v", ErrViewReportCert, err)
-		}
-		if tc.HighQC.View >= tc.View {
-			return nil, fmt.Errorf("%w: high_qc.view %d >= tc.view %d", ErrViewReportCert, tc.HighQC.View, tc.View)
-		}
-		if err := verifyViewReportEmbeddedQC(id, vs, &tc.HighQC, r.Changes); err != nil {
-			return nil, fmt.Errorf("%w: TC HighQC: %v", ErrViewReportCert, err)
-		}
-		out.TC, out.CertView = tc, tc.View
-	default:
+	verify, ok := viewReportCertKinds[r.Kind]
+	if !ok {
 		return nil, fmt.Errorf("%w: cert_kind %d", ErrViewReportCert, r.Kind)
+	}
+	if err := verify(id, vs, r, out); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrViewReportCert, err)
 	}
 	// 5. cert.view + 1 >= v_m (no underflow at v_m = 0).
 	if out.CertView+1 < r.VM {
