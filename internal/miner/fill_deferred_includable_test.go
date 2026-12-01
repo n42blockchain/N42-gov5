@@ -5,6 +5,7 @@ package miner
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -128,36 +129,30 @@ func TestFillProfile1BalanceWorstCase(t *testing.T) {
 	}
 }
 
-// In-block credit (the vote check counts value paid to a sender before its
-// first transaction): A funds an empty B, then B spends. Funded with exactly
-// B's worst case (21000 * feeCap + value), both go in one block; one wei
-// short, B is refused by the builder and by the vote check; with B picked
-// before A (higher tip), B is refused.
-func TestFillProfile1InBlockCredit(t *testing.T) {
+// No in-block credit: A funds B (holding 1 wei), then B spends. The vote
+// check charges B's worst case against B's parent balance, so the builder
+// refuses the spend in every order and funding amount, and the vote check
+// refuses it where the builder met it. The funding goes in.
+func TestFillProfile1InBlockCreditIsNotCounted(t *testing.T) {
 	const feeCap = 1_000 // gwei
 	worst := new(uint256.Int).Mul(uint256.NewInt(21_000), uint256.NewInt(feeCap*1_000_000_000))
 	worst.Add(worst, ethWei(1))
 	cases := []struct {
 		name              string
-		short             uint64
+		fund              *uint256.Int
 		fundTip, spendTip uint64
-		want              int
 	}{
-		{"fund then spend, exact", 0, 9, 1, 2},
-		{"fund then spend, one wei short", 1, 9, 1, 1},
-		{"spend then fund", 0, 1, 9, 1},
+		{"fund then spend, exact worst case", new(uint256.Int).SubUint64(worst, 1), 9, 1},
+		{"fund then spend, plenty", new(uint256.Int).Mul(worst, uint256.NewInt(100)), 9, 1},
+		{"spend then fund", worst, 1, 9},
 	}
 	for _, c := range cases {
-		// B holds 1 wei, so it exists: a 21000-gas transfer to an absent
-		// account runs out of gas under EIP-8037 (new-account state gas)
-		// and credits nothing (TestFillProfile1CreditFromFailedTransfer).
 		d := newTwoDimFixtureBalances(t, []string{"0xd3c21bcecceda1000000", "0x1"})
 		w := mnTNewIdleWorker(t, d.f, &mnTStubTxsPool{})
 		w.setCoinbase(d.f.Coinbase)
 		b := d.addr[1]
 		to := types.Address{0xbe, 0xef}
-		fund := new(uint256.Int).SubUint64(worst, 1+c.short)
-		fundTx := d.signTx(t, 0, 0, c.fundTip, 21_000, &b, fund, feeCap, nil)
+		fundTx := d.signTx(t, 0, 0, c.fundTip, 21_000, &b, c.fund, feeCap, nil)
 		spendTx := d.signTx(t, 1, 0, c.spendTip, 21_000, &to, ethWei(1), feeCap, nil)
 		built, soundErr, refusals, verdicts := d.propFill(t, w, map[types.Address][]*transaction.Transaction{
 			d.addr[0]: {fundTx},
@@ -167,28 +162,23 @@ func TestFillProfile1InBlockCredit(t *testing.T) {
 		if soundErr != nil {
 			t.Fatalf("%s: built block fails the vote check: %v", c.name, soundErr)
 		}
-		if len(built) != c.want {
-			t.Fatalf("%s: built %d, want %d", c.name, len(built), c.want)
+		if len(built) != 1 || built[0].Hash() != fundTx.Hash() {
+			t.Fatalf("%s: built %d, want the funding only", c.name, len(built))
 		}
-		if c.want == 2 {
-			continue
-		}
-		// The vote check also refuses the spend where the builder met it
-		// (after the funding, or first).
 		if len(refusals) != 1 || refusals[0].tx.Hash() != spendTx.Hash() || verdicts[0] == nil {
 			t.Fatalf("%s: want the spend refused by the builder and by the vote check; refusals %d", c.name, len(refusals))
+		}
+		// The full fund-then-spend block is refused by the vote check too.
+		if err := d.voteCheckWith(t, w, []*transaction.Transaction{fundTx, spendTx}); err == nil || !strings.Contains(err.Error(), "exceeds balance") {
+			t.Fatalf("%s: vote check on [fund, spend]: %v, want the balance refusal", c.name, err)
 		}
 	}
 }
 
-// A gap in the follower's credit rule, pinned here: the vote check credits
-// the value of every plain transfer to its recipient, whether or not the
-// transfer will succeed. A 21000-gas transfer to an absent account runs out
-// of gas under EIP-8037 (it also owes new-account state gas), so execution
-// credits nothing, yet the vote check accepts a block where the recipient
-// then spends the credit -- a block whose execution fails ("insufficient
-// funds"). The builder is safe (execution refuses the spend), but a block
-// from another builder would pass the vote and fail at execution.
+// A 21000-gas transfer to an absent account runs out of gas under EIP-8037
+// (it owes new-account state gas) and delivers nothing. The old credit rule
+// let the recipient spend it; the vote check now refuses that block, and the
+// builder packs the funding only.
 func TestFillProfile1CreditFromFailedTransfer(t *testing.T) {
 	const feeCap = 1_000 // gwei
 	worst := new(uint256.Int).Mul(uint256.NewInt(21_000), uint256.NewInt(feeCap*1_000_000_000))
@@ -203,12 +193,10 @@ func TestFillProfile1CreditFromFailedTransfer(t *testing.T) {
 		d.addr[0]: {fundTx},
 		b:         {spendTx},
 	})
-	if soundErr != nil || len(built) != 1 || built[0].Hash() != fundTx.Hash() || len(refusals) != 0 {
-		t.Fatalf("built %d (vote check %v, refusals %d), want the funding only, the spend refused by execution", len(built), soundErr, len(refusals))
+	if soundErr != nil || len(built) != 1 || built[0].Hash() != fundTx.Hash() || len(refusals) != 1 {
+		t.Fatalf("built %d (vote check %v, refusals %d), want the funding only, the spend refused", len(built), soundErr, len(refusals))
 	}
-	gapErr := d.voteCheckWith(t, w, []*transaction.Transaction{fundTx, spendTx})
-	t.Logf("vote check on [fund (fails in execution), spend]: %v", gapErr)
-	if gapErr != nil {
-		t.Logf("the credit gap is closed; update this test")
+	if err := d.voteCheckWith(t, w, []*transaction.Transaction{fundTx, spendTx}); err == nil {
+		t.Fatal("vote check accepts a spend funded by a transfer that fails in execution")
 	}
 }
