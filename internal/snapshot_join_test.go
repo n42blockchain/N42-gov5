@@ -482,6 +482,42 @@ func rewrite(t *testing.T, dir, name string, data []byte) {
 	}
 }
 
+func setManifestFormat(t *testing.T, dir, format string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, snapshotjoin.FileManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m snapshotjoin.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Format = format
+	raw, _ = json.MarshalIndent(&m, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, snapshotjoin.FileManifest), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The pre-CP1 manifest name is read by non-profile-1 tooling only.
+func TestReadBundleLegacyManifestName(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	if got := snapshotjoin.ManifestFormat; got != "n42-cp1-bundle/1" {
+		t.Fatalf("exported format %q", got)
+	}
+	dir := copyBundle(t, f.bundle)
+	if _, err := snapshotjoin.ReadBundle(dir, true); err != nil {
+		t.Fatalf("new name on profile 1: %v", err)
+	}
+	setManifestFormat(t, dir, snapshotjoin.LegacyManifestFormat)
+	if _, err := snapshotjoin.ReadBundle(dir, false); err != nil {
+		t.Fatalf("old name off profile 1: %v", err)
+	}
+	if _, err := snapshotjoin.ReadBundle(dir, true); err == nil || !strings.Contains(err.Error(), "pre-CP1 name") {
+		t.Fatalf("old name on profile 1: %v", err)
+	}
+}
+
 func readLines(t *testing.T, path string) []string {
 	t.Helper()
 	fh, err := os.Open(path)
@@ -637,6 +673,15 @@ func TestSnapshotJoinRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, nil, "damaged copy"},
+		{"manifest-legacy-name", func(dir string) { setManifestFormat(t, dir, snapshotjoin.LegacyManifestFormat) },
+			nil, "pre-CP1 name"},
+		{"manifest-unknown-name", func(dir string) { setManifestFormat(t, dir, "something-else/1") },
+			nil, "this importer reads"},
+		{"qmdb-v1-format", func(dir string) {
+			data := append([]byte(nil), read(snapshotjoin.FileQMDB)...)
+			data[7] = byte(qmdb.PortableFormatV1)
+			rewrite(t, dir, snapshotjoin.FileQMDB, data)
+		}, nil, "requires the tombstone layout"},
 		{"wrong-genesis", nil, func() *params.ChainConfig {
 			g := new(conf.Genesis)
 			if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {
