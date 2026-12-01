@@ -114,12 +114,12 @@ func p1pbNewFixture(t *testing.T, alloc map[types.Address]func(*state.IntraBlock
 }
 
 // signed returns a signed dynamic-fee transaction from the funder.
-func (f *p1pbFixture) signed(t *testing.T, to *types.Address, data []byte) *transaction.Transaction {
+func (f *p1pbFixture) signed(t *testing.T, to *types.Address, value uint64, data []byte) *transaction.Transaction {
 	t.Helper()
 	txn, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
 		ChainID: uint256.MustFromBig(f.cfg.ChainID), Nonce: f.nonce,
 		GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(1e12), Gas: 1_000_000,
-		To: to, Value: uint256.NewInt(0), Data: data,
+		To: to, Value: uint256.NewInt(value), Data: data,
 	}), transaction.LatestSignerForChainID(f.cfg.ChainID), f.key)
 	require.NoError(t, err)
 	txn.SetFrom(f.funder)
@@ -241,7 +241,7 @@ func treeSlot(tree *qmdb.Tree, addr types.Address, slot types.Hash) (uint256.Int
 // replay root must equal the node's.
 func TestP1ReplayConstructorSlotsReachQMDB(t *testing.T) {
 	f := p1pbNewFixture(t, nil)
-	deploy := f.signed(t, nil, p1pbConstructorCode)
+	deploy := f.signed(t, nil, 0, p1pbConstructorCode)
 	contract := crypto.CreateAddress(f.funder, deploy.Nonce())
 	txs := []*transaction.Transaction{deploy}
 
@@ -262,5 +262,64 @@ func TestP1ReplayConstructorSlotsReachQMDB(t *testing.T) {
 	}
 	_, ok := treeSlot(replayTree, contract, s3)
 	require.False(t, ok, "set-and-reset slot 3 must not be in the replay QMDB tree")
+	require.Equal(t, nodeRoot, replayRoot, "replay root must equal the node's state-processor root")
+}
+
+// p1pbFactoryCode is a factory's runtime: CREATE2(value=CALLVALUE,
+// initcode=calldata, salt=0).
+var p1pbFactoryCode = []byte{
+	0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+	0x60, 0x00, 0x36, 0x60, 0x00, 0x34, 0xf5, // CREATE2(CALLVALUE, 0, CALLDATASIZE, 0)
+	0x50, 0x00, // POP, STOP
+}
+
+// p1pbMetamorphicInit is init code whose constructor, created with no value,
+// stores 0x11 at slot 1 and self-destructs (in its creating transaction, so
+// the account is destroyed under EIP-6780); created with value, it stores
+// 0x22 at slot 2 and returns a one-byte runtime. The same init code and
+// salt give the same address both times.
+var p1pbMetamorphicInit = []byte{
+	0x34, 0x60, 0x0c, 0x57, // JUMPI(12, CALLVALUE)
+	0x60, 0x11, 0x60, 0x01, 0x55, // SSTORE(1, 0x11)
+	0x60, 0x00, 0xff, // SELFDESTRUCT(0)
+	0x5b,                         // 12: JUMPDEST
+	0x60, 0x22, 0x60, 0x02, 0x55, // SSTORE(2, 0x22)
+	0x60, 0x00, 0x60, 0x00, 0x53, // MSTORE8(0, 0)
+	0x60, 0x01, 0x60, 0x00, 0xf3, // RETURN(0, 1)
+}
+
+// A contract created, destroyed and created again at the same address in
+// one block: every creation registers a storage wipe (captureWipedSlots
+// enumerates the reader), and the surviving contract's slots go through the
+// wiped branch of the net-change rule. The replay path must commit what the
+// node commits: the second incarnation's slot, not the first's.
+func TestP1ReplayRecreatedContractMatchesNode(t *testing.T) {
+	factory := types.HexToAddress("0xfac7")
+	f := p1pbNewFixture(t, map[types.Address]func(*state.IntraBlockState, types.Address){
+		factory: func(ibs *state.IntraBlockState, a types.Address) {
+			ibs.SetNonce(a, 1)
+			ibs.SetCode(a, p1pbFactoryCode)
+		},
+	})
+	created := crypto.CreateAddress2(factory, types.Hash{}, crypto.Keccak256(p1pbMetamorphicInit))
+	txs := []*transaction.Transaction{
+		f.signed(t, &factory, 0, p1pbMetamorphicInit), // create, store slot 1, destroy
+		f.signed(t, &factory, 1, p1pbMetamorphicInit), // create again, store slot 2
+	}
+
+	nodeRoot, nodeTree := f.nodeRoot(t, txs)
+	replayRoot, replayTree := f.replayRoot(t, txs)
+
+	s1, s2 := types.BigToHash(big.NewInt(1)), types.BigToHash(big.NewInt(2))
+	for name, tree := range map[string]*qmdb.Tree{"node": nodeTree, "replay": replayTree} {
+		v, ok := treeSlot(tree, created, s2)
+		require.True(t, ok && v.Uint64() == 0x22, "%s QMDB slot 2 = %v (present %v), want 0x22", name, v.Uint64(), ok)
+		_, ok = treeSlot(tree, created, s1)
+		require.False(t, ok, "%s QMDB holds the destroyed incarnation's slot 1", name)
+	}
+	pv := f.plainStorage(t, created, s2)
+	require.Equal(t, uint64(0x22), pv.Uint64(), "replay plain slot 2")
+	pv = f.plainStorage(t, created, s1)
+	require.True(t, pv.IsZero(), "replay plain slot 1 = %v, want none", pv.Uint64())
 	require.Equal(t, nodeRoot, replayRoot, "replay root must equal the node's state-processor root")
 }
