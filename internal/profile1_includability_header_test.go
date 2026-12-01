@@ -131,12 +131,12 @@ func TestP1VoteCheckBindingPassesMatchingBlock(t *testing.T) {
 	}
 }
 
-// On Profile 1 the block body's verifiers, which the header does not commit
-// to, must be empty: the vote check's binding stage refuses them
-// (body_verifiers), and so does import (ValidateBody). The fifth body slot
-// (decoded as ZkProof) is not checked: n42-rs carries the EIP-7928 block
-// access list there.
-func TestP1BodyVerifiersMustBeEmpty(t *testing.T) {
+// On Profile 1 the block body's verifiers must be empty and its fifth slot
+// (decoded as ZkProof) absent; the header commits to neither. The vote
+// check's binding stage refuses them (body_verifiers, body_zkproof), and so
+// does import (ValidateBody). Each body goes through the RLP wire form, so
+// an explicit empty fifth slot (0x80) arrives as it would from a peer.
+func TestP1BodyVerifiersAndFifthSlot(t *testing.T) {
 	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{})
 	hdr := bindingHeader(r, nil)
 	for _, c := range []struct {
@@ -145,11 +145,30 @@ func TestP1BodyVerifiersMustBeEmpty(t *testing.T) {
 		reason string
 		want   error
 	}{
-		{"empty", &block.Body{Rewards: bindingRewards}, "", nil},
+		{"four-element body", &block.Body{Rewards: bindingRewards}, "", nil},
 		{"verifiers", &block.Body{Rewards: bindingRewards, Verifiers: []*block.Verify{{Address: types.Address{0x01}}}}, "body_verifiers", ErrProfile1BodyVerifiers},
-		{"fifth slot", &block.Body{Rewards: bindingRewards, ZkProof: []byte{0x01}}, "", nil},
+		{"fifth slot non-empty", &block.Body{Rewards: bindingRewards, ZkProof: []byte{0x01}}, "body_zkproof", ErrProfile1BodyZkProof},
+		{"fifth slot present and empty (0x80)", &block.Body{Rewards: bindingRewards, ZkProof: []byte{}}, "body_zkproof", ErrProfile1BodyZkProof},
 	} {
-		blk := block.NewBlockFromStorage(hdr.Hash(), hdr, c.body)
+		var buf bytes.Buffer
+		if err := block.NewBlockFromStorage(hdr.Hash(), hdr, c.body).EncodeRLP(&buf); err != nil {
+			t.Fatal(err)
+		}
+		content, _, err := rlp.SplitList(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		elems, err := rlp.CountValues(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[bool]int{true: 5, false: 4}[c.body.ZkProof != nil]; elems != want {
+			t.Fatalf("%s: block RLP has %d elements, want %d", c.name, elems, want)
+		}
+		blk := bindingBlockWith(t, hdr, c.body)
+		if (c.body.ZkProof != nil) != (blk.Body().ZKProof() != nil) {
+			t.Fatalf("%s: the wire round trip changed the fifth slot's presence", c.name)
+		}
 		reason, err := checkDeferredBinding(r.cfg, hdr, blk)
 		t.Logf("%s: binding %q %v", c.name, reason, err)
 		if reason != c.reason || (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
