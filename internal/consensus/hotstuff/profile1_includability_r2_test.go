@@ -101,6 +101,9 @@ type p1InclRound struct {
 	accept int
 	known  map[string]string // see p1R2Known
 	env    bool              // N42_P1_INCL_VECTORS* override this round
+	// voteOnly, when set, pins the vectors gov5 refuses at the vote check
+	// and imports: the rule is stricter than execution there.
+	voteOnly []string
 }
 
 var (
@@ -111,8 +114,16 @@ var (
 	}
 	p1InclRound3 = p1InclRound{
 		name: "r3", file: "../../testdata/profile1/p1_includability_vectors_r3.json",
-		sha256: "2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712",
-		schema: "n42-p1-includability-vectors-3", count: 163, accept: 36, known: p1R3Known, env: true,
+		sha256: "d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac",
+		schema: "n42-p1-includability-vectors-3", count: 169, accept: 36, known: p1R3Known, env: true,
+		voteOnly: []string{
+			"refuse_balance_sum_overflow",
+			"refuse_balance_two_transactions_one_wei_short", "refuse_block_gas_over_by_one",
+			"refuse_delegated_sender", "refuse_delegated_sender_second",
+			"refuse_fund_then_spend_partial", "refuse_legacy_without_chain_id",
+			"refuse_self_sponsored_authorization_alone", "refuse_sender_then_authority",
+			"refuse_sender_then_authority_next_nonce", "refuse_three_170m_transfers",
+		},
 	}
 )
 
@@ -823,9 +834,26 @@ func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict) {
 	return p1R2Verdict{Result: "accept"}, imp
 }
 
-// p1R2Import runs gov5's import of the block on the parent state:
-// HotStuff.VerifyHeader, BlockValidator.ValidateBodyContent and
-// StateProcessor.Process (execution, Finalize, checkProfile1Rewards).
+// p1R2Import runs gov5's import of the block on the parent state, in the
+// order the node's import runs it (at final-rule a3e8882a):
+//
+//  1. the header rules: HotStuff.VerifyHeaders from insertChain
+//     (internal/blockchain.go:2212), i.e. VerifyHeader, plus the emulated
+//     committee link (part of verifyHeaderWithBatch);
+//  2. the body: BlockValidator.ValidateBody from the insert iterator
+//     (internal/blockchain_insert.go:104);
+//  3. the deferred fields: executeImportBlock (internal/blockchain.go:2745-2768)
+//     reads the parent header from the store and runs checkDeferredHeader
+//     (internal/deferred_execution.go:60-101) against the parent's stored
+//     ExecutedResult; a mismatch fails the block with
+//     consensus.ErrExecutionInvalid. checkDeferredHeader is unexported, so
+//     p1R2DeferredFields repeats it over the exported ExecutedResultOfHeader;
+//  4. StateProcessor.Process (internal/blockchain.go:2777, :2780): execution,
+//     Finalize's rewards and checkProfile1Rewards.
+//
+// InsertChain itself is not driven: it needs the QMDB tree at the parent
+// (ensureQMDBTreeAtParent) and ValidateState's post-state root, which the
+// vectors do not carry.
 func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr *block.Header) p1R2Verdict {
 	t.Helper()
 	if err := n.hs.VerifyHeader(n.bc, hdr, true); err != nil {
@@ -834,11 +862,14 @@ func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr 
 	if err := p1R2CommitteeLink(v, hdr); err != nil {
 		return p1R2Refuse("import committee (emulated)", "committee_evidence", err)
 	}
-	if err := internal.NewBlockValidator(n.cfg, n.bc, n.hs).ValidateBodyContent(blk); err != nil {
+	if err := internal.NewBlockValidator(n.cfg, n.bc, n.hs).ValidateBody(blk); err != nil {
 		return p1R2Refuse("import body", p1R2ImportID(err), err)
 	}
 	tx := memdb.BeginRw(t, n.db)
 	defer tx.Rollback()
+	if err := p1R2DeferredFields(n.cfg, tx, hdr); err != nil {
+		return p1R2Refuse("import deferred", "deferred_fields", fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err))
+	}
 	reader := state.NewPlainStateReader(tx)
 	ibs := state.New(reader)
 	proc := internal.NewStateProcessor(n.cfg, n.bc, n.hs)
@@ -848,8 +879,54 @@ func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr 
 	return p1R2Verdict{Result: "accept"}
 }
 
-// p1R2ImportID names an import refusal: the vote check's mapping where it
-// applies, else the import's own message ("import").
+// p1R2DeferredFields is executeImportBlock's deferred-execution header check
+// (internal/blockchain.go:2745-2768) on a stored parent: the parent header
+// re-read from the store, its ExecutedResult (ExecutedResultOfHeader), and
+// checkDeferredHeaderAgainst's comparisons (internal/deferred_execution.go:
+// 70-101): state root, receipts root, bloom, gas used, and on Profile 1 the
+// requests hash (RequestsHashDeferred).
+func p1R2DeferredFields(cfg *params.ChainConfig, tx kv.Tx, hdr *block.Header) error {
+	if !cfg.IsDeferredExecution(hdr.Time) {
+		return nil
+	}
+	parent := rawdb.ReadHeader(tx, hdr.ParentHash, hdr.Number.Uint64()-1)
+	if parent == nil {
+		return fmt.Errorf("%w: parent header %x not stored", internal.ErrDeferredResultUnknown, hdr.ParentHash[:8])
+	}
+	want, err := internal.ExecutedResultOfHeader(cfg, tx, parent)
+	if err != nil {
+		return err
+	}
+	switch {
+	case hdr.Root != want.Root:
+		return fmt.Errorf("deferred execution: header %d carries parent state root %x, this node executed %x", hdr.Number.Uint64(), hdr.Root[:8], want.Root[:8])
+	case hdr.ReceiptHash != want.ReceiptHash:
+		return fmt.Errorf("deferred execution: header %d carries parent receipts root %x, this node executed %x", hdr.Number.Uint64(), hdr.ReceiptHash[:8], want.ReceiptHash[:8])
+	case hdr.Bloom != want.Bloom:
+		return fmt.Errorf("deferred execution: header %d carries a parent bloom that differs from this node's", hdr.Number.Uint64())
+	case hdr.GasUsed != want.GasUsed:
+		return fmt.Errorf("deferred execution: header %d carries parent gas used %d, this node executed %d", hdr.Number.Uint64(), hdr.GasUsed, want.GasUsed)
+	case internal.RequestsHashDeferred(cfg, hdr.Time) && (hdr.RequestsHash == nil || *hdr.RequestsHash != want.RequestsHash):
+		return fmt.Errorf("%w: header %d", internal.ErrDeferredRequestsHash, hdr.Number.Uint64())
+	}
+	return nil
+}
+
+// p1R2ImportID names an import refusal by the draft's ids. The executor's
+// errors (ApplyTransaction, via Process) map to the condition they report,
+// which is the executor's view at the failing transaction and need not be
+// in the vector's set (an authority's bumped nonce reports nonce):
+//
+//	transaction.ErrInvalidSig                    -> signature
+//	internal.ErrNonceTooLow, ErrNonceTooHigh     -> nonce
+//	internal.ErrNonceMax                         -> nonce_max
+//	internal.ErrInsufficientFunds                -> balance
+//	internal.ErrSenderNoEOA                      -> sender_code
+//	internal.ErrFloorDataGas "intrinsic cost"    -> execution_gas_cap
+//	internal.ErrFloorDataGas (other)             -> floor_gas
+//	internal.ErrGasLimitTooHigh (EIP-8037 cap)   -> block_gas
+//
+// Anything else is "import".
 func p1R2ImportID(err error) string {
 	msg := err.Error()
 	switch {
@@ -857,6 +934,22 @@ func p1R2ImportID(err error) string {
 		return "tx_root"
 	case errors.Is(err, internal.ErrProfile1Rewards):
 		return "rewards_root"
+	case errors.Is(err, transaction.ErrInvalidSig):
+		return "signature"
+	case errors.Is(err, internal.ErrNonceTooLow), errors.Is(err, internal.ErrNonceTooHigh):
+		return "nonce"
+	case errors.Is(err, internal.ErrNonceMax):
+		return "nonce_max"
+	case errors.Is(err, internal.ErrInsufficientFunds):
+		return "balance"
+	case errors.Is(err, internal.ErrSenderNoEOA):
+		return "sender_code"
+	case errors.Is(err, internal.ErrFloorDataGas) && strings.Contains(msg, "intrinsic cost"):
+		return "execution_gas_cap"
+	case errors.Is(err, internal.ErrFloorDataGas):
+		return "floor_gas"
+	case errors.Is(err, internal.ErrGasLimitTooHigh):
+		return "block_gas"
 	}
 	if id := p1R2ID(err); id != "unmapped" {
 		return id
@@ -952,6 +1045,22 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 			}
 		}
 	}
+	// The vectors gov5 refuses at the vote check and imports.
+	var voteOnly []string
+	for i := range f.Vectors {
+		if results[i].vote.Result == "refuse" && results[i].imp.Result == "accept" {
+			voteOnly = append(voteOnly, f.Vectors[i].Name)
+		}
+	}
+	sort.Strings(voteOnly)
+	t.Logf("refused at the vote check, accepted at import: %d %v", len(voteOnly), voteOnly)
+	if defaults && round.voteOnly != nil {
+		want := append([]string(nil), round.voteOnly...)
+		sort.Strings(want)
+		if strings.Join(want, ",") != strings.Join(voteOnly, ",") {
+			t.Errorf("vote-only vectors %v, pinned %v", voteOnly, want)
+		}
+	}
 
 	t.Logf("vectors %s (%s, sha256 %s): %d vectors, %d pass, %d slot-5, %d other failures",
 		path, f.Schema, sum, len(f.Vectors), pass, slot5, fail)
@@ -968,6 +1077,68 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 	}
 	if out := os.Getenv("N42_P1_INCL_RESULTS_MD"); out != "" {
 		p1R2WriteMarkdown(t, out, strings.ToUpper(round.name), f, path, sum, results, pass, slot5, fail)
+	}
+	if out := os.Getenv("N42_P1_INCL_RESULTS_JSON"); out != "" {
+		p1R2WriteJSON(t, out, f, path, sum, results)
+	}
+}
+
+// p1R2JSONVerdict is one path's verdict in the JSON summary.
+type p1R2JSONVerdict struct {
+	Result string `json:"result"`
+	Check  string `json:"check,omitempty"`
+	Stage  string `json:"stage,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func p1R2JSONOf(v p1R2Verdict) p1R2JSONVerdict {
+	out := p1R2JSONVerdict{Result: v.Result}
+	if v.Result != "accept" {
+		out.Check, out.Stage = v.ID, v.Stage
+		if v.Err != nil {
+			out.Error = v.Err.Error()
+		}
+	}
+	return out
+}
+
+// p1R2WriteJSON writes the machine-readable per-vector summary: the
+// expected outcome and set, and gov5's vote and import verdicts.
+func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, results []p1R2Result) {
+	t.Helper()
+	type entry struct {
+		Name     string          `json:"name"`
+		Expected p1R2JSONVerdict `json:"expected"`
+		Set      []string        `json:"expectedSet"`
+		Vote     p1R2JSONVerdict `json:"gov5Vote"`
+		Import   p1R2JSONVerdict `json:"gov5Import"`
+		Pass     bool            `json:"pass"`
+	}
+	doc := struct {
+		Schema  string  `json:"schema"`
+		Vectors string  `json:"vectorsFile"`
+		SHA256  string  `json:"vectorsSha256"`
+		VSchema string  `json:"vectorsSchema"`
+		Count   int     `json:"count"`
+		Entries []entry `json:"vectors"`
+	}{Schema: "gov5-p1-includability-results-1", Vectors: filepath.Base(path), SHA256: sum, VSchema: f.Schema, Count: len(f.Vectors)}
+	for i := range f.Vectors {
+		v, r := &f.Vectors[i], results[i]
+		set := r.set
+		if set == nil {
+			set = []string{}
+		}
+		doc.Entries = append(doc.Entries, entry{
+			Name: v.Name, Expected: p1R2JSONVerdict{Result: v.Expected.Result}, Set: set,
+			Vote: p1R2JSONOf(r.vote), Import: p1R2JSONOf(r.imp), Pass: r.pass,
+		})
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, append(raw, '\n'), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
