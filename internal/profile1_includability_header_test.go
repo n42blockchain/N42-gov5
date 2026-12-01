@@ -131,11 +131,12 @@ func TestP1VoteCheckBindingPassesMatchingBlock(t *testing.T) {
 	}
 }
 
-// On Profile 1 the block body's verifiers and ZK proof, which the header
-// does not commit to, must be empty: the vote check's binding stage refuses
-// either (body_verifiers, body_zkproof), and so does import (ValidateBody).
-// A block with both empty passes both.
-func TestP1BodyVerifiersAndZkProofMustBeEmpty(t *testing.T) {
+// On Profile 1 the block body's verifiers, which the header does not commit
+// to, must be empty: the vote check's binding stage refuses them
+// (body_verifiers), and so does import (ValidateBody). The fifth body slot
+// (decoded as ZkProof) is not checked: n42-rs carries the EIP-7928 block
+// access list there.
+func TestP1BodyVerifiersMustBeEmpty(t *testing.T) {
 	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{})
 	hdr := bindingHeader(r, nil)
 	for _, c := range []struct {
@@ -146,7 +147,7 @@ func TestP1BodyVerifiersAndZkProofMustBeEmpty(t *testing.T) {
 	}{
 		{"empty", &block.Body{Rewards: bindingRewards}, "", nil},
 		{"verifiers", &block.Body{Rewards: bindingRewards, Verifiers: []*block.Verify{{Address: types.Address{0x01}}}}, "body_verifiers", ErrProfile1BodyVerifiers},
-		{"zkproof", &block.Body{Rewards: bindingRewards, ZkProof: []byte{0x01}}, "body_zkproof", ErrProfile1BodyZkProof},
+		{"fifth slot", &block.Body{Rewards: bindingRewards, ZkProof: []byte{0x01}}, "", nil},
 	} {
 		blk := block.NewBlockFromStorage(hdr.Hash(), hdr, c.body)
 		reason, err := checkDeferredBinding(r.cfg, hdr, blk)
