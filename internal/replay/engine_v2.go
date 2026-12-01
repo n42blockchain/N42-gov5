@@ -991,6 +991,11 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				csWriter := state.NewPlainStateWriter(dstTx, dstTx, newBlockNum)
 				csWriter.SetHistoryAggregator(histAgg)
 				w := state.NewCachedStateWriter(csWriter, e.replayCache)
+				// Transactions and system calls finalize with a no-op writer and
+				// the block is written once with CommitBlock below, as on a node:
+				// the reader is the plain table w writes, and the storage-wipe
+				// capture must enumerate it as of the start of the block.
+				noop := state.NewNoopWriter()
 				ibs := state.New(e.witnessReader)
 				if useTrie && trieRC != nil {
 					ibs.SetRootComputer(trieRC)
@@ -1019,17 +1024,14 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				if e.resealer != nil {
 					pbr := parentConsensusEvidenceHash(dstTx, newBlockNum)
 					ebrHeader := &block.Header{Number: uint256.NewInt(newBlockNum), Time: srcTime}
-					// Persist the beacon-roots writes through the real writer (w):
-					// the engine flushes block state via FinalizeTx (journal-based),
-					// and ProcessBeaconBlockRoot's internal FinalizeTx clears the
-					// journal, so without this the writes reach the JMT (still-dirty
-					// storage at IntermediateRoot) but never the plain Storage table.
-					if err := internal.ProcessBeaconBlockRootWithWriter(&pbr, e.cfg.ChainConfig, ibs, ebrHeader, w); err != nil {
+					// The beacon-roots writes reach the plain Storage table through
+					// CommitBlock (they stay in the dirty set after this finalize).
+					if err := internal.ProcessBeaconBlockRootWithWriter(&pbr, e.cfg.ChainConfig, ibs, ebrHeader, noop); err != nil {
 						return fmt.Errorf("eip4788 block %d: %w", newBlockNum, err)
 					}
 				}
 
-				replayedTxs, receipts, usedGas := e.replayBlockTxs(ibs, w, srcBlk, srcHeader, dstTx)
+				replayedTxs, receipts, usedGas := e.replayBlockTxs(ibs, noop, srcBlk, srcHeader, dstTx)
 
 				// Apply block rewards from source block's Body.Rewards.
 				// This replicates what consensus.Finalize() does without needing
@@ -1043,10 +1045,14 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 					}
 				}
 
-				// Finalize all state changes (tx + rewards) via the writer.
+				// Finalize the rewards, then write the block's state (txs +
+				// rewards) once via the writer.
 				rules := e.cfg.ChainConfig.Rules(num)
-				if err := ibs.FinalizeTx(rules, w); err != nil {
+				if err := ibs.FinalizeTx(rules, noop); err != nil {
 					return fmt.Errorf("finalize block %d: %w", newBlockNum, err)
+				}
+				if err := ibs.CommitBlock(rules, w); err != nil {
+					return fmt.Errorf("commit block %d: %w", newBlockNum, err)
 				}
 				// Flush ChangeSets + History for this block.
 				if err := csWriter.WriteChangeSets(); err != nil {
