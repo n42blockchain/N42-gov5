@@ -23,11 +23,33 @@ var (
 	// ErrProfile1Domain: a profile-1 engine without the chain-bound H2-v4
 	// identity; no certificate verifies (A14, fail closed).
 	ErrProfile1Domain = errors.New("profile 1: H2-v4 signing identity not configured")
+	// ErrProfile1FaultTolerance: a profile-1 set whose f is not
+	// ⌊(n - 1)/3⌋. The weak-sync join counts f + 1 Timeouts and its JC
+	// must carry exactly ⌊(n - 1)/3⌋ + 1 entries (DecodeJC), so any other
+	// f would refuse every join (V14-1 JC amendment).
+	ErrProfile1FaultTolerance = errors.New("profile 1: fault tolerance is not (n-1)/3 of the validator set")
 )
 
+// checkProfile1FaultTolerance refuses a profile-1 set whose f is not
+// ⌊(n - 1)/3⌋.
+func checkProfile1FaultTolerance(set *ValidatorSet) error {
+	if set == nil {
+		return nil
+	}
+	if want := (set.Len() - min(set.Len(), 1)) / 3; set.FaultTolerance() != want {
+		return fmt.Errorf("%w: n %d, f %d, want %d", ErrProfile1FaultTolerance, set.Len(), set.FaultTolerance(), want)
+	}
+	return nil
+}
+
 // SetProfile1 puts the engine in profile-1 mode with set, the chain's fixed
-// genesis validator set. Call before Start.
+// genesis validator set. Call before Start. A set whose f is not
+// ⌊(n - 1)/3⌋ is a programming error here (InitEngine refuses it with
+// ErrProfile1FaultTolerance before it gets this far) and panics.
 func (e *ConsensusEngine) SetProfile1(set *ValidatorSet) {
+	if err := checkProfile1FaultTolerance(set); err != nil {
+		panic(err)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.p1Set = set

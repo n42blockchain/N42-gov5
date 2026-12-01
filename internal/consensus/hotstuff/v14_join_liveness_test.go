@@ -9,12 +9,14 @@
 package hotstuff
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"sort"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/params"
 )
 
 // joinDelivery is one future Timeout delivered to node 0.
@@ -256,24 +258,34 @@ func TestJoinLivenessRandomSweep(t *testing.T) {
 	}
 }
 
-// TestJoinLivenessFaultToleranceMismatchRefusesJoin pins a latent coupling,
-// not reachable in production: the join threshold is the set's
-// FaultTolerance() + 1, the JC size f + 1 with f = ⌊(n - 1)/3⌋ (JCEntriesFor,
-// DecodeJC). Every production set is built with f = ⌊(n - 1)/3⌋
-// (InitEngineFromConfig, the epoch manager, reconfig, header_profile), so the
-// two agree. A set built with a smaller f (InitEngine takes f from its
-// caller) joins on the pin's path and is refused on profile 1.
+// TestJoinLivenessFaultToleranceMismatchRefusesJoin: the join threshold and
+// the JC size are both f + 1 of the set's FaultTolerance(), and a profile-1
+// set must have f = ⌊(n - 1)/3⌋, the JC size DecodeJC checks. InitEngine
+// on a profile-1 chain refuses a set built with any other f (InitEngine
+// takes f from its caller), SetProfile1 panics on one, and a legacy chain
+// keeps accepting it.
 func TestJoinLivenessFaultToleranceMismatchRefusesJoin(t *testing.T) {
 	full := newTestSetup(t, 7)
-	setup := &testSetup{keys: full.keys, pubKeys: full.pubKeys, validators: full.validators, f: 1,
-		vs: NewValidatorSet(full.validators, 1)}
-	c := joinCase{n: 7, start: 1, dels: []joinDelivery{{1, 5}, {2, 6}}, joinAt: 1, want: 5}
-	if pin := runJoinCase(t, setup, c, false); pin.view != 5 {
-		t.Fatalf("pin path with f = 1: view %d, want 5", pin.view)
+	for _, tc := range []struct {
+		profile uint64
+		f       uint32
+		refused bool
+	}{{1, 1, true}, {1, 3, true}, {1, 2, false}, {0, 1, false}} {
+		hs := &params.HotStuffConfig{BaseTimeout: 1000, MaxTimeout: 2000, BaseTimeoutMs: 1000, MaxTimeoutMs: 2000}
+		h := New(hs, &params.ChainConfig{N42Profile: tc.profile, HotStuff: hs})
+		h.Authorize(full.validators[0].Address, full.keys[0])
+		err := h.InitEngine(full.validators, tc.f)
+		if got := errors.Is(err, ErrProfile1FaultTolerance); got != tc.refused || (!tc.refused && err != nil) {
+			t.Fatalf("profile %d, n 7, f %d: InitEngine err %v, want refused %v", tc.profile, tc.f, err, tc.refused)
+		}
 	}
-	if v14 := runJoinCase(t, setup, c, true); v14.view != 1 || v14.jc != nil || len(v14.sent) != 0 {
-		t.Fatalf("profile 1 with f = 1 (JC needs 3): view %d jc %v sent %v; the coupling changed, update this test", v14.view, v14.jc, v14.sent)
-	}
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("SetProfile1 accepted a set with f = 1 at n = 7")
+		}
+	}()
+	e, _ := newTestEngine(t, full, 0)
+	e.SetProfile1(NewValidatorSet(full.validators, 1))
 }
 
 // TestJoinCertSizeFollowsJoinThreshold: the JC of a join carries exactly the
