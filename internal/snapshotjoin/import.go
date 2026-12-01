@@ -82,7 +82,7 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		logger = log.New()
 	}
 	started := time.Now()
-	b, err := ReadBundle(dir)
+	b, err := ReadBundle(dir, cfg.IsProfile1())
 	if err != nil {
 		return nil, err
 	}
