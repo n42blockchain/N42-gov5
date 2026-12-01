@@ -54,3 +54,20 @@ func TestFundingGasLimitCoversNewAccountStateGas(t *testing.T) {
 		t.Fatalf("fundingGasLimit %d < %d", fundingGasLimit, need)
 	}
 }
+
+// Funding counts as landed only when the sender's head balance rises above
+// its balance before funding: a re-run against senders that still hold a
+// balance must not start spending before the new funding is in a block.
+func TestFundingLandedNeedsTheBalanceToRise(t *testing.T) {
+	for _, c := range []struct {
+		pre, cur int64
+		want     bool
+	}{{0, 0, false}, {0, 1, true}, {500, 500, false}, {500, 400, false}, {500, 501, true}} {
+		if got := fundingLanded(big.NewInt(c.pre), big.NewInt(c.cur)); got != c.want {
+			t.Fatalf("pre %d cur %d: landed %v, want %v", c.pre, c.cur, got, c.want)
+		}
+	}
+	if fundingLanded(nil, big.NewInt(1)) {
+		t.Fatal("landed with no pre-funding balance")
+	}
+}

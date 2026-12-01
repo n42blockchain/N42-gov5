@@ -500,6 +500,12 @@ func getBalanceAt(url string, a types.Address, tag string) (*big.Int, error) {
 // charged, so the limit is harmless before Profile 1.
 const fundingGasLimit = 250_000
 
+// fundingLanded reports whether a sender's head balance cur shows its
+// funding landed: it has risen above pre, the balance before funding.
+func fundingLanded(pre, cur *big.Int) bool {
+	return pre != nil && cur != nil && cur.Cmp(pre) > 0
+}
+
 func fundingAmounts(senders, perTx int, gasPrice uint64) (*uint256.Int, *big.Int) {
 	perTransferGas := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(gasPrice))
 	fundValBig := new(big.Int).Mul(big.NewInt(int64(perTx+10)), perTransferGas)
@@ -860,6 +866,16 @@ func main() {
 			}
 		}
 		var lastFundHash string
+		// The last sender's balance before its funding: the funding has
+		// landed once the head balance rises above it (a re-run against
+		// already-funded senders must not read the old balance as landed).
+		var lastPre *big.Int
+		if !*skipFunding {
+			if lastPre, err = getBalanceAt(urls[0], addrs[*senders-1], "latest"); err != nil {
+				fmt.Fprintf(os.Stderr, "FATAL: last sender balance read failed: %v\n", err)
+				os.Exit(1)
+			}
+		}
 		// A "nonce too low" on the first funding transaction means the nonce
 		// read above was still stale (or another generator raced this one):
 		// re-read the fleet-wide nonce and start the batch over, up to three
@@ -891,7 +907,7 @@ func main() {
 				break
 			}
 		}
-		// Wait until the last sender is funded (balance > 0), and ABORT if it
+		// Wait until the last sender is funded (its balance rose), and ABORT if it
 		// never happens. The old loop timed out silently and fell through to
 		// the flood, which then offered millions of transactions from unfunded
 		// senders -- 8.88M rejections at 36k/s, wearing the shape of a node
@@ -904,12 +920,17 @@ func main() {
 		} else {
 			fmt.Println("waiting for funding to mine...")
 		}
+		// The senders spend only once their funding is in the head block or
+		// before it, so every spend lands in a LATER block than its funding:
+		// the Profile-1 vote check counts no credit from earlier in the same
+		// block. The faucet's nonces are consecutive, so the last funding
+		// landing means all of them have.
 		for w := 0; !funded && w < *fundTimeout/2; w++ {
 			time.Sleep(2 * time.Second)
 			r, _ := rpcCall(urls[0], "eth_getBalance", []interface{}{addrs[*senders-1].Hex(), "latest"})
 			var h string
 			json.Unmarshal(r, &h)
-			if hexToU64(h) > 0 {
+			if cur, err := hexToBig(h); err == nil && fundingLanded(lastPre, cur) {
 				fmt.Printf("funded after %ds (last sender balance=0x%s)\n", (w+1)*2, strings.TrimPrefix(h, "0x"))
 				funded = true
 				break
