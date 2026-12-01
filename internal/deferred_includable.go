@@ -64,9 +64,9 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 	// The header/body binding stage (deferred_binding.go): the body checked
 	// below is the one the header commits to. Before the applied-block
 	// shortcut too: that one matches the header's hash, not the body.
-	if err := checkDeferredBinding(bc.chainConfig, hdr, blk); err != nil {
+	if reason, err := checkDeferredBinding(bc.chainConfig, hdr, blk); err != nil {
 		if profile1 {
-			err = profile1DeferredRefusal("header_binding", err)
+			err = profile1DeferredRefusal(reason, err)
 		}
 		return true, false, err
 	}

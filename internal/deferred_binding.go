@@ -47,16 +47,31 @@ type deferredBindingRule struct {
 var deferredBindingRules = []deferredBindingRule{
 	{"tx_root", bindTxRoot},
 	{"rewards_root", bindRewardsRoot},
+	{"body_verifiers", bindBodyVerifiers},
+	{"body_zkproof", bindBodyZkProof},
 }
 
-// checkDeferredBinding runs the binding stage. The error names the rule.
-func checkDeferredBinding(cfg *params.ChainConfig, hdr *block.Header, blk block.IBlock) error {
+// checkDeferredBinding runs the binding stage. On a refusal it returns the
+// rule's name (the refusal reason) and an error naming it.
+func checkDeferredBinding(cfg *params.ChainConfig, hdr *block.Header, blk block.IBlock) (string, error) {
 	for _, r := range deferredBindingRules {
 		if err := r.check(cfg, hdr, blk); err != nil {
-			return fmt.Errorf("%w: %s: %w", ErrDeferredBinding, r.name, err)
+			return r.name, fmt.Errorf("%w: %s: %w", ErrDeferredBinding, r.name, err)
 		}
 	}
-	return nil
+	return "", nil
+}
+
+// bindBodyVerifiers: on Profile 1 the body carries no verifiers
+// (checkProfile1BodyVerifiers, which import applies too).
+func bindBodyVerifiers(cfg *params.ChainConfig, _ *block.Header, blk block.IBlock) error {
+	return checkProfile1BodyVerifiers(cfg, blk)
+}
+
+// bindBodyZkProof: on Profile 1 the body carries no ZK proof
+// (checkProfile1BodyZkProof, which import applies too).
+func bindBodyZkProof(cfg *params.ChainConfig, _ *block.Header, blk block.IBlock) error {
+	return checkProfile1BodyZkProof(cfg, blk)
 }
 
 // bindTxRoot: the transactions the node checks are the ones the header's

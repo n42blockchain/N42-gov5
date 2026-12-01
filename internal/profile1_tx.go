@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/params"
 )
@@ -54,6 +55,38 @@ func CheckProfile1Protected(config *params.ChainConfig, t *transaction.Transacti
 		return nil
 	}
 	return ErrProfile1Unprotected
+}
+
+// ErrProfile1BodyVerifiers / ErrProfile1BodyZkProof: a Profile-1 block body
+// carrying verifiers or a ZK proof. Neither field is committed to by the
+// header, so on Profile 1 both must be empty.
+var (
+	ErrProfile1BodyVerifiers = errors.New("profile 1: block body carries verifiers")
+	ErrProfile1BodyZkProof   = errors.New("profile 1: block body carries a zk proof")
+)
+
+// checkProfile1BodyVerifiers refuses, on Profile 1, a body with verifiers
+// (vote check binding stage and ValidateBody).
+func checkProfile1BodyVerifiers(config *params.ChainConfig, b block.IBlock) error {
+	if !config.IsProfile1() || b.Body() == nil {
+		return nil
+	}
+	if n := len(b.Body().Verifier()); n != 0 {
+		return fmt.Errorf("%w: %d", ErrProfile1BodyVerifiers, n)
+	}
+	return nil
+}
+
+// checkProfile1BodyZkProof refuses, on Profile 1, a body with a ZK proof
+// (vote check binding stage and ValidateBody).
+func checkProfile1BodyZkProof(config *params.ChainConfig, b block.IBlock) error {
+	if !config.IsProfile1() || b.Body() == nil {
+		return nil
+	}
+	if n := len(b.Body().ZKProof()); n != 0 {
+		return fmt.Errorf("%w: %d bytes", ErrProfile1BodyZkProof, n)
+	}
+	return nil
 }
 
 // CheckProfile1InitCode refuses, on a Standard Profile 1 chain, a creation
