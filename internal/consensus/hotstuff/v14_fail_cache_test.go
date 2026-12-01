@@ -1,33 +1,16 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// V14-3 of the adopted v1.4 draft (rs 20dc9b60f): a local cache of failed
-// aggregate checks. gov5 has none (verifiedCertCache memoizes successes
-// only); the cache below is test-local.
+// V14-3 of the adopted v1.4 draft (rs 20dc9b60f): the failed-aggregate
+// cache, run against production code (verifiedCertCache.verifyQCCached and
+// its failedAggCache) with the vectors' QCs, keys and five-step sequence.
 
 package hotstuff
 
-import "testing"
-
-type v14FailCache struct {
-	f      *v14Fixture
-	failed map[string]uint64 // key -> view, so entries at or below the lock can be dropped
-	checks int               // aggregate (pairing) checks actually run
-}
-
-func (c *v14FailCache) verify(qc *QuorumCertificate) (ok bool, hit bool) {
-	msg := H2V4VoteSigningMessage(c.f.id, qc.View, qc.BlockHash)
-	k := string(v14FailKey(c.f.setID(), msg, qc))
-	if _, bad := c.failed[k]; bad {
-		return false, true
-	}
-	c.checks++
-	if err := verifyAggregateSignature(qc, c.f.vs, msg, "QC"); err != nil {
-		c.failed[k] = qc.View
-		return false, false
-	}
-	return true, false
-}
+import (
+	"bytes"
+	"testing"
+)
 
 func TestV14DraftFailedAggregateCache(t *testing.T) {
 	f := loadV14Fixture(t)
@@ -45,34 +28,37 @@ func TestV14DraftFailedAggregateCache(t *testing.T) {
 	v14Bytes(t, "good_other_bitmap (gov5 blst)", v14EncQC(t, f.voteQC(20, h20, h20, 1, 2, 3)), v14EncQC(t, *other))
 	v14Bytes(t, "good_same_bitmap (gov5 blst)", v14EncQC(t, f.voteQC(20, h20, h20, 0, 1, 2)), v14EncQC(t, *same))
 
-	c := &v14FailCache{f: f, failed: map[string]uint64{}}
-	step := func(n int, qc *QuorumCertificate, wantOK, wantHit bool, wantChecks int) {
-		t.Helper()
-		before := c.checks
-		ok, hit := c.verify(qc)
-		if ok != wantOK || hit != wantHit || c.checks-before != wantChecks {
-			t.Errorf("step %d: ok=%v hit=%v checks=%d, want ok=%v hit=%v checks=%d",
-				n, ok, hit, c.checks-before, wantOK, wantHit, wantChecks)
-		}
+	// The production key and set_id reproduce the vectors' cache keys.
+	setID, ok := f.vs.SetID()
+	if !ok || !bytes.Equal(setID[:], f.setID()) {
+		t.Fatalf("ValidatorSet.SetID %x, want %x", setID, f.setID())
 	}
-	step(1, bad, false, false, 1)
-	step(2, bad, false, true, 0)
-	step(3, other, true, false, 1)
-	step(4, same, true, false, 1)
-	if len(c.failed) != 1 {
-		t.Errorf("cache holds %d entries, want 1 (only bad)", len(c.failed))
-	}
-	c = &v14FailCache{f: f, failed: map[string]uint64{}} // restart
-	step(5, bad, false, false, 1)
-
-	// gov5 today: every replay of bad costs a pairing check.
-	pc := newVerifiedCertCache(16)
 	msg := H2V4VoteSigningMessage(f.id, 20, h20)
-	before := PairingChecks()
-	for i := 0; i < 3; i++ {
-		if err := pc.verifyQCCached(bad, f.vs, msg, "QC"); err == nil {
-			t.Fatal("bad QC verified")
+	for name, q := range map[string]struct {
+		qc  *QuorumCertificate
+		vec v14QCVector
+	}{"bad": {bad, it.Bad}, "good_other_bitmap": {other, it.GoodOtherBitmap}, "good_same_bitmap": {same, it.GoodSameBitmap}} {
+		k := FailedAggregateKey(setID, msg, q.qc.AggregateSignature, packBoolBitmap(q.qc.Signers))
+		v14Bytes(t, name+" FailedAggregateKey", k[:], v14Hex(t, name+".cache_key", q.vec.CacheKey))
+	}
+
+	// The five-step sequence (1/0/1/1/1 pairing checks).
+	c := newVerifiedCertCache(16)
+	step := func(n int, qc *QuorumCertificate, wantOK bool, wantChecks uint64) {
+		t.Helper()
+		before := PairingChecks()
+		err := c.verifyQCCached(qc, f.vs, msg, "QC")
+		if got := PairingChecks() - before; (err == nil) != wantOK || got != wantChecks {
+			t.Errorf("step %d: ok=%v checks=%d, want ok=%v checks=%d (err %v)", n, err == nil, got, wantOK, wantChecks, err)
 		}
 	}
-	t.Logf("gov5 verifiedCertCache: %d pairing checks for 3 replays of bad (no failure memo)", PairingChecks()-before)
+	step(1, bad, false, 1)  // miss, one check, false, insert
+	step(2, bad, false, 0)  // hit, zero checks
+	step(3, other, true, 1) // miss, one check, true, not inserted
+	step(4, same, true, 1)  // miss, one check, true
+	if n := c.failed.len(); n != 1 {
+		t.Errorf("failed cache holds %d entries, want 1 (only bad)", n)
+	}
+	c = newVerifiedCertCache(16) // restart: in memory only
+	step(5, bad, false, 1)
 }

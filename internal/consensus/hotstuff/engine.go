@@ -256,7 +256,8 @@ type ConsensusEngine struct {
 	viewHint atomic.Uint64
 	// certCache remembers certificates (QC / TC) that verified, so the
 	// copies carried by many timeouts, votes and NewViews cost one pairing
-	// check, not one each (AM22(b), cert_cache.go). Nil caches nothing.
+	// check, not one each (AM22(b), cert_cache.go), and remembers failed
+	// aggregate checks (v1.4 V14-3). Nil caches nothing.
 	certCache *verifiedCertCache
 	// Set once by the adapter before the engine is published or started.
 	// Kept outside epoch snapshots so restart and validator changes retain
@@ -1447,6 +1448,8 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	e.logVoteIntake()
 	e.roundState.AdvanceView(newView)
 	e.viewHint.Store(e.roundState.CurrentView())
+	// V14-3: failed aggregate checks at or below the lock are dead weight.
+	e.certCache.dropFailedAtOrBelow(e.roundState.LockedQC().View)
 	e.resetPacemaker(newView)
 	e.voteCollector = nil
 	e.commitCollector = nil

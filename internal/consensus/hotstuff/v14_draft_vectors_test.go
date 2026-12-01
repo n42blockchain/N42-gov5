@@ -9,10 +9,11 @@
 // gov5's blst wrapper from the draft's key rule and compared, and every
 // accept/refuse result (with the check that refuses it) is replayed.
 //
-// gov5 implements none of V14-1/2/3 yet. The view-report codec and
-// acceptance check (here), the ProposalV2 kind-8 codec and preimage
-// (v14_proposal_v2_test.go) and the failed-check cache
-// (v14_fail_cache_test.go) are test-local, written from the draft's text.
+// gov5 implements V14-3 (FailedAggregateKey, failedAggCache in
+// cert_cache.go; v14_fail_cache_test.go runs it) and the canonical QC/TC
+// decode. The view-report codec and acceptance check (here) and the
+// ProposalV2 kind-8 codec and preimage (v14_proposal_v2_test.go) are still
+// test-local, written from the draft's text.
 
 package hotstuff
 
@@ -309,12 +310,12 @@ func (f *v14Fixture) setID() []byte {
 	return crypto.Keccak256(set)
 }
 
-// v14FailKey: keccak256("N42V14QCFAIL" || set_id || u32 LE len(msg) || msg ||
-// aggregate_signature || signers_bitmap) over the canonical bitmap bytes.
+// v14FailKey is the production V14-3 key (FailedAggregateKey) over the
+// canonical bitmap bytes; the set_id passed in is the test-local one, so
+// TestV14DraftFailedAggregateCache also checks ValidatorSet.SetID.
 func v14FailKey(setID, msg []byte, qc *QuorumCertificate) []byte {
-	return crypto.Keccak256([]byte("N42V14QCFAIL"), setID,
-		binary.LittleEndian.AppendUint32(nil, uint32(len(msg))), msg,
-		qc.AggregateSignature, packBoolBitmap(qc.Signers))
+	k := FailedAggregateKey(types.BytesToHash(setID), msg, qc.AggregateSignature, packBoolBitmap(qc.Signers))
+	return k[:]
 }
 
 // checkQCVector decodes a QC vector with gov5's codec, re-encodes it and
