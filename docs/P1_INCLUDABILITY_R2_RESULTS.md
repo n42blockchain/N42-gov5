@@ -11,9 +11,12 @@ at the same commit. Harness: `TestP1IncludabilityVectorsR2`
 | gov5 base | PASS | FAIL |
 |---|---|---|
 | `test/p1-includability-vectors` 830adf73 (before the slot-5 rule) | 128 | 3: `refuse_body_zkproof` (slot 5, expected) + the two fee-width vectors |
-| merged with `test/p1-includability-vectors` a5322dce (final-rule 9b537ccf: slot-5 absent-only) | **129** | 2: the two fee-width vectors |
+| merged with `test/p1-includability-vectors` a5322dce (final-rule 9b537ccf: slot-5 absent-only) | 129 | 2: the two fee-width vectors |
+| merged with `test/p1-includability-vectors` 03fee42d (final-rule a3e8882a: 128-bit fee check) | **131** | 0 |
 
-Between the two runs only `refuse_body_zkproof` changed (accept -> refuse/body_zkproof at vote and import).
+From the first to the second run only `refuse_body_zkproof` changed (accept -> refuse/body_zkproof at vote and
+import); from the second to the third only the two fee-width vectors (accept -> refuse/tx_decode at vote and import,
+`internal.ErrProfile1FeeWidth`). r1 stays 74/74 on every base.
 Every accept vector imports; no vector passes the vote check and fails the import.
 
 ## What runs
@@ -52,20 +55,17 @@ Harness setup (the vectors leave it to each client):
 
 ## Failures
 
-### `refuse_tx_decode_fee_wider_than_128_bits`, `refuse_tx_decode_fee_near_2_256_over_gas`: gov5 bug (vs. the final rule)
+None on the current base (131/131). Resolved on the way:
 
-Expected `refuse` / `tx_decode`; gov5 accepts at the vote check **and** imports the block.
-The draft (section 3.2, `balance` row) says "A fee field wider than 128 bits is refused earlier, at `tx_decode`
-(every client's decoder holds fees in 128 bits)". gov5's decoder holds them in 256 bits:
-`common/transaction/dynamic_fee_tx.go:34-35` (`GasTipCap`, `GasFeeCap *uint256.Int`), so a 129-bit or
-~2^241 fee cap decodes, and with the vectors' parent balance 2^256 - 1 the worst-case cost fits and execution
-succeeds. The outcome binds, so this is a gov5 gap and a live split: rs refuses the block at decode, gov5 votes
-for and imports it. Not fixed here (no production change). Also a draft wording point: the 128-bit bound sits
-only in the `balance` prose; the `tx_decode` row should state it.
-
-### Slot 5 (`refuse_body_zkproof`)
-
-FAIL before the merge (gov5 accepted: no rule on 830adf73), PASS after it (`ErrProfile1BodyZkProof`).
+- `refuse_tx_decode_fee_wider_than_128_bits`, `refuse_tx_decode_fee_near_2_256_over_gas` (gov5 bug against the
+  final rule, fixed by final-rule a3e8882a). The draft (section 3.2, `balance` row) refuses a fee field wider than
+  128 bits at `tx_decode`; gov5's decoder holds fee caps in 256 bits (`common/transaction/dynamic_fee_tx.go:34-35`,
+  `GasTipCap`, `GasFeeCap *uint256.Int`), so before a3e8882a it accepted both blocks at the vote check and imported
+  them (a live split with rs, which refuses at decode). a3e8882a adds `internal.ErrProfile1FeeWidth` at vote
+  (`deferredTxPlan`), import (`validateBodyTxs`), builder, pool and miner. Draft wording point that remains: the
+  128-bit bound sits only in the `balance` prose; the `tx_decode` row should state it.
+- `refuse_body_zkproof` (slot 5): accepted on 830adf73 (no rule), refused since final-rule 9b537ccf
+  (`internal.ErrProfile1BodyZkProof`).
 
 ## Id mappings added in round 2
 
@@ -80,7 +80,7 @@ FAIL before the merge (gov5 accepted: no rule on 830adf73), PASS after it (`ErrP
 | `tx_root`, `rewards_root`, `rewards_body` | `internal.ErrDeferredBinding` with the rule name; import: "transaction root hash mismatch", `internal.ErrProfile1Rewards` |
 | `body_verifiers` | `internal.ErrProfile1BodyVerifiers`; the RLP decode error in `(block.blockRLP).Verifiers` (rs's 48-byte entry does not decode as gov5's `Verify` struct, so gov5 refuses at decode) |
 | `body_zkproof` | `internal.ErrProfile1BodyZkProof` |
-| `tx_decode` | an RLP decode error outside the header/body fields (from `decodeBlockTxs`) |
+| `tx_decode` | an RLP decode error outside the header/body fields (from `decodeBlockTxs`); `internal.ErrProfile1FeeWidth` (a fee field wider than 128 bits) |
 
 The per-transaction ids keep r1's mapping (`p1InclGov5ID`), repeated as `p1R2TxID`.
 
@@ -98,7 +98,7 @@ go test -count=1 -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ -run Tes
 Schema `n42-p1-includability-vectors-2` or later is accepted. With an override the count pins are off, and every
 mismatch not in `p1R2Known` fails the test and is listed in the log and the table.
 
-## Per-vector table (merged base)
+## Per-vector table (current base)
 
 | # | Vector | Expected | Expected set | gov5 vote | gov5 stage | gov5 import | Result |
 |---|---|---|---|---|---|---|---|
@@ -216,8 +216,8 @@ mismatch not in `p1R2Known` fails the test and is listed in the log and the tabl
 | 112 | `refuse_balance_sum_overflow` | refuse | `balance` | refuse/balance | check | accept | PASS |
 | 113 | `accept_balance_max_fee_u128_max` | accept | - | accept | - | accept | PASS |
 | 114 | `refuse_balance_max_fee_u128_max` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
-| 115 | `refuse_tx_decode_fee_wider_than_128_bits` | refuse | `tx_decode` | accept | - | accept | FAIL (outcome) |
-| 116 | `refuse_tx_decode_fee_near_2_256_over_gas` | refuse | `tx_decode` | accept | - | accept | FAIL (outcome) |
+| 115 | `refuse_tx_decode_fee_wider_than_128_bits` | refuse | `tx_decode` | refuse/tx_decode | check | refuse/tx_decode | PASS |
+| 116 | `refuse_tx_decode_fee_near_2_256_over_gas` | refuse | `tx_decode` | refuse/tx_decode | check | refuse/tx_decode | PASS |
 | 117 | `gov5_shape1_credit_to_fresh_account` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
 | 118 | `gov5_shape2_credit_from_underfunded_type4` | refuse | `balance` | refuse/balance | check | refuse/import | PASS |
 | 119 | `gov5_shape3_credit_to_payee_delegated_in_block` | refuse | `authority_is_sender`, `balance` | refuse/authority_is_sender | check | refuse/import | PASS |
