@@ -53,6 +53,8 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 		if e.importedBlocks[h] {
 			drop[h] = struct{}{}
 		}
+		// Round-1 execution gate: the reverted execution no longer counts.
+		e.forgetExecuted(h)
 	}
 	if len(drop) == 0 {
 		return 0

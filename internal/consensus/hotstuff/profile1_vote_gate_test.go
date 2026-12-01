@@ -94,6 +94,16 @@ func p1NoteHonestHeaderView(e *ConsensusEngine, hash types.Hash) {
 	e.noteProfile1HeaderView(hash, view)
 }
 
+// p1Executed models this node executing hash itself: the executed hook's
+// early notice (Executed, PrePersist), then the post-write durable notice.
+func p1Executed(t *testing.T, e *ConsensusEngine, hash, parent types.Hash) {
+	t.Helper()
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: hash, ParentHash: parent, PrePersist: true, Executed: true}); err != nil {
+		t.Fatalf("executed notice: %v", err)
+	}
+	p1Event(t, e, EventBlockImported, hash, parent)
+}
+
 func p1Votes(ch chan EngineOutput, mt ConsensusMsgType) int {
 	return countOutputs(drainOutputs(ch), OutputSendToValidator, mt)
 }
@@ -125,7 +135,7 @@ func TestProfile1PrepareVoteNeedsTheDeferredCheck(t *testing.T) {
 		t.Fatalf("profile 1 voted on the header alone: %d", n)
 	}
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
-	p1Event(t, e, EventBlockImported, block, parent)
+	p1Executed(t, e, block, parent)
 	if n := p1Votes(ch, MsgVote); n != 0 {
 		t.Fatalf("profile 1 voted on an import without the check: %d", n)
 	}
@@ -163,6 +173,7 @@ func TestProfile1GenesisJustifyRequiresTheGenesisParent(t *testing.T) {
 	if err := p1Deliver(e2, MsgProposal, p1Proposal(setup, p1TestIdentity, 1, block2, GenesisQC(), 1)); err != nil {
 		t.Fatal(err)
 	}
+	p1Executed(t, e2, block2, p1TestIdentity.GenesisHash) // executed locally
 	p1Event(t, e2, EventBlockChecked, block2, p1TestIdentity.GenesisHash)
 	if n := p1Votes(ch2, MsgVote); n != 1 {
 		t.Fatalf("genesis-parent block: %d votes, want 1", n)
@@ -205,6 +216,13 @@ func TestProfile1PrepareVoteWaitsForTheParentImport(t *testing.T) {
 	p1Event(t, e, EventBlockChecked, block, parent)
 	if n := p1Votes(ch, MsgVote); n != 0 {
 		t.Fatalf("voted before the parent imported: %d", n)
+	}
+	// The block's own (early) execution notice cannot arrive before its
+	// parent's import in practice; it is delivered first here to isolate
+	// the parent condition.
+	p1Executed(t, e, block, parent)
+	if n := p1Votes(ch, MsgVote); n != 0 {
+		t.Fatalf("voted on the block's own import before the parent imported: %d", n)
 	}
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
 	if n := p1Votes(ch, MsgVote); n != 1 {

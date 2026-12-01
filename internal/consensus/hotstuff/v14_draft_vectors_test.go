@@ -1,8 +1,10 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Cross-client check of the adopted v1.4 draft (n42-rs docs/V14_SPEC_DRAFT.md
-// at rs commit 20dc9b60f, vectors schema n42-v14-draft-vectors-1): every
+// Cross-client check of the adopted v1.4 draft with the JC and tenure
+// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 958515a15, vectors
+// schema n42-v14-draft-vectors-5, file sha256 f6a42ad9...819b; every refusal
+// carries a check id, matched through gov5's sentinel errors): every
 // vector of testdata/v14_draft_vectors.json is decoded with gov5's own codec,
 // re-encoded byte for byte, its preimages are rebuilt from gov5's H2-v4
 // domain (h2V4Base), its certificates and signatures are regenerated with
@@ -10,15 +12,17 @@
 // accept/refuse result (with the check that refuses it) is replayed.
 //
 // gov5 implements V14-3 (FailedAggregateKey, failedAggCache in
-// cert_cache.go; v14_fail_cache_test.go runs it) and the canonical QC/TC
-// decode. The view-report codec and acceptance check (here) and the
-// ProposalV2 kind-8 codec and preimage (v14_proposal_v2_test.go) are still
-// test-local, written from the draft's text.
+// cert_cache.go; v14_fail_cache_test.go runs it), the canonical QC/TC
+// decode, and V14-1: the view-report codec and acceptance check are gov5's
+// production code (view_report.go). The ProposalV2 kind-8 codec and
+// preimage (v14_proposal_v2_test.go) are test-local, written from the
+// draft's text.
 
 package hotstuff
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -63,9 +67,11 @@ type v14ReportEntry struct {
 	ResponseBody        string  `json:"response_body"`
 	CheckedAgainstNonce string  `json:"checked_against_nonce"`
 	Result              struct {
-		Accept   bool    `json:"accept"`
-		CertView *uint64 `json:"cert_view"`
-		Reason   string  `json:"reason"`
+		Accept   bool            `json:"accept"`
+		CertView *uint64         `json:"cert_view"`
+		Enter    *uint64         `json:"enter"`
+		Reason   string          `json:"reason"`
+		Check    json.RawMessage `json:"check"`
 	} `json:"result"`
 }
 
@@ -96,12 +102,21 @@ type v14Vectors struct {
 	SizeCaps struct {
 		QCBytes         int `json:"qc_bytes"`
 		TCBytes         int `json:"tc_bytes"`
+		JCBytes         int `json:"jc_bytes"`
 		CertCap         int `json:"cert_cap"`
 		ResponseBodyCap int `json:"response_body_cap"`
 		RequestBody     int `json:"request_body"`
 	} `json:"size_caps_4096_validators"`
 
-	Item1 map[string]json.RawMessage `json:"item1_view_report"`
+	Item1   map[string]json.RawMessage `json:"item1_view_report"`
+	Item1T8 map[string]json.RawMessage `json:"item1_view_report_tenure8"`
+	VAT     struct {
+		Fields          []string             `json:"fields"`
+		Rule            string               `json:"rule"`
+		Standard104     [][5]json.RawMessage `json:"standard_10_4"`
+		Tenure1         [][2]uint64          `json:"tenure1"`
+		Tenure8Epoch200 [][2]uint64          `json:"tenure8_epoch200"`
+	} `json:"view_after_timeout"`
 
 	Item2 struct {
 		View                   uint64                `json:"view"`
@@ -181,13 +196,16 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != v14VectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s (rs fc80d6a48)", sum, v14VectorsSHA256)
+	}
 	f := &v14Fixture{}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f.v); err != nil {
 		t.Fatalf("decode vectors: %v", err)
 	}
-	if f.v.Schema != "n42-v14-draft-vectors-1" {
+	if f.v.Schema != "n42-v14-draft-vectors-5" {
 		t.Fatalf("schema %q", f.v.Schema)
 	}
 	f.id = H2V4ChainIdentity{ChainID: f.v.ChainID, GenesisHash: v14Hash(t, "genesis_hash", f.v.GenesisHash)}
@@ -212,6 +230,10 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	f.vs = NewValidatorSet(infos, 1)
 	return f
 }
+
+// v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
+// adopted (schema 5, check ids; rs 958515a15).
+const v14VectorsSHA256 = "63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -365,12 +387,8 @@ func TestV14DraftCommonInputs(t *testing.T) {
 
 const (
 	v14PhaseProposalV2 byte = 6
-	v14PhaseViewReport byte = 7
-	v14ReportFixed          = 1 + 4 + 8 + 1 + 32 + 4 + 96 // 146
-	v14ReportBodyCap        = 1438
-	v14KindQCVote      byte = 1
-	v14KindQCCommit    byte = 2
-	v14KindTC          byte = 3
+	v14ReportFixed          = ViewReportFixed
+	v14ReportBodyCap        = ViewReportBodyCap
 )
 
 // TestV14DraftSizeCaps recomputes the caps at 4,096 validators with gov5's
@@ -388,165 +406,54 @@ func TestV14DraftSizeCaps(t *testing.T) {
 	maxQC := QuorumCertificate{View: ^uint64(0), BlockHash: ff, AggregateSignature: bytes.Repeat([]byte{0xff}, 96), Signers: all}
 	qcBytes := v14EncQC(t, maxQC)
 	tcBytes := v14EncTC(t, TimeoutCertificate{View: ^uint64(0), AggregateSignature: bytes.Repeat([]byte{0xff}, 96), Signers: all, HighQC: maxQC})
+	// The largest JC: f + 1 = 1,366 entries at 4,096 members, all views
+	// distinct (one group each).
+	need := JCEntriesFor(MaxValidators)
+	maxJC := &JoinCertificate{AggregateSignature: bytes.Repeat([]byte{0xff}, 96)}
+	for i := 0; i < need; i++ {
+		maxJC.Entries = append(maxJC.Entries, JoinCertEntry{Signer: ValidatorIndex(i), View: ViewNumber(i + 1)})
+	}
+	jcBytes, err := EncodeJC(maxJC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certCap := max(len(qcBytes), len(tcBytes), len(jcBytes))
 	c := f.v.SizeCaps
-	if len(qcBytes) != c.QCBytes || len(tcBytes) != c.TCBytes || c.CertCap != len(tcBytes) ||
-		c.ResponseBodyCap != v14ReportFixed+len(tcBytes) || c.ResponseBodyCap != v14ReportBodyCap || c.RequestBody != 32 {
-		t.Errorf("size caps: file qc %d tc %d cert %d body %d request %d; gov5 computes qc %d tc %d body %d",
-			c.QCBytes, c.TCBytes, c.CertCap, c.ResponseBodyCap, c.RequestBody, len(qcBytes), len(tcBytes), v14ReportFixed+len(tcBytes))
+	if need != 1366 || len(jcBytes) != ViewReportJCCap {
+		t.Errorf("JC at 4,096: %d entries, %d bytes; gov5 cap %d", need, len(jcBytes), ViewReportJCCap)
+	}
+	if len(qcBytes) != c.QCBytes || len(tcBytes) != c.TCBytes || len(jcBytes) != c.JCBytes || c.CertCap != certCap ||
+		c.ResponseBodyCap != v14ReportFixed+certCap || c.ResponseBodyCap != v14ReportBodyCap || c.RequestBody != 32 {
+		t.Errorf("size caps: file qc %d tc %d jc %d cert %d body %d request %d; gov5 computes qc %d tc %d jc %d body %d",
+			c.QCBytes, c.TCBytes, c.JCBytes, c.CertCap, c.ResponseBodyCap, c.RequestBody,
+			len(qcBytes), len(tcBytes), len(jcBytes), v14ReportFixed+certCap)
 	}
 }
 
 // ---------------------------------------------------------------------------
-// V14-1: signed view report (test-local codec and acceptance check)
+// V14-1: signed view report (production codec and acceptance check,
+// view_report.go)
 // ---------------------------------------------------------------------------
 
-type v14ViewReport struct {
-	Version byte
-	Member  uint32
-	VM      uint64
-	Kind    byte
-	Changes types.Hash
-	Cert    []byte
-	Sig     []byte
-}
-
-// The requester's checks (draft "Requester", 1-5). The check number also
-// decides peer scoring: 1, 3 and 4 penalise like one gossip Reject; 2 and 5
-// drop without penalty.
-var (
-	errV14Decode = errors.New("check 1: decode")
-	errV14Member = errors.New("check 2: not a member, or this node")
-	errV14Sig    = errors.New("check 3: signature")
-	errV14Cert   = errors.New("check 4: certificate")
-	errV14Bound  = errors.New("check 5: bound")
-)
-
-func decodeV14ViewReport(b []byte) (*v14ViewReport, error) {
-	if len(b) > v14ReportBodyCap {
-		return nil, fmt.Errorf("%w: body %d bytes above the cap %d", errV14Decode, len(b), v14ReportBodyCap)
-	}
-	if len(b) < v14ReportFixed {
-		return nil, fmt.Errorf("%w: truncated", errV14Decode)
-	}
-	r := &v14ViewReport{
-		Version: b[0],
-		Member:  binary.LittleEndian.Uint32(b[1:5]),
-		VM:      binary.LittleEndian.Uint64(b[5:13]),
-		Kind:    b[13],
-	}
-	if r.Version != 1 {
-		return nil, fmt.Errorf("%w: version %d", errV14Decode, r.Version)
-	}
-	copy(r.Changes[:], b[14:46])
-	n := uint64(binary.LittleEndian.Uint32(b[46:50]))
-	switch want := 50 + n + 96; {
-	case uint64(len(b)) < want:
-		return nil, fmt.Errorf("%w: truncated", errV14Decode)
-	case uint64(len(b)) > want:
-		return nil, fmt.Errorf("%w: trailing bytes", errV14Decode)
-	}
-	r.Cert = append([]byte(nil), b[50:50+n]...)
-	r.Sig = append([]byte(nil), b[50+n:]...)
-	return r, nil
-}
-
-func (r *v14ViewReport) encode() []byte {
-	out := []byte{r.Version}
-	out = binary.LittleEndian.AppendUint32(out, r.Member)
-	out = binary.LittleEndian.AppendUint64(out, r.VM)
-	out = append(out, r.Kind)
-	out = append(out, r.Changes[:]...)
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(r.Cert)))
-	out = append(out, r.Cert...)
-	return append(out, r.Sig...)
-}
-
-// v14ViewReportPreimage: base(7, v_m) || "N42VIEWRPT" || nonce ||
-// keccak256(cert_kind || changes_hash || cert), 130 bytes.
 func v14ViewReportPreimage(id H2V4ChainIdentity, nonce types.Hash, vm uint64, kind byte, changes types.Hash, cert []byte) []byte {
-	msg := h2V4Base(id, v14PhaseViewReport, vm, 10+32+32)
-	msg = append(msg, "N42VIEWRPT"...)
-	msg = append(msg, nonce[:]...)
-	return append(msg, crypto.Keccak256([]byte{kind}, changes[:], cert)...)
+	return ViewReportPreimage(id, nonce, vm, kind, changes, cert)
 }
 
-func (f *v14Fixture) signReport(signer int, nonce types.Hash, member uint32, vm uint64, kind byte, changes types.Hash, cert []byte) *v14ViewReport {
-	return &v14ViewReport{
+func (f *v14Fixture) signReport(signer int, nonce types.Hash, member uint32, vm uint64, kind byte, changes types.Hash, cert []byte) *ViewReport {
+	return &ViewReport{
 		Version: 1, Member: member, VM: vm, Kind: kind, Changes: changes, Cert: cert,
-		Sig: f.sks[signer].Sign(v14ViewReportPreimage(f.id, nonce, vm, kind, changes, cert)).Marshal(),
+		Sig: f.sks[signer].Sign(ViewReportPreimage(f.id, nonce, vm, kind, changes, cert)).Marshal(),
 	}
 }
 
-// checkViewReport applies the requester's checks 1-5 and returns the
+// checkViewReport runs the production checks 1-5 and returns the
 // certificate view the reply contributes to W0.
 func (f *v14Fixture) checkViewReport(body []byte, nonce types.Hash, self uint32) (uint64, error) {
-	r, err := decodeV14ViewReport(body)
+	rep, err := VerifyViewReport(body, nonce, ValidatorIndex(self), f.id, f.vs, EnterRule{})
 	if err != nil {
 		return 0, err
 	}
-	if r.Member >= f.vs.Len() || r.Member == self {
-		return 0, errV14Member
-	}
-	pk, err := f.vs.GetPublicKey(ValidatorIndex(r.Member))
-	if err != nil {
-		return 0, errV14Member
-	}
-	if !VerifyBLSSignature(r.Sig, pk, v14ViewReportPreimage(f.id, nonce, r.VM, r.Kind, r.Changes, r.Cert)) {
-		return 0, errV14Sig
-	}
-	var certView uint64
-	switch r.Kind {
-	case v14KindQCVote, v14KindQCCommit:
-		qc, err := DecodeQC(r.Cert)
-		if err != nil {
-			return 0, fmt.Errorf("%w: decode: %v", errV14Cert, err)
-		}
-		if enc, err := EncodeQC(qc); err != nil || !bytes.Equal(enc, r.Cert) {
-			return 0, fmt.Errorf("%w: non-canonical QC bytes", errV14Cert)
-		}
-		if r.Kind == v14KindQCVote && r.Changes != (types.Hash{}) {
-			return 0, fmt.Errorf("%w: changes_hash must be zero for kind 1", errV14Cert)
-		}
-		switch {
-		case qc.View == 0:
-			if r.Kind != v14KindQCVote || !v14IsGenesisQC(qc) {
-				return 0, fmt.Errorf("%w: view-0 certificate is not the kind-1 genesis QC", errV14Cert)
-			}
-		case r.Kind == v14KindQCVote:
-			if err := verifyAggregateSignature(qc, f.vs, H2V4VoteSigningMessage(f.id, qc.View, qc.BlockHash), "QC"); err != nil {
-				return 0, fmt.Errorf("%w: %v", errV14Cert, err)
-			}
-		default:
-			if err := verifyAggregateSignature(qc, f.vs, H2V4CommitSigningMessage(f.id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
-				return 0, fmt.Errorf("%w: %v", errV14Cert, err)
-			}
-		}
-		certView = qc.View
-	case v14KindTC:
-		tc, err := decodeTC(r.Cert)
-		if err != nil {
-			return 0, fmt.Errorf("%w: decode: %v", errV14Cert, err)
-		}
-		if enc, err := encodeTC(tc); err != nil || !bytes.Equal(enc, r.Cert) {
-			return 0, fmt.Errorf("%w: non-canonical TC bytes", errV14Cert)
-		}
-		if err := verifyTCAgainstMessage(tc, f.vs, H2V4TimeoutSigningMessage(f.id, tc.View)); err != nil {
-			return 0, fmt.Errorf("%w: TC aggregate: %v", errV14Cert, err)
-		}
-		if tc.HighQC.View >= tc.View {
-			return 0, fmt.Errorf("%w: high_qc.view %d >= tc.view %d", errV14Cert, tc.HighQC.View, tc.View)
-		}
-		if err := f.verifyEmbedded(&tc.HighQC, r.Changes); err != nil {
-			return 0, fmt.Errorf("%w: TC HighQC: %v", errV14Cert, err)
-		}
-		certView = tc.View
-	default:
-		return 0, fmt.Errorf("%w: cert_kind %d", errV14Cert, r.Kind)
-	}
-	if certView+1 < r.VM {
-		return 0, fmt.Errorf("%w: %d + 1 < %d", errV14Bound, certView, r.VM)
-	}
-	return certView, nil
+	return rep.CertView, nil
 }
 
 // v14RsCheck maps n42-rs's refusal reason (check_report in the generator)
@@ -555,16 +462,64 @@ func v14RsCheck(reason string) error {
 	switch {
 	case strings.HasPrefix(reason, "body "), reason == "truncated", strings.HasPrefix(reason, "version "),
 		reason == "trailing bytes":
-		return errV14Decode
+		return ErrViewReportDecode
 	case reason == "not a member":
-		return errV14Member
+		return ErrViewReportMember
 	case reason == "signature", reason == "bad signature encoding":
-		return errV14Sig
+		return ErrViewReportSig
 	case strings.HasPrefix(reason, "bound: "):
-		return errV14Bound
+		return ErrViewReportBound
 	default: // cert: ..., non-canonical, changes_hash, certificate, TC ..., cert_kind
-		return errV14Cert
+		return ErrViewReportCert
 	}
+}
+
+// v14CheckIDs maps gov5's refusal sentinels to the draft's check ids
+// (schema 5, n42-rs Refusal::check), most specific first.
+var v14CheckIDs = []struct {
+	err error
+	id  string
+}{
+	{ErrViewReportOverCap, "over_cap"}, {ErrViewReportBodyLength, "body_length"}, {ErrViewReportVersion, "version"},
+	{ErrViewReportMember, "non_member"}, {ErrViewReportSig, "signature"},
+	{ErrViewReportUnknownKind, "unknown_kind"}, {ErrViewReportChangesHash, "changes_hash"},
+	{ErrViewReportCertEncoding, "cert_encoding"}, {ErrViewReportQCAggregate, "qc_aggregate"},
+	{ErrViewReportTCAggregate, "tc_aggregate"}, {ErrViewReportTCHighQC, "tc_high_qc"},
+	{ErrJCTruncated, "jc_length"}, {ErrJCTrailing, "jc_length"}, {ErrJCNoGroup, "jc_no_group"},
+	{ErrJCEmptyGroup, "jc_empty_group"}, {ErrJCViewsOrder, "jc_view_order"}, {ErrJCSignersOrder, "jc_signer_order"},
+	{ErrJCDuplicate, "jc_duplicate"}, {ErrJCCount, "jc_count"}, {ErrJCNonMember, "jc_non_member"},
+	{ErrJCViewZero, "jc_view_zero"}, {ErrJCAggregate, "jc_aggregate"},
+	{ErrViewReportBound, "bound"},
+}
+
+// v14CheckID is the check id of a refusal ("" for none).
+func v14CheckID(err error) string {
+	for _, c := range v14CheckIDs {
+		if errors.Is(err, c.err) {
+			return c.id
+		}
+	}
+	return ""
+}
+
+// v14CheckMatches reports whether id is the file's check: one id, or one of
+// the sorted set of ids that all fail on that input.
+func v14CheckMatches(t *testing.T, check json.RawMessage, id string) bool {
+	t.Helper()
+	var one string
+	if json.Unmarshal(check, &one) == nil {
+		return one == id
+	}
+	var set []string
+	if err := json.Unmarshal(check, &set); err != nil || len(set) == 0 {
+		t.Fatalf("check %s: %v", check, err)
+	}
+	for _, c := range set {
+		if c == id {
+			return true
+		}
+	}
+	return false
 }
 
 // v14ReportExpect is what gov5 rebuilds independently for a report entry:
@@ -608,6 +563,7 @@ func TestV14DraftViewReport(t *testing.T) {
 		t.Errorf("genesis QC: expected 52 bytes, gov5 encodes %d", len(genesis))
 	}
 	tc3g := v14EncTC(t, f.timeoutCert(3, GenesisQC(), 1, 2, 3))
+	tc0g := v14EncTC(t, f.timeoutCert(0, GenesisQC(), 1, 2, 3))
 	commit40 := v14EncQC(t, f.commitQC(40, h40, changes40, 0, 1, 2))
 	var zero types.Hash
 
@@ -618,6 +574,7 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_low_qc":                       {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b},
 		"accept_tc":                           {signer: 1, member: 1, vm: 41, kind: 3, cert: tc40},
 		"refuse_tc_relabelled_as_qc":          {signer: 1, member: 1, vm: 41, kind: 1, cert: tc40, sigKind: 3},
+		"refuse_tc_view_0":                    {signer: 3, member: 3, vm: 1, kind: 3, cert: tc0g},
 		"refuse_low_tc":                       {signer: 1, member: 1, vm: 41, kind: 3, cert: tc39},
 		"accept_genesis_qc":                   {signer: 0, member: 0, vm: 0, kind: 1, cert: genesis},
 		"refuse_genesis_qc_v_m_2":             {signer: 0, member: 0, vm: 2, kind: 1, cert: genesis},
@@ -626,8 +583,30 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_commit_qc_wrong_changes_hash": {signer: 3, member: 3, vm: 41, kind: 2, changes: v14Keccak("n42-v14-vector-other-changes"), cert: commit40},
 		"refuse_kind1_nonzero_changes_hash":   {signer: 2, member: 2, vm: 41, kind: 1, changes: changes40, cert: qc40},
 		"refuse_unknown_kind":                 {signer: 2, member: 2, vm: 41, kind: 4, cert: qc40},
+		"refuse_unknown_kind_5":               {signer: 2, member: 2, vm: 41, kind: 5, cert: qc40},
 	}
-	accept := f.signReport(2, nonce, 2, 41, 1, zero, qc40).encode()
+	// Kind 4 (JC): m = 2, v_m 41, f + 1 = 2 at n = 4. The canonical ones
+	// come from gov5's FormJC + EncodeJC; the refusals that no canonical
+	// encoder writes from f.jcGroups.
+	mixed := f.jc(t, [2]int{1, 41}, [2]int{3, 43})
+	both41 := f.jcAggregate([2]int{1, 41}, [2]int{3, 41})
+	jcSigned := map[string][]byte{
+		"accept_jc_mixed_views":           mixed,
+		"accept_jc_one_view":              f.jc(t, [2]int{0, 41}, [2]int{3, 41}),
+		"refuse_jc_f_signers":             f.jc(t, [2]int{1, 41}),
+		"refuse_jc_duplicate_signer":      v14JCGroups([]v14JCGroup{{41, []uint16{1}}, {43, []uint16{1}}}, f.jcAggregate([2]int{1, 41}, [2]int{1, 43})),
+		"refuse_jc_non_ascending_signers": v14JCGroups([]v14JCGroup{{41, []uint16{3, 1}}}, both41),
+		"refuse_jc_views_not_ascending":   v14JCGroups([]v14JCGroup{{43, []uint16{3}}, {41, []uint16{1}}}, mixed[len(mixed)-96:]),
+		"refuse_jc_empty_group":           v14JCGroups([]v14JCGroup{{41, []uint16{1, 3}}, {43, nil}}, both41),
+		"refuse_jc_bound":                 f.jc(t, [2]int{1, 40}, [2]int{3, 42}),
+		"refuse_jc_bad_aggregate":         v14JCGroups([]v14JCGroup{{41, []uint16{1}}, {43, []uint16{3}}}, f.jcAggregate([2]int{1, 41}, [2]int{3, 42})),
+		"refuse_jc_view_0":                v14JCGroups([]v14JCGroup{{0, []uint16{0, 3}}}, f.jcAggregate([2]int{0, 41}, [2]int{3, 41})),
+		"refuse_jc_signer_not_a_member":   v14JCGroups([]v14JCGroup{{41, []uint16{0, 4}}}, f.jcAggregate([2]int{0, 41}, [2]int{3, 41})),
+	}
+	for name, cert := range jcSigned {
+		signed[name] = v14ReportExpect{signer: 2, member: 2, vm: 41, kind: ViewReportKindJC, cert: cert}
+	}
+	accept := f.signReport(2, nonce, 2, 41, 1, zero, qc40).Encode()
 	overCert := append(append([]byte(nil), qc40...), make([]byte, f.v.SizeCaps.CertCap+1-len(qc40))...)
 	padded := append([]byte(nil), qc40...)
 	padded[len(padded)-1] |= 0x80 // bitmap count 4: bit 7 is padding
@@ -636,8 +615,8 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_version_2":          append([]byte{2}, accept[1:]...),
 		"refuse_truncated":          accept[:len(accept)-1],
 		"refuse_trailing_byte":      append(append([]byte(nil), accept...), 0),
-		"refuse_over_cap":           f.signReport(2, nonce, 2, 41, 1, zero, overCert).encode(),
-		"refuse_bitmap_padding_bit": f.signReport(2, nonce, 2, 41, 1, zero, padded).encode(),
+		"refuse_over_cap":           f.signReport(2, nonce, 2, 41, 1, zero, overCert).Encode(),
+		"refuse_bitmap_padding_bit": f.signReport(2, nonce, 2, 41, 1, zero, padded).Encode(),
 	}
 
 	var names []string
@@ -683,13 +662,13 @@ func TestV14DraftViewReport(t *testing.T) {
 				}
 				sig := f.sks[exp.signer].Sign(v14ViewReportPreimage(f.id, nonce, exp.vm, sigKind, exp.changes, sigCert)).Marshal()
 				v14Bytes(t, "signature (gov5 blst)", sig, v14Hex(t, "signature", e.Signature))
-				rep := &v14ViewReport{Version: 1, Member: exp.member, VM: exp.vm, Kind: exp.kind, Changes: exp.changes, Cert: exp.cert, Sig: sig}
-				v14Bytes(t, "response_body (test codec)", rep.encode(), body)
-				got, err := decodeV14ViewReport(body)
+				rep := &ViewReport{Version: 1, Member: exp.member, VM: exp.vm, Kind: exp.kind, Changes: exp.changes, Cert: exp.cert, Sig: sig}
+				v14Bytes(t, "response_body (test codec)", rep.Encode(), body)
+				got, err := DecodeViewReport(body)
 				if err != nil {
 					t.Fatalf("decode body: %v", err)
 				}
-				v14Bytes(t, "response_body round trip", got.encode(), body)
+				v14Bytes(t, "response_body round trip", got.Encode(), body)
 			} else {
 				v14Bytes(t, "response_body (rebuilt by gov5)", body, raw[name])
 				if name == "refuse_wrong_nonce" {
@@ -714,6 +693,10 @@ func TestV14DraftViewReport(t *testing.T) {
 				t.Errorf("result: expected refusal (%q), gov5 accepted (view %d)", e.Result.Reason, view)
 			} else if !errors.Is(err, want) {
 				t.Errorf("result: rs refuses at %v (%q), gov5 at: %v", want, e.Result.Reason, err)
+			} else if strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasSuffix(err.Error(), e.Result.Reason) {
+				t.Errorf("result: rs refuses the JC with %q, gov5 with: %v", e.Result.Reason, err)
+			} else if id := v14CheckID(err); !v14CheckMatches(t, e.Result.Check, id) {
+				t.Errorf("result: rs check %s, gov5 refuses at %q: %v", e.Result.Check, id, err)
 			} else {
 				t.Logf("refused at %v (rs: %q)", err, e.Result.Reason)
 			}
@@ -722,7 +705,7 @@ func TestV14DraftViewReport(t *testing.T) {
 	t.Logf("item1: %d accepted, %d refused", accepts, refuses)
 
 	// gov5-only extras. A node never counts its own reply.
-	if _, err := f.checkViewReport(accept, nonce, 2); !errors.Is(err, errV14Member) {
+	if _, err := f.checkViewReport(accept, nonce, 2); !errors.Is(err, ErrViewReportMember) {
 		t.Errorf("own reply: expected check 2, got %v", err)
 	}
 	// gov5's codec refuses a padding-bit or trailing-byte QC at decode, as
@@ -734,12 +717,12 @@ func TestV14DraftViewReport(t *testing.T) {
 	if _, err := DecodeQC(trail); !errors.Is(err, sync_pb.ErrTrailingBytes) {
 		t.Errorf("gov5 DecodeQC on a cert with a trailing byte: %v, want ErrTrailingBytes", err)
 	}
-	if _, err := f.checkViewReport(f.signReport(2, nonce, 2, 41, 1, zero, trail).encode(), nonce, 99); !errors.Is(err, errV14Cert) {
+	if _, err := f.checkViewReport(f.signReport(2, nonce, 2, 41, 1, zero, trail).Encode(), nonce, 99); !errors.Is(err, ErrViewReportCert) {
 		t.Errorf("trailing-byte cert signed by m: expected check 4, got %v", err)
 	}
 	// The in-memory [0,0] genesis bitmap is not canonical.
 	g00 := append(append([]byte(nil), genesis[:len(genesis)-4]...), 2, 0, 0, 0, 0, 0)
-	if _, err := f.checkViewReport(f.signReport(0, nonce, 0, 0, 1, zero, g00).encode(), nonce, 99); !errors.Is(err, errV14Cert) {
+	if _, err := f.checkViewReport(f.signReport(0, nonce, 0, 0, 1, zero, g00).Encode(), nonce, 99); !errors.Is(err, ErrViewReportCert) {
 		t.Errorf("genesis QC with a [0,0] bitmap: expected check 4, got %v", err)
 	}
 	// The TC bytes are exactly NewView.timeout_certificate in gov5's codec,
@@ -754,4 +737,54 @@ func TestV14DraftViewReport(t *testing.T) {
 	if err != nil || !bytes.Contains(nvWire, append(binary.LittleEndian.AppendUint32(nil, uint32(len(tc40))), tc40...)) {
 		t.Errorf("tc_ssz is not the length-prefixed TC field of a gov5 NewView: %v", err)
 	}
+}
+
+// jcAggregate aggregates each (signer, view) entry's Timeout signature over
+// base(4, view), in the given order.
+func (f *v14Fixture) jcAggregate(entries ...[2]int) []byte {
+	sigs := make([]common.Signature, 0, len(entries))
+	for _, e := range entries {
+		sigs = append(sigs, f.sks[e[0]].Sign(H2V4TimeoutSigningMessage(f.id, ViewNumber(e[1]))))
+	}
+	return bls.AggregateSignatures(sigs).Marshal()
+}
+
+// jc builds a canonical JC from (signer, view) entries with gov5's FormJC
+// (the signatures aggregated as they are) and EncodeJC.
+func (f *v14Fixture) jc(t *testing.T, entries ...[2]int) []byte {
+	t.Helper()
+	timeouts := make([]*TimeoutMessage, 0, len(entries))
+	for _, e := range entries {
+		timeouts = append(timeouts, &TimeoutMessage{
+			View: ViewNumber(e[1]), Sender: ValidatorIndex(e[0]),
+			Signature: f.sks[e[0]].Sign(H2V4TimeoutSigningMessage(f.id, ViewNumber(e[1]))).Marshal(),
+		})
+	}
+	jc, err := FormJC(timeouts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := EncodeJC(jc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+type v14JCGroup struct {
+	view    uint64
+	signers []uint16
+}
+
+// v14JCGroups writes groups in the order given (refusal vectors).
+func v14JCGroups(groups []v14JCGroup, aggregate []byte) []byte {
+	out := binary.LittleEndian.AppendUint16(nil, uint16(len(groups)))
+	for _, g := range groups {
+		out = binary.LittleEndian.AppendUint64(out, g.view)
+		out = binary.LittleEndian.AppendUint16(out, uint16(len(g.signers)))
+		for _, s := range g.signers {
+			out = binary.LittleEndian.AppendUint16(out, s)
+		}
+	}
+	return append(out, aggregate...)
 }

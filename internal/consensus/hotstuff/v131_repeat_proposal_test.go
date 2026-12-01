@@ -33,6 +33,7 @@ func TestV131RepeatProposalKeepsFirstJustify(t *testing.T) {
 		t.Fatalf("justify after the repeat: block %x view %d, want the first (%x, %d)", jb[:2], jv, parent[:2], v-2)
 	}
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
+	p1Executed(t, e, blk, parent) // executed locally
 	p1Event(t, e, EventBlockChecked, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("votes for the block extending the first justify: %d, want 1", n)
