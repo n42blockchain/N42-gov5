@@ -100,9 +100,18 @@ var (
 	ErrViewReportCert   = errors.New("view report check 4: certificate")
 	ErrViewReportBound  = errors.New("view report check 5: bound")
 
-	// Finer refusal kinds, wrapped inside the check errors above.
-	ErrViewReportOverCap     = errors.New("over the body cap")
-	ErrViewReportUnknownKind = errors.New("unknown cert_kind")
+	// Finer refusal kinds, wrapped inside the check errors above, one per
+	// check id of the draft (schema 5): a caller maps a refusal to its id
+	// by errors.Is. The JC's own are in join_cert.go.
+	ErrViewReportOverCap      = errors.New("over the body cap")
+	ErrViewReportBodyLength   = errors.New("body length")
+	ErrViewReportVersion      = errors.New("version")
+	ErrViewReportUnknownKind  = errors.New("unknown cert_kind")
+	ErrViewReportChangesHash  = errors.New("changes_hash")
+	ErrViewReportCertEncoding = errors.New("certificate encoding")
+	ErrViewReportQCAggregate  = errors.New("QC aggregate")
+	ErrViewReportTCAggregate  = errors.New("TC aggregate")
+	ErrViewReportTCHighQC     = errors.New("TC HighQC")
 )
 
 // ViewReportPenalizes reports whether a refusal counts against the peer that
@@ -129,7 +138,7 @@ func DecodeViewReport(b []byte) (*ViewReport, error) {
 		return nil, fmt.Errorf("%w: %w: body %d bytes above the cap %d", ErrViewReportDecode, ErrViewReportOverCap, len(b), ViewReportBodyCap)
 	}
 	if len(b) < ViewReportFixed {
-		return nil, fmt.Errorf("%w: truncated", ErrViewReportDecode)
+		return nil, fmt.Errorf("%w: %w: truncated", ErrViewReportDecode, ErrViewReportBodyLength)
 	}
 	r := &ViewReport{
 		Version: b[0],
@@ -138,15 +147,15 @@ func DecodeViewReport(b []byte) (*ViewReport, error) {
 		Kind:    b[13],
 	}
 	if r.Version != ViewReportVersion {
-		return nil, fmt.Errorf("%w: version %d", ErrViewReportDecode, r.Version)
+		return nil, fmt.Errorf("%w: %w %d", ErrViewReportDecode, ErrViewReportVersion, r.Version)
 	}
 	copy(r.Changes[:], b[14:46])
 	n := uint64(binary.LittleEndian.Uint32(b[46:50]))
 	switch want := 50 + n + 96; {
 	case uint64(len(b)) < want:
-		return nil, fmt.Errorf("%w: truncated", ErrViewReportDecode)
+		return nil, fmt.Errorf("%w: %w: truncated", ErrViewReportDecode, ErrViewReportBodyLength)
 	case uint64(len(b)) > want:
-		return nil, fmt.Errorf("%w: trailing bytes", ErrViewReportDecode)
+		return nil, fmt.Errorf("%w: %w: trailing bytes", ErrViewReportDecode, ErrViewReportBodyLength)
 	}
 	r.Cert = append([]byte(nil), b[50:50+n]...)
 	r.Sig = append([]byte(nil), b[50+n:]...)
@@ -260,23 +269,23 @@ var viewReportCertKinds = map[byte]viewReportCertVerifier{
 func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	qc, err := decodeCanonicalQC(r.Cert)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrViewReportCertEncoding, err)
 	}
 	if r.Kind == ViewReportKindQCVote && r.Changes != (types.Hash{}) {
-		return errors.New("changes_hash must be zero for kind 1")
+		return fmt.Errorf("%w must be zero for kind 1", ErrViewReportChangesHash)
 	}
 	switch {
 	case qc.View == 0:
 		if r.Kind != ViewReportKindQCVote || !isCanonicalGenesisQC(qc) {
-			return errors.New("view-0 certificate is not the kind-1 genesis QC")
+			return fmt.Errorf("%w: view-0 certificate is not the kind-1 genesis QC", ErrViewReportQCAggregate)
 		}
 	case r.Kind == ViewReportKindQCVote:
 		if err := verifyAggregateSignature(qc, vs, H2V4VoteSigningMessage(id, qc.View, qc.BlockHash), "QC"); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrViewReportQCAggregate, err)
 		}
 	default:
 		if err := verifyAggregateSignature(qc, vs, H2V4CommitSigningMessage(id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrViewReportQCAggregate, err)
 		}
 	}
 	out.QC, out.CertView = qc, qc.View
@@ -289,19 +298,17 @@ func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	tc, err := decodeCanonicalTC(r.Cert)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrViewReportCertEncoding, err)
 	}
 	if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
-		return fmt.Errorf("TC aggregate: %v", err)
+		return fmt.Errorf("%w: %v", ErrViewReportTCAggregate, err)
 	}
-	if tc.View == 0 {
-		return errors.New("TC of view 0")
-	}
+	// A TC of view 0 fails here too: its HighQC cannot be below it.
 	if tc.HighQC.View >= tc.View {
-		return fmt.Errorf("high_qc.view %d >= tc.view %d", tc.HighQC.View, tc.View)
+		return fmt.Errorf("%w: high_qc.view %d >= tc.view %d", ErrViewReportTCHighQC, tc.HighQC.View, tc.View)
 	}
 	if err := verifyViewReportEmbeddedQC(id, vs, &tc.HighQC, r.Changes); err != nil {
-		return fmt.Errorf("TC HighQC: %v", err)
+		return fmt.Errorf("%w: %v", ErrViewReportTCHighQC, err)
 	}
 	out.TC, out.CertView = tc, tc.View
 	return nil
@@ -313,7 +320,7 @@ func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 // min(view_i) >= v_m.
 func verifyViewReportJC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	if r.Changes != (types.Hash{}) {
-		return errors.New("changes_hash must be zero for kind 4")
+		return fmt.Errorf("%w must be zero for kind 4", ErrViewReportChangesHash)
 	}
 	jc, err := DecodeJC(r.Cert, int(vs.Len()))
 	if err != nil {
