@@ -14,6 +14,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal/replay"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -35,6 +36,7 @@ var replayV2AuditCommand = &cli.Command{
 		&cli.Uint64Flag{Name: "to", Usage: "Last block to audit (0 = head)"},
 		&cli.IntFlag{Name: "workers", Usage: "Concurrent auditors, each on its own block range", Value: 1},
 		&cli.Uint64Flag{Name: "chunk", Usage: "Blocks per audit range", Value: 20000},
+		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "Also check the head state: every plain account and slot a live QMDB leaf with the same bytes, every leaf covered (loads the QMDB tree into memory)", Value: true},
 	},
 	Action: runReplayV2Audit,
 }
@@ -154,8 +156,23 @@ func runReplayV2Audit(cliCtx *cli.Context) error {
 	if firstErr != nil {
 		return firstErr
 	}
+	plainQMDB := "plain/QMDB not checked"
+	if cliCtx.Bool("verify-plain-qmdb") {
+		var report *snapshotjoin.PlainQMDBReport
+		if err := db.View(context.Background(), func(tx kv.Tx) error {
+			var err error
+			report, err = snapshotjoin.VerifyPlainQMDBAt(tx, 16)
+			return err
+		}); err != nil {
+			return fmt.Errorf("FAIL plain/QMDB check: %w", err)
+		}
+		if err := report.Err(); err != nil {
+			return fmt.Errorf("FAIL plain/QMDB check: %w", err)
+		}
+		plainQMDB = fmt.Sprintf("plain/QMDB match (%d accounts, %d slots, %d live keys)", report.Accounts, report.Slots, report.Live)
+	}
 	pc := g.Config.HotStuff.CommitteePool
-	fmt.Printf("PASS: blocks %d-%d (%d txs) audited in %s with %d workers: codecs, profile-1 header rules, vote gate, CommitQC + seal, body commitments, committee evidence (pool %d, committee %d); max slot gap %ds; genesis %s head time %d\n",
-		from, head, txs, time.Since(start).Round(time.Second), workers, pc.PoolSize, pc.CommitteeSize, maxGap, genesis.Hash().Hex(), headTime)
+	fmt.Printf("PASS: blocks %d-%d (%d txs) audited in %s with %d workers: codecs, profile-1 header rules, vote gate, CommitQC + seal, body commitments, committee evidence (pool %d, committee %d); %s; max slot gap %ds; genesis %s head time %d\n",
+		from, head, txs, time.Since(start).Round(time.Second), workers, pc.PoolSize, pc.CommitteeSize, plainQMDB, maxGap, genesis.Hash().Hex(), headTime)
 	return nil
 }
