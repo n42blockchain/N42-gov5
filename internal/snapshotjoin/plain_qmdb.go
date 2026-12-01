@@ -152,3 +152,20 @@ func VerifyPlainQMDB(tx kv.Tx, tree *qmdb.Tree, maxSamples int) (*PlainQMDBRepor
 	}
 	return r, nil
 }
+
+// VerifyPlainQMDBAt is VerifyPlainQMDB on the QMDB tree persisted in tx,
+// loaded and authenticated the way ExportBundle loads it (LoadFrom, then
+// VerifyPersistedValues). The tree is rebuilt in memory.
+func VerifyPlainQMDBAt(tx kv.Tx, maxSamples int) (*PlainQMDBReport, error) {
+	computer := commitment.NewQMDBRootComputer()
+	computer.SetCold(tx)
+	defer computer.SetCold(nil)
+	if err := computer.LoadFrom(tx); err != nil {
+		return nil, fmt.Errorf("load QMDB forest: %w", err)
+	}
+	tree := computer.Tree()
+	if err := tree.VerifyPersistedValues(tx); err != nil {
+		return nil, fmt.Errorf("authenticate QMDB live entries: %w", err)
+	}
+	return VerifyPlainQMDB(tx, tree, maxSamples)
+}
