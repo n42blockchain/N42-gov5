@@ -35,6 +35,12 @@ type propRefusal struct {
 // every transaction the includability check refused, the vote check's
 // verdict on the block prefix packed before it plus that transaction.
 func (d *twoDimFixture) propFill(t *testing.T, w *worker, pending map[types.Address][]*transaction.Transaction) (built []*transaction.Transaction, soundErr error, refusals []propRefusal, refusedVerdicts []error) {
+	built, soundErr, refusals, refusedVerdicts, _ = d.propFillTimed(t, w, pending)
+	return
+}
+
+// propFillTimed is propFill also returning the time fillTransactions took.
+func (d *twoDimFixture) propFillTimed(t *testing.T, w *worker, pending map[types.Address][]*transaction.Transaction) (built []*transaction.Transaction, soundErr error, refusals []propRefusal, refusedVerdicts []error, fillDur time.Duration) {
 	t.Helper()
 	env, err := w.prepareWork(&generateParams{timestamp: uint64(time.Now().Unix()), coinbase: d.f.Coinbase})
 	if err != nil {
@@ -57,15 +63,17 @@ func (d *twoDimFixture) propFill(t *testing.T, w *worker, pending map[types.Addr
 	}
 	defer func() { fillRefusalHook = nil }()
 	getHeader := func(types.Hash, uint64) *block.Header { return nil }
+	tFill := time.Now()
 	if err := w.fillTransactions(nil, env, ibs, getHeader, nil, newBuildStallWatchdog(false, ""), nil); err != nil {
 		t.Fatalf("fillTransactions: %v", err)
 	}
+	fillDur = time.Since(tFill)
 	soundErr = internal.CheckDeferredTxs(w.chainConfig, env.header, env.txs, reader)
 	for _, r := range refusals {
 		cand := append(append([]*transaction.Transaction(nil), env.txs[:r.at]...), r.tx)
 		refusedVerdicts = append(refusedVerdicts, internal.CheckDeferredTxs(w.chainConfig, env.header, cand, reader))
 	}
-	return env.txs, soundErr, refusals, refusedVerdicts
+	return env.txs, soundErr, refusals, refusedVerdicts, fillDur
 }
 
 // The property fixture's senders: tier 0 (empty) at i%9 == 0, the two
