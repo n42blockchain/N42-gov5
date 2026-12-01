@@ -430,3 +430,62 @@ func TestImportedTreesPersistThroughALeafStoreAndReload(t *testing.T) {
 		}
 	}
 }
+
+// The statistics pass counts what the fixture tree holds -- one whole-dead
+// twig (kind 3), one half-dead twig, a trailing partial twig with 50 dead
+// slots -- and never changes an output byte, whether the leaves come from the
+// resident twig nodes or from a leaf store after a flush and reload.
+func TestTombstoneStatsCountTheFixtureAndLeaveBytesUntouched(t *testing.T) {
+	want := readPortableV2Fixture(t, "v2.bin")
+	check := func(name string, tree *Tree, g Getter, wantNodes, wantBlob, wantRow uint64) {
+		t.Helper()
+		var plain, withStats bytes.Buffer
+		if _, err := WritePortableSnapshotTombstone(&plain, tree.metadataForTest(), tree, g); err != nil {
+			t.Fatal(err)
+		}
+		n, st, err := WritePortableSnapshotTombstoneStats(&withStats, tree.metadataForTest(), tree, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(plain.Bytes(), withStats.Bytes()) || !bytes.Equal(plain.Bytes(), want) || n != int64(withStats.Len()) {
+			t.Fatalf("%s: stats export differs from the plain export", name)
+		}
+		if st.Twigs != 3 || st.DeadTwigRecords != 1 || st.PartlyDeadTwigs != 1 || st.FullyLiveTwigs != 0 || st.TrailingPartial != 1 {
+			t.Fatalf("%s: twig counts %+v", name, st)
+		}
+		if st.TotalSlots != 5470 || st.LiveSlots != 2348 || st.DeadSlotsWritten() != 1024+50 {
+			t.Fatalf("%s: slot counts %+v", name, st)
+		}
+		if st.DeadFromNodes != wantNodes || st.DeadFromLeafBlob != wantBlob || st.DeadFromRowHash != wantRow {
+			t.Fatalf("%s: dead sources nodes=%d blob=%d row=%d, want %d/%d/%d", name, st.DeadFromNodes, st.DeadFromLeafBlob, st.DeadFromRowHash, wantNodes, wantBlob, wantRow)
+		}
+		if st.Kind3Bytes != 43 || st.Kind2Bytes != 41*1074 {
+			t.Fatalf("%s: bytes %+v", name, st)
+		}
+		// header + records + 32-byte digest = whole stream
+		if uint64(portableTombstoneHeaderSize)+st.Kind1Bytes+st.Kind2Bytes+st.Kind3Bytes+portableSnapshotDigestSize != uint64(len(want)) {
+			t.Fatalf("%s: per-kind bytes do not add up to the stream: %+v", name, st)
+		}
+	}
+	tree, _, err := ImportPortableSnapshot(readPortableV2Fixture(t, "v1.bin"), fixtureChainID, fixtureGenesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("in-memory", tree, nil, 1074, 0, 0)
+
+	store := newMapStore()
+	tree.SetLeafStore(LeafStoreFromGetter(store))
+	if _, _, err := tree.FlushTo(store, 0); err != nil {
+		t.Fatal(err)
+	}
+	tree.CommitFlush()
+	reloaded := New()
+	if err := reloaded.LoadFrom(store); err != nil {
+		t.Fatal(err)
+	}
+	// Twig 1 is pruned after the flush: its dead leaves come from the leaf
+	// blob; the resident partial twig keeps its nodes. The row-hash source
+	// needs a twig with neither nodes nor a leaf store, which no fixture
+	// tree produces.
+	check("reloaded", reloaded, store, 50, 1024, 0)
+}
