@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -78,6 +81,21 @@ func refuseProfile1ForbiddenEnv(environ []string) error {
 	return nil
 }
 
+// refuseNonEmptyChaindata refuses a datadir whose chain database directory
+// already holds anything: an importer installs only into an empty datadir,
+// and this runs before the database is opened.
+func refuseNonEmptyChaindata(dataDir string) error {
+	dir := filepath.Join(dataDir, kv.ChainDB.String())
+	entries, err := os.ReadDir(dir)
+	switch {
+	case err == nil && len(entries) > 0:
+		return fmt.Errorf("the datadir is not empty: %s holds %d entries; init-snapshot needs an empty datadir", dir, len(entries))
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	return nil
+}
+
 func initSnapshot(cliCtx *cli.Context) error {
 	genesis, _ := prepareInitGenesis(cliCtx)
 	if !genesis.Config.IsProfile1() {
@@ -92,6 +110,9 @@ func initSnapshot(cliCtx *cli.Context) error {
 		utils.Fatalf("init-snapshot: give exactly one of --bundle and --from-peers")
 	}
 
+	if err := refuseNonEmptyChaindata(DefaultConfig.NodeCfg.DataDir); err != nil {
+		utils.Fatalf("init-snapshot refused, nothing written: %v", err)
+	}
 	chaindb, err := node.OpenDatabase(cliCtx.Context, &DefaultConfig, nil, kv.ChainDB.String())
 	if err != nil {
 		utils.Fatalf("Failed to open database: %v", err)

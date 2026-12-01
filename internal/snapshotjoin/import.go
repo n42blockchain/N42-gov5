@@ -82,6 +82,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		logger = log.New()
 	}
 	started := time.Now()
+	if err := requireFreshDatabase(tx, genesisHash); err != nil {
+		return nil, err
+	}
 	b, err := ReadBundle(dir, cfg.IsProfile1())
 	if err != nil {
 		return nil, err
@@ -253,18 +256,43 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	return res, nil
 }
 
+// requireFreshDatabase refuses a database that holds anything beyond the
+// genesis of genesisHash: a block above genesis, a chain head other than the
+// genesis, or an applied QMDB marker above block 0. Nothing is written
+// before this check.
+func requireFreshDatabase(tx kv.Getter, genesisHash types.Hash) error {
+	if g, err := rawdb.ReadCanonicalHash(tx, 0); err != nil {
+		return err
+	} else if g != genesisHash {
+		return fmt.Errorf("the datadir has no genesis %x to install over (canonical block 0 is %x)", genesisHash, g)
+	}
+	if h, err := rawdb.ReadCanonicalHash(tx, 1); err != nil {
+		return err
+	} else if h != (types.Hash{}) {
+		return fmt.Errorf("the datadir is not empty: it already holds block 1 (%x); a snapshot install needs a fresh datadir", h)
+	}
+	if h := rawdb.ReadHeadBlockHash(tx); h != (types.Hash{}) && h != genesisHash {
+		return fmt.Errorf("the datadir is not empty: its head block is %x, not the genesis", h)
+	}
+	if n, _, ok, err := rawdb.ReadQMDBApplied(tx); err != nil {
+		return err
+	} else if ok && n != 0 {
+		return fmt.Errorf("the datadir is not empty: QMDB is applied at block %d", n)
+	}
+	return nil
+}
+
 func decodeHeader(data []byte, name string) (*block.Header, error) {
-	text := strings.TrimSpace(string(data))
-	if strings.HasPrefix(text, "0x") {
-		raw, err := hexutil.Decode(text)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
-		data = raw
+	// Raw canonical RLP only (CP1): a hex text file is refused.
+	if text := bytes.TrimSpace(data); bytes.HasPrefix(text, []byte("0x")) || bytes.HasPrefix(text, []byte("0X")) {
+		return nil, fmt.Errorf("%s: hex-encoded header; the bundle carries raw canonical RLP only", name)
 	}
 	h := new(block.Header)
 	if err := rlp.DecodeBytes(data, h); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if enc, err := rlp.EncodeToBytes(h); err != nil || !bytes.Equal(enc, data) {
+		return nil, fmt.Errorf("%s: not canonical RLP (it does not re-encode to the same bytes)", name)
 	}
 	if h.Number == nil || !h.Number.IsUint64() {
 		return nil, fmt.Errorf("%s: header without a number", name)

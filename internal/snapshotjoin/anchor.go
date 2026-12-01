@@ -39,6 +39,36 @@ type Anchor struct {
 // carries: the 256 block hashes BLOCKHASH can read while P+1 executes.
 const AncestorHeaders = 256
 
+// MaxAnchorAhead is how far above the pivot the anchor's QC may name a
+// block: P+1 .. P+MaxAnchorAhead (CP1 section 3).
+const MaxAnchorAhead = 256
+
+// AnchorLow is the lowest header an anchor of pivot carries: exactly
+// max(pivot-255, 1), the last 256 headers for BLOCKHASH, no more, no less.
+func AnchorLow(pivot uint64) uint64 {
+	if pivot+1 > AncestorHeaders {
+		return pivot + 1 - AncestorHeaders
+	}
+	return 1
+}
+
+// checkAnchorShape enforces the CP1 shape on the headers alone: the QC's
+// block (Headers[0]) lies in pivot+depth..pivot+MaxAnchorAhead and the chain
+// runs down to exactly AnchorLow(pivot). Contiguity is checked by the caller.
+func checkAnchorShape(a *Anchor, pivot, depth uint64) error {
+	top, low := a.Headers[0], a.Headers[len(a.Headers)-1]
+	if top.Number == nil || !top.Number.IsUint64() || low.Number == nil || !low.Number.IsUint64() {
+		return errors.New("anchor: header without a number")
+	}
+	if n := top.Number.Uint64(); n < pivot+depth || n > pivot+MaxAnchorAhead {
+		return fmt.Errorf("anchor: the QC names block %d, it must name a block in %d..%d", n, pivot+depth, pivot+MaxAnchorAhead)
+	}
+	if n, want := low.Number.Uint64(), AnchorLow(pivot); n != want {
+		return fmt.Errorf("anchor: headers run down to block %d, they must run to exactly max(P-255, 1) = %d", n, want)
+	}
+	return nil
+}
+
 // maxAnchorHeaders bounds a decoded anchor (u16 count on the wire).
 const maxAnchorHeaders = 4096
 
@@ -179,6 +209,9 @@ func (id *Identity) VerifyAnchor(a *Anchor, pivot, depth uint64) (pivotHeader, p
 	if a == nil || len(a.Headers) == 0 {
 		return nil, nil, errors.New("anchor: empty")
 	}
+	if err := checkAnchorShape(a, pivot, depth); err != nil {
+		return nil, nil, err
+	}
 	if err := id.VerifyQC(a.QC); err != nil {
 		return nil, nil, fmt.Errorf("anchor: commit QC (view %d, block %x) does not verify against the genesis validator set: %w", a.QC.View, a.QC.BlockHash, err)
 	}
@@ -260,7 +293,8 @@ func PostStateHeader(tx kv.Getter, cfg *params.ChainConfig, pivot *block.Header)
 
 // FindAnchor builds the anchor of pivot from a node's database: the lowest
 // commit QC it holds -- the persisted LastCommittedQC or a QC embedded in a
-// canonical header -- that names a canonical block A >= pivot+depth on the
+// canonical header -- that names a canonical block A in pivot+depth ..
+// pivot+MaxAnchorAhead on the
 // pivot's chain, verified with id, plus the canonical headers A..low with
 // low = max(pivot-AncestorHeaders+1, 1). It returns (nil, nil) when no such
 // QC is stored yet.
@@ -309,7 +343,7 @@ func FindAnchor(tx kv.Tx, id *Identity, pivot uint64, pivotHash types.Hash, dept
 	var bestNum uint64
 	for _, qc := range candidates {
 		num := rawdb.ReadHeaderNumber(tx, qc.BlockHash)
-		if num == nil || *num < pivot+depth {
+		if num == nil || *num < pivot+depth || *num > pivot+MaxAnchorAhead {
 			continue
 		}
 		if c, err := rawdb.ReadCanonicalHash(tx, *num); err != nil || c != qc.BlockHash {
@@ -326,10 +360,7 @@ func FindAnchor(tx kv.Tx, id *Identity, pivot uint64, pivotHash types.Hash, dept
 	if best == nil {
 		return nil, nil
 	}
-	low := uint64(1)
-	if pivot+1 > AncestorHeaders {
-		low = pivot + 1 - AncestorHeaders
-	}
+	low := AnchorLow(pivot)
 	a := &Anchor{QC: best}
 	for n := bestNum; ; n-- {
 		h, err := rawdb.ReadCanonicalHash(tx, n)
