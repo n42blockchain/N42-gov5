@@ -11,6 +11,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -43,6 +44,11 @@ func guardChain(t *testing.T, atTree bool) (*BlockChain, *block.Header, *block.H
 		Number: uint256.NewInt(11), Time: 1000, ParentHash: parent.Hash(),
 		Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed,
 	}
+	// The binding stage: the header commits to the (empty) body and, on
+	// Profile 1, to the rewards (none without a dev reward).
+	child.TxHash = block.TxRootAt(nil, child.Time)
+	noRewards := hash.DeriveSha(block.Rewards(nil))
+	child.WithdrawalsHash = &noRewards
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		t.Fatal(err)
