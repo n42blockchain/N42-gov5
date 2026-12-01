@@ -103,3 +103,26 @@ func TestProfile1EvictedRefusalIsRefusedAgain(t *testing.T) {
 		t.Fatalf("verdict after the re-check: passed=%v known=%v, want a stored refusal", passed, known)
 	}
 }
+
+// An applied block this node cannot re-check (no changeset kept, e.g. a
+// snapshot join's pivot, or pruned) comes back not checked: no verdict is
+// stored and the engine is not told the block is checked, so there is no
+// pre-import vote. A later import path may try again.
+func TestProfile1UncheckedAppliedBlockGetsNoVerdict(t *testing.T) {
+	notifier := &recordingNotifier{}
+	unchecked := errors.New("deferred execution: applied block cannot be re-checked: no changeset kept for block 24")
+	svc, chain := newP1CheckService(p1Config, []deferredResult{
+		{checked: false, err: unchecked},
+		{checked: false, err: unchecked},
+	}, notifier)
+	blk := testBlock(24, types.Hash{0xA5})
+
+	svc.profile1CheckImported(blk)
+	if _, known := svc.p1Verdicts.get(blk.Hash()); known {
+		t.Fatal("an unchecked block left a verdict")
+	}
+	svc.profile1CheckImported(blk)
+	if chain.callCount() != 2 || notifier.checkedCount() != 0 {
+		t.Fatalf("calls=%d checked=%d, want 2 and 0", chain.callCount(), notifier.checkedCount())
+	}
+}
