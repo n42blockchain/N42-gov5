@@ -158,6 +158,13 @@ type ConsensusEngine struct {
 	// has not been reported durable yet. A profile-1 commit vote waits until
 	// the block leaves this set. Entries are evicted with importedFIFO.
 	notDurable map[types.Hash]bool
+	// executedBlocks (profile 1, Round-1 execution gate, p1Round1Executed):
+	// blocks this node EXECUTED itself, known only from the executed notice
+	// (EventBlockImported with Executed set, from the blockchain's executed
+	// hook). An applied marker is not execution: a stored-block or
+	// snapshot-join import notice never sets it. Bounded by executedFIFO.
+	executedBlocks map[types.Hash]bool
+	executedFIFO   []types.Hash
 	// persistedLock (AM35 lock pitfall, profile 1): the highest lock this
 	// node may write to disk. A lock names a block that, after a whole-set
 	// crash, every restarted member's timeouts carry as their high QC and
@@ -718,6 +725,7 @@ func NewConsensusEngineWithEpochManager(
 		outputCh:                  outputCh,
 		importedBlocks:            make(map[types.Hash]bool),
 		notDurable:                make(map[types.Hash]bool),
+		executedBlocks:            make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
 		pendingTxRoots:            make(map[types.Hash]types.Hash),
@@ -784,6 +792,7 @@ func WithRecoveredState(
 		outputCh:                  outputCh,
 		importedBlocks:            make(map[types.Hash]bool),
 		notDurable:                make(map[types.Hash]bool),
+		executedBlocks:            make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
 		pendingTxRoots:            make(map[types.Hash]types.Hash),
@@ -1103,6 +1112,9 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	case EventBlockReady:
 		return e.onBlockReady(event.Hash, event.TxRootHash)
 	case EventBlockImported:
+		if event.Executed {
+			e.rememberExecuted(event.Hash)
+		}
 		return e.onBlockImportedAt(event.Hash, event.TxRootHash, event.ParentHash, event.PrePersist)
 	case EventBlockChecked:
 		return e.onBlockChecked(event.Hash, event.ParentHash)
@@ -1155,6 +1167,11 @@ type ConsensusEvent struct {
 	// write. A profile-1 commit vote waits for a durable notice; the prepare
 	// vote does not.
 	PrePersist bool
+	// Executed, EventBlockImported only: this node executed and validated
+	// the block itself (the blockchain's executed hook, NotifyBlockExecuted).
+	// Never set for a notice derived from an applied marker or a stored
+	// block. Profile 1 records it for the Round-1 execution gate.
+	Executed bool
 	// ReceivedAt is S14's diagnostic arrival stamp for an EventMessage: the
 	// first line of the network handler (processGossipMessage), before
 	// decode. Zero unless N42_CONTENTION_DIAG=1; every downstream contention

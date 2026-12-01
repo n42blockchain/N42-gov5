@@ -34,6 +34,7 @@ func TestV131HeldPrepareVoteRechecksLock(t *testing.T) {
 			}
 		}
 		p1Event(t, e, EventBlockImported, parent, types.Hash{})
+		p1Executed(t, e, blk, parent) // executed locally
 		p1Event(t, e, EventBlockChecked, blk, parent)
 		want := 1
 		if moved {

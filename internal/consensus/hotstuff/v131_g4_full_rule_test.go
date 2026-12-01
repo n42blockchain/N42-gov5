@@ -46,7 +46,7 @@ func TestV131G4LockOnVotedBlockStillVotes(t *testing.T) {
 	v131MoveLock(t, setup, e, 2, p1VoteQC(t, setup, p1TestIdentity, v, blk))
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
 	p1Event(t, e, EventBlockChecked, blk, parent)
-	p1Event(t, e, EventBlockImported, blk, parent)
+	p1Executed(t, e, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("prepare votes %d, want 1", n)
 	}
@@ -65,6 +65,7 @@ func TestV131G4PrepareQCBeforeImportStillVotesOnce(t *testing.T) {
 	v131MoveLock(t, setup, e, 3, pqc.QC) // as a peer's timeout would spread it
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
 	p1Event(t, e, EventBlockChecked, blk, parent)
+	p1Executed(t, e, blk, parent) // executed locally: the vote
 	p1Event(t, e, EventBlockChecked, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("prepare votes %d, want 1", n)
@@ -79,6 +80,7 @@ func TestV131G4LockOnAncestorStillVotes(t *testing.T) {
 	e, out, v := v131G4Pending(t, setup, 5, blk, parent, func(v ViewNumber) ViewNumber { return v - 3 })
 	p1Event(t, e, EventBlockImported, parent, grand)
 	v131MoveLock(t, setup, e, 2, p1VoteQC(t, setup, p1TestIdentity, v-2, grand))
+	p1Executed(t, e, blk, parent) // executed locally
 	p1Event(t, e, EventBlockChecked, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("prepare votes %d, want 1", n)
@@ -92,6 +94,7 @@ func TestV131G4LockOnConflictingBlockDrops(t *testing.T) {
 	e, out, v := v131G4Pending(t, setup, 5, blk, parent, func(v ViewNumber) ViewNumber { return v - 3 })
 	p1Event(t, e, EventBlockImported, parent, grand) // ancestry known, other not on it
 	v131MoveLock(t, setup, e, 2, p1VoteQC(t, setup, p1TestIdentity, v-2, other))
+	p1Executed(t, e, blk, parent) // executed locally
 	p1Event(t, e, EventBlockChecked, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 0 {
 		t.Fatalf("prepare votes %d, want 0", n)
@@ -106,6 +109,7 @@ func TestV131G4UnknownAncestryBelowLockRefuses(t *testing.T) {
 	e, out, v := v131G4Pending(t, setup, 5, blk, parent, func(v ViewNumber) ViewNumber { return v - 3 })
 	p1Event(t, e, EventBlockImported, parent, types.Hash{}) // parent of the justify block unknown
 	v131MoveLock(t, setup, e, 2, p1VoteQC(t, setup, p1TestIdentity, v-2, other))
+	p1Executed(t, e, blk, parent) // executed locally
 	p1Event(t, e, EventBlockChecked, blk, parent)
 	if n := p1Votes(out, MsgVote); n != 0 {
 		t.Fatalf("prepare votes %d, want 0", n)
