@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
@@ -75,16 +77,43 @@ import (
 //   - the chain: the standard genesis's config with the vectors' chain
 //     section (blockIntervalMs 8000, the genesis timestamp of the grid).
 //
-// The file and its sha256 are overridable for a later round:
+// Round 3 (n42-rs fb9b7d70e, schema n42-p1-includability-vectors-3) runs
+// through the same harness (TestP1IncludabilityVectorsR3) with the schema-3
+// body: zkproof null when absent ("0x" is a present, empty fifth element),
+// verifiers as raw RLP items, and a transaction template in place of the
+// 22,858 transactions of one vector (expandTemplate).
+//
+// The newest round's file and sha256 are overridable for a later round:
 //
 //	N42_P1_INCL_VECTORS=/path/to/vectors.json N42_P1_INCL_VECTORS_SHA256=<hex>
 //
 // and N42_P1_INCL_RESULTS_MD=<path> writes the per-vector table as Markdown.
 
-const (
-	p1R2DefaultFile     = "../../testdata/profile1/p1_includability_vectors_r2.json"
-	p1R2DefaultSHA256   = "fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23"
-	p1R2StandardGenesis = "../../testdata/profile1/standard_genesis.json"
+const p1R2StandardGenesis = "../../testdata/profile1/standard_genesis.json"
+
+// p1InclRound is one round's pinned vector file.
+type p1InclRound struct {
+	name   string
+	file   string
+	sha256 string
+	schema string
+	count  int
+	accept int
+	known  map[string]string // see p1R2Known
+	env    bool              // N42_P1_INCL_VECTORS* override this round
+}
+
+var (
+	p1InclRound2 = p1InclRound{
+		name: "r2", file: "../../testdata/profile1/p1_includability_vectors_r2.json",
+		sha256: "fbadcfc407c1516eb1bbf81cdaf5ce2e989ad2148cd7d8c22f5c9fa398388a23",
+		schema: "n42-p1-includability-vectors-2", count: 131, accept: 30, known: p1R2Known,
+	}
+	p1InclRound3 = p1InclRound{
+		name: "r3", file: "../../testdata/profile1/p1_includability_vectors_r3.json",
+		sha256: "2f65c5ec4b835266fa919a2d2de11482b9a70567be7ba5d80b9e5bb22638d712",
+		schema: "n42-p1-includability-vectors-3", count: 163, accept: 36, known: p1R3Known, env: true,
+	}
 )
 
 type p1R2File struct {
@@ -99,9 +128,16 @@ type p1R2File struct {
 		MaxBlockBytes    uint64 `json:"maxBlockBytes"`
 		MaxInitcodeSize  int    `json:"maxInitcodeSize"`
 	} `json:"chain"`
-	CheckOrder []string     `json:"checkOrder"`
-	Vectors    []p1R2Vector `json:"vectors"`
+	CheckOrder []string `json:"checkOrder"`
+	Keys       map[string]struct {
+		Address types.Address `json:"address"`
+		Secret  hexutil.Bytes `json:"secret"`
+	} `json:"keys"`
+	Vectors []p1R2Vector `json:"vectors"`
 }
+
+// schema3 reports a schema-3 (or later) body encoding.
+func (f *p1R2File) schema3() bool { return f.Schema >= "n42-p1-includability-vectors-3" }
 
 type p1R2Vector struct {
 	Name        string `json:"name"`
@@ -135,7 +171,8 @@ type p1R2Vector struct {
 			Amount  string        `json:"amount"`
 		} `json:"rewards"`
 		Verifiers []hexutil.Bytes `json:"verifiers"`
-		ZkProof   hexutil.Bytes   `json:"zkproof"`
+		ZkProof   *hexutil.Bytes  `json:"zkproof"`
+		Template  *p1R3Template   `json:"transactionTemplate"`
 	} `json:"body"`
 	MaxBlockBytes uint64                 `json:"maxBlockBytes"`
 	BlockBytes    uint64                 `json:"blockBytes"`
@@ -172,18 +209,19 @@ func (v *p1R2Vector) set(t *testing.T) []string {
 	return many
 }
 
-// p1R2Load reads the vector file (N42_P1_INCL_VECTORS, else the r2 file)
-// and checks its sha256 (N42_P1_INCL_VECTORS_SHA256, else the pinned one).
-func p1R2Load(t *testing.T) (*p1R2File, string, string) {
+// p1R2Load reads the round's vector file and checks its sha256; for the
+// newest round N42_P1_INCL_VECTORS and N42_P1_INCL_VECTORS_SHA256 override
+// them.
+func p1R2Load(t *testing.T, round p1InclRound) (*p1R2File, string, string) {
 	t.Helper()
-	path, want := p1R2DefaultFile, p1R2DefaultSHA256
-	if p := os.Getenv("N42_P1_INCL_VECTORS"); p != "" {
+	path, want := round.file, round.sha256
+	if p := os.Getenv("N42_P1_INCL_VECTORS"); p != "" && round.env {
 		path = p
 		want = os.Getenv("N42_P1_INCL_VECTORS_SHA256")
 		if want == "" {
 			t.Fatal("N42_P1_INCL_VECTORS is set: set N42_P1_INCL_VECTORS_SHA256 to the file's published sha256 too")
 		}
-	} else if s := os.Getenv("N42_P1_INCL_VECTORS_SHA256"); s != "" {
+	} else if s := os.Getenv("N42_P1_INCL_VECTORS_SHA256"); s != "" && round.env {
 		want = s
 	}
 	raw, err := os.ReadFile(path)
@@ -202,15 +240,15 @@ func p1R2Load(t *testing.T) (*p1R2File, string, string) {
 	if !strings.HasPrefix(f.Schema, "n42-p1-includability-vectors-") || f.Schema < "n42-p1-includability-vectors-2" {
 		t.Fatalf("schema %q, want n42-p1-includability-vectors-2 or later", f.Schema)
 	}
-	if path == p1R2DefaultFile {
+	if path == round.file {
 		accept := 0
 		for i := range f.Vectors {
 			if f.Vectors[i].Expected.Result == "accept" {
 				accept++
 			}
 		}
-		if f.Schema != "n42-p1-includability-vectors-2" || len(f.Vectors) != 131 || accept != 30 {
-			t.Fatalf("r2 file: %q, %d vectors, %d accept; want schema 2, 131, 30", f.Schema, len(f.Vectors), accept)
+		if f.Schema != round.schema || len(f.Vectors) != round.count || accept != round.accept {
+			t.Fatalf("%s file: %q, %d vectors, %d accept; want %q, %d, %d", round.name, f.Schema, len(f.Vectors), accept, round.schema, round.count, round.accept)
 		}
 	}
 	return &f, path, got
@@ -251,45 +289,132 @@ func p1R2Config(t *testing.T, f *p1R2File, proposer types.Address) *params.Chain
 	return cfg
 }
 
-// p1R2WireReward and p1R2Wire are the block's wire RLP built from the
-// vector's own bytes: the header as given (rlp, possibly mutated), each
-// transaction's EIP-2718 bytes, the verifiers and rewards, and the fifth
-// element only when non-empty ("empty = absent").
+// wire is the block's wire RLP built from the vector's own bytes:
+// [header, txs, verifiers, rewards(, slot 5)], the header as given (rlp,
+// possibly mutated), each transaction's EIP-2718 bytes, the rewards as
+// [address, amount]. Schema 2: each verifier is a byte string and the fifth
+// element is written only when non-empty ("0x" = absent). Schema 3: each
+// verifier is a raw RLP item and the fifth element is written whenever it
+// is not null ("0x" is a present, empty element, 0x80).
 type p1R2WireReward struct {
 	Address types.Address
 	Amount  *uint256.Int
 }
 
-type p1R2Wire struct {
-	Header    rlp.RawValue
-	Txs       [][]byte
-	Verifiers [][]byte
-	Rewards   []p1R2WireReward
-	ZkProof   []byte `rlp:"optional"`
-}
-
-func (v *p1R2Vector) wire(t *testing.T) []byte {
+func (v *p1R2Vector) wire(t *testing.T, f *p1R2File) []byte {
 	t.Helper()
-	w := p1R2Wire{Header: rlp.RawValue(v.Header.RLP), Txs: [][]byte{}, Verifiers: [][]byte{}, Rewards: []p1R2WireReward{}}
-	for _, tx := range v.Body.Transactions {
-		w.Txs = append(w.Txs, tx)
+	enc := func(x interface{}) rlp.RawValue {
+		b, err := rlp.EncodeToBytes(x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
+	txs := v.txs(t, f)
+	verifiers := []rlp.RawValue{}
 	for _, vr := range v.Body.Verifiers {
-		w.Verifiers = append(w.Verifiers, vr)
+		if f.schema3() {
+			verifiers = append(verifiers, rlp.RawValue(vr))
+		} else {
+			verifiers = append(verifiers, enc([]byte(vr)))
+		}
 	}
+	rewards := []p1R2WireReward{}
 	for _, r := range v.Body.Rewards {
 		amt, err := uint256.FromHex(r.Amount)
 		if err != nil {
 			t.Fatalf("%s: reward amount %q: %v", v.Name, r.Amount, err)
 		}
-		w.Rewards = append(w.Rewards, p1R2WireReward{r.Address, amt})
+		rewards = append(rewards, p1R2WireReward{r.Address, amt})
 	}
-	if len(v.Body.ZkProof) > 0 {
-		w.ZkProof = v.Body.ZkProof
+	elems := []rlp.RawValue{rlp.RawValue(v.Header.RLP), enc(txs), enc(verifiers), enc(rewards)}
+	if zk := v.Body.ZkProof; zk != nil && (f.schema3() || len(*zk) > 0) {
+		elems = append(elems, enc([]byte(*zk)))
 	}
-	out, err := rlp.EncodeToBytes(&w)
+	return enc(elems)
+}
+
+// txs is the body's transactions: as given, or the template's expansion.
+func (v *p1R2Vector) txs(t *testing.T, f *p1R2File) [][]byte {
+	t.Helper()
+	if v.Body.Template != nil {
+		if v.Body.Transactions != nil {
+			t.Fatalf("%s: both transactions and a template", v.Name)
+		}
+		return v.Body.Template.expand(t, f, v.Name)
+	}
+	out := make([][]byte, 0, len(v.Body.Transactions))
+	for _, tx := range v.Body.Transactions {
+		out = append(out, tx)
+	}
+	return out
+}
+
+// p1R3Template is a schema-3 templated body (draft section 16, "Templated
+// bodies"): transaction i (i = 0 .. count-1) is the EIP-1559 transaction
+// with these fields and nonce = nonceStart + i, signed with keys[from] by
+// RFC 6979 ECDSA, low s; first and last are transactions 0 and count-1.
+type p1R3Template struct {
+	Type                 hexutil.Uint64 `json:"type"`
+	ChainID              hexutil.Big    `json:"chainId"`
+	To                   types.Address  `json:"to"`
+	Value                hexutil.Big    `json:"value"`
+	Gas                  hexutil.Uint64 `json:"gas"`
+	MaxFeePerGas         hexutil.Big    `json:"maxFeePerGas"`
+	MaxPriorityFeePerGas hexutil.Big    `json:"maxPriorityFeePerGas"`
+	Input                hexutil.Bytes  `json:"input"`
+	AccessList           []interface{}  `json:"accessList"`
+	From                 string         `json:"from"`
+	Count                int            `json:"count"`
+	NonceStart           hexutil.Uint64 `json:"nonceStart"`
+	First                hexutil.Bytes  `json:"first"`
+	Last                 hexutil.Bytes  `json:"last"`
+}
+
+// expand signs the template's transactions with gov5's signer
+// (transaction.SignTx, libsecp256k1's RFC 6979 nonces) and checks the first
+// and last against the vector's bytes.
+func (tp *p1R3Template) expand(t *testing.T, f *p1R2File, name string) [][]byte {
+	t.Helper()
+	if tp.Type != 2 || len(tp.AccessList) != 0 || tp.Count <= 0 {
+		t.Fatalf("%s: template type %d, %d access-list entries, count %d: only EIP-1559 without an access list is implemented", name, tp.Type, len(tp.AccessList), tp.Count)
+	}
+	key, ok := f.Keys[tp.From]
+	if !ok {
+		t.Fatalf("%s: template key %q not in keys", name, tp.From)
+	}
+	prv, err := crypto.ToECDSA(key.Secret)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if crypto.PubkeyToAddress(prv.PublicKey) != key.Address {
+		t.Fatalf("%s: key %q does not derive its address", name, tp.From)
+	}
+	u := func(b hexutil.Big) *uint256.Int {
+		x, overflow := uint256.FromBig((*big.Int)(&b))
+		if overflow {
+			t.Fatalf("%s: template field over 256 bits", name)
+		}
+		return x
+	}
+	signer := transaction.LatestSignerForChainID((*big.Int)(&tp.ChainID))
+	out := make([][]byte, tp.Count)
+	for i := range out {
+		to := tp.To
+		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
+			ChainID: u(tp.ChainID), Nonce: uint64(tp.NonceStart) + uint64(i),
+			GasTipCap: u(tp.MaxPriorityFeePerGas), GasFeeCap: u(tp.MaxFeePerGas), Gas: uint64(tp.Gas),
+			To: &to, Value: u(tp.Value), Data: tp.Input,
+		}), signer, prv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out[i], err = tx.EthEncoded(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(out[0], tp.First) || !bytes.Equal(out[len(out)-1], tp.Last) {
+		t.Fatalf("%s: template expansion differs from first/last:\n first %x\n want  %x\n last  %x\n want  %x", name, out[0], []byte(tp.First), out[len(out)-1], []byte(tp.Last))
 	}
 	return out
 }
@@ -642,7 +767,7 @@ type p1R2Result struct {
 
 func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict) {
 	t.Helper()
-	wire := v.wire(t)
+	wire := v.wire(t, f)
 	if uint64(len(wire)) != v.BlockBytes {
 		t.Errorf("%s: gov5's encoding of the block is %d bytes, the vector's blockBytes %d", v.Name, len(wire), v.BlockBytes)
 	}
@@ -744,6 +869,9 @@ func p1R2ImportID(err error) string {
 // that moves any of them fails the test until the table follows.
 var p1R2Known = map[string]string{}
 
+// p1R3Known is p1R2Known for round 3.
+var p1R3Known = map[string]string{}
+
 func p1R2Contains(set []string, id string) bool {
 	for _, s := range set {
 		if s == id {
@@ -757,9 +885,16 @@ func p1R2Contains(set []string, id string) bool {
 // vote check and import (see the file comment), compares the outcome and
 // checks that a refusal's id is in the vector's set. It also asserts the
 // soundness half: a block the vote check passes imports.
-func TestP1IncludabilityVectorsR2(t *testing.T) {
-	f, path, sum := p1R2Load(t)
-	defaults := path == p1R2DefaultFile
+func TestP1IncludabilityVectorsR2(t *testing.T) { p1InclRunRound(t, p1InclRound2) }
+
+// TestP1IncludabilityVectorsR3 is the same over the round-3 vectors (n42-rs
+// fb9b7d70e); N42_P1_INCL_VECTORS* point it at a later round's file.
+func TestP1IncludabilityVectorsR3(t *testing.T) { p1InclRunRound(t, p1InclRound3) }
+
+func p1InclRunRound(t *testing.T, round p1InclRound) {
+	f, path, sum := p1R2Load(t, round)
+	defaults := path == round.file
+	p1R2Known := round.known
 	// NewBlockChain sets the process-wide block encoding switches; put them back.
 	prevTxRoot, prevBlake3, prevDeferred := block.UseEthereumTxRoot, block.TxRootBlake3Time, block.DeferredExecutionTime
 	t.Cleanup(func() {
@@ -832,15 +967,15 @@ func TestP1IncludabilityVectorsR2(t *testing.T) {
 		}
 	}
 	if out := os.Getenv("N42_P1_INCL_RESULTS_MD"); out != "" {
-		p1R2WriteMarkdown(t, out, f, path, sum, results, pass, slot5, fail)
+		p1R2WriteMarkdown(t, out, strings.ToUpper(round.name), f, path, sum, results, pass, slot5, fail)
 	}
 }
 
 // p1R2WriteMarkdown writes the per-vector table.
-func p1R2WriteMarkdown(t *testing.T, out string, f *p1R2File, path, sum string, results []p1R2Result, pass, slot5, fail int) {
+func p1R2WriteMarkdown(t *testing.T, out, round string, f *p1R2File, path, sum string, results []p1R2Result, pass, slot5, fail int) {
 	t.Helper()
 	var b strings.Builder
-	fmt.Fprintf(&b, "<!-- generated by TestP1IncludabilityVectorsR2 (internal/consensus/hotstuff/profile1_includability_r2_test.go) -->\n\n")
+	fmt.Fprintf(&b, "<!-- generated by TestP1IncludabilityVectors%s (internal/consensus/hotstuff/profile1_includability_r2_test.go) -->\n\n", round)
 	fmt.Fprintf(&b, "Vectors: `%s` (`%s`, sha256 `%s`), %d vectors: **%d PASS**, %d slot-5 (expected), %d other FAIL.\n\n",
 		filepath.Base(path), f.Schema, sum, len(f.Vectors), pass, slot5, fail)
 	fmt.Fprintf(&b, "| # | Vector | Expected | Expected set | gov5 vote | gov5 stage | gov5 import | Result |\n")
