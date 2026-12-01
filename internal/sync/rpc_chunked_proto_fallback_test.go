@@ -112,3 +112,30 @@ func TestDecodeChunkedBlockPreservesAbsentBaseFee(t *testing.T) {
 		t.Fatalf("absent BaseFee came back as %v", bf)
 	}
 }
+
+// A Profile-1 chain takes no protobuf block fallback: a protobuf-encoded
+// block response is refused, the RLP one is accepted, and the same chain
+// outside the profile keeps the fallback.
+func TestDecodeChunkedBlockRefusesProtoOnProfile1(t *testing.T) {
+	h := legacyTestHeader()
+	pb := protoLegacyBlock(t, h)
+	rlpData, err := encodeBlockChunkPayload(block.NewBlock(h, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer AllowLegacyProtoBlocks(nil)
+
+	AllowLegacyProtoBlocks(&params.ChainConfig{N42Profile: params.N42Profile1})
+	if _, err := decodeChunkedBlock(pb); err == nil {
+		t.Fatal("profile 1 accepted a protobuf block response")
+	}
+	blk, err := decodeChunkedBlock(rlpData)
+	if err != nil || blk.Hash() != h.Hash() {
+		t.Fatalf("profile 1 RLP response: %v", err)
+	}
+
+	AllowLegacyProtoBlocks(&params.ChainConfig{})
+	if blk, err := decodeChunkedBlock(pb); err != nil || blk.Hash() != h.Hash() {
+		t.Fatalf("outside the profile the protobuf fallback changed: %v", err)
+	}
+}

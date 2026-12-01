@@ -209,6 +209,11 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	}
 
 	vs := NewValidatorSet(validators, faultTolerance)
+	if h.chainConfig.IsProfile1() {
+		if err := checkProfile1FaultTolerance(vs); err != nil {
+			return fmt.Errorf("hotstuff: %w", err)
+		}
+	}
 	myIndex := vs.FindByAddress(h.signer)
 	// A signer absent from the genesis set is NOT a fatal error: it starts as a
 	// pending observer that syncs and processes consensus messages (so its view

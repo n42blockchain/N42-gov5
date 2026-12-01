@@ -125,14 +125,14 @@ func (v p1InclVerdict) String() string {
 // Added by the final rule (fix/p1-includability-final-rule):
 //
 //	ErrProfile1Unprotected (legacy without a chain id)      -> chain_id
-//	ErrFloorDataGas "have %d, want %d" (gas under the floor) -> floor_gas
-//	ErrFloorDataGas "intrinsic cost %d, floor %d" (> 2^24)   -> execution_gas_cap
-//	"is an authority of an earlier authorization",
-//	"is a sender in the block"                              -> authority_is_sender
+//	ErrProfile1FloorGas (gas under the floor)                -> floor_gas
+//	ErrProfile1ExecutionGasCap (max(intrinsic, floor) > 2^24) -> execution_gas_cap
+//	ErrProfile1AuthorityIsSender                            -> authority_is_sender
 //
-// The header/body binding stage (tx_root, rewards_root, body verifiers and
-// zk proof) runs in CheckDeferredBlock before deferredTxPlan; the vectors
-// carry no body to bind, so this harness does not reach it. Anything else
+// The header/body binding stage (tx_root, rewards_root, rewards_body,
+// body_verifiers, body_zkproof) runs in CheckDeferredBlock before
+// deferredTxPlan; the vectors carry no body to bind, so this harness does
+// not reach it. Anything else
 // is "unmapped", which the test reports as a failure.
 func p1InclGov5ID(err error) string {
 	msg := err.Error()

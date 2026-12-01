@@ -614,10 +614,13 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
-	voteStoreClose    sync.Once
-	engine            *HotStuff
-	p2p               P2PPublisher
-	db                kv.RwDB
+	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
+	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
+	viewReportMinFloor ViewNumber
+	voteStoreClose     sync.Once
+	engine             *HotStuff
+	p2p                P2PPublisher
+	db                 kv.RwDB
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -806,6 +809,9 @@ func (s *Service) Start() error {
 
 	// Register Rotor relay stream handler for direct validator messaging.
 	s.setupRotorStreamHandler()
+
+	// V14-1: serve view reports; request them while abstaining (AM43).
+	s.startViewReports()
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -1884,6 +1890,10 @@ func (s *Service) recoverState() error {
 		state.LastCommitVotedView, state.LastCommitVotedHash)
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
+	// V14-1: the TC or JC this node entered its last views by.
+	ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
+	ce.RestoreEntryQC(state.EntryQC)
+	logV14StartRule(ce, state, noJournal)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
 	}
@@ -2446,7 +2456,29 @@ func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, numbe
 	durableCommitVote := s.durableCommitVote()
 	s.pendingMu.Lock()
 	if _, ok := s.notifiedImports[hash]; ok {
+		// Profile 1 (Round-1 execution gate): this hook runs on its own
+		// goroutine and can lose the race to the post-write import notice.
+		// That notice proves the block applied, not that this node executed
+		// it, so the executed record is still delivered. An already imported
+		// block is not re-marked by PrePersist (rememberImportedAt); one that
+		// is not gets the durable upgrade armed, as on the first notice.
+		if durableCommitVote {
+			if s.notifiedEarly == nil {
+				s.notifiedEarly = make(map[types.Hash]struct{})
+			}
+			s.notifiedEarly[hash] = struct{}{}
+		}
 		s.pendingMu.Unlock()
+		if durableCommitVote {
+			if ce := s.engine.Engine(); ce != nil {
+				if err := ce.ProcessEvent(ConsensusEvent{
+					Type: EventBlockImported, Hash: hash, TxRootHash: txHash, ParentHash: parentHash,
+					PrePersist: true, Executed: true,
+				}); err != nil {
+					log.Debug("hotstuff: EventBlockImported (late executed) processing failed", "hash", hash, "err", err)
+				}
+			}
+		}
 		return
 	}
 	s.notifiedImports[hash] = struct{}{}
@@ -2473,6 +2505,7 @@ func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, numbe
 			TxRootHash: txHash,
 			ParentHash: parentHash,
 			PrePersist: true,
+			Executed:   true,
 		}); err != nil {
 			log.Debug("hotstuff: EventBlockImported (early) processing failed", "hash", hash, "err", err)
 		}
@@ -2648,11 +2681,38 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
 // (or abstention), raised by the operator floor, never lowered by it; with
-// no journal and no operator floor the node abstains (interim rule: no
-// network floor source until a signed status extension exists).
+// no journal and no operator floor the node abstains until V14-1 signed
+// view reports give it VAT(N0) (startViewReports).
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4).
+//
+// CP1 section 6: on a datadir initialised from a snapshot bundle, q (the
+// bundle's highest verified certificate view) bounds the floor from below:
+// an operator floor below VAT(q + 1) refuses the start, and the V14-1 floor
+// is never below it. The start log names the floor, q and its source.
 func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
+	var (
+		q     uint64
+		fromQ bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		q, fromQ, err = ReadCP1AnchorView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
+	}
+	if fromQ {
+		rule := ce.EnterRule()
+		s.viewReportMinFloor = CP1MinFloor(q, rule)
+		if s.operatorVoteFloor != nil {
+			if err := CheckCP1OperatorFloor(*s.operatorVoteFloor, q, rule); err != nil {
+				log.Error("hotstuff: vote floor refused (CP1)", "operatorFloor", *s.operatorVoteFloor, "q", q,
+					"minFloor", s.viewReportMinFloor, "source", "operator")
+				return err
+			}
+		}
+	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
@@ -2661,6 +2721,18 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		after, _ := ce.VoteFloor()
 		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
 			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+	}
+	if fromQ {
+		floor, pending := ce.VoteFloor()
+		source := "journal"
+		switch {
+		case s.operatorVoteFloor != nil:
+			source = "operator"
+		case pending || noJournal:
+			source = "view-report (pending, abstaining)"
+		}
+		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
+			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
 	}
 	if !noJournal {
 		return nil
@@ -2679,6 +2751,31 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	return nil
 }
 
+// startViewReports serves V14-1 view reports on a profile-1 member, and,
+// while the engine abstains (AM43), runs the requester rounds until a floor
+// is journalled. A transport without the protocol keeps the v1.3 behaviour.
+func (s *Service) startViewReports() {
+	net, ok := s.p2p.(ViewReportNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil {
+		return
+	}
+	if _, _, _, _, err := ce.ViewReportParams(); err != nil {
+		return
+	}
+	net.ServeViewReports(NewViewReportServer(ce, 0).Serve)
+	if _, pending := ce.VoteFloor(); !pending {
+		return
+	}
+	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give the vote floor (V14-1)",
+		"minFloor", s.viewReportMinFloor)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor})
+	}()
+}
+
 // NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
 // node left catch-up, so consensus re-arms its view timer at the base
 // timeout, votes on a standing proposal if it may, or announces its view.
@@ -2690,4 +2787,30 @@ func (s *Service) NotifyCaughtUp() {
 	if err := ce.OnCaughtUp(); err != nil {
 		log.Warn("hotstuff: caught-up handling failed", "err", err)
 	}
+}
+
+// logV14StartRule applies the V14-1 start rule on a profile-1 member and
+// logs it in one line ("hotstuff: V14-1 start rule E/S"). E is the
+// maximal enter() over the journalled certificates, S the highest view the
+// vote record says was signed. E >= S: consistent, nothing changes. E < S
+// with a journal (first upgrade from v1.3, a v1.3 interlude, a damaged
+// entry section): no abstention, the node signs by its vote record as the
+// pin does, but withholds V14-1 view reports until it holds a certificate
+// with enter() >= S. No journal: the AM43 abstention as before.
+func logV14StartRule(ce *ConsensusEngine, state *ConsensusState, noJournal bool) {
+	if !ce.profile1() {
+		return
+	}
+	rule := ce.EnterRule()
+	if noJournal {
+		log.Warn("hotstuff: V14-1 start rule E/S", "E", 0, "S", 0, "mode", "no-journal")
+		return
+	}
+	enter, signed := JournalEnter(state, rule), JournalSigned(state)
+	if enter >= signed {
+		log.Info("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "consistent")
+		return
+	}
+	ce.WithholdViewReportsBelow(signed)
+	log.Warn("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "withhold-reports")
 }

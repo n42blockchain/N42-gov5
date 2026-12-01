@@ -391,6 +391,20 @@ func TestSnapshotJoinRoundTrip(t *testing.T) {
 	if res.Pivot != f.pivot || res.Root != f.results[f.pivot-1].Root || res.Headers != int(f.pivot) {
 		t.Fatalf("import result %+v", res)
 	}
+	// CP1 section 6: q (the bundle's highest verified certificate view) is
+	// recorded for the node's vote-floor bound.
+	if res.FloorQ < res.AnchorView || res.AnchorView == 0 {
+		t.Fatalf("floor q %d below the anchor view %d", res.FloorQ, res.AnchorView)
+	}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		q, ok, err := hotstuff.ReadCP1AnchorView(tx)
+		if err != nil || !ok || q != res.FloorQ {
+			t.Fatalf("recorded q %d ok %v err %v, want %d", q, ok, err, res.FloorQ)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// CP1 section 7: the pivot marker names block P+1 and its hash.
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		b, ok, err := rawdb.ReadSnapshotBounds(tx)

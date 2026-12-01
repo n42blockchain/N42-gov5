@@ -73,6 +73,27 @@ func checkProfile1BodyVerifiers(config *params.ChainConfig, b block.IBlock) erro
 	return nil
 }
 
+// ErrProfile1BodyZkProof: a Profile-1 block body whose fifth slot (decoded
+// as ZkProof) is present, even empty.
+var ErrProfile1BodyZkProof = errors.New("profile 1: block body carries a fifth slot")
+
+// checkProfile1BodyZkProof refuses, on Profile 1, a body whose fifth slot is
+// present (vote check binding stage and ValidateBody). The slot must be
+// ABSENT, not merely empty: the RLP decoder keeps an explicit empty (0x80)
+// as a non-nil empty slice, so presence is tested, and a block has one body
+// encoding. (The protobuf fallback, which cannot tell the two apart, is off
+// on Profile 1.) n42-rs never writes the slot on Profile 1: it carries the
+// EIP-7928 block access list only under Amsterdam, which is unscheduled.
+func checkProfile1BodyZkProof(config *params.ChainConfig, b block.IBlock) error {
+	if !config.IsProfile1() || b.Body() == nil {
+		return nil
+	}
+	if p := b.Body().ZKProof(); p != nil {
+		return fmt.Errorf("%w: %d bytes", ErrProfile1BodyZkProof, len(p))
+	}
+	return nil
+}
+
 // CheckProfile1InitCode refuses, on a Standard Profile 1 chain, a creation
 // transaction whose initcode exceeds the cap execution enforces: EIP-7954's
 // 131,072 bytes under Amsterdam, EIP-3860's 49,152 before it (C6). The pool
