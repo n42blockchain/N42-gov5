@@ -39,6 +39,14 @@ import (
 
 const fundingSettlementGrace = 5 * time.Minute
 
+// FundingGasLimit is the gas limit of a faucet transfer. Under Profile 1
+// (EIP-8037) a transfer that creates its recipient owes new-account state
+// gas on top of the 21,000 intrinsic: 21,000 + 183,600 = 204,600. A
+// 21,000-gas funding transfer to a fresh test account runs out of gas and
+// delivers nothing. 250,000 covers it with margin; only the gas used is
+// charged, so the limit is harmless before Profile 1.
+const FundingGasLimit = 250_000
+
 // Config holds configuration for the transaction generator.
 type Config struct {
 	Enabled        bool          // Whether tx generation is enabled
@@ -48,6 +56,7 @@ type Config struct {
 	GasLimit       uint64        // Gas limit per transaction
 	Value          uint64        // Value to transfer in wei
 	FaucetAmount   uint64        // Amount to fund each test account (in wei)
+	FundingGas     uint64        // Gas limit of a funding transfer; 0 means FundingGasLimit
 	CoinbaseKey    string        // Hex secp256k1 private key for the coinbase (faucet); bypasses the keystore
 }
 
@@ -281,6 +290,14 @@ func (g *Generator) fundTestAccounts() {
 		"total", len(g.accounts), "err", lastErr)
 }
 
+// fundingGas is the funding transfer's gas limit.
+func (g *Generator) fundingGas() uint64 {
+	if g.config.FundingGas != 0 {
+		return g.config.FundingGas
+	}
+	return FundingGasLimit
+}
+
 // createFundingTx creates a transaction to fund a test account from coinbase.
 func (g *Generator) createFundingTx(to types.Address, nonce uint64) *transaction.Transaction {
 	gasPrice := uint256.NewInt(g.config.GasPrice)
@@ -289,7 +306,7 @@ func (g *Generator) createFundingTx(to types.Address, nonce uint64) *transaction
 	innerTx := &transaction.LegacyTx{
 		Nonce:    nonce,
 		GasPrice: gasPrice,
-		Gas:      g.config.GasLimit,
+		Gas:      g.fundingGas(),
 		To:       &to,
 		Value:    value,
 		Data:     nil,

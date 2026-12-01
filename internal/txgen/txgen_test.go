@@ -11,6 +11,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/params"
 )
 
 type fundingTestPool struct {
@@ -80,5 +81,19 @@ func TestPendingFundingDoesNotTriggerDuplicateFaucetBatch(t *testing.T) {
 	g.fundTestAccounts()
 	if pool.fundingCount != len(g.accounts) {
 		t.Fatalf("duplicate funding batch submitted: got %d funding txs", pool.fundingCount)
+	}
+}
+
+// A funding transfer creates its recipient, which under Profile 1
+// (EIP-8037) owes new-account state gas on top of the 21,000 intrinsic; a
+// 21,000-gas funding transfer runs out of gas and delivers nothing.
+func TestFundingTransferCoversNewAccountStateGas(t *testing.T) {
+	need := params.TxGas + params.StateBytesPerNewAccount*params.CostPerStateByteEIP8037
+	if FundingGasLimit < need {
+		t.Fatalf("FundingGasLimit %d < %d", FundingGasLimit, need)
+	}
+	g := New(context.Background(), &Config{GasLimit: 21_000, GasPrice: 1, FaucetAmount: 1}, &fundingTestPool{}, uint256.NewInt(94), types.Address{1}, nil)
+	if gas := g.createFundingTx(types.Address{2}, 0).Gas(); gas != FundingGasLimit {
+		t.Fatalf("funding gas %d, want %d", gas, FundingGasLimit)
 	}
 }
