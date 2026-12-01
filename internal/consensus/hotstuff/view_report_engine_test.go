@@ -509,3 +509,81 @@ func v14ProposeAndCheck(t *testing.T, e *ConsensusEngine, ch chan EngineOutput, 
 	p1Event(t, e, EventBlockChecked, block, parent)
 	return p1Votes(ch, MsgVote)
 }
+
+// ---------------------------------------------------------------------------
+// Service wiring: recover abstaining, collect, journal; a restart keeps it
+// ---------------------------------------------------------------------------
+
+type v14ServiceNet struct {
+	P2PPublisher
+	*v14Net
+}
+
+func v14P1Service(t *testing.T, setup *testSetup, base *Service, net *v14Net) (*Service, *ConsensusEngine) {
+	t.Helper()
+	s, e, _ := e7aService(t, setup, base)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	s.p2p = v14ServiceNet{v14Net: net}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	t.Cleanup(s.cancel)
+	return s, e
+}
+
+func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	id := p1TestIdentity
+	base, _ := newTestServiceWithDB(t, setup)
+	net := newV14Net("p0")
+	net.addEngine("p1", v14Responder(t, setup, 1, 21, p1VoteQC(t, setup, id, 20, types.Hash{0x20})))
+	net.addEngine("p2", v14Responder(t, setup, 2, 0, GenesisQC()))
+	net.addEngine("p3", v14Responder(t, setup, 3, 0, GenesisQC()))
+
+	s, e := v14P1Service(t, setup, base, net)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := e.VoteFloor(); !pending {
+		t.Fatal("journal-less start does not abstain")
+	}
+	s.startViewReports()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, pending := e.VoteFloor(); !pending || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.cancel()
+	s.wg.Wait()
+	if floor, pending := e.VoteFloor(); pending || floor != 22 {
+		t.Fatalf("floor %d pending %v, want 22", floor, pending)
+	}
+	if st := am43Load(t, base); st.VoteFloor != 22 || st.VoteFloorPending {
+		t.Fatalf("journal floor %d pending %v", st.VoteFloor, st.VoteFloorPending)
+	}
+
+	// Restart: the journal holds the floor; no new rounds, no abstention,
+	// and an operator floor below it does not lower it.
+	net.mu.Lock()
+	rounds := net.rounds
+	net.mu.Unlock()
+	s2, e2 := v14P1Service(t, setup, base, net)
+	if err := s2.SetOperatorVoteFloor(5); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	s2.startViewReports()
+	s2.cancel()
+	s2.wg.Wait()
+	if floor, pending := e2.VoteFloor(); pending || floor != 22 {
+		t.Fatalf("after restart: floor %d pending %v, want 22", floor, pending)
+	}
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	if net.rounds != rounds {
+		t.Fatalf("restart with a journalled floor ran %d new rounds", net.rounds-rounds)
+	}
+}
