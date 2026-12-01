@@ -29,6 +29,8 @@ type p1Smoke struct {
 	seen     []map[types.Hash]bool
 	proposed map[ViewNumber]bool
 	queue    []rotDelivery
+	// onRoute, when set, sees every output before it is routed.
+	onRoute func(from int, o EngineOutput)
 }
 
 func newP1Smoke(t *testing.T) *p1Smoke {
@@ -58,6 +60,9 @@ func (s *p1Smoke) imported(i int, h types.Hash) {
 }
 
 func (s *p1Smoke) route(from int, o EngineOutput) {
+	if s.onRoute != nil {
+		s.onRoute(from, o)
+	}
 	switch o.Type {
 	case OutputBroadcast:
 		for j := range s.engines {

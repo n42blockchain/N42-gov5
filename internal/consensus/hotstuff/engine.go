@@ -344,6 +344,30 @@ type ConsensusEngine struct {
 	voteFloor    ViewNumber
 	floorPending bool
 
+	// joinCert is the highest join certificate this node formed (V14-1 JC
+	// amendment): the f + 1 verified Timeouts of its latest weak-sync join.
+	// Journalled with the snapshot (profile 1) and reported by V14-1.
+	// Guarded by e.mu.
+	joinCert *JoinCertificate
+
+	// entryQC is the highest verified QC this node entered a view by (a QC
+	// view jump, a view-report QC): journalled unclamped with the view
+	// entry (V14-1, EntryQC) and counted for enter() and V14-1 reports. It
+	// is never the lock: the lock written to disk stays AM35-clamped.
+	// Guarded by e.mu.
+	entryQC *QuorumCertificate
+
+	// reportsWithheldBelow is S of the V14-1 start rule when the journal
+	// started with E < S (first upgrade from v1.3, a v1.3 interlude, a
+	// damaged entry section): this node signs by its vote record as the pin
+	// does but answers no view request, like a v1.3 member, until it holds
+	// a certificate with enter() >= S again. 0: not withholding. Guarded by
+	// e.mu.
+	reportsWithheldBelow ViewNumber
+	// reportsWithheldLoggedE is the E of the last "view report refused:
+	// E<S" line, so each E is logged once. Guarded by e.mu.
+	reportsWithheldLoggedE ViewNumber
+
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
 	caughtUpView ViewNumber
@@ -383,6 +407,20 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
 		VoteFloor:           e.voteFloor,
 		VoteFloorPending:    e.floorPending,
+	}
+	if e.profile1() {
+		// V14-1 durability: the TC and JC this node holds (entered by TC,
+		// entered by JC) are written with every record, so the view entry
+		// and the Timeout record carry them.
+		if tc := e.roundState.HighestTC(); tc != nil {
+			c := tc.Clone()
+			state.EntryTC = &c
+		}
+		state.EntryJC = e.joinCert.Clone()
+		if e.entryQC != nil {
+			qc := e.entryQC.Clone()
+			state.EntryQC = &qc
+		}
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
@@ -881,6 +919,46 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	}
 }
 
+// RestoreEntryCertificates reinstates the journalled entry certificates
+// (V14-1): the TC becomes the highest TC held, the JC the join certificate
+// held, so the invariant (a QC, TC or JC with enter() >= w for every view w
+// this node signed in) survives the restart and V14-1 reports them. Never
+// lowers either. Must only be called before the engine starts processing
+// events.
+func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roundState.UpdateHighestTC(tc)
+	e.keepJoinCertLocked(jc)
+}
+
+// RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry
+// QC held, for enter() and V14-1 reports. It does not touch the lock.
+// Never lowers it. Must only be called before the engine starts
+// processing events.
+func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.keepEntryQCLocked(qc)
+}
+
+// keepEntryQCLocked keeps qc as the entry QC held when it is above the
+// one held. Caller must hold e.mu.
+func (e *ConsensusEngine) keepEntryQCLocked(qc *QuorumCertificate) {
+	if qc != nil && qc.View > 0 && (e.entryQC == nil || qc.View > e.entryQC.View) {
+		c := qc.Clone()
+		e.entryQC = &c
+	}
+}
+
+// keepJoinCertLocked keeps jc as the join certificate held when it is above
+// the one held. Caller must hold e.mu.
+func (e *ConsensusEngine) keepJoinCertLocked(jc *JoinCertificate) {
+	if jc != nil && (e.joinCert == nil || jc.View() > e.joinCert.View()) {
+		e.joinCert = jc.Clone()
+	}
+}
+
 // MarkImportedOnRecovery records a block that is applied locally when the
 // engine recovers (the committed head) as imported. Must only be called
 // before the engine starts processing events.
@@ -1056,6 +1134,24 @@ func (e *ConsensusEngine) viewAfterTC(tcView ViewNumber) ViewNumber {
 		epochLength = e.epochManager.EpochLength()
 	}
 	return ViewAfterTimeout(tcView, e.leaderTenure, epochLength, rotate)
+}
+
+// enterRuleLocked is this engine's view-entry rule (V14-1 tenure
+// amendment): the same tenure, epoch length and rotation viewAfterTC uses.
+// Caller must hold e.mu (or own the engine before it starts).
+func (e *ConsensusEngine) enterRuleLocked() EnterRule {
+	var epochLength uint64
+	if e.epochManager != nil {
+		epochLength = e.epochManager.EpochLength()
+	}
+	return EnterRule{Tenure: e.leaderTenure, EpochLength: epochLength, Rotate: e.rotateOnTimeout, RotateFrom: e.rotateOnTimeoutFrom}
+}
+
+// EnterRule returns the engine's view-entry rule (see enterRuleLocked).
+func (e *ConsensusEngine) EnterRule() EnterRule {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.enterRuleLocked()
 }
 
 func (e *ConsensusEngine) isLeader(index ValidatorIndex, view ViewNumber, vs *ValidatorSet) bool {
@@ -1957,6 +2053,9 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
 
 	e.roundState.UpdateLockedQC(qc)
+	// V14-1: the view is entered by this QC; advanceToView journals it with
+	// the view entry (the lock written there may be AM35-clamped below it).
+	e.keepEntryQCLocked(qc)
 	e.roundState.ResetConsecutiveTimeouts()
 
 	if err := e.emit(EngineOutput{
