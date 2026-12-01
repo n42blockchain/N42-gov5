@@ -2658,7 +2658,33 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 // view reports give it W0 + 2 (startViewReports).
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4).
+//
+// CP1 section 6: on a datadir initialised from a snapshot bundle, q (the
+// bundle's highest verified certificate view) bounds the floor from below:
+// an operator floor below q + 2 refuses the start, and the V14-1 floor is
+// never below q + 2. The start log names the floor, q and its source.
 func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
+	var (
+		q     uint64
+		fromQ bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		q, fromQ, err = ReadCP1AnchorView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
+	}
+	if fromQ {
+		s.viewReportMinFloor = CP1MinFloor(q)
+		if s.operatorVoteFloor != nil {
+			if err := CheckCP1OperatorFloor(*s.operatorVoteFloor, q); err != nil {
+				log.Error("hotstuff: vote floor refused (CP1)", "operatorFloor", *s.operatorVoteFloor, "q", q,
+					"minFloor", s.viewReportMinFloor, "source", "operator")
+				return err
+			}
+		}
+	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
@@ -2667,6 +2693,18 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		after, _ := ce.VoteFloor()
 		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
 			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+	}
+	if fromQ {
+		floor, pending := ce.VoteFloor()
+		source := "journal"
+		switch {
+		case s.operatorVoteFloor != nil:
+			source = "operator"
+		case pending || noJournal:
+			source = "view-report (pending, abstaining)"
+		}
+		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
+			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
 	}
 	if !noJournal {
 		return nil

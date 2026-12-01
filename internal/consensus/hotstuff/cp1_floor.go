@@ -1,0 +1,65 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// CP1 section 6: a validator started from a snapshot bundle has no
+// consensus journal, and q -- the highest view of any verified certificate
+// in the bundle -- is a hard lower bound on its vote floor: the node
+// refuses any floor below q + 2, whether the operator gives it
+// (--consensus.vote-floor) or V14-1 derives it (W0 + 2). init-snapshot
+// records q; the node reads it at every start.
+
+package hotstuff
+
+import (
+	"encoding/binary"
+	"fmt"
+
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
+)
+
+// cp1AnchorViewKey holds q (u64 LE) in the HotStuffState table.
+var cp1AnchorViewKey = []byte("cp1_anchor_view")
+
+// WriteCP1AnchorView records q, the highest verified certificate view of the
+// snapshot bundle this datadir was initialised from (CP1 section 6).
+func WriteCP1AnchorView(tx kv.RwTx, q uint64) error {
+	return tx.Put(modules.HotStuffState, cp1AnchorViewKey, binary.LittleEndian.AppendUint64(nil, q))
+}
+
+// ReadCP1AnchorView returns q and whether the datadir started from a bundle.
+// A record of the wrong length is refused (the bound must not silently
+// vanish).
+func ReadCP1AnchorView(tx kv.Getter) (uint64, bool, error) {
+	v, err := tx.GetOne(modules.HotStuffState, cp1AnchorViewKey)
+	if err != nil {
+		return 0, false, err
+	}
+	if v == nil {
+		present, err := tx.Has(modules.HotStuffState, cp1AnchorViewKey)
+		if err != nil || !present {
+			return 0, false, err
+		}
+	}
+	if len(v) != 8 {
+		return 0, false, fmt.Errorf("cp1 anchor view record: %d bytes, want 8", len(v))
+	}
+	return binary.LittleEndian.Uint64(v), true, nil
+}
+
+// CP1MinFloor is the hard lower bound q + 2 (saturating).
+func CP1MinFloor(q uint64) ViewNumber {
+	if q+2 < q {
+		return ^ViewNumber(0)
+	}
+	return q + 2
+}
+
+// CheckCP1OperatorFloor refuses an operator floor below q + 2 (CP1 ruling 3).
+func CheckCP1OperatorFloor(operatorFloor, q uint64) error {
+	if min := CP1MinFloor(q); operatorFloor < min {
+		return fmt.Errorf("consensus.vote-floor %d is below q + 2 = %d (q = %d, the highest verified certificate view of the snapshot bundle; CP1 section 6)",
+			operatorFloor, min, q)
+	}
+	return nil
+}
