@@ -48,6 +48,7 @@ func appliedRecheckPruned(t *testing.T, preBalance int64, otherRowOnly bool, pru
 		t.Fatal(err)
 	}
 	child.GasLimit = 30_000_000
+	child.TxHash = block.TxRootAt([]*transaction.Transaction{tx}, child.Time) // the binding stage
 	blk := block.NewBlock(child, []*transaction.Transaction{tx})
 
 	rw, err := bc.ChainDB.BeginRw(context.Background())
