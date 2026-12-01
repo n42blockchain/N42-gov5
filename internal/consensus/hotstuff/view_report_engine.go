@@ -1,0 +1,245 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// V14-1 on the consensus engine: the responder's signed report, the
+// requester's adoption of reported certificates (AM38 item 1), and the
+// floor W0 + 2, journalled before the AM43 abstention ends. Profile 1 only.
+
+package hotstuff
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/log"
+)
+
+// ErrViewReportUnavailable: this engine neither serves nor requests view
+// reports (not profile 1, no H2-v4 identity, or not a member).
+var ErrViewReportUnavailable = errors.New("view report: not a profile-1 member with an H2-v4 identity")
+
+// viewReportReadyLocked reports whether V14-1 applies to this engine.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportReadyLocked() bool {
+	return e.profile1() && e.h2V4Identity != nil && e.isMember() && e.secretKey != nil
+}
+
+// ViewReportParams returns what a requester checks replies against: the
+// chain identity, the validator set (profile 1: the genesis set) and this
+// node's own index.
+func (e *ConsensusEngine) ViewReportParams() (H2V4ChainIdentity, *ValidatorSet, ValidatorIndex, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.viewReportReadyLocked() {
+		return H2V4ChainIdentity{}, nil, 0, ErrViewReportUnavailable
+	}
+	return *e.h2V4Identity, e.p1Set, e.myIndex, nil
+}
+
+// viewReportCert is a certificate the responder may report.
+type viewReportCert struct {
+	kind byte
+	view ViewNumber
+	cert []byte
+}
+
+// viewReportQCLocked classifies a QC this node holds for a report: the
+// genesis QC (kind 1, canonical bytes), or a QC that verifies in the Vote
+// domain (kind 1) or the Commit domain with a zero changes_hash (kind 2,
+// profile 1). It returns false for a QC that verifies in neither: the
+// responder reports only certificates it verified. Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportQCLocked(qc *QuorumCertificate) (viewReportCert, bool) {
+	if qc == nil {
+		return viewReportCert{}, false
+	}
+	if qc.View == 0 {
+		g := GenesisQC()
+		b, err := EncodeQC(&g)
+		return viewReportCert{kind: ViewReportKindQCVote, cert: b}, err == nil
+	}
+	b, err := EncodeQC(qc)
+	if err != nil {
+		return viewReportCert{}, false
+	}
+	if _, err := decodeCanonicalQC(b); err != nil {
+		return viewReportCert{}, false
+	}
+	if e.verifyQCWithSet(qc, e.p1Set) == nil {
+		return viewReportCert{kind: ViewReportKindQCVote, view: qc.View, cert: b}, true
+	}
+	if e.verifyCommitQCWithSet(qc, e.p1Set) == nil {
+		return viewReportCert{kind: ViewReportKindQCCommit, view: qc.View, cert: b}, true
+	}
+	return viewReportCert{}, false
+}
+
+// viewReportTCLocked is viewReportQCLocked for the highest TC: the TC and
+// its HighQC verify (a genesis HighQC is sent in its canonical form; the TC
+// signature covers only base(4, view)). Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReportCert, bool) {
+	if tc == nil || tc.View == 0 {
+		return viewReportCert{}, false
+	}
+	c := tc.Clone()
+	if c.HighQC.View == 0 {
+		c.HighQC = GenesisQC()
+	}
+	if c.HighQC.View >= c.View || e.verifyTCWithSet(&c, e.p1Set) != nil {
+		return viewReportCert{}, false
+	}
+	if c.HighQC.View > 0 && e.verifyQCAnyDomainWithSet(&c.HighQC, e.p1Set) != nil {
+		return viewReportCert{}, false
+	}
+	b, err := encodeTC(&c)
+	if err != nil {
+		return viewReportCert{}, false
+	}
+	if _, err := decodeCanonicalTC(b); err != nil {
+		return viewReportCert{}, false
+	}
+	return viewReportCert{kind: ViewReportKindTC, view: c.View, cert: b}, true
+}
+
+// BuildViewReport is the responder (V14-1): this member's highest-view
+// verified certificate, QC or TC (on a tie the QC), with
+// v_m = min(current view, cert.view + 1), signed over nonce. A node that
+// holds only the genesis QC reports it. A journal-less node answers too: it
+// reports only certificates it verified.
+func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.viewReportReadyLocked() {
+		return nil, ErrViewReportUnavailable
+	}
+	// The highest QC this node holds and verified: the lock or the last
+	// committed QC, whichever is higher, else the other, else genesis.
+	lock, committed := e.roundState.LockedQC(), e.roundState.LastCommittedQC()
+	first, second := lock, committed
+	if committed != nil && (lock == nil || committed.View > lock.View) {
+		first, second = committed, lock
+	}
+	best, ok := e.viewReportQCLocked(first)
+	if !ok {
+		if best, ok = e.viewReportQCLocked(second); !ok {
+			best, _ = e.viewReportQCLocked(&QuorumCertificate{})
+		}
+	}
+	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok && tc.view > best.view {
+		best = tc
+	}
+	vm := e.roundState.CurrentView()
+	if best.view+1 > best.view && best.view+1 < vm {
+		vm = best.view + 1
+	}
+	var zero types.Hash
+	r := &ViewReport{
+		Version: ViewReportVersion, Member: uint32(e.myIndex), VM: vm, Kind: best.kind, Cert: best.cert,
+		Sig: e.secretKey.Sign(ViewReportPreimage(*e.h2V4Identity, nonce, vm, best.kind, zero, best.cert)).Marshal(),
+	}
+	return r.Encode(), nil
+}
+
+// AdoptViewReport takes the certificate of a reply that passed checks 1-5
+// (verified, AM44 item 2) through the normal certificate paths (AM38 item
+// 1): a QC above the current view is a QC view jump -- lock on it, request
+// sync, move to qc.view + 1; a QC at or below the view only raises the lock;
+// a TC moves the node past tc.view and its HighQC raises the lock. None of
+// this casts a vote: an abstaining node keeps abstaining until its floor is
+// journalled. Only call with a VerifiedViewReport from VerifyViewReport
+// against this engine's ViewReportParams.
+func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
+	if rep == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() {
+		return nil
+	}
+	switch {
+	case rep.QC != nil:
+		return e.adoptViewReportQCLocked(rep.QC)
+	case rep.TC != nil:
+		return e.adoptViewReportTCLocked(rep.TC)
+	}
+	return nil
+}
+
+// adoptViewReportQCLocked: the QC view-jump path for a verified QC (as
+// tryQCViewJump after its verification). Caller must hold e.mu.
+func (e *ConsensusEngine) adoptViewReportQCLocked(qc *QuorumCertificate) error {
+	if qc.View == 0 || !certViewValid(qc.View) {
+		return nil
+	}
+	currentView := e.roundState.CurrentView()
+	targetView := qc.View + 1
+	if targetView <= currentView {
+		e.adoptVerifiedQC(qc, "view-report")
+		return nil
+	}
+	log.Info("hotstuff: QC view jump from a view report (V14-1, AM38 item 1)",
+		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
+	e.roundState.UpdateLockedQC(qc)
+	e.roundState.ResetConsecutiveTimeouts()
+	if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: currentView, TargetView: targetView}); err != nil {
+		return err
+	}
+	if err := e.advanceToView(targetView); err != nil {
+		return err
+	}
+	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+}
+
+// adoptViewReportTCLocked: the TC view-jump path for a verified TC (as
+// processEmbeddedTC after its verification). Caller must hold e.mu.
+func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error {
+	if tc.View == 0 || !certViewValid(tc.View) {
+		return nil
+	}
+	e.roundState.UpdateHighestTC(tc)
+	if tc.HighQC.View > 0 {
+		e.adoptVerifiedQC(&tc.HighQC, "view-report-tc")
+	}
+	currentView := e.roundState.CurrentView()
+	targetView := e.viewAfterTC(tc.View)
+	if targetView <= currentView {
+		return nil
+	}
+	log.Info("hotstuff: TC view jump from a view report (V14-1)",
+		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
+	if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: currentView, TargetView: targetView}); err != nil {
+		return err
+	}
+	if err := e.advanceToView(targetView); err != nil {
+		return err
+	}
+	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+}
+
+// SetViewReportFloor ends the AM43 abstention with the V14-1 floor
+// W0 + 2 (never below minFloor, CP1's q + 2). The floor is journalled
+// BEFORE the abstention ends: on a journal failure the node keeps
+// abstaining and the error is returned. It does nothing when the node is
+// not abstaining (a journal or the operator already gave the floor, which
+// is final). It returns the floor in force and whether this call set it.
+func (e *ConsensusEngine) SetViewReportFloor(w0, minFloor ViewNumber) (ViewNumber, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.floorPending {
+		return e.voteFloor, false, nil
+	}
+	if e.voteJournal == nil {
+		return 0, false, errors.New("view report floor: no vote journal; the floor cannot be persisted")
+	}
+	floor := ViewReportFloor(w0, minFloor)
+	prevFloor := e.voteFloor
+	e.voteFloor, e.floorPending = max(floor, prevFloor), false
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		e.voteFloor, e.floorPending = prevFloor, true
+		return 0, false, fmt.Errorf("journal the view-report floor %d: %w", floor, err)
+	}
+	log.Warn("hotstuff: vote floor from signed view reports (V14-1)",
+		"floor", e.voteFloor, "w0", w0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView())
+	return e.voteFloor, true, nil
+}
