@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -318,15 +319,17 @@ func p1InclGov5Execute(t *testing.T, cfg *params.ChainConfig, v *p1InclVector) (
 	return -1, nil
 }
 
-// p1InclKnownMismatch is gov5's answer, where it differs from the vectors,
-// at this branch's base (fix/p1-builder-includability 8e387c3e; the pin
-// 9d2c521a answers the same). Each is a finding to discuss, not a patch:
-// see the report on test/p1-includability-vectors. A change to gov5's
-// check that moves any of these fails the test until the table follows.
+// p1InclKnownMismatch is gov5's answer where its OUTCOME differs from a
+// vector, at this branch's base (fix/p1-builder-includability 8e387c3e; the
+// pin 9d2c521a answers the same). Coordinator ruling 2026-12-01: the outcome
+// binds; a refusal's id must be one of the conditions the block really
+// violates (p1InclViolations), exact for a single-fault vector, any member
+// of the set for a multi-fault one; gov5's order is not restructured. Each
+// entry is a finding, not a patch. A change to gov5's check that moves any
+// of these fails the test until the table follows.
 var p1InclKnownMismatch = map[string]string{
-	// Stage 0.
-	"refuse_tx_type_altsig":          "refuse/tx_decode", // gov5's decoder knows no 0x50 envelope
-	"refuse_legacy_without_chain_id": "accept",           // O1: the signer falls back to Homestead
+	// O1 (ruled: refused under chain_id): the signer falls back to Homestead.
+	"refuse_legacy_without_chain_id": "accept",
 	// floor_gas and execution_gas_cap: not in the check (gov5 shape 5).
 	"refuse_floor_gas_short":                      "accept",
 	"gov5_shape5_gas_between_intrinsic_and_floor": "accept",
@@ -341,19 +344,228 @@ var p1InclKnownMismatch = map[string]string{
 	"gov5_shape4_authority_then_sender":              "accept",
 	"gov5_shape4_self_sponsored":                     "accept",
 	"gov5_shape3_credit_to_payee_delegated_in_block": "accept",
-	"order_authority_before_state":                   "refuse/nonce",
 	// The in-block credit (gov5 shapes 1 and 2).
 	"refuse_fund_then_spend":                    "accept",
 	"refuse_fund_then_spend_partial":            "accept",
 	"gov5_shape1_credit_to_fresh_account":       "accept",
 	"gov5_shape2_credit_from_underfunded_type4": "accept",
-	// Evaluation order.
-	"order_transaction_before_block_gas": "refuse/block_gas", // block gas is a prefix test before each tx's stage-1 rules
-	"order_state_before_balance":         "refuse/balance",   // per sender (code, nonces, balance), not per stage
 }
 
-// TestP1IncludabilityVectors compares gov5's vote check with every vector by
-// outcome and check id, and pins the mismatches to p1InclKnownMismatch.
+// p1InclMultiFault is the local table of the vectors whose block violates
+// more than one condition, with every id it violates (sorted), until the
+// vector schema lists them (rs's schema bump). The test re-derives each set
+// with p1InclViolations and fails if the table and the derivation disagree,
+// or if a multi-fault vector is missing here.
+var p1InclMultiFault = map[string][]string{
+	"refuse_tx_type_altsig": {"tx_decode", "tx_type"}, // ruled: an unknown type byte accepts either
+	// Without calldata the floor IS the EIP-2780 base, so gas under the
+	// intrinsic gas is under the floor as well.
+	"refuse_intrinsic_transfer_short":      {"floor_gas", "intrinsic_gas"},
+	"refuse_intrinsic_self_transfer_short": {"floor_gas", "intrinsic_gas"},
+	"order_transaction_lowest_index":       {"fee_cap_below_base_fee", "floor_gas", "intrinsic_gas"},
+	// An absent sender has balance 0, so it cannot pay either.
+	"refuse_nonce_unknown_sender": {"balance", "nonce"},
+	// carol (balance 0 at the parent) spends the payment she received.
+	"gov5_shape3_credit_to_payee_delegated_in_block": {"authority_is_sender", "balance"},
+	// The order vectors: two faults each by construction.
+	"order_envelope_before_transaction":  {"chain_id", "fee_cap_below_base_fee"},
+	"order_within_transaction":           {"fee_cap_below_base_fee", "priority_fee_above_fee_cap"},
+	"order_transaction_before_block_gas": {"block_gas", "priority_fee_above_fee_cap"},
+	"order_block_gas_before_state":       {"block_gas", "nonce"},
+	"order_authority_before_state":       {"authority_is_sender", "nonce"},
+	"order_code_before_nonce":            {"nonce", "sender_code"},
+	"order_state_before_balance":         {"balance", "nonce"},
+}
+
+// p1InclSet returns the ids a refusal of v may report: every condition the
+// block really violates.
+func p1InclSet(t *testing.T, cfg *params.ChainConfig, v *p1InclVector) []string {
+	t.Helper()
+	ids := p1InclViolations(t, cfg, v)
+	out := make([]string, 0, len(ids))
+	for id := range ids {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// p1InclViolations evaluates every condition of the draft's section 3.2
+// independently (no early exit, no order), with the coordinator's rulings:
+// a legacy transaction without a chain id violates chain_id; an authority
+// is recovered iff y-parity is 0/1, 0 < r < n, 0 < s <= n/2
+// (Authorization.RecoverSigner); sums are computed without wrap. The gas
+// numbers come from gov5's executor functions (p1InclGas). A transaction
+// that does not decode, or whose sender does not recover, contributes its
+// stage-0 ids only.
+func p1InclViolations(t *testing.T, cfg *params.ChainConfig, v *p1InclVector) map[string]bool {
+	t.Helper()
+	ids := map[string]bool{}
+	hdr := v.header()
+	signer := transaction.LatestSignerForChainID(cfg.ChainID)
+	type sent struct {
+		from types.Address
+		tx   *transaction.Transaction
+	}
+	var txs []sent
+	declared := new(big.Int)
+	for _, s := range v.Transactions {
+		raw, err := hexutil.Decode(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := transaction.DecodeEthereumTransaction(raw)
+		if err != nil {
+			ids["tx_decode"] = true
+			if len(raw) > 0 && raw[0] < 0x7f && !transaction.Profile1TxTypeAllowed(raw[0]) {
+				ids["tx_type"] = true // an unknown or refused type byte
+			}
+			continue
+		}
+		declared.Add(declared, new(big.Int).SetUint64(tx.Gas()))
+		if !transaction.Profile1TxTypeAllowed(tx.Type()) {
+			ids["tx_type"] = true
+		}
+		from, err := transaction.Sender(signer, tx)
+		switch {
+		case errors.Is(err, transaction.ErrInvalidChainId):
+			ids["chain_id"] = true
+			// The signature on its own terms, under the chain id it names.
+			if _, serr := transaction.Sender(transaction.LatestSignerForChainID(tx.ChainId().ToBig()), tx); serr != nil {
+				ids["signature"] = true
+			}
+			continue
+		case err != nil:
+			ids["signature"] = true
+			continue
+		}
+		if tx.Type() == transaction.LegacyTxType && !tx.Protected() {
+			ids["chain_id"] = true
+		}
+		feeCap, tip := tx.GasFeeCap(), tx.GasTipCap()
+		if feeCap == nil {
+			feeCap = tx.GasPrice()
+		}
+		if tip == nil {
+			tip = feeCap
+		}
+		if tip.Gt(feeCap) {
+			ids["priority_fee_above_fee_cap"] = true
+		}
+		if feeCap.Lt(hdr.BaseFee) {
+			ids["fee_cap_below_base_fee"] = true
+		}
+		if tx.Type() == transaction.SetCodeTxType && len(tx.AuthList()) == 0 {
+			ids["empty_authorization_list"] = true
+		}
+		if tx.To() == nil && len(tx.Data()) > params.MaxInitCodeSizeEIP7954 {
+			ids["initcode_size"] = true
+		}
+		if tx.Nonce() == ^uint64(0) {
+			ids["nonce_max"] = true
+		}
+		ig, fl := p1InclGas(t, from, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.AuthList())
+		if ig > tx.Gas() {
+			ids["intrinsic_gas"] = true
+		}
+		if fl > tx.Gas() {
+			ids["floor_gas"] = true
+		}
+		if max(ig, fl) > fixedgas.MaxTxnGasLimit {
+			ids["execution_gas_cap"] = true
+		}
+		txs = append(txs, sent{from, tx})
+	}
+	if declared.Cmp(new(big.Int).SetUint64(hdr.GasLimit)) > 0 {
+		ids["block_gas"] = true
+	}
+	senders := map[types.Address]bool{}
+	for _, s := range txs {
+		senders[s.from] = true
+	}
+	for _, s := range txs {
+		for _, a := range s.tx.AuthList() {
+			if a == nil {
+				continue
+			}
+			if authority, err := a.RecoverSigner(); err == nil && senders[authority] {
+				ids["authority_is_sender"] = true
+			}
+		}
+	}
+	// Parent state: code, the nonce sequence, and the worst case against
+	// the parent balance only, per sender.
+	type acct struct {
+		nonce   uint64
+		balance *big.Int
+		code    bool
+	}
+	parent := map[types.Address]acct{}
+	for a, acc := range v.ParentState {
+		bal, err := uint256.FromHex(acc.Balance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce, err := hexutil.DecodeUint64(acc.Nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, err := hexutil.Decode(acc.Code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent[types.HexToAddress(a)] = acct{nonce, bal.ToBig(), len(code) > 0}
+	}
+	next := map[types.Address]uint64{}
+	cost := map[types.Address]*big.Int{}
+	for _, s := range txs {
+		p, ok := parent[s.from]
+		if !ok {
+			p = acct{balance: new(big.Int)}
+		}
+		if p.code {
+			ids["sender_code"] = true
+		}
+		n, seen := next[s.from]
+		if !seen {
+			n = p.nonce
+		}
+		if s.tx.Nonce() != n {
+			ids["nonce"] = true
+		}
+		next[s.from] = s.tx.Nonce() + 1
+		feeCap := s.tx.GasFeeCap()
+		if feeCap == nil {
+			feeCap = s.tx.GasPrice()
+		}
+		c := new(big.Int).Mul(new(big.Int).SetUint64(s.tx.Gas()), feeCap.ToBig())
+		if val := s.tx.Value(); val != nil {
+			c.Add(c, val.ToBig())
+		}
+		if cost[s.from] == nil {
+			cost[s.from] = new(big.Int)
+		}
+		cost[s.from].Add(cost[s.from], c)
+		if cost[s.from].Cmp(p.balance) > 0 {
+			ids["balance"] = true
+		}
+	}
+	return ids
+}
+
+func p1InclContains(set []string, id string) bool {
+	for _, s := range set {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestP1IncludabilityVectors compares gov5's vote check with every vector:
+// the outcome must match, and a refusal's id must be in the vector's
+// acceptable set (exact for a single-fault vector). Outcome mismatches are
+// pinned to p1InclKnownMismatch.
 func TestP1IncludabilityVectors(t *testing.T) {
 	f := loadP1InclVectors(t)
 	cfg := p1InclConfig(t, f)
@@ -363,21 +575,32 @@ func TestP1IncludabilityVectors(t *testing.T) {
 	for i := range f.Vectors {
 		v := &f.Vectors[i]
 		seen[v.Name] = true
-		want := p1InclVerdict{Result: v.Expected.Result, Check: v.Expected.Check}
+		set := p1InclSet(t, cfg, v)
+		// The derivation against the vector itself and the local table.
+		if (v.Expected.Result == "accept") != (len(set) == 0) {
+			t.Errorf("%s: derived violations %v, vector expects %s", v.Name, set, v.Expected.Result)
+		}
+		if v.Expected.Result == "refuse" && !p1InclContains(set, v.Expected.Check) {
+			t.Errorf("%s: vector id %s not among the derived violations %v", v.Name, v.Expected.Check, set)
+		}
+		listed, isMulti := p1InclMultiFault[v.Name]
+		if isMulti != (len(set) > 1) || (isMulti && strings.Join(listed, ",") != strings.Join(set, ",")) {
+			t.Errorf("%s: derived violations %v, local multi-fault table %v", v.Name, set, listed)
+		}
 		got := p1InclGov5Check(t, cfg, v)
 		if got.Check == "unmapped" {
 			t.Errorf("%s: gov5 refusal not mapped to an id: %v", v.Name, got.Err)
 		}
-		if got.String() == want.String() {
+		if got.Result == v.Expected.Result && (got.Result == "accept" || p1InclContains(set, got.Check)) {
 			match++
 			if known, ok := p1InclKnownMismatch[v.Name]; ok {
-				t.Errorf("%s: now matches (%s); listed as a known mismatch %s", v.Name, got, known)
+				t.Errorf("%s: now matches (%s in %v); listed as a known mismatch %s", v.Name, got, set, known)
 			}
 			continue
 		}
-		report = append(report, fmt.Sprintf("%-48s want %-36s gov5 %-28s (%v)", v.Name, want, got, got.Err))
+		report = append(report, fmt.Sprintf("%-48s want %s in %v, gov5 %s (%v)", v.Name, v.Expected.Result, set, got, got.Err))
 		if known := p1InclKnownMismatch[v.Name]; known != got.String() {
-			t.Errorf("%s: want %s, gov5 %s, known mismatch %q: %v", v.Name, want, got, known, got.Err)
+			t.Errorf("%s: want %s in %v, gov5 %s, known mismatch %q: %v", v.Name, v.Expected.Result, set, got, known, got.Err)
 		}
 	}
 	for name := range p1InclKnownMismatch {
@@ -386,7 +609,7 @@ func TestP1IncludabilityVectors(t *testing.T) {
 		}
 	}
 	sort.Strings(report)
-	t.Logf("gov5 vote check vs %d vectors: %d match, %d differ", len(f.Vectors), match, len(report))
+	t.Logf("gov5 vote check vs %d vectors (outcome, and id in the violated set): %d match, %d differ", len(f.Vectors), match, len(report))
 	for _, line := range report {
 		t.Log(line)
 	}
