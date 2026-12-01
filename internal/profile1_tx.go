@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/holiman/uint256"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/params"
@@ -55,6 +57,37 @@ func CheckProfile1Protected(config *params.ChainConfig, t *transaction.Transacti
 		return nil
 	}
 	return ErrProfile1Unprotected
+}
+
+// ErrProfile1FeeWidth: a Profile-1 transaction whose gasPrice,
+// maxFeePerGas or maxPriorityFeePerGas is wider than 128 bits. The vectors
+// report it under tx_decode: every other client's decoder holds fees in
+// 128 bits and refuses such bytes before any other rule.
+var ErrProfile1FeeWidth = errors.New("profile 1: fee field wider than 128 bits")
+
+// profile1MaxFeeBits is the width of a fee field on Profile 1.
+const profile1MaxFeeBits = 128
+
+// CheckProfile1FeeWidth refuses, on a Standard Profile 1 chain, a
+// transaction carrying a fee field (gasPrice for types 0 and 1,
+// maxFeePerGas and maxPriorityFeePerGas for types 2 and 4) wider than 128
+// bits: 2^128 - 1 passes, 2^128 is refused. It is the tx_decode stage, so
+// every caller runs it first, before the type rule. Value is not a fee and
+// is not bounded here. A chain outside the profile is never refused here.
+func CheckProfile1FeeWidth(config *params.ChainConfig, t *transaction.Transaction) error {
+	if !config.IsProfile1() || t == nil {
+		return nil
+	}
+	// For types 0 and 1 the fee cap and the tip both return gasPrice.
+	for _, f := range [...]struct {
+		name string
+		v    *uint256.Int
+	}{{"gasPrice", t.GasPrice()}, {"maxFeePerGas", t.GasFeeCap()}, {"maxPriorityFeePerGas", t.GasTipCap()}} {
+		if f.v != nil && f.v.BitLen() > profile1MaxFeeBits {
+			return fmt.Errorf("%w: %s is %d bits", ErrProfile1FeeWidth, f.name, f.v.BitLen())
+		}
+	}
+	return nil
 }
 
 // ErrProfile1BodyVerifiers: a Profile-1 block body carrying verifiers,

@@ -88,6 +88,9 @@ func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmi
 	}
 	r := c.rules
 	number := r.number
+	if err := CheckProfile1FeeWidth(r.config, t); err != nil {
+		return nil, fmt.Errorf("%w: deferred execution: block %d tx %d: %v", ErrDeferredNotIncludable, number, c.count, err)
+	}
 	if err := CheckProfile1TxType(r.config, t.Type()); err != nil {
 		return nil, fmt.Errorf("%w: deferred execution: block %d tx %d: %v", ErrDeferredNotIncludable, number, c.count, err)
 	}
