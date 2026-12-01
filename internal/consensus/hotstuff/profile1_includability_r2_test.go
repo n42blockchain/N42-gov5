@@ -372,6 +372,7 @@ func p1R2DecodeID(err error) string {
 //	internal.ErrDeferredBinding ": rewards_root:"                -> rewards_root
 //	internal.ErrDeferredBinding ": rewards_body:"                -> rewards_body
 //	internal.ErrProfile1BodyVerifiers                            -> body_verifiers
+//	internal.ErrProfile1BodyZkProof (fifth slot present)          -> body_zkproof
 //	ErrProfile1Seal, ErrProfile1Proposer                         -> seal (out of scope: a harness bug)
 func p1R2ID(err error) string {
 	msg := err.Error()
@@ -397,8 +398,10 @@ func p1R2ID(err error) string {
 		return "deferred_fields"
 	case errors.Is(err, internal.ErrProfile1BodyVerifiers):
 		return "body_verifiers"
+	case errors.Is(err, internal.ErrProfile1BodyZkProof):
+		return "body_zkproof"
 	case errors.Is(err, internal.ErrDeferredBinding):
-		for _, id := range []string{"tx_root", "rewards_root", "rewards_body", "body_verifiers"} {
+		for _, id := range []string{"tx_root", "rewards_root", "rewards_body", "body_verifiers", "body_zkproof"} {
 			if strings.Contains(msg, "the block: "+id+":") {
 				return id
 			}
@@ -736,12 +739,7 @@ func p1R2ImportID(err error) string {
 // p1R2Known: vectors where gov5's outcome or id is known to differ, with
 // gov5's verdict. Each entry is a finding, not a patch; a change to gov5
 // that moves any of them fails the test until the table follows.
-//
-// Slot 5 (body_zkproof): the coordinator ruled the fifth body element
-// absent on P1; the rule is not on this branch yet (deferred_binding.go
-// states the fifth slot carries no rule), so gov5 accepts the vector.
 var p1R2Known = map[string]string{
-	"refuse_body_zkproof": "accept",
 	// The draft refuses a fee field wider than 128 bits at tx_decode
 	// ("every client's decoder holds fees in 128 bits"). gov5's does not:
 	// GasFeeCap and GasTipCap are uint256 (common/transaction/dynamic_fee_tx.go),
