@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
@@ -416,6 +417,16 @@ func (r *ViewReportRound) Add(body []byte) (*VerifiedViewReport, error) {
 		}
 	}
 	return rep, nil
+}
+
+// Senders lists the members counted so far, ascending.
+func (r *ViewReportRound) Senders() []uint32 {
+	out := make([]uint32, 0, len(r.got))
+	for m := range r.got {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // Counted is the number of distinct members counted so far.

@@ -81,10 +81,10 @@ func (c *ViewReportConfig) defaults() {
 // distinct other members counted.
 // Every reply that passes checks 1-5 has its certificate adopted (AM38 item
 // 1); a reply refused at check 1, 3 or 4 is penalised.
-func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, nonce types.Hash, timeout time.Duration) (ViewNumber, bool) {
+func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, nonce types.Hash, timeout time.Duration) (viewReportRoundResult, bool) {
 	id, vs, self, rule, err := e.ViewReportParams()
 	if err != nil {
-		return 0, false
+		return viewReportRoundResult{}, false
 	}
 	round := NewViewReportRound(nonce, self, id, vs, rule)
 	replies := net.RequestViewReports(ctx, nonce, timeout)
@@ -106,10 +106,16 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 				for range replies {
 				}
 			}()
-			return n0, true
+			return viewReportRoundResult{n0: n0, senders: round.Senders()}, true
 		}
 	}
-	return 0, false
+	return viewReportRoundResult{}, false
+}
+
+// viewReportRoundResult is a completed round: N0 and the members counted.
+type viewReportRoundResult struct {
+	n0      ViewNumber
+	senders []uint32
 }
 
 // RunViewReportCollection runs V14-1 rounds for an abstaining engine until
@@ -122,7 +128,7 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 	defer wg.Wait() // after cancel (defers run last-in first-out)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan ViewNumber, 1)
+	results := make(chan viewReportRoundResult, 1)
 	start := func() {
 		nonce, err := cfg.NonceSource()
 		if err != nil {
@@ -132,9 +138,9 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if n0, ok := runViewReportRound(ctx, e, net, nonce, cfg.ReplyTimeout); ok {
+			if res, ok := runViewReportRound(ctx, e, net, nonce, cfg.ReplyTimeout); ok {
 				select {
-				case results <- n0:
+				case results <- res:
 				case <-ctx.Done():
 				}
 			}
@@ -152,8 +158,9 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 			return
 		case <-ticker.C:
 			start()
-		case n0 := <-results:
-			floor, set, err := e.SetViewReportFloor(n0, cfg.MinFloor)
+		case res := <-results:
+			n0 := res.n0
+			floor, set, err := e.SetViewReportFloorFrom(n0, cfg.MinFloor, res.senders)
 			if err != nil {
 				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue

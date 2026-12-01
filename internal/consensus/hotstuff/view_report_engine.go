@@ -307,6 +307,13 @@ func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error 
 // not abstaining (a journal or the operator already gave the floor, which
 // is final). It returns the floor in force and whether this call set it.
 func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumber, bool, error) {
+	return e.SetViewReportFloorFrom(n0, minFloor, nil)
+}
+
+// SetViewReportFloorFrom is SetViewReportFloor naming the members whose
+// counted reports gave n0 (logged with the floor: reports=<k>
+// senders=[...]).
+func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, senders []uint32) (ViewNumber, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.floorPending {
@@ -323,6 +330,7 @@ func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumbe
 		return 0, false, fmt.Errorf("journal the view-report floor %d: %w", floor, err)
 	}
 	log.Warn("hotstuff: vote floor from signed view reports (V14-1)",
-		"floor", e.voteFloor, "n0", n0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView())
+		"floor", e.voteFloor, "n0", n0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView(),
+		"reports", len(senders), "senders", fmt.Sprint(senders))
 	return e.voteFloor, true, nil
 }

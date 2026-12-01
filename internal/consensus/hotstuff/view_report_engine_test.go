@@ -587,3 +587,22 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 		t.Fatalf("restart with a journalled floor ran %d new rounds", net.rounds-rounds)
 	}
 }
+
+// A completed round names the members it counted (the floor log line's
+// reports=<k> senders=[...]): 2f+1 = 3 distinct others, ascending.
+func TestViewReportRoundNamesItsSenders(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _, _ := v14Requester(t, setup, 3)
+	net := newV14Net("me")
+	for _, i := range []int{2, 0, 1} {
+		net.addEngine(fmt.Sprintf("p%d", i), v14Responder(t, setup, i, 0, GenesisQC()))
+	}
+	res, ok := runViewReportRound(context.Background(), e, net, types.Hash{0x5e}, time.Second)
+	if !ok || fmt.Sprint(res.senders) != "[0 1 2]" {
+		t.Fatalf("round ok %v senders %v, want [0 1 2]", ok, res.senders)
+	}
+	floor, set, err := e.SetViewReportFloorFrom(res.n0, 0, res.senders)
+	if err != nil || !set || floor == 0 {
+		t.Fatalf("floor %d set %v err %v", floor, set, err)
+	}
+}
