@@ -391,3 +391,31 @@ func VerifyCompressed(signature, pub, msg []byte) bool {
 	// Validate signature and PKs since we will uncompress them here
 	return new(blstSignature).VerifyCompressed(signature, true, pub, true, msg, dst)
 }
+
+// AggregateVerifyMessages is AggregateVerify over messages of any length:
+// sig is checked against the pairs (pubKeys[i], msgs[i]). The messages must
+// be pairwise distinct (a repeated message is refused, so a caller sums the
+// keys that share a message first); every key is a proof-of-possession key
+// (POP ciphersuite), which makes the scheme sound. One multi-pairing in all.
+func AggregateVerifyMessages(sig common.Signature, pubKeys []common.PublicKey, msgs [][]byte) bool {
+	s, ok := sig.(*Signature)
+	if !ok || s == nil || s.s == nil || len(pubKeys) == 0 || len(pubKeys) != len(msgs) {
+		return false
+	}
+	seen := make(map[string]struct{}, len(msgs))
+	rawKeys := make([]*blstPublicKey, len(pubKeys))
+	rawMsgs := make([]blst.Message, len(msgs))
+	for i := range pubKeys {
+		pk, ok := unwrapPublicKey(pubKeys[i])
+		if !ok {
+			return false
+		}
+		if _, dup := seen[string(msgs[i])]; dup {
+			return false
+		}
+		seen[string(msgs[i])] = struct{}{}
+		rawKeys[i] = pk.p
+		rawMsgs[i] = msgs[i]
+	}
+	return s.s.AggregateVerify(false, rawKeys, false, rawMsgs, dst)
+}

@@ -53,6 +53,13 @@ func AggregateMultiplePubkeys(pubs []PublicKey) PublicKey {
 	return blst.AggregateMultiplePubkeys(pubs)
 }
 
+// AggregateVerifyMessages verifies sig against the pairs (pubKeys[i],
+// msgs[i]) with messages of any length, which must be pairwise distinct
+// (BLS AggregateVerify, POP keys).
+func AggregateVerifyMessages(sig Signature, pubKeys []PublicKey, msgs [][]byte) bool {
+	return blst.AggregateVerifyMessages(sig, pubKeys, msgs)
+}
+
 // AggregateSignatures converts a list of signatures into a single, aggregated sig.
 func AggregateSignatures(sigs []common.Signature) common.Signature {
 	return blst.AggregateSignatures(sigs)
