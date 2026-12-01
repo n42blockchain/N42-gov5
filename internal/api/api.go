@@ -273,6 +273,7 @@ func (api *API) SetMiner(m MinerAdmin) {
 }
 
 func (api *API) Apis() []jsonrpc.API {
+	api.enableSnapshotTags()
 	nonceLock := new(AddrLocker)
 	return []jsonrpc.API{
 		{
@@ -342,6 +343,10 @@ func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.Int
 }
 
 func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.IntraBlockState {
+	blockNrOrHash, err := n.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return nil // StateUnavailableError reports why
+	}
 	if ibs := n.overlayState(tx, blockNrOrHash); ibs != nil {
 		return ibs
 	}
@@ -466,6 +471,10 @@ func plainStateGapRefusal(tx kv.Tx, h uint64) error {
 // refusal for blockNrOrHash, or nil when State was nil for another reason
 // (those keep their existing null result).
 func (n *API) StateUnavailableError(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) error {
+	blockNrOrHash, err := n.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return err
+	}
 	_, blockHash, err := rpchelper.GetCanonicalBlockNumber(blockNrOrHash, tx)
 	if err != nil {
 		return nil
@@ -769,6 +778,9 @@ func normalizeBlockNumberForHistory(number jsonrpc.BlockNumber, bc common.IBlock
 	if number == jsonrpc.PendingBlockNumber || number == jsonrpc.LatestBlockNumber || number == jsonrpc.SafeBlockNumber || number == jsonrpc.FinalizedBlockNumber {
 		return number, nil
 	}
+	if number == jsonrpc.EarliestTagBlockNumber {
+		number = jsonrpc.EarliestBlockNumber // ungated callers keep the legacy meaning
+	}
 	if number < 0 {
 		return 0, fmt.Errorf("invalid block number: %d", number)
 	}
@@ -1014,6 +1026,10 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 	var header block.IHeader
 	var err error
 	if blockNr, ok := blockNrOrHash.Number(); ok {
+		blockNr, resolveErr := api.gateNumber(kindState, blockNr)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
 		resolvedBlockNr, resolveErr := normalizeBlockNumberForHistory(blockNr, api.BlockChain())
 		if resolveErr != nil {
 			return nil, resolveErr
@@ -1152,6 +1168,10 @@ func (s *BlockChainAPI) Call(ctx context.Context, args TransactionArgs, blockNrO
 
 func BlockByNumber(ctx context.Context, number jsonrpc.BlockNumber, n *API) (block.IBlock, error) {
 	// Pending and latest both resolve to the current block
+	number, err := n.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, n.BlockChain())
 	if err != nil {
 		return nil, err
@@ -1347,6 +1367,12 @@ func (s *BlockChainAPI) GetBlockByHash(ctx context.Context, hash avmcommon.Hash,
 
 	if block != nil {
 		return RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
+	}
+	// CP1 section 7: a hash below headersFrom is unknown, not an error.
+	if err != nil && s.api.snapshotBounds().IsSnapshot() {
+		if h, _ := s.api.BlockChain().GetHeaderByHash(avmtypes.ToastHash(hash)); h == nil {
+			return nil, nil
+		}
 	}
 	return nil, err
 }
