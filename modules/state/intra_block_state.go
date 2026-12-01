@@ -1721,12 +1721,16 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 					slots[key] = new(uint256.Int) // zero = deleted
 				}
 				// captureWipedSlots scanned the reader's storage at
-				// selfdestruct time. On a real-writer-per-tx path
-				// (replay-v2), a slot an earlier tx in THIS block already
+				// selfdestruct time. On a path that writes each transaction
+				// through to the reader's tables (replay-v2 did, before it
+				// finalized with a no-op writer and wrote the block with
+				// CommitBlock), a slot an earlier tx in THIS block already
 				// zeroed was deleted from the reader before the capture ran,
 				// so it is missing here — union dirtyStorage's zeroed keys so
 				// the RootComputer still emits their delete op (over-deleting
-				// an absent key is a no-op).
+				// an absent key is a no-op). Such a path also breaks the
+				// profile-1 pre-block reads (preBlockStorage): every caller
+				// must keep the reader at the start of the block.
 				var unioned []types.Hash
 				if obj != nil {
 					for _, key := range obj.dirtyKeys {
