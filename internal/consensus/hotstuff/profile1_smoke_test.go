@@ -49,14 +49,15 @@ func newP1Smoke(t *testing.T) *p1Smoke {
 	return s
 }
 
-// imported queues the deferred check and the import of h at node i.
+// imported queues the deferred check and the import of h at node i (an
+// import this node executed itself: the Round-1 execution gate).
 func (s *p1Smoke) imported(i int, h types.Hash) {
 	p := s.parent[h]
 	// The vote-time header check records the sealed view (AM38 item 6).
 	s.engines[i].noteProfile1HeaderView(h, s.view[h])
 	s.queue = append(s.queue,
 		rotDelivery{to: i, ev: ConsensusEvent{Type: EventBlockChecked, Hash: h, ParentHash: p}},
-		rotDelivery{to: i, ev: ConsensusEvent{Type: EventBlockImported, Hash: h, ParentHash: p}})
+		rotDelivery{to: i, ev: ConsensusEvent{Type: EventBlockImported, Hash: h, ParentHash: p, Executed: true}})
 }
 
 func (s *p1Smoke) route(from int, o EngineOutput) {

@@ -57,6 +57,7 @@ func TestAM38Profile1HeaderViewRange(t *testing.T) {
 			notOwnBefore := metricVoteRefused("not_proposer_block", "prepare").Get()
 			e.noteProfile1HeaderView(block, tc.headerView) // the vote-time header check
 			p1Event(t, e, EventBlockImported, parent, types.Hash{})
+			p1Executed(t, e, block, parent) // executed locally
 			p1Event(t, e, EventBlockChecked, block, parent)
 			if n := p1Votes(ch, MsgVote); n != tc.votes {
 				t.Fatalf("header view %d, justify %d, proposal %d, tenure %d: %d votes, want %d",

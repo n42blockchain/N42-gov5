@@ -23,7 +23,7 @@ import (
 
 func am35EarlyImport(t *testing.T, e *ConsensusEngine, hash, parent types.Hash) {
 	t.Helper()
-	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: hash, ParentHash: parent, PrePersist: true}); err != nil {
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: hash, ParentHash: parent, PrePersist: true, Executed: true}); err != nil {
 		t.Fatalf("early import: %v", err)
 	}
 }
@@ -101,8 +101,9 @@ func TestAM35DurableNoticeIsFinal(t *testing.T) {
 	}
 }
 
-// R1 is unaffected: the early executed notice of the parent still releases
-// the prepare vote of a checked child on profile 1.
+// R1 follows the early notices: once the parent and the checked child have
+// both been executed (the early, not yet durable notice), the prepare vote
+// is released on profile 1. Durability is not a Round-1 requirement.
 func TestAM35PrepareVoteStillFollowsEarlyNotice(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	blk, parent := types.Hash{0xD4}, types.Hash{0xC4}
@@ -123,8 +124,12 @@ func TestAM35PrepareVoteStillFollowsEarlyNotice(t *testing.T) {
 		t.Fatalf("voted before the parent executed: %d", n)
 	}
 	am35EarlyImport(t, e, parent, types.Hash{})
+	if n := p1Votes(ch, MsgVote); n != 0 {
+		t.Fatalf("voted before the block itself executed: %d", n)
+	}
+	am35EarlyImport(t, e, blk, parent)
 	if n := p1Votes(ch, MsgVote); n != 1 {
-		t.Fatalf("after the parent's early notice: %d prepare votes, want 1", n)
+		t.Fatalf("after the block's early notice: %d prepare votes, want 1", n)
 	}
 }
 

@@ -2456,7 +2456,29 @@ func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, numbe
 	durableCommitVote := s.durableCommitVote()
 	s.pendingMu.Lock()
 	if _, ok := s.notifiedImports[hash]; ok {
+		// Profile 1 (Round-1 execution gate): this hook runs on its own
+		// goroutine and can lose the race to the post-write import notice.
+		// That notice proves the block applied, not that this node executed
+		// it, so the executed record is still delivered. An already imported
+		// block is not re-marked by PrePersist (rememberImportedAt); one that
+		// is not gets the durable upgrade armed, as on the first notice.
+		if durableCommitVote {
+			if s.notifiedEarly == nil {
+				s.notifiedEarly = make(map[types.Hash]struct{})
+			}
+			s.notifiedEarly[hash] = struct{}{}
+		}
 		s.pendingMu.Unlock()
+		if durableCommitVote {
+			if ce := s.engine.Engine(); ce != nil {
+				if err := ce.ProcessEvent(ConsensusEvent{
+					Type: EventBlockImported, Hash: hash, TxRootHash: txHash, ParentHash: parentHash,
+					PrePersist: true, Executed: true,
+				}); err != nil {
+					log.Debug("hotstuff: EventBlockImported (late executed) processing failed", "hash", hash, "err", err)
+				}
+			}
+		}
 		return
 	}
 	s.notifiedImports[hash] = struct{}{}
@@ -2483,6 +2505,7 @@ func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, numbe
 			TxRootHash: txHash,
 			ParentHash: parentHash,
 			PrePersist: true,
+			Executed:   true,
 		}); err != nil {
 			log.Debug("hotstuff: EventBlockImported (early) processing failed", "hash", hash, "err", err)
 		}

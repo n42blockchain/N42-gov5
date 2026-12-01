@@ -359,6 +359,10 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 		e, ch := net.engine(t, id, 0)
 		v6AtView(t, e, ch, 2)
 		err := p1Deliver(e, MsgProposal, proposal)
+		// Round-1 execution gate (P1 backstop): this node executed block 2
+		// itself. The pinned V6 verdict text predates that gate and is left
+		// unchanged here; the vote bytes are unaffected.
+		p1Executed(t, e, h2, h1)
 		p1Event(t, e, EventBlockHeaderKnown, h2, h1)
 		afterHeader := p1Votes(ch, MsgVote)
 		p1Event(t, e, EventBlockChecked, h2, h1)
@@ -440,6 +444,7 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 		high := p1Proposal(&testSetup{keys: net.keys, vs: net.vs}, id, 3, x3, qc2Vote, 3)
 		err := p1Deliver(e, MsgProposal, high)
 		p1Event(t, e, EventBlockImported, h2, h1)
+		p1Executed(t, e, x3, h2) // Round-1 execution gate; vector text unchanged
 		p1Event(t, e, EventBlockChecked, x3, h2)
 		n := p1Votes(ch, MsgVote)
 		if err != nil || n != 1 || e.LockedQC().View != 2 {
