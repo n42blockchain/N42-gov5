@@ -505,7 +505,8 @@ func v14ProposeAndCheck(t *testing.T, e *ConsensusEngine, ch chan EngineOutput, 
 		t.Fatal(err)
 	}
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
-	p1Event(t, e, EventBlockImported, block, parent)
+	// The P1 Round-1 gate also needs this node's own execution of block.
+	p1Executed(t, e, block, parent)
 	p1Event(t, e, EventBlockChecked, block, parent)
 	return p1Votes(ch, MsgVote)
 }
