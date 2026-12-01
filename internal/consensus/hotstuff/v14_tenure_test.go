@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// V14-1 tenure amendment (n42-rs 1071d87df, vectors schema 4): enter(cert),
+// V14-1 tenure amendment (n42-rs 1071d87df, vectors schema 4; schema 5 adds check ids): enter(cert),
 // check 5 as enter(cert) >= v_m, the responder's maximal-enter() choice,
 // the ViewAfterTimeout tables run through hotstuff.ViewAfterTimeout, and the
 // VAT sweep the proof needs (VAT(t) >= t + 1, non-decreasing, t >= 1).
@@ -123,6 +123,9 @@ func (f *v14Fixture) checkT8Entry(t *testing.T, raw json.RawMessage, nonce types
 	}
 	if err == nil || !errors.Is(err, v14RsCheck(e.Result.Reason)) || !bytes.HasSuffix([]byte(err.Error()), []byte(e.Result.Reason)) {
 		t.Fatalf("expected refusal %q, gov5: %v", e.Result.Reason, err)
+	}
+	if id := v14CheckID(err); !v14CheckMatches(t, e.Result.Check, id) {
+		t.Fatalf("rs check %s, gov5 refuses at %q", e.Result.Check, id)
 	}
 }
 

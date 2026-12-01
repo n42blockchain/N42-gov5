@@ -2,8 +2,9 @@
 // This file is part of the N42 library.
 //
 // Cross-client check of the adopted v1.4 draft with the JC and tenure
-// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 1071d87df, vectors
-// schema n42-v14-draft-vectors-4, file sha256 ac5172ec...2cc1): every
+// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 16a3c62d3, vectors
+// schema n42-v14-draft-vectors-5, file sha256 f6a42ad9...819b; every refusal
+// carries a check id, matched through gov5's sentinel errors): every
 // vector of testdata/v14_draft_vectors.json is decoded with gov5's own codec,
 // re-encoded byte for byte, its preimages are rebuilt from gov5's H2-v4
 // domain (h2V4Base), its certificates and signatures are regenerated with
@@ -66,10 +67,11 @@ type v14ReportEntry struct {
 	ResponseBody        string  `json:"response_body"`
 	CheckedAgainstNonce string  `json:"checked_against_nonce"`
 	Result              struct {
-		Accept   bool    `json:"accept"`
-		CertView *uint64 `json:"cert_view"`
-		Enter    *uint64 `json:"enter"`
-		Reason   string  `json:"reason"`
+		Accept   bool            `json:"accept"`
+		CertView *uint64         `json:"cert_view"`
+		Enter    *uint64         `json:"enter"`
+		Reason   string          `json:"reason"`
+		Check    json.RawMessage `json:"check"`
 	} `json:"result"`
 }
 
@@ -203,7 +205,7 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 	if err := dec.Decode(&f.v); err != nil {
 		t.Fatalf("decode vectors: %v", err)
 	}
-	if f.v.Schema != "n42-v14-draft-vectors-4" {
+	if f.v.Schema != "n42-v14-draft-vectors-5" {
 		t.Fatalf("schema %q", f.v.Schema)
 	}
 	f.id = H2V4ChainIdentity{ChainID: f.v.ChainID, GenesisHash: v14Hash(t, "genesis_hash", f.v.GenesisHash)}
@@ -230,8 +232,8 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 }
 
 // v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
-// adopted (schema 4, the tenure amendment; rs 1071d87df).
-const v14VectorsSHA256 = "ac5172ec65773df68acd1afb1ba133c8794520b53222c0d4543dddd1dd492cc1"
+// adopted (schema 5, check ids; rs 16a3c62d3).
+const v14VectorsSHA256 = "f6a42ad9022846d572d2ccb79b3c4ea7d37fc576bfe2b875b13fbad8b5f0819b"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -472,19 +474,22 @@ func v14RsCheck(reason string) error {
 	}
 }
 
-// v14CheckIDs maps gov5's refusal sentinels to stable check ids (the most
-// specific first), ready for the schema-5 "check" field.
+// v14CheckIDs maps gov5's refusal sentinels to the draft's check ids
+// (schema 5, n42-rs Refusal::check), most specific first.
 var v14CheckIDs = []struct {
 	err error
 	id  string
 }{
-	{ErrJCCount, "jc_count"}, {ErrJCViewsOrder, "jc_order"}, {ErrJCSignersOrder, "jc_order"},
-	{ErrJCDuplicate, "jc_duplicate"}, {ErrJCViewZero, "jc_view_zero"}, {ErrJCNonMember, "jc_non_member"},
-	{ErrJCEmptyGroup, "jc_empty_group"}, {ErrJCNoGroup, "jc_empty_group"}, {ErrJCTruncated, "jc_truncated"},
-	{ErrJCTrailing, "jc_trailing"}, {ErrJCAggregate, "jc_aggregate"},
-	{ErrViewReportUnknownKind, "unknown_kind"}, {ErrViewReportOverCap, "over_cap"},
-	{ErrViewReportDecode, "decode"}, {ErrViewReportMember, "member"}, {ErrViewReportSig, "signature"},
-	{ErrViewReportCert, "certificate"}, {ErrViewReportBound, "check5"},
+	{ErrViewReportOverCap, "over_cap"}, {ErrViewReportBodyLength, "body_length"}, {ErrViewReportVersion, "version"},
+	{ErrViewReportMember, "non_member"}, {ErrViewReportSig, "signature"},
+	{ErrViewReportUnknownKind, "unknown_kind"}, {ErrViewReportChangesHash, "changes_hash"},
+	{ErrViewReportCertEncoding, "cert_encoding"}, {ErrViewReportQCAggregate, "qc_aggregate"},
+	{ErrViewReportTCAggregate, "tc_aggregate"}, {ErrViewReportTCHighQC, "tc_high_qc"},
+	{ErrJCTruncated, "jc_length"}, {ErrJCTrailing, "jc_length"}, {ErrJCNoGroup, "jc_no_group"},
+	{ErrJCEmptyGroup, "jc_empty_group"}, {ErrJCViewsOrder, "jc_view_order"}, {ErrJCSignersOrder, "jc_signer_order"},
+	{ErrJCDuplicate, "jc_duplicate"}, {ErrJCCount, "jc_count"}, {ErrJCNonMember, "jc_non_member"},
+	{ErrJCViewZero, "jc_view_zero"}, {ErrJCAggregate, "jc_aggregate"},
+	{ErrViewReportBound, "bound"},
 }
 
 // v14CheckID is the check id of a refusal ("" for none).
@@ -495,6 +500,26 @@ func v14CheckID(err error) string {
 		}
 	}
 	return ""
+}
+
+// v14CheckMatches reports whether id is the file's check: one id, or one of
+// the sorted set of ids that all fail on that input.
+func v14CheckMatches(t *testing.T, check json.RawMessage, id string) bool {
+	t.Helper()
+	var one string
+	if json.Unmarshal(check, &one) == nil {
+		return one == id
+	}
+	var set []string
+	if err := json.Unmarshal(check, &set); err != nil || len(set) == 0 {
+		t.Fatalf("check %s: %v", check, err)
+	}
+	for _, c := range set {
+		if c == id {
+			return true
+		}
+	}
+	return false
 }
 
 // v14ReportExpect is what gov5 rebuilds independently for a report entry:
@@ -668,8 +693,8 @@ func TestV14DraftViewReport(t *testing.T) {
 				t.Errorf("result: rs refuses at %v (%q), gov5 at: %v", want, e.Result.Reason, err)
 			} else if strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasSuffix(err.Error(), e.Result.Reason) {
 				t.Errorf("result: rs refuses the JC with %q, gov5 with: %v", e.Result.Reason, err)
-			} else if id := v14CheckID(err); id == "" || (strings.HasPrefix(e.Result.Reason, "JC") && !strings.HasPrefix(id, "jc_")) {
-				t.Errorf("result: refusal %v has no specific check id (%q)", err, id)
+			} else if id := v14CheckID(err); !v14CheckMatches(t, e.Result.Check, id) {
+				t.Errorf("result: rs check %s, gov5 refuses at %q: %v", e.Result.Check, id, err)
 			} else {
 				t.Logf("refused at %v (rs: %q)", err, e.Result.Reason)
 			}
