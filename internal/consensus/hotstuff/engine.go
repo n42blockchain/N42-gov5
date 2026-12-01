@@ -344,6 +344,12 @@ type ConsensusEngine struct {
 	voteFloor    ViewNumber
 	floorPending bool
 
+	// joinCert is the highest join certificate this node formed (V14-1 JC
+	// amendment): the f + 1 verified Timeouts of its latest weak-sync join.
+	// Journalled with the snapshot (profile 1) and reported by V14-1.
+	// Guarded by e.mu.
+	joinCert *JoinCertificate
+
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
 	caughtUpView ViewNumber
@@ -383,6 +389,16 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
 		VoteFloor:           e.voteFloor,
 		VoteFloorPending:    e.floorPending,
+	}
+	if e.profile1() {
+		// V14-1 durability: the TC and JC this node holds (entered by TC,
+		// entered by JC) are written with every record, so the view entry
+		// and the Timeout record carry them.
+		if tc := e.roundState.HighestTC(); tc != nil {
+			c := tc.Clone()
+			state.EntryTC = &c
+		}
+		state.EntryJC = e.joinCert.Clone()
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
@@ -878,6 +894,27 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 			e.myIndex = NonMemberIndex
 			e.removed = true
 		}
+	}
+}
+
+// RestoreEntryCertificates reinstates the journalled entry certificates
+// (V14-1): the TC becomes the highest TC held, the JC the join certificate
+// held, so the invariant (a QC, TC or JC of view >= w - 1 for every view w
+// this node signed in) survives the restart and V14-1 reports them. Never
+// lowers either. Must only be called before the engine starts processing
+// events.
+func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roundState.UpdateHighestTC(tc)
+	e.keepJoinCertLocked(jc)
+}
+
+// keepJoinCertLocked keeps jc as the join certificate held when it is above
+// the one held. Caller must hold e.mu.
+func (e *ConsensusEngine) keepJoinCertLocked(jc *JoinCertificate) {
+	if jc != nil && (e.joinCert == nil || jc.View() > e.joinCert.View()) {
+		e.joinCert = jc.Clone()
 	}
 }
 

@@ -1890,6 +1890,8 @@ func (s *Service) recoverState() error {
 		state.LastCommitVotedView, state.LastCommitVotedHash)
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
+	// V14-1: the TC or JC this node entered its last views by.
+	ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
 	}
