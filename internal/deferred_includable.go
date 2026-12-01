@@ -61,6 +61,9 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 		if retry, err := bc.profile1VoteHeaderCheck(hdr); err != nil {
 			return true, retry, err
 		}
+		if err := checkDeferredBodyBinding(bc.chainConfig, blk); err != nil {
+			return true, false, profile1DeferredRefusal("body_binding", err)
+		}
 	}
 	// Already executed here (a catch-up range import or the gossip copy landed
 	// first): the state the includability check would read is this block's own
@@ -418,4 +421,34 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 		}
 	}
 	return nil
+}
+
+// checkDeferredBodyBinding (experiment) binds the body the vote checks to the
+// header the vote signs: the body checks of ValidateBody (verifier keys, the
+// transaction root, the P1 transaction types) and B6, withdrawalsRoot against
+// the fixed P1 rewards and the body's reward list, as import applies them.
+func checkDeferredBodyBinding(cfg *params.ChainConfig, blk block.IBlock) error {
+	if err := NewBlockValidator(cfg, nil, nil).ValidateBodyContent(blk); err != nil {
+		return err
+	}
+	hdr := blk.Header().(*block.Header)
+	var body []*block.Reward
+	if b, ok := blk.Body().(*block.Body); ok && b != nil {
+		body = b.Rewards
+	}
+	return checkProfile1Rewards(cfg, hdr, profile1FixedRewards(cfg, hdr.Coinbase), body)
+}
+
+// profile1FixedRewards is what the HotStuff Finalize pays on P1
+// (adapter.go:812-822): the dev block reward to the coinbase and the faucet.
+func profile1FixedRewards(cfg *params.ChainConfig, coinbase types.Address) []*block.Reward {
+	hs := cfg.HotStuff
+	if hs == nil || !hs.DevBlockReward.Positive() {
+		return nil
+	}
+	out := []*block.Reward{{Address: coinbase, Amount: hs.DevBlockReward.Amount()}}
+	if fa := hs.DevFaucetAddress; fa != nil && *fa != (types.Address{}) {
+		out = append(out, &block.Reward{Address: *fa, Amount: hs.DevBlockReward.Amount()})
+	}
+	return out
 }
