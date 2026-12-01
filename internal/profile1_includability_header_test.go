@@ -63,7 +63,7 @@ func TestP1VoteCheckBindsBodyToTxRoot(t *testing.T) {
 	if err := isoundCheck(r, hdr, blk.Transactions()); err != nil {
 		t.Fatalf("includability refused the shown body: %v", err)
 	}
-	err := checkDeferredBinding(r.cfg, hdr, blk)
+	_, err := checkDeferredBinding(r.cfg, hdr, blk)
 	t.Logf("binding: %v", err)
 	if !errors.Is(err, ErrDeferredBinding) || !strings.Contains(err.Error(), "tx_root") {
 		t.Fatalf("binding = %v, want the tx_root refusal", err)
@@ -83,7 +83,7 @@ func TestP1VoteCheckVerifiesRewardsRoot(t *testing.T) {
 	hdr := bindingHeader(r, nil)
 	bogus := types.Hash{0xba, 0xd0}
 	hdr.WithdrawalsHash = &bogus
-	err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil))
+	_, err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil))
 	t.Logf("binding: %v", err)
 	if !errors.Is(err, ErrDeferredBinding) || !strings.Contains(err.Error(), "rewards_root") {
 		t.Fatalf("binding = %v, want the rewards_root refusal", err)
@@ -93,7 +93,7 @@ func TestP1VoteCheckVerifiesRewardsRoot(t *testing.T) {
 		t.Fatalf("checkProfile1Rewards = %v, want ErrProfile1Rewards", err)
 	}
 	hdr.WithdrawalsHash = nil
-	if err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil)); !errors.Is(err, ErrDeferredBinding) {
+	if _, err := checkDeferredBinding(r.cfg, hdr, bindingBlock(t, hdr, nil)); !errors.Is(err, ErrDeferredBinding) {
 		t.Fatalf("absent withdrawalsRoot: %v, want the rewards_root refusal", err)
 	}
 }
@@ -106,7 +106,7 @@ func TestP1VoteCheckBindingPassesMatchingBlock(t *testing.T) {
 	txs := []*transaction.Transaction{isoundDynamic(t, r, key, 0, types.Address{0x01}, uint256.NewInt(1), 21_000, nil)}
 	hdr := bindingHeader(r, txs)
 	blk := bindingBlock(t, hdr, txs)
-	if err := checkDeferredBinding(r.cfg, hdr, blk); err != nil {
+	if _, err := checkDeferredBinding(r.cfg, hdr, blk); err != nil {
 		t.Fatalf("binding refused a matching block: %v", err)
 	}
 	if err := NewBlockValidator(r.cfg, nil, nil).ValidateBodyContent(blk); err != nil && strings.Contains(err.Error(), "root") {
@@ -118,5 +118,36 @@ func TestP1VoteCheckBindingPassesMatchingBlock(t *testing.T) {
 	}
 	if err := checkProfile1Rewards(r.cfg, hdr, computed, computed); err != nil {
 		t.Fatalf("import rewards check on the header's rewards: %v", err)
+	}
+}
+
+// On Profile 1 the block body's verifiers and ZK proof, which the header
+// does not commit to, must be empty: the vote check's binding stage refuses
+// either (body_verifiers, body_zkproof), and so does import (ValidateBody).
+// A block with both empty passes both.
+func TestP1BodyVerifiersAndZkProofMustBeEmpty(t *testing.T) {
+	r, _ := newV3Runner(t, map[types.Address]conf.GenesisAccount{})
+	hdr := bindingHeader(r, nil)
+	for _, c := range []struct {
+		name   string
+		body   *block.Body
+		reason string
+		want   error
+	}{
+		{"empty", &block.Body{}, "", nil},
+		{"verifiers", &block.Body{Verifiers: []*block.Verify{{Address: types.Address{0x01}}}}, "body_verifiers", ErrProfile1BodyVerifiers},
+		{"zkproof", &block.Body{ZkProof: []byte{0x01}}, "body_zkproof", ErrProfile1BodyZkProof},
+	} {
+		blk := block.NewBlockFromStorage(hdr.Hash(), hdr, c.body)
+		reason, err := checkDeferredBinding(r.cfg, hdr, blk)
+		t.Logf("%s: binding %q %v", c.name, reason, err)
+		if reason != c.reason || (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Fatalf("%s: binding %q %v, want %q %v", c.name, reason, err, c.reason, c.want)
+		}
+		err = NewBlockValidator(r.cfg, nil, nil).ValidateBodyContent(blk)
+		t.Logf("%s: import %v", c.name, err)
+		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Fatalf("%s: import %v, want %v", c.name, err, c.want)
+		}
 	}
 }
