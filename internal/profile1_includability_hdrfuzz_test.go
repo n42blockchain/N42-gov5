@@ -4,9 +4,11 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"math/rand"
 	"sort"
 	"strings"
@@ -62,6 +64,9 @@ type hfzEnv struct {
 	baseFee *uint256.Int
 	// badVerifier: the next block carries a malformed body verifier key.
 	badVerifier bool
+	// slot5: the next block's body carries its fifth slot (decoded as
+	// ZkProof): 1 present and empty (0x80 on the wire), 2 non-empty.
+	slot5 int
 }
 
 func newHfzEnv(t *testing.T) *hfzEnv {
@@ -136,6 +141,11 @@ func (e *hfzEnv) vote(blk *block.Block) error {
 	hdr := blk.Header().(*block.Header)
 	if err := e.hs.StaticHeaderCheck(e.chain, hdr, time.Unix(int64(hdr.Time), 0)); err != nil {
 		return fmt.Errorf("header: %w", err)
+	}
+	// The production header/body binding stage CheckDeferredBlock runs
+	// before the transaction rules (deferred_binding.go).
+	if _, err := checkDeferredBinding(e.w.r.cfg, hdr, blk); err != nil {
+		return fmt.Errorf("binding: %w", err)
 	}
 	if fzVoteBinding != nil {
 		if err := fzVoteBinding(e.w.r.cfg, blk); err != nil {
@@ -290,6 +300,13 @@ func (e *hfzEnv) mutate(rnd *rand.Rand, hdr *block.Header, txs []*transaction.Tr
 	case 27:
 		e.badVerifier = true
 		return "body: verifier key", txs
+	case 28:
+		if rnd.Intn(2) == 0 {
+			e.slot5 = 1
+			return "body: slot 5 present, empty (0x80)", txs
+		}
+		e.slot5 = 2
+		return "body: slot 5 non-empty", txs
 	}
 	return "", txs
 }
@@ -347,7 +364,7 @@ func TestP1IncludabilityHeaderBodyFuzz(t *testing.T) {
 	}
 	classes := map[string]*found{}
 	mutations := map[string][2]int{} // name -> {passed vote, violations}
-	var passed, refused int
+	var passed, refused, slot5Seen, slot5Disagree int
 	start := time.Now()
 	for b := int64(0); b < blocks; b++ {
 		desc := map[*transaction.Transaction]string{}
@@ -381,6 +398,37 @@ func TestP1IncludabilityHeaderBodyFuzz(t *testing.T) {
 			rnd.Read(pk[:])
 			blk.Body().(*block.Body).Verifiers = []*block.Verify{{Address: e.leader, PublicKey: pk}}
 		}
+		if e.slot5 != 0 {
+			zk := []byte{}
+			if e.slot5 == 2 {
+				zk = []byte{0x01, 0x02}
+			}
+			e.slot5 = 0
+			blk.Body().(*block.Body).ZkProof = zk
+			// Through the wire form, as a peer's block arrives.
+			var buf bytes.Buffer
+			if err := blk.EncodeRLP(&buf); err != nil {
+				t.Fatal(err)
+			}
+			dec := new(block.Block)
+			if err := rlp.DecodeBytes(buf.Bytes(), dec); err != nil {
+				t.Fatal(err)
+			}
+			if dec.Body().ZKProof() == nil {
+				t.Fatal("the wire round trip dropped a present fifth slot")
+			}
+			blk = dec
+			// Both sides must refuse it, whatever else the block carries.
+			verr := e.vote(blk)
+			_, ierr := e.importBlock(blk)
+			slot5Seen++
+			// Another mutation in the same block may be refused first; the
+			// slot-5 rule itself must fire regardless.
+			if verr == nil || ierr == nil || !errors.Is(checkProfile1BodyZkProof(e.w.r.cfg, blk), ErrProfile1BodyZkProof) {
+				slot5Disagree++
+				t.Errorf("slot 5 (%s): vote %v, import %v; want both refused", name, verr, ierr)
+			}
+		}
 		m := mutations[name]
 		if err := e.vote(blk); err != nil {
 			refused++
@@ -402,6 +450,7 @@ func TestP1IncludabilityHeaderBodyFuzz(t *testing.T) {
 		mutations[name] = m
 	}
 	t.Logf("seed %d: %d blocks in %s, %d passed the vote, %d refused; check panics %d", seed, blocks, time.Since(start).Round(time.Millisecond), passed, refused, fzCheckPanics.Load())
+	t.Logf("slot 5: %d blocks carried it, %d not refused at both vote and import", slot5Seen, slot5Disagree)
 	names := make([]string, 0, len(mutations))
 	for n := range mutations {
 		names = append(names, n)
