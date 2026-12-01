@@ -2404,7 +2404,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// follower votes for. Admit each transaction through the same check
 	// first; incl is nil (no-op) on other chains. Read the parent post-state
 	// below the recorder, as the stale trim does.
-	incl := internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
+	var incl *internal.DeferredIncludability
+	if !fillIncludabilityOff {
+		incl = internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
+	}
 	commitChecked := func(txn *transaction.Transaction) error {
 		adm, err := incl.Check(txn)
 		if err != nil {
@@ -2731,7 +2734,14 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		tExec := time.Now()
 		dPick += tExec.Sub(tSpan)
 
-		err := commitChecked(tx)
+		adm, err := incl.Check(tx)
+		if err != nil {
+			if fillRefusalHook != nil {
+				fillRefusalHook(tx, len(env.txs), err)
+			}
+		} else if err = commitTx(tx); err == nil {
+			incl.Take(adm)
+		}
 		dCommit += time.Since(tExec)
 		tShift := time.Now()
 		switch {
@@ -2807,6 +2817,15 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// transactions. Once the fork is active the header field is mandatory.
 	return nil
 }
+
+// Test hooks of the deferred includability admission (fillTransactions):
+// fillIncludabilityOff skips the check (the unfixed builder), and
+// fillRefusalHook sees every transaction the check refused with the number
+// of transactions packed before it. Never set outside tests.
+var (
+	fillIncludabilityOff bool
+	fillRefusalHook      func(tx *transaction.Transaction, at int, err error)
+)
 
 // buildTimestamp is the timestamp prepareWork stamps on a child of a parent
 // at parentTime when the build was triggered at now (unix seconds, floored).
