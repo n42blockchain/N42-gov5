@@ -136,6 +136,8 @@ func TestQCEntryCrashVote(t *testing.T) {
 				t.Fatal(err)
 			}
 			p1Event(t, e, EventBlockChecked, b61, b60)
+			// The P1 Round-1 gate also needs this node's own execution of 61.
+			p1Executed(t, e, b61, b60)
 			if n := p1Votes(out, MsgVote); n != 1 {
 				t.Fatalf("%d Round-1 votes in view 61, want 1", n)
 			}
