@@ -463,6 +463,12 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 // tryDeferredVote casts the prepare vote for view's pending proposal under
 // deferred execution: the block was checked (EventBlockChecked) and its
 // parent -- the JustifyQC block -- is imported. Returns whether it voted.
+//
+// Profile 1 additionally requires this node's own successful execution of
+// the block itself (p1Round1Executed). Every arrival order reaches this
+// function: the proposal (processProposal), the check (onBlockChecked), the
+// import notice (onBlockImportedAt) and the AM42 catch-up (tryStandingVote),
+// so the vote is cast exactly once, by whichever of them completes the gate.
 func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	pending, ok := e.pendingProposals[view]
 	if !ok || !e.checkedBlocks[pending] || e.roundState.HasVotedInView(view) {
@@ -487,6 +493,11 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 		if !e.profile1HeaderViewInRange(view, pending) {
 			return false, nil
 		}
+		// P1 backstop: a block that passes the check but fails execution
+		// must never collect a PrepareQC.
+		if !e.p1Round1Executed(pending) {
+			return false, nil
+		}
 	}
 	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
@@ -502,6 +513,68 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	}
 	log.Info("deferred vote: block checked and parent imported, voting", "view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
 	return true, e.sendVote(view, pending)
+}
+
+// p1Round1Executed is the profile-1 Round-1 execution gate (P1 backstop: a
+// block that passes the check but fails execution must never collect a
+// PrepareQC). A member sends its prepare vote only once the includability
+// check passed (checkedBlocks) AND this node has itself executed and
+// imported the block here (executedBlocks). The rule stays until an
+// explicit decision removes it.
+//
+// "Executed here" is the executed notice only: Service.NotifyBlockExecuted,
+// which the blockchain's executed hook calls from insertChain the moment
+// the block's execution and state-root validation succeeded (before the
+// write). It is NOT importedBlocks: an import notice may be derived from an
+// applied marker (the stored-block paths of block push and gossip, or the
+// recovery mark), and a snapshot join writes the applied marker for its
+// pivot without executing it. Neither ever sets executedBlocks.
+//
+// Round 1 needs successful execution only, not durability; durability stays
+// Round 2's requirement (commitVoteAttested, AM35). A block whose import
+// fails never gets the executed notice; onBlockRejected and
+// DropUnwoundImports withdraw a record.
+//
+// The leader's own block never passes through this gate: the leader's
+// Round-1 vote is the self-vote in onBlockReady, which runs on
+// NotifyBlockSealed after the miner executed the block while building it.
+//
+// executedBlocks is in memory: after a restart a block executed before the
+// crash gets no new executed notice, and the member abstains in that view
+// (accepted; it votes normally from the next view).
+func (e *ConsensusEngine) p1Round1Executed(blockHash types.Hash) bool {
+	return e.executedBlocks[blockHash]
+}
+
+// rememberExecuted records the executed notice of a block (profile 1 only;
+// other chains keep no record). Bounded FIFO like importedBlocks. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) rememberExecuted(h types.Hash) {
+	if !e.profile1() || e.executedBlocks[h] {
+		return
+	}
+	if len(e.executedFIFO) >= MaxImportedBlocks {
+		delete(e.executedBlocks, e.executedFIFO[0])
+		e.executedFIFO = e.executedFIFO[1:]
+	}
+	e.executedBlocks[h] = true
+	e.executedFIFO = append(e.executedFIFO, h)
+}
+
+// forgetExecuted drops a block's executed record (a rejection or an
+// unwind). Caller must hold e.mu.
+func (e *ConsensusEngine) forgetExecuted(h types.Hash) bool {
+	if !e.executedBlocks[h] {
+		return false
+	}
+	delete(e.executedBlocks, h)
+	for i, x := range e.executedFIFO {
+		if x == h {
+			e.executedFIFO = append(e.executedFIFO[:i], e.executedFIFO[i+1:]...)
+			break
+		}
+	}
+	return true
 }
 
 // deferredVoteSafe (v1.3.1 G4, AM44 item 3) re-runs the HotStuff-2 voting
@@ -1076,6 +1149,11 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 // block that failed on import (n42-rs found a rejected block keeping it:
 // a re-proposal of the hash was voted for unchecked).
 func (e *ConsensusEngine) onBlockRejected(blockHash types.Hash) {
+	// Profile 1 (Round-1 execution gate): a block that failed on import
+	// loses its executed record too, so it can never carry a prepare vote.
+	if e.forgetExecuted(blockHash) {
+		log.Warn("profile 1: execution evidence withdrawn: the block failed on import", "blockHash", blockHash)
+	}
 	if !e.checkedBlocks[blockHash] {
 		return
 	}
