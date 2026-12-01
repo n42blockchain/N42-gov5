@@ -2,7 +2,7 @@
 // This file is part of the N42 library.
 //
 // Cross-client check of the adopted v1.4 draft with the JC and tenure
-// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 16a3c62d3, vectors
+// amendments (n42-rs docs/V14_SPEC_DRAFT.md at rs commit 958515a15, vectors
 // schema n42-v14-draft-vectors-5, file sha256 f6a42ad9...819b; every refusal
 // carries a check id, matched through gov5's sentinel errors): every
 // vector of testdata/v14_draft_vectors.json is decoded with gov5's own codec,
@@ -232,8 +232,8 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 }
 
 // v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
-// adopted (schema 5, check ids; rs 16a3c62d3).
-const v14VectorsSHA256 = "f6a42ad9022846d572d2ccb79b3c4ea7d37fc576bfe2b875b13fbad8b5f0819b"
+// adopted (schema 5, check ids; rs 958515a15).
+const v14VectorsSHA256 = "63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -563,6 +563,7 @@ func TestV14DraftViewReport(t *testing.T) {
 		t.Errorf("genesis QC: expected 52 bytes, gov5 encodes %d", len(genesis))
 	}
 	tc3g := v14EncTC(t, f.timeoutCert(3, GenesisQC(), 1, 2, 3))
+	tc0g := v14EncTC(t, f.timeoutCert(0, GenesisQC(), 1, 2, 3))
 	commit40 := v14EncQC(t, f.commitQC(40, h40, changes40, 0, 1, 2))
 	var zero types.Hash
 
@@ -573,6 +574,7 @@ func TestV14DraftViewReport(t *testing.T) {
 		"refuse_low_qc":                       {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b},
 		"accept_tc":                           {signer: 1, member: 1, vm: 41, kind: 3, cert: tc40},
 		"refuse_tc_relabelled_as_qc":          {signer: 1, member: 1, vm: 41, kind: 1, cert: tc40, sigKind: 3},
+		"refuse_tc_view_0":                    {signer: 3, member: 3, vm: 1, kind: 3, cert: tc0g},
 		"refuse_low_tc":                       {signer: 1, member: 1, vm: 41, kind: 3, cert: tc39},
 		"accept_genesis_qc":                   {signer: 0, member: 0, vm: 0, kind: 1, cert: genesis},
 		"refuse_genesis_qc_v_m_2":             {signer: 0, member: 0, vm: 2, kind: 1, cert: genesis},
