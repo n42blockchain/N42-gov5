@@ -124,7 +124,16 @@ var (
 	p1InclRound4 = p1InclRound{
 		name: "r4", file: "../../testdata/profile1/p1_includability_vectors_r4.json",
 		sha256: "e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa",
-		schema: "n42-p1-includability-vectors-4", count: 171, accept: 36, open: 2, known: p1R3Known, env: true,
+		schema: "n42-p1-includability-vectors-4", count: 171, accept: 36, open: 2, known: p1R3Known,
+		voteOnly: p1InclVoteOnly3,
+	}
+	// p1InclRound5 is n42-rs a2c18b286: round 4 with the two balance-
+	// saturation vectors ruled accept / accept (draft 2.2: a credit
+	// saturates at 2^256 - 1), each carrying expectedPostStateRoot.
+	p1InclRound5 = p1InclRound{
+		name: "r5", file: "../../testdata/profile1/p1_includability_vectors_r5.json",
+		sha256: "1579105f5eb766b2b1b048e33cbddaeb7be6e25570d10b793df165824440fdcc",
+		schema: "n42-p1-includability-vectors-5", count: 171, accept: 38, known: p1R3Known, env: true,
 		voteOnly: p1InclVoteOnly3,
 	}
 	// p1InclVoteOnly3 are the vectors gov5 refuses at the vote check and
@@ -200,6 +209,9 @@ type p1R2Vector struct {
 	MaxBlockBytes uint64                 `json:"maxBlockBytes"`
 	BlockBytes    uint64                 `json:"blockBytes"`
 	ParentState   map[string]p1R2Account `json:"parentState"`
+	// ExpectedPostStateRoot is schema 5's QMDB root of the whole post-state
+	// (a fresh forest of the allocation), on the saturation vectors.
+	ExpectedPostStateRoot *types.Hash `json:"expectedPostStateRoot"`
 	// Import is schema 4's expected import outcome (accept / refuse, or
 	// open); it binds the outcome only, not the id.
 	Import struct {
@@ -840,7 +852,7 @@ func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict, o
 	n := p1R2NewNode(t, f, v)
 	n.skipSeal(hdr)
 
-	if v.Expected.Result == "open" {
+	if v.Expected.Result == "open" || v.ExpectedPostStateRoot != nil {
 		open = p1R2NewOpen(t, v, blk, hdr)
 	}
 	// The import path (no clock): header rules, body content, execution.
@@ -1125,6 +1137,12 @@ func TestP1IncludabilityVectorsR3(t *testing.T) { p1InclRunRound(t, p1InclRound3
 // N42_P1_INCL_VECTORS* point it at a later round's file.
 func TestP1IncludabilityVectorsR4(t *testing.T) { p1InclRunRound(t, p1InclRound4) }
 
+// TestP1IncludabilityVectorsR5 is the same over the round-5 vectors (n42-rs
+// a2c18b286), where the two balance-saturation vectors are accept / accept
+// and their post-state roots are asserted against expectedPostStateRoot;
+// N42_P1_INCL_VECTORS* point it at a later round's file.
+func TestP1IncludabilityVectorsR5(t *testing.T) { p1InclRunRound(t, p1InclRound5) }
+
 func p1InclRunRound(t *testing.T, round p1InclRound) {
 	f, path, sum := p1R2Load(t, round)
 	defaults := path == round.file
@@ -1137,7 +1155,7 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 
 	results := make([]p1R2Result, len(f.Vectors))
 	seen := map[string]bool{}
-	var pass, slot5, fail, opens, impMatch, impBound int
+	var pass, slot5, fail, opens, impMatch, impBound, rootMatch, rootBound int
 	for i := range f.Vectors {
 		v := &f.Vectors[i]
 		seen[v.Name] = true
@@ -1174,6 +1192,20 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 			r.reason = "outcome"
 		case !r.pass:
 			r.reason = "id not in the set"
+		}
+		// Schema 5: the post-state root, computed as the round-4 open report.
+		if want := v.ExpectedPostStateRoot; want != nil {
+			rootBound++
+			switch {
+			case open == nil || open.Root == (types.Hash{}):
+				t.Errorf("%s: expectedPostStateRoot %s, gov5 computed no post-state root (import %s)", v.Name, want.Hex(), imp)
+				r.pass, r.reason = false, "post-state root"
+			case open.Root != *want:
+				t.Errorf("%s: post-state root %s, want %s", v.Name, open.Root.Hex(), want.Hex())
+				r.pass, r.reason = false, "post-state root"
+			default:
+				rootMatch++
+			}
 		}
 		if vote.Result == "accept" && imp.Result != "accept" {
 			t.Errorf("%s: passes gov5's vote check, fails gov5's import (%s): %v", v.Name, imp.Stage, imp.Err)
@@ -1227,9 +1259,12 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 	if impBound > 0 {
 		t.Logf("import outcome matches import.result: %d of %d", impMatch, impBound)
 	}
+	if rootBound > 0 {
+		t.Logf("post-state root matches expectedPostStateRoot: %d of %d", rootMatch, rootBound)
+	}
 	for i := range f.Vectors {
 		if o := results[i].open; o != nil {
-			t.Logf("open %s: vote %s, import %s; %s balance %s -> %v; parent root %s (vector parent.executed.stateRoot %s); post-state root %s; saturated %s; wrapped %s",
+			t.Logf("post-state %s: vote %s, import %s; %s balance %s -> %v; parent root %s (vector parent.executed.stateRoot %s); post-state root %s; saturated %s; wrapped %s",
 				f.Vectors[i].Name, results[i].vote, results[i].imp, o.Credited.Hex(), o.Before.Hex(), o.After,
 				o.ParentRoot.Hex(), f.Vectors[i].Parent.Executed.StateRoot.Hex(), o.Root.Hex(), o.SaturatedRoot.Hex(), o.WrappedRoot.Hex())
 		}
@@ -1238,7 +1273,7 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 		v, r := &f.Vectors[i], results[i]
 		status := "PASS"
 		switch {
-		case r.open != nil:
+		case v.Expected.Result == "open":
 			status = "OPEN (reported)"
 		case !r.pass:
 			status = "FAIL (" + r.reason + ")"
@@ -1370,7 +1405,7 @@ func p1R2WriteMarkdown(t *testing.T, out, round string, f *p1R2File, path, sum s
 		v, r := &f.Vectors[i], results[i]
 		status := "PASS"
 		switch {
-		case r.open != nil:
+		case v.Expected.Result == "open":
 			status = "OPEN (reported)"
 		case !r.pass:
 			status = "FAIL (" + r.reason + ")"
