@@ -277,8 +277,22 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 	if inBatch {
 		update = func(_ context.Context, f func(kv.RwTx) error) error { return f(pw.tx) }
 	}
+	// The live QMDB tree's cold reader and leaf store still point at the
+	// execution read tx, which evmRecord rolled back (or detached) before this
+	// write. FlushTo's dead-row reclaim reads leaf blobs and entry rows through
+	// them, and through a finished tx every read fails: the reclaim then
+	// mistook each twig for blob-less, rebuilt it from nothing, and logged a
+	// rehydration root mismatch per dead slot (55.8 s of qflush on an 18k-tx
+	// block). Point both at THIS write tx for the whole write, and detach once
+	// it ends so nothing faults through it afterwards. A pipelined write runs
+	// on the writer goroutine and never touches the tree (the importing
+	// goroutine owns it; catchUpPipe.seal flushes through its own tx).
+	liveQMDBWrite := pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil
 	if err := update(bc.ctx, func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
+		if liveQMDBWrite {
+			bc.qmdbRootComputer.SetCold(tx)
+		}
 		if traceNativeCommit {
 			writeTxID = tx.ViewID()
 		}
@@ -708,6 +722,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			// off the in-memory tree.
 			bc.qmdbRootComputer.AbortFlushed()
 		}
+		if liveQMDBWrite {
+			bc.qmdbRootComputer.SetCold(nil) // the write tx is gone
+		}
 		// CommitBlock ran through a CachedStateWriter that eagerly populated
 		// the shared read-through cache with this block's post-state. The tx
 		// rolled back but the cache did not: the next execution/build would
@@ -729,8 +746,9 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 		// with a stale record.
 		tPhase = time.Now()
 		bc.qmdbRootComputer.CommitFlushed()
-		bc.qmdbRootComputer.EvictFlushed()
+		bc.qmdbRootComputer.EvictFlushed() // needs a cold reader set; reads nothing through it
 		bc.qmdbRootComputer.TakeUndo()
+		bc.qmdbRootComputer.SetCold(nil) // the write tx committed; the next block re-points
 		dPost = time.Since(tPhase)
 	}
 

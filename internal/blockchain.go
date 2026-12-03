@@ -2343,6 +2343,13 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		defer tx.Rollback()
 
 		ibs, stateReader := bc.importState(ctx, db, tx, blockTime, nil)
+		if bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+			// importState pointed the live tree's cold reader at tx; detach
+			// before the deferred Rollback ends it (defers run LIFO), so no
+			// later read faults through a finished tx. writeBlockWithState
+			// re-points at its own write tx.
+			defer bc.qmdbRootComputer.SetCold(nil)
+		}
 		stateWriter := state.NewNoopWriter()
 
 		nopay, err := f(tx, ibs, stateReader, stateWriter)
