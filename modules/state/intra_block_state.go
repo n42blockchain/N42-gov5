@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
@@ -967,16 +968,21 @@ func (sdb *IntraBlockState) AddBalance(addr types.Address, amount *uint256.Int) 
 	}
 	if !needAccount {
 		sdb.balAccountAccess(addr)
-		sdb.journal.push(balanceIncrease{
-			account:  &addr,
-			increase: *amount,
-		}.record())
 		bi, ok := sdb.balanceInc[addr]
 		if !ok {
 			bi = &BalanceIncrease{}
 			sdb.balanceInc[addr] = bi
 		}
-		bi.increase.Add(&bi.increase, amount)
+		// Journal the prior accumulated increase, not the amount: the sum
+		// saturates at 2^256-1, so subtracting the amount on revert would
+		// not restore it. Credits are non-negative, so a saturated pending
+		// sum folded with a saturating add equals the credits applied one
+		// by one.
+		sdb.journal.push(balanceIncrease{
+			account: &addr,
+			prev:    bi.increase,
+		}.record())
+		u256.SatAdd(&bi.increase, &bi.increase, amount)
 		bi.count++
 		return
 	}
@@ -1115,10 +1121,13 @@ func (sdb *IntraBlockState) foldBalanceIncrease(addr types.Address, object *stat
 	if !ok || bi.transferred {
 		return
 	}
-	object.data.Balance.Add(&object.data.Balance, &bi.increase)
+	// Journal the balance before the fold: the fold saturates at 2^256-1,
+	// so the revert restores this value instead of subtracting the increase.
+	prev := object.data.Balance
+	u256.SatAdd(&object.data.Balance, &object.data.Balance, &bi.increase)
 	bi.transferred = true
 	a := addr
-	sdb.journal.push(balanceIncreaseTransfer{account: &a, bi: bi}.record())
+	sdb.journal.push(balanceIncreaseTransfer{account: &a, bi: bi, prev: prev}.record())
 }
 
 func (sdb *IntraBlockState) setStateObject(addr types.Address, object *stateObject) {

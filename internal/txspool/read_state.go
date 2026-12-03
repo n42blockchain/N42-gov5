@@ -28,16 +28,41 @@ type ReadState interface {
 type StateCli struct {
 	db  kv.RoDB
 	ctx context.Context
+	// canonical, when set (Profile 1), answers at the canonical head even
+	// while the QMDB applied head is ahead of it; see canonical_view.go.
+	canonical *canonicalView
 }
 
 func StateClient(ctx context.Context, db kv.RoDB) ReadState {
 	return &StateCli{db: db, ctx: ctx}
 }
 
+// CanonicalStateClient is StateClient answering at the canonical head's
+// post-state rather than the applied head's. Profile 1 pools use it.
+func CanonicalStateClient(ctx context.Context, db kv.RoDB) ReadState {
+	return &StateCli{db: db, ctx: ctx, canonical: &canonicalView{}}
+}
+
+// view runs fn with an account read function inside one read transaction.
+// Without a canonical view it is modules.ReadLatestAccount, unchanged.
+func (c *StateCli) view(fn func(read func(addr []byte) ([]byte, error)) error) error {
+	return c.db.View(c.ctx, func(tx kv.Tx) error {
+		if c.canonical == nil {
+			return fn(func(addr []byte) ([]byte, error) { return modules.ReadLatestAccount(tx, addr) })
+		}
+		r, err := newAccountReader(tx, c.canonical.blocksToPeel(tx))
+		if err != nil {
+			return err
+		}
+		defer r.close()
+		return fn(r.read)
+	})
+}
+
 func (c *StateCli) GetNonce(addr types.Address) uint64 {
 	var nonce uint64
-	err := c.db.View(c.ctx, func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -59,8 +84,8 @@ func (c *StateCli) GetNonce(addr types.Address) uint64 {
 
 func (c *StateCli) GetBalance(addr types.Address) *uint256.Int {
 	balance := uint256.NewInt(0)
-	err := c.db.View(c.ctx, func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -82,8 +107,8 @@ func (c *StateCli) GetBalance(addr types.Address) *uint256.Int {
 
 func (c *StateCli) State(addr types.Address) (*account.StateAccount, error) {
 	s := new(account.StateAccount)
-	err := c.db.View(c.ctx, func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -105,9 +130,9 @@ type AccountInfo struct {
 func (c *StateCli) GetAccountsInfo(addrs []types.Address) map[types.Address]*AccountInfo {
 	result := make(map[types.Address]*AccountInfo, len(addrs))
 
-	err := c.db.View(c.ctx, func(tx kv.Tx) error {
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
 		for _, addr := range addrs {
-			v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+			v, err := read(addr.Bytes())
 			if err != nil {
 				log.Warn("Failed to get account info from database", "address", addr, "err", err)
 				continue

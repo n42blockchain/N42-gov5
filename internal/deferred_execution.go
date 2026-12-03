@@ -78,6 +78,9 @@ func checkDeferredHeaderAgainst(config *params.ChainConfig, header, parent *bloc
 	if err != nil {
 		return err
 	}
+	// Cross-client divergence log, one line per differing field; the
+	// verdict below is unchanged.
+	logDeferredMismatches(config, header, parent, want)
 	if header.Root != want.Root {
 		return fmt.Errorf("deferred execution: header %d carries parent state root %x, this node executed %x", header.Number.Uint64(), header.Root[:8], want.Root[:8])
 	}

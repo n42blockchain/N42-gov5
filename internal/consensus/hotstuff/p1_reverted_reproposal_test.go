@@ -55,10 +55,13 @@ func TestP1RevertedBlockReproposedSameHash(t *testing.T) {
 	}
 	p1Event(t, e, EventBlockImported, parent, types.Hash{})
 	p1Event(t, e, EventBlockChecked, a, parent)
+	if n := p1Votes(out, MsgVote); n != 0 {
+		t.Fatalf("view %d: %d Round-1 votes before A executed, want 0", v1, n)
+	}
+	p1Executed(t, e, a, parent)
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("view %d: %d Round-1 votes, want 1", v1, n)
 	}
-	p1Event(t, e, EventBlockImported, a, parent)
 	drainOutputs(out)
 
 	// A is reverted on the execution side; the unwind notice drops its
@@ -80,20 +83,23 @@ func TestP1RevertedBlockReproposedSameHash(t *testing.T) {
 	if err := p1Deliver(e, MsgProposal, p1Proposal(setup, p1TestIdentity, v2, a, justify, leader)); err != nil {
 		t.Fatal(err)
 	}
+	// Round-1 execution gate: the check survives the unwind, but A is no
+	// longer executed here, so no Round-1 vote until it is re-executed.
+	if n := p1Votes(out, MsgVote); n != 0 {
+		t.Fatalf("view %d: %d Round-1 votes for the reverted A before its re-execution, want 0", v2, n)
+	}
+	// The early executed notice of the re-execution releases R1 (no stall).
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: a, ParentHash: parent, PrePersist: true, Executed: true}); err != nil {
+		t.Fatal(err)
+	}
 	if n := p1Votes(out, MsgVote); n != 1 {
 		t.Fatalf("view %d: %d Round-1 votes for the re-proposed A, want 1 (no stall)", v2, n)
 	}
 
-	// The PrepareQC for A in view 9: no CommitVote yet, A is not imported.
+	// The PrepareQC for A in view 9: the early notice is not durable, so
+	// no CommitVote yet (AM35).
 	pqc := p1VoteQC(t, setup, p1TestIdentity, v2, a)
 	if err := p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: v2, BlockHash: a, QC: pqc}); err != nil {
-		t.Fatal(err)
-	}
-	if n := p1Votes(out, MsgCommitVote); n != 0 {
-		t.Fatalf("view %d: %d CommitVotes for A before its re-import, want 0", v2, n)
-	}
-	// The early executed notice of the re-execution is not durable: still none.
-	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: a, ParentHash: parent, PrePersist: true}); err != nil {
 		t.Fatal(err)
 	}
 	if n := p1Votes(out, MsgCommitVote); n != 0 {

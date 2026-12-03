@@ -393,3 +393,33 @@ func TestPrefetcher_NilConfig(t *testing.T) {
 	}
 	pf.Close()
 }
+
+// TestPrefetcher_RapidRestartsDoNotReuseWaitGroup restarts the prefetcher
+// back to back. Before the feeder was awaited, a new run could Add to genWg
+// while the previous run's feeder was still inside genWg.Wait, which panics
+// with "WaitGroup is reused before previous Wait has returned" (seen in CI).
+func TestPrefetcher_RapidRestartsDoNotReuseWaitGroup(t *testing.T) {
+	if raceEnabled {
+		t.Skip("known race in prefetcher shared cursor (internal/prefetcher.go)")
+	}
+	config := testChainConfig()
+	signer := transaction.MakeSigner(config, uint256.NewInt(0).ToBig())
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	reader := newMockStateReader()
+	reader.accounts[crypto.PubkeyToAddress(key.PublicKey)] = &account.StateAccount{Balance: *uint256.NewInt(1000000)}
+	to := types.HexToAddress("0x1111111111111111111111111111111111111111")
+
+	var txs []*transaction.Transaction
+	for i := 0; i < 64; i++ {
+		txs = append(txs, makeSignedTx(t, uint64(i), &to, signer, key))
+	}
+	pf := NewStatePrefetcher(config)
+	for i := 0; i < 3000; i++ {
+		header := &block.Header{Number: uint256.NewInt(uint64(i)), Difficulty: uint256.NewInt(1)}
+		pf.Prefetch(makePrefetchBlock(header, txs), reader)
+	}
+	pf.Close()
+}

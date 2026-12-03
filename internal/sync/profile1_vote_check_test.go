@@ -73,3 +73,56 @@ func TestNonProfileImportedBlockIsNotChecked(t *testing.T) {
 		t.Fatalf("calls=%d checked=%d on a non-profile chain", chain.callCount(), notifier.checkedCount())
 	}
 }
+
+// The refused-verdict memory is a FIFO of maxProfile1Verdicts hashes with no
+// TTL. Once a refused block is evicted, an import path checks it again; the
+// check of an applied block recomputes the transaction verdict against the
+// senders' pre-block state, so it refuses again and the engine is not told
+// the block is checked.
+func TestProfile1EvictedRefusalIsRefusedAgain(t *testing.T) {
+	notifier := &recordingNotifier{}
+	refusal := errors.New("deferred execution: block 24 exceeds its gas limit at tx 2")
+	svc, chain := newP1CheckService(p1Config, []deferredResult{
+		{checked: true, err: refusal},
+		{checked: true, err: refusal},
+	}, notifier)
+	blk := testBlock(24, types.Hash{0xA4})
+
+	svc.deferredCheck(blk)
+	for i := 0; i < maxProfile1Verdicts; i++ {
+		svc.p1Verdicts.put(types.Hash{0xEE, byte(i), byte(i >> 8)}, true)
+	}
+	if _, known := svc.p1Verdicts.get(blk.Hash()); known {
+		t.Fatal("the refusal was not evicted")
+	}
+	svc.profile1CheckImported(blk)
+	if chain.callCount() != 2 || notifier.checkedCount() != 0 {
+		t.Fatalf("calls=%d checked=%d, want 2 and 0", chain.callCount(), notifier.checkedCount())
+	}
+	if passed, known := svc.p1Verdicts.get(blk.Hash()); !known || passed {
+		t.Fatalf("verdict after the re-check: passed=%v known=%v, want a stored refusal", passed, known)
+	}
+}
+
+// An applied block this node cannot re-check (no changeset kept, e.g. a
+// snapshot join's pivot, or pruned) comes back not checked: no verdict is
+// stored and the engine is not told the block is checked, so there is no
+// pre-import vote. A later import path may try again.
+func TestProfile1UncheckedAppliedBlockGetsNoVerdict(t *testing.T) {
+	notifier := &recordingNotifier{}
+	unchecked := errors.New("deferred execution: applied block cannot be re-checked: no changeset kept for block 24")
+	svc, chain := newP1CheckService(p1Config, []deferredResult{
+		{checked: false, err: unchecked},
+		{checked: false, err: unchecked},
+	}, notifier)
+	blk := testBlock(24, types.Hash{0xA5})
+
+	svc.profile1CheckImported(blk)
+	if _, known := svc.p1Verdicts.get(blk.Hash()); known {
+		t.Fatal("an unchecked block left a verdict")
+	}
+	svc.profile1CheckImported(blk)
+	if chain.callCount() != 2 || notifier.checkedCount() != 0 {
+		t.Fatalf("calls=%d checked=%d, want 2 and 0", chain.callCount(), notifier.checkedCount())
+	}
+}

@@ -269,8 +269,7 @@ func (filterApi *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*jso
 			select {
 			case logs := <-matchedLogs:
 				for _, log := range logs {
-					log := log
-					notifier.Notify(rpcSub.ID, &log)
+					notifier.Notify(rpcSub.ID, avmtypes.FromastLog(log))
 				}
 			case <-rpcSub.Err(): // client send an unsubscribe request
 				logsSub.Unsubscribe()
@@ -360,7 +359,7 @@ func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 }
 
 // GetLogs returns logs matching the given argument that are stored within the state.
-func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*block.Log, error) {
+func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*avmtypes.Log, error) {
 	var filter *Filter
 	if crit.BlockHash != (types.Hash{}) {
 		// Block filter requested, construct a single-shot filter
@@ -416,7 +415,7 @@ func (filterApi *FilterAPI) UninstallFilter(id jsonrpc.ID) bool {
 
 // GetFilterLogs returns the logs for the filter with the given id.
 // If the filter could not be found an empty array of logs is returned.
-func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([]*block.Log, error) {
+func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([]*avmtypes.Log, error) {
 	filterApi.filtersMu.Lock()
 	f, found := filterApi.filters[id]
 	filterApi.filtersMu.Unlock()
@@ -501,13 +500,14 @@ func returnHashes(hashes []types.Hash) []types.Hash {
 	return hashes
 }
 
-// returnLogs is a helper that will return an empty log array in case the given logs array is nil,
-// otherwise the given logs array is returned.
-func returnLogs(logs []*block.Log) []*block.Log {
-	if logs == nil {
-		return []*block.Log{}
+// returnLogs converts logs to their JSON-RPC form (hex quantities and data, as the receipt
+// APIs serve them). A nil logs array becomes an empty one.
+func returnLogs(logs []*block.Log) []*avmtypes.Log {
+	out := make([]*avmtypes.Log, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, avmtypes.FromastLog(l))
 	}
-	return logs
+	return out
 }
 
 // logsRangeGate is implemented by backends that hold no history below a
