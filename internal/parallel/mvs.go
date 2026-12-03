@@ -29,6 +29,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // LocationKey uniquely identifies a state location that can be read or written.
@@ -213,7 +214,7 @@ func (m *MVS) ReadAccount(key LocationKey, txIndex int) (full []byte, fullTx int
 			if delta == nil {
 				delta = new(uint256.Int)
 			}
-			delta.Add(delta, v.delta)
+			u256.SatAdd(delta, delta, v.delta)
 			continue
 		}
 		return v.value, v.txIndex, v.incarnation, true, delta
@@ -255,7 +256,7 @@ func (m *MVS) Read(key LocationKey, txIndex int) ([]byte, int, uint32, bool) {
 	for i := idx - 1; i >= 0; i-- {
 		w := e.versions[i]
 		if w.delta != nil {
-			delta.Add(&delta, w.delta)
+			u256.SatAdd(&delta, &delta, w.delta)
 			continue
 		}
 		return composeAccount(w.value, &delta), w.txIndex, w.incarnation, true
@@ -311,7 +312,7 @@ func (m *MVS) ApplyAll(numTxs int, fn func(key LocationKey, value []byte, delta 
 						if delta == nil {
 							delta = new(uint256.Int)
 						}
-						delta.Add(delta, v.delta)
+						u256.SatAdd(delta, delta, v.delta)
 						continue
 					}
 					// Copy value while holding the lock to avoid data race.

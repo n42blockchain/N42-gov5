@@ -39,6 +39,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // TxOutput is what a worker produces for each successfully-executed
@@ -185,7 +186,7 @@ func FinalizeBlock(
 		cumGas += out.GasUsed
 
 		if out.CoinbaseTip != nil && !out.CoinbaseTip.IsZero() {
-			bc.CoinbaseDelta.Add(bc.CoinbaseDelta, out.CoinbaseTip)
+			u256.SatAdd(bc.CoinbaseDelta, bc.CoinbaseDelta, out.CoinbaseTip) // credits saturate
 		}
 
 		// Assign sequential log indices.
@@ -389,7 +390,7 @@ func (m *MapApplyTarget) AddBalance(addr types.Address, delta *uint256.Int) erro
 	} else {
 		cur = new(uint256.Int).Set(cur)
 	}
-	cur.Add(cur, delta)
+	u256.SatAdd(cur, cur, delta) // credits saturate at 2^256-1
 	m.Balance[addr] = cur
 	return nil
 }
