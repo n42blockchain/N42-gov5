@@ -19,6 +19,7 @@ package txspool
 import (
 	"bytes"
 	"sync/atomic"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/common/length"
@@ -179,5 +180,28 @@ func (r *accountReader) read(addr []byte) ([]byte, error) {
 			return v[length.Addr:], nil
 		}
 	}
+	if len(r.blocks) > 0 {
+		logPeelMiss(r.blocks, addr)
+	}
 	return modules.ReadLatestAccount(r.tx, addr)
+}
+
+// peelMissLogInterval bounds how often logPeelMiss emits; peelMissLastLog
+// holds the UnixNano of the last emitted line.
+const peelMissLogInterval = time.Second
+
+var peelMissLastLog atomic.Int64
+
+// logPeelMiss records, at most once per peelMissLogInterval, that no peeled
+// block's AccountChangeSet had a row for addr, so the read fell through to
+// the latest value. Diagnostic only; it does not change the result.
+func logPeelMiss(blocks []uint64, addr []byte) {
+	now := time.Now().UnixNano()
+	last := peelMissLastLog.Load()
+	if now-last < int64(peelMissLogInterval) || !peelMissLastLog.CompareAndSwap(last, now) {
+		return
+	}
+	log.Debug("txpool: no AccountChangeSet row for address in peeled blocks; reading the latest value",
+		"fromBlock", blocks[0], "toBlock", blocks[len(blocks)-1], "peeled", len(blocks),
+		"address", types.BytesToAddress(addr))
 }
