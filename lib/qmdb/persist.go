@@ -158,17 +158,44 @@ func decodeSparseLeaves(v []byte) []byte {
 type leafStoreGetter struct{ g Getter }
 
 func (l leafStoreGetter) Leaves(id int) ([]byte, bool) {
+	blob, ok, _ := l.LeavesChecked(id)
+	return blob, ok
+}
+
+// LeafStoreChecked is an optional LeafStore extension that tells an absent
+// blob apart from an unreadable one. A read error (for example a getter over
+// a transaction that already ended) is not evidence that the blob is absent.
+type LeafStoreChecked interface {
+	LeavesChecked(id int) (blob []byte, ok bool, err error)
+	HasLeavesChecked(id int) (bool, error)
+}
+
+// LeavesChecked implements LeafStoreChecked. A malformed blob reads as absent,
+// as it always has; only a read failure is an error.
+func (l leafStoreGetter) LeavesChecked(id int) ([]byte, bool, error) {
 	v, err := l.g.GetOne(LeavesTable, be8(uint64(id)))
-	if err != nil || len(v) == 0 {
-		return nil, false
+	if err != nil {
+		return nil, false, err
+	}
+	if len(v) == 0 {
+		return nil, false, nil
 	}
 	if len(v) == TwigSize*32 {
-		return v, true // raw legacy blob
+		return v, true, nil // raw legacy blob
 	}
 	if exp := decodeSparseLeaves(v); exp != nil {
-		return exp, true
+		return exp, true, nil
 	}
-	return nil, false
+	return nil, false, nil
+}
+
+// HasLeavesChecked implements LeafStoreChecked.
+func (l leafStoreGetter) HasLeavesChecked(id int) (bool, error) {
+	v, err := l.g.GetOne(LeavesTable, be8(uint64(id)))
+	if err != nil {
+		return false, err
+	}
+	return len(v) > 0, nil
 }
 
 // LeafStoreInto is an optional LeafStore extension: hydrate a twig's node
@@ -277,7 +304,13 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 		// destroys the frozen leaves for good and the next reload fails with
 		// errTwigMetaInconsistent. Make sure the blob exists first (rebuilding
 		// it from the still-present rows), and keep the rows when it cannot.
-		keep := t.ensureBlobsForReclaim()
+		keep, err := t.ensureBlobsForReclaim()
+		if err != nil {
+			// The leaf source could not be read: nothing is known about the
+			// blobs, so neither delete nor hold. deadFlushed stays queued and
+			// the caller's transaction rolls back.
+			return flushedThrough, bytesW, err
+		}
 		for _, s := range t.deadFlushed {
 			if _, hold := keep[int(s/TwigSize)]; hold {
 				// No blob and none could be rebuilt: the row stays on disk

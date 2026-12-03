@@ -22,6 +22,7 @@
 package qmdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/log"
@@ -64,7 +65,14 @@ func (t *Tree) ensureHydrated(id int) error {
 	// the resident activeBits, which eviction never drops).
 	hydrated := false
 	if t.leafStore != nil {
-		if blob, ok := t.leafStore.Leaves(id); ok && len(blob) == TwigSize*32 {
+		blob, ok, err := t.leavesChecked(id)
+		if err != nil {
+			// An unreadable blob is not an absent one: rebuilding from the
+			// entry log through the same failing source would only produce a
+			// bogus root mismatch. Leave the twig evicted and say why.
+			return &LeafSourceError{Twig: id, Err: err}
+		}
+		if ok && len(blob) == TwigSize*32 {
 			for i := 0; i < TwigSize; i++ {
 				copy(a[TwigSize+i][:], blob[i*32:(i+1)*32])
 			}
@@ -75,15 +83,20 @@ func (t *Tree) ensureHydrated(id int) error {
 		// Fallback: reconstruct from the entry log (random reads). Dead slots'
 		// rows may have been deleted at flush — the frozen leaf tree is then
 		// unrecoverable from the log alone; the root check below catches that
-		// loudly instead of silently committing a wrong root.
+		// loudly instead of silently committing a wrong root. A read error
+		// aborts the rebuild at the first failing slot.
 		lo := uint64(id) * TwigSize
 		for local := 0; local < TwigSize; local++ {
 			slot := lo + uint64(local)
 			if slot >= t.nextSlot {
 				break
 			}
-			if e, ok := t.entryAt(slot); ok {
-				a[TwigSize+local] = hashLeaf(e.keyHash, e.value)
+			kh, value, ok, err := t.rowAtChecked(slot)
+			if err != nil {
+				return &LeafSourceError{Twig: id, FromLog: true, Slot: slot, Err: err}
+			}
+			if ok {
+				a[TwigSize+local] = hashLeaf(kh, value)
 			}
 		}
 	}
@@ -123,16 +136,74 @@ type LeafPresence interface {
 	HasLeaves(id int) bool
 }
 
-// hasLeafBlob reports whether the leaf store holds a blob for twig id.
-func (t *Tree) hasLeafBlob(id int) bool {
+// LeafSourceError reports that a twig's leaves could not be READ (the leaf
+// store or the cold entry log returned an error), as opposed to read and found
+// missing or stale. Callers must not treat it as an absent blob.
+type LeafSourceError struct {
+	Twig    int
+	FromLog bool   // the entry-log fallback failed (else the blob read)
+	Slot    uint64 // the entry-log slot whose read failed, when FromLog
+	Err     error
+}
+
+func (e *LeafSourceError) Error() string {
+	if e.FromLog {
+		return fmt.Sprintf("qmdb: twig %d leaf source unreadable at slot %d: %v", e.Twig, e.Slot, e.Err)
+	}
+	return fmt.Sprintf("qmdb: twig %d leaf source unreadable: %v", e.Twig, e.Err)
+}
+
+func (e *LeafSourceError) Unwrap() error { return e.Err }
+
+// leavesChecked reads twig id's blob, separating a read error from absence
+// when the leaf store can.
+func (t *Tree) leavesChecked(id int) ([]byte, bool, error) {
+	if lc, ok := t.leafStore.(LeafStoreChecked); ok {
+		return lc.LeavesChecked(id)
+	}
+	blob, ok := t.leafStore.Leaves(id)
+	return blob, ok, nil
+}
+
+// rowAtChecked returns the (keyHash, value) record at an absolute slot from the
+// resident window or the cold entry log, separating a read error from an
+// absent row when the cold reader can.
+func (t *Tree) rowAtChecked(slot uint64) (Hash, []byte, bool, error) {
+	if slot >= t.entriesBase {
+		i := slot - t.entriesBase
+		if i < uint64(len(t.entries)) {
+			e := t.entries[i]
+			return e.keyHash, e.value, true, nil
+		}
+		return Hash{}, nil, false, nil
+	}
+	if t.cold == nil {
+		return Hash{}, nil, false, nil
+	}
+	coldReads.Add(1)
+	if cc, ok := t.cold.(interface {
+		ColdEntryChecked(uint64) (Hash, []byte, bool, error)
+	}); ok {
+		return cc.ColdEntryChecked(slot)
+	}
+	kh, v, ok := t.cold.ColdEntry(slot)
+	return kh, v, ok, nil
+}
+
+// hasLeafBlob reports whether the leaf store holds a blob for twig id. A read
+// error is returned, never folded into "absent".
+func (t *Tree) hasLeafBlob(id int) (bool, error) {
 	if t.leafStore == nil {
-		return false
+		return false, nil
+	}
+	if lc, ok := t.leafStore.(LeafStoreChecked); ok {
+		return lc.HasLeavesChecked(id)
 	}
 	if lp, ok := t.leafStore.(LeafPresence); ok {
-		return lp.HasLeaves(id)
+		return lp.HasLeaves(id), nil
 	}
 	_, ok := t.leafStore.Leaves(id)
-	return ok
+	return ok, nil
 }
 
 // ensureBlobsForReclaim runs before FlushTo deletes the rows of slots in
@@ -145,26 +216,43 @@ func (t *Tree) hasLeafBlob(id int) bool {
 // marked so this flush writes its blob in the same transaction as the deletes.
 // A twig whose heap cannot be rebuilt is returned in the hold set: its rows
 // are kept.
-func (t *Tree) ensureBlobsForReclaim() map[int]struct{} {
+//
+// Each twig is examined at most once per call (deadFlushed interleaves slots
+// of several twigs, so a back-to-back check is not enough), which bounds the
+// work at one presence read plus one rebuild per distinct twig. A leaf-source
+// READ error aborts the whole pass and is returned: an unreadable source says
+// nothing about whether a blob exists, so no twig is held or reclaimed on it.
+func (t *Tree) ensureBlobsForReclaim() (map[int]struct{}, error) {
 	var hold map[int]struct{}
-	last := -1
+	seen := make(map[int]struct{})
 	for _, s := range t.deadFlushed {
 		id := int(s / TwigSize)
-		if id == last || id >= len(t.twigs) {
+		if id >= len(t.twigs) {
 			continue
 		}
-		last = id
+		if _, done := seen[id]; done {
+			continue
+		}
+		seen[id] = struct{}{}
 		tw := t.twigs[id]
 		// Resident twigs get their blob written by this flush; pruned twigs
 		// carry no leaves to protect.
 		if tw == nil || tw.nodes != nil || tw.pruned || tw.blobOnDisk {
 			continue
 		}
-		if t.hasLeafBlob(id) {
+		has, err := t.hasLeafBlob(id)
+		if err != nil {
+			return nil, &LeafSourceError{Twig: id, Err: err}
+		}
+		if has {
 			tw.blobOnDisk = true
 			continue
 		}
 		if err := t.ensureHydrated(id); err != nil || tw.nodes == nil {
+			var lse *LeafSourceError
+			if errors.As(err, &lse) {
+				return nil, err
+			}
 			log.Warn("qmdb: sealed twig has no leaf blob and cannot be rebuilt; keeping its dead rows",
 				"twig", id, "err", err)
 			if hold == nil {
@@ -175,7 +263,7 @@ func (t *Tree) ensureBlobsForReclaim() map[int]struct{} {
 		}
 		tw.metaDirty = true // resident now: the twig loop below writes meta + blob
 	}
-	return hold
+	return hold, nil
 }
 
 func popcount8(b byte) int {
