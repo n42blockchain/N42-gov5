@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 
@@ -314,5 +315,41 @@ func TestRotor_Stats(t *testing.T) {
 	ds, rl, fb := rotor.Stats()
 	if ds != 0 || rl != 0 || fb != 0 {
 		t.Error("initial stats should be zero")
+	}
+}
+
+type failingDirectSender struct{ calls atomic.Int64 }
+
+func (f *failingDirectSender) SendRawDirect(_ context.Context, _ []byte, _ string, _ peer.ID) error {
+	f.calls.Add(1)
+	return errors.New("protocols not supported")
+}
+
+func TestRotor_BroadcastViaRelays_AllSendsFail_FallsBack(t *testing.T) {
+	rotor := NewRotor(3)
+	vs := newTestValidatorSet(7)
+	for i := 1; i < int(vs.Len()); i++ {
+		addr, _ := vs.GetAddress(ValidatorIndex(i))
+		rotor.RegisterValidator(addr, peer.ID("peer-"+string(rune('A'+i))))
+	}
+
+	sender := &failingDirectSender{}
+	var gossipCalls int
+	err := rotor.BroadcastViaRelays(
+		context.Background(), 1, vs, 0,
+		sender, "/rpc/test", func([]byte) error { gossipCalls++; return nil },
+		[]byte("test"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender.calls.Load() != 3 {
+		t.Errorf("expected 3 attempted relay sends, got %d", sender.calls.Load())
+	}
+	if gossipCalls != 1 {
+		t.Errorf("expected exactly one gossip fallback, got %d", gossipCalls)
+	}
+	if rotor.fallbackUsed.Load() != 1 {
+		t.Errorf("fallbackUsed = %d, want 1", rotor.fallbackUsed.Load())
 	}
 }
