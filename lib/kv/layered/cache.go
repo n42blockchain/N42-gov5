@@ -52,8 +52,12 @@ type cacheShard struct {
 }
 
 func newCacheShard(capacity int) *cacheShard {
+	// The map grows on demand. Do NOT size it from capacity: with the
+	// defaults (256 shards x 512K entries) a capacity/4 hint reserved ~3 GB
+	// of heap for an empty cache. Eviction is driven by evictLRU.Len(), not
+	// by the map size, so the hint never affected correctness.
 	return &cacheShard{
-		items:    make(map[cacheKey]*cacheEntry, capacity/4),
+		items:    make(map[cacheKey]*cacheEntry),
 		evictLRU: list.New(),
 		capacity: capacity,
 	}
@@ -120,7 +124,7 @@ func (s *cacheShard) del(k cacheKey) {
 func (s *cacheShard) clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.items = make(map[cacheKey]*cacheEntry, s.capacity/4)
+	s.items = make(map[cacheKey]*cacheEntry)
 	// A FRESH list, not Init() on the old one. get() reads under RLock, drops
 	// it, then re-takes the write lock to promote — so a clear can land in
 	// between. Init() leaves the stale element's e.list pointing at this very

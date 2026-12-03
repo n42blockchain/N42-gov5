@@ -2397,8 +2397,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// Under deferred execution followers vote for a block only if it passes
 	// the includability check (internal.CheckDeferredBlock): declared gas
 	// limits summed against the header's, parent nonces, every transaction's
-	// worst-case cost against the parent balance plus credit received before
-	// the sender's first transaction. Execution admits by other rules
+	// worst-case cost against the parent post-state balance alone (no credit
+	// received earlier in the block counts). Execution admits by other rules
 	// (EIP-8037 two-dimension gas on USED gas, a balance refunded or credited
 	// mid-block), so a block packed by execution alone can be one no
 	// follower votes for. Admit each transaction through the same check
