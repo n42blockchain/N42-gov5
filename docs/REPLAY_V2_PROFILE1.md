@@ -78,6 +78,53 @@ The stats JSON key `p1Diag` holds the outcome diagnostics:
   - The prelude funder key (`prelude-funder.key`, 64 hex, mode 0600) is secret the same way. Its address is public; the genesis holds only the address.
   - Never commit, log or copy them into shared directories. A replay target built from them is not to be shared either.
 
+## Receipt comparison against the source (2026-12-03)
+
+The replay counter `ReceiptMatch` / `ReceiptMismatch` compares the replayed
+receipts root with the source header's `ReceiptHash`. It is an observation,
+not a gate: profile 1 runs every source transaction under its own rules from
+genesis, so most blocks with transactions differ by design. EIP-7708 adds a
+transfer log, and EIP-8037/8038 reprice gas.
+
+`cmd/replay-receipt-diff` (read-only on both databases) separates the
+expected differences from changed outcomes. Per transaction it compares the
+status and the logs after removing the EIP-7708 system logs. It reports gas
+differences separately. Where the source stored no receipts, it hashes the
+target receipts without the EIP-7708 logs and compares the result with the
+source `ReceiptHash`. `cmd/rcpt-reexec` re-runs one source transaction under
+the source rules and under the profile-1 rules, to explain a single
+difference.
+
+Full run on the v1.3 target `t-fix` (the valid chain; source blocks
+1..14,568,917, target head 14,700,561, zero mapping errors):
+
+| measure | count |
+|---|---|
+| blocks with transactions compared | 12,585,951 |
+| transactions compared per receipt | 21,892,814 |
+| of which carry EIP-7708 system logs (expected) | 21,884,721 |
+| status ok -> fail | 1,292 |
+| status fail -> ok | 22 |
+| log differences after removing EIP-7708 logs | 13,089 |
+| gas / cumulative gas differences (expected) | 29,394 |
+| contracts with code on the source head but none on the target head | 60 |
+| of which the creation succeeded on the source and failed on the target | 59 |
+| transactions sent to a missing contract | 15,144 |
+| blocks without source receipts (block hash check only) | 2,613,126 |
+| of which match by hash after removing EIP-7708 logs | 2,385,475 |
+| of which differ | 227,651 |
+
+- One identified cause of changed outcomes is the gas repricing: a contract
+  creation that succeeded on the source runs out of gas under the new rules,
+  the contract is missing on the target, and later calls to it change their
+  status or logs. This run does not attribute every ok -> fail, fail -> ok or
+  log difference to a cause.
+- One of the 60 missing contracts is not tied to a failed top-level creation.
+- The 227,651 hash-only differences cannot be broken down per transaction,
+  because the source has no receipts for those blocks.
+- Acceptance of these differences is pending the owner's decision. Until
+  then, they are recorded here as observations, not as accepted behaviour.
+
 ## Commands
 
 ```bash

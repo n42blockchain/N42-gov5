@@ -220,7 +220,9 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	// EIP-8037/8038 reprice gas. A small, deterministic share also differs in
 	// outcome: the repricing can make a source-successful contract creation
 	// run out of gas, and later calls to that missing contract then change
-	// status or logs. cmd/replay-receipt-diff separates these classes.
+	// status or logs. cmd/replay-receipt-diff separates these classes; the
+	// full-chain result is in docs/REPLAY_V2_PROFILE1.md ("Receipt
+	// comparison against the source").
 	if srcHeader != nil {
 		if hash.DeriveSha(block.Receipts(receipts)) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
