@@ -14,7 +14,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -252,6 +254,7 @@ func (r *Rotor) BroadcastViaRelays(
 	var (
 		sent   int
 		failed int
+		errs   []string // per-relay failure reasons, reported when every send fails
 	)
 
 	sendCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -261,6 +264,7 @@ func (r *Rotor) BroadcastViaRelays(
 		pid, ok := r.LookupPeer(vs, assignment.RelayIndex)
 		if !ok {
 			failed++
+			errs = append(errs, fmt.Sprintf("relay %d: peer not registered", assignment.RelayIndex))
 			continue
 		}
 
@@ -268,6 +272,7 @@ func (r *Rotor) BroadcastViaRelays(
 			log.Debug("rotor: direct send to relay failed",
 				"relay", assignment.RelayIndex, "peer", pid, "err", err)
 			failed++
+			errs = append(errs, fmt.Sprintf("relay %d peer %s: %v", assignment.RelayIndex, pid, err))
 			continue
 		}
 		sent++
@@ -290,7 +295,7 @@ func (r *Rotor) BroadcastViaRelays(
 	// All relay sends failed — full gossip fallback.
 	r.fallbackUsed.Add(1)
 	log.Warn("rotor: all relay sends failed, using gossip fallback",
-		"view", view, "failed", failed)
+		"view", view, "failed", failed, "errs", strings.Join(errs, "; "))
 	return gossipFallback(data)
 }
 
