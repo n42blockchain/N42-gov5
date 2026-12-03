@@ -122,8 +122,54 @@ Full run on the v1.3 target `t-fix` (the valid chain; source blocks
 - One of the 60 missing contracts is not tied to a failed top-level creation.
 - The 227,651 hash-only differences cannot be broken down per transaction,
   because the source has no receipts for those blocks.
-- Acceptance of these differences is pending the owner's decision. Until
-  then, they are recorded here as observations, not as accepted behaviour.
+- ACCEPTED on 2026-12-03 by the multi-client coordinator, on the owner's
+  delegation, on the cause breakdown below. These differences are the
+  intended outcome of the profile-1 rules, not replay defects.
+
+### Cause breakdown (2026-12-03)
+
+All 1,314 status flips were re-executed with tracing; the re-execution
+reproduces each stored replay receipt in status and gas. Unexplained: 0.
+
+| Class | Cause | Count |
+|---|---|---|
+| ok -> fail, rule | EIP-8037 code-deposit state gas (1,530 gas/byte), top-level creation | 52 |
+| ok -> fail, rule | EIP-8037 code-deposit state gas, inner CREATE (constructor reverts) | 1 |
+| ok -> fail, rule | EIP-8037 new-slot state gas, out of gas at SSTORE (36 token calls, 1 creation) | 37 |
+| ok -> fail, cascade | ERC20InsufficientBalance on one token after earlier 8037 failures | 647 |
+| ok -> fail, cascade | ERC20InsufficientAllowance on two tokens after earlier 8037 failures | 548 |
+| ok -> fail, cascade | out of gas at SSTORE on a slot left empty by an earlier failure | 2 |
+| ok -> fail, cascade | creation needs a contract missing after a failed creation | 5 |
+| fail -> ok, cascade | call into empty code left by a failed creation (the source reverted) | 22 |
+| unexplained | | 0 |
+
+- Direct rule effects: 90. Cascades: 1,224 (1,202 ok -> fail, 22 fail -> ok).
+  The calldata floor, EIP-7702, precompile changes and the code-size limit
+  cause none of the flips.
+- Missing contracts (60): 59 are failed creations (54 by rule: 52 top-level
+  code deposit, 1 inner CREATE, 1 SSTORE; 5 by cascade). The 60th was
+  deployed on the source by a factory whose own creation failed on the
+  replay (its constructor's inner CREATE hit the code-deposit gas), so the
+  deploying transaction is a plain call to empty code on the replay.
+- Transactions sent to missing addresses (15,144): 59 are those creations;
+  the other 15,085 succeed on the replay as plain calls to empty code with no
+  logs, and none of them is in the ok -> fail class.
+- 11 of the 22 fail -> ok transactions declare gas limits of about 29M, above
+  2^24. They are includable: profile 1 caps max(intrinsic, floor) at 2^24 at
+  inclusion and regular gas in execution, not the declared gas limit
+  (coordinator ruling, 2026-12-03).
+- State at the head: plain state and QMDB agree (6,733,137 accounts, 24,587
+  storage slots, 6,757,724 live keys; 0 plain-only, differing or QMDB-only),
+  and the CP1 bundle imports to the same state root in gov5 and n42-rs.
+
+Limits of this acceptance, stated plainly:
+
+- Source receipts end near source block 11.9M. Above that only block
+  receipt-hash checks are possible: 227,651 block receipt hashes differ and
+  are not classified per transaction.
+- The token cascades are inferred from the revert codes and from each
+  token's first divergence (itself an EIP-8037 failure); they are not traced
+  one by one back to a root transaction.
 
 ## Commands
 
