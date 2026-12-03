@@ -77,11 +77,24 @@ func (t *tracer) CaptureFault(pc uint64, op vm2.OpCode, gas, cost uint64, scope 
 	t.faultInfo = fmt.Sprintf("FAULT depth=%d pc=%d %s gasLeft=%d cost=%d err=%v", depth, pc, op, gas, cost, err)
 }
 
-func brief(cfg *params.ChainConfig) string {
-	z := func(v interface{ String() string }) string { return v.String() }
-	_ = z
+// ruleSummary prints a fixed whitelist of chain-config fields: the chain id,
+// the fork activations and the consensus name. Never print the whole config:
+// a profile-1 genesis embeds secrets (hotstuff.committeePool.seedHex).
+func ruleSummary(cfg *params.ChainConfig) string {
 	return fmt.Sprintf("chainId=%v homestead=%v berlin=%v london=%v merge=%v shanghaiT=%v cancunT=%v pragueT=%v osakaT=%v amsterdamT=%v glamsterdamT=%v consensus=%s",
-		cfg.ChainID, cfg.HomesteadBlock, cfg.BerlinBlock, cfg.LondonBlock, cfg.MergeNetsplitBlock, cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime, cfg.GlamsterdamTime, cfg.Consensus)
+		cfg.ChainID, cfg.HomesteadBlock, cfg.BerlinBlock, cfg.LondonBlock, cfg.MergeNetsplitBlock, cfg.ShanghaiTime, cfg.CancunTime, cfg.PragueTime, cfg.OsakaTime, cfg.AmsterdamTime, cfg.GlamsterdamTime, string(cfg.Consensus))
+}
+
+// readConfig loads the chain config of db's genesis. A failure exits with a
+// fixed message: the decode error could quote config content.
+func readConfig(tx kv.Tx, which string) *params.ChainConfig {
+	g, _ := rawdb.ReadCanonicalHash(tx, 0)
+	cfg, err := rawdb.ReadChainConfig(tx, g)
+	if err != nil || cfg == nil {
+		fmt.Fprintf(os.Stderr, "%s: chain config unreadable\n", which)
+		os.Exit(1)
+	}
+	return cfg
 }
 
 // protoState reads the source chain's accounts: its history and changeset
@@ -119,7 +132,7 @@ func (p *protoState) ReadAccountData(a types.Address) (*account.StateAccount, er
 // run executes block blk's transaction idx on the start-of-block state of stateTx at
 // stateBlock, applying the block's earlier transactions first.
 func run(label string, cfg *params.ChainConfig, stx kv.Tx, stateBlock uint64, hdr *block.Header, blk *block.Block, idx int, hashTx kv.Tx, proto bool) {
-	fmt.Printf("\n===== %s =====\nrules: %s\n", label, brief(cfg))
+	fmt.Printf("\n===== %s =====\nrules: %s\n", label, ruleSummary(cfg))
 	var rd state.StateReader = state.NewPlainState(stx, stateBlock)
 	if proto {
 		rd = newProtoState(stx, stateBlock)
@@ -194,18 +207,14 @@ func main() {
 	dtx, _ := dst.BeginRo(context.Background())
 	defer stx.Rollback()
 	defer dtx.Rollback()
-	sg, _ := rawdb.ReadCanonicalHash(stx, 0)
-	scfg, err := rawdb.ReadChainConfig(stx, sg)
-	if err != nil {
-		panic(err)
-	}
-	dg, _ := rawdb.ReadCanonicalHash(dtx, 0)
-	pcfg, err := rawdb.ReadChainConfig(dtx, dg)
-	if err != nil {
-		panic(err)
-	}
+	scfg := readConfig(stx, "source")
+	pcfg := readConfig(dtx, "target")
 	sh, _ := rawdb.ReadCanonicalHash(stx, *bn)
 	sblk := rawdb.ReadBlock(stx, sh, *bn)
+	if sblk == nil || *idx < 0 || *idx >= len(sblk.Transactions()) {
+		fmt.Fprintf(os.Stderr, "source block %d has no tx index %d\n", *bn, *idx)
+		os.Exit(1)
+	}
 	shdr := sblk.Header().(*block.Header)
 	th := sblk.Transactions()[*idx].Hash()
 
