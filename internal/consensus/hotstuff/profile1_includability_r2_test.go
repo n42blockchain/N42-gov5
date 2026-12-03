@@ -100,6 +100,7 @@ type p1InclRound struct {
 	count  int
 	accept int
 	known  map[string]string // see p1R2Known
+	open   int               // open vectors (schema 4): reported, not asserted
 	env    bool              // N42_P1_INCL_VECTORS* override this round
 	// voteOnly, when set, pins the vectors gov5 refuses at the vote check
 	// and imports: the rule is stricter than execution there.
@@ -115,15 +116,26 @@ var (
 	p1InclRound3 = p1InclRound{
 		name: "r3", file: "../../testdata/profile1/p1_includability_vectors_r3.json",
 		sha256: "d2e54aa6564db85e8fc3f8e2c0d8361f85072eb988945577c25425df09ce7eac",
-		schema: "n42-p1-includability-vectors-3", count: 169, accept: 36, known: p1R3Known, env: true,
-		voteOnly: []string{
-			"refuse_balance_sum_overflow",
-			"refuse_balance_two_transactions_one_wei_short", "refuse_block_gas_over_by_one",
-			"refuse_delegated_sender", "refuse_delegated_sender_second",
-			"refuse_fund_then_spend_partial", "refuse_legacy_without_chain_id",
-			"refuse_self_sponsored_authorization_alone", "refuse_sender_then_authority",
-			"refuse_sender_then_authority_next_nonce", "refuse_three_170m_transfers",
-		},
+		schema: "n42-p1-includability-vectors-3", count: 169, accept: 36, known: p1R3Known,
+		voteOnly: p1InclVoteOnly3,
+	}
+	// p1InclRound4 is n42-rs eb88389d2: r3.1's vectors with an expected
+	// import outcome each, and two open vectors (draft 9.7).
+	p1InclRound4 = p1InclRound{
+		name: "r4", file: "../../testdata/profile1/p1_includability_vectors_r4.json",
+		sha256: "e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa",
+		schema: "n42-p1-includability-vectors-4", count: 171, accept: 36, open: 2, known: p1R3Known, env: true,
+		voteOnly: p1InclVoteOnly3,
+	}
+	// p1InclVoteOnly3 are the vectors gov5 refuses at the vote check and
+	// imports (rounds 3.1 and 4).
+	p1InclVoteOnly3 = []string{
+		"refuse_balance_sum_overflow",
+		"refuse_balance_two_transactions_one_wei_short", "refuse_block_gas_over_by_one",
+		"refuse_delegated_sender", "refuse_delegated_sender_second",
+		"refuse_fund_then_spend_partial", "refuse_legacy_without_chain_id",
+		"refuse_self_sponsored_authorization_alone", "refuse_sender_then_authority",
+		"refuse_sender_then_authority_next_nonce", "refuse_three_170m_transfers",
 	}
 )
 
@@ -188,7 +200,12 @@ type p1R2Vector struct {
 	MaxBlockBytes uint64                 `json:"maxBlockBytes"`
 	BlockBytes    uint64                 `json:"blockBytes"`
 	ParentState   map[string]p1R2Account `json:"parentState"`
-	Expected      struct {
+	// Import is schema 4's expected import outcome (accept / refuse, or
+	// open); it binds the outcome only, not the id.
+	Import struct {
+		Result string `json:"result"`
+	} `json:"import"`
+	Expected struct {
 		Result       string          `json:"result"`
 		Check        json.RawMessage `json:"check"`
 		OrderedCheck string          `json:"orderedCheck"`
@@ -252,14 +269,17 @@ func p1R2Load(t *testing.T, round p1InclRound) (*p1R2File, string, string) {
 		t.Fatalf("schema %q, want n42-p1-includability-vectors-2 or later", f.Schema)
 	}
 	if path == round.file {
-		accept := 0
+		accept, open := 0, 0
 		for i := range f.Vectors {
-			if f.Vectors[i].Expected.Result == "accept" {
+			switch f.Vectors[i].Expected.Result {
+			case "accept":
 				accept++
+			case "open":
+				open++
 			}
 		}
-		if f.Schema != round.schema || len(f.Vectors) != round.count || accept != round.accept {
-			t.Fatalf("%s file: %q, %d vectors, %d accept; want %q, %d, %d", round.name, f.Schema, len(f.Vectors), accept, round.schema, round.count, round.accept)
+		if f.Schema != round.schema || len(f.Vectors) != round.count || accept != round.accept || open != round.open {
+			t.Fatalf("%s file: %q, %d vectors, %d accept, %d open; want %q, %d, %d, %d", round.name, f.Schema, len(f.Vectors), accept, open, round.schema, round.count, round.accept, round.open)
 		}
 	}
 	return &f, path, got
@@ -712,10 +732,13 @@ func p1R2NewNode(t *testing.T, f *p1R2File, v *p1R2Vector) *p1R2Node {
 	return &p1R2Node{db: db, bc: bc, hs: hs, cfg: cfg}
 }
 
-// p1R2SystemContracts are the standard genesis's accounts with code: the
-// EIP-2935, EIP-4788, EIP-7002 and EIP-7251 system contracts, which
-// execution calls at every block (an empty one fails the block). The
-// vectors' parentState leaves them out; they are added under it.
+// p1R2SystemContracts is the standard genesis's allocation: the EIP-2935,
+// EIP-4788, EIP-7002 and EIP-7251 system contracts, which execution calls at
+// every block (an empty one fails the block), and the dev faucet account.
+// The vectors' parentState leaves them out; they are added under it, as the
+// reference does (rs p1_open_vectors.rs parent_alloc: the test genesis's
+// accounts overlaid with parentState), so the open vectors' post-state roots
+// are over the same allocation.
 func p1R2SystemContracts(t *testing.T) map[string]p1R2Account {
 	t.Helper()
 	raw, err := os.ReadFile(p1R2StandardGenesis)
@@ -729,19 +752,23 @@ func p1R2SystemContracts(t *testing.T) map[string]p1R2Account {
 		t.Fatal(err)
 	}
 	out := map[string]p1R2Account{}
+	withCode := 0
 	for a, acc := range g.Alloc {
 		if acc.Code != "" && acc.Code != "0x" {
-			if acc.Nonce == "" {
-				acc.Nonce = "0x0"
-			}
-			if acc.Balance == "" {
-				acc.Balance = "0x0"
-			}
-			out[strings.ToLower(a)] = acc
+			withCode++
+		} else {
+			acc.Code = "0x"
 		}
+		if acc.Nonce == "" {
+			acc.Nonce = "0x0"
+		}
+		if acc.Balance == "" {
+			acc.Balance = "0x0"
+		}
+		out[strings.ToLower(a)] = acc
 	}
-	if len(out) != 4 {
-		t.Fatalf("standard genesis: %d accounts with code, want the 4 system contracts", len(out))
+	if withCode != 4 || len(out) != 5 {
+		t.Fatalf("standard genesis: %d accounts, %d with code; want the 4 system contracts and the faucet", len(out), withCode)
 	}
 	return out
 }
@@ -771,12 +798,14 @@ func p1R2CommitteeLink(v *p1R2Vector, hdr *block.Header) error {
 type p1R2Result struct {
 	vote   p1R2Verdict
 	imp    p1R2Verdict
+	open   *p1R2Open
+	impOK  *bool // schema 4: gov5's import outcome is the vector's import.result
 	set    []string
 	pass   bool
 	reason string
 }
 
-func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict) {
+func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict, open *p1R2Open) {
 	t.Helper()
 	wire := v.wire(t, f)
 	if uint64(len(wire)) != v.BlockBytes {
@@ -794,44 +823,123 @@ func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict) {
 	encoder.MaxGossipSize, encoder.MaxBlockChunkSize = prevGossip, prevChunk
 	if err != nil {
 		r := p1R2Refuse("stream", "block_size", err)
-		return r, r
+		return r, r, nil
 	}
 	// 2. The wire decode.
 	blk := new(block.Block)
 	if err := rlp.DecodeBytes(chunk.data, blk); err != nil {
 		r := p1R2Refuse("decode", p1R2DecodeID(err), err)
-		return r, r
+		return r, r, nil
 	}
 	hdr, _ := blk.Header().(*block.Header)
 	// 3. The voted hash.
 	if blk.Hash() != v.VotedBlockHash {
 		r := p1R2Refuse("payload", "payload_header", fmt.Errorf("block hash %s, proposal names %s", blk.Hash().Hex(), v.VotedBlockHash.Hex()))
-		return r, r
+		return r, r, nil
 	}
 	n := p1R2NewNode(t, f, v)
 	n.skipSeal(hdr)
 
+	if v.Expected.Result == "open" {
+		open = p1R2NewOpen(t, v, blk, hdr)
+	}
 	// The import path (no clock): header rules, body content, execution.
-	imp = p1R2Import(t, n, v, blk, hdr)
+	imp = p1R2Import(t, n, v, blk, hdr, open)
 
 	// 4. The committee link (emulated), then 5. the vote check.
 	if err := p1R2CommitteeLink(v, hdr); err != nil {
-		return p1R2Refuse("committee (emulated)", "committee_evidence", err), imp
+		return p1R2Refuse("committee (emulated)", "committee_evidence", err), imp, open
 	}
 	checked, retry, err := n.bc.CheckDeferredBlock(blk)
 	switch {
 	case !checked:
-		return p1R2Refuse("check", "unmapped", errors.New("CheckDeferredBlock did not check the block")), imp
+		return p1R2Refuse("check", "unmapped", errors.New("CheckDeferredBlock did not check the block")), imp, open
 	case err == nil && retry:
-		return p1R2Refuse("check", "unmapped", errors.New("CheckDeferredBlock asked to retry without an error")), imp
+		return p1R2Refuse("check", "unmapped", errors.New("CheckDeferredBlock asked to retry without an error")), imp, open
 	case err != nil:
 		stage := "check"
 		if retry {
 			stage = "check (retry)"
 		}
-		return p1R2Refuse(stage, p1R2ID(err), err), imp
+		return p1R2Refuse(stage, p1R2ID(err), err), imp, open
 	}
-	return p1R2Verdict{Result: "accept"}, imp
+	return p1R2Verdict{Result: "accept"}, imp, open
+}
+
+// p1R2Open is what gov5 does with an open vector (round 4, draft 9.7: a
+// balance credit past 2^256 - 1): the credited account, its balance before
+// and after the import, and QMDB roots, each a fresh forest of the whole
+// state (QMDBGenesisRoot over the plain state, the definition of the
+// reference's qmdb_genesis_root): the parent state, gov5's post-state, and
+// the post-state with the credit saturated and wrapped instead.
+type p1R2Open struct {
+	Credited      types.Address
+	Credit        *uint256.Int
+	Before, After *uint256.Int
+	ParentRoot    types.Hash
+	Root          types.Hash
+	SaturatedRoot types.Hash
+	WrappedRoot   types.Hash
+}
+
+// p1R2NewOpen names the credited account: a transfer's recipient, or for an
+// empty block the coinbase and its reward.
+func p1R2NewOpen(t *testing.T, v *p1R2Vector, blk *block.Block, hdr *block.Header) *p1R2Open {
+	t.Helper()
+	o := &p1R2Open{}
+	if txs := blk.Transactions(); len(txs) > 0 {
+		if txs[0].To() == nil {
+			t.Fatalf("%s: open vector's transaction is a create", v.Name)
+		}
+		o.Credited, o.Credit = *txs[0].To(), txs[0].Value().Clone()
+	} else {
+		o.Credited = hdr.Coinbase
+		for _, r := range v.Body.Rewards {
+			if r.Address == hdr.Coinbase {
+				amount, err := uint256.FromHex(r.Amount)
+				if err != nil {
+					t.Fatalf("%s: reward %q: %v", v.Name, r.Amount, err)
+				}
+				o.Credit = amount
+			}
+		}
+		if o.Credit == nil {
+			t.Fatalf("%s: open vector has no coinbase reward", v.Name)
+		}
+	}
+	o.Before = new(uint256.Int)
+	for a, acc := range v.ParentState {
+		if types.HexToAddress(a) == o.Credited {
+			bal, err := uint256.FromHex(acc.Balance)
+			if err != nil {
+				t.Fatalf("%s: balance %q: %v", v.Name, acc.Balance, err)
+			}
+			o.Before = bal
+		}
+	}
+	return o
+}
+
+// p1R2QMDBRoot is the QMDB root of the plain state in tx as a fresh forest.
+func p1R2QMDBRoot(t *testing.T, tx kv.Tx) types.Hash {
+	t.Helper()
+	root, err := internal.QMDBGenesisRoot(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// p1R2RootWithBalance writes balance to addr in tx's plain state and
+// returns the resulting fresh-forest QMDB root.
+func p1R2RootWithBalance(t *testing.T, cfg *params.ChainConfig, tx kv.RwTx, number uint64, addr types.Address, balance *uint256.Int) types.Hash {
+	t.Helper()
+	ibs := state.New(state.NewPlainStateReader(tx))
+	ibs.SetBalance(addr, balance)
+	if err := ibs.CommitBlock(cfg.Rules(number), state.NewPlainStateWriter(tx, tx, number)); err != nil {
+		t.Fatal(err)
+	}
+	return p1R2QMDBRoot(t, tx)
 }
 
 // p1R2Import runs gov5's import of the block on the parent state, in the
@@ -854,8 +962,18 @@ func p1R2Run(t *testing.T, f *p1R2File, v *p1R2Vector) (vote, imp p1R2Verdict) {
 // InsertChain itself is not driven: it needs the QMDB tree at the parent
 // (ensureQMDBTreeAtParent) and ValidateState's post-state root, which the
 // vectors do not carry.
-func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr *block.Header) p1R2Verdict {
+//
+// For an open vector (open non-nil) the post-state is committed to the
+// plain state of the import's transaction (rolled back after) and its QMDB
+// roots are filled in; a panic anywhere in the import is a refusal at stage
+// "panic".
+func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr *block.Header, open *p1R2Open) (verdict p1R2Verdict) {
 	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			verdict = p1R2Refuse("panic", "panic", fmt.Errorf("import panicked: %v", p))
+		}
+	}()
 	if err := n.hs.VerifyHeader(n.bc, hdr, true); err != nil {
 		return p1R2Refuse("import header", p1R2ID(err), err)
 	}
@@ -870,11 +988,29 @@ func p1R2Import(t *testing.T, n *p1R2Node, v *p1R2Vector, blk *block.Block, hdr 
 	if err := p1R2DeferredFields(n.cfg, tx, hdr); err != nil {
 		return p1R2Refuse("import deferred", "deferred_fields", fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err))
 	}
+	if open != nil {
+		open.ParentRoot = p1R2QMDBRoot(t, tx)
+	}
 	reader := state.NewPlainStateReader(tx)
 	ibs := state.New(reader)
 	proc := internal.NewStateProcessor(n.cfg, n.bc, n.hs)
 	if _, _, _, _, err := proc.Process(blk, ibs, reader, state.NewNoopWriter(), func(uint64) types.Hash { return types.Hash{} }); err != nil {
 		return p1R2Refuse("import execute", p1R2ImportID(err), err)
+	}
+	if open != nil {
+		// The block's writes, as blockchain_write.go commits them
+		// (CommitBlock after Process), into the plain state.
+		number := hdr.Number.Uint64()
+		if err := ibs.CommitBlock(n.cfg.Rules(number), state.NewPlainStateWriter(tx, tx, number)); err != nil {
+			t.Fatal(err)
+		}
+		open.After = state.New(state.NewPlainStateReader(tx)).GetBalance(open.Credited).Clone()
+		open.Root = p1R2QMDBRoot(t, tx)
+		var wrapped uint256.Int
+		wrapped.Add(open.Before, open.Credit)
+		max := new(uint256.Int).SetAllOne()
+		open.SaturatedRoot = p1R2RootWithBalance(t, n.cfg, tx, number, open.Credited, max)
+		open.WrappedRoot = p1R2RootWithBalance(t, n.cfg, tx, number, open.Credited, &wrapped)
 	}
 	return p1R2Verdict{Result: "accept"}
 }
@@ -980,9 +1116,14 @@ func p1R2Contains(set []string, id string) bool {
 // soundness half: a block the vote check passes imports.
 func TestP1IncludabilityVectorsR2(t *testing.T) { p1InclRunRound(t, p1InclRound2) }
 
-// TestP1IncludabilityVectorsR3 is the same over the round-3 vectors (n42-rs
-// fb9b7d70e); N42_P1_INCL_VECTORS* point it at a later round's file.
+// TestP1IncludabilityVectorsR3 is the same over the round-3.1 vectors.
 func TestP1IncludabilityVectorsR3(t *testing.T) { p1InclRunRound(t, p1InclRound3) }
+
+// TestP1IncludabilityVectorsR4 is the same over the round-4 vectors (n42-rs
+// eb88389d2), and also compares gov5's import outcome with each vector's
+// import.result (outcome only, no id) and reports the two open vectors;
+// N42_P1_INCL_VECTORS* point it at a later round's file.
+func TestP1IncludabilityVectorsR4(t *testing.T) { p1InclRunRound(t, p1InclRound4) }
 
 func p1InclRunRound(t *testing.T, round p1InclRound) {
 	f, path, sum := p1R2Load(t, round)
@@ -996,16 +1137,35 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 
 	results := make([]p1R2Result, len(f.Vectors))
 	seen := map[string]bool{}
-	var pass, slot5, fail int
+	var pass, slot5, fail, opens, impMatch, impBound int
 	for i := range f.Vectors {
 		v := &f.Vectors[i]
 		seen[v.Name] = true
 		set := v.set(t)
+		vote, imp, open := p1R2Run(t, f, v)
+		r := p1R2Result{vote: vote, imp: imp, set: set, open: open}
+		if v.Expected.Result == "open" {
+			// Reported, not asserted (draft 9.7).
+			if v.Import.Result != "open" || open == nil {
+				t.Errorf("%s: open vector with import %q", v.Name, v.Import.Result)
+			}
+			opens++
+			results[i] = r
+			continue
+		}
 		if (v.Expected.Result == "accept") != (len(set) == 0) {
 			t.Errorf("%s: result %s with check %v", v.Name, v.Expected.Result, set)
 		}
-		vote, imp := p1R2Run(t, f, v)
-		r := p1R2Result{vote: vote, imp: imp, set: set}
+		if v.Import.Result != "" {
+			ok := imp.Result == v.Import.Result
+			r.impOK = &ok
+			impBound++
+			if ok {
+				impMatch++
+			} else {
+				t.Errorf("%s: import want %s, gov5 %s at %s: %v", v.Name, v.Import.Result, imp, imp.Stage, imp.Err)
+			}
+		}
 		r.pass = vote.Result == v.Expected.Result && (vote.Result == "accept" || p1R2Contains(set, vote.ID))
 		switch {
 		case vote.ID == "unmapped" || vote.ID == "seal":
@@ -1062,13 +1222,28 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 		}
 	}
 
-	t.Logf("vectors %s (%s, sha256 %s): %d vectors, %d pass, %d slot-5, %d other failures",
-		path, f.Schema, sum, len(f.Vectors), pass, slot5, fail)
+	t.Logf("vectors %s (%s, sha256 %s): %d vectors, %d pass, %d slot-5, %d other failures, %d open",
+		path, f.Schema, sum, len(f.Vectors), pass, slot5, fail, opens)
+	if impBound > 0 {
+		t.Logf("import outcome matches import.result: %d of %d", impMatch, impBound)
+	}
+	for i := range f.Vectors {
+		if o := results[i].open; o != nil {
+			t.Logf("open %s: vote %s, import %s; %s balance %s -> %v; parent root %s (vector parent.executed.stateRoot %s); post-state root %s; saturated %s; wrapped %s",
+				f.Vectors[i].Name, results[i].vote, results[i].imp, o.Credited.Hex(), o.Before.Hex(), o.After,
+				o.ParentRoot.Hex(), f.Vectors[i].Parent.Executed.StateRoot.Hex(), o.Root.Hex(), o.SaturatedRoot.Hex(), o.WrappedRoot.Hex())
+		}
+	}
 	for i := range f.Vectors {
 		v, r := &f.Vectors[i], results[i]
 		status := "PASS"
-		if !r.pass {
+		switch {
+		case r.open != nil:
+			status = "OPEN (reported)"
+		case !r.pass:
 			status = "FAIL (" + r.reason + ")"
+		case r.impOK != nil && !*r.impOK:
+			status = "FAIL (import outcome)"
 		}
 		t.Logf("%-52s want %-7s %-40s gov5 %-34s import %-24s %s", v.Name, v.Expected.Result, strings.Join(r.set, ","), r.vote.String()+" @"+r.vote.Stage, r.imp.String(), status)
 		if !r.pass && r.vote.Err != nil {
@@ -1076,7 +1251,7 @@ func p1InclRunRound(t *testing.T, round p1InclRound) {
 		}
 	}
 	if out := os.Getenv("N42_P1_INCL_RESULTS_MD"); out != "" {
-		p1R2WriteMarkdown(t, out, strings.ToUpper(round.name), f, path, sum, results, pass, slot5, fail)
+		p1R2WriteMarkdown(t, out, strings.ToUpper(round.name), f, path, sum, results, pass, slot5, fail, impMatch, impBound)
 	}
 	if out := os.Getenv("N42_P1_INCL_RESULTS_JSON"); out != "" {
 		p1R2WriteJSON(t, out, f, path, sum, results)
@@ -1102,6 +1277,38 @@ func p1R2JSONOf(v p1R2Verdict) p1R2JSONVerdict {
 	return out
 }
 
+// p1R2OpenJSON is an open vector's report in the JSON summary.
+type p1R2OpenJSON struct {
+	Credited      types.Address `json:"credited"`
+	Credit        string        `json:"credit"`
+	Before        string        `json:"balanceBefore"`
+	After         string        `json:"balanceAfter,omitempty"`
+	ParentRoot    types.Hash    `json:"parentStateRoot"`
+	Root          types.Hash    `json:"postStateRoot,omitempty"`
+	SaturatedRoot types.Hash    `json:"saturatedRoot,omitempty"`
+	WrappedRoot   types.Hash    `json:"wrappedRoot,omitempty"`
+}
+
+func p1R2OpenJSONOf(o *p1R2Open) *p1R2OpenJSON {
+	if o == nil {
+		return nil
+	}
+	out := &p1R2OpenJSON{Credited: o.Credited, Credit: o.Credit.Hex(), Before: o.Before.Hex(), ParentRoot: o.ParentRoot}
+	if o.After != nil {
+		out.After, out.Root, out.SaturatedRoot, out.WrappedRoot = o.After.Hex(), o.Root, o.SaturatedRoot, o.WrappedRoot
+	}
+	return out
+}
+
+// p1R2ResultsSchema is the JSON summary's schema: 2 adds the import
+// comparison and the open reports of a schema-4 vector file.
+func p1R2ResultsSchema(f *p1R2File) string {
+	if f.Schema >= "n42-p1-includability-vectors-4" {
+		return "gov5-p1-includability-results-2"
+	}
+	return "gov5-p1-includability-results-1"
+}
+
 // p1R2WriteJSON writes the machine-readable per-vector summary: the
 // expected outcome and set, and gov5's vote and import verdicts.
 func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, results []p1R2Result) {
@@ -1113,6 +1320,10 @@ func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, resu
 		Vote     p1R2JSONVerdict `json:"gov5Vote"`
 		Import   p1R2JSONVerdict `json:"gov5Import"`
 		Pass     bool            `json:"pass"`
+		// Schema 4: the vector's import.result and whether gov5's matches.
+		ExpectedImport string        `json:"expectedImport,omitempty"`
+		ImportMatch    *bool         `json:"importMatch,omitempty"`
+		Open           *p1R2OpenJSON `json:"open,omitempty"`
 	}
 	doc := struct {
 		Schema  string  `json:"schema"`
@@ -1121,7 +1332,7 @@ func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, resu
 		VSchema string  `json:"vectorsSchema"`
 		Count   int     `json:"count"`
 		Entries []entry `json:"vectors"`
-	}{Schema: "gov5-p1-includability-results-1", Vectors: filepath.Base(path), SHA256: sum, VSchema: f.Schema, Count: len(f.Vectors)}
+	}{Schema: p1R2ResultsSchema(f), Vectors: filepath.Base(path), SHA256: sum, VSchema: f.Schema, Count: len(f.Vectors)}
 	for i := range f.Vectors {
 		v, r := &f.Vectors[i], results[i]
 		set := r.set
@@ -1131,6 +1342,7 @@ func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, resu
 		doc.Entries = append(doc.Entries, entry{
 			Name: v.Name, Expected: p1R2JSONVerdict{Result: v.Expected.Result}, Set: set,
 			Vote: p1R2JSONOf(r.vote), Import: p1R2JSONOf(r.imp), Pass: r.pass,
+			ExpectedImport: v.Import.Result, ImportMatch: r.impOK, Open: p1R2OpenJSONOf(r.open),
 		})
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
@@ -1143,22 +1355,34 @@ func p1R2WriteJSON(t *testing.T, out string, f *p1R2File, path, sum string, resu
 }
 
 // p1R2WriteMarkdown writes the per-vector table.
-func p1R2WriteMarkdown(t *testing.T, out, round string, f *p1R2File, path, sum string, results []p1R2Result, pass, slot5, fail int) {
+func p1R2WriteMarkdown(t *testing.T, out, round string, f *p1R2File, path, sum string, results []p1R2Result, pass, slot5, fail, impMatch, impBound int) {
 	t.Helper()
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- generated by TestP1IncludabilityVectors%s (internal/consensus/hotstuff/profile1_includability_r2_test.go) -->\n\n", round)
 	fmt.Fprintf(&b, "Vectors: `%s` (`%s`, sha256 `%s`), %d vectors: **%d PASS**, %d slot-5 (expected), %d other FAIL.\n\n",
 		filepath.Base(path), f.Schema, sum, len(f.Vectors), pass, slot5, fail)
-	fmt.Fprintf(&b, "| # | Vector | Expected | Expected set | gov5 vote | gov5 stage | gov5 import | Result |\n")
-	fmt.Fprintf(&b, "|---|---|---|---|---|---|---|---|\n")
+	if impBound > 0 {
+		fmt.Fprintf(&b, "Import outcome (`import.result`, accept / refuse, no id) matches gov5's import: **%d of %d**.\n\n", impMatch, impBound)
+	}
+	fmt.Fprintf(&b, "| # | Vector | Expected | Expected set | gov5 vote | gov5 stage | Expected import | gov5 import | Result |\n")
+	fmt.Fprintf(&b, "|---|---|---|---|---|---|---|---|---|\n")
 	for i := range f.Vectors {
 		v, r := &f.Vectors[i], results[i]
 		status := "PASS"
-		if !r.pass {
+		switch {
+		case r.open != nil:
+			status = "OPEN (reported)"
+		case !r.pass:
 			status = "FAIL (" + r.reason + ")"
 			if p1R2Contains(r.set, "body_zkproof") {
 				status = "FAIL, slot 5 (expected)"
 			}
+		case r.impOK != nil && !*r.impOK:
+			status = "FAIL (import outcome)"
+		}
+		expImp := v.Import.Result
+		if expImp == "" {
+			expImp = "-"
 		}
 		set := "-"
 		if len(r.set) > 0 {
@@ -1168,7 +1392,7 @@ func p1R2WriteMarkdown(t *testing.T, out, round string, f *p1R2File, path, sum s
 		if stage == "" {
 			stage = "-"
 		}
-		fmt.Fprintf(&b, "| %d | `%s` | %s | %s | %s | %s | %s | %s |\n", i+1, v.Name, v.Expected.Result, set, r.vote, stage, r.imp, status)
+		fmt.Fprintf(&b, "| %d | `%s` | %s | %s | %s | %s | %s | %s | %s |\n", i+1, v.Name, v.Expected.Result, set, r.vote, stage, expImp, r.imp, status)
 	}
 	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
