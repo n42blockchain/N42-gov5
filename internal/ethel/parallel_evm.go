@@ -30,6 +30,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	internalpkg "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/modules/state"
@@ -310,7 +311,11 @@ func (w *coinbaseSkipWriter) UpdateAccountData(address types.Address, original, 
 			case 1:
 				var d uint256.Int
 				d.Sub(&newBal, &oldBal)
-				w.tip.Add(&w.tip, &d)
+				// Credits saturate. Every tx sees the same base coinbase
+				// balance B, so a clamped d already reaches B+d = 2^256-1
+				// and the final saturating credit of the sum still equals
+				// the serial result.
+				u256.SatAdd(&w.tip, &w.tip, &d)
 			case -1:
 				// A balance DECREASE is not a tip credit (coinbase spending
 				// without being the tx sender — e.g. coinbase-as-contract
