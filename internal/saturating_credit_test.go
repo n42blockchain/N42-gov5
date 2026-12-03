@@ -30,11 +30,14 @@ import (
 // accounts near the ceiling through the serial Process and the Block-STM
 // ProcessParallel and requires both to land on the same balances and root:
 //
-//   - two blind transfers to an account at max-3 (delta writes in the
-//     parallel executor) clamp it to max;
+//   - two blind transfers to an account at max-3 clamp it to max within
+//     each transaction (full writes in the parallel executor);
+//   - two blind transfers of 5 to an account at max-8 do not clamp alone,
+//     so they are delta writes whose composition clamps;
 //   - an account at max-3 spends 100 + fee while five transfers credit it,
 //     so a delta computed against a stale speculative base would under-credit;
-//   - the coinbase at max-50000 takes 8 tips of 21000 (the deferred fee path).
+//   - the coinbase, empty, takes two tips of nearly 2^256 each from senders
+//     holding 2^256-1, so the deferred fee total itself must saturate.
 func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 	modules.N42Init()
 	prevTables := kv.ChaindataTablesCfg
@@ -57,7 +60,7 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 		require.NoError(t, err)
 		return k
 	}
-	const senders = 8
+	const senders = 10
 	keys := make([]*ecdsa.PrivateKey, senders)
 	alloc := conf.GenesisAlloc{}
 	for i := range keys {
@@ -69,8 +72,13 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 	alloc[rich] = conf.GenesisAccount{Balance: hex(new(uint256.Int).SubUint64(max, 3))}
 	near := types.Address{0x5a, 0x7e}
 	alloc[near] = conf.GenesisAccount{Balance: hex(new(uint256.Int).SubUint64(max, 3))}
+	near2 := types.Address{0x5a, 0x7f}
+	alloc[near2] = conf.GenesisAccount{Balance: hex(new(uint256.Int).SubUint64(max, 8))}
 	coinbase := types.Address{0xc0, 0x1b}
-	alloc[coinbase] = conf.GenesisAccount{Balance: hex(new(uint256.Int).SubUint64(max, 50_000))}
+	whales := []*ecdsa.PrivateKey{newKey(), newKey()}
+	for _, k := range whales {
+		alloc[crypto.PubkeyToAddress(k.PublicKey)] = conf.GenesisAccount{Balance: hex(max)}
+	}
 	for _, d := range PragueSystemContractDeployments() {
 		alloc[d.Address] = d.Account
 	}
@@ -89,19 +97,28 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 	}))
 
 	signer := transaction.LatestSignerForChainID(cfg.ChainID)
-	send := func(k *ecdsa.PrivateKey, to types.Address, value uint64) *transaction.Transaction {
+	sendFee := func(k *ecdsa.PrivateKey, to types.Address, value uint64, tip, feeCap *uint256.Int) *transaction.Transaction {
 		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
-			ChainID: uint256.MustFromBig(cfg.ChainID), GasTipCap: uint256.NewInt(1),
-			GasFeeCap: uint256.NewInt(10), Gas: 21_000, To: &to, Value: uint256.NewInt(value),
+			ChainID: uint256.MustFromBig(cfg.ChainID), GasTipCap: tip,
+			GasFeeCap: feeCap, Gas: 21_000, To: &to, Value: uint256.NewInt(value),
 		}), signer, k)
 		require.NoError(t, err)
 		return tx
 	}
+	send := func(k *ecdsa.PrivateKey, to types.Address, value uint64) *transaction.Transaction {
+		return sendFee(k, to, value, uint256.NewInt(1), uint256.NewInt(10))
+	}
+	// The largest fee cap a 2^256-1 balance pays for 21000 gas plus 1 wei.
+	whaleCap := new(uint256.Int).Div(new(uint256.Int).SubUint64(max, 1), uint256.NewInt(21_000))
 	txs := []*transaction.Transaction{send(richKey, types.Address{0xe0, 0x01}, 100)}
 	for i := 0; i < 5; i++ {
 		txs = append(txs, send(keys[i], rich, 5))
 	}
 	txs = append(txs, send(keys[5], near, 5), send(keys[6], near, 5), send(keys[7], types.Address{0xe0, 0x02}, 1))
+	txs = append(txs, send(keys[8], near2, 5), send(keys[9], near2, 5))
+	for i, k := range whales {
+		txs = append(txs, sendFee(k, types.Address{0xe0, 0x10, byte(i)}, 1, whaleCap, whaleCap))
+	}
 
 	parent := genesisBlock.Header().(*block.Header)
 	beaconRoot := types.Hash{0x42}
@@ -134,8 +151,8 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 	proc := NewStateProcessor(cfg, bcIface.(*BlockChain), engine)
 
 	type result struct {
-		root                 types.Hash
-		rich, near, coinbase uint256.Int
+		root                        types.Hash
+		rich, near, near2, coinbase uint256.Int
 	}
 	run := func(parallel bool) result {
 		var r result
@@ -151,7 +168,7 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			r.rich, r.near, r.coinbase = *ibs.GetBalance(rich), *ibs.GetBalance(near), *ibs.GetBalance(coinbase)
+			r.rich, r.near, r.near2, r.coinbase = *ibs.GetBalance(rich), *ibs.GetBalance(near), *ibs.GetBalance(near2), *ibs.GetBalance(coinbase)
 			r.root = ibs.IntermediateRoot()
 			return nil
 		}))
@@ -163,12 +180,14 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 	wantRich := new(uint256.Int).SubUint64(max, 3+100+42_000-25)
 	require.Equal(t, hex(wantRich), hex(&serial.rich), "serial: spending account")
 	require.Equal(t, hex(max), hex(&serial.near), "serial: max-3 + 5 + 5")
+	require.Equal(t, hex(max), hex(&serial.near2), "serial: max-8 + 5 + 5")
 	require.Equal(t, hex(max), hex(&serial.coinbase), "serial: coinbase tips")
 
 	for i := 0; i < 3; i++ {
 		par := run(true)
 		require.Equal(t, hex(&serial.rich), hex(&par.rich), "parallel: spending account")
 		require.Equal(t, hex(&serial.near), hex(&par.near), "parallel: blind credits")
+		require.Equal(t, hex(&serial.near2), hex(&par.near2), "parallel: composed deltas")
 		require.Equal(t, hex(&serial.coinbase), hex(&par.coinbase), "parallel: coinbase tips")
 		require.Equal(t, serial.root, par.root, "parallel root")
 	}
