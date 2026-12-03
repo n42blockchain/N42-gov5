@@ -62,9 +62,14 @@ func (w *ParallelStateWriter) UpdateAccountData(address types.Address, original,
 	// account, so recipients credited by many transactions stop being a
 	// conflict. Any other change (nonce, code, storage root, a decrease, or
 	// an observed balance) is a full write.
+	//
+	// A balance at 2^256-1 may hold a clamped credit: new - original is then
+	// less than the credited amount, and composing it onto another base
+	// would under-credit. Such an update is a full write, whose read is
+	// validated by value.
 	if w.deltaEligible != nil && original != nil && acc != nil &&
 		original.Nonce == acc.Nonce && original.CodeHash == acc.CodeHash && original.Root == acc.Root &&
-		original.Initialised == acc.Initialised && acc.Balance.Gt(&original.Balance) && w.deltaEligible(address) {
+		original.Initialised == acc.Initialised && acc.Balance.Gt(&original.Balance) && !saturated(&acc.Balance) && w.deltaEligible(address) {
 		w.rw.RecordDeltaWrite(key, new(uint256.Int).Sub(&acc.Balance, &original.Balance))
 		return nil
 	}
@@ -135,3 +140,7 @@ func (w *ParallelStateWriter) CreateContract(address types.Address) error {
 	return nil
 }
 
+// saturated reports whether b is 2^256-1, the ceiling a credit clamps to.
+func saturated(b *uint256.Int) bool {
+	return b[0]&b[1]&b[2]&b[3] == ^uint64(0)
+}

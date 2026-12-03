@@ -52,7 +52,7 @@ const (
 //
 //	addr  account / access-list address
 //	key   storage key / slot / log tx hash / previous code hash
-//	val   previous balance / previous storage value / balance increase
+//	val   previous balance / previous storage value / previous pending increase
 //	num   previous nonce / previous refund / selfdestruct prev flag
 //	ref   *stateObject (reset) / *BalanceIncrease (transfer) / []byte (code)
 type journalRecord struct {
@@ -82,10 +82,10 @@ func (ch balanceChange) record() journalRecord {
 	return journalRecord{kind: kindBalance, dirties: true, addr: *ch.account, val: ch.prev}
 }
 func (ch balanceIncrease) record() journalRecord {
-	return journalRecord{kind: kindBalanceIncrease, dirties: true, addr: *ch.account, val: ch.increase}
+	return journalRecord{kind: kindBalanceIncrease, dirties: true, addr: *ch.account, val: ch.prev}
 }
 func (ch balanceIncreaseTransfer) record() journalRecord {
-	r := journalRecord{kind: kindBalanceIncreaseTransfer, ref: ch.bi}
+	r := journalRecord{kind: kindBalanceIncreaseTransfer, ref: ch.bi, val: ch.prev}
 	if ch.account != nil {
 		r.addr = *ch.account
 		r.num = 1 // account present
@@ -143,13 +143,13 @@ func (r *journalRecord) revert(s *IntraBlockState) {
 	case kindBalance:
 		balanceChange{account: &r.addr, prev: r.val}.revert(s)
 	case kindBalanceIncrease:
-		balanceIncrease{account: &r.addr, increase: r.val}.revert(s)
+		balanceIncrease{account: &r.addr, prev: r.val}.revert(s)
 	case kindBalanceIncreaseTransfer:
 		var account *types.Address
 		if r.num == 1 {
 			account = &r.addr
 		}
-		balanceIncreaseTransfer{account: account, bi: r.ref.(*BalanceIncrease)}.revert(s)
+		balanceIncreaseTransfer{account: account, bi: r.ref.(*BalanceIncrease), prev: r.val}.revert(s)
 	case kindNonce:
 		nonceChange{account: &r.addr, prev: r.num}.revert(s)
 	case kindStorage:
@@ -196,13 +196,13 @@ func (r *journalRecord) entry() journalEntry {
 	case kindBalance:
 		return balanceChange{account: &r.addr, prev: r.val}
 	case kindBalanceIncrease:
-		return balanceIncrease{account: &r.addr, increase: r.val}
+		return balanceIncrease{account: &r.addr, prev: r.val}
 	case kindBalanceIncreaseTransfer:
 		var account *types.Address
 		if r.num == 1 {
 			account = &r.addr
 		}
-		return balanceIncreaseTransfer{account: account, bi: r.ref.(*BalanceIncrease)}
+		return balanceIncreaseTransfer{account: account, bi: r.ref.(*BalanceIncrease), prev: r.val}
 	case kindNonce:
 		return nonceChange{account: &r.addr, prev: r.num}
 	case kindStorage:
