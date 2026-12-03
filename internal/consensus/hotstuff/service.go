@@ -2763,7 +2763,7 @@ func (s *Service) startViewReports() {
 	if _, _, _, _, err := ce.ViewReportParams(); err != nil {
 		return
 	}
-	net.ServeViewReports(NewViewReportServer(ce, 0).Serve)
+	net.ServeViewReports(NewViewReportServer(ce, 0, s.rotor.IsRegisteredPeer).Serve)
 	if _, pending := ce.VoteFloor(); !pending {
 		return
 	}

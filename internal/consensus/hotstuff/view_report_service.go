@@ -11,6 +11,7 @@
 package hotstuff
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"sync"
@@ -174,35 +175,111 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 	}
 }
 
-// viewReportLimiter allows one reply per peer per interval.
-type viewReportLimiter struct {
-	mu       sync.Mutex
-	interval time.Duration
-	last     map[peer.ID]time.Time
-	now      func() time.Time
+// viewReportStrangerCap bounds the limiter entries of peers not known to be
+// members (V14 spec, view-report serving: any peer is answered, the per-peer
+// map is bounded).
+const viewReportStrangerCap = 4096
+
+// viewReportMemberPrune is the member-map size above which stale member
+// entries are dropped. Members are few (one peer per validator), so this only
+// matters if peer IDs churn behind the same validators for a long time.
+const viewReportMemberPrune = 1024
+
+// viewReportStranger is one stranger entry in the limiter's age list.
+type viewReportStranger struct {
+	pid  peer.ID
+	last time.Time
 }
 
-func newViewReportLimiter(interval time.Duration) *viewReportLimiter {
-	return &viewReportLimiter{interval: interval, last: make(map[peer.ID]time.Time), now: time.Now}
+// viewReportLimiter allows one reply per peer per interval (n42-90 ruling
+// 2026-12-03). Any peer is answered and there is no global limit. Known
+// members (isMember) are tracked in their own map outside the stranger cap, so
+// a flood of fresh peer IDs can neither deny nor evict them. Strangers live in
+// a map plus a list ordered by their last reply (oldest at the front): stale
+// entries are pruned from the front, and when viewReportStrangerCap entries
+// remain the oldest stranger is evicted to make room. An evicted stranger can
+// get its next reply sooner than one interval later; the spec accepts that,
+// since the cost is one report per evicted entry and members are unaffected.
+type viewReportLimiter struct {
+	mu           sync.Mutex
+	interval     time.Duration
+	isMember     func(peer.ID) bool // nil: every peer is a stranger
+	members      map[peer.ID]time.Time
+	strangers    map[peer.ID]*list.Element // value *viewReportStranger
+	order        *list.List                // strangers, oldest last reply first
+	maxStrangers int
+	now          func() time.Time
+}
+
+func newViewReportLimiter(interval time.Duration, isMember func(peer.ID) bool) *viewReportLimiter {
+	return &viewReportLimiter{
+		interval:     interval,
+		isMember:     isMember,
+		members:      make(map[peer.ID]time.Time),
+		strangers:    make(map[peer.ID]*list.Element),
+		order:        list.New(),
+		maxStrangers: viewReportStrangerCap,
+		now:          time.Now,
+	}
 }
 
 // allow reports whether pid may get a reply now, and records it.
 func (l *viewReportLimiter) allow(pid peer.ID) bool {
+	member := l.isMember != nil && l.isMember(pid)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if t, ok := l.last[pid]; ok && now.Sub(t) < l.interval {
-		return false
-	}
-	if len(l.last) >= 4096 {
-		for p, t := range l.last {
-			if now.Sub(t) >= l.interval {
-				delete(l.last, p)
+	if member {
+		if t, ok := l.members[pid]; ok && now.Sub(t) < l.interval {
+			return false
+		}
+		if el, ok := l.strangers[pid]; ok { // learned since its last reply
+			l.order.Remove(el)
+			delete(l.strangers, pid)
+		}
+		if len(l.members) >= viewReportMemberPrune {
+			for p, t := range l.members {
+				if now.Sub(t) >= l.interval {
+					delete(l.members, p)
+				}
 			}
 		}
+		l.members[pid] = now
+		return true
 	}
-	l.last[pid] = now
+	if el, ok := l.strangers[pid]; ok {
+		e := el.Value.(*viewReportStranger)
+		if now.Sub(e.last) < l.interval {
+			return false
+		}
+		e.last = now
+		l.order.MoveToBack(el)
+		return true
+	}
+	// Prune stale strangers (the list is ordered by last reply).
+	for el := l.order.Front(); el != nil; el = l.order.Front() {
+		e := el.Value.(*viewReportStranger)
+		if now.Sub(e.last) < l.interval {
+			break
+		}
+		l.order.Remove(el)
+		delete(l.strangers, e.pid)
+	}
+	// Still full: evict the oldest stranger, never refuse and never a member.
+	for len(l.strangers) >= l.maxStrangers {
+		el := l.order.Front()
+		l.order.Remove(el)
+		delete(l.strangers, el.Value.(*viewReportStranger).pid)
+	}
+	l.strangers[pid] = l.order.PushBack(&viewReportStranger{pid: pid, last: now})
 	return true
+}
+
+// size returns the number of tracked strangers and members.
+func (l *viewReportLimiter) size() (strangers, members int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.strangers), len(l.members)
 }
 
 // ViewReportServer answers view-report requests for an engine, rate-limited
@@ -213,12 +290,14 @@ type ViewReportServer struct {
 }
 
 // NewViewReportServer serves e's reports, one per peer per interval
-// (zero: ViewReportServeInterval).
-func NewViewReportServer(e *ConsensusEngine, interval time.Duration) *ViewReportServer {
+// (zero: ViewReportServeInterval). isMember names the peers known to be
+// committee members; they are tracked outside the bounded stranger map and
+// never evicted for strangers. nil treats every peer as a stranger.
+func NewViewReportServer(e *ConsensusEngine, interval time.Duration, isMember func(peer.ID) bool) *ViewReportServer {
 	if interval <= 0 {
 		interval = ViewReportServeInterval
 	}
-	return &ViewReportServer{engine: e, limiter: newViewReportLimiter(interval)}
+	return &ViewReportServer{engine: e, limiter: newViewReportLimiter(interval, isMember)}
 }
 
 // Serve is the handler for ViewReportNetwork.ServeViewReports.
