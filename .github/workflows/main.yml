@@ -107,9 +107,10 @@ jobs:
   race:
     # Split into package groups so one heavy package cannot take the others
     # down (the single job was killed by the runner, exit 143). The consensus
-    # group never depends on the heavy packages. Each group runs one
-    # race-instrumented test binary at a time and logs memory use every
-    # minute so a killed job still shows its peak.
+    # group never depends on the heavy packages; internal/node (full-node
+    # wiring, the historical memory peak) runs in its own group. Each group
+    # runs one race-instrumented test binary at a time and logs memory use
+    # every minute so a killed job still shows its peak.
     name: Race Detection (${{ matrix.group }})
     runs-on: ubuntu-latest
     needs: build
@@ -119,6 +120,8 @@ jobs:
         include:
           - group: consensus
             timeout: 40
+          - group: node
+            timeout: 20
           - group: internal
             timeout: 80
           - group: rest
@@ -136,10 +139,12 @@ jobs:
         run: |
           mod=$(go list -m)
           core='/internal/consensus(/|$)|/internal/sync(/|$)|/modules/state(/|$)'
+          node='/internal/node$'
           go list ./... > all.txt
           case "${{ matrix.group }}" in
             consensus) grep -E "^${mod}(${core})" all.txt > pkgs.txt ;;
-            internal)  grep -E "^${mod}/internal(/|$)" all.txt | grep -vE "^${mod}(${core})" > pkgs.txt ;;
+            node)      grep -E "^${mod}(${node})" all.txt > pkgs.txt ;;
+            internal)  grep -E "^${mod}/internal(/|$)" all.txt | grep -vE "^${mod}(${core}|${node})" > pkgs.txt ;;
             rest)      grep -vE "^${mod}/internal(/|$)|^${mod}/modules/state(/|$)" all.txt > pkgs.txt ;;
           esac
           echo "$(wc -l < pkgs.txt) packages in group ${{ matrix.group }}"
