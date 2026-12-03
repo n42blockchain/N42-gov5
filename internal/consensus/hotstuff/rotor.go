@@ -111,6 +111,23 @@ func (r *Rotor) RegisteredPeerCount() int {
 	return len(r.peerRegistry)
 }
 
+// IsRegisteredPeer reports whether pid is the learned peer of some validator
+// (learnValidatorPeer). The V14-1 view-report server uses it to keep known
+// members out of its bounded stranger map. Nil-safe.
+func (r *Rotor) IsRegisteredPeer(pid peer.ID) bool {
+	if r == nil || pid == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.peerRegistry {
+		if p == pid {
+			return true
+		}
+	}
+	return false
+}
+
 // RegistrationEvents returns the cumulative count of RegisterValidator calls
 // (including overwrites of an existing mapping), for diagnostics.
 func (r *Rotor) RegistrationEvents() int64 {

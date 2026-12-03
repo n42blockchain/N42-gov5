@@ -47,7 +47,7 @@ func newV14Net(self string) *v14Net {
 }
 
 func (n *v14Net) addEngine(name string, e *ConsensusEngine) {
-	n.peers = append(n.peers, v14Peer{id: peer.ID(name), serve: NewViewReportServer(e, time.Nanosecond).Serve})
+	n.peers = append(n.peers, v14Peer{id: peer.ID(name), serve: NewViewReportServer(e, time.Nanosecond, nil).Serve})
 }
 
 func (n *v14Net) ServeViewReports(func(types.Hash, peer.ID) ([]byte, bool)) {}
@@ -248,7 +248,7 @@ func p1TC(t *testing.T, setup *testSetup, view ViewNumber, high QuorumCertificat
 
 func TestViewReportServerRateLimit(t *testing.T) {
 	setup := newTestSetup(t, 4)
-	s := NewViewReportServer(v14Responder(t, setup, 0, 0, GenesisQC()), time.Second)
+	s := NewViewReportServer(v14Responder(t, setup, 0, 0, GenesisQC()), time.Second, nil)
 	now := time.Unix(1000, 0)
 	s.limiter.now = func() time.Time { return now }
 	if _, ok := s.Serve(types.Hash{1}, "a"); !ok {

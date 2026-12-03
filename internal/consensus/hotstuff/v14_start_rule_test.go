@@ -62,7 +62,7 @@ func TestStartRuleFirstUpgradeFromPinRecord(t *testing.T) {
 	if _, err := e.BuildViewReport(types.Hash{0x09}); !errors.Is(err, ErrViewReportWithheld) {
 		t.Fatalf("view request answered at E < S: %v", err)
 	}
-	if body, ok := NewViewReportServer(e, 0).Serve(types.Hash{0x0a}, "peer"); ok || body != nil {
+	if body, ok := NewViewReportServer(e, 0, nil).Serve(types.Hash{0x0a}, "peer"); ok || body != nil {
 		t.Fatal("the server answered a view request at E < S")
 	}
 
