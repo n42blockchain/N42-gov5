@@ -81,7 +81,14 @@ func NewTxsPoolWithConfig(ctx context.Context, bc common.IBlockChain, depositCon
 		gasPrice:       uint256.NewInt(config.PriceLimit),
 	}
 
-	pool.currentState = StateClient(ctx, bc.DB())
+	// Profile 1 applies a proposal before it is committed, and a refused one
+	// stays applied: the pool must read the canonical head's state, or an
+	// operator's same-nonce replacement is refused "nonce too low".
+	if bc.Config().IsProfile1() {
+		pool.currentState = CanonicalStateClient(ctx, bc.DB())
+	} else {
+		pool.currentState = StateClient(ctx, bc.DB())
+	}
 	pool.pendingNonces = newTxNoncer(pool.currentState)
 	pool.priced = newTxPricedList(pool.all)
 	pool.reset(nil, bc.CurrentBlock())
