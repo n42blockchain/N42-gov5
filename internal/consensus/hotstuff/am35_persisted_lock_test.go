@@ -75,6 +75,10 @@ func am35LockedFollower(t *testing.T, profile1 bool) (*ConsensusEngine, chan Eng
 	}
 	p1Event(t, e, EventBlockChecked, child, parent)
 	am35EarlyImport(t, e, parent, types.Hash{})
+	if profile1 {
+		// Round-1 execution gate: the child's own early notice.
+		am35EarlyImport(t, e, child, parent)
+	}
 	return e, ch, j, justify, child, parent
 }
 

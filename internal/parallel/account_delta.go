@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/account"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // composeAccount returns full with delta added to its balance, in the
@@ -35,7 +36,8 @@ func composeAccount(full []byte, delta *uint256.Int) []byte {
 			return full
 		}
 	}
-	acc.Balance.Add(&acc.Balance, delta)
+	// Deltas are credits: they saturate at 2^256-1 like the serial path.
+	u256.SatAdd(&acc.Balance, &acc.Balance, delta)
 	return acc.MarshalV2()
 }
 

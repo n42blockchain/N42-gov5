@@ -124,6 +124,7 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 			refusedBefore := refusedCount("header_view")
 			voter.noteProfile1HeaderView(b, headerView) // the vote-time header check
 			p1Event(t, voter, EventBlockImported, parent, types.Hash{})
+			p1Executed(t, voter, b, parent) // executed locally
 			p1Event(t, voter, EventBlockChecked, b, parent)
 			if n := p1Votes(vout, MsgVote); n != 0 {
 				t.Fatalf("voter cast %d votes for an out-of-range re-proposal", n)
@@ -165,6 +166,7 @@ func TestAM38ReproposalAfterParentRecertified(t *testing.T) {
 				t.Fatalf("voter: %v", err)
 			}
 			p1Event(t, voter2, EventBlockImported, parent, types.Hash{})
+			p1Executed(t, voter2, fresh, parent) // executed locally
 			p1Event(t, voter2, EventBlockChecked, fresh, parent)
 			if n := p1Votes(vout2, MsgVote); n != 1 {
 				t.Fatalf("voter cast %d votes for the fresh block, want 1", n)

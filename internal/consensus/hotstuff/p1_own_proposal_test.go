@@ -96,6 +96,7 @@ func p1VoterVerdict(t *testing.T, setup *testSetup, tenure uint64, view, justify
 	before := metricVoteRefused("not_proposer_block", "prepare").Get()
 	v.noteProfile1HeaderView(block, headerView) // the vote-time header check
 	p1Event(t, v, EventBlockImported, parent, types.Hash{})
+	p1Executed(t, v, block, parent) // executed locally
 	p1Event(t, v, EventBlockChecked, block, parent)
 	return p1Votes(out, MsgVote), metricVoteRefused("not_proposer_block", "prepare").Get() - before
 }
