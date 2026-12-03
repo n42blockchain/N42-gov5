@@ -33,22 +33,24 @@ func TestSatAdd(t *testing.T) {
 	}
 }
 
+// The benchmarks accumulate into z (a balance credited b.N times), so the
+// add is a loop-carried dependency the compiler cannot hoist.
 func BenchmarkAdd(b *testing.B) {
-	x := uint256.NewInt(1_000_000_000_000_000_000)
 	y := uint256.NewInt(21_000 * 1_000_000_000)
-	var z uint256.Int
+	z := uint256.NewInt(1_000_000_000_000_000_000)
 	for i := 0; i < b.N; i++ {
-		z.Add(x, y)
+		z.Add(z, y)
 	}
-	_ = z
+	benchSink = z
 }
 
 func BenchmarkSatAdd(b *testing.B) {
-	x := uint256.NewInt(1_000_000_000_000_000_000)
 	y := uint256.NewInt(21_000 * 1_000_000_000)
-	var z uint256.Int
+	z := uint256.NewInt(1_000_000_000_000_000_000)
 	for i := 0; i < b.N; i++ {
-		SatAdd(&z, x, y)
+		SatAdd(z, z, y)
 	}
-	_ = z
+	benchSink = z
 }
+
+var benchSink *uint256.Int
