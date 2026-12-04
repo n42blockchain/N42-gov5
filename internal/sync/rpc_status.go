@@ -101,7 +101,7 @@ func (s *Service) sendRPCStatusRequest(ctx context.Context, id peer.ID) error {
 
 	resp := &sync_pb.Status{
 		GenesisHash:   utils.ConvertHashToH256(s.genesisHashForStatus()),
-		CurrentHeight: utils.ConvertUint256IntToH256(currentBlockNumber(s.cfg.chain)),
+		CurrentHeight: utils.ConvertUint256IntToH256(s.statusHeight()),
 	}
 	topic, err := p2p.TopicFromMessage(p2p.StatusMessageName)
 	if err != nil {
@@ -278,10 +278,23 @@ const (
 	statusKickEvery = 250 * time.Millisecond
 )
 
+// statusHeight is the height this node advertises in Status. On a Profile-1
+// chain it is the range serve ceiling (the QC-committed head), so a joiner is
+// never told about a block the ranges will not hand out: advertising an
+// applied-only head made peers chase a block that might never be committed.
+// It equals the current head whenever the head moved only through commits.
+// Elsewhere it is the current head, as before.
+func (s *Service) statusHeight() *uint256.Int {
+	if ceiling, capped := s.committedServeCeiling(); capped {
+		return uint256.NewInt(ceiling)
+	}
+	return currentBlockNumber(s.cfg.chain)
+}
+
 func (s *Service) respondWithStatus(_ context.Context, stream network.Stream) error {
 	resp := &sync_pb.Status{
 		GenesisHash:   utils.ConvertHashToH256(s.genesisHashForStatus()),
-		CurrentHeight: utils.ConvertUint256IntToH256(currentBlockNumber(s.cfg.chain)),
+		CurrentHeight: utils.ConvertUint256IntToH256(s.statusHeight()),
 	}
 	if _, err := stream.Write([]byte{responseCodeSuccess}); err != nil {
 		log.Debug("Could not write to stream", "err", err)

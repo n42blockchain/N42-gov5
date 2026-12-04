@@ -281,6 +281,41 @@ func (bc *BlockChain) GetCanonicalHash(number *uint256.Int) types.Hash {
 	return hash
 }
 
+// HotStuffCommittedHead returns the block the QC-committed head marker
+// (rawdb HotStuffCommittedHead, written only by CommitToCanonical and by the
+// snapshot-join import) names. ok is false when no commit was ever recorded.
+// err is set when the marker is present but cannot be trusted as the top of
+// the canonical committed prefix: its header is missing, or the canonical
+// row at its height names a different block.
+//
+// Unlike CurrentBlock this never reports a block that was only applied: it
+// is the height a by-number range server may serve up to.
+func (bc *BlockChain) HotStuffCommittedHead() (number uint64, hash types.Hash, ok bool, err error) {
+	err = bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		hash = rawdb.ReadHotStuffCommittedHead(tx)
+		if hash == (types.Hash{}) {
+			return nil
+		}
+		n := rawdb.ReadHeaderNumber(tx, hash)
+		if n == nil {
+			return fmt.Errorf("committed head %x has no header number", hash[:8])
+		}
+		canon, cerr := rawdb.ReadCanonicalHash(tx, *n)
+		if cerr != nil {
+			return cerr
+		}
+		if canon != hash {
+			return fmt.Errorf("committed head %d/%x is not canonical (canonical %x)", *n, hash[:8], canon[:8])
+		}
+		number, ok = *n, true
+		return nil
+	})
+	if err != nil {
+		return 0, hash, false, err
+	}
+	return number, hash, ok, nil
+}
+
 // GetBlockNumber retrieves the block number for a given hash.
 func (bc *BlockChain) GetBlockNumber(hash types.Hash) *uint64 {
 	if cached, ok := bc.numberCache.Get(hash); ok {
