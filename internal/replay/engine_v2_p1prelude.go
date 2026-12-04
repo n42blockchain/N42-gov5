@@ -131,6 +131,12 @@ func P1PreludeTxsPerBlock(gasLimit, gasPerTx uint64) int {
 // BuildP1PreludeTxs signs the prelude transfers from key: nonce i for
 // transfers[i], chain id chainID.
 func BuildP1PreludeTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1PreludeTransfer, gasPerTx uint64, maxFee *uint256.Int) ([]*transaction.Transaction, error) {
+	return BuildP1TransferTxs(chainID, key, transfers, gasPerTx, maxFee, 0)
+}
+
+// BuildP1TransferTxs signs funder transfers from key: nonce startNonce+i
+// for transfers[i], chain id chainID.
+func BuildP1TransferTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1PreludeTransfer, gasPerTx uint64, maxFee *uint256.Int, startNonce uint64) ([]*transaction.Transaction, error) {
 	funder := crypto.PubkeyToAddress(key.PublicKey)
 	signer := transaction.LatestSignerForChainID(chainID)
 	cid, overflow := uint256.FromBig(chainID)
@@ -145,7 +151,7 @@ func BuildP1PreludeTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1Pr
 		}
 		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
 			ChainID:   cid.Clone(),
-			Nonce:     uint64(i),
+			Nonce:     startNonce + uint64(i),
 			GasTipCap: uint256.NewInt(p1PreludeTip),
 			GasFeeCap: maxFee.Clone(),
 			Gas:       gasPerTx,
