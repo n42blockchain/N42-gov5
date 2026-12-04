@@ -6,6 +6,9 @@ package internal
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -22,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -40,6 +44,60 @@ import (
 // evicted twigs. Every import must succeed and every dead row below the
 // flushed cursor must be gone from the entry log.
 func TestQMDBImportReclaimsDeadRowsThroughLiveTx(t *testing.T) {
+	reclaimImportScenario(t, deathBlockPlain)
+}
+
+// TestQMDBWriteReadErrorIsRetriedNotWedged answers what happens when a leaf-
+// source read error fails a block write. writeBlockWithStateMode rolls the tx
+// back and AbortFlushed keeps the reclaim queued; insertChain peels the
+// block's appends off the live tree and returns the error. The block is not
+// marked bad (the sync layer marks only consensus.ErrExecutionInvalid) and
+// not future-queued, so the next delivery of the same block re-imports it:
+// gossip re-push, the sync catch-up from the applied head, or a child's
+// missing-parent fetch. Here: the first write of the death block fails on its
+// reader; the node stays at the parent (marker, tree root, cold reader
+// detached), and inserting the same block again succeeds and reclaims every
+// dead row.
+func TestQMDBWriteReadErrorIsRetriedNotWedged(t *testing.T) {
+	reclaimImportScenario(t, deathBlockReadErrorThenRetry)
+}
+
+// TestQMDBWritePanicDetachesColdReader: a panic inside the block write must
+// not leave the live tree reading through the write tx it unwound.
+func TestQMDBWritePanicDetachesColdReader(t *testing.T) {
+	reclaimImportScenario(t, deathBlockPanic)
+}
+
+type deathBlockMode int
+
+const (
+	deathBlockPlain deathBlockMode = iota
+	deathBlockReadErrorThenRetry
+	deathBlockPanic
+)
+
+// qmdbFlakyGetter fails (or panics on) every read of the QMDB entry log or
+// leaf blobs: the tables the dead-row reclaim reads.
+type qmdbFlakyGetter struct {
+	g     qmdb.Getter
+	panic bool
+	reads atomic.Int64
+}
+
+var errQMDBFlakyRead = errors.New("injected QMDB read failure")
+
+func (f *qmdbFlakyGetter) GetOne(table string, key []byte) ([]byte, error) {
+	if table == qmdb.EntryTable || table == qmdb.LeavesTable {
+		f.reads.Add(1)
+		if f.panic {
+			panic("injected QMDB read panic")
+		}
+		return nil, errQMDBFlakyRead
+	}
+	return f.g.GetOne(table, key)
+}
+
+func reclaimImportScenario(t *testing.T, mode deathBlockMode) {
 	if testing.Short() {
 		t.Skip("imports ~7,000 transfers")
 	}
@@ -138,9 +196,55 @@ func TestQMDBImportReclaimsDeadRowsThroughLiveTx(t *testing.T) {
 	for i := 0; i < fresh; i += 2 {
 		txs = append(txs, transfer(recipient(i)))
 	}
-	importBlock(txs)
+	switch mode {
+	case deathBlockReadErrorThenRetry:
+		blk := b.child(parent, carried, txs)
+		parentRoot := node.bc.qmdbRootComputer.Root()
+		flaky := &qmdbFlakyGetter{}
+		qmdbWriteGetterForTest = func(g qmdb.Getter) qmdb.Getter { flaky.g = g; return flaky }
+		_, err := node.bc.InsertChain([]block.IBlock{blk})
+		qmdbWriteGetterForTest = nil
+		var lse *qmdb.LeafSourceError
+		if !errors.As(err, &lse) || !errors.Is(err, errQMDBFlakyRead) || errors.Is(err, consensus.ErrExecutionInvalid) {
+			t.Fatalf("write through a failing reader: err %v, want a LeafSourceError that is not ErrExecutionInvalid", err)
+		}
+		if n := flaky.reads.Load(); n > 3 {
+			t.Fatalf("failing reader was read %d times, want the reclaim to stop at the first failure", n)
+		}
+		if an, ah := cupApplied(t, node); an != uint64(len(blocks)) || ah != blocks[len(blocks)-1].Hash() {
+			t.Fatalf("applied marker moved to %d %x by a failed write", an, ah)
+		}
+		if got := node.bc.qmdbRootComputer.Root(); got != parentRoot {
+			t.Fatalf("live tree root %x after the failed write, want the parent's %x (appends not peeled)", got, parentRoot)
+		}
+		requireColdDetached(t, node, recipient(1))
+		carried = node.insert(t, blk) // the retry: same block, live reader
+		if err := node.bc.CommitToCanonical(blocks[len(blocks)-1].Hash()); err != nil {
+			t.Fatal(err)
+		}
+		blocks = append(blocks, blk)
+	case deathBlockPanic:
+		blk := b.child(parent, carried, txs)
+		qmdbWriteGetterForTest = func(g qmdb.Getter) qmdb.Getter { return &qmdbFlakyGetter{g: g, panic: true} }
+		func() {
+			defer func() {
+				qmdbWriteGetterForTest = nil
+				if recover() == nil {
+					t.Fatal("the injected read panic did not fire")
+				}
+			}()
+			_, _ = node.bc.InsertChain([]block.IBlock{blk})
+		}()
+		requireColdDetached(t, node, recipient(1))
+		return
+	default:
+		importBlock(txs)
+	}
 
 	requireDeadRowsReclaimed(t, node, "serial")
+	if mode != deathBlockPlain {
+		return
+	}
 
 	// The same blocks through the range catch-up pipeline. Its flush is
 	// captured on the importing goroutine (seal) after the previous batch's
@@ -157,6 +261,22 @@ func TestQMDBImportReclaimsDeadRowsThroughLiveTx(t *testing.T) {
 		t.Fatalf("pipelined live root %x, serial %x", got, want)
 	}
 	requireDeadRowsReclaimed(t, pipe, "pipelined")
+}
+
+// requireColdDetached fails unless the live tree has no cold reader attached:
+// a cold read of an evicted account must report the reader missing (and not
+// go through, or panic in, the getter of a write that already ended).
+func requireColdDetached(t *testing.T, node *p1Node, evicted types.Address) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("cold read after the write went through its getter: %v", r)
+		}
+	}()
+	_, _, err := node.bc.qmdbRootComputer.Tree().GetChecked(qmdb.Hash(commitment.AccountKeyHash(evicted)))
+	if err == nil || !strings.Contains(err.Error(), "cold reader unavailable") {
+		t.Fatalf("cold read after the write: err %v, want the cold reader detached", err)
+	}
 }
 
 // requireDeadRowsReclaimed checks that the node's dead slots span at least two
