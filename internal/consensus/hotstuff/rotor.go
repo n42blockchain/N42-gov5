@@ -14,7 +14,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,6 +109,23 @@ func (r *Rotor) RegisteredPeerCount() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.peerRegistry)
+}
+
+// IsRegisteredPeer reports whether pid is the learned peer of some validator
+// (learnValidatorPeer). The V14-1 view-report server uses it to keep known
+// members out of its bounded stranger map. Nil-safe.
+func (r *Rotor) IsRegisteredPeer(pid peer.ID) bool {
+	if r == nil || pid == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, p := range r.peerRegistry {
+		if p == pid {
+			return true
+		}
+	}
+	return false
 }
 
 // RegistrationEvents returns the cumulative count of RegisterValidator calls
@@ -252,6 +271,7 @@ func (r *Rotor) BroadcastViaRelays(
 	var (
 		sent   int
 		failed int
+		errs   []string // per-relay failure reasons, reported when every send fails
 	)
 
 	sendCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -261,6 +281,7 @@ func (r *Rotor) BroadcastViaRelays(
 		pid, ok := r.LookupPeer(vs, assignment.RelayIndex)
 		if !ok {
 			failed++
+			errs = append(errs, fmt.Sprintf("relay %d: peer not registered", assignment.RelayIndex))
 			continue
 		}
 
@@ -268,6 +289,7 @@ func (r *Rotor) BroadcastViaRelays(
 			log.Debug("rotor: direct send to relay failed",
 				"relay", assignment.RelayIndex, "peer", pid, "err", err)
 			failed++
+			errs = append(errs, fmt.Sprintf("relay %d peer %s: %v", assignment.RelayIndex, pid, err))
 			continue
 		}
 		sent++
@@ -290,7 +312,7 @@ func (r *Rotor) BroadcastViaRelays(
 	// All relay sends failed — full gossip fallback.
 	r.fallbackUsed.Add(1)
 	log.Warn("rotor: all relay sends failed, using gossip fallback",
-		"view", view, "failed", failed)
+		"view", view, "failed", failed, "errs", strings.Join(errs, "; "))
 	return gossipFallback(data)
 }
 

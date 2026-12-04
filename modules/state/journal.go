@@ -148,13 +148,19 @@ type (
 		account *types.Address
 		prev    uint256.Int
 	}
+	// balanceIncrease records one credit to a not-yet-loaded account's
+	// pending increase. prev is the accumulated increase before the credit;
+	// the revert restores it (the sum saturates, so subtracting is wrong).
 	balanceIncrease struct {
-		account  *types.Address
-		increase uint256.Int
+		account *types.Address
+		prev    uint256.Int
 	}
+	// balanceIncreaseTransfer records folding a pending increase into a
+	// state object. prev is the object's balance before the fold.
 	balanceIncreaseTransfer struct {
 		account *types.Address
 		bi      *BalanceIncrease
+		prev    uint256.Int
 	}
 	nonceChange struct {
 		account *types.Address
@@ -291,7 +297,7 @@ func (ch balanceChange) dirtied() *types.Address {
 
 func (ch balanceIncrease) revert(s *IntraBlockState) {
 	if bi, ok := s.balanceInc[*ch.account]; ok {
-		bi.increase.Sub(&bi.increase, &ch.increase)
+		bi.increase = ch.prev
 		bi.count--
 		if bi.count == 0 {
 			delete(s.balanceInc, *ch.account)
@@ -321,13 +327,17 @@ func (ch balanceIncreaseTransfer) revert(s *IntraBlockState) {
 	// caller), getStateObject would re-materialize the account from the
 	// DB and subtract from a balance that never had the increase folded
 	// in. A missing object means there is nothing to undo.
+	//
+	// The fold saturates at 2^256-1, so the undo restores the balance
+	// captured before the fold rather than subtracting the increase. Any
+	// object live here either is the one the fold wrote (later entries are
+	// already reverted, LIFO) or was re-read from the DB while the flag was
+	// still set, which also holds the pre-fold balance.
 	if ch.account == nil {
 		return
 	}
 	if obj, live := s.stateObjects[*ch.account]; live && obj != nil {
-		if obj.data.Balance.Cmp(&ch.bi.increase) >= 0 {
-			obj.data.Balance.Sub(&obj.data.Balance, &ch.bi.increase)
-		}
+		obj.data.Balance = ch.prev
 	}
 }
 func (ch nonceChange) revert(s *IntraBlockState) {

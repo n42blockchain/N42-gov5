@@ -22,6 +22,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // ApplyBlockCommitToIBS replays bc's net deltas into ibs. ibs MUST be built on
@@ -103,7 +104,7 @@ func ApplyBlockCommitToIBS(bc *BlockCommit, ibs *IntraBlockState) error {
 	//    writer (P1-C) routes the tip through FinalizeBlock's CoinbaseDelta.
 	if bc.CoinbaseDelta != nil && !bc.CoinbaseDelta.IsZero() {
 		bal := ibs.GetBalance(bc.CoinbaseAddress)
-		nb := new(uint256.Int).Add(bal, bc.CoinbaseDelta)
+		nb := u256.SatAdd(new(uint256.Int), bal, bc.CoinbaseDelta) // credits saturate
 		ibs.SetBalance(bc.CoinbaseAddress, nb)
 	}
 	return nil

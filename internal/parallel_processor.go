@@ -39,6 +39,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/parallel"
@@ -678,7 +679,10 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 				totals[f.recipient] = t
 				order = append(order, f.recipient)
 			}
-			t.Add(t, f.amount)
+			// Fee credits saturate; their recipients are never touched by
+			// the block's transactions (canDeferParallelFees), so summing
+			// first equals crediting one by one.
+			u256.SatAdd(t, t, f.amount)
 		}
 	}
 	for _, r := range order {

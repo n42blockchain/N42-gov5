@@ -371,7 +371,7 @@ func (p *catchUpPipe) seal() error {
 	}
 	rc := p.bc.qmdbRootComputer
 	b := &pipeBatch{jobs: p.open, done: make(chan struct{})}
-	if _, err := rc.FlushTo(&b.flush); err != nil {
+	if err := p.bc.flushQMDBThroughFreshView(&b.flush); err != nil {
 		rc.AbortFlushed()
 		p.discardOpen()
 		if rerr := p.bc.reloadQMDBTreeFromStore(); rerr != nil {
@@ -384,6 +384,23 @@ func (p *catchUpPipe) seal() error {
 	p.pending = b
 	go p.bc.runPipeWrite(b)
 	return nil
+}
+
+// flushQMDBThroughFreshView captures the live tree's FlushTo into rows with
+// the cold reader and leaf store pointed at a read tx opened NOW, after the
+// previous batch's write committed. The tree's attached getter at this point
+// is an import's read tx that is either already rolled back (drain after the
+// last import) or older than the batch that seal just joined, so it cannot
+// see the leaf blobs and rows that batch wrote; the dead-row reclaim inside
+// FlushTo reads exactly those. Detached again before the view ends.
+func (bc *BlockChain) flushQMDBThroughFreshView(rows *qmdbFlushRows) error {
+	rc := bc.qmdbRootComputer
+	return bc.ChainDB.View(bc.headWriteContext(), func(tx kv.Tx) error {
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
+		_, err := rc.FlushTo(rows)
+		return err
+	})
 }
 
 func (p *catchUpPipe) discardOpen() {
@@ -630,6 +647,10 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 		}
 	}
 	ibs, sreader := bc.importState(bc.ctx, bc.ChainDB, roTx, blk.Time(), layers)
+	// Detach before the deferred Rollback ends roTx (defers run LIFO). A
+	// later join's EvictFlushed then skips until the next import re-points
+	// the tree; it evicts through the adopted cursor, so nothing is lost.
+	defer rc.SetCold(nil)
 	res, xerr := bc.executeImportBlock(roTx, ibs, sreader, state.NewNoopWriter(), blk, hdr, parent)
 	if xerr != nil {
 		// The unwritten ancestors are fine: peel this block's appends, let

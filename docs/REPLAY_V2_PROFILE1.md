@@ -78,6 +78,99 @@ The stats JSON key `p1Diag` holds the outcome diagnostics:
   - The prelude funder key (`prelude-funder.key`, 64 hex, mode 0600) is secret the same way. Its address is public; the genesis holds only the address.
   - Never commit, log or copy them into shared directories. A replay target built from them is not to be shared either.
 
+## Receipt comparison against the source (2026-12-03)
+
+The replay counter `ReceiptMatch` / `ReceiptMismatch` compares the replayed
+receipts root with the source header's `ReceiptHash`. It is an observation,
+not a gate: profile 1 runs every source transaction under its own rules from
+genesis, so most blocks with transactions differ by design. EIP-7708 adds a
+transfer log, and EIP-8037/8038 reprice gas.
+
+`cmd/replay-receipt-diff` (read-only on both databases) separates the
+expected differences from changed outcomes. Per transaction it compares the
+status and the logs after removing the EIP-7708 system logs. It reports gas
+differences separately. Where the source stored no receipts, it hashes the
+target receipts without the EIP-7708 logs and compares the result with the
+source `ReceiptHash`. `cmd/rcpt-reexec` re-runs one source transaction under
+the source rules and under the profile-1 rules, to explain a single
+difference.
+
+Full run on the v1.3 target `t-fix` (the valid chain; source blocks
+1..14,568,917, target head 14,700,561, zero mapping errors):
+
+| measure | count |
+|---|---|
+| blocks with transactions compared | 12,585,951 |
+| transactions compared per receipt | 21,892,814 |
+| of which carry EIP-7708 system logs (expected) | 21,884,721 |
+| status ok -> fail | 1,292 |
+| status fail -> ok | 22 |
+| log differences after removing EIP-7708 logs | 13,089 |
+| gas / cumulative gas differences (expected) | 29,394 |
+| contracts with code on the source head but none on the target head | 60 |
+| of which the creation succeeded on the source and failed on the target | 59 |
+| transactions sent to a missing contract | 15,144 |
+| blocks without source receipts (block hash check only) | 2,613,126 |
+| of which match by hash after removing EIP-7708 logs | 2,385,475 |
+| of which differ | 227,651 |
+
+- One identified cause of changed outcomes is the gas repricing: a contract
+  creation that succeeded on the source runs out of gas under the new rules,
+  the contract is missing on the target, and later calls to it change their
+  status or logs. This run does not attribute every ok -> fail, fail -> ok or
+  log difference to a cause.
+- One of the 60 missing contracts is not tied to a failed top-level creation.
+- The 227,651 hash-only differences cannot be broken down per transaction,
+  because the source has no receipts for those blocks.
+- ACCEPTED on 2026-12-03 by the multi-client coordinator, on the owner's
+  delegation, on the cause breakdown below. These differences are the
+  intended outcome of the profile-1 rules, not replay defects.
+
+### Cause breakdown (2026-12-03)
+
+All 1,314 status flips were re-executed with tracing; the re-execution
+reproduces each stored replay receipt in status and gas. Unexplained: 0.
+
+| Class | Cause | Count |
+|---|---|---|
+| ok -> fail, rule | EIP-8037 code-deposit state gas (1,530 gas/byte), top-level creation | 52 |
+| ok -> fail, rule | EIP-8037 code-deposit state gas, inner CREATE (constructor reverts) | 1 |
+| ok -> fail, rule | EIP-8037 new-slot state gas, out of gas at SSTORE (36 token calls, 1 creation) | 37 |
+| ok -> fail, cascade | ERC20InsufficientBalance on one token after earlier 8037 failures | 647 |
+| ok -> fail, cascade | ERC20InsufficientAllowance on two tokens after earlier 8037 failures | 548 |
+| ok -> fail, cascade | out of gas at SSTORE on a slot left empty by an earlier failure | 2 |
+| ok -> fail, cascade | creation needs a contract missing after a failed creation | 5 |
+| fail -> ok, cascade | call into empty code left by a failed creation (the source reverted) | 22 |
+| unexplained | | 0 |
+
+- Direct rule effects: 90. Cascades: 1,224 (1,202 ok -> fail, 22 fail -> ok).
+  The calldata floor, EIP-7702, precompile changes and the code-size limit
+  cause none of the flips.
+- Missing contracts (60): 59 are failed creations (54 by rule: 52 top-level
+  code deposit, 1 inner CREATE, 1 SSTORE; 5 by cascade). The 60th was
+  deployed on the source by a factory whose own creation failed on the
+  replay (its constructor's inner CREATE hit the code-deposit gas), so the
+  deploying transaction is a plain call to empty code on the replay.
+- Transactions sent to missing addresses (15,144): 59 are those creations;
+  the other 15,085 succeed on the replay as plain calls to empty code with no
+  logs, and none of them is in the ok -> fail class.
+- 11 of the 22 fail -> ok transactions declare gas limits of about 29M, above
+  2^24. They are includable: profile 1 caps max(intrinsic, floor) at 2^24 at
+  inclusion and regular gas in execution, not the declared gas limit
+  (coordinator ruling, 2026-12-03).
+- State at the head: plain state and QMDB agree (6,733,137 accounts, 24,587
+  storage slots, 6,757,724 live keys; 0 plain-only, differing or QMDB-only),
+  and the CP1 bundle imports to the same state root in gov5 and n42-rs.
+
+Limits of this acceptance, stated plainly:
+
+- Source receipts end near source block 11.9M. Above that only block
+  receipt-hash checks are possible: 227,651 block receipt hashes differ and
+  are not classified per transaction.
+- The token cascades are inferred from the revert codes and from each
+  token's first divergence (itself an EIP-8037 failure); they are not traced
+  one by one back to a root transaction.
+
 ## Commands
 
 ```bash

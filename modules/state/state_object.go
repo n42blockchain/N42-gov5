@@ -37,6 +37,7 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/log"
 )
@@ -567,8 +568,12 @@ func (so *stateObject) AddBalance(amount *uint256.Int) {
 	// setBalance copies the value, so the sum can live on the stack: this
 	// path ran once per value transfer and was 42 GiB of allocation per 200k
 	// dense blocks together with SubBalance.
+	//
+	// A credit saturates at 2^256-1 (all chains, matching n42-rs/n42-26).
+	// SetBalance journals the prior value, so a revert is exact even when
+	// the credit was clamped.
 	var sum uint256.Int
-	sum.Add(so.Balance(), amount)
+	u256.SatAdd(&sum, so.Balance(), amount)
 	so.SetBalance(&sum)
 }
 
