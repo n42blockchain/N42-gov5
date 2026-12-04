@@ -143,3 +143,20 @@ func TestCommittedCeilingIgnoredOffProfile1(t *testing.T) {
 		t.Fatalf("served %d, err %v; want 3 and no error", served, err)
 	}
 }
+
+// Status advertises the committed head on profile 1 (an applied-only head
+// would make joiners chase a block the ranges refuse), the current head
+// elsewhere.
+func TestStatusHeightIsCommittedHeadOnProfile1(t *testing.T) {
+	svc, _ := newRangeTestService(t, 0)
+	svc.cfg.chain = newAppliedAheadChain(3, 2)
+
+	setProfile1ForTest(t, true)
+	if got := svc.statusHeight().Uint64(); got != 2 {
+		t.Fatalf("profile 1 status height = %d, want the committed head 2", got)
+	}
+	setProfile1ForTest(t, false)
+	if got := svc.statusHeight().Uint64(); got != 3 {
+		t.Fatalf("legacy status height = %d, want the current head 3", got)
+	}
+}
