@@ -9,6 +9,11 @@ import (
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 )
 
+// testLayeredCacheCapacity keeps the layered read cache tiny in these tests.
+// The production default (256 shards x 512K entries) presizes ~32M map slots
+// up front, which costs ~15 GB RSS under -race and got the CI runner killed.
+const testLayeredCacheCapacity = 1024
+
 // TestOpenLayeredDatabaseOpensStateAndHistoryDBs exercises the success path
 // of openLayeredDatabase: default state/history paths derived from the
 // datadir, both MDBX instances opening, and the N42-version stamp write.
@@ -18,6 +23,7 @@ func TestOpenLayeredDatabaseOpensStateAndHistoryDBs(t *testing.T) {
 		NodeCfg: conf.NodeConfig{DataDir: dir},
 	}
 	cfg.LayeredDBCfg.Enable = true
+	cfg.LayeredDBCfg.CacheCapacity = testLayeredCacheCapacity
 
 	db, err := openLayeredDatabase(context.Background(), cfg, log2.New(), "chaindata")
 	if err != nil {
@@ -39,6 +45,7 @@ func TestOpenLayeredDatabaseUsesExplicitPaths(t *testing.T) {
 		NodeCfg: conf.NodeConfig{DataDir: dir},
 	}
 	cfg.LayeredDBCfg.Enable = true
+	cfg.LayeredDBCfg.CacheCapacity = testLayeredCacheCapacity
 	cfg.LayeredDBCfg.StateDBPath = filepath.Join(dir, "custom-state")
 	cfg.LayeredDBCfg.HistoryDBPath = filepath.Join(dir, "custom-history")
 
@@ -61,6 +68,7 @@ func TestOpenLayeredDatabaseUsesStorageTierPaths(t *testing.T) {
 		NodeCfg: conf.NodeConfig{DataDir: dir},
 	}
 	cfg.LayeredDBCfg.Enable = true
+	cfg.LayeredDBCfg.CacheCapacity = testLayeredCacheCapacity
 	cfg.StorageTierCfg.Enabled = true
 	cfg.StorageTierCfg.HotPath = hot
 	cfg.StorageTierCfg.ColdPath = cold
@@ -80,6 +88,7 @@ func TestOpenLayeredDatabaseRejectsInvalidConfig(t *testing.T) {
 		NodeCfg: conf.NodeConfig{DataDir: dir},
 	}
 	cfg.LayeredDBCfg.Enable = true
+	cfg.LayeredDBCfg.CacheCapacity = testLayeredCacheCapacity
 	cfg.LayeredDBCfg.CacheShards = 3 // not a power of two
 
 	if _, err := openLayeredDatabase(context.Background(), cfg, log2.New(), "chaindata"); err == nil {
