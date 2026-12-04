@@ -54,6 +54,11 @@ type P1DeltaEntry struct {
 // P1AllocDelta is the accumulated alloc delta of a repair pass.
 type P1AllocDelta struct {
 	Entries map[types.Address]*P1DeltaEntry
+	// SourceTo, when non-zero, marks a reward delta: the summed source body
+	// rewards of source blocks up to SourceTo (replay-p1-genesis
+	// --funder-reserve, or an extension). A prelude carrying it records
+	// SourceTo as the target's funded source head.
+	SourceTo uint64
 }
 
 // NewP1AllocDelta returns an empty delta.
@@ -103,6 +108,7 @@ type p1DeltaEntryJSON struct {
 
 type p1DeltaFileJSON struct {
 	Version    int                `json:"version"`
+	SourceTo   uint64             `json:"sourceTo,omitempty"`
 	Addresses  int                `json:"addresses"`
 	Precreates int                `json:"precreates"`
 	TotalWei   string             `json:"totalWei"`
@@ -111,7 +117,7 @@ type p1DeltaFileJSON struct {
 
 // MarshalJSON writes the delta sorted by address.
 func (d *P1AllocDelta) MarshalJSON() ([]byte, error) {
-	f := p1DeltaFileJSON{Version: P1AllocDeltaVersion, Addresses: len(d.Entries), TotalWei: d.Total().Dec()}
+	f := p1DeltaFileJSON{Version: P1AllocDeltaVersion, SourceTo: d.SourceTo, Addresses: len(d.Entries), TotalWei: d.Total().Dec()}
 	f.Entries = make([]p1DeltaEntryJSON, 0, len(d.Entries))
 	for _, e := range d.Entries {
 		if e.Precreate {
@@ -135,6 +141,7 @@ func (d *P1AllocDelta) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("alloc delta version %d, want %d", f.Version, P1AllocDeltaVersion)
 	}
 	d.Entries = make(map[types.Address]*P1DeltaEntry, len(f.Entries))
+	d.SourceTo = f.SourceTo
 	for _, je := range f.Entries {
 		if _, dup := d.Entries[je.Address]; dup {
 			return fmt.Errorf("alloc delta: duplicate address %s", je.Address.Hex())
