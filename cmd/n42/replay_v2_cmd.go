@@ -89,6 +89,8 @@ var replayV2Command = &cli.Command{
 		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
 		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
 		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
+		&cli.BoolFlag{Name: "p1-extend", Usage: "profile 1: extend a reserve-mode target (replay-p1-genesis --funder-reserve) from its funded source head H to --to H': extension blocks after H pay the source rewards of H+1..H' and the --p1-extend-credits from the prelude funder, then H+1..H' replay; needs the same --p1-prelude flags; writes p1-extension-<H+1>-<H'>.json and p1-extensions.json into the target dir"},
+		&cli.StringSliceFlag{Name: "p1-extend-credits", Usage: "profile 1 with --p1-extend: alloc delta JSON of a probe (--p1-extend --p1-repair-out on a copy of the target) for the same range; repeatable"},
 		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
 		&cli.BoolFlag{Name: "p1-source-rewards", Usage: "profile 1: credit each source block's body rewards (historic APoS rewards) and list them in the replayed body"},
 		&cli.IntFlag{Name: "pprof.port", Usage: "If >0, serve net/http/pprof on this port for profiling", Value: 0},
@@ -130,11 +132,26 @@ func runReplayV2(cliCtx *cli.Context) error {
 			return err
 		}
 		cfg.Profile1PreludeDeltas, cfg.Profile1PreludeKey = deltas, key
+		cfg.Profile1Extend = cliCtx.Bool("p1-extend")
+		for _, p := range cliCtx.StringSlice("p1-extend-credits") {
+			d, err := replay.ReadP1AllocDelta(p)
+			if err != nil {
+				return fmt.Errorf("--p1-extend-credits: %w", err)
+			}
+			cfg.Profile1ExtendCredits = append(cfg.Profile1ExtendCredits, d)
+		}
+		if len(cfg.Profile1ExtendCredits) > 0 && !cfg.Profile1Extend {
+			return errors.New("--p1-extend-credits needs --p1-extend")
+		}
+		if cfg.Profile1Extend && key == nil {
+			return errors.New("--p1-extend needs --p1-prelude and --p1-prelude-funder-key")
+		}
 		if cliCtx.Bool("p1-source-tx-rules") {
 			cfg.Profile1TxRules = cfg.ChainConfig
 		}
-	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" {
-		return fmt.Errorf("--p1-repair-out and --p1-prelude need --p1-genesis")
+	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" ||
+		cliCtx.Bool("p1-extend") || len(cliCtx.StringSlice("p1-extend-credits")) > 0 {
+		return fmt.Errorf("--p1-repair-out, --p1-prelude and --p1-extend need --p1-genesis")
 	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
@@ -242,6 +259,10 @@ func runReplayV2(cliCtx *cli.Context) error {
 	// Write stats
 	if stats != nil {
 		output := cliCtx.String("output")
+		if from, to, ok := engine.P1ExtensionRange(); ok {
+			// Per-range data of an extension run: stats.<H+1>-<H'>.json.
+			output = replay.P1RangePath(output, from, to)
+		}
 		data, _ := json.MarshalIndent(stats, "", "  ")
 		os.WriteFile(output, data, 0644)
 		fmt.Printf("Stats written to %s\n", output)
