@@ -174,6 +174,10 @@ type pipeWrite struct {
 	td *uint256.Int
 }
 
+// qmdbWriteGetterForTest, when set, wraps the getter the live QMDB tree reads
+// through during a non-pipelined block write. Tests only.
+var qmdbWriteGetterForTest func(qmdb.Getter) qmdb.Getter
+
 // writeBlockWithStateMode is writeBlockWithState; with pw set it is a range
 // catch-up pipeline's write (see pipeWrite).
 func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64, pw *pipeWrite) (status WriteStatus, retErr error) {
@@ -288,10 +292,21 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 	// on the writer goroutine and never touches the tree (the importing
 	// goroutine owns it; catchUpPipe.seal flushes through its own tx).
 	liveQMDBWrite := pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil
+	if liveQMDBWrite {
+		// Panic path: a panic inside the write (or in the post-commit
+		// bookkeeping) skips the explicit detaches below and would leave the
+		// tree reading through a finished tx. The success path still
+		// detaches explicitly, AFTER EvictFlushed, which needs a reader set.
+		defer bc.qmdbRootComputer.SetCold(nil)
+	}
 	if err := update(bc.ctx, func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		if liveQMDBWrite {
-			bc.qmdbRootComputer.SetCold(tx)
+			var g qmdb.Getter = tx
+			if qmdbWriteGetterForTest != nil {
+				g = qmdbWriteGetterForTest(g)
+			}
+			bc.qmdbRootComputer.SetCold(g)
 		}
 		if traceNativeCommit {
 			writeTxID = tx.ViewID()
