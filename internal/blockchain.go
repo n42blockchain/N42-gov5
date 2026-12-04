@@ -2584,6 +2584,17 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 			// the appends then become un-peelable and the node wedges until a
 			// restart reloads the tree from disk. No-op for non-QMDB / nothing
 			// appended.
+			//
+			// A write error (e.g. a qmdb.LeafSourceError from the dead-row
+			// reclaim's reads) is not an execution verdict: the block is not
+			// reported, not future-queued, and the sync layer marks bad only
+			// consensus.ErrExecutionInvalid. With the tree peeled back to the
+			// parent and the reclaim still queued (AbortFlushed), the next
+			// delivery of the block re-imports it from scratch: gossip re-push,
+			// the sync catch-up from the applied head, or a child's
+			// missing-parent fetch. Only a persistent read failure (a broken
+			// database) keeps failing, loudly, at this height.
+			// TestQMDBWriteReadErrorIsRetriedNotWedged covers the retry.
 			bc.revertUncommittedQMDBAppends(blockNumber.Uint64())
 			return it.index, err
 		}
