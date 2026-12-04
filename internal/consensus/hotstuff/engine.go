@@ -239,6 +239,11 @@ type ConsensusEngine struct {
 	// this member builds, seals, pushes and proposes nothing in it (a
 	// restart could restore below it and propose a second block, E15).
 	entryJournalFailedView ViewNumber
+	// sealReservedView/sealReservedHash are the journalled seal reservation
+	// (ConsensusState.SealReserved*): the view and hash of the last block
+	// this leader released at the push gate. Profile 1 only.
+	sealReservedView ViewNumber
+	sealReservedHash types.Hash
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
@@ -414,6 +419,8 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
 		VoteFloor:           e.voteFloor,
 		VoteFloorPending:    e.floorPending,
+		SealReservedView:    e.sealReservedView,
+		SealReservedHash:    e.sealReservedHash,
 	}
 	if e.profile1() {
 		// V14-1 durability: the TC and JC this node holds (entered by TC,

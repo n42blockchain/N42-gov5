@@ -10,10 +10,14 @@
 package hotstuff
 
 import (
+	"context"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 )
 
 // The production gate: a hash-less stage (trigger, speculative, retry)
@@ -183,5 +187,210 @@ func TestP1SealAndPushRefusedForSecondBlockInVotedView(t *testing.T) {
 	}
 	if f.hs.SealedPushRefused(f.child(parent, view+1, nil)) {
 		t.Fatal("next view refused at push")
+	}
+}
+
+// sealFor seals hdr through the adapter and returns the sealed block.
+func sealFor(t *testing.T, f *p1Fixture, hdr *block.Header) (block.IBlock, error) {
+	t.Helper()
+	results := make(chan block.IBlock, 1)
+	if err := f.hs.Seal(f.chain, block.NewBlock(hdr, nil), results, make(chan struct{})); err != nil {
+		return nil, err
+	}
+	return <-results, nil
+}
+
+// Kill between push and propose: the push gate journals the view and hash
+// before the block leaves; a node rebuilt from the journal seals and pushes
+// no other block for that view, while the same block is still re-sealed and
+// re-pushed.
+func TestP1SealReservationSurvivesCrashBeforePropose(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	s, e, _ := qcEntryNode(t, setup)
+	f := newP1Fixture(t)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	const view = 3
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	parent := f.chainOf(1)[1]
+
+	sealedA, err := sealFor(t, f, f.child(parent, view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.hs.SealedPushRefused(sealedA.Header()) {
+		t.Fatal("first block for the view refused at push")
+	}
+	// Crash: the block was pushed, the proposal (and its vote journal) never
+	// ran. The journal must already hold the reservation.
+	st := am43Load(t, s)
+	if st.SealReservedView != view || st.SealReservedHash != sealedA.Hash() {
+		t.Fatalf("journal after the push: reservation (%d, %x), want (%d, %x)",
+			st.SealReservedView, st.SealReservedHash[:4], view, sealedA.Hash().Bytes()[:4])
+	}
+	if st.LastVotedView == view {
+		t.Fatal("test premise: the proposal vote must not be journalled yet")
+	}
+
+	s2, e2, _ := e7aService(t, setup, s)
+	e2.EnableH2V4(p1TestIdentity)
+	e2.SetProfile1(setup.vs)
+	if err := s2.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	f.hs.lock.Lock()
+	f.hs.engine = e2
+	f.hs.lock.Unlock()
+
+	if r := e2.ProductionRefused(view); r != "sealed_view_reserved" {
+		t.Fatalf("restarted node may build for the reserved view: %q", r)
+	}
+	hdrB := f.child(parent, view, nil)
+	hdrB.Time++
+	before := productionRefusedCount("sealed_view_reserved", "seal")
+	if _, err := sealFor(t, f, hdrB); err == nil {
+		t.Fatal("restarted node sealed a second block for a view whose block already left it")
+	}
+	if productionRefusedCount("sealed_view_reserved", "seal")-before != 1 {
+		t.Fatal("seal refusal not counted")
+	}
+	if !f.hs.SealedPushRefused(f.sealBy(hdrB, f.leader(view))) {
+		t.Fatal("restarted node pushes a second block for the reserved view")
+	}
+	again, err := sealFor(t, f, f.child(parent, view, nil))
+	if err != nil || again.Hash() != sealedA.Hash() {
+		t.Fatalf("same block not re-sealed after the restart: %v", err)
+	}
+	if f.hs.SealedPushRefused(again.Header()) {
+		t.Fatal("re-push of the reserved block refused")
+	}
+	if r := e2.ProductionRefusedForBlock(view, sealedA.Hash()); r != "" {
+		t.Fatalf("propose of the reserved block refused: %q", r)
+	}
+	if f.hs.SealedPushRefused(f.seal(f.child(parent, view+1, nil))) {
+		t.Fatal("next view refused after the restart")
+	}
+}
+
+// The ordinary flow: seal, push (reserves), propose the same block, then
+// build the next view.
+func TestP1SealPushProposeSameBlockUnaffected(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, out := p1LeaderAt(t, setup, view, 1)
+	f := newP1Fixture(t)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	parent := f.chainOf(1)[1]
+
+	if r := e.ProductionRefused(view); r != "" {
+		t.Fatalf("trigger refused: %q", r)
+	}
+	sealed, err := sealFor(t, f, f.child(parent, view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.hs.SealedPushRefused(sealed.Header()) {
+		t.Fatal("push refused")
+	}
+	if f.hs.SealedPushRefused(sealed.Header()) {
+		t.Fatal("second push of the same block refused")
+	}
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: sealed.Hash()}); err != nil {
+		t.Fatal(err)
+	}
+	if p := am38RecertProposal(drainOutputs(out)); p == nil || p.BlockHash != sealed.Hash() || p.View != view {
+		t.Fatalf("pushed block not proposed: %+v", p)
+	}
+	if f.hs.SealedPushRefused(sealed.Header()) {
+		t.Fatal("re-push after the proposal refused")
+	}
+	if r := e.ProductionRefused(view + 1); r != "" {
+		t.Fatalf("next view refused: %q", r)
+	}
+	if _, err := sealFor(t, f, f.child(parent, view+1, nil)); err != nil {
+		t.Fatalf("next view not sealed: %v", err)
+	}
+}
+
+// The seal reservation round-trips, is monotonic, refuses a conflicting
+// hash in one view, and leaves records without it in the earlier layout.
+func TestSealReservationPersistence(t *testing.T) {
+	db := memdb.NewTestDB(t)
+	save := func(st *ConsensusState) error {
+		return db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, st) })
+	}
+	load := func() *ConsensusState {
+		var st *ConsensusState
+		if err := db.View(context.Background(), func(tx kv.Tx) error {
+			var err error
+			st, err = LoadConsensusState(tx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	raw := func() []byte {
+		var v []byte
+		if err := db.View(context.Background(), func(tx kv.Tx) error {
+			got, err := tx.GetOne(modules.HotStuffState, hotstuffStateKey)
+			v = append([]byte(nil), got...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	base := func() *ConsensusState {
+		return &ConsensusState{View: 7, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
+	}
+
+	if err := save(base()); err != nil {
+		t.Fatal(err)
+	}
+	plain := len(raw())
+	if st := load(); st.SealReservedView != 0 {
+		t.Fatalf("reservation from nowhere: %d", st.SealReservedView)
+	}
+
+	h := types.Hash{0xE1}
+	st := base()
+	st.SealReservedView, st.SealReservedHash = 7, h
+	if err := save(st); err != nil {
+		t.Fatal(err)
+	}
+	if got := load(); got.SealReservedView != 7 || got.SealReservedHash != h {
+		t.Fatalf("round trip: (%d, %x)", got.SealReservedView, got.SealReservedHash[:2])
+	}
+	// Layout: entry section with empty tc/jc/qc, then the reservation slot.
+	if n := len(raw()); n != plain+4+4+4+4+40 {
+		t.Fatalf("record size %d, want %d", n, plain+56)
+	}
+	// A stale snapshot without the reservation does not erase it.
+	if err := save(base()); err != nil {
+		t.Fatal(err)
+	}
+	if got := load(); got.SealReservedView != 7 || got.SealReservedHash != h {
+		t.Fatal("reservation withdrawn by a stale write")
+	}
+	// A second block reserved for the same view is refused.
+	st = base()
+	st.SealReservedView, st.SealReservedHash = 7, types.Hash{0xE2}
+	if err := save(st); err == nil {
+		t.Fatal("two different blocks reserved for one view")
+	}
+	// A truncated reservation is corruption.
+	full := raw()
+	if _, err := decodeConsensusStateV2(full[:len(full)-1]); err == nil {
+		t.Fatal("truncated reservation decoded")
+	}
+	// Without the trailing reservation slot the record still decodes (the
+	// layout an earlier writer produces), as zero.
+	if got, err := decodeConsensusStateV2(full[:len(full)-44]); err != nil || got.SealReservedView != 0 {
+		t.Fatalf("record without the reservation: %v, view %d", err, got.SealReservedView)
 	}
 }

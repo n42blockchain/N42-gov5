@@ -1868,7 +1868,7 @@ func (s *Service) recoverState() error {
 		"view", state.View, "timeouts", state.ConsecutiveTimeouts,
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
-		"highestTimeoutView", state.HighestTimeoutView)
+		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
 
 	// The engine was already created by adapter.New(). We need to reinitialize
 	// with recovered state if the persisted view is ahead.
@@ -1888,6 +1888,9 @@ func (s *Service) recoverState() error {
 	// treats as a slashable offence.
 	ce.RestoreVoteCommitments(state.LastVotedView, state.LastVotedHash,
 		state.LastCommitVotedView, state.LastCommitVotedHash)
+	// Profile 1: the view of the last block released at the push gate; no
+	// other block is sealed or pushed for it.
+	ce.RestoreSealReservation(state.SealReservedView, state.SealReservedHash)
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
 	// V14-1: the TC or JC this node entered its last views by.

@@ -136,7 +136,57 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 	if voted, ok := e.roundState.VotedHashInView(view); ok && (blockHash == (types.Hash{}) || blockHash != voted) {
 		return "already_voted_view"
 	}
+	// sealed_view_reserved: a block for view (or a later view) already left
+	// this node (the push gate journalled it, reserveSealedBlock), possibly
+	// before a crash that lost the proposal. Only that same block may still
+	// be pushed or proposed for view.
+	if r := e.sealReservedView; r != 0 && (view < r || view == r && blockHash != e.sealReservedHash) {
+		return "sealed_view_reserved"
+	}
 	return ""
+}
+
+// ReserveSealedBlock is the push gate's engine step on profile 1: it judges
+// the sealed block blockHash for view (productionRefusedBlockLocked) and,
+// when allowed, durably reserves (view, blockHash) in the consensus journal
+// BEFORE the block is written or pushed, so a restart never seals a second
+// block for view even if it crashed before proposing. It returns the refusal
+// reason, or "" when the block may leave the node. Re-reserving the same
+// block writes nothing. Always "" on other chains.
+func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Hash) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() {
+		return ""
+	}
+	if reason := e.productionRefusedBlockLocked(view, blockHash); reason != "" {
+		return reason
+	}
+	if view == e.sealReservedView && blockHash == e.sealReservedHash {
+		return ""
+	}
+	if e.voteJournal != nil && e.isMember() {
+		st := e.snapshotState()
+		st.SealReservedView, st.SealReservedHash = view, blockHash
+		if err := e.voteJournal.JournalVote(st); err != nil {
+			log.Error("hotstuff: not releasing a sealed block, could not journal its view reservation",
+				"view", view, "block", blockHash.Hex()[:12], "err", err)
+			return "seal_reservation_failed"
+		}
+	}
+	e.sealReservedView, e.sealReservedHash = view, blockHash
+	return ""
+}
+
+// RestoreSealReservation reinstates the journalled seal reservation after a
+// restart. Never lowers it. Must only be called before the engine starts
+// processing events.
+func (e *ConsensusEngine) RestoreSealReservation(view ViewNumber, blockHash types.Hash) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if view > e.sealReservedView {
+		e.sealReservedView, e.sealReservedHash = view, blockHash
+	}
 }
 
 // noteProductionRefused logs and counts one refused production step for view
