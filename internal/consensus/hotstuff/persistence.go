@@ -36,6 +36,10 @@ var consensusStateMagicV2 = []byte("N42HSSv2")
 // lastVotedHash(32) + lastCommitVotedView(8) + lastCommitVotedHash(32).
 const consensusStateHeaderV2 = 8 + 8 + 4 + 8 + 32 + 8 + 32
 
+// sealReservationLen is the payload of a non-empty seal reservation slot:
+// view(8) + hash(32).
+const sealReservationLen = 8 + 32
+
 // ConsensusState holds the persisted consensus state for crash recovery.
 //
 // The LastVoted* fields are the durable record of this node's outstanding vote
@@ -97,6 +101,19 @@ type ConsensusState struct {
 	// entry_jc.
 	EntryQC *QuorumCertificate
 
+	// SealReservedView/SealReservedHash reserve, on profile 1, the view of
+	// the last block this leader sealed and released (pushed or written,
+	// so peers can see it), and its hash. The leader's block for a view is
+	// its Round-1 commitment there, and the push runs before the proposal
+	// (where LastVoted* is written), so a crash between the two would
+	// otherwise leave no record and a restart could seal a second block for
+	// the view. Journalled at the push gate, before the block leaves the
+	// node; a restart refuses any other block for the view. Optional
+	// trailing slot after entry_qc, u32-length-prefixed like the entry
+	// certificates: length 0 (none) or 40, view(8) + hash(32).
+	SealReservedView ViewNumber
+	SealReservedHash types.Hash
+
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
 	VoteEpoch *voteEpochSnapshot
@@ -152,12 +169,19 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			return fmt.Errorf("encode entry_qc: %w", err)
 		}
 	}
-	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil
+	// The seal reservation follows entry_qc, so a record carrying one
+	// writes the entry section and the entry_qc length (possibly zero) too.
+	reserved := state.SealReservedView != 0
+	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil || reserved
+	writeQC := qcBytes != nil || reserved
 	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
 	if entrySection {
 		size += 4 + len(tcBytes) + 4 + len(jcBytes)
-		if qcBytes != nil {
+		if writeQC {
 			size += 4 + len(qcBytes)
+		}
+		if reserved {
+			size += 4 + sealReservationLen
 		}
 	}
 	buf := make([]byte, size)
@@ -195,10 +219,17 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 		binary.LittleEndian.PutUint32(buf[pos:], uint32(len(jcBytes)))
 		pos += 4
 		pos += copy(buf[pos:], jcBytes)
-		if qcBytes != nil {
+		if writeQC {
 			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(qcBytes)))
 			pos += 4
-			copy(buf[pos:], qcBytes)
+			pos += copy(buf[pos:], qcBytes)
+		}
+		if reserved {
+			binary.LittleEndian.PutUint32(buf[pos:], sealReservationLen)
+			pos += 4
+			binary.LittleEndian.PutUint64(buf[pos:], state.SealReservedView)
+			pos += 8
+			copy(buf[pos:], state.SealReservedHash[:])
 		}
 	}
 
@@ -256,6 +287,15 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 		&merged.LastCommitVotedView, &merged.LastCommitVotedHash,
 		prev.LastCommitVotedView, prev.LastCommitVotedHash,
 		"commit",
+	); err != nil {
+		return nil, err
+	}
+	// A released block is never un-reserved either; two different blocks
+	// reserved for one view is the equivocation the reservation prevents.
+	if err := mergeVoteCommitment(
+		&merged.SealReservedView, &merged.SealReservedHash,
+		prev.SealReservedView, prev.SealReservedHash,
+		"seal reservation",
 	); err != nil {
 		return nil, err
 	}
@@ -436,13 +476,29 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 		// decoder ignores the fields appended after it (the pin ignores this
 		// whole section), so a rollback still loads the record.
 		if end < len(val) {
-			qcBytes, _, err := readLenPrefixed(val, end, "entry_qc")
+			qcBytes, afterQC, err := readLenPrefixed(val, end, "entry_qc")
 			if err != nil {
 				return nil, err
 			}
 			if len(qcBytes) > 0 {
 				if st.EntryQC, err = decodeQC(qcBytes); err != nil {
 					return nil, fmt.Errorf("decode entry_qc: %w", err)
+				}
+			}
+			// Optional seal reservation slot, after entry_qc; bytes after
+			// it are a later version's fields, ignored as above.
+			if afterQC < len(val) {
+				res, _, err := readLenPrefixed(val, afterQC, "seal_reservation")
+				if err != nil {
+					return nil, err
+				}
+				switch len(res) {
+				case 0:
+				case sealReservationLen:
+					st.SealReservedView = binary.LittleEndian.Uint64(res)
+					copy(st.SealReservedHash[:], res[8:])
+				default:
+					return nil, fmt.Errorf("hotstuff state corrupted: seal_reservation of %d bytes", len(res))
 				}
 			}
 		}
