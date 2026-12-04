@@ -1029,7 +1029,7 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 // sealed header for the view its extra-data names (ProductionRefusedForBlock),
 // counting the refusal under stage. With reserve (the push gate) an allowed
 // block's view is also reserved in the journal (ReserveSealedBlock) before
-// it leaves the node. A header whose view does not decode is not judged here.
+// it leaves the node. A header whose view does not decode is refused.
 func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, reserve bool) (ViewNumber, bool) {
 	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
 		return 0, false
@@ -1040,7 +1040,10 @@ func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, rese
 	}
 	view, err := ExtractViewFromExtra(header.(*block.Header).Extra)
 	if err != nil {
-		return 0, false
+		// An own sealed block whose view does not decode cannot be reserved,
+		// so it is refused instead of leaving the node unjournalled.
+		noteProductionRefused(0, "view_undecodable", stage)
+		return 0, true
 	}
 	var reason string
 	if reserve {

@@ -394,3 +394,24 @@ func TestSealReservationPersistence(t *testing.T) {
 		t.Fatalf("record without the reservation: %v, view %d", err, got.SealReservedView)
 	}
 }
+
+// TestP1PushRefusedForUndecodableView: an own sealed block whose header view
+// does not decode cannot be reserved, so the push gate refuses it.
+func TestP1PushRefusedForUndecodableView(t *testing.T) {
+	f := newP1Fixture(t)
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	parent := f.chainOf(1)[1]
+	hdr := f.child(parent, 3, nil)
+	hdr.Extra = []byte{0x01, 0x02}
+	before := productionRefusedCount("view_undecodable", "push")
+	if !f.hs.SealedPushRefused(hdr) {
+		t.Fatal("pushed an own block whose view does not decode")
+	}
+	if productionRefusedCount("view_undecodable", "push")-before != 1 {
+		t.Fatal("refusal not counted")
+	}
+}
