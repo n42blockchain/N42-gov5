@@ -959,11 +959,6 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
 	}
-	// Profile 1: no seal for a view this member may not vote in.
-	if view, refused := h.productionRefusedFor(header, "seal"); refused {
-		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not vote in", view)
-	}
-
 	// Sign the seal hash with BLS.
 	sealDigest := h.SealHash(b.Header())
 	sig := sk.Sign(sealDigest[:])
@@ -982,6 +977,14 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 		sealedHeader.Extra = append(sealedHeader.Extra, sigBytes...)
 	}
 	sealedHeader.ResetHashCache()
+
+	// Profile 1: no seal for a view this member may not vote in, nor a
+	// second block for a view it already committed to another block in.
+	// Judged on the sealed hash, so the same block sealed again (a
+	// deterministic rebuild after a restart) is still allowed.
+	if view, refused := h.productionRefusedFor(sealedHeader, "seal", false); refused {
+		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not produce in", view)
+	}
 
 	// Self-check the extra we are about to sign for: every follower decodes
 	// it, and one malformed QC in the header (round 35zzg: "snap_ssz:
@@ -1022,10 +1025,12 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	return nil
 }
 
-// productionRefusedFor reports whether the engine refuses production for the
-// view header's extra-data names (ProductionRefused), counting the refusal
-// under stage. A header whose view does not decode is not judged here.
-func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (ViewNumber, bool) {
+// productionRefusedFor reports whether the engine refuses production of the
+// sealed header for the view its extra-data names (ProductionRefusedForBlock),
+// counting the refusal under stage. With reserve (the push gate) an allowed
+// block's view is also reserved in the journal (ReserveSealedBlock) before
+// it leaves the node. A header whose view does not decode is refused.
+func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, reserve bool) (ViewNumber, bool) {
 	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
 		return 0, false
 	}
@@ -1035,9 +1040,17 @@ func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (Vie
 	}
 	view, err := ExtractViewFromExtra(header.(*block.Header).Extra)
 	if err != nil {
-		return 0, false
+		// An own sealed block whose view does not decode cannot be reserved,
+		// so it is refused instead of leaving the node unjournalled.
+		noteProductionRefused(0, "view_undecodable", stage)
+		return 0, true
 	}
-	reason := ce.ProductionRefused(view)
+	var reason string
+	if reserve {
+		reason = ce.ReserveSealedBlock(view, header.Hash())
+	} else {
+		reason = ce.ProductionRefusedForBlock(view, header.Hash())
+	}
 	if reason == "" {
 		return view, false
 	}
@@ -1048,12 +1061,14 @@ func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (Vie
 // SealedPushRefused implements the miner's push gate: on profile 1 a sealed
 // block is neither written nor pushed nor proposed once this member may not
 // vote in the view its header names (it timed out in that view, or abstains
-// under AM43, between Seal and the push).
+// under AM43, between Seal and the push), or once it committed to or released
+// another block for that view. An allowed block's view and hash are journalled
+// here, before the miner writes or pushes it.
 func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
 	if _, ok := header.(*block.Header); !ok {
 		return false
 	}
-	_, refused := h.productionRefusedFor(header, "push")
+	_, refused := h.productionRefusedFor(header, "push", true)
 	return refused
 }
 

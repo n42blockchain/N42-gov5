@@ -36,8 +36,10 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 
 	// Profile 1: a member that may not produce in this view (entry not
 	// journalled, own Timeout sent, abstaining, at or below the floor) does
-	// not propose either -- the last gate after trigger, seal and push.
-	if reason := e.productionRefusedLocked(view); reason != "" {
+	// not propose either -- the last gate after trigger, seal and push. The
+	// block is known here, so a journalled Round-1 commitment in view to
+	// this same block does not refuse it; one to another block does.
+	if reason := e.productionRefusedBlockLocked(view, blockHash); reason != "" {
 		noteProductionRefused(view, reason, "propose")
 		return nil
 	}
@@ -161,6 +163,17 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	if e.voteRefusedAfterTimeout(view, "propose") {
 		log.Warn("hotstuff: sealed block dropped — own timeout sent for this view (E7a) or AM43 vote floor",
 			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
+	// One Round-1 commitment per view: a proposal for view is signed over
+	// the vote message, so a node that already holds a vote in view (its
+	// own earlier proposal, or one restored from the journal after a
+	// restart) never signs a second, different block for it. The same
+	// block falls through (the journal merge accepts the same hash).
+	if voted, ok := e.roundState.VotedHashInView(view); ok && voted != blockHash {
+		log.Warn("hotstuff: sealed block dropped — already committed to another block in this view",
+			"view", view, "block", blockHash.Hex()[:12], "voted", voted.Hex()[:12])
+		metricProductionRefused("voted_other_block", "propose").Inc()
 		return nil
 	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
