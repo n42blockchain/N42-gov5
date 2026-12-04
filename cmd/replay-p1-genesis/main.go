@@ -9,6 +9,12 @@
 // --source sums every source block's body rewards (historic APoS rewards)
 // per address into the genesis alloc as a pre-fund: profile 1 executes all
 // history under one rule set, so the rewards cannot be credited per block.
+//
+// --funder-reserve (reserve mode) instead gives the prelude funder one fixed
+// balance and keeps the rewards out of the alloc: they are written as a
+// reward delta (--reward-delta-out, carrying --source-to) that the prelude
+// pays, and later ranges are paid by replay-v2 --p1-extend blocks, so the
+// genesis does not change when the source head moves.
 package main
 
 import (
@@ -63,6 +69,8 @@ func main() {
 	preludeKey := flag.String("prelude-funder-key", "", "secret secp256k1 key file (64 hex) of the prelude funder; only its address enters the genesis")
 	preludeThreshold := flag.String("prelude-threshold", "0", "N (decimal, 1 N = 1e18 wei); 0 = off. Balance-only alloc accounts below it move out of the genesis to prelude transfers (zero balances are deleted); needs --prelude-funder-key and --prelude-moved-out")
 	movedOut := flag.String("prelude-moved-out", "", "write the moved accounts as a delta file (public data) here; pass it to replay-v2 as one more --p1-prelude file")
+	funderReserve := flag.String("funder-reserve", "", "reserve mode: the prelude funder's genesis balance (wei, decimal), independent of --source-to; the source rewards stay out of the alloc and go to --reward-delta-out; needs --prelude-funder-key, --source, --source-to")
+	rewardDeltaOut := flag.String("reward-delta-out", "", "reserve mode: write the summed source rewards as a delta file (public data, carries --source-to); pass it to replay-v2 as one more --p1-prelude file")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
 	flag.Parse()
 	if *newPreludeKey != "" {
@@ -80,7 +88,16 @@ func main() {
 	} else if *movedOut != "" {
 		must(errors.New("--prelude-moved-out needs --prelude-threshold"))
 	}
-	if len(preludeDelta) == 0 && threshold.Sign() == 0 && *preludeKey != "" {
+	reserve, err := parseReserveWei(*funderReserve)
+	must(err)
+	if reserve != nil {
+		if *preludeKey == "" || *source == "" || *rewardDeltaOut == "" {
+			must(errors.New("--funder-reserve needs --prelude-funder-key, --source, --source-to and --reward-delta-out"))
+		}
+	} else if *rewardDeltaOut != "" {
+		must(errors.New("--reward-delta-out needs --funder-reserve"))
+	}
+	if len(preludeDelta) == 0 && threshold.Sign() == 0 && *preludeKey != "" && reserve == nil {
 		must(errors.New("--prelude-delta and --prelude-funder-key go together"))
 	}
 	if len(preludeDelta) > 0 && *preludeKey == "" {
@@ -147,6 +164,11 @@ func main() {
 		must(err)
 		total := new(big.Int)
 		for a, amt := range prefund {
+			if reserve != nil {
+				// Reserve mode: paid in-chain by the prelude, not in the alloc.
+				total.Add(total, amt)
+				continue
+			}
 			acc := alloc[a]
 			bal, ok := new(big.Int).SetString(strings.TrimSpace(acc.Balance), 0)
 			if acc.Balance == "" {
@@ -173,6 +195,13 @@ func main() {
 			enc, _ := json.MarshalIndent(rows, "", "  ")
 			must(os.WriteFile(*prefundOut, enc, 0o644))
 		}
+		if reserve != nil {
+			d, err := rewardDelta(prefund, *sourceTo)
+			must(err)
+			must(replay.WriteP1AllocDelta(*rewardDeltaOut, d))
+			preludeDelta = append(preludeDelta, *rewardDeltaOut)
+			fmt.Printf("reserve mode: rewards of source blocks 1..%d written to %s (not in the alloc)\n", *sourceTo, *rewardDeltaOut)
+		}
 	}
 	for _, path := range extraAlloc {
 		d, err := replay.ReadP1AllocDelta(path)
@@ -188,9 +217,16 @@ func main() {
 		fmt.Printf("prelude threshold %s wei: %d balance-only accounts moved (%s wei), %d zero-balance accounts deleted, %d kept\n",
 			threshold, len(moved.Entries), moved.Total().Dec(), zeros, kept)
 	}
-	if len(preludeDelta) > 0 {
+	if len(preludeDelta) > 0 || reserve != nil {
 		funder, bal, n, err := preludeFunder(preludeDelta, *preludeKey, sg.BaseFee)
 		must(err)
+		if reserve != nil {
+			if reserve.Cmp(bal) < 0 {
+				must(fmt.Errorf("--funder-reserve %s wei is below the prelude's need of %s wei", reserve, bal))
+			}
+			fmt.Printf("reserve mode: the prelude needs %s wei of the reserve\n", bal)
+			bal = reserve
+		}
 		must(addBalance(alloc, funder, bal))
 		fmt.Printf("prelude funder %s: %d transfers, balance %s wei\n", funder.Hex(), n, bal)
 	}
@@ -410,6 +446,34 @@ func splitBalanceOnly(alloc conf.GenesisAlloc, threshold *big.Int) (*replay.P1Al
 		}
 	}
 	return moved, zeros, kept, nil
+}
+
+// parseReserveWei parses --funder-reserve (decimal wei); nil when empty.
+func parseReserveWei(v string) (*big.Int, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return nil, nil
+	}
+	r, ok := new(big.Int).SetString(v, 10)
+	if !ok || r.Sign() <= 0 {
+		return nil, fmt.Errorf("--funder-reserve %q: not a positive decimal wei amount", v)
+	}
+	return r, nil
+}
+
+// rewardDelta turns the summed source rewards into a reward delta carrying
+// its source head.
+func rewardDelta(prefund map[types.Address]*big.Int, sourceTo uint64) (*replay.P1AllocDelta, error) {
+	d := replay.NewP1AllocDelta()
+	d.SourceTo = sourceTo
+	for a, amt := range prefund {
+		w, overflow := uint256.FromBig(amt)
+		if overflow {
+			return nil, fmt.Errorf("reward of %s overflows 256 bits", a.Hex())
+		}
+		d.Entries[a] = &replay.P1DeltaEntry{Address: a, Wei: *w}
+	}
+	return d, nil
 }
 
 // newFunderKey writes a fresh secp256k1 key to path (mode 0600, never over
