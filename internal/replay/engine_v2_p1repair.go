@@ -209,7 +209,7 @@ func (e *EngineV2) p1RepairOpen(resumeBlock uint64) error {
 	exists := statErr == nil
 	switch {
 	case resumeBlock == 0 && exists:
-		return fmt.Errorf("repair: %s exists but the target is fresh; remove it or choose another path", path)
+		return fmt.Errorf("repair: %s exists but this run starts a new delta (fresh target or new extension); remove it or choose another path", path)
 	case resumeBlock > 0 && exists:
 		d, err := ReadP1AllocDelta(path)
 		if err != nil {

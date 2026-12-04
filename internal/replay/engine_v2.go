@@ -106,6 +106,10 @@ type EngineV2 struct {
 	// built (engine_v2_p1prelude.go); nil outside the prelude.
 	p1PreludeBlock   []*transaction.Transaction
 	p1PreludeChecked bool
+	// p1Ext is the extension the first batch writes (engine_v2_p1extend.go);
+	// p1ExtManifest describes this run's extension, new or resumed.
+	p1Ext         *p1ExtPlan
+	p1ExtManifest *P1ExtensionManifest
 
 	// lastRegistryRoot is the most recent source MobileRegistryRoot seen, the
 	// value a target header carries when the target config puts the root in
@@ -340,7 +344,21 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		return nil, fmt.Errorf("replay-v2: read resume point: %w", err)
 	}
 
-	if err := e.p1RepairOpen(resumeBlock); err != nil {
+	repairResume := resumeBlock
+	if e.profile1() {
+		newExt, err := e.p1ExtendPrepare(ctx, resumeBlock)
+		if err != nil {
+			return nil, fmt.Errorf("replay-v2: %w", err)
+		}
+		if newExt {
+			// A probe of a new extension starts a new delta.
+			repairResume = 0
+		}
+		if from, to, ok := e.P1ExtensionRange(); ok && e.cfg.StatsFile != "" {
+			e.cfg.StatsFile = P1RangePath(e.cfg.StatsFile, from, to)
+		}
+	}
+	if err := e.p1RepairOpen(repairResume); err != nil {
 		return nil, fmt.Errorf("replay-v2: %w", err)
 	}
 
@@ -379,6 +397,9 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 			e.stats.CurrentBlock = batchEnd
 			e.cfg.ProgressFn(batchEnd, e.cfg.ToBlock, e.stats.BlocksPerSecond())
 		}
+	}
+	if err := e.p1ExtendFinish(ctx); err != nil {
+		return e.stats, fmt.Errorf("replay-v2: extension manifest: %w", err)
 	}
 
 	if e.cfg.VerifyPlainQMDB {
@@ -889,6 +910,13 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				}
 			} else if err := e.p1PreludeCheckResume(dstTx, genesisHeader.BaseFee); err != nil {
 				return err
+			}
+			if e.p1Ext != nil {
+				// A new extension: its blocks follow the head, before the
+				// first source block of the range.
+				if parentHash, newBlockNum, err = e.p1ExtendWrite(dstTx, histAgg, qmdbRC, parentHash, newBlockNum); err != nil {
+					return err
+				}
 			}
 		}
 

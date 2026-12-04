@@ -1,0 +1,503 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// Extension of a reserve-mode profile-1 target (owner-approved design,
+// 2026-12-04). A reserve-mode genesis (replay-p1-genesis --funder-reserve)
+// gives the prelude funder one fixed balance and keeps the source body
+// rewards out of the alloc: the prelude pays the rewards of the first run's
+// range, and the target records that range's last source block as its
+// funded source head (replay_p1_funded_to).
+//
+// A run with --p1-extend on such a target, whose checkpoint is the funded
+// head H, extending to source H', writes extension blocks right after the
+// replayed block of H: signed transfers from the funder, packed like the
+// prelude, that pay (i) the source body rewards of H+1..H' summed per
+// address and (ii) the repair credits for H+1..H' (--p1-extend-credits,
+// found by a probe run with --p1-repair-out on a copy of the target). The
+// source blocks H+1..H' are then replayed unchanged. Before anything is
+// written the run checks the genesis, the funder's balance against every
+// transfer plus the gas budget, and refuses on any shortfall.
+//
+// The extension is recorded in the target (replay_p1_ext_last, the funded
+// head moves to H'), and a completed run writes its manifest next to the
+// chain data (p1-extension-<H+1>-<H'>.json) and into the cumulative list
+// p1-extensions.json, so the source-height to replay-height offset stays
+// recoverable.
+
+package replay
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/internal/consensus/misc"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/modules/state/commitment"
+)
+
+var (
+	// p1FundedToKey (QMDBMeta): the last source block whose body rewards
+	// the target has paid in-chain (prelude, then extensions), 8 bytes.
+	p1FundedToKey = []byte("replay_p1_funded_to")
+	// p1ExtKey (QMDBMeta): the manifest JSON of the last extension.
+	p1ExtKey = []byte("replay_p1_ext_last")
+)
+
+// P1ExtensionManifestVersion is the format version of the manifest.
+const P1ExtensionManifestVersion = 1
+
+// P1ExtensionsListFile is the cumulative manifest list in the target dir.
+const P1ExtensionsListFile = "p1-extensions.json"
+
+// P1ExtensionManifest describes one extension of a profile-1 target.
+type P1ExtensionManifest struct {
+	Version int `json:"version"`
+	// From is H, the last source block replayed before the extension; To
+	// is H', the last source block of the extension.
+	From           uint64     `json:"from"`
+	To             uint64     `json:"to"`
+	SourceHeadHash types.Hash `json:"sourceHeadHash"`
+	// ReplayHeadBefore is the replay height of source block H; the
+	// extension blocks follow it.
+	ReplayHeadBefore uint64        `json:"replayHeadBefore"`
+	ExtensionBlocks  []uint64      `json:"extensionBlocks"`
+	Transfers        int           `json:"transfers"`
+	CreditAddresses  int           `json:"creditAddresses"`
+	CreditPrecreates int           `json:"creditPrecreates"`
+	CreditWei        string        `json:"creditWei"`
+	RewardAddresses  int           `json:"rewardAddresses"`
+	RewardWei        string        `json:"rewardWei"`
+	Funder           types.Address `json:"funder"`
+	FunderNonce      uint64        `json:"funderNonceBefore"`
+	FunderBefore     string        `json:"funderBalanceBefore"`
+	FunderAfter      string        `json:"funderBalanceAfter"`
+	FunderRequired   string        `json:"funderRequired"`
+	MaxFee           string        `json:"maxFeePerGas"`
+	Digest           types.Hash    `json:"digest"`
+	// ReplayHeadAfter is the replay height of source block H', set when
+	// the run that replays H' completes.
+	ReplayHeadAfter uint64 `json:"replayHeadAfter,omitempty"`
+}
+
+// p1ExtPlan is an extension to write in the run's first batch.
+type p1ExtPlan struct {
+	manifest *P1ExtensionManifest
+	blocks   [][]*transaction.Transaction
+}
+
+// P1RangePath inserts the source range into a per-run output path:
+// stats.json becomes stats.<from>-<to>.json.
+func P1RangePath(path string, from, to uint64) string {
+	if path == "" {
+		return ""
+	}
+	ext := filepath.Ext(path)
+	return fmt.Sprintf("%s.%d-%d%s", strings.TrimSuffix(path, ext), from, to, ext)
+}
+
+// P1ExtensionRange returns the source range [H+1, H'] of this run's
+// extension (new or resumed); ok is false when the run is no extension.
+func (e *EngineV2) P1ExtensionRange() (from, to uint64, ok bool) {
+	if e.p1ExtManifest == nil {
+		return 0, 0, false
+	}
+	return e.p1ExtManifest.From + 1, e.p1ExtManifest.To, true
+}
+
+// P1PreludeFundedTo returns the funded source head carried by the prelude
+// deltas (the SourceTo of a reward delta), 0 when none carries one.
+func P1PreludeFundedTo(deltas ...*P1AllocDelta) (uint64, error) {
+	var f uint64
+	for _, d := range deltas {
+		if d.SourceTo == 0 {
+			continue
+		}
+		if f != 0 && f != d.SourceTo {
+			return 0, fmt.Errorf("prelude: reward deltas end at different source blocks (%d, %d)", f, d.SourceTo)
+		}
+		f = d.SourceTo
+	}
+	return f, nil
+}
+
+// P1ExtensionDigest binds an extension: its range, the funder's start
+// nonce and the prelude-style digest of funder, gas, fee cap and transfers.
+func P1ExtensionDigest(from, to, nonce uint64, funder types.Address, gasPerTx uint64, maxFee *uint256.Int, transfers []P1PreludeTransfer) types.Hash {
+	d := P1PreludeDigest(funder, gasPerTx, maxFee, transfers)
+	buf := make([]byte, 0, 24+32)
+	buf = binary.BigEndian.AppendUint64(buf, from)
+	buf = binary.BigEndian.AppendUint64(buf, to)
+	buf = binary.BigEndian.AppendUint64(buf, nonce)
+	return crypto.Keccak256Hash(append(buf, d[:]...))
+}
+
+// P1SourceRewards sums the body rewards of source blocks from..to per
+// address into a reward delta (SourceTo = to). Every block must exist.
+func P1SourceRewards(srcTx kv.Tx, from, to uint64) (*P1AllocDelta, error) {
+	d := NewP1AllocDelta()
+	d.SourceTo = to
+	for n := from; n <= to; n++ {
+		blk, err := rawdb.ReadBlockByNumber(srcTx, n)
+		if err != nil || blk == nil {
+			return nil, fmt.Errorf("source block %d missing: %v", n, err)
+		}
+		bd, ok := blk.Body().(*block.Body)
+		if !ok || bd == nil {
+			continue
+		}
+		for _, r := range bd.Rewards {
+			if r.Amount == nil || r.Amount.IsZero() {
+				continue
+			}
+			en := d.entry(r.Address, n)
+			en.Wei.Add(&en.Wei, r.Amount)
+		}
+	}
+	return d, nil
+}
+
+// p1ExtendPrepare runs before the first batch. On a fresh target it checks
+// that the run stays inside the prelude's funded head; on a reserve-mode
+// target it refuses a run past the funded head without --p1-extend, and
+// with --p1-extend plans the extension (new) or checks the recorded one
+// (an interrupted extension run resumed). newExt reports a new extension.
+func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (newExt bool, err error) {
+	var fundedTo uint64
+	var last *P1ExtensionManifest
+	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
+		if v, _ := tx.GetOne(modules.QMDBMeta, p1FundedToKey); len(v) == 8 {
+			fundedTo = binary.BigEndian.Uint64(v)
+		}
+		if v, _ := tx.GetOne(modules.QMDBMeta, p1ExtKey); len(v) > 0 {
+			last = new(P1ExtensionManifest)
+			if err := json.Unmarshal(v, last); err != nil {
+				return fmt.Errorf("read extension record: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	to := e.cfg.ToBlock
+	if resumeBlock == 0 {
+		if e.cfg.Profile1Extend {
+			return false, errors.New("--p1-extend needs a target that already holds replayed blocks")
+		}
+		f, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+		if err != nil {
+			return false, err
+		}
+		if f > 0 && to > f {
+			return false, fmt.Errorf("the prelude pays source rewards through block %d; run --to %d, then extend with --p1-extend", f, f)
+		}
+		return false, nil
+	}
+	if fundedTo == 0 {
+		if e.cfg.Profile1Extend {
+			return false, errors.New("--p1-extend: the target has no funded source head (its genesis is not a replay-p1-genesis --funder-reserve genesis)")
+		}
+		return false, nil
+	}
+	if !e.cfg.Profile1Extend {
+		if to > fundedTo {
+			return false, fmt.Errorf("the target pays source rewards through block %d; --to %d needs --p1-extend", fundedTo, to)
+		}
+		return false, nil
+	}
+	if to <= fundedTo {
+		// A resumed extension run: the same range and the same transfers.
+		if last == nil || last.To != fundedTo || to != last.To || resumeBlock <= last.From {
+			return false, fmt.Errorf("--p1-extend: nothing to extend, the target is funded through block %d (checkpoint %d, --to %d)", fundedTo, resumeBlock, to)
+		}
+		maxFee, err := uint256.FromDecimal(last.MaxFee)
+		if err != nil {
+			return false, fmt.Errorf("extension record: maxFeePerGas %q: %w", last.MaxFee, err)
+		}
+		transfers, _, _, err := e.p1ExtendTransfers(ctx, last.From, last.To)
+		if err != nil {
+			return false, err
+		}
+		funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
+		if P1ExtensionDigest(last.From, last.To, last.FunderNonce, funder, P1PreludeGasPerTx(), maxFee, transfers) != last.Digest {
+			return false, fmt.Errorf("--p1-extend: the credits or funder differ from the extension %d..%d the target recorded", last.From+1, last.To)
+		}
+		e.p1ExtManifest = last
+		return false, nil
+	}
+	if resumeBlock != fundedTo {
+		return false, fmt.Errorf("--p1-extend: the target's checkpoint %d is below its funded source head %d; finish that range first (same command without --p1-extend, --to %d)", resumeBlock, fundedTo, fundedTo)
+	}
+	plan, err := e.p1ExtendPlan(ctx, fundedTo, to)
+	if err != nil {
+		return false, err
+	}
+	e.p1Ext, e.p1ExtManifest = plan, plan.manifest
+	return true, nil
+}
+
+// p1ExtendTransfers sums the source rewards of from+1..to and the
+// configured credits into the transfer list; it also returns the reward
+// delta and the source hash of block to.
+func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64) ([]P1PreludeTransfer, *P1AllocDelta, types.Hash, error) {
+	if e.cfg.Profile1PreludeKey == nil {
+		return nil, nil, types.Hash{}, errors.New("--p1-extend needs --p1-prelude-funder-key")
+	}
+	var rewards *P1AllocDelta
+	var srcHash types.Hash
+	if err := e.srcDB.View(ctx, func(srcTx kv.Tx) error {
+		var err error
+		if rewards, err = P1SourceRewards(srcTx, from+1, to); err != nil {
+			return err
+		}
+		srcHash, err = rawdb.ReadCanonicalHash(srcTx, to)
+		return err
+	}); err != nil {
+		return nil, nil, types.Hash{}, fmt.Errorf("--p1-extend: %w", err)
+	}
+	deltas := append([]*P1AllocDelta{rewards}, e.cfg.Profile1ExtendCredits...)
+	transfers := P1PreludeTransfers(deltas...)
+	funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
+	for _, t := range transfers {
+		if t.To == funder {
+			return nil, nil, types.Hash{}, fmt.Errorf("--p1-extend: the funder %s is a reward or credit address", funder.Hex())
+		}
+	}
+	return transfers, rewards, srcHash, nil
+}
+
+// p1ExtendPlan plans a new extension of source from+1..to on the target's
+// head: genesis check, transfers, fee cap, funder nonce and balance check,
+// signed and packed transactions. It writes nothing.
+func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPlan, error) {
+	transfers, rewards, srcHash, err := e.p1ExtendTransfers(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	want, _, err := (&internal.GenesisBlock{GenesisConfig: e.cfg.Profile1Genesis}).ToBlock()
+	if err != nil {
+		return nil, fmt.Errorf("--p1-extend: genesis: %w", err)
+	}
+	key := e.cfg.Profile1PreludeKey
+	funder := crypto.PubkeyToAddress(key.PublicKey)
+	gas := P1PreludeGasPerTx()
+	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to, SourceHeadHash: srcHash,
+		ExtensionBlocks: []uint64{}, Transfers: len(transfers), Funder: funder}
+	var maxFee *uint256.Int
+	var balance uint256.Int
+	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
+		if have, _ := rawdb.ReadCanonicalHash(tx, 0); have != want.Hash() {
+			return fmt.Errorf("the target genesis %x is not the --p1-genesis %x (other genesis or validator set)", have[:8], want.Hash().Bytes()[:8])
+		}
+		v, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_chain_head"))
+		if len(v) < 8 {
+			return errors.New("the target has no replay chain head")
+		}
+		m.ReplayHeadBefore = binary.BigEndian.Uint64(v)
+		head := rawdb.ReadHeaderByNumber(tx, m.ReplayHeadBefore)
+		if head == nil {
+			return fmt.Errorf("the target head %d has no header", m.ReplayHeadBefore)
+		}
+		bf, overflow := uint256.FromBig(misc.CalcBaseFee(e.cfg.ChainConfig, head))
+		if overflow {
+			return errors.New("base fee overflow")
+		}
+		maxFee = P1PreludeMaxFee(bf)
+		acc, err := state.NewPlainStateReader(tx).ReadAccountData(funder)
+		if err != nil {
+			return err
+		}
+		if acc != nil {
+			m.FunderNonce, balance = acc.Nonce, acc.Balance
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("--p1-extend: %w", err)
+	}
+	required := P1PreludeFunderBalance(transfers, gas, maxFee)
+	m.FunderBefore, m.FunderRequired, m.MaxFee = balance.Dec(), required.Dec(), maxFee.Dec()
+	if balance.Lt(required) {
+		return nil, fmt.Errorf("--p1-extend %d..%d: the funder %s holds %s wei but the %d transfers need %s wei (values plus gas budget); nothing written",
+			from+1, to, funder.Hex(), balance.Dec(), len(transfers), required.Dec())
+	}
+	credits := NewP1AllocDelta()
+	for _, d := range e.cfg.Profile1ExtendCredits {
+		for a, en := range d.Entries {
+			c := credits.entry(a, en.FirstBlock)
+			c.Wei.Add(&c.Wei, &en.Wei)
+			c.Precreate = c.Precreate || en.Precreate
+		}
+	}
+	for _, en := range credits.Entries {
+		if en.Wei.IsZero() {
+			continue
+		}
+		m.CreditAddresses++
+		if en.Precreate {
+			m.CreditPrecreates++
+		}
+	}
+	m.CreditWei = credits.Total().Dec()
+	m.RewardAddresses, m.RewardWei = len(rewards.Entries), rewards.Total().Dec()
+	m.Digest = P1ExtensionDigest(from, to, m.FunderNonce, funder, gas, maxFee, transfers)
+	txs, err := BuildP1TransferTxs(e.cfg.ChainConfig.ChainID, key, transfers, gas, maxFee, m.FunderNonce)
+	if err != nil {
+		return nil, err
+	}
+	blocks := PackP1Prelude(txs, P1PreludeTxsPerBlock(e.cfg.ChainConfig.HotStuff.GasLimit, gas))
+	e.log.Info("profile-1 extension planned", "range", fmt.Sprintf("%d-%d", from+1, to), "transfers", len(transfers),
+		"blocks", len(blocks), "rewardWei", m.RewardWei, "creditWei", m.CreditWei,
+		"funderBalance", m.FunderBefore, "required", m.FunderRequired)
+	return &p1ExtPlan{manifest: m, blocks: blocks}, nil
+}
+
+// p1ExtendWrite writes the planned extension blocks on the target head
+// (parentHash, block number) and records the extension; it returns the
+// hash of the last block written and the next block number.
+func (e *EngineV2) p1ExtendWrite(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
+	parentHash types.Hash, number uint64) (types.Hash, uint64, error) {
+
+	p := e.p1Ext
+	m := p.manifest
+	if number != m.ReplayHeadBefore+1 {
+		return parentHash, number, fmt.Errorf("replay profile 1: extension planned on head %d, batch starts at %d", m.ReplayHeadBefore, number)
+	}
+	defer func() { e.p1PreludeBlock = nil }()
+	for _, btxs := range p.blocks {
+		e.p1PreludeBlock = btxs
+		blk, err := e.p1Block(dstTx, histAgg, qmdbRC, number, parentHash, nil, 0)
+		if err != nil {
+			return parentHash, number, fmt.Errorf("extension block %d: %w", number, err)
+		}
+		m.ExtensionBlocks = append(m.ExtensionBlocks, number)
+		parentHash = blk.Hash()
+		number++
+	}
+	acc, err := state.NewPlainStateReader(dstTx).ReadAccountData(m.Funder)
+	if err != nil {
+		return parentHash, number, err
+	}
+	after := new(uint256.Int)
+	if acc != nil {
+		after = &acc.Balance
+	}
+	m.FunderAfter = after.Dec()
+	enc, err := json.Marshal(m)
+	if err != nil {
+		return parentHash, number, err
+	}
+	if err := dstTx.Put(modules.QMDBMeta, p1ExtKey, enc); err != nil {
+		return parentHash, number, fmt.Errorf("write extension record: %w", err)
+	}
+	if err := putU64(dstTx, p1FundedToKey, m.To); err != nil {
+		return parentHash, number, fmt.Errorf("write funded source head: %w", err)
+	}
+	e.stats.P1Diag.Add("extension_blocks", uint64(len(p.blocks)))
+	e.stats.P1Diag.Add("extension_txs", uint64(m.Transfers))
+	e.log.Info("profile-1 extension written", "range", fmt.Sprintf("%d-%d", m.From+1, m.To),
+		"blocks", m.ExtensionBlocks, "transfers", m.Transfers, "funderAfter", m.FunderAfter)
+	e.p1Ext = nil
+	return parentHash, number, nil
+}
+
+func putU64(tx kv.RwTx, key []byte, v uint64) error {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	return tx.Put(modules.QMDBMeta, key, b[:])
+}
+
+// p1ExtendFinish writes the manifest files once the run has replayed the
+// extension's last source block: p1-extension-<H+1>-<H'>.json and the
+// cumulative list (one entry per extension, sorted by From).
+func (e *EngineV2) p1ExtendFinish(ctx context.Context) error {
+	m := e.p1ExtManifest
+	if m == nil {
+		return nil
+	}
+	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
+		v, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_src_height"))
+		if len(v) < 8 || binary.BigEndian.Uint64(v) != m.To {
+			return fmt.Errorf("extension %d..%d: the target has not replayed source block %d", m.From+1, m.To, m.To)
+		}
+		h, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_chain_head"))
+		if len(h) < 8 {
+			return errors.New("the target has no replay chain head")
+		}
+		m.ReplayHeadAfter = binary.BigEndian.Uint64(h)
+		return nil
+	}); err != nil {
+		return err
+	}
+	dir := e.cfg.TargetPath
+	enc, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, fmt.Sprintf("p1-extension-%d-%d.json", m.From+1, m.To)), enc); err != nil {
+		return err
+	}
+	listPath := filepath.Join(dir, P1ExtensionsListFile)
+	var list []P1ExtensionManifest
+	if b, err := os.ReadFile(listPath); err == nil {
+		if err := json.Unmarshal(b, &list); err != nil {
+			return fmt.Errorf("%s: %w", listPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	kept := list[:0]
+	for _, x := range list {
+		if x.From != m.From {
+			kept = append(kept, x)
+		}
+	}
+	list = append(kept, *m)
+	sort.Slice(list, func(i, j int) bool { return list[i].From < list[j].From })
+	if enc, err = json.MarshalIndent(list, "", "  "); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(listPath, enc); err != nil {
+		return err
+	}
+	e.log.Info("profile-1 extension manifest written", "range", fmt.Sprintf("%d-%d", m.From+1, m.To),
+		"replayHeadBefore", m.ReplayHeadBefore, "replayHeadAfter", m.ReplayHeadAfter, "dir", dir)
+	return nil
+}
+
+// writeFileAtomic writes data to path through a temporary file and rename.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

@@ -118,6 +118,13 @@ type ConfigV2 struct {
 	// every delta address with its summed delta. The key is secret.
 	Profile1PreludeDeltas []*P1AllocDelta
 	Profile1PreludeKey    *ecdsa.PrivateKey
+	// Profile1Extend extends a reserve-mode target past its funded source
+	// head (engine_v2_p1extend.go): extension blocks after the head pay the
+	// source rewards of the new range and Profile1ExtendCredits (repair
+	// credits of the range, from a probe run) from the prelude funder
+	// (Profile1PreludeKey), then the range replays unchanged.
+	Profile1Extend        bool
+	Profile1ExtendCredits []*P1AllocDelta
 }
 
 // DefaultConfigV2 returns a ConfigV2 with sensible defaults.

@@ -274,6 +274,17 @@ func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	if err := dstTx.Put(modules.QMDBMeta, p1PreludeKey, p1PreludeMarker(uint64(len(blocks)), uint64(len(txs)), digest)); err != nil {
 		return parentHash, number, fmt.Errorf("write prelude marker: %w", err)
 	}
+	// A reward delta (reserve-mode genesis) makes its source head the
+	// target's funded source head; runs past it extend (--p1-extend).
+	fundedTo, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+	if err != nil {
+		return parentHash, number, err
+	}
+	if fundedTo > 0 {
+		if err := putU64(dstTx, p1FundedToKey, fundedTo); err != nil {
+			return parentHash, number, fmt.Errorf("write funded source head: %w", err)
+		}
+	}
 	e.stats.P1Diag.Add("prelude_blocks", uint64(len(blocks)))
 	e.stats.P1Diag.Add("prelude_txs", uint64(len(txs)))
 	e.log.Info("profile-1 prelude written", "blocks", len(blocks), "transfers", len(txs),
