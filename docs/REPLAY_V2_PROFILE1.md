@@ -171,6 +171,76 @@ Limits of this acceptance, stated plainly:
   token's first divergence (itself an EIP-8037 failure); they are not traced
   one by one back to a root transaction.
 
+## Extension past the source head (reserve mode, 2026-12-04)
+
+Without reserve mode, moving the source head or finding a new credit changes
+the genesis or the prelude and forces a full replay from block 1. Reserve
+mode appends instead.
+
+- **Genesis.** `replay-p1-genesis ... --source <src> --source-to H
+  --prelude-funder-key <secrets>/prelude-funder.key --funder-reserve <wei>
+  --reward-delta-out rewards-1-H.json` gives the funder ONE fixed balance
+  (refused if below the prelude's need) and keeps the source rewards out of
+  the alloc. They go to the reward delta, which carries `sourceTo` = H.
+  Without `--funder-reserve` the tool behaves as before.
+- **First run.** `replay-v2 ... --p1-prelude rewards-1-H.json [--p1-prelude
+  delta.json ...] --p1-prelude-funder-key ... --to H`. The prelude pays the
+  rewards and the credits, and the target records H as its funded source
+  head (`replay_p1_funded_to`). A first run with `--to` past H is refused.
+  Any later run past the funded head is refused without `--p1-extend`.
+- **Extension to H'.** Every extension run passes the same `--p1-prelude`
+  files and funder key as the first run, plus `--p1-extend --to H'`. It
+  writes extension blocks right after the replayed block of H: signed
+  funder transfers (prelude format, nonces continue from the funder's
+  nonce, fee cap twice the first extension block's base fee, packed to the
+  gas target, so one block unless the transfer count exceeds its capacity)
+  that pay (i) the source body rewards of H+1..H' summed per address and
+  (ii) the `--p1-extend-credits` files. Then H+1..H' replay unchanged. The
+  validator set and rules do not change.
+- **Checks before anything is written:** the target genesis must be the
+  `--p1-genesis`, which also fixes the validator set. The checkpoint must
+  be the funded head. The funder balance must cover every transfer value
+  plus n * gas * fee cap * 1.1. A shortfall stops the run with "nothing
+  written". The extension blocks must apply and succeed, as in the prelude.
+- **Record.** The target stores the extension (`replay_p1_ext_last`) and
+  moves the funded head to H'. An interrupted extension run resumes with
+  the same command. Other credits than the recorded ones are refused. When
+  H' is replayed, the run writes `p1-extension-<H+1>-<H'>.json` into the
+  target directory and adds it to the cumulative `p1-extensions.json`. The
+  manifest holds H, H', the source hash at H', the replay height of H and of
+  H', the extension block numbers, the transfer, credit and reward counts
+  and totals, the funder nonce, and the funder balance before and after.
+  With it, the source-to-replay height offset can always be recovered.
+- **Per-range data.** The stats file of an extension run is named by its
+  range: `--output stats.json` writes `stats.<H+1>-<H'>.json`. Name the
+  credit files by range as well.
+
+### Operator steps
+
+1. Probe on a copy:
+   `cp -a --reflink=always <target> <probe1>`, then
+   `replay-v2 ... --target <probe1> --p1-extend --to H' --p1-repair-out credits-<H+1>-<H'>.json`.
+   The run resumes from the copy's checkpoint, and its extension pays the
+   rewards only. The repair pass records the credits of H+1..H' in a new
+   delta.
+2. Verify on a second copy:
+   `cp -a --reflink=always <target> <probe2>`, then
+   `replay-v2 ... --target <probe2> --p1-extend --to H' --p1-extend-credits credits-<H+1>-<H'>.json --p1-repair-out credits-<H+1>-<H'>-check.json`.
+   The check file must hold 0 entries. Otherwise, pass both files as
+   credits and repeat this step on a fresh copy. Note the head hash.
+3. Append: the same command on `<target>`, without `--p1-repair-out`. The
+   head hash must equal the head hash of step 2 (same chain head number and
+   hash).
+4. Verify: run `replay-v2-p1-audit --from <first extension block>` on the
+   target, and keep the manifest files with the target.
+
+`internal/replay/engine_v2_p1extend_test.go` runs this procedure on a
+synthetic 12-block chain. A 21,000-gas transfer into a fresh account in the
+new range makes probe 1 record one precreate credit. Probe 2 records none
+and reaches the head hash of the real append. The appended chain passes the
+follower audit, and an extension interrupted after its first batch resumes
+to the same head.
+
 ## Commands
 
 ```bash
