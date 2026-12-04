@@ -1,0 +1,586 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package replay
+
+// End-to-end tests of the reserve-mode extension of a profile-1 target
+// (engine_v2_p1extend.go) on a small synthetic source chain: the first run
+// pays the rewards of source 1..6 in the prelude; an extension to source 12
+// is probed on a copy (repair credits), checked by a second probe with the
+// credits (no new credit, same head), then appended to the target.
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/c2h5oh/datasize"
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/crypto/bls"
+	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
+	log2 "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
+)
+
+const (
+	p1xGasLimit = 1_000_000 // two funder transfers per block
+	p1xChainID  = 1144      // the standard profile-1 genesis
+)
+
+var p1xEther = uint256.NewInt(1e18)
+
+func p1xEth(n uint64) *uint256.Int { return new(uint256.Int).Mul(p1xEther, uint256.NewInt(n)) }
+
+// p1xKeys derives four test validator BLS keys from tag.
+func p1xKeys(t *testing.T, tag string) []blscommon.SecretKey {
+	t.Helper()
+	var sks []blscommon.SecretKey
+	for i := 0; i < 4; i++ {
+		seed := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", tag, i)))
+		seed[0] = 0
+		sk, err := bls.SecretKeyFromBytes(seed[:])
+		require.NoError(t, err)
+		sks = append(sks, sk)
+	}
+	return sks
+}
+
+// p1xGenesis builds a reserve-mode profile-1 genesis the way
+// replay-p1-genesis does, from the standard genesis: the validators of sks,
+// a small committee pool, the funder holding reserve, plus alloc.
+func p1xGenesis(t *testing.T, sks []blscommon.SecretKey, funder types.Address, reserve *uint256.Int, alloc map[types.Address]*uint256.Int) *conf.Genesis {
+	t.Helper()
+	raw, err := os.ReadFile("../testdata/profile1/standard_genesis.json")
+	require.NoError(t, err)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	cfgm := doc["config"].(map[string]any)
+	hsm := cfgm["hotstuff"].(map[string]any)
+	var vals []map[string]string
+	for _, sk := range sks {
+		pk := sk.PublicKey().Marshal()
+		vals = append(vals, map[string]string{"address": types.BytesToAddress(crypto.Keccak256(pk)[12:]).Hex(), "blsKey": hexutil.Encode(pk)})
+	}
+	hsm["validators"] = vals
+	hsm["blockIntervalMs"] = 8000
+	hsm["gasLimit"] = p1xGasLimit
+	hsm["devBlockReward"] = "0"
+	hsm["committeePool"] = map[string]any{"seedHex": hexutil.Encode(p1tSeed[:]), "poolSize": 64, "committeeSize": 8, "rampBlocks": 4}
+	doc["gasLimit"] = fmt.Sprintf("0x%x", p1xGasLimit)
+	am := doc["alloc"].(map[string]any)
+	am[funder.Hex()] = map[string]any{"balance": reserve.Dec()}
+	for a, b := range alloc {
+		am[a.Hex()] = map[string]any{"balance": b.Dec()}
+	}
+	rawCfg, err := json.Marshal(doc["config"])
+	require.NoError(t, err)
+	digest, _, err := params.Profile1ConfigDigestJSON(rawCfg)
+	require.NoError(t, err)
+	doc["extraData"] = hexutil.Encode(digest[:])
+	enc, err := json.Marshal(doc)
+	require.NoError(t, err)
+	g := new(conf.Genesis)
+	require.NoError(t, json.Unmarshal(enc, g))
+	require.NoError(t, g.Config.ValidateProfile1())
+	require.EqualValues(t, p1xChainID, g.Config.ChainID.Uint64())
+	return g
+}
+
+// p1xSource is the synthetic source chain: blocks 1..12, one source
+// second apart by 10 s from the genesis time.
+type p1xSource struct {
+	dir                  string
+	a, b, r3             *ecdsa.PrivateKey
+	r1, r2, fresh        types.Address
+	addrA, addrB, addrR3 types.Address
+	hashes               []types.Hash
+}
+
+func p1xBuildSource(t *testing.T, genesisTime uint64) *p1xSource {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	s := &p1xSource{dir: t.TempDir(), r1: types.Address{0xe1}, r2: types.Address{0xe2}, fresh: types.Address{0xf1}}
+	var err error
+	for _, k := range []**ecdsa.PrivateKey{&s.a, &s.b, &s.r3} {
+		*k, err = crypto.GenerateKey()
+		require.NoError(t, err)
+	}
+	s.addrA, s.addrB, s.addrR3 = crypto.PubkeyToAddress(s.a.PublicKey), crypto.PubkeyToAddress(s.b.PublicKey), crypto.PubkeyToAddress(s.r3.PublicKey)
+	signer := transaction.LatestSignerForChainID(big.NewInt(p1xChainID))
+	nonces := map[*ecdsa.PrivateKey]uint64{}
+	send := func(k *ecdsa.PrivateKey, to types.Address, value *uint256.Int, gas uint64) *transaction.Transaction {
+		// The source chain stores the sender with the transaction.
+		from := crypto.PubkeyToAddress(k.PublicKey)
+		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
+			ChainID: uint256.NewInt(p1xChainID), Nonce: nonces[k], GasTipCap: uint256.NewInt(1),
+			GasFeeCap: uint256.NewInt(4e9), Gas: gas, To: &to, Value: value, From: &from,
+		}), signer, k)
+		require.NoError(t, err)
+		nonces[k]++
+		return tx
+	}
+	milli := uint256.NewInt(1e15)
+	type spec struct {
+		txs     []*transaction.Transaction
+		rewards []*block.Reward
+	}
+	blocks := make([]spec, 13)
+	for n := 1; n <= 6; n++ {
+		if n%2 == 1 {
+			blocks[n].txs = []*transaction.Transaction{send(s.a, s.addrB, milli, 100_000)}
+		} else {
+			blocks[n].txs = []*transaction.Transaction{send(s.b, s.addrA, milli, 100_000)}
+		}
+	}
+	blocks[2].rewards = []*block.Reward{{Address: s.r1, Amount: p1xEth(2)}}
+	blocks[4].rewards = []*block.Reward{{Address: s.r2, Amount: p1xEth(3)}}
+	// The extension range 7..12.
+	blocks[7].txs = []*transaction.Transaction{send(s.a, s.addrB, milli, 100_000)}
+	blocks[8].rewards = []*block.Reward{{Address: s.r1, Amount: p1xEth(1)}, {Address: s.addrR3, Amount: p1xEth(5)}}
+	// A 21,000-gas transfer into a fresh account: needs a precreate credit.
+	blocks[9].txs = []*transaction.Transaction{send(s.a, s.fresh, milli, 21_000)}
+	// R3 spends its reward of block 8, paid by the extension block.
+	blocks[10].txs = []*transaction.Transaction{send(s.r3, s.addrB, milli, 100_000)}
+	blocks[11].txs = []*transaction.Transaction{send(s.b, s.addrA, milli, 100_000)}
+	blocks[12].txs = []*transaction.Transaction{send(s.a, s.addrB, milli, 100_000)}
+
+	db, err := mdbx.NewMDBX(log2.New()).Path(s.dir + "/chaindata").Label(kv.ChainDB).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(1 * datasize.GB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		parent := types.Hash{}
+		for n := uint64(0); n <= 12; n++ {
+			h := &block.Header{ParentHash: parent, Number: uint256.NewInt(n), GasLimit: 30_000_000,
+				Time: genesisTime + 10*n, Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(1)}
+			b := block.NewBlockFromReceipt(h, blocks[n].txs, nil, nil, blocks[n].rewards).(*block.Block)
+			if err := rawdb.WriteBlock(tx, b); err != nil {
+				return err
+			}
+			if err := rawdb.WriteCanonicalHash(tx, b.Hash(), n); err != nil {
+				return err
+			}
+			s.hashes = append(s.hashes, b.Hash())
+			parent = b.Hash()
+		}
+		return nil
+	}))
+	return s
+}
+
+// p1xEnv is the test chain: source, genesis, keys.
+type p1xEnv struct {
+	src     *p1xSource
+	g       *conf.Genesis
+	sks     []blscommon.SecretKey
+	funder  *ecdsa.PrivateKey
+	rewards *P1AllocDelta // rewards of source 1..6, SourceTo 6
+}
+
+func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
+	t.Helper()
+	prevDeferred, prevEthRoot, prevBlake3 := block.DeferredExecutionTime, block.UseEthereumTxRoot, block.TxRootBlake3Time
+	t.Cleanup(func() {
+		block.DeferredExecutionTime, block.UseEthereumTxRoot, block.TxRootBlake3Time = prevDeferred, prevEthRoot, prevBlake3
+	})
+	funder, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sks := p1xKeys(t, "n42-replay-p1x-validator")
+	// The genesis time of the standard genesis.
+	src := p1xBuildSource(t, 0x6b062500)
+	g := p1xGenesis(t, sks, crypto.PubkeyToAddress(funder.PublicKey), reserve,
+		map[types.Address]*uint256.Int{src.addrA: p1xEth(100), src.addrB: p1xEth(100)})
+	rw := NewP1AllocDelta()
+	rw.SourceTo = 6
+	rw.Entries[src.r1] = &P1DeltaEntry{Address: src.r1, Wei: *p1xEth(2)}
+	rw.Entries[src.r2] = &P1DeltaEntry{Address: src.r2, Wei: *p1xEth(3)}
+	return &p1xEnv{src: src, g: g, sks: sks, funder: funder, rewards: rw}
+}
+
+type p1xRun struct {
+	dst       string
+	g         *conf.Genesis
+	to        uint64
+	extend    bool
+	credits   []*P1AllocDelta
+	repairOut string
+	batch     int
+	progress  func(current, total uint64, bps float64)
+	ctx       context.Context
+}
+
+func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
+	t.Helper()
+	cfg := DefaultConfigV2()
+	cfg.SourcePath = env.src.dir
+	cfg.TargetPath = r.dst
+	cfg.TreeType = "qmdb"
+	cfg.SnapshotAtEnd = false
+	cfg.VerifyPlainQMDB = true
+	cfg.FromBlock, cfg.ToBlock = 1, r.to
+	cfg.BatchSize = 100
+	if r.batch > 0 {
+		cfg.BatchSize = r.batch
+	}
+	cfg.Profile1Genesis = env.g
+	if r.g != nil {
+		cfg.Profile1Genesis = r.g
+	}
+	cfg.Profile1Keys = env.sks
+	cfg.Profile1PreludeDeltas = []*P1AllocDelta{env.rewards}
+	cfg.Profile1PreludeKey = env.funder
+	cfg.Profile1Extend = r.extend
+	cfg.Profile1ExtendCredits = r.credits
+	cfg.Profile1RepairOut = r.repairOut
+	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
+	cfg.LogFile = filepath.Join(r.dst, "replay.log")
+	cfg.ProgressFn = r.progress
+	e, err := NewEngineV2(cfg)
+	require.NoError(t, err)
+	defer e.Close()
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return e.Run(ctx)
+}
+
+// p1xHead is what a test reads back from a target.
+type p1xHead struct {
+	srcHeight, chainHead, fundedTo uint64
+	hash                           types.Hash
+	ext                            []byte
+}
+
+func p1xReadHead(t *testing.T, dir string) p1xHead {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	var h p1xHead
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		u := func(key []byte) uint64 {
+			v, _ := tx.GetOne(modules.QMDBMeta, key)
+			if len(v) < 8 {
+				return 0
+			}
+			return binary.BigEndian.Uint64(v)
+		}
+		h.srcHeight, h.chainHead, h.fundedTo = u([]byte("replay_src_height")), u([]byte("replay_chain_head")), u(p1FundedToKey)
+		h.hash, _ = rawdb.ReadCanonicalHash(tx, h.chainHead)
+		v, _ := tx.GetOne(modules.QMDBMeta, p1ExtKey)
+		h.ext = append([]byte(nil), v...)
+		return nil
+	}))
+	return h
+}
+
+// p1xAudit checks every block of a target as a follower does
+// (replay-v2-p1-audit): profile-1 header rules, CommitQC, seal, committee
+// evidence, header codecs.
+func p1xAudit(t *testing.T, dir string, g *conf.Genesis) {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		genesis := rawdb.ReadHeaderByNumber(tx, 0)
+		require.NotNil(t, genesis)
+		audit, err := NewP1Auditor(g.Config, genesis)
+		require.NoError(t, err)
+		head := p1xU64(tx, []byte("replay_chain_head"))
+		for n := uint64(1); n <= head; n++ {
+			blk, err := rawdb.ReadBlockByNumber(tx, n)
+			require.NoError(t, err)
+			require.NotNil(t, blk, "block %d", n)
+			ce, err := rawdb.ReadConsensusEvidence(tx, n)
+			require.NoError(t, err)
+			require.NoError(t, audit.CheckBlock(blk, ce), "block %d", n)
+		}
+		return nil
+	}))
+}
+
+func p1xU64(tx kv.Tx, key []byte) uint64 {
+	v, _ := tx.GetOne(modules.QMDBMeta, key)
+	if len(v) < 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(v)
+}
+
+// p1xCopy copies a closed target directory (stands in for cp --reflink).
+func p1xCopy(t *testing.T, from string) string {
+	t.Helper()
+	to := t.TempDir()
+	require.NoError(t, filepath.Walk(from, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(from, p)
+		dst := filepath.Join(to, rel)
+		if info.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.Create(dst)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	}))
+	return to
+}
+
+func TestP1RangePathAndFundedTo(t *testing.T) {
+	require.Equal(t, "/x/stats.7-12.json", P1RangePath("/x/stats.json", 7, 12))
+	require.Equal(t, "stats.1-2", P1RangePath("stats", 1, 2))
+	require.Equal(t, "", P1RangePath("", 1, 2))
+
+	a, b := NewP1AllocDelta(), NewP1AllocDelta()
+	f, err := P1PreludeFundedTo(a, b)
+	require.NoError(t, err)
+	require.Zero(t, f)
+	b.SourceTo = 9
+	f, err = P1PreludeFundedTo(a, b)
+	require.NoError(t, err)
+	require.EqualValues(t, 9, f)
+	a.SourceTo = 8
+	_, err = P1PreludeFundedTo(a, b)
+	require.Error(t, err)
+
+	tr := []P1PreludeTransfer{{To: types.Address{1}, Wei: *uint256.NewInt(5)}}
+	fee := uint256.NewInt(14)
+	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr)
+	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil))
+}
+
+// TestP1ExtensionProbeAndAppend is the extension procedure end to end:
+// the probe on a copy finds the credits, a second probe with them finds
+// none and reaches the same head as the real append, and the append pays
+// rewards and credits in extension blocks right after the old head.
+func TestP1ExtensionProbeAndAppend(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+
+	// First run: the prelude pays the rewards of 1..6; the funded head is 6.
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+	require.EqualValues(t, 6, h0.srcHeight)
+	require.EqualValues(t, 6, h0.fundedTo)
+	require.Empty(t, h0.ext)
+
+	// Past the funded head without --p1-extend: refused, nothing written.
+	cp := p1xCopy(t, target)
+	_, err = env.run(t, p1xRun{dst: cp, to: 12})
+	require.ErrorContains(t, err, "needs --p1-extend")
+	require.Equal(t, h0, p1xReadHead(t, cp))
+
+	// Probe 1 on a copy: rewards only, the repair pass records the credits.
+	probe1 := p1xCopy(t, target)
+	credits1 := filepath.Join(t.TempDir(), "credits-7-12.json")
+	st, err := env.run(t, p1xRun{dst: probe1, to: 12, extend: true, repairOut: credits1})
+	require.NoError(t, err)
+	c1, err := ReadP1AllocDelta(credits1)
+	require.NoError(t, err)
+	require.Len(t, c1.Entries, 1)
+	require.True(t, c1.Entries[env.src.fresh].Precreate)
+	require.EqualValues(t, 1, c1.Total().Uint64())
+	require.EqualValues(t, 1, st.P1Diag.Get("repair_precreate"))
+	require.Equal(t, h0, p1xReadHead(t, target), "the probe touched the target")
+
+	// Probe 2 on a fresh copy with the credits: no new credit.
+	probe2 := p1xCopy(t, target)
+	credits2 := filepath.Join(t.TempDir(), "credits-7-12-b.json")
+	_, err = env.run(t, p1xRun{dst: probe2, to: 12, extend: true, credits: []*P1AllocDelta{c1}, repairOut: credits2})
+	require.NoError(t, err)
+	c2, err := ReadP1AllocDelta(credits2)
+	require.NoError(t, err)
+	require.Empty(t, c2.Entries)
+	hp2 := p1xReadHead(t, probe2)
+
+	// The real append.
+	st, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{c1}})
+	require.NoError(t, err)
+	h1 := p1xReadHead(t, target)
+	require.EqualValues(t, 12, h1.srcHeight)
+	require.EqualValues(t, 12, h1.fundedTo)
+	require.Equal(t, hp2.hash, h1.hash, "probe with credits and real append differ")
+	require.Equal(t, hp2.chainHead, h1.chainHead)
+	require.Zero(t, st.P1Diag.Get("tx_status0"))
+	require.Zero(t, st.P1Diag.Get("tx_dropped"))
+	require.EqualValues(t, 5, st.P1Diag.Get("tx_ok"))
+	require.EqualValues(t, 2, st.P1Diag.Get("extension_blocks"))
+	require.EqualValues(t, 3, st.P1Diag.Get("extension_txs"))
+
+	// Every block, the extension blocks included, passes the follower audit.
+	p1xAudit(t, target, env.g)
+
+	// The manifest and the cumulative list.
+	raw, err := os.ReadFile(filepath.Join(target, "p1-extension-7-12.json"))
+	require.NoError(t, err)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(raw, &m))
+	require.EqualValues(t, 6, m.From)
+	require.EqualValues(t, 12, m.To)
+	require.Equal(t, env.src.hashes[12], m.SourceHeadHash)
+	require.Equal(t, h0.chainHead, m.ReplayHeadBefore)
+	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
+	require.Equal(t, h1.chainHead, m.ReplayHeadAfter)
+	require.Equal(t, 3, m.Transfers)
+	require.Equal(t, 1, m.CreditAddresses)
+	require.Equal(t, 1, m.CreditPrecreates)
+	require.Equal(t, "1", m.CreditWei)
+	require.Equal(t, 2, m.RewardAddresses)
+	require.Equal(t, p1xEth(6).Dec(), m.RewardWei)
+	require.Equal(t, crypto.PubkeyToAddress(env.funder.PublicKey), m.Funder)
+	require.EqualValues(t, 2, m.FunderNonce) // the prelude's two reward transfers
+	before, err := uint256.FromDecimal(m.FunderBefore)
+	require.NoError(t, err)
+	after, err := uint256.FromDecimal(m.FunderAfter)
+	require.NoError(t, err)
+	spent := new(uint256.Int).Sub(before, after)
+	require.True(t, spent.Gt(new(uint256.Int).AddUint64(p1xEth(6), 1)), "spent %s", spent.Dec())
+	required, err := uint256.FromDecimal(m.FunderRequired)
+	require.NoError(t, err)
+	require.False(t, spent.Gt(required))
+	var list []P1ExtensionManifest
+	raw, err = os.ReadFile(filepath.Join(target, P1ExtensionsListFile))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &list))
+	require.Len(t, list, 1)
+	require.Equal(t, m, list[0])
+	// The record in the target is the same extension.
+	var rec P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(h1.ext, &rec))
+	require.Equal(t, m.Digest, rec.Digest)
+	// Per-range stats.
+	_, err = os.Stat(filepath.Join(target, "stats.7-12.json"))
+	require.NoError(t, err)
+
+	// Nothing left to extend to the same head.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true, credits: []*P1AllocDelta{c1}})
+	require.NoError(t, err) // a completed extension resumes as already complete
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 11, extend: true})
+	require.ErrorContains(t, err, "nothing to extend")
+}
+
+// TestP1ExtensionResumesAfterInterrupt interrupts an extension run after
+// its first batch and resumes it: the head equals an uninterrupted append,
+// and a resume with other credits is refused.
+func TestP1ExtensionResumesAfterInterrupt(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	credits := NewP1AllocDelta()
+	credits.AddPrecreate(env.src.fresh, 9)
+
+	whole := p1xCopy(t, target)
+	_, err = env.run(t, p1xRun{dst: whole, to: 12, extend: true, credits: []*P1AllocDelta{credits}})
+	require.NoError(t, err)
+	want := p1xReadHead(t, whole)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{credits}, batch: 2, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	mid := p1xReadHead(t, target)
+	require.EqualValues(t, 8, mid.srcHeight)
+	require.EqualValues(t, 12, mid.fundedTo)
+	_, err = os.Stat(filepath.Join(target, "p1-extension-7-12.json"))
+	require.True(t, os.IsNotExist(err), "manifest written before the range completed")
+
+	// Other credits than the recorded extension: refused.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true})
+	require.ErrorContains(t, err, "differ from the extension")
+	// A plain resume inside the funded head works too, but here: same flags.
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{credits}, batch: 2})
+	require.NoError(t, err)
+	got := p1xReadHead(t, target)
+	require.Equal(t, want.hash, got.hash)
+	require.Equal(t, want.chainHead, got.chainHead)
+	_, err = os.Stat(filepath.Join(target, "p1-extension-7-12.json"))
+	require.NoError(t, err)
+}
+
+// TestP1ExtensionRefusals: a funder that cannot cover the transfers plus
+// gas, and another genesis or validator set, stop the run before anything
+// is written.
+func TestP1ExtensionRefusals(t *testing.T) {
+	// The reserve covers the prelude (5 N plus gas) but not the extension's
+	// 6 N of rewards.
+	env := p1xNewEnv(t, new(uint256.Int).Add(p1xEth(5), uint256.NewInt(1e16)))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true})
+	require.ErrorContains(t, err, "nothing written")
+	require.Equal(t, h0, p1xReadHead(t, target))
+	_, err = os.Stat(filepath.Join(target, "stats.7-12.json"))
+	require.True(t, os.IsNotExist(err))
+
+	// Another validator set: another genesis.
+	other := p1xGenesis(t, p1xKeys(t, "n42-replay-p1x-other"), crypto.PubkeyToAddress(env.funder.PublicKey),
+		p1xEth(1000), map[types.Address]*uint256.Int{env.src.addrA: p1xEth(100), env.src.addrB: p1xEth(100)})
+	_, err = env.run(t, p1xRun{dst: target, g: other, to: 12, extend: true})
+	require.Error(t, err)
+	require.Equal(t, h0, p1xReadHead(t, target))
+
+	// The same validators with another alloc: refused by the genesis check.
+	richer := p1xGenesis(t, env.sks, crypto.PubkeyToAddress(env.funder.PublicKey),
+		p1xEth(1000), map[types.Address]*uint256.Int{env.src.addrA: p1xEth(100), env.src.addrB: p1xEth(100)})
+	_, err = env.run(t, p1xRun{dst: target, g: richer, to: 12, extend: true})
+	require.ErrorContains(t, err, "is not the --p1-genesis")
+	require.Equal(t, h0, p1xReadHead(t, target))
+
+	// --p1-extend on a fresh target.
+	_, err = env.run(t, p1xRun{dst: t.TempDir(), to: 12, extend: true})
+	require.ErrorContains(t, err, "already holds replayed blocks")
+	// A first run past the prelude's funded head.
+	_, err = env.run(t, p1xRun{dst: t.TempDir(), to: 7})
+	require.ErrorContains(t, err, "pays source rewards through block 6")
+}
