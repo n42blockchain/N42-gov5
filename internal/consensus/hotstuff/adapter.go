@@ -959,11 +959,6 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
 	}
-	// Profile 1: no seal for a view this member may not vote in.
-	if view, refused := h.productionRefusedFor(header, "seal"); refused {
-		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not vote in", view)
-	}
-
 	// Sign the seal hash with BLS.
 	sealDigest := h.SealHash(b.Header())
 	sig := sk.Sign(sealDigest[:])
@@ -982,6 +977,14 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 		sealedHeader.Extra = append(sealedHeader.Extra, sigBytes...)
 	}
 	sealedHeader.ResetHashCache()
+
+	// Profile 1: no seal for a view this member may not vote in, nor a
+	// second block for a view it already committed to another block in.
+	// Judged on the sealed hash, so the same block sealed again (a
+	// deterministic rebuild after a restart) is still allowed.
+	if view, refused := h.productionRefusedFor(sealedHeader, "seal"); refused {
+		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not produce in", view)
+	}
 
 	// Self-check the extra we are about to sign for: every follower decodes
 	// it, and one malformed QC in the header (round 35zzg: "snap_ssz:
@@ -1022,9 +1025,9 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	return nil
 }
 
-// productionRefusedFor reports whether the engine refuses production for the
-// view header's extra-data names (ProductionRefused), counting the refusal
-// under stage. A header whose view does not decode is not judged here.
+// productionRefusedFor reports whether the engine refuses production of the
+// sealed header for the view its extra-data names (ProductionRefusedForBlock),
+// counting the refusal under stage. A header whose view does not decode is not judged here.
 func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (ViewNumber, bool) {
 	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
 		return 0, false
@@ -1037,7 +1040,7 @@ func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string) (Vie
 	if err != nil {
 		return 0, false
 	}
-	reason := ce.ProductionRefused(view)
+	reason := ce.ProductionRefusedForBlock(view, header.Hash())
 	if reason == "" {
 		return view, false
 	}

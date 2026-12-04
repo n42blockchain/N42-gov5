@@ -11,6 +11,7 @@
 package hotstuff
 
 import (
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -85,8 +86,40 @@ func (e *ConsensusEngine) ProductionRefused(view ViewNumber) string {
 	return e.productionRefusedLocked(view)
 }
 
-// productionRefusedLocked is ProductionRefused with e.mu held.
+// ProductionRefusedForBlock is ProductionRefused for a known block: the
+// sealed block blockHash whose header names view. It differs only in the
+// Round-1 commitment check below: the block this member already committed
+// to in view (its journalled proposal, restored after a restart) is still
+// allowed -- a re-push or a re-proposal of the same block -- and any other
+// block for view is refused.
+func (e *ConsensusEngine) ProductionRefusedForBlock(view ViewNumber, blockHash types.Hash) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.productionRefusedBlockLocked(view, blockHash)
+}
+
+// productionRefusedLocked is ProductionRefused with e.mu held: the block is
+// not known yet (trigger, speculative build, retry), so any Round-1
+// commitment this member holds in view refuses it.
 func (e *ConsensusEngine) productionRefusedLocked(view ViewNumber) string {
+	return e.productionRefusedBlockLocked(view, types.Hash{})
+}
+
+// productionRefusedBlockLocked is ProductionRefusedForBlock with e.mu held.
+// A zero blockHash means "block not known yet".
+//
+// already_voted_view: on profile 1 the leader's block for view is its
+// Round-1 commitment in view, so a member holding a Round-1 vote in view
+// (its own proposal, or one restored from the journal by
+// RestoreVoteCommitments) must not produce a different block for it: a
+// restart that restores into a view this node already proposed in would
+// otherwise rebuild, seal, push and propose a second block for the view.
+// In the ordinary flow no production stage runs for view after the vote:
+// trigger and seal precede the proposal (the self-vote), the push gate
+// runs before NotifyBlockSealed, retryLeaderBuild needs
+// PhaseWaitingForProposal and the speculative build is for view+1. The
+// same block is still allowed so a re-push of it is not refused.
+func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHash types.Hash) string {
 	if !e.profile1() {
 		return ""
 	}
@@ -99,6 +132,9 @@ func (e *ConsensusEngine) productionRefusedLocked(view ViewNumber) string {
 		return "no_journal_abstain"
 	case view <= e.voteFloor:
 		return "vote_floor"
+	}
+	if voted, ok := e.roundState.VotedHashInView(view); ok && (blockHash == (types.Hash{}) || blockHash != voted) {
+		return "already_voted_view"
 	}
 	return ""
 }
