@@ -202,44 +202,108 @@ mode appends instead.
   be the funded head. The funder balance must cover every transfer value
   plus n * gas * fee cap * 1.1. A shortfall stops the run with "nothing
   written". The extension blocks must apply and succeed, as in the prelude.
-- **Record.** The target stores the extension (`replay_p1_ext_last`) and
-  moves the funded head to H'. An interrupted extension run resumes with
-  the same command. Other credits than the recorded ones are refused. When
-  H' is replayed, the run writes `p1-extension-<H+1>-<H'>.json` into the
-  target directory and adds it to the cumulative `p1-extensions.json`. The
-  manifest holds H, H', the source hash at H', the replay height of H and of
-  H', the extension block numbers, the transfer, credit and reward counts
-  and totals, the funder nonce, and the funder balance before and after.
-  With it, the source-to-replay height offset can always be recovered.
+- **Record.** The target stores the extension (`replay_p1_ext_last`, a
+  manifest with `complete: false`) and moves the funded head to H' in the
+  first batch of the run. That batch is one MDBX transaction: the
+  extension blocks, the record, the funded head, the first source blocks,
+  the QMDB entry log and twig data, the history indices and
+  `replay_src_height` commit together or not at all. A crash before the
+  commit leaves the target at H with no record, and the rerun plans the
+  extension again.
+- **Resume.** An interrupted extension run resumes with the same command
+  (`--p1-extend-probe` is optional on a resume). Credits other than the
+  recorded ones are refused. A run without `--p1-extend` resumes and
+  completes an append too.
+- **Completion.** When H' is replayed, the run marks the record complete,
+  in one transaction with the head after the extension (number, hash,
+  executed state root). Then it writes `p1-extension-<H+1>-<H'>.json` and
+  adds the same manifest to the cumulative `p1-extensions.json`. A rerun
+  (same command, or without `--p1-extend`) that finds the range replayed
+  but the record not complete completes it. A rerun that finds it complete
+  writes missing manifest files and checks present ones. A file that
+  differs from the record fails the run. A new extension first completes
+  the previous one. A run never reports success with H' replayed and no
+  consistent manifest.
+- **Manifest** (format 2): H, H', source hashes of H and H', genesis
+  hash, rules, tool version and commit (params version, VCS revision),
+  mode (`append`), credit-set digest, transfer digest, the replay height,
+  hash and state root of the head before and after, the extension block
+  numbers, the transfer, credit and reward counts and totals, the funder
+  nonce and balance before and after, the probe's expected head
+  (`expectedHeadNumber`, `expectedHeadHash`), `postAppendNewCredits` and
+  `complete`. With it, the source-to-replay height offset can always be
+  recovered.
+- **Rules.** The first run of a reserve-mode target records its rules in
+  `replay_p1_rules`. A target built before this record gets it from its
+  first extension. The rules are `--p1-source-tx-rules` (with a digest of
+  that config), a digest of the target chain config, `--p1-source-rewards`
+  and the gap settings. Every later run on the target must use the same
+  rules. Each record holds them too. A new extension and a resumed one
+  check the record's rules and genesis hash, the source hashes of H and
+  H' (another source chain is refused), and the target hash of the head
+  the extension followed. A new extension also checks that the target
+  head is the previous extension's recorded head after.
+- **Probe binding.** An append must match a probe:
+  - A probe is `--p1-extend --p1-repair-out <credits> --p1-probe-out
+    <probe.json>` on a copy of the target. When its range is replayed, it
+    writes the probe result. Probe copies cannot be resumed as targets or
+    extended.
+  - An append is `--p1-extend --p1-extend-probe <probe.json>` (no
+    `--p1-repair-out`). The append refuses these probes, before anything
+    is written:
+    - a probe that found new credits;
+    - a probe with another credit set (`--p1-extend-credits`) or other
+      transfers (funder, nonce, fee cap, amounts);
+    - a probe with another range, source, genesis, rules or head before.
+  - While the append runs, it counts what a repair pass would credit in
+    the range (the post-append probe). It does not change any state, and
+    each batch persists the count (`replay_p1_ext_check`).
+  - The extension is complete only when that count is 0 and the append
+    reached the probe's head number and hash. Otherwise the record stays
+    incomplete, no manifest is written, and every rerun fails. Restore the
+    target from its pre-append copy.
 - **Per-range data.** The stats file of an extension run is named by its
   range: `--output stats.json` writes `stats.<H+1>-<H'>.json`. Name the
-  credit files by range as well.
+  credit and probe files by range as well.
+
+Probe result (`--p1-probe-out`, JSON, format 1): `version`, `from` (H), `to`
+(H'), `sourceFromHash`, `sourceHeadHash`, `genesisHash`, `rules`,
+`headHashBefore`, `creditsDigest` (Keccak over the credits summed per
+address and sorted: address, 32-byte wei, precreate byte),
+`extensionDigest`, `newCreditAddresses`, `newCreditWei`, `headNumber`,
+`headHash`, `stateRoot`, `toolVersion`, `toolCommit`.
 
 ### Operator steps
 
-1. Probe on a copy:
+1. Probe 1, on a copy:
    `cp -a --reflink=always <target> <probe1>`, then
-   `replay-v2 ... --target <probe1> --p1-extend --to H' --p1-repair-out credits-<H+1>-<H'>.json`.
+   `replay-v2 ... --target <probe1> --p1-extend --to H' --p1-repair-out credits-<H+1>-<H'>.json --p1-probe-out probe-<H+1>-<H'>.json`.
    The run resumes from the copy's checkpoint, and its extension pays the
    rewards only. The repair pass records the credits of H+1..H' in a new
    delta.
-2. Verify on a second copy:
+2. Probe 2, on a second copy, with those credits:
    `cp -a --reflink=always <target> <probe2>`, then
-   `replay-v2 ... --target <probe2> --p1-extend --to H' --p1-extend-credits credits-<H+1>-<H'>.json --p1-repair-out credits-<H+1>-<H'>-check.json`.
-   The check file must hold 0 entries. Otherwise, pass both files as
-   credits and repeat this step on a fresh copy. Note the head hash.
-3. Append: the same command on `<target>`, without `--p1-repair-out`. The
-   head hash must equal the head hash of step 2 (same chain head number and
-   hash).
+   `replay-v2 ... --target <probe2> --p1-extend --to H' --p1-extend-credits credits-<H+1>-<H'>.json --p1-repair-out credits-<H+1>-<H'>-check.json --p1-probe-out probe-<H+1>-<H'>-check.json`.
+   The result must show `newCreditAddresses: 0`. Otherwise, pass both
+   credit files and repeat this step on a fresh copy.
+3. Append. Keep a reflink copy of the target first. Then run the same
+   command on `<target>` without `--p1-repair-out` and `--p1-probe-out`,
+   plus `--p1-extend-probe probe-<H+1>-<H'>-check.json`. The run fails
+   unless it reaches the probe's head hash with a post-append probe of 0.
+   On success, the manifest records `complete: true`.
 4. Verify: run `replay-v2-p1-audit --from <first extension block>` on the
-   target, and keep the manifest files with the target.
+   target, and keep the manifest, credit and probe files with the target.
 
 `internal/replay/engine_v2_p1extend_test.go` runs this procedure on a
 synthetic 12-block chain. A 21,000-gas transfer into a fresh account in the
 new range makes probe 1 record one precreate credit. Probe 2 records none
 and reaches the head hash of the real append. The appended chain passes the
 follower audit, and an extension interrupted after its first batch resumes
-to the same head.
+to the same head. The tests also cover these cases:
+
+- a crash before completion, then a rerun;
+- rules and record mismatches;
+- appends that do not match their probe.
 
 ## Commands
 
