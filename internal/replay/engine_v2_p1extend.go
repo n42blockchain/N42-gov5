@@ -688,6 +688,8 @@ func CheckP1ExtendFlags(cfg *ConfigV2) error {
 		return errors.New("--p1-probe-out needs --p1-extend and --p1-repair-out (a probe on a copy of the target)")
 	case cfg.Profile1ExtendProbe != nil && (!cfg.Profile1Extend || probe):
 		return errors.New("--p1-extend-probe needs --p1-extend without --p1-repair-out (the append)")
+	case cfg.Profile1Extend && cfg.AutoTopup:
+		return errors.New("--auto-topup cannot run with --p1-extend: it would credit senders silently, outside the probe and the post-append check")
 	case cfg.Profile1ProbeOut != "" && cfg.Profile1ProbeOut == cfg.Profile1RepairOut:
 		return errors.New("--p1-probe-out and --p1-repair-out must be different files")
 	}
@@ -912,6 +914,9 @@ func (e *EngineV2) p1ExtCheckOpen(ctx context.Context) error {
 	m := e.p1ExtManifest
 	if m == nil || m.Mode != P1ExtensionModeAppend || m.Complete || e.p1Repair != nil {
 		return nil
+	}
+	if e.cfg.AutoTopup {
+		return errors.New("--auto-topup cannot run inside an appended extension: the post-append check would not count its credits")
 	}
 	e.p1ExtCheckOn = true
 	return e.dstDB.View(ctx, func(tx kv.Tx) error {

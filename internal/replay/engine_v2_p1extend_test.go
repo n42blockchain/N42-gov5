@@ -233,6 +233,7 @@ type p1xRun struct {
 	gapMax    uint64 // overrides the gap cap when non-zero
 	probeOut  string // --p1-probe-out
 	probe     *P1ProbeResult
+	autoTopup bool
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -260,6 +261,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.Profile1RepairOut = r.repairOut
 	cfg.Profile1ProbeOut = r.probeOut
 	cfg.Profile1ExtendProbe = r.probe
+	cfg.AutoTopup = r.autoTopup
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
@@ -617,6 +619,12 @@ func TestP1ExtensionResumesAfterInterrupt(t *testing.T) {
 	_, err = os.Stat(filepath.Join(target, "p1-extension-7-12.json"))
 	require.True(t, os.IsNotExist(err), "manifest written before the range completed")
 
+	// --auto-topup inside an appended extension: refused, with or
+	// without --p1-extend.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true, credits: []*P1AllocDelta{credits}, autoTopup: true})
+	require.ErrorContains(t, err, "--auto-topup")
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, autoTopup: true})
+	require.ErrorContains(t, err, "--auto-topup")
 	// Other credits than the recorded extension: refused.
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true})
 	require.ErrorContains(t, err, "differ from the extension")
@@ -949,6 +957,8 @@ func TestCheckP1ExtendFlags(t *testing.T) {
 		{Profile1Extend: true, Profile1RepairOut: "c.json", Profile1ProbeOut: "c.json"},
 		{Profile1ExtendProbe: &P1ProbeResult{}},
 		{Profile1Extend: true, Profile1RepairOut: "c.json", Profile1ExtendProbe: &P1ProbeResult{}},
+		{Profile1Extend: true, AutoTopup: true, Profile1ExtendProbe: &P1ProbeResult{}},
+		{Profile1Extend: true, AutoTopup: true, Profile1RepairOut: "c.json", Profile1ProbeOut: "p.json"},
 	}
 	for i, c := range bad {
 		require.Error(t, CheckP1ExtendFlags(&c), "case %d", i)
