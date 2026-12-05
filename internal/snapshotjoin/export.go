@@ -60,10 +60,8 @@ func ExportBundle(ctx context.Context, db kv.RoDB, dir string, opts ExportOption
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileManifest} {
-		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
-			return nil, fmt.Errorf("%s: %w", filepath.Join(dir, name), errBundleExists)
-		}
+	if err := CheckExportDir(dir); err != nil {
+		return nil, err
 	}
 	started := time.Now()
 	var tmps []string
@@ -306,6 +304,17 @@ func ExportBundle(ctx context.Context, db kv.RoDB, dir string, opts ExportOption
 		"anchorView", anchor.QC.View, "anchorBlock", m.AnchorNumber, "headers", len(anchor.Headers),
 		"elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
+}
+
+// CheckExportDir refuses an export directory that already holds a bundle
+// file. A missing directory passes (ExportBundle creates it).
+func CheckExportDir(dir string) error {
+	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileManifest} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("%s: %w", filepath.Join(dir, name), errBundleExists)
+		}
+	}
+	return nil
 }
 
 func closeSynced(f *os.File, w *bufio.Writer) error {
