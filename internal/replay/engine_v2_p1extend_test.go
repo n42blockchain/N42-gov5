@@ -960,3 +960,59 @@ func TestCheckP1ExtendFlags(t *testing.T) {
 	require.NotEqual(t, P1CreditsDigest(a), P1CreditsDigest(a, b)) // 2 wei
 	require.NotEqual(t, P1CreditsDigest(), P1CreditsDigest(a))
 }
+
+// TestP1ExtensionNextWritesPreviousManifest: a crash after the record of
+// 7..10 is marked complete but before its manifest files are written,
+// then the next extension: it writes the previous files before it
+// overwrites the record, and a previous file that differs from the record
+// stops it before any write.
+func TestP1ExtensionNextWritesPreviousManifest(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	credits := NewP1AllocDelta()
+	credits.AddPrecreate(env.src.fresh, 9)
+	cr := []*P1AllocDelta{credits}
+	pr10, _ := env.probe(t, base, 10, cr)
+	crashed := p1xCopy(t, base)
+	p1ExtendBeforeManifest = func() error { return fmt.Errorf("crash before the files") }
+	_, err = env.run(t, p1xRun{dst: crashed, to: 10, extend: true, credits: cr, probe: pr10})
+	p1ExtendBeforeManifest = nil
+	require.ErrorContains(t, err, "crash before the files")
+	var rec10 P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, crashed).ext, &rec10))
+	require.True(t, rec10.Complete)
+	prev := func(dir string) string { return filepath.Join(dir, "p1-extension-7-10.json") }
+	_, err = os.Stat(prev(crashed))
+	require.True(t, os.IsNotExist(err))
+	pr12, _ := env.probe(t, crashed, 12, nil)
+
+	// A tampered previous file: the next extension fails before any write.
+	bad := p1xCopy(t, crashed)
+	tampered := rec10
+	tampered.Transfers++
+	enc, err := json.Marshal(&tampered)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(prev(bad), enc, 0o644))
+	before := p1xReadHead(t, bad)
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true, probe: pr12})
+	require.ErrorContains(t, err, "differs from the extension recorded")
+	require.Equal(t, before, p1xReadHead(t, bad))
+
+	// Untouched: the next extension writes the previous files first.
+	_, err = env.run(t, p1xRun{dst: crashed, to: 12, extend: true, probe: pr12})
+	require.NoError(t, err)
+	raw, err := os.ReadFile(prev(crashed))
+	require.NoError(t, err)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(raw, &m))
+	require.Equal(t, rec10, m)
+	var list []P1ExtensionManifest
+	raw, err = os.ReadFile(filepath.Join(crashed, P1ExtensionsListFile))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &list))
+	require.Len(t, list, 2)
+	require.Equal(t, rec10, list[0])
+	require.EqualValues(t, 10, list[1].From)
+}

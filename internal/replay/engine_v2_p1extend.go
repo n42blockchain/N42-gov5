@@ -649,12 +649,11 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if err := e.p1CheckRecord(ctx, last, true); err != nil {
 			return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
 		}
-		if !last.Complete {
-			// Its range is replayed but the run stopped before it was
-			// marked complete: complete it first.
-			if err := e.p1ExtendComplete(ctx, last); err != nil {
-				return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
-			}
+		// Complete the previous extension if a run stopped before marking
+		// it complete, and write its missing manifest files or check the
+		// present ones, before this run overwrites its record.
+		if err := e.p1ExtendComplete(ctx, last); err != nil {
+			return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
 		}
 	}
 	if err := e.p1CheckModeFlags(); err != nil {
@@ -943,6 +942,10 @@ func putU64(tx kv.RwTx, key []byte, v uint64) error {
 // the manifest.
 var p1ExtendBeforeComplete func() error
 
+// p1ExtendBeforeManifest, when set (tests), runs after the record is marked
+// complete and before the manifest files are written.
+var p1ExtendBeforeManifest func() error
+
 // p1ExtendFinish completes this run's extension once the target has
 // replayed its last source block H'. Completion is the record in the
 // target marked complete and the manifest files matching it: a run that
@@ -1047,6 +1050,11 @@ func (e *EngineV2) p1ExtendComplete(ctx context.Context, m *P1ExtensionManifest)
 	}
 	if m.Mode == P1ExtensionModeProbe {
 		return e.p1WriteProbeResult(m)
+	}
+	if p1ExtendBeforeManifest != nil {
+		if err := p1ExtendBeforeManifest(); err != nil {
+			return err
+		}
 	}
 	return e.p1ExtendWriteManifest(m)
 }
