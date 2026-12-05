@@ -192,6 +192,13 @@ func (e *EngineV2) p1TailBundle(ctx context.Context) (*snapshotjoin.Manifest, er
 	if err != nil {
 		return nil, fmt.Errorf("--p1-tail-bundle: stage the state of %d: %w", head, err)
 	}
+	// StageState synced the stage's files and its own directory; the stage's
+	// entry in the target directory must be durable too before the tail
+	// commits, or a power loss could keep the tail (and its marker) but lose
+	// the stage, and the bundle of the pivot could never be exported.
+	if err := snapshotjoin.SyncDir(e.cfg.TargetPath); err != nil {
+		return nil, fmt.Errorf("--p1-tail-bundle: sync %s: %w", e.cfg.TargetPath, err)
+	}
 	marker = &p1TailMarker{Pivot: st.PivotNumber, PivotHash: st.PivotHash, Stage: name}
 	if marker.Tail, marker.TailHash, err = e.p1WriteTail(ctx, marker); err != nil {
 		return nil, fmt.Errorf("--p1-tail-bundle: tail block: %w", err)

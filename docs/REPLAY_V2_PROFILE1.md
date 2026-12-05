@@ -347,3 +347,28 @@ To continue, start the genesis validators on copies of the target with `--chain 
 Continuing requires the hotstuff fix that counts the recovered committed head as imported. Without it, a validator set restarted together from its committed head never votes.
 
 Lean-genesis trial (`--prelude-threshold 100`, same blocks, 2026-11-28): the genesis has 41 alloc accounts (4 system contracts, 36 balance-only accounts >= 100 N, the funder; 9,092 bytes) instead of 2,841 (283,920 bytes). 2,729 accounts (60,656.97 N) moved to the prelude and 1 zero-balance account was deleted. The prelude is 221 blocks with 16,122 transfers (13,478 + 2,729 addresses, 85 in both files, summed). A clean replay with delta 1 plus the moved file gives 191,885 ok / 24 status 0 / 2 dropped / 191,883 status_match; a repair pass on top records 2 more credits (1 top-up of 1.5113 N at block 1,136,027, 1 precreate at block 1,266,733) and then reproduces 191,888 / 23 / 0 / 191,886. The full-chain fixed-point iteration therefore needs the usual extra pass for the lean genesis.
+
+## Snapshot bundle from a replay output (`--p1-tail-bundle`, 2026-12-05)
+
+A snapshot bundle of pivot P needs header(P+1), whose Root is the state after P, and a commit QC reaching P+1. A replay output that ends at head H has neither. `--p1-tail-bundle <dir>` makes the bundle of H without live nodes, in three steps:
+
+1. It stages the state of H in `<target>/p1-tail-bundle-<H>/`, fsynced along with its directory entry.
+2. It appends and commits ONE empty tail block H+1. The block is sealed by leader(H+1), and every validator key signs its CommitQC at view H+1. The marker `QMDBMeta "p1_tail"` (pivot, tail, hashes, stage) is written in the same transaction.
+3. It finishes the bundle (pivot H, anchor QC(H+1)) into `<dir>`. The staged files are checked against their recorded sha256 before they are linked.
+
+After this, the output's head is H+1. Its continuation state is view H+2, locked on and committed at QC(H+1). The audit covers H+1.
+
+With the marker present, the tool never signs again.
+- `--p1-tail-bundle` only re-exports the same bundle, byte for byte, into an empty directory.
+- A run with source blocks left to replay is refused.
+- `--p1-extend` is refused.
+
+### Operator rule: keys that signed a tail
+
+The marker protects only the tailed output itself. A key that signed a tail block at view H+1 must NEVER be used:
+
+- by a fresh replay (same genesis and source) past H. That replay would sign a different block H+1;
+- on a copy of the output taken before the tail;
+- live without `--consensus.vote-floor` of at least H+1. A node started from the tail bundle enforces at least VAT(H+2). With its own journal, a node continues from view H+2.
+
+Never run the flag on a chain-94 output (the cutover freeze). The first real use on a replay output needs the coordinator's go, and it runs on a copy of the output, never the original.

@@ -6,6 +6,7 @@ package replay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -232,4 +233,31 @@ func TestP1TailBundleRefusals(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(full, snapshotjoin.FileManifest), []byte("{}"), 0o644))
 	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: full})
 	require.ErrorContains(t, err, "bundle files")
+}
+
+// TestP1TailBundleDamagedStageNotLinked: a staged file that no longer
+// matches the digest the stage recorded is refused before any staged file
+// is linked into the bundle directory.
+func TestP1TailBundleDamagedStageNotLinked(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6, tailBundle: filepath.Join(t.TempDir(), "first")})
+	require.NoError(t, err)
+	H := p1xReadHead(t, target).chainHead - 1
+
+	stage := filepath.Join(target, fmt.Sprintf("p1-tail-bundle-%d", H))
+	f, err := os.OpenFile(filepath.Join(stage, snapshotjoin.FileBlock), os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	_, err = f.Write([]byte{0x00})
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: bundle})
+	require.ErrorContains(t, err, "damaged stage")
+	for _, name := range []string{snapshotjoin.FileHeader, snapshotjoin.FileBlock, snapshotjoin.FileState, snapshotjoin.FileQMDB, snapshotjoin.FileManifest} {
+		_, serr := os.Lstat(filepath.Join(bundle, name))
+		require.True(t, os.IsNotExist(serr), "%s reached the bundle directory from a damaged stage", name)
+	}
+	require.Equal(t, H+1, p1xReadHead(t, target).chainHead, "no block appended")
 }

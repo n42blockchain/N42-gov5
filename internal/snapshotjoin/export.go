@@ -382,6 +382,24 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 			return nil, err
 		}
 	}
+	// The staged files are checked against the digests the stage recorded
+	// before any of them is linked into the bundle: a damaged stage never
+	// reaches dir.
+	verified := map[string]string{}
+	for _, name := range []string{FileHeader, FileBlock, FileState, FileQMDB} {
+		want, ok := st.Files[name]
+		if !ok {
+			return nil, fmt.Errorf("%s: the stage records no sha256 for it", name)
+		}
+		d, err := fileDigest(filepath.Join(stage, name))
+		if err != nil {
+			return nil, err
+		}
+		if d != want {
+			return nil, fmt.Errorf("%s: sha256 %s, the staged state recorded %s (damaged stage)", name, d, want)
+		}
+		verified[name] = d
+	}
 	for _, name := range []string{FileHeader, FileBlock, FileState, FileQMDB} {
 		if err := place(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
 			return nil, err
@@ -408,6 +426,12 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		Files:         map[string]string{},
 	}
 	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock} {
+		// A hard link is the verified staged file itself; a copy is hashed
+		// again.
+		if d, ok := verified[name]; ok && sameFile(filepath.Join(stage, name), filepath.Join(dir, name)) {
+			m.Files[name] = d
+			continue
+		}
 		d, err := fileDigest(filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
@@ -478,6 +502,21 @@ func linkOrCopy(from, to string) error {
 }
 
 // syncDir fsyncs a directory so the names in it are durable.
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(fa, fb)
+}
+
+// SyncDir fsyncs dir, making the entries created in it durable.
+func SyncDir(dir string) error { return syncDir(dir) }
+
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
