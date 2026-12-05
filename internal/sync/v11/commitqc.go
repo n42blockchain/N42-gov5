@@ -55,13 +55,22 @@ func (s TxCommitQCSource) CanonicalHeader(n uint64) *block.Header {
 	}
 	return rawdb.ReadHeader(s.Tx, h, n)
 }
+
+// LastCommittedQC is the highest-view commit QC this node recorded: a
+// member's from its consensus record, a keyless follower's from the record
+// DecideFollower keeps next to it (hotstuff.SaveFollowerCommitQC). The caller
+// still checks that the QC names a canonical, committed block.
 func (s TxCommitQCSource) LastCommittedQC() *hotstuff.QuorumCertificate {
-	st, err := hotstuff.LoadConsensusState(s.Tx)
-	if err != nil || st == nil || st.LastCommittedQC.View == 0 {
-		return nil
+	var best *hotstuff.QuorumCertificate
+	if st, err := hotstuff.LoadConsensusState(s.Tx); err == nil && st != nil && st.LastCommittedQC.View != 0 {
+		qc := st.LastCommittedQC.Clone()
+		best = &qc
 	}
-	qc := st.LastCommittedQC.Clone()
-	return &qc
+	if qc, err := hotstuff.LoadFollowerCommitQC(s.Tx); err == nil && qc != nil && qc.View != 0 &&
+		(best == nil || qc.View > best.View) {
+		best = qc
+	}
+	return best
 }
 
 // ServeCommitQC answers one commit_qc/1 request: a SUCCESS payload, or an
