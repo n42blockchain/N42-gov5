@@ -14,6 +14,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -59,6 +60,7 @@ type DecideFollowerP2P interface {
 
 type decidePending struct {
 	view  ViewNumber
+	qc    *QuorumCertificate // the verified CommitQC, recorded with the commit
 	since time.Time
 	asked time.Time // last catch-up request for this block
 }
@@ -175,15 +177,23 @@ func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
 	if decide.CommitQC.SignerCount() < f.set.QuorumSize() {
 		return fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", decide.CommitQC.SignerCount(), f.set.QuorumSize())
 	}
-	f.commit(decide.View, decide.BlockHash)
+	qc := decide.CommitQC.Clone()
+	f.commit(decide.View, decide.BlockHash, &qc)
 	return nil
 }
 
 // commit canonicalizes hash; a block not yet imported or applied is kept for
 // the retry loop. A commit that conflicts with the committed chain is logged
-// and dropped: the canonical rows were not rewritten.
-func (f *DecideFollower) commit(view ViewNumber, hash types.Hash) {
-	err := f.chain.CommitToCanonical(hash)
+// and dropped: the canonical rows were not rewritten. When the chain commits
+// with a hook, the verified CommitQC is recorded in the same transaction
+// (SaveFollowerCommitQC), so the follower can serve commit_qc/1 for its tip.
+func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCertificate) {
+	var err error
+	if cw, ok := f.chain.(CanonicalCommitterWithTx); ok && qc != nil {
+		err = cw.CommitToCanonicalWith(hash, func(tx kv.RwTx) error { return SaveFollowerCommitQC(tx, qc) })
+	} else {
+		err = f.chain.CommitToCanonical(hash)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var ce *consensus.ConflictingCommitError
@@ -202,7 +212,7 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash) {
 			if len(f.pending) >= decideFollowerMaxPending {
 				f.dropOldestLocked()
 			}
-			p = decidePending{view: view, since: now}
+			p = decidePending{view: view, qc: qc, since: now}
 			log.Debug("hotstuff: follower commit deferred", "view", view, "hash", hash, "err", err)
 		}
 		if f.catchUp != nil && now.Sub(p.asked) >= decideFollowerAskEvery {
@@ -231,6 +241,7 @@ func (f *DecideFollower) retryPending() {
 	type item struct {
 		hash types.Hash
 		view ViewNumber
+		qc   *QuorumCertificate
 	}
 	items := make([]item, 0, len(f.pending))
 	now := time.Now()
@@ -239,7 +250,7 @@ func (f *DecideFollower) retryPending() {
 			delete(f.pending, h)
 			continue
 		}
-		items = append(items, item{h, p.view})
+		items = append(items, item{h, p.view, p.qc})
 	}
 	f.mu.Unlock()
 	for i := 1; i < len(items); i++ {
@@ -248,7 +259,7 @@ func (f *DecideFollower) retryPending() {
 		}
 	}
 	for _, it := range items {
-		f.commit(it.view, it.hash)
+		f.commit(it.view, it.hash, it.qc)
 	}
 }
 
