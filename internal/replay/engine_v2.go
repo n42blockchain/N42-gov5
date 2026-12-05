@@ -355,6 +355,16 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		return nil, fmt.Errorf("replay-v2: read resume point: %w", err)
 	}
 
+	// A target that ends in a tail block (--p1-tail-bundle) is never
+	// signed on again: refuse anything that would append a block.
+	firstBlock := e.cfg.FromBlock
+	if resumeBlock > 0 && resumeBlock >= firstBlock {
+		firstBlock = resumeBlock + 1
+	}
+	if err := e.p1TailRefuseSigning(ctx, firstBlock <= e.cfg.ToBlock); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+
 	repairResume := resumeBlock
 	if e.profile1() {
 		newExt, err := e.p1ExtendPrepare(ctx, resumeBlock)
