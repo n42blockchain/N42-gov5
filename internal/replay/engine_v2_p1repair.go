@@ -228,7 +228,7 @@ func (e *EngineV2) p1RepairOpen(resumeBlock uint64) error {
 // p1RepairFlush writes the accumulated delta; called after each committed
 // batch so a resumed pass continues from what the target holds.
 func (e *EngineV2) p1RepairFlush() error {
-	if e.p1Repair == nil {
+	if e.p1Repair == nil || e.cfg.Profile1RepairOut == "" {
 		return nil
 	}
 	if err := WriteP1AllocDelta(e.cfg.Profile1RepairOut, e.p1Repair); err != nil {

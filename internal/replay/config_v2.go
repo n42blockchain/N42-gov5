@@ -125,6 +125,14 @@ type ConfigV2 struct {
 	// (Profile1PreludeKey), then the range replays unchanged.
 	Profile1Extend        bool
 	Profile1ExtendCredits []*P1AllocDelta
+	// Profile1ProbeOut is where an extension probe (Profile1Extend with
+	// Profile1RepairOut, on a copy of the target) writes its result once
+	// its range is replayed (P1ProbeResult). Profile1ExtendProbe is the
+	// result an append (Profile1Extend without Profile1RepairOut) must
+	// match: same range, source, rules, credit set and transfers, no new
+	// credits; the append's head must reach the probe's head hash.
+	Profile1ProbeOut    string
+	Profile1ExtendProbe *P1ProbeResult
 }
 
 // DefaultConfigV2 returns a ConfigV2 with sensible defaults.

@@ -231,6 +231,8 @@ type p1xRun struct {
 	ctx       context.Context
 	txRules   bool   // --p1-source-tx-rules (the genesis config stands in for --chain)
 	gapMax    uint64 // overrides the gap cap when non-zero
+	probeOut  string // --p1-probe-out
+	probe     *P1ProbeResult
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -256,6 +258,8 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.Profile1Extend = r.extend
 	cfg.Profile1ExtendCredits = r.credits
 	cfg.Profile1RepairOut = r.repairOut
+	cfg.Profile1ProbeOut = r.probeOut
+	cfg.Profile1ExtendProbe = r.probe
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
@@ -273,6 +277,21 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 		ctx = context.Background()
 	}
 	return e.Run(ctx)
+}
+
+// probe runs an extension probe to source block to with credits on a copy
+// of base and returns its result and the credits it found.
+func (env *p1xEnv) probe(t *testing.T, base string, to uint64, credits []*P1AllocDelta) (*P1ProbeResult, *P1AllocDelta) {
+	t.Helper()
+	dir := t.TempDir()
+	out, rep := filepath.Join(dir, "probe.json"), filepath.Join(dir, "credits.json")
+	_, err := env.run(t, p1xRun{dst: p1xCopy(t, base), to: to, extend: true, credits: credits, repairOut: rep, probeOut: out})
+	require.NoError(t, err)
+	r, err := ReadP1ProbeResult(out)
+	require.NoError(t, err)
+	d, err := ReadP1AllocDelta(rep)
+	require.NoError(t, err)
+	return r, d
 }
 
 // p1xHead is what a test reads back from a target.
@@ -430,8 +449,17 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	// Probe 1 on a copy: rewards only, the repair pass records the credits.
 	probe1 := p1xCopy(t, target)
 	credits1 := filepath.Join(t.TempDir(), "credits-7-12.json")
-	st, err := env.run(t, p1xRun{dst: probe1, to: 12, extend: true, repairOut: credits1})
+	probeOut1 := filepath.Join(t.TempDir(), "probe-7-12.json")
+	// A probe needs --p1-probe-out.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true, repairOut: credits1})
+	require.ErrorContains(t, err, "needs --p1-probe-out")
+	st, err := env.run(t, p1xRun{dst: probe1, to: 12, extend: true, repairOut: credits1, probeOut: probeOut1})
 	require.NoError(t, err)
+	r1, err := ReadP1ProbeResult(probeOut1)
+	require.NoError(t, err)
+	require.Equal(t, 1, r1.NewCreditAddresses)
+	require.Equal(t, "1", r1.NewCreditWei)
+	require.Equal(t, P1CreditsDigest(), r1.CreditsDigest)
 	c1, err := ReadP1AllocDelta(credits1)
 	require.NoError(t, err)
 	require.Len(t, c1.Entries, 1)
@@ -443,15 +471,42 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	// Probe 2 on a fresh copy with the credits: no new credit.
 	probe2 := p1xCopy(t, target)
 	credits2 := filepath.Join(t.TempDir(), "credits-7-12-b.json")
-	_, err = env.run(t, p1xRun{dst: probe2, to: 12, extend: true, credits: []*P1AllocDelta{c1}, repairOut: credits2})
+	probeOut2 := filepath.Join(t.TempDir(), "probe-7-12-b.json")
+	_, err = env.run(t, p1xRun{dst: probe2, to: 12, extend: true, credits: []*P1AllocDelta{c1}, repairOut: credits2, probeOut: probeOut2})
 	require.NoError(t, err)
 	c2, err := ReadP1AllocDelta(credits2)
 	require.NoError(t, err)
 	require.Empty(t, c2.Entries)
 	hp2 := p1xReadHead(t, probe2)
+	r2, err := ReadP1ProbeResult(probeOut2)
+	require.NoError(t, err)
+	require.Zero(t, r2.NewCreditAddresses)
+	require.Equal(t, hp2.hash, r2.HeadHash)
+	require.Equal(t, hp2.chainHead, r2.HeadNumber)
+	require.Equal(t, hp2.root, r2.StateRoot)
+	require.Equal(t, h0.hash, r2.HeadHashBefore)
+	require.Equal(t, P1CreditsDigest(c1), r2.CreditsDigest)
+	// A probe copy is no target: a plain run on it is refused.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, probe2), to: 12})
+	require.ErrorContains(t, err, "probe copy")
+
+	// The append is bound to a probe: none, one that found credits, or
+	// one with another credit set is refused before anything is written.
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{c1}})
+	require.ErrorContains(t, err, "needs --p1-extend-probe")
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, probe: r1})
+	require.ErrorContains(t, err, "the probe found 1 new credits")
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, probe: r2})
+	require.ErrorContains(t, err, "another credit set")
+	other := NewP1AllocDelta()
+	other.AddPrecreate(env.src.fresh, 9)
+	other.AddPrecreate(types.Address{0xf2}, 9)
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{other}, probe: r2})
+	require.ErrorContains(t, err, "another credit set")
+	require.Equal(t, h0, p1xReadHead(t, target))
 
 	// The real append.
-	st, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{c1}})
+	st, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{c1}, probe: r2})
 	require.NoError(t, err)
 	h1 := p1xReadHead(t, target)
 	require.EqualValues(t, 12, h1.srcHeight)
@@ -486,6 +541,13 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.Equal(t, h0.root, m.StateRootBefore)
 	require.Equal(t, h1.hash, m.HeadHashAfter)
 	require.Equal(t, h1.root, m.StateRootAfter)
+	// Bound to the probe; the post-append probe found nothing.
+	require.Equal(t, P1ExtensionModeAppend, m.Mode)
+	require.Equal(t, r2.CreditsDigest, m.CreditsDigest)
+	require.Equal(t, r2.HeadHash, m.ExpectedHeadHash)
+	require.Equal(t, r2.HeadNumber, m.ExpectedHeadNumber)
+	require.Zero(t, m.PostAppendNewCredits)
+	require.True(t, m.Complete)
 	require.NotEqual(t, types.Hash{}, m.StateRootBefore)
 	require.NotEqual(t, m.StateRootBefore, m.StateRootAfter)
 	require.Equal(t, 3, m.Transfers)
@@ -536,15 +598,17 @@ func TestP1ExtensionResumesAfterInterrupt(t *testing.T) {
 	require.NoError(t, err)
 	credits := NewP1AllocDelta()
 	credits.AddPrecreate(env.src.fresh, 9)
+	pr, found := env.probe(t, target, 12, []*P1AllocDelta{credits})
+	require.Empty(t, found.Entries)
 
 	whole := p1xCopy(t, target)
-	_, err = env.run(t, p1xRun{dst: whole, to: 12, extend: true, credits: []*P1AllocDelta{credits}})
+	_, err = env.run(t, p1xRun{dst: whole, to: 12, extend: true, credits: []*P1AllocDelta{credits}, probe: pr})
 	require.NoError(t, err)
 	want := p1xReadHead(t, whole)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{credits}, batch: 2, ctx: ctx,
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{credits}, probe: pr, batch: 2, ctx: ctx,
 		progress: func(uint64, uint64, float64) { cancel() }})
 	require.ErrorIs(t, err, context.Canceled)
 	mid := p1xReadHead(t, target)
@@ -556,6 +620,10 @@ func TestP1ExtensionResumesAfterInterrupt(t *testing.T) {
 	// Other credits than the recorded extension: refused.
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true})
 	require.ErrorContains(t, err, "differ from the extension")
+	// A resume as a probe of the appended extension: refused.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, target), to: 12, extend: true, credits: []*P1AllocDelta{credits},
+		repairOut: filepath.Join(t.TempDir(), "c.json"), probeOut: filepath.Join(t.TempDir(), "p.json")})
+	require.Error(t, err)
 	// A plain resume inside the funded head works too, but here: same flags.
 	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{credits}, batch: 2})
 	require.NoError(t, err)
@@ -578,7 +646,8 @@ func TestP1ExtensionRefusals(t *testing.T) {
 	require.NoError(t, err)
 	h0 := p1xReadHead(t, target)
 
-	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true})
+	dummy := &P1ProbeResult{}
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, probe: dummy})
 	require.ErrorContains(t, err, "nothing written")
 	require.Equal(t, h0, p1xReadHead(t, target))
 	_, err = os.Stat(filepath.Join(target, "stats.7-12.json"))
@@ -587,14 +656,14 @@ func TestP1ExtensionRefusals(t *testing.T) {
 	// Another validator set: another genesis.
 	other := p1xGenesis(t, p1xKeys(t, "n42-replay-p1x-other"), crypto.PubkeyToAddress(env.funder.PublicKey),
 		p1xEth(1000), map[types.Address]*uint256.Int{env.src.addrA: p1xEth(100), env.src.addrB: p1xEth(100)})
-	_, err = env.run(t, p1xRun{dst: target, g: other, to: 12, extend: true})
+	_, err = env.run(t, p1xRun{dst: target, g: other, to: 12, extend: true, probe: dummy})
 	require.Error(t, err)
 	require.Equal(t, h0, p1xReadHead(t, target))
 
 	// The same validators with another alloc: refused by the genesis check.
 	richer := p1xGenesis(t, env.sks, crypto.PubkeyToAddress(env.funder.PublicKey),
 		p1xEth(1000), map[types.Address]*uint256.Int{env.src.addrA: p1xEth(100), env.src.addrB: p1xEth(100)})
-	_, err = env.run(t, p1xRun{dst: target, g: richer, to: 12, extend: true})
+	_, err = env.run(t, p1xRun{dst: target, g: richer, to: 12, extend: true, probe: dummy})
 	require.ErrorContains(t, err, "is not the --p1-genesis")
 	require.Equal(t, h0, p1xReadHead(t, target))
 
@@ -618,6 +687,8 @@ func TestP1ExtensionCompletesAfterCrash(t *testing.T) {
 	require.NoError(t, err)
 	credits := NewP1AllocDelta()
 	credits.AddPrecreate(env.src.fresh, 9)
+	pr12, _ := env.probe(t, base, 12, []*P1AllocDelta{credits})
+	pr10, _ := env.probe(t, base, 10, []*P1AllocDelta{credits})
 	manifest := func(dir string) string { return filepath.Join(dir, "p1-extension-7-12.json") }
 	readRec := func(dir string) P1ExtensionManifest {
 		var m P1ExtensionManifest
@@ -628,7 +699,7 @@ func TestP1ExtensionCompletesAfterCrash(t *testing.T) {
 	crash := func(dir string) {
 		p1ExtendBeforeComplete = func() error { return fmt.Errorf("crash before the manifest") }
 		defer func() { p1ExtendBeforeComplete = nil }()
-		_, err := env.run(t, p1xRun{dst: dir, to: 12, extend: true, credits: []*P1AllocDelta{credits}})
+		_, err := env.run(t, p1xRun{dst: dir, to: 12, extend: true, credits: []*P1AllocDelta{credits}, probe: pr12})
 		require.ErrorContains(t, err, "crash before the manifest")
 		require.EqualValues(t, 12, p1xReadHead(t, dir).srcHeight)
 		require.False(t, readRec(dir).Complete)
@@ -681,11 +752,12 @@ func TestP1ExtensionCompletesAfterCrash(t *testing.T) {
 	// marked complete completes it first.
 	next := p1xCopy(t, base)
 	p1ExtendBeforeComplete = func() error { return fmt.Errorf("crash before the manifest") }
-	_, err = env.run(t, p1xRun{dst: next, to: 10, extend: true, credits: []*P1AllocDelta{credits}})
+	_, err = env.run(t, p1xRun{dst: next, to: 10, extend: true, credits: []*P1AllocDelta{credits}, probe: pr10})
 	p1ExtendBeforeComplete = nil
 	require.ErrorContains(t, err, "crash before the manifest")
 	require.False(t, readRec(next).Complete)
-	_, err = env.run(t, p1xRun{dst: next, to: 12, extend: true})
+	prNext, _ := env.probe(t, next, 12, nil)
+	_, err = env.run(t, p1xRun{dst: next, to: 12, extend: true, probe: prNext})
 	require.NoError(t, err)
 	_, err = os.Stat(filepath.Join(next, "p1-extension-7-10.json"))
 	require.NoError(t, err)
@@ -731,6 +803,8 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	credits := NewP1AllocDelta()
 	credits.AddPrecreate(env.src.fresh, 9)
 	cr := []*P1AllocDelta{credits}
+	pr10, _ := env.probe(t, base, 10, cr)
+	pr12, _ := env.probe(t, base, 12, cr)
 
 	// Other rules than the first run's on a new extension: refused.
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 10, extend: true, credits: cr, txRules: true})
@@ -743,7 +817,7 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 
 	// An extension 7..10 records its rules, genesis and source hashes.
 	ext := p1xCopy(t, base)
-	_, err = env.run(t, p1xRun{dst: ext, to: 10, extend: true, credits: cr})
+	_, err = env.run(t, p1xRun{dst: ext, to: 10, extend: true, credits: cr, probe: pr10})
 	require.NoError(t, err)
 	var rec P1ExtensionManifest
 	require.NoError(t, json.Unmarshal(p1xReadHead(t, ext).ext, &rec))
@@ -769,14 +843,15 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true, txRules: true})
 	require.ErrorContains(t, err, "rules differ")
 	// Unchanged, the next extension goes through.
-	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true})
+	prExt, _ := env.probe(t, ext, 12, nil)
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true, probe: prExt})
 	require.NoError(t, err)
 
 	// A resumed extension checks its record too.
 	mid := p1xCopy(t, base)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, batch: 2, ctx: ctx,
+	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, probe: pr12, batch: 2, ctx: ctx,
 		progress: func(uint64, uint64, float64) { cancel() }})
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, extend: true, credits: cr, batch: 2, txRules: true})
@@ -793,4 +868,95 @@ func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
 	require.ErrorContains(t, err, "the record has")
 	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, batch: 2})
 	require.NoError(t, err)
+}
+
+// TestP1ExtensionAppendMustMatchProbe: an append is complete only at the
+// probe's head hash and when the post-append probe found nothing; else the
+// record stays incomplete, no manifest is written and every rerun fails.
+func TestP1ExtensionAppendMustMatchProbe(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	credits := NewP1AllocDelta()
+	credits.AddPrecreate(env.src.fresh, 9)
+	cr := []*P1AllocDelta{credits}
+	incomplete := func(dir string) {
+		var m P1ExtensionManifest
+		require.NoError(t, json.Unmarshal(p1xReadHead(t, dir).ext, &m))
+		require.False(t, m.Complete)
+		_, err := os.Stat(filepath.Join(dir, "p1-extension-7-12.json"))
+		require.True(t, os.IsNotExist(err))
+	}
+
+	// A probe result whose head is not the head the append reaches.
+	pr, _ := env.probe(t, base, 12, cr)
+	wrongHead := *pr
+	wrongHead.HeadHash[0] ^= 1
+	dst := p1xCopy(t, base)
+	_, err = env.run(t, p1xRun{dst: dst, to: 12, extend: true, credits: cr, probe: &wrongHead})
+	require.ErrorContains(t, err, "the probe expected")
+	incomplete(dst)
+	_, err = env.run(t, p1xRun{dst: dst, to: 12, extend: true, credits: cr})
+	require.ErrorContains(t, err, "the probe expected")
+	_, err = env.run(t, p1xRun{dst: dst, to: 12})
+	require.ErrorContains(t, err, "the probe expected")
+	incomplete(dst)
+
+	// A forged probe result that hides its credits: the append without
+	// them leaves a transfer a repair pass would credit, and the
+	// post-append probe finds it.
+	pr0, found := env.probe(t, base, 12, nil)
+	require.Len(t, found.Entries, 1)
+	forged := *pr0
+	forged.NewCreditAddresses, forged.NewCreditWei = 0, "0"
+	dst = p1xCopy(t, base)
+	_, err = env.run(t, p1xRun{dst: dst, to: 12, extend: true, probe: &forged})
+	require.ErrorContains(t, err, "the post-append probe found 1 transactions")
+	incomplete(dst)
+	_, err = env.run(t, p1xRun{dst: dst, to: 12})
+	require.ErrorContains(t, err, "post-append probe")
+	// A new extension on it is refused too (the source ends at 12; the
+	// previous extension cannot complete).
+	_, err = env.run(t, p1xRun{dst: dst, to: 12, extend: true})
+	require.Error(t, err)
+
+	// A probe from another head (made before an earlier extension) does
+	// not bind an append on the moved target.
+	moved := p1xCopy(t, base)
+	pr10, _ := env.probe(t, base, 10, cr)
+	_, err = env.run(t, p1xRun{dst: moved, to: 10, extend: true, credits: cr, probe: pr10})
+	require.NoError(t, err)
+	stale, _ := env.probe(t, base, 12, cr)
+	stale.From, stale.SourceFromHash = 10, env.src.hashes[10]
+	_, err = env.run(t, p1xRun{dst: moved, to: 12, extend: true, probe: stale})
+	require.ErrorContains(t, err, "is not this target's head")
+}
+
+func TestCheckP1ExtendFlags(t *testing.T) {
+	ok := []ConfigV2{
+		{},
+		{Profile1Extend: true},
+		{Profile1Extend: true, Profile1RepairOut: "c.json", Profile1ProbeOut: "p.json"},
+		{Profile1Extend: true, Profile1ExtendProbe: &P1ProbeResult{}},
+	}
+	for i, c := range ok {
+		require.NoError(t, CheckP1ExtendFlags(&c), "case %d", i)
+	}
+	bad := []ConfigV2{
+		{Profile1ProbeOut: "p.json"},
+		{Profile1Extend: true, Profile1ProbeOut: "p.json"},
+		{Profile1Extend: true, Profile1RepairOut: "c.json", Profile1ProbeOut: "c.json"},
+		{Profile1ExtendProbe: &P1ProbeResult{}},
+		{Profile1Extend: true, Profile1RepairOut: "c.json", Profile1ExtendProbe: &P1ProbeResult{}},
+	}
+	for i, c := range bad {
+		require.Error(t, CheckP1ExtendFlags(&c), "case %d", i)
+	}
+	a, b := NewP1AllocDelta(), NewP1AllocDelta()
+	a.AddPrecreate(types.Address{1}, 3)
+	b.AddPrecreate(types.Address{1}, 4)
+	require.Equal(t, P1CreditsDigest(a), P1CreditsDigest(NewP1AllocDelta(), a))
+	require.NotEqual(t, P1CreditsDigest(a), P1CreditsDigest(a, b)) // 2 wei
+	require.NotEqual(t, P1CreditsDigest(), P1CreditsDigest(a))
 }

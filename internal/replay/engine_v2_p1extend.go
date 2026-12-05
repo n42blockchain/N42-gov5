@@ -63,7 +63,140 @@ var (
 	// p1RulesKey (QMDBMeta): the P1Rules JSON a reserve-mode target is
 	// built with (first run, or the first extension of an older target).
 	p1RulesKey = []byte("replay_p1_rules")
+	// p1ExtCheckKey (QMDBMeta): what the post-append probe of the last
+	// extension counted so far (transactions a repair pass would credit),
+	// 8 bytes, written with each batch of an append.
+	p1ExtCheckKey = []byte("replay_p1_ext_check")
 )
+
+// Extension modes: a probe runs on a copy of the target with the repair
+// pass on (--p1-repair-out) and writes a P1ProbeResult; an append runs on
+// the target itself and must match a probe result.
+const (
+	P1ExtensionModeProbe  = "probe"
+	P1ExtensionModeAppend = "append"
+)
+
+// P1ProbeResultVersion is the format version of the probe result file.
+const P1ProbeResultVersion = 1
+
+// P1ProbeResult is what an extension probe writes (--p1-probe-out) and an
+// append takes (--p1-extend-probe). The append refuses another range,
+// source, genesis, rules, head before, credit set or transfer set, and a
+// probe that found new credits; its head after the range must be HeadHash.
+type P1ProbeResult struct {
+	Version        int        `json:"version"`
+	From           uint64     `json:"from"`
+	To             uint64     `json:"to"`
+	SourceFromHash types.Hash `json:"sourceFromHash"`
+	SourceHeadHash types.Hash `json:"sourceHeadHash"`
+	GenesisHash    types.Hash `json:"genesisHash"`
+	Rules          P1Rules    `json:"rules"`
+	HeadHashBefore types.Hash `json:"headHashBefore"`
+	// CreditsDigest is P1CreditsDigest of the --p1-extend-credits the
+	// probe ran with; ExtensionDigest the digest of its extension
+	// transfers (P1ExtensionDigest).
+	CreditsDigest   types.Hash `json:"creditsDigest"`
+	ExtensionDigest types.Hash `json:"extensionDigest"`
+	// NewCreditAddresses and NewCreditWei are what the probe's repair
+	// pass recorded (its --p1-repair-out file); an append needs 0.
+	NewCreditAddresses int    `json:"newCreditAddresses"`
+	NewCreditWei       string `json:"newCreditWei"`
+	// HeadNumber, HeadHash and StateRoot are the probe's replay head after
+	// source block To: the head an append with the same inputs reaches.
+	HeadNumber  uint64     `json:"headNumber"`
+	HeadHash    types.Hash `json:"headHash"`
+	StateRoot   types.Hash `json:"stateRoot"`
+	ToolVersion string     `json:"toolVersion"`
+	ToolCommit  string     `json:"toolCommit"`
+}
+
+// ReadP1ProbeResult reads a probe result file.
+func ReadP1ProbeResult(path string) (*P1ProbeResult, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	r := new(P1ProbeResult)
+	if err := json.Unmarshal(b, r); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if r.Version != P1ProbeResultVersion {
+		return nil, fmt.Errorf("%s: probe result format %d, want %d", path, r.Version, P1ProbeResultVersion)
+	}
+	return r, nil
+}
+
+// P1CreditsDigest binds a credit set: the deltas summed per address
+// (precreate flags or-ed), sorted by address, each as address, 32-byte
+// wei and a precreate byte.
+func P1CreditsDigest(deltas ...*P1AllocDelta) types.Hash {
+	sum := map[types.Address]*P1DeltaEntry{}
+	for _, d := range deltas {
+		for a, en := range d.Entries {
+			c := sum[a]
+			if c == nil {
+				c = &P1DeltaEntry{Address: a}
+				sum[a] = c
+			}
+			c.Wei.Add(&c.Wei, &en.Wei)
+			c.Precreate = c.Precreate || en.Precreate
+		}
+	}
+	addrs := make([]types.Address, 0, len(sum))
+	for a, c := range sum {
+		if !c.Wei.IsZero() || c.Precreate {
+			addrs = append(addrs, a)
+		}
+	}
+	sort.Slice(addrs, func(i, j int) bool { return strings.Compare(string(addrs[i][:]), string(addrs[j][:])) < 0 })
+	buf := make([]byte, 0, len(addrs)*53)
+	for _, a := range addrs {
+		c := sum[a]
+		w := c.Wei.Bytes32()
+		buf = append(buf, a[:]...)
+		buf = append(buf, w[:]...)
+		if c.Precreate {
+			buf = append(buf, 1)
+		} else {
+			buf = append(buf, 0)
+		}
+	}
+	return crypto.Keccak256Hash(buf)
+}
+
+// p1RunMode is the mode of this run's extension: a probe when the repair
+// pass is on.
+func (e *EngineV2) p1RunMode() string {
+	if e.cfg.Profile1RepairOut != "" {
+		return P1ExtensionModeProbe
+	}
+	return P1ExtensionModeAppend
+}
+
+// p1CheckProbe matches the append plan m against the probe result r.
+func p1CheckProbe(r *P1ProbeResult, m *P1ExtensionManifest) error {
+	what := fmt.Sprintf("--p1-extend-probe (%d..%d)", r.From+1, r.To)
+	switch {
+	case r.From != m.From || r.To != m.To:
+		return fmt.Errorf("%s: this run extends %d..%d", what, m.From+1, m.To)
+	case r.NewCreditAddresses != 0:
+		return fmt.Errorf("%s: the probe found %d new credits (%s wei); add its --p1-repair-out file to --p1-extend-credits and probe again", what, r.NewCreditAddresses, r.NewCreditWei)
+	case r.SourceFromHash != m.SourceFromHash || r.SourceHeadHash != m.SourceHeadHash:
+		return fmt.Errorf("%s: the probe ran on another source chain", what)
+	case r.GenesisHash != m.GenesisHash:
+		return fmt.Errorf("%s: the probe ran on another genesis", what)
+	case r.Rules != m.Rules:
+		return fmt.Errorf("%s: the probe ran with other rules", what)
+	case r.HeadHashBefore != m.HeadHashBefore:
+		return fmt.Errorf("%s: the probe ran on a copy whose head %x is not this target's head %x", what, r.HeadHashBefore[:8], m.HeadHashBefore[:8])
+	case r.CreditsDigest != m.CreditsDigest:
+		return fmt.Errorf("%s: the probe ran with another credit set (pass the same --p1-extend-credits files)", what)
+	case r.ExtensionDigest != m.Digest:
+		return fmt.Errorf("%s: the probe's extension transfers differ from this run's (funder, nonce, fee cap or amounts)", what)
+	}
+	return nil
+}
 
 // P1Rules are the run settings that decide the replayed blocks beyond the
 // genesis: every run on a reserve-mode target must use the same ones.
@@ -264,6 +397,18 @@ type P1ExtensionManifest struct {
 	GenesisHash    types.Hash `json:"genesisHash"`
 	SourceFromHash types.Hash `json:"sourceFromHash"`
 	Rules          P1Rules    `json:"rules"`
+	// Mode is P1ExtensionModeProbe or P1ExtensionModeAppend;
+	// CreditsDigest is P1CreditsDigest of the run's credit set.
+	Mode          string     `json:"mode"`
+	CreditsDigest types.Hash `json:"creditsDigest"`
+	// ExpectedHeadNumber and ExpectedHeadHash (append) are the probe's
+	// head after the range; completion requires the append to reach it.
+	ExpectedHeadNumber uint64     `json:"expectedHeadNumber,omitempty"`
+	ExpectedHeadHash   types.Hash `json:"expectedHeadHash"`
+	// PostAppendNewCredits (append) is what the post-append probe found:
+	// the transactions of the range a repair pass would have credited,
+	// counted while the append ran. Completion requires 0.
+	PostAppendNewCredits uint64 `json:"postAppendNewCredits"`
 	// Complete is set in the target's record, in the same transaction as
 	// the after fields, once the range is replayed; the manifest files are
 	// written from the complete record only.
@@ -397,6 +542,9 @@ func P1SourceRewards(srcTx kv.Tx, from, to uint64) (*P1AllocDelta, error) {
 // with --p1-extend plans the extension (new) or checks the recorded one
 // (an interrupted extension run resumed). newExt reports a new extension.
 func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (newExt bool, err error) {
+	if err := CheckP1ExtendFlags(&e.cfg); err != nil {
+		return false, err
+	}
 	var fundedTo uint64
 	var last *P1ExtensionManifest
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
@@ -440,6 +588,12 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if last != nil && last.To == fundedTo && resumeBlock > last.From {
 			// A run inside or at the end of the last extension, without
 			// --p1-extend: its blocks are written; the run completes it.
+			if last.Mode != P1ExtensionModeAppend {
+				return false, fmt.Errorf("the target is a probe copy (extension %d..%d); resume it with the probe command", last.From+1, last.To)
+			}
+			if e.cfg.Profile1RepairOut != "" && resumeBlock < last.To {
+				return false, fmt.Errorf("--p1-repair-out inside the appended extension %d..%d; probe on a copy of the target before the append", last.From+1, last.To)
+			}
 			if err := e.p1CheckRecord(ctx, last, true); err != nil {
 				return false, err
 			}
@@ -467,6 +621,16 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if err := e.p1CheckRecord(ctx, last, true); err != nil {
 			return false, fmt.Errorf("--p1-extend: %w", err)
 		}
+		if mode := e.p1RunMode(); mode != last.Mode {
+			return false, fmt.Errorf("--p1-extend: the extension %d..%d is a%s %s, this run is a%s %s (--p1-repair-out)",
+				last.From+1, last.To, p1Article(last.Mode), last.Mode, p1Article(mode), mode)
+		}
+		if err := e.p1CheckModeFlags(); err != nil {
+			return false, err
+		}
+		if r := e.cfg.Profile1ExtendProbe; r != nil && (r.HeadHash != last.ExpectedHeadHash || r.ExtensionDigest != last.Digest) {
+			return false, fmt.Errorf("--p1-extend-probe: not the probe the extension %d..%d was appended with", last.From+1, last.To)
+		}
 		e.p1ExtManifest = last
 		return false, nil
 	}
@@ -479,6 +643,9 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if last.To != fundedTo {
 			return false, fmt.Errorf("--p1-extend: the previous extension ends at source block %d, the funded head is %d", last.To, fundedTo)
 		}
+		if last.Mode != P1ExtensionModeAppend {
+			return false, fmt.Errorf("--p1-extend: the target is a probe copy (extension %d..%d); extend the real target", last.From+1, last.To)
+		}
 		if err := e.p1CheckRecord(ctx, last, true); err != nil {
 			return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
 		}
@@ -490,12 +657,68 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 			}
 		}
 	}
+	if err := e.p1CheckModeFlags(); err != nil {
+		return false, err
+	}
+	if e.p1RunMode() == P1ExtensionModeAppend && e.cfg.Profile1ExtendProbe == nil {
+		return false, errors.New("--p1-extend: an append needs --p1-extend-probe, the result of a probe (--p1-repair-out --p1-probe-out on a copy of the target) with the same credits that found no new credit")
+	}
 	plan, err := e.p1ExtendPlan(ctx, fundedTo, to)
 	if err != nil {
 		return false, err
 	}
+	if plan.manifest.Mode == P1ExtensionModeAppend {
+		r := e.cfg.Profile1ExtendProbe
+		if err := p1CheckProbe(r, plan.manifest); err != nil {
+			return false, err
+		}
+		plan.manifest.ExpectedHeadNumber, plan.manifest.ExpectedHeadHash = r.HeadNumber, r.HeadHash
+	}
 	e.p1Ext, e.p1ExtManifest = plan, plan.manifest
 	return true, nil
+}
+
+// CheckP1ExtendFlags checks the extension flags of a profile-1 run before
+// it opens anything: --p1-probe-out is for a probe (--p1-extend with
+// --p1-repair-out), --p1-extend-probe for an append (--p1-extend without
+// --p1-repair-out).
+func CheckP1ExtendFlags(cfg *ConfigV2) error {
+	probe := cfg.Profile1RepairOut != ""
+	switch {
+	case cfg.Profile1ProbeOut != "" && (!cfg.Profile1Extend || !probe):
+		return errors.New("--p1-probe-out needs --p1-extend and --p1-repair-out (a probe on a copy of the target)")
+	case cfg.Profile1ExtendProbe != nil && (!cfg.Profile1Extend || probe):
+		return errors.New("--p1-extend-probe needs --p1-extend without --p1-repair-out (the append)")
+	case cfg.Profile1ProbeOut != "" && cfg.Profile1ProbeOut == cfg.Profile1RepairOut:
+		return errors.New("--p1-probe-out and --p1-repair-out must be different files")
+	}
+	return nil
+}
+
+// p1CheckModeFlags checks the flags of this run's mode: a probe writes a
+// result (--p1-probe-out) and takes none; an append takes one
+// (--p1-extend-probe, needed for a new append) and writes none.
+func (e *EngineV2) p1CheckModeFlags() error {
+	if e.p1RunMode() == P1ExtensionModeProbe {
+		if e.cfg.Profile1ProbeOut == "" {
+			return errors.New("--p1-extend with --p1-repair-out is a probe and needs --p1-probe-out")
+		}
+		if e.cfg.Profile1ExtendProbe != nil {
+			return errors.New("--p1-extend-probe is for the append, not for a probe (--p1-repair-out)")
+		}
+		return nil
+	}
+	if e.cfg.Profile1ProbeOut != "" {
+		return errors.New("--p1-probe-out needs --p1-repair-out (a probe on a copy of the target)")
+	}
+	return nil
+}
+
+func p1Article(mode string) string {
+	if mode == P1ExtensionModeAppend {
+		return "n"
+	}
+	return ""
 }
 
 // p1ExtendTransfers sums the source rewards of from+1..to and the
@@ -552,7 +775,8 @@ func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPla
 	gas := P1PreludeGasPerTx()
 	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to, SourceHeadHash: srcHash,
 		ExtensionBlocks: []uint64{}, Transfers: len(transfers), Funder: funder,
-		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit(), SourceFromHash: srcFromHash, Rules: rules}
+		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit(), SourceFromHash: srcFromHash, Rules: rules,
+		Mode: e.p1RunMode(), CreditsDigest: P1CreditsDigest(e.cfg.Profile1ExtendCredits...)}
 	var maxFee *uint256.Int
 	var balance uint256.Int
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
@@ -661,6 +885,11 @@ func (e *EngineV2) p1ExtendWrite(dstTx kv.RwTx, histAgg *state.HistoryAggregator
 	if err := putU64(dstTx, p1FundedToKey, m.To); err != nil {
 		return parentHash, number, fmt.Errorf("write funded source head: %w", err)
 	}
+	// The post-append probe counts this extension from zero.
+	if err := putU64(dstTx, p1ExtCheckKey, 0); err != nil {
+		return parentHash, number, fmt.Errorf("write extension check: %w", err)
+	}
+	e.p1ExtCheckBase = 0
 	if v, _ := dstTx.GetOne(modules.QMDBMeta, p1RulesKey); len(v) == 0 {
 		// A target from before the rules record: the first extension
 		// records them, later runs check them.
@@ -674,6 +903,33 @@ func (e *EngineV2) p1ExtendWrite(dstTx kv.RwTx, histAgg *state.HistoryAggregator
 		"blocks", m.ExtensionBlocks, "transfers", m.Transfers, "funderAfter", m.FunderAfter)
 	e.p1Ext = nil
 	return parentHash, number, nil
+}
+
+// p1ExtCheckOpen turns the post-append probe on for a run that appends
+// an extension or continues an appended one: it counts what a repair pass
+// would credit in the range, without changing any state, on top of the
+// count the target holds.
+func (e *EngineV2) p1ExtCheckOpen(ctx context.Context) error {
+	m := e.p1ExtManifest
+	if m == nil || m.Mode != P1ExtensionModeAppend || m.Complete || e.p1Repair != nil {
+		return nil
+	}
+	e.p1ExtCheckOn = true
+	return e.dstDB.View(ctx, func(tx kv.Tx) error {
+		e.p1ExtCheckBase = p1xMetaU64(tx, string(p1ExtCheckKey))
+		return nil
+	})
+}
+
+// p1ExtCheckFlush writes the post-append probe count with the batch.
+func (e *EngineV2) p1ExtCheckFlush(tx kv.RwTx) error {
+	if !e.p1ExtCheckOn {
+		return nil
+	}
+	if err := putU64(tx, p1ExtCheckKey, e.p1ExtCheckBase+e.p1ExtCheckCount); err != nil {
+		return fmt.Errorf("write extension check: %w", err)
+	}
+	return nil
 }
 
 func putU64(tx kv.RwTx, key []byte, v uint64) error {
@@ -748,6 +1004,19 @@ func (e *EngineV2) p1ExtendComplete(ctx context.Context, m *P1ExtensionManifest)
 			if c.ReplayHeadAfter, c.HeadHashAfter, c.StateRootAfter, err = p1TargetHead(tx); err != nil {
 				return err
 			}
+			if c.Mode == P1ExtensionModeAppend {
+				// The post-append probe must have found nothing, and the
+				// append must have reached the probe's head.
+				c.PostAppendNewCredits = p1xMetaU64(tx, string(p1ExtCheckKey))
+				if c.PostAppendNewCredits != 0 {
+					return fmt.Errorf("extension %d..%d: the post-append probe found %d transactions a repair pass would credit; the extension is not complete (restore the target from its copy before the append and probe again)",
+						m.From+1, m.To, c.PostAppendNewCredits)
+				}
+				if c.ReplayHeadAfter != c.ExpectedHeadNumber || c.HeadHashAfter != c.ExpectedHeadHash {
+					return fmt.Errorf("extension %d..%d: the append reached head %d %x, the probe expected %d %x; the extension is not complete (restore the target from its copy before the append)",
+						m.From+1, m.To, c.ReplayHeadAfter, c.HeadHashAfter[:8], c.ExpectedHeadNumber, c.ExpectedHeadHash[:8])
+				}
+			}
 			c.Complete = true
 			enc, err := json.Marshal(&c)
 			if err != nil {
@@ -776,7 +1045,43 @@ func (e *EngineV2) p1ExtendComplete(ctx context.Context, m *P1ExtensionManifest)
 	}); err != nil {
 		return err
 	}
+	if m.Mode == P1ExtensionModeProbe {
+		return e.p1WriteProbeResult(m)
+	}
 	return e.p1ExtendWriteManifest(m)
+}
+
+// p1WriteProbeResult writes the result of a complete probe to
+// --p1-probe-out (a present file must be the same result).
+func (e *EngineV2) p1WriteProbeResult(m *P1ExtensionManifest) error {
+	path := e.cfg.Profile1ProbeOut
+	if path == "" || e.p1Repair == nil {
+		return fmt.Errorf("extension %d..%d is a probe: rerun the probe command (--p1-repair-out, --p1-probe-out)", m.From+1, m.To)
+	}
+	r := &P1ProbeResult{Version: P1ProbeResultVersion, From: m.From, To: m.To, SourceFromHash: m.SourceFromHash,
+		SourceHeadHash: m.SourceHeadHash, GenesisHash: m.GenesisHash, Rules: m.Rules, HeadHashBefore: m.HeadHashBefore,
+		CreditsDigest: m.CreditsDigest, ExtensionDigest: m.Digest,
+		NewCreditAddresses: len(e.p1Repair.Entries), NewCreditWei: e.p1Repair.Total().Dec(),
+		HeadNumber: m.ReplayHeadAfter, HeadHash: m.HeadHashAfter, StateRoot: m.StateRootAfter,
+		ToolVersion: m.ToolVersion, ToolCommit: m.ToolCommit}
+	enc, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		if string(b) != string(enc) {
+			return fmt.Errorf("%s exists with another probe result; move it away and rerun", path)
+		}
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := writeFileAtomic(path, enc); err != nil {
+		return err
+	}
+	e.log.Info("profile-1 extension probe result written", "range", fmt.Sprintf("%d-%d", m.From+1, m.To),
+		"newCredits", r.NewCreditAddresses, "headNumber", r.HeadNumber, "headHash", r.HeadHash, "out", path)
+	return nil
 }
 
 // p1ReadExtRecord reads the extension record of the target, nil if none.

@@ -110,6 +110,12 @@ type EngineV2 struct {
 	// p1ExtManifest describes this run's extension, new or resumed.
 	p1Ext         *p1ExtPlan
 	p1ExtManifest *P1ExtensionManifest
+	// p1ExtCheckOn counts, in a run that appends an extension, what a
+	// repair pass would record (p1ExtCheckCount, on top of the target's
+	// p1ExtCheckBase) without changing any state: the post-append probe.
+	p1ExtCheckOn    bool
+	p1ExtCheckBase  uint64
+	p1ExtCheckCount uint64
 
 	// lastRegistryRoot is the most recent source MobileRegistryRoot seen, the
 	// value a target header carries when the target config puts the root in
@@ -359,6 +365,9 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		}
 	}
 	if err := e.p1RepairOpen(repairResume); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+	if err := e.p1ExtCheckOpen(ctx); err != nil {
 		return nil, fmt.Errorf("replay-v2: %w", err)
 	}
 
@@ -1404,6 +1413,9 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				if err := e.p1Flush(dstTx); err != nil {
 					return err
 				}
+				if err := e.p1ExtCheckFlush(dstTx); err != nil {
+					return err
+				}
 			}
 
 			// End of batch: flush the aggregated history indices (one read+union+
@@ -1695,6 +1707,8 @@ func (e *EngineV2) replayTxs(
 			if e.p1Repair != nil && pre.shortGas {
 				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
 				pre.shortGas = false
+			} else if e.p1ExtCheckOn && pre.shortGas {
+				e.p1ExtCheckCount++ // a probe would record a precreate
 			}
 		}
 		ibs.Prepare(tx.Hash(), srcBlkHash, i)
@@ -1740,6 +1754,9 @@ func (e *EngineV2) replayTxs(
 			if err != nil && e.p1Repair != nil {
 				e.stats.P1Diag.Add("repair_topup_unresolved", 1)
 			}
+		}
+		if err != nil && e.p1ExtCheckOn && e.p1Repair == nil && strings.Contains(err.Error(), "insufficient funds") {
+			e.p1ExtCheckCount++ // a probe would record a top-up
 		}
 		if err != nil {
 			e.stats.TxFailed.Add(1)
