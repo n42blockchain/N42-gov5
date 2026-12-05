@@ -5,6 +5,7 @@ package replay
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -133,24 +134,78 @@ func TestP1TailBundle(t *testing.T) {
 	t.Logf("pivot %d, tail %d, q %d, bundle import min vote floor %d", H, H+1, res.FloorQ,
 		hotstuff.CP1MinFloor(res.FloorQ, hotstuff.EnterRuleForChain(env.g.Config)))
 
-	// A resumed run continues after the tail block; a second export into
-	// the same directory is refused before anything is replayed.
+	// A second export into the same directory is refused before anything
+	// is replayed.
 	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: bundle})
 	require.ErrorContains(t, err, "bundle files")
-	require.Equal(t, H+1, p1xReadHead(t, target).chainHead)
 
-	// A run with nothing left to replay still exports: the tail block H+1
-	// is now an ordinary block, a new tail H+2 anchors pivot H+1.
+	// A rerun into a fresh directory signs nothing: the same bundle, byte
+	// for byte, and the head stays H+1.
 	bundle2 := filepath.Join(t.TempDir(), "bundle")
 	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: bundle2})
 	require.NoError(t, err)
-	require.Equal(t, H+2, p1xReadHead(t, target).chainHead)
+	require.Equal(t, h1.hash, p1xReadHead(t, target).hash)
+	require.Equal(t, H+1, p1xReadHead(t, target).chainHead)
+	p1tSameBundle(t, bundle, bundle2)
+
+	// Nothing appends a block to a tailed target.
+	_, err = env.run(t, p1xRun{dst: target, to: 12})
+	require.ErrorContains(t, err, "replaying source blocks up to --to 12 would sign block")
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: []*P1AllocDelta{NewP1AllocDelta()}})
+	require.ErrorContains(t, err, "--p1-extend would sign")
+	_, err = env.run(t, p1xRun{dst: target, to: 6, extend: true})
+	require.ErrorContains(t, err, "--p1-extend would sign")
+	require.Equal(t, H+1, p1xReadHead(t, target).chainHead)
 	p1xAudit(t, target, env.g)
-	b2, err := snapshotjoin.ReadBundle(bundle2, true)
+}
+
+// p1tSameBundle requires two bundle directories to hold the same files.
+func p1tSameBundle(t *testing.T, a, b string) {
+	t.Helper()
+	for _, name := range []string{snapshotjoin.FileManifest, snapshotjoin.FileState, snapshotjoin.FileHeader, snapshotjoin.FileQMDB,
+		snapshotjoin.FileNextHeader, snapshotjoin.FileAnchor, snapshotjoin.FileBlock} {
+		x, err := os.ReadFile(filepath.Join(a, name))
+		require.NoError(t, err)
+		y, err := os.ReadFile(filepath.Join(b, name))
+		require.NoError(t, err)
+		require.Equal(t, x, y, name)
+	}
+}
+
+// TestP1TailBundleRetryAfterExportFailure: the tail block commits, the
+// export fails; a retry re-exports pivot H without a second tail block.
+func TestP1TailBundleRetryAfterExportFailure(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	control := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: control, to: 6})
 	require.NoError(t, err)
-	require.Equal(t, H+1, b2.Manifest.PivotNumber)
-	require.Equal(t, h1.hash.Hex(), b2.Manifest.PivotHash)
-	require.Equal(t, H+2, b2.Manifest.AnchorNumber)
+	H := p1xReadHead(t, control).chainHead
+
+	target := t.TempDir()
+	restore := snapshotjoin.SetExportBeforePublishForTest(func() error { return errors.New("injected export failure") })
+	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: filepath.Join(t.TempDir(), "failed")})
+	restore()
+	require.ErrorContains(t, err, "injected export failure")
+	require.ErrorContains(t, err, "is committed")
+	h1 := p1xReadHead(t, target)
+	require.Equal(t, H+1, h1.chainHead)
+
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	_, err = env.run(t, p1xRun{dst: target, to: 6, tailBundle: bundle})
+	require.NoError(t, err)
+	require.Equal(t, h1.hash, p1xReadHead(t, target).hash, "exactly one tail block")
+	b, err := snapshotjoin.ReadBundle(bundle, true)
+	require.NoError(t, err)
+	require.Equal(t, H, b.Manifest.PivotNumber)
+	require.Equal(t, H+1, b.Manifest.AnchorNumber)
+	require.Equal(t, h1.hash.Hex(), b.Manifest.AnchorHash)
+	p1xAudit(t, target, env.g)
+
+	// The same bundle as a run that never failed.
+	clean, cleanBundle := t.TempDir(), filepath.Join(t.TempDir(), "bundle")
+	_, err = env.run(t, p1xRun{dst: clean, to: 6, tailBundle: cleanBundle})
+	require.NoError(t, err)
+	p1tSameBundle(t, cleanBundle, bundle)
 }
 
 // TestP1TailBundleRefusals: the option needs a profile-1 run without
@@ -160,8 +215,13 @@ func TestP1TailBundleRefusals(t *testing.T) {
 	cfg.SourcePath, cfg.TargetPath = t.TempDir(), t.TempDir()
 	cfg.TreeType = "qmdb"
 	cfg.Profile1TailBundle = t.TempDir()
+	cfg.LeafJournal = filepath.Join(t.TempDir(), "leaf.journal")
+	cfg.LogFile = filepath.Join(t.TempDir(), "replay.log")
 	_, err := NewEngineV2(cfg)
 	require.ErrorContains(t, err, "needs a profile-1 run")
+	// Refused before any output is opened.
+	require.NoFileExists(t, cfg.LeafJournal)
+	require.NoFileExists(t, cfg.LogFile)
 
 	env := p1xNewEnv(t, p1xEth(1000))
 	target := t.TempDir()
