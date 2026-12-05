@@ -93,6 +93,7 @@ var replayV2Command = &cli.Command{
 		&cli.StringSliceFlag{Name: "p1-extend-credits", Usage: "profile 1 with --p1-extend: alloc delta JSON of a probe (--p1-extend --p1-repair-out on a copy of the target) for the same range; repeatable"},
 		&cli.StringFlag{Name: "p1-probe-out", Usage: "profile 1 with --p1-extend and --p1-repair-out (a probe on a copy of the target): write the probe result (credit-set digest, transfer digest, new credits found, head hash after the range) to this file; required for a probe"},
 		&cli.StringFlag{Name: "p1-extend-probe", Usage: "profile 1 with --p1-extend, no --p1-repair-out (the append): the --p1-probe-out file of a probe with the same --p1-extend-credits that found no new credit; required for a new append; the append refuses another credit set and is complete only at the probe's head hash"},
+		&cli.StringFlag{Name: "p1-tail-bundle", Usage: "profile 1: once the range is replayed and committed (head H), append one empty tail block H+1 (a gap block on the next slot, sealed and committed by the replay keys at view H+1) and write the snapshot bundle of pivot H, anchored by QC(H+1), into this directory (must hold no bundle files); the target head becomes H+1 and a resumed run continues after it; the keys have then signed view H+1 (vote floor >= H+1; a node started from the bundle enforces VAT(H+2)); not with --p1-extend"},
 		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
 		&cli.BoolFlag{Name: "p1-source-rewards", Usage: "profile 1: credit each source block's body rewards (historic APoS rewards) and list them in the replayed body"},
 		&cli.IntFlag{Name: "pprof.port", Usage: "If >0, serve net/http/pprof on this port for profiling", Value: 0},
@@ -145,6 +146,7 @@ func runReplayV2(cliCtx *cli.Context) error {
 		if len(cfg.Profile1ExtendCredits) > 0 && !cfg.Profile1Extend {
 			return errors.New("--p1-extend-credits needs --p1-extend")
 		}
+		cfg.Profile1TailBundle = cliCtx.String("p1-tail-bundle")
 		cfg.Profile1ProbeOut = cliCtx.String("p1-probe-out")
 		if p := cliCtx.String("p1-extend-probe"); p != "" {
 			r, err := replay.ReadP1ProbeResult(p)
@@ -164,8 +166,8 @@ func runReplayV2(cliCtx *cli.Context) error {
 		}
 	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" ||
 		cliCtx.Bool("p1-extend") || len(cliCtx.StringSlice("p1-extend-credits")) > 0 ||
-		cliCtx.String("p1-probe-out") != "" || cliCtx.String("p1-extend-probe") != "" {
-		return fmt.Errorf("--p1-repair-out, --p1-prelude and --p1-extend need --p1-genesis")
+		cliCtx.String("p1-probe-out") != "" || cliCtx.String("p1-extend-probe") != "" || cliCtx.String("p1-tail-bundle") != "" {
+		return fmt.Errorf("--p1-repair-out, --p1-prelude, --p1-extend and --p1-tail-bundle need --p1-genesis")
 	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
