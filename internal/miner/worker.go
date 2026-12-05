@@ -125,6 +125,15 @@ type sealedPushGate interface {
 	SealedPushRefused(header block.IHeader) bool
 }
 
+// reproposalPushGate is implemented by the HotStuff engine: on profile 1 the
+// push gate reserved the view of a freshly sealed block for that block; when
+// the kept-sibling path suppresses it and re-proposes the first block sealed
+// on the same parent instead, the reservation moves to the kept block before
+// it is re-pushed. true means the kept block must not be re-pushed either.
+type reproposalPushGate interface {
+	ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool
+}
+
 // ownViewProposer is implemented by the HotStuff engine: on profile 1 a
 // leader proposes only a block it built and sealed itself (B1, B2, B3, E6),
 // so lowest-hash sibling convergence is off there.
@@ -777,6 +786,15 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Info("miner: suppressing divergent same-height sibling; re-proposing first sealed block",
 			"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
 			"kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+		// Profile 1: the push gate above reserved this view for blk, which is
+		// dropped here before any write or push; move the reservation to the
+		// kept block, or its proposal in this view is refused at propose
+		// time and the view times out.
+		if g, ok := w.engine.(reproposalPushGate); ok && g.ReproposalPushRefused(blk.Header(), kept.Hash()) {
+			log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it",
+				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+			return
+		}
 		if err := w.chain.SealedBlock(kept); err != nil {
 			log.Warn("miner: re-push of kept sibling failed", "err", err)
 		}

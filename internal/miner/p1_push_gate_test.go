@@ -39,3 +39,40 @@ func TestSealedPushRefusedDropsBlock(t *testing.T) {
 		t.Fatalf("proposed %d blocks with the gate open, want 1", len(eng.proposed))
 	}
 }
+
+// reproposalGateEngine also implements the kept-sibling gate: it records the
+// (suppressed, kept) pairs it is asked about and refuses when told to.
+type reproposalGateEngine struct {
+	pushGateEngine
+	refuseReproposal bool
+	asked            [][2]types.Hash
+}
+
+func (e *reproposalGateEngine) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool {
+	e.asked = append(e.asked, [2]types.Hash{sealed.Hash(), kept})
+	return e.refuseReproposal
+}
+
+// The kept-sibling path asks the engine to move the view reservation from
+// the suppressed block to the kept one before re-pushing the kept block; a
+// refusal re-pushes and proposes nothing.
+func TestKeptSiblingReproposalPassesReservationGate(t *testing.T) {
+	w, base, kept, fresh := am38TwoSiblings(t)
+	eng := &reproposalGateEngine{pushGateEngine: pushGateEngine{am38GateEngine: *base}, refuseReproposal: true}
+	w.engine = eng
+	w.handleSealed(fresh)
+	if len(eng.asked) != 1 || eng.asked[0] != [2]types.Hash{fresh.Hash(), kept.Hash()} {
+		t.Fatalf("gate asked %x, want once for (fresh %x, kept %x)", eng.asked, fresh.Hash(), kept.Hash())
+	}
+	if len(eng.proposed) != 0 {
+		t.Fatalf("proposed %x after the reservation move was refused", eng.proposed)
+	}
+	if got := w.firstSealedOnParent(fresh.ParentHash()); got == nil || got.Hash() != kept.Hash() {
+		t.Fatal("a refused move changed the parent's candidate")
+	}
+	eng.refuseReproposal = false
+	w.handleSealed(fresh)
+	if len(eng.proposed) != 1 || eng.proposed[0] != kept.Hash() {
+		t.Fatalf("proposed %x with the gate open, want only the kept block %x", eng.proposed, kept.Hash())
+	}
+}
