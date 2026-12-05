@@ -13,6 +13,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -155,3 +156,61 @@ func (s *Service) commitQCAnchorer() commitQCAnchorFn {
 		return rep.Headers, rep.QC.BlockHash, true
 	}
 }
+
+// tipCommitQCMaxPeers bounds the peers one RequestTipCommitQCs call asks.
+const tipCommitQCMaxPeers = 3
+
+// RequestTipCommitQCs asks up to tipCommitQCMaxPeers connected peers that
+// speak commit_qc/1 for their highest commit QC (Number 0, Hash 0) and
+// returns the shape-checked replies that carry the QC's own header. The QC
+// signatures are NOT verified here: the caller (the keyless follower, which
+// has no sync-side verifier) verifies each against its validator set before
+// acting on it. A reply that contradicts itself backs its peer off.
+func (s *Service) RequestTipCommitQCs(ctx context.Context) []hotstuff.TipCommitQC {
+	ask := s.tipCommitQCOverride
+	if ask == nil {
+		h := hostOf(s.cfg.p2p)
+		if h == nil {
+			return nil
+		}
+		ask = func(ctx context.Context, pid peer.ID) (*v11.CommitQCReply, error) {
+			if !peerSpeaks(h, pid, syncwire.ProtocolCommitQC) {
+				return nil, errTipCommitQCUnsupported
+			}
+			ctx, cancel := context.WithTimeout(ctx, ttfbTimeout)
+			defer cancel()
+			return RequestCommitQC(ctx, h, pid, syncwire.CommitQCRequest{})
+		}
+	}
+	now := time.Now()
+	var out []hotstuff.TipCommitQC
+	asked := 0
+	for _, pid := range s.catchUpPeerSet() {
+		if asked >= tipCommitQCMaxPeers || ctx.Err() != nil {
+			break
+		}
+		if now.Before(s.catchUpBook.snapshot(pid).until) {
+			continue // in catch-up back-off
+		}
+		rep, err := ask(ctx, pid)
+		if errors.Is(err, errTipCommitQCUnsupported) {
+			continue // not asked: does not count against the bound
+		}
+		asked++
+		if err != nil {
+			if errors.Is(err, v11.ErrCommitQCFault) {
+				s.noteCatchUpInvalid(pid)
+			}
+			log.Debug("commit_qc: tip request failed", "peer", shortPeer(pid), "err", err)
+			continue
+		}
+		if rep == nil || rep.QC == nil || len(rep.Headers) == 0 || rep.Headers[0].Number == nil ||
+			rep.Headers[0].Hash() != rep.QC.BlockHash {
+			continue // the number must come from the QC block's own header
+		}
+		out = append(out, hotstuff.TipCommitQC{QC: rep.QC, Number: rep.Headers[0].Number.Uint64(), Peer: shortPeer(pid)})
+	}
+	return out
+}
+
+var errTipCommitQCUnsupported = errors.New("commit_qc/1 not supported by peer")
