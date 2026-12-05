@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 )
 
@@ -23,17 +24,24 @@ var followerCommitQCKey = []byte("follower_commit_qc")
 
 // SaveFollowerCommitQC records qc unless a QC of the same or a higher view is
 // already recorded (monotonic: an older Decide retried late never moves it
-// back).
+// back). A record that does not decode is overwritten: it can only be
+// replaced by a verified QC, and keeping it would refuse every later save.
 func SaveFollowerCommitQC(tx kv.RwTx, qc *QuorumCertificate) error {
 	if qc == nil || qc.View == 0 {
 		return nil
 	}
-	prev, err := LoadFollowerCommitQC(tx)
+	v, err := tx.GetOne(modules.HotStuffState, followerCommitQCKey)
 	if err != nil {
 		return err
 	}
-	if prev != nil && prev.View >= qc.View {
-		return nil
+	if len(v) > 0 {
+		prev, derr := decodeQC(v)
+		switch {
+		case derr != nil:
+			log.Warn("hotstuff: follower commit QC record unreadable, overwriting it", "view", qc.View, "err", derr)
+		case prev.View >= qc.View:
+			return nil
+		}
 	}
 	b, err := encodeQC(qc)
 	if err != nil {
