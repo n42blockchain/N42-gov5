@@ -1834,6 +1834,10 @@ func (n *Node) startHotStuffDecideFollower() error {
 		// A follower that is behind (restart, or a join from a snapshot)
 		// range-syncs up to the blocks its verified Decides name.
 		f.SetCatchUp(n.sync.CatchUpToHash)
+		// On a quiet chain no Decide arrives to tell a follower that starts
+		// behind (a snapshot join) where the tip is: poll peers for their
+		// highest commit QC, which the follower verifies before acting.
+		f.SetTipPoll(n.sync.RequestTipCommitQCs, n.sync.CatchUpToCommitted)
 	}
 	if err := f.Start(); err != nil {
 		return err
