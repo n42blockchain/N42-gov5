@@ -16,6 +16,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // DecideFollower makes a node that runs no consensus engine (a profile-1
@@ -51,6 +52,34 @@ type DecideFollower struct {
 // DecideFollowerChain is the commit authority of the local chain.
 type DecideFollowerChain interface {
 	CommitToCanonical(hash types.Hash) error
+}
+
+// followerChainDB is the chain's database, when the chain exposes it.
+type followerChainDB interface {
+	DB() kv.RwDB
+}
+
+// recordCanonicalQC records qc for hash outside a commit transaction, only
+// while hash is the canonical block at its height. A failure is logged: the
+// record is bookkeeping for commit_qc/1 serving, never a commit condition.
+func (f *DecideFollower) recordCanonicalQC(hash types.Hash, qc *QuorumCertificate) {
+	d, ok := f.chain.(followerChainDB)
+	if !ok || d.DB() == nil {
+		return
+	}
+	err := d.DB().Update(context.Background(), func(tx kv.RwTx) error {
+		n := rawdb.ReadHeaderNumber(tx, hash)
+		if n == nil {
+			return nil
+		}
+		if c, err := rawdb.ReadCanonicalHash(tx, *n); err != nil || c != hash {
+			return err
+		}
+		return SaveFollowerCommitQC(tx, qc)
+	})
+	if err != nil {
+		log.Warn("hotstuff: follower could not record the CommitQC of an already canonical block", "hash", hash, "err", err)
+	}
 }
 
 // DecideFollowerP2P subscribes to a gossip topic.
@@ -190,7 +219,18 @@ func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
 func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCertificate) {
 	var err error
 	if cw, ok := f.chain.(CanonicalCommitterWithTx); ok && qc != nil {
-		err = cw.CommitToCanonicalWith(hash, func(tx kv.RwTx) error { return SaveFollowerCommitQC(tx, qc) })
+		recorded := false
+		err = cw.CommitToCanonicalWith(hash, func(tx kv.RwTx) error {
+			recorded = true
+			return SaveFollowerCommitQC(tx, qc)
+		})
+		if err == nil && !recorded {
+			// The block was already canonical (an embedded-QC catch-up
+			// committed it first): the chain returns before its hook, so the
+			// QC is recorded in a transaction of its own, if the block is
+			// canonical, to keep the served tip QC up with the head.
+			f.recordCanonicalQC(hash, qc)
+		}
 	} else {
 		err = f.chain.CommitToCanonical(hash)
 	}

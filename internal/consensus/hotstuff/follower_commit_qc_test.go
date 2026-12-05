@@ -10,6 +10,8 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // The follower's CommitQC record round-trips, only moves forward, and is not
@@ -104,5 +106,87 @@ func TestDecideFollowerRecordsCommitQC(t *testing.T) {
 	f.retryPending()
 	if qc := load(); qc == nil || qc.View != 3 || qc.BlockHash != b2 {
 		t.Fatalf("recorded %+v after the retry, want the view-3 CommitQC of b2", qc)
+	}
+}
+
+// An unreadable record does not wedge the follower: the next verified QC
+// overwrites it, and the record advances again from there.
+func TestFollowerCommitQCOverwritesUnreadableRecord(t *testing.T) {
+	_, tx := memdb.NewTestTx(t)
+	if err := tx.Put(modules.HotStuffState, followerCommitQCKey, []byte{0xFF, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFollowerCommitQC(tx); err == nil {
+		t.Fatal("test premise: the corrupt record decodes")
+	}
+	qc := &QuorumCertificate{View: 4, BlockHash: repeatedHash(0x04), AggregateSignature: make([]byte, 96), Signers: []bool{true, true, true, false}}
+	if err := SaveFollowerCommitQC(tx, qc); err != nil {
+		t.Fatalf("save over a corrupt record: %v", err)
+	}
+	if got, err := LoadFollowerCommitQC(tx); err != nil || got == nil || got.View != 4 {
+		t.Fatalf("after overwrite: %+v %v", got, err)
+	}
+	if err := SaveFollowerCommitQC(tx, &QuorumCertificate{View: 6, BlockHash: repeatedHash(0x06), AggregateSignature: make([]byte, 96), Signers: []bool{true, true, true, false}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := LoadFollowerCommitQC(tx); got == nil || got.View != 6 {
+		t.Fatalf("record did not advance after the overwrite: %+v", got)
+	}
+}
+
+// dupCommitChain behaves like the chain's duplicate-commit path: the block
+// is already canonical, so the commit succeeds without running its hook.
+type dupCommitChain struct {
+	followerChain
+	db kv.RwDB
+}
+
+func (c *dupCommitChain) CommitToCanonicalWith(hash types.Hash, _ func(kv.RwTx) error) error {
+	return c.CommitToCanonical(hash)
+}
+func (c *dupCommitChain) DB() kv.RwDB { return c.db }
+
+// A Decide for a block an embedded-QC catch-up already made canonical still
+// records its CommitQC, so the served tip QC keeps up with the head; a block
+// that is not canonical at its height gets no record.
+func TestDecideFollowerRecordsQCOfAlreadyCanonicalBlock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
+	chain := &dupCommitChain{followerChain: followerChain{missing: map[types.Hash]bool{}}, db: memdb.NewTestDB(t)}
+	f, err := NewDecideFollower(newFollowerTestEngine(t, setup), chain, noopFollowerP2P{}, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon, side := repeatedHash(0x21), repeatedHash(0x22)
+	if err := chain.db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeaderNumber(tx, canon, 7); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeaderNumber(tx, side, 7); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, canon, 7)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *QuorumCertificate {
+		var qc *QuorumCertificate
+		_ = chain.db.View(context.Background(), func(tx kv.Tx) error {
+			qc, _ = LoadFollowerCommitQC(tx)
+			return nil
+		})
+		return qc
+	}
+	if err := f.HandleMessage(followerDecideGossip(t, setup, identity, 9, side, []int{0, 1, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if qc := load(); qc != nil {
+		t.Fatalf("recorded %+v for a block that is not canonical", qc)
+	}
+	if err := f.HandleMessage(followerDecideGossip(t, setup, identity, 8, canon, []int{0, 1, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if qc := load(); qc == nil || qc.View != 8 || qc.BlockHash != canon {
+		t.Fatalf("recorded %+v, want the view-8 CommitQC of the canonical block", qc)
 	}
 }
