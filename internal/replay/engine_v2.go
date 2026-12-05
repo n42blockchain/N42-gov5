@@ -369,6 +369,11 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 	}
 
 	if startBlock > e.cfg.ToBlock {
+		// An extension whose last batch committed before its manifest was
+		// written completes here; a complete one has its files verified.
+		if err := e.p1ExtendFinish(ctx); err != nil {
+			return e.stats, fmt.Errorf("replay-v2: extension manifest: %w", err)
+		}
 		e.log.Info("already complete", "lastSourceBlock", resumeBlock)
 		return e.stats, nil
 	}

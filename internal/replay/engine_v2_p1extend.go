@@ -109,6 +109,10 @@ type P1ExtensionManifest struct {
 	ReplayHeadAfter uint64     `json:"replayHeadAfter,omitempty"`
 	HeadHashAfter   types.Hash `json:"headHashAfter"`
 	StateRootAfter  types.Hash `json:"stateRootAfter"`
+	// Complete is set in the target's record, in the same transaction as
+	// the after fields, once the range is replayed; the manifest files are
+	// written from the complete record only.
+	Complete bool `json:"complete"`
 }
 
 // p1ToolCommit is the VCS revision of this binary: params.GitCommit when
@@ -244,13 +248,9 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if v, _ := tx.GetOne(modules.QMDBMeta, p1FundedToKey); len(v) == 8 {
 			fundedTo = binary.BigEndian.Uint64(v)
 		}
-		if v, _ := tx.GetOne(modules.QMDBMeta, p1ExtKey); len(v) > 0 {
-			last = new(P1ExtensionManifest)
-			if err := json.Unmarshal(v, last); err != nil {
-				return fmt.Errorf("read extension record: %w", err)
-			}
-		}
-		return nil
+		var err error
+		last, err = p1ReadExtRecord(tx)
+		return err
 	}); err != nil {
 		return false, err
 	}
@@ -278,6 +278,11 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if to > fundedTo {
 			return false, fmt.Errorf("the target pays source rewards through block %d; --to %d needs --p1-extend", fundedTo, to)
 		}
+		if last != nil && last.To == fundedTo && resumeBlock > last.From {
+			// A run inside or at the end of the last extension, without
+			// --p1-extend: its blocks are written; the run completes it.
+			e.p1ExtManifest = last
+		}
 		return false, nil
 	}
 	if to <= fundedTo {
@@ -302,6 +307,13 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 	}
 	if resumeBlock != fundedTo {
 		return false, fmt.Errorf("--p1-extend: the target's checkpoint %d is below its funded source head %d; finish that range first (same command without --p1-extend, --to %d)", resumeBlock, fundedTo, fundedTo)
+	}
+	if last != nil && last.To == fundedTo && !last.Complete {
+		// The previous extension's range is replayed but the run stopped
+		// before it was marked complete: complete it first.
+		if err := e.p1ExtendComplete(ctx, last); err != nil {
+			return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
+		}
 	}
 	plan, err := e.p1ExtendPlan(ctx, fundedTo, to)
 	if err != nil {
@@ -481,31 +493,138 @@ func putU64(tx kv.RwTx, key []byte, v uint64) error {
 	return tx.Put(modules.QMDBMeta, key, b[:])
 }
 
-// p1ExtendFinish writes the manifest files once the run has replayed the
-// extension's last source block: p1-extension-<H+1>-<H'>.json and the
-// cumulative list (one entry per extension, sorted by From).
+// p1ExtendBeforeComplete, when set (tests), runs before an extension is
+// marked complete; an error stands for a crash between the last batch and
+// the manifest.
+var p1ExtendBeforeComplete func() error
+
+// p1ExtendFinish completes this run's extension once the target has
+// replayed its last source block H'. Completion is the record in the
+// target marked complete and the manifest files matching it: a run that
+// finds the range replayed but the record not complete (a crash after the
+// last batch) completes it, and a run that finds it complete writes
+// missing manifest files and verifies present ones. It never reports
+// success with the range replayed and no consistent manifest.
 func (e *EngineV2) p1ExtendFinish(ctx context.Context) error {
 	m := e.p1ExtManifest
 	if m == nil {
 		return nil
 	}
+	var srcHeight uint64
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
-		v, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_src_height"))
-		if len(v) < 8 || binary.BigEndian.Uint64(v) != m.To {
-			return fmt.Errorf("extension %d..%d: the target has not replayed source block %d", m.From+1, m.To, m.To)
-		}
-		var err error
-		m.ReplayHeadAfter, m.HeadHashAfter, m.StateRootAfter, err = p1TargetHead(tx)
-		return err
+		srcHeight = p1xMetaU64(tx, "replay_src_height")
+		return nil
 	}); err != nil {
 		return err
 	}
+	if srcHeight < m.To {
+		if e.cfg.ToBlock >= m.To {
+			return fmt.Errorf("extension %d..%d: the target has not replayed source block %d", m.From+1, m.To, m.To)
+		}
+		return nil // the run stops inside the range; a later run completes it
+	}
+	return e.p1ExtendComplete(ctx, m)
+}
+
+func p1xMetaU64(tx kv.Tx, key string) uint64 {
+	v, _ := tx.GetOne(modules.QMDBMeta, []byte(key))
+	if len(v) < 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(v)
+}
+
+// p1ExtendComplete marks the extension m complete in the target (when it
+// is not yet) and writes or verifies its manifest files. The target must
+// have replayed exactly through m.To.
+func (e *EngineV2) p1ExtendComplete(ctx context.Context, m *P1ExtensionManifest) error {
+	if !m.Complete {
+		if p1ExtendBeforeComplete != nil {
+			if err := p1ExtendBeforeComplete(); err != nil {
+				return err
+			}
+		}
+		if err := e.dstDB.Update(ctx, func(tx kv.RwTx) error {
+			if h := p1xMetaU64(tx, "replay_src_height"); h != m.To {
+				return fmt.Errorf("extension %d..%d: the target has replayed source block %d, not %d", m.From+1, m.To, h, m.To)
+			}
+			rec, err := p1ReadExtRecord(tx)
+			if err != nil {
+				return err
+			}
+			if rec == nil || rec.From != m.From || rec.To != m.To || rec.Digest != m.Digest {
+				return fmt.Errorf("extension %d..%d: the target's extension record is another extension", m.From+1, m.To)
+			}
+			c := *m
+			if c.ReplayHeadAfter, c.HeadHashAfter, c.StateRootAfter, err = p1TargetHead(tx); err != nil {
+				return err
+			}
+			c.Complete = true
+			enc, err := json.Marshal(&c)
+			if err != nil {
+				return err
+			}
+			if err := tx.Put(modules.QMDBMeta, p1ExtKey, enc); err != nil {
+				return fmt.Errorf("write extension record: %w", err)
+			}
+			*m = c
+			return nil
+		}); err != nil {
+			return err
+		}
+		e.log.Info("profile-1 extension complete", "range", fmt.Sprintf("%d-%d", m.From+1, m.To),
+			"replayHeadAfter", m.ReplayHeadAfter, "headHashAfter", m.HeadHashAfter)
+	} else if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
+		n, h, _, err := p1TargetHead(tx)
+		if err != nil {
+			return err
+		}
+		if n != m.ReplayHeadAfter || h != m.HeadHashAfter {
+			return fmt.Errorf("extension %d..%d: the target head %d %x is not the recorded head %d %x",
+				m.From+1, m.To, n, h[:8], m.ReplayHeadAfter, m.HeadHashAfter[:8])
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return e.p1ExtendWriteManifest(m)
+}
+
+// p1ReadExtRecord reads the extension record of the target, nil if none.
+func p1ReadExtRecord(tx kv.Getter) (*P1ExtensionManifest, error) {
+	v, _ := tx.GetOne(modules.QMDBMeta, p1ExtKey)
+	if len(v) == 0 {
+		return nil, nil
+	}
+	m := new(P1ExtensionManifest)
+	if err := json.Unmarshal(v, m); err != nil {
+		return nil, fmt.Errorf("read extension record: %w", err)
+	}
+	if m.Version != P1ExtensionManifestVersion {
+		return nil, fmt.Errorf("extension record %d..%d has format %d, this tool writes %d", m.From+1, m.To, m.Version, P1ExtensionManifestVersion)
+	}
+	return m, nil
+}
+
+// p1ExtendWriteManifest writes the manifest of a complete extension into
+// the target dir, p1-extension-<H+1>-<H'>.json and its entry in the
+// cumulative list (one entry per extension, sorted by From). A file or
+// entry already present must equal the record; a missing one is written.
+func (e *EngineV2) p1ExtendWriteManifest(m *P1ExtensionManifest) error {
 	dir := e.cfg.TargetPath
 	enc, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, fmt.Sprintf("p1-extension-%d-%d.json", m.From+1, m.To)), enc); err != nil {
+	path := filepath.Join(dir, fmt.Sprintf("p1-extension-%d-%d.json", m.From+1, m.To))
+	if b, err := os.ReadFile(path); err == nil {
+		var have P1ExtensionManifest
+		if err := json.Unmarshal(b, &have); err != nil || !p1ManifestEqual(&have, m) {
+			return fmt.Errorf("%s differs from the extension recorded in the target; move it away and rerun", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if err := writeFileAtomic(path, enc); err != nil {
 		return err
 	}
 	listPath := filepath.Join(dir, P1ExtensionsListFile)
@@ -517,13 +636,16 @@ func (e *EngineV2) p1ExtendFinish(ctx context.Context) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	kept := list[:0]
-	for _, x := range list {
-		if x.From != m.From {
-			kept = append(kept, x)
+	for i := range list {
+		if list[i].From != m.From {
+			continue
 		}
+		if !p1ManifestEqual(&list[i], m) {
+			return fmt.Errorf("%s: the entry for %d..%d differs from the extension recorded in the target; move the file away and rerun", listPath, m.From+1, m.To)
+		}
+		return nil
 	}
-	list = append(kept, *m)
+	list = append(list, *m)
 	sort.Slice(list, func(i, j int) bool { return list[i].From < list[j].From })
 	if enc, err = json.MarshalIndent(list, "", "  "); err != nil {
 		return err
@@ -534,6 +656,13 @@ func (e *EngineV2) p1ExtendFinish(ctx context.Context) error {
 	e.log.Info("profile-1 extension manifest written", "range", fmt.Sprintf("%d-%d", m.From+1, m.To),
 		"replayHeadBefore", m.ReplayHeadBefore, "replayHeadAfter", m.ReplayHeadAfter, "dir", dir)
 	return nil
+}
+
+// p1ManifestEqual compares two manifests by their JSON encoding.
+func p1ManifestEqual(a, b *P1ExtensionManifest) bool {
+	x, err1 := json.Marshal(a)
+	y, err2 := json.Marshal(b)
+	return err1 == nil && err2 == nil && string(x) == string(y)
 }
 
 // writeFileAtomic writes data to path through a temporary file and rename.

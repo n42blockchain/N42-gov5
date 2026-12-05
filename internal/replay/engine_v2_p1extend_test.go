@@ -597,3 +597,97 @@ func TestP1ExtensionRefusals(t *testing.T) {
 	_, err = env.run(t, p1xRun{dst: t.TempDir(), to: 7})
 	require.ErrorContains(t, err, "pays source rewards through block 6")
 }
+
+// TestP1ExtensionCompletesAfterCrash stops an extension after its last
+// batch committed but before it was marked complete: a rerun with the same
+// command, or without --p1-extend, completes the record and writes the
+// manifest; a complete record whose files are missing gets them back, and
+// a file that differs from the record fails the run.
+func TestP1ExtensionCompletesAfterCrash(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	credits := NewP1AllocDelta()
+	credits.AddPrecreate(env.src.fresh, 9)
+	manifest := func(dir string) string { return filepath.Join(dir, "p1-extension-7-12.json") }
+	readRec := func(dir string) P1ExtensionManifest {
+		var m P1ExtensionManifest
+		require.NoError(t, json.Unmarshal(p1xReadHead(t, dir).ext, &m))
+		return m
+	}
+
+	crash := func(dir string) {
+		p1ExtendBeforeComplete = func() error { return fmt.Errorf("crash before the manifest") }
+		defer func() { p1ExtendBeforeComplete = nil }()
+		_, err := env.run(t, p1xRun{dst: dir, to: 12, extend: true, credits: []*P1AllocDelta{credits}})
+		require.ErrorContains(t, err, "crash before the manifest")
+		require.EqualValues(t, 12, p1xReadHead(t, dir).srcHeight)
+		require.False(t, readRec(dir).Complete)
+		_, err = os.Stat(manifest(dir))
+		require.True(t, os.IsNotExist(err))
+	}
+
+	// Rerun with the same command: completes, writes the manifest.
+	same := p1xCopy(t, base)
+	crash(same)
+	_, err = env.run(t, p1xRun{dst: same, to: 12, extend: true, credits: []*P1AllocDelta{credits}})
+	require.NoError(t, err)
+	rec := readRec(same)
+	require.True(t, rec.Complete)
+	require.Equal(t, p1xReadHead(t, same).hash, rec.HeadHashAfter)
+	raw, err := os.ReadFile(manifest(same))
+	require.NoError(t, err)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(raw, &m))
+	require.Equal(t, rec, m)
+
+	// Rerun without --p1-extend: completes as well.
+	plain := p1xCopy(t, base)
+	crash(plain)
+	_, err = env.run(t, p1xRun{dst: plain, to: 12})
+	require.NoError(t, err)
+	require.True(t, readRec(plain).Complete)
+	_, err = os.Stat(filepath.Join(plain, P1ExtensionsListFile))
+	require.NoError(t, err)
+
+	// A complete record whose files are gone: a rerun writes them again.
+	require.NoError(t, os.Remove(manifest(plain)))
+	require.NoError(t, os.Remove(filepath.Join(plain, P1ExtensionsListFile)))
+	_, err = env.run(t, p1xRun{dst: plain, to: 12})
+	require.NoError(t, err)
+	raw, err = os.ReadFile(manifest(plain))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &m))
+	require.Equal(t, readRec(plain), m)
+
+	// A manifest file that differs from the record: refused.
+	m.Transfers++
+	enc, err := json.Marshal(&m)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(manifest(plain), enc, 0o644))
+	_, err = env.run(t, p1xRun{dst: plain, to: 12})
+	require.ErrorContains(t, err, "differs from the extension recorded")
+
+	// A new extension on a target whose previous one (7..10) was not
+	// marked complete completes it first.
+	next := p1xCopy(t, base)
+	p1ExtendBeforeComplete = func() error { return fmt.Errorf("crash before the manifest") }
+	_, err = env.run(t, p1xRun{dst: next, to: 10, extend: true, credits: []*P1AllocDelta{credits}})
+	p1ExtendBeforeComplete = nil
+	require.ErrorContains(t, err, "crash before the manifest")
+	require.False(t, readRec(next).Complete)
+	_, err = env.run(t, p1xRun{dst: next, to: 12, extend: true})
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(next, "p1-extension-7-10.json"))
+	require.NoError(t, err)
+	var list []P1ExtensionManifest
+	raw, err = os.ReadFile(filepath.Join(next, P1ExtensionsListFile))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &list))
+	require.Len(t, list, 2)
+	require.True(t, list[0].Complete)
+	require.True(t, list[1].Complete)
+	require.EqualValues(t, 10, list[1].From)
+	require.Equal(t, list[0].HeadHashAfter, list[1].HeadHashBefore)
+}
