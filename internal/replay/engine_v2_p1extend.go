@@ -60,7 +60,157 @@ var (
 	p1FundedToKey = []byte("replay_p1_funded_to")
 	// p1ExtKey (QMDBMeta): the manifest JSON of the last extension.
 	p1ExtKey = []byte("replay_p1_ext_last")
+	// p1RulesKey (QMDBMeta): the P1Rules JSON a reserve-mode target is
+	// built with (first run, or the first extension of an older target).
+	p1RulesKey = []byte("replay_p1_rules")
 )
+
+// P1Rules are the run settings that decide the replayed blocks beyond the
+// genesis: every run on a reserve-mode target must use the same ones.
+type P1Rules struct {
+	// SourceTxRules is --p1-source-tx-rules; SourceTxRulesDigest the
+	// Keccak of the JSON of that source chain config (zero without it).
+	SourceTxRules       bool       `json:"sourceTxRules"`
+	SourceTxRulesDigest types.Hash `json:"sourceTxRulesDigest"`
+	// ChainConfigDigest is the Keccak of the JSON of the target chain
+	// config the run executes under.
+	ChainConfigDigest types.Hash `json:"chainConfigDigest"`
+	SourceRewards     bool       `json:"sourceRewards"`
+	FillGaps          bool       `json:"fillGaps"`
+	GapPeriod         uint64     `json:"gapPeriod"`
+	GapTolerance      uint64     `json:"gapTolerance"`
+	GapMaxBlocks      uint64     `json:"gapMaxBlocks"`
+}
+
+// p1ConfigDigest is the Keccak of the JSON of v.
+func p1ConfigDigest(v any) (types.Hash, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return types.Hash{}, err
+	}
+	return crypto.Keccak256Hash(b), nil
+}
+
+// p1Rules returns this run's rules.
+func (e *EngineV2) p1Rules() (P1Rules, error) {
+	r := P1Rules{SourceTxRules: e.cfg.Profile1TxRules != nil, SourceRewards: e.cfg.Profile1SourceRewards,
+		FillGaps: e.cfg.FillGaps, GapPeriod: e.cfg.GapPeriod, GapTolerance: e.cfg.GapTolerance, GapMaxBlocks: e.cfg.GapMaxBlocks}
+	var err error
+	if r.SourceTxRules {
+		if r.SourceTxRulesDigest, err = p1ConfigDigest(e.cfg.Profile1TxRules); err != nil {
+			return r, err
+		}
+	}
+	r.ChainConfigDigest, err = p1ConfigDigest(e.cfg.ChainConfig)
+	return r, err
+}
+
+// p1PutRules records this run's rules in the target.
+func (e *EngineV2) p1PutRules(tx kv.RwTx) error {
+	r, err := e.p1Rules()
+	if err != nil {
+		return err
+	}
+	enc, err := json.Marshal(&r)
+	if err != nil {
+		return err
+	}
+	if err := tx.Put(modules.QMDBMeta, p1RulesKey, enc); err != nil {
+		return fmt.Errorf("write replay rules: %w", err)
+	}
+	return nil
+}
+
+// p1CheckRules compares this run's rules with want; a mismatch is refused.
+func (e *EngineV2) p1CheckRules(want *P1Rules, what string) error {
+	have, err := e.p1Rules()
+	if err != nil {
+		return err
+	}
+	if have != *want {
+		hb, _ := json.Marshal(&have)
+		wb, _ := json.Marshal(want)
+		return fmt.Errorf("the run's rules differ from %s (same --p1-genesis, --p1-source-tx-rules, --chain, --p1-source-rewards and gap flags needed): run %s, recorded %s", what, hb, wb)
+	}
+	return nil
+}
+
+// p1CheckTargetRules checks the rules recorded in the target, if any.
+func (e *EngineV2) p1CheckTargetRules(tx kv.Tx) error {
+	v, _ := tx.GetOne(modules.QMDBMeta, p1RulesKey)
+	if len(v) == 0 {
+		return nil
+	}
+	var want P1Rules
+	if err := json.Unmarshal(v, &want); err != nil {
+		return fmt.Errorf("read replay rules: %w", err)
+	}
+	return e.p1CheckRules(&want, "the rules the target was built with")
+}
+
+// p1CheckGenesis checks that the target genesis is the --p1-genesis.
+func (e *EngineV2) p1CheckGenesis(tx kv.Tx) (types.Hash, error) {
+	want, _, err := (&internal.GenesisBlock{GenesisConfig: e.cfg.Profile1Genesis}).ToBlock()
+	if err != nil {
+		return types.Hash{}, fmt.Errorf("genesis: %w", err)
+	}
+	if have, _ := rawdb.ReadCanonicalHash(tx, 0); have != want.Hash() {
+		return types.Hash{}, fmt.Errorf("the target genesis %x is not the --p1-genesis %x (other genesis or validator set)", have[:8], want.Hash().Bytes()[:8])
+	}
+	return want.Hash(), nil
+}
+
+// p1CheckRecord checks an extension record against this run and the
+// source and target it runs on: rules, genesis, the source hashes of H
+// and H', and the target hash of the head the extension followed; for a
+// complete record also the target head after it, unless the target has
+// moved on to a later extension (complete=false then).
+func (e *EngineV2) p1CheckRecord(ctx context.Context, m *P1ExtensionManifest, checkAfter bool) error {
+	what := fmt.Sprintf("extension %d..%d", m.From+1, m.To)
+	if err := e.p1CheckRules(&m.Rules, "the "+what+" record"); err != nil {
+		return err
+	}
+	if err := e.srcDB.View(ctx, func(srcTx kv.Tx) error {
+		for _, c := range []struct {
+			n    uint64
+			want types.Hash
+		}{{m.From, m.SourceFromHash}, {m.To, m.SourceHeadHash}} {
+			have, err := rawdb.ReadCanonicalHash(srcTx, c.n)
+			if err != nil {
+				return err
+			}
+			if have != c.want {
+				return fmt.Errorf("%s: the source hash of block %d is %x, the record has %x (another source chain)", what, c.n, have[:8], c.want[:8])
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return e.dstDB.View(ctx, func(tx kv.Tx) error {
+		g, err := e.p1CheckGenesis(tx)
+		if err != nil {
+			return err
+		}
+		if g != m.GenesisHash {
+			return fmt.Errorf("%s: recorded for genesis %x, the target genesis is %x", what, m.GenesisHash[:8], g[:8])
+		}
+		if h, _ := rawdb.ReadCanonicalHash(tx, m.ReplayHeadBefore); h != m.HeadHashBefore {
+			return fmt.Errorf("%s: the target block %d is %x, the record has %x", what, m.ReplayHeadBefore, h[:8], m.HeadHashBefore[:8])
+		}
+		if checkAfter && m.Complete {
+			n, h, _, err := p1TargetHead(tx)
+			if err != nil {
+				return err
+			}
+			if n != m.ReplayHeadAfter || h != m.HeadHashAfter {
+				return fmt.Errorf("%s: the target head %d %x is not the recorded head after the extension %d %x",
+					what, n, h[:8], m.ReplayHeadAfter, m.HeadHashAfter[:8])
+			}
+		}
+		return nil
+	})
+}
 
 // P1ExtensionManifestVersion is the format version of the manifest.
 // Version 2 adds the tool version and commit and the head hashes and state
@@ -109,6 +259,11 @@ type P1ExtensionManifest struct {
 	ReplayHeadAfter uint64     `json:"replayHeadAfter,omitempty"`
 	HeadHashAfter   types.Hash `json:"headHashAfter"`
 	StateRootAfter  types.Hash `json:"stateRootAfter"`
+	// GenesisHash, SourceFromHash (source hash of H) and Rules bind the
+	// extension to its genesis, source chain and run settings.
+	GenesisHash    types.Hash `json:"genesisHash"`
+	SourceFromHash types.Hash `json:"sourceFromHash"`
+	Rules          P1Rules    `json:"rules"`
 	// Complete is set in the target's record, in the same transaction as
 	// the after fields, once the range is replayed; the manifest files are
 	// written from the complete record only.
@@ -274,6 +429,10 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		}
 		return false, nil
 	}
+	// A reserve-mode target: every run uses the rules it was built with.
+	if err := e.dstDB.View(ctx, func(tx kv.Tx) error { return e.p1CheckTargetRules(tx) }); err != nil {
+		return false, err
+	}
 	if !e.cfg.Profile1Extend {
 		if to > fundedTo {
 			return false, fmt.Errorf("the target pays source rewards through block %d; --to %d needs --p1-extend", fundedTo, to)
@@ -281,6 +440,9 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if last != nil && last.To == fundedTo && resumeBlock > last.From {
 			// A run inside or at the end of the last extension, without
 			// --p1-extend: its blocks are written; the run completes it.
+			if err := e.p1CheckRecord(ctx, last, true); err != nil {
+				return false, err
+			}
 			e.p1ExtManifest = last
 		}
 		return false, nil
@@ -302,17 +464,30 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if P1ExtensionDigest(last.From, last.To, last.FunderNonce, funder, P1PreludeGasPerTx(), maxFee, transfers) != last.Digest {
 			return false, fmt.Errorf("--p1-extend: the credits or funder differ from the extension %d..%d the target recorded", last.From+1, last.To)
 		}
+		if err := e.p1CheckRecord(ctx, last, true); err != nil {
+			return false, fmt.Errorf("--p1-extend: %w", err)
+		}
 		e.p1ExtManifest = last
 		return false, nil
 	}
 	if resumeBlock != fundedTo {
 		return false, fmt.Errorf("--p1-extend: the target's checkpoint %d is below its funded source head %d; finish that range first (same command without --p1-extend, --to %d)", resumeBlock, fundedTo, fundedTo)
 	}
-	if last != nil && last.To == fundedTo && !last.Complete {
-		// The previous extension's range is replayed but the run stopped
-		// before it was marked complete: complete it first.
-		if err := e.p1ExtendComplete(ctx, last); err != nil {
+	if last != nil {
+		// The previous extension: same rules, source and genesis, and the
+		// target head is the head it ended at.
+		if last.To != fundedTo {
+			return false, fmt.Errorf("--p1-extend: the previous extension ends at source block %d, the funded head is %d", last.To, fundedTo)
+		}
+		if err := e.p1CheckRecord(ctx, last, true); err != nil {
 			return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
+		}
+		if !last.Complete {
+			// Its range is replayed but the run stopped before it was
+			// marked complete: complete it first.
+			if err := e.p1ExtendComplete(ctx, last); err != nil {
+				return false, fmt.Errorf("--p1-extend: previous extension: %w", err)
+			}
 		}
 	}
 	plan, err := e.p1ExtendPlan(ctx, fundedTo, to)
@@ -361,23 +536,30 @@ func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPla
 	if err != nil {
 		return nil, err
 	}
-	want, _, err := (&internal.GenesisBlock{GenesisConfig: e.cfg.Profile1Genesis}).ToBlock()
+	rules, err := e.p1Rules()
 	if err != nil {
-		return nil, fmt.Errorf("--p1-extend: genesis: %w", err)
+		return nil, err
+	}
+	var srcFromHash types.Hash
+	if err := e.srcDB.View(ctx, func(srcTx kv.Tx) error {
+		srcFromHash, err = rawdb.ReadCanonicalHash(srcTx, from)
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("--p1-extend: %w", err)
 	}
 	key := e.cfg.Profile1PreludeKey
 	funder := crypto.PubkeyToAddress(key.PublicKey)
 	gas := P1PreludeGasPerTx()
 	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to, SourceHeadHash: srcHash,
 		ExtensionBlocks: []uint64{}, Transfers: len(transfers), Funder: funder,
-		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit()}
+		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit(), SourceFromHash: srcFromHash, Rules: rules}
 	var maxFee *uint256.Int
 	var balance uint256.Int
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
-		if have, _ := rawdb.ReadCanonicalHash(tx, 0); have != want.Hash() {
-			return fmt.Errorf("the target genesis %x is not the --p1-genesis %x (other genesis or validator set)", have[:8], want.Hash().Bytes()[:8])
-		}
 		var err error
+		if m.GenesisHash, err = e.p1CheckGenesis(tx); err != nil {
+			return err
+		}
 		if m.ReplayHeadBefore, m.HeadHashBefore, m.StateRootBefore, err = p1TargetHead(tx); err != nil {
 			return err
 		}
@@ -478,6 +660,13 @@ func (e *EngineV2) p1ExtendWrite(dstTx kv.RwTx, histAgg *state.HistoryAggregator
 	}
 	if err := putU64(dstTx, p1FundedToKey, m.To); err != nil {
 		return parentHash, number, fmt.Errorf("write funded source head: %w", err)
+	}
+	if v, _ := dstTx.GetOne(modules.QMDBMeta, p1RulesKey); len(v) == 0 {
+		// A target from before the rules record: the first extension
+		// records them, later runs check them.
+		if err := e.p1PutRules(dstTx); err != nil {
+			return parentHash, number, err
+		}
 	}
 	e.stats.P1Diag.Add("extension_blocks", uint64(len(p.blocks)))
 	e.stats.P1Diag.Add("extension_txs", uint64(m.Transfers))

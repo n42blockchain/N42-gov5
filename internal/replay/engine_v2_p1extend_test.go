@@ -229,6 +229,8 @@ type p1xRun struct {
 	batch     int
 	progress  func(current, total uint64, bps float64)
 	ctx       context.Context
+	txRules   bool   // --p1-source-tx-rules (the genesis config stands in for --chain)
+	gapMax    uint64 // overrides the gap cap when non-zero
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -257,6 +259,12 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
+	if r.txRules {
+		cfg.Profile1TxRules = env.g.Config
+	}
+	if r.gapMax > 0 {
+		cfg.GapMaxBlocks = r.gapMax
+	}
 	e, err := NewEngineV2(cfg)
 	require.NoError(t, err)
 	defer e.Close()
@@ -690,4 +698,99 @@ func TestP1ExtensionCompletesAfterCrash(t *testing.T) {
 	require.True(t, list[1].Complete)
 	require.EqualValues(t, 10, list[1].From)
 	require.Equal(t, list[0].HeadHashAfter, list[1].HeadHashBefore)
+}
+
+// p1xEditRecord rewrites the extension record of a closed target.
+func p1xEditRecord(t *testing.T, dir string, edit func(m *P1ExtensionManifest)) {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		m, err := p1ReadExtRecord(tx)
+		require.NoError(t, err)
+		require.NotNil(t, m)
+		edit(m)
+		enc, err := json.Marshal(m)
+		require.NoError(t, err)
+		return tx.Put(modules.QMDBMeta, p1ExtKey, enc)
+	}))
+}
+
+// TestP1ExtensionRulesAndRecordChecks: the rules (source tx rules, chain
+// config, gap settings) recorded by the first run and by each extension,
+// the previous extension's head hash and source hashes are checked on a
+// new extension and on a resume; a mismatch is refused.
+func TestP1ExtensionRulesAndRecordChecks(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	credits := NewP1AllocDelta()
+	credits.AddPrecreate(env.src.fresh, 9)
+	cr := []*P1AllocDelta{credits}
+
+	// Other rules than the first run's on a new extension: refused.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 10, extend: true, credits: cr, txRules: true})
+	require.ErrorContains(t, err, "rules differ")
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 10, extend: true, credits: cr, gapMax: 7})
+	require.ErrorContains(t, err, "rules differ")
+	// And on a plain resume inside the funded head.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, base), to: 6, txRules: true})
+	require.ErrorContains(t, err, "rules differ")
+
+	// An extension 7..10 records its rules, genesis and source hashes.
+	ext := p1xCopy(t, base)
+	_, err = env.run(t, p1xRun{dst: ext, to: 10, extend: true, credits: cr})
+	require.NoError(t, err)
+	var rec P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, ext).ext, &rec))
+	require.Equal(t, env.src.hashes[6], rec.SourceFromHash)
+	require.Equal(t, env.src.hashes[10], rec.SourceHeadHash)
+	require.NotEqual(t, types.Hash{}, rec.GenesisHash)
+	require.NotEqual(t, types.Hash{}, rec.Rules.ChainConfigDigest)
+	require.False(t, rec.Rules.SourceTxRules)
+
+	// The next extension checks the previous record.
+	bad := p1xCopy(t, ext)
+	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.HeadHashAfter[0] ^= 1 })
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true})
+	require.ErrorContains(t, err, "is not the recorded head after the extension")
+	bad = p1xCopy(t, ext)
+	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.SourceHeadHash[0] ^= 1 })
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true})
+	require.ErrorContains(t, err, "another source chain")
+	bad = p1xCopy(t, ext)
+	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.Rules.GapMaxBlocks++ })
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true})
+	require.ErrorContains(t, err, "rules differ")
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true, txRules: true})
+	require.ErrorContains(t, err, "rules differ")
+	// Unchanged, the next extension goes through.
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, ext), to: 12, extend: true})
+	require.NoError(t, err)
+
+	// A resumed extension checks its record too.
+	mid := p1xCopy(t, base)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, batch: 2, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, extend: true, credits: cr, batch: 2, txRules: true})
+	require.ErrorContains(t, err, "rules differ")
+	_, err = env.run(t, p1xRun{dst: p1xCopy(t, mid), to: 12, batch: 2, txRules: true})
+	require.ErrorContains(t, err, "rules differ")
+	bad = p1xCopy(t, mid)
+	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.SourceFromHash[0] ^= 1 })
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, extend: true, credits: cr, batch: 2})
+	require.ErrorContains(t, err, "another source chain")
+	bad = p1xCopy(t, mid)
+	p1xEditRecord(t, bad, func(m *P1ExtensionManifest) { m.HeadHashBefore[0] ^= 1 })
+	_, err = env.run(t, p1xRun{dst: bad, to: 12, batch: 2})
+	require.ErrorContains(t, err, "the record has")
+	_, err = env.run(t, p1xRun{dst: mid, to: 12, extend: true, credits: cr, batch: 2})
+	require.NoError(t, err)
 }

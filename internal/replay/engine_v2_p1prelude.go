@@ -284,6 +284,10 @@ func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 		if err := putU64(dstTx, p1FundedToKey, fundedTo); err != nil {
 			return parentHash, number, fmt.Errorf("write funded source head: %w", err)
 		}
+		// The rules the target is built with; every later run checks them.
+		if err := e.p1PutRules(dstTx); err != nil {
+			return parentHash, number, err
+		}
 	}
 	e.stats.P1Diag.Add("prelude_blocks", uint64(len(blocks)))
 	e.stats.P1Diag.Add("prelude_txs", uint64(len(txs)))
