@@ -64,6 +64,9 @@ func main() {
 	preludeThreshold := flag.String("prelude-threshold", "0", "N (decimal, 1 N = 1e18 wei); 0 = off. Balance-only alloc accounts below it move out of the genesis to prelude transfers (zero balances are deleted); needs --prelude-funder-key and --prelude-moved-out")
 	movedOut := flag.String("prelude-moved-out", "", "write the moved accounts as a delta file (public data) here; pass it to replay-v2 as one more --p1-prelude file")
 	newPreludeKey := flag.String("new-prelude-funder-key", "", "generate a prelude funder key into this file (mode 0600, refuses to overwrite), print its address and exit")
+	blockIntervalMs := flag.Uint64("block-interval-ms", 8000, "hotstuff.blockIntervalMs, the slot interval (whole seconds, as replay-v2 requires)")
+	baseTimeoutMs := flag.Uint64("base-timeout-ms", 0, "hotstuff.baseTimeoutMs; 0 keeps the standard genesis value")
+	maxTimeoutMs := flag.Uint64("max-timeout-ms", 0, "hotstuff.maxTimeoutMs; 0 keeps the standard genesis value")
 	flag.Parse()
 	if *newPreludeKey != "" {
 		addr, err := newFunderKey(*newPreludeKey)
@@ -121,7 +124,12 @@ func main() {
 		vals = append(vals, map[string]string{"address": addr.Hex(), "blsKey": hexutil.Encode(pk)})
 	}
 	hsm["validators"] = vals
-	hsm["blockIntervalMs"] = 8000
+	timing, err := applyTiming(hsm, *blockIntervalMs, *baseTimeoutMs, *maxTimeoutMs)
+	must(err)
+	if timing.base <= timing.interval {
+		fmt.Fprintf(os.Stderr, "WARNING: baseTimeoutMs %d does not exceed blockIntervalMs %d: every view that waits for the next slot will time out first\n",
+			timing.base, timing.interval)
+	}
 	hsm["gasLimit"] = *gasLimit
 	hsm["devBlockReward"] = *reward
 	pool := params.MainnetQMDBStaggeredChainConfig.HotStuff.CommitteePool
@@ -232,6 +240,8 @@ func main() {
 		must(writeFileMode(*keysOut, kenc, 0o600))
 	}
 	fmt.Println("alloc", len(alloc), "chainId", back.Config.ChainID, "validators", len(back.Config.HotStuff.Validators), "time", back.Timestamp, "secret", secret)
+	fmt.Println("blockIntervalMs", back.Config.HotStuff.BlockIntervalMs, "baseTimeoutMs", back.Config.HotStuff.BaseTimeoutMs,
+		"maxTimeoutMs", back.Config.HotStuff.MaxTimeoutMs, "configDigest", hexutil.Encode(digest[:]))
 	for _, v := range vals {
 		fmt.Println("validator", v["address"], v["blsKey"])
 	}
@@ -474,4 +484,50 @@ func addBalance(alloc conf.GenesisAlloc, a types.Address, amount *big.Int) error
 	acc.Balance = bal.Add(bal, amount).String()
 	alloc[a] = acc
 	return nil
+}
+
+// hotstuffTiming is the slot interval and view timeouts a genesis carries.
+type hotstuffTiming struct{ interval, base, max uint64 }
+
+// applyTiming sets hotstuff.blockIntervalMs and, when non-zero, the view
+// timeouts in the genesis hotstuff map, and returns the resulting values.
+// The interval must be a whole number of seconds (replay-v2's sealer stamps
+// whole-second slots) and the timeouts must satisfy 1 <= base <= max.
+func applyTiming(hsm map[string]any, intervalMs, baseMs, maxMs uint64) (hotstuffTiming, error) {
+	if intervalMs == 0 || intervalMs%1000 != 0 {
+		return hotstuffTiming{}, fmt.Errorf("--block-interval-ms %d must be a positive whole number of seconds", intervalMs)
+	}
+	hsm["blockIntervalMs"] = intervalMs
+	if baseMs != 0 {
+		hsm["baseTimeoutMs"] = baseMs
+	}
+	if maxMs != 0 {
+		hsm["maxTimeoutMs"] = maxMs
+	}
+	t := hotstuffTiming{interval: intervalMs, base: jsonUint(hsm["baseTimeoutMs"]), max: jsonUint(hsm["maxTimeoutMs"])}
+	if t.base == 0 {
+		return t, errors.New("hotstuff.baseTimeoutMs is missing or zero")
+	}
+	if t.max < t.base {
+		return t, fmt.Errorf("hotstuff.maxTimeoutMs %d is below baseTimeoutMs %d", t.max, t.base)
+	}
+	return t, nil
+}
+
+// jsonUint reads a non-negative integer that came from JSON (float64) or
+// was set here (uint64); anything else reads as 0.
+func jsonUint(v any) uint64 {
+	switch x := v.(type) {
+	case uint64:
+		return x
+	case float64:
+		if x >= 0 && x == float64(uint64(x)) {
+			return uint64(x)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil && n >= 0 {
+			return uint64(n)
+		}
+	}
+	return 0
 }
