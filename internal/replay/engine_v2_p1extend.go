@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 
@@ -50,6 +51,7 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
+	"github.com/n42blockchain/N42/params"
 )
 
 var (
@@ -61,7 +63,9 @@ var (
 )
 
 // P1ExtensionManifestVersion is the format version of the manifest.
-const P1ExtensionManifestVersion = 1
+// Version 2 adds the tool version and commit and the head hashes and state
+// roots before and after the extension.
+const P1ExtensionManifestVersion = 2
 
 // P1ExtensionsListFile is the cumulative manifest list in the target dir.
 const P1ExtensionsListFile = "p1-extensions.json"
@@ -91,9 +95,64 @@ type P1ExtensionManifest struct {
 	FunderRequired   string        `json:"funderRequired"`
 	MaxFee           string        `json:"maxFeePerGas"`
 	Digest           types.Hash    `json:"digest"`
+	// ToolVersion and ToolCommit identify the binary that planned the
+	// extension (params version, VCS revision).
+	ToolVersion string `json:"toolVersion"`
+	ToolCommit  string `json:"toolCommit"`
+	// HeadHashBefore and StateRootBefore are the hash and executed state
+	// root of replay block ReplayHeadBefore.
+	HeadHashBefore  types.Hash `json:"headHashBefore"`
+	StateRootBefore types.Hash `json:"stateRootBefore"`
 	// ReplayHeadAfter is the replay height of source block H', set when
-	// the run that replays H' completes.
-	ReplayHeadAfter uint64 `json:"replayHeadAfter,omitempty"`
+	// the run that replays H' completes, with its hash and executed state
+	// root.
+	ReplayHeadAfter uint64     `json:"replayHeadAfter,omitempty"`
+	HeadHashAfter   types.Hash `json:"headHashAfter"`
+	StateRootAfter  types.Hash `json:"stateRootAfter"`
+}
+
+// p1ToolCommit is the VCS revision of this binary: params.GitCommit when
+// the build sets it, else the Go build info (with "-dirty" for a modified
+// tree), else "unknown".
+func p1ToolCommit() string {
+	if params.GitCommit != "" {
+		return params.GitCommit
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		var rev, dirty string
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				if s.Value == "true" {
+					dirty = "-dirty"
+				}
+			}
+		}
+		if rev != "" {
+			return rev + dirty
+		}
+	}
+	return "unknown"
+}
+
+// p1TargetHead reads the target's replay head: its number, block hash and
+// executed state root.
+func p1TargetHead(tx kv.Tx) (number uint64, hash, root types.Hash, err error) {
+	v, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_chain_head"))
+	if len(v) < 8 {
+		return 0, hash, root, errors.New("the target has no replay chain head")
+	}
+	number = binary.BigEndian.Uint64(v)
+	if hash, err = rawdb.ReadCanonicalHash(tx, number); err != nil || hash == (types.Hash{}) {
+		return number, hash, root, fmt.Errorf("the target head %d has no canonical hash: %v", number, err)
+	}
+	exec, ok, err := rawdb.ReadExecutedResult(tx, hash)
+	if err != nil || !ok {
+		return number, hash, root, fmt.Errorf("the target head %d has no executed result: %v", number, err)
+	}
+	return number, hash, exec.Root, nil
 }
 
 // p1ExtPlan is an extension to write in the run's first batch.
@@ -298,18 +357,18 @@ func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPla
 	funder := crypto.PubkeyToAddress(key.PublicKey)
 	gas := P1PreludeGasPerTx()
 	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to, SourceHeadHash: srcHash,
-		ExtensionBlocks: []uint64{}, Transfers: len(transfers), Funder: funder}
+		ExtensionBlocks: []uint64{}, Transfers: len(transfers), Funder: funder,
+		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit()}
 	var maxFee *uint256.Int
 	var balance uint256.Int
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error {
 		if have, _ := rawdb.ReadCanonicalHash(tx, 0); have != want.Hash() {
 			return fmt.Errorf("the target genesis %x is not the --p1-genesis %x (other genesis or validator set)", have[:8], want.Hash().Bytes()[:8])
 		}
-		v, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_chain_head"))
-		if len(v) < 8 {
-			return errors.New("the target has no replay chain head")
+		var err error
+		if m.ReplayHeadBefore, m.HeadHashBefore, m.StateRootBefore, err = p1TargetHead(tx); err != nil {
+			return err
 		}
-		m.ReplayHeadBefore = binary.BigEndian.Uint64(v)
 		head := rawdb.ReadHeaderByNumber(tx, m.ReplayHeadBefore)
 		if head == nil {
 			return fmt.Errorf("the target head %d has no header", m.ReplayHeadBefore)
@@ -435,12 +494,9 @@ func (e *EngineV2) p1ExtendFinish(ctx context.Context) error {
 		if len(v) < 8 || binary.BigEndian.Uint64(v) != m.To {
 			return fmt.Errorf("extension %d..%d: the target has not replayed source block %d", m.From+1, m.To, m.To)
 		}
-		h, _ := tx.GetOne(modules.QMDBMeta, []byte("replay_chain_head"))
-		if len(h) < 8 {
-			return errors.New("the target has no replay chain head")
-		}
-		m.ReplayHeadAfter = binary.BigEndian.Uint64(h)
-		return nil
+		var err error
+		m.ReplayHeadAfter, m.HeadHashAfter, m.StateRootAfter, err = p1TargetHead(tx)
+		return err
 	}); err != nil {
 		return err
 	}

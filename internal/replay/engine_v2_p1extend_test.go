@@ -270,7 +270,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 // p1xHead is what a test reads back from a target.
 type p1xHead struct {
 	srcHeight, chainHead, fundedTo uint64
-	hash                           types.Hash
+	hash, root                     types.Hash
 	ext                            []byte
 }
 
@@ -294,6 +294,9 @@ func p1xReadHead(t *testing.T, dir string) p1xHead {
 		}
 		h.srcHeight, h.chainHead, h.fundedTo = u([]byte("replay_src_height")), u([]byte("replay_chain_head")), u(p1FundedToKey)
 		h.hash, _ = rawdb.ReadCanonicalHash(tx, h.chainHead)
+		if exec, ok, _ := rawdb.ReadExecutedResult(tx, h.hash); ok {
+			h.root = exec.Root
+		}
 		v, _ := tx.GetOne(modules.QMDBMeta, p1ExtKey)
 		h.ext = append([]byte(nil), v...)
 		return nil
@@ -467,6 +470,16 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.Equal(t, h0.chainHead, m.ReplayHeadBefore)
 	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
 	require.Equal(t, h1.chainHead, m.ReplayHeadAfter)
+	// Tool identity, head hashes and state roots before and after.
+	require.Equal(t, P1ExtensionManifestVersion, m.Version)
+	require.Equal(t, params.VersionWithMeta, m.ToolVersion)
+	require.NotEmpty(t, m.ToolCommit)
+	require.Equal(t, h0.hash, m.HeadHashBefore)
+	require.Equal(t, h0.root, m.StateRootBefore)
+	require.Equal(t, h1.hash, m.HeadHashAfter)
+	require.Equal(t, h1.root, m.StateRootAfter)
+	require.NotEqual(t, types.Hash{}, m.StateRootBefore)
+	require.NotEqual(t, m.StateRootBefore, m.StateRootAfter)
 	require.Equal(t, 3, m.Transfers)
 	require.Equal(t, 1, m.CreditAddresses)
 	require.Equal(t, 1, m.CreditPrecreates)
