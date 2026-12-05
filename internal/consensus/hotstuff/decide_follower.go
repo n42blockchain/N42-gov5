@@ -41,8 +41,16 @@ type DecideFollower struct {
 	// the gossip to deliver the gap, which it never does.
 	catchUp func(types.Hash)
 
+	// tipSource and tipCatchUpTo drive the tip poll (follower_tip_poll.go).
+	tipSource    TipCommitQCSource
+	tipCatchUpTo func(hash types.Hash, number uint64)
+
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending
+	// lastDecide is when the last verified Decide arrived; tipCommitted the
+	// last tip-poll block committed here (guarded by mu).
+	lastDecide   time.Time
+	tipCommitted types.Hash
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -176,6 +184,10 @@ func (f *DecideFollower) Start() error {
 			}
 		}
 	}()
+	if f.tipSource != nil {
+		f.wg.Add(1)
+		go f.tipPollLoop()
+	}
 	log.Info("hotstuff: following committed blocks through H2-v4 Decides (non-validator)",
 		"topic", h2V4GossipTopic, "validators", f.set.Len())
 	return nil
@@ -207,6 +219,9 @@ func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
 		return fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", decide.CommitQC.SignerCount(), f.set.QuorumSize())
 	}
 	qc := decide.CommitQC.Clone()
+	f.mu.Lock()
+	f.lastDecide = time.Now()
+	f.mu.Unlock()
 	f.commit(decide.View, decide.BlockHash, &qc)
 	return nil
 }
