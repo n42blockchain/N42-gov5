@@ -220,20 +220,21 @@ func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
 }
 
 type p1xRun struct {
-	dst       string
-	g         *conf.Genesis
-	to        uint64
-	extend    bool
-	credits   []*P1AllocDelta
-	repairOut string
-	batch     int
-	progress  func(current, total uint64, bps float64)
-	ctx       context.Context
-	txRules   bool   // --p1-source-tx-rules (the genesis config stands in for --chain)
-	gapMax    uint64 // overrides the gap cap when non-zero
-	probeOut  string // --p1-probe-out
-	probe     *P1ProbeResult
-	autoTopup bool
+	dst        string
+	g          *conf.Genesis
+	to         uint64
+	extend     bool
+	credits    []*P1AllocDelta
+	repairOut  string
+	batch      int
+	progress   func(current, total uint64, bps float64)
+	ctx        context.Context
+	txRules    bool   // --p1-source-tx-rules (the genesis config stands in for --chain)
+	gapMax     uint64 // overrides the gap cap when non-zero
+	probeOut   string // --p1-probe-out
+	probe      *P1ProbeResult
+	autoTopup  bool
+	tailBundle string // --p1-tail-bundle
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -262,6 +263,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.Profile1ProbeOut = r.probeOut
 	cfg.Profile1ExtendProbe = r.probe
 	cfg.AutoTopup = r.autoTopup
+	cfg.Profile1TailBundle = r.tailBundle
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress
@@ -272,7 +274,9 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 		cfg.GapMaxBlocks = r.gapMax
 	}
 	e, err := NewEngineV2(cfg)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	defer e.Close()
 	ctx := r.ctx
 	if ctx == nil {
