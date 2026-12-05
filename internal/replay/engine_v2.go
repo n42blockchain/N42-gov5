@@ -581,35 +581,11 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				// In-memory across batches; the root is history-dependent, so resume
 				// reloads the exact forest from the persisted entry log (not a rebuild
 				// from the key set). kv.RwTx satisfies qmdb.Putter/Getter directly.
-				if e.qmdbRC == nil {
-					rc := commitment.NewQMDBRootComputer()
-					// Back the live-key index with MDBX (persistent, off-heap) BEFORE
-					// LoadFrom so reload trusts the on-disk index + twig roots instead
-					// of rescanning the whole entry log.
-					rc.UseMDBXIndex(dstTx)
-					if err := rc.LoadFrom(dstTx); err != nil {
-						return fmt.Errorf("QMDB reload: %w", err)
-					}
-					rc.SetCold(dstTx)
-					rc.EvictFlushed() // free the freshly-loaded window (already on disk)
-					if e.cfg.QMDBUndoWindow > 0 {
-						// Capture per-block undo records (slot deactivations + cursor
-						// watermark) so eth_getProof can serve the last N heights.
-						rc.EnableUndoRecording()
-					}
-					if e.cfg.QMDBHistory {
-						// Journal the FULL-history layer (death stamps, key versions,
-						// top band) for any-height ProofAtHeight. Archival mode.
-						rc.EnableHistory(dstTx)
-					}
-					e.qmdbRC = rc
+				rc, err := e.qmdbBind(dstTx)
+				if err != nil {
+					return err
 				}
-				qmdbRC = e.qmdbRC
-				// Re-point the cold reader and index at THIS batch's tx (the prior
-				// batch's tx is rolled back); faults/index reads use committed data.
-				qmdbRC.SetCold(dstTx)
-				qmdbRC.SetIndexTx(dstTx)
-				qmdbRC.SetHistoryTx(dstTx)
+				qmdbRC = rc
 
 			case useBMT:
 				// BMT path — Binary Merkle Tree (Blake3, content-addressed)
@@ -1426,26 +1402,13 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 			lastVersion := newBlockNum - 1
 
 			// Update head pointers — node startup reads these.
-			if lastHash, err := rawdb.ReadCanonicalHash(dstTx, lastVersion); err == nil && lastHash != (types.Hash{}) {
-				rawdb.WriteHeadBlockHash(dstTx, lastHash)
-				rawdb.WriteHeadHeaderHash(dstTx, lastHash)
-				// Genesis init leaves the QMDB applied marker at block 0. A node
-				// that boots from this target sees PlainState at the head but the
-				// marker at 0, takes it for a half-healed discontinuity and rolls
-				// the canonical head back to genesis. Advance it with the head, in
-				// the same transaction as the state it describes.
-				if useQMDB {
-					if err := rawdb.WriteQMDBApplied(dstTx, lastVersion, lastHash); err != nil {
-						return fmt.Errorf("write qmdb applied marker: %w", err)
-					}
-				}
+			if err := writeHeadPointers(dstTx, lastVersion, useQMDB); err != nil {
+				return err
 			}
 
 			// Write target chain head for all modes (critical for gap-fill + AppendDup).
-			var headBuf [8]byte
-			binary.BigEndian.PutUint64(headBuf[:], lastVersion)
-			if err := dstTx.Put(resumeTable, []byte("replay_chain_head"), headBuf[:]); err != nil {
-				return fmt.Errorf("write replay chain head: %w", err)
+			if err := writeReplayChainHead(dstTx, resumeTable, lastVersion); err != nil {
+				return err
 			}
 
 			if useBMT && bmtTree != nil {
@@ -1469,27 +1432,11 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 					return fmt.Errorf("write BMT version: %w", err)
 				}
 			} else if useQMDB && qmdbRC != nil {
-				// QMDB: persist the positional entry log + twig meta (sequential
-				// appends) so a cross-process restart can reload the exact forest.
-				// FlushTo also writes "root"/"nextSlot" into QMDBMeta.
-				bytesW, ferr := qmdbRC.FlushTo(dstTx)
+				bytesW, ferr := flushQMDB(dstTx, qmdbRC, lastVersion)
 				if ferr != nil {
-					return fmt.Errorf("QMDB flush: %w", ferr)
+					return ferr
 				}
-				// Offline batch tool: a failed batch aborts the whole run and
-				// resume reloads from disk, so adopt the flush cursor eagerly
-				// (no rollback-with-live-tree path to protect).
-				qmdbRC.CommitFlushed()
-				// Evict the just-flushed entries from RAM (recoverable from the cold
-				// reader = this tx's persisted log). Bounds resident memory to the
-				// unflushed window instead of O(history).
-				qmdbRC.EvictFlushed()
 				qRoot := qmdbRC.Root()
-				var verBuf [8]byte
-				binary.BigEndian.PutUint64(verBuf[:], lastVersion)
-				if err := dstTx.Put(modules.QMDBMeta, []byte("version"), verBuf[:]); err != nil {
-					return fmt.Errorf("write QMDB version: %w", err)
-				}
 				e.log.Info("batch done",
 					"blocks", fmt.Sprintf("%d-%d", from, lastVersion),
 					"qmdbRoot", qRoot.Hex()[:16],
