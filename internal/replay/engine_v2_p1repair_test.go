@@ -45,6 +45,17 @@ func TestP1AllocDeltaRoundTrip(t *testing.T) {
 	if got.Total().Uint64() != 112 {
 		t.Fatalf("total = %s", got.Total().Dec())
 	}
+	if got.SourceTo != 0 {
+		t.Fatalf("sourceTo = %d, want 0", got.SourceTo)
+	}
+	// A reward delta carries its source head.
+	d.SourceTo = 42
+	if err := WriteP1AllocDelta(path, d); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = ReadP1AllocDelta(path); err != nil || got.SourceTo != 42 {
+		t.Fatalf("sourceTo round trip: %v %+v", err, got)
+	}
 }
 
 func TestP1RepairOpenResumeRules(t *testing.T) {

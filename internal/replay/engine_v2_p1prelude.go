@@ -131,6 +131,12 @@ func P1PreludeTxsPerBlock(gasLimit, gasPerTx uint64) int {
 // BuildP1PreludeTxs signs the prelude transfers from key: nonce i for
 // transfers[i], chain id chainID.
 func BuildP1PreludeTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1PreludeTransfer, gasPerTx uint64, maxFee *uint256.Int) ([]*transaction.Transaction, error) {
+	return BuildP1TransferTxs(chainID, key, transfers, gasPerTx, maxFee, 0)
+}
+
+// BuildP1TransferTxs signs funder transfers from key: nonce startNonce+i
+// for transfers[i], chain id chainID.
+func BuildP1TransferTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1PreludeTransfer, gasPerTx uint64, maxFee *uint256.Int, startNonce uint64) ([]*transaction.Transaction, error) {
 	funder := crypto.PubkeyToAddress(key.PublicKey)
 	signer := transaction.LatestSignerForChainID(chainID)
 	cid, overflow := uint256.FromBig(chainID)
@@ -145,7 +151,7 @@ func BuildP1PreludeTxs(chainID *big.Int, key *ecdsa.PrivateKey, transfers []P1Pr
 		}
 		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
 			ChainID:   cid.Clone(),
-			Nonce:     uint64(i),
+			Nonce:     startNonce + uint64(i),
 			GasTipCap: uint256.NewInt(p1PreludeTip),
 			GasFeeCap: maxFee.Clone(),
 			Gas:       gasPerTx,
@@ -267,6 +273,21 @@ func (e *EngineV2) p1Prelude(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	}
 	if err := dstTx.Put(modules.QMDBMeta, p1PreludeKey, p1PreludeMarker(uint64(len(blocks)), uint64(len(txs)), digest)); err != nil {
 		return parentHash, number, fmt.Errorf("write prelude marker: %w", err)
+	}
+	// A reward delta (reserve-mode genesis) makes its source head the
+	// target's funded source head; runs past it extend (--p1-extend).
+	fundedTo, err := P1PreludeFundedTo(e.cfg.Profile1PreludeDeltas...)
+	if err != nil {
+		return parentHash, number, err
+	}
+	if fundedTo > 0 {
+		if err := putU64(dstTx, p1FundedToKey, fundedTo); err != nil {
+			return parentHash, number, fmt.Errorf("write funded source head: %w", err)
+		}
+		// The rules the target is built with; every later run checks them.
+		if err := e.p1PutRules(dstTx); err != nil {
+			return parentHash, number, err
+		}
 	}
 	e.stats.P1Diag.Add("prelude_blocks", uint64(len(blocks)))
 	e.stats.P1Diag.Add("prelude_txs", uint64(len(txs)))

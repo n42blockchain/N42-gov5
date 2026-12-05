@@ -106,6 +106,16 @@ type EngineV2 struct {
 	// built (engine_v2_p1prelude.go); nil outside the prelude.
 	p1PreludeBlock   []*transaction.Transaction
 	p1PreludeChecked bool
+	// p1Ext is the extension the first batch writes (engine_v2_p1extend.go);
+	// p1ExtManifest describes this run's extension, new or resumed.
+	p1Ext         *p1ExtPlan
+	p1ExtManifest *P1ExtensionManifest
+	// p1ExtCheckOn counts, in a run that appends an extension, what a
+	// repair pass would record (p1ExtCheckCount, on top of the target's
+	// p1ExtCheckBase) without changing any state: the post-append probe.
+	p1ExtCheckOn    bool
+	p1ExtCheckBase  uint64
+	p1ExtCheckCount uint64
 
 	// lastRegistryRoot is the most recent source MobileRegistryRoot seen, the
 	// value a target header carries when the target config puts the root in
@@ -340,7 +350,24 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		return nil, fmt.Errorf("replay-v2: read resume point: %w", err)
 	}
 
-	if err := e.p1RepairOpen(resumeBlock); err != nil {
+	repairResume := resumeBlock
+	if e.profile1() {
+		newExt, err := e.p1ExtendPrepare(ctx, resumeBlock)
+		if err != nil {
+			return nil, fmt.Errorf("replay-v2: %w", err)
+		}
+		if newExt {
+			// A probe of a new extension starts a new delta.
+			repairResume = 0
+		}
+		if from, to, ok := e.P1ExtensionRange(); ok && e.cfg.StatsFile != "" {
+			e.cfg.StatsFile = P1RangePath(e.cfg.StatsFile, from, to)
+		}
+	}
+	if err := e.p1RepairOpen(repairResume); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+	if err := e.p1ExtCheckOpen(ctx); err != nil {
 		return nil, fmt.Errorf("replay-v2: %w", err)
 	}
 
@@ -351,6 +378,11 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 	}
 
 	if startBlock > e.cfg.ToBlock {
+		// An extension whose last batch committed before its manifest was
+		// written completes here; a complete one has its files verified.
+		if err := e.p1ExtendFinish(ctx); err != nil {
+			return e.stats, fmt.Errorf("replay-v2: extension manifest: %w", err)
+		}
 		e.log.Info("already complete", "lastSourceBlock", resumeBlock)
 		return e.stats, nil
 	}
@@ -379,6 +411,9 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 			e.stats.CurrentBlock = batchEnd
 			e.cfg.ProgressFn(batchEnd, e.cfg.ToBlock, e.stats.BlocksPerSecond())
 		}
+	}
+	if err := e.p1ExtendFinish(ctx); err != nil {
+		return e.stats, fmt.Errorf("replay-v2: extension manifest: %w", err)
 	}
 
 	if e.cfg.VerifyPlainQMDB {
@@ -890,6 +925,13 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 			} else if err := e.p1PreludeCheckResume(dstTx, genesisHeader.BaseFee); err != nil {
 				return err
 			}
+			if e.p1Ext != nil {
+				// A new extension: its blocks follow the head, before the
+				// first source block of the range.
+				if parentHash, newBlockNum, err = e.p1ExtendWrite(dstTx, histAgg, qmdbRC, parentHash, newBlockNum); err != nil {
+					return err
+				}
+			}
 		}
 
 		// Set MPT StateReader once per batch (dstTx is constant within batch).
@@ -1371,6 +1413,9 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				if err := e.p1Flush(dstTx); err != nil {
 					return err
 				}
+				if err := e.p1ExtCheckFlush(dstTx); err != nil {
+					return err
+				}
 			}
 
 			// End of batch: flush the aggregated history indices (one read+union+
@@ -1662,6 +1707,8 @@ func (e *EngineV2) replayTxs(
 			if e.p1Repair != nil && pre.shortGas {
 				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
 				pre.shortGas = false
+			} else if e.p1ExtCheckOn && pre.shortGas {
+				e.p1ExtCheckCount++ // a probe would record a precreate
 			}
 		}
 		ibs.Prepare(tx.Hash(), srcBlkHash, i)
@@ -1707,6 +1754,9 @@ func (e *EngineV2) replayTxs(
 			if err != nil && e.p1Repair != nil {
 				e.stats.P1Diag.Add("repair_topup_unresolved", 1)
 			}
+		}
+		if err != nil && e.p1ExtCheckOn && e.p1Repair == nil && strings.Contains(err.Error(), "insufficient funds") {
+			e.p1ExtCheckCount++ // a probe would record a top-up
 		}
 		if err != nil {
 			e.stats.TxFailed.Add(1)
