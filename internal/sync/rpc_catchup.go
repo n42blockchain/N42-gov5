@@ -145,6 +145,19 @@ func (s *Service) CatchUpToHash(hash types.Hash) {
 	s.FetchBlockByHash(hash)
 }
 
+// CatchUpToCommitted is CatchUpToHash for a CommitQC-verified hash whose
+// block number the caller authenticated as well (the number comes from the
+// QC block's own header, whose hash equals the verified QC.BlockHash). The
+// binding makes the request a numeric range target at once instead of a
+// by-hash fetch. The caller must have verified the QC; nothing here does.
+func (s *Service) CatchUpToCommitted(hash types.Hash, number uint64) {
+	if hash == (types.Hash{}) || number == 0 {
+		return
+	}
+	s.observeCatchUpBlock(hash, number)
+	s.CatchUpToHash(hash)
+}
+
 // observeCatchUpBlock remembers a hash->number binding even when the block is
 // only future-queued and not yet in the database. CommitQC usually follows the
 // direct-pushed proposal body, so retaining this observation lets the later

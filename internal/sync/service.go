@@ -199,6 +199,9 @@ type Service struct {
 	// commitQCAnchorOverride replaces the commit_qc/1 network exchange
 	// (request + strict QC verification) in tests; nil in production.
 	commitQCAnchorOverride commitQCAnchorFn
+	// tipCommitQCOverride replaces the commit_qc/1 highest-QC exchange
+	// (RequestTipCommitQCs) in tests; nil in production.
+	tipCommitQCOverride func(ctx context.Context, pid peer.ID) (*v11.CommitQCReply, error)
 	// catchUpBook remembers per-peer catch-up failures, back-off and latency.
 	catchUpBook catchUpPeerBook
 	// syncModes is the S5 Live/Range mode machine and rangeEnd the highest
