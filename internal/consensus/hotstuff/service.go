@@ -1864,6 +1864,10 @@ func (s *Service) recoverState() error {
 		}
 	}
 
+	if err := s.raiseCP1StartView(state); err != nil {
+		return err
+	}
+
 	log.Info("hotstuff: recovering persisted state",
 		"view", state.View, "timeouts", state.ConsecutiveTimeouts,
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
@@ -2750,6 +2754,43 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	// vote store right after recovery, still before any message is signed.
 	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
 		return fmt.Errorf("journal AM43 vote floor: %w", err)
+	}
+	return nil
+}
+
+// raiseCP1StartView starts the pacemaker of a datadir initialised from a
+// snapshot bundle at max(q + 1, floor), where q is the bundle's anchor QC
+// view and floor the AM43 floor known before recovery (journal or operator).
+// A wiped key may have signed anything at or below q before the wipe;
+// starting at the engine's default view 1 made it announce that view with
+// a second, possibly different Timeout. Raising the view before
+// RestoreState keeps every guard restored afterwards intact.
+func (s *Service) raiseCP1StartView(state *ConsensusState) error {
+	var (
+		q     uint64
+		fromQ bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		q, fromQ, err = ReadCP1AnchorView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
+	}
+	if !fromQ || q == math.MaxUint64 {
+		return nil
+	}
+	start := ViewNumber(q + 1)
+	if !state.VoteFloorPending && state.VoteFloor > start {
+		start = state.VoteFloor
+	}
+	if s.operatorVoteFloor != nil && *s.operatorVoteFloor > start {
+		start = *s.operatorVoteFloor
+	}
+	if start > state.View {
+		log.Warn("hotstuff: CP1 snapshot start, pacemaker starts above the anchor",
+			"view", start, "persistedView", state.View, "q", q)
+		state.View = start
 	}
 	return nil
 }
