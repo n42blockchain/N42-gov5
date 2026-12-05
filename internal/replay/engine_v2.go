@@ -168,6 +168,11 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		cfg.GapTolerance = 15
 	}
 
+	// Refuse a bad --p1-tail-bundle before any output is opened.
+	if err := checkP1TailConfig(&cfg); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+
 	logger := log2.New("module", "replay-v2")
 
 	// Write structured logs to file.
@@ -218,10 +223,6 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		return nil, fmt.Errorf("replay-v2: %w", err)
 	} else {
 		e.cfg = cfg
-	}
-
-	if err := checkP1TailConfig(&e.cfg); err != nil {
-		return nil, fmt.Errorf("replay-v2: %w", err)
 	}
 
 	// Build the BLS mobile-voter re-sealer if enabled (derives the key pool).
