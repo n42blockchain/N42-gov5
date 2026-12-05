@@ -842,10 +842,36 @@ func (s *Service) Stop() {
 	log.Info("HotStuff service stopped")
 }
 
+// produceForStartView builds for the view the engine starts in when this
+// node leads it. Production is otherwise triggered only by OutputViewChanged,
+// which the start view never emits, so a leader of its start view (genesis
+// view 1, or the view a whole set restarts in) built nothing and the view
+// timed out (mxb1/mxb2 VIEW 1). Profile 1 only: there the production
+// refusals (floor, timed-out view, Round-1 commitment, sealed-view
+// reservation) keep a restart into a view this node already proposed in from
+// building a second block; other chains have no such guard. Runs on the
+// output goroutine, which owns pendingProduction.
+func (s *Service) produceForStartView() {
+	ce := s.consensusEngine()
+	if ce == nil || s.blockProducer == nil {
+		return
+	}
+	ce.mu.Lock()
+	p1 := ce.profile1()
+	ce.mu.Unlock()
+	if !p1 || !ce.IsCurrentLeader() {
+		return
+	}
+	view := ce.CurrentView()
+	log.Info("hotstuff: leading the start view, building", "view", uint64(view))
+	s.triggerBlockProduction(view, ce.LockedQC().BlockHash)
+}
+
 // processOutputs reads EngineOutput actions and dispatches them.
 func (s *Service) processOutputs() {
 	defer s.wg.Done()
 
+	s.produceForStartView()
 	for {
 		select {
 		case <-s.ctx.Done():
