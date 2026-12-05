@@ -133,6 +133,12 @@ type ConfigV2 struct {
 	// credits; the append's head must reach the probe's head hash.
 	Profile1ProbeOut    string
 	Profile1ExtendProbe *P1ProbeResult
+	// Profile1TailBundle, when set, writes the snapshot bundle of the
+	// replayed head H into this directory once the run has committed its
+	// range (engine_v2_p1tail.go): one empty tail block H+1 is appended and
+	// committed so that header(H+1) and its CommitQC anchor the bundle. The
+	// target's head becomes H+1.
+	Profile1TailBundle string
 }
 
 // DefaultConfigV2 returns a ConfigV2 with sensible defaults.

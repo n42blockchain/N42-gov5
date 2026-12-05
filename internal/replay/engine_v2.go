@@ -220,6 +220,10 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		e.cfg = cfg
 	}
 
+	if err := checkP1TailConfig(&e.cfg); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
+
 	// Build the BLS mobile-voter re-sealer if enabled (derives the key pool).
 	if cfg.BLSReseal {
 		t0 := time.Now()
@@ -370,6 +374,9 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 	if err := e.p1ExtCheckOpen(ctx); err != nil {
 		return nil, fmt.Errorf("replay-v2: %w", err)
 	}
+	if err := e.p1TailCheckTarget(ctx); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
 
 	startBlock := e.cfg.FromBlock
 	if resumeBlock > 0 && resumeBlock >= startBlock {
@@ -384,6 +391,11 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 			return e.stats, fmt.Errorf("replay-v2: extension manifest: %w", err)
 		}
 		e.log.Info("already complete", "lastSourceBlock", resumeBlock)
+		if e.cfg.Profile1TailBundle != "" {
+			if _, err := e.p1TailBundle(ctx); err != nil {
+				return e.stats, fmt.Errorf("replay-v2: %w", err)
+			}
+		}
 		return e.stats, nil
 	}
 
@@ -418,6 +430,11 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 
 	if e.cfg.VerifyPlainQMDB {
 		if err := e.verifyPlainQMDB(ctx); err != nil {
+			return e.stats, fmt.Errorf("replay-v2: %w", err)
+		}
+	}
+	if e.cfg.Profile1TailBundle != "" {
+		if _, err := e.p1TailBundle(ctx); err != nil {
 			return e.stats, fmt.Errorf("replay-v2: %w", err)
 		}
 	}
