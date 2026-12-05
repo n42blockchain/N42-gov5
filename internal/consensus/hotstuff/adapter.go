@@ -1072,6 +1072,33 @@ func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
 	return refused
 }
 
+// ReproposalPushRefused implements the miner's kept-sibling push gate: sealed
+// passed SealedPushRefused (its view is reserved for it) and was then
+// suppressed before it was written or pushed, in favour of kept, the first
+// block sealed on the same parent. On profile 1 the reservation for sealed's
+// view moves to kept (RedirectSealReservation), journalled, before kept is
+// re-pushed and proposed in that view; true means kept must not be.
+func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool {
+	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+		return false
+	}
+	ce := h.Engine()
+	hdr, ok := sealed.(*block.Header)
+	if ce == nil || !ok {
+		return false
+	}
+	view, err := ExtractViewFromExtra(hdr.Extra)
+	if err != nil {
+		noteProductionRefused(0, "view_undecodable", "repropose")
+		return true
+	}
+	if reason := ce.RedirectSealReservation(view, hdr.Hash(), kept); reason != "" {
+		noteProductionRefused(view, reason, "repropose")
+		return true
+	}
+	return false
+}
+
 // NotifyBlockPersisted records a fresh local block only after WriteBlockWithState
 // succeeds. The miner does not invoke it for body-only or sibling re-proposals.
 // Besides enabling build-ahead, the parent evidence lets onBlockReady reject a
