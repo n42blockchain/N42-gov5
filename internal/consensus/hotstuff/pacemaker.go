@@ -46,6 +46,10 @@ type Pacemaker struct {
 	// derived from (AM33); 0 = unset (group 1).
 	committeeSize int
 
+	// fixedBase disables the adaptive base (profile 1): the first-view
+	// timeout is the configured base and latency samples are dropped.
+	fixedBase bool
+
 	// rearm is signalled whenever the deadline is reset (AM42), so a loop
 	// waiting on TimeoutChan re-reads it: an EARLIER deadline -- the base
 	// timeout after a long back-off -- takes effect at once instead of
@@ -96,10 +100,30 @@ func NewPacemaker(baseTimeoutMs, maxTimeoutMs uint64) *Pacemaker {
 	}
 }
 
-// ObserveCommitLatency records an observed commit latency for adaptive timeout calculation.
+// SetFixedBase turns the adaptive base off (on=true) or back on. Profile 1
+// sets it: the observed commit latency includes the slot-align wait
+// (blockIntervalMs), so 2*p95 would lift the base above the genesis
+// baseTimeoutMs, and the genesis digest commits to the timeouts, so every
+// member must use baseTimeoutMs/maxTimeoutMs unchanged or members diverge.
+// Turning it on also drops the samples already collected.
+func (p *Pacemaker) SetFixedBase(on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fixedBase = on
+	if on {
+		p.recentLatencies = p.recentLatencies[:0]
+		p.latencyCursor = 0
+	}
+}
+
+// ObserveCommitLatency records an observed commit latency for adaptive timeout
+// calculation. It is a no-op while the base is fixed (SetFixedBase).
 func (p *Pacemaker) ObserveCommitLatency(latency time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.fixedBase {
+		return
+	}
 
 	if len(p.recentLatencies) < latencyWindow {
 		p.recentLatencies = append(p.recentLatencies, latency)
@@ -112,7 +136,7 @@ func (p *Pacemaker) ObserveCommitLatency(latency time.Duration) {
 // effectiveBaseTimeout returns the adaptive base timeout considering observed latencies.
 // Caller must hold at least p.mu.RLock.
 func (p *Pacemaker) effectiveBaseTimeout() time.Duration {
-	if len(p.recentLatencies) < 5 {
+	if p.fixedBase || len(p.recentLatencies) < 5 {
 		return p.baseTimeout
 	}
 
