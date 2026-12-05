@@ -56,6 +56,11 @@ func (e *ConsensusEngine) SetProfile1(set *ValidatorSet) {
 	e.p1SetHint.Store(set)
 	// The two-phase gate is profile 1's only vote shape (A13).
 	e.twoPhaseVote = set != nil || e.twoPhaseVote
+	// Profile 1 arms the genesis baseTimeoutMs unchanged (no adaptive base;
+	// see Pacemaker.SetFixedBase).
+	if set != nil && e.pacemaker != nil {
+		e.pacemaker.SetFixedBase(true)
+	}
 }
 
 // profile1 reports whether the engine runs profile-1 rules.
