@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -54,7 +55,7 @@ func main() {
 	outPath := flag.String("out", "", "reth init-state JSONL output")
 	headerPath := flag.String("header-out", "", "raw RLP anchor header output (default <out>.header.rlp)")
 	manifestPath := flag.String("manifest-out", "", "snapshot manifest output (default <out>.manifest.json)")
-	chainID := flag.Uint64("chain-id", 94, "chain ID recorded in the manifest")
+	chainID := flag.Uint64("chain-id", 0, "expected chain ID; the export is refused when the source chain config differs (default 0: use the source chain's ID)")
 	limit := flag.Uint64("limit", 0, "test-only account limit; output is not a complete state when non-zero")
 	bundleDir := flag.String("bundle", "", "write the profile-1 snapshot bundle (JSONL, header(P), portable QMDB 0x03, header(P+1), commit QC, block P, bundle.json) into this empty directory instead of --out")
 	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1) and a commit QC reaching it (a running source node)")
@@ -165,8 +166,13 @@ func run(dbPath, outPath, headerPath, manifestPath string, chainID, limit uint64
 	if err != nil {
 		return err
 	}
-	if cfg == nil || cfg.ChainID == nil || !cfg.ChainID.IsUint64() || cfg.ChainID.Uint64() != chainID {
-		return fmt.Errorf("manifest chain ID %d does not match source chain config", chainID)
+	if cfg == nil || cfg.ChainID == nil || !cfg.ChainID.IsUint64() {
+		return errors.New("the source has no chain config with a uint64 chain ID")
+	}
+	if chainID == 0 {
+		chainID = cfg.ChainID.Uint64()
+	} else if cfg.ChainID.Uint64() != chainID {
+		return fmt.Errorf("--chain-id %d does not match the source chain config %d", chainID, cfg.ChainID.Uint64())
 	}
 	// Replay v2 generations may predate QMDBApplied. Authenticate the fallback
 	// against the actual forest in the same read transaction before publishing files.
