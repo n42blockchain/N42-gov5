@@ -187,7 +187,7 @@ inspection only, for the reasons below.
   roots were produced under the older native header and tx-root conventions
   (headers carry a 65-byte seal in `Extra`, and the native transactions root
   is not the Ethereum MPT root), so the corpus hashes are pinned only by the
-  tsv and the node RPC, not re-derivable from the exported bytes. The
+  tsv, not re-derivable from the exported bytes. The
   `header_rlp_hash_equals_pinned_hash` and `eth_tx_root_equals_header_tx_hash`
   counters report the exact numbers.
 
