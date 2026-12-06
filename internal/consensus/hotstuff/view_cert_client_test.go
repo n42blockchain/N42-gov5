@@ -556,3 +556,37 @@ func TestViewCertServiceWiring(t *testing.T) {
 		t.Fatal("client still hooked after the service stopped")
 	}
 }
+
+// A long stay in the start view keeps the pending-timer set bounded: the
+// (a) poll and the (b) asks drop out of it when they fire.
+func TestViewCertClientTimersPrunedInStartView(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := vcAsker(t, setup, 5)
+	c, clock, _ := vcClient(t, e, "m0")
+	c.ownTimeout(5, timeoutCauseCatchup, 60*time.Second)
+	for i := 0; i < 240; i++ { // 60 s of 250 ms polls
+		clock.Advance(250 * time.Millisecond)
+	}
+	c.mu.Lock()
+	n := len(c.timers)
+	c.mu.Unlock()
+	if n > 2 {
+		t.Fatalf("%d timers pending after 60 s in the start view, want at most the next poll and ask", n)
+	}
+}
+
+// After Stop no request is started: the stopped flag and wg.Add share c.mu.
+func TestViewCertClientNoRequestAfterStop(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := vcAsker(t, setup, 5)
+	c, _, net := vcClient(t, e, "m0")
+	ctx := c.ctx
+	c.Stop()
+	spawned := false
+	c.spawn = func(f func()) { spawned = true; f() }
+	c.request(context.WithoutCancel(ctx), "m0", 5) // a context that outlived Stop's cancel
+	if spawned || len(net.requests()) != 0 {
+		t.Fatalf("request after Stop: spawned %v, %d requests", spawned, len(net.requests()))
+	}
+	c.wg.Wait() // returns: no Add after Stop
+}
