@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -115,6 +116,11 @@ type API struct {
 	miner MinerAdmin // optional; nil until SetMiner is called
 
 	engineOverlay *engineOverlay
+
+	// safeHighWater is the highest block number served for "safe" and
+	// "finalized" on a commit-driven chain, so neither tag moves back while
+	// the process runs (committedSafeBlock).
+	safeHighWater atomic.Uint64
 
 	txIndex        *txlookup.Service       // optional cold tx-hash→block index; nil until SetTxIndexService
 	blockHashIndex *blockhashindex.Service // optional cold blockHash→number index; nil until SetBlockHashIndex
@@ -605,7 +611,55 @@ func (n *API) resolveForkchoiceTaggedBlock(number jsonrpc.BlockNumber) block.IBl
 	}); ok {
 		return reader.ForkchoiceTaggedBlock(number)
 	}
-	return nil
+	return n.committedSafeBlock()
+}
+
+// committedSafeBlock answers "safe" and "finalized" on a chain whose
+// canonical head moves only on a consensus commit (n42 native HotStuff; eth-el
+// answers them from the Engine API forkchoice above). It returns the block
+// at committed head - 1 (genesis at head 0): execution is deferred by one
+// block, so header(H+1).Root certifies the post-state of H and H's
+// execution result is certified only once H+1 is committed. The number
+// served never moves back while the process runs (safeHighWater). Below a
+// snapshot datadir's first body the head itself is served until the next
+// commit. "latest" is the committed head; it can move back once at startup
+// when alignCanonicalToApplied pulls a canonical head that ran ahead of
+// execution back to the applied head. Nil on any other chain.
+func (n *API) committedSafeBlock() block.IBlock {
+	cc, ok := n.bc.(interface{ CanonicalByCommitOnly() bool })
+	if !ok || !cc.CanonicalByCommitOnly() {
+		return nil
+	}
+	current := n.bc.CurrentBlock()
+	if current == nil {
+		return nil
+	}
+	head := current.Number64().Uint64()
+	want := uint64(0)
+	if head > 0 {
+		want = head - 1
+	}
+	if hw := n.safeHighWater.Load(); hw > want {
+		want = hw
+	}
+	if want > head {
+		want = head // defensive: the canonical head was pulled back below the mark
+	}
+	var blk block.IBlock
+	if want == head {
+		blk = current
+	} else if b, err := n.bc.GetBlockByNumber(uint256.NewInt(want)); err == nil && b != nil {
+		blk = b
+	} else {
+		blk, want = current, head
+	}
+	for {
+		hw := n.safeHighWater.Load()
+		if want <= hw || n.safeHighWater.CompareAndSwap(hw, want) {
+			break
+		}
+	}
+	return blk
 }
 
 func (n *API) resolveForkchoiceTaggedHeader(number jsonrpc.BlockNumber) *block.Header {

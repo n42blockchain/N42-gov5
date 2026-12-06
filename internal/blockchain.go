@@ -1373,6 +1373,10 @@ func (bc *BlockChain) canonicalByCommitOnly() bool {
 	return bc.engine != nil && !bc.engine.Type().UsesTimerDrivenSealing()
 }
 
+// CanonicalByCommitOnly is canonicalByCommitOnly for the RPC layer: true when
+// the canonical head is the consensus-committed head (HotStuff).
+func (bc *BlockChain) CanonicalByCommitOnly() bool { return bc.canonicalByCommitOnly() }
+
 // CommitToCanonical forces the HotStuff-committed block to be the canonical
 // head. The miner can produce several candidate blocks at a height and the local
 // node may have inserted a different one as canonical (via resultLoop) than the
