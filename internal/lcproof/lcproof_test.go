@@ -204,21 +204,37 @@ func TestPhoneVectors(t *testing.T) {
 			for _, x := range c.Transactions {
 				txs = append(txs, unhex(t, x))
 			}
-			err := CheckPhoneSigning(pins, Packet{
+			pkt := Packet{
 				Transactions: txs,
 				HeaderH:      unhex(t, c.HeaderH),
 				BlockHash:    hash32(t, c.PacketBlockHash),
 				Proof:        unhex(t, c.ProofHex),
-				ReceiptsRoot: hash32(t, c.ReceiptsRoot),
-			}, rec)
+			}
+			before := len(rec.Signed)
+			vb, err := PreparePhoneSigning(pins, pkt, rec)
+			phase := "prepare"
+			if err == nil {
+				if len(vb.Transactions()) != len(txs) || len(vb.RawTransactions()) != len(txs) {
+					t.Fatalf("case %s: handle holds %d txs, want %d", c.Name, len(vb.Transactions()), len(txs))
+				}
+				phase = "finish"
+				err = vb.FinishSigning(hash32(t, c.ReceiptsRoot), rec)
+			}
+			if err != nil && len(rec.Signed) != before {
+				t.Errorf("case %s: a refusal recorded a signature", c.Name)
+			}
+			t.Logf("case %s: expect %s, phase %s, err %v", c.Name, c.Expect, phase, err)
 			switch {
 			case c.Expect == "ok" && err != nil:
 				t.Errorf("case %s: expected ok, got %v", c.Name, err)
 			case c.Expect == "refuse" && err == nil:
 				t.Errorf("case %s: expected refuse, got accept", c.Name)
 			}
-			if c.Name == "refuse_tx_root_mismatch" && (err == nil || !strings.Contains(err.Error(), "tx_root")) {
-				t.Errorf("case %s: want a tx_root refusal, got %v", c.Name, err)
+			if c.Name == "refuse_tx_root_mismatch" && (err == nil || phase != "prepare" || !strings.Contains(err.Error(), "tx_root")) {
+				t.Errorf("case %s: want a tx_root refusal from prepare, got %s %v", c.Name, phase, err)
+			}
+			if strings.Contains(c.Name, "receipts") && (err == nil || phase != "finish") {
+				t.Errorf("case %s: want a refusal from FinishSigning, got %s %v", c.Name, phase, err)
 			}
 		})
 		if ok {
@@ -226,4 +242,58 @@ func TestPhoneVectors(t *testing.T) {
 		}
 	}
 	t.Logf("phone vectors: %d/%d pass", pass, len(f.Cases))
+}
+
+func okPhoneCase(t *testing.T) (*Pins, Packet, types.Hash) {
+	t.Helper()
+	data, err := os.ReadFile("testdata/light_client_phone_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f phoneFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.Cases {
+		if c.Name != "accept_tx_root_match" {
+			continue
+		}
+		var txs [][]byte
+		for _, x := range c.Transactions {
+			txs = append(txs, unhex(t, x))
+		}
+		return loadPins(t, &f.proofFile, ""), Packet{
+			Transactions: txs, HeaderH: unhex(t, c.HeaderH),
+			BlockHash: hash32(t, c.PacketBlockHash), Proof: unhex(t, c.ProofHex),
+		}, hash32(t, c.ReceiptsRoot)
+	}
+	t.Fatal("no accept_tx_root_match case")
+	return nil, Packet{}, types.Hash{}
+}
+
+func TestFinishSigningRecordsOnlyOnSuccess(t *testing.T) {
+	pins, pkt, root := okPhoneCase(t)
+	rec := &SigningRecord{Signed: map[uint64]types.Hash{}}
+	vb, err := PreparePhoneSigning(pins, pkt, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Signed) != 0 {
+		t.Fatal("prepare recorded a signature")
+	}
+	wrong := root
+	wrong[0] ^= 1
+	if err := vb.FinishSigning(wrong, rec); err == nil || len(rec.Signed) != 0 {
+		t.Fatalf("wrong receipts root: err %v, recorded %d", err, len(rec.Signed))
+	}
+	if err := vb.FinishSigning(root, rec); err != nil || rec.Signed[vb.Number()] != vb.Hash() {
+		t.Fatalf("right receipts root: err %v, record %v", err, rec.Signed)
+	}
+	// A refused prepare records nothing.
+	bad := pkt
+	bad.BlockHash[0] ^= 1
+	rec2 := &SigningRecord{Signed: map[uint64]types.Hash{}}
+	if _, err := PreparePhoneSigning(pins, bad, rec2); err == nil || len(rec2.Signed) != 0 {
+		t.Fatalf("bad block hash: err %v, recorded %d", err, len(rec2.Signed))
+	}
 }

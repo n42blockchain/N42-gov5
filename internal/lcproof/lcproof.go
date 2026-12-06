@@ -31,6 +31,7 @@ import (
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/modules/state/commitment"
+	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
 // Tag is a spec section 6 error tag.
@@ -45,6 +46,8 @@ const (
 	TagBadSignature  Tag = "bad_signature"
 	TagPrepareDomain Tag = "prepare_domain"
 	TagState         Tag = "state"
+	// TagPhone is a spec section 5 phone-rule refusal (not a proof refusal).
+	TagPhone Tag = "phone"
 )
 
 // Error is a refusal with its section 6 tag.
@@ -157,6 +160,9 @@ func Verify(proof []byte, pins *Pins) (*Verified, error) {
 }
 
 func verify(proof []byte, pins *Pins) (*Verified, *Error) {
+	if pins == nil || pins.set == nil || pins.set.Len() == 0 {
+		return nil, fail(TagFormat, "nil pins or empty validator set")
+	}
 	// 1. Container and pins.
 	if len(proof) < fixedLen {
 		return nil, fail(TagFormat, "%d bytes, shorter than the fixed fields", len(proof))
@@ -283,6 +289,13 @@ func decodeBody(body []byte, pins *Pins) (*decoded, *Error) {
 // and adds the spec's rules on top: count == n, a signer, view and hash range,
 // and a 96-byte valid non-identity subgroup signature.
 func decodeQC(wire []byte, pins *Pins) (*hotstuff.QuorumCertificate, *Error) {
+	// DecodeQC wraps ErrNonCanonicalCert for a block hash that is not 32 bytes
+	// as well as for a bad bitmap; check the hash length first so only the
+	// bitmap case is tagged bitmap.
+	var raw sync_pb.HotStuffQC
+	if err := raw.UnmarshalSSZ(wire); err == nil && len(raw.BlockHash) != types.HashLength {
+		return nil, fail(TagFormat, "QC block hash is %d bytes", len(raw.BlockHash))
+	}
 	qc, err := hotstuff.DecodeQC(wire)
 	if err != nil {
 		if errors.Is(err, hotstuff.ErrNonCanonicalCert) {

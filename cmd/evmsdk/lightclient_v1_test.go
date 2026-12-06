@@ -157,15 +157,36 @@ func TestLightClientPhoneVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = CheckPhoneSigningV1(pins, lcHex(t, c.HeaderH), lcHex(t, c.PacketBlockHash),
-				lcHex(t, c.ProofHex), lcHex(t, c.ReceiptsRoot), txsRLP, rec)
+			before := len(rec.r.Signed)
+			vb, err := PreparePhoneSigningV1(pins, lcHex(t, c.HeaderH), lcHex(t, c.PacketBlockHash),
+				lcHex(t, c.ProofHex), txsRLP, rec)
+			phase := "prepare"
+			if err == nil {
+				if int(vb.TransactionCount()) != len(txs) {
+					t.Fatalf("handle holds %d txs, want %d", vb.TransactionCount(), len(txs))
+				}
+				for i := range txs {
+					raw, rerr := vb.RawTransaction(int64(i))
+					if rerr != nil || !bytes.Equal(raw, txs[i]) {
+						t.Fatalf("raw tx %d: %v", i, rerr)
+					}
+				}
+				phase = "finish"
+				err = vb.FinishSigning(lcHex(t, c.ReceiptsRoot), rec)
+			}
+			if err != nil && len(rec.r.Signed) != before {
+				t.Errorf("a refusal recorded a signature")
+			}
 			switch {
 			case c.Expect == "ok" && err != nil:
 				t.Errorf("expected ok, got %v", err)
 			case c.Expect == "refuse" && err == nil:
 				t.Errorf("expected refuse, got accept")
 			}
-			if c.Name == "refuse_tx_root_mismatch" && (err == nil || !strings.Contains(err.Error(), "tx_root")) {
+			if strings.Contains(c.Name, "receipts") && (err == nil || phase != "finish") {
+				t.Errorf("want a refusal from FinishSigning, got %s %v", phase, err)
+			}
+			if c.Name == "refuse_tx_root_mismatch" && (err == nil || phase != "prepare" || !strings.Contains(err.Error(), "tx_root")) {
 				t.Errorf("want a tx_root refusal, got %v", err)
 			}
 			var le *LightClientError
@@ -191,7 +212,7 @@ func TestLightClientNoProofSignsNothing(t *testing.T) {
 	pins := f.pins(t, "")
 	z := make([]byte, 32)
 	for _, p := range [][]byte{nil, {}} {
-		err := CheckPhoneSigningV1(pins, []byte{0xc0}, z, p, z, []byte{0xc0}, NewSigningRecord(0))
+		_, err := PreparePhoneSigningV1(pins, []byte{0xc0}, z, p, []byte{0xc0}, NewSigningRecord(0))
 		var le *LightClientError
 		if !errors.As(err, &le) || le.Tag() != LightClientTagPhone {
 			t.Fatalf("empty proof: got %v", err)

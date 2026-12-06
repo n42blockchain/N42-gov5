@@ -9,7 +9,7 @@ package evmsdk
 // Under scheme 1 the post-state root is NOT checked; only finality of H+1 and
 // the receipts root carried by header(H+1) are.
 //
-// A packet without a proof: sign nothing. CheckPhoneSigningV1 refuses an empty
+// A packet without a proof: sign nothing. PreparePhoneSigningV1 refuses an empty
 // or undecodable proof, and the caller must not release a signature on any
 // error.
 //
@@ -111,7 +111,7 @@ func VerifyLightClientProofV1(pins *LightClientPins, proof []byte) (*LightClient
 
 // SigningRecord is the phone's durable per-(chain_id, genesis) record of
 // signed heights (spec 5.3). The app persists it; Record is called only after
-// CheckPhoneSigningV1 succeeded and before the signature is released.
+// FinishSigning succeeded and before the signature is released.
 type SigningRecord struct{ r lcproof.SigningRecord }
 
 // NewSigningRecord creates a record with the given signed floor.
@@ -134,38 +134,90 @@ func (s *SigningRecord) Record(height int64, blockHash []byte) error {
 	return nil
 }
 
-// CheckPhoneSigningV1 applies spec section 5 rules 1 to 3 in order and returns
-// nil when the phone may sign block H. A nil or empty proof is refused: a
-// packet without a proof signs nothing.
-//
-// headerHRLP is the RLP of header H; blockHash is the packet's block hash;
-// computedReceiptsRoot is the 32-byte root the phone computed by re-executing
-// H. txsRLP is block H's transactions as an RLP list of byte strings, each
-// string being one transaction's canonical EIP-2718 bytes (legacy RLP or
-// typed envelope) in block order; an empty block is the empty list 0xc0.
-func CheckPhoneSigningV1(pins *LightClientPins, headerHRLP []byte, blockHash []byte, proof []byte, computedReceiptsRoot []byte, txsRLP []byte, rec *SigningRecord) error {
-	if pins == nil || pins.p == nil || rec == nil {
-		return errors.New("lightclient: nil pins or record")
+// LightClientVerifiedBlock is the handle PreparePhoneSigningV1 returns: block H
+// is final and its transactions are bound to header(H).transactionsRoot.
+type LightClientVerifiedBlock struct{ v *lcproof.VerifiedBlock }
+
+// Number is header H's number.
+func (b *LightClientVerifiedBlock) Number() int64 { return int64(b.v.Number()) }
+
+// Hash is keccak256(RLP(header H)), 32 bytes.
+func (b *LightClientVerifiedBlock) Hash() []byte {
+	h := b.v.Hash()
+	return h[:]
+}
+
+// TransactionCount is the number of transactions of H.
+func (b *LightClientVerifiedBlock) TransactionCount() int64 { return int64(len(b.v.RawTransactions())) }
+
+// RawTransaction returns the i-th transaction's canonical EIP-2718 bytes: the
+// exact bytes the app must execute, in order.
+func (b *LightClientVerifiedBlock) RawTransaction(i int64) ([]byte, error) {
+	raw := b.v.RawTransactions()
+	if i < 0 || i >= int64(len(raw)) {
+		return nil, fmt.Errorf("lightclient: transaction index %d out of range [0, %d)", i, len(raw))
 	}
-	if len(proof) == 0 {
-		return &LightClientError{tag: LightClientTagPhone, msg: "no proof: sign nothing"}
+	return raw[i], nil
+}
+
+// FinishSigning compares the receipts root the app computed (32 bytes) with
+// header(H+1).receiptsRoot and records (height, hash) in rec. It is the last
+// step before the signature leaves the app: on error the app signs nothing,
+// and nothing is recorded. After success the app makes rec durable before
+// releasing the signature.
+func (b *LightClientVerifiedBlock) FinishSigning(computedReceiptsRoot []byte, rec *SigningRecord) error {
+	if rec == nil {
+		return &LightClientError{tag: LightClientTagPhone, msg: "nil signing record"}
 	}
-	if len(blockHash) != types.HashLength || len(computedReceiptsRoot) != types.HashLength {
-		return &LightClientError{tag: LightClientTagPhone, msg: "block hash and receipts root must be 32 bytes"}
+	if len(computedReceiptsRoot) != types.HashLength {
+		return &LightClientError{tag: LightClientTagPhone, msg: "receipts root must be 32 bytes"}
 	}
-	var txs [][]byte
-	if err := rlp.DecodeBytes(txsRLP, &txs); err != nil {
-		return &LightClientError{tag: LightClientTagPhone, msg: "transactions are not an RLP list of byte strings: " + err.Error()}
-	}
-	err := lcproof.CheckPhoneSigning(pins.p, lcproof.Packet{
-		HeaderH:      headerHRLP,
-		BlockHash:    types.BytesToHash(blockHash),
-		Proof:        proof,
-		ReceiptsRoot: types.BytesToHash(computedReceiptsRoot),
-		Transactions: txs,
-	}, &rec.r)
-	if err != nil {
+	if err := b.v.FinishSigning(types.BytesToHash(computedReceiptsRoot), &rec.r); err != nil {
 		return wrapLCError(err)
 	}
 	return nil
+}
+
+// PreparePhoneSigningV1 applies spec section 5 up to re-execution: finality of
+// H+1 and linkage, the transactions root recomputed from the canonical
+// EIP-2718 bytes, per-transaction decoding, and an early signed-floor and
+// equivocation refusal. A nil or empty proof is refused: a packet without a
+// proof signs nothing. Nothing is recorded here.
+//
+// headerHRLP is the RLP of header H; blockHash is the packet's block hash.
+// txsRLP is block H's transactions as an RLP list of byte strings, each string
+// being one transaction's canonical EIP-2718 bytes (legacy RLP or typed
+// envelope) in block order; an empty block is the empty list 0xc0.
+//
+// The app MUST execute exactly the transactions the returned handle exposes
+// (RawTransaction(0..TransactionCount-1), in order) and nothing else, then call
+// FinishSigning with the receipts root it computed. FinishSigning is the last
+// step before the signature leaves the app.
+func PreparePhoneSigningV1(pins *LightClientPins, headerHRLP []byte, blockHash []byte, proof []byte, txsRLP []byte, rec *SigningRecord) (*LightClientVerifiedBlock, error) {
+	if pins == nil || pins.p == nil {
+		return nil, &LightClientError{tag: "format", msg: "nil pins"}
+	}
+	if rec == nil {
+		return nil, &LightClientError{tag: LightClientTagPhone, msg: "nil signing record"}
+	}
+	if len(proof) == 0 {
+		return nil, &LightClientError{tag: LightClientTagPhone, msg: "no proof: sign nothing"}
+	}
+	if len(blockHash) != types.HashLength {
+		return nil, &LightClientError{tag: LightClientTagPhone, msg: "block hash must be 32 bytes"}
+	}
+	var txs [][]byte
+	if err := rlp.DecodeBytes(txsRLP, &txs); err != nil {
+		return nil, &LightClientError{tag: LightClientTagPhone, msg: "transactions are not an RLP list of byte strings: " + err.Error()}
+	}
+	v, err := lcproof.PreparePhoneSigning(pins.p, lcproof.Packet{
+		HeaderH:      headerHRLP,
+		BlockHash:    types.BytesToHash(blockHash),
+		Proof:        proof,
+		Transactions: txs,
+	}, &rec.r)
+	if err != nil {
+		return nil, wrapLCError(err)
+	}
+	return &LightClientVerifiedBlock{v: v}, nil
 }
