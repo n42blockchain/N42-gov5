@@ -209,12 +209,31 @@ fixture names. One directory per case, `<H>/`, plus a top-level `SHA256SUMS`.
     the wiped slots);
   * `state_root_qmdb`: header(H+1).Root, informational only.
 
-### System-call order on Profile 1 (gov5 must confirm from its code)
+### System-call order on Profile 1
 
-Before the txs: EIP-4788, then EIP-2935. After the txs: the
-`post_tx_credits`, then EIP-7002, then EIP-7251. No EIP-8282. The case's
-read and write sets include these calls' accesses whether a client runs them
-as EVM calls or writes the slots natively.
+Before the txs, every client: EIP-4788, then EIP-2935 (gov5
+`internal/blockhelp.go:271-274`). No EIP-8282.
+
+After the txs the clients differ in order, and the difference is harmless:
+
+* gov5: EIP-7002, then EIP-7251, then the credits.
+  `ProcessExecutionBlockEnd` (`internal/state_processor.go:337`,
+  `internal/parallel_processor.go:699`, miner `internal/miner/worker.go:2036`,
+  replay `internal/replay/engine_v2_profile1.go`) runs before
+  `engine.Finalize` (`state_processor.go:362`, `parallel_processor.go:706`).
+  `HotStuff.Finalize` credits the reward function's payouts, then
+  `devBlockReward` to the coinbase, then the dev faucet.
+* n42-26: the credits (as withdrawals), then EIP-7002, then EIP-7251.
+
+The two orders commute. The 7002/7251 system calls read and write only their
+own contracts' storage. They do not read balances, and the system caller pays
+no gas. The credits touch only balances. So the read set, the write set and
+`requests` are the same in both orders.
+
+`post_tx_credits` lists the credits in gov5's application order. A case writer
+must not reorder them. The case's read and write sets include the system
+calls' accesses, whether a client runs them as EVM calls or writes the slots
+natively.
 
 ### Pass rule
 
