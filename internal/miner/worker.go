@@ -3138,7 +3138,10 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 		}
 		sort.Sort(hs)
 
-		event.GlobalEvent.Send(common.MinedEntireEvent{
+		// TrySend: this is the leader's build path, and minedBlock RPC
+		// clients pace the subscribers. A full subscriber has its oldest
+		// queued block replaced by this one; none is waited for.
+		event.GlobalEvent.TrySend(common.MinedEntireEvent{
 			Entire: state.EntireCode{
 				Codes:    hs,
 				Headers:  needHeaders,
