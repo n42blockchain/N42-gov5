@@ -286,6 +286,31 @@ type configuredGenesis struct {
 	requiresExplicitInit bool
 }
 
+// resolveStoredChainConfig picks the chain config a started datadir runs:
+// the compiled chainspec for a built-in chain, the stored copy otherwise.
+// A stored config that declares an N42 profile is authoritative whatever
+// --chain names: no built-in chain is a Profile-1 source (AM39), so a
+// built-in name on such a datadir is refused instead of swapping in the
+// compiled config, which would skip the Profile-1 start checks. The refusal
+// does not depend on the datadir network manifest, which may be missing.
+func resolveStoredChainConfig(chainName string, stored *params.ChainConfig, configured configuredGenesis) (*params.ChainConfig, error) {
+	if stored == nil {
+		return nil, nil
+	}
+	if stored.N42Profile != 0 && !configured.isPrivate {
+		chainID := "<nil>"
+		if stored.ChainID != nil {
+			chainID = stored.ChainID.String()
+		}
+		return nil, fmt.Errorf("%w: datadir genesis declares n42Profile %d (chain id %s), requested built-in chain %q; a Profile-1 datadir runs only from its stored config, start it with --chain private",
+			ErrDatadirNetworkMismatch, stored.N42Profile, chainID, chainName)
+	}
+	if configured.chainConfig != nil && !configured.isPrivate {
+		return configured.chainConfig, nil
+	}
+	return stored, nil
+}
+
 type auxiliaryRuntimePlan struct {
 	startMCPServer     bool
 	startWeb3Gateway   bool
@@ -667,8 +692,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	// change made after a datadir was seeded — observed live: a hotstuff
 	// parameter added to the spec parsed correctly but never took effect,
 	// because the copy written at seeding time kept winning on every start.
-	if chainConfig != nil && configuredGenesis.chainConfig != nil && !configuredGenesis.isPrivate {
-		chainConfig = configuredGenesis.chainConfig
+	if chainConfig, err = resolveStoredChainConfig(cfg.NodeCfg.Chain, chainConfig, configuredGenesis); err != nil {
+		return nil, err
 	}
 
 	// Acquire the instance directory lock.
