@@ -676,3 +676,7 @@ round 7). Tested: a SetCode in the new head's body, and the first-reset
 full sweep. **Open: tests for the 2-4 block lag walk (authorities read
 from intermediate bodies) and for the full-sweep fallback (lag above 4,
 non-linear reorg, missing parent).**
+
+## hash.DeriveShaETH does not match a reference ordered trie
+
+`hash.DeriveShaETH` (common/hash/mpt_trie.go:25) is documented as geth's canonical method but disagreed with a reference ordered trie on 2,213 of 3,000 random lists; it has no non-test callers. `hash.DeriveShaErigon` differs from the standard trie for elements that are empty or a single byte >= 0x80 (lcproof now refuses such elements before hashing). Owner: unassigned.
