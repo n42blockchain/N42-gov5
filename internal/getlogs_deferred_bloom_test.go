@@ -18,6 +18,7 @@ import (
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
 
 // p1FilterBackend serves the filter API from a profile-1 test node.
@@ -134,4 +135,84 @@ func TestGetLogsProfile1DeferredBloom(t *testing.T) {
 			t.Errorf("getLogs %s [K+1,K+1]: got %+v, want none", name, logs)
 		}
 	}
+}
+
+// On profile 1 a follower (blocks arrive through InsertChain) delivers block
+// K's log exactly once to a log subscription and to an eth_newFilter poll,
+// for every filter shape, when K is committed; nothing while K is only
+// imported.
+func TestLogEventsProfile1Commit(t *testing.T) {
+	c := core.NewP1LogChainForTest(t)
+	topic := types.HexToHash("0x5eed000000000000000000000000000000000000000000000000000000000043")
+	contract := crypto.CreateAddress(c.Sender, 0)
+	backend := p1FilterBackend{c}
+	api := filters.NewFilterAPI(backend, time.Minute)
+	es := filters.NewEventSystem(backend)
+
+	c.Add()
+	c.CommitTip()
+	shapes := map[string]string{
+		"address":       fmt.Sprintf(`{"address":"%v"}`, contract),
+		"topic0":        fmt.Sprintf(`{"topics":["%v"]}`, topic),
+		"address+topic": fmt.Sprintf(`{"address":["%v"],"topics":[["%v"]]}`, contract, topic),
+	}
+	polls := map[string]jsonrpc.ID{}
+	subs := map[string]chan []*block.Log{}
+	for name, shape := range shapes {
+		id, err := api.NewFilter(criteria(t, shape))
+		if err != nil {
+			t.Fatal(err)
+		}
+		polls[name] = id
+		ch := make(chan []*block.Log, 8)
+		sub, err := es.SubscribeLogs(criteria(t, shape), ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(sub.Unsubscribe)
+		subs[name] = ch
+	}
+	count := func(t *testing.T, wantK uint64, want int) {
+		t.Helper()
+		time.Sleep(300 * time.Millisecond)
+		for name, ch := range subs {
+			n := 0
+		drain:
+			for {
+				select {
+				case logs := <-ch:
+					for _, l := range logs {
+						if l.Address != contract || l.BlockNumber.Uint64() != wantK {
+							t.Errorf("subscription %s: unexpected log %+v", name, l)
+						}
+						n++
+					}
+				default:
+					break drain
+				}
+			}
+			if n != want {
+				t.Errorf("subscription %s: %d logs, want %d", name, n, want)
+			}
+		}
+		for name, id := range polls {
+			got, err := api.GetFilterChanges(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs, _ := got.([]*avmtypes.Log)
+			if len(logs) != want {
+				t.Errorf("getFilterChanges %s: %d logs %+v, want %d", name, len(logs), logs, want)
+			}
+		}
+	}
+
+	logBlk, _ := c.Add(c.Sign(nil, 0, logInitcode(topic)))
+	k := logBlk.Number64().Uint64()
+	count(t, k, 0) // imported, not committed
+	c.CommitTip()
+	count(t, k, 1)
+	c.Add(c.Sign(&types.Address{0xcc}, 1, nil))
+	c.CommitTip()
+	count(t, k, 0) // nothing again
 }

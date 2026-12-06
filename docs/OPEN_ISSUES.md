@@ -4,6 +4,34 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Log events on HotStuff / profile 1 are announced at commit (2026-12-06)
+
+Not a defect: the contract the log RPC keeps on HotStuff chains (profile 1
+included), from `internal/commit_logs.go`.
+
+- `eth_subscribe("logs")` and `eth_newFilter` + `eth_getFilterChanges`
+  deliver a block's logs once, when the block is committed, on the leader
+  and on followers alike, in ascending block order (a catch-up commit of N
+  blocks is N events). A sealed or imported block that never commits is
+  never announced; the leader's seal-time event is off on HotStuff.
+- `removed: true` is never sent: a committed block is final.
+- Delivery is best effort and never slows commits. A bounded queue feeds
+  one goroutine that does the send; when the queue is full the blocks'
+  announcements are dropped with a Warn and counted in
+  `chain_commit_logs_dropped_blocks`. A commit spanning more than 4096
+  blocks announces only the newest 4096. A client that must not miss logs
+  re-reads the range with `eth_getLogs`.
+- Subscriptions do not survive a restart and nothing is replayed: a new
+  subscriber sees blocks committed after it subscribed.
+
+Open: blocks written by the replay-v2 engines (`internal/replay/
+engine_v2_profile1.go`, `engine_v2.go`) store receipts without the log
+index (`rawdb.WriteLogIndex`). An `eth_getLogs` range query with an address
+or topic is answered from the index only, so it returns nothing for those
+blocks; `blockHash` queries and criteria-free ranges still work. Done means
+the replay writers index their receipts and existing replayed data is
+re-indexed.
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`

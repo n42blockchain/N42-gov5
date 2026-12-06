@@ -165,6 +165,10 @@ type BlockChain struct {
 	catchUpDeferHistoryOn atomic.Bool
 	catchUpHistDeferEnd   atomic.Int64 // unix nanos of the last deferral release
 
+	// commitLogsCh queues committed blocks for their log events (HotStuff
+	// only, see commit_logs.go); nil elsewhere.
+	commitLogsCh chan commitLogsJob
+
 	chainConfig  *params.ChainConfig
 	ctx          context.Context
 	cancel       context.CancelFunc

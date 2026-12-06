@@ -163,6 +163,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	bc.forker = NewForkChoice(bc, nil)
 	bc.process = NewStateProcessor(config, bc, engine)
 	bc.validator = NewBlockValidator(config, bc, engine)
+	bc.startCommitLogs()
 
 	return bc, nil
 }
@@ -1420,6 +1421,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var committedNumber uint64
 	var notify bool
 	var committedBlk *block.Block
+	var prevCommitted uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
 	// writing one TxLookup row per transaction) are what set the block cycle at
@@ -1510,7 +1512,8 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// commit (the embedded-QC catch-up path racing the live Decide). The
 		// higher commit's walk already canonicalized this lineage; re-running
 		// would truncate the newer rows above it.
-		if hn := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx)); hn != nil && *hn >= blk.Number64().Uint64() {
+		hn := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
+		if hn != nil && *hn >= blk.Number64().Uint64() {
 			if existing, rerr := rawdb.ReadCanonicalHash(tx, blk.Number64().Uint64()); rerr == nil && existing == hash {
 				// HotStuff imports every candidate as a side block, so the normal
 				// writeHeadBlock path never creates TxLookup entries. Repair them
@@ -1675,6 +1678,12 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		committedNumber = blk.Number64().Uint64()
 		committedBlk = blk
 		notify = true
+		// Blocks above the previous committed head are newly committed; with
+		// no readable head only the committed block is.
+		prevCommitted = committedNumber - 1
+		if hn != nil && *hn < committedNumber {
+			prevCommitted = *hn
+		}
 		if inTx != nil {
 			if herr := inTx(tx); herr != nil {
 				log.Warn("commit-to-canonical: in-transaction hook failed",
@@ -1689,6 +1698,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	if committedBlk != nil {
 		bc.currentBlock.Store(committedBlk)
 		n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		bc.queueCommitLogs(prevCommitted, committedNumber, hash)
 	}
 	// lock: waiting for MDBX's single writer. body: the closure. The remainder
 	// (total-lock-body) is mdbx_txn_commit -- writing and fsyncing the pages the
@@ -2686,7 +2696,8 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 			log.Trace("Inserted new block ", "number ", blk.Number64(), "hash", blk.Hash(),
 				"txs", len(blk.Transactions()), "gas", blk.GasUsed(),
 				"elapsed", time.Since(start).Seconds(), "root", blk.StateRoot())
-			if len(logs) > 0 {
+			// HotStuff announces logs at commit instead (commit_logs.go).
+			if len(logs) > 0 && !LogsEventAtCommit(bc.chainConfig) {
 				event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 			}
 			lastCanon = blk

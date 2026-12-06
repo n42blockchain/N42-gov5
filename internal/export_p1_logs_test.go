@@ -114,3 +114,22 @@ func (c *P1LogChainForTest) CommitTip() {
 		c.t.Fatalf("commit tip: %v", err)
 	}
 }
+
+// AddUncommitted seals and imports the next block without committing its
+// parent: a run of these is a range a later Commit makes canonical at once.
+func (c *P1LogChainForTest) AddUncommitted(txs ...*transaction.Transaction) *block.Block {
+	c.t.Helper()
+	blk := c.b.child(c.parent, c.carried, txs)
+	c.carried = c.node.insert(c.t, blk)
+	c.parent = blk.Header().(*block.Header)
+	c.Blocks = append(c.Blocks, blk)
+	return blk
+}
+
+// Commit makes block n (1-based) and its uncommitted ancestors canonical.
+func (c *P1LogChainForTest) Commit(n int) {
+	c.t.Helper()
+	if err := c.Chain.CommitToCanonical(c.Blocks[n-1].Hash()); err != nil {
+		c.t.Fatalf("commit block %d: %v", n, err)
+	}
+}
