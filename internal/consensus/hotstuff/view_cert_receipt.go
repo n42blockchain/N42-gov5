@@ -88,7 +88,7 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	// zero only: a reply carrying another changes_hash is refused as a
 	// certificate that does not verify (kind 1 already failed decoding).
 	if err := CheckH2V4CarriedChanges(c.Changes); err != nil {
-		return r, fmt.Errorf("%w: kind %d: %v", ErrViewCertVerify, c.Kind, err)
+		return r, fmt.Errorf("%w: %w: kind %d: %v", ErrViewCertVerify, ErrViewReportChangesHash, c.Kind, err)
 	}
 	if tc != nil {
 		if err := e.verifySyncInfoTC(tc); err != nil {
