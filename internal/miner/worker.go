@@ -1186,7 +1186,10 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 	// before push/propose -- see the comment there. Recording it again here
 	// would be a no-op (first write wins) kept only as history.
 	if concrete, ok := blk.(*block.Block); ok {
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *concrete, Inserted: true})
+		// TrySend: this runs on the leader's seal path (resultLoop or the
+		// async writer). A full head subscriber has its oldest queued head
+		// replaced by this one; none is waited for (see Event.TrySend).
+		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *concrete, Inserted: true})
 	}
 	return true
 }
