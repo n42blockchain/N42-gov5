@@ -271,6 +271,23 @@ func txDataFromProtoMessage(message proto.Message) (TxData, error) {
 			V:           v, R: r, S: s,
 		}
 
+	case SetCodeTxType:
+		// The proto message has no authorization-list field, so a SetCode tx
+		// carries its canonical EIP-2718 encoding in the (otherwise unused)
+		// sign field; see toProtoFields. The other fields are informational.
+		if len(pbTx.Sign) == 0 {
+			return nil, fmt.Errorf("set-code transaction without canonical encoding")
+		}
+		dec, err := decodeEthereumTransaction(pbTx.Sign)
+		if err != nil {
+			return nil, fmt.Errorf("set-code transaction: %w", err)
+		}
+		scTx, ok := dec.inner.(*SetCodeTx)
+		if !ok {
+			return nil, fmt.Errorf("set-code transaction: embedded encoding has type %d", dec.Type())
+		}
+		inner = scTx
+
 	default:
 		return nil, fmt.Errorf("unsupported transaction type: %d", pbTx.Type)
 	}
@@ -352,6 +369,26 @@ func (tx *Transaction) toProtoFields() *types_pb.Transaction {
 		pbTx.PqPubKeyMode = uint32(t.PubKeyMode)
 		pbTx.PqPubKeyData = t.PubKeyData
 		pbTx.PqSignature = t.PQSignature
+
+	case *SetCodeTx:
+		if t.ChainID != nil {
+			pbTx.ChainID = t.ChainID.Uint64()
+		}
+		pbTx.Nonce = tx.Nonce()
+		pbTx.Gas = tx.Gas()
+		pbTx.GasPrice = convertUint256IntToH256IfSet(tx.GasPrice())
+		pbTx.Value = convertUint256IntToH256IfSet(tx.Value())
+		pbTx.Data = tx.Data()
+		pbTx.FeePerGas = convertUint256IntToH256IfSet(t.GasFeeCap)
+		pbTx.PriorityFeePerGas = convertUint256IntToH256IfSet(t.GasTipCap)
+		// types_pb.Transaction has no authorization-list field, and the
+		// generated code cannot be regenerated cheaply. A SetCode tx has no
+		// legacy Sign bytes (sign() is nil), so that field carries the
+		// canonical EIP-2718 encoding, which includes the authorization list
+		// and signature. Decoding reads only this field.
+		if enc, err := EncodeEthereumTransaction(tx); err == nil {
+			pbTx.Sign = enc
+		}
 
 	case *BlobTx:
 		if t.ChainID != nil {
