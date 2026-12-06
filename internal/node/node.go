@@ -243,6 +243,7 @@ type Node struct {
 	mobilePacketService *mobileverify.PacketService       // mobile attestation packet distribution (nil if disabled)
 	mobileRegistry      *mobileverify.Registry            // mobile BLS registry (nil if disabled)
 	mobileCohort        *mobileverify.CohortCoordinator   // block-height cross-node cohort cert merge (nil if disabled)
+	mobileCohortHook    *mobileverify.AsyncHeightHook     // runs the cohort's commit-height hook off the commit path (nil if disabled)
 	mobileCohortRelay   *mobileverify.CohortRelay         // gossip wiring for the cohort merge protocol (nil if disabled)
 	mobileCertStore     *mobileverify.CertStore           // attestation certificates (nil if disabled)
 	mobileHTTPServer    *mobileverify.HTTPServer          // phone-facing HTTP surface (nil if disabled)
@@ -2752,7 +2753,10 @@ func (n *Node) startMobileVerify() error {
 	// — wired generically through BlockChain so this package stays decoupled
 	// from mobileverify (see SetOnBlockCommitted's doc comment).
 	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
-		realBC.SetOnBlockCommitted(n.mobileCohort.OnBlockCommitted)
+		// Off the commit path: the hook runs on the HotStuff output loop,
+		// and a cohort cascade does gossip and certificate work.
+		n.mobileCohortHook = mobileverify.NewAsyncHeightHook(n.mobileCohort.OnBlockCommitted)
+		realBC.SetOnBlockCommitted(n.mobileCohortHook.Notify)
 	}
 
 	// Cross-node cohort-merge gossip: index announcements (pre-aggregation
@@ -3439,6 +3443,10 @@ func (n *Node) stopServices() []error {
 			if n.mobileCohortRelay != nil {
 				n.mobileCohortRelay.Stop()
 				n.mobileCohortRelay = nil
+			}
+			if n.mobileCohortHook != nil {
+				n.mobileCohortHook.Stop()
+				n.mobileCohortHook = nil
 			}
 			if n.mobileCohort != nil {
 				n.mobileCohort.Stop()
