@@ -704,3 +704,29 @@ next replay's hook must flag any call to 0x100 whose input length is not 160.
 Shared vectors: /data/n42-build/audit-notes/devnet/p256-length-v2/ (11 cases,
 sha256 4c45de7d...3568). Upstream suites through the P1 path: 2882/2882 after
 the fix (branch test/p1-precompile-vectors).
+
+## Static-jump fusion: two invariant caveats -- fusion stays ON for the cutover (2026-12-06)
+
+The interpreter runs legacy code through a fused execution view cached by
+CodeHash (internal/vm/fuse.go execView). An audit at main 801851ae found no
+path where fused and unfused execution differ (152 txs + 2710 per-gas sweep
+points byte-identical across plain, traced, fused-cold and fused-warm runs;
+shared vectors /data/n42-build/audit-notes/devnet/fused-ops-v1/, sha256
+6e3e685b...40da). Correctness rests on CodeHash == keccak256(Code) for every
+frame, which holds on every production path. Two places do not enforce it:
+
+1. Block-STM state reader reads code by address, not by hash
+   (internal/parallel/state_reader.go:145-161), and speculative runs write the
+   process-wide code-analysis cache. Harmless today (after EIP-6780 only 7702
+   designators change code within a block, and they halt at pc 0 under both
+   views) and ParallelEVM is off; Profile 1 refuses it at start-up.
+2. Witness code hashes are never checked (modules/state/witness/
+   state_reader.go:121-125, VerifyWitness). Only cmd/zkguest executes through
+   it; any future in-node stateless execution of a peer-supplied witness must
+   verify keccak(code) first.
+
+Coordinator ruling: fusion ON for the cutover, with execView verifying
+keccak(code) == CodeHash once per newly cached view (mismatch: no fusion,
+error log, counter), the fused-ops vectors as a regression gate, and P1
+refusing ParallelEVM. Prepared fallback, not merged: fix/p1-fusion-switch
+e86e96a2 (fusion off on P1: +7% on an ERC-20 call, +35% on a tight jump loop).
