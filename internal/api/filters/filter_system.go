@@ -46,8 +46,14 @@ const (
 	rmLogsChanSize = 10
 	// logsChanSize is the size of channel listening to LogsEvent.
 	logsChanSize = 10
-	// chainEvChanSize is the size of channel listening to ChainEvent.
-	chainEvChanSize = 10
+	// chainEvChanSize is the size of channel listening to ChainEvent, and of
+	// the head channels newHeads and eth_newBlockFilter subscribe with. A
+	// publisher that never blocks (TrySend) evicts the oldest queued head
+	// when it is full, so it is sized for a burst of heads, not one.
+	chainEvChanSize = 256
+	// maxHeadBackfill bounds how many skipped heads handleChainEvent walks
+	// back to fill; a larger gap is logged and left as is.
+	maxHeadBackfill = 1024
 )
 
 type subscription struct {
@@ -68,6 +74,11 @@ type EventSystem struct {
 	api       Api
 	lightMode bool
 	lastHead  block.IHeader
+
+	// Last head handed to head subscribers; eventLoop-owned. A new head
+	// more than one above it means heads were dropped on the way in.
+	haveHead    bool
+	lastHeadNum uint64
 
 	// Subscriptions
 	txsSub         event.Subscription // Subscription for new transaction event
@@ -352,12 +363,21 @@ func (es *EventSystem) handleTxsEvent(filters filterIndex, ev common.NewTxsEvent
 }
 
 func (es *EventSystem) handleChainEvent(filters filterIndex, ev common.ChainHighestBlock) {
-	for _, f := range filters[BlocksSubscription] {
-		select {
-		case f.headers <- ev.Block.Header():
-		default:
-			log.Warn("Dropping chain subscription event, subscriber too slow", "id", f.id)
+	head := ev.Block.Header()
+	if subs := filters[BlocksSubscription]; len(subs) > 0 {
+		heads := append(es.missedHeads(head), head)
+		for _, f := range subs {
+			for _, h := range heads {
+				select {
+				case f.headers <- h:
+				default:
+					log.Warn("Dropping chain subscription event, subscriber too slow", "id", f.id)
+				}
+			}
 		}
+	}
+	if head != nil && head.Number64() != nil {
+		es.haveHead, es.lastHeadNum = true, head.Number64().Uint64()
 	}
 	if es.lightMode && len(filters[LogsSubscription]) > 0 {
 		es.lightFilterNewHead(ev.Block.Header(), func(header block.IHeader, remove bool) {
@@ -372,6 +392,50 @@ func (es *EventSystem) handleChainEvent(filters filterIndex, ev common.ChainHigh
 			}
 		})
 	}
+}
+
+// missedHeads returns, oldest first, the canonical ancestors of head above
+// the last head delivered: heads the event loop never saw because a
+// non-blocking publisher dropped or evicted them. The walk follows parent
+// hashes from head, so the result always links up to the head being sent,
+// even across a reorg. A gap over maxHeadBackfill, or an ancestor missing
+// from the database, ends the walk with a warning.
+func (es *EventSystem) missedHeads(head block.IHeader) []block.IHeader {
+	if !es.haveHead || head == nil || head.Number64() == nil {
+		return nil
+	}
+	num := head.Number64().Uint64()
+	if num <= es.lastHeadNum+1 {
+		return nil
+	}
+	gap := num - es.lastHeadNum - 1
+	if gap > maxHeadBackfill {
+		log.Warn("Head subscribers skip heads, gap too large to backfill", "from", es.lastHeadNum+1, "to", num-1)
+		return nil
+	}
+	bc := es.api.BlockChain()
+	if bc == nil {
+		return nil
+	}
+	missed := make([]block.IHeader, 0, gap)
+	cur := head
+	for i := uint64(0); i < gap; i++ {
+		h, ok := cur.(*block.Header)
+		if !ok || h == nil {
+			break
+		}
+		parent, err := bc.GetHeaderByHash(h.ParentHash)
+		if err != nil || parent == nil {
+			log.Warn("Head subscribers skip heads, ancestor unavailable", "number", num-i-1, "err", err)
+			break
+		}
+		missed = append(missed, parent)
+		cur = parent
+	}
+	for i, j := 0, len(missed)-1; i < j; i, j = i+1, j-1 {
+		missed[i], missed[j] = missed[j], missed[i]
+	}
+	return missed
 }
 
 func (es *EventSystem) lightFilterNewHead(newHeader block.IHeader, callBack func(block.IHeader, bool)) {

@@ -233,7 +233,7 @@ func (filterApi *FilterAPI) NewBlockFilter() (jsonrpc.ID, error) {
 		return "", err
 	}
 	var (
-		headers   = make(chan block.IHeader)
+		headers   = make(chan block.IHeader, chainEvChanSize)
 		headerSub = filterApi.events.SubscribeNewHeads(headers)
 	)
 
@@ -275,7 +275,7 @@ func (filterApi *FilterAPI) NewHeads(ctx context.Context) (*jsonrpc.Subscription
 
 	go func() {
 		defer deferRecover("NewHeads")
-		headers := make(chan block.IHeader)
+		headers := make(chan block.IHeader, chainEvChanSize)
 		headersSub := filterApi.events.SubscribeNewHeads(headers)
 		for {
 			select {
