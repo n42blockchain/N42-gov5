@@ -87,6 +87,16 @@ func NewMessage(from types.Address, to *types.Address, nonce uint64, amount *uin
 	return m
 }
 
+// WithAuthList returns a copy of the message turned into an EIP-7702 set-code
+// (type-4) message carrying authList. A nil list is kept distinct from an
+// empty one only through IsSetCodeTx, which is always set here.
+func (m Message) WithAuthList(authList AuthorizationList) Message {
+	m.authList = authList
+	m.isSetCodeTx = true
+	m.txType = SetCodeTxType
+	return m
+}
+
 // AsMessage returns the transaction as a core.Message.
 func (tx *Transaction) AsMessage(s Signer, baseFee *uint256.Int) (Message, error) {
 	msg := Message{
