@@ -35,85 +35,119 @@ chain). Facts the rules are built on, all read from the database:
 
 ## Selection rules (as implemented)
 
-Candidates: canonical blocks 1..effective_to, one entry per block number, pinned
-by number and hash. Categories are filled in this order, and a block taken by an
-earlier category is skipped by every later one (so the quotas always add up to
-64 when enough candidates exist):
+Candidates: canonical blocks 1..effective_to, pinned by number and hash.
+Categories are filled in this order (the de-duplication order); a block taken
+by an earlier category is skipped by every later one:
 
-| # | category | quota | rule |
-|---|----------|-------|------|
-| 1 | `gas_used` | 16 | header `gasUsed` descending |
-| 2 | `storage_writes` | 12 | see "storage writes" below |
-| 3 | `contracts_touched` | 12 | see "contracts touched" below |
-| 4 | `tx_count` | 8 | user transactions descending |
-| 5 | `empty` | 4 | blocks with 0 user transactions, lowest numbers first |
-| 6 | `system_call_only` | 4 | see below |
-| 7 | `fork_boundary` | 8 | see below |
+| # | category | quota | exact | rule |
+|---|----------|-------|-------|------|
+| 1 | `fork_boundary` | 2 | yes | first block of the first post-genesis fork (Beijing, 770000) and its successor 770001 |
+| 2 | `empty` | 2 | yes | blocks with 0 user transactions, lowest numbers first |
+| 3 | `gas_used` | 12 | yes | header `gasUsed` descending |
+| 4 | `tx_count` | 8 | yes | user transactions descending |
+| 5 | `block_bytes` | 8 | yes | length of the eth-form block RLP, descending |
+| 6 | `distinct_senders` | 8 | yes | distinct senders over user txs, descending |
+| 7 | `storage_writes` | 12 | no (proxy, v0) | see below |
+| 8 | `contracts_touched` | 12 | no (proxy, v0) | see below |
 
-Every ranking breaks ties toward the lowest block number, so the result does not
-depend on scan order. Each ranked category keeps a bounded top-64 heap (the
-most any category can lose to de-duplication is the 63 earlier picks).
+Every ranking breaks ties toward the lowest block number, so the result does
+not depend on scan order. Each ranked category keeps a bounded top-64 heap (the
+most any category can lose to de-duplication is the 63 other picks). The
+exact categories need no state: header, body and the stored transactions only.
 
-### Storage writes (proxy, not exact)
+Definitions
+* user transactions: the stored tx amount minus 2; every block here carries one
+  system transaction first and one last, which are not counted or exported.
+* `block_bytes`: the length of the canonical Ethereum block RLP
+  `[header, [tx...], uncles]` with an empty uncles list, each transaction in
+  EIP-2718 form (a legacy tx is its RLP list inline, a typed tx is its envelope
+  as an RLP string), and a fourth empty withdrawals list only when the header
+  has a withdrawals root (none on this chain). It is the header encoded by the
+  current N42 header codec; N42's verifiers, rewards and zkproof are not part
+  of it.
+* `distinct_senders`: distinct `From` of the user txs. The `TxSender` table of
+  this source is empty, so the sender is the one stored with each decoded
+  transaction (no signature recovery was needed; `txs_without_stored_sender`
+  in `stats` must be 0).
 
-The exact metric is the count of distinct (address, slot) written in a block.
-This source cannot give it: the per-block storage changesets are pruned (rows
-for 2,083 blocks only) and re-execution is out of scope. The implemented
-ranking is, lexicographically:
+### Fork boundary and the dropped system-call category
 
-1. `sto_slots`: distinct (address, slot) among the retained `StorageChangeSet`
-   rows of the block (exact where rows were retained, 0 elsewhere);
-2. `excess_gas` = `gasUsed - 21000 * txs`, floored at 0 (execution gas above
-   the plain-transfer base: a proxy for work done in contracts, including
-   storage writes);
-3. lowest block number.
+Forks come from the stored chain-config JSON (`*Block`/`*Time` keys; a time
+fork maps to the first block with header time >= the value). Activation 0 is
+"at genesis" and yields no boundary. Chain 94 has exactly one later fork,
+Beijing at 770000, and no fork that adds block-start system calls (no
+Cancun/Prague). A `system_call_only` category would be empty by definition,
+so it is dropped; the two fork slots are the boundary block and its successor.
 
-Both values are recorded per entry. The entries of this category are therefore
-"heaviest retained storage-write blocks, filled by the excess-gas proxy"; they
-are not guaranteed to be the true top 12 by storage writes.
+### Storage writes: proxy, v0 (`exact: false`)
 
-### Contracts touched (proxy)
+The exact metric (distinct (address, slot) written per block) cannot be
+derived from this source: the retained `StorageChangeSet` window covers only
+2,083 blocks, and `Receipt` and `AccountChangeSet` stop at block 11,904,401.
+The implemented ranking is distinct (address, slot) in the retained rows, then
+`excess_gas` = `gasUsed - 21000 * txs` (floored at 0), then the lowest number.
+This is NOT the chain's top-K by storage writes.
 
-The source has no code lookup and, past block 11.9M, no receipts, so "has code"
-and "log-emitting addresses" cannot be applied uniformly. Implemented:
-`targets` = number of distinct non-nil transaction `to` addresses plus the
-number of contract-creation transactions (`to` nil). It over-counts plain
-transfers to externally owned accounts; it is an upper bound on contracts
-called.
+### Contracts touched: proxy, v0 (`exact: false`)
 
-### System-call-only blocks
+`targets` = distinct non-nil tx `to` addresses plus contract-creation txs, with
+no code lookup (no state is read). It over-counts plain transfers. This is NOT
+the chain's top-K by contracts touched.
 
-The rule is: the first block with no user transactions at or after each fork
-that adds block-start system calls (Cancun EIP-4788, Prague EIP-2935; config
-keys `cancunBlock/cancunTime/shardingForkTime/pragueTime/pectraTime`). This
-chain has no such fork, so there are zero such blocks and the 4 slots are
-filled with the next empty blocks after the 4 of category 5 (the rank order of
-the empty category continues). The entries are labelled in `note`. Since every
-block here carries system transactions, an "empty" block is in practice a
-system-transaction-only block.
+`corpus.json` carries, per category, `exact` and (for proxies) a `limitation`
+string.
 
-### Fork boundaries
+### Stage 2 (later, separate branch)
 
-Forks are read from the stored chain-config JSON (`*Block` and `*Time` keys;
-time forks are mapped to the first block with header time >= the value).
-Activation 0 is "at genesis" and yields no boundary. For each distinct
-activation block A > 0 the window A, A-1, A+1, A-2, A+2, ... is generated
-(interleaved across forks, nearest first), and the first 8 blocks not yet taken
-are chosen. This chain has one post-genesis fork (Beijing at 770000), so the 8
-entries are 770000 (first block of the fork), 769999 (last block before it) and
-the six nearest neighbours; `note` carries the offset.
+Exact storage-write and contract-touch rankings come from the replay tool's
+per-block hook during the next replay, which sees every write and every call
+target. That is a later branch and does not copy the t-final output.
 
 ## Comparison point
 
 The chain commits with deferred execution at depth 1: the state root after
-executing block H is in `header(H+1).Root`. A corpus entry H is therefore
-checked against `header(H+1).Root`, or against the post-state root of a
-snapshot bundle (`bundle.json` `post_state_root`, which equals `header(P+1).Root`
-for pivot P). Block `effective_to` has no checkable successor in the source if
-it is the canonical head; no entry is the head here, the last selected block
-must satisfy H < source head. Roots are native-chain QMDB roots; a guest that
-computes the legacy Keccak `IntermediateRoot` cannot match them (see
-`docs/EVAL_TYPE1_ZKEVM.md`).
+executing block H is in `header(H+1).Root`, and the receipts root of H in
+`header(H+1).ReceiptsRoot`. A corpus entry H is therefore checked against
+`header(H+1).Root`, or against the post-state root of a snapshot bundle
+(`post_state_root`, equal to `header(P+1).Root` for pivot P). Roots are
+native-chain QMDB roots; a guest computing the legacy Keccak `IntermediateRoot`
+cannot match them (see `docs/EVAL_TYPE1_ZKEVM.md`). No entry is the source
+head.
+
+## Consuming the corpus (rs, n42-26)
+
+1. The block list is `testdata/corpus/corpus.tsv` (category, rank, number,
+   hash, metrics). The hash column is the source's canonical block hash.
+2. Block bytes, from either source:
+   * the export directory written by `n42-corpus-select -export <dir>`
+     (this run: `/data/blockchain/gov5-work/corpus-out/blocks/`, not
+     committed), with `<number>.rlp`, `<number+1>.header.rlp` and a
+     `SHA256SUMS` in the same directory (check with `sha256sum -c`);
+   * or, from any chain-94 node, `eth_getBlockByHash` /
+     `eth_getRawTransactionByHash` for the hashes in the tsv.
+3. Each client re-executes H on its own chain-94 state as of H-1 and compares
+   its post-state root with `header(H+1).Root` and its receipts root with
+   `header(H+1).ReceiptsRoot` (deferred depth 1). `<H+1>.header.rlp` carries
+   those two fields.
+
+### What the export contains, exactly
+
+* `<n>.rlp`: `[header, [user txs in EIP-2718 form], uncles=[]]`, the header
+  encoded by the N42 header RLP codec (all 24 field positions; absent optional
+  fields omitted). Transactions are the user transactions; the 2 system
+  transactions are not included. Verifiers, rewards, zkproof (N42-only block
+  parts) are not included. Withdrawals: the chain has none.
+* `<n+1>.header.rlp`: the same header encoding of block n+1.
+* Not faithful, measured on this export (see `export` in `corpus.json`):
+  the keccak of the exported header RLP does NOT equal the pinned block hash,
+  and the Ethereum transactions root of the exported txs does NOT equal the
+  header's `TxHash`, for every exported block. This source's block hashes and tx
+  roots were produced under the older native header and tx-root conventions
+  (headers carry a 65-byte seal in `Extra`, and the native transactions root
+  is not the Ethereum MPT root), so the corpus hashes are pinned only by the
+  tsv and the node RPC, not re-derivable from the exported bytes. The
+  `header_rlp_hash_equals_pinned_hash` and `eth_tx_root_equals_header_tx_hash`
+  counters report the exact numbers.
 
 ## Adversarial shape list
 
