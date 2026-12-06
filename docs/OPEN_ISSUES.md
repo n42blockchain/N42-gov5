@@ -596,3 +596,42 @@ voted on or committed anywhere. Full trace: docs/QS_BLOCK_TIME_BUDGET.md
 6e8. **The harness's end-of-round check should ignore BAD BLOCK lines
 that occur after a leg's own SIGTERM, so a shutdown race does not
 read as a live-round safety failure.**
+
+## Gossip relay of pool-refused transactions -- accepted known gap (2026-12-06, mx7702)
+
+gov5's transaction gossip validator is a no-op: it relays every
+transaction, and the pool refuses afterwards. A transaction the pool
+refuses at admission (for any reason, including the Profile-1 rule
+"self-sponsored authorization is not includable on Profile 1") is
+therefore still relayed to peers. Every receiving pool refuses it in
+turn, and gossip de-duplication bounds the spread. P1_INCLUDABILITY
+round 6 (rs docs/p1-admission-self-sponsored 0171fe83e, section 5.1
+item 1) says a client SHOULD NOT relay such a transaction and records
+this gov5 behaviour as an accepted exception (n42-b2, 2026-12-06).
+**Open: close it for all refusal reasons together, by running the
+pool's stateless admission checks (sender recovery included) in the
+gossip validator.**
+
+## SetCode (type-4) transactions cannot be read back from the pool journal (2026-12-06)
+
+`transaction.Marshal` writes a type-4 transaction, but the protobuf
+decode switch (common/transaction/transaction.go, `default:` arm) has
+no SetCodeTx case and fails with `unsupported transaction type: 4`.
+The pool's persisted-transaction reload counts such an entry as
+unreadable and drops it ("Dropped unreadable persisted tx journal
+entries"), so a pooled type-4 does not survive a restart. Found while
+writing the Profile-1 self-sponsored admission tests, which therefore
+cover the reload path only through AddRemotes (the same addTxs path).
+**Open: add the SetCodeTx proto decode (authorization list included)
+and a journal round-trip test.**
+
+## eth_sendTransaction with an authorizationList is not tested end to end (2026-12-06)
+
+Since 6b8c72e7, `TransactionArgs.toTransaction` builds a SetCodeTx when
+`authorizationList` is present; only that conversion is unit-tested.
+Signing it through the keystore and submitting it is not. The path is
+`SendTransaction` -> `SubmitTransaction` -> `TxsPool().AddLocal` ->
+`validateTx`, the same admission as `eth_sendRawTransaction`, so the
+Profile-1 self-sponsored refusal applies to it too.
+**Open: an API test that signs a type-4 via eth_sendTransaction and
+checks it is pooled, and refused when self-sponsored on Profile 1.**

@@ -734,6 +734,11 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if err := validateSetCodeStructure(tx, isPrague); err != nil {
 		return err
 	}
+	// Profile 1: a self-sponsored authorization can never be included (the
+	// vote check's authority_is_sender rule), so keep it out of the pool.
+	if err := validateProfile1SelfSponsored(pool.chainconfig, tx, addr); err != nil {
+		return err
+	}
 
 	// EIP-7702 authorization restrictions (Prague+): at most one in-flight tx
 	// for a delegated account / pending authority, and an authority cannot be

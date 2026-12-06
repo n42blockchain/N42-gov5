@@ -27,6 +27,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/params"
 )
 
 // validateSetCodeStructure enforces the structural rules of an EIP-7702 SetCode
@@ -47,6 +48,23 @@ func validateSetCodeStructure(tx *transaction.Transaction, isPrague bool) error 
 	}
 	if len(tx.AuthList()) == 0 {
 		return ErrSetCodeTxNoAuth
+	}
+	return nil
+}
+
+// validateProfile1SelfSponsored refuses, on a Profile-1 chain, a SetCode tx
+// whose recovered authority list contains its own sender. The deferred
+// includability check (authority_is_sender) refuses every block carrying one,
+// so the pool must not admit it. Authorizations whose signature cannot be
+// recovered are ignored, as at execution. Off Profile 1 it is a no-op.
+func validateProfile1SelfSponsored(cfg *params.ChainConfig, tx *transaction.Transaction, from types.Address) error {
+	if cfg == nil || !cfg.IsProfile1() || tx.Type() != transaction.SetCodeTxType {
+		return nil
+	}
+	for _, a := range setCodeAuthorities(tx) {
+		if a == from {
+			return ErrSelfSponsoredSetCode
+		}
 	}
 	return nil
 }

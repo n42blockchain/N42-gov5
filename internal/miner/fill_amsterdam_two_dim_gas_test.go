@@ -41,6 +41,8 @@ type twoDimFixture struct {
 	addr []types.Address
 	// voteErr is the follower vote check's verdict on the last fill.
 	voteErr error
+	// tl is the fill timeline of the last fill.
+	tl fillTimeline
 }
 
 func newTwoDimFixture(t *testing.T, senders int) *twoDimFixture {
@@ -122,7 +124,7 @@ func (d *twoDimFixture) fill(t *testing.T, pending map[types.Address][]*transact
 	defer func() { w.chainConfig.N42Profile = 0 }()
 	w.txsPool = &mnTStubTxsPool{pending: pending}
 	getHeader := func(types.Hash, uint64) *block.Header { return nil }
-	if err := w.fillTransactions(nil, env, ibs, getHeader, nil, newBuildStallWatchdog(false, ""), nil); err != nil {
+	if err := w.fillTransactions(nil, env, ibs, getHeader, nil, newBuildStallWatchdog(false, ""), &d.tl); err != nil {
 		t.Fatalf("fillTransactions: %v", err)
 	}
 	// The follower's Round-1 vote check (CheckDeferredBlock's transaction
