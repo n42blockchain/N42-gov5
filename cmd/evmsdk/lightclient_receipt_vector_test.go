@@ -1,4 +1,4 @@
-package lcproof
+package evmsdk_test
 
 import (
 	"bytes"
@@ -38,7 +38,7 @@ func rvHex(t *testing.T, s string) []byte {
 // The cross-client Profile-1 receipt vector: both gov5 copies of the 72-byte
 // message (phone SDK and node) and the blst POP signer must reproduce it.
 func TestReceiptVectorV1(t *testing.T) {
-	raw, err := os.ReadFile("testdata/light_client_phone_v1.json")
+	raw, err := os.ReadFile("../../internal/lcproof/testdata/light_client_phone_v1.json")
 	if err != nil {
 		t.Fatal(err)
 	}
