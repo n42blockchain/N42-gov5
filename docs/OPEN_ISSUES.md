@@ -668,3 +668,11 @@ error (fixed interface, used by Body.ToProtoMessage), so a SetCode tx
 whose canonical encoding failed would yield an empty `sign` there.
 Marshal and MarshalV2 return the error (fix/setcode-marshal-encode-error).
 A signed SetCode tx cannot fail to encode for any value the type holds.
+
+## Round-7 code eviction: lag walk and full-sweep fallback untested (2026-12-06)
+
+e469572d evicts pooled txs of senders that gained code (P1_INCLUDABILITY
+round 7). Tested: a SetCode in the new head's body, and the first-reset
+full sweep. **Open: tests for the 2-4 block lag walk (authorities read
+from intermediate bodies) and for the full-sweep fallback (lag above 4,
+non-linear reorg, missing parent).**
