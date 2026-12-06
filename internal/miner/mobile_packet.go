@@ -27,6 +27,16 @@ import (
 
 var errNotNativeHeader = errors.New("mobileverify: sealed block header is not a native header")
 
+// errDeferredPacket refuses a packet for a block under deferred execution:
+// its header carries the parent's executed result (receipts root, gas used),
+// and the phone compares this block's own receipts with it, so every device
+// would reject the packet (the same rule as packetd.BuildPacket).
+var errDeferredPacket = errors.New("mobileverify: block is under deferred execution; its header carries the parent's receipts root")
+
+// deferredPacketSkipLogged makes the "no packets under deferred execution"
+// notice appear once per process, not once per block.
+var deferredPacketSkipLogged atomic.Bool
+
 // mobilePacketJob is what the leader keeps of a block's execution until the
 // block is sealed: the transactions and the read-log recorder. The packet itself
 // is built from the SEALED header, never from the header the block was
@@ -62,6 +72,13 @@ func newMobilePacketJob(txs transaction.Transactions, rec *streamverify.ReadLogR
 // mobilePacketJobFor is the packet job for a finished build: env's included
 // transactions and receipts, rec the recorder the build read through.
 func (w *worker) mobilePacketJobFor(env *environment, rec *streamverify.ReadLogRecorder) *mobilePacketJob {
+	if env.header != nil && w.chainConfig != nil && w.chainConfig.IsDeferredExecution(env.header.Time) {
+		if deferredPacketSkipLogged.CompareAndSwap(false, true) {
+			log.Info("mobileverify: no leader packets under deferred execution (the phone checks the header's receipts root, which is the parent's)",
+				"block", env.header.Number)
+		}
+		return nil
+	}
 	j := newMobilePacketJob(env.txs, rec)
 	if j == nil {
 		return nil
@@ -134,6 +151,9 @@ func (j *mobilePacketJob) buildSealed(sealed block.IBlock) (*evmsdk.StreamPacket
 	hdr, ok := sealed.Header().(*block.Header)
 	if !ok {
 		return nil, 0, errNotNativeHeader
+	}
+	if j.config != nil && j.config.IsDeferredExecution(hdr.Time) {
+		return nil, 0, errDeferredPacket
 	}
 	num, err := requireBlockNumber(sealed, "sealed block number unavailable")
 	if err != nil {
