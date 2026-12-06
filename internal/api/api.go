@@ -620,8 +620,11 @@ func (n *API) resolveForkchoiceTaggedBlock(number jsonrpc.BlockNumber) block.IBl
 // at committed head - 1 (genesis at head 0): execution is deferred by one
 // block, so header(H+1).Root certifies the post-state of H and H's
 // execution result is certified only once H+1 is committed. The number
-// served never moves back while the process runs (safeHighWater). Below a
-// snapshot datadir's first body the head itself is served until the next
+// served never moves back while the process runs (safeHighWater). On a
+// datadir started from a snapshot bundle the floor is the pivot P (committed,
+// QC-anchored, its state in the bundle), never P - 1, whose header is only a
+// placeholder below the snapshot; P is held until the chain passes P + 1.
+// Below a datadir's first body the head itself is served until the next
 // commit. "latest" is the committed head; it can move back once at startup
 // when alignCanonicalToApplied pulls a canonical head that ran ahead of
 // execution back to the applied head. Nil on any other chain.
@@ -641,6 +644,9 @@ func (n *API) committedSafeBlock() block.IBlock {
 	}
 	if hw := n.safeHighWater.Load(); hw > want {
 		want = hw
+	}
+	if b := n.snapshotBounds(); b.IsSnapshot() && want < b.StateFrom {
+		want = b.StateFrom
 	}
 	if want > head {
 		want = head // defensive: the canonical head was pulled back below the mark
