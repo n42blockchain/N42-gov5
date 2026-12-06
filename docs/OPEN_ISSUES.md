@@ -26,6 +26,16 @@ included), from `internal/commit_logs.go`.
   must not miss logs re-reads the range with `eth_getLogs`.
 - Subscriptions do not survive a restart and nothing is replayed: a new
   subscriber sees blocks committed after it subscribed.
+- Only blocks made canonical by `CommitToCanonicalWith` are announced.
+  Replay-v2 output, what a snapshot import writes up to its pivot, and
+  eth-el payloads written by the engine API (`engine_state_adapter.go`,
+  `writeEnginePayloadBlock`) never produce log events; `eth_getLogs`
+  serves them.
+- A commit that rewrites the canonical chain announces the blocks of the
+  new lineage that were not announced before (not only the committed
+  block); a block already announced is never announced again, also when a
+  canonical pull-back to the applied head re-commits it. The replaced
+  blocks' logs are not retracted (no `removed: true`).
 
 Open: blocks written by the replay-v2 engines (`internal/replay/
 engine_v2_profile1.go`, `engine_v2.go`) store receipts without the log

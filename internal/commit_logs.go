@@ -49,6 +49,13 @@ import (
 //     nothing for a block with transactions, a non-canonical hash, or a
 //     missing body) is skipped with a Warn and counted in
 //     chain_commit_logs_unreadable_blocks.
+//   - Only CommitToCanonicalWith wakes the announcer. Blocks made canonical
+//     any other way never get log events: replay-v2 output, the headers and
+//     pivot a snapshot import (snapshotjoin) writes, and eth-el payloads
+//     written by the engine API (internal/api/engine_state_adapter.go,
+//     writeEnginePayloadBlock). The announcer starts above the committed
+//     head it finds at start, so such history is never announced later
+//     either; eth_getLogs serves it.
 //   - Committed blocks are final: no RemovedLogsEvent is ever sent on
 //     HotStuff, so log subscribers never see removed: true.
 //   - Nothing is replayed across a restart: the announcer starts at the
