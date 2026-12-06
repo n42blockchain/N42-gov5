@@ -363,6 +363,9 @@ func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([
 	var filter *Filter
 	if crit.BlockHash != (types.Hash{}) {
 		// Block filter requested, construct a single-shot filter
+		if err := filterApi.gateBlockHash(crit.BlockHash); err != nil {
+			return nil, err
+		}
 		filter = NewBlockFilter(filterApi.api, crit.BlockHash, crit.Addresses, crit.Topics)
 	} else {
 		// Convert the RPC block numbers into internal representations
@@ -427,6 +430,9 @@ func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([
 	var filter *Filter
 	if f.crit.BlockHash != (types.Hash{}) {
 		// Block filter requested, construct a single-shot filter
+		if err := filterApi.gateBlockHash(f.crit.BlockHash); err != nil {
+			return nil, err
+		}
 		filter = NewBlockFilter(filterApi.api, f.crit.BlockHash, f.crit.Addresses, f.crit.Topics)
 	} else {
 		// Convert the RPC block numbers into internal representations
@@ -521,4 +527,32 @@ func (filterApi *FilterAPI) gateRangeStart(begin int64) (int64, error) {
 		return g.LogsRangeGate(begin)
 	}
 	return begin, nil
+}
+
+// gateBlockHash applies the range gate to the block a blockHash query names.
+// A snapshot node keeps headers below the pivot but no bodies or receipts, so
+// without this a hash in that window would answer a silent []. The gate sees
+// the header's number exactly as a range query starting there would, so the
+// same -32010 error and data come back; genesis (block 0) is refused too,
+// like a range from block 0. An unknown hash is left to the filter, which
+// reports "unknown block".
+func (filterApi *FilterAPI) gateBlockHash(hash types.Hash) error {
+	g, ok := filterApi.api.(logsRangeGate)
+	if !ok {
+		return nil
+	}
+	bc := filterApi.api.BlockChain()
+	if bc == nil {
+		return nil
+	}
+	header, err := bc.GetHeaderByHash(hash)
+	if err != nil || header == nil {
+		return nil
+	}
+	num := header.Number64()
+	if num == nil {
+		return nil
+	}
+	_, err = g.LogsRangeGate(int64(num.Uint64()))
+	return err
 }

@@ -246,3 +246,58 @@ func rpcHashOf(t *testing.T, fx *apiXChainFixture, blk *block.Block) string {
 	t.Helper()
 	return hashOf(t, RPCMarshalHeader(blk.Header(), fx.Config))
 }
+
+// TestSnapshotGetLogsBlockHash: a blockHash query names a block by hash, so
+// the range gate has to run on the resolved header's number. A hash in the
+// header-only window below the pivot is -32010 (not a silent []), as is
+// genesis; P+1 and later answer normally; a genesis-synced node is unchanged.
+func TestSnapshotGetLogsBlockHash(t *testing.T) {
+	fx := apiXBuildChainFixture(t)
+	t.Cleanup(func() { fx.Chain.Close() })
+	api := apiXNewAPIForFixture(fx)
+	ctx := context.Background()
+	require.Greater(t, len(fx.Blocks), 4)
+	fa := filters.NewFilterAPI(api, time.Minute)
+	t.Cleanup(func() { fa.Close() })
+
+	byHash := func(h types.Hash) filters.FilterCriteria { return filters.FilterCriteria{BlockHash: h} }
+	below := fx.Blocks[1].Hash() // block 2
+	at := fx.Blocks[3].Hash()    // block 4 = P+1
+
+	// genesis-synced: every stored block answers, genesis included
+	for _, h := range []types.Hash{fx.Genesis.Hash(), below, at} {
+		logs, err := fa.GetLogs(ctx, byHash(h))
+		require.NoError(t, err)
+		require.NotNil(t, logs)
+	}
+
+	// P=3: block 4.. have bodies, state from 3, headers from 1.
+	markSnapshot(t, fx.DB, 3, at)
+	_, err := fa.GetLogs(ctx, byHash(below))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = fa.GetLogs(ctx, byHash(fx.Blocks[2].Hash())) // block 3 = P
+	requireBelow(t, err, "0x3", "0x4", "0x3", "0x1")
+	_, err = fa.GetLogs(ctx, byHash(fx.Genesis.Hash()))
+	requireBelow(t, err, "0x0", "0x4", "0x3", "0x1")
+	for _, blk := range fx.Blocks[3:] {
+		logs, err := fa.GetLogs(ctx, byHash(blk.Hash()))
+		require.NoError(t, err, "block %d", blk.Number64().Uint64())
+		require.NotNil(t, logs)
+	}
+	// an unknown hash still reports the unknown block, not -32010
+	_, err = fa.GetLogs(ctx, byHash(types.Hash{0xde, 0xad}))
+	require.EqualError(t, err, "unknown block")
+
+	// eth_newFilter{blockHash} installs; eth_getFilterLogs is gated the same way
+	id, err := fa.NewFilter(byHash(below))
+	require.NoError(t, err)
+	_, err = fa.GetFilterLogs(ctx, id)
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	require.True(t, fa.UninstallFilter(id))
+	id, err = fa.NewFilter(byHash(at))
+	require.NoError(t, err)
+	logs, err := fa.GetFilterLogs(ctx, id)
+	require.NoError(t, err)
+	require.NotNil(t, logs)
+	require.True(t, fa.UninstallFilter(id))
+}
