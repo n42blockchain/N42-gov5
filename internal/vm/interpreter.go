@@ -117,6 +117,9 @@ type EVMInterpreter struct {
 	// repeat an input already hashed, and a map probe is an order of
 	// magnitude cheaper than the permutation. Bounded by sha3MemoMax.
 	sha3Memo map[[64]byte]types.Hash
+	// noFuse turns static-jump fusion off for this interpreter's chain
+	// (see fusionOff in fuse.go).
+	noFuse bool
 }
 
 const sha3MemoMax = 1 << 16
@@ -246,8 +249,9 @@ func NewEVMInterpreter(evm VMInterpreter, cfg Config) *EVMInterpreter {
 			evm: evm,
 			cfg: cfg,
 		},
-		jt:   jt,
-		meta: opMetaFor(jt),
+		jt:     jt,
+		meta:   opMetaFor(jt),
+		noFuse: fusionOff(evm.ChainConfig()),
 	}
 }
 
@@ -353,7 +357,7 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 	code := contract.Code
 	eof := contract.EOFContainer != nil
 	if !eof {
-		if canFuse(contract, debug) {
+		if !in.noFuse && canFuse(contract, debug) {
 			code = execView(contract)
 		} else {
 			code = plainView(code)

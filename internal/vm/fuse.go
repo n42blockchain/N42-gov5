@@ -206,3 +206,11 @@ func plainView(code []byte) []byte {
 func canFuse(c *Contract, debug bool) bool {
 	return !debug && !c.skipAnalysis && c.EOFContainer == nil && GlobalCodeAnalysisCache != nil && c.CodeHash != (types.Hash{})
 }
+
+// fusionOff reports whether static-jump fusion is disabled on a chain. It is
+// off on Profile 1 (N42Profile == 1): there the plain interpreter is the
+// reference every client is checked against, and the fused view, though
+// equivalent, is one more code path keyed by a cached CodeHash.
+func fusionOff(c *params.ChainConfig) bool {
+	return c != nil && c.N42Profile == 1
+}
