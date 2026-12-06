@@ -812,6 +812,8 @@ func (s *Service) Start() error {
 
 	// V14-1: serve view reports; request them while abstaining (AM43).
 	s.startViewReports()
+	// TC gap rule: serve view certificates; ask for them (R3).
+	s.startViewCerts()
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -2840,6 +2842,35 @@ func (s *Service) startViewReports() {
 	go func() {
 		defer s.wg.Done()
 		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor})
+	}()
+}
+
+// startViewCerts serves /rpc/view_cert/1 on a profile-1 engine (members
+// only, one reply per member per second, a limiter of its own) and runs the
+// R3 asker on a profile-1 member until the service stops. A transport
+// without the protocol keeps the v1.3 behaviour.
+func (s *Service) startViewCerts() {
+	net, ok := s.p2p.(ViewCertNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil {
+		return
+	}
+	ce.mu.Lock()
+	ready := ce.viewCertReadyLocked()
+	ce.mu.Unlock()
+	if !ready {
+		return
+	}
+	net.ServeViewCerts(NewViewCertServer(ce, 0, s.rotor.IsRegisteredPeer).Serve)
+	client := NewViewCertClient(ce, net)
+	if !client.Start() {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		<-s.ctx.Done()
+		client.Stop()
 	}()
 }
 

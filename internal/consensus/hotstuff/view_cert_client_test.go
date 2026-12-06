@@ -513,3 +513,46 @@ func TestViewCertClientRealClockStop(t *testing.T) {
 		t.Fatal("Stop left a request context live")
 	}
 }
+
+type vcServiceNet struct {
+	P2PPublisher
+	*vcNet
+	served func(uint64, peer.ID) ([]byte, bool)
+}
+
+func (n *vcServiceNet) ServeViewCerts(h func(uint64, peer.ID) ([]byte, bool)) { n.served = h }
+
+// The service installs the server and the client on a profile-1 member and
+// stops the client with the service.
+func TestViewCertServiceWiring(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	s, e, _ := e7aService(t, setup, base)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	net := &vcServiceNet{vcNet: newVCNet(&vcClock{}, "m1")}
+	s.p2p = net
+	s.rotor = NewRotor(0)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.startViewCerts()
+	if net.served == nil {
+		t.Fatal("server not installed")
+	}
+	if _, ok := net.served(0, "stranger"); ok {
+		t.Fatal("server answered a non-member")
+	}
+	e.mu.Lock()
+	installed := e.viewCertObs != nil
+	e.mu.Unlock()
+	if !installed {
+		t.Fatal("client not hooked into the engine")
+	}
+	s.cancel()
+	s.wg.Wait()
+	e.mu.Lock()
+	installed = e.viewCertObs != nil
+	e.mu.Unlock()
+	if installed {
+		t.Fatal("client still hooked after the service stopped")
+	}
+}
