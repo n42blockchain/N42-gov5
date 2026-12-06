@@ -647,3 +647,24 @@ that block. Only the helper is tested (TestClonePendingMapSurvivesHeapBuild).
 Scope: pre-Glamsterdam blocks with N42_MINER_PARALLEL_FILL on.
 **Open: a fillTransactions test that forces ErrParallelNotApplicable
 and asserts the serial fallback includes every account's head.**
+
+## Frozen-body codec still stores uncovered tx types as protobuf -- fix PARKED (2026-12-06)
+
+common/block/body_compact.go stores transaction types the compact codec
+does not cover (blob, SetCode, post-quantum) with tx.Marshal (protobuf).
+Since 0f3093b4 a SetCode tx survives that path (its EIP-2718 encoding is
+carried in the proto `sign` field), but the clean form is to store
+EIP-2718 bytes there, as rawdb's encodeTxForStorage does for the hot
+table. That change is ready on branch parked/frozen-body-eip2718
+(a9dc551a fix, 062a60d8 test; full log EXIT 0) and is NOT merged
+(n42-b2, 2026-12-06): it is a one-way storage format change (an older
+gov5 cannot read a new frozen body holding a blob or SetCode tx) with no
+user on Profile 1, where the freezer is refused at start-up (cb316984).
+**Open: merge it when a non-Profile-1 chain needs the freezer with
+these tx types.**
+
+Related remaining gap: `Transaction.ToProtoMessage` cannot return an
+error (fixed interface, used by Body.ToProtoMessage), so a SetCode tx
+whose canonical encoding failed would yield an empty `sign` there.
+Marshal and MarshalV2 return the error (fix/setcode-marshal-encode-error).
+A signed SetCode tx cannot fail to encode for any value the type holds.
