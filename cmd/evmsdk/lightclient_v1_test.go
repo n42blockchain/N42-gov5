@@ -222,3 +222,23 @@ func TestLightClientNoProofSignsNothing(t *testing.T) {
 		t.Error("47-byte key blob accepted")
 	}
 }
+
+func TestLightClientPrepareNilGuards(t *testing.T) {
+	z := make([]byte, 32)
+	for _, rec := range []*SigningRecord{nil, NewSigningRecord(0)} {
+		if _, err := PreparePhoneSigningV1(nil, []byte{0xc0}, z, []byte{1}, []byte{0xc0}, rec); err == nil {
+			t.Error("nil pins accepted")
+		}
+	}
+	raw, err := os.ReadFile(lcTestdata + "light_client_proof_v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f lcKeys
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PreparePhoneSigningV1(f.pins(t, ""), []byte{0xc0}, z, []byte{1}, []byte{0xc0}, nil); err == nil {
+		t.Error("nil record accepted")
+	}
+}
