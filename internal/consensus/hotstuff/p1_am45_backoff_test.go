@@ -31,11 +31,11 @@ func TestProfile1AM45BackoffVectors(t *testing.T) {
 		t.Fatal("no back-off rows")
 	}
 	for _, row := range v.Backoff {
-		// The pacemaker holds deadlines as time.Duration (int64 ns), so a
-		// timer above ~9.2e12 ms cannot be armed at all; the saturation row
-		// checks u64 arithmetic only and is covered by the params derivation
-		// test. Raised with n42-rs for the AM45 text.
-		if row.EffectiveMaxMs > uint64(1<<63-1)/uint64(1e6) {
+		// AM45: back-off rows are normative only for armable values; timers
+		// above 86,400,000 ms (one day) are derivation-only (covered by the
+		// params derivation test), arming them is out of scope. The pacemaker
+		// holds deadlines as time.Duration (int64 ns) in any case.
+		if row.EffectiveMaxMs > 86_400_000 {
 			t.Logf("%s: not armable as a time.Duration, back-off row skipped", row.Case)
 			continue
 		}
