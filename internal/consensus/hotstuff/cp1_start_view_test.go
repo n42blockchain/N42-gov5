@@ -154,3 +154,40 @@ func TestCP1ColdStartTimeoutBelowFloorCompletesTC(t *testing.T) {
 		t.Fatalf("floor %d, want %d unchanged", f, floor)
 	}
 }
+
+// Draft 7: a CP1 start and a journal-less start send no AM42 announce, so
+// they arm R3(a) at the start view; a journalled restart leaves it to AM42.
+func TestViewCertArmAtStartOnlyWithoutAnnounce(t *testing.T) {
+	setup := newTestSetup(t, 4)
+
+	cp1, _ := newTestServiceWithDB(t, setup)
+	cp1WriteQ(t, cp1, 100)
+	s, _, _ := e7aService(t, setup, cp1)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.viewCertArmAtStart {
+		t.Fatal("CP1 start did not arm R3(a) at the start view")
+	}
+
+	fresh, _ := newTestServiceWithDB(t, setup)
+	s1, _, _ := e7aService(t, setup, fresh)
+	if err := s1.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if !s1.viewCertArmAtStart {
+		t.Fatal("journal-less start did not arm R3(a) at the start view")
+	}
+	s1.persistState()
+
+	s2, _, _ := e7aService(t, setup, fresh)
+	if err := s2.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if am43Load(t, fresh) == nil {
+		t.Fatal("test setup: no journal after persistState")
+	}
+	if s2.viewCertArmAtStart {
+		t.Fatal("journalled restart armed R3(a) without its AM42 announce")
+	}
+}
