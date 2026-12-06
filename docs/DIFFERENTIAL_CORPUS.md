@@ -178,7 +178,9 @@ fixture names. One directory per case, `<H>/`, plus a top-level `SHA256SUMS`.
   * `post_tx_credits`: the native end-of-block balance credits in application
     order, `[{address, wei, source: reward|dev|faucet|hardfork_alloc}]`,
     applied after the last tx (rs and n42-26 apply them as withdrawals / plain
-    increments; absent accounts are created);
+    increments; absent accounts are created). Every amount is > 0:
+    gov5 credits only positive rewards, so EIP-161 never sees a zero
+    increment;
   * `verifiers`, `rewards`: the N42 body parts verbatim, for reference.
 * `prestate.json`, the READ SET at H-1: every account, code and storage read
   the execution made, system calls included:
@@ -212,7 +214,9 @@ fixture names. One directory per case, `<H>/`, plus a top-level `SHA256SUMS`.
 ### System-call order on Profile 1
 
 Before the txs, every client: EIP-4788, then EIP-2935 (gov5
-`internal/blockhelp.go:271-274`). No EIP-8282.
+`internal/blockhelp.go:271-274`). No EIP-8282. Both EIP-8282 predeploy addresses are listed as
+`null` in `prestate.json`. A client may read them while skipping the
+8282 calls (rs does), and a strict DB must not report those reads.
 
 After the txs the clients differ in order, and the difference is harmless:
 
