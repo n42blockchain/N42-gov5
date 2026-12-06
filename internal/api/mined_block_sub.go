@@ -35,6 +35,14 @@ var (
 // writes to the socket and may take up to the write deadline. A client that
 // stops reading therefore never holds up the miner's publish of
 // MinedEntireEvent; it loses notifications (counted) and is then dropped.
+//
+// The stream is not lossless and may skip intermediate blocks: the miner
+// publishes with TrySend, which evicts the oldest event of a full
+// subscription channel (event_trysend_evicted_total), and this pump drops
+// what its full queue cannot take (rpc_minedblock_dropped_total). Every
+// skip is counted. A client-paced stream cannot be lossless without
+// letting the client stall the node; a consumer that needs every block
+// reads blocks by number.
 func pumpMinedBlocks(address types.Address, unsubscribed <-chan error, closed <-chan interface{}, notify func(interface{}) error) {
 	defer func() {
 		if r := recover(); r != nil {

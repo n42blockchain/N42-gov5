@@ -81,6 +81,29 @@ how each keeps the marker honest:
 A new non-live receipts writer must either write the index or call
 `rawdb.WriteReceiptsUnindexed` / `rawdb.CheckUnindexedReceipts`.
 
+## Client-paced event streams may skip blocks (2026-12-06)
+
+Not a defect: the contract of the streams whose pace a client or a slow
+consumer sets. Producers on the commit and build paths publish them with
+`event.GlobalEvent.TrySend`, which never waits on a subscriber: when a
+subscription channel is full its oldest queued event is replaced by the
+new one. Intermediate blocks can therefore be skipped under coalescing,
+and every skip is counted.
+
+- minedBlock RPC subscription (`internal/api/mined_block_sub.go`,
+  `pumpMinedBlocks`): MinedEntireEvent evictions are counted in
+  `event_trysend_evicted_total{type="common.MinedEntireEvent"}`, the pump's
+  own queue drops in `rpc_minedblock_dropped_total`, and a client 64
+  notifications behind is disconnected (`rpc_minedblock_torn_down_total`).
+- `MachineVerify` (`internal/api/agg_sign.go`): signs only the mined
+  blocks it receives; evictions counted as above.
+- newHeads (`ChainHighestBlock`) and the tx gossip announcements
+  (`NewLocalTxsEvent`) coalesce the same way.
+
+A client-paced stream cannot be lossless without letting the client stall
+the node. A consumer that needs every block reads blocks by number
+(`eth_getBlockByNumber`, `eth_getLogs` over the range).
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`
