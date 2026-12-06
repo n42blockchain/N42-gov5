@@ -85,6 +85,11 @@ func TestCommitWithEveryEventSubscriberStuck(t *testing.T) {
 		}
 	}
 
+	// AddLocals does not wait for promotion (queue to pending); wait for it.
+	promoted := time.Now().Add(10 * time.Second)
+	for len(pool.Pending(false)[c.Sender]) != n && time.Now().Before(promoted) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if got := len(pool.Pending(false)[c.Sender]); got != n {
 		t.Fatalf("pool holds %d pending for the sender, want %d", got, n)
 	}
