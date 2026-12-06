@@ -2063,7 +2063,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 		"align", tAlign, "persistWait", dPersistWait, "reload", tReload-tAlign, "syscalls", tPrep-tReload,
 		"fillTx", fillTxTotal, "total", time.Since(start),
 		"fillScan", fillScan, "fillExec", fillExec,
-		"candidatesScanned", tl.PendingTxCount, "candidatesIncluded", current.tcount,
+		"candidatesScanned", tl.PendingTxCount, "candidatesIncluded", current.tcount, "bundleTxs", tl.BundleTxCount,
 		"poolSnapshotUs", poolSnapshotUs, "fillLoopDoneUs", fillLoopDoneUs,
 		"buildTriggeredUs", triggerAt.UnixMicro(), "parentHash", parentHash.Hex(),
 		// S76 (docs/QS_TIMELINE_35zzzba.md): a real speculative-HIT never
@@ -2269,6 +2269,9 @@ type fillTimeline struct {
 	FillLoopDoneAt time.Time
 	FillExecDur    time.Duration
 	PendingTxCount int
+	// BundleTxCount is the MEV-bundle transactions packed before the pool
+	// fill; they are in candidatesIncluded but never in PendingTxCount.
+	BundleTxCount int
 }
 
 // minerBlockTimelineJSON is S75's one-JSON-line-per-block leader timeline
@@ -2566,6 +2569,22 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		wd.Cancel()
 		return nil
 	}
+	// Round 27: a block that comes out a fifth full with a pool the harness
+	// reports at 200,000 pending is only diagnosable if the build says what
+	// the POOL handed it. Counted once per build and BEFORE the price heap
+	// is built: NewTxByPriceAndNonce takes each account's head transaction
+	// out of this map's slices, so a count taken after it misses one
+	// transaction per account (a live line read scanned 1, included 3).
+	// Counted ahead of both fill paths so "candidatesScanned" also means the
+	// same on each (it was the parallel pick's admitted count there).
+	pendingTxs := 0
+	for _, list := range pending {
+		pendingTxs += len(list)
+	}
+	if tl != nil {
+		tl.PendingTxCount = pendingTxs // S75: "candidates scanned"
+		tl.BundleTxCount = env.tcount  // MEV-bundle txs packed before the pool fill
+	}
 	txSet := builder.NewTxByPriceAndNonce(pending, header.BaseFee)
 
 	// S11: this is the true "start of the fill" boundary -- everything above
@@ -2667,7 +2686,6 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				if tl != nil {
 					tl.FillLoopDoneAt = time.Now()
 					tl.FillExecDur = dRunP
-					tl.PendingTxCount = len(candidates)
 				}
 				log.Info("miner: parallel fill", "candidates", len(candidates), "included", len(included), "failed", failed,
 					"pick", dPickP, "run", dRunP, "pendingSnapshot", dPending, "trim", dTrim, "staleTrimmed", staleTrimmed)
@@ -2682,17 +2700,6 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		}
 	}
 	log.Tracef("fillTransactions pending accounts:%d", len(pending))
-	// Round 27: a block that comes out a fifth full with a pool the harness
-	// reports at 200,000 pending is only diagnosable if the build says what
-	// the POOL handed it. Counted once per build, reported on the breakdown.
-	pendingTxs := 0
-	for _, list := range pending {
-		pendingTxs += len(list)
-	}
-	if tl != nil {
-		tl.PendingTxCount = pendingTxs // S75: "candidates scanned"
-	}
-
 	// Accounts skipped because their head transaction cannot pay the base fee.
 	// Reported once per build: a block that comes out empty with a full pool is
 	// otherwise indistinguishable from a block that had nothing to include, and
@@ -2822,6 +2829,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			"popGas", popGas, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow, "staleTrimmed", staleTrimmed, "popOther", popOther, "popIncl", popIncl, "lookupWait", lookupWait,
 			"txs", env.tcount, "pick", dPick, "commit", dCommit, "heap", dHeap)
 	}
+
+	// Every build that had pending transactions says why accounts left the
+	// set, so a refused (includability) pop is visible without the >1000-tx
+	// Info line above.
+	log.Debug("miner: fill summary", "pendingTxs", pendingTxs, "pendingAccts", len(pending), "txs", env.tcount,
+		"popIncl", popIncl, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow,
+		"priceOut", priceOut, "popGas", popGas, "popOther", popOther)
 
 	if priceOut > 0 {
 		log.Info("miner: accounts priced out by the base fee",
