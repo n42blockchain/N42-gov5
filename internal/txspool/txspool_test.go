@@ -22,6 +22,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 )
 
 // =============================================================================
@@ -31,12 +32,14 @@ import (
 type mockReadState struct {
 	nonces   map[types.Address]uint64
 	balances map[types.Address]*uint256.Int
+	codes    map[types.Address][]byte
 }
 
 func newMockReadState() *mockReadState {
 	return &mockReadState{
 		nonces:   make(map[types.Address]uint64),
 		balances: make(map[types.Address]*uint256.Int),
+		codes:    make(map[types.Address][]byte),
 	}
 }
 
@@ -63,10 +66,14 @@ func (m *mockReadState) GetAccountsInfo(addrs []types.Address) map[types.Address
 }
 
 func (m *mockReadState) State(addr types.Address) (*account.StateAccount, error) {
-	return &account.StateAccount{
+	acc := &account.StateAccount{
 		Nonce:   m.GetNonce(addr),
 		Balance: *m.GetBalance(addr),
-	}, nil
+	}
+	if code, ok := m.codes[addr]; ok && len(code) > 0 {
+		acc.CodeHash = crypto.Keccak256Hash(code)
+	}
+	return acc, nil
 }
 
 func (m *mockReadState) setNonce(addr types.Address, nonce uint64) {

@@ -120,8 +120,8 @@ func TestValidateTx_Profile1RefusesUnprotectedLegacy(t *testing.T) {
 	pool := g49NewValidationPool()
 	pool.currentState.(*mockReadState).balances[from] = new(uint256.Int).Lsh(uint256.NewInt(1), 100)
 	pool.chainconfig = profile1
-	if err := pool.validateTx(unprotected, true, nil); !errors.Is(err, internal.ErrProfile1Unprotected) {
-		t.Fatalf("profile 1, unprotected: err = %v, want ErrProfile1Unprotected", err)
+	if err := pool.validateTx(unprotected, true, nil); err != ErrProfile1UnprotectedLegacy {
+		t.Fatalf("profile 1, unprotected: err = %v, want ErrProfile1UnprotectedLegacy", err)
 	}
 	if err := pool.validateTx(protected, true, nil); errors.Is(err, internal.ErrProfile1Unprotected) {
 		t.Fatalf("profile 1, protected: err = %v", err)
