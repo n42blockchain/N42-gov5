@@ -61,6 +61,9 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	if cfg.NodeCfg.AncientDB {
 		return errors.New("ancient_db (freezer) is not supported on Profile 1: frozen blocks would become unreadable")
 	}
+	if err := checkProfile1ParallelEVM(chainConfig, &cfg.NodeCfg); err != nil {
+		return err
+	}
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
 	return nil
@@ -124,6 +127,21 @@ func checkProfile1PersistentValidator(nodeCfg *conf.NodeConfig) error {
 	}
 	if strings.TrimSpace(keydir) == "" {
 		return fmt.Errorf("profile-1 validator (--engine.miner) refused: the keystore would fall back to a temp dir")
+	}
+	return nil
+}
+
+// errProfile1ParallelEVM refuses Block-STM on Profile 1: the parallel
+// executor halted a bench chain on 2026-09-02 and is unmeasured under load
+// since the fix, so a chain whose blocks matter must execute sequentially.
+var errProfile1ParallelEVM = errors.New("parallel_evm (Block-STM) is not supported on Profile 1: " +
+	"the parallel executor is experimental and unmeasured under load; unset parallel_evm")
+
+// checkProfile1ParallelEVM returns errProfile1ParallelEVM when a Profile-1
+// chain is started with ParallelEVM enabled, and nil otherwise.
+func checkProfile1ParallelEVM(chainConfig *params.ChainConfig, nodeCfg *conf.NodeConfig) error {
+	if chainConfig.IsProfile1() && nodeCfg != nil && nodeCfg.ParallelEVM {
+		return errProfile1ParallelEVM
 	}
 	return nil
 }
