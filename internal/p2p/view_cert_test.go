@@ -79,13 +79,16 @@ func TestViewCertResponseRoundTripAndCaps(t *testing.T) {
 		t.Fatalf("writer accepted a body over the cap: %v", err)
 	}
 
-	// RESOURCE_UNAVAILABLE is the single byte 0x03.
+	// RESOURCE_UNAVAILABLE is 0x03 and an empty error message (varint 0);
+	// a reader decides on the code byte alone.
 	var un bytes.Buffer
-	if err := WriteViewCertUnavailable(&un); err != nil || !bytes.Equal(un.Bytes(), []byte{0x03}) {
+	if err := WriteViewCertUnavailable(&un); err != nil || !bytes.Equal(un.Bytes(), []byte{0x03, 0x00}) {
 		t.Fatalf("unavailable bytes %x %v", un.Bytes(), err)
 	}
-	if _, err := ReadViewCertResponse(bytes.NewReader(un.Bytes())); !errors.Is(err, ErrViewCertUnavailable) {
-		t.Fatalf("unavailable read as %v", err)
+	for _, b := range [][]byte{un.Bytes(), {0x03}, {0x03, 0x05, 'e', 'r', 'r'}} {
+		if _, err := ReadViewCertResponse(bytes.NewReader(b)); !errors.Is(err, ErrViewCertUnavailable) {
+			t.Fatalf("unavailable %x read as %v", b, err)
+		}
 	}
 
 	// Over the cap: refused on the varint before any decompression (the

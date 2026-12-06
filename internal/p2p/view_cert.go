@@ -5,7 +5,8 @@
 // rule R1). Framing as /rpc/view_report/1 (status framing): request
 // varint(8) ‖ snappy-framed(view u64 LE), response
 // 0x00 ‖ varint(len) ‖ snappy-framed(body), or the single status byte 0x03
-// RESOURCE_UNAVAILABLE, one request and one response per stream. The body
+// RESOURCE_UNAVAILABLE (followed by an empty error message, varint 0), one
+// request and one response per stream. The body
 // layout is hotstuff.ViewCert (cert_kind ‖ changes_hash ‖ cert_len ‖ cert);
 // it is not SSZ despite the suffix.
 //
@@ -101,13 +102,16 @@ func WriteViewCertResponse(w io.Writer, body []byte) error {
 	return err
 }
 
-// WriteViewCertUnavailable writes the single status byte 0x03.
+// WriteViewCertUnavailable writes the status byte 0x03 and an empty error
+// message (varint 0, no snappy frame): 0x03 0x00, as the shared vectors. A
+// reader decides on the code byte alone.
 func WriteViewCertUnavailable(w io.Writer) error {
-	_, err := w.Write([]byte{ViewCertResourceUnavailable})
+	_, err := w.Write([]byte{ViewCertResourceUnavailable, 0})
 	return err
 }
 
-// ReadViewCertResponse reads one response: 0x03 is ErrViewCertUnavailable;
+// ReadViewCertResponse reads one response: 0x03 is ErrViewCertUnavailable
+// (decided on the code byte alone; what follows is not read);
 // 0x00 is followed by a varint at most the cap (checked before
 // decompressing) and exactly that many decompressed bytes, then the end of
 // the stream. Any other code is a no-reply (ErrViewReportNoReply).
