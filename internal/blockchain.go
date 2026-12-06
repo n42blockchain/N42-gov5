@@ -883,6 +883,10 @@ func (bc *BlockChain) Start() error {
 			log.Warn("miner speculative computer pre-warm failed", "err", err)
 		}
 	}
+	// After every startup repair: alignCanonicalToAppliedOnStartup can pull
+	// the committed head back, and the blocks above it are re-committed
+	// later; a floor taken before the repair would silence their logs.
+	bc.startCommitLogs()
 	// One Add per goroutine started right here — an Add larger than the
 	// number of goroutines makes Close()'s wg.Wait() block forever and every
 	// shutdown die on the 30s watchdog (observed fleet-wide when the third
@@ -1370,7 +1374,7 @@ func (bc *BlockChain) knownBlockNeedsAuthorizedReplay(blk block.IBlock) bool {
 // leader-driven engines (HotStuff). Import paths must not touch
 // HeaderCanonical/HeadBlockHash/currentBlock when this is set.
 func (bc *BlockChain) canonicalByCommitOnly() bool {
-	return bc.engine != nil && !bc.engine.Type().UsesTimerDrivenSealing()
+	return LogsEventAtCommit(bc.engine)
 }
 
 // CanonicalByCommitOnly is canonicalByCommitOnly for the RPC layer: true when
@@ -1420,6 +1424,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var committedNumber uint64
 	var notify bool
 	var committedBlk *block.Block
+	var seq uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
 	// writing one TxLookup row per transaction) are what set the block cycle at
@@ -1510,7 +1515,8 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// commit (the embedded-QC catch-up path racing the live Decide). The
 		// higher commit's walk already canonicalized this lineage; re-running
 		// would truncate the newer rows above it.
-		if hn := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx)); hn != nil && *hn >= blk.Number64().Uint64() {
+		hn := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
+		if hn != nil && *hn >= blk.Number64().Uint64() {
 			if existing, rerr := rawdb.ReadCanonicalHash(tx, blk.Number64().Uint64()); rerr == nil && existing == hash {
 				// HotStuff imports every candidate as a side block, so the normal
 				// writeHeadBlock path never creates TxLookup entries. Repair them
@@ -1675,6 +1681,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		committedNumber = blk.Number64().Uint64()
 		committedBlk = blk
 		notify = true
+		seq = bc.commitSeq.Add(1)
 		if inTx != nil {
 			if herr := inTx(tx); herr != nil {
 				log.Warn("commit-to-canonical: in-transaction hook failed",
@@ -1687,8 +1694,19 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		return err
 	}
 	if committedBlk != nil {
-		bc.currentBlock.Store(committedBlk)
-		n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		// CommitToCanonical runs on several goroutines (HotStuff's decide
+		// paths). Publish in commit order: a commit that lost the race to
+		// a newer one must not move the in-memory head back.
+		bc.commitPublishMu.Lock()
+		if seq > bc.commitPublished {
+			bc.commitPublished = seq
+			bc.currentBlock.Store(committedBlk)
+			n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		}
+		bc.commitPublishMu.Unlock()
+		// The announcer reads the durable committed head itself, so wakes
+		// from concurrent commits cannot reorder its events.
+		bc.queueCommitLogs()
 	}
 	// lock: waiting for MDBX's single writer. body: the closure. The remainder
 	// (total-lock-body) is mdbx_txn_commit -- writing and fsyncing the pages the
@@ -1734,7 +1752,24 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// Every validator must retire executed pool transactions and refresh
 		// head subscribers. A local seal is only a speculative candidate on
 		// HotStuff; followers never emit that miner event at all.
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+		//
+		// TrySend, not Send: this runs on the HotStuff output loop, which must
+		// not wait on any subscriber. ChainHighestBlock subscribers are
+		// buffered and need the newest head, not every head: a full one has
+		// its oldest queued head replaced by this one. (The filter system's
+		// newHeads streams may thus skip a head if its loop is 10 behind.)
+		//
+		// In commit order, like currentBlock above: sent only while this
+		// commit is still the newest published one, under commitPublishMu,
+		// so a commit that lost the race to a newer one never sends its
+		// older head after the newer head (TrySend does not block). The
+		// send stays here, after the transaction index update, so a head
+		// subscriber can look up the head's transactions by hash.
+		bc.commitPublishMu.Lock()
+		if seq == bc.commitPublished {
+			event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+		}
+		bc.commitPublishMu.Unlock()
 	}
 	return nil
 }
@@ -2686,7 +2721,8 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 			log.Trace("Inserted new block ", "number ", blk.Number64(), "hash", blk.Hash(),
 				"txs", len(blk.Transactions()), "gas", blk.GasUsed(),
 				"elapsed", time.Since(start).Seconds(), "root", blk.StateRoot())
-			if len(logs) > 0 {
+			// HotStuff announces logs at commit instead (commit_logs.go).
+			if len(logs) > 0 && !bc.canonicalByCommitOnly() {
 				event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 			}
 			lastCanon = blk

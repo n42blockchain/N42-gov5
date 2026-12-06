@@ -450,7 +450,7 @@ func (es *EventSystem) lightFilterNewHead(newHeader block.IHeader, callBack func
 // filter logs of a single header in light client mode
 func (es *EventSystem) lightFilterLogs(header block.IHeader, addresses []types.Address, topics [][]types.Hash, remove bool) []*block.Log {
 	if h, ok := header.(*block.Header); ok {
-		if !bloomFilter(h.Bloom, addresses, topics) {
+		if bloom, known := executedBloom(es.api, h); known && !bloomFilter(bloom, addresses, topics) {
 			return nil
 		}
 	}

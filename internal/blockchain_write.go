@@ -364,6 +364,13 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 			}
 			dReceipts = time.Since(tPhase)
 		}
+		// This path keeps the log index for every block it writes (a block
+		// without receipts has nothing to index), so the first block written
+		// here starts the index coverage: 1 on a genesis-started chain, P+1
+		// on a snapshot-installed node. Set once, see MarkLogIndexedFrom.
+		if err := rawdb.MarkLogIndexedFrom(tx, blockNumber.Uint64()); err != nil {
+			return fmt.Errorf("mark log index coverage at block %d: %w", blockNumber.Uint64(), err)
+		}
 		tPhase = time.Now()
 		if err := rawdb.WriteBlock(tx, concreteBlock); err != nil {
 			return err
