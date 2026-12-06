@@ -15,12 +15,15 @@ included), from `internal/commit_logs.go`.
   blocks is N events). A sealed or imported block that never commits is
   never announced; the leader's seal-time event is off on HotStuff.
 - `removed: true` is never sent: a committed block is final.
-- Delivery is best effort and never slows commits. A bounded queue feeds
-  one goroutine that does the send; when the queue is full the blocks'
-  announcements are dropped with a Warn and counted in
-  `chain_commit_logs_dropped_blocks`. A commit spanning more than 4096
-  blocks announces only the newest 4096. A client that must not miss logs
-  re-reads the range with `eth_getLogs`.
+- Delivery never slows commits. A commit only wakes one announcer
+  goroutine (a coalescing one-slot signal); the announcer reads the durable
+  committed head and walks the committed lineage down to the last block it
+  announced, so commits racing on several goroutines are still announced
+  strictly ascending, without duplicates or gaps, and a slow subscriber
+  only delays announcements, which the next walk catches up. One walk
+  announces at most the newest 4096 blocks; older ones are dropped with a
+  Warn and counted in `chain_commit_logs_dropped_blocks`. A client that
+  must not miss logs re-reads the range with `eth_getLogs`.
 - Subscriptions do not survive a restart and nothing is replayed: a new
   subscriber sees blocks committed after it subscribed.
 

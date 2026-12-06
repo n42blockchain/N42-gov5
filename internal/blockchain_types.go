@@ -175,9 +175,9 @@ type BlockChain struct {
 	commitPublishMu sync.Mutex
 	commitPublished uint64
 
-	// commitLogsCh queues committed blocks for their log events (HotStuff
-	// only, see commit_logs.go); nil elsewhere.
-	commitLogsCh chan commitLogsJob
+	// commitLogsWake wakes the commit-time log announcer (HotStuff only,
+	// see commit_logs.go); nil elsewhere.
+	commitLogsWake chan struct{}
 
 	chainConfig  *params.ChainConfig
 	ctx          context.Context

@@ -1421,7 +1421,6 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var committedNumber uint64
 	var notify bool
 	var committedBlk *block.Block
-	var prevCommitted uint64
 	var seq uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
@@ -1679,12 +1678,6 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		committedNumber = blk.Number64().Uint64()
 		committedBlk = blk
 		notify = true
-		// Blocks above the previous committed head are newly committed; with
-		// no readable head only the committed block is.
-		prevCommitted = committedNumber - 1
-		if hn != nil && *hn < committedNumber {
-			prevCommitted = *hn
-		}
 		seq = bc.commitSeq.Add(1)
 		if inTx != nil {
 			if herr := inTx(tx); herr != nil {
@@ -1708,7 +1701,9 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 			n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
 		}
 		bc.commitPublishMu.Unlock()
-		bc.queueCommitLogs(prevCommitted, committedNumber, hash)
+		// The announcer reads the durable committed head itself, so wakes
+		// from concurrent commits cannot reorder its events.
+		bc.queueCommitLogs()
 	}
 	// lock: waiting for MDBX's single writer. body: the closure. The remainder
 	// (total-lock-body) is mdbx_txn_commit -- writing and fsyncing the pages the
