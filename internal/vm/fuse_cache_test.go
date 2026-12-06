@@ -33,7 +33,7 @@ func TestExecViewReusesCachedFusedCodeAcrossContracts(t *testing.T) {
 	codeHash := types.BytesToHash([]byte("g65-exec-view-reuse"))
 
 	first := &Contract{Code: code, CodeHash: codeHash}
-	view1 := execView(first)
+	view1 := execView(first, true)
 	if view1[2] != byte(fusedPush1Jump) {
 		t.Fatalf("expected the first call to produce a fused view")
 	}
@@ -41,7 +41,7 @@ func TestExecViewReusesCachedFusedCodeAcrossContracts(t *testing.T) {
 	// A fresh contract with no local analysis but the same code hash must
 	// hit the cached-entry fast path and inherit the cached analysis.
 	second := &Contract{Code: code, CodeHash: codeHash}
-	view2 := execView(second)
+	view2 := execView(second, true)
 	if &view1[0] != &view2[0] {
 		t.Fatalf("expected the cached fused view to be reused, not rebuilt")
 	}
@@ -66,11 +66,11 @@ func TestExecViewDoesNotCacheTheCallersCode(t *testing.T) {
 	mapped := append([]byte(nil), want...) // stands for the transaction's memory
 	codeHash := types.BytesToHash([]byte("exec-view-owns-its-bytes"))
 
-	execView(&Contract{Code: mapped, CodeHash: codeHash})
+	execView(&Contract{Code: mapped, CodeHash: codeHash}, true)
 	clear(mapped) // the read transaction ended and its pages were reused
 
 	fresh := append([]byte(nil), want...)
-	view := execView(&Contract{Code: fresh, CodeHash: codeHash})
+	view := execView(&Contract{Code: fresh, CodeHash: codeHash}, true)
 	if string(view) != string(want) {
 		t.Fatalf("cached view follows the first caller's memory: got %x, want %x", view, want)
 	}

@@ -143,8 +143,8 @@ func TestFusedViewIsCachedPerCodeHash(t *testing.T) {
 	defer func() { GlobalCodeAnalysisCache = saved }()
 	code := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(STOP)}
 	c := &Contract{Code: code, CodeHash: crypto.Keccak256Hash(code), jumpdests: map[types.Hash][]uint64{}}
-	v1 := execView(c)
-	v2 := execView(c)
+	v1 := execView(c, true)
+	v2 := execView(c, true)
 	if &v1[0] != &v2[0] || v1[0] != byte(fusedPush1Jump) {
 		t.Fatal("execution view not cached or not fused")
 	}

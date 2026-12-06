@@ -357,8 +357,8 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 	code := contract.Code
 	eof := contract.EOFContainer != nil
 	if !eof {
-		if !in.noFuse && canFuse(contract, debug) {
-			code = execView(contract)
+		if canFuse(contract, debug) {
+			code = execView(contract, !in.noFuse)
 		} else {
 			code = plainView(code)
 		}

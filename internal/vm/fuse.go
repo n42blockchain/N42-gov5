@@ -85,13 +85,22 @@ func fuseCode(code []byte, analysis []uint64) []byte {
 
 // execView returns the execution view for a contract with a known code hash,
 // building and caching it on first use. It also resolves the JUMPDEST bitmap,
-// which the first JUMP would otherwise compute.
-func execView(c *Contract) []byte {
-	if entry := GlobalCodeAnalysisCache.entry(c.CodeHash); entry != nil && entry.fused != nil {
-		if c.analysis == nil {
-			c.analysis = entry.analysis
+// which the first JUMP would otherwise compute. With fuse false the view is
+// plainView's (fusion off for the chain), cached the same way so the frame
+// does not rescan the code.
+func execView(c *Contract, fuse bool) []byte {
+	entry := GlobalCodeAnalysisCache.entry(c.CodeHash)
+	if entry != nil {
+		view := entry.fused
+		if !fuse {
+			view = entry.plain
 		}
-		return entry.fused
+		if view != nil {
+			if c.analysis == nil {
+				c.analysis = entry.analysis
+			}
+			return view
+		}
 	}
 	analysis := c.analysis
 	if analysis == nil {
@@ -103,15 +112,31 @@ func execView(c *Contract) []byte {
 		}
 		c.analysis = analysis
 	}
-	fused := fuseCode(c.Code, analysis)
-	if len(fused) > 0 && &fused[0] == &c.Code[0] {
-		// Nothing fused: fuseCode handed back c.Code, which a state reader
-		// may have returned straight from the database's memory map and is
-		// then valid only for that read transaction. The cache outlives it.
-		fused = append([]byte(nil), fused...)
+	var view []byte
+	if fuse {
+		view = fuseCode(c.Code, analysis)
+	} else {
+		view = plainView(c.Code)
 	}
-	GlobalCodeAnalysisCache.putFused(c.CodeHash, analysis, fused)
-	return fused
+	if len(view) > 0 && &view[0] == &c.Code[0] {
+		// Nothing changed: the view is c.Code, which a state reader may
+		// have returned straight from the database's memory map and is
+		// then valid only for that read transaction. The cache outlives it.
+		view = append([]byte(nil), view...)
+	}
+	fused, plain := view, []byte(nil)
+	if !fuse {
+		fused, plain = nil, view
+	}
+	if entry != nil {
+		if fuse {
+			plain = entry.plain
+		} else {
+			fused = entry.fused
+		}
+	}
+	GlobalCodeAnalysisCache.putViews(c.CodeHash, analysis, fused, plain)
+	return view
 }
 
 // addFusedOps adds the synthetic opcodes to a flat table built from a jump
@@ -210,7 +235,8 @@ func canFuse(c *Contract, debug bool) bool {
 // fusionOff reports whether static-jump fusion is disabled on a chain. It is
 // off on Profile 1 (N42Profile == 1): there the plain interpreter is the
 // reference every client is checked against, and the fused view, though
-// equivalent, is one more code path keyed by a cached CodeHash.
+// equivalent, is one more code path keyed by a cached CodeHash. The plain
+// view is still cached per code hash (execView with fuse false).
 func fusionOff(c *params.ChainConfig) bool {
 	return c != nil && c.N42Profile == 1
 }

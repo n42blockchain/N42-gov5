@@ -52,6 +52,7 @@ type codeEntry struct {
 	hash     types.Hash
 	analysis []uint64
 	fused    []byte // execution view (see fuse.go); nil until first Run
+	plain    []byte // plain view, for chains with fusion off; nil until first Run
 	elem     *list.Element
 }
 
@@ -111,11 +112,11 @@ func (c *CodeAnalysisCache) entry(codeHash types.Hash) *codeEntry {
 }
 
 func (c *CodeAnalysisCache) Put(codeHash types.Hash, analysis []uint64) {
-	c.putFused(codeHash, analysis, nil)
+	c.putViews(codeHash, analysis, nil, nil)
 }
 
-// putFused stores the bitmap together with the execution view.
-func (c *CodeAnalysisCache) putFused(codeHash types.Hash, analysis []uint64, fused []byte) {
+// putViews stores the bitmap together with the fused and plain views.
+func (c *CodeAnalysisCache) putViews(codeHash types.Hash, analysis []uint64, fused, plain []byte) {
 	stored := make([]uint64, len(analysis))
 	copy(stored, analysis)
 
@@ -140,7 +141,7 @@ func (c *CodeAnalysisCache) putFused(codeHash types.Hash, analysis []uint64, fus
 		evicted := s.lru.Remove(back).(*codeEntry)
 		delete(next, evicted.hash)
 	}
-	entry := &codeEntry{hash: codeHash, analysis: stored, fused: fused}
+	entry := &codeEntry{hash: codeHash, analysis: stored, fused: fused, plain: plain}
 	entry.elem = s.lru.PushFront(entry)
 	next[codeHash] = entry
 	s.snapshot.Store(&next)
