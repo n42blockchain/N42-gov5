@@ -1327,6 +1327,16 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 					if err := rawdb.WriteReceipts(dstTx, newBlockNum, receipts); err != nil {
 						return fmt.Errorf("write receipts block %d: %w", newBlockNum, err)
 					}
+					// The log index eth_getLogs answers address/topic ranges
+					// from, as the live insert path writes it.
+					if err := rawdb.WriteLogIndex(dstTx, newBlockNum, receipts); err != nil {
+						return fmt.Errorf("write log index block %d: %w", newBlockNum, err)
+					}
+				}
+				// The first block this run writes starts the index coverage
+				// (set once): blocks below it came from an unindexed run.
+				if err := rawdb.MarkLogIndexedFrom(dstTx, newBlockNum); err != nil {
+					return fmt.Errorf("mark log index coverage block %d: %w", newBlockNum, err)
 				}
 
 				// Receipt hash verification: compare replay vs source.
