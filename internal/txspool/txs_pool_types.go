@@ -86,6 +86,11 @@ var (
 	ErrOutOfOrderTxFromDelegated = errors.New("origin account that has gapped nonce cannot be delegated")
 	ErrSetCodeTxCreate           = errors.New("setcode transaction cannot be used to create contract")
 	ErrSetCodeTxNoAuth           = errors.New("setcode transaction with no authorization list")
+	// ErrSelfSponsoredSetCode: on Profile 1 the deferred includability check
+	// (authority_is_sender) refuses any block holding a SetCode tx whose
+	// authority is also a sender in the block, its own sender included, so
+	// such a tx could never be included and would sit pending forever.
+	ErrSelfSponsoredSetCode = errors.New("self-sponsored authorization is not includable on Profile 1")
 
 	pendingGauge = prometheus.GetOrCreateCounter("txpool_pending", true)
 	queuedGauge  = prometheus.GetOrCreateCounter("txpool_queued", true)
