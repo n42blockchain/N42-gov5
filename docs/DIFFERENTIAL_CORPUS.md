@@ -130,40 +130,105 @@ The runnable form is stage 2: during the next replay, a per-block hook writes a
 self-contained case for each corpus block (format below), which every client
 executes statelessly.
 
-## Stage-2 case format (DRAFT `n42-diffcase-1`, for acks by rs and n42-26)
+## Stage-2 case format (DRAFT 2 `n42-diffcase-1`)
 
-One directory per corpus block, `<H>/`, plus a top-level `SHA256SUMS`.
-All byte values are 0x-hex; numbers are decimal JSON integers or 0x-hex
-strings for 256-bit values.
+Draft 2 folds in the amendments of rs (review of cbbb4697) and n42-26
+(`/data/n42-build/audit-notes/devnet/diffcase-1-n42-26-reply.md`, ACK with
+A1-A7). Open for final acks.
 
-* `case.json`, the context:
-  `schema`, `chain_id`, the chain-config digest and the active fork flags at H,
-  `deferred_depth` (1), `number`, `hash`, `parent_hash`, the replay tool sha
-  that wrote the case, and the 256 ancestor hashes BLOCKHASH may read
-  (`block_hashes: {number: hash}`, only those actually read).
-* `block.json`, the full block AS EXECUTED, in execution order:
-  the header fields by name (no codec dependency), `txs` as canonical
-  EIP-2718 bytes, each with `index`, `sender` (as recovered by the replay)
-  and `system: true|false` (the 2 system txs included in their real
-  positions), and the N42 body parts (`verifiers`, `rewards`) as named
-  fields.
-* `prestate.json`, the READ SET at H-1: every account the execution touched,
-  `{address: {nonce, balance, code_hash} | null}` (`null` = proven absent;
-  absence changes gas and CREATE behaviour), `codes: {code_hash: code}`,
-  and `storage: {address: {slot: value}}` for every slot read or written
-  (value at H-1, zero included). A stateless executor MUST fail the case if
-  it reads anything outside this set; that is a hook defect, not a client
-  result.
-* `expected.json`, the replay's results: per tx `{status, gas_used,
-  cumulative_gas_used, logs}`, the block `gas_used`, `receipts_root`,
-  `logs_bloom`, and the POST WRITE SET `{address: {nonce, balance,
-  code_hash, storage: {slot: value}, destroyed}}` (only what changed). The
-  native QMDB post-state root (`header(H+1).Root`) is included for reference
-  only; stateless executors compare the write set, not the root.
+### Ruleset: every case is a Profile-1 replay block
 
-A client passes a case when its receipts, gas, bloom and write set equal
-`expected.json` byte for byte. Synthesised adversarial blocks use the same
-format, with `prestate.json` taken from their fixed genesis.
+The corpus numbers are chain-94 source blocks, but a case is written by the
+replay hook, so it is the block AS RE-EXECUTED by the Profile-1 replay: the
+replay genesis config (every block and time fork at 0, `amsterdamTime` 0,
+n42 profile), deferred depth 1, HotStuff-2. The legacy source rules (London +
+`beijingBlock` 770000, or the built-in `params/chainspecs/mainnet.json`
+schedule) never apply to a case, and no case has `deferred_depth` 0. The v0
+`fork_boundary` category is therefore meaningless for stage 2 and is replaced
+in v1 (two more `gas_used` blocks).
+
+### Encoding
+
+Every value is 0x-hex, u64 included; addresses lowercase; slots and storage
+values 32-byte left-padded; map keys byte-sorted. Header fields use the EF
+fixture names. One directory per case, `<H>/`, plus a top-level `SHA256SUMS`.
+
+### Files
+
+* `case.json`:
+  `schema`, `chain_id`, the genesis `config` object (secret-free fields only:
+  fork keys, chain id, blob schedule, the n42 profile/consensus parameters; the
+  AM39 config digest alongside), `deferred_depth` (1), `number`, `hash`,
+  `parent_hash`, the writer's git sha, and `block_hashes` = every
+  BLOCKHASH / EIP-2935 lookup the execution made (`{number: hash}`).
+* `block.json`, what the executor consumes:
+  * `header`: every field by name, including those execution reads:
+    `coinbase` (fee recipient), `number`, `timestamp`, `gasLimit`,
+    `baseFeePerGas` (as written: EIP-1559 over the PARENT header's carried
+    gasUsed, i.e. H-2's execution; never recompute it from H-1), `mixHash`
+    (0), `parentHash`, `parentBeaconBlockRoot` (the committee-evidence root on
+    P1), `slotNumber`, `excessBlobGas` (0), and the full `extraData`;
+  * `carried`: header(H)'s deferred fields, which are H-1's results:
+    `{stateRoot, receiptsRoot, logsBloom, gasUsed, requestsHash}`, for
+    reference only;
+  * `txs`: the user transactions only, as canonical EIP-2718 bytes with
+    `index`, `type` and `sender` (as recovered by the replay; executors
+    re-recover and compare). There are NO system txs: the 2 per-block slots
+    in the gov5 store are empty tx-number slots, not transactions;
+  * `post_tx_credits`: the native end-of-block balance credits in application
+    order, `[{address, wei, source: reward|dev|faucet|hardfork_alloc}]`,
+    applied after the last tx (rs and n42-26 apply them as withdrawals / plain
+    increments; absent accounts are created);
+  * `verifiers`, `rewards`: the N42 body parts verbatim, for reference.
+* `prestate.json`, the READ SET at H-1: every account, code and storage read
+  the execution made, system calls included:
+  `accounts: {address: {nonce, balance, code_hash} | null}` (`null` = absent;
+  an existing empty account is NOT null), `codes: {code_hash: code}`,
+  `storage: {address: {slot: value}}` (zero = absent; every slot read or
+  written appears). This includes the four system contracts (EIP-4788,
+  EIP-2935, EIP-7002, EIP-7251) with their code and the slots they touch.
+  An executor that reads outside the set REPORTS the key (address/slot) and
+  stops that case; the report is triaged as a hook gap (the hook widens) or a
+  client difference. It is not an automatic client failure.
+* `expected.json`, block H's OWN results (what header(H+1) carries):
+  * per tx: `type`, `status`, `gas_used`, `cumulative_gas_used`,
+    `regular_gas`, `state_gas` (EIP-8037), `logs` (EIP-7708 transfer logs
+    included, inline in execution order), and the receipt bytes in the P1
+    flat form;
+  * block: `gas_used` (= max(regular, state) under EIP-8037),
+    `regular_gas_used`, `state_gas_used`, `receipts_root` (the Profile-1 flat
+    keccak over the receipts, NOT the Ethereum MPT root), `logs_bloom`,
+    `requests` (EIP-7685 bytes) and `requests_hash`;
+  * `writes`, the POST WRITE SET: `{address: {nonce, balance, code_hash,
+    storage: {slot: value}, destroyed}}`. A key appears only if its post value
+    differs from its pre value; an account with any storage change carries its
+    full account entry; a slot changed and restored within the block is
+    absent; the system caller 0xff..fe has no entry; storage value 0 =
+    deleted; `destroyed: true` = full storage wipe before the listed values
+    (compare the flag and the later writes; a read-set executor cannot list
+    the wiped slots);
+  * `state_root_qmdb`: header(H+1).Root, informational only.
+
+### System-call order on Profile 1 (gov5 must confirm from its code)
+
+Before the txs: EIP-4788, then EIP-2935. After the txs: the
+`post_tx_credits`, then EIP-7002, then EIP-7251. No EIP-8282. The case's
+read and write sets include these calls' accesses whether a client runs them
+as EVM calls or writes the slots natively.
+
+### Pass rule
+
+A client passes a case when its per-tx results, block gas fields, receipts
+root, bloom, requests hash and write set equal `expected.json` byte for byte.
+Roots are not compared (the QMDB root needs the whole forest at H-1).
+Synthesised adversarial blocks use the same format, with `prestate.json`
+taken from their fixed genesis.
+
+### Harness notes
+
+rs: an error-on-miss `Database` over `N42EvmConfig` comes with stage 2.
+n42-26: `N42EvmConfig::executor(db)` with a read-set `ReplayDb`
+(qmdb_replay_main.rs:182-227) is the hook point; run the serial executor.
 
 ## Convenience export (v0)
 
