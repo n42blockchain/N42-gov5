@@ -39,6 +39,11 @@ const (
 	ViewCertReplyTimeout = time.Second
 	// ViewCertConnectPoll is how often (a) looks for newly connected peers.
 	ViewCertConnectPoll = 250 * time.Millisecond
+	// ViewCertPeerSpacing is the least time between two asks to one peer:
+	// the server answers a member at most once per second (R2), so an (a)
+	// ask and a (b) ask closer than that would see the second one dropped.
+	// A too-early ask is delayed to this spacing, never skipped.
+	ViewCertPeerSpacing = 1050 * time.Millisecond
 )
 
 // viewCertFirstAsks are the first ask offsets after an own Timeout(v).
@@ -75,13 +80,18 @@ type ViewCertNetwork interface {
 // viewCertClock schedules the asks; tests replace it.
 type viewCertClock interface {
 	AfterFunc(d time.Duration, f func()) (stop func() bool)
+	Now() time.Duration // monotonic, for the per-peer spacing
 }
 
 type realViewCertClock struct{}
 
+var viewCertClockBase = time.Now()
+
 func (realViewCertClock) AfterFunc(d time.Duration, f func()) func() bool {
 	return time.AfterFunc(d, f).Stop
 }
+
+func (realViewCertClock) Now() time.Duration { return time.Since(viewCertClockBase) }
 
 // ViewCertClient is the R3 asker of one engine.
 type ViewCertClient struct {
@@ -101,8 +111,9 @@ type ViewCertClient struct {
 	cancel     context.CancelFunc     // cancels the requests in flight for view
 	timers     map[uint64]func() bool // pending timers by id; a timer removes itself when it fires
 	timerSeq   uint64
-	startAsk   bool             // (a) active for startView
-	startAsked map[peer.ID]bool // (a): peers asked once
+	startAsk   bool                      // (a) active for startView
+	startAsked map[peer.ID]bool          // (a): peers asked once
+	lastAsk    map[peer.ID]time.Duration // per peer: the time of the last (or reserved) ask
 	wg         sync.WaitGroup
 }
 
@@ -112,6 +123,7 @@ func NewViewCertClient(e *ConsensusEngine, net ViewCertNetwork) *ViewCertClient 
 		engine: e, net: net, clock: realViewCertClock{},
 		reply: ViewCertReplyTimeout, poll: ViewCertConnectPoll,
 		startAsked: make(map[peer.ID]bool),
+		lastAsk:    make(map[peer.ID]time.Duration),
 		timers:     make(map[uint64]func() bool),
 	}
 	c.spawn = func(f func()) { go f() }
@@ -281,12 +293,30 @@ func (c *ViewCertClient) startScan(gen uint64, view ViewNumber) {
 
 // request sends one request and takes its reply.
 func (c *ViewCertClient) request(ctx context.Context, pid peer.ID, view ViewNumber) {
+	c.send(ctx, pid, view, false)
+}
+
+// send asks pid, at least ViewCertPeerSpacing after the previous ask to it;
+// an earlier ask is reserved and sent by a timer (reserved = true then). The
+// timer is stopped, and the ask dropped, on any view advance.
+func (c *ViewCertClient) send(ctx context.Context, pid peer.ID, view ViewNumber, reserved bool) {
 	// wg.Add happens under c.mu with the stopped check, so Stop (which sets
 	// stopped under c.mu before wg.Wait) never races a late Add.
 	c.mu.Lock()
 	if c.stopped || ctx.Err() != nil { // stopped, or the view advanced during this ask
 		c.mu.Unlock()
 		return
+	}
+	if !reserved {
+		now := c.clock.Now()
+		if last, ok := c.lastAsk[pid]; ok && now < last+ViewCertPeerSpacing {
+			wait := last + ViewCertPeerSpacing - now
+			c.lastAsk[pid] = now + wait
+			c.afterLocked(wait, func() { c.send(ctx, pid, view, true) })
+			c.mu.Unlock()
+			return
+		}
+		c.lastAsk[pid] = now
 	}
 	c.wg.Add(1)
 	c.mu.Unlock()
