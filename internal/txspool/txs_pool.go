@@ -424,7 +424,15 @@ func (pool *TxsPool) addTxs(txs []*transaction.Transaction, local, sync bool) []
 				localTxs = append(localTxs, txs[i])
 			}
 		}
-		event.GlobalEvent.Send(common.NewLocalTxsEvent{Txs: localTxs})
+		// TrySend, not Send: the subscriber is the tx gossip broadcaster
+		// (internal/sync/tx_broadcaster.go, 256-event buffer), whose
+		// publish can wait up to 8 s per batch when the transaction topic
+		// has no peers (p2p PublishToTopic with MinSyncPeers > 0), so peers
+		// leaving the topic could make every local submission wait here,
+		// and the promotion below with it. On a full buffer the oldest
+		// announcement is evicted: its transactions stay in the pool and
+		// are only not gossiped (event_trysend_evicted_total).
+		event.GlobalEvent.TrySend(common.NewLocalTxsEvent{Txs: localTxs})
 	}
 
 	done := pool.requestPromoteExecutables(dirtyAddrs)
