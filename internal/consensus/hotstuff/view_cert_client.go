@@ -114,6 +114,8 @@ type ViewCertClient struct {
 	startAsk   bool                      // (a) active for startView
 	startAsked map[peer.ID]bool          // (a): peers asked once
 	lastAsk    map[peer.ID]time.Duration // per peer: the time of the last (or reserved) ask
+	isMember   func(peer.ID) bool        // peer mapped to a member (nil: none mapped)
+	rot        int                       // rotation offset over unmapped peers (R3)
 	wg         sync.WaitGroup
 }
 
@@ -128,6 +130,42 @@ func NewViewCertClient(e *ConsensusEngine, net ViewCertNetwork) *ViewCertClient 
 	}
 	c.spawn = func(f func()) { go f() }
 	return c
+}
+
+// SetMemberMap names the peers this node can map to a member. Every ask
+// goes to all mapped members and to at most n unmapped connected peers,
+// rotating across ask steps (R3, draft 5). Call before Start.
+func (c *ViewCertClient) SetMemberMap(isMember func(peer.ID) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.isMember = isMember
+}
+
+// selectLocked picks the peers of one ask step among candidates: every
+// mapped member and at most n unmapped peers, starting at the rotation
+// offset, which then advances. Caller must hold c.mu.
+func (c *ViewCertClient) selectLocked(candidates []peer.ID) []peer.ID {
+	n := 1
+	if vs := c.engine.CurrentValidatorSet(); vs != nil {
+		n = int(vs.Len())
+	}
+	var out, unmapped []peer.ID
+	for _, pid := range candidates {
+		if c.isMember != nil && c.isMember(pid) {
+			out = append(out, pid)
+		} else {
+			unmapped = append(unmapped, pid)
+		}
+	}
+	if len(unmapped) <= n {
+		return append(out, unmapped...)
+	}
+	start := c.rot % len(unmapped)
+	for i := 0; i < n; i++ {
+		out = append(out, unmapped[(start+i)%len(unmapped)])
+	}
+	c.rot = start + n
+	return out
 }
 
 // viewCertAskerReady: the asker runs on a profile-1 member with an H2-v4
@@ -243,7 +281,8 @@ func (c *ViewCertClient) currentLocked(gen uint64, view ViewNumber) bool {
 	return !c.stopped && c.gen == gen && c.view == view && ViewNumber(c.engine.viewHint.Load()) == view
 }
 
-// scheduledAsk is the i-th (b) ask: every connected peer once, then the
+// scheduledAsk is the i-th (b) ask: every mapped member and at most n
+// unmapped connected peers once (selectLocked), then the
 // next ask if it falls before the armed timeout.
 func (c *ViewCertClient) scheduledAsk(gen uint64, view ViewNumber, i int, armed time.Duration) {
 	c.mu.Lock()
@@ -256,7 +295,11 @@ func (c *ViewCertClient) scheduledAsk(gen uint64, view ViewNumber, i int, armed 
 		c.afterLocked(next-viewCertAskOffset(i), func() { c.scheduledAsk(gen, view, i+1, armed) })
 	}
 	c.mu.Unlock()
-	for _, pid := range c.net.ViewCertPeers() {
+	peers := c.net.ViewCertPeers()
+	c.mu.Lock()
+	ask := c.selectLocked(peers)
+	c.mu.Unlock()
+	for _, pid := range ask {
 		c.request(ctx, pid, view)
 	}
 }
@@ -277,12 +320,15 @@ func (c *ViewCertClient) startScan(gen uint64, view ViewNumber) {
 		return
 	}
 	ctx := c.ctx
-	var ask []peer.ID
+	var fresh []peer.ID
 	for _, pid := range peers {
 		if !c.startAsked[pid] {
-			c.startAsked[pid] = true
-			ask = append(ask, pid)
+			fresh = append(fresh, pid)
 		}
+	}
+	ask := c.selectLocked(fresh)
+	for _, pid := range ask {
+		c.startAsked[pid] = true
 	}
 	c.afterLocked(c.poll, func() { c.startScan(gen, view) })
 	c.mu.Unlock()
