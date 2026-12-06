@@ -635,3 +635,15 @@ Signing it through the keystore and submitting it is not. The path is
 Profile-1 self-sponsored refusal applies to it too.
 **Open: an API test that signs a type-4 via eth_sendTransaction and
 checks it is pooled, and refused when self-sponsored on Profile 1.**
+
+## No end-to-end test of the serial fallback after ErrParallelNotApplicable (2026-12-06)
+
+aba1da08 makes fillTransactions rebuild the serial heap from an
+untouched copy of the pending map (clonePendingMap) after BuildParallel
+returns ErrParallelNotApplicable; before, it rebuilt from the map the
+first heap build and the parallel pick had already consumed, losing
+each account's head transaction (and every one the pick had taken) from
+that block. Only the helper is tested (TestClonePendingMapSurvivesHeapBuild).
+Scope: pre-Glamsterdam blocks with N42_MINER_PARALLEL_FILL on.
+**Open: a fillTransactions test that forces ErrParallelNotApplicable
+and asserts the serial fallback includes every account's head.**
