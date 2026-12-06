@@ -141,7 +141,7 @@ head.
 * Not faithful, measured on this export (see `export` in `corpus.json`):
   the keccak of the exported header RLP does NOT equal the pinned block hash,
   and the Ethereum transactions root of the exported txs does NOT equal the
-  header's `TxHash`, for every exported block. This source's block hashes and tx
+  header's `TxHash`, for every one of the 64 exported blocks. This source's block hashes and tx
   roots were produced under the older native header and tx-root conventions
   (headers carry a 65-byte seal in `Extra`, and the native transactions root
   is not the Ethereum MPT root), so the corpus hashes are pinned only by the
@@ -197,15 +197,21 @@ Refused types
 
 ## Committed selection
 
-`testdata/corpus/` holds the output of one run on the source
-(canonical head 14,568,917; `-to 14609763` clamped to it). Run cost: 8 min 5 s
-wall on a 4-core budget; peak RSS 13.7 GB, almost entirely file-backed MDBX
-pages of the 42 GB source (the selector's own heaps hold at most 64 blocks per
-category). The `stats` block of `corpus.json` records scan counters.
+`testdata/corpus/` holds the output of one run on the source (canonical head
+14,568,917; `-to 14609763` clamped to it) with `-export`. Cost: 4 min 33 s wall
+on a 4-core budget, peak RSS 17.7 GiB (almost entirely file-backed MDBX pages
+of the 42 GB source; the selector's own heaps hold at most 64 blocks per
+category). Reading the stored sender and the EIP-2718 encoding of every user tx
+for the new metrics did not add a measurable cost over the first version of
+this tool. The `stats` block of `corpus.json` records the scan counters (all
+error counters are 0). The export is 128 block/header files plus `SHA256SUMS`,
+4,896,760 bytes (5.1 MB on disk), measured on the 64 blocks: 0 of 64 exported
+headers hash to the pinned block hash and 0 of 64 transaction sets reproduce
+the header `TxHash` under the Ethereum MPT root.
 
-Observed shape of the selection: the heaviest-gas blocks are 6190733/6190736
-(1,428 plain transfers each, ~30M gas) and the 2917xxx run (83 txs, ~28M
-excess gas, 832 retained storage-slot changes each); the 12 `storage_writes`
-entries all come from the same 2917xxx run, which is the only heavy
-storage-writer left in the retained changesets. Blocks after 11,904,401 have
-no receipts or changesets, so their only metrics are header and body based.
+Observed shape: the heaviest-gas blocks are 6190733/6190736 (1,428 transfers,
+~30M gas) and the 2917xxx run (83 txs, ~28M excess gas, 832 retained
+storage-slot changes each); that run also supplies all 12 `storage_writes`
+proxy entries and most of `block_bytes` (large calldata). Blocks after
+11,904,401 have no receipts or changesets, so only header- and body-derived
+metrics exist for them.
