@@ -624,3 +624,14 @@ writing the Profile-1 self-sponsored admission tests, which therefore
 cover the reload path only through AddRemotes (the same addTxs path).
 **Open: add the SetCodeTx proto decode (authorization list included)
 and a journal round-trip test.**
+
+## eth_sendTransaction with an authorizationList is not tested end to end (2026-12-06)
+
+Since 6b8c72e7, `TransactionArgs.toTransaction` builds a SetCodeTx when
+`authorizationList` is present; only that conversion is unit-tested.
+Signing it through the keystore and submitting it is not. The path is
+`SendTransaction` -> `SubmitTransaction` -> `TxsPool().AddLocal` ->
+`validateTx`, the same admission as `eth_sendRawTransaction`, so the
+Profile-1 self-sponsored refusal applies to it too.
+**Open: an API test that signs a type-4 via eth_sendTransaction and
+checks it is pooled, and refused when self-sponsored on Profile 1.**
