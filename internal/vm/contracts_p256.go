@@ -76,11 +76,10 @@ func (c *p256Verify) RequiredGas(input []byte) uint64 {
 
 // Run executes the precompile.
 func (c *p256Verify) Run(input []byte) ([]byte, error) {
-	// Pad input to expected length
-	if len(input) < P256VerifyInputLength {
-		padded := make([]byte, P256VerifyInputLength)
-		copy(padded, input)
-		input = padded
+	// EIP-7951: any input whose length is not exactly 160 bytes fails
+	// (empty output, gas charged). No padding and no ignored trailing bytes.
+	if len(input) != P256VerifyInputLength {
+		return nil, nil
 	}
 
 	// Extract components
