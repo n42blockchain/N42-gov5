@@ -85,10 +85,21 @@ var ErrH2V4ChangesHashNonZero = errors.New("h2v4: non-zero changes_hash on a com
 // view_cert kinds 2 and 3). A non-zero carried hash is refused before any
 // signature check; the aggregate is verified over the zero hash.
 func VerifyH2V4CommitQCCarried(identity H2V4ChainIdentity, qc *QuorumCertificate, vs *ValidatorSet, carried types.Hash) error {
+	if err := CheckH2V4CarriedChanges(carried); err != nil {
+		return err
+	}
+	return VerifyH2V4CommitQC(identity, qc, vs)
+}
+
+// CheckH2V4CarriedChanges is the one H2-v4 rule for a changes_hash carried
+// next to a Commit-domain certificate: it must be zero. Every carried-hash
+// path (Decide envelope, view_report, view_cert) applies it before any
+// signature check.
+func CheckH2V4CarriedChanges(carried types.Hash) error {
 	if carried != (types.Hash{}) {
 		return ErrH2V4ChangesHashNonZero
 	}
-	return VerifyH2V4CommitQC(identity, qc, vs)
+	return nil
 }
 
 // EnableH2V4 switches this engine to the chain-bound cross-client signing
