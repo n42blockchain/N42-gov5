@@ -57,10 +57,16 @@ func (b *Body) MarshalCompact() ([]byte, error) {
 		}
 		enc := tx.MarshalCompactStorage()
 		if enc == nil {
-			// Transaction type the compact codec does not cover; the protobuf
-			// form still round-trips and Unmarshal dispatches on the marker.
+			// Transaction type the compact codec does not cover (blob,
+			// set-code): store the canonical EIP-2718 bytes, which keep every
+			// field (the proto form cannot hold an authorization list). Types
+			// with no Ethereum encoding (post-quantum) keep the proto form.
+			// decodeBodyTx tells the two apart by the first byte.
 			var err error
-			enc, err = tx.Marshal()
+			enc, err = transaction.EncodeEthereumTransaction(tx)
+			if err != nil {
+				enc, err = tx.Marshal()
+			}
 			if err != nil {
 				return nil, fmt.Errorf("compact body: transaction %d: %w", i, err)
 			}
@@ -157,8 +163,8 @@ func (b *Body) UnmarshalCompact(data []byte) error {
 		if err != nil {
 			return err
 		}
-		tx := new(transaction.Transaction)
-		if err := tx.Unmarshal(raw); err != nil {
+		tx, err := decodeBodyTx(raw)
+		if err != nil {
 			return fmt.Errorf("compact body: transaction %d: %w", i, err)
 		}
 		txs = append(txs, tx)
@@ -238,4 +244,24 @@ func (b *Body) UnmarshalCompact(data []byte) error {
 		return fmt.Errorf("compact body: %d trailing bytes", len(data)-pos)
 	}
 	return nil
+}
+
+// decodeBodyTx decodes one transaction entry of a compact body. Three
+// encodings can appear, told apart by the first byte:
+//   - 0xFF: compact tx record (never a valid proto tag);
+//   - 0x01..0x04: EIP-2718 typed transaction (access-list, dynamic-fee, blob,
+//     set-code). A protobuf message cannot begin with these bytes: they would
+//     be tags for field number 0, which proto forbids. A legacy RLP
+//     transaction (0xc0+) is never written here because the compact codec
+//     covers legacy;
+//   - anything else: protobuf, as written by earlier versions.
+func decodeBodyTx(raw []byte) (*transaction.Transaction, error) {
+	if len(raw) > 0 && raw[0] >= 0x01 && raw[0] <= 0x04 {
+		return transaction.DecodeEthereumTransaction(raw)
+	}
+	tx := new(transaction.Transaction)
+	if err := tx.Unmarshal(raw); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
