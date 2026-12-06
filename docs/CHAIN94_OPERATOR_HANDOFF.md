@@ -3,28 +3,35 @@
 Audience: the operator moving chain 94 (Profile 1, HotStuff, 4 validators and
 one follower) from the old binary 47dfc73a to the new pin.
 
-- Pin: `<PIN_SHA>`
-- Binary sha256: `<BIN_SHA256>` (both filled in after the mxup rehearsal)
+- Pin: `a60ab6faa705378c15dd0a9fdf68ed19748df546` (short a60ab6fa)
+- Binary sha256: `1e443da4a53efc3344beff1cb84179ac6dbc8022eea8f7fdedabe240491d7b5b`
+  (the rehearsal binary, go1.26.8 linux/amd64). Rehearsal on chain 4352 in
+  progress; final confirmation after mxup step 2.
 
-Verified against origin/main 62797997. Items marked **(pending merge)** exist
-only on an unmerged branch (fix/getlogs-deferred-bloom, fix/event-send-nonblocking,
-fix/logs-followups, fix/replay-writes-log-index) and apply only if the pin
-contains them. Check with `git merge-base --is-ancestor <branch> <PIN_SHA>`.
-"source" notes are file:line at origin/main unless a branch is named.
+Verified against a60ab6fa. The log, event and fusion branches
+(fix/getlogs-deferred-bloom, fix/event-send-nonblocking, fix/logs-followups,
+fix/replay-writes-log-index, fix/fusion-hash-guard) are all ancestors of the
+pin, so everything below is on it. "source" notes are file:line at a60ab6fa.
 
 ## 1. Build
 
 ```
-GOTOOLCHAIN=local CGO_ENABLED=1 go build -tags nosqlite,noboltdb -o n42 ./cmd/n42
-sha256sum n42        # must equal <BIN_SHA256>
+git checkout a60ab6fa
+GOTOOLCHAIN=local CGO_ENABLED=1 go build -p 8 -tags nosqlite,noboltdb -o n42 ./cmd/n42
+sha256sum n42        # 1e443da4...491d7b5b (full value above)
 ```
+
+Operators should run the identical binary: copy the rehearsal binary and check
+its sha256 against the value above, rather than rebuild. A rebuild is not
+guaranteed byte-identical (source: /data/blockchain/gov5-work/p1mixed/PIN-gov5-a60ab6fa.md).
 
 - Build tags `nosqlite,noboltdb` are the project default (Makefile:37-39 builds
   with `-tags $(BUILD_TAGS)`); CGO is required for MDBX and libsecp256k1.
   go.mod:3 pins `go 1.26.8`, so `GOTOOLCHAIN=local` needs a local Go that old.
 - The Makefile adds `-trimpath -buildvcs=false` and git ldflags. A plain
   `go build` as above will NOT be byte-identical to a `make n42` binary. Build
-  the way the rehearsal built it, then compare the sha256.
+  the way the rehearsal built it, then compare the sha256; if it differs, use
+  the copied binary.
 - **Never start an older binary on a datadir the new one wrote.** The new
   binary writes keys and markers the old one does not know (section 3), and a
   Profile-1 datadir is not safe to roll back by binary swap. Keep a copy of
@@ -32,18 +39,29 @@ sha256sum n42        # must equal <BIN_SHA256>
 
 ## 2. Start commands
 
-The new pin does not change any start flag from 47dfc73a. No flag is added that
-a validator or follower must pass; `--rpc.maxfilters` (section 3) is optional.
+The new pin needs no flag change from 47dfc73a. No flag is added that a
+validator or follower must pass; `--rpc.maxfilters` (section 3) is optional.
+The timer change (section 3) has no flag.
 
-Documented commands (none is chain-94 specific; reuse the ones you ran under
-47dfc73a unchanged):
+Real chain-94 commands, quoted from
+/data/n42-build/release-chain94/OPERATORS_CHAIN94_CUTOVER.md (lines 226-245;
+the same flag set is built in /data/blockchain/gov5-work/p1mixed/mxcp1L/mxl.sh:48-58):
 
-- Validator arguments: docs/QS_FLEET_DEPLOYMENT.md:149-157
-  (`--engine.miner --engine.etherbase <addr>`, `--http --http.addr 127.0.0.1
-  --http.port ... --http.api eth,web3,net`). That is the qs fleet, not chain 94.
-- Profile-1 datadirs run only from their stored config: start with
-  `--chain private` (source: internal/node/node.go:305).
-- `--consensus.vote-floor`: cmd/n42/cmd.go:150. Only for a restart that has to
+```
+# validator
+n42 --chain private --profile n42 --data.dir <validator datadir> \
+  --p2p.no-discovery --p2p.local-ip <ip> --p2p.host-ip <ip> \
+  --p2p.tcp-port <tcp> --p2p.udp-port <udp> --p2p.min-sync-peers 0 \
+  --http --http.addr 127.0.0.1 --http.port <rpc> --http.api eth,web3,net,txpool \
+  --engine.miner --engine.etherbase <validator address> \
+  --p2p.peer <rs1> --p2p.peer <rs2> --p2p.peer <validator 3> --p2p.peer <follower>
+# follower (no key): same, without --engine.miner/--engine.etherbase, plus
+#   --ws --ws.addr 127.0.0.1 --ws.port <ws>
+```
+
+- Profile-1 datadirs run only from their stored config: `--chain private`
+  (source: internal/node/node.go:306).
+- `--consensus.vote-floor`: cmd/n42/cmd.go:150. Only for a start that has to
   supply a floor (section 5).
 
 Rules for a validator (`--engine.miner`):
@@ -52,15 +70,16 @@ Rules for a validator (`--engine.miner`):
 - Do not put `eth` on any externally bound API (HTTP or otherwise). Bind HTTP
   to `127.0.0.1`. IPC stays same-user.
 - A validator is refused without a persistent `--data.dir` and keystore
-  (internal/node/profile1_startup.go:108-131).
+  (internal/node/profile1_startup.go:108-131). The cutover notes give the same
+  reason: a minedBlock subscriber that never read could stall a validator on
+  47dfc73a (OPERATORS_CHAIN94_CUTOVER.md:337).
 
 The follower may run `--ws --ws.addr 127.0.0.1`. WebSocket on the follower is
 where the log and head subscriptions of section 3 are served.
 
-UNVERIFIED: no document or code check in the repo enforces "no --ws / no eth
-on external bind" for validators. It is an operator rule; start-up does not
-refuse it. docs/cli/cli.md:47-49 shows `--ws` default off and `--ws.addr`
-default `127.0.0.1`.
+The rule "no --ws / no eth on external bind" for validators is stated in
+OPERATORS_CHAIN94_CUTOVER.md:337; no code check enforces it and start-up does
+not refuse it.
 
 ## 3. What changes for an operator
 
@@ -73,10 +92,21 @@ Consensus and execution:
   could differ at a block that called 0x100 with a non-160-byte input. None is
   known; the dry-run scan of 14,700,762 blocks found no top-level tx to 0x100
   (internal calls not covered). Source: docs/OPEN_ISSUES.md:684-706.
-- **Pacemaker timer is no longer adaptive on Profile 1.** The base is the
-  genesis `baseTimeoutMs`, fixed. After a restart the first timer is that base.
-  Source: internal/consensus/hotstuff/engine_profile1.go:59-62,
-  pacemaker.go:103-117.
+- **Profile-1 view timer is raised above the block interval (operator-visible,
+  no flag).** The timer is fixed, not adaptive: with I = `blockIntervalMs`,
+  base_eff = max(baseTimeoutMs, ceil(3*I/2)) and
+  max_eff = max(maxTimeoutMs, 5*base_eff). Chain 94 (genesis 6000/30000,
+  I 8000) gets 12000/60000. The genesis, the configDigest and the genesis hash
+  are unchanged, and there is no flag. Why: with 6000 < 8000 the first view of
+  every tenure timed out (one timeout per block, one block per 8-view
+  tenure). Now a leader commits all 8 views at about 8 s each with no timeout.
+  Cost: a dead leader takes 12 s, not 6 s, before the view changes; backoff is
+  12/24/48/60 s. Normative across clients via a standard amendment.
+  Rolling upgrade: safety is unaffected. While 2 or more of the 4 members still
+  run the old binary, the old one-timeout-per-tenure behaviour persists; the
+  benefit starts when at most 1 member is old. Upgrade order does not matter.
+  Source: params/profile1_predicates.go:82-105 (`Profile1EffectiveTimeoutsMs`),
+  internal/consensus/hotstuff/adapter.go:262.
 - **Static-jump fusion stays ON**, with a hash guard: the code is checked
   (keccak256 == CodeHash) before a fused view is built, and length plus edge
   bytes on every cache hit. A failed check logs an error and runs unfused.
@@ -94,13 +124,12 @@ Consensus and execution:
 
 Start-up refusals (the process exits with an error; nothing is written):
 
-- `parallel_evm` (Block-STM) on Profile 1 (profile1_startup.go:134-146).
+- `parallel_evm` (Block-STM) on Profile 1 (profile1_startup.go:64, 134-146).
 - `ancient_db` (freezer) on Profile 1 (profile1_startup.go:61-62).
 - A manifest-less Profile-1 datadir started with a built-in `--chain` name:
-  use `--chain private` (node.go:305; merged as 9608e6c1).
+  use `--chain private` (node.go:306).
 
-RPC and log behavior **(pending merge)**; all of the following is on the
-branches only:
+RPC and log behavior:
 
 - `eth_getLogs` topic filters work: JSON filter topics are kept byte for byte
   (52cb077b).
@@ -112,49 +141,53 @@ branches only:
   Nothing replays across a restart: a new subscriber sees logs committed after
   it subscribed. Blocks made canonical by replay, snapshot import, or the
   engine API never get events (eth_getLogs serves them). Source:
-  internal/commit_logs.go:12-75 on fix/event-send-nonblocking.
+  internal/commit_logs.go:8-76.
 - `logIndexedFrom` marker: the log index covers blocks at or above the marker.
   On an upgraded datadir the marker is set once, at the first live block the
-  new binary writes (internal/blockchain_write.go:370 on
-  fix/getlogs-deferred-bloom; rawdb.MarkLogIndexedFrom). History below the
+  new binary writes (internal/blockchain_write.go:371;
+  rawdb.MarkLogIndexedFrom). History below the
   marker, or everywhere when there is no marker, is served by a bounded
   receipt scan: results capped at `maxLogResults` 10000
   (internal/api/filters/filter.go:34) and the span at 10000 blocks
-  (`maxFilterBlockRange` = 10000, filters/api.go:332 on fix/getlogs-deferred-bloom). Replay-written
-  history is scanned; fix/replay-writes-log-index (94f3467d) makes replay write
-  the index and marker for new replays.
+  (`maxFilterBlockRange` = 10000, filters/api.go:383). Replay-written
+  history is scanned; replay now writes the index and marker for new replays
+  (fix/replay-writes-log-index, 94f3467d).
 - A CP1 (snapshot-installed) node returns **-32010** ("block below the
   snapshot") for blocks below its pivot, for range queries
-  (internal/api/filters/api.go:513-520, on main) and for blockHash queries
-  (`gateBlockHash`, api.go:587 on fix/logs-followups). Headers exist below the
+  (`gateRangeStart`, internal/api/filters/api.go:576) and for blockHash queries
+  (`gateBlockHash`, api.go:590). Headers exist below the
   pivot but bodies and receipts do not, so an empty `[]` is never returned
   for that window.
 - `--rpc.maxfilters` (default 10000; 0 keeps the default): caps installed
   polling filters. `eth_newFilter`, `eth_newBlockFilter` and
   `eth_newPendingTransactionFilter` return "too many filters installed" at the
-  cap (cmd/n42/cmd.go:221, filters/api.go:52-57 on fix/logs-followups).
+  cap (cmd/n42/cmd.go:221, filters/api.go:52-57, 97).
 - `newHeads` and `eth_newBlockFilter` no longer skip heads: a gap is
-  backfilled up to 1024 heads (filter_system.go:56 on fix/logs-followups); a
+  backfilled up to 1024 heads (filter_system.go:56); a
   larger gap is logged and left.
 - `minedBlock` subscription: bounded and lossy. Each client has a 16-entry
   queue; a full queue drops that notification (counted); after 64 consecutive
   drops the subscription is torn down. A client that does not read is
-  disconnected, not waited for (internal/api/mined_block_sub.go:14-25 on
-  fix/event-send-nonblocking).
+  disconnected, not waited for (internal/api/mined_block_sub.go:14-25).
 - Event-send liveness: publishers use `TrySend` (never blocks on a subscriber);
   one stuck subscriber can no longer stall commits, the miner, or the head
-  feed. Source: modules/event/v2/event.go:106-130 and the commit announcer
-  goroutine above (fix/event-send-nonblocking).
+  feed. Source: modules/event/v2/event.go:106-132 and the commit announcer
+  goroutine above.
 
 ## 4. Expected logs and metrics
 
-At start on Profile 1 (existing behavior, unchanged): a validator logs the
-vote-floor warning (see section 5) when it has no journal; follower and
-validator log the usual HotStuff view/commit lines. New in steady state:
+At start on Profile 1: every node (validator and follower) logs, once, at Info
+(adapter.go:262), msg "HotStuff Profile-1 view timer" with
+genesisBaseTimeoutMs 6000, genesisMaxTimeoutMs 30000, blockIntervalMs 8000,
+baseTimeoutMs 12000, maxTimeoutMs 60000. Any other baseTimeoutMs means the wrong
+binary. A validator logs the vote-floor warning (see section 5) when it has no
+journal; follower and validator log the usual HotStuff view/commit lines (the
+cutover notes list them at OPERATORS_CHAIN94_CUTOVER.md:247-259). New in
+steady state: a leader commits its 8 views without a view timeout per block.
 
 - Fusion guard error log with the mismatch counter: should never appear.
-- Commit announcer **(pending merge)**, all at Warn, all start with
-  "commit logs:" (commit_logs.go:180-241): "too many blocks committed since the
+- Commit announcer, all at Warn, all start with
+  "commit logs:" (commit_logs.go:189-250): "too many blocks committed since the
   last announcement; announcing only the newest", "canonical rewrite deeper
   than the announced window", "committed lineage has no header", "reading the
   committed lineage failed", "reading receipts failed; block's logs not
@@ -166,16 +199,12 @@ Metrics to watch (Prometheus, port 6060 by default via `--pprof`):
 | Metric | Expected | Where |
 |---|---|---|
 | `n42_evm_fused_view_hash_mismatch_total` | 0 | evm_metrics.go:62 |
-| `chain_commit_logs_dropped_blocks` (pending merge) | 0; non-zero = a burst over 4096 blocks skipped log events | commit_logs.go:73 |
-| `chain_commit_logs_unreadable_blocks` (pending merge) | 0 | commit_logs.go:74 |
-| `event_trysend_dropped_total{type=...}` (pending merge) | 0 or small; non-zero = a subscriber was too slow | modules/event/v2/event.go:127 |
-| `event_trysend_evicted_total{type=...}` (pending merge) | 0 or small; oldest queued event evicted | event.go:130 |
-| `rpc_minedblock_dropped_total` (pending merge) | 0 unless a client lags | mined_block_sub.go:24 |
-| `rpc_minedblock_torn_down_total` (pending merge) | 0 unless a client stalls | mined_block_sub.go:25 |
-
-Note the names: the event metrics are `event_trysend_dropped_total` and
-`event_trysend_evicted_total`; the minedBlock teardown is
-`rpc_minedblock_torn_down_total`.
+| `chain_commit_logs_dropped_blocks` | 0; non-zero = a burst over 4096 blocks skipped log events | commit_logs.go:75 |
+| `chain_commit_logs_unreadable_blocks` | 0 | commit_logs.go:76 |
+| `event_trysend_dropped_total{type=...}` | 0 or small; non-zero = a subscriber was too slow | modules/event/v2/event.go:127 |
+| `event_trysend_evicted_total{type=...}` | 0 or small; oldest queued event evicted | event.go:130 |
+| `rpc_minedblock_dropped_total` | 0 unless a client lags | mined_block_sub.go:24 |
+| `rpc_minedblock_torn_down_total` | 0 unless a client stalls | mined_block_sub.go:25 |
 
 ## 5. Upgrade procedure
 
@@ -189,7 +218,7 @@ first at your choice. Check the head after each node.
    still holds the datadir (`lsof +D <datadir>` or no `n42` process).
 2. **Archive the logs** before anything else: copy `<datadir>/log/` and any
    stdout capture out of the datadir. Do not delete or move the datadir.
-3. **Swap the binary.** Check `sha256sum n42` equals `<BIN_SHA256>` and keep
+3. **Swap the binary.** Check `sha256sum n42` equals the value in the header and keep
    the old binary file aside. Do not start the old one again after the new
    one has run (section 1).
 4. **Start** with the same arguments as before (section 2). No floor is needed
@@ -199,19 +228,22 @@ first at your choice. Check the head after each node.
    journalled floor"). Pass `--consensus.vote-floor` only when starting from a
    snapshot or tail bundle (or with a lost journal and fewer than 2f+1 other
    members up): floor = max(VAT(q+1), F+1), where q is the bundle's highest
-   verified certificate view. A floor below VAT(q+1) is refused
-   (internal/consensus/hotstuff/cp1_floor.go:82-87). A key with no journal and
+   verified certificate view and F is the highest VIEW the key has signed of any
+   kind (vote, commit vote, proposal, timeout), read from the key's persisted
+   HotStuff state or logs. A plain in-place restart of an intact datadir needs
+   no floor; the floor is only for a start from a bundle or a copied datadir. A floor below VAT(q+1) is refused
+   (internal/consensus/hotstuff/cp1_floor.go:80-87). A key with no journal and
    no floor abstains (timeouts only) until given one
-   (hotstuff/vote_floor.go:20-30). Never reuse a key that signed on another
+   (hotstuff/vote_floor.go:17-31). Never reuse a key that signed on another
    copy of the datadir.
-5. **Check the head advances.** `eth_blockNumber` on 127.0.0.1 twice, a few
+5. **Check the start-up log** shows the "HotStuff Profile-1 view timer" line
+   with 12000/60000 (section 4), then check the head advances. `eth_blockNumber` on 127.0.0.1 twice, a few
    seconds apart; every validator and the follower should reach the same head
    and hash. Confirm in the log that the node is voting (validators) and no
    "BAD BLOCK" appears.
 6. **Check `eth_getLogs` on a known log**: query a block range that contains a
    log you know (for example the block of a past contract event) with its
-   address and, separately, with its topic; the log must come back. On a node
-   whose pin includes the log branches, also check a range below the first
+   address and, separately, with its topic; the log must come back. Also check a range below the first
    post-upgrade block (served by scan) and, on a CP1 node, a range below the
    pivot (expect -32010).
 7. Check the metrics of section 4 (all zero) and the fusion counter.
@@ -221,25 +253,29 @@ first at your choice. Check the head after each node.
 All in docs/OPEN_ISSUES.md:
 
 - "P256VERIFY (0x100) accepted inputs of the wrong length -- FIXED outright"
-  (line 684): resync-from-genesis residual.
-- "Static-jump fusion: two invariant caveats" (line 708): fusion ON for the
+  (line 784): resync-from-genesis residual.
+- "Static-jump fusion: two invariant caveats" (line 808): fusion ON for the
   cutover; fallback fix/p1-fusion-switch e86e96a2 not merged; report any
   non-zero mismatch counter.
-- "Gossip relay of pool-refused transactions" (line 600): accepted known gap.
+- "Gossip relay of pool-refused transactions" (line 700): accepted known gap.
 - "SetCode (type-4) transactions cannot be read back from the pool journal"
-  (line 615), "eth_sendTransaction with an authorizationList is not tested end
-  to end" (line 628), "No end-to-end test of the serial fallback after
-  ErrParallelNotApplicable" (line 639).
-- "Frozen-body codec still stores uncovered tx types as protobuf" (line 651).
-- "Round-7 code eviction: lag walk and full-sweep fallback untested" (line 672).
-- "Falcon-512 signature verification is forgeable" (line 7): do not enable
+  (line 715), "eth_sendTransaction with an authorizationList is not tested end
+  to end" (line 728), "No end-to-end test of the serial fallback after
+  ErrParallelNotApplicable" (line 739).
+- "Frozen-body codec still stores uncovered tx types as protobuf" (line 751).
+- "Round-7 code eviction: lag walk and full-sweep fallback untested" (line 772).
+- "Falcon-512 signature verification is forgeable" (line 107): do not enable
   `PQPrecompilesTime`.
-- "Node shutdown closes the DB while an import is in flight" (line 584): a
+- "Node shutdown closes the DB while an import is in flight" (line 684): a
   BAD BLOCK line at shutdown can be this, not corruption.
 
 ## Claims not verified
 
-- Exact validator/follower chain-94 command lines: not documented in docs/.
+- The start commands come from the cutover notes and mxl.sh (the chain-4352
+  and mxcp1L rehearsal flag set); I did not check them against a live chain-94
+  host. Datadirs were not opened.
 - "No --ws / no eth on external bind" for validators: operator rule only.
-- F in max(VAT(q+1), F+1): F is not defined in the repo docs read.
-- A byte-identical rebuild with a plain `go build`: not tested.
+- A byte-identical rebuild with a plain `go build`: not tested; use the copied
+  binary.
+- The pin's rehearsal on chain 4352 is still running; sha and log line are
+  confirmed after mxup step 2.
