@@ -6,6 +6,7 @@ package hotstuff
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,5 +232,34 @@ func TestViewCertServedWhileReportsWithheld(t *testing.T) {
 	}
 	if !e.ViewReportsWithheld() {
 		t.Fatal("serving a view cert ended the withholding")
+	}
+}
+
+// Every served reply is logged at debug with the peer, the asked view, the
+// kind and the certificate view (the mixed-round evidence of a serve).
+func TestViewCertServerLogsServes(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	s := NewViewCertServer(e, time.Second)
+	var lines []string
+	s.logf = func(msg string, ctx ...interface{}) {
+		lines = append(lines, fmt.Sprint(append([]interface{}{msg}, ctx...)...))
+	}
+	if body, ok := s.Serve(5, "p1"); !ok || body == nil {
+		t.Fatal("not served")
+	}
+	if body, ok := s.Serve(30, "p2"); !ok || body != nil {
+		t.Fatal("not answered unavailable")
+	}
+	if len(lines) != 2 {
+		t.Fatalf("%d serve lines, want 2: %q", len(lines), lines)
+	}
+	for i, want := range [][]string{{"view_cert served", "peer", peer.ID("p1").String(), "view", "5", "kind", "1", "certView", "20"},
+		{"view_cert served", "peer", peer.ID("p2").String(), "view", "30", "kind", "unavailable"}} {
+		for _, w := range want {
+			if !strings.Contains(lines[i], w) {
+				t.Fatalf("serve line %d lacks %q: %q", i, w, lines[i])
+			}
+		}
 	}
 }

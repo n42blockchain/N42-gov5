@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/log"
 )
 
 // ViewCertServeInterval is the per-member reply interval (R2: the same
@@ -79,6 +81,7 @@ func pickViewCert(rule EnterRule, held []viewReportCert, view ViewNumber) (viewR
 type ViewCertServer struct {
 	engine  *ConsensusEngine
 	limiter *viewCertLimiter
+	logf    func(msg string, ctx ...interface{}) // serve lines; log.Debug, tests replace it
 }
 
 // NewViewCertServer serves e's certificates to any connected peer, one
@@ -94,7 +97,7 @@ func NewViewCertServer(e *ConsensusEngine, interval time.Duration) *ViewCertServ
 		}
 		return ViewCertGlobalRate(1)
 	}
-	return &ViewCertServer{engine: e, limiter: newViewCertLimiter(interval, global)}
+	return &ViewCertServer{engine: e, limiter: newViewCertLimiter(interval, global), logf: log.Debug}
 }
 
 // Serve is the handler for ViewCertNetwork.ServeViewCerts. It returns the
@@ -110,6 +113,21 @@ func (s *ViewCertServer) Serve(view uint64, from peer.ID) ([]byte, bool) {
 	if err != nil {
 		s.limiter.noteRefusal(from, view, err.Error())
 		return nil, false
+	}
+	if body == nil {
+		s.logf("hotstuff: view_cert served", "peer", from, "view", view, "kind", "unavailable")
+		return nil, true
+	}
+	if c, derr := DecodeViewCert(body); derr == nil {
+		var certView ViewNumber
+		if qc, tc, cerr := c.Certificate(); cerr == nil {
+			if tc != nil {
+				certView = tc.View
+			} else if qc != nil {
+				certView = qc.View
+			}
+		}
+		s.logf("hotstuff: view_cert served", "peer", from, "view", view, "kind", c.Kind, "certView", certView)
 	}
 	return body, true
 }
