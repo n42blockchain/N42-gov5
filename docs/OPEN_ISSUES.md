@@ -4,6 +4,83 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Log events on HotStuff / profile 1 are announced at commit (2026-12-06)
+
+Not a defect: the contract the log RPC keeps on HotStuff chains (profile 1
+included), from `internal/commit_logs.go`.
+
+- `eth_subscribe("logs")` and `eth_newFilter` + `eth_getFilterChanges`
+  deliver a block's logs once, when the block is committed, on the leader
+  and on followers alike, in ascending block order (a catch-up commit of N
+  blocks is N events). A sealed or imported block that never commits is
+  never announced; the leader's seal-time event is off on HotStuff.
+- `removed: true` is never sent: a committed block is final.
+- Delivery never slows commits. A commit only wakes one announcer
+  goroutine (a coalescing one-slot signal); the announcer reads the durable
+  committed head and walks the committed lineage down to the last block it
+  announced, so commits racing on several goroutines are still announced
+  strictly ascending, without duplicates or gaps, and a slow subscriber
+  only delays announcements, which the next walk catches up. One walk
+  announces at most the newest 4096 blocks; older ones are dropped with a
+  Warn and counted in `chain_commit_logs_dropped_blocks`. A client that
+  must not miss logs re-reads the range with `eth_getLogs`.
+- Subscriptions do not survive a restart and nothing is replayed: a new
+  subscriber sees blocks committed after it subscribed. The announcer
+  starts after the start-up repairs (`BlockChain.Start`), so when the
+  restart pulls the committed head back to the applied head, the blocks
+  above it get their event when they are re-committed.
+- Only blocks made canonical by `CommitToCanonicalWith` are announced.
+  Replay-v2 output, what a snapshot import writes up to its pivot, and
+  eth-el payloads written by the engine API (`engine_state_adapter.go`,
+  `writeEnginePayloadBlock`) never produce log events; `eth_getLogs`
+  serves them.
+- A commit that rewrites the canonical chain announces the blocks of the
+  new lineage that were not announced before (not only the committed
+  block); a block already announced is never announced again, also when a
+  canonical pull-back to the applied head re-commits it. The replaced
+  blocks' logs are not retracted (no `removed: true`).
+
+Open: blocks written by the replay-v2 engines (`internal/replay/
+engine_v2_profile1.go`, `engine_v2.go`) store receipts without the log
+index (`rawdb.WriteLogIndex`). An `eth_getLogs` range query with an address
+or topic is answered from the index only, so it returns nothing for those
+blocks; `blockHash` queries and criteria-free ranges still work. Done means
+the replay writers index their receipts and existing replayed data is
+re-indexed.
+
+Mitigated by the log index coverage marker (`rawdb.ReadLogIndexedFrom`,
+DatabaseInfo key `logIndexedFrom`): `eth_getLogs` serves blocks below the
+marker (all blocks when it is absent) by the bloom-gated receipt scan, which
+is bounded only by the RPC caps of 10000 blocks per query
+(`maxFilterBlockRange`) and 10000 logs per result (`maxLogResults`), so
+unindexed history is correct but slower than the index.
+
+Writers of canonical blocks or receipts outside the live insert path, and
+how each keeps the marker honest:
+
+- replay-v2 (`internal/replay/engine_v2.go`, `engine_v2_profile1.go`):
+  writes the index and sets the marker (branch
+  `fix/replay-writes-log-index`).
+- eth-el engine payloads (`writeEnginePayloadBlock`): store receipts
+  through `rawdb.WriteReceiptsUnindexed`, which refuses receipts with logs
+  for a block at or above the marker
+  (`ErrUnindexedReceiptsInLogIndexCoverage`). eth-el datadirs never set the
+  marker (only `writeBlockWithStateMode` does), so this only fires on a
+  misused datadir.
+- snapshot import (`internal/snapshotjoin`): refuses a datadir that holds
+  block 1 (`requireFreshDatabase`), so no marker can exist, and writes no
+  receipts.
+- checkpoint (`internal/sync/checkpoint`), torrentsync
+  (`internal/sync/torrentsync`), history backfill (`internal/sync/backfill`)
+  and the eth-el downloader write blocks or canonical rows but no
+  receipts: such a block has no logs on either `eth_getLogs` path, so
+  nothing is missed.
+- genesis (`genesis_block.go`, `fix_genesis_cmd.go`): block 0, no
+  receipts.
+
+A new non-live receipts writer must either write the index or call
+`rawdb.WriteReceiptsUnindexed` / `rawdb.CheckUnindexedReceipts`.
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`

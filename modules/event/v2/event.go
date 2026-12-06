@@ -45,6 +45,12 @@ func (e *Event) init() {
 }
 
 func (e *Event) initKey(key string) {
+	e.feedsLock.RLock()
+	_, ok := e.feeds[key]
+	e.feedsLock.RUnlock()
+	if ok {
+		return
+	}
 	e.feedsLock.Lock()
 	defer e.feedsLock.Unlock()
 	if _, ok := e.feeds[key]; !ok {
@@ -75,18 +81,20 @@ func (e *Event) Send(value interface{}) int {
 	key := reflect.TypeOf(value).String()
 	e.initKey(key)
 
-	nsent := 0
-
+	// The feed delivers outside feedsLock: Feed.Send blocks until every
+	// subscriber has taken the value, and holding the lock meanwhile let one
+	// subscriber that stopped reading stall every other Send and Subscribe
+	// of every event type (initKey's write lock queued behind the read lock,
+	// and every later read lock queued behind it).
 	e.feedsLock.RLock()
-	defer e.feedsLock.RUnlock()
+	feed, scope := e.feeds[key], e.feedsScope[key]
+	e.feedsLock.RUnlock()
 
 	log.Trace("GlobalEvent Send", "key", key)
-	if e.feedsScope[key].Count() == 0 {
-		return nsent
+	if scope == nil || feed == nil || scope.Count() == 0 {
+		return 0
 	}
-	nsent = e.feeds[key].Send(value)
-
-	return nsent
+	return feed.Send(value)
 }
 
 // HasSubscribers reports whether any channel is currently subscribed for
