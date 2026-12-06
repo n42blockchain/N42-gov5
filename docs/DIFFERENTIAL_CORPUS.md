@@ -114,24 +114,63 @@ native-chain QMDB roots; a guest computing the legacy Keccak `IntermediateRoot`
 cannot match them (see `docs/EVAL_TYPE1_ZKEVM.md`). No entry is the source
 head.
 
-## Consuming the corpus (rs, n42-26)
+## Status: v0 is a selection, not a runnable test
 
-1. The block list is `testdata/corpus/corpus.tsv` (category, rank, number,
-   hash, metrics). The hash column is the source's canonical block hash.
-2. Block bytes, from either source:
-   * the export directory written by `n42-corpus-select -export <dir>`
-     (this run: `/data/blockchain/gov5-work/corpus-out/blocks/`, not
-     committed), with `<number>.rlp`, `<number+1>.header.rlp` and a
-     `SHA256SUMS` in the same directory (check with `sha256sum -c`);
-   * or, from any chain-94 node, `eth_getBlockByHash` /
-     `eth_getRawTransactionByHash` for the hashes in the tsv.
-   Prefer the node RPC for the compare: the exported files are bound to the
-   tsv hashes only by `SHA256SUMS`, not cryptographically (see below), so they
-   are a convenience copy.
-3. Each client re-executes H on its own chain-94 state as of H-1 and compares
-   its post-state root with `header(H+1).Root` and its receipts root with
-   `header(H+1).ReceiptsRoot` (deferred depth 1). `<H+1>.header.rlp` carries
-   those two fields.
+v0 fixes WHICH 64 blocks (numbers, hashes, and why each was chosen). It is not
+yet a runnable differential test, and no client can run it today:
+
+* re-executing historical block H needs the pre-state at H-1, which only a
+  replay has; rs and n42-26 hold chain 94 only from the CP1 pivot (no
+  historical bodies or state), and the chain-94 datadirs are frozen;
+* the convenience export (below) is bound to the tsv hashes only by
+  `SHA256SUMS`, not cryptographically, and lacks the system txs and the
+  N42 body parts.
+
+The runnable form is stage 2: during the next replay, a per-block hook writes a
+self-contained case for each corpus block (format below), which every client
+executes statelessly.
+
+## Stage-2 case format (DRAFT `n42-diffcase-1`, for acks by rs and n42-26)
+
+One directory per corpus block, `<H>/`, plus a top-level `SHA256SUMS`.
+All byte values are 0x-hex; numbers are decimal JSON integers or 0x-hex
+strings for 256-bit values.
+
+* `case.json`, the context:
+  `schema`, `chain_id`, the chain-config digest and the active fork flags at H,
+  `deferred_depth` (1), `number`, `hash`, `parent_hash`, the replay tool sha
+  that wrote the case, and the 256 ancestor hashes BLOCKHASH may read
+  (`block_hashes: {number: hash}`, only those actually read).
+* `block.json`, the full block AS EXECUTED, in execution order:
+  the header fields by name (no codec dependency), `txs` as canonical
+  EIP-2718 bytes, each with `index`, `sender` (as recovered by the replay)
+  and `system: true|false` (the 2 system txs included in their real
+  positions), and the N42 body parts (`verifiers`, `rewards`) as named
+  fields.
+* `prestate.json`, the READ SET at H-1: every account the execution touched,
+  `{address: {nonce, balance, code_hash} | null}` (`null` = proven absent;
+  absence changes gas and CREATE behaviour), `codes: {code_hash: code}`,
+  and `storage: {address: {slot: value}}` for every slot read or written
+  (value at H-1, zero included). A stateless executor MUST fail the case if
+  it reads anything outside this set; that is a hook defect, not a client
+  result.
+* `expected.json`, the replay's results: per tx `{status, gas_used,
+  cumulative_gas_used, logs}`, the block `gas_used`, `receipts_root`,
+  `logs_bloom`, and the POST WRITE SET `{address: {nonce, balance,
+  code_hash, storage: {slot: value}, destroyed}}` (only what changed). The
+  native QMDB post-state root (`header(H+1).Root`) is included for reference
+  only; stateless executors compare the write set, not the root.
+
+A client passes a case when its receipts, gas, bloom and write set equal
+`expected.json` byte for byte. Synthesised adversarial blocks use the same
+format, with `prestate.json` taken from their fixed genesis.
+
+## Convenience export (v0)
+
+The v0 tool can also write `-export <dir>`
+(this run: `/data/blockchain/gov5-work/corpus-out/blocks/`, not committed):
+`<number>.rlp`, `<number+1>.header.rlp` and a `SHA256SUMS`. It is for
+inspection only, for the reasons below.
 
 ### What the export contains, exactly
 
