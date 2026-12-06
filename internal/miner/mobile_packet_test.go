@@ -5,6 +5,8 @@ package miner
 
 import (
 	"bytes"
+	"errors"
+	"math/big"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -524,5 +526,33 @@ func TestMobilePacketParallelFillNeverShipsShiftedLog(t *testing.T) {
 	}
 	if !rec.Diverged() {
 		t.Fatal("the parallel fill did not mark the read log diverged")
+	}
+}
+
+// Under deferred execution a header carries the parent's receipts root, so
+// the leader builds no packet: the job is not created, and a job built
+// before the switch refuses the sealed block (the packetd rule).
+func TestMobilePacketNoPacketUnderDeferredExecution(t *testing.T) {
+	f := mnTNewChainFixture(t)
+	tx0 := f.mnTSignedTransfer(t, 0, f.Senders[1], uint256.NewInt(1_000))
+	w := mnTBareWorker(t, f, &mnTStubTxsPool{pending: mnTByAddr(f.Senders[0], tx0)})
+	w.coinbase = f.Coinbase
+	tk := mnTSealOneBlock(t, w, f)
+
+	cfg := *f.Config
+	cfg.DeferredExecutionTime = big.NewInt(0)
+	if !cfg.IsDeferredExecution(tk.block.Header().(*block.Header).Time) {
+		t.Fatal("test setup: config is not deferred")
+	}
+	w.chainConfig = &cfg
+	env := &environment{header: block.CopyHeader(tk.block.Header().(*block.Header)), txs: tk.block.Transactions()}
+	if job := w.mobilePacketJobFor(env, streamverify.NewReadLogRecorder(nil, nil)); job != nil {
+		t.Fatal("a packet job was created for a block under deferred execution")
+	}
+
+	job := newMobilePacketJob(tk.block.Transactions(), streamverify.NewReadLogRecorder(nil, nil))
+	job.config = &cfg
+	if _, _, err := job.buildSealed(mpSeal(t, tk.block)); !errors.Is(err, errDeferredPacket) {
+		t.Fatalf("buildSealed under deferred execution: err %v, want errDeferredPacket", err)
 	}
 }
