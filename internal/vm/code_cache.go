@@ -24,6 +24,7 @@ package vm
 
 import (
 	"container/list"
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 
@@ -53,6 +54,42 @@ type codeEntry struct {
 	analysis []uint64
 	fused    []byte // execution view (see fuse.go); nil until first Run
 	elem     *list.Element
+
+	// fp identifies the code the entry was built from, whose keccak256 was
+	// checked against hash at build time. Every hit compares it with the
+	// claiming contract's code (see codeFingerprint). Entries stored by the
+	// exported Put carry none (hasFP false) and are never served by the
+	// interpreter's hit paths.
+	fp    codeFingerprint
+	hasFP bool
+}
+
+// codeFingerprint is a cheap, allocation-free summary of code: its length and
+// its first and last 8 bytes (fewer for shorter code). It does not replace
+// the keccak256 check made when an entry is built; it catches a contract that
+// claims a cached hash with code of another length or other edge bytes.
+type codeFingerprint struct {
+	n          int
+	head, tail uint64
+}
+
+func fingerprintOf(code []byte) codeFingerprint {
+	fp := codeFingerprint{n: len(code)}
+	if len(code) >= 8 {
+		fp.head = binary.LittleEndian.Uint64(code)
+		fp.tail = binary.LittleEndian.Uint64(code[len(code)-8:])
+		return fp
+	}
+	for i, b := range code {
+		fp.head |= uint64(b) << (8 * i)
+	}
+	fp.tail = fp.head
+	return fp
+}
+
+// matches reports whether the entry carries a fingerprint and code fits it.
+func (e *codeEntry) matches(code []byte) bool {
+	return e.hasFP && e.fp == fingerprintOf(code)
 }
 
 // GlobalCodeAnalysisCache is the process-wide code analysis cache.
@@ -102,20 +139,29 @@ func (c *CodeAnalysisCache) Get(codeHash types.Hash) ([]uint64, bool) {
 	return entry.analysis, true
 }
 
-// Put stores a code analysis result in the cache. If the cache is at capacity,
-// the least recently used entry is evicted.
 // entry returns the cached record for codeHash, or nil.
 func (c *CodeAnalysisCache) entry(codeHash types.Hash) *codeEntry {
 	snapshot := c.shard(codeHash).snapshot.Load()
 	return (*snapshot)[codeHash]
 }
 
+// Put stores a code analysis result in the cache. If the cache is at capacity,
+// the least recently used entry is evicted.
+//
+// The entry carries no code fingerprint, so the interpreter's hit paths treat
+// it as absent; the interpreter itself stores through putVerified.
 func (c *CodeAnalysisCache) Put(codeHash types.Hash, analysis []uint64) {
-	c.putFused(codeHash, analysis, nil)
+	c.store(codeHash, analysis, nil, codeFingerprint{}, false)
 }
 
-// putFused stores the bitmap together with the execution view.
-func (c *CodeAnalysisCache) putFused(codeHash types.Hash, analysis []uint64, fused []byte) {
+// putVerified stores the bitmap, and the execution view if fused is not nil,
+// for code whose keccak256 the caller has checked against codeHash. The
+// entry carries code's fingerprint.
+func (c *CodeAnalysisCache) putVerified(codeHash types.Hash, code []byte, analysis []uint64, fused []byte) {
+	c.store(codeHash, analysis, fused, fingerprintOf(code), true)
+}
+
+func (c *CodeAnalysisCache) store(codeHash types.Hash, analysis []uint64, fused []byte, fp codeFingerprint, hasFP bool) {
 	stored := make([]uint64, len(analysis))
 	copy(stored, analysis)
 
@@ -140,7 +186,7 @@ func (c *CodeAnalysisCache) putFused(codeHash types.Hash, analysis []uint64, fus
 		evicted := s.lru.Remove(back).(*codeEntry)
 		delete(next, evicted.hash)
 	}
-	entry := &codeEntry{hash: codeHash, analysis: stored, fused: fused}
+	entry := &codeEntry{hash: codeHash, analysis: stored, fused: fused, fp: fp, hasFP: hasFP}
 	entry.elem = s.lru.PushFront(entry)
 	next[codeHash] = entry
 	s.snapshot.Store(&next)

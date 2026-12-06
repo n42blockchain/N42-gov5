@@ -91,32 +91,46 @@ func fuseCode(code []byte, analysis []uint64) []byte {
 // which the first JUMP would otherwise compute.
 //
 // The view is cached by code hash and later served to any contract claiming
-// that hash, so before the first build the hash is checked against the code
-// (once per hash; cache hits do not hash). On a mismatch nothing is fused or
-// cached, the JUMPDEST bitmap stays frame-local, and the contract runs unfused.
+// that hash, so the cache guards both ends:
+//
+//   - Build (a miss, or an entry without a fused view): keccak256(Code) is
+//     checked against CodeHash, once per newly cached view. The entry records
+//     the code's length and first and last 8 bytes (codeFingerprint).
+//   - Hit: the claiming contract's length and edge bytes must equal the
+//     entry's. This costs two 8-byte loads and no allocation.
+//
+// On a mismatch at either end nothing is fused or cached and the cached entry
+// is left as it is: the mismatch is counted, logged, the JUMPDEST bitmap is
+// computed frame-local, and the contract runs through plainView. Isolation
+// on a hit is therefore guaranteed only for code that differs from the
+// cached code in length or edge bytes; a contract whose CodeHash does not
+// match its bytes yet agrees with the cached code in all of those would
+// still be served the cached view. That needs a CodeHash/bytes mismatch on
+// some path into the interpreter, and none is known (docs/OPEN_ISSUES.md,
+// "Static-jump fusion: two invariant caveats").
 func execView(c *Contract) []byte {
-	if entry := GlobalCodeAnalysisCache.entry(c.CodeHash); entry != nil && entry.fused != nil {
-		if c.analysis == nil {
-			c.analysis = entry.analysis
+	entry := GlobalCodeAnalysisCache.entry(c.CodeHash)
+	if entry != nil && entry.hasFP {
+		if !entry.matches(c.Code) {
+			return refuseView(c, "cached code differs")
 		}
-		return entry.fused
+		if entry.fused != nil {
+			if c.analysis == nil {
+				c.analysis = entry.analysis
+			}
+			return entry.fused
+		}
 	}
 	if computed := crypto.Keccak256Hash(c.Code); computed != c.CodeHash {
-		metrics.EVMFusedViewHashMismatch.Inc()
-		log.Error("Fused view: code hash does not match code, running unfused",
-			"codeHash", c.CodeHash, "computed", computed, "codeLen", len(c.Code))
-		// A frame-local bitmap keeps the first JUMP from caching one under
-		// the wrong hash.
-		c.analysis = codeBitmap(c.Code)
-		return plainView(c.Code)
+		return refuseView(c, "hash mismatch", "computed", computed)
 	}
 	analysis := c.analysis
 	if analysis == nil {
-		var ok bool
-		if analysis, ok = c.jumpdests[c.CodeHash]; !ok {
-			if analysis, ok = GlobalCodeAnalysisCache.Get(c.CodeHash); !ok {
-				analysis = codeBitmap(c.Code)
-			}
+		if entry != nil && entry.hasFP {
+			// A bitmap-only entry for this code (fingerprint checked above).
+			analysis = entry.analysis
+		} else {
+			analysis = codeBitmap(c.Code)
 		}
 		c.analysis = analysis
 	}
@@ -127,8 +141,25 @@ func execView(c *Contract) []byte {
 		// then valid only for that read transaction. The cache outlives it.
 		fused = append([]byte(nil), fused...)
 	}
-	GlobalCodeAnalysisCache.putFused(c.CodeHash, analysis, fused)
+	GlobalCodeAnalysisCache.putVerified(c.CodeHash, c.Code, analysis, fused)
 	return fused
+}
+
+// refuseView runs c unfused after its code failed a cache check: the
+// mismatch is counted and logged, and the JUMPDEST bitmap is frame-local so
+// the first JUMP does not consult or fill the cache under the wrong hash.
+func refuseView(c *Contract, reason string, ctx ...interface{}) []byte {
+	codeHashMismatch(c, reason, ctx...)
+	c.analysis = codeBitmap(c.Code)
+	return plainView(c.Code)
+}
+
+// codeHashMismatch counts and logs a contract whose code failed a code
+// analysis cache check (execView or Contract.isCode).
+func codeHashMismatch(c *Contract, reason string, ctx ...interface{}) {
+	metrics.EVMFusedViewHashMismatch.Inc()
+	log.Error("Code analysis cache: code does not match its hash, not using the cache",
+		append([]interface{}{"reason", reason, "codeHash", c.CodeHash, "codeLen", len(c.Code)}, ctx...)...)
 }
 
 // addFusedOps adds the synthetic opcodes to a flat table built from a jump
