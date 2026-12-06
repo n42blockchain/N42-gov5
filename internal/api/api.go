@@ -53,7 +53,6 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
-	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/modules/state"
@@ -1454,45 +1453,9 @@ func (s *BlockChainAPI) MinedBlock(ctx context.Context, address types.Address) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to create subscription: %w", err)
 	}
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error("panic in MinedEntire subscription, recovered", "panic", r)
-			}
-		}()
-		entire := make(chan common.MinedEntireEvent, 20)
-		blocksSub, err := event.GlobalEvent.Subscribe(entire)
-		if err != nil {
-			log.Error("failed to subscribe to MinedEntireEvent", "err", err)
-			return
-		}
-		for {
-			select {
-			case b := <-entire:
-				// Type assert Entire from interface{} to *state.EntireCode
-				entireCode, ok := b.Entire.(state.EntireCode)
-				if !ok {
-					log.Warn("MinedEntireEvent.Entire is not state.EntireCode")
-					continue
-				}
-				var pushData state.EntireCode
-				pushData.Entire = entireCode.Entire.Clone()
-				pushData.Entire.Header.Root = types.Hash{}
-				pushData.Headers = entireCode.Headers
-				pushData.Codes = entireCode.Codes
-				pushData.Rewards = entireCode.Rewards
-				pushData.CoinBase = entireCode.CoinBase
-				log.Trace("send mining block", "addr", address, "blockNr", entireCode.Entire.Header.Number.Hex(), "blockTime", time.Unix(int64(entireCode.Entire.Header.Time), 0).Format(time.RFC3339))
-				notifier.Notify(rpcSub.ID, pushData)
-			case <-rpcSub.Err():
-				blocksSub.Unsubscribe()
-				return
-			case <-notifier.Closed():
-				blocksSub.Unsubscribe()
-				return
-			}
-		}
-	}()
+	go pumpMinedBlocks(address, rpcSub.Err(), notifier.Closed(), func(data interface{}) error {
+		return notifier.Notify(rpcSub.ID, data)
+	})
 	return rpcSub, nil
 }
 
