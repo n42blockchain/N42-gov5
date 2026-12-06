@@ -1264,11 +1264,20 @@ func (pool *TxsPool) scheduleLoop() {
 	}
 }
 
+// headEventBuffer sizes the pool's ChainHighestBlock channel. The commit
+// path publishes heads with TrySend, which never waits: when this buffer is
+// full the oldest queued head is evicted for the newest, so the loop always
+// sees the latest head. Skipping intermediate heads is safe here: the loop
+// resets from the last head it handled to the chain's CURRENT head, and reset
+// covers a multi-block gap (a linear extension needs no reinject; a reorg
+// walks both branches back to the common ancestor).
+const headEventBuffer = 16
+
 // blockChangeLoop listens for new block events and triggers pool resets.
 func (pool *TxsPool) blockChangeLoop() {
 	defer pool.wg.Done()
 
-	highestBlockCh := make(chan common.ChainHighestBlock)
+	highestBlockCh := make(chan common.ChainHighestBlock, headEventBuffer)
 	highestSub, _ := event.GlobalEvent.Subscribe(highestBlockCh)
 
 	oldBlock := pool.bc.CurrentBlock()
@@ -1291,12 +1300,22 @@ func (pool *TxsPool) blockChangeLoop() {
 			case <-pool.ctx.Done():
 				return
 			}
-			highestBlockCh = make(chan common.ChainHighestBlock)
+			highestBlockCh = make(chan common.ChainHighestBlock, headEventBuffer)
 			highestSub, _ = event.GlobalEvent.Subscribe(highestBlockCh)
 		case <-pool.ctx.Done():
 			highestSub.Unsubscribe()
 			return
 		case highestBlock, ok := <-highestBlockCh:
+			// Coalesce: the reset targets the chain's current head, so any
+			// heads queued behind this one are already covered by it.
+			for drained := false; ok && !drained; {
+				select {
+				case next := <-highestBlockCh:
+					highestBlock.Inserted = highestBlock.Inserted || next.Inserted
+				default:
+					drained = true
+				}
+			}
 			if ok && highestBlock.Inserted {
 				head := pool.bc.CurrentBlock()
 				// A block write fires this before the block is canonical; for an
