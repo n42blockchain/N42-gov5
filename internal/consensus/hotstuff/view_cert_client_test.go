@@ -660,3 +660,44 @@ func TestViewCertClientAsksUnmappedPeersRotating(t *testing.T) {
 		t.Fatalf("empty member map: %d requests, want 2", n)
 	}
 }
+
+// Draft 7: on a start that sends no AM42 announce (journal-less or CP1),
+// R3(a) arms when the start view is set: each connected peer is asked at
+// once, a later connection at the next poll, and a view advance cancels it.
+func TestViewCertClientArmStartWithoutAnnounce(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := vcAsker(t, setup, 5)
+	c, clock, net := vcClient(t, e, "m0")
+	c.ArmStart()
+	clock.Advance(0)
+	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0)) {
+		t.Fatalf("m0 asked at %v, want at once with no Timeout sent", ts)
+	}
+	clock.Advance(200 * time.Millisecond)
+	net.connect("m1")
+	clock.Advance(100 * time.Millisecond)
+	if ts := net.askTimes()["m1"]; !sameTimes(ts, secs(0.25)) {
+		t.Fatalf("m1 asked at %v, want at the next poll (0.25 s)", ts)
+	}
+	c.ArmStart() // idempotent: no second round of asks
+	clock.Advance(0)
+	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0)) {
+		t.Fatalf("a second ArmStart asked m0 again: %v", ts)
+	}
+	e7aAdvance(t, e, 6)
+	net.connect("m2")
+	clock.Advance(time.Minute)
+	if ts := net.askTimes()["m2"]; len(ts) != 0 {
+		t.Fatalf("m2 asked at %v after the start view was left", ts)
+	}
+
+	// Armed after the start view was already left: nothing.
+	e2, _ := vcAsker(t, setup, 5)
+	c2, clock2, net2 := vcClient(t, e2, "m0")
+	e7aAdvance(t, e2, 6)
+	c2.ArmStart()
+	clock2.Advance(time.Minute)
+	if n := len(net2.requests()); n != 0 {
+		t.Fatalf("%d requests from ArmStart outside the start view", n)
+	}
+}
