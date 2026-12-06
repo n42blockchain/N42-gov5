@@ -10,6 +10,7 @@ import (
 	"github.com/n42blockchain/N42/common"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/internal/consensus"
 	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/params"
 )
@@ -34,9 +35,15 @@ func (f *mnTChainFixture) mnTLogCreate(tb testing.TB, senderIdx int) *transactio
 }
 
 // sealLogsEvents seals one block holding a log on a chain of the given
-// consensus and returns how many NewLogsEvent the seal produced.
-func sealLogsEvents(t *testing.T, consensus params.ConsensusType) int {
-	f := mnTNewChainFixtureWith(t, func(cfg *params.ChainConfig, _ conf.GenesisAlloc) { cfg.Consensus = consensus })
+// consensus and returns how many NewLogsEvent the seal produced. The engine
+// type decides (internal.LogsEventAtCommit), so the chain runs an engine of
+// that type, not just a config naming it.
+func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
+	var engine consensus.Engine = mnTFakerEngine{}
+	if ctype == params.HotStuffConsensus {
+		engine = leadHSEngine{}
+	}
+	f := mnTNewChainFixtureWithEngine(t, engine, func(cfg *params.ChainConfig, _ conf.GenesisAlloc) { cfg.Consensus = ctype })
 	ch := make(chan common.NewLogsEvent, 4)
 	sub, err := event.GlobalEvent.Subscribe(ch)
 	require.NoError(t, err)

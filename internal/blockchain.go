@@ -1371,7 +1371,7 @@ func (bc *BlockChain) knownBlockNeedsAuthorizedReplay(blk block.IBlock) bool {
 // leader-driven engines (HotStuff). Import paths must not touch
 // HeaderCanonical/HeadBlockHash/currentBlock when this is set.
 func (bc *BlockChain) canonicalByCommitOnly() bool {
-	return bc.engine != nil && !bc.engine.Type().UsesTimerDrivenSealing()
+	return LogsEventAtCommit(bc.engine)
 }
 
 // CanonicalByCommitOnly is canonicalByCommitOnly for the RPC layer: true when
@@ -1421,7 +1421,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var committedNumber uint64
 	var notify bool
 	var committedBlk *block.Block
-	var prevCommitted uint64
+	var seq uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
 	// writing one TxLookup row per transaction) are what set the block cycle at
@@ -1678,12 +1678,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		committedNumber = blk.Number64().Uint64()
 		committedBlk = blk
 		notify = true
-		// Blocks above the previous committed head are newly committed; with
-		// no readable head only the committed block is.
-		prevCommitted = committedNumber - 1
-		if hn != nil && *hn < committedNumber {
-			prevCommitted = *hn
-		}
+		seq = bc.commitSeq.Add(1)
 		if inTx != nil {
 			if herr := inTx(tx); herr != nil {
 				log.Warn("commit-to-canonical: in-transaction hook failed",
@@ -1696,9 +1691,19 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		return err
 	}
 	if committedBlk != nil {
-		bc.currentBlock.Store(committedBlk)
-		n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
-		bc.queueCommitLogs(prevCommitted, committedNumber, hash)
+		// CommitToCanonical runs on several goroutines (HotStuff's decide
+		// paths). Publish in commit order: a commit that lost the race to
+		// a newer one must not move the in-memory head back.
+		bc.commitPublishMu.Lock()
+		if seq > bc.commitPublished {
+			bc.commitPublished = seq
+			bc.currentBlock.Store(committedBlk)
+			n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		}
+		bc.commitPublishMu.Unlock()
+		// The announcer reads the durable committed head itself, so wakes
+		// from concurrent commits cannot reorder its events.
+		bc.queueCommitLogs()
 	}
 	// lock: waiting for MDBX's single writer. body: the closure. The remainder
 	// (total-lock-body) is mdbx_txn_commit -- writing and fsyncing the pages the
@@ -2703,7 +2708,7 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 				"txs", len(blk.Transactions()), "gas", blk.GasUsed(),
 				"elapsed", time.Since(start).Seconds(), "root", blk.StateRoot())
 			// HotStuff announces logs at commit instead (commit_logs.go).
-			if len(logs) > 0 && !LogsEventAtCommit(bc.chainConfig) {
+			if len(logs) > 0 && !bc.canonicalByCommitOnly() {
 				event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 			}
 			lastCanon = blk

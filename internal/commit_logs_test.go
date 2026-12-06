@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -15,17 +16,22 @@ func logCreate(topic types.Hash) []byte {
 	return append(code, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00)
 }
 
-var commitLogsTopic = types.HexToHash("0xc0331700000000000000000000000000000000000000000000000000000000aa")
+// commitLogsTopicFor is a log topic of the test's own: events of another
+// test's chain on the shared global feed (a late announcer, -count>1,
+// -shuffle) never match it.
+func commitLogsTopicFor(t *testing.T) types.Hash {
+	return types.BytesToHash([]byte("commit-logs/" + t.Name()))
+}
 
 // commitLogsBlocks collects the block numbers of NewLogsEvents carrying
-// commitLogsTopic, one entry per event, until quiet for d.
-func commitLogsBlocks(ch chan common.NewLogsEvent, d time.Duration) []uint64 {
+// topic, one entry per event, until quiet for d.
+func commitLogsBlocks(ch chan common.NewLogsEvent, topic types.Hash, d time.Duration) []uint64 {
 	var got []uint64
 	for {
 		select {
 		case ev := <-ch:
 			for _, l := range ev.Logs {
-				if len(l.Topics) > 0 && l.Topics[0] == commitLogsTopic {
+				if len(l.Topics) > 0 && l.Topics[0] == topic {
 					got = append(got, l.BlockNumber.Uint64())
 					break
 				}
@@ -36,56 +42,106 @@ func commitLogsBlocks(ch chan common.NewLogsEvent, d time.Duration) []uint64 {
 	}
 }
 
+func commitLogsSubscribe(t *testing.T, size int) chan common.NewLogsEvent {
+	ch := make(chan common.NewLogsEvent, size)
+	sub, err := event.GlobalEvent.Subscribe(ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sub.Unsubscribe)
+	return ch
+}
+
+// wantAscending fails unless got is exactly first..last.
+func wantAscending(t *testing.T, got []uint64, first, last uint64) {
+	t.Helper()
+	if uint64(len(got)) != last-first+1 {
+		t.Fatalf("announced blocks %v, want %d..%d once each", got, first, last)
+	}
+	for i, b := range got {
+		if b != first+uint64(i) {
+			t.Fatalf("announced blocks %v, want %d..%d strictly ascending", got, first, last)
+		}
+	}
+}
+
 // On profile 1 a block's logs are announced once, when it is committed:
 // nothing while it is only imported (a candidate that may never commit),
 // then exactly one event per block, ascending, for a catch-up commit that
 // makes several blocks canonical at once.
 func TestCommitLogsProfile1(t *testing.T) {
+	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
-	if !LogsEventAtCommit(c.Config) {
+	if !LogsEventAtCommit(c.Chain.engine) || !c.Chain.canonicalByCommitOnly() {
 		t.Fatal("profile-1 chain does not announce logs at commit")
 	}
-	ch := make(chan common.NewLogsEvent, 64)
-	sub, err := event.GlobalEvent.Subscribe(ch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sub.Unsubscribe()
+	ch := commitLogsSubscribe(t, 64)
 
 	c.Add()
 	c.CommitTip()
 	first := len(c.Blocks) + 1
 	const n = 5
 	for i := 0; i < n; i++ {
-		c.AddUncommitted(c.Sign(nil, 0, logCreate(commitLogsTopic)))
+		c.AddUncommitted(c.Sign(nil, 0, logCreate(topic)))
 	}
-	if got := commitLogsBlocks(ch, 300*time.Millisecond); len(got) != 0 {
+	if got := commitLogsBlocks(ch, topic, 300*time.Millisecond); len(got) != 0 {
 		t.Fatalf("logs announced for imported, uncommitted blocks: %v", got)
 	}
 	c.Commit(len(c.Blocks))
-	got := commitLogsBlocks(ch, 500*time.Millisecond)
-	if len(got) != n {
-		t.Fatalf("catch-up commit of %d blocks announced %v", n, got)
-	}
-	for i, b := range got {
-		if b != uint64(first+i) {
-			t.Fatalf("announced blocks %v, want %d..%d ascending", got, first, first+n-1)
-		}
-	}
+	wantAscending(t, commitLogsBlocks(ch, topic, 500*time.Millisecond), uint64(first), uint64(first+n-1))
 	// A duplicate commit announces nothing again.
 	c.Commit(len(c.Blocks))
-	if got := commitLogsBlocks(ch, 300*time.Millisecond); len(got) != 0 {
+	if got := commitLogsBlocks(ch, topic, 300*time.Millisecond); len(got) != 0 {
 		t.Fatalf("duplicate commit announced %v", got)
 	}
 }
 
-// A subscriber that never reads must not slow commits: the announcing
-// goroutine blocks on it, the bounded queue fills, and further commits drop
-// their announcements (counted) instead of waiting.
+// CommitToCanonical runs on several goroutines on a live node (HotStuff's
+// decide paths). Commits racing each other, in any order, still announce
+// every committed block exactly once, strictly ascending.
+func TestCommitLogsConcurrentCommitsAscending(t *testing.T) {
+	topic := commitLogsTopicFor(t)
+	c := NewP1LogChainForTest(t)
+	ch := commitLogsSubscribe(t, 256)
+
+	c.Add()
+	c.CommitTip()
+	first := len(c.Blocks) + 1
+	const n = 24
+	for i := 0; i < n; i++ {
+		c.AddUncommitted(c.Sign(nil, 0, logCreate(topic)))
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	// Every block is committed by its own goroutine, released together.
+	for k := first; k <= len(c.Blocks); k++ {
+		wg.Add(1)
+		go func(h types.Hash) {
+			defer wg.Done()
+			<-start
+			if err := c.Chain.CommitToCanonical(h); err != nil {
+				errs <- err
+			}
+		}(c.Blocks[k-1].Hash())
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent commit: %v", err)
+	}
+	// The newest commit may have lost the race to a lower one; commit the
+	// tip again so the committed head is the last block.
+	c.Commit(len(c.Blocks))
+	wantAscending(t, commitLogsBlocks(ch, topic, 700*time.Millisecond), uint64(first), uint64(len(c.Blocks)))
+}
+
+// A subscriber that never reads must not slow commits: the announcer blocks
+// on it while commits only wake it. Once the subscriber goes away, the next
+// walk announces what was committed meanwhile.
 func TestCommitLogsBlockedSubscriberDoesNotDelayCommits(t *testing.T) {
-	saved := commitLogsQueueSize
-	commitLogsQueueSize = 2
-	t.Cleanup(func() { commitLogsQueueSize = saved })
+	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
 
 	stuck := make(chan common.NewLogsEvent) // never read
@@ -95,16 +151,48 @@ func TestCommitLogsBlockedSubscriberDoesNotDelayCommits(t *testing.T) {
 	}
 	t.Cleanup(sub.Unsubscribe)
 
-	dropped := commitLogsDropped.Get()
 	for i := 0; i < 10; i++ {
-		c.AddUncommitted(c.Sign(nil, 0, logCreate(commitLogsTopic)))
+		c.AddUncommitted(c.Sign(nil, 0, logCreate(topic)))
 		start := time.Now()
 		c.CommitTip()
 		if d := time.Since(start); d > 2*time.Second {
 			t.Fatalf("commit %d took %v behind a blocked subscriber", i, d)
 		}
 	}
-	if commitLogsDropped.Get() <= dropped {
-		t.Fatal("no announcement dropped behind a blocked subscriber")
+	ch := commitLogsSubscribe(t, 64)
+	sub.Unsubscribe()
+	c.AddUncommitted(c.Sign(nil, 0, logCreate(topic)))
+	c.CommitTip()
+	got := commitLogsBlocks(ch, topic, 700*time.Millisecond)
+	if len(got) == 0 || got[len(got)-1] != uint64(len(c.Blocks)) {
+		t.Fatalf("after the blocked subscriber left, announced %v, want the newest block %d last", got, len(c.Blocks))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] != got[i-1]+1 {
+			t.Fatalf("announced %v: not consecutive ascending", got)
+		}
+	}
+}
+
+// A committed hash whose receipts read back as nothing is counted and
+// warned about, not skipped silently; an empty block is not.
+func TestCommitLogsUnreadableBlockCounted(t *testing.T) {
+	c := NewP1LogChainForTest(t)
+	c.Add()
+	c.Add()
+	c.CommitTip()
+	a := &commitLogsAnnouncer{bc: c.Chain}
+	before := commitLogsUnreadable.Get()
+	if logs := a.blockLogs(1, c.Blocks[0].Hash()); len(logs) != 0 {
+		t.Fatalf("empty block has logs %v", logs)
+	}
+	if got := commitLogsUnreadable.Get(); got != before {
+		t.Fatalf("empty committed block counted as unreadable (%d -> %d)", before, got)
+	}
+	if logs := a.blockLogs(99, types.Hash{0x99}); logs != nil {
+		t.Fatalf("unknown hash returned logs %v", logs)
+	}
+	if got := commitLogsUnreadable.Get(); got != before+1 {
+		t.Fatalf("unknown committed hash not counted (%d -> %d)", before, got)
 	}
 }

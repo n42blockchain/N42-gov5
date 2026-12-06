@@ -1122,7 +1122,7 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 
 	// On HotStuff a sealed block is a candidate that may never commit; its
 	// logs are announced when it commits (internal/commit_logs.go).
-	if len(logs) > 0 && !internal.LogsEventAtCommit(w.chainConfig) {
+	if len(logs) > 0 && !internal.LogsEventAtCommit(w.engine) {
 		event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 	}
 

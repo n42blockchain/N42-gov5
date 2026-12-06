@@ -125,18 +125,17 @@ func (f *Filter) Logs(ctx context.Context) ([]*block.Log, error) {
 	if f.end < 0 {
 		end = head
 	}
-	// Try indexed log lookup first; fall back to unindexed if the index is
-	// not available or an error occurs.
-	logs, indexed, err := f.indexedLogs(ctx, end)
+	// The log index covers only blocks >= the coverage marker (see
+	// rawdb.MarkLogIndexedFrom); below it, or everywhere when the marker is
+	// absent (history written by replay-v2 or a snapshot import), the index
+	// is incomplete and an empty bitmap would read as "no logs". Split the
+	// range there: [begin, indexedFrom-1] goes through the bloom-gated
+	// receipt scan, [indexedFrom, end] through the index. Both halves are
+	// bounded the same way: the RPC layer caps the span at
+	// maxFilterBlockRange blocks (api.go) and the result at maxLogResults.
+	logs, err := f.splitLogs(ctx, end)
 	if err != nil {
 		return logs, err
-	}
-	if !indexed {
-		// Index unavailable — fall back to full scan.
-		logs, err = f.unindexedLogs(ctx, end)
-		if err != nil {
-			return logs, err
-		}
 	}
 
 	if pending {
@@ -145,6 +144,65 @@ func (f *Filter) Logs(ctx context.Context) ([]*block.Log, error) {
 			return nil, err
 		}
 		logs = append(logs, pendingLogs...)
+	}
+	return logs, err
+}
+
+// logIndexedFrom reads the log index coverage marker. ok is false when the
+// marker is absent (or there is no database): the index then covers nothing.
+func (f *Filter) logIndexedFrom(ctx context.Context) (from uint64, ok bool, err error) {
+	if f.db == nil {
+		return 0, false, nil
+	}
+	tx, err := f.db.BeginRo(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	return rawdb.ReadLogIndexedFrom(tx)
+}
+
+// splitLogs serves [f.begin, end]: the part below the log index coverage
+// marker by the gated scan (unindexedLogs), the rest by the index
+// (indexedLogs, itself falling back to the scan when the query has no
+// address/topic criteria). Each block is read by exactly one half, in
+// ascending order, and the combined result is capped at maxLogResults. A
+// missing header below the tip is an error on either half, as before.
+func (f *Filter) splitLogs(ctx context.Context, end uint64) ([]*block.Log, error) {
+	if f.begin > int64(end) {
+		return nil, nil
+	}
+	indexedFrom, covered, err := f.logIndexedFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var logs []*block.Log
+	if !covered || uint64(f.begin) < indexedFrom {
+		scanEnd := end
+		if covered && indexedFrom-1 < scanEnd {
+			scanEnd = indexedFrom - 1
+		}
+		logs, err = f.unindexedLogs(ctx, scanEnd)
+		if err != nil || len(logs) >= maxLogResults {
+			return logs, err
+		}
+		if !covered {
+			return logs, nil
+		}
+		// unindexedLogs stops early (without error) past the chain tip;
+		// the indexed half then starts at indexedFrom regardless.
+		f.begin = int64(indexedFrom)
+		if f.begin > int64(end) {
+			return logs, nil
+		}
+	}
+	found, indexed, err := f.indexedLogs(ctx, end)
+	if err == nil && !indexed {
+		found, err = f.unindexedLogs(ctx, end)
+	}
+	logs = append(logs, found...)
+	if len(logs) > maxLogResults {
+		logs = logs[:maxLogResults]
 	}
 	return logs, err
 }
