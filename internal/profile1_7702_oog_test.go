@@ -33,7 +33,7 @@ import (
 // vector's pre-state added to the alloc.
 
 const p17702OOGFile = "testdata/profile1/vectors/P1_7702_OOG/p1_7702_oog_vector.json"
-const p17702OOGSHA = "aa179221b8057dd0887ac09655accc1c8dd6ea37113a9d40c97aa3162596bc29"
+const p17702OOGSHA = "ddd46cf5fd546feb5ddc5afa2d9ce7911fa8daa82b61bb39aa224434174a0f3c"
 
 type p17702Acct struct {
 	Balance string        `json:"balance"`
@@ -49,6 +49,13 @@ type p17702Case struct {
 	Post     map[types.Address]p17702Acct `json:"post"`
 	Raw      hexutil.Bytes                `json:"raw"`
 	Status   uint64                       `json:"status"`
+	// Block is new in format /2: one block holding the transaction alone.
+	Block struct {
+		GasUsed        uint64     `json:"gasUsed"`
+		ReceiptsRoot   types.Hash `json:"receiptsRoot"`
+		RegularGasUsed uint64     `json:"regularGasUsed"`
+		StateGasUsed   uint64     `json:"stateGasUsed"`
+	} `json:"block"`
 }
 
 type p17702Vec struct {
@@ -94,7 +101,7 @@ func loadP17702OOG(t *testing.T) *p17702Vec {
 	if err := json.Unmarshal(raw, v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Format != "n42-p1-7702-oog/1" {
+	if v.Format != "n42-p1-7702-oog/2" {
 		t.Fatalf("format %q", v.Format)
 	}
 	return v
@@ -232,7 +239,11 @@ func checkP17702Case(t *testing.T, name string, c p17702Case, coinbase types.Add
 		t.Errorf("%s: execution gas %d + state gas %d != gasUsed %d", name, res.execGas, res.stateGas, rc.GasUsed)
 	}
 	t.Logf("%s execution gas %d, state gas %d", name, res.execGas, res.stateGas)
-	t.Logf("%s block gasUsed %d, receiptsRoot %s, qmdb root %s (the vector gives no roots)", name, res.gasUsed, res.receiptsRoot, res.root)
+	report("block gasUsed", res.gasUsed == c.Block.GasUsed, res.gasUsed, c.Block.GasUsed)
+	report("block receiptsRoot", res.receiptsRoot == c.Block.ReceiptsRoot, res.receiptsRoot, c.Block.ReceiptsRoot)
+	report("block regular gas", res.execGas == c.Block.RegularGasUsed, res.execGas, c.Block.RegularGasUsed)
+	report("block state gas", res.stateGas == c.Block.StateGasUsed, res.stateGas, c.Block.StateGasUsed)
+	t.Logf("%s qmdb root %s (informational; the vector gives none)", name, res.root)
 	for a, g := range res.postBlock {
 		t.Logf("%s after block end + reward: %s balance=%s nonce=%d code=%s", name, a, g.Balance, g.Nonce, hexutil.Bytes(g.Code))
 		// System calls and the reward must not change the authority or sender.

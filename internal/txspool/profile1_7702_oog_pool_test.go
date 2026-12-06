@@ -18,7 +18,7 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
-// The pool side of the n42-p1-7702-oog/1 vector (see
+// The pool side of the n42-p1-7702-oog/2 vector (see
 // internal/profile1_7702_oog_test.go): on the Profile-1 standard config with
 // chainId 94, the transaction at exactly the intrinsic gas is admitted and
 // the one a gas under it is refused as intrinsic gas too low.
@@ -27,7 +27,7 @@ func TestValidateTx_Profile17702OOGVector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != "aa179221b8057dd0887ac09655accc1c8dd6ea37113a9d40c97aa3162596bc29" {
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != "ddd46cf5fd546feb5ddc5afa2d9ce7911fa8daa82b61bb39aa224434174a0f3c" {
 		t.Fatalf("vector sha256 %x", sum)
 	}
 	var v struct {
