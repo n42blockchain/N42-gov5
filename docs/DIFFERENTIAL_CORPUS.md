@@ -125,6 +125,9 @@ head.
      `SHA256SUMS` in the same directory (check with `sha256sum -c`);
    * or, from any chain-94 node, `eth_getBlockByHash` /
      `eth_getRawTransactionByHash` for the hashes in the tsv.
+   Prefer the node RPC for the compare: the exported files are bound to the
+   tsv hashes only by `SHA256SUMS`, not cryptographically (see below), so they
+   are a convenience copy.
 3. Each client re-executes H on its own chain-94 state as of H-1 and compares
    its post-state root with `header(H+1).Root` and its receipts root with
    `header(H+1).ReceiptsRoot` (deferred depth 1). `<H+1>.header.rlp` carries
