@@ -17,6 +17,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -53,6 +54,12 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	}
 	if err := checkProfile1PersistentValidator(&cfg.NodeCfg); err != nil {
 		return err
+	}
+	// The freezer deletes hot headers/bodies/receipts after freezing and the
+	// node read path never falls back to it, so frozen blocks would become
+	// unreadable.
+	if cfg.NodeCfg.AncientDB {
+		return errors.New("ancient_db (freezer) is not supported on Profile 1: frozen blocks would become unreadable")
 	}
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
