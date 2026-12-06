@@ -141,14 +141,15 @@ func TestViewCertMxb3CaseN(t *testing.T) {
 			t.Fatalf("node %d at view %d after 3's Timeout, want %d", to, got, v+1)
 		}
 	}
-	// (b) at 1 s: a server answers TC(v); 3 leaves v.
-	clock.Advance(999 * time.Millisecond)
+	// (b) at 1 s, held to ViewCertPeerSpacing after the (a) ask to the same
+	// peers so the server's 1/s limit does not drop it: TC(v); 3 leaves v.
+	clock.Advance(ViewCertPeerSpacing - time.Millisecond)
 	if got := engines[3].CurrentView(); got != v {
-		t.Fatalf("3 left v before 1 s: %d", got)
+		t.Fatalf("3 left v before the spaced ask: %d", got)
 	}
 	clock.Advance(time.Millisecond)
 	if got := engines[3].CurrentView(); got != v+1 {
-		t.Fatalf("3 at view %d after the 1 s ask, want %d", got, v+1)
+		t.Fatalf("3 at view %d after the spaced (b) ask, want %d", got, v+1)
 	}
 	engines[3].mu.Lock()
 	high := engines[3].roundState.HighestTC()

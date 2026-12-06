@@ -352,12 +352,14 @@ func TestViewCertClientStartAsksPerConnection(t *testing.T) {
 	if ts := net.askTimes()["m1"]; !sameTimes(ts, secs(0.75)) {
 		t.Fatalf("m1 asked at %v, want 0.75 s", ts)
 	}
-	// (b) runs alongside: 1 s after the AM42 Timeout, both peers once more.
-	clock.Advance(500 * time.Millisecond) // t = 1.6 s
-	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0.5, 1.5)) {
+	// (b) runs alongside: 1 s after the AM42 Timeout (t = 1.5 s), both peers
+	// once more, each held to ViewCertPeerSpacing after its (a) ask so the
+	// server's 1/s limit cannot drop it: m0 at 1.55 s, m1 at 1.8 s.
+	clock.Advance(1300 * time.Millisecond) // t = 2.4 s
+	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0.5, 1.55)) {
 		t.Fatalf("m0 asked at %v", ts)
 	}
-	if ts := net.askTimes()["m1"]; !sameTimes(ts, secs(0.75, 1.5)) {
+	if ts := net.askTimes()["m1"]; !sameTimes(ts, secs(0.75, 1.8)) {
 		t.Fatalf("m1 asked at %v", ts)
 	}
 	// After the view advanced, a new connection is not asked.
@@ -589,4 +591,28 @@ func TestViewCertClientNoRequestAfterStop(t *testing.T) {
 		t.Fatalf("request after Stop: spawned %v, %d requests", spawned, len(net.requests()))
 	}
 	c.wg.Wait() // returns: no Add after Stop
+}
+
+// Two asks to one peer are never closer than ViewCertPeerSpacing: a too-early
+// one is delayed, not skipped, and a view advance drops the delayed one.
+func TestViewCertClientPeerSpacing(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := vcAsker(t, setup, 5)
+	c, clock, net := vcClient(t, e, "m0")
+	ctx := c.ctx
+	c.request(ctx, "m0", 5)
+	clock.Advance(300 * time.Millisecond)
+	c.request(ctx, "m0", 5) // too early: held to 1.05 s
+	c.request(ctx, "m0", 5) // behind it: 2.1 s
+	clock.Advance(3 * time.Second)
+	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0, 1.05, 2.1)) {
+		t.Fatalf("m0 asked at %v, want 0, 1.05, 2.1 s", ts)
+	}
+	c.request(ctx, "m0", 5) // t = 3.3 s, 1.2 s after the last: at once
+	c.request(ctx, "m0", 5) // held to 4.35 s, then the view advances
+	e7aAdvance(t, e, 6)
+	clock.Advance(3 * time.Second)
+	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0, 1.05, 2.1, 3.3)) {
+		t.Fatalf("m0 asked at %v after the view advanced, want the held ask dropped", ts)
+	}
 }
