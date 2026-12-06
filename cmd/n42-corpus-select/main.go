@@ -18,10 +18,13 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
@@ -32,29 +35,25 @@ const schema = "n42-differential-corpus-1"
 // earlier picks to de-duplication, which is below the corpus size.
 const topCap = 64
 
-// syscallForks are the config keys of forks that add block-start system calls
-// (EIP-4788 beacon roots, EIP-2935 block hashes).
-var syscallForks = map[string]bool{
-	"cancunBlock": true, "cancunTime": true, "shardingForkTime": true,
-	"pragueTime": true, "pectraTime": true,
-}
-
 type fork struct {
 	Name       string `json:"name"`
 	Key        string `json:"config_key"`
 	Activation uint64 `json:"activation_block"`
-	Syscall    bool   `json:"adds_system_calls"`
 }
 
 type stats struct {
-	BlocksScanned    uint64 `json:"blocks_scanned"`
-	MissingCanonical uint64 `json:"missing_canonical_hash"`
-	MissingHeader    uint64 `json:"missing_header"`
-	MissingBody      uint64 `json:"missing_body"`
-	BodyTooShort     uint64 `json:"body_without_system_txs"`
-	TxDecodeErrors   uint64 `json:"tx_decode_errors"`
-	StorageCSRows    uint64 `json:"storage_changeset_rows"`
-	StorageCSBlocks  uint64 `json:"storage_changeset_blocks"`
+	BlocksScanned         uint64 `json:"blocks_scanned"`
+	MissingCanonical      uint64 `json:"missing_canonical_hash"`
+	MissingHeader         uint64 `json:"missing_header"`
+	MissingBody           uint64 `json:"missing_body"`
+	BodyTooShort          uint64 `json:"body_without_system_txs"`
+	TxDecodeErrors        uint64 `json:"tx_decode_errors"`
+	TxEncodeErrors        uint64 `json:"tx_encode_errors"`
+	SenderMissing         uint64 `json:"txs_without_stored_sender"`
+	HeaderEncodeErrors    uint64 `json:"header_encode_errors"`
+	WithdrawalsRootBlocks uint64 `json:"blocks_with_withdrawals_root"`
+	StorageCSRows         uint64 `json:"storage_changeset_rows"`
+	StorageCSBlocks       uint64 `json:"storage_changeset_blocks"`
 }
 
 type head struct {
@@ -63,42 +62,67 @@ type head struct {
 }
 
 type corpus struct {
-	Schema       string   `json:"schema"`
-	Source       string   `json:"source"`
-	SourceHead   head     `json:"source_canonical_head"`
-	RequestedTo  uint64   `json:"requested_to"`
-	EffectiveTo  head     `json:"effective_to"`
-	ChainID      uint64   `json:"chain_id"`
-	GenesisHash  string   `json:"genesis_hash"`
-	Forks        []fork   `json:"forks_after_genesis"`
-	GenesisForks []string `json:"forks_at_genesis"`
-	Rules        []string `json:"selection_rules"`
-	Stats        stats    `json:"stats"`
-	Entries      []Entry  `json:"entries"`
+	Schema       string         `json:"schema"`
+	Source       string         `json:"source"`
+	SourceHead   head           `json:"source_canonical_head"`
+	RequestedTo  uint64         `json:"requested_to"`
+	EffectiveTo  head           `json:"effective_to"`
+	ChainID      uint64         `json:"chain_id"`
+	GenesisHash  string         `json:"genesis_hash"`
+	Forks        []fork         `json:"forks_after_genesis"`
+	GenesisForks []string       `json:"forks_at_genesis"`
+	Rules        []string       `json:"selection_rules"`
+	Categories   []categoryInfo `json:"categories"`
+	Export       *exportInfo    `json:"export,omitempty"`
+	Stats        stats          `json:"stats"`
+	Entries      []Entry        `json:"entries"`
 }
 
 var rules = []string{
 	"scope: canonical blocks 1..min(-to, canonical head) of the source",
-	"order and de-duplication: gas_used(16), storage_writes(12), contracts_touched(12), tx_count(8), empty(4), system_call_only(4), fork_boundary(8); a block taken by an earlier category is skipped by later ones",
-	"gas_used: header.gasUsed descending, ties to the lowest block number",
-	"storage_writes: distinct (addr, slot) rows retained in StorageChangeSet descending, then excess_gas (gasUsed - 21000*txs, floored at 0) descending, then lowest number; the changeset is pruned in this source (see docs), so the second key is the proxy that orders the rest",
-	"contracts_touched: distinct non-nil tx.To plus contract-creation txs, descending, ties to the lowest number (proxy: no state or logs are read)",
-	"tx_count: user transactions (body tx amount minus the 2 system txs) descending, ties to the lowest number",
-	"empty: blocks with 0 user transactions, lowest block numbers first",
-	"system_call_only: first empty block at or after each fork that adds block-start system calls; when fewer than 4 such forks exist the remainder is filled with the next empty blocks",
-	"fork_boundary: for each fork activation A > 0 the window A, A-1, A+1, A-2, A+2, ... (interleaved across forks), skipping blocks already taken, until 8 are chosen",
+	"de-duplication order: fork_boundary(2), empty(2), gas_used(12), tx_count(8), block_bytes(8), distinct_senders(8), storage_writes(12), contracts_touched(12); a block taken by an earlier category is skipped by later ones",
+	"every ranking breaks ties toward the lowest block number",
+	"fork_boundary: the first block of the first fork activated after genesis (Beijing, 770000) and its successor; chain 94 has no fork that adds block-start system calls, so there is no system_call_only category",
+	"empty: blocks with 0 user transactions, lowest numbers first",
+	"gas_used: header gasUsed descending",
+	"tx_count: user transactions (stored tx amount minus the 2 system txs) descending",
+	"block_bytes: length of the eth-form block RLP [header, [txs], uncles] (EIP-2718 txs; withdrawals element only if the header has a withdrawals root; N42 verifiers/rewards/zkproof excluded) descending",
+	"distinct_senders: distinct senders of the user txs (sender stored with the decoded tx) descending",
+	"storage_writes (proxy, v0): see category limitation",
+	"contracts_touched (proxy, v0): see category limitation",
+}
+
+// categoryInfo is the per-category block of corpus.json.
+type categoryInfo struct {
+	Name       string `json:"name"`
+	Quota      int    `json:"quota"`
+	Exact      bool   `json:"exact"`
+	Limitation string `json:"limitation,omitempty"`
+}
+
+func categoryInfos() []categoryInfo {
+	byName := map[string]categoryInfo{CatFork: {Name: CatFork, Quota: ForkQuota, Exact: true}}
+	for _, c := range RankedCategories() {
+		byName[c.Name] = categoryInfo{c.Name, c.Quota, c.Exact, c.Limitation}
+	}
+	var out []categoryInfo
+	for _, n := range SelectionOrder {
+		out = append(out, byName[n])
+	}
+	return out
 }
 
 func main() {
 	datadir := flag.String("datadir", "", "source gov5 chaindata MDBX directory (opened read-only)")
 	to := flag.Uint64("to", 14609763, "last block of the scan range (clamped to the canonical head)")
 	out := flag.String("out", "", "output directory for corpus.json and corpus.tsv")
+	export := flag.String("export", "", "optional: also write each selected block as eth-form RLP plus header(H+1) into this directory")
 	flag.Parse()
 	if *datadir == "" || *out == "" {
 		fmt.Fprintln(os.Stderr, "usage: n42-corpus-select -datadir <chaindata> [-to 14609763] -out <dir>")
 		os.Exit(2)
 	}
-	if err := run(*datadir, *to, *out); err != nil {
+	if err := run(*datadir, *to, *out, *export); err != nil {
 		fmt.Fprintln(os.Stderr, "n42-corpus-select:", err)
 		os.Exit(1)
 	}
@@ -119,7 +143,7 @@ func openSource(dbPath string, logger log.Logger) (kv.RwDB, error) {
 		Open(context.Background())
 }
 
-func run(datadir string, to uint64, outDir string) error {
+func run(datadir string, to uint64, outDir, exportDir string) error {
 	abs, err := filepath.Abs(datadir)
 	if err != nil {
 		return err
@@ -163,7 +187,7 @@ func run(datadir string, to uint64, outDir string) error {
 
 	res := corpus{Schema: schema, Source: abs, RequestedTo: to, GenesisHash: genesis.String(),
 		SourceHead:  head{headNum, headHash.String()},
-		EffectiveTo: head{eff, effHash.String()}, Rules: rules}
+		EffectiveTo: head{eff, effHash.String()}, Rules: rules, Categories: categoryInfos()}
 
 	cfgRaw, err := tx.GetOne(modules.ChainConfig, modules.ConfigKey(genesis))
 	if err != nil || len(cfgRaw) == 0 {
@@ -175,20 +199,13 @@ func run(datadir string, to uint64, outDir string) error {
 	}
 	res.Forks, res.GenesisForks, res.ChainID = forks, genesisForks, chainID
 	for _, f := range forks {
-		fmt.Fprintf(os.Stderr, "fork %s (%s) at block %d syscall=%v\n", f.Name, f.Key, f.Activation, f.Syscall)
+		fmt.Fprintf(os.Stderr, "fork %s (%s) at block %d\n", f.Name, f.Key, f.Activation)
 	}
 
 	// Blocks whose metrics the fork categories need, whatever their rank.
 	wanted := map[uint64]bool{}
 	for _, c := range forkCandidates(forks, eff) {
 		wanted[c.num] = true
-	}
-	for _, f := range forks {
-		if f.Syscall {
-			for n := f.Activation; n < f.Activation+32 && n <= eff; n++ {
-				wanted[n] = true
-			}
-		}
 	}
 
 	sto, err := scanStorageChangeSet(tx, &res.Stats)
@@ -244,58 +261,85 @@ func run(datadir string, to uint64, outDir string) error {
 			in.Fork = append(in.Fork, ForkCand{Block: b, Note: c.note})
 		}
 	}
-	for _, f := range forks {
-		if !f.Syscall {
-			continue
-		}
-		for n := f.Activation; n < f.Activation+32 && n <= eff; n++ {
-			if b, ok := keep[n]; ok && b.Txs == 0 {
-				in.SyscallBlocks = append(in.SyscallBlocks, b)
-				break
-			}
+	res.Entries = Select(in)
+	if exportDir != "" {
+		if res.Export, err = exportBlocks(tx, exportDir, res.Entries, eff); err != nil {
+			return err
 		}
 	}
-	res.Entries = Select(in)
 	fmt.Fprintf(os.Stderr, "selected %d entries in %s\n", len(res.Entries), time.Since(start).Round(time.Second))
 	return writeOutputs(outDir, &res)
 }
 
-// blockMetrics reads one canonical block's header and body.
-func blockMetrics(tx kv.Tx, n uint64, hash types.Hash, stoSlots uint64, st *stats) (Block, bool) {
+// loadBlock reads one canonical block: header, stored body counters and the
+// user transactions (the 2 system txs are dropped).
+func loadBlock(tx kv.Tx, n uint64, hash types.Hash, st *stats) (*block.Header, []*transaction.Transaction, bool) {
 	if hash == (types.Hash{}) {
 		st.MissingCanonical++
-		return Block{}, false
+		return nil, nil, false
 	}
 	h := rawdb.ReadHeader(tx, hash, n)
 	if h == nil {
 		st.MissingHeader++
-		return Block{}, false
+		return nil, nil, false
 	}
 	bs, err := rawdb.ReadStorageBody(tx, hash, n)
 	if err != nil {
 		st.MissingBody++
-		return Block{}, false
+		return nil, nil, false
 	}
-	b := Block{Number: n, Hash: hash.String(), Time: h.Time, GasUsed: h.GasUsed, StoSlots: stoSlots}
 	if bs.TxAmount < 2 {
 		st.BodyTooShort++
-	} else {
-		b.Txs = uint64(bs.TxAmount) - 2 // one system tx first, one last
+		return h, nil, true
 	}
-	if b.Txs > 0 {
-		txs, err := rawdb.CanonicalTransactions(tx, bs.BaseTxId+1, uint32(b.Txs))
+	user := uint32(bs.TxAmount) - 2 // one system tx first, one last
+	if user == 0 {
+		return h, nil, true
+	}
+	txs, err := rawdb.CanonicalTransactions(tx, bs.BaseTxId+1, user)
+	if err != nil {
+		st.TxDecodeErrors++
+	}
+	return h, txs, true
+}
+
+// blockMetrics computes the per-block metrics of one canonical block.
+func blockMetrics(tx kv.Tx, n uint64, hash types.Hash, stoSlots uint64, st *stats) (Block, bool) {
+	h, txs, ok := loadBlock(tx, n, hash, st)
+	if !ok {
+		return Block{}, false
+	}
+	b := Block{Number: n, Hash: hash.String(), Time: h.Time, GasUsed: h.GasUsed, StoSlots: stoSlots, Txs: uint64(len(txs))}
+	seenTo := make(map[types.Address]struct{}, len(txs))
+	seenFrom := make(map[types.Address]struct{}, len(txs))
+	encs := make([][]byte, 0, len(txs))
+	for _, t := range txs {
+		if to := t.To(); to != nil {
+			seenTo[*to] = struct{}{}
+		} else {
+			b.Targets++
+		}
+		if from := t.From(); from != nil {
+			seenFrom[*from] = struct{}{}
+		} else {
+			st.SenderMissing++
+		}
+		enc, err := t.EthEncoded()
 		if err != nil {
-			st.TxDecodeErrors++
+			st.TxEncodeErrors++
+			continue
 		}
-		seen := make(map[types.Address]struct{}, len(txs))
-		for _, t := range txs {
-			if to := t.To(); to != nil {
-				seen[*to] = struct{}{}
-			} else {
-				b.Targets++
-			}
-		}
-		b.Targets += uint64(len(seen))
+		encs = append(encs, enc)
+	}
+	b.Targets += uint64(len(seenTo))
+	b.Senders = uint64(len(seenFrom))
+	hdr, err := rlp.EncodeToBytes(h)
+	if err != nil {
+		st.HeaderEncodeErrors++
+	}
+	b.Bytes = ethBlockSize(len(hdr), encs, h.WithdrawalsHash != nil)
+	if h.WithdrawalsHash != nil {
+		st.WithdrawalsRootBlocks++
 	}
 	if intrinsic := 21000 * b.Txs; b.GasUsed > intrinsic {
 		b.Excess = b.GasUsed - intrinsic
@@ -404,7 +448,7 @@ func parseForks(raw []byte, atTime func(uint64) (uint64, bool)) (forks []fork, g
 			genesis = append(genesis, name)
 			continue
 		}
-		forks = append(forks, fork{Name: name, Key: key, Activation: act, Syscall: syscallForks[key]})
+		forks = append(forks, fork{Name: name, Key: key, Activation: act})
 	}
 	sort.SliceStable(forks, func(i, j int) bool {
 		if forks[i].Activation != forks[j].Activation {
@@ -420,8 +464,8 @@ type forkWant struct {
 	note string
 }
 
-// forkCandidates lists the boundary window blocks, nearest first, interleaved
-// across distinct activations: A, A-1, A+1, A-2, A+2, ... (within 1..hi).
+// forkCandidates lists the boundary blocks of each distinct activation A > 0:
+// A (the first block of the fork) and A+1 (its successor), within 1..hi.
 func forkCandidates(forks []fork, hi uint64) []forkWant {
 	var acts []uint64
 	names := map[uint64][]string{}
@@ -432,18 +476,10 @@ func forkCandidates(forks []fork, hi uint64) []forkWant {
 		names[f.Activation] = append(names[f.Activation], f.Name)
 	}
 	var out []forkWant
-	for d := int64(0); d <= 32; d++ {
-		for _, sign := range []int64{-1, 1} {
-			if d == 0 && sign == 1 {
-				continue
-			}
-			for _, a := range acts {
-				n := int64(a) + sign*d
-				if n < 1 || uint64(n) > hi {
-					continue
-				}
-				note := fmt.Sprintf("%s activation %d, offset %+d", strings.Join(names[a], "+"), a, sign*d)
-				out = append(out, forkWant{uint64(n), note})
+	for _, a := range acts {
+		for d := uint64(0); d <= 1; d++ {
+			if n := a + d; n >= 1 && n <= hi {
+				out = append(out, forkWant{n, fmt.Sprintf("%s activation %d, offset +%d", strings.Join(names[a], "+"), a, d)})
 			}
 		}
 	}

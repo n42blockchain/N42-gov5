@@ -11,27 +11,40 @@ type Block struct {
 	Hash     string `json:"hash"`
 	Time     uint64 `json:"timestamp"`
 	GasUsed  uint64 `json:"gas_used"`
-	Txs      uint64 `json:"txs"`       // user transactions (system txs excluded)
-	Targets  uint64 `json:"targets"`   // distinct non-nil tx.To plus contract-creation txs
-	StoSlots uint64 `json:"sto_slots"` // distinct (addr, slot) in the retained StorageChangeSet rows
+	Txs      uint64 `json:"txs"`              // user transactions (system txs excluded)
+	Targets  uint64 `json:"targets"`          // distinct non-nil tx.To plus contract-creation txs
+	Bytes    uint64 `json:"block_bytes"`      // length of the eth-form block RLP
+	Senders  uint64 `json:"distinct_senders"` // distinct senders over user txs
+	StoSlots uint64 `json:"sto_slots"`        // distinct (addr, slot) in the retained StorageChangeSet rows
 	Excess   uint64 `json:"excess_gas"`
 }
 
-// Category names, in the de-duplication order.
+// Category names.
 const (
 	CatGas      = "gas_used"
+	CatTxs      = "tx_count"
+	CatBytes    = "block_bytes"
+	CatSenders  = "distinct_senders"
 	CatStorage  = "storage_writes"
 	CatContract = "contracts_touched"
-	CatTxs      = "tx_count"
 	CatEmpty    = "empty"
-	CatSyscall  = "system_call_only"
 	CatFork     = "fork_boundary"
 )
+
+// SelectionOrder is the de-duplication order: a block taken by a category is
+// skipped by every later one.
+var SelectionOrder = []string{CatFork, CatEmpty, CatGas, CatTxs, CatBytes, CatSenders, CatStorage, CatContract}
+
+// ForkQuota is the number of fork-boundary blocks.
+const ForkQuota = 2
 
 // CategorySpec describes one ranked category.
 type CategorySpec struct {
 	Name  string
 	Quota int
+	// Exact is false for proxy categories; Limitation then says why.
+	Exact      bool
+	Limitation string
 	// Eligible filters blocks that may enter the category.
 	Eligible func(*Block) bool
 	// Better reports whether a ranks strictly ahead of b. It must be a total
@@ -43,38 +56,43 @@ func all(*Block) bool { return true }
 
 func isEmpty(b *Block) bool { return b.Txs == 0 }
 
-// RankedCategories returns the streamed categories in de-duplication order.
-// Empty is followed by the syscall fill, which re-uses the empty ranking.
+// byMetric ranks by a descending metric, ties to the lowest number.
+func byMetric(f func(*Block) uint64) func(a, b *Block) bool {
+	return func(a, b *Block) bool {
+		if x, y := f(a), f(b); x != y {
+			return x > y
+		}
+		return a.Number < b.Number
+	}
+}
+
+// RankedCategories returns the streamed categories (all but fork_boundary).
 func RankedCategories() []CategorySpec {
 	return []CategorySpec{
-		{CatGas, 16, func(b *Block) bool { return b.GasUsed > 0 }, func(a, b *Block) bool {
-			if a.GasUsed != b.GasUsed {
-				return a.GasUsed > b.GasUsed
-			}
-			return a.Number < b.Number
-		}},
-		{CatStorage, 12, all, func(a, b *Block) bool {
-			if a.StoSlots != b.StoSlots {
-				return a.StoSlots > b.StoSlots
-			}
-			if a.Excess != b.Excess {
-				return a.Excess > b.Excess
-			}
-			return a.Number < b.Number
-		}},
-		{CatContract, 12, func(b *Block) bool { return b.Targets > 0 }, func(a, b *Block) bool {
-			if a.Targets != b.Targets {
-				return a.Targets > b.Targets
-			}
-			return a.Number < b.Number
-		}},
-		{CatTxs, 8, func(b *Block) bool { return b.Txs > 0 }, func(a, b *Block) bool {
-			if a.Txs != b.Txs {
-				return a.Txs > b.Txs
-			}
-			return a.Number < b.Number
-		}},
-		{CatEmpty, 4, isEmpty, func(a, b *Block) bool { return a.Number < b.Number }},
+		{Name: CatGas, Quota: 12, Exact: true, Eligible: func(b *Block) bool { return b.GasUsed > 0 },
+			Better: byMetric(func(b *Block) uint64 { return b.GasUsed })},
+		{Name: CatTxs, Quota: 8, Exact: true, Eligible: func(b *Block) bool { return b.Txs > 0 },
+			Better: byMetric(func(b *Block) uint64 { return b.Txs })},
+		{Name: CatBytes, Quota: 8, Exact: true, Eligible: all,
+			Better: byMetric(func(b *Block) uint64 { return b.Bytes })},
+		{Name: CatSenders, Quota: 8, Exact: true, Eligible: func(b *Block) bool { return b.Senders > 0 },
+			Better: byMetric(func(b *Block) uint64 { return b.Senders })},
+		{Name: CatStorage, Quota: 12, Exact: false, Eligible: all,
+			Limitation: "proxy, v0: ranks by distinct (addr, slot) in the retained StorageChangeSet rows (2,083 blocks only; receipts and account changesets stop at block 11,904,401), then by excess_gas = gasUsed - 21000*txs; not the chain's top-K by storage writes",
+			Better: func(a, b *Block) bool {
+				if a.StoSlots != b.StoSlots {
+					return a.StoSlots > b.StoSlots
+				}
+				if a.Excess != b.Excess {
+					return a.Excess > b.Excess
+				}
+				return a.Number < b.Number
+			}},
+		{Name: CatContract, Quota: 12, Exact: false, Eligible: func(b *Block) bool { return b.Targets > 0 },
+			Limitation: "proxy, v0: distinct non-nil tx.To plus contract-creation txs, with no code lookup; not the chain's top-K by contracts touched",
+			Better:     byMetric(func(b *Block) uint64 { return b.Targets })},
+		{Name: CatEmpty, Quota: 2, Exact: true, Eligible: isEmpty,
+			Better: func(a, b *Block) bool { return a.Number < b.Number }},
 	}
 }
 
@@ -157,55 +175,39 @@ type ForkCand struct {
 	Note string
 }
 
-// Selection inputs gathered by the pass.
+// Inputs gathered by the pass.
 type Inputs struct {
 	Ranked map[string][]Block // best-first lists, capacity >= total picks
 	Fork   []ForkCand         // fork-boundary candidates, in preference order
-	// SyscallForks is true when the chain has forks that add block-start
-	// system calls; then SyscallBlocks holds their first blocks.
-	SyscallBlocks []Block
 }
 
-// Select applies the category order with de-duplication.
+// Select applies SelectionOrder with de-duplication.
 func Select(in Inputs) []Entry {
 	taken := map[uint64]bool{}
-	var out []Entry
-	add := func(cat string, bs []Block, note string) {
-		for i, b := range bs {
-			out = append(out, Entry{Category: cat, Rank: i + 1, Note: note, Block: b})
-		}
-	}
+	quota := map[string]int{}
 	for _, c := range RankedCategories() {
-		if c.Name == CatEmpty {
-			// The first 4 picks are the empty category, the next 4 fill the
-			// system-call-only category when no syscall fork supplies blocks.
-			empties := Pick(in.Ranked[CatEmpty], 4, taken)
-			add(CatEmpty, empties, "")
-			sys := Pick(in.SyscallBlocks, 4, taken)
-			if len(sys) < 4 {
-				fill := Pick(in.Ranked[CatEmpty], 4-len(sys), taken)
-				add(CatSyscall, sys, "first block after a system-call fork")
-				for i, b := range fill {
-					out = append(out, Entry{Category: CatSyscall, Rank: len(sys) + i + 1, Note: "fill: no fork adds block-start system calls; next empty block", Block: b})
+		quota[c.Name] = c.Quota
+	}
+	var out []Entry
+	for _, name := range SelectionOrder {
+		if name == CatFork {
+			n := 0
+			for _, f := range in.Fork {
+				if n == ForkQuota {
+					break
 				}
-			} else {
-				add(CatSyscall, sys, "first block after a system-call fork")
+				if taken[f.Number] {
+					continue
+				}
+				taken[f.Number] = true
+				n++
+				out = append(out, Entry{Category: CatFork, Rank: n, Note: f.Note, Block: f.Block})
 			}
 			continue
 		}
-		add(c.Name, Pick(in.Ranked[c.Name], c.Quota, taken), "")
-	}
-	n := 0
-	for _, f := range in.Fork {
-		if n == 8 {
-			break
+		for i, b := range Pick(in.Ranked[name], quota[name], taken) {
+			out = append(out, Entry{Category: name, Rank: i + 1, Block: b})
 		}
-		if taken[f.Number] {
-			continue
-		}
-		taken[f.Number] = true
-		n++
-		out = append(out, Entry{Category: CatFork, Rank: n, Note: f.Note, Block: f.Block})
 	}
 	return out
 }

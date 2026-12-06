@@ -73,7 +73,8 @@ func TestPickSkipsTaken(t *testing.T) {
 
 func TestSelectDedupAndCounts(t *testing.T) {
 	ranked := map[string][]Block{}
-	// One block (number 1) leads every ranking; de-dup must give it to gas only.
+	// Every ranking lists blocks 1..64 in the same order; de-dup must give
+	// each block to exactly one category.
 	for _, c := range RankedCategories() {
 		var l []Block
 		for n := uint64(1); n <= 64; n++ {
@@ -81,12 +82,9 @@ func TestSelectDedupAndCounts(t *testing.T) {
 		}
 		ranked[c.Name] = l
 	}
-	var fork []ForkCand
-	for n := uint64(500); n < 520; n++ {
-		fork = append(fork, ForkCand{Block: Block{Number: n}, Note: "f"})
-	}
+	fork := []ForkCand{{Block: Block{Number: 500}, Note: "f"}, {Block: Block{Number: 501}, Note: "f"}, {Block: Block{Number: 502}}}
 	es := Select(Inputs{Ranked: ranked, Fork: fork})
-	want := map[string]int{CatGas: 16, CatStorage: 12, CatContract: 12, CatTxs: 8, CatEmpty: 4, CatSyscall: 4, CatFork: 8}
+	want := map[string]int{CatFork: 2, CatEmpty: 2, CatGas: 12, CatTxs: 8, CatBytes: 8, CatSenders: 8, CatStorage: 12, CatContract: 12}
 	got := map[string]int{}
 	seen := map[uint64]string{}
 	for _, e := range es {
@@ -104,45 +102,62 @@ func TestSelectDedupAndCounts(t *testing.T) {
 	if len(es) != 64 {
 		t.Fatalf("total %d", len(es))
 	}
-	if es[0].Category != CatGas || es[0].Number != 1 {
-		t.Fatalf("first entry %+v", es[0])
+	// Order: fork first, then empty, then gas takes the next free blocks.
+	if es[0].Category != CatFork || es[0].Number != 500 || es[2].Category != CatEmpty || es[2].Number != 1 || es[4].Category != CatGas || es[4].Number != 3 {
+		t.Fatalf("order %+v %+v %+v", es[0], es[2], es[4])
 	}
 }
 
-func TestSelectSyscallFromForkBlocks(t *testing.T) {
-	ranked := map[string][]Block{CatEmpty: {blk(1, 0, 0), blk(2, 0, 0), blk(3, 0, 0), blk(4, 0, 0), blk(5, 0, 0), blk(6, 0, 0), blk(7, 0, 0)}}
-	es := Select(Inputs{Ranked: ranked, SyscallBlocks: []Block{blk(900, 0, 0), blk(901, 0, 0)}})
-	var sys []uint64
-	for _, e := range es {
-		if e.Category == CatSyscall {
-			sys = append(sys, e.Number)
-		}
+func TestEmptyIsLowestNumbers(t *testing.T) {
+	top := NewTopK(4, RankedCategories()[6].Better)
+	if RankedCategories()[6].Name != CatEmpty {
+		t.Fatal("index")
 	}
-	// 2 real fork blocks first, then the next 2 empties after the 4 empty picks.
-	want := []uint64{900, 901, 5, 6}
-	if len(sys) != 4 {
-		t.Fatalf("sys %v", sys)
+	for _, n := range []uint64{9, 3, 7, 1, 5} {
+		top.Offer(blk(n, 0, 0))
 	}
-	for i := range want {
-		if sys[i] != want[i] {
-			t.Fatalf("sys %v want %v", sys, want)
+	got := top.Sorted()
+	if got[0].Number != 1 || got[3].Number != 7 {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestProxyCategoriesAreLabelled(t *testing.T) {
+	for _, c := range categoryInfos() {
+		proxy := c.Name == CatStorage || c.Name == CatContract
+		if c.Exact == proxy || (proxy && c.Limitation == "") {
+			t.Errorf("%s: exact=%v limitation=%q", c.Name, c.Exact, c.Limitation)
 		}
 	}
 }
 
-func TestForkCandidatesWindow(t *testing.T) {
+func TestForkCandidatesAreFirstBlockAndSuccessor(t *testing.T) {
 	c := forkCandidates([]fork{{Name: "a", Activation: 100}, {Name: "b", Activation: 100}}, 1000)
-	if c[0].num != 100 || c[1].num != 99 || c[2].num != 101 || c[3].num != 98 {
-		t.Fatalf("window %+v", c[:4])
+	if len(c) != 2 || c[0].num != 100 || c[1].num != 101 || c[0].note == "" {
+		t.Fatalf("%+v", c)
 	}
-	if c[0].note == "" {
-		t.Fatal("missing note")
-	}
-	// Bounds: block 0 and blocks above hi are never offered.
-	for _, w := range forkCandidates([]fork{{Name: "a", Activation: 2}}, 3) {
-		if w.num < 1 || w.num > 3 {
+	for _, w := range forkCandidates([]fork{{Name: "a", Activation: 3}}, 3) {
+		if w.num > 3 {
 			t.Fatalf("out of range %d", w.num)
 		}
+	}
+}
+
+func TestEthBlockSizeMatchesEncoding(t *testing.T) {
+	hdr := make([]byte, 600)
+	legacy := append([]byte{0xf8, 0x6e}, make([]byte, 110)...)
+	typedSmall := append([]byte{0x02}, make([]byte, 117)...)
+	typedBig := append([]byte{0x02}, make([]byte, 2000)...)
+	for _, encs := range [][][]byte{nil, {legacy}, {typedSmall, legacy, typedBig}, {typedBig, typedBig, typedBig}} {
+		for _, wd := range []bool{false, true} {
+			if got, want := ethBlockSize(len(hdr), encs, wd), uint64(len(ethBlockEncode(hdr, encs, wd))); got != want {
+				t.Fatalf("size %d != encoded %d (txs %d wd %v)", got, want, len(encs), wd)
+			}
+		}
+	}
+	// Empty block: list(header, empty list, empty uncles).
+	if out := ethBlockEncode([]byte{0xc0}, nil, false); string(out) != string([]byte{0xc3, 0xc0, 0xc0, 0xc0}) {
+		t.Fatalf("%x", out)
 	}
 }
 
@@ -155,7 +170,7 @@ func TestParseForks(t *testing.T) {
 	if len(genesis) != 1 || genesis[0] != "homestead" {
 		t.Fatalf("genesis %v", genesis)
 	}
-	if len(forks) != 2 || forks[0].Name != "cancun" || forks[0].Activation != 500 || !forks[0].Syscall || forks[1].Activation != 770000 || forks[1].Syscall {
+	if len(forks) != 2 || forks[0].Name != "cancun" || forks[0].Activation != 500 || forks[1].Activation != 770000 {
 		t.Fatalf("forks %+v", forks)
 	}
 }
