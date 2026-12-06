@@ -3440,13 +3440,15 @@ func (n *Node) stopServices() []error {
 				n.mobileCommitter.Stop() // final commit drains pending
 				n.mobileCommitter = nil
 			}
-			if n.mobileCohortRelay != nil {
-				n.mobileCohortRelay.Stop()
-				n.mobileCohortRelay = nil
-			}
+			// The hook first: its callback cascades the cohort, which
+			// gossips through the relay. Stop waits at most 5 s.
 			if n.mobileCohortHook != nil {
 				n.mobileCohortHook.Stop()
 				n.mobileCohortHook = nil
+			}
+			if n.mobileCohortRelay != nil {
+				n.mobileCohortRelay.Stop()
+				n.mobileCohortRelay = nil
 			}
 			if n.mobileCohort != nil {
 				n.mobileCohort.Stop()
