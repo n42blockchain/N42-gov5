@@ -55,6 +55,32 @@ is bounded only by the RPC caps of 10000 blocks per query
 (`maxFilterBlockRange`) and 10000 logs per result (`maxLogResults`), so
 unindexed history is correct but slower than the index.
 
+Writers of canonical blocks or receipts outside the live insert path, and
+how each keeps the marker honest:
+
+- replay-v2 (`internal/replay/engine_v2.go`, `engine_v2_profile1.go`):
+  writes the index and sets the marker (branch
+  `fix/replay-writes-log-index`).
+- eth-el engine payloads (`writeEnginePayloadBlock`): store receipts
+  through `rawdb.WriteReceiptsUnindexed`, which refuses receipts with logs
+  for a block at or above the marker
+  (`ErrUnindexedReceiptsInLogIndexCoverage`). eth-el datadirs never set the
+  marker (only `writeBlockWithStateMode` does), so this only fires on a
+  misused datadir.
+- snapshot import (`internal/snapshotjoin`): refuses a datadir that holds
+  block 1 (`requireFreshDatabase`), so no marker can exist, and writes no
+  receipts.
+- checkpoint (`internal/sync/checkpoint`), torrentsync
+  (`internal/sync/torrentsync`), history backfill (`internal/sync/backfill`)
+  and the eth-el downloader write blocks or canonical rows but no
+  receipts: such a block has no logs on either `eth_getLogs` path, so
+  nothing is missed.
+- genesis (`genesis_block.go`, `fix_genesis_cmd.go`): block 0, no
+  receipts.
+
+A new non-live receipts writer must either write the index or call
+`rawdb.WriteReceiptsUnindexed` / `rawdb.CheckUnindexedReceipts`.
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`
