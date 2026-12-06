@@ -725,6 +725,14 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if tx.Gas() < intrGas {
 		return internal.ErrIntrinsicGas
 	}
+	// Profile 1: the calldata floor and the 2^24 cap on max(intrinsic,
+	// floor) are static includability rules; a transaction breaking them is
+	// never included, so refuse it here with the same computation.
+	if isGlamsterdam && pool.chainconfig.IsProfile1() {
+		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas); err != nil {
+			return err
+		}
+	}
 
 	// SetCode (EIP-7702) transactions are only valid from Prague, must target an
 	// address (no contract creation) and must carry at least one authorization.

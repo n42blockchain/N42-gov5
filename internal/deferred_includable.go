@@ -54,6 +54,24 @@ var (
 	ErrProfile1AuthorityIsSender = errors.New("authority is a sender in the block")
 )
 
+// CheckGlamsterdamFloorAndCap applies the static Glamsterdam calldata-floor
+// and execution-gas-cap rules of the includability check to a transaction
+// with limit gas and intrinsic cost ig. The deferred vote check and the
+// transaction pool share it so the pool refuses what a block never includes.
+func CheckGlamsterdamFloorAndCap(from types.Address, to *types.Address, value *uint256.Int, data []byte, accessList transaction.AccessList, gas, ig uint64) error {
+	floor, err := floorDataGasAmsterdam(from, to, value, data, accessList)
+	if err != nil {
+		return fmt.Errorf("floor data gas: %w", err)
+	}
+	if gas < floor {
+		return fmt.Errorf("%w: %w: have %d, want %d", ErrProfile1FloorGas, ErrFloorDataGas, gas, floor)
+	}
+	if max(ig, floor) > fixedgas.MaxTxnGasLimit {
+		return fmt.Errorf("%w: %w: intrinsic cost %d, floor %d", ErrProfile1ExecutionGasCap, ErrFloorDataGas, ig, floor)
+	}
+	return nil
+}
+
 // CheckDeferredBlock is the follower's vote check under deferred execution,
 // run when a proposed block arrives and before it executes: the header's
 // execution fields are this node's result of the parent, and the block's
@@ -404,15 +422,8 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 		// The EIP-7623/7976 calldata floor and the cap on the intrinsic
 		// cost and the floor, as execution applies them
 		// (transitionAmsterdam, same helper).
-		floor, err := floorDataGasAmsterdam(from, t.To(), value, t.Data(), t.AccessList())
-		if err != nil {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: floor data gas: %w", number, i, err)
-		}
-		if t.Gas() < floor {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: %w: have %d, want %d", number, i, ErrProfile1FloorGas, ErrFloorDataGas, t.Gas(), floor)
-		}
-		if max(ig, floor) > fixedgas.MaxTxnGasLimit {
-			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w: %w: intrinsic cost %d, floor %d", number, i, ErrProfile1ExecutionGasCap, ErrFloorDataGas, ig, floor)
+		if err := CheckGlamsterdamFloorAndCap(from, t.To(), value, t.Data(), t.AccessList(), t.Gas(), ig); err != nil {
+			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 		}
 	}
 	// Authority rule: no authority of an authorization in the block is also
