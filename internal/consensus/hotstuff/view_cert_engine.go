@@ -76,8 +76,9 @@ func pickViewCert(rule EnterRule, held []viewReportCert, view ViewNumber) (viewR
 // ViewCertServer answers view_cert requests for an engine from any
 // connected peer (draft 5: a server never refuses a peer only because it
 // cannot map it to a member yet), at most one reply per peer per interval
-// and G = 2(n-1)+8 per interval in total (a limiter of its own, not
-// view_report's). A refused request gets no reply.
+// and G = 2(n-1)+8 per interval in total to peers not mapped to a member
+// (draft 6: a mapped member is limited only per peer). The limiter is its
+// own, not view_report's. A refused request gets no reply.
 type ViewCertServer struct {
 	engine  *ConsensusEngine
 	limiter *viewCertLimiter
@@ -98,6 +99,12 @@ func NewViewCertServer(e *ConsensusEngine, interval time.Duration) *ViewCertServ
 		return ViewCertGlobalRate(1)
 	}
 	return &ViewCertServer{engine: e, limiter: newViewCertLimiter(interval, global), logf: log.Debug}
+}
+
+// SetMemberMap tells the server which peers are mapped to a member; those
+// bypass the global limit G (draft 6). Call it before serving.
+func (s *ViewCertServer) SetMemberMap(isMember func(peer.ID) bool) {
+	s.limiter.isMember = isMember
 }
 
 // Serve is the handler for ViewCertNetwork.ServeViewCerts. It returns the
