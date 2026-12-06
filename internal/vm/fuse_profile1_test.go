@@ -1,8 +1,12 @@
 package vm
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 )
 
@@ -34,9 +38,46 @@ func TestFusionOffOnProfile1(t *testing.T) {
 			t.Fatalf("profile %d: ret %x err %v", profile, ret, err)
 		}
 		entry := GlobalCodeAnalysisCache.entry(hash)
-		fused := entry != nil && entry.fused != nil
-		if fused != (profile != 1) {
-			t.Fatalf("profile %d: fused view cached = %v", profile, fused)
+		if entry == nil {
+			t.Fatalf("profile %d: no cache entry", profile)
+		}
+		if (entry.fused != nil) != (profile != 1) || (entry.plain != nil) != (profile == 1) {
+			t.Fatalf("profile %d: fused view cached %v, plain view cached %v", profile, entry.fused != nil, entry.plain != nil)
+		}
+		if profile == 1 && !bytes.Equal(entry.plain, code) {
+			t.Fatalf("profile 1: plain view %x, want the code %x", entry.plain, code)
+		}
+
+		// A real 0x0c byte still fails as undefined, from a cached plain view
+		// on Profile 1 too (second call: cache hit).
+		raw := []byte{byte(PUSH1), 1, 0x0c, byte(STOP)}
+		for i := 0; i < 2; i++ {
+			if _, _, err := execHarnessCall(t, evm, ibs, raw, nil, 100_000, nil); err == nil {
+				t.Fatalf("profile %d: raw 0x0c succeeded", profile)
+			}
+		}
+	}
+}
+
+// BenchmarkLoopProfile1 is BenchmarkLoopFused with fusion switched off the
+// way a Profile-1 chain switches it off: analysis cache present, plain view.
+func BenchmarkLoopProfile1(b *testing.B) {
+	saved := GlobalCodeAnalysisCache
+	GlobalCodeAnalysisCache = NewCodeAnalysisCache(16)
+	defer func() { GlobalCodeAnalysisCache = saved }()
+	evm, ibs := benchEVM(b, Config{})
+	evm.interpreter.(*EVMInterpreter).noFuse = true
+	caller := types.HexToAddress("0x7000000000000000000000000000000000000007")
+	target := types.HexToAddress("0x8000000000000000000000000000000000000008")
+	ibs.CreateAccount(caller, false)
+	ibs.CreateAccount(target, true)
+	ibs.SetCode(target, benchLoopCode(10000))
+	ibs.PrepareAccessList(caller, nil, ActivePrecompiles(evm.ChainRules()), nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := evm.Call(AccountRef(caller), target, nil, 10_000_000, uint256.NewInt(0), false); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
