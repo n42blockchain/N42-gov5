@@ -2785,12 +2785,16 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 }
 
 // raiseCP1StartView starts the pacemaker of a datadir initialised from a
-// snapshot bundle at max(q + 1, floor), where q is the bundle's anchor QC
-// view and floor the AM43 floor known before recovery (journal or operator).
-// A wiped key may have signed anything at or below q before the wipe;
-// starting at the engine's default view 1 made it announce that view with
-// a second, possibly different Timeout. Raising the view before
-// RestoreState keeps every guard restored afterwards intact.
+// snapshot bundle at q + 1, where q is the bundle's anchor QC view. A wiped
+// key may have signed anything at or below q before the wipe; starting at
+// the engine's default view 1 made it announce that view with a second,
+// possibly different Timeout. The AM43 floor is deliberately not part of
+// the start view: it bars votes and proposals, not Timeouts, and the
+// member's Timeouts for the views between q and its floor are what a
+// quorum with one member down needs to leave the live view (mxb3 Q4:
+// starting at floor 248 while the set sat in 240 stalled the chain).
+// Raising the view before RestoreState keeps every guard restored
+// afterwards intact.
 func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 	var (
 		q     uint64
@@ -2806,14 +2810,7 @@ func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 	if !fromQ || q == math.MaxUint64 {
 		return nil
 	}
-	start := ViewNumber(q + 1)
-	if !state.VoteFloorPending && state.VoteFloor > start {
-		start = state.VoteFloor
-	}
-	if s.operatorVoteFloor != nil && *s.operatorVoteFloor > start {
-		start = *s.operatorVoteFloor
-	}
-	if start > state.View {
+	if start := ViewNumber(q + 1); start > state.View {
 		log.Warn("hotstuff: CP1 snapshot start, pacemaker starts above the anchor",
 			"view", start, "persistedView", state.View, "q", q)
 		state.View = start
