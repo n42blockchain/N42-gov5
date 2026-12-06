@@ -11,6 +11,7 @@ package hotstuff
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -2003,18 +2004,33 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	}
 
 	// Verify the TC and its embedded high_qc before acting on it.
-	if err := e.verifyTCWithSet(tc, e.resolveQCValidatorSet(tc.View, len(tc.Signers))); err != nil {
-		log.Debug("ignoring piggybacked TC with invalid signature", "tcView", tc.View, "err", err)
-		return nil
-	}
-	if err := e.verifyEmbeddedQC(&tc.HighQC); err != nil {
-		log.Debug("ignoring piggybacked TC with invalid high_qc", "tcView", tc.View, "err", err)
+	if err := e.verifySyncInfoTC(tc); err != nil {
+		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
 		return nil
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",
 		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
+	return e.syncInfoTCJump(tc, targetView)
+}
 
+// verifySyncInfoTC verifies a TC that arrived without a signed carrier
+// (SyncInfo, view_cert): the TC aggregate against the set that signed it,
+// then its embedded high_qc in either domain. Caller must hold e.mu.
+func (e *ConsensusEngine) verifySyncInfoTC(tc *TimeoutCertificate) error {
+	if err := e.verifyTCWithSet(tc, e.resolveQCValidatorSet(tc.View, len(tc.Signers))); err != nil {
+		return fmt.Errorf("invalid TC signature: %w", err)
+	}
+	if err := e.verifyEmbeddedQC(&tc.HighQC); err != nil {
+		return fmt.Errorf("invalid TC high_qc: %w", err)
+	}
+	return nil
+}
+
+// syncInfoTCJump adopts a TC verified by verifySyncInfoTC and moves to
+// targetView = viewAfterTC(tc.View) > the current view: the TC becomes the
+// highest TC, its high_qc raises the lock. Caller must hold e.mu.
+func (e *ConsensusEngine) syncInfoTCJump(tc *TimeoutCertificate, targetView ViewNumber) error {
 	e.roundState.UpdateHighestTC(tc)
 	e.roundState.UpdateLockedQC(&tc.HighQC)
 	// AM33: a TC, including one adopted from SyncInfo, never resets the
@@ -2027,33 +2043,41 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 }
 
 func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (bool, error) {
-	currentView := e.roundState.CurrentView()
-
 	qc := extractQCFromMessage(msg)
 	if qc == nil || qc.View == 0 {
 		return false, nil
 	}
-
-	// Verify QC in the domain its carrier implies: a Decide carries a
-	// CommitQC (commit domain), a PrepareQC message a PrepareQC (vote
-	// domain). A proposal's JustifyQC, a timeout's and a NewView's high QC
-	// are the sender's lock, which may be a CommitQC adopted from a Decide:
-	// those verify in either domain, as every embedded QC does
-	// (verifyEmbeddedQC). v1.3.1 G2(e): checking them only in the vote
-	// domain dropped a valid commit-domain QC and the jump with it.
-	var verifyErr error
-	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
-	switch msg.Type {
-	case MsgDecide:
-		verifyErr = e.verifyCommitQCWithSet(qc, vs)
-	case MsgPrepareQC:
-		verifyErr = e.verifyQCWithSet(qc, vs)
-	default:
-		verifyErr = e.verifyQCAnyDomainWithSet(qc, vs)
-	}
-	if verifyErr != nil {
+	if e.verifyJumpQC(qc, msg.Type) != nil {
 		return false, nil
 	}
+	return e.qcViewJump(qc)
+}
+
+// verifyJumpQC verifies a QC in the domain its carrier implies: a Decide
+// carries a CommitQC (commit domain), a PrepareQC message a PrepareQC (vote
+// domain). A proposal's JustifyQC, a timeout's and a NewView's high QC are
+// the sender's lock, which may be a CommitQC adopted from a Decide: those
+// verify in either domain, as every embedded QC does (verifyEmbeddedQC).
+// v1.3.1 G2(e): checking them only in the vote domain dropped a valid
+// commit-domain QC and the jump with it. Caller must hold e.mu.
+func (e *ConsensusEngine) verifyJumpQC(qc *QuorumCertificate, carrier ConsensusMsgType) error {
+	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
+	switch carrier {
+	case MsgDecide:
+		return e.verifyCommitQCWithSet(qc, vs)
+	case MsgPrepareQC:
+		return e.verifyQCWithSet(qc, vs)
+	default:
+		return e.verifyQCAnyDomainWithSet(qc, vs)
+	}
+}
+
+// qcViewJump moves to qc.View + 1 on a QC its caller verified (as
+// tryQCViewJump does): lock on it, request sync, advance; a QC that does
+// not move the view only raises the lock. It reports whether the view
+// moved. Caller must hold e.mu.
+func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate) (bool, error) {
+	currentView := e.roundState.CurrentView()
 
 	// A QC only proves the network reached qc.View, so the highest view it
 	// can justify advancing to is qc.View+1. Do NOT bump to msgView: this
