@@ -105,7 +105,7 @@ func TestViewCertMxb3CaseN(t *testing.T) {
 	clock := &vcClock{}
 	net := &vcEngineNet{vcNet: newVCNet(clock, "m0", "m1", "m2"), servers: map[peer.ID]*ViewCertServer{}}
 	for i := 0; i < 3; i++ {
-		srv := NewViewCertServer(engines[i], time.Second, func(peer.ID) bool { return true })
+		srv := NewViewCertServer(engines[i], time.Second)
 		srv.limiter.now = func() time.Time { return time.Unix(1000, 0).Add(clock.Now()) } // 1/s on the fake clock
 		net.servers[peer.ID([]byte{'m', byte('0' + i)})] = srv
 	}

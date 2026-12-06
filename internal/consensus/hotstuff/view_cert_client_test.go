@@ -540,8 +540,9 @@ func TestViewCertServiceWiring(t *testing.T) {
 	if net.served == nil {
 		t.Fatal("server not installed")
 	}
-	if _, ok := net.served(0, "stranger"); ok {
-		t.Fatal("server answered a non-member")
+	// Draft 5: an empty rotor (a node that just started) still answers.
+	if _, ok := net.served(0, "stranger"); !ok {
+		t.Fatal("server refused a peer it cannot map yet")
 	}
 	e.mu.Lock()
 	installed := e.viewCertObs != nil
@@ -614,5 +615,48 @@ func TestViewCertClientPeerSpacing(t *testing.T) {
 	clock.Advance(3 * time.Second)
 	if ts := net.askTimes()["m0"]; !sameTimes(ts, secs(0, 1.05, 2.1, 3.3)) {
 		t.Fatalf("m0 asked at %v after the view advanced, want the held ask dropped", ts)
+	}
+}
+
+// R3 (draft 5): every mapped member is asked, plus at most n unmapped
+// connected peers per ask step, rotating across steps; an empty member map
+// still asks.
+func TestViewCertClientAsksUnmappedPeersRotating(t *testing.T) {
+	setup := newTestSetup(t, 4) // n = 4
+	e, _ := vcAsker(t, setup, 5)
+	peers := []peer.ID{"m1", "u1", "u2", "u3", "u4", "u5", "u6"}
+	c, clock, net := vcClient(t, e, peers...)
+	c.SetMemberMap(func(p peer.ID) bool { return p == "m1" })
+	c.ownTimeout(5, timeoutCauseTimer, 60*time.Second)
+	clock.Advance(time.Second) // (b) ask 1
+	asked := map[peer.ID]int{}
+	for _, r := range net.requests() {
+		asked[r.pid]++
+	}
+	if asked["m1"] != 1 || len(asked) != 5 {
+		t.Fatalf("ask 1: %v, want m1 and 4 unmapped peers", asked)
+	}
+	clock.Advance(2 * time.Second) // (b) ask 2 at 3 s
+	asked = map[peer.ID]int{}
+	for _, r := range net.requests() {
+		asked[r.pid]++
+	}
+	for _, u := range []peer.ID{"u1", "u2", "u3", "u4", "u5", "u6"} {
+		if asked[u] == 0 {
+			t.Fatalf("after two asks %s was never asked: %v", u, asked)
+		}
+	}
+	if asked["m1"] != 2 {
+		t.Fatalf("m1 asked %d times in two asks, want 2", asked["m1"])
+	}
+
+	// No member mapped at all (just restarted): the peers are still asked.
+	e2, _ := vcAsker(t, setup, 5)
+	c2, clock2, net2 := vcClient(t, e2, "a", "b")
+	c2.SetMemberMap(func(peer.ID) bool { return false })
+	c2.ownTimeout(5, timeoutCauseTimer, 60*time.Second)
+	clock2.Advance(time.Second)
+	if n := len(net2.requests()); n != 2 {
+		t.Fatalf("empty member map: %d requests, want 2", n)
 	}
 }

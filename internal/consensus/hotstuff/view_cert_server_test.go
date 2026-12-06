@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -127,19 +128,21 @@ func TestViewCertServerTenureRanking(t *testing.T) {
 	}
 }
 
-func TestViewCertServerMembersAndRate(t *testing.T) {
+// Draft 5: any connected peer is answered, mapped or not; one reply per
+// peer per second; a refusal by either limit gets no reply.
+func TestViewCertServerAnyPeerAndRate(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
-	members := map[peer.ID]bool{"m1": true, "m2": true}
-	s := NewViewCertServer(e, time.Second, func(p peer.ID) bool { return members[p] })
+	s := NewViewCertServer(e, time.Second)
 	now := time.Unix(1000, 0)
 	s.limiter.now = func() time.Time { return now }
 
-	if _, ok := s.Serve(5, "stranger"); ok {
-		t.Fatal("a non-member was answered")
+	// An empty member map (a server that just started) still answers.
+	if body, ok := s.Serve(5, "stranger"); !ok || body == nil {
+		t.Fatal("an unmapped peer was not answered")
 	}
 	if body, ok := s.Serve(5, "m1"); !ok || body == nil {
-		t.Fatal("first member request not answered")
+		t.Fatal("first request not answered")
 	}
 	if _, ok := s.Serve(5, "m1"); ok {
 		t.Fatal("second request within a second answered")
@@ -163,9 +166,55 @@ func TestViewCertServerMembersAndRate(t *testing.T) {
 	if _, ok := NewViewReportServer(e, time.Second, nil).Serve(types.Hash{1}, "m1"); !ok {
 		t.Fatal("view_report limited by the view_cert limiter")
 	}
-	// A nil membership answers nobody.
-	if _, ok := NewViewCertServer(e, time.Second, nil).Serve(5, "m1"); ok {
-		t.Fatal("nil membership answered")
+}
+
+// R2 global bound: at most G = 2(n-1)+8 replies per second in total (14 at
+// n = 4); a refusal by the global limit does not use up the peer's slot.
+func TestViewCertServerGlobalBound(t *testing.T) {
+	if ViewCertGlobalRate(4) != 14 || ViewCertGlobalRate(7) != 20 {
+		t.Fatalf("G(4) = %d, G(7) = %d, want 14, 20", ViewCertGlobalRate(4), ViewCertGlobalRate(7))
+	}
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	s := NewViewCertServer(e, time.Second)
+	now := time.Unix(1000, 0)
+	s.limiter.now = func() time.Time { return now }
+	served := 0
+	for i := 0; i < 40; i++ {
+		if _, ok := s.Serve(5, peer.ID(fmt.Sprintf("p%02d", i))); ok {
+			served++
+		}
+	}
+	if served != 14 {
+		t.Fatalf("served %d of 40 distinct peers in one second, want G = 14", served)
+	}
+	// p20 was refused by the global limit only: it is answered once the
+	// window moves, without waiting for a per-peer second of its own.
+	now = now.Add(time.Second)
+	if _, ok := s.Serve(5, "p20"); !ok {
+		t.Fatal("a globally refused peer is still blocked after the window")
+	}
+}
+
+// The per-peer map is bounded; a full map never forces a refusal the two
+// limits would not make (entries older than the interval are pruned).
+func TestViewCertServerBoundedMap(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	s := NewViewCertServer(e, time.Second)
+	s.limiter.cap = 16
+	now := time.Unix(1000, 0)
+	s.limiter.now = func() time.Time { return now }
+	for round := 0; round < 10; round++ {
+		for i := 0; i < 14; i++ {
+			if _, ok := s.Serve(5, peer.ID(fmt.Sprintf("r%d-%d", round, i))); !ok {
+				t.Fatalf("round %d peer %d refused with the map at %d", round, i, len(s.limiter.peers))
+			}
+		}
+		if n := len(s.limiter.peers); n > 16 {
+			t.Fatalf("map grew to %d over its cap 16", n)
+		}
+		now = now.Add(time.Second)
 	}
 }
 
