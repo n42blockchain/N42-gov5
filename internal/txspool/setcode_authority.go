@@ -23,10 +23,12 @@
 package txspool
 
 import (
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -160,4 +162,120 @@ func (pool *TxsPool) isDelegated(addr types.Address) bool {
 		return false
 	}
 	return acc.CodeHash != emptyCodeHash && acc.CodeHash != (types.Hash{})
+}
+
+// hasCode reports whether addr has any non-empty code in the pool's current
+// state: a contract or an EIP-7702 delegation designator.
+func (pool *TxsPool) hasCode(addr types.Address) bool {
+	return pool.isDelegated(addr)
+}
+
+// maxAuthorityScanLag bounds how many blocks past the old head the reset
+// reads bodies of to find new authorities; a longer lag falls back to a full
+// sweep rather than reading every intermediate body.
+const maxAuthorityScanLag = 4
+
+// newBlockAuthorities returns the authorities of the SetCode transactions in
+// the blocks that became canonical between oldBlock and newBlock, for the
+// Profile 1 code eviction. fullSweep is true when the first reset has not yet
+// swept the whole pool, or the new blocks cannot be enumerated cheaply.
+// Off Profile 1 it returns (nil, false).
+func (pool *TxsPool) newBlockAuthorities(oldBlock, newBlock block.IBlock) (map[types.Address]struct{}, bool) {
+	if !pool.chainconfig.IsProfile1() {
+		return nil, false
+	}
+	fullSweep := !pool.codeSwept
+	out := make(map[types.Address]struct{})
+	collect := func(b block.IBlock) {
+		if b == nil || b.Body() == nil {
+			return
+		}
+		for _, tx := range b.Body().Transactions() {
+			if tx.Type() != transaction.SetCodeTxType {
+				continue
+			}
+			for _, a := range setCodeAuthorities(tx) {
+				out[a] = struct{}{}
+			}
+		}
+	}
+	collect(newBlock)
+	if oldBlock == nil || newBlock.ParentHash() == oldBlock.Hash() || oldBlock.Hash() == newBlock.Hash() {
+		return out, fullSweep
+	}
+	// Lagging or reorged head: walk the new branch down to the old head.
+	oldNum, e1 := requireBlockNumber(oldBlock, "")
+	newNum, e2 := requireBlockNumber(newBlock, "")
+	if e1 != nil || e2 != nil || newNum.Uint64() <= oldNum.Uint64() ||
+		newNum.Uint64()-oldNum.Uint64() > maxAuthorityScanLag {
+		return out, true
+	}
+	cur := newBlock
+	for cur.Hash() != oldBlock.Hash() {
+		n, err := requireBlockNumber(cur, "")
+		if err != nil || n.Uint64() <= oldNum.Uint64() {
+			return out, true // not a linear extension (reorg)
+		}
+		parent, _ := pool.bc.GetBlockByHash(cur.ParentHash())
+		if parent == nil {
+			return out, true
+		}
+		if parent.Hash() != oldBlock.Hash() {
+			collect(parent)
+		}
+		cur = parent
+	}
+	return out, fullSweep
+}
+
+// evictCodeSenders removes every pooled transaction (pending and queued) of
+// an account that has code in the new canonical state. The candidates are
+// authorities of SetCode txs in the newly applied blocks, or every pooled
+// sender on the first reset / when the new blocks could not be enumerated.
+// Caller holds pool.mu; Profile 1 only.
+func (pool *TxsPool) evictCodeSenders(authorities map[types.Address]struct{}, fullSweep bool) {
+	if !pool.chainconfig.IsProfile1() {
+		return
+	}
+	var cands []types.Address
+	if fullSweep {
+		pool.codeSwept = true
+		seen := make(map[types.Address]struct{}, len(pool.pending)+len(pool.queue))
+		for a := range pool.pending {
+			seen[a] = struct{}{}
+		}
+		for a := range pool.queue {
+			seen[a] = struct{}{}
+		}
+		for a := range authorities {
+			seen[a] = struct{}{}
+		}
+		for a := range seen {
+			cands = append(cands, a)
+		}
+	} else {
+		for a := range authorities {
+			cands = append(cands, a)
+		}
+	}
+	for _, addr := range cands {
+		var hashes []types.Hash
+		if l := pool.pending[addr]; l != nil {
+			for _, tx := range l.Flatten() {
+				hashes = append(hashes, tx.Hash())
+			}
+		}
+		if l := pool.queue[addr]; l != nil {
+			for _, tx := range l.Flatten() {
+				hashes = append(hashes, tx.Hash())
+			}
+		}
+		if len(hashes) == 0 || !pool.hasCode(addr) {
+			continue
+		}
+		for _, h := range hashes {
+			pool.removeTx(h, true)
+		}
+		log.Debug("Evicted pooled transactions of account with code", "addr", addr, "count", len(hashes))
+	}
 }
