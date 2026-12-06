@@ -149,7 +149,7 @@ func (r *Router) APIs() []jsonrpc.API {
 			},
 			jsonrpc.API{
 				Namespace: "eth",
-				Service:   filters.NewFilterAPI(r.api, 5*time.Minute),
+				Service:   filters.NewFilterAPIWithLimit(r.api, 5*time.Minute, r.api.rpcMaxFilters),
 			},
 		)
 	}

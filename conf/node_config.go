@@ -41,6 +41,11 @@ type NodeConfig struct {
 	HTTPApi        string `json:"http_api" yaml:"http_api"`
 	HTTPCors       string `json:"http_cors" yaml:"http_cors"`
 
+	// RPCMaxFilters caps the polling filters (eth_newFilter,
+	// eth_newBlockFilter, eth_newPendingTransactionFilter) installed at
+	// once. Zero keeps the default of 10000.
+	RPCMaxFilters int `json:"rpc_max_filters,omitempty" yaml:"rpc_max_filters,omitempty"`
+
 	WS               bool   `json:"ws" yaml:"ws" `
 	WSHost           string `json:"ws_host" yaml:"ws_host" `
 	WSPort           string `json:"ws_port" yaml:"ws_port"`

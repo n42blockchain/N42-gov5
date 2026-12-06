@@ -42,18 +42,37 @@ type FilterAPI struct {
 	events    *EventSystem
 	filtersMu sync.Mutex
 	filters   map[jsonrpc.ID]*filter
+	reserved  int // slots taken by creates that are still subscribing
+	max       int // cap on len(filters)+reserved
 	timeout   time.Duration
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
 
-// NewFilterAPI returns a new FilterAPI instance.
+// DefaultMaxFilters is the default cap on installed polling filters
+// (eth_newFilter, eth_newBlockFilter, eth_newPendingTransactionFilter).
+const DefaultMaxFilters = 10000
+
+// ErrTooManyFilters is returned by a filter create call when the cap is reached.
+var ErrTooManyFilters = errors.New("too many filters installed, uninstall some or wait for them to expire")
+
+// NewFilterAPI returns a new FilterAPI instance with the default filter cap.
 func NewFilterAPI(api Api, timeout time.Duration) *FilterAPI {
+	return NewFilterAPIWithLimit(api, timeout, DefaultMaxFilters)
+}
+
+// NewFilterAPIWithLimit returns a new FilterAPI that holds at most maxFilters
+// polling filters at a time; maxFilters <= 0 means DefaultMaxFilters.
+func NewFilterAPIWithLimit(api Api, timeout time.Duration, maxFilters int) *FilterAPI {
+	if maxFilters <= 0 {
+		maxFilters = DefaultMaxFilters
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	filterAPI := &FilterAPI{
 		api:     api,
 		events:  NewEventSystem(api),
 		filters: make(map[jsonrpc.ID]*filter),
+		max:     maxFilters,
 		timeout: timeout,
 		ctx:     ctx,
 		cancel:  cancel,
@@ -66,6 +85,34 @@ func NewFilterAPI(api Api, timeout time.Duration) *FilterAPI {
 // Close stops the timeout loop and releases resources.
 func (filterApi *FilterAPI) Close() {
 	filterApi.cancel()
+}
+
+// reserveSlot takes a filter slot before a create subscribes, so a create
+// at the cap fails without creating anything. The caller must either
+// installReserved the filter or releaseSlot.
+func (filterApi *FilterAPI) reserveSlot() error {
+	filterApi.filtersMu.Lock()
+	defer filterApi.filtersMu.Unlock()
+	if len(filterApi.filters)+filterApi.reserved >= filterApi.max {
+		return ErrTooManyFilters
+	}
+	filterApi.reserved++
+	return nil
+}
+
+// releaseSlot gives back a slot whose create failed.
+func (filterApi *FilterAPI) releaseSlot() {
+	filterApi.filtersMu.Lock()
+	filterApi.reserved--
+	filterApi.filtersMu.Unlock()
+}
+
+// installReserved turns a reserved slot into the installed filter f.
+func (filterApi *FilterAPI) installReserved(id jsonrpc.ID, f *filter) {
+	filterApi.filtersMu.Lock()
+	filterApi.reserved--
+	filterApi.filters[id] = f
+	filterApi.filtersMu.Unlock()
 }
 
 // timeoutLoop runs at the interval set by 'timeout' and deletes filters
@@ -107,15 +154,16 @@ func (filterApi *FilterAPI) timeoutLoop(timeout time.Duration) {
 //
 // It is part of the filter package because this filter can be used through the
 // `eth_getFilterChanges` polling method that is also used for log filters.
-func (filterApi *FilterAPI) NewPendingTransactionFilter() jsonrpc.ID {
+func (filterApi *FilterAPI) NewPendingTransactionFilter() (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	var (
 		pendingTxs   = make(chan []types.Hash)
 		pendingTxSub = filterApi.events.SubscribePendingTxs(pendingTxs)
 	)
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[pendingTxSub.ID] = &filter{typ: PendingTransactionsSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: pendingTxSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(pendingTxSub.ID, &filter{typ: PendingTransactionsSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: pendingTxSub})
 
 	go func() {
 		defer deferRecover("NewPendingTransactionFilter")
@@ -136,7 +184,7 @@ func (filterApi *FilterAPI) NewPendingTransactionFilter() jsonrpc.ID {
 		}
 	}()
 
-	return pendingTxSub.ID
+	return pendingTxSub.ID, nil
 }
 
 // NewPendingTransactions creates a subscription that is triggered each time a transaction
@@ -180,15 +228,16 @@ func (filterApi *FilterAPI) NewPendingTransactions(ctx context.Context) (*jsonrp
 
 // NewBlockFilter creates a filter that fetches blocks that are imported into the chain.
 // It is part of the filter package since polling goes with eth_getFilterChanges.
-func (filterApi *FilterAPI) NewBlockFilter() jsonrpc.ID {
+func (filterApi *FilterAPI) NewBlockFilter() (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	var (
 		headers   = make(chan block.IHeader)
 		headerSub = filterApi.events.SubscribeNewHeads(headers)
 	)
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[headerSub.ID] = &filter{typ: BlocksSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: headerSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(headerSub.ID, &filter{typ: BlocksSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: headerSub})
 
 	go func() {
 		defer deferRecover("NewBlockFilter")
@@ -209,7 +258,7 @@ func (filterApi *FilterAPI) NewBlockFilter() jsonrpc.ID {
 		}
 	}()
 
-	return headerSub.ID
+	return headerSub.ID, nil
 }
 
 // NewHeads send a notification each time a new (header) block is appended to the chain.
@@ -296,15 +345,17 @@ func (filterApi *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*jso
 //
 // In case "fromBlock" > "toBlock" an error is returned.
 func (filterApi *FilterAPI) NewFilter(crit FilterCriteria) (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	logs := make(chan []*block.Log)
 	logsSub, err := filterApi.events.SubscribeLogs(crit, logs)
 	if err != nil {
+		filterApi.releaseSlot()
 		return "", err
 	}
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[logsSub.ID] = &filter{typ: LogsSubscription, crit: crit, deadline: time.NewTimer(filterApi.timeout), logs: make([]*block.Log, 0), s: logsSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(logsSub.ID, &filter{typ: LogsSubscription, crit: crit, deadline: time.NewTimer(filterApi.timeout), logs: make([]*block.Log, 0), s: logsSub})
 
 	go func() {
 		defer deferRecover("NewFilter")
