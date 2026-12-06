@@ -165,6 +165,16 @@ type BlockChain struct {
 	catchUpDeferHistoryOn atomic.Bool
 	catchUpHistDeferEnd   atomic.Int64 // unix nanos of the last deferral release
 
+	// commitSeq numbers CommitToCanonicalWith transactions in MDBX commit
+	// order (assigned inside the write transaction, under the writer lock).
+	// commitPublishMu guards commitPublished, the newest sequence whose
+	// block was published as currentBlock, so commits running on different
+	// goroutines publish their head in commit order: a slower, older commit
+	// can no longer overwrite a newer committed head in memory.
+	commitSeq       atomic.Uint64
+	commitPublishMu sync.Mutex
+	commitPublished uint64
+
 	// commitLogsCh queues committed blocks for their log events (HotStuff
 	// only, see commit_logs.go); nil elsewhere.
 	commitLogsCh chan commitLogsJob

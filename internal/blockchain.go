@@ -1422,6 +1422,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var notify bool
 	var committedBlk *block.Block
 	var prevCommitted uint64
+	var seq uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
 	// writing one TxLookup row per transaction) are what set the block cycle at
@@ -1684,6 +1685,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		if hn != nil && *hn < committedNumber {
 			prevCommitted = *hn
 		}
+		seq = bc.commitSeq.Add(1)
 		if inTx != nil {
 			if herr := inTx(tx); herr != nil {
 				log.Warn("commit-to-canonical: in-transaction hook failed",
@@ -1696,8 +1698,16 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		return err
 	}
 	if committedBlk != nil {
-		bc.currentBlock.Store(committedBlk)
-		n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		// CommitToCanonical runs on several goroutines (HotStuff's decide
+		// paths). Publish in commit order: a commit that lost the race to
+		// a newer one must not move the in-memory head back.
+		bc.commitPublishMu.Lock()
+		if seq > bc.commitPublished {
+			bc.commitPublished = seq
+			bc.currentBlock.Store(committedBlk)
+			n42HeadNumberGauge.Set(committedBlk.Number64().Uint64())
+		}
+		bc.commitPublishMu.Unlock()
 		bc.queueCommitLogs(prevCommitted, committedNumber, hash)
 	}
 	// lock: waiting for MDBX's single writer. body: the closure. The remainder
