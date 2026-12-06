@@ -20,7 +20,7 @@ import (
 	"testing"
 )
 
-const viewCertVectorsSHA256 = "2a01403014be9d591fb9306c2b21e2fd0c457918f3c109090044d0a3ab2a8e10"
+const viewCertVectorsSHA256 = "b66f3ee95130f6770765b68a7117d1549b298a40970e43158dffd444fed8a24e"
 
 type viewCertWireCase struct {
 	Body   string  `json:"body"`
@@ -129,7 +129,7 @@ func TestViewCertVectorsWire(t *testing.T) {
 			}
 		}
 	}
-	if checked != 15 {
-		t.Fatalf("checked %d wire cases, want 15", checked)
+	if checked != 16 {
+		t.Fatalf("checked %d wire cases, want 16", checked)
 	}
 }

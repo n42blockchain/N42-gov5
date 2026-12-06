@@ -233,7 +233,7 @@ func loadV14Fixture(t *testing.T) *v14Fixture {
 
 // v14VectorsSHA256 is the sha256 of testdata/v14_draft_vectors.json as
 // adopted (schema 5, check ids; rs 958515a15).
-const v14VectorsSHA256 = "63afa7364cf3591a359bb06c34ef9bc218a63e0e5ef97fb467baee9db2498b20"
+const v14VectorsSHA256 = "2619aac979419f89f918d56e6e6099863c81007a43c77b2363407219c53abeaf"
 
 func v14Signers(idx ...int) []bool {
 	out := make([]bool, 4)
@@ -568,22 +568,23 @@ func TestV14DraftViewReport(t *testing.T) {
 	var zero types.Hash
 
 	signed := map[string]v14ReportExpect{
-		"accept_qc":                           {signer: 2, member: 2, vm: 41, kind: 1, cert: qc40},
-		"refuse_other_member":                 {signer: 1, member: 2, vm: 41, kind: 1, cert: qc40},
-		"refuse_swapped_cert":                 {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b, sigCert: qc40},
-		"refuse_low_qc":                       {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b},
-		"accept_tc":                           {signer: 1, member: 1, vm: 41, kind: 3, cert: tc40},
-		"refuse_tc_relabelled_as_qc":          {signer: 1, member: 1, vm: 41, kind: 1, cert: tc40, sigKind: 3},
-		"refuse_tc_view_0":                    {signer: 3, member: 3, vm: 1, kind: 3, cert: tc0g},
-		"refuse_low_tc":                       {signer: 1, member: 1, vm: 41, kind: 3, cert: tc39},
-		"accept_genesis_qc":                   {signer: 0, member: 0, vm: 0, kind: 1, cert: genesis},
-		"refuse_genesis_qc_v_m_2":             {signer: 0, member: 0, vm: 2, kind: 1, cert: genesis},
-		"accept_tc_with_genesis_high_qc":      {signer: 3, member: 3, vm: 4, kind: 3, cert: tc3g},
-		"accept_commit_qc_with_changes_hash":  {signer: 3, member: 3, vm: 41, kind: 2, changes: changes40, cert: commit40},
-		"refuse_commit_qc_wrong_changes_hash": {signer: 3, member: 3, vm: 41, kind: 2, changes: v14Keccak("n42-v14-vector-other-changes"), cert: commit40},
-		"refuse_kind1_nonzero_changes_hash":   {signer: 2, member: 2, vm: 41, kind: 1, changes: changes40, cert: qc40},
-		"refuse_unknown_kind":                 {signer: 2, member: 2, vm: 41, kind: 4, cert: qc40},
-		"refuse_unknown_kind_5":               {signer: 2, member: 2, vm: 41, kind: 5, cert: qc40},
+		"accept_qc":                                      {signer: 2, member: 2, vm: 41, kind: 1, cert: qc40},
+		"refuse_other_member":                            {signer: 1, member: 2, vm: 41, kind: 1, cert: qc40},
+		"refuse_swapped_cert":                            {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b, sigCert: qc40},
+		"refuse_low_qc":                                  {signer: 2, member: 2, vm: 41, kind: 1, cert: qc39b},
+		"accept_tc":                                      {signer: 1, member: 1, vm: 41, kind: 3, cert: tc40},
+		"refuse_tc_relabelled_as_qc":                     {signer: 1, member: 1, vm: 41, kind: 1, cert: tc40, sigKind: 3},
+		"refuse_tc_view_0":                               {signer: 3, member: 3, vm: 1, kind: 3, cert: tc0g},
+		"refuse_low_tc":                                  {signer: 1, member: 1, vm: 41, kind: 3, cert: tc39},
+		"accept_genesis_qc":                              {signer: 0, member: 0, vm: 0, kind: 1, cert: genesis},
+		"refuse_genesis_qc_v_m_2":                        {signer: 0, member: 0, vm: 2, kind: 1, cert: genesis},
+		"accept_tc_with_genesis_high_qc":                 {signer: 3, member: 3, vm: 4, kind: 3, cert: tc3g},
+		"refuse_commit_qc_nonzero_changes_hash_v4":       {signer: 3, member: 3, vm: 41, kind: 2, changes: changes40, cert: commit40},
+		"refuse_tc_vote_high_qc_nonzero_changes_hash_v4": {signer: 1, member: 1, vm: 41, kind: 3, changes: changes40, cert: tc40},
+		"refuse_commit_qc_wrong_changes_hash":            {signer: 3, member: 3, vm: 41, kind: 2, changes: v14Keccak("n42-v14-vector-other-changes"), cert: commit40},
+		"refuse_kind1_nonzero_changes_hash":              {signer: 2, member: 2, vm: 41, kind: 1, changes: changes40, cert: qc40},
+		"refuse_unknown_kind":                            {signer: 2, member: 2, vm: 41, kind: 4, cert: qc40},
+		"refuse_unknown_kind_5":                          {signer: 2, member: 2, vm: 41, kind: 5, cert: qc40},
 	}
 	// Kind 4 (JC): m = 2, v_m 41, f + 1 = 2 at n = 4. The canonical ones
 	// come from gov5's FormJC + EncodeJC; the refusals that no canonical

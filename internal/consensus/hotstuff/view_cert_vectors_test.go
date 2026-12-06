@@ -29,7 +29,7 @@ import (
 )
 
 // viewCertVectorsSHA256 pins testdata/view_cert_vectors.json.
-const viewCertVectorsSHA256 = "2a01403014be9d591fb9306c2b21e2fd0c457918f3c109090044d0a3ab2a8e10"
+const viewCertVectorsSHA256 = "b66f3ee95130f6770765b68a7117d1549b298a40970e43158dffd444fed8a24e"
 
 type vcvResult struct {
 	Accept      *bool   `json:"accept"`
@@ -224,10 +224,10 @@ func TestViewCertVectorsResponses(t *testing.T) {
 	setup := vcvSetup(t, f)
 	accepted, refused, undecoded := 0, 0, 0
 	defer func() {
-		// Every body case of the file was replayed: 5 accepted, 4 refused at
+		// Every body case of the file was replayed: 5 accepted, 5 refused at
 		// verification, 9 refused at decoding.
-		if accepted != 5 || refused != 4 || undecoded != 9 {
-			t.Errorf("replayed %d accepted, %d verify refusals, %d decode refusals; want 5, 4, 9", accepted, refused, undecoded)
+		if accepted != 5 || refused != 5 || undecoded != 9 {
+			t.Errorf("replayed %d accepted, %d verify refusals, %d decode refusals; want 5, 5, 9", accepted, refused, undecoded)
 		}
 	}()
 	for _, name := range vcvSorted(f.Responses) {
