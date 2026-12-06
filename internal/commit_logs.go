@@ -45,6 +45,10 @@ import (
 //     blocks only this goroutine (the event hub delivers outside its lock).
 //     The blocks committed meanwhile are announced by the next walk once the
 //     send returns (subject to the span cap).
+//   - A committed block whose receipts cannot be read (GetReceipts returns
+//     nothing for a block with transactions, a non-canonical hash, or a
+//     missing body) is skipped with a Warn and counted in
+//     chain_commit_logs_unreadable_blocks.
 //   - Committed blocks are final: no RemovedLogsEvent is ever sent on
 //     HotStuff, so log subscribers never see removed: true.
 //   - Nothing is replayed across a restart: the announcer starts at the
@@ -58,7 +62,10 @@ import (
 // the announcer remembers.
 const commitLogsMaxSpan = 4096
 
-var commitLogsDropped = prometheus.GetOrCreateCounter("chain_commit_logs_dropped_blocks")
+var (
+	commitLogsDropped    = prometheus.GetOrCreateCounter("chain_commit_logs_dropped_blocks")
+	commitLogsUnreadable = prometheus.GetOrCreateCounter("chain_commit_logs_unreadable_blocks")
+)
 
 // LogsEventAtCommit reports whether a chain driven by engine announces logs
 // when a block is committed (CommitToCanonicalWith) instead of when it is
@@ -210,11 +217,23 @@ func (a *commitLogsAnnouncer) announce() {
 }
 
 // blockLogs returns the logs of committed block (num, hash) from its stored
-// receipts.
+// receipts. A block with transactions whose receipts read back empty is
+// counted and warned about rather than silently skipped.
 func (a *commitLogsAnnouncer) blockLogs(num uint64, hash types.Hash) []*block.Log {
-	receipts, err := a.bc.GetReceipts(hash)
+	bc := a.bc
+	receipts, err := bc.GetReceipts(hash)
 	if err != nil {
-		log.Warn("commit logs: reading receipts failed", "number", num, "hash", hash, "err", err)
+		commitLogsUnreadable.Inc()
+		log.Warn("commit logs: reading receipts failed; block's logs not announced", "number", num, "hash", hash, "err", err)
+		return nil
+	}
+	if receipts == nil {
+		blk, _ := bc.GetBlockByHash(hash)
+		if blk == nil || len(blk.Transactions()) > 0 {
+			commitLogsUnreadable.Inc()
+			log.Warn("commit logs: no receipts for a committed block (non-canonical, missing body or receipts); block's logs not announced",
+				"number", num, "hash", hash)
+		}
 		return nil
 	}
 	var logs []*block.Log

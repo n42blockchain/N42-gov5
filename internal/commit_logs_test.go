@@ -16,7 +16,12 @@ func logCreate(topic types.Hash) []byte {
 	return append(code, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00)
 }
 
-var commitLogsTopic = types.HexToHash("0xc0331700000000000000000000000000000000000000000000000000000000aa")
+// commitLogsTopicFor is a log topic of the test's own: events of another
+// test's chain on the shared global feed (a late announcer, -count>1,
+// -shuffle) never match it.
+func commitLogsTopicFor(t *testing.T) types.Hash {
+	return types.BytesToHash([]byte("commit-logs/" + t.Name()))
+}
 
 // commitLogsBlocks collects the block numbers of NewLogsEvents carrying
 // topic, one entry per event, until quiet for d.
@@ -65,7 +70,7 @@ func wantAscending(t *testing.T, got []uint64, first, last uint64) {
 // then exactly one event per block, ascending, for a catch-up commit that
 // makes several blocks canonical at once.
 func TestCommitLogsProfile1(t *testing.T) {
-	topic := commitLogsTopic
+	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
 	if !LogsEventAtCommit(c.Chain.engine) || !c.Chain.canonicalByCommitOnly() {
 		t.Fatal("profile-1 chain does not announce logs at commit")
@@ -95,7 +100,7 @@ func TestCommitLogsProfile1(t *testing.T) {
 // decide paths). Commits racing each other, in any order, still announce
 // every committed block exactly once, strictly ascending.
 func TestCommitLogsConcurrentCommitsAscending(t *testing.T) {
-	topic := commitLogsTopic
+	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
 	ch := commitLogsSubscribe(t, 256)
 
@@ -136,7 +141,7 @@ func TestCommitLogsConcurrentCommitsAscending(t *testing.T) {
 // on it while commits only wake it. Once the subscriber goes away, the next
 // walk announces what was committed meanwhile.
 func TestCommitLogsBlockedSubscriberDoesNotDelayCommits(t *testing.T) {
-	topic := commitLogsTopic
+	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
 
 	stuck := make(chan common.NewLogsEvent) // never read
@@ -166,5 +171,28 @@ func TestCommitLogsBlockedSubscriberDoesNotDelayCommits(t *testing.T) {
 		if got[i] != got[i-1]+1 {
 			t.Fatalf("announced %v: not consecutive ascending", got)
 		}
+	}
+}
+
+// A committed hash whose receipts read back as nothing is counted and
+// warned about, not skipped silently; an empty block is not.
+func TestCommitLogsUnreadableBlockCounted(t *testing.T) {
+	c := NewP1LogChainForTest(t)
+	c.Add()
+	c.Add()
+	c.CommitTip()
+	a := &commitLogsAnnouncer{bc: c.Chain}
+	before := commitLogsUnreadable.Get()
+	if logs := a.blockLogs(1, c.Blocks[0].Hash()); len(logs) != 0 {
+		t.Fatalf("empty block has logs %v", logs)
+	}
+	if got := commitLogsUnreadable.Get(); got != before {
+		t.Fatalf("empty committed block counted as unreadable (%d -> %d)", before, got)
+	}
+	if logs := a.blockLogs(99, types.Hash{0x99}); logs != nil {
+		t.Fatalf("unknown hash returned logs %v", logs)
+	}
+	if got := commitLogsUnreadable.Get(); got != before+1 {
+		t.Fatalf("unknown committed hash not counted (%d -> %d)", before, got)
 	}
 }
