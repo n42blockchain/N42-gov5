@@ -197,23 +197,30 @@ func TestViewCertServerGlobalBound(t *testing.T) {
 	}
 }
 
-// The per-peer map is bounded; a full map never forces a refusal the two
-// limits would not make (entries older than the interval are pruned).
+// The per-peer map is bounded by max(cap, 2G), at least R2's G + n; a full
+// map never forces a refusal the limits would not make (entries older than
+// the interval are pruned). Members (draft 6) use map entries but not G.
 func TestViewCertServerBoundedMap(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
 	s := NewViewCertServer(e, time.Second)
-	s.limiter.cap = 16
+	s.SetMemberMap(func(p peer.ID) bool { return strings.HasPrefix(string(p), "m") })
+	s.limiter.cap = 4 // below 2G: the G + n floor decides
+	bound := 2 * ViewCertGlobalRate(4)
 	now := time.Unix(1000, 0)
 	s.limiter.now = func() time.Time { return now }
 	for round := 0; round < 10; round++ {
-		for i := 0; i < 14; i++ {
-			if _, ok := s.Serve(5, peer.ID(fmt.Sprintf("r%d-%d", round, i))); !ok {
-				t.Fatalf("round %d peer %d refused with the map at %d", round, i, len(s.limiter.peers))
+		for i := 0; i < 14+3; i++ {
+			id := peer.ID(fmt.Sprintf("r%d-%d", round, i))
+			if i >= 14 {
+				id = peer.ID(fmt.Sprintf("m%d", i-14))
 			}
-		}
-		if n := len(s.limiter.peers); n > 16 {
-			t.Fatalf("map grew to %d over its cap 16", n)
+			if _, ok := s.Serve(5, id); !ok {
+				t.Fatalf("round %d peer %s refused with the map at %d", round, id, len(s.limiter.peers))
+			}
+			if n := len(s.limiter.peers); n > bound {
+				t.Fatalf("map grew to %d over its bound %d", n, bound)
+			}
 		}
 		now = now.Add(time.Second)
 	}
@@ -261,5 +268,53 @@ func TestViewCertServerLogsServes(t *testing.T) {
 				t.Fatalf("serve line %d lacks %q: %q", i, w, lines[i])
 			}
 		}
+	}
+}
+
+// Draft 6: strangers that use up G never starve a member. A peer mapped to
+// a member is limited only per peer, and its replies do not count toward G.
+func TestViewCertServerMembersBypassGlobal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	s := NewViewCertServer(e, time.Second)
+	members := map[peer.ID]bool{"m1": true, "m2": true, "m3": true}
+	s.SetMemberMap(func(p peer.ID) bool { return members[p] })
+	now := time.Unix(1000, 0)
+	s.limiter.now = func() time.Time { return now }
+	for sec := 0; sec < 3; sec++ {
+		served := 0
+		for i := 0; i < 40; i++ {
+			if _, ok := s.Serve(5, peer.ID(fmt.Sprintf("s%02d", i))); ok {
+				served++
+			}
+		}
+		if served != 14 {
+			t.Fatalf("second %d: served %d strangers, want G = 14", sec, served)
+		}
+		for m := range members {
+			if _, ok := s.Serve(5, m); !ok {
+				t.Fatalf("second %d: member %s refused with G used up by strangers", sec, m)
+			}
+			if _, ok := s.Serve(5, m); ok {
+				t.Fatalf("second %d: member %s served twice within the per-peer interval", sec, m)
+			}
+		}
+		now = now.Add(time.Second)
+	}
+	// Member replies do not consume G: with members served first, G strangers
+	// are still answered in the same second.
+	for m := range members {
+		if _, ok := s.Serve(5, m); !ok {
+			t.Fatalf("member %s refused", m)
+		}
+	}
+	served := 0
+	for i := 0; i < 40; i++ {
+		if _, ok := s.Serve(5, peer.ID(fmt.Sprintf("t%02d", i))); ok {
+			served++
+		}
+	}
+	if served != 14 {
+		t.Fatalf("served %d strangers after members, want G = 14", served)
 	}
 }
