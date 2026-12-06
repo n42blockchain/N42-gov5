@@ -617,6 +617,9 @@ type Service struct {
 	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
 	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
 	viewReportMinFloor ViewNumber
+	// viewCertArmAtStart: this start sends no AM42 announce (journal-less or
+	// CP1), so R3(a) arms at the start view (view_cert draft 7).
+	viewCertArmAtStart bool
 	voteStoreClose     sync.Once
 	engine             *HotStuff
 	p2p                P2PPublisher
@@ -1871,6 +1874,9 @@ func (s *Service) recoverState() error {
 	// AM43: no record at all is "no journal" (an unreadable or partial one
 	// already failed above or in openVoteStore, rule 5).
 	noJournal := state == nil
+	// Draft 7 R3(a): a start that sends no AM42 announce (journal-less or
+	// CP1) arms the view_cert start asks when the start view is set.
+	s.viewCertArmAtStart = noJournal
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
@@ -2812,6 +2818,7 @@ func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 	if !fromQ || q == math.MaxUint64 {
 		return nil
 	}
+	s.viewCertArmAtStart = true // CP1 start: R3(a) arms at the start view (draft 7)
 	if start := ViewNumber(q + 1); start > state.View {
 		log.Warn("hotstuff: CP1 snapshot start, pacemaker starts above the anchor",
 			"view", start, "persistedView", state.View, "q", q)
@@ -2868,6 +2875,9 @@ func (s *Service) startViewCerts() {
 	client.SetMemberMap(s.rotor.IsRegisteredPeer)
 	if !client.Start() {
 		return
+	}
+	if s.viewCertArmAtStart {
+		client.ArmStart()
 	}
 	s.wg.Add(1)
 	go func() {

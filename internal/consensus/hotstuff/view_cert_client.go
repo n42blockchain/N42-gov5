@@ -234,6 +234,21 @@ func (c *ViewCertClient) afterLocked(d time.Duration, f func()) {
 	})
 }
 
+// ArmStart arms R3(a) at the start view on a start that sends no AM42
+// announce (draft 7: journal-less or CP1): it asks each connected peer once,
+// and each peer that connects later, while the start view holds. A view
+// advance cancels it like any other ask.
+func (c *ViewCertClient) ArmStart() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.ctx == nil || c.view != c.startView || c.startAsk {
+		return
+	}
+	c.startAsk = true
+	gen, view := c.gen, c.startView
+	c.afterLocked(0, func() { c.startScan(gen, view) })
+}
+
 // viewEntered (engine observer, under e.mu): any later view cancels all.
 func (c *ViewCertClient) viewEntered(view ViewNumber) {
 	c.mu.Lock()
