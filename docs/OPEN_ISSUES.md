@@ -680,3 +680,27 @@ non-linear reorg, missing parent).**
 ## hash.DeriveShaETH does not match a reference ordered trie
 
 `hash.DeriveShaETH` (common/hash/mpt_trie.go:25) is documented as geth's canonical method but disagreed with a reference ordered trie on 2,213 of 3,000 random lists; it has no non-test callers. `hash.DeriveShaErigon` differs from the standard trie for elements that are empty or a single byte >= 0x80 (lcproof now refuses such elements before hashing). Owner: unassigned.
+
+## P256VERIFY (0x100) accepted inputs of the wrong length -- FIXED outright (2026-12-06)
+
+Before main 61cd9dfd, gov5 zero-padded P256VERIFY input shorter than 160 bytes
+and ignored bytes after 160. EIP-7951 (and revm, geth) return empty output for
+any length other than 160. Example triggers: a valid 160-byte input plus any
+trailing bytes, or a valid input whose last byte is 0x00 truncated to 159
+bytes; both returned 1 where every other client returns empty. Present at
+47dfc73a and every earlier pin.
+
+Ruling (coordinator, 2026-12-06): fixed outright, no activation height. Nobody
+re-executes chain-94 history: rs and n42-26 start from the CP1 state, gov5
+serves stored results, live blocks after the cutover run the same rule on all
+three clients, and the next replay re-executes everything with the fixed code.
+
+Residual: a gov5 resync of chain 94 from genesis with the fixed binary could
+differ at a block that called 0x100 with an input that is not 160 bytes long.
+None is known. A scan of the dry-run copy (HEIGHT 1..14,700,762, 35,077,424
+txs) found 0 top-level txs to 0x...0100. Internal calls are not covered; the
+next replay's hook must flag any call to 0x100 whose input length is not 160.
+
+Shared vectors: /data/n42-build/audit-notes/devnet/p256-length-v2/ (11 cases,
+sha256 4c45de7d...3568). Upstream suites through the P1 path: 2882/2882 after
+the fix (branch test/p1-precompile-vectors).
