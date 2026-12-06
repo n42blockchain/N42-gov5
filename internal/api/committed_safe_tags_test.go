@@ -7,6 +7,9 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/params"
 )
@@ -109,5 +112,31 @@ func TestSafeTagOtherChainsUnchanged(t *testing.T) {
 	api = &API{bc: ethel, chainConfig: cfg, engineOverlay: newEngineOverlay()}
 	if got := taggedNumber(t, api, jsonrpc.SafeBlockNumber); got != 1 {
 		t.Fatalf("forkchoice-tagged chain safe = %d, want 1", got)
+	}
+}
+
+// After a bundle start safe = finalized = the pivot P, never P - 1 (a
+// placeholder header below the snapshot), until the chain passes P + 1.
+func TestCommittedChainSafeIsPivotAfterBundleStart(t *testing.T) {
+	cfg := &params.ChainConfig{ChainID: big.NewInt(1)}
+	blocks := committedChain(t, cfg, 13)
+	const pivot = 10
+	db := memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteSnapshotPivot(tx, pivot, blocks[pivot+1].Hash())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Block P - 1 is resolvable here (a placeholder) and must still not be served.
+	stub := &commitChainStub{newPreciseChainStub(cfg, db, blocks[9:]...)}
+	api := &API{db: db, bc: stub, chainConfig: cfg, engineOverlay: newEngineOverlay()}
+
+	for _, step := range []struct{ head, want int64 }{{10, 10}, {11, 10}, {12, 11}, {13, 12}} {
+		stub.current = blocks[step.head]
+		for _, tag := range []jsonrpc.BlockNumber{jsonrpc.SafeBlockNumber, jsonrpc.FinalizedBlockNumber} {
+			if got := taggedNumber(t, api, tag); got != step.want {
+				t.Fatalf("head %d: %v = %d, want %d", step.head, tag, got, step.want)
+			}
+		}
 	}
 }
