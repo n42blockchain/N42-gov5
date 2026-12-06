@@ -635,3 +635,7 @@ Signing it through the keystore and submitting it is not. The path is
 Profile-1 self-sponsored refusal applies to it too.
 **Open: an API test that signs a type-4 via eth_sendTransaction and
 checks it is pooled, and refused when self-sponsored on Profile 1.**
+
+## hash.DeriveShaETH does not match a reference ordered trie
+
+`hash.DeriveShaETH` (common/hash/mpt_trie.go:25) is documented as geth's canonical method but disagreed with a reference ordered trie on 2,213 of 3,000 random lists; it has no non-test callers. `hash.DeriveShaErigon` differs from the standard trie for elements that are empty or a single byte >= 0x80 (lcproof now refuses such elements before hashing). Owner: unassigned.
