@@ -122,6 +122,9 @@ var RPCTopicMappings = map[string]interface{}{
 
 	// V14-1 signed view report (the body is not SSZ; see view_report.go).
 	RPCViewReportTopicV1: new(ViewReportRequest),
+
+	// TC gap rule: view certificate by direct request (not SSZ; see view_cert.go).
+	RPCViewCertTopicV1: new(ViewCertRequest),
 }
 
 // Lookup tables for topic deconstruction.
@@ -148,6 +151,7 @@ var (
 		HotStuffDirectMessageName:          true,
 		GetBlockWitnessMessageName:         true,
 		ViewReportMessageName:              true,
+		ViewCertMessageName:                true,
 	}
 	versionMapping = map[string]bool{
 		SchemaVersionV1: true,

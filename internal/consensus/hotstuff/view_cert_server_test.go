@@ -1,0 +1,186 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package hotstuff
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/types"
+)
+
+// vcServed decodes what e serves for view: the kind and certificate view,
+// or ok == false for RESOURCE_UNAVAILABLE.
+func vcServed(t *testing.T, e *ConsensusEngine, view ViewNumber) (kind byte, certView ViewNumber, ok bool) {
+	t.Helper()
+	body, err := e.BuildViewCert(view)
+	if err != nil {
+		t.Fatalf("build view %d: %v", view, err)
+	}
+	if body == nil {
+		return 0, 0, false
+	}
+	c, err := DecodeViewCert(body)
+	if err != nil {
+		t.Fatalf("own body refused: %v", err)
+	}
+	if c.Changes != (types.Hash{}) {
+		t.Fatalf("changes_hash %x, want zero on profile 1", c.Changes)
+	}
+	qc, tc, err := c.Certificate()
+	if err != nil {
+		t.Fatalf("own certificate refused: %v", err)
+	}
+	if tc != nil {
+		return c.Kind, tc.View, true
+	}
+	return c.Kind, qc.View, true
+}
+
+func vcHoldTC(e *ConsensusEngine, tc TimeoutCertificate) {
+	e.mu.Lock()
+	e.roundState.UpdateHighestTC(&tc)
+	e.mu.Unlock()
+}
+
+func TestViewCertServerChoice(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	id := p1TestIdentity
+	qc20 := p1VoteQC(t, setup, id, 20, types.Hash{0x20})
+
+	// QC(20) enters 21: served for every view below 21, unavailable from 21.
+	e := v14Responder(t, setup, 0, 21, qc20)
+	if k, v, ok := vcServed(t, e, 20); !ok || k != ViewReportKindQCVote || v != 20 {
+		t.Fatalf("view 20: kind %d view %d ok %v", k, v, ok)
+	}
+	if _, _, ok := vcServed(t, e, 21); ok {
+		t.Fatal("served a QC entering 21 for a request for 21")
+	}
+	if _, _, ok := vcServed(t, e, 40); ok {
+		t.Fatal("served a QC entering 21 for a request for 40")
+	}
+
+	// A higher TC wins: TC(25) enters 26.
+	vcHoldTC(e, p1TC(t, setup, 25, qc20))
+	if k, v, ok := vcServed(t, e, 21); !ok || k != ViewReportKindTC || v != 25 {
+		t.Fatalf("TC: kind %d view %d ok %v", k, v, ok)
+	}
+	if _, _, ok := vcServed(t, e, 26); ok {
+		t.Fatal("served TC(25) for a request for 26")
+	}
+
+	// Tie in enter(): QC(25) and TC(25) both enter 26 at tenure 1; the QC.
+	tie := v14Responder(t, setup, 0, 26, p1VoteQC(t, setup, id, 25, types.Hash{0x25}))
+	vcHoldTC(tie, p1TC(t, setup, 25, qc20))
+	if k, v, ok := vcServed(t, tie, 25); !ok || k != ViewReportKindQCVote || v != 25 {
+		t.Fatalf("tie: kind %d view %d ok %v", k, v, ok)
+	}
+
+	// A Commit-domain lock is served as kind 2.
+	cm := v14Responder(t, setup, 0, 31, p1CommitQC(t, setup, id, 30, types.Hash{0x30}))
+	if k, v, ok := vcServed(t, cm, 30); !ok || k != ViewReportKindQCCommit || v != 30 {
+		t.Fatalf("commit: kind %d view %d ok %v", k, v, ok)
+	}
+
+	// Held but not valid: neither a lock nor a TC this node cannot verify.
+	badQC := qc20
+	badQC.BlockHash = types.Hash{0x99}
+	bad := v14Responder(t, setup, 0, 21, badQC)
+	badTC := p1TC(t, setup, 25, qc20)
+	badTC.View = 27 // aggregate over 25
+	vcHoldTC(bad, badTC)
+	if _, _, ok := vcServed(t, bad, 5); ok {
+		t.Fatal("served an unverifiable certificate")
+	}
+
+	// Not profile 1: nothing is served.
+	legacy, _ := newTestEngine(t, setup, 0)
+	if _, err := legacy.BuildViewCert(1); !errors.Is(err, ErrViewCertUnavailable) {
+		t.Fatalf("legacy engine served: %v", err)
+	}
+}
+
+// Under a leader tenure, TC(v) enters VAT(v) and so ranks above QC(v') for
+// every v' in [v, VAT(v) - 1]; QC(VAT(v) - 1) ties and wins.
+func TestViewCertServerTenureRanking(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	id := p1TestIdentity
+	qc8 := p1VoteQC(t, setup, id, 8, types.Hash{0x08})
+	for _, tc := range []struct {
+		lock     ViewNumber
+		wantKind byte
+	}{{10, ViewReportKindTC}, {14, ViewReportKindTC}, {15, ViewReportKindQCVote}} {
+		e := v14Responder(t, setup, 0, 16, p1VoteQC(t, setup, id, tc.lock, types.Hash{byte(tc.lock)}))
+		e.leaderTenure = 8
+		e.SetRotateOnTimeout(true, 0)
+		vcHoldTC(e, p1TC(t, setup, 10, qc8)) // VAT(10) = 16
+		if got := e.EnterRule().Enter(ViewReportKindTC, 10); got != 16 {
+			t.Fatalf("VAT(10) = %d", got)
+		}
+		if k, _, ok := vcServed(t, e, 12); !ok || k != tc.wantKind {
+			t.Fatalf("lock %d: kind %d ok %v, want kind %d", tc.lock, k, ok, tc.wantKind)
+		}
+	}
+}
+
+func TestViewCertServerMembersAndRate(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	members := map[peer.ID]bool{"m1": true, "m2": true}
+	s := NewViewCertServer(e, time.Second, func(p peer.ID) bool { return members[p] })
+	now := time.Unix(1000, 0)
+	s.limiter.now = func() time.Time { return now }
+
+	if _, ok := s.Serve(5, "stranger"); ok {
+		t.Fatal("a non-member was answered")
+	}
+	if body, ok := s.Serve(5, "m1"); !ok || body == nil {
+		t.Fatal("first member request not answered")
+	}
+	if _, ok := s.Serve(5, "m1"); ok {
+		t.Fatal("second request within a second answered")
+	}
+	// A request answered RESOURCE_UNAVAILABLE counts against the limit too.
+	if body, ok := s.Serve(30, "m2"); !ok || body != nil {
+		t.Fatalf("unavailable answer: %v %v", body, ok)
+	}
+	if _, ok := s.Serve(5, "m2"); ok {
+		t.Fatal("m2 answered twice within a second")
+	}
+	now = now.Add(999 * time.Millisecond)
+	if _, ok := s.Serve(5, "m1"); ok {
+		t.Fatal("m1 answered before a full second")
+	}
+	now = now.Add(time.Millisecond)
+	if _, ok := s.Serve(5, "m1"); !ok {
+		t.Fatal("m1 not answered after a second")
+	}
+	// Its limiter is its own: a view_report server does not share it.
+	if _, ok := NewViewReportServer(e, time.Second, nil).Serve(types.Hash{1}, "m1"); !ok {
+		t.Fatal("view_report limited by the view_cert limiter")
+	}
+	// A nil membership answers nobody.
+	if _, ok := NewViewCertServer(e, time.Second, nil).Serve(5, "m1"); ok {
+		t.Fatal("nil membership answered")
+	}
+}
+
+// E < S: view reports are withheld, view certificates are still served.
+func TestViewCertServedWhileReportsWithheld(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e := v14Responder(t, setup, 0, 21, p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0x20}))
+	e.WithholdViewReportsBelow(100)
+	if _, err := e.BuildViewReport(types.Hash{1}); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("report not withheld: %v", err)
+	}
+	if k, v, ok := vcServed(t, e, 10); !ok || k != ViewReportKindQCVote || v != 20 {
+		t.Fatalf("withheld: kind %d view %d ok %v", k, v, ok)
+	}
+	if !e.ViewReportsWithheld() {
+		t.Fatal("serving a view cert ended the withholding")
+	}
+}

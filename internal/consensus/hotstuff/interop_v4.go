@@ -74,6 +74,34 @@ func VerifyH2V4CommitQC(identity H2V4ChainIdentity, qc *QuorumCertificate, vs *V
 	return verifyAggregateSignature(qc, vs, msg, "CommitQC")
 }
 
+// ErrH2V4ChangesHashNonZero refuses a Commit-domain certificate carried with a
+// non-zero changes_hash. On H2-v4 the Commit domain is signed over the zero
+// changes_hash, so a non-zero value is never formed by honest signers and on a
+// relayed envelope can only be an edit (cross-client rule, option A).
+var ErrH2V4ChangesHashNonZero = errors.New("h2v4: non-zero changes_hash on a commit-domain certificate")
+
+// VerifyH2V4CommitQCCarried is VerifyH2V4CommitQC for a certificate that
+// arrives with a carried changes_hash (Decide envelope, view_report and
+// view_cert kinds 2 and 3). A non-zero carried hash is refused before any
+// signature check; the aggregate is verified over the zero hash.
+func VerifyH2V4CommitQCCarried(identity H2V4ChainIdentity, qc *QuorumCertificate, vs *ValidatorSet, carried types.Hash) error {
+	if err := CheckH2V4CarriedChanges(carried); err != nil {
+		return err
+	}
+	return VerifyH2V4CommitQC(identity, qc, vs)
+}
+
+// CheckH2V4CarriedChanges is the one H2-v4 rule for a changes_hash carried
+// next to a Commit-domain certificate: it must be zero. Every carried-hash
+// path (Decide envelope, view_report, view_cert) applies it before any
+// signature check.
+func CheckH2V4CarriedChanges(carried types.Hash) error {
+	if carried != (types.Hash{}) {
+		return ErrH2V4ChangesHashNonZero
+	}
+	return nil
+}
+
 // EnableH2V4 switches this engine to the chain-bound cross-client signing
 // profile. It must be called before the engine starts processing events.
 func (e *ConsensusEngine) EnableH2V4(identity H2V4ChainIdentity) {
@@ -204,13 +232,7 @@ func VerifyH2V4Decide(envelope *H2V4Envelope, vs *ValidatorSet) (*Decide, error)
 	if decide.View != decide.CommitQC.View || decide.BlockHash != decide.CommitQC.BlockHash {
 		return nil, errors.New("H2-v4 Decide does not match its CommitQC")
 	}
-	message := H2V4CommitSigningMessage(
-		envelope.Identity,
-		decide.View,
-		decide.BlockHash,
-		envelope.ChangesHash,
-	)
-	if err := verifyAggregateSignature(&decide.CommitQC, vs, message, "H2V4CommitQC"); err != nil {
+	if err := VerifyH2V4CommitQCCarried(envelope.Identity, &decide.CommitQC, vs, envelope.ChangesHash); err != nil {
 		return nil, err
 	}
 	return decide, nil

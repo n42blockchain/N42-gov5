@@ -91,6 +91,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			return err
 		}
 		metricTimeoutSent(cause).Inc()
+		e.noteOwnTimeout(view, cause)
 
 		// E7a: sendVote refuses this re-send, since this node has already
 		// sent Timeout(view); it is kept so the refusal is metered.
@@ -181,6 +182,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		return err
 	}
 	metricTimeoutSent(cause).Inc()
+	e.noteOwnTimeout(view, cause)
 
 	return e.processOwnTimeout(timeoutMsg)
 }

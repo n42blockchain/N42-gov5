@@ -198,17 +198,41 @@ func (e *ConsensusEngine) viewReportJCLocked(jc *JoinCertificate) (viewReportCer
 }
 
 // viewReportCandidatesLocked lists the non-QC certificates this node may
-// report, each verified, in tie order: the highest TC, then the join
-// certificate. Caller must hold e.mu.
-func (e *ConsensusEngine) viewReportCandidatesLocked() []viewReportCert {
+// report, each verified, in tie order: the highest TC, then (withJC) the
+// join certificate. Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportCandidatesLocked(withJC bool) []viewReportCert {
 	var out []viewReportCert
 	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok {
 		out = append(out, tc)
+	}
+	if !withJC {
+		return out
 	}
 	if jc, ok := e.viewReportJCLocked(e.joinCert); ok {
 		out = append(out, jc)
 	}
 	return out
+}
+
+// heldViewReportCertsLocked lists every certificate this node holds and
+// verified, in the responder's tie order: the higher of the lock and the
+// last committed QC, the other one, the QC its view was entered by
+// (EntryQC: above a lock clamped on disk after a restart, AM35), the
+// highest TC, then (withJC) the join certificate. The view_report and
+// view_cert servers both pick from it. Caller must hold e.mu.
+func (e *ConsensusEngine) heldViewReportCertsLocked(withJC bool) []viewReportCert {
+	lock, committed := e.roundState.LockedQC(), e.roundState.LastCommittedQC()
+	first, second := lock, committed
+	if committed != nil && (lock == nil || committed.View > lock.View) {
+		first, second = committed, lock
+	}
+	var out []viewReportCert
+	for _, qc := range []*QuorumCertificate{first, second, e.entryQC} {
+		if c, ok := e.viewReportQCLocked(qc); ok {
+			out = append(out, c)
+		}
+	}
+	return append(out, e.viewReportCandidatesLocked(withJC)...)
 }
 
 // BuildViewReport is the responder (V14-1): this member's verified
@@ -223,36 +247,14 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	if !e.viewReportReadyLocked() {
 		return nil, ErrViewReportUnavailable
 	}
-	// The highest QC this node holds and verified: the lock or the last
-	// committed QC, whichever is higher, else the other, else genesis.
-	lock, committed := e.roundState.LockedQC(), e.roundState.LastCommittedQC()
-	first, second := lock, committed
-	if committed != nil && (lock == nil || committed.View > lock.View) {
-		first, second = committed, lock
-	}
-	best, ok := e.viewReportQCLocked(first)
-	if !ok {
-		if best, ok = e.viewReportQCLocked(second); !ok {
-			best, _ = e.viewReportQCLocked(&QuorumCertificate{})
-		}
-	}
 	// Every held certificate competes by enter(): a TC that entered a later
 	// tenure window beats a QC of a higher view. The held certificates only
-	// rise (lock, committed QC, highest TC, JC), so the reported enter()
-	// never goes down.
+	// rise (lock, committed QC, EntryQC, highest TC, JC), so the reported
+	// enter() never goes down. A node that holds none reports genesis.
 	rule := e.enterRuleLocked()
-	if c, ok := e.viewReportQCLocked(second); ok && betterViewReportCert(rule, c, best) {
-		best = c
-	}
-	// The QC a view was entered by (EntryQC): above a lock clamped on disk
-	// after a restart (AM35).
-	if e.entryQC != nil {
-		if c, ok := e.viewReportQCLocked(e.entryQC); ok && betterViewReportCert(rule, c, best) {
-			best = c
-		}
-	}
-	for _, c := range e.viewReportCandidatesLocked() {
-		if betterViewReportCert(rule, c, best) {
+	best, _ := e.viewReportQCLocked(&QuorumCertificate{})
+	for i, c := range e.heldViewReportCertsLocked(true) {
+		if i == 0 || betterViewReportCert(rule, c, best) {
 			best = c
 		}
 	}

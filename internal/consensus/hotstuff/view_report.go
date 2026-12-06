@@ -244,7 +244,7 @@ func verifyViewReportEmbeddedQC(id H2V4ChainIdentity, vs *ValidatorSet, q *Quoru
 	if errVote == nil {
 		return nil
 	}
-	if err := verifyAggregateSignature(q, vs, H2V4CommitSigningMessage(id, q.View, q.BlockHash, changes), "QC"); err != nil {
+	if err := VerifyH2V4CommitQCCarried(id, q, vs, changes); err != nil {
 		return fmt.Errorf("vote: %v; commit: %v", errVote, err)
 	}
 	return nil
@@ -266,14 +266,16 @@ var viewReportCertKinds = map[byte]viewReportCertVerifier{
 
 // verifyViewReportQC is check 4 for kinds 1 and 2: kind 1 carries a zero
 // changes_hash and is the genesis QC or verifies in the Vote domain; kind 2
-// verifies in the Commit domain with the carried changes_hash (view > 0).
+// carries a zero changes_hash too and verifies in the Commit domain over it
+// (view > 0): H2-v4 never signs a non-zero one.
 func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	qc, err := decodeCanonicalQC(r.Cert)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrViewReportCertEncoding, err)
 	}
-	if r.Kind == ViewReportKindQCVote && r.Changes != (types.Hash{}) {
-		return fmt.Errorf("%w must be zero for kind 1", ErrViewReportChangesHash)
+	if r.Changes != (types.Hash{}) {
+		// Kind 1 carries none; kind 2 is signed over the zero hash on H2-v4.
+		return fmt.Errorf("%w must be zero for kind %d", ErrViewReportChangesHash, r.Kind)
 	}
 	switch {
 	case qc.View == 0:
@@ -285,7 +287,7 @@ func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 			return fmt.Errorf("%w: %v", ErrViewReportQCAggregate, err)
 		}
 	default:
-		if err := verifyAggregateSignature(qc, vs, H2V4CommitSigningMessage(id, qc.View, qc.BlockHash, r.Changes), "CommitQC"); err != nil {
+		if err := VerifyH2V4CommitQCCarried(id, qc, vs, r.Changes); err != nil {
 			return fmt.Errorf("%w: %v", ErrViewReportQCAggregate, err)
 		}
 	}
@@ -295,11 +297,16 @@ func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 
 // verifyViewReportTC is check 4 for kind 3: the TC aggregate over
 // base(4, tc.view), high_qc.view < tc.view, and the HighQC admissible as an
-// embedded QC (genesis, Vote, or Commit with the carried changes_hash).
+// embedded QC (genesis, Vote, or Commit over the zero changes_hash; the
+// carried changes_hash must be zero).
 func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	tc, err := decodeCanonicalTC(r.Cert)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrViewReportCertEncoding, err)
+	}
+	if r.Changes != (types.Hash{}) {
+		// A Commit-domain HighQC is signed over the zero hash on H2-v4.
+		return fmt.Errorf("%w must be zero for kind 3", ErrViewReportChangesHash)
 	}
 	if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
 		return fmt.Errorf("%w: %v", ErrViewReportTCAggregate, err)
