@@ -1,9 +1,12 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// CP1 snapshot start: the pacemaker starts at max(q + 1, floor), q being the
-// bundle's anchor QC view, so a wiped key signs no message of any kind at a
-// view <= q (mxb2 Q4: m0 started at view 1 and re-signed Timeout(1)).
+// CP1 snapshot start: the pacemaker starts at q + 1, q being the bundle's
+// anchor QC view, so a wiped key signs no message of any kind at a view <= q
+// (mxb2 Q4: m0 started at view 1 and re-signed Timeout(1)). The AM43 floor
+// is not part of the start view: the member still times out the views
+// between q and its floor (mxb3 Q4: starting at the floor stalled a 3-of-4
+// set that sat below it).
 
 package hotstuff
 
@@ -23,8 +26,8 @@ func TestCP1SnapshotStartSignsNothingAtOrBelowAnchor(t *testing.T) {
 		want  ViewNumber
 	}{
 		{"no floor (abstaining)", nil, q + 1},
-		{"minimum operator floor", &minFloor, ViewNumber(minFloor)},
-		{"high operator floor", func() *uint64 { v := uint64(200); return &v }(), 200},
+		{"minimum operator floor", &minFloor, q + 1},
+		{"high operator floor", func() *uint64 { v := uint64(200); return &v }(), q + 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,7 +43,7 @@ func TestCP1SnapshotStartSignsNothingAtOrBelowAnchor(t *testing.T) {
 				t.Fatal(err)
 			}
 			if v := e.CurrentView(); v != tc.want {
-				t.Fatalf("start view %d, want max(q + 1, floor) = %d", v, tc.want)
+				t.Fatalf("start view %d, want q + 1 = %d", v, tc.want)
 			}
 			if st := am43Load(t, base); tc.floor == nil && st != nil && st.View != 0 && st.View <= q {
 				t.Fatalf("journalled view %d <= q %d", st.View, q)
@@ -71,8 +74,24 @@ func TestCP1SnapshotStartSignsNothingAtOrBelowAnchor(t *testing.T) {
 					t.Fatalf("signed message type %d at view %d <= anchor q %d", o.Message.Type, v, q)
 				}
 			}
-			if countOutputs(outs, OutputBroadcast, MsgTimeout) == 0 {
-				t.Fatalf("no Timeout sent at all (%d signed messages)", signed)
+			// The first local timeout is for the start view q + 1, below any
+			// floor: Timeouts there are allowed and needed for liveness.
+			firstTimeout := ViewNumber(0)
+			for _, o := range outs {
+				if o.Type == OutputBroadcast && o.Message != nil && o.Message.Type == MsgTimeout {
+					firstTimeout = messageView(*o.Message)
+					break
+				}
+			}
+			if firstTimeout != q+1 {
+				t.Fatalf("first Timeout at view %d, want q + 1 = %d (%d signed messages)", firstTimeout, q+1, signed)
+			}
+			if tc.floor != nil {
+				for _, o := range outs {
+					if o.Message != nil && o.Message.Type != MsgTimeout && messageView(*o.Message) <= ViewNumber(*tc.floor) {
+						t.Fatalf("signed message type %d at view %d <= floor %d", o.Message.Type, messageView(*o.Message), *tc.floor)
+					}
+				}
 			}
 		})
 	}
@@ -92,5 +111,46 @@ func TestNoBundleStartViewUnchanged(t *testing.T) {
 	}
 	if v := e.CurrentView(); v != before {
 		t.Fatalf("start view %d without a bundle, want %d", v, before)
+	}
+}
+
+// mxb3 Q4: three live members of four, one down; the two others sit in a
+// view V between the anchor and the cold-started member's floor holding
+// their two Timeout(V). The wiped member (operator floor far above V)
+// reaches V and times it out: its Timeout(V) completes the TC and the set
+// leaves V. Starting the pacemaker at the floor made this impossible.
+func TestCP1ColdStartTimeoutBelowFloorCompletesTC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const q, floor, v = 100, 248, 104
+	base, _ := newTestServiceWithDB(t, setup)
+	cp1WriteQ(t, base, q)
+	s, e, out := e7aService(t, setup, base)
+	if err := s.SetOperatorVoteFloor(floor); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.CurrentView(); got != q+1 || got >= v {
+		t.Fatalf("start view %d, want q + 1 = %d (below the live view %d)", got, q+1, v)
+	}
+	e7aAdvance(t, e, v) // the view the live members are in
+	drainOutputs(out)
+	for _, sender := range []int{1, 2} {
+		if err := am38Deliver(t, e, am38Timeout(setup, e, v, sender, GenesisQC())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	if n := ownTimeoutsSent(out, 0, v); n != 1 {
+		t.Fatalf("own Timeout(%d) sent %d times, want 1 (below floor %d)", v, n, floor)
+	}
+	if got := e.CurrentView(); got <= v {
+		t.Fatalf("view %d after the third Timeout(%d), want the TC to move past it", got, v)
+	}
+	if f, _ := e.VoteFloor(); f != floor {
+		t.Fatalf("floor %d, want %d unchanged", f, floor)
 	}
 }
