@@ -2861,8 +2861,9 @@ func (s *Service) startViewCerts() {
 	if !ready {
 		return
 	}
-	net.ServeViewCerts(NewViewCertServer(ce, 0, s.rotor.IsRegisteredPeer).Serve)
+	net.ServeViewCerts(NewViewCertServer(ce, 0).Serve)
 	client := NewViewCertClient(ce, net)
+	client.SetMemberMap(s.rotor.IsRegisteredPeer)
 	if !client.Start() {
 		return
 	}

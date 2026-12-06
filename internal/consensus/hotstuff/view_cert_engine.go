@@ -71,37 +71,44 @@ func pickViewCert(rule EnterRule, held []viewReportCert, view ViewNumber) (viewR
 	return best, true
 }
 
-// ViewCertServer answers view_cert requests for an engine: members only,
-// at most one reply per member per interval (a limiter of its own, not
+// ViewCertServer answers view_cert requests for an engine from any
+// connected peer (draft 5: a server never refuses a peer only because it
+// cannot map it to a member yet), at most one reply per peer per interval
+// and G = 2(n-1)+8 per interval in total (a limiter of its own, not
 // view_report's). A refused request gets no reply.
 type ViewCertServer struct {
-	engine   *ConsensusEngine
-	isMember func(peer.ID) bool
-	limiter  *viewReportLimiter
+	engine  *ConsensusEngine
+	limiter *viewCertLimiter
 }
 
-// NewViewCertServer serves e's certificates to the peers isMember names
-// (nil: nobody), one reply per member per interval (zero:
-// ViewCertServeInterval).
-func NewViewCertServer(e *ConsensusEngine, interval time.Duration, isMember func(peer.ID) bool) *ViewCertServer {
+// NewViewCertServer serves e's certificates to any connected peer, one
+// reply per peer per interval (zero: ViewCertServeInterval) and at most
+// ViewCertGlobalRate(n) per interval for the current set of n validators.
+func NewViewCertServer(e *ConsensusEngine, interval time.Duration) *ViewCertServer {
 	if interval <= 0 {
 		interval = ViewCertServeInterval
 	}
-	return &ViewCertServer{engine: e, isMember: isMember, limiter: newViewReportLimiter(interval, isMember)}
+	global := func() int {
+		if vs := e.CurrentValidatorSet(); vs != nil {
+			return ViewCertGlobalRate(int(vs.Len()))
+		}
+		return ViewCertGlobalRate(1)
+	}
+	return &ViewCertServer{engine: e, limiter: newViewCertLimiter(interval, global)}
 }
 
 // Serve is the handler for ViewCertNetwork.ServeViewCerts. It returns the
-// body to send (nil: RESOURCE_UNAVAILABLE), or false for no reply (not a
-// member, over the rate, or not a profile-1 engine).
+// body to send (nil: RESOURCE_UNAVAILABLE), or false for no reply (over a
+// rate limit, or not a profile-1 engine). Every refusal is logged at debug,
+// rate-limited.
 func (s *ViewCertServer) Serve(view uint64, from peer.ID) ([]byte, bool) {
-	if s.isMember == nil || !s.isMember(from) {
-		return nil, false
-	}
-	if !s.limiter.allow(from) {
+	if ok, reason := s.limiter.allow(from); !ok {
+		s.limiter.noteRefusal(from, view, reason)
 		return nil, false
 	}
 	body, err := s.engine.BuildViewCert(ViewNumber(view))
 	if err != nil {
+		s.limiter.noteRefusal(from, view, err.Error())
 		return nil, false
 	}
 	return body, true
