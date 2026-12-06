@@ -2,6 +2,9 @@ package vm
 
 import (
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/metrics"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -86,12 +89,26 @@ func fuseCode(code []byte, analysis []uint64) []byte {
 // execView returns the execution view for a contract with a known code hash,
 // building and caching it on first use. It also resolves the JUMPDEST bitmap,
 // which the first JUMP would otherwise compute.
+//
+// The view is cached by code hash and later served to any contract claiming
+// that hash, so before the first build the hash is checked against the code
+// (once per hash; cache hits do not hash). On a mismatch nothing is fused or
+// cached, the JUMPDEST bitmap stays frame-local, and the contract runs unfused.
 func execView(c *Contract) []byte {
 	if entry := GlobalCodeAnalysisCache.entry(c.CodeHash); entry != nil && entry.fused != nil {
 		if c.analysis == nil {
 			c.analysis = entry.analysis
 		}
 		return entry.fused
+	}
+	if computed := crypto.Keccak256Hash(c.Code); computed != c.CodeHash {
+		metrics.EVMFusedViewHashMismatch.Inc()
+		log.Error("Fused view: code hash does not match code, running unfused",
+			"codeHash", c.CodeHash, "computed", computed, "codeLen", len(c.Code))
+		// A frame-local bitmap keeps the first JUMP from caching one under
+		// the wrong hash.
+		c.analysis = codeBitmap(c.Code)
+		return plainView(c.Code)
 	}
 	analysis := c.analysis
 	if analysis == nil {
