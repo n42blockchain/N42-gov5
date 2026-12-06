@@ -717,6 +717,16 @@ fix below).
 - **Not covered yet**: a receipt from a failed fill candidate (a tx that read state
   and was then dropped from the block) would shift the log the same way; none
   occurred in the run (txgen pending lists are contiguous).
+- **Not Profile-1 evidence** (note added 2026-12-06): this run was on
+  `mainnet_qmdb_staggered` WITHOUT deferred execution. That is an inference,
+  not a logged fact: the chain is deferred only when `DeferredExecutionTime` or
+  the bench env `N42_DEFERRED_EXECUTION_TIME` is set, this section does not
+  record the env, and the phone compared each block's receipts with its OWN
+  header's root, which only passes on a non-deferred chain. No mobileverify
+  round has ever run on a Profile-1 (deferred, HotStuff-2 v4) chain. Since
+  `42267d4a` the leader builds no packet under deferred execution, as
+  `packetd` already did. Profile-1 phones need light-client-proof v1 §5:
+  compare with header(H+1) after verifying its CommitQC.
 
 ### 2026-11-20 (weekly: old-mainnet resync, incremental history replay, era seed, 7-node restart)
 
