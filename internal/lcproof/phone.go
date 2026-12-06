@@ -4,10 +4,13 @@
 package lcproof
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/rlp"
@@ -26,6 +29,22 @@ type Packet struct {
 	BlockHash    types.Hash // the packet's block hash
 	Proof        []byte     // LightClientProofV1 whose target must be H+1
 	ReceiptsRoot types.Hash // the receipts root the phone computed by re-executing H
+	// Transactions are block H's transactions, each as its canonical
+	// EIP-2718 bytes (legacy RLP or typed envelope), in block order.
+	Transactions [][]byte
+}
+
+// rawTxList is a DerivableList over canonical EIP-2718 transaction bytes.
+type rawTxList [][]byte
+
+func (l rawTxList) Len() int                             { return len(l) }
+func (l rawTxList) EncodeIndex(i int, buf *bytes.Buffer) { buf.Write(l[i]) }
+
+// TransactionsRoot is the Ethereum ordered-trie root of txs (canonical
+// EIP-2718 bytes), the value header.transactionsRoot commits to; an empty
+// list has the empty-trie root.
+func TransactionsRoot(txs [][]byte) types.Hash {
+	return hash.DeriveShaErigon(rawTxList(txs))
 }
 
 // CheckPhoneSigning applies spec section 5, rules 1 to 3, in order, and
@@ -50,6 +69,17 @@ func CheckPhoneSigning(pins *Pins, pkt Packet, rec *SigningRecord) error {
 	hashH := crypto.Keccak256Hash(pkt.HeaderH)
 	if target.Header.ParentHash != hashH || target.Header.ParentHash != pkt.BlockHash {
 		return errors.New("phone: header(H+1).parentHash is not the packet's block hash and keccak256(RLP(header H))")
+	}
+	// 5.2 before re-execution: the packet's transactions, as canonical
+	// EIP-2718 bytes, must reproduce header(H).transactionsRoot, and each
+	// must decode from those bytes.
+	if TransactionsRoot(pkt.Transactions) != hdrH.TxHash {
+		return errors.New("phone: tx_root: the recomputed transactions root is not header(H).transactionsRoot")
+	}
+	for i, raw := range pkt.Transactions {
+		if _, err := transaction.DecodeEthereumTransaction(raw); err != nil {
+			return fmt.Errorf("phone: tx_root: transaction %d does not decode from its EIP-2718 bytes: %w", i, err)
+		}
 	}
 	// 5.2 the computed receipts root must equal header(H+1).receiptsRoot.
 	if pkt.ReceiptsRoot != target.Header.ReceiptHash {

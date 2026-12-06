@@ -174,7 +174,8 @@ type phoneFile struct {
 			SignedFloor uint64          `json:"signed_floor"`
 			Signed      [][]interface{} `json:"signed"`
 		} `json:"record"`
-		Expect string `json:"expect"`
+		Transactions []string `json:"transactions"`
+		Expect       string   `json:"expect"`
 	} `json:"cases"`
 }
 
@@ -187,8 +188,8 @@ func TestPhoneVectors(t *testing.T) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Cases) != 8 {
-		t.Fatalf("%d cases, want 8", len(f.Cases))
+	if len(f.Cases) != 10 {
+		t.Fatalf("%d cases, want 10", len(f.Cases))
 	}
 	pins := loadPins(t, &f.proofFile, "")
 	pass := 0
@@ -199,7 +200,12 @@ func TestPhoneVectors(t *testing.T) {
 			for _, e := range c.Record.Signed {
 				rec.Signed[uint64(e[0].(float64))] = hash32(t, e[1].(string))
 			}
+			var txs [][]byte
+			for _, x := range c.Transactions {
+				txs = append(txs, unhex(t, x))
+			}
 			err := CheckPhoneSigning(pins, Packet{
+				Transactions: txs,
 				HeaderH:      unhex(t, c.HeaderH),
 				BlockHash:    hash32(t, c.PacketBlockHash),
 				Proof:        unhex(t, c.ProofHex),
@@ -210,6 +216,9 @@ func TestPhoneVectors(t *testing.T) {
 				t.Errorf("case %s: expected ok, got %v", c.Name, err)
 			case c.Expect == "refuse" && err == nil:
 				t.Errorf("case %s: expected refuse, got accept", c.Name)
+			}
+			if c.Name == "refuse_tx_root_mismatch" && (err == nil || !strings.Contains(err.Error(), "tx_root")) {
+				t.Errorf("case %s: want a tx_root refusal, got %v", c.Name, err)
 			}
 		})
 		if ok {
