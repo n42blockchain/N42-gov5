@@ -1371,7 +1371,7 @@ func (bc *BlockChain) knownBlockNeedsAuthorizedReplay(blk block.IBlock) bool {
 // leader-driven engines (HotStuff). Import paths must not touch
 // HeaderCanonical/HeadBlockHash/currentBlock when this is set.
 func (bc *BlockChain) canonicalByCommitOnly() bool {
-	return bc.engine != nil && !bc.engine.Type().UsesTimerDrivenSealing()
+	return LogsEventAtCommit(bc.engine)
 }
 
 // CanonicalByCommitOnly is canonicalByCommitOnly for the RPC layer: true when
@@ -2697,7 +2697,7 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 				"txs", len(blk.Transactions()), "gas", blk.GasUsed(),
 				"elapsed", time.Since(start).Seconds(), "root", blk.StateRoot())
 			// HotStuff announces logs at commit instead (commit_logs.go).
-			if len(logs) > 0 && !LogsEventAtCommit(bc.chainConfig) {
+			if len(logs) > 0 && !bc.canonicalByCommitOnly() {
 				event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 			}
 			lastCanon = blk

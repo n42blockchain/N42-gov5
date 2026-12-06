@@ -5,11 +5,11 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	prometheus "github.com/n42blockchain/N42/common/metrics"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/modules/rawdb"
-	"github.com/n42blockchain/N42/params"
 )
 
 // Commit-time log events (HotStuff, profile 1 included).
@@ -61,18 +61,22 @@ type commitLogsJob struct {
 	hash     types.Hash
 }
 
-// LogsEventAtCommit reports whether a chain announces logs when a block is
-// committed (CommitToCanonicalWith) instead of when it is imported or
-// sealed: HotStuff chains, profile 1 included.
-func LogsEventAtCommit(cfg *params.ChainConfig) bool {
-	return cfg != nil && cfg.Consensus == params.HotStuffConsensus
+// LogsEventAtCommit reports whether a chain driven by engine announces logs
+// when a block is committed (CommitToCanonicalWith) instead of when it is
+// imported or sealed: HotStuff chains, profile 1 included. It is the same
+// predicate as BlockChain.canonicalByCommitOnly (the canonical head moves
+// only at commit), so the import-time event is suppressed exactly when the
+// commit-time one runs; deriving the two from different sources (the
+// config's Consensus field and the engine type) could silence both.
+func LogsEventAtCommit(engine consensus.Engine) bool {
+	return engine != nil && !engine.Type().UsesTimerDrivenSealing()
 }
 
 // startCommitLogs starts the drain goroutine on HotStuff chains. It is not
 // in bc.wg: a subscriber that stopped reading can hold its feed Send
 // indefinitely, and Close must not wait on that. It exits on bc.ctx.
 func (bc *BlockChain) startCommitLogs() {
-	if !LogsEventAtCommit(bc.chainConfig) {
+	if !bc.canonicalByCommitOnly() {
 		return
 	}
 	bc.commitLogsCh = make(chan commitLogsJob, commitLogsQueueSize)

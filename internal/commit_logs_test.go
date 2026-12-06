@@ -42,7 +42,7 @@ func commitLogsBlocks(ch chan common.NewLogsEvent, d time.Duration) []uint64 {
 // makes several blocks canonical at once.
 func TestCommitLogsProfile1(t *testing.T) {
 	c := NewP1LogChainForTest(t)
-	if !LogsEventAtCommit(c.Config) {
+	if !LogsEventAtCommit(c.Chain.engine) || !c.Chain.canonicalByCommitOnly() {
 		t.Fatal("profile-1 chain does not announce logs at commit")
 	}
 	ch := make(chan common.NewLogsEvent, 64)
