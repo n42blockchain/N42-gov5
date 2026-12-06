@@ -42,20 +42,33 @@ func (e *ConsensusEngine) BuildViewCert(view ViewNumber) ([]byte, error) {
 	if !e.viewCertReadyLocked() {
 		return nil, ErrViewCertUnavailable
 	}
-	rule := e.enterRuleLocked()
+	best, ok := pickViewCert(e.enterRuleLocked(), e.heldViewReportCertsLocked(false), view)
+	if !ok {
+		return nil, nil
+	}
+	return (&ViewCert{Kind: best.kind, Cert: best.cert}).Encode(), nil
+}
+
+// pickViewCert is R2's choice among held certificates for a request for
+// view: the highest enter(), ties to the QC (betterViewReportCert), and
+// only if it enters above view.
+func pickViewCert(rule EnterRule, held []viewReportCert, view ViewNumber) (viewReportCert, bool) {
 	var (
 		best  viewReportCert
 		found bool
 	)
-	for _, c := range e.heldViewReportCertsLocked(false) {
+	for _, c := range held {
+		if c.kind == ViewReportKindJC {
+			continue
+		}
 		if !found || betterViewReportCert(rule, c, best) {
 			best, found = c, true
 		}
 	}
 	if !found || rule.Enter(best.kind, best.view) <= view {
-		return nil, nil
+		return viewReportCert{}, false
 	}
-	return (&ViewCert{Kind: best.kind, Cert: best.cert}).Encode(), nil
+	return best, true
 }
 
 // ViewCertServer answers view_cert requests for an engine: members only,

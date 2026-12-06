@@ -54,8 +54,11 @@ func EncodeViewCertRequest(view uint64) []byte {
 
 // DecodeViewCertRequest decodes a request body: exactly 8 bytes.
 func DecodeViewCertRequest(b []byte) (uint64, error) {
-	if len(b) != ViewCertRequestSize {
-		return 0, fmt.Errorf("%w: %d bytes, want %d", ErrViewCertRequest, len(b), ViewCertRequestSize)
+	switch {
+	case len(b) > ViewCertRequestSize:
+		return 0, fmt.Errorf("%w: %w: body %d bytes above the cap %d", ErrViewCertRequest, ErrViewReportOverCap, len(b), ViewCertRequestSize)
+	case len(b) < ViewCertRequestSize:
+		return 0, fmt.Errorf("%w: %w: truncated", ErrViewCertRequest, ErrViewReportBodyLength)
 	}
 	return binary.LittleEndian.Uint64(b), nil
 }

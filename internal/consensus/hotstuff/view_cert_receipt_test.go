@@ -174,6 +174,18 @@ func TestViewCertForgedRefusedAndPenalized(t *testing.T) {
 		"vote QC kind 2":   vcQCBody(t, ViewReportKindQCCommit, voteAsCommit),
 		"forged QC kind 1": vcQCBody(t, ViewReportKindQCVote, forgedQC),
 		"unknown kind":     append([]byte{ViewReportKindJC}, vcTCBody(t, badHigh)[1:]...),
+		// A Commit QC signed over zero, carried with another changes_hash:
+		// H2-v4 signs the Commit domain over zero only.
+		"commit QC non-zero changes_hash": func() []byte {
+			cm := p1CommitQC(t, setup, p1TestIdentity, v+3, types.Hash{0x33})
+			b, _ := EncodeQC(&cm)
+			return (&ViewCert{Kind: ViewReportKindQCCommit, Changes: types.Hash{0x01}, Cert: b}).Encode()
+		}(),
+		"TC non-zero changes_hash": func() []byte {
+			b := vcTCBody(t, p1TC(t, setup, v, qc4))
+			b[1] = 0x01
+			return b
+		}(),
 	} {
 		e, ch := vcAsker(t, setup, v)
 		before := vcSnapshot(e)

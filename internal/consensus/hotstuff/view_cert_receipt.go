@@ -15,6 +15,8 @@ package hotstuff
 import (
 	"errors"
 	"fmt"
+
+	"github.com/n42blockchain/N42/common/types"
 )
 
 var (
@@ -82,6 +84,13 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	if r.CertView == 0 || !certViewValid(r.CertView) || r.Enter <= asked || r.Enter <= r.From {
 		r.To = r.From
 		return r, fmt.Errorf("%w: kind %d view %d enters %d, asked %d, current %d", ErrViewCertLow, c.Kind, r.CertView, r.Enter, asked, r.From)
+	}
+	// The H2-v4 profile signs the Commit domain over the zero changes_hash,
+	// and gossip verifies a Commit QC (or a TC's Commit-domain HighQC) over
+	// zero only: a reply carrying another changes_hash is refused as a
+	// certificate that does not verify (kind 1 already failed decoding).
+	if c.Changes != (types.Hash{}) {
+		return r, fmt.Errorf("%w: kind %d carries a non-zero changes_hash %x", ErrViewCertVerify, c.Kind, c.Changes[:4])
 	}
 	if tc != nil {
 		if err := e.verifySyncInfoTC(tc); err != nil {
