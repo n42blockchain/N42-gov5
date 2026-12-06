@@ -2585,6 +2585,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		tl.PendingTxCount = pendingTxs // S75: "candidates scanned"
 		tl.BundleTxCount = env.tcount  // MEV-bundle txs packed before the pool fill
 	}
+	// NewTxByPriceAndNonce (and the pick below) advance the per-account
+	// slices stored in the map they are given, so the serial fallback after
+	// ErrParallelNotApplicable needs its own untouched copy.
+	var pristinePending map[types.Address][]*transaction.Transaction
+	if parallelFillEnabled() {
+		pristinePending = clonePendingMap(pending)
+	}
 	txSet := builder.NewTxByPriceAndNonce(pending, header.BaseFee)
 
 	// S11: this is the true "start of the fill" boundary -- everything above
@@ -2695,7 +2702,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				return perr
 			}
 			// Not applicable: rebuild the set and take the serial path.
-			txSet = builder.NewTxByPriceAndNonce(pending, header.BaseFee)
+			txSet = builder.NewTxByPriceAndNonce(pristinePending, header.BaseFee)
 			sizeLimiter = newBlockSizeLimiterFor(header, blockByteLimit(w.chainConfig))
 		}
 	}
@@ -3303,4 +3310,15 @@ func (w *worker) parentExecutedResult(tx kv.Getter, header *block.Header) (rawdb
 		return rawdb.ExecutedResult{}, fmt.Errorf("parent %x of block %d unknown", parent[:8], header.Number.Uint64())
 	}
 	return internal.ExecutedResultOfHeader(w.chainConfig, tx, ph)
+}
+
+// clonePendingMap copies the map and its slice headers (not the
+// transactions) so a later NewTxByPriceAndNonce on the copy starts from every
+// account's first transaction even after the original has been consumed.
+func clonePendingMap(pending map[types.Address][]*transaction.Transaction) map[types.Address][]*transaction.Transaction {
+	out := make(map[types.Address][]*transaction.Transaction, len(pending))
+	for from, list := range pending {
+		out[from] = list
+	}
+	return out
 }

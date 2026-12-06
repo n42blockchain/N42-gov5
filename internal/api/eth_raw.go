@@ -36,6 +36,7 @@ import (
 	avmtypes "github.com/n42blockchain/N42/common/avmtypes"
 	avmcommon "github.com/n42blockchain/N42/common/avmutil"
 	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -128,7 +129,7 @@ func (s *TransactionAPI) SignTransaction(ctx context.Context, args TransactionAr
 	}
 
 	// Encode the signed transaction
-	raw, err := signed.Marshal()
+	raw, err := rawTxBytes(signed)
 	if err != nil {
 		return nil, err
 	}
@@ -150,13 +151,19 @@ func (s *TransactionAPI) SignTransaction(ctx context.Context, args TransactionAr
 // Raw Transaction Retrieval
 // =============================================================================
 
+// rawTxBytes returns the canonical EIP-2718 wire encoding of a transaction (the
+// bytes eth_sendRawTransaction accepts), not the internal protobuf form.
+func rawTxBytes(tx *transaction.Transaction) ([]byte, error) {
+	return transaction.EncodeEthereumTransaction(tx)
+}
+
 // GetRawTransactionByHash returns the raw transaction for the given transaction hash.
 //
 // Parameters:
 //   - hash: The transaction hash
 //
 // Returns:
-//   - The RLP-encoded transaction bytes
+//   - The EIP-2718 encoded transaction bytes
 func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash avmcommon.Hash) (hexutil.Bytes, error) {
 	// Try to find the transaction in the database
 	var rawTx hexutil.Bytes
@@ -170,7 +177,7 @@ func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash avmco
 			return nil
 		}
 
-		raw, err := tx.Marshal()
+		raw, err := rawTxBytes(tx)
 		if err != nil {
 			return err
 		}
@@ -188,7 +195,7 @@ func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash avmco
 
 	// Check the transaction pool
 	if poolTx := s.api.TxsPool().GetTx(avmtypes.ToastHash(hash)); poolTx != nil {
-		raw, err := poolTx.Marshal()
+		raw, err := rawTxBytes(poolTx)
 		if err != nil {
 			return nil, err
 		}
@@ -206,7 +213,7 @@ func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash avmco
 //   - index: The transaction index within the block
 //
 // Returns:
-//   - The RLP-encoded transaction bytes
+//   - The EIP-2718 encoded transaction bytes
 func (s *TransactionAPI) GetRawTransactionByBlockHashAndIndex(ctx context.Context, blockHash avmcommon.Hash, index hexutil.Uint) (hexutil.Bytes, error) {
 	block, err := s.getBlockByHash(avmtypes.ToastHash(blockHash))
 	if err != nil || block == nil {
@@ -218,7 +225,7 @@ func (s *TransactionAPI) GetRawTransactionByBlockHashAndIndex(ctx context.Contex
 		return nil, nil
 	}
 
-	raw, err := txs[index].Marshal()
+	raw, err := rawTxBytes(txs[index])
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +241,7 @@ func (s *TransactionAPI) GetRawTransactionByBlockHashAndIndex(ctx context.Contex
 //   - index: The transaction index within the block
 //
 // Returns:
-//   - The RLP-encoded transaction bytes
+//   - The EIP-2718 encoded transaction bytes
 func (s *TransactionAPI) GetRawTransactionByBlockNumberAndIndex(ctx context.Context, blockNr jsonrpc.BlockNumber, index hexutil.Uint) (hexutil.Bytes, error) {
 	blk, err := BlockByNumber(ctx, blockNr, s.api)
 	if err != nil {
@@ -247,7 +254,7 @@ func (s *TransactionAPI) GetRawTransactionByBlockNumberAndIndex(ctx context.Cont
 	if int(index) >= len(txs) {
 		return nil, nil
 	}
-	return txs[index].Marshal()
+	return rawTxBytes(txs[index])
 }
 
 // =============================================================================

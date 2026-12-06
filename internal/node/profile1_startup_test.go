@@ -119,3 +119,19 @@ func TestProfile1ValidatorNeedsPersistentDatadir(t *testing.T) {
 		t.Fatalf("non-validator refused: %v", err)
 	}
 }
+
+func TestProfile1StartupRefusesAncientDB(t *testing.T) {
+	cfg, chain := profile1StartupConfig()
+	cfg.NodeCfg.AncientDB = true
+	err := enforceProfile1Startup(nil, cfg, chain, nil)
+	if err == nil || !strings.Contains(err.Error(), "ancient_db (freezer) is not supported on Profile 1") {
+		t.Fatalf("ancient_db on Profile 1: %v", err)
+	}
+	if cfg.Miner.GasCeil != 30000000 {
+		t.Fatal("refused start still rewrote the miner config")
+	}
+	cfg.NodeCfg.AncientDB = false
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err != nil {
+		t.Fatalf("ancient_db off refused: %v", err)
+	}
+}

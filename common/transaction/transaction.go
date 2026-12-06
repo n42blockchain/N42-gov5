@@ -271,6 +271,23 @@ func txDataFromProtoMessage(message proto.Message) (TxData, error) {
 			V:           v, R: r, S: s,
 		}
 
+	case SetCodeTxType:
+		// The proto message has no authorization-list field, so a SetCode tx
+		// carries its canonical EIP-2718 encoding in the (otherwise unused)
+		// sign field; see toProtoFields. The other fields are informational.
+		if len(pbTx.Sign) == 0 {
+			return nil, fmt.Errorf("set-code transaction without canonical encoding")
+		}
+		dec, err := decodeEthereumTransaction(pbTx.Sign)
+		if err != nil {
+			return nil, fmt.Errorf("set-code transaction: %w", err)
+		}
+		scTx, ok := dec.inner.(*SetCodeTx)
+		if !ok {
+			return nil, fmt.Errorf("set-code transaction: embedded encoding has type %d", dec.Type())
+		}
+		inner = scTx
+
 	default:
 		return nil, fmt.Errorf("unsupported transaction type: %d", pbTx.Type)
 	}
@@ -290,8 +307,16 @@ func FromProtoMessage(message proto.Message) (*Transaction, error) {
 	return NewTx(inner), nil
 }
 
+// encodeSetCodeForProto is a seam so tests can force the encode failure; RLP
+// encoding of a SetCode transaction cannot fail on any value the type can hold.
+var encodeSetCodeForProto = EncodeEthereumTransaction
+
 // toProtoFields populates a types_pb.Transaction with all fields except Hash.
-func (tx *Transaction) toProtoFields() *types_pb.Transaction {
+//
+// It returns an error when a SetCode transaction cannot be canonically
+// encoded: its authorization list only survives inside the sign field, so
+// writing an empty one would produce a record decode refuses.
+func (tx *Transaction) toProtoFields() (*types_pb.Transaction, error) {
 	var pbTx types_pb.Transaction
 	pbTx.Type = uint64(tx.inner.txType())
 
@@ -353,6 +378,28 @@ func (tx *Transaction) toProtoFields() *types_pb.Transaction {
 		pbTx.PqPubKeyData = t.PubKeyData
 		pbTx.PqSignature = t.PQSignature
 
+	case *SetCodeTx:
+		if t.ChainID != nil {
+			pbTx.ChainID = t.ChainID.Uint64()
+		}
+		pbTx.Nonce = tx.Nonce()
+		pbTx.Gas = tx.Gas()
+		pbTx.GasPrice = convertUint256IntToH256IfSet(tx.GasPrice())
+		pbTx.Value = convertUint256IntToH256IfSet(tx.Value())
+		pbTx.Data = tx.Data()
+		pbTx.FeePerGas = convertUint256IntToH256IfSet(t.GasFeeCap)
+		pbTx.PriorityFeePerGas = convertUint256IntToH256IfSet(t.GasTipCap)
+		// types_pb.Transaction has no authorization-list field, and the
+		// generated code cannot be regenerated cheaply. A SetCode tx has no
+		// legacy Sign bytes (sign() is nil), so that field carries the
+		// canonical EIP-2718 encoding, which includes the authorization list
+		// and signature. Decoding reads only this field.
+		enc, err := encodeSetCodeForProto(tx)
+		if err != nil {
+			return nil, fmt.Errorf("set-code transaction: canonical encoding: %w", err)
+		}
+		pbTx.Sign = enc
+
 	case *BlobTx:
 		if t.ChainID != nil {
 			pbTx.ChainID = t.ChainID.Uint64()
@@ -380,11 +427,18 @@ func (tx *Transaction) toProtoFields() *types_pb.Transaction {
 	// Adding V/R/S would change proto.Marshal output and break DeriveSha hashes.
 	// They are added in ToProtoMessage() for RPC/storage use only.
 
-	return &pbTx
+	return &pbTx, nil
 }
 
+// ToProtoMessage cannot report an error (the interface is fixed by the wire
+// types). A SetCode transaction that fails to encode yields an empty sign
+// field here, which decode refuses; storage and RPC paths use Marshal, which
+// returns the error instead.
 func (tx *Transaction) ToProtoMessage() proto.Message {
-	pbTx := tx.toProtoFields()
+	pbTx, _ := tx.toProtoFields()
+	if pbTx == nil {
+		return &types_pb.Transaction{Type: uint64(tx.inner.txType())}
+	}
 	pbTx.Hash = utils.ConvertHashToH256(tx.Hash())
 
 	// Include V, R, S for RPC consumers (not used in DeriveSha hash).
@@ -473,7 +527,10 @@ func (tx *Transaction) WithSignatureValues(v, r, s *uint256.Int) (*Transaction, 
 // transaction encoding — use EncodeEthereumTransaction for ETH-compatible
 // serialization.
 func (tx *Transaction) Marshal() ([]byte, error) {
-	pbTx := tx.toProtoFields()
+	pbTx, err := tx.toProtoFields()
+	if err != nil {
+		return nil, err
+	}
 	v, r, s := tx.RawSignatureValues()
 	if v != nil {
 		pbTx.V = convertUint256IntToH256IfSet(v)
@@ -491,7 +548,10 @@ func (tx *Transaction) Marshal() ([]byte, error) {
 // Includes AccessList, uses nil-safe conversions, and excludes V/R/S from
 // the hash-relevant encoding (they're in the Sign field).
 func (tx *Transaction) MarshalV2() ([]byte, error) {
-	pbTx := tx.toProtoFields()
+	pbTx, err := tx.toProtoFields()
+	if err != nil {
+		return nil, err
+	}
 	return proto.Marshal(pbTx)
 }
 

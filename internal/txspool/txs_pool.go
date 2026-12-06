@@ -649,6 +649,9 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	// Profile 1 refuses a legacy transaction without a chain id, as the
 	// builder and the vote check do.
 	if err := internal.CheckProfile1Protected(pool.chainconfig, tx); err != nil {
+		if errors.Is(err, internal.ErrProfile1Unprotected) {
+			return ErrProfile1UnprotectedLegacy
+		}
 		return err
 	}
 	gasPrice := tx.GasPrice()
@@ -725,6 +728,14 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if tx.Gas() < intrGas {
 		return internal.ErrIntrinsicGas
 	}
+	// Profile 1: the calldata floor and the 2^24 cap on max(intrinsic,
+	// floor) are static includability rules; a transaction breaking them is
+	// never included, so refuse it here with the same computation.
+	if isGlamsterdam && pool.chainconfig.IsProfile1() {
+		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas); err != nil {
+			return err
+		}
+	}
 
 	// SetCode (EIP-7702) transactions are only valid from Prague, must target an
 	// address (no contract creation) and must carry at least one authorization.
@@ -745,6 +756,11 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	// reserved by more than one in-flight transaction. Runs for every tx once
 	// Prague is active (a plain tx from a delegated account is also restricted);
 	// the authority-side check is a no-op for non-SetCode txs.
+	// Profile 1: a sender with code (a delegation included) is refused before
+	// the in-flight rules, which would otherwise answer first.
+	if pool.chainconfig.IsProfile1() && pool.hasCode(addr) {
+		return ErrProfile1SenderCode
+	}
 	if isPrague {
 		if err := pool.validateAuth(tx); err != nil {
 			return err
@@ -958,6 +974,7 @@ func (pool *TxsPool) reset(oldBlock, newBlock block.IBlock) {
 	}
 
 	pool.currentMaxGas = newBlock.GasLimit()
+	authorities, fullSweep := pool.newBlockAuthorities(oldBlock, newBlock)
 
 	if len(reinject) > 0 {
 		log.Debugf("Reinjecting stale transactions count %d", len(reinject))
@@ -966,6 +983,7 @@ func (pool *TxsPool) reset(oldBlock, newBlock block.IBlock) {
 	// are revalidated against the state of the block that just arrived, so they
 	// read it directly rather than through a batch taken before it.
 	pool.addTxsLocked(reinject, false, nil)
+	pool.evictCodeSenders(authorities, fullSweep)
 
 	// Update all fork indicators by next pending block number.
 	next := big.NewInt(1)
