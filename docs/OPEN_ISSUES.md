@@ -25,7 +25,10 @@ included), from `internal/commit_logs.go`.
   Warn and counted in `chain_commit_logs_dropped_blocks`. A client that
   must not miss logs re-reads the range with `eth_getLogs`.
 - Subscriptions do not survive a restart and nothing is replayed: a new
-  subscriber sees blocks committed after it subscribed.
+  subscriber sees blocks committed after it subscribed. The announcer
+  starts after the start-up repairs (`BlockChain.Start`), so when the
+  restart pulls the committed head back to the applied head, the blocks
+  above it get their event when they are re-committed.
 - Only blocks made canonical by `CommitToCanonicalWith` are announced.
   Replay-v2 output, what a snapshot import writes up to its pivot, and
   eth-el payloads written by the engine API (`engine_state_adapter.go`,
@@ -51,6 +54,55 @@ marker (all blocks when it is absent) by the bloom-gated receipt scan, which
 is bounded only by the RPC caps of 10000 blocks per query
 (`maxFilterBlockRange`) and 10000 logs per result (`maxLogResults`), so
 unindexed history is correct but slower than the index.
+
+Writers of canonical blocks or receipts outside the live insert path, and
+how each keeps the marker honest:
+
+- replay-v2 (`internal/replay/engine_v2.go`, `engine_v2_profile1.go`):
+  writes the index and sets the marker (branch
+  `fix/replay-writes-log-index`).
+- eth-el engine payloads (`writeEnginePayloadBlock`): store receipts
+  through `rawdb.WriteReceiptsUnindexed`, which refuses receipts with logs
+  for a block at or above the marker
+  (`ErrUnindexedReceiptsInLogIndexCoverage`). eth-el datadirs never set the
+  marker (only `writeBlockWithStateMode` does), so this only fires on a
+  misused datadir.
+- snapshot import (`internal/snapshotjoin`): refuses a datadir that holds
+  block 1 (`requireFreshDatabase`), so no marker can exist, and writes no
+  receipts.
+- checkpoint (`internal/sync/checkpoint`), torrentsync
+  (`internal/sync/torrentsync`), history backfill (`internal/sync/backfill`)
+  and the eth-el downloader write blocks or canonical rows but no
+  receipts: such a block has no logs on either `eth_getLogs` path, so
+  nothing is missed.
+- genesis (`genesis_block.go`, `fix_genesis_cmd.go`): block 0, no
+  receipts.
+
+A new non-live receipts writer must either write the index or call
+`rawdb.WriteReceiptsUnindexed` / `rawdb.CheckUnindexedReceipts`.
+
+## Client-paced event streams may skip blocks (2026-12-06)
+
+Not a defect: the contract of the streams whose pace a client or a slow
+consumer sets. Producers on the commit and build paths publish them with
+`event.GlobalEvent.TrySend`, which never waits on a subscriber: when a
+subscription channel is full its oldest queued event is replaced by the
+new one. Intermediate blocks can therefore be skipped under coalescing,
+and every skip is counted.
+
+- minedBlock RPC subscription (`internal/api/mined_block_sub.go`,
+  `pumpMinedBlocks`): MinedEntireEvent evictions are counted in
+  `event_trysend_evicted_total{type="common.MinedEntireEvent"}`, the pump's
+  own queue drops in `rpc_minedblock_dropped_total`, and a client 64
+  notifications behind is disconnected (`rpc_minedblock_torn_down_total`).
+- `MachineVerify` (`internal/api/agg_sign.go`): signs only the mined
+  blocks it receives; evictions counted as above.
+- newHeads (`ChainHighestBlock`) and the tx gossip announcements
+  (`NewLocalTxsEvent`) coalesce the same way.
+
+A client-paced stream cannot be lossless without letting the client stall
+the node. A consumer that needs every block reads blocks by number
+(`eth_getBlockByNumber`, `eth_getLogs` over the range).
 
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
@@ -724,3 +776,76 @@ round 7). Tested: a SetCode in the new head's body, and the first-reset
 full sweep. **Open: tests for the 2-4 block lag walk (authorities read
 from intermediate bodies) and for the full-sweep fallback (lag above 4,
 non-linear reorg, missing parent).**
+
+## hash.DeriveShaETH does not match a reference ordered trie
+
+`hash.DeriveShaETH` (common/hash/mpt_trie.go:25) is documented as geth's canonical method but disagreed with a reference ordered trie on 2,213 of 3,000 random lists; it has no non-test callers. `hash.DeriveShaErigon` differs from the standard trie for elements that are empty or a single byte >= 0x80 (lcproof now refuses such elements before hashing). Owner: unassigned.
+
+## P256VERIFY (0x100) accepted inputs of the wrong length -- FIXED outright (2026-12-06)
+
+Before main 61cd9dfd, gov5 zero-padded P256VERIFY input shorter than 160 bytes
+and ignored bytes after 160. EIP-7951 (and revm, geth) return empty output for
+any length other than 160. Example triggers: a valid 160-byte input plus any
+trailing bytes, or a valid input whose last byte is 0x00 truncated to 159
+bytes; both returned 1 where every other client returns empty. Present at
+47dfc73a and every earlier pin.
+
+Ruling (coordinator, 2026-12-06): fixed outright, no activation height. Nobody
+re-executes chain-94 history: rs and n42-26 start from the CP1 state, gov5
+serves stored results, live blocks after the cutover run the same rule on all
+three clients, and the next replay re-executes everything with the fixed code.
+
+Residual: a gov5 resync of chain 94 from genesis with the fixed binary could
+differ at a block that called 0x100 with an input that is not 160 bytes long.
+None is known. A scan of the dry-run copy (HEIGHT 1..14,700,762, 35,077,424
+txs) found 0 top-level txs to 0x...0100. Internal calls are not covered; the
+next replay's hook must flag any call to 0x100 whose input length is not 160.
+
+Shared vectors: /data/n42-build/audit-notes/devnet/p256-length-v2/ (11 cases,
+sha256 4c45de7d...3568). Upstream suites through the P1 path: 2882/2882 after
+the fix (branch test/p1-precompile-vectors).
+
+## Static-jump fusion: two invariant caveats -- fusion stays ON for the cutover (2026-12-06)
+
+The interpreter runs legacy code through a fused execution view cached by
+CodeHash (internal/vm/fuse.go execView). An audit at main 801851ae found no
+path where fused and unfused execution differ (152 txs + 2710 per-gas sweep
+points byte-identical across plain, traced, fused-cold and fused-warm runs;
+shared vectors /data/n42-build/audit-notes/devnet/fused-ops-v1/, sha256
+6e3e685b...40da). Correctness rests on CodeHash == keccak256(Code) for every
+frame, which holds on every production path. Two places do not enforce it:
+
+1. Block-STM state reader reads code by address, not by hash
+   (internal/parallel/state_reader.go:145-161), and speculative runs write the
+   process-wide code-analysis cache. Harmless today (after EIP-6780 only 7702
+   designators change code within a block, and they halt at pc 0 under both
+   views) and ParallelEVM is off; Profile 1 refuses it at start-up.
+2. Witness code hashes are never checked (modules/state/witness/
+   state_reader.go:121-125, VerifyWitness). Only cmd/zkguest executes through
+   it; any future in-node stateless execution of a peer-supplied witness must
+   verify keccak(code) first.
+
+Coordinator ruling: fusion ON for the cutover, with execView verifying
+keccak(code) == CodeHash once per newly cached view (mismatch: no fusion,
+error log, counter), the fused-ops vectors as a regression gate, and P1
+refusing ParallelEVM. Prepared fallback, not merged: fix/p1-fusion-switch
+e86e96a2 (fusion off on P1: +7% on an ERC-20 call, +35% on a tight jump loop).
+
+Hit-side check (branch fix/fusion-hash-guard): the code-analysis cache entry
+now records the length and the first and last 8 bytes of the code it was
+built from, and both cache users check them.
+Guaranteed: a full keccak256(Code) == CodeHash check before the first build
+of an entry from either path (execView building the fused view, or
+Contract.isCode building the bitmap-only entry when fusion is off, e.g. under
+a tracer), and a length + edge-bytes comparison on every hit, allocation-free.
+A failed check, at build or hit, counts n42_evm_fused_view_hash_mismatch_total
+(now covering both paths), logs an error, computes the JUMPDEST bitmap
+frame-local, runs unfused, caches nothing and leaves the existing entry alone.
+With the cache enabled, isCode no longer reads the per-transaction jumpdests
+map, which is keyed by hash alone. Entries stored through the exported
+CodeAnalysisCache.Put carry no fingerprint and are never served to the
+interpreter. Not guaranteed: a contract whose code differs from the cached
+code only in the middle (same length, same first and last 8 bytes) is still
+served the cached view or bitmap. That remains theoretical: it requires a
+CodeHash/bytes mismatch on some path into the interpreter, and none is known
+(caveats 1 and 2 above are the candidates).

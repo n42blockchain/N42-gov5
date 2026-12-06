@@ -144,6 +144,15 @@ LOOP:
 	return aggSign, verifiers, nil
 }
 
+// MachineVerify signs the mined blocks it receives through MinedEntireEvent
+// with every registered verifier key.
+//
+// It may skip intermediate blocks: the miner publishes MinedEntireEvent
+// with TrySend, which never waits on a subscriber and, when this loop's
+// channel is full, evicts the oldest queued event (counted in
+// event_trysend_evicted_total). A client-paced stream cannot be lossless
+// without letting the client stall the node; a consumer that needs every
+// block reads blocks by number.
 func MachineVerify(ctx context.Context) error {
 	// With no verifier registered there is nothing to sign, but the
 	// subscription alone is not free: the miner builds the MinedEntireEvent

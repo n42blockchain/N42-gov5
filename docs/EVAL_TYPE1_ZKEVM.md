@@ -24,7 +24,7 @@
 
 | 组件 | 状态 | 问题 |
 |------|------|------|
-| **Witness 生成**（JMT Merkle proof） | ✅ 功能完整 | — |
+| **Witness 生成**（状态承诺 Merkle proof；native 链为 QMDB，eth-el 为以太坊 MPT，JMT 已弃用） | ✅ 功能完整 | — |
 | **Guest Input 构建** | ✅ 功能完整 | — |
 | **RISC-V Guest 程序**（完整区块重放） | ✅ 编译通过 | State root 计算不匹配 |
 | **SP1 客户端架构** | ✅ 接口就绪 | `submitToNetwork()` 是 TODO stub |
@@ -50,7 +50,7 @@
 
 **这已经是完整的区块状态转换证明架构。** 缺的只是：
 1. 连接到真实 SP1 证明网络
-2. 修复 state root 计算（guest 用 legacy Keccak，链用 JMT Blake3）
+2. 修复 state root 计算（guest 用 legacy Keccak，native 链用 QMDB，eth-el 用以太坊 MPT）
 3. 加入自定义预编译支持
 
 ---
@@ -61,7 +61,7 @@
 
 | Type-1 要求 | N42 | 差距 |
 |-------------|-----|------|
-| MPT + Keccak256 状态树 | JMT + Blake3 | **根本不同** |
+| MPT + Keccak256 状态树 | native 链（`--chain private`）：QMDB（Blake3）；eth-el：以太坊 MPT（Keccak256，stateRoot 字节兼容）；JMT 已不再是默认 | native 链**根本不同**；eth-el 一致 |
 | 标准以太坊预编译 | 有 + AI/PQ/CAS 扩展 | 扩展但兼容 |
 | 标准 EVM gas schedule | 一致 | ✅ |
 | 标准区块结构 | 相似但有自定义字段 | 接近 |
@@ -143,7 +143,7 @@ PQ 预编译是确定性的，可以加入 guest 程序。AI 推理和 CAS 有�
 ### 5.2 不推荐路径：Type-1 以太坊等价
 
 额外需要：
-- MPT + Keccak256 状态树支持（替代或双支持 JMT）：6-9 人月
+- MPT + Keccak256 状态树支持（native 链上替代或双支持 QMDB；eth-el 已使用 MPT）：6-9 人月
 - 完整以太坊共识规则适配：3-4 人月
 - **总计额外 9-13 人月，且破坏 N42 独有优势**
 
@@ -153,7 +153,7 @@ PQ 预编译是确定性的，可以加入 guest 程序。AI 推理和 CAS 有�
 
 ### 6.1 State Root 不匹配 — 评级：高（但可修复）
 
-Guest 程序的 `IntermediateRoot()` 使用 legacy Keccak 增量哈希，而链上使用 JMT Blake3（或 pre-Shanghai 的 legacy GenerateRootHash）。证明输出的 state root 和链上不匹配。
+Guest 程序的 `IntermediateRoot()` 使用 legacy Keccak 增量哈希，而 native 链（`--chain private`）使用 QMDB 提交 state root，eth-el 使用以太坊 MPT（JMT 已弃用，不再是默认）。因此 guest 的 `IntermediateRoot()`（legacy Keccak 增量）无法与 native 链的 QMDB root 相等；在 eth-el 上则必须与 H+1 的区块头比较（deferred execution，深度 1：区块 H 的 post-state root 记录在 header(H+1).Root）。
 
 **修复方案**：在 guest 中使用和链上相同的 root 计算逻辑（`GenerateRootHash` for pre-Shanghai）。
 

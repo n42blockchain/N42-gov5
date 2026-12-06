@@ -17,6 +17,7 @@
 package node
 
 import (
+	"errors"
 	"flag"
 	"strings"
 	"testing"
@@ -133,5 +134,33 @@ func TestProfile1StartupRefusesAncientDB(t *testing.T) {
 	cfg.NodeCfg.AncientDB = false
 	if err := enforceProfile1Startup(nil, cfg, chain, nil); err != nil {
 		t.Fatalf("ancient_db off refused: %v", err)
+	}
+}
+
+func TestProfile1StartupRefusesParallelEVM(t *testing.T) {
+	cfg, chain := profile1StartupConfig()
+	cfg.NodeCfg.ParallelEVM = true
+	err := enforceProfile1Startup(nil, cfg, chain, nil)
+	if !errors.Is(err, errProfile1ParallelEVM) || !strings.Contains(err.Error(), "parallel_evm (Block-STM) is not supported on Profile 1") {
+		t.Fatalf("parallel_evm on Profile 1: %v", err)
+	}
+	if cfg.Miner.GasCeil != 30000000 {
+		t.Fatal("refused start still rewrote the miner config")
+	}
+	cfg.NodeCfg.ParallelEVM = false
+	if err := enforceProfile1Startup(nil, cfg, chain, nil); err != nil {
+		t.Fatalf("parallel_evm off refused: %v", err)
+	}
+}
+
+func TestParallelEVMCheckLeavesOtherChainsAlone(t *testing.T) {
+	on := &conf.NodeConfig{ParallelEVM: true}
+	for _, chain := range []*params.ChainConfig{nil, {}, {N42Profile: 2}} {
+		if err := checkProfile1ParallelEVM(chain, on); err != nil {
+			t.Fatalf("non-Profile-1 chain %+v refused: %v", chain, err)
+		}
+	}
+	if err := checkProfile1ParallelEVM(&params.ChainConfig{N42Profile: params.N42Profile1}, on); err == nil {
+		t.Fatal("Profile 1 with parallel_evm accepted")
 	}
 }

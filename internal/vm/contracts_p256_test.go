@@ -215,3 +215,36 @@ func TestP256Constants(t *testing.T) {
 		t.Errorf("P256VerifyInputLength = %d, want 160", P256VerifyInputLength)
 	}
 }
+
+// TestP256VerifyInputLengthExact pins EIP-7951: a valid 160-byte input
+// verifies, and the same input with one trailing byte, or truncated so that
+// zero padding would be needed, returns empty output (no padding, no ignored
+// trailing data).
+func TestP256VerifyInputLengthExact(t *testing.T) {
+	p := &p256Verify{}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte("length"))
+	r, s, err := ecdsa.Sign(rand.Reader, key, hash[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := make([]byte, 160)
+	copy(input[0:32], hash[:])
+	r.FillBytes(input[32:64])
+	s.FillBytes(input[64:96])
+	key.PublicKey.X.FillBytes(input[96:128])
+	key.PublicKey.Y.FillBytes(input[128:160])
+
+	if out, err := p.Run(input); err != nil || len(out) != 32 || out[31] != 1 {
+		t.Fatalf("160-byte valid input: out=%x err=%v, want 1", out, err)
+	}
+	for _, in := range [][]byte{append(append([]byte{}, input...), 0x00), input[:159], {}} {
+		out, err := p.Run(in)
+		if err != nil || len(out) != 0 {
+			t.Fatalf("len %d: out=%x err=%v, want empty output and no error", len(in), out, err)
+		}
+	}
+}
