@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 type A struct {
@@ -85,4 +86,51 @@ func TestEvent_Send(t *testing.T) {
 
 	sub1.Unsubscribe()
 	sub2.Unsubscribe()
+}
+
+type stuckEventA struct{}
+type freeEventB struct{}
+type newEventC struct{}
+
+// A subscriber that stops reading blocks only the Send of its own value:
+// other event types still send and subscribe, including a type first seen
+// while the stuck Send is in flight.
+func TestEventStuckSubscriberDoesNotStallOthers(t *testing.T) {
+	var e Event
+	stuck := make(chan stuckEventA) // never read
+	sub, err := e.Subscribe(stuck)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := make(chan struct{})
+	go func() { e.Send(stuckEventA{}); close(sent) }()
+	time.Sleep(50 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b := make(chan freeEventB, 1)
+		if _, err := e.Subscribe(b); err != nil {
+			t.Error(err)
+			return
+		}
+		if n := e.Send(freeEventB{}); n != 1 {
+			t.Errorf("sent to %d subscribers, want 1", n)
+		}
+		if _, err := e.Subscribe(make(chan newEventC, 1)); err != nil {
+			t.Error(err)
+		}
+		e.Send(newEventC{})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stuck subscriber of another type stalled Send/Subscribe")
+	}
+	sub.Unsubscribe()
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Unsubscribe did not release the stuck Send")
+	}
 }
