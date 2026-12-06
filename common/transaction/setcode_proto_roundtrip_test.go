@@ -102,7 +102,10 @@ func TestSetCodeTxProtoRoundTrip(t *testing.T) {
 
 func TestSetCodeTxProtoRejectsMissingEncoding(t *testing.T) {
 	orig := signedSetCodeTxForProto(t)
-	pb := orig.toProtoFields()
+	pb, err := orig.toProtoFields()
+	if err != nil {
+		t.Fatal(err)
+	}
 	pb.Sign = nil
 	if _, err := txDataFromProtoMessage(pb); err == nil {
 		t.Fatal("expected error for set-code proto without canonical encoding")
