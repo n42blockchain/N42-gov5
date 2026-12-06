@@ -3,7 +3,7 @@ package vm
 import (
 	"testing"
 
-	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 )
 
 func TestAddFusedOpsSkipsWhenTableLacksJumpOps(t *testing.T) {
@@ -30,7 +30,7 @@ func TestExecViewReusesCachedFusedCodeAcrossContracts(t *testing.T) {
 		byte(JUMPDEST),
 		byte(STOP),
 	}
-	codeHash := types.BytesToHash([]byte("g65-exec-view-reuse"))
+	codeHash := crypto.Keccak256Hash(code)
 
 	first := &Contract{Code: code, CodeHash: codeHash}
 	view1 := execView(first)
@@ -64,7 +64,7 @@ func TestExecViewDoesNotCacheTheCallersCode(t *testing.T) {
 	// PUSH1 1 PUSH1 0 SSTORE PUSH1 0 PUSH1 0 SSTORE STOP: no static jump.
 	want := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
 	mapped := append([]byte(nil), want...) // stands for the transaction's memory
-	codeHash := types.BytesToHash([]byte("exec-view-owns-its-bytes"))
+	codeHash := crypto.Keccak256Hash(want)
 
 	execView(&Contract{Code: mapped, CodeHash: codeHash})
 	clear(mapped) // the read transaction ended and its pages were reused

@@ -730,3 +730,22 @@ keccak(code) == CodeHash once per newly cached view (mismatch: no fusion,
 error log, counter), the fused-ops vectors as a regression gate, and P1
 refusing ParallelEVM. Prepared fallback, not merged: fix/p1-fusion-switch
 e86e96a2 (fusion off on P1: +7% on an ERC-20 call, +35% on a tight jump loop).
+
+Hit-side check (branch fix/fusion-hash-guard): the code-analysis cache entry
+now records the length and the first and last 8 bytes of the code it was
+built from, and both cache users check them.
+Guaranteed: a full keccak256(Code) == CodeHash check before the first build
+of an entry from either path (execView building the fused view, or
+Contract.isCode building the bitmap-only entry when fusion is off, e.g. under
+a tracer), and a length + edge-bytes comparison on every hit, allocation-free.
+A failed check, at build or hit, counts n42_evm_fused_view_hash_mismatch_total
+(now covering both paths), logs an error, computes the JUMPDEST bitmap
+frame-local, runs unfused, caches nothing and leaves the existing entry alone.
+With the cache enabled, isCode no longer reads the per-transaction jumpdests
+map, which is keyed by hash alone. Entries stored through the exported
+CodeAnalysisCache.Put carry no fingerprint and are never served to the
+interpreter. Not guaranteed: a contract whose code differs from the cached
+code only in the middle (same length, same first and last 8 bytes) is still
+served the cached view or bitmap. That remains theoretical: it requires a
+CodeHash/bytes mismatch on some path into the interpreter, and none is known
+(caveats 1 and 2 above are the candidates).
