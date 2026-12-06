@@ -32,6 +32,13 @@ blocks; `blockHash` queries and criteria-free ranges still work. Done means
 the replay writers index their receipts and existing replayed data is
 re-indexed.
 
+Mitigated by the log index coverage marker (`rawdb.ReadLogIndexedFrom`,
+DatabaseInfo key `logIndexedFrom`): `eth_getLogs` serves blocks below the
+marker (all blocks when it is absent) by the bloom-gated receipt scan, which
+is bounded only by the RPC caps of 10000 blocks per query
+(`maxFilterBlockRange`) and 10000 logs per result (`maxLogResults`), so
+unindexed history is correct but slower than the index.
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -9,6 +10,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // coreTSignedTransfer signs a simple value-transfer transaction from
@@ -194,4 +196,19 @@ func coreTBadHash() (h types.Hash) {
 		h[i] = 0xAB
 	}
 	return h
+}
+
+// TestCoreTInsertChainMarksLogIndexCoverage: a genesis-started chain's live
+// insert path starts the log index coverage at block 1, the first block it
+// wrote, and later inserts leave it there.
+func TestCoreTInsertChainMarksLogIndexCoverage(t *testing.T) {
+	f := coreTGetChainFixture(t)
+	tx, err := f.DB.BeginRo(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	from, ok, err := rawdb.ReadLogIndexedFrom(tx)
+	require.NoError(t, err)
+	require.True(t, ok, "live insert must set the log index coverage marker")
+	require.Equal(t, f.Blocks[0].Header().(*block.Header).Number.Uint64(), from)
+	require.Equal(t, uint64(1), from)
 }
