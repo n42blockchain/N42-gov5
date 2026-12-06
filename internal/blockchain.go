@@ -1752,7 +1752,24 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// Every validator must retire executed pool transactions and refresh
 		// head subscribers. A local seal is only a speculative candidate on
 		// HotStuff; followers never emit that miner event at all.
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+		//
+		// TrySend, not Send: this runs on the HotStuff output loop, which must
+		// not wait on any subscriber. ChainHighestBlock subscribers are
+		// buffered and need the newest head, not every head: a full one has
+		// its oldest queued head replaced by this one. (The filter system's
+		// newHeads streams may thus skip a head if its loop is 10 behind.)
+		//
+		// In commit order, like currentBlock above: sent only while this
+		// commit is still the newest published one, under commitPublishMu,
+		// so a commit that lost the race to a newer one never sends its
+		// older head after the newer head (TrySend does not block). The
+		// send stays here, after the transaction index update, so a head
+		// subscriber can look up the head's transactions by hash.
+		bc.commitPublishMu.Lock()
+		if seq == bc.commitPublished {
+			event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *committedBlk, Inserted: true})
+		}
+		bc.commitPublishMu.Unlock()
 	}
 	return nil
 }

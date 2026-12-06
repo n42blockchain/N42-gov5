@@ -424,7 +424,15 @@ func (pool *TxsPool) addTxs(txs []*transaction.Transaction, local, sync bool) []
 				localTxs = append(localTxs, txs[i])
 			}
 		}
-		event.GlobalEvent.Send(common.NewLocalTxsEvent{Txs: localTxs})
+		// TrySend, not Send: the subscriber is the tx gossip broadcaster
+		// (internal/sync/tx_broadcaster.go, 256-event buffer), whose
+		// publish can wait up to 8 s per batch when the transaction topic
+		// has no peers (p2p PublishToTopic with MinSyncPeers > 0), so peers
+		// leaving the topic could make every local submission wait here,
+		// and the promotion below with it. On a full buffer the oldest
+		// announcement is evicted: its transactions stay in the pool and
+		// are only not gossiped (event_trysend_evicted_total).
+		event.GlobalEvent.TrySend(common.NewLocalTxsEvent{Txs: localTxs})
 	}
 
 	done := pool.requestPromoteExecutables(dirtyAddrs)
@@ -1264,11 +1272,20 @@ func (pool *TxsPool) scheduleLoop() {
 	}
 }
 
+// headEventBuffer sizes the pool's ChainHighestBlock channel. The commit
+// path publishes heads with TrySend, which never waits: when this buffer is
+// full the oldest queued head is evicted for the newest, so the loop always
+// sees the latest head. Skipping intermediate heads is safe here: the loop
+// resets from the last head it handled to the chain's CURRENT head, and reset
+// covers a multi-block gap (a linear extension needs no reinject; a reorg
+// walks both branches back to the common ancestor).
+const headEventBuffer = 16
+
 // blockChangeLoop listens for new block events and triggers pool resets.
 func (pool *TxsPool) blockChangeLoop() {
 	defer pool.wg.Done()
 
-	highestBlockCh := make(chan common.ChainHighestBlock)
+	highestBlockCh := make(chan common.ChainHighestBlock, headEventBuffer)
 	highestSub, _ := event.GlobalEvent.Subscribe(highestBlockCh)
 
 	oldBlock := pool.bc.CurrentBlock()
@@ -1291,12 +1308,22 @@ func (pool *TxsPool) blockChangeLoop() {
 			case <-pool.ctx.Done():
 				return
 			}
-			highestBlockCh = make(chan common.ChainHighestBlock)
+			highestBlockCh = make(chan common.ChainHighestBlock, headEventBuffer)
 			highestSub, _ = event.GlobalEvent.Subscribe(highestBlockCh)
 		case <-pool.ctx.Done():
 			highestSub.Unsubscribe()
 			return
 		case highestBlock, ok := <-highestBlockCh:
+			// Coalesce: the reset targets the chain's current head, so any
+			// heads queued behind this one are already covered by it.
+			for drained := false; ok && !drained; {
+				select {
+				case next := <-highestBlockCh:
+					highestBlock.Inserted = highestBlock.Inserted || next.Inserted
+				default:
+					drained = true
+				}
+			}
 			if ok && highestBlock.Inserted {
 				head := pool.bc.CurrentBlock()
 				// A block write fires this before the block is canonical; for an

@@ -1186,7 +1186,10 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 	// before push/propose -- see the comment there. Recording it again here
 	// would be a no-op (first write wins) kept only as history.
 	if concrete, ok := blk.(*block.Block); ok {
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *concrete, Inserted: true})
+		// TrySend: this runs on the leader's seal path (resultLoop or the
+		// async writer). A full head subscriber has its oldest queued head
+		// replaced by this one; none is waited for (see Event.TrySend).
+		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *concrete, Inserted: true})
 	}
 	return true
 }
@@ -2128,7 +2131,11 @@ func (w *worker) workLoop(recommit time.Duration) error {
 		timestamp   int64      // timestamp for each round of sealing.
 	)
 
-	newBlockCh := make(chan common.ChainHighestBlock, 10)
+	// The commit path publishes heads with TrySend: when this buffer is full
+	// the oldest queued head is evicted for the newest. Skipping heads is
+	// safe here: clearPending only needs the newest height, and a
+	// timer-driven build starts from the chain's current head.
+	newBlockCh := make(chan common.ChainHighestBlock, 256)
 	defer close(newBlockCh)
 
 	newBlockSub, _ := event.GlobalEvent.Subscribe(newBlockCh)
@@ -3134,7 +3141,10 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 		}
 		sort.Sort(hs)
 
-		event.GlobalEvent.Send(common.MinedEntireEvent{
+		// TrySend: this is the leader's build path, and minedBlock RPC
+		// clients pace the subscribers. A full subscriber has its oldest
+		// queued block replaced by this one; none is waited for.
+		event.GlobalEvent.TrySend(common.MinedEntireEvent{
 			Entire: state.EntireCode{
 				Codes:    hs,
 				Headers:  needHeaders,
