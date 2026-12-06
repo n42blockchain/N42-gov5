@@ -93,3 +93,30 @@ func (s *ViewCertServer) Serve(view uint64, from peer.ID) ([]byte, bool) {
 	}
 	return body, true
 }
+
+// viewCertObserver is told, under e.mu, of each Timeout this node sends and
+// each view it enters. Implementations must not block or take e.mu.
+type viewCertObserver interface {
+	// ownTimeout: Timeout(view) was sent (cause: timer, fplus1 for the
+	// AM33(b) join, catchup or announce for AM42); armed is how long the
+	// view timer runs from now.
+	ownTimeout(view ViewNumber, cause string, armed time.Duration)
+	// viewEntered: the engine moved to view, by any path.
+	viewEntered(view ViewNumber)
+}
+
+// setViewCertObserver installs o. Must only be called before the engine
+// starts processing events.
+func (e *ConsensusEngine) setViewCertObserver(o viewCertObserver) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.viewCertObs = o
+}
+
+// noteOwnTimeout tells the observer of a Timeout this node just sent.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) noteOwnTimeout(view ViewNumber, cause string) {
+	if e.viewCertObs != nil {
+		e.viewCertObs.ownTimeout(view, cause, e.pacemaker.Remaining())
+	}
+}

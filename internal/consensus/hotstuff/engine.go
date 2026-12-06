@@ -267,6 +267,10 @@ type ConsensusEngine struct {
 	// view, never leads it, so a message it calls stale is stale. Zero means
 	// unknown.
 	viewHint atomic.Uint64
+	// viewCertObs is the view_cert client (TC gap rule R3), told of every
+	// own Timeout and every view entered. Set once before the engine runs;
+	// called under e.mu, so it must not block or take e.mu.
+	viewCertObs viewCertObserver
 	// certCache remembers certificates (QC / TC) that verified, so the
 	// copies carried by many timeouts, votes and NewViews cost one pairing
 	// check, not one each (AM22(b), cert_cache.go), and remembers failed
@@ -1569,6 +1573,9 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	e.logVoteIntake()
 	e.roundState.AdvanceView(newView)
 	e.viewHint.Store(e.roundState.CurrentView())
+	if e.viewCertObs != nil {
+		e.viewCertObs.viewEntered(e.roundState.CurrentView())
+	}
 	// V14-3: failed aggregate checks at or below the lock are dead weight.
 	e.certCache.dropFailedAtOrBelow(e.roundState.LockedQC().View)
 	e.resetPacemaker(newView)
