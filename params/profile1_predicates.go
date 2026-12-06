@@ -66,14 +66,54 @@ func (c *ChainConfig) HotStuffRotateOnTimeout() (on bool, fromView uint64) {
 }
 
 // HotStuffTimeoutsMs returns the pacemaker's base and maximum view timeouts
-// in milliseconds (A16): baseTimeoutMs/maxTimeoutMs under Profile 1, else
-// the legacy baseTimeout/maxTimeout.
+// in milliseconds (A16). Under Profile 1 these are the effective values
+// derived from the genesis baseTimeoutMs/maxTimeoutMs and blockIntervalMs
+// (Profile1EffectiveTimeoutsMs); otherwise the legacy baseTimeout/maxTimeout.
 func (c *ChainConfig) HotStuffTimeoutsMs() (base, max uint64) {
 	if c == nil || c.HotStuff == nil {
 		return 0, 0
 	}
 	if c.IsProfile1() {
-		return c.HotStuff.BaseTimeoutMs, c.HotStuff.MaxTimeoutMs
+		return Profile1EffectiveTimeoutsMs(c.HotStuff.BaseTimeoutMs, c.HotStuff.MaxTimeoutMs, c.HotStuff.BlockIntervalMs)
 	}
 	return c.HotStuff.BaseTimeout, c.HotStuff.MaxTimeout
+}
+
+// Profile1EffectiveTimeoutsMs derives the Profile-1 view timer from the
+// genesis values (chain-94 timer ruling, 2026-12-06):
+//
+//	base_eff = max(baseTimeoutMs, ceil(3*I/2))
+//	max_eff  = max(maxTimeoutMs, 5*base_eff)
+//
+// with I = blockIntervalMs. A leader may not propose before parent.time + I,
+// so a base at or below I times out the first view of every tenure; the
+// floor keeps the timer above the pacing with margin. The genesis bytes,
+// the configDigest and the genesis hash are unchanged; every member
+// computes the same values. Arithmetic saturates at the uint64 maximum.
+func Profile1EffectiveTimeoutsMs(baseMs, maxMs, intervalMs uint64) (baseEff, maxEff uint64) {
+	floor := satAdd(intervalMs, intervalMs/2+intervalMs%2) // ceil(3I/2) = I + ceil(I/2)
+	baseEff = baseMs
+	if floor > baseEff {
+		baseEff = floor
+	}
+	five := satMul5(baseEff)
+	maxEff = maxMs
+	if five > maxEff {
+		maxEff = five
+	}
+	return baseEff, maxEff
+}
+
+func satAdd(a, b uint64) uint64 {
+	if s := a + b; s >= a {
+		return s
+	}
+	return ^uint64(0)
+}
+
+func satMul5(a uint64) uint64 {
+	if a > ^uint64(0)/5 {
+		return ^uint64(0)
+	}
+	return a * 5
 }
