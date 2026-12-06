@@ -109,6 +109,7 @@ type API struct {
 	accountManager *accounts.Manager
 	chainConfig    *params.ChainConfig
 	rpcMaxGasPrice uint64
+	rpcMaxFilters  int // polling filter cap; 0 is filters.DefaultMaxFilters
 
 	gpo   *Oracle
 	p2p   P2PAdmin   // optional; nil until SetP2P is called
@@ -306,7 +307,7 @@ func (api *API) Apis() []jsonrpc.API {
 			Service:   NewTxsPoolAPI(api),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(api, 5*time.Minute),
+			Service:   filters.NewFilterAPIWithLimit(api, 5*time.Minute, api.rpcMaxFilters),
 		}, {
 			Namespace: "n42",
 			Service:   NewConsensusAPI(api),
@@ -326,6 +327,10 @@ func (n *API) TxsPool() common.ITxsPool { return n.txspool }
 // SetRPCMaxGasPrice configures native transaction admission before RPC starts.
 // Zero keeps the historical 1000 gwei ceiling; it never disables fee checking.
 func (n *API) SetRPCMaxGasPrice(wei uint64) { n.rpcMaxGasPrice = wei }
+
+// SetRPCMaxFilters caps the polling filters installed at once; zero keeps
+// filters.DefaultMaxFilters. Call it before Apis.
+func (n *API) SetRPCMaxFilters(max int) { n.rpcMaxFilters = max }
 
 func (n *API) Database() kv.RwDB              { return n.db }
 func (n *API) Engine() consensus.Engine       { return n.engine }
