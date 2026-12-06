@@ -98,8 +98,9 @@ type ViewCertClient struct {
 	view       ViewNumber // the view the pending asks are for
 	gen        uint64     // bumped on every reset; stale timers check it
 	ctx        context.Context
-	cancel     context.CancelFunc // cancels the requests in flight for view
-	timers     []func() bool
+	cancel     context.CancelFunc     // cancels the requests in flight for view
+	timers     map[uint64]func() bool // pending timers by id; a timer removes itself when it fires
+	timerSeq   uint64
 	startAsk   bool             // (a) active for startView
 	startAsked map[peer.ID]bool // (a): peers asked once
 	wg         sync.WaitGroup
@@ -111,14 +112,9 @@ func NewViewCertClient(e *ConsensusEngine, net ViewCertNetwork) *ViewCertClient 
 		engine: e, net: net, clock: realViewCertClock{},
 		reply: ViewCertReplyTimeout, poll: ViewCertConnectPoll,
 		startAsked: make(map[peer.ID]bool),
+		timers:     make(map[uint64]func() bool),
 	}
-	c.spawn = func(f func()) {
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			f()
-		}()
-	}
+	c.spawn = func(f func()) { go f() }
 	return c
 }
 
@@ -159,19 +155,33 @@ func (c *ViewCertClient) Stop() {
 // flight, and starts a new generation. Caller must hold c.mu.
 func (c *ViewCertClient) resetLocked() {
 	c.gen++
-	for _, stop := range c.timers {
-		stop()
-	}
-	c.timers = nil
+	c.stopTimersLocked()
 	if c.cancel != nil {
 		c.cancel()
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 }
 
-// afterLocked schedules f for this generation. Caller must hold c.mu.
+// stopTimersLocked stops every pending timer. Caller must hold c.mu.
+func (c *ViewCertClient) stopTimersLocked() {
+	for _, stop := range c.timers {
+		stop()
+	}
+	clear(c.timers)
+}
+
+// afterLocked schedules f for this generation. The timer drops out of
+// c.timers when it fires, so the (a) poll in a long start view does not
+// grow the set. Caller must hold c.mu.
 func (c *ViewCertClient) afterLocked(d time.Duration, f func()) {
-	c.timers = append(c.timers, c.clock.AfterFunc(d, f))
+	c.timerSeq++
+	id := c.timerSeq
+	c.timers[id] = c.clock.AfterFunc(d, func() {
+		c.mu.Lock()
+		delete(c.timers, id)
+		c.mu.Unlock()
+		f()
+	})
 }
 
 // viewEntered (engine observer, under e.mu): any later view cancels all.
@@ -201,10 +211,7 @@ func (c *ViewCertClient) ownTimeout(view ViewNumber, cause string, armed time.Du
 	// (b): restart the schedule from this Timeout. In-flight requests for
 	// this view are kept.
 	c.gen++
-	for _, stop := range c.timers {
-		stop()
-	}
-	c.timers = nil
+	c.stopTimersLocked()
 	gen := c.gen
 	if first := viewCertAskOffset(0); first < armed {
 		c.afterLocked(first, func() { c.scheduledAsk(gen, view, 0, armed) })
@@ -274,10 +281,17 @@ func (c *ViewCertClient) startScan(gen uint64, view ViewNumber) {
 
 // request sends one request and takes its reply.
 func (c *ViewCertClient) request(ctx context.Context, pid peer.ID, view ViewNumber) {
-	if ctx.Err() != nil { // the view advanced during this ask
+	// wg.Add happens under c.mu with the stopped check, so Stop (which sets
+	// stopped under c.mu before wg.Wait) never races a late Add.
+	c.mu.Lock()
+	if c.stopped || ctx.Err() != nil { // stopped, or the view advanced during this ask
+		c.mu.Unlock()
 		return
 	}
+	c.wg.Add(1)
+	c.mu.Unlock()
 	c.spawn(func() {
+		defer c.wg.Done()
 		body, err := c.net.RequestViewCert(ctx, pid, uint64(view), c.reply)
 		if err != nil {
 			log.Debug("hotstuff: view_cert no reply", "peer", pid, "view", view, "err", err)
