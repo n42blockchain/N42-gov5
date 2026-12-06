@@ -53,7 +53,6 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
-	event "github.com/n42blockchain/N42/modules/event/v2"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/modules/state"
@@ -110,6 +109,7 @@ type API struct {
 	accountManager *accounts.Manager
 	chainConfig    *params.ChainConfig
 	rpcMaxGasPrice uint64
+	rpcMaxFilters  int // polling filter cap; 0 is filters.DefaultMaxFilters
 
 	gpo   *Oracle
 	p2p   P2PAdmin   // optional; nil until SetP2P is called
@@ -307,7 +307,7 @@ func (api *API) Apis() []jsonrpc.API {
 			Service:   NewTxsPoolAPI(api),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(api, 5*time.Minute),
+			Service:   filters.NewFilterAPIWithLimit(api, 5*time.Minute, api.rpcMaxFilters),
 		}, {
 			Namespace: "n42",
 			Service:   NewConsensusAPI(api),
@@ -327,6 +327,10 @@ func (n *API) TxsPool() common.ITxsPool { return n.txspool }
 // SetRPCMaxGasPrice configures native transaction admission before RPC starts.
 // Zero keeps the historical 1000 gwei ceiling; it never disables fee checking.
 func (n *API) SetRPCMaxGasPrice(wei uint64) { n.rpcMaxGasPrice = wei }
+
+// SetRPCMaxFilters caps the polling filters installed at once; zero keeps
+// filters.DefaultMaxFilters. Call it before Apis.
+func (n *API) SetRPCMaxFilters(max int) { n.rpcMaxFilters = max }
 
 func (n *API) Database() kv.RwDB              { return n.db }
 func (n *API) Engine() consensus.Engine       { return n.engine }
@@ -1454,45 +1458,9 @@ func (s *BlockChainAPI) MinedBlock(ctx context.Context, address types.Address) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to create subscription: %w", err)
 	}
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error("panic in MinedEntire subscription, recovered", "panic", r)
-			}
-		}()
-		entire := make(chan common.MinedEntireEvent, 20)
-		blocksSub, err := event.GlobalEvent.Subscribe(entire)
-		if err != nil {
-			log.Error("failed to subscribe to MinedEntireEvent", "err", err)
-			return
-		}
-		for {
-			select {
-			case b := <-entire:
-				// Type assert Entire from interface{} to *state.EntireCode
-				entireCode, ok := b.Entire.(state.EntireCode)
-				if !ok {
-					log.Warn("MinedEntireEvent.Entire is not state.EntireCode")
-					continue
-				}
-				var pushData state.EntireCode
-				pushData.Entire = entireCode.Entire.Clone()
-				pushData.Entire.Header.Root = types.Hash{}
-				pushData.Headers = entireCode.Headers
-				pushData.Codes = entireCode.Codes
-				pushData.Rewards = entireCode.Rewards
-				pushData.CoinBase = entireCode.CoinBase
-				log.Trace("send mining block", "addr", address, "blockNr", entireCode.Entire.Header.Number.Hex(), "blockTime", time.Unix(int64(entireCode.Entire.Header.Time), 0).Format(time.RFC3339))
-				notifier.Notify(rpcSub.ID, pushData)
-			case <-rpcSub.Err():
-				blocksSub.Unsubscribe()
-				return
-			case <-notifier.Closed():
-				blocksSub.Unsubscribe()
-				return
-			}
-		}
-	}()
+	go pumpMinedBlocks(address, rpcSub.Err(), notifier.Closed(), func(data interface{}) error {
+		return notifier.Notify(rpcSub.ID, data)
+	})
 	return rpcSub, nil
 }
 

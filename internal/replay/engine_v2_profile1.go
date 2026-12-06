@@ -206,6 +206,16 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 		if err := rawdb.WriteReceipts(dstTx, number, receipts); err != nil {
 			return nil, fmt.Errorf("write receipts block %d: %w", number, err)
 		}
+		// The log index eth_getLogs answers address/topic ranges from; the
+		// live insert path writes it the same way (blockchain_write.go).
+		if err := rawdb.WriteLogIndex(dstTx, number, receipts); err != nil {
+			return nil, fmt.Errorf("write log index block %d: %w", number, err)
+		}
+	}
+	// The first block this run writes starts the index coverage (set once):
+	// blocks below it were written by an earlier, unindexed run or not here.
+	if err := rawdb.MarkLogIndexedFrom(dstTx, number); err != nil {
+		return nil, fmt.Errorf("mark log index coverage block %d: %w", number, err)
 	}
 	if err := rawdb.WriteExecutedResult(dstTx, blk.Hash(), exec); err != nil {
 		return nil, fmt.Errorf("write executed result block %d: %w", number, err)

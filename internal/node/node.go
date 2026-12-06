@@ -243,6 +243,7 @@ type Node struct {
 	mobilePacketService *mobileverify.PacketService       // mobile attestation packet distribution (nil if disabled)
 	mobileRegistry      *mobileverify.Registry            // mobile BLS registry (nil if disabled)
 	mobileCohort        *mobileverify.CohortCoordinator   // block-height cross-node cohort cert merge (nil if disabled)
+	mobileCohortHook    *mobileverify.AsyncHeightHook     // runs the cohort's commit-height hook off the commit path (nil if disabled)
 	mobileCohortRelay   *mobileverify.CohortRelay         // gossip wiring for the cohort merge protocol (nil if disabled)
 	mobileCertStore     *mobileverify.CertStore           // attestation certificates (nil if disabled)
 	mobileHTTPServer    *mobileverify.HTTPServer          // phone-facing HTTP surface (nil if disabled)
@@ -1601,6 +1602,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	node.api = api.NewAPI(bc, chainKv, engine, pool, node.AccountManager(), cfg.ChainCfg)
 	node.api.SetRPCMaxGasPrice(cfg.NodeCfg.RPCMaxGasPrice)
+	node.api.SetRPCMaxFilters(cfg.NodeCfg.RPCMaxFilters)
 	node.api.SetGpo(api.NewOracle(bc, miner, cfg.ChainCfg, gpoParams))
 	node.api.SetP2P(&p2pAdminAdapter{svc: p2p, node: &node})
 	node.api.SetMiner(&minerAdminAdapter{m: miner})
@@ -2777,7 +2779,10 @@ func (n *Node) startMobileVerify() error {
 	// — wired generically through BlockChain so this package stays decoupled
 	// from mobileverify (see SetOnBlockCommitted's doc comment).
 	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
-		realBC.SetOnBlockCommitted(n.mobileCohort.OnBlockCommitted)
+		// Off the commit path: the hook runs on the HotStuff output loop,
+		// and a cohort cascade does gossip and certificate work.
+		n.mobileCohortHook = mobileverify.NewAsyncHeightHook(n.mobileCohort.OnBlockCommitted)
+		realBC.SetOnBlockCommitted(n.mobileCohortHook.Notify)
 	}
 
 	// Cross-node cohort-merge gossip: index announcements (pre-aggregation
@@ -3460,6 +3465,12 @@ func (n *Node) stopServices() []error {
 			if n.mobileCommitter != nil {
 				n.mobileCommitter.Stop() // final commit drains pending
 				n.mobileCommitter = nil
+			}
+			// The hook first: its callback cascades the cohort, which
+			// gossips through the relay. Stop waits at most 5 s.
+			if n.mobileCohortHook != nil {
+				n.mobileCohortHook.Stop()
+				n.mobileCohortHook = nil
 			}
 			if n.mobileCohortRelay != nil {
 				n.mobileCohortRelay.Stop()

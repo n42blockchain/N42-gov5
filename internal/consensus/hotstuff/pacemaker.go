@@ -102,9 +102,10 @@ func NewPacemaker(baseTimeoutMs, maxTimeoutMs uint64) *Pacemaker {
 
 // SetFixedBase turns the adaptive base off (on=true) or back on. Profile 1
 // sets it: the observed commit latency includes the slot-align wait
-// (blockIntervalMs), so 2*p95 would lift the base above the genesis
-// baseTimeoutMs, and the genesis digest commits to the timeouts, so every
-// member must use baseTimeoutMs/maxTimeoutMs unchanged or members diverge.
+// (blockIntervalMs), so 2*p95 would lift the base above the configured
+// one, and the genesis digest commits to the timeouts, so every member must
+// use the same values or members diverge: the effective timer derived from
+// the genesis (params.Profile1EffectiveTimeoutsMs), never an observed one.
 // Turning it on also drops the samples already collected.
 func (p *Pacemaker) SetFixedBase(on bool) {
 	p.mu.Lock()

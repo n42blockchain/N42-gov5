@@ -47,7 +47,20 @@ var (
 // Hash represents the 32 byte Keccak256 hash of arbitrary data.
 type Hash [HashLength]byte
 
+// BytesToHash sets b to hash, like every other BytesToHash in the tree.
+// If b is larger than len(h), b will be cropped from the left.
+//
+// It used to return sha3-256(b), so StringToHash, BigToHash and HexToHash
+// hashed too and every caller expecting a copy got another value (the
+// eth_getLogs topic decoder among them). Hashing is Sha3BytesToHash.
 func BytesToHash(b []byte) Hash {
+	var h Hash
+	h.SetBytes(b)
+	return h
+}
+
+// Sha3BytesToHash returns the sha3-256 (FIPS 202, not Keccak) hash of b.
+func Sha3BytesToHash(b []byte) Hash {
 	h3 := sha3.New256()
 	h3.Write(b)
 	r := h3.Sum(nil)

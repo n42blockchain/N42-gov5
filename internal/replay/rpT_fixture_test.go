@@ -151,6 +151,24 @@ type rpTSourceFixture struct {
 // so EngineV2 (Accede mode) can reopen it cleanly.
 func rpTBuildSourceChain(tb testing.TB, numBlocks int) *rpTSourceFixture {
 	tb.Helper()
+	return rpTBuildSourceChainLogs(tb, numBlocks, nil)
+}
+
+// rpTLogTopic is the topic rpTLogCreate's constructor logs.
+var rpTLogTopic = types.HexToHash("0x7e9a1c0000000000000000000000000000000000000000000000000000000001")
+
+// rpTLogCreate is creation code whose constructor emits LOG1(rpTLogTopic)
+// and deploys nothing.
+func rpTLogCreate() []byte {
+	code := append([]byte{0x7f}, rpTLogTopic[:]...)
+	return append(code, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00)
+}
+
+// rpTBuildSourceChainLogs is rpTBuildSourceChain where the blocks with
+// logBlocks[n] set (block numbers) carry a contract creation that emits one
+// LOG1(rpTLogTopic) instead of a transfer.
+func rpTBuildSourceChainLogs(tb testing.TB, numBlocks int, logBlocks map[uint64]bool) *rpTSourceFixture {
+	tb.Helper()
 	ctx := context.Background()
 
 	modules.N42Init()
@@ -253,6 +271,11 @@ func rpTBuildSourceChain(tb testing.TB, numBlocks int) *rpTSourceFixture {
 			Gas:       100_000,
 			To:        &to,
 			Value:     uint256.NewInt(1_000_000_000_000_000),
+		}
+		if logBlocks[header.Number.Uint64()] {
+			inner.To = nil
+			inner.Value = uint256.NewInt(0)
+			inner.Data = rpTLogCreate()
 		}
 		txn := transaction.NewTx(inner)
 		signed, serr := transaction.SignTx(txn, signer, keys[from])

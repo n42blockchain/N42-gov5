@@ -217,6 +217,12 @@ var rpcFlags = []cli.Flag{
 		Category:    "HTTP-RPC",
 		Destination: &DefaultConfig.NodeCfg.RPCMaxGasPrice,
 	},
+	&cli.IntFlag{
+		Name:        "rpc.maxfilters",
+		Usage:       "Maximum polling filters (eth_newFilter, eth_newBlockFilter, eth_newPendingTransactionFilter) installed at once (0 retains the 10000 default)",
+		Category:    "HTTP-RPC",
+		Destination: &DefaultConfig.NodeCfg.RPCMaxFilters,
+	},
 	&cli.StringFlag{
 		Name:        "http.corsdomain",
 		Usage:       "允许跨域请求的域名 (逗号分隔，* 表示所有)",

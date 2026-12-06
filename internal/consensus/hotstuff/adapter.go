@@ -259,6 +259,11 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	baseTimeout, maxTimeout := h.config.BaseTimeout, h.config.MaxTimeout
 	if h.chainConfig.IsProfile1() {
 		baseTimeout, maxTimeout = h.chainConfig.HotStuffTimeoutsMs()
+		log.Info("HotStuff Profile-1 view timer",
+			"genesisBaseTimeoutMs", h.chainConfig.HotStuff.BaseTimeoutMs,
+			"genesisMaxTimeoutMs", h.chainConfig.HotStuff.MaxTimeoutMs,
+			"blockIntervalMs", h.chainConfig.HotStuff.BlockIntervalMs,
+			"baseTimeoutMs", baseTimeout, "maxTimeoutMs", maxTimeout)
 	}
 	h.engine = NewConsensusEngineWithEpochManager(
 		engineIndex,
