@@ -1620,7 +1620,9 @@ func writeEnginePayloadBlock(tx kv.RwTx, blk *block.Block, receipts block.Receip
 		}
 	}
 	rawdb.WriteHeader(tx, header)
-	if err := rawdb.WriteReceipts(tx, header.Number.Uint64(), receipts); err != nil {
+	// No log index rows here: refused inside the index coverage, where
+	// eth_getLogs would read only the index (rawdb.WriteReceiptsUnindexed).
+	if err := rawdb.WriteReceiptsUnindexed(tx, header.Number.Uint64(), receipts); err != nil {
 		return types.Hash{}, err
 	}
 	rawdb.WriteTxLookupEntries(tx, blk)

@@ -1,13 +1,17 @@
 package internal
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 	event "github.com/n42blockchain/N42/modules/event/v2"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // logCreate is creation code whose constructor emits LOG1(topic).
@@ -195,4 +199,67 @@ func TestCommitLogsUnreadableBlockCounted(t *testing.T) {
 	if got := commitLogsUnreadable.Get(); got != before+1 {
 		t.Fatalf("unknown committed hash not counted (%d -> %d)", before, got)
 	}
+}
+
+// A restart whose start-up repair pulls the committed head back (the
+// applied head A is below the stored committed head H) re-commits A+1..H
+// later. The announcer's floor is the post-repair head A, so each of
+// A+1..H gets exactly one event, ascending, when it is committed again.
+func TestCommitLogsRestartAfterCanonicalPullBack(t *testing.T) {
+	topic := commitLogsTopicFor(t)
+	c := NewP1LogChainForTest(t)
+	c.Add()
+	c.CommitTip()
+	a := len(c.Blocks)
+	const n = 4
+	for i := 0; i < n; i++ {
+		c.AddUncommitted(c.Sign(nil, 0, logCreate(topic)))
+	}
+	h := len(c.Blocks)
+	c.Commit(h)
+	tip := c.Blocks[h-1]
+
+	// The executor's outputs for A+1..H, restored below as their
+	// re-execution would write them again.
+	saved := make(map[uint64]block.Receipts)
+	if err := c.DB.View(context.Background(), func(tx kv.Tx) error {
+		for k := a + 1; k <= h; k++ {
+			saved[uint64(k)] = rawdb.ReadRawReceipts(tx, uint64(k))
+			if len(saved[uint64(k)]) == 0 {
+				t.Fatalf("block %d has no receipts", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Applied head A < committed head H: Start's alignment pulls the
+	// committed head back to A.
+	if err := c.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteQMDBApplied(tx, uint64(a), c.Blocks[a-1].Hash())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.Restart()
+	hash, num, ok := c.Chain.committedHeadForLogs()
+	if !ok || num != uint64(a) || hash != c.Blocks[a-1].Hash() {
+		t.Fatalf("after restart committed head %d %x (ok %v), want the applied head %d", num, hash, ok, a)
+	}
+
+	ch := commitLogsSubscribe(t, 64)
+	// Re-execution of A+1..H: receipts and applied head back at H.
+	if err := c.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		for k := a + 1; k <= h; k++ {
+			if err := rawdb.WriteReceipts(tx, uint64(k), saved[uint64(k)]); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteQMDBApplied(tx, uint64(h), tip.Hash())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Chain.CommitToCanonical(tip.Hash()); err != nil {
+		t.Fatalf("re-commit block %d: %v", h, err)
+	}
+	wantAscending(t, commitLogsBlocks(ch, topic, 700*time.Millisecond), uint64(a+1), uint64(h))
 }

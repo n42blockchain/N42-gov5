@@ -163,7 +163,6 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	bc.forker = NewForkChoice(bc, nil)
 	bc.process = NewStateProcessor(config, bc, engine)
 	bc.validator = NewBlockValidator(config, bc, engine)
-	bc.startCommitLogs()
 
 	return bc, nil
 }
@@ -884,6 +883,10 @@ func (bc *BlockChain) Start() error {
 			log.Warn("miner speculative computer pre-warm failed", "err", err)
 		}
 	}
+	// After every startup repair: alignCanonicalToAppliedOnStartup can pull
+	// the committed head back, and the blocks above it are re-committed
+	// later; a floor taken before the repair would silence their logs.
+	bc.startCommitLogs()
 	// One Add per goroutine started right here — an Add larger than the
 	// number of goroutines makes Close()'s wg.Wait() block forever and every
 	// shutdown die on the 30s watchdog (observed fleet-wide when the third

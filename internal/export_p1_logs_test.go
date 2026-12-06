@@ -32,6 +32,8 @@ type P1LogChainForTest struct {
 	Sender  types.Address
 	b       *p1Builder
 	node    *p1Node
+	genesis *block.Block
+	hs      *hotstuff.HotStuff
 	parent  *block.Header
 	carried rawdb.ExecutedResult
 }
@@ -78,10 +80,28 @@ func NewP1LogChainForTest(t *testing.T) *P1LogChainForTest {
 		identity: hotstuff.H2V4ChainIdentity{ChainID: cfg.ChainID.Uint64(), GenesisHash: genesis.Hash()},
 		key:      key, signer: transaction.LatestSignerForChainID(cfg.ChainID)}
 	node := startP1Node(t, db, genesis, cfg, hs)
+	// BlockChain.Start starts the commit-time log announcer; this fixture
+	// does not run Start (its background loops), so start the announcer
+	// alone, before the first commit as Start does.
+	node.bc.startCommitLogs()
 	parent := genesis.Header().(*block.Header)
 	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
 	return &P1LogChainForTest{t: t, DB: db, Chain: node.bc, Config: cfg, Sender: sender,
-		b: b, node: node, parent: parent, carried: carried}
+		b: b, node: node, genesis: genesis, hs: hs, parent: parent, carried: carried}
+}
+
+// Restart closes the chain and opens a new BlockChain over the same
+// database, running the full BlockChain.Start (start-up repairs included).
+func (c *P1LogChainForTest) Restart() {
+	c.t.Helper()
+	if err := c.Chain.Close(); err != nil {
+		c.t.Fatalf("close: %v", err)
+	}
+	node := startP1Node(c.t, c.DB, c.genesis, c.Config, c.hs)
+	if err := node.bc.Start(); err != nil {
+		c.t.Fatalf("start: %v", err)
+	}
+	c.node, c.Chain = node, node.bc
 }
 
 // Sign signs a transaction from Sender with the next nonce.

@@ -25,7 +25,10 @@ included), from `internal/commit_logs.go`.
   Warn and counted in `chain_commit_logs_dropped_blocks`. A client that
   must not miss logs re-reads the range with `eth_getLogs`.
 - Subscriptions do not survive a restart and nothing is replayed: a new
-  subscriber sees blocks committed after it subscribed.
+  subscriber sees blocks committed after it subscribed. The announcer
+  starts after the start-up repairs (`BlockChain.Start`), so when the
+  restart pulls the committed head back to the applied head, the blocks
+  above it get their event when they are re-committed.
 - Only blocks made canonical by `CommitToCanonicalWith` are announced.
   Replay-v2 output, what a snapshot import writes up to its pivot, and
   eth-el payloads written by the engine API (`engine_state_adapter.go`,
@@ -51,6 +54,32 @@ marker (all blocks when it is absent) by the bloom-gated receipt scan, which
 is bounded only by the RPC caps of 10000 blocks per query
 (`maxFilterBlockRange`) and 10000 logs per result (`maxLogResults`), so
 unindexed history is correct but slower than the index.
+
+Writers of canonical blocks or receipts outside the live insert path, and
+how each keeps the marker honest:
+
+- replay-v2 (`internal/replay/engine_v2.go`, `engine_v2_profile1.go`):
+  writes the index and sets the marker (branch
+  `fix/replay-writes-log-index`).
+- eth-el engine payloads (`writeEnginePayloadBlock`): store receipts
+  through `rawdb.WriteReceiptsUnindexed`, which refuses receipts with logs
+  for a block at or above the marker
+  (`ErrUnindexedReceiptsInLogIndexCoverage`). eth-el datadirs never set the
+  marker (only `writeBlockWithStateMode` does), so this only fires on a
+  misused datadir.
+- snapshot import (`internal/snapshotjoin`): refuses a datadir that holds
+  block 1 (`requireFreshDatabase`), so no marker can exist, and writes no
+  receipts.
+- checkpoint (`internal/sync/checkpoint`), torrentsync
+  (`internal/sync/torrentsync`), history backfill (`internal/sync/backfill`)
+  and the eth-el downloader write blocks or canonical rows but no
+  receipts: such a block has no logs on either `eth_getLogs` path, so
+  nothing is missed.
+- genesis (`genesis_block.go`, `fix_genesis_cmd.go`): block 0, no
+  receipts.
+
+A new non-live receipts writer must either write the index or call
+`rawdb.WriteReceiptsUnindexed` / `rawdb.CheckUnindexedReceipts`.
 
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 

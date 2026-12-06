@@ -93,3 +93,29 @@ func TestWriteEnginePayloadBlockRoundTripsSetCodeTx(t *testing.T) {
 	require.Len(t, head.Transactions(), 1)
 	require.EqualValues(t, transaction.SetCodeTxType, head.Transactions()[0].Type())
 }
+
+// An engine payload's receipts carry no log index rows, so the writer
+// refuses receipts with logs for a block inside the log index coverage
+// instead of hiding them from eth_getLogs.
+func TestWriteEnginePayloadBlockRefusesUnindexedLogsInCoverage(t *testing.T) {
+	db := memdb.NewTestDB(t)
+	header := &block.Header{
+		ParentHash: types.Hash{0x01},
+		Number:     uint256.NewInt(5),
+		GasLimit:   30_000_000,
+		Time:       2,
+		BaseFee:    uint256.NewInt(7),
+		Difficulty: uint256.NewInt(0),
+	}
+	blk := block.NewBlock(header, nil).(*block.Block)
+	receipts := block.Receipts{{Status: 1, Logs: []*block.Log{{Address: types.Address{0x01}}}}}
+
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.MarkLogIndexedFrom(tx, 5)
+	}))
+	err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		_, err := writeEnginePayloadBlock(tx, blk, receipts, nil)
+		return err
+	})
+	require.ErrorIs(t, err, rawdb.ErrUnindexedReceiptsInLogIndexCoverage)
+}
