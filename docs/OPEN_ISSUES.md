@@ -25,7 +25,10 @@ included), from `internal/commit_logs.go`.
   Warn and counted in `chain_commit_logs_dropped_blocks`. A client that
   must not miss logs re-reads the range with `eth_getLogs`.
 - Subscriptions do not survive a restart and nothing is replayed: a new
-  subscriber sees blocks committed after it subscribed.
+  subscriber sees blocks committed after it subscribed. The announcer
+  starts after the start-up repairs (`BlockChain.Start`), so when the
+  restart pulls the committed head back to the applied head, the blocks
+  above it get their event when they are re-committed.
 - Only blocks made canonical by `CommitToCanonicalWith` are announced.
   Replay-v2 output, what a snapshot import writes up to its pivot, and
   eth-el payloads written by the engine API (`engine_state_adapter.go`,

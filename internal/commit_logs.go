@@ -54,14 +54,16 @@ import (
 //     pivot a snapshot import (snapshotjoin) writes, and eth-el payloads
 //     written by the engine API (internal/api/engine_state_adapter.go,
 //     writeEnginePayloadBlock). The announcer starts above the committed
-//     head it finds at start, so such history is never announced later
-//     either; eth_getLogs serves it.
+//     head it finds at start (after the start-up repairs), so such history
+//     is never announced later either; eth_getLogs serves it.
 //   - Committed blocks are final: no RemovedLogsEvent is ever sent on
 //     HotStuff, so log subscribers never see removed: true.
 //   - Nothing is replayed across a restart: the announcer starts at the
-//     committed head the node restarted with. Subscriptions do not survive a
-//     restart either; a new subscriber sees the logs of blocks committed
-//     after it subscribed.
+//     committed head the start-up repairs leave (BlockChain.Start). When
+//     the repairs pull the committed head back below the stored one, the
+//     blocks above it are announced again when they are re-committed.
+//     Subscriptions do not survive a restart either; a new subscriber sees
+//     the logs of blocks committed after it subscribed.
 //
 // Non-HotStuff chains are unchanged: they keep the import-time event.
 
@@ -85,11 +87,18 @@ func LogsEventAtCommit(engine consensus.Engine) bool {
 	return engine != nil && !engine.Type().UsesTimerDrivenSealing()
 }
 
-// startCommitLogs starts the announcer on HotStuff chains. It is not in
-// bc.wg: a subscriber that stopped reading can hold its feed Send
-// indefinitely, and Close must not wait on that. It exits on bc.ctx.
+// startCommitLogs starts the announcer on HotStuff chains. Start calls it
+// after the start-up repairs, so its floor is the committed head the repairs
+// leave: alignCanonicalToAppliedOnStartup can lower the committed head below
+// the one stored, and the blocks above the lowered head are announced when
+// they are committed again. No commit can precede it: CommitToCanonicalWith
+// is reached only from the HotStuff service, the decide follower and the
+// miner, which the node starts after BlockChain.Start returns
+// (internal/node/node.go), so no wake is lost before the announcer exists.
+// It is not in bc.wg: a subscriber that stopped reading can hold its feed
+// Send indefinitely, and Close must not wait on that. It exits on bc.ctx.
 func (bc *BlockChain) startCommitLogs() {
-	if !bc.canonicalByCommitOnly() {
+	if !bc.canonicalByCommitOnly() || bc.commitLogsWake != nil {
 		return
 	}
 	a := &commitLogsAnnouncer{bc: bc, announced: make(map[uint64]types.Hash)}
