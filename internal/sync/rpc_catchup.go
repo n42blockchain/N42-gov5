@@ -46,6 +46,28 @@ func headIsConsensusBlock(chain common.IBlockChain) bool {
 	return string(h.Extra[:len(hotStuffExtraMagic)]) == string(hotStuffExtraMagic)
 }
 
+// genesisForkRecovery reports whether a catch-up round whose committed head
+// is genesis may import with branch-switch authority. The equal-height fork
+// recovery above keys off a consensus head block, which genesis is not, so a
+// node whose applied head is an abandoned height-1 sibling (a VIEW-1 block
+// sealed and applied before the view's TC; under the profile-1 timer floor
+// the leader seals at parent.time+8 s, so this is common at chain start)
+// requested 1..target without authority forever: the committed height-1
+// block was future-queued as a passive sibling switch on every round and
+// the node stayed at height 0. The authority is granted only once a
+// verified CommitQC has named a committed block above genesis (CatchUpTo,
+// CatchUpToHash, a Decide anchor): the commit is what authorizes leaving the
+// abandoned sibling. It is sticky, like the above-genesis path: from then on
+// every round at a genesis head is authorized, including rounds whose target
+// came from a peer's height claim, until the committed head moves. That
+// claim never grants it by itself. Which branch a round may import is
+// bounded as on the above-genesis path: under syncanchor Enforce only the
+// QC-anchored prefix executes, and the unwind keeps its lineage checks and
+// the committed-block floor. With applied == genesis the authority is a no-op.
+func (s *Service) genesisForkRecovery(self uint64) bool {
+	return self == 0 && s.verifiedCommitTarget.Load() > 0
+}
+
 // catchUpInterval is how often a leader-driven node polls whether it has fallen
 // behind peers in HEIGHT. A node that committed a view but couldn't import the
 // block (or produced a startup fork) lags in height while its VIEW stays in
@@ -372,7 +394,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	// authenticated is executed first, before anything new is fetched.
 	if syncanchor.Current() == syncanchor.Enforce {
 		head := currentBlockNumber(s.cfg.chain)
-		s.releaseAnchoredTail(head != nil && head.Uint64() > 0 && headIsConsensusBlock(s.cfg.chain))
+		s.releaseAnchoredTail(head != nil && (head.Uint64() > 0 && headIsConsensusBlock(s.cfg.chain) || s.genesisForkRecovery(head.Uint64())))
 	}
 	self := currentBlockNumber(s.cfg.chain)
 	if self == nil || target <= self.Uint64() {
@@ -398,6 +420,11 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 		start = from
 	} else if self.Uint64() > 0 && headIsConsensusBlock(s.cfg.chain) {
 		start = self.Uint64()
+		authorized = true
+	} else if s.genesisForkRecovery(self.Uint64()) {
+		// The committed head is genesis (no N42H magic, never re-inserted):
+		// the range already starts at height 1, where the winning sibling
+		// sits, and only the authority is missing.
 		authorized = true
 	}
 	// Deep-fork backtrack: a node that applied MORE than one losing block
