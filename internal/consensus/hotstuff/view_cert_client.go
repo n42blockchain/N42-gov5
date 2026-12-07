@@ -141,13 +141,25 @@ func (c *ViewCertClient) SetMemberMap(isMember func(peer.ID) bool) {
 	c.isMember = isMember
 }
 
+// committeeSize is n for selectLocked, read from the engine (1 if unknown).
+//
+// Lock order: e.mu before c.mu. The engine calls viewEntered and ownTimeout
+// under e.mu, and those take c.mu, so nothing may take e.mu (any engine
+// method that locks) while holding c.mu. Call this without c.mu.
+func (c *ViewCertClient) committeeSize() int {
+	if vs := c.engine.CurrentValidatorSet(); vs != nil {
+		return int(vs.Len())
+	}
+	return 1
+}
+
 // selectLocked picks the peers of one ask step among candidates: every
 // mapped member and at most n unmapped peers, starting at the rotation
-// offset, which then advances. Caller must hold c.mu.
-func (c *ViewCertClient) selectLocked(candidates []peer.ID) []peer.ID {
-	n := 1
-	if vs := c.engine.CurrentValidatorSet(); vs != nil {
-		n = int(vs.Len())
+// offset, which then advances. Caller must hold c.mu; n comes from
+// committeeSize, read before c.mu was taken.
+func (c *ViewCertClient) selectLocked(candidates []peer.ID, n int) []peer.ID {
+	if n < 1 {
+		n = 1
 	}
 	var out, unmapped []peer.ID
 	for _, pid := range candidates {
@@ -311,8 +323,9 @@ func (c *ViewCertClient) scheduledAsk(gen uint64, view ViewNumber, i int, armed 
 	}
 	c.mu.Unlock()
 	peers := c.net.ViewCertPeers()
+	n := c.committeeSize()
 	c.mu.Lock()
-	ask := c.selectLocked(peers)
+	ask := c.selectLocked(peers, n)
 	c.mu.Unlock()
 	for _, pid := range ask {
 		c.request(ctx, pid, view)
@@ -329,6 +342,7 @@ func (c *ViewCertClient) startScan(gen uint64, view ViewNumber) {
 	}
 	c.mu.Unlock()
 	peers := c.net.ViewCertPeers()
+	n := c.committeeSize()
 	c.mu.Lock()
 	if !c.currentLocked(gen, view) || !c.startAsk {
 		c.mu.Unlock()
@@ -341,7 +355,7 @@ func (c *ViewCertClient) startScan(gen uint64, view ViewNumber) {
 			fresh = append(fresh, pid)
 		}
 	}
-	ask := c.selectLocked(fresh)
+	ask := c.selectLocked(fresh, n)
 	for _, pid := range ask {
 		c.startAsked[pid] = true
 	}
