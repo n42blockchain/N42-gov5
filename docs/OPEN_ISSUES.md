@@ -712,7 +712,20 @@ this gov5 behaviour as an accepted exception (n42-b2, 2026-12-06).
 pool's stateless admission checks (sender recovery included) in the
 gossip validator.**
 
-## SetCode (type-4) transactions cannot be read back from the pool journal (2026-12-06)
+## SetCode (type-4) transactions and the pool journal -- FIXED in a60ab6fa (2026-12-06)
+
+**Status at the pin a60ab6fa: fixed.**
+- 94989e1f (merged in 0f3093b4) adds the SetCode case to the protobuf decode,
+  authorization list included.
+- 4adec1b2 tests the pool journal round trip and the Profile-1 reload of
+  SetCode transactions.
+- a5c3af73 makes Marshal return the SetCode canonical-encoding error instead
+  of writing a bad entry.
+
+A pooled type-4 now survives a restart. The proto decode is a stopgap until
+the journal stores canonical EIP-2718 bytes (see "Frozen-body codec" below).
+The text below is the original finding.
+
 
 `transaction.Marshal` writes a type-4 transaction, but the protobuf
 decode switch (common/transaction/transaction.go, `default:` arm) has
@@ -722,8 +735,8 @@ unreadable and drops it ("Dropped unreadable persisted tx journal
 entries"), so a pooled type-4 does not survive a restart. Found while
 writing the Profile-1 self-sponsored admission tests, which therefore
 cover the reload path only through AddRemotes (the same addTxs path).
-**Open: add the SetCodeTx proto decode (authorization list included)
-and a journal round-trip test.**
+~~Open: add the SetCodeTx proto decode (authorization list included)
+and a journal round-trip test.~~ Done; see the status above.
 
 ## eth_sendTransaction with an authorizationList is not tested end to end (2026-12-06)
 
