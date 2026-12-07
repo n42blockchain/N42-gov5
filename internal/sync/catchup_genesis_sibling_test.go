@@ -203,3 +203,51 @@ func TestCatchUpSiblingAboveGenesisSwitches(t *testing.T) {
 			chain.appliedNumber(), chain.switchCount())
 	}
 }
+
+// Adversarial (review finding F2): the committed head is genesis, the node
+// applied the abandoned A1 and a verified CommitQC target (5) grants
+// branch-switch authority. Every peer serves a DIFFERENT height-1 branch X1..X5
+// that no QC anchors (no header embeds a QC naming any of its blocks). Under
+// the anchor gate in enforce mode the authority must not be usable to leave A1
+// for X: nothing of X may execute and the applied head must stay A1.
+//
+// Limits: the harness cannot express "the CommitQC names a block of the real
+// committed branch" together with peers that only serve X, so the anchored
+// side (B) is simply absent from the network; the test pins that authority
+// alone, without an anchor, never switches branches.
+func TestCatchUpGenesisSiblingUnanchoredBranchNotAdopted(t *testing.T) {
+	t.Cleanup(syncanchor.SetForTest(syncanchor.Enforce))
+	genesis := anchorChain(0, allVerified)[0]
+	a1 := anchorBlock(genesis.Hash(), 1, 0xa1, fakeExtra(1, 0, comtypes.Hash{}))
+	// kindFor == nil: X carries no embedded QC, so nothing anchors it.
+	x := anchorExtend([]block.IBlock{genesis}, 5, 0xc1, nil)
+	chain := newHarnessChain(genesis)
+	if _, err := chain.InsertChain([]block.IBlock{a1}); err != nil {
+		t.Fatal(err)
+	}
+	chain.canonLag = 1 // committed head is genesis
+	net := newHarnessNet(t, chain)
+	net.svc.cfg.blockImportNotifier = &fakeAnchorVerifier{}
+	net.svc.claimQuorum.Store(1)
+	for i := 0; i < 3; i++ {
+		net.addPeer(5, harnessHonest, append([]block.IBlock{genesis}, x...)...)
+	}
+
+	net.svc.CatchUpTo(5) // verified CommitQC target > 0 => genesisForkRecovery
+	net.svc.CatchUpTo(5) // a retry must not change the outcome
+
+	if chain.switchCount() != 0 {
+		t.Fatalf("switched onto an unanchored branch (%d switches)", chain.switchCount())
+	}
+	if chain.head.Hash() != a1.Hash() || chain.appliedNumber() != 1 {
+		t.Fatalf("applied head moved off A1 to height %d", chain.appliedNumber())
+	}
+	for _, b := range x {
+		if n := chain.perHash[b.Hash()]; n != 0 {
+			t.Fatalf("unanchored block %d executed %d times", b.Number64().Uint64(), n)
+		}
+		if chain.appliedLocked(b.Hash()) {
+			t.Fatalf("unanchored block %d is on the applied lineage", b.Number64().Uint64())
+		}
+	}
+}
