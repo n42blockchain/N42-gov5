@@ -208,9 +208,20 @@ Metrics to watch (Prometheus, port 6060 by default via `--pprof`):
 
 ## 5. Upgrade procedure
 
-Do validators one at a time only if the 4-validator set keeps quorum (HotStuff
-needs 2f+1 of 4, so one down at a time); stop and upgrade the follower last or
-first at your choice. Check the head after each node.
+**Ruling: all members in ONE maintenance window.** Close the chain to the
+public (RPC and transaction intake) first. Stop every member and the follower,
+upgrade them all to the new pin, then start them all. Reopen only after every
+member runs the new pin and the head advances on all of them. Do not run a
+mixed old/new member set as a steady state:
+- the old pin's split shapes (the 0x0302 call, the P256VERIFY input-length
+  rule) stay live while any old member runs;
+- old members keep the 6 s / 30 s timer, which drags liveness (AM45, section 3).
+
+A rolling, node-by-node order (one validator down at a time, so 3 of 4 keep
+quorum, checking the head after each node) is ONLY the rehearsed fallback. Use
+it when a single member must be redone inside the window, not as the plan.
+
+Each member goes through the steps below, inside the window.
 
 1. **Stop the old process.** Find the real node pid (not a wrapper script):
    `pgrep -af '/n42 '` and `ls -l /proc/<pid>/exe` must point to the 47dfc73a
@@ -235,7 +246,7 @@ first at your choice. Check the head after each node.
    (internal/consensus/hotstuff/cp1_floor.go:80-87). A key with no journal and
    no floor abstains (timeouts only) until given one
    (hotstuff/vote_floor.go:17-31). Never reuse a key that signed on another
-   copy of the datadir.
+   copy of the datadir. How to read F and q: see "Reading F and q" below.
 5. **Check the start-up log** shows the "HotStuff Profile-1 view timer" line
    with 12000/60000 (section 4), then check the head advances. `eth_blockNumber` on 127.0.0.1 twice, a few
    seconds apart; every validator and the follower should reach the same head
@@ -248,6 +259,41 @@ first at your choice. Check the head after each node.
    pivot (expect -32010).
 7. Check the metrics of section 4 (all zero) and the fusion counter.
 
+### Reading F and q for a rollback or bundle floor
+
+Read them only from a STOPPED node (the datadir must not be open).
+
+F is the highest VIEW the key has signed of any kind. The journal keeps it in
+four fields: lastVotedView, lastCommitVotedView, highestTimeoutView and
+sealReservedView (the proposal reserve). F is the maximum of the four.
+
+1. Journal votes and the commit certificate. Use the read-only tool, built
+   from the pin:
+   `go build -tags nosqlite,noboltdb -o n42-consensus-anchor ./cmd/n42-consensus-anchor`
+   Then:
+   `./n42-consensus-anchor --db <datadir>/chaindata`
+   It prints JSON with `lastVotedView`, `lastCommitVotedView`,
+   `commitQc.view`, `number` and `blockHash`. It refuses a datadir whose
+   QMDB applied head is not the canonical head.
+2. Timeouts and proposals. The tool does not print highestTimeoutView or
+   sealReservedView. Take them from the node's own log, which also covers
+   everything signed after the last start:
+
+       zgrep -ah -e '"msg":"hotstuff: recovering persisted state"' <datadir>/log/n42.log* | tail -1
+       zgrep -ah -e '"msg":"view timed out' -e '"msg":"hotstuff: proposal broadcast"' \
+         -e '"msg":"deferred vote: block checked' -e '"msg":"suppressing duplicate commit vote"' \
+         <datadir>/log/n42.log* | grep -o '"view":[0-9]*' | cut -d: -f2 | sort -n | tail -1
+
+   The first line is the journal as of the last start; it gives all four
+   fields. The second is the highest VIEW signed since then.
+   F = max(step 1, both lines of step 2).
+3. q is the highest verified certificate view of the bundle or datadir you
+   start from: `commitQc.view` from step 1 run on that datadir, or the
+   `q = <view>` in the bundle's `CP1 init done` line.
+   Then: floor = max(VAT(q+1), F+1).
+
+A plain in-place restart of an intact datadir needs no floor (step 4 above).
+
 ## 6. Open issues to know
 
 All in docs/OPEN_ISSUES.md:
@@ -258,8 +304,8 @@ All in docs/OPEN_ISSUES.md:
   cutover; fallback fix/p1-fusion-switch e86e96a2 not merged; report any
   non-zero mismatch counter.
 - "Gossip relay of pool-refused transactions" (line 700): accepted known gap.
-- "SetCode (type-4) transactions cannot be read back from the pool journal"
-  (line 715), "eth_sendTransaction with an authorizationList is not tested end
+- "SetCode (type-4) transactions and the pool journal" (FIXED in the pin:
+  a pooled type-4 survives a restart), "eth_sendTransaction with an authorizationList is not tested end
   to end" (line 728), "No end-to-end test of the serial fallback after
   ErrParallelNotApplicable" (line 739).
 - "Frozen-body codec still stores uncovered tx types as protobuf" (line 751).
