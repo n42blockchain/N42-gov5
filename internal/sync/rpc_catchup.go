@@ -56,9 +56,14 @@ func headIsConsensusBlock(chain common.IBlockChain) bool {
 // block was future-queued as a passive sibling switch on every round and
 // the node stayed at height 0. The authority is granted only once a
 // verified CommitQC has named a committed block above genesis (CatchUpTo,
-// CatchUpToHash): the commit is what authorizes leaving the abandoned
-// sibling. The committed-block floor and the lineage checks of the unwind
-// still apply, and with applied == genesis the authority is a no-op.
+// CatchUpToHash, a Decide anchor): the commit is what authorizes leaving the
+// abandoned sibling. It is sticky, like the above-genesis path: from then on
+// every round at a genesis head is authorized, including rounds whose target
+// came from a peer's height claim, until the committed head moves. That
+// claim never grants it by itself. Which branch a round may import is
+// bounded as on the above-genesis path: under syncanchor Enforce only the
+// QC-anchored prefix executes, and the unwind keeps its lineage checks and
+// the committed-block floor. With applied == genesis the authority is a no-op.
 func (s *Service) genesisForkRecovery(self uint64) bool {
 	return self == 0 && s.verifiedCommitTarget.Load() > 0
 }
