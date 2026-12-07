@@ -30,3 +30,21 @@ func TestMissingSourceFailsBeforeDatabaseOpen(t *testing.T) {
 		t.Fatal("missing database accepted")
 	}
 }
+
+func TestHighestSignedViewTakesEveryKindOfSignature(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state hotstuff.ConsensusState
+		want  hotstuff.ViewNumber
+	}{
+		{"vote", hotstuff.ConsensusState{LastVotedView: 9, LastCommitVotedView: 8, HighestTimeoutView: 7, SealReservedView: 6}, 9},
+		{"commit vote", hotstuff.ConsensusState{LastVotedView: 8, LastCommitVotedView: 9}, 9},
+		{"timeout", hotstuff.ConsensusState{LastVotedView: 5, LastCommitVotedView: 5, HighestTimeoutView: 14741096}, 14741096},
+		{"sealed proposal", hotstuff.ConsensusState{LastVotedView: 5, SealReservedView: 12}, 12},
+		{"never signed", hotstuff.ConsensusState{}, 0},
+	} {
+		if got := highestSignedView(&tc.state); got != tc.want {
+			t.Errorf("%s: q = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
