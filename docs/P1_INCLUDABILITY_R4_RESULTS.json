@@ -1,0 +1,3829 @@
+{
+  "schema": "gov5-p1-includability-results-2",
+  "vectorsFile": "p1_includability_vectors_r4.json",
+  "vectorsSha256": "e8f60b12b54a06c5e65dbfb99de5b2ec95b4d6a31a9948c48a9f6ed4c9e972fa",
+  "vectorsSchema": "n42-p1-includability-vectors-4",
+  "count": 171,
+  "vectors": [
+    {
+      "name": "accept_empty_block",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_one_transfer",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_legacy_eip155",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_decode",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: too few elements for transaction.dynamicFeeTxRLP"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: too few elements for transaction.dynamicFeeTxRLP"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_type_blob",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_type"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "import body",
+        "error": "block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_type_altsig",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "tx_decode",
+        "tx_type"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "unsupported ethereum tx type: 0x50"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "unsupported ethereum tx type: 0x50"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_signature_y_parity_2",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature",
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid transaction v, r, s values"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [fdf5257b26c8d56569ae19e714b87bd15762fe4223aa8cde248b2061fd969bc7]: invalid transaction v, r, s values"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_unknown_type_byte",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "tx_type"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "unsupported ethereum tx type: 0x05"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "unsupported ethereum tx type: 0x05"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_chain_id",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [5147ef618c0bd79f5e124ebf2d160de03fa53c01dc6ef29cae305e9b4abf59a4]: invalid chain id for signer"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_legacy_without_chain_id",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: legacy transaction without a chain id"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_signature_high_s",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid transaction v, r, s values"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [cfd3686b6f4c089283b80fa6310ea8abf1658426d2c92af9cf730d36db6b41eb]: invalid transaction v, r, s values"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_priority_fee_equal_fee_cap",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_priority_fee_above_fee_cap",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "priority_fee_above_fee_cap"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "priority_fee_above_fee_cap",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: max priority fee per gas higher than max fee per gas: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tip: 2000000001, gasFeeCap: 2000000000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "priority_fee_above_fee_cap",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [9a79ff75aec294bcf8caa4a3701ecb4b1537460b96a16416528f18b438f0d5e0]: max priority fee per gas higher than max fee per gas: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tip: 2000000001, gasFeeCap: 2000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_fee_cap_equal_base_fee",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_fee_cap_below_base_fee",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "fee_cap_below_base_fee"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "fee_cap_below_base_fee",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: max fee per gas less than block base fee: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, gasFeeCap: 999999999 baseFee: 1000000000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "fee_cap_below_base_fee",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [61a8162e30ca704b08f9cee21e3fdbeb595fd29ae8167e974d45f70731080fd2]: max fee per gas less than block base fee: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, gasFeeCap: 999999999 baseFee: 1000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_empty_authorization_list",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "empty_authorization_list"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "empty_authorization_list",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: set code transaction with empty auth list"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "empty_authorization_list",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [02adf0d9c5396ed1c284efb386b593daf4943867d0a3ea657ab9bd3efc4c7d3d]: set code transaction with empty auth list (sender 0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_initcode_at_cap",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_initcode_over_cap",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "initcode_size"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "initcode_size",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: max initcode size exceeded: code size 131073 limit 131072"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "initcode_size",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [1c78c2eac2ce132cab465ecdc0a73b393e6cafe6ac8d8b016d4312653ca0ba71]: max initcode size exceeded: code size 131073 limit 131072"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce_max"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce_max",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce at its maximum"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce_max",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [897273ae371cb5985a9906c07c5a186fba6d6e7b6a87f6db79fc47c451e33609]: nonce has max value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, nonce: 18446744073709551615"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_intrinsic_transfer_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_intrinsic_transfer_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas",
+        "intrinsic_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic gas 21000 exceeds gas limit 20999"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [300a2ad326d691da8575f8fae11e3405961ce5b8aab98b8f8ac8f424081291e5]: intrinsic gas too low: have 20999, want 21000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_intrinsic_self_transfer_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_intrinsic_self_transfer_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas",
+        "intrinsic_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic gas 12000 exceeds gas limit 11999"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [cded948f080e0a4a42b013272ab88bf1f10c690d6d5f8d2978b2bea6db275c00]: intrinsic gas too low: have 11999, want 12000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_floor_gas_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_floor_gas_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "floor_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: gas below the calldata floor: insufficient gas for floor data gas cost: have 31383, want 31384"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "floor_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [b0349b5b3198b66fdd6089b1a86fcf5e59f09d134d2551216a6d41e505446eee]: insufficient gas for floor data gas cost: have 31383, want 31384"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_intrinsic_access_list_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_intrinsic_access_list_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic gas 29228 exceeds gas limit 29227"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [9e3d60570074e73728030f1addd31c7453a70f6d79b03725f42bd70d388c2667]: intrinsic gas too low: have 29227, want 29228"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_intrinsic_authorization_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_intrinsic_authorization_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "intrinsic_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic gas 22816 exceeds gas limit 22815"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [23d12b93c49d72deba7a306a9d907ed382e4395efc17125e2ff5c8aadcda0575]: intrinsic gas too low: have 22815, want 22816"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_execution_gas_at_cap",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_execution_gas_over_cap",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "execution_gas_cap"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "execution_gas_cap",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic or floor gas above the transaction gas cap: insufficient gas for floor data gas cost: intrinsic cost 4205560, floor 16777240"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "execution_gas_cap",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [33f5fc3b1b42e6a1a74c6401e3abb625518e19c0adf11c021c353ddc95576551]: insufficient gas for floor data gas cost: intrinsic cost 4205560, floor 16777240"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_block_gas_at_limit",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_block_gas_over_by_one",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 exceeds its gas limit at tx 2"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_three_170m_transfers",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 exceeds its gas limit at tx 2"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_two_170m_one_140m",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_relayed_authorization",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_authority_then_sender",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 1: authority is a sender in the block: sender decbf93e is an authority of an earlier authorization"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec]: nonce too low: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 0 state: 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_sender_then_authority",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 1: authority is a sender in the block: authority decbf93e is a sender in the block"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_sender_then_authority_next_nonce",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 1: authority is a sender in the block: authority decbf93e is a sender in the block"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_self_sponsored_authorization",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: authority is a sender in the block: authority b27b1eca is a sender in the block"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [cc0484edec42314c5c2e47d788f141a34e4e21f3f2414f36627a80e37d582165]: nonce too low: address 0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e, tx: 1 state: 2"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_self_sponsored_authorization_alone",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: authority is a sender in the block: authority b27b1eca is a sender in the block"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_unrecoverable_authorization_ignored",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_sender_with_code",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "sender_code",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e has code"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "sender_code",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec]: sender not an eoa: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, codehash: 0x8bad9ba94613fec1e809fab581b571a885374d55530adda2718a1d613e9a5c60"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_delegated_sender",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "sender_code",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e has code"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_delegated_sender_second",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "sender_code"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "sender_code",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e has code"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_nonces_contiguous",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_nonces_interleaved",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_gap_first",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce 6, state expects 5"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [e1c7705022f0c8a58003a386a32e52113a01a7cbbdace7c89f56c896622c7ccb]: nonce too high: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 6 state: 5"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_too_low",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce 4, state expects 5"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [1dc266907ad45c3183aabaa1980426203512f18abe79e3428a99945133d89ce8]: nonce too low: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 4 state: 5"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_duplicate",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce 5, state expects 6"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [5b245385451584638551678b7c2b0395cc2abfec22be3a6189f4c0363d40d455]: nonce too low: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 5 state: 6"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_gap_later",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce 7, state expects 6"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 2 from block 2 [0e2357a08f7e001c9d528b2a5a76ff40facc74180ee030367a0d6bc2084234ef]: nonce too high: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 7 state: 6"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_nonce_unknown_sender",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance",
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 46f6cb12 nonce 1, state expects 0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [abb1ea687dcaa87f283a276cb415aa449bdef80bf8246295b391238dde02e93e]: nonce too high: address 0x46F6Cb121Ac8404555B0A4a54E9De2A64d362924, tx: 1 state: 0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_balance_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_one_wei_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x2632e314a001 exceeds balance 0x2632e314a000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 42000000000000 want 42000000000001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_balance_two_transactions_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_two_transactions_one_wei_short",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x4c65c6294002 exceeds balance 0x4c65c6294001"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_balance_worst_case_at_fee_cap",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_worst_case_at_fee_cap",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0xbefe6f672001 exceeds balance 0xbefe6f672000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [bbfbeb13c9506592b68a60b579385284f638bcc0c0e123c3a16a09b9f4724bd9]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 210000000000000 want 210000000000001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_fund_then_spend",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 2bc67cda worst-case cost 0x6f0818cb6c6a000 exceeds balance 0x0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [d18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549]: insufficient funds for gas * price + value: address 0x2Bc67CDA3D2Eb5190b2A8c7Ce91EBc696cd6c0a9 have 0 want 500042000000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_fund_then_spend_partial",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 2bc67cda worst-case cost 0xde0dce68a78a000 exceeds balance 0x6f06e73453c5000"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_spend_then_receive",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_binding_consistent",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_binding_empty_block",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_block_size_at_cap",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_block_size_one_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_size"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_size",
+        "stage": "stream",
+        "error": "message length 1052 exceeds max chunk size 1051"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "block_size",
+        "stage": "stream",
+        "error": "message length 1052 exceeds max chunk size 1051"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_ommers_hash_empty_list",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: ommersHash is not zero: 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: ommersHash is not zero: 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_difficulty",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: difficulty is not zero: 1"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: difficulty is not zero: 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_gas_limit",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: gasLimit is not hotstuff.gasLimit: 480000001, want 480000000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: gasLimit is not hotstuff.gasLimit: 480000001, want 480000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_blob_gas_used",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: blob gas fields are not zero: blobGasUsed 131072, excessBlobGas 0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: blob gas fields are not zero: blobGasUsed 131072, excessBlobGas 0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_excess_blob_gas",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: blob gas fields are not zero: blobGasUsed 0, excessBlobGas 1"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: blob gas fields are not zero: blobGasUsed 0, excessBlobGas 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_access_list_hash",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: element 22 is not the empty gap: 0x45f31d07d7d6ccc87dd6e0588b8cf2121e830dc6034010ee3bd4be1c9b9cc712"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: element 22 is not the empty gap: 0x45f31d07d7d6ccc87dd6e0588b8cf2121e830dc6034010ee3bd4be1c9b9cc712"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_slot_number",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "SlotNumber 3 at block 2, want the block number"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "SlotNumber 3 at block 2, want the block number"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_no_registry_root",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "missing MobileRegistryRoot at block 2 after MobileAnchor and Glamsterdam activation"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "missing MobileRegistryRoot at block 2 after MobileAnchor and Glamsterdam activation"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_no_requests_hash",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields",
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: requestsHash is absent"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: requestsHash is absent"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_no_withdrawals_root",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: withdrawalsRoot is absent"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: withdrawalsRoot is absent"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_form_legacy_extra",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_form"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "check",
+        "error": "profile 1: invalid header extraData: 12 bytes, at least 108 (magic, view, seal)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_form",
+        "stage": "import header",
+        "error": "profile 1: invalid header extraData: 12 bytes, at least 108 (magic, view, seal)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_link_parent_hash",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check (retry)",
+        "error": "unknown ancestor"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "unknown ancestor"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_link_number",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check",
+        "error": "parent 78ac0a40d48dde4c has height 1, want 2"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "parent 78ac0a40d48dde4c has height 1, want 2"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_link_timestamp_same_slot",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check",
+        "error": "profile 1: timestamp not in a slot after the parent: 1763966984 \u003c parent 1763966984 + 8"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "profile 1: timestamp not in a slot after the parent: 1763966984 \u003c parent 1763966984 + 8"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_link_timestamp_off_grid",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check",
+        "error": "profile 1: timestamp not on the slot grid: 1763966993 (genesis 1763966976, interval 8 s)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "profile 1: timestamp not on the slot grid: 1763966993 (genesis 1763966976, interval 8 s)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_header_link_base_fee",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check",
+        "error": "profile 1: baseFee is not the EIP-1559 value of the parent: 2000000000, want 1000000000 (parent baseFee 1000000000, gasUsed 240000000, gasLimit 480000000)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "profile 1: baseFee is not the EIP-1559 value of the parent: 2000000000, want 1000000000 (parent baseFee 1000000000, gasUsed 240000000, gasLimit 480000000)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_payload_header",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "payload_header"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "payload_header",
+        "stage": "payload",
+        "error": "block hash 0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537, proposal names 0x5547b64090ca2a092337fe56b9d7e7d0d0cdef80337a437775c9328b4a6da398"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "payload_header",
+        "stage": "payload",
+        "error": "block hash 0xfcb63b2b6eed49c6f82ccd11dc940a0dc3b05ec708233ed1cd372f9d79f01537, proposal names 0x5547b64090ca2a092337fe56b9d7e7d0d0cdef80337a437775c9328b4a6da398"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_committee_evidence",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "committee_evidence"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "committee_evidence",
+        "stage": "committee (emulated)",
+        "error": "ParentBeaconRoot mismatch at block 2: committee-evidence link broken (emulated)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "committee_evidence",
+        "stage": "import committee (emulated)",
+        "error": "ParentBeaconRoot mismatch at block 2: committee-evidence link broken (emulated)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_deferred_state_root",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (deferred_result): deferred execution: header 2 carries parent state root 18262a892874b510, this node executed 6730573887c3338a"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "import deferred",
+        "error": "block execution invalid: deferred execution: header 2 carries parent state root 18262a892874b510, this node executed 6730573887c3338a"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_deferred_receipts_root",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (deferred_result): deferred execution: header 2 carries parent receipts root abcd62ad39786fc0, this node executed 43344e948c742aff"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "import deferred",
+        "error": "block execution invalid: deferred execution: header 2 carries parent receipts root abcd62ad39786fc0, this node executed 43344e948c742aff"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_deferred_logs_bloom",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (deferred_result): deferred execution: header 2 carries a parent bloom that differs from this node's"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "import deferred",
+        "error": "block execution invalid: deferred execution: header 2 carries a parent bloom that differs from this node's"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_deferred_gas_used",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (deferred_result): deferred execution: header 2 carries parent gas used 21001, this node executed 21000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "import deferred",
+        "error": "block execution invalid: deferred execution: header 2 carries parent gas used 21001, this node executed 21000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_deferred_requests_hash",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "deferred_fields"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (deferred_result): deferred execution: requestsHash is not the parent's executed EIP-7685 requests hash: header 2 carries 0x0193508af51443e8967af9efc90de2c0599b0fbf9175ad2016b163d65f30e36d, this node executed 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "deferred_fields",
+        "stage": "import deferred",
+        "error": "block execution invalid: deferred execution: requestsHash is not the parent's executed EIP-7685 requests hash: header 2"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_root_dropped_tx",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (tx_root): header does not commit to the block: tx_root: transactions root bb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a, header e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "import body",
+        "error": "transaction root hash mismatch: have bb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a, want e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_root_added_tx",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (tx_root): header does not commit to the block: tx_root: transactions root fdedfe794baa5e9a9979d37bb3257feaf318c74aa8b4cef4557929354bf8855f, header e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "import body",
+        "error": "transaction root hash mismatch: have fdedfe794baa5e9a9979d37bb3257feaf318c74aa8b4cef4557929354bf8855f, want e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_root_reordered",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (tx_root): header does not commit to the block: tx_root: transactions root 62b5e855eaccde49c292c5a29c70178eb58b3ff462285c6d07337f477b99d688, header e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "import body",
+        "error": "transaction root hash mismatch: have 62b5e855eaccde49c292c5a29c70178eb58b3ff462285c6d07337f477b99d688, want e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_root_swapped_body",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (tx_root): header does not commit to the block: tx_root: transactions root a9a09089f5348368758e88674b35b47f0dd54d35e1ac6c1a61b9a8de6b768025, header e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "import body",
+        "error": "transaction root hash mismatch: have a9a09089f5348368758e88674b35b47f0dd54d35e1ac6c1a61b9a8de6b768025, want e4252e16f8365d4f6a85f78870869ed02f1353fd785fa2ea0a3eac20b3869b79"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_header_only",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot 84c4df92219df22cab976156a23c8d34b48f46d1f691660af83b85921c71529e, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0x84c4df92219df22cab976156a23c8d34b48f46d1f691660af83b85921c71529e, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_body_amount",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_body",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_body): header does not commit to the block: rewards_body: body rewards a9b8e2c06e2ba0077ddb45f1495c8793e71b6ce4a0014c52d1cef141a9162a98 (2), header rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40 (2)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40, body rewards 0xa9b8e2c06e2ba0077ddb45f1495c8793e71b6ce4a0014c52d1cef141a9162a98"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_body_dropped",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_body",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_body): header does not commit to the block: rewards_body: body rewards c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470 (0), header rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40 (2)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40, body rewards 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_body_added",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_body",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_body): header does not commit to the block: rewards_body: body rewards c9c646f81985b030e45f875c236b2782d6ba4ddc56db6198d3510f39abce22a0 (3), header rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40 (2)"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40, body rewards 0xc9c646f81985b030e45f875c236b2782d6ba4ddc56db6198d3510f39abce22a0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_minted",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot dba1555a323736f26d0a62a4813039aedda35b361f196408dbfcf2211bd48096, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0xdba1555a323736f26d0a62a4813039aedda35b361f196408dbfcf2211bd48096, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_order",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot 93d270761158683c53333b1257d9d6f4462b39aabfd5d1a00ad37c2dd1d6cefb, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0x93d270761158683c53333b1257d9d6f4462b39aabfd5d1a00ad37c2dd1d6cefb, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_none_paid",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_empty_trie_spelling",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot 56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_not_whole_gwei",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot 13f5571b1f46452664ae81d09f656d9d18be0789b9fc5e24f3e172d38f6cbcd7, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0x13f5571b1f46452664ae81d09f656d9d18be0789b9fc5e24f3e172d38f6cbcd7, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_rewards_root_over_u64_gwei",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "rewards_body",
+        "rewards_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (rewards_root): header does not commit to the block: rewards_root: withdrawalsRoot 30ce1168867bf4629ec0be2e47a627a9d842d0e82752a543b4cf6c765896c6f6, rewards d0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "rewards_root",
+        "stage": "import execute",
+        "error": "profile 1: withdrawalsRoot does not match the rewards: block 2 header 0x30ce1168867bf4629ec0be2e47a627a9d842d0e82752a543b4cf6c765896c6f6, executed rewards 0xd0a15e342f62a67a187cb3409ced6ee7557363eb230a95bf146ac08a8efc3f40"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_more_transactions_than_gas_limit_over_21000",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_body_verifiers",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_verifiers",
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "body_verifiers",
+        "stage": "decode",
+        "error": "rlp: expected input list for block.Verify, decoding into (block.Block)(block.blockRLP).Verifiers[0]"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "body_verifiers",
+        "stage": "decode",
+        "error": "rlp: expected input list for block.Verify, decoding into (block.Block)(block.blockRLP).Verifiers[0]"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_body_verifiers_well_formed",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_verifiers"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "body_verifiers",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (body_verifiers): header does not commit to the block: body_verifiers: profile 1: block body carries verifiers: 1"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "body_verifiers",
+        "stage": "import body",
+        "error": "block 2: profile 1: block body carries verifiers: 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_body_zkproof",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_zkproof"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "body_zkproof",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (body_zkproof): header does not commit to the block: body_zkproof: profile 1: block body carries a fifth slot: 4 bytes"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "body_zkproof",
+        "stage": "import body",
+        "error": "block 2: profile 1: block body carries a fifth slot: 4 bytes"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_body_zkproof_explicit_empty",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "body_zkproof"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "body_zkproof",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (body_zkproof): header does not commit to the block: body_zkproof: profile 1: block body carries a fifth slot: 0 bytes"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "body_zkproof",
+        "stage": "import body",
+        "error": "block 2: profile 1: block body carries a fifth slot: 0 bytes"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_binding_before_envelope",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (tx_root): header does not commit to the block: tx_root: transactions root a091214aebaaaca1cdf0bf46d3482efd5dbe49f812d2a6e539e9dc574e5bccd6, header bb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_root",
+        "stage": "import body",
+        "error": "transaction root hash mismatch: have a091214aebaaaca1cdf0bf46d3482efd5dbe49f812d2a6e539e9dc574e5bccd6, want bb40ae4b32bfcb3e04604fb545ac68c53a9533079cd799fe39b3dd8e927c1d2a"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_header_before_body",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "header_link",
+        "tx_root"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "check (retry)",
+        "error": "unknown ancestor"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "header_link",
+        "stage": "import header",
+        "error": "unknown ancestor"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "accept_high_s_authorization_of_a_sender",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_parity_2_authorization_of_a_sender",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_r_zero_authorization",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_value_overflow",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e cost overflows"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [bfd5af73922e5455bcd9e67fc52d8060102de5ae9d9acc16e71aa69242975767]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_sum_overflow",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e cost overflows"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "accept_balance_max_fee_u128_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_balance_max_fee_u128_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x5207ffffffffffffffffffffffffffffadf9 exceeds balance 0x5207ffffffffffffffffffffffffffffadf8"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [217fd8daa7e40b4962a1e5d9fd7299a282bd63f5373d3e20a39911cf045b6f47]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 7145929705339707732730866756067132440555000 want 7145929705339707732730866756067132440555001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_decode_fee_wider_than_128_bits",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "import body",
+        "error": "block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "refuse_tx_decode_fee_near_2_256_over_gas",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 242 bits"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "import body",
+        "error": "block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 242 bits"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_nonce_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce",
+        "nonce_max"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e nonce 18446744073709551615, state expects 0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [897273ae371cb5985a9906c07c5a186fba6d6e7b6a87f6db79fc47c451e33609]: nonce too high: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 18446744073709551615 state: 0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_nonce_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.dynamicFeeTxRLP).Nonce"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.dynamicFeeTxRLP).Nonce"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_gas_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance",
+        "block_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 exceeds its gas limit at tx 0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [0883ee2ed06e260d614ef7fd92cc3e5ff737288ef97c84048906e03560eef0a8]: transaction gas limit too high (cap: 4294967295, tx: 18446744073709551615)"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_gas_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.dynamicFeeTxRLP).Gas"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.dynamicFeeTxRLP).Gas"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_chain_id_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [66bbd5896b67faeb5c1460af6073cf2306d1ad17791d2eaec6b005916aa6765e]: invalid chain id for signer"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_chain_id_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "signature",
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [58802628c658fd89e7db02d7ddf4d9cb56723dbb00f666a8653b0fe286d3ede2]: invalid chain id for signer"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_value_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e cost overflows"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [bfd5af73922e5455bcd9e67fc52d8060102de5ae9d9acc16e71aa69242975767]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_value_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).Value"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).Value"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tip_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x5207ffffffffffffffffffffffffffffadf9 exceeds balance 0x56bc75e2d63100000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [74e90dd8ad0462f3145116cff9f4be0a37507770095f1cb4a85cc5105a84a92c]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 100000000000000000000 want 7145929705339707732730866756067132440555001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tip_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: fee field wider than 128 bits: maxPriorityFeePerGas is 129 bits"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "import body",
+        "error": "block 2 tx 0: profile 1: fee field wider than 128 bits: maxPriorityFeePerGas is 129 bits"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_fee_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x5207ffffffffffffffffffffffffffffadf9 exceeds balance 0x56bc75e2d63100000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [217fd8daa7e40b4962a1e5d9fd7299a282bd63f5373d3e20a39911cf045b6f47]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 100000000000000000000 want 7145929705339707732730866756067132440555001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_fee_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "import body",
+        "error": "block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_gas_price_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e worst-case cost 0x5207ffffffffffffffffffffffffffffadf9 exceeds balance 0x56bc75e2d63100000"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [09936ed0de37df92f628b7f1380f63cd97e8cdfa4523fa0a4bb28c9416378cb1]: insufficient funds for gas * price + value: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876 have 100000000000000000000 want 7145929705339707732730866756067132440555001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_gas_price_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "import body",
+        "error": "block 2 tx 0: profile 1: fee field wider than 128 bits: gasPrice is 129 bits"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tx_r_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid transaction v, r, s values"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [2de4e81699d68353e675b24b7dc18afb1e030c84498a02a4cb7118d8332c4710]: invalid transaction v, r, s values"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tx_r_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).R"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).R"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tx_s_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "signature"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid transaction v, r, s values"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "signature",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [86f32e0b3e73319943d7fdc637d70eb61639c5d258c5966131976a2227ebc75b]: invalid transaction v, r, s values"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_tx_s_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).S"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.dynamicFeeTxRLP).S"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_legacy_v_chain_id_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [c1f96c3b1bbba372977013f54a380cf9dc64d38a2d50cba9c5ae0ac1fe464249]: invalid chain id for signer"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_blob_fee_max",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_type"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "import body",
+        "error": "block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_legacy_v_chain_id_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "signature",
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [7c1ac954a26db7abc338ffb019c7e9dce60fab8d5fff1c257e31a08016aed3df]: invalid chain id for signer"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_blob_fee_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode",
+        "tx_type"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_type",
+        "stage": "import body",
+        "error": "block 2 tx 0: transaction type not supported: transaction type is not valid on an N42 Profile-1 chain: blob (EIP-4844, type 3) transactions are not supported on an N42-native chain"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_access_list_exact",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_access_list_address_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Address, decoding into (transaction.dynamicFeeTxRLP).AccessList[0].Address"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Address, decoding into (transaction.dynamicFeeTxRLP).AccessList[0].Address"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_access_list_key_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Hash, decoding into (transaction.dynamicFeeTxRLP).AccessList[0].StorageKeys[0]"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Hash, decoding into (transaction.dynamicFeeTxRLP).AccessList[0].StorageKeys[0]"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_chain_id_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_chain_id_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).ChainID"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).ChainID"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_nonce_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_nonce_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).Nonce"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint64, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).Nonce"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_y_parity_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_y_parity_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint8, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).V"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for uint8, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).V"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_r_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_r_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).R"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).R"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_s_max",
+      "expected": {
+        "result": "accept"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": true,
+      "expectedImport": "accept",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_s_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).S"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for *uint256.Int, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).S"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "width_auth_address_over",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "tx_decode"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Address, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).Address"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "tx_decode",
+        "stage": "decode",
+        "error": "rlp: input string too long for types.Address, decoding into (transaction.setCodeTxRLP).AuthList[0](transaction.authorizationRLP).Address"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape1_credit_to_fresh_account",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 2bc67cda worst-case cost 0x6f0818cb6c6a000 exceeds balance 0x0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [d18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549]: insufficient funds for gas * price + value: address 0x2Bc67CDA3D2Eb5190b2A8c7Ce91EBc696cd6c0a9 have 0 want 500042000000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape2_credit_from_underfunded_type4",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 2bc67cda worst-case cost 0x6f0818cb6c6a000 exceeds balance 0x0"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [d18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549]: insufficient funds for gas * price + value: address 0x2Bc67CDA3D2Eb5190b2A8c7Ce91EBc696cd6c0a9 have 0 want 500042000000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape3_credit_to_payee_delegated_in_block",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender",
+        "balance"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 2: authority is a sender in the block: sender 2bc67cda is an authority of an earlier authorization"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 2 from block 2 [d18e7d406128f597158dda340bda4bb8d1c829c4d51a2949ffd1a7ee4ff5e549]: insufficient funds for gas * price + value: address 0x2Bc67CDA3D2Eb5190b2A8c7Ce91EBc696cd6c0a9 have 0 want 500042000000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape4_authority_then_sender",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 1: authority is a sender in the block: sender decbf93e is an authority of an earlier authorization"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [0de3103049b1e2c8845dfa158710e540d0abe66a03fbd034017d4ca984a3afec]: nonce too low: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 0 state: 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape4_self_sponsored",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: authority is a sender in the block: authority b27b1eca is a sender in the block"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [cc0484edec42314c5c2e47d788f141a34e4e21f3f2414f36627a80e37d582165]: nonce too low: address 0xb27b1ecA1Bc23aEE38C2c33593d0c905AF26e52e, tx: 1 state: 2"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape5_gas_between_intrinsic_and_floor",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "floor_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "floor_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: gas below the calldata floor: insufficient gas for floor data gas cost: have 55960, want 80536"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "floor_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [b1f5290208972933c1d6cd864bfb1b8ace5e679dc3b6ec4101fbd43dac142a74]: insufficient gas for floor data gas cost: have 55960, want 80536"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "gov5_shape5_floor_over_cap",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "execution_gas_cap"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "execution_gas_cap",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic or floor gas above the transaction gas cap: insufficient gas for floor data gas cost: intrinsic cost 4271096, floor 17039384"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "execution_gas_cap",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [294d085ce1ce3fc3cfbeda01b196dc2e0842d52702ec448ce4f87bdf7d7d588c]: insufficient gas for floor data gas cost: intrinsic cost 4271096, floor 17039384"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_envelope_before_transaction",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "chain_id",
+        "fee_cap_below_base_fee"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "chain_id",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 1 sender: invalid chain id for signer"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "fee_cap_below_base_fee",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [61a8162e30ca704b08f9cee21e3fdbeb595fd29ae8167e974d45f70731080fd2]: max fee per gas less than block base fee: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, gasFeeCap: 999999999 baseFee: 1000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_transaction_lowest_index",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "fee_cap_below_base_fee",
+        "floor_gas",
+        "intrinsic_gas"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: intrinsic gas 21000 exceeds gas limit 20999"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "intrinsic_gas",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [300a2ad326d691da8575f8fae11e3405961ce5b8aab98b8f8ac8f424081291e5]: intrinsic gas too low: have 20999, want 21000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_within_transaction",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "fee_cap_below_base_fee",
+        "priority_fee_above_fee_cap"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "priority_fee_above_fee_cap",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 0: max priority fee per gas higher than max fee per gas: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tip: 1000000000, gasFeeCap: 999999999"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "priority_fee_above_fee_cap",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [2fbd24091f890d94308fd414262244067f87c6d78bae3f691298e0846db21477]: max priority fee per gas higher than max fee per gas: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tip: 1000000000, gasFeeCap: 999999999"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_transaction_before_block_gas",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas",
+        "priority_fee_above_fee_cap"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 exceeds its gas limit at tx 2"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "priority_fee_above_fee_cap",
+        "stage": "import execute",
+        "error": "could not apply tx 2 from block 2 [f8c3f65febfd0b5ed6ca0beeec0d8ffbbc6f328cf6559b8ba9687531f130bf86]: max priority fee per gas higher than max fee per gas: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tip: 3000000000, gasFeeCap: 2000000000"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_block_gas_before_state",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "block_gas",
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "block_gas",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 exceeds its gas limit at tx 2"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 1 from block 2 [71adef41ef210d18ded52fa5d3255e0b05aaf47af83226dca3993f84b5a09dd2]: nonce too high: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 2 state: 1"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_authority_before_state",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "authority_is_sender",
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "authority_is_sender",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 tx 2: authority is a sender in the block: sender decbf93e is an authority of an earlier authorization"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [b5463bef4015c92820029bf0f6f7fea866d85729218320cdd54604d028edc539]: nonce too high: address 0x4b53f199d8Af0F76235353f66671Ae6C293D0840, tx: 3 state: 0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_code_before_nonce",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "nonce",
+        "sender_code"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "sender_code",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender decbf93e has code"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "nonce",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [58554dbce22b712e52e25104c0d36a888e44ef72dc25ff604a57897367f69598]: nonce too high: address 0xdECbF93e39B95f6131966E2E930E7eCAE5002876, tx: 9 state: 0"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "order_state_before_balance",
+      "expected": {
+        "result": "refuse"
+      },
+      "expectedSet": [
+        "balance",
+        "nonce"
+      ],
+      "gov5Vote": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "check",
+        "error": "profile 1: deferred-execution proposal check failed (includability): deferred execution: block 2 sender 7681b388 worst-case cost 0x2632e314a001 exceeds balance 0x1"
+      },
+      "gov5Import": {
+        "result": "refuse",
+        "check": "balance",
+        "stage": "import execute",
+        "error": "could not apply tx 0 from block 2 [3a800ade92d2318305ae887cd65338fe5c0987df28edda1b65c2da60cbad8313]: insufficient funds for gas * price + value: address 0x7681B38851b49c8CB4d7995e747C6321476a0F2F have 1 want 42000000000001"
+      },
+      "pass": true,
+      "expectedImport": "refuse",
+      "importMatch": true
+    },
+    {
+      "name": "open_transfer_to_max_balance",
+      "expected": {
+        "result": "open"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": false,
+      "expectedImport": "open",
+      "open": {
+        "credited": "0xb27b1eca1bc23aee38c2c33593d0c905af26e52e",
+        "credit": "0x1",
+        "balanceBefore": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "balanceAfter": "0x0",
+        "parentStateRoot": "0xa99b36a501f89ffa84b59ff2ba9b213c2593ae9184a207a4b2c49ffa785c867d",
+        "postStateRoot": "0x0ab2c4afd0ea9fdf81a1c6ca33f3d7fb29caadce3681a1decd1c460e1b89a905",
+        "saturatedRoot": "0xa41e7cb6d488de49532860192ed1d2b1591a8ce7155c3b10eac871ade592f3d7",
+        "wrappedRoot": "0x0ab2c4afd0ea9fdf81a1c6ca33f3d7fb29caadce3681a1decd1c460e1b89a905"
+      }
+    },
+    {
+      "name": "open_reward_to_max_balance",
+      "expected": {
+        "result": "open"
+      },
+      "expectedSet": [],
+      "gov5Vote": {
+        "result": "accept"
+      },
+      "gov5Import": {
+        "result": "accept"
+      },
+      "pass": false,
+      "expectedImport": "open",
+      "open": {
+        "credited": "0x12df3ebeb22b47409534175aad0d46ca3dafd1d6",
+        "credit": "0xde0b6b3a7640000",
+        "balanceBefore": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "balanceAfter": "0xde0b6b3a763ffff",
+        "parentStateRoot": "0x72685c73f30f1a6c5e683422a911040443afd4ffb5c70686d2c7eab382738f6f",
+        "postStateRoot": "0x40a319ec1961474d1a7dd06c23736e19a326ea8886cd10cfbbaa66b356774833",
+        "saturatedRoot": "0xee358ccc911bd456207300929bb105d5bbfe9d528bf12121e45820255d10cc4f",
+        "wrappedRoot": "0x40a319ec1961474d1a7dd06c23736e19a326ea8886cd10cfbbaa66b356774833"
+      }
+    }
+  ]
+}
