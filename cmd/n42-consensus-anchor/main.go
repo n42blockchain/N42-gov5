@@ -90,9 +90,16 @@ func run(path string) error {
 		if applied && (appliedNumber != *number || types.Hash(appliedHash) != head) {
 			return fmt.Errorf("QMDB applied head is not canonical head")
 		}
-		report := map[string]any{"schema": 1, "chainId": cfg.ChainID.Uint64(), "genesisHash": genesis.Hex(), "number": *number, "blockHash": head.Hex(), "stateRoot": header.Root.Hex(), "view": state.View, "lastVotedView": state.LastVotedView, "lastCommitVotedView": state.LastCommitVotedView, "lockedQc": qc(state.LockedQC), "commitQc": qc(state.LastCommittedQC), "stateHex": hex.EncodeToString(raw), "commitMatchesHead": state.LastCommittedQC.BlockHash == head}
+		report := map[string]any{"schema": 1, "chainId": cfg.ChainID.Uint64(), "genesisHash": genesis.Hex(), "number": *number, "blockHash": head.Hex(), "stateRoot": header.Root.Hex(), "view": state.View, "lastVotedView": state.LastVotedView, "lastCommitVotedView": state.LastCommitVotedView, "highestTimeoutView": state.HighestTimeoutView, "sealReservedView": state.SealReservedView, "timeouts": state.ConsecutiveTimeouts, "voteFloor": state.VoteFloor, "q": highestSignedView(state), "lockedQc": qc(state.LockedQC), "commitQc": qc(state.LastCommittedQC), "stateHex": hex.EncodeToString(raw), "commitMatchesHead": state.LastCommittedQC.BlockHash == head}
 		return json.NewEncoder(os.Stdout).Encode(report)
 	})
+}
+
+// highestSignedView is q for the rollback procedure: the highest view this
+// key's journal records it signed anything in (a Round-1 vote, a CommitVote,
+// a Timeout, or a sealed proposal's reserved view).
+func highestSignedView(state *hotstuff.ConsensusState) hotstuff.ViewNumber {
+	return max(state.LastVotedView, state.LastCommitVotedView, state.HighestTimeoutView, state.SealReservedView)
 }
 
 func main() {
