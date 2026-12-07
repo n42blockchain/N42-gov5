@@ -194,8 +194,9 @@ func (c *ViewCertClient) Start() bool {
 	if !c.engine.viewCertAskerReady() {
 		return false
 	}
+	start := c.engine.CurrentView() // e.mu, so before c.mu (lock order)
 	c.mu.Lock()
-	c.startView = c.engine.CurrentView()
+	c.startView = start
 	c.view = c.startView
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.mu.Unlock()
