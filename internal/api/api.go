@@ -1350,8 +1350,10 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 		args.Gas = (*hexutil.Uint64)(&gas)
 		result, err := DoCall(ctx, n, args, blockNrOrHash, nil, 0, gasCap)
 		if err != nil {
-			if errors.Is(err, internal.ErrIntrinsicGas) {
-				return true, nil, nil // Special case, raise gas limit
+			// Below the intrinsic cost or the calldata floor (EIP-7623; under
+			// Glamsterdam, EIP-7976 reports ErrFloorDataGas): raise the limit.
+			if errors.Is(err, internal.ErrIntrinsicGas) || errors.Is(err, internal.ErrFloorDataGas) {
+				return true, nil, nil
 			}
 			return true, nil, err // Bail out
 		}
