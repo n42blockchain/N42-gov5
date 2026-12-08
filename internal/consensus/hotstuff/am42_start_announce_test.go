@@ -93,3 +93,22 @@ func TestAM42StartLeaderAndStaleViewSendNothing(t *testing.T) {
 		t.Fatalf("%d Timeouts", n)
 	}
 }
+
+// The announced Timeout is durable, and a valid proposal for the view that
+// arrives after it gets no vote (E7a).
+func TestAM42StartAnnounceDurableThenNoVote(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := e7aFollowerView(t, setup)
+	e, out, j := e7aEngine(t, setup, v)
+	if sent, err := e.AnnounceStartView(v); err != nil || !sent {
+		t.Fatalf("AnnounceStartView = %v, %v; want a Timeout", sent, err)
+	}
+	if st := j.load(t); st == nil || st.HighestTimeoutView < v {
+		t.Fatalf("Timeout(%d) not journalled: %+v", v, st)
+	}
+	drainOutputs(out)
+	e7aPropose(t, e, setup, v, types.Hash{0x77}, true)
+	if findVote(drainOutputs(out)) != nil {
+		t.Fatal("voted in the view announced with a Timeout")
+	}
+}
