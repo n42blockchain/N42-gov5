@@ -459,14 +459,28 @@ func (e *ConsensusEngine) verifyTimeoutSignature(vs *ValidatorSet, timeout *Time
 // VerifyTimeoutSignature checks a Timeout's BLS signature against the
 // current validator set (on profile 1 the set never changes, AM5). The
 // AM42 transport verifies it before any state change; the engine checks
-// the HighQC and HighTC itself.
+// the HighQC and HighTC itself. Only the key and the signing message are
+// read under e.mu; the pairing runs after unlocking, so requests from
+// non-members cannot hold the engine lock for a pairing each (n42-52
+// review C1).
 func (e *ConsensusEngine) VerifyTimeoutSignature(timeout *TimeoutMessage) bool {
 	if timeout == nil {
 		return false
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.verifyTimeoutSignature(e.validatorSet(), timeout)
+	vs := e.validatorSet()
+	var pk bls.PublicKey
+	if vs != nil {
+		if k, err := vs.GetPublicKey(timeout.Sender); err == nil {
+			pk = k
+		}
+	}
+	msg := e.timeoutSigningMessage(timeout.View)
+	e.mu.Unlock()
+	if pk == nil {
+		return false
+	}
+	return VerifyBLSSignature(timeout.Signature, pk, msg)
 }
 
 // adoptLateTimeoutHighQC handles a timeout for a view this node has already
