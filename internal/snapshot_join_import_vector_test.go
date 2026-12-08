@@ -34,7 +34,7 @@ const importVectorEncoding = "next-block.rlp and block_p2_rlp: gov5 Block.Encode
 	"slot absent: the bytes gov5 sends to n42-rs and n42-26 on bodies_by_range/2 (internal/sync/v11/range.go " +
 	"EncodeBlockPayload). Headers: canonical header RLP. bundle_files_hex: each CP1 bundle file's bytes."
 
-const nextBlockImportVectorPath = "snapshotjoin/testdata/cp1_next_block_import_vector.json"
+const nextBlockImportVectorPath = "snapshotjoin/testdata/cp1_next_block_vector_v2.json"
 
 // importVectorPivot is P: blocks 1..P build state, P+1 is the vector block,
 // P+2 carries P+1's commit QC and its executed result (deferred depth 1).
@@ -193,7 +193,7 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 		t.Fatalf("header P+1 carries no parent QC: %v", err)
 	}
 	v := importVector{
-		Description: "CP1 next-block.rlp import vector: block P+1 of a profile-1 chain that gov5 built and executed " +
+		Description: "CP1 next-block.rlp vector v2 (import vector; v1 is cp1_next_block_vector.json, whose header is synthetic): block P+1 of a profile-1 chain that gov5 built and executed " +
 			"(the snapshot-join test chain: V1 8-second genesis, 4 test validators, real H2-v4 headers), with the " +
 			"complete CP1 bundle of P that carries it. An importer installs the bundle, checks next-block.rlp " +
 			"(a)-(e), executes P+1 on the imported state and must reach expected_p1_execution, which header(P+2) " +
@@ -326,6 +326,10 @@ func TestNextBlockImportVector(t *testing.T) {
 		t.Fatalf("import result %+v", res)
 	}
 	node := startP1Node(t, db, f.genesis, f.cfg, f.b.hs)
+	// The full profile-1 header check (checkProfile1Header: the B1 extra
+	// layout via decodeProfile1Extra, the B3 constants, the fields, gas,
+	// time, the parent QC and the seal); hotstuff's own test runs the
+	// extra decoder and the constants on the vector directly.
 	if err := f.b.hs.VerifyHeader(node.bc, nh, true); err != nil {
 		t.Fatalf("header P+1 fails hotstuff verification: %v", err)
 	}
