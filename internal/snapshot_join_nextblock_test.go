@@ -6,6 +6,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,6 +122,15 @@ func TestSnapshotJoinNextBlock(t *testing.T) {
 		r, ok, err := rawdb.ReadExecutedResult(tx, next.Hash())
 		if err != nil || !ok || r != f.results[f.pivot] {
 			t.Fatalf("P+1 executed to %+v (ok %v err %v), the source to %+v", r, ok, err, f.results[f.pivot])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The success path keeps the block.
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		if !rawdb.HasHeader(tx, next.Hash(), f.pivot+1) || !rawdb.HasBlock(tx, next.Hash(), f.pivot+1) {
+			t.Fatal("block P+1 is gone after a successful start insert")
 		}
 		return nil
 	}); err != nil {
@@ -288,5 +298,152 @@ func TestSnapshotJoinNextBlockRefusals(t *testing.T) {
 	noRoot := block.NewBlockFromStorage(h2.Hash(), h2, next.Body().(*block.Body))
 	if err := snapshotjoin.CheckNextBlock(f.cfg, noRoot, h2); err == nil || !strings.Contains(err.Error(), "no withdrawalsRoot") {
 		t.Fatalf("rewards without a withdrawals root: got %v", err)
+	}
+}
+
+// failingChain is the real chain whose authorized insert fails (or, with
+// err nil, returns success without executing anything).
+type failingChain struct {
+	*BlockChain
+	err   error
+	calls int
+}
+
+func (c *failingChain) InsertChainAuthorized([]block.IBlock) (int, error) {
+	c.calls++
+	return 0, c.err
+}
+
+// A failed start insert removes the stored P+1, so a peer's copy is taken
+// the normal way (push/gossip/catch-up skip stored blocks).
+func TestSnapshotJoinNextBlockFailedStartInsert(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	next := f.blocks[f.pivot]
+	for _, c := range []struct {
+		name string
+		err  error
+	}{{"insert-error", errors.New("injected insert failure")}, {"not-applied", nil}} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openP1DB(t, filepath.Join(t.TempDir(), "joiner"))
+			if _, err := f.importInto(t, db, f.bundle, nil); err != nil {
+				t.Fatalf("import: %v", err)
+			}
+			node := startP1Node(t, db, f.genesis, f.cfg, f.b.hs)
+			// Cache the stored block the way a reader would: the removal
+			// must drop the cached copy too.
+			if b, _ := node.bc.GetBlockByHash(next.Hash()); b == nil {
+				t.Fatal("stored P+1 not readable before the start insert")
+			}
+			fc := &failingChain{BlockChain: node.bc, err: c.err}
+			done, err := snapshotjoin.InsertStoredNextBlock(context.Background(), fc, db, nil)
+			if done || err == nil || fc.calls != 1 {
+				t.Fatalf("failed start insert: done %v err %v calls %d", done, err, fc.calls)
+			}
+			if err := db.View(context.Background(), func(tx kv.Tx) error {
+				if rawdb.HasBlock(tx, next.Hash(), f.pivot+1) || rawdb.HasHeader(tx, next.Hash(), f.pivot+1) {
+					t.Fatal("block P+1 still stored after a failed start insert")
+				}
+				if n := rawdb.ReadHeaderNumber(tx, next.Hash()); n != nil {
+					t.Fatalf("hash->number of P+1 left behind: %d", *n)
+				}
+				if h, _ := rawdb.ReadCanonicalHash(tx, f.pivot); h != f.blocks[f.pivot-1].Hash() {
+					t.Fatalf("canonical P changed: %x", h)
+				}
+				if !rawdb.HasBlock(tx, f.blocks[f.pivot-1].Hash(), f.pivot) {
+					t.Fatal("block P lost its body")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if node.bc.HasBlock(next.Hash(), f.pivot+1) {
+				t.Fatal("the chain still reports P+1 as stored (cache)")
+			}
+			if blk := storedNextBlock(t, db); blk != nil {
+				t.Fatal("the gate still finds P+1")
+			}
+			// The peer way: P+1 arrives and executes to the source's result.
+			if got := node.insert(t, next); got != f.results[f.pivot] {
+				t.Fatalf("P+1 from a peer executed to %+v, the source to %+v", got, f.results[f.pivot])
+			}
+		})
+	}
+}
+
+// The exporter refuses a stored P+1 whose body does not match header P+1,
+// and publishes nothing; the same stage finishes once the body is right.
+func TestSnapshotJoinExportRefusesBadNextBlock(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	raw, err := os.ReadFile(filepath.Join(f.bundle, snapshotjoin.FileManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m snapshotjoin.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	// A stage of the fixture's state half (what StageState wrote).
+	stage := t.TempDir()
+	st := snapshotjoin.StagedState{
+		ChainID: m.ChainID, GenesisHash: types.HexToHash(m.GenesisHash), PivotNumber: m.PivotNumber,
+		PivotHash: types.HexToHash(m.PivotHash), Root: types.HexToHash(m.PostStateRoot), NextSlot: m.NextSlot,
+		LiveLeaves: m.LiveLeaves, Accounts: m.Accounts, StorageSlots: m.StorageSlots, Files: map[string]string{},
+	}
+	for _, name := range []string{snapshotjoin.FileState, snapshotjoin.FileQMDB, snapshotjoin.FileHeader, snapshotjoin.FileBlock} {
+		data, err := os.ReadFile(filepath.Join(f.bundle, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st.Files[name] = m.Files[name]
+	}
+	enc, _ := json.Marshal(&st)
+	if err := os.WriteFile(filepath.Join(stage, snapshotjoin.FileStage), enc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next := f.blocks[f.pivot]
+	rewards := next.Body().(*block.Body).Rewards
+	setRewards := func(r []*block.Reward) {
+		if err := f.src.db.Update(context.Background(), func(tx kv.RwTx) error {
+			return rawdb.WriteRewards(tx, next.Hash(), f.pivot+1, r)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRewards([]*block.Reward{{Address: rewards[0].Address, Amount: uint256.NewInt(1)}})
+	bad := filepath.Join(t.TempDir(), "bad")
+	if _, err := snapshotjoin.FinishBundle(context.Background(), f.src.db, stage, bad, snapshotjoin.ExportOptions{}); err == nil || !strings.Contains(err.Error(), "rewards root") {
+		t.Fatalf("export of a bad stored P+1: %v", err)
+	}
+	if entries, _ := os.ReadDir(bad); len(entries) != 0 {
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("a refused export published %v", names)
+	}
+	setRewards(rewards)
+	good := filepath.Join(t.TempDir(), "good")
+	gm, err := snapshotjoin.FinishBundle(context.Background(), f.src.db, stage, good, snapshotjoin.ExportOptions{})
+	if err != nil {
+		t.Fatalf("export after the repair: %v", err)
+	}
+	if gm.Files[snapshotjoin.FileNextBlock] != m.Files[snapshotjoin.FileNextBlock] {
+		t.Fatalf("next-block.rlp digest %s, the fixture's %s", gm.Files[snapshotjoin.FileNextBlock], m.Files[snapshotjoin.FileNextBlock])
+	}
+}
+
+// Without the process globals NewBlockChain sets (init-snapshot imports
+// before any BlockChain exists), the profile-1 tx-root rule still holds.
+func TestCheckNextBlockWithoutTxRootGlobals(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	next := f.blocks[f.pivot]
+	saved, savedB3 := block.UseEthereumTxRoot, block.TxRootBlake3Time
+	t.Cleanup(func() { block.UseEthereumTxRoot, block.TxRootBlake3Time = saved, savedB3 })
+	block.UseEthereumTxRoot, block.TxRootBlake3Time = false, 0
+	if err := snapshotjoin.CheckNextBlock(f.cfg, next, next.Header().(*block.Header)); err != nil {
+		t.Fatalf("profile-1 block P+1 with zero tx-root globals: %v", err)
 	}
 }
