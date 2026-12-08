@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/params"
 )
 
 // v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
@@ -83,6 +84,12 @@ func loadV13(t *testing.T) *v13File {
 // empty receiver whose window is V13's.
 func v13Service(t *testing.T, v *v13File) (*Service, *ConsensusEngine, chan EngineOutput) {
 	t.Helper()
+	return v13ServiceAt(t, v, ViewNumber(v.Messages["timeout"].View))
+}
+
+// v13ServiceAt is v13Service with the engine advanced to view instead.
+func v13ServiceAt(t *testing.T, v *v13File, view ViewNumber) (*Service, *ConsensusEngine, chan EngineOutput) {
+	t.Helper()
 	setup := newTestSetup(t, 4)
 	pk, err := bls.PublicKeyFromBytes(unhex(t, v.Sender.BLSPublicKey))
 	if err != nil {
@@ -99,10 +106,11 @@ func v13Service(t *testing.T, v *v13File) (*Service, *ConsensusEngine, chan Engi
 	e.EnableH2V4(identity)
 	e.SetProfile1(setup.vs)
 	s.h2V4Identity = &identity
-	e7aAdvance(t, e, ViewNumber(v.Messages["timeout"].View))
+	e7aAdvance(t, e, view)
 	drainOutputs(out)
 	window := time.Duration(v.WindowMs) * time.Millisecond
 	s.consensusMsgLimit = newConsensusMsgLimiter(func() time.Duration { return window })
+	s.consensusMsgVerifySlots = make(chan struct{}, consensusMsgVerifyInFlight)
 	return s, e, out
 }
 
@@ -511,5 +519,80 @@ func TestConsensusMsgGossipForwardedAfterRPCDelivery(t *testing.T) {
 	}
 	if n := s.consensusMsgGossipForwardOnly.Load(); n != 1 {
 		t.Fatalf("forward-only copies %d, want 1 (b handed the copy to its engine again)", n)
+	}
+}
+
+// With every verify slot taken, a request is answered 2 and its budget
+// entry stays recorded; a freed slot lets the next key through.
+func TestConsensusMsgVerifySlotsBound(t *testing.T) {
+	v := loadV13(t)
+	s, _, _ := v13Service(t, v)
+	for i := 0; i < consensusMsgVerifyInFlight; i++ {
+		s.consensusMsgVerifySlots <- struct{}{}
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	env := unhex(t, v.Messages["timeout"].Envelope)
+	if got := s.handleConsensusMsgAt(env, "A", t0); got != consensusMsgRateLimited {
+		t.Fatalf("answer %d with no free slot, want 2", got)
+	}
+	for i := 0; i < consensusMsgVerifyInFlight; i++ {
+		<-s.consensusMsgVerifySlots
+	}
+	if got := s.handleConsensusMsgAt(env, "A", t0.Add(time.Second)); got != consensusMsgRateLimited {
+		t.Fatalf("answer %d: the refused request's budget entry was not kept", got)
+	}
+	if got := s.handleConsensusMsgAt(env, "B", t0.Add(time.Second)); got != consensusMsgTaken {
+		t.Fatalf("answer %d from another peer with a free slot", got)
+	}
+}
+
+// A Timeout the engine discards (beyond its future window) is answered 0
+// but not entered into the seen set, so a later gossip copy still reaches
+// the engine.
+func TestConsensusMsgSeenOnlyWhenKept(t *testing.T) {
+	v := loadV13(t)
+	s, _, _ := v13ServiceAt(t, v, ViewNumber(v.Messages["timeout"].View)-FutureViewWindow-1)
+	if got := s.handleConsensusMsgAt(unhex(t, v.Messages["timeout"].Envelope), "A", time.Now()); got != consensusMsgTaken {
+		t.Fatalf("answer %d", got)
+	}
+	if !s.consensusMsgSeen.empty() {
+		t.Fatal("a Timeout beyond the future window entered the seen set")
+	}
+	// Inside the window the engine keeps it, and the seen set is filled.
+	s2, _, _ := v13ServiceAt(t, v, ViewNumber(v.Messages["timeout"].View)-1)
+	if got := s2.handleConsensusMsgAt(unhex(t, v.Messages["timeout"].Envelope), "A", time.Now()); got != consensusMsgTaken {
+		t.Fatalf("answer %d", got)
+	}
+	if s2.consensusMsgSeen.empty() {
+		t.Fatal("a kept future Timeout did not enter the seen set")
+	}
+}
+
+// Chain 94's Profile-1 timers (blockIntervalMs 8000, baseTimeoutMs 6000,
+// maxTimeoutMs 30000) give base_eff 12000 ms, so the transport window is
+// 6 s, as vector V13 states; it does not drift with observed latency.
+func TestConsensusMsgWindowChain94(t *testing.T) {
+	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
+		BlockIntervalMs: p1FloorIntervalMs, BaseTimeoutMs: p1FloorBaseMs, MaxTimeoutMs: p1FloorMaxMs,
+	}}
+	base, maxT := cfg.HotStuffTimeoutsMs()
+	setup := newTestSetup(t, 4)
+	em := NewEpochManager(setup.vs)
+	em.SetFixedSet()
+	e := NewConsensusEngineWithEpochManager(0, setup.keys[0], em, base, maxT, make(chan EngineOutput, 64))
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	w := consensusMsgWindow(e)
+	if got := w(); got != 6*time.Second {
+		t.Fatalf("chain-94 window %v, want 6s (base_eff %d ms)", got, base)
+	}
+	for i := 0; i < 64; i++ {
+		e.Pacemaker().ObserveCommitLatency(time.Minute)
+	}
+	if got := w(); got != 6*time.Second {
+		t.Fatalf("chain-94 window drifted to %v under observed latency", got)
+	}
+	if v := loadV13(t); time.Duration(v.WindowMs)*time.Millisecond != w() {
+		t.Fatalf("V13 windowMs %d differs from chain 94's window %v", v.WindowMs, w())
 	}
 }

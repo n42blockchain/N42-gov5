@@ -12,6 +12,7 @@ package hotstuff
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -630,13 +631,15 @@ type Service struct {
 	consensusMsgNet   ConsensusMsgNetwork
 	consensusMsgLimit *consensusMsgLimiter
 	consensusMsgSeen  consensusMsgSeen
+	// consensusMsgVerifySlots bounds concurrent transport signature checks.
+	consensusMsgVerifySlots chan struct{}
 	// consensusMsgGossipForwardOnly counts gossip copies forwarded but not
 	// handed to the engine because the AM42 transport delivered them.
 	consensusMsgGossipForwardOnly atomic.Uint64
-	voteStoreClose sync.Once
-	engine         *HotStuff
-	p2p            P2PPublisher
-	db             kv.RwDB
+	voteStoreClose                sync.Once
+	engine                        *HotStuff
+	p2p                           P2PPublisher
+	db                            kv.RwDB
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -1588,13 +1591,16 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 // processConsensusMsg hands one decoded consensus message to the engine. It
 // is processGossipMessage after the decode, shared with the gossip path whose
 // topic validator decoded the message already (gossip_validator.go).
-func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string) {
+// errNoEngine: a message arrived before the engine exists.
+var errNoEngine = errors.New("hotstuff: no engine")
+
+func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string) error {
 	if contentionDiagEnabled && tArrive.IsZero() {
 		tArrive = time.Now()
 	}
 	ce := s.engine.Engine()
 	if ce == nil {
-		return
+		return errNoEngine
 	}
 
 	// Learn the (validator address, peer.ID) mapping regardless of whether the
@@ -1620,7 +1626,9 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 		Via:        via,
 	}); err != nil {
 		log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
+		return err
 	}
+	return nil
 }
 
 // noteDecodeFailure reports an inbound consensus message that did not

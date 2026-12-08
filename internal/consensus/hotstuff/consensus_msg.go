@@ -94,6 +94,9 @@ type consensusMsgLimiter struct {
 }
 
 const (
+	// consensusMsgVerifyInFlight bounds concurrent signature checks on the
+	// transport.
+	consensusMsgVerifyInFlight = 32
 	// consensusMsgPeerKeys is one peer's budget of live keys per window.
 	consensusMsgPeerKeys = 16
 )
@@ -279,6 +282,7 @@ func (s *Service) startConsensusMsgs() {
 	}
 	s.consensusMsgNet = net
 	s.consensusMsgLimit = newConsensusMsgLimiter(consensusMsgWindow(ce))
+	s.consensusMsgVerifySlots = make(chan struct{}, consensusMsgVerifyInFlight)
 	if pl, ok := net.(ConsensusMsgPeerLimiter); ok {
 		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit())
 		s.consensusMsgLimit.connected = pl.ConsensusMsgConnected
@@ -328,14 +332,29 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if msg.Type != MsgTimeout || !ok || timeout == nil {
 		return consensusMsgTaken // the transport carries Timeouts only
 	}
-	// BLS verify before any state change.
-	if !ce.VerifyTimeoutSignature(timeout) {
+	// BLS verify before any state change, off the engine lock and bounded:
+	// with no free slot the request is answered 2 (its budget entry stays
+	// recorded), so forged Timeouts from fresh ids cannot pile up pairings.
+	select {
+	case s.consensusMsgVerifySlots <- struct{}{}:
+	default:
+		return consensusMsgRateLimited
+	}
+	ok = ce.VerifyTimeoutSignature(timeout)
+	<-s.consensusMsgVerifySlots
+	if !ok {
 		return consensusMsgInvalid
 	}
-	if wire, err := EncodeConsensusMsg(msg); err == nil {
-		s.consensusMsgSeen.add(wire, now)
+	// The seen set (which makes a later gossip copy forward-only) is filled
+	// only when the engine keeps the Timeout: a view the engine discards
+	// (beyond its future window, e.g. while this node catches up) must stay
+	// deliverable by a later copy (n42-rs fifth review).
+	keepable := timeout.View <= ViewNumber(ce.viewHint.Load())+FutureViewWindow
+	if err := s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg"); err == nil && keepable {
+		if wire, err := EncodeConsensusMsg(msg); err == nil {
+			s.consensusMsgSeen.add(wire, now)
+		}
 	}
-	s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg")
 	return consensusMsgTaken
 }
 
