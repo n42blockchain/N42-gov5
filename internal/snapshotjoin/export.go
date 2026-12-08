@@ -368,7 +368,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		if blk == nil {
 			return nil
 		}
-		if err := CheckNextBlock(blk, post); err != nil {
+		if err := CheckNextBlock(cfg, blk, post); err != nil {
 			return fmt.Errorf("stored block %d does not match its header: %w", pivotNumber+1, err)
 		}
 		enc, err := rlp.EncodeToBytes(blk)
@@ -376,7 +376,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 			return fmt.Errorf("encode block %d: %w", pivotNumber+1, err)
 		}
 		// The bytes an importer reads must pass its checks too.
-		if _, err := DecodeNextBlock(enc, post); err != nil {
+		if _, err := DecodeNextBlock(cfg, enc, post); err != nil {
 			return err
 		}
 		nextBlockRLP = enc

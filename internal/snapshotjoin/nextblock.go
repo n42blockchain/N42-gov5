@@ -9,59 +9,83 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
-	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
 )
 
 // DecodeNextBlock decodes next-block.rlp and binds it to next, the header
-// of next-header.rlp (CP1 next-block amendment):
+// of next-header.rlp (CP1 next-block amendment, draft 3):
 //
 //	(a) the block's hash is next's hash;
-//	(b) the transactions root of the body is next.TxHash;
-//	(c) next.UncleHash is the empty-list hash (a block carries no ommers);
+//	(b) the transactions root of the body, by the consensus rule
+//	    (block.TxRootAt, as BlockValidator.validateBodyTxs), is next.TxHash;
+//	(c) the body carries no ommers (a gov5 block has none by construction)
+//	    and, on profile 1, next.UncleHash is the B3 value, zero;
 //	(d) with next.WithdrawalsHash set, the rewards root of the body equals
-//	    it; without it, the body carries no rewards.
+//	    it; without it, the body carries no rewards;
+//	(e) on profile 1, the body content no root binds: no verifiers and no
+//	    fifth (ZkProof) slot.
 //
 // Any failure is an error; the caller refuses the whole bundle.
-func DecodeNextBlock(data []byte, next *block.Header) (*block.Block, error) {
+func DecodeNextBlock(cfg *params.ChainConfig, data []byte, next *block.Header) (*block.Block, error) {
 	blk := new(block.Block)
 	if err := rlp.DecodeBytes(data, blk); err != nil {
 		return nil, fmt.Errorf("%s: %w", FileNextBlock, err)
 	}
-	if err := CheckNextBlock(blk, next); err != nil {
+	if err := CheckNextBlock(cfg, blk, next); err != nil {
 		return nil, err
 	}
 	return blk, nil
 }
 
-// CheckNextBlock runs checks (a)-(d) of DecodeNextBlock on a decoded block.
-func CheckNextBlock(blk *block.Block, next *block.Header) error {
+// CheckNextBlock runs checks (a)-(e) of DecodeNextBlock on a decoded block.
+func CheckNextBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Header) error {
 	if next == nil {
 		return fmt.Errorf("%s: no next header to check it against", FileNextBlock)
 	}
+	profile1 := cfg != nil && cfg.IsProfile1()
+	// (a)
 	if blk.Hash() != next.Hash() {
 		return fmt.Errorf("%s is block %x, %s is %x", FileNextBlock, blk.Hash(), FileNextHeader, next.Hash())
 	}
-	if got := hash.DeriveShaErigon(transaction.EthTransactions(blk.Transactions())); got != next.TxHash {
+	// (b)
+	if got := block.TxRootAt(blk.Transactions(), blk.Time()); got != next.TxHash {
 		return fmt.Errorf("%s: transactions root %x, header %x", FileNextBlock, got, next.TxHash)
 	}
-	if next.UncleHash != hash.EmptyUncleHash {
-		return fmt.Errorf("%s: header ommers hash %x is not the empty-list hash", FileNextBlock, next.UncleHash)
+	// (c) Mirrors the ommers-hash case of hotstuff's checkProfile1Constants
+	// (B3, header_profile.go). The anchor already binds the header; the
+	// check keeps the bundle reader independent of that.
+	if profile1 && next.UncleHash != (types.Hash{}) {
+		return fmt.Errorf("%s: %w: %s", FileNextBlock, hotstuff.ErrProfile1OmmersHash, next.UncleHash.Hex())
 	}
 	body, ok := blk.Body().(*block.Body)
 	if !ok || body == nil {
 		return fmt.Errorf("%s: block without a body", FileNextBlock)
 	}
+	// (d)
 	if next.WithdrawalsHash != nil {
 		if got := hash.DeriveSha(block.Rewards(body.Rewards)); got != *next.WithdrawalsHash {
 			return fmt.Errorf("%s: rewards root %x, header withdrawalsRoot %x", FileNextBlock, got, *next.WithdrawalsHash)
 		}
 	} else if len(body.Rewards) != 0 {
 		return fmt.Errorf("%s: the header has no withdrawalsRoot but the body carries %d rewards", FileNextBlock, len(body.Rewards))
+	}
+	// (e) The same two conditions as checkProfile1BodyVerifiers and
+	// checkProfile1BodyZkProof (internal/profile1_tx.go), mirrored here:
+	// package internal's tests import this package, so it cannot import
+	// package internal back. The fifth slot must be absent, not only empty.
+	if profile1 {
+		if n := len(body.Verifiers); n != 0 {
+			return fmt.Errorf("%s: profile 1: block body carries verifiers: %d", FileNextBlock, n)
+		}
+		if body.ZkProof != nil {
+			return fmt.Errorf("%s: profile 1: block body carries a fifth slot: %d bytes", FileNextBlock, len(body.ZkProof))
+		}
 	}
 	return nil
 }

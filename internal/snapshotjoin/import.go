@@ -173,7 +173,7 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	// anything is written.
 	var nextBlk *block.Block
 	if b.NextBlock != nil {
-		if nextBlk, err = DecodeNextBlock(b.NextBlock, nextHdr); err != nil {
+		if nextBlk, err = DecodeNextBlock(cfg, b.NextBlock, nextHdr); err != nil {
 			return nil, err
 		}
 	}
