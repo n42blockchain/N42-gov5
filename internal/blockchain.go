@@ -355,6 +355,19 @@ func (bc *BlockChain) RememberSealedHeader(h *block.Header) {
 	bc.headerCache.Add(h.Hash(), h)
 }
 
+// ForgetStoredBlock drops hash from the in-memory block and header caches,
+// for a caller that deleted the stored block (the snapshot start's failed
+// next-block insert): HasBlock and HasBlockAndState consult the block cache
+// before the database, and a cached copy would keep the block "known".
+func (bc *BlockChain) ForgetStoredBlock(hash types.Hash) {
+	if bc.blockCache != nil {
+		bc.blockCache.Remove(hash)
+	}
+	if bc.headerCache != nil {
+		bc.headerCache.Remove(hash)
+	}
+}
+
 func (bc *BlockChain) ForgetSealedHeader(hash types.Hash) {
 	if bc.headerCache == nil {
 		return

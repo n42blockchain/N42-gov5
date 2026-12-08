@@ -39,6 +39,11 @@ const (
 	// FileBlock is block P (header and body), gov5 RLP. gov5's importer
 	// stores it as the head block; n42-rs may ignore it.
 	FileBlock = "block.rlp"
+	// FileNextBlock is block P+1 (header and body), RLP, optional (CP1
+	// next-block amendment). When the manifest lists it, the importer
+	// checks it against next-header.rlp and stores it non-canonically so
+	// the node executes P+1 at start without a peer holding it.
+	FileNextBlock = "next-block.rlp"
 	// FileManifest describes the bundle (Manifest).
 	FileManifest = "bundle.json"
 )
@@ -91,6 +96,8 @@ type Bundle struct {
 	QMDB       []byte
 	Anchor     []byte
 	Block      []byte
+	// NextBlock is next-block.rlp, nil when the manifest does not list it.
+	NextBlock []byte
 }
 
 // ReadBundle reads dir and checks every file against the manifest digests.
@@ -122,6 +129,18 @@ func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 			return nil, err
 		}
 		*f.dst = data
+	}
+	// Optional: only a listed next-block.rlp is read, and a listed one must
+	// be present and match its digest (no silent fallback).
+	if _, listed := m.Files[FileNextBlock]; listed {
+		data, err := os.ReadFile(filepath.Join(dir, FileNextBlock))
+		if err != nil {
+			return nil, fmt.Errorf("bundle file: the manifest lists %s: %w", FileNextBlock, err)
+		}
+		if err := checkDigest(m, FileNextBlock, data); err != nil {
+			return nil, err
+		}
+		b.NextBlock = data
 	}
 	return b, nil
 }

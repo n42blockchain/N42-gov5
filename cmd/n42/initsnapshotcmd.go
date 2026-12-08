@@ -155,7 +155,7 @@ func initSnapshot(cliCtx *cli.Context) error {
 	}
 	log.Info("Snapshot installed", "genesis", genesisBlock.Hash(), "pivot", res.Pivot, "hash", res.PivotHash,
 		"postStateRoot", res.Root, "accounts", res.Accounts, "storageSlots", res.Slots, "anchorView", res.AnchorView,
-		"anchorBlock", res.AnchorNumber)
+		"anchorBlock", res.AnchorNumber, "nextBlockStored", res.NextBlockStored)
 	fmt.Printf("init-snapshot: genesis %s, head %d %s, post-state root %s (header(%d).Root), %d accounts, %d slots, %d live leaves, anchor QC view %d on block %d\n",
 		genesisBlock.Hash().Hex(), res.Pivot, res.PivotHash.Hex(), res.Root.Hex(), res.Pivot+1, res.Accounts, res.Slots, res.LiveLeaves, res.AnchorView, res.AnchorNumber)
 	return nil

@@ -110,6 +110,7 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/peerdas"
 	"github.com/n42blockchain/N42/internal/snapshot"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/internal/stateless"
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/backfill"
@@ -1931,6 +1932,21 @@ func (n *Node) wireCommitteePool(hs *hotstuff.HotStuff) error {
 	return nil
 }
 
+// startStoredNextBlock is Node.Start's CP1 next-block step: a node installed
+// from a bundle that carried next-block.rlp holds block P+1 stored but
+// unexecuted. It is executed here, before sync and consensus start, so no
+// peer has to hold P+1; the bundle's anchor QC certified P+1, so the insert
+// is authorized. On failure the stored block is removed and the node goes
+// on: a peer supplies P+1 the normal way. It reports whether P+1 executed.
+func startStoredNextBlock(ctx context.Context, chain any, db kv.RwDB) bool {
+	ins, ok := chain.(snapshotjoin.AuthorizedInserter)
+	if !ok || db == nil {
+		return false
+	}
+	done, _ := snapshotjoin.InsertStoredNextBlock(ctx, ins, db, nil)
+	return done
+}
+
 func (n *Node) Start() error {
 	n.startStopLock.Lock()
 	defer n.startStopLock.Unlock()
@@ -1966,6 +1982,9 @@ func (n *Node) Start() error {
 	if n.exexManager != nil {
 		n.exexManager.Start(n.ctx)
 	}
+
+	// CP1 next-block: before sync and consensus start.
+	startStoredNextBlock(n.ctx, n.blockChain, n.db)
 
 	// Mobile attestation packet pipeline: wired before the miner starts (the
 	// sink is the worker's read-log capture switch), and on non-miner nodes

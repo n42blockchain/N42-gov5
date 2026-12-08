@@ -81,6 +81,13 @@ func (c *blockLRU) Get(hash types.Hash) (*block.Block, bool) { return c.cache.Ge
 
 func (c *blockLRU) Contains(hash types.Hash) bool { return c.cache.Contains(hash) }
 
+// Remove drops hash; the evict callback keeps the transaction count.
+func (c *blockLRU) Remove(hash types.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cache.Remove(hash)
+}
+
 func (c *blockLRU) Len() int { return c.cache.Len() }
 
 // Txs reports the number of transactions currently held.

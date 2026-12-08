@@ -359,6 +359,34 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	if _, _, err := id.VerifyAnchor(anchor, pivotNumber, 1); err != nil {
 		return nil, err
 	}
+	// Block P+1, when its body is stored: bound to header(P+1) by the same
+	// checks an importer runs, so a bad file is never published. A missing
+	// body is no error; the bundle then omits the optional file.
+	var nextBlockRLP []byte
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		blk := rawdb.ReadBlock(tx, post.Hash(), pivotNumber+1)
+		if blk == nil {
+			return nil
+		}
+		if err := CheckNextBlock(cfg, blk, post); err != nil {
+			return fmt.Errorf("stored block %d does not match its header: %w", pivotNumber+1, err)
+		}
+		enc, err := rlp.EncodeToBytes(blk)
+		if err != nil {
+			return fmt.Errorf("encode block %d: %w", pivotNumber+1, err)
+		}
+		// The bytes an importer reads must pass its checks too.
+		if _, err := DecodeNextBlock(cfg, enc, post); err != nil {
+			return err
+		}
+		nextBlockRLP = enc
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if nextBlockRLP == nil {
+		opts.Logger.Info("snapshot bundle: block P+1 has no stored body; the bundle omits "+FileNextBlock, "number", pivotNumber+1)
+	}
 	if exportBeforePublish != nil {
 		if err := exportBeforePublish(); err != nil {
 			return nil, err
@@ -374,10 +402,17 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	if err != nil {
 		return nil, err
 	}
-	for _, f := range []struct {
+	small := []struct {
 		name string
 		data []byte
-	}{{FileNextHeader, nextRLP}, {FileAnchor, anchorBytes}} {
+	}{{FileNextHeader, nextRLP}, {FileAnchor, anchorBytes}}
+	if nextBlockRLP != nil {
+		small = append(small, struct {
+			name string
+			data []byte
+		}{FileNextBlock, nextBlockRLP})
+	}
+	for _, f := range small {
 		if err := writeAtomic(filepath.Join(dir, f.name), f.data); err != nil {
 			return nil, err
 		}
@@ -425,7 +460,11 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		NextSlot:      st.NextSlot,
 		Files:         map[string]string{},
 	}
-	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock} {
+	published := []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock}
+	if nextBlockRLP != nil {
+		published = append(published, FileNextBlock)
+	}
+	for _, name := range published {
 		// A hard link is the verified staged file itself; a copy is hashed
 		// again.
 		if d, ok := verified[name]; ok && sameFile(filepath.Join(stage, name), filepath.Join(dir, name)) {
@@ -450,7 +489,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	}
 	opts.Logger.Info("snapshot bundle written", "dir", dir, "pivot", pivotNumber, "postStateRoot", st.Root,
 		"anchorView", anchor.QC.View, "anchorBlock", m.AnchorNumber, "headers", len(anchor.Headers),
-		"elapsed", time.Since(started).Round(time.Millisecond))
+		"nextBlock", nextBlockRLP != nil, "elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
 }
 
@@ -529,7 +568,7 @@ func syncDir(dir string) error {
 // CheckExportDir refuses an export directory that already holds a bundle
 // file. A missing directory passes (ExportBundle creates it).
 func CheckExportDir(dir string) error {
-	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileManifest} {
+	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileNextBlock, FileManifest} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			return fmt.Errorf("%s: %w", filepath.Join(dir, name), errBundleExists)
 		}
