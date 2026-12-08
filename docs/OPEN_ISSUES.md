@@ -4,6 +4,19 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## AM42 consensus_msg sender: no per-peer back-off (2026-12-08, n42-52 review of feat/am42-consensus-msg)
+
+The sender (`Service.sendConsensusMsgDirect`) sends each AM42 re-broadcast and the restart announce to every
+connected peer on its own stream, with a 2 s timeout per send. The design note's "protocol unsupported: skip that
+peer until it reconnects" and "back off after 3 unanswered sends" are not built. Cost: one failed stream
+negotiation per non-supporting peer per re-broadcast (at most one per view per base_eff/2), which is bounded by
+the connection limit and does not touch consensus state. Recorded, not fixed; revisit if the metric
+`hotstuff_consensus_msg_sent_total` shows a large error share on a mixed network.
+
+Fixed in the same review: the pairing runs outside the engine mutex (C1); an rpc-delivered Timeout no longer
+stops gossip forwarding (C2); the rpc path does not learn a validator to peer mapping (a replayed old Timeout
+could remap it); the seen set prunes at most once per second.
+
 ## AM42 start announcement: two recorded gaps (2026-12-08, review of fix/p1-restart-reannounce-timeout)
 
 A profile-1 member that restarts from its journal announces its start view once a consensus-topic peer is up

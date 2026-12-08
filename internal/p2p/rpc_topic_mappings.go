@@ -5,8 +5,8 @@ import (
 
 	"github.com/pkg/errors"
 
-	"github.com/n42blockchain/N42/proto/sync_pb"
 	ssztype "github.com/n42blockchain/N42/common/types/ssz"
+	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
 // SchemaVersionV1 is the schema version for the RPC protocol ID.
@@ -125,6 +125,10 @@ var RPCTopicMappings = map[string]interface{}{
 
 	// TC gap rule: view certificate by direct request (not SSZ; see view_cert.go).
 	RPCViewCertTopicV1: new(ViewCertRequest),
+
+	// AM42 transport: one consensus message point to point (raw H2-v4
+	// envelope, not SSZ; see consensus_msg.go).
+	RPCConsensusMsgTopicV1: new(ConsensusMsgRequest),
 }
 
 // Lookup tables for topic deconstruction.
@@ -133,16 +137,16 @@ var (
 		protocolPrefix: true,
 	}
 	messageMapping = map[string]bool{
-		StatusMessageName:          true,
-		GoodbyeMessageName:         true,
-		PingMessageName:            true,
-		BodiesByRangeMessageName:   true,
-		HeadersByRangeMessageName:  true,
+		StatusMessageName:              true,
+		GoodbyeMessageName:             true,
+		PingMessageName:                true,
+		BodiesByRangeMessageName:       true,
+		HeadersByRangeMessageName:      true,
 		BlobSidecarsByRangeMessageName: true,
 		BlobSidecarsByRootMessageName:  true,
-		GetAccountRangeMessageName: true,
-		GetStorageRangeMessageName: true,
-		GetCodeMessageName:         true,
+		GetAccountRangeMessageName:     true,
+		GetStorageRangeMessageName:     true,
+		GetCodeMessageName:             true,
 
 		GetSnapshotInfoMessageName:         true,
 		GetSnapshotAccountRangeMessageName: true,
@@ -152,6 +156,7 @@ var (
 		GetBlockWitnessMessageName:         true,
 		ViewReportMessageName:              true,
 		ViewCertMessageName:                true,
+		ConsensusMsgMessageName:            true,
 	}
 	versionMapping = map[string]bool{
 		SchemaVersionV1: true,

@@ -209,6 +209,10 @@ func classifyGossipAge(msg *ConsensusMsg, current ViewNumber) gossipAge {
 // pubsub.Message.ValidatorData for the subscription handler.
 type decodedGossip struct {
 	msg *ConsensusMsg
+	// deliveredByRPC: the AM42 transport already handed this Timeout to
+	// the engine. The copy is accepted (so gossip forwards it) but not
+	// handed to the engine again.
+	deliveredByRPC bool
 }
 
 // lateGossip is a stale consensus message handed from the validator to the
@@ -281,9 +285,18 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			return pubsub.ValidationReject
 		}
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
+		// AM42 (amended, n42-52 review C2): rpc delivery never suppresses
+		// gossip forwarding. A copy the transport already delivered is
+		// validated and accepted like any other, so it is forwarded to
+		// peers the transport did not reach, but not handed to the engine
+		// a second time.
+		delivered := !own && s.gossipSeenViaConsensusMsg(msg)
 		if !own {
 			switch classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) {
 			case gossipLate:
+				if delivered {
+					return pubsub.ValidationIgnore // late anyway; the engine has it
+				}
 				select {
 				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
 				default:
@@ -293,7 +306,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 		}
-		m.ValidatorData = &decodedGossip{msg: msg}
+		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
 		return pubsub.ValidationAccept
 	}
 }

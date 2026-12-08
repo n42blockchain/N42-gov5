@@ -625,6 +625,14 @@ type Service struct {
 	journalStart bool
 	// viewCertClient is the R3 asker, nil when this node does not ask.
 	viewCertClient *ViewCertClient
+	// AM42 transport: the network (nil: gossip only), the receiver's rate
+	// limit, and the Timeouts it delivered (checked by the gossip path).
+	consensusMsgNet   ConsensusMsgNetwork
+	consensusMsgLimit *consensusMsgLimiter
+	consensusMsgSeen  consensusMsgSeen
+	// consensusMsgGossipForwardOnly counts gossip copies forwarded but not
+	// handed to the engine because the AM42 transport delivered them.
+	consensusMsgGossipForwardOnly atomic.Uint64
 	voteStoreClose sync.Once
 	engine         *HotStuff
 	p2p            P2PPublisher
@@ -822,6 +830,8 @@ func (s *Service) Start() error {
 	s.startViewReports()
 	// TC gap rule: serve view certificates; ask for them (R3).
 	s.startViewCerts()
+	// AM42 transport: Timeouts point to point.
+	s.startConsensusMsgs()
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -1220,6 +1230,11 @@ func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
 		log.Error("hotstuff: failed to encode broadcast message", "err", err)
 		return
 	}
+	// AM42 item 2: a re-broadcast (or the item-1 announce) also goes point to
+	// point, since gossip holds back a byte-identical repeat.
+	if output.Direct {
+		s.sendConsensusMsgDirect(output.Message)
+	}
 
 	// Compress with snappy for gossip.
 	var buf bytes.Buffer
@@ -1520,6 +1535,11 @@ func (s *Service) subscribeMessages() {
 			tRx = time.Now()
 		}
 		if dg, ok := msg.ValidatorData.(*decodedGossip); ok && dg != nil && dg.msg != nil {
+			if dg.deliveredByRPC {
+				// Forwarded by gossip; the AM42 transport delivered it.
+				s.consensusMsgGossipForwardOnly.Add(1)
+				continue
+			}
 			// Decoded and field-checked by the validator: do not decode again.
 			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
 			continue
@@ -1586,7 +1606,11 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 	// registry and every send stayed on the fallback broadcast path. The
 	// mapping only affects routing, not consensus safety (see learnValidatorPeer),
 	// so learning it from any successfully decoded message is sufficient.
-	s.learnValidatorPeer(consensusMsg, from)
+	// Not from the AM42 transport: any peer may replay an old, validly
+	// signed Timeout there, and the sender is not the author.
+	if via != "consensus_msg" {
+		s.learnValidatorPeer(consensusMsg, from)
+	}
 
 	if err := ce.ProcessEvent(ConsensusEvent{
 		Type:       EventMessage,
