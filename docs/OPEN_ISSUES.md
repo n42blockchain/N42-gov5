@@ -4,6 +4,21 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## AM42 start announcement: two recorded gaps (2026-12-08, review of fix/p1-restart-reannounce-timeout)
+
+A profile-1 member that restarts from its journal announces its start view once a consensus-topic peer is up
+(`AnnounceStartView`, `Service.startAnnounceStartView`). Review found no safety problem. It recorded two
+liveness/consistency gaps, accepted as they are:
+
+- **The re-sent Timeout may differ from the pre-restart copy.** A view timed out before the restart is re-sent
+  with the HighQC/HighTC held now, which can be newer than the copy sent before the crash. A Timeout's signature
+  covers only its view (H2-v4 `base(identity, Timeout, view)`), so the two copies do not conflict. Collectors keep
+  the first copy per sender, and nothing checks Timeouts for equivocation. A peer that kept the older copy uses
+  its older HighQC, which costs views, never safety (E7a (b)).
+- **A leader that proposed before the restart does not re-send its proposal.** It sends no Timeout in that view
+  either, because its proposal carries its vote. Peers that missed the proposal, and the leader itself, wait for
+  the 12 s view timer. The cost is one view, and only when the leader of the start view restarts mid-view.
+
 ## Log events on HotStuff / profile 1 are announced at commit (2026-12-06)
 
 Not a defect: the contract the log RPC keeps on HotStuff chains (profile 1
