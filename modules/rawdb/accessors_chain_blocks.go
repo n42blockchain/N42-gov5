@@ -190,6 +190,13 @@ func ReadHeaderByHash(db kv.Getter, hash types.Hash) (*block.Header, error) {
 // transactions, verifiers, rewards, senders and the withdrawals sidecar.
 // Receipts and logs are keyed by number only and are not touched (a block
 // that never executed has none). It refuses a canonical block.
+//
+// That is its only guard. The caller must establish that the block is not
+// applied and is not an ancestor of the applied head (QMDB applied marker
+// and its lineage): a non-canonical block can still be the applied state,
+// for example a speculative block imported but not yet committed, and
+// deleting it would leave the applied head without its block. It also
+// leaves the bad-header mark (BadHeaderNumber) alone.
 func DeleteNonCanonicalBlock(tx kv.RwTx, hash types.Hash, number uint64) error {
 	canon, err := ReadCanonicalHash(tx, number)
 	if err != nil {
