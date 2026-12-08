@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
@@ -388,5 +389,127 @@ func TestConsensusMsgLimiterEvictsDepartedNotConnected(t *testing.T) {
 	}
 	if l2.allow("y", consensusMsgKey{kind: 5, view: 1}, t0) {
 		t.Fatal("no connectedness view: a full backstop admitted a new key")
+	}
+}
+
+// A refused signature changes nothing in the engine: no output, same
+// view, nothing in the seen set.
+func TestConsensusMsgBadSignatureLeavesEngineUnchanged(t *testing.T) {
+	v := loadV13(t)
+	s, e, out := v13Service(t, v)
+	view := e.CurrentView()
+	e.mu.Lock()
+	tc := e.timeoutCollector
+	e.mu.Unlock()
+	if got := s.handleConsensusMsgAt(unhex(t, v.Messages["timeout_corrupted_signature"].Envelope), "A", time.Now()); got != consensusMsgInvalid {
+		t.Fatalf("answer %d", got)
+	}
+	if outs := drainOutputs(out); len(outs) != 0 {
+		t.Fatalf("%d engine outputs after a refused signature", len(outs))
+	}
+	e.mu.Lock()
+	sameTC := e.timeoutCollector == tc
+	e.mu.Unlock()
+	if e.CurrentView() != view || !sameTC || !s.consensusMsgSeen.empty() {
+		t.Fatal("a refused signature changed the engine or the seen set")
+	}
+}
+
+// The window is read from the live pacemaker on every request.
+func TestConsensusMsgWindowFromLivePacemaker(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	w := consensusMsgWindow(e)
+	pm := e.Pacemaker()
+	if got, want := w(), pm.TimeoutDuration(0)/2; got != want || got == 0 {
+		t.Fatalf("window %v, want %v", got, want)
+	}
+	pm.SetFixedBase(false)
+	before := w()
+	for i := 0; i < 64; i++ {
+		pm.ObserveCommitLatency(time.Minute)
+	}
+	if got, want := w(), pm.TimeoutDuration(0)/2; got != want {
+		t.Fatalf("window %v after the base moved, want %v", got, want)
+	}
+	if w() == before {
+		t.Logf("effective base did not move under observed latency (window %v); equality still holds", before)
+	}
+}
+
+// AM42 amended (n42-52 review C2): on a line a - b - c, b already has a
+// Timeout from the transport. a's gossip copy is still forwarded to c, and
+// b does not hand it to its engine again.
+func TestConsensusMsgGossipForwardedAfterRPCDelivery(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	var hosts [3]*hsTP2P
+	for i := range hosts {
+		h, err := mn.GenPeer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hosts[i] = newHsTP2P(t, h)
+	}
+	if err := mn.LinkAll(); err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := hosts[0], hosts[1], hosts[2]
+	for _, pair := range [][2]*hsTP2P{{a, b}, {b, c}} {
+		if _, err := mn.ConnectPeers(pair[0].h.ID(), pair[1].h.ID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const gossipTopic = "/n42/hotstuff/gossip"
+	s := hsTNewWiredService(t, setup, 0, vtfP2P{b}, gossipTopic, "/n42/hotstuff/rpc")
+	s.engine.chainConfig = vtfProfile1Config()
+	eng := s.engine.Engine()
+	eng.SetProfile1(setup.vs)
+	s.wg.Add(1)
+	go s.subscribeMessages()
+	t.Cleanup(func() { s.cancel(); s.wg.Wait() })
+
+	fullTopic := gossipTopic + s.engineEncodingSuffix()
+	csub, err := c.SubscribeToTopic(fullTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atopic, err := a.joinTopic(fullTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsTWaitForTopicPeer(t, atopic)
+	ctopic, _ := c.joinTopic(fullTopic)
+	hsTWaitForTopicPeer(t, ctopic)
+	time.Sleep(1500 * time.Millisecond) // b's mesh forms on its heartbeat
+
+	to := signedTimeout(eng, setup, eng.CurrentView(), 2, 2)
+	msg := &ConsensusMsg{Type: MsgTimeout, Payload: to}
+	wire, err := EncodeConsensusMsg(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.consensusMsgSeen.add(wire, time.Now()) // the transport delivered it
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	data := vtfSnappy(t, wire)
+	if err := a.PublishToTopic(ctx, fullTopic, data); err != nil {
+		t.Fatal(err)
+	}
+	got, err := csub.Next(ctx)
+	if err != nil {
+		t.Fatalf("c never got the Timeout: rpc delivery suppressed gossip forwarding (%v)", err)
+	}
+	if !bytes.Equal(got.Data, data) || got.ReceivedFrom != peer.ID(b.h.ID()) {
+		t.Fatalf("c got %x from %s, want the Timeout from b", got.Data, got.ReceivedFrom)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.consensusMsgGossipForwardOnly.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := s.consensusMsgGossipForwardOnly.Load(); n != 1 {
+		t.Fatalf("forward-only copies %d, want 1 (b handed the copy to its engine again)", n)
 	}
 }
