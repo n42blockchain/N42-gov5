@@ -318,3 +318,30 @@ func TestConsensusMsgSenderMarksRebroadcast(t *testing.T) {
 		}
 	}
 }
+
+// The global backstop is sized from the connection limit: every connected
+// peer can hold its full budget and the backstop still has room; junk ids
+// beyond it are refused without touching a connected member's slot.
+func TestConsensusMsgLimiterBackstopFromPeerLimit(t *testing.T) {
+	if got := consensusMsgRateCapFor(0); got != consensusMsgRateCapDefault {
+		t.Fatalf("no limit: cap %d", got)
+	}
+	const limit = 4
+	l := newConsensusMsgLimiter(func() time.Duration { return 6 * time.Second })
+	l.cap = consensusMsgRateCapFor(limit)
+	t0 := time.Unix(1_800_000_000, 0)
+	// 2 * limit peers (the churn margin) fill their whole budgets.
+	for p := 0; p < 2*limit; p++ {
+		for i := 0; i < consensusMsgPeerKeys; i++ {
+			if !l.allow(peer.ID(rune('a'+p)), consensusMsgKey{kind: 5, view: uint64(i)}, t0) {
+				t.Fatalf("peer %d key %d refused below the backstop", p, i)
+			}
+		}
+	}
+	if l.allow("extra", consensusMsgKey{kind: 5, view: 1}, t0) {
+		t.Fatal("a peer beyond the sized backstop was allowed")
+	}
+	if !l.allow("extra", consensusMsgKey{kind: 5, view: 1}, t0.Add(6*time.Second)) {
+		t.Fatal("the backstop did not free after the window")
+	}
+}

@@ -22,7 +22,10 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-var _ hotstuff.ConsensusMsgNetwork = (*hotstuffP2PAdapter)(nil)
+var (
+	_ hotstuff.ConsensusMsgNetwork     = (*hotstuffP2PAdapter)(nil)
+	_ hotstuff.ConsensusMsgPeerLimiter = (*hotstuffP2PAdapter)(nil)
+)
 
 // consensusMsgServeDeadline bounds one served request.
 const consensusMsgServeDeadline = 5 * time.Second
@@ -55,6 +58,15 @@ func (a *hotstuffP2PAdapter) ServeConsensusMsgs(handler func([]byte, peer.ID) by
 		}
 		_ = stream.Close()
 	})
+}
+
+// ConsensusMsgPeerLimit is the peer store's limit on connected peers,
+// inbound and outbound together (zero when unknown).
+func (a *hotstuffP2PAdapter) ConsensusMsgPeerLimit() int {
+	if st := a.Peers(); st != nil {
+		return st.MaxPeerLimit()
+	}
+	return 0
 }
 
 // ConsensusMsgPeers lists the connected peers: a re-broadcast goes to all

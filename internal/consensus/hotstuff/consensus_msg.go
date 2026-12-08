@@ -44,9 +44,10 @@ const (
 	// consensusMsgKeyBytes: the kind byte after the header, the SSZ payload
 	// offset, then the view that starts every payload.
 	consensusMsgKeyBytes = h2V4HeaderSize + 1 + 4 + 8
-	// consensusMsgRateCap bounds the rate-limit table; above it every
-	// request is answered 2.
-	consensusMsgRateCap = 4096
+	// consensusMsgRateCapDefault bounds the rate-limit table when the
+	// transport states no peer limit; above the cap every request is
+	// answered 2.
+	consensusMsgRateCapDefault = 4096
 	// consensusMsgSeenTTL keeps an rpc-delivered Timeout in the seen set the
 	// gossip path checks, as long as the gossip duplicate cache keeps one.
 	consensusMsgSeenTTL = 30 * time.Second
@@ -83,6 +84,7 @@ type consensusMsgLimiter struct {
 	mu     sync.Mutex
 	peers  map[peer.ID]map[consensusMsgKey]time.Time
 	total  int
+	cap    int
 	window func() time.Duration
 }
 
@@ -92,7 +94,26 @@ const (
 )
 
 func newConsensusMsgLimiter(window func() time.Duration) *consensusMsgLimiter {
-	return &consensusMsgLimiter{peers: make(map[peer.ID]map[consensusMsgKey]time.Time), window: window}
+	return &consensusMsgLimiter{peers: make(map[peer.ID]map[consensusMsgKey]time.Time), cap: consensusMsgRateCapDefault, window: window}
+}
+
+// consensusMsgRateCapFor sizes the global backstop from the transport's
+// peer limit, so connected peers can never fill it: each holds at most
+// consensusMsgPeerKeys live keys, and the factor 2 covers peers that
+// disconnected inside the window and were replaced by new ones. Junk peer
+// ids beyond the connection limit cannot connect, so they cannot crowd an
+// honest member out of the backstop (n42-rs re-review, 2026-12-08).
+func consensusMsgRateCapFor(peerLimit int) int {
+	if peerLimit <= 0 {
+		return consensusMsgRateCapDefault
+	}
+	return consensusMsgPeerKeys * 2 * peerLimit
+}
+
+// ConsensusMsgPeerLimiter is implemented by a transport that states its
+// connection limit (inbound and outbound together).
+type ConsensusMsgPeerLimiter interface {
+	ConsensusMsgPeerLimit() int
 }
 
 // allow records the request at now and reports whether it is within the
@@ -115,9 +136,9 @@ func (l *consensusMsgLimiter) allow(from peer.ID, k consensusMsgKey, now time.Ti
 	if _, ok := keys[k]; !ok && len(keys) >= consensusMsgPeerKeys {
 		return false
 	}
-	if _, ok := keys[k]; !ok && l.total >= consensusMsgRateCap {
+	if _, ok := keys[k]; !ok && l.total >= l.cap {
 		l.expireAllLocked(now, w)
-		if l.total >= consensusMsgRateCap {
+		if l.total >= l.cap {
 			return false
 		}
 	}
@@ -199,6 +220,9 @@ func (s *Service) startConsensusMsgs() {
 	s.consensusMsgLimit = newConsensusMsgLimiter(func() time.Duration {
 		return ce.Pacemaker().TimeoutDuration(0) / 2 // base_eff / 2, live
 	})
+	if pl, ok := net.(ConsensusMsgPeerLimiter); ok {
+		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit())
+	}
 	net.ServeConsensusMsgs(s.handleConsensusMsg)
 	log.Info("hotstuff: serving consensus_msg (AM42 transport)")
 }
