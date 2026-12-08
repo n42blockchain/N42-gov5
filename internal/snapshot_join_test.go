@@ -218,11 +218,10 @@ type p1Fixture struct {
 	pivot   uint64
 }
 
-// buildSnapshotJoinFixture runs a profile-1 chain to pivot P = 6 with
-// transactions (a contract with storage, new accounts, a cleared slot),
-// exports the bundle while blocks 7 and 8 (8 carries the commit QC of 7)
-// are imported and committed, and keeps three more blocks for the joiner.
-func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
+// newP1SourceChain starts the fixture's profile-1 source chain at its
+// genesis (the V1 8-second genesis plus the v3 test sender), with the
+// block builder; it returns the sender.
+func newP1SourceChain(t *testing.T) (*p1Fixture, types.Address) {
 	t.Helper()
 	saved := block.UseEthereumTxRoot
 	t.Cleanup(func() { block.UseEthereumTxRoot = saved })
@@ -265,11 +264,23 @@ func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
 	hs.SetRewardFunc(func(*params.ChainConfig, *state.IntraBlockState, *block.Header, consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
 		return nil, nil, nil
 	})
-	f := &p1Fixture{cfg: cfg, genesis: genesis, pivot: 6}
+	f := &p1Fixture{cfg: cfg, genesis: genesis}
 	f.b = &p1Builder{t: t, cfg: cfg, hs: hs, pool: pool, sks: v1SecretKeys(t),
 		identity: hotstuff.H2V4ChainIdentity{ChainID: cfg.ChainID.Uint64(), GenesisHash: genesis.Hash()},
 		key:      key, signer: transaction.LatestSignerForChainID(cfg.ChainID)}
 	f.src = startP1Node(t, srcDB, genesis, cfg, hs)
+	return f, sender
+}
+
+// buildSnapshotJoinFixture runs a profile-1 chain to pivot P = 6 with
+// transactions (a contract with storage, new accounts, a cleared slot),
+// exports the bundle while blocks 7 and 8 (8 carries the commit QC of 7)
+// are imported and committed, and keeps three more blocks for the joiner.
+func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
+	t.Helper()
+	f, sender := newP1SourceChain(t)
+	f.pivot = 6
+	srcDB, cfg, genesis := f.src.db, f.cfg, f.genesis
 
 	contract := crypto.CreateAddress(sender, 0)
 	fresh := func(i byte) *types.Address { a := types.Address{0xcc, i}; return &a }
