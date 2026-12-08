@@ -50,6 +50,10 @@ type Result struct {
 	// pivot). The node refuses a vote floor below VAT(q + 1).
 	FloorQ  uint64
 	Headers int
+	// NextBlockStored says the bundle carried next-block.rlp and block P+1
+	// is stored (header and body, not canonical, not executed); the node
+	// executes it at start (InsertStoredNextBlock).
+	NextBlockStored bool
 }
 
 // stateTables are replaced wholesale by an import: the plain state, the
@@ -80,8 +84,10 @@ var stateTables = []string{
 // It then writes the plain state and code from the JSONL, the QMDB forest,
 // headers max(P-255,1)..P as canonical, block P as the head (head, header,
 // committed and applied markers), and P's executed result taken from
-// header(P+1) so the deferred check of P+1 passes. Blocks above P come by
-// range sync.
+// header(P+1) so the deferred check of P+1 passes. When the bundle carries
+// next-block.rlp, block P+1 is checked against header(P+1) before any write
+// and stored (not canonical, not executed); the node executes it at start
+// (InsertStoredNextBlock). Other blocks above P come by range sync.
 func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir string, logger log.Logger) (*Result, error) {
 	if logger == nil {
 		logger = log.New()
@@ -163,6 +169,15 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		}
 	}
 
+	// Block P+1, when the bundle carries it: bound to header(P+1) before
+	// anything is written.
+	var nextBlk *block.Block
+	if b.NextBlock != nil {
+		if nextBlk, err = DecodeNextBlock(b.NextBlock, nextHdr); err != nil {
+			return nil, err
+		}
+	}
+
 	// The forest.
 	if err := checkPortableFormat(cfg, b.QMDB); err != nil {
 		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
@@ -231,6 +246,14 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if err := rawdb.WriteBlock(tx, blk); err != nil {
 		return nil, fmt.Errorf("write block %d: %w", pivot, err)
 	}
+	// Block P+1 is stored only: no canonical hash, no td, no head or
+	// applied marker. A canonical P+1 would read as known to InsertChain
+	// and never execute, and RPC would serve it by number unexecuted.
+	if nextBlk != nil {
+		if err := rawdb.WriteBlock(tx, nextBlk); err != nil {
+			return nil, fmt.Errorf("write block %d: %w", pivot+1, err)
+		}
+	}
 	rawdb.WriteHeadBlockHash(tx, pivotHash)
 	if err := rawdb.WriteHeadHeaderHash(tx, pivotHash); err != nil {
 		return nil, err
@@ -264,10 +287,11 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		FloorQ: q,
 		Pivot:  pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
 		LiveLeaves: uint64(tree.LiveCount()), AnchorView: anchor.QC.View, AnchorNumber: anchor.Headers[0].Number.Uint64(), Headers: written,
+		NextBlockStored: nextBlk != nil,
 	}
 	logger.Info("snapshot bundle verified and installed", "pivot", pivot, "hash", pivotHash, "postStateRoot", root,
 		"accounts", accounts, "storageSlots", slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
-		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", uint64(hotstuff.CP1MinFloor(q, hotstuff.EnterRuleForChain(cfg))), "headers", written, "elapsed", time.Since(started).Round(time.Millisecond))
+		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", uint64(hotstuff.CP1MinFloor(q, hotstuff.EnterRuleForChain(cfg))), "headers", written, "nextBlockStored", res.NextBlockStored, "elapsed", time.Since(started).Round(time.Millisecond))
 	return res, nil
 }
 

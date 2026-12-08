@@ -110,6 +110,7 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/peerdas"
 	"github.com/n42blockchain/N42/internal/snapshot"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/internal/stateless"
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/backfill"
@@ -1965,6 +1966,15 @@ func (n *Node) Start() error {
 	// Start ExEx manager after blockchain is running.
 	if n.exexManager != nil {
 		n.exexManager.Start(n.ctx)
+	}
+
+	// CP1 next-block: a node installed from a bundle that carried
+	// next-block.rlp holds block P+1 stored but unexecuted. Execute it now,
+	// before sync and consensus start, so no peer has to hold P+1. The
+	// bundle's anchor QC certified P+1, so the insert is authorized. A
+	// failure is logged and the node goes on: a peer can still supply P+1.
+	if ins, ok := n.blockChain.(snapshotjoin.AuthorizedInserter); ok && n.db != nil {
+		_, _ = snapshotjoin.InsertStoredNextBlock(n.ctx, ins, n.db, nil)
 	}
 
 	// Mobile attestation packet pipeline: wired before the miner starts (the
