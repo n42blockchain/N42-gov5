@@ -216,12 +216,40 @@ type p1Fixture struct {
 	results []rawdb.ExecutedResult
 	bundle  string
 	pivot   uint64
+	// genesisJSON, when set, is the complete genesis the chain runs on;
+	// otherwise it is V1's 8-second genesis plus the v3 test sender.
+	genesisJSON []byte
+}
+
+// genesisConfig is the fixture's genesis (see genesisJSON).
+func (f *p1Fixture) genesisConfig(t *testing.T) *conf.Genesis {
+	t.Helper()
+	g := new(conf.Genesis)
+	if f != nil && f.genesisJSON != nil {
+		if err := json.Unmarshal(f.genesisJSON, g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {
+		t.Fatal(err)
+	}
+	_, sender := v3Key(t)
+	g.Alloc[sender] = conf.GenesisAccount{Balance: v3SenderBalanceWei}
+	return g
 }
 
 // newP1SourceChain starts the fixture's profile-1 source chain at its
 // genesis (the V1 8-second genesis plus the v3 test sender), with the
 // block builder; it returns the sender.
 func newP1SourceChain(t *testing.T) (*p1Fixture, types.Address) {
+	t.Helper()
+	return newP1SourceChainFrom(t, nil)
+}
+
+// newP1SourceChainFrom is newP1SourceChain on the complete genesis
+// genesisJSON (nil: the default one).
+func newP1SourceChainFrom(t *testing.T, genesisJSON []byte) (*p1Fixture, types.Address) {
 	t.Helper()
 	saved := block.UseEthereumTxRoot
 	t.Cleanup(func() { block.UseEthereumTxRoot = saved })
@@ -231,11 +259,7 @@ func newP1SourceChain(t *testing.T) (*p1Fixture, types.Address) {
 	t.Cleanup(func() { kv.ChaindataTablesCfg = prevCfg })
 
 	key, sender := v3Key(t)
-	g := new(conf.Genesis)
-	if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {
-		t.Fatal(err)
-	}
-	g.Alloc[sender] = conf.GenesisAccount{Balance: v3SenderBalanceWei}
+	g := (&p1Fixture{genesisJSON: genesisJSON}).genesisConfig(t)
 	cfg := g.Config
 	srcDB := openP1DB(t, filepath.Join(t.TempDir(), "src"))
 	var genesis *block.Block
@@ -264,7 +288,7 @@ func newP1SourceChain(t *testing.T) (*p1Fixture, types.Address) {
 	hs.SetRewardFunc(func(*params.ChainConfig, *state.IntraBlockState, *block.Header, consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
 		return nil, nil, nil
 	})
-	f := &p1Fixture{cfg: cfg, genesis: genesis}
+	f := &p1Fixture{cfg: cfg, genesis: genesis, genesisJSON: genesisJSON}
 	f.b = &p1Builder{t: t, cfg: cfg, hs: hs, pool: pool, sks: v1SecretKeys(t),
 		identity: hotstuff.H2V4ChainIdentity{ChainID: cfg.ChainID.Uint64(), GenesisHash: genesis.Hash()},
 		key:      key, signer: transaction.LatestSignerForChainID(cfg.ChainID)}
@@ -368,12 +392,7 @@ func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
 // dir; the error is Import's (the transaction is rolled back on error).
 func (f *p1Fixture) importInto(t *testing.T, db kv.RwDB, dir string, cfg *params.ChainConfig) (*snapshotjoin.Result, error) {
 	t.Helper()
-	g := new(conf.Genesis)
-	if err := json.Unmarshal(v1GenesisJSON(t), g); err != nil {
-		t.Fatal(err)
-	}
-	_, sender := v3Key(t)
-	g.Alloc[sender] = conf.GenesisAccount{Balance: v3SenderBalanceWei}
+	g := f.genesisConfig(t)
 	if cfg != nil {
 		g.Config = cfg
 	}
