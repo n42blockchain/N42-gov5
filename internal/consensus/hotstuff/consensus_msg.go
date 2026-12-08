@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -86,6 +87,10 @@ type consensusMsgLimiter struct {
 	total  int
 	cap    int
 	window func() time.Duration
+	// connected reports whether a peer is connected now; nil when the
+	// transport cannot tell. With it, a full backstop evicts departed
+	// peers' entries instead of refusing a connected peer.
+	connected func(peer.ID) bool
 }
 
 const (
@@ -100,9 +105,10 @@ func newConsensusMsgLimiter(window func() time.Duration) *consensusMsgLimiter {
 // consensusMsgRateCapFor sizes the global backstop from the transport's
 // peer limit, so connected peers can never fill it: each holds at most
 // consensusMsgPeerKeys live keys, and the factor 2 covers peers that
-// disconnected inside the window and were replaced by new ones. Junk peer
-// ids beyond the connection limit cannot connect, so they cannot crowd an
-// honest member out of the backstop (n42-rs re-review, 2026-12-08).
+// disconnected inside the window and were replaced by new ones. Peers that
+// cycle fresh ids faster than that are handled by eviction: a full
+// backstop drops departed peers' entries, oldest first, and never a
+// connected peer's (n42-rs re-review, 2026-12-08).
 func consensusMsgRateCapFor(peerLimit int) int {
 	if peerLimit <= 0 {
 		return consensusMsgRateCapDefault
@@ -114,6 +120,7 @@ func consensusMsgRateCapFor(peerLimit int) int {
 // connection limit (inbound and outbound together).
 type ConsensusMsgPeerLimiter interface {
 	ConsensusMsgPeerLimit() int
+	ConsensusMsgConnected(peer.ID) bool
 }
 
 // allow records the request at now and reports whether it is within the
@@ -139,6 +146,9 @@ func (l *consensusMsgLimiter) allow(from peer.ID, k consensusMsgKey, now time.Ti
 	if _, ok := keys[k]; !ok && l.total >= l.cap {
 		l.expireAllLocked(now, w)
 		if l.total >= l.cap {
+			l.evictDepartedLocked(from)
+		}
+		if l.total >= l.cap {
 			return false
 		}
 	}
@@ -154,6 +164,44 @@ func (l *consensusMsgLimiter) allow(from peer.ID, k consensusMsgKey, now time.Ti
 }
 
 // expireAllLocked drops every expired key. Caller must hold l.mu.
+// evictDepartedLocked drops entries of peers that are no longer connected,
+// oldest first, until the backstop has one peer budget of room. A
+// departed peer keeps its entries until then (and until they expire), so
+// a reconnect under the same id inherits its spent budget. Connected
+// peers' entries, and the requester's, are never evicted.
+func (l *consensusMsgLimiter) evictDepartedLocked(from peer.ID) {
+	if l.connected == nil {
+		return
+	}
+	type entry struct {
+		p  peer.ID
+		k  consensusMsgKey
+		at time.Time
+	}
+	var departed []entry
+	for p, keys := range l.peers {
+		if p == from || l.connected(p) {
+			continue
+		}
+		for k, at := range keys {
+			departed = append(departed, entry{p, k, at})
+		}
+	}
+	sort.Slice(departed, func(i, j int) bool { return departed[i].at.Before(departed[j].at) })
+	target := l.cap - consensusMsgPeerKeys
+	for _, e := range departed {
+		if l.total <= target {
+			break
+		}
+		keys := l.peers[e.p]
+		delete(keys, e.k)
+		l.total--
+		if len(keys) == 0 {
+			delete(l.peers, e.p)
+		}
+	}
+}
+
 func (l *consensusMsgLimiter) expireAllLocked(now time.Time, w time.Duration) {
 	for p, keys := range l.peers {
 		for key, at := range keys {
@@ -222,6 +270,7 @@ func (s *Service) startConsensusMsgs() {
 	})
 	if pl, ok := net.(ConsensusMsgPeerLimiter); ok {
 		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit())
+		s.consensusMsgLimit.connected = pl.ConsensusMsgConnected
 	}
 	net.ServeConsensusMsgs(s.handleConsensusMsg)
 	log.Info("hotstuff: serving consensus_msg (AM42 transport)")

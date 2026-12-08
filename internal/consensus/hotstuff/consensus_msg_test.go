@@ -345,3 +345,48 @@ func TestConsensusMsgLimiterBackstopFromPeerLimit(t *testing.T) {
 		t.Fatal("the backstop did not free after the window")
 	}
 }
+
+// Fresh peer ids cycled faster than the window fill the backstop; with a
+// connectedness view, departed peers' entries are evicted (oldest first)
+// and a connected member within its budget is still answered.
+func TestConsensusMsgLimiterEvictsDepartedNotConnected(t *testing.T) {
+	const limit = 2
+	l := newConsensusMsgLimiter(func() time.Duration { return 6 * time.Second })
+	l.cap = consensusMsgRateCapFor(limit) // 64
+	live := map[peer.ID]bool{"member": true}
+	l.connected = func(p peer.ID) bool { return live[p] }
+	t0 := time.Unix(1_800_000_000, 0)
+	// The member holds 15 live keys of its own.
+	for i := 0; i < consensusMsgPeerKeys-1; i++ {
+		if !l.allow("member", consensusMsgKey{kind: 5, view: uint64(i)}, t0) {
+			t.Fatal("member refused")
+		}
+	}
+	// Junk ids, each connected while it sends, then gone: fill the rest.
+	for p := 0; l.total < l.cap; p++ {
+		id := peer.ID("junk" + string(rune('A'+p)))
+		live[id] = true
+		for i := 0; i < consensusMsgPeerKeys && l.total < l.cap; i++ {
+			l.allow(id, consensusMsgKey{kind: 5, view: uint64(i)}, t0.Add(time.Duration(p)*time.Millisecond))
+		}
+		live[id] = false
+	}
+	if !l.allow("member", consensusMsgKey{kind: 5, view: 999}, t0.Add(time.Second)) {
+		t.Fatal("a connected member within its budget was refused at a full backstop")
+	}
+	if len(l.peers["member"]) != consensusMsgPeerKeys {
+		t.Fatalf("member entries %d: a connected peer's entry was evicted", len(l.peers["member"]))
+	}
+	if _, ok := l.peers["junkA"]; ok {
+		t.Fatal("the oldest departed peer kept its entries")
+	}
+	// Without a connectedness view a full backstop still refuses.
+	l2 := newConsensusMsgLimiter(func() time.Duration { return 6 * time.Second })
+	l2.cap = consensusMsgPeerKeys
+	for i := 0; i < consensusMsgPeerKeys; i++ {
+		l2.allow("x", consensusMsgKey{kind: 5, view: uint64(i)}, t0)
+	}
+	if l2.allow("y", consensusMsgKey{kind: 5, view: 1}, t0) {
+		t.Fatal("no connectedness view: a full backstop admitted a new key")
+	}
+}

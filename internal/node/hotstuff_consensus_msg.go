@@ -69,6 +69,12 @@ func (a *hotstuffP2PAdapter) ConsensusMsgPeerLimit() int {
 	return 0
 }
 
+// ConsensusMsgConnected reports whether pid has a live connection.
+func (a *hotstuffP2PAdapter) ConsensusMsgConnected(pid peer.ID) bool {
+	h := a.Host()
+	return h != nil && h.Network().Connectedness(pid) == network.Connected
+}
+
 // ConsensusMsgPeers lists the connected peers: a re-broadcast goes to all
 // of them (n is small), members or not yet mapped.
 func (a *hotstuffP2PAdapter) ConsensusMsgPeers() []peer.ID {
