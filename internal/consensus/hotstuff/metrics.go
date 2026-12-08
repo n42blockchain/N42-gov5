@@ -115,6 +115,12 @@ const (
 // (AM38 item 9) could not be written.
 var metricViewEntryJournalFailed = prometheus.GetOrCreateCounter(`hotstuff_view_entry_journal_failed_total`)
 
+// metricConsensusMsgSent counts AM42 transport requests by the peer's
+// answer (0 taken, 1 invalid, 2 rate-limited).
+func metricConsensusMsgSent(result byte) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_consensus_msg_sent_total{result="%d"}`, result))
+}
+
 func metricTimeoutSent(cause string) prometheus.Counter {
 	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_timeout_sent_total{cause=%q}`, cause))
 }

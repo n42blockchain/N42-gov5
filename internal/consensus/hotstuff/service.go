@@ -625,6 +625,11 @@ type Service struct {
 	journalStart bool
 	// viewCertClient is the R3 asker, nil when this node does not ask.
 	viewCertClient *ViewCertClient
+	// AM42 transport: the network (nil: gossip only), the receiver's rate
+	// limit, and the Timeouts it delivered (checked by the gossip path).
+	consensusMsgNet   ConsensusMsgNetwork
+	consensusMsgLimit *consensusMsgLimiter
+	consensusMsgSeen  consensusMsgSeen
 	voteStoreClose sync.Once
 	engine         *HotStuff
 	p2p            P2PPublisher
@@ -822,6 +827,8 @@ func (s *Service) Start() error {
 	s.startViewReports()
 	// TC gap rule: serve view certificates; ask for them (R3).
 	s.startViewCerts()
+	// AM42 transport: Timeouts point to point.
+	s.startConsensusMsgs()
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -1219,6 +1226,11 @@ func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
 	if err != nil {
 		log.Error("hotstuff: failed to encode broadcast message", "err", err)
 		return
+	}
+	// AM42 item 2: a re-broadcast (or the item-1 announce) also goes point to
+	// point, since gossip holds back a byte-identical repeat.
+	if output.Direct {
+		s.sendConsensusMsgDirect(output.Message)
 	}
 
 	// Compress with snappy for gossip.

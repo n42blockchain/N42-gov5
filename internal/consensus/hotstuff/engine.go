@@ -78,6 +78,10 @@ type EngineOutput struct {
 	ValidatorCount uint32
 	Removed        bool // true if this node was removed from the validator set
 
+	// Direct: an AM42 re-broadcast (or the item-1 announce) of this node's
+	// Timeout; it also goes over /rpc/consensus_msg/1.
+	Direct bool
+
 	// EmittedAt is S17's diagnostic sender-side stamp (t_emit): set inside
 	// emit() itself, so every output carries it with no change at any call
 	// site. Zero unless N42_CONTENTION_DIAG=1. See

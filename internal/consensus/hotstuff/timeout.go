@@ -87,6 +87,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 				Type:    MsgTimeout,
 				Payload: timeoutMsg,
 			},
+			Direct: true, // AM42 item 2: also point to point
 		}); err != nil {
 			return err
 		}
@@ -178,6 +179,8 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			Type:    MsgTimeout,
 			Payload: timeoutMsg,
 		},
+		// AM42 item 1: the restart announce MAY also go point to point.
+		Direct: cause == timeoutCauseRestart,
 	}); err != nil {
 		return err
 	}
@@ -451,6 +454,19 @@ func (e *ConsensusEngine) verifyTimeoutSignature(vs *ValidatorSet, timeout *Time
 		return false
 	}
 	return VerifyBLSSignature(timeout.Signature, pk, e.timeoutSigningMessage(timeout.View))
+}
+
+// VerifyTimeoutSignature checks a Timeout's BLS signature against the
+// current validator set (on profile 1 the set never changes, AM5). The
+// AM42 transport verifies it before any state change; the engine checks
+// the HighQC and HighTC itself.
+func (e *ConsensusEngine) VerifyTimeoutSignature(timeout *TimeoutMessage) bool {
+	if timeout == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.verifyTimeoutSignature(e.validatorSet(), timeout)
 }
 
 // adoptLateTimeoutHighQC handles a timeout for a view this node has already

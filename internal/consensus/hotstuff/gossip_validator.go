@@ -281,6 +281,9 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			return pubsub.ValidationReject
 		}
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
+		if !own && s.gossipSeenViaConsensusMsg(msg) {
+			return pubsub.ValidationIgnore // AM42 transport delivered it already
+		}
 		if !own {
 			switch classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) {
 			case gossipLate:

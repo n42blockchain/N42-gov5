@@ -1,0 +1,292 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM42 transport (/rpc/consensus_msg/1/ssz_snappy, MIXED_PRODUCTION_STANDARD
+// "AM42 transport", vector V13). A Timeout re-broadcast is byte-identical,
+// so the gossip duplicate caches hold it back; the transport carries it
+// point to point to every connected peer.
+//
+// Receiver order (fixed): rate limit by transport peer id, decode, BLS
+// verify, seen-cache fill, engine. Answers: 0 taken or ignored, 1 invalid,
+// 2 rate-limited. Only a Timeout reaches the engine; any other kind that
+// passes AM36 is answered 0 and dropped. The rpc path never consults the
+// seen-cache; it fills it, so gossip drops a Timeout rpc already delivered.
+
+package hotstuff
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/log"
+)
+
+// The one-byte answers.
+const (
+	consensusMsgTaken       byte = 0
+	consensusMsgInvalid     byte = 1
+	consensusMsgRateLimited byte = 2
+)
+
+const (
+	// h2V4HeaderSize is the H2-v4 envelope header: magic, chain id, genesis
+	// hash, changes hash, wire length.
+	h2V4HeaderSize = 7 + 8 + 32 + 32 + 4
+	// ConsensusMsgMaxEnvelope is the request bound: the v4 decoder's (G5).
+	ConsensusMsgMaxEnvelope = h2V4HeaderSize + h2V4MaxWireSize
+	// consensusMsgKeyBytes: the kind byte after the header, the SSZ payload
+	// offset, then the view that starts every payload.
+	consensusMsgKeyBytes = h2V4HeaderSize + 1 + 4 + 8
+	// consensusMsgRateCap bounds the rate-limit table; above it every
+	// request is answered 2.
+	consensusMsgRateCap = 4096
+	// consensusMsgSeenTTL keeps an rpc-delivered Timeout in the seen set the
+	// gossip path checks, as long as the gossip duplicate cache keeps one.
+	consensusMsgSeenTTL = 30 * time.Second
+	// consensusMsgSendTimeout bounds one outbound request.
+	consensusMsgSendTimeout = 2 * time.Second
+)
+
+// ConsensusMsgNetwork is the transport side of /rpc/consensus_msg/1.
+type ConsensusMsgNetwork interface {
+	// ServeConsensusMsgs installs the server; handler returns the answer
+	// byte for one request.
+	ServeConsensusMsgs(handler func(envelope []byte, from peer.ID) byte)
+	// ConsensusMsgPeers lists the peers a re-broadcast goes to.
+	ConsensusMsgPeers() []peer.ID
+	// SendConsensusMsg sends one envelope to pid and returns its answer, or
+	// an error (no such protocol, a timeout, a reset).
+	SendConsensusMsg(ctx context.Context, pid peer.ID, envelope []byte, timeout time.Duration) (byte, error)
+}
+
+// consensusMsgKey is the rate-limit key within one peer: kind and view,
+// read from the undecoded bytes (so chosen by the sender).
+type consensusMsgKey struct {
+	kind byte
+	view uint64
+}
+
+// consensusMsgLimiter allows one request per (transport peer, kind, view)
+// within window(). The view is the sender's choice, so each peer has its
+// own budget of live keys (consensusMsgPeerKeys): a peer that sends at many
+// views is answered 2 itself and cannot crowd out another peer's slots. A
+// global cap backs that up. There is no future-view bound: a restarted
+// joiner must take Timeouts far above its own view.
+type consensusMsgLimiter struct {
+	mu     sync.Mutex
+	peers  map[peer.ID]map[consensusMsgKey]time.Time
+	total  int
+	window func() time.Duration
+}
+
+const (
+	// consensusMsgPeerKeys is one peer's budget of live keys per window.
+	consensusMsgPeerKeys = 16
+)
+
+func newConsensusMsgLimiter(window func() time.Duration) *consensusMsgLimiter {
+	return &consensusMsgLimiter{peers: make(map[peer.ID]map[consensusMsgKey]time.Time), window: window}
+}
+
+// allow records the request at now and reports whether it is within the
+// budget. A refused request changes nothing.
+func (l *consensusMsgLimiter) allow(from peer.ID, k consensusMsgKey, now time.Time) bool {
+	w := l.window()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys := l.peers[from]
+	if at, ok := keys[k]; ok && now.Sub(at) < w {
+		return false
+	}
+	// Expire this peer's old keys; the budget counts live ones only.
+	for key, at := range keys {
+		if now.Sub(at) >= w {
+			delete(keys, key)
+			l.total--
+		}
+	}
+	if _, ok := keys[k]; !ok && len(keys) >= consensusMsgPeerKeys {
+		return false
+	}
+	if _, ok := keys[k]; !ok && l.total >= consensusMsgRateCap {
+		l.expireAllLocked(now, w)
+		if l.total >= consensusMsgRateCap {
+			return false
+		}
+	}
+	if keys == nil {
+		keys = make(map[consensusMsgKey]time.Time)
+		l.peers[from] = keys
+	}
+	if _, ok := keys[k]; !ok {
+		l.total++
+	}
+	keys[k] = now
+	return true
+}
+
+// expireAllLocked drops every expired key. Caller must hold l.mu.
+func (l *consensusMsgLimiter) expireAllLocked(now time.Time, w time.Duration) {
+	for p, keys := range l.peers {
+		for key, at := range keys {
+			if now.Sub(at) >= w {
+				delete(keys, key)
+				l.total--
+			}
+		}
+		if len(keys) == 0 {
+			delete(l.peers, p)
+		}
+	}
+}
+
+// consensusMsgSeen is the set of Timeouts delivered over rpc, keyed by the
+// sha256 of their native wire bytes, for consensusMsgSeenTTL.
+type consensusMsgSeen struct {
+	mu   sync.Mutex
+	seen map[[32]byte]time.Time
+}
+
+func (c *consensusMsgSeen) add(wire []byte, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = make(map[[32]byte]time.Time)
+	}
+	for k, at := range c.seen {
+		if now.Sub(at) >= consensusMsgSeenTTL {
+			delete(c.seen, k)
+		}
+	}
+	c.seen[sha256.Sum256(wire)] = now
+}
+
+func (c *consensusMsgSeen) has(wire []byte, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	at, ok := c.seen[sha256.Sum256(wire)]
+	return ok && now.Sub(at) < consensusMsgSeenTTL
+}
+
+func (c *consensusMsgSeen) empty() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.seen) == 0
+}
+
+// startConsensusMsgs serves /rpc/consensus_msg/1 on a profile-1 node with
+// an H2-v4 identity. A transport without the protocol keeps gossip only.
+func (s *Service) startConsensusMsgs() {
+	net, ok := s.p2p.(ConsensusMsgNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil || s.h2V4Identity == nil {
+		return
+	}
+	ce.mu.Lock()
+	p1 := ce.profile1()
+	ce.mu.Unlock()
+	if !p1 {
+		return
+	}
+	s.consensusMsgNet = net
+	s.consensusMsgLimit = newConsensusMsgLimiter(func() time.Duration {
+		return ce.Pacemaker().TimeoutDuration(0) / 2 // base_eff / 2, live
+	})
+	net.ServeConsensusMsgs(s.handleConsensusMsg)
+	log.Info("hotstuff: serving consensus_msg (AM42 transport)")
+}
+
+// handleConsensusMsg answers one request (V13 receiver order).
+func (s *Service) handleConsensusMsg(envelope []byte, from peer.ID) byte {
+	return s.handleConsensusMsgAt(envelope, from, time.Now())
+}
+
+func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.Time) byte {
+	ce := s.consensusEngine()
+	if ce == nil || s.h2V4Identity == nil || s.consensusMsgLimit == nil {
+		return consensusMsgTaken
+	}
+	// Rate limit by transport peer, before anything is validated. Bytes
+	// too short to name a kind and a view leave no entry.
+	if len(envelope) < consensusMsgKeyBytes {
+		return consensusMsgInvalid
+	}
+	kind := envelope[h2V4HeaderSize]
+	view := binary.LittleEndian.Uint64(envelope[h2V4HeaderSize+5:])
+	if !s.consensusMsgLimit.allow(from, consensusMsgKey{kind: kind, view: view}, now) {
+		return consensusMsgRateLimited
+	}
+	// Decode and AM36, as gossip.
+	env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
+	if err != nil {
+		if errors.Is(err, errH2V4IdentityMismatch) {
+			return consensusMsgTaken // another chain: gossip ignores it too
+		}
+		s.noteDecodeFailure("consensus", "consensus-msg", err)
+		return consensusMsgInvalid
+	}
+	if env.ChangesHash != (types.Hash{}) {
+		return consensusMsgInvalid
+	}
+	msg := env.Message
+	if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return consensusMsgInvalid
+	}
+	timeout, ok := msg.Payload.(*TimeoutMessage)
+	if msg.Type != MsgTimeout || !ok || timeout == nil {
+		return consensusMsgTaken // the transport carries Timeouts only
+	}
+	// BLS verify before any state change.
+	if !ce.VerifyTimeoutSignature(timeout) {
+		return consensusMsgInvalid
+	}
+	if wire, err := EncodeConsensusMsg(msg); err == nil {
+		s.consensusMsgSeen.add(wire, now)
+	}
+	s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg")
+	return consensusMsgTaken
+}
+
+// gossipSeenViaConsensusMsg reports whether a gossiped Timeout was already
+// delivered over the AM42 transport (the gossip path then ignores it).
+func (s *Service) gossipSeenViaConsensusMsg(msg *ConsensusMsg) bool {
+	if msg == nil || msg.Type != MsgTimeout || s.consensusMsgSeen.empty() {
+		return false
+	}
+	wire, err := EncodeConsensusMsg(msg)
+	return err == nil && s.consensusMsgSeen.has(wire, time.Now())
+}
+
+// sendConsensusMsgDirect sends this node's Timeout to every connected peer
+// over the AM42 transport, alongside its gossip publish. Failures (a peer
+// without the protocol, a timeout) are ignored: gossip stays the primary
+// path.
+func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
+	net := s.consensusMsgNet
+	if net == nil || s.h2V4Identity == nil || msg == nil || msg.Type != MsgTimeout {
+		return
+	}
+	envelope, err := EncodeH2V4Envelope(H2V4Envelope{Identity: *s.h2V4Identity, Message: msg})
+	if err != nil {
+		log.Debug("hotstuff: consensus_msg encode failed", "err", err)
+		return
+	}
+	for _, pid := range net.ConsensusMsgPeers() {
+		go func(pid peer.ID) {
+			res, err := net.SendConsensusMsg(s.ctx, pid, envelope, consensusMsgSendTimeout)
+			if err != nil {
+				log.Debug("hotstuff: consensus_msg send failed", "peer", pid, "err", err)
+				return
+			}
+			metricConsensusMsgSent(res).Inc()
+		}(pid)
+	}
+}
