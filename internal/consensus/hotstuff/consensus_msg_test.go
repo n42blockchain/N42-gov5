@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/params"
 )
 
 // v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
@@ -564,5 +565,34 @@ func TestConsensusMsgSeenOnlyWhenKept(t *testing.T) {
 	}
 	if s2.consensusMsgSeen.empty() {
 		t.Fatal("a kept future Timeout did not enter the seen set")
+	}
+}
+
+// Chain 94's Profile-1 timers (blockIntervalMs 8000, baseTimeoutMs 6000,
+// maxTimeoutMs 30000) give base_eff 12000 ms, so the transport window is
+// 6 s, as vector V13 states; it does not drift with observed latency.
+func TestConsensusMsgWindowChain94(t *testing.T) {
+	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
+		BlockIntervalMs: p1FloorIntervalMs, BaseTimeoutMs: p1FloorBaseMs, MaxTimeoutMs: p1FloorMaxMs,
+	}}
+	base, maxT := cfg.HotStuffTimeoutsMs()
+	setup := newTestSetup(t, 4)
+	em := NewEpochManager(setup.vs)
+	em.SetFixedSet()
+	e := NewConsensusEngineWithEpochManager(0, setup.keys[0], em, base, maxT, make(chan EngineOutput, 64))
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	w := consensusMsgWindow(e)
+	if got := w(); got != 6*time.Second {
+		t.Fatalf("chain-94 window %v, want 6s (base_eff %d ms)", got, base)
+	}
+	for i := 0; i < 64; i++ {
+		e.Pacemaker().ObserveCommitLatency(time.Minute)
+	}
+	if got := w(); got != 6*time.Second {
+		t.Fatalf("chain-94 window drifted to %v under observed latency", got)
+	}
+	if v := loadV13(t); time.Duration(v.WindowMs)*time.Millisecond != w() {
+		t.Fatalf("V13 windowMs %d differs from chain 94's window %v", v.WindowMs, w())
 	}
 }
