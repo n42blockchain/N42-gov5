@@ -4,6 +4,35 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## CP1 next-block: bad-block mark after a failed start insert (2026-12-08, n42-52 review of 565b0d9e)
+
+A node started from a bundle that carried `next-block.rlp` executes the stored block P+1 at start
+(`snapshotjoin.InsertStoredNextBlock`, called from `Node.Start`). When that execution fails, the stored P+1 is
+dropped (`DropStoredNextBlock`, `rawdb.DeleteNonCanonicalBlock`) so every peer path treats it as missing. Test:
+`internal/snapshot_join_nextblock_badmark_test.go` `TestSnapshotJoinNextBlockExecutionFailureMark`. The body
+cannot fail on its own (header P+1, certified by the anchor QC, binds it through checks (a), (b) and (d)), so the
+test breaks the other input: it zeroes the sender's balance in the local plain state, and P+1's first
+transaction fails with "insufficient funds".
+
+What persists after the drop, as the code stands:
+
+- `BlockChain.reportBlock` marks the hash bad, in memory (`badSiblings`) and on disk (`BadHeaderNumber`,
+  written on its own goroutine). `DeleteNonCanonicalBlock` does not clear that table, so the mark survives the
+  drop and a restart. A later successful import of the same hash does not clear it either.
+- The start insert calls the chain directly, so the sync service's in-memory bad-block cache is not touched by it.
+
+Effect: none on import. The mark is advisory for proposing only: `LowestSiblingAtHeight` skips the hash, and the
+miner does not re-propose a deterministic rebuild equal to it. `InsertChain` does not consult it, so a peer's
+valid copy of the SAME hash is accepted, not refused until restart. In the test, once the local state is
+repaired, the peer copy executes to the source's result. (If the peer copy fails execution again, the sync
+paths add the hash to their own in-memory bad-block cache, which lasts until restart; that is the existing
+behaviour for any block.)
+
+Does it matter: no. P+1 is certified by the anchor QC and bound to its header, so a failed execution means this
+node's local state is wrong, not that the block is bad. The node cannot follow the chain from that state
+anyway; the operator re-imports a bundle. The stale mark only stops this node proposing that exact hash at that
+height, and the hash is already committed. Recorded, no change.
+
 ## AM42 consensus_msg sender: no per-peer back-off (2026-12-08, n42-52 review of feat/am42-consensus-msg)
 
 The sender (`Service.sendConsensusMsgDirect`) sends each AM42 re-broadcast and the restart announce to every

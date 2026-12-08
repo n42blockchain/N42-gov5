@@ -146,6 +146,12 @@ func TestStartStoredNextBlock(t *testing.T) {
 
 // Node.Start runs startStoredNextBlock after the block chain starts and
 // before the miner and sync start.
+//
+// This is an AST check of the call order in node.go's (*Node).Start, not a
+// run of Node.Start: starting a full node (p2p, sync, consensus, RPC, a
+// datadir with a profile-1 chain) is too heavy for a unit test. The step's
+// behaviour itself is covered by TestStartStoredNextBlock and, on a real
+// chain, by internal's TestSnapshotJoinNextBlock*.
 func TestNodeStartCallsStoredNextBlock(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "node.go", nil, 0)
