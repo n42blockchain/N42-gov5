@@ -148,9 +148,15 @@ func StoredNextBlock(tx kv.Getter) (*block.Block, error) {
 // node start before sync and consensus run, so no peer has to hold it. The
 // bundle's anchor QC certified P+1, so the insert is authorized. It does
 // nothing when StoredNextBlock finds no such block (idempotent: once P+1 is
-// applied, the applied marker is above P). A failure is logged and
+// applied, the applied marker is above P).
+//
+// When the insert fails, or leaves P+1 unapplied, the stored block is
+// deleted (DropStoredNextBlock): every path that takes P+1 from a peer --
+// push, gossip, the passive parent fetch, catch-up -- skips a block that is
+// already stored, so a stored but unexecuted P+1 would never be replaced,
+// and RPC would serve it by hash unexecuted. The error is logged and
 // returned; the node keeps running and takes P+1 from a peer.
-func InsertStoredNextBlock(ctx context.Context, bc AuthorizedInserter, db kv.RoDB, logger log.Logger) (bool, error) {
+func InsertStoredNextBlock(ctx context.Context, bc AuthorizedInserter, db kv.RwDB, logger log.Logger) (bool, error) {
 	if logger == nil {
 		logger = log.New()
 	}
@@ -160,29 +166,57 @@ func InsertStoredNextBlock(ctx context.Context, bc AuthorizedInserter, db kv.RoD
 		blk, err = StoredNextBlock(tx)
 		return err
 	}); err != nil {
-		logger.Error("snapshot bundle: reading the stored next block failed; it will come from a peer", "err", err)
+		logger.Error("snapshot bundle: reading the stored next block failed", "err", err)
 		return false, err
 	}
 	if blk == nil {
 		return false, nil
 	}
 	number := blk.Number64().Uint64()
-	if _, err := bc.InsertChainAuthorized([]block.IBlock{blk}); err != nil {
-		logger.Error("snapshot bundle: executing the stored next block failed; it will come from a peer", "number", number, "hash", blk.Hash(), "err", err)
-		return false, err
+	_, err := bc.InsertChainAuthorized([]block.IBlock{blk})
+	if err == nil {
+		// A nil insert error is not evidence of execution (a future-queued
+		// block returns nil too): check the applied marker.
+		var applied bool
+		if verr := db.View(ctx, func(tx kv.Tx) error {
+			n, h, ok, err := rawdb.ReadQMDBApplied(tx)
+			applied = err == nil && ok && n == number && types.Hash(h) == blk.Hash()
+			return err
+		}); verr != nil || !applied {
+			err = fmt.Errorf("block %d %x is not the applied head after the insert (%v)", number, blk.Hash(), verr)
+		}
 	}
-	// A nil insert error is not evidence of execution (a future-queued
-	// block returns nil too): check the applied marker.
-	var applied bool
-	if err := db.View(ctx, func(tx kv.Tx) error {
-		n, h, ok, err := rawdb.ReadQMDBApplied(tx)
-		applied = err == nil && ok && n == number && types.Hash(h) == blk.Hash()
-		return err
-	}); err != nil || !applied {
-		err = fmt.Errorf("block %d %x is not the applied head after the insert (%v)", number, blk.Hash(), err)
-		logger.Error("snapshot bundle: the stored next block did not execute; it will come from a peer", "number", number, "hash", blk.Hash(), "err", err)
+	if err != nil {
+		if derr := DropStoredNextBlock(ctx, bc, db, blk); derr != nil {
+			logger.Error("snapshot bundle: the stored next block did not execute and could not be removed; the node needs a peer and an operator", "number", number, "hash", blk.Hash(), "err", err, "removeErr", derr)
+			return false, fmt.Errorf("%w (removing the stored block: %v)", err, derr)
+		}
+		logger.Error("snapshot bundle: the stored next block did not execute; removed it, a peer will supply it", "number", number, "hash", blk.Hash(), "err", err)
 		return false, err
 	}
 	logger.Info("snapshot bundle: executed the stored next block", "number", number, "hash", blk.Hash(), "txs", len(blk.Transactions()))
 	return true, nil
+}
+
+// DropStoredNextBlock deletes the stored, unexecuted block P+1 in one write
+// transaction (rawdb.DeleteNonCanonicalBlock: it is not canonical, so no
+// canonical row is touched) and drops it from the chain's caches when the
+// chain has them, so every path treats it as missing. It refuses a block
+// that is applied.
+func DropStoredNextBlock(ctx context.Context, bc any, db kv.RwDB, blk *block.Block) error {
+	number := blk.Number64().Uint64()
+	if err := db.Update(ctx, func(tx kv.RwTx) error {
+		if n, h, ok, err := rawdb.ReadQMDBApplied(tx); err != nil {
+			return err
+		} else if ok && n >= number {
+			return fmt.Errorf("the applied head is block %d %x, at or above block %d; not removing it", n, h, number)
+		}
+		return rawdb.DeleteNonCanonicalBlock(tx, blk.Hash(), number)
+	}); err != nil {
+		return err
+	}
+	if f, ok := bc.(interface{ ForgetStoredBlock(types.Hash) }); ok {
+		f.ForgetStoredBlock(blk.Hash())
+	}
+	return nil
 }
