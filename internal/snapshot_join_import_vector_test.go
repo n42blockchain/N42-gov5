@@ -25,8 +25,10 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
 )
 
 const importVectorEncoding = "next-block.rlp and block_p2_rlp: gov5 Block.EncodeRLP (common/block/block.go, blockRLP), " +
@@ -64,30 +66,30 @@ type ivExtra struct {
 }
 
 type importVector struct {
-	Description   string                                `json:"description"`
-	Encoding      string                                `json:"encoding"`
-	ChainID       uint64                                `json:"chain_id"`
-	GenesisFile   string                                `json:"genesis_file"`
-	AllocAdded    map[types.Address]conf.GenesisAccount `json:"alloc_additions"`
-	GenesisHash   string                                `json:"genesis_hash"`
-	Pivot         uint64                                `json:"pivot_number"`
-	HeaderP       string                                `json:"header_p_rlp"`
-	HeaderPHash   string                                `json:"header_p_hash"`
-	HeaderP1      string                                `json:"header_p1_rlp"`
-	ParentPost    string                                `json:"parent_post_state_root"`
-	NextBlockFile string                                `json:"next_block_file_hex"`
-	NextBlockSHA  string                                `json:"next_block_file_sha256"`
-	BlockHash     string                                `json:"block_hash"`
-	TxRoot        string                                `json:"tx_root"`
-	RewardsRoot   string                                `json:"rewards_root"`
-	Extra         ivExtra                               `json:"header_p1_extra"`
-	Txs           []ivTx                                `json:"txs"`
-	Expected      ivExecuted                            `json:"expected_p1_execution"`
-	BlockP2       string                                `json:"block_p2_rlp"`
-	HeaderP2Hash  string                                `json:"header_p2_hash"`
-	PreState      string                                `json:"pre_state_note"`
-	BundleFiles   map[string]string                     `json:"bundle_files_hex"`
-	Notes         []string                              `json:"notes"`
+	Description   string            `json:"description"`
+	Encoding      string            `json:"encoding"`
+	ChainID       uint64            `json:"chain_id"`
+	Genesis       json.RawMessage   `json:"genesis"`
+	ConfigDigest  string            `json:"config_digest"`
+	GenesisHash   string            `json:"genesis_hash"`
+	Pivot         uint64            `json:"pivot_number"`
+	HeaderP       string            `json:"header_p_rlp"`
+	HeaderPHash   string            `json:"header_p_hash"`
+	HeaderP1      string            `json:"header_p1_rlp"`
+	ParentPost    string            `json:"parent_post_state_root"`
+	NextBlockFile string            `json:"next_block_file_hex"`
+	NextBlockSHA  string            `json:"next_block_file_sha256"`
+	BlockHash     string            `json:"block_hash"`
+	TxRoot        string            `json:"tx_root"`
+	RewardsRoot   string            `json:"rewards_root"`
+	Extra         ivExtra           `json:"header_p1_extra"`
+	Txs           []ivTx            `json:"txs"`
+	Expected      ivExecuted        `json:"expected_p1_execution"`
+	BlockP2       string            `json:"block_p2_rlp"`
+	HeaderP2Hash  string            `json:"header_p2_hash"`
+	PreState      string            `json:"pre_state_note"`
+	BundleFiles   map[string]string `json:"bundle_files_hex"`
+	Notes         []string          `json:"notes"`
 }
 
 func (p *p1Builder) signLegacy(to *types.Address, value uint64, data []byte) *transaction.Transaction {
@@ -108,7 +110,7 @@ func (p *p1Builder) signLegacy(to *types.Address, value uint64, data []byte) *tr
 // block P+2.
 func importVectorChain(t *testing.T) (*p1Fixture, string, *block.Block, types.Address) {
 	t.Helper()
-	f, sender := newP1SourceChain(t)
+	f, sender := newP1SourceChainFrom(t, p1VectorGenesisJSON(t))
 	f.pivot = importVectorPivot
 	ctx := context.Background()
 	contract := crypto.CreateAddress(sender, 0)
@@ -200,8 +202,8 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 			"carries (deferred depth 1); block_p2_rlp then passes the deferred check.",
 		Encoding:      importVectorEncoding,
 		ChainID:       f.cfg.ChainID.Uint64(),
-		GenesisFile:   "internal/testdata/profile1/vectors/V1/genesis_8s.json",
-		AllocAdded:    map[types.Address]conf.GenesisAccount{sender: {Balance: v3SenderBalanceWei}},
+		Genesis:       json.RawMessage(f.genesisJSON),
+		ConfigDigest:  "0x" + hex.EncodeToString(nh0Extra(f)),
 		GenesisHash:   f.genesis.Hash().Hex(),
 		Pivot:         f.pivot,
 		HeaderP:       enc(ph),
@@ -231,7 +233,9 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 		Notes: []string{
 			"Test keys only: the tx sender key is keccak256(\"n42-profile1-vectors-sender\"); the validator BLS " +
 				"keys are sha256(\"n42-profile1-test-validator-<i>\") with the first byte zeroed.",
-			"The genesis is genesis_file with alloc_additions applied; genesis_hash must match.",
+			"genesis is the complete genesis the chain ran on: V1's 8-second genesis (internal/testdata/profile1/vectors/V1/genesis_8s.json) " +
+				"plus the test sender's allocation, with extraData set to the AM39 configDigest of its config (config_digest); " +
+				"genesis_hash is the hash of its block 0.",
 			"P+1's txs: [0] protected legacy call clearing slot 5, [1] EIP-1559 call writing slot 6, [2] EIP-1559 transfer to a new account.",
 		},
 	}
@@ -279,12 +283,42 @@ func TestNextBlockImportVector(t *testing.T) {
 		}
 		return b
 	}
-	if g, err := os.ReadFile(filepath.Join("testdata/profile1/vectors/V1", filepath.Base(sv.GenesisFile))); err != nil || !bytes.Equal(g, v1GenesisJSON(t)) {
-		t.Fatalf("%s is not the genesis the chain ran on (%v)", sv.GenesisFile, err)
+	// The genesis: AM39 (extraData is the configDigest of the embedded
+	// config, the check node.checkProfile1GenesisDigest makes at start), and
+	// genesis_hash is the hash of that genesis.
+	var graw map[string]json.RawMessage
+	if err := json.Unmarshal(sv.Genesis, &graw); err != nil {
+		t.Fatal(err)
 	}
-	if sv.GenesisHash != f.genesis.Hash().Hex() {
-		t.Fatalf("vector genesis %s, the test chain's %s", sv.GenesisHash, f.genesis.Hash().Hex())
+	digest, _, err := params.Profile1ConfigDigestJSON(graw["config"])
+	if err != nil {
+		t.Fatalf("the vector genesis config has no AM39 digest: %v", err)
 	}
+	vg := new(conf.Genesis)
+	if err := json.Unmarshal(sv.Genesis, vg); err != nil {
+		t.Fatal(err)
+	}
+	cfgDigest, _, err := vg.Config.Profile1ConfigDigest()
+	if err != nil || cfgDigest != digest || digest.Hex() != sv.ConfigDigest {
+		t.Fatalf("config digest %s / %s (%v), vector %s", digest.Hex(), cfgDigest.Hex(), err, sv.ConfigDigest)
+	}
+	gdb := memdb.NewTestDB(t)
+	var vgBlock *block.Block
+	if err := gdb.Update(context.Background(), func(tx kv.RwTx) error {
+		var err error
+		vgBlock, _, err = (&GenesisBlock{GenesisConfig: vg}).Write(tx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := params.CheckProfile1ExtraData(vgBlock.Header().(*block.Header).Extra, cfgDigest); err != nil {
+		t.Fatalf("AM39: %v", err)
+	}
+	if vgBlock.Hash().Hex() != sv.GenesisHash || sv.GenesisHash != f.genesis.Hash().Hex() {
+		t.Fatalf("vector genesis_hash %s, the embedded genesis hashes to %s, the test chain's is %s", sv.GenesisHash, vgBlock.Hash().Hex(), f.genesis.Hash().Hex())
+	}
+	// The import below writes the embedded genesis, not the regenerated one.
+	f.genesisJSON = []byte(sv.Genesis)
 	if len(sv.Txs) < 2 || sv.Txs[0].Type != transaction.LegacyTxType || !sv.Txs[0].Protected || sv.Txs[1].Type != transaction.DynamicFeeTxType {
 		t.Fatalf("vector txs %+v", sv.Txs)
 	}
@@ -363,4 +397,41 @@ func TestNextBlockImportVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	node.insert(t, p2)
+}
+
+// p1VectorGenesisJSON is V1's 8-second genesis plus the v3 test sender, with
+// extraData set to the AM39 configDigest of its config, so the genesis is
+// one a profile-1 node accepts (checkProfile1GenesisDigest). Raw JSON
+// values are kept as they are; only alloc and extraData change.
+func p1VectorGenesisJSON(t *testing.T) []byte {
+	t.Helper()
+	var g map[string]json.RawMessage
+	if err := json.Unmarshal(v1GenesisJSON(t), &g); err != nil {
+		t.Fatal(err)
+	}
+	var alloc map[string]json.RawMessage
+	if err := json.Unmarshal(g["alloc"], &alloc); err != nil {
+		t.Fatal(err)
+	}
+	_, sender := v3Key(t)
+	alloc[sender.Hex()] = json.RawMessage(`{"balance":"` + v3SenderBalanceWei + `"}`)
+	var err error
+	if g["alloc"], err = json.Marshal(alloc); err != nil {
+		t.Fatal(err)
+	}
+	digest, _, err := params.Profile1ConfigDigestJSON(g["config"])
+	if err != nil {
+		t.Fatalf("AM39 digest of the V1 config: %v", err)
+	}
+	g["extraData"] = json.RawMessage(`"` + digest.Hex() + `"`)
+	out, err := json.MarshalIndent(g, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(out, '\n')
+}
+
+// nh0Extra is the extraData of the chain's genesis (the configDigest).
+func nh0Extra(f *p1Fixture) []byte {
+	return f.genesis.Header().(*block.Header).Extra
 }
