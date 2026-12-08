@@ -335,13 +335,9 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// BLS verify before any state change, off the engine lock and bounded:
 	// with no free slot the request is answered 2 (its budget entry stays
 	// recorded), so forged Timeouts from fresh ids cannot pile up pairings.
-	select {
-	case s.consensusMsgVerifySlots <- struct{}{}:
-	default:
+	if !s.verifyConsensusMsgTimeout(ce, timeout, &ok) {
 		return consensusMsgRateLimited
 	}
-	ok = ce.VerifyTimeoutSignature(timeout)
-	<-s.consensusMsgVerifySlots
 	if !ok {
 		return consensusMsgInvalid
 	}
@@ -392,4 +388,18 @@ func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 			metricConsensusMsgSent(res).Inc()
 		}(pid)
 	}
+}
+
+// verifyConsensusMsgTimeout runs the signature check in one of the bounded
+// verify slots, released by defer so a recovered panic cannot leak it. It
+// reports false when no slot is free; *ok carries the check's result.
+func (s *Service) verifyConsensusMsgTimeout(ce *ConsensusEngine, timeout *TimeoutMessage, ok *bool) bool {
+	select {
+	case s.consensusMsgVerifySlots <- struct{}{}:
+	default:
+		return false
+	}
+	defer func() { <-s.consensusMsgVerifySlots }()
+	*ok = ce.VerifyTimeoutSignature(timeout)
+	return true
 }

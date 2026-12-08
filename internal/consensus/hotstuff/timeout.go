@@ -467,20 +467,25 @@ func (e *ConsensusEngine) VerifyTimeoutSignature(timeout *TimeoutMessage) bool {
 	if timeout == nil {
 		return false
 	}
-	e.mu.Lock()
-	vs := e.validatorSet()
-	var pk bls.PublicKey
-	if vs != nil {
-		if k, err := vs.GetPublicKey(timeout.Sender); err == nil {
-			pk = k
-		}
-	}
-	msg := e.timeoutSigningMessage(timeout.View)
-	e.mu.Unlock()
+	pk, msg := e.timeoutVerifyInputs(timeout)
 	if pk == nil {
 		return false
 	}
 	return VerifyBLSSignature(timeout.Signature, pk, msg)
+}
+
+// timeoutVerifyInputs reads the sender's key and the signing message under
+// e.mu (released by defer); nil key when the sender is unknown.
+func (e *ConsensusEngine) timeoutVerifyInputs(timeout *TimeoutMessage) (bls.PublicKey, []byte) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var pk bls.PublicKey
+	if vs := e.validatorSet(); vs != nil {
+		if k, err := vs.GetPublicKey(timeout.Sender); err == nil {
+			pk = k
+		}
+	}
+	return pk, e.timeoutSigningMessage(timeout.View)
 }
 
 // adoptLateTimeoutHighQC handles a timeout for a view this node has already
