@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM42 transport: vector V13 (n42-rs a75a5ef7c,
+// AM42 transport: vector V13 (n42-rs 9cf82196c,
 // crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json, copied
 // byte-identical into testdata/am42_consensus_msg_v13.json), the per-peer
 // rate limit, the gossip seen-set, and the sender flag.
@@ -27,8 +27,8 @@ import (
 )
 
 // v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
-// a75a5ef7c).
-const v13SHA256 = "8d540c3e5931172432fe2c6378e94b48441758988f0b74c57db5ebdeeb7058ee"
+// 9cf82196c).
+const v13SHA256 = "f5a4f80d56491cc65248856684f591e10b817bba8f61a856dfa5048c259a5c16"
 
 type v13Message struct {
 	Envelope         string `json:"envelope"`
