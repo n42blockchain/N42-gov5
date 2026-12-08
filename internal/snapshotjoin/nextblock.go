@@ -9,6 +9,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -23,7 +24,7 @@ import (
 //
 //	(a) the block's hash is next's hash;
 //	(b) the transactions root of the body, by the consensus rule
-//	    (block.TxRootAt, as BlockValidator.validateBodyTxs), is next.TxHash;
+//	    (nextTxRoot: block.TxRootAt's profile-1 rule), is next.TxHash;
 //	(c) the body carries no ommers (a gov5 block has none by construction)
 //	    and, on profile 1, next.UncleHash is the B3 value, zero;
 //	(d) with next.WithdrawalsHash set, the rewards root of the body equals
@@ -54,7 +55,7 @@ func CheckNextBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Heade
 		return fmt.Errorf("%s is block %x, %s is %x", FileNextBlock, blk.Hash(), FileNextHeader, next.Hash())
 	}
 	// (b)
-	if got := block.TxRootAt(blk.Transactions(), blk.Time()); got != next.TxHash {
+	if got := nextTxRoot(cfg, blk); got != next.TxHash {
 		return fmt.Errorf("%s: transactions root %x, header %x", FileNextBlock, got, next.TxHash)
 	}
 	// (c) Mirrors the ommers-hash case of hotstuff's checkProfile1Constants
@@ -88,6 +89,22 @@ func CheckNextBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Heade
 		}
 	}
 	return nil
+}
+
+// nextTxRoot is the consensus transactions root of blk. block.TxRootAt
+// (BlockValidator.validateBodyTxs) reads process globals that NewBlockChain
+// sets from the chain config; init-snapshot imports before any BlockChain
+// exists, when they still hold their zero values. On profile 1 the rule is
+// fixed (A12): the Ethereum transactions trie, no BLAKE3 root -- exactly
+// what TxRootAt computes once NewBlockChain has set UseEthereumTxRoot (QMDB
+// scheme) and TxRootBlake3Time = 0 (txRootBlake3Time on profile 1). It is
+// computed here from that rule, so the check does not depend on the globals.
+// Other chains keep TxRootAt.
+func nextTxRoot(cfg *params.ChainConfig, blk *block.Block) types.Hash {
+	if cfg.IsProfile1() {
+		return hash.DeriveShaErigon(transaction.EthTransactions(blk.Transactions()))
+	}
+	return block.TxRootAt(blk.Transactions(), blk.Time())
 }
 
 // AuthorizedInserter is the part of the block chain InsertStoredNextBlock
