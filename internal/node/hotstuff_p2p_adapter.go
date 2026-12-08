@@ -33,6 +33,9 @@ import (
 // the whole point of this file. Catches signature drift in either package.
 var _ hotstuff.P2PDirectSender = (*hotstuffP2PAdapter)(nil)
 
+// The AM42 start announcement waits for a consensus-topic peer through it.
+var _ hotstuff.TopicPeerCounter = (*hotstuffP2PAdapter)(nil)
+
 // rotorStreamDeadline bounds how long a single relay/direct-send stream may
 // block on read or write, so a slow or unresponsive peer cannot leak a
 // goroutine per stream.
@@ -69,6 +72,16 @@ func newHotstuffP2PAdapterFor(svc p2p.P2P, cfg *params.ChainConfig) *hotstuffP2P
 		a.streamLimit = int64(hotstuff.MaxConsensusWireMsg)
 	}
 	return a
+}
+
+// TopicPeerCount returns how many peers are subscribed to topic (zero when
+// the topic cannot be joined).
+func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {
+	t, err := a.JoinTopic(topic)
+	if err != nil || t == nil {
+		return 0
+	}
+	return len(t.ListPeers())
 }
 
 // SendRawBytes opens a new libp2p stream to pid on the given protocol

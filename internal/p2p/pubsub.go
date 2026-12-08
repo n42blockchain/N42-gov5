@@ -59,16 +59,6 @@ func (s *Service) JoinTopic(topic string, opts ...pubsub.TopicOpt) (*pubsub.Topi
 	return s.joinedTopics[topic], nil
 }
 
-// TopicPeerCount returns how many peers are subscribed to topic (zero when
-// the topic cannot be joined).
-func (s *Service) TopicPeerCount(topic string) int {
-	topicHandle, err := s.JoinTopic(topic)
-	if err != nil {
-		return 0
-	}
-	return len(topicHandle.ListPeers())
-}
-
 // LeaveTopic closes a topic and removes it from the joined topics map.
 // Returns an error if there are outstanding event handlers or subscriptions.
 func (s *Service) LeaveTopic(topic string) error {

@@ -2906,7 +2906,10 @@ type TopicPeerCounter interface {
 // without an announce): once a peer is subscribed to the consensus topic,
 // so the Timeout is not published into an empty topic (its byte-identical
 // re-sends would then be held back by the duplicate caches), the engine
-// announces the view. If it sends no Timeout, R3(a) opens here instead.
+// announces the view. If it sends no Timeout, R3(a) opens here instead. A
+// transport that cannot count topic peers gets no early Timeout (signing
+// one before any peer is up would forbid the vote in the view for
+// nothing): the view timer announces the view, and R3(a) opens at once.
 // Nothing is done once the node has left its start view.
 func (s *Service) startAnnounceStartView() {
 	ce := s.consensusEngine()
@@ -2920,13 +2923,20 @@ func (s *Service) startAnnounceStartView() {
 		return
 	}
 	view := ce.CurrentView()
-	topic := s.gossipTopic + s.p2p.Encoding().ProtocolSuffix()
-	counter, _ := s.p2p.(TopicPeerCounter)
 	client := s.viewCertClient
+	counter, ok := s.p2p.(TopicPeerCounter)
+	if !ok {
+		log.Warn("hotstuff: transport cannot count consensus-topic peers; no start announcement (AM42)", "view", view)
+		if client != nil {
+			client.ArmStart()
+		}
+		return
+	}
+	topic := s.gossipTopic + s.p2p.Encoding().ProtocolSuffix()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		for counter != nil && counter.TopicPeerCount(topic) == 0 {
+		for counter.TopicPeerCount(topic) == 0 {
 			if ce.CurrentView() != view {
 				return
 			}
