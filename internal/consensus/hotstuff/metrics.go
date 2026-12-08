@@ -105,6 +105,7 @@ const (
 	timeoutCauseTimer    = "timer"    // the view timer expired (OnTimeout), first send or re-broadcast
 	timeoutCauseAnnounce = "announce" // a leader behind gives its view up at once (TimeoutViewNow, AM42)
 	timeoutCauseCatchup  = "catchup"  // the catch-up exit announced the view (OnCaughtUp, AM42)
+	timeoutCauseRestart  = "restart"  // a start with a stored view announced it (AnnounceStartView, AM42)
 )
 
 // metricTimeoutSent counts every Timeout message this node broadcasts, by

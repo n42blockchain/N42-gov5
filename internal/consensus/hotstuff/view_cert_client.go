@@ -295,7 +295,7 @@ func (c *ViewCertClient) ownTimeout(view ViewNumber, cause string, armed time.Du
 		c.afterLocked(first, func() { c.scheduledAsk(gen, view, 0, armed) })
 	}
 	// (a): AM42 announced its Timeout for the start view.
-	if (cause == timeoutCauseCatchup || cause == timeoutCauseAnnounce) && view == c.startView {
+	if (cause == timeoutCauseCatchup || cause == timeoutCauseAnnounce || cause == timeoutCauseRestart) && view == c.startView {
 		c.startAsk = true
 	}
 	if c.startAsk && view == c.startView {

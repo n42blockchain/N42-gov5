@@ -620,10 +620,15 @@ type Service struct {
 	// viewCertArmAtStart: this start sends no AM42 announce (journal-less or
 	// CP1), so R3(a) arms at the start view (view_cert draft 7).
 	viewCertArmAtStart bool
-	voteStoreClose     sync.Once
-	engine             *HotStuff
-	p2p                P2PPublisher
-	db                 kv.RwDB
+	// journalStart: the start found a vote journal, so AM42 item 1
+	// announces the stored view once the first peer is up.
+	journalStart bool
+	// viewCertClient is the R3 asker, nil when this node does not ask.
+	viewCertClient *ViewCertClient
+	voteStoreClose sync.Once
+	engine         *HotStuff
+	p2p            P2PPublisher
+	db             kv.RwDB
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -822,6 +827,7 @@ func (s *Service) Start() error {
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
+	s.startAnnounceStartView()
 
 	log.Info("HotStuff service started",
 		"view", s.engine.Engine().CurrentView(),
@@ -1877,6 +1883,7 @@ func (s *Service) recoverState() error {
 	// Draft 7 R3(a): a start that sends no AM42 announce (journal-less or
 	// CP1) arms the view_cert start asks when the start view is set.
 	s.viewCertArmAtStart = noJournal
+	s.journalStart = !noJournal
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
@@ -2876,6 +2883,7 @@ func (s *Service) startViewCerts() {
 	if !client.Start() {
 		return
 	}
+	s.viewCertClient = client
 	if s.viewCertArmAtStart {
 		client.ArmStart()
 	}
@@ -2886,6 +2894,72 @@ func (s *Service) startViewCerts() {
 		client.Stop()
 	}()
 }
+
+// TopicPeerCounter is implemented by a transport that can count the peers
+// subscribed to a gossip topic.
+type TopicPeerCounter interface {
+	TopicPeerCount(topic string) int
+}
+
+// startAnnounceStartView runs AM42 item 1 for a profile-1 member that
+// started with a stored view (a journal start, not CP1, which opens R3(a)
+// without an announce): once a peer is subscribed to the consensus topic,
+// so the Timeout is not published into an empty topic (its byte-identical
+// re-sends would then be held back by the duplicate caches), the engine
+// announces the view. If it sends no Timeout, R3(a) opens here instead. A
+// transport that cannot count topic peers gets no early Timeout (signing
+// one before any peer is up would forbid the vote in the view for
+// nothing): the view timer announces the view, and R3(a) opens at once.
+// Nothing is done once the node has left its start view.
+func (s *Service) startAnnounceStartView() {
+	ce := s.consensusEngine()
+	if ce == nil || !s.journalStart || s.viewCertArmAtStart || s.p2p == nil {
+		return
+	}
+	ce.mu.Lock()
+	ok := ce.profile1() && ce.isMember()
+	ce.mu.Unlock()
+	if !ok {
+		return
+	}
+	view := ce.CurrentView()
+	client := s.viewCertClient
+	counter, ok := s.p2p.(TopicPeerCounter)
+	if !ok {
+		log.Warn("hotstuff: transport cannot count consensus-topic peers; no start announcement (AM42)", "view", view)
+		if client != nil {
+			client.ArmStart()
+		}
+		return
+	}
+	topic := s.gossipTopic + s.p2p.Encoding().ProtocolSuffix()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for counter.TopicPeerCount(topic) == 0 {
+			if ce.CurrentView() != view {
+				return
+			}
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(announceStartPoll):
+			}
+		}
+		sent, err := ce.AnnounceStartView(view)
+		if err != nil {
+			log.Warn("hotstuff: start view announcement failed", "view", view, "err", err)
+			return
+		}
+		if !sent && client != nil {
+			client.ArmStart()
+		}
+	}()
+}
+
+// announceStartPoll is how often the start announcement checks for a
+// consensus-topic peer.
+const announceStartPoll = 100 * time.Millisecond
 
 // NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
 // node left catch-up, so consensus re-arms its view timer at the base
