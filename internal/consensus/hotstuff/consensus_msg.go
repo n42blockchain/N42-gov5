@@ -219,9 +219,13 @@ func (l *consensusMsgLimiter) expireAllLocked(now time.Time, w time.Duration) {
 // consensusMsgSeen is the set of Timeouts delivered over rpc, keyed by the
 // sha256 of their native wire bytes, for consensusMsgSeenTTL.
 type consensusMsgSeen struct {
-	mu   sync.Mutex
-	seen map[[32]byte]time.Time
+	mu     sync.Mutex
+	seen   map[[32]byte]time.Time
+	pruned time.Time
 }
+
+// consensusMsgSeenPrune spaces out full scans of the seen set.
+const consensusMsgSeenPrune = time.Second
 
 func (c *consensusMsgSeen) add(wire []byte, now time.Time) {
 	c.mu.Lock()
@@ -229,9 +233,12 @@ func (c *consensusMsgSeen) add(wire []byte, now time.Time) {
 	if c.seen == nil {
 		c.seen = make(map[[32]byte]time.Time)
 	}
-	for k, at := range c.seen {
-		if now.Sub(at) >= consensusMsgSeenTTL {
-			delete(c.seen, k)
+	if now.Sub(c.pruned) >= consensusMsgSeenPrune {
+		c.pruned = now
+		for k, at := range c.seen {
+			if now.Sub(at) >= consensusMsgSeenTTL {
+				delete(c.seen, k)
+			}
 		}
 	}
 	c.seen[sha256.Sum256(wire)] = now
@@ -250,6 +257,12 @@ func (c *consensusMsgSeen) empty() bool {
 	return len(c.seen) == 0
 }
 
+// consensusMsgWindow is the rate-limit window, base_eff/2, read from the
+// live pacemaker on every request.
+func consensusMsgWindow(ce *ConsensusEngine) func() time.Duration {
+	return func() time.Duration { return ce.Pacemaker().TimeoutDuration(0) / 2 }
+}
+
 // startConsensusMsgs serves /rpc/consensus_msg/1 on a profile-1 node with
 // an H2-v4 identity. A transport without the protocol keeps gossip only.
 func (s *Service) startConsensusMsgs() {
@@ -265,9 +278,7 @@ func (s *Service) startConsensusMsgs() {
 		return
 	}
 	s.consensusMsgNet = net
-	s.consensusMsgLimit = newConsensusMsgLimiter(func() time.Duration {
-		return ce.Pacemaker().TimeoutDuration(0) / 2 // base_eff / 2, live
-	})
+	s.consensusMsgLimit = newConsensusMsgLimiter(consensusMsgWindow(ce))
 	if pl, ok := net.(ConsensusMsgPeerLimiter); ok {
 		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit())
 		s.consensusMsgLimit.connected = pl.ConsensusMsgConnected
