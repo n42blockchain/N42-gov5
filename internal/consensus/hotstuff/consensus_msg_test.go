@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM42 transport: vector V13 (n42-rs 9cf82196c,
+// AM42 transport: vector V13 (n42-rs 7024b234a,
 // crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json, copied
 // byte-identical into testdata/am42_consensus_msg_v13.json), the per-peer
 // rate limit, the gossip seen-set, and the sender flag.
@@ -29,8 +29,8 @@ import (
 )
 
 // v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
-// 9cf82196c).
-const v13SHA256 = "f5a4f80d56491cc65248856684f591e10b817bba8f61a856dfa5048c259a5c16"
+// 7024b234a).
+const v13SHA256 = "de490f6f77c62d770923a8beeccc11cf5aed7a4f027da24567fd9e757d9a6c17"
 
 type v13Message struct {
 	Envelope         string `json:"envelope"`
@@ -47,6 +47,7 @@ type v13File struct {
 	GenesisHash string                `json:"genesisHash"`
 	BaseEffMs   int64                 `json:"baseEffMs"`
 	WindowMs    int64                 `json:"windowMs"`
+	VerifySlots int                   `json:"verifySlots"`
 	Messages    map[string]v13Message `json:"messages"`
 	Sender      struct {
 		BLSPublicKey string `json:"blsPublicKey"`
@@ -55,10 +56,13 @@ type v13File struct {
 	Cases []struct {
 		Name  string `json:"name"`
 		Steps []struct {
-			AtMs    int64  `json:"atMs"`
-			Message string `json:"message"`
-			Peer    string `json:"peer"`
-			Result  byte   `json:"result"`
+			AtMs int64 `json:"atMs"`
+			// ChecksInFlight is how many signature checks are already
+			// running when the step arrives.
+			ChecksInFlight int    `json:"checksInFlight"`
+			Message        string `json:"message"`
+			Peer           string `json:"peer"`
+			Result         byte   `json:"result"`
 		} `json:"steps"`
 	} `json:"cases"`
 }
@@ -117,6 +121,9 @@ func v13ServiceAt(t *testing.T, v *v13File, view ViewNumber) (*Service, *Consens
 // The vector's framing, signing preimage and kind/view offsets are gov5's.
 func TestConsensusMsgV13Wire(t *testing.T) {
 	v := loadV13(t)
+	if v.VerifySlots != consensusMsgVerifyInFlight {
+		t.Fatalf("V13 verifySlots %d, gov5 bounds %d", v.VerifySlots, consensusMsgVerifyInFlight)
+	}
 	if v.WindowMs*2 != v.BaseEffMs {
 		t.Fatalf("window %d ms is not base_eff/2 (%d ms)", v.WindowMs, v.BaseEffMs)
 	}
@@ -180,6 +187,12 @@ func TestConsensusMsgV13Cases(t *testing.T) {
 				m, ok := v.Messages[st.Message]
 				if !ok {
 					t.Fatalf("step %d: unknown message %q", i, st.Message)
+				}
+				for len(s.consensusMsgVerifySlots) < st.ChecksInFlight {
+					s.consensusMsgVerifySlots <- struct{}{}
+				}
+				for len(s.consensusMsgVerifySlots) > st.ChecksInFlight {
+					<-s.consensusMsgVerifySlots
 				}
 				got := s.handleConsensusMsgAt(unhex(t, m.Envelope), peer.ID(st.Peer), t0.Add(time.Duration(st.AtMs)*time.Millisecond))
 				if got != st.Result {
