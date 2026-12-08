@@ -957,21 +957,56 @@ func (e *ConsensusEngine) OnCaughtUp() error {
 		return nil
 	}
 	e.caughtUpView = view
+	_, err := e.announceViewLocked(view, timeoutCauseCatchup)
+	return err
+}
+
+// announceViewLocked is AM42 item 1 (a)-(c) for the current view: it re-arms
+// the view timer at the base timeout, re-sends the Timeout of a view this
+// node already timed out in, votes on a standing proposal if it may, and
+// only if it cast no vote broadcasts Timeout(view). It reports whether a
+// Timeout was sent. Caller must hold e.mu.
+func (e *ConsensusEngine) announceViewLocked(view ViewNumber, cause string) (bool, error) {
 	e.rearmBase(view) // (a)
 	if e.roundState.TimedOutInView(view) {
-		log.Info("hotstuff: caught up in a view this node already timed out in; re-sending its Timeout (AM42)", "view", view)
-		return e.sendTimeout(view, timeoutCauseCatchup)
+		log.Info("hotstuff: entered a view this node already timed out in; re-sending its Timeout (AM42)",
+			"view", view, "cause", cause)
+		return true, e.sendTimeout(view, cause)
 	}
 	if e.roundState.HasVotedInView(view) {
-		return nil // already voted in v: nothing to announce
+		log.Info("hotstuff: already voted in this view; no Timeout (AM42)", "view", view, "cause", cause)
+		return false, nil
 	}
 	voted, err := e.tryStandingVote(view) // (b)
 	if err != nil || voted {
-		log.Info("hotstuff: caught up, voted on the standing proposal (AM42)", "view", view, "err", err)
-		return err
+		log.Info("hotstuff: voted on the standing proposal (AM42)", "view", view, "cause", cause, "err", err)
+		return false, err
 	}
-	log.Info("hotstuff: caught up, no vote possible; announcing the view with a Timeout (AM42)", "view", view)
-	return e.sendTimeout(view, timeoutCauseCatchup) // (c)
+	log.Info("hotstuff: no vote possible; announcing the view with a Timeout (AM42)", "view", view, "cause", cause)
+	return true, e.sendTimeout(view, cause) // (c)
+}
+
+// AnnounceStartView is AM42 item 1 for a node that started with a stored
+// view: once its first peer is up, it acts as on leaving catch-up, so a
+// fleet that moved on while it was down answers its Timeout (and the R3(a)
+// asks it opens) at once instead of after its first view timer (mxup VIEW
+// 3136: the restarted leader of the next tenure missed TC(3129) and lost the
+// tenure). It does nothing once the node has left view, or acted in it
+// through OnCaughtUp. The leader of its start view does not time it out: it
+// announces the view by its proposal, which carries its vote. It reports
+// whether a Timeout was sent; a caller that gets false opens R3(a) itself.
+func (e *ConsensusEngine) AnnounceStartView(view ViewNumber) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() || e.roundState.CurrentView() != view || e.caughtUpView == view {
+		return false, nil
+	}
+	if !e.roundState.TimedOutInView(view) && e.isLeader(e.myIndex, view, e.validatorSet()) {
+		log.Info("hotstuff: leading the start view; its proposal announces it, no Timeout (AM42)", "view", view)
+		return false, nil
+	}
+	e.caughtUpView = view
+	return e.announceViewLocked(view, timeoutCauseRestart)
 }
 
 // TimeoutViewNow sends Timeout(view) at once if view is still the current
