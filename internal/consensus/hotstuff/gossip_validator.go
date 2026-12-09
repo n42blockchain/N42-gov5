@@ -78,6 +78,18 @@ var errConsensusField = errors.New("consensus message field out of range")
 // (processEmbeddedTC) and re-sends it, so its width says nothing about the
 // sender.
 func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
+	return checkConsensusMsgFieldsWith(msg, p1, true)
+}
+
+// checkConsensusMsgStateless is checkConsensusMsgFields without the
+// committee-dependent checks (signer index, certificate bitmap width): the
+// AM42 receiver judges those only for a Timeout, against the committee of
+// its view, after looking that committee up.
+func checkConsensusMsgStateless(msg *ConsensusMsg, p1 *ValidatorSet) error {
+	return checkConsensusMsgFieldsWith(msg, p1, false)
+}
+
+func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, committee bool) error {
 	if msg == nil || msg.Payload == nil {
 		return fmt.Errorf("%w: empty message", errConsensusField)
 	}
@@ -87,29 +99,29 @@ func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 	}
 	switch p := msg.Payload.(type) {
 	case *Proposal:
-		if err := checkSigner(p1, p.Proposer, p.Signature); err != nil {
+		if err := checkSigner(p1, p.Proposer, p.Signature, committee); err != nil {
 			return err
 		}
-		if err := checkCert(p1, p.JustifyQC.View, len(p.JustifyQC.Signers), true); err != nil {
+		if err := checkCert(p1, p.JustifyQC.View, len(p.JustifyQC.Signers), committee); err != nil {
 			return err
 		}
 		if p.PrepareQC != nil {
-			return checkCert(p1, p.PrepareQC.View, len(p.PrepareQC.Signers), true)
+			return checkCert(p1, p.PrepareQC.View, len(p.PrepareQC.Signers), committee)
 		}
 	case *Vote:
-		if err := checkSigner(p1, p.Voter, p.Signature); err != nil {
+		if err := checkSigner(p1, p.Voter, p.Signature, committee); err != nil {
 			return err
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *CommitVote:
-		if err := checkSigner(p1, p.Voter, p.Signature); err != nil {
+		if err := checkSigner(p1, p.Voter, p.Signature, committee); err != nil {
 			return err
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *PrepareQCMsg:
-		return checkCert(p1, p.QC.View, len(p.QC.Signers), true)
+		return checkCert(p1, p.QC.View, len(p.QC.Signers), committee)
 	case *TimeoutMessage:
-		if err := checkSigner(p1, p.Sender, p.Signature); err != nil {
+		if err := checkSigner(p1, p.Sender, p.Signature, committee); err != nil {
 			return err
 		}
 		if err := checkCert(p1, p.HighQC.View, len(p.HighQC.Signers), false); err != nil {
@@ -117,15 +129,15 @@ func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *NewViewMsg:
-		if err := checkSigner(p1, p.Leader, p.Signature); err != nil {
+		if err := checkSigner(p1, p.Leader, p.Signature, committee); err != nil {
 			return err
 		}
-		if err := checkCert(p1, p.TimeoutCert.View, len(p.TimeoutCert.Signers), true); err != nil {
+		if err := checkCert(p1, p.TimeoutCert.View, len(p.TimeoutCert.Signers), committee); err != nil {
 			return err
 		}
 		return checkCert(p1, p.TimeoutCert.HighQC.View, len(p.TimeoutCert.HighQC.Signers), false)
 	case *Decide:
-		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), true)
+		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), committee)
 	default:
 		return fmt.Errorf("%w: unknown payload %T", errConsensusField, msg.Payload)
 	}
@@ -133,16 +145,52 @@ func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 }
 
 // checkSigner checks, on profile 1, that an individually signed message
-// names a member of the genesis set and carries a compressed BLS signature.
-func checkSigner(p1 *ValidatorSet, index ValidatorIndex, sig []byte) error {
+// names a member of the genesis set (when withIndex) and carries a
+// compressed BLS signature.
+func checkSigner(p1 *ValidatorSet, index ValidatorIndex, sig []byte, withIndex bool) error {
 	if p1 == nil {
 		return nil
 	}
-	if uint64(index) >= uint64(p1.Len()) {
-		return fmt.Errorf("%w: signer %d, set %d", errConsensusField, index, p1.Len())
+	if withIndex {
+		if err := checkSignerIndex(p1, index); err != nil {
+			return err
+		}
 	}
 	if len(sig) != blst.BLSSignatureLength {
 		return fmt.Errorf("%w: signature of %d bytes", errConsensusField, len(sig))
+	}
+	return nil
+}
+
+// checkSignerIndex checks that index names a member of set (nil: no check).
+func checkSignerIndex(set *ValidatorSet, index ValidatorIndex) error {
+	if set == nil {
+		return nil
+	}
+	if uint64(index) >= uint64(set.Len()) {
+		return fmt.Errorf("%w: signer %d, set %d", errConsensusField, index, set.Len())
+	}
+	return nil
+}
+
+// checkConsensusMsgSignerIndex is the signer-index part of
+// checkConsensusMsgFields for an individually signed message, against set
+// (nil: no check). Certificate-only messages have no signer.
+func checkConsensusMsgSignerIndex(msg *ConsensusMsg, set *ValidatorSet) error {
+	if msg == nil {
+		return nil
+	}
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return checkSignerIndex(set, p.Proposer)
+	case *Vote:
+		return checkSignerIndex(set, p.Voter)
+	case *CommitVote:
+		return checkSignerIndex(set, p.Voter)
+	case *TimeoutMessage:
+		return checkSignerIndex(set, p.Sender)
+	case *NewViewMsg:
+		return checkSignerIndex(set, p.Leader)
 	}
 	return nil
 }

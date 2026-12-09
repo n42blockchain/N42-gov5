@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -322,9 +323,9 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if !s.consensusMsgLimit.allow(from, consensusMsgKey{kind: kind, view: view}, now) {
 		return consensusMsgRateLimited
 	}
-	// Decode and AM36, as gossip. Structural failures are 1 whatever the
-	// view; the profile-1 signer-index check runs only with the engine's
-	// genesis set, which governs every view (AM5).
+	// Decode and AM36, as gossip, except the signer index: structural
+	// failures are 1 whatever the view. The signer index is judged only
+	// against the committee of the message's view, once it is known.
 	env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
 	if err != nil {
 		if errors.Is(err, errH2V4IdentityMismatch) {
@@ -342,22 +343,49 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if ce != nil {
 		p1 = ce.p1SetHint.Load()
 	}
-	if err := checkConsensusMsgFields(msg, p1); err != nil {
+	if err := checkConsensusMsgStateless(msg, p1); err != nil {
 		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
-	// Receiver not ready: no engine, or the service is stopped.
-	if !s.consensusMsgReady(ce) {
-		return consensusMsgRateLimited
+	if err := checkConsensusMsgCertViews(msg); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return consensusMsgInvalid
 	}
 	timeout, ok := msg.Payload.(*TimeoutMessage)
-	if msg.Type != MsgTimeout || !ok || timeout == nil {
-		return consensusMsgTaken // the transport carries Timeouts only
+	isTimeout := msg.Type == MsgTimeout && ok && timeout != nil
+	// Receiver not ready: no engine, or the service is stopped. Either 1 or
+	// 2 is conformant for a Timeout with a bad signer index here; on
+	// profile 1 (p1 set, the genesis set governs every view: AM5) it stays
+	// 1, as before the index check moved. Other kinds' signer index is
+	// never judged.
+	if !s.consensusMsgReady(ce) {
+		if isTimeout && s.consensusMsgSignerInvalid(msg, p1) {
+			return consensusMsgInvalid
+		}
+		return consensusMsgRateLimited
+	}
+	// The transport carries Timeouts only: any other well-formed kind is
+	// dropped with 0, its signer index not judged (n42-52 ruling).
+	if !isTimeout {
+		return consensusMsgTaken
 	}
 	// No committee for the Timeout's view: 2, never 1, and never checked
-	// against another set as a substitute.
+	// against another set as a substitute -- including the signer index,
+	// which only a known committee can judge.
 	if !consensusMsgCommitteeKnown(ce, timeout.View) {
 		return consensusMsgRateLimited
+	}
+	// Committee-dependent checks against the committee of the view: the
+	// signer index and the HighQC bitmap width. On profile 1 that is the
+	// genesis set; elsewhere the BLS step below refuses a sender outside
+	// the current set (VerifyTimeoutSignature) and the engine bounds the
+	// HighQC width when it verifies it (checkQCAggregate).
+	if s.consensusMsgSignerInvalid(msg, p1) {
+		return consensusMsgInvalid
+	}
+	if err := checkCert(p1, timeout.HighQC.View, len(timeout.HighQC.Signers), true); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return consensusMsgInvalid
 	}
 	// BLS verify before any state change, off the engine lock and bounded:
 	// with no free slot the request is answered 2 (its budget entry stays
@@ -379,6 +407,35 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		}
 	}
 	return consensusMsgTaken
+}
+
+// checkConsensusMsgCertViews is AM36 item 5 for the AM42 receiver, judged
+// for every kind before a non-Timeout is dropped (n42-52 ruling (3), as
+// n42-26's h2_fields_in_range): a Proposal's justify QC is for an earlier
+// view, a Decide's commit QC for its own view. The gossip validators do not
+// run it.
+func checkConsensusMsgCertViews(msg *ConsensusMsg) error {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		if p.JustifyQC.View >= p.View {
+			return fmt.Errorf("%w: justify QC view %d not below proposal view %d", errConsensusField, p.JustifyQC.View, p.View)
+		}
+	case *Decide:
+		if p.CommitQC.View != p.View {
+			return fmt.Errorf("%w: commit QC view %d, Decide view %d", errConsensusField, p.CommitQC.View, p.View)
+		}
+	}
+	return nil
+}
+
+// consensusMsgSignerInvalid runs the signer-index check against set (the
+// profile-1 genesis set; nil: no check) and records a failure.
+func (s *Service) consensusMsgSignerInvalid(msg *ConsensusMsg, set *ValidatorSet) bool {
+	if err := checkConsensusMsgSignerIndex(msg, set); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return true
+	}
+	return false
 }
 
 // consensusMsgReady reports whether the receiver can process a Timeout now:
