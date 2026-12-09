@@ -199,12 +199,20 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	}
 	// After the entry write, a step that fails before the view moved must
 	// not leave the raised lock above the view (AM48 1.1): the in-memory
-	// state returns to its prior values (5a' rollback exception: nothing was
-	// signed at the raised lock and no path read it). The durable record
-	// keeps the entry of target; a restart takes it (load takes the max).
+	// view-entry state returns to its prior values (5a' rollback exception:
+	// nothing was signed at the raised lock and no path read it). The
+	// durable record keeps the entry of target; a restart takes it (load
+	// takes the max). A commit already reported (Decide: onEntered emitted
+	// OutputBlockCommitted, which a consumer may have read) is kept: the
+	// committed QC stays monotone and only the lock, view-entry and c roll
+	// back.
+	committed := false
 	unwind := func(err error) (bool, error) {
 		if e.roundState.CurrentView() == from {
 			*e.roundState, e.entryQC, e.persistedLock = savedRound, savedEntryQC, savedPersisted
+			if committed && qc.View >= e.roundState.lastCommittedQC.View {
+				e.roundState.lastCommittedQC = qc.Clone()
+			}
 			log.Error("hotstuff: adopted entry not completed, in-memory adoption rolled back (AM48 1.1)",
 				"source", src.name, "view", from, "target", target, "err", err)
 		}
@@ -214,6 +222,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		if err := src.onEntered(); err != nil {
 			return unwind(err)
 		}
+		committed = src.decide
 	}
 	if src.syncRequired {
 		// A hint to the sync layer: a dropped one is logged by emit and is

@@ -766,7 +766,8 @@ func aaFill(ch chan EngineOutput) {
 // TestAM48_LockNotAboveViewAfterPostJournalFailure: a step of an adopted
 // entry that fails after the entry write (a dropped OutputSyncRequired, a
 // dropped Decide commit output, advanceToView failing at an epoch
-// boundary) never leaves L.view > V in memory (AM48 1.1).
+// boundary) never leaves L.view > V in memory (AM48 1.1); a commit already
+// reported stays committed.
 func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
 	const v ViewNumber = 21
 	t.Run("sync_required_dropped", func(t *testing.T) {
@@ -792,6 +793,51 @@ func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
 		a.invariant("decide_commit_output_dropped")
 		if got := a.state(); got != before {
 			t.Fatalf("state %+v, want unchanged %+v", got, before)
+		}
+	})
+	// Review of 652111b3 (finding 2): OutputBlockCommitted went out (a
+	// consumer may have read it) and advanceToView then fails at an epoch
+	// boundary. The lock, view entry and c roll back so L <= V, but the
+	// committed QC stays at the reported commit.
+	t.Run("decide_reported_then_advance_fails_keeps_commit", func(t *testing.T) {
+		setup := newTestSetup(t, 4)
+		e, out := newEpochTestEngine(t, setup, 0, 10)
+		e.mu.Lock()
+		if err := e.advanceToView(5); err != nil {
+			e.mu.Unlock()
+			t.Fatal(err)
+		}
+		e.mu.Unlock()
+		staged := append([]ValidatorInfo(nil), setup.validators...)
+		staged[0], staged[1] = staged[1], staged[0]
+		e.epochManager.StageNextEpoch(staged, 1)
+		drainOutputs(out)
+		h := types.Hash{0xE2}
+		q := hsTBuildCommitQC(t, setup, 12, h)
+		aaFill(out)
+		// Two slots: processDecide's large-gap sync hint and
+		// OutputBlockCommitted fit, OutputEpochStaged does not.
+		<-out
+		<-out
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventMessage,
+			Msg: ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 12, BlockHash: h, CommitQC: *q}}}); err == nil {
+			t.Fatal("failed advance not reported")
+		}
+		reported := false
+		for _, o := range drainOutputs(out) {
+			if o.Type == OutputBlockCommitted && o.Hash == h {
+				reported = true
+			}
+		}
+		if !reported {
+			t.Fatalf("OutputBlockCommitted not emitted before the failed advance (view %d, committed %d)", e.CurrentView(), e.LockedQC().View)
+		}
+		lock, view := e.LockedQC().View, e.CurrentView()
+		e.mu.Lock()
+		committed := e.roundState.LastCommittedQC().View
+		e.mu.Unlock()
+		if lock > view || view != 5 || committed != 12 {
+			t.Fatalf("lock %d view %d committed %d, want view 5, lock <= view, the reported commit 12 kept", lock, view, committed)
 		}
 	})
 	t.Run("advance_fails_at_epoch_boundary", func(t *testing.T) {
