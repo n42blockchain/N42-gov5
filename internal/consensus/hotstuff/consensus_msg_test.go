@@ -17,6 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,47 +34,71 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
-// v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
-// 740373601).
-const v13SHA256 = "0f4c9af7722c49baa0a85a9734703d69532619994f8e3700e7152885417b87a4"
+// v13SHA256 pins testdata/am42_consensus_msg_v13.json (n42-rs main
+// e48ae738c).
+const v13SHA256 = "c1cdf7757fa86be02b6127f4ac03049d1f2352b6832b6e65e0cc5708d8565d6b"
 
 type v13Message struct {
 	Envelope         string `json:"envelope"`
 	FramedRequest    string `json:"framedRequest"`
 	SigningPreimage  string `json:"signingPreimage"`
-	Sender           int    `json:"sender"`
+	Signature        string `json:"signature"`
+	HighQC           string `json:"highQc"`
+	Note             string `json:"note"`
+	Sender           int64  `json:"sender"`
+	Voter            int64  `json:"voter"`
 	View             uint64 `json:"view"`
 	Kind             int    `json:"kind"`
 	SignatureVariant string `json:"signatureNote"`
 }
 
+type v13Step struct {
+	AtMs int64 `json:"atMs"`
+	// ChecksInFlight is how many signature checks are already
+	// running when the step arrives.
+	ChecksInFlight int    `json:"checksInFlight"`
+	Message        string `json:"message"`
+	Peer           string `json:"peer"`
+	Result         byte   `json:"result"`
+	// ReceiverReady and CommitteeKnown (default true) are the
+	// receiver's not-ready inputs (n42-52 ruling 2026-12-09).
+	ReceiverReady  *bool `json:"receiverReady"`
+	CommitteeKnown *bool `json:"committeeKnown"`
+}
+
+type v13Case struct {
+	Name  string    `json:"name"`
+	Note  string    `json:"note"`
+	Steps []v13Step `json:"steps"`
+}
+
+// v13File lists every key of the vector. loadV13 decodes with
+// DisallowUnknownFields, so a key added to the file that is not declared (and
+// then consumed by a test) fails the load instead of being skipped.
 type v13File struct {
-	ChainID     uint64                `json:"chainId"`
-	GenesisHash string                `json:"genesisHash"`
-	BaseEffMs   int64                 `json:"baseEffMs"`
-	WindowMs    int64                 `json:"windowMs"`
-	VerifySlots int                   `json:"verifySlots"`
-	Messages    map[string]v13Message `json:"messages"`
-	Sender      struct {
+	ChainID         uint64                `json:"chainId"`
+	GenesisHash     string                `json:"genesisHash"`
+	BaseEffMs       int64                 `json:"baseEffMs"`
+	WindowMs        int64                 `json:"windowMs"`
+	VerifySlots     int                   `json:"verifySlots"`
+	VerifySlotsNote string                `json:"verifySlotsNote"`
+	CaseNotes       string                `json:"caseNotes"`
+	FramingNote     string                `json:"framingNote"`
+	Generator       string                `json:"generator"`
+	Protocol        string                `json:"protocol"`
+	SignatureDst    string                `json:"signatureDst"`
+	Standard        string                `json:"standard"`
+	Vector          string                `json:"vector"`
+	ReceiverOrder   []string              `json:"receiverOrder"`
+	Results         map[string]string     `json:"results"`
+	Messages        map[string]v13Message `json:"messages"`
+	Sender          struct {
 		BLSPublicKey string `json:"blsPublicKey"`
+		BLSSecretKey string `json:"blsSecretKey"`
 		Index        int    `json:"index"`
+		Note         string `json:"note"`
 	} `json:"sender"`
-	Cases []struct {
-		Name  string `json:"name"`
-		Steps []struct {
-			AtMs int64 `json:"atMs"`
-			// ChecksInFlight is how many signature checks are already
-			// running when the step arrives.
-			ChecksInFlight int    `json:"checksInFlight"`
-			Message        string `json:"message"`
-			Peer           string `json:"peer"`
-			Result         byte   `json:"result"`
-			// ReceiverReady and CommitteeKnown (default true) are the
-			// receiver's not-ready inputs (n42-52 ruling 2026-12-09).
-			ReceiverReady  *bool `json:"receiverReady"`
-			CommitteeKnown *bool `json:"committeeKnown"`
-		} `json:"steps"`
-	} `json:"cases"`
+	Cases []v13Case `json:"cases"`
 }
 
 func loadV13(t *testing.T) *v13File {
@@ -84,8 +111,10 @@ func loadV13(t *testing.T) *v13File {
 		t.Fatalf("V13 sha256 %x, want %s", sum, v13SHA256)
 	}
 	v := new(v13File)
-	if err := json.Unmarshal(raw, v); err != nil {
-		t.Fatal(err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("V13 has a key the harness does not consume: %v", err)
 	}
 	return v
 }
@@ -161,15 +190,35 @@ func TestConsensusMsgV13Wire(t *testing.T) {
 		if got := H2V4TimeoutSigningMessage(id, ViewNumber(m.View)); name == "timeout" && !bytes.Equal(got, unhex(t, m.SigningPreimage)) {
 			t.Fatalf("%s: signing preimage %x", name, got)
 		}
-		if int(env[h2V4HeaderSize]) != m.Kind || int(MsgTimeout) != m.Kind {
+		if int(env[h2V4HeaderSize]) != m.Kind {
 			t.Fatalf("%s: kind byte %d", name, env[h2V4HeaderSize])
 		}
 		env2, err := DecodeH2V4Envelope(env, id)
+		if strings.HasSuffix(name, "_truncated") {
+			// The valid envelope minus its last 2 bytes does not decode.
+			if err == nil {
+				t.Fatalf("%s: a truncated envelope decoded", name)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("%s: decode %v", name, err)
 		}
-		to := env2.Message.Payload.(*TimeoutMessage)
-		if uint64(to.View) != m.View || int(to.Sender) != m.Sender {
+		if int(env2.Message.Type) != m.Kind {
+			t.Fatalf("%s: decoded kind %d, want %d", name, env2.Message.Type, m.Kind)
+		}
+		if vote, isVote := env2.Message.Payload.(*Vote); isVote {
+			if int64(vote.Voter) != m.Voter {
+				t.Fatalf("%s: decoded voter %d, want %d", name, vote.Voter, m.Voter)
+			}
+			continue
+		}
+		to, isTimeout := env2.Message.Payload.(*TimeoutMessage)
+		if !isTimeout {
+			// A NewView names neither sender nor voter in this file.
+			continue
+		}
+		if uint64(to.View) != m.View || int64(to.Sender) != m.Sender {
 			t.Fatalf("%s: decoded view %d sender %d", name, to.View, to.Sender)
 		}
 	}
@@ -186,7 +235,26 @@ func TestConsensusMsgV13Wire(t *testing.T) {
 // Every V13 case, from an empty receiver: the answer byte at each step.
 func TestConsensusMsgV13Cases(t *testing.T) {
 	v := loadV13(t)
+	// The receiver's check order, as the vector pins it. Each stage is
+	// exercised by a case (rate limit, decode/AM36, committee lookup, verify
+	// slot, BLS, delivered set); the list itself must not change unseen.
+	wantOrder := []string{
+		"rate limit by transport peer id",
+		"decode and stateless AM36",
+		"committee lookup for the Timeout's view",
+		"signer index against that committee",
+		"verify slot",
+		"BLS verify",
+		"delivered-set check and fill",
+		"engine",
+	}
+	if !reflect.DeepEqual(v.ReceiverOrder, wantOrder) {
+		t.Fatalf("receiverOrder %q, harness knows %q", v.ReceiverOrder, wantOrder)
+	}
+	usedMsgs := map[string]bool{}
+	nCases, nSteps := 0, 0
 	for _, c := range v.Cases {
+		nCases++
 		t.Run(c.Name, func(t *testing.T) {
 			s, _, _ := v13Service(t, v)
 			t0 := time.Unix(1_800_000_000, 0)
@@ -194,6 +262,11 @@ func TestConsensusMsgV13Cases(t *testing.T) {
 				m, ok := v.Messages[st.Message]
 				if !ok {
 					t.Fatalf("step %d: unknown message %q", i, st.Message)
+				}
+				usedMsgs[st.Message] = true
+				nSteps++
+				if _, ok := v.Results[strconv.Itoa(int(st.Result))]; !ok {
+					t.Fatalf("step %d: result %d is not in the vector's results table", i, st.Result)
 				}
 				for len(s.consensusMsgVerifySlots) < st.ChecksInFlight {
 					s.consensusMsgVerifySlots <- struct{}{}
@@ -222,6 +295,16 @@ func TestConsensusMsgV13Cases(t *testing.T) {
 				}
 			}
 		})
+	}
+	for name := range v.Messages {
+		if !usedMsgs[name] {
+			t.Errorf("message %q is not used by any step", name)
+		}
+	}
+	// 15 cases and 28 steps in the current vector; a larger file must update
+	// this on purpose, after its new cases are consumed above.
+	if nCases != 15 || nSteps != 28 {
+		t.Errorf("executed %d cases, %d steps; vector pinned 15 and 28", nCases, nSteps)
 	}
 }
 
