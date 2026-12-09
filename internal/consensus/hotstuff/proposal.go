@@ -1159,8 +1159,10 @@ func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) 
 
 // extendsJustifyRound2 is the Round-2 (commit vote) form of the extends
 // rule: an unknown parent does not refuse the commit vote, which is cast once
-// and not re-evaluated later. Round 2 is safe without it: the PrepareQC
-// carries 2f+1 Round-1 votes, each of which passed the fail-closed rule.
+// and not re-evaluated later. On profile 1 that branch never runs: Round 2
+// is gated by commitVoteAttested, which needs this node's durable import of
+// the block, and the import notice always records the parent. Off profile 1
+// the behaviour is unchanged from before the Round-1 rule failed closed.
 func (e *ConsensusEngine) extendsJustifyRound2(view ViewNumber, blockHash types.Hash) bool {
 	return e.extendsJustifyRule(view, blockHash, false)
 }
