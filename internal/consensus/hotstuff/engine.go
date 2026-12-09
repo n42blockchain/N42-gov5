@@ -49,12 +49,18 @@ const (
 	// MaxFutureUnverified bounds the future-view messages buffered without
 	// a sender check (their view's validator set is not known exactly
 	// yet). They never evict a verified message. The buffer holds at most
-	// MaxFutureMessages + MaxFutureUnverified messages.
+	// MaxFutureMessages*maxFutureProposalCopies + MaxFutureUnverified
+	// messages (copies of one Proposal share a slot, bufferFutureMsg).
 	MaxFutureUnverified = 64
 
 	// maxFutureCopiesPerKey bounds the verified future messages kept per
 	// (type, view, sender, hash) key (bufferFutureMsg).
 	maxFutureCopiesPerKey = 2
+
+	// maxFutureProposalCopies bounds the buffered copies of one signed
+	// Proposal (view, sender, block) with different justifies; it matches
+	// maxJustifyAlts.
+	maxFutureProposalCopies = 4
 
 	// MaxImportedBlocks limits the imported block hash cache size.
 	MaxImportedBlocks = 64
@@ -938,8 +944,23 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	// victim is the sender's highest-view entry, a non-Proposal one on a
 	// tie; a buffered Proposal is never evicted by another message of the
 	// sender at the same view.
+	//
+	// Copies of one signed Proposal (same view, sender, block) differ only
+	// in the unsigned justify and certificates. A copy whose justify is
+	// below the lock can never be voted (IsSafeToVote) and is dropped. At
+	// most maxFutureProposalCopies are kept, the highest justify views (as
+	// maxJustifyAlts), and together they take one of the sender's slots, so
+	// copies with many different valid old QCs cannot fill the sender's cap
+	// and evict the genuine one.
+	prop, isProp := msg.Payload.(*Proposal)
+	if isProp && prop.JustifyQC.View < e.roundState.LockedQC().View {
+		log.Debug("hotstuff: future proposal dropped, justify below the lock",
+			"view", view, "justifyView", prop.JustifyQC.View, "lockView", e.roundState.LockedQC().View)
+		return
+	}
 	key := futureMsgKeyOf(msg)
 	held, highIdx, copies := 0, -1, 0
+	group, lowIdx := 0, -1
 	for i, fm := range e.futureMsgBuffer {
 		if !fm.verified || fm.sender != sender {
 			continue
@@ -951,11 +972,35 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 				return
 			}
 		}
+		if isProp && fm.view == view && fm.msg.Type == MsgProposal &&
+			fm.msg.Payload.(*Proposal).BlockHash == prop.BlockHash {
+			group++
+			if lowIdx < 0 || fm.msg.Payload.(*Proposal).JustifyQC.View <
+				e.futureMsgBuffer[lowIdx].msg.Payload.(*Proposal).JustifyQC.View {
+				lowIdx = i
+			}
+			if group > 1 {
+				continue // the copies take one slot together
+			}
+		}
 		held++
 		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view ||
 			(fm.view == e.futureMsgBuffer[highIdx].view && e.futureMsgBuffer[highIdx].msg.Type == MsgProposal) {
 			highIdx = i
 		}
+	}
+	if group > 0 {
+		// Another copy of a buffered Proposal: it never takes a new slot.
+		if group >= maxFutureProposalCopies {
+			if prop.JustifyQC.View <= e.futureMsgBuffer[lowIdx].msg.Payload.(*Proposal).JustifyQC.View {
+				log.Debug("hotstuff: future proposal copy dropped, lower justify than the kept copies",
+					"view", view, "justifyView", prop.JustifyQC.View)
+				return
+			}
+			e.futureMsgBuffer = append(e.futureMsgBuffer[:lowIdx], e.futureMsgBuffer[lowIdx+1:]...)
+		}
+		e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
+		return
 	}
 	if held >= MaxFutureMessagesPerSender {
 		victim := e.futureMsgBuffer[highIdx]
