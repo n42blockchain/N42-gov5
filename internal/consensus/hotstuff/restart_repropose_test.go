@@ -10,6 +10,7 @@ package hotstuff
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -278,7 +279,7 @@ func TestRestartLeaderServiceRepushesAndProposes(t *testing.T) {
 			p.blocks[sealed.Hash()] = sealed
 		}
 		s := &Service{engine: f.hs, blockProducer: p}
-		sent, err := s.announceStartView(e, view)
+		sent, _, err := s.announceStartView(e, view)
 		if err != nil || sent == held {
 			t.Fatalf("held=%v: announceStartView = %v, %v", held, sent, err)
 		}
@@ -431,7 +432,7 @@ func TestRestartLeaderCaughtUpAndAnnounceOrderings(t *testing.T) {
 			p := &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}
 			s := &Service{engine: f.hs, blockProducer: p}
 			announce := func() {
-				if _, err := s.announceStartView(e, view); err != nil {
+				if _, _, err := s.announceStartView(e, view); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -476,7 +477,8 @@ func TestRestartLeaderNoRepushAfterGivingUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainOutputs(out)
-	s.repushStartViewBlock(e, view, sealed)
+	_, held := s.heldStartViewBlock(sealed.Hash())
+	s.repushStartViewBlock(e, view, sealed, held)
 	if len(p.repushed) != 0 {
 		t.Fatal("re-pushed a block for a view this member gave up")
 	}
@@ -618,5 +620,245 @@ func TestRestartLeaderUnboundCaughtUpIsOnCaughtUp(t *testing.T) {
 	}
 	if e.roundState.TimedOutInView(v) != direct.roundState.TimedOutInView(v) {
 		t.Fatal("timed-out state differs from OnCaughtUp")
+	}
+}
+
+// timeoutViews returns the views of the Timeouts broadcast in outs.
+func timeoutViews(outs []EngineOutput) []ViewNumber {
+	var views []ViewNumber
+	for _, o := range outs {
+		if o.Type == OutputBroadcast && o.Message != nil && o.Message.Type == MsgTimeout {
+			views = append(views, o.Message.Payload.(*TimeoutMessage).View)
+		}
+	}
+	return views
+}
+
+// A bound leader whose block is not held announces its start view with a
+// Timeout on the caught-up report, and that Timeout completes the TC (the
+// peers' Timeouts were already collected, and the f+1 join had not fired):
+// the engine moves on inside the announcement. The report is used once:
+// exactly one Timeout, for the start view, and none for the next view.
+// 3 validators (f = 0): the quorum is 3, so the two peer Timeouts are
+// collected without the join, as when it is gated or its verification lags.
+func TestRestartLeaderCaughtUpOwnTimeoutFormsTC(t *testing.T) {
+	setup := newTestSetup(t, 3)
+	v := reproposeView
+	f := newP1Fixture(t)
+	e, out := p1LeaderAt(t, setup, v, 1)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	e.RestoreSealReservation(v, types.Hash{0xC6})
+
+	e.mu.Lock()
+	vs := e.validatorSet()
+	msg := e.timeoutSigningMessage(v)
+	if e.timeoutCollector == nil {
+		e.timeoutCollector = NewTimeoutCollector(v, vs.Len())
+	}
+	peers := 0
+	for i := 0; i < int(vs.Len()) && peers < vs.QuorumSize()-1; i++ {
+		if ValidatorIndex(i) == e.myIndex {
+			continue
+		}
+		sig := setup.keys[i].Sign(msg)
+		if err := e.timeoutCollector.AddPendingTimeout(ValidatorIndex(i), sig, sig.Marshal(), GenesisQC(), vs, msg); err != nil {
+			e.mu.Unlock()
+			t.Fatal(err)
+		}
+		peers++
+	}
+	timedOut := e.roundState.TimedOutInView(v)
+	e.mu.Unlock()
+	if timedOut {
+		t.Fatal("test premise: the leader must not have timed out yet")
+	}
+
+	s := &Service{engine: f.hs, blockProducer: &heldProducer{blocks: map[types.Hash]block.IBlock{}}}
+	s.NotifyCaughtUp()
+	if e.CurrentView() != v+1 {
+		t.Fatalf("view %d, want %d (the own Timeout completes the TC)", e.CurrentView(), v+1)
+	}
+	if got := timeoutViews(drainOutputs(out)); len(got) != 1 || got[0] != v {
+		t.Fatalf("Timeouts %v, want exactly one, for view %d", got, v)
+	}
+	if e.roundState.TimedOutInView(v + 1) {
+		t.Fatalf("timed out in view %d on the same caught-up report", v+1)
+	}
+}
+
+// hookProducer runs onRepush when the service re-pushes a block: the
+// window between the re-push and the proposal.
+type hookProducer struct {
+	*heldProducer
+	onRepush func()
+}
+
+func (h *hookProducer) RepushBlock(b block.IBlock) error {
+	if h.onRepush != nil {
+		h.onRepush()
+	}
+	return h.heldProducer.RepushBlock(b)
+}
+
+// reproposeServiceAt wires a restarted leader of view (tenure) bound by a
+// restored seal reservation to a real sealed block it holds. It returns the
+// engine, its outputs, the service and the producer.
+func reproposeServiceAt(t *testing.T, setup *testSetup, view ViewNumber, tenure uint64) (*ConsensusEngine, chan EngineOutput, *Service, *hookProducer, block.IBlock) {
+	t.Helper()
+	f := newP1Fixture(t)
+	pre, _ := p1LeaderAt(t, setup, view, tenure)
+	f.hs.lock.Lock()
+	f.hs.engine = pre
+	f.hs.lock.Unlock()
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	sealed, err := sealFor(t, f, f.child(f.chainOf(1)[1], view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, out := p1LeaderAt(t, setup, view, tenure)
+	e.RestoreSealReservation(view, sealed.Hash())
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	p := &hookProducer{heldProducer: &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}}
+	return e, out, &Service{engine: f.hs, blockProducer: p}, p, sealed
+}
+
+// The lock moves in the start view after the engine allowed the
+// re-proposal: to a QC on a block other than the bound block's parent, or
+// to a QC at the block's header view. The own block's parent is not in
+// importedParents, so onBlockReady's stale-parent check would let it
+// through; the re-proposal is re-decided with the proposal instead, and the
+// view is announced with a Timeout. No proposal, no rebuild request. Both
+// before the re-push (the block is then not pushed) and between the
+// re-push and the proposal.
+func TestRestartLeaderLockMovesBeforeReproposal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	for _, tc := range []struct {
+		name      string
+		lockView  ViewNumber
+		otherLock bool // a QC on another block than the parent
+	}{
+		{"lock on another parent", view - 1, true},
+		{"lock at the header view", view, false},
+	} {
+		for _, afterPush := range []bool{false, true} {
+			e, out, s, p, sealed := reproposeServiceAt(t, setup, view, 1)
+			_, held := s.heldStartViewBlock(sealed.Hash())
+			lockBlock := held.ParentHash
+			if tc.otherLock {
+				lockBlock = types.Hash{0xD1}
+			}
+			moveLock := func() {
+				qc := p1VoteQC(t, setup, p1TestIdentity, tc.lockView, lockBlock)
+				e.mu.Lock()
+				e.roundState.UpdateLockedQC(&qc)
+				e.mu.Unlock()
+			}
+			if _, repropose, err := e.AnnounceStartViewWith(view, held); err != nil || !repropose {
+				t.Fatalf("%s: no re-proposal decided: %v", tc.name, err)
+			}
+			if afterPush {
+				p.onRepush = moveLock
+			} else {
+				moveLock()
+			}
+			s.repushStartViewBlock(e, view, sealed, held)
+			outs := drainOutputs(out)
+			if ps := reproposeProposals(outs); len(ps) != 0 {
+				t.Fatalf("%s afterPush=%v: proposed after the lock moved: %+v", tc.name, afterPush, ps)
+			}
+			for _, o := range outs {
+				if o.Type == OutputRebuild {
+					t.Fatalf("%s afterPush=%v: rebuild requested", tc.name, afterPush)
+				}
+			}
+			if got := timeoutViews(outs); len(got) != 1 || got[0] != view {
+				t.Fatalf("%s afterPush=%v: Timeouts %v, want one for view %d", tc.name, afterPush, got, view)
+			}
+			if pushed := len(p.repushed); pushed != map[bool]int{false: 0, true: 1}[afterPush] {
+				t.Fatalf("%s afterPush=%v: %d re-pushes", tc.name, afterPush, pushed)
+			}
+		}
+	}
+}
+
+// The view moves on (a QC or TC this member took no part in) between the
+// re-push and the proposal, and this member leads the next view too (one
+// tenure): the bound block is not proposed in the later view through this
+// path, and nothing is signed for the left view either.
+func TestRestartLeaderViewMovesBeforeReproposal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const tenure uint64 = 4
+	const view ViewNumber = 5 // views 4-7 share a leader
+	e, out, s, p, sealed := reproposeServiceAt(t, setup, view, tenure)
+	if !e.LeadsView(view + 1) {
+		t.Fatal("test premise: the leader must lead the next view too")
+	}
+	_, held := s.heldStartViewBlock(sealed.Hash())
+	if _, repropose, err := e.AnnounceStartViewWith(view, held); err != nil || !repropose {
+		t.Fatalf("no re-proposal decided: %v", err)
+	}
+	p.onRepush = func() { e7aAdvance(t, e, view+1) }
+	s.repushStartViewBlock(e, view, sealed, held)
+	if e.CurrentView() != view+1 {
+		t.Fatalf("view %d, want %d", e.CurrentView(), view+1)
+	}
+	outs := drainOutputs(out)
+	if ps := reproposeProposals(outs); len(ps) != 0 {
+		t.Fatalf("proposed after the view moved: %+v", ps)
+	}
+	if got := timeoutViews(outs); len(got) != 0 {
+		t.Fatalf("Timeouts %v after the view moved", got)
+	}
+	if voted, ok := e.roundState.VotedHashInView(view + 1); ok {
+		t.Fatalf("committed to %x in view %d", voted[:2], view+1)
+	}
+}
+
+// The re-proposal and "already proposed" routes re-arm the view timer at
+// the base timeout, as every other route of the announcement does (AM42
+// (a)): a restarted leader with restored consecutive timeouts does not keep
+// its back-off timer for the start view.
+func TestRestartLeaderAnnounceRearmsBaseTimer(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := reproposeView
+	const base = time.Second // newTestEngine's base timeout (1000 ms)
+	backOff := func(e *ConsensusEngine) {
+		e.mu.Lock()
+		e.roundState.consecutiveTimeouts = 5
+		e.pacemaker.ResetForView(v, 5)
+		e.mu.Unlock()
+		if r := e.Pacemaker().Remaining(); r <= base {
+			t.Fatalf("test setup: c = 5 must back off above the base timeout, timer %v", r)
+		}
+	}
+	for _, route := range []string{"re-proposal", "already proposed"} {
+		h := types.Hash{0xC7}
+		e, out := p1LeaderAt(t, setup, v, 1)
+		e.RestoreSealReservation(v, h)
+		if route == "already proposed" {
+			e.noteProfile1HeaderView(h, v)
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
+				t.Fatal(err)
+			}
+			if ps := reproposeProposals(drainOutputs(out)); len(ps) != 1 {
+				t.Fatalf("block not proposed: %+v", ps)
+			}
+		}
+		backOff(e)
+		sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v})
+		if err != nil || sent || repropose != (route == "re-proposal") {
+			t.Fatalf("%s: AnnounceStartViewWith = %v, %v, %v", route, sent, repropose, err)
+		}
+		if r := e.Pacemaker().Remaining(); r > base {
+			t.Fatalf("%s: timer %v, want <= base %v", route, r, base)
+		}
+		if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout); n != 0 {
+			t.Fatalf("%s: %d Timeouts", route, n)
+		}
 	}
 }
