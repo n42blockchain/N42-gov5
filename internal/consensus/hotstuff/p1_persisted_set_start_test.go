@@ -274,3 +274,60 @@ func TestFixedSetRestoreActiveSetRefusesDifferingSet(t *testing.T) {
 		t.Fatalf("unpinned restore: err %v epoch %d", err, free.CurrentEpoch())
 	}
 }
+
+// p1PlantJournal writes a consensus journal at view and an active epoch
+// record with the genesis set at epoch into db.
+func p1PlantJournal(t *testing.T, db kv.RwDB, setup *testSetup, view ViewNumber, epoch uint64) {
+	t.Helper()
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := SaveConsensusState(tx, &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}); err != nil {
+			return err
+		}
+		return SaveActiveEpoch(tx, epoch, cloneValidators(setup.validators), setup.f)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestProfile1StartIgnoresIdenticalRecordEpoch: an identical genesis set
+// recorded at epoch 2^40 starts, but the view and the epoch are the
+// journal's, not the record's (no boundary bump to 2^40 * length + 1).
+func TestProfile1StartIgnoresIdenticalRecordEpoch(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	h := p1StartHotStuff(t, setup, false)
+	db := memdb.NewTestDB(t)
+	p1PlantJournal(t, db, setup, 250, 1<<40)
+	if err := p1StartService(t, h, db); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := h.Engine()
+	e.mu.Lock()
+	view, epoch := e.roundState.CurrentView(), e.epochManager.CurrentEpoch()
+	e.mu.Unlock()
+	if view != 250 || epoch != 2 {
+		t.Fatalf("view %d epoch %d, want the journal's 250 / 2", view, epoch)
+	}
+	if msg := profile1AssertGenesisSet(h, setup); msg != "" {
+		t.Fatal(msg)
+	}
+}
+
+// TestProfile1StartLegitRecordKeepsEpoch: a legitimate restart (journal at
+// view 250, record of the genesis set at its epoch 2, as the vote store
+// writes it) keeps epoch 2 and view 250, as before the record was ignored.
+func TestProfile1StartLegitRecordKeepsEpoch(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	h := p1StartHotStuff(t, setup, false)
+	db := memdb.NewTestDB(t)
+	p1PlantJournal(t, db, setup, 250, 2)
+	if err := p1StartService(t, h, db); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e := h.Engine()
+	e.mu.Lock()
+	view, epoch := e.roundState.CurrentView(), e.epochManager.CurrentEpoch()
+	e.mu.Unlock()
+	if view != 250 || epoch != 2 {
+		t.Fatalf("view %d epoch %d, want 250 / 2", view, epoch)
+	}
+}
