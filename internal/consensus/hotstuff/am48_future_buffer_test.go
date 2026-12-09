@@ -71,7 +71,7 @@ func TestAM48_FutureBufferTieAtSenderHighestKeepsNew(t *testing.T) {
 
 // Messages whose view's set is not known yet go to their own bounded
 // bucket and never evict a verified message; the whole buffer stays within
-// MaxFutureMessages + MaxFutureUnverified.
+// MaxFutureMessages.
 func TestAM48_FutureBufferUnknownSetBucketNeverEvictsVerified(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, _ := newTestEngine(t, setup, 0)
@@ -102,8 +102,11 @@ func TestAM48_FutureBufferUnknownSetBucketNeverEvictsVerified(t *testing.T) {
 	if unverified != MaxFutureUnverified {
 		t.Fatalf("unknown-set bucket holds %d, want %d", unverified, MaxFutureUnverified)
 	}
-	if n := len(e.futureMsgBuffer); n > MaxFutureMessages+MaxFutureUnverified {
-		t.Fatalf("buffer holds %d, above the bound %d", n, MaxFutureMessages+MaxFutureUnverified)
+	if err := e.futureBufferBoundsErr(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.futureMsgBuffer); n > MaxFutureMessages {
+		t.Fatalf("buffer holds %d, above the bound %d", n, MaxFutureMessages)
 	}
 }
 
