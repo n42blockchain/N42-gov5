@@ -260,15 +260,14 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 // malformed whatever this node's state. An honest leader never builds one:
 // its justify is its lock, and a QC for view v exists only after the
 // single proposal of v. It is refused before anything in it is acted on:
-// the justify QC is neither adopted into the lock nor used for a view
-// jump, the proposal is not buffered for a later view, not recorded as the
-// view's proposal and never voted on. What happens to its justify QC is
-// decided in one place, adoptQCFromRejectedProposal. processMessage runs
-// it before the future/stale gating, processProposal again on entry
-// (replayed buffered messages enter there). Block headers are a separate
-// rule: the legacy VerifyHeader still accepts a header QC at the header's
-// own view (the header view is the build view, and stored history must
-// keep verifying). Caller must hold e.mu.
+// no vote, no vote journal, no proposal record, no buffering for a later
+// view, no lock-only update. Its justify QC alone then goes to
+// jumpToRejectedProposalQC (rule A). processMessage runs it before the
+// future/stale gating, processProposal again on entry (replayed buffered
+// messages enter there). Block headers are a separate rule: the legacy
+// VerifyHeader still accepts a header QC at the header's own view (the
+// header view is the build view, and stored history must keep verifying).
+// Caller must hold e.mu.
 func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 	if p == nil {
 		return nil
@@ -277,31 +276,35 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 		metricProposalRefused("justify_not_below_view").Inc()
 		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
 			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
-		e.adoptQCFromRejectedProposal(&p.JustifyQC)
+		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC); jErr != nil {
+			return jErr
+		}
 		return &InvalidQCError{View: p.View, Reason: err.Error()}
 	}
 	return nil
 }
 
-// adoptRejectedProposalQC is the policy for the justify QC of a proposal
-// refused by refuseMalformedProposal. HELD PENDING RULING: whether a valid
-// QC carried by a refused proposal may raise the lock (as a stale
-// proposal's QC does, adoptLateMessageQC) is not decided yet. Until then
-// it is not adopted ("rejected = no effect"); the node learns the QC
-// through the ordinary QC, TC and sync paths. Flip it here only. Note
-// that the stateless ingress drops (the consensus topic validator's
-// Reject, processConsensusMsg) never hand such a proposal to the engine,
-// so a ruling for adoption must also make those drops pass its QC on.
-const adoptRejectedProposalQC = false
-
-// adoptQCFromRejectedProposal applies adoptRejectedProposalQC to qc: with
-// the policy on, qc is verified and, if above the lock, adopted into it
-// (never a view jump, never a vote). Caller must hold e.mu.
-func (e *ConsensusEngine) adoptQCFromRejectedProposal(qc *QuorumCertificate) {
-	if !adoptRejectedProposalQC {
-		return
+// jumpToRejectedProposalQC is rule A for the justify QC of a proposal
+// refused by refuseMalformedProposal: the QC is treated as a standalone QC
+// from a Timeout or NewView. When qc.view >= the current view and the QC
+// verifies against the committee that governs it (verifyJumpQC, either
+// domain, as a Timeout's or NewView's high QC), it enters qc.view + 1
+// through qcViewJump (AM38 item 1), the routine those QCs use. A QC below
+// the current view, or one that does not verify, is ignored: the refused
+// proposal never makes a lock-only update. The stateless ingress drops
+// (the consensus topic validator's Reject, processConsensusMsg) discard
+// the whole message, this QC included, before the engine. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate) error {
+	if qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.View < e.roundState.CurrentView() {
+		return nil
 	}
-	e.adoptEmbeddedQC(qc, "rejected-proposal-justify")
+	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
+		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
+		return nil
+	}
+	_, err := e.qcViewJump(qc)
+	return err
 }
 
 // processProposal processes a proposal from the leader. receivedAt is S14's

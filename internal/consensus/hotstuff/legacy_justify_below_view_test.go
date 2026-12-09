@@ -5,7 +5,9 @@
 // whose justify QC is for its own view or a later one is refused before
 // anything in it is used. Before the rule a replica that had not voted in v
 // voted for a child C justified by QC(B, v), and a lagging replica's lock
-// (and view) jumped to a QC above its view; neither happens now.
+// (and view) jumped to a QC above its view; now no vote and no vote is
+// journalled (what the QC does next, rule A, is asserted only by
+// TestProposalJustifyViewRejectedQCPolicy).
 //
 // Every receiver journals through a Service with a separate MDBX vote store
 // (prepareVoteStore); the restart states close that store and reopen it
@@ -125,8 +127,8 @@ func (c ljCase) String() string {
 }
 
 // ljRun plays c; for a malformed proposal it fails on any vote, journal
-// write of a vote, view or recorded-proposal change (the lock is the held
-// QC policy's, TestProposalJustifyViewRejectedQCPolicy). It returns the
+// write of a vote or recorded proposal (lock and view are rule A's,
+// TestProposalJustifyViewRejectedQCPolicy). It returns the
 // number of Round-1 votes for (v, block).
 func ljRun(t *testing.T, c ljCase) (votes int, deliverErr error) {
 	t.Helper()
@@ -235,12 +237,9 @@ func ljRun(t *testing.T, c ljCase) (votes int, deliverErr error) {
 		if _, ok := deliverErr.(*InvalidQCError); !ok {
 			t.Errorf("%s: delivery error %v, want *InvalidQCError", c, deliverErr)
 		}
-		if after := n.snap(t, v); pjNoLock(after) != pjNoLock(before) {
-			t.Errorf("%s: the refused proposal changed the state:\n before %+v\n after  %+v", c, before, after)
-		}
 	}
 	check("delivery")
-	if c.state == "behind-window" {
+	if c.state == "behind-window" && n.e.CurrentView() < v {
 		n.enter(t, v)
 		check("view advance")
 	}
@@ -255,15 +254,6 @@ func ljRun(t *testing.T, c ljCase) (votes int, deliverErr error) {
 		t.Fatalf("OnCaughtUp: %v", err)
 	}
 	check("OnCaughtUp")
-	if malformed {
-		want := before.view
-		if c.state == "behind-window" {
-			want = v
-		}
-		if got := n.e.CurrentView(); got != want {
-			t.Errorf("%s: view %d, want %d", c, got, want)
-		}
-	}
 	return votes, deliverErr
 }
 
@@ -336,7 +326,7 @@ func ljVoted(votes []*Vote, v ViewNumber, blk types.Hash) bool {
 // certified at v by L and two honest nodes; L then proposes C, a child of
 // B, "for view v" justified by QC(B, v). Before the rule the honest node
 // that had not voted in v (h3), and a restarted h1 whose journal was lost,
-// voted for C. Now no honest node votes C and no view moves; B's ordinary
+// voted for C. Now no honest node votes or journals a vote for C; B's ordinary
 // PrepareQC still gets B its CommitVotes in two-phase mode.
 func TestLegacyProposalJustifySameViewChildRefused(t *testing.T) {
 	var (
@@ -404,9 +394,6 @@ func TestLegacyProposalJustifySameViewChildRefused(t *testing.T) {
 					_ = eng[i].ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: zlB, ParentHash: ljParent})
 					drainOutputs(chs[i])
 				}
-				eng[i].mu.Lock()
-				viewBefore := eng[i].roundState.CurrentView()
-				eng[i].mu.Unlock()
 				journalled := len(js[i].states)
 				err := p1Deliver(eng[i], MsgProposal, propC)
 				if _, ok := err.(*InvalidQCError); !ok {
@@ -414,12 +401,6 @@ func TestLegacyProposalJustifySameViewChildRefused(t *testing.T) {
 				}
 				if ljVoted(ljDrive(eng[i], chs[i], zlC, zlB), v, zlC) {
 					t.Errorf("node %d voted for C at view %d", i, v)
-				}
-				eng[i].mu.Lock()
-				cur := eng[i].roundState.CurrentView()
-				eng[i].mu.Unlock()
-				if cur != viewBefore {
-					t.Errorf("node %d: view %d -> %d", i, viewBefore, cur)
 				}
 				for _, st := range js[i].states[journalled:] {
 					if st.LastVotedHash == zlC {
@@ -464,8 +445,8 @@ func TestLegacyProposalJustifySameViewChildRefused(t *testing.T) {
 
 // The higher-justify attack: a view-v proposal justified by a valid QC(D,
 // v+2). Before the rule a node still in v voted and every receiver's lock
-// jumped to v+2 (a node below it also its view). Now none votes and the
-// view stays; the lock is the held QC policy's.
+// jumped to v+2 (a node below it also its view). Now none votes or
+// journals a vote for it.
 func TestLegacyProposalJustifyHigherRefused(t *testing.T) {
 	zlD := types.Hash{0xAA, 0x0D}
 	for _, mode := range ljModes {
@@ -495,9 +476,6 @@ func TestLegacyProposalJustifyHigherRefused(t *testing.T) {
 				}
 				if ljVoted(ljDrive(e, ch, ljChild, zlD), v, ljChild) {
 					t.Errorf("node at view %d voted for the view-%d proposal", at, v)
-				}
-				if cur := e.CurrentView(); cur != at {
-					t.Errorf("node at view %d: view -> %d", at, cur)
 				}
 				for _, st := range j.states {
 					if st.LastVotedHash == ljChild {

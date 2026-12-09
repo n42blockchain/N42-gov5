@@ -4,11 +4,10 @@
 // AM36 item 5 on profile 1: a proposal's justify QC view is below the
 // proposal's view. A proposal for view v from v's leader, correctly signed,
 // whose justify is a VALID QC for view v or later, is refused before
-// anything in it is used: no vote on any vote path, no vote journalled, the
-// view and the recorded proposal left exactly as they were (its QC is not
-// used for a view jump, the proposal is not buffered for a later view).
-// What its QC does to the lock is the held policy, asserted only by
-// TestProposalJustifyViewRejectedQCPolicy.
+// anything in it is used: no vote on any vote path, no vote journalled, no
+// proposal recorded or buffered for a later view. What its QC does next
+// (rule A: a standalone QC, verified, may move the view) is asserted only
+// by TestProposalJustifyViewRejectedQCPolicy.
 //
 // The receiver is built as node start builds it (InitEngineFromConfig,
 // EnableH2V4, NewService, ConfigureVoteStore with a separate MDBX vote
@@ -179,14 +178,6 @@ type pjSnap struct {
 	journalHash   types.Hash
 	journalLock   ViewNumber
 	journalView   ViewNumber
-}
-
-// pjNoLock drops the lock fields: what a refused proposal's justify QC
-// does to the lock is the held policy (adoptRejectedProposalQC), asserted
-// only by TestProposalJustifyViewRejectedQCPolicy.
-func pjNoLock(s pjSnap) pjSnap {
-	s.lockView, s.lockHash, s.journalLock = 0, types.Hash{}, 0
-	return s
 }
 
 func (n *pjNode) snap(t *testing.T, v ViewNumber) pjSnap {
@@ -401,8 +392,8 @@ func pjRun(t *testing.T, c pjCase) pjResult {
 	res := pjResult{before: n.snap(t, v)}
 	res.deliverErr = p1Deliver(n.e, MsgProposal, prop)
 	// noVote checks one step of a malformed scenario: no Round-1 vote, the
-	// journal and the vote record unchanged, no proposal recorded. The lock
-	// is the held QC policy's (TestProposalJustifyViewRejectedQCPolicy).
+	// journal and the vote record unchanged, no proposal recorded. Lock and
+	// view are rule A's (TestProposalJustifyViewRejectedQCPolicy).
 	noVote := func(step string, outs []EngineOutput) {
 		t.Helper()
 		for _, vt := range pjVotes(outs) {
@@ -431,17 +422,13 @@ func pjRun(t *testing.T, c pjCase) pjResult {
 	}
 
 	if malformed {
-		// Nothing at all moved on the delivery itself.
 		if _, ok := res.deliverErr.(*InvalidQCError); !ok {
 			t.Errorf("%s: delivery error %v, want *InvalidQCError", c, res.deliverErr)
-		}
-		if after := n.snap(t, v); pjNoLock(after) != pjNoLock(res.before) {
-			t.Errorf("%s: the refused proposal changed the state:\n before %+v\n after  %+v", c, res.before, after)
 		}
 	}
 	noVote("delivery", drainOutputs(n.out))
 
-	if c.state == "behind-window" {
+	if c.state == "behind-window" && n.e.CurrentView() < v {
 		// v is reached some other way (the TC path calls advanceToView);
 		// a buffered proposal would be replayed here.
 		n.enter(t, v)
@@ -461,13 +448,6 @@ func pjRun(t *testing.T, c pjCase) pjResult {
 
 	res.after = n.snap(t, v)
 	if malformed {
-		wantView := res.before.view
-		if c.state == "behind-window" {
-			wantView = v
-		}
-		if res.after.view != wantView {
-			t.Errorf("%s: view %d after the scenario, want %d", c, res.after.view, wantView)
-		}
 		if c.state == "restart-voted" && (res.after.journalHash != honest || res.after.votedHash != honest) {
 			t.Errorf("%s: pre-crash vote for %x lost", c, honest[:4])
 		}
@@ -476,7 +456,7 @@ func pjRun(t *testing.T, c pjCase) pjResult {
 }
 
 // Every malformed scenario: refused on delivery, no vote on any vote path,
-// journal, vote record, view and recorded proposal unchanged.
+// vote journal, vote record and recorded proposal unchanged.
 func TestProfile1ProposalJustifyBelowViewRefused(t *testing.T) {
 	cases := pjCases()
 	for _, c := range cases {

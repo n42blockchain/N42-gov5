@@ -22,9 +22,12 @@ import (
 )
 
 // justifyViewRow is one row of the cross-client vector: a proposal for
-// ProposalView justified by a valid QC for JustifyView, delivered to a
-// receiver in ProposalView that has not seen the QC. LockUnchanged is
-// judged only by TestProposalJustifyViewRejectedQCPolicy (held policy).
+// ProposalView justified by a QC for JustifyView, delivered to a receiver
+// that has not seen the QC. The vector-row tests judge WantRejected (and,
+// for a rejected row, no vote journalled and no proposal recorded);
+// LockUnchanged and ViewUnchanged are carried for the shared vector, where
+// rule A decides them (TestProposalJustifyViewRejectedQCPolicy): with a
+// valid QC of view >= the receiver's view the receiver enters qc.view + 1.
 type justifyViewRow struct {
 	Name          string
 	ProposalView  ViewNumber
@@ -35,25 +38,39 @@ type justifyViewRow struct {
 }
 
 // justifyViewRows: the two malformed rows the shared vector names, plus a
-// well-formed control (its QC is adopted into the lock).
+// well-formed control.
 var justifyViewRows = []justifyViewRow{
-	{Name: "justify == view", ProposalView: 5, JustifyView: 5, WantRejected: true, LockUnchanged: true, ViewUnchanged: true},
-	{Name: "justify > view", ProposalView: 5, JustifyView: 7, WantRejected: true, LockUnchanged: true, ViewUnchanged: true},
-	{Name: "justify < view (control)", ProposalView: 5, JustifyView: 4, WantRejected: false, LockUnchanged: false, ViewUnchanged: true},
+	{Name: "justify == view", ProposalView: 5, JustifyView: 5, WantRejected: true},
+	{Name: "justify > view", ProposalView: 5, JustifyView: 7, WantRejected: true},
+	{Name: "justify < view (control)", ProposalView: 5, JustifyView: 4, WantRejected: false},
+}
+
+// jvOpts varies how a row is delivered.
+type jvOpts struct {
+	startView ViewNumber // receiver's view; the proposal view when 0
+	badQC     bool       // the justify QC's aggregate does not verify
+	ingress   bool       // through the service ingress (Rotor stream) instead of the engine
+}
+
+// jvOutcome is what a delivery did to view and lock.
+type jvOutcome struct {
+	viewBefore, viewAfter ViewNumber
+	lockBefore, lockAfter QuorumCertificate
+	deliverErr            error
 }
 
 // runJustifyViewRow delivers row's proposal in mode (p1, legacy, legacy2p)
-// to a receiver in startView (the row's proposal view when 0) and checks
-// rejected, view unchanged and proposal recorded; it returns the lock
-// before and after, which only the held-policy test judges.
-func runJustifyViewRow(t *testing.T, mode string, row justifyViewRow, startView ViewNumber) (lockBefore, lockAfter QuorumCertificate) {
+// and checks rejected, no vote, no vote journalled and no proposal
+// recorded; view and lock are returned for the rule-A test only.
+func runJustifyViewRow(t *testing.T, mode string, row justifyViewRow, o jvOpts) jvOutcome {
 	t.Helper()
-	if startView == 0 {
-		startView = row.ProposalView
+	if o.startView == 0 {
+		o.startView = row.ProposalView
 	}
 	setup := newTestSetup(t, 4)
 	var (
 		e        *ConsensusEngine
+		out      chan EngineOutput
 		voteMsg  func(ViewNumber, types.Hash) []byte
 		propMsg  func(ViewNumber, types.Hash) []byte
 		qcBlock  = types.Hash{0x5A, 0x01}
@@ -61,124 +78,145 @@ func runJustifyViewRow(t *testing.T, mode string, row justifyViewRow, startView 
 	)
 	switch mode {
 	case "p1":
-		e, _ = newP1Engine(t, setup, 0)
+		e, out = newP1Engine(t, setup, 0)
 		voteMsg = func(v ViewNumber, h types.Hash) []byte { return H2V4VoteSigningMessage(p1TestIdentity, v, h) }
 		propMsg = func(v ViewNumber, h types.Hash) []byte {
 			return H2V4ProposalSigningMessage(p1TestIdentity, v, h, types.Hash{})
 		}
 	case "legacy", "legacy2p":
-		e, _ = newTestEngine(t, setup, 0)
+		e, out = newTestEngine(t, setup, 0)
 		e.SetTwoPhaseVote(mode == "legacy2p")
 		voteMsg, propMsg = SigningMessage, SigningMessage
 	default:
 		t.Fatalf("mode %q", mode)
 	}
-	e.SetVoteJournal(&pjRecorder{})
+	journal := &pjRecorder{}
+	e.SetVoteJournal(journal)
 	e.mu.Lock()
-	if err := e.advanceToView(startView); err != nil {
+	if err := e.advanceToView(o.startView); err != nil {
 		e.mu.Unlock()
 		t.Fatal(err)
 	}
 	e.mu.Unlock()
+	drainOutputs(out)
 	leader := int(e.LeaderForView(row.ProposalView, setup.vs))
 	if leader == 0 {
 		t.Fatal("receiver leads the view")
 	}
+	signed := voteMsg(row.JustifyView, qcBlock)
+	if o.badQC {
+		signed = voteMsg(row.JustifyView, types.Hash{0xBA, 0xD0}) // signed over another block
+	}
 	qc := p1QC(t, setup.keys, setup.vs, row.JustifyView, qcBlock, voteMsg(row.JustifyView, qcBlock), 1, 2, 3)
+	if o.badQC {
+		bad := p1QC(t, setup.keys, setup.vs, row.JustifyView, types.Hash{0xBA, 0xD0}, signed, 1, 2, 3)
+		qc.AggregateSignature = bad.AggregateSignature
+	}
 	prop := &Proposal{View: row.ProposalView, BlockHash: propHash, JustifyQC: qc, Proposer: ValidatorIndex(leader),
 		Signature: setup.keys[leader].Sign(propMsg(row.ProposalView, propHash)).Marshal()}
 
-	lockBefore, viewBefore := e.LockedQC(), e.CurrentView()
-	journalled := e.voteJournal.(*pjRecorder)
-	err := p1Deliver(e, MsgProposal, prop)
-	_, rejected := err.(*InvalidQCError)
+	res := jvOutcome{lockBefore: e.LockedQC(), viewBefore: e.CurrentView()}
+	if o.ingress {
+		s := vtfService(t, e)
+		before := s.decodeFailures.Load()
+		s.processGossipMessage(vtfGossip(t, &ConsensusMsg{Type: MsgProposal, Payload: prop}), &encoder.SszNetworkEncoder{}, "p", time.Time{}, "rotor")
+		if row.WantRejected && s.decodeFailures.Load() != before+1 {
+			t.Fatalf("ingress drop not counted")
+		}
+		if row.WantRejected {
+			res.deliverErr = &InvalidQCError{View: row.ProposalView}
+		}
+	} else {
+		res.deliverErr = p1Deliver(e, MsgProposal, prop)
+	}
+	_, rejected := res.deliverErr.(*InvalidQCError)
 	if rejected != row.WantRejected {
-		t.Fatalf("rejected %v (err %v), want %v", rejected, err, row.WantRejected)
+		t.Fatalf("rejected %v (err %v), want %v", rejected, res.deliverErr, row.WantRejected)
 	}
 	if row.WantRejected {
-		for _, st := range journalled.states {
-			if st.LastVotedView == row.ProposalView {
-				t.Fatalf("vote journalled for view %d", row.ProposalView)
+		if votes := pjVotes(drainOutputs(out)); len(votes) != 0 {
+			t.Fatalf("%d votes emitted", len(votes))
+		}
+		for _, st := range journal.states {
+			if st.LastVotedView != 0 {
+				t.Fatalf("vote journalled for view %d", st.LastVotedView)
 			}
 		}
+		if e.roundState.HasVotedInView(row.ProposalView) {
+			t.Fatalf("vote recorded for view %d", row.ProposalView)
+		}
+		e.mu.Lock()
+		_, recorded := e.pendingProposals[row.ProposalView]
+		e.mu.Unlock()
+		if recorded {
+			t.Fatalf("proposal recorded for view %d", row.ProposalView)
+		}
 	}
-	if same := e.CurrentView() == viewBefore; same != row.ViewUnchanged {
-		t.Fatalf("view %d -> %d, want unchanged=%v", viewBefore, e.CurrentView(), row.ViewUnchanged)
-	}
-	e.mu.Lock()
-	_, recorded := e.pendingProposals[row.ProposalView]
-	e.mu.Unlock()
-	if startView == row.ProposalView && recorded == row.WantRejected {
-		t.Fatalf("proposal recorded %v, want %v", recorded, !row.WantRejected)
-	}
-	return lockBefore, e.LockedQC()
+	res.lockAfter, res.viewAfter = e.LockedQC(), e.CurrentView()
+	return res
 }
 
 // The shared vector rows, one table per mode.
 func TestProfile1ProposalJustifyBelowViewVectorRows(t *testing.T) {
 	for _, row := range justifyViewRows {
-		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "p1", row, 0) })
+		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "p1", row, jvOpts{}) })
 	}
 }
 
 func TestLegacyProposalJustifyBelowViewVectorRows(t *testing.T) {
 	for _, row := range justifyViewRows {
-		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "legacy", row, 0) })
+		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "legacy", row, jvOpts{}) })
 	}
 }
 
 func TestLegacy2PProposalJustifyBelowViewVectorRows(t *testing.T) {
 	for _, row := range justifyViewRows {
-		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "legacy2p", row, 0) })
+		t.Run(row.Name, func(t *testing.T) { runJustifyViewRow(t, "legacy2p", row, jvOpts{}) })
 	}
 }
 
-// The HELD policy (adoptRejectedProposalQC, proposal.go): the justify QC of
-// a refused proposal is not adopted, so the lock is unchanged, for a
-// receiver in the proposal's view, beyond its future window (no QC view
-// jump either) and past it (no late-message adoption). This is the only
-// test that asserts the lock for a refused proposal: flipping the policy
-// flips exactly this test.
+// Rule A (jumpToRejectedProposalQC, proposal.go): the refused proposal is
+// rejected with no vote, no vote journalled and no proposal recorded;
+// then its justify QC, if it verifies, is a standalone QC that moves a
+// receiver at or below its view to qc.view + 1 (qcViewJump). A QC that
+// does not verify, a QC below the receiver's view (no lock-only update)
+// and a proposal dropped at the stateless ingress change nothing. This is
+// the only test that asserts view and lock for a refused proposal.
 func TestProposalJustifyViewRejectedQCPolicy(t *testing.T) {
-	for _, mode := range []string{"p1", "legacy", "legacy2p"} {
-		for _, row := range justifyViewRows {
-			for _, start := range []struct {
-				name string
-				view func(row justifyViewRow) ViewNumber
-			}{
-				{"in view", func(r justifyViewRow) ViewNumber { return r.ProposalView }},
-				{"after view", func(r justifyViewRow) ViewNumber { return r.JustifyView + 1 }},
-			} {
-				name := mode + "/" + row.Name + "/" + start.name
-				t.Run(name, func(t *testing.T) {
-					sv := start.view(row)
-					r := row
-					if sv != row.ProposalView {
-						if !row.WantRejected {
-							t.Skip("control row: a late well-formed proposal is not this policy")
-						}
-						r.ViewUnchanged = true
-					}
-					before, after := runJustifyViewRow(t, mode, r, sv)
-					same := before.View == after.View && before.BlockHash == after.BlockHash
-					if same != row.LockUnchanged {
-						t.Fatalf("lock %d -> %d, want unchanged=%v", before.View, after.View, row.LockUnchanged)
-					}
-				})
-			}
-		}
+	const v = ViewNumber(5)
+	far := ViewNumber(1 + FutureViewWindow + 10)
+	cases := []struct {
+		name               string
+		row                justifyViewRow
+		o                  jvOpts
+		wantView, wantLock ViewNumber
+	}{
+		{"QC v in v: enters v+1", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{}, v + 1, v},
+		{"QC v+2 in v: enters v+3", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{}, v + 3, v + 2},
+		{"QC v+2 in v-1: enters v+3", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{startView: v - 1}, v + 3, v + 2},
+		{"QC v+2 beyond the window: enters v+3", justifyViewRow{ProposalView: far, JustifyView: far + 2, WantRejected: true}, jvOpts{startView: 1}, far + 3, far + 2},
+		{"QC v+2 in v+2: enters v+3", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{startView: v + 2}, v + 3, v + 2},
+		{"QC v+2 in v+3: ignored", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{startView: v + 3}, v + 3, 0},
+		{"invalid QC v+2 in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{badQC: true}, v, 0},
+		{"invalid QC v in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{badQC: true}, v, 0},
+		{"ingress drop, QC v+2 in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{ingress: true}, v, 0},
+		{"ingress drop, QC v in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{ingress: true}, v, 0},
 	}
-	// Beyond the future window the refused proposal's QC must not jump the
-	// view or raise the lock (on main it did both, tryQCViewJump).
 	for _, mode := range []string{"p1", "legacy", "legacy2p"} {
-		t.Run(mode+"/beyond window", func(t *testing.T) {
-			v := ViewNumber(1 + FutureViewWindow + 10)
-			r := justifyViewRow{Name: "beyond", ProposalView: v, JustifyView: v + 2, WantRejected: true, LockUnchanged: true, ViewUnchanged: true}
-			before, after := runJustifyViewRow(t, mode, r, 1)
-			if before.View != after.View || before.BlockHash != after.BlockHash {
-				t.Fatalf("lock %d -> %d", before.View, after.View)
-			}
-		})
+		for _, c := range cases {
+			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				res := runJustifyViewRow(t, mode, c.row, c.o)
+				if res.viewAfter != c.wantView {
+					t.Fatalf("view %d -> %d, want %d", res.viewBefore, res.viewAfter, c.wantView)
+				}
+				if res.lockAfter.View != c.wantLock {
+					t.Fatalf("lock %d -> %d, want %d", res.lockBefore.View, res.lockAfter.View, c.wantLock)
+				}
+				if res.lockAfter.View != 0 && res.lockAfter.View >= res.viewAfter {
+					t.Fatalf("lock %d at or above the view %d", res.lockAfter.View, res.viewAfter)
+				}
+			})
+		}
 	}
 }
 
@@ -300,9 +338,6 @@ func TestProcessConsensusMsgDropsJustifyNotBelowView(t *testing.T) {
 			s.processGossipMessage(vtfGossip(t, &ConsensusMsg{Type: MsgProposal, Payload: prop}), &encoder.SszNetworkEncoder{}, "p", time.Time{}, via)
 			if got := s.decodeFailures.Load() - before; got != 1 {
 				t.Errorf("p1=%v via %s: %d decode failures, want 1", p1, via, got)
-			}
-			if cur := e.CurrentView(); cur != v {
-				t.Errorf("p1=%v via %s: view %d, want %d", p1, via, cur, v)
 			}
 			e.mu.Lock()
 			_, recorded := e.pendingProposals[v]
