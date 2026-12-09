@@ -83,9 +83,10 @@ func TestViewCertTCReplyMatchesGossip(t *testing.T) {
 	tc := p1TC(t, setup, v, qc4)
 
 	gossip, gch := vcAsker(t, setup, v)
-	// A stale vote carrying the TC: only the SyncInfo path acts on it.
+	// A stale (validly signed) vote carrying the TC: only the SyncInfo path
+	// acts on it.
 	if err := gossip.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgVote,
-		Payload: &Vote{View: 1, Voter: 0, Signature: []byte{1}, HighTC: &tc}}}); err != nil {
+		Payload: &Vote{View: 1, Voter: 0, Signature: setup.keys[0].Sign(gossip.voteSigningMessage(1, types.Hash{})).Marshal(), HighTC: &tc}}}); err != nil {
 		t.Fatal(err)
 	}
 	direct, dch := vcAsker(t, setup, v)

@@ -2077,6 +2077,12 @@ func extractHighTCFromMessage(msg *ConsensusMsg) *TimeoutCertificate {
 // have missed. Runs before the view-gated buffering in processMessage so the
 // jump happens even for far-future messages. Safety is unaffected: advancing
 // views never violates the voting rule.
+//
+// Nothing is taken from a rejected carrier: the TC is used only once the
+// carrier itself passes its own checks (verifyTCCarrier: view bound,
+// member sender, signature). Both checks run only for a TC that would be
+// acted on (it advances the view or is above the held TC), so the common
+// case, a carrier repeating the TC already held, costs no pairing.
 func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	tc := extractHighTCFromMessage(msg)
 	if tc == nil || tc.View == 0 || !certViewValid(tc.View) {
@@ -2085,15 +2091,21 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 
 	currentView := e.roundState.CurrentView()
 	targetView := e.viewAfterTC(tc.View)
+	if targetView <= currentView {
+		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
+			return nil // not higher: UpdateHighestTC would ignore it
+		}
+	}
+	if err := e.verifyTCCarrier(msg); err != nil {
+		log.Debug("ignoring piggybacked TC: carrier rejected", "tcView", tc.View, "err", err)
+		return nil
+	}
 
 	// Nothing to gain if the TC doesn't move us forward. Still record it (if
 	// higher than what we hold) so we keep re-propagating the freshest TC,
 	// but only once it verifies: the highest TC is re-sent as HighTC and
 	// journalled as EntryTC, and an unverified certificate is neither.
 	if targetView <= currentView {
-		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
-			return nil // not higher: UpdateHighestTC would ignore it
-		}
 		if err := e.verifySyncInfoTC(tc); err != nil {
 			log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
 			return nil
@@ -2111,6 +2123,54 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	log.Info("SyncInfo TC view jump: catching up to network",
 		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
 	return e.syncInfoTCJump(tc, targetView)
+}
+
+// verifyTCCarrier runs the carrier's own checks before its piggybacked TC
+// is used: the carrier's view is within the bound (non-zero, not 2^64-1),
+// its sender is a member of the set for that view (the genesis set on
+// profile 1) and its signature verifies over the carrier's signing message
+// in this chain's domain. Caller must hold e.mu.
+func (e *ConsensusEngine) verifyTCCarrier(msg *ConsensusMsg) error {
+	var (
+		view   ViewNumber
+		signer ValidatorIndex
+		sig    []byte
+		signed func() []byte
+	)
+	switch p := msg.Payload.(type) {
+	case *Vote:
+		view, signer, sig = p.View, p.Voter, p.Signature
+		signed = func() []byte { return e.voteSigningMessage(p.View, p.BlockHash) }
+	case *CommitVote:
+		view, signer, sig = p.View, p.Voter, p.Signature
+		signed = func() []byte { return e.commitSigningMessage(p.View, p.BlockHash) }
+	case *TimeoutMessage:
+		view, signer, sig = p.View, p.Sender, p.Signature
+		signed = func() []byte { return e.timeoutSigningMessage(p.View) }
+	default:
+		return errors.New("not a TC carrier")
+	}
+	if view == 0 || !certViewValid(view) {
+		return fmt.Errorf("carrier view %d out of bounds", view)
+	}
+	if len(sig) == 0 {
+		return errors.New("carrier unsigned")
+	}
+	vs := e.p1Set
+	if vs == nil {
+		vs = e.validatorSetForView(view)
+	}
+	if vs == nil {
+		return errors.New("no validator set for the carrier view")
+	}
+	pk, err := vs.GetPublicKey(signer)
+	if err != nil {
+		return fmt.Errorf("carrier sender %d: %w", signer, err)
+	}
+	if !VerifyBLSSignature(sig, pk, signed()) {
+		return &InvalidSignatureError{View: view, ValidatorIndex: signer}
+	}
+	return nil
 }
 
 // verifySyncInfoTC verifies a TC that arrived without a signed carrier

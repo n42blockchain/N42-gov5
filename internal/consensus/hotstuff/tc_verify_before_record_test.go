@@ -10,7 +10,6 @@
 package hotstuff
 
 import (
-	"bytes"
 	"context"
 	"testing"
 
@@ -105,12 +104,15 @@ func tcvInvalid(t *testing.T, setup *testSetup, e *ConsensusEngine, p1 bool) map
 }
 
 // tcvCarriers wraps tc as the HighTC of a vote, a commit vote and a timeout
-// for the node's view.
+// for the node's view, each validly signed by member 1, so only the TC
+// decides.
 func tcvCarriers(setup *testSetup, e *ConsensusEngine, tc *TimeoutCertificate) map[string]ConsensusMsg {
-	junk := bytes.Repeat([]byte{0x01}, 96)
+	h := types.Hash{0xAB}
+	voteSig := setup.keys[1].Sign(e.voteSigningMessage(tcvAtView, h)).Marshal()
+	commitSig := setup.keys[1].Sign(e.commitSigningMessage(tcvAtView, h)).Marshal()
 	return map[string]ConsensusMsg{
-		"vote":       {Type: MsgVote, Payload: &Vote{View: tcvAtView, BlockHash: types.Hash{0xAB}, Voter: 1, Signature: junk, HighTC: tc}},
-		"commitvote": {Type: MsgCommitVote, Payload: &CommitVote{View: tcvAtView, BlockHash: types.Hash{0xAB}, Voter: 1, Signature: junk, HighTC: tc}},
+		"vote":       {Type: MsgVote, Payload: &Vote{View: tcvAtView, BlockHash: h, Voter: 1, Signature: voteSig, HighTC: tc}},
+		"commitvote": {Type: MsgCommitVote, Payload: &CommitVote{View: tcvAtView, BlockHash: h, Voter: 1, Signature: commitSig, HighTC: tc}},
 		"timeout": {Type: MsgTimeout, Payload: &TimeoutMessage{View: tcvAtView, HighQC: GenesisQC(), Sender: 1,
 			Signature: setup.keys[1].Sign(e.timeoutSigningMessage(tcvAtView)).Marshal(), HighTC: tc}},
 	}
