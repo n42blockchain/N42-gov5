@@ -61,8 +61,11 @@ liveness/consistency gaps, accepted as they are:
   proposal.** A restarted leader bound to a block `h` in its start view (journalled proposal, else seal
   reservation) now re-pushes `h` and re-proposes it through the normal propose path (same signature) when it
   holds `h` and `h` is still proposable; otherwise it sends Timeout(v) at once
-  (`AnnounceStartViewWith`, `restart_repropose.go`). Peers that already voted for `h` before the crash do not
-  vote again, so the re-proposal helps only peers that missed it.
+  (`AnnounceStartViewWith`, `restart_repropose.go`). Only the binding the journal restored counts: a block
+  this process proposes or reserves after the start is left to the propose path. A restored reservation for a
+  later view also sends Timeout(v) at once. The caught-up report of a bound leader takes the same path, and
+  whichever of the two runs first acts. Votes go only to the leader, and a peer that voted for `h` before the
+  crash re-sends its vote only with its own Timeout, so the re-proposal mainly helps peers that missed it.
 
 ## Log events on HotStuff / profile 1 are announced at commit (2026-12-06)
 
