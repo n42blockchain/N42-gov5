@@ -25,8 +25,9 @@ import (
 )
 
 var (
-	_ hotstuff.ConsensusMsgNetwork     = (*hotstuffP2PAdapter)(nil)
-	_ hotstuff.ConsensusMsgPeerLimiter = (*hotstuffP2PAdapter)(nil)
+	_ hotstuff.ConsensusMsgNetwork        = (*hotstuffP2PAdapter)(nil)
+	_ hotstuff.ConsensusMsgPeerLimiter    = (*hotstuffP2PAdapter)(nil)
+	_ hotstuff.ConsensusMsgSupportChecker = (*hotstuffP2PAdapter)(nil)
 )
 
 // consensusMsgServeDeadline bounds one served request.
@@ -83,6 +84,29 @@ func (a *hotstuffP2PAdapter) ConsensusMsgPeers() []peer.ID {
 	return a.ConnectedPeers()
 }
 
+// classifyConsensusMsgNegotiation marks a stream-negotiation failure that
+// means "the peer does not speak the protocol" with
+// hotstuff.ErrConsensusMsgUnsupported; a timeout, a cancelled context or a
+// dial failure is returned as is.
+func classifyConsensusMsgNegotiation(err error) error {
+	var ns multistream.ErrNotSupported[protocol.ID]
+	if errors.As(err, &ns) || errors.Is(err, multistream.ErrNoProtocols) {
+		return fmt.Errorf("%w: %w", hotstuff.ErrConsensusMsgUnsupported, err)
+	}
+	return err
+}
+
+// ConsensusMsgSupported reports whether the peerstore (identify) lists the
+// protocol for pid.
+func (a *hotstuffP2PAdapter) ConsensusMsgSupported(pid peer.ID) bool {
+	h := a.Host()
+	if h == nil {
+		return false
+	}
+	got, err := h.Peerstore().SupportsProtocols(pid, a.consensusMsgProtocol())
+	return err == nil && len(got) > 0
+}
+
 // SendConsensusMsg sends one envelope to pid on its own stream and returns
 // the answer byte.
 func (a *hotstuffP2PAdapter) SendConsensusMsg(ctx context.Context, pid peer.ID, envelope []byte, timeout time.Duration) (byte, error) {
@@ -94,12 +118,7 @@ func (a *hotstuffP2PAdapter) SendConsensusMsg(ctx context.Context, pid peer.ID, 
 	defer cancel()
 	stream, err := h.NewStream(ctx, pid, a.consensusMsgProtocol())
 	if err != nil {
-		var ns multistream.ErrNotSupported[protocol.ID]
-		if errors.As(err, &ns) || errors.Is(err, multistream.ErrNoProtocols) {
-			// Not negotiated: a peer without the protocol.
-			return 0, fmt.Errorf("%w: %w", hotstuff.ErrConsensusMsgUnsupported, err)
-		}
-		return 0, err
+		return 0, classifyConsensusMsgNegotiation(err)
 	}
 	defer stream.Close()
 	if d, ok := ctx.Deadline(); ok {
