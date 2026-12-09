@@ -622,7 +622,20 @@ func (em *EpochManager) CurrentEpochInfo() (uint64, []ValidatorInfo, uint32, boo
 // set (observed as a "signers bitmap length mismatch" that stalls the chain). The
 // outgoing set is retained as prevSet so size-matching still resolves certificates
 // from just before the last change.
-func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInfo, f uint32) {
+//
+// A pinned set (SetFixedSet, profile 1) is never replaced: a record that
+// differs from it is refused with ErrProfile1PersistedSet, and an identical
+// one changes nothing (not even the epoch, which on profile 1 comes only
+// from the recovered view via SeedCurrentEpoch). The caller must handle
+// the error.
+func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInfo, f uint32) error {
+	if em.fixedSet {
+		if diff := validatorSetDiff(em.currentSet, validators, f); diff != "" {
+			log.Warn("Refused to restore a validator set: the validator set is fixed (profile 1)", "epoch", epoch, "diff", diff)
+			return fmt.Errorf("%w: restore of epoch %d: %s", ErrProfile1PersistedSet, epoch, diff)
+		}
+		return nil
+	}
 	newSet := NewValidatorSet(validators, f)
 	if em.currentSet != nil && em.currentSet.Len() != newSet.Len() {
 		em.prevSet = em.currentSet
@@ -630,6 +643,7 @@ func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInf
 	em.currentSet = newSet
 	em.currentEpoch = epoch
 	em.setSinceEpoch = epoch
+	return nil
 }
 
 // PeekNextSet returns the staged next-epoch validator set without activating it

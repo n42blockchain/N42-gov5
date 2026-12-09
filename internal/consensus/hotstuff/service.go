@@ -1911,7 +1911,9 @@ func (s *Service) recoverEpochState() error {
 		}
 	}
 	if aOk && len(aVals) > 0 {
-		ce.RestoreValidatorSet(aEpoch, aVals, aF)
+		if err := ce.RestoreValidatorSet(aEpoch, aVals, aF); err != nil {
+			return err
+		}
 	}
 	if len(sVals) > 0 {
 		ce.RestoreStagedSet(sVals, sF)

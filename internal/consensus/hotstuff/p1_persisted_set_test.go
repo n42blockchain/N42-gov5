@@ -149,9 +149,11 @@ func TestProfile1PersistedIdenticalSetAccepted(t *testing.T) {
 	if msg := profile1AssertGenesisSet(h, setup); msg != "" {
 		t.Fatal(msg)
 	}
+	// The record's epoch is not taken over: on profile 1 the epoch comes
+	// only from the recovered view (SeedCurrentEpoch).
 	epoch, _, _, _ := h.Engine().CurrentEpochInfoSafe()
-	if epoch != 2 {
-		t.Fatalf("active epoch = %d, want 2", epoch)
+	if epoch != 0 {
+		t.Fatalf("active epoch = %d, want 0 (record epoch 2 not trusted)", epoch)
 	}
 	// The fixed set still refuses to stage, even the identical set.
 	if _, _, _, staged := h.Engine().StagedEpochInfoSafe(); staged {
