@@ -81,11 +81,17 @@ func (e *ConsensusEngine) profile1PersistedSetError(kind string, epoch uint64, v
 	return nil
 }
 
-// publicKeyBytes is the serialized key, nil for a missing key.
-func publicKeyBytes(pk interface{ Marshal() []byte }) []byte {
+// publicKeyBytes is the serialized key, nil for a missing key: a nil
+// interface, or a typed nil whose Marshal returns nil or panics.
+func publicKeyBytes(pk interface{ Marshal() []byte }) (out []byte) {
 	if pk == nil {
 		return nil
 	}
+	defer func() {
+		if recover() != nil {
+			out = nil
+		}
+	}()
 	return pk.Marshal()
 }
 
