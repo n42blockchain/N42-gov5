@@ -30,28 +30,36 @@ is needed; the only effect is that those inputs are no longer rejected:
 Also `SetFromHex` now leaves the receiver untouched on error (v1.2.3 zeroed it);
 every caller checks the error.
 
-## Strings that now print decimal
+## Explicit String() calls keep their hex text
 
-Explicit `String()` calls on `*uint256.Int` in about 100 places print decimal
-instead of 0x hex:
+Every explicit `String()` call on a `uint256.Int` / `*uint256.Int` in non-test
+code (95 call sites in 67 lines, found with a go/types sweep) was changed to
+`Hex()`, so the text is byte-identical to v1.2.3, where `String()` was
+`return z.Hex()` (so "0x0" for zero). Affected: error texts (RPC gas price
+ceiling in `internal/api`, deferred-includable cost, bundler balance, agent
+wallet policy, block-number prefixes in `internal/blockchain*.go`), log fields
+(`internal/mev`, `internal/consensus`, `internal/vm`, ...), debug dumps
+(`lib/trie`, `lib/commitment`, `modules/state`) and the `cmd/` probe tools.
+`TestCheckTxFeeErrorTextIsHex` pins the RPC error text. A new explicit
+`String()` on a uint256 value would print decimal; use `.Hex()` or `.Dec()`
+deliberately (there is no in-tree type-checked guard; the sweep needs
+`golang.org/x/tools/go/packages`, which is only an indirect dependency).
 
-- CLI tools under `cmd/` (51 sites): `body-cmp` (25), `headerc-bodyc-probe` (8),
-  `qs-canon-probe`, `snapshot-verify`, `n42-snapshot-verify`, `dump-tx`,
-  `acct-probe` and a few single-site probes.
-- Log and error strings (about 44 sites): `internal/mev`, `internal/ai`,
-  `internal/vm`, `internal/consensus`, `internal/api`, `internal/bundler`,
-  `internal/datc`, `internal/replay`, block-import and reorg audit logs in
-  `internal/blockchain*.go`, `lib/trie`, `lib/commitment`, `modules/state`,
-  `contracts/deposit`.
-- JSON-format logs: the logrus JSON formatter (`log/root.go`) renders a
-  `*uint256.Int` field as decimal.
+`fmt` verbs are unchanged: `%v %s %d %x %X %#x %q %+v`, `Sprint`, `Println` and
+structs holding a `uint256.Int` print the same under both versions, because
+`*Int.Format` delegates to `big.Int` in both (checked with a program built
+against each version). Only `String()`, `MarshalText` and `MarshalJSON` changed.
 
-`fmt` verbs (`%v %s %d %x`) on `*uint256.Int` are unchanged (it implements
-`fmt.Formatter` in both versions).
+What still differs after this change:
 
-No program may parse these strings; no script in `scripts/` does. Tooling that
-needs a machine-readable quantity must use the RPC (hex) or an explicit
-`.Hex()` / `.Dec()`.
+- Nothing from explicit calls.
+- Log fields that carry a `*uint256.Int` directly (`log.Info(msg, "k", v)`,
+  about 78 arguments, mainly `internal/blockchain.go`, `internal/txspool`,
+  `internal/sync/initialsync`) go through `%v` in the text/pretty formatters
+  (unchanged), but the logrus `JSONFormatter` (`log/root.go`) marshals them with
+  `MarshalJSON`, which is decimal now. Log output only; no program parses it.
+- `MarshalText` / `MarshalJSON` of a bare `uint256.Int` anywhere else: none
+  found in RPC results (`internal/rpcjsoncheck` guards this).
 
 ## JS tracers
 
