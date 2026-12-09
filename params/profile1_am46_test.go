@@ -9,8 +9,10 @@ import (
 )
 
 // AM46VectorsSHA256 pins the n42-rs AM46 vectors file this client checks
-// (n42-rs main 7326895c9, crates/n42/h2-consensus/testdata/profile1/AM46).
-const AM46VectorsSHA256 = "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3"
+// (n42-rs 2b1301613, crates/n42/h2-consensus/testdata/profile1/AM46): AM46's
+// values plus AM46a's (am46aMarginMs / am46aDeadlineMs / am46aTerm on the
+// anchor rows, and the am46a section).
+const AM46VectorsSHA256 = "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad"
 
 // AM46Vectors is the AM46 vectors file as this client reads it.
 type AM46Vectors struct {
@@ -37,6 +39,9 @@ type AM46Vectors struct {
 		AnchorMs         uint64  `json:"anchorMs"`
 		TimeoutMs        uint64  `json:"timeoutMs"`
 		DeadlineMs       uint64  `json:"deadlineMs"`
+		AM46aMarginMs    *uint64 `json:"am46aMarginMs"`
+		AM46aDeadlineMs  *uint64 `json:"am46aDeadlineMs"`
+		AM46aTerm        *string `json:"am46aTerm"`
 	} `json:"anchorRows"`
 	Derivation []struct {
 		Name                string `json:"name"`
@@ -64,6 +69,38 @@ type AM46Vectors struct {
 		DeadlineMs        uint64 `json:"deadlineMs"`
 		AnchoredWouldBeMs uint64 `json:"anchoredWouldBeMs"`
 	} `json:"unanchoredArms"`
+	AM46a struct {
+		Rows []struct {
+			Shape           string `json:"shape"`
+			Entry           string `json:"entry"`
+			BlockIntervalMs uint64 `json:"blockIntervalMs"`
+			BaseTimeoutMs   uint64 `json:"baseTimeoutMs"`
+			MaxTimeoutMs    uint64 `json:"maxTimeoutMs"`
+			N               int    `json:"n"`
+			G               uint32 `json:"g"`
+			ParentTime      uint64 `json:"parentTime"`
+			EntryMs         uint64 `json:"entryMs"`
+			C               uint32 `json:"c"`
+			AnchorMs        uint64 `json:"anchorMs"`
+			TimeoutMs       uint64 `json:"timeoutMs"`
+			MarginMs        uint64 `json:"marginMs"`
+			DeadlineMs      uint64 `json:"deadlineMs"`
+			Term            string `json:"term"`
+			AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
+		} `json:"rows"`
+		Restart []struct {
+			Shape           string `json:"shape"`
+			Entry           string `json:"entry"`
+			BlockIntervalMs uint64 `json:"blockIntervalMs"`
+			BaseTimeoutMs   uint64 `json:"baseTimeoutMs"`
+			ParentTime      uint64 `json:"parentTime"`
+			RestartMs       uint64 `json:"restartMs"`
+			AnchorMs        uint64 `json:"anchorMs"`
+			MarginMs        uint64 `json:"marginMs"`
+			DeadlineMs      uint64 `json:"deadlineMs"`
+			AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
+		} `json:"restart"`
+	} `json:"am46a"`
 }
 
 func loadAM46Vectors(t *testing.T) *AM46Vectors {
@@ -82,6 +119,9 @@ func loadAM46Vectors(t *testing.T) *AM46Vectors {
 	}
 	if v.Vector != "AM46" || len(v.AnchorRows) != 17 || len(v.Derivation) == 0 || len(v.Restart) == 0 || len(v.UnanchoredArms) == 0 {
 		t.Fatalf("unexpected vectors file: %q, %d anchor rows", v.Vector, len(v.AnchorRows))
+	}
+	if len(v.AM46a.Rows) != 75 || len(v.AM46a.Restart) != 15 {
+		t.Fatalf("unexpected AM46a section: %d rows (want 75), %d restart (want 15)", len(v.AM46a.Rows), len(v.AM46a.Restart))
 	}
 	return &v
 }
@@ -157,5 +197,63 @@ func TestProfile1AM46DerivationVectors(t *testing.T) {
 		if b != r.EffectiveBaseMs || m != r.EffectiveMaxMs {
 			t.Errorf("%s: (%d,%d), want (%d,%d)", r.Name, b, m, r.EffectiveBaseMs, r.EffectiveMaxMs)
 		}
+	}
+}
+
+// TestProfile1AM46aVectors checks AM46a's values in the file against
+// Profile1MarginMs / Profile1AM46aDeadlineMs: the 17 anchor rows (with the
+// constants' base_eff), the 75 rows of the am46a section (their own timers,
+// anchor and timeout(c) recomputed) and its 15 restart rows (c = 0).
+func TestProfile1AM46aVectors(t *testing.T) {
+	v := loadAM46Vectors(t)
+	g := v.Constants.GenesisTime
+	anchorRows := 0
+	for _, r := range v.AnchorRows {
+		if r.AM46aMarginMs == nil || r.AM46aDeadlineMs == nil || r.AM46aTerm == nil {
+			t.Errorf("row %d %s: AM46a values missing", r.Row, r.Name)
+			continue
+		}
+		d, m, term := Profile1AM46aDeadlineMs(r.EntryMs, r.AnchorMs, r.TimeoutMs, r.BlockIntervalMs, v.Constants.EffectiveBaseMs)
+		if m != *r.AM46aMarginMs || d != *r.AM46aDeadlineMs || term != *r.AM46aTerm {
+			t.Errorf("row %d %s: (m %d, deadline %d, %s), want (%d, %d, %s)", r.Row, r.Name, m, d, term,
+				*r.AM46aMarginMs, *r.AM46aDeadlineMs, *r.AM46aTerm)
+		}
+		anchorRows++
+	}
+	rows := 0
+	for i, r := range v.AM46a.Rows {
+		name := r.Shape + "/" + r.Entry
+		if a := Profile1ViewAnchorMs(g, r.BlockIntervalMs, r.ParentTime, r.EntryMs); a != r.AnchorMs {
+			t.Errorf("am46a row %d %s c=%d: anchor %d, want %d", i, name, r.C, a, r.AnchorMs)
+		}
+		baseEff, maxEff := Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, r.MaxTimeoutMs, r.BlockIntervalMs)
+		if tMs := min(baseEff<<min(r.C/r.G, 40), maxEff); tMs != r.TimeoutMs {
+			t.Errorf("am46a row %d %s c=%d: timeout %d, want %d", i, name, r.C, tMs, r.TimeoutMs)
+		}
+		d, m, term := Profile1AM46aDeadlineMs(r.EntryMs, r.AnchorMs, r.TimeoutMs, r.BlockIntervalMs, baseEff)
+		if m != r.MarginMs || d != r.DeadlineMs || term != r.Term {
+			t.Errorf("am46a row %d %s c=%d: (m %d, deadline %d, %s), want (%d, %d, %s)", i, name, r.C, m, d, term,
+				r.MarginMs, r.DeadlineMs, r.Term)
+		}
+		if r.AM46DeadlineMs != r.AnchorMs+r.TimeoutMs {
+			t.Errorf("am46a row %d %s: am46DeadlineMs %d != anchor + timeout", i, name, r.AM46DeadlineMs)
+		}
+		rows++
+	}
+	restarts := 0
+	for i, r := range v.AM46a.Restart {
+		name := r.Shape + "/" + r.Entry
+		if a := Profile1ViewAnchorMs(g, r.BlockIntervalMs, r.ParentTime, r.RestartMs); a != r.AnchorMs {
+			t.Errorf("am46a restart %d %s: anchor %d, want %d", i, name, a, r.AnchorMs)
+		}
+		baseEff, _ := Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, 0, r.BlockIntervalMs)
+		d, m, _ := Profile1AM46aDeadlineMs(r.RestartMs, r.AnchorMs, baseEff, r.BlockIntervalMs, baseEff)
+		if m != r.MarginMs || d != r.DeadlineMs {
+			t.Errorf("am46a restart %d %s: (m %d, deadline %d), want (%d, %d)", i, name, m, d, r.MarginMs, r.DeadlineMs)
+		}
+		restarts++
+	}
+	if anchorRows != 17 || rows != 75 || restarts != 15 {
+		t.Fatalf("checked %d anchor rows, %d am46a rows, %d restart rows; want 17, 75, 15", anchorRows, rows, restarts)
 	}
 }

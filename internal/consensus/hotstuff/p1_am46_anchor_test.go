@@ -26,7 +26,7 @@ import (
 )
 
 // am46VectorsSHA256 is params.AM46VectorsSHA256 (a test constant there).
-const am46VectorsSHA256 = "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3"
+const am46VectorsSHA256 = "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad"
 
 type am46Vectors struct {
 	Constants struct {
