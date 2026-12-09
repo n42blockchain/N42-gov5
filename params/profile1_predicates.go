@@ -67,8 +67,9 @@ func (c *ChainConfig) HotStuffRotateOnTimeout() (on bool, fromView uint64) {
 
 // HotStuffTimeoutsMs returns the pacemaker's base and maximum view timeouts
 // in milliseconds (A16). Under Profile 1 these are the effective values
-// derived from the genesis baseTimeoutMs/maxTimeoutMs and blockIntervalMs
-// (Profile1EffectiveTimeoutsMs); otherwise the legacy baseTimeout/maxTimeout.
+// derived from the genesis baseTimeoutMs/maxTimeoutMs
+// (Profile1EffectiveTimeoutsMs, AM45 as amended by AM46); otherwise the
+// legacy baseTimeout/maxTimeout.
 func (c *ChainConfig) HotStuffTimeoutsMs() (base, max uint64) {
 	if c == nil || c.HotStuff == nil {
 		return 0, 0
@@ -80,22 +81,22 @@ func (c *ChainConfig) HotStuffTimeoutsMs() (base, max uint64) {
 }
 
 // Profile1EffectiveTimeoutsMs derives the Profile-1 view timer from the
-// genesis values (chain-94 timer ruling, 2026-12-06):
+// genesis values (AM45 as amended by AM46, slot-anchored view timer):
 //
-//	base_eff = max(baseTimeoutMs, ceil(3*I/2))
-//	max_eff  = max(maxTimeoutMs, 5*base_eff)
+//	base_eff = baseTimeoutMs
+//	max_eff  = max(maxTimeoutMs, sat(5*base_eff))
 //
-// with I = blockIntervalMs. A leader may not propose before parent.time + I,
-// so a base at or below I times out the first view of every tenure; the
-// floor keeps the timer above the pacing with margin. The genesis bytes,
-// the configDigest and the genesis hash are unchanged; every member
-// computes the same values. Arithmetic saturates at the uint64 maximum.
+// AM45 lifted base_eff to max(base, ceil(3I/2)), I = blockIntervalMs, so the
+// timer armed at view entry also covered the wait for the leader's slot.
+// AM46 moves that wait into the anchor (Profile1ViewAnchorMs): the first
+// timer of a view runs from the slot start, so the base no longer has to
+// exceed I and the lift is dropped. intervalMs is kept in the signature for
+// the callers; it no longer changes the result. The genesis bytes, the
+// configDigest and the genesis hash are unchanged; every member computes the
+// same values. 5*base_eff is exact and saturates at the uint64 maximum.
 func Profile1EffectiveTimeoutsMs(baseMs, maxMs, intervalMs uint64) (baseEff, maxEff uint64) {
-	floor := satAdd(intervalMs, intervalMs/2+intervalMs%2) // ceil(3I/2) = I + ceil(I/2)
+	_ = intervalMs // AM46: no base lift
 	baseEff = baseMs
-	if floor > baseEff {
-		baseEff = floor
-	}
 	five := satMul5(baseEff)
 	maxEff = maxMs
 	if five > maxEff {
