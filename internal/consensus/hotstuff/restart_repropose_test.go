@@ -484,3 +484,57 @@ func TestRestartLeaderNoRepushAfterGivingUp(t *testing.T) {
 		t.Fatalf("proposed: %+v", ps)
 	}
 }
+
+// A block this process reserved at the push gate after the start, not yet
+// proposed: the start announcement leaves it to the propose path (no
+// Timeout), and the proposal still goes out.
+func TestRestartLeaderLiveReservationNotTimedOut(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := reproposeView
+	h := types.Hash{0xC4}
+	e, out := p1LeaderAt(t, setup, v, 1)
+	if r := e.ReserveSealedBlock(v, h); r != "" {
+		t.Fatalf("push gate refused: %q", r)
+	}
+	sent, repropose, err := e.AnnounceStartViewWith(v, nil)
+	if err != nil || sent || repropose {
+		t.Fatalf("AnnounceStartViewWith = %v, %v, %v; want nothing", sent, repropose, err)
+	}
+	e.noteProfile1HeaderView(h, v)
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
+		t.Fatal(err)
+	}
+	outs := drainOutputs(out)
+	if n := countOutputs(outs, OutputBroadcast, MsgTimeout); n != 0 {
+		t.Fatalf("%d Timeouts on a live reservation", n)
+	}
+	if ps := reproposeProposals(outs); len(ps) != 1 || ps[0].BlockHash != h {
+		t.Fatalf("live block not proposed: %+v", ps)
+	}
+}
+
+// A caught-up report between the re-proposal decision and the proposal
+// itself does not time the view out.
+func TestRestartLeaderCaughtUpBeforeReproposalLands(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := reproposeView
+	h := types.Hash{0xC5}
+	e, out := p1LeaderAt(t, setup, v, 1)
+	e.RestoreSealReservation(v, h)
+	if _, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v}); err != nil || !repropose {
+		t.Fatalf("no re-proposal: %v", err)
+	}
+	if err := e.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
+		t.Fatal(err)
+	}
+	outs := drainOutputs(out)
+	if n := countOutputs(outs, OutputBroadcast, MsgTimeout); n != 0 {
+		t.Fatalf("%d Timeouts", n)
+	}
+	if ps := reproposeProposals(outs); len(ps) != 1 || ps[0].BlockHash != h {
+		t.Fatalf("re-proposal lost: %+v", ps)
+	}
+}
