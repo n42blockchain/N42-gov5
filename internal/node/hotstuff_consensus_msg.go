@@ -11,11 +11,13 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/multiformats/go-multistream"
 
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/p2p"
@@ -92,7 +94,12 @@ func (a *hotstuffP2PAdapter) SendConsensusMsg(ctx context.Context, pid peer.ID, 
 	defer cancel()
 	stream, err := h.NewStream(ctx, pid, a.consensusMsgProtocol())
 	if err != nil {
-		return 0, err // not negotiated: a peer without the protocol
+		var ns multistream.ErrNotSupported[protocol.ID]
+		if errors.As(err, &ns) || errors.Is(err, multistream.ErrNoProtocols) {
+			// Not negotiated: a peer without the protocol.
+			return 0, fmt.Errorf("%w: %w", hotstuff.ErrConsensusMsgUnsupported, err)
+		}
+		return 0, err
 	}
 	defer stream.Close()
 	if d, ok := ctx.Deadline(); ok {

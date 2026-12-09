@@ -6,6 +6,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ func TestHotstuffAdapterConsensusMsgLive(t *testing.T) {
 	// Before b serves: no protocol, an error.
 	if _, err := a.SendConsensusMsg(ctx, b.Host().ID(), []byte("x"), 2*time.Second); err == nil {
 		t.Fatal("send to a peer without the protocol succeeded")
+	} else if !errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+		t.Fatalf("negotiation failure not marked unsupported: %v", err)
 	}
 
 	got := make(chan []byte, 1)
