@@ -810,6 +810,14 @@ type futureMsg struct {
 // exactly: the genesis set on profile 1, the current set within the
 // current epoch (or without epochs), the staged set in the next epoch.
 // Nil otherwise. Caller must hold e.mu.
+//
+// Known gap (review of 1299863b, finding 2): with epochs on and no next
+// set staged (the usual no-reconfiguration case) a next-epoch view gets
+// nil, so honest messages for the first views after the boundary go to
+// the unverified bucket, where forged ones at the same view can push them
+// out. It only hurts a node behind at the boundary, which recovers on a
+// timeout or a QC; carrying the current set forward when nothing is
+// staged would close it.
 func (e *ConsensusEngine) futureMsgSetLocked(view ViewNumber) *ValidatorSet {
 	if e.p1Set != nil {
 		return e.p1Set
@@ -885,18 +893,30 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		e.appendFutureMsg(entry, func(fm futureMsg) bool { return !fm.verified }, MaxFutureUnverified)
 		return
 	}
+	// A replayed copy of a member's genuine message is dropped before the
+	// count, so replays cannot use up the member's slots. At the cap the
+	// victim is the sender's highest-view entry, a non-Proposal one on a
+	// tie; a buffered Proposal is never evicted by another message of the
+	// sender at the same view.
+	hash := futureMsgHash(msg)
 	held, highIdx := 0, -1
 	for i, fm := range e.futureMsgBuffer {
 		if !fm.verified || fm.sender != sender {
 			continue
 		}
+		if fm.view == view && fm.msg.Type == msg.Type && futureMsgHash(fm.msg) == hash {
+			log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
+			return
+		}
 		held++
-		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view {
+		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view ||
+			(fm.view == e.futureMsgBuffer[highIdx].view && e.futureMsgBuffer[highIdx].msg.Type == MsgProposal) {
 			highIdx = i
 		}
 	}
 	if held >= MaxFutureMessagesPerSender {
-		if view > e.futureMsgBuffer[highIdx].view {
+		victim := e.futureMsgBuffer[highIdx]
+		if view > victim.view || (view == victim.view && victim.msg.Type == MsgProposal && msg.Type != MsgProposal) {
 			log.Debug("hotstuff: future message dropped, sender at its buffer cap",
 				"sender", sender, "view", view, "held", held)
 			return
@@ -906,6 +926,22 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		return
 	}
 	e.appendFutureMsg(entry, func(fm futureMsg) bool { return fm.verified }, MaxFutureMessages)
+}
+
+// futureMsgHash is the block hash a future message is about (zero for a
+// Timeout), part of the duplicate key (type, view, sender, hash).
+func futureMsgHash(msg ConsensusMsg) types.Hash {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return p.BlockHash
+	case *Vote:
+		return p.BlockHash
+	case *CommitVote:
+		return p.BlockHash
+	case *PrepareQCMsg:
+		return p.BlockHash
+	}
+	return types.Hash{}
 }
 
 // appendFutureMsg appends entry to the future buffer, first evicting the

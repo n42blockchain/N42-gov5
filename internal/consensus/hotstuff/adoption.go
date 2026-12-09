@@ -205,7 +205,12 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	// takes the max). A commit already reported (Decide: onEntered emitted
 	// OutputBlockCommitted, which a consumer may have read) is kept: the
 	// committed QC stays monotone and only the lock, view-entry and c roll
-	// back.
+	// back. A Decide retried after this unwind emits OutputBlockCommitted
+	// again for the same commit (review of 1299863b, finding 4), so the
+	// consumer must accept duplicates: service.go's handler is idempotent
+	// per hash (observe, anchor, canonical head and state persist rewrite
+	// the same values, MarkCommitted is guarded by HasPendingChanges); only
+	// the blocks-committed counter metric counts it twice.
 	committed := false
 	unwind := func(err error) (bool, error) {
 		if e.roundState.CurrentView() == from {
