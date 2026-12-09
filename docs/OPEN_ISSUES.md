@@ -36,12 +36,15 @@ height, and the hash is already committed. Recorded, no change.
 ## AM42 consensus_msg sender: per-peer back-off (2026-12-08, fixed on feat/am42-sender-backoff)
 
 Fixed. `Service.sendConsensusMsgDirect` now filters peers through `consensusMsgSendState`
-(`consensus_msg_backoff.go`, own mutex, entries only for currently listed peers). A send that fails stream
-negotiation (the adapter wraps `multistream.ErrNotSupported` / `ErrNoProtocols` with
-`hotstuff.ErrConsensusMsgUnsupported`) stops sends to that peer until it leaves the peer list and returns. Three
-consecutive unanswered sends (timeout, reset, read failure) back the peer off 30 s, doubling per failed probe up
-to 4 min; one probe goes out after the back-off, and any answer byte resets the counter. Skips are counted in
-`hotstuff_consensus_msg_skipped_total`.
+(`consensus_msg_backoff.go`, own mutex, entries only for currently listed peers; a late outcome for a pruned
+entry is dropped). A send that fails stream negotiation (the adapter wraps `multistream.ErrNotSupported` /
+`ErrNoProtocols` with `hotstuff.ErrConsensusMsgUnsupported`; timeouts and cancelled contexts are not) marks the
+peer unsupported for 4 min, then one probe follows (a second "na" re-marks it). The mark is cleared at once when
+the transport's optional `ConsensusMsgSupported` (peerstore `SupportsProtocols`) reports the protocol, or when
+the peer leaves the list. Three consecutive unanswered sends (timeout, reset, read failure) back the peer off
+30 s, doubling per failed probe up to 4 min; only the probe's own outcome clears the probing flag or doubles the
+period, and any answer byte resets the peer. Metrics: `hotstuff_consensus_msg_skipped_total{reason}`
+(unsupported, backoff, probing) and `hotstuff_consensus_msg_send_failed_total{reason}` (unsupported, other).
 
 Fixed in the same review: the pairing runs outside the engine mutex (C1); an rpc-delivered Timeout no longer
 stops gossip forwarding (C2); the rpc path does not learn a validator to peer mapping (a replayed old Timeout
