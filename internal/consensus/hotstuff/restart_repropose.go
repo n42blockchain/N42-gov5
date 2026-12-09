@@ -152,38 +152,40 @@ func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartView
 // settleStartViewReproposalLocked re-takes, at the moment it is acted on,
 // the decision AnnounceStartViewWith made to re-propose held in view: the
 // engine lock was released in between, and a QC, a TC, a Timeout HighQC or
-// this member's own Timeout may have moved things since. It reports whether
-// the re-proposal may still go ahead:
+// this member's own Timeout may have moved things since. ok reports whether
+// the re-proposal may still go ahead, timedOut whether Timeout(view) was
+// sent instead:
 //   - view no longer current, or this member timed out in it, or it is no
-//     longer waiting for a proposal there: false, nothing is sent (never a
-//     block in a later view);
+//     longer waiting for a proposal there: false, false, nothing is sent
+//     (never a block in a later view);
 //   - the bound block is no longer proposable (restartReproposalRefusedLocked:
 //     the lock or its block moved so the block's parent is no longer the
 //     lock's block, the lock reached the header view, a production refusal):
-//     false, and Timeout(view) is sent;
-//   - otherwise true.
+//     false, true, and Timeout(view) is sent (timedOut stays true when the
+//     send fails: the Timeout may already be signed);
+//   - otherwise true, false.
 //
 // It never builds or signs a block. Caller must hold e.mu.
-func (e *ConsensusEngine) settleStartViewReproposalLocked(view ViewNumber, held *StartViewBlock) (bool, error) {
+func (e *ConsensusEngine) settleStartViewReproposalLocked(view ViewNumber, held *StartViewBlock) (ok, timedOut bool, err error) {
 	if !e.isMember() || e.roundState.CurrentView() != view || e.roundState.TimedOutInView(view) ||
 		e.roundState.Phase() != PhaseWaitingForProposal {
-		return false, nil
+		return false, false, nil
 	}
-	bound, ok := e.startViewBindingLocked(view)
-	if !ok || held == nil {
-		return false, nil
+	bound, bok := e.startViewBindingLocked(view)
+	if !bok || held == nil {
+		return false, false, nil
 	}
 	if reason := e.restartReproposalRefusedLocked(view, bound, held); reason != "" {
 		log.Warn("hotstuff: restarted leader's block no longer proposable in the start view; announcing it with a Timeout (AM42)",
 			"view", view, "block", bound.Hex()[:12], "reason", reason)
-		return false, e.sendTimeout(view, timeoutCauseRestart)
+		return false, true, e.sendTimeout(view, timeoutCauseRestart)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // CheckStartViewReproposal is settleStartViewReproposalLocked for the
 // service, before it re-pushes the block.
-func (e *ConsensusEngine) CheckStartViewReproposal(view ViewNumber, held *StartViewBlock) (bool, error) {
+func (e *ConsensusEngine) CheckStartViewReproposal(view ViewNumber, held *StartViewBlock) (ok, timedOut bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.settleStartViewReproposalLocked(view, held)
@@ -198,12 +200,17 @@ func (e *ConsensusEngine) CheckStartViewReproposal(view ViewNumber, held *StartV
 // parent_not_lock covers that here, and its lock_past_header_view keeps
 // onBlockReady's header-view drop (and its rebuild request) from being
 // reached.
-func (e *ConsensusEngine) ProposeStartViewBlock(view ViewNumber, held *StartViewBlock, txRootHash types.Hash) error {
+//
+// acted reports whether anything left for view: the block handed to
+// onBlockReady, or Timeout(view) sent by the re-check. It is false only when
+// the re-check sent nothing (the view moved, this member timed out in it or
+// it is no longer waiting for a proposal there).
+func (e *ConsensusEngine) ProposeStartViewBlock(view ViewNumber, held *StartViewBlock, txRootHash types.Hash) (acted bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ok, err := e.settleStartViewReproposalLocked(view, held)
+	ok, timedOut, err := e.settleStartViewReproposalLocked(view, held)
 	if err != nil || !ok {
-		return err
+		return timedOut, err
 	}
-	return e.onBlockReady(held.Hash, txRootHash)
+	return true, e.onBlockReady(held.Hash, txRootHash)
 }

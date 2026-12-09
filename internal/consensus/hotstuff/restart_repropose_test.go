@@ -819,6 +819,35 @@ func TestRestartLeaderViewMovesBeforeReproposal(t *testing.T) {
 	}
 }
 
+// The caught-up report decides a re-proposal, then a QC or TC this member
+// took no part in moves the engine to the next view between the re-push and
+// the proposal: the settle step sends nothing in the start view, so the
+// report was not used there and is applied to the new view (OnCaughtUp:
+// here a non-leader's Timeout for it) instead of being dropped.
+func TestRestartLeaderCaughtUpReproposalNotSentFallsThrough(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, out, s, p, _ := reproposeServiceAt(t, setup, view, 1)
+	if e.LeadsView(view + 1) {
+		t.Fatal("test premise: the leader must not lead the next view")
+	}
+	p.onRepush = func() { e7aAdvance(t, e, view+1) }
+	s.NotifyCaughtUp()
+	if e.CurrentView() != view+1 {
+		t.Fatalf("view %d, want %d", e.CurrentView(), view+1)
+	}
+	if len(p.repushed) != 1 {
+		t.Fatalf("%d re-pushes, want 1 (the decision was taken)", len(p.repushed))
+	}
+	outs := drainOutputs(out)
+	if ps := reproposeProposals(outs); len(ps) != 0 {
+		t.Fatalf("proposed after the view moved: %+v", ps)
+	}
+	if got := timeoutViews(outs); len(got) != 1 || got[0] != view+1 {
+		t.Fatalf("Timeouts %v, want one for view %d (the caught-up report in the new view)", got, view+1)
+	}
+}
+
 // The re-proposal and "already proposed" routes re-arm the view timer at
 // the base timeout, as every other route of the announcement does (AM42
 // (a)): a restarted leader with restored consecutive timeouts does not keep
