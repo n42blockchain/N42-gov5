@@ -59,8 +59,8 @@ func TestP1NoSecondProposalInRestoredView(t *testing.T) {
 	h1, h2 := types.Hash{0xC1}, types.Hash{0xC2}
 	e, out := p1LeaderAt(t, setup, view, 1)
 	e.RestoreVoteCommitments(view, h1, 0, types.Hash{})
-	e.noteProfile1HeaderView(h1, view)
-	e.noteProfile1HeaderView(h2, view)
+	p1NoteOwnSeal(e, h1, view)
+	p1NoteOwnSeal(e, h2, view)
 
 	before := productionRefusedCount("already_voted_view", "propose")
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h2}); err != nil {
@@ -93,7 +93,7 @@ func TestP1ProposalInFreshViewUnaffected(t *testing.T) {
 	e, out := p1LeaderAt(t, setup, view, 1)
 	e.RestoreVoteCommitments(view-1, types.Hash{0xC0}, 0, types.Hash{}) // an older view
 	own := types.Hash{0xC3}
-	e.noteProfile1HeaderView(own, view)
+	p1NoteOwnSeal(e, own, view)
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: own}); err != nil {
 		t.Fatal(err)
 	}
@@ -285,6 +285,7 @@ func TestP1SealPushProposeSameBlockUnaffected(t *testing.T) {
 	f.hs.lock.Unlock()
 	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
 	parent := f.chainOf(1)[1]
+	p1LockOnParent(t, setup, e, parent.Hash())
 
 	if r := e.ProductionRefused(view); r != "" {
 		t.Fatalf("trigger refused: %q", r)

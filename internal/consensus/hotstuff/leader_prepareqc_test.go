@@ -157,7 +157,7 @@ func TestLeaderHeldPathAfterTimeoutWithholdsPrepareQC(t *testing.T) {
 		e, out := p1LeaderAt(t, setup, view, 1)
 		e.SetTwoPhaseVote(true)
 		e.SetVoteJournal(&recordingJournal{})
-		e.noteProfile1HeaderView(block, view)
+		p1NoteOwnSeal(e, block, view)
 		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
 			t.Fatal(err)
 		}

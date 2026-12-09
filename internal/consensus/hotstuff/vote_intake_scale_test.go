@@ -24,7 +24,7 @@ func TestProfile1LeaderCountsWireVotes100(t *testing.T) {
 	v6AtView(t, e, ch, view)
 
 	block := types.Hash{0x51, 0x82}
-	e.noteProfile1HeaderView(block, view) // Seal records the leader's own block
+	p1NoteOwnSeal(e, block, view) // Seal records the leader's own block
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
 		t.Fatal(err)
 	}

@@ -37,7 +37,7 @@ func TestRestartLeaderReproposesOwnProposal(t *testing.T) {
 	h := types.Hash{0xA1}
 
 	pre, preOut := p1LeaderAt(t, setup, v, 1)
-	pre.noteProfile1HeaderView(h, v)
+	p1NoteOwnSeal(pre, h, v)
 	if err := pre.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestRestartLeaderReproposesOwnProposal(t *testing.T) {
 	if got, ok := e.StartViewBinding(v); !ok || got != h {
 		t.Fatalf("StartViewBinding = %x, %v; want %x", got[:2], ok, h[:2])
 	}
-	sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v})
+	sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, ParentHash: p1OwnParent(e), HeaderView: v})
 	if err != nil || sent || !repropose {
 		t.Fatalf("AnnounceStartViewWith = %v, %v, %v; want a re-proposal", sent, repropose, err)
 	}
@@ -101,11 +101,11 @@ func TestRestartLeaderBoundBlockNotHeldTimesOut(t *testing.T) {
 				t.Fatalf("AnnounceStartViewWith = %v, %v, %v; want a Timeout", sent, repropose, err)
 			}
 			// The view is announced once.
-			if sent, _, _ := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v}); sent {
+			if sent, _, _ := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, ParentHash: p1OwnParent(e), HeaderView: v}); sent {
 				t.Fatal("announced the view twice")
 			}
-			e.noteProfile1HeaderView(h, v)
-			e.noteProfile1HeaderView(fresh, v)
+			p1NoteOwnSeal(e, h, v)
+			p1NoteOwnSeal(e, fresh, v)
 			for _, b := range []types.Hash{h, fresh} {
 				if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: b}); err != nil {
 					t.Fatal(err)
@@ -215,7 +215,7 @@ func TestRestartLeaderNotBoundProposesNormally(t *testing.T) {
 		t.Fatalf("AnnounceStartViewWith = %v, %v, %v; want nothing", sent, repropose, err)
 	}
 	fresh := types.Hash{0xB2}
-	e.noteProfile1HeaderView(fresh, v)
+	p1NoteOwnSeal(e, fresh, v)
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: fresh}); err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +271,7 @@ func TestRestartLeaderServiceRepushesAndProposes(t *testing.T) {
 	for _, held := range []bool{true, false} {
 		e, out := p1LeaderAt(t, setup, view, 1)
 		e.RestoreSealReservation(view, sealed.Hash())
+		p1LockOnParent(t, setup, e, sealed.ParentHash())
 		f.hs.lock.Lock()
 		f.hs.engine = e
 		f.hs.lock.Unlock()
@@ -380,14 +381,14 @@ func TestRestartLeaderProposalBeforeAnnounceKept(t *testing.T) {
 		if reserved {
 			e.RestoreSealReservation(v, h)
 		}
-		e.noteProfile1HeaderView(h, v)
+		p1NoteOwnSeal(e, h, v)
 		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
 			t.Fatal(err)
 		}
 		if ps := reproposeProposals(drainOutputs(out)); len(ps) != 1 {
 			t.Fatalf("reserved=%v: block not proposed: %+v", reserved, ps)
 		}
-		for _, held := range []*StartViewBlock{nil, {Hash: h, HeaderView: v}} {
+		for _, held := range []*StartViewBlock{nil, {Hash: h, ParentHash: p1OwnParent(e), HeaderView: v}} {
 			sent, repropose, err := e.AnnounceStartViewWith(v, held)
 			if err != nil || sent || repropose {
 				t.Fatalf("reserved=%v: AnnounceStartViewWith = %v, %v, %v; want nothing", reserved, sent, repropose, err)
@@ -423,6 +424,7 @@ func TestRestartLeaderCaughtUpAndAnnounceOrderings(t *testing.T) {
 		for _, caughtUpFirst := range []bool{false, true} {
 			e, out := p1LeaderAt(t, setup, view, 1)
 			e.RestoreSealReservation(view, sealed.Hash())
+			p1LockOnParent(t, setup, e, sealed.ParentHash())
 			if proposed {
 				e.RestoreVoteCommitments(view, sealed.Hash(), 0, types.Hash{})
 			}
@@ -471,6 +473,7 @@ func TestRestartLeaderNoRepushAfterGivingUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.RestoreSealReservation(view, sealed.Hash())
+	p1LockOnParent(t, setup, e, sealed.ParentHash())
 	p := &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}
 	s := &Service{engine: f.hs, blockProducer: p}
 	if err := e.TimeoutViewNow(view); err != nil {
@@ -502,7 +505,7 @@ func TestRestartLeaderLiveReservationNotTimedOut(t *testing.T) {
 	if err != nil || sent || repropose {
 		t.Fatalf("AnnounceStartViewWith = %v, %v, %v; want nothing", sent, repropose, err)
 	}
-	e.noteProfile1HeaderView(h, v)
+	p1NoteOwnSeal(e, h, v)
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +526,7 @@ func TestRestartLeaderCaughtUpBeforeReproposalLands(t *testing.T) {
 	h := types.Hash{0xC5}
 	e, out := p1LeaderAt(t, setup, v, 1)
 	e.RestoreSealReservation(v, h)
-	if _, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v}); err != nil || !repropose {
+	if _, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, ParentHash: p1OwnParent(e), HeaderView: v}); err != nil || !repropose {
 		t.Fatalf("no re-proposal: %v", err)
 	}
 	if err := e.OnCaughtUp(); err != nil {
@@ -571,6 +574,7 @@ func TestRestartLeaderCaughtUpViewMovesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.RestoreSealReservation(view, sealed.Hash())
+	p1LockOnParent(t, setup, e, sealed.ParentHash())
 	p := &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}
 	s := &Service{engine: f.hs, blockProducer: &advancingProducer{heldProducer: p, t: t, e: e}}
 	s.NotifyCaughtUp()
@@ -719,6 +723,7 @@ func reproposeServiceAt(t *testing.T, setup *testSetup, view ViewNumber, tenure 
 	}
 	e, out := p1LeaderAt(t, setup, view, tenure)
 	e.RestoreSealReservation(view, sealed.Hash())
+	p1LockOnParent(t, setup, e, sealed.ParentHash())
 	f.hs.lock.Lock()
 	f.hs.engine = e
 	f.hs.lock.Unlock()
@@ -870,7 +875,7 @@ func TestRestartLeaderAnnounceRearmsBaseTimer(t *testing.T) {
 		e, out := p1LeaderAt(t, setup, v, 1)
 		e.RestoreSealReservation(v, h)
 		if route == "already proposed" {
-			e.noteProfile1HeaderView(h, v)
+			p1NoteOwnSeal(e, h, v)
 			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
 				t.Fatal(err)
 			}
@@ -879,7 +884,7 @@ func TestRestartLeaderAnnounceRearmsBaseTimer(t *testing.T) {
 			}
 		}
 		backOff(e)
-		sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v})
+		sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, ParentHash: p1OwnParent(e), HeaderView: v})
 		if err != nil || sent || repropose != (route == "re-proposal") {
 			t.Fatalf("%s: AnnounceStartViewWith = %v, %v, %v", route, sent, repropose, err)
 		}
@@ -890,4 +895,14 @@ func TestRestartLeaderAnnounceRearmsBaseTimer(t *testing.T) {
 			t.Fatalf("%s: %d Timeouts", route, n)
 		}
 	}
+}
+
+// p1LockOnParent locks e on a view-1 QC for parent, the block the fixture's
+// sealed block was built on, so the leader's own block extends its lock.
+func p1LockOnParent(t *testing.T, setup *testSetup, e *ConsensusEngine, parent types.Hash) {
+	t.Helper()
+	qc := p1VoteQC(t, setup, p1TestIdentity, 1, parent)
+	e.mu.Lock()
+	e.roundState.UpdateLockedQC(&qc)
+	e.mu.Unlock()
 }

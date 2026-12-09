@@ -274,7 +274,7 @@ func TestP1Round1LeaderOwnBlockStillSelfVotes(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, out := p1LeaderAt(t, setup, r1xView, 1)
 	own := types.Hash{0xE3}
-	e.noteProfile1HeaderView(own, r1xView) // Seal records the leader's own block
+	p1NoteOwnSeal(e, own, r1xView) // Seal records the leader's own block
 	e.mu.Lock()
 	imported := e.importedBlocks[own]
 	e.mu.Unlock()

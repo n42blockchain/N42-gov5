@@ -131,7 +131,7 @@ func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartView
 		if reason == "" {
 			// The in-memory header-view record died with the process;
 			// onBlockReady needs it to accept the block as this leader's own.
-			e.noteProfile1HeaderView(bound, held.HeaderView)
+			e.noteProfile1Header(bound, held.HeaderView, held.ParentHash)
 			e.rearmBase(view) // AM42 (a), as announceViewLocked does
 			log.Info("hotstuff: restarted leader re-proposing its block for the start view (AM42)",
 				"view", view, "block", bound.Hex()[:12], "headerView", held.HeaderView)

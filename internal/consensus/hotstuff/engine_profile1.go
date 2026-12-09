@@ -144,6 +144,15 @@ func (e *ConsensusEngine) profile1() bool { return e.p1Set != nil }
 // profile-1 block passes before the engine hears it was checked, and by
 // Seal for this node's own blocks (read back by onBlockReady).
 func (e *ConsensusEngine) noteProfile1HeaderView(blockHash types.Hash, view ViewNumber) {
+	e.noteProfile1Header(blockHash, view, types.Hash{})
+}
+
+// noteProfile1Header is noteProfile1HeaderView that also records the
+// block's parent when it is known (non-zero). Seal and the restart
+// re-proposal pass it for this node's own blocks: onBlockReady requires the
+// parent of the block it proposes to be positively known. A zero parent
+// never erases a recorded one.
+func (e *ConsensusEngine) noteProfile1Header(blockHash types.Hash, view ViewNumber, parent types.Hash) {
 	e.p1HeaderMu.Lock()
 	defer e.p1HeaderMu.Unlock()
 	if e.p1HeaderViews == nil {
@@ -152,11 +161,27 @@ func (e *ConsensusEngine) noteProfile1HeaderView(blockHash types.Hash, view View
 	if _, known := e.p1HeaderViews[blockHash]; !known {
 		if len(e.p1HeaderFIFO) >= MaxImportedBlocks {
 			delete(e.p1HeaderViews, e.p1HeaderFIFO[0])
+			delete(e.p1HeaderParents, e.p1HeaderFIFO[0])
 			e.p1HeaderFIFO = e.p1HeaderFIFO[1:]
 		}
 		e.p1HeaderFIFO = append(e.p1HeaderFIFO, blockHash)
 	}
 	e.p1HeaderViews[blockHash] = view
+	if parent != (types.Hash{}) {
+		if e.p1HeaderParents == nil {
+			e.p1HeaderParents = make(map[types.Hash]types.Hash)
+		}
+		e.p1HeaderParents[blockHash] = parent
+	}
+}
+
+// profile1OwnParent returns the parent recorded for blockHash by
+// noteProfile1Header.
+func (e *ConsensusEngine) profile1OwnParent(blockHash types.Hash) (types.Hash, bool) {
+	e.p1HeaderMu.Lock()
+	defer e.p1HeaderMu.Unlock()
+	p, ok := e.p1HeaderParents[blockHash]
+	return p, ok
 }
 
 // profile1HeaderView returns the recorded header view of blockHash.

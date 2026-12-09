@@ -271,6 +271,11 @@ type ConsensusEngine struct {
 	p1HeaderMu    sync.Mutex
 	p1HeaderViews map[types.Hash]ViewNumber
 	p1HeaderFIFO  []types.Hash
+	// p1HeaderParents holds the parent hash of this node's own sealed
+	// blocks (and restart re-proposals), recorded with the header view and
+	// bounded by the same FIFO. onBlockReady reads it so the leader's
+	// extends check never depends on an import notice for its own block.
+	p1HeaderParents map[types.Hash]types.Hash
 	// p1HeaderViewRefused is the last view whose proposal was refused for a
 	// header-view mismatch, so the refusal is logged and counted once.
 	p1HeaderViewRefused ViewNumber

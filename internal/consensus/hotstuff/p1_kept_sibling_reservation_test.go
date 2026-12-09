@@ -25,6 +25,7 @@ func TestP1KeptSiblingReproposalMovesReservation(t *testing.T) {
 	f.hs.lock.Unlock()
 	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
 	parent := f.chainOf(1)[1]
+	p1LockOnParent(t, setup, e, parent.Hash())
 
 	kept, err := sealFor(t, f, f.child(parent, view, nil))
 	if err != nil {
