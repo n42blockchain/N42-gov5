@@ -377,3 +377,34 @@ func TestProfile1AM46AnchoredDeadlineIsMonotonic(t *testing.T) {
 		}
 	}
 }
+
+// TestProfile1AM46CaughtUpVoteNotAnchored: leaving catch-up with a standing
+// proposal votes and sends no Timeout, so only the announce (a) re-arm sets
+// the timer: it is now + base_eff (c = 5, deep in back-off), not anchored.
+func TestProfile1AM46CaughtUpVoteNotAnchored(t *testing.T) {
+	v := loadAM46(t)
+	setup := newTestSetup(t, 4)
+	view := e7aFollowerView(t, setup)
+	e, out, _ := e7aEngine(t, setup, view)
+	blk := am42Standing(t, e, setup, view, true)
+	drainOutputs(out)
+	r := v.UnanchoredArms[0]
+	now := time.UnixMilli(int64(r.NowMs))
+	lock := e.LockedQC().BlockHash
+	e.SetProfile1ViewTimer(v.Constants.GenesisTime, r.BlockIntervalMs, func(h types.Hash) (uint64, bool) {
+		return r.ParentTime, h == lock
+	})
+	e.p1Timer.now = func() time.Time { return now }
+	before := time.Now()
+	if err := e.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	got := drainOutputs(out)
+	if vote := findVote(got); vote == nil || vote.View != view || vote.BlockHash != blk {
+		t.Fatalf("no vote on the standing proposal: %+v", got)
+	}
+	if countOutputs(got, OutputBroadcast, MsgTimeout) != 0 {
+		t.Fatal("Timeout sent although the node voted")
+	}
+	am46CheckUnanchored(t, "announce (a) with a vote", e, before, r.AnchoredWouldBeMs)
+}
