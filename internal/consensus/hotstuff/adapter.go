@@ -259,11 +259,7 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	baseTimeout, maxTimeout := h.config.BaseTimeout, h.config.MaxTimeout
 	if h.chainConfig.IsProfile1() {
 		baseTimeout, maxTimeout = h.chainConfig.HotStuffTimeoutsMs()
-		log.Info("HotStuff Profile-1 view timer",
-			"genesisBaseTimeoutMs", h.chainConfig.HotStuff.BaseTimeoutMs,
-			"genesisMaxTimeoutMs", h.chainConfig.HotStuff.MaxTimeoutMs,
-			"blockIntervalMs", h.chainConfig.HotStuff.BlockIntervalMs,
-			"baseTimeoutMs", baseTimeout, "maxTimeoutMs", maxTimeout)
+		log.Info("HotStuff Profile-1 view timer", profile1TimerRecord(h.chainConfig)...)
 	}
 	h.engine = NewConsensusEngineWithEpochManager(
 		engineIndex,
@@ -1335,4 +1331,21 @@ func verifySlotNumber(cfg *params.ChainConfig, header *block.Header) error {
 		return fmt.Errorf("unexpected SlotNumber %d at block %s before Glamsterdam activation", *header.SlotNumber, header.Number)
 	}
 	return nil
+}
+
+// profile1TimerRecord is the AM45 item 5 start record of a profile-1
+// chain: the genesis timers, I, and the effective timers (AM46 values),
+// plus viewTimerAnchor = "slot" when I > 0 (AM46 item 3).
+func profile1TimerRecord(c *params.ChainConfig) []interface{} {
+	base, maxT := c.HotStuffTimeoutsMs()
+	rec := []interface{}{
+		"genesisBaseTimeoutMs", c.HotStuff.BaseTimeoutMs,
+		"genesisMaxTimeoutMs", c.HotStuff.MaxTimeoutMs,
+		"blockIntervalMs", c.HotStuff.BlockIntervalMs,
+		"baseTimeoutMs", base, "maxTimeoutMs", maxT,
+	}
+	if c.HotStuff.BlockIntervalMs > 0 {
+		rec = append(rec, "viewTimerAnchor", "slot")
+	}
+	return rec
 }
