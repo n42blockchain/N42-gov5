@@ -85,8 +85,9 @@ func TestProfile1AM46StartArm(t *testing.T) {
 }
 
 // TestProfile1AM46StartArmFromService: Start's sequence (wire, then
-// recoverState) leaves a fresh start and a restart whose persisted view is
-// 1 on the anchored arm from the wiring time, not on the InitEngine arm:
+// recoverState) leaves a fresh start on armStartView's arm and a restart
+// whose persisted view is 1 on RestoreState's arm (the same deadline with
+// a genesis lock), neither on the InitEngine arm:
 // the deadline is anchor + base_eff with entry <= anchor <= entry + I, and
 // the anchor is a slot start of the genesis grid unless the cap holds it
 // at entry + I.
