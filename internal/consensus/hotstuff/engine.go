@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -37,8 +38,23 @@ const (
 	// FutureViewWindow is the maximum number of views ahead a future message can be buffered.
 	FutureViewWindow = 50
 
-	// MaxFutureMessages is the maximum number of buffered future-view messages.
+	// MaxFutureMessages is the maximum number of buffered future-view
+	// messages whose sender was verified (bufferFutureMsg).
 	MaxFutureMessages = 256
+
+	// MaxFutureMessagesPerSender bounds the verified future-view messages
+	// one sender may hold, so one member cannot crowd out the others.
+	MaxFutureMessagesPerSender = 32
+
+	// MaxFutureUnverified bounds the future-view messages buffered without
+	// a sender check (their view's validator set is not known exactly
+	// yet). They never evict a verified message. The buffer holds at most
+	// MaxFutureMessages + MaxFutureUnverified messages.
+	MaxFutureUnverified = 64
+
+	// maxFutureCopiesPerKey bounds the verified future messages kept per
+	// (type, view, sender, hash) key (bufferFutureMsg).
+	maxFutureCopiesPerKey = 2
 
 	// MaxImportedBlocks limits the imported block hash cache size.
 	MaxImportedBlocks = 64
@@ -201,6 +217,10 @@ type ConsensusEngine struct {
 	// for the profile-1 header-view range check (AM38 item 6). Allocated on
 	// first use.
 	pendingJustifyViews map[ViewNumber]ViewNumber
+	// pendingJustifyAlts holds, per view, other verified justifies relayed
+	// with the same signed proposal (G3, see noteJustifyAlt). Allocated on
+	// first use.
+	pendingJustifyAlts map[ViewNumber][]justifyAlt
 	// g4RefusedView is the last view whose held prepare vote was dropped
 	// because the lock moved above its justify (log/metric once per view).
 	g4RefusedView ViewNumber
@@ -787,8 +807,215 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 }
 
 type futureMsg struct {
-	view ViewNumber
-	msg  ConsensusMsg
+	view   ViewNumber
+	sender ValidatorIndex
+	// verified: the sender's signature (a PrepareQC message: its QC and
+	// envelope binding) checked against the exact set of view.
+	verified bool
+	msg      ConsensusMsg
+	// raw is msg's wire encoding (nil if it did not encode), for the
+	// byte-identical dedup in bufferFutureMsg.
+	raw []byte
+}
+
+// futureMsgSetLocked is the validator set of view when this node knows it
+// exactly: the genesis set on profile 1, the current set within the
+// current epoch (or without epochs), the staged set in the next epoch.
+// Nil otherwise. Caller must hold e.mu.
+//
+// Known gap (review of 1299863b, finding 2): with epochs on and no next
+// set staged (the usual no-reconfiguration case) a next-epoch view gets
+// nil, so honest messages for the first views after the boundary go to
+// the unverified bucket, where forged ones at the same view can push them
+// out. It only hurts a node behind at the boundary, which recovers on a
+// timeout or a QC; carrying the current set forward when nothing is
+// staged would close it.
+func (e *ConsensusEngine) futureMsgSetLocked(view ViewNumber) *ValidatorSet {
+	if e.p1Set != nil {
+		return e.p1Set
+	}
+	em := e.epochManager
+	if !em.EpochsEnabled() {
+		return e.validatorSet()
+	}
+	switch em.EpochForView(uint64(view)) {
+	case em.CurrentEpoch():
+		return e.validatorSet()
+	case em.CurrentEpoch() + 1:
+		if em.HasStagedNext() {
+			return em.PeekNextSet()
+		}
+	}
+	return nil
+}
+
+// checkFutureMsg checks a future message's sender against vs before it is
+// buffered: a Proposal's proposer is view's leader and signed it and its
+// JustifyQC (and PrepareQC, if any) verifies, a Vote's,
+// CommitVote's or Timeout's signer signed it, a PrepareQC message's QC is bound to its
+// envelope and verifies (its sender is view's leader). checked is false
+// for a type with no sender check here. Caller must hold e.mu.
+func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *ValidatorSet) (sender ValidatorIndex, checked, ok bool) {
+	sig := func(signer ValidatorIndex, signature, signed []byte) bool {
+		pk, err := vs.GetPublicKey(signer)
+		return err == nil && VerifyBLSSignature(signature, pk, signed)
+	}
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		// The certificates are not covered by the proposer's signature: a
+		// copy with a bad JustifyQC or PrepareQC is dropped here, so it
+		// cannot take a slot of the genuine one (second review, finding 1).
+		return p.Proposer, true, p.Proposer == e.LeaderForView(view, vs) &&
+			sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash)) &&
+			(p.JustifyQC.View == 0 || e.verifyQCAnyDomainWithSet(&p.JustifyQC,
+				e.resolveQCValidatorSet(p.JustifyQC.View, len(p.JustifyQC.Signers))) == nil) &&
+			(p.PrepareQC == nil || e.verifyQCWithSet(p.PrepareQC,
+				e.resolveQCValidatorSet(p.PrepareQC.View, len(p.PrepareQC.Signers))) == nil)
+	case *Vote:
+		return p.Voter, true, sig(p.Voter, p.Signature, e.voteSigningMessage(view, p.BlockHash))
+	case *CommitVote:
+		return p.Voter, true, sig(p.Voter, p.Signature, e.commitSigningMessage(view, p.BlockHash))
+	case *TimeoutMessage:
+		return p.Sender, true, sig(p.Sender, p.Signature, e.timeoutSigningMessage(view))
+	case *PrepareQCMsg:
+		return e.LeaderForView(view, vs), true, p.QC.View == p.View && p.QC.BlockHash == p.BlockHash &&
+			e.verifyQCWithSet(&p.QC, vs) == nil
+	}
+	return 0, false, false
+}
+
+// bufferFutureMsg keeps msg for view. A message whose view's set is known
+// exactly is verified first (checkFutureMsg) and dropped when it fails, so
+// a forged message claiming a member's index costs that member nothing;
+// verified messages are bounded per sender (MaxFutureMessagesPerSender)
+// and in all (MaxFutureMessages, the lowest view evicted). A sender at its
+// cap keeps its lowest views, and a new message at or below its highest
+// buffered view replaces that entry (on a tie the new one is kept). A
+// message whose set is not known yet, or of a type with no sender check
+// here, goes to a separate bucket (MaxFutureUnverified, the lowest view
+// evicted) that never evicts a verified message. Caller must hold e.mu.
+func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
+	// A byte-identical copy of a buffered message is dropped first, before
+	// any signature or certificate check: the same bytes get the same
+	// verdict, so a replay costs no crypto and cannot poison the check.
+	raw, encErr := EncodeConsensusMsg(&msg)
+	if encErr != nil {
+		raw = nil
+	}
+	if raw != nil {
+		for _, fm := range e.futureMsgBuffer {
+			if fm.view == view && fm.msg.Type == msg.Type && bytes.Equal(fm.raw, raw) {
+				log.Debug("hotstuff: future message dropped, byte-identical duplicate", "type", msg.Type, "view", view)
+				return
+			}
+		}
+	}
+	vs := e.futureMsgSetLocked(view)
+	var (
+		sender          ValidatorIndex
+		checked, passed bool
+	)
+	if vs != nil {
+		sender, checked, passed = e.checkFutureMsg(msg, view, vs)
+		if checked && !passed {
+			log.Debug("hotstuff: future message dropped, sender check failed", "type", msg.Type, "view", view)
+			return
+		}
+	}
+	verified := checked && passed
+	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw}
+	if !verified {
+		e.appendFutureMsg(entry, func(fm futureMsg) bool { return !fm.verified }, MaxFutureUnverified)
+		return
+	}
+	// A replayed copy of a member's genuine message is dropped before the
+	// count, so replays cannot use up the member's slots. The key (type,
+	// view, sender, futureMsgKey) leaves out unsigned fields (the
+	// PrepareQC, TxRootHash, HighQC, HighTC), so a tampered copy that
+	// arrives first must not shut out the genuine one: up to
+	// maxFutureCopiesPerKey copies per key are kept (byte-identical copies
+	// were dropped above), and a further copy is dropped. At the cap the
+	// victim is the sender's highest-view entry, a non-Proposal one on a
+	// tie; a buffered Proposal is never evicted by another message of the
+	// sender at the same view.
+	key := futureMsgKeyOf(msg)
+	held, highIdx, copies := 0, -1, 0
+	for i, fm := range e.futureMsgBuffer {
+		if !fm.verified || fm.sender != sender {
+			continue
+		}
+		if fm.view == view && fm.msg.Type == msg.Type && futureMsgKeyOf(fm.msg) == key {
+			copies++
+			if copies >= maxFutureCopiesPerKey {
+				log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
+				return
+			}
+		}
+		held++
+		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view ||
+			(fm.view == e.futureMsgBuffer[highIdx].view && e.futureMsgBuffer[highIdx].msg.Type == MsgProposal) {
+			highIdx = i
+		}
+	}
+	if held >= MaxFutureMessagesPerSender {
+		victim := e.futureMsgBuffer[highIdx]
+		if view > victim.view || (view == victim.view && victim.msg.Type == MsgProposal && msg.Type != MsgProposal) {
+			log.Debug("hotstuff: future message dropped, sender at its buffer cap",
+				"sender", sender, "view", view, "held", held)
+			return
+		}
+		e.futureMsgBuffer = append(e.futureMsgBuffer[:highIdx], e.futureMsgBuffer[highIdx+1:]...)
+		e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
+		return
+	}
+	e.appendFutureMsg(entry, func(fm futureMsg) bool { return fm.verified }, MaxFutureMessages)
+}
+
+// futureMsgKey is the part of the duplicate key (type, view, sender, key)
+// taken from the message: the block hash it is about (zero for a
+// Timeout) and, for a Proposal, its justify. Copies of one signed
+// Proposal with different verified justifies are different keys, so a
+// copy carrying a valid stale justify cannot use up the genuine one's
+// copies (second review, finding 1; G3 then picks the justify the block
+// extends, proposal.go).
+type futureMsgKey struct {
+	hash        types.Hash
+	justifyView ViewNumber
+	justifyHash types.Hash
+}
+
+func futureMsgKeyOf(msg ConsensusMsg) futureMsgKey {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return futureMsgKey{hash: p.BlockHash, justifyView: p.JustifyQC.View, justifyHash: p.JustifyQC.BlockHash}
+	case *Vote:
+		return futureMsgKey{hash: p.BlockHash}
+	case *CommitVote:
+		return futureMsgKey{hash: p.BlockHash}
+	case *PrepareQCMsg:
+		return futureMsgKey{hash: p.BlockHash}
+	}
+	return futureMsgKey{}
+}
+
+// appendFutureMsg appends entry to the future buffer, first evicting the
+// lowest-view entry of its bucket (in) when the bucket holds limit
+// entries. Caller must hold e.mu.
+func (e *ConsensusEngine) appendFutureMsg(entry futureMsg, in func(futureMsg) bool, limit int) {
+	n, minIdx := 0, -1
+	for i, fm := range e.futureMsgBuffer {
+		if !in(fm) {
+			continue
+		}
+		n++
+		if minIdx < 0 || fm.view < e.futureMsgBuffer[minIdx].view {
+			minIdx = i
+		}
+	}
+	if n >= limit {
+		e.futureMsgBuffer = append(e.futureMsgBuffer[:minIdx], e.futureMsgBuffer[minIdx+1:]...)
+	}
+	e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
 }
 
 // ViewTiming tracks per-view timing for latency diagnostics. Which fields are
@@ -1799,6 +2026,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 			delete(e.pendingJustifyViews, v)
 		}
 	}
+	for v := range e.pendingJustifyAlts {
+		if v < newView {
+			delete(e.pendingJustifyAlts, v)
+		}
+	}
 	e.equivocationTracker = make(map[ValidatorIndex]types.Hash)
 	e.commitEquivocationTracker = make(map[ValidatorIndex]types.Hash)
 	e.equivocationSigs = make(map[ValidatorIndex][]byte)
@@ -1934,6 +2166,14 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 			"quorum", e.validatorSet().QuorumSize(),
 			"view", boundary,
 		)
+		// OPEN ISSUE (AM48 review of 652111b3, pre-existing, not fixed
+		// here): AdvanceEpoch above has already moved the epoch and the set
+		// (and myIndex was re-resolved), so if this emit fails the error
+		// returns with the epoch and myIndex moved on while the view stays
+		// at the caller's from (advanceToView returns before AdvanceView).
+		// A later advanceToView finds the epoch already current and does
+		// not cross (or emit) this boundary again; nothing rolls the epoch
+		// back.
 		if err := e.emit(EngineOutput{
 			Type:           OutputEpochTransition,
 			NewEpoch:       newEpoch,
@@ -1973,18 +2213,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 
 		if msgView > currentView && !isExempt {
 			if msgView <= currentView+FutureViewWindow {
-				if len(e.futureMsgBuffer) >= MaxFutureMessages {
-					// Evict lowest view entry.
-					minIdx := 0
-					for i, fm := range e.futureMsgBuffer {
-						if fm.view < e.futureMsgBuffer[minIdx].view {
-							minIdx = i
-						}
-					}
-					e.futureMsgBuffer[minIdx] = e.futureMsgBuffer[len(e.futureMsgBuffer)-1]
-					e.futureMsgBuffer = e.futureMsgBuffer[:len(e.futureMsgBuffer)-1]
-				}
-				e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: msgView, msg: msg})
+				e.bufferFutureMsg(msgView, msg)
 				return nil
 			}
 
@@ -1996,8 +2225,8 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow &&
-					len(e.futureMsgBuffer) < MaxFutureMessages {
-					e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: msgView, msg: msg})
+					len(e.futureMsgBuffer) < MaxFutureMessages+MaxFutureUnverified {
+					e.bufferFutureMsg(msgView, msg)
 				}
 			}
 			return nil
@@ -2010,7 +2239,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 	if msgView > 0 && msgView < currentView && msg.Type != MsgDecide && msg.Type != MsgNewView {
 		// v1.3.1 G2: a late PrepareQC or proposal still carries verifiable
 		// certificates; those above the lock raise it.
-		e.adoptLateMessageQC(&msg)
+		adoptErr := e.adoptLateMessageQC(&msg)
 		if msg.Type == MsgProposal {
 			if p, ok := msg.Payload.(*Proposal); ok {
 				e.checkStaleProposal(p)
@@ -2028,10 +2257,12 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		}
 		if msg.Type == MsgTimeout {
 			if tm, ok := msg.Payload.(*TimeoutMessage); ok && tm != nil && certViewValid(tm.View) {
-				e.adoptLateTimeoutHighQC(tm)
+				if err := e.adoptLateTimeoutHighQC(tm); err != nil && adoptErr == nil {
+					adoptErr = err
+				}
 			}
 		}
-		return nil
+		return adoptErr
 	}
 
 	return e.dispatchMessage(msg, mt)
@@ -2210,8 +2441,9 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	currentView := e.roundState.CurrentView()
 	targetView := e.viewAfterTC(tc.View)
 	if targetView <= currentView {
-		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
-			return nil // not higher: UpdateHighestTC would ignore it
+		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View &&
+			tc.HighQC.View <= e.roundState.LockedQC().View {
+			return nil // not higher, and its HighQC is not above the lock: nothing to adopt
 		}
 	}
 	// Verify the TC and its embedded high_qc, then the carrier, before
@@ -2227,18 +2459,19 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 		return nil
 	}
 
-	// Nothing to gain if the TC doesn't move us forward. Still record it (if
-	// higher than what we hold) so we keep re-propagating the freshest TC;
-	// it verified above: the highest TC is re-sent as HighTC and journalled
-	// as EntryTC, and an unverified certificate is neither.
+	// A stale TC moves no view by itself (AM48 1.3). It is still recorded
+	// (if higher than what we hold) so we keep re-propagating the freshest
+	// TC; it verified above: the highest TC is re-sent as HighTC and
+	// journalled as EntryTC, and an unverified certificate is neither. Its
+	// HighQC is a 1.2 source (adoptQC): in place at or below the view,
+	// qc.view + 1 above it.
 	if targetView <= currentView {
-		e.roundState.UpdateHighestTC(tc)
-		return nil
+		return e.syncInfoTCJump(tc)
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",
 		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
-	return e.syncInfoTCJump(tc, targetView)
+	return e.syncInfoTCJump(tc)
 }
 
 // verifyTCCarrier runs the carrier's own checks before its piggybacked TC
@@ -2336,19 +2569,13 @@ func (e *ConsensusEngine) verifySyncInfoTC(tc *TimeoutCertificate) error {
 	return nil
 }
 
-// syncInfoTCJump adopts a TC verified by verifySyncInfoTC and moves to
-// targetView = viewAfterTC(tc.View) > the current view: the TC becomes the
-// highest TC, its high_qc raises the lock. Caller must hold e.mu.
-func (e *ConsensusEngine) syncInfoTCJump(tc *TimeoutCertificate, targetView ViewNumber) error {
-	e.roundState.UpdateHighestTC(tc)
-	e.roundState.UpdateLockedQC(&tc.HighQC)
-	// AM33: a TC, including one adopted from SyncInfo, never resets the
-	// consecutive-timeout count; only a commit or a QC-based jump does.
-
-	if err := e.advanceToView(targetView); err != nil {
-		return err
-	}
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+// syncInfoTCJump adopts a TC verified by verifySyncInfoTC through adoptQC
+// (AM48 1.3): the TC becomes the highest TC, its high_qc is adopted and the
+// view entered when viewAfterTC(tc.View) is above the current view. AM33: a
+// TC entry keeps the consecutive-timeout count. Caller must hold e.mu.
+func (e *ConsensusEngine) syncInfoTCJump(tc *TimeoutCertificate) error {
+	_, err := e.adoptQC(&tc.HighQC, adoptSrc{name: "sync-tc", tc: tc})
+	return err
 }
 
 func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (bool, error) {
@@ -2359,7 +2586,7 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 	if e.verifyJumpQC(qc, msg.Type) != nil {
 		return false, nil
 	}
-	return e.qcViewJump(qc)
+	return e.qcViewJump(qc, adoptSrc{name: "qc-view-jump", carrierView: msgView})
 }
 
 // verifyJumpQC verifies a QC in the domain its carrier implies: a Decide
@@ -2382,57 +2609,25 @@ func (e *ConsensusEngine) verifyJumpQC(qc *QuorumCertificate, carrier ConsensusM
 }
 
 // qcViewJump moves to qc.View + 1 on a QC its caller verified (as
-// tryQCViewJump does): lock on it, request sync, advance; a QC that does
-// not move the view only raises the lock. It reports whether the view
-// moved. Caller must hold e.mu.
-func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate) (bool, error) {
-	currentView := e.roundState.CurrentView()
-
-	// A QC only proves the network reached qc.View, so the highest view it
-	// can justify advancing to is qc.View+1. Do NOT bump to msgView: this
-	// path runs before the message's own signature/proposer is verified
-	// (dispatchMessage → processProposal happens later), and msgView is
-	// fully attacker-controlled. Trusting it would let a single node wrap a
-	// real, public QC in a message carrying an arbitrarily high view and
-	// push any peer's view permanently to that height (a liveness DoS, and
-	// persisted across restarts) — the same unbounded view-jump the H2 fix
-	// closed on the timeout path. Higher jumps must be proven by a TC via
-	// processEmbeddedTC, never by a bare view number.
-	targetView := qc.View + 1
-	if targetView <= currentView {
-		// v1.3.1b G2: no jump, but the QC verified above still raises the
-		// lock if it is above it (AM38 item 1).
-		e.adoptVerifiedQC(qc, "qc-view-jump-no-advance")
-		return false, nil
-	}
-
-	log.Info("QC-based view jump: recovering node catching up to network",
-		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
-
-	e.roundState.UpdateLockedQC(qc)
-	// V14-1: the view is entered by this QC; advanceToView journals it with
-	// the view entry (the lock written there may be AM35-clamped below it).
-	e.keepEntryQCLocked(qc)
-	e.roundState.ResetConsecutiveTimeouts()
-
-	if err := e.emit(EngineOutput{
-		Type:       OutputSyncRequired,
-		LocalView:  currentView,
-		TargetView: targetView,
-	}); err != nil {
-		return false, err
-	}
-
-	if err := e.advanceToView(targetView); err != nil {
-		return false, err
-	}
-
-	actualView := e.roundState.CurrentView()
-	if err := e.emit(EngineOutput{Type: OutputViewChanged, View: actualView}); err != nil {
-		return false, err
-	}
-
-	return true, nil
+// tryQCViewJump does) through adoptQC: lock on it, request sync, advance; a
+// QC that does not move the view only raises the lock. It reports whether
+// the view moved.
+//
+// A QC only proves the network reached qc.View, so the highest view it can
+// justify advancing to is qc.View+1. Do NOT bump to msgView: this path runs
+// before the message's own signature/proposer is verified (dispatchMessage
+// → processProposal happens later), and msgView is fully
+// attacker-controlled. Trusting it would let a single node wrap a real,
+// public QC in a message carrying an arbitrarily high view and push any
+// peer's view permanently to that height (a liveness DoS, and persisted
+// across restarts) — the same unbounded view-jump the H2 fix closed on the
+// timeout path. Higher jumps must be proven by a TC via processEmbeddedTC,
+// never by a bare view number. Caller must hold e.mu.
+func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	// The carrier's own signature is not checked here: a QC of the current
+	// view is raised in place (n42-52's ruling), a higher one enters q+1.
+	src.qcEntry, src.syncRequired = true, true
+	return e.adoptQC(qc, src)
 }
 
 // verifyEmbeddedQC verifies a QC embedded in a timeout or NewView message.

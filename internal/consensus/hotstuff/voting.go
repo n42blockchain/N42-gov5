@@ -254,7 +254,7 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	e.viewTiming.PrepareVoteCount = uint32(e.voteCollector.VoteCount())
 	e.prepareQC = qc
 	e.roundState.EnterPreCommit()
-	e.roundState.UpdateLockedQC(qc)
+	_, _ = e.adoptQC(qc, adoptSrc{name: "own-prepareqc", carrierView: view, quiet: true}) // qc.View == view: in place
 
 	blockHash := qc.BlockHash
 	prepareQCMsg := &PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}

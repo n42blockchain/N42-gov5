@@ -1042,6 +1042,14 @@ func TestChaos7Node_50RoundContinuousBlockProduction(t *testing.T) {
 func TestFPlusOneFutureTimeoutsWithNonGenesisHighQC(t *testing.T) {
 	setup := newTestSetup(t, 7) // f=2, threshold=3
 	engine, _ := newTestEngine(t, setup, 0)
+	// AM48 1.2: a high QC above the view enters qc.view + 1 on its own, so
+	// the receiver sits above the QC for the join to be what moves it.
+	engine.mu.Lock()
+	if err := engine.advanceToView(4); err != nil {
+		engine.mu.Unlock()
+		t.Fatal(err)
+	}
+	engine.mu.Unlock()
 	startView := engine.CurrentView()
 
 	// A genuine QC at view 2 (non-genesis) that all timeouts piggyback.

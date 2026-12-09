@@ -313,56 +313,25 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 }
 
 // adoptViewReportQCLocked: the QC view-jump path for a verified QC (as
-// tryQCViewJump after its verification). Caller must hold e.mu.
+// tryQCViewJump after its verification), through adoptQC; a view report
+// is a quorum-derived carrier (AM48 1.2). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptViewReportQCLocked(qc *QuorumCertificate) error {
 	if qc.View == 0 || !certViewValid(qc.View) {
 		return nil
 	}
-	currentView := e.roundState.CurrentView()
-	targetView := qc.View + 1
-	if targetView <= currentView {
-		e.adoptVerifiedQC(qc, "view-report")
-		return nil
-	}
-	log.Info("hotstuff: QC view jump from a view report (V14-1, AM38 item 1)",
-		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
-	e.roundState.UpdateLockedQC(qc)
-	// V14-1: entered by this QC, journalled with the view entry (EntryQC).
-	e.keepEntryQCLocked(qc)
-	e.roundState.ResetConsecutiveTimeouts()
-	if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: currentView, TargetView: targetView}); err != nil {
-		return err
-	}
-	if err := e.advanceToView(targetView); err != nil {
-		return err
-	}
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+	_, err := e.adoptQC(qc, adoptSrc{name: "view-report", quorum: true, qcEntry: true, syncRequired: true})
+	return err
 }
 
 // adoptViewReportTCLocked: the TC view-jump path for a verified TC (as
-// processEmbeddedTC after its verification). Caller must hold e.mu.
+// processEmbeddedTC after its verification), through adoptQC. Caller must
+// hold e.mu.
 func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error {
 	if tc.View == 0 || !certViewValid(tc.View) {
 		return nil
 	}
-	e.roundState.UpdateHighestTC(tc)
-	if tc.HighQC.View > 0 {
-		e.adoptVerifiedQC(&tc.HighQC, "view-report-tc")
-	}
-	currentView := e.roundState.CurrentView()
-	targetView := e.viewAfterTC(tc.View)
-	if targetView <= currentView {
-		return nil
-	}
-	log.Info("hotstuff: TC view jump from a view report (V14-1)",
-		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
-	if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: currentView, TargetView: targetView}); err != nil {
-		return err
-	}
-	if err := e.advanceToView(targetView); err != nil {
-		return err
-	}
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+	_, err := e.adoptQC(&tc.HighQC, adoptSrc{name: "view-report-tc", tc: tc, syncRequired: true})
+	return err
 }
 
 // SetViewReportFloor ends the AM43 abstention with the V14-1 floor

@@ -9,11 +9,13 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-// AM36 item 5 on the proposer's side: a leader of view v whose lock was
-// raised to w >= v by a future-view Timeout's high QC (handleFutureViewTimeout
-// -> adoptTimeoutHighQC, which does not move the view) does not propose:
-// no proposal, no prepare vote journalled, voting not entered. With the
-// lock below v (w = v-1) the same leader proposes.
+// AM36 item 5 on the proposer's side: a leader of view v whose lock is at
+// w >= v does not propose: no proposal, no prepare vote journalled, voting
+// not entered. With the lock below v (w = v-1) the same leader proposes.
+// w = v comes from a future-view Timeout's high QC (handleFutureViewTimeout
+// -> adoptTimeoutHighQC, raised in place). AM48 1.2 makes w > v unreachable
+// through adoption (that Timeout enters w+1), so w > v is set directly: the
+// guard stays as defence in depth.
 func TestLegacyLeaderDoesNotProposeWithLockAtOrAboveView(t *testing.T) {
 	for _, mode := range []string{"legacy", "legacy2p"} {
 		for _, off := range []int{0, 2, -1} {
@@ -71,7 +73,13 @@ func leaderLockRow(t *testing.T, mode string, off int) {
 	sender := (leader + 1) % 4
 	tm := &TimeoutMessage{View: v + 1, HighQC: hqc, Sender: ValidatorIndex(sender),
 		Signature: setup.keys[sender].Sign(e.timeoutSigningMessage(v + 1)).Marshal()}
-	_ = p1Deliver(e, MsgTimeout, tm)
+	if off > 0 {
+		e.mu.Lock()
+		e.roundState.UpdateLockedQC(&hqc)
+		e.mu.Unlock()
+	} else {
+		_ = p1Deliver(e, MsgTimeout, tm)
+	}
 	if got := e.LockedQC().View; got != w || e.CurrentView() != v {
 		t.Fatalf("%s w=%d: setup lock %d view %d, want lock %d in view %d", mode, w, got, e.CurrentView(), w, v)
 	}

@@ -48,8 +48,13 @@ func v131TCAsNextLeader(t *testing.T, fail bool) (*ConsensusEngine, *v131OrderJo
 		}
 		_ = am38Deliver(t, e, am38Timeout(setup, e, v, s, GenesisQC()))
 	}
-	if e.CurrentView() != v+1 {
-		t.Fatalf("view %d after a timeout quorum, want %d", e.CurrentView(), v+1)
+	// AM48 F8: a failed entry write leaves the node in v.
+	want := v + 1
+	if fail {
+		want = v
+	}
+	if e.CurrentView() != want {
+		t.Fatalf("view %d after a timeout quorum, want %d", e.CurrentView(), want)
 	}
 	j.drain()
 	return e, j, v
@@ -71,7 +76,8 @@ func TestV131NewViewAfterViewEntryJournal(t *testing.T) {
 	}
 }
 
-// A failed view-entry journal sends no NewView.
+// A failed view-entry journal sends no NewView, and (AM48 F8) the node
+// does not enter the view.
 func TestV131NoNewViewWhenViewEntryJournalFails(t *testing.T) {
 	_, j, _ := v131TCAsNextLeader(t, true)
 	if n := countOutputs(j.seen, OutputBroadcast, MsgNewView); n != 0 {

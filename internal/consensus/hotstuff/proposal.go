@@ -322,7 +322,7 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 		metricProposalRefused("justify_not_below_view").Inc()
 		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
 			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
-		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC); jErr != nil {
+		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC, p.View); jErr != nil {
 			return jErr
 		}
 		return &InvalidQCError{View: p.View, Reason: err.Error()}
@@ -330,30 +330,31 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 	return nil
 }
 
-// jumpToRejectedProposalQC is rule A for the justify QC of a proposal
-// refused by refuseMalformedProposal: the QC is treated as a standalone QC
-// from a Timeout or NewView. When qc.view > the current view and the QC
-// verifies against the committee that governs it (verifyJumpQC, either
-// domain, as a Timeout's or NewView's high QC), it enters qc.view + 1
-// through qcViewJump (AM38 item 1), the routine those QCs use. A QC at or
-// below the current view, or one that does not verify, is ignored: the
-// refused proposal never makes a lock-only update, and never moves the view
-// (AM48: a QC at or below the view does not). The equal case matters: the
-// public PrepareQC(v) wrapped by anyone in a proposal for v with justify v
-// must not pull a node in v's commit round to v+1 (resetting the
-// consecutive-timeout count and abandoning the round). The stateless ingress drops
-// (the consensus topic validator's Reject, processConsensusMsg) discard
-// the whole message, this QC included, before the engine. Caller must
-// hold e.mu.
-func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate) error {
-	if qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.View <= e.roundState.CurrentView() {
+// jumpToRejectedProposalQC is rule A (as amended by AM48, n42-52
+// 2026-12-09) for the justify QC of a proposal refused by
+// refuseMalformedProposal: once the QC verifies against the committee
+// that governs it (verifyJumpQC, either domain, as a Timeout's or
+// NewView's high QC) it goes through adoptQC like a standalone QC. Above
+// the current view it enters qc.view + 1. At or below the view it raises
+// the lock in place when above it, with no view move and c kept: the
+// carrier is for a view <= the QC's, so a QC of the current view is
+// raised in place (AM48 1.2). The equal case matters: the public
+// PrepareQC(v) wrapped by anyone in a proposal for v with justify v must
+// not pull a node in v's commit round to v+1 (resetting the
+// consecutive-timeout count and abandoning the round). A QC that does not
+// verify is ignored. The stateless ingress drops (the consensus topic
+// validator's Reject, processConsensusMsg) discard the whole message, this
+// QC included, before the engine. Caller must hold e.mu.
+func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate, proposalView ViewNumber) error {
+	if qc == nil || qc.View == 0 || !certViewValid(qc.View) ||
+		(qc.View <= e.roundState.CurrentView() && qc.View <= e.roundState.LockedQC().View) {
 		return nil
 	}
 	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
 		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
 		return nil
 	}
-	_, err := e.qcViewJump(qc)
+	_, err := e.qcViewJump(qc, adoptSrc{name: "refused-proposal-justify", carrierView: proposalView})
 	return err
 }
 
@@ -438,12 +439,18 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			"proposer", proposal.Proposer)
 	}
 
-	e.roundState.UpdateLockedQC(&proposal.JustifyQC)
+	if _, err := e.adoptQC(&proposal.JustifyQC, adoptSrc{name: "proposal-justify", carrierView: view, quiet: true}); err != nil {
+		return err
+	}
 
 	// Process piggybacked PrepareQC (chained mode).
 	if proposal.PrepareQC != nil {
 		if vErr := e.verifyQCWithSet(proposal.PrepareQC, e.resolveQCValidatorSet(proposal.PrepareQC.View, len(proposal.PrepareQC.Signers))); vErr == nil {
-			e.roundState.UpdateLockedQC(proposal.PrepareQC)
+			// AM48 1.2: a piggybacked PrepareQC above the view enters
+			// qc.view + 1; this proposal is then for a view the node left.
+			if moved, err := e.adoptQC(proposal.PrepareQC, adoptSrc{name: "proposal-prepareqc", carrierView: view, quiet: true}); err != nil || moved {
+				return err
+			}
 		} else {
 			log.Warn("rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
 		}
@@ -481,17 +488,28 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	// proposal signature covers (view, block) only, so a relayed repeat of
 	// the same signed proposal may carry another justify; it must not
 	// overwrite what the extends rule and the AM38 item 6 range check
-	// (pendingJustifyBlocks/Views) were evaluated against.
+	// (pendingJustifyBlocks/Views) were evaluated against. A repeat with
+	// another justify (verified and safe, above) is kept as an alternative:
+	// a copy with a valid stale justify that arrived first would otherwise
+	// fail the extends rule and shut out the genuine one (AM48 step 2,
+	// second review, finding 1). The kept justify is replaced only by the
+	// one whose block is the proposed block's recorded parent
+	// (promoteJustify), which is the only justify the extends rule passes.
 	if _, seen := e.pendingJustifyBlocks[view]; seen && e.pendingProposals[view] == proposal.BlockHash {
-		log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
-		return nil
+		e.noteJustifyAlt(view, proposal.JustifyQC.View, proposal.JustifyQC.BlockHash)
+		if !e.promoteJustify(view) {
+			log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
+			return nil
+		}
+	} else {
+		e.pendingProposals[view] = proposal.BlockHash
+		e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = proposal.JustifyQC.View
+		delete(e.pendingJustifyAlts, view)
 	}
-	e.pendingProposals[view] = proposal.BlockHash
-	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
-	if e.pendingJustifyViews == nil {
-		e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
-	}
-	e.pendingJustifyViews[view] = proposal.JustifyQC.View
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
@@ -590,6 +608,7 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 // import notice (onBlockImportedAt) and the AM42 catch-up (tryStandingVote),
 // so the vote is cast exactly once, by whichever of them completes the gate.
 func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
+	e.promoteJustify(view)
 	pending, ok := e.pendingProposals[view]
 	if !ok || !e.checkedBlocks[pending] || e.roundState.HasVotedInView(view) {
 		return false, nil
@@ -969,7 +988,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// and the QC is not held for later. It is verified above, so it still
 	// raises the lock (AM38 item 1, v1.3.1 G2(a)); no vote is cast.
 	if e.voteRefusedAfterTimeout(view, "commit") {
-		e.adoptVerifiedQC(&pqc.QC, "prepareqc-e7a")
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-e7a", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -1002,7 +1021,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 			"view", view, "blockHash", pqc.BlockHash)
 		// v1.3.1b G2: the PrepareQC was verified above; it still raises
 		// the lock (AM38 item 1). No vote.
-		e.adoptVerifiedQC(&pqc.QC, "prepareqc-extends-refused")
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-extends-refused", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -1010,7 +1029,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		return nil // observer/removed nodes do not cast commit votes
 	}
 
-	e.roundState.UpdateLockedQC(&pqc.QC)
+	_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc", carrierView: pqc.View, quiet: true}) // pqc.View == view: in place
 	e.roundState.EnterPreCommit()
 
 	// Journal the Round 2 commitment BEFORE signing/sending it. The snapshot
@@ -1168,6 +1187,7 @@ func (e *ConsensusEngine) extendsJustifyRound2(view ViewNumber, blockHash types.
 }
 
 func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Hash, unknownRefuses bool) bool {
+	e.promoteJustify(view)
 	justify, ok := e.pendingJustifyBlocks[view]
 	if ok && justify == (types.Hash{}) && e.profile1() {
 		return e.profile1ExtendsGenesis(view, blockHash)
@@ -1195,6 +1215,80 @@ func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Ha
 		return false
 	}
 	return true
+}
+
+// maxJustifyAlts bounds the alternative justifies kept per view (G3).
+const maxJustifyAlts = 4
+
+// justifyAlt is a verified justify relayed with a repeat of the view's
+// signed proposal (G3).
+type justifyAlt struct {
+	view  ViewNumber
+	block types.Hash
+}
+
+// noteJustifyAlt records another verified justify for view's pending
+// proposal. At most maxJustifyAlts are kept, the highest views: the
+// genuine justify is the leader's high QC, so stale copies lose. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) noteJustifyAlt(view, jView ViewNumber, jBlock types.Hash) {
+	if jBlock == e.pendingJustifyBlocks[view] && jView == e.pendingJustifyViews[view] {
+		return
+	}
+	alts := e.pendingJustifyAlts[view]
+	low := -1
+	for i, a := range alts {
+		if a.block == jBlock && a.view == jView {
+			return
+		}
+		if low < 0 || a.view < alts[low].view {
+			low = i
+		}
+	}
+	if e.pendingJustifyAlts == nil {
+		e.pendingJustifyAlts = make(map[ViewNumber][]justifyAlt)
+	}
+	if len(alts) < maxJustifyAlts {
+		e.pendingJustifyAlts[view] = append(alts, justifyAlt{view: jView, block: jBlock})
+		return
+	}
+	if jView > alts[low].view {
+		alts[low] = justifyAlt{view: jView, block: jBlock}
+	}
+}
+
+// promoteJustify swaps view's kept justify for an alternative when the
+// proposed block's parent is recorded, the kept justify is not that
+// parent and an alternative is, and no Round-1 vote was cast in view.
+// Reports whether it swapped. Caller must hold e.mu.
+func (e *ConsensusEngine) promoteJustify(view ViewNumber) bool {
+	alts := e.pendingJustifyAlts[view]
+	if len(alts) == 0 || e.roundState.HasVotedInView(view) {
+		return false
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok {
+		return false
+	}
+	parent, known := e.importedParents[pending]
+	if !known || parent == (types.Hash{}) || parent == e.pendingJustifyBlocks[view] {
+		return false
+	}
+	for i, a := range alts {
+		if a.block != parent {
+			continue
+		}
+		alts[i] = justifyAlt{view: e.pendingJustifyViews[view], block: e.pendingJustifyBlocks[view]}
+		e.pendingJustifyBlocks[view] = a.block
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = a.view
+		log.Info("repeat proposal: kept justify replaced by the one the block extends (G3)",
+			"view", view, "blockHash", pending, "justifyView", a.view, "justifyBlock", a.block)
+		return true
+	}
+	return false
 }
 
 // onBlockImported handles a durable BlockImported event and verifies the DA

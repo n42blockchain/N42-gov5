@@ -217,8 +217,7 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	}
 
 	if timeout.View < view {
-		e.adoptLateTimeoutHighQC(timeout)
-		return nil
+		return e.adoptLateTimeoutHighQC(timeout)
 	}
 
 	if timeout.View > view {
@@ -258,10 +257,16 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		if !e.verifyTimeoutSignature(vs, timeout) {
 			// v1.3.1 G2: the high QC verified above authenticates itself;
 			// it is adopted, the timeout is not counted.
-			e.adoptVerifiedQC(&timeout.HighQC, "timeout-bad-sender")
+			if _, err := e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout-bad-sender", carrierView: timeout.View}); err != nil {
+				return err
+			}
 			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
 		}
-		e.adoptTimeoutHighQC(timeout)
+		// AM48 1.2: a high QC above the view enters qc.view + 1; this
+		// Timeout is then for a view the node has left.
+		if moved, err := e.adoptTimeoutHighQC(timeout); err != nil || moved {
+			return err
+		}
 	}
 
 	nValidators := vs.Len()
@@ -346,40 +351,29 @@ func (e *ConsensusEngine) joinTimeoutAtFPlusOne(view ViewNumber, vs *ValidatorSe
 // otherwise stay hidden from the next leader whenever its holder's timeout
 // is not among those picked, and that leader's proposal would fail the
 // holder's safety rule view after view. UpdateLockedQC is monotonic, so a
-// lower QC never lowers the lock, and the consecutive-timeout count is left
-// alone (AM33).
+// lower QC never lowers the lock. The QC goes through adoptQC (AM48 1.2):
+// at or below the view it is raised in place and the consecutive-timeout
+// count is left alone (AM33); above the view the node enters qc.view + 1
+// (a QC entry, c reset), so the lock never sits above the view. It reports
+// whether the view moved.
 //
-// The raised lock is not journalled here. Adopting a QC only narrows what
+// An in-place raise is not journalled here. Adopting a QC only narrows what
 // this node will vote for; losing it in a crash restores the older, lower
 // lock, which every honest node may hold anyway. Commit safety rests on the
 // lock written with each commit vote (journalCommitVote writes the full
 // in-memory lock), and the next snapshot persists the raised lock as usual
 // (persistableLock). This matches the TC, NewView and SyncInfo adoptions.
 // Caller must hold e.mu.
-func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) {
+func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) (bool, error) {
 	if timeout.HighQC.View <= e.roundState.LockedQC().View {
-		return
+		return false, nil
 	}
-	log.Info("hotstuff: lock raised from a timeout's high QC (AM38)",
+	log.Info("hotstuff: timeout's high QC above the lock (AM38)",
 		"timeoutView", timeout.View, "sender", timeout.Sender,
 		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View,
 		"tMs", time.Now().UnixMilli())
-	e.roundState.UpdateLockedQC(&timeout.HighQC)
-}
-
-// adoptVerifiedQC (AM38 item 1, v1.3.1 G2) raises the lock to qc, a
-// certificate the caller has already VERIFIED, through the same monotonic
-// routine the normal vote path uses (UpdateLockedQC). It casts no vote and
-// never lowers the lock. Like adoptTimeoutHighQC it is not journalled here:
-// adopting a QC only narrows what this node will vote for. Caller must hold
-// e.mu.
-func (e *ConsensusEngine) adoptVerifiedQC(qc *QuorumCertificate, source string) {
-	if qc == nil || qc.View <= e.roundState.LockedQC().View {
-		return
-	}
-	log.Info("hotstuff: lock raised from a verified QC (AM38)", "source", source,
-		"oldLockView", e.roundState.LockedQC().View, "newLockView", qc.View, "blockHash", qc.BlockHash)
-	e.roundState.UpdateLockedQC(qc)
+	// Every caller verified the sender's signature first.
+	return e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout", carrierView: timeout.View, carrierVerified: true})
 }
 
 // adoptEmbeddedQC verifies qc -- a certificate carried by a message this
@@ -388,48 +382,61 @@ func (e *ConsensusEngine) adoptVerifiedQC(qc *QuorumCertificate, source string) 
 // (AM38 item 1, v1.3.1 G2). A QC authenticates itself, so the carrier need
 // not. The BLS check runs only when qc is above the lock. Caller must hold
 // e.mu.
-func (e *ConsensusEngine) adoptEmbeddedQC(qc *QuorumCertificate, source string) {
+func (e *ConsensusEngine) adoptEmbeddedQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
 	if qc == nil || qc.View <= e.roundState.LockedQC().View || !certViewValid(qc.View) {
-		return
+		return false, nil
 	}
 	if err := e.verifyEmbeddedQC(qc); err != nil {
-		log.Debug("hotstuff: carried QC does not verify, not adopted", "source", source, "qcView", qc.View, "err", err)
-		return
+		log.Debug("hotstuff: carried QC does not verify, not adopted", "source", src.name, "qcView", qc.View, "err", err)
+		return false, nil
 	}
-	e.adoptVerifiedQC(qc, source)
+	return e.adoptQC(qc, src)
 }
 
 // adoptPrepareDomainQC is adoptEmbeddedQC for a certificate that can only
 // be a PrepareQC (a PrepareQC message, a proposal's piggybacked PrepareQC):
 // it verifies in the vote domain only. Caller must hold e.mu.
-func (e *ConsensusEngine) adoptPrepareDomainQC(qc *QuorumCertificate, source string) {
+func (e *ConsensusEngine) adoptPrepareDomainQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
 	if qc == nil || qc.View <= e.roundState.LockedQC().View || !certViewValid(qc.View) {
-		return
+		return false, nil
 	}
 	if err := e.verifyQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers))); err != nil {
-		log.Debug("hotstuff: carried PrepareQC does not verify, not adopted", "source", source, "qcView", qc.View, "err", err)
-		return
+		log.Debug("hotstuff: carried PrepareQC does not verify, not adopted", "source", src.name, "qcView", qc.View, "err", err)
+		return false, nil
 	}
-	e.adoptVerifiedQC(qc, source)
+	return e.adoptQC(qc, src)
 }
 
 // adoptLateMessageQC (v1.3.1 G2) adopts the certificates a message for a
 // view this node has already left carries: a PrepareQC message's QC
 // (bound to its envelope), a proposal's justify and piggybacked PrepareQC.
 // Each is verified only when above the lock. Caller must hold e.mu.
-func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) {
+func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 	switch msg.Type {
 	case MsgPrepareQC:
+		// The QC view and block must match the envelope (review M7). The
+		// check is redundant for movement: a late carrier is for a view
+		// below the node's, so adoptQC raises any QC of view <= V in place
+		// whatever the binding, and a QC above V enters q+1 on its own
+		// verification. It is kept because a PrepareQC message is defined
+		// as the binding of its QC to its envelope (processPrepareQC
+		// refuses a mismatch before anything else), and a carrier that
+		// fails its own definition contributes as little as possible here.
 		if pqc, ok := msg.Payload.(*PrepareQCMsg); ok && pqc != nil &&
 			pqc.QC.View == pqc.View && pqc.QC.BlockHash == pqc.BlockHash {
-			e.adoptPrepareDomainQC(&pqc.QC, "late-prepareqc")
+			_, err := e.adoptPrepareDomainQC(&pqc.QC, adoptSrc{name: "late-prepareqc", carrierView: pqc.View})
+			return err
 		}
 	case MsgProposal:
 		if p, ok := msg.Payload.(*Proposal); ok && p != nil {
-			e.adoptEmbeddedQC(&p.JustifyQC, "late-proposal-justify")
-			e.adoptPrepareDomainQC(p.PrepareQC, "late-proposal-prepareqc")
+			if _, err := e.adoptEmbeddedQC(&p.JustifyQC, adoptSrc{name: "late-proposal-justify", carrierView: p.View}); err != nil {
+				return err
+			}
+			_, err := e.adoptPrepareDomainQC(p.PrepareQC, adoptSrc{name: "late-proposal-prepareqc", carrierView: p.View})
+			return err
 		}
 	}
+	return nil
 }
 
 // dropHeldCommitQC discards the held two-phase CommitVote (E7a timeout or a
@@ -439,7 +446,8 @@ func (e *ConsensusEngine) dropHeldCommitQC(reason string) {
 	if e.pendingCommitQC == nil {
 		return
 	}
-	e.adoptVerifiedQC(&e.pendingCommitQC.QC, reason)
+	// The held QC is of a view <= the current one: an in-place raise.
+	_, _ = e.adoptQC(&e.pendingCommitQC.QC, adoptSrc{name: reason, carrierView: e.pendingCommitQC.View})
 	e.pendingCommitQC = nil
 }
 
@@ -492,9 +500,9 @@ func (e *ConsensusEngine) timeoutVerifyInputs(timeout *TimeoutMessage) (bls.Publ
 // left (AM38 item 1): it is not counted anywhere, but its high QC is adopted
 // once the sender's signature (against the set of that view) and the QC
 // verify. Only a QC above the lock costs any crypto. Caller must hold e.mu.
-func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
+func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) error {
 	if timeout == nil || timeout.HighQC.View <= e.roundState.LockedQC().View {
-		return
+		return nil
 	}
 	vs := e.p1Set
 	if vs == nil {
@@ -502,15 +510,16 @@ func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) {
 	}
 	if !e.verifyTimeoutSignature(vs, timeout) {
 		// v1.3.1 G2: the QC authenticates itself; the timeout is ignored.
-		e.adoptEmbeddedQC(&timeout.HighQC, "late-timeout-bad-sender")
-		return
+		_, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "late-timeout-bad-sender", carrierView: timeout.View})
+		return err
 	}
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		log.Debug("hotstuff: late timeout with an invalid high QC, not adopted",
 			"timeoutView", timeout.View, "sender", timeout.Sender, "err", err)
-		return
+		return nil
 	}
-	e.adoptTimeoutHighQC(timeout)
+	_, err := e.adoptTimeoutHighQC(timeout)
+	return err
 }
 
 // formJoinCertLocked forms the JC of a weak-sync join to targetView from
@@ -569,6 +578,10 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	}
 
 	// Verify BLS signature so a forged timeout can't pollute anything downstream.
+	// The check uses the current set: an honest future Timeout signed by a
+	// set this node does not hold yet fails here, and its QC(V) then moves
+	// no view (adoptSrc.carrierVerified; see entersOnEqual's TODO for the
+	// epoch-boundary liveness test).
 	pk, err := e.validatorSet().GetPublicKey(timeout.Sender)
 	if err != nil {
 		return err
@@ -577,7 +590,9 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if !VerifyBLSSignature(timeout.Signature, pk, msg) {
 		// v1.3.1 G2: the high QC authenticates itself; the timeout is
 		// neither counted nor retained.
-		e.adoptEmbeddedQC(&timeout.HighQC, "future-timeout-bad-sender")
+		if _, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "future-timeout-bad-sender", carrierView: timeout.View}); err != nil {
+			return err
+		}
 		return &InvalidSignatureError{View: timeout.View, ValidatorIndex: timeout.Sender}
 	}
 
@@ -585,9 +600,6 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		return err
 	}
-	// AM38 item 1: signature and high QC both verified.
-	e.adoptTimeoutHighQC(timeout)
-
 	if e.futureTimeouts == nil {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
 	}
@@ -598,6 +610,16 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 			Sender:    timeout.Sender,
 			Signature: append([]byte(nil), timeout.Signature...),
 		}
+	}
+
+	// AM38 item 1: signature and high QC both verified. AM48 1.2: a high QC
+	// above the view enters qc.view + 1 (the Timeout, kept above, seeds
+	// that view or a later join); the join below is then re-evaluated on
+	// the next future Timeout.
+	// TODO(AM48 B+): a prepare-domain QC of the current view stays in place
+	// here until the B+ hold lands.
+	if moved, err := e.adoptTimeoutHighQC(timeout); err != nil || moved {
+		return err
 	}
 
 	threshold := weakJoinThreshold(e.validatorSet())
@@ -729,8 +751,7 @@ func (e *ConsensusEngine) processNewView(nv *NewViewMsg) error {
 		return nil
 	}
 	if nv.View <= view {
-		e.adoptLateNewViewQC(nv)
-		return nil
+		return e.adoptLateNewViewQC(nv)
 	}
 
 	expectedLeader := e.LeaderForView(nv.View, e.validatorSet())
@@ -770,18 +791,12 @@ func (e *ConsensusEngine) processNewView(nv *NewViewMsg) error {
 		return err
 	}
 
-	e.roundState.UpdateLockedQC(&nv.TimeoutCert.HighQC)
-	e.roundState.UpdateHighestTC(&nv.TimeoutCert)
-	e.countTCAdvance(nv.TimeoutCert.View)
-
 	log.Info("received NewView, advancing", "oldView", view, "newView", nv.View,
 		"tcView", nv.TimeoutCert.View, "highQCView", nv.TimeoutCert.HighQC.View)
 
-	if err := e.advanceToView(nv.View); err != nil {
-		return err
-	}
-	actualView := e.roundState.CurrentView()
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: actualView})
+	tc := nv.TimeoutCert
+	_, err = e.adoptQC(&tc.HighQC, adoptSrc{name: "newview", carrierView: nv.View, tc: &tc, countTC: true})
+	return err
 }
 
 // processDecide processes a Decide message from the leader.
@@ -789,8 +804,7 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 	currentView := e.roundState.CurrentView()
 
 	if decide.View < currentView {
-		e.adoptLateDecideQC(decide)
-		return nil
+		return e.adoptLateDecideQC(decide)
 	}
 
 	quorumSize := e.validatorSet().QuorumSize()
@@ -829,28 +843,21 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 
 	log.Info("received Decide, committing block", "view", decide.View, "blockHash", decide.BlockHash)
 
-	now := time.Now()
-	e.viewTiming.CommitQCFormed = &now
-
-	e.roundState.UpdateLockedQC(&decide.CommitQC)
-	e.roundState.Commit(decide.CommitQC.Clone())
-
-	if err := e.emit(EngineOutput{
-		Type: OutputBlockCommitted,
-		View: decide.View,
-		Hash: decide.BlockHash,
-		QC:   &decide.CommitQC,
-	}); err != nil {
-		return err
-	}
-
-	nextView := decide.View + 1
-	if err := e.advanceToView(nextView); err != nil {
-		return err
-	}
-
-	actualView := e.roundState.CurrentView()
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: actualView})
+	// AM48 1.2: CommitQC(decide.View) enters decide.View + 1 (a commit-domain
+	// QC of the current view casts no CommitVote). The commit is reported
+	// only once that entry is journalled (F8).
+	_, err := e.adoptQC(&decide.CommitQC, adoptSrc{name: "decide", carrierView: decide.View, decide: true,
+		onEntered: func() error {
+			now := time.Now()
+			e.viewTiming.CommitQCFormed = &now
+			return e.emit(EngineOutput{
+				Type: OutputBlockCommitted,
+				View: decide.View,
+				Hash: decide.BlockHash,
+				QC:   &decide.CommitQC,
+			})
+		}})
+	return err
 }
 
 // adoptLateDecideQC (AM38 item 1, v1.3.1 G2(c)) adopts the CommitQC of a
@@ -859,28 +866,30 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 // (quorum size, view and block binding, commit-domain aggregate) before it
 // touches the lock; nothing is committed and no vote is cast here. Caller
 // must hold e.mu.
-func (e *ConsensusEngine) adoptLateDecideQC(decide *Decide) {
+func (e *ConsensusEngine) adoptLateDecideQC(decide *Decide) error {
 	qc := &decide.CommitQC
 	if qc.View <= e.roundState.LockedQC().View {
-		return
+		return nil
 	}
 	if qc.View != decide.View || qc.BlockHash != decide.BlockHash ||
 		qc.SignerCount() < e.validatorSet().QuorumSize() {
-		return
+		return nil
 	}
 	if err := e.verifyCommitQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers))); err != nil {
 		log.Debug("hotstuff: late Decide with an invalid CommitQC, not adopted", "view", decide.View, "err", err)
-		return
+		return nil
 	}
-	e.adoptVerifiedQC(qc, "late-decide")
+	_, err := e.adoptQC(qc, adoptSrc{name: "late-decide", carrierView: decide.View})
+	return err
 }
 
 // adoptLateNewViewQC (AM38 item 1, v1.3.1 G2(d)) adopts the TC high QC of a
 // NewView for a view this node has already reached or left when it is above
 // the lock, once the QC verifies (in either signing domain, as every
 // embedded QC). Caller must hold e.mu.
-func (e *ConsensusEngine) adoptLateNewViewQC(nv *NewViewMsg) {
-	e.adoptEmbeddedQC(&nv.TimeoutCert.HighQC, "late-newview")
+func (e *ConsensusEngine) adoptLateNewViewQC(nv *NewViewMsg) error {
+	_, err := e.adoptEmbeddedQC(&nv.TimeoutCert.HighQC, adoptSrc{name: "late-newview", carrierView: nv.View})
+	return err
 }
 
 // tryFormTCAndAdvance builds a TC from the current timeout_collector and broadcasts NewView.
@@ -911,10 +920,6 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 		return err
 	}
 
-	e.roundState.UpdateLockedQC(&tc.HighQC)
-	e.roundState.UpdateHighestTC(tc)
-	e.countTCAdvance(tc.View)
-
 	// Only the legitimate next-view leader announces the NewView; every other
 	// node advances LOCALLY on its own quorum and the TC travels via the
 	// SyncInfo piggyback (HighTC on subsequent votes/timeouts). View
@@ -932,40 +937,37 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 			"view", currentView, "nextView", nextView, "highQCView", tc.HighQC.View)
 	}
 
-	if err := e.advanceToView(nextView); err != nil {
-		return err
-	}
-
 	// AM38 item 9, v1.3.1 G5: the NewView announces this node acting in
 	// nextView, so it leaves only after advanceToView journalled the view
 	// entry. A failed entry journal sends no NewView (the TC still travels
 	// as SyncInfo on later votes and timeouts).
-	if isNewLeader && !e.removed {
+	sendNewView := func() error {
+		if !isNewLeader || e.removed {
+			return nil
+		}
 		if !e.viewEntryDurable(nextView) {
 			log.Warn("hotstuff: NOT SENDING NEWVIEW — the view entry could not be journalled (AM38 item 9)",
 				"view", nextView)
-		} else {
-			nvSig := e.secretKey.Sign(e.newViewSigningMessage(nextView))
-			newView := &NewViewMsg{
-				View:        nextView,
-				TimeoutCert: *tc,
-				Leader:      e.myIndex,
-				Signature:   nvSig.Marshal(),
-			}
-			if err := e.emit(EngineOutput{
-				Type: OutputBroadcast,
-				Message: &ConsensusMsg{
-					Type:    MsgNewView,
-					Payload: newView,
-				},
-			}); err != nil {
-				return err
-			}
+			return nil
 		}
+		nvSig := e.secretKey.Sign(e.newViewSigningMessage(nextView))
+		newView := &NewViewMsg{
+			View:        nextView,
+			TimeoutCert: *tc,
+			Leader:      e.myIndex,
+			Signature:   nvSig.Marshal(),
+		}
+		return e.emit(EngineOutput{
+			Type: OutputBroadcast,
+			Message: &ConsensusMsg{
+				Type:    MsgNewView,
+				Payload: newView,
+			},
+		})
 	}
-
-	actualView := e.roundState.CurrentView()
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: actualView})
+	_, err = e.adoptQC(&tc.HighQC, adoptSrc{name: "tc-formed", carrierView: currentView, tc: tc, countTC: true,
+		afterAdvance: sendNewView})
+	return err
 }
 
 // countTCAdvance bumps n42_tc_formed_total once per TC view: a TC formed

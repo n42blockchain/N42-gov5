@@ -231,16 +231,19 @@ func TestHotStuff2RejectsDecideBlockHashMismatch(t *testing.T) {
 }
 
 func TestHotStuff2FutureMessageBufferCap(t *testing.T) {
-	setup := newTestSetup(t, 4)
+	// Enough members that the per-sender cap does not bind first.
+	setup := newTestSetup(t, 10)
 	engine, _ := newTestEngine(t, setup, 0)
 
 	for i := 0; i < MaxFutureMessages+25; i++ {
 		view := ViewNumber(2 + (i % FutureViewWindow))
+		voter := ValidatorIndex(1 + i%9)
+		hash := types.Hash{byte(i), byte(i >> 8)}
 		vote := &Vote{
 			View:      view,
-			BlockHash: types.Hash{byte(i)},
-			Voter:     1,
-			Signature: []byte{byte(i)},
+			BlockHash: hash,
+			Voter:     voter,
+			Signature: setup.keys[voter].Sign(engine.voteSigningMessage(view, hash)).Marshal(),
 		}
 		if err := engine.ProcessEvent(ConsensusEvent{
 			Type: EventMessage,
@@ -259,6 +262,48 @@ func TestHotStuff2FutureMessageBufferCap(t *testing.T) {
 	}
 	if got := engine.CurrentView(); got != 1 {
 		t.Fatalf("future messages changed current view to %d", got)
+	}
+}
+
+// The future buffer holds at most MaxFutureMessagesPerSender verified
+// messages per sender, keeping that sender's lowest views, and nothing from
+// an index outside the set: one sender cannot crowd out the others.
+func TestFutureMessageBufferPerSenderCap(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	engine, _ := newTestEngine(t, setup, 0)
+	deliver := func(voter ValidatorIndex, view ViewNumber, i int) {
+		t.Helper()
+		hash := types.Hash{byte(i), byte(i >> 8)}
+		sig := []byte{byte(i)}
+		if int(voter) < len(setup.keys) {
+			sig = setup.keys[voter].Sign(engine.voteSigningMessage(view, hash)).Marshal()
+		}
+		vote := &Vote{View: view, BlockHash: hash, Voter: voter, Signature: sig}
+		if err := engine.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgVote, Payload: vote}}); err != nil {
+			t.Fatalf("future vote %d: %v", i, err)
+		}
+	}
+	// Sender 1 sends 3x its cap, highest views first.
+	for i := 0; i < 3*MaxFutureMessagesPerSender; i++ {
+		deliver(1, ViewNumber(2+FutureViewWindow-1-(i%FutureViewWindow)), i)
+	}
+	deliver(2, 3, 1000)   // another member still gets in
+	deliver(100, 3, 1001) // no such member
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	per := map[ValidatorIndex]int{}
+	var maxView1 ViewNumber
+	for _, fm := range engine.futureMsgBuffer {
+		per[fm.sender]++
+		if fm.sender == 1 && fm.view > maxView1 {
+			maxView1 = fm.view
+		}
+	}
+	if per[1] != MaxFutureMessagesPerSender || per[2] != 1 || per[100] != 0 {
+		t.Fatalf("buffered per sender %v, want %d for sender 1, 1 for sender 2, none for 100", per, MaxFutureMessagesPerSender)
+	}
+	if maxView1 > ViewNumber(2+MaxFutureMessagesPerSender-1) {
+		t.Fatalf("sender 1 kept view %d, want only its %d lowest views", maxView1, MaxFutureMessagesPerSender)
 	}
 }
 
