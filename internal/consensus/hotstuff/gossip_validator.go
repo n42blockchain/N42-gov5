@@ -73,10 +73,12 @@ var errConsensusField = errors.New("consensus message field out of range")
 // individually signed message and the bitmap width of a certificate the
 // sender must itself have verified.
 //
-// A piggybacked SyncInfo TC (HighTC) is only checked for the view bound: an
-// honest node records a higher TC it cannot use yet without verifying it
-// (processEmbeddedTC) and re-sends it, so its width says nothing about the
-// sender.
+// A piggybacked SyncInfo TC (HighTC) is only checked for the view bound.
+// This binary verifies a TC before recording it as its highest TC
+// (processEmbeddedTC) and so only re-sends TCs it verified, but the pin
+// binary still records a higher non-advancing TC without verifying it and
+// re-sends it, so while pin peers remain its width says nothing about the
+// sender; the receiver verifies it before any use.
 func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 	return checkConsensusMsgFieldsWith(msg, p1, true)
 }
