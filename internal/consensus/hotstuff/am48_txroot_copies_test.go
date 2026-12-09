@@ -61,6 +61,28 @@ func TestAM48_FutureBufferBadRootCopiesKeepGenuine(t *testing.T) {
 	}
 }
 
+// Current view: a copy with a bad root after the genuine one cancels the
+// DA expectation instead of replacing it.
+func TestAM48_BadRootCopyAfterGenuineNoDAFailure(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _, v := v131FollowerAt(t, setup, 3)
+	blk, parent := types.Hash{0x91}, types.Hash{0x92}
+	good := types.Hash{0x93}
+	leader := int(LeaderForView(v, setup.vs))
+	genuine := p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, v-1, parent), leader)
+	genuine.TxRootHash = good
+	bad := *genuine
+	bad.TxRootHash = types.Hash{0x94}
+	for _, p := range []*Proposal{genuine, &bad} {
+		if err := p1Deliver(e, MsgProposal, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f2Imported(t, e, blk, parent, good); err != nil {
+		t.Fatalf("genuine block failed at import after a bad-root copy: %v", err)
+	}
+}
+
 // Variant preference by certificates: a full group keeps the copies with
 // the highest justify views; a copy ranking below all of them is dropped
 // and one ranking above evicts the lowest.
