@@ -177,7 +177,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
-		return err
+		return voteOrderAbstain(err)
 	}
 
 	// S19 (6co): this node is proposing blockHash as leader for view -- record
@@ -415,7 +415,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		}
 		log.Info("import-gated vote: block already imported, voting now", "view", view, "blockHash", proposal.BlockHash)
 		if err := e.journalPrepareVote(view, proposal.BlockHash); err != nil {
-			return err // abstain: the commitment is not durable
+			return voteOrderAbstain(err) // abstain: refused or not durable
 		}
 		return e.sendVote(view, proposal.BlockHash)
 	}
@@ -466,7 +466,7 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
-		return false, err // abstain: the commitment is not durable
+		return false, voteOrderAbstain(err) // abstain: refused or not durable
 	}
 	log.Info("header vote: block header known and extends its JustifyQC block, voting",
 		"view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
@@ -522,7 +522,7 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
-		return false, err // abstain: the commitment is not durable
+		return false, voteOrderAbstain(err) // abstain: refused or not durable
 	}
 	log.Info("deferred vote: block checked and parent imported, voting", "view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
 	return true, e.sendVote(view, pending)
@@ -911,7 +911,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// justifies become durable together — a restart can never resume with a
 	// commit vote on disk and a staler lock, or vice versa.
 	if err := e.journalCommitVote(view, pqc.BlockHash); err != nil {
-		return err // abstain: the commitment is not durable
+		return voteOrderAbstain(err) // abstain: refused or not durable
 	}
 
 	// Send CommitVote (Round 2).
@@ -1139,7 +1139,7 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 			return nil
 		}
 		if err := e.journalPrepareVote(view, blockHash); err != nil {
-			return err // abstain: the commitment is not durable
+			return voteOrderAbstain(err) // abstain: refused or not durable
 		}
 		log.Info("import-gated vote: casting deferred vote after import", "view", view, "blockHash", blockHash)
 		return e.sendVote(view, blockHash)

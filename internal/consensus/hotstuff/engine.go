@@ -571,20 +571,39 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 // a vote: it would break the increasing view order of this node's votes.
 var errVoteOrder = errors.New("hotstuff: vote refused (AM48 5a vote order)")
 
+// voteOrderAbstain turns an AM48 5a refusal from a vote journal helper into
+// a plain abstention (no error): the refusal is a decision, logged and
+// counted by voteOrderRefused, not a failure of the event. Any other error
+// is returned unchanged.
+func voteOrderAbstain(err error) error {
+	if errors.Is(err, errVoteOrder) {
+		return nil
+	}
+	return err
+}
+
 // voteOrderRefused is the AM48 5a gate, checked by the vote journal helpers
 // (the single point before a vote is journalled and signed) after
 // voteRefusedAfterTimeout, which already gives v > the E7a timeout view.
 // With lvv / lcvv the Round-1 / CommitVote watermarks:
-//   - commit: a CommitVote in v needs v >= lvv and v > lcvv;
+//   - prepare: a Round-1 vote (or a proposal, the leader's Round-1
+//     commitment) in v needs v > lvv and v > lcvv;
+//   - commit: a CommitVote in v needs v >= lvv and v > lcvv.
 //
 // A re-send of the commitment already recorded for the phase (same view,
 // same block: the same deterministic signature) is not a new vote and is
-// not refused. Each (view, round) is logged and counted once.
+// not refused: the AM42 restarted leader re-emits its journalled proposal
+// through the propose path, and a leader may rebuild its PrepareQC. Each (view, round) is logged and counted once.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) voteOrderRefused(view ViewNumber, hash types.Hash, round string) bool {
 	lvv, lvh, lcvv, lcvh := e.roundState.VoteCommitments()
 	var refused bool
 	switch round {
+	case "prepare":
+		if view == lvv && hash == lvh {
+			return false // re-send of the recorded Round-1 commitment
+		}
+		refused = view <= lvv || view <= lcvv
 	case "commit":
 		if view == lcvv && hash == lcvh {
 			return false // re-send of the recorded CommitVote
@@ -680,6 +699,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 	// E7a, defense in depth: every caller checks voteRefusedAfterTimeout first.
 	if e.voteRefusedAfterTimeout(view, "prepare") {
 		return errTimedOutView
+	}
+	if e.voteOrderRefused(view, hash, "prepare") { // AM48 5a
+		return errVoteOrder
 	}
 	// Non-members never release a vote (sendVote gates on isMember), so there is
 	// no commitment to make durable — skip the write, keep the in-memory

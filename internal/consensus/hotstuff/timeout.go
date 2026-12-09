@@ -1080,7 +1080,7 @@ func (e *ConsensusEngine) tryStandingVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
-		return false, err
+		return false, voteOrderAbstain(err)
 	}
 	return true, e.sendVote(view, pending)
 }

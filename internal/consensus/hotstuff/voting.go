@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"time"
 
 	"github.com/n42blockchain/N42/crypto/bls/blst"
@@ -305,7 +306,7 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		// step instead of leaving the view wedged behind a PrepareQC that was
 		// built but never broadcast.
 		e.prepareQC = nil
-		return err
+		return voteOrderAbstain(err)
 	}
 
 	// S19 (6co): journalCommitVote just returned successfully -- if this
@@ -357,6 +358,9 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 		return nil
 	}
 	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if errors.Is(err, errVoteOrder) {
+			return nil // AM48 5a: refused for good, nothing to hold
+		}
 		if e.pendingCommitQC == nil && e.roundState.CurrentView() == view {
 			e.pendingCommitQC = held
 		}
