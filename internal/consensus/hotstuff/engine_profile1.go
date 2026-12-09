@@ -51,34 +51,42 @@ func (e *ConsensusEngine) profile1SetSafe() *ValidatorSet {
 
 // profile1PersistedSetError compares a persisted validator-set record with
 // the fixed genesis set of a profile-1 chain and names the first
-// difference: the length, then per index the address and the BLS public
-// key, then f. nil on other chains and for an identical record.
+// difference. nil on other chains and for an identical record.
 func (e *ConsensusEngine) profile1PersistedSetError(kind string, epoch uint64, validators []ValidatorInfo, f uint32) error {
 	set := e.profile1SetSafe()
 	if set == nil {
 		return nil
 	}
-	fail := func(format string, args ...any) error {
-		return fmt.Errorf("%w: %s epoch %d record: %s", ErrProfile1PersistedSet, kind, epoch, fmt.Sprintf(format, args...))
+	if diff := validatorSetDiff(set, validators, f); diff != "" {
+		return fmt.Errorf("%w: %s epoch %d record: %s", ErrProfile1PersistedSet, kind, epoch, diff)
 	}
+	return nil
+}
+
+// validatorSetDiff describes the first difference between validators/f and
+// set: the length, then per index the address and the BLS public key, then
+// f. "" when identical. A missing or unserializable key on either side is a
+// difference, never equal to another missing key.
+func validatorSetDiff(set *ValidatorSet, validators []ValidatorInfo, f uint32) string {
 	if uint32(len(validators)) != set.Len() {
-		return fail("%d validators, genesis has %d", len(validators), set.Len())
+		return fmt.Sprintf("%d validators, genesis has %d", len(validators), set.Len())
 	}
 	for i, v := range validators {
 		idx := ValidatorIndex(i)
 		addr, _ := set.GetAddress(idx)
 		if v.Address != addr {
-			return fail("validator %d address %s, genesis has %s", i, v.Address.Hex(), addr.Hex())
+			return fmt.Sprintf("validator %d address %s, genesis has %s", i, v.Address.Hex(), addr.Hex())
 		}
 		pk, _ := set.GetPublicKey(idx)
-		if got, want := publicKeyBytes(v.PublicKey), publicKeyBytes(pk); !bytes.Equal(got, want) {
-			return fail("validator %d BLS key %x, genesis has %x", i, got, want)
+		got, want := publicKeyBytes(v.PublicKey), publicKeyBytes(pk)
+		if len(got) == 0 || len(want) == 0 || !bytes.Equal(got, want) {
+			return fmt.Sprintf("validator %d BLS key %x, genesis has %x", i, got, want)
 		}
 	}
 	if f != set.FaultTolerance() {
-		return fail("f %d, genesis has %d", f, set.FaultTolerance())
+		return fmt.Sprintf("f %d, genesis has %d", f, set.FaultTolerance())
 	}
-	return nil
+	return ""
 }
 
 // publicKeyBytes is the serialized key, nil for a missing key: a nil
