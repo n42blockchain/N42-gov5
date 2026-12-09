@@ -289,7 +289,7 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 		metricProposalRefused("justify_not_below_view").Inc()
 		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
 			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
-		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC); jErr != nil {
+		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC, p.View); jErr != nil {
 			return jErr
 		}
 		return &InvalidQCError{View: p.View, Reason: err.Error()}
@@ -312,7 +312,7 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 // (the consensus topic validator's Reject, processConsensusMsg) discard
 // the whole message, this QC included, before the engine. Caller must
 // hold e.mu.
-func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate) error {
+func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate, proposalView ViewNumber) error {
 	if qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.View <= e.roundState.CurrentView() {
 		return nil
 	}
@@ -320,7 +320,7 @@ func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate) error 
 		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
 		return nil
 	}
-	_, err := e.qcViewJump(qc)
+	_, err := e.qcViewJump(qc, adoptSrc{name: "refused-proposal-justify", carrierView: proposalView})
 	return err
 }
 
@@ -405,12 +405,16 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			"proposer", proposal.Proposer)
 	}
 
-	e.roundState.UpdateLockedQC(&proposal.JustifyQC)
+	if _, err := e.adoptQC(&proposal.JustifyQC, adoptSrc{name: "proposal-justify", carrierView: view, lockOnly: true, quiet: true}); err != nil {
+		return err
+	}
 
 	// Process piggybacked PrepareQC (chained mode).
 	if proposal.PrepareQC != nil {
 		if vErr := e.verifyQCWithSet(proposal.PrepareQC, e.resolveQCValidatorSet(proposal.PrepareQC.View, len(proposal.PrepareQC.Signers))); vErr == nil {
-			e.roundState.UpdateLockedQC(proposal.PrepareQC)
+			if _, err := e.adoptQC(proposal.PrepareQC, adoptSrc{name: "proposal-prepareqc", carrierView: view, lockOnly: true, quiet: true}); err != nil {
+				return err
+			}
 		} else {
 			log.Warn("rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
 		}
@@ -937,7 +941,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// and the QC is not held for later. It is verified above, so it still
 	// raises the lock (AM38 item 1, v1.3.1 G2(a)); no vote is cast.
 	if e.voteRefusedAfterTimeout(view, "commit") {
-		e.adoptVerifiedQC(&pqc.QC, "prepareqc-e7a")
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-e7a", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -970,7 +974,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 			"view", view, "blockHash", pqc.BlockHash)
 		// v1.3.1b G2: the PrepareQC was verified above; it still raises
 		// the lock (AM38 item 1). No vote.
-		e.adoptVerifiedQC(&pqc.QC, "prepareqc-extends-refused")
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-extends-refused", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -978,7 +982,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		return nil // observer/removed nodes do not cast commit votes
 	}
 
-	e.roundState.UpdateLockedQC(&pqc.QC)
+	_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc", carrierView: pqc.View, quiet: true}) // pqc.View == view: in place
 	e.roundState.EnterPreCommit()
 
 	// Journal the Round 2 commitment BEFORE signing/sending it. The snapshot

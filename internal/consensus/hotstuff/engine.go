@@ -2005,7 +2005,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 	if msgView > 0 && msgView < currentView && msg.Type != MsgDecide && msg.Type != MsgNewView {
 		// v1.3.1 G2: a late PrepareQC or proposal still carries verifiable
 		// certificates; those above the lock raise it.
-		e.adoptLateMessageQC(&msg)
+		adoptErr := e.adoptLateMessageQC(&msg)
 		if msg.Type == MsgProposal {
 			if p, ok := msg.Payload.(*Proposal); ok {
 				e.checkStaleProposal(p)
@@ -2023,10 +2023,12 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		}
 		if msg.Type == MsgTimeout {
 			if tm, ok := msg.Payload.(*TimeoutMessage); ok && tm != nil && certViewValid(tm.View) {
-				e.adoptLateTimeoutHighQC(tm)
+				if err := e.adoptLateTimeoutHighQC(tm); err != nil && adoptErr == nil {
+					adoptErr = err
+				}
 			}
 		}
-		return nil
+		return adoptErr
 	}
 
 	return e.dispatchMessage(msg, mt)
@@ -2233,7 +2235,7 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 
 	log.Info("SyncInfo TC view jump: catching up to network",
 		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
-	return e.syncInfoTCJump(tc, targetView)
+	return e.syncInfoTCJump(tc)
 }
 
 // verifyTCCarrier runs the carrier's own checks before its piggybacked TC
@@ -2331,19 +2333,13 @@ func (e *ConsensusEngine) verifySyncInfoTC(tc *TimeoutCertificate) error {
 	return nil
 }
 
-// syncInfoTCJump adopts a TC verified by verifySyncInfoTC and moves to
-// targetView = viewAfterTC(tc.View) > the current view: the TC becomes the
-// highest TC, its high_qc raises the lock. Caller must hold e.mu.
-func (e *ConsensusEngine) syncInfoTCJump(tc *TimeoutCertificate, targetView ViewNumber) error {
-	e.roundState.UpdateHighestTC(tc)
-	e.roundState.UpdateLockedQC(&tc.HighQC)
-	// AM33: a TC, including one adopted from SyncInfo, never resets the
-	// consecutive-timeout count; only a commit or a QC-based jump does.
-
-	if err := e.advanceToView(targetView); err != nil {
-		return err
-	}
-	return e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()})
+// syncInfoTCJump adopts a TC verified by verifySyncInfoTC through adoptQC
+// (AM48 1.3): the TC becomes the highest TC, its high_qc is adopted and the
+// view entered when viewAfterTC(tc.View) is above the current view. AM33: a
+// TC entry keeps the consecutive-timeout count. Caller must hold e.mu.
+func (e *ConsensusEngine) syncInfoTCJump(tc *TimeoutCertificate) error {
+	_, err := e.adoptQC(&tc.HighQC, adoptSrc{name: "sync-tc", tc: tc})
+	return err
 }
 
 func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (bool, error) {
@@ -2354,7 +2350,7 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 	if e.verifyJumpQC(qc, msg.Type) != nil {
 		return false, nil
 	}
-	return e.qcViewJump(qc)
+	return e.qcViewJump(qc, adoptSrc{name: "qc-view-jump", carrierView: msgView})
 }
 
 // verifyJumpQC verifies a QC in the domain its carrier implies: a Decide
@@ -2377,57 +2373,25 @@ func (e *ConsensusEngine) verifyJumpQC(qc *QuorumCertificate, carrier ConsensusM
 }
 
 // qcViewJump moves to qc.View + 1 on a QC its caller verified (as
-// tryQCViewJump does): lock on it, request sync, advance; a QC that does
-// not move the view only raises the lock. It reports whether the view
-// moved. Caller must hold e.mu.
-func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate) (bool, error) {
-	currentView := e.roundState.CurrentView()
-
-	// A QC only proves the network reached qc.View, so the highest view it
-	// can justify advancing to is qc.View+1. Do NOT bump to msgView: this
-	// path runs before the message's own signature/proposer is verified
-	// (dispatchMessage → processProposal happens later), and msgView is
-	// fully attacker-controlled. Trusting it would let a single node wrap a
-	// real, public QC in a message carrying an arbitrarily high view and
-	// push any peer's view permanently to that height (a liveness DoS, and
-	// persisted across restarts) — the same unbounded view-jump the H2 fix
-	// closed on the timeout path. Higher jumps must be proven by a TC via
-	// processEmbeddedTC, never by a bare view number.
-	targetView := qc.View + 1
-	if targetView <= currentView {
-		// v1.3.1b G2: no jump, but the QC verified above still raises the
-		// lock if it is above it (AM38 item 1).
-		e.adoptVerifiedQC(qc, "qc-view-jump-no-advance")
-		return false, nil
-	}
-
-	log.Info("QC-based view jump: recovering node catching up to network",
-		"currentView", currentView, "targetView", targetView, "qcView", qc.View)
-
-	e.roundState.UpdateLockedQC(qc)
-	// V14-1: the view is entered by this QC; advanceToView journals it with
-	// the view entry (the lock written there may be AM35-clamped below it).
-	e.keepEntryQCLocked(qc)
-	e.roundState.ResetConsecutiveTimeouts()
-
-	if err := e.emit(EngineOutput{
-		Type:       OutputSyncRequired,
-		LocalView:  currentView,
-		TargetView: targetView,
-	}); err != nil {
-		return false, err
-	}
-
-	if err := e.advanceToView(targetView); err != nil {
-		return false, err
-	}
-
-	actualView := e.roundState.CurrentView()
-	if err := e.emit(EngineOutput{Type: OutputViewChanged, View: actualView}); err != nil {
-		return false, err
-	}
-
-	return true, nil
+// tryQCViewJump does) through adoptQC: lock on it, request sync, advance; a
+// QC that does not move the view only raises the lock. It reports whether
+// the view moved.
+//
+// A QC only proves the network reached qc.View, so the highest view it can
+// justify advancing to is qc.View+1. Do NOT bump to msgView: this path runs
+// before the message's own signature/proposer is verified (dispatchMessage
+// → processProposal happens later), and msgView is fully
+// attacker-controlled. Trusting it would let a single node wrap a real,
+// public QC in a message carrying an arbitrarily high view and push any
+// peer's view permanently to that height (a liveness DoS, and persisted
+// across restarts) — the same unbounded view-jump the H2 fix closed on the
+// timeout path. Higher jumps must be proven by a TC via processEmbeddedTC,
+// never by a bare view number. Caller must hold e.mu.
+func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	// TODO(AM48 B+): today's jump on a prepare-domain QC of the current
+	// view carried by a higher-view message stays until the B+ hold lands.
+	src.jumpOnEqual, src.qcEntry, src.syncRequired = true, true, true
+	return e.adoptQC(qc, src)
 }
 
 // verifyEmbeddedQC verifies a QC embedded in a timeout or NewView message.

@@ -1,0 +1,170 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM48 1.2 / 1.3: the one adoption step every verified QC that may move
+// the lock or the view goes through.
+
+package hotstuff
+
+import "github.com/n42blockchain/N42/log"
+
+// adoptSrc names where a verified QC handed to adoptQC came from and what
+// its path does when the QC moves the view (AM48 1.2).
+type adoptSrc struct {
+	// name labels the log line.
+	name string
+	// carrierView is the view of the message that carried the QC: a
+	// Timeout's, a Proposal's, a PrepareQC message's, a NewView's. Zero
+	// for this node's own certificates and the held PrepareQC.
+	carrierView ViewNumber
+	// quorum marks a quorum-derived carrier (the view_cert reply, a view
+	// report result): a QC of the current view moves the node (AM48 1.2).
+	quorum bool
+	// decide marks a Decide's CommitQC: the block commits on entry, and a
+	// CommitQC of the current view moves the node without a CommitVote.
+	decide bool
+	// jumpOnEqual keeps the beyond-window carrier's jump on a
+	// prepare-domain QC of the current view (qcViewJump enters qc.view+1
+	// for qc.view >= view).
+	// TODO(AM48 B+): the B+ hold decides this case; until B+ lands the
+	// existing behaviour of each path stays.
+	jumpOnEqual bool
+	// lockOnly keeps the path's existing lock-only raise: the QC never
+	// moves the view.
+	lockOnly bool
+	// qcEntry marks a QC-based entry: the QC becomes the V14-1 entry
+	// certificate and the consecutive-timeout count c resets (AM33).
+	qcEntry bool
+	// tc is set when the QC is a TC's HighQC and the TC is the entry
+	// certificate; the TC enters viewAfterTC(tc.View).
+	tc *TimeoutCertificate
+	// countTC bumps n42_tc_formed_total on a TC entry.
+	countTC bool
+	// syncRequired emits OutputSyncRequired before the entry.
+	syncRequired bool
+	// quiet logs an in-place raise at Debug (the normal in-view paths).
+	quiet bool
+	// onEntered runs once the entry is decided, before advanceToView.
+	onEntered func() error
+	// afterAdvance runs after advanceToView, before OutputViewChanged.
+	afterAdvance func() error
+}
+
+// adoptQC is the AM48 1.2 adoption step for a QC its caller has VERIFIED.
+// With V the current view:
+//   - qc.view < V: the lock is raised in place;
+//   - qc.view == V: in place when the carrier is for a view <= V,
+//     otherwise as entersOnEqual says (then V + 1);
+//   - qc.view > V: the node enters qc.view + 1.
+//
+// A TC (src.tc) enters viewAfterTC(tc.view) when that is above V. It
+// reports whether the view moved. Caller must hold e.mu.
+func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	if qc == nil {
+		return false, nil
+	}
+	v := e.roundState.CurrentView()
+	if src.tc != nil {
+		if vat := e.viewAfterTC(src.tc.View); vat > v {
+			return e.enterAdopted(qc, vat, src)
+		}
+		e.roundState.UpdateHighestTC(src.tc)
+		src.lockOnly = true
+	}
+	if src.lockOnly {
+		e.raiseLockInPlace(qc, src)
+		return false, nil
+	}
+	switch {
+	case qc.View > v:
+		return e.enterAdopted(qc, qc.View+1, src)
+	case qc.View == v && e.entersOnEqual(qc, src):
+		return e.enterAdopted(qc, v+1, src)
+	default:
+		e.raiseLockInPlace(qc, src)
+		return false, nil
+	}
+}
+
+// entersOnEqual decides AM48 1.2's qc.view == V case: a QC carried by a
+// message for a view <= V is raised in place; a Decide's CommitQC and a
+// quorum-derived carrier enter V + 1; a single-sender carrier for a view
+// > V enters V + 1 on a commit-domain QC, and on a prepare-domain QC keeps
+// its path's behaviour (jumpOnEqual) until B+. Caller must hold e.mu.
+func (e *ConsensusEngine) entersOnEqual(qc *QuorumCertificate, src adoptSrc) bool {
+	v := e.roundState.CurrentView()
+	switch {
+	case src.decide, src.quorum:
+		return true
+	case src.carrierView <= v:
+		return false
+	default:
+		// TODO(AM48 B+): the B+ hold for a prepare-domain QC(V).
+		return src.jumpOnEqual
+	}
+}
+
+// raiseLockInPlace raises the lock to qc when above it; the view does not
+// move and c is kept (AM38 item 1). Caller must hold e.mu.
+func (e *ConsensusEngine) raiseLockInPlace(qc *QuorumCertificate, src adoptSrc) {
+	if qc.View <= e.roundState.LockedQC().View {
+		return
+	}
+	logf := log.Info
+	if src.quiet {
+		logf = log.Debug
+	}
+	logf("hotstuff: lock raised from a verified QC (AM38)", "source", src.name,
+		"oldLockView", e.roundState.LockedQC().View, "newLockView", qc.View, "blockHash", qc.BlockHash)
+	e.roundState.UpdateLockedQC(qc)
+}
+
+// enterAdopted enters target on qc (and src.tc): the lock is raised, the
+// Decide's block committed, the entry certificate kept, then the view is
+// entered (advanceToView journals the entry before anything is acted on
+// in it) and OutputViewChanged emitted. Caller must hold e.mu.
+func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber, src adoptSrc) (bool, error) {
+	from := e.roundState.CurrentView()
+	tcView := ViewNumber(0)
+	if src.tc != nil {
+		tcView = src.tc.View
+		e.roundState.UpdateHighestTC(src.tc)
+	}
+	log.Info("hotstuff: entering a view on an adopted certificate (AM48 1.2/1.3)", "source", src.name,
+		"currentView", from, "targetView", target, "qcView", qc.View, "tcView", tcView)
+	e.roundState.UpdateLockedQC(qc)
+	if src.decide {
+		e.roundState.Commit(qc.Clone())
+	}
+	if src.qcEntry {
+		// V14-1: the view is entered by this QC; advanceToView journals it
+		// with the view entry (the lock written there may be AM35-clamped).
+		e.keepEntryQCLocked(qc)
+		e.roundState.ResetConsecutiveTimeouts()
+	}
+	if src.countTC {
+		e.countTCAdvance(src.tc.View)
+	}
+	if src.onEntered != nil {
+		if err := src.onEntered(); err != nil {
+			return false, err
+		}
+	}
+	if src.syncRequired {
+		if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: from, TargetView: target}); err != nil {
+			return false, err
+		}
+	}
+	if err := e.advanceToView(target); err != nil {
+		return false, err
+	}
+	if src.afterAdvance != nil {
+		if err := src.afterAdvance(); err != nil {
+			return false, err
+		}
+	}
+	if err := e.emit(EngineOutput{Type: OutputViewChanged, View: e.roundState.CurrentView()}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
