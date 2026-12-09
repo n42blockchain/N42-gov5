@@ -316,6 +316,16 @@ func am46CatchUpArm(t *testing.T, v *am46Vectors, intervalMs uint64, now time.Ti
 	am46CheckUnanchored(t, "catch-up-arm-after-timeout", e, before, anchoredWouldBe)
 }
 
+// am46RecordAnchor returns the viewTimerAnchor of a logged start record.
+func am46RecordAnchor(rec []interface{}) interface{} {
+	for i := 0; i+1 < len(rec); i += 2 {
+		if rec[i] == "viewTimerAnchor" {
+			return rec[i+1]
+		}
+	}
+	return nil
+}
+
 // TestProfile1AM46WireFromService: the service hands the engine G from the
 // stored genesis header, I from the chain config, and a header-time lookup
 // on its database (P = 0 for a header it does not hold).
@@ -338,6 +348,9 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 	e := h.Engine()
 	if e.p1Timer == nil || e.p1Timer.genesis != 1700000000 || e.p1Timer.intervalMs != 8000 {
 		t.Fatalf("timer not wired: %+v", e.p1Timer)
+	}
+	if a := am46RecordAnchor(s.profile1StartRecord()); a != "slot" {
+		t.Fatalf("wired start record anchor %v, want slot", a)
 	}
 	if pt, ok := e.p1Timer.headerTime(child.Hash()); !ok || pt != 1700000800 {
 		t.Fatalf("header time %d %v, want 1700000800", pt, ok)
@@ -366,6 +379,34 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 		s3.wireProfile1ViewTimer()
 		if h3.Engine().profile1ViewTimerAnchored() {
 			t.Fatalf("timer wired without a genesis header (no db: %v)", noDB)
+		}
+		if a := am46RecordAnchor(s3.profile1StartRecord()); a != "entry" {
+			t.Fatalf("unwired start record anchor %v, want entry (no db: %v)", a, noDB)
+		}
+	}
+}
+
+// TestProfile1AM46AnchorDropsSubMillisecond: an entry with a sub-ms part
+// arms exactly anchorMs + timeout(c) on the grid millisecond, with no
+// sub-millisecond remainder.
+func TestProfile1AM46AnchorDropsSubMillisecond(t *testing.T) {
+	v := loadAM46(t)
+	for _, r := range v.AnchorRows {
+		if r.BlockIntervalMs == 0 {
+			continue
+		}
+		now, parent := time.Unix(0, int64(r.EntryMs)*int64(time.Millisecond)+700_000), r.ParentTime
+		e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
+		e.mu.Lock()
+		e.roundState.consecutiveTimeouts = r.C
+		err := e.advanceToView(e.roundState.CurrentView() + 1)
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := e.Pacemaker().Deadline()
+		if uint64(d.UnixMilli()) != r.DeadlineMs || d.UnixNano()%int64(time.Millisecond) != 0 {
+			t.Errorf("row %d %s: deadline %d ns, want exactly %d ms", r.Row, r.Name, d.UnixNano(), r.DeadlineMs)
 		}
 	}
 }

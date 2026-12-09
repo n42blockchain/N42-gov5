@@ -125,9 +125,7 @@ func (s *Service) wireProfile1ViewTimer() {
 		return
 	}
 	// The AM45 item 5 start record, with the anchor state actually wired.
-	defer func() {
-		log.Info("HotStuff Profile-1 view timer", profile1TimerRecord(cfg, ce.profile1ViewTimerAnchored())...)
-	}()
+	defer func() { log.Info("HotStuff Profile-1 view timer", s.profile1StartRecord()...) }()
 	if s.db == nil {
 		return
 	}
@@ -151,6 +149,17 @@ func (s *Service) wireProfile1ViewTimer() {
 	}
 	ce.SetProfile1ViewTimer(g, iv, s.headerTime)
 	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
+}
+
+// profile1StartRecord is the AM45 item 5 start record this service logs:
+// the chain's timers and the anchor state actually wired in its engine.
+// nil off profile 1.
+func (s *Service) profile1StartRecord() []interface{} {
+	ce, cfg := s.engine.Engine(), s.engine.chainConfig
+	if ce == nil || cfg == nil || !cfg.IsProfile1() || cfg.HotStuff == nil {
+		return nil
+	}
+	return profile1TimerRecord(cfg, ce.profile1ViewTimerAnchored())
 }
 
 // headerTime returns the time of a locally stored header.
