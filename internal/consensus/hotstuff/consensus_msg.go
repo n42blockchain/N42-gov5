@@ -37,8 +37,8 @@ import (
 
 // The one-byte answers.
 const (
-	consensusMsgTaken       byte = 0
-	consensusMsgInvalid     byte = 1
+	consensusMsgTaken   byte = 0
+	consensusMsgInvalid byte = 1
 	// consensusMsgRateLimited is result 2, "busy / not accepted now": the
 	// rate limit, no free verify slot, or a receiver that is not ready.
 	consensusMsgRateLimited byte = 2
