@@ -351,21 +351,23 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
-	// Receiver not ready: no engine, or the service is stopped. On profile
-	// 1 (p1 set) the genesis set governs every view (AM5), so a bad signer
-	// index is still 1 here, as before the index check moved.
+	timeout, ok := msg.Payload.(*TimeoutMessage)
+	isTimeout := msg.Type == MsgTimeout && ok && timeout != nil
+	// Receiver not ready: no engine, or the service is stopped. Either 1 or
+	// 2 is conformant for a Timeout with a bad signer index here; on
+	// profile 1 (p1 set, the genesis set governs every view: AM5) it stays
+	// 1, as before the index check moved. Other kinds' signer index is
+	// never judged.
 	if !s.consensusMsgReady(ce) {
-		if s.consensusMsgSignerInvalid(msg, p1) {
+		if isTimeout && s.consensusMsgSignerInvalid(msg, p1) {
 			return consensusMsgInvalid
 		}
 		return consensusMsgRateLimited
 	}
-	timeout, ok := msg.Payload.(*TimeoutMessage)
-	if msg.Type != MsgTimeout || !ok || timeout == nil {
-		if s.consensusMsgSignerInvalid(msg, p1) {
-			return consensusMsgInvalid // profile 1, as above
-		}
-		return consensusMsgTaken // the transport carries Timeouts only
+	// The transport carries Timeouts only: any other well-formed kind is
+	// dropped with 0, its signer index not judged (n42-52 ruling).
+	if !isTimeout {
+		return consensusMsgTaken
 	}
 	// No committee for the Timeout's view: 2, never 1, and never checked
 	// against another set as a substitute -- including the signer index,
