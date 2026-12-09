@@ -87,7 +87,10 @@ func implementsMarshaler(t reflect.Type, addressable bool) bool {
 
 // walk reports every path from t to a uint256.Int that encoding/json would
 // encode with the uint256 methods (decimal from v1.3).
-func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, report func(string)) {
+// Interface kinds other than error cannot be checked statically: they are
+// reported through onIface so that the caller can require a reviewed
+// allowlist entry (see allowedInterfaceResults).
+func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, report, onIface func(string)) {
 	if t == u256T || (t.Kind() == reflect.Pointer && t.Elem() == u256T) {
 		report(path)
 		return
@@ -100,13 +103,17 @@ func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, 
 		return
 	}
 	switch t.Kind() {
+	case reflect.Interface:
+		if t != errorT {
+			onIface(path)
+		}
 	case reflect.Pointer, reflect.Slice:
-		walk(t.Elem(), true, path+"[]", seen, report)
+		walk(t.Elem(), true, path+"[]", seen, report, onIface)
 	case reflect.Array:
-		walk(t.Elem(), addressable, path+"[]", seen, report)
+		walk(t.Elem(), addressable, path+"[]", seen, report, onIface)
 	case reflect.Map:
-		walk(t.Key(), false, path+"{key}", seen, report)
-		walk(t.Elem(), false, path+"{}", seen, report)
+		walk(t.Key(), false, path+"{key}", seen, report, onIface)
+		walk(t.Elem(), false, path+"{}", seen, report, onIface)
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
@@ -116,7 +123,7 @@ func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, 
 			if tag := f.Tag.Get("json"); tag == "-" {
 				continue
 			}
-			walk(f.Type, addressable, path+"."+f.Name, seen, report)
+			walk(f.Type, addressable, path+"."+f.Name, seen, report, onIface)
 		}
 	}
 }
@@ -130,8 +137,9 @@ type seenKey struct {
 // every registered RPC service, plus the pushed payloads, and fails on any
 // uint256.Int that would reach encoding/json without a hex encoder.
 func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
-	var bad []string
+	var bad, ifaces []string
 	report := func(p string) { bad = append(bad, p) }
+	onIface := func(p string) { ifaces = append(ifaces, p) }
 	for _, svc := range rpcServices {
 		st := reflect.TypeOf(svc)
 		for i := 0; i < st.NumMethod(); i++ {
@@ -141,13 +149,13 @@ func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
 				if out == errorT {
 					continue
 				}
-				walk(out, false, st.Elem().String()+"."+m.Name, map[seenKey]bool{}, report)
+				walk(out, false, st.Elem().String()+"."+m.Name, map[seenKey]bool{}, report, onIface)
 			}
 		}
 	}
 	for _, p := range pushedPayloads {
 		t := reflect.TypeOf(p)
-		walk(t, false, "push "+t.String(), map[seenKey]bool{}, report)
+		walk(t, false, "push "+t.String(), map[seenKey]bool{}, report, onIface)
 	}
 	for _, p := range hexEncoded {
 		t := reflect.TypeOf(p)
@@ -159,7 +167,7 @@ func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
 				(f.Type.Kind() == reflect.Slice && f.Type.Elem() == u256T) {
 				continue
 			}
-			walk(f.Type, false, t.String()+"."+f.Name, map[seenKey]bool{}, report)
+			walk(f.Type, false, t.String()+"."+f.Name, map[seenKey]bool{}, report, onIface)
 		}
 	}
 	sort.Strings(bad)
@@ -167,6 +175,7 @@ func TestRPCResultTypesHaveNoRawUint256(t *testing.T) {
 		t.Fatalf("uint256 values reach JSON without a hex encoder (decimal under holiman/uint256 v1.3):\n  %s",
 			strings.Join(bad, "\n  "))
 	}
+	checkInterfaceResults(t, ifaces)
 }
 
 // fill sets every uint256 reachable in v to 16 (0x10), allocating pointers,
