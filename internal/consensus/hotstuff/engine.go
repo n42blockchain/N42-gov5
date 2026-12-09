@@ -2071,6 +2071,14 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 			"quorum", e.validatorSet().QuorumSize(),
 			"view", boundary,
 		)
+		// OPEN ISSUE (AM48 review of 652111b3, pre-existing, not fixed
+		// here): AdvanceEpoch above has already moved the epoch and the set
+		// (and myIndex was re-resolved), so if this emit fails the error
+		// returns with the epoch and myIndex moved on while the view stays
+		// at the caller's from (advanceToView returns before AdvanceView).
+		// A later advanceToView finds the epoch already current and does
+		// not cross (or emit) this boundary again; nothing rolls the epoch
+		// back.
 		if err := e.emit(EngineOutput{
 			Type:           OutputEpochTransition,
 			NewEpoch:       newEpoch,
