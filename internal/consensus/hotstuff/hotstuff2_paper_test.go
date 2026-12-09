@@ -237,11 +237,13 @@ func TestHotStuff2FutureMessageBufferCap(t *testing.T) {
 
 	for i := 0; i < MaxFutureMessages+25; i++ {
 		view := ViewNumber(2 + (i % FutureViewWindow))
+		voter := ValidatorIndex(1 + i%9)
+		hash := types.Hash{byte(i), byte(i >> 8)}
 		vote := &Vote{
 			View:      view,
-			BlockHash: types.Hash{byte(i)},
-			Voter:     ValidatorIndex(1 + i%9),
-			Signature: []byte{byte(i)},
+			BlockHash: hash,
+			Voter:     voter,
+			Signature: setup.keys[voter].Sign(engine.voteSigningMessage(view, hash)).Marshal(),
 		}
 		if err := engine.ProcessEvent(ConsensusEvent{
 			Type: EventMessage,
@@ -263,15 +265,20 @@ func TestHotStuff2FutureMessageBufferCap(t *testing.T) {
 	}
 }
 
-// The future buffer holds at most MaxFutureMessagesPerSender messages per
-// claimed sender, keeping that sender's lowest views, and nothing from an
-// index outside the set: one sender cannot crowd out the others.
+// The future buffer holds at most MaxFutureMessagesPerSender verified
+// messages per sender, keeping that sender's lowest views, and nothing from
+// an index outside the set: one sender cannot crowd out the others.
 func TestFutureMessageBufferPerSenderCap(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	engine, _ := newTestEngine(t, setup, 0)
 	deliver := func(voter ValidatorIndex, view ViewNumber, i int) {
 		t.Helper()
-		vote := &Vote{View: view, BlockHash: types.Hash{byte(i), byte(i >> 8)}, Voter: voter, Signature: []byte{byte(i)}}
+		hash := types.Hash{byte(i), byte(i >> 8)}
+		sig := []byte{byte(i)}
+		if int(voter) < len(setup.keys) {
+			sig = setup.keys[voter].Sign(engine.voteSigningMessage(view, hash)).Marshal()
+		}
+		vote := &Vote{View: view, BlockHash: hash, Voter: voter, Signature: sig}
 		if err := engine.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgVote, Payload: vote}}); err != nil {
 			t.Fatalf("future vote %d: %v", i, err)
 		}

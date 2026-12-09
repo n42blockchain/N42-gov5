@@ -1466,7 +1466,8 @@ func TestFutureMessageBuffering(t *testing.T) {
 	engine, _ := newTestEngine(t, setup, 0)
 
 	// Send a vote for future view 3 (within FutureViewWindow).
-	vote := &Vote{View: 3, BlockHash: types.Hash{1}, Voter: 1, Signature: []byte{}}
+	vote := &Vote{View: 3, BlockHash: types.Hash{1}, Voter: 1,
+		Signature: setup.keys[1].Sign(engine.voteSigningMessage(3, types.Hash{1})).Marshal()}
 	err := engine.ProcessEvent(ConsensusEvent{
 		Type: EventMessage,
 		Msg:  ConsensusMsg{Type: MsgVote, Payload: vote},

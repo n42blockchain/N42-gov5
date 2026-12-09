@@ -37,15 +37,19 @@ const (
 	// FutureViewWindow is the maximum number of views ahead a future message can be buffered.
 	FutureViewWindow = 50
 
-	// MaxFutureMessages is the maximum number of buffered future-view messages.
+	// MaxFutureMessages is the maximum number of buffered future-view
+	// messages whose sender was verified (bufferFutureMsg).
 	MaxFutureMessages = 256
 
-	// MaxFutureMessagesPerSender bounds the buffered future-view messages
-	// one (claimed) sender may hold. A future message is buffered before
-	// its signature or proposer is checked, so without it a single sender
-	// could fill the whole buffer at no cost and evict honest messages for
-	// the next view.
+	// MaxFutureMessagesPerSender bounds the verified future-view messages
+	// one sender may hold, so one member cannot crowd out the others.
 	MaxFutureMessagesPerSender = 32
+
+	// MaxFutureUnverified bounds the future-view messages buffered without
+	// a sender check (their view's validator set is not known exactly
+	// yet). They never evict a verified message. The buffer holds at most
+	// MaxFutureMessages + MaxFutureUnverified messages.
+	MaxFutureUnverified = 64
 
 	// MaxImportedBlocks limits the imported block hash cache size.
 	MaxImportedBlocks = 64
@@ -796,43 +800,94 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 type futureMsg struct {
 	view   ViewNumber
 	sender ValidatorIndex
-	msg    ConsensusMsg
+	// verified: the sender's signature (a PrepareQC message: its QC and
+	// envelope binding) checked against the exact set of view.
+	verified bool
+	msg      ConsensusMsg
 }
 
-// futureMsgSender is the sender a buffered message is counted against: the
-// voter, the proposer, or (a PrepareQC message names none) the leader of
-// its view. It is the CLAIMED sender: nothing is verified before buffering.
-// Caller must hold e.mu.
-func (e *ConsensusEngine) futureMsgSender(msg ConsensusMsg, view ViewNumber) ValidatorIndex {
+// futureMsgSetLocked is the validator set of view when this node knows it
+// exactly: the genesis set on profile 1, the current set within the
+// current epoch (or without epochs), the staged set in the next epoch.
+// Nil otherwise. Caller must hold e.mu.
+func (e *ConsensusEngine) futureMsgSetLocked(view ViewNumber) *ValidatorSet {
+	if e.p1Set != nil {
+		return e.p1Set
+	}
+	em := e.epochManager
+	if !em.EpochsEnabled() {
+		return e.validatorSet()
+	}
+	switch em.EpochForView(uint64(view)) {
+	case em.CurrentEpoch():
+		return e.validatorSet()
+	case em.CurrentEpoch() + 1:
+		if em.HasStagedNext() {
+			return em.PeekNextSet()
+		}
+	}
+	return nil
+}
+
+// checkFutureMsg checks a future message's sender against vs before it is
+// buffered: a Proposal's proposer is view's leader and signed it, a Vote's,
+// CommitVote's or Timeout's signer signed it, a PrepareQC message's QC is bound to its
+// envelope and verifies (its sender is view's leader). checked is false
+// for a type with no sender check here. Caller must hold e.mu.
+func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *ValidatorSet) (sender ValidatorIndex, checked, ok bool) {
+	sig := func(signer ValidatorIndex, signature, signed []byte) bool {
+		pk, err := vs.GetPublicKey(signer)
+		return err == nil && VerifyBLSSignature(signature, pk, signed)
+	}
 	switch p := msg.Payload.(type) {
 	case *Proposal:
-		return p.Proposer
+		return p.Proposer, true, p.Proposer == e.LeaderForView(view, vs) &&
+			sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash))
 	case *Vote:
-		return p.Voter
+		return p.Voter, true, sig(p.Voter, p.Signature, e.voteSigningMessage(view, p.BlockHash))
 	case *CommitVote:
-		return p.Voter
+		return p.Voter, true, sig(p.Voter, p.Signature, e.commitSigningMessage(view, p.BlockHash))
 	case *TimeoutMessage:
-		return p.Sender
+		return p.Sender, true, sig(p.Sender, p.Signature, e.timeoutSigningMessage(view))
+	case *PrepareQCMsg:
+		return e.LeaderForView(view, vs), true, p.QC.View == p.View && p.QC.BlockHash == p.BlockHash &&
+			e.verifyQCWithSet(&p.QC, vs) == nil
 	}
-	return e.LeaderForView(view, e.validatorSet())
+	return 0, false, false
 }
 
-// bufferFutureMsg keeps msg for view, within MaxFutureMessagesPerSender
-// for its sender and MaxFutureMessages in all. A sender at its cap keeps
-// its lowest views: the new message replaces that sender's highest one
-// when lower, else it is dropped. A full buffer evicts its lowest view.
-// Caller must hold e.mu.
+// bufferFutureMsg keeps msg for view. A message whose view's set is known
+// exactly is verified first (checkFutureMsg) and dropped when it fails, so
+// a forged message claiming a member's index costs that member nothing;
+// verified messages are bounded per sender (MaxFutureMessagesPerSender)
+// and in all (MaxFutureMessages, the lowest view evicted). A sender at its
+// cap keeps its lowest views, and a new message at or below its highest
+// buffered view replaces that entry (on a tie the new one is kept). A
+// message whose set is not known yet, or of a type with no sender check
+// here, goes to a separate bucket (MaxFutureUnverified, the lowest view
+// evicted) that never evicts a verified message. Caller must hold e.mu.
 func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
-	sender := e.futureMsgSender(msg, view)
-	if vs := e.validatorSet(); vs != nil && uint32(sender) >= vs.Len() {
-		// No such member: a claimed index outside the set would escape
-		// the per-sender cap.
-		log.Debug("hotstuff: future message dropped, sender not in the set", "sender", sender, "view", view)
+	vs := e.futureMsgSetLocked(view)
+	var (
+		sender          ValidatorIndex
+		checked, passed bool
+	)
+	if vs != nil {
+		sender, checked, passed = e.checkFutureMsg(msg, view, vs)
+		if checked && !passed {
+			log.Debug("hotstuff: future message dropped, sender check failed", "type", msg.Type, "view", view)
+			return
+		}
+	}
+	verified := checked && passed
+	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg}
+	if !verified {
+		e.appendFutureMsg(entry, func(fm futureMsg) bool { return !fm.verified }, MaxFutureUnverified)
 		return
 	}
 	held, highIdx := 0, -1
 	for i, fm := range e.futureMsgBuffer {
-		if fm.sender != sender {
+		if !fm.verified || fm.sender != sender {
 			continue
 		}
 		held++
@@ -841,26 +896,36 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		}
 	}
 	if held >= MaxFutureMessagesPerSender {
-		if view >= e.futureMsgBuffer[highIdx].view {
+		if view > e.futureMsgBuffer[highIdx].view {
 			log.Debug("hotstuff: future message dropped, sender at its buffer cap",
 				"sender", sender, "view", view, "held", held)
 			return
 		}
-		e.futureMsgBuffer[highIdx] = futureMsg{view: view, sender: sender, msg: msg}
+		e.futureMsgBuffer = append(e.futureMsgBuffer[:highIdx], e.futureMsgBuffer[highIdx+1:]...)
+		e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
 		return
 	}
-	if len(e.futureMsgBuffer) >= MaxFutureMessages {
-		// Evict lowest view entry.
-		minIdx := 0
-		for i, fm := range e.futureMsgBuffer {
-			if fm.view < e.futureMsgBuffer[minIdx].view {
-				minIdx = i
-			}
+	e.appendFutureMsg(entry, func(fm futureMsg) bool { return fm.verified }, MaxFutureMessages)
+}
+
+// appendFutureMsg appends entry to the future buffer, first evicting the
+// lowest-view entry of its bucket (in) when the bucket holds limit
+// entries. Caller must hold e.mu.
+func (e *ConsensusEngine) appendFutureMsg(entry futureMsg, in func(futureMsg) bool, limit int) {
+	n, minIdx := 0, -1
+	for i, fm := range e.futureMsgBuffer {
+		if !in(fm) {
+			continue
 		}
-		e.futureMsgBuffer[minIdx] = e.futureMsgBuffer[len(e.futureMsgBuffer)-1]
-		e.futureMsgBuffer = e.futureMsgBuffer[:len(e.futureMsgBuffer)-1]
+		n++
+		if minIdx < 0 || fm.view < e.futureMsgBuffer[minIdx].view {
+			minIdx = i
+		}
 	}
-	e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: view, sender: sender, msg: msg})
+	if n >= limit {
+		e.futureMsgBuffer = append(e.futureMsgBuffer[:minIdx], e.futureMsgBuffer[minIdx+1:]...)
+	}
+	e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
 }
 
 // ViewTiming tracks per-view timing for latency diagnostics. Which fields are
@@ -2057,7 +2122,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow &&
-					len(e.futureMsgBuffer) < MaxFutureMessages {
+					len(e.futureMsgBuffer) < MaxFutureMessages+MaxFutureUnverified {
 					e.bufferFutureMsg(msgView, msg)
 				}
 			}
