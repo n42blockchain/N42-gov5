@@ -1018,6 +1018,11 @@ func (e *ConsensusEngine) announceViewLocked(view ViewNumber, cause string) (boo
 		log.Info("hotstuff: already voted in this view; no Timeout (AM42)", "view", view, "cause", cause)
 		return false, nil
 	}
+	// In two-phase mode tryStandingVote can now be refused by AM48 5a (a
+	// CommitVote or Round-1 vote already cast in a view >= view), and the
+	// node then sends Timeout(view) below where it used to cast that vote.
+	// That is safe: E7a forbids a vote after a Timeout, not a Timeout after
+	// a vote.
 	voted, err := e.tryStandingVote(view) // (b)
 	if err != nil || voted {
 		log.Info("hotstuff: voted on the standing proposal (AM42)", "view", view, "cause", cause, "err", err)

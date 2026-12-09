@@ -302,11 +302,26 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	// stalls the view, which the pacemaker recovers from; releasing an
 	// unjournalled commitment is not recoverable.
 	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if errors.Is(err, errVoteOrder) {
+			// AM48 5a refused the leader's own CommitVote: a vote in a higher
+			// view was already cast. The PrepareQC is a certificate, not a
+			// vote of this node: it is still broadcast (the lock was raised
+			// above as usual) and the latch stays set, so later votes do not
+			// rebuild it. Only the self CommitVote is withheld: nothing is
+			// signed or journalled for it.
+			if leaderWriteAfterJournalEnabled {
+				e.fireWriteLatch(blockHash, "refused")
+			}
+			return e.emit(EngineOutput{
+				Type:    OutputBroadcast,
+				Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
+			})
+		}
 		// Release the formed-QC latch so the next arriving vote retries this
 		// step instead of leaving the view wedged behind a PrepareQC that was
 		// built but never broadcast.
 		e.prepareQC = nil
-		return voteOrderAbstain(err)
+		return err
 	}
 
 	// S19 (6co): journalCommitVote just returned successfully -- if this

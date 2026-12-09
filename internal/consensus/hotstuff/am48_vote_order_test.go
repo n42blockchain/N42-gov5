@@ -695,3 +695,69 @@ func TestAM48HonestRestartVotesNextView(t *testing.T) {
 		}
 	}
 }
+
+// TestAM48LeaderRefusedSelfCommitVoteStillBroadcastsPrepareQC: the leader of
+// v proposed and then holds lcvv > v (a forged or merged record). A Round-1
+// quorum for v still forms and broadcasts the PrepareQC (a certificate, not
+// a vote of this node) and raises the lock; the leader's own CommitVote is
+// neither signed nor journalled, and later votes do not rebuild the QC.
+func TestAM48LeaderRefusedSelfCommitVoteStillBroadcastsPrepareQC(t *testing.T) {
+	for _, twoPhase := range []bool{false, true} {
+		twoPhase := twoPhase
+		t.Run(fmt.Sprintf("twoPhase=%v", twoPhase), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			const view = ViewNumber(5)
+			block := types.Hash{0xA4, 0x5A}
+			leader := int(LeaderForView(view, setup.vs))
+			e, out := newTestEngine(t, setup, leader)
+			e.SetTwoPhaseVote(twoPhase)
+			j := &recordingJournal{}
+			e.SetVoteJournal(j)
+			e.mu.Lock()
+			if err := e.advanceToView(view); err != nil {
+				e.mu.Unlock()
+				t.Fatal(err)
+			}
+			e.mu.Unlock()
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
+				t.Fatal(err)
+			}
+			if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgProposal); n != 1 {
+				t.Fatalf("proposals %d, want 1", n)
+			}
+			// Forged watermark: a CommitVote already cast in a higher view.
+			e.RestoreVoteCommitments(view, block, view+1, types.Hash{0xA4, 0x5B})
+			journalled := len(j.states)
+			for i := 0; i < int(setup.vs.Len()); i++ {
+				if i == leader {
+					continue
+				}
+				v := &Vote{View: view, BlockHash: block, Voter: ValidatorIndex(i),
+					Signature: setup.keys[i].Sign(e.voteSigningMessage(view, block)).Marshal()}
+				if err := p1Deliver(e, MsgVote, v); err != nil {
+					t.Fatalf("vote %d: %v", i, err)
+				}
+			}
+			if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgPrepareQC); n != 1 {
+				t.Fatalf("PrepareQC broadcasts %d, want exactly 1", n)
+			}
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.prepareQC == nil {
+				t.Fatal("PrepareQC latch released after the refused self CommitVote")
+			}
+			if lock := e.roundState.LockedQC().View; lock != view {
+				t.Fatalf("lock view %d, want %d", lock, view)
+			}
+			if e.commitCollector != nil && e.commitCollector.VoteCount() != 0 {
+				t.Fatalf("self CommitVote counted: %d", e.commitCollector.VoteCount())
+			}
+			if len(j.states) != journalled {
+				t.Fatalf("%d journal writes for the refused self CommitVote", len(j.states)-journalled)
+			}
+			if _, _, lcvv, _ := e.roundState.VoteCommitments(); lcvv != view+1 {
+				t.Fatalf("lcvv %d, want %d", lcvv, view+1)
+			}
+		})
+	}
+}
