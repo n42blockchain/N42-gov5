@@ -2462,9 +2462,8 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				newCurrent := e.roundState.CurrentView()
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
-				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow &&
-					len(e.futureMsgBuffer) < MaxFutureMessages {
-					e.bufferFutureMsg(msgView, msg)
+				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow {
+					e.bufferFutureMsg(msgView, msg) // admitFutureMsg enforces the bounds
 				}
 			}
 			return nil
