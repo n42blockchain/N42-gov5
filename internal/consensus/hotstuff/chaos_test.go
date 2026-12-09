@@ -69,10 +69,19 @@ func (h *chaosHarness) drainAll() [][]EngineOutput {
 // markBlockImported models successful execution-layer propagation independently
 // from consensus-message routing. Import-gated validators may vote only after
 // receiving this evidence.
+// The block is built on the highest LockedQC block in the cluster (the
+// next proposal's JustifyQC block), reported as its parent: the extends
+// rule fails closed without one.
 func (h *chaosHarness) markBlockImported(blockHash types.Hash) {
 	h.t.Helper()
+	var parent QuorumCertificate
+	for _, engine := range h.engines {
+		if lq := engine.LockedQC(); lq.View >= parent.View {
+			parent = lq
+		}
+	}
 	for i, engine := range h.engines {
-		if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash}); err != nil {
+		if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash, ParentHash: parent.BlockHash}); err != nil {
 			h.t.Fatalf("node %d import block %s: %v", i, blockHash, err)
 		}
 	}

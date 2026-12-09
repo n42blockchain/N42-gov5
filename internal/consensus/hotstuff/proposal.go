@@ -17,6 +17,29 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
+// profile1OwnBlockExtendsLock is the profile-1 extends rule for the
+// leader's own proposal, which is its Round-1 commitment: the block's parent
+// must be positively known (an import notice, or the parent Seal recorded)
+// and equal the LockedQC block, or the genesis block under the genesis QC.
+// Unknown fails closed. Caller must hold e.mu.
+func (e *ConsensusEngine) profile1OwnBlockExtendsLock(view ViewNumber, blockHash types.Hash) bool {
+	parent, known := e.importedParents[blockHash]
+	if !known || parent == (types.Hash{}) {
+		parent, known = e.profile1OwnParent(blockHash)
+	}
+	want := e.roundState.LockedQC().BlockHash
+	if want == (types.Hash{}) && e.h2V4Identity != nil {
+		want = e.h2V4Identity.GenesisHash
+	}
+	if !known || parent == (types.Hash{}) || want == (types.Hash{}) || parent != want {
+		log.Warn("hotstuff: sealed block dropped — parent unknown or not the LockedQC block (profile 1)",
+			"view", view, "block", blockHash.Hex()[:12], "parentKnown", known,
+			"blockParent", parent, "justifyBlock", want)
+		return false
+	}
+	return true
+}
+
 // onBlockReady is called when this node (as leader) has a block ready to propose.
 func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Hash) error {
 	view := e.roundState.CurrentView()
@@ -86,9 +109,12 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// reading, not by reproducing theirs, and it stands on that.)
 	//
 	// Drop rather than propose, matching the two checks above: a timed-out view
-	// is recoverable, a proposal nobody can vote for is not. Fail-open when
-	// either side is unknown, exactly as extendsJustify does — the rule
-	// tightens as information is available and never blocks the honest path.
+	// is recoverable, a proposal nobody can vote for is not. Off profile 1
+	// this check is skipped when either side is unknown (the leader's own
+	// write path does not always report the parent before the proposal).
+	// Profile 1 fails closed below: the proposal is the leader's Round-1
+	// commitment, and Seal records the parent of every own block (checked
+	// after the header-view rule below).
 	if parent, known := e.importedParents[blockHash]; known && parent != (types.Hash{}) {
 		if justifyBlock := e.roundState.LockedQC().BlockHash; justifyBlock != (types.Hash{}) && parent != justifyBlock {
 			log.Warn("hotstuff: sealed block dropped — parent no longer extends the current LockedQC",
@@ -165,6 +191,13 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 			}
 			return nil
 		}
+	}
+
+	// Profile 1: the extends rule on the leader's own block fails closed
+	// (profile1OwnBlockExtendsLock), before any Round-1 commitment.
+	if e.profile1() && !e.profile1OwnBlockExtendsLock(view, blockHash) {
+		metricProposalStaleParent.Inc()
+		return nil
 	}
 
 	// The proposal is signed over the SAME message as a Round 1 vote
@@ -524,10 +557,9 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	// The header-known map entry must be a REAL, positively-known parent --
-	// extendsJustify's own "fail open when parent unknown" branch must not
-	// be mistaken for a pass here, or a proposal whose header has not
-	// arrived yet would vote blind on the exact fail-open path extendsJustify
-	// uses for a genuinely untracked block.
+	// extendsJustify still passes a zero (genesis) justify off profile 1, and
+	// that pass must not be mistaken for a checked header here, or a
+	// proposal whose header has not arrived yet would vote blind.
 	if parent, known := e.importedParents[pending]; !known || parent == (types.Hash{}) {
 		return false, nil
 	}
@@ -849,7 +881,7 @@ func (e *ConsensusEngine) onBlockChecked(blockHash types.Hash, parentHash types.
 // alone by this FIFO's own eviction, matching checkedFIFO's existing guard.
 func (e *ConsensusEngine) onBlockHeaderKnown(blockHash, parentHash types.Hash, _ uint64) error {
 	if parentHash == (types.Hash{}) {
-		return nil // nothing to record; extendsJustify already fails open for this case
+		return nil // nothing to record; the extends rule waits for a real parent
 	}
 	if _, known := e.importedParents[blockHash]; !known {
 		if len(e.headerKnownFIFO) >= MaxImportedBlocks {
@@ -965,7 +997,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// deferredAttested true), so extendsJustify can resolve for real instead
 	// of failing open; refuse the commit vote if it does not extend its own
 	// JustifyQC block (recorded from this view's Proposal).
-	if !e.extendsJustify(view, pqc.BlockHash) {
+	if !e.extendsJustifyRound2(view, pqc.BlockHash) {
 		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block",
 			"view", view, "blockHash", pqc.BlockHash)
 		// v1.3.1b G2: the PrepareQC was verified above; it still raises
@@ -1116,11 +1148,24 @@ func (e *ConsensusEngine) rememberImportedAt(h types.Hash, parent types.Hash, pr
 // can pair a high-view JustifyQC with a block on a DIFFERENT branch and voters
 // certify a conflicting chain (observed live: a dead same-height sibling
 // re-proposed at a committed height seeded conflicting commits at 13014242).
-// Fail-open when either side is unknown (genesis justify, parent not tracked) —
-// the rule tightens as information is available, never blocks the honest path.
+// A non-zero justify whose block's parent is not yet known fails CLOSED: the
+// vote waits until a notice reports the parent. Off profile 1 a missing or
+// zero (genesis) justify still passes.
 // Profile 1 has no fail-open for the genesis justify: the block's parent must
 // be the genesis block (profile1ExtendsGenesis).
 func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) bool {
+	return e.extendsJustifyRule(view, blockHash, true)
+}
+
+// extendsJustifyRound2 is the Round-2 (commit vote) form of the extends
+// rule: an unknown parent does not refuse the commit vote, which is cast once
+// and not re-evaluated later. Round 2 is safe without it: the PrepareQC
+// carries 2f+1 Round-1 votes, each of which passed the fail-closed rule.
+func (e *ConsensusEngine) extendsJustifyRound2(view ViewNumber, blockHash types.Hash) bool {
+	return e.extendsJustifyRule(view, blockHash, false)
+}
+
+func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Hash, unknownRefuses bool) bool {
 	justify, ok := e.pendingJustifyBlocks[view]
 	if ok && justify == (types.Hash{}) && e.profile1() {
 		return e.profile1ExtendsGenesis(view, blockHash)
@@ -1130,7 +1175,16 @@ func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) 
 	}
 	parent, known := e.importedParents[blockHash]
 	if !known || parent == (types.Hash{}) {
-		return true
+		// Fail closed: the justify block is known, the block's parent is
+		// not yet. No vote now; every vote path re-runs this check when a
+		// notice reports the parent (import, check, header known) and on
+		// the standing-vote catch-up.
+		if !unknownRefuses {
+			return true
+		}
+		log.Debug("vote deferred: block parent not yet known for the extends rule",
+			"view", view, "blockHash", blockHash, "justifyBlock", justify)
+		return false
 	}
 	if parent != justify {
 		log.Warn("import-gated vote REFUSED: proposal does not extend its JustifyQC block",

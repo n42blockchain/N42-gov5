@@ -49,7 +49,7 @@ func TestP1LeaderProposesOnlyOwnViewBlock(t *testing.T) {
 		t.Fatal("dropped proposals not counted")
 	}
 
-	e.noteProfile1HeaderView(own, view) // Seal records the leader's own block
+	p1NoteOwnSeal(e, own, view) // Seal records the leader's own block
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: own}); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestP1LeaderReproposesOwnEarlierTenureBlock(t *testing.T) {
 		t.Fatal("test setup: the leader of view 5 does not lead view 4")
 	}
 	own := types.Hash{0xC4}
-	e.noteProfile1HeaderView(own, headerView) // Seal recorded it in view 4
+	p1NoteOwnSeal(e, own, headerView) // Seal recorded it in view 4
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: own}); err != nil {
 		t.Fatal(err)
 	}
@@ -166,4 +166,21 @@ func TestP1Tenure1OlderViewBlockRefused(t *testing.T) {
 	if votes, refused := p1VoterVerdict(t, setup, 1, view, 2, view, types.Hash{0xC6}); votes != 1 || refused != 0 {
 		t.Fatalf("fresh block: %d votes, %d refusals; want 1, 0", votes, refused)
 	}
+}
+
+// p1NoteOwnSeal records what Seal records for this leader's own block: its
+// header view and its parent, the LockedQC block (the genesis block under
+// the genesis QC). onBlockReady refuses an own block with no known parent.
+func p1NoteOwnSeal(e *ConsensusEngine, block types.Hash, view ViewNumber) {
+	e.noteProfile1Header(block, view, p1OwnParent(e))
+}
+
+// p1OwnParent is the parent a block this leader builds now has: the
+// LockedQC block, or the genesis block under the genesis QC.
+func p1OwnParent(e *ConsensusEngine) types.Hash {
+	parent := e.LockedQC().BlockHash
+	if parent == (types.Hash{}) && e.h2V4Identity != nil {
+		parent = e.h2V4Identity.GenesisHash
+	}
+	return parent
 }

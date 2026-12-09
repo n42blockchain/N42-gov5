@@ -21,7 +21,7 @@ func v131LeaderWithPrepareQC(t *testing.T, setup *testSetup, view ViewNumber, bl
 	e, out := p1LeaderAt(t, setup, view, 1)
 	j := &recordingJournal{}
 	e.SetVoteJournal(j)
-	e.noteProfile1HeaderView(block, view) // Seal records the leader's own block
+	p1NoteOwnSeal(e, block, view) // Seal records the leader's own block
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,8 @@ func TestV131LeaderCommitVoteImmediateWhenDurable(t *testing.T) {
 	block, parent := types.Hash{0x62}, types.Hash{0x60}
 	e, out := p1LeaderAt(t, setup, view, 1)
 	p1Event(t, e, EventBlockImported, block, parent) // NotifyBlockPersisted
-	e.noteProfile1HeaderView(block, view)
+	p1LockOnParent(t, setup, e, parent)
+	p1NoteOwnSeal(e, block, view)
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
 		t.Fatal(err)
 	}
