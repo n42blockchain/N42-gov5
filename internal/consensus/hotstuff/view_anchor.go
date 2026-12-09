@@ -177,7 +177,7 @@ func (s *Service) wireProfile1ViewTimer() {
 	// start with a journal (or a raised start view), so only a journal-less
 	// start at the initial view keeps this arm.
 	ce.armStartView()
-	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
+	log.Info("hotstuff: AM46a slot-margin view timer", "genesisTime", g, "blockIntervalMs", iv)
 }
 
 // profile1StartRecord is the AM45 item 5 start record this service logs:

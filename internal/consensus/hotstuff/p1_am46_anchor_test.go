@@ -553,8 +553,8 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 	if e.p1Timer == nil || e.p1Timer.genesis != 1700000000 || e.p1Timer.intervalMs != 8000 {
 		t.Fatalf("timer not wired: %+v", e.p1Timer)
 	}
-	if a := am46RecordAnchor(s.profile1StartRecord()); a != "slot" {
-		t.Fatalf("wired start record anchor %v, want slot", a)
+	if a := am46RecordAnchor(s.profile1StartRecord()); a != "slot-margin" {
+		t.Fatalf("wired start record anchor %v, want slot-margin", a)
 	}
 	if pt, ok := e.p1Timer.headerTime(child.Hash()); !ok || pt != 1700000800 {
 		t.Fatalf("header time %d %v, want 1700000800", pt, ok)
