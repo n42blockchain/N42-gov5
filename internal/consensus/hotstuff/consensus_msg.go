@@ -375,10 +375,16 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if !consensusMsgCommitteeKnown(ce, timeout.View) {
 		return consensusMsgRateLimited
 	}
-	// Signer index against the committee of the view: on profile 1 the
+	// Committee-dependent checks against the committee of the view: the
+	// signer index and the HighQC bitmap width. On profile 1 that is the
 	// genesis set; elsewhere the BLS step below refuses a sender outside
-	// the current set (VerifyTimeoutSignature).
+	// the current set (VerifyTimeoutSignature) and the engine bounds the
+	// HighQC width when it verifies it (checkQCAggregate).
 	if s.consensusMsgSignerInvalid(msg, p1) {
+		return consensusMsgInvalid
+	}
+	if err := checkCert(p1, timeout.HighQC.View, len(timeout.HighQC.Signers), true); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
 	// BLS verify before any state change, off the engine lock and bounded:
