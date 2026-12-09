@@ -235,6 +235,9 @@ func (e *ConsensusEngine) RestoreSealReservation(view ViewNumber, blockHash type
 	if view > e.sealReservedView {
 		e.sealReservedView, e.sealReservedHash = view, blockHash
 	}
+	if view > e.restoredReservedView {
+		e.restoredReservedView, e.restoredReservedHash = view, blockHash
+	}
 }
 
 // noteProductionRefused logs and counts one refused production step for view
