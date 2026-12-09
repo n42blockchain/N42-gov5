@@ -667,9 +667,6 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	// This is a timeout-driven catch-up, not a proposal view: enter timed-out
 	// phase immediately and help the target view form its strong TC.
 	e.roundState.Timeout()
-	// AM42 item 2 / AM46 item 2: the timer only paces re-broadcasts of the
-	// Timeout sent below, at now + base_eff, never anchored.
-	e.rearmBase(targetView)
 	e.timeoutCollector = NewTimeoutCollector(targetView, e.validatorSet().Len())
 
 	for _, observed := range targetTimeouts {
@@ -695,8 +692,14 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		e.dropHeldCommitQC("held-prepareqc-timeout")
 	}
 	if err := e.journalTimeout(targetView); err != nil {
+		// Nothing is signed: the entry's anchored arm stands (AM46, ruling
+		// on gap 2), and its expiry retries the Timeout.
 		return err
 	}
+	// AM42 item 2 / AM46 item 2: the Timeout(targetView) is signed and sent
+	// below, so from here the timer only paces its re-broadcasts, at
+	// now + base_eff, never anchored (ruling on gap 2).
+	e.rearmBase(targetView)
 	ownSignature := e.secretKey.Sign(e.timeoutSigningMessage(targetView))
 	ownTimeout := &TimeoutMessage{
 		View:      targetView,

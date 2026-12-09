@@ -3,8 +3,8 @@
 //
 // AM46 slot-anchored view timer (profile 1, I = blockIntervalMs > 0): the
 // first timer of a view entered by QC or TC, and the first timer after a
-// restart, run from the slot the view's leader proposes in rather than from
-// the moment this member entered the view. Re-broadcast pacing (rearmBase,
+// start (a fresh genesis or a restart), run from the slot the view's leader
+// proposes in rather than from the moment this member entered the view. Re-broadcast pacing (rearmBase,
 // the weak-sync catch-up arm, the AM42 announce) stays now + base_eff.
 
 package hotstuff
@@ -99,6 +99,23 @@ func (e *ConsensusEngine) armAnchored(view ViewNumber, consecutiveTimeouts uint3
 	e.pacemaker.ResetForView(view, consecutiveTimeouts)
 }
 
+// armStartView arms the first view timer of a start that restores no
+// view: a fresh genesis start, or a restart whose persisted view is the
+// engine's initial view 1 (coordinator ruling on AM46 M1). Both arm
+// anchor + base_eff = anchor + timeout(0) from the current view, with
+// P = G on a fresh genesis (the genesis QC names no header held, P = 0,
+// and P <= G gives sP = 0 either way). A restart that restores a later
+// view re-arms in RestoreState. No-op when no anchor is wired.
+func (e *ConsensusEngine) armStartView() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.p1Timer == nil {
+		return
+	}
+	e.syncPacemakerCommittee()
+	e.armAnchored(e.roundState.CurrentView(), 0)
+}
+
 // resetPacemakerOnEntry is the view-entry arm of advanceToView (AM46 item
 // 2): anchor + timeout(c) for a view this member has not timed out in.
 // Entering a view it already sent Timeout(v) in arms now + base_eff,
@@ -115,7 +132,8 @@ func (e *ConsensusEngine) resetPacemakerOnEntry(view ViewNumber) {
 
 // wireProfile1ViewTimer hands the engine its AM46 anchor inputs on a
 // profile-1 chain with I > 0: G from the stored genesis header and a
-// header-time lookup on the node database. Called by Start before the
+// header-time lookup on the node database, then arms the start view's
+// timer from the anchor (armStartView). Called by Start before the
 // persisted state is restored, so the restart arm is anchored too. A
 // genesis that cannot be read leaves the timer unanchored (logged).
 func (s *Service) wireProfile1ViewTimer() {
@@ -148,6 +166,11 @@ func (s *Service) wireProfile1ViewTimer() {
 		}
 	}
 	ce.SetProfile1ViewTimer(g, iv, s.headerTime)
+	// The start arm (M1): NewPacemaker armed InitEngine time + base_eff,
+	// unanchored. recoverState then re-arms only when it restores a view
+	// above the initial one, so a fresh start and a restart at view 1 keep
+	// this arm.
+	ce.armStartView()
 	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
 }
 

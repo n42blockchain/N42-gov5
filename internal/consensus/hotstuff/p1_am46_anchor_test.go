@@ -26,7 +26,7 @@ import (
 )
 
 // am46VectorsSHA256 is params.AM46VectorsSHA256 (a test constant there).
-const am46VectorsSHA256 = "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba"
+const am46VectorsSHA256 = "dce13f65b077e7243162de7fd05a850288181067f10282b78bdd11a1076d8aa3"
 
 type am46Vectors struct {
 	Constants struct {
@@ -80,7 +80,7 @@ func loadAM46(t *testing.T) *am46Vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.AnchorRows) != 16 || len(v.Restart) == 0 || len(v.UnanchoredArms) != 5 {
+	if len(v.AnchorRows) != 17 || len(v.Restart) == 0 || len(v.UnanchoredArms) != 6 {
 		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d restart, %d unanchored",
 			len(v.AnchorRows), len(v.Restart), len(v.UnanchoredArms))
 	}
@@ -275,6 +275,12 @@ func TestProfile1AM46UnanchoredArms(t *testing.T) {
 			am46TimedOutEntry(t, v, r.BlockIntervalMs, r.ParentTime, r.NowMs, r.C, r.AnchoredWouldBeMs)
 		case "catch-up-arm-after-timeout":
 			am46CatchUpArm(t, v, r.BlockIntervalMs, now, parent, r.AnchoredWouldBeMs)
+		case "entry-by-f+1-timeouts-own-timeout-signed":
+			// Driven end to end, with this row's numbers, by
+			// TestProfile1AM46JoinSignsUnanchored ("join, vector row, c = 4").
+			if r.NowMs != 1700000801500 || r.C != 4 || r.AnchoredWouldBeMs != 1700000832000 {
+				t.Fatalf("%s: row changed (%d, c %d, %d); update the join test", r.Arm, r.NowMs, r.C, r.AnchoredWouldBeMs)
+			}
 		default:
 			t.Fatalf("unknown arm %q", r.Arm)
 		}
