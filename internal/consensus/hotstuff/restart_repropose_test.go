@@ -278,7 +278,7 @@ func TestRestartLeaderServiceRepushesAndProposes(t *testing.T) {
 			p.blocks[sealed.Hash()] = sealed
 		}
 		s := &Service{engine: f.hs, blockProducer: p}
-		sent, err := s.announceStartView(e, view)
+		sent, _, err := s.announceStartView(e, view)
 		if err != nil || sent == held {
 			t.Fatalf("held=%v: announceStartView = %v, %v", held, sent, err)
 		}
@@ -431,7 +431,7 @@ func TestRestartLeaderCaughtUpAndAnnounceOrderings(t *testing.T) {
 			p := &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}
 			s := &Service{engine: f.hs, blockProducer: p}
 			announce := func() {
-				if _, err := s.announceStartView(e, view); err != nil {
+				if _, _, err := s.announceStartView(e, view); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -618,5 +618,70 @@ func TestRestartLeaderUnboundCaughtUpIsOnCaughtUp(t *testing.T) {
 	}
 	if e.roundState.TimedOutInView(v) != direct.roundState.TimedOutInView(v) {
 		t.Fatal("timed-out state differs from OnCaughtUp")
+	}
+}
+
+// timeoutViews returns the views of the Timeouts broadcast in outs.
+func timeoutViews(outs []EngineOutput) []ViewNumber {
+	var views []ViewNumber
+	for _, o := range outs {
+		if o.Type == OutputBroadcast && o.Message != nil && o.Message.Type == MsgTimeout {
+			views = append(views, o.Message.Payload.(*TimeoutMessage).View)
+		}
+	}
+	return views
+}
+
+// A bound leader whose block is not held announces its start view with a
+// Timeout on the caught-up report, and that Timeout completes the TC (the
+// peers' Timeouts were already collected, and the f+1 join had not fired):
+// the engine moves on inside the announcement. The report is used once:
+// exactly one Timeout, for the start view, and none for the next view.
+// 3 validators (f = 0): the quorum is 3, so the two peer Timeouts are
+// collected without the join, as when it is gated or its verification lags.
+func TestRestartLeaderCaughtUpOwnTimeoutFormsTC(t *testing.T) {
+	setup := newTestSetup(t, 3)
+	v := reproposeView
+	f := newP1Fixture(t)
+	e, out := p1LeaderAt(t, setup, v, 1)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	e.RestoreSealReservation(v, types.Hash{0xC6})
+
+	e.mu.Lock()
+	vs := e.validatorSet()
+	msg := e.timeoutSigningMessage(v)
+	if e.timeoutCollector == nil {
+		e.timeoutCollector = NewTimeoutCollector(v, vs.Len())
+	}
+	peers := 0
+	for i := 0; i < int(vs.Len()) && peers < vs.QuorumSize()-1; i++ {
+		if ValidatorIndex(i) == e.myIndex {
+			continue
+		}
+		sig := setup.keys[i].Sign(msg)
+		if err := e.timeoutCollector.AddPendingTimeout(ValidatorIndex(i), sig, sig.Marshal(), GenesisQC(), vs, msg); err != nil {
+			e.mu.Unlock()
+			t.Fatal(err)
+		}
+		peers++
+	}
+	timedOut := e.roundState.TimedOutInView(v)
+	e.mu.Unlock()
+	if timedOut {
+		t.Fatal("test premise: the leader must not have timed out yet")
+	}
+
+	s := &Service{engine: f.hs, blockProducer: &heldProducer{blocks: map[types.Hash]block.IBlock{}}}
+	s.NotifyCaughtUp()
+	if e.CurrentView() != v+1 {
+		t.Fatalf("view %d, want %d (the own Timeout completes the TC)", e.CurrentView(), v+1)
+	}
+	if got := timeoutViews(drainOutputs(out)); len(got) != 1 || got[0] != v {
+		t.Fatalf("Timeouts %v, want exactly one, for view %d", got, v)
+	}
+	if e.roundState.TimedOutInView(v + 1) {
+		t.Fatalf("timed out in view %d on the same caught-up report", v+1)
 	}
 }

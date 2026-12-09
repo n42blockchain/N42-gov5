@@ -2943,8 +2943,12 @@ type HeldBlockRepusher interface {
 // profile-1 leader bound to a block in view gets that block as this node
 // holds it; when the engine allows the re-proposal, the block is re-pushed
 // and handed to the propose path as a freshly sealed one is (the miner's
-// re-proposal of an already-imported block does the same).
-func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (bool, error) {
+// re-proposal of an already-imported block does the same). sent reports
+// whether a Timeout was sent, acted whether the announcement did anything in
+// view (a Timeout or the re-proposal): a Timeout may itself complete the TC
+// and move the engine on, so a view change after the call does not mean the
+// announcement did nothing.
+func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent, acted bool, err error) {
 	var (
 		blk  block.IBlock
 		held *StartViewBlock
@@ -2954,10 +2958,10 @@ func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (bool,
 	}
 	sent, repropose, err := ce.AnnounceStartViewWith(view, held)
 	if err != nil || !repropose {
-		return sent, err
+		return sent, sent, err
 	}
 	s.repushStartViewBlock(ce, view, blk)
-	return false, nil
+	return false, true, nil
 }
 
 // repushStartViewBlock re-pushes blk, the block a restarted leader is bound
@@ -3052,7 +3056,7 @@ func (s *Service) startAnnounceStartView() {
 			case <-time.After(announceStartPoll):
 			}
 		}
-		sent, err := s.announceStartView(ce, view)
+		sent, _, err := s.announceStartView(ce, view)
 		if err != nil {
 			log.Warn("hotstuff: start view announcement failed", "view", view, "err", err)
 			return
@@ -3084,10 +3088,15 @@ func (s *Service) NotifyCaughtUp() {
 	}
 	if view := ce.CurrentView(); ce.LeadsView(view) {
 		if _, bound := ce.StartViewBinding(view); bound {
-			if _, err := s.announceStartView(ce, view); err != nil {
+			_, acted, err := s.announceStartView(ce, view)
+			if err != nil {
 				log.Warn("hotstuff: caught-up handling failed", "err", err)
 			}
-			if ce.CurrentView() == view {
+			// The report is applied once. The announcement's own Timeout
+			// can complete the TC and move the engine on: the report was
+			// then used in view, and OnCaughtUp in the next view would
+			// time that one out at once as well.
+			if acted || ce.CurrentView() == view {
 				return
 			}
 			// A QC or TC moved the engine on while the block was read; the
