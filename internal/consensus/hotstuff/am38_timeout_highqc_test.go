@@ -98,8 +98,9 @@ func TestAM38TimeoutHighQCAdopted(t *testing.T) {
 }
 
 // AM38 item 1 (b): a timeout whose high QC does not verify is never
-// adopted. A valid high QC under a forged sender signature IS adopted (the
-// QC authenticates itself, v1.3.1 G2); the timeout itself is not counted.
+// adopted. A valid high QC under a forged sender signature is not adopted
+// either (P2P-OPEN row 1: nothing from a rejected carrier, superseding
+// v1.3.1 G2); the timeout itself is not counted.
 func TestAM38TimeoutUnverifiedHighQCNotAdopted(t *testing.T) {
 	const atView = 3
 	for _, timeoutView := range []ViewNumber{atView - 1, atView, atView + 1} {
@@ -117,13 +118,13 @@ func TestAM38TimeoutUnverifiedHighQCNotAdopted(t *testing.T) {
 			t.Fatalf("timeout view %d: bad high QC adopted (lock view %d)", timeoutView, got.View)
 		}
 
-		// A valid QC under a forged sender signature is adopted; the
+		// A valid QC under a forged sender signature is not adopted; the
 		// timeout is neither counted nor retained.
 		forged := am38Timeout(setup, e, timeoutView, sender, buildPaperTestQC(t, setup, 2, types.Hash{0x77}).Clone())
 		forged.Signature = setup.keys[(sender+1)%4].Sign(e.timeoutSigningMessage(timeoutView)).Marshal()
 		_ = am38Deliver(t, e, forged)
-		if got := e.LockedQC(); got.View != 2 {
-			t.Fatalf("timeout view %d: valid high QC under a forged signature not adopted (lock view %d)", timeoutView, got.View)
+		if got := e.LockedQC(); got.View != 0 {
+			t.Fatalf("timeout view %d: valid high QC under a forged signature adopted (lock view %d)", timeoutView, got.View)
 		}
 		e.mu.Lock()
 		counted := e.timeoutCollector != nil && e.timeoutCollector.TimeoutCount() > 0

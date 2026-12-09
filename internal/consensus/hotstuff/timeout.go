@@ -255,11 +255,9 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	// batch path.
 	if !own && timeout.HighQC.View > e.roundState.LockedQC().View {
 		if !e.verifyTimeoutSignature(vs, timeout) {
-			// v1.3.1 G2: the high QC verified above authenticates itself;
-			// it is adopted, the timeout is not counted.
-			if _, err := e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout-bad-sender", carrierView: timeout.View}); err != nil {
-				return err
-			}
+			// P2P-OPEN row 1 (ruled): nothing from a rejected carrier. The
+			// timeout is not counted and its high QC is not adopted: it
+			// moves neither the lock nor the view.
 			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
 		}
 		// AM48 1.2: a high QC above the view enters qc.view + 1; this
@@ -500,9 +498,8 @@ func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) error 
 		vs = e.validatorSetForView(timeout.View)
 	}
 	if !e.verifyTimeoutSignature(vs, timeout) {
-		// v1.3.1 G2: the QC authenticates itself; the timeout is ignored.
-		_, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "late-timeout-bad-sender", carrierView: timeout.View})
-		return err
+		// P2P-OPEN row 1: nothing from a rejected carrier.
+		return nil
 	}
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		log.Debug("hotstuff: late timeout with an invalid high QC, not adopted",
@@ -575,11 +572,8 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	}
 	msg := e.timeoutSigningMessage(timeout.View)
 	if !VerifyBLSSignature(timeout.Signature, pk, msg) {
-		// v1.3.1 G2: the high QC authenticates itself; the timeout is
-		// neither counted nor retained.
-		if _, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "future-timeout-bad-sender", carrierView: timeout.View}); err != nil {
-			return err
-		}
+		// P2P-OPEN row 1: nothing from a rejected carrier. The timeout is
+		// neither counted nor retained, and its high QC is not adopted.
 		return &InvalidSignatureError{View: timeout.View, ValidatorIndex: timeout.Sender}
 	}
 
