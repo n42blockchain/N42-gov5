@@ -33,14 +33,15 @@ node's local state is wrong, not that the block is bad. The node cannot follow t
 anyway; the operator re-imports a bundle. The stale mark only stops this node proposing that exact hash at that
 height, and the hash is already committed. Recorded, no change.
 
-## AM42 consensus_msg sender: no per-peer back-off (2026-12-08, n42-52 review of feat/am42-consensus-msg)
+## AM42 consensus_msg sender: per-peer back-off (2026-12-08, fixed on feat/am42-sender-backoff)
 
-The sender (`Service.sendConsensusMsgDirect`) sends each AM42 re-broadcast and the restart announce to every
-connected peer on its own stream, with a 2 s timeout per send. The design note's "protocol unsupported: skip that
-peer until it reconnects" and "back off after 3 unanswered sends" are not built. Cost: one failed stream
-negotiation per non-supporting peer per re-broadcast (at most one per view per base_eff/2), which is bounded by
-the connection limit and does not touch consensus state. Recorded, not fixed; revisit if the metric
-`hotstuff_consensus_msg_sent_total` shows a large error share on a mixed network.
+Fixed. `Service.sendConsensusMsgDirect` now filters peers through `consensusMsgSendState`
+(`consensus_msg_backoff.go`, own mutex, entries only for currently listed peers). A send that fails stream
+negotiation (the adapter wraps `multistream.ErrNotSupported` / `ErrNoProtocols` with
+`hotstuff.ErrConsensusMsgUnsupported`) stops sends to that peer until it leaves the peer list and returns. Three
+consecutive unanswered sends (timeout, reset, read failure) back the peer off 30 s, doubling per failed probe up
+to 4 min; one probe goes out after the back-off, and any answer byte resets the counter. Skips are counted in
+`hotstuff_consensus_msg_skipped_total`.
 
 Fixed in the same review: the pairing runs outside the engine mutex (C1); an rpc-delivered Timeout no longer
 stops gossip forwarding (C2); the rpc path does not learn a validator to peer mapping (a replayed old Timeout
