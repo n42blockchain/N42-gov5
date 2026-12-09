@@ -61,9 +61,9 @@ func TestAM48_FutureBufferReplayCannotEvictLeaderProposal(t *testing.T) {
 }
 
 // Copies of the leader's Proposal that differ only in an unsigned field
-// with no certificate (TxRootHash): up to two per key are kept, so a
-// tampered copy that arrives first does not shut out the genuine one; a
-// third copy with the same key is dropped.
+// with no certificate (TxRootHash) are kept as copies of one signed
+// proposal (up to maxFutureProposalCopies), so a tampered copy that
+// arrives first does not shut out the genuine one.
 func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, _ := newTestEngine(t, setup, 0)
@@ -89,8 +89,8 @@ func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
 			got = append(got, p.TxRootHash[0])
 		}
 	}
-	if len(got) != 2 || got[0] != 0xee || got[1] != 0x01 {
-		t.Fatalf("buffered proposal copies %x, want the tampered one and the genuine one (ee 01)", got)
+	if len(got) != 3 || got[0] != 0xee || got[1] != 0x01 || got[2] != 0x02 {
+		t.Fatalf("buffered proposal copies %x, want ee 01 02", got)
 	}
 }
 

@@ -1,0 +1,97 @@
+package hotstuff
+
+import (
+	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
+)
+
+// F2 (review of d5887d374..702c7aff): TxRootHash is not covered by the
+// proposer's signature. Copies with a bad root must neither shut out the
+// genuine copy nor make the genuine block fail DA at import.
+
+func f2Imported(t *testing.T, e *ConsensusEngine, blk, parent, root types.Hash) error {
+	t.Helper()
+	return e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blk, ParentHash: parent, TxRootHash: root})
+}
+
+// Future view: four copies with the genuine justify, a bad root and
+// varied PrepareQCs arrive first; the genuine copy (true root, no
+// PrepareQC, the lowest-ranked) still enters, the block imports without a
+// DA failure and is voted.
+func TestAM48_FutureBufferBadRootCopiesKeepGenuine(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out, v := pcFollowerBelow(t, setup, 10)
+	blk, parent := types.Hash{0x81}, types.Hash{0x82}
+	good, bad := types.Hash{0x83}, types.Hash{0x84}
+	leader := int(LeaderForView(v, setup.vs))
+	genuine := p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, v-1, parent), leader)
+	genuine.TxRootHash = good
+	for i := 0; i < maxFutureProposalCopies; i++ {
+		c := *genuine
+		c.TxRootHash = bad
+		if i > 0 {
+			q := p1VoteQC(t, setup, p1TestIdentity, v-1-ViewNumber(i), types.Hash{0x85, byte(i)})
+			c.PrepareQC = &q
+		}
+		if err := p1Deliver(e, MsgProposal, &c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p1Deliver(e, MsgProposal, genuine); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	err := e.advanceToView(v)
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1Event(t, e, EventBlockImported, parent, types.Hash{})
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blk, ParentHash: parent,
+		TxRootHash: good, PrePersist: true, Executed: true}); err != nil {
+		t.Fatalf("executed notice: %v", err)
+	}
+	if err := f2Imported(t, e, blk, parent, good); err != nil {
+		t.Fatalf("genuine block failed at import after bad-root copies: %v", err)
+	}
+	p1Event(t, e, EventBlockChecked, blk, parent)
+	if n := p1Votes(out, MsgVote); n != 1 {
+		t.Fatalf("votes for the genuine proposal after bad-root copies: %d, want 1", n)
+	}
+}
+
+// Variant preference by certificates: a full group keeps the copies with
+// the highest justify views; a copy ranking below all of them is dropped
+// and one ranking above evicts the lowest.
+func TestAM48_FutureProposalCopiesKeepHighestJustify(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _, v := pcFollowerBelow(t, setup, 20)
+	blk := types.Hash{0xa5}
+	leader := int(LeaderForView(v, setup.vs))
+	send := func(jv ViewNumber) {
+		t.Helper()
+		p := p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, jv, types.Hash{0xa6, byte(jv)}), leader)
+		if err := p1Deliver(e, MsgProposal, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, jv := range []ViewNumber{v - 5, v - 4, v - 3, v - 2, v - 1, v - 9} {
+		send(jv)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	got := map[ViewNumber]bool{}
+	for _, fm := range e.futureMsgBuffer {
+		got[fm.msg.Payload.(*Proposal).JustifyQC.View] = true
+	}
+	want := []ViewNumber{v - 4, v - 3, v - 2, v - 1}
+	if len(got) != len(want) {
+		t.Fatalf("kept justify views %v, want %v", got, want)
+	}
+	for _, w := range want {
+		if !got[w] {
+			t.Fatalf("kept justify views %v, want %v", got, want)
+		}
+	}
+}

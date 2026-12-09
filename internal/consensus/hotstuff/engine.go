@@ -39,18 +39,17 @@ const (
 	FutureViewWindow = 50
 
 	// MaxFutureMessages is the maximum number of buffered future-view
-	// messages whose sender was verified (bufferFutureMsg).
+	// messages, verified or not (admitFutureMsg enforces it).
 	MaxFutureMessages = 256
 
 	// MaxFutureMessagesPerSender bounds the verified future-view messages
-	// one sender may hold, so one member cannot crowd out the others.
+	// one sender may hold, every copy counted, so one member cannot crowd
+	// out the others.
 	MaxFutureMessagesPerSender = 32
 
 	// MaxFutureUnverified bounds the future-view messages buffered without
 	// a sender check (their view's validator set is not known exactly
-	// yet). They never evict a verified message. The buffer holds at most
-	// MaxFutureMessages*maxFutureProposalCopies + MaxFutureUnverified
-	// messages (copies of one Proposal share a slot, bufferFutureMsg).
+	// yet), within MaxFutureMessages. They never evict a verified message.
 	MaxFutureUnverified = 64
 
 	// maxFutureCopiesPerKey bounds the verified future messages kept per
@@ -58,8 +57,8 @@ const (
 	maxFutureCopiesPerKey = 2
 
 	// maxFutureProposalCopies bounds the buffered copies of one signed
-	// Proposal (view, sender, block) with different justifies; it matches
-	// maxJustifyAlts.
+	// Proposal (view, sender, block) that differ in unsigned fields; it
+	// matches maxJustifyAlts. Each copy takes one of the sender's slots.
 	maxFutureProposalCopies = 4
 
 	// MaxImportedBlocks limits the imported block hash cache size.
@@ -890,20 +889,18 @@ func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *
 	return 0, false, false
 }
 
-// bufferFutureMsg keeps msg for view. A message whose view's set is known
-// exactly is verified first (checkFutureMsg) and dropped when it fails, so
-// a forged message claiming a member's index costs that member nothing;
-// verified messages are bounded per sender (MaxFutureMessagesPerSender)
-// and in all (MaxFutureMessages, the lowest view evicted). A sender at its
-// cap keeps its lowest views, and a new message at or below its highest
-// buffered view replaces that entry (on a tie the new one is kept). A
-// message whose set is not known yet, or of a type with no sender check
-// here, goes to a separate bucket (MaxFutureUnverified, the lowest view
-// evicted) that never evicts a verified message. Caller must hold e.mu.
+// bufferFutureMsg keeps msg for view. A byte-identical copy of a buffered
+// message is dropped first, before any check. A message whose view's set
+// is known exactly is verified (checkFutureMsg) and dropped when it fails,
+// so a forged message claiming a member's index costs that member nothing.
+// A verified Proposal whose justify is below the lock is dropped (it can
+// never be voted). Other verified messages keep at most
+// maxFutureCopiesPerKey copies per (type, view, sender, block hash).
+// Everything else, the bounds and the choice among copies of one signed
+// Proposal, is admitFutureMsg's. Caller must hold e.mu.
 func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
-	// A byte-identical copy of a buffered message is dropped first, before
-	// any signature or certificate check: the same bytes get the same
-	// verdict, so a replay costs no crypto and cannot poison the check.
+	// The same bytes get the same verdict, so a replay costs no crypto and
+	// cannot poison the check.
 	raw, encErr := EncodeConsensusMsg(&msg)
 	if encErr != nil {
 		raw = nil
@@ -930,137 +927,280 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	}
 	verified := checked && passed
 	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw}
-	if !verified {
-		e.appendFutureMsg(entry, func(fm futureMsg) bool { return !fm.verified }, MaxFutureUnverified)
-		return
-	}
-	// A replayed copy of a member's genuine message is dropped before the
-	// count, so replays cannot use up the member's slots. The key (type,
-	// view, sender, futureMsgKey) leaves out unsigned fields (the
-	// PrepareQC, TxRootHash, HighQC, HighTC), so a tampered copy that
-	// arrives first must not shut out the genuine one: up to
-	// maxFutureCopiesPerKey copies per key are kept (byte-identical copies
-	// were dropped above), and a further copy is dropped. At the cap the
-	// victim is the sender's highest-view entry, a non-Proposal one on a
-	// tie; a buffered Proposal is never evicted by another message of the
-	// sender at the same view.
-	//
-	// Copies of one signed Proposal (same view, sender, block) differ only
-	// in the unsigned justify and certificates. A copy whose justify is
-	// below the lock can never be voted (IsSafeToVote) and is dropped. At
-	// most maxFutureProposalCopies are kept, the highest justify views (as
-	// maxJustifyAlts), and together they take one of the sender's slots, so
-	// copies with many different valid old QCs cannot fill the sender's cap
-	// and evict the genuine one.
-	prop, isProp := msg.Payload.(*Proposal)
-	if isProp && prop.JustifyQC.View < e.roundState.LockedQC().View {
-		log.Debug("hotstuff: future proposal dropped, justify below the lock",
-			"view", view, "justifyView", prop.JustifyQC.View, "lockView", e.roundState.LockedQC().View)
-		return
-	}
-	key := futureMsgKeyOf(msg)
-	held, highIdx, copies := 0, -1, 0
-	group, lowIdx := 0, -1
-	for i, fm := range e.futureMsgBuffer {
-		if !fm.verified || fm.sender != sender {
-			continue
-		}
-		if fm.view == view && fm.msg.Type == msg.Type && futureMsgKeyOf(fm.msg) == key {
-			copies++
+	if verified {
+		if prop, ok := msg.Payload.(*Proposal); ok {
+			if prop.JustifyQC.View < e.roundState.LockedQC().View {
+				log.Debug("hotstuff: future proposal dropped, justify below the lock",
+					"view", view, "justifyView", prop.JustifyQC.View, "lockView", e.roundState.LockedQC().View)
+				return
+			}
+		} else {
+			// Unsigned extras (HighTC, HighQC) may differ between copies;
+			// a third copy with the same signed content is dropped.
+			hash, copies := futureMsgHash(msg), 0
+			for _, fm := range e.futureMsgBuffer {
+				if fm.verified && fm.sender == sender && fm.view == view && fm.msg.Type == msg.Type && futureMsgHash(fm.msg) == hash {
+					copies++
+				}
+			}
 			if copies >= maxFutureCopiesPerKey {
 				log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
 				return
 			}
 		}
-		if isProp && fm.view == view && fm.msg.Type == MsgProposal &&
-			fm.msg.Payload.(*Proposal).BlockHash == prop.BlockHash {
-			group++
-			if lowIdx < 0 || fm.msg.Payload.(*Proposal).JustifyQC.View <
-				e.futureMsgBuffer[lowIdx].msg.Payload.(*Proposal).JustifyQC.View {
-				lowIdx = i
-			}
-			if group > 1 {
-				continue // the copies take one slot together
-			}
-		}
-		held++
-		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view ||
-			(fm.view == e.futureMsgBuffer[highIdx].view && e.futureMsgBuffer[highIdx].msg.Type == MsgProposal) {
-			highIdx = i
-		}
 	}
-	if group > 0 {
-		// Another copy of a buffered Proposal: it never takes a new slot.
-		if group >= maxFutureProposalCopies {
-			if prop.JustifyQC.View <= e.futureMsgBuffer[lowIdx].msg.Payload.(*Proposal).JustifyQC.View {
-				log.Debug("hotstuff: future proposal copy dropped, lower justify than the kept copies",
-					"view", view, "justifyView", prop.JustifyQC.View)
-				return
-			}
-			e.futureMsgBuffer = append(e.futureMsgBuffer[:lowIdx], e.futureMsgBuffer[lowIdx+1:]...)
-		}
-		e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
-		return
-	}
-	if held >= MaxFutureMessagesPerSender {
-		victim := e.futureMsgBuffer[highIdx]
-		if view > victim.view || (view == victim.view && victim.msg.Type == MsgProposal && msg.Type != MsgProposal) {
-			log.Debug("hotstuff: future message dropped, sender at its buffer cap",
-				"sender", sender, "view", view, "held", held)
-			return
-		}
-		e.futureMsgBuffer = append(e.futureMsgBuffer[:highIdx], e.futureMsgBuffer[highIdx+1:]...)
-		e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
-		return
-	}
-	e.appendFutureMsg(entry, func(fm futureMsg) bool { return fm.verified }, MaxFutureMessages)
+	e.admitFutureMsg(entry)
 }
 
-// futureMsgKey is the part of the duplicate key (type, view, sender, key)
-// taken from the message: the block hash it is about (zero for a
-// Timeout) and, for a Proposal, its justify. Copies of one signed
-// Proposal with different verified justifies are different keys, so a
-// copy carrying a valid stale justify cannot use up the genuine one's
-// copies (second review, finding 1; G3 then picks the justify the block
-// extends, proposal.go).
-type futureMsgKey struct {
-	hash        types.Hash
-	justifyView ViewNumber
-	justifyHash types.Hash
-}
-
-func futureMsgKeyOf(msg ConsensusMsg) futureMsgKey {
-	switch p := msg.Payload.(type) {
-	case *Proposal:
-		return futureMsgKey{hash: p.BlockHash, justifyView: p.JustifyQC.View, justifyHash: p.JustifyQC.BlockHash}
-	case *Vote:
-		return futureMsgKey{hash: p.BlockHash}
-	case *CommitVote:
-		return futureMsgKey{hash: p.BlockHash}
-	case *PrepareQCMsg:
-		return futureMsgKey{hash: p.BlockHash}
-	}
-	return futureMsgKey{}
-}
-
-// appendFutureMsg appends entry to the future buffer, first evicting the
-// lowest-view entry of its bucket (in) when the bucket holds limit
-// entries. Caller must hold e.mu.
-func (e *ConsensusEngine) appendFutureMsg(entry futureMsg, in func(futureMsg) bool, limit int) {
-	n, minIdx := 0, -1
-	for i, fm := range e.futureMsgBuffer {
-		if !in(fm) {
-			continue
+// admitFutureMsg is the only place an entry enters the future buffer. It
+// enforces, every copy counted:
+//   - copies of one signed Proposal (view, sender, block): at most
+//     maxFutureProposalCopies, chosen by proposalCopyVictim;
+//   - a verified sender: at most MaxFutureMessagesPerSender; at the cap the
+//     victim is the sender's highest-view entry (a non-Proposal one, else
+//     the lowest-ranked Proposal copy, on a tie), a message above it is
+//     dropped, and a Proposal is never evicted by a non-Proposal of the
+//     same view;
+//   - unverified entries: at most MaxFutureUnverified, the lowest view
+//     evicted, never a verified entry;
+//   - all entries: at most MaxFutureMessages, the lowest-view unverified
+//     entry evicted first, then the lowest-view verified one (an
+//     unverified newcomer is dropped instead).
+//
+// Each step only removes; the entry is appended once at the end. Reports
+// whether it was admitted. Caller must hold e.mu.
+func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
+	buf := func() []futureMsg { return e.futureMsgBuffer }
+	if prop, ok := entry.msg.Payload.(*Proposal); ok && entry.verified {
+		var group []int
+		for i, fm := range buf() {
+			if p, ok := fm.msg.Payload.(*Proposal); ok && fm.verified && fm.sender == entry.sender &&
+				fm.view == entry.view && p.BlockHash == prop.BlockHash {
+				group = append(group, i)
+			}
 		}
-		n++
-		if minIdx < 0 || fm.view < e.futureMsgBuffer[minIdx].view {
-			minIdx = i
+		if len(group) >= maxFutureProposalCopies {
+			victim := e.proposalCopyVictim(group, prop)
+			if victim < 0 {
+				log.Debug("hotstuff: future proposal copy dropped, the kept copies rank higher",
+					"view", entry.view, "justifyView", prop.JustifyQC.View)
+				return false
+			}
+			e.removeFutureMsgAt(victim)
 		}
 	}
-	if n >= limit {
-		e.futureMsgBuffer = append(e.futureMsgBuffer[:minIdx], e.futureMsgBuffer[minIdx+1:]...)
+	if entry.verified {
+		held, highIdx := 0, -1
+		for i, fm := range buf() {
+			if !fm.verified || fm.sender != entry.sender {
+				continue
+			}
+			held++
+			if highIdx < 0 || e.futureCapRanksBefore(fm, buf()[highIdx]) {
+				highIdx = i
+			}
+		}
+		if held >= MaxFutureMessagesPerSender {
+			victim := buf()[highIdx]
+			if entry.view > victim.view ||
+				(entry.view == victim.view && victim.msg.Type == MsgProposal && entry.msg.Type != MsgProposal) {
+				log.Debug("hotstuff: future message dropped, sender at its buffer cap",
+					"sender", entry.sender, "view", entry.view, "held", held)
+				return false
+			}
+			e.removeFutureMsgAt(highIdx)
+		}
+	} else {
+		n, low := 0, -1
+		for i, fm := range buf() {
+			if fm.verified {
+				continue
+			}
+			n++
+			if low < 0 || fm.view < buf()[low].view {
+				low = i
+			}
+		}
+		if n >= MaxFutureUnverified {
+			e.removeFutureMsgAt(low)
+		}
+	}
+	if len(buf()) >= MaxFutureMessages {
+		lowU, lowV := -1, -1
+		for i, fm := range buf() {
+			if !fm.verified && (lowU < 0 || fm.view < buf()[lowU].view) {
+				lowU = i
+			}
+			if fm.verified && (lowV < 0 || fm.view < buf()[lowV].view) {
+				lowV = i
+			}
+		}
+		switch {
+		case lowU >= 0:
+			e.removeFutureMsgAt(lowU)
+		case entry.verified && lowV >= 0:
+			e.removeFutureMsgAt(lowV)
+		default:
+			log.Debug("hotstuff: future message dropped, buffer full of verified entries", "view", entry.view)
+			return false
+		}
 	}
 	e.futureMsgBuffer = append(e.futureMsgBuffer, entry)
+	return true
+}
+
+// futureCapRanksBefore reports whether a is evicted before b at a sender's
+// cap: the higher view first; on a tie a non-Proposal before a Proposal,
+// and between Proposal copies the lower-ranked one (proposalCopyRank).
+func (e *ConsensusEngine) futureCapRanksBefore(a, b futureMsg) bool {
+	if a.view != b.view {
+		return a.view > b.view
+	}
+	aProp, bProp := a.msg.Type == MsgProposal, b.msg.Type == MsgProposal
+	if aProp != bProp {
+		return !aProp
+	}
+	if aProp {
+		return proposalCopyRank(a.msg.Payload.(*Proposal)).less(proposalCopyRank(b.msg.Payload.(*Proposal)))
+	}
+	return false
+}
+
+// copyRank orders copies of one signed Proposal by their unsigned
+// certificates, all verified on arrival: the higher justify view first,
+// then a present PrepareQC of the higher view.
+type copyRank struct {
+	justify ViewNumber
+	prepare uint64 // 0 without a PrepareQC, else its view + 1
+}
+
+func (r copyRank) less(o copyRank) bool {
+	if r.justify != o.justify {
+		return r.justify < o.justify
+	}
+	return r.prepare < o.prepare
+}
+
+func proposalCopyRank(p *Proposal) copyRank {
+	r := copyRank{justify: p.JustifyQC.View}
+	if p.PrepareQC != nil {
+		r.prepare = uint64(p.PrepareQC.View) + 1
+	}
+	return r
+}
+
+// proposalCopyVictim picks the copy (an index into the buffer) to evict
+// from a full group of copies of one signed Proposal so that p can enter,
+// or -1 to drop p. TxRootHash cannot be judged before the body is known,
+// so a TxRootHash no kept copy carries always gets in: it evicts the
+// lowest-ranked copy of a TxRootHash held by two or more copies. That
+// keeps a distinct variant (the genuine root among bad ones); differing
+// roots then cancel the DA expectation at replay (processProposal), so a
+// bad root cannot make the genuine block fail DA. Otherwise the
+// lowest-ranked copy is evicted if p ranks above it (copyRank). Caller
+// must hold e.mu.
+func (e *ConsensusEngine) proposalCopyVictim(group []int, p *Proposal) int {
+	roots := map[types.Hash]int{}
+	for _, i := range group {
+		roots[e.futureMsgBuffer[i].msg.Payload.(*Proposal).TxRootHash]++
+	}
+	pick := func(match func(*Proposal) bool) int {
+		low := -1
+		for _, i := range group {
+			q := e.futureMsgBuffer[i].msg.Payload.(*Proposal)
+			if !match(q) {
+				continue
+			}
+			if low < 0 || proposalCopyRank(q).less(proposalCopyRank(e.futureMsgBuffer[low].msg.Payload.(*Proposal))) {
+				low = i
+			}
+		}
+		return low
+	}
+	if roots[p.TxRootHash] == 0 {
+		top, topN := types.Hash{}, 0
+		for r, n := range roots {
+			if n > topN {
+				top, topN = r, n
+			}
+		}
+		if topN >= 2 {
+			return pick(func(q *Proposal) bool { return q.TxRootHash == top })
+		}
+	}
+	low := pick(func(*Proposal) bool { return true })
+	if !proposalCopyRank(e.futureMsgBuffer[low].msg.Payload.(*Proposal)).less(proposalCopyRank(p)) {
+		return -1
+	}
+	return low
+}
+
+// removeFutureMsgAt removes the buffer entry at i. Caller must hold e.mu.
+func (e *ConsensusEngine) removeFutureMsgAt(i int) {
+	buf := e.futureMsgBuffer
+	copy(buf[i:], buf[i+1:])
+	buf[len(buf)-1] = futureMsg{}
+	e.futureMsgBuffer = buf[:len(buf)-1]
+}
+
+// futureBufferBoundsErr checks the future buffer's bounds: in all at most
+// MaxFutureMessages, at most MaxFutureUnverified unverified, at most
+// MaxFutureMessagesPerSender verified entries per sender and at most
+// maxFutureProposalCopies copies of one signed Proposal. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) futureBufferBoundsErr() error {
+	if n := len(e.futureMsgBuffer); n > MaxFutureMessages {
+		return fmt.Errorf("future buffer holds %d, above %d", n, MaxFutureMessages)
+	}
+	unverified := 0
+	perSender := map[ValidatorIndex]int{}
+	type ident struct {
+		view   ViewNumber
+		sender ValidatorIndex
+		block  types.Hash
+	}
+	copies := map[ident]int{}
+	for _, fm := range e.futureMsgBuffer {
+		if !fm.verified {
+			unverified++
+			continue
+		}
+		perSender[fm.sender]++
+		if p, ok := fm.msg.Payload.(*Proposal); ok {
+			copies[ident{fm.view, fm.sender, p.BlockHash}]++
+		}
+	}
+	if unverified > MaxFutureUnverified {
+		return fmt.Errorf("future buffer holds %d unverified, above %d", unverified, MaxFutureUnverified)
+	}
+	for s, n := range perSender {
+		if n > MaxFutureMessagesPerSender {
+			return fmt.Errorf("sender %d holds %d future messages, above %d", s, n, MaxFutureMessagesPerSender)
+		}
+	}
+	for id, n := range copies {
+		if n > maxFutureProposalCopies {
+			return fmt.Errorf("proposal %x at view %d holds %d copies, above %d", id.block[:4], id.view, n, maxFutureProposalCopies)
+		}
+	}
+	return nil
+}
+
+// futureMsgHash is the block hash a future message is about (zero for a
+// Timeout), part of the duplicate key (type, view, sender, hash) of a
+// non-Proposal message.
+func futureMsgHash(msg ConsensusMsg) types.Hash {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return p.BlockHash
+	case *Vote:
+		return p.BlockHash
+	case *CommitVote:
+		return p.BlockHash
+	case *PrepareQCMsg:
+		return p.BlockHash
+	}
+	return types.Hash{}
 }
 
 // ViewTiming tracks per-view timing for latency diagnostics. Which fields are
@@ -2118,16 +2258,21 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	e.journalViewEntry(newView)
 
 	// Replay buffered messages for the new view.
-	drained := e.futureMsgBuffer
-	e.futureMsgBuffer = make([]futureMsg, 0)
+	// The kept entries are filtered in place (a subset, so every bound
+	// still holds); only admitFutureMsg appends.
 	var toReplay []ConsensusMsg
-	for _, fm := range drained {
+	kept := e.futureMsgBuffer[:0]
+	for _, fm := range e.futureMsgBuffer {
 		if fm.view == newView {
 			toReplay = append(toReplay, fm.msg)
 		} else if fm.view > newView && fm.view <= newView+FutureViewWindow {
-			e.futureMsgBuffer = append(e.futureMsgBuffer, fm)
+			kept = append(kept, fm)
 		}
 	}
+	for i := len(kept); i < len(e.futureMsgBuffer); i++ {
+		e.futureMsgBuffer[i] = futureMsg{}
+	}
+	e.futureMsgBuffer = kept
 
 	for _, msg := range toReplay {
 		// time.Time{}: a replayed future-buffered message's original network
@@ -2270,7 +2415,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow &&
-					len(e.futureMsgBuffer) < MaxFutureMessages+MaxFutureUnverified {
+					len(e.futureMsgBuffer) < MaxFutureMessages {
 					e.bufferFutureMsg(msgView, msg)
 				}
 			}
