@@ -87,6 +87,21 @@ func TestConsensusMsgSignerAfterCommitteeLookup(t *testing.T) {
 		}
 		noOutput(t, out)
 	})
+
+	t.Run("committee known, every verify slot in flight", func(t *testing.T) {
+		s, _, out := v13Service(t, v)
+		committee, verify := countConsensusMsgHooks(t)
+		for i := 0; i < consensusMsgVerifyInFlight; i++ {
+			s.consensusMsgVerifySlots <- struct{}{}
+		}
+		if got := s.handleConsensusMsgAt(env, "A", t0); got != consensusMsgInvalid {
+			t.Fatalf("answer %d, want 1", got)
+		}
+		if committee.Load() != 1 || verify.Load() != 0 {
+			t.Fatalf("committee %d verify %d", committee.Load(), verify.Load())
+		}
+		noOutput(t, out)
+	})
 }
 
 // Stateless failures are 1 whatever the committee lookup would say, and
@@ -121,10 +136,14 @@ func TestConsensusMsgStatelessBeforeCommittee(t *testing.T) {
 
 // Profile 1 (the committee is always known): every answer equals main's
 // (c5b165d6), recorded by running this list there, except the rows marked
-// ruling3: AM36 item 5 (a Proposal's justify QC view below its view, a
-// Decide's commit QC view equal to its view) is now a stateless check for
-// every kind, so those malformed non-Timeouts answer 1 (n42-52 ruling (3),
-// as n42-26's h2_fields_in_range).
+// ruled, changed by two n42-52 rulings:
+//   - item5: AM36 item 5 (a Proposal's justify QC view below its view, a
+//     Decide's commit QC view equal to its view) is a stateless check for
+//     every kind, so those malformed non-Timeouts answer 1 (as n42-26's
+//     h2_fields_in_range);
+//   - index: the signer index is judged only for a Timeout, so a
+//     well-formed non-Timeout with an out-of-range index is 0 (2 when the
+//     receiver is not ready).
 func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 	v := loadV13(t)
 	view := ViewNumber(v.Messages["timeout"].View)
@@ -164,10 +183,10 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		env      func(*ConsensusEngine) []byte
 		pre      []pre // sent first, answers not checked
 		notReady bool
-		slots    int  // verify checks already in flight
-		main     byte // main's answer (c5b165d6)
-		want     byte // this branch's answer
-		ruling3  bool // changed by ruling (3)
+		slots    int    // verify checks already in flight
+		main     byte   // main's answer (c5b165d6)
+		want     byte   // this branch's answer
+		ruled    string // the ruling that changed main's answer
 	}
 	same := func(name string, env func(*ConsensusEngine) []byte, ans byte) step {
 		return step{name: name, env: env, main: ans, want: ans}
@@ -185,6 +204,12 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 			to.HighTC = &TimeoutCertificate{View: MaxCertView, AggregateSignature: sig, Signers: make([]bool, 4)}
 		}), 1),
 		same("timeout own (this node's)", own, 0),
+		// A HighQC (or a TC's HighQC) not below the view is valid (ruling b).
+		same("timeout HighQC view = view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view) }), 0),
+		same("timeout HighQC view > view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view + 5) }), 0),
+		same("timeout HighTC with HighQC view = TC view", timeoutWith(func(to *TimeoutMessage) {
+			to.HighTC = &TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 1)}
+		}), 0),
 		{name: "timeout duplicate, same peer", env: raw(valid), pre: []pre{{"A", valid}}, main: 2, want: 2},
 		{name: "timeout duplicate, other peer", env: raw(valid), pre: []pre{{"B", valid}}, main: 0, want: 0},
 		{name: "timeout sender 0xFFFFFFFF, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), notReady: true, main: 1, want: 1},
@@ -192,21 +217,21 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		{name: "timeout sender 0xFFFFFFFF, no verify slot", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), slots: consensusMsgVerifyInFlight, main: 1, want: 1},
 		{name: "timeout valid, no verify slot", env: raw(valid), slots: consensusMsgVerifyInFlight, main: 2, want: 2},
 		same("vote voter 1", msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig}), 0),
-		same("vote voter 0xFFFFFFFF", msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), 1),
+		{name: "vote voter 0xFFFFFFFF", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), main: 1, want: 0, ruled: "index"},
 		same("vote signature 95 bytes", msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig[:95]}), 1),
 		{name: "vote voter 1, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig}), notReady: true, main: 2, want: 2},
-		{name: "vote voter 0xFFFFFFFF, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), notReady: true, main: 1, want: 1},
-		same("commit vote voter 4", msg(MsgCommitVote, &CommitVote{View: view, Voter: 4, Signature: sig}), 1),
-		same("proposal proposer 0xFFFFFFFF", msg(MsgProposal, &Proposal{View: view, Proposer: 0xFFFFFFFF, Signature: sig, JustifyQC: qc(view - 1)}), 1),
+		{name: "vote voter 0xFFFFFFFF, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), notReady: true, main: 1, want: 2, ruled: "index"},
+		{name: "commit vote voter 4", env: msg(MsgCommitVote, &CommitVote{View: view, Voter: 4, Signature: sig}), main: 1, want: 0, ruled: "index"},
+		{name: "proposal proposer 0xFFFFFFFF", env: msg(MsgProposal, &Proposal{View: view, Proposer: 0xFFFFFFFF, Signature: sig, JustifyQC: qc(view - 1)}), main: 1, want: 0, ruled: "index"},
 		same("proposal proposer 1", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view - 1)}), 0),
 		same("proposal justify width 3", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qcW(view-1, 3)}), 1),
-		{name: "proposal justify = view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), main: 0, want: 1, ruling3: true},
-		{name: "proposal justify > view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view + 1)}), main: 0, want: 1, ruling3: true},
-		{name: "proposal justify = view, not ready", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), notReady: true, main: 2, want: 1, ruling3: true},
-		same("new view leader 0xFFFFFFFF", msg(MsgNewView, &NewViewMsg{View: view, Leader: 0xFFFFFFFF, Signature: sig, TimeoutCert: badLeader}), 1),
+		{name: "proposal justify = view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), main: 0, want: 1, ruled: "item5"},
+		{name: "proposal justify > view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view + 1)}), main: 0, want: 1, ruled: "item5"},
+		{name: "proposal justify = view, not ready", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), notReady: true, main: 2, want: 1, ruled: "item5"},
+		{name: "new view leader 0xFFFFFFFF", env: msg(MsgNewView, &NewViewMsg{View: view, Leader: 0xFFFFFFFF, Signature: sig, TimeoutCert: badLeader}), main: 1, want: 0, ruled: "index"},
 		same("new view leader 1", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: badLeader}), 0),
 		same("new view TC width 3", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3), HighQC: qc(view - 2)}}), 1),
-		{name: "decide qc view != view", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view - 1)}), main: 0, want: 1, ruling3: true},
+		{name: "decide qc view != view", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view - 1)}), main: 0, want: 1, ruled: "item5"},
 		same("decide", msg(MsgDecide, &Decide{View: view, CommitQC: qc(view)}), 0),
 		same("prepare qc width 3", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qcW(view, 3)}), 1),
 		same("prepare qc", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qc(view)}), 0),
@@ -214,8 +239,8 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 	t0 := time.Unix(1_800_000_000, 0)
 	for _, st := range steps {
 		t.Run(st.name, func(t *testing.T) {
-			if st.ruling3 != (st.main != st.want) {
-				t.Fatalf("row marks ruling3 %v but main %d, want %d", st.ruling3, st.main, st.want)
+			if (st.ruled != "") != (st.main != st.want) {
+				t.Fatalf("row marks ruling %q but main %d, want %d", st.ruled, st.main, st.want)
 			}
 			s, e, _ := v13Service(t, v)
 			if e.p1SetHint.Load() == nil {
@@ -314,6 +339,24 @@ func TestConsensusMsgNonTimeoutKinds(t *testing.T) {
 			noOutput(t, out)
 		})
 	}
+
+	// A well-formed Vote with voter 0xFFFFFFFF: 0, its index not judged;
+	// truncated: 1.
+	t.Run("vote voter 0xFFFFFFFF", func(t *testing.T) {
+		vote := v13Envelope(t, v, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}})
+		s, _, out := v13Service(t, v)
+		committee, verify := countConsensusMsgHooks(t)
+		if got := s.handleConsensusMsgAt(vote, "A", t0); got != consensusMsgTaken {
+			t.Fatalf("answer %d, want 0", got)
+		}
+		if got := s.handleConsensusMsgAt(truncated(vote), "B", t0); got != consensusMsgInvalid {
+			t.Fatalf("truncated: answer %d, want 1", got)
+		}
+		if committee.Load() != 0 || verify.Load() != 0 {
+			t.Fatalf("committee %d verify %d", committee.Load(), verify.Load())
+		}
+		noOutput(t, out)
+	})
 
 	// Kind-independent decode failures: 1.
 	valid := unhex(t, v.Messages["timeout"].Envelope)
