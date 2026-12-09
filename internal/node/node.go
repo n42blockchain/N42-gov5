@@ -159,6 +159,10 @@ import (
 	"google.golang.org/grpc"
 )
 
+// The miner lets a restarted HotStuff leader re-send the block it is bound
+// to in its start view (AM42 item 1).
+var _ hotstuff.HeldBlockRepusher = (*miner.Miner)(nil)
+
 const datadirJWTKey = "jwtsecret" // Path within the datadir to the node's jwt secret
 
 type Node struct {

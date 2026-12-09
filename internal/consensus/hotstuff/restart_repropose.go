@@ -1,0 +1,146 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM42 item 1, the restarted leader of its start view on profile 1. A member
+// that restarts in view v, which it leads and has not timed out in, may
+// already be bound to a block h in v: its journalled proposal (LastVotedView
+// == v) or the seal reservation of a block that left it before the crash
+// (SealReservedView == v). The propose gate then refuses any fresh block for
+// v, so without this the view could only time out on its timer. If h is
+// held locally and still proposable, the member re-pushes h and re-emits
+// Proposal(v, h) through the ordinary propose path (same signature: BLS is
+// deterministic); otherwise it announces v with a Timeout at once. A member
+// bound to nothing in v proposes as before.
+
+package hotstuff
+
+import (
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/log"
+)
+
+// StartViewBlock is the block a restarted leader is bound to in its start
+// view, as this node's chain holds it.
+type StartViewBlock struct {
+	Hash       types.Hash
+	ParentHash types.Hash
+	HeaderView ViewNumber // the view in the header's profile-1 extra
+}
+
+// StartViewBinding returns the block this member was bound to in view when
+// it started, on profile 1: the Round-1 commitment in view the journal
+// restored (its proposal), else the seal reservation for view it restored.
+// Only the restored binding counts: a block proposed or reserved by this
+// process after the start is live work, never re-proposed or timed out
+// here. False when it is bound to nothing in view, and always off profile 1.
+func (e *ConsensusEngine) StartViewBinding(view ViewNumber) (types.Hash, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startViewBindingLocked(view)
+}
+
+func (e *ConsensusEngine) startViewBindingLocked(view ViewNumber) (types.Hash, bool) {
+	if !e.profile1() || view == 0 {
+		return types.Hash{}, false
+	}
+	if e.restoredVotedView == view {
+		return e.restoredVotedHash, true
+	}
+	if e.restoredReservedView == view {
+		return e.restoredReservedHash, true
+	}
+	return types.Hash{}, false
+}
+
+// restartReproposalRefusedLocked reports why the restarted leader of view
+// may not re-propose bound, the block it is bound to in view, or "" when it
+// may. held is bound as the chain holds it (nil: not held). The header
+// checks are the AM38 item 6 rule onBlockReady applies, and the miner's
+// ReproposalSuperseded with it: justify.view < header.view <= view on the
+// lock read now, the header view led by this leader. The parent must be the
+// lock's block, as every voter's extendsJustify requires. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) restartReproposalRefusedLocked(view ViewNumber, bound types.Hash, held *StartViewBlock) string {
+	if held == nil || held.Hash != bound {
+		return "block_not_held"
+	}
+	lock := e.roundState.LockedQC()
+	if bound == lock.BlockHash {
+		return "lock_on_block"
+	}
+	if held.HeaderView <= lock.View {
+		return "lock_past_header_view"
+	}
+	if held.HeaderView > view || !e.profile1SameProposer(held.HeaderView, view) {
+		return "not_own_block"
+	}
+	if lock.BlockHash != (types.Hash{}) && held.ParentHash != lock.BlockHash {
+		return "parent_not_lock"
+	}
+	if r := e.productionRefusedBlockLocked(view, bound); r != "" {
+		return r
+	}
+	return ""
+}
+
+// AnnounceStartViewWith is AnnounceStartView for a service that can read
+// the block a restarted leader is bound to in view (StartViewBinding): held
+// is that block as the chain holds it, nil when it is not held. For the
+// leader of view that has not timed out in it and has not proposed in it
+// since the start:
+//   - bound to a block that may still be proposed: repropose (the header
+//     view is re-seeded for onBlockReady; the caller re-pushes the block and
+//     hands it to the propose path, NotifyBlockSealed);
+//   - bound to a block that is not held or no longer proposable, or holding
+//     a restored seal reservation for a later view (no block may be
+//     proposed in view): Timeout(view) at once;
+//   - bound to nothing: nothing, its proposal announces the view.
+//
+// A leader that has proposed in view since the start gets nothing either.
+// Every other member announces as on leaving catch-up. The view is acted in
+// once (caughtUpView), whichever of this and OnCaughtUp runs first. sent
+// reports whether a Timeout was sent.
+func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartViewBlock) (sent, repropose bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isMember() || e.roundState.CurrentView() != view || e.caughtUpView == view {
+		return false, false, nil
+	}
+	if !e.roundState.TimedOutInView(view) && e.isLeader(e.myIndex, view, e.validatorSet()) {
+		if e.roundState.Phase() != PhaseWaitingForProposal {
+			log.Info("hotstuff: leading the start view and already proposed in it; no Timeout (AM42)", "view", view)
+			return false, false, nil
+		}
+		bound, ok := e.startViewBindingLocked(view)
+		var reason string
+		switch {
+		case ok:
+			reason = e.restartReproposalRefusedLocked(view, bound, held)
+		case e.profile1() && e.restoredReservedView > view:
+			reason = "sealed_view_reserved_later"
+		default:
+			log.Info("hotstuff: leading the start view; its proposal announces it, no Timeout (AM42)", "view", view)
+			return false, false, nil
+		}
+		e.caughtUpView = view
+		if reason == "" {
+			// The in-memory header-view record died with the process;
+			// onBlockReady needs it to accept the block as this leader's own.
+			e.noteProfile1HeaderView(bound, held.HeaderView)
+			log.Info("hotstuff: restarted leader re-proposing its block for the start view (AM42)",
+				"view", view, "block", bound.Hex()[:12], "headerView", held.HeaderView)
+			return false, true, nil
+		}
+		// It may sign no other block in view; it gives the view up now
+		// instead of after its timer. A Timeout ends its own vote in view
+		// (E7a), which it would not cast again anyway. Sent directly:
+		// announceViewLocked sends none after a vote in view, and a
+		// journalled proposal is one.
+		log.Warn("hotstuff: restarted leader cannot propose in the start view; announcing it with a Timeout (AM42)",
+			"view", view, "block", bound.Hex()[:12], "reason", reason)
+		return true, false, e.sendTimeout(view, timeoutCauseRestart)
+	}
+	e.caughtUpView = view
+	sent, err = e.announceViewLocked(view, timeoutCauseRestart)
+	return sent, false, err
+}

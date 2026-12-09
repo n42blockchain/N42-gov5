@@ -1029,21 +1029,14 @@ func (e *ConsensusEngine) announceViewLocked(view ViewNumber, cause string) (boo
 // asks it opens) at once instead of after its first view timer (mxup VIEW
 // 3136: the restarted leader of the next tenure missed TC(3129) and lost the
 // tenure). It does nothing once the node has left view, or acted in it
-// through OnCaughtUp. The leader of its start view does not time it out: it
-// announces the view by its proposal, which carries its vote. It reports
-// whether a Timeout was sent; a caller that gets false opens R3(a) itself.
+// through OnCaughtUp. It is AnnounceStartViewWith with no block held: the
+// leader of its start view bound to nothing there announces the view by its
+// proposal, and one bound to a block there (profile 1) sends Timeout(view).
+// It reports whether a Timeout was sent; a caller that gets false opens
+// R3(a) itself.
 func (e *ConsensusEngine) AnnounceStartView(view ViewNumber) (bool, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.isMember() || e.roundState.CurrentView() != view || e.caughtUpView == view {
-		return false, nil
-	}
-	if !e.roundState.TimedOutInView(view) && e.isLeader(e.myIndex, view, e.validatorSet()) {
-		log.Info("hotstuff: leading the start view; its proposal announces it, no Timeout (AM42)", "view", view)
-		return false, nil
-	}
-	e.caughtUpView = view
-	return e.announceViewLocked(view, timeoutCauseRestart)
+	sent, _, err := e.AnnounceStartViewWith(view, nil)
+	return sent, err
 }
 
 // TimeoutViewNow sends Timeout(view) at once if view is still the current

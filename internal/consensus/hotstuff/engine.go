@@ -253,6 +253,14 @@ type ConsensusEngine struct {
 	// this leader released at the push gate. Profile 1 only.
 	sealReservedView ViewNumber
 	sealReservedHash types.Hash
+	// restoredVoted*/restoredReserved* are the Round-1 commitment and the
+	// seal reservation as the journal restored them at start, never moved
+	// by later events: a restarted leader's start-view binding
+	// (restart_repropose.go). Guarded by e.mu.
+	restoredVotedView    ViewNumber
+	restoredVotedHash    types.Hash
+	restoredReservedView ViewNumber
+	restoredReservedHash types.Hash
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
@@ -1008,6 +1016,9 @@ func (e *ConsensusEngine) RestoreVoteCommitments(votedView ViewNumber, votedHash
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.roundState.RestoreVoteCommitments(votedView, votedHash, commitVotedView, commitVotedHash)
+	if votedView > e.restoredVotedView {
+		e.restoredVotedView, e.restoredVotedHash = votedView, votedHash
+	}
 }
 
 // RestoreHighestTimeoutView reinstates the journalled highest timed-out view
