@@ -227,6 +227,9 @@ func TestProfile1AM46aVectors(t *testing.T) {
 			t.Errorf("am46a row %d %s c=%d: anchor %d, want %d", i, name, r.C, a, r.AnchorMs)
 		}
 		baseEff, maxEff := Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, r.MaxTimeoutMs, r.BlockIntervalMs)
+		// timeout(c) is recomputed here from the row's own g; that g equals the
+		// production BackoffGroupSize and Pacemaker.TimeoutDuration is asserted in
+		// hotstuff (TestProfile1AM46aRowsPacemaker), which params cannot import.
 		if tMs := min(baseEff<<min(r.C/r.G, 40), maxEff); tMs != r.TimeoutMs {
 			t.Errorf("am46a row %d %s c=%d: timeout %d, want %d", i, name, r.C, tMs, r.TimeoutMs)
 		}
