@@ -538,3 +538,85 @@ func TestRestartLeaderCaughtUpBeforeReproposalLands(t *testing.T) {
 		t.Fatalf("re-proposal lost: %+v", ps)
 	}
 }
+
+// advancingProducer moves the engine to the next view when the service
+// reads the held block: a QC or TC landing between the caught-up report's
+// view read and the start announcement.
+type advancingProducer struct {
+	*heldProducer
+	t *testing.T
+	e *ConsensusEngine
+}
+
+func (a *advancingProducer) HeldBlock(h types.Hash) block.IBlock {
+	e7aAdvance(a.t, a.e, a.e.CurrentView()+1)
+	return a.heldProducer.HeldBlock(h)
+}
+
+// The view moves on while a bound leader's caught-up report reads its
+// block: the report is handled for the new view (OnCaughtUp), not lost.
+func TestRestartLeaderCaughtUpViewMovesOn(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	f := newP1Fixture(t)
+	e, out := p1LeaderAt(t, setup, view, 1)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	sealed, err := sealFor(t, f, f.child(f.chainOf(1)[1], view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.RestoreSealReservation(view, sealed.Hash())
+	p := &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}
+	s := &Service{engine: f.hs, blockProducer: &advancingProducer{heldProducer: p, t: t, e: e}}
+	s.NotifyCaughtUp()
+	if e.CurrentView() != view+1 {
+		t.Fatalf("view %d, want %d", e.CurrentView(), view+1)
+	}
+	outs := drainOutputs(out)
+	if len(p.repushed) != 0 || len(reproposeProposals(outs)) != 0 {
+		t.Fatalf("acted on the left view: re-pushes %d, outputs %+v", len(p.repushed), outs)
+	}
+	var timeouts []ViewNumber
+	for _, o := range outs {
+		if o.Type == OutputBroadcast && o.Message != nil && o.Message.Type == MsgTimeout {
+			timeouts = append(timeouts, o.Message.Payload.(*TimeoutMessage).View)
+		}
+	}
+	if len(timeouts) != 1 || timeouts[0] != view+1 {
+		t.Fatalf("Timeouts %v, want one for view %d (the caught-up announcement)", timeouts, view+1)
+	}
+}
+
+// An unbound restarted leader's caught-up report is exactly OnCaughtUp:
+// the same outputs as an identical engine that gets OnCaughtUp directly.
+func TestRestartLeaderUnboundCaughtUpIsOnCaughtUp(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := reproposeView
+	summary := func(outs []EngineOutput) (timeouts, proposals int) {
+		return countOutputs(outs, OutputBroadcast, MsgTimeout), len(reproposeProposals(outs))
+	}
+
+	direct, dOut := p1LeaderAt(t, setup, v, 1)
+	if err := direct.OnCaughtUp(); err != nil {
+		t.Fatal(err)
+	}
+	wantT, wantP := summary(drainOutputs(dOut))
+
+	f := newP1Fixture(t)
+	e, out := p1LeaderAt(t, setup, v, 1)
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	s := &Service{engine: f.hs, blockProducer: &heldProducer{blocks: map[types.Hash]block.IBlock{}}}
+	s.NotifyCaughtUp()
+	gotT, gotP := summary(drainOutputs(out))
+	if gotT != wantT || gotP != wantP || wantT != 1 {
+		t.Fatalf("NotifyCaughtUp: %d Timeouts, %d proposals; OnCaughtUp: %d, %d (want one Timeout)", gotT, gotP, wantT, wantP)
+	}
+	if e.roundState.TimedOutInView(v) != direct.roundState.TimedOutInView(v) {
+		t.Fatal("timed-out state differs from OnCaughtUp")
+	}
+}

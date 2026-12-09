@@ -3087,7 +3087,12 @@ func (s *Service) NotifyCaughtUp() {
 			if _, err := s.announceStartView(ce, view); err != nil {
 				log.Warn("hotstuff: caught-up handling failed", "err", err)
 			}
-			return
+			if ce.CurrentView() == view {
+				return
+			}
+			// A QC or TC moved the engine on while the block was read; the
+			// announcement did nothing, and the report now belongs to the
+			// new view.
 		}
 	}
 	if err := ce.OnCaughtUp(); err != nil {
