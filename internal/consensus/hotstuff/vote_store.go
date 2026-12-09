@@ -255,6 +255,12 @@ func (s *Service) openVoteStore() (retErr error) {
 	if err != nil {
 		return fmt.Errorf("read independent vote store: %w", err)
 	}
+	// Profile 1: the vote store's records are checked against the genesis
+	// set before anything is merged into chaindata, so a refused start
+	// leaves both stores as they were.
+	if err = s.profile1CheckEpochRecords("vote store", epochs); err != nil {
+		return err
+	}
 	if len(binding) == 0 {
 		if marked || bindingPresent || journal != nil || epochs.Active != nil || epochs.Staged != nil {
 			return fmt.Errorf("independent vote store identity missing")
@@ -277,6 +283,16 @@ func (s *Service) openVoteStore() (retErr error) {
 			if e = validRecoveryState(main); e != nil {
 				return e
 			}
+			// The chaindata records too: a newer vote-store epoch would
+			// otherwise overwrite a differing one before recoverEpochState
+			// sees it.
+			mainEpochs, e := readVoteEpoch(tx)
+			if e != nil {
+				return e
+			}
+			if e = s.profile1CheckEpochRecords("chaindata", mainEpochs); e != nil {
+				return e
+			}
 			if e = SaveConsensusState(tx, journal); e != nil {
 				return e
 			}
@@ -287,6 +303,31 @@ func (s *Service) openVoteStore() (retErr error) {
 		}
 	}
 	s.voteDB = db
+	return nil
+}
+
+// profile1CheckEpochRecords compares the active and staged records of
+// snapshot (read from store) with the profile-1 genesis set. nil on other
+// chains; ErrProfile1SetMissing when the chain config is profile 1 but the
+// engine holds no genesis set.
+func (s *Service) profile1CheckEpochRecords(store string, snapshot *voteEpochSnapshot) error {
+	ce := s.engine.Engine()
+	if ce == nil || snapshot == nil {
+		return nil
+	}
+	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
+		return ErrProfile1SetMissing
+	}
+	if r := snapshot.Active; r != nil {
+		if err := ce.profile1PersistedSetError(store+" active", r.Epoch, r.Validators, r.F); err != nil {
+			return err
+		}
+	}
+	if r := snapshot.Staged; r != nil {
+		if err := ce.profile1PersistedSetError(store+" staged", r.Epoch, r.Validators, r.F); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
