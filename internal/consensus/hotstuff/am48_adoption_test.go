@@ -25,6 +25,7 @@ type aaJournal struct {
 	out       chan EngineOutput
 	seen      []EngineOutput
 	failAbove ViewNumber
+	failed    []ViewNumber // views of the refused writes
 	records   []ConsensusState
 	early     map[ViewNumber]bool // entry record written after ViewChanged(view)
 }
@@ -34,6 +35,7 @@ func (j *aaJournal) drain() { j.seen = append(j.seen, drainOutputs(j.out)...) }
 func (j *aaJournal) JournalVote(st *ConsensusState) error {
 	j.drain()
 	if j.failAbove > 0 && st.View > j.failAbove {
+		j.failed = append(j.failed, st.View)
 		return errors.New("entry write failed")
 	}
 	for _, o := range j.seen {
@@ -585,45 +587,75 @@ func TestAM48_FailedEntryWriteStays(t *testing.T) {
 	cases := []struct {
 		name    string
 		deliver func(a *aaEnv) error
+		// leaderVAT runs the case on the leader of VAT(v) = 16, which
+		// times v out itself (the AM33(b) join) before the TC forms: its c,
+		// phase and own Timeout change; view, lock, entry QC, highest TC
+		// and committed QC must not.
+		leaderVAT bool
 	}{
 		{"timeout_current_q_above", func(a *aaEnv) error {
 			return am38Deliver(a.t, a.e, a.timeout(v, a.other(-1), a.prepareQC(v+2)))
-		}},
+		}, false},
 		{"proposal_prepareqc_above", func(a *aaEnv) error {
 			p := p1Proposal(a.setup, p1TestIdentity, v, types.Hash{0xB0}, GenesisQC(), a.leader(v))
 			q := a.prepareQC(v + 2)
 			p.PrepareQC = &q
 			return p1Deliver(a.e, MsgProposal, p)
-		}},
+		}, false},
 		{"decide_q_equal", func(a *aaEnv) error {
 			q := a.commitQC(v)
 			return p1Deliver(a.e, MsgDecide, &Decide{View: v, BlockHash: q.BlockHash, CommitQC: q})
-		}},
+		}, false},
 		{"newview_tc", func(a *aaEnv) error {
 			return p1Deliver(a.e, MsgNewView, a.newView(p1TC(a.t, a.setup, v, a.prepareQC(8))))
-		}},
+		}, false},
 		{"newview_qc_won", func(a *aaEnv) error {
 			return p1Deliver(a.e, MsgNewView, a.newView(p1TC(a.t, a.setup, v, a.prepareQC(17))))
-		}},
+		}, false},
 		{"sync_tc", func(a *aaEnv) error {
 			tc := p1TC(a.t, a.setup, v, a.prepareQC(8))
 			tm := a.timeout(v, a.other(-1), GenesisQC())
 			tm.HighTC = &tc
 			return am38Deliver(a.t, a.e, tm)
-		}},
+		}, false},
 		{"view_report_qc", func(a *aaEnv) error {
 			q := a.prepareQC(v + 2)
 			return a.e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, QC: &q})
-		}},
+		}, false},
+		{"refused_proposal_justify", func(a *aaEnv) error {
+			q := a.prepareQC(v + 2)
+			p := p1Proposal(a.setup, p1TestIdentity, v+2, types.Hash{0xB1}, q, a.leader(v+2))
+			return p1Deliver(a.e, MsgProposal, p) // refused (AM36 item 5); rule A enters v+3
+		}, false},
+		{"tc_formed", func(a *aaEnv) error {
+			q := GenesisQC()
+			for s := 0; s < 4 && a.e.CurrentView() == v; s++ {
+				if ValidatorIndex(s) != a.e.myIndex {
+					_ = am38Deliver(a.t, a.e, a.timeout(v, s, q))
+				}
+			}
+			return nil
+		}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			a := aaNew(t, 0, v, 8)
+			idx := 0
+			if c.leaderVAT {
+				idx = aaNew(t, 0, v, 8).leader(16)
+			}
+			a := aaNew(t, idx, v, 8)
 			a.j.failAbove = v
 			before := a.state()
 			err := c.deliver(a)
 			a.invariant(c.name)
-			if got := a.state(); got != before {
+			got := a.state()
+			if c.leaderVAT {
+				got.C, got.Phase = before.C, before.Phase
+			}
+			if len(a.j.failed) == 0 {
+				t.Fatalf("no entry write was attempted (err %v, state %+v)", err, got)
+			}
+			if got != before {
 				t.Fatalf("state %+v after a failed entry write (err %v), want unchanged %+v", got, err, before)
 			}
 			for _, o := range a.outs() {
