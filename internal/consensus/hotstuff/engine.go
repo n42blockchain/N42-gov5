@@ -1009,14 +1009,33 @@ func (e *ConsensusEngine) verifyEntryTCLocked(tc *TimeoutCertificate) error {
 	return e.verifySyncInfoTC(tc)
 }
 
-// verifyEntryJCLocked verifies a journalled entry JC against the profile-1
-// set; JCs are journalled only on profile 1, so elsewhere none verifies.
-// Caller must hold e.mu.
+// verifyEntryJCLocked verifies a journalled entry JC (H2-v4 timeout
+// domain) against the profile-1 set, or elsewhere the current set. A chain
+// without an H2-v4 identity forms no JC, so there none verifies. Caller
+// must hold e.mu.
 func (e *ConsensusEngine) verifyEntryJCLocked(jc *JoinCertificate) error {
-	if e.p1Set == nil || e.h2V4Identity == nil {
-		return errors.New("join certificate outside profile 1")
+	if e.h2V4Identity == nil {
+		return errors.New("join certificate without an H2-v4 identity")
 	}
-	return VerifyJC(*e.h2V4Identity, e.p1Set, jc)
+	vs := e.p1Set
+	if vs == nil {
+		vs = e.validatorSet()
+	}
+	return VerifyJC(*e.h2V4Identity, vs, jc)
+}
+
+// EntryCertificateFailures reports which entry certificates of st do not
+// verify (the checks of RestoreEntryCertificates and RestoreEntryQC).
+func (e *ConsensusEngine) EntryCertificateFailures(st *ConsensusState) (tc, jc, qc bool) {
+	if st == nil {
+		return false, false, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	tc = st.EntryTC != nil && e.verifyEntryTCLocked(st.EntryTC) != nil
+	jc = st.EntryJC != nil && e.verifyEntryJCLocked(st.EntryJC) != nil
+	qc = st.EntryQC != nil && e.verifyEmbeddedQC(st.EntryQC) != nil
+	return tc, jc, qc
 }
 
 // RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry
