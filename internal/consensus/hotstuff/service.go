@@ -1910,6 +1910,14 @@ func (s *Service) recoverEpochState() error {
 			return err
 		}
 	}
+	if ce.profile1SetSafe() != nil {
+		// Profile 1: the records matched the genesis set the engine already
+		// holds, so there is nothing to restore. Their epoch is not taken
+		// over either: it would raise the start view to its boundary
+		// (recoverState) unchecked; the epoch comes only from the recovered
+		// view (RestoreState -> SeedCurrentEpoch).
+		return nil
+	}
 	if aOk && len(aVals) > 0 {
 		if err := ce.RestoreValidatorSet(aEpoch, aVals, aF); err != nil {
 			return err
