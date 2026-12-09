@@ -850,7 +850,8 @@ func (e *ConsensusEngine) futureMsgSetLocked(view ViewNumber) *ValidatorSet {
 }
 
 // checkFutureMsg checks a future message's sender against vs before it is
-// buffered: a Proposal's proposer is view's leader and signed it, a Vote's,
+// buffered: a Proposal's proposer is view's leader and signed it and its
+// JustifyQC (and PrepareQC, if any) verifies, a Vote's,
 // CommitVote's or Timeout's signer signed it, a PrepareQC message's QC is bound to its
 // envelope and verifies (its sender is view's leader). checked is false
 // for a type with no sender check here. Caller must hold e.mu.
@@ -861,8 +862,15 @@ func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *
 	}
 	switch p := msg.Payload.(type) {
 	case *Proposal:
+		// The certificates are not covered by the proposer's signature: a
+		// copy with a bad JustifyQC or PrepareQC is dropped here, so it
+		// cannot take a slot of the genuine one (second review, finding 1).
 		return p.Proposer, true, p.Proposer == e.LeaderForView(view, vs) &&
-			sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash))
+			sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash)) &&
+			(p.JustifyQC.View == 0 || e.verifyQCAnyDomainWithSet(&p.JustifyQC,
+				e.resolveQCValidatorSet(p.JustifyQC.View, len(p.JustifyQC.Signers))) == nil) &&
+			(p.PrepareQC == nil || e.verifyQCWithSet(p.PrepareQC,
+				e.resolveQCValidatorSet(p.PrepareQC.View, len(p.PrepareQC.Signers))) == nil)
 	case *Vote:
 		return p.Voter, true, sig(p.Voter, p.Signature, e.voteSigningMessage(view, p.BlockHash))
 	case *CommitVote:
@@ -922,7 +930,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	}
 	// A replayed copy of a member's genuine message is dropped before the
 	// count, so replays cannot use up the member's slots. The key (type,
-	// view, sender, hash) leaves out unsigned fields (JustifyQC, the
+	// view, sender, futureMsgKey) leaves out unsigned fields (the
 	// PrepareQC, TxRootHash, HighQC, HighTC), so a tampered copy that
 	// arrives first must not shut out the genuine one: up to
 	// maxFutureCopiesPerKey copies per key are kept (byte-identical copies
@@ -930,13 +938,13 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	// victim is the sender's highest-view entry, a non-Proposal one on a
 	// tie; a buffered Proposal is never evicted by another message of the
 	// sender at the same view.
-	hash := futureMsgHash(msg)
+	key := futureMsgKeyOf(msg)
 	held, highIdx, copies := 0, -1, 0
 	for i, fm := range e.futureMsgBuffer {
 		if !fm.verified || fm.sender != sender {
 			continue
 		}
-		if fm.view == view && fm.msg.Type == msg.Type && futureMsgHash(fm.msg) == hash {
+		if fm.view == view && fm.msg.Type == msg.Type && futureMsgKeyOf(fm.msg) == key {
 			copies++
 			if copies >= maxFutureCopiesPerKey {
 				log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
@@ -963,20 +971,31 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	e.appendFutureMsg(entry, func(fm futureMsg) bool { return fm.verified }, MaxFutureMessages)
 }
 
-// futureMsgHash is the block hash a future message is about (zero for a
-// Timeout), part of the duplicate key (type, view, sender, hash).
-func futureMsgHash(msg ConsensusMsg) types.Hash {
+// futureMsgKey is the part of the duplicate key (type, view, sender, key)
+// taken from the message: the block hash it is about (zero for a
+// Timeout) and, for a Proposal, its justify. Copies of one signed
+// Proposal with different verified justifies are different keys, so a
+// copy carrying a valid stale justify cannot use up the genuine one's
+// copies (second review, finding 1; G3 then picks the justify the block
+// extends, proposal.go).
+type futureMsgKey struct {
+	hash        types.Hash
+	justifyView ViewNumber
+	justifyHash types.Hash
+}
+
+func futureMsgKeyOf(msg ConsensusMsg) futureMsgKey {
 	switch p := msg.Payload.(type) {
 	case *Proposal:
-		return p.BlockHash
+		return futureMsgKey{hash: p.BlockHash, justifyView: p.JustifyQC.View, justifyHash: p.JustifyQC.BlockHash}
 	case *Vote:
-		return p.BlockHash
+		return futureMsgKey{hash: p.BlockHash}
 	case *CommitVote:
-		return p.BlockHash
+		return futureMsgKey{hash: p.BlockHash}
 	case *PrepareQCMsg:
-		return p.BlockHash
+		return futureMsgKey{hash: p.BlockHash}
 	}
-	return types.Hash{}
+	return futureMsgKey{}
 }
 
 // appendFutureMsg appends entry to the future buffer, first evicting the

@@ -60,9 +60,10 @@ func TestAM48_FutureBufferReplayCannotEvictLeaderProposal(t *testing.T) {
 	}
 }
 
-// A tampered copy (unsigned JustifyQC changed) of the leader's Proposal
-// that arrives first does not shut out the genuine one; a third copy with
-// the same key is dropped.
+// Copies of the leader's Proposal that differ only in an unsigned field
+// with no certificate (TxRootHash): up to two per key are kept, so a
+// tampered copy that arrives first does not shut out the genuine one; a
+// third copy with the same key is dropped.
 func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, _ := newTestEngine(t, setup, 0)
@@ -73,8 +74,7 @@ func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
 	h := types.Hash{0x5c}
 	sig := setup.keys[leader].Sign(e.proposalSigningMessage(view, h)).Marshal()
 	mk := func(j byte) *Proposal {
-		return &Proposal{View: view, BlockHash: h, Proposer: leader, Signature: sig,
-			JustifyQC: QuorumCertificate{View: 1, BlockHash: types.Hash{j}}}
+		return &Proposal{View: view, BlockHash: h, Proposer: leader, Signature: sig, TxRootHash: types.Hash{j}}
 	}
 	for _, p := range []*Proposal{mk(0xee), mk(0x01), mk(0x02)} {
 		if err := e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgProposal, Payload: p}}); err != nil {
@@ -86,7 +86,7 @@ func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
 	var got []byte
 	for _, fm := range e.futureMsgBuffer {
 		if p, ok := fm.msg.Payload.(*Proposal); ok {
-			got = append(got, p.JustifyQC.BlockHash[0])
+			got = append(got, p.TxRootHash[0])
 		}
 	}
 	if len(got) != 2 || got[0] != 0xee || got[1] != 0x01 {
