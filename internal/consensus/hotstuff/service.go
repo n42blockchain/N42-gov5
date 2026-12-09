@@ -1602,6 +1602,14 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 	if contentionDiagEnabled && tArrive.IsZero() {
 		tArrive = time.Now()
 	}
+	// AM36 item 5 on every ingress that reaches the engine (gossip with or
+	// without the topic validator, the Rotor stream, the late-gossip loop):
+	// a malformed proposal is dropped here, before any use of it. The
+	// engine checks it again (processMessage, processProposal).
+	if err := checkConsensusMsgJustify(consensusMsg); err != nil {
+		s.noteDecodeFailure("fields", via, err)
+		return err
+	}
 	ce := s.engine.Engine()
 	if ce == nil {
 		return errNoEngine
