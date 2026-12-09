@@ -55,6 +55,9 @@ type jvOpts struct {
 	// delivery: phase PreCommit, locked on the row's justify QC, as after
 	// the PrepareQC for that view (the row's JustifyView must equal it).
 	preCommit bool
+	// importAfter reports the proposal's block imported (parent the
+	// justify block) after a refused delivery, before the no-vote checks.
+	importAfter bool
 }
 
 // jvOutcome is what a delivery did to view and lock.
@@ -155,12 +158,29 @@ func runJustifyViewRow(t *testing.T, mode string, row justifyViewRow, o jvOpts) 
 		t.Fatalf("rejected %v (err %v), want %v", rejected, res.deliverErr, row.WantRejected)
 	}
 	if row.WantRejected {
-		if votes := pjVotes(drainOutputs(out)); len(votes) != 0 {
+		if o.importAfter {
+			if mode == "p1" {
+				e.noteProfile1HeaderView(propHash, row.ProposalView)
+			}
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: propHash, ParentHash: qcBlock}); err != nil {
+				t.Fatalf("import after the refused proposal: %v", err)
+			}
+		}
+		outs := drainOutputs(out)
+		if votes := pjVotes(outs); len(votes) != 0 {
 			t.Fatalf("%d votes emitted", len(votes))
+		}
+		for _, o := range outs {
+			if o.Message != nil && o.Message.Type == MsgCommitVote {
+				t.Fatalf("commit vote emitted (view %d)", o.View)
+			}
 		}
 		for _, st := range journal.states {
 			if st.LastVotedView != 0 {
 				t.Fatalf("vote journalled for view %d", st.LastVotedView)
+			}
+			if st.LastCommitVotedView != 0 {
+				t.Fatalf("commit vote journalled for view %d", st.LastCommitVotedView)
 			}
 		}
 		if e.roundState.HasVotedInView(row.ProposalView) {
