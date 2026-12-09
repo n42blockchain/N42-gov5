@@ -9,10 +9,10 @@ import (
 )
 
 // AM46VectorsSHA256 pins the n42-rs AM46 vectors file this client checks
-// (n42-rs 2b1301613, crates/n42/h2-consensus/testdata/profile1/AM46): AM46's
+// (n42-rs 8e6616f2e, crates/n42/h2-consensus/testdata/profile1/AM46): AM46's
 // values plus AM46a's (am46aMarginMs / am46aDeadlineMs / am46aTerm on the
 // anchor rows, and the am46a section).
-const AM46VectorsSHA256 = "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad"
+const AM46VectorsSHA256 = "fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958"
 
 // AM46Vectors is the AM46 vectors file as this client reads it.
 type AM46Vectors struct {
@@ -38,7 +38,6 @@ type AM46Vectors struct {
 		UncappedAnchorMs *uint64 `json:"uncappedAnchorMs"`
 		AnchorMs         uint64  `json:"anchorMs"`
 		TimeoutMs        uint64  `json:"timeoutMs"`
-		DeadlineMs       uint64  `json:"deadlineMs"`
 		AM46aMarginMs    *uint64 `json:"am46aMarginMs"`
 		AM46aDeadlineMs  *uint64 `json:"am46aDeadlineMs"`
 		AM46aTerm        *string `json:"am46aTerm"`
@@ -53,14 +52,6 @@ type AM46Vectors struct {
 		AM45EffectiveBaseMs uint64 `json:"am45EffectiveBaseMs"`
 		AM45EffectiveMaxMs  uint64 `json:"am45EffectiveMaxMs"`
 	} `json:"derivation"`
-	Restart []struct {
-		BlockIntervalMs uint64 `json:"blockIntervalMs"`
-		ParentTime      uint64 `json:"parentTime"`
-		RestartMs       uint64 `json:"restartMs"`
-		C               uint32 `json:"c"`
-		AnchorMs        uint64 `json:"anchorMs"`
-		DeadlineMs      uint64 `json:"deadlineMs"`
-	} `json:"restart"`
 	UnanchoredArms []struct {
 		Arm               string `json:"arm"`
 		BlockIntervalMs   uint64 `json:"blockIntervalMs"`
@@ -86,7 +77,6 @@ type AM46Vectors struct {
 			MarginMs        uint64 `json:"marginMs"`
 			DeadlineMs      uint64 `json:"deadlineMs"`
 			Term            string `json:"term"`
-			AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
 		} `json:"rows"`
 		Restart []struct {
 			Shape           string `json:"shape"`
@@ -98,7 +88,6 @@ type AM46Vectors struct {
 			AnchorMs        uint64 `json:"anchorMs"`
 			MarginMs        uint64 `json:"marginMs"`
 			DeadlineMs      uint64 `json:"deadlineMs"`
-			AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
 		} `json:"restart"`
 	} `json:"am46a"`
 }
@@ -117,7 +106,7 @@ func loadAM46Vectors(t *testing.T) *AM46Vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.Vector != "AM46" || len(v.AnchorRows) != 17 || len(v.Derivation) == 0 || len(v.Restart) == 0 || len(v.UnanchoredArms) == 0 {
+	if v.Vector != "AM46" || len(v.AnchorRows) != 17 || len(v.Derivation) == 0 || len(v.UnanchoredArms) == 0 {
 		t.Fatalf("unexpected vectors file: %q, %d anchor rows", v.Vector, len(v.AnchorRows))
 	}
 	if len(v.AM46a.Rows) != 75 || len(v.AM46a.Restart) != 15 {
@@ -153,9 +142,6 @@ func TestProfile1AM46AnchorVectors(t *testing.T) {
 			if u := profile1UncappedAnchorMs(g, r.BlockIntervalMs, r.ParentTime, r.EntryMs); u != *r.UncappedAnchorMs {
 				t.Errorf("row %d %s: uncapped anchor %d, want %d", r.Row, r.Name, u, *r.UncappedAnchorMs)
 			}
-		}
-		if r.DeadlineMs != r.AnchorMs+r.TimeoutMs {
-			t.Errorf("row %d %s: file deadline %d != anchor %d + timeout %d", r.Row, r.Name, r.DeadlineMs, r.AnchorMs, r.TimeoutMs)
 		}
 	}
 }
@@ -237,9 +223,6 @@ func TestProfile1AM46aVectors(t *testing.T) {
 		if m != r.MarginMs || d != r.DeadlineMs || term != r.Term {
 			t.Errorf("am46a row %d %s c=%d: (m %d, deadline %d, %s), want (%d, %d, %s)", i, name, r.C, m, d, term,
 				r.MarginMs, r.DeadlineMs, r.Term)
-		}
-		if r.AM46DeadlineMs != r.AnchorMs+r.TimeoutMs {
-			t.Errorf("am46a row %d %s: am46DeadlineMs %d != anchor + timeout", i, name, r.AM46DeadlineMs)
 		}
 		rows++
 	}
