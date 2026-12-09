@@ -667,7 +667,9 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	// This is a timeout-driven catch-up, not a proposal view: enter timed-out
 	// phase immediately and help the target view form its strong TC.
 	e.roundState.Timeout()
-	e.resetPacemaker(targetView)
+	// AM42 item 2 / AM46 item 2: the timer only paces re-broadcasts of the
+	// Timeout sent below, at now + base_eff, never anchored.
+	e.rearmBase(targetView)
 	e.timeoutCollector = NewTimeoutCollector(targetView, e.validatorSet().Len())
 
 	for _, observed := range targetTimeouts {
