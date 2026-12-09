@@ -124,7 +124,7 @@ func (p *CapPolicy) Evaluate(op *Operation) (bool, string) {
 
 	// Per-transaction cap.
 	if val.Cmp(p.txCap) > 0 {
-		return false, fmt.Sprintf("transaction value %s exceeds per-tx cap %s", val.String(), p.txCap.String())
+		return false, fmt.Sprintf("transaction value %s exceeds per-tx cap %s", val.Hex(), p.txCap.Hex())
 	}
 
 	// Daily cap using the operation timestamp.
@@ -151,7 +151,7 @@ func (p *CapPolicy) Evaluate(op *Operation) (bool, string) {
 
 	projected := new(uint256.Int).Add(used, val)
 	if projected.Cmp(p.dailyCap) > 0 {
-		return false, fmt.Sprintf("daily spend %s + %s exceeds daily cap %s", used.String(), val.String(), p.dailyCap.String())
+		return false, fmt.Sprintf("daily spend %s + %s exceeds daily cap %s", used.Hex(), val.Hex(), p.dailyCap.Hex())
 	}
 
 	// Record the spend.

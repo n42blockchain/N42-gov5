@@ -91,7 +91,7 @@ func (n codeNode) print(w io.Writer) {
 }
 
 func (an accountNode) fstring(ind string) string {
-	s := fmt.Sprintf("acct(nonce=%d bal=%s)", an.Nonce, an.Balance.String())
+	s := fmt.Sprintf("acct(nonce=%d bal=%s)", an.Nonce, an.Balance.Hex())
 	if an.storage != nil {
 		s += " " + an.storage.fstring(ind+" ")
 	}
@@ -99,5 +99,5 @@ func (an accountNode) fstring(ind string) string {
 }
 
 func (an accountNode) print(w io.Writer) {
-	fmt.Fprintf(w, "acct(nonce=%d bal=%s)", an.Nonce, an.Balance.String())
+	fmt.Fprintf(w, "acct(nonce=%d bal=%s)", an.Nonce, an.Balance.Hex())
 }

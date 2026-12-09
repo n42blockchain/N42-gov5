@@ -1911,7 +1911,7 @@ func (w *BufferedPlainStateWriter) UpdateAccountData(address types.Address, orig
 					origCH = original.CodeHash
 				}
 				auditWrite("AUDIT_WRITE blk=%d addr=%x orig_nil=%v orig_nonce=%d orig_ch=%x acct_nonce=%d acct_balance=%s acct_ch=%x mdbx_nonce=%d mdbx_ch=%x\n",
-					bn, address[:], origNil, origNonce, origCH[:], acct.Nonce, acct.Balance.String(), acct.CodeHash[:], mdbxAcct.Nonce, mdbxAcct.CodeHash[:])
+					bn, address[:], origNil, origNonce, origCH[:], acct.Nonce, acct.Balance.Hex(), acct.CodeHash[:], mdbxAcct.Nonce, mdbxAcct.CodeHash[:])
 			}
 		}
 	}

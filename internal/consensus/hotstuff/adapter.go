@@ -846,8 +846,8 @@ func (h *HotStuff) Finalize(chain consensus.ChainHeaderReader, iHeader block.IHe
 		}
 		accts, stor := ibs.DirtySetSizes()
 		log.Warn("finalize trace", "number", header.Number.Uint64(), "verify", header.Root != (types.Hash{}),
-			"coinbase", header.Coinbase, "coinbaseBal", ibs.GetBalance(header.Coinbase).String(),
-			"faucetBal", ibs.GetBalance(fa).String(), "txs", len(txs), "dirtyAccts", accts, "dirtySlots", stor)
+			"coinbase", header.Coinbase, "coinbaseBal", ibs.GetBalance(header.Coinbase).Hex(),
+			"faucetBal", ibs.GetBalance(fa).Hex(), "txs", len(txs), "dirtyAccts", accts, "dirtySlots", stor)
 	}
 	ibs.ApplyUnchangedAccountRule(h.chainConfig, header.Time)
 	localRoot := ibs.IntermediateRoot()

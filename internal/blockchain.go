@@ -2201,12 +2201,12 @@ func (bc *BlockChain) InsertChain(chain []block.IBlock) (int, error) {
 		blk, prev := chain[i], chain[i-1]
 		if blk.Number64().Cmp(uint256.NewInt(0).Add(prev.Number64(), uint256.NewInt(1))) != 0 || blk.ParentHash() != prev.Hash() {
 			log.Error("Non contiguous block insert",
-				"number", blk.Number64().String(), "hash", blk.Hash(),
+				"number", blk.Number64().Hex(), "hash", blk.Hash(),
 				"parent", blk.ParentHash(),
 				"prev number", prev.Number64(), "prev hash", prev.Hash(),
 			)
-			return 0, fmt.Errorf("non contiguous insert: item %d is #%s [%x..], item %d is #%s [%x..] (parent [%x..])", i-1, prev.Number64().String(),
-				prev.Hash().Bytes()[:4], i, blk.Number64().String(), blk.Hash().Bytes()[:4], blk.ParentHash().Bytes()[:4])
+			return 0, fmt.Errorf("non contiguous insert: item %d is #%s [%x..], item %d is #%s [%x..] (parent [%x..])", i-1, prev.Number64().Hex(),
+				prev.Hash().Bytes()[:4], i, blk.Number64().Hex(), blk.Hash().Bytes()[:4], blk.ParentHash().Bytes()[:4])
 		}
 	}
 	bc.lock.Lock()
@@ -3371,7 +3371,7 @@ Hash: %#x
 
 Error: %v
 ##############################
-`, blk.Number64().String(), blk.Hash(), receiptString, err))
+`, blk.Number64().Hex(), blk.Hash(), receiptString, err))
 }
 
 // markBadSibling persists a validation failure so this node's leader never

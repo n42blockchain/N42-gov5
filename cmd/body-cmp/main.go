@@ -141,17 +141,17 @@ func diffTx(idx int, g, n *transaction.Transaction) {
 	fmt.Printf("  tx[%d] HASH DIFFER:\n", idx)
 	fmt.Printf("    geth %x type=%d nonce=%d gas=%d\n", gh, g.Type(), g.Nonce(), g.Gas())
 	fmt.Printf("    n42  %x type=%d nonce=%d gas=%d\n", nh, n.Type(), n.Nonce(), n.Gas())
-	fmt.Printf("    geth value=%s data_len=%d\n", g.Value().String(), len(g.Data()))
-	fmt.Printf("    n42  value=%s data_len=%d\n", n.Value().String(), len(n.Data()))
-	fmt.Printf("    chainID geth=%s n42=%s\n", g.ChainId().String(), n.ChainId().String())
+	fmt.Printf("    geth value=%s data_len=%d\n", g.Value().Hex(), len(g.Data()))
+	fmt.Printf("    n42  value=%s data_len=%d\n", n.Value().Hex(), len(n.Data()))
+	fmt.Printf("    chainID geth=%s n42=%s\n", g.ChainId().Hex(), n.ChainId().Hex())
 	fmt.Printf("    feeCap geth=%s n42=%s tipCap geth=%s n42=%s\n",
-		g.GasFeeCap().String(), n.GasFeeCap().String(), g.GasTipCap().String(), n.GasTipCap().String())
+		g.GasFeeCap().Hex(), n.GasFeeCap().Hex(), g.GasTipCap().Hex(), n.GasTipCap().Hex())
 	fmt.Printf("    data_equal=%t accessList geth=%d n42=%d authList geth=%d n42=%d\n",
 		bytes.Equal(g.Data(), n.Data()), len(g.AccessList()), len(n.AccessList()), len(g.AuthList()), len(n.AuthList()))
 	gv, gr, gs := g.RawSignatureValues()
 	nv, nr, ns := n.RawSignatureValues()
-	fmt.Printf("    geth V=%s R=%s S=%s\n", gv.String(), gr.String(), gs.String())
-	fmt.Printf("    n42  V=%s R=%s S=%s\n", nv.String(), nr.String(), ns.String())
+	fmt.Printf("    geth V=%s R=%s S=%s\n", gv.Hex(), gr.Hex(), gs.Hex())
+	fmt.Printf("    n42  V=%s R=%s S=%s\n", nv.Hex(), nr.Hex(), ns.Hex())
 	gTo := g.To()
 	nTo := n.To()
 	gtoStr := "nil"
@@ -169,12 +169,12 @@ func diffTx(idx int, g, n *transaction.Transaction) {
 		if i < len(gal) {
 			a := gal[i]
 			fmt.Printf("    geth auth[%d] chainID=%s addr=%s nonce=%d V=%s R=%s S=%s\n",
-				i, a.ChainID.String(), a.Address.Hex(), a.Nonce, a.V.String(), a.R.String(), a.S.String())
+				i, a.ChainID.Hex(), a.Address.Hex(), a.Nonce, a.V.Hex(), a.R.Hex(), a.S.Hex())
 		}
 		if i < len(nal) {
 			a := nal[i]
 			fmt.Printf("    n42  auth[%d] chainID=%s addr=%s nonce=%d V=%s R=%s S=%s\n",
-				i, a.ChainID.String(), a.Address.Hex(), a.Nonce, a.V.String(), a.R.String(), a.S.String())
+				i, a.ChainID.Hex(), a.Address.Hex(), a.Nonce, a.V.Hex(), a.R.Hex(), a.S.Hex())
 		}
 	}
 }
@@ -199,7 +199,7 @@ func diffAuthList(g, n *transaction.Transaction) string {
 	for i := range ga {
 		a, c := ga[i], na[i]
 		if a.ChainID.Cmp(&c.ChainID) != 0 {
-			fmt.Fprintf(&b, "    auth[%d].ChainID geth=%s n42=%s\n", i, a.ChainID.String(), c.ChainID.String())
+			fmt.Fprintf(&b, "    auth[%d].ChainID geth=%s n42=%s\n", i, a.ChainID.Hex(), c.ChainID.Hex())
 		}
 		if a.Address != c.Address {
 			fmt.Fprintf(&b, "    auth[%d].Address geth=%x n42=%x\n", i, a.Address, c.Address)
@@ -225,5 +225,5 @@ func u256(v *uint256.Int) string {
 	if v == nil {
 		return "<nil>"
 	}
-	return v.String()
+	return v.Hex()
 }

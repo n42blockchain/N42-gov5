@@ -1266,7 +1266,7 @@ func (e *Executor) dumpGasMismatch(blockNum uint64, header *block.Header, body *
 				}
 				dataLen = len(txn.Data())
 				if v := txn.Value(); v != nil {
-					value = v.String()
+					value = v.Hex()
 				}
 				gasLim = txn.Gas()
 				nonce = txn.Nonce()

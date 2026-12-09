@@ -147,7 +147,7 @@ func main() {
 		codeHash = crypto.Keccak256Hash(nil)
 	}
 	acct := &account.StateAccount{Initialised: true, Nonce: nonce, Balance: bal, CodeHash: codeHash}
-	fmt.Printf("account: nonce=%d bal=%s codeHash=%x\n", nonce, bal.String(), codeHash[:8])
+	fmt.Printf("account: nonce=%d bal=%s codeHash=%x\n", nonce, bal.Hex(), codeHash[:8])
 
 	// --- extract leaves (HashedStorages dup under addrHash) ---
 	var leaves []slotKV

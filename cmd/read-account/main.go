@@ -56,7 +56,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "decode:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("addr=%s nonce=%d balance=%s codeHash=%x\n", *addrHex, a.Nonce, a.Balance.String(), a.CodeHash)
+	fmt.Printf("addr=%s nonce=%d balance=%s codeHash=%x\n", *addrHex, a.Nonce, a.Balance.Hex(), a.CodeHash)
 
 	if a.CodeHash != ([32]byte{}) {
 		code, err := tx.GetOne(modules.Code, a.CodeHash[:])

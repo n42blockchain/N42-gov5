@@ -42,7 +42,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "read header %d: %v\n", *block, err)
 	} else {
 		fmt.Printf("hdr[%d]: hash=%s coinbase=%s gasUsed=%d gasLimit=%d time=%d difficulty=%s stateRoot=%s txRoot=%s receiptRoot=%s\n",
-			*block, hdr.Hash().Hex(), hdr.Coinbase.Hex(), hdr.GasUsed, hdr.GasLimit, hdr.Time, hdr.Difficulty.String(), hdr.Root.Hex(), hdr.TxHash.Hex(), hdr.ReceiptHash.Hex())
+			*block, hdr.Hash().Hex(), hdr.Coinbase.Hex(), hdr.GasUsed, hdr.GasLimit, hdr.Time, hdr.Difficulty.Hex(), hdr.Root.Hex(), hdr.TxHash.Hex(), hdr.ReceiptHash.Hex())
 	}
 
 	br, err := ethel.OpenBodyCompact(*dir)
@@ -72,11 +72,11 @@ func main() {
 		v, r, s := tx.RawSignatureValues()
 		fmt.Printf("  tx[%d] hash=%x\n    type=%d nonce=%d gas=%d gasPrice=%s value=%s to=%s\n    V=%s R=%s S=%s\n",
 			i, tx.Hash(), tx.Type(), tx.Nonce(), tx.Gas(),
-			tx.GasPrice().String(), tx.Value().String(), toStr,
-			v.String(), r.String(), s.String())
+			tx.GasPrice().Hex(), tx.Value().Hex(), toStr,
+			v.Hex(), r.Hex(), s.Hex())
 		gasCost := new(uint256.Int).Mul(tx.GasPrice(), uint256.NewInt(tx.Gas()))
 		needed := new(uint256.Int).Add(gasCost, tx.Value())
-		fmt.Printf("    gasCost=%s needed(gas+value)=%s\n", gasCost.String(), needed.String())
+		fmt.Printf("    gasCost=%s needed(gas+value)=%s\n", gasCost.Hex(), needed.Hex())
 		signer := transaction.MakeSignerWithTimestamp(params.EthereumMainnetChainConfig, big.NewInt(int64(*block)), 0)
 		sender, err := transaction.Sender(signer, tx)
 		if err != nil {

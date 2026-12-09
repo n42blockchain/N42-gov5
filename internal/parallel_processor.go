@@ -291,7 +291,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		}
 		hits, err := verifyBlockSendersHinted(signer, txs, hints)
 		if err != nil {
-			return nil, fmt.Errorf("block %s: %w", concreteHeader.Number.String(), err)
+			return nil, fmt.Errorf("block %s: %w", concreteHeader.Number.Hex(), err)
 		}
 		senderHintHits = hits
 		// The pool already recovered the sender of every transaction it
