@@ -1,0 +1,212 @@
+package hotstuff
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls"
+	"github.com/n42blockchain/N42/crypto/bls/blst"
+	"github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/params"
+)
+
+// p1StartHotStuff builds the engine the way node.go does on a profile-1
+// chain: New(config, chainConfig), Authorize(signer, key),
+// InitEngineFromConfig. signer is the given key's address unless observer,
+// in which case it is an address outside the genesis set.
+func p1StartHotStuff(t *testing.T, setup *testSetup, observer bool) *HotStuff {
+	t.Helper()
+	cfg := &params.HotStuffConfig{BaseTimeout: 1000, MaxTimeout: 10000, EpochLength: 100}
+	for _, v := range setup.validators {
+		cfg.Validators = append(cfg.Validators, params.HotStuffValidatorConfig{
+			Address: v.Address.Hex(),
+			BLSKey:  "0x" + hex.EncodeToString(v.PublicKey.Marshal()),
+		})
+	}
+	chain := &params.ChainConfig{ChainID: big.NewInt(1), N42Profile: params.N42Profile1}
+	h := New(cfg, chain)
+	signer := setup.validators[0].Address
+	key := setup.keys[0]
+	if observer {
+		signer = types.Address{0xab}
+		sk, err := bls.RandKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key = sk
+	}
+	h.Authorize(signer, key)
+	if err := h.InitEngineFromConfig(); err != nil {
+		t.Fatalf("InitEngineFromConfig: %v", err)
+	}
+	t.Cleanup(h.cancel)
+	return h
+}
+
+// p1StartService runs NewService + Start, as node.go does, on db.
+func p1StartService(t *testing.T, h *HotStuff, db kv.RwDB) error {
+	t.Helper()
+	p0, _ := hsTMocknetPair(t)
+	s := NewService(h, p0, db, "/n42/test/hotstuff_consensus", "/n42/test/hotstuff_rpc")
+	err := s.Start()
+	t.Cleanup(s.Stop)
+	return err
+}
+
+// TestProfile1StartRefusesDifferingActiveRecord: through the node's start
+// path (InitEngineFromConfig, NewService, Start) a planted active record
+// that differs from the genesis set refuses start-up, for a validator and
+// for an observer signer outside the set; an identical record starts.
+func TestProfile1StartRefusesDifferingActiveRecord(t *testing.T) {
+	for _, observer := range []bool{false, true} {
+		name := "validator"
+		if observer {
+			name = "observer"
+		}
+		t.Run(name, func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			h := p1StartHotStuff(t, setup, observer)
+			if h.Engine().profile1SetSafe() == nil {
+				t.Fatal("InitEngineFromConfig left p1Set nil on a profile-1 chain")
+			}
+			db := memdb.NewTestDB(t)
+			bad := cloneValidators(setup.validators)
+			bad[1].Address[19] = 0x77
+			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				return SaveActiveEpoch(tx, 5, bad, setup.f)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := p1StartService(t, h, db)
+			if !errors.Is(err, ErrProfile1PersistedSet) || !strings.Contains(err.Error(), "validator 1 address") {
+				t.Fatalf("Start = %v, want ErrProfile1PersistedSet at validator 1", err)
+			}
+			if h.Engine().voteJournal != nil {
+				t.Fatal("start enabled voting after the refusal")
+			}
+		})
+	}
+	t.Run("identical", func(t *testing.T) {
+		setup := newTestSetup(t, 4)
+		h := p1StartHotStuff(t, setup, false)
+		db := memdb.NewTestDB(t)
+		if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+			return SaveActiveEpoch(tx, 5, cloneValidators(setup.validators), setup.f)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p1StartService(t, h, db); err != nil {
+			t.Fatalf("identical record refused: %v", err)
+		}
+	})
+}
+
+// TestProfile1StartRefusesMissingGenesisSet: a profile-1 chain config whose
+// engine never got SetProfile1 fails start-up instead of skipping the check,
+// with or without a persisted record; a non-profile-1 chain skips as before.
+func TestProfile1StartRefusesMissingGenesisSet(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for _, withRecord := range []bool{false, true} {
+		e, _ := newTestEngine(t, setup, 0)
+		db := memdb.NewTestDB(t)
+		if withRecord {
+			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				return SaveActiveEpoch(tx, 1, setup.validators, setup.f)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h := &HotStuff{chainConfig: vtfProfile1Config(), engine: e}
+		s := NewService(h, nil, db, "test", "test")
+		err := s.Start()
+		s.cancel()
+		if !errors.Is(err, ErrProfile1SetMissing) {
+			t.Fatalf("record=%v: Start = %v, want ErrProfile1SetMissing", withRecord, err)
+		}
+	}
+
+	e, _ := newTestEngine(t, setup, 0)
+	s := &Service{engine: &HotStuff{engine: e}, db: memdb.NewTestDB(t), ctx: context.Background()}
+	if err := s.recoverEpochState(); err != nil {
+		t.Fatalf("non-profile-1 chain: %v", err)
+	}
+}
+
+// panicNilKey is a key type whose Marshal panics on a nil receiver.
+type panicNilKey struct{ b []byte }
+
+func (k *panicNilKey) Marshal() []byte { return k.b }
+
+// TestProfile1PersistedSetNilKey: a record entry with a nil key (nil
+// interface, typed nil blst key, typed nil whose Marshal panics) gives a
+// clean ErrProfile1PersistedSet, never a panic.
+func TestProfile1PersistedSetNilKey(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.SetProfile1(setup.vs)
+	var typedNil *blst.PublicKey
+	keys := map[string]common.PublicKey{
+		"nil interface": nil,
+		"typed nil":     typedNil,
+	}
+	for name, pk := range keys {
+		vals := cloneValidators(setup.validators)
+		vals[2].PublicKey = pk
+		err := e.profile1PersistedSetError("active", 1, vals, setup.f)
+		if !errors.Is(err, ErrProfile1PersistedSet) || !strings.Contains(err.Error(), "validator 2 BLS key") {
+			t.Fatalf("%s: %v, want ErrProfile1PersistedSet at validator 2", name, err)
+		}
+	}
+	var panicky *panicNilKey
+	if got := publicKeyBytes(panicky); got != nil {
+		t.Fatalf("publicKeyBytes(typed nil, panicking Marshal) = %x, want nil", got)
+	}
+}
+
+// TestProfile1StartMalformedKeyRecord: a planted active record whose key
+// bytes are empty or not a BLS key is refused by the loader, so start-up
+// fails closed (no panic) before the set comparison.
+func TestProfile1StartMalformedKeyRecord(t *testing.T) {
+	for name, key := range map[string][]byte{
+		"empty":     {},
+		"malformed": make([]byte, 48),
+		"short":     {1, 2, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			h := p1StartHotStuff(t, setup, false)
+			db := memdb.NewTestDB(t)
+			rec := make([]byte, 16)
+			binary.LittleEndian.PutUint64(rec[0:8], 1)
+			binary.LittleEndian.PutUint32(rec[8:12], setup.f)
+			binary.LittleEndian.PutUint32(rec[12:16], uint32(len(setup.validators)))
+			for i, v := range setup.validators {
+				pk := v.PublicKey.Marshal()
+				if i == 2 {
+					pk = key
+				}
+				rec = append(rec, v.Address[:]...)
+				rec = binary.LittleEndian.AppendUint32(rec, uint32(len(pk)))
+				rec = append(rec, pk...)
+			}
+			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				return tx.Put(modules.HotStuffState, activeEpochKey, rec)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := p1StartService(t, h, db)
+			if err == nil || !strings.Contains(err.Error(), "load persisted epoch state") || !strings.Contains(err.Error(), "validator 2 BLS key") {
+				t.Fatalf("Start = %v, want the loader to refuse validator 2's key", err)
+			}
+		})
+	}
+}
