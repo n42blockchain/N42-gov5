@@ -322,9 +322,9 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if !s.consensusMsgLimit.allow(from, consensusMsgKey{kind: kind, view: view}, now) {
 		return consensusMsgRateLimited
 	}
-	// Decode and AM36, as gossip. Structural failures are 1 whatever the
-	// view; the profile-1 signer-index check runs only with the engine's
-	// genesis set, which governs every view (AM5).
+	// Decode and AM36, as gossip, except the signer index: structural
+	// failures are 1 whatever the view. The signer index is judged only
+	// against the committee of the message's view, once it is known.
 	env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
 	if err != nil {
 		if errors.Is(err, errH2V4IdentityMismatch) {
@@ -342,22 +342,37 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if ce != nil {
 		p1 = ce.p1SetHint.Load()
 	}
-	if err := checkConsensusMsgFields(msg, p1); err != nil {
+	if err := checkConsensusMsgStateless(msg, p1); err != nil {
 		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
-	// Receiver not ready: no engine, or the service is stopped.
+	// Receiver not ready: no engine, or the service is stopped. On profile
+	// 1 (p1 set) the genesis set governs every view (AM5), so a bad signer
+	// index is still 1 here, as before the index check moved.
 	if !s.consensusMsgReady(ce) {
+		if s.consensusMsgSignerInvalid(msg, p1) {
+			return consensusMsgInvalid
+		}
 		return consensusMsgRateLimited
 	}
 	timeout, ok := msg.Payload.(*TimeoutMessage)
 	if msg.Type != MsgTimeout || !ok || timeout == nil {
+		if s.consensusMsgSignerInvalid(msg, p1) {
+			return consensusMsgInvalid // profile 1, as above
+		}
 		return consensusMsgTaken // the transport carries Timeouts only
 	}
 	// No committee for the Timeout's view: 2, never 1, and never checked
-	// against another set as a substitute.
+	// against another set as a substitute -- including the signer index,
+	// which only a known committee can judge.
 	if !consensusMsgCommitteeKnown(ce, timeout.View) {
 		return consensusMsgRateLimited
+	}
+	// Signer index against the committee of the view: on profile 1 the
+	// genesis set; elsewhere the BLS step below refuses a sender outside
+	// the current set (VerifyTimeoutSignature).
+	if s.consensusMsgSignerInvalid(msg, p1) {
+		return consensusMsgInvalid
 	}
 	// BLS verify before any state change, off the engine lock and bounded:
 	// with no free slot the request is answered 2 (its budget entry stays
@@ -379,6 +394,16 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		}
 	}
 	return consensusMsgTaken
+}
+
+// consensusMsgSignerInvalid runs the signer-index check against set (the
+// profile-1 genesis set; nil: no check) and records a failure.
+func (s *Service) consensusMsgSignerInvalid(msg *ConsensusMsg, set *ValidatorSet) bool {
+	if err := checkConsensusMsgSignerIndex(msg, set); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return true
+	}
+	return false
 }
 
 // consensusMsgReady reports whether the receiver can process a Timeout now:
