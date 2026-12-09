@@ -2154,21 +2154,55 @@ func (e *ConsensusEngine) verifyTCCarrier(msg *ConsensusMsg) error {
 	if len(sig) == 0 {
 		return errors.New("carrier unsigned")
 	}
-	vs := e.p1Set
-	if vs == nil {
-		vs = e.validatorSetForView(view)
+	member := false
+	msgBytes := signed()
+	for _, vs := range e.carrierKeySets(view) {
+		pk, err := vs.GetPublicKey(signer)
+		if err != nil {
+			continue
+		}
+		member = true
+		if VerifyBLSSignature(sig, pk, msgBytes) {
+			return nil
+		}
 	}
-	if vs == nil {
-		return errors.New("no validator set for the carrier view")
+	if !member {
+		return fmt.Errorf("carrier sender %d is not a member", signer)
 	}
-	pk, err := vs.GetPublicKey(signer)
-	if err != nil {
-		return fmt.Errorf("carrier sender %d: %w", signer, err)
+	return &InvalidSignatureError{View: view, ValidatorIndex: signer}
+}
+
+// carrierKeySets lists the validator sets a carrier's sender key is looked
+// up in, as resolveQCValidatorSet resolves a TC's set: on profile 1 the
+// genesis set only; elsewhere the set for the carrier's view first, then
+// the staged next, current, previous and historical sets, so a node lagging
+// across an epoch boundary still accepts a carrier signed by the new set.
+// The BLS check decides; a wrong set only fails it. Caller must hold e.mu.
+func (e *ConsensusEngine) carrierKeySets(view ViewNumber) []*ValidatorSet {
+	if e.p1Set != nil {
+		return []*ValidatorSet{e.p1Set}
 	}
-	if !VerifyBLSSignature(sig, pk, signed()) {
-		return &InvalidSignatureError{View: view, ValidatorIndex: signer}
+	em := e.epochManager
+	var out []*ValidatorSet
+	add := func(vs *ValidatorSet) {
+		if vs == nil {
+			return
+		}
+		for _, have := range out {
+			if have == vs {
+				return
+			}
+		}
+		out = append(out, vs)
 	}
-	return nil
+	add(e.validatorSetForView(view))
+	add(em.nextSet)
+	add(em.currentSet)
+	add(em.prevSet)
+	for _, vs := range em.historicalSets {
+		add(vs)
+	}
+	return out
 }
 
 // verifySyncInfoTC verifies a TC that arrived without a signed carrier
