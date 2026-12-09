@@ -347,6 +347,23 @@ func (m *Miner) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) error)
 	return nil
 }
 
+// HeldBlock returns the block hash when the chain holds it (header and
+// body), nil otherwise. A restarted HotStuff leader reads the block it is
+// bound to in its start view through it (hotstuff.HeldBlockRepusher).
+func (m *Miner) HeldBlock(hash types.Hash) block.IBlock {
+	b, err := m.worker.chain.GetBlockByHash(hash)
+	if err != nil || b == nil || b.Hash() != hash {
+		return nil
+	}
+	return b
+}
+
+// RepushBlock pushes a held block to the peers again, as the worker does
+// when it re-proposes an already-imported block.
+func (m *Miner) RepushBlock(b block.IBlock) error {
+	return m.worker.chain.SealedBlock(b)
+}
+
 // SetZKProverService sets the ZK prover service on the miner's worker.
 // Must be called before Start() for the miner to submit proof requests.
 func (m *Miner) SetZKProverService(svc interface {
