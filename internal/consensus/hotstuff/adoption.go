@@ -184,18 +184,31 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	if src.countTC {
 		e.countTCAdvance(src.tc.View)
 	}
+	// After the entry write, a step that fails before the view moved must
+	// not leave the raised lock above the view (AM48 1.1): the in-memory
+	// state returns to its prior values (5a' rollback exception: nothing was
+	// signed at the raised lock and no path read it). The durable record
+	// keeps the entry of target; a restart takes it (load takes the max).
+	unwind := func(err error) (bool, error) {
+		if e.roundState.CurrentView() == from {
+			*e.roundState, e.entryQC, e.persistedLock = savedRound, savedEntryQC, savedPersisted
+			log.Error("hotstuff: adopted entry not completed, in-memory adoption rolled back (AM48 1.1)",
+				"source", src.name, "view", from, "target", target, "err", err)
+		}
+		return false, err
+	}
 	if src.onEntered != nil {
 		if err := src.onEntered(); err != nil {
-			return false, err
+			return unwind(err)
 		}
 	}
 	if src.syncRequired {
-		if err := e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: from, TargetView: target}); err != nil {
-			return false, err
-		}
+		// A hint to the sync layer: a dropped one is logged by emit and is
+		// not a reason to stay behind.
+		_ = e.emit(EngineOutput{Type: OutputSyncRequired, LocalView: from, TargetView: target})
 	}
 	if err := e.advanceToView(target); err != nil {
-		return false, err
+		return unwind(err)
 	}
 	if src.afterAdvance != nil {
 		if err := src.afterAdvance(); err != nil {

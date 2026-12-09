@@ -717,3 +717,73 @@ func TestAM48_LockNeverAboveViewRandomSequence(t *testing.T) {
 		t.Fatalf("the sequence never moved the view (%d)", a.e.CurrentView())
 	}
 }
+
+// aaNopJournal accepts every write and does not touch the outputs.
+type aaNopJournal struct{}
+
+func (aaNopJournal) JournalVote(*ConsensusState) error { return nil }
+
+// aaFill fills the output channel so that every emit fails.
+func aaFill(ch chan EngineOutput) {
+	for len(ch) < cap(ch) {
+		ch <- EngineOutput{}
+	}
+}
+
+// TestAM48_LockNotAboveViewAfterPostJournalFailure: a step of an adopted
+// entry that fails after the entry write (a dropped OutputSyncRequired, a
+// dropped Decide commit output, advanceToView failing at an epoch
+// boundary) never leaves L.view > V in memory (AM48 1.1).
+func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
+	const v ViewNumber = 21
+	t.Run("sync_required_dropped", func(t *testing.T) {
+		a := aaNew(t, 0, v, 1)
+		a.e.SetVoteJournal(aaNopJournal{})
+		q := a.prepareQC(v + 2)
+		aaFill(a.j.out)
+		_ = am38Deliver(t, a.e, a.timeout(v, a.other(-1), q))
+		a.invariant("sync_required_dropped")
+		if got := a.state(); got.View != v+3 || got.Lock != v+2 {
+			t.Fatalf("state %+v, want the entry of %d despite the dropped sync hint", got, v+3)
+		}
+	})
+	t.Run("decide_commit_output_dropped", func(t *testing.T) {
+		a := aaNew(t, 0, v, 1)
+		a.e.SetVoteJournal(aaNopJournal{})
+		q := a.commitQC(v + 3)
+		before := a.state()
+		aaFill(a.j.out)
+		if err := p1Deliver(a.e, MsgDecide, &Decide{View: v + 3, BlockHash: q.BlockHash, CommitQC: q}); err == nil {
+			t.Fatal("dropped commit output not reported")
+		}
+		a.invariant("decide_commit_output_dropped")
+		if got := a.state(); got != before {
+			t.Fatalf("state %+v, want unchanged %+v", got, before)
+		}
+	})
+	t.Run("advance_fails_at_epoch_boundary", func(t *testing.T) {
+		setup := newTestSetup(t, 4)
+		e, out := newEpochTestEngine(t, setup, 0, 10)
+		e.mu.Lock()
+		if err := e.advanceToView(5); err != nil {
+			e.mu.Unlock()
+			t.Fatal(err)
+		}
+		e.mu.Unlock()
+		staged := append([]ValidatorInfo(nil), setup.validators...)
+		staged[0], staged[1] = staged[1], staged[0]
+		e.epochManager.StageNextEpoch(staged, 1)
+		drainOutputs(out)
+		q := buildRealQC(t, setup, 12, types.Hash{0xE1})
+		aaFill(out) // OutputEpochStaged in crossEpochBoundary fails
+		far := ViewNumber(5 + FutureViewWindow + 5)
+		tm := &TimeoutMessage{View: far, HighQC: *q, Sender: 1,
+			Signature: setup.keys[1].Sign(e.timeoutSigningMessage(far)).Marshal()}
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgTimeout, Payload: tm}}); err == nil {
+			t.Fatal("failed advance not reported")
+		}
+		if lock, view := e.LockedQC().View, e.CurrentView(); lock > view || view != 5 {
+			t.Fatalf("lock %d view %d after a failed advance, want view 5 and lock <= view", lock, view)
+		}
+	})
+}
