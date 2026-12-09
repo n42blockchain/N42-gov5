@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -346,6 +347,10 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
+	if err := checkConsensusMsgCertViews(msg); err != nil {
+		s.noteDecodeFailure("fields", "consensus-msg", err)
+		return consensusMsgInvalid
+	}
 	// Receiver not ready: no engine, or the service is stopped. On profile
 	// 1 (p1 set) the genesis set governs every view (AM5), so a bad signer
 	// index is still 1 here, as before the index check moved.
@@ -394,6 +399,25 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		}
 	}
 	return consensusMsgTaken
+}
+
+// checkConsensusMsgCertViews is AM36 item 5 for the AM42 receiver, judged
+// for every kind before a non-Timeout is dropped (n42-52 ruling (3), as
+// n42-26's h2_fields_in_range): a Proposal's justify QC is for an earlier
+// view, a Decide's commit QC for its own view. The gossip validators do not
+// run it.
+func checkConsensusMsgCertViews(msg *ConsensusMsg) error {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		if p.JustifyQC.View >= p.View {
+			return fmt.Errorf("%w: justify QC view %d not below proposal view %d", errConsensusField, p.JustifyQC.View, p.View)
+		}
+	case *Decide:
+		if p.CommitQC.View != p.View {
+			return fmt.Errorf("%w: commit QC view %d, Decide view %d", errConsensusField, p.CommitQC.View, p.View)
+		}
+	}
+	return nil
 }
 
 // consensusMsgSignerInvalid runs the signer-index check against set (the
