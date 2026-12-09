@@ -2956,12 +2956,25 @@ func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (bool,
 	if err != nil || !repropose {
 		return sent, err
 	}
+	s.repushStartViewBlock(ce, view, blk)
+	return false, nil
+}
+
+// repushStartViewBlock re-pushes blk, the block a restarted leader is bound
+// to in view, and hands it to the propose path. The engine lock was
+// released after the engine allowed it: if this member gave view up
+// meanwhile (its own Timeout, a refused production), the block stays here.
+func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock) {
+	if reason := ce.ProductionRefusedForBlock(view, blk.Hash()); reason != "" {
+		log.Warn("hotstuff: start view's block not re-pushed, production refused", "view", view,
+			"block", blk.Hash().Hex()[:12], "reason", reason)
+		return
+	}
 	if err := s.blockProducer.(HeldBlockRepusher).RepushBlock(blk); err != nil {
 		log.Warn("hotstuff: re-push of the start view's block failed", "view", view,
 			"block", blk.Hash().Hex()[:12], "err", err)
 	}
 	s.engine.NotifyBlockSealed(blk.Hash(), blk.TxHash())
-	return false, nil
 }
 
 // heldStartViewBlock reads hash from the chain through the block producer,
@@ -3057,10 +3070,25 @@ const announceStartPoll = 100 * time.Millisecond
 // NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
 // node left catch-up, so consensus re-arms its view timer at the base
 // timeout, votes on a standing proposal if it may, or announces its view.
+//
+// The leader of a start view it was bound to a block in at the start (a
+// restored proposal or seal reservation, profile 1) is handled as by the
+// start announcement, which re-proposes that block or times the view out:
+// OnCaughtUp alone would sit out the timer after a restored proposal, or
+// time out a view whose block could still be re-proposed. Whichever of the
+// two runs first acts; the other does nothing in that view.
 func (s *Service) NotifyCaughtUp() {
 	ce := s.engine.Engine()
 	if ce == nil {
 		return
+	}
+	if view := ce.CurrentView(); ce.LeadsView(view) {
+		if _, bound := ce.StartViewBinding(view); bound {
+			if _, err := s.announceStartView(ce, view); err != nil {
+				log.Warn("hotstuff: caught-up handling failed", "err", err)
+			}
+			return
+		}
 	}
 	if err := ce.OnCaughtUp(); err != nil {
 		log.Warn("hotstuff: caught-up handling failed", "err", err)
