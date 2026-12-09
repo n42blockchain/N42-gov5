@@ -369,6 +369,10 @@ type ConsensusEngine struct {
 	journalledTimeoutView ViewNumber
 	e7aRefusedView        ViewNumber
 	e7aRefusedRounds      uint8
+	// AM48 5a: voteOrderRefusedView/Rounds dedupe the vote-order refusal
+	// log and metric per (view, round), like the E7a pair above.
+	voteOrderRefusedView   ViewNumber
+	voteOrderRefusedRounds uint8
 
 	// AM43 vote floor: no vote and no proposal in a view <= voteFloor; while
 	// floorPending (started without a journal and without the operator
@@ -563,6 +567,54 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 	return true
 }
 
+// errVoteOrder is returned by the vote journal helpers when AM48 5a refuses
+// a vote: it would break the increasing view order of this node's votes.
+var errVoteOrder = errors.New("hotstuff: vote refused (AM48 5a vote order)")
+
+// voteOrderRefused is the AM48 5a gate, checked by the vote journal helpers
+// (the single point before a vote is journalled and signed) after
+// voteRefusedAfterTimeout, which already gives v > the E7a timeout view.
+// With lvv / lcvv the Round-1 / CommitVote watermarks:
+//   - commit: a CommitVote in v needs v >= lvv and v > lcvv;
+//
+// A re-send of the commitment already recorded for the phase (same view,
+// same block: the same deterministic signature) is not a new vote and is
+// not refused. Each (view, round) is logged and counted once.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) voteOrderRefused(view ViewNumber, hash types.Hash, round string) bool {
+	lvv, lvh, lcvv, lcvh := e.roundState.VoteCommitments()
+	var refused bool
+	switch round {
+	case "commit":
+		if view == lcvv && hash == lcvh {
+			return false // re-send of the recorded CommitVote
+		}
+		refused = view < lvv || view <= lcvv
+	default:
+		return false
+	}
+	if !refused {
+		return false
+	}
+	bit, ok := e7aRoundBits[round]
+	if !ok {
+		bit = e7aRoundBits["other"]
+	}
+	if e.voteOrderRefusedView != view {
+		e.voteOrderRefusedView, e.voteOrderRefusedRounds = view, 0
+	}
+	if e.voteOrderRefusedRounds&bit != 0 {
+		log.Debug("hotstuff: vote refused", "view", view, "round", round, "reason", "vote_order")
+		return true
+	}
+	e.voteOrderRefusedRounds |= bit
+	metricVoteRefused("vote_order", round).Inc()
+	log.Warn("hotstuff: vote refused, a vote in a higher view was already cast (AM48 5a)",
+		"view", view, "round", round, "lastVotedView", lvv, "lastVotedHash", lvh,
+		"lastCommitVotedView", lcvv, "reason", "vote_order")
+	return true
+}
+
 var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "propose": 8, "other": 16}
 
 // journalViewEntry makes the entered view durable (AM38 item 9, profile 1):
@@ -664,6 +716,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) error {
 	if e.voteRefusedAfterTimeout(view, "commit") { // E7a, defense in depth
 		return errTimedOutView
+	}
+	if e.voteOrderRefused(view, hash, "commit") { // AM48 5a
+		return errVoteOrder
 	}
 	if e.voteJournal == nil || !e.isMember() {
 		e.roundState.RecordCommitVoteHash(view, hash)
