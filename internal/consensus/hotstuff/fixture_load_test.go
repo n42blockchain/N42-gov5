@@ -127,6 +127,11 @@ func am48LoadPinChain(t *testing.T) (am48PinChain, *ValidatorSet, H2V4ChainIdent
 // SaveConsensusState over the record itself) and re-verifies its
 // certificates against the genesis validator set under the chain's H2-v4
 // domain (AM48 item 6).
+//
+// Coverage is C.view <= V only: every captured case has LastCommittedQC.View
+// at or below the persisted view. The precondition for shipping gov5's 1.5b
+// C-refusal stays OPEN until a pin-written C.view > V case is captured and
+// passes here.
 func TestAM48PinFixtureLoad(t *testing.T) {
 	c, vs, identity := am48LoadPinChain(t)
 	e := NewConsensusEngine(0, nil, vs, 24000, 96000, make(chan EngineOutput, 16))
