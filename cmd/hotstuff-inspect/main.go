@@ -13,9 +13,11 @@
 // Given several data dirs it also reports whether they agree, which is the
 // normal question when inspecting a validator fleet.
 //
-// Run with the nodes stopped. The database is opened read-only, so a running
-// node is not disturbed, but its record is a snapshot of the last persist
-// rather than the engine's live state.
+// Run with the nodes stopped. A datadir whose node process is alive (found via
+// /proc command lines or <datadir>/n42.pid) is refused with a non-zero exit,
+// because the record would be a snapshot of the last persist rather than the
+// engine's live state; -allow-running overrides that. The database is always
+// opened read-only.
 //
 // Usage:
 //
@@ -47,6 +49,8 @@ type record struct {
 
 func main() {
 	dataDir := flag.String("datadir", "", "node data dir (or its chaindata dir); may also be given positionally")
+	requireState := flag.Bool("require-state", false, "exit with status 1 when a datadir has no persisted consensus state")
+	allowRunning := flag.Bool("allow-running", false, "inspect a datadir even if a node process using it is alive")
 	flag.Parse()
 
 	dirs := flag.Args()
@@ -61,6 +65,13 @@ func main() {
 	records := make([]record, 0, len(dirs))
 	failed := false
 	for _, d := range dirs {
+		if !*allowRunning {
+			if pid, alive := findLiveNode("/proc", d); alive {
+				fmt.Fprintf(os.Stderr, "%s: node process %d is alive; stop it first\n", d, pid)
+				failed = true
+				continue
+			}
+		}
 		r, err := inspect(d)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", d, err)
@@ -69,6 +80,9 @@ func main() {
 		}
 		records = append(records, r)
 		printRecord(r)
+		if r.state == nil && *requireState {
+			failed = true
+		}
 	}
 
 	if len(records) > 1 {
@@ -126,6 +140,7 @@ func inspect(dir string) (record, error) {
 func printRecord(r record) {
 	if r.state == nil {
 		fmt.Printf("%s: no persisted consensus state (journal=%d)\n", r.dir, r.journal)
+		fmt.Println("MAXVIEW=none")
 		return
 	}
 	s := r.state
@@ -136,6 +151,8 @@ func printRecord(r record) {
 	fmt.Printf("  lastVoted=%s  lastCommitVoted=%s\n",
 		voteString(s.LastVotedView, s.LastVotedHash[:6]),
 		voteString(s.LastCommitVotedView, s.LastCommitVotedHash[:6]))
+	fmt.Printf("  highestTimeout=%d  sealReserved=%s\n",
+		s.HighestTimeoutView, voteString(s.SealReservedView, s.SealReservedHash[:6]))
 	// A vote behind the lock is the shape a regressed write leaves behind: the
 	// node would consider itself free to vote again in a view it already
 	// committed to.
@@ -143,6 +160,22 @@ func printRecord(r record) {
 		fmt.Printf("  WARNING: lastVoted (%d) is behind lockedQC (%d) — the vote record may have regressed\n",
 			s.LastVotedView, s.LockedQC.View)
 	}
+	fmt.Printf("MAXVIEW=%d\n", maxView(s))
+}
+
+// maxView returns the highest view the record shows this node may have signed
+// or entered, across every view-bearing field.
+func maxView(s *hotstuff.ConsensusState) uint64 {
+	m := uint64(0)
+	for _, v := range []uint64{
+		s.View, s.LastVotedView, s.LastCommitVotedView, s.HighestTimeoutView,
+		s.SealReservedView, s.LockedQC.View, s.LastCommittedQC.View,
+	} {
+		if v > m {
+			m = v
+		}
+	}
+	return m
 }
 
 func voteString(view hotstuff.ViewNumber, hash []byte) string {
