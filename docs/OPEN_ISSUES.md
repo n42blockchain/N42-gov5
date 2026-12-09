@@ -4,6 +4,19 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Future buffer: three open liveness gaps, non-profile-1 only (2026-12-09, n42-52 second review of the proposal copies)
+
+Open, already on main, not reachable on profile 1. internal/consensus/hotstuff/engine.go (admitFutureMsg, proposal.go).
+- N2: the unknown-set (unverified) bucket has no copy rule and evicts the lowest view. When the next epoch's set is not staged
+  yet, 64 non-member variants push the genuine Proposal out of the bucket. Profile 1 always knows its set (p1Set). Bounded:
+  replay re-verifies, and the node recovers on a timeout or a QC.
+- N3 (earlier finding 5): with 9 or more validators, the total cap (MaxFutureMessages) evicts the lowest-view verified entry,
+  now as a whole proposal-copy group, so Byzantine members' far-view slots can push out the next view's genuine group. It
+  should evict the highest view instead. Profile 1 (7 x 32 = 224 < 256) never reaches the cap with verified entries.
+- N4 (nit): pendingTxRoots is pruned only on import. A copy that arrives after its block was imported re-creates an entry
+  nothing consumes; at 64 entries (MaxImportedBlocks) the DA hint is off for every later block. Diagnostic only: the block
+  hash commits to the header's tx root, and import validates the body against it.
+
 ## Unsigned Proposal fields: relayed copies of one signed proposal (2026-12-09, branch am48/proposal-copies)
 
 The proposer's signature covers only (domain, view, block hash): `proposalSigningMessage` -> `H2V4ProposalSigningMessage(identity, view, blockHash, zero changesHash)`
