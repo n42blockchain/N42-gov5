@@ -44,6 +44,19 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 
+	// AM36 item 5 on the proposer's side, every mode: the justify is the
+	// lock read now, and a proposal whose justify is not below its view is
+	// one every receiver refuses (refuseMalformedProposal). A lock at or
+	// above the view (raised by a QC that arrived without moving the view)
+	// never leaves this node as a proposal: no prepare vote is journalled,
+	// voting is not entered, the view times out.
+	if lockView := e.roundState.LockedQC().View; lockView >= view {
+		log.Warn("hotstuff: sealed block dropped — lock not below the view, the proposal would be invalid (AM36 item 5)",
+			"view", view, "block", blockHash.Hex()[:12], "lockView", lockView)
+		metricProductionRefused("lock_not_below_view", "propose").Inc()
+		return nil
+	}
+
 	if e.roundState.Phase() != PhaseWaitingForProposal {
 		log.Warn("hotstuff: sealed block dropped — phase left WaitingForProposal",
 			"view", view, "phase", e.roundState.Phase(), "block", blockHash.Hex()[:12])
