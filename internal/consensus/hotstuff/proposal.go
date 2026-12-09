@@ -405,14 +405,16 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			"proposer", proposal.Proposer)
 	}
 
-	if _, err := e.adoptQC(&proposal.JustifyQC, adoptSrc{name: "proposal-justify", carrierView: view, lockOnly: true, quiet: true}); err != nil {
+	if _, err := e.adoptQC(&proposal.JustifyQC, adoptSrc{name: "proposal-justify", carrierView: view, quiet: true}); err != nil {
 		return err
 	}
 
 	// Process piggybacked PrepareQC (chained mode).
 	if proposal.PrepareQC != nil {
 		if vErr := e.verifyQCWithSet(proposal.PrepareQC, e.resolveQCValidatorSet(proposal.PrepareQC.View, len(proposal.PrepareQC.Signers))); vErr == nil {
-			if _, err := e.adoptQC(proposal.PrepareQC, adoptSrc{name: "proposal-prepareqc", carrierView: view, lockOnly: true, quiet: true}); err != nil {
+			// AM48 1.2: a piggybacked PrepareQC above the view enters
+			// qc.view + 1; this proposal is then for a view the node left.
+			if moved, err := e.adoptQC(proposal.PrepareQC, adoptSrc{name: "proposal-prepareqc", carrierView: view, quiet: true}); err != nil || moved {
 				return err
 			}
 		} else {

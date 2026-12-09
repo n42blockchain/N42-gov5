@@ -30,7 +30,7 @@ type adoptSrc struct {
 	// existing behaviour of each path stays.
 	jumpOnEqual bool
 	// lockOnly keeps the path's existing lock-only raise: the QC never
-	// moves the view.
+	// moves the view (a stale TC's HighQC).
 	lockOnly bool
 	// qcEntry marks a QC-based entry: the QC becomes the V14-1 entry
 	// certificate and the consecutive-timeout count c resets (AM33).
@@ -74,6 +74,11 @@ func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, er
 	if src.lockOnly {
 		e.raiseLockInPlace(qc, src)
 		return false, nil
+	}
+	// A 1.2 entry is a QC entry (c resets, AM48 1.6) unless the QC is a
+	// Decide's, whose commit resets c itself.
+	if !src.decide {
+		src.qcEntry, src.syncRequired = true, true
 	}
 	switch {
 	case qc.View > v:
