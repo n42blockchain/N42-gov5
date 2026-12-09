@@ -1,20 +1,27 @@
 package hotstuff
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/c2h5oh/datasize"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/params"
 )
@@ -52,14 +59,60 @@ func p1StartHotStuff(t *testing.T, setup *testSetup, observer bool) *HotStuff {
 	return h
 }
 
-// p1StartService runs NewService + Start, as node.go does, on db.
+// p1StartService starts h on db the way it starts on a node.
 func p1StartService(t *testing.T, h *HotStuff, db kv.RwDB) error {
+	t.Helper()
+	_, err := p1StartServiceVS(t, h, db, filepath.Join(t.TempDir(), "hotstuff-votes"), false)
+	return err
+}
+
+// p1StartServiceVS mirrors internal/node/node.go's hotstuff service start
+// for a profile-1 validator: NewService, EnableH2V4 + SetH2V4Identity,
+// ConfigureVoteStore(datadir/hotstuff-votes, genesis hash, separate),
+// Start. Not mirrored: the libp2p adapter (a mocknet host instead), the
+// miner as block producer (none), the operator vote floor (unset on the
+// node unless configured) and the equivocation JSONL path. A failed Start
+// is left as the node leaves it (no Stop, which would persist state).
+func p1StartServiceVS(t *testing.T, h *HotStuff, db kv.RwDB, voteDir string, separate bool) (*Service, error) {
 	t.Helper()
 	p0, _ := hsTMocknetPair(t)
 	s := NewService(h, p0, db, "/n42/test/hotstuff_consensus", "/n42/test/hotstuff_rpc")
-	err := s.Start()
-	t.Cleanup(s.Stop)
-	return err
+	identity := H2V4ChainIdentity{ChainID: h.chainConfig.ChainID.Uint64(), GenesisHash: p1StartGenesis}
+	if err := h.EnableH2V4(identity); err != nil {
+		t.Fatal(err)
+	}
+	s.SetH2V4Identity(identity)
+	if err := s.ConfigureVoteStore(voteDir, p1StartGenesis, separate); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		s.cancel()
+		return s, err
+	}
+	var once sync.Once
+	stop := func() { once.Do(s.Stop) }
+	t.Cleanup(stop)
+	return s, nil
+}
+
+var p1StartGenesis = types.Hash{0x9e, 0x11}
+
+// p1AssertUntouched fails when a refused start changed the engine: the set
+// must still be the genesis set, the epoch 0, the own index unchanged.
+func p1AssertUntouched(t *testing.T, h *HotStuff, setup *testSetup, myIndex ValidatorIndex) {
+	t.Helper()
+	e := h.Engine()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if diff := validatorSetDiff(e.epochManager.CurrentValidatorSet(), setup.validators, setup.f); diff != "" {
+		t.Fatalf("refused start changed the engine set: %s", diff)
+	}
+	if e.epochManager.CurrentEpoch() != 0 || e.epochManager.HasStagedNext() || e.epochManager.prevSet != nil {
+		t.Fatalf("refused start changed the epoch manager: epoch %d", e.epochManager.CurrentEpoch())
+	}
+	if e.myIndex != myIndex {
+		t.Fatalf("refused start changed the own index: %d, want %d", e.myIndex, myIndex)
+	}
 }
 
 // TestProfile1StartRefusesDifferingActiveRecord: through the node's start
@@ -93,6 +146,11 @@ func TestProfile1StartRefusesDifferingActiveRecord(t *testing.T) {
 			if h.Engine().voteJournal != nil {
 				t.Fatal("start enabled voting after the refusal")
 			}
+			own := ValidatorIndex(0)
+			if observer {
+				own = NonMemberIndex
+			}
+			p1AssertUntouched(t, h, setup, own)
 		})
 	}
 	t.Run("identical", func(t *testing.T) {
@@ -329,5 +387,132 @@ func TestProfile1StartLegitRecordKeepsEpoch(t *testing.T) {
 	e.mu.Unlock()
 	if view != 250 || epoch != 2 {
 		t.Fatalf("view %d epoch %d, want 250 / 2", view, epoch)
+	}
+}
+
+// openTestVoteStore opens the independent vote store at path as the
+// service does.
+func openTestVoteStore(t *testing.T, path string) kv.RwDB {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log.New()).Path(path).MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{modules.HotStuffState: kv.TableCfgItem{}} }).
+		Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// hotstuffStateDump copies every record of the HotStuffState table.
+func hotstuffStateDump(t *testing.T, db kv.RwDB) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		return tx.ForEach(modules.HotStuffState, nil, func(k, v []byte) error {
+			out[string(k)] = bytes.Clone(v)
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func sameDump(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || !bytes.Equal(v, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestProfile1StartVoteStoreRefusesDifferingRecord: with the separate vote
+// store (N42_SEPARATE_VOTE_DB=1 on the node) a differing active record at
+// a newer epoch planted in the vote store refuses start-up before the
+// merge: chaindata and the vote store are byte for byte unchanged, and the
+// engine keeps the genesis set.
+func TestProfile1StartVoteStoreRefusesDifferingRecord(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	db := memdb.NewTestDB(t)
+	path := filepath.Join(t.TempDir(), "hotstuff-votes")
+	// Two clean starts: the first seeds the vote store, the second merges
+	// its records into chaindata.
+	for i := 0; i < 2; i++ {
+		s, err := p1StartServiceVS(t, p1StartHotStuff(t, setup, false), db, path, true)
+		if err != nil {
+			t.Fatalf("clean start %d: %v", i, err)
+		}
+		s.Stop()
+	}
+	vdb := openTestVoteStore(t, path)
+	bad := cloneValidators(setup.validators)
+	bad[3].Address[19] = 0x55
+	if err := vdb.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveActiveEpoch(tx, 9, bad, setup.f)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	voteBefore := hotstuffStateDump(t, vdb)
+	vdb.Close()
+	mainBefore := hotstuffStateDump(t, db)
+	if _, ok := mainBefore[string(activeEpochKey)]; !ok {
+		t.Fatal("setup: chaindata holds no merged active record")
+	}
+
+	h := p1StartHotStuff(t, setup, false)
+	_, err := p1StartServiceVS(t, h, db, path, true)
+	if !errors.Is(err, ErrProfile1PersistedSet) || !strings.Contains(err.Error(), "vote store active epoch 9 record: validator 3 address") {
+		t.Fatalf("Start = %v, want ErrProfile1PersistedSet from the vote store record", err)
+	}
+	p1AssertUntouched(t, h, setup, 0)
+	if !sameDump(mainBefore, hotstuffStateDump(t, db)) {
+		t.Fatal("refused start changed chaindata")
+	}
+	vdb = openTestVoteStore(t, path)
+	defer vdb.Close()
+	if !sameDump(voteBefore, hotstuffStateDump(t, vdb)) {
+		t.Fatal("refused start changed the vote store")
+	}
+}
+
+// TestProfile1StartVoteStoreRefusesDifferingChaindataRecord: a differing
+// chaindata record is refused even when the vote store's newer identical
+// record would overwrite it in the merge.
+func TestProfile1StartVoteStoreRefusesDifferingChaindataRecord(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	db := memdb.NewTestDB(t)
+	path := filepath.Join(t.TempDir(), "hotstuff-votes")
+	s, err := p1StartServiceVS(t, p1StartHotStuff(t, setup, false), db, path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Stop()
+	vdb := openTestVoteStore(t, path)
+	if err := vdb.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveActiveEpoch(tx, 9, cloneValidators(setup.validators), setup.f)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	vdb.Close()
+	bad := cloneValidators(setup.validators)
+	bad[2].Address[19] = 0x66
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveActiveEpoch(tx, 1, bad, setup.f)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mainBefore := hotstuffStateDump(t, db)
+	h := p1StartHotStuff(t, setup, false)
+	if _, err := p1StartServiceVS(t, h, db, path, true); !errors.Is(err, ErrProfile1PersistedSet) ||
+		!strings.Contains(err.Error(), "chaindata active epoch 1 record: validator 2 address") {
+		t.Fatalf("Start = %v, want ErrProfile1PersistedSet from the chaindata record", err)
+	}
+	p1AssertUntouched(t, h, setup, 0)
+	if !sameDump(mainBefore, hotstuffStateDump(t, db)) {
+		t.Fatal("refused start changed chaindata")
 	}
 }
