@@ -582,8 +582,11 @@ func TestConsensusMsgSeenOnlyWhenKept(t *testing.T) {
 }
 
 // Chain 94's Profile-1 timers (blockIntervalMs 8000, baseTimeoutMs 6000,
-// maxTimeoutMs 30000) give base_eff 12000 ms, so the transport window is
-// 6 s, as vector V13 states; it does not drift with observed latency.
+// maxTimeoutMs 30000) give base_eff 6000 ms under AM46 (12000 under AM45),
+// so the transport window is 3 s; it does not drift with observed latency.
+// V13 is not regenerated (AM46 item 3): its baseEffMs 12000 and windowMs
+// 6000 are explicit inputs, and the window stays base_eff/2 of the live
+// base_eff.
 func TestConsensusMsgWindowChain94(t *testing.T) {
 	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
 		BlockIntervalMs: p1FloorIntervalMs, BaseTimeoutMs: p1FloorBaseMs, MaxTimeoutMs: p1FloorMaxMs,
@@ -596,16 +599,17 @@ func TestConsensusMsgWindowChain94(t *testing.T) {
 	e.EnableH2V4(p1TestIdentity)
 	e.SetProfile1(setup.vs)
 	w := consensusMsgWindow(e)
-	if got := w(); got != 6*time.Second {
-		t.Fatalf("chain-94 window %v, want 6s (base_eff %d ms)", got, base)
+	if got := w(); got != 3*time.Second {
+		t.Fatalf("chain-94 window %v, want 3s (base_eff %d ms)", got, base)
 	}
 	for i := 0; i < 64; i++ {
 		e.Pacemaker().ObserveCommitLatency(time.Minute)
 	}
-	if got := w(); got != 6*time.Second {
+	if got := w(); got != 3*time.Second {
 		t.Fatalf("chain-94 window drifted to %v under observed latency", got)
 	}
-	if v := loadV13(t); time.Duration(v.WindowMs)*time.Millisecond != w() {
-		t.Fatalf("V13 windowMs %d differs from chain 94's window %v", v.WindowMs, w())
+	if v := loadV13(t); time.Duration(v.WindowMs)*time.Millisecond != 2*w() || uint64(v.BaseEffMs) != 2*base {
+		t.Fatalf("V13 windowMs %d / baseEffMs %d are no longer AM45's chain-94 inputs (live window %v, base_eff %d)",
+			v.WindowMs, v.BaseEffMs, w(), base)
 	}
 }
