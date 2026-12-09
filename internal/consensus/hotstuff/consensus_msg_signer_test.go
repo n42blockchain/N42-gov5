@@ -10,6 +10,7 @@ package hotstuff
 
 import (
 	"context"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -119,64 +120,110 @@ func TestConsensusMsgStatelessBeforeCommittee(t *testing.T) {
 }
 
 // Profile 1 (the committee is always known): every answer equals main's
-// (c5b165d6), recorded by running this list there.
+// (c5b165d6), recorded by running this list there, except the rows marked
+// ruling3: AM36 item 5 (a Proposal's justify QC view below its view, a
+// Decide's commit QC view equal to its view) is now a stateless check for
+// every kind, so those malformed non-Timeouts answer 1 (n42-52 ruling (3),
+// as n42-26's h2_fields_in_range).
 func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 	v := loadV13(t)
 	view := ViewNumber(v.Messages["timeout"].View)
 	sig := make([]byte, 96)
 	sig[0] = 0xc0
-	qc := func(view ViewNumber) QuorumCertificate {
-		return QuorumCertificate{View: view, AggregateSignature: sig, Signers: make([]bool, 4)}
+	qcW := func(view ViewNumber, width int) QuorumCertificate {
+		return QuorumCertificate{View: view, AggregateSignature: sig, Signers: make([]bool, width)}
 	}
-	timeoutWith := func(f func(*TimeoutMessage)) []byte {
-		to := v13Timeout(t, v)
-		f(to)
+	qc := func(view ViewNumber) QuorumCertificate { return qcW(view, 4) }
+	timeoutWith := func(f func(*TimeoutMessage)) func(*ConsensusEngine) []byte {
+		return func(*ConsensusEngine) []byte {
+			to := v13Timeout(t, v)
+			f(to)
+			return v13Envelope(t, v, &ConsensusMsg{Type: MsgTimeout, Payload: to})
+		}
+	}
+	msg := func(typ ConsensusMsgType, p interface{}) func(*ConsensusEngine) []byte {
+		return func(*ConsensusEngine) []byte { return v13Envelope(t, v, &ConsensusMsg{Type: typ, Payload: p}) }
+	}
+	raw := func(b []byte) func(*ConsensusEngine) []byte { return func(*ConsensusEngine) []byte { return b } }
+	valid := unhex(t, v.Messages["timeout"].Envelope)
+	// This node's own Timeout for the view (validator 0, its real key).
+	own := func(e *ConsensusEngine) []byte {
+		e.mu.Lock()
+		to := &TimeoutMessage{View: view, HighQC: e.roundState.LockedQC().Clone(), Sender: e.myIndex}
+		to.Signature = e.secretKey.Sign(e.timeoutSigningMessage(view)).Marshal()
+		e.mu.Unlock()
 		return v13Envelope(t, v, &ConsensusMsg{Type: MsgTimeout, Payload: to})
 	}
-	msg := func(typ ConsensusMsgType, p interface{}) []byte {
-		return v13Envelope(t, v, &ConsensusMsg{Type: typ, Payload: p})
+	badLeader := TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 2)}
+	type pre struct {
+		peer peer.ID
+		env  []byte
 	}
-	valid := unhex(t, v.Messages["timeout"].Envelope)
 	type step struct {
 		name     string
-		env      []byte
+		env      func(*ConsensusEngine) []byte
+		pre      []pre // sent first, answers not checked
 		notReady bool
-		slots    int // verify checks already in flight
-		want     byte
+		slots    int  // verify checks already in flight
+		main     byte // main's answer (c5b165d6)
+		want     byte // this branch's answer
+		ruling3  bool // changed by ruling (3)
+	}
+	same := func(name string, env func(*ConsensusEngine) []byte, ans byte) step {
+		return step{name: name, env: env, main: ans, want: ans}
 	}
 	steps := []step{
-		{name: "timeout valid", env: valid, want: 0},
-		{name: "timeout corrupted signature", env: unhex(t, v.Messages["timeout_corrupted_signature"].Envelope), want: 1},
-		{name: "timeout sender 0xFFFFFFFF", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), want: 1},
-		{name: "timeout sender 4 (set size)", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 4 }), want: 1},
-		{name: "timeout sender 0 (wrong key)", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0 }), want: 1},
-		{name: "timeout view 2^64-1", env: withView(valid, ^uint64(0)), want: 1},
-		{name: "timeout truncated", env: truncated(valid), want: 1},
-		{name: "timeout HighTC 2^64-1", env: timeoutWith(func(to *TimeoutMessage) {
+		same("timeout valid", raw(valid), 0),
+		same("timeout corrupted signature", raw(unhex(t, v.Messages["timeout_corrupted_signature"].Envelope)), 1),
+		same("timeout sender 0xFFFFFFFF", timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), 1),
+		same("timeout sender 4 (set size)", timeoutWith(func(to *TimeoutMessage) { to.Sender = 4 }), 1),
+		same("timeout sender 0 (wrong key)", timeoutWith(func(to *TimeoutMessage) { to.Sender = 0 }), 1),
+		same("timeout signature 95 bytes", timeoutWith(func(to *TimeoutMessage) { to.Signature = to.Signature[:95] }), 1),
+		same("timeout view 2^64-1", raw(withView(valid, ^uint64(0))), 1),
+		same("timeout truncated", raw(truncated(valid)), 1),
+		same("timeout HighTC 2^64-1", timeoutWith(func(to *TimeoutMessage) {
 			to.HighTC = &TimeoutCertificate{View: MaxCertView, AggregateSignature: sig, Signers: make([]bool, 4)}
-		}), want: 1},
-		{name: "timeout sender 0xFFFFFFFF, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), notReady: true, want: 1},
-		{name: "timeout valid, not ready", env: valid, notReady: true, want: 2},
-		{name: "timeout sender 0xFFFFFFFF, no verify slot", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), slots: consensusMsgVerifyInFlight, want: 1},
-		{name: "timeout valid, no verify slot", env: valid, slots: consensusMsgVerifyInFlight, want: 2},
-		{name: "vote voter 1", env: msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig}), want: 0},
-		{name: "vote voter 0xFFFFFFFF", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), want: 1},
-		{name: "vote voter 0xFFFFFFFF, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), notReady: true, want: 1},
-		{name: "commit vote voter 4", env: msg(MsgCommitVote, &CommitVote{View: view, Voter: 4, Signature: sig}), want: 1},
-		{name: "proposal proposer 0xFFFFFFFF", env: msg(MsgProposal, &Proposal{View: view, Proposer: 0xFFFFFFFF, Signature: sig, JustifyQC: qc(view - 1)}), want: 1},
-		{name: "proposal proposer 1", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view - 1)}), want: 0},
-		{name: "proposal justify = view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), want: 0}, // main: no view-bound check for a non-Timeout here
-		{name: "new view leader 0xFFFFFFFF", env: msg(MsgNewView, &NewViewMsg{View: view, Leader: 0xFFFFFFFF, Signature: sig, TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 2)}}), want: 1},
-		{name: "decide qc view != view", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view - 1)}), want: 0}, // main: as above
-		{name: "decide", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view)}), want: 0},
-		{name: "prepare qc width 3", env: msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: QuorumCertificate{View: view, AggregateSignature: sig, Signers: make([]bool, 3)}}), want: 1},
+		}), 1),
+		same("timeout own (this node's)", own, 0),
+		{name: "timeout duplicate, same peer", env: raw(valid), pre: []pre{{"A", valid}}, main: 2, want: 2},
+		{name: "timeout duplicate, other peer", env: raw(valid), pre: []pre{{"B", valid}}, main: 0, want: 0},
+		{name: "timeout sender 0xFFFFFFFF, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), notReady: true, main: 1, want: 1},
+		{name: "timeout valid, not ready", env: raw(valid), notReady: true, main: 2, want: 2},
+		{name: "timeout sender 0xFFFFFFFF, no verify slot", env: timeoutWith(func(to *TimeoutMessage) { to.Sender = 0xFFFFFFFF }), slots: consensusMsgVerifyInFlight, main: 1, want: 1},
+		{name: "timeout valid, no verify slot", env: raw(valid), slots: consensusMsgVerifyInFlight, main: 2, want: 2},
+		same("vote voter 1", msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig}), 0),
+		same("vote voter 0xFFFFFFFF", msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), 1),
+		same("vote signature 95 bytes", msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig[:95]}), 1),
+		{name: "vote voter 1, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 1, Signature: sig}), notReady: true, main: 2, want: 2},
+		{name: "vote voter 0xFFFFFFFF, not ready", env: msg(MsgVote, &Vote{View: view, Voter: 0xFFFFFFFF, Signature: sig}), notReady: true, main: 1, want: 1},
+		same("commit vote voter 4", msg(MsgCommitVote, &CommitVote{View: view, Voter: 4, Signature: sig}), 1),
+		same("proposal proposer 0xFFFFFFFF", msg(MsgProposal, &Proposal{View: view, Proposer: 0xFFFFFFFF, Signature: sig, JustifyQC: qc(view - 1)}), 1),
+		same("proposal proposer 1", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view - 1)}), 0),
+		same("proposal justify width 3", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qcW(view-1, 3)}), 1),
+		{name: "proposal justify = view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), main: 0, want: 1, ruling3: true},
+		{name: "proposal justify > view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view + 1)}), main: 0, want: 1, ruling3: true},
+		{name: "proposal justify = view, not ready", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), notReady: true, main: 2, want: 1, ruling3: true},
+		same("new view leader 0xFFFFFFFF", msg(MsgNewView, &NewViewMsg{View: view, Leader: 0xFFFFFFFF, Signature: sig, TimeoutCert: badLeader}), 1),
+		same("new view leader 1", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: badLeader}), 0),
+		same("new view TC width 3", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3), HighQC: qc(view - 2)}}), 1),
+		{name: "decide qc view != view", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view - 1)}), main: 0, want: 1, ruling3: true},
+		same("decide", msg(MsgDecide, &Decide{View: view, CommitQC: qc(view)}), 0),
+		same("prepare qc width 3", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qcW(view, 3)}), 1),
+		same("prepare qc", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qc(view)}), 0),
 	}
 	t0 := time.Unix(1_800_000_000, 0)
 	for _, st := range steps {
 		t.Run(st.name, func(t *testing.T) {
+			if st.ruling3 != (st.main != st.want) {
+				t.Fatalf("row marks ruling3 %v but main %d, want %d", st.ruling3, st.main, st.want)
+			}
 			s, e, _ := v13Service(t, v)
 			if e.p1SetHint.Load() == nil {
 				t.Fatal("not a profile-1 receiver")
+			}
+			env := st.env(e)
+			for _, p := range st.pre {
+				s.handleConsensusMsgAt(p.env, p.peer, t0)
 			}
 			for i := 0; i < st.slots; i++ {
 				s.consensusMsgVerifySlots <- struct{}{}
@@ -186,9 +233,99 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 				cancel()
 				s.ctx = ctx
 			}
-			if got := s.handleConsensusMsgAt(st.env, peer.ID("A"), t0); got != st.want {
-				t.Fatalf("answer %d, main answered %d", got, st.want)
+			if got := s.handleConsensusMsgAt(env, peer.ID("A"), t0.Add(time.Millisecond)); got != st.want {
+				t.Fatalf("answer %d, want %d (main answered %d)", got, st.want, st.main)
 			}
 		})
+	}
+}
+
+// Ruling (3): every kind goes through the rate limit, decode and the
+// stateless checks; only a well-formed non-Timeout is then dropped with 0,
+// without the committee lookup, a verify slot, BLS or the engine.
+func TestConsensusMsgNonTimeoutKinds(t *testing.T) {
+	v := loadV13(t)
+	view := ViewNumber(v.Messages["timeout"].View)
+	sig := make([]byte, 96)
+	sig[0] = 0xc0
+	qc := func(view ViewNumber) QuorumCertificate {
+		return QuorumCertificate{View: view, AggregateSignature: sig, Signers: make([]bool, 4)}
+	}
+	tc := func(view ViewNumber) *TimeoutCertificate {
+		return &TimeoutCertificate{View: view, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 1)}
+	}
+	if view < 3 {
+		t.Fatal("V13 view too low")
+	}
+	kinds := []struct {
+		name            string
+		typ             ConsensusMsgType
+		good, malformed interface{}
+	}{
+		{"proposal", MsgProposal,
+			&Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view - 1)},
+			&Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}},
+		{"vote", MsgVote,
+			&Vote{View: view, Voter: 1, Signature: sig},
+			&Vote{View: view, Voter: 1, Signature: sig, HighTC: tc(MaxCertView)}},
+		{"commit vote", MsgCommitVote,
+			&CommitVote{View: view, Voter: 1, Signature: sig},
+			&CommitVote{View: view, Voter: 1, Signature: sig, HighTC: tc(MaxCertView)}},
+		{"prepare qc", MsgPrepareQC,
+			&PrepareQCMsg{View: view, QC: qc(view)},
+			&PrepareQCMsg{View: view, QC: qc(MaxCertView)}},
+		{"new view", MsgNewView,
+			&NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: *tc(view - 1)},
+			&NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: *tc(MaxCertView)}},
+		{"decide", MsgDecide,
+			&Decide{View: view, CommitQC: qc(view)},
+			&Decide{View: view, CommitQC: qc(view - 1)}},
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	for _, k := range kinds {
+		t.Run(k.name, func(t *testing.T) {
+			good := v13Envelope(t, v, &ConsensusMsg{Type: k.typ, Payload: k.good})
+			bad := v13Envelope(t, v, &ConsensusMsg{Type: k.typ, Payload: k.malformed})
+			s, e, out := v13Service(t, v)
+			committee, verify := countConsensusMsgHooks(t)
+			// Every verify slot taken: a non-Timeout must not need one.
+			for i := 0; i < consensusMsgVerifyInFlight; i++ {
+				s.consensusMsgVerifySlots <- struct{}{}
+			}
+			before := e.CurrentView()
+			if got := s.handleConsensusMsgAt(good, "A", t0); got != consensusMsgTaken {
+				t.Fatalf("well-formed: answer %d, want 0", got)
+			}
+			if got := s.handleConsensusMsgAt(good, "A", t0.Add(time.Millisecond)); got != consensusMsgRateLimited {
+				t.Fatalf("over the rate limit: answer %d, want 2", got)
+			}
+			if got := s.handleConsensusMsgAt(bad, "B", t0); got != consensusMsgInvalid {
+				t.Fatalf("malformed: answer %d, want 1", got)
+			}
+			if got := s.handleConsensusMsgAt(bad, "B", t0.Add(time.Millisecond)); got != consensusMsgRateLimited {
+				t.Fatalf("malformed over the rate limit: answer %d, want 2", got)
+			}
+			if committee.Load() != 0 || verify.Load() != 0 {
+				t.Fatalf("committee %d verify %d", committee.Load(), verify.Load())
+			}
+			if len(s.consensusMsgVerifySlots) != consensusMsgVerifyInFlight || !s.consensusMsgSeen.empty() || e.CurrentView() != before {
+				t.Fatal("a non-Timeout touched a verify slot, the seen set or the engine")
+			}
+			noOutput(t, out)
+		})
+	}
+
+	// Kind-independent decode failures: 1.
+	valid := unhex(t, v.Messages["timeout"].Envelope)
+	unknownKind := append([]byte(nil), valid...)
+	unknownKind[h2V4HeaderSize] = 9
+	trailing := append(append([]byte(nil), valid...), 0)
+	trailingLen := append([]byte(nil), trailing...)
+	binary.LittleEndian.PutUint32(trailingLen[79:83], uint32(len(trailingLen)-h2V4HeaderSize))
+	for name, req := range map[string][]byte{"unknown kind byte": unknownKind, "trailing byte": trailing, "trailing byte, length adjusted": trailingLen} {
+		s, _, _ := v13Service(t, v)
+		if got := s.handleConsensusMsgAt(req, "A", t0); got != consensusMsgInvalid {
+			t.Fatalf("%s: answer %d, want 1", name, got)
+		}
 	}
 }
