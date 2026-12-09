@@ -41,8 +41,13 @@ block-number prefixes in `internal/blockchain*.go`), log fields, debug dumps
 (`lib/trie`, `lib/commitment`, `modules/state`) and the `cmd/` probe tools.
 `TestCheckTxFeeErrorTextIsHex` pins the RPC error text. A new explicit
 `String()` on a uint256 value would print decimal; use `.Hex()` or `.Dec()`
-deliberately (there is no in-tree type-checked guard: the sweep needs
-`golang.org/x/tools/go/packages`, which is only an indirect dependency).
+deliberately. `make uint256-sweep` (`scripts/uint256-sweep.sh`, ~3 s warm) is the
+type-checked guard: it fails on a new explicit `String` / `MarshalText` /
+`MarshalJSON` on a uint256 value in non-test code, and on any edit to a producer
+listed in `tools/uint256sweep/producers.txt` (the functions behind the
+`internal/rpcjsoncheck` interface allowlists; re-review, then
+`make uint256-sweep-update`). The tool is its own module (`tools/uint256sweep`),
+so `go.mod` gains no dependency.
 
 Log fields that carry a `*uint256.Int` straight into a logger are converted
 centrally, so they print as under v1.2.3 in every formatter:
