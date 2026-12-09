@@ -208,9 +208,11 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		}), 1),
 		same("timeout own (this node's)", own, 0),
 		// A HighQC (or a TC's HighQC) not below the view is valid (ruling b).
+		// Answer 0: current behaviour, not a standard rule.
 		same("timeout HighQC view = view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view) }), 0),
 		{name: "timeout HighQC width 3", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), main: 0, want: 1, ruled: "width"},
 		{name: "timeout HighQC width 3, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), notReady: true, main: 2, want: 2},
+		// Answer 0: current behaviour, not a standard rule.
 		same("timeout HighQC view > view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view + 5) }), 0),
 		same("timeout HighTC with HighQC view = TC view", timeoutWith(func(to *TimeoutMessage) {
 			to.HighTC = &TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 1)}

@@ -4,6 +4,26 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Unverified non-advancing TC recorded as highest TC (2026-12-09, fix in progress on fix/verify-tc-before-record)
+
+`processEmbeddedTC` (`internal/consensus/hotstuff/engine.go`, ~line 2047) calls `UpdateHighestTC` WITHOUT
+verification when the TC does not advance the view (`targetView <= currentView`); only the advancing path runs
+`verifySyncInfoTC`. `UpdateHighestTC` (`round_state.go`) keeps any TC with a higher view than the held one, so an
+unverified TC can become the highest TC. It is then re-sent (Timeout/proposal `HighTC` fields) and persisted as
+`EntryTC` (`engine.go` ~450, profile 1). No crash: `viewReportTCLocked` (`view_report_engine.go`) re-verifies the
+TC and its HighQC before serving it in a view report.
+
+State: in progress on branch fix/verify-tc-before-record (verify the TC before recording it).
+
+## Unnamed one-off hotstuff package test failure (2026-12-09)
+
+While developing branch fix/am42-signer-after-committee (commit 28029230), one plain
+`go test ./internal/consensus/hotstuff/` run exited 1. The output was truncated, so the failing test is unknown.
+It did not reproduce in 19 later runs with full output kept (5 on 28029230; 8 plain + 8 -race on ff0c4ceb, merged
+as 6eeb8ae8; outputs in /data/blockchain/gov5-work/tmp/am42signer-loop-ff0c4ceb/).
+
+Action on recurrence: keep the full output, name the test, and match it to this entry.
+
 ## Refused first start with N42_SEPARATE_VOTE_DB=1 leaves an unreferenced vote-store directory (2026-12-09)
 
 On a first start with `N42_SEPARATE_VOTE_DB=1`, `Service.openVoteStore` (`internal/consensus/hotstuff/vote_store.go`)
