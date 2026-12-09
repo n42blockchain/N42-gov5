@@ -99,13 +99,13 @@ func (e *ConsensusEngine) armAnchored(view ViewNumber, consecutiveTimeouts uint3
 	e.pacemaker.ResetForView(view, consecutiveTimeouts)
 }
 
-// armStartView arms the first view timer of a start that restores no
-// view: a fresh genesis start, or a restart whose persisted view is the
-// engine's initial view 1 (coordinator ruling on AM46 M1). Both arm
-// anchor + base_eff = anchor + timeout(0) from the current view, with
-// P = G on a fresh genesis (the genesis QC names no header held, P = 0,
-// and P <= G gives sP = 0 either way). A restart that restores a later
-// view re-arms in RestoreState. No-op when no anchor is wired.
+// armStartView arms the first view timer of a start (coordinator ruling on
+// AM46 M1): anchor + base_eff = anchor + timeout(0) from the current view,
+// with P = G on a fresh genesis (the genesis QC names no header held,
+// P = 0, and P <= G gives sP = 0 either way). The arm stands only for a
+// start with no journal and no raised start view. Every start with a
+// journal, a restart at view 1 included, re-arms in RestoreState with the
+// restored lock's parent time. No-op when no anchor is wired.
 func (e *ConsensusEngine) armStartView() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -167,9 +167,9 @@ func (s *Service) wireProfile1ViewTimer() {
 	}
 	ce.SetProfile1ViewTimer(g, iv, s.headerTime)
 	// The start arm (M1): NewPacemaker armed InitEngine time + base_eff,
-	// unanchored. recoverState then re-arms only when it restores a view
-	// above the initial one, so a fresh start and a restart at view 1 keep
-	// this arm.
+	// unanchored. recoverState then re-arms through RestoreState on every
+	// start with a journal (or a raised start view), so only a journal-less
+	// start at the initial view keeps this arm.
 	ce.armStartView()
 	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
 }
