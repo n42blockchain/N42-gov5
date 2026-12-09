@@ -9,8 +9,8 @@ import (
 )
 
 // AM46VectorsSHA256 pins the n42-rs AM46 vectors file this client checks
-// (n42-rs 62a56f961, crates/n42/h2-consensus/testdata/profile1/AM46).
-const AM46VectorsSHA256 = "f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0"
+// (n42-rs 6c1926c70, crates/n42/h2-consensus/testdata/profile1/AM46).
+const AM46VectorsSHA256 = "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba"
 
 // AM46Vectors is the AM46 vectors file as this client reads it.
 type AM46Vectors struct {

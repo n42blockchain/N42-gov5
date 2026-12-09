@@ -26,7 +26,7 @@ import (
 )
 
 // am46VectorsSHA256 is params.AM46VectorsSHA256 (a test constant there).
-const am46VectorsSHA256 = "f469f71212b0dbf13fccfee45cedff5a06f7606eb11eb995c221579f3b5d94c0"
+const am46VectorsSHA256 = "dc8b212599256d98e00266492a71af1add0102935229440203534fef921544ba"
 
 type am46Vectors struct {
 	Constants struct {
@@ -57,6 +57,7 @@ type am46Vectors struct {
 	} `json:"restart"`
 	UnanchoredArms []struct {
 		Arm               string `json:"arm"`
+		C                 uint32 `json:"c"`
 		BlockIntervalMs   uint64 `json:"blockIntervalMs"`
 		ParentTime        uint64 `json:"parentTime"`
 		NowMs             uint64 `json:"nowMs"`
@@ -79,7 +80,7 @@ func loadAM46(t *testing.T) *am46Vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.AnchorRows) != 16 || len(v.Restart) == 0 || len(v.UnanchoredArms) != 4 {
+	if len(v.AnchorRows) != 16 || len(v.Restart) == 0 || len(v.UnanchoredArms) != 5 {
 		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d restart, %d unanchored",
 			len(v.AnchorRows), len(v.Restart), len(v.UnanchoredArms))
 	}
@@ -179,17 +180,19 @@ func TestProfile1AM46ViewEntryByQCIsAnchored(t *testing.T) {
 	}
 }
 
-// TestProfile1AM46EntryOfTimedOutViewNotAnchored: a view this member
-// already timed out in (a restored E7a record) is entered at now +
-// base_eff, unanchored, also deep in back-off (c = 4 >= g = 2, where
-// timeout(c) = 24 s).
-func TestProfile1AM46EntryOfTimedOutViewNotAnchored(t *testing.T) {
-	v := loadAM46(t)
-	r := v.AnchorRows[0]
-	now, parent := time.UnixMilli(int64(r.EntryMs)), r.ParentTime
-	e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
+// am46TimedOutEntry: a view this member already timed out in (a restored
+// E7a record) is entered at now + base_eff, unanchored, whatever c is (the
+// vector row has c = 4 >= g = 2, where timeout(c) = 24 s), not at the
+// anchored deadline anchor + timeout(c).
+func am46TimedOutEntry(t *testing.T, v *am46Vectors, intervalMs, parentTime, nowMs uint64, c uint32, anchoredWouldBe uint64) {
+	t.Helper()
+	if c < v.Constants.G {
+		t.Fatalf("timed-out entry row c = %d does not reach back-off (g = %d)", c, v.Constants.G)
+	}
+	now, parent := time.UnixMilli(int64(nowMs)), parentTime
+	e, _ := am46Engine(t, v, intervalMs, &now, &parent)
 	e.mu.Lock()
-	e.roundState.consecutiveTimeouts = 4
+	e.roundState.consecutiveTimeouts = c
 	next := e.roundState.CurrentView() + 1
 	e.roundState.RecordTimeoutView(next)
 	before := time.Now()
@@ -198,7 +201,12 @@ func TestProfile1AM46EntryOfTimedOutViewNotAnchored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	am46CheckUnanchored(t, "timed-out view entry", e, before, r.DeadlineMs)
+	am46CheckUnanchored(t, "entry-into-timed-out-view", e, before, anchoredWouldBe)
+	// The anchored deadline the row rules out is anchor + timeout(c).
+	anchor := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, intervalMs, parentTime, nowMs)
+	if want := anchor + uint64(e.Pacemaker().TimeoutDuration(c).Milliseconds()); want != anchoredWouldBe {
+		t.Fatalf("anchoredWouldBeMs %d, anchor + timeout(c) = %d", anchoredWouldBe, want)
+	}
 }
 
 // TestProfile1AM46RestartArm: RestoreState arms anchor + base_eff with
@@ -234,8 +242,9 @@ func am46CheckUnanchored(t *testing.T, arm string, e *ConsensusEngine, before ti
 }
 
 // TestProfile1AM46UnanchoredArms: rearmBase (AM42 item 2), the announce (a)
-// re-arm, the return from catch-up (OnCaughtUp) and the weak-sync catch-up
-// arm after roundState.Timeout() stay now + base_eff, also in back-off.
+// re-arm, the return from catch-up (OnCaughtUp), the weak-sync catch-up
+// arm after roundState.Timeout() and the entry into a view already timed
+// out in stay now + base_eff, also in back-off.
 func TestProfile1AM46UnanchoredArms(t *testing.T) {
 	v := loadAM46(t)
 	for _, r := range v.UnanchoredArms {
@@ -262,6 +271,8 @@ func TestProfile1AM46UnanchoredArms(t *testing.T) {
 				t.Fatal(err)
 			}
 			am46CheckUnanchored(t, r.Arm, e, before, r.AnchoredWouldBeMs)
+		case "entry-into-timed-out-view":
+			am46TimedOutEntry(t, v, r.BlockIntervalMs, r.ParentTime, r.NowMs, r.C, r.AnchoredWouldBeMs)
 		case "catch-up-arm-after-timeout":
 			am46CatchUpArm(t, v, r.BlockIntervalMs, now, parent, r.AnchoredWouldBeMs)
 		default:
