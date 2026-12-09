@@ -1876,6 +1876,7 @@ func (s *Service) recoverEpochState() error {
 		aVals  []ValidatorInfo
 		aF     uint32
 		aOk    bool
+		sEpoch uint64
 		sVals  []ValidatorInfo
 		sF     uint32
 	)
@@ -1885,10 +1886,23 @@ func (s *Service) recoverEpochState() error {
 		if e1 != nil {
 			return e1
 		}
-		_, sVals, sF, e1 = LoadStagedEpoch(tx)
+		sEpoch, sVals, sF, e1 = LoadStagedEpoch(tx)
 		return e1
 	}); err != nil {
 		return fmt.Errorf("load persisted epoch state: %w", err)
+	}
+	// Profile 1 runs on the fixed genesis set (AM5): a persisted record
+	// that is not that set fails start-up before anything is restored. The
+	// record is not deleted or overwritten. No-op on other chains.
+	if aOk {
+		if err := ce.profile1PersistedSetError("active", aEpoch, aVals, aF); err != nil {
+			return err
+		}
+	}
+	if sVals != nil {
+		if err := ce.profile1PersistedSetError("staged", sEpoch, sVals, sF); err != nil {
+			return err
+		}
 	}
 	if aOk && len(aVals) > 0 {
 		ce.RestoreValidatorSet(aEpoch, aVals, aF)

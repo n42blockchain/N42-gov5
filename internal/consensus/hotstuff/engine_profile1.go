@@ -8,6 +8,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -28,7 +29,54 @@ var (
 	// must carry exactly ⌊(n - 1)/3⌋ + 1 entries (DecodeJC), so any other
 	// f would refuse every join (V14-1 JC amendment).
 	ErrProfile1FaultTolerance = errors.New("profile 1: fault tolerance is not (n-1)/3 of the validator set")
+	// ErrProfile1PersistedSet: a validator-set record persisted in the
+	// consensus store (active or staged epoch) is not the fixed genesis set
+	// of a profile-1 chain (AM5). Start-up refuses it; the record is left
+	// in place for the operator to inspect.
+	ErrProfile1PersistedSet = errors.New("profile 1: persisted validator set differs from the genesis validator set")
 )
+
+// profile1PersistedSetError compares a persisted validator-set record with
+// the fixed genesis set of a profile-1 chain and names the first
+// difference: the length, then per index the address and the BLS public
+// key, then f. nil on other chains and for an identical record.
+func (e *ConsensusEngine) profile1PersistedSetError(kind string, epoch uint64, validators []ValidatorInfo, f uint32) error {
+	e.mu.Lock()
+	set := e.p1Set
+	e.mu.Unlock()
+	if set == nil {
+		return nil
+	}
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s epoch %d record: %s", ErrProfile1PersistedSet, kind, epoch, fmt.Sprintf(format, args...))
+	}
+	if uint32(len(validators)) != set.Len() {
+		return fail("%d validators, genesis has %d", len(validators), set.Len())
+	}
+	for i, v := range validators {
+		idx := ValidatorIndex(i)
+		addr, _ := set.GetAddress(idx)
+		if v.Address != addr {
+			return fail("validator %d address %s, genesis has %s", i, v.Address.Hex(), addr.Hex())
+		}
+		pk, _ := set.GetPublicKey(idx)
+		if got, want := publicKeyBytes(v.PublicKey), publicKeyBytes(pk); !bytes.Equal(got, want) {
+			return fail("validator %d BLS key %x, genesis has %x", i, got, want)
+		}
+	}
+	if f != set.FaultTolerance() {
+		return fail("f %d, genesis has %d", f, set.FaultTolerance())
+	}
+	return nil
+}
+
+// publicKeyBytes is the serialized key, nil for a missing key.
+func publicKeyBytes(pk interface{ Marshal() []byte }) []byte {
+	if pk == nil {
+		return nil
+	}
+	return pk.Marshal()
+}
 
 // checkProfile1FaultTolerance refuses a profile-1 set whose f is not
 // ⌊(n - 1)/3⌋.
