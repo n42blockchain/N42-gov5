@@ -259,7 +259,8 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	baseTimeout, maxTimeout := h.config.BaseTimeout, h.config.MaxTimeout
 	if h.chainConfig.IsProfile1() {
 		baseTimeout, maxTimeout = h.chainConfig.HotStuffTimeoutsMs()
-		log.Info("HotStuff Profile-1 view timer", profile1TimerRecord(h.chainConfig)...)
+		// The AM45 item 5 start record is logged by Service.Start once the
+		// AM46 anchor is wired (wireProfile1ViewTimer).
 	}
 	h.engine = NewConsensusEngineWithEpochManager(
 		engineIndex,
@@ -1335,8 +1336,9 @@ func verifySlotNumber(cfg *params.ChainConfig, header *block.Header) error {
 
 // profile1TimerRecord is the AM45 item 5 start record of a profile-1
 // chain: the genesis timers, I, and the effective timers (AM46 values),
-// plus viewTimerAnchor = "slot" when I > 0 (AM46 item 3).
-func profile1TimerRecord(c *params.ChainConfig) []interface{} {
+// plus, when I > 0, viewTimerAnchor (AM46 item 3): "slot" when the anchor
+// is wired, "entry" when it could not be (timers then run from entry).
+func profile1TimerRecord(c *params.ChainConfig, anchored bool) []interface{} {
 	base, maxT := c.HotStuffTimeoutsMs()
 	rec := []interface{}{
 		"genesisBaseTimeoutMs", c.HotStuff.BaseTimeoutMs,
@@ -1345,7 +1347,11 @@ func profile1TimerRecord(c *params.ChainConfig) []interface{} {
 		"baseTimeoutMs", base, "maxTimeoutMs", maxT,
 	}
 	if c.HotStuff.BlockIntervalMs > 0 {
-		rec = append(rec, "viewTimerAnchor", "slot")
+		anchor := "entry"
+		if anchored {
+			anchor = "slot"
+		}
+		rec = append(rec, "viewTimerAnchor", anchor)
 	}
 	return rec
 }

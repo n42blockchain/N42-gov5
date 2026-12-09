@@ -10,12 +10,13 @@ import (
 )
 
 // TestProfile1AM46StartRecord: the AM45 item 5 record keeps its five fields
-// with the AM46 values and adds viewTimerAnchor = "slot" when I > 0.
+// with the AM46 values and adds, when I > 0, viewTimerAnchor = "slot" if
+// the anchor is wired and "entry" if it is not.
 func TestProfile1AM46StartRecord(t *testing.T) {
 	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
 		BlockIntervalMs: 8000, BaseTimeoutMs: 6000, MaxTimeoutMs: 30000,
 	}}
-	rec := profile1TimerRecord(cfg)
+	rec := profile1TimerRecord(cfg, true)
 	got := map[string]interface{}{}
 	for i := 0; i+1 < len(rec); i += 2 {
 		got[rec[i].(string)] = rec[i+1]
@@ -32,9 +33,20 @@ func TestProfile1AM46StartRecord(t *testing.T) {
 			t.Errorf("%s = %v, want %v", k, got[k], w)
 		}
 	}
+	anchorOf := func(r []interface{}) (interface{}, bool) {
+		for i := 0; i+1 < len(r); i += 2 {
+			if r[i] == "viewTimerAnchor" {
+				return r[i+1], true
+			}
+		}
+		return nil, false
+	}
+	if a, _ := anchorOf(profile1TimerRecord(cfg, false)); a != "entry" {
+		t.Fatalf("unwired anchor recorded as %v, want entry", a)
+	}
 	cfg.HotStuff.BlockIntervalMs = 0
 	if _, ok := func() (interface{}, bool) {
-		r := profile1TimerRecord(cfg)
+		r := profile1TimerRecord(cfg, false)
 		for i := 0; i+1 < len(r); i += 2 {
 			if r[i] == "viewTimerAnchor" {
 				return r[i+1], true

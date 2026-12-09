@@ -354,6 +354,20 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 	if h2.Engine().p1Timer != nil {
 		t.Fatal("timer wired without a profile-1 interval")
 	}
+
+	// Profile 1 with I > 0 but no genesis header stored, or no database:
+	// not wired, and the start record says "entry".
+	for _, noDB := range []bool{false, true} {
+		s3, h3 := newTestServiceWithDB(t, setup)
+		h3.chainConfig = h.chainConfig
+		if noDB {
+			s3.db = nil
+		}
+		s3.wireProfile1ViewTimer()
+		if h3.Engine().profile1ViewTimerAnchored() {
+			t.Fatalf("timer wired without a genesis header (no db: %v)", noDB)
+		}
+	}
 }
 
 // TestProfile1AM46AnchoredDeadlineIsMonotonic: on the real clock the

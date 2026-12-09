@@ -46,6 +46,13 @@ func (e *ConsensusEngine) SetProfile1ViewTimer(genesis, intervalMs uint64, heade
 	e.p1Timer = &profile1ViewTimer{genesis: genesis, intervalMs: intervalMs, headerTime: headerTime}
 }
 
+// profile1ViewTimerAnchored reports whether the AM46 anchor is wired.
+func (e *ConsensusEngine) profile1ViewTimerAnchored() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.p1Timer != nil
+}
+
 // viewAnchor returns the AM46 anchor for entering a view now, and false
 // when no anchor applies (the arm then runs from now). The highQC is the
 // lock: the QC the profile-1 leader extends (proposal.go). The anchor is
@@ -113,7 +120,15 @@ func (e *ConsensusEngine) resetPacemakerOnEntry(view ViewNumber) {
 // genesis that cannot be read leaves the timer unanchored (logged).
 func (s *Service) wireProfile1ViewTimer() {
 	ce := s.engine.Engine()
-	if ce == nil || s.db == nil || s.engine.chainConfig == nil || !s.engine.chainConfig.IsProfile1() {
+	cfg := s.engine.chainConfig
+	if ce == nil || cfg == nil || !cfg.IsProfile1() || cfg.HotStuff == nil {
+		return
+	}
+	// The AM45 item 5 start record, with the anchor state actually wired.
+	defer func() {
+		log.Info("HotStuff Profile-1 view timer", profile1TimerRecord(cfg, ce.profile1ViewTimerAnchored())...)
+	}()
+	if s.db == nil {
 		return
 	}
 	iv := s.engine.chainConfig.Profile1SlotMs()
