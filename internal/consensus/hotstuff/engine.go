@@ -2207,8 +2207,9 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	currentView := e.roundState.CurrentView()
 	targetView := e.viewAfterTC(tc.View)
 	if targetView <= currentView {
-		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
-			return nil // not higher: UpdateHighestTC would ignore it
+		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View &&
+			tc.HighQC.View <= e.roundState.LockedQC().View {
+			return nil // not higher, and its HighQC is not above the lock: nothing to adopt
 		}
 	}
 	// Verify the TC and its embedded high_qc, then the carrier, before
@@ -2224,13 +2225,14 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 		return nil
 	}
 
-	// Nothing to gain if the TC doesn't move us forward. Still record it (if
-	// higher than what we hold) so we keep re-propagating the freshest TC;
-	// it verified above: the highest TC is re-sent as HighTC and journalled
-	// as EntryTC, and an unverified certificate is neither.
+	// A stale TC moves no view by itself (AM48 1.3). It is still recorded
+	// (if higher than what we hold) so we keep re-propagating the freshest
+	// TC; it verified above: the highest TC is re-sent as HighTC and
+	// journalled as EntryTC, and an unverified certificate is neither. Its
+	// HighQC is a 1.2 source (adoptQC): in place at or below the view,
+	// qc.view + 1 above it.
 	if targetView <= currentView {
-		e.roundState.UpdateHighestTC(tc)
-		return nil
+		return e.syncInfoTCJump(tc)
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",

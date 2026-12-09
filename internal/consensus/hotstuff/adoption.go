@@ -29,14 +29,10 @@ type adoptSrc struct {
 	// TODO(AM48 B+): the B+ hold decides this case; until B+ lands the
 	// existing behaviour of each path stays.
 	jumpOnEqual bool
-	// lockOnly keeps the path's existing lock-only raise: the QC never
-	// moves the view (a stale TC's HighQC).
-	lockOnly bool
 	// qcEntry marks a QC-based entry: the QC becomes the V14-1 entry
 	// certificate and the consecutive-timeout count c resets (AM33).
 	qcEntry bool
-	// tc is set when the QC is a TC's HighQC and the TC is the entry
-	// certificate; the TC enters viewAfterTC(tc.View).
+	// tc is set when the QC is a TC's HighQC (AM48 1.3).
 	tc *TimeoutCertificate
 	// countTC bumps n42_tc_formed_total on a TC entry.
 	countTC bool
@@ -57,23 +53,29 @@ type adoptSrc struct {
 //     otherwise as entersOnEqual says (then V + 1);
 //   - qc.view > V: the node enters qc.view + 1.
 //
-// A TC (src.tc) enters viewAfterTC(tc.view) when that is above V. It
-// reports whether the view moved. Caller must hold e.mu.
+// A TC (src.tc, qc its HighQC) is AM48 1.3: with VAT = viewAfterTC(tc.view)
+// it enters T = max(VAT, qc.view + 1), but only when VAT > V; the entry is
+// a QC entry (entry QC kept, c reset) only when qc.view + 1 > VAT strictly,
+// otherwise the TC is the entry certificate and c is kept. A stale TC
+// (VAT <= V) moves no view by itself: its HighQC is a 1.2 source carried
+// at VAT. It reports whether the view moved. Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
 	if qc == nil {
 		return false, nil
 	}
 	v := e.roundState.CurrentView()
 	if src.tc != nil {
-		if vat := e.viewAfterTC(src.tc.View); vat > v {
-			return e.enterAdopted(qc, vat, src)
+		vat := e.viewAfterTC(src.tc.View)
+		if vat > v {
+			target := vat
+			if qc.View+1 > vat { // the TC is won by its HighQC (strictly)
+				target = qc.View + 1
+				src.qcEntry, src.syncRequired = true, true
+			}
+			return e.enterAdopted(qc, target, src)
 		}
 		e.roundState.UpdateHighestTC(src.tc)
-		src.lockOnly = true
-	}
-	if src.lockOnly {
-		e.raiseLockInPlace(qc, src)
-		return false, nil
+		src.tc, src.countTC, src.carrierView = nil, false, vat
 	}
 	// A 1.2 entry is a QC entry (c resets, AM48 1.6) unless the QC is a
 	// Decide's, whose commit resets c itself.
