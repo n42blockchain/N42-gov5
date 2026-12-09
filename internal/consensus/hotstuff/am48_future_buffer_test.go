@@ -106,3 +106,22 @@ func TestAM48_FutureBufferUnknownSetBucketNeverEvictsVerified(t *testing.T) {
 		t.Fatalf("buffer holds %d, above the bound %d", n, MaxFutureMessages+MaxFutureUnverified)
 	}
 }
+
+// A byte-identical copy is dropped before any check, also in the
+// unknown-set bucket, which has no other dedup (second review, finding 4).
+func TestAM48_FutureBufferByteIdenticalDroppedBeforeCheck(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.mu.Lock()
+	e.epochManager = NewEpochManagerWithLength(setup.vs, 10)
+	e.mu.Unlock()
+	v := &Vote{View: 25, BlockHash: types.Hash{0x91}, Voter: 1, Signature: []byte{1, 2, 3}}
+	for i := 0; i < 5; i++ {
+		fbSendVote(t, e, v)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if n := len(e.futureMsgBuffer); n != 1 {
+		t.Fatalf("buffered %d byte-identical copies, want 1", n)
+	}
+}

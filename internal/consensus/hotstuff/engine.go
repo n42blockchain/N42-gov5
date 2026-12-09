@@ -809,6 +809,9 @@ type futureMsg struct {
 	// envelope binding) checked against the exact set of view.
 	verified bool
 	msg      ConsensusMsg
+	// raw is msg's wire encoding (nil if it did not encode), for the
+	// byte-identical dedup in bufferFutureMsg.
+	raw []byte
 }
 
 // futureMsgSetLocked is the validator set of view when this node knows it
@@ -880,6 +883,21 @@ func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *
 // here, goes to a separate bucket (MaxFutureUnverified, the lowest view
 // evicted) that never evicts a verified message. Caller must hold e.mu.
 func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
+	// A byte-identical copy of a buffered message is dropped first, before
+	// any signature or certificate check: the same bytes get the same
+	// verdict, so a replay costs no crypto and cannot poison the check.
+	raw, encErr := EncodeConsensusMsg(&msg)
+	if encErr != nil {
+		raw = nil
+	}
+	if raw != nil {
+		for _, fm := range e.futureMsgBuffer {
+			if fm.view == view && fm.msg.Type == msg.Type && bytes.Equal(fm.raw, raw) {
+				log.Debug("hotstuff: future message dropped, byte-identical duplicate", "type", msg.Type, "view", view)
+				return
+			}
+		}
+	}
 	vs := e.futureMsgSetLocked(view)
 	var (
 		sender          ValidatorIndex
@@ -893,7 +911,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		}
 	}
 	verified := checked && passed
-	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg}
+	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw}
 	if !verified {
 		e.appendFutureMsg(entry, func(fm futureMsg) bool { return !fm.verified }, MaxFutureUnverified)
 		return
@@ -903,13 +921,12 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 	// view, sender, hash) leaves out unsigned fields (JustifyQC, the
 	// PrepareQC, TxRootHash, HighQC, HighTC), so a tampered copy that
 	// arrives first must not shut out the genuine one: up to
-	// maxFutureCopiesPerKey copies per key are kept, a byte-identical copy
-	// is always dropped, and a further copy is dropped. At the cap the
+	// maxFutureCopiesPerKey copies per key are kept (byte-identical copies
+	// were dropped above), and a further copy is dropped. At the cap the
 	// victim is the sender's highest-view entry, a non-Proposal one on a
 	// tie; a buffered Proposal is never evicted by another message of the
 	// sender at the same view.
 	hash := futureMsgHash(msg)
-	var encoded []byte
 	held, highIdx, copies := 0, -1, 0
 	for i, fm := range e.futureMsgBuffer {
 		if !fm.verified || fm.sender != sender {
@@ -917,11 +934,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		}
 		if fm.view == view && fm.msg.Type == msg.Type && futureMsgHash(fm.msg) == hash {
 			copies++
-			if encoded == nil {
-				encoded, _ = EncodeConsensusMsg(&msg)
-			}
-			other, err := EncodeConsensusMsg(&fm.msg)
-			if copies >= maxFutureCopiesPerKey || (err == nil && encoded != nil && bytes.Equal(other, encoded)) {
+			if copies >= maxFutureCopiesPerKey {
 				log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
 				return
 			}
