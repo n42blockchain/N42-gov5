@@ -231,3 +231,46 @@ func TestProfile1PersistedSetNilKeyBothSides(t *testing.T) {
 		}
 	}
 }
+
+// TestFixedSetRestoreActiveSetRefusesDifferingSet: with the set pinned
+// (profile 1) RestoreActiveSet and RestoreValidatorSet refuse a differing
+// set with ErrProfile1PersistedSet and change nothing; an identical set
+// changes nothing either, not even the epoch.
+func TestFixedSetRestoreActiveSetRefusesDifferingSet(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	em := NewEpochManagerWithLength(setup.vs, 10)
+	em.SetFixedSet()
+	bad := cloneValidators(setup.validators)
+	bad[0], bad[1] = bad[1], bad[0]
+	if err := em.RestoreActiveSet(7, bad, setup.f); !errors.Is(err, ErrProfile1PersistedSet) {
+		t.Fatalf("differing set: %v, want ErrProfile1PersistedSet", err)
+	}
+	if err := em.RestoreActiveSet(7, cloneValidators(setup.validators[:3]), 0); !errors.Is(err, ErrProfile1PersistedSet) {
+		t.Fatalf("shorter set: %v, want ErrProfile1PersistedSet", err)
+	}
+	if em.CurrentValidatorSet() != setup.vs || em.CurrentEpoch() != 0 || em.prevSet != nil {
+		t.Fatal("a refused restore changed the epoch manager")
+	}
+	if err := em.RestoreActiveSet(1<<40, cloneValidators(setup.validators), setup.f); err != nil {
+		t.Fatalf("identical set: %v", err)
+	}
+	if em.CurrentValidatorSet() != setup.vs || em.CurrentEpoch() != 0 {
+		t.Fatal("an identical restore changed the pinned set or the epoch")
+	}
+
+	e, _ := newTestEngine(t, setup, 0)
+	e.SetSelfAddress(setup.validators[0].Address)
+	e.epochManager.SetFixedSet()
+	if err := e.RestoreValidatorSet(3, bad, setup.f); !errors.Is(err, ErrProfile1PersistedSet) {
+		t.Fatalf("engine restore: %v, want ErrProfile1PersistedSet", err)
+	}
+	if e.myIndex != 0 || e.removed || e.validatorSet() != setup.vs {
+		t.Fatal("a refused engine restore changed the own index or the set")
+	}
+
+	// Without the pin the restore replaces the set as before.
+	free := NewEpochManagerWithLength(setup.vs, 10)
+	if err := free.RestoreActiveSet(7, bad, setup.f); err != nil || free.CurrentEpoch() != 7 {
+		t.Fatalf("unpinned restore: err %v epoch %d", err, free.CurrentEpoch())
+	}
+}
