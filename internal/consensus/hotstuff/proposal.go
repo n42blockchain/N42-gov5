@@ -297,23 +297,24 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 	return nil
 }
 
-// jumpToRejectedProposalQC is rule A for the justify QC of a proposal
-// refused by refuseMalformedProposal: the QC is treated as a standalone QC
-// from a Timeout or NewView. When qc.view > the current view and the QC
-// verifies against the committee that governs it (verifyJumpQC, either
-// domain, as a Timeout's or NewView's high QC), it enters qc.view + 1
-// through qcViewJump (AM38 item 1), the routine those QCs use. A QC at or
-// below the current view, or one that does not verify, is ignored: the
-// refused proposal never makes a lock-only update, and never moves the view
-// (AM48: a QC at or below the view does not). The equal case matters: the
-// public PrepareQC(v) wrapped by anyone in a proposal for v with justify v
-// must not pull a node in v's commit round to v+1 (resetting the
-// consecutive-timeout count and abandoning the round). The stateless ingress drops
-// (the consensus topic validator's Reject, processConsensusMsg) discard
-// the whole message, this QC included, before the engine. Caller must
-// hold e.mu.
+// jumpToRejectedProposalQC is rule A (as amended by AM48, n42-52
+// 2026-12-09) for the justify QC of a proposal refused by
+// refuseMalformedProposal: once the QC verifies against the committee
+// that governs it (verifyJumpQC, either domain, as a Timeout's or
+// NewView's high QC) it goes through adoptQC like a standalone QC. Above
+// the current view it enters qc.view + 1. At or below the view it raises
+// the lock in place when above it, with no view move and c kept: the
+// carrier is for a view <= the QC's, so a QC of the current view is
+// raised in place (AM48 1.2). The equal case matters: the public
+// PrepareQC(v) wrapped by anyone in a proposal for v with justify v must
+// not pull a node in v's commit round to v+1 (resetting the
+// consecutive-timeout count and abandoning the round). A QC that does not
+// verify is ignored. The stateless ingress drops (the consensus topic
+// validator's Reject, processConsensusMsg) discard the whole message, this
+// QC included, before the engine. Caller must hold e.mu.
 func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate, proposalView ViewNumber) error {
-	if qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.View <= e.roundState.CurrentView() {
+	if qc == nil || qc.View == 0 || !certViewValid(qc.View) ||
+		(qc.View <= e.roundState.CurrentView() && qc.View <= e.roundState.LockedQC().View) {
 		return nil
 	}
 	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
