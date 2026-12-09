@@ -584,7 +584,7 @@ func deferredSenderTx(number uint64, from types.Address, t *transaction.Transact
 // decidable without execution.
 func deferredSenderCovers(number uint64, from types.Address, cost, balance *uint256.Int) error {
 	if cost.Gt(balance) {
-		return fmt.Errorf("deferred execution: block %d sender %x worst-case cost %s exceeds balance %s", number, from[:4], cost.String(), balance.String())
+		return fmt.Errorf("deferred execution: block %d sender %x worst-case cost %s exceeds balance %s", number, from[:4], cost.Hex(), balance.Hex())
 	}
 	return nil
 }

@@ -265,7 +265,7 @@ func (r *Reward) buildRewards(tx kv.RwTx, number *uint256.Int, setRewards bool) 
 		rewardMap[addr] = payAmount
 
 		if setRewards {
-			log.Debug("🔨 set account reward unpaid", "addr", addr, "non-pay amount", unpayAmount.Uint64(), "pay amount", payAmount.Uint64(), "number", currentNr.String())
+			log.Debug("🔨 set account reward unpaid", "addr", addr, "non-pay amount", unpayAmount.Uint64(), "pay amount", payAmount.Uint64(), "number", currentNr.Hex())
 			if err := r.setAccountRewardUnpaid(tx, addr, unpayAmount); err != nil {
 				return nil, err
 			}

@@ -142,7 +142,7 @@ func main() {
 			accBad++
 			if accBad <= 5 {
 				fmt.Printf("  ACC BAD %x: snap(n=%d bal=%s ch=%x) reth(n=%d bal=%s ch=%x)\n",
-					addr[:6], a.Nonce, a.Balance.String(), a.CodeHash[:6], rn, rb.String(), rch[:6])
+					addr[:6], a.Nonce, a.Balance.Hex(), a.CodeHash[:6], rn, rb.Hex(), rch[:6])
 			}
 		}
 		accChecked++

@@ -72,7 +72,7 @@ func main() {
 		}
 		empty := account.IsEmptyCodeHash(acc.CodeHash)
 		fmt.Printf("addr %s: nonce=%d balance=%s codeHash=%s emptyCode=%v\n",
-			*addr, acc.Nonce, acc.Balance.String(), hex.EncodeToString(acc.CodeHash[:]), empty)
+			*addr, acc.Nonce, acc.Balance.Hex(), hex.EncodeToString(acc.CodeHash[:]), empty)
 		if !empty {
 			code, cerr := tx.GetOne("Code", acc.CodeHash[:])
 			if cerr != nil {

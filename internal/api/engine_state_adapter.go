@@ -1028,7 +1028,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			ch := ibs.GetCodeHash(a)
 			csz := ibs.GetCodeSize(a)
 			log.Warn("DUMPSTATE", "block", blockNum, "addr", fmt.Sprintf("%x", a),
-				"balance", bal.String(), "nonce", non, "codeHash", ch.Hex(), "codeSize", csz)
+				"balance", bal.Hex(), "nonce", non, "codeHash", ch.Hex(), "codeSize", csz)
 			for _, slotHex := range strings.Split(os.Getenv("N42_DUMP_SLOTS"), ",") {
 				slotHex = strings.TrimSpace(strings.TrimPrefix(slotHex, "0x"))
 				if len(slotHex) == 0 {

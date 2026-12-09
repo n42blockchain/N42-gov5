@@ -309,7 +309,7 @@ func runDiag(args []string) {
 			} else {
 				var a account.StateAccount
 				if err := a.DecodeForStorage(e.OldValue); err == nil {
-					oldS = fmt.Sprintf("n=%d b=%s ch=%x", a.Nonce, a.Balance.String(), a.CodeHash[:4])
+					oldS = fmt.Sprintf("n=%d b=%s ch=%x", a.Nonce, a.Balance.Hex(), a.CodeHash[:4])
 				} else {
 					oldS = fmt.Sprintf("len=%d undecodable", len(e.OldValue))
 				}
@@ -319,7 +319,7 @@ func runDiag(args []string) {
 			} else {
 				var a account.StateAccount
 				if err := a.DecodeForStorage(e.NewValue); err == nil {
-					newS = fmt.Sprintf("n=%d b=%s ch=%x", a.Nonce, a.Balance.String(), a.CodeHash[:4])
+					newS = fmt.Sprintf("n=%d b=%s ch=%x", a.Nonce, a.Balance.Hex(), a.CodeHash[:4])
 				} else {
 					newS = fmt.Sprintf("len=%d undecodable", len(e.NewValue))
 				}

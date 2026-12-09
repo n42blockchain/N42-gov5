@@ -187,7 +187,7 @@ func (p *StateProcessor) Process(b *block.Block, ibs *state.IntraBlockState, sta
 			hints = p.bc.senderHints
 		}
 		if _, err := verifyBlockSendersHinted(signer, b.Transactions(), hints); err != nil {
-			return nil, nil, nil, 0, fmt.Errorf("block %s: %w", concreteHeader.Number.String(), err)
+			return nil, nil, nil, 0, fmt.Errorf("block %s: %w", concreteHeader.Number.Hex(), err)
 		}
 		// First pass: senders the pool already recovered at admission. Second
 		// pass: whatever the pool did not have recovers on the worker pool,

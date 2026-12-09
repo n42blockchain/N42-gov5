@@ -103,7 +103,7 @@ func verifyAccounts(tx kv.Tx, table string, seg *snapshotreader.Segment, limit u
 			fatal("account %x: nonce %d != %d", k, got.Nonce, nonce)
 		}
 		if got.Balance.Cmp(&balance) != 0 {
-			fatal("account %x: balance %s != %s", k, got.Balance.String(), balance.String())
+			fatal("account %x: balance %s != %s", k, got.Balance.Hex(), balance.Hex())
 		}
 		wantHash := emptyCodeHash
 		if hasCode {

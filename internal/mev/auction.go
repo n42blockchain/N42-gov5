@@ -74,8 +74,8 @@ func (a *Auction) CompareAndSelect(localValue *uint256.Int, relayBid *BuilderBid
 	// Check minimum bid threshold first.
 	if relayBid.Value.Cmp(a.minBidWei) < 0 {
 		a.logger.Debug("relay bid below minimum threshold",
-			zap.String("bid_value", relayBid.Value.String()),
-			zap.String("min_bid", a.minBidWei.String()),
+			zap.String("bid_value", relayBid.Value.Hex()),
+			zap.String("min_bid", a.minBidWei.Hex()),
 		)
 		return false
 	}
@@ -83,15 +83,15 @@ func (a *Auction) CompareAndSelect(localValue *uint256.Int, relayBid *BuilderBid
 	// Relay bid must strictly exceed local block value.
 	if relayBid.Value.Cmp(localValue) <= 0 {
 		a.logger.Debug("local block value >= relay bid, using local block",
-			zap.String("local_value", localValue.String()),
-			zap.String("relay_value", relayBid.Value.String()),
+			zap.String("local_value", localValue.Hex()),
+			zap.String("relay_value", relayBid.Value.Hex()),
 		)
 		return false
 	}
 
 	a.logger.Info("relay bid wins auction",
-		zap.String("local_value", localValue.String()),
-		zap.String("relay_value", relayBid.Value.String()),
+		zap.String("local_value", localValue.Hex()),
+		zap.String("relay_value", relayBid.Value.Hex()),
 		zap.String("relay", relayBid.RelayURL),
 	)
 	return true

@@ -1185,8 +1185,8 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 								}
 								if dirtyAcct.Nonce != psAcct.Nonce || dirtyAcct.Balance.Cmp(&psAcct.Balance) != 0 || dirtyAcct.CodeHash != psAcct.CodeHash {
 									diff += fmt.Sprintf("\n  %x: dirty(n=%d b=%s ch=%x) ps(n=%d b=%s ch=%x)",
-										addr[:4], dirtyAcct.Nonce, dirtyAcct.Balance.String(), dirtyAcct.CodeHash[:4],
-										psAcct.Nonce, psAcct.Balance.String(), psAcct.CodeHash[:4])
+										addr[:4], dirtyAcct.Nonce, dirtyAcct.Balance.Hex(), dirtyAcct.CodeHash[:4],
+										psAcct.Nonce, psAcct.Balance.Hex(), psAcct.CodeHash[:4])
 								}
 							}
 							_ = stor

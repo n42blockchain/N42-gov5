@@ -824,7 +824,7 @@ func formatUint256(v *uint256.Int) string {
 	if v == nil {
 		return "<nil>"
 	}
-	return v.String()
+	return v.Hex()
 }
 
 // toWordSize returns the ceiled word size required for init code payment calculation.

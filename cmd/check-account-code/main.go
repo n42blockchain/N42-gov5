@@ -67,7 +67,7 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("account %x:\n", addr)
-	fmt.Printf("  balance: %s\n", a.Balance.String())
+	fmt.Printf("  balance: %s\n", a.Balance.Hex())
 	fmt.Printf("  nonce:   %d\n", a.Nonce)
 	fmt.Printf("  codeHash: %x\n", a.CodeHash)
 	if bytes.Equal(a.CodeHash[:], emptyCodeHash) {

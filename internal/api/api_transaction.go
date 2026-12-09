@@ -534,7 +534,7 @@ func checkTxFee(gasPrice uint256.Int, ceiling uint64) error {
 	}
 	maxGasPrice := uint256.NewInt(ceiling)
 	if gasPrice.Cmp(maxGasPrice) > 0 {
-		return fmt.Errorf("gas price %s exceeds maximum allowed %s", gasPrice.String(), maxGasPrice.String())
+		return fmt.Errorf("gas price %s exceeds maximum allowed %s", gasPrice.Hex(), maxGasPrice.Hex())
 	}
 	return nil
 }

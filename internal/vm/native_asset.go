@@ -456,7 +456,7 @@ func (evm *EVM) shadowUSDTTransfer(c *Contract, input []byte, p *usdtPlan) ([]by
 		countNativeAsset(&NativeAssetCounters.ShadowMatched)
 	} else if n := NativeAssetCounters.ShadowMismatch.Add(1); n <= 20 {
 		log.Warn("Native asset shadow mismatch", "block", evm.context.BlockNumber,
-			"tx", evm.txContext.TxHash, "sender", p.sender, "to", p.to, "amount", p.amount.String(), "diff", diff)
+			"tx", evm.txContext.TxHash, "sender", p.sender, "to", p.to, "amount", p.amount.Hex(), "diff", diff)
 	}
 	return ret, err
 }
@@ -526,7 +526,7 @@ func (r *nativeAssetRecorder) diff(o *nativeAssetRecorder) string {
 	for i := range r.writes {
 		if r.writes[i] != o.writes[i] {
 			return fmt.Sprintf("write %d: native %x=%s interpreter %x=%s", i,
-				r.writes[i].slot, r.writes[i].value.String(), o.writes[i].slot, o.writes[i].value.String())
+				r.writes[i].slot, r.writes[i].value.Hex(), o.writes[i].slot, o.writes[i].value.Hex())
 		}
 	}
 	if len(r.refunds) != len(o.refunds) {
