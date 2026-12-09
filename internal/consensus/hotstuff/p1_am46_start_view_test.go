@@ -102,6 +102,9 @@ func TestProfile1AM46StartArmFromService(t *testing.T) {
 		h.chainConfig = &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
 			BlockIntervalMs: iv, BaseTimeoutMs: 6000, MaxTimeoutMs: 30000,
 		}}
+		// As InitEngine does on a profile-1 chain: start-up refuses a
+		// profile-1 config without the genesis set in the engine.
+		h.Engine().SetProfile1(setup.vs)
 		genesis := &block.Header{Number: uint256.NewInt(0), Difficulty: uint256.NewInt(0), Time: g}
 		if err := s.db.Update(context.Background(), func(tx kv.RwTx) error {
 			rawdb.WriteHeader(tx, genesis)
