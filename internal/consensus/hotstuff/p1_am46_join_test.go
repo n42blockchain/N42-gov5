@@ -1,0 +1,103 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM46 and the weak-sync join (coordinator ruling on n42-26's gap 2): a
+// member that enters view v on f + 1 Timeouts and signs its own
+// Timeout(v) on joining arms now + base_eff, unanchored.
+
+package hotstuff
+
+import (
+	"testing"
+	"time"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/params"
+)
+
+// am46OwnTimeouts returns the views of the Timeouts validator 0 broadcast.
+func am46OwnTimeouts(outs []EngineOutput) []ViewNumber {
+	var views []ViewNumber
+	for _, o := range outs {
+		if o.Type != OutputBroadcast || o.Message == nil || o.Message.Type != MsgTimeout {
+			continue
+		}
+		if tm := o.Message.Payload.(*TimeoutMessage); tm.Sender == 0 {
+			views = append(views, tm.View)
+		}
+	}
+	return views
+}
+
+// TestProfile1AM46JoinSignsUnanchored: f + 1 = 2 future Timeouts (views 5
+// and 7, n = 4) make validator 0 join view 5 and sign Timeout(5) at once.
+// The arm is then now + base_eff on the real clock, whatever c is, and
+// not the anchor + timeout(c) the entry armed. AM46 constants: G =
+// 1700000000, I = 8000, base_eff 6000, max_eff 30000, g = 2; the lock is
+// the genesis QC (P = 0), entry 1700000801500: anchor 1700000808000.
+func TestProfile1AM46JoinSignsUnanchored(t *testing.T) {
+	v := loadAM46(t)
+	const (
+		g    = uint64(1700000000)
+		iv   = uint64(8000)
+		base = 6000 * time.Millisecond
+	)
+	cases := []struct {
+		name            string
+		entryMs         uint64
+		c               uint32 // at entry; the join's Timeout makes it c + 1
+		anchorMs        uint64
+		anchoredWouldBe uint64 // anchor + timeout(c)
+	}{
+		{"join at c = 0", 1700000801500, 0, 1700000808000, 1700000814000},
+		{"join in back-off, c = 2", 1700000801500, 2, 1700000808000, 1700000820000},
+	}
+	for _, tc := range cases {
+		if got := params.Profile1ViewAnchorMs(g, iv, 0, tc.entryMs); got != tc.anchorMs {
+			t.Fatalf("%s: anchor %d, want %d", tc.name, got, tc.anchorMs)
+		}
+		setup := newTestSetup(t, v.Constants.N)
+		svc, _ := newTestServiceWithDB(t, setup)
+		_, e, out, _ := jcJournalLessNode(t, setup, svc)
+		p := NewPacemaker(v.Constants.EffectiveBaseMs, v.Constants.EffectiveMaxMs)
+		p.SetFixedBase(true)
+		e.mu.Lock()
+		e.pacemaker = p
+		e.mu.Unlock()
+		e.syncPacemakerCommittee()
+		if want := tc.anchorMs + uint64(p.TimeoutDuration(tc.c).Milliseconds()); want != tc.anchoredWouldBe {
+			t.Fatalf("%s: anchor + timeout(c) = %d, row says %d", tc.name, want, tc.anchoredWouldBe)
+		}
+		e.SetProfile1ViewTimer(g, iv, func(types.Hash) (uint64, bool) { return 0, false })
+		now := time.UnixMilli(int64(tc.entryMs))
+		e.p1Timer.now = func() time.Time { return now }
+		e.mu.Lock()
+		e.roundState.consecutiveTimeouts = tc.c
+		e.mu.Unlock()
+		drainOutputs(out)
+
+		before := time.Now()
+		for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
+			if err := p1Deliver(e, MsgTimeout, tm); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+		}
+		after := time.Now()
+		if view := e.CurrentView(); view != 5 || !e.roundState.TimedOutInView(5) {
+			t.Fatalf("%s: view %d (timed out in 5: %v), want a join of view 5", tc.name, view, e.roundState.TimedOutInView(5))
+		}
+		if sent := am46OwnTimeouts(drainOutputs(out)); len(sent) != 1 || sent[0] != 5 {
+			t.Fatalf("%s: own Timeouts %v, want [5]", tc.name, sent)
+		}
+		if c := e.roundState.ConsecutiveTimeouts(); c != tc.c+1 {
+			t.Fatalf("%s: c = %d, want %d", tc.name, c, tc.c+1)
+		}
+		d := e.Pacemaker().Deadline()
+		if d.Before(before.Add(base)) || d.After(after.Add(base)) {
+			t.Errorf("%s: deadline %v, want now + base_eff in [%v, %v]", tc.name, d, before.Add(base), after.Add(base))
+		}
+		if uint64(d.UnixMilli()) == tc.anchoredWouldBe {
+			t.Errorf("%s: deadline is the anchored %d", tc.name, tc.anchoredWouldBe)
+		}
+	}
+}
