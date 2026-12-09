@@ -830,13 +830,13 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 
 	log.Info("received Decide, committing block", "view", decide.View, "blockHash", decide.BlockHash)
 
-	now := time.Now()
-	e.viewTiming.CommitQCFormed = &now
-
 	// AM48 1.2: CommitQC(decide.View) enters decide.View + 1 (a commit-domain
-	// QC of the current view casts no CommitVote).
+	// QC of the current view casts no CommitVote). The commit is reported
+	// only once that entry is journalled (F8).
 	_, err := e.adoptQC(&decide.CommitQC, adoptSrc{name: "decide", carrierView: decide.View, decide: true,
 		onEntered: func() error {
+			now := time.Now()
+			e.viewTiming.CommitQCFormed = &now
 			return e.emit(EngineOutput{
 				Type: OutputBlockCommitted,
 				View: decide.View,

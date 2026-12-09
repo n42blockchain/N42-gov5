@@ -6,7 +6,11 @@
 
 package hotstuff
 
-import "github.com/n42blockchain/N42/log"
+import (
+	"fmt"
+
+	"github.com/n42blockchain/N42/log"
+)
 
 // adoptSrc names where a verified QC handed to adoptQC came from and what
 // its path does when the QC moves the view (AM48 1.2).
@@ -143,27 +147,39 @@ func (e *ConsensusEngine) raiseLockInPlace(qc *QuorumCertificate, src adoptSrc) 
 }
 
 // enterAdopted enters target on qc (and src.tc): the lock is raised, the
-// Decide's block committed, the entry certificate kept, then the view is
-// entered (advanceToView journals the entry before anything is acted on
-// in it) and OutputViewChanged emitted. Caller must hold e.mu.
+// Decide's block committed, the entry certificate kept, and the entry of
+// target journalled (journalEntryAhead) BEFORE anything else happens:
+// before advanceToView, the Decide's OutputBlockCommitted and the NewView.
+// If that write fails nothing is adopted (AM48 1.2, F8): the round state,
+// entry QC and persisted-lock mark return to their prior values in the
+// same step (nothing was signed or read in between), the node stays in its
+// view with its lock, and the error is returned. Caller must hold e.mu.
 func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber, src adoptSrc) (bool, error) {
 	from := e.roundState.CurrentView()
 	tcView := ViewNumber(0)
 	if src.tc != nil {
 		tcView = src.tc.View
-		e.roundState.UpdateHighestTC(src.tc)
 	}
 	log.Info("hotstuff: entering a view on an adopted certificate (AM48 1.2/1.3)", "source", src.name,
 		"currentView", from, "targetView", target, "qcView", qc.View, "tcView", tcView)
+	savedRound, savedEntryQC, savedPersisted := *e.roundState, e.entryQC, e.persistedLock
+	if src.tc != nil {
+		e.roundState.UpdateHighestTC(src.tc)
+	}
 	e.roundState.UpdateLockedQC(qc)
 	if src.decide {
 		e.roundState.Commit(qc.Clone())
 	}
 	if src.qcEntry {
-		// V14-1: the view is entered by this QC; advanceToView journals it
+		// V14-1: the view is entered by this QC; journalEntryAhead writes it
 		// with the view entry (the lock written there may be AM35-clamped).
 		e.keepEntryQCLocked(qc)
 		e.roundState.ResetConsecutiveTimeouts()
+	}
+	if err := e.journalEntryAhead(target); err != nil {
+		*e.roundState, e.entryQC, e.persistedLock = savedRound, savedEntryQC, savedPersisted
+		return false, fmt.Errorf("hotstuff: view %d not entered, its entry could not be journalled; staying in %d (AM48 F8): %w",
+			target, from, err)
 	}
 	if src.countTC {
 		e.countTCAdvance(src.tc.View)
@@ -190,4 +206,26 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		return false, err
 	}
 	return true, nil
+}
+
+// journalEntryAhead writes the entry of target (AM38 item 9) before the
+// node moves there: the record is the current snapshot with View = target,
+// so it carries the raised lock (AM35-clamped), the entry certificate and
+// c of the entry. advanceToView's own entry journal is then a no-op.
+// Applies where journalViewEntry does (profile 1, a journal, a member).
+// Caller must hold e.mu.
+func (e *ConsensusEngine) journalEntryAhead(target ViewNumber) error {
+	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= target {
+		return nil
+	}
+	st := e.snapshotState()
+	st.View = target
+	if err := e.voteJournal.JournalVote(st); err != nil {
+		metricViewEntryJournalFailed.Inc()
+		log.Error("hotstuff: could not journal the view entry, not entering it (AM38 item 9, AM48 F8)",
+			"view", e.roundState.CurrentView(), "target", target, "err", err)
+		return err
+	}
+	e.journalledEntryView = target
+	return nil
 }
