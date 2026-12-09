@@ -110,6 +110,16 @@ func (e *ConsensusEngine) entersOnEqual(qc *QuorumCertificate, src adoptSrc) boo
 	case src.decide, src.quorum:
 		return true
 	case src.carrierView <= v, !src.carrierVerified:
+		// An honest carrier whose signature cannot be checked yet also
+		// stays here: one for a view whose validator set this node does not
+		// hold exactly (across an epoch boundary, a set not yet staged)
+		// fails the sender check, and its QC(V) is raised in place without
+		// moving the view until the set arrives (n42-52 note on step 2).
+		// Liveness only: a higher QC, the TC or the Decide still move it.
+		// TODO(AM48): add TestAM48_EpochBoundaryCarrierQCOfViewLiveness,
+		// a node in V at an epoch boundary receiving honest Timeout(V+1)
+		// carriers signed by the next set with QC(V), showing it still
+		// leaves V (on the TC or Decide) once the set is known.
 		return false
 	case e.qcInCommitDomain(qc):
 		// CommitQC(V) exists: no CommitVote, enter V + 1.

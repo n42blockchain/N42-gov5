@@ -414,6 +414,14 @@ func (e *ConsensusEngine) adoptPrepareDomainQC(qc *QuorumCertificate, src adoptS
 func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 	switch msg.Type {
 	case MsgPrepareQC:
+		// The QC view and block must match the envelope (review M7). The
+		// check is redundant for movement: a late carrier is for a view
+		// below the node's, so adoptQC raises any QC of view <= V in place
+		// whatever the binding, and a QC above V enters q+1 on its own
+		// verification. It is kept because a PrepareQC message is defined
+		// as the binding of its QC to its envelope (processPrepareQC
+		// refuses a mismatch before anything else), and a carrier that
+		// fails its own definition contributes as little as possible here.
 		if pqc, ok := msg.Payload.(*PrepareQCMsg); ok && pqc != nil &&
 			pqc.QC.View == pqc.View && pqc.QC.BlockHash == pqc.BlockHash {
 			_, err := e.adoptPrepareDomainQC(&pqc.QC, adoptSrc{name: "late-prepareqc", carrierView: pqc.View})
@@ -570,6 +578,10 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	}
 
 	// Verify BLS signature so a forged timeout can't pollute anything downstream.
+	// The check uses the current set: an honest future Timeout signed by a
+	// set this node does not hold yet fails here, and its QC(V) then moves
+	// no view (adoptSrc.carrierVerified; see entersOnEqual's TODO for the
+	// epoch-boundary liveness test).
 	pk, err := e.validatorSet().GetPublicKey(timeout.Sender)
 	if err != nil {
 		return err
