@@ -63,8 +63,8 @@ func TestFormatUint256(t *testing.T) {
 		t.Fatalf("formatUint256(nil) = %q, want \"<nil>\"", got)
 	}
 	v := uint256.NewInt(42)
-	if got := formatUint256(v); got != v.String() {
-		t.Fatalf("formatUint256(42) = %q, want %q", got, v.String())
+	if got := formatUint256(v); got != v.Hex() {
+		t.Fatalf("formatUint256(42) = %q, want %q", got, v.Hex())
 	}
 }
 
