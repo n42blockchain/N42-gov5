@@ -10,6 +10,7 @@ package hotstuff
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -815,5 +816,49 @@ func TestRestartLeaderViewMovesBeforeReproposal(t *testing.T) {
 	}
 	if voted, ok := e.roundState.VotedHashInView(view + 1); ok {
 		t.Fatalf("committed to %x in view %d", voted[:2], view+1)
+	}
+}
+
+// The re-proposal and "already proposed" routes re-arm the view timer at
+// the base timeout, as every other route of the announcement does (AM42
+// (a)): a restarted leader with restored consecutive timeouts does not keep
+// its back-off timer for the start view.
+func TestRestartLeaderAnnounceRearmsBaseTimer(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := reproposeView
+	const base = time.Second // newTestEngine's base timeout (1000 ms)
+	backOff := func(e *ConsensusEngine) {
+		e.mu.Lock()
+		e.roundState.consecutiveTimeouts = 5
+		e.pacemaker.ResetForView(v, 5)
+		e.mu.Unlock()
+		if r := e.Pacemaker().Remaining(); r <= base {
+			t.Fatalf("test setup: c = 5 must back off above the base timeout, timer %v", r)
+		}
+	}
+	for _, route := range []string{"re-proposal", "already proposed"} {
+		h := types.Hash{0xC7}
+		e, out := p1LeaderAt(t, setup, v, 1)
+		e.RestoreSealReservation(v, h)
+		if route == "already proposed" {
+			e.noteProfile1HeaderView(h, v)
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
+				t.Fatal(err)
+			}
+			if ps := reproposeProposals(drainOutputs(out)); len(ps) != 1 {
+				t.Fatalf("block not proposed: %+v", ps)
+			}
+		}
+		backOff(e)
+		sent, repropose, err := e.AnnounceStartViewWith(v, &StartViewBlock{Hash: h, HeaderView: v})
+		if err != nil || sent || repropose != (route == "re-proposal") {
+			t.Fatalf("%s: AnnounceStartViewWith = %v, %v, %v", route, sent, repropose, err)
+		}
+		if r := e.Pacemaker().Remaining(); r > base {
+			t.Fatalf("%s: timer %v, want <= base %v", route, r, base)
+		}
+		if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout); n != 0 {
+			t.Fatalf("%s: %d Timeouts", route, n)
+		}
 	}
 }

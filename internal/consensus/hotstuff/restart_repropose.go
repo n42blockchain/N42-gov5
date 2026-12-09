@@ -108,6 +108,9 @@ func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartView
 	}
 	if !e.roundState.TimedOutInView(view) && e.isLeader(e.myIndex, view, e.validatorSet()) {
 		if e.roundState.Phase() != PhaseWaitingForProposal {
+			// The view timer is back at the base timeout, as
+			// announceViewLocked re-arms it on every other route (AM42 (a)).
+			e.rearmBase(view)
 			log.Info("hotstuff: leading the start view and already proposed in it; no Timeout (AM42)", "view", view)
 			return false, false, nil
 		}
@@ -127,6 +130,7 @@ func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartView
 			// The in-memory header-view record died with the process;
 			// onBlockReady needs it to accept the block as this leader's own.
 			e.noteProfile1HeaderView(bound, held.HeaderView)
+			e.rearmBase(view) // AM42 (a), as announceViewLocked does
 			log.Info("hotstuff: restarted leader re-proposing its block for the start view (AM42)",
 				"view", view, "block", bound.Hex()[:12], "headerView", held.HeaderView)
 			return false, true, nil
