@@ -89,8 +89,10 @@ func (e *ConsensusEngine) restartReproposalRefusedLocked(view ViewNumber, bound 
 // leader of view that has not timed out in it and has not proposed in it
 // since the start:
 //   - bound to a block that may still be proposed: repropose (the header
-//     view is re-seeded for onBlockReady; the caller re-pushes the block and
-//     hands it to the propose path, NotifyBlockSealed);
+//     view is re-seeded for onBlockReady; the caller re-checks the decision
+//     with CheckStartViewReproposal, re-pushes the block, and proposes it
+//     with ProposeStartViewBlock, which re-checks it once more under the
+//     same lock hold as the proposal);
 //   - bound to a block that is not held or no longer proposable, or holding
 //     a restored seal reservation for a later view (no block may be
 //     proposed in view): Timeout(view) at once;
