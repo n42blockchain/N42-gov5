@@ -21,29 +21,55 @@ const (
 	// failed probe doubles it up to consensusMsgBackoffMax.
 	consensusMsgBackoffBase = 30 * time.Second
 	consensusMsgBackoffMax  = 4 * time.Minute
+	// An "unsupported" mark lasts consensusMsgBackoffMax, then one probe
+	// follows (a peer upgraded in place, or one that answered "na" before
+	// its handler was registered, must not stay skipped forever). The mark
+	// is also cleared at once when the peerstore reports the protocol.
 )
+
+// ConsensusMsgSupportChecker is an optional ConsensusMsgNetwork hook: it
+// reports whether the peerstore knows pid to support the protocol (identify
+// pushes update it when a peer registers its handler).
+type ConsensusMsgSupportChecker interface {
+	ConsensusMsgSupported(peer.ID) bool
+}
 
 // ErrConsensusMsgUnsupported marks a send that failed because the peer does
 // not negotiate /rpc/consensus_msg/1. The transport wraps its negotiation
 // error with it; the sender then skips the peer until it reconnects.
 var ErrConsensusMsgUnsupported = errors.New("consensus_msg: protocol unsupported by peer")
 
-// consensusMsgPeerSend is one peer's sender state.
+// consensusMsgPeerSend is one peer's sender state. Its pointer identifies
+// the entry: an outcome that arrives after the entry was pruned (the peer
+// left the list) is dropped, so a late result never recreates state.
 type consensusMsgPeerSend struct {
 	unsupported bool
 	fails       int           // consecutive unanswered sends
 	backoff     time.Duration // current back-off period (0 until the first)
-	until       time.Time     // skip the peer until then
-	probing     bool          // a probe after the back-off is in flight
+	until       time.Time     // skip until then (back-off or unsupported mark)
+	probing     bool          // a probe after the back-off/mark is in flight
 }
+
+// consensusMsgTarget is one admitted send. probe marks the single send
+// handed out after a back-off or an unsupported mark expired; only its
+// outcome may clear probing or double the back-off.
+type consensusMsgTarget struct {
+	pid   peer.ID
+	ent   *consensusMsgPeerSend
+	probe bool
+}
+
+// consensusMsgSkips counts the sends admit skipped, by reason.
+type consensusMsgSkips struct{ unsupported, backoff, probing int }
 
 // consensusMsgSendState holds the sender's per-peer state under its own
 // mutex (not the engine's). Entries exist only for peers in the latest
 // peer list, so it is bounded by the connection count. The zero value is
-// ready; now is a test clock.
+// ready; now is a test clock, done a test hook run after each send ends.
 type consensusMsgSendState struct {
 	mu    sync.Mutex
 	now   func() time.Time
+	done  func()
 	peers map[peer.ID]*consensusMsgPeerSend
 }
 
@@ -55,10 +81,15 @@ func (st *consensusMsgSendState) clock() time.Time {
 }
 
 // admit prunes state of peers no longer listed (a reconnect starts fresh)
-// and returns the peers to send to plus the number skipped.
-func (st *consensusMsgSendState) admit(listed []peer.ID) (send []peer.ID, skipped int) {
+// and returns the sends to make plus the skips by reason. supported may be
+// nil; when it reports true for an unsupported-marked peer the mark is
+// cleared.
+func (st *consensusMsgSendState) admit(listed []peer.ID, supported func(peer.ID) bool) (send []consensusMsgTarget, skips consensusMsgSkips) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.peers == nil {
+		st.peers = make(map[peer.ID]*consensusMsgPeerSend)
+	}
 	now := st.clock()
 	in := make(map[peer.ID]struct{}, len(listed))
 	for _, pid := range listed {
@@ -71,49 +102,71 @@ func (st *consensusMsgSendState) admit(listed []peer.ID) (send []peer.ID, skippe
 	}
 	for _, pid := range listed {
 		ps := st.peers[pid]
+		if ps == nil {
+			ps = &consensusMsgPeerSend{}
+			st.peers[pid] = ps
+		}
+		if ps.unsupported && supported != nil && supported(pid) {
+			*ps = consensusMsgPeerSend{}
+		}
+		t := consensusMsgTarget{pid: pid, ent: ps}
 		switch {
-		case ps == nil:
-		case ps.unsupported, ps.probing, now.Before(ps.until):
-			skipped++
+		case ps.probing:
+			skips.probing++
+			continue
+		case ps.unsupported:
+			if now.Before(ps.until) {
+				skips.unsupported++
+				continue
+			}
+			ps.probing, t.probe = true, true
+		case now.Before(ps.until):
+			skips.backoff++
 			continue
 		case ps.fails >= consensusMsgFailLimit:
-			ps.probing = true // back-off over: one probe
+			ps.probing, t.probe = true, true
 		}
-		send = append(send, pid)
+		send = append(send, t)
 	}
-	return send, skipped
+	return send, skips
 }
 
-// record books the outcome of one send. Any answer byte (err == nil)
-// resets the peer; an unsupported error stops sends until reconnect; any
-// other error counts toward the back-off.
-func (st *consensusMsgSendState) record(pid peer.ID, err error) {
+// record books the outcome of one admitted send. Any answer byte (nil
+// err) resets the peer; an unsupported error marks it for
+// consensusMsgBackoffMax; any other error counts toward the back-off.
+func (st *consensusMsgSendState) record(t consensusMsgTarget, err error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.peers == nil {
-		st.peers = make(map[peer.ID]*consensusMsgPeerSend)
+	ps := t.ent
+	if ps == nil || st.peers[t.pid] != ps {
+		return // pruned meanwhile
 	}
-	ps := st.peers[pid]
 	if err == nil {
-		delete(st.peers, pid)
+		*ps = consensusMsgPeerSend{}
 		return
 	}
-	if ps == nil {
-		ps = &consensusMsgPeerSend{}
-		st.peers[pid] = ps
+	now := st.clock()
+	if t.probe {
+		ps.probing = false
 	}
-	ps.probing = false
 	if errors.Is(err, ErrConsensusMsgUnsupported) {
 		ps.unsupported = true
+		if t.probe || ps.until.Before(now) {
+			ps.until = now.Add(consensusMsgBackoffMax)
+		}
 		return
 	}
+	if t.probe && ps.unsupported {
+		// The probe got no negotiation verdict: count from a fresh start.
+		*ps = consensusMsgPeerSend{}
+	}
 	ps.fails++
-	if ps.fails >= consensusMsgFailLimit {
-		if ps.backoff == 0 {
-			ps.backoff = consensusMsgBackoffBase
-		} else if ps.backoff *= 2; ps.backoff > consensusMsgBackoffMax {
-			ps.backoff = consensusMsgBackoffMax
-		}
-		ps.until = st.clock().Add(ps.backoff)
+	switch {
+	case t.probe && ps.fails >= consensusMsgFailLimit:
+		ps.backoff = min(max(2*ps.backoff, consensusMsgBackoffBase), consensusMsgBackoffMax)
+		ps.until = now.Add(ps.backoff)
+	case ps.fails >= consensusMsgFailLimit && ps.backoff == 0:
+		ps.backoff = consensusMsgBackoffBase
+		ps.until = now.Add(ps.backoff)
 	}
 }

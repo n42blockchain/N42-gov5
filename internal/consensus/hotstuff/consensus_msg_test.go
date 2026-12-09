@@ -614,10 +614,11 @@ func TestConsensusMsgWindowChain94(t *testing.T) {
 
 // scriptedConsensusMsgNet answers each send from a per-peer error script.
 type scriptedConsensusMsgNet struct {
-	mu    sync.Mutex
-	peers []peer.ID
-	err   map[peer.ID]error
-	calls map[peer.ID]int
+	mu        sync.Mutex
+	peers     []peer.ID
+	err       map[peer.ID]error
+	calls     map[peer.ID]int
+	supported map[peer.ID]bool
 }
 
 func (f *scriptedConsensusMsgNet) ServeConsensusMsgs(func([]byte, peer.ID) byte) {}
@@ -626,11 +627,22 @@ func (f *scriptedConsensusMsgNet) ConsensusMsgPeers() []peer.ID {
 	defer f.mu.Unlock()
 	return append([]peer.ID(nil), f.peers...)
 }
+func (f *scriptedConsensusMsgNet) ConsensusMsgSupported(pid peer.ID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.supported[pid]
+}
 func (f *scriptedConsensusMsgNet) SendConsensusMsg(_ context.Context, pid peer.ID, _ []byte, _ time.Duration) (byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls[pid]++
 	return consensusMsgTaken, f.err[pid]
+}
+
+func (f *scriptedConsensusMsgNet) set(pid peer.ID, err error) {
+	f.mu.Lock()
+	f.err[pid] = err
+	f.mu.Unlock()
 }
 
 // testClock is a manual clock safe for the sender goroutines.
@@ -651,143 +663,243 @@ func (c *testClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func backoffHarness(peers ...peer.ID) (*Service, *scriptedConsensusMsgNet, *testClock, func() map[peer.ID]int) {
+type backoffRig struct {
+	s     *Service
+	net   *scriptedConsensusMsgNet
+	clock *testClock
+	wg    sync.WaitGroup
+}
+
+func newBackoffRig(peers ...peer.ID) *backoffRig {
 	id := H2V4ChainIdentity{ChainID: 94, GenesisHash: types.Hash{0x94}}
-	net := &scriptedConsensusMsgNet{peers: peers, err: map[peer.ID]error{}, calls: map[peer.ID]int{}}
-	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
-	s := &Service{ctx: context.Background(), h2V4Identity: &id, consensusMsgNet: net}
-	s.consensusMsgSend.now = clock.Now
-	return s, net, clock, func() map[peer.ID]int {
-		net.mu.Lock()
-		defer net.mu.Unlock()
-		out := map[peer.ID]int{}
-		for k, v := range net.calls {
-			out[k] = v
-		}
-		return out
+	r := &backoffRig{
+		net:   &scriptedConsensusMsgNet{peers: peers, err: map[peer.ID]error{}, calls: map[peer.ID]int{}, supported: map[peer.ID]bool{}},
+		clock: &testClock{t: time.Unix(1_800_000_000, 0)},
 	}
+	r.s = &Service{ctx: context.Background(), h2V4Identity: &id, consensusMsgNet: r.net}
+	r.s.consensusMsgSend.now = r.clock.Now
+	r.s.consensusMsgSend.done = r.wg.Done
+	return r
 }
 
-// send runs one broadcast and waits until every admitted send has booked
-// its outcome (the sends run in goroutines).
-func sendAndSettle(t *testing.T, s *Service, net *scriptedConsensusMsgNet, calls func() map[peer.ID]int) {
-	t.Helper()
-	before := 0
-	for _, n := range calls() {
-		before += n
-	}
-	want, _ := s.consensusMsgSend.admitPreview(net.ConsensusMsgPeers())
-	s.sendConsensusMsgDirect(&ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{}})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		n := 0
-		for _, c := range calls() {
-			n += c
-		}
-		if n-before >= want {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("sends did not complete")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // let record() land
+func (r *backoffRig) callsOf(pid peer.ID) int {
+	r.net.mu.Lock()
+	defer r.net.mu.Unlock()
+	return r.net.calls[pid]
 }
 
-// A peer without the protocol is skipped until it leaves the peer list and
-// comes back; other peers are unaffected.
-func TestConsensusMsgSenderSkipsUnsupportedUntilReconnect(t *testing.T) {
-	s, net, _, calls := backoffHarness("old", "new")
-	net.err["old"] = fmt.Errorf("%w: x", ErrConsensusMsgUnsupported)
+// send runs one broadcast and waits until every send it started has ended
+// and booked its outcome (the done hook runs after record).
+func (r *backoffRig) send() {
+	want := r.s.consensusMsgSend.admitPreview(r.net.ConsensusMsgPeers(), r.net.ConsensusMsgSupported)
+	r.wg.Add(want)
+	r.s.sendConsensusMsgDirect(&ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{}})
+	r.wg.Wait()
+}
+
+var errNA = fmt.Errorf("%w: na", ErrConsensusMsgUnsupported)
+
+// An unsupported peer that never leaves the list is skipped, then probed
+// after the mark expires (a second "na" re-marks it), and is sent to again
+// at once when the peerstore reports the protocol; others are unaffected.
+func TestConsensusMsgSenderUnsupportedExpiresAndSupportHook(t *testing.T) {
+	r := newBackoffRig("old", "new")
+	r.net.set("old", errNA)
 	for i := 0; i < 3; i++ {
-		sendAndSettle(t, s, net, calls)
+		r.send()
 	}
-	if c := calls(); c["old"] != 1 || c["new"] != 3 {
-		t.Fatalf("calls %v, want old 1 new 3", c)
+	if r.callsOf("old") != 1 || r.callsOf("new") != 3 {
+		t.Fatalf("old %d new %d, want 1 and 3", r.callsOf("old"), r.callsOf("new"))
 	}
-	net.mu.Lock()
-	net.peers = []peer.ID{"new"}
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls)
-	net.mu.Lock()
-	net.peers = []peer.ID{"old", "new"}
-	net.err["old"] = nil
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["old"] != 2 {
-		t.Fatalf("old peer not retried after reconnect: %v", c)
+	r.clock.Advance(consensusMsgBackoffMax + time.Second)
+	r.send() // probe, "na" again: re-marked
+	r.send()
+	if r.callsOf("old") != 2 {
+		t.Fatalf("old %d after expiry, want one probe (2)", r.callsOf("old"))
+	}
+	r.clock.Advance(consensusMsgBackoffMax + time.Second)
+	r.net.set("old", nil) // upgraded
+	r.send()
+	r.send()
+	if r.callsOf("old") != 4 {
+		t.Fatalf("old %d, want it sent to again after the second expiry", r.callsOf("old"))
+	}
+
+	// The peerstore hook clears a fresh mark without waiting for expiry.
+	r2 := newBackoffRig("old")
+	r2.net.set("old", errNA)
+	r2.send()
+	r2.send()
+	r2.net.set("old", nil)
+	r2.net.mu.Lock()
+	r2.net.supported["old"] = true
+	r2.net.mu.Unlock()
+	r2.send()
+	if r2.callsOf("old") != 2 {
+		t.Fatalf("old %d, want 2: Supported must clear the mark", r2.callsOf("old"))
+	}
+}
+
+// A peer that leaves the list and returns starts fresh.
+func TestConsensusMsgSenderUnsupportedClearedOnReconnect(t *testing.T) {
+	r := newBackoffRig("old", "new")
+	r.net.set("old", errNA)
+	r.send()
+	r.send()
+	r.net.mu.Lock()
+	r.net.peers = []peer.ID{"new"}
+	r.net.mu.Unlock()
+	r.send()
+	r.net.mu.Lock()
+	r.net.peers = []peer.ID{"old", "new"}
+	r.net.mu.Unlock()
+	r.net.set("old", nil)
+	r.send()
+	if r.callsOf("old") != 2 {
+		t.Fatalf("old %d, want retried after reconnect", r.callsOf("old"))
 	}
 }
 
 // Three unanswered sends back a peer off; after the period it is probed
 // once, a failed probe doubles the period, an answer resets everything.
 func TestConsensusMsgSenderBackoffAndReset(t *testing.T) {
-	s, net, clock, calls := backoffHarness("slow", "ok")
-	net.err["slow"] = errors.New("timeout")
-	for i := 0; i < consensusMsgFailLimit; i++ {
-		sendAndSettle(t, s, net, calls)
+	r := newBackoffRig("slow", "ok")
+	r.net.set("slow", errors.New("timeout"))
+	for i := 0; i < consensusMsgFailLimit+1; i++ {
+		r.send()
 	}
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["slow"] != 3 || c["ok"] != 4 {
-		t.Fatalf("calls %v, want slow 3 ok 4", c)
+	if r.callsOf("slow") != 3 || r.callsOf("ok") != 4 {
+		t.Fatalf("slow %d ok %d, want 3 and 4", r.callsOf("slow"), r.callsOf("ok"))
 	}
-	clock.Advance(consensusMsgBackoffBase + time.Second)
-	sendAndSettle(t, s, net, calls) // probe, fails: back-off doubles
-	if c := calls(); c["slow"] != 4 {
-		t.Fatalf("no probe after the back-off: %v", c)
+	r.clock.Advance(consensusMsgBackoffBase + time.Second)
+	r.send() // probe fails: back-off doubles
+	if r.callsOf("slow") != 4 {
+		t.Fatalf("no probe after the back-off: %d", r.callsOf("slow"))
 	}
-	clock.Advance(consensusMsgBackoffBase + time.Second)
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["slow"] != 4 {
-		t.Fatalf("doubled back-off not applied: %v", c)
+	r.clock.Advance(consensusMsgBackoffBase + time.Second)
+	r.send()
+	if r.callsOf("slow") != 4 {
+		t.Fatalf("doubled back-off not applied: %d", r.callsOf("slow"))
 	}
-	clock.Advance(consensusMsgBackoffBase)
-	net.mu.Lock()
-	net.err["slow"] = nil
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls) // probe answered: reset
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["slow"] != 6 {
-		t.Fatalf("answered peer not sent to every time: %v", c)
+	r.clock.Advance(consensusMsgBackoffBase)
+	r.net.set("slow", nil)
+	r.send() // probe answered
+	r.send()
+	if r.callsOf("slow") != 6 {
+		t.Fatalf("answered peer not sent to every time: %d", r.callsOf("slow"))
 	}
 	// Two failures then an answer leave the counter at zero.
-	net.mu.Lock()
-	net.err["slow"] = errors.New("reset")
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls)
-	sendAndSettle(t, s, net, calls)
-	net.mu.Lock()
-	net.err["slow"] = nil
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls)
-	net.mu.Lock()
-	net.err["slow"] = errors.New("reset")
-	net.mu.Unlock()
-	sendAndSettle(t, s, net, calls)
-	sendAndSettle(t, s, net, calls)
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["slow"] != 12 {
-		t.Fatalf("calls %v", c)
-	}
-	sendAndSettle(t, s, net, calls)
-	if c := calls(); c["slow"] != 12 {
-		t.Fatalf("third failure after a reset must back off: %v", c)
+	r.net.set("slow", errors.New("reset"))
+	r.send()
+	r.send()
+	r.net.set("slow", nil)
+	r.send()
+	r.net.set("slow", errors.New("reset"))
+	r.send()
+	r.send()
+	r.send()
+	r.send() // backed off
+	if r.callsOf("slow") != 12 {
+		t.Fatalf("slow %d, want 12: third failure after a reset must back off", r.callsOf("slow"))
 	}
 }
 
-// admitPreview counts the peers the next admit would send to, without
-// changing state.
-func (st *consensusMsgSendState) admitPreview(listed []peer.ID) (int, int) {
+// Overlapping sends: only the probe's own outcome clears probing or doubles
+// the back-off; a stale failure only counts; a second admit while a probe is
+// in flight hands out nothing.
+func TestConsensusMsgSendStateProbeOwnership(t *testing.T) {
+	clock := &testClock{t: time.Unix(1_800_000_000, 0)}
+	st := &consensusMsgSendState{now: clock.Now}
+	list := []peer.ID{"p"}
+	var stale []consensusMsgTarget
+	for i := 0; i < consensusMsgFailLimit; i++ {
+		ts, _ := st.admit(list, nil)
+		stale = append(stale, ts...) // overlapping sends, all in flight
+	}
+	if len(stale) != consensusMsgFailLimit {
+		t.Fatalf("%d sends admitted before any failure", len(stale))
+	}
+	for _, ts := range stale {
+		st.record(ts, errors.New("timeout"))
+	}
+	if ts, sk := st.admit(list, nil); len(ts) != 0 || sk.backoff != 1 {
+		t.Fatalf("backed-off peer admitted: %v %+v", ts, sk)
+	}
+	clock.Advance(consensusMsgBackoffBase + time.Second)
+	probe, _ := st.admit(list, nil)
+	if len(probe) != 1 || !probe[0].probe {
+		t.Fatalf("no probe after the back-off: %+v", probe)
+	}
+	if ts, sk := st.admit(list, nil); len(ts) != 0 || sk.probing != 1 {
+		t.Fatalf("a second probe was handed out: %v %+v", ts, sk)
+	}
+	// A stale failure (not the probe) must not clear probing or double.
+	st.record(stale[0], errors.New("late"))
+	if ts, sk := st.admit(list, nil); len(ts) != 0 || sk.probing != 1 {
+		t.Fatalf("stale outcome cleared probing: %v %+v", ts, sk)
+	}
+	if st.peers["p"].backoff != consensusMsgBackoffBase {
+		t.Fatalf("stale outcome doubled the back-off: %v", st.peers["p"].backoff)
+	}
+	st.record(probe[0], errors.New("timeout")) // the probe fails: doubles
+	if st.peers["p"].backoff != 2*consensusMsgBackoffBase || st.peers["p"].probing {
+		t.Fatalf("probe outcome: %+v", st.peers["p"])
+	}
+	// A stale success resets the entry.
+	st.record(stale[1], nil)
+	if ts, _ := st.admit(list, nil); len(ts) != 1 || ts[0].probe {
+		t.Fatalf("answer did not reset: %v", ts)
+	}
+}
+
+// An outcome that lands after its peer was pruned does not recreate state.
+func TestConsensusMsgSendStateLateOutcomeAfterPrune(t *testing.T) {
+	st := &consensusMsgSendState{}
+	ts, _ := st.admit([]peer.ID{"p"}, nil)
+	st.admit(nil, nil) // p left the list
+	st.record(ts[0], errNA)
+	if len(st.peers) != 0 {
+		t.Fatalf("late outcome recreated an entry: %v", st.peers)
+	}
+	ts, _ = st.admit([]peer.ID{"p"}, nil) // p returns
+	if len(ts) != 1 {
+		t.Fatal("returning peer skipped")
+	}
+}
+
+// A failure while the service is shutting down is not booked on the peer.
+func TestConsensusMsgSenderNoRecordOnShutdown(t *testing.T) {
+	r := newBackoffRig("p")
+	ctx, cancel := context.WithCancel(context.Background())
+	r.s.ctx = ctx
+	cancel()
+	r.net.set("p", errNA)
+	for i := 0; i < 3; i++ {
+		r.send()
+	}
+	if r.callsOf("p") != 3 {
+		t.Fatalf("p %d calls, want 3: a shutdown failure was booked", r.callsOf("p"))
+	}
+}
+
+// admitPreview counts the sends the next admit would make, without changing
+// state.
+func (st *consensusMsgSendState) admitPreview(listed []peer.ID, supported func(peer.ID) bool) int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := st.clock()
 	n := 0
 	for _, pid := range listed {
-		if ps := st.peers[pid]; ps != nil && (ps.unsupported || ps.probing || now.Before(ps.until)) {
-			continue
+		if ps := st.peers[pid]; ps != nil {
+			if ps.unsupported && supported(pid) {
+				n++
+				continue
+			}
+			if ps.probing || (ps.unsupported || ps.fails >= consensusMsgFailLimit) && now.Before(ps.until) {
+				continue
+			}
 		}
 		n++
 	}
-	return n, len(listed) - n
+	return n
 }

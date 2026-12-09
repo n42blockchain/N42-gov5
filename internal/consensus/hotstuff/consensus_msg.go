@@ -379,23 +379,35 @@ func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 		log.Debug("hotstuff: consensus_msg encode failed", "err", err)
 		return
 	}
-	targets, skipped := s.consensusMsgSend.admit(net.ConsensusMsgPeers())
-	if skipped > 0 {
-		metricConsensusMsgSkipped.Add(skipped)
+	var supported func(peer.ID) bool
+	if sc, ok := net.(ConsensusMsgSupportChecker); ok {
+		supported = sc.ConsensusMsgSupported
 	}
-	for _, pid := range targets {
-		go func(pid peer.ID) {
-			res, err := net.SendConsensusMsg(s.ctx, pid, envelope, consensusMsgSendTimeout)
+	targets, skips := s.consensusMsgSend.admit(net.ConsensusMsgPeers(), supported)
+	metricConsensusMsgSkipped("unsupported").Add(skips.unsupported)
+	metricConsensusMsgSkipped("backoff").Add(skips.backoff)
+	metricConsensusMsgSkipped("probing").Add(skips.probing)
+	for _, t := range targets {
+		go func(t consensusMsgTarget) {
+			if done := s.consensusMsgSend.done; done != nil {
+				defer done()
+			}
+			res, err := net.SendConsensusMsg(s.ctx, t.pid, envelope, consensusMsgSendTimeout)
 			if err != nil {
-				log.Debug("hotstuff: consensus_msg send failed", "peer", pid, "err", err)
+				log.Debug("hotstuff: consensus_msg send failed", "peer", t.pid, "err", err)
 				if s.ctx.Err() == nil { // shutdown is not the peer's fault
-					s.consensusMsgSend.record(pid, err)
+					if errors.Is(err, ErrConsensusMsgUnsupported) {
+						metricConsensusMsgSendFailed("unsupported").Inc()
+					} else {
+						metricConsensusMsgSendFailed("other").Inc()
+					}
+					s.consensusMsgSend.record(t, err)
 				}
 				return
 			}
-			s.consensusMsgSend.record(pid, nil)
+			s.consensusMsgSend.record(t, nil)
 			metricConsensusMsgSent(res).Inc()
-		}(pid)
+		}(t)
 	}
 }
 
