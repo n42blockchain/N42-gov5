@@ -367,7 +367,8 @@ func (s *Service) gossipSeenViaConsensusMsg(msg *ConsensusMsg) bool {
 // sendConsensusMsgDirect sends this node's Timeout to every connected peer
 // over the AM42 transport, alongside its gossip publish. Failures (a peer
 // without the protocol, a timeout) are ignored: gossip stays the primary
-// path.
+// path. Peers that lack the protocol, or failed three sends in a row, are
+// skipped (consensus_msg_backoff.go).
 func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 	net := s.consensusMsgNet
 	if net == nil || s.h2V4Identity == nil || msg == nil || msg.Type != MsgTimeout {
@@ -378,13 +379,21 @@ func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 		log.Debug("hotstuff: consensus_msg encode failed", "err", err)
 		return
 	}
-	for _, pid := range net.ConsensusMsgPeers() {
+	targets, skipped := s.consensusMsgSend.admit(net.ConsensusMsgPeers())
+	if skipped > 0 {
+		metricConsensusMsgSkipped.Add(skipped)
+	}
+	for _, pid := range targets {
 		go func(pid peer.ID) {
 			res, err := net.SendConsensusMsg(s.ctx, pid, envelope, consensusMsgSendTimeout)
 			if err != nil {
 				log.Debug("hotstuff: consensus_msg send failed", "peer", pid, "err", err)
+				if s.ctx.Err() == nil { // shutdown is not the peer's fault
+					s.consensusMsgSend.record(pid, err)
+				}
 				return
 			}
+			s.consensusMsgSend.record(pid, nil)
 			metricConsensusMsgSent(res).Inc()
 		}(pid)
 	}

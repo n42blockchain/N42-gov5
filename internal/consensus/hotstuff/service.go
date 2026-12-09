@@ -631,6 +631,8 @@ type Service struct {
 	consensusMsgNet   ConsensusMsgNetwork
 	consensusMsgLimit *consensusMsgLimiter
 	consensusMsgSeen  consensusMsgSeen
+	// consensusMsgSend is the sender's per-peer back-off state.
+	consensusMsgSend consensusMsgSendState
 	// consensusMsgVerifySlots bounds concurrent transport signature checks.
 	consensusMsgVerifySlots chan struct{}
 	// consensusMsgGossipForwardOnly counts gossip copies forwarded but not

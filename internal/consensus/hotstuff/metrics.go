@@ -121,6 +121,10 @@ func metricConsensusMsgSent(result byte) prometheus.Counter {
 	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_consensus_msg_sent_total{result="%d"}`, result))
 }
 
+// metricConsensusMsgSkipped counts sends skipped by the per-peer back-off
+// (protocol unsupported, or three unanswered sends).
+var metricConsensusMsgSkipped = prometheus.GetOrCreateCounter(`hotstuff_consensus_msg_skipped_total`)
+
 func metricTimeoutSent(cause string) prometheus.Counter {
 	return prometheus.GetOrCreateCounter(fmt.Sprintf(`hotstuff_timeout_sent_total{cause=%q}`, cause))
 }
