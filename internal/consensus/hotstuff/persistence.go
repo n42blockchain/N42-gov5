@@ -135,6 +135,34 @@ func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	if err != nil {
 		return err
 	}
+	return writeConsensusState(tx, state)
+}
+
+// DropEntryCertificates removes the selected entry certificates (V14-1)
+// from the record on disk, which the monotonic merge of SaveConsensusState
+// would otherwise keep forever. Recovery calls it for a journalled entry
+// certificate that does not verify (one recorded unverified by an older
+// binary, or a damaged record), so it is neither restored nor written back.
+// Every other field is left as it is. No record: nothing to do.
+func DropEntryCertificates(tx kv.RwTx, tc, jc, qc bool) error {
+	st, err := LoadConsensusState(tx)
+	if err != nil || st == nil {
+		return err
+	}
+	if tc {
+		st.EntryTC = nil
+	}
+	if jc {
+		st.EntryJC = nil
+	}
+	if qc {
+		st.EntryQC = nil
+	}
+	return writeConsensusState(tx, st)
+}
+
+// writeConsensusState encodes state and writes it as is, without the merge.
+func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	lockedQCBytes, err := encodeQC(&state.LockedQC)
 	if err != nil {
 		return fmt.Errorf("encode locked_qc: %w", err)
