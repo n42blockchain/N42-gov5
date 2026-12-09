@@ -40,6 +40,13 @@ const (
 	// MaxFutureMessages is the maximum number of buffered future-view messages.
 	MaxFutureMessages = 256
 
+	// MaxFutureMessagesPerSender bounds the buffered future-view messages
+	// one (claimed) sender may hold. A future message is buffered before
+	// its signature or proposer is checked, so without it a single sender
+	// could fill the whole buffer at no cost and evict honest messages for
+	// the next view.
+	MaxFutureMessagesPerSender = 32
+
 	// MaxImportedBlocks limits the imported block hash cache size.
 	MaxImportedBlocks = 64
 
@@ -787,8 +794,73 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 }
 
 type futureMsg struct {
-	view ViewNumber
-	msg  ConsensusMsg
+	view   ViewNumber
+	sender ValidatorIndex
+	msg    ConsensusMsg
+}
+
+// futureMsgSender is the sender a buffered message is counted against: the
+// voter, the proposer, or (a PrepareQC message names none) the leader of
+// its view. It is the CLAIMED sender: nothing is verified before buffering.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) futureMsgSender(msg ConsensusMsg, view ViewNumber) ValidatorIndex {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return p.Proposer
+	case *Vote:
+		return p.Voter
+	case *CommitVote:
+		return p.Voter
+	case *TimeoutMessage:
+		return p.Sender
+	}
+	return e.LeaderForView(view, e.validatorSet())
+}
+
+// bufferFutureMsg keeps msg for view, within MaxFutureMessagesPerSender
+// for its sender and MaxFutureMessages in all. A sender at its cap keeps
+// its lowest views: the new message replaces that sender's highest one
+// when lower, else it is dropped. A full buffer evicts its lowest view.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
+	sender := e.futureMsgSender(msg, view)
+	if vs := e.validatorSet(); vs != nil && uint32(sender) >= vs.Len() {
+		// No such member: a claimed index outside the set would escape
+		// the per-sender cap.
+		log.Debug("hotstuff: future message dropped, sender not in the set", "sender", sender, "view", view)
+		return
+	}
+	held, highIdx := 0, -1
+	for i, fm := range e.futureMsgBuffer {
+		if fm.sender != sender {
+			continue
+		}
+		held++
+		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view {
+			highIdx = i
+		}
+	}
+	if held >= MaxFutureMessagesPerSender {
+		if view >= e.futureMsgBuffer[highIdx].view {
+			log.Debug("hotstuff: future message dropped, sender at its buffer cap",
+				"sender", sender, "view", view, "held", held)
+			return
+		}
+		e.futureMsgBuffer[highIdx] = futureMsg{view: view, sender: sender, msg: msg}
+		return
+	}
+	if len(e.futureMsgBuffer) >= MaxFutureMessages {
+		// Evict lowest view entry.
+		minIdx := 0
+		for i, fm := range e.futureMsgBuffer {
+			if fm.view < e.futureMsgBuffer[minIdx].view {
+				minIdx = i
+			}
+		}
+		e.futureMsgBuffer[minIdx] = e.futureMsgBuffer[len(e.futureMsgBuffer)-1]
+		e.futureMsgBuffer = e.futureMsgBuffer[:len(e.futureMsgBuffer)-1]
+	}
+	e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: view, sender: sender, msg: msg})
 }
 
 // ViewTiming tracks per-view timing for latency diagnostics. Which fields are
@@ -1973,18 +2045,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 
 		if msgView > currentView && !isExempt {
 			if msgView <= currentView+FutureViewWindow {
-				if len(e.futureMsgBuffer) >= MaxFutureMessages {
-					// Evict lowest view entry.
-					minIdx := 0
-					for i, fm := range e.futureMsgBuffer {
-						if fm.view < e.futureMsgBuffer[minIdx].view {
-							minIdx = i
-						}
-					}
-					e.futureMsgBuffer[minIdx] = e.futureMsgBuffer[len(e.futureMsgBuffer)-1]
-					e.futureMsgBuffer = e.futureMsgBuffer[:len(e.futureMsgBuffer)-1]
-				}
-				e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: msgView, msg: msg})
+				e.bufferFutureMsg(msgView, msg)
 				return nil
 			}
 
@@ -1997,7 +2058,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow &&
 					len(e.futureMsgBuffer) < MaxFutureMessages {
-					e.futureMsgBuffer = append(e.futureMsgBuffer, futureMsg{view: msgView, msg: msg})
+					e.bufferFutureMsg(msgView, msg)
 				}
 			}
 			return nil
