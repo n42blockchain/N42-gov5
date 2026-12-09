@@ -1,6 +1,11 @@
 // p1-many-keys derives the profile-1 test keys of validators 0..N-1 and, when a
 // genesis file is given, checks every BLS public key against its validator set.
 //
+// PUBLIC TEST KEYS ONLY. Every secret this tool prints is derived from a fixed
+// public string, so anyone can compute it. Never use these keys, or a genesis
+// that lists their public keys, on a live chain. Live validator keys come from
+// a CSPRNG and are kept outside the repository.
+//
 // Usage: p1-many-keys [-genesis genesis.json] [-n 100]
 // Output, one line per index: <i> <bls-secret-hex> <bls-pub-hex> <net-key-hex> <peer-id>
 // BLS secret = 0x00 || sha256("n42-profile1-test-validator-<i>")[1:].
