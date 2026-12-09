@@ -340,6 +340,9 @@ type ConsensusEngine struct {
 
 	// Future message buffer
 	futureMsgBuffer []futureMsg
+	// futureSigSkips counts future Proposal copies whose proposer pairing
+	// was skipped (futureProposalSigKnown).
+	futureSigSkips uint64
 	// Latest verified future timeout reported by each validator. A weak
 	// synchronizer may use f+1 distinct reports to recover from legitimately
 	// scattered persisted views without trusting a single sender.
@@ -871,7 +874,8 @@ func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *
 		// copy with a bad JustifyQC or PrepareQC is dropped here, so it
 		// cannot take a slot of the genuine one (second review, finding 1).
 		return p.Proposer, true, p.Proposer == e.LeaderForView(view, vs) &&
-			sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash)) &&
+			(e.futureProposalSigKnown(view, p) ||
+				sig(p.Proposer, p.Signature, e.proposalSigningMessage(view, p.BlockHash))) &&
 			(p.JustifyQC.View == 0 || e.verifyQCAnyDomainWithSet(&p.JustifyQC,
 				e.resolveQCValidatorSet(p.JustifyQC.View, len(p.JustifyQC.Signers))) == nil) &&
 			(p.PrepareQC == nil || e.verifyQCWithSet(p.PrepareQC,
@@ -887,6 +891,23 @@ func (e *ConsensusEngine) checkFutureMsg(msg ConsensusMsg, view ViewNumber, vs *
 			e.verifyQCWithSet(&p.QC, vs) == nil
 	}
 	return 0, false, false
+}
+
+// futureProposalSigKnown reports whether a verified buffered copy of the
+// same (view, proposer, block) carries the same signature bytes, so a copy
+// that differs only in unsigned fields skips the proposer pairing (the
+// same bytes over the same signed message give the same verdict). Counted
+// in futureSigSkips. Caller must hold e.mu.
+func (e *ConsensusEngine) futureProposalSigKnown(view ViewNumber, p *Proposal) bool {
+	for _, fm := range e.futureMsgBuffer {
+		q, ok := fm.msg.Payload.(*Proposal)
+		if ok && fm.verified && fm.view == view && q.Proposer == p.Proposer && q.BlockHash == p.BlockHash &&
+			bytes.Equal(q.Signature, p.Signature) {
+			e.futureSigSkips++
+			return true
+		}
+	}
+	return false
 }
 
 // bufferFutureMsg keeps msg for view. A byte-identical copy of a buffered
