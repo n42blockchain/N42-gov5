@@ -59,3 +59,75 @@ func TestAM48_FutureBufferReplayCannotEvictLeaderProposal(t *testing.T) {
 		t.Fatalf("the leader's buffered Proposal was evicted by its own votes at the same view (%d left)", p)
 	}
 }
+
+// A tampered copy (unsigned JustifyQC changed) of the leader's Proposal
+// that arrives first does not shut out the genuine one; a third copy with
+// the same key is dropped.
+func TestAM48_FutureBufferTamperedCopyKeepsGenuine(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	const view ViewNumber = 3
+	e.mu.Lock()
+	leader := e.LeaderForView(view, e.validatorSet())
+	e.mu.Unlock()
+	h := types.Hash{0x5c}
+	sig := setup.keys[leader].Sign(e.proposalSigningMessage(view, h)).Marshal()
+	mk := func(j byte) *Proposal {
+		return &Proposal{View: view, BlockHash: h, Proposer: leader, Signature: sig,
+			JustifyQC: QuorumCertificate{View: 1, BlockHash: types.Hash{j}}}
+	}
+	for _, p := range []*Proposal{mk(0xee), mk(0x01), mk(0x02)} {
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: MsgProposal, Payload: p}}); err != nil {
+			t.Fatalf("future proposal: %v", err)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var got []byte
+	for _, fm := range e.futureMsgBuffer {
+		if p, ok := fm.msg.Payload.(*Proposal); ok {
+			got = append(got, p.JustifyQC.BlockHash[0])
+		}
+	}
+	if len(got) != 2 || got[0] != 0xee || got[1] != 0x01 {
+		t.Fatalf("buffered proposal copies %x, want the tampered one and the genuine one (ee 01)", got)
+	}
+}
+
+// The cap-path guard: when the sender's highest view holds only its
+// Proposals, another message of that sender at the same view does not
+// evict one.
+func TestAM48_FutureBufferCapKeepsProposalsAtHighestView(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	const view ViewNumber = 3
+	e.mu.Lock()
+	leader := e.LeaderForView(view, e.validatorSet())
+	e.mu.Unlock()
+	send := func(typ ConsensusMsgType, p interface{}) {
+		t.Helper()
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: ConsensusMsg{Type: typ, Payload: p}}); err != nil {
+			t.Fatalf("future message: %v", err)
+		}
+	}
+	for i := 0; i < MaxFutureMessagesPerSender; i++ {
+		h := types.Hash{0x6d, byte(i)}
+		send(MsgProposal, &Proposal{View: view, BlockHash: h, Proposer: leader,
+			Signature: setup.keys[leader].Sign(e.proposalSigningMessage(view, h)).Marshal()})
+	}
+	send(MsgVote, fbSignedVote(setup, e, leader, view, types.Hash{0x6e}))
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	props, votes := 0, 0
+	for _, fm := range e.futureMsgBuffer {
+		switch fm.msg.Type {
+		case MsgProposal:
+			props++
+		case MsgVote:
+			votes++
+		}
+	}
+	if props != MaxFutureMessagesPerSender || votes != 0 {
+		t.Fatalf("leader holds %d proposals and %d votes, want %d and 0", props, votes, MaxFutureMessagesPerSender)
+	}
+}

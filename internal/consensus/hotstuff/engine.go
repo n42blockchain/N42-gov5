@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,10 @@ const (
 	// yet). They never evict a verified message. The buffer holds at most
 	// MaxFutureMessages + MaxFutureUnverified messages.
 	MaxFutureUnverified = 64
+
+	// maxFutureCopiesPerKey bounds the verified future messages kept per
+	// (type, view, sender, hash) key (bufferFutureMsg).
+	maxFutureCopiesPerKey = 2
 
 	// MaxImportedBlocks limits the imported block hash cache size.
 	MaxImportedBlocks = 64
@@ -894,19 +899,32 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		return
 	}
 	// A replayed copy of a member's genuine message is dropped before the
-	// count, so replays cannot use up the member's slots. At the cap the
+	// count, so replays cannot use up the member's slots. The key (type,
+	// view, sender, hash) leaves out unsigned fields (JustifyQC, the
+	// PrepareQC, TxRootHash, HighQC, HighTC), so a tampered copy that
+	// arrives first must not shut out the genuine one: up to
+	// maxFutureCopiesPerKey copies per key are kept, a byte-identical copy
+	// is always dropped, and a further copy is dropped. At the cap the
 	// victim is the sender's highest-view entry, a non-Proposal one on a
 	// tie; a buffered Proposal is never evicted by another message of the
 	// sender at the same view.
 	hash := futureMsgHash(msg)
-	held, highIdx := 0, -1
+	var encoded []byte
+	held, highIdx, copies := 0, -1, 0
 	for i, fm := range e.futureMsgBuffer {
 		if !fm.verified || fm.sender != sender {
 			continue
 		}
 		if fm.view == view && fm.msg.Type == msg.Type && futureMsgHash(fm.msg) == hash {
-			log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
-			return
+			copies++
+			if encoded == nil {
+				encoded, _ = EncodeConsensusMsg(&msg)
+			}
+			other, err := EncodeConsensusMsg(&fm.msg)
+			if copies >= maxFutureCopiesPerKey || (err == nil && encoded != nil && bytes.Equal(other, encoded)) {
+				log.Debug("hotstuff: future message dropped, duplicate", "type", msg.Type, "sender", sender, "view", view)
+				return
+			}
 		}
 		held++
 		if highIdx < 0 || fm.view > e.futureMsgBuffer[highIdx].view ||
