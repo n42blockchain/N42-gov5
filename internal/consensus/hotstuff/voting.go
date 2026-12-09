@@ -233,9 +233,10 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	if e.voteCollector == nil || !e.voteCollector.HasQuorum(vs.QuorumSize()) || e.prepareQC != nil {
 		return nil
 	}
-	// E7a: the leader's PrepareQC step carries its own CommitVote (the
-	// self commit-vote below), so a leader that already sent Timeout(view)
-	// does not take it -- no CommitVote, no PrepareQC broadcast in view.
+	// E7a, deliberate and conservative: after its own Timeout(view) the
+	// leader neither self-votes nor broadcasts PrepareQC(view). A leader
+	// that has left view forms no certificate in it; the followers' Round-1
+	// votes are simply not turned into a PrepareQC by this node.
 	if e.voteRefusedAfterTimeout(view, "commit") {
 		return nil
 	}
@@ -312,10 +313,16 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 			if leaderWriteAfterJournalEnabled {
 				e.fireWriteLatch(blockHash, "refused")
 			}
-			return e.emit(EngineOutput{
+			if err := e.emit(EngineOutput{
 				Type:    OutputBroadcast,
 				Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
-			})
+			}); err != nil {
+				// As on the held path: a PrepareQC that never left must be
+				// rebuilt by the next vote, so release the latch.
+				e.prepareQC = nil
+				return err
+			}
+			return nil
 		}
 		// Release the formed-QC latch so the next arriving vote retries this
 		// step instead of leaving the view wedged behind a PrepareQC that was
