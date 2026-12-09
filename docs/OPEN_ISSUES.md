@@ -1010,3 +1010,10 @@ cutover. Planned direction (not ruled): verify the carrier signature before
 relay, or penalise on a failed BLS check; move learnValidatorPeer after
 verification; dedup by the signed part (kind, view, sender), ruled for the
 next pin set.
+
+## Legacy H2-v4: restored JC kept if it verifies against the current set (2026-12-09)
+
+Legacy H2-v4: a restored entry JC is now kept if it verifies against the
+current set (main bf374fcf, fix/verify-tc-before-record); it used to be
+dropped at every restart. A JC journalled in an earlier epoch is checked
+against the current set and may be dropped (liveness only).
