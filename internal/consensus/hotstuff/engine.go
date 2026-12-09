@@ -217,6 +217,10 @@ type ConsensusEngine struct {
 	// for the profile-1 header-view range check (AM38 item 6). Allocated on
 	// first use.
 	pendingJustifyViews map[ViewNumber]ViewNumber
+	// pendingJustifyAlts holds, per view, other verified justifies relayed
+	// with the same signed proposal (G3, see noteJustifyAlt). Allocated on
+	// first use.
+	pendingJustifyAlts map[ViewNumber][]justifyAlt
 	// g4RefusedView is the last view whose held prepare vote was dropped
 	// because the lock moved above its justify (log/metric once per view).
 	g4RefusedView ViewNumber
@@ -2001,6 +2005,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	for v := range e.pendingJustifyViews {
 		if v < newView {
 			delete(e.pendingJustifyViews, v)
+		}
+	}
+	for v := range e.pendingJustifyAlts {
+		if v < newView {
+			delete(e.pendingJustifyAlts, v)
 		}
 	}
 	e.equivocationTracker = make(map[ValidatorIndex]types.Hash)

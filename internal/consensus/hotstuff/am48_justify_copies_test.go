@@ -1,0 +1,36 @@
+package hotstuff
+
+import (
+	"testing"
+
+	"github.com/n42blockchain/N42/common/types"
+)
+
+// AM48 step 2, second review, finding 1: copies of the leader's signed
+// Proposal relayed with another justify (unsigned) must not stop the node
+// from voting for the genuine proposal.
+
+// Current view: a copy with a valid but stale justify arrives first and is
+// kept by G3; the genuine copy's justify (the block's parent) replaces it
+// once the parent is known, and the node votes.
+func TestAM48_StaleJustifyCopyFirstGenuineStillVoted(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out, v := v131FollowerAt(t, setup, 3)
+	blk, parent, other := types.Hash{0xa1}, types.Hash{0xa2}, types.Hash{0xa3}
+	leader := int(LeaderForView(v, setup.vs))
+	genuine := p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, v-1, parent), leader)
+	stale := *genuine
+	stale.JustifyQC = p1VoteQC(t, setup, p1TestIdentity, v-2, other)
+	if err := p1Deliver(e, MsgProposal, &stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := p1Deliver(e, MsgProposal, genuine); err != nil {
+		t.Fatal(err)
+	}
+	p1Event(t, e, EventBlockImported, parent, types.Hash{})
+	p1Executed(t, e, blk, parent)
+	p1Event(t, e, EventBlockChecked, blk, parent)
+	if n := p1Votes(out, MsgVote); n != 1 {
+		t.Fatalf("votes for the genuine proposal after a stale-justify copy: %d, want 1", n)
+	}
+}

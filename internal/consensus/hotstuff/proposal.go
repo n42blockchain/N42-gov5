@@ -488,17 +488,28 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	// proposal signature covers (view, block) only, so a relayed repeat of
 	// the same signed proposal may carry another justify; it must not
 	// overwrite what the extends rule and the AM38 item 6 range check
-	// (pendingJustifyBlocks/Views) were evaluated against.
+	// (pendingJustifyBlocks/Views) were evaluated against. A repeat with
+	// another justify (verified and safe, above) is kept as an alternative:
+	// a copy with a valid stale justify that arrived first would otherwise
+	// fail the extends rule and shut out the genuine one (AM48 step 2,
+	// second review, finding 1). The kept justify is replaced only by the
+	// one whose block is the proposed block's recorded parent
+	// (promoteJustify), which is the only justify the extends rule passes.
 	if _, seen := e.pendingJustifyBlocks[view]; seen && e.pendingProposals[view] == proposal.BlockHash {
-		log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
-		return nil
+		e.noteJustifyAlt(view, proposal.JustifyQC.View, proposal.JustifyQC.BlockHash)
+		if !e.promoteJustify(view) {
+			log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
+			return nil
+		}
+	} else {
+		e.pendingProposals[view] = proposal.BlockHash
+		e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = proposal.JustifyQC.View
+		delete(e.pendingJustifyAlts, view)
 	}
-	e.pendingProposals[view] = proposal.BlockHash
-	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
-	if e.pendingJustifyViews == nil {
-		e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
-	}
-	e.pendingJustifyViews[view] = proposal.JustifyQC.View
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
@@ -597,6 +608,7 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 // import notice (onBlockImportedAt) and the AM42 catch-up (tryStandingVote),
 // so the vote is cast exactly once, by whichever of them completes the gate.
 func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
+	e.promoteJustify(view)
 	pending, ok := e.pendingProposals[view]
 	if !ok || !e.checkedBlocks[pending] || e.roundState.HasVotedInView(view) {
 		return false, nil
@@ -1175,6 +1187,7 @@ func (e *ConsensusEngine) extendsJustifyRound2(view ViewNumber, blockHash types.
 }
 
 func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Hash, unknownRefuses bool) bool {
+	e.promoteJustify(view)
 	justify, ok := e.pendingJustifyBlocks[view]
 	if ok && justify == (types.Hash{}) && e.profile1() {
 		return e.profile1ExtendsGenesis(view, blockHash)
@@ -1202,6 +1215,80 @@ func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Ha
 		return false
 	}
 	return true
+}
+
+// maxJustifyAlts bounds the alternative justifies kept per view (G3).
+const maxJustifyAlts = 4
+
+// justifyAlt is a verified justify relayed with a repeat of the view's
+// signed proposal (G3).
+type justifyAlt struct {
+	view  ViewNumber
+	block types.Hash
+}
+
+// noteJustifyAlt records another verified justify for view's pending
+// proposal. At most maxJustifyAlts are kept, the highest views: the
+// genuine justify is the leader's high QC, so stale copies lose. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) noteJustifyAlt(view, jView ViewNumber, jBlock types.Hash) {
+	if jBlock == e.pendingJustifyBlocks[view] && jView == e.pendingJustifyViews[view] {
+		return
+	}
+	alts := e.pendingJustifyAlts[view]
+	low := -1
+	for i, a := range alts {
+		if a.block == jBlock && a.view == jView {
+			return
+		}
+		if low < 0 || a.view < alts[low].view {
+			low = i
+		}
+	}
+	if e.pendingJustifyAlts == nil {
+		e.pendingJustifyAlts = make(map[ViewNumber][]justifyAlt)
+	}
+	if len(alts) < maxJustifyAlts {
+		e.pendingJustifyAlts[view] = append(alts, justifyAlt{view: jView, block: jBlock})
+		return
+	}
+	if jView > alts[low].view {
+		alts[low] = justifyAlt{view: jView, block: jBlock}
+	}
+}
+
+// promoteJustify swaps view's kept justify for an alternative when the
+// proposed block's parent is recorded, the kept justify is not that
+// parent and an alternative is, and no Round-1 vote was cast in view.
+// Reports whether it swapped. Caller must hold e.mu.
+func (e *ConsensusEngine) promoteJustify(view ViewNumber) bool {
+	alts := e.pendingJustifyAlts[view]
+	if len(alts) == 0 || e.roundState.HasVotedInView(view) {
+		return false
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok {
+		return false
+	}
+	parent, known := e.importedParents[pending]
+	if !known || parent == (types.Hash{}) || parent == e.pendingJustifyBlocks[view] {
+		return false
+	}
+	for i, a := range alts {
+		if a.block != parent {
+			continue
+		}
+		alts[i] = justifyAlt{view: e.pendingJustifyViews[view], block: e.pendingJustifyBlocks[view]}
+		e.pendingJustifyBlocks[view] = a.block
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = a.view
+		log.Info("repeat proposal: kept justify replaced by the one the block extends (G3)",
+			"view", view, "blockHash", pending, "justifyView", a.view, "justifyBlock", a.block)
+		return true
+	}
+	return false
 }
 
 // onBlockImported handles a durable BlockImported event and verifies the DA
