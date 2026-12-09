@@ -6,9 +6,15 @@
 // so the gossip duplicate caches hold it back; the transport carries it
 // point to point to every connected peer.
 //
-// Receiver order (fixed): rate limit by transport peer id, decode, BLS
-// verify, seen-cache fill, engine. Answers: 0 taken or ignored, 1 invalid,
-// 2 rate-limited. Only a Timeout reaches the engine; any other kind that
+// Receiver order (fixed, n42-52 ruling 2026-12-09): rate limit by
+// transport peer id; decode and AM36 structural checks; receiver not ready
+// (engine missing or service stopped) and, for a Timeout, the committee of
+// its view unknown; a free verify slot; BLS verify; seen-cache fill;
+// engine. Answers: 0 taken or ignored, 1 invalid, 2 busy / not accepted
+// now (rate limit, no verify slot, receiver not ready, unknown committee).
+// A not-ready or unknown-committee request still counts once against its
+// peer's rate budget, adds no penalty, runs no BLS check and never reaches
+// the engine. Only a Timeout reaches the engine; any other kind that
 // passes AM36 is answered 0 and dropped. The rpc path never consults the
 // seen-cache; it fills it, so gossip drops a Timeout rpc already delivered.
 
@@ -31,8 +37,10 @@ import (
 
 // The one-byte answers.
 const (
-	consensusMsgTaken       byte = 0
-	consensusMsgInvalid     byte = 1
+	consensusMsgTaken   byte = 0
+	consensusMsgInvalid byte = 1
+	// consensusMsgRateLimited is result 2, "busy / not accepted now": the
+	// rate limit, no free verify slot, or a receiver that is not ready.
 	consensusMsgRateLimited byte = 2
 )
 
@@ -297,12 +305,15 @@ func (s *Service) handleConsensusMsg(envelope []byte, from peer.ID) byte {
 }
 
 func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.Time) byte {
-	ce := s.consensusEngine()
-	if ce == nil || s.h2V4Identity == nil || s.consensusMsgLimit == nil {
-		return consensusMsgTaken
+	// Not serving (no limiter or identity, so nothing to count the request
+	// against or decode it with): busy. Unreachable once
+	// startConsensusMsgs installed the handler.
+	if s.h2V4Identity == nil || s.consensusMsgLimit == nil {
+		return consensusMsgRateLimited
 	}
 	// Rate limit by transport peer, before anything is validated. Bytes
-	// too short to name a kind and a view leave no entry.
+	// too short to name a kind and a view leave no entry. Every other
+	// request counts once here, including one answered 2 below.
 	if len(envelope) < consensusMsgKeyBytes {
 		return consensusMsgInvalid
 	}
@@ -311,7 +322,9 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if !s.consensusMsgLimit.allow(from, consensusMsgKey{kind: kind, view: view}, now) {
 		return consensusMsgRateLimited
 	}
-	// Decode and AM36, as gossip.
+	// Decode and AM36, as gossip. Structural failures are 1 whatever the
+	// view; the profile-1 signer-index check runs only with the engine's
+	// genesis set, which governs every view (AM5).
 	env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
 	if err != nil {
 		if errors.Is(err, errH2V4IdentityMismatch) {
@@ -324,13 +337,27 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		return consensusMsgInvalid
 	}
 	msg := env.Message
-	if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
+	ce := s.consensusEngine()
+	var p1 *ValidatorSet
+	if ce != nil {
+		p1 = ce.p1SetHint.Load()
+	}
+	if err := checkConsensusMsgFields(msg, p1); err != nil {
 		s.noteDecodeFailure("fields", "consensus-msg", err)
 		return consensusMsgInvalid
+	}
+	// Receiver not ready: no engine, or the service is stopped.
+	if !s.consensusMsgReady(ce) {
+		return consensusMsgRateLimited
 	}
 	timeout, ok := msg.Payload.(*TimeoutMessage)
 	if msg.Type != MsgTimeout || !ok || timeout == nil {
 		return consensusMsgTaken // the transport carries Timeouts only
+	}
+	// No committee for the Timeout's view: 2, never 1, and never checked
+	// against another set as a substitute.
+	if !consensusMsgCommitteeKnown(ce, timeout.View) {
+		return consensusMsgRateLimited
 	}
 	// BLS verify before any state change, off the engine lock and bounded:
 	// with no free slot the request is answered 2 (its budget entry stays
@@ -352,6 +379,43 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		}
 	}
 	return consensusMsgTaken
+}
+
+// consensusMsgReady reports whether the receiver can process a Timeout now:
+// it has an engine and the service is not stopped. gov5 has no separate
+// "loop started" state: the handler is installed inside Start, and the
+// engine processes events synchronously.
+func (s *Service) consensusMsgReady(ce *ConsensusEngine) bool {
+	return ce != nil && (s.ctx == nil || s.ctx.Err() == nil)
+}
+
+// consensusMsgCommitteeKnown reports whether the receiver holds the
+// committee that governs view, the set the transport's BLS check uses
+// (the current one). A variable so tests can count or override the lookup.
+var consensusMsgCommitteeKnown = func(ce *ConsensusEngine, view ViewNumber) bool {
+	return ce.consensusMsgCommitteeKnown(view)
+}
+
+// consensusMsgCommitteeKnown: on profile 1 the genesis set governs every
+// view (AM5). Otherwise the current set governs exactly the epochs
+// [setSinceEpoch, currentEpoch]; a later epoch's set is not known yet (even
+// when staged, the transport would verify against the current set), and an
+// earlier one is not the set VerifyTimeoutSignature uses.
+func (e *ConsensusEngine) consensusMsgCommitteeKnown(view ViewNumber) bool {
+	if e.p1SetHint.Load() != nil {
+		return true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	em := e.epochManager
+	if em == nil || em.currentSet == nil {
+		return false
+	}
+	if !em.EpochsEnabled() {
+		return true
+	}
+	epoch := em.EpochForView(uint64(view))
+	return epoch >= em.setSinceEpoch && epoch <= em.currentEpoch
 }
 
 // gossipSeenViaConsensusMsg reports whether a gossiped Timeout was already
@@ -421,6 +485,10 @@ func (s *Service) verifyConsensusMsgTimeout(ce *ConsensusEngine, timeout *Timeou
 		return false
 	}
 	defer func() { <-s.consensusMsgVerifySlots }()
-	*ok = ce.VerifyTimeoutSignature(timeout)
+	*ok = consensusMsgVerifySignature(ce, timeout)
 	return true
 }
+
+// consensusMsgVerifySignature is the transport's BLS check; a variable so
+// tests can count it.
+var consensusMsgVerifySignature = (*ConsensusEngine).VerifyTimeoutSignature

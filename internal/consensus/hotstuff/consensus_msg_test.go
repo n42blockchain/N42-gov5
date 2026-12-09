@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM42 transport: vector V13 (n42-rs e69a47a99,
+// AM42 transport: vector V13 (n42-rs 740373601, on origin/main a982be977,
 // crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json, copied
 // byte-identical into testdata/am42_consensus_msg_v13.json), the per-peer
 // rate limit, the gossip seen-set, and the sender flag.
@@ -32,8 +32,8 @@ import (
 )
 
 // v13SHA256 pins testdata/am42_consensus_msg_v13.json (SHA256SUMS of n42-rs
-// e69a47a99).
-const v13SHA256 = "141e249e6e88801f7747a07de23656d63bc3be73357cbe3a2c94ec474e019723"
+// 740373601).
+const v13SHA256 = "0f4c9af7722c49baa0a85a9734703d69532619994f8e3700e7152885417b87a4"
 
 type v13Message struct {
 	Envelope         string `json:"envelope"`
@@ -66,6 +66,10 @@ type v13File struct {
 			Message        string `json:"message"`
 			Peer           string `json:"peer"`
 			Result         byte   `json:"result"`
+			// ReceiverReady and CommitteeKnown (default true) are the
+			// receiver's not-ready inputs (n42-52 ruling 2026-12-09).
+			ReceiverReady  *bool `json:"receiverReady"`
+			CommitteeKnown *bool `json:"committeeKnown"`
 		} `json:"steps"`
 	} `json:"cases"`
 }
@@ -197,7 +201,22 @@ func TestConsensusMsgV13Cases(t *testing.T) {
 				for len(s.consensusMsgVerifySlots) > st.ChecksInFlight {
 					<-s.consensusMsgVerifySlots
 				}
+				// Not ready: the service is stopped. Unknown committee: the
+				// lookup says so (a profile-1 receiver always knows it; the
+				// real epoch lookup is covered by
+				// TestConsensusMsgUnknownCommitteeAnswersBusy).
+				ctx := s.ctx
+				if st.ReceiverReady != nil && !*st.ReceiverReady {
+					stopped, cancel := context.WithCancel(context.Background())
+					cancel()
+					s.ctx = stopped
+				}
+				if st.CommitteeKnown != nil && !*st.CommitteeKnown {
+					setConsensusMsgCommitteeKnown(t, func(*ConsensusEngine, ViewNumber) bool { return false })
+				}
 				got := s.handleConsensusMsgAt(unhex(t, m.Envelope), peer.ID(st.Peer), t0.Add(time.Duration(st.AtMs)*time.Millisecond))
+				s.ctx = ctx
+				restoreConsensusMsgHooks()
 				if got != st.Result {
 					t.Fatalf("step %d (%s at +%d ms from %s): answer %d, want %d", i, st.Message, st.AtMs, st.Peer, got, st.Result)
 				}
