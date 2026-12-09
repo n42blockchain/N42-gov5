@@ -258,7 +258,7 @@ func (s *Service) openVoteStore() (retErr error) {
 	// Profile 1: the vote store's records are checked against the genesis
 	// set before anything is merged into chaindata, so a refused start
 	// leaves both stores as they were.
-	if err = s.profile1CheckEpochRecords("vote store", epochs); err != nil {
+	if err = db.View(s.ctx, func(tx kv.Tx) error { return s.profile1CheckStoredEpochs("vote store", tx) }); err != nil {
 		return err
 	}
 	if len(binding) == 0 {
@@ -286,11 +286,7 @@ func (s *Service) openVoteStore() (retErr error) {
 			// The chaindata records too: a newer vote-store epoch would
 			// otherwise overwrite a differing one before recoverEpochState
 			// sees it.
-			mainEpochs, e := readVoteEpoch(tx)
-			if e != nil {
-				return e
-			}
-			if e = s.profile1CheckEpochRecords("chaindata", mainEpochs); e != nil {
+			if e = s.profile1CheckStoredEpochs("chaindata", tx); e != nil {
 				return e
 			}
 			if e = SaveConsensusState(tx, journal); e != nil {
@@ -306,25 +302,38 @@ func (s *Service) openVoteStore() (retErr error) {
 	return nil
 }
 
-// profile1CheckEpochRecords compares the active and staged records of
-// snapshot (read from store) with the profile-1 genesis set. nil on other
-// chains; ErrProfile1SetMissing when the chain config is profile 1 but the
-// engine holds no genesis set.
-func (s *Service) profile1CheckEpochRecords(store string, snapshot *voteEpochSnapshot) error {
+// profile1CheckStoredEpochs compares the raw active and staged records
+// in tx (read from store) with the profile-1 genesis set. A present record
+// is checked even with zero validators (readVoteEpoch would drop an empty
+// staged record and the merge would then delete it), so an empty record is
+// a difference. nil on other chains; ErrProfile1SetMissing when the chain
+// config is profile 1 but the engine holds no genesis set.
+func (s *Service) profile1CheckStoredEpochs(store string, tx kv.Tx) error {
 	ce := s.engine.Engine()
-	if ce == nil || snapshot == nil {
+	if ce == nil {
 		return nil
 	}
 	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
 		return ErrProfile1SetMissing
 	}
-	if r := snapshot.Active; r != nil {
-		if err := ce.profile1PersistedSetError(store+" active", r.Epoch, r.Validators, r.F); err != nil {
+	if ce.profile1SetSafe() == nil {
+		return nil
+	}
+	epoch, vals, f, ok, err := LoadActiveEpoch(tx)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := ce.profile1PersistedSetError(store+" active", epoch, vals, f); err != nil {
 			return err
 		}
 	}
-	if r := snapshot.Staged; r != nil {
-		if err := ce.profile1PersistedSetError(store+" staged", r.Epoch, r.Validators, r.F); err != nil {
+	epoch, vals, f, err = LoadStagedEpoch(tx)
+	if err != nil {
+		return err
+	}
+	if vals != nil { // present, possibly empty
+		if err := ce.profile1PersistedSetError(store+" staged", epoch, vals, f); err != nil {
 			return err
 		}
 	}
