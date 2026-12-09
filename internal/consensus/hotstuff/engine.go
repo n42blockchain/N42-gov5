@@ -974,23 +974,68 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 // (V14-1): the TC becomes the highest TC held, the JC the join certificate
 // held, so the invariant (a QC, TC or JC with enter() >= w for every view w
 // this node signed in) survives the restart and V14-1 reports them. Never
-// lowers either. Must only be called before the engine starts processing
-// events.
-func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) {
+// lowers either. A certificate that does not verify is dropped and reported
+// (tcDropped, jcDropped): the highest TC is re-sent and journalled, and an
+// older binary recorded a non-advancing TC without verifying it. Must only
+// be called before the engine starts processing events.
+func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) (tcDropped, jcDropped bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.roundState.UpdateHighestTC(tc)
-	e.keepJoinCertLocked(jc)
+	if tc != nil {
+		if err := e.verifyEntryTCLocked(tc); err != nil {
+			log.Warn("hotstuff: journalled entry TC dropped, it does not verify", "tcView", tc.View, "err", err)
+			tcDropped = true
+		} else {
+			e.roundState.UpdateHighestTC(tc)
+		}
+	}
+	if jc != nil {
+		if err := e.verifyEntryJCLocked(jc); err != nil {
+			log.Warn("hotstuff: journalled entry JC dropped, it does not verify", "jcView", jc.View(), "err", err)
+			jcDropped = true
+		} else {
+			e.keepJoinCertLocked(jc)
+		}
+	}
+	return tcDropped, jcDropped
+}
+
+// verifyEntryTCLocked verifies a journalled entry TC as a SyncInfo TC.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) verifyEntryTCLocked(tc *TimeoutCertificate) error {
+	if tc.View == 0 || !certViewValid(tc.View) {
+		return &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
+	}
+	return e.verifySyncInfoTC(tc)
+}
+
+// verifyEntryJCLocked verifies a journalled entry JC against the profile-1
+// set; JCs are journalled only on profile 1, so elsewhere none verifies.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) verifyEntryJCLocked(jc *JoinCertificate) error {
+	if e.p1Set == nil || e.h2V4Identity == nil {
+		return errors.New("join certificate outside profile 1")
+	}
+	return VerifyJC(*e.h2V4Identity, e.p1Set, jc)
 }
 
 // RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry
 // QC held, for enter() and V14-1 reports. It does not touch the lock.
-// Never lowers it. Must only be called before the engine starts
-// processing events.
-func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) {
+// Never lowers it. A QC that does not verify (in either signing domain,
+// as every embedded QC) is dropped and reported. Must only be called
+// before the engine starts processing events.
+func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) (dropped bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if qc == nil {
+		return false
+	}
+	if err := e.verifyEmbeddedQC(qc); err != nil {
+		log.Warn("hotstuff: journalled entry QC dropped, it does not verify", "qcView", qc.View, "err", err)
+		return true
+	}
 	e.keepEntryQCLocked(qc)
+	return false
 }
 
 // keepEntryQCLocked keeps qc as the entry QC held when it is above the
