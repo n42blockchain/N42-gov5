@@ -143,7 +143,10 @@ func TestConsensusMsgStatelessBeforeCommittee(t *testing.T) {
 //     h2_fields_in_range);
 //   - index: the signer index is judged only for a Timeout, so a
 //     well-formed non-Timeout with an out-of-range index is 0 (2 when the
-//     receiver is not ready).
+//     receiver is not ready);
+//   - width: certificate bitmap width is committee-dependent: judged only
+//     for a Timeout's HighQC once the committee is known (1), never for a
+//     non-Timeout (0, or 2 when not ready).
 func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 	v := loadV13(t)
 	view := ViewNumber(v.Messages["timeout"].View)
@@ -206,6 +209,8 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		same("timeout own (this node's)", own, 0),
 		// A HighQC (or a TC's HighQC) not below the view is valid (ruling b).
 		same("timeout HighQC view = view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view) }), 0),
+		{name: "timeout HighQC width 3", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), main: 0, want: 1, ruled: "width"},
+		{name: "timeout HighQC width 3, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), notReady: true, main: 2, want: 2},
 		same("timeout HighQC view > view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view + 5) }), 0),
 		same("timeout HighTC with HighQC view = TC view", timeoutWith(func(to *TimeoutMessage) {
 			to.HighTC = &TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 1)}
@@ -224,16 +229,18 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		{name: "commit vote voter 4", env: msg(MsgCommitVote, &CommitVote{View: view, Voter: 4, Signature: sig}), main: 1, want: 0, ruled: "index"},
 		{name: "proposal proposer 0xFFFFFFFF", env: msg(MsgProposal, &Proposal{View: view, Proposer: 0xFFFFFFFF, Signature: sig, JustifyQC: qc(view - 1)}), main: 1, want: 0, ruled: "index"},
 		same("proposal proposer 1", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view - 1)}), 0),
-		same("proposal justify width 3", msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qcW(view-1, 3)}), 1),
+		{name: "proposal justify width 3", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qcW(view-1, 3)}), main: 1, want: 0, ruled: "width"},
+		{name: "proposal justify width 3, not ready", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qcW(view-1, 3)}), notReady: true, main: 1, want: 2, ruled: "width"},
 		{name: "proposal justify = view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), main: 0, want: 1, ruled: "item5"},
 		{name: "proposal justify > view", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view + 1)}), main: 0, want: 1, ruled: "item5"},
 		{name: "proposal justify = view, not ready", env: msg(MsgProposal, &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: qc(view)}), notReady: true, main: 2, want: 1, ruled: "item5"},
 		{name: "new view leader 0xFFFFFFFF", env: msg(MsgNewView, &NewViewMsg{View: view, Leader: 0xFFFFFFFF, Signature: sig, TimeoutCert: badLeader}), main: 1, want: 0, ruled: "index"},
 		same("new view leader 1", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: badLeader}), 0),
-		same("new view TC width 3", msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3), HighQC: qc(view - 2)}}), 1),
+		{name: "new view TC width 3", env: msg(MsgNewView, &NewViewMsg{View: view, Leader: 1, Signature: sig, TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3), HighQC: qc(view - 2)}}), main: 1, want: 0, ruled: "width"},
 		{name: "decide qc view != view", env: msg(MsgDecide, &Decide{View: view, CommitQC: qc(view - 1)}), main: 0, want: 1, ruled: "item5"},
 		same("decide", msg(MsgDecide, &Decide{View: view, CommitQC: qc(view)}), 0),
-		same("prepare qc width 3", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qcW(view, 3)}), 1),
+		{name: "prepare qc width 3", env: msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qcW(view, 3)}), main: 1, want: 0, ruled: "width"},
+		{name: "decide qc width 3", env: msg(MsgDecide, &Decide{View: view, CommitQC: qcW(view, 3)}), main: 1, want: 0, ruled: "width"},
 		same("prepare qc", msg(MsgPrepareQC, &PrepareQCMsg{View: view, QC: qc(view)}), 0),
 	}
 	t0 := time.Unix(1_800_000_000, 0)
@@ -369,6 +376,74 @@ func TestConsensusMsgNonTimeoutKinds(t *testing.T) {
 		s, _, _ := v13Service(t, v)
 		if got := s.handleConsensusMsgAt(req, "A", t0); got != consensusMsgInvalid {
 			t.Fatalf("%s: answer %d, want 1", name, got)
+		}
+	}
+}
+
+// Bitmap width is committee-dependent: a Timeout's HighQC of the wrong
+// width is 1 with the committee known and 2 without it (no slot, no BLS); a
+// NewView whose TC has the wrong width is dropped with 0.
+func TestConsensusMsgBitmapWidthAfterCommittee(t *testing.T) {
+	v := loadV13(t)
+	view := ViewNumber(v.Messages["timeout"].View)
+	sig := make([]byte, 96)
+	sig[0] = 0xc0
+	to := v13Timeout(t, v)
+	to.HighQC = QuorumCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3)}
+	env := v13Envelope(t, v, &ConsensusMsg{Type: MsgTimeout, Payload: to})
+	t0 := time.Unix(1_800_000_000, 0)
+
+	for _, known := range []bool{true, false} {
+		s, _, out := v13Service(t, v)
+		committee, verify := countConsensusMsgHooks(t)
+		consensusMsgCommitteeKnown = func(*ConsensusEngine, ViewNumber) bool {
+			committee.Add(1)
+			return known
+		}
+		want := consensusMsgInvalid
+		if !known {
+			want = consensusMsgRateLimited
+		}
+		if got := s.handleConsensusMsgAt(env, "A", t0); got != want {
+			t.Fatalf("timeout HighQC width 3, committee known %v: answer %d, want %d", known, got, want)
+		}
+		if committee.Load() != 1 || verify.Load() != 0 || len(s.consensusMsgVerifySlots) != 0 || !s.consensusMsgSeen.empty() {
+			t.Fatalf("committee known %v: committee %d verify %d slots %d", known, committee.Load(), verify.Load(), len(s.consensusMsgVerifySlots))
+		}
+		noOutput(t, out)
+		restoreConsensusMsgHooks()
+	}
+
+	nv := v13Envelope(t, v, &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: view, Leader: 1, Signature: sig,
+		TimeoutCert: TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 3),
+			HighQC: QuorumCertificate{View: view - 2, AggregateSignature: sig, Signers: make([]bool, 4)}}}})
+	s, _, out := v13Service(t, v)
+	committee, verify := countConsensusMsgHooks(t)
+	if got := s.handleConsensusMsgAt(nv, "A", t0); got != consensusMsgTaken {
+		t.Fatalf("new view TC width 3: answer %d, want 0", got)
+	}
+	if committee.Load() != 0 || verify.Load() != 0 {
+		t.Fatalf("new view: committee %d verify %d", committee.Load(), verify.Load())
+	}
+	noOutput(t, out)
+}
+
+// The verifiers bound every bitmap before indexing the set, so a width the
+// receiver no longer checks up front cannot reach a pairing or an
+// out-of-range key lookup (quorum.go checkQCAggregate / checkTCAggregate).
+func TestConsensusMsgVerifierBoundsBitmapWidth(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	sig := make([]byte, 96)
+	for _, width := range []int{0, 3, 5, 1 << 12} {
+		signers := make([]bool, width)
+		for i := range signers {
+			signers[i] = true
+		}
+		if pairing, err := checkQCAggregate(&QuorumCertificate{View: 7, AggregateSignature: sig, Signers: signers}, setup.vs, []byte("m"), "test"); err == nil || pairing {
+			t.Fatalf("QC width %d: err %v pairing %v", width, err, pairing)
+		}
+		if pairing, err := checkTCAggregate(&TimeoutCertificate{View: 7, AggregateSignature: sig, Signers: signers}, setup.vs, []byte("m")); err == nil || pairing {
+			t.Fatalf("TC width %d: err %v pairing %v", width, err, pairing)
 		}
 	}
 }
