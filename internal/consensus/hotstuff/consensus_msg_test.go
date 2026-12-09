@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -664,21 +665,27 @@ func (c *testClock) Advance(d time.Duration) {
 }
 
 type backoffRig struct {
+	t     *testing.T
+	ended atomic.Int64
 	s     *Service
 	net   *scriptedConsensusMsgNet
 	clock *testClock
 	wg    sync.WaitGroup
 }
 
-func newBackoffRig(peers ...peer.ID) *backoffRig {
+func newBackoffRig(t *testing.T, peers ...peer.ID) *backoffRig {
 	id := H2V4ChainIdentity{ChainID: 94, GenesisHash: types.Hash{0x94}}
 	r := &backoffRig{
+		t:     t,
 		net:   &scriptedConsensusMsgNet{peers: peers, err: map[peer.ID]error{}, calls: map[peer.ID]int{}, supported: map[peer.ID]bool{}},
 		clock: &testClock{t: time.Unix(1_800_000_000, 0)},
 	}
 	r.s = &Service{ctx: context.Background(), h2V4Identity: &id, consensusMsgNet: r.net}
 	r.s.consensusMsgSend.now = r.clock.Now
-	r.s.consensusMsgSend.done = r.wg.Done
+	r.s.consensusMsgSend.done = func() {
+		r.ended.Add(1)
+		r.wg.Done()
+	}
 	return r
 }
 
@@ -692,9 +699,16 @@ func (r *backoffRig) callsOf(pid peer.ID) int {
 // and booked its outcome (the done hook runs after record).
 func (r *backoffRig) send() {
 	want := r.s.consensusMsgSend.admitPreview(r.net.ConsensusMsgPeers(), r.net.ConsensusMsgSupported)
+	before := r.ended.Load()
 	r.wg.Add(want)
 	r.s.sendConsensusMsgDirect(&ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{}})
-	r.wg.Wait()
+	settled := make(chan struct{})
+	go func() { r.wg.Wait(); close(settled) }()
+	select {
+	case <-settled:
+	case <-time.After(5 * time.Second):
+		r.t.Fatalf("sends did not settle: expected %d, ended %d", want, r.ended.Load()-before)
+	}
 }
 
 var errNA = fmt.Errorf("%w: na", ErrConsensusMsgUnsupported)
@@ -703,7 +717,7 @@ var errNA = fmt.Errorf("%w: na", ErrConsensusMsgUnsupported)
 // after the mark expires (a second "na" re-marks it), and is sent to again
 // at once when the peerstore reports the protocol; others are unaffected.
 func TestConsensusMsgSenderUnsupportedExpiresAndSupportHook(t *testing.T) {
-	r := newBackoffRig("old", "new")
+	r := newBackoffRig(t, "old", "new")
 	r.net.set("old", errNA)
 	for i := 0; i < 3; i++ {
 		r.send()
@@ -726,7 +740,7 @@ func TestConsensusMsgSenderUnsupportedExpiresAndSupportHook(t *testing.T) {
 	}
 
 	// The peerstore hook clears a fresh mark without waiting for expiry.
-	r2 := newBackoffRig("old")
+	r2 := newBackoffRig(t, "old")
 	r2.net.set("old", errNA)
 	r2.send()
 	r2.send()
@@ -742,7 +756,7 @@ func TestConsensusMsgSenderUnsupportedExpiresAndSupportHook(t *testing.T) {
 
 // A peer that leaves the list and returns starts fresh.
 func TestConsensusMsgSenderUnsupportedClearedOnReconnect(t *testing.T) {
-	r := newBackoffRig("old", "new")
+	r := newBackoffRig(t, "old", "new")
 	r.net.set("old", errNA)
 	r.send()
 	r.send()
@@ -763,7 +777,7 @@ func TestConsensusMsgSenderUnsupportedClearedOnReconnect(t *testing.T) {
 // Three unanswered sends back a peer off; after the period it is probed
 // once, a failed probe doubles the period, an answer resets everything.
 func TestConsensusMsgSenderBackoffAndReset(t *testing.T) {
-	r := newBackoffRig("slow", "ok")
+	r := newBackoffRig(t, "slow", "ok")
 	r.net.set("slow", errors.New("timeout"))
 	for i := 0; i < consensusMsgFailLimit+1; i++ {
 		r.send()
@@ -869,7 +883,7 @@ func TestConsensusMsgSendStateLateOutcomeAfterPrune(t *testing.T) {
 
 // A failure while the service is shutting down is not booked on the peer.
 func TestConsensusMsgSenderNoRecordOnShutdown(t *testing.T) {
-	r := newBackoffRig("p")
+	r := newBackoffRig(t, "p")
 	ctx, cancel := context.WithCancel(context.Background())
 	r.s.ctx = ctx
 	cancel()

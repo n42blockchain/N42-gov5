@@ -36,7 +36,9 @@ type ConsensusMsgSupportChecker interface {
 
 // ErrConsensusMsgUnsupported marks a send that failed because the peer does
 // not negotiate /rpc/consensus_msg/1. The transport wraps its negotiation
-// error with it; the sender then skips the peer until it reconnects.
+// error with it; the sender then skips the peer until the mark expires
+// (consensusMsgBackoffMax, followed by one probe), the peerstore reports the
+// protocol, or the peer leaves the peer list.
 var ErrConsensusMsgUnsupported = errors.New("consensus_msg: protocol unsupported by peer")
 
 // consensusMsgPeerSend is one peer's sender state. Its pointer identifies
