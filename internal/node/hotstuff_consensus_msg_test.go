@@ -6,10 +6,14 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/multiformats/go-multistream"
 
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 )
@@ -25,6 +29,8 @@ func TestHotstuffAdapterConsensusMsgLive(t *testing.T) {
 	// Before b serves: no protocol, an error.
 	if _, err := a.SendConsensusMsg(ctx, b.Host().ID(), []byte("x"), 2*time.Second); err == nil {
 		t.Fatal("send to a peer without the protocol succeeded")
+	} else if !errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+		t.Fatalf("negotiation failure not marked unsupported: %v", err)
 	}
 
 	got := make(chan []byte, 1)
@@ -53,5 +59,33 @@ func TestHotstuffAdapterConsensusMsgLive(t *testing.T) {
 	}
 	if peers := a.ConsensusMsgPeers(); len(peers) != 1 || peers[0] != b.Host().ID() {
 		t.Fatalf("peers %v", peers)
+	}
+}
+
+// Only a negotiation "not supported" verdict marks a peer unsupported; a
+// timeout or a cancelled context does not.
+func TestClassifyConsensusMsgNegotiation(t *testing.T) {
+	na := multistream.ErrNotSupported[protocol.ID]{Protos: []protocol.ID{"/x"}}
+	if err := classifyConsensusMsgNegotiation(fmt.Errorf("wrap: %w", na)); !errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+		t.Fatalf("na not marked: %v", err)
+	}
+	if err := classifyConsensusMsgNegotiation(multistream.ErrNoProtocols); !errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+		t.Fatalf("no protocols not marked: %v", err)
+	}
+	for _, e := range []error{context.DeadlineExceeded, context.Canceled, errors.New("reset")} {
+		if err := classifyConsensusMsgNegotiation(e); errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+			t.Fatalf("%v marked unsupported", e)
+		}
+	}
+}
+
+// A send on a cancelled context fails without the unsupported mark.
+func TestHotstuffAdapterConsensusMsgCancelledNotUnsupported(t *testing.T) {
+	a, b := hotstuffAdapterLiveServices(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := a.SendConsensusMsg(ctx, b.Host().ID(), []byte("x"), 2*time.Second)
+	if err == nil || errors.Is(err, hotstuff.ErrConsensusMsgUnsupported) {
+		t.Fatalf("cancelled send: %v", err)
 	}
 }

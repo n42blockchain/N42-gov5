@@ -367,7 +367,8 @@ func (s *Service) gossipSeenViaConsensusMsg(msg *ConsensusMsg) bool {
 // sendConsensusMsgDirect sends this node's Timeout to every connected peer
 // over the AM42 transport, alongside its gossip publish. Failures (a peer
 // without the protocol, a timeout) are ignored: gossip stays the primary
-// path.
+// path. Peers that lack the protocol, or failed three sends in a row, are
+// skipped (consensus_msg_backoff.go).
 func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 	net := s.consensusMsgNet
 	if net == nil || s.h2V4Identity == nil || msg == nil || msg.Type != MsgTimeout {
@@ -378,15 +379,35 @@ func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
 		log.Debug("hotstuff: consensus_msg encode failed", "err", err)
 		return
 	}
-	for _, pid := range net.ConsensusMsgPeers() {
-		go func(pid peer.ID) {
-			res, err := net.SendConsensusMsg(s.ctx, pid, envelope, consensusMsgSendTimeout)
+	var supported func(peer.ID) bool
+	if sc, ok := net.(ConsensusMsgSupportChecker); ok {
+		supported = sc.ConsensusMsgSupported
+	}
+	targets, skips := s.consensusMsgSend.admit(net.ConsensusMsgPeers(), supported)
+	metricConsensusMsgSkipped("unsupported").Add(skips.unsupported)
+	metricConsensusMsgSkipped("backoff").Add(skips.backoff)
+	metricConsensusMsgSkipped("probing").Add(skips.probing)
+	for _, t := range targets {
+		go func(t consensusMsgTarget) {
+			if done := s.consensusMsgSend.done; done != nil {
+				defer done()
+			}
+			res, err := net.SendConsensusMsg(s.ctx, t.pid, envelope, consensusMsgSendTimeout)
 			if err != nil {
-				log.Debug("hotstuff: consensus_msg send failed", "peer", pid, "err", err)
+				log.Debug("hotstuff: consensus_msg send failed", "peer", t.pid, "err", err)
+				if s.ctx.Err() == nil { // shutdown is not the peer's fault
+					if errors.Is(err, ErrConsensusMsgUnsupported) {
+						metricConsensusMsgSendFailed("unsupported").Inc()
+					} else {
+						metricConsensusMsgSendFailed("other").Inc()
+					}
+					s.consensusMsgSend.record(t, err)
+				}
 				return
 			}
+			s.consensusMsgSend.record(t, nil)
 			metricConsensusMsgSent(res).Inc()
-		}(pid)
+		}(t)
 	}
 }
 
