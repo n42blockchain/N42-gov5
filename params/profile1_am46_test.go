@@ -143,8 +143,10 @@ func TestProfile1AM46ViewAnchorEdges(t *testing.T) {
 	}
 }
 
-// TestProfile1AM46DerivationVectors checks AM46 item 3 (base_eff = base)
-// and that the file's AM45 columns are what AM45 gave.
+// TestProfile1AM46DerivationVectors checks AM46 item 3 (base_eff = base,
+// max_eff = max(max, sat(5 * base_eff))) on the constants and every
+// derivation row. The rows' AM45 columns are reference data only: no
+// AM45 derivation is left in this client to check them against.
 func TestProfile1AM46DerivationVectors(t *testing.T) {
 	v := loadAM46Vectors(t)
 	if b, m := Profile1EffectiveTimeoutsMs(v.Constants.BaseTimeoutMs, v.Constants.MaxTimeoutMs, 8000); b != v.Constants.EffectiveBaseMs || m != v.Constants.EffectiveMaxMs {
