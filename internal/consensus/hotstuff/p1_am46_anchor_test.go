@@ -4,8 +4,8 @@
 // AM46 slot-anchored view timer, as amended by AM46a, on the pacemaker and
 // the engine, driven by the pinned AM46 vectors file
 // (params/testdata/profile1/AM46). The node implements AM46a: the anchored
-// arms are checked against the am46a values; AM46's deadlineMs is the upper
-// bound (P1) only.
+// arms are checked against the am46a values; AM46's anchor + timeout(c) is
+// the upper bound (P1) only.
 
 package hotstuff
 
@@ -29,7 +29,7 @@ import (
 )
 
 // am46VectorsSHA256 is params.AM46VectorsSHA256 (a test constant there).
-const am46VectorsSHA256 = "a5c49ed582b0d98cefdd5c11a679050bc3894e17d30556b9d9fd2e9e7a64d8ad"
+const am46VectorsSHA256 = "fd01b8b19d32e3330998273a36e96b36b25285fbc71899c49641c5da58fe1958"
 
 type am46Vectors struct {
 	Constants struct {
@@ -48,19 +48,10 @@ type am46Vectors struct {
 		C               uint32 `json:"c"`
 		AnchorMs        uint64 `json:"anchorMs"`
 		TimeoutMs       uint64 `json:"timeoutMs"`
-		DeadlineMs      uint64 `json:"deadlineMs"`
 		AM46aMarginMs   uint64 `json:"am46aMarginMs"`
 		AM46aDeadlineMs uint64 `json:"am46aDeadlineMs"`
 		AM46aTerm       string `json:"am46aTerm"`
 	} `json:"anchorRows"`
-	Restart []struct {
-		BlockIntervalMs uint64 `json:"blockIntervalMs"`
-		ParentTime      uint64 `json:"parentTime"`
-		RestartMs       uint64 `json:"restartMs"`
-		C               uint32 `json:"c"`
-		AnchorMs        uint64 `json:"anchorMs"`
-		DeadlineMs      uint64 `json:"deadlineMs"`
-	} `json:"restart"`
 	UnanchoredArms []struct {
 		Arm               string `json:"arm"`
 		C                 uint32 `json:"c"`
@@ -94,7 +85,6 @@ type am46aRow struct {
 	MarginMs        uint64 `json:"marginMs"`
 	DeadlineMs      uint64 `json:"deadlineMs"`
 	Term            string `json:"term"`
-	AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
 }
 
 // am46aRestart is a restart row of the vectors' am46a section.
@@ -108,7 +98,6 @@ type am46aRestart struct {
 	AnchorMs        uint64 `json:"anchorMs"`
 	MarginMs        uint64 `json:"marginMs"`
 	DeadlineMs      uint64 `json:"deadlineMs"`
-	AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
 }
 
 func loadAM46(t *testing.T) *am46Vectors {
@@ -125,10 +114,10 @@ func loadAM46(t *testing.T) *am46Vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.AnchorRows) != 17 || len(v.Restart) != 4 || len(v.UnanchoredArms) != 6 ||
+	if len(v.AnchorRows) != 17 || len(v.UnanchoredArms) != 6 ||
 		len(v.AM46a.Rows) != 75 || len(v.AM46a.Restart) != 15 {
-		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d restart, %d unanchored, %d am46a rows, %d am46a restart",
-			len(v.AnchorRows), len(v.Restart), len(v.UnanchoredArms), len(v.AM46a.Rows), len(v.AM46a.Restart))
+		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d unanchored, %d am46a rows, %d am46a restart",
+			len(v.AnchorRows), len(v.UnanchoredArms), len(v.AM46a.Rows), len(v.AM46a.Restart))
 	}
 	for _, r := range v.AnchorRows {
 		if r.AM46aTerm == "" {
@@ -208,8 +197,8 @@ func TestProfile1AM46AnchorRowsPacemaker(t *testing.T) {
 			t.Errorf("row %d %s: deadline %d (arm %+v), want %d, m %d, %s", r.Row, r.Name, got, arm,
 				r.AM46aDeadlineMs, r.AM46aMarginMs, r.AM46aTerm)
 		}
-		if got > r.DeadlineMs || got < r.EntryMs+r.TimeoutMs {
-			t.Errorf("row %d %s: deadline %d outside [entry + T %d, AM46 %d]", r.Row, r.Name, got, r.EntryMs+r.TimeoutMs, r.DeadlineMs)
+		if got > r.AnchorMs+r.TimeoutMs || got < r.EntryMs+r.TimeoutMs {
+			t.Errorf("row %d %s: deadline %d outside [entry + T %d, AM46 anchor + T %d]", r.Row, r.Name, got, r.EntryMs+r.TimeoutMs, r.AnchorMs+r.TimeoutMs)
 		}
 		select {
 		case <-rearm:
@@ -291,8 +280,8 @@ func TestProfile1AM46aRowsPacemaker(t *testing.T) {
 			t.Errorf("am46a row %d %s c=%d: deadline %d (arm %+v), want %d, m %d, %s", i, name, r.C, got, arm,
 				r.DeadlineMs, r.MarginMs, r.Term)
 		}
-		if got > r.AM46DeadlineMs {
-			t.Errorf("am46a row %d %s c=%d: deadline %d later than AM46's %d", i, name, r.C, got, r.AM46DeadlineMs)
+		if got > r.AnchorMs+r.TimeoutMs {
+			t.Errorf("am46a row %d %s c=%d: deadline %d later than AM46's %d", i, name, r.C, got, r.AnchorMs+r.TimeoutMs)
 		}
 		checked++
 	}
@@ -389,38 +378,11 @@ func am46TimedOutEntry(t *testing.T, v *am46Vectors, intervalMs, parentTime, now
 		t.Fatal(err)
 	}
 	am46CheckUnanchored(t, "entry-into-timed-out-view", e, before, anchoredWouldBe)
-	// The anchored deadline the row rules out is anchor + timeout(c).
+	// The anchored deadline the row rules out is AM46a's
+	// max(entry + timeout(c), anchor + m(c)).
 	anchor := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, intervalMs, parentTime, nowMs)
-	if want := anchor + uint64(e.Pacemaker().TimeoutDuration(c).Milliseconds()); want != anchoredWouldBe {
-		t.Fatalf("anchoredWouldBeMs %d, anchor + timeout(c) = %d", anchoredWouldBe, want)
-	}
-}
-
-// TestProfile1AM46RestartArm: on the AM46 restart rows (which carry only
-// AM46's anchor + base_eff), RestoreState arms AM46a's max(now + base_eff,
-// anchor + m(0)) with entry = the restart time, whatever c is restored,
-// never later than AM46's deadline.
-func TestProfile1AM46RestartArm(t *testing.T) {
-	v := loadAM46(t)
-	for _, r := range v.Restart {
-		if a := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, r.BlockIntervalMs, r.ParentTime, r.RestartMs); a != r.AnchorMs {
-			t.Errorf("restart c=%d: anchor %d, want %d", r.C, a, r.AnchorMs)
-		}
-		base := v.Constants.EffectiveBaseMs
-		want := max(r.RestartMs+base, r.AnchorMs+params.Profile1MarginMs(base, r.BlockIntervalMs, base))
-		now, parent := time.UnixMilli(int64(r.RestartMs)), r.ParentTime
-		e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
-		e.RestoreState(10, am46LockQC(), GenesisQC(), r.C)
-		got := uint64(e.Pacemaker().Deadline().UnixMilli())
-		if got != want {
-			t.Errorf("restart c=%d: deadline %d, want %d (max(restart + base_eff, anchor %d + m(0)))", r.C, got, want, r.AnchorMs)
-		}
-		if got > r.DeadlineMs {
-			t.Errorf("restart c=%d: deadline %d later than AM46's %d", r.C, got, r.DeadlineMs)
-		}
-		if e.roundState.ConsecutiveTimeouts() != r.C {
-			t.Errorf("restart c=%d: c not restored (%d)", r.C, e.roundState.ConsecutiveTimeouts())
-		}
+	if want, _, _ := params.Profile1AM46aDeadlineMs(nowMs, anchor, uint64(e.Pacemaker().TimeoutDuration(c).Milliseconds()), intervalMs, v.Constants.EffectiveBaseMs); want != anchoredWouldBe {
+		t.Fatalf("anchoredWouldBeMs %d, AM46a anchored deadline = %d", anchoredWouldBe, want)
 	}
 }
 
@@ -476,7 +438,7 @@ func TestProfile1AM46UnanchoredArms(t *testing.T) {
 		case "entry-by-f+1-timeouts-own-timeout-signed":
 			// Driven end to end, with this row's numbers, by
 			// TestProfile1AM46JoinSignsUnanchored ("join, vector row, c = 4").
-			if r.NowMs != 1700000801500 || r.C != 4 || r.AnchoredWouldBeMs != 1700000832000 {
+			if r.NowMs != 1700000801500 || r.C != 4 || r.AnchoredWouldBeMs != 1700000825500 {
 				t.Fatalf("%s: row changed (%d, c %d, %d); update the join test", r.Arm, r.NowMs, r.C, r.AnchoredWouldBeMs)
 			}
 		default:
