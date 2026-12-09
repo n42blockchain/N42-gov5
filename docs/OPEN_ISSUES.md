@@ -4,6 +4,35 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Unsigned Proposal fields: relayed copies of one signed proposal (2026-12-09, branch am48/proposal-copies)
+
+The proposer's signature covers only (domain, view, block hash): `proposalSigningMessage` -> `H2V4ProposalSigningMessage(identity, view, blockHash, zero changesHash)`
+(interop_v4.go), or legacy `SigningMessage(view, blockHash)`. Any relay can re-send the leader's signed Proposal with other bytes in the
+fields below; every such copy carries a valid signature.
+
+| Field | Signed | What a relay can change | What the receiver does (internal/consensus/hotstuff) |
+|---|---|---|---|
+| View, BlockHash | yes | nothing | signature check |
+| Proposer | no, but bound | nothing: must equal leader(view) and its key must verify | leader check before the signature |
+| Signature | - | nothing (BLS signatures are deterministic) | verified |
+| JustifyQC | no | any other valid QC (stale or a fork's) | future buffer: verified before buffering, below-lock copies dropped, up to 4 copies per (view, sender, block), highest justify view kept; current view: verified + IsSafeToVote, then G3 keeps up to 4 alternative justifies (highest views) and votes with the one the block's recorded parent matches, swap only before any Round-1 vote, full vote rule (extends, G4) at cast time |
+| PrepareQC | no | drop it (nil) or put any other valid QC | future buffer: verified before buffering (a bad one drops the copy), copies ranked by it after the justify; current view: adopted only if it verifies (a lock/entry hint; losing the genuine one loses a hint, not the vote) |
+| TxRootHash | no | any value | cannot be judged before the body is imported. Damage bounded: the future buffer always admits a copy with a root no kept copy has (reserved distinct-variant slot); copies of one signed proposal that disagree on the root cancel the DA expectation (`pendingTxRoots` kept as zero, the check skipped). A relay can only turn the optional DA check off for that block, not fail the genuine block |
+
+Other messages carry unsigned SyncInfo extras (Vote/CommitVote `HighTC`, Timeout `HighQC`/`HighTC`): at most 2 future copies per
+(type, view, sender, block); a TC or QC taken from them is verified before use.
+
+The real fix is a proposer signature over the whole proposal: a wire change, candidate for the next wire version, not now.
+
+## F2: a relayed Proposal copy with another TxRootHash fails the genuine block at import (2026-12-09, liveness, firewall-covered)
+
+Before branch am48/proposal-copies, `processProposal` stored `pendingTxRoots[block] = TxRootHash` for every copy (the last copy won),
+and the future buffer kept at most 2 copies per (view, sender, block, justify). A copy with a changed TxRootHash (or two, shutting out
+the genuine copy in the buffer) left a wrong expected root, so `onBlockImportedAt` returned a DAVerificationError at import and its
+vote attempt did not run. Liveness only; reachable only from a gossip peer, and the cutover firewall keeps consensus p2p to fleet
+addresses. Present on the pin 3fc75ccb (a current-view bad-root copy after the genuine one fails DA at import). Fixed on
+am48/proposal-copies as in the table above (disagreeing roots cancel the expectation; distinct-root slot in the buffer).
+
 ## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
 
 AM48 FINAL 1.2, no-hold case: a prepare-domain QC of the current view V carried by a VERIFIED higher-view message
