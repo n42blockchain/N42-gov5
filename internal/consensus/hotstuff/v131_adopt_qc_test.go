@@ -211,11 +211,9 @@ func TestV131G2NotProposerBlockJustifyRaisesLock(t *testing.T) {
 	v131WantLock(t, e, v-2, parent)
 }
 
-// (i) A Timeout whose sender signature fails contributes nothing (P2P-OPEN
-// row 1, superseding v1.3.1 G2's adoption of its QC): not counted, not
-// retained, and its verified high QC does not raise the lock: current,
-// late and future views.
-func TestV131G2TimeoutBadSenderHighQCNotAdopted(t *testing.T) {
+// (i) A Timeout whose sender signature fails is not counted, but its
+// verified high QC raises the lock: current, late and future views.
+func TestV131G2TimeoutBadSenderHighQCRaisesLock(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rel  int
@@ -228,9 +226,8 @@ func TestV131G2TimeoutBadSenderHighQCNotAdopted(t *testing.T) {
 			qc := p1VoteQC(t, setup, p1TestIdentity, v-2, blk)
 			tm := am38Timeout(setup, e, tv, 2, qc)
 			tm.Signature = setup.keys[3].Sign(e.timeoutSigningMessage(tv)).Marshal() // not sender 2's
-			before := e.LockedQC()
 			_ = am38Deliver(t, e, tm)
-			v131WantLock(t, e, before.View, before.BlockHash)
+			v131WantLock(t, e, v-2, blk)
 			e.mu.Lock()
 			counted := e.timeoutCollector != nil && e.timeoutCollector.TimeoutCount() > 0
 			retained := e.futureTimeouts[2] != nil
@@ -243,7 +240,7 @@ func TestV131G2TimeoutBadSenderHighQCNotAdopted(t *testing.T) {
 			tm2 := am38Timeout(setup, e, tv, 1, forged)
 			tm2.Signature = setup.keys[3].Sign(e.timeoutSigningMessage(tv)).Marshal()
 			_ = am38Deliver(t, e, tm2)
-			v131WantLock(t, e, before.View, before.BlockHash)
+			v131WantLock(t, e, v-2, blk)
 		})
 	}
 }

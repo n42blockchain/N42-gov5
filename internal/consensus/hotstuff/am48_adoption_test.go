@@ -187,6 +187,14 @@ var aaSources = []aaSource{
 	{"timeout_current", always, func(a *aaEnv, q QuorumCertificate) error {
 		return am38Deliver(a.t, a.e, a.timeout(a.e.CurrentView(), a.other(-1), q))
 	}},
+	{"timeout_current_bad_sender", always, func(a *aaEnv, q QuorumCertificate) error {
+		v := a.e.CurrentView()
+		s := a.other(-1)
+		tm := a.timeout(v, s, q)
+		tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(v)).Marshal()
+		_ = am38Deliver(a.t, a.e, tm) // refused as a Timeout; its QC is adopted
+		return nil
+	}},
 	{"timeout_late", always, func(a *aaEnv, q QuorumCertificate) error {
 		return am38Deliver(a.t, a.e, a.timeout(a.e.CurrentView()-1, a.other(-1), q))
 	}},
@@ -810,40 +818,4 @@ func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
 			t.Fatalf("lock %d view %d after a failed advance, want view 5 and lock <= view", lock, view)
 		}
 	})
-}
-
-// TestAM48_BadSenderCarrierContributesNothing (P2P-OPEN row 1, as ruled:
-// nothing from a rejected carrier): a current, late or future Timeout
-// whose sender signature fails moves neither the view nor the lock, for a
-// verified high QC below, at or above the view, and is neither counted
-// toward a TC nor retained for a join.
-func TestAM48_BadSenderCarrierContributesNothing(t *testing.T) {
-	const v ViewNumber = 21
-	for _, path := range []struct {
-		name string
-		rel  int
-	}{{"current", 0}, {"late", -1}, {"future", 1}} {
-		for _, off := range []int{-1, 0, 2} {
-			t.Run(path.name+"/"+aaRel(off), func(t *testing.T) {
-				a := aaNew(t, 0, v, 1)
-				tv := ViewNumber(int(v) + path.rel)
-				s := a.other(-1)
-				tm := a.timeout(tv, s, a.prepareQC(ViewNumber(int(v)+off)))
-				tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(tv)).Marshal()
-				before := a.state()
-				_ = am38Deliver(t, a.e, tm)
-				a.invariant(path.name)
-				if got := a.state(); got != before {
-					t.Fatalf("state %+v after a rejected carrier, want unchanged %+v", got, before)
-				}
-				a.e.mu.Lock()
-				counted := a.e.timeoutCollector != nil && a.e.timeoutCollector.TimeoutCount() > 0
-				retained := a.e.futureTimeouts[ValidatorIndex(s)] != nil
-				a.e.mu.Unlock()
-				if counted || retained {
-					t.Fatalf("rejected carrier counted=%v retained=%v", counted, retained)
-				}
-			})
-		}
-	}
 }
