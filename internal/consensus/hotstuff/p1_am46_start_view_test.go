@@ -140,3 +140,66 @@ func TestProfile1AM46StartArmFromService(t *testing.T) {
 		}
 	}
 }
+
+// TestProfile1AM46AnnounceStartViewReplacesRestartArm (review N4): after a
+// restart, RestoreState arms anchor + base_eff; once the first peer is
+// up, AnnounceStartView (AM42 item 1 for the start view) replaces that arm
+// with now + base_eff, unanchored, and sends Timeout(v) at once. The leader
+// of the start view announces nothing, so its anchored restart arm stands.
+// Restart vector row c = 4: I = 8000, P = G + 800, restart 1700000801500,
+// anchor 1700000808000, deadline 1700000814000.
+func TestProfile1AM46AnnounceStartViewReplacesRestartArm(t *testing.T) {
+	v := loadAM46(t)
+	const (
+		iv         = uint64(8000)
+		parentTime = uint64(1700000800)
+		restartMs  = uint64(1700000801500)
+		c          = uint32(4)
+		anchorMs   = uint64(1700000808000)
+		deadlineMs = uint64(1700000814000)
+	)
+	if got := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, iv, parentTime, restartMs); got != anchorMs ||
+		deadlineMs != anchorMs+v.Constants.EffectiveBaseMs {
+		t.Fatalf("anchor %d, want %d; deadline %d not anchor + base_eff", got, anchorMs, deadlineMs)
+	}
+	for _, leads := range []bool{false, true} {
+		now, parent := time.UnixMilli(int64(restartMs)), parentTime
+		e, _ := am46Engine(t, v, iv, &now, &parent)
+		out := make(chan EngineOutput, 256)
+		e.mu.Lock()
+		e.outputCh = out
+		e.mu.Unlock()
+		// The start view: the first view >= 10 this node does (not) lead.
+		view := ViewNumber(10)
+		for (e.LeaderForView(view, e.validatorSet()) == e.myIndex) != leads {
+			view++
+		}
+		e.RestoreState(view, am46LockQC(), GenesisQC(), c)
+		if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != deadlineMs {
+			t.Fatalf("leads %v: restart deadline %d, want %d", leads, got, deadlineMs)
+		}
+		drainOutputs(out)
+		before := time.Now()
+		sent, err := e.AnnounceStartView(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		timeouts := am46OwnTimeouts(drainOutputs(out))
+		if leads {
+			if sent || len(timeouts) != 0 {
+				t.Fatalf("leader of the start view announced: sent %v, Timeouts %v", sent, timeouts)
+			}
+			if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != deadlineMs {
+				t.Fatalf("leader: deadline %d, want the anchored restart arm %d", got, deadlineMs)
+			}
+			continue
+		}
+		if !sent || len(timeouts) != 1 || timeouts[0] != view {
+			t.Fatalf("announce: sent %v, Timeouts %v, want Timeout(%d)", sent, timeouts, view)
+		}
+		am46CheckUnanchored(t, "announce start view", e, before, deadlineMs)
+		if e.roundState.ConsecutiveTimeouts() < c {
+			t.Fatalf("announce lowered c to %d", e.roundState.ConsecutiveTimeouts())
+		}
+	}
+}
