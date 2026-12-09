@@ -2951,7 +2951,8 @@ type HeldBlockRepusher interface {
 // whether a Timeout was sent, acted whether the announcement did anything in
 // view (a Timeout or the re-proposal): a Timeout may itself complete the TC
 // and move the engine on, so a view change after the call does not mean the
-// announcement did nothing.
+// announcement did nothing. A re-proposal that was decided but then sent
+// nothing (the view moved before the settle step) is not acted.
 func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent, acted bool, err error) {
 	var (
 		blk  block.IBlock
@@ -2964,8 +2965,7 @@ func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent,
 	if err != nil || !repropose {
 		return sent, sent, err
 	}
-	s.repushStartViewBlock(ce, view, blk, held)
-	return false, true, nil
+	return false, s.repushStartViewBlock(ce, view, blk, held), nil
 }
 
 // repushStartViewBlock re-pushes blk, the block a restarted leader is bound
@@ -2975,21 +2975,25 @@ func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent,
 // itself, after it (ProposeStartViewBlock): a view that moved on gets
 // nothing (the block is never proposed in a later view through this path),
 // a lock that moved past the block gets Timeout(view), and a member that
-// gave the view up meanwhile (its own Timeout) gets nothing either.
-func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock, held *StartViewBlock) {
-	if ok, err := ce.CheckStartViewReproposal(view, held); err != nil || !ok {
+// gave the view up meanwhile (its own Timeout) gets nothing either. It
+// reports whether anything left for view: the proposal (the block handed to
+// onBlockReady) or a Timeout(view) from either re-check.
+func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock, held *StartViewBlock) bool {
+	if ok, timedOut, err := ce.CheckStartViewReproposal(view, held); err != nil || !ok {
 		log.Warn("hotstuff: start view's block not re-pushed", "view", view,
-			"block", blk.Hash().Hex()[:12], "err", err)
-		return
+			"block", blk.Hash().Hex()[:12], "timedOut", timedOut, "err", err)
+		return timedOut
 	}
 	if err := s.blockProducer.(HeldBlockRepusher).RepushBlock(blk); err != nil {
 		log.Warn("hotstuff: re-push of the start view's block failed", "view", view,
 			"block", blk.Hash().Hex()[:12], "err", err)
 	}
-	if err := ce.ProposeStartViewBlock(view, held, blk.TxHash()); err != nil {
+	acted, err := ce.ProposeStartViewBlock(view, held, blk.TxHash())
+	if err != nil {
 		log.Warn("hotstuff: re-proposal of the start view's block failed", "view", view,
 			"block", blk.Hash().Hex()[:12], "err", err)
 	}
+	return acted
 }
 
 // heldStartViewBlock reads hash from the chain through the block producer,
@@ -3110,9 +3114,10 @@ func (s *Service) NotifyCaughtUp() {
 			if acted || ce.CurrentView() == view {
 				return
 			}
-			// A QC or TC moved the engine on while the block was read; the
-			// announcement did nothing, and the report now belongs to the
-			// new view.
+			// A QC or TC moved the engine on while the block was read or
+			// re-pushed (a re-proposal decided but never sent counts as
+			// nothing); the announcement did nothing, and the report now
+			// belongs to the new view.
 		}
 	}
 	if err := ce.OnCaughtUp(); err != nil {
