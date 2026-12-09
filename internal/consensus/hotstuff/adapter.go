@@ -1336,8 +1336,10 @@ func verifySlotNumber(cfg *params.ChainConfig, header *block.Header) error {
 
 // profile1TimerRecord is the AM45 item 5 start record of a profile-1
 // chain: the genesis timers, I, and the effective timers (AM46 values),
-// plus, when I > 0, viewTimerAnchor (AM46 item 3): "slot" when the anchor
-// is wired, "entry" when it could not be (timers then run from entry).
+// plus, when I > 0, viewTimerAnchor (AM46 item 3, AM46a item 4):
+// "slot-margin" when the anchor is wired (the AM46a rule, max(entry +
+// timeout(c), anchor + m(c))), "entry" when it could not be (timers then
+// run from entry). A log value only.
 func profile1TimerRecord(c *params.ChainConfig, anchored bool) []interface{} {
 	base, maxT := c.HotStuffTimeoutsMs()
 	rec := []interface{}{
@@ -1349,7 +1351,7 @@ func profile1TimerRecord(c *params.ChainConfig, anchored bool) []interface{} {
 	if c.HotStuff.BlockIntervalMs > 0 {
 		anchor := "entry"
 		if anchored {
-			anchor = "slot"
+			anchor = "slot-margin"
 		}
 		rec = append(rec, "viewTimerAnchor", anchor)
 	}

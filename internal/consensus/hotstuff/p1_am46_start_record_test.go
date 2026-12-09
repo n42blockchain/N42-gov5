@@ -10,8 +10,9 @@ import (
 )
 
 // TestProfile1AM46StartRecord: the AM45 item 5 record keeps its five fields
-// with the AM46 values and adds, when I > 0, viewTimerAnchor = "slot" if
-// the anchor is wired and "entry" if it is not.
+// with the AM46 values and adds, when I > 0, viewTimerAnchor =
+// "slot-margin" (AM46a item 4) if the anchor is wired and "entry" if it is
+// not.
 func TestProfile1AM46StartRecord(t *testing.T) {
 	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
 		BlockIntervalMs: 8000, BaseTimeoutMs: 6000, MaxTimeoutMs: 30000,
@@ -23,7 +24,7 @@ func TestProfile1AM46StartRecord(t *testing.T) {
 	}
 	want := map[string]interface{}{
 		"genesisBaseTimeoutMs": uint64(6000), "genesisMaxTimeoutMs": uint64(30000), "blockIntervalMs": uint64(8000),
-		"baseTimeoutMs": uint64(6000), "maxTimeoutMs": uint64(30000), "viewTimerAnchor": "slot",
+		"baseTimeoutMs": uint64(6000), "maxTimeoutMs": uint64(30000), "viewTimerAnchor": "slot-margin",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("record %v, want %v", got, want)

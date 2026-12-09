@@ -1,11 +1,14 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM46 slot-anchored view timer (profile 1, I = blockIntervalMs > 0): the
-// first timer of a view entered by QC or TC, and the first timer after a
-// start (a fresh genesis or a restart), run from the slot the view's leader
-// proposes in rather than from the moment this member entered the view. Re-broadcast pacing (rearmBase,
-// the weak-sync catch-up arm, the AM42 announce) stays now + base_eff.
+// AM46 slot-anchored view timer as amended by AM46a (profile 1,
+// I = blockIntervalMs > 0): the first timer of a view entered by QC or TC,
+// and the first timer after a start (a fresh genesis or a restart), is
+// max(entry + timeout(c), anchor + m(c)): the anchor (the slot the view's
+// leader proposes in, capped at entry + I) only guarantees the proposal
+// round a margin m(c) = min(timeout(c), ceil(timeout(c) * I / (2 * base_eff))).
+// Re-broadcast pacing (rearmBase, the weak-sync catch-up arm, the AM42
+// announce) stays now + base_eff.
 
 package hotstuff
 
@@ -53,25 +56,23 @@ func (e *ConsensusEngine) profile1ViewTimerAnchored() bool {
 	return e.p1Timer != nil
 }
 
-// viewAnchor returns the AM46 anchor for entering a view now, and false
-// when no anchor applies (the arm then runs from now). The highQC is the
-// lock: the QC the profile-1 leader extends (proposal.go). The anchor is
-// the entry reading plus an offset in [0, I], so it keeps the entry's
-// monotonic clock reading: a wall-clock step after entry does not move the
-// deadline. Caller must hold e.mu.
-func (e *ConsensusEngine) viewAnchor() (time.Time, bool) {
+// viewAnchor returns the entry reading and the AM46 anchor (unix ms) for
+// entering a view now, and false when no anchor applies (the arm then runs
+// from now). The highQC is the lock: the QC the profile-1 leader extends
+// (proposal.go). entry <= anchor <= entry + I. Caller must hold e.mu.
+func (e *ConsensusEngine) viewAnchor() (entry time.Time, anchorMs uint64, ok bool) {
 	t := e.p1Timer
 	if t == nil || t.intervalMs == 0 {
-		return time.Time{}, false
+		return time.Time{}, 0, false
 	}
 	clock := t.now
 	if clock == nil {
 		clock = time.Now
 	}
-	entry := clock()
+	entry = clock()
 	entryMs := entry.UnixMilli()
 	if entryMs < 0 {
-		return time.Time{}, false
+		return time.Time{}, 0, false
 	}
 	var parent uint64 // P = 0: header not held, arm at once
 	if h := e.roundState.LockedQC().BlockHash; h != (types.Hash{}) && t.headerTime != nil {
@@ -79,29 +80,33 @@ func (e *ConsensusEngine) viewAnchor() (time.Time, bool) {
 			parent = pt
 		}
 	}
-	anchorMs := params.Profile1ViewAnchorMs(t.genesis, t.intervalMs, parent, uint64(entryMs))
+	anchorMs = params.Profile1ViewAnchorMs(t.genesis, t.intervalMs, parent, uint64(entryMs))
 	offsetMs := anchorMs - uint64(entryMs) // entry <= anchor <= entry + I
 	if anchorMs < uint64(entryMs) || offsetMs > t.intervalMs || offsetMs > math.MaxInt64/uint64(time.Millisecond) {
-		return time.Time{}, false
+		return time.Time{}, 0, false
 	}
-	// Land on the grid millisecond: drop the entry's sub-millisecond part.
-	subMs := time.Duration(entry.UnixNano() - entryMs*int64(time.Millisecond))
-	return entry.Add(time.Duration(offsetMs)*time.Millisecond - subMs), true
+	return entry, anchorMs, true
 }
 
-// armAnchored arms anchor + timeout(c) (AM46), or now + timeout(c) when no
-// anchor applies. Caller must hold e.mu.
+// armAnchored arms the AM46a deadline max(entry + timeout(c), anchor +
+// m(c)), or now + timeout(c) when no anchor applies. The restart and start
+// arms pass c = 0: max(now + base_eff, anchor + m(0)). Caller must hold
+// e.mu.
 func (e *ConsensusEngine) armAnchored(view ViewNumber, consecutiveTimeouts uint32) {
-	if anchor, ok := e.viewAnchor(); ok {
-		e.pacemaker.ResetForViewAt(view, consecutiveTimeouts, anchor)
+	entry, anchorMs, ok := e.viewAnchor()
+	if !ok {
+		e.pacemaker.ResetForView(view, consecutiveTimeouts)
 		return
 	}
-	e.pacemaker.ResetForView(view, consecutiveTimeouts)
+	arm := e.pacemaker.ResetForViewAnchored(view, consecutiveTimeouts, entry, anchorMs, e.p1Timer.intervalMs)
+	log.Debug("hotstuff: view timer armed (AM46a slot margin)", "view", view, "c", consecutiveTimeouts,
+		"entryMs", entry.UnixMilli(), "anchorMs", anchorMs, "timeoutMs", arm.timeoutMs,
+		"marginMs", arm.marginMs, "deadlineMs", arm.deadlineMs, "term", arm.term)
 }
 
 // armStartView arms the first view timer of a start (coordinator ruling on
-// AM46 M1): anchor + base_eff = anchor + timeout(0) from the current view,
-// with P = G on a fresh genesis (the genesis QC names no header held,
+// AM46 M1, with AM46a's formula): max(now + base_eff, anchor + m(0)) from
+// the current view, with P = G on a fresh genesis (the genesis QC names no header held,
 // P = 0, and P <= G gives sP = 0 either way). The arm stands only for a
 // start with no journal and no raised start view. Every start with a
 // journal, a restart at view 1 included, re-arms in RestoreState with the
@@ -117,7 +122,8 @@ func (e *ConsensusEngine) armStartView() {
 }
 
 // resetPacemakerOnEntry is the view-entry arm of advanceToView (AM46 item
-// 2): anchor + timeout(c) for a view this member has not timed out in.
+// 2 as replaced by AM46a): max(entry + timeout(c), anchor + m(c)) for a
+// view this member has not timed out in.
 // Entering a view it already sent Timeout(v) in arms now + base_eff,
 // unanchored (coordinator ruling on AM46): the timer only paces re-sends
 // of that Timeout, as rearmBase does (AM42 item 2).
@@ -171,7 +177,7 @@ func (s *Service) wireProfile1ViewTimer() {
 	// start with a journal (or a raised start view), so only a journal-less
 	// start at the initial view keeps this arm.
 	ce.armStartView()
-	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
+	log.Info("hotstuff: AM46a slot-margin view timer", "genesisTime", g, "blockIntervalMs", iv)
 }
 
 // profile1StartRecord is the AM45 item 5 start record this service logs:

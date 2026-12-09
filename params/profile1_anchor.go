@@ -4,10 +4,16 @@
 // Profile-1 view-timer anchor (amendment AM46, slot-anchored view timer):
 // the first timer of a view entered by QC or TC starts at the slot the
 // leader of that view proposes in, not at the member's entry time.
+// Amendment AM46a: the anchor only guarantees a margin, the deadline is
+// max(entry + timeout(c), anchor + m(c)) (Profile1AM46aDeadlineMs).
 
 package params
 
-import "math/bits"
+import (
+	"math"
+	"math/big"
+	"math/bits"
+)
 
 // Profile1AnchorGuardMs returns AM46's follower guard
 // delta = min(1000, floor(I/4)) in milliseconds.
@@ -78,4 +84,72 @@ func satMulU64(a, b uint64) uint64 {
 		return ^uint64(0)
 	}
 	return lo
+}
+
+// AM46a deadline terms: which side of max(entry + T, anchor + m) gives the
+// deadline (the vectors' am46aTerm / term).
+const (
+	Profile1TermEntryTimeout = "entry+timeout"
+	Profile1TermAnchorMargin = "anchor+margin"
+	Profile1TermTie          = "tie"
+)
+
+// Profile1MarginMs returns AM46a's margin
+//
+//	m(c) = min(T, ceil(T * I / (2 * base_eff)))
+//
+// in integer milliseconds, T = timeout(c). The product T * I is taken in
+// 128 bits, so nothing overflows. I = 0 (or T = 0) gives 0; base_eff = 0,
+// or any base_eff <= I / 2, gives T (the quotient is then at least T).
+func Profile1MarginMs(timeoutMs, intervalMs, baseEffMs uint64) uint64 {
+	if timeoutMs == 0 || intervalMs == 0 {
+		return 0
+	}
+	if baseEffMs <= intervalMs/2 { // 2 * base_eff <= I: T * I / (2 * base_eff) >= T
+		return timeoutMs
+	}
+	// Here I < 2 * base_eff, so the quotient is below T and fits 64 bits.
+	hi, lo := bits.Mul64(timeoutMs, intervalMs)
+	if baseEffMs > math.MaxUint64/2 {
+		x := new(big.Int).Lsh(new(big.Int).SetUint64(hi), 64)
+		x.Or(x, new(big.Int).SetUint64(lo))
+		d := new(big.Int).Lsh(new(big.Int).SetUint64(baseEffMs), 1)
+		q, r := new(big.Int).QuoRem(x, d, new(big.Int))
+		if r.Sign() != 0 {
+			q.Add(q, big.NewInt(1))
+		}
+		if !q.IsUint64() || q.Uint64() > timeoutMs {
+			return timeoutMs
+		}
+		return q.Uint64()
+	}
+	q, r := bits.Div64(hi, lo, 2*baseEffMs) // hi < 2*base_eff: the quotient fits
+	if r != 0 {
+		q++
+	}
+	return min(q, timeoutMs)
+}
+
+// Profile1AM46aDeadlineMs returns the AM46a deadline of an anchored arm,
+//
+//	deadline = max(entry + T, anchor + m(c))
+//
+// with T = timeout(c) and m(c) = Profile1MarginMs(T, I, base_eff), the
+// margin, and which term gives the deadline (Profile1TermEntryTimeout,
+// Profile1TermAnchorMargin or Profile1TermTie when they are equal). The
+// anchor is AM46's, cap included (Profile1ViewAnchorMs). A view entered by
+// QC or TC passes its c; a restart passes c = 0 (T = base_eff:
+// max(now + base_eff, anchor + m(0))). Sums saturate at the uint64 maximum.
+func Profile1AM46aDeadlineMs(entryMs, anchorMs, timeoutMs, intervalMs, baseEffMs uint64) (deadlineMs, marginMs uint64, term string) {
+	marginMs = Profile1MarginMs(timeoutMs, intervalMs, baseEffMs)
+	byEntry := satAdd(entryMs, timeoutMs)
+	byAnchor := satAdd(anchorMs, marginMs)
+	switch {
+	case byEntry > byAnchor:
+		return byEntry, marginMs, Profile1TermEntryTimeout
+	case byAnchor > byEntry:
+		return byAnchor, marginMs, Profile1TermAnchorMargin
+	default:
+		return byEntry, marginMs, Profile1TermTie
+	}
 }
