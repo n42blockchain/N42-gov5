@@ -62,7 +62,9 @@ func e7aPropose(t *testing.T, e *ConsensusEngine, setup *testSetup, view ViewNum
 func e7aProposeJustified(t *testing.T, e *ConsensusEngine, setup *testSetup, view ViewNumber, blockHash types.Hash, imported bool, justify QuorumCertificate) {
 	t.Helper()
 	if imported {
-		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash}); err != nil {
+		// The block is built on the justify block (the extends rule needs
+		// the parent).
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash, ParentHash: justify.BlockHash}); err != nil {
 			t.Fatalf("import: %v", err)
 		}
 	}

@@ -31,6 +31,7 @@ type rotSim struct {
 	commits  []rotCommit
 	commitAt map[ViewNumber]bool
 	queue    []rotDelivery
+	parents  map[types.Hash]types.Hash // block -> the LockedQC block it was built on
 	tenure   uint64
 	rotate   bool
 }
@@ -63,6 +64,7 @@ func newRotSim(t *testing.T, n int, tenure uint64, rotate bool) *rotSim {
 		seenView: make([]ViewNumber, n),
 		proposed: make(map[ViewNumber]bool),
 		commitAt: make(map[ViewNumber]bool),
+		parents:  make(map[types.Hash]types.Hash),
 	}
 	for i := 0; i < n; i++ {
 		e, ch := s.newEngine(i)
@@ -123,7 +125,7 @@ func (s *rotSim) route(from int, o EngineOutput) {
 	case OutputSendToValidator:
 		s.queue = append(s.queue, rotDelivery{to: int(o.Target), ev: ConsensusEvent{Type: EventMessage, Msg: *o.Message}})
 	case OutputExecuteBlock:
-		s.queue = append(s.queue, rotDelivery{to: from, ev: ConsensusEvent{Type: EventBlockImported, Hash: o.Hash}})
+		s.queue = append(s.queue, rotDelivery{to: from, ev: ConsensusEvent{Type: EventBlockImported, Hash: o.Hash, ParentHash: s.parents[o.Hash]}})
 	case OutputBlockCommitted:
 		if !s.commitAt[o.View] {
 			s.commitAt[o.View] = true
@@ -156,6 +158,7 @@ func (s *rotSim) step() {
 		}
 		s.proposed[v] = true
 		s.now += rotSimBlockTime
+		s.parents[rotHash(v)] = e.LockedQC().BlockHash
 		_ = e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: rotHash(v)})
 		s.pump()
 		s.refreshDeadlines()

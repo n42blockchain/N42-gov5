@@ -88,7 +88,7 @@ func leaderLockRow(t *testing.T, mode string, off int) {
 
 	blk := types.Hash{0x7B, byte(w)}
 	if mode == "p1" {
-		e.noteProfile1HeaderView(blk, v) // Seal records the leader's own block
+		p1NoteOwnSeal(e, blk, v) // Seal records the leader's own block
 	}
 	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blk}); err != nil {
 		t.Fatalf("%s w=%d: block ready: %v", mode, w, err)
