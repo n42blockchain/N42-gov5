@@ -81,15 +81,15 @@ func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 	return checkConsensusMsgFieldsWith(msg, p1, true)
 }
 
-// checkConsensusMsgStateless is checkConsensusMsgFields without the signer
-// index check: the AM42 receiver judges the index only against the
-// committee of the message's view, after looking that committee up
-// (checkConsensusMsgSignerIndex).
+// checkConsensusMsgStateless is checkConsensusMsgFields without the
+// committee-dependent checks (signer index, certificate bitmap width): the
+// AM42 receiver judges those only for a Timeout, against the committee of
+// its view, after looking that committee up.
 func checkConsensusMsgStateless(msg *ConsensusMsg, p1 *ValidatorSet) error {
 	return checkConsensusMsgFieldsWith(msg, p1, false)
 }
 
-func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, index bool) error {
+func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, committee bool) error {
 	if msg == nil || msg.Payload == nil {
 		return fmt.Errorf("%w: empty message", errConsensusField)
 	}
@@ -99,29 +99,29 @@ func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, index bool
 	}
 	switch p := msg.Payload.(type) {
 	case *Proposal:
-		if err := checkSigner(p1, p.Proposer, p.Signature, index); err != nil {
+		if err := checkSigner(p1, p.Proposer, p.Signature, committee); err != nil {
 			return err
 		}
-		if err := checkCert(p1, p.JustifyQC.View, len(p.JustifyQC.Signers), true); err != nil {
+		if err := checkCert(p1, p.JustifyQC.View, len(p.JustifyQC.Signers), committee); err != nil {
 			return err
 		}
 		if p.PrepareQC != nil {
-			return checkCert(p1, p.PrepareQC.View, len(p.PrepareQC.Signers), true)
+			return checkCert(p1, p.PrepareQC.View, len(p.PrepareQC.Signers), committee)
 		}
 	case *Vote:
-		if err := checkSigner(p1, p.Voter, p.Signature, index); err != nil {
+		if err := checkSigner(p1, p.Voter, p.Signature, committee); err != nil {
 			return err
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *CommitVote:
-		if err := checkSigner(p1, p.Voter, p.Signature, index); err != nil {
+		if err := checkSigner(p1, p.Voter, p.Signature, committee); err != nil {
 			return err
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *PrepareQCMsg:
-		return checkCert(p1, p.QC.View, len(p.QC.Signers), true)
+		return checkCert(p1, p.QC.View, len(p.QC.Signers), committee)
 	case *TimeoutMessage:
-		if err := checkSigner(p1, p.Sender, p.Signature, index); err != nil {
+		if err := checkSigner(p1, p.Sender, p.Signature, committee); err != nil {
 			return err
 		}
 		if err := checkCert(p1, p.HighQC.View, len(p.HighQC.Signers), false); err != nil {
@@ -129,15 +129,15 @@ func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, index bool
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *NewViewMsg:
-		if err := checkSigner(p1, p.Leader, p.Signature, index); err != nil {
+		if err := checkSigner(p1, p.Leader, p.Signature, committee); err != nil {
 			return err
 		}
-		if err := checkCert(p1, p.TimeoutCert.View, len(p.TimeoutCert.Signers), true); err != nil {
+		if err := checkCert(p1, p.TimeoutCert.View, len(p.TimeoutCert.Signers), committee); err != nil {
 			return err
 		}
 		return checkCert(p1, p.TimeoutCert.HighQC.View, len(p.TimeoutCert.HighQC.Signers), false)
 	case *Decide:
-		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), true)
+		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), committee)
 	default:
 		return fmt.Errorf("%w: unknown payload %T", errConsensusField, msg.Payload)
 	}
