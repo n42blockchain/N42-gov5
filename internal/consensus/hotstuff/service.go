@@ -1551,7 +1551,7 @@ func (s *Service) subscribeMessages() {
 			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
 			continue
 		}
-		s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
+		_ = s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
 	}
 }
 
@@ -1571,7 +1571,11 @@ func (s *Service) subscribeMessages() {
 // call overhead (nothing else runs between them: see the "READERS" finding
 // in docs/QS_BLOCK_TIME_BUDGET.md 6cl). via names which transport this
 // specific copy arrived on.
-func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding, from peer.ID, rxAt time.Time, via string) {
+//
+// It returns processConsensusMsg's error (an error wrapping
+// errConsensusField is a stateless-check drop); a message that does not
+// decode is reported (noteDecodeFailure) and returns nil.
+func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding, from peer.ID, rxAt time.Time, via string) error {
 	var tArrive time.Time
 	if contentionDiagEnabled {
 		tArrive = time.Now()
@@ -1581,15 +1585,15 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 	raw := &rawSSZMarshaler{}
 	if err := s.decodeConsensusGossip(enc, data, raw); err != nil {
 		s.noteDecodeFailure("gossip", via, err)
-		return
+		return nil
 	}
 
 	consensusMsg, err := DecodeConsensusMsg(raw.data)
 	if err != nil {
 		s.noteDecodeFailure("consensus", via, err)
-		return
+		return nil
 	}
-	s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
+	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
 }
 
 // processConsensusMsg hands one decoded consensus message to the engine. It
@@ -1601,6 +1605,14 @@ var errNoEngine = errors.New("hotstuff: no engine")
 func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string) error {
 	if contentionDiagEnabled && tArrive.IsZero() {
 		tArrive = time.Now()
+	}
+	// AM36 item 5 on every ingress that reaches the engine (gossip with or
+	// without the topic validator, the Rotor stream, the late-gossip loop):
+	// a malformed proposal is dropped here, before any use of it. The
+	// engine checks it again (processMessage, processProposal).
+	if err := checkConsensusMsgJustify(consensusMsg); err != nil {
+		s.noteDecodeFailure("fields", via, err)
+		return err
 	}
 	ce := s.engine.Engine()
 	if ce == nil {
@@ -2291,44 +2303,55 @@ func (s *Service) setupRotorStreamHandler() {
 	}
 
 	sender.SetStreamHandler(s.rpcTopic, func(data []byte, from peer.ID) {
-		// S17: t_rx, the earliest point these bytes are in this process on
-		// the Rotor path. The underlying libp2p stream read completed just
-		// before this closure was invoked (internal/node/hotstuff_p2p_adapter.go's
-		// SetStreamHandler wrapper reads the full body, then calls this
-		// handler with it already in memory) -- one goroutine per incoming
-		// stream (libp2p's own SetStreamHandler contract), unlike the
-		// single serial reader loop the gossip path uses.
-		var tRx time.Time
-		if contentionDiagEnabled {
-			tRx = time.Now()
-		}
-		// Process the message as if received via gossip.
-		enc := s.p2p.Encoding()
-		s.processGossipMessage(data, enc, from, tRx, "rotor")
-
-		// If we are a relay for the current view, forward to our assigned targets.
-		if s.rotor == nil || !s.rotor.Enabled() {
-			return
-		}
-
-		ce := s.engine.Engine()
-		if ce == nil {
-			return
-		}
-
-		view := ce.CurrentView()
-		vs := ce.CurrentValidatorSet()
-		leader := ce.LeaderForView(view, vs)
-		myIndex := ce.MyIndex()
-
-		if s.rotor.IsRelay(view, vs, leader, myIndex) {
-			ds := &serviceSender{sender: sender}
-			s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
-				ds, s.rpcTopic, data)
-		}
+		s.handleRotorStream(sender, data, from)
 	})
 
 	log.Info("hotstuff: Rotor relay stream handler registered", "topic", s.rpcTopic)
+}
+
+// handleRotorStream handles one inbound Rotor relay message: it is
+// processed as if received via gossip and, when this node relays for the
+// current view, forwarded to its assigned targets -- unless it failed the
+// stateless AM36 item 5 check (a proposal whose justify QC is not below its
+// view), which no honest receiver would accept either.
+func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from peer.ID) {
+	// S17: t_rx, the earliest point these bytes are in this process on
+	// the Rotor path. The underlying libp2p stream read completed just
+	// before this handler was invoked (internal/node/hotstuff_p2p_adapter.go's
+	// SetStreamHandler wrapper reads the full body, then calls the handler
+	// with it already in memory) -- one goroutine per incoming stream
+	// (libp2p's own SetStreamHandler contract), unlike the single serial
+	// reader loop the gossip path uses.
+	var tRx time.Time
+	if contentionDiagEnabled {
+		tRx = time.Now()
+	}
+	// Process the message as if received via gossip.
+	enc := s.p2p.Encoding()
+	if err := s.processGossipMessage(data, enc, from, tRx, "rotor"); errors.Is(err, errConsensusField) {
+		return // dropped by the stateless check: not relayed either
+	}
+
+	// If we are a relay for the current view, forward to our assigned targets.
+	if s.rotor == nil || !s.rotor.Enabled() {
+		return
+	}
+
+	ce := s.engine.Engine()
+	if ce == nil {
+		return
+	}
+
+	view := ce.CurrentView()
+	vs := ce.CurrentValidatorSet()
+	leader := ce.LeaderForView(view, vs)
+	myIndex := ce.MyIndex()
+
+	if s.rotor.IsRelay(view, vs, leader, myIndex) {
+		ds := &serviceSender{sender: sender}
+		s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
+			ds, s.rpcTopic, data)
+	}
 }
 
 // Rotor returns the service's Rotor instance for external configuration.

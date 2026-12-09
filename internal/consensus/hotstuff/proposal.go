@@ -44,6 +44,19 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 
+	// AM36 item 5 on the proposer's side, every mode: the justify is the
+	// lock read now, and a proposal whose justify is not below its view is
+	// one every receiver refuses (refuseMalformedProposal). A lock at or
+	// above the view (raised by a QC that arrived without moving the view)
+	// never leaves this node as a proposal: no prepare vote is journalled,
+	// voting is not entered, the view times out.
+	if lockView := e.roundState.LockedQC().View; lockView >= view {
+		log.Warn("hotstuff: sealed block dropped — lock not below the view, the proposal would be invalid (AM36 item 5)",
+			"view", view, "block", blockHash.Hex()[:12], "lockView", lockView)
+		metricProductionRefused("lock_not_below_view", "propose").Inc()
+		return nil
+	}
+
 	if e.roundState.Phase() != PhaseWaitingForProposal {
 		log.Warn("hotstuff: sealed block dropped — phase left WaitingForProposal",
 			"view", view, "phase", e.roundState.Phase(), "block", blockHash.Hex()[:12])
@@ -254,6 +267,63 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	return e.tryFormPrepareQC()
 }
 
+// refuseMalformedProposal is AM36 item 5 for a Proposal, on every chain
+// (profile 1, legacy, legacy two-phase): a proposal whose justify QC is not
+// for an earlier view than the proposal (justify.view >= proposal.view) is
+// malformed whatever this node's state. An honest leader never builds one:
+// its justify is its lock, and a QC for view v exists only after the
+// single proposal of v. It is refused before anything in it is acted on:
+// no vote, no vote journal, no proposal record, no buffering for a later
+// view, no lock-only update. Its justify QC alone then goes to
+// jumpToRejectedProposalQC (rule A). processMessage runs it before the
+// future/stale gating, processProposal again on entry (replayed buffered
+// messages enter there). Block headers are a separate rule: the legacy
+// VerifyHeader still accepts a header QC at the header's own view (the
+// header view is the build view, and stored history must keep verifying).
+// Caller must hold e.mu.
+func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
+	if p == nil {
+		return nil
+	}
+	if err := checkProposalJustifyView(p); err != nil {
+		metricProposalRefused("justify_not_below_view").Inc()
+		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
+			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
+		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC); jErr != nil {
+			return jErr
+		}
+		return &InvalidQCError{View: p.View, Reason: err.Error()}
+	}
+	return nil
+}
+
+// jumpToRejectedProposalQC is rule A for the justify QC of a proposal
+// refused by refuseMalformedProposal: the QC is treated as a standalone QC
+// from a Timeout or NewView. When qc.view > the current view and the QC
+// verifies against the committee that governs it (verifyJumpQC, either
+// domain, as a Timeout's or NewView's high QC), it enters qc.view + 1
+// through qcViewJump (AM38 item 1), the routine those QCs use. A QC at or
+// below the current view, or one that does not verify, is ignored: the
+// refused proposal never makes a lock-only update, and never moves the view
+// (AM48: a QC at or below the view does not). The equal case matters: the
+// public PrepareQC(v) wrapped by anyone in a proposal for v with justify v
+// must not pull a node in v's commit round to v+1 (resetting the
+// consecutive-timeout count and abandoning the round). The stateless ingress drops
+// (the consensus topic validator's Reject, processConsensusMsg) discard
+// the whole message, this QC included, before the engine. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate) error {
+	if qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.View <= e.roundState.CurrentView() {
+		return nil
+	}
+	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
+		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
+		return nil
+	}
+	_, err := e.qcViewJump(qc)
+	return err
+}
+
 // processProposal processes a proposal from the leader. receivedAt is S14's
 // diagnostic arrival stamp (zero unless N42_CONTENTION_DIAG=1); tLocked is
 // taken here, the first line that runs once e.mu is held for this message.
@@ -269,6 +339,11 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			e.viewTiming.Contention.proposalLockWaitOK = true
 			e.viewTiming.Contention.proposalWorkOK = true
 		}()
+	}
+	// AM36 item 5, every mode: before anything in the proposal is used
+	// (also covers a buffered proposal replayed by advanceToView).
+	if err := e.refuseMalformedProposal(proposal); err != nil {
+		return err
 	}
 	view := e.roundState.CurrentView()
 
