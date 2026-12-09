@@ -372,7 +372,8 @@ func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) (bool, err
 		"timeoutView", timeout.View, "sender", timeout.Sender,
 		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View,
 		"tMs", time.Now().UnixMilli())
-	return e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout", carrierView: timeout.View})
+	// Every caller verified the sender's signature first.
+	return e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout", carrierView: timeout.View, carrierVerified: true})
 }
 
 // adoptEmbeddedQC verifies qc -- a certificate carried by a message this

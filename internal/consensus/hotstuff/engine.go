@@ -2395,9 +2395,9 @@ func (e *ConsensusEngine) verifyJumpQC(qc *QuorumCertificate, carrier ConsensusM
 // timeout path. Higher jumps must be proven by a TC via processEmbeddedTC,
 // never by a bare view number. Caller must hold e.mu.
 func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate, src adoptSrc) (bool, error) {
-	// TODO(AM48 B+): today's jump on a prepare-domain QC of the current
-	// view carried by a higher-view message stays until the B+ hold lands.
-	src.jumpOnEqual, src.qcEntry, src.syncRequired = true, true, true
+	// The carrier's own signature is not checked here: a QC of the current
+	// view is raised in place (n42-52's ruling), a higher one enters q+1.
+	src.qcEntry, src.syncRequired = true, true
 	return e.adoptQC(qc, src)
 }
 

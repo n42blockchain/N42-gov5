@@ -27,12 +27,12 @@ type adoptSrc struct {
 	// decide marks a Decide's CommitQC: the block commits on entry, and a
 	// CommitQC of the current view moves the node without a CommitVote.
 	decide bool
-	// jumpOnEqual keeps the beyond-window carrier's jump on a
-	// prepare-domain QC of the current view (qcViewJump enters qc.view+1
-	// for qc.view >= view).
-	// TODO(AM48 B+): the B+ hold decides this case; until B+ lands the
-	// existing behaviour of each path stays.
-	jumpOnEqual bool
+	// carrierVerified marks a carrier whose own signature verified (and,
+	// for a PrepareQC message, whose QC view is the message's view). Only
+	// such a carrier for a view > V moves the node on a QC of V (n42-52's
+	// ruling); any other leaves that QC in place. A QC above V moves the
+	// node whatever the carrier: the QC authenticates itself.
+	carrierVerified bool
 	// qcEntry marks a QC-based entry: the QC becomes the V14-1 entry
 	// certificate and the consecutive-timeout count c resets (AM33).
 	qcEntry bool
@@ -100,21 +100,24 @@ func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, er
 // entersOnEqual decides AM48 1.2's qc.view == V case: a QC carried by a
 // message for a view <= V is raised in place; a Decide's CommitQC and a
 // quorum-derived carrier enter V + 1; a single-sender carrier for a view
-// > V enters V + 1 on a commit-domain QC, and on a prepare-domain QC keeps
-// its path's behaviour (jumpOnEqual) until B+. Caller must hold e.mu.
+// > V enters V + 1 on a commit-domain QC only when its own signature
+// verified (src.carrierVerified, n42-52's ruling: an unauthenticated or
+// mismatched carrier never moves the view on QC(V)); a prepare-domain
+// QC(V) stays in place until B+. Caller must hold e.mu.
 func (e *ConsensusEngine) entersOnEqual(qc *QuorumCertificate, src adoptSrc) bool {
 	v := e.roundState.CurrentView()
 	switch {
 	case src.decide, src.quorum:
 		return true
-	case src.carrierView <= v:
+	case src.carrierView <= v, !src.carrierVerified:
 		return false
 	case e.qcInCommitDomain(qc):
 		// CommitQC(V) exists: no CommitVote, enter V + 1.
 		return true
 	default:
-		// TODO(AM48 B+): the B+ hold for a prepare-domain QC(V).
-		return src.jumpOnEqual
+		// TODO(AM48 B+): the B+ hold, or the CommitVote-first step, for a
+		// prepare-domain QC(V); until B+ lands the QC stays in place.
+		return false
 	}
 }
 

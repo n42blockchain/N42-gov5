@@ -261,10 +261,10 @@ func aaRel(off int) string {
 	}
 }
 
-// aaEqualEnters lists the paths whose prepare-domain QC(V) enters V+1:
-// quorum-derived carriers (AM48 1.2) and the beyond-window jump (today's
-// behaviour, kept until B+).
-var aaEqualEnters = map[string]bool{"view_report_qc": true, "view_cert_qc": true, "timeout_beyond_window": true}
+// aaEqualEnters lists the paths whose prepare-domain QC(V) enters V+1: the
+// quorum-derived carriers (AM48 1.2). The beyond-window jump does not check
+// its carrier, so QC(V) stays in place there (n42-52's ruling).
+var aaEqualEnters = map[string]bool{"view_report_qc": true, "view_cert_qc": true}
 
 // TestAM48_QBelowViewInPlace, TestAM48_QEqualViewInPlace,
 // TestAM48_QAboveViewEntersQPlus1 (section 6: "q < V and q == V in place
@@ -329,9 +329,10 @@ func TestAM48_CommitDomainQEqualViewEntersNext(t *testing.T) {
 		{"timeout_future", func(a *aaEnv, q QuorumCertificate) error {
 			return am38Deliver(a.t, a.e, a.timeout(v+1, a.other(-1), q))
 		}, true},
+		// The beyond-window jump does not verify its carrier: in place.
 		{"timeout_beyond_window", func(a *aaEnv, q QuorumCertificate) error {
 			return am38Deliver(a.t, a.e, a.timeout(v+FutureViewWindow+5, a.other(-1), q))
-		}, true},
+		}, false},
 		{"view_report_qc_commit", func(a *aaEnv, q QuorumCertificate) error {
 			return a.e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCCommit, QC: &q})
 		}, true},
@@ -818,4 +819,78 @@ func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
 			t.Fatalf("lock %d view %d after a failed advance, want view 5 and lock <= view", lock, view)
 		}
 	})
+}
+
+// TestAM48_UnverifiedCarrierQCOfViewStaysInPlace (n42-52's ruling on a QC
+// carried by a message whose own signature fails or does not match): a QC
+// of the current view V moves the view only after its carrier verifies (a
+// PrepareQC message also needs qc.view == its view); otherwise it is
+// raised in place. The three carriers beyond the future window, where
+// tryQCViewJump checks only the QC:
+// (a) a Proposal(V+60, justify QC(V)) with a garbage signature;
+// (b) a Timeout(V+60, HighQC QC(V)) with a bad signature;
+// (c) a PrepareQC message {view V+60, qc QC(V)} (mismatched view).
+// A QC above V on the same carriers still enters q+1.
+func TestAM48_UnverifiedCarrierQCOfViewStaysInPlace(t *testing.T) {
+	const v ViewNumber = 21
+	far := v + FutureViewWindow + 10
+	carriers := []struct {
+		name    string
+		deliver func(a *aaEnv, q QuorumCertificate) error
+	}{
+		{"proposal_garbage_signature", func(a *aaEnv, q QuorumCertificate) error {
+			p := &Proposal{View: far, BlockHash: types.Hash{0xC1}, JustifyQC: q,
+				Proposer: ValidatorIndex(a.leader(far)), Signature: []byte{0xBA, 0xD0}}
+			return p1Deliver(a.e, MsgProposal, p)
+		}},
+		{"timeout_bad_signature", func(a *aaEnv, q QuorumCertificate) error {
+			s := a.other(-1)
+			tm := a.timeout(far, s, q)
+			tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(far)).Marshal()
+			return am38Deliver(a.t, a.e, tm)
+		}},
+		{"prepareqc_mismatched_view", func(a *aaEnv, q QuorumCertificate) error {
+			return p1Deliver(a.e, MsgPrepareQC, &PrepareQCMsg{View: far, BlockHash: q.BlockHash, QC: q})
+		}},
+		// Inside the window: a future Timeout(V+1) with a bad signature
+		// carrying a CommitQC(V), which a verified carrier would follow to
+		// V+1 (TestAM48_CommitDomainQEqualViewEntersNext).
+		{"future_timeout_bad_signature_commit_qc", func(a *aaEnv, q QuorumCertificate) error {
+			if q.View == v {
+				q = a.commitQC(v)
+			}
+			s := a.other(-1)
+			tm := a.timeout(v+1, s, q)
+			tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(v + 1)).Marshal()
+			return am38Deliver(a.t, a.e, tm)
+		}},
+	}
+	for _, c := range carriers {
+		for _, off := range []int{0, 2} {
+			t.Run(c.name+"/"+aaRel(off), func(t *testing.T) {
+				a := aaNew(t, 0, v, 1)
+				qv := ViewNumber(int(v) + off)
+				before := a.state()
+				_ = c.deliver(a, a.prepareQC(qv))
+				a.invariant(c.name)
+				got := a.state()
+				if off == 0 {
+					if got.View != v || got.Lock != v || got.C != before.C || got.EntryQC != before.EntryQC {
+						t.Fatalf("state %+v, want in V=%d with the lock raised in place to %d, c kept", got, v, v)
+					}
+					a.e.mu.Lock()
+					counted := a.e.timeoutCollector != nil && a.e.timeoutCollector.TimeoutCount() > 0
+					retained := len(a.e.futureTimeouts) > 0
+					a.e.mu.Unlock()
+					if counted || retained {
+						t.Fatalf("rejected carrier counted=%v retained=%v", counted, retained)
+					}
+					return
+				}
+				if got.View != qv+1 || got.Lock != qv || got.C != 0 {
+					t.Fatalf("state %+v, want the QC above V to enter %d", got, qv+1)
+				}
+			})
+		}
+	}
 }
