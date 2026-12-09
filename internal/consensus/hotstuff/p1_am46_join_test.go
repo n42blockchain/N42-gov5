@@ -55,6 +55,7 @@ func TestProfile1AM46JoinSignsUnanchored(t *testing.T) {
 	}{
 		{"join at c = 0", 1700000801500, 0, 1700000808000, 1700000814000, false},
 		{"join in back-off, c = 2", 1700000801500, 2, 1700000808000, 1700000820000, false},
+		{"join, vector row, c = 4", 1700000801500, 4, 1700000808000, 1700000832000, false},
 		{"join, Timeout journal fails, c = 2", 1700000801500, 2, 1700000808000, 1700000820000, true},
 	}
 	for _, tc := range cases {
