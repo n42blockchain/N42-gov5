@@ -95,18 +95,35 @@ func walk(t reflect.Type, addressable bool, path string, seen map[seenKey]bool, 
 		report(path)
 		return
 	}
+	// Interface kinds are reported on every path, before the seen check: the
+	// same interface type (any) can appear in several fields of one result,
+	// and each path needs its own reviewed allowlist entry. A marshaler
+	// interface is no exception: a raw uint256.Int satisfies it too.
+	if t.Kind() == reflect.Interface {
+		if t != errorT {
+			onIface(path)
+		}
+		return
+	}
+	// A func value cannot be encoded by encoding/json; report it as
+	// unsupported so that it is reviewed rather than silently skipped.
+	if t.Kind() == reflect.Func {
+		onIface(path + "(func)")
+		return
+	}
 	if seen[seenKey{t, addressable}] {
 		return
 	}
+	// seen holds only the types on the current path (cycle guard), so a type
+	// reachable through several fields is walked, and reported, once per path.
 	seen[seenKey{t, addressable}] = true
+	defer delete(seen, seenKey{t, addressable})
 	if implementsMarshaler(t, addressable) {
 		return
 	}
 	switch t.Kind() {
-	case reflect.Interface:
-		if t != errorT {
-			onIface(path)
-		}
+	case reflect.Chan:
+		walk(t.Elem(), false, path+"<-", seen, report, onIface)
 	case reflect.Pointer, reflect.Slice:
 		walk(t.Elem(), true, path+"[]", seen, report, onIface)
 	case reflect.Array:
