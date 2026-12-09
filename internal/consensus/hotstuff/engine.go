@@ -369,6 +369,10 @@ type ConsensusEngine struct {
 	journalledTimeoutView ViewNumber
 	e7aRefusedView        ViewNumber
 	e7aRefusedRounds      uint8
+	// AM48 5a: voteOrderRefusedView/Rounds dedupe the vote-order refusal
+	// log and metric per (view, round), like the E7a pair above.
+	voteOrderRefusedView   ViewNumber
+	voteOrderRefusedRounds uint8
 
 	// AM43 vote floor: no vote and no proposal in a view <= voteFloor; while
 	// floorPending (started without a journal and without the operator
@@ -563,6 +567,73 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 	return true
 }
 
+// errVoteOrder is returned by the vote journal helpers when AM48 5a refuses
+// a vote: it would break the increasing view order of this node's votes.
+var errVoteOrder = errors.New("hotstuff: vote refused (AM48 5a vote order)")
+
+// voteOrderAbstain turns an AM48 5a refusal from a vote journal helper into
+// a plain abstention (no error): the refusal is a decision, logged and
+// counted by voteOrderRefused, not a failure of the event. Any other error
+// is returned unchanged.
+func voteOrderAbstain(err error) error {
+	if errors.Is(err, errVoteOrder) {
+		return nil
+	}
+	return err
+}
+
+// voteOrderRefused is the AM48 5a gate, checked by the vote journal helpers
+// (the single point before a vote is journalled and signed) after
+// voteRefusedAfterTimeout, which already gives v > the E7a timeout view.
+// With lvv / lcvv the Round-1 / CommitVote watermarks:
+//   - prepare: a Round-1 vote (or a proposal, the leader's Round-1
+//     commitment) in v needs v > lvv and v > lcvv;
+//   - commit: a CommitVote in v needs v >= lvv and v > lcvv.
+//
+// A re-send of the commitment already recorded for the phase (same view,
+// same block: the same deterministic signature) is not a new vote and is
+// not refused: the AM42 restarted leader re-emits its journalled proposal
+// through the propose path, and a leader may rebuild its PrepareQC. Each (view, round) is logged and counted once.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) voteOrderRefused(view ViewNumber, hash types.Hash, round string) bool {
+	lvv, lvh, lcvv, lcvh := e.roundState.VoteCommitments()
+	var refused bool
+	switch round {
+	case "prepare":
+		if view == lvv && hash == lvh {
+			return false // re-send of the recorded Round-1 commitment
+		}
+		refused = view <= lvv || view <= lcvv
+	case "commit":
+		if view == lcvv && hash == lcvh {
+			return false // re-send of the recorded CommitVote
+		}
+		refused = view < lvv || view <= lcvv
+	default:
+		return false
+	}
+	if !refused {
+		return false
+	}
+	bit, ok := e7aRoundBits[round]
+	if !ok {
+		bit = e7aRoundBits["other"]
+	}
+	if e.voteOrderRefusedView != view {
+		e.voteOrderRefusedView, e.voteOrderRefusedRounds = view, 0
+	}
+	if e.voteOrderRefusedRounds&bit != 0 {
+		log.Debug("hotstuff: vote refused", "view", view, "round", round, "reason", "vote_order")
+		return true
+	}
+	e.voteOrderRefusedRounds |= bit
+	metricVoteRefused("vote_order", round).Inc()
+	log.Warn("hotstuff: vote refused, a vote in a higher view was already cast (AM48 5a)",
+		"view", view, "round", round, "lastVotedView", lvv, "lastVotedHash", lvh,
+		"lastCommitVotedView", lcvv, "reason", "vote_order")
+	return true
+}
+
 var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "propose": 8, "other": 16}
 
 // journalViewEntry makes the entered view durable (AM38 item 9, profile 1):
@@ -629,6 +700,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 	if e.voteRefusedAfterTimeout(view, "prepare") {
 		return errTimedOutView
 	}
+	if e.voteOrderRefused(view, hash, "prepare") { // AM48 5a
+		return errVoteOrder
+	}
 	// Non-members never release a vote (sendVote gates on isMember), so there is
 	// no commitment to make durable — skip the write, keep the in-memory
 	// bookkeeping exactly as it was before the journal existed.
@@ -637,7 +711,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 		return nil
 	}
 	st := e.snapshotState()
-	st.LastVotedView, st.LastVotedHash = view, hash
+	if view >= st.LastVotedView { // AM48 5a': never written lower
+		st.LastVotedView, st.LastVotedHash = view, hash
+	}
 	// S18 (docs/QS_BLOCK_TIME_BUDGET.md 6cm): time the journal write itself,
 	// diagnostic only -- no change to what is written, when, or under which
 	// lock. Aggregated (summed) per view as jpvMs.
@@ -665,6 +741,9 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	if e.voteRefusedAfterTimeout(view, "commit") { // E7a, defense in depth
 		return errTimedOutView
 	}
+	if e.voteOrderRefused(view, hash, "commit") { // AM48 5a
+		return errVoteOrder
+	}
 	if e.voteJournal == nil || !e.isMember() {
 		e.roundState.RecordCommitVoteHash(view, hash)
 		return nil
@@ -674,7 +753,9 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	// it is the one commit safety depends on (see persistableLock).
 	st.LockedQC = e.roundState.LockedQC().Clone()
 	e.raisePersistedLock(&st.LockedQC)
-	st.LastCommitVotedView, st.LastCommitVotedHash = view, hash
+	if view >= st.LastCommitVotedView { // AM48 5a': never written lower
+		st.LastCommitVotedView, st.LastCommitVotedHash = view, hash
+	}
 	// S18: same as journalPrepareVote above; jcvAt is the absolute start
 	// time (unix ms) of this call -- on the leader this IS the self-
 	// commit-vote journal write inside tryFormPrepareQC (voting.go), the
@@ -935,6 +1016,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	prevTimeoutView := e.roundState.HighestTimeoutView()
+	prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash := e.roundState.VoteCommitments()
 	diskLock := lockedQC.Clone()
 	if cur := e.roundState.CurrentView(); cur > view {
 		view = cur
@@ -947,6 +1029,9 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
+	// AM48 5a': the vote watermarks held in memory survive the new round
+	// state; RestoreVoteCommitments then only raises them.
+	e.roundState.RestoreVoteCommitments(prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.raisePersistedLock(&diskLock) // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a

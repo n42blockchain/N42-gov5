@@ -10,6 +10,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"time"
 
 	"github.com/n42blockchain/N42/crypto/bls/blst"
@@ -301,6 +302,21 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	// stalls the view, which the pacemaker recovers from; releasing an
 	// unjournalled commitment is not recoverable.
 	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if errors.Is(err, errVoteOrder) {
+			// AM48 5a refused the leader's own CommitVote: a vote in a higher
+			// view was already cast. The PrepareQC is a certificate, not a
+			// vote of this node: it is still broadcast (the lock was raised
+			// above as usual) and the latch stays set, so later votes do not
+			// rebuild it. Only the self CommitVote is withheld: nothing is
+			// signed or journalled for it.
+			if leaderWriteAfterJournalEnabled {
+				e.fireWriteLatch(blockHash, "refused")
+			}
+			return e.emit(EngineOutput{
+				Type:    OutputBroadcast,
+				Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
+			})
+		}
 		// Release the formed-QC latch so the next arriving vote retries this
 		// step instead of leaving the view wedged behind a PrepareQC that was
 		// built but never broadcast.
@@ -357,6 +373,9 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 		return nil
 	}
 	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if errors.Is(err, errVoteOrder) {
+			return nil // AM48 5a: refused for good, nothing to hold
+		}
 		if e.pendingCommitQC == nil && e.roundState.CurrentView() == view {
 			e.pendingCommitQC = held
 		}
