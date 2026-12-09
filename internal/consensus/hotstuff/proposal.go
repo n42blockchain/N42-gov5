@@ -459,7 +459,16 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	// Baby Raptr: track data availability commitment for post-import verification.
 	// The TxRootHash is included in the proposal so that validators can verify
 	// transaction data availability after block import.
-	if proposal.TxRootHash != (types.Hash{}) && len(e.pendingTxRoots) < MaxImportedBlocks {
+	// TxRootHash is not covered by the proposer's signature, and a relay
+	// may change it in a copy. Copies of one signed proposal that disagree
+	// on it cancel the expectation (kept as zero, which skips the check):
+	// a bad root then cannot fail the genuine block at import, it can only
+	// turn this optional check off for the block.
+	if prev, seen := e.pendingTxRoots[proposal.BlockHash]; seen {
+		if prev != proposal.TxRootHash {
+			e.pendingTxRoots[proposal.BlockHash] = types.Hash{}
+		}
+	} else if proposal.TxRootHash != (types.Hash{}) && len(e.pendingTxRoots) < MaxImportedBlocks {
 		e.pendingTxRoots[proposal.BlockHash] = proposal.TxRootHash
 	}
 
@@ -538,6 +547,11 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	if e.importedBlocks[proposal.BlockHash] && !e.profile1() {
 		if !e.extendsJustify(view, proposal.BlockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		// G4 at cast time: a G3 swap may have put an earlier copy's justify
+		// in place, accepted while the lock was lower.
+		if !e.deferredVoteSafe(view) {
+			return nil
 		}
 		log.Info("import-gated vote: block already imported, voting now", "view", view, "blockHash", proposal.BlockHash)
 		if err := e.journalPrepareVote(view, proposal.BlockHash); err != nil {
@@ -1307,7 +1321,7 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 	// the actual transaction root computed during block import.
 	if expectedTxRoot, ok := e.pendingTxRoots[blockHash]; ok {
 		delete(e.pendingTxRoots, blockHash)
-		if actualTxRoot != (types.Hash{}) && expectedTxRoot != actualTxRoot {
+		if expectedTxRoot != (types.Hash{}) && actualTxRoot != (types.Hash{}) && expectedTxRoot != actualTxRoot {
 			log.Warn("DA verification failed: TxRootHash mismatch",
 				"blockHash", blockHash,
 				"expected", expectedTxRoot,
