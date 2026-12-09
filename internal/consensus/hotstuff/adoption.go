@@ -103,10 +103,26 @@ func (e *ConsensusEngine) entersOnEqual(qc *QuorumCertificate, src adoptSrc) boo
 		return true
 	case src.carrierView <= v:
 		return false
+	case e.qcInCommitDomain(qc):
+		// CommitQC(V) exists: no CommitVote, enter V + 1.
+		return true
 	default:
 		// TODO(AM48 B+): the B+ hold for a prepare-domain QC(V).
 		return src.jumpOnEqual
 	}
+}
+
+// qcInCommitDomain reports whether qc, already verified in some domain,
+// is a CommitQC: it verifies in the commit domain and not in the vote
+// domain (both checks go through the certificate cache, failures
+// included). Caller must hold
+// e.mu.
+func (e *ConsensusEngine) qcInCommitDomain(qc *QuorumCertificate) bool {
+	if qc.View == 0 {
+		return false
+	}
+	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
+	return e.verifyCommitQCWithSet(qc, vs) == nil && e.verifyQCWithSet(qc, vs) != nil
 }
 
 // raiseLockInPlace raises the lock to qc when above it; the view does not
