@@ -2096,27 +2096,25 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 			return nil // not higher: UpdateHighestTC would ignore it
 		}
 	}
+	// Verify the TC and its embedded high_qc, then the carrier, before
+	// acting on it. The TC goes first: its result is cached (a success, or
+	// a failed aggregate, V14-3), so a re-sent forged TC costs no pairing
+	// on repeats, whatever carries it.
+	if err := e.verifySyncInfoTC(tc); err != nil {
+		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
+		return nil
+	}
 	if err := e.verifyTCCarrier(msg); err != nil {
 		log.Debug("ignoring piggybacked TC: carrier rejected", "tcView", tc.View, "err", err)
 		return nil
 	}
 
 	// Nothing to gain if the TC doesn't move us forward. Still record it (if
-	// higher than what we hold) so we keep re-propagating the freshest TC,
-	// but only once it verifies: the highest TC is re-sent as HighTC and
-	// journalled as EntryTC, and an unverified certificate is neither.
+	// higher than what we hold) so we keep re-propagating the freshest TC;
+	// it verified above: the highest TC is re-sent as HighTC and journalled
+	// as EntryTC, and an unverified certificate is neither.
 	if targetView <= currentView {
-		if err := e.verifySyncInfoTC(tc); err != nil {
-			log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
-			return nil
-		}
 		e.roundState.UpdateHighestTC(tc)
-		return nil
-	}
-
-	// Verify the TC and its embedded high_qc before acting on it.
-	if err := e.verifySyncInfoTC(tc); err != nil {
-		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
 		return nil
 	}
 
