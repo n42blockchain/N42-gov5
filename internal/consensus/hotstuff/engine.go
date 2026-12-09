@@ -1130,18 +1130,34 @@ func (e *ConsensusEngine) redundantCopy(group []int) int {
 
 // proposalCopyVictim picks the copy (a buffer index) to evict from the
 // copies group of one signed Proposal so that p can enter, or -1 to drop
-// p. TxRootHash cannot be judged before the body is known, so the last
-// kept copy of a root is never evicted: victims come only from roots held
-// by two or more copies. p with a root no copy carries evicts the
-// lowest-ranked such copy; with every root held once (as many roots as
-// copies) p is dropped, since a genuine root that arrived earlier is
-// already kept. p with a kept root enters only if it ranks above the
-// victim (copyLess). Differing roots then cancel the DA expectation at
-// replay (processProposal), so a bad root cannot fail the genuine block.
+// p. Rules, in order:
+//  1. Some root is held by two or more copies: the victim is the
+//     lowest-ranked such copy (copyLess), so the last kept copy of a root
+//     is not evicted when the copies rank alike. p with a root no copy
+//     carries always takes it; p with a kept root takes it only if it
+//     ranks above it.
+//  2. Every root is held once: the justify view decides, since it is
+//     rankable at ingress (one QC per view). The copy with the lowest
+//     justify view is evicted if p's justify view is strictly higher;
+//     otherwise p is dropped. The genuine copy therefore enters unless all
+//     kept copies carry a justify at least as high, and copies carrying
+//     the genuine justify are voted (differing roots cancel the DA
+//     expectation at replay, processProposal).
+//
 // Caller must hold e.mu.
 func (e *ConsensusEngine) proposalCopyVictim(group []int, p *Proposal) int {
 	victim := e.redundantCopy(group)
 	if victim < 0 {
+		low := -1
+		for _, i := range group {
+			if low < 0 || e.futureMsgBuffer[i].msg.Payload.(*Proposal).JustifyQC.View <
+				e.futureMsgBuffer[low].msg.Payload.(*Proposal).JustifyQC.View {
+				low = i
+			}
+		}
+		if low >= 0 && p.JustifyQC.View > e.futureMsgBuffer[low].msg.Payload.(*Proposal).JustifyQC.View {
+			return low
+		}
 		return -1
 	}
 	for _, i := range group {

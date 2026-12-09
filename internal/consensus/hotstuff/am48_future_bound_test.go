@@ -74,9 +74,10 @@ func TestAM48_FutureBufferEvictResendCycleBounded(t *testing.T) {
 // signatures, byte duplicates, copies of one signed Proposal with other
 // justifies, TxRootHash or PrepareQC, evicted-then-resent messages and
 // unknown-set messages. The bounds hold after every step, for several
-// seeds, and once a copy with the genuine root (zero here) of a signed
-// Proposal was admitted, a copy with that root stays while any copy of
-// that proposal is buffered.
+// seeds, and once a genuine copy of a signed Proposal (here: the zero
+// root and the highest justify view offered, v-2) was admitted, a copy
+// with that root and justify stays while any copy of that proposal is
+// buffered.
 func TestAM48_FutureBufferRandomSequenceBounded(t *testing.T) {
 	steps := 3000
 	if testing.Short() {
@@ -104,7 +105,7 @@ func TestAM48_FutureBufferRandomSequenceBounded(t *testing.T) {
 					if p, ok := fm.msg.Payload.(*Proposal); ok && fm.verified {
 						id := ident{fm.view, fm.sender, p.BlockHash}
 						present[id] = true
-						if p.TxRootHash == (types.Hash{}) {
+						if p.TxRootHash == (types.Hash{}) && p.JustifyQC.View == v-2 {
 							genuine[id] = true
 						}
 					}
