@@ -1032,6 +1032,11 @@ func (e *ConsensusEngine) announceViewLocked(view ViewNumber, cause string) (boo
 // proposal, and one bound to a block there (profile 1) sends Timeout(view).
 // It reports whether a Timeout was sent; a caller that gets false opens
 // R3(a) itself.
+//
+// Test-only: no production code calls it, and none may. With no block held,
+// a restarted leader bound to a block it could still re-propose would time
+// its view out instead. Production goes through Service.announceStartView,
+// which reads the bound block and calls AnnounceStartViewWith.
 func (e *ConsensusEngine) AnnounceStartView(view ViewNumber) (bool, error) {
 	sent, _, err := e.AnnounceStartViewWith(view, nil)
 	return sent, err
