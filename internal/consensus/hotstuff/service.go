@@ -2927,6 +2927,67 @@ func (s *Service) startViewCerts() {
 	}()
 }
 
+// HeldBlockRepusher is the optional extension of BlockProducer that lets a
+// restarted profile-1 leader re-send the block it is bound to in its start
+// view (AM42 item 1, restart_repropose.go).
+type HeldBlockRepusher interface {
+	// HeldBlock returns the block hash when this node holds it (header and
+	// body), nil otherwise.
+	HeldBlock(hash types.Hash) block.IBlock
+	// RepushBlock pushes a held block to the peers again, as a freshly
+	// sealed block is pushed before its proposal.
+	RepushBlock(b block.IBlock) error
+}
+
+// announceStartView runs the engine's start announcement for view. A
+// profile-1 leader bound to a block in view gets that block as this node
+// holds it; when the engine allows the re-proposal, the block is re-pushed
+// and handed to the propose path as a freshly sealed one is (the miner's
+// re-proposal of an already-imported block does the same).
+func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (bool, error) {
+	var (
+		blk  block.IBlock
+		held *StartViewBlock
+	)
+	if bound, ok := ce.StartViewBinding(view); ok {
+		blk, held = s.heldStartViewBlock(bound)
+	}
+	sent, repropose, err := ce.AnnounceStartViewWith(view, held)
+	if err != nil || !repropose {
+		return sent, err
+	}
+	if err := s.blockProducer.(HeldBlockRepusher).RepushBlock(blk); err != nil {
+		log.Warn("hotstuff: re-push of the start view's block failed", "view", view,
+			"block", blk.Hash().Hex()[:12], "err", err)
+	}
+	s.engine.NotifyBlockSealed(blk.Hash(), blk.TxHash())
+	return false, nil
+}
+
+// heldStartViewBlock reads hash from the chain through the block producer,
+// nil when the producer cannot, the block is not held, or its header is not
+// a profile-1 header.
+func (s *Service) heldStartViewBlock(hash types.Hash) (block.IBlock, *StartViewBlock) {
+	rp, ok := s.blockProducer.(HeldBlockRepusher)
+	if !ok {
+		return nil, nil
+	}
+	blk := rp.HeldBlock(hash)
+	if blk == nil || blk.Hash() != hash {
+		return nil, nil
+	}
+	hdr, ok := blk.Header().(*block.Header)
+	if !ok {
+		return nil, nil
+	}
+	view, _, _, err := decodeProfile1Extra(hdr.Extra)
+	if err != nil {
+		log.Warn("hotstuff: start view's block header does not decode", "block", hash.Hex()[:12], "err", err)
+		return nil, nil
+	}
+	return blk, &StartViewBlock{Hash: hash, ParentHash: hdr.ParentHash, HeaderView: view}
+}
+
 // TopicPeerCounter is implemented by a transport that can count the peers
 // subscribed to a gossip topic.
 type TopicPeerCounter interface {
@@ -2978,7 +3039,7 @@ func (s *Service) startAnnounceStartView() {
 			case <-time.After(announceStartPoll):
 			}
 		}
-		sent, err := ce.AnnounceStartView(view)
+		sent, err := s.announceStartView(ce, view)
 		if err != nil {
 			log.Warn("hotstuff: start view announcement failed", "view", view, "err", err)
 			return

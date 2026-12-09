@@ -1028,20 +1028,14 @@ func (e *ConsensusEngine) announceViewLocked(view ViewNumber, cause string) (boo
 // 3136: the restarted leader of the next tenure missed TC(3129) and lost the
 // tenure). It does nothing once the node has left view, or acted in it
 // through OnCaughtUp. The leader of its start view does not time it out: it
-// announces the view by its proposal, which carries its vote. It reports
-// whether a Timeout was sent; a caller that gets false opens R3(a) itself.
+// announces the view by its proposal, which carries its vote. A profile-1
+// leader already bound to a block in view is handled by
+// AnnounceStartViewWith; here the block counts as not held, so such a leader
+// sends Timeout(view). It reports whether a Timeout was sent; a caller that
+// gets false opens R3(a) itself.
 func (e *ConsensusEngine) AnnounceStartView(view ViewNumber) (bool, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.isMember() || e.roundState.CurrentView() != view || e.caughtUpView == view {
-		return false, nil
-	}
-	if !e.roundState.TimedOutInView(view) && e.isLeader(e.myIndex, view, e.validatorSet()) {
-		log.Info("hotstuff: leading the start view; its proposal announces it, no Timeout (AM42)", "view", view)
-		return false, nil
-	}
-	e.caughtUpView = view
-	return e.announceViewLocked(view, timeoutCauseRestart)
+	sent, _, err := e.AnnounceStartViewWith(view, nil)
+	return sent, err
 }
 
 // TimeoutViewNow sends Timeout(view) at once if view is still the current
