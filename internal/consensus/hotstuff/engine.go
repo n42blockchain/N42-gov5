@@ -711,7 +711,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 		return nil
 	}
 	st := e.snapshotState()
-	st.LastVotedView, st.LastVotedHash = view, hash
+	if view >= st.LastVotedView { // AM48 5a': never written lower
+		st.LastVotedView, st.LastVotedHash = view, hash
+	}
 	// S18 (docs/QS_BLOCK_TIME_BUDGET.md 6cm): time the journal write itself,
 	// diagnostic only -- no change to what is written, when, or under which
 	// lock. Aggregated (summed) per view as jpvMs.
@@ -751,7 +753,9 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	// it is the one commit safety depends on (see persistableLock).
 	st.LockedQC = e.roundState.LockedQC().Clone()
 	e.raisePersistedLock(&st.LockedQC)
-	st.LastCommitVotedView, st.LastCommitVotedHash = view, hash
+	if view >= st.LastCommitVotedView { // AM48 5a': never written lower
+		st.LastCommitVotedView, st.LastCommitVotedHash = view, hash
+	}
 	// S18: same as journalPrepareVote above; jcvAt is the absolute start
 	// time (unix ms) of this call -- on the leader this IS the self-
 	// commit-vote journal write inside tryFormPrepareQC (voting.go), the
@@ -1012,6 +1016,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	prevTimeoutView := e.roundState.HighestTimeoutView()
+	prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash := e.roundState.VoteCommitments()
 	diskLock := lockedQC.Clone()
 	if cur := e.roundState.CurrentView(); cur > view {
 		view = cur
@@ -1024,6 +1029,9 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
+	// AM48 5a': the vote watermarks held in memory survive the new round
+	// state; RestoreVoteCommitments then only raises them.
+	e.roundState.RestoreVoteCommitments(prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.raisePersistedLock(&diskLock) // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a

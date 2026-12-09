@@ -123,8 +123,12 @@ func (rs *RoundState) HasVotedInView(view ViewNumber) bool {
 	return rs.votedInView == view && view > 0
 }
 
-// RecordVote records that a Round 1 vote was sent for this view.
+// RecordVote records that a Round 1 vote was sent for this view. The
+// watermark never moves down (AM48 5a'): a lower view is not recorded.
 func (rs *RoundState) RecordVote(view ViewNumber, hash types.Hash) {
+	if view < rs.votedInView {
+		return
+	}
 	rs.votedInView = view
 	rs.votedHash = hash
 }
@@ -150,7 +154,12 @@ func (rs *RoundState) HasCommitVotedInView(view ViewNumber) bool {
 // (It replaces the former view-only RecordCommitVote: recording a commit vote
 // without its hash cannot be journalled, and every caller now goes through
 // ConsensusEngine.journalCommitVote.)
+//
+// The watermark never moves down (AM48 5a'): a lower view is not recorded.
 func (rs *RoundState) RecordCommitVoteHash(view ViewNumber, hash types.Hash) {
+	if view < rs.commitVotedInView {
+		return
+	}
 	rs.commitVotedInView = view
 	rs.commitVotedHash = hash
 }
