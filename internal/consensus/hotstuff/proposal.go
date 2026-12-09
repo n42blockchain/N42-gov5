@@ -539,6 +539,11 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		if !e.extendsJustify(view, proposal.BlockHash) {
 			return nil // extends-rule violation logged; do not vote
 		}
+		// G4 at cast time: a G3 swap may have put an earlier copy's justify
+		// in place, accepted while the lock was lower.
+		if !e.deferredVoteSafe(view) {
+			return nil
+		}
 		log.Info("import-gated vote: block already imported, voting now", "view", view, "blockHash", proposal.BlockHash)
 		if err := e.journalPrepareVote(view, proposal.BlockHash); err != nil {
 			return voteOrderAbstain(err) // abstain: refused or not durable
