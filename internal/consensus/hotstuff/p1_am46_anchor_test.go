@@ -180,14 +180,16 @@ func TestProfile1AM46ViewEntryByQCIsAnchored(t *testing.T) {
 }
 
 // TestProfile1AM46EntryOfTimedOutViewNotAnchored: a view this member
-// already timed out in (a restored E7a record) is entered unanchored, at
-// now + timeout(c).
+// already timed out in (a restored E7a record) is entered at now +
+// base_eff, unanchored, also deep in back-off (c = 4 >= g = 2, where
+// timeout(c) = 24 s).
 func TestProfile1AM46EntryOfTimedOutViewNotAnchored(t *testing.T) {
 	v := loadAM46(t)
 	r := v.AnchorRows[0]
 	now, parent := time.UnixMilli(int64(r.EntryMs)), r.ParentTime
 	e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
 	e.mu.Lock()
+	e.roundState.consecutiveTimeouts = 4
 	next := e.roundState.CurrentView() + 1
 	e.roundState.RecordTimeoutView(next)
 	before := time.Now()

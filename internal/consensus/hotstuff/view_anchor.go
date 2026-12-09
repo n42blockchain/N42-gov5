@@ -93,11 +93,13 @@ func (e *ConsensusEngine) armAnchored(view ViewNumber, consecutiveTimeouts uint3
 }
 
 // resetPacemakerOnEntry is the view-entry arm of advanceToView (AM46 item
-// 2): anchor + timeout(c) for a view this member has not timed out in;
-// a view it already timed out in keeps the unanchored arm.
+// 2): anchor + timeout(c) for a view this member has not timed out in.
+// Entering a view it already sent Timeout(v) in arms now + base_eff,
+// unanchored (coordinator ruling on AM46): the timer only paces re-sends
+// of that Timeout, as rearmBase does (AM42 item 2).
 func (e *ConsensusEngine) resetPacemakerOnEntry(view ViewNumber) {
 	if e.roundState.TimedOutInView(view) {
-		e.resetPacemaker(view)
+		e.rearmBase(view)
 		return
 	}
 	e.syncPacemakerCommittee()
