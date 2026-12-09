@@ -928,14 +928,27 @@ func (e *ConsensusEngine) SetSelfAddress(addr types.Address) {
 
 // RestoreState restores persisted consensus state for crash recovery.
 // Must only be called before the engine starts processing events.
+// It never moves the view backwards and never lowers the lock or the last
+// committed QC: each is the higher (by view) of the engine's and the
+// persisted one. c is the persisted one.
 func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC QuorumCertificate, consecutiveTimeouts uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	prevTimeoutView := e.roundState.HighestTimeoutView()
+	diskLock := lockedQC.Clone()
+	if cur := e.roundState.CurrentView(); cur > view {
+		view = cur
+	}
+	if cur := e.roundState.LockedQC(); cur.View > lockedQC.View {
+		lockedQC = cur.Clone()
+	}
+	if cur := e.roundState.LastCommittedQC(); cur.View > committedQC.View {
+		committedQC = cur.Clone()
+	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	e.viewHint.Store(e.roundState.CurrentView())
-	e.persistedLock = lockedQC.Clone() // it came from disk
+	e.raisePersistedLock(&diskLock) // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a
 	// restart is base_eff; later arms use timeout(c). AM46: on profile 1 it
 	// runs from the slot anchor of the restart time (anchor + base_eff).

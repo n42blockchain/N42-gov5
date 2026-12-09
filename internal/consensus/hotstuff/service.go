@@ -1951,13 +1951,18 @@ func (s *Service) recoverState() error {
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
 		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
 
-	// The engine was already created by adapter.New(). We need to reinitialize
-	// with recovered state if the persisted view is ahead.
+	// The engine was already created by adapter.New(). Reinitialize it with
+	// the recovered state whenever a journal exists, whatever its view: a
+	// fresh engine is at view 1, and a journal at view 1 (a commit vote in
+	// view 1 journals LockedQC = PrepareQC(1)) must still restore the lock,
+	// the last committed QC and c. Without a journal only a raised start
+	// view (epoch boundary, CP1) is applied. RestoreState never moves the
+	// view backwards nor lowers the lock or the committed QC.
 	if ce == nil {
 		return nil
 	}
 	currentView := ce.CurrentView()
-	if state.View > currentView {
+	if !noJournal || state.View > currentView {
 		ce.RestoreState(state.View, state.LockedQC, state.LastCommittedQC, state.ConsecutiveTimeouts)
 		log.Info("hotstuff: engine restored to persisted state", "view", state.View)
 	}

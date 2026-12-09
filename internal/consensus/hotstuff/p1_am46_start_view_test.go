@@ -132,6 +132,14 @@ func TestProfile1AM46StartArmFromService(t *testing.T) {
 		if !d.After(initArm) || d.Before(before.Add(base)) || d.After(after.Add(base+time.Duration(iv)*time.Millisecond)) {
 			t.Fatalf("restart %v: deadline %v not in [wire + base_eff, wire + I + base_eff] (InitEngine arm %v)", restart, d, initArm)
 		}
+		if restart {
+			e.mu.Lock()
+			c := e.roundState.ConsecutiveTimeouts()
+			e.mu.Unlock()
+			if c != 1 {
+				t.Fatalf("restart: journalled c = 1 restored as %d", c)
+			}
+		}
 		anchorMs := uint64(d.Add(-base).UnixMilli())
 		onGrid := (anchorMs-g*1000)%iv == 0
 		capped := anchorMs >= uint64(before.UnixMilli())+iv && anchorMs <= uint64(after.UnixMilli())+iv
@@ -201,5 +209,47 @@ func TestProfile1AM46AnnounceStartViewReplacesRestartArm(t *testing.T) {
 		if e.roundState.ConsecutiveTimeouts() < c {
 			t.Fatalf("announce lowered c to %d", e.roundState.ConsecutiveTimeouts())
 		}
+	}
+}
+
+// TestProfile1AM46RestartAboveViewOneEndsOnRestoreArm: a restart at a view
+// above 1 ends with RestoreState's arm, not armStartView's. Start wires
+// the timer (armStartView sees the genesis lock: P = 0) and then restores
+// the journalled state (the lock names a recent block, P = G + 800).
+// I = 8000, G = 1700000000, base_eff 6000, c = 4, local clock 1700000795000
+// (just behind the lock's block): with P = 0 the anchor is slot 100,
+// 1700000800000 (deadline 1700000806000); with P = G + 800 (sP = 100) the
+// slot 101 start 1700000808000 is capped at entry + I = 1700000803000
+// (deadline 1700000809000).
+func TestProfile1AM46RestartAboveViewOneEndsOnRestoreArm(t *testing.T) {
+	v := loadAM46(t)
+	const (
+		iv           = uint64(8000)
+		parentTime   = uint64(1700000800)
+		restartMs    = uint64(1700000795000)
+		startArmMs   = uint64(1700000806000)
+		restoreArmMs = uint64(1700000809000)
+	)
+	if got := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, iv, parentTime, restartMs); got+v.Constants.EffectiveBaseMs != restoreArmMs {
+		t.Fatalf("restore anchor %d + base_eff is not %d", got, restoreArmMs)
+	}
+	if got := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, iv, 0, restartMs); got+v.Constants.EffectiveBaseMs != startArmMs {
+		t.Fatalf("start anchor %d + base_eff is not %d", got, startArmMs)
+	}
+	now, parent := time.UnixMilli(int64(restartMs)), parentTime
+	e, _ := am46Engine(t, v, iv, &now, &parent)
+	e.mu.Lock()
+	e.roundState.lockedQC = GenesisQC() // Start: nothing restored yet
+	e.mu.Unlock()
+	e.armStartView()
+	if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != startArmMs {
+		t.Fatalf("armStartView deadline %d, want %d", got, startArmMs)
+	}
+	e.RestoreState(ViewNumber(7), am46LockQC(), GenesisQC(), 4)
+	if view := e.CurrentView(); view != 7 {
+		t.Fatalf("view %d, want 7", view)
+	}
+	if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != restoreArmMs {
+		t.Fatalf("restart deadline %d, want RestoreState's arm %d", got, restoreArmMs)
 	}
 }
