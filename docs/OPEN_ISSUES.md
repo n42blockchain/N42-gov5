@@ -4,6 +4,44 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
+
+AM48 FINAL 1.2, no-hold case: a prepare-domain QC of the current view V carried by a VERIFIED higher-view message
+(e.g. a Timeout(V+1) whose signature verifies) makes the node send CommitVote(V) and then enter V+1. n42-rs and
+n42-26 do that. gov5 (branch am48/adoption-1.2-1.3, `adoptQC` in internal/consensus/hotstuff/adoption.go,
+`entersOnEqual` default case, TODO naming B+) keeps the pre-B+ behaviour: the lock is raised to V in place, the
+node stays in V and sends no CommitVote. A commit-domain QC(V), a Decide, a view report/cert and a QC above V move
+the node on every client.
+
+Mixed vector row: `TestAM48_MixedVectorPrepareQCOfViewInVerifiedHigherCarrier` (am48_adoption_test.go), expected
+result per client (gov5 `stay_in_v_lock_v_no_commit_vote`; n42-rs and n42-26 `commit_vote_v_then_v_plus_1`). The
+shared JSON vectors in the repo (testdata/am48_vote_order_draft.json) cover AM48 1.5a only and are pinned by
+sha256, so the row lives in Go for now.
+
+Closes with B+ in AM48 step 4, which flips the gov5 column and that test.
+
+## AM48 step 2: Decide(q > V) with a failed advance leaves C above the view off profile 1 (2026-12-09, pre-existing)
+
+Second review of AM48 step 2 (n42-52), finding 3. On Decide(q > V), when the OutputBlockCommitted emit succeeds and
+advanceToView then fails (only when a crossEpochBoundary emit hits a full output channel), `enterAdopted`'s unwind
+(adoption.go) keeps the reported commit C = q but restores L < q and V < q. On a non-profile-1 chain the next
+snapshot persists C.view > View and the next start refuses at service.go:1995 ("corrupted consensus state: QC view
+exceeds state view"). main did the same with L = C = q. The unwind also does not undo advanceToView's effects
+before AdvanceView (closeLedView, the write latch fired as "abandoned", previousPrepareQC, the epoch -- the epoch
+case is noted in crossEpochBoundary).
+
+Done when: the snapshot clamps or the start accepts C above the view, or the failed advance is retried before any
+snapshot is written.
+
+## Future-message buffer: the global verified cap evicts the lowest view (2026-12-09, pre-existing, P2P-OPEN row 5)
+
+Second review of AM48 step 2 (n42-52), finding 5. `appendFutureMsg` (internal/consensus/hotstuff/engine.go) evicts
+the LOWEST view when the verified bucket holds MaxFutureMessages (256). Under profile 1 (7 senders x 32 =
+224) it never triggers. With more than 8 validators (non-profile-1), Byzantine members holding 32 far-view slots
+each evict honest near-view entries. Liveness only; the node recovers on a timeout or a QC.
+
+Fix: evict the highest view instead. Not changed on the AM48 step 2 branch.
+
 ## Unverified non-advancing TC recorded as highest TC (2026-12-09, fix in progress on fix/verify-tc-before-record)
 
 `processEmbeddedTC` (`internal/consensus/hotstuff/engine.go`, ~line 2047) calls `UpdateHighestTC` WITHOUT

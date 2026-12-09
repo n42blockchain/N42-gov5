@@ -940,3 +940,50 @@ func TestAM48_UnverifiedCarrierQCOfViewStaysInPlace(t *testing.T) {
 		}
 	}
 }
+
+// am48MixedRow is a cross-client vector row: the same input with the
+// expected result per client. A row whose clients differ is a recorded
+// interim divergence (docs/OPEN_ISSUES.md) that a later step closes.
+type am48MixedRow struct {
+	name   string
+	expect map[string]string // client -> expected result
+	closes string            // the step that makes the clients agree
+}
+
+// TestAM48_MixedVectorPrepareQCOfViewInVerifiedHigherCarrier: a
+// prepare-domain QC(V) carried by a VERIFIED Timeout(V+1). AM48 FINAL 1.2
+// (no-hold case): CommitVote(V), then V+1 -- what n42-rs and n42-26 do.
+// gov5 keeps the pre-B+ behaviour until step 4: the lock is raised to V in
+// place, the node stays in V and sends no CommitVote. Step 4 (B+) flips
+// the gov5 column and this test.
+func TestAM48_MixedVectorPrepareQCOfViewInVerifiedHigherCarrier(t *testing.T) {
+	row := am48MixedRow{
+		name: "prepare_qc_of_view_in_verified_higher_carrier",
+		expect: map[string]string{
+			"gov5":   "stay_in_v_lock_v_no_commit_vote",
+			"n42-rs": "commit_vote_v_then_v_plus_1",
+			"n42-26": "commit_vote_v_then_v_plus_1",
+		},
+		closes: "AM48 step 4 (B+)",
+	}
+	const v ViewNumber = 21
+	a := aaNew(t, 0, v, 1)
+	before := a.state()
+	if err := am38Deliver(a.t, a.e, a.timeout(v+1, a.other(-1), a.prepareQC(v))); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	got := a.state()
+	outs := a.outs()
+	commitVotes := countOutputs(outs, OutputSendToValidator, MsgCommitVote) +
+		countOutputs(outs, OutputBroadcast, MsgCommitVote)
+	result := "other"
+	if got.View == v && got.Lock == v && commitVotes == 0 && got.C == before.C {
+		result = "stay_in_v_lock_v_no_commit_vote"
+	} else if got.View == v+1 && commitVotes > 0 {
+		result = "commit_vote_v_then_v_plus_1"
+	}
+	if want := row.expect["gov5"]; result != want {
+		t.Fatalf("row %s: gov5 got %s (state %+v, commit votes %d), want %s (closes with %s)",
+			row.name, result, got, commitVotes, want, row.closes)
+	}
+}
