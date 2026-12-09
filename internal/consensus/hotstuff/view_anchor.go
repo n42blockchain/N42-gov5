@@ -48,8 +48,10 @@ func (e *ConsensusEngine) SetProfile1ViewTimer(genesis, intervalMs uint64, heade
 
 // viewAnchor returns the AM46 anchor for entering a view now, and false
 // when no anchor applies (the arm then runs from now). The highQC is the
-// lock: the QC the profile-1 leader extends (proposal.go). Caller must
-// hold e.mu.
+// lock: the QC the profile-1 leader extends (proposal.go). The anchor is
+// the entry reading plus an offset in [0, I], so it keeps the entry's
+// monotonic clock reading: a wall-clock step after entry does not move the
+// deadline. Caller must hold e.mu.
 func (e *ConsensusEngine) viewAnchor() (time.Time, bool) {
 	t := e.p1Timer
 	if t == nil || t.intervalMs == 0 {
@@ -71,10 +73,13 @@ func (e *ConsensusEngine) viewAnchor() (time.Time, bool) {
 		}
 	}
 	anchorMs := params.Profile1ViewAnchorMs(t.genesis, t.intervalMs, parent, uint64(entryMs))
-	if anchorMs > math.MaxInt64 {
+	offsetMs := anchorMs - uint64(entryMs) // entry <= anchor <= entry + I
+	if anchorMs < uint64(entryMs) || offsetMs > t.intervalMs || offsetMs > math.MaxInt64/uint64(time.Millisecond) {
 		return time.Time{}, false
 	}
-	return time.UnixMilli(int64(anchorMs)), true
+	// Land on the grid millisecond: drop the entry's sub-millisecond part.
+	subMs := time.Duration(entry.UnixNano() - entryMs*int64(time.Millisecond))
+	return entry.Add(time.Duration(offsetMs)*time.Millisecond - subMs), true
 }
 
 // armAnchored arms anchor + timeout(c) (AM46), or now + timeout(c) when no

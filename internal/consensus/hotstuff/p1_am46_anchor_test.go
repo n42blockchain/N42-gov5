@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,5 +340,40 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 	s2.wireProfile1ViewTimer()
 	if h2.Engine().p1Timer != nil {
 		t.Fatal("timer wired without a profile-1 interval")
+	}
+}
+
+// TestProfile1AM46AnchoredDeadlineIsMonotonic: on the real clock the
+// view-entry and restart deadlines are entry + offset + timeout and carry
+// the entry's monotonic reading, so a wall-clock step does not move them.
+func TestProfile1AM46AnchoredDeadlineIsMonotonic(t *testing.T) {
+	v := loadAM46(t)
+	var parent uint64
+	unused := time.Time{}
+	for _, arm := range []string{"view entry", "restart"} {
+		e, _ := am46Engine(t, v, 8000, &unused, &parent)
+		e.p1Timer.now = nil // time.Now, with a monotonic reading
+		before := time.Now()
+		e.mu.Lock()
+		if arm == "view entry" {
+			if err := e.advanceToView(e.roundState.CurrentView() + 1); err != nil {
+				e.mu.Unlock()
+				t.Fatal(err)
+			}
+		}
+		e.mu.Unlock()
+		if arm == "restart" {
+			e.RestoreState(10, am46LockQC(), GenesisQC(), 4)
+		}
+		after := time.Now()
+		d := e.Pacemaker().Deadline()
+		if !strings.Contains(d.String(), " m=") {
+			t.Fatalf("%s: deadline %v has no monotonic reading", arm, d)
+		}
+		base := e.Pacemaker().TimeoutDuration(0)
+		// entry <= anchor <= entry + I (plus at most 1 ms grid rounding).
+		if d.Sub(before) < base-time.Millisecond || d.Sub(after) > base+8*time.Second {
+			t.Fatalf("%s: deadline %v outside [entry + base, entry + I + base]", arm, d.Sub(before))
+		}
 	}
 }
