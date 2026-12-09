@@ -4,6 +4,7 @@
 package js
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -68,10 +69,15 @@ func TestGasPriceJSVisibleValue(t *testing.T) {
 			uint256.MustFromDecimal("100000000000000000001"),
 			`{"str":"100000000000000000001","concat":"100000000000000000000","double":200000000000000000000,"plus":100000000000000000000,"cmp":true,"json":"\"100000000000000000001\"","typ":"object"}`,
 		},
+		{
+			// TxContext without GasPrice: no panic, reads as zero.
+			nil,
+			`{"str":"0","concat":"0","double":0,"plus":1,"cmp":false,"json":"\"0\"","typ":"object"}`,
+		},
 	}
 	for _, c := range cases {
 		if got := runGasPriceProbe(t, c.price); got != c.want {
-			t.Errorf("gasPrice %s:\n got %s\nwant %s", c.price.Dec(), got, c.want)
+			t.Errorf("gasPrice %s:\n got %s\nwant %s", fmt.Sprint(c.price), got, c.want)
 		}
 	}
 }

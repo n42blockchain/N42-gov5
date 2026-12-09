@@ -249,7 +249,13 @@ func (t *jsTracer) CaptureStart(env vm.VMInterface, from common.Address, to comm
 	t.ctx["to"] = t.vm.ToValue(to.Bytes())
 	t.ctx["input"] = t.vm.ToValue(input)
 	t.ctx["gas"] = t.vm.ToValue(gas)
-	gasPriceBig, err := t.toBig(t.vm, env.TxContext().GasPrice.Dec())
+	// TxContext is built without GasPrice at several call sites; a nil
+	// price reads as zero (Dec on a nil *uint256.Int would panic).
+	gasPrice := env.TxContext().GasPrice
+	if gasPrice == nil {
+		gasPrice = new(uint256.Int)
+	}
+	gasPriceBig, err := t.toBig(t.vm, gasPrice.Dec())
 	if err != nil {
 		t.err = err
 		return
