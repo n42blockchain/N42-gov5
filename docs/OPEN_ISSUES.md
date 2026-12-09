@@ -1013,7 +1013,7 @@ next pin set.
 
 ## Legacy H2-v4: restored JC kept if it verifies against the current set (2026-12-09)
 
-Legacy H2-v4: a restored entry JC is now kept if it verifies against the
-current set (main bf374fcf, fix/verify-tc-before-record); it used to be
-dropped at every restart. A JC journalled in an earlier epoch is checked
-against the current set and may be dropped (liveness only).
+Legacy H2-v4: since main bf374fcf a restored entry JC is verified against
+the current set at restart and kept only if it verifies. Before bf374fcf it
+was kept without verification. A JC journalled in an earlier epoch may now be
+dropped (liveness only).
