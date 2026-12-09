@@ -254,6 +254,56 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	return e.tryFormPrepareQC()
 }
 
+// refuseMalformedProposal is AM36 item 5 for a Proposal, on every chain
+// (profile 1, legacy, legacy two-phase): a proposal whose justify QC is not
+// for an earlier view than the proposal (justify.view >= proposal.view) is
+// malformed whatever this node's state. An honest leader never builds one:
+// its justify is its lock, and a QC for view v exists only after the
+// single proposal of v. It is refused before anything in it is acted on:
+// the justify QC is neither adopted into the lock nor used for a view
+// jump, the proposal is not buffered for a later view, not recorded as the
+// view's proposal and never voted on. What happens to its justify QC is
+// decided in one place, adoptQCFromRejectedProposal. processMessage runs
+// it before the future/stale gating, processProposal again on entry
+// (replayed buffered messages enter there). Block headers are a separate
+// rule: the legacy VerifyHeader still accepts a header QC at the header's
+// own view (the header view is the build view, and stored history must
+// keep verifying). Caller must hold e.mu.
+func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
+	if p == nil {
+		return nil
+	}
+	if err := checkProposalJustifyView(p); err != nil {
+		metricProposalRefused("justify_not_below_view").Inc()
+		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
+			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
+		e.adoptQCFromRejectedProposal(&p.JustifyQC)
+		return &InvalidQCError{View: p.View, Reason: err.Error()}
+	}
+	return nil
+}
+
+// adoptRejectedProposalQC is the policy for the justify QC of a proposal
+// refused by refuseMalformedProposal. HELD PENDING RULING: whether a valid
+// QC carried by a refused proposal may raise the lock (as a stale
+// proposal's QC does, adoptLateMessageQC) is not decided yet. Until then
+// it is not adopted ("rejected = no effect"); the node learns the QC
+// through the ordinary QC, TC and sync paths. Flip it here only. Note
+// that the stateless ingress drops (the consensus topic validator's
+// Reject, processConsensusMsg) never hand such a proposal to the engine,
+// so a ruling for adoption must also make those drops pass its QC on.
+const adoptRejectedProposalQC = false
+
+// adoptQCFromRejectedProposal applies adoptRejectedProposalQC to qc: with
+// the policy on, qc is verified and, if above the lock, adopted into it
+// (never a view jump, never a vote). Caller must hold e.mu.
+func (e *ConsensusEngine) adoptQCFromRejectedProposal(qc *QuorumCertificate) {
+	if !adoptRejectedProposalQC {
+		return
+	}
+	e.adoptEmbeddedQC(qc, "rejected-proposal-justify")
+}
+
 // processProposal processes a proposal from the leader. receivedAt is S14's
 // diagnostic arrival stamp (zero unless N42_CONTENTION_DIAG=1); tLocked is
 // taken here, the first line that runs once e.mu is held for this message.
@@ -269,6 +319,11 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			e.viewTiming.Contention.proposalLockWaitOK = true
 			e.viewTiming.Contention.proposalWorkOK = true
 		}()
+	}
+	// AM36 item 5, every mode: before anything in the proposal is used
+	// (also covers a buffered proposal replayed by advanceToView).
+	if err := e.refuseMalformedProposal(proposal); err != nil {
+		return err
 	}
 	view := e.roundState.CurrentView()
 

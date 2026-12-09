@@ -91,6 +91,14 @@ func metricVoteRefused(reason, round string) prometheus.Counter {
 		`hotstuff_votes_refused_total{reason=%q,round=%q}`, reason, round))
 }
 
+// metricProposalRefused counts proposals refused before any of their content
+// was acted on, by reason -- justify_not_below_view (AM36 item 5, every mode:
+// the justify QC is not for an earlier view than the proposal).
+func metricProposalRefused(reason string) prometheus.Counter {
+	return prometheus.GetOrCreateCounter(fmt.Sprintf(
+		`hotstuff_proposals_refused_total{reason=%q}`, reason))
+}
+
 // metricProductionRefused counts blocks a profile-1 member refused to build,
 // seal or push for a view it may not vote in (AM43 abstention or vote floor,
 // E7a own Timeout sent), by reason and stage (trigger, speculative, seal,

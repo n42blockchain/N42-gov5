@@ -1794,6 +1794,15 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 // Message processing
 
 func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
+	// AM36 item 5 (every mode): a malformed proposal is refused before the
+	// future buffer, the QC view jump and the stale QC adoption below.
+	if msg.Type == MsgProposal {
+		if p, ok := msg.Payload.(*Proposal); ok {
+			if err := e.refuseMalformedProposal(p); err != nil {
+				return err
+			}
+		}
+	}
 	// SyncInfo: adopt any piggybacked TC before view gating, so a lagging node
 	// catches up from a vote/timeout even if it missed the NewView.
 	if err := e.processEmbeddedTC(&msg); err != nil {

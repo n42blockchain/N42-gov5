@@ -176,6 +176,29 @@ func checkSyncInfoTC(tc *TimeoutCertificate) error {
 	return nil
 }
 
+// checkProposalJustifyView is AM36 item 5 for a Proposal: its justify QC
+// is for an earlier view than the proposal. Stateless and the same on every
+// chain, so any receiver can run it before acting on the proposal (the
+// consensus topic validator and the engine do).
+func checkProposalJustifyView(p *Proposal) error {
+	if p != nil && p.JustifyQC.View >= p.View {
+		return fmt.Errorf("%w: justify QC view %d not below proposal view %d", errConsensusField, p.JustifyQC.View, p.View)
+	}
+	return nil
+}
+
+// checkConsensusMsgJustify runs checkProposalJustifyView on a Proposal; nil
+// for any other message.
+func checkConsensusMsgJustify(msg *ConsensusMsg) error {
+	if msg == nil {
+		return nil
+	}
+	if p, ok := msg.Payload.(*Proposal); ok {
+		return checkProposalJustifyView(p)
+	}
+	return nil
+}
+
 // gossipAge classifies a well-formed message against this node's view.
 type gossipAge uint8
 
@@ -247,7 +270,8 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 //
 // Verdicts:
 //   - Reject: does not decode (snappy, size cap, SSZ, unknown type), or a
-//     field is out of range (checkConsensusMsgFields);
+//     field is out of range (checkConsensusMsgFields), or a Proposal's
+//     justify QC is not below its view (checkConsensusMsgJustify);
 //   - Ignore: no engine yet (nothing to judge with); a stale message
 //     (classifyGossipAge), after a late one is queued for the engine;
 //   - Accept: everything else, including future views (the engine buffers
@@ -281,6 +305,11 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			return pubsub.ValidationIgnore
 		}
 		if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
+			s.noteDecodeFailure("fields", "gossip-validate", err)
+			return pubsub.ValidationReject
+		}
+		// AM36 item 5: a field failure like the others (Reject).
+		if err := checkConsensusMsgJustify(msg); err != nil {
 			s.noteDecodeFailure("fields", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
