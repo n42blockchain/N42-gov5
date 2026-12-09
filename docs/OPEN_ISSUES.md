@@ -4,6 +4,28 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Refused first start with N42_SEPARATE_VOTE_DB=1 leaves an unreferenced vote-store directory (2026-12-09)
+
+On a first start with `N42_SEPARATE_VOTE_DB=1`, `Service.openVoteStore` (`internal/consensus/hotstuff/vote_store.go`)
+creates the vote-store directory in its `mdbx.NewMDBX(...).Path(s.voteStorePath)...Open` call. Refusals come after
+that: `profile1CheckStoredEpochs` (same function, the vote store and the chaindata records), and in `Service.Start`
+(`service.go`) `recoverState` -> `recoverEpochState` (the profile-1 persisted-set check) and later start steps. The
+chaindata marker (`voteStoreKey`) that references the store is written only after those steps, when the store is
+seeded. `Start` closes the store on failure (`closeVoteStore`) but does not remove the directory. So a refused
+first start leaves a vote-store directory that chaindata does not reference.
+
+The next start WITHOUT the variable then refuses in `openVoteStore` (marker absent, store requested false, directory
+present):
+
+    independent vote store <path> exists but chaindata does not reference it: refusing to start without the journal (set N42_SEPARATE_VOTE_DB=1 to reconcile it, AM43 rule 5)
+
+Pre-existing: the directory-before-checks order is older than the persisted-set check (5859e150), which only adds
+one more refusal after the creation. Impact: the operator must remove the empty vote-store directory, or start again
+with the variable set. Not reachable with the chain-94 launcher, which unsets the `N42_*` variables.
+
+Suggested fix: create the store only after the checks pass, or remove a store created in this start when the start
+fails (only if it was absent when `openVoteStore` began).
+
 ## CP1 next-block: bad-block mark after a failed start insert (2026-12-08, n42-52 review of 565b0d9e)
 
 A node started from a bundle that carried `next-block.rlp` executes the stored block P+1 at start
