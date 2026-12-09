@@ -144,3 +144,75 @@ func TestLeaderAfterTimeoutWithholdsPrepareQC(t *testing.T) {
 		t.Fatalf("leader formed a certificate or voted after its Timeout: %+v", got)
 	}
 }
+
+// E7a pin on the HELD path (two-phase, profile 1, block not attested): the
+// PrepareQC would be broadcast before any journal write, so the early return
+// in tryFormPrepareQC is the only guard. After its own Timeout the leader
+// withholds it; without a Timeout the same setup broadcasts it.
+func TestLeaderHeldPathAfterTimeoutWithholdsPrepareQC(t *testing.T) {
+	for _, timedOut := range []bool{false, true} {
+		setup := newTestSetup(t, 4)
+		const view = ViewNumber(5)
+		block := types.Hash{0xA6, 0x03}
+		e, out := p1LeaderAt(t, setup, view, 1)
+		e.SetTwoPhaseVote(true)
+		e.SetVoteJournal(&recordingJournal{})
+		e.noteProfile1HeaderView(block, view)
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
+			t.Fatal(err)
+		}
+		drainOutputs(out)
+		if timedOut {
+			if err := e.TimeoutViewNow(view); err != nil {
+				t.Fatal(err)
+			}
+			drainOutputs(out)
+		}
+		for _, i := range followers(e, setup) {
+			_ = followerVote(e, setup, i, view, block)
+		}
+		n := countOutputs(drainOutputs(out), OutputBroadcast, MsgPrepareQC)
+		if want := map[bool]int{false: 1, true: 0}[timedOut]; n != want {
+			t.Fatalf("timedOut=%v: %d PrepareQC broadcasts, want %d", timedOut, n, want)
+		}
+	}
+}
+
+// Unheld success path: the journal write succeeds, then the PrepareQC
+// broadcast fails (output channel full). The latch is released and the next
+// vote rebuilds and re-sends the PrepareQC.
+func TestLeaderUnheldBroadcastFailureRebuildsPrepareQC(t *testing.T) {
+	e, out, setup, view, block := leaderWithProposal(t, false, &recordingJournal{})
+	for len(out) < cap(out) {
+		out <- EngineOutput{}
+	}
+	fs := followers(e, setup)
+	failedAt := -1
+	for k, i := range fs {
+		if err := followerVote(e, setup, i, view, block); err != nil {
+			failedAt = k
+			break
+		}
+	}
+	if failedAt < 0 {
+		t.Fatal("premise: the PrepareQC broadcast did not fail")
+	}
+	e.mu.Lock()
+	latched := e.prepareQC != nil
+	e.mu.Unlock()
+	if latched {
+		t.Fatal("PrepareQC latch kept after a failed broadcast")
+	}
+	drainOutputs(out)
+	for _, i := range fs[failedAt+1:] {
+		if err := followerVote(e, setup, i, view, block); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fs[failedAt+1:]) == 0 {
+		_ = followerVote(e, setup, fs[failedAt], view, block)
+	}
+	if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgPrepareQC); n != 1 {
+		t.Fatalf("PrepareQC re-broadcasts %d, want 1", n)
+	}
+}
