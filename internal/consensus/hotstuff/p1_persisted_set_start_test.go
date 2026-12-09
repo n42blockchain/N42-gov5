@@ -516,3 +516,123 @@ func TestProfile1StartVoteStoreRefusesDifferingChaindataRecord(t *testing.T) {
 		t.Fatal("refused start changed chaindata")
 	}
 }
+
+// emptyEpochRecord is a present epoch record with zero validators.
+func emptyEpochRecord(epoch uint64) []byte {
+	rec := make([]byte, 16)
+	binary.LittleEndian.PutUint64(rec[0:8], epoch)
+	return rec
+}
+
+// p1VoteStoreReady runs two clean profile-1 starts with the separate vote
+// store, so chaindata holds the merged records.
+func p1VoteStoreReady(t *testing.T, setup *testSetup, db kv.RwDB, path string) {
+	t.Helper()
+	for i := 0; i < 2; i++ {
+		s, err := p1StartServiceVS(t, p1StartHotStuff(t, setup, false), db, path, true)
+		if err != nil {
+			t.Fatalf("clean start %d: %v", i, err)
+		}
+		s.Stop()
+	}
+}
+
+// TestProfile1StartEmptyRecordRefused: a present epoch record with zero
+// validators (staged or active, in chaindata or in the vote store) refuses
+// a profile-1 start with ErrProfile1PersistedSet on both paths and leaves
+// both stores byte for byte unchanged; nothing is cleared.
+func TestProfile1StartEmptyRecordRefused(t *testing.T) {
+	cases := []struct {
+		name      string
+		voteStore bool // plant in the vote store (else chaindata)
+		key       []byte
+		want      string
+	}{
+		{"staged in chaindata", false, stagedEpochKey, "chaindata staged epoch 4 record: 0 validators"},
+		{"staged in vote store", true, stagedEpochKey, "vote store staged epoch 4 record: 0 validators"},
+		{"active in chaindata", false, activeEpochKey, "chaindata active epoch 4 record: 0 validators"},
+		{"active in vote store", true, activeEpochKey, "vote store active epoch 4 record: 0 validators"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			db := memdb.NewTestDB(t)
+			path := filepath.Join(t.TempDir(), "hotstuff-votes")
+			p1VoteStoreReady(t, setup, db, path)
+			target := db
+			var vdb kv.RwDB
+			if tc.voteStore {
+				vdb = openTestVoteStore(t, path)
+				target = vdb
+			}
+			if err := target.Update(context.Background(), func(tx kv.RwTx) error {
+				return tx.Put(modules.HotStuffState, tc.key, emptyEpochRecord(4))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if vdb == nil {
+				vdb = openTestVoteStore(t, path)
+			}
+			voteBefore := hotstuffStateDump(t, vdb)
+			vdb.Close()
+			mainBefore := hotstuffStateDump(t, db)
+
+			h := p1StartHotStuff(t, setup, false)
+			_, err := p1StartServiceVS(t, h, db, path, true)
+			if !errors.Is(err, ErrProfile1PersistedSet) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Start = %v, want ErrProfile1PersistedSet %q", err, tc.want)
+			}
+			p1AssertUntouched(t, h, setup, 0)
+			if !sameDump(mainBefore, hotstuffStateDump(t, db)) {
+				t.Fatal("refused start changed chaindata")
+			}
+			vdb = openTestVoteStore(t, path)
+			defer vdb.Close()
+			if !sameDump(voteBefore, hotstuffStateDump(t, vdb)) {
+				t.Fatal("refused start changed the vote store")
+			}
+		})
+	}
+	// Without the vote store the same records are refused too.
+	for name, key := range map[string][]byte{"staged": stagedEpochKey, "active": activeEpochKey} {
+		t.Run(name+" without vote store", func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			db := memdb.NewTestDB(t)
+			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				return tx.Put(modules.HotStuffState, key, emptyEpochRecord(4))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := hotstuffStateDump(t, db)
+			h := p1StartHotStuff(t, setup, false)
+			err := p1StartService(t, h, db)
+			if !errors.Is(err, ErrProfile1PersistedSet) || !strings.Contains(err.Error(), name+" epoch 4 record: 0 validators") {
+				t.Fatalf("Start = %v, want ErrProfile1PersistedSet for the empty %s record", err, name)
+			}
+			p1AssertUntouched(t, h, setup, 0)
+			if !sameDump(before, hotstuffStateDump(t, db)) {
+				t.Fatal("refused start changed chaindata")
+			}
+		})
+	}
+}
+
+// TestNonProfile1VoteStoreClearsEmptyStagedRecord: off profile 1 an empty
+// staged chaindata record is still cleared by the vote-store merge.
+func TestNonProfile1VoteStoreClearsEmptyStagedRecord(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	db := memdb.NewTestDB(t)
+	path := filepath.Join(t.TempDir(), "votes")
+	s, _, _ := prepareVoteStore(t, setup, db, path, true)
+	s.cancel()
+	s.closeVoteStore()
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		return tx.Put(modules.HotStuffState, stagedEpochKey, emptyEpochRecord(4))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prepareVoteStore(t, setup, db, path, false)
+	if _, ok := hotstuffStateDump(t, db)[string(stagedEpochKey)]; ok {
+		t.Fatal("non-profile-1 merge no longer clears the empty staged record")
+	}
+}
