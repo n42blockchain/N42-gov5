@@ -2042,8 +2042,17 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	targetView := e.viewAfterTC(tc.View)
 
 	// Nothing to gain if the TC doesn't move us forward. Still record it (if
-	// higher than what we hold) so we keep re-propagating the freshest TC.
+	// higher than what we hold) so we keep re-propagating the freshest TC,
+	// but only once it verifies: the highest TC is re-sent as HighTC and
+	// journalled as EntryTC, and an unverified certificate is neither.
 	if targetView <= currentView {
+		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
+			return nil // not higher: UpdateHighestTC would ignore it
+		}
+		if err := e.verifySyncInfoTC(tc); err != nil {
+			log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
+			return nil
+		}
 		e.roundState.UpdateHighestTC(tc)
 		return nil
 	}
