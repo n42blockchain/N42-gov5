@@ -28,9 +28,13 @@ const (
 // before parent.time + I (header_profile / miner pacing, simulated here); a
 // node's view deadline is armed at view entry for the engine's own
 // Pacemaker.TimeoutDuration (what ResetForView arms), and when a deadline
-// falls before the next paced proposal the node times out.
+// falls before the next paced proposal the node times out. With anchored
+// set (AM46) the deadline is the one the engine itself armed: the engines
+// run on the virtual clock, virtual time 0 being the genesis time
+// p1SimGenesis, and read the parent stamps from the simulated proposals.
 type p1PacedSim struct {
 	*p1Smoke
+	anchored  bool
 	now       time.Duration
 	deadline  []time.Duration
 	seenView  []ViewNumber
@@ -82,10 +86,41 @@ func newP1PacedSim(t *testing.T, baseMs, maxMs uint64) *p1PacedSim {
 	return s
 }
 
+// p1SimGenesis is the genesis time G (s) of the anchored sim's grid.
+const p1SimGenesis = 1700000000
+
+// anchor switches the sim to the AM46 timer: every engine gets the slot grid
+// on the virtual clock and its current view is re-armed as at a restart.
+func (s *p1PacedSim) anchor() {
+	s.anchored = true
+	headerTime := func(h types.Hash) (uint64, bool) {
+		pt, ok := s.propTime[h]
+		return p1SimGenesis + uint64(pt/time.Second), ok
+	}
+	for i, e := range s.engines {
+		e.SetProfile1ViewTimer(p1SimGenesis, p1FloorIntervalMs, headerTime)
+		e.p1Timer.now = func() time.Time { return time.UnixMilli(p1SimGenesis*1000 + s.now.Milliseconds()) }
+		e.mu.Lock()
+		e.armAnchored(e.roundState.CurrentView(), 0)
+		e.mu.Unlock()
+		s.seenView[i] = e.CurrentView()
+		s.deadline[i] = s.virtual(e.Pacemaker().Deadline())
+	}
+}
+
+// virtual maps an anchored deadline back to virtual time.
+func (s *p1PacedSim) virtual(t time.Time) time.Duration {
+	return time.Duration(t.UnixMilli()-p1SimGenesis*1000) * time.Millisecond
+}
+
 func (s *p1PacedSim) refreshDeadlines() {
 	for i, e := range s.engines {
 		if v := e.CurrentView(); v != s.seenView[i] {
 			s.seenView[i] = v
+			if s.anchored {
+				s.deadline[i] = s.virtual(e.Pacemaker().Deadline())
+				continue
+			}
 			s.deadline[i] = s.now + e.Pacemaker().TimeoutDuration(e.roundState.ConsecutiveTimeouts())
 		}
 	}
@@ -174,13 +209,14 @@ func (s *p1PacedSim) run(until ViewNumber, limit time.Duration) {
 // TestProfile1TimerFloorFullTenureNoTimeout is the chain-94 timer ruling's
 // regression: "a full 8-view tenure with no timeout at 8000/6000/30000".
 //
-// With the effective timer (params.Profile1EffectiveTimeoutsMs through
-// ChainConfig.HotStuffTimeoutsMs, 12000/60000) validator 1 commits all eight
-// views 8..15 of its tenure, each proposal paced I after its parent, and no
-// view times out and no TC forms. With the raw genesis 6000/30000 passed to
-// the engine constructor, the second view of the tenure times out before the
-// paced proposal (6 s < 8 s), the TC jumps to the next tenure, and the
-// tenure is cut short: the test discriminates.
+// AM46: the effective timer (params.Profile1EffectiveTimeoutsMs through
+// ChainConfig.HotStuffTimeoutsMs) is the genesis 6000/30000 (AM45 lifted it
+// to 12000/60000), and the view-entry arm runs from the slot anchor. Armed
+// that way validator 1 commits all eight views 8..15 of its tenure, each
+// proposal paced I after its parent, and no view times out and no TC forms.
+// The same 6000 ms armed at view entry (unanchored) times the second view
+// of the tenure out before the paced proposal (6 s < 8 s), the TC jumps to
+// the next tenure, and the tenure is cut short: the test discriminates.
 func TestProfile1TimerFloorFullTenureNoTimeout(t *testing.T) {
 	cfg := &params.ChainConfig{N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{
 		BlockIntervalMs: p1FloorIntervalMs, BaseTimeoutMs: p1FloorBaseMs, MaxTimeoutMs: p1FloorMaxMs,
@@ -189,16 +225,17 @@ func TestProfile1TimerFloorFullTenureNoTimeout(t *testing.T) {
 	if wb, wm := params.Profile1EffectiveTimeoutsMs(p1FloorBaseMs, p1FloorMaxMs, p1FloorIntervalMs); base != wb || maxT != wm {
 		t.Fatalf("HotStuffTimeoutsMs = %d/%d, Profile1EffectiveTimeoutsMs = %d/%d", base, maxT, wb, wm)
 	}
-	if base != 12000 || maxT != 60000 {
-		t.Fatalf("effective timer %d/%d, want 12000/60000", base, maxT)
+	if base != 6000 || maxT != 30000 {
+		t.Fatalf("effective timer %d/%d, want 6000/30000 (AM46)", base, maxT)
 	}
 
 	// Tenure of validator 1 under tenure 8: views 8..15.
 	const first, last = ViewNumber(p1FloorTenure), ViewNumber(2*p1FloorTenure - 1)
 	limit := 40 * p1FloorInterval
 
-	t.Run("effective 12000/60000", func(t *testing.T) {
+	t.Run("AM46 anchored 6000/30000", func(t *testing.T) {
 		s := newP1PacedSim(t, base, maxT)
+		s.anchor()
 		s.run(last+2, limit)
 		if s.timeouts != 0 || len(s.tcViews) != 0 {
 			t.Fatalf("%d view timeouts (views %v), %d TCs; want none", s.timeouts, s.timeoutAt, len(s.tcViews))
@@ -230,7 +267,7 @@ func TestProfile1TimerFloorFullTenureNoTimeout(t *testing.T) {
 			first, last, p1FloorInterval, s.now)
 	})
 
-	t.Run("raw 6000/30000 times out", func(t *testing.T) {
+	t.Run("unanchored 6000/30000 times out", func(t *testing.T) {
 		s := newP1PacedSim(t, p1FloorBaseMs, p1FloorMaxMs)
 		s.run(last+2, limit)
 		if s.timeouts == 0 || len(s.tcViews) == 0 {
