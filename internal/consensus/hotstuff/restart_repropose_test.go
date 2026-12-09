@@ -476,7 +476,8 @@ func TestRestartLeaderNoRepushAfterGivingUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	drainOutputs(out)
-	s.repushStartViewBlock(e, view, sealed)
+	_, held := s.heldStartViewBlock(sealed.Hash())
+	s.repushStartViewBlock(e, view, sealed, held)
 	if len(p.repushed) != 0 {
 		t.Fatal("re-pushed a block for a view this member gave up")
 	}
@@ -683,5 +684,136 @@ func TestRestartLeaderCaughtUpOwnTimeoutFormsTC(t *testing.T) {
 	}
 	if e.roundState.TimedOutInView(v + 1) {
 		t.Fatalf("timed out in view %d on the same caught-up report", v+1)
+	}
+}
+
+// hookProducer runs onRepush when the service re-pushes a block: the
+// window between the re-push and the proposal.
+type hookProducer struct {
+	*heldProducer
+	onRepush func()
+}
+
+func (h *hookProducer) RepushBlock(b block.IBlock) error {
+	if h.onRepush != nil {
+		h.onRepush()
+	}
+	return h.heldProducer.RepushBlock(b)
+}
+
+// reproposeServiceAt wires a restarted leader of view (tenure) bound by a
+// restored seal reservation to a real sealed block it holds. It returns the
+// engine, its outputs, the service and the producer.
+func reproposeServiceAt(t *testing.T, setup *testSetup, view ViewNumber, tenure uint64) (*ConsensusEngine, chan EngineOutput, *Service, *hookProducer, block.IBlock) {
+	t.Helper()
+	f := newP1Fixture(t)
+	pre, _ := p1LeaderAt(t, setup, view, tenure)
+	f.hs.lock.Lock()
+	f.hs.engine = pre
+	f.hs.lock.Unlock()
+	f.hs.Authorize(f.addrs[f.leader(view)], f.sks[f.leader(view)])
+	sealed, err := sealFor(t, f, f.child(f.chainOf(1)[1], view, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, out := p1LeaderAt(t, setup, view, tenure)
+	e.RestoreSealReservation(view, sealed.Hash())
+	f.hs.lock.Lock()
+	f.hs.engine = e
+	f.hs.lock.Unlock()
+	p := &hookProducer{heldProducer: &heldProducer{blocks: map[types.Hash]block.IBlock{sealed.Hash(): sealed}}}
+	return e, out, &Service{engine: f.hs, blockProducer: p}, p, sealed
+}
+
+// The lock moves in the start view after the engine allowed the
+// re-proposal: to a QC on a block other than the bound block's parent, or
+// to a QC at the block's header view. The own block's parent is not in
+// importedParents, so onBlockReady's stale-parent check would let it
+// through; the re-proposal is re-decided with the proposal instead, and the
+// view is announced with a Timeout. No proposal, no rebuild request. Both
+// before the re-push (the block is then not pushed) and between the
+// re-push and the proposal.
+func TestRestartLeaderLockMovesBeforeReproposal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	for _, tc := range []struct {
+		name      string
+		lockView  ViewNumber
+		otherLock bool // a QC on another block than the parent
+	}{
+		{"lock on another parent", view - 1, true},
+		{"lock at the header view", view, false},
+	} {
+		for _, afterPush := range []bool{false, true} {
+			e, out, s, p, sealed := reproposeServiceAt(t, setup, view, 1)
+			_, held := s.heldStartViewBlock(sealed.Hash())
+			lockBlock := held.ParentHash
+			if tc.otherLock {
+				lockBlock = types.Hash{0xD1}
+			}
+			moveLock := func() {
+				qc := p1VoteQC(t, setup, p1TestIdentity, tc.lockView, lockBlock)
+				e.mu.Lock()
+				e.roundState.UpdateLockedQC(&qc)
+				e.mu.Unlock()
+			}
+			if _, repropose, err := e.AnnounceStartViewWith(view, held); err != nil || !repropose {
+				t.Fatalf("%s: no re-proposal decided: %v", tc.name, err)
+			}
+			if afterPush {
+				p.onRepush = moveLock
+			} else {
+				moveLock()
+			}
+			s.repushStartViewBlock(e, view, sealed, held)
+			outs := drainOutputs(out)
+			if ps := reproposeProposals(outs); len(ps) != 0 {
+				t.Fatalf("%s afterPush=%v: proposed after the lock moved: %+v", tc.name, afterPush, ps)
+			}
+			for _, o := range outs {
+				if o.Type == OutputRebuild {
+					t.Fatalf("%s afterPush=%v: rebuild requested", tc.name, afterPush)
+				}
+			}
+			if got := timeoutViews(outs); len(got) != 1 || got[0] != view {
+				t.Fatalf("%s afterPush=%v: Timeouts %v, want one for view %d", tc.name, afterPush, got, view)
+			}
+			if pushed := len(p.repushed); pushed != map[bool]int{false: 0, true: 1}[afterPush] {
+				t.Fatalf("%s afterPush=%v: %d re-pushes", tc.name, afterPush, pushed)
+			}
+		}
+	}
+}
+
+// The view moves on (a QC or TC this member took no part in) between the
+// re-push and the proposal, and this member leads the next view too (one
+// tenure): the bound block is not proposed in the later view through this
+// path, and nothing is signed for the left view either.
+func TestRestartLeaderViewMovesBeforeReproposal(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const tenure uint64 = 4
+	const view ViewNumber = 5 // views 4-7 share a leader
+	e, out, s, p, sealed := reproposeServiceAt(t, setup, view, tenure)
+	if !e.LeadsView(view + 1) {
+		t.Fatal("test premise: the leader must lead the next view too")
+	}
+	_, held := s.heldStartViewBlock(sealed.Hash())
+	if _, repropose, err := e.AnnounceStartViewWith(view, held); err != nil || !repropose {
+		t.Fatalf("no re-proposal decided: %v", err)
+	}
+	p.onRepush = func() { e7aAdvance(t, e, view+1) }
+	s.repushStartViewBlock(e, view, sealed, held)
+	if e.CurrentView() != view+1 {
+		t.Fatalf("view %d, want %d", e.CurrentView(), view+1)
+	}
+	outs := drainOutputs(out)
+	if ps := reproposeProposals(outs); len(ps) != 0 {
+		t.Fatalf("proposed after the view moved: %+v", ps)
+	}
+	if got := timeoutViews(outs); len(got) != 0 {
+		t.Fatalf("Timeouts %v after the view moved", got)
+	}
+	if voted, ok := e.roundState.VotedHashInView(view + 1); ok {
+		t.Fatalf("committed to %x in view %d", voted[:2], view+1)
 	}
 }

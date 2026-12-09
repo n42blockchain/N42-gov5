@@ -2960,25 +2960,32 @@ func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent,
 	if err != nil || !repropose {
 		return sent, sent, err
 	}
-	s.repushStartViewBlock(ce, view, blk)
+	s.repushStartViewBlock(ce, view, blk, held)
 	return false, true, nil
 }
 
 // repushStartViewBlock re-pushes blk, the block a restarted leader is bound
-// to in view, and hands it to the propose path. The engine lock was
-// released after the engine allowed it: if this member gave view up
-// meanwhile (its own Timeout, a refused production), the block stays here.
-func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock) {
-	if reason := ce.ProductionRefusedForBlock(view, blk.Hash()); reason != "" {
-		log.Warn("hotstuff: start view's block not re-pushed, production refused", "view", view,
-			"block", blk.Hash().Hex()[:12], "reason", reason)
+// to in view (held as the chain holds it), and proposes it. The engine lock
+// was released after the engine allowed the re-proposal, so the decision is
+// taken again before the push and once more, together with the proposal
+// itself, after it (ProposeStartViewBlock): a view that moved on gets
+// nothing (the block is never proposed in a later view through this path),
+// a lock that moved past the block gets Timeout(view), and a member that
+// gave the view up meanwhile (its own Timeout) gets nothing either.
+func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock, held *StartViewBlock) {
+	if ok, err := ce.CheckStartViewReproposal(view, held); err != nil || !ok {
+		log.Warn("hotstuff: start view's block not re-pushed", "view", view,
+			"block", blk.Hash().Hex()[:12], "err", err)
 		return
 	}
 	if err := s.blockProducer.(HeldBlockRepusher).RepushBlock(blk); err != nil {
 		log.Warn("hotstuff: re-push of the start view's block failed", "view", view,
 			"block", blk.Hash().Hex()[:12], "err", err)
 	}
-	s.engine.NotifyBlockSealed(blk.Hash(), blk.TxHash())
+	if err := ce.ProposeStartViewBlock(view, held, blk.TxHash()); err != nil {
+		log.Warn("hotstuff: re-proposal of the start view's block failed", "view", view,
+			"block", blk.Hash().Hex()[:12], "err", err)
+	}
 }
 
 // heldStartViewBlock reads hash from the chain through the block producer,

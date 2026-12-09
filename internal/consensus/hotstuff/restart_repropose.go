@@ -144,3 +144,62 @@ func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartView
 	sent, err = e.announceViewLocked(view, timeoutCauseRestart)
 	return sent, false, err
 }
+
+// settleStartViewReproposalLocked re-takes, at the moment it is acted on,
+// the decision AnnounceStartViewWith made to re-propose held in view: the
+// engine lock was released in between, and a QC, a TC, a Timeout HighQC or
+// this member's own Timeout may have moved things since. It reports whether
+// the re-proposal may still go ahead:
+//   - view no longer current, or this member timed out in it, or it is no
+//     longer waiting for a proposal there: false, nothing is sent (never a
+//     block in a later view);
+//   - the bound block is no longer proposable (restartReproposalRefusedLocked:
+//     the lock or its block moved so the block's parent is no longer the
+//     lock's block, the lock reached the header view, a production refusal):
+//     false, and Timeout(view) is sent;
+//   - otherwise true.
+//
+// It never builds or signs a block. Caller must hold e.mu.
+func (e *ConsensusEngine) settleStartViewReproposalLocked(view ViewNumber, held *StartViewBlock) (bool, error) {
+	if !e.isMember() || e.roundState.CurrentView() != view || e.roundState.TimedOutInView(view) ||
+		e.roundState.Phase() != PhaseWaitingForProposal {
+		return false, nil
+	}
+	bound, ok := e.startViewBindingLocked(view)
+	if !ok || held == nil {
+		return false, nil
+	}
+	if reason := e.restartReproposalRefusedLocked(view, bound, held); reason != "" {
+		log.Warn("hotstuff: restarted leader's block no longer proposable in the start view; announcing it with a Timeout (AM42)",
+			"view", view, "block", bound.Hex()[:12], "reason", reason)
+		return false, e.sendTimeout(view, timeoutCauseRestart)
+	}
+	return true, nil
+}
+
+// CheckStartViewReproposal is settleStartViewReproposalLocked for the
+// service, before it re-pushes the block.
+func (e *ConsensusEngine) CheckStartViewReproposal(view ViewNumber, held *StartViewBlock) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.settleStartViewReproposalLocked(view, held)
+}
+
+// ProposeStartViewBlock hands held, the block a restarted leader re-proposes
+// in view, to the propose path (onBlockReady) under the same hold of e.mu
+// that re-checks the decision (settleStartViewReproposalLocked), so nothing
+// can move the view, the lock or the phase between the check and the
+// proposal. onBlockReady's stale-parent check passes this node's own blocks
+// (their parent is not in importedParents); restartReproposalRefusedLocked's
+// parent_not_lock covers that here, and its lock_past_header_view keeps
+// onBlockReady's header-view drop (and its rebuild request) from being
+// reached.
+func (e *ConsensusEngine) ProposeStartViewBlock(view ViewNumber, held *StartViewBlock, txRootHash types.Hash) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ok, err := e.settleStartViewReproposalLocked(view, held)
+	if err != nil || !ok {
+		return err
+	}
+	return e.onBlockReady(held.Hash, txRootHash)
+}
