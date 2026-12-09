@@ -34,16 +34,27 @@ var (
 	// of a profile-1 chain (AM5). Start-up refuses it; the record is left
 	// in place for the operator to inspect.
 	ErrProfile1PersistedSet = errors.New("profile 1: persisted validator set differs from the genesis validator set")
+	// ErrProfile1SetMissing: the chain config is profile 1 but the engine
+	// holds no genesis set (SetProfile1 was not called) when start-up
+	// checks the persisted validator-set records. Fail closed instead of
+	// skipping the check.
+	ErrProfile1SetMissing = errors.New("profile 1: chain config is profile 1 but the engine has no genesis validator set")
 )
+
+// profile1SetSafe returns the profile-1 genesis set under the engine lock
+// (nil off profile 1).
+func (e *ConsensusEngine) profile1SetSafe() *ValidatorSet {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.p1Set
+}
 
 // profile1PersistedSetError compares a persisted validator-set record with
 // the fixed genesis set of a profile-1 chain and names the first
 // difference: the length, then per index the address and the BLS public
 // key, then f. nil on other chains and for an identical record.
 func (e *ConsensusEngine) profile1PersistedSetError(kind string, epoch uint64, validators []ValidatorInfo, f uint32) error {
-	e.mu.Lock()
-	set := e.p1Set
-	e.mu.Unlock()
+	set := e.profile1SetSafe()
 	if set == nil {
 		return nil
 	}

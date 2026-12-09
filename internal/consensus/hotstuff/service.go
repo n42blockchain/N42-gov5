@@ -1871,6 +1871,12 @@ func (s *Service) recoverEpochState() error {
 	if ce == nil {
 		return nil
 	}
+	// A profile-1 chain must have its genesis set in the engine by now
+	// (InitEngine -> SetProfile1); without it the check below would be a
+	// silent no-op.
+	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
+		return ErrProfile1SetMissing
+	}
 	var (
 		aEpoch uint64
 		aVals  []ValidatorInfo
