@@ -28,8 +28,8 @@ func TestAPIResponseJSONUint256Pinned(t *testing.T) {
 
 	reward := RewardResponse{
 		Address: types.HexToAddress("0x01"),
-		// BlockNumber is built the way GetRewards builds it (blockNr.String()).
-		Data:  RewardResponseValues{{Value: *uint256.NewInt(10), Timestamp: 1, BlockNumber: uint256.NewInt(0x100).String()}},
+		// BlockNumber is built the way GetRewards builds it (blockNr.Hex()).
+		Data:  RewardResponseValues{{Value: *uint256.NewInt(10), Timestamp: 1, BlockNumber: uint256.NewInt(0x100).Hex()}},
 		Total: uint256.NewInt(10),
 	}
 	enc, err = json.Marshal(reward)

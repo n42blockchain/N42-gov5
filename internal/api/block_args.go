@@ -133,7 +133,7 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 		// reward
 		type RPCReward struct {
 			Address types.Address
-			Amount  *uint256.Int
+			Amount  *hexutil.U256 // hex whatever holiman/uint256 version is linked
 		}
 		var rewards []*RPCReward
 		if body != nil {
@@ -141,7 +141,7 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 			for i, reward := range body.Reward() {
 				rewards[i] = &RPCReward{
 					reward.Address,
-					reward.Amount,
+					hexutil.U256Ptr(reward.Amount),
 				}
 			}
 		}

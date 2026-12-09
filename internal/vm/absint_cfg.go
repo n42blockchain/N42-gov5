@@ -103,11 +103,9 @@ func (c0 AbsValue) Stringify() string {
 	case InvalidValue, TopValue:
 		return c0.kind.String()
 	case ConcreteValue:
-		b, err := c0.value.MarshalText()
-		if err != nil {
-			log.Fatal("Can't unmarshall")
-		}
-		return string(b)
+		// Hex, not MarshalText: AbsValueDestringify only reads 0x hex, and
+		// uint256 >= v1.3 marshals text as decimal.
+		return c0.value.Hex()
 	default:
 		log.Fatal("Invalid abs value kind")
 		return ""
@@ -122,7 +120,7 @@ func AbsValueDestringify(s string) AbsValue {
 		return AbsValueInvalid()
 	case strings.HasPrefix(s, "0x"):
 		var i uint256.Int
-		err := i.UnmarshalText([]byte(s))
+		err := i.SetFromHex(s)
 		if err != nil {
 			log.Fatal("Can't unmarshall")
 		}
