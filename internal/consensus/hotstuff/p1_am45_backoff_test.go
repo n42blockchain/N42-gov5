@@ -9,6 +9,12 @@ import (
 // TestProfile1AM45BackoffVectors checks the AM45 back-off rows: the
 // pacemaker armed with the effective timer for committee size n times out
 // after timeoutMsByC[c] for c consecutive timeouts.
+//
+// AM46 dropped AM45's base lift, so the rows' effectiveBaseMs (12000 for
+// chain 94) are no longer what chain 94 derives; they stay valid inputs of
+// the back-off formula (AM45 items 2-3, unchanged by AM46), which is all
+// this test checks. The AM46 chain-94 timer (6000/30000) is checked by
+// TestProfile1AM46AnchorRowsPacemaker.
 func TestProfile1AM45BackoffVectors(t *testing.T) {
 	raw, err := os.ReadFile("../../../params/testdata/profile1/AM45/vectors.json")
 	if err != nil {

@@ -1,0 +1,176 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM46 slot-anchored view timer (profile 1, I = blockIntervalMs > 0): the
+// first timer of a view entered by QC or TC, and the first timer after a
+// restart, run from the slot the view's leader proposes in rather than from
+// the moment this member entered the view. Re-broadcast pacing (rearmBase,
+// the weak-sync catch-up arm, the AM42 announce) stays now + base_eff.
+
+package hotstuff
+
+import (
+	"math"
+	"time"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
+)
+
+// profile1ViewTimer is the slot grid and parent-header source of the AM46
+// anchor.
+type profile1ViewTimer struct {
+	genesis    uint64 // G, the genesis timestamp in seconds
+	intervalMs uint64 // I, blockIntervalMs
+	// headerTime returns the header time (s) of a locally held block; false
+	// when the header is not held (the anchor then uses P = 0).
+	headerTime func(types.Hash) (uint64, bool)
+	// now is the entry clock (tests override it); nil is time.Now.
+	now func() time.Time
+}
+
+// SetProfile1ViewTimer wires the AM46 anchor: the genesis time G (s), the
+// slot interval I (ms) and the header-time lookup of the block certified by
+// the highQC. I = 0 leaves every arm at now (AM46 item 1). Call before
+// Start (RestoreState arms the restart timer with it).
+func (e *ConsensusEngine) SetProfile1ViewTimer(genesis, intervalMs uint64, headerTime func(types.Hash) (uint64, bool)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if intervalMs == 0 {
+		e.p1Timer = nil
+		return
+	}
+	e.p1Timer = &profile1ViewTimer{genesis: genesis, intervalMs: intervalMs, headerTime: headerTime}
+}
+
+// profile1ViewTimerAnchored reports whether the AM46 anchor is wired.
+func (e *ConsensusEngine) profile1ViewTimerAnchored() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.p1Timer != nil
+}
+
+// viewAnchor returns the AM46 anchor for entering a view now, and false
+// when no anchor applies (the arm then runs from now). The highQC is the
+// lock: the QC the profile-1 leader extends (proposal.go). The anchor is
+// the entry reading plus an offset in [0, I], so it keeps the entry's
+// monotonic clock reading: a wall-clock step after entry does not move the
+// deadline. Caller must hold e.mu.
+func (e *ConsensusEngine) viewAnchor() (time.Time, bool) {
+	t := e.p1Timer
+	if t == nil || t.intervalMs == 0 {
+		return time.Time{}, false
+	}
+	clock := t.now
+	if clock == nil {
+		clock = time.Now
+	}
+	entry := clock()
+	entryMs := entry.UnixMilli()
+	if entryMs < 0 {
+		return time.Time{}, false
+	}
+	var parent uint64 // P = 0: header not held, arm at once
+	if h := e.roundState.LockedQC().BlockHash; h != (types.Hash{}) && t.headerTime != nil {
+		if pt, ok := t.headerTime(h); ok {
+			parent = pt
+		}
+	}
+	anchorMs := params.Profile1ViewAnchorMs(t.genesis, t.intervalMs, parent, uint64(entryMs))
+	offsetMs := anchorMs - uint64(entryMs) // entry <= anchor <= entry + I
+	if anchorMs < uint64(entryMs) || offsetMs > t.intervalMs || offsetMs > math.MaxInt64/uint64(time.Millisecond) {
+		return time.Time{}, false
+	}
+	// Land on the grid millisecond: drop the entry's sub-millisecond part.
+	subMs := time.Duration(entry.UnixNano() - entryMs*int64(time.Millisecond))
+	return entry.Add(time.Duration(offsetMs)*time.Millisecond - subMs), true
+}
+
+// armAnchored arms anchor + timeout(c) (AM46), or now + timeout(c) when no
+// anchor applies. Caller must hold e.mu.
+func (e *ConsensusEngine) armAnchored(view ViewNumber, consecutiveTimeouts uint32) {
+	if anchor, ok := e.viewAnchor(); ok {
+		e.pacemaker.ResetForViewAt(view, consecutiveTimeouts, anchor)
+		return
+	}
+	e.pacemaker.ResetForView(view, consecutiveTimeouts)
+}
+
+// resetPacemakerOnEntry is the view-entry arm of advanceToView (AM46 item
+// 2): anchor + timeout(c) for a view this member has not timed out in.
+// Entering a view it already sent Timeout(v) in arms now + base_eff,
+// unanchored (coordinator ruling on AM46): the timer only paces re-sends
+// of that Timeout, as rearmBase does (AM42 item 2).
+func (e *ConsensusEngine) resetPacemakerOnEntry(view ViewNumber) {
+	if e.roundState.TimedOutInView(view) {
+		e.rearmBase(view)
+		return
+	}
+	e.syncPacemakerCommittee()
+	e.armAnchored(view, e.roundState.ConsecutiveTimeouts())
+}
+
+// wireProfile1ViewTimer hands the engine its AM46 anchor inputs on a
+// profile-1 chain with I > 0: G from the stored genesis header and a
+// header-time lookup on the node database. Called by Start before the
+// persisted state is restored, so the restart arm is anchored too. A
+// genesis that cannot be read leaves the timer unanchored (logged).
+func (s *Service) wireProfile1ViewTimer() {
+	ce := s.engine.Engine()
+	cfg := s.engine.chainConfig
+	if ce == nil || cfg == nil || !cfg.IsProfile1() || cfg.HotStuff == nil {
+		return
+	}
+	// The AM45 item 5 start record, with the anchor state actually wired.
+	defer func() { log.Info("HotStuff Profile-1 view timer", s.profile1StartRecord()...) }()
+	if s.db == nil {
+		return
+	}
+	iv := s.engine.chainConfig.Profile1SlotMs()
+	if iv == 0 {
+		return
+	}
+	g, _, err := s.engine.profile1Grid(nil) // the cached G, if already resolved
+	if err != nil {
+		found := false
+		_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+			if gh := rawdb.ReadHeaderByNumber(tx, 0); gh != nil {
+				g, found = gh.Time, true
+			}
+			return nil
+		})
+		if !found {
+			log.Warn("hotstuff: AM46 view timer not anchored, genesis header unavailable")
+			return
+		}
+	}
+	ce.SetProfile1ViewTimer(g, iv, s.headerTime)
+	log.Info("hotstuff: AM46 slot-anchored view timer", "genesisTime", g, "blockIntervalMs", iv)
+}
+
+// profile1StartRecord is the AM45 item 5 start record this service logs:
+// the chain's timers and the anchor state actually wired in its engine.
+// nil off profile 1.
+func (s *Service) profile1StartRecord() []interface{} {
+	ce, cfg := s.engine.Engine(), s.engine.chainConfig
+	if ce == nil || cfg == nil || !cfg.IsProfile1() || cfg.HotStuff == nil {
+		return nil
+	}
+	return profile1TimerRecord(cfg, ce.profile1ViewTimerAnchored())
+}
+
+// headerTime returns the time of a locally stored header.
+func (s *Service) headerTime(hash types.Hash) (uint64, bool) {
+	var t uint64
+	found := false
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		if hdr, err := rawdb.ReadHeaderByHash(tx, hash); err == nil && hdr != nil {
+			t, found = hdr.Time, true
+		}
+		return nil
+	})
+	return t, found
+}

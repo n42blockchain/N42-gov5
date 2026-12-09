@@ -807,6 +807,8 @@ func (s *Service) Start() error {
 		}
 	}()
 
+	// AM46: the anchor inputs are wired before the restart arm.
+	s.wireProfile1ViewTimer()
 	// Try to recover persisted state.
 	if s.db != nil {
 		if err := s.recoverState(); err != nil {

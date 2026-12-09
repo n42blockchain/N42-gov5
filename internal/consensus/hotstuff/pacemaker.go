@@ -8,6 +8,12 @@
 // In adaptive mode the effective base tracks max(configured_base,
 // 2 * p95 commit latency), preventing premature timeouts while
 // retaining responsiveness under healthy network conditions.
+//
+// Profile 1 (AM45 as amended by AM46): the base is fixed at the genesis
+// baseTimeoutMs (no ceil(3I/2) lift any more), and the first timer of a view
+// entered by QC or TC runs from the AM46 slot anchor, not from entry
+// (ResetForViewAt, params.Profile1ViewAnchorMs). Re-broadcast arms stay
+// now + base_eff (ResetForView with c = 0).
 
 package hotstuff
 
@@ -190,9 +196,20 @@ func (p *Pacemaker) TimeoutDuration(consecutiveTimeouts uint32) time.Duration {
 
 // ResetForView resets the timer for a new view with the appropriate backoff duration.
 func (p *Pacemaker) ResetForView(view ViewNumber, consecutiveTimeouts uint32) {
-	duration := p.TimeoutDuration(consecutiveTimeouts)
+	p.setDeadline(time.Now().Add(p.TimeoutDuration(consecutiveTimeouts)))
+}
+
+// ResetForViewAt arms an absolute deadline: anchor + timeout(c) (AM46). The
+// view-entry arm passes the entered view's c, the restart arm c = 0
+// (anchor + base_eff). The rearm signal is sent as for ResetForView.
+func (p *Pacemaker) ResetForViewAt(view ViewNumber, consecutiveTimeouts uint32, anchor time.Time) {
+	p.setDeadline(anchor.Add(p.TimeoutDuration(consecutiveTimeouts)))
+}
+
+// setDeadline stores deadline and signals the rearm channel.
+func (p *Pacemaker) setDeadline(deadline time.Time) {
 	p.mu.Lock()
-	p.deadline = time.Now().Add(duration)
+	p.deadline = deadline
 	if p.rearm == nil {
 		p.rearm = make(chan struct{}, 1)
 	}

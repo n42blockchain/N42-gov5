@@ -237,6 +237,10 @@ type ConsensusEngine struct {
 	// every other chain): it switches on the profile-1 vote gates and
 	// certificate strictness (engine_profile1.go). Set once before Start.
 	p1Set *ValidatorSet
+	// p1Timer is the AM46 slot-anchored view timer (view_anchor.go): the
+	// slot grid and the parent-header lookup. nil arms every timer from
+	// now (non-profile-1 chains, I = 0, or no header source wired).
+	p1Timer *profile1ViewTimer
 	// journalledEntryView is the highest view whose entry was journalled
 	// (AM38 item 9, journalViewEntry).
 	journalledEntryView ViewNumber
@@ -925,9 +929,10 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.persistedLock = lockedQC.Clone() // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a
-	// restart is base_eff; later arms use timeout(c).
+	// restart is base_eff; later arms use timeout(c). AM46: on profile 1 it
+	// runs from the slot anchor of the restart time (anchor + base_eff).
 	e.syncPacemakerCommittee()
-	e.pacemaker.ResetForView(view, 0)
+	e.armAnchored(view, 0)
 	e.viewTiming = newViewTiming(view)
 	// Align the epoch counter with the recovered view. A mid-chain restart with
 	// epochs enabled would otherwise leave currentEpoch at 0 while the view is far
@@ -1582,7 +1587,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	}
 	// V14-3: failed aggregate checks at or below the lock are dead weight.
 	e.certCache.dropFailedAtOrBelow(e.roundState.LockedQC().View)
-	e.resetPacemaker(newView)
+	e.resetPacemakerOnEntry(newView)
 	e.voteCollector = nil
 	e.commitCollector = nil
 	e.timeoutCollector = nil
