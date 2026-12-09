@@ -971,3 +971,42 @@ code only in the middle (same length, same first and last 8 bytes) is still
 served the cached view or bitmap. That remains theoretical: it requires a
 CodeHash/bytes mismatch on some path into the interpreter, and none is known
 (caveats 1 and 2 above are the candidates).
+
+## Gossip consensus carriers are forwarded and processed without a BLS bound or peer penalty (2026-12-09)
+
+Checked on origin/main 6176b200.
+- The hotstuff gossip validator (internal/consensus/hotstuff/gossip_validator.go,
+  consensusTopicValidator ~309-358, field checks ~80-148) rejects only
+  decode and field failures (signer index, 96-byte signature length, bitmap
+  width, view 2^64-1). It Accepts Vote, CommitVote and Timeout before any BLS
+  check, so members forward carriers with forged signatures.
+- Each receiving node then verifies BLS synchronously on the subscription
+  goroutine, under the engine mutex (service.go processGossipMessage /
+  processConsensusMsg ~1574-1640; timeout.go processTimeoutWith ~212-260;
+  voting.go individual and round-1 batch verification on the leader). There is
+  no gossip rate limit and no verify pool. Bursts queue up to the
+  16384-message subscription buffer (service.go consensusSubscriptionBuffer).
+- A failed BLS check feeds nothing back to the peer score: the engine error is
+  logged at Debug (service.go ~1630). Gossipsub P4 applies only to validator
+  Rejects. The failed-aggregate cache (cert_cache.go, FailedAggregateCacheSize
+  4096) keys on the aggregate, so a one-byte change costs a fresh pairing.
+- An embedded advancing HighTC is verified before the carrier's own signature
+  (engine.go processEmbeddedTC ~2035, called from processMessage ~1799). A
+  non-advancing one is fixed on branch fix/verify-tc-before-record.
+- learnValidatorPeer (service.go ~1686) runs before verification, so a forged
+  carrier updates the rotor validator-to-peer map (routing only, not safety).
+- /rpc/consensus_msg is bounded (per-peer limiter, 32 verify slots,
+  consensus_msg.go consensusMsgVerifyInFlight) but also gives no penalty for
+  answer 1.
+
+**Impact:** liveness and CPU (pairings and engine-mutex time per forged
+message), not safety. The same design exists on n42-rs and n42-26 (to be
+confirmed by them).
+
+**Status / mitigation:** the cutover manual requires the consensus p2p ports
+of all members and the follower to be firewalled to fleet addresses, with no
+external p2p peers, until fixed builds run; the issue is not reachable at the
+cutover. Planned direction (not ruled): verify the carrier signature before
+relay, or penalise on a failed BLS check; move learnValidatorPeer after
+verification; dedup by the signed part (kind, view, sender), ruled for the
+next pin set.
