@@ -249,7 +249,12 @@ func (t *jsTracer) CaptureStart(env vm.VMInterface, from common.Address, to comm
 	t.ctx["to"] = t.vm.ToValue(to.Bytes())
 	t.ctx["input"] = t.vm.ToValue(input)
 	t.ctx["gas"] = t.vm.ToValue(gas)
-	t.ctx["gasPrice"] = t.vm.ToValue(env.TxContext().GasPrice)
+	gasPriceBig, err := t.toBig(t.vm, env.TxContext().GasPrice.Dec())
+	if err != nil {
+		t.err = err
+		return
+	}
+	t.ctx["gasPrice"] = gasPriceBig
 	valueBig, err := t.toBig(t.vm, value.ToBig().String())
 	if err != nil {
 		t.err = err
