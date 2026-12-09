@@ -955,39 +955,47 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 // admitFutureMsg is the only place an entry enters the future buffer. It
 // enforces, every copy counted:
 //   - copies of one signed Proposal (view, sender, block): at most
-//     maxFutureProposalCopies, chosen by proposalCopyVictim;
+//     maxFutureProposalCopies, chosen by proposalCopyVictim; the last kept
+//     copy of a TxRootHash is never evicted for another copy;
 //   - a verified sender: at most MaxFutureMessagesPerSender; at the cap the
-//     victim is the sender's highest-view entry (a non-Proposal one, else
-//     the lowest-ranked Proposal copy, on a tie), a message above it is
-//     dropped, and a Proposal is never evicted by a non-Proposal of the
-//     same view;
+//     victim is the sender's highest-view entry (a non-Proposal one on a
+//     tie), a message above it is dropped, and a Proposal is never evicted
+//     by a non-Proposal of the same view;
 //   - unverified entries: at most MaxFutureUnverified, the lowest view
 //     evicted, never a verified entry;
 //   - all entries: at most MaxFutureMessages, the lowest-view unverified
 //     entry evicted first, then the lowest-view verified one (an
 //     unverified newcomer is dropped instead).
 //
-// Each step only removes; the entry is appended once at the end. Reports
-// whether it was admitted. Caller must hold e.mu.
+// A Proposal copy chosen as a cap victim is evicted through
+// evictFutureEntry, which keeps every root of its group or removes the
+// whole group. Each step only removes; the entry is appended once at the
+// end. Reports whether it was admitted. Caller must hold e.mu.
 func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 	buf := func() []futureMsg { return e.futureMsgBuffer }
-	if prop, ok := entry.msg.Payload.(*Proposal); ok && entry.verified {
-		var group []int
+	prop, isProp := entry.msg.Payload.(*Proposal)
+	isProp = isProp && entry.verified
+	inGroup := func(fm futureMsg) bool {
+		p, ok := fm.msg.Payload.(*Proposal)
+		return isProp && ok && fm.verified && fm.sender == entry.sender && fm.view == entry.view && p.BlockHash == prop.BlockHash
+	}
+	group := func() []int {
+		var g []int
 		for i, fm := range buf() {
-			if p, ok := fm.msg.Payload.(*Proposal); ok && fm.verified && fm.sender == entry.sender &&
-				fm.view == entry.view && p.BlockHash == prop.BlockHash {
-				group = append(group, i)
+			if inGroup(fm) {
+				g = append(g, i)
 			}
 		}
-		if len(group) >= maxFutureProposalCopies {
-			victim := e.proposalCopyVictim(group, prop)
-			if victim < 0 {
-				log.Debug("hotstuff: future proposal copy dropped, the kept copies rank higher",
-					"view", entry.view, "justifyView", prop.JustifyQC.View)
-				return false
-			}
-			e.removeFutureMsgAt(victim)
+		return g
+	}
+	if g := group(); len(g) >= maxFutureProposalCopies {
+		victim := e.proposalCopyVictim(g, prop)
+		if victim < 0 {
+			log.Debug("hotstuff: future proposal copy dropped, the kept copies rank higher or hold every root",
+				"view", entry.view, "justifyView", prop.JustifyQC.View)
+			return false
 		}
+		e.removeFutureMsgAt(victim)
 	}
 	if entry.verified {
 		held, highIdx := 0, -1
@@ -996,7 +1004,7 @@ func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 				continue
 			}
 			held++
-			if highIdx < 0 || e.futureCapRanksBefore(fm, buf()[highIdx]) {
+			if highIdx < 0 || futureCapRanksBefore(fm, buf()[highIdx]) {
 				highIdx = i
 			}
 		}
@@ -1008,7 +1016,18 @@ func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 					"sender", entry.sender, "view", entry.view, "held", held)
 				return false
 			}
-			e.removeFutureMsgAt(highIdx)
+			if inGroup(victim) {
+				// The victim is a copy of the newcomer's own proposal: the
+				// copy rule decides, so no root of the group is lost.
+				v := e.proposalCopyVictim(group(), prop)
+				if v < 0 {
+					log.Debug("hotstuff: future proposal copy dropped at the sender cap", "view", entry.view)
+					return false
+				}
+				e.removeFutureMsgAt(v)
+			} else {
+				e.evictFutureEntry(highIdx)
+			}
 		}
 	} else {
 		n, low := 0, -1
@@ -1031,7 +1050,7 @@ func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 			if !fm.verified && (lowU < 0 || fm.view < buf()[lowU].view) {
 				lowU = i
 			}
-			if fm.verified && (lowV < 0 || fm.view < buf()[lowV].view) {
+			if fm.verified && !inGroup(fm) && (lowV < 0 || fm.view < buf()[lowV].view) {
 				lowV = i
 			}
 		}
@@ -1039,7 +1058,7 @@ func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 		case lowU >= 0:
 			e.removeFutureMsgAt(lowU)
 		case entry.verified && lowV >= 0:
-			e.removeFutureMsgAt(lowV)
+			e.evictFutureEntry(lowV)
 		default:
 			log.Debug("hotstuff: future message dropped, buffer full of verified entries", "view", entry.view)
 			return false
@@ -1051,8 +1070,8 @@ func (e *ConsensusEngine) admitFutureMsg(entry futureMsg) bool {
 
 // futureCapRanksBefore reports whether a is evicted before b at a sender's
 // cap: the higher view first; on a tie a non-Proposal before a Proposal,
-// and between Proposal copies the lower-ranked one (proposalCopyRank).
-func (e *ConsensusEngine) futureCapRanksBefore(a, b futureMsg) bool {
+// and between Proposal copies the lower-ranked one (copyLess).
+func futureCapRanksBefore(a, b futureMsg) bool {
 	if a.view != b.view {
 		return a.view > b.view
 	}
@@ -1061,78 +1080,107 @@ func (e *ConsensusEngine) futureCapRanksBefore(a, b futureMsg) bool {
 		return !aProp
 	}
 	if aProp {
-		return proposalCopyRank(a.msg.Payload.(*Proposal)).less(proposalCopyRank(b.msg.Payload.(*Proposal)))
+		return copyLess(a.msg.Payload.(*Proposal), b.msg.Payload.(*Proposal))
 	}
 	return false
 }
 
-// copyRank orders copies of one signed Proposal by their unsigned
-// certificates, all verified on arrival: the higher justify view first,
-// then a present PrepareQC of the higher view.
-type copyRank struct {
-	justify ViewNumber
-	prepare uint64 // 0 without a PrepareQC, else its view + 1
-}
-
-func (r copyRank) less(o copyRank) bool {
-	if r.justify != o.justify {
-		return r.justify < o.justify
+// copyLess reports whether copy a of a signed Proposal ranks below copy b
+// by their unsigned certificates, all verified on arrival: the lower
+// justify view; for the same justify view and the same TxRootHash, an
+// absent or lower PrepareQC (a tie-break only: the leader's genuine copy
+// usually carries none).
+func copyLess(a, b *Proposal) bool {
+	if a.JustifyQC.View != b.JustifyQC.View {
+		return a.JustifyQC.View < b.JustifyQC.View
 	}
-	return r.prepare < o.prepare
-}
-
-func proposalCopyRank(p *Proposal) copyRank {
-	r := copyRank{justify: p.JustifyQC.View}
-	if p.PrepareQC != nil {
-		r.prepare = uint64(p.PrepareQC.View) + 1
+	if a.TxRootHash != b.TxRootHash {
+		return false
 	}
-	return r
+	return prepareRank(a) < prepareRank(b)
 }
 
-// proposalCopyVictim picks the copy (an index into the buffer) to evict
-// from a full group of copies of one signed Proposal so that p can enter,
-// or -1 to drop p. TxRootHash cannot be judged before the body is known,
-// so a TxRootHash no kept copy carries always gets in: it evicts the
-// lowest-ranked copy of a TxRootHash held by two or more copies. That
-// keeps a distinct variant (the genuine root among bad ones); differing
-// roots then cancel the DA expectation at replay (processProposal), so a
-// bad root cannot make the genuine block fail DA. Otherwise the
-// lowest-ranked copy is evicted if p ranks above it (copyRank). Caller
-// must hold e.mu.
-func (e *ConsensusEngine) proposalCopyVictim(group []int, p *Proposal) int {
+func prepareRank(p *Proposal) uint64 {
+	if p.PrepareQC == nil {
+		return 0
+	}
+	return uint64(p.PrepareQC.View) + 1
+}
+
+// redundantCopy returns, among the copies at the buffer indices group, the
+// lowest-ranked copy whose TxRootHash at least one other copy shares, or
+// -1 when every root is held by one copy. Caller must hold e.mu.
+func (e *ConsensusEngine) redundantCopy(group []int) int {
 	roots := map[types.Hash]int{}
 	for _, i := range group {
 		roots[e.futureMsgBuffer[i].msg.Payload.(*Proposal).TxRootHash]++
 	}
-	pick := func(match func(*Proposal) bool) int {
-		low := -1
-		for _, i := range group {
-			q := e.futureMsgBuffer[i].msg.Payload.(*Proposal)
-			if !match(q) {
-				continue
-			}
-			if low < 0 || proposalCopyRank(q).less(proposalCopyRank(e.futureMsgBuffer[low].msg.Payload.(*Proposal))) {
-				low = i
-			}
+	low := -1
+	for _, i := range group {
+		q := e.futureMsgBuffer[i].msg.Payload.(*Proposal)
+		if roots[q.TxRootHash] < 2 {
+			continue
 		}
-		return low
-	}
-	if roots[p.TxRootHash] == 0 {
-		top, topN := types.Hash{}, 0
-		for r, n := range roots {
-			if n > topN {
-				top, topN = r, n
-			}
+		if low < 0 || copyLess(q, e.futureMsgBuffer[low].msg.Payload.(*Proposal)) {
+			low = i
 		}
-		if topN >= 2 {
-			return pick(func(q *Proposal) bool { return q.TxRootHash == top })
-		}
-	}
-	low := pick(func(*Proposal) bool { return true })
-	if !proposalCopyRank(e.futureMsgBuffer[low].msg.Payload.(*Proposal)).less(proposalCopyRank(p)) {
-		return -1
 	}
 	return low
+}
+
+// proposalCopyVictim picks the copy (a buffer index) to evict from the
+// copies group of one signed Proposal so that p can enter, or -1 to drop
+// p. TxRootHash cannot be judged before the body is known, so the last
+// kept copy of a root is never evicted: victims come only from roots held
+// by two or more copies. p with a root no copy carries evicts the
+// lowest-ranked such copy; with every root held once (as many roots as
+// copies) p is dropped, since a genuine root that arrived earlier is
+// already kept. p with a kept root enters only if it ranks above the
+// victim (copyLess). Differing roots then cancel the DA expectation at
+// replay (processProposal), so a bad root cannot fail the genuine block.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) proposalCopyVictim(group []int, p *Proposal) int {
+	victim := e.redundantCopy(group)
+	if victim < 0 {
+		return -1
+	}
+	for _, i := range group {
+		if e.futureMsgBuffer[i].msg.Payload.(*Proposal).TxRootHash == p.TxRootHash {
+			if !copyLess(e.futureMsgBuffer[victim].msg.Payload.(*Proposal), p) {
+				return -1
+			}
+			break
+		}
+	}
+	return victim
+}
+
+// evictFutureEntry removes the cap victim at i. A Proposal copy is
+// replaced by its group's redundant copy (redundantCopy) when there is
+// one; otherwise the whole group goes, so no group is left without one of
+// its roots. Caller must hold e.mu.
+func (e *ConsensusEngine) evictFutureEntry(i int) {
+	fm := e.futureMsgBuffer[i]
+	p, ok := fm.msg.Payload.(*Proposal)
+	if !ok || !fm.verified {
+		e.removeFutureMsgAt(i)
+		return
+	}
+	var group []int
+	for j, o := range e.futureMsgBuffer {
+		if q, ok := o.msg.Payload.(*Proposal); ok && o.verified && o.sender == fm.sender && o.view == fm.view && q.BlockHash == p.BlockHash {
+			group = append(group, j)
+		}
+	}
+	if len(group) > 1 {
+		if v := e.redundantCopy(group); v >= 0 {
+			e.removeFutureMsgAt(v)
+			return
+		}
+	}
+	for k := len(group) - 1; k >= 0; k-- {
+		e.removeFutureMsgAt(group[k])
+	}
 }
 
 // removeFutureMsgAt removes the buffer entry at i. Caller must hold e.mu.

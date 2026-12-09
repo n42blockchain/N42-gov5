@@ -74,7 +74,9 @@ func TestAM48_FutureBufferEvictResendCycleBounded(t *testing.T) {
 // signatures, byte duplicates, copies of one signed Proposal with other
 // justifies, TxRootHash or PrepareQC, evicted-then-resent messages and
 // unknown-set messages. The bounds hold after every step, for several
-// seeds.
+// seeds, and once a copy with the genuine root (zero here) of a signed
+// Proposal was admitted, a copy with that root stays while any copy of
+// that proposal is buffered.
 func TestAM48_FutureBufferRandomSequenceBounded(t *testing.T) {
 	steps := 3000
 	if testing.Short() {
@@ -87,6 +89,37 @@ func TestAM48_FutureBufferRandomSequenceBounded(t *testing.T) {
 			setup := newTestSetup(t, 7)
 			e, _, v := pcFollowerBelow(t, setup, 8)
 			var sent []ConsensusMsg
+			type ident struct {
+				view   ViewNumber
+				sender ValidatorIndex
+				block  types.Hash
+			}
+			genuineIn := map[ident]bool{}
+			checkGenuine := func() {
+				t.Helper()
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				present, genuine := map[ident]bool{}, map[ident]bool{}
+				for _, fm := range e.futureMsgBuffer {
+					if p, ok := fm.msg.Payload.(*Proposal); ok && fm.verified {
+						id := ident{fm.view, fm.sender, p.BlockHash}
+						present[id] = true
+						if p.TxRootHash == (types.Hash{}) {
+							genuine[id] = true
+						}
+					}
+				}
+				for id := range genuineIn {
+					if !present[id] {
+						delete(genuineIn, id)
+					} else if !genuine[id] {
+						t.Fatalf("proposal %x at view %d lost its genuine-root copy", id.block[:2], id.view)
+					}
+				}
+				for id := range genuine {
+					genuineIn[id] = true
+				}
+			}
 			qcs := map[ViewNumber]QuorumCertificate{}
 			qc := func(view ViewNumber, b byte) QuorumCertificate {
 				if q, ok := qcs[view]; ok && b == 0 {
@@ -130,6 +163,7 @@ func TestAM48_FutureBufferRandomSequenceBounded(t *testing.T) {
 				sent = append(sent, msg)
 				_ = e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: msg})
 				fbBounds(t, e, "random step")
+				checkGenuine()
 			}
 		})
 	}
