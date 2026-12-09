@@ -255,6 +255,12 @@ func (s *Service) openVoteStore() (retErr error) {
 	if err != nil {
 		return fmt.Errorf("read independent vote store: %w", err)
 	}
+	// Profile 1: the vote store's records are checked against the genesis
+	// set before anything is merged into chaindata, so a refused start
+	// leaves both stores as they were.
+	if err = db.View(s.ctx, func(tx kv.Tx) error { return s.profile1CheckStoredEpochs("vote store", tx) }); err != nil {
+		return err
+	}
 	if len(binding) == 0 {
 		if marked || bindingPresent || journal != nil || epochs.Active != nil || epochs.Staged != nil {
 			return fmt.Errorf("independent vote store identity missing")
@@ -277,6 +283,12 @@ func (s *Service) openVoteStore() (retErr error) {
 			if e = validRecoveryState(main); e != nil {
 				return e
 			}
+			// The chaindata records too: a newer vote-store epoch would
+			// otherwise overwrite a differing one before recoverEpochState
+			// sees it.
+			if e = s.profile1CheckStoredEpochs("chaindata", tx); e != nil {
+				return e
+			}
 			if e = SaveConsensusState(tx, journal); e != nil {
 				return e
 			}
@@ -287,6 +299,44 @@ func (s *Service) openVoteStore() (retErr error) {
 		}
 	}
 	s.voteDB = db
+	return nil
+}
+
+// profile1CheckStoredEpochs compares the raw active and staged records
+// in tx (read from store) with the profile-1 genesis set. A present record
+// is checked even with zero validators (readVoteEpoch would drop an empty
+// staged record and the merge would then delete it), so an empty record is
+// a difference. nil on other chains; ErrProfile1SetMissing when the chain
+// config is profile 1 but the engine holds no genesis set.
+func (s *Service) profile1CheckStoredEpochs(store string, tx kv.Tx) error {
+	ce := s.engine.Engine()
+	if ce == nil {
+		return nil
+	}
+	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
+		return ErrProfile1SetMissing
+	}
+	if ce.profile1SetSafe() == nil {
+		return nil
+	}
+	epoch, vals, f, ok, err := LoadActiveEpoch(tx)
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := ce.profile1PersistedSetError(store+" active", epoch, vals, f); err != nil {
+			return err
+		}
+	}
+	epoch, vals, f, err = LoadStagedEpoch(tx)
+	if err != nil {
+		return err
+	}
+	if vals != nil { // present, possibly empty
+		if err := ce.profile1PersistedSetError(store+" staged", epoch, vals, f); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

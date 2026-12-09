@@ -1871,11 +1871,18 @@ func (s *Service) recoverEpochState() error {
 	if ce == nil {
 		return nil
 	}
+	// A profile-1 chain must have its genesis set in the engine by now
+	// (InitEngine -> SetProfile1); without it the check below would be a
+	// silent no-op.
+	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
+		return ErrProfile1SetMissing
+	}
 	var (
 		aEpoch uint64
 		aVals  []ValidatorInfo
 		aF     uint32
 		aOk    bool
+		sEpoch uint64
 		sVals  []ValidatorInfo
 		sF     uint32
 	)
@@ -1885,13 +1892,36 @@ func (s *Service) recoverEpochState() error {
 		if e1 != nil {
 			return e1
 		}
-		_, sVals, sF, e1 = LoadStagedEpoch(tx)
+		sEpoch, sVals, sF, e1 = LoadStagedEpoch(tx)
 		return e1
 	}); err != nil {
 		return fmt.Errorf("load persisted epoch state: %w", err)
 	}
+	// Profile 1 runs on the fixed genesis set (AM5): a persisted record
+	// that is not that set fails start-up before anything is restored. The
+	// record is not deleted or overwritten. No-op on other chains.
+	if aOk {
+		if err := ce.profile1PersistedSetError("active", aEpoch, aVals, aF); err != nil {
+			return err
+		}
+	}
+	if sVals != nil {
+		if err := ce.profile1PersistedSetError("staged", sEpoch, sVals, sF); err != nil {
+			return err
+		}
+	}
+	if ce.profile1SetSafe() != nil {
+		// Profile 1: the records matched the genesis set the engine already
+		// holds, so there is nothing to restore. Their epoch is not taken
+		// over either: it would raise the start view to its boundary
+		// (recoverState) unchecked; the epoch comes only from the recovered
+		// view (RestoreState -> SeedCurrentEpoch).
+		return nil
+	}
 	if aOk && len(aVals) > 0 {
-		ce.RestoreValidatorSet(aEpoch, aVals, aF)
+		if err := ce.RestoreValidatorSet(aEpoch, aVals, aF); err != nil {
+			return err
+		}
 	}
 	if len(sVals) > 0 {
 		ce.RestoreStagedSet(sVals, sF)

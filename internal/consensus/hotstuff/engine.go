@@ -1096,10 +1096,14 @@ func (e *ConsensusEngine) CurrentEpochInfoSafe() (uint64, []ValidatorInfo, uint3
 // re-derives this node's own index in it: a node still in the set resumes as a
 // member, one dropped from it becomes an observer. Without this a restarted node
 // falls back to the genesis set and cannot verify QCs from the reconfigured set.
-func (e *ConsensusEngine) RestoreValidatorSet(epoch uint64, validators []ValidatorInfo, f uint32) {
+// A fixed (profile-1) set refuses a differing record; the error must stop
+// start-up.
+func (e *ConsensusEngine) RestoreValidatorSet(epoch uint64, validators []ValidatorInfo, f uint32) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.epochManager.RestoreActiveSet(epoch, validators, f)
+	if err := e.epochManager.RestoreActiveSet(epoch, validators, f); err != nil {
+		return err
+	}
 	if idx := e.epochManager.CurrentValidatorSet().FindByAddress(e.myAddr); idx >= 0 {
 		e.myIndex = ValidatorIndex(idx)
 		e.removed = false
@@ -1109,6 +1113,7 @@ func (e *ConsensusEngine) RestoreValidatorSet(epoch uint64, validators []Validat
 	}
 	log.Info("hotstuff: restored active validator set after restart",
 		"epoch", epoch, "validators", len(validators), "myIndex", e.myIndex)
+	return nil
 }
 
 // RestoreStagedSet re-stages a validator set that was committed but not yet
