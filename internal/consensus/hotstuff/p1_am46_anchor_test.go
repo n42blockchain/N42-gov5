@@ -1,8 +1,11 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// AM46 slot-anchored view timer on the pacemaker and the engine, driven by
-// the pinned AM46 vectors file (params/testdata/profile1/AM46).
+// AM46 slot-anchored view timer, as amended by AM46a, on the pacemaker and
+// the engine, driven by the pinned AM46 vectors file
+// (params/testdata/profile1/AM46). The node implements AM46a: the anchored
+// arms are checked against the am46a values; AM46's deadlineMs is the upper
+// bound (P1) only.
 
 package hotstuff
 
@@ -46,6 +49,9 @@ type am46Vectors struct {
 		AnchorMs        uint64 `json:"anchorMs"`
 		TimeoutMs       uint64 `json:"timeoutMs"`
 		DeadlineMs      uint64 `json:"deadlineMs"`
+		AM46aMarginMs   uint64 `json:"am46aMarginMs"`
+		AM46aDeadlineMs uint64 `json:"am46aDeadlineMs"`
+		AM46aTerm       string `json:"am46aTerm"`
 	} `json:"anchorRows"`
 	Restart []struct {
 		BlockIntervalMs uint64 `json:"blockIntervalMs"`
@@ -64,6 +70,45 @@ type am46Vectors struct {
 		DeadlineMs        uint64 `json:"deadlineMs"`
 		AnchoredWouldBeMs uint64 `json:"anchoredWouldBeMs"`
 	} `json:"unanchoredArms"`
+	AM46a struct {
+		Rows    []am46aRow     `json:"rows"`
+		Restart []am46aRestart `json:"restart"`
+	} `json:"am46a"`
+}
+
+// am46aRow is a row of the vectors' am46a section: a view entered by QC or
+// TC on its own timers.
+type am46aRow struct {
+	Shape           string `json:"shape"`
+	Entry           string `json:"entry"`
+	BlockIntervalMs uint64 `json:"blockIntervalMs"`
+	BaseTimeoutMs   uint64 `json:"baseTimeoutMs"`
+	MaxTimeoutMs    uint64 `json:"maxTimeoutMs"`
+	N               int    `json:"n"`
+	G               uint32 `json:"g"`
+	ParentTime      uint64 `json:"parentTime"`
+	EntryMs         uint64 `json:"entryMs"`
+	C               uint32 `json:"c"`
+	AnchorMs        uint64 `json:"anchorMs"`
+	TimeoutMs       uint64 `json:"timeoutMs"`
+	MarginMs        uint64 `json:"marginMs"`
+	DeadlineMs      uint64 `json:"deadlineMs"`
+	Term            string `json:"term"`
+	AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
+}
+
+// am46aRestart is a restart row of the vectors' am46a section.
+type am46aRestart struct {
+	Shape           string `json:"shape"`
+	Entry           string `json:"entry"`
+	BlockIntervalMs uint64 `json:"blockIntervalMs"`
+	BaseTimeoutMs   uint64 `json:"baseTimeoutMs"`
+	ParentTime      uint64 `json:"parentTime"`
+	RestartMs       uint64 `json:"restartMs"`
+	AnchorMs        uint64 `json:"anchorMs"`
+	MarginMs        uint64 `json:"marginMs"`
+	DeadlineMs      uint64 `json:"deadlineMs"`
+	AM46DeadlineMs  uint64 `json:"am46DeadlineMs"`
 }
 
 func loadAM46(t *testing.T) *am46Vectors {
@@ -80,9 +125,15 @@ func loadAM46(t *testing.T) *am46Vectors {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
-	if len(v.AnchorRows) != 17 || len(v.Restart) == 0 || len(v.UnanchoredArms) != 6 {
-		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d restart, %d unanchored",
-			len(v.AnchorRows), len(v.Restart), len(v.UnanchoredArms))
+	if len(v.AnchorRows) != 17 || len(v.Restart) != 4 || len(v.UnanchoredArms) != 6 ||
+		len(v.AM46a.Rows) != 75 || len(v.AM46a.Restart) != 15 {
+		t.Fatalf("unexpected AM46 vectors: %d anchor rows, %d restart, %d unanchored, %d am46a rows, %d am46a restart",
+			len(v.AnchorRows), len(v.Restart), len(v.UnanchoredArms), len(v.AM46a.Rows), len(v.AM46a.Restart))
+	}
+	for _, r := range v.AnchorRows {
+		if r.AM46aTerm == "" {
+			t.Fatalf("anchor row %d %s has no AM46a values", r.Row, r.Name)
+		}
 	}
 	return &v
 }
@@ -98,10 +149,17 @@ func am46LockQC() QuorumCertificate {
 // of the lock's block stamped *parent (0: not held).
 func am46Engine(t *testing.T, v *am46Vectors, intervalMs uint64, now *time.Time, parent *uint64) (*ConsensusEngine, *testSetup) {
 	t.Helper()
-	setup := newTestSetup(t, v.Constants.N)
+	return am46EngineTimers(t, v.Constants.GenesisTime, v.Constants.N, v.Constants.EffectiveBaseMs, v.Constants.EffectiveMaxMs, intervalMs, now, parent)
+}
+
+// am46EngineTimers is am46Engine on a committee of n with the effective
+// timers (baseMs, maxMs) and genesis time g.
+func am46EngineTimers(t *testing.T, g uint64, n int, baseMs, maxMs, intervalMs uint64, now *time.Time, parent *uint64) (*ConsensusEngine, *testSetup) {
+	t.Helper()
+	setup := newTestSetup(t, n)
 	em := NewEpochManager(setup.vs)
 	em.SetFixedSet()
-	e := NewConsensusEngineWithEpochManager(0, setup.keys[0], em, v.Constants.EffectiveBaseMs, v.Constants.EffectiveMaxMs, make(chan EngineOutput, 1024))
+	e := NewConsensusEngineWithEpochManager(0, setup.keys[0], em, baseMs, maxMs, make(chan EngineOutput, 1024))
 	e.EnableH2V4(p1TestIdentity)
 	e.SetProfile1(setup.vs)
 	// The lock certifies a block the parent-time lookup knows (the genesis
@@ -110,7 +168,7 @@ func am46Engine(t *testing.T, v *am46Vectors, intervalMs uint64, now *time.Time,
 	e.roundState.lockedQC = am46LockQC()
 	e.mu.Unlock()
 	lock := am46LockQC().BlockHash
-	e.SetProfile1ViewTimer(v.Constants.GenesisTime, intervalMs, func(h types.Hash) (uint64, bool) {
+	e.SetProfile1ViewTimer(g, intervalMs, func(h types.Hash) (uint64, bool) {
 		if h != lock || *parent == 0 {
 			return 0, false
 		}
@@ -123,13 +181,15 @@ func am46Engine(t *testing.T, v *am46Vectors, intervalMs uint64, now *time.Time,
 }
 
 // TestProfile1AM46AnchorRowsPacemaker: every anchor row armed on the
-// pacemaker with the AM46 timer for n = 4 gives deadline = anchor +
-// timeout(c).
+// pacemaker with the AM46 timer for n = 4 gives the AM46a margin, deadline
+// max(entry + timeout(c), anchor + m(c)) and term, never later than AM46's
+// anchor + timeout(c).
 func TestProfile1AM46AnchorRowsPacemaker(t *testing.T) {
 	v := loadAM46(t)
 	if g := BackoffGroupSize(v.Constants.N); g != v.Constants.G {
 		t.Fatalf("g = %d, want %d", g, v.Constants.G)
 	}
+	checked := 0
 	for _, r := range v.AnchorRows {
 		anchor := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, r.BlockIntervalMs, r.ParentTime, r.EntryMs)
 		if anchor != r.AnchorMs {
@@ -142,23 +202,33 @@ func TestProfile1AM46AnchorRowsPacemaker(t *testing.T) {
 			t.Errorf("row %d %s: timeout(%d) %d, want %d", r.Row, r.Name, r.C, got, r.TimeoutMs)
 		}
 		rearm := p.RearmChan()
-		p.ResetForViewAt(1, r.C, time.UnixMilli(int64(anchor)))
-		if got := uint64(p.Deadline().UnixMilli()); got != r.DeadlineMs {
-			t.Errorf("row %d %s: deadline %d, want %d", r.Row, r.Name, got, r.DeadlineMs)
+		arm := p.ResetForViewAnchored(1, r.C, time.UnixMilli(int64(r.EntryMs)), anchor, r.BlockIntervalMs)
+		got := uint64(p.Deadline().UnixMilli())
+		if got != r.AM46aDeadlineMs || arm.deadlineMs != r.AM46aDeadlineMs || arm.marginMs != r.AM46aMarginMs || arm.term != r.AM46aTerm {
+			t.Errorf("row %d %s: deadline %d (arm %+v), want %d, m %d, %s", r.Row, r.Name, got, arm,
+				r.AM46aDeadlineMs, r.AM46aMarginMs, r.AM46aTerm)
+		}
+		if got > r.DeadlineMs || got < r.EntryMs+r.TimeoutMs {
+			t.Errorf("row %d %s: deadline %d outside [entry + T %d, AM46 %d]", r.Row, r.Name, got, r.EntryMs+r.TimeoutMs, r.DeadlineMs)
 		}
 		select {
 		case <-rearm:
 		default:
-			t.Errorf("row %d %s: ResetForViewAt sent no rearm signal", r.Row, r.Name)
+			t.Errorf("row %d %s: ResetForViewAnchored sent no rearm signal", r.Row, r.Name)
 		}
+		checked++
+	}
+	if checked != 17 {
+		t.Fatalf("checked %d anchor rows, want 17", checked)
 	}
 }
 
 // TestProfile1AM46ViewEntryByQCIsAnchored: entering view v by QC
-// (advanceToView) arms anchor + timeout(c) on the engine, for every anchor
+// (advanceToView) arms the AM46a deadline on the engine, for every anchor
 // row with I > 0 (P = 0 is the row whose header is not held).
 func TestProfile1AM46ViewEntryByQCIsAnchored(t *testing.T) {
 	v := loadAM46(t)
+	checked := 0
 	for _, r := range v.AnchorRows {
 		if r.BlockIntervalMs == 0 {
 			continue // I = 0: no anchor, checked on the pacemaker
@@ -173,10 +243,127 @@ func TestProfile1AM46ViewEntryByQCIsAnchored(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != r.DeadlineMs {
-			t.Errorf("row %d %s: view-entry deadline %d, want %d (anchor %d + %d)",
-				r.Row, r.Name, got, r.DeadlineMs, r.AnchorMs, r.TimeoutMs)
+		if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != r.AM46aDeadlineMs {
+			t.Errorf("row %d %s: view-entry deadline %d, want %d (%s; anchor %d, m %d, T %d)",
+				r.Row, r.Name, got, r.AM46aDeadlineMs, r.AM46aTerm, r.AnchorMs, r.AM46aMarginMs, r.TimeoutMs)
 		}
+		checked++
+	}
+	if checked < 16 {
+		t.Fatalf("checked %d anchor rows with I > 0, want at least 16", checked)
+	}
+}
+
+// am46aCheckRealClock checks a deadline armed from the real clock at
+// now + d (an I = 0 arm: the anchor is the entry, the margin 0).
+func am46aCheckRealClock(t *testing.T, what string, e *ConsensusEngine, before time.Time, d time.Duration) {
+	t.Helper()
+	got := e.Pacemaker().Deadline()
+	if got.Before(before.Add(d)) || got.After(time.Now().Add(d)) {
+		t.Errorf("%s: deadline %v not now + %v armed in [%v, now]", what, got, d, before)
+	}
+}
+
+// TestProfile1AM46aRowsPacemaker: every row of the am46a section on the
+// pacemaker with the row's own timers and committee (n = 7, g = 3).
+func TestProfile1AM46aRowsPacemaker(t *testing.T) {
+	v := loadAM46(t)
+	checked := 0
+	for i, r := range v.AM46a.Rows {
+		name := r.Shape + "/" + r.Entry
+		if g := BackoffGroupSize(r.N); g != r.G {
+			t.Fatalf("am46a row %d %s: g = %d, want %d", i, name, g, r.G)
+		}
+		baseEff, maxEff := params.Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, r.MaxTimeoutMs, r.BlockIntervalMs)
+		anchor := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, r.BlockIntervalMs, r.ParentTime, r.EntryMs)
+		if anchor != r.AnchorMs {
+			t.Errorf("am46a row %d %s c=%d: anchor %d, want %d", i, name, r.C, anchor, r.AnchorMs)
+		}
+		p := NewPacemaker(baseEff, maxEff)
+		p.SetCommitteeSize(r.N)
+		p.SetFixedBase(true)
+		if got := uint64(p.TimeoutDuration(r.C).Milliseconds()); got != r.TimeoutMs {
+			t.Errorf("am46a row %d %s: timeout(%d) %d, want %d", i, name, r.C, got, r.TimeoutMs)
+		}
+		arm := p.ResetForViewAnchored(1, r.C, time.UnixMilli(int64(r.EntryMs)), anchor, r.BlockIntervalMs)
+		got := uint64(p.Deadline().UnixMilli())
+		if got != r.DeadlineMs || arm.deadlineMs != r.DeadlineMs || arm.marginMs != r.MarginMs || arm.term != r.Term {
+			t.Errorf("am46a row %d %s c=%d: deadline %d (arm %+v), want %d, m %d, %s", i, name, r.C, got, arm,
+				r.DeadlineMs, r.MarginMs, r.Term)
+		}
+		if got > r.AM46DeadlineMs {
+			t.Errorf("am46a row %d %s c=%d: deadline %d later than AM46's %d", i, name, r.C, got, r.AM46DeadlineMs)
+		}
+		checked++
+	}
+	if checked != 75 {
+		t.Fatalf("checked %d am46a rows, want 75", checked)
+	}
+}
+
+// TestProfile1AM46aRowsViewEntry: every row of the am46a section entered
+// by QC on the engine (advanceToView) with the row's timers, committee and
+// c. I = 0 wires no anchor: the arm is the real clock's now + timeout(c),
+// which the row's deadline (entry + timeout(c), margin 0) states.
+func TestProfile1AM46aRowsViewEntry(t *testing.T) {
+	v := loadAM46(t)
+	checked := 0
+	for i, r := range v.AM46a.Rows {
+		name := r.Shape + "/" + r.Entry
+		baseEff, maxEff := params.Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, r.MaxTimeoutMs, r.BlockIntervalMs)
+		now, parent := time.UnixMilli(int64(r.EntryMs)), r.ParentTime
+		e, _ := am46EngineTimers(t, v.Constants.GenesisTime, r.N, baseEff, maxEff, r.BlockIntervalMs, &now, &parent)
+		e.mu.Lock()
+		e.roundState.consecutiveTimeouts = r.C
+		before := time.Now()
+		err := e.advanceToView(e.roundState.CurrentView() + 1)
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.BlockIntervalMs == 0 {
+			if r.MarginMs != 0 || r.DeadlineMs != r.EntryMs+r.TimeoutMs {
+				t.Fatalf("am46a row %d %s: I = 0 row is not entry + timeout(c)", i, name)
+			}
+			am46aCheckRealClock(t, name, e, before, time.Duration(r.TimeoutMs)*time.Millisecond)
+		} else if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != r.DeadlineMs {
+			t.Errorf("am46a row %d %s c=%d: view-entry deadline %d, want %d (%s)", i, name, r.C, got, r.DeadlineMs, r.Term)
+		}
+		checked++
+	}
+	if checked != 75 {
+		t.Fatalf("checked %d am46a rows, want 75", checked)
+	}
+}
+
+// TestProfile1AM46aRestartRows: RestoreState arms max(now + base_eff,
+// anchor + m(0)) with entry = the restart time, for the 15 am46a restart
+// rows, whatever c is restored (c = 4 here, deep in back-off for g = 3).
+func TestProfile1AM46aRestartRows(t *testing.T) {
+	v := loadAM46(t)
+	checked := 0
+	for i, r := range v.AM46a.Restart {
+		name := r.Shape + "/" + r.Entry
+		baseEff, maxEff := params.Profile1EffectiveTimeoutsMs(r.BaseTimeoutMs, 0, r.BlockIntervalMs)
+		now, parent := time.UnixMilli(int64(r.RestartMs)), r.ParentTime
+		e, _ := am46EngineTimers(t, v.Constants.GenesisTime, 7, baseEff, maxEff, r.BlockIntervalMs, &now, &parent)
+		before := time.Now()
+		e.RestoreState(10, am46LockQC(), GenesisQC(), 4)
+		if r.BlockIntervalMs == 0 {
+			if r.MarginMs != 0 || r.DeadlineMs != r.RestartMs+baseEff {
+				t.Fatalf("am46a restart %d %s: I = 0 row is not now + base_eff", i, name)
+			}
+			am46aCheckRealClock(t, name, e, before, time.Duration(baseEff)*time.Millisecond)
+		} else if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != r.DeadlineMs {
+			t.Errorf("am46a restart %d %s: deadline %d, want %d (anchor %d, m %d)", i, name, got, r.DeadlineMs, r.AnchorMs, r.MarginMs)
+		}
+		if e.roundState.ConsecutiveTimeouts() != 4 {
+			t.Errorf("am46a restart %d %s: c not restored", i, name)
+		}
+		checked++
+	}
+	if checked != 15 {
+		t.Fatalf("checked %d am46a restart rows, want 15", checked)
 	}
 }
 
@@ -209,16 +396,27 @@ func am46TimedOutEntry(t *testing.T, v *am46Vectors, intervalMs, parentTime, now
 	}
 }
 
-// TestProfile1AM46RestartArm: RestoreState arms anchor + base_eff with
-// entry = the restart time, whatever c is restored.
+// TestProfile1AM46RestartArm: on the AM46 restart rows (which carry only
+// AM46's anchor + base_eff), RestoreState arms AM46a's max(now + base_eff,
+// anchor + m(0)) with entry = the restart time, whatever c is restored,
+// never later than AM46's deadline.
 func TestProfile1AM46RestartArm(t *testing.T) {
 	v := loadAM46(t)
 	for _, r := range v.Restart {
+		if a := params.Profile1ViewAnchorMs(v.Constants.GenesisTime, r.BlockIntervalMs, r.ParentTime, r.RestartMs); a != r.AnchorMs {
+			t.Errorf("restart c=%d: anchor %d, want %d", r.C, a, r.AnchorMs)
+		}
+		base := v.Constants.EffectiveBaseMs
+		want := max(r.RestartMs+base, r.AnchorMs+params.Profile1MarginMs(base, r.BlockIntervalMs, base))
 		now, parent := time.UnixMilli(int64(r.RestartMs)), r.ParentTime
 		e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
 		e.RestoreState(10, am46LockQC(), GenesisQC(), r.C)
-		if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != r.DeadlineMs {
-			t.Errorf("restart c=%d: deadline %d, want %d (anchor %d + base_eff)", r.C, got, r.DeadlineMs, r.AnchorMs)
+		got := uint64(e.Pacemaker().Deadline().UnixMilli())
+		if got != want {
+			t.Errorf("restart c=%d: deadline %d, want %d (max(restart + base_eff, anchor %d + m(0)))", r.C, got, want, r.AnchorMs)
+		}
+		if got > r.DeadlineMs {
+			t.Errorf("restart c=%d: deadline %d later than AM46's %d", r.C, got, r.DeadlineMs)
 		}
 		if e.roundState.ConsecutiveTimeouts() != r.C {
 			t.Errorf("restart c=%d: c not restored (%d)", r.C, e.roundState.ConsecutiveTimeouts())
@@ -393,8 +591,8 @@ func TestProfile1AM46WireFromService(t *testing.T) {
 }
 
 // TestProfile1AM46AnchorDropsSubMillisecond: an entry with a sub-ms part
-// arms exactly anchorMs + timeout(c) on the grid millisecond, with no
-// sub-millisecond remainder.
+// arms exactly the AM46a deadline of the entry's whole millisecond, with no
+// sub-millisecond remainder, whichever term wins.
 func TestProfile1AM46AnchorDropsSubMillisecond(t *testing.T) {
 	v := loadAM46(t)
 	for _, r := range v.AnchorRows {
@@ -411,8 +609,8 @@ func TestProfile1AM46AnchorDropsSubMillisecond(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := e.Pacemaker().Deadline()
-		if uint64(d.UnixMilli()) != r.DeadlineMs || d.UnixNano()%int64(time.Millisecond) != 0 {
-			t.Errorf("row %d %s: deadline %d ns, want exactly %d ms", r.Row, r.Name, d.UnixNano(), r.DeadlineMs)
+		if uint64(d.UnixMilli()) != r.AM46aDeadlineMs || d.UnixNano()%int64(time.Millisecond) != 0 {
+			t.Errorf("row %d %s: deadline %d ns, want exactly %d ms (%s)", r.Row, r.Name, d.UnixNano(), r.AM46aDeadlineMs, r.AM46aTerm)
 		}
 	}
 }

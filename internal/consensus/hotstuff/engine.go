@@ -950,8 +950,8 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.raisePersistedLock(&diskLock) // it came from disk
 	// AM33: c is restored from the snapshot, but the first view timer after a
-	// restart is base_eff; later arms use timeout(c). AM46: on profile 1 it
-	// runs from the slot anchor of the restart time (anchor + base_eff).
+	// restart is base_eff; later arms use timeout(c). AM46a: on profile 1 it
+	// is max(now + base_eff, anchor + m(0)), anchored at the restart time.
 	e.syncPacemakerCommittee()
 	e.armAnchored(view, 0)
 	e.viewTiming = newViewTiming(view)

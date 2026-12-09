@@ -693,7 +693,8 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	}
 	if err := e.journalTimeout(targetView); err != nil {
 		// Nothing is signed: the entry's anchored arm stands (AM46, ruling
-		// on gap 2), and its expiry retries the Timeout.
+		// on gap 2; AM46a's max(entry + timeout(c), anchor + m(c)), at most
+		// entry + I + timeout(c)), and its expiry retries the Timeout.
 		return err
 	}
 	// AM42 item 2 / AM46 item 2: the Timeout(targetView) is signed and sent

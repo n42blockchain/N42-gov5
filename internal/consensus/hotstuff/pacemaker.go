@@ -9,19 +9,23 @@
 // 2 * p95 commit latency), preventing premature timeouts while
 // retaining responsiveness under healthy network conditions.
 //
-// Profile 1 (AM45 as amended by AM46): the base is fixed at the genesis
-// baseTimeoutMs (no ceil(3I/2) lift any more), and the first timer of a view
-// entered by QC or TC runs from the AM46 slot anchor, not from entry
-// (ResetForViewAt, params.Profile1ViewAnchorMs). Re-broadcast arms stay
-// now + base_eff (ResetForView with c = 0).
+// Profile 1 (AM45 as amended by AM46 and AM46a): the base is fixed at the
+// genesis baseTimeoutMs (no ceil(3I/2) lift any more), and the first timer
+// of a view entered by QC or TC is max(entry + timeout(c), anchor + m(c)),
+// the AM46 slot anchor plus the AM46a margin (ResetForViewAnchored,
+// params.Profile1ViewAnchorMs, params.Profile1AM46aDeadlineMs).
+// Re-broadcast arms stay now + base_eff (ResetForView with c = 0).
 
 package hotstuff
 
 import (
 	"context"
+	"math"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/n42blockchain/N42/params"
 )
 
 // Pacemaker manages view timeouts with exponential backoff (Jolteon-style).
@@ -199,11 +203,56 @@ func (p *Pacemaker) ResetForView(view ViewNumber, consecutiveTimeouts uint32) {
 	p.setDeadline(time.Now().Add(p.TimeoutDuration(consecutiveTimeouts)))
 }
 
-// ResetForViewAt arms an absolute deadline: anchor + timeout(c) (AM46). The
-// view-entry arm passes the entered view's c, the restart arm c = 0
-// (anchor + base_eff). The rearm signal is sent as for ResetForView.
-func (p *Pacemaker) ResetForViewAt(view ViewNumber, consecutiveTimeouts uint32, anchor time.Time) {
-	p.setDeadline(anchor.Add(p.TimeoutDuration(consecutiveTimeouts)))
+// BaseTimeout returns the effective base timeout base_eff (the fixed
+// genesis base on profile 1).
+func (p *Pacemaker) BaseTimeout() time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.effectiveBaseTimeout()
+}
+
+// anchoredArm is the outcome of an AM46a arm, for the debug log.
+type anchoredArm struct {
+	timeoutMs, marginMs, deadlineMs uint64
+	term                            string
+}
+
+// ResetForViewAnchored arms the AM46a deadline of a view entered at entry
+// whose AM46 anchor is anchorMs (unix ms, entry <= anchor <= entry + I):
+//
+//	deadline = max(entry + T, anchor + m(c)),  T = timeout(c),
+//	m(c)     = min(T, ceil(T * I / (2 * base_eff)))
+//
+// (params.Profile1AM46aDeadlineMs). The view-entry arm passes the entered
+// view's c, the restart arm c = 0 (max(now + base_eff, anchor + m(0))).
+// entry is taken in whole milliseconds, as the rule is: the deadline lands
+// on the millisecond grid and keeps entry's monotonic clock reading, so a
+// wall-clock step after entry does not move it. A deadline too far out to
+// be a time.Duration from entry (never on a validated genesis) falls back
+// to entry + T. The rearm signal is sent as for ResetForView.
+func (p *Pacemaker) ResetForViewAnchored(view ViewNumber, consecutiveTimeouts uint32, entry time.Time, anchorMs, intervalMs uint64) anchoredArm {
+	timeout := p.TimeoutDuration(consecutiveTimeouts)
+	tMs := uint64(timeout.Milliseconds())
+	baseMs := uint64(p.BaseTimeout().Milliseconds())
+	entryMs := entry.UnixMilli()
+	arm := anchoredArm{timeoutMs: tMs}
+	if entryMs < 0 || anchorMs < uint64(entryMs) {
+		p.setDeadline(entry.Add(timeout))
+		arm.deadlineMs, arm.term = uint64(entryMs)+tMs, params.Profile1TermEntryTimeout
+		return arm
+	}
+	arm.deadlineMs, arm.marginMs, arm.term = params.Profile1AM46aDeadlineMs(uint64(entryMs), anchorMs, tMs, intervalMs, baseMs)
+	offsetMs := arm.deadlineMs - uint64(entryMs) // >= T, no wrap: deadline >= entry + T
+	if offsetMs > math.MaxInt64/uint64(time.Millisecond) {
+		p.setDeadline(entry.Add(timeout))
+		arm.deadlineMs, arm.term = uint64(entryMs)+tMs, params.Profile1TermEntryTimeout
+		return arm
+	}
+	// Drop the entry's sub-millisecond part: the deadline is the rule's
+	// integer millisecond.
+	subMs := time.Duration(entry.UnixNano() - entryMs*int64(time.Millisecond))
+	p.setDeadline(entry.Add(time.Duration(offsetMs)*time.Millisecond - subMs))
+	return arm
 }
 
 // setDeadline stores deadline and signals the rearm channel.
