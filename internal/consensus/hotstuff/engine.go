@@ -974,23 +974,87 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 // (V14-1): the TC becomes the highest TC held, the JC the join certificate
 // held, so the invariant (a QC, TC or JC with enter() >= w for every view w
 // this node signed in) survives the restart and V14-1 reports them. Never
-// lowers either. Must only be called before the engine starts processing
-// events.
-func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) {
+// lowers either. A certificate that does not verify is dropped and reported
+// (tcDropped, jcDropped): the highest TC is re-sent and journalled, and an
+// older binary recorded a non-advancing TC without verifying it. Must only
+// be called before the engine starts processing events.
+func (e *ConsensusEngine) RestoreEntryCertificates(tc *TimeoutCertificate, jc *JoinCertificate) (tcDropped, jcDropped bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.roundState.UpdateHighestTC(tc)
-	e.keepJoinCertLocked(jc)
+	if tc != nil {
+		if err := e.verifyEntryTCLocked(tc); err != nil {
+			log.Warn("hotstuff: journalled entry TC dropped, it does not verify", "tcView", tc.View, "err", err)
+			tcDropped = true
+		} else {
+			e.roundState.UpdateHighestTC(tc)
+		}
+	}
+	if jc != nil {
+		if err := e.verifyEntryJCLocked(jc); err != nil {
+			log.Warn("hotstuff: journalled entry JC dropped, it does not verify", "jcView", jc.View(), "err", err)
+			jcDropped = true
+		} else {
+			e.keepJoinCertLocked(jc)
+		}
+	}
+	return tcDropped, jcDropped
+}
+
+// verifyEntryTCLocked verifies a journalled entry TC as a SyncInfo TC.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) verifyEntryTCLocked(tc *TimeoutCertificate) error {
+	if tc.View == 0 || !certViewValid(tc.View) {
+		return &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
+	}
+	return e.verifySyncInfoTC(tc)
+}
+
+// verifyEntryJCLocked verifies a journalled entry JC (H2-v4 timeout
+// domain) against the profile-1 set, or elsewhere the current set. A chain
+// without an H2-v4 identity forms no JC, so there none verifies. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) verifyEntryJCLocked(jc *JoinCertificate) error {
+	if e.h2V4Identity == nil {
+		return errors.New("join certificate without an H2-v4 identity")
+	}
+	vs := e.p1Set
+	if vs == nil {
+		vs = e.validatorSet()
+	}
+	return VerifyJC(*e.h2V4Identity, vs, jc)
+}
+
+// EntryCertificateFailures reports which entry certificates of st do not
+// verify (the checks of RestoreEntryCertificates and RestoreEntryQC).
+func (e *ConsensusEngine) EntryCertificateFailures(st *ConsensusState) (tc, jc, qc bool) {
+	if st == nil {
+		return false, false, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	tc = st.EntryTC != nil && e.verifyEntryTCLocked(st.EntryTC) != nil
+	jc = st.EntryJC != nil && e.verifyEntryJCLocked(st.EntryJC) != nil
+	qc = st.EntryQC != nil && e.verifyEmbeddedQC(st.EntryQC) != nil
+	return tc, jc, qc
 }
 
 // RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry
 // QC held, for enter() and V14-1 reports. It does not touch the lock.
-// Never lowers it. Must only be called before the engine starts
-// processing events.
-func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) {
+// Never lowers it. A QC that does not verify (in either signing domain,
+// as every embedded QC) is dropped and reported. Must only be called
+// before the engine starts processing events.
+func (e *ConsensusEngine) RestoreEntryQC(qc *QuorumCertificate) (dropped bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if qc == nil {
+		return false
+	}
+	if err := e.verifyEmbeddedQC(qc); err != nil {
+		log.Warn("hotstuff: journalled entry QC dropped, it does not verify", "qcView", qc.View, "err", err)
+		return true
+	}
 	e.keepEntryQCLocked(qc)
+	return false
 }
 
 // keepEntryQCLocked keeps qc as the entry QC held when it is above the
@@ -2032,6 +2096,12 @@ func extractHighTCFromMessage(msg *ConsensusMsg) *TimeoutCertificate {
 // have missed. Runs before the view-gated buffering in processMessage so the
 // jump happens even for far-future messages. Safety is unaffected: advancing
 // views never violates the voting rule.
+//
+// Nothing is taken from a rejected carrier: the TC is used only once the
+// carrier itself passes its own checks (verifyTCCarrier: view bound,
+// member sender, signature). Both checks run only for a TC that would be
+// acted on (it advances the view or is above the held TC), so the common
+// case, a carrier repeating the TC already held, costs no pairing.
 func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	tc := extractHighTCFromMessage(msg)
 	if tc == nil || tc.View == 0 || !certViewValid(tc.View) {
@@ -2040,23 +2110,118 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 
 	currentView := e.roundState.CurrentView()
 	targetView := e.viewAfterTC(tc.View)
-
-	// Nothing to gain if the TC doesn't move us forward. Still record it (if
-	// higher than what we hold) so we keep re-propagating the freshest TC.
 	if targetView <= currentView {
-		e.roundState.UpdateHighestTC(tc)
+		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View {
+			return nil // not higher: UpdateHighestTC would ignore it
+		}
+	}
+	// Verify the TC and its embedded high_qc, then the carrier, before
+	// acting on it. The TC goes first: its result is cached (a success, or
+	// a failed aggregate, V14-3), so a re-sent forged TC costs no pairing
+	// on repeats, whatever carries it.
+	if err := e.verifySyncInfoTC(tc); err != nil {
+		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
+		return nil
+	}
+	if err := e.verifyTCCarrier(msg); err != nil {
+		log.Debug("ignoring piggybacked TC: carrier rejected", "tcView", tc.View, "err", err)
 		return nil
 	}
 
-	// Verify the TC and its embedded high_qc before acting on it.
-	if err := e.verifySyncInfoTC(tc); err != nil {
-		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
+	// Nothing to gain if the TC doesn't move us forward. Still record it (if
+	// higher than what we hold) so we keep re-propagating the freshest TC;
+	// it verified above: the highest TC is re-sent as HighTC and journalled
+	// as EntryTC, and an unverified certificate is neither.
+	if targetView <= currentView {
+		e.roundState.UpdateHighestTC(tc)
 		return nil
 	}
 
 	log.Info("SyncInfo TC view jump: catching up to network",
 		"currentView", currentView, "targetView", targetView, "tcView", tc.View, "highQCView", tc.HighQC.View)
 	return e.syncInfoTCJump(tc, targetView)
+}
+
+// verifyTCCarrier runs the carrier's own checks before its piggybacked TC
+// is used: the carrier's view is within the bound (non-zero, not 2^64-1),
+// its sender is a member of the set for that view (the genesis set on
+// profile 1) and its signature verifies over the carrier's signing message
+// in this chain's domain. Caller must hold e.mu.
+func (e *ConsensusEngine) verifyTCCarrier(msg *ConsensusMsg) error {
+	var (
+		view   ViewNumber
+		signer ValidatorIndex
+		sig    []byte
+		signed func() []byte
+	)
+	switch p := msg.Payload.(type) {
+	case *Vote:
+		view, signer, sig = p.View, p.Voter, p.Signature
+		signed = func() []byte { return e.voteSigningMessage(p.View, p.BlockHash) }
+	case *CommitVote:
+		view, signer, sig = p.View, p.Voter, p.Signature
+		signed = func() []byte { return e.commitSigningMessage(p.View, p.BlockHash) }
+	case *TimeoutMessage:
+		view, signer, sig = p.View, p.Sender, p.Signature
+		signed = func() []byte { return e.timeoutSigningMessage(p.View) }
+	default:
+		return errors.New("not a TC carrier")
+	}
+	if view == 0 || !certViewValid(view) {
+		return fmt.Errorf("carrier view %d out of bounds", view)
+	}
+	if len(sig) == 0 {
+		return errors.New("carrier unsigned")
+	}
+	member := false
+	msgBytes := signed()
+	for _, vs := range e.carrierKeySets(view) {
+		pk, err := vs.GetPublicKey(signer)
+		if err != nil {
+			continue
+		}
+		member = true
+		if VerifyBLSSignature(sig, pk, msgBytes) {
+			return nil
+		}
+	}
+	if !member {
+		return fmt.Errorf("carrier sender %d is not a member", signer)
+	}
+	return &InvalidSignatureError{View: view, ValidatorIndex: signer}
+}
+
+// carrierKeySets lists the validator sets a carrier's sender key is looked
+// up in, as resolveQCValidatorSet resolves a TC's set: on profile 1 the
+// genesis set only; elsewhere the set for the carrier's view first, then
+// the staged next, current, previous and historical sets, so a node lagging
+// across an epoch boundary still accepts a carrier signed by the new set.
+// The BLS check decides; a wrong set only fails it. Caller must hold e.mu.
+func (e *ConsensusEngine) carrierKeySets(view ViewNumber) []*ValidatorSet {
+	if e.p1Set != nil {
+		return []*ValidatorSet{e.p1Set}
+	}
+	em := e.epochManager
+	var out []*ValidatorSet
+	add := func(vs *ValidatorSet) {
+		if vs == nil {
+			return
+		}
+		for _, have := range out {
+			if have == vs {
+				return
+			}
+		}
+		out = append(out, vs)
+	}
+	add(e.validatorSetForView(view))
+	add(em.nextSet)
+	add(em.currentSet)
+	add(em.prevSet)
+	for _, vs := range em.historicalSets {
+		add(vs)
+	}
+	return out
 }
 
 // verifySyncInfoTC verifies a TC that arrived without a signed carrier

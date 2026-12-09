@@ -1929,6 +1929,33 @@ func (s *Service) recoverEpochState() error {
 	return nil
 }
 
+// dropUnverifiedEntryCertificates removes, from the consensus record in
+// chaindata and in the independent vote store (when open), each entry
+// certificate that does not verify in THAT store's record: both are written
+// by monotonic merges that never lower them, and a store whose own
+// certificate verifies keeps it even when the merged record held a higher
+// one that did not.
+func (s *Service) dropUnverifiedEntryCertificates(ce *ConsensusEngine) error {
+	drop := func(tx kv.RwTx) error {
+		st, err := LoadConsensusState(tx)
+		if err != nil || st == nil {
+			return err
+		}
+		tc, jc, qc := ce.EntryCertificateFailures(st)
+		if !tc && !jc && !qc {
+			return nil
+		}
+		return DropEntryCertificates(tx, tc, jc, qc)
+	}
+	if err := s.db.Update(s.ctx, drop); err != nil {
+		return err
+	}
+	if s.voteDB != nil {
+		return s.voteDB.Update(s.ctx, drop)
+	}
+	return nil
+}
+
 // recoverState loads persisted consensus state and reinitializes the engine.
 func (s *Service) recoverState() error {
 	if err := s.recoverEpochState(); err != nil {
@@ -2010,8 +2037,25 @@ func (s *Service) recoverState() error {
 	// E7a: likewise unconditional -- no vote in a view this node timed out in.
 	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
 	// V14-1: the TC or JC this node entered its last views by.
-	ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
-	ce.RestoreEntryQC(state.EntryQC)
+	// A journalled entry certificate that does not verify is dropped: not
+	// held, not counted in E of the start rule, and removed from the
+	// record(s) on disk, which the monotonic merge would otherwise keep.
+	tcDropped, jcDropped := ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
+	qcDropped := ce.RestoreEntryQC(state.EntryQC)
+	if tcDropped || jcDropped || qcDropped {
+		if tcDropped {
+			state.EntryTC = nil
+		}
+		if jcDropped {
+			state.EntryJC = nil
+		}
+		if qcDropped {
+			state.EntryQC = nil
+		}
+		if err := s.dropUnverifiedEntryCertificates(ce); err != nil {
+			return fmt.Errorf("drop unverified entry certificates: %w", err)
+		}
+	}
 	logV14StartRule(ce, state, noJournal)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
