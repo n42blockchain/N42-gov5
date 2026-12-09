@@ -210,3 +210,24 @@ func TestProfile1StartMalformedKeyRecord(t *testing.T) {
 		})
 	}
 }
+
+// TestProfile1PersistedSetNilKeyBothSides: a missing key on the genesis
+// side, or on both sides, is a difference, never nil == nil.
+func TestProfile1PersistedSetNilKeyBothSides(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	genesis := cloneValidators(setup.validators)
+	genesis[1].PublicKey = nil
+	set := NewValidatorSet(genesis, setup.f)
+	var typedNil *blst.PublicKey
+	for name, pk := range map[string]common.PublicKey{
+		"record ok":        setup.validators[1].PublicKey,
+		"record nil":       nil,
+		"record typed nil": typedNil,
+	} {
+		vals := cloneValidators(setup.validators)
+		vals[1].PublicKey = pk
+		if diff := validatorSetDiff(set, vals, setup.f); !strings.Contains(diff, "validator 1 BLS key") {
+			t.Fatalf("%s: diff %q, want a key difference at validator 1", name, diff)
+		}
+	}
+}
