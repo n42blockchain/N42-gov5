@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -16,6 +17,9 @@ import (
 // BlockWitness table.
 func buildEnv(t *testing.T, path string) {
 	t.Helper()
+	// The write transaction must begin and commit on one OS thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
