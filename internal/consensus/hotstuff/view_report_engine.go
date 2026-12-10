@@ -276,9 +276,13 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	}
 	vm := min(e.roundState.CurrentView(), rule.Enter(best.kind, best.view))
 	var zero types.Hash
+	sig, err := e.signLocked(ViewReportPreimage(*e.h2V4Identity, nonce, vm, best.kind, zero, best.cert))
+	if err != nil {
+		return nil, err
+	}
 	r := &ViewReport{
 		Version: ViewReportVersion, Member: uint32(e.myIndex), VM: vm, Kind: best.kind, Cert: best.cert,
-		Sig: e.secretKey.Sign(ViewReportPreimage(*e.h2V4Identity, nonce, vm, best.kind, zero, best.cert)).Marshal(),
+		Sig: sig.Marshal(),
 	}
 	return r.Encode(), nil
 }

@@ -985,6 +985,16 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
 	}
+	// AM50: once the restore latch is set this node signs nothing, and a
+	// restore mark keeps it from producing.
+	if ce := h.Engine(); ce != nil {
+		if err := ce.RestoreLatched(); err != nil {
+			return fmt.Errorf("hotstuff: not sealing: %w", err)
+		}
+		if reason := ce.RestoreProductionRefused(); reason != "" {
+			return fmt.Errorf("hotstuff: not sealing: %s", reason)
+		}
+	}
 	// Sign the seal hash with BLS.
 	sealDigest := h.SealHash(b.Header())
 	sig := sk.Sign(sealDigest[:])

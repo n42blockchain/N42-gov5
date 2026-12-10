@@ -244,7 +244,11 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 
 	justifyQC := e.roundState.LockedQC().Clone()
 	message := e.proposalSigningMessage(view, blockHash)
-	signature := e.secretKey.Sign(message)
+	signature, err := e.signLocked(message)
+	if err != nil {
+		log.Error("hotstuff: not proposing, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	piggybacked := e.previousPrepareQC
 	e.previousPrepareQC = nil
 
@@ -264,8 +268,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	e.roundState.EnterVoting()
 
 	// Leader self-votes (GossipSub doesn't deliver back to sender).
-	leaderSig := e.secretKey.Sign(e.voteSigningMessage(view, blockHash))
-	if e.voteCollector != nil {
+	if leaderSig, err := e.signLocked(e.voteSigningMessage(view, blockHash)); err == nil && e.voteCollector != nil {
 		_ = e.voteCollector.AddVote(e.myIndex, leaderSig)
 	}
 
@@ -1063,7 +1066,11 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 
 	// Send CommitVote (Round 2).
 	commitMsg := e.commitSigningMessage(view, pqc.BlockHash)
-	commitSig := e.secretKey.Sign(commitMsg)
+	commitSig, err := e.signLocked(commitMsg)
+	if err != nil {
+		log.Error("hotstuff: not sending CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	leader := e.LeaderForView(view, e.validatorSet())
 
 	commitVote := &CommitVote{
@@ -1102,7 +1109,11 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 	}
 	leader := e.LeaderForView(view, e.validatorSet())
 	voteMsg := e.voteSigningMessage(view, blockHash)
-	voteSig := e.secretKey.Sign(voteMsg)
+	voteSig, err := e.signLocked(voteMsg)
+	if err != nil {
+		log.Error("hotstuff: not sending vote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 
 	vote := &Vote{
 		View:      view,
