@@ -209,6 +209,9 @@ func TestAM50StagedRecordKeepsItsEpoch(t *testing.T) {
 	if epoch, _, _, ok := em.StagedEpochInfo(); !ok || epoch != 4 {
 		t.Fatalf("staged record epoch %d, want 4", epoch)
 	}
+	if _, ok := em.ExactValidatorSetForView(41); ok {
+		t.Fatal("a set staged for epoch 4 is exact while epoch 3 is next")
+	}
 	if em.AdvanceEpoch(31) {
 		t.Fatal("a set staged for epoch 4 was activated at epoch 3")
 	}
