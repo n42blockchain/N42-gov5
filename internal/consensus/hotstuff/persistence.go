@@ -114,6 +114,21 @@ type ConsensusState struct {
 	SealReservedView ViewNumber
 	SealReservedHash types.Hash
 
+	// UnverifiedLock* and UnverifiedCommit* are the AM50 "unverified at
+	// restore" marks: the LockedQC (and the LastCommittedQC, AM50 7a) this
+	// record holds could not be CHECKED at a restart (its validator set was
+	// not known exactly, AM50-1c (i)). A mark counts only while it names the
+	// QC of this same record (view and block hash); a higher QC replaces it.
+	// It is kept in the record of the QC it names, so a second restart does
+	// not forget it and trust the QC unverified (design lesson 2). Optional
+	// trailing slot after the seal reservation, u32-length-prefixed: length
+	// 0 (none) or n*41 bytes of kind(1) + view(8) + hash(32), kind 1 = the
+	// lock, 2 = the committed QC. Older decoders ignore it.
+	UnverifiedLockView   ViewNumber
+	UnverifiedLockHash   types.Hash
+	UnverifiedCommitView ViewNumber
+	UnverifiedCommitHash types.Hash
+
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
 	VoteEpoch *voteEpochSnapshot
@@ -199,17 +214,26 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	}
 	// The seal reservation follows entry_qc, so a record carrying one
 	// writes the entry section and the entry_qc length (possibly zero) too.
+	// The AM50 marks follow the seal reservation slot (possibly empty).
 	reserved := state.SealReservedView != 0
-	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil || reserved
-	writeQC := qcBytes != nil || reserved
+	marks := encodeRestoreMarks(state)
+	writeSeal := reserved || marks != nil
+	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil || writeSeal
+	writeQC := qcBytes != nil || writeSeal
 	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
 	if entrySection {
 		size += 4 + len(tcBytes) + 4 + len(jcBytes)
 		if writeQC {
 			size += 4 + len(qcBytes)
 		}
+		if writeSeal {
+			size += 4
+		}
 		if reserved {
-			size += 4 + sealReservationLen
+			size += sealReservationLen
+		}
+		if marks != nil {
+			size += 4 + len(marks)
 		}
 	}
 	buf := make([]byte, size)
@@ -252,12 +276,21 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			pos += 4
 			pos += copy(buf[pos:], qcBytes)
 		}
-		if reserved {
+		switch {
+		case reserved:
 			binary.LittleEndian.PutUint32(buf[pos:], sealReservationLen)
 			pos += 4
 			binary.LittleEndian.PutUint64(buf[pos:], state.SealReservedView)
 			pos += 8
-			copy(buf[pos:], state.SealReservedHash[:])
+			pos += copy(buf[pos:], state.SealReservedHash[:])
+		case writeSeal:
+			binary.LittleEndian.PutUint32(buf[pos:], 0)
+			pos += 4
+		}
+		if marks != nil {
+			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(marks)))
+			pos += 4
+			copy(buf[pos:], marks)
 		}
 	}
 
@@ -364,7 +397,82 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	if err := mergeQCMonotonic(&merged.LastCommittedQC, prev.LastCommittedQC, "last committed"); err != nil {
 		return nil, err
 	}
+	// AM50: a mark survives the merge whenever it names the QC the merged
+	// record keeps, from either side. A stale write therefore never drops
+	// the mark of the lock it keeps (the safe direction: at worst a verified
+	// lock is checked again at the next restart); a higher QC drops it.
+	merged.UnverifiedLockView, merged.UnverifiedLockHash = mergeRestoreMark(&merged.LockedQC,
+		state.UnverifiedLockView, state.UnverifiedLockHash, prev.UnverifiedLockView, prev.UnverifiedLockHash)
+	merged.UnverifiedCommitView, merged.UnverifiedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
+		state.UnverifiedCommitView, state.UnverifiedCommitHash, prev.UnverifiedCommitView, prev.UnverifiedCommitHash)
 	return &merged, nil
+}
+
+// mergeRestoreMark returns the AM50 mark (a or b) that names qc, or none.
+func mergeRestoreMark(qc *QuorumCertificate, aView ViewNumber, aHash types.Hash, bView ViewNumber, bHash types.Hash) (ViewNumber, types.Hash) {
+	switch {
+	case restoreMarkNames(aView, aHash, qc):
+		return aView, aHash
+	case restoreMarkNames(bView, bHash, qc):
+		return bView, bHash
+	}
+	return 0, types.Hash{}
+}
+
+// restoreMarkNames reports whether the mark (view, hash) names qc.
+func restoreMarkNames(view ViewNumber, hash types.Hash, qc *QuorumCertificate) bool {
+	return view != 0 && qc != nil && qc.View == view && qc.BlockHash == hash
+}
+
+const (
+	restoreMarkKindLock   = 1
+	restoreMarkKindCommit = 2
+	restoreMarkLen        = 1 + 8 + 32
+)
+
+// encodeRestoreMarks encodes the AM50 marks that name a QC of state, or
+// nil when there is none. A mark that names no QC of the record is not
+// written.
+func encodeRestoreMarks(state *ConsensusState) []byte {
+	var out []byte
+	put := func(kind byte, view ViewNumber, hash types.Hash) {
+		var e [restoreMarkLen]byte
+		e[0] = kind
+		binary.LittleEndian.PutUint64(e[1:], view)
+		copy(e[9:], hash[:])
+		out = append(out, e[:]...)
+	}
+	if restoreMarkNames(state.UnverifiedLockView, state.UnverifiedLockHash, &state.LockedQC) {
+		put(restoreMarkKindLock, state.UnverifiedLockView, state.UnverifiedLockHash)
+	}
+	if restoreMarkNames(state.UnverifiedCommitView, state.UnverifiedCommitHash, &state.LastCommittedQC) {
+		put(restoreMarkKindCommit, state.UnverifiedCommitView, state.UnverifiedCommitHash)
+	}
+	return out
+}
+
+// decodeRestoreMarks reads the AM50 marks slot into st. Each kind at most
+// once, a non-zero view; anything else is corruption.
+func decodeRestoreMarks(st *ConsensusState, b []byte) error {
+	if len(b)%restoreMarkLen != 0 || len(b) > 2*restoreMarkLen {
+		return fmt.Errorf("hotstuff state corrupted: restore_marks of %d bytes", len(b))
+	}
+	for ; len(b) > 0; b = b[restoreMarkLen:] {
+		view := binary.LittleEndian.Uint64(b[1:])
+		var hash types.Hash
+		copy(hash[:], b[9:restoreMarkLen])
+		switch {
+		case view == 0:
+			return fmt.Errorf("hotstuff state corrupted: restore mark at view 0")
+		case b[0] == restoreMarkKindLock && st.UnverifiedLockView == 0:
+			st.UnverifiedLockView, st.UnverifiedLockHash = view, hash
+		case b[0] == restoreMarkKindCommit && st.UnverifiedCommitView == 0:
+			st.UnverifiedCommitView, st.UnverifiedCommitHash = view, hash
+		default:
+			return fmt.Errorf("hotstuff state corrupted: restore mark kind %d", b[0])
+		}
+	}
+	return nil
 }
 
 func mergeVoteCommitment(dstView *ViewNumber, dstHash *types.Hash, prevView ViewNumber, prevHash types.Hash, round string) error {
@@ -516,7 +624,7 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 			// Optional seal reservation slot, after entry_qc; bytes after
 			// it are a later version's fields, ignored as above.
 			if afterQC < len(val) {
-				res, _, err := readLenPrefixed(val, afterQC, "seal_reservation")
+				res, afterSeal, err := readLenPrefixed(val, afterQC, "seal_reservation")
 				if err != nil {
 					return nil, err
 				}
@@ -527,6 +635,17 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 					copy(st.SealReservedHash[:], res[8:])
 				default:
 					return nil, fmt.Errorf("hotstuff state corrupted: seal_reservation of %d bytes", len(res))
+				}
+				// Optional AM50 marks, after the seal reservation; bytes
+				// after them are a later version's fields, ignored as above.
+				if afterSeal < len(val) {
+					marks, _, err := readLenPrefixed(val, afterSeal, "restore_marks")
+					if err != nil {
+						return nil, err
+					}
+					if err := decodeRestoreMarks(st, marks); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
