@@ -303,7 +303,7 @@ func run(o options) (err error) {
 		return err
 	}
 	done = true
-	o.out.Write(rep.Bytes())
+	fmt.Fprint(o.out, rep.String())
 	fmt.Fprintf(o.out, "output          : %s (marker %s)\n", final.dstRoot, markerName)
 	return nil
 }
