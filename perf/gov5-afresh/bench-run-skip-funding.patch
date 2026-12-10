@@ -1,0 +1,11 @@
+--- /data/blockchain/scripts-qs/bench-run.sh	2026-11-23 22:03:54.195997233 -0500
++++ bench-run.sh	2026-12-10 09:17:02.465711964 -0500
+@@ -256,7 +256,7 @@
+     while (( SECONDS < deadline )); do
+       if [[ -n ${QS_FLOOD_PRESIGN_DIR:-} ]]; then
+         # S98: presign runs in parallel; funding done ("funded after") is enough to start the next generator.
+-        grep -qE '^(funded after|waiting for barrier|flooding )' "$fout" 2>/dev/null && break
++        grep -qE '^(funded after|skipping funding|waiting for barrier|flooding )' "$fout" 2>/dev/null && break
+       else
+         grep -qE '^(waiting for barrier|flooding )' "$fout" 2>/dev/null && break
+       fi
