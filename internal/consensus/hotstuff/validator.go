@@ -586,6 +586,36 @@ func (em *EpochManager) ValidatorSetForView(view uint64) *ValidatorSet {
 	return em.currentSet
 }
 
+// ExactValidatorSetForView returns the validator set of view when this
+// manager knows it exactly (AM50-1c (i)), and ok=false otherwise. Exact
+// means one of:
+//   - fixed membership: a pinned set (SetFixedSet, profile 1) or epochs
+//     disabled (a single static set);
+//   - the epoch in which the current set took effect (setSinceEpoch): the
+//     genesis set for epoch 0, a set activated from a staged (committed)
+//     change, or a persisted active-epoch record, which is only written
+//     when a set changes;
+//   - the next epoch when a set is staged for it.
+//
+// A set carried forward across an epoch boundary on the assumption that
+// nothing changed (an epoch above setSinceEpoch with nothing staged for
+// it), an older epoch, or anything further ahead is not exact: a check
+// against it is not authoritative. Unlike ValidatorSetForView this never
+// falls back to the current set.
+func (em *EpochManager) ExactValidatorSetForView(view uint64) (*ValidatorSet, bool) {
+	if em.fixedSet || em.epochLength == 0 {
+		return em.currentSet, em.currentSet != nil
+	}
+	epoch := em.EpochForView(view)
+	if epoch == em.setSinceEpoch && epoch <= em.currentEpoch && em.currentSet != nil {
+		return em.currentSet, true
+	}
+	if em.nextSet != nil && epoch == em.currentEpoch+1 {
+		return em.nextSet, true
+	}
+	return nil, false
+}
+
 // StageNextEpoch stages a new validator set for the next epoch.
 // A pinned set (SetFixedSet) refuses it.
 func (em *EpochManager) StageNextEpoch(validators []ValidatorInfo, faultTolerance uint32) {
