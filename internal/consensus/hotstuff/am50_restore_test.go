@@ -594,3 +594,60 @@ func memdbWith(t *testing.T, st *ConsensusState) kv.RwDB {
 	saveState(t, db, st)
 	return db
 }
+
+// Review F7: a profile-1 start refused for a restore mark leaves both
+// stores as they were (the guard runs before openVoteStore merges the vote
+// store into chaindata).
+func TestAM50Profile1MarkRefusalLeavesBothStores(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for _, where := range []string{"vote store", "chaindata"} {
+		t.Run(where, func(t *testing.T) {
+			db := memdb.NewTestDB(t)
+			path := filepath.Join(t.TempDir(), "hotstuff-votes")
+			for i := 0; i < 2; i++ {
+				s, err := p1StartServiceVS(t, p1StartHotStuff(t, setup, false), db, path, true)
+				if err != nil {
+					t.Fatalf("clean start %d: %v", i, err)
+				}
+				s.Stop()
+			}
+			mark := func(tx kv.RwTx) error {
+				st, err := LoadConsensusState(tx)
+				if err != nil {
+					return err
+				}
+				st.UnverifiedLockView, st.UnverifiedLockHash = st.LockedQC.View, st.LockedQC.BlockHash
+				if st.LockedQC.View == 0 { // name a QC so the mark is written
+					h := types.Hash{0x7f}
+					st.LockedQC = p1QC(t, setup.keys, setup.vs, 3, h, H2V4VoteSigningMessage(p1TestIdentity, 3, h), 0, 1, 2)
+					st.UnverifiedLockView, st.UnverifiedLockHash = 3, h
+				}
+				return SaveConsensusState(tx, st)
+			}
+			vdb := openTestVoteStore(t, path)
+			if where == "vote store" {
+				if err := vdb.Update(context.Background(), mark); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := db.Update(context.Background(), mark); err != nil {
+				t.Fatal(err)
+			}
+			voteBefore := hotstuffStateDump(t, vdb)
+			vdb.Close()
+			mainBefore := hotstuffStateDump(t, db)
+
+			_, err := p1StartServiceVS(t, p1StartHotStuff(t, setup, false), db, path, true)
+			if !errors.Is(err, ErrProfile1UnverifiedMark) {
+				t.Fatalf("Start = %v, want ErrProfile1UnverifiedMark", err)
+			}
+			if !sameDump(mainBefore, hotstuffStateDump(t, db)) {
+				t.Fatal("refused start changed chaindata")
+			}
+			vdb = openTestVoteStore(t, path)
+			defer vdb.Close()
+			if !sameDump(voteBefore, hotstuffStateDump(t, vdb)) {
+				t.Fatal("refused start changed the vote store")
+			}
+		})
+	}
+}

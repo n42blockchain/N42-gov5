@@ -273,6 +273,20 @@ func (s *Service) openVoteStore() (retErr error) {
 	if err = db.View(s.ctx, func(tx kv.Tx) error { return s.profile1CheckStoredEpochs("vote store", tx) }); err != nil {
 		return err
 	}
+	// AM50 item 7 / review F7: likewise a profile-1 restore mark in either
+	// record refuses the start before the merge writes chaindata.
+	if err = s.profile1CheckRestoreMarks("vote store", journal); err != nil {
+		return err
+	}
+	if err = s.db.View(s.ctx, func(tx kv.Tx) error {
+		main, e := LoadConsensusState(tx)
+		if e != nil {
+			return e
+		}
+		return s.profile1CheckRestoreMarks("chaindata", main)
+	}); err != nil {
+		return err
+	}
 	if len(binding) == 0 {
 		if marked || bindingPresent || journal != nil || epochs.Active != nil || epochs.Staged != nil {
 			return fmt.Errorf("independent vote store identity missing")
@@ -311,6 +325,21 @@ func (s *Service) openVoteStore() (retErr error) {
 		}
 	}
 	s.voteDB = db
+	return nil
+}
+
+// profile1CheckRestoreMarks refuses a profile-1 record that carries an AM50
+// unverified-at-restore mark (planRestartLocked's guard, run before any
+// store is written). nil on other chains and for a missing record.
+func (s *Service) profile1CheckRestoreMarks(store string, st *ConsensusState) error {
+	ce := s.engine.Engine()
+	if ce == nil || st == nil || ce.profile1SetSafe() == nil {
+		return nil
+	}
+	if st.UnverifiedLockView != 0 || st.UnverifiedCommitView != 0 {
+		return fmt.Errorf("%w: %s record, lock mark view %d, committed mark view %d",
+			ErrProfile1UnverifiedMark, store, st.UnverifiedLockView, st.UnverifiedCommitView)
+	}
 	return nil
 }
 
