@@ -418,6 +418,14 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	return &merged, nil
 }
 
+// CommittedQCMarked reports whether the record's LastCommittedQC carries an
+// AM50 unverified mark (7a) or the failed mark (review F3): such a QC is not
+// held, so no server may offer it (commit_qc/1, review F4).
+func (st *ConsensusState) CommittedQCMarked() bool {
+	return restoreMarkNames(st.UnverifiedCommitView, st.UnverifiedCommitHash, &st.LastCommittedQC) ||
+		restoreMarkNames(st.FailedCommitView, st.FailedCommitHash, &st.LastCommittedQC)
+}
+
 // mergeRestoreMark returns the AM50 mark (a or b) that names qc, or none.
 func mergeRestoreMark(qc *QuorumCertificate, aView ViewNumber, aHash types.Hash, bView ViewNumber, bHash types.Hash) (ViewNumber, types.Hash) {
 	switch {
