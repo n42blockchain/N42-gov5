@@ -1093,10 +1093,29 @@ func (bc *BlockChain) repairCanonicalLinkageOnStartup() {
 			log.Warn("canonical repair: advanced stale header-head marker to committed block head",
 				"number", *headNum, "hash", fmt.Sprintf("%x", headHash[:8]))
 		}
+		// A snapshot-installed node holds headers only from HeadersFrom up; the
+		// walk must not look at (or write) the row below that floor.
+		// A malformed pivot marker must not abort the repair (and with it the
+		// HeadHeaderHash heal above): walk without a floor, as before the
+		// floor existed. On a snapshot datadir that may relink the row just
+		// below the window (harmless, RPC guards below headersFrom); the walk
+		// then stops at the first missing header.
+		bounds, _, berr := rawdb.ReadSnapshotBounds(tx)
+		if berr != nil {
+			log.Warn("canonical repair: snapshot pivot marker unreadable, repairing without the header floor", "err", berr)
+			bounds = rawdb.SnapshotBounds{}
+		}
 		num := *headNum
 		curHash := headHash
 		repaired, scanned := 0, 0
 		for num > 0 && scanned < canonicalRepairMaxScan {
+			// Note: a stale canonical row at HeadersFrom-1 written by an older
+			// build is deliberately left as is. It is harmless (RPC guards
+			// below headersFrom) and not worth a cleanup write here.
+			if bounds.IsSnapshot() && num <= bounds.HeadersFrom {
+				log.Info("canonical repair: reached snapshot header floor", "number", bounds.HeadersFrom)
+				break
+			}
 			hdr := rawdb.ReadHeader(tx, curHash, num)
 			if hdr == nil {
 				log.Error("canonical repair: header missing for canonical block, stopping",
