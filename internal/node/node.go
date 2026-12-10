@@ -1784,6 +1784,9 @@ func resolveN42ConsensusEngine(cfg *conf.Config, chainKv kv.RwDB) (consensus.Eng
 		return apos.New(cfg.ChainCfg.Apos, chainKv, cfg.ChainCfg), nil
 	case params.HotStuffConsensus:
 		hs := hotstuff.New(cfg.ChainCfg.HotStuff, cfg.ChainCfg)
+		// AM50: the datadir holds the restore-failure marker, which refuses
+		// the engine build (InitEngine) and the service start.
+		hs.SetDataDir(cfg.NodeCfg.DataDir)
 		// Every node executes blocks, so the reward function (B6) belongs to
 		// the engine from construction, not to the mining path: a node
 		// without a validator key would otherwise refuse every block.

@@ -149,7 +149,8 @@ func TestService_RecoverState(t *testing.T) {
 		t.Fatalf("expected engine view restored to %d, got %d", ahead.View, h.Engine().CurrentView())
 	}
 
-	// Corrupted: LockedQC.View > state.View must be rejected (logged, not
+	// Corrupted: a LockedQC above state.View that does not verify against
+	// its exactly known validator set must be rejected (AM48 1.5b, not
 	// applied) rather than panicking.
 	s2, h2 := newTestServiceWithDB(t, setup)
 	corrupted := &ConsensusState{

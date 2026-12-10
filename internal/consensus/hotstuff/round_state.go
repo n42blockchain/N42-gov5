@@ -108,6 +108,14 @@ func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 	rs.consecutiveTimeouts = 0
 }
 
+// DropLastCommittedQC forgets the last committed QC (back to genesis): the
+// AM50 runtime re-check found it FAILS against its exact set (review F3), so
+// it must not stay installed, be persisted as a lock, or keep a valid later
+// commit QC from replacing it.
+func (rs *RoundState) DropLastCommittedQC() {
+	rs.lastCommittedQC = GenesisQC()
+}
+
 // AdvanceView advances to a new view, resetting the phase.
 // Enforces monotonicity: the view can only move forward.
 func (rs *RoundState) AdvanceView(newView ViewNumber) {

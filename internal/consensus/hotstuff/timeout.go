@@ -73,7 +73,11 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			return err
 		}
 		message := e.timeoutSigningMessage(view)
-		signature := e.secretKey.Sign(message)
+		signature, err := e.signLocked(message)
+		if err != nil {
+			log.Error("hotstuff: not re-sending Timeout, signing is latched (AM50)", "view", view, "err", err)
+			return nil
+		}
 		timeoutMsg := &TimeoutMessage{
 			View:      view,
 			HighQC:    e.roundState.LockedQC().Clone(),
@@ -163,7 +167,11 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	}
 
 	message := e.timeoutSigningMessage(view)
-	signature := e.secretKey.Sign(message)
+	signature, err := e.signLocked(message)
+	if err != nil {
+		log.Error("hotstuff: not sending Timeout, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 
 	timeoutMsg := &TimeoutMessage{
 		View:      view,
@@ -723,7 +731,11 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	// below, so from here the timer only paces its re-broadcasts, at
 	// now + base_eff, never anchored (ruling on gap 2).
 	e.rearmBase(targetView)
-	ownSignature := e.secretKey.Sign(e.timeoutSigningMessage(targetView))
+	ownSignature, err := e.signLocked(e.timeoutSigningMessage(targetView))
+	if err != nil {
+		log.Error("hotstuff: not sending Timeout, signing is latched (AM50)", "view", targetView, "err", err)
+		return nil
+	}
 	ownTimeout := &TimeoutMessage{
 		View:      targetView,
 		HighQC:    e.roundState.LockedQC().Clone(),
@@ -804,6 +816,16 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 	currentView := e.roundState.CurrentView()
 
 	if decide.View < currentView {
+		// AM50 3a, design lesson 3: a Decide for the block of a lock kept
+		// unverified at restore always arrives stale (the restart entered
+		// L.view + 1); the re-check still fires on it.
+		if e.lockMark.isSet() && decide.BlockHash == e.lockMark.hash ||
+			e.commitMark.isSet() && decide.BlockHash == e.commitMark.hash {
+			e.recheckRestoreMarksLocked()
+			if e.restoreHalt != nil {
+				return e.restoreHalt
+			}
+		}
 		return e.adoptLateDecideQC(decide)
 	}
 
@@ -950,7 +972,11 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 				"view", nextView)
 			return nil
 		}
-		nvSig := e.secretKey.Sign(e.newViewSigningMessage(nextView))
+		nvSig, err := e.signLocked(e.newViewSigningMessage(nextView))
+		if err != nil {
+			log.Error("hotstuff: not sending NewView, signing is latched (AM50)", "view", nextView, "err", err)
+			return nil
+		}
 		newView := &NewViewMsg{
 			View:        nextView,
 			TimeoutCert: *tc,

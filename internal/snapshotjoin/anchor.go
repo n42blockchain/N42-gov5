@@ -310,7 +310,10 @@ func FindAnchor(tx kv.Tx, id *Identity, pivot uint64, pivotHash types.Hash, dept
 		return nil, fmt.Errorf("pivot %d %x is not canonical (canonical %x): it lost to a sibling", pivot, pivotHash, canonical)
 	}
 	var candidates []*hotstuff.QuorumCertificate
-	if st, err := hotstuff.LoadConsensusState(tx); err == nil && st != nil && st.LastCommittedQC.View > 0 {
+	// A committed QC the record marks unverified (AM50 7a) or failed (AM48
+	// 1.5b) is not held and is no anchor candidate (review F4).
+	if st, err := hotstuff.LoadConsensusState(tx); err == nil && st != nil && st.LastCommittedQC.View > 0 &&
+		!st.CommittedQCMarked() {
 		qc := st.LastCommittedQC.Clone()
 		candidates = append(candidates, &qc)
 	}
