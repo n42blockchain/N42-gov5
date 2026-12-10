@@ -230,3 +230,103 @@ func TestAM50LatchStopsTheEventLoopEntries(t *testing.T) {
 		t.Fatalf("OnTimeout: %v", err)
 	}
 }
+
+// The leader's own CommitVote, both the immediate path (block already
+// durable when the PrepareQC forms, voting.go tryFormPrepareQC) and the held
+// path (released on the durable import, castLeaderSelfCommitVote).
+func TestAM50LatchGatesLeaderSelfCommitVote(t *testing.T) {
+	for _, latched := range []bool{false, true} {
+		t.Run(fmt.Sprint("immediate/latched=", latched), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			const view ViewNumber = 5
+			block, parent := types.Hash{0x62}, types.Hash{0x60}
+			e, out := p1LeaderAt(t, setup, view, 1)
+			p1Event(t, e, EventBlockImported, block, parent)
+			p1LockOnParent(t, setup, e, parent)
+			p1NoteOwnSeal(e, block, view)
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
+				t.Fatal(err)
+			}
+			drainOutputs(out)
+			e.mu.Lock()
+			if latched {
+				am50Latch(e)
+			}
+			for i := 0; i < int(setup.vs.Len()) && e.prepareQC == nil; i++ {
+				if ValidatorIndex(i) == e.myIndex {
+					continue
+				}
+				v := &Vote{View: view, BlockHash: block, Voter: ValidatorIndex(i),
+					Signature: setup.keys[i].Sign(e.voteSigningMessage(view, block)).Marshal()}
+				if err := e.processVote(v, msgTiming{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			formed := e.prepareQC != nil
+			n := 0
+			if e.commitCollector != nil {
+				n = e.commitCollector.VoteCount()
+			}
+			e.mu.Unlock()
+			if !formed {
+				t.Fatal("no PrepareQC")
+			}
+			if (n > 0) == latched {
+				t.Fatalf("latched %v: %d self commit votes", latched, n)
+			}
+		})
+		t.Run(fmt.Sprint("held/latched=", latched), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			const view ViewNumber = 5
+			block := types.Hash{0x61}
+			e, _, _ := v131LeaderWithPrepareQC(t, setup, view, block)
+			e.mu.Lock()
+			held := e.pendingCommitQC
+			e.pendingCommitQC = nil
+			if held == nil {
+				e.mu.Unlock()
+				t.Fatal("leader CommitVote not held")
+			}
+			if latched {
+				am50Latch(e)
+			}
+			if err := e.castLeaderSelfCommitVote(held); err != nil {
+				t.Fatal(err)
+			}
+			n := e.commitCollector.VoteCount()
+			e.mu.Unlock()
+			if (n > 0) == latched {
+				t.Fatalf("latched %v: %d self commit votes", latched, n)
+			}
+		})
+	}
+}
+
+// The f+1 future-Timeout join (handleFutureViewTimeout) signs its own
+// Timeout for the joined view.
+func TestAM50LatchGatesJoinTimeout(t *testing.T) {
+	for _, latched := range []bool{false, true} {
+		t.Run(fmt.Sprint("latched=", latched), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			e, out := newP1Engine(t, setup, 0)
+			drainOutputs(out)
+			e.mu.Lock()
+			if latched {
+				am50Latch(e)
+			}
+			for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
+				if err := e.processTimeout(tm); err != nil {
+					t.Fatal(err)
+				}
+			}
+			joined := e.roundState.CurrentView() == 5
+			e.mu.Unlock()
+			if !joined {
+				t.Fatal("no join")
+			}
+			if n := am50Sent(out, MsgTimeout); (n > 0) == latched {
+				t.Fatalf("latched %v: %d timeouts", latched, n)
+			}
+		})
+	}
+}
