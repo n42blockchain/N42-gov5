@@ -128,6 +128,14 @@ type ConsensusState struct {
 	UnverifiedLockHash   types.Hash
 	UnverifiedCommitView ViewNumber
 	UnverifiedCommitHash types.Hash
+	// FailedCommit* (kind 3) names a LastCommittedQC of this record that was
+	// CHECKED against its exact set and FAILED (AM48 1.5b, gov5 precondition:
+	// no C refusal). The QC stays in the record (the merge never lowers it)
+	// but is never installed in the round state again, at any restart and
+	// whatever the view (review F3). Not an AM50 "unverified" mark: the
+	// profile-1 mark guard does not count it.
+	FailedCommitView ViewNumber
+	FailedCommitHash types.Hash
 
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
@@ -405,6 +413,8 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 		state.UnverifiedLockView, state.UnverifiedLockHash, prev.UnverifiedLockView, prev.UnverifiedLockHash)
 	merged.UnverifiedCommitView, merged.UnverifiedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
 		state.UnverifiedCommitView, state.UnverifiedCommitHash, prev.UnverifiedCommitView, prev.UnverifiedCommitHash)
+	merged.FailedCommitView, merged.FailedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
+		state.FailedCommitView, state.FailedCommitHash, prev.FailedCommitView, prev.FailedCommitHash)
 	return &merged, nil
 }
 
@@ -427,6 +437,7 @@ func restoreMarkNames(view ViewNumber, hash types.Hash, qc *QuorumCertificate) b
 const (
 	restoreMarkKindLock   = 1
 	restoreMarkKindCommit = 2
+	restoreMarkKindFailed = 3
 	restoreMarkLen        = 1 + 8 + 32
 )
 
@@ -448,13 +459,16 @@ func encodeRestoreMarks(state *ConsensusState) []byte {
 	if restoreMarkNames(state.UnverifiedCommitView, state.UnverifiedCommitHash, &state.LastCommittedQC) {
 		put(restoreMarkKindCommit, state.UnverifiedCommitView, state.UnverifiedCommitHash)
 	}
+	if restoreMarkNames(state.FailedCommitView, state.FailedCommitHash, &state.LastCommittedQC) {
+		put(restoreMarkKindFailed, state.FailedCommitView, state.FailedCommitHash)
+	}
 	return out
 }
 
 // decodeRestoreMarks reads the AM50 marks slot into st. Each kind at most
 // once, a non-zero view; anything else is corruption.
 func decodeRestoreMarks(st *ConsensusState, b []byte) error {
-	if len(b)%restoreMarkLen != 0 || len(b) > 2*restoreMarkLen {
+	if len(b)%restoreMarkLen != 0 || len(b) > 3*restoreMarkLen {
 		return fmt.Errorf("hotstuff state corrupted: restore_marks of %d bytes", len(b))
 	}
 	for ; len(b) > 0; b = b[restoreMarkLen:] {
@@ -468,6 +482,8 @@ func decodeRestoreMarks(st *ConsensusState, b []byte) error {
 			st.UnverifiedLockView, st.UnverifiedLockHash = view, hash
 		case b[0] == restoreMarkKindCommit && st.UnverifiedCommitView == 0:
 			st.UnverifiedCommitView, st.UnverifiedCommitHash = view, hash
+		case b[0] == restoreMarkKindFailed && st.FailedCommitView == 0:
+			st.FailedCommitView, st.FailedCommitHash = view, hash
 		default:
 			return fmt.Errorf("hotstuff state corrupted: restore mark kind %d", b[0])
 		}

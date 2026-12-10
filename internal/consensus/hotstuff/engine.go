@@ -294,6 +294,9 @@ type ConsensusEngine struct {
 	// guarded by e.mu.
 	lockMark        restoreMark
 	commitMark      restoreMark
+	// failedCommit names a committed QC that FAILED its check (review F3):
+	// never installed, persisted as the kind-3 mark of the record holding it.
+	failedCommit restoreMark
 	restoreHalt     error
 	restoreFailSink func(reason string) error
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
@@ -506,6 +509,12 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
+	}
+	// Review F3: the record on disk may still hold a failed C (the merge
+	// never lowers it); its kind-3 mark rides every write so the merge keeps
+	// it with that C.
+	if e.failedCommit.isSet() {
+		state.FailedCommitView, state.FailedCommitHash = e.failedCommit.view, e.failedCommit.hash
 	}
 	return state
 }

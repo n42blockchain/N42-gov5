@@ -2069,7 +2069,7 @@ func (s *Service) recoverState() error {
 	}
 	currentView := ce.CurrentView()
 	if !noJournal || state.View > currentView {
-		ce.RestoreState(state.View, state.LockedQC, state.LastCommittedQC, state.ConsecutiveTimeouts)
+		ce.RestoreState(state.View, state.LockedQC, committedQCToInstall(state, plan), state.ConsecutiveTimeouts)
 		log.Info("hotstuff: engine restored to persisted state", "view", state.View)
 	}
 	ce.ApplyRestartPlan(plan)
@@ -2164,6 +2164,10 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 	}
 	if m := plan.commitMark; m.isSet() && !m.failed && (state.UnverifiedCommitView != m.view || state.UnverifiedCommitHash != m.hash) {
 		state.UnverifiedCommitView, state.UnverifiedCommitHash = m.view, m.hash
+		changed = true
+	}
+	if m := plan.commitMark; m.failed && (state.FailedCommitView != m.view || state.FailedCommitHash != m.hash) {
+		state.FailedCommitView, state.FailedCommitHash = m.view, m.hash
 		changed = true
 	}
 	if !changed || s.db == nil {

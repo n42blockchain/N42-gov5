@@ -192,7 +192,15 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 
 	committed := &st.LastCommittedQC
 	commitMarked := restoreMarkNames(st.UnverifiedCommitView, st.UnverifiedCommitHash, committed)
-	if committed.View > v || commitMarked {
+	if restoreMarkNames(st.FailedCommitView, st.FailedCommitHash, committed) {
+		// Review F3: failed at an earlier start or at runtime. Never
+		// installed again, whatever the view; no re-check.
+		plan.commitMark = markOf(committed)
+		plan.commitMark.failed = true
+		metricAM48CommitFallback.Inc()
+		log.Error("hotstuff: AM48 1.5b committed QC that FAILED its check earlier is not installed",
+			"committedView", committed.View, "block", committed.BlockHash, "persistedView", v)
+	} else if committed.View > v || commitMarked {
 		if vs, exact := e.exactSetForViewLocked(committed.View); !exact {
 			plan.commitMark = markOf(committed)
 			metricAM50Marked.Inc()
@@ -203,7 +211,8 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
 			// AM48 1.5b, gov5 precondition: no refusal for C until a
 			// pin-written C.view > V case re-verifies (still OPEN). Fall
-			// back to the persisted view for this term.
+			// back to the persisted view for this term. The failed C is
+			// not installed (recoverState, review F3).
 			plan.commitMark = markOf(committed)
 			plan.commitMark.failed = true
 			metricAM48CommitFallback.Inc()
@@ -233,9 +242,25 @@ func (e *ConsensusEngine) applyRestartPlanLocked(plan restartPlan) {
 	if plan.lockMark.names(e.roundState.LockedQC()) {
 		e.lockMark = plan.lockMark
 	}
+	if plan.commitMark.failed {
+		// Review F3: the failed C was not installed (recoverState); only
+		// its mark is kept, for the record that still holds it.
+		e.failedCommit = plan.commitMark
+		return
+	}
 	if plan.commitMark.names(e.roundState.LastCommittedQC()) {
 		e.commitMark = plan.commitMark
 	}
+}
+
+// committedQCToInstall is the LastCommittedQC recoverState installs for
+// plan: never a C that failed its check (review F3), which is replaced by
+// none (genesis) -- there is no earlier verified C in the record.
+func committedQCToInstall(st *ConsensusState, plan restartPlan) QuorumCertificate {
+	if plan.commitMark.failed {
+		return GenesisQC()
+	}
+	return st.LastCommittedQC
 }
 
 // ApplyRestartPlan is applyRestartPlanLocked under the engine lock.
@@ -303,11 +328,16 @@ func (e *ConsensusEngine) recheckRestoreMarksLocked() {
 		case !e.commitMark.failed:
 			if vs, exact := e.exactSetForViewLocked(committed.View); exact {
 				if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
-					// No C refusal in gov5 (1.5b precondition open): keep it
-					// out of production, never re-check, do not stop.
-					e.commitMark.failed = true
+					// No C refusal in gov5 (1.5b precondition open), no
+					// stop: the failed C is uninstalled (review F3), so it
+					// is never a header QC, a persisted lock, or a floor a
+					// valid later commit QC cannot pass.
+					e.failedCommit = e.commitMark
+					e.failedCommit.failed = true
+					e.commitMark = restoreMark{}
+					e.roundState.DropLastCommittedQC()
 					metricAM48CommitFallback.Inc()
-					log.Error("hotstuff: AM50 7a committed QC marked at restore FAILS its re-check; kept out of production",
+					log.Error("hotstuff: AM50 7a committed QC marked at restore FAILS its re-check; uninstalled",
 						"committedView", committed.View, "block", committed.BlockHash, "err", err)
 					return
 				}

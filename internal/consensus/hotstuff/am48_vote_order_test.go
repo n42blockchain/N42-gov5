@@ -530,9 +530,22 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					if got := am48LoadRecord(t, db); got.View != wantView {
 						t.Fatalf("journalled view %d, want %d", got.View, wantView)
 					}
-					if lockMarked, committedMarked := n.e.RestoreMarks(); lockMarked ||
-						committedMarked != (row.Name == "restart_committed_above_view_unverifiable") {
+					if lockMarked, committedMarked := n.e.RestoreMarks(); lockMarked || committedMarked {
 						t.Fatalf("restore marks lock %v committed %v", lockMarked, committedMarked)
+					}
+					if row.Name == "restart_committed_above_view_unverifiable" {
+						// gov5 column: the forged C fails against its exact set.
+						// It is not installed and the record names it failed
+						// (review F3), so no later restart trusts it.
+						n.e.mu.Lock()
+						installed, failed := n.e.roundState.LastCommittedQC().View, n.e.failedCommit
+						n.e.mu.Unlock()
+						if installed != 0 || !failed.isSet() {
+							t.Fatalf("failed C installed at view %d, failed mark %+v", installed, failed)
+						}
+						if got := am48LoadRecord(t, db); got.FailedCommitView != failed.view {
+							t.Fatalf("failed mark not journalled: %d", got.FailedCommitView)
+						}
 					}
 				})
 			}
