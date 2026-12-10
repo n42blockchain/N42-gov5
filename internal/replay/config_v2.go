@@ -139,6 +139,12 @@ type ConfigV2 struct {
 	// committed so that header(H+1) and its CommitQC anchor the bundle. The
 	// target's head becomes H+1.
 	Profile1TailBundle string
+
+	// WriteBlockWitness writes each block's execution witness (state-read
+	// stream) to the BlockWitness table. Off by default: the table is about
+	// half of a replayed target and only the archive tools (n42-ancient,
+	// n42-ancient-seal) read it.
+	WriteBlockWitness bool
 }
 
 // DefaultConfigV2 returns a ConfigV2 with sensible defaults.

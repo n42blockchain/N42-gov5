@@ -323,7 +323,7 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 	}
 	e.stats.FromBlock = e.cfg.FromBlock
 	e.stats.ToBlock = e.cfg.ToBlock
-	e.log.Info("replay-v2 starting", "from", e.cfg.FromBlock, "to", e.cfg.ToBlock)
+	e.log.Info("replay-v2 starting", "from", e.cfg.FromBlock, "to", e.cfg.ToBlock, "blockWitness", e.cfg.WriteBlockWitness)
 
 	// Check for resume point in target DB. Use a dedicated key to track the
 	// SOURCE chain height (not the new chain height, which includes gap-fill
@@ -1370,15 +1370,18 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				}
 				e.stats.GasUsedTotal.Add(usedGas)
 
-				// Save per-block execution witness (input data stream for mobile SDK).
-				var witnessKey [8]byte
-				binary.BigEndian.PutUint64(witnessKey[:], newBlockNum)
-				witnessData := e.witnessReader.Serialize()
-				if witnessData == nil {
-					witnessData = []byte{} // empty witness for blocks with no state access
-				}
-				if err := dstTx.Put(modules.BlockWitness, witnessKey[:], witnessData); err != nil {
-					return fmt.Errorf("write block witness %d: %w", newBlockNum, err)
+				// Save per-block execution witness (input data stream for mobile SDK)
+				// only when requested (Config.WriteBlockWitness).
+				if e.cfg.WriteBlockWitness {
+					var witnessKey [8]byte
+					binary.BigEndian.PutUint64(witnessKey[:], newBlockNum)
+					witnessData := e.witnessReader.Serialize()
+					if witnessData == nil {
+						witnessData = []byte{} // empty witness for blocks with no state access
+					}
+					if err := dstTx.Put(modules.BlockWitness, witnessKey[:], witnessData); err != nil {
+						return fmt.Errorf("write block witness %d: %w", newBlockNum, err)
+					}
 				}
 
 				parentHash = newBlk.Hash()
