@@ -56,6 +56,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,6 +83,9 @@ type options struct {
 }
 
 func main() {
+	// MDBX transactions are bound to the OS thread that began them; the copy
+	// runs its transactions on the main goroutine, so pin it to one thread.
+	runtime.LockOSThread()
 	src := flag.String("src", "", "source datadir (holding chaindata/) or chaindata dir (read-only, never written)")
 	dst := flag.String("dst", "", "destination dir (created; must not exist or be empty)")
 	flag.Parse()
@@ -452,6 +456,9 @@ func verify(src, dst *mdbx.Env, tables []tableInfo) ([]tableResult, error) {
 // scanTable streams every (key, value) of a table into a SHA-256, framing
 // each with its length so concatenation cannot alias.
 func scanTable(env *mdbx.Env, name string) (uint64, []byte, uint64, *mdbx.Stat, error) {
+	// Called from its own goroutine; keep its read transaction on one OS thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	txn, err := env.BeginTxn(nil, mdbx.Readonly)
 	if err != nil {
 		return 0, nil, 0, nil, err
