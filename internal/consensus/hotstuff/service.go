@@ -2191,8 +2191,23 @@ func (s *Service) restoreFailureSink(reason string) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	if err != nil {
+		// Review F6: without the marker the next start might re-mark the
+		// lock instead of refusing (the exact set may have been known only
+		// in memory). Keep the process down instead: exit non-zero now.
+		log.Error("hotstuff: AM50 failure marker could not be written; exiting so this node does not restart "+
+			"into the same state unrefused", "datadir", s.engine.DataDir(), "err", err)
+		restoreFatalExit(restoreFatalExitCode)
+	}
 	return err
 }
+
+// restoreFatalExitCode is the process exit status after a runtime AM50
+// latch whose failure marker could not be written (review F6).
+const restoreFatalExitCode = 70
+
+// restoreFatalExit ends the process; a variable so tests can observe it.
+var restoreFatalExit = os.Exit
 
 // appliedOnRecovery reports whether the block hash is executed locally: it
 // lies on the lineage of the QMDB applied marker (compared by hash at every

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -539,4 +540,57 @@ func TestAM50MarkedQCNotOfferedAsHeld(t *testing.T) {
 	if held() != n-1 {
 		t.Fatalf("a marked lock is still offered as held (%d of %d)", held(), n)
 	}
+}
+
+// Review F6: a runtime latch whose failure marker cannot be written (the
+// datadir is not writable) ends the process with a non-zero status.
+func TestAM50MarkerWriteFailureExitsTheProcess(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	st, _ := am50Record(t, setup, am50LockView(t, setup))
+	db := memdb.NewTestDB(t)
+	saveState(t, db, st)
+	// A datadir that is a regular file: the marker cannot be created in it.
+	notDir := filepath.Join(t.TempDir(), "datadir-is-a-file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exited := -1
+	prev := restoreFatalExit
+	restoreFatalExit = func(code int) { exited = code }
+	t.Cleanup(func() { restoreFatalExit = prev })
+
+	env, err := am50Start(t, setup, db, notDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Lock()
+	if err := env.e.epochManager.RestoreActiveSet(2, am50Bigger(t, setup), 2); err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Unlock()
+	if err := env.e.ProcessEvent(ConsensusEvent{Type: EventBlockRejected, Hash: types.Hash{0xee}}); !errors.Is(err, ErrRestoreLatched) {
+		t.Fatalf("event after the failed re-check: %v", err)
+	}
+	if exited != restoreFatalExitCode {
+		t.Fatalf("process exit %d, want %d", exited, restoreFatalExitCode)
+	}
+	// Control: with a writable datadir the process does not exit.
+	exited = -1
+	env, err = am50Start(t, setup, memdbWith(t, st), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Lock()
+	_ = env.e.epochManager.RestoreActiveSet(2, am50Bigger(t, setup), 2)
+	env.e.mu.Unlock()
+	_ = env.e.ProcessEvent(ConsensusEvent{Type: EventBlockRejected, Hash: types.Hash{0xee}})
+	if exited != -1 {
+		t.Fatalf("exited %d with a written marker", exited)
+	}
+}
+
+func memdbWith(t *testing.T, st *ConsensusState) kv.RwDB {
+	db := memdb.NewTestDB(t)
+	saveState(t, db, st)
+	return db
 }
