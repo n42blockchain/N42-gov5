@@ -89,6 +89,7 @@ var replayV2Command = &cli.Command{
 		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
 		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
 		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
+		&cli.BoolFlag{Name: "block-witness", Usage: "Write each block's execution witness (state-read stream) to the BlockWitness table; off by default (about half of a replayed target's size; only the archive tools n42-ancient/n42-ancient-seal read it)", Value: false},
 		&cli.BoolFlag{Name: "p1-extend", Usage: "profile 1: extend a reserve-mode target (replay-p1-genesis --funder-reserve) from its funded source head H to --to H': extension blocks after H pay the source rewards of H+1..H' and the --p1-extend-credits from the prelude funder, then H+1..H' replay; needs the same --p1-prelude flags; writes p1-extension-<H+1>-<H'>.json and p1-extensions.json into the target dir"},
 		&cli.StringSliceFlag{Name: "p1-extend-credits", Usage: "profile 1 with --p1-extend: alloc delta JSON of a probe (--p1-extend --p1-repair-out on a copy of the target) for the same range; repeatable"},
 		&cli.StringFlag{Name: "p1-probe-out", Usage: "profile 1 with --p1-extend and --p1-repair-out (a probe on a copy of the target): write the probe result (credit-set digest, transfer digest, new credits found, head hash after the range) to this file; required for a probe"},
@@ -112,6 +113,8 @@ func runReplayV2(cliCtx *cli.Context) error {
 	cfg := replay.DefaultConfigV2()
 	cfg.SourcePath = cliCtx.String("source")
 	cfg.TargetPath = cliCtx.String("target")
+	cfg.WriteBlockWitness = cliCtx.Bool("block-witness")
+	fmt.Printf("replay-v2: block witness table writes: %v (--block-witness)\n", cfg.WriteBlockWitness)
 
 	// Resolve chain config
 	chainName := cliCtx.String("chain")

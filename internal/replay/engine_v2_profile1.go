@@ -246,14 +246,16 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	}
 	e.stats.GasUsedTotal.Add(gasFigure)
 
-	var witnessKey [8]byte
-	binary.BigEndian.PutUint64(witnessKey[:], number)
-	witnessData := e.witnessReader.Serialize()
-	if witnessData == nil {
-		witnessData = []byte{}
-	}
-	if err := dstTx.Put(modules.BlockWitness, witnessKey[:], witnessData); err != nil {
-		return nil, fmt.Errorf("write block witness %d: %w", number, err)
+	if e.cfg.WriteBlockWitness {
+		var witnessKey [8]byte
+		binary.BigEndian.PutUint64(witnessKey[:], number)
+		witnessData := e.witnessReader.Serialize()
+		if witnessData == nil {
+			witnessData = []byte{}
+		}
+		if err := dstTx.Put(modules.BlockWitness, witnessKey[:], witnessData); err != nil {
+			return nil, fmt.Errorf("write block witness %d: %w", number, err)
+		}
 	}
 	return blk, nil
 }
