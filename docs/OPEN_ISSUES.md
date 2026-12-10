@@ -73,6 +73,10 @@ am48/proposal-copies as in the table above (disagreeing roots cancel the expecta
   the seal slot and rewrites the record without them, and an older binary rewriting the active-epoch record drops
   the activation tag (safe direction). A rollback to the pin followed by a re-upgrade with L <= V then trusts the
   lock unverified. Rollout: do not downgrade a node that logged an AM50 WARN/ERROR; re-check its lock first.
+  Review N3: the active record now holds the ACTIVATION epoch, so a pin restart with a persisted staged set can
+  hit the pin's own F2 bug (it stages the set for currentEpoch+1 and activates it one epoch early). Chaindata-only
+  pin nodes already have it. Rollout: do not roll a non-profile-1 epoch-chain node back to the pin while a staged
+  validator set is persisted.
 - **mobileverify signs with the validator BLS key outside the latch (review F9).** The mobileverify cohort
   signer (internal/node/node.go) is not gated by the AM50 latch. It is a non-consensus domain, so a latched node
   signing there has no consensus safety impact. Every consensus signing path and Seal are gated.
