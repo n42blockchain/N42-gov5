@@ -1095,9 +1095,15 @@ func (bc *BlockChain) repairCanonicalLinkageOnStartup() {
 		}
 		// A snapshot-installed node holds headers only from HeadersFrom up; the
 		// walk must not look at (or write) the row below that floor.
+		// A malformed pivot marker must not abort the repair (and with it the
+		// HeadHeaderHash heal above): walk without a floor, as before the
+		// floor existed. On a snapshot datadir that may relink the row just
+		// below the window (harmless, RPC guards below headersFrom); the walk
+		// then stops at the first missing header.
 		bounds, _, berr := rawdb.ReadSnapshotBounds(tx)
 		if berr != nil {
-			return berr
+			log.Warn("canonical repair: snapshot pivot marker unreadable, repairing without the header floor", "err", berr)
+			bounds = rawdb.SnapshotBounds{}
 		}
 		num := *headNum
 		curHash := headHash

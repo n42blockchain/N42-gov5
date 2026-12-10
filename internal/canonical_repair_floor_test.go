@@ -10,6 +10,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -82,4 +83,60 @@ func TestRepairCanonicalLinkageRelinksInsideSnapshotWindow(t *testing.T) {
 		require.Equal(t, hdrs[broken].Hash(), canonRow(t, fx.DB, broken), "run %d", run)
 		require.Equal(t, types.Hash{}, canonRow(t, fx.DB, bounds.HeadersFrom-1))
 	}
+}
+
+// The broken row is exactly the floor row HeadersFrom: it is re-linked from
+// header HeadersFrom+1, and nothing below the floor is read or written.
+func TestRepairCanonicalLinkageRelinksTheFloorRow(t *testing.T) {
+	fx := coreTNewChainFixture(t)
+	bc := fx.Chain
+	bounds, hdrs := buildSnapshotWindow(t, fx.DB, 1000)
+	require.NoError(t, fx.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteCanonicalHash(tx, types.Hash{0xde, 0xad}, bounds.HeadersFrom)
+	}))
+	for run := 0; run < 2; run++ {
+		bc.repairCanonicalLinkageOnStartup()
+		require.Equal(t, hdrs[bounds.HeadersFrom].Hash(), canonRow(t, fx.DB, bounds.HeadersFrom), "run %d", run)
+		require.Equal(t, types.Hash{}, canonRow(t, fx.DB, bounds.HeadersFrom-1), "run %d", run)
+	}
+}
+
+// A malformed snapshot pivot marker does not abort the repair: the stale
+// HeadHeaderHash is still healed and a broken row inside the window is
+// still re-linked (the walk then runs without a floor, as before the floor
+// existed, and stops at the first missing header below the window).
+func TestRepairCanonicalLinkageMalformedPivotMarker(t *testing.T) {
+	fx := coreTNewChainFixture(t)
+	bc := fx.Chain
+	bounds, hdrs := buildSnapshotWindow(t, fx.DB, 1000)
+	broken := bounds.HeadersFrom + 100
+	require.NoError(t, fx.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteCanonicalHash(tx, types.Hash{0xde, 0xad}, broken); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeadHeaderHash(tx, types.Hash{0x01}); err != nil {
+			return err
+		}
+		return tx.Put(modules.DatabaseInfo, []byte("SnapshotPivot"), []byte{1, 2, 3})
+	}))
+	_, _, err := func() (rawdb.SnapshotBounds, bool, error) {
+		var b rawdb.SnapshotBounds
+		var ok bool
+		var e error
+		require.NoError(t, fx.DB.View(context.Background(), func(tx kv.Tx) error {
+			b, ok, e = rawdb.ReadSnapshotBounds(tx)
+			return nil
+		}))
+		return b, ok, e
+	}()
+	require.Error(t, err, "setup: the pivot marker must be malformed")
+
+	bc.repairCanonicalLinkageOnStartup()
+	var head types.Hash
+	require.NoError(t, fx.DB.View(context.Background(), func(tx kv.Tx) error {
+		head = rawdb.ReadHeadHeaderHash(tx)
+		return nil
+	}))
+	require.Equal(t, hdrs[1000].Hash(), head, "HeadHeaderHash not healed")
+	require.Equal(t, hdrs[broken].Hash(), canonRow(t, fx.DB, broken))
 }
