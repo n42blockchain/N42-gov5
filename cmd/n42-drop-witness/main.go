@@ -15,7 +15,9 @@
 //     holds the source mdbx.dat open; the whole run reads the source through
 //     ONE read transaction, so the copy and the verify see the same snapshot
 //     even if a writer appeared after the holder check;
-//   - creates --dst fresh and refuses a non-empty one;
+//   - refuses a non-empty --dst and builds the output in a sibling work dir
+//     <dst>.drop-witness-partial (refusing if that exists from an earlier
+//     run); --dst itself is only created by the final rename, see below;
 //   - copies every named table of the source env row for row, except
 //     BlockWitness, which is created empty. The table list and every table's
 //     flags (DupSort, DupFixed, ...) are read from the source env itself,
@@ -29,7 +31,13 @@
 //     keys and values must be equal in source and destination (BlockWitness
 //     is expected to be empty), copied files must match in size and hash;
 //     it prints name, rows and destination bytes per table and the total
-//     destination size, and exits non-zero on any difference.
+//     destination size, and exits non-zero on any difference;
+//   - only after VERIFY OK: writes the completion marker DROP_WITNESS_OK
+//     (the same report, last line "VERIFY OK") into the work dir, then
+//     renames the work dir to --dst. On any failure the work dir is removed,
+//     so --dst never holds a partial copy. A run killed mid-way leaves only
+//     <dst>.drop-witness-partial, without a marker; delete it and rerun. An
+//     output without DROP_WITNESS_OK is not usable.
 //
 // AM41 safety: the source is never modified, and the consensus tables
 // (HotStuffState, the vote stores, QC and evidence tables) are copied
@@ -38,7 +46,7 @@
 // destination is indistinguishable from a copy of the source with one table
 // emptied. It deliberately does not touch internal/offlineguard.
 //
-// The tool never swaps directories. After a successful run the operator stops
+// The tool never swaps the source. After a successful run the operator stops
 // every process on the source, moves it aside, moves the destination in its
 // place and starts the node (see scripts/replay-drop-witness.sh).
 //
@@ -73,6 +81,25 @@ const witnessTable = "BlockWitness"
 // stored (reverse key, dupsort, integer key, dupfixed, integer dup, reverse
 // dup); the rest of the value txn.Flags returns is DBI state.
 const persistentDBIFlags = 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40
+
+// markerName is the completion marker written into the output root as the
+// last step before the rename; an output without it must not be used.
+const markerName = "DROP_WITNESS_OK"
+
+// partialSuffix names the work dir, a sibling of --dst, the output is built
+// in before the rename.
+const partialSuffix = ".drop-witness-partial"
+
+// testHook, when set by a test, is called at named stages of run; an error
+// it returns fails the run at that point.
+var testHook func(stage string) error
+
+func hook(stage string) error {
+	if testHook != nil {
+		return testHook(stage)
+	}
+	return nil
+}
 
 // commitBytes is the amount of key+value bytes after which the destination
 // write transaction is committed and a new one started.
@@ -125,26 +152,55 @@ func resolveLayout(src, dst string) (layout, error) {
 	return l, nil
 }
 
+// withDstRoot returns the layout with the destination moved to root.
+func (l layout) withDstRoot(root string) layout {
+	if l.datadir {
+		l.dstEnv = filepath.Join(root, "chaindata")
+	} else {
+		l.dstEnv = root
+	}
+	l.dstRoot = root
+	return l
+}
+
+func overlap(a, b string) bool {
+	return a == b || strings.HasPrefix(b+"/", a+"/") || strings.HasPrefix(a+"/", b+"/")
+}
+
 func isFile(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.Mode().IsRegular()
 }
 
-func run(o options) error {
-	l, err := resolveLayout(o.src, o.dst)
+func run(o options) (err error) {
+	final, err := resolveLayout(o.src, o.dst)
 	if err != nil {
 		return err
 	}
-	if abs1, e1 := filepath.Abs(l.srcRoot); e1 == nil {
-		if abs2, e2 := filepath.Abs(l.dstRoot); e2 == nil &&
-			(abs1 == abs2 || strings.HasPrefix(abs2+"/", abs1+"/") || strings.HasPrefix(abs1+"/", abs2+"/")) {
-			return fmt.Errorf("source %s and destination %s overlap", abs1, abs2)
+	partial := final.dstRoot + partialSuffix
+	l := final.withDstRoot(partial)
+	absSrc, err := filepath.Abs(l.srcRoot)
+	if err != nil {
+		return err
+	}
+	for _, d := range []string{final.dstRoot, partial} {
+		absD, err := filepath.Abs(d)
+		if err != nil {
+			return err
+		}
+		if overlap(absSrc, absD) {
+			return fmt.Errorf("source %s and destination %s overlap", absSrc, absD)
 		}
 	}
-	if ents, err := os.ReadDir(l.dstRoot); err == nil && len(ents) > 0 {
-		return fmt.Errorf("refusing: destination %s exists and is not empty", l.dstRoot)
+	if ents, err := os.ReadDir(final.dstRoot); err == nil && len(ents) > 0 {
+		return fmt.Errorf("refusing: destination %s exists and is not empty", final.dstRoot)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("destination %s: %w", l.dstRoot, err)
+		return fmt.Errorf("destination %s: %w", final.dstRoot, err)
+	}
+	if _, err := os.Lstat(partial); err == nil {
+		return fmt.Errorf("refusing: %s exists (output of an earlier unfinished run, not usable); remove it and rerun", partial)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("work dir %s: %w", partial, err)
 	}
 	if h := holders(filepath.Join(l.srcEnv, "mdbx.dat"), true); len(h) > 0 {
 		return fmt.Errorf("refusing: source env is held open by %s", strings.Join(h, "; "))
@@ -152,8 +208,19 @@ func run(o options) error {
 	if err := os.MkdirAll(l.dstEnv, 0o755); err != nil {
 		return err
 	}
+	// Until the rename below succeeds the output lives only in the work dir;
+	// any failure removes it, so nothing usable-looking is left behind.
+	done := false
+	defer func() {
+		if !done {
+			if rerr := os.RemoveAll(partial); rerr != nil {
+				err = fmt.Errorf("%w (and removing work dir %s: %v)", err, partial, rerr)
+			}
+		}
+	}()
 
-	fmt.Fprintf(o.out, "source env      : %s\ndestination env : %s\ndatadir mode    : %v\n", l.srcEnv, l.dstEnv, l.datadir)
+	fmt.Fprintf(o.out, "source env      : %s\nwork env        : %s\ndestination     : %s (created by rename after VERIFY OK)\ndatadir mode    : %v\n",
+		l.srcEnv, l.dstEnv, final.dstRoot, l.datadir)
 
 	// Every source transaction below belongs to this goroutine; MDBX binds a
 	// transaction to the OS thread that began it.
@@ -180,6 +247,9 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("copy: %w", err)
 	}
+	if err := hook("copied"); err != nil {
+		return err
+	}
 
 	var others []string
 	if l.datadir {
@@ -192,25 +262,80 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("reopen destination: %w", err)
 	}
-	defer dstEnv.Close()
 	fmt.Fprintln(o.out, "\nverifying (row count + SHA-256 of all keys and values, source vs destination)")
 	rows, err := verify(srcTxn, dstEnv, tables)
+	dstEnv.Close() // closed before the rename
 	if err != nil {
 		return err
 	}
 	if err := verifyOthers(l.srcRoot, l.dstRoot, others); err != nil {
 		return err
 	}
-
-	var total int64
-	fmt.Fprintf(o.out, "\n%-28s %14s %16s\n", "table", "rows", "dst bytes")
-	for _, r := range rows {
-		fmt.Fprintf(o.out, "%-28s %14d %16d\n", r.name, r.rows, r.dstBytes)
+	if err := hook("verified"); err != nil {
+		return err
 	}
-	total = dirSize(l.dstRoot)
-	fmt.Fprintf(o.out, "\nBlockWitness rows in destination: %d (source had %d)\n", witnessRows(rows, false), witnessRows(rows, true))
-	fmt.Fprintf(o.out, "total destination size: %d bytes (%.2f GB)\n", total, float64(total)/(1<<30))
-	fmt.Fprintln(o.out, "VERIFY OK")
+
+	var rep bytes.Buffer
+	fmt.Fprintf(&rep, "n42-drop-witness report\nsource          : %s\ndestination     : %s\nsource snapshot : txn %d\n",
+		l.srcRoot, final.dstRoot, srcTxn.ID())
+	fmt.Fprintf(&rep, "\n%-28s %14s %16s  %s\n", "table", "rows", "dst bytes", "sha256(rows)")
+	for _, r := range rows {
+		fmt.Fprintf(&rep, "%-28s %14d %16d  %x\n", r.name, r.rows, r.dstBytes, r.hash)
+	}
+	total := dirSize(l.dstRoot)
+	fmt.Fprintf(&rep, "\nBlockWitness rows in destination: %d (source had %d)\n", witnessRows(rows, false), witnessRows(rows, true))
+	fmt.Fprintf(&rep, "total destination size: %d bytes (%.2f GB)\n", total, float64(total)/(1<<30))
+	fmt.Fprintln(&rep, "VERIFY OK")
+
+	if err := writeMarker(filepath.Join(l.dstRoot, markerName), rep.Bytes()); err != nil {
+		return fmt.Errorf("write marker: %w", err)
+	}
+	if err := hook("marked"); err != nil {
+		return err
+	}
+	if err := publish(partial, final.dstRoot); err != nil {
+		return err
+	}
+	done = true
+	o.out.Write(rep.Bytes())
+	fmt.Fprintf(o.out, "output          : %s (marker %s)\n", final.dstRoot, markerName)
+	return nil
+}
+
+// writeMarker writes the completion marker; it must not exist yet.
+func writeMarker(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// publish renames the finished work dir to dst. An existing dst must be an
+// empty directory (checked at start); it is removed first because rename
+// does not replace a directory. If the rename went through but a later step
+// failed, the published dst is removed again so a failed run never leaves
+// anything at dst.
+func publish(partial, dst string) error {
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove empty destination %s: %w", dst, err)
+	}
+	if err := hook("before-rename"); err != nil {
+		return err
+	}
+	if err := os.Rename(partial, dst); err != nil {
+		return fmt.Errorf("rename %s -> %s: %w", partial, dst, err)
+	}
+	if err := hook("renamed"); err != nil {
+		if rerr := os.RemoveAll(dst); rerr != nil {
+			return fmt.Errorf("%w (and removing %s: %v)", err, dst, rerr)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -545,7 +670,7 @@ func scanTable(txn *mdbx.Txn, name string) (scanResult, error) {
 
 // skipName reports whether a datadir entry must not be copied.
 func skipName(name string) bool {
-	return name == "LOCK" || name == "mdbx.lck" || strings.HasPrefix(name, "mdbx.lck-")
+	return name == "LOCK" || name == markerName || name == "mdbx.lck" || strings.HasPrefix(name, "mdbx.lck-")
 }
 
 // copyOthers copies every non-chaindata datadir entry byte for byte and
