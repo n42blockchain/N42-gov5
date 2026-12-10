@@ -286,6 +286,16 @@ type ConsensusEngine struct {
 	restoredVotedHash    types.Hash
 	restoredReservedView ViewNumber
 	restoredReservedHash types.Hash
+	// lockMark and commitMark are the AM50 "unverified at restore" marks of
+	// the lock and the last committed QC (am50_restore.go). restoreHalt is
+	// the latch set when a later authoritative check of a marked lock fails:
+	// once set, nothing is signed (signLocked). restoreFailSink makes the
+	// failure durable (the service writes the start-refusal marker). All
+	// guarded by e.mu.
+	lockMark        restoreMark
+	commitMark      restoreMark
+	restoreHalt     error
+	restoreFailSink func(reason string) error
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
@@ -1896,6 +1906,14 @@ func (e *ConsensusEngine) ConsecutiveTimeouts() uint32 {
 func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// AM50 3a: re-check a lock kept unverified at restore before and after
+	// every event (an event can stage or enter the epoch of its view); a
+	// failed authoritative check stops this engine.
+	e.recheckRestoreMarksLocked()
+	if e.restoreHalt != nil {
+		return e.restoreHalt
+	}
+	defer e.recheckRestoreMarksLocked()
 	// Note: an observer/removed node (myIndex==NonMemberIndex) is NOT blocked here.
 	// It must process messages and imported blocks so its view advances and it can
 	// detect being added at an epoch boundary. Participation is gated downstream:
@@ -1929,6 +1947,10 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 func (e *ConsensusEngine) OnTimeout() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.recheckRestoreMarksLocked() // AM50 3a, as in ProcessEvent
+	if e.restoreHalt != nil {
+		return e.restoreHalt
+	}
 	if !e.isMember() {
 		return nil // observer/removed nodes do not drive timeouts
 	}

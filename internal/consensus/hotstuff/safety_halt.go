@@ -77,7 +77,7 @@ func (s *Service) SafetyHalted() bool { return s.safetyHalted.Load() }
 // haltDropsOutput reports whether output must be dropped because the node is
 // halted: every outbound consensus message, and speculative builds.
 func (s *Service) haltDropsOutput(output EngineOutput) bool {
-	if !s.safetyHalted.Load() {
+	if !s.safetyHalted.Load() && !s.restoreHalted.Load() {
 		return false
 	}
 	switch output.Type {

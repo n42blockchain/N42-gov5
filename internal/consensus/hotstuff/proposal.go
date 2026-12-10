@@ -66,6 +66,13 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		noteProductionRefused(view, reason, "propose")
 		return nil
 	}
+	// AM50: a lock kept unverified at restore is never a proposal justify
+	// (the justify below is the lock), and a marked committed QC is never
+	// put in an own header; once latched nothing is signed. Every chain.
+	if reason := e.restoreProductionRefusedLocked(); reason != "" {
+		noteRestoreProductionRefused(view, reason, "propose")
+		return nil
+	}
 
 	// AM36 item 5 on the proposer's side, every mode: the justify is the
 	// lock read now, and a proposal whose justify is not below its view is

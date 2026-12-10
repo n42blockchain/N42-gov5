@@ -160,10 +160,12 @@ func (s *Service) ConfigureVoteStore(path string, genesis types.Hash, requested 
 	return nil
 }
 
-func validRecoveryState(state *ConsensusState) error {
-	if state != nil && (state.LockedQC.View > state.View || state.LastCommittedQC.View > state.View) {
-		return fmt.Errorf("vote store: QC exceeds snapshot view")
-	}
+// validRecoveryState used to refuse a record whose lock or committed QC
+// is above its view. Since AM48 1.5b such a record is repaired at restore
+// (Service.recoverState re-checks the QC against its exact validator set,
+// refuses one that fails, and keeps one it cannot check marked, AM50), so
+// nothing is refused here any more.
+func validRecoveryState(*ConsensusState) error {
 	return nil
 }
 

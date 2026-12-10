@@ -804,6 +804,16 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 	currentView := e.roundState.CurrentView()
 
 	if decide.View < currentView {
+		// AM50 3a, design lesson 3: a Decide for the block of a lock kept
+		// unverified at restore always arrives stale (the restart entered
+		// L.view + 1); the re-check still fires on it.
+		if e.lockMark.isSet() && decide.BlockHash == e.lockMark.hash ||
+			e.commitMark.isSet() && decide.BlockHash == e.commitMark.hash {
+			e.recheckRestoreMarksLocked()
+			if e.restoreHalt != nil {
+				return e.restoreHalt
+			}
+		}
 		return e.adoptLateDecideQC(decide)
 	}
 

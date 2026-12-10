@@ -1,0 +1,407 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// AM48 1.5b restart repair, with AM50 (restore of a lock that cannot be
+// checked) and AM50-1c (FAIL only on authoritative inputs).
+//
+// Rulings: AM48 FINAL (sha256 13651b86...8a86), AM50 FINAL (a5fa0323...f816),
+// AM50-1b FINAL (c905a263...625f, not applicable to gov5: the commit domain
+// signs a zero changes hash, interop_v4.go, so the signed bytes of every QC
+// can always be rebuilt and case 2 of AM50 item 1 cannot arise), AM50-1c
+// FINAL (d97cc5d8...e309).
+//
+// At a restart the node enters
+//
+//	max(V, lvv, lcvv, tv, L.view+1 if L.view > V, C.view+1 if C.view > V and C verifies)
+//
+// where V is the persisted view, which in gov5 is also the journalled entry
+// view (the record that enters w is written with the view entry, before
+// anything is signed in w). A lock L or committed QC C above V is checked
+// against the validator set of its view, and only against a set known
+// EXACTLY (ExactValidatorSetForView): fixed, staged, or derived from a held
+// committed change, never carried forward. The outcomes:
+//
+//   - verified: L (or C) sets the view, c resets (AM48 1.6);
+//   - L cannot be checked (set not exact): AM50. L sets the view, stays the
+//     lock for the vote rule, and is marked "unverified at restore" in the
+//     same record. A marked lock is never a proposal justify and never used
+//     as verified by adoption or gossip; the node's own Timeout may carry it.
+//     It is re-checked whenever its set may have become exact (every event,
+//     every signature, a stale Decide for its block included);
+//   - L checked against an exact set and FAILS (a bitmap that does not fit the
+//     set, a bad signature): the start is refused. A marked L that fails a
+//     later check latches the engine: nothing is signed again, a durable
+//     marker refuses the next start, an ERROR is logged;
+//   - C cannot be checked: AM50 7a. C does not set the view and is marked
+//     like L;
+//   - C checked and FAILS: gov5's precondition for the 1.5b C refusal is
+//     still OPEN (pin fixture TestAM48PinFixtureLoad covers C.view <= V
+//     only), so C does not set the view and the start goes on with an
+//     ERROR; C is kept out of production.
+//
+// Profile 1 never takes the AM50 path (fixed membership: every lookup is
+// exact). A profile-1 node that restores any mark refuses to start.
+
+package hotstuff
+
+import (
+	"errors"
+	"fmt"
+
+	prometheus "github.com/n42blockchain/N42/common/metrics"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/log"
+)
+
+var (
+	// metricAM50Marked counts QCs marked unverified at restore (AM50 item 5).
+	metricAM50Marked = prometheus.GetOrCreateCounter("hotstuff_am50_unverified_restore_total", false)
+	// metricAM50Reverified counts marks cleared by a later verified check.
+	metricAM50Reverified = prometheus.GetOrCreateCounter("hotstuff_am50_reverified_total", false)
+	// metricAM50CheckFailed counts authoritative checks of a lock that failed
+	// (start refused or engine latched).
+	metricAM50CheckFailed = prometheus.GetOrCreateCounter("hotstuff_am50_check_failed_total", false)
+	// metricAM48Repaired counts restarts whose view a verified L or C set.
+	metricAM48Repaired = prometheus.GetOrCreateCounter("hotstuff_am48_restart_repairs_total", false)
+	// metricAM48CommitFallback counts a C above the view that failed its
+	// check and fell back to the persisted view (precondition open).
+	metricAM48CommitFallback = prometheus.GetOrCreateCounter("hotstuff_am48_committed_qc_fallback_total", false)
+	// metricRestoreSignRefused counts signatures refused by the latch.
+	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
+)
+
+var (
+	// ErrRestoreLockFailed: a persisted lock checked against its exact
+	// validator set does not verify (AM48 1.5b refusal, AM50 item 6 as
+	// amended by 1c). The start is refused.
+	ErrRestoreLockFailed = errors.New("hotstuff: persisted lock fails its check against its exact validator set (AM48 1.5b)")
+	// ErrRestoreLatched: a lock kept unverified at restore failed a later
+	// authoritative check; the engine signs nothing again (AM50 item 3).
+	ErrRestoreLatched = errors.New("hotstuff: a lock kept unverified at restore failed its authoritative re-check (AM50)")
+	// ErrProfile1UnverifiedMark: a profile-1 node restored an AM50 mark,
+	// which no profile-1 node writes (AM50 item 7).
+	ErrProfile1UnverifiedMark = errors.New("hotstuff: profile 1 restored an AM50 unverified-at-restore mark")
+)
+
+// restoreMark is an AM50 "unverified at restore" mark: the view and block
+// hash of the QC it names. failed (committed QC only) marks a C that was
+// checked against its exact set and failed while gov5's C refusal is off:
+// it is never re-checked and never persisted.
+type restoreMark struct {
+	view   ViewNumber
+	hash   types.Hash
+	failed bool
+}
+
+func (m restoreMark) isSet() bool { return m.view != 0 }
+
+func (m restoreMark) names(qc *QuorumCertificate) bool {
+	return restoreMarkNames(m.view, m.hash, qc)
+}
+
+func markOf(qc *QuorumCertificate) restoreMark {
+	return restoreMark{view: qc.View, hash: qc.BlockHash}
+}
+
+// exactSetForViewLocked is the validator set of view when this node knows
+// it exactly (AM50-1c (i)): the genesis set on profile 1, otherwise
+// EpochManager.ExactValidatorSetForView. Caller must hold e.mu.
+func (e *ConsensusEngine) exactSetForViewLocked(view ViewNumber) (*ValidatorSet, bool) {
+	if e.p1Set != nil {
+		return e.p1Set, true
+	}
+	return e.epochManager.ExactValidatorSetForView(uint64(view))
+}
+
+// verifyRestoreQCLocked checks qc against vs, which the caller looked up
+// exactly, in either signing domain. It never consults the certificate
+// cache (AM50 1a): neither a cached success nor a cached failure stands in
+// for the pairing. A bitmap that does not fit vs fails. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) verifyRestoreQCLocked(qc *QuorumCertificate, vs *ValidatorSet) error {
+	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
+		return err
+	}
+	if _, err := checkQCAggregate(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC"); err == nil {
+		return nil
+	}
+	_, err := checkQCAggregate(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
+	return err
+}
+
+// restartPlan is the outcome of the 1.5b restore: the restart view, whether
+// L or C set it (c resets), and the marks.
+type restartPlan struct {
+	view          ViewNumber
+	resetTimeouts bool
+	source        string
+	lockMark      restoreMark
+	commitMark    restoreMark
+	// lockRechecked: a mark persisted with L was checked and cleared.
+	lockRechecked bool
+}
+
+// PlanRestart is planRestartLocked under the engine lock.
+func (e *ConsensusEngine) PlanRestart(st *ConsensusState) (restartPlan, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.planRestartLocked(st)
+}
+
+// planRestartLocked classifies the persisted lock and committed QC of st
+// and computes the restart view (AM48 5b / 1.5b, AM50 items 1-2, 6, 7a).
+// It changes nothing; the caller journals the result before applying it.
+// Must run before the engine processes events, after the epoch state was
+// restored. Caller must hold e.mu.
+func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, error) {
+	v := st.View
+	plan := restartPlan{view: max(v, st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView), source: "persisted"}
+	if plan.view > v {
+		plan.source = "watermark"
+	}
+	if e.profile1() && (st.UnverifiedLockView != 0 || st.UnverifiedCommitView != 0) {
+		return plan, fmt.Errorf("%w: lock mark view %d, committed mark view %d",
+			ErrProfile1UnverifiedMark, st.UnverifiedLockView, st.UnverifiedCommitView)
+	}
+
+	lock := &st.LockedQC
+	lockMarked := restoreMarkNames(st.UnverifiedLockView, st.UnverifiedLockHash, lock)
+	if lock.View > v || lockMarked {
+		if vs, exact := e.exactSetForViewLocked(lock.View); !exact {
+			plan.lockMark = markOf(lock)
+			metricAM50Marked.Inc()
+			log.Warn("hotstuff: AM50 lock kept UNVERIFIED at restore: its validator set is not known exactly; "+
+				"it binds the vote rule, is never a proposal justify, and is re-checked when its set becomes known",
+				"lockView", lock.View, "block", lock.BlockHash, "persistedView", v, "persistedMark", lockMarked,
+				"reason", "am50-set-not-exact")
+		} else if err := e.verifyRestoreQCLocked(lock, vs); err != nil {
+			metricAM50CheckFailed.Inc()
+			return plan, fmt.Errorf("%w: lock view %d block %x, persisted view %d, persisted mark %v: %v",
+				ErrRestoreLockFailed, lock.View, lock.BlockHash, v, lockMarked, err)
+		} else if lockMarked {
+			plan.lockRechecked = true
+			metricAM50Reverified.Inc()
+			log.Info("hotstuff: AM50 lock marked at an earlier restart re-verified, mark cleared",
+				"lockView", lock.View, "block", lock.BlockHash)
+		}
+		if lock.View > v && lock.View+1 > plan.view {
+			plan.view, plan.resetTimeouts, plan.source = lock.View+1, true, "lock"
+		}
+	}
+
+	committed := &st.LastCommittedQC
+	commitMarked := restoreMarkNames(st.UnverifiedCommitView, st.UnverifiedCommitHash, committed)
+	if committed.View > v || commitMarked {
+		if vs, exact := e.exactSetForViewLocked(committed.View); !exact {
+			plan.commitMark = markOf(committed)
+			metricAM50Marked.Inc()
+			log.Warn("hotstuff: AM50 7a committed QC kept UNVERIFIED at restore: its validator set is not known exactly; "+
+				"it does not set the restart view and is kept out of production and gossip until verified",
+				"committedView", committed.View, "block", committed.BlockHash, "persistedView", v,
+				"persistedMark", commitMarked, "reason", "am50-set-not-exact")
+		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+			// AM48 1.5b, gov5 precondition: no refusal for C until a
+			// pin-written C.view > V case re-verifies (still OPEN). Fall
+			// back to the persisted view for this term.
+			plan.commitMark = markOf(committed)
+			plan.commitMark.failed = true
+			metricAM48CommitFallback.Inc()
+			log.Error("hotstuff: AM48 1.5b committed QC above the view FAILS its check; the C refusal is not "+
+				"shipped (precondition open): falling back to the persisted view for this term, C is kept "+
+				"out of production", "committedView", committed.View, "block", committed.BlockHash,
+				"persistedView", v, "err", err)
+		} else if committed.View > v && committed.View+1 > plan.view {
+			plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
+		}
+	}
+	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
+		// Unreachable: fixed membership makes every lookup exact.
+		return plan, fmt.Errorf("%w: profile 1 took the AM50 path", ErrProfile1UnverifiedMark)
+	}
+	if plan.resetTimeouts {
+		metricAM48Repaired.Inc()
+	}
+	return plan, nil
+}
+
+// applyRestartPlanLocked installs the plan's marks once RestoreState put
+// the lock and committed QC in place. A mark that names neither is dropped.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) applyRestartPlanLocked(plan restartPlan) {
+	e.lockMark, e.commitMark = restoreMark{}, restoreMark{}
+	if plan.lockMark.names(e.roundState.LockedQC()) {
+		e.lockMark = plan.lockMark
+	}
+	if plan.commitMark.names(e.roundState.LastCommittedQC()) {
+		e.commitMark = plan.commitMark
+	}
+}
+
+// ApplyRestartPlan is applyRestartPlanLocked under the engine lock.
+func (e *ConsensusEngine) ApplyRestartPlan(plan restartPlan) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.applyRestartPlanLocked(plan)
+}
+
+// lockUnverifiedLocked reports whether the current lock is the one marked
+// unverified at restore. Caller must hold e.mu.
+func (e *ConsensusEngine) lockUnverifiedLocked() bool {
+	return e.lockMark.names(e.roundState.LockedQC())
+}
+
+// committedUnverifiedLocked reports whether the current last committed QC
+// is marked (unverified or failed at restore). Caller must hold e.mu.
+func (e *ConsensusEngine) committedUnverifiedLocked() bool {
+	return e.commitMark.names(e.roundState.LastCommittedQC())
+}
+
+// RestoreMarks reports which restore marks are in force: the lock, the
+// last committed QC.
+func (e *ConsensusEngine) RestoreMarks() (lock, committed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lockUnverifiedLocked(), e.committedUnverifiedLocked()
+}
+
+// recheckRestoreMarksLocked re-checks the marked lock and committed QC
+// whenever their validator set may have become exact (AM50 3a): it runs at
+// every event, every timeout and every signature, so a stale Decide for the
+// lock's own block (lesson 3), a staged epoch or an epoch transition all
+// trigger it. A mark whose QC was replaced by a higher one is dropped. A
+// verified QC loses its mark; a marked lock that FAILS latches the engine.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) recheckRestoreMarksLocked() {
+	if e.restoreHalt != nil {
+		return
+	}
+	if e.lockMark.isSet() {
+		lock := e.roundState.LockedQC()
+		switch {
+		case !e.lockMark.names(lock):
+			log.Info("hotstuff: AM50 unverified lock superseded by a higher lock, mark dropped",
+				"markView", e.lockMark.view, "lockView", lock.View)
+			e.lockMark = restoreMark{}
+		default:
+			if vs, exact := e.exactSetForViewLocked(lock.View); exact {
+				if err := e.verifyRestoreQCLocked(lock, vs); err != nil {
+					e.latchRestoreFailureLocked("lock", lock, err)
+					return
+				}
+				e.lockMark = restoreMark{}
+				metricAM50Reverified.Inc()
+				log.Info("hotstuff: AM50 unverified lock re-verified, mark cleared", "lockView", lock.View, "block", lock.BlockHash)
+			}
+		}
+	}
+	if e.commitMark.isSet() {
+		committed := e.roundState.LastCommittedQC()
+		switch {
+		case !e.commitMark.names(committed):
+			e.commitMark = restoreMark{}
+		case !e.commitMark.failed:
+			if vs, exact := e.exactSetForViewLocked(committed.View); exact {
+				if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+					// No C refusal in gov5 (1.5b precondition open): keep it
+					// out of production, never re-check, do not stop.
+					e.commitMark.failed = true
+					metricAM48CommitFallback.Inc()
+					log.Error("hotstuff: AM50 7a committed QC marked at restore FAILS its re-check; kept out of production",
+						"committedView", committed.View, "block", committed.BlockHash, "err", err)
+					return
+				}
+				e.commitMark = restoreMark{}
+				metricAM50Reverified.Inc()
+				log.Info("hotstuff: AM50 7a committed QC re-verified, mark cleared", "committedView", committed.View)
+			}
+		}
+	}
+}
+
+// latchRestoreFailureLocked stops this engine after a marked lock failed
+// an authoritative check: nothing is signed from now on (signLocked), the
+// failure is made durable through restoreFailSink (the service writes the
+// start-refusal marker, file and directory synced), and the pacemaker
+// stops. Caller must hold e.mu.
+func (e *ConsensusEngine) latchRestoreFailureLocked(what string, qc *QuorumCertificate, cause error) {
+	e.restoreHalt = fmt.Errorf("%w: %s view %d block %x: %v", ErrRestoreLatched, what, qc.View, qc.BlockHash, cause)
+	metricAM50CheckFailed.Inc()
+	log.Error("hotstuff: AM50 CORRUPTION -- a "+what+" kept unverified at restore FAILS its check against its "+
+		"exact validator set. Stopping: this node signs nothing from now on, and the next start is refused "+
+		"until an operator removes the failure marker.", "view", qc.View, "block", qc.BlockHash, "err", cause)
+	switch {
+	case e.restoreFailSink == nil:
+		log.Error("hotstuff: AM50 failure marker is not configured; the next start will NOT refuse")
+	default:
+		if err := e.restoreFailSink(e.restoreHalt.Error()); err != nil {
+			log.Error("hotstuff: AM50 failure marker could not be written; the next start will NOT refuse", "err", err)
+		}
+	}
+	e.pacemaker.Stop()
+}
+
+// SetRestoreFailureSink installs the durable writer of the AM50 failure
+// marker. Call before Start.
+func (e *ConsensusEngine) SetRestoreFailureSink(fn func(reason string) error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.restoreFailSink = fn
+}
+
+// RestoreLatched re-checks the restore marks and reports the latch: non-nil
+// once a marked lock failed an authoritative check (nothing may be signed).
+func (e *ConsensusEngine) RestoreLatched() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.recheckRestoreMarksLocked()
+	return e.restoreHalt
+}
+
+// signLocked is the one place the engine signs a consensus message
+// (proposal, Round-1 vote, CommitVote, Timeout, NewView, view report): it
+// re-checks the restore marks first and refuses once the AM50 latch is set
+// (design lesson 5: the latch gates every signing path, not only the event
+// loop). Caller must hold e.mu.
+func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
+	e.recheckRestoreMarksLocked()
+	if e.restoreHalt != nil {
+		metricRestoreSignRefused.Inc()
+		return nil, e.restoreHalt
+	}
+	return e.secretKey.Sign(msg), nil
+}
+
+// restoreProductionRefusedLocked reports why this node may not produce or
+// propose while a restore mark or the latch is in force, or "": a marked
+// lock is never a proposal justify (AM50 item 4), a marked or failed
+// committed QC never goes into an own block header (AM50 7a). Caller must
+// hold e.mu.
+func (e *ConsensusEngine) restoreProductionRefusedLocked() string {
+	e.recheckRestoreMarksLocked()
+	switch {
+	case e.restoreHalt != nil:
+		return "am50_latched"
+	case e.lockUnverifiedLocked():
+		return "am50_unverified_lock"
+	case e.committedUnverifiedLocked():
+		return "am50_unverified_committed_qc"
+	}
+	return ""
+}
+
+// RestoreProductionRefused is restoreProductionRefusedLocked under the
+// engine lock, for the service's production trigger.
+func (e *ConsensusEngine) RestoreProductionRefused() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.restoreProductionRefusedLocked()
+}
+
+// noteRestoreProductionRefused counts and logs a production step refused by
+// a restore mark or the latch (restoreProductionRefusedLocked).
+func noteRestoreProductionRefused(view ViewNumber, reason, stage string) {
+	metricProductionRefused(reason, stage).Inc()
+	log.Warn("hotstuff: not producing a block, AM50 restore mark or latch in force",
+		"view", view, "reason", reason, "stage", stage)
+}

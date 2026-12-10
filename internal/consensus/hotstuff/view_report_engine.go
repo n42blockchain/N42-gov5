@@ -228,6 +228,10 @@ func (e *ConsensusEngine) heldViewReportCertsLocked(withJC bool) []viewReportCer
 	}
 	var out []viewReportCert
 	for _, qc := range []*QuorumCertificate{first, second, e.entryQC} {
+		// AM50: a QC kept unverified at restore is never offered as held.
+		if e.lockMark.names(qc) || e.commitMark.names(qc) {
+			continue
+		}
 		if c, ok := e.viewReportQCLocked(qc); ok {
 			out = append(out, c)
 		}

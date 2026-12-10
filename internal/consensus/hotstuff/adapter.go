@@ -108,6 +108,10 @@ type HotStuff struct {
 	signer    types.Address
 	lock      sync.RWMutex
 
+	// dataDir is the node's datadir, where the AM50 failure marker lives
+	// (am50_marker.go). Empty: no marker is checked or written.
+	dataDir string
+
 	// Caches
 	signatures *lru.ARCCache
 	// p1QCs holds profile-1 header CommitQC signatures already verified
@@ -198,12 +202,32 @@ func (h *HotStuff) Authorize(signer types.Address, secretKey blscommon.SecretKey
 	h.secretKey = secretKey
 }
 
+// SetDataDir records the node's datadir, where the AM50 failure marker is
+// checked (InitEngine, Service.Start) and written. Call before InitEngine.
+func (h *HotStuff) SetDataDir(dir string) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	h.dataDir = dir
+}
+
+// DataDir returns the datadir set by SetDataDir.
+func (h *HotStuff) DataDir() string {
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	return h.dataDir
+}
+
 // InitEngine initializes the core consensus engine with the given validator set.
 // Must be called after Authorize and before participating in consensus.
 func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32) error {
 	h.lock.Lock()
 	defer h.lock.Unlock()
 
+	// AM50 design lesson 1: a datadir holding the failure marker builds no
+	// engine.
+	if err := CheckRestoreFailureMarker(h.dataDir); err != nil {
+		return err
+	}
 	if h.secretKey == nil {
 		return errors.New("hotstuff: secret key not set, call Authorize first")
 	}
