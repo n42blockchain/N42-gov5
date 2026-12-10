@@ -84,6 +84,9 @@ const persistentDBIFlags = 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40
 
 // markerName is the completion marker written into the output root as the
 // last step before the rename; an output without it must not be used.
+// The marker, every copied side file and every directory of the output are
+// fsynced, and the parent directory after the rename, before success is
+// reported.
 const markerName = "DROP_WITNESS_OK"
 
 // partialSuffix names the work dir, a sibling of --dst, the output is built
@@ -293,6 +296,9 @@ func run(o options) (err error) {
 	if err := hook("marked"); err != nil {
 		return err
 	}
+	if err := syncDirs(l.dstRoot); err != nil {
+		return err
+	}
 	if err := publish(partial, final.dstRoot); err != nil {
 		return err
 	}
@@ -312,7 +318,39 @@ func writeMarker(path string, data []byte) error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	return f.Close()
+}
+
+// fsyncPath fsyncs a file or directory.
+func fsyncPath(p string) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("fsync %s: %w", p, err)
+	}
+	return f.Close()
+}
+
+// syncDirs fsyncs every directory under root (root included), so the
+// entries of all files written there (mdbx.dat, copied side files, the
+// marker) are durable. File contents are synced where they are written.
+func syncDirs(root string) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return fsyncPath(p)
+		}
+		return nil
+	})
 }
 
 // publish renames the finished work dir to dst. An existing dst must be an
@@ -330,7 +368,12 @@ func publish(partial, dst string) error {
 	if err := os.Rename(partial, dst); err != nil {
 		return fmt.Errorf("rename %s -> %s: %w", partial, dst, err)
 	}
-	if err := hook("renamed"); err != nil {
+	// Make the rename itself durable before success is reported.
+	err := fsyncPath(filepath.Dir(dst))
+	if err == nil {
+		err = hook("renamed")
+	}
+	if err != nil {
 		if rerr := os.RemoveAll(dst); rerr != nil {
 			return fmt.Errorf("%w (and removing %s: %v)", err, dst, rerr)
 		}
@@ -739,6 +782,10 @@ func copyFile(src, dst string, info os.FileInfo) error {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
 		out.Close()
 		return err
 	}
