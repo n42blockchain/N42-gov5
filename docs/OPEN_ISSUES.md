@@ -46,6 +46,18 @@ vote attempt did not run. Liveness only; reachable only from a gossip peer, and 
 addresses. Present on the pin 3fc75ccb (a current-view bad-root copy after the genuine one fails DA at import). Fixed on
 am48/proposal-copies as in the table above (disagreeing roots cancel the expectation; distinct-root slot in the buffer).
 
+## AM48 step 3 (1.5b restore) + AM50: open items (2026-12-09, branch fix/am48-step3-restore)
+
+- **C-refusal precondition stays OPEN.** A committed QC above the persisted view that fails or cannot be checked
+  falls back to V (ERROR / WARN, counter `hotstuff_am48_committed_qc_fallback_total`) instead of refusing. The gov5
+  column of `TestAM48VoteOrderRestartRows` row `restart_committed_above_view_unverifiable` diverges on purpose:
+  it starts at V with the committed QC marked. Closing it needs the AM48 C-refusal precondition.
+- **Exactness is strict.** Only fixed membership, the set changed in this epoch, or the staged next-epoch set
+  are exact; a set carried forward is never authoritative (AM50-1c). On native epoch chains a lock in a carried
+  epoch stays marked until superseded, which costs liveness (no proposal from this node) but not safety.
+- **Latched node stays down.** After an authoritative later failure the node writes
+  `<datadir>/hotstuff-am50-restore-failure` and refuses every start until an operator removes it.
+
 ## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
 
 AM48 FINAL 1.2, no-hold case: a prepare-domain QC of the current view V carried by a VERIFIED higher-view message
