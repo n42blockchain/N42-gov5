@@ -323,11 +323,17 @@ n42 replay-v2 --source <src> --target <dst> ... --block-witness
 
 To drop the witness from an existing target without replaying, use
 `cmd/n42-drop-witness` through `scripts/replay-drop-witness.sh`. It opens the
-source read-only (never written), creates the destination fresh, copies every
-other table row for row (DupSort tables with all duplicates, table flags read
-from the source env), copies the other datadir entries byte for byte, creates
-`BlockWitness` empty, and verifies per-table row counts and content hashes. It
-copies the consensus tables (HotStuffState, vote stores) unchanged.
+source read-only (never written), copies every other table row for row
+(DupSort tables with all duplicates, table flags read from the source env),
+copies the other datadir entries byte for byte, creates `BlockWitness` empty,
+and verifies per-table row counts and content hashes. It copies the consensus
+tables (HotStuffState, vote stores) unchanged. Run it on a stopped copy of the
+target (for example a reflink copy), owned by the same user: it opens the
+source, which adds a reader slot to its `mdbx.lck`.
+
+The whole run reads the source through one MDBX read transaction, so the copy
+and the verify see the same snapshot even if a writer appeared after the
+start-up holder check.
 
 ```bash
 go build -tags nosqlite,noboltdb -o build/bin/n42-drop-witness ./cmd/n42-drop-witness
@@ -335,8 +341,45 @@ SRC=/data/target-datadir DST=/data/target-datadir.nowit scripts/replay-drop-witn
 # then, by hand: stop the node, mv SRC SRC.bak, mv DST SRC, start, verify, rm SRC.bak
 ```
 
+Output and completion marker:
+
+- The tool builds the copy in the work dir `DST.drop-witness-partial` (a
+  sibling of `DST`) and creates `DST` only by renaming that dir after the
+  verify passed. `DST` must not exist or be empty.
+- Just before the rename it writes the completion marker
+  `DST/DROP_WITNESS_OK`: the verify report (per table rows, destination
+  bytes and SHA-256, the source snapshot txn id), last line `VERIFY OK`.
+- Before success is reported, the marker, every copied side file and every
+  directory of the output are fsynced, and so is the parent directory after
+  the rename.
+- On any failure the tool removes the work dir and exits non-zero; `DST` is
+  not created. A killed run leaves only `DST.drop-witness-partial`, with no
+  marker. It is not usable: delete it. Both the tool and the script refuse to
+  start while it exists.
+- Use `DST` only if the marker exists and ends in `VERIFY OK`. The script
+  checks this after the tool exits 0 and fails with exit 4 otherwise.
+
 The script never moves or deletes the source; it fails if the source
 `mdbx.dat` size or mtime changes during the run.
+
+Archive tools on a witness-free DB. `n42-ancient` and `n42-ancient-seal` read
+`BlockWitness` (`cmd/n42-ancient/main.go` `compareBlock`,
+`cmd/n42-ancient-seal/main.go` seal loop):
+
+- `n42-ancient verify --dir <era>` without `--deep` reads only the era files
+  and works as before.
+- `n42-ancient verify --deep --source <chaindata>` compares the era aux witness
+  of each sampled block with the source `BlockWitness` row byte for byte. On
+  a witness-free source it fails with `witness bytes mismatch` for every era
+  sealed from the witness-bearing DB. Run `--deep` against the original
+  witness-bearing DB (keep it, or a copy, until the deep verify is done), or
+  only against an era store that was itself sealed from the witness-free DB.
+- `n42-ancient-seal --seal` on a witness-free DB succeeds but writes aux era
+  files without witness. Witness bytes that exist only in the dropped table
+  are gone for good. If the archive must carry witnesses, seal from the
+  witness-bearing DB before you drop the table. `--emit-hot` copies the
+  (empty) table as usual.
+- `n42-ancient ls`, `fetch` and `prune` do not read chaindata.
 
 ## Commands
 
