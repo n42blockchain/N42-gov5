@@ -305,6 +305,39 @@ to the same head. The tests also cover these cases:
 - rules and record mismatches;
 - appends that do not match their probe.
 
+## Block witness is opt-in (2026-12-10)
+
+`replay-v2` no longer writes the per-block execution witness (state-read
+stream) to the `BlockWitness` table unless `--block-witness` is given. No node
+runtime reads that table; only the archive tools `n42-ancient` and
+`n42-ancient-seal` do, and both accept a missing row. On the old-chain replay
+target at height 14,741,720 (2026-12-10) `BlockWitness` was 56.5 GB of about
+116 GB of tables, about half.
+
+```bash
+# default: no witness rows
+n42 replay-v2 --source <src> --target <dst> ...
+# with witness rows (as before)
+n42 replay-v2 --source <src> --target <dst> ... --block-witness
+```
+
+To drop the witness from an existing target without replaying, use
+`cmd/n42-drop-witness` through `scripts/replay-drop-witness.sh`. It opens the
+source read-only (never written), creates the destination fresh, copies every
+other table row for row (DupSort tables with all duplicates, table flags read
+from the source env), copies the other datadir entries byte for byte, creates
+`BlockWitness` empty, and verifies per-table row counts and content hashes. It
+copies the consensus tables (HotStuffState, vote stores) unchanged.
+
+```bash
+go build -tags nosqlite,noboltdb -o build/bin/n42-drop-witness ./cmd/n42-drop-witness
+SRC=/data/target-datadir DST=/data/target-datadir.nowit scripts/replay-drop-witness.sh
+# then, by hand: stop the node, mv SRC SRC.bak, mv DST SRC, start, verify, rm SRC.bak
+```
+
+The script never moves or deletes the source; it fails if the source
+`mdbx.dat` size or mtime changes during the run.
+
 ## Commands
 
 ```bash
