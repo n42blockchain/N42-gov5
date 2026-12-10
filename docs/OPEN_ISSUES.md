@@ -4,6 +4,45 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Snapshot follower: startup canonical repair walks below the bundle header floor (2026-12-10, mxpin2-N7, liveness-neutral)
+
+`repairCanonicalLinkageOnStartup` (internal/blockchain.go) walks the canonical rows from the head down and stops only at a
+non-N42H header, a missing header or the 1M cap. A follower built by init-snapshot holds headers only from
+`SnapshotBounds.HeadersFrom` (pivot - 255). On its first start the walk writes the empty row at HeadersFrom - 1
+(WARN "relinked broken canonical mapping") and then logs ERROR "canonical repair: header missing for canonical block,
+stopping"; every later start logs the ERROR again. Seen in N7 at 14,741,490 (P = 14,741,746), on pin 3fc75ccb and main.
+No runtime effect: RPC below headersFrom answers -32010, P2P by-range answers "not found" as before, export and expiry
+never reach the row. A follower converted to a member would log it on every start (fails the cutover log gate).
+Fix: branch fix/canonical-repair-snapshot-floor (stop at HeadersFrom, write nothing, Info), in the AM48 step 3 batch.
+Done = merged to main. Evidence: /data/n42-build/mxpin2/N7-follower-floor-row.md.
+
+## Gate list for the next pin set: leader rule and restart paths on pin-written data (2026-12-10, n42-52)
+
+Not a defect; required evidence before the next pin set replaces 3fc75ccb.
+- Leader rule ("own block's parent known and equal to the lock, else no proposal"): show the first block a member
+  proposes after (a) a start from a pin-written, n7h-derived datadir and (b) a follower-to-member restart (a datadir
+  built by init-snapshot that later runs with a key). Done = both cases in a recorded cell or test, named in the pin request.
+- Journal compatibility across the pin boundary: a consensus record written by main (fields added after the pin, e.g.
+  EntryTC/EntryJC and the AM50 mark slot) read by the previous pin on rollback, and a pin-written record read by main,
+  including a record from a validator-set change. Main side: TestAM48PinFixtureLoad (pin-written fixture). The rollback
+  direction is not yet proven in a recorded test. Done = a test or cell result for both directions, and the operator
+  instruction for a rollback (keep or clear the journal, and the floor that follows).
+- Follower-to-member conversion also needs the canonical-repair fix above (log gate).
+
+## P2P-OPEN rows still open on gov5 main (2026-12-10)
+
+Main-only work, none for the cutover pins (which rely on the firewall: consensus p2p only between fleet members).
+- Rows 2-3 (verify-then-forward and dedup of consensus carriers on gossip, R1-R5): text RULED 2026-12-09,
+  /data/n42-build/audit-notes/rulings/P2P-OPEN-item2-gossip-verify-DRAFT.md. gov5 implementation not started; it shares
+  the ingress code with AM48, so it follows AM48 step 3.
+- Row 4: the rotor validator-to-peer map is learned before verification (learnValidatorPeer,
+  internal/consensus/hotstuff/service.go ~1409-1466). Must learn from verified messages only.
+- Row 5: see "Future-message buffer: the global verified cap evicts the lowest view" below. Direct member peering is a
+  deployment recommendation, not a protocol assumption (R1).
+- Row 7: the adversarial cell (forged Timeout/Vote/CommitVote: no record, no forward; an honest message a forgery tried
+  to pre-empt still gets through; a HighQC downgrade copy cannot suppress the honest copy). Not run yet.
+Done = each row closed by a merged commit or a recorded cell, moved to that commit's entry.
+
 ## Future buffer: three open liveness gaps, non-profile-1 only (2026-12-09, n42-52 second review of the proposal copies)
 
 Open, already on main, not reachable on profile 1. internal/consensus/hotstuff/engine.go (admitFutureMsg, proposal.go).
