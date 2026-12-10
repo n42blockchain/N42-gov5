@@ -478,6 +478,10 @@ func TestAM50FixedMembershipNeverTakesTheUnverifiedPath(t *testing.T) {
 		if _, ok := e.exactSetForViewLocked(lv); !ok {
 			t.Fatalf("view %d: set not exact under fixed membership", lv)
 		}
+		// The epoch manager alone (no profile-1 shortcut) agrees.
+		if _, ok := em.ExactValidatorSetForView(uint64(lv)); !ok {
+			t.Fatalf("view %d: a fixed set is not exact in the epoch manager", lv)
+		}
 		h := types.Hash{0x7a, byte(lv)}
 		good := p1QC(t, setup.keys, setup.vs, lv, h, H2V4VoteSigningMessage(p1TestIdentity, lv, h), 0, 1, 2)
 		plan, err := e.planRestartLocked(&ConsensusState{View: 5, LockedQC: good, LastCommittedQC: GenesisQC()})
