@@ -513,6 +513,13 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 	// Review F3: the record on disk may still hold a failed C (the merge
 	// never lowers it); its kind-3 mark rides every write so the merge keeps
 	// it with that C.
+	// A QC installed at or above the failed one's view came through normal
+	// verification (the failed QC itself is never installed), even one for
+	// the same block (review N2): the record merge replaces the failed QC
+	// with it (review N1), so the mark is retired here.
+	if e.failedCommit.isSet() && e.roundState.LastCommittedQC().View >= e.failedCommit.view {
+		e.failedCommit = restoreMark{}
+	}
 	if e.failedCommit.isSet() {
 		state.FailedCommitView, state.FailedCommitHash = e.failedCommit.view, e.failedCommit.hash
 	}

@@ -402,7 +402,7 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
 		return nil, err
 	}
-	if err := mergeQCMonotonic(&merged.LastCommittedQC, prev.LastCommittedQC, "last committed"); err != nil {
+	if err := mergeCommittedQC(&merged.LastCommittedQC, state, prev); err != nil {
 		return nil, err
 	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
@@ -413,9 +413,66 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 		state.UnverifiedLockView, state.UnverifiedLockHash, prev.UnverifiedLockView, prev.UnverifiedLockHash)
 	merged.UnverifiedCommitView, merged.UnverifiedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
 		state.UnverifiedCommitView, state.UnverifiedCommitHash, prev.UnverifiedCommitView, prev.UnverifiedCommitHash)
-	merged.FailedCommitView, merged.FailedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
-		state.FailedCommitView, state.FailedCommitHash, prev.FailedCommitView, prev.FailedCommitHash)
+	merged.FailedCommitView, merged.FailedCommitHash = mergeFailedCommitMark(&merged.LastCommittedQC, state, prev)
 	return &merged, nil
+}
+
+// committedFailed reports whether rec's LastCommittedQC is the QC a kind-3
+// failed mark condemned. A mark from rec itself names it by view and block.
+// A mark carried by the other record names it only when that record holds
+// the very same certificate (signature included) or none for that view: an
+// in-memory snapshot carries the mark of the on-disk QC it never installed,
+// and a valid QC for the same block is not condemned with it (review N2).
+func committedFailed(rec, other *ConsensusState) bool {
+	qc := &rec.LastCommittedQC
+	if qc.View == 0 {
+		return false
+	}
+	if restoreMarkNames(rec.FailedCommitView, rec.FailedCommitHash, qc) {
+		return true
+	}
+	if !restoreMarkNames(other.FailedCommitView, other.FailedCommitHash, qc) {
+		return false
+	}
+	o := &other.LastCommittedQC
+	return o.View != qc.View || o.BlockHash != qc.BlockHash || sameQC(o, qc)
+}
+
+// mergeCommittedQC is mergeQCMonotonic for the last committed QC, except
+// that a committed QC that FAILED its check is no floor (review N1): a QC
+// from the other record at the same or a higher view replaces it instead of
+// conflicting with it, so a valid commit for that view never makes every
+// state write fail. dst starts as state's QC. A failed QC never replaces one
+// that is not failed; unverified (kind 2) QCs keep the monotonic rule.
+func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error {
+	stateQC, prevQC := &state.LastCommittedQC, &prev.LastCommittedQC
+	stateFailed, prevFailed := committedFailed(state, prev), committedFailed(prev, state)
+	switch {
+	case prevFailed && !stateFailed && stateQC.View >= prevQC.View:
+		return nil // state's QC replaces the failed one
+	case stateFailed && !prevFailed && prevQC.View >= stateQC.View:
+		*dst = *prevQC
+		return nil
+	}
+	return mergeQCMonotonic(dst, *prevQC, "last committed")
+}
+
+// sameQC reports whether a and b are the same certificate (view, block and
+// aggregate signature).
+func sameQC(a, b *QuorumCertificate) bool {
+	return a.View == b.View && a.BlockHash == b.BlockHash && bytes.Equal(a.AggregateSignature, b.AggregateSignature)
+}
+
+// mergeFailedCommitMark keeps a kind-3 mark only while the merged record
+// still holds the very certificate it condemned; any replacement -- a valid
+// QC for the same view, even for the same block (review N2) -- retires it.
+func mergeFailedCommitMark(merged *QuorumCertificate, state, prev *ConsensusState) (ViewNumber, types.Hash) {
+	stillFailed := committedFailed(state, prev) && sameQC(merged, &state.LastCommittedQC) ||
+		committedFailed(prev, state) && sameQC(merged, &prev.LastCommittedQC)
+	if !stillFailed {
+		return 0, types.Hash{}
+	}
+	return mergeRestoreMark(merged, state.FailedCommitView, state.FailedCommitHash, prev.FailedCommitView, prev.FailedCommitHash)
 }
 
 // CommittedQCMarked reports whether the record's LastCommittedQC carries an
