@@ -85,6 +85,41 @@ vote attempt did not run. Liveness only; reachable only from a gossip peer, and 
 addresses. Present on the pin 3fc75ccb (a current-view bad-root copy after the genuine one fails DA at import). Fixed on
 am48/proposal-copies as in the table above (disagreeing roots cancel the expectation; distinct-root slot in the buffer).
 
+## AM48 step 3 (1.5b restore) + AM50: open items (2026-12-09, branch fix/am48-step3-restore)
+
+- **C-refusal precondition stays OPEN.** A committed QC above the persisted view that fails or cannot be checked
+  falls back to V (ERROR / WARN, counter `hotstuff_am48_committed_qc_fallback_total`) instead of refusing. The gov5
+  column of `TestAM48VoteOrderRestartRows` row `restart_committed_above_view_unverifiable` diverges on purpose:
+  it starts at V with the committed QC marked. Closing it needs the AM48 C-refusal precondition.
+- **Exactness is strict.** Only fixed membership, the set's activation epoch (tagged record, review F1), or a
+  staged set for the epoch its record names when that epoch is next (review F2) are exact; a set carried forward is never authoritative (AM50-1c). On native epoch chains a lock in a carried
+  epoch stays marked until superseded, which costs liveness (no proposal from this node) but not safety.
+- **Latched node stays down.** After an authoritative later failure the node writes
+  `<datadir>/hotstuff-am50-restore-failure` and refuses every start until an operator removes it. If that
+  write fails the process exits with status 70 (review F6).
+- **Legacy active-epoch records are never exact (review F1).** The active record now names the set's ACTIVATION
+  epoch and carries an `am50-activation-epoch` tag. Records written before this change (including vote-store
+  records that held a carried epoch) have no tag: their set is restored but no epoch of it is exact, so a lock in
+  it stays marked until the next set change writes a tagged record. Liveness cost only.
+- **Pin-written L > V repair is not proven (review F5).** The fixture repair subtest covers only the four pin
+  cases, all with L.view <= V and C.view <= V. No pin-written record with L.view > V goes through the restore.
+  It stays OPEN; it is not faked with a synthetic record.
+- **A refused start can still change chaindata on the lock-failure path (review F7).** The profile-1 mark guard
+  now runs before openVoteStore merges the vote store into chaindata. ErrRestoreLockFailed does not: deciding it
+  needs the restored epoch state, which only exists after the merge. The merge only raises monotonic fields to
+  values the vote store already holds durably. Moving the merge after recoverState accepts is left open.
+- **A pin downgrade drops the marks (review F8, rollout).** The pin/main decoder (3fc75ccb) ignores bytes after
+  the seal slot and rewrites the record without them, and an older binary rewriting the active-epoch record drops
+  the activation tag (safe direction). A rollback to the pin followed by a re-upgrade with L <= V then trusts the
+  lock unverified. Rollout: do not downgrade a node that logged an AM50 WARN/ERROR; re-check its lock first.
+  Review N3: the active record now holds the ACTIVATION epoch, so a pin restart with a persisted staged set can
+  hit the pin's own F2 bug (it stages the set for currentEpoch+1 and activates it one epoch early). Chaindata-only
+  pin nodes already have it. Rollout: do not roll a non-profile-1 epoch-chain node back to the pin while a staged
+  validator set is persisted.
+- **mobileverify signs with the validator BLS key outside the latch (review F9).** The mobileverify cohort
+  signer (internal/node/node.go) is not gated by the AM50 latch. It is a non-consensus domain, so a latched node
+  signing there has no consensus safety impact. Every consensus signing path and Seal are gated.
+
 ## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
 
 AM48 FINAL 1.2, no-hold case: a prepare-domain QC of the current view V carried by a VERIFIED higher-view message

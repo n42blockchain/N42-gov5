@@ -327,8 +327,9 @@ func am48Write(t *testing.T, db kv.RwDB, base ConsensusState, view, lvv, lcvv, t
 
 // am48RestartFrom starts a node once (so the stores exist), crashes it,
 // writes the record (view, lvv, lcvv, tv) into every store and restarts a
-// fresh node from them. It fails unless the node restarts in view with
-// exactly those watermarks (5a': restore keeps them).
+// fresh node from them. It fails unless the node restarts in the 5b
+// restart view, max(view, lvv, lcvv, tv), with exactly those watermarks
+// (5a': restore keeps them).
 func am48RestartFrom(t *testing.T, setup *testSetup, mode, store string, view, lvv, lcvv, tv ViewNumber) *am48Node {
 	t.Helper()
 	db := memdb.NewTestDB(t)
@@ -356,9 +357,11 @@ func am48RestartFrom(t *testing.T, setup *testSetup, mode, store string, view, l
 	gLvv, _, gLcvv, _ := n.e.roundState.VoteCommitments()
 	gTv := n.e.roundState.HighestTimeoutView()
 	n.e.mu.Unlock()
-	if gotView != view || gLvv != lvv || gLcvv != lcvv || gTv != tv {
+	// AM48 5b: the restart view is the max of the persisted (= entry) view
+	// and the watermarks.
+	if want := max(view, lvv, lcvv, tv); gotView != want || gLvv != lvv || gLcvv != lcvv || gTv != tv {
 		t.Fatalf("precondition: restarted at view %d lvv %d lcvv %d tv %d, want %d/%d/%d/%d",
-			gotView, gLvv, gLcvv, gTv, view, lvv, lcvv, tv)
+			gotView, gLvv, gLcvv, gTv, want, lvv, lcvv, tv)
 	}
 	return n
 }
@@ -426,33 +429,162 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 	t.Logf("AM48 sign rows: run %d, passed %d, skipped 0", run, passed)
 }
 
-// TestAM48VoteOrderRestartRows: every restart row asserts restart_view,
-// the 5b start rule (max of the watermarks, the entry view, L+1 / C+1 after
-// re-verification), which is held with AM48. Where gov5 can start from the
-// row's record today (lock and committed views not above the persisted
-// view), the 5a' part runs: the watermarks are restored unchanged.
+// TestAM48VoteOrderRestartRows: every restart row through the real
+// restore path (openVoteStore, recoverState), in legacy, legacy two-phase
+// and profile 1, with the chaindata journal only and with the separate
+// vote store: the 5b restart view (max of the persisted view, the
+// watermarks, and L+1 / C+1 above the view after re-verification against
+// the exact validator set), c reset only when L or C sets it, the
+// watermarks restored unchanged (5a'), and the refusal of a lock that does
+// not verify.
+//
+// gov5 maps persisted_view and entry_view to one field: the record that
+// enters w is journalled with View = w (AM38 item 9), so a row's entry
+// view is written as the record's view. gov5 column, deliberately apart
+// from the table: restart_committed_above_view_unverifiable starts at the
+// persisted view instead of refusing, because the 1.5b C refusal waits for
+// its precondition (a pin-written C.view > V that re-verifies), still OPEN.
 func TestAM48VoteOrderRestartRows(t *testing.T) {
 	tab := am48LoadTable(t)
+	const c0 = 3 // c in the record: kept unless L or C sets the view
 	for _, row := range tab.RestartRows {
 		row := row
-		t.Run(row.Name, func(t *testing.T) {
-			if *row.LockView > *row.PersistedView || *row.CommittedView > *row.PersistedView {
-				t.Skip(am48HeldReason)
+		for _, mode := range am48Modes {
+			for _, store := range am48Stores {
+				t.Run(row.Name+"/"+mode+"/"+store, func(t *testing.T) {
+					setup := newTestSetup(t, 4)
+					v := am48Base(t, setup)
+					m := func(x *uint64) ViewNumber { return am48Map(*x, v) }
+					view := max(m(row.PersistedView), m(row.EntryView))
+					qc := func(x *uint64, tag byte, verifies *bool) QuorumCertificate {
+						h := types.Hash{0xA4, 0x50, tag}
+						q := am48QC(t, setup, mode, m(x), h)
+						if verifies != nil && !*verifies {
+							q.BlockHash = types.Hash{0xA4, 0x5F, tag} // signed over another block
+						}
+						return q
+					}
+					lock, committed := qc(row.LockView, 1, row.LockVerifies), qc(row.CommittedView, 2, row.CommittedVerifies)
+					w := row.Watermarks
+					lvv, lcvv, tv := m(w.LastVotedView), m(w.LastCommitVotedView), m(w.TimeoutView)
+
+					db := memdb.NewTestDB(t)
+					path := ""
+					if store == "separate" {
+						path = filepath.Join(t.TempDir(), "votes")
+					}
+					pre := am48Start(t, setup, mode, db, path)
+					pre.s.persistState()
+					pre.crash()
+					base := am48LoadRecord(t, db)
+					base.LockedQC, base.LastCommittedQC, base.ConsecutiveTimeouts = lock, committed, c0
+					am48Write(t, db, *base, view, lvv, lcvv, tv)
+					if path != "" {
+						vdb := openCrashMain(t, path)
+						am48Write(t, vdb, *base, view, lvv, lcvv, tv)
+						vdb.Close()
+					}
+
+					var want *uint64
+					if err := json.Unmarshal(row.RestartView, &want); err != nil {
+						t.Fatal(err)
+					}
+					if row.Name == "restart_committed_above_view_unverifiable" {
+						// gov5 column: the C refusal is not shipped (precondition open).
+						x := uint64(*row.PersistedView)
+						want = &x
+					}
+					n, err := am48TryStart(t, setup, mode, db, path)
+					if want == nil {
+						if err == nil || !errors.Is(err, ErrRestoreLockFailed) {
+							t.Fatalf("start not refused: %v", err)
+						}
+						if got := am48LoadRecord(t, db); got.View != view {
+							t.Fatalf("a refused start moved the record to view %d, want %d", got.View, view)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("start refused: %v", err)
+					}
+					wantView := am48Map(*want, v)
+					n.e.mu.Lock()
+					gotView, gotC := n.e.roundState.CurrentView(), n.e.roundState.ConsecutiveTimeouts()
+					gLvv, _, gLcvv, _ := n.e.roundState.VoteCommitments()
+					gTv := n.e.roundState.HighestTimeoutView()
+					n.e.mu.Unlock()
+					if gotView != wantView {
+						t.Fatalf("restart view %d, want %d (%s)", gotView, wantView, row.Note)
+					}
+					wantC := uint32(c0)
+					if wantView > max(view, lvv, lcvv, tv) {
+						wantC = 0 // L or C set the view (1.6)
+					}
+					if gotC != wantC {
+						t.Fatalf("c = %d, want %d", gotC, wantC)
+					}
+					if gLvv != lvv || gLcvv != lcvv || gTv != tv {
+						t.Fatalf("watermarks %d/%d/%d, want %d/%d/%d", gLvv, gLcvv, gTv, lvv, lcvv, tv)
+					}
+					// The restart entry is journalled before anything runs.
+					if got := am48LoadRecord(t, db); got.View != wantView {
+						t.Fatalf("journalled view %d, want %d", got.View, wantView)
+					}
+					if lockMarked, committedMarked := n.e.RestoreMarks(); lockMarked || committedMarked {
+						t.Fatalf("restore marks lock %v committed %v", lockMarked, committedMarked)
+					}
+					if row.Name == "restart_committed_above_view_unverifiable" {
+						// gov5 column: the forged C fails against its exact set.
+						// It is not installed and the record names it failed
+						// (review F3), so no later restart trusts it.
+						n.e.mu.Lock()
+						installed, failed := n.e.roundState.LastCommittedQC().View, n.e.failedCommit
+						n.e.mu.Unlock()
+						if installed != 0 || !failed.isSet() {
+							t.Fatalf("failed C installed at view %d, failed mark %+v", installed, failed)
+						}
+						if got := am48LoadRecord(t, db); got.FailedCommitView != failed.view {
+							t.Fatalf("failed mark not journalled: %d", got.FailedCommitView)
+						}
+					}
+				})
 			}
-			for _, mode := range am48Modes {
-				for _, store := range am48Stores {
-					t.Run(mode+"/"+store+"/watermarks-restored", func(t *testing.T) {
-						setup := newTestSetup(t, 4)
-						v := am48Base(t, setup)
-						w := row.Watermarks
-						am48RestartFrom(t, setup, mode, store, am48Map(*row.PersistedView, v),
-							am48Map(*w.LastVotedView, v), am48Map(*w.LastCommitVotedView, v), am48Map(*w.TimeoutView, v))
-					})
-				}
-			}
-			t.Run("restart_view", func(t *testing.T) { t.Skip(am48HeldReason) })
-		})
+		}
 	}
+}
+
+// am48TryStart is am48Start returning the restore error instead of failing.
+func am48TryStart(t *testing.T, setup *testSetup, mode string, db kv.RwDB, path string) (n *am48Node, err error) {
+	t.Helper()
+	var e *ConsensusEngine
+	var ch chan EngineOutput
+	if mode == "p1" {
+		e, ch = newP1Engine(t, setup, 0)
+	} else {
+		e, ch = newTestEngine(t, setup, 0)
+		if mode == "legacy2p" {
+			e.SetTwoPhaseVote(true)
+		}
+	}
+	e.SetSelfAddress(setup.validators[0].Address)
+	s := NewService(&HotStuff{engine: e}, nil, db, "test", "test")
+	t.Cleanup(func() { s.cancel(); s.closeVoteStore() })
+	if path != "" {
+		if err := s.ConfigureVoteStore(path, types.Hash{42}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetOperatorVoteFloor(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.openVoteStore(); err != nil {
+		return nil, err
+	}
+	if err := s.recoverState(); err != nil {
+		return nil, err
+	}
+	e.SetVoteJournal(s)
+	return &am48Node{s: s, e: e, ch: ch}, nil
 }
 
 func am48Side(t *testing.T, s am48MergeSide) ConsensusState {

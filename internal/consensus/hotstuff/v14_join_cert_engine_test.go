@@ -307,9 +307,9 @@ func TestJCEntryCertificatesPersist(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		// An empty entry_qc, an empty seal reservation, then one byte of a
-		// later version's field.
-		return tx.Put(modules.HotStuffState, hotstuffStateKey, append(append([]byte(nil), v...), 0, 0, 0, 0, 0, 0, 0, 0, 0x5a))
+		// An empty entry_qc, an empty seal reservation, an empty AM50
+		// marks slot, then one byte of a later version's field.
+		return tx.Put(modules.HotStuffState, hotstuffStateKey, append(append([]byte(nil), v...), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5a))
 	}); err != nil {
 		t.Fatal(err)
 	}
