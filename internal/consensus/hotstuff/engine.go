@@ -1760,9 +1760,15 @@ func (e *ConsensusEngine) CurrentEpochInfoSafe() (uint64, []ValidatorInfo, uint3
 // A fixed (profile-1) set refuses a differing record; the error must stop
 // start-up.
 func (e *ConsensusEngine) RestoreValidatorSet(epoch uint64, validators []ValidatorInfo, f uint32) error {
+	return e.RestoreValidatorRecord(epoch, validators, f, true)
+}
+
+// RestoreValidatorRecord is RestoreValidatorSet for a persisted record that
+// states whether its epoch is the set's activation epoch (AM50 F1).
+func (e *ConsensusEngine) RestoreValidatorRecord(epoch uint64, validators []ValidatorInfo, f uint32, activation bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err := e.epochManager.RestoreActiveSet(epoch, validators, f); err != nil {
+	if err := e.epochManager.RestoreActiveRecord(epoch, validators, f, activation); err != nil {
 		return err
 	}
 	if idx := e.epochManager.CurrentValidatorSet().FindByAddress(e.myAddr); idx >= 0 {
@@ -1785,6 +1791,22 @@ func (e *ConsensusEngine) RestoreStagedSet(validators []ValidatorInfo, f uint32)
 	defer e.mu.Unlock()
 	e.epochManager.StageNextEpoch(validators, f)
 	log.Info("hotstuff: restored staged validator set after restart", "validators", len(validators))
+}
+
+// RestoreStagedEpoch re-stages a persisted staged set for the epoch its
+// record names (AM50 F2); see EpochManager.RestoreStagedEpoch.
+func (e *ConsensusEngine) RestoreStagedEpoch(epoch uint64, validators []ValidatorInfo, f uint32) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.epochManager.RestoreStagedEpoch(epoch, validators, f)
+	log.Info("hotstuff: restored staged validator set after restart", "epoch", epoch, "validators", len(validators))
+}
+
+// ActiveSetInfoSafe is EpochManager.ActiveSetInfo under the engine lock.
+func (e *ConsensusEngine) ActiveSetInfoSafe() (uint64, []ValidatorInfo, uint32, bool, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.epochManager.ActiveSetInfo()
 }
 
 // PreStageFromScheduleSafe stages the next epoch under the engine lock.

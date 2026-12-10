@@ -30,35 +30,41 @@ type voteEpochRecord struct {
 	Epoch      uint64
 	Validators []ValidatorInfo
 	F          uint32
+	// Activation: Epoch is the epoch the set was activated in (the AM50
+	// activation tag on the active record). Meaningless for a staged record,
+	// whose Epoch is the epoch it is staged for.
+	Activation bool
 }
 type voteEpochSnapshot struct{ Active, Staged *voteEpochRecord }
 
 func (e *ConsensusEngine) snapshotVoteEpoch() *voteEpochSnapshot {
 	snapshot := &voteEpochSnapshot{}
-	if epoch, vals, f, ok := e.epochManager.CurrentEpochInfo(); ok {
-		snapshot.Active = &voteEpochRecord{epoch, vals, f}
+	// AM50 F1: the active record names the epoch the set was ACTIVATED in,
+	// never the (possibly carried) current epoch.
+	if epoch, vals, f, activation, ok := e.epochManager.ActiveSetInfo(); ok {
+		snapshot.Active = &voteEpochRecord{epoch, vals, f, activation}
 	}
 	if epoch, vals, f, ok := e.epochManager.StagedEpochInfo(); ok {
-		snapshot.Staged = &voteEpochRecord{epoch, vals, f}
+		snapshot.Staged = &voteEpochRecord{epoch, vals, f, false}
 	}
 	return snapshot
 }
 
 func readVoteEpoch(tx kv.Tx) (*voteEpochSnapshot, error) {
 	snapshot := &voteEpochSnapshot{}
-	epoch, vals, f, ok, err := LoadActiveEpoch(tx)
+	epoch, vals, f, activation, ok, err := LoadActiveEpochRecord(tx)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		snapshot.Active = &voteEpochRecord{epoch, vals, f}
+		snapshot.Active = &voteEpochRecord{epoch, vals, f, activation}
 	}
 	epoch, vals, f, err = LoadStagedEpoch(tx)
 	if err != nil {
 		return nil, err
 	}
 	if len(vals) > 0 {
-		snapshot.Staged = &voteEpochRecord{epoch, vals, f}
+		snapshot.Staged = &voteEpochRecord{epoch, vals, f, false}
 	}
 	return snapshot, nil
 }
@@ -85,7 +91,11 @@ func mergeEpochRecord(a, b *voteEpochRecord) (*voteEpochRecord, error) {
 			return nil, fmt.Errorf("conflicting validator sets for epoch %d", a.Epoch)
 		}
 	}
-	return a, nil
+	// The same set at the same epoch: one tagged side is enough, since an
+	// untagged record (older writer) does not contradict it.
+	merged := *a
+	merged.Activation = a.Activation || b.Activation
+	return &merged, nil
 }
 
 func mergeVoteEpoch(a, b *voteEpochSnapshot) (*voteEpochSnapshot, error) {
@@ -127,7 +137,7 @@ func saveVoteEpoch(tx kv.RwTx, snapshot *voteEpochSnapshot) error {
 	if err != nil {
 		return err
 	}
-	if err = SaveActiveEpoch(tx, snapshot.Active.Epoch, snapshot.Active.Validators, snapshot.Active.F); err != nil {
+	if err = SaveActiveEpochRecord(tx, snapshot.Active.Epoch, snapshot.Active.Validators, snapshot.Active.F, snapshot.Active.Activation); err != nil {
 		return err
 	}
 	if snapshot.Staged == nil {

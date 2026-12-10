@@ -798,10 +798,16 @@ func ClearStagedEpoch(tx kv.RwTx) error {
 // staged record. Keeping both writes in one transaction prevents crash recovery
 // from observing a half-transition.
 func ActivatePersistedEpoch(tx kv.RwTx, epoch uint64, validators []ValidatorInfo, f uint32) error {
+	return activatePersistedEpochRecord(tx, epoch, validators, f, true)
+}
+
+// activatePersistedEpochRecord is ActivatePersistedEpoch with the AM50
+// activation tag stated by the caller (see SaveActiveEpochRecord).
+func activatePersistedEpochRecord(tx kv.RwTx, epoch uint64, validators []ValidatorInfo, f uint32, activation bool) error {
 	if len(validators) == 0 {
 		return fmt.Errorf("refuse to activate empty validator set for epoch %d", epoch)
 	}
-	if err := SaveActiveEpoch(tx, epoch, validators, f); err != nil {
+	if err := SaveActiveEpochRecord(tx, epoch, validators, f, activation); err != nil {
 		return err
 	}
 	return ClearStagedEpoch(tx)
@@ -816,8 +822,23 @@ var activeEpochKey = []byte("active_epoch")
 // every epoch transition (activation), so the on-disk record always reflects the
 // live set. Reuses the staged-epoch wire format (same bytes, different key).
 func SaveActiveEpoch(tx kv.RwTx, epoch uint64, validators []ValidatorInfo, f uint32) error {
+	return SaveActiveEpochRecord(tx, epoch, validators, f, true)
+}
+
+// activeEpochActivationTag follows the validators of an active record whose
+// epoch is the epoch the set was ACTIVATED in (AM50-1c (i)): only such a
+// record may make its set exact for that epoch at restore. A record without
+// it -- written before AM50, by an older binary, or carrying a forward-carried
+// epoch -- restores the set but never as exact. Older decoders ignore
+// trailing bytes, so the tag is backward compatible; an older binary that
+// rewrites the record drops it, which is the safe direction.
+var activeEpochActivationTag = []byte("am50-activation-epoch")
+
+// SaveActiveEpochRecord is SaveActiveEpoch with the activation tag written
+// only when activation is true.
+func SaveActiveEpochRecord(tx kv.RwTx, epoch uint64, validators []ValidatorInfo, f uint32, activation bool) error {
 	count := len(validators)
-	size := 16
+	size := 16 + len(activeEpochActivationTag)
 	for _, v := range validators {
 		size += 20 + 4 + len(v.PublicKey.Marshal())
 	}
@@ -835,7 +856,36 @@ func SaveActiveEpoch(tx kv.RwTx, epoch uint64, validators []ValidatorInfo, f uin
 		copy(buf[offset:offset+len(pkBytes)], pkBytes)
 		offset += len(pkBytes)
 	}
+	if activation {
+		offset += copy(buf[offset:], activeEpochActivationTag)
+	}
 	return tx.Put(modules.HotStuffState, activeEpochKey, buf[:offset])
+}
+
+// LoadActiveEpochRecord is LoadActiveEpoch plus whether the record carries
+// the activation tag (its epoch is the set's activation epoch).
+func LoadActiveEpochRecord(tx kv.Tx) (epoch uint64, validators []ValidatorInfo, f uint32, activation, ok bool, err error) {
+	epoch, validators, f, ok, err = LoadActiveEpoch(tx)
+	if err != nil || !ok {
+		return epoch, validators, f, false, ok, err
+	}
+	val, err := readRecoveryRecord(tx, activeEpochKey, "active epoch")
+	if err != nil {
+		return 0, nil, 0, false, false, err
+	}
+	return epoch, validators, f, bytes.HasSuffix(val, activeEpochActivationTag) && activeEpochRecordLen(val) == len(val)-len(activeEpochActivationTag), true, nil
+}
+
+// activeEpochRecordLen is the length of the record's validator part (the
+// bytes LoadActiveEpoch reads); val decoded without error.
+func activeEpochRecordLen(val []byte) int {
+	count := binary.LittleEndian.Uint32(val[12:16])
+	offset := 16
+	for i := uint32(0); i < count; i++ {
+		offset += 20
+		offset += 4 + int(binary.LittleEndian.Uint32(val[offset:offset+4]))
+	}
+	return offset
 }
 
 // LoadActiveEpoch loads the persisted active validator set. Returns ok=false when

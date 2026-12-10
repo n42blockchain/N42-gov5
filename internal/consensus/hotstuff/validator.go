@@ -329,6 +329,15 @@ type EpochManager struct {
 	// currentSet: AdvanceEpoch carries the set forward across a boundary with
 	// nothing staged, because no reconfiguration was committed for it.
 	setSinceEpoch uint64
+	// setSinceUnsure is set when setSinceEpoch is not known to be the epoch in
+	// which currentSet was ACTIVATED: a restored active record that does not
+	// say so (written before AM50, or merged from one), or a clamp. Then no
+	// epoch of currentSet is exact (AM50-1c (i)). The zero value (genesis, a
+	// set activated here, a tagged record) is exact.
+	setSinceUnsure bool
+	// nextSetEpoch is the epoch nextSet was staged for: currentEpoch+1 when
+	// staged here, the record's own epoch when restored (AM50-1c (i), F2).
+	nextSetEpoch uint64
 	// spans keeps the epoch ranges of the most recent replaced sets, so strict
 	// (sync) verification still resolves carried-forward epochs just before a
 	// set change. Bounded by maxHistoricalEpochs.
@@ -453,7 +462,7 @@ func (em *EpochManager) StagedEpochInfo() (uint64, []ValidatorInfo, uint32, bool
 	if em.nextSet == nil {
 		return 0, nil, 0, false
 	}
-	nextEpoch := em.currentEpoch + 1
+	nextEpoch := em.nextSetEpoch
 	validators := make([]ValidatorInfo, em.nextSet.Len())
 	for i := uint32(0); i < em.nextSet.Len(); i++ {
 		addr, _ := em.nextSet.GetAddress(ValidatorIndex(i))
@@ -533,9 +542,10 @@ func (em *EpochManager) FindValidatorSetByLen(n uint32) *ValidatorSet {
 // at or before this view — the case for a chain enabling epochs for the first
 // time, whose set has been static — so no historical set is lost. Moving
 // forward carries the current set over the skipped epochs exactly as
-// AdvanceEpoch does with nothing staged; a set restored as staged for the
-// next epoch is activated at its boundary first, since the recovered view is
-// already past it. Returns true when that activation changed the set. No-op
+// AdvanceEpoch does with nothing staged; a staged set whose epoch the
+// recovered view has reached is activated at the boundary of ITS epoch (the
+// record's, AM50 F2), one staged for a later epoch stays staged, and one for
+// an epoch the active set already covers is dropped. Returns true when that activation changed the set. No-op
 // when epochs are disabled. Must be called under the engine lock.
 func (em *EpochManager) SeedCurrentEpoch(view uint64) bool {
 	if em.epochLength == 0 {
@@ -543,12 +553,20 @@ func (em *EpochManager) SeedCurrentEpoch(view uint64) bool {
 	}
 	target := em.EpochForView(view)
 	changed := false
-	if target > em.currentEpoch && em.nextSet != nil {
-		changed = em.AdvanceEpoch(em.BoundaryViewForEpoch(em.currentEpoch + 1))
+	if em.nextSet != nil && em.nextSetEpoch <= em.setSinceEpoch {
+		// A staged record for an epoch the active set already covers is stale.
+		em.nextSet, em.nextSetEpoch = nil, 0
+	}
+	if em.nextSet != nil && em.nextSetEpoch <= target && em.nextSetEpoch > em.currentEpoch {
+		// Activate the staged set at the boundary of ITS epoch; the epochs
+		// before it carried the current set.
+		em.currentEpoch = em.nextSetEpoch - 1
+		changed = em.AdvanceEpoch(em.BoundaryViewForEpoch(em.nextSetEpoch))
 	}
 	em.currentEpoch = target
 	if em.setSinceEpoch > em.currentEpoch {
 		em.setSinceEpoch = em.currentEpoch
+		em.setSinceUnsure = true
 	}
 	return changed
 }
@@ -607,10 +625,12 @@ func (em *EpochManager) ExactValidatorSetForView(view uint64) (*ValidatorSet, bo
 		return em.currentSet, em.currentSet != nil
 	}
 	epoch := em.EpochForView(view)
-	if epoch == em.setSinceEpoch && epoch <= em.currentEpoch && em.currentSet != nil {
+	if !em.setSinceUnsure && epoch == em.setSinceEpoch && epoch <= em.currentEpoch && em.currentSet != nil {
 		return em.currentSet, true
 	}
-	if em.nextSet != nil && epoch == em.currentEpoch+1 {
+	// A staged set is exact only for the epoch it was staged for, and only
+	// when that is the next epoch now.
+	if em.nextSet != nil && epoch == em.nextSetEpoch && em.nextSetEpoch == em.currentEpoch+1 {
 		return em.nextSet, true
 	}
 	return nil, false
@@ -624,6 +644,33 @@ func (em *EpochManager) StageNextEpoch(validators []ValidatorInfo, faultToleranc
 		return
 	}
 	em.nextSet = NewValidatorSet(validators, faultTolerance)
+	em.nextSetEpoch = em.currentEpoch + 1
+}
+
+// RestoreStagedEpoch re-stages a persisted staged set for the epoch its
+// record names (not for currentEpoch+1): SeedCurrentEpoch activates it at
+// that epoch's boundary, and it is exact only while that epoch is next.
+// A pinned set refuses it like StageNextEpoch.
+func (em *EpochManager) RestoreStagedEpoch(epoch uint64, validators []ValidatorInfo, faultTolerance uint32) {
+	if em.fixedSet {
+		log.Warn("Refused to stage a validator set change: the validator set is fixed (profile 1)", "validators", len(validators))
+		return
+	}
+	em.nextSet = NewValidatorSet(validators, faultTolerance)
+	em.nextSetEpoch = epoch
+}
+
+// ActiveSetInfo returns the active set with the epoch it was ACTIVATED in
+// (setSinceEpoch) and whether that epoch is known to be the activation
+// epoch, for the persisted active record. Unlike CurrentEpochInfo it never
+// reports a carried epoch, so a restored record cannot make a carried set
+// exact (AM50-1c (i), F1).
+func (em *EpochManager) ActiveSetInfo() (epoch uint64, validators []ValidatorInfo, f uint32, activation, ok bool) {
+	_, vals, f, ok := em.CurrentEpochInfo()
+	if !ok {
+		return 0, nil, 0, false, false
+	}
+	return em.setSinceEpoch, vals, f, !em.setSinceUnsure, true
 }
 
 // HasStagedNext returns whether a next epoch validator set has been staged.
@@ -659,6 +706,14 @@ func (em *EpochManager) CurrentEpochInfo() (uint64, []ValidatorInfo, uint32, boo
 // from the recovered view via SeedCurrentEpoch). The caller must handle
 // the error.
 func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInfo, f uint32) error {
+	return em.RestoreActiveRecord(epoch, validators, f, true)
+}
+
+// RestoreActiveRecord is RestoreActiveSet for a persisted record: activation
+// says whether the record's epoch is known to be the epoch the set was
+// activated in (an AM50-tagged record). Without it the set is restored but
+// no epoch of it is exact.
+func (em *EpochManager) RestoreActiveRecord(epoch uint64, validators []ValidatorInfo, f uint32, activation bool) error {
 	if em.fixedSet {
 		if diff := validatorSetDiff(em.currentSet, validators, f); diff != "" {
 			log.Warn("Refused to restore a validator set: the validator set is fixed (profile 1)", "epoch", epoch, "diff", diff)
@@ -673,6 +728,7 @@ func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInf
 	em.currentSet = newSet
 	em.currentEpoch = epoch
 	em.setSinceEpoch = epoch
+	em.setSinceUnsure = !activation
 	return nil
 }
 
@@ -690,7 +746,7 @@ func (em *EpochManager) PeekNextSet() *ValidatorSet {
 // current set stays active: the epoch counter still advances (keeping
 // currentEpoch == EpochForView of the current view) and false is returned.
 func (em *EpochManager) AdvanceEpoch(boundaryView uint64) bool {
-	if em.nextSet == nil {
+	if em.nextSet == nil || em.nextSetEpoch > em.currentEpoch+1 {
 		em.currentEpoch++
 		return false
 	}
@@ -706,8 +762,10 @@ func (em *EpochManager) AdvanceEpoch(boundaryView uint64) bool {
 	em.setSinceView = boundaryView
 	em.currentEpoch++
 	em.setSinceEpoch = em.currentEpoch
+	em.setSinceUnsure = false
 	em.currentSet = em.nextSet
 	em.nextSet = nil
+	em.nextSetEpoch = 0
 	return true
 }
 

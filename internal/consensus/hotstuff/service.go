@@ -1193,9 +1193,10 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// Atomically clear the consumed staged record in the same transaction.
 		if s.db != nil {
 			if ce := s.engine.Engine(); ce != nil {
-				if epoch, validators, f, ok := ce.CurrentEpochInfoSafe(); ok {
+				// AM50 F1: the record names the set's activation epoch.
+				if epoch, validators, f, activation, ok := ce.ActiveSetInfoSafe(); ok {
 					if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
-						return ActivatePersistedEpoch(tx, epoch, validators, f)
+						return activatePersistedEpochRecord(tx, epoch, validators, f, activation)
 					}); err != nil {
 						log.Error("failed to atomically persist active epoch transition", "err", err)
 					}
@@ -1911,13 +1912,14 @@ func (s *Service) recoverEpochState() error {
 		aVals  []ValidatorInfo
 		aF     uint32
 		aOk    bool
+		aAct   bool
 		sEpoch uint64
 		sVals  []ValidatorInfo
 		sF     uint32
 	)
 	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		var e1 error
-		aEpoch, aVals, aF, aOk, e1 = LoadActiveEpoch(tx)
+		aEpoch, aVals, aF, aAct, aOk, e1 = LoadActiveEpochRecord(tx)
 		if e1 != nil {
 			return e1
 		}
@@ -1948,12 +1950,12 @@ func (s *Service) recoverEpochState() error {
 		return nil
 	}
 	if aOk && len(aVals) > 0 {
-		if err := ce.RestoreValidatorSet(aEpoch, aVals, aF); err != nil {
+		if err := ce.RestoreValidatorRecord(aEpoch, aVals, aF, aAct); err != nil {
 			return err
 		}
 	}
 	if len(sVals) > 0 {
-		ce.RestoreStagedSet(sVals, sF)
+		ce.RestoreStagedEpoch(sEpoch, sVals, sF)
 	}
 	return nil
 }
