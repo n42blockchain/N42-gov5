@@ -222,7 +222,7 @@ func run(o options) (err error) {
 		}
 	}()
 
-	fmt.Fprintf(o.out, "source env      : %s\nwork env        : %s\ndestination     : %s (created by rename after VERIFY OK)\ndatadir mode    : %v\n",
+	fmt.Fprintf(o.out, "source env      : %s\nwork env        : %s\ndestination     : %s (created by rename once the verify passes)\ndatadir mode    : %v\n",
 		l.srcEnv, l.dstEnv, final.dstRoot, l.datadir)
 
 	// Every source transaction below belongs to this goroutine; MDBX binds a
