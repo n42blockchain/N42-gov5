@@ -59,10 +59,13 @@ func (s TxCommitQCSource) CanonicalHeader(n uint64) *block.Header {
 // LastCommittedQC is the highest-view commit QC this node recorded: a
 // member's from its consensus record, a keyless follower's from the record
 // DecideFollower keeps next to it (hotstuff.SaveFollowerCommitQC). The caller
-// still checks that the QC names a canonical, committed block.
+// still checks that the QC names a canonical, committed block. A committed
+// QC the record marks unverified-at-restore (AM50 7a) or failed (AM48 1.5b)
+// is not held and never offered (review F4).
 func (s TxCommitQCSource) LastCommittedQC() *hotstuff.QuorumCertificate {
 	var best *hotstuff.QuorumCertificate
-	if st, err := hotstuff.LoadConsensusState(s.Tx); err == nil && st != nil && st.LastCommittedQC.View != 0 {
+	if st, err := hotstuff.LoadConsensusState(s.Tx); err == nil && st != nil && st.LastCommittedQC.View != 0 &&
+		!st.CommittedQCMarked() {
 		qc := st.LastCommittedQC.Clone()
 		best = &qc
 	}

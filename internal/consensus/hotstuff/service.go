@@ -432,10 +432,17 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		return
 	}
 	// Profile 1: a member that may not vote in view builds nothing for it.
+	// AM50 (every chain): nor does a node whose lock or committed QC is
+	// kept unverified at restore, or whose restore latch is set.
 	if ce := s.consensusEngine(); ce != nil {
 		if reason := ce.ProductionRefused(view); reason != "" {
 			s.pendingProduction = nil
 			noteProductionRefused(view, reason, "trigger")
+			return
+		}
+		if reason := ce.RestoreProductionRefused(); reason != "" {
+			s.pendingProduction = nil
+			noteRestoreProductionRefused(view, reason, "trigger")
 			return
 		}
 	}
@@ -734,6 +741,11 @@ type Service struct {
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
 	// production and no outbound consensus message afterwards.
 	safetyHalted atomic.Bool
+	// restoreHalted is set when a lock kept unverified at restore failed a
+	// later authoritative check (AM50): no outbound consensus message, the
+	// service context is cancelled, and the failure marker refuses the next
+	// start.
+	restoreHalted atomic.Bool
 }
 
 // NewService creates a new HotStuff service.
@@ -794,9 +806,14 @@ func (s *Service) SetH2V4Identity(identity H2V4ChainIdentity) {
 
 // Start begins the service goroutines.
 func (s *Service) Start() error {
+	// AM50 design lesson 1: the failure marker refuses every start.
+	if err := CheckRestoreFailureMarker(s.engine.DataDir()); err != nil {
+		return err
+	}
 	if s.engine.Engine() == nil {
 		return fmt.Errorf("hotstuff: consensus engine not initialized, call InitEngine first")
 	}
+	s.engine.Engine().SetRestoreFailureSink(s.restoreFailureSink)
 	if err := s.openVoteStore(); err != nil {
 		return err
 	}
@@ -1176,9 +1193,10 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// Atomically clear the consumed staged record in the same transaction.
 		if s.db != nil {
 			if ce := s.engine.Engine(); ce != nil {
-				if epoch, validators, f, ok := ce.CurrentEpochInfoSafe(); ok {
+				// AM50 F1: the record names the set's activation epoch.
+				if epoch, validators, f, activation, ok := ce.ActiveSetInfoSafe(); ok {
 					if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
-						return ActivatePersistedEpoch(tx, epoch, validators, f)
+						return activatePersistedEpochRecord(tx, epoch, validators, f, activation)
 					}); err != nil {
 						log.Error("failed to atomically persist active epoch transition", "err", err)
 					}
@@ -1894,13 +1912,14 @@ func (s *Service) recoverEpochState() error {
 		aVals  []ValidatorInfo
 		aF     uint32
 		aOk    bool
+		aAct   bool
 		sEpoch uint64
 		sVals  []ValidatorInfo
 		sF     uint32
 	)
 	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		var e1 error
-		aEpoch, aVals, aF, aOk, e1 = LoadActiveEpoch(tx)
+		aEpoch, aVals, aF, aAct, aOk, e1 = LoadActiveEpochRecord(tx)
 		if e1 != nil {
 			return e1
 		}
@@ -1931,12 +1950,12 @@ func (s *Service) recoverEpochState() error {
 		return nil
 	}
 	if aOk && len(aVals) > 0 {
-		if err := ce.RestoreValidatorSet(aEpoch, aVals, aF); err != nil {
+		if err := ce.RestoreValidatorRecord(aEpoch, aVals, aF, aAct); err != nil {
 			return err
 		}
 	}
 	if len(sVals) > 0 {
-		ce.RestoreStagedSet(sVals, sF)
+		ce.RestoreStagedEpoch(sEpoch, sVals, sF)
 	}
 	return nil
 }
@@ -1992,9 +2011,9 @@ func (s *Service) recoverState() error {
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
-	if state.LockedQC.View > state.View || state.LastCommittedQC.View > state.View {
-		return fmt.Errorf("corrupted consensus state: QC view exceeds state view %d", state.View)
-	}
+	// A lock or committed QC above the persisted view is no longer refused
+	// here: the AM48 1.5b repair below re-checks it (a pin binary writes
+	// L > V, and so does a crash between the lock write and the view write).
 	// The active epoch may have reached disk before its round checkpoint.
 	// Never seed an already-restored validator set back into an earlier epoch.
 	ce := s.engine.Engine()
@@ -2030,11 +2049,30 @@ func (s *Service) recoverState() error {
 	if ce == nil {
 		return nil
 	}
+	// AM48 1.5b / AM50: the restart view, the re-check of L and C above the
+	// view, the unverified-at-restore marks. Journalled before anything is
+	// applied, and nothing is signed before the engine runs.
+	plan, err := ce.PlanRestart(state)
+	if err != nil {
+		if errors.Is(err, ErrRestoreLockFailed) &&
+			restoreMarkNames(state.UnverifiedLockView, state.UnverifiedLockHash, &state.LockedQC) {
+			// A lock marked at an earlier restart failed its authoritative
+			// check now: make the failure durable (AM50 item 3).
+			if werr := WriteRestoreFailureMarker(s.engine.DataDir(), err.Error()); werr != nil {
+				log.Error("hotstuff: AM50 failure marker could not be written; the next start will NOT refuse", "err", werr)
+			}
+		}
+		return err
+	}
+	if err := s.journalRestartPlan(state, plan); err != nil {
+		return fmt.Errorf("journal the restart entry (AM48 1.5b): %w", err)
+	}
 	currentView := ce.CurrentView()
 	if !noJournal || state.View > currentView {
-		ce.RestoreState(state.View, state.LockedQC, state.LastCommittedQC, state.ConsecutiveTimeouts)
+		ce.RestoreState(state.View, state.LockedQC, committedQCToInstall(state, plan), state.ConsecutiveTimeouts)
 		log.Info("hotstuff: engine restored to persisted state", "view", state.View)
 	}
+	ce.ApplyRestartPlan(plan)
 
 	// Vote commitments are restored UNCONDITIONALLY — including when the
 	// persisted view was not ahead. They are the double-vote guard: skipping
@@ -2099,6 +2137,77 @@ func (s *Service) recoverState() error {
 
 	return nil
 }
+
+// journalRestartPlan applies plan to state and, when it changes the
+// record (a higher restart view, a new or re-checked AM50 mark), journals
+// the restart entry in chaindata and in the independent vote store (when
+// open) before the engine is restored: the entry is journalled first and
+// nothing is signed (AM50 item 2). c resets only when L or C set the view
+// (AM48 1.6); a watermark keeps it.
+func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) error {
+	changed := false
+	if plan.view > state.View {
+		log.Info("hotstuff: AM48 1.5b restart view above the persisted view", "persistedView", state.View,
+			"restartView", plan.view, "source", plan.source, "lockedQCView", state.LockedQC.View,
+			"committedQCView", state.LastCommittedQC.View, "lastVotedView", state.LastVotedView,
+			"lastCommitVotedView", state.LastCommitVotedView, "highestTimeoutView", state.HighestTimeoutView,
+			"resetTimeouts", plan.resetTimeouts)
+		state.View = plan.view
+		if plan.resetTimeouts {
+			state.ConsecutiveTimeouts = 0
+		}
+		changed = true
+	}
+	if m := plan.lockMark; m.isSet() && (state.UnverifiedLockView != m.view || state.UnverifiedLockHash != m.hash) {
+		state.UnverifiedLockView, state.UnverifiedLockHash = m.view, m.hash
+		changed = true
+	}
+	if m := plan.commitMark; m.isSet() && !m.failed && (state.UnverifiedCommitView != m.view || state.UnverifiedCommitHash != m.hash) {
+		state.UnverifiedCommitView, state.UnverifiedCommitHash = m.view, m.hash
+		changed = true
+	}
+	if m := plan.commitMark; m.failed && (state.FailedCommitView != m.view || state.FailedCommitHash != m.hash) {
+		state.FailedCommitView, state.FailedCommitHash = m.view, m.hash
+		changed = true
+	}
+	if !changed || s.db == nil {
+		return nil
+	}
+	write := func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }
+	if s.voteDB != nil {
+		if err := s.voteDB.Update(s.ctx, write); err != nil {
+			return err
+		}
+	}
+	return s.db.Update(s.ctx, write)
+}
+
+// restoreFailureSink is the engine's AM50 failure sink: it halts outbound
+// consensus traffic, writes the durable failure marker and stops the
+// service. Called on the engine goroutine with the engine lock held.
+func (s *Service) restoreFailureSink(reason string) error {
+	s.restoreHalted.Store(true)
+	err := WriteRestoreFailureMarker(s.engine.DataDir(), reason)
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if err != nil {
+		// Review F6: without the marker the next start might re-mark the
+		// lock instead of refusing (the exact set may have been known only
+		// in memory). Keep the process down instead: exit non-zero now.
+		log.Error("hotstuff: AM50 failure marker could not be written; exiting so this node does not restart "+
+			"into the same state unrefused", "datadir", s.engine.DataDir(), "err", err)
+		restoreFatalExit(restoreFatalExitCode)
+	}
+	return err
+}
+
+// restoreFatalExitCode is the process exit status after a runtime AM50
+// latch whose failure marker could not be written (review F6).
+const restoreFatalExitCode = 70
+
+// restoreFatalExit ends the process; a variable so tests can observe it.
+var restoreFatalExit = os.Exit
 
 // appliedOnRecovery reports whether the block hash is executed locally: it
 // lies on the lineage of the QMDB applied marker (compared by hash at every

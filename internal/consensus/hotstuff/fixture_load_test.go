@@ -232,9 +232,79 @@ func TestAM48PinFixtureLoad(t *testing.T) {
 		})
 	}
 
+	// AM48 step 3 (1.5b restore, AM50): each pin-written record through the
+	// real restore path (Service.recoverState) on profile 1. Every case has
+	// L.view <= V and C.view <= V, so nothing is re-verified, nothing is
+	// marked and nothing refuses: the node restarts in the 5b view,
+	// max(V, lvv, lcvv, tv) (the entry view is V in gov5), with the lock,
+	// the committed QC, c and the watermarks as journalled, and the record
+	// is not rewritten. The C-refusal precondition (a pin-written
+	// C.view > V that re-verifies) is NOT covered here and stays OPEN.
 	t.Run("repair", func(t *testing.T) {
-		// TODO(AM48 step 3, 1.5b restore): assert the repair path on these
-		// pin-written records once step 3 lands; that code does not exist yet.
-		t.Skip("TODO AM48 step 3: repair of a pin-written record is not implemented yet")
+		for _, tc := range am48PinCases {
+			t.Run(tc.dir, func(t *testing.T) {
+				blob, err := os.ReadFile(filepath.Join(am48PinFixtureDir, tc.dir, "state.bin"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				db := memdb.NewTestDB(t)
+				ctx := context.Background()
+				if err := db.Update(ctx, func(tx kv.RwTx) error {
+					return tx.Put(modules.HotStuffState, hotstuffStateKey, blob)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var st *ConsensusState
+				if err := db.View(ctx, func(tx kv.Tx) (err error) { st, err = LoadConsensusState(tx); return err }); err != nil {
+					t.Fatal(err)
+				}
+				if st.LockedQC.View > st.View || st.LastCommittedQC.View > st.View {
+					t.Fatalf("case outside C.view <= V / L.view <= V: %+v", st)
+				}
+				if st.UnverifiedLockView != 0 || st.UnverifiedCommitView != 0 {
+					t.Fatal("the pin wrote an AM50 mark")
+				}
+
+				re := NewConsensusEngine(0, nil, vs, 24000, 96000, make(chan EngineOutput, 64))
+				re.EnableH2V4(identity)
+				re.SetProfile1(vs)
+				re.leaderTenure = c.LeaderTenure
+				plan, err := re.PlanRestart(st)
+				if err != nil {
+					t.Fatalf("plan: %v", err)
+				}
+				want := max(st.View, st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView)
+				if plan.view != want || plan.resetTimeouts || plan.lockMark.isSet() || plan.commitMark.isSet() {
+					t.Fatalf("plan %+v, want view %d, c kept, no marks", plan, want)
+				}
+
+				s := &Service{engine: &HotStuff{engine: re}, db: db, ctx: ctx}
+				if err := s.recoverState(); err != nil {
+					t.Fatalf("recoverState refused a pin-written record: %v", err)
+				}
+				restartAssert(t, re, want, st.LockedQC, st.LastCommittedQC, st.ConsecutiveTimeouts)
+				re.mu.Lock()
+				lvv, _, lcvv, _ := re.roundState.VoteCommitments()
+				tv := re.roundState.HighestTimeoutView()
+				re.mu.Unlock()
+				if lvv != st.LastVotedView || lcvv != st.LastCommitVotedView || tv != st.HighestTimeoutView {
+					t.Fatalf("watermarks %d/%d/%d, journalled %d/%d/%d", lvv, lcvv, tv,
+						st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView)
+				}
+				if lock, committed := re.RestoreMarks(); lock || committed {
+					t.Fatal("a pin-written record was marked unverified")
+				}
+				var after []byte
+				if err := db.View(ctx, func(tx kv.Tx) (err error) {
+					after, err = tx.GetOne(modules.HotStuffState, hotstuffStateKey)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(after, blob) {
+					t.Fatal("the restore rewrote the pin record although the view did not move")
+				}
+			})
+		}
 	})
 }

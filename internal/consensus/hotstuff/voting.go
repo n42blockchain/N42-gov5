@@ -360,7 +360,11 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 
 	// Leader self-vote for CommitVote (Round 2).
 	commitMsg := e.commitSigningMessage(view, blockHash)
-	commitSig := e.secretKey.Sign(commitMsg)
+	commitSig, err := e.signLocked(commitMsg)
+	if err != nil {
+		log.Error("hotstuff: not casting the leader's CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	if e.commitCollector != nil {
 		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	}
@@ -396,7 +400,11 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 		return err // abstain for now: the commitment is not durable
 	}
 	log.Info("two-phase vote: leader casting its held commit vote", "view", view, "blockHash", blockHash)
-	commitSig := e.secretKey.Sign(e.commitSigningMessage(view, blockHash))
+	commitSig, err := e.signLocked(e.commitSigningMessage(view, blockHash))
+	if err != nil {
+		log.Error("hotstuff: not casting the held leader CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	return e.tryFormCommitQC()
 }

@@ -30,35 +30,41 @@ type voteEpochRecord struct {
 	Epoch      uint64
 	Validators []ValidatorInfo
 	F          uint32
+	// Activation: Epoch is the epoch the set was activated in (the AM50
+	// activation tag on the active record). Meaningless for a staged record,
+	// whose Epoch is the epoch it is staged for.
+	Activation bool
 }
 type voteEpochSnapshot struct{ Active, Staged *voteEpochRecord }
 
 func (e *ConsensusEngine) snapshotVoteEpoch() *voteEpochSnapshot {
 	snapshot := &voteEpochSnapshot{}
-	if epoch, vals, f, ok := e.epochManager.CurrentEpochInfo(); ok {
-		snapshot.Active = &voteEpochRecord{epoch, vals, f}
+	// AM50 F1: the active record names the epoch the set was ACTIVATED in,
+	// never the (possibly carried) current epoch.
+	if epoch, vals, f, activation, ok := e.epochManager.ActiveSetInfo(); ok {
+		snapshot.Active = &voteEpochRecord{epoch, vals, f, activation}
 	}
 	if epoch, vals, f, ok := e.epochManager.StagedEpochInfo(); ok {
-		snapshot.Staged = &voteEpochRecord{epoch, vals, f}
+		snapshot.Staged = &voteEpochRecord{epoch, vals, f, false}
 	}
 	return snapshot
 }
 
 func readVoteEpoch(tx kv.Tx) (*voteEpochSnapshot, error) {
 	snapshot := &voteEpochSnapshot{}
-	epoch, vals, f, ok, err := LoadActiveEpoch(tx)
+	epoch, vals, f, activation, ok, err := LoadActiveEpochRecord(tx)
 	if err != nil {
 		return nil, err
 	}
 	if ok {
-		snapshot.Active = &voteEpochRecord{epoch, vals, f}
+		snapshot.Active = &voteEpochRecord{epoch, vals, f, activation}
 	}
 	epoch, vals, f, err = LoadStagedEpoch(tx)
 	if err != nil {
 		return nil, err
 	}
 	if len(vals) > 0 {
-		snapshot.Staged = &voteEpochRecord{epoch, vals, f}
+		snapshot.Staged = &voteEpochRecord{epoch, vals, f, false}
 	}
 	return snapshot, nil
 }
@@ -85,7 +91,11 @@ func mergeEpochRecord(a, b *voteEpochRecord) (*voteEpochRecord, error) {
 			return nil, fmt.Errorf("conflicting validator sets for epoch %d", a.Epoch)
 		}
 	}
-	return a, nil
+	// The same set at the same epoch: one tagged side is enough, since an
+	// untagged record (older writer) does not contradict it.
+	merged := *a
+	merged.Activation = a.Activation || b.Activation
+	return &merged, nil
 }
 
 func mergeVoteEpoch(a, b *voteEpochSnapshot) (*voteEpochSnapshot, error) {
@@ -127,7 +137,7 @@ func saveVoteEpoch(tx kv.RwTx, snapshot *voteEpochSnapshot) error {
 	if err != nil {
 		return err
 	}
-	if err = SaveActiveEpoch(tx, snapshot.Active.Epoch, snapshot.Active.Validators, snapshot.Active.F); err != nil {
+	if err = SaveActiveEpochRecord(tx, snapshot.Active.Epoch, snapshot.Active.Validators, snapshot.Active.F, snapshot.Active.Activation); err != nil {
 		return err
 	}
 	if snapshot.Staged == nil {
@@ -160,10 +170,12 @@ func (s *Service) ConfigureVoteStore(path string, genesis types.Hash, requested 
 	return nil
 }
 
-func validRecoveryState(state *ConsensusState) error {
-	if state != nil && (state.LockedQC.View > state.View || state.LastCommittedQC.View > state.View) {
-		return fmt.Errorf("vote store: QC exceeds snapshot view")
-	}
+// validRecoveryState used to refuse a record whose lock or committed QC
+// is above its view. Since AM48 1.5b such a record is repaired at restore
+// (Service.recoverState re-checks the QC against its exact validator set,
+// refuses one that fails, and keeps one it cannot check marked, AM50), so
+// nothing is refused here any more.
+func validRecoveryState(*ConsensusState) error {
 	return nil
 }
 
@@ -261,6 +273,20 @@ func (s *Service) openVoteStore() (retErr error) {
 	if err = db.View(s.ctx, func(tx kv.Tx) error { return s.profile1CheckStoredEpochs("vote store", tx) }); err != nil {
 		return err
 	}
+	// AM50 item 7 / review F7: likewise a profile-1 restore mark in either
+	// record refuses the start before the merge writes chaindata.
+	if err = s.profile1CheckRestoreMarks("vote store", journal); err != nil {
+		return err
+	}
+	if err = s.db.View(s.ctx, func(tx kv.Tx) error {
+		main, e := LoadConsensusState(tx)
+		if e != nil {
+			return e
+		}
+		return s.profile1CheckRestoreMarks("chaindata", main)
+	}); err != nil {
+		return err
+	}
 	if len(binding) == 0 {
 		if marked || bindingPresent || journal != nil || epochs.Active != nil || epochs.Staged != nil {
 			return fmt.Errorf("independent vote store identity missing")
@@ -299,6 +325,21 @@ func (s *Service) openVoteStore() (retErr error) {
 		}
 	}
 	s.voteDB = db
+	return nil
+}
+
+// profile1CheckRestoreMarks refuses a profile-1 record that carries an AM50
+// unverified-at-restore mark (planRestartLocked's guard, run before any
+// store is written). nil on other chains and for a missing record.
+func (s *Service) profile1CheckRestoreMarks(store string, st *ConsensusState) error {
+	ce := s.engine.Engine()
+	if ce == nil || st == nil || ce.profile1SetSafe() == nil {
+		return nil
+	}
+	if st.UnverifiedLockView != 0 || st.UnverifiedCommitView != 0 {
+		return fmt.Errorf("%w: %s record, lock mark view %d, committed mark view %d",
+			ErrProfile1UnverifiedMark, store, st.UnverifiedLockView, st.UnverifiedCommitView)
+	}
 	return nil
 }
 
