@@ -92,8 +92,9 @@ cat <<EOF
 
 Done, marker $MARKER present. The source is untouched. Next (manual, operator):
   0. use DST only while $MARKER exists and ends in "VERIFY OK"
-  1. stop every process on $SRC
-  2. mv $SRC $SRC.bak
-  3. mv $DST $SRC
-  4. start the node and check it; once verified: rm -rf $SRC.bak
+  1. do not rename or move anything: point the node's launcher at DST
+     (for the chain-94 launcher: SRC=$DST), so $SRC stays untouched as
+     the fallback
+  2. start the node from DST and check it; keep $SRC until the fallback
+     is no longer needed
 EOF

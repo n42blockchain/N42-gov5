@@ -338,7 +338,7 @@ start-up holder check.
 ```bash
 go build -tags nosqlite,noboltdb -o build/bin/n42-drop-witness ./cmd/n42-drop-witness
 SRC=/data/target-datadir DST=/data/target-datadir.nowit scripts/replay-drop-witness.sh
-# then, by hand: stop the node, mv SRC SRC.bak, mv DST SRC, start, verify, rm SRC.bak
+# then: point the launcher at DST (chain-94 launcher: SRC=DST); no rename, SRC stays as the fallback
 ```
 
 Output and completion marker:
@@ -361,6 +361,18 @@ Output and completion marker:
 
 The script never moves or deletes the source; it fails if the source
 `mdbx.dat` size or mtime changes during the run.
+
+Do not swap the copy into the source path with `mv`. Start the node from
+`DST` by pointing its launcher at it (the chain-94 gov5 launcher takes the
+datadir from `SRC`, so set `SRC=DST`), and keep the original source
+untouched as the fallback.
+
+The chain-94 cutover source `t-final-nowit` predates the completion marker:
+it was produced by the tool at bca34960, verified and accepted (evidence in
+`/data/n42-build/release-chain94/nowit/`), and is not re-run. It has no
+`DROP_WITNESS_OK` file. That is expected; do not reject it for the missing
+marker. The marker check applies to copies made by this version of the
+tool and script.
 
 Archive tools on a witness-free DB. `n42-ancient` and `n42-ancient-seal` read
 `BlockWitness` (`cmd/n42-ancient/main.go` `compareBlock`,

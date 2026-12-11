@@ -4,6 +4,19 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## n42-drop-witness: holder check and symlinks (2026-12-10, n42-52 review, open)
+
+1. The start-up holder check (`scripts/replay-drop-witness.sh`) looks only
+   for processes holding the source `mdbx.dat`; a process holding only a
+   side file of the datadir is not detected. The single read transaction
+   still gives the copy and the verify one snapshot of the MDBX tables.
+2. Symlinks in the source datadir are copied as symlinks (verbatim target),
+   not followed; a relative or absolute target may point back into the
+   source datadir.
+
+Neither affects the accepted `t-final-nowit`. Fix before the tool is used
+on datadirs with side-file writers or symlinks.
+
 ## Snapshot follower: startup canonical repair walks below the bundle header floor (2026-12-10, mxpin2-N7, liveness-neutral)
 
 `repairCanonicalLinkageOnStartup` (internal/blockchain.go) walks the canonical rows from the head down and stops only at a
