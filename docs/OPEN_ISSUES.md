@@ -154,6 +154,10 @@ R3-1 is on the list of items that must close before real native (non-profile-1) 
   signature = the same certificate); the corrupted-bitmap corner keeps the mark, a liveness/serving cost only.
   Documented in the sameQC comment.
 - Mutation results: /data/blockchain/gov5-work/tmp/am48r3/mutations.txt.
+- **Open note (n42-52 follow-up review of 8c65850b, no action).** A failed C with an empty aggregate signature gets a
+  mark without a signature, so another record's mark cannot name it by signature; it is re-checked at the next
+  restart instead. Safe; it costs one restart.
+- Follow-up review: APPROVE, under "Follow-up 8c65850b" in the review file above.
 
 ## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
 
