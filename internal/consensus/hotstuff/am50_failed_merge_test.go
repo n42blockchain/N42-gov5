@@ -172,3 +172,55 @@ func TestAM50ValidQCForTheSameBlockRetiresTheFailedMark(t *testing.T) {
 		t.Fatal("the valid QC for the failed block is not installed after a restart")
 	}
 }
+
+// Review R3-1 (the reviewer's probe TestZZReviewStaleSnapshotRecondemnsSameBlockQC):
+// the state hook takes its snapshot under e.mu but writes it later, so a
+// snapshot taken BEFORE the valid C' (same view and block as the failed C,
+// another signature) was installed -- still carrying the failed mark -- can
+// reach disk after the fresh one. It must not put the kind-3 mark back onto
+// C'; C' stays installable after a restart.
+func TestAM50StaleSnapshotDoesNotRecondemnTheSameBlockQC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	real := *buildPaperTestCommitQC(t, setup, 8, types.Hash{0xC8})
+	bad := real
+	bad.AggregateSignature = bytes.Repeat([]byte{0x01}, len(real.AggregateSignature))
+	db := memdb.NewTestDB(t)
+	saveState(t, db, &ConsensusState{View: 5, LockedQC: GenesisQC(), LastCommittedQC: bad})
+	env, err := am50Start(t, setup, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Lock()
+	stale := env.e.snapshotState()
+	env.e.roundState.Commit(real)
+	fresh := env.e.snapshotState()
+	env.e.mu.Unlock()
+	if stale.FailedCommitView != 8 || stale.LastCommittedQC.View >= 8 {
+		t.Fatalf("setup: stale snapshot C view %d mark %d", stale.LastCommittedQC.View, stale.FailedCommitView)
+	}
+	if err := am50Save2(t, db, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := am50Save2(t, db, stale); err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Lock()
+	fresh2 := env.e.snapshotState()
+	env.e.mu.Unlock()
+	if err := am50Save2(t, db, fresh2); err != nil {
+		t.Fatal(err)
+	}
+	rec := loadState(t, db)
+	if !bytes.Equal(rec.LastCommittedQC.AggregateSignature, real.AggregateSignature) {
+		t.Fatal("record does not hold the valid C'")
+	}
+	if rec.FailedCommitView != 0 {
+		t.Fatalf("stale snapshot re-condemned the valid same-block QC (mark view %d)", rec.FailedCommitView)
+	}
+	if env, err = am50Start(t, setup, db, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := am50Installed(env.e); got.View != 8 {
+		t.Fatal("the valid C' is not installed after a restart")
+	}
+}

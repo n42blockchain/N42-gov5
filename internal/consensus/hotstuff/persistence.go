@@ -136,6 +136,14 @@ type ConsensusState struct {
 	// profile-1 mark guard does not count it.
 	FailedCommitView ViewNumber
 	FailedCommitHash types.Hash
+	// failedCommitSig is the aggregate signature of the certificate the
+	// kind-3 mark condemned, carried by in-memory snapshots only (never
+	// encoded; a decoded record leaves it nil). An in-memory snapshot never
+	// holds the failed QC itself, so this is how its mark names the on-disk
+	// certificate exactly: a valid C' for the same view and block (another
+	// signature) written by a fresher snapshot is not condemned by a stale
+	// one (review R3-1).
+	failedCommitSig []byte
 
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
@@ -419,10 +427,16 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 
 // committedFailed reports whether rec's LastCommittedQC is the QC a kind-3
 // failed mark condemned. A mark from rec itself names it by view and block.
-// A mark carried by the other record names it only when that record holds
-// the very same certificate (signature included) or none for that view: an
-// in-memory snapshot carries the mark of the on-disk QC it never installed,
-// and a valid QC for the same block is not condemned with it (review N2).
+// A mark carried by the other record names it only when it names the very
+// same certificate, signature included: either the other record holds that
+// certificate itself, or (an in-memory snapshot, which never installs the
+// failed QC) it carries the failed certificate's signature. So a runtime
+// failure of a kind-2 C puts the kind-3 mark onto the on-disk C (review
+// R3-4), while a valid QC for the same block is never condemned with it
+// (review N2), not even by a stale snapshot written after the fresh one
+// that already replaced the failed QC (review R3-1). Matching by view and
+// block alone, when the other record holds a lower QC, would condemn that
+// valid C' again.
 func committedFailed(rec, other *ConsensusState) bool {
 	qc := &rec.LastCommittedQC
 	if qc.View == 0 {
@@ -434,8 +448,10 @@ func committedFailed(rec, other *ConsensusState) bool {
 	if !restoreMarkNames(other.FailedCommitView, other.FailedCommitHash, qc) {
 		return false
 	}
-	o := &other.LastCommittedQC
-	return o.View != qc.View || o.BlockHash != qc.BlockHash || sameQC(o, qc)
+	if sameQC(&other.LastCommittedQC, qc) {
+		return true
+	}
+	return len(other.failedCommitSig) != 0 && bytes.Equal(other.failedCommitSig, qc.AggregateSignature)
 }
 
 // mergeCommittedQC is mergeQCMonotonic for the last committed QC, except
