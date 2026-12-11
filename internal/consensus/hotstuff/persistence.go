@@ -17,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 )
 
@@ -136,6 +137,14 @@ type ConsensusState struct {
 	// profile-1 mark guard does not count it.
 	FailedCommitView ViewNumber
 	FailedCommitHash types.Hash
+	// failedCommitSig is the aggregate signature of the certificate the
+	// kind-3 mark condemned, carried by in-memory snapshots only (never
+	// encoded; a decoded record leaves it nil). An in-memory snapshot never
+	// holds the failed QC itself, so this is how its mark names the on-disk
+	// certificate exactly: a valid C' for the same view and block (another
+	// signature) written by a fresher snapshot is not condemned by a stale
+	// one (review R3-1).
+	failedCommitSig []byte
 
 	// Captured under the engine lock for the independent vote store. These
 	// fields use the existing epoch records, not the consensus-state wire codec.
@@ -419,10 +428,16 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 
 // committedFailed reports whether rec's LastCommittedQC is the QC a kind-3
 // failed mark condemned. A mark from rec itself names it by view and block.
-// A mark carried by the other record names it only when that record holds
-// the very same certificate (signature included) or none for that view: an
-// in-memory snapshot carries the mark of the on-disk QC it never installed,
-// and a valid QC for the same block is not condemned with it (review N2).
+// A mark carried by the other record names it only when it names the very
+// same certificate, signature included: either the other record holds that
+// certificate itself, or (an in-memory snapshot, which never installs the
+// failed QC) it carries the failed certificate's signature. So a runtime
+// failure of a kind-2 C puts the kind-3 mark onto the on-disk C (review
+// R3-4), while a valid QC for the same block is never condemned with it
+// (review N2), not even by a stale snapshot written after the fresh one
+// that already replaced the failed QC (review R3-1). Matching by view and
+// block alone, when the other record holds a lower QC, would condemn that
+// valid C' again.
 func committedFailed(rec, other *ConsensusState) bool {
 	qc := &rec.LastCommittedQC
 	if qc.View == 0 {
@@ -434,8 +449,10 @@ func committedFailed(rec, other *ConsensusState) bool {
 	if !restoreMarkNames(other.FailedCommitView, other.FailedCommitHash, qc) {
 		return false
 	}
-	o := &other.LastCommittedQC
-	return o.View != qc.View || o.BlockHash != qc.BlockHash || sameQC(o, qc)
+	if sameQC(&other.LastCommittedQC, qc) {
+		return true
+	}
+	return len(other.failedCommitSig) != 0 && bytes.Equal(other.failedCommitSig, qc.AggregateSignature)
 }
 
 // mergeCommittedQC is mergeQCMonotonic for the last committed QC, except
@@ -449,16 +466,47 @@ func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error
 	stateFailed, prevFailed := committedFailed(state, prev), committedFailed(prev, state)
 	switch {
 	case prevFailed && !stateFailed && stateQC.View >= prevQC.View:
+		warnFailedCommitReplaced(prevQC, stateQC)
 		return nil // state's QC replaces the failed one
 	case stateFailed && !prevFailed && prevQC.View >= stateQC.View:
+		warnFailedCommitReplaced(stateQC, prevQC)
 		*dst = *prevQC
 		return nil
 	}
 	return mergeQCMonotonic(dst, *prevQC, "last committed")
 }
 
+// warnFailedCommitReplaced logs (WARN + counter) a failed committed QC
+// replaced by a different certificate at the SAME view (review R3-2). On a
+// running node this is the expected one-off when a valid commit QC for the
+// failed view arrives (review N1/N2). Merging the independent vote store
+// into chaindata at start (openVoteStore), it means the two stores held
+// different C for one view, one side marked failed: the unmarked side wins
+// and the start goes on. Refusing the start there is deliberately not done:
+// the kind-3 side was checked against its exact set and failed, so it is
+// no evidence of a commit, and refusing would only turn a corrupted record
+// into a node that never starts. The winner is not trusted blindly either:
+// a C above the restored view goes through the restart plan's check, like
+// any on-disk C, and a C at or below it sets nothing.
+func warnFailedCommitReplaced(failed, kept *QuorumCertificate) {
+	if failed.View != kept.View || sameQC(failed, kept) {
+		return
+	}
+	metricFailedCommitReplaced.Inc()
+	log.Warn("hotstuff: committed QC marked failed replaced by another certificate at the same view",
+		"view", failed.View, "failedBlock", failed.BlockHash, "keptView", kept.View, "keptBlock", kept.BlockHash)
+}
+
 // sameQC reports whether a and b are the same certificate (view, block and
-// aggregate signature).
+// aggregate signature). The Signers bitmap is deliberately not compared
+// (review R3-3): the aggregate signature verifies only against the
+// aggregate key of the signers that produced it, so two certificates with
+// the same view, block and aggregate signature are the same certificate,
+// and one of them can differ only by a corrupted bitmap. That corner is
+// treated conservatively: a C that failed only because of its bitmap and a
+// C' with the same signature count as one certificate, so the kind-3 mark
+// stays on C'. The cost is liveness and serving (C' is not installed or
+// served until a higher commit QC arrives), never safety.
 func sameQC(a, b *QuorumCertificate) bool {
 	return a.View == b.View && a.BlockHash == b.BlockHash && bytes.Equal(a.AggregateSignature, b.AggregateSignature)
 }

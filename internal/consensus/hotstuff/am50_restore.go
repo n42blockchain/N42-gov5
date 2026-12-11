@@ -45,6 +45,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -67,6 +68,9 @@ var (
 	// metricAM48CommitFallback counts a C above the view that failed its
 	// check and fell back to the persisted view (precondition open).
 	metricAM48CommitFallback = prometheus.GetOrCreateCounter("hotstuff_am48_committed_qc_fallback_total", false)
+	// metricFailedCommitReplaced counts failed committed QCs replaced in the
+	// record merge by a different certificate at the same view (review R3-2).
+	metricFailedCommitReplaced = prometheus.GetOrCreateCounter("hotstuff_failed_commit_replaced_same_view_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -92,6 +96,10 @@ type restoreMark struct {
 	view   ViewNumber
 	hash   types.Hash
 	failed bool
+	// sig is the marked certificate's aggregate signature. A failed
+	// commit mark rides every snapshot with it, so the record merge
+	// condemns that exact certificate only (review R3-1).
+	sig []byte
 }
 
 func (m restoreMark) isSet() bool { return m.view != 0 }
@@ -101,7 +109,7 @@ func (m restoreMark) names(qc *QuorumCertificate) bool {
 }
 
 func markOf(qc *QuorumCertificate) restoreMark {
-	return restoreMark{view: qc.View, hash: qc.BlockHash}
+	return restoreMark{view: qc.View, hash: qc.BlockHash, sig: bytes.Clone(qc.AggregateSignature)}
 }
 
 // exactSetForViewLocked is the validator set of view when this node knows
@@ -334,6 +342,7 @@ func (e *ConsensusEngine) recheckRestoreMarksLocked() {
 					// valid later commit QC cannot pass.
 					e.failedCommit = e.commitMark
 					e.failedCommit.failed = true
+					e.failedCommit.sig = bytes.Clone(committed.AggregateSignature)
 					e.commitMark = restoreMark{}
 					e.roundState.DropLastCommittedQC()
 					metricAM48CommitFallback.Inc()

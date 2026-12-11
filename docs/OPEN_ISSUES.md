@@ -133,6 +133,28 @@ am48/proposal-copies as in the table above (disagreeing roots cancel the expecta
   signer (internal/node/node.go) is not gated by the AM50 latch. It is a non-consensus domain, so a latched node
   signing there has no consensus safety impact. Every consensus signing path and Seal are gated.
 
+## AM48 step 3 second review (n42-52, R3-1..R3-4): CLOSED on branch fix/am48-r3-followups (2026-12-10)
+
+Review: /data/n42-build/audit-notes/gov5-am48-step3-r3-second-review-n42-52-2026-12-10.md (main f704c7d0a).
+R3-1 is on the list of items that must close before real native (non-profile-1) validators run: CLOSED here.
+- **R3-1 MINOR, CLOSED (914d63795).** A stale state-hook snapshot (taken before a valid same-block C' was installed)
+  written after the fresh one put the kind-3 mark back onto C'; after a restart C' was not installed, served or used
+  as an anchor until a higher commit. The failed mark now carries the condemned certificate's signature in memory
+  (never encoded), and another record's mark condemns only that exact certificate. Test:
+  `TestAM50StaleSnapshotDoesNotRecondemnTheSameBlockQC` (the reviewer's probe; fails on f704c7d0a with the mark at
+  view 8). Residue: a record that the old binary already re-condemned keeps the mark until a higher commit QC.
+- **R3-4, CLOSED (914d63795, e673824ee).** The `o.View != qc.View` branch of committedFailed is gone (replaced by the
+  signature match above). Test: `TestAM50RuntimeRecheckFailureMarksTheRecordQCFailed` (a runtime re-check failure
+  of a kind-2 C writes the kind-3 mark onto the on-disk C; a restart does not install it). Kills the reviewer's M4.
+- **R3-2 NOTE, CLOSED (57e01097e).** Vote store and chaindata holding different C at the same view, one side kind 3:
+  the unmarked side still wins (no refusal, reason in the `warnFailedCommitReplaced` comment), now with a WARN naming
+  both views and hashes and the counter `hotstuff_failed_commit_replaced_same_view_total`. Test:
+  `TestAM50StoreDivergenceOnAFailedCommitIsReported`.
+- **R3-3 NOTE, CLOSED (1ccfd898a).** sameQC ignores the Signers bitmap on purpose (same view, block and aggregate
+  signature = the same certificate); the corrupted-bitmap corner keeps the mark, a liveness/serving cost only.
+  Documented in the sameQC comment.
+- Mutation results: /data/blockchain/gov5-work/tmp/am48r3/mutations.txt.
+
 ## AM48 step 2: prepare-domain QC(V) in a verified higher carrier stays in place -- deliberate interim divergence (2026-12-09)
 
 AM48 FINAL 1.2, no-hold case: a prepare-domain QC of the current view V carried by a VERIFIED higher-view message

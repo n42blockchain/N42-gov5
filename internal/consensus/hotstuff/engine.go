@@ -522,6 +522,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 	}
 	if e.failedCommit.isSet() {
 		state.FailedCommitView, state.FailedCommitHash = e.failedCommit.view, e.failedCommit.hash
+		state.failedCommitSig = bytes.Clone(e.failedCommit.sig)
 	}
 	return state
 }
