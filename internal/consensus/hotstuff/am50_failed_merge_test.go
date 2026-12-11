@@ -224,3 +224,55 @@ func TestAM50StaleSnapshotDoesNotRecondemnTheSameBlockQC(t *testing.T) {
 		t.Fatal("the valid C' is not installed after a restart")
 	}
 }
+
+// Review R3-4: a kind-2 C (its set unknown at restart) that FAILS the
+// runtime re-check once the set is known is uninstalled in memory; the next
+// state write must put the kind-3 mark onto the C the record still holds,
+// although the in-memory snapshot no longer holds that C. A restart then
+// never installs it.
+func TestAM50RuntimeRecheckFailureMarksTheRecordQCFailed(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	lockView := am50LockView(t, setup)
+	c := *buildPaperTestCommitQC(t, setup, lockView, types.Hash{0xC0})
+	c.AggregateSignature = bytes.Repeat([]byte{0x01}, len(c.AggregateSignature))
+	db := memdb.NewTestDB(t)
+	saveState(t, db, &ConsensusState{View: lockView - 2, ConsecutiveTimeouts: 2, LockedQC: GenesisQC(), LastCommittedQC: c})
+	env, err := am50Start(t, setup, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, committed := am50Marks(env.e); !committed {
+		t.Fatal("setup: C not marked unverified")
+	}
+	if rec := loadState(t, db); rec.FailedCommitView != 0 {
+		t.Fatal("setup: C already marked failed")
+	}
+	env.e.mu.Lock()
+	if err := env.e.epochManager.RestoreActiveSet(2, setup.validators, setup.f); err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Unlock()
+	if err := env.e.ProcessEvent(ConsensusEvent{Type: EventBlockRejected, Hash: types.Hash{0xee}}); err != nil {
+		t.Fatal(err)
+	}
+	env.e.mu.Lock()
+	installed := env.e.roundState.LastCommittedQC().View
+	snap := env.e.snapshotState()
+	env.e.mu.Unlock()
+	if installed != 0 || snap.FailedCommitView != c.View {
+		t.Fatalf("setup: re-check did not fail C (installed %d, mark %d)", installed, snap.FailedCommitView)
+	}
+	if err := am50Save2(t, db, snap); err != nil {
+		t.Fatal(err)
+	}
+	rec := loadState(t, db)
+	if !sameQC(&rec.LastCommittedQC, &c) || rec.FailedCommitView != c.View || rec.FailedCommitHash != c.BlockHash {
+		t.Fatalf("record C view %d, failed mark %d: the runtime failure is not on disk", rec.LastCommittedQC.View, rec.FailedCommitView)
+	}
+	if env, err = am50Start(t, setup, db, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := am50Installed(env.e); got.View != 0 {
+		t.Fatalf("the failed C is installed after a restart at view %d", got.View)
+	}
+}
