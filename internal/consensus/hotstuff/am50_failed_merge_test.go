@@ -276,3 +276,39 @@ func TestAM50RuntimeRecheckFailureMarksTheRecordQCFailed(t *testing.T) {
 		t.Fatalf("the failed C is installed after a restart at view %d", got.View)
 	}
 }
+
+// Review R3-2: the vote store and chaindata hold different C at the same
+// view and one side is marked failed. The unmarked side wins, the merge
+// does not refuse, and the replacement is reported (WARN + counter).
+func TestAM50StoreDivergenceOnAFailedCommitIsReported(t *testing.T) {
+	x, y := monotonicTestQC(8, 0x0a), monotonicTestQC(8, 0x0b)
+	for _, failedOnDisk := range []bool{true, false} {
+		db := memdb.NewTestDB(t)
+		valid := &ConsensusState{View: 9, LockedQC: GenesisQC(), LastCommittedQC: y}
+		first, second := am50FailedRecord(x), valid
+		if !failedOnDisk {
+			first, second = valid, am50FailedRecord(x)
+		}
+		saveState(t, db, first)
+		before := metricFailedCommitReplaced.Get()
+		if err := am50Save2(t, db, second); err != nil {
+			t.Fatalf("failedOnDisk=%v: merge refused: %v", failedOnDisk, err)
+		}
+		if rec := loadState(t, db); rec.LastCommittedQC.BlockHash != y.BlockHash || rec.FailedCommitView != 0 {
+			t.Fatalf("failedOnDisk=%v: record %+v", failedOnDisk, rec)
+		}
+		if got := metricFailedCommitReplaced.Get(); got != before+1 {
+			t.Fatalf("failedOnDisk=%v: replacement not reported (%d -> %d)", failedOnDisk, before, got)
+		}
+	}
+	// A replacement at a higher view is the normal monotonic case: silent.
+	db := memdb.NewTestDB(t)
+	saveState(t, db, am50FailedRecord(x))
+	before := metricFailedCommitReplaced.Get()
+	if err := am50Save2(t, db, &ConsensusState{View: 10, LockedQC: GenesisQC(), LastCommittedQC: monotonicTestQC(9, 0x0c)}); err != nil {
+		t.Fatal(err)
+	}
+	if metricFailedCommitReplaced.Get() != before {
+		t.Fatal("a higher-view replacement was reported as a same-view divergence")
+	}
+}

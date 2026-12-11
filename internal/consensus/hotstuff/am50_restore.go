@@ -68,6 +68,9 @@ var (
 	// metricAM48CommitFallback counts a C above the view that failed its
 	// check and fell back to the persisted view (precondition open).
 	metricAM48CommitFallback = prometheus.GetOrCreateCounter("hotstuff_am48_committed_qc_fallback_total", false)
+	// metricFailedCommitReplaced counts failed committed QCs replaced in the
+	// record merge by a different certificate at the same view (review R3-2).
+	metricFailedCommitReplaced = prometheus.GetOrCreateCounter("hotstuff_failed_commit_replaced_same_view_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )

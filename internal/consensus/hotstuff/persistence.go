@@ -17,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 )
 
@@ -465,12 +466,35 @@ func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error
 	stateFailed, prevFailed := committedFailed(state, prev), committedFailed(prev, state)
 	switch {
 	case prevFailed && !stateFailed && stateQC.View >= prevQC.View:
+		warnFailedCommitReplaced(prevQC, stateQC)
 		return nil // state's QC replaces the failed one
 	case stateFailed && !prevFailed && prevQC.View >= stateQC.View:
+		warnFailedCommitReplaced(stateQC, prevQC)
 		*dst = *prevQC
 		return nil
 	}
 	return mergeQCMonotonic(dst, *prevQC, "last committed")
+}
+
+// warnFailedCommitReplaced logs (WARN + counter) a failed committed QC
+// replaced by a different certificate at the SAME view (review R3-2). On a
+// running node this is the expected one-off when a valid commit QC for the
+// failed view arrives (review N1/N2). Merging the independent vote store
+// into chaindata at start (openVoteStore), it means the two stores held
+// different C for one view, one side marked failed: the unmarked side wins
+// and the start goes on. Refusing the start there is deliberately not done:
+// the kind-3 side was checked against its exact set and failed, so it is
+// no evidence of a commit, and refusing would only turn a corrupted record
+// into a node that never starts. The winner is not trusted blindly either:
+// a C above the restored view goes through the restart plan's check, like
+// any on-disk C, and a C at or below it sets nothing.
+func warnFailedCommitReplaced(failed, kept *QuorumCertificate) {
+	if failed.View != kept.View || sameQC(failed, kept) {
+		return
+	}
+	metricFailedCommitReplaced.Inc()
+	log.Warn("hotstuff: committed QC marked failed replaced by another certificate at the same view",
+		"view", failed.View, "failedBlock", failed.BlockHash, "keptView", kept.View, "keptBlock", kept.BlockHash)
 }
 
 // sameQC reports whether a and b are the same certificate (view, block and
