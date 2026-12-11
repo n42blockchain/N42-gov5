@@ -498,7 +498,15 @@ func warnFailedCommitReplaced(failed, kept *QuorumCertificate) {
 }
 
 // sameQC reports whether a and b are the same certificate (view, block and
-// aggregate signature).
+// aggregate signature). The Signers bitmap is deliberately not compared
+// (review R3-3): the aggregate signature verifies only against the
+// aggregate key of the signers that produced it, so two certificates with
+// the same view, block and aggregate signature are the same certificate,
+// and one of them can differ only by a corrupted bitmap. That corner is
+// treated conservatively: a C that failed only because of its bitmap and a
+// C' with the same signature count as one certificate, so the kind-3 mark
+// stays on C'. The cost is liveness and serving (C' is not installed or
+// served until a higher commit QC arrives), never safety.
 func sameQC(a, b *QuorumCertificate) bool {
 	return a.View == b.View && a.BlockHash == b.BlockHash && bytes.Equal(a.AggregateSignature, b.AggregateSignature)
 }
