@@ -9,13 +9,19 @@
 #   SRC  the replay target datadir (holds chaindata/mdbx.dat), or a bare
 #        chaindata dir. It is never written, moved or deleted.
 #   DST  a directory that does not exist or is empty; it receives the copy.
+#        The tool builds the copy in DST.drop-witness-partial and renames it
+#        to DST only after VERIFY OK, with the completion marker
+#        DST/DROP_WITNESS_OK (the verify report, last line "VERIFY OK").
+#        A DST without that marker is not usable.
 #   BIN  the tool binary; default build/bin/n42-drop-witness relative to the
 #        repository root (build it with
 #        `go build -tags nosqlite,noboltdb -o build/bin/n42-drop-witness ./cmd/n42-drop-witness`).
 #
-# The script refuses if a process holds SRC open or DST is not empty, records
-# size and mtime of SRC's mdbx.dat before and after the run and fails if they
-# changed, and prints the manual swap steps. It never swaps directories.
+# The script refuses if a process holds SRC open, DST is not empty or a work
+# dir DST.drop-witness-partial is left from an earlier run; records size and
+# mtime of SRC's mdbx.dat before and after the run and fails if they changed;
+# requires exit 0 AND the marker DST/DROP_WITNESS_OK ending in "VERIFY OK";
+# and prints the manual swap steps. It never swaps directories.
 set -euo pipefail
 
 SRC="${SRC:?set SRC=<datadir>}"
@@ -34,6 +40,12 @@ else
 fi
 if [ -e "$DST" ] && [ -n "$(ls -A "$DST" 2>/dev/null)" ]; then
   echo "refusing: DST exists and is not empty: $DST" >&2; exit 2
+fi
+# Same path the tool uses (filepath.Clean(DST) + suffix).
+PARTIAL="$(realpath -m -s "$DST").drop-witness-partial"
+MARKER="$DST/DROP_WITNESS_OK"
+if [ -e "$PARTIAL" ] || [ -L "$PARTIAL" ]; then
+  echo "refusing: $PARTIAL exists (unfinished earlier run, not usable); remove it and rerun" >&2; exit 2
 fi
 
 # Refuse if a node (or anything) uses SRC: any process with a file open under it
@@ -58,8 +70,13 @@ before="$(stat_dat)"
 echo "before: size/mtime of $DAT = $before"
 
 if ! "$BIN" --src "$SRC" --dst "$DST"; then
-  echo "tool failed; DST may be partial, remove it before retrying: $DST" >&2
+  echo "tool failed; it removes its work dir and does not create DST." >&2
+  echo "if it was killed, remove $PARTIAL before retrying; never use it." >&2
   exit 1
+fi
+if [ ! -f "$MARKER" ] || [ "$(tail -n 1 "$MARKER")" != "VERIFY OK" ]; then
+  echo "FAIL: tool exited 0 but the completion marker $MARKER is missing or does not end in VERIFY OK; do not use $DST" >&2
+  exit 4
 fi
 
 after="$(stat_dat)"
@@ -73,7 +90,8 @@ echo "source mdbx.dat : $(( ${before%% *} )) bytes"
 echo "dst total       : $(du -sb "$DST" | cut -f1) bytes"
 cat <<EOF
 
-Done. The source is untouched. Next (manual, operator):
+Done, marker $MARKER present. The source is untouched. Next (manual, operator):
+  0. use DST only while $MARKER exists and ends in "VERIFY OK"
   1. stop every process on $SRC
   2. mv $SRC $SRC.bak
   3. mv $DST $SRC
