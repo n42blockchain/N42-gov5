@@ -4,6 +4,12 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Flaky TestE1LightFollowsExecutor/prefetch on the perf E=1 line (2026-12-12, perf/* only, no action now)
+
+`internal/e1_test.go` `TestE1LightFollowsExecutor/prefetch` fails about 5 of 8 runs with "early result kept after its
+block was stored" on a clean checkout of perf/g5-l1-ingest dc5feae37 (qs/5m-int lineage), independent of the S1 switch.
+The test does not exist on main. Recorded by coordinator ruling; investigate only if the E1 prefetch path is promoted.
+
 ## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
 
 `crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`
