@@ -371,6 +371,10 @@ func writeFrameBodyOpts(db kv.RwTx, hash types.Hash, number uint64, body *block.
 	if err := db.Put(modules.BlockBody, frameBodyKey(number, hash), list); err != nil {
 		return fmt.Errorf("failed to write frame body: %w", err)
 	}
+	if skipFrameData.Load() {
+		// PERF S1: the hash list is the whole body; no frame is stored.
+		return writeFrameBodyTail(db, hash, number, body)
+	}
 	toStore := FrameStore() != nil
 	if toStore && !stored {
 		if err := WriteFramesToStore(context.Background(), body.FrameHashes, body.FrameData); err != nil {
@@ -399,6 +403,11 @@ func writeFrameBodyOpts(db kv.RwTx, hash types.Hash, number uint64, body *block.
 			return fmt.Errorf("failed to write frame: %w", err)
 		}
 	}
+	return writeFrameBodyTail(db, hash, number, body)
+}
+
+// writeFrameBodyTail writes a frame body's verifiers and rewards.
+func writeFrameBodyTail(db kv.RwTx, hash types.Hash, number uint64, body *block.Body) error {
 	if len(body.Verifiers) > 0 {
 		if err := WriteVerifies(db, hash, number, body.Verifiers); err != nil {
 			return err
@@ -411,3 +420,10 @@ func writeFrameBodyOpts(db kv.RwTx, hash types.Hash, number uint64, body *block.
 	}
 	return nil
 }
+
+// skipFrameData is the PERF S1 switch: a frame body is written as its hash
+// list only (no frame is stored or checked).
+var skipFrameData atomic.Bool
+
+// SetSkipFrameData turns the S1 frame-body write skip on or off.
+func SetSkipFrameData(on bool) { skipFrameData.Store(on) }
