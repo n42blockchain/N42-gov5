@@ -8,6 +8,8 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/holiman/uint256"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/params"
@@ -52,8 +54,10 @@ func TestPerfS1AvailabilityWithoutFrames(t *testing.T) {
 	}
 
 	// An unknown parent waits.
-	orphan := c.child(gResult(c.g), absent)
-	orphan.Header().(*block.Header).ParentHash = types.Hash{0x77}
+	res := gResult(c.g)
+	oh := &block.Header{Number: uint256.NewInt(12), Time: 1001, ParentHash: types.Hash{0x77}, GasLimit: 1 << 30,
+		Difficulty: uint256.NewInt(0), Root: res.Root, ReceiptHash: res.ReceiptHash, Bloom: res.Bloom, GasUsed: res.GasUsed}
+	orphan := block.NewFrameBlockFromReceipt(oh, absent, nil, nil, nil).(*block.Block)
 	if _, retry, err := c.bc.CheckDeferredBlock(orphan); !retry || err == nil {
 		t.Fatalf("unknown parent: retry=%v err=%v", retry, err)
 	}
