@@ -26,7 +26,7 @@ final(){
   rmdirs final
   rm -rf /data/blockchain/g5l1-base-node[0-6]
   say "procs left: $(pgrep -f 'n42-(r100a|l1c)|txflood-n26b|txflood-l1c' | wc -l); ports listening: $(for p in 20012 20018 9100 9106 29790 32000 32006; do ss -ltn "( sport = :$p )" | tail -n +2; done | wc -l)"
-  [ "${KEEP_LOCK:-0}" = 1 ] || { rm -r /data/n42-build/perf/SLOT.lock && say "SLOT.lock released"; }
+  [ "${KEEP_LOCK:-0}" = 1 ] || { grep -q "^owner=gov5" /data/n42-build/perf/SLOT.lock/info && rm -r /data/n42-build/perf/SLOT.lock && say "SLOT.lock released"; }
 }
 trap 'say "driver trap"; final' INT TERM
 mkdir -p $R
@@ -56,7 +56,7 @@ for N in $CONFIGS; do
   done; done
   say "config $N: sets prepared"
   setsid nohup $L1/agree.sh $W/g5l1-agree-$N.log >/dev/null 2>&1 < /dev/null &
-  SLOT_START=$(cat $L1/slot_start) AF_FLOODS=$N G5AF_LEGS="$LEGS" LEG_BUDGET_SEC=${LEG_BUDGET_SEC:-700} AF_DECAY=${AF_DECAY:-180} \
+  SLOT_START=$(cat $L1/slot_start) G5AF_LEGS="$LEGS" LEG_BUDGET_SEC=${LEG_BUDGET_SEC:-700} AF_DECAY=${AF_DECAY:-180} \
     taskset -c 0-98,100-226,228-255 bash $L1/run-l1a.sh > $W/g5l1-runner-$N.out 2>&1 < /dev/null
   say "config $N runner exit: $(grep -E 'ROUND|SLOT GUARD' $W/g5l1.log | tail -3 | tr '\n' '|')"
   pgrep -f "l1a/agree.sh" | xargs -r kill -TERM

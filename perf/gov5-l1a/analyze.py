@@ -13,6 +13,7 @@ for l in open(samp):
 def fit(xs, ys):
     n = len(xs); mx = sum(xs) / n; my = sum(ys) / n
     sxx = sum((x - mx) ** 2 for x in xs); sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if sxx == 0: return float('nan'), float('nan'), float('nan')
     b = sxy / sxx; a = my - b * mx
     ss = sum((y - my) ** 2 for y in ys); sr = sum((y - a - b * x) ** 2 for x, y in zip(xs, ys))
     return a, b, 1 - sr / ss
