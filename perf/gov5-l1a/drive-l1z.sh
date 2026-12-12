@@ -1,0 +1,88 @@
+#!/bin/bash
+# L3 interleaved driver: SEQ="x1 x2 x3 x1 x2 x3" -- one runner invocation (one B1 leg) per element, fresh genesis per size,
+# one corpus dir per size kept for the session. Slot lock must be held. Records vmstat/free at the slot start and before each leg.
+export TZ=America/New_York
+L1=/data/blockchain/gov5-work/l1a; W=/data/blockchain/wr-logs; R=/data/n42-build/perf/gov5/runs/L1a; D=$L1/drive.log
+SEQ=${SEQ:-"f48 f24 f72 f48 f24 f72 f48p"}
+say(){ echo "$(date '+%F %T') $*" >> $D; }
+killfleet(){
+  for p in $(pgrep -f "/data/blockchain/gov5-work/n42-(r100a|l1c) .*g5l1-"); do kill -TERM $p; done
+  for i in $(seq 1 90); do pgrep -f "/data/blockchain/gov5-work/n42-(r100a|l1c) .*g5l1-" >/dev/null || break; sleep 2; done
+  kill $pgp 2>/dev/null; pgrep -f "l1a/agree.sh" | xargs -r kill -TERM
+  for p in $(pgrep -x txflood-l1c) $(pgrep -x txflood-n26b); do case "$(readlink /proc/$p/exe)" in */gov5-work/txflood-n26b|*/gov5-work/txflood-l1c) kill -TERM $p;; esac; done
+}
+rmdirs(){
+  local tag=$1
+  for d in /data/blockchain/g5l1-qs-node[0-6] /data/blockchain/g5l1-prep-*-node[0-6] /data/blockchain/g5l1-done-*-node[0-6]; do
+    [ -d "$d" ] || continue
+    mkdir -p $R/$tag/leftover/$(basename $d); cp -a $d/log/. $R/$tag/leftover/$(basename $d)/ 2>/dev/null; cp -f $d/run.err $d/run.log $R/$tag/leftover/$(basename $d)/ 2>/dev/null
+    rm -rf "$d"
+  done
+  rm -rf /dev/shm/g5l1-frames-lights /dev/shm/g5l1-frames-n0 /dev/shm/g5l1-frames-home-unused $W/g5l1-floods
+}
+final(){
+  killfleet; pkill -f "l1a/sampler2.py"
+  rmdirs final
+  rm -rf /data/blockchain/g5l1-base-*-node[0-6] /data/blockchain/wr-logs/g5l1-corpus-*
+  say "procs left: $(pgrep -f 'n42-(r100a|l1c)|txflood-n26b|txflood-l1c' | wc -l); ports listening: $(for p in 20012 20018 9100 9106 29790 32000 32006; do ss -ltn "( sport = :$p )" | tail -n +2; done | wc -l)"
+  [ "${KEEP_LOCK:-0}" = 1 ] || { grep -q "^owner=gov5" /data/n42-build/perf/SLOT.lock/info && rm -r /data/n42-build/perf/SLOT.lock && say "SLOT.lock released"; }
+}
+trap 'say "driver trap"; final' INT TERM
+setsize(){
+  unset L1_FRAME_TXS L1_MAXFRAMES L1_GASCEIL L1_FILL AF_PERTX AF_GENESIS FULLTXS L1_CORPUSDIR L1_PROFILING
+  export L1_NODEBIN=n42-l1c L1_FLOODBIN=txflood-l1c AF_BIN=/data/blockchain/gov5-work/n42-l1c L1_FRAME_TXS=500 FULLTXS=326000 AF_PERTX=84000 AF_GENESIS=$L1/genesis-f72.json
+  case $1 in
+    f24) export AF_FLOODS=24; export L1_CORPUSDIR=$W/g5l1-corpus-f24 ;;
+    f48) export AF_FLOODS=48; export L1_CORPUSDIR=$W/g5l1-corpus-f48 ;;
+    f72) export AF_FLOODS=72; export L1_CORPUSDIR=$W/g5l1-corpus-f72 ;;
+    f48p) export AF_FLOODS=48; export L1_CORPUSDIR=$W/g5l1-corpus-f48 L1_PROFILING=1 ;;
+    *) return 1 ;;
+  esac
+}
+pgrab(){ # tag: after the barrier of this leg + 75 s capture CPU/goroutine (and mutex/block) from node0 and node3
+  local tag=$1 bar=/data/blockchain/wr-logs/g5l1-barrier-B1 t0; t0=$(date +%s)
+  while :; do [ -f $bar ] && [ $(stat -c %Y $bar) -ge $t0 ] && break; sleep 2; [ $(( $(date +%s) - t0 )) -gt 1500 ] && return; done
+  sleep 75; mkdir -p $R/$tag/pprof
+  for n in 0 3; do
+    ( curl -s -m 45 "http://127.0.0.1:$((6090+n))/debug/pprof/profile?seconds=30" -o $R/$tag/pprof/node$n-cpu.pb.gz ) &
+  done
+  wait
+  for n in 0 3; do
+    curl -s -m 20 "http://127.0.0.1:$((6090+n))/debug/pprof/goroutine?debug=1" -o $R/$tag/pprof/node$n-goroutine.txt
+    if [ -n "${L1_PROFILING:-}" ]; then
+      curl -s -m 20 "http://127.0.0.1:$((6090+n))/debug/pprof/mutex?debug=1" -o $R/$tag/pprof/node$n-mutex.txt
+      curl -s -m 20 "http://127.0.0.1:$((6090+n))/debug/pprof/block?debug=1" -o $R/$tag/pprof/node$n-block.txt
+    fi
+  done
+}
+mkdir -p $R
+say "driver(l1z) start seq=[$SEQ] ; load $(cat /proc/loadavg); top: $(ps -eo pcpu,comm --sort=-pcpu | sed -n 2,5p | tr -s ' ' | tr '\n' ';')"
+say "SLOT-START vmstat: $(grep -E 'compact_stall|thp_fault_fallback ' /proc/vmstat | tr '\n' ' ')"
+say "SLOT-START free -g: $(free -g | sed -n 2p | tr -s ' ')"
+rm -f $W/g5l1.log
+setsid nohup python3 $L1/sampler2.py $R/sampler-l1d.log >/dev/null 2>&1 < /dev/null &
+declare -A seen
+for sz in $SEQ; do
+  k=$(( ${seen[$sz]:-0} + 1 )); seen[$sz]=$k; tag=$sz-$k; mkdir -p $R/$tag
+  setsize $sz || { say "bad size $sz"; final; exit 1; }
+  say "== leg $tag start; vmstat: $(grep -E 'compact_stall|thp_fault_fallback ' /proc/vmstat | tr '\n' ' ') mem avail $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)G"
+  rmdirs pre-$tag
+  nice -n 19 $L1/prep-l1a.sh /data/blockchain/g5l1-qs-node >> $D 2>&1 || { say "prep failed $tag"; final; exit 1; }
+  pgrab $tag & pgp=$!
+  setsid nohup $L1/agree.sh $W/g5l1-agree-$tag.log >/dev/null 2>&1 < /dev/null &
+  SLOT_START=$(cat $L1/slot_start) SLOT_MAX_SEC=${SLOT_MAX_SEC:-5100} G5AF_LEGS="B1" LEG_BUDGET_SEC=${LEG_BUDGET_SEC:-1000} AF_DECAY=${AF_DECAY:-180} \
+    taskset -c 0-98,100-226,228-255 bash $L1/run-l1z.sh > $W/g5l1-runner-$tag.out 2>&1 < /dev/null
+  say "leg $tag runner exit: $(grep -E 'ROUND|SLOT GUARD' $W/g5l1.log | tail -2 | tr '\n' '|')"
+  kill $pgp 2>/dev/null; pgrep -f "l1a/agree.sh" | xargs -r kill -TERM
+  cp -a $W/g5l1.log $W/g5l1-runner-$tag.out $W/g5l1-agree-$tag.log $W/g5l1-vm.log $W/g5l1-mem.log $R/$tag/ 2>/dev/null
+  [ -d $W/g5l1-B1 ] && cp -a $W/g5l1-B1 $R/$tag/g5l1-B1; cp -a $W/g5l1-floods $R/$tag/floods 2>/dev/null
+  say "leg $tag min MemAvailable: $(grep -o 'avail=[0-9]*G' $W/g5l1-mem.log | tr -dc '0-9\n' | sort -n | head -1)G"
+  killfleet; rmdirs $tag
+  rm -rf $W/g5l1-B1 $W/g5l1.log $W/g5l1.lastleg $W/g5l1-vm.log $W/g5l1-mem.log $W/g5l1-runner-$tag.out $W/g5l1-agree-$tag.log
+  say "== leg $tag done"
+  [ -f $L1/STOP ] && { say "STOP file seen"; break; }
+done
+final
+( cd $R && find . -type f -not -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS )
+cp -a $D $R/drive-l1y.log
+say "DRIVER DONE"
