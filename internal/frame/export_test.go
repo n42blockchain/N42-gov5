@@ -36,6 +36,7 @@ const (
 	OutcomeNone     = outcomeNone
 	OutcomeAttested = outcomeAttested
 	OutcomeLocal    = outcomeLocal
+	OutcomeTrusted  = outcomeTrusted
 )
 
 // StepForTest recovers the next frame the ager queued, on the caller's

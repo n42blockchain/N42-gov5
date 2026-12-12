@@ -347,6 +347,14 @@ func (h *HeadHedge) Run(j HeadFrameJob) (outcome int) {
 	if signer == nil {
 		return HedgeNone
 	}
+	if claimed := h.r.trustedSenders(j.Raw); claimed != nil {
+		// perf/g5-s2 (N42_PERF_S2_TRUST_SENDERS): the frame's own list, no
+		// recovery.
+		ss = &store.Senders{Signer: signer, Addrs: claimed}
+		h.r.trusted.Add(1)
+		perfS2Trusted.Add(1)
+		return HedgeWonLocal
+	}
 	src := h.r.src
 	if src != nil {
 		if addrs := src.Senders(j.H, -1); addrs != nil {

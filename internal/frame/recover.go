@@ -90,6 +90,11 @@ type SenderRecoverer struct {
 	// committee attests) and is told every frame recovered here.
 	src SenderSource
 
+	// trustedGW (perf/g5-s2): gateways whose frame sender lists are taken
+	// as is under N42_PERF_S2_TRUST_SENDERS (see perf_s2.go).
+	trustedGW map[types.Address]struct{}
+	trusted   atomic.Uint64
+
 	startOnce, stopOnce sync.Once
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
@@ -108,6 +113,9 @@ type RecoverStats struct {
 	// Deferred: frames left to another source (P8b attestation);
 	// Attested: frames whose senders the source had at their turn.
 	Deferred, Attested uint64
+	// Trusted (perf/g5-s2): frames whose senders came from the frame's own
+	// list under N42_PERF_S2_TRUST_SENDERS, with no recovery.
+	Trusted uint64
 }
 
 // NewSenderRecoverer returns a pool of workers (<= 0 selects the default)
@@ -224,7 +232,7 @@ func (r *SenderRecoverer) Recovered() uint64 { return r.frames.Load() }
 // Stats returns a snapshot of the counters.
 func (r *SenderRecoverer) Stats() RecoverStats {
 	return RecoverStats{Pending: r.pending.Load(), Frames: r.frames.Load(), Txs: r.txs.Load(),
-		Failed: r.failed.Load(), Dropped: r.dropped.Load(), Gone: r.gone.Load(), Skipped: r.skipped.Load(), Deferred: r.deferred.Load(), Attested: r.attested.Load()}
+		Failed: r.failed.Load(), Dropped: r.dropped.Load(), Gone: r.gone.Load(), Skipped: r.skipped.Load(), Deferred: r.deferred.Load(), Attested: r.attested.Load(), Trusted: r.trusted.Load()}
 }
 
 func (r *SenderRecoverer) run(ctx context.Context) {
@@ -262,11 +270,15 @@ const (
 	outcomeNone     = iota // gone, skipped, deferred, no signer or undecodable
 	outcomeAttested        // the source's senders were taken
 	outcomeLocal           // recovered here
+	outcomeTrusted         // perf/g5-s2: taken from the frame's sender list
 )
 
 func (r *SenderRecoverer) recoverOne(j recoverJob) (outcome int) {
 	batch := store.StoreBatchOn()
-	if batch && r.src != nil && !j.local && r.src.Senders(j.h, -1) == nil && r.src.Pending(j.h) {
+	// perf/g5-s2: a frame whose senders are trusted from its own list is
+	// never left to another source; it costs no recovery here.
+	claimed := r.trustedSenders(j.raw)
+	if claimed == nil && batch && r.src != nil && !j.local && r.src.Senders(j.h, -1) == nil && r.src.Pending(j.h) {
 		// N42_FRAME_STORE_BATCH: another source answers for this frame and
 		// has not yet. The serial path claims it, finds the same and
 		// releases the claim, leaving the store as it was; this leaves the
@@ -309,6 +321,15 @@ func (r *SenderRecoverer) recoverOne(j recoverJob) (outcome int) {
 	signer := r.signer()
 	if signer == nil {
 		return outcomeNone
+	}
+	if claimed != nil {
+		// RULE-BREAKING (N42_PERF_S2_TRUST_SENDERS): no signature recovery;
+		// the gateway's list is cached as this node's senders.
+		ss = &store.Senders{Signer: signer, Addrs: claimed}
+		r.trusted.Add(1)
+		perfS2Trusted.Add(1)
+		auditTrusted(signer, j.h, j.raw, claimed)
+		return outcomeTrusted
 	}
 	if r.src != nil {
 		if addrs := r.src.Senders(j.h, -1); addrs != nil {

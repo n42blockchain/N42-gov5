@@ -204,7 +204,7 @@ func (a *LocalAger) work(ctx context.Context) {
 func (a *LocalAger) run(j recoverJob) int {
 	o := a.r.recoverOne(j)
 	switch o {
-	case outcomeLocal:
+	case outcomeLocal, outcomeTrusted:
 		a.recovered.Add(1)
 	case outcomeAttested:
 		a.attested.Add(1)
