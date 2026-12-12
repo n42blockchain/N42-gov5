@@ -195,6 +195,10 @@ type ChainConfig struct {
 	ChainName string
 	ChainID   *big.Int `json:"chainId"` // chainId identifies the current chain and is used for replay protection
 
+	// N42Profile = 1 marks a Standard Profile 1 genesis (read on this branch
+	// only to refuse perf-only switches on it).
+	N42Profile uint64 `json:"n42Profile,omitempty"`
+
 	Consensus ConsensusType `json:"consensus,omitempty"` // aura, ethash or clique
 
 	// Block-based fork fields
