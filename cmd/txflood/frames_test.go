@@ -52,9 +52,9 @@ func TestFrameRunDeliversEveryTx(t *testing.T) {
 
 	// A key the node does not allow is rejected, never retried forever.
 	other, _ := crypto.GenerateKey()
-	bad := &frameRun{peers: []string{srv.Addr()}, key: other, conc: 1, total: frame.MaxTxs,
+	bad := &frameRun{peers: []string{srv.Addr()}, key: other, conc: 1, total: int64(frame.MaxTxs),
 		rawAt: func(i int64) []byte { return []byte{1, byte(i)} }}
-	if res := bad.run(false); res.Failed != frame.MaxTxs || res.Frames != 0 {
+	if res := bad.run(false); res.Failed != int64(frame.MaxTxs) || res.Frames != 0 {
 		t.Fatalf("unknown gateway: %s", res)
 	}
 }

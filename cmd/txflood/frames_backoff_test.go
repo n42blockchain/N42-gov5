@@ -88,7 +88,7 @@ func TestRunSequentialPerPeer(t *testing.T) {
 	busyLeft := 5
 	accepted := map[uint64]bool{}
 	var violation string
-	fr := &frameRun{peers: []string{ln.Addr().String()}, key: gw, conc: 8, total: 6 * frame.MaxTxs,
+	fr := &frameRun{peers: []string{ln.Addr().String()}, key: gw, conc: 8, total: int64(6 * frame.MaxTxs),
 		rawAt: func(i int64) []byte { return []byte{0xEE, byte(i), byte(i >> 8)} }}
 	fr.sleep = func(time.Duration) {}
 	fr.sendFn = func(_ net.Conn, raw, buf []byte) (byte, []byte, error) {

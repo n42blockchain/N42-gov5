@@ -147,7 +147,7 @@ func sendOneFrame(conn net.Conn, raw []byte, buf []byte) (byte, []byte, error) {
 }
 
 func (fr *frameRun) run(progress bool) frameResult {
-	nFrames := (fr.total + frame.MaxTxs - 1) / frame.MaxTxs
+	nFrames := (fr.total + int64(frame.MaxTxs) - 1) / int64(frame.MaxTxs)
 	fr.peerBusy = make([]atomic.Int64, len(fr.peers))
 	var next atomic.Int64
 	next.Store(-1)
@@ -232,7 +232,7 @@ func (fr *frameRun) run(progress bool) frameResult {
 	}
 	for bf := range src {
 		k := bf.k
-		lo, hi := k*frame.MaxTxs, (k+1)*frame.MaxTxs
+		lo, hi := k*int64(frame.MaxTxs), (k+1)*int64(frame.MaxTxs)
 		if hi > fr.total {
 			hi = fr.total
 		}
@@ -340,7 +340,7 @@ type builtFrame struct {
 // buildFrame signs-and-encodes frame k. The seq is k when broadcasting, else
 // k / peers (peer k % peers receives every peers-th frame, contiguously).
 func (fr *frameRun) buildFrame(k int64) builtFrame {
-	lo, hi := k*frame.MaxTxs, (k+1)*frame.MaxTxs
+	lo, hi := k*int64(frame.MaxTxs), (k+1)*int64(frame.MaxTxs)
 	if hi > fr.total {
 		hi = fr.total
 	}
@@ -466,7 +466,7 @@ func (fr *frameRun) corpusFingerprint(startNonces []uint64) [32]byte {
 // always complete (a killed presign cannot leave a short file that a later
 // -presign-reuse would take).
 func (fr *frameRun) writeCorpus(path string) error {
-	nFrames := (fr.total + frame.MaxTxs - 1) / frame.MaxTxs
+	nFrames := (fr.total + int64(frame.MaxTxs) - 1) / int64(frame.MaxTxs)
 	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {

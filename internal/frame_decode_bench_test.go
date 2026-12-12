@@ -27,7 +27,7 @@ import (
 //
 // Run: go test -tags nosqlite,noboltdb -run XXX -bench BenchmarkFrameImportPrep -benchmem ./internal/
 
-const (
+var (
 	benchFrames   = 20
 	benchPerFrame = frame.MaxTxs
 )

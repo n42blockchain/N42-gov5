@@ -37,6 +37,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
@@ -49,8 +51,6 @@ const (
 	HeaderSize = 1 + 1 + types.AddressLength + 8 + 2 + 4
 	// SigSize is the secp256k1 recoverable signature length.
 	SigSize = 65
-	// MaxTxs bounds the transaction count of one frame.
-	MaxTxs = 500
 	// MaxPayload bounds the payload of one frame (1 MiB).
 	MaxPayload = 1 << 20
 	// MaxFrameSize is the largest encoded frame.
@@ -68,6 +68,18 @@ const (
 	// TxTypeNative: each entry is the node's native transaction codec.
 	TxTypeNative uint8 = 1
 )
+
+// MaxTxs bounds the transaction count of one frame. perf/g5-l1-ingest: the
+// bench reads N42_FRAME_MAX_TXS (default 500, the wire value) so the frame
+// size can be swept; every node and the generator of one run must agree.
+var MaxTxs = frameMaxTxs()
+
+func frameMaxTxs() int {
+	if v, err := strconv.Atoi(os.Getenv("N42_FRAME_MAX_TXS")); err == nil && v >= 1 && v <= 4000 {
+		return v
+	}
+	return 500
+}
 
 var (
 	ErrShort         = errors.New("frame: truncated")
@@ -119,7 +131,7 @@ func ParseHeader(b []byte) (Header, error) {
 	if h.Version != Version {
 		return h, ErrVersion
 	}
-	if h.TxCount > MaxTxs {
+	if int(h.TxCount) > MaxTxs {
 		return h, ErrTooManyTxs
 	}
 	if h.PayloadLen > MaxPayload {
