@@ -713,6 +713,7 @@ func main() {
 	gatewayKey := flag.String("gateway-key", "", "with -frames: gateway private key (hex) that signs every frame")
 	frameBroadcast := flag.Bool("frame-broadcast", false, "with -frames: send every frame to every -frame-peers endpoint (each connection worker holds one connection per peer); needed with N42_FRAME_BLOCKS=1 so every rotating leader holds every frame")
 	signWorkers := flag.Int("sign-workers", 1, "with -frames: goroutines that sign and encode frames ahead of the in-order per-peer senders (frame content depends only on its index, so this keeps delivery order). One worker is the historical single producer, which caps a generator near 37k tx/s")
+	frameSenders := flag.Bool("frame-senders", false, "with -frames (perf/g5-s2, RULE-BREAKING): every frame carries its transactions' senders (20 bytes each, tx type bit 0x80) inside the gateway-signed payload, taken from the pre-signed corpus. Only nodes with N42_PERF_S2_TRUST_SENDERS=1 read them; others ignore the list. Part of the -presign-reuse fingerprint")
 	presignFile := flag.String("presign", "", "with -frames: after funding and the nonce probe, sign and encode every frame into this corpus file (-sign-workers goroutines), then stream the run from it. Opt-in; takes the signing off the flood's critical path")
 	presignReuse := flag.Bool("presign-reuse", false, "with -presign: if the file already holds a complete corpus for this exact run (same frame shape, gateway, start nonces and sampled signed transactions: see corpusFingerprint), stream it instead of signing again. Legs that reseed the same chain state and flood the same senders produce byte-identical corpora, so a harness that keeps the file across legs signs once per round")
 	corpusNoCache := flag.Bool("corpus-nocache", false, "with -presign/-replay: keep the corpus out of the page cache -- sync and drop it after -presign writes it, and drop what has been streamed every 64 MB (posix_fadvise DONTNEED). A corpus kept across legs (-presign-reuse) otherwise holds tens of GB of page cache through the measured windows")
@@ -1079,6 +1080,8 @@ func main() {
 			broadcast:     *frameBroadcast,
 			workers:       *signWorkers,
 			corpusNoCache: *corpusNoCache,
+			frameSenders:  *frameSenders,
+			senderAt:      senderAt,
 		}
 		t0 := time.Now()
 		pre.fingerprint = pre.corpusFingerprint(senderBase)
@@ -1312,14 +1315,16 @@ func main() {
 			*replayFile = *presignFile
 		}
 		fr := &frameRun{
-			peers:     strings.Split(*framePeers, ","),
-			key:       gk,
-			conc:      *conc,
-			total:     totalTxs,
-			rawAt:     func(i int64) []byte { return rawBytes(rawAt(i)) },
-			permits:   permits,
-			broadcast: *frameBroadcast,
-			workers:   *signWorkers,
+			peers:        strings.Split(*framePeers, ","),
+			key:          gk,
+			conc:         *conc,
+			total:        totalTxs,
+			rawAt:        func(i int64) []byte { return rawBytes(rawAt(i)) },
+			permits:      permits,
+			broadcast:    *frameBroadcast,
+			workers:      *signWorkers,
+			frameSenders: *frameSenders,
+			senderAt:     senderAt,
 		}
 		if *replayFile != "" {
 			c, err := openCorpus(*replayFile)

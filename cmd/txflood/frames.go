@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/frame"
 	"github.com/n42blockchain/N42/internal/ingest"
@@ -33,6 +34,11 @@ type frameRun struct {
 	total   int64
 	rawAt   func(i int64) []byte
 	permits chan struct{} // nil = flat out; else one permit per transaction
+	// frameSenders (-frame-senders, perf/g5-s2, RULE-BREAKING): every frame
+	// carries its transactions' senders (senderAt) in the signed payload,
+	// for nodes running N42_PERF_S2_TRUST_SENDERS=1.
+	frameSenders bool
+	senderAt     func(i int64) types.Address
 	// broadcast sends every frame to every peer (each worker keeps one
 	// connection per peer) instead of worker w to peer w % len. Without
 	// frame dissemination between nodes (P1b) a rotating leader can only
@@ -345,16 +351,29 @@ func (fr *frameRun) buildFrame(k int64) builtFrame {
 		hi = fr.total
 	}
 	txs := make([][]byte, 0, hi-lo)
+	var senders []types.Address
+	if fr.frameSenders {
+		senders = make([]types.Address, 0, hi-lo)
+	}
 	for i := lo; i < hi; i++ {
 		if b := fr.rawAt(i); b != nil {
 			txs = append(txs, b)
+			if fr.frameSenders {
+				senders = append(senders, fr.senderAt(i))
+			}
 		}
 	}
 	seq := uint64(k)
 	if !fr.broadcast {
 		seq = uint64(k) / uint64(len(fr.peers))
 	}
-	raw, _, err := frame.Encode(fr.key, seq, frame.TxTypeEthereum, txs)
+	var raw []byte
+	var err error
+	if fr.frameSenders {
+		raw, _, err = frame.EncodeWithSenders(frame.KeySigner(fr.key), seq, frame.TxTypeEthereum, txs, senders)
+	} else {
+		raw, _, err = frame.Encode(fr.key, seq, frame.TxTypeEthereum, txs)
+	}
 	return builtFrame{k: k, raw: raw, ntx: len(txs), err: err}
 }
 
@@ -440,6 +459,10 @@ func (fr *frameRun) corpusFingerprint(startNonces []uint64) [32]byte {
 		put(0)
 	}
 	put(uint64(fr.total))
+	if fr.frameSenders {
+		// Absent without -frame-senders, so older fingerprints still match.
+		h.Write([]byte("frame-senders"))
+	}
 	if fr.key != nil {
 		h.Write(crypto.PubkeyToAddress(fr.key.PublicKey).Bytes())
 	}
