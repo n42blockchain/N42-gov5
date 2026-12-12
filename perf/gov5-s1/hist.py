@@ -1,6 +1,6 @@
 import sys,json,glob
-R='/data/n42-build/perf/gov5/runs/L1a'
-for t in sys.argv[1:]:
+import sys; R=sys.argv[1]
+for t in sys.argv[2:]:
     last=None; mx=0
     for l in open(f'{R}/{t}/g5l1-B1/node0/n42.log',errors='replace'):
         if '"msg":"ingest frames"' in l:
