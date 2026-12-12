@@ -20,9 +20,9 @@ def procs():
             exe = os.readlink('/proc/%s/exe' % p)
         except Exception:
             continue
-        if exe.endswith('/txflood-n26b'):
+        if exe.endswith('/txflood-n26b') or exe.endswith('/txflood-l1c'):
             fl.append(p)
-        elif exe.endswith('/n42-r100a'):
+        elif exe.endswith('/n42-r100a') or exe.endswith('/n42-l1c'):
             try:
                 cl = open('/proc/%s/cmdline' % p, 'rb').read().split(b'\0')
                 for i, a in enumerate(cl):

@@ -4,7 +4,7 @@ Per leg (node0 log): window like legmix (blocks with >100k txs, +30 s / -20 s), 
 period p50, cycle fit period_ms = fixed + us_per_tx*txs/1000 (least squares, R2), admission (ingest frames, x500 tx),
 ingest backlog (pending/recoverPending/busyDelta), CPU of floods/node0/light nodes and per-CPU spread from the sampler."""
 import sys, glob, gzip, json, statistics as st, os, re, datetime
-cfg = sys.argv[1]; samp = sys.argv[2]
+cfg = sys.argv[1]; samp = sys.argv[2]; FULL = int(os.environ.get("FULLTXS", "326000"))
 def opn(f): return gzip.open(f, 'rt', errors='replace') if f.endswith('.gz') else open(f, errors='replace')
 S = []  # sampler rows
 for l in open(samp):
@@ -37,7 +37,7 @@ for d in sorted(glob.glob(cfg + '/g5l1-B?')):
     ns = sorted(n for n in imp if t0 <= imp[n][0] <= t1)
     el = (imp[ns[-1]][0] - imp[ns[0]][0]) / 1000.0; tx = sum(imp[n][1] for n in ns[1:])
     pairs = [(imp[n][1], imp[n][0] - imp[n - 1][0]) for n in ns if n - 1 in imp]
-    full = [p for x, p in pairs if x == 326000]
+    full = [p for x, p in pairs if x == FULL]
     a, b, r2 = fit([x for x, _ in pairs], [y for _, y in pairs])
     aw = [x for x in adm if t0 / 1000.0 <= x[0] <= t1 / 1000.0]
     ap = [x[1] * 500 for x in aw]
