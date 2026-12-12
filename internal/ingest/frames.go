@@ -391,6 +391,10 @@ func (fi *frameIngest) statsLoop(ctx context.Context) {
 				"recovered", st.Recovered, "recoverPending", st.RecoverPending, "withSenders", st.WithSenders,
 				"outOfOrder", fi.outOfOrder.Load(), "outOfOrderByGateway", fi.oooString(),
 				"readyAttested", store.FormatReadyBuckets(st.ReadyAttested), "readyLocal", store.FormatReadyBuckets(st.ReadyLocal))
+			if frame.PerfS2TrustSenders() {
+				s2 := frame.PerfS2StatsNow()
+				log.Info("ingest frames perf S2", "trusted", s2.Trusted, "audited", s2.Audited, "auditMismatch", s2.Mismatch)
+			}
 			last, lastBusy = a, b
 		}
 	}

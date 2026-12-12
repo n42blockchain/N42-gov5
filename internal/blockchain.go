@@ -94,6 +94,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := checkPerfS2Config(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	block.TxRootBlake3Time = txRootBlake3Time(config)
 	block.DeferredExecutionTime = deferredExecutionTime(config)
 	if block.DeferredExecutionTime != 0 && !nativeQMDBChain(config) {
@@ -167,6 +171,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	bc.validator = NewBlockValidator(config, bc, engine)
 
 	bc.startPerfS1()
+	startPerfS2()
 	return bc, nil
 }
 

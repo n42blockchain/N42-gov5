@@ -2525,6 +2525,13 @@ func (n *Node) enableFrameIngest() {
 			rec.SetSource(pool)
 			realBC.SetFrameSenderSource(pool)
 		}
+		if frame.PerfS2TrustSenders() {
+			// perf/g5-s2 (RULE-BREAKING): sender lists carried by frames
+			// of the explicit gateway allowlist are cached as is, with no
+			// recovery. The validator set is never trusted this way.
+			rec.SetTrustedGateways(gateways)
+			log.Warn("PERF S2: trusting frame sender lists", "gateways", len(gateways), "auditEvery", frame.PerfS2AuditEvery())
+		}
 		rec.Start(n.ctx)
 		log.Info("Frame sender recovery at admission", "workers", frame.RecoverWorkersFromEnv())
 		if after := frame.LocalAfterFromEnv(); after > 0 {
