@@ -410,7 +410,7 @@ run_leg(){ # $1 name  $2 gasceil (header)  $3 offset  $4 fill gas (builder budge
     # by S25 -- GOMEMLIMIT is this round's only variable.
     export GOGC=100
     # S101: P8b frame sender attestation A/B by leg (committee f+1 = 3): on in warmup/A1/B1, off in B2/A2.
-    export N42_FRAME_ATTEST=1 N42_FRAME_ATTEST_COMMITTEE=3   # S102: attestation ON in every leg (A/B retired)
+    export N42_FRAME_ATTEST=${L1_ATTEST:-1} N42_FRAME_ATTEST_COMMITTEE=3   # S102: attestation ON in every leg (A/B retired)
     export QS_MAXCPU=36   # S101: 7 x GOMAXPROCS 37 = 259 threads on a 256-thread box
     # Round 35j: the builder reads the pool's pending map from the reorg-published
     # snapshot (no lock), and the process-wide sender cache grows from 1M to 4M
