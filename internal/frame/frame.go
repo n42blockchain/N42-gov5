@@ -25,11 +25,19 @@
 //	header  (36 B) version u8 | tx type u8 | gateway address [20]B |
 //	               seq u64 | tx count u16 | payload length u32
 //	payload        tx count x (tx length u16 | tx bytes)
+//	               [tx count x sender [20]B]   only with TxTypeSendersFlag
 //	sig     (65 B) secp256k1 [R || S || V] over FrameHash
 //
 // FrameHash = keccak256(header || payload). The signature covers the hash,
 // which commits to every header field and every payload byte, so one keccak
 // pass serves as both identity and signed digest.
+//
+// perf/g5-s2 (RULE-BREAKING, perf branches only): a frame whose tx type
+// byte has TxTypeSendersFlag set ends its payload with one 20-byte sender
+// per entry, in entry order. The list is inside the payload, so FrameHash
+// and the gateway signature cover it. Nothing reads it unless the node runs
+// with N42_PERF_S2_TRUST_SENDERS=1 (see perf_s2.go). A frame without the
+// flag is laid out and decoded exactly as before.
 package frame
 
 import (
@@ -67,6 +75,12 @@ const (
 	TxTypeEthereum uint8 = 0
 	// TxTypeNative: each entry is the node's native transaction codec.
 	TxTypeNative uint8 = 1
+	// TxTypeSendersFlag (perf/g5-s2) marks a frame whose payload ends with
+	// a claimed sender list (20 bytes per entry). Header.TxType holds the
+	// type without the flag; Header.HasSenders holds the flag.
+	TxTypeSendersFlag uint8 = 0x80
+	// senderSize is one claimed sender's length.
+	senderSize = types.AddressLength
 )
 
 // MaxTxs bounds the transaction count of one frame. perf/g5-l1-ingest: the
@@ -97,7 +111,8 @@ var (
 // Header is the fixed-size frame header.
 type Header struct {
 	Version    uint8
-	TxType     uint8
+	TxType     uint8 // without TxTypeSendersFlag
+	HasSenders bool  // TxTypeSendersFlag: the payload ends with the sender list
 	Gateway    types.Address
 	Seq        uint64
 	TxCount    uint16
@@ -109,6 +124,9 @@ func (h *Header) Put(b []byte) {
 	_ = b[HeaderSize-1]
 	b[0] = h.Version
 	b[1] = h.TxType
+	if h.HasSenders {
+		b[1] |= TxTypeSendersFlag
+	}
 	copy(b[2:22], h.Gateway[:])
 	binary.LittleEndian.PutUint64(b[22:30], h.Seq)
 	binary.LittleEndian.PutUint16(b[30:32], h.TxCount)
@@ -123,7 +141,8 @@ func ParseHeader(b []byte) (Header, error) {
 		return h, ErrShort
 	}
 	h.Version = b[0]
-	h.TxType = b[1]
+	h.TxType = b[1] &^ TxTypeSendersFlag
+	h.HasSenders = b[1]&TxTypeSendersFlag != 0
 	copy(h.Gateway[:], b[2:22])
 	h.Seq = binary.LittleEndian.Uint64(b[22:30])
 	h.TxCount = binary.LittleEndian.Uint16(b[30:32])
@@ -137,11 +156,21 @@ func ParseHeader(b []byte) (Header, error) {
 	if h.PayloadLen > MaxPayload {
 		return h, ErrPayloadTooBig
 	}
-	// Every transaction costs at least its prefix and one byte.
-	if uint64(h.TxCount)*(txLenSize+1) > uint64(h.PayloadLen) {
+	// Every transaction costs at least its prefix and one byte, plus its
+	// sender with the flag.
+	if uint64(h.TxCount)*(txLenSize+1)+uint64(h.sendersLen()) > uint64(h.PayloadLen) {
 		return h, ErrPayloadLayout
 	}
 	return h, nil
+}
+
+// sendersLen is the length of the claimed sender list at the payload's end
+// (zero without TxTypeSendersFlag).
+func (h *Header) sendersLen() int {
+	if !h.HasSenders {
+		return 0
+	}
+	return int(h.TxCount) * senderSize
 }
 
 // Size is the encoded length of a frame with this header.
@@ -161,11 +190,30 @@ func GatewayOf(raw []byte) (types.Address, bool) {
 // Frame is a decoded view over one encoded frame. Raw holds the whole
 // encoding (header || payload || sig); Payload and Sig alias into it, so a
 // frame costs one allocation however many transactions it carries.
+//
+// Payload holds the transaction entries only: with TxTypeSendersFlag the
+// sender list at the payload's end is in SendersRaw instead (both alias
+// Raw; PayloadLen still counts both, so FrameHash covers both).
 type Frame struct {
 	Header
-	Raw     []byte
-	Payload []byte
-	Sig     []byte
+	Raw        []byte
+	Payload    []byte
+	SendersRaw []byte
+	Sig        []byte
+}
+
+// ClaimedSenders returns the sender list a TxTypeSendersFlag frame carries
+// (one per entry, entry order), or nil without the flag. The gateway
+// signature covers it; nothing checks it against the transactions.
+func (f *Frame) ClaimedSenders() []types.Address {
+	if !f.HasSenders {
+		return nil
+	}
+	out := make([]types.Address, f.TxCount)
+	for i := range out {
+		copy(out[i][:], f.SendersRaw[i*senderSize:])
+	}
+	return out
 }
 
 // Decode parses an encoded frame, checks every bound and walks the payload
@@ -196,11 +244,16 @@ func decodeEnvelope(raw []byte, f *Frame) error {
 	if len(raw) > n {
 		return ErrTrailingBytes
 	}
+	end := HeaderSize + int(h.PayloadLen)
+	txEnd := end - h.sendersLen()
 	*f = Frame{
 		Header:  h,
 		Raw:     raw,
-		Payload: raw[HeaderSize : HeaderSize+int(h.PayloadLen)],
-		Sig:     raw[HeaderSize+int(h.PayloadLen):],
+		Payload: raw[HeaderSize:txEnd],
+		Sig:     raw[end:],
+	}
+	if h.HasSenders {
+		f.SendersRaw = raw[txEnd:end]
 	}
 	return nil
 }
@@ -284,6 +337,23 @@ func KeySigner(key *ecdsa.PrivateKey) *Signer {
 
 // EncodeWith is Encode with the signature produced by s.
 func EncodeWith(s *Signer, seq uint64, txType uint8, txs [][]byte) ([]byte, types.Hash, error) {
+	return encode(s, seq, txType, txs, nil, false)
+}
+
+// EncodeWithSenders is EncodeWith for a TxTypeSendersFlag frame (perf/g5-s2):
+// senders[i] is txs[i]'s sender and is appended to the payload, under the
+// gateway signature. len(senders) must equal len(txs).
+func EncodeWithSenders(s *Signer, seq uint64, txType uint8, txs [][]byte, senders []types.Address) ([]byte, types.Hash, error) {
+	if len(senders) != len(txs) {
+		return nil, types.Hash{}, fmt.Errorf("frame: %d senders for %d transactions", len(senders), len(txs))
+	}
+	return encode(s, seq, txType, txs, senders, true)
+}
+
+func encode(s *Signer, seq uint64, txType uint8, txs [][]byte, senders []types.Address, withSenders bool) ([]byte, types.Hash, error) {
+	if txType&TxTypeSendersFlag != 0 {
+		return nil, types.Hash{}, fmt.Errorf("frame: tx type %#x uses the senders flag bit", txType)
+	}
 	if len(txs) > MaxTxs {
 		return nil, types.Hash{}, ErrTooManyTxs
 	}
@@ -297,12 +367,16 @@ func EncodeWith(s *Signer, seq uint64, txType uint8, txs [][]byte) ([]byte, type
 		}
 		payload += txLenSize + len(tx)
 	}
+	if withSenders {
+		payload += len(senders) * senderSize
+	}
 	if payload > MaxPayload {
 		return nil, types.Hash{}, ErrPayloadTooBig
 	}
 	h := Header{
 		Version:    Version,
 		TxType:     txType,
+		HasSenders: withSenders,
 		Gateway:    s.Address,
 		Seq:        seq,
 		TxCount:    uint16(len(txs)), // #nosec G115 -- bounded by MaxTxs
@@ -315,6 +389,9 @@ func EncodeWith(s *Signer, seq uint64, txType uint8, txs [][]byte) ([]byte, type
 		binary.LittleEndian.PutUint16(raw[off:], uint16(len(tx))) // #nosec G115 -- checked above
 		off += txLenSize
 		off += copy(raw[off:], tx)
+	}
+	for _, a := range senders {
+		off += copy(raw[off:], a[:])
 	}
 	hash := crypto.Keccak256Hash(raw[:off])
 	sig, err := s.SignHash(hash[:])
