@@ -90,6 +90,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	// proto keccak-concat root for historical hash continuity. Must be set
 	// before any block is produced or validated.
 	block.UseEthereumTxRoot = config != nil && (config.StateScheme == string(params.StateCommitmentPresetQMDB) || config.StateScheme == string(params.StateCommitmentPresetEthereumMPT))
+	if err := checkPerfS1Config(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	block.TxRootBlake3Time = txRootBlake3Time(config)
 	block.DeferredExecutionTime = deferredExecutionTime(config)
 	if block.DeferredExecutionTime != 0 && !nativeQMDBChain(config) {
@@ -162,6 +166,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	bc.process = NewStateProcessor(config, bc, engine)
 	bc.validator = NewBlockValidator(config, bc, engine)
 
+	bc.startPerfS1()
 	return bc, nil
 }
 

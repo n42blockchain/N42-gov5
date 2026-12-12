@@ -246,20 +246,23 @@ func (bc *BlockChain) e1LightImport(b *block.Block, tm *e1ImportTiming) (done bo
 	body, _ := b.Body().(*block.Body)
 	_, lazyHeld := body.HeldFrames()
 	lazyHeld = lazyHeld && body.Txs == nil
-	tDecode := time.Now()
-	if err := bc.ResolveFrames(b); err != nil {
-		return false, err
-	}
-	tm.decode = time.Since(tDecode)
-	if lazyHeld && len(body.Txs) >= 1000 {
-		log.Info("e1 light: frames decoded at import (lazy)", "n", n, "txs", len(body.Txs),
-			"frames", len(body.FrameHashes), "decodeUs", time.Since(tDecode).Microseconds())
+	s1 := bc.perfS1NoFrames()
+	if !s1 {
+		tDecode := time.Now()
+		if err := bc.ResolveFrames(b); err != nil {
+			return false, err
+		}
+		tm.decode = time.Since(tDecode)
+		if lazyHeld && len(body.Txs) >= 1000 {
+			log.Info("e1 light: frames decoded at import (lazy)", "n", n, "txs", len(body.Txs),
+				"frames", len(body.FrameHashes), "decodeUs", time.Since(tDecode).Microseconds())
+		}
 	}
 	stored := bc.blockStored(b.Hash(), n)
 	// N42_E1_LIGHT_FRAMES_AHEAD: the frames went to the frame store on the
 	// ahead writer; the block's write only has to wait for them.
 	framesStored := false
-	if fa := bc.e1Ahead.take(b.Hash()); fa != nil && !stored {
+	if fa := bc.e1Ahead.take(b.Hash()); fa != nil && !stored && !s1 {
 		tWait := time.Now()
 		<-fa.done
 		tm.framesWait = time.Since(tWait)
@@ -445,7 +448,7 @@ func (bc *BlockChain) e1LightStep(list []*lagQueued, committedNum uint64) bool {
 	if e1Prefetch && e1Early {
 		bc.e1PrefetchQueued(list, committedNum)
 	}
-	if e1FramesAheadOn {
+	if e1FramesAheadOn && !bc.perfS1NoFrames() {
 		bc.e1Ahead.queue(bc, list, committedNum)
 	}
 	for _, q := range list {

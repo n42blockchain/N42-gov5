@@ -339,43 +339,49 @@ func (bc *BlockChain) checkAvailability(blk block.IBlock, hdr *block.Header, bod
 		return false, fmt.Errorf("availability: block %d transactions root %x is not its body's %x", number, got[:8], want[:8])
 	}
 	tRoot = time.Now()
-	// N42_E1_LIGHT_LAZY_RESOLVE (e1_lazy_resolve.go): a light node holds the
-	// frames and walks their gas instead of decoding them; the import
-	// decodes. lazy is false whenever the decoded path decides.
-	lazy, lazyTxs := false, 0
-	if bc.e1LazyApplies(body) && e1LazyMode == e1LazyOn {
-		if lazy, lazyTxs, err = bc.holdFramesLazy(blk, body, hdr.GasLimit); err != nil {
-			return true, err
-		}
-	}
-	if !lazy {
-		if err := bc.ResolveFrames(blk); err != nil {
-			return true, err
-		}
-		if bc.e1LazyApplies(body) && e1LazyMode == e1LazyCheck {
-			e1LazyCompare(body, number, hdr.GasLimit)
-		}
-	}
-	tFrames = time.Now()
-	// The preparation starts now (N42_AVAIL_EARLY_PREP); every refusal from
-	// here on drops it.
-	if b, ok := blk.(*block.Block); ok && bc.startAvailEarlyPrep(b) {
-		defer func() {
-			if err != nil {
-				go bc.dropAheadPrep(b.Hash())
+	lazy, lazyTxs, gasFast := false, 0, false
+	if bc.perfS1NoFrames() {
+		// PERF S1: the frame step (hold, pull, early prep, gas sum) is skipped;
+		// the header's TxHash check above still pins the frame-hash list.
+		tFrames, tPrep, tGas = tRoot, tRoot, tRoot
+	} else {
+		// N42_E1_LIGHT_LAZY_RESOLVE (e1_lazy_resolve.go): a light node holds the
+		// frames and walks their gas instead of decoding them; the import
+		// decodes. lazy is false whenever the decoded path decides.
+		if bc.e1LazyApplies(body) && e1LazyMode == e1LazyOn {
+			if lazy, lazyTxs, err = bc.holdFramesLazy(blk, body, hdr.GasLimit); err != nil {
+				return true, err
 			}
-		}()
+		}
+		if !lazy {
+			if err := bc.ResolveFrames(blk); err != nil {
+				return true, err
+			}
+			if bc.e1LazyApplies(body) && e1LazyMode == e1LazyCheck {
+				e1LazyCompare(body, number, hdr.GasLimit)
+			}
+		}
+		tFrames = time.Now()
+		// The preparation starts now (N42_AVAIL_EARLY_PREP); every refusal from
+		// here on drops it.
+		if b, ok := blk.(*block.Block); ok && bc.startAvailEarlyPrep(b) {
+			defer func() {
+				if err != nil {
+					go bc.dropAheadPrep(b.Hash())
+				}
+			}()
+		}
+		tPrep = time.Now()
+		// Lazy: the walked sum is within the limit, so the decoded one is too.
+		within := true
+		if !lazy {
+			within, gasFast = availGasWithin(body, hdr.GasLimit)
+		}
+		if !within {
+			return false, fmt.Errorf("availability: frame block %d exceeds its gas limit", number)
+		}
+		tGas = time.Now()
 	}
-	tPrep = time.Now()
-	// Lazy: the walked sum is within the limit, so the decoded one is too.
-	within, gasFast := true, false
-	if !lazy {
-		within, gasFast = availGasWithin(body, hdr.GasLimit)
-	}
-	if !within {
-		return false, fmt.Errorf("availability: frame block %d exceeds its gas limit", number)
-	}
-	tGas = time.Now()
 	// The lagged result: checked now when this node has it (an honest
 	// follower one block behind usually has), otherwise at import, where a
 	// mismatch is the equivocation the import reports.
