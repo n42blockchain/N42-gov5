@@ -114,16 +114,57 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 		return s
 	}
 	hot := types.HexToAddress("0x00000000000000000000000000000000000000aa")
-	var txs []*transaction.Transaction
-	for i := 0; i < nSend; i++ { // different senders credit the SAME recipient
-		txs = append(txs, call(i, hot, 3))
+	caseTxs := map[string]func() []*transaction.Transaction{
+		"independent": func() []*transaction.Transaction { // distinct senders, distinct recipients
+			var txs []*transaction.Transaction
+			for i := 0; i < nSend; i++ {
+				txs = append(txs, call(i, types.BytesToAddress([]byte{0xc0, byte(i)}), 3))
+			}
+			return txs
+		},
+		"hotRecipient": func() []*transaction.Transaction { // different senders credit the SAME recipient
+			var txs []*transaction.Transaction
+			for i := 0; i < nSend; i++ {
+				txs = append(txs, call(i, hot, 3))
+			}
+			return txs
+		},
+		"chain": func() []*transaction.Transaction { // A->B then B->C, B also a sender
+			return []*transaction.Transaction{
+				call(0, addrs[1], 5), call(1, addrs[2], 7), call(3, hot, 1), call(4, hot, 1), call(5, hot, 1), call(6, hot, 1),
+			}
+		},
+		"repeatedSender": func() []*transaction.Transaction { // one sender repeatedly onto the hot recipient
+			var txs []*transaction.Transaction
+			for i := 0; i < 6; i++ {
+				txs = append(txs, call(2, hot, 2))
+			}
+			return txs
+		},
+		"mixed": func() []*transaction.Transaction {
+			var txs []*transaction.Transaction
+			for i := 0; i < nSend; i++ {
+				txs = append(txs, call(i, hot, 3))
+			}
+			txs = append(txs, call(0, addrs[1], 5), call(1, addrs[2], 7), call(3, addrs[3], 1), call(2, hot, 2), call(4, hot, 2), call(5, types.HexToAddress("0xbb"), 0))
+			return txs
+		},
 	}
-	txs = append(txs, call(0, addrs[1], 5), call(1, addrs[2], 7)) // chain A->B, B->C (B also a sender)
-	txs = append(txs, call(3, addrs[3], 1))                       // self-transfer
-	txs = append(txs, call(2, hot, 2), call(4, hot, 2))           // repeated senders onto the hot recipient
-	txs = append(txs, call(5, types.HexToAddress("0xbb"), 0))     // zero value to a new account
-	require.Greater(t, len(txs), 4)
+	for _, name := range []string{"independent", "hotRecipient", "chain", "repeatedSender", "mixed"} {
+		nonces = map[types.Address]uint64{}
+		txs := caseTxs[name]()
+		t.Run(name, func(t *testing.T) { w2ParallelCase(t, bc, cfg, coinbase, tokenAddr, addrs, hot, txs) })
+	}
+}
 
+func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinbase, tokenAddr types.Address, addrs []types.Address, hot types.Address, txs []*transaction.Transaction) {
+	ctx := context.Background()
+	require.Greater(t, len(txs), 4)
+	slotOf := func(a types.Address) types.Hash {
+		var pre [64]byte
+		copy(pre[12:32], a[:])
+		return types.BytesToHash(crypto.Keccak256(pre[:]))
+	}
 	parent := bc.CurrentBlock()
 	ph := parent.Header().(*block.Header)
 	header := &block.Header{
@@ -154,6 +195,7 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 		root types.Hash
 		rc   block.Receipts
 		gas  uint64
+		desc []string
 	}
 	run := func(parallel bool) out {
 		var o out
@@ -170,6 +212,13 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 				return ferr
 			}
 			o.root = ibs.IntermediateRoot()
+			watch := append(append([]types.Address{coinbase, hot}, addrs...), types.HexToAddress("0xbb"))
+			for _, a := range watch {
+				var sv uint256.Int
+				k := slotOf(a)
+				ibs.GetState(tokenAddr, &k, &sv)
+				o.desc = append(o.desc, a.Hex()+" eth="+ibs.GetBalance(a).Hex()+" nonce="+uint256.NewInt(ibs.GetNonce(a)).Hex()+" tok="+sv.Hex())
+			}
 			return nil
 		}))
 		return o
@@ -181,6 +230,13 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 		require.Equal(t, serial.rc[i].Status, par.rc[i].Status, "receipt %d status", i)
 		require.Equal(t, serial.rc[i].CumulativeGasUsed, par.rc[i].CumulativeGasUsed, "receipt %d cumulative gas", i)
 		require.Equal(t, len(serial.rc[i].Logs), len(par.rc[i].Logs), "receipt %d logs", i)
+	}
+	if serial.root != par.root {
+		for i := range serial.desc {
+			if serial.desc[i] != par.desc[i] {
+				t.Logf("DIFF serial %s | parallel %s", serial.desc[i], par.desc[i])
+			}
+		}
 	}
 	require.Equal(t, serial.root, par.root, "state root: Block-STM must equal serial execution (same ERC-20 recipient credited from different parallel units)")
 	t.Logf("W2 parallel == serial: %d txs, gas %d, root %s", len(txs), serial.gas, serial.root.Hex())
