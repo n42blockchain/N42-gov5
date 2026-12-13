@@ -6,6 +6,7 @@ package store
 import (
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,42 @@ func StoreBatchOn() bool { return storeBatchOn.Load() }
 
 // ScanFastOn reports N42_FRAME_SCAN_FAST.
 func ScanFastOn() bool { return scanFastOn.Load() }
+
+// EnvFrameScanLimit is N42_FRAME_SCAN_LIMIT: with N42_FRAME_SCAN_FAST, the
+// builder's snapshot of the uncommitted frames stops after this many entries
+// (oldest first). 0 (the default) copies the whole uncommitted tail, whose
+// cost grows with the backlog: at 124k uncommitted frames one snapshot cost
+// about 0.7 s of CPU in buffer growth. The pick takes at most maxFrames
+// frames after skipping the frames of the in-flight lagged blocks, so the
+// limit must exceed maxFrames plus the in-flight frames; a value below
+// MinScanLimit is raised to it.
+const EnvFrameScanLimit = "N42_FRAME_SCAN_LIMIT"
+
+// MinScanLimit is the floor of a non-zero N42_FRAME_SCAN_LIMIT: room for a
+// 4096-frame block, the three lagged blocks in flight, and held gateways.
+const MinScanLimit = 32768
+
+var scanLimit atomic.Int64
+
+func init() { scanLimit.Store(scanLimitFromEnv(os.Getenv(EnvFrameScanLimit))) }
+
+func scanLimitFromEnv(v string) int64 {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return max(n, MinScanLimit)
+}
+
+// ScanLimit reports the effective N42_FRAME_SCAN_LIMIT (0: off).
+func ScanLimit() int { return int(scanLimit.Load()) }
+
+// SetScanLimitForTest sets the snapshot limit without the MinScanLimit
+// floor and returns the restore.
+func SetScanLimitForTest(n int) func() {
+	prev := scanLimit.Swap(int64(n))
+	return func() { scanLimit.Store(prev) }
+}
 
 func setSwitch(b *atomic.Bool, on bool) func() {
 	prev := b.Swap(on)
@@ -493,8 +530,12 @@ func (s *Store) snapshotUncommitted(grace time.Duration, fillableOnly bool) *[]s
 	cutoff := time.Now().Add(-grace).UnixNano()
 	bp := scanBufPool.Get().(*[]scanItem)
 	buf := (*bp)[:0]
+	limit := int(scanLimit.Load())
 	s.mu.RLock()
 	for _, h := range s.ring[s.scanStartLocked():] {
+		if limit > 0 && len(buf) >= limit {
+			break
+		}
 		sl, ok := s.m[h]
 		if !ok || sl.commitAt != 0 || (fillableOnly && sl.pendAt != 0) {
 			continue

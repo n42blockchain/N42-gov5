@@ -350,3 +350,109 @@ type nopRecoverer struct{}
 func (nopRecoverer) Submit(types.Hash, []byte) {}
 func (nopRecoverer) Pending() int64            { return 0 }
 func (nopRecoverer) Recovered() uint64         { return 0 }
+
+func admitN(st *Store, n int) {
+	for i := 0; i < n; i++ {
+		st.Admit(hashOf(i), Entry{Raw: []byte{1}, Gas: uint64(i)}, false)
+		st.SetSenders(hashOf(i), &Senders{})
+	}
+}
+
+// TestScanLimitNotHitIdentical: a limit above the uncommitted count gives
+// the same scans, in the same order, as no limit, through pins and commits.
+func TestScanLimitNotHitIdentical(t *testing.T) {
+	defer SetScanFastForTest(true)()
+	st := NewWithKeep(1<<30, 4)
+	st.SetRecoverer(nopRecoverer{})
+	admitN(st, 400)
+	st.Include([]types.Hash{hashOf(0), hashOf(1), hashOf(2)}, 1)
+	st.Include([]types.Hash{hashOf(3), hashOf(5)}, 2)
+	st.Commit(1, []types.Hash{hashOf(0), hashOf(1), hashOf(2)})
+	f0, u0 := collectScans(st)
+	restore := SetScanLimitForTest(1 << 20)
+	f1, u1 := collectScans(st)
+	restore()
+	if !slices.Equal(f0, f1) || !slices.Equal(u0, u1) {
+		t.Fatalf("limit not hit changed the scans: fill %d/%d unc %d/%d", len(f0), len(f1), len(u0), len(u1))
+	}
+	if len(f0) == 0 || len(u0) <= len(f0) {
+		t.Fatalf("test store has no pinned frames: fill %d unc %d", len(f0), len(u0))
+	}
+}
+
+// TestScanLimitOldestN: a limit below the uncommitted count returns exactly
+// the oldest N of the unbounded scan, in order.
+func TestScanLimitOldestN(t *testing.T) {
+	defer SetScanFastForTest(true)()
+	st := NewWithKeep(1<<30, 4)
+	st.SetRecoverer(nopRecoverer{})
+	admitN(st, 300)
+	st.Include([]types.Hash{hashOf(0), hashOf(1)}, 1) // pinned: not fillable, still uncommitted
+	fullF, fullU := collectScans(st)
+	for _, n := range []int{1, 7, 50, 299} {
+		restore := SetScanLimitForTest(n)
+		f, u := collectScans(st)
+		restore()
+		if !slices.Equal(f, fullF[:min(n, len(fullF))]) {
+			t.Fatalf("limit %d: fillable scan is not the oldest %d", n, n)
+		}
+		if !slices.Equal(u, fullU[:min(n, len(fullU))]) {
+			t.Fatalf("limit %d: uncommitted scan is not the oldest %d", n, n)
+		}
+	}
+}
+
+// TestScanLimitInFlightEdge: the pick skips the frames of the in-flight
+// lagged blocks (pinned for the on-chain scan) and takes max frames after
+// them. A limit of inflight+max serves the whole pick; one less misses the
+// last frame; the floor of the env value keeps real limits well above that.
+func TestScanLimitInFlightEdge(t *testing.T) {
+	defer SetScanFastForTest(true)()
+	const inflight, maxPick = 30, 10
+	st := NewWithKeep(1<<30, 4)
+	st.SetRecoverer(nopRecoverer{})
+	admitN(st, 500)
+	var hs []types.Hash
+	for i := 0; i < inflight; i++ {
+		hs = append(hs, hashOf(i))
+	}
+	st.Include(hs, 1)
+	pick := func() []int {
+		var got []int
+		st.ScanUncommittedReady(0, func(h types.Hash, e Entry, ready, pinned bool) bool {
+			if pinned {
+				return true
+			}
+			got = append(got, int(e.Gas))
+			return len(got) < maxPick
+		})
+		return got
+	}
+	want := pick()
+	if len(want) != maxPick || want[0] != inflight {
+		t.Fatalf("unbounded pick %v", want)
+	}
+	restore := SetScanLimitForTest(inflight + maxPick)
+	got := pick()
+	restore()
+	if !slices.Equal(got, want) {
+		t.Fatalf("limit inflight+max: pick %v want %v", got, want)
+	}
+	restore = SetScanLimitForTest(inflight + maxPick - 1)
+	got = pick()
+	restore()
+	if len(got) != maxPick-1 || !slices.Equal(got, want[:maxPick-1]) {
+		t.Fatalf("limit inflight+max-1: pick %v", got)
+	}
+	if MinScanLimit < 2*(4096+3*4096) {
+		t.Fatalf("floor %d does not cover a 4096-frame block plus 3 in flight", MinScanLimit)
+	}
+}
+
+func TestScanLimitFromEnv(t *testing.T) {
+	for in, want := range map[string]int64{"": 0, "0": 0, "-3": 0, "abc": 0, "5": MinScanLimit, "32768": 32768, "40000": 40000} {
+		if got := scanLimitFromEnv(in); got != want {
+			t.Fatalf("scanLimitFromEnv(%q)=%d want %d", in, got, want)
+		}
+	}
+}
