@@ -472,7 +472,7 @@ func (l *frameLog) appendLocked(ctx context.Context, size int64, writeAt func(f 
 		return err
 	}
 	tSync := time.Now()
-	if err := frameLogSync(l.f); err != nil {
+	if err := frameLogSyncMaybe(l.f); err != nil {
 		return err
 	}
 	seg, base := l.seg, l.off
