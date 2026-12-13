@@ -4,6 +4,41 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
+
+`--parallel-evm` (Block-STM import, `ProcessParallel`) and
+`N42_MINER_PARALLEL_FILL=1` (builder fill, `BuildParallel`) have a known
+parallel != serial state root on plain ETH transfers. Evidence:
+`TestCoreTProcessParallelMatchesSequential` in
+`internal/coreT_parallel_processor_test.go` (added in 3f953f07e,
+2026-10-02). A block of 4 senders issuing 2-3 transactions each, several to
+a shared recipient, plus one duplicated-recipient pair, gives equal gas and
+receipt count but a different post-state root. Both paths are
+deterministic; the test asserts only that, not root equality. No later
+commit fixes it.
+
+Blast radius: never enable either switch where roots must match another
+client or a serial re-validation. Fix or remove the parallel path before
+any native network uses it.
+
+Live chain 94 is not exposed. The startup refuses `--parallel-evm` on
+Profile 1 (`internal/node/profile1_startup.go` `checkProfile1ParallelEVM`).
+`ProcessParallel` falls back to serial `Process`, and `BuildParallel`
+returns `ErrParallelNotApplicable`, for any Glamsterdam header
+(`internal/parallel_processor.go`); Profile 1 maps `amsterdamTime` onto
+Glamsterdam. The chain-94 genesis files have `n42Profile = 1` and
+`amsterdamTime = 0`, and the frozen launcher sets neither switch (checked
+by the perf coordinator on 2026-12-13).
+
+The in-repo chain-94 specs (`params/chainspecs/mainnet*.json`) carry no
+`n42Profile` and no `amsterdamTime`. Starting a chain-94 node from them
+would bypass every Profile-1 guard above, so they must not be used to
+start a chain-94 node.
+
+Done when: `ProcessParallel` matches `Process` on the 3f953f07e block and
+on the perf-branch shape tests (perf/g5-s2 `internal/w2_parallel_test.go`),
+with the test asserting root equality, or the parallel path is removed.
+
 ## n42-drop-witness: holder check and symlinks (2026-12-10, n42-52 review, open)
 
 1. The start-up holder check (`scripts/replay-drop-witness.sh`) looks only
