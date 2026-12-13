@@ -20,6 +20,7 @@ import (
 	"github.com/n42blockchain/N42/internal/vm/runtime"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/params"
 )
 
 // W2 package vectors (/data/n42-build/perf/W2): the shared token runtime is
@@ -138,6 +139,12 @@ func TestW2Vectors(t *testing.T) {
 			for _, h := range vf.PreState.Holders {
 				bal := u256(t, h.EthBalance)
 				ibs.SetBalance(types.BytesToAddress(hexb(t, h.Address)), &bal)
+			}
+			// Commit the pre-state so each slot's committed (EIP-2200 "original")
+			// value equals its seeded value; otherwise nonzero->nonzero SSTOREs
+			// are priced as if the original were zero.
+			if err := ibs.FinalizeTx(&params.Rules{IsSpuriousDragon: true, IsCancun: true}, state.NewNoopWriter()); err != nil {
+				t.Fatal(err)
 			}
 			input := hexb(t, c.Tx.Calldata)
 			var intrinsic uint64 = 21000
