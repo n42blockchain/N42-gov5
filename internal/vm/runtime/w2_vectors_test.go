@@ -27,8 +27,8 @@ import (
 // Skipped unless N42_W2_DIR points to the package directory.
 
 type w2Case struct {
-	ID  string `json:"id"`
-	Tx  struct {
+	ID string `json:"id"`
+	Tx struct {
 		From     string `json:"from"`
 		To       string `json:"to"`
 		Calldata string `json:"calldata"`
