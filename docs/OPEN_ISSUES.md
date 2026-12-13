@@ -54,6 +54,10 @@ Main-only work, none for the cutover pins (which rely on the firewall: consensus
   deployment recommendation, not a protocol assumption (R1).
 - Row 7: the adversarial cell (forged Timeout/Vote/CommitVote: no record, no forward; an honest message a forgery tried
   to pre-empt still gets through; a HighQC downgrade copy cannot suppress the honest copy). Not run yet.
+- PQ node identity (design input for mobile validators, no change now): a signed discovery record (ENR, 300-byte limit)
+  cannot hold a post-quantum signature. Proposal: the record carries a 32-byte commitment to a long-term ML-DSA key, and
+  the key is authenticated in the handshake. Consequence: discovery data loses offline authenticity (a record alone no
+  longer proves who it came from; only a completed handshake does).
 Done = each row closed by a merged commit or a recorded cell, moved to that commit's entry.
 
 ## Future buffer: three open liveness gaps, non-profile-1 only (2026-12-09, n42-52 second review of the proposal copies)
