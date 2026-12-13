@@ -40,7 +40,7 @@ const PostQuantumTxType = 0x05
 
 // Post-quantum signature algorithm identifiers
 const (
-	// PQAlgoFalcon512 uses Falcon-512 signatures (NIST standard, fast, 666B sig)
+	// PQAlgoFalcon512 uses Falcon-512 signatures (based on the Falcon submission; FIPS 206 (FN-DSA) is still a draft, no compliance claim; fast, 666B sig)
 	PQAlgoFalcon512 uint8 = 0
 
 	// PQAlgoSQIsign uses SQIsign-I signatures (compact, 177B sig, slower)

@@ -37,7 +37,7 @@
 | Legacy / Compatibility | secp256k1 ECDSA | Ethereum 钱包、MetaMask、EVM、跨链 | 生态最大，签名 65 B，验签需 ecrecover |
 | Passkey | P-256 (secp256r1) | iPhone Face ID、Android、WebAuthn、11X 用户、无助记词 | 硬件安全芯片托管私钥，用户零助记词负担 |
 | Native Fast | Ed25519 或 Schnorr | N42 原生账户、高频交易、手机钱包、批量验证 | 验签快、可批量验证；Schnorr 另有聚合/多签优势 |
-| Post-Quantum | Falcon / FN-DSA（未来可换更优） | 高价值长期账户、DAO treasury、冷钱包 | 抗量子；签名 666 B（Falcon-512），是前三者的 10 倍 |
+| Post-Quantum | Falcon / FN-DSA（FIPS 206 仍是草案，不声称合规；未来可换更优） | 高价值长期账户、DAO treasury、冷钱包 | 抗量子；签名 666 B（Falcon-512），是前三者的 10 倍 |
 
 四层不是四条链，也不是四种账户类型——**是同一个账户地址空间下的四种授权凭证**，
 统一收敛到 AA（账户抽象）/ DID / UID 之上。
