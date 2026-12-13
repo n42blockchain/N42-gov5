@@ -113,6 +113,17 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 		require.NoError(t, serr)
 		return s
 	}
+	eth := func(from int, to types.Address, value uint64) *transaction.Transaction {
+		n := nonces[addrs[from]]
+		nonces[addrs[from]] = n + 1
+		tx := transaction.NewTx(&transaction.DynamicFeeTx{
+			ChainID: uint256.MustFromBig(cfg.ChainID), Nonce: n, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(2),
+			Gas: 50_000, To: &to, Value: uint256.NewInt(value),
+		})
+		s, serr := transaction.SignTx(tx, signer, keys[from])
+		require.NoError(t, serr)
+		return s
+	}
 	hot := types.HexToAddress("0x00000000000000000000000000000000000000aa")
 	caseTxs := map[string]func() []*transaction.Transaction{
 		"independent": func() []*transaction.Transaction { // distinct senders, distinct recipients
@@ -141,6 +152,42 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 			}
 			return txs
 		},
+		// ETH-only shapes (no contract): the same conflict patterns on plain value transfers.
+		"eth-independent": func() []*transaction.Transaction {
+			var txs []*transaction.Transaction
+			for i := 0; i < nSend; i++ {
+				txs = append(txs, eth(i, types.BytesToAddress([]byte{0xc1, byte(i)}), 1000))
+			}
+			return txs
+		},
+		"eth-hotRecipient": func() []*transaction.Transaction {
+			var txs []*transaction.Transaction
+			for i := 0; i < nSend; i++ {
+				txs = append(txs, eth(i, hot, 1000))
+			}
+			return txs
+		},
+		"eth-chain": func() []*transaction.Transaction {
+			return []*transaction.Transaction{eth(0, addrs[1], 5000), eth(1, addrs[2], 7000), eth(3, hot, 1), eth(4, hot, 1), eth(5, hot, 1), eth(6, hot, 1)}
+		},
+		"eth-repeatedSender": func() []*transaction.Transaction {
+			var txs []*transaction.Transaction
+			for i := 0; i < 6; i++ {
+				txs = append(txs, eth(2, hot, 500))
+			}
+			return txs
+		},
+		// coreT_parallel_processor_test.go pattern: 8 independent transfers
+		// round-robin over 4 senders to distinct recipients, then two
+		// sequential transfers from sender 0 to one shared recipient.
+		"eth-coreT": func() []*transaction.Transaction {
+			var txs []*transaction.Transaction
+			for i := 0; i < 8; i++ {
+				txs = append(txs, eth(i%4, types.BytesToAddress([]byte{0xE0, byte(i)}), 1000))
+			}
+			shared := types.BytesToAddress([]byte{0xEE})
+			return append(txs, eth(0, shared, 500), eth(0, shared, 500))
+		},
 		"mixed": func() []*transaction.Transaction {
 			var txs []*transaction.Transaction
 			for i := 0; i < nSend; i++ {
@@ -150,7 +197,7 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 			return txs
 		},
 	}
-	for _, name := range []string{"independent", "hotRecipient", "chain", "repeatedSender", "mixed"} {
+	for _, name := range []string{"independent", "hotRecipient", "chain", "repeatedSender", "mixed", "eth-independent", "eth-hotRecipient", "eth-chain", "eth-repeatedSender", "eth-coreT"} {
 		nonces = map[types.Address]uint64{}
 		txs := caseTxs[name]()
 		t.Run(name, func(t *testing.T) { w2ParallelCase(t, bc, cfg, coinbase, tokenAddr, addrs, hot, txs) })
@@ -212,7 +259,7 @@ func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinb
 				return ferr
 			}
 			o.root = ibs.IntermediateRoot()
-			watch := append(append([]types.Address{coinbase, hot}, addrs...), types.HexToAddress("0xbb"))
+			watch := append(append([]types.Address{coinbase, hot}, addrs...), types.HexToAddress("0xbb"), types.BytesToAddress([]byte{0xEE}), types.BytesToAddress([]byte{0xE0, 0}))
 			for _, a := range watch {
 				var sv uint256.Int
 				k := slotOf(a)
