@@ -1,0 +1,157 @@
+{
+  "schema": "n42-ecrecover-state-1",
+  "note": "ecrecover is state-independent: output depends only on input. account is the signer and carries pre_state_code; the call comes from a test contract. corrupted = s forced out of range (s \u003e= N), bad_v = v byte 29 (v-27 = 2); both give empty output. replayed = same input as the valid cell, used in the same block and in a later block.",
+  "precompile": "0x0000000000000000000000000000000000000001",
+  "cells": [
+    {
+      "id": "empty/valid",
+      "code_state": "empty",
+      "input_kind": "valid",
+      "account": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "pre_state_code": "",
+      "signer": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "input": "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+      "output": "000000000000000000000000fd5de5cf1b54d7c844f7ece006b067c680f69e2c",
+      "gas": 3000
+    },
+    {
+      "id": "empty/corrupted",
+      "code_state": "empty",
+      "input_kind": "corrupted",
+      "account": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "pre_state_code": "",
+      "signer": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "input": "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f9ffffffffffffffffffffffffffffffffff5eece4e9bed40f9d4392eb14f07f0a",
+      "output": "",
+      "gas": 3000
+    },
+    {
+      "id": "empty/replayed",
+      "code_state": "empty",
+      "input_kind": "replayed",
+      "account": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "pre_state_code": "",
+      "signer": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "input": "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001cec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+      "output": "000000000000000000000000fd5de5cf1b54d7c844f7ece006b067c680f69e2c",
+      "gas": 3000,
+      "replay_of": "empty/valid",
+      "replay_points": [
+        "same_block",
+        "later_block"
+      ]
+    },
+    {
+      "id": "delegation/valid",
+      "code_state": "delegation",
+      "input_kind": "valid",
+      "account": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "pre_state_code": "ef0100a25a9dc1c67caf549ba3e981dc2edde533ceb27c",
+      "signer": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "input": "10b00eee1a3f8fa5bfc3d90ed6fce73907fff555b8e5d319127c7a7292498bff000000000000000000000000000000000000000000000000000000000000001c2d3590011ee779b4f833b2b0d7d1b3f399f8885c38f3601c2abe091ab0c87cf6466009ee0e5cb5d9a8811b73f65742ff0b635ac357ee915ed4a634c0a3673d04",
+      "output": "0000000000000000000000003456da0e5d19023b8dfeaee2f3404fdbfc81c42a",
+      "gas": 3000
+    },
+    {
+      "id": "delegation/corrupted",
+      "code_state": "delegation",
+      "input_kind": "corrupted",
+      "account": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "pre_state_code": "ef0100a25a9dc1c67caf549ba3e981dc2edde533ceb27c",
+      "signer": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "input": "10b00eee1a3f8fa5bfc3d90ed6fce73907fff555b8e5d319127c7a7292498bff000000000000000000000000000000000000000000000000000000000000001c2d3590011ee779b4f833b2b0d7d1b3f399f8885c38f3601c2abe091ab0c87cf6ffffffffffffffffffffffffffffffffff635ac357ee915ed4a634c0a3673d04",
+      "output": "",
+      "gas": 3000
+    },
+    {
+      "id": "delegation/replayed",
+      "code_state": "delegation",
+      "input_kind": "replayed",
+      "account": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "pre_state_code": "ef0100a25a9dc1c67caf549ba3e981dc2edde533ceb27c",
+      "signer": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "input": "10b00eee1a3f8fa5bfc3d90ed6fce73907fff555b8e5d319127c7a7292498bff000000000000000000000000000000000000000000000000000000000000001c2d3590011ee779b4f833b2b0d7d1b3f399f8885c38f3601c2abe091ab0c87cf6466009ee0e5cb5d9a8811b73f65742ff0b635ac357ee915ed4a634c0a3673d04",
+      "output": "0000000000000000000000003456da0e5d19023b8dfeaee2f3404fdbfc81c42a",
+      "gas": 3000,
+      "replay_of": "delegation/valid",
+      "replay_points": [
+        "same_block",
+        "later_block"
+      ]
+    },
+    {
+      "id": "contract/valid",
+      "code_state": "contract",
+      "input_kind": "valid",
+      "account": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "pre_state_code": "600160005260206000f3",
+      "signer": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "input": "69469445a64a2b4f774f2ec937d656954e20464047015313029087d48cf48638000000000000000000000000000000000000000000000000000000000000001b5dc1cdc6dcff54f9d25a27f5918cb03256b2de0e394679c0b21c78239410f18e64ba46aa7f842d6a493f8fded88f9c142e35ff2fe9efabbd9f5a8b9563bb7da0",
+      "output": "0000000000000000000000005981440a7f69a82bbf4925cf92b1234d15259e79",
+      "gas": 3000
+    },
+    {
+      "id": "contract/corrupted",
+      "code_state": "contract",
+      "input_kind": "corrupted",
+      "account": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "pre_state_code": "600160005260206000f3",
+      "signer": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "input": "69469445a64a2b4f774f2ec937d656954e20464047015313029087d48cf48638000000000000000000000000000000000000000000000000000000000000001b5dc1cdc6dcff54f9d25a27f5918cb03256b2de0e394679c0b21c78239410f18effffffffffffffffffffffffffffffffff35ff2fe9efabbd9f5a8b9563bb7da0",
+      "output": "",
+      "gas": 3000
+    },
+    {
+      "id": "contract/replayed",
+      "code_state": "contract",
+      "input_kind": "replayed",
+      "account": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "pre_state_code": "600160005260206000f3",
+      "signer": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "input": "69469445a64a2b4f774f2ec937d656954e20464047015313029087d48cf48638000000000000000000000000000000000000000000000000000000000000001b5dc1cdc6dcff54f9d25a27f5918cb03256b2de0e394679c0b21c78239410f18e64ba46aa7f842d6a493f8fded88f9c142e35ff2fe9efabbd9f5a8b9563bb7da0",
+      "output": "0000000000000000000000005981440a7f69a82bbf4925cf92b1234d15259e79",
+      "gas": 3000,
+      "replay_of": "contract/valid",
+      "replay_points": [
+        "same_block",
+        "later_block"
+      ]
+    },
+    {
+      "id": "empty/bad_v",
+      "code_state": "empty",
+      "input_kind": "bad_v",
+      "account": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "pre_state_code": "",
+      "signer": "0xFD5De5cF1b54d7c844f7eCe006b067C680f69e2C",
+      "input": "05051e4f8b0d2063dca8bd77f53b4ab704fbe3fe07e13517ece4b0588045d084000000000000000000000000000000000000000000000000000000000000001dec74131dea6662607cc5b75270f93d785f8bec131b83be829470f280e15fa7f92638f285b6bb7795d9299b152f14cb49ea5eece4e9bed40f9d4392eb14f07f0a",
+      "output": "",
+      "gas": 3000,
+      "supplementary": true
+    },
+    {
+      "id": "delegation/bad_v",
+      "code_state": "delegation",
+      "input_kind": "bad_v",
+      "account": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "pre_state_code": "ef0100a25a9dc1c67caf549ba3e981dc2edde533ceb27c",
+      "signer": "0x3456DA0E5d19023B8dFEaeE2F3404fDbfc81c42A",
+      "input": "10b00eee1a3f8fa5bfc3d90ed6fce73907fff555b8e5d319127c7a7292498bff000000000000000000000000000000000000000000000000000000000000001d2d3590011ee779b4f833b2b0d7d1b3f399f8885c38f3601c2abe091ab0c87cf6466009ee0e5cb5d9a8811b73f65742ff0b635ac357ee915ed4a634c0a3673d04",
+      "output": "",
+      "gas": 3000,
+      "supplementary": true
+    },
+    {
+      "id": "contract/bad_v",
+      "code_state": "contract",
+      "input_kind": "bad_v",
+      "account": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "pre_state_code": "600160005260206000f3",
+      "signer": "0x5981440a7F69A82bbF4925cF92b1234D15259e79",
+      "input": "69469445a64a2b4f774f2ec937d656954e20464047015313029087d48cf48638000000000000000000000000000000000000000000000000000000000000001d5dc1cdc6dcff54f9d25a27f5918cb03256b2de0e394679c0b21c78239410f18e64ba46aa7f842d6a493f8fded88f9c142e35ff2fe9efabbd9f5a8b9563bb7da0",
+      "output": "",
+      "gas": 3000,
+      "supplementary": true
+    }
+  ]
+}
