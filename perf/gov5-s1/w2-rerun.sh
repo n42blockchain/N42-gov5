@@ -6,5 +6,5 @@ P=/data/n42-build/perf; O=/data/blockchain/gov5-work/l1a/w2check2.out; : > $O
 until [ "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)" = 0 ]; do touch $P/WAITING.gov5; sleep 60; done
 ./take-slot.sh "gov5 W2 vectors rerun (short test)" 15 >> $O 2>&1
 { cd /data/blockchain/gov5-work/wt-w2check && N42_W2_DIR=/data/n42-build/perf/W2 nice -n 19 go test -tags nosqlite,noboltdb -run TestW2Vectors -count=1 -v ./internal/vm/runtime/ ; echo "EXIT=$?"; } >> $O 2>&1
-grep -q "^owner=gov5" $P/SLOT.lock/info && rm -r $P/SLOT.lock
+/data/blockchain/gov5-work/l1a/release-slot.sh
 echo "lock released" >> $O

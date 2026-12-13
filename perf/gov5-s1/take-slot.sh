@@ -7,6 +7,7 @@ touch /data/n42-build/perf/WAITING.gov5
 until mkdir /data/n42-build/perf/SLOT.lock 2>/dev/null; do sleep 15; done
 rm -f /data/n42-build/perf/WAITING.gov5
 s=$(date -u +%FT%TZ); e=$(date -u -d "+$mins min" +%FT%TZ)
-printf 'owner=gov5\ncase=%s\nstart=%s\nexpected_end=%s\n' "$1" "$s" "$e" > /data/n42-build/perf/SLOT.lock/info
+tok="$PPID-$$-$(date +%s%N)"; echo "$tok" > /data/blockchain/gov5-work/l1a/slot_token.$PPID
+printf 'owner=gov5\ncase=%s\nstart=%s\nexpected_end=%s\ntoken=%s\n' "$1" "$s" "$e" "$tok" > /data/n42-build/perf/SLOT.lock/info
 date +%s > /data/blockchain/gov5-work/l1a/slot_start
 echo "TOOK SLOT $s (expected_end $e)"
