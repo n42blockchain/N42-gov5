@@ -613,3 +613,10 @@ the outside serial-vs-parallel differential (TestParallelDiffRepro, the two
 "pre-Cancun" cases). `ProcessParallel`, `ParallelApplicable`, `BuildParallel`
 and `BuildParallelFrames` now refuse a block before Cancun and the serial path
 runs it; the parallel logic itself is not fixed.
+
+## TestOwnBlockPrep/plain fails (pre-existing, 2026-12-14)
+
+TestOwnBlockPrep/plain (internal/own_block_prep_test.go:45) fails with "no
+ahead run adopted a preparation". It fails the same way with the
+serial-vs-parallel fixes reverted, so it is not caused by them. Fix the test
+or delete it.
