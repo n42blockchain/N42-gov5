@@ -446,6 +446,16 @@ A snapshot bundle of pivot P needs header(P+1), whose Root is the state after P,
 
 After this, the output's head is H+1. Its continuation state is view H+2, locked on and committed at QC(H+1). The audit covers H+1.
 
+### Empty-account counters in bundle.json
+
+`bundle.json` (the manifest, format string unchanged) carries three additive uint64 counters next to `accounts`, `storage_slots` and `qmdb_live_leaves`:
+
+- `empty_accounts`: state.jsonl rows with nonce 0, balance 0 and empty code (account leaf value `{0}`).
+- `empty_accounts_with_storage`: those rows that have at least one storage slot.
+- `retained_empty`: live empty-account leaves QMDB keeps live without a plain row (no state.jsonl row is written for them). When it is above 0, export.out also carries a WARNING line that clients may compute different roots when one is touched.
+
+export.out prints both numbers (and the retained count) after `live leaves`. Bundles written before these fields existed lack them and import unchanged; the manifest reader ignores unknown fields and reads missing ones as 0.
+
 With the marker present, the tool never signs again.
 - `--p1-tail-bundle` only re-exports the same bundle, byte for byte, into an empty directory.
 - A run with source blocks left to replay is refused.
