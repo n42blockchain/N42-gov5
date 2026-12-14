@@ -11,6 +11,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/state"
@@ -183,6 +184,8 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	// would commit a state root that disagrees with a node (or the same node
 	// re-validating) using the sequential Process -- a consensus-breaking
 	// bug if such blocks occur live.
+	emptyKeccak := types.BytesToHash(crypto.Keccak256(nil))
+	t.Logf("coreT roots: serial %s parallel %s; parallel == keccak256(empty): %v; serial == keccak256(empty): %v", seqRoot.Hex(), parRoot.Hex(), parRoot == emptyKeccak, seqRoot == emptyKeccak)
 	t.Logf("KNOWN DEFECT: sequential root %s != parallel root %s for a block mixing repeated senders with a shared recipient", seqRoot.Hex(), parRoot.Hex())
 
 	parRoot2, _, parGas2 := runOn(func(ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {

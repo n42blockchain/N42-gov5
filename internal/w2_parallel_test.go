@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common"
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
@@ -204,6 +206,61 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 	}
 }
 
+// w2RecWriter records every account and slot write CommitBlock hands it.
+type w2RecWriter struct {
+	*state.NoopWriter
+	acc  map[types.Address]string
+	slot map[string]string
+}
+
+func newW2RecWriter() *w2RecWriter {
+	return &w2RecWriter{NoopWriter: state.NewNoopWriter(), acc: map[types.Address]string{}, slot: map[string]string{}}
+}
+
+func (w *w2RecWriter) UpdateAccountData(a types.Address, _, acc *account.StateAccount) error {
+	w.acc[a] = fmt.Sprintf("nonce=%d bal=%s code=%x", acc.Nonce, acc.Balance.Hex(), acc.CodeHash)
+	return nil
+}
+
+func (w *w2RecWriter) DeleteAccount(a types.Address, _ *account.StateAccount) error {
+	w.acc[a] = "deleted"
+	return nil
+}
+
+func (w *w2RecWriter) WriteAccountStorage(a types.Address, k types.Hash, _, v uint256.Int) error {
+	w.slot[a.Hex()+"/"+k.Hex()] = v.Hex()
+	return nil
+}
+
+func w2Diff(t *testing.T, ser, par *w2RecWriter) int {
+	n := 0
+	for a, sv := range ser.acc {
+		if pv, ok := par.acc[a]; !ok || pv != sv {
+			n++
+			t.Logf("ACCOUNT %s serial {%s} parallel {%s}", a.Hex(), sv, par.acc[a])
+		}
+	}
+	for a, pv := range par.acc {
+		if _, ok := ser.acc[a]; !ok {
+			n++
+			t.Logf("ACCOUNT %s only in parallel {%s}", a.Hex(), pv)
+		}
+	}
+	for k, sv := range ser.slot {
+		if pv, ok := par.slot[k]; !ok || pv != sv {
+			n++
+			t.Logf("SLOT %s serial %s parallel %s", k, sv, par.slot[k])
+		}
+	}
+	for k, pv := range par.slot {
+		if _, ok := ser.slot[k]; !ok {
+			n++
+			t.Logf("SLOT %s only in parallel %s", k, pv)
+		}
+	}
+	return n
+}
+
 func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinbase, tokenAddr types.Address, addrs []types.Address, hot types.Address, txs []*transaction.Transaction) {
 	ctx := context.Background()
 	require.Greater(t, len(txs), 4)
@@ -243,6 +300,7 @@ func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinb
 		rc   block.Receipts
 		gas  uint64
 		desc []string
+		rec  *w2RecWriter
 	}
 	run := func(parallel bool) out {
 		var o out
@@ -259,6 +317,10 @@ func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinb
 				return ferr
 			}
 			o.root = ibs.IntermediateRoot()
+			o.rec = newW2RecWriter()
+			if cerr := ibs.CommitBlock(cfg.Rules(header.Number.Uint64()), o.rec); cerr != nil {
+				return cerr
+			}
 			watch := append(append([]types.Address{coinbase, hot}, addrs...), types.HexToAddress("0xbb"), types.BytesToAddress([]byte{0xEE}), types.BytesToAddress([]byte{0xE0, 0}))
 			for _, a := range watch {
 				var sv uint256.Int
@@ -278,13 +340,9 @@ func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinb
 		require.Equal(t, serial.rc[i].CumulativeGasUsed, par.rc[i].CumulativeGasUsed, "receipt %d cumulative gas", i)
 		require.Equal(t, len(serial.rc[i].Logs), len(par.rc[i].Logs), "receipt %d logs", i)
 	}
-	if serial.root != par.root {
-		for i := range serial.desc {
-			if serial.desc[i] != par.desc[i] {
-				t.Logf("DIFF serial %s | parallel %s", serial.desc[i], par.desc[i])
-			}
-		}
-	}
-	require.Equal(t, serial.root, par.root, "state root: Block-STM must equal serial execution (same ERC-20 recipient credited from different parallel units)")
+	t.Logf("roots from ibs.IntermediateRoot (NOT a valid comparison, see below): serial %s parallel %s; keccak(\"\") = %s", serial.root.Hex(), par.root.Hex(), types.BytesToHash(crypto.Keccak256(nil)).Hex())
+	t.Logf("write set: serial %d accounts %d slots, parallel %d accounts %d slots", len(serial.rec.acc), len(serial.rec.slot), len(par.rec.acc), len(par.rec.slot))
+	require.NotEmpty(t, serial.rec.acc, "serial write set is empty: harness broken")
+	require.Zero(t, w2Diff(t, serial.rec, par.rec), "post-state (account and slot write set) must be identical to serial execution")
 	t.Logf("W2 parallel == serial: %d txs, gas %d, root %s", len(txs), serial.gas, serial.root.Hex())
 }
