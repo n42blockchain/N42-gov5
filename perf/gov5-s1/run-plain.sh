@@ -50,17 +50,6 @@ rm -rf ${CP}0; cp -a --reflink=auto $KEEP ${CP}0
 timeout 900 $BIN qs-replay --data.dir ${CP}0 --chain private --profile n42 --replay.scan --replay.depth 256 2>&1 | grep -a -v '^dxb_' | tail -15 | cut -c1-300 > $OUT/scan.out; rc=${PIPESTATUS[0]}; say "scan rc=$rc: $(tail -4 $OUT/scan.out | tr '\n' '|' | cut -c1-600)"
 rm -rf ${CP}0
 [ "$rc" != 0 ] && FAIL=1
-# test C (only when a copy test failed): restart node0 alone on the ORIGINAL datadir,
-# after preserving a reflink of it as evidence, to separate copy-induced from real inconsistency
-if [ "$FAIL" = 1 ]; then
-  EV=${KEEP}-evidence; rm -rf $EV; cp -a --reflink=auto $KEEP $EV; say "copy test failed; evidence reflink at $EV; restarting node0 on ORIGINAL $KEEP"
-  OP=$(dirname $KEEP)/g5plain-$V-orig-node; rm -rf ${OP}0; mv $KEEP ${OP}0
-  export QS_NODE_ROOT=$OP; qs_launch_node 0 $BIN >> $R 2>&1; sleep 60
-  PO=$(qs_node_pid 0) && say "restart-ORIGINAL: node0 alive pid $PO after 60s; head $(head_)" || say "restart-ORIGINAL: node0 NOT running after 60s"
-  NO=$(cat ${OP}0/run.log ${OP}0/run.err ${OP}0/log/n42.log 2>/dev/null | grep -a -c 'forest reload failed\|twig metadata inconsistent'); say "restart-ORIGINAL reload-error lines: $NO"
-  qs_stop_node 0 300 >> $R 2>&1
-  mv ${OP}0 $KEEP; say "original moved back to $KEEP (now restarted once); pristine evidence at $EV"
-fi
 [ "$rc" != 0 ] && FAIL=1
 if [ $FAIL = 1 ]; then
   EV=/data/blockchain/wr-logs/evidence-plain-$V-node0; rm -rf $EV; cp -a --reflink=auto $KEEP $EV; say "copy test FAILED: evidence reflink of the original kept at $EV; now restarting node0 alone on the ORIGINAL ($KEEP)"
