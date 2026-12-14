@@ -23,7 +23,8 @@ package internal
 // Configurations: shanghai (all forks to Shanghai at 0), osaka (chain 94's
 // params/chainspecs/mainnet_qmdb_staggered.json with the block-numbered forks
 // at 0, stamped after osakaTime: Prague/EIP-7702/EIP-7623 active) and
-// osaka-collector (as osaka with an EIP-1559 fee collector).
+// osaka-collector (as osaka with an EIP-1559 fee collector) and osaka-p1
+// (as osaka with N42Profile=1).
 //
 // Without a root computer ibs.IntermediateRoot() is GenerateRootHash, a hash
 // over the IntraBlockState's dirty accounts only; the parallel fold leaves
@@ -34,7 +35,7 @@ package internal
 //
 //	N42_PDIFF_SEEDS    blocks per configuration (default 40)
 //	N42_PDIFF_SEED0    first seed (default 1)
-//	N42_PDIFF_CONFIG   comma list of shanghai, osaka, osaka-collector (default all)
+//	N42_PDIFF_CONFIG   comma list of shanghai, osaka, osaka-collector, osaka-p1 (default: the first three)
 //	N42_PDIFF_MAXTX    upper bound on transactions per block (default 60)
 //	N42_PDIFF_FAIL     categories that fail the test (default consensus,db,botherr)
 //	N42_PDIFF_SHRINK   minimal repros printed per category (default 3, 0 none)
@@ -267,7 +268,7 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 			IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0), ShanghaiBlock: big.NewInt(0),
 		}, 1000
-	case "osaka", "osaka-collector":
+	case "osaka", "osaka-collector", "osaka-p1":
 		// Chain 94's forks (params/chainspecs/mainnet_qmdb_staggered.json)
 		// with the block-numbered ones at 0, a Faker engine and a test chain
 		// id; blocks are stamped after osakaTime and before mobileAnchorTime.
@@ -280,6 +281,11 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 		c.ChainID = big.NewInt(1337)
 		c.Consensus = params.Faker
 		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
+		if name == "osaka-p1" {
+			// Chain 94's rules under Standard Profile 1.
+			c.N42Profile = params.N42Profile1
+			require.True(t, c.IsProfile1())
+		}
 		if name == "osaka-collector" {
 			col := pdAddr(0xfc, 0)
 			c.Eip1559FeeCollector = &col
