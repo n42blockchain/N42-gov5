@@ -15,6 +15,8 @@ export QS_ROOT=/data/blockchain QS_VALIDATORS=$HOME/qs-validators.md QS_UDP_BASE
 ulimit -n 65536
 AF_GENESIS=$GEN AF_BIN=$BIN $L/prep-l1a.sh $PFX >> $R 2>&1 || { say "prep failed"; exit 1; }
 cd $L/scripts-qs; export QS_NODE_ROOT=$PFX; source ./qs-env.sh; unset N42_TXINDEX_TAIL; export N42_MDBX_MAPSIZE_GB=64
+# main refuses to propose with no vote journal and no floor source (AM43); a fresh chain gets the operator floor 1, as the live launcher passes one
+export QS_EXTRA_ARGS="--consensus.vote-floor 1"
 set +e +u +o pipefail; qs_load_validators
 PIDS=(); for i in 0 1 2 3 4 5 6; do qs_launch_node $i $BIN >> $R 2>&1; done
 sleep 5; say "node pids: $(for i in 0 1 2 3 4 5 6; do qs_node_pid $i || echo dead$i; done | tr '\n' ' ')"
