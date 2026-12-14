@@ -4,6 +4,20 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Retained empty QMDB account leaves: rule "retained_empty must be 0 at every export" (2026-12-14, backlog)
+
+A QMDB account leaf with value 0x00 (Initialised, nonce 0, balance 0, no code) whose plain `Account` row is
+gone gets no state.jsonl row. `VerifyExportCoverage` (internal/snapshotjoin/jsonl.go) counts it as "retained
+empty". gov5 reads the plain table, so such an address reads as absent. A block that creates it and leaves
+it empty makes gov5 emit a delete op, which removes the leaf. A client without that leaf emits nothing, and
+the two roots differ.
+Current pin data holds none: at the 14,700,568 bundle, rows + slots = qmdb_live_leaves with 0 empty rows.
+rs and 26 refuse an init with retained_empty > 0; the export on main prints the counters and a warning.
+
+Open (backlog): trace which code path could ever write an Initialised empty account that survives a block
+(`ComputeRoot` writes a leaf for it because `isAccountEmpty` requires !Initialised). Rule until then:
+retained_empty must be 0 at every export.
+
 ## EEST cross-client fixtures are not run by the full test log (2026-12-14, open, no action now)
 
 `tests/eest_state_test.go` and `internal/api/eest_blockchain_test.go` skip unless an extracted EEST
