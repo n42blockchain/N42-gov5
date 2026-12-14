@@ -50,7 +50,7 @@ func newFrameExecFixture(t *testing.T, funded []*ecdsa.PrivateKey) *frameExecFix
 }
 
 type execOut struct {
-	root     types.Hash
+	writes   writeSet
 	receipts block.Receipts
 	gas      uint64
 	skipped  int
@@ -75,7 +75,7 @@ func (f *frameExecFixture) run(t *testing.T, blk *block.Block, parallel bool) ex
 		}
 		out.skipped = f.sp.LastPhases().Skipped
 		out.reasons = f.sp.LastPhases().SkipReasons
-		out.root = ibs.IntermediateRoot()
+		out.writes = commitWrites(t, ibs, f.sp.config.Rules(blk.Number64().Uint64()))
 		return nil
 	})
 	if err != nil {
@@ -166,14 +166,27 @@ func TestFrameBlockSkipRule(t *testing.T) {
 	f.header.GasUsed = run.UsedGas
 	blk := block.NewFrameBlockFromReceipt(f.header, []types.Hash{h1, h2}, txs, run.Receipts, nil).(*block.Block)
 
+	var serialOut execOut
 	for _, parallel := range []bool{false, true} {
 		// Fresh decode each time: an imported block arrives without senders.
 		again, _, _ := frame.DecodeFrames([][]byte{raw1, raw2}, 2)
 		blk2 := block.NewFrameBlockFromReceipt(f.header, []types.Hash{h1, h2}, again, nil, nil).(*block.Block)
 		a := f.run(t, blk, parallel)
 		b := f.run(t, blk2, parallel)
-		if a.root != b.root || a.gas != b.gas {
-			t.Fatalf("parallel=%v: nondeterministic root %s vs %s", parallel, a.root, b.root)
+		requireSameWrites(t, a.writes, b.writes, fmt.Sprintf("parallel=%v: two runs of the same block", parallel))
+		if a.gas != b.gas {
+			t.Fatalf("parallel=%v: nondeterministic gas %d vs %d", parallel, a.gas, b.gas)
+		}
+		if parallel {
+			if !f.sp.ParallelApplicable(blk) {
+				t.Fatal("the parallel path did not run")
+			}
+			requireSameWrites(t, serialOut.writes, a.writes, "frame skip block: serial vs parallel")
+			if serialOut.gas != a.gas {
+				t.Fatalf("serial gas %d, parallel gas %d", serialOut.gas, a.gas)
+			}
+		} else {
+			serialOut = a
 		}
 		if a.skipped != len(want) || a.gas != run.UsedGas {
 			t.Fatalf("parallel=%v: skipped %d gas %d (builder %d)", parallel, a.skipped, a.gas, run.UsedGas)
@@ -230,13 +243,24 @@ func TestFrameBlockMatchesTxBlock(t *testing.T) {
 		t.Fatalf("skipped %d", run.Skipped)
 	}
 	f.header.GasUsed = run.UsedGas
+	var serialTx, serialFr execOut
 	for _, parallel := range []bool{false, true} {
 		fr := f.run(t, block.NewFrameBlockFromReceipt(f.header, hashes, decode(), nil, nil).(*block.Block), parallel)
 		tx := f.run(t, block.NewBlockFromReceipt(f.header, decode(), nil, nil, nil).(*block.Block), parallel)
-		if fr.root != tx.root || fr.gas != tx.gas || fr.skipped != 0 {
-			t.Fatalf("parallel=%v: frame root %s gas %d, tx root %s gas %d", parallel, fr.root, fr.gas, tx.root, tx.gas)
+		if fr.gas != tx.gas || fr.skipped != 0 {
+			t.Fatalf("parallel=%v: frame gas %d, tx gas %d", parallel, fr.gas, tx.gas)
 		}
+		requireSameWrites(t, tx.writes, fr.writes, fmt.Sprintf("parallel=%v: frame vs tx block", parallel))
 		sameReceipts(t, "frame vs tx block", fr.receipts, tx.receipts)
+		if parallel {
+			if !f.sp.ParallelApplicable(block.NewBlockFromReceipt(f.header, decode(), nil, nil, nil).(*block.Block)) {
+				t.Fatal("the parallel path did not run")
+			}
+			requireSameWrites(t, serialTx.writes, tx.writes, "tx block: serial vs parallel")
+			requireSameWrites(t, serialFr.writes, fr.writes, "frame block: serial vs parallel")
+		} else {
+			serialTx, serialFr = tx, fr
+		}
 	}
 }
 
