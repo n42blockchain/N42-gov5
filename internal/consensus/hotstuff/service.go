@@ -2049,8 +2049,9 @@ func (s *Service) recoverState() error {
 	if ce == nil {
 		return nil
 	}
-	// AM48 1.5b / AM50: the restart view, the re-check of L and C above the
-	// view, the unverified-at-restore marks. Journalled before anything is
+	// AM48 1.5b / AM50: the restart view, the re-check of L above the view
+	// and of C (at any view when its set is known exactly, review finding
+	// C), the unverified-at-restore marks. Journalled before anything is
 	// applied, and nothing is signed before the engine runs.
 	plan, err := ce.PlanRestart(state)
 	if err != nil {

@@ -787,14 +787,15 @@ func TestRestartE2EFailedCommitReplacedSameView(t *testing.T) {
 // 4. Findings pinned as current behaviour
 // ---------------------------------------------------------------------------
 
-// TestRestartE2EDamagedCommittedQCAtOrBelowViewIsInstalled pins current
-// behaviour: a C at or below the persisted view (every C the message flow
-// writes) is not checked at restart, so a damaged one is installed as the
-// last committed QC, unmarked: production is not refused and the record
-// does not report it marked (commit_qc/1 serves it). Only a later commit
-// replaces it. If the restart check is extended to C <= V this test is
-// expected to change.
-func TestRestartE2EDamagedCommittedQCAtOrBelowViewIsInstalled(t *testing.T) {
+// TestRestartE2EDamagedCommittedQCAtOrBelowViewFailsLikeAboveView: a C at
+// or below the persisted view (every C the message flow writes) is checked
+// at restart when its set is known exactly (review finding C). A damaged
+// one takes the failed-C path of TestRestartE2EFailedCommittedQC: the start
+// goes on at the persisted view, C is not installed (genesis instead), the
+// fallback counter is raised, the kind-3 mark is journalled with the
+// damaged C, the record reports it marked (commit_qc/1 does not serve it)
+// and production is not refused. The cluster's next commit replaces it.
+func TestRestartE2EDamagedCommittedQCAtOrBelowViewFailsLikeAboveView(t *testing.T) {
 	net := newRSNet(t, 4)
 	for v := ViewNumber(1); v <= 6; v++ {
 		net.round(v)
@@ -808,36 +809,41 @@ func TestRestartE2EDamagedCommittedQCAtOrBelowViewIsInstalled(t *testing.T) {
 	edited.LastCommittedQC = rsDamage(real.LastCommittedQC)
 	rsWriteRecord(t, net.nodes[rsVictim].db, &edited)
 
+	fallback, repaired := metricAM48CommitFallback.Get(), metricAM48Repaired.Get()
 	if err := net.start(rsVictim); err != nil {
-		t.Fatalf("start refused: %v", err)
+		t.Fatalf("start refused by a failed C (gov5 has no C refusal): %v", err)
 	}
 	e := net.nodes[rsVictim].e
-	_, c := rsInstalled(e)
-	if !rsSameQC(c, edited.LastCommittedQC) {
-		t.Fatalf("installed C is not the damaged record copy (view %d)", c.View)
+	restartAssert(t, e, real.View, real.LockedQC, GenesisQC(), 0)
+	if metricAM48CommitFallback.Get() != fallback+1 {
+		t.Fatal("fallback counter not raised")
 	}
-	e.mu.Lock()
-	vs, exact := e.exactSetForViewLocked(c.View)
-	err := e.verifyRestoreQCLocked(&c, vs)
-	e.mu.Unlock()
-	if !exact || err == nil {
-		t.Fatalf("damaged C should fail its exact check: exact %v err %v", exact, err)
+	if metricAM48Repaired.Get() != repaired {
+		t.Fatal("repair counter raised: neither L nor C sets the view")
 	}
 	if l, m := e.RestoreMarks(); l || m {
-		t.Fatal("C <= V got a restore mark")
+		t.Fatalf("AM50 marks set: lock %v committed %v", l, m)
+	}
+	rec := net.record(rsVictim)
+	if rec.View != real.View || rec.FailedCommitView != 6 || rec.FailedCommitHash != real.LastCommittedQC.BlockHash ||
+		!rsSameQC(rec.LastCommittedQC, edited.LastCommittedQC) {
+		t.Fatalf("failed mark not journalled with the damaged C: V %d failed %d", rec.View, rec.FailedCommitView)
+	}
+	if !rec.CommittedQCMarked() {
+		t.Fatal("record's C not reported marked (commit_qc/1 would serve it)")
 	}
 	if r := e.RestoreProductionRefused(); r != "" {
 		t.Fatalf("production refused: %s", r)
 	}
-	if rec := net.record(rsVictim); rec.CommittedQCMarked() {
-		t.Fatal("record reports the C marked")
-	}
-	t.Logf("current behaviour: damaged CommitQC(%d) at or below V=%d installed unchecked and unmarked", c.View, real.View)
-	// The cluster's next commit replaces it.
+	// The cluster's next commit replaces it and retires the mark.
 	w := net.catchUp(rsVictim, 6, 8)
 	if _, c := rsInstalled(e); c.View != w {
 		t.Fatalf("C view %d after committing %d", c.View, w)
 	}
+	if rec := net.record(rsVictim); rec.FailedCommitView != 0 || rec.CommittedQCMarked() {
+		t.Fatalf("failed mark kept after the commit: %d", rec.FailedCommitView)
+	}
+	net.sameCommits(rsVictim)
 }
 
 // TestRestartE2ELaterEpochMarksInsteadOfFailing: the same edit as

@@ -525,7 +525,8 @@ func preferPrevCommittedQC(stateQC, prevQC *QuorumCertificate, check committedQC
 // no evidence of a commit, and refusing would only turn a corrupted record
 // into a node that never starts. The winner is not trusted blindly either:
 // a C above the restored view goes through the restart plan's check, like
-// any on-disk C, and a C at or below it sets nothing.
+// any on-disk C, and so does a C at or below it whose set is known exactly
+// (review finding C).
 func warnFailedCommitReplaced(failed, kept *QuorumCertificate) {
 	if failed.View != kept.View || sameQC(failed, kept) {
 		return

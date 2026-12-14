@@ -247,6 +247,23 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		} else if committed.View > v && committed.View+1 > plan.view {
 			plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
 		}
+	} else if committed.View != 0 {
+		// Review finding C: a C at or below the view (every C the message
+		// flow writes) is checked too when its set is known exactly, and a
+		// failure takes the failed-C path above. A C whose set is not
+		// known exactly is installed unchecked and unmarked as before: a
+		// mark here would refuse production at every restart in a later
+		// epoch.
+		if vs, exact := e.exactSetForViewLocked(committed.View); exact {
+			if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+				plan.commitMark = markOf(committed)
+				plan.commitMark.failed = true
+				metricAM48CommitFallback.Inc()
+				log.Error("hotstuff: AM48 1.5b committed QC at or below the view FAILS its check; "+
+					"it is not installed and is kept out of production", "committedView", committed.View,
+					"block", committed.BlockHash, "persistedView", v, "err", err)
+			}
+		}
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
 		// Unreachable: fixed membership makes every lookup exact.
