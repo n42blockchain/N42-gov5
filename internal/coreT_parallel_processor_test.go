@@ -185,6 +185,30 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	// re-validating) using the sequential Process -- a consensus-breaking
 	// bug if such blocks occur live.
 	emptyKeccak := types.BytesToHash(crypto.Keccak256(nil))
+	// Write-set comparison (the root above is not a valid comparison: the
+	// parallel ibs hashes to keccak(empty)). Both paths again, committed into
+	// a recording writer.
+	recOf := func(parallel bool) *w2RecWriter {
+		rec := newW2RecWriter()
+		require.NoError(t, bc.ChainDB.View(ctx, func(tx kv.Tx) error {
+			reader := state.NewPlainStateReader(tx)
+			ibs := state.New(reader)
+			var ferr error
+			if parallel {
+				_, _, _, _, ferr = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
+			} else {
+				_, _, _, _, ferr = proc.Process(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
+			}
+			if ferr != nil {
+				return ferr
+			}
+			return ibs.CommitBlock(f.Config.Rules(header.Number.Uint64()), rec)
+		}))
+		return rec
+	}
+	serRec, parRec := recOf(false), recOf(true)
+	require.NotEmpty(t, serRec.acc)
+	require.Zero(t, w2Diff(t, serRec, parRec), "coreT block: parallel write set must equal serial")
 	t.Logf("coreT roots: serial %s parallel %s; parallel == keccak256(empty): %v; serial == keccak256(empty): %v", seqRoot.Hex(), parRoot.Hex(), parRoot == emptyKeccak, seqRoot == emptyKeccak)
 	t.Logf("KNOWN DEFECT: sequential root %s != parallel root %s for a block mixing repeated senders with a shared recipient", seqRoot.Hex(), parRoot.Hex())
 

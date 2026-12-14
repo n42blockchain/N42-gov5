@@ -167,6 +167,11 @@ func coreTGetChainFixture(tb testing.TB) *coreTChainFixture {
 		dir, err := os.MkdirTemp("", "coreT-fixture")
 		require.NoError(tb, err)
 		coreTFixtureDir = dir
+		// The table set must be in place BEFORE the database is opened: run
+		// alone (-run), nothing else has set it yet and memdb.New would open
+		// without the N42 tables ("table ChainConfig: permission denied").
+		modules.N42Init()
+		kv.ChaindataTablesCfg = modules.N42TableCfg
 		coreTFixtureValue = coreTBuildChainFixture(tb, memdb.New(dir))
 	})
 	if coreTFixtureValue == nil {
