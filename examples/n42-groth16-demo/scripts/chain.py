@@ -83,7 +83,7 @@ class Chain:
             raise TimeoutError("RPC")
         assert int(chain_id, 16) == 1337
         g = self.rpc("eth_getBlockByNumber","0x0",False)
-        assert int(g["gasLimit"],16) == 30000000
+        assert int(g["gasLimit"],16) == 1_000_000_000
         if "genesis" in self.r:
             assert g["hash"] == self.r["genesis"]
         else:

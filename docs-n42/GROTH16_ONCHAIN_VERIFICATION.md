@@ -54,9 +54,11 @@ go test -short -count=1 \
   ./internal/api ./modules ./internal/api/filters ./internal/node
 ```
 
-完整的 `internal/api` 短测试仍有 10 项失败，与改动前的基线一致。
+Gitee 原实验记录的 10 项失败属于该版本的测试基线。GitHub `zk` 分支保留了已有的主题解码实现，加入对应回归测试。移植后 `go test -short -count=1 ./internal/api` 通过。
 
 ## 复现合约实验
+
+仓库样本来自 Gitee 提交 `44a0e97d3`，当时创世块的 Gas 上限是 30,000,000。GitHub `zk` 分支沿用当前开发链的 1,000,000,000 上限，单笔交易的 Gas 上限仍为 15,000,000。离线检查会复算三项任务的公开结果和核对交易记录。仓库只提供任务 1 的 Receipt，任务 2 和 3 的密码学复验需要另行提供对应的 Receipt。
 
 示例位于 [examples/n42-groth16-demo](../examples/n42-groth16-demo/)。在仓库根目录执行下列命令即可编译当前检出的 N42，启动隔离链并重新出证。脚本以自身位置定位仓库，无需在仓库旁另放一份 Demo。
 
