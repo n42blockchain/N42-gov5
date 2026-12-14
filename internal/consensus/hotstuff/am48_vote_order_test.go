@@ -494,6 +494,13 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					lock, committed := qc(row.LockView, 1, row.LockVerifies), qc(row.CommittedView, 2, row.CommittedVerifies)
 					w := row.Watermarks
 					lvv, lcvv, tv := m(w.LastVotedView), m(w.LastCommitVotedView), m(w.TimeoutView)
+					if lcvv > 0 && lock.View == lcvv {
+						// An honest record holds, at the commit vote's view,
+						// the lock on the block it commit-voted (PrepareQC(v)
+						// journalled with the vote): the table leaves the
+						// block open, so it is the commit-vote block here.
+						lock = am48QC(t, setup, mode, lock.View, am48XCommit)
+					}
 
 					db := memdb.NewTestDB(t)
 					path := ""
