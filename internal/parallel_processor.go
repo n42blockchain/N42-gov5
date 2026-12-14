@@ -686,6 +686,14 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		}
 	}
 	for _, r := range order {
+		// A zero total on a recipient that does not exist must not create
+		// it: serial's per-transaction touch of an absent, empty recipient
+		// is removed by FinalizeTx, but a block-end credit is not (before
+		// Prague no FinalizeTx runs after it), so it would stay a live empty
+		// leaf and change the root. An existing recipient is still touched.
+		if totals[r].IsZero() && !ibs.Exist(r) {
+			continue
+		}
 		ibs.AddBalance(r, totals[r])
 	}
 
