@@ -66,3 +66,17 @@ from the pin sources and is a superset.
 
 With a clean shell, m0/m1 keep the consensus record in chaindata only, as a
 single copy. That is the mode R1 assumes.
+
+## R4. Every member's init must reproduce the export's live key count (2026-12-14, perf coordinator)
+
+At the cutover the operator records two numbers from the export's `bundle.json`: `qmdb_live_leaves`
+(account leaves plus storage-slot leaves in the state tree at the pivot) and `accounts`. Every
+n42-rs and n42-26 member's init reports how many accounts and storage slots it imported. Before any
+member starts, each member's accounts + slots must equal `qmdb_live_leaves`. On a mismatch, stop the
+cutover: start no member.
+
+Why: an account leaf with nonce 0, balance 0 and no code is a live key in the gov5 tree. An init that
+skips it, or a client that reads it as absent, would reach a different state root on the first block
+that touches it. The current pin's data holds none: 0 of 6,733,137 accounts at height 14,700,568,
+and rs's row count at the N7 bundle equals its live key count. This rule makes the check part of
+every cutover instead of a one-off.
