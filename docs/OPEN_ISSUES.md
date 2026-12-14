@@ -119,6 +119,12 @@ the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
 TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare
 real roots or write sets.
 No gov5 W2 or contract perf number counts until class 1 is fixed and the reviewer's test passes.
+Until the main fix merges: `--parallel-evm` on a non-Profile-1 chain loses an EIP-7702 delegation clear;
+do not enable it. Main has the same bug (`internal/parallel_processor.go` `if value != nil`, and the
+parallel state writer records no code clear). Fixed on perf/g5-s2 bb942378b/7a3851053; a main fix branch
+follows.
+perf/g5-s2 is a research branch and will not be merged as a whole. Anything that goes to main is
+ported commit by commit under a separate ruling.
 
 Still open:
 - main's coreT test keeps the misleading "KNOWN DEFECT" log. Port the
