@@ -83,8 +83,8 @@ func leanBlock(t *testing.T, nSenders, perSender int) (txs []*transaction.Transa
 }
 
 // leanRun builds the block with N42_EXEC_LEAN set to lean and returns the
-// run and the post-state's root, accounts and contract slot.
-func leanRun(t *testing.T, lean bool, sp *StateProcessor, db kv.RwDB, header *block.Header, txs []*transaction.Transaction, addrs []types.Address, contract types.Address) (*parallelRun, types.Hash, []string) {
+// run and the post-state's committed write set, accounts and contract slot.
+func leanRun(t *testing.T, lean bool, sp *StateProcessor, db kv.RwDB, header *block.Header, txs []*transaction.Transaction, addrs []types.Address, contract types.Address) (*parallelRun, writeSet, []string) {
 	t.Helper()
 	defer parallel.SetExecLeanForTest(lean)()
 	roTx, err := db.BeginRo(context.Background())
@@ -101,7 +101,7 @@ func leanRun(t *testing.T, lean bool, sp *StateProcessor, db kv.RwDB, header *bl
 	key := types.Hash{}
 	ibs.GetState(contract, &key, &v)
 	accts = append(accts, "slot0 "+v.Hex())
-	return run, ibs.IntermediateRoot(), accts
+	return run, commitWrites(t, ibs, sp.config.Rules(header.Number.Uint64())), accts
 }
 
 // TestExecLeanBuildDifferential: a block built through the production
@@ -153,7 +153,8 @@ func TestExecLeanBuildDifferential(t *testing.T) {
 	require.Equal(t, offRun.Receipts, onRun.Receipts)
 	require.Equal(t, offRun.Nopay, onRun.Nopay)
 	require.Equal(t, offAccts, onAccts)
-	require.Equal(t, offRoot, onRoot)
+	requireSameWrites(t, offRoot, onRoot, "lean on vs off")
+	require.NotEmpty(t, offRoot.slot, "the contract's slot writes are part of the write set")
 	calls := 0
 	for i := 0; i < nSenders*perSender; i++ {
 		if i%97 == 3 {
