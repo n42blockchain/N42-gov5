@@ -160,8 +160,19 @@ var (
 // (restart_lock_lowered_test.go).
 var am48NoLockGuard bool
 
-// am48VectorRows sets am48NoLockGuard for the rest of the test.
-func am48VectorRows(t *testing.T) {
+// am48VectorRowLock sets am48NoLockGuard for the rest of the (sub)test
+// when the row's record breaks the guard's invariant (its commit-vote
+// watermark is not covered by its lock), and logs that it did.
+func am48VectorRowLock(t *testing.T, lock QuorumCertificate, lcvv ViewNumber) {
+	t.Helper()
+	st := &ConsensusState{LockedQC: lock, LastCommitVotedView: lcvv}
+	if lcvv > 0 {
+		st.LastCommitVotedHash = am48XCommit
+	}
+	if checkRestoredLockCoversCommitVote(st) == nil {
+		return
+	}
+	t.Logf("AM48 vector row needs the lock-guard switch: lock view %d, commit-vote watermark %d", lock.View, lcvv)
 	am48NoLockGuard = true
 	t.Cleanup(func() { am48NoLockGuard = false })
 }
@@ -410,7 +421,6 @@ func am48Deliver(t *testing.T, setup *testSetup, n *am48Node, mode, kind string,
 // commit_below_higher_commit_vote fail (all modes and stores); C2 removed ->
 // round1_below_higher_vote and round1_below_higher_commit_vote fail.
 func TestAM48VoteOrderSignRows(t *testing.T) {
-	am48VectorRows(t)
 	tab := am48LoadTable(t)
 	run, passed := 0, 0
 	for _, row := range tab.SignRows {
@@ -422,6 +432,8 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 					setup := newTestSetup(t, 4)
 					v := am48Base(t, setup)
 					w := row.Watermarks
+					// The record keeps the fresh start's genesis lock.
+					am48VectorRowLock(t, GenesisQC(), am48Map(*w.LastCommitVotedView, v))
 					n := am48RestartFrom(t, setup, mode, store, am48Map(*row.NodeView, v),
 						am48Map(*w.LastVotedView, v), am48Map(*w.LastCommitVotedView, v), am48Map(*w.TimeoutView, v))
 					vIn := am48Map(*row.Incoming.View, v)
@@ -460,7 +472,6 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 // persisted view instead of refusing, because the 1.5b C refusal waits for
 // its precondition (a pin-written C.view > V that re-verifies), still OPEN.
 func TestAM48VoteOrderRestartRows(t *testing.T) {
-	am48VectorRows(t)
 	tab := am48LoadTable(t)
 	const c0 = 3 // c in the record: kept unless L or C sets the view
 	for _, row := range tab.RestartRows {
@@ -510,6 +521,7 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 						x := uint64(*row.PersistedView)
 						want = &x
 					}
+					am48VectorRowLock(t, lock, lcvv)
 					n, err := am48TryStart(t, setup, mode, db, path)
 					if want == nil {
 						if err == nil || !errors.Is(err, ErrRestoreLockFailed) {

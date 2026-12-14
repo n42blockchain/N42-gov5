@@ -108,6 +108,24 @@ func lgRefused(t *testing.T, err error, lock QuorumCertificate, commitView ViewN
 	}
 }
 
+// The production constructor (node.go builds the Service with NewService)
+// leaves the test-only guard switch off, and a lowered record is refused
+// through it.
+func TestRestartLockGuardOnInProductionService(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	e, _ := newTestEngine(t, setup, 0)
+	db := memdb.NewTestDB(t)
+	s := NewService(&HotStuff{engine: e}, nil, db, "test", "test")
+	t.Cleanup(s.cancel)
+	if s.restartLockGuardOff {
+		t.Fatal("NewService built a Service with the restart lock guard off")
+	}
+	qc9 := am48QC(t, setup, "legacy", v-3, lgB9)
+	lgReplace(t, db, lgRecord(v, qc9))
+	lgRefused(t, s.recoverState(), qc9, v-2)
+}
+
 // (a) The lowered-lock scenario, single chaindata copy: the record holds
 // the older valid QC(v-3) while its journal says the node commit-voted B10
 // at v-2. Restoring it would let B'(v) justified by QC(v-3) pass the vote
