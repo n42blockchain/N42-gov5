@@ -75,3 +75,43 @@ func TestCommittedQCMergePrefersVerifiedCopy(t *testing.T) {
 		}
 	}
 }
+
+// TestCommittedQCUncheckedInLaterEpochIsReported: in epoch 1 the carried
+// genesis set is not exact, so neither the restart check of a C at or
+// below the view nor the vote store merge check can verify C. Both skips
+// are reported once each (WARN + hotstuff_committed_qc_unchecked_total);
+// C is installed unmarked as before.
+func TestCommittedQCUncheckedInLaterEpochIsReported(t *testing.T) {
+	net := newRSNet(t, 4)
+	for v := ViewNumber(1); v <= 14; v++ {
+		net.round(v)
+	}
+	net.stop(rsVictim)
+	real := net.record(rsVictim)
+	if real.LastCommittedQC.View != 14 || real.View != 15 {
+		t.Fatalf("record V %d C %d", real.View, real.LastCommittedQC.View)
+	}
+
+	before := metricCommittedQCUnchecked.Get()
+	if err := net.start(rsVictim); err != nil {
+		t.Fatalf("start refused: %v", err)
+	}
+	if got := metricCommittedQCUnchecked.Get(); got != before+1 {
+		t.Fatalf("restart skip reported %d times, want 1", got-before)
+	}
+	e := net.nodes[rsVictim].e
+	if _, c := rsInstalled(e); !rsSameQC(c, real.LastCommittedQC) {
+		t.Fatalf("installed C view %d, want the record's C(14)", c.View)
+	}
+	if l, c := e.RestoreMarks(); l || c {
+		t.Fatalf("marks lock %v committed %v", l, c)
+	}
+
+	before = metricCommittedQCUnchecked.Get()
+	if ok, checked := e.committedQCMergeCheck(&real.LastCommittedQC); ok || checked {
+		t.Fatalf("merge check: ok %v checked %v, want not checked", ok, checked)
+	}
+	if got := metricCommittedQCUnchecked.Get(); got != before+1 {
+		t.Fatalf("merge skip reported %d times, want 1", got-before)
+	}
+}

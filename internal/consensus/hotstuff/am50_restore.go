@@ -71,6 +71,10 @@ var (
 	// metricFailedCommitReplaced counts failed committed QCs replaced in the
 	// record merge by a different certificate at the same view (review R3-2).
 	metricFailedCommitReplaced = prometheus.GetOrCreateCounter("hotstuff_failed_commit_replaced_same_view_total", false)
+	// metricCommittedQCUnchecked counts committed QCs left unverified at
+	// restart (C at or below the view) or in the vote store merge because
+	// their validator set is not known exactly (docs/OPEN_ISSUES.md).
+	metricCommittedQCUnchecked = prometheus.GetOrCreateCounter("hotstuff_committed_qc_unchecked_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -149,9 +153,19 @@ func (e *ConsensusEngine) committedQCMergeCheck(qc *QuorumCertificate) (ok, chec
 	defer e.mu.Unlock()
 	vs, exact := e.exactSetForViewLocked(qc.View)
 	if !exact {
+		noteCommittedQCUnchecked("vote-store-merge", qc)
 		return false, false
 	}
 	return e.verifyRestoreQCLocked(qc, vs) == nil, true
+}
+
+// noteCommittedQCUnchecked logs (WARN + counter) a committed QC that is not
+// verified because the validator set of its view is not known exactly
+// (epoch >= 1 without a held set change). where names the check skipped.
+func noteCommittedQCUnchecked(where string, qc *QuorumCertificate) {
+	metricCommittedQCUnchecked.Inc()
+	log.Warn("hotstuff: committed QC NOT verified: its validator set is not known exactly",
+		"check", where, "committedView", qc.View, "block", qc.BlockHash, "reason", "set-not-exact")
 }
 
 // restartPlan is the outcome of the 1.5b restore: the restart view, whether
@@ -254,15 +268,15 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		// known exactly is installed unchecked and unmarked as before: a
 		// mark here would refuse production at every restart in a later
 		// epoch.
-		if vs, exact := e.exactSetForViewLocked(committed.View); exact {
-			if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
-				plan.commitMark = markOf(committed)
-				plan.commitMark.failed = true
-				metricAM48CommitFallback.Inc()
-				log.Error("hotstuff: AM48 1.5b committed QC at or below the view FAILS its check; "+
-					"it is not installed and is kept out of production", "committedView", committed.View,
-					"block", committed.BlockHash, "persistedView", v, "err", err)
-			}
+		if vs, exact := e.exactSetForViewLocked(committed.View); !exact {
+			noteCommittedQCUnchecked("restart", committed)
+		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+			plan.commitMark = markOf(committed)
+			plan.commitMark.failed = true
+			metricAM48CommitFallback.Inc()
+			log.Error("hotstuff: AM48 1.5b committed QC at or below the view FAILS its check; "+
+				"it is not installed and is kept out of production", "committedView", committed.View,
+				"block", committed.BlockHash, "persistedView", v, "err", err)
 		}
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
