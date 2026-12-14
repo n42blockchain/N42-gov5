@@ -134,7 +134,13 @@ func TestParallelDiffRepro(t *testing.T) {
 			if c.genErr != nil {
 				t.Fatalf("generator: %v", c.genErr)
 			}
-			if !c.applicable {
+			if rc.cfg == "shanghai" {
+				// Pre-Cancun blocks run serial (docs/OPEN_ISSUES.md): the
+				// fallback was taken and the results are equal.
+				if c.applicable {
+					t.Fatalf("a pre-Cancun block took the parallel path")
+				}
+			} else if !c.applicable {
 				t.Fatalf("block did not take the parallel path")
 			}
 			t.Logf("worst difference %q:%s", pdWorst(d), d)

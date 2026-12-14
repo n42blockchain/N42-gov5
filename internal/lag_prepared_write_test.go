@@ -22,6 +22,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/params"
 )
 
 // dumpTables digests every chaindata table of db: table -> rows and a hash
@@ -182,6 +183,11 @@ func testLagWriterPreparedWriteSameRows(t *testing.T, deferred bool) {
 	defer state.SetHistoryIndexDeferredForTest(deferred)()
 	keys := frametest.Keys(t, 3, 71)
 	const n = 8
+	// The chain must be pre-Cancun: the test needs a SELFDESTRUCT that wipes
+	// a pre-existing contract's slot (EIP-6780 ends that), so its blocks run
+	// on the serial path, which the writer comparison does not depend on.
+	lagChainConfigForTest = func(cfg *params.ChainConfig) { cfg.ShanghaiBlock, cfg.CancunBlock = nil, nil }
+	defer func() { lagChainConfigForTest = nil }()
 
 	// Reference: CommitBlock inside the write.
 	restore := SetLagWritePrepareForTest(false)

@@ -86,6 +86,9 @@ func newLagChainEngine(t *testing.T, keys []*ecdsa.PrivateKey, engine consensus.
 		HomesteadBlock: big.NewInt(0), TangerineWhistleBlock: big.NewInt(0), SpuriousDragonBlock: big.NewInt(0),
 		ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 		IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0),
+		// Cancun rules: ProcessParallel and ParallelApplicable run pre-Cancun
+		// blocks serial.
+		ShanghaiBlock: big.NewInt(0), CancunBlock: big.NewInt(0),
 		StateScheme:           string(params.StateCommitmentPresetQMDB),
 		DeferredExecutionTime: big.NewInt(1),
 	}

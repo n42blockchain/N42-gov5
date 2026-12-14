@@ -602,3 +602,14 @@ voted on or committed anywhere. Full trace: docs/QS_BLOCK_TIME_BUDGET.md
 6e8. **The harness's end-of-round check should ignore BAD BLOCK lines
 that occur after a leg's own SIGTERM, so a shutdown race does not
 read as a live-round safety failure.**
+
+## Parallel path limit: pre-Cancun blocks must run serial (2026-12-14)
+
+Parallel path limit: pre-Cancun blocks must run serial. A pre-Cancun
+SELFDESTRUCT followed, in the same block, by a transaction that funds the
+destroyed account again leaves the old slots and code in the parallel result
+(serial deletes the account and rebuilds it with only the balance). Found by
+the outside serial-vs-parallel differential (TestParallelDiffRepro, the two
+"pre-Cancun" cases). `ProcessParallel`, `ParallelApplicable`, `BuildParallel`
+and `BuildParallelFrames` now refuse a block before Cancun and the serial path
+runs it; the parallel logic itself is not fixed.

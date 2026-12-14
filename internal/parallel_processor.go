@@ -357,7 +357,7 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 	// the receipts; a Glamsterdam header carries the EIP-8037 block figure,
 	// max(cumulative execution, cumulative state), which only the serial
 	// path keeps.
-	if p.config.IsGlamsterdam(concreteHeader.Time) {
+	if p.config.IsGlamsterdam(concreteHeader.Time) || parallelPreCancun(p.config, concreteHeader) {
 		return p.Process(b, ibs, stateReader, stateWriter, blockHashFunc)
 	}
 	if touchesAny(txs, deferredFeeRecipients(p.config, concreteHeader)) {
@@ -373,6 +373,18 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 	return run.Receipts, run.Nopay, run.Logs, run.UsedGas, nil
 }
 
+// parallelPreCancun reports whether h is a pre-Cancun block. The parallel
+// path keeps storage and code a SELFDESTRUCT should have wiped when a later
+// transaction of the block funds the destroyed account again, so such
+// blocks run serial (docs/OPEN_ISSUES.md).
+func parallelPreCancun(cfg *params.ChainConfig, h *block.Header) bool {
+	var num uint64
+	if h.Number != nil {
+		num = h.Number.Uint64()
+	}
+	return !cfg.IsCancunAt(num, h.Time)
+}
+
 // ParallelApplicable reports whether ProcessParallel runs b on Block-STM
 // (rather than falling back to the serial Process).
 func (p *StateProcessor) ParallelApplicable(b *block.Block) bool {
@@ -382,7 +394,7 @@ func (p *StateProcessor) ParallelApplicable(b *block.Block) bool {
 	}
 	hdr, ok := b.Header().(*block.Header)
 	// Glamsterdam blocks stay serial (see ProcessParallel).
-	return ok && !p.config.IsGlamsterdam(hdr.Time) && !touchesAny(txs, deferredFeeRecipients(p.config, hdr))
+	return ok && !p.config.IsGlamsterdam(hdr.Time) && !parallelPreCancun(p.config, hdr) && !touchesAny(txs, deferredFeeRecipients(p.config, hdr))
 }
 
 // ExecuteParallelAhead is the first half of ProcessParallel for the lag

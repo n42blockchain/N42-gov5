@@ -41,7 +41,8 @@ func newFrameExecFixture(t *testing.T, funded []*ecdsa.PrivateKey) *frameExecFix
 	bc := &BlockChain{ctx: context.Background(), ChainDB: db}
 	return &frameExecFixture{
 		bc: bc,
-		sp: NewStateProcessor(benchTransferConfig(), bc, coreTFakerEngine{}),
+		// Cancun rules: ProcessParallel runs pre-Cancun blocks serial.
+		sp: NewStateProcessor(benchCancunConfig(), bc, coreTFakerEngine{}),
 		header: &block.Header{
 			Number: uint256.NewInt(1), Time: uint64(time.Now().Unix()), Difficulty: uint256.NewInt(0),
 			BaseFee: uint256.NewInt(1), GasLimit: 1_000_000_000, Coinbase: types.Address{0xC0, 0x1B},
