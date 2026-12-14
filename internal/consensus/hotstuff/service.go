@@ -2012,8 +2012,11 @@ func (s *Service) recoverState() error {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
 	// A lock or committed QC above the persisted view is no longer refused
-	// here: the AM48 1.5b repair below re-checks it (a pin binary writes
-	// L > V, and so does a crash between the lock write and the view write).
+	// here: the AM48 1.5b repair below re-checks it. Records this binary
+	// writes through its own message flow never hold one (every crash point
+	// keeps L.view <= V and C.view < V, TestRestartE2ERecordInvariant), so
+	// that entry guards records from older binaries (a pin binary writes
+	// L > V) and damaged or edited records only.
 	// The active epoch may have reached disk before its round checkpoint.
 	// Never seed an already-restored validator set back into an earlier epoch.
 	ce := s.engine.Engine()
