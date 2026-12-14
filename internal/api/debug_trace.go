@@ -130,6 +130,29 @@ func (debug *DebugAPI) TraceTransaction(ctx context.Context, hash types.Hash, co
 	return debug.traceTx(ctx, tx, blk, int(index), config)
 }
 
+// openTraceState pins the pre-block snapshot until replay and tracing finish.
+// PlainState uses the first change at or after height. For a transaction in
+// block N the parent state is therefore read at N, not N-1.
+func openTraceState(ctx context.Context, db kv.RoDB, height uint64) (*state.IntraBlockState, func(), error) {
+	ro, err := db.BeginRo(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	parent := height
+	if parent > 0 {
+		parent--
+	}
+	if err := rawdb.CheckHistoricalState(parent); err != nil {
+		ro.Rollback()
+		return nil, nil, err
+	}
+	if err := plainStateGapRefusal(ro, parent); err != nil {
+		ro.Rollback()
+		return nil, nil, err
+	}
+	return state.New(state.NewPlainState(ro, height)), ro.Rollback, nil
+}
+
 // traceTx configures a new tracer according to the provided configuration, and
 // executes the given message in the provided environment.
 func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction, blk block.IBlock, txIndex int, config *TraceConfig) (interface{}, error) {
@@ -165,25 +188,11 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 	if err != nil {
 		return nil, err
 	}
-	var ibs *state.IntraBlockState
-	err = debug.api.Database().View(ctx, func(t kv.Tx) error {
-		blockNum := blockNumber.Uint64()
-		if blockNum > 0 {
-			blockNum--
-		}
-		if err := rawdb.CheckHistoricalState(blockNum); err != nil {
-			return err
-		}
-		if err := plainStateGapRefusal(t, blockNum); err != nil {
-			return err
-		}
-		stateReader := state.NewPlainState(t, blockNum)
-		ibs = state.New(stateReader)
-		return nil
-	})
+	ibs, release, err := openTraceState(ctx, debug.api.Database(), blockNumber.Uint64())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	// Get header as concrete type
 	header, ok := blk.Header().(*block.Header)

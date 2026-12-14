@@ -11,6 +11,8 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/n42blockchain/N42/conf"
+	"net"
 
 	"github.com/holiman/uint256"
 
@@ -122,8 +124,18 @@ func (p *devp2pBlockProvider) BlockAccessList(hash n42types.Hash) []byte {
 	return rawdb.ReadBlockAccessList(tx, hash)
 }
 
+// The secondary Ethereum server otherwise listens on all interfaces and
+// enables discovery even when the primary host was explicitly isolated.
+func isolatedDevP2P(cfg *conf.Config) bool {
+	if cfg == nil || cfg.P2PCfg == nil {
+		return false
+	}
+	p := cfg.P2PCfg
+	return p.NoDiscovery && p.MaxPeers == 0 && net.ParseIP(p.LocalIP).IsLoopback()
+}
+
 func (n *Node) startEthereumDevP2P() error {
-	if n == nil || !n.profile.IsEthereumEL() {
+	if n == nil || !n.profile.IsEthereumEL() || isolatedDevP2P(n.config) {
 		return nil
 	}
 	if n.devp2pServer != nil {

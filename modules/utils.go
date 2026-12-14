@@ -109,6 +109,10 @@ func SplitPlainStorageKey(k []byte) (addr types.Address, slot types.Hash, ok boo
 // key: addr(20) + slot(32) + blockNum(8). It must match the chunk keys that
 // writeIndex derives from the same 52-byte changeset key.
 func StorageIndexChunkKey(key []byte, blockNumber uint64) []byte {
+	if len(key) == types.AddressLength+2+types.HashLength {
+		// Legacy keys include a two-byte incarnation between address and slot.
+		key = PlainGenerateCompositeStorageKey(key[:types.AddressLength], key[types.AddressLength+2:])
+	}
 	blockNumBytes := make([]byte, len(key)+8)
 	copy(blockNumBytes, key)
 	binary.BigEndian.PutUint64(blockNumBytes[len(key):], blockNumber)
