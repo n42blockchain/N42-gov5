@@ -40,12 +40,22 @@ for i in 1 2 3 4 5 6; do rm -rf ${PFX}$i; done
 # test A: restart node0 alone on a copy of the original
 CP=/data/blockchain/g5plain-$V-rs-node; rm -rf ${CP}0; cp -a --reflink=auto $KEEP ${CP}0
 export QS_NODE_ROOT=$CP; qs_launch_node 0 $BIN >> $R 2>&1; sleep 60
-PA=$(qs_node_pid 0) && say "restart-alone: node0 alive pid $PA after 60s; head $(head_); reload errors: $(grep -a -c 'forest reload failed\|twig metadata inconsistent' ${CP}0/run.log ${CP}0/run.err ${CP}0/log/n42.log 2>/dev/null | tr '\n' ' ')" || say "restart-alone: node0 NOT running after 60s; err: $(grep -a 'reload failed\|inconsistent\|Fatal' ${CP}0/run.err ${CP}0/run.log 2>/dev/null | head -3 | cut -c1-300)"
+FAIL=0
+PA=$(qs_node_pid 0) && say "restart-alone: node0 alive pid $PA after 60s; head $(head_)" || { say "restart-alone: node0 NOT running after 60s; err: $(grep -a 'reload failed\|inconsistent\|Fatal' ${CP}0/run.err ${CP}0/run.log 2>/dev/null | head -3 | cut -c1-300)"; FAIL=1; }
+NERR=$(cat ${CP}0/run.log ${CP}0/run.err ${CP}0/log/n42.log 2>/dev/null | grep -a -c 'forest reload failed\|twig metadata inconsistent'); say "restart-alone reload-error lines on COPY: $NERR"; [ "$NERR" != 0 ] && FAIL=1
 qs_stop_node 0 300 >> $R 2>&1
 cp -a ${CP}0/run.log ${CP}0/run.err $OUT/ 2>/dev/null
 # test B: qs-replay --replay.scan on a fresh copy
 rm -rf ${CP}0; cp -a --reflink=auto $KEEP ${CP}0
-timeout 900 $BIN qs-replay --data.dir ${CP}0 --chain private --profile n42 --replay.scan --replay.depth 256 2>&1 | grep -a -v '^dxb_' | tail -15 | cut -c1-300 > $OUT/scan.out; say "scan rc=${PIPESTATUS[0]}: $(tail -4 $OUT/scan.out | tr '\n' '|' | cut -c1-600)"
+timeout 900 $BIN qs-replay --data.dir ${CP}0 --chain private --profile n42 --replay.scan --replay.depth 256 2>&1 | grep -a -v '^dxb_' | tail -15 | cut -c1-300 > $OUT/scan.out; rc=${PIPESTATUS[0]}; say "scan rc=$rc: $(tail -4 $OUT/scan.out | tr '\n' '|' | cut -c1-600)"
 rm -rf ${CP}0
+[ "$rc" != 0 ] && FAIL=1
+if [ $FAIL = 1 ]; then
+  EV=/data/blockchain/wr-logs/evidence-plain-$V-node0; rm -rf $EV; cp -a --reflink=auto $KEEP $EV; say "copy test FAILED: evidence reflink of the original kept at $EV; now restarting node0 alone on the ORIGINAL ($KEEP)"
+  export QS_NODE_ROOT=${KEEP%0}; qs_launch_node 0 $BIN >> $R 2>&1; sleep 60
+  PO=$(qs_node_pid 0) && say "ORIGINAL restart-alone: alive pid $PO; head $(head_)" || say "ORIGINAL restart-alone: NOT running"
+  say "ORIGINAL reload-error lines: $(cat $KEEP/run.log $KEEP/run.err $KEEP/log/n42.log 2>/dev/null | grep -a -c 'forest reload failed\|twig metadata inconsistent') (copy vs original: same result = data really inconsistent; different = copy-induced)"
+  qs_stop_node 0 300 >> $R 2>&1
+else say "copy tests passed; original not restarted"; fi
 say "procs left: $(pgrep -x 'n42-main-3771' | wc -l) nodes, $(pgrep -x txflood-s2 | wc -l) floods"
 say "DONE variant=$V original kept: $KEEP"
