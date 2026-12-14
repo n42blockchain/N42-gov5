@@ -4,40 +4,50 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
-## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
+## Parallel vs serial state root: the documented divergence was a test artifact (2026-12-13, verification open)
 
-`--parallel-evm` (Block-STM import, `ProcessParallel`) and
-`N42_MINER_PARALLEL_FILL=1` (builder fill, `BuildParallel`) have a known
-parallel != serial state root on plain ETH transfers. Evidence:
 `TestCoreTProcessParallelMatchesSequential` in
-`internal/coreT_parallel_processor_test.go` (added in 3f953f07e,
-2026-10-02). A block of 4 senders issuing 2-3 transactions each, several to
-a shared recipient, plus one duplicated-recipient pair, gives equal gas and
-receipt count but a different post-state root. Both paths are
-deterministic; the test asserts only that, not root equality. No later
-commit fixes it.
+`internal/coreT_parallel_processor_test.go` (3f953f07e, 2026-10-02) logs a
+"KNOWN DEFECT": serial and parallel post-state roots differ for 4 senders
+issuing 2-3 plain ETH transfers each, several to a shared recipient, plus a
+duplicated-recipient pair. That claim is a harness artifact. The test reads
+both roots with `ibs.IntermediateRoot()` over a `NoopWriter`. On the
+`ProcessParallel` side that call hashes nothing and returns
+keccak256("") = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+for every block. The serial side returns a real root, so the two always
+differ, whatever the parallel path actually wrote.
 
-Blast radius: never enable either switch where roots must match another
-client or a serial re-validation. Fix or remove the parallel path before
-any native network uses it.
+Corrected comparison (perf/g5-s2, 377b9e147 and f71e24017): both paths
+commit through a recording writer, and the test requires equal account and
+storage write sets, with a non-empty serial set. It passes for the coreT
+block and for 10 shapes in `internal/w2_parallel_test.go`:
+- 5 ERC-20 shapes: independent, hot recipient, chain, repeated sender, mixed;
+- 5 ETH-only shapes, including the exact coreT pattern.
+The coreT fixture also had an order dependency: run alone, it opened its
+database before the N42 table config was set and failed with
+"permission denied". f71e24017 fixes that as well.
 
-Live chain 94 is not exposed. The startup refuses `--parallel-evm` on
-Profile 1 (`internal/node/profile1_startup.go` `checkProfile1ParallelEVM`).
-`ProcessParallel` falls back to serial `Process`, and `BuildParallel`
-returns `ErrParallelNotApplicable`, for any Glamsterdam header
-(`internal/parallel_processor.go`); Profile 1 maps `amsterdamTime` onto
-Glamsterdam. The chain-94 genesis files have `n42Profile = 1` and
-`amsterdamTime = 0`, and the frozen launcher sets neither switch (checked
-by the perf coordinator on 2026-12-13).
+Still open:
+- main's coreT test keeps the misleading "KNOWN DEFECT" log. Port the
+  corrected comparison to main.
+- No serial replay of real high-load blocks has yet compared roots
+  (perf track, in progress).
+Until both close, keep `--parallel-evm` and `N42_MINER_PARALLEL_FILL=1` off
+wherever roots must match another client.
+
+Live chain 94 does not use the parallel path. The startup refuses
+`--parallel-evm` on Profile 1 (`internal/node/profile1_startup.go`
+`checkProfile1ParallelEVM`). `ProcessParallel` falls back to serial
+`Process`, and `BuildParallel` returns `ErrParallelNotApplicable`, for any
+Glamsterdam header (`internal/parallel_processor.go`); Profile 1 maps
+`amsterdamTime` onto Glamsterdam. The chain-94 genesis files have
+`n42Profile = 1` and `amsterdamTime = 0`, and the frozen launcher sets
+neither switch (checked by the perf coordinator on 2026-12-13).
 
 The in-repo chain-94 specs (`params/chainspecs/mainnet*.json`) carry no
 `n42Profile` and no `amsterdamTime`. Starting a chain-94 node from them
 would bypass every Profile-1 guard above, so they must not be used to
 start a chain-94 node.
-
-Done when: `ProcessParallel` matches `Process` on the 3f953f07e block and
-on the perf-branch shape tests (perf/g5-s2 `internal/w2_parallel_test.go`),
-with the test asserting root equality, or the parallel path is removed.
 
 ## n42-drop-witness: holder check and symlinks (2026-12-10, n42-52 review, open)
 
