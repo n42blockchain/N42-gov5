@@ -494,7 +494,7 @@ func getBalanceAt(url string, a types.Address, tag string) (*big.Int, error) {
 }
 
 func fundingAmounts(senders, perTx int, gasPrice uint64) (*uint256.Int, *big.Int) {
-	perTransferGas := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(gasPrice))
+	perTransferGas := new(big.Int).Mul(big.NewInt(int64(txGas)), new(big.Int).SetUint64(gasPrice))
 	fundValBig := new(big.Int).Mul(big.NewInt(int64(perTx+10)), perTransferGas)
 	// Besides the value credited to every derived sender, the faucet pays gas
 	// for the funding transfer itself.
@@ -663,6 +663,9 @@ func claimedOfSender(claimed int64, s, senders, perTx int, interleave bool) int6
 	return n
 }
 
+// txGas is the gas limit of every transaction the flood signs (-gaslimit).
+var txGas uint64 = 21000
+
 func main() {
 	debug.SetMaxThreads(200000)
 	defaultFaucetKey := os.Getenv("N42_DEV_FAUCET_KEY")
@@ -675,6 +678,7 @@ func main() {
 	ingestProtocol := flag.String("ingest-protocol", "gov5", "binary ingest wire protocol: gov5 or n42-rs; both send the same signed transfer workload")
 	chainID := flag.Int64("chainid", 94, "chain id")
 	gasPrice := flag.Uint64("gasprice", 1000000008, "gas price (wei)")
+	flag.Uint64Var(&txGas, "gaslimit", 21000, "gas limit of every transfer, funding and refund (21000 = legacy; Profile 1 / Glamsterdam charges more for a transfer that creates an account, W2 rules use 60000)")
 	conc := flag.Int("conc", 48, "concurrent HTTP submitters")
 	rate := flag.Int("rate", 0, "submissions per second (0 = as fast as possible)")
 	targetDepth := flag.Int("target-depth", 0, "keep this many txs pending in the pool; each second top up only the shortfall (0 = off, requires the txpool RPC namespace)")
@@ -847,7 +851,7 @@ func main() {
 		totalTxs = int64(rawCount)
 		senderAt = func(int64) types.Address { return from }
 		rawAt = func(i int64) string {
-			return signOne(priv, from, dead, startNonce+uint64(i), uint256.NewInt(1), 21000, nativeEncoding)
+			return signOne(priv, from, dead, startNonce+uint64(i), uint256.NewInt(1), txGas, nativeEncoding)
 		}
 		if !*stream {
 			raws = make([]string, *count)
@@ -892,7 +896,7 @@ func main() {
 		fundVal, fundingCost := fundingAmounts(*senders, *perTx, *gasPrice)
 		if fundPrice > *gasPrice {
 			// The transfer itself is paid at the funding price.
-			extra := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(fundPrice-*gasPrice))
+			extra := new(big.Int).Mul(big.NewInt(int64(txGas)), new(big.Int).SetUint64(fundPrice-*gasPrice))
 			fundingCost.Add(fundingCost, extra.Mul(extra, big.NewInt(int64(*senders))))
 		}
 		fmt.Printf("funding %d senders (nonce %d..), value=%s wei each...\n", *senders, fn, fundVal.Dec())
@@ -918,7 +922,7 @@ func main() {
 		for attempt := 0; !*skipFunding && attempt < 3; attempt++ {
 			restart := false
 			for i := 0; i < *senders; i++ {
-				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, 21000, fundPrice, false)
+				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, txGas, fundPrice, false)
 				r, err := rpcCall(urls[0], "eth_sendRawTransaction", []interface{}{raw})
 				if err != nil {
 					if i == 0 && strings.Contains(err.Error(), "nonce too low") && attempt < 2 {
@@ -1008,7 +1012,7 @@ func main() {
 			if *recipients > 0 {
 				to = deriveRecipient((s**perTx + j) % *recipients)
 			}
-			return signOne(keys[s], addrs[s], to, baseNonces[s]+uint64(j), uint256.NewInt(1), 21000, nativeEncoding)
+			return signOne(keys[s], addrs[s], to, baseNonces[s]+uint64(j), uint256.NewInt(1), txGas, nativeEncoding)
 		}
 		rawAt = func(i int64) string {
 			s, j := senderNonceAt(i, *senders, *perTx, *interleave)
@@ -1533,7 +1537,7 @@ func main() {
 // -conc senders at a time; one eth_sendRawTransaction each.
 func runSweep(urls []string, priv *ecdsa.PrivateKey, faucet types.Address, senders, conc int, gasPrice uint64,
 	signAt func(priv *ecdsa.PrivateKey, from, to types.Address, nonce uint64, value *uint256.Int, gas, price uint64) string) int {
-	gasCost := new(big.Int).Mul(big.NewInt(21000), new(big.Int).SetUint64(gasPrice))
+	gasCost := new(big.Int).Mul(big.NewInt(int64(txGas)), new(big.Int).SetUint64(gasPrice))
 	var swept, skipped, failed int64
 	total := new(big.Int)
 	var mu sync.Mutex
@@ -1562,7 +1566,7 @@ func runSweep(urls []string, priv *ecdsa.PrivateKey, faucet types.Address, sende
 				return
 			}
 			value := new(big.Int).Sub(bal, gasCost)
-			raw := signAt(k, addr, faucet, nonce, new(uint256.Int).SetBytes(value.Bytes()), 21000, gasPrice)
+			raw := signAt(k, addr, faucet, nonce, new(uint256.Int).SetBytes(value.Bytes()), txGas, gasPrice)
 			if _, err := rpcCall(url, "eth_sendRawTransaction", []interface{}{raw}); err != nil {
 				atomic.AddInt64(&failed, 1)
 				return
