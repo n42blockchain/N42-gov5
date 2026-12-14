@@ -448,13 +448,16 @@ After this, the output's head is H+1. Its continuation state is view H+2, locked
 
 ### Empty-account counters in bundle.json
 
-`bundle.json` (the manifest, format string unchanged) carries three additive uint64 counters next to `accounts`, `storage_slots` and `qmdb_live_leaves`:
+`bundle.json` (the manifest, format string unchanged) carries additive fields next to `accounts`, `storage_slots` and `qmdb_live_leaves`:
 
+- `empty_counts_complete`: `true`, written only by a full export (limit 0) whose coverage check passed. It is absent otherwise.
 - `empty_accounts`: state.jsonl rows with nonce 0, balance 0 and empty code (account leaf value `{0}`).
 - `empty_accounts_with_storage`: those rows that have at least one storage slot.
-- `retained_empty`: live empty-account leaves QMDB keeps live without a plain row (no state.jsonl row is written for them). When it is above 0, export.out also carries a WARNING line that clients may compute different roots when one is touched.
+- `retained_empty`: live empty-account leaves without a row (no state.jsonl row is written for them).
 
-export.out prints both numbers (and the retained count) after `live leaves`. Bundles written before these fields existed lack them and import unchanged; the manifest reader ignores unknown fields and reads missing ones as 0.
+The three counters are written only together with `empty_counts_complete: true`; otherwise they are omitted. A reader (R4 at cutover, rs and n42-26 init) MUST treat a missing `empty_counts_complete` as "not counted" and refuse to use the counts: a bundle written before these fields, or a limited export, is not a bundle with zero empty accounts. gov5's own reader reads the counters as 0 without the flag and exposes the flag as `Manifest.EmptyCountsComplete`.
+
+export.out prints both numbers (and the retained count) after `live leaves`. When `retained_empty` is above 0, export.out and the `--p1-tail-bundle` log also carry a WARNING line that clients may compute different roots when one is touched. Older bundles import unchanged; the manifest reader ignores unknown fields.
 
 With the marker present, the tool never signs again.
 - `--p1-tail-bundle` only re-exports the same bundle, byte for byte, into an empty directory.
