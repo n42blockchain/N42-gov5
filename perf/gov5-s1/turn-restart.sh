@@ -3,7 +3,7 @@
 # Waits only for SLOT.lock to clear (rs releases to gov5 by ruling), takes <=90 min, releases by token.
 export TZ=America/New_York GOTOOLCHAIN=local TMPDIR=/data/blockchain/gov5-work/tmp GOTMPDIR=/data/blockchain/gov5-work/tmp
 L=/data/blockchain/gov5-work/l1a; P=/data/n42-build/perf; B=$L/build-main.out; O=$L/queue-plain.out; : > $B; : > $O
-sleep 120; until [ -z "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5)" ] && [ ! -d $P/SLOT.lock ]; do [ -f $P/WAITING.gov5 ] || date -u +%FT%TZ > $P/WAITING.gov5; sleep 60; done  # rerun after the harness fix: yield to every other waiter
+until [ ! -f $P/WAITING.n42-26 ] && [ ! -d $P/SLOT.lock ]; do [ -f $P/WAITING.gov5 ] || date -u +%FT%TZ > $P/WAITING.gov5; sleep 30; done  # coordinator order: after 26's short check, before rs W2B and 26 A/B
 $L/take-slot.sh "gov5 restart-safety turn: build main 37710421b + plain/Profile-1 reload test (coordinator order)" 90 >> $B 2>&1
 set -o pipefail
 ( cd /data/blockchain/gov5-work/wt-main && nice -n 19 go vet -tags nosqlite,noboltdb ./cmd/n42/ ./lib/qmdb/ ./internal/ && nice -n 19 go build -tags nosqlite,noboltdb -o /data/blockchain/gov5-work/n42-main-3771 ./cmd/n42 ) >> $B 2>&1

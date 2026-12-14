@@ -22,8 +22,9 @@ PIDS=(); for i in 0 1 2 3 4 5 6; do qs_launch_node $i $BIN >> $R 2>&1; done
 sleep 5; say "node pids: $(for i in 0 1 2 3 4 5 6; do qs_node_pid $i || echo dead$i; done | tr '\n' ' ')"
 rpc(){ curl -s -m 5 -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' http://127.0.0.1:20012 | sed -n 's/.*"result":"0x\([0-9a-f]*\)".*/\1/p'; }
 head_(){ local h; h=$(rpc); [ -n "$h" ] && echo $((16#$h)) || echo -1; }
-t0=$SECONDS; while [ $(head_) -lt 3 ] && [ $((SECONDS-t0)) -lt 300 ]; do sleep 5; done
+t0=$SECONDS; while [ $(head_) -lt 3 ] && [ $((SECONDS-t0)) -lt 120 ]; do sleep 5; done
 say "head after start: $(head_) ($((SECONDS-t0)) s)"
+if [ $(head_) -lt 3 ]; then say "FAIL-FAST: head $(head_) after 120 s, aborting variant"; grep -a '"level":"warning"' ${PFX}0/log/n42.log | tail -5 | cut -c1-250 | tee -a $R; kill -TERM $FP 2>/dev/null; for i in 6 5 4 3 2 1 0; do qs_stop_node $i 120 >> $R 2>&1; done; exit 3; fi
 sleep 30; P0=$(qs_node_pid 0)
 tr '\0' '\n' < /proc/$P0/environ | grep -E '^(N42_|GO|QS_|OMP)' | sed 's/\(KEY[A-Z_]*\)=.*/\1=<redacted>/' > $OUT/node0-env.txt
 say "node0 N42_/GO env at +30s ($(wc -l < $OUT/node0-env.txt) lines): $(tr '\n' ' ' < $OUT/node0-env.txt)"
