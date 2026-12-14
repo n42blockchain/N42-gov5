@@ -29,10 +29,16 @@ import (
 
 // p7702Engine is a consensus engine whose Finalize does nothing, so the
 // committed state is exactly what the transactions produce.
-type p7702Engine struct{ transferTestEngine }
+type p7702Engine struct {
+	transferTestEngine
+	root *types.Hash // when set, Finalize records the state's root here
+}
 
-func (p7702Engine) Finalize(consensus.ChainHeaderReader, block.IHeader, *state.IntraBlockState, []*transaction.Transaction, []block.IHeader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
-	return nil, nil, nil
+func (e p7702Engine) Finalize(_ consensus.ChainHeaderReader, _ block.IHeader, s *state.IntraBlockState, _ []*transaction.Transaction, _ []block.IHeader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
+	if e.root != nil {
+		*e.root = s.IntermediateRoot()
+	}
+	return nil, nil, s.Error()
 }
 
 // p7702Outcome is what one run leaves in the database.
@@ -42,7 +48,8 @@ type p7702Outcome struct {
 	accounts map[types.Address]string // nonce, balance, code hash per account row
 	storage  map[string]string
 	code     map[types.Hash]string // code rows
-	root     types.Hash
+	root     types.Hash            // computed over the committed rows (empty accounts are not leaves)
+	treeRoot types.Hash            // the QMDB tree's root at Finalize, as a node would seal it
 }
 
 // p7702Delegation is the EIP-7702 delegation designator for target.
@@ -69,10 +76,43 @@ func p7702Run(t *testing.T, cfg *params.ChainConfig, blk *block.Block, seed func
 	}))
 
 	var out p7702Outcome
-	proc := NewStateProcessor(cfg, &BlockChain{ChainDB: db}, p7702Engine{})
+	// The live QMDB tree is seeded from the committed pre-state, as on a
+	// node, so Finalize's root sees every leaf the block creates, including
+	// an empty one.
+	rc := commitment.NewQMDBRootComputer()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		pre := map[types.Address]*account.StateAccount{}
+		c, err := tx.Cursor(modules.Account)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+			if err != nil {
+				return err
+			}
+			var a account.StateAccount
+			if err := a.DecodeForStorageV2(v); err != nil {
+				return err
+			}
+			pre[types.BytesToAddress(k)] = &a
+		}
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
+		if _, err := rc.ComputeRoot(pre, nil); err != nil {
+			return err
+		}
+		_, err = rc.FlushTo(tx)
+		return err
+	}))
+	rc.CommitFlushed()
+	proc := NewStateProcessor(cfg, &BlockChain{ChainDB: db}, p7702Engine{root: &out.treeRoot})
 	hashFn := func(uint64) types.Hash { return types.Hash{} }
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		rc.SetCold(tx)
+		defer rc.SetCold(nil)
 		ibs := state.New(state.NewPlainStateReader(tx))
+		ibs.SetRootComputer(rc)
 		writer := state.NewPlainStateWriter(tx, tx, 1)
 		var err error
 		if parallel {
@@ -89,8 +129,13 @@ func p7702Run(t *testing.T, cfg *params.ChainConfig, blk *block.Block, seed func
 		if err := writer.WriteChangeSets(); err != nil {
 			return err
 		}
-		return writer.WriteHistory()
+		if err := writer.WriteHistory(); err != nil {
+			return err
+		}
+		_, err = rc.FlushTo(tx)
+		return err
 	}))
+	rc.CommitFlushed()
 	// Only the parallel run publishes Setup (worker readers and executor).
 	out.setup = proc.LastPhases().Setup > 0
 
@@ -267,7 +312,9 @@ func TestParallelEIP7702DelegationClear(t *testing.T) {
 			require.Equal(t, serial.accounts, par.accounts, "account rows (nonce, balance, code hash)")
 			require.Equal(t, serial.code, par.code, "code rows")
 			require.Equal(t, serial.storage, par.storage, "storage rows")
-			require.Equal(t, serial.root, par.root, "state root")
+			require.Equal(t, serial.root, par.root, "state root over the committed rows")
+			require.NotEqual(t, types.Hash{}, serial.treeRoot)
+			require.Equal(t, serial.treeRoot, par.treeRoot, "state root of the live tree")
 		})
 	}
 }
