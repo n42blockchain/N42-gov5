@@ -355,6 +355,10 @@ func (e *EngineV2) Run(ctx context.Context) (*Stats, error) {
 		return nil, fmt.Errorf("replay-v2: read resume point: %w", err)
 	}
 
+	if err := e.recordBlockWitnessFlag(ctx); err != nil {
+		return nil, fmt.Errorf("replay-v2: record block-witness flag: %w", err)
+	}
+
 	// A target that ends in a tail block (--p1-tail-bundle) is never
 	// signed on again: refuse anything that would append a block.
 	firstBlock := e.cfg.FromBlock

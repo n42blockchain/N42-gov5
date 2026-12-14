@@ -4,6 +4,7 @@
 package replay
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -131,6 +132,11 @@ func dumpChaindataTables(t *testing.T, chaindata string) map[string]witTable {
 					c.Close()
 					return err
 				}
+				if name == modules.QMDBMeta && bytes.Equal(k, blockWitnessFlagKey) {
+					// the one key the flag is allowed to change besides
+					// BlockWitness; asserted separately (readWitnessFlag)
+					continue
+				}
 				binary.BigEndian.PutUint32(lb[:], uint32(len(k)))
 				h.Write(lb[:])
 				h.Write(k)
@@ -195,6 +201,8 @@ func TestEngineV2_BlockWitnessFlagLeavesOtherTablesIdentical(t *testing.T) {
 		return cfg.TargetPath
 	}
 	off, on := run(false), run(true)
+	require.Equal(t, []byte{0}, readWitnessFlag(t, off+"/chaindata"))
+	require.Equal(t, []byte{1}, readWitnessFlag(t, on+"/chaindata"))
 	requireTablesEqualExceptWitness(t,
 		dumpChaindataTables(t, off+"/chaindata"), dumpChaindataTables(t, on+"/chaindata"), 3)
 }
@@ -215,4 +223,68 @@ func TestP1Replay_BlockWitnessFlagLeavesOtherTablesIdentical(t *testing.T) {
 	tOn := dumpChaindataTables(t, on+"/chaindata")
 	requireTablesEqualExceptWitness(t, dumpChaindataTables(t, off+"/chaindata"), tOn, tOn[modules.BlockWitness].rows)
 	require.Greater(t, tOn[modules.BlockWitness].rows, 0)
+}
+
+func readWitnessFlag(t *testing.T, chaindata string) []byte {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).Path(chaindata).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	var v []byte
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		b, err := tx.GetOne(modules.QMDBMeta, blockWitnessFlagKey)
+		v = append([]byte(nil), b...)
+		return err
+	}))
+	return v
+}
+
+// The recorded flag: stored on first run, no warning when the value is the
+// same, one warning when it is the opposite, none for a target without the key.
+func TestApplyBlockWitnessFlag(t *testing.T) {
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).Path(t.TempDir() + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(1 * datasize.GB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	lg := log2.New()
+	apply := func(witness bool) bool {
+		warned := false
+		require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+			var err error
+			warned, err = applyBlockWitnessFlag(tx, lg, witness)
+			return err
+		}))
+		return warned
+	}
+	get := func() []byte {
+		var v []byte
+		require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+			b, err := tx.GetOne(modules.QMDBMeta, blockWitnessFlagKey)
+			v = append([]byte(nil), b...)
+			return err
+		}))
+		return v
+	}
+	require.Empty(t, get())
+	require.False(t, apply(true), "fresh target: no warning")
+	require.Equal(t, []byte{1}, get())
+	require.False(t, apply(true), "same value: no warning")
+	require.True(t, apply(false), "opposite value: one warning")
+	require.Equal(t, []byte{0}, get())
+	require.False(t, apply(false), "second resume with the same value: no warning")
+
+	// pre-change target: key absent -> no warning, key gets written
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		return tx.Delete(modules.QMDBMeta, blockWitnessFlagKey)
+	}))
+	require.Empty(t, get())
+	require.False(t, apply(true), "no key: unknown, no warning")
+	require.Equal(t, []byte{1}, get())
 }
