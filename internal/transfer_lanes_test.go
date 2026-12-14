@@ -65,7 +65,7 @@ func (r *laneWriteRecorder) CreateContract(a types.Address) error {
 
 // laneBlockOutcome is everything an ahead run of a block hands downstream:
 // its error, receipts (encoded, root, bloom), logs, gas, the post-state's
-// root and accounts, and the ordered write set CommitBlock makes of it.
+// accounts, and the ordered write set CommitBlock makes of it.
 type laneBlockOutcome struct {
 	err          string
 	usedGas      uint64
@@ -73,9 +73,13 @@ type laneBlockOutcome struct {
 	receiptsRoot types.Hash
 	bloom        block.Bloom
 	logs         int
-	stateRoot    types.Hash
-	accounts     []string
-	writes       []string
+	// stateRoot is set only by runs on a state with a real root computer
+	// (root_ops_hint_test.go); on a plain IntraBlockState it would be
+	// keccak("") and is left zero. The write set below is what the lane
+	// tests compare.
+	stateRoot types.Hash
+	accounts  []string
+	writes    []string
 	// lanesUsed: the block took the lanes; lanesChecked: check mode
 	// compared a lane run with today's.
 	lanesUsed, lanesChecked bool
@@ -112,7 +116,6 @@ func runLaneBlock(t *testing.T, db kv.RwDB, cfg *params.ChainConfig, header *blo
 		for _, a := range addrs {
 			out.accounts = append(out.accounts, fmt.Sprintf("%x n=%d b=%s ch=%x e=%v", a, ibs.GetNonce(a), ibs.GetBalance(a).Hex(), ibs.GetCodeHash(a), ibs.Exist(a)))
 		}
-		out.stateRoot = ibs.IntermediateRoot()
 		rec := &laneWriteRecorder{}
 		require.NoError(t, ibs.CommitBlock(cfg.Rules(header.Number.Uint64()), rec))
 		out.writes = rec.w
@@ -137,6 +140,10 @@ func requireSameLaneOutcome(t *testing.T, want, got laneBlockOutcome, what strin
 	require.Equal(t, want.logs, got.logs, "%s: logs", what)
 	require.Equal(t, want.accounts, got.accounts, "%s: accounts", what)
 	require.Equal(t, want.stateRoot, got.stateRoot, "%s: state root", what)
+	if want.err == "" {
+		require.NotEmpty(t, want.writes, "%s: the reference write set is empty", what)
+		require.NotEmpty(t, got.writes, "%s: the write set is empty", what)
+	}
 	require.Equal(t, want.writes, got.writes, "%s: write set", what)
 }
 
