@@ -4,6 +4,27 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## A re-sent own Timeout after restart counts only through gossip loopback (2026-12-14, open, minor)
+
+After a restart with view v recorded as timed out, `sendTimeout` takes
+the repeat branch (`internal/consensus/hotstuff/timeout.go:65-128`), which
+emits Timeout(v) but never adds it to the member's own collector; only the
+first send does (`processOwnTimeout`, `timeout.go:198`). The member counts
+its own signature only when gossipsub delivers its own publish back to its
+subscription and the receive loop hands it to the engine.
+`TestRestartResentTimeoutCountsOwnSignatureViaGossip`
+(`restart_timeout_loopback_test.go`) passes with that loopback; with
+publishes dropped the TC does not form.
+
+Blast radius: liveness only. If gossip publishing fails and only the AM42
+direct copies leave, the member does not count itself and cannot form
+TC(v) locally with exactly 2f other Timeouts. Peers still count its
+Timeout, so the fleet forms TC(v) elsewhere and the member follows it.
+
+Done when: the repeat branch adds the member's own Timeout to its
+collector (as the first send does), and the test passes with publishes
+dropped.
+
 ## Restart does not verify the committed QC once the validator set has changed (2026-12-14, open)
 
 The restart check of the last committed QC C (`planRestartLocked`,
