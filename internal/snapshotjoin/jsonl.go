@@ -47,6 +47,9 @@ type EmptyCounts struct {
 	AccountsWithStorage uint64
 	// Retained counts the live QMDB empty-account leaves without a row (set only by a full export, limit 0).
 	Retained uint64
+	// Complete is set by a full export (limit 0) that passed the coverage
+	// check; the counts of a limited export are not complete.
+	Complete bool
 }
 
 // ExportAccountsCounted is ExportAccounts that also counts the empty
@@ -175,6 +178,7 @@ func ExportAccountsCounted(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, lim
 			// (checkCoverage subtracts the rows back); report those with
 			// no row.
 			counts.Retained = retained - exportedEmptyAccounts
+			counts.Complete = true
 		}
 	}
 	return accounts, slots, nil

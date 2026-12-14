@@ -42,9 +42,17 @@ func TestExportCountsEmptyAccounts(t *testing.T) {
 	for a, v := range st.accounts {
 		treeState.accounts[a] = v
 	}
-	retained := account.NewAccount()
-	retained.Initialised = true
-	treeState.accounts[types.HexToAddress("0xe3")] = &retained
+	// A third empty row (without storage) and two retained leaves make the
+	// counters distinct: 3 / 1 / 2, so a swap of any two cannot cancel.
+	e4 := account.NewAccount()
+	e4.Initialised = true
+	st.accounts[types.HexToAddress("0xe4")] = &e4
+	treeState.accounts[types.HexToAddress("0xe4")] = &e4
+	for _, a := range []types.Address{types.HexToAddress("0xe3"), types.HexToAddress("0xe5")} {
+		r := account.NewAccount()
+		r.Initialised = true
+		treeState.accounts[a] = &r
+	}
 
 	modules.N42Init()
 	prev := kv.ChaindataTablesCfg
@@ -79,26 +87,72 @@ func TestExportCountsEmptyAccounts(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		require.Equal(t, uint64(3), accounts)
+		require.Equal(t, uint64(4), accounts)
 		return nil
 	}))
-	require.Equal(t, uint64(2), counts.Accounts)
+	require.Equal(t, uint64(3), counts.Accounts)
 	require.Equal(t, uint64(1), counts.AccountsWithStorage)
-	require.Equal(t, uint64(1), counts.Retained)
+	require.Equal(t, uint64(2), counts.Retained)
+	require.True(t, counts.Complete)
 	w := RetainedEmptyWarning(counts.Retained)
 	require.Contains(t, w, "clients may compute different roots when one is touched")
 	require.Empty(t, RetainedEmptyWarning(0))
 }
 
 func TestManifestEmptyFields(t *testing.T) {
-	raw, err := json.Marshal(&Manifest{Accounts: 5, EmptyAccounts: 2, EmptyWithStorage: 1, RetainedEmpty: 3})
+	m := Manifest{Accounts: 5, EmptyCountsComplete: true, EmptyAccounts: 3, EmptyWithStorage: 1, RetainedEmpty: 2}
+	raw, err := json.Marshal(&m)
 	require.NoError(t, err)
-	for _, want := range []string{`"empty_accounts":2`, `"empty_accounts_with_storage":1`, `"retained_empty":3`} {
-		require.True(t, strings.Contains(string(raw), want), want)
-	}
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	// Distinct values under their own names: a swap or a missing assignment
+	// changes one of these.
+	require.EqualValues(t, 3, fields["empty_accounts"])
+	require.EqualValues(t, 1, fields["empty_accounts_with_storage"])
+	require.EqualValues(t, 2, fields["retained_empty"])
+	require.Equal(t, true, fields["empty_counts_complete"])
+	var back Manifest
+	require.NoError(t, json.Unmarshal(raw, &back))
+	require.Equal(t, m, back)
+
+	// Not counted: the counters are omitted, not written as zero, and a
+	// reader does not take them.
+	raw, err = json.Marshal(&Manifest{Accounts: 5, EmptyAccounts: 3})
+	require.NoError(t, err)
+	require.False(t, strings.Contains(string(raw), "empty_"), string(raw))
+	require.NoError(t, json.Unmarshal([]byte(`{"accounts":7,"empty_accounts":3,"empty_accounts_with_storage":1,"retained_empty":2}`), &back))
+	require.False(t, back.EmptyCountsComplete, "no flag: not counted")
+	require.Zero(t, back.EmptyAccounts+back.EmptyWithStorage+back.RetainedEmpty)
+	// A complete flag without a counter is refused.
+	require.Error(t, json.Unmarshal([]byte(`{"empty_counts_complete":true,"empty_accounts":3}`), &back))
 	// A bundle.json from before the fields existed still loads.
 	var old Manifest
 	require.NoError(t, json.Unmarshal([]byte(`{"format":"x","accounts":7,"storage_slots":1,"qmdb_live_leaves":9}`), &old))
 	require.Equal(t, uint64(7), old.Accounts)
-	require.Zero(t, old.EmptyAccounts+old.EmptyWithStorage+old.RetainedEmpty)
+	require.False(t, old.EmptyCountsComplete)
+}
+
+// The export's wiring from the counter to bundle.json: distinct non-zero
+// values, so a swapped or an unassigned counter shows.
+func TestEmptyCountsWiring(t *testing.T) {
+	var st StagedState
+	st.setEmptyCounts(EmptyCounts{Accounts: 3, AccountsWithStorage: 1, Retained: 2, Complete: true})
+	require.Equal(t, StagedState{EmptyCountsComplete: true, EmptyAccounts: 3, EmptyWithStorage: 1, RetainedEmpty: 2}, st)
+	var m Manifest
+	m.setEmptyCounts(&st)
+	raw, err := json.Marshal(&m)
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.EqualValues(t, 3, fields["empty_accounts"])
+	require.EqualValues(t, 1, fields["empty_accounts_with_storage"])
+	require.EqualValues(t, 2, fields["retained_empty"])
+	require.Equal(t, true, fields["empty_counts_complete"])
+
+	// An incomplete count reaches bundle.json as "not counted".
+	st.setEmptyCounts(EmptyCounts{Accounts: 3})
+	m.setEmptyCounts(&st)
+	raw, err = json.Marshal(&m)
+	require.NoError(t, err)
+	require.False(t, strings.Contains(string(raw), "empty_"), string(raw))
 }

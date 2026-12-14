@@ -75,14 +75,61 @@ type Manifest struct {
 	AnchorLow     uint64 `json:"anchor_lowest_header"`
 	Accounts      uint64 `json:"accounts"`
 	StorageSlots  uint64 `json:"storage_slots"`
-	// EmptyAccounts and EmptyWithStorage are additive: bundles written
-	// before they existed read as zero.
-	EmptyAccounts    uint64            `json:"empty_accounts"`
-	EmptyWithStorage uint64            `json:"empty_accounts_with_storage"`
-	RetainedEmpty    uint64            `json:"retained_empty"`
-	LiveLeaves       uint64            `json:"qmdb_live_leaves"`
-	NextSlot         uint64            `json:"qmdb_next_slot"`
-	Files            map[string]string `json:"files_sha256"`
+	// EmptyCountsComplete says the three empty-account counters were
+	// counted by a full export. Only then are they written to and read from
+	// the JSON (see MarshalJSON); a manifest without the flag (an older
+	// bundle, or a limited export) has NOT counted them, and its counters
+	// read as zero without meaning zero. Readers must check the flag.
+	EmptyCountsComplete bool              `json:"empty_counts_complete,omitempty"`
+	EmptyAccounts       uint64            `json:"-"`
+	EmptyWithStorage    uint64            `json:"-"`
+	RetainedEmpty       uint64            `json:"-"`
+	LiveLeaves          uint64            `json:"qmdb_live_leaves"`
+	NextSlot            uint64            `json:"qmdb_next_slot"`
+	Files               map[string]string `json:"files_sha256"`
+}
+
+// plainManifest has the fields of Manifest without its JSON methods.
+type plainManifest Manifest
+
+// manifestCounts are the three counters, present only when counted.
+type manifestCounts struct {
+	EmptyAccounts    *uint64 `json:"empty_accounts,omitempty"`
+	EmptyWithStorage *uint64 `json:"empty_accounts_with_storage,omitempty"`
+	RetainedEmpty    *uint64 `json:"retained_empty,omitempty"`
+}
+
+// MarshalJSON writes the counters only when EmptyCountsComplete is set.
+func (m Manifest) MarshalJSON() ([]byte, error) {
+	var c manifestCounts
+	if m.EmptyCountsComplete {
+		c = manifestCounts{&m.EmptyAccounts, &m.EmptyWithStorage, &m.RetainedEmpty}
+	}
+	w := struct {
+		plainManifest
+		manifestCounts
+	}{plainManifest(m), c}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON ignores counters that are not marked complete.
+func (m *Manifest) UnmarshalJSON(raw []byte) error {
+	var p plainManifest
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	var c manifestCounts
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return err
+	}
+	*m = Manifest(p)
+	if m.EmptyCountsComplete {
+		if c.EmptyAccounts == nil || c.EmptyWithStorage == nil || c.RetainedEmpty == nil {
+			return errors.New("manifest: empty_counts_complete without all three counters")
+		}
+		m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty = *c.EmptyAccounts, *c.EmptyWithStorage, *c.RetainedEmpty
+	}
+	return nil
 }
 
 // rootLabelText is the manifest's statement of the k = 1 label rule.

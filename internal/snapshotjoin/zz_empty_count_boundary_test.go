@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/account"
-	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	log "github.com/n42blockchain/N42/lib/log/v3"
@@ -99,6 +99,7 @@ func TestExportCountsEmptyBoundary(t *testing.T) {
 		require.Equal(t, uint64(1), slots, "limit %d", limit)
 		require.Equal(t, uint64(1), counts.Accounts, "only 0xe2 is empty (limit %d)", limit)
 		require.Equal(t, uint64(0), counts.AccountsWithStorage, "limit %d", limit)
+		require.Equal(t, limit == 0, counts.Complete, "only a full export is complete (limit %d)", limit)
 		if limit == 0 {
 			require.Equal(t, uint64(1), counts.Retained)
 			require.Equal(t, live, accounts+slots+counts.Retained)
