@@ -4,6 +4,39 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Restart does not verify the committed QC once the validator set has changed (2026-12-14, open)
+
+The restart check of the last committed QC C (`planRestartLocked`,
+`internal/consensus/hotstuff/am50_restore.go`) and the record merge's
+preference for the copy of C that verifies (`committedQCMergeCheck`, used by
+`openVoteStore` in `vote_store.go`) both verify only against a validator set
+known exactly (`ExactValidatorSetForView`). Review findings C and E of the
+duet restart report (2026-12-13), fixed on fix/restart-committed-qc-verify,
+leave two limits:
+
+- A C at or below the persisted view is skipped when its set is not exact,
+  which covers every view in epoch >= 1 without a held set change. It is
+  installed unchecked and unmarked, as before. Marking it instead (the AM50
+  path used for C above the view) would refuse production at every restart
+  in a later epoch.
+- `openVoteStore` merges the vote store into chaindata before
+  `recoverEpochState` restores the epoch state, so the merge check sees the
+  engine's start-up epoch state. For views past epoch 0 it reports "not
+  checked" and the incoming copy is kept, as before.
+
+Each skip logs a WARN (`committed QC NOT verified`, reason `set-not-exact`)
+and counts `hotstuff_committed_qc_unchecked_total`
+(`TestCommittedQCUncheckedInLaterEpochIsReported`).
+
+Blast radius: liveness and serving only. A damaged C can be installed and
+served (commit_qc/1) until the next commit replaces it. No vote depends on
+it.
+
+Done when: the epoch state is restored before `openVoteStore` merges, and
+the set of every committed view is known exactly at restart (persisted per
+epoch), so both checks verify C in any epoch and the counter stays zero on
+a clean restart in epoch >= 1.
+
 ## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
 
 `--parallel-evm` (Block-STM import, `ProcessParallel`) and
