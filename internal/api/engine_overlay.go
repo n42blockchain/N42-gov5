@@ -117,9 +117,29 @@ type ethRPCHeader struct {
 }
 
 func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.Hash {
+	return ethCompatibleHeaderHashWithOverrides(head, cfg, nil, nil, nil, nil)
+}
+
+func ethCompatibleHeaderHashWithOverrides(head block.IHeader, cfg *params.ChainConfig, parentHashOverride *types.Hash, stateRootOverride *types.Hash, txRootOverride *types.Hash, receiptRootOverride *types.Hash) types.Hash {
 	header, ok := head.(*block.Header)
 	if !ok || header == nil {
 		return types.Hash{}
+	}
+	parentHash := header.ParentHash
+	if parentHashOverride != nil {
+		parentHash = *parentHashOverride
+	}
+	stateRoot := header.Root
+	if stateRootOverride != nil {
+		stateRoot = *stateRootOverride
+	}
+	txRoot := header.TxHash
+	if txRootOverride != nil {
+		txRoot = *txRootOverride
+	}
+	receiptRoot := header.ReceiptHash
+	if receiptRootOverride != nil {
+		receiptRoot = *receiptRootOverride
 	}
 	var (
 		baseFee       *big.Int
@@ -130,17 +150,22 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 		requestsHash  *types.Hash
 	)
 	number := uint64FromUint256OrZero(header.Number)
+	difficulty := uint256ToBigOrZero(header.Difficulty)
+	if zethParisOnlyRPCView() && cfg != nil && cfg.IsParisAt(number, header.Time) {
+		// Ethereum merge 后 difficulty 必须为 0；这里只影响 RPC 兼容视图和对应 hash。
+		difficulty = new(big.Int)
+	}
 	if header.BaseFee != nil {
 		baseFee = header.BaseFee.ToBig()
 	}
-	if cfg != nil && cfg.IsShanghaiAt(number, header.Time) {
+	if !zethParisOnlyRPCView() && cfg != nil && cfg.IsShanghaiAt(number, header.Time) {
 		root := withdrawalsRoot(nil)
 		if header.WithdrawalsHash != nil {
 			root = *header.WithdrawalsHash
 		}
 		withdrawals = &root
 	}
-	if cfg != nil && cfg.IsCancunAt(number, header.Time) {
+	if !zethParisOnlyRPCView() && cfg != nil && cfg.IsCancunAt(number, header.Time) {
 		if withdrawals == nil {
 			root := withdrawalsRoot(nil)
 			if header.WithdrawalsHash != nil {
@@ -161,7 +186,7 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 			*beaconRoot = *header.ParentBeaconRoot
 		}
 	}
-	if cfg != nil && (cfg.IsPrague(header.Time) || cfg.IsPectra(header.Time) || cfg.IsOsaka(header.Time)) {
+	if !zethParisOnlyRPCView() && cfg != nil && (cfg.IsPrague(header.Time) || cfg.IsPectra(header.Time) || cfg.IsOsaka(header.Time)) {
 		root := executionRequestsHash(nil)
 		if header.RequestsHash != nil {
 			root = *header.RequestsHash
@@ -183,14 +208,14 @@ func ethCompatibleHeaderHash(head block.IHeader, cfg *params.ChainConfig) types.
 		}
 	}
 	return hash.RlpHash(&ethRPCHeader{
-		ParentHash:          header.ParentHash,
+		ParentHash:          parentHash,
 		UncleHash:           hash.EmptyUncleHash,
 		Coinbase:            header.Coinbase,
-		Root:                header.Root,
-		TxHash:              header.TxHash,
-		ReceiptHash:         header.ReceiptHash,
+		Root:                stateRoot,
+		TxHash:              txRoot,
+		ReceiptHash:         receiptRoot,
 		Bloom:               block.BytesToBloom(header.Bloom.Bytes()),
-		Difficulty:          uint256ToBigOrZero(header.Difficulty),
+		Difficulty:          difficulty,
 		Number:              uint256ToBigOrZero(header.Number),
 		GasLimit:            header.GasLimit,
 		GasUsed:             header.GasUsed,

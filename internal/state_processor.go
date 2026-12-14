@@ -126,6 +126,9 @@ var (
 )
 
 func (p *StateProcessor) Process(b *block.Block, ibs *state.IntraBlockState, stateReader state.StateReader, stateWriter state.WriterWithChangeSets, blockHashFunc func(n uint64) types.Hash) (_ block.Receipts, _ map[types.Address]*uint256.Int, _ []*block.Log, _ uint64, retErr error) {
+	if devAudit.Load() != nil {
+		defer enterExecution(b.Hash(), "serial")()
+	}
 	processStart := time.Now()
 	defer func() {
 		// Only record metrics on successful block processing to avoid skewing data.
@@ -413,6 +416,9 @@ func applyTransaction(config *params.ChainConfig, engine consensus.Engine, gp *c
 
 	evm.Reset(txContext, ibs)
 
+	if devAudit.Load() != nil {
+		enterExecution(header.Hash(), "tx")
+	}
 	result, err := ApplyMessage(evm, &msg, gp, true, false)
 	if err != nil {
 		return nil, nil, err

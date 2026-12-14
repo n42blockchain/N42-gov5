@@ -23,6 +23,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"math/big"
 
 	"github.com/holiman/uint256"
@@ -35,11 +37,26 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/ethel"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
 )
 
 func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.ChainConfig, inclTx bool, fullTx bool, blockHashOverride *types.Hash) (map[string]interface{}, error) {
 	fields := RPCMarshalHeader(block.Header(), cfg)
+	if zethParisOnlyRPCView() {
+		view, err := parisView(chain, cfg, block.Number64().Uint64(), nil)
+		if err != nil {
+			return nil, err
+		}
+		if view.native.Hash() != block.Hash() {
+			return nil, errors.New("noncanonical Paris block")
+		}
+		blockHashOverride = &view.hash
+		fields["parentHash"] = avmtypes.FromastHash(view.parent)
+		fields["transactionsRoot"] = avmtypes.FromastHash(view.tx)
+		fields["receiptsRoot"] = avmtypes.FromastHash(view.receipts)
+	}
 	if blockHashOverride != nil {
 		fields["hash"] = avmtypes.FromastHash(*blockHashOverride)
 	}
@@ -160,6 +177,92 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 	return fields, nil
 }
 
+func ethCompatibleMPTStateRoot(blk block.IBlock, chain common.IBlockChain) *types.Hash {
+	if blk == nil || chain == nil || chain.DB() == nil || blk.Number64() == nil {
+		return nil
+	}
+	var root types.Hash
+	if err := chain.DB().View(context.Background(), func(tx kv.Tx) error {
+		var err error
+		root, err = commitment.ReadHistoricalMPTRoot(tx, blk.Number64().Uint64())
+		return err
+	}); err != nil || root == (types.Hash{}) {
+		return nil
+	}
+	// Zeth/Reth 会用 block.stateRoot 校验 eth_getProof，RPC 头必须和保存的 MPT root 一致。
+	return &root
+}
+
+func ethCompatibleTxRoot(blk block.IBlock) *types.Hash {
+	if !zethParisOnlyRPCView() || blk == nil {
+		return nil
+	}
+	// Zeth/Reth 按 Ethereum 交易编码重算 transactionsRoot，不能使用 N42 内部交易根。
+	root := hash.DeriveShaErigon(transaction.EthTransactions(blk.Transactions()))
+	return &root
+}
+
+func ethCompatibleReceiptRoot(blk block.IBlock, chain common.IBlockChain) *types.Hash {
+	if !zethParisOnlyRPCView() || blk == nil {
+		return nil
+	}
+	var receipts block.Receipts
+	if chain != nil {
+		var err error
+		receipts, err = chain.GetReceipts(blk.Hash())
+		if err != nil {
+			return nil
+		}
+	}
+	if len(blk.Transactions()) != len(receipts) {
+		return nil
+	}
+	// Zeth/Reth 执行后按 Ethereum receipt 编码重算 receiptsRoot。
+	root := ethel.EthReceiptHash(receipts)
+	return &root
+}
+
+type parisBlockView struct {
+	native                     block.IBlock
+	hash, parent, tx, receipts types.Hash
+}
+
+// Rebuild the short dev chain in order. Never fall back to a native hash
+// when a parent, checkpoint or receipt is missing.
+func parisView(chain common.IBlockChain, cfg *params.ChainConfig, height uint64, find *types.Hash) (parisBlockView, error) {
+	var v parisBlockView
+	var last types.Hash
+	for n := uint64(0); ; n++ {
+		b, err := chain.GetBlockByNumber(uint256.NewInt(n))
+		if err != nil || b == nil || b.ParentHash() != last {
+			return parisBlockView{}, errors.New("incomplete ancestor chain")
+		}
+		root, tx, rs := ethCompatibleMPTStateRoot(b, chain), ethCompatibleTxRoot(b), ethCompatibleReceiptRoot(b, chain)
+		if root == nil || *root != b.StateRoot() || tx == nil || rs == nil {
+			return parisBlockView{}, errors.New("incomplete ancestor commitments")
+		}
+		v = parisBlockView{native: b, parent: v.hash, tx: *tx, receipts: *rs}
+		v.hash = ethCompatibleHeaderHashWithOverrides(b.Header(), cfg, &v.parent, root, tx, rs)
+		if find != nil && v.hash == *find {
+			return v, nil
+		}
+		if n == height {
+			break
+		}
+		last = b.Hash()
+	}
+	if find != nil {
+		return parisBlockView{}, errors.New("unknown Paris block hash")
+	}
+	return v, nil
+}
+
+func (a *API) parisBlock(id types.Hash) (block.IBlock, error) {
+	chain := a.BlockChain()
+	v, err := parisView(chain, a.GetChainConfig(), chain.CurrentBlock().Number64().Uint64(), &id)
+	return v.native, err
+}
+
 // newRPCTransactionFromBlockHash returns a transaction that will serialize to the RPC representation.
 func newRPCTransactionFromBlockHash(b block.IBlock, findHash types.Hash, cfg *params.ChainConfig, blockHashOverride *types.Hash) *RPCTransaction {
 	for idx, tx := range b.Transactions() {
@@ -195,6 +298,12 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		return nil
 	}
 	ethHeader := avmtypes.FromN42Header(head)
+	number := uint64FromUint256OrZero(header.Number)
+	difficulty := uint256ToBigOrZero(header.Difficulty)
+	if zethParisOnlyRPCView() && cfg != nil && cfg.IsParisAt(number, header.Time) {
+		// Zeth/Reth 按 merge 后 Ethereum 规则校验 header，RPC 兼容视图必须暴露 0 difficulty。
+		difficulty = new(big.Int)
+	}
 
 	result := map[string]interface{}{
 		"number":           (*hexutil.Big)(uint256ToBigOrZero(head.Number64())),
@@ -204,7 +313,7 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		"mixHash":          avmtypes.FromastHash(header.MixDigest),
 		"sha3Uncles":       avmtypes.FromastHash(hash.EmptyUncleHash),
 		"miner":            avmtypes.FromastAddress(&header.Coinbase),
-		"difficulty":       (*hexutil.Big)(uint256ToBigOrZero(header.Difficulty)),
+		"difficulty":       (*hexutil.Big)(difficulty),
 		"extraData":        hexutil.Bytes(header.Extra),
 		"size":             hexutil.Uint64(ethHeader.Size()),
 		"gasLimit":         hexutil.Uint64(header.GasLimit),
@@ -220,8 +329,7 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		result["baseFeePerGas"] = (*hexutil.Big)(header.BaseFee.ToBig())
 	}
 
-	number := uint64FromUint256OrZero(header.Number)
-	if cfg != nil && cfg.IsShanghaiAt(number, header.Time) {
+	if !zethParisOnlyRPCView() && cfg != nil && cfg.IsShanghaiAt(number, header.Time) {
 		withdrawalsHash := withdrawalsRoot(nil)
 		if header.WithdrawalsHash != nil {
 			withdrawalsHash = *header.WithdrawalsHash
@@ -229,7 +337,7 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		result["withdrawalsRoot"] = avmtypes.FromastHash(withdrawalsHash)
 		result["withdrawals"] = []interface{}{}
 	}
-	if cfg != nil && cfg.IsCancunAt(number, header.Time) {
+	if !zethParisOnlyRPCView() && cfg != nil && cfg.IsCancunAt(number, header.Time) {
 		if _, ok := result["withdrawalsRoot"]; !ok {
 			result["withdrawalsRoot"] = avmtypes.FromastHash(withdrawalsRoot(nil))
 		}
@@ -251,7 +359,7 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		}
 		result["parentBeaconBlockRoot"] = avmtypes.FromastHash(parentBeaconRoot)
 	}
-	if cfg != nil && (cfg.IsPrague(header.Time) || cfg.IsPectra(header.Time) || cfg.IsOsaka(header.Time)) {
+	if !zethParisOnlyRPCView() && cfg != nil && (cfg.IsPrague(header.Time) || cfg.IsPectra(header.Time) || cfg.IsOsaka(header.Time)) {
 		requestsHash := executionRequestsHash(nil)
 		if header.RequestsHash != nil {
 			requestsHash = *header.RequestsHash
@@ -286,3 +394,20 @@ func rpcBlockSize(b block.IBlock) (uint64, bool) {
 	}
 	return size, true
 }
+
+// ParisCandidateHash binds a not-yet-canonical child to the local parent's
+// canonical Ethereum view. No child block or receipt lookup is possible here.
+func ParisCandidateHash(parent, b block.IBlock, chain common.IBlockChain, cfg *params.ChainConfig, root types.Hash, rs block.Receipts) (types.Hash, error) {
+	v, err := parisView(chain, cfg, parent.Number64().Uint64(), nil)
+	if err != nil {
+		return types.Hash{}, err
+	}
+	if v.native.Hash() != parent.Hash() || parent.Hash() != b.ParentHash() {
+		return types.Hash{}, errors.New("ancestor mismatch")
+	}
+	p := v.hash
+	r := ethel.EthReceiptHash(rs)
+	return ethCompatibleHeaderHashWithOverrides(b.Header(), cfg, &p, &root, ethCompatibleTxRoot(b), &r), nil
+}
+
+func zethParisOnlyRPCView() bool { return commitment.ParisHistoryEnabled() }

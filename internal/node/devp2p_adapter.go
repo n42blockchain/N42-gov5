@@ -11,13 +11,13 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/n42blockchain/N42/conf"
 	"net"
 
 	"github.com/holiman/uint256"
 
 	n42block "github.com/n42blockchain/N42/common/block"
 	n42types "github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/devp2p"
 	"github.com/n42blockchain/N42/modules/rawdb"

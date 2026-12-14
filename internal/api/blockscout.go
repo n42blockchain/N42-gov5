@@ -147,6 +147,9 @@ func (s *BlockChainAPI) getBlockByHash(hash types.Hash) (block.IBlock, error) {
 	if blk, err := s.api.BlockChain().GetBlockByHash(hash); err == nil && blk != nil {
 		return blk, nil
 	}
+	if zethParisOnlyRPCView() {
+		return s.api.parisBlock(hash)
+	}
 	// Cold tier: blockHash aged out of the MDBX HeaderNumber table — resolve via
 	// the blockhash RecSplit index (self-verified by header-hash recompute).
 	if blk := s.api.coldBlockByHash(hash); blk != nil {
@@ -234,6 +237,9 @@ func (s *TransactionAPI) getBlockByHash(hash types.Hash) (block.IBlock, error) {
 	}
 	if blk, err := s.api.BlockChain().GetBlockByHash(hash); err == nil && blk != nil {
 		return blk, nil
+	}
+	if zethParisOnlyRPCView() {
+		return s.api.parisBlock(hash)
 	}
 	// Cold tier: blockHash aged out of the MDBX HeaderNumber table — resolve via
 	// the blockhash RecSplit index (self-verified by header-hash recompute).
@@ -428,6 +434,13 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 	}
 	defer tx.Rollback()
 
+	if id, ok := blockNrOrHash.Hash(); ok && zethParisOnlyRPCView() && rawdb.ReadHeaderNumber(tx, id) == nil {
+		b, e := s.api.parisBlock(id)
+		if e != nil {
+			return nil, e
+		}
+		blockNrOrHash = jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.BlockNumber(b.Number64().Uint64()))
+	}
 	blockNrOrHash, err = s.api.gateSelector(tx, kindState, blockNrOrHash)
 	if err != nil {
 		return nil, err

@@ -17,16 +17,19 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/account"
-	"github.com/n42blockchain/N42/lib/common/empty"
 	"github.com/n42blockchain/N42/common/types"
 	libcommit "github.com/n42blockchain/N42/lib/commitment"
+	"github.com/n42blockchain/N42/lib/common/empty"
 	"github.com/n42blockchain/N42/lib/common/length"
 	"github.com/n42blockchain/N42/lib/etl"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -94,8 +97,10 @@ func (s *memBranchStore) Len() int {
 // is shared. The concurrent MPT context factory creates one per worker
 // via cloneWithTx.
 type mdbxBranchStore struct {
-	roTx  kv.Tx
-	table string
+	roTx       kv.Tx
+	table      string
+	historical bool
+	blockNum   uint64
 }
 
 func newMDBXBranchStore(table string) *mdbxBranchStore {
@@ -106,7 +111,11 @@ func (s *mdbxBranchStore) Get(prefix []byte) ([]byte, error) {
 	if s.roTx == nil {
 		return nil, nil
 	}
-	data, err := s.roTx.GetOne(s.table, prefix)
+	key := prefix
+	if s.historical {
+		key = historicalMPTBranchKey(s.blockNum, prefix)
+	}
+	data, err := s.roTx.GetOne(s.table, key)
 	if err != nil || data == nil {
 		return nil, err
 	}
@@ -126,7 +135,7 @@ func (s *mdbxBranchStore) cloneWithTx(tx kv.Tx) *mdbxBranchStore {
 	if s == nil {
 		return nil
 	}
-	return &mdbxBranchStore{roTx: tx, table: s.table}
+	return &mdbxBranchStore{roTx: tx, table: s.table, historical: s.historical, blockNum: s.blockNum}
 }
 
 // --- PlainState reader ---
@@ -137,6 +146,11 @@ func (s *mdbxBranchStore) cloneWithTx(tx kv.Tx) *mdbxBranchStore {
 // use, construct one reader per goroutine via Clone(newTx).
 type PlainStateMPTReader struct {
 	tx kv.Tx
+}
+
+type mptStateReader interface {
+	ReadAccountData(types.Address) (*account.StateAccount, error)
+	ReadAccountStorage(types.Address, types.Hash) ([]byte, error)
 }
 
 func NewPlainStateMPTReader(tx kv.Tx) *PlainStateMPTReader {
@@ -207,8 +221,35 @@ func (r *PlainStateMPTReader) ReadAllStorage(addr types.Address) (map[types.Hash
 	return result, nil
 }
 
+type StateReaderMPTReader struct {
+	reader state.StateReader
+}
+
+func NewStateReaderMPTReader(reader state.StateReader) *StateReaderMPTReader {
+	return &StateReaderMPTReader{reader: reader}
+}
+
+func (r *StateReaderMPTReader) ReadAccountData(addr types.Address) (*account.StateAccount, error) {
+	if r == nil || r.reader == nil {
+		return nil, nil
+	}
+	return r.reader.ReadAccountData(addr)
+}
+
+func (r *StateReaderMPTReader) ReadAccountStorage(addr types.Address, slot types.Hash) ([]byte, error) {
+	if r == nil || r.reader == nil {
+		return nil, nil
+	}
+	return r.reader.ReadAccountStorage(addr, &slot)
+}
 
 // --- Persistence helpers ---
+
+const (
+	historicalMPTRootPrefix      = "root:"
+	historicalMPTTrieStatePrefix = "trie_state:"
+	historicalMPTBranchPrefix    = "hist_branch:"
+)
 
 func WriteMPTRoot(tx kv.RwTx, root types.Hash) error {
 	return tx.Put(modules.MPTRoot, []byte("root"), root[:])
@@ -251,6 +292,61 @@ func ReadMPTTrieState(tx kv.Tx) (blockNum uint64, trieState []byte, err error) {
 	trieState = make([]byte, stateLen)
 	copy(trieState, data[12:12+stateLen])
 	return blockNum, trieState, nil
+}
+
+func historicalMPTRootKey(blockNum uint64) []byte {
+	key := make([]byte, len(historicalMPTRootPrefix)+8)
+	copy(key, historicalMPTRootPrefix)
+	binary.BigEndian.PutUint64(key[len(historicalMPTRootPrefix):], blockNum)
+	return key
+}
+
+func historicalMPTTrieStateKey(blockNum uint64) []byte {
+	key := make([]byte, len(historicalMPTTrieStatePrefix)+8)
+	copy(key, historicalMPTTrieStatePrefix)
+	binary.BigEndian.PutUint64(key[len(historicalMPTTrieStatePrefix):], blockNum)
+	return key
+}
+
+func historicalMPTBranchKey(blockNum uint64, prefix []byte) []byte {
+	key := make([]byte, len(historicalMPTBranchPrefix)+8+len(prefix))
+	copy(key, historicalMPTBranchPrefix)
+	binary.BigEndian.PutUint64(key[len(historicalMPTBranchPrefix):], blockNum)
+	copy(key[len(historicalMPTBranchPrefix)+8:], prefix)
+	return key
+}
+
+func WriteHistoricalMPTRoot(tx kv.RwTx, blockNum uint64, root types.Hash) error {
+	return tx.Put(modules.MPTRoot, historicalMPTRootKey(blockNum), root[:])
+}
+
+func ReadHistoricalMPTRoot(tx kv.Tx, blockNum uint64) (types.Hash, error) {
+	data, err := tx.GetOne(modules.MPTRoot, historicalMPTRootKey(blockNum))
+	if err != nil {
+		return types.Hash{}, err
+	}
+	if len(data) != 32 {
+		return types.Hash{}, nil
+	}
+	var root types.Hash
+	copy(root[:], data[:32])
+	return root, nil
+}
+
+func WriteHistoricalMPTTrieState(tx kv.RwTx, blockNum uint64, trieState []byte) error {
+	cp := make([]byte, len(trieState))
+	copy(cp, trieState)
+	return tx.Put(modules.MPTRoot, historicalMPTTrieStateKey(blockNum), cp)
+}
+
+func ReadHistoricalMPTTrieState(tx kv.Tx, blockNum uint64) ([]byte, error) {
+	data, err := tx.GetOne(modules.MPTRoot, historicalMPTTrieStateKey(blockNum))
+	if err != nil || data == nil {
+		return nil, err
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	return cp, nil
 }
 
 // --- Bulk-rebuild resume checkpoint ---
@@ -316,7 +412,7 @@ func DeleteBulkCheckpoint(tx kv.RwTx) error {
 type mptContext struct {
 	mem       *memBranchStore
 	persist   *mdbxBranchStore
-	reader    *PlainStateMPTReader
+	reader    mptStateReader
 	collector *etl.Collector // non-nil only in concurrent-worker mode
 }
 
@@ -419,6 +515,13 @@ func NewPersistentMPTRootComputer() *MPTRootComputer {
 	return newMPTRootComputer(persist)
 }
 
+func NewHistoricalMPTRootComputer(blockNum uint64) *MPTRootComputer {
+	persist := newMDBXBranchStore(modules.MPTBranch)
+	persist.historical = true
+	persist.blockNum = blockNum
+	return newMPTRootComputer(persist)
+}
+
 func newMPTRootComputer(persist *mdbxBranchStore) *MPTRootComputer {
 	mem := newMemBranchStore()
 	ctx := &mptContext{mem: mem, persist: persist}
@@ -426,7 +529,7 @@ func newMPTRootComputer(persist *mdbxBranchStore) *MPTRootComputer {
 		mem:     mem,
 		persist: persist,
 		ctx:     ctx,
-		trie: libcommit.NewHexPatriciaHashed(int16(length.Addr), ctx),
+		trie:    libcommit.NewHexPatriciaHashed(int16(length.Addr), ctx),
 	}
 	// Reuse a single keccak hasher across calls (closure captures it).
 	m.hasher = makeSharedHasher()
@@ -446,7 +549,7 @@ func makeSharedHasher() func([]byte) []byte {
 	return libcommit.KeyToHexNibbleHash
 }
 
-func (m *MPTRootComputer) SetStateReader(r *PlainStateMPTReader) {
+func (m *MPTRootComputer) SetStateReader(r mptStateReader) {
 	m.ctx.reader = r
 }
 
@@ -462,6 +565,20 @@ func (m *MPTRootComputer) Trie() *libcommit.HexPatriciaHashed {
 
 func (m *MPTRootComputer) BranchCount() int {
 	return m.mem.Len()
+}
+
+func (m *MPTRootComputer) branchBytes(historical bool, blockNum uint64) int {
+	m.mem.mu.RLock()
+	defer m.mem.mu.RUnlock()
+	total := 0
+	for k, v := range m.mem.data {
+		keyLen := len(k)
+		if historical {
+			keyLen = len(historicalMPTBranchKey(blockNum, []byte(k)))
+		}
+		total += keyLen + len(v)
+	}
+	return total
 }
 
 func (m *MPTRootComputer) ResetTrie() {
@@ -498,6 +615,28 @@ func (m *MPTRootComputer) FlushBranches(tx kv.RwTx) error {
 	return nil
 }
 
+func (m *MPTRootComputer) FlushHistoricalBranches(tx kv.RwTx, blockNum uint64) error {
+	keys := make([]string, 0, len(m.mem.data))
+	for k := range m.mem.data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := m.mem.data[k]
+		key := historicalMPTBranchKey(blockNum, []byte(k))
+		if len(v) == 0 {
+			if err := tx.Delete(modules.MPTBranch, key); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := tx.Put(modules.MPTBranch, key, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *MPTRootComputer) EncodeTrieState() ([]byte, error) {
 	return m.trie.EncodeCurrentState(nil)
 }
@@ -510,8 +649,62 @@ func (m *MPTRootComputer) RestoreTrieState(trieState []byte) error {
 }
 
 func (m *MPTRootComputer) SaveCheckpoint(tx kv.RwTx, blockNum uint64, root types.Hash) error {
+	if ParisHistoryEnabled() {
+		totalStart := time.Now()
+		// Zeth 会用 parent block 的 stateRoot 校验 eth_getProof；这里从 PlainState
+		// 重建完整 Ethereum MPT，保证 RPC header root 和 proof 使用同一棵 trie。
+		rebuildStart := time.Now()
+		rebuilt, rebuiltRoot, trieState, err := rebuildMPTFromPlainState(tx)
+		if err != nil {
+			return fmt.Errorf("rebuild historical mpt: %w", err)
+		}
+		rebuildElapsed := time.Since(rebuildStart)
+		branchNodes := rebuilt.BranchCount()
+		branchBytes := rebuilt.branchBytes(false, blockNum)
+		historicalBranchBytes := rebuilt.branchBytes(true, blockNum)
+
+		persistStart := time.Now()
+		if err := rebuilt.FlushBranches(tx); err != nil {
+			return fmt.Errorf("flush rebuilt branches: %w", err)
+		}
+		if err := WriteMPTRoot(tx, rebuiltRoot); err != nil {
+			return fmt.Errorf("write root: %w", err)
+		}
+		if err := WriteMPTTrieState(tx, blockNum, trieState); err != nil {
+			return fmt.Errorf("write trie state: %w", err)
+		}
+		if err := WriteHistoricalMPTRoot(tx, blockNum, rebuiltRoot); err != nil {
+			return fmt.Errorf("write historical root: %w", err)
+		}
+		if err := WriteHistoricalMPTTrieState(tx, blockNum, trieState); err != nil {
+			return fmt.Errorf("write historical trie state: %w", err)
+		}
+		if err := rebuilt.FlushHistoricalBranches(tx, blockNum); err != nil {
+			return fmt.Errorf("flush historical branches: %w", err)
+		}
+		persistElapsed := time.Since(persistStart)
+
+		// 论文实验指标：记录historical MPT从PlainState重建和持久化的成本，字节为key+value的近似口径。
+		log.Info("[N42_ZK_METRIC] historical_mpt_rebuild",
+			"block", blockNum,
+			"root", rebuiltRoot.Hex(),
+			"rebuild_ms", float64(rebuildElapsed.Microseconds())/1000.0,
+			"persist_ms", float64(persistElapsed.Microseconds())/1000.0,
+			"total_ms", float64(time.Since(totalStart).Microseconds())/1000.0,
+			"branch_nodes", branchNodes,
+			"branch_bytes_est", branchBytes,
+			"historical_branch_bytes_est", historicalBranchBytes,
+			"trie_state_bytes", len(trieState),
+			"history_bytes_est", historicalBranchBytes+len(trieState)+32,
+		)
+		return nil
+	}
+
 	if err := m.FlushBranches(tx); err != nil {
 		return fmt.Errorf("flush branches: %w", err)
+	}
+	if rootBytes, err := m.trie.RootHash(); err == nil && len(rootBytes) >= 32 {
+		copy(root[:], rootBytes[:32])
 	}
 	if err := WriteMPTRoot(tx, root); err != nil {
 		return fmt.Errorf("write root: %w", err)
@@ -524,6 +717,92 @@ func (m *MPTRootComputer) SaveCheckpoint(tx kv.RwTx, blockNum uint64, root types
 		return fmt.Errorf("write trie state: %w", err)
 	}
 	return nil
+}
+
+func rebuildMPTFromPlainState(tx kv.Tx) (*MPTRootComputer, types.Hash, []byte, error) {
+	accounts, err := readAllPlainAccounts(tx)
+	if err != nil {
+		return nil, types.Hash{}, nil, err
+	}
+	storage, err := readAllPlainStorage(tx)
+	if err != nil {
+		return nil, types.Hash{}, nil, err
+	}
+
+	rebuilt := NewMPTRootComputer()
+	rebuilt.SetStateReader(NewPlainStateMPTReader(tx))
+	root, err := rebuilt.ComputeRoot(accounts, storage)
+	if err != nil {
+		return nil, types.Hash{}, nil, err
+	}
+	trieState, err := rebuilt.EncodeTrieState()
+	if err != nil {
+		return nil, types.Hash{}, nil, err
+	}
+	return rebuilt, root, trieState, nil
+}
+
+func readAllPlainAccounts(tx kv.Tx) (map[types.Address]*account.StateAccount, error) {
+	c, err := tx.Cursor(modules.Account)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	accounts := make(map[types.Address]*account.StateAccount)
+	for k, v, err := c.First(); k != nil || err != nil; k, v, err = c.Next() {
+		if err != nil {
+			return nil, err
+		}
+		if len(k) != types.AddressLength {
+			return nil, fmt.Errorf("invalid Paris account key length %d", len(k))
+		}
+		var addr types.Address
+		copy(addr[:], k)
+		acct := account.NewAccount()
+		if err := acct.DecodeForStorage(v); err != nil {
+			return nil, err
+		}
+		if acct.CodeHash == (types.Hash{}) {
+			acct.CodeHash = empty.CodeHash
+		}
+		accounts[addr] = &acct
+	}
+	return accounts, nil
+}
+
+func readAllPlainStorage(tx kv.Tx) (map[types.Address]map[types.Hash]*uint256.Int, error) {
+	c, err := tx.Cursor(modules.Storage)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	storage := make(map[types.Address]map[types.Hash]*uint256.Int)
+	for k, v, err := c.First(); k != nil || err != nil; k, v, err = c.Next() {
+		if err != nil {
+			return nil, err
+		}
+		if len(k) != types.AddressLength+types.HashLength || len(v) > 32 {
+			return nil, fmt.Errorf("invalid Paris storage row lengths %d/%d", len(k), len(v))
+		}
+		val := new(uint256.Int)
+		if len(v) > 0 {
+			val.SetBytes(v)
+		}
+		if val.IsZero() {
+			continue
+		}
+		var addr types.Address
+		var slot types.Hash
+		copy(addr[:], k[:types.AddressLength])
+		copy(slot[:], k[types.AddressLength:])
+		if storage[addr] == nil {
+			storage[addr] = make(map[types.Hash]*uint256.Int)
+		}
+		storage[addr][slot] = val
+	}
+	return storage, nil
 }
 
 // --- ComputeRoot using Erigon's Process() API ---
@@ -592,3 +871,25 @@ func (m *MPTRootComputer) ComputeRoot(
 	return h, nil
 }
 
+// ParisPlainState enumerates the same small private chain used for the full MPT rebuild.
+func ParisPlainState(tx kv.Tx) (map[types.Address]*account.StateAccount, map[types.Address]map[types.Hash]*uint256.Int, error) {
+	a, e := readAllPlainAccounts(tx)
+	if e != nil {
+		return nil, nil, e
+	}
+	s, e := readAllPlainStorage(tx)
+	return a, s, e
+}
+
+// PlainRoot is read-only. No unverified state is installed in a live trie.
+func PlainRoot(tx kv.Tx) (types.Hash, error) {
+	_, root, _, e := rebuildMPTFromPlainState(tx)
+	return root, e
+}
+
+// Only the dedicated single-chain zkdev executable opts into historical
+// rebuilds. Environment variables alone must never alter normal node writes.
+var parisHistory atomic.Bool
+
+func EnableParisHistory()       { parisHistory.Store(true) }
+func ParisHistoryEnabled() bool { return parisHistory.Load() }

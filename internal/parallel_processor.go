@@ -226,6 +226,9 @@ type parallelRun struct {
 // ProcessParallel executes a block's transactions with Block-STM (strict:
 // any transaction failure fails the block) and finalizes it.
 func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockState, stateReader state.StateReader, stateWriter state.WriterWithChangeSets, blockHashFunc func(n uint64) types.Hash) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
+	if devAudit.Load() != nil {
+		defer enterExecution(b.Hash(), "parallel")()
+	}
 	txs := b.Transactions()
 	if len(txs) <= 4 {
 		return p.Process(b, ibs, stateReader, stateWriter, blockHashFunc)
@@ -772,6 +775,9 @@ func parallelApplyTx(
 	txContext := NewEVMTxContext(&msg)
 	evm.Reset(txContext, ibs)
 
+	if devAudit.Load() != nil {
+		enterExecution(header.Hash(), "tx")
+	}
 	result, err := ApplyMessageWithFeeSink(evm, &msg, gp, true, false, sink)
 	if err != nil {
 		return nil, 0, nil, err

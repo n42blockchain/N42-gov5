@@ -428,6 +428,9 @@ func (bc *BlockChain) SetVerkleCommitment(c *commitment.VerkleCommitment) {
 func (bc *BlockChain) SetMPTRootComputer(rc *commitment.MPTRootComputer) {
 	bc.mptRootComputer = rc
 	bc.mptEnabled = true
+	if commitment.ParisHistoryEnabled() {
+		bc.SetStateProofProvider(NewEthereumMPTStateProofProvider(rc))
+	}
 	log.Info("MPT state commitment enabled (Ethereum-compatible, HexPatriciaHashed)")
 }
 
@@ -2171,6 +2174,9 @@ func (bc *BlockChain) ReorgNeeded(current block.IBlock, header block.IBlock) boo
 
 // SetHead resets the canonical head to a specific block number.
 func (bc *BlockChain) SetHead(head uint64) error {
+	if bc.strictParis {
+		return errZKProofRequired
+	}
 	newHeadBlock, err := bc.GetBlockByNumber(uint256.NewInt(head))
 	if err != nil {
 		return err
@@ -2186,6 +2192,9 @@ func (bc *BlockChain) SetHead(head uint64) error {
 // AddFutureBlock queues a block for future processing if it is within the allowed window.
 // PoS blocks (difficulty == 0) are never queued.
 func (bc *BlockChain) AddFutureBlock(blk block.IBlock) error {
+	if bc.strictParis {
+		return errZKProofRequired
+	}
 	max := uint64(time.Now().Unix() + maxTimeFutureBlocks)
 	if blk.Time() > max {
 		return fmt.Errorf("future block timestamp %v > allowed %v", blk.Time(), max)
@@ -2261,6 +2270,9 @@ func (bc *BlockChain) InsertChainAuthorized(chain []block.IBlock) (int, error) {
 }
 
 func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (int, error) {
+	if bc.strictParis {
+		return 0, errZKProofRequired
+	}
 	if bc.insertStopped() {
 		return 0, nil
 	}
@@ -2499,6 +2511,9 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 				return it.index, errZKProofRequired
 			}
 			// Not required — fall through to EVM execution.
+			if devAudit.Load() != nil {
+				enterExecution(blk.Hash(), "fallback")
+			}
 		} else if bc.zkRequireProof {
 			// No proof present but required.
 			log.Warn("Block rejected: ZK proof required but not provided", "number", blk.Number64(), "hash", blk.Hash())

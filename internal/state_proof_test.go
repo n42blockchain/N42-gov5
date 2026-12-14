@@ -6,9 +6,13 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/ethmpt"
 	"github.com/n42blockchain/N42/lib/jmt"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
@@ -101,6 +105,58 @@ func TestJMTStateProofProviderStorageHashMatchesCurrentQueryTupleScheme(t *testi
 	want := crypto.Keccak256Hash(expectedData)
 	if got != want {
 		t.Fatalf("unexpected storage hash: got %s want %s", got, want)
+	}
+}
+
+func TestEthereumMPTStateProofProviderAccountProofLatest(t *testing.T) {
+	db := memdb.NewTestDB(t)
+	tx := memdb.BeginRw(t, db)
+	defer tx.Rollback()
+
+	var addr types.Address
+	addr[19] = 0x42
+	acct := account.NewAccount()
+	acct.Initialised = true
+	acct.Nonce = 7
+	acct.Balance.SetUint64(12345)
+	if err := tx.Put(modules.Account, addr[:], acct.MarshalV2()); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	rc := commitment.NewMPTRootComputer()
+	rc.SetStateReader(commitment.NewPlainStateMPTReader(tx))
+	root, err := rc.ComputeRoot(map[types.Address]*account.StateAccount{addr: &acct}, nil)
+	if err != nil {
+		t.Fatalf("ComputeRoot: %v", err)
+	}
+
+	provider := NewEthereumMPTStateProofProvider(rc)
+	proofHex, err := provider.AccountProof(tx, addr, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber))
+	if err != nil {
+		t.Fatalf("AccountProof: %v", err)
+	}
+	if len(proofHex) == 0 {
+		t.Fatal("AccountProof returned no proof nodes")
+	}
+
+	proof, err := ethmpt.DecodeHexProof(proofHex)
+	if err != nil {
+		t.Fatalf("DecodeHexProof: %v", err)
+	}
+	accountRLP, err := ethmpt.VerifyAccountProof(root, addr, proof)
+	if err != nil {
+		t.Fatalf("VerifyAccountProof: %v", err)
+	}
+	decoded, err := ethmpt.DecodeStateAccount(accountRLP)
+	if err != nil {
+		t.Fatalf("DecodeStateAccount: %v", err)
+	}
+	if decoded.Nonce != acct.Nonce || decoded.Balance.Cmp(&acct.Balance) != 0 {
+		t.Fatalf("decoded account mismatch: nonce=%d balance=%s", decoded.Nonce, decoded.Balance)
+	}
+
+	if _, err := provider.AccountProof(tx, addr, jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.BlockNumber(1))); !errors.Is(err, ErrHistoricalMPTProofNotImplemented) {
+		t.Fatalf("expected historical proof error, got %v", err)
 	}
 }
 

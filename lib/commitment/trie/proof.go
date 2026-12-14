@@ -3,6 +3,8 @@ package trie
 import (
 	"bytes"
 	"errors"
+
+	"golang.org/x/crypto/sha3"
 )
 
 // Prove walks the trie along the nibble path of `key` and returns
@@ -30,10 +32,64 @@ func (t *Trie) Prove(key []byte, fromLevel int, storage bool) ([][]byte, error) 
 	if t == nil {
 		return nil, errors.New("Prove: nil trie")
 	}
+	var lastError error
+	for _, root := range t.proofRoots() {
+		proof, err := proveRoot(root, key, fromLevel, storage)
+		if err != nil {
+			lastError = err
+			continue
+		}
+		if fromLevel == 0 && len(t.rootHash) > 0 && len(proof) > 0 {
+			hasher := sha3.NewLegacyKeccak256()
+			hasher.Write(proof[0])
+			if !bytes.Equal(hasher.Sum(nil), t.rootHash) {
+				lastError = errors.New("Prove: witness proof root mismatch")
+				continue
+			}
+		}
+		return proof, nil
+	}
+	return nil, lastError
+}
+
+func (t *Trie) ProveStorage(accountKey, storageKey []byte) ([][]byte, error) {
+	if t == nil {
+		return nil, errors.New("ProveStorage: nil trie")
+	}
+	lastError := errors.New("ProveStorage: account path not expanded")
+	for _, root := range t.proofRoots() {
+		node, status := lookup(root, bytesToNibbles(accountKey))
+		if status == lookupAbsent {
+			return nil, nil
+		}
+		accountNode, ok := node.(*AccountNode)
+		if status != lookupPresent || !ok {
+			continue
+		}
+		if accountNode.Account.Root == EmptyRoot {
+			return nil, nil
+		}
+		if accountNode.Storage == nil {
+			lastError = errors.New("ProveStorage: nonempty storage trie missing")
+			continue
+		}
+		storageTrie := NewInMemoryTrie(accountNode.Storage)
+		storageTrie.SetRootHash(accountNode.Account.Root[:])
+		proof, err := storageTrie.Prove(storageKey, 0, false)
+		if err != nil {
+			lastError = err
+			continue
+		}
+		return proof, nil
+	}
+	return nil, lastError
+}
+
+func proveRoot(root Node, key []byte, fromLevel int, storage bool) ([][]byte, error) {
 	nibKey := keybytesToHex(key)
 	proof := make([][]byte, 0, 16)
 
-	var tn Node = t.Root
+	var tn Node = root
 	if tn == nil {
 		// Witness trie may be empty if the requested key was never
 		// touched. Caller decides whether that's an error.

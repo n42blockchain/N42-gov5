@@ -155,6 +155,8 @@ const (
 // =============================================================================
 
 type BlockChain struct {
+	strictParis bool
+
 	// badSiblings: blocks this process failed to validate (see markBadSibling).
 	badSiblingsMu sync.RWMutex
 	badSiblings   map[types.Hash]struct{}

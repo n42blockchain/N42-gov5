@@ -41,9 +41,13 @@ import (
 // Faker is a testing consensus engine that accepts all blocks as valid.
 // It is useful for testing purposes where consensus validation should be bypassed.
 type Faker struct {
+	parisDev      bool
 	sealMu        sync.Mutex // Prevent concurrent sealing
 	lastSealedNum uint64     // Last sealed block number (prevent duplicate blocks)
 }
+
+// NewParisDevFaker seals the native body commitments in the isolated Paris profile.
+func NewParisDevFaker() consensus.Engine { return &Faker{parisDev: true} }
 
 // NewFaker creates a new Faker consensus engine.
 func NewFaker() consensus.Engine {
@@ -104,6 +108,14 @@ func (f *Faker) Finalize(chain consensus.ChainHeaderReader, header block.IHeader
 }
 
 func (f *Faker) FinalizeAndAssemble(chain consensus.ChainHeaderReader, header block.IHeader, ibs *state.IntraBlockState, txs []*transaction.Transaction, uncles []block.IHeader, receipts []*block.Receipt) (block.IBlock, []*block.Reward, map[types.Address]*uint256.Int, error) {
+	if f.parisDev {
+		h := block.CopyHeader(header.(*block.Header))
+		h.ResetHashCache()
+		h.Bloom = block.CreateBloom(receipts)
+		h.TxHash = block.TxRootAt(txs, h.Time)
+		h.ReceiptHash = block.EthereumReceiptRoot(receipts, true)
+		return block.NewBlock(h, txs), nil, nil, nil
+	}
 	return block.NewBlock(header, txs), nil, nil, nil
 }
 

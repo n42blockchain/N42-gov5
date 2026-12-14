@@ -57,6 +57,9 @@ import (
 
 // WriteBlockWithoutState persists a block without writing its state.
 func (bc *BlockChain) WriteBlockWithoutState(blk block.IBlock) error {
+	if bc.strictParis {
+		return errZKProofRequired
+	}
 	if bc.insertStopped() {
 		return errInsertionInterrupted
 	}
@@ -100,6 +103,9 @@ func (bc *BlockChain) writeBlockWithTd(blk block.IBlock, td *uint256.Int) error 
 
 // WriteBlockWithState writes a block, its receipts, and state to the database (public API).
 func (bc *BlockChain) WriteBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs interface{}, nopay map[types.Address]*uint256.Int) error {
+	if bc.strictParis {
+		return errZKProofRequired
+	}
 	bc.lock.Lock()
 	defer bc.lock.Unlock()
 

@@ -1443,6 +1443,7 @@ func (hph *HexPatriciaHashed) witnessCreateAccountNode(c *cell, depth int16, has
 		account.Root = trie.EmptyRoot
 		accountNode = &trie.AccountNode{Account: account, Storage: nil, RootCorrect: true, Code: code, CodeSize: -1}
 	} else {
+		account.Root = types.BytesToHash(storageRootHash)
 		accountNode = &trie.AccountNode{Account: account, Storage: trie.NewHashNode(types.BytesToHash(storageRootHash)), RootCorrect: true, Code: code, CodeSize: -1}
 	}
 	return accountNode, nil

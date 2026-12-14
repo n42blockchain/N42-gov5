@@ -9,15 +9,20 @@
 package internal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	libcommit "github.com/n42blockchain/N42/lib/commitment"
+	committrie "github.com/n42blockchain/N42/lib/commitment/trie"
+	"github.com/n42blockchain/N42/lib/ethmpt"
 	"github.com/n42blockchain/N42/lib/jmt"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -189,6 +194,10 @@ type StateProofProvider interface {
 // ErrCanonicalStateProofNotImplemented marks a fail-closed canonical MPT proof
 // path that has been wired conceptually but not implemented yet.
 var ErrCanonicalStateProofNotImplemented = errors.New("canonical Ethereum MPT state proof provider not implemented")
+
+// ErrHistoricalMPTProofNotImplemented marks the remaining gap for canonical
+// MPT proofs at explicit historical block numbers or hashes.
+var ErrHistoricalMPTProofNotImplemented = errors.New("historical canonical Ethereum MPT state proof provider not implemented")
 
 // DefaultStateProofDescriptor returns the fallback descriptor when no trie-backed
 // proof provider is wired. This matches the existing hash-anchor placeholder path.
@@ -401,14 +410,18 @@ func jmtRootAtHeight(tx kv.Tx, height uint64) (types.Hash, error) {
 }
 
 // EthereumMPTStateProofProvider generates canonical EIP-1186 Merkle proofs
-// using CalcTrieRoot (erigon2.7 FlatDBTrieLoader) + ProofRetainer.
-//
-// Requires HashedAccounts, HashedStorage, TrieOfAccounts, TrieOfStorage tables
-// to be populated (via replay --tree trie or rebuild-trie).
-type EthereumMPTStateProofProvider struct{}
+// from the live HexPatriciaHashed MPT commitment.
+type EthereumMPTStateProofProvider struct {
+	mu           sync.Mutex
+	rootComputer *commitment.MPTRootComputer
+}
 
-func NewEthereumMPTStateProofProvider() *EthereumMPTStateProofProvider {
-	return &EthereumMPTStateProofProvider{}
+func NewEthereumMPTStateProofProvider(rootComputer ...*commitment.MPTRootComputer) *EthereumMPTStateProofProvider {
+	var rc *commitment.MPTRootComputer
+	if len(rootComputer) > 0 {
+		rc = rootComputer[0]
+	}
+	return &EthereumMPTStateProofProvider{rootComputer: rc}
 }
 
 func (*EthereumMPTStateProofProvider) Descriptor() StateProofDescriptor {
@@ -422,16 +435,215 @@ func (*EthereumMPTStateProofProvider) Descriptor() StateProofDescriptor {
 }
 
 // AccountProof generates a canonical Ethereum MPT proof for an account.
-func (*EthereumMPTStateProofProvider) AccountProof(_ kv.Tx, _ types.Address, _ jsonrpc.BlockNumberOrHash) ([]string, error) {
-	return nil, ErrCanonicalStateProofNotImplemented
+func (p *EthereumMPTStateProofProvider) AccountProof(tx kv.Tx, address types.Address, blockNrOrHash jsonrpc.BlockNumberOrHash) ([]string, error) {
+	res, err := p.proof(tx, address, nil, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+	return encodeMPTProofNodes(res.accountProof), nil
 }
 
 // StorageProof generates a canonical MPT proof for a storage slot.
-func (*EthereumMPTStateProofProvider) StorageProof(_ kv.Tx, _ types.Address, _ types.Hash, _ jsonrpc.BlockNumberOrHash) ([]string, error) {
-	return nil, ErrCanonicalStateProofNotImplemented
+func (p *EthereumMPTStateProofProvider) StorageProof(tx kv.Tx, address types.Address, slot types.Hash, blockNrOrHash jsonrpc.BlockNumberOrHash) ([]string, error) {
+	res, err := p.proof(tx, address, []types.Hash{slot}, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+	return encodeMPTProofNodes(res.storageProofs[slot]), nil
 }
 
 // StorageHash computes the canonical storage root for an account.
-func (*EthereumMPTStateProofProvider) StorageHash(_ kv.Tx, _ types.Address, _ []types.Hash, _ []*uint256.Int, _ jsonrpc.BlockNumberOrHash) (types.Hash, error) {
-	return types.Hash{}, ErrCanonicalStateProofNotImplemented
+func (p *EthereumMPTStateProofProvider) StorageHash(tx kv.Tx, address types.Address, slots []types.Hash, _ []*uint256.Int, blockNrOrHash jsonrpc.BlockNumberOrHash) (types.Hash, error) {
+	res, err := p.proof(tx, address, slots, blockNrOrHash)
+	if err != nil {
+		return types.Hash{}, err
+	}
+	return res.storageHash, nil
+}
+
+type ethereumMPTProof struct {
+	accountProof  [][]byte
+	storageHash   types.Hash
+	storageProofs map[types.Hash][][]byte
+}
+
+func (p *EthereumMPTStateProofProvider) proof(tx kv.Tx, address types.Address, slots []types.Hash, blockNrOrHash jsonrpc.BlockNumberOrHash) (*ethereumMPTProof, error) {
+	if p == nil || p.rootComputer == nil {
+		return nil, ErrCanonicalStateProofNotImplemented
+	}
+	if tx == nil {
+		return nil, errors.New("canonical Ethereum MPT state proof requires a database transaction")
+	}
+	target, err := resolveMPTProofTarget(tx, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+
+	// A Paris checkpoint is built in a separate trie. The live computer may
+	// be empty after restart or stale after an import. Pin latest to this read tx.
+	if commitment.ParisHistoryEnabled() && !target.historical {
+		n := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
+		if n == nil {
+			return nil, errors.New("missing Paris head")
+		}
+		target = mptProofTarget{blockNum: *n, historical: true}
+	}
+	var checkpoint types.Hash
+	rootComputer := p.rootComputer
+	if target.historical {
+		trieState, err := commitment.ReadHistoricalMPTTrieState(tx, target.blockNum)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read MPT history for block %d: %v", ErrHistoricalMPTProofNotImplemented, target.blockNum, err)
+		}
+		if len(trieState) == 0 {
+			return nil, fmt.Errorf("%w: missing MPT history for block %d; set N42_MPT_HISTORY_PROOFS=1 and rebuild this data dir", ErrHistoricalMPTProofNotImplemented, target.blockNum)
+		}
+
+		checkpoint, err = commitment.ReadHistoricalMPTRoot(tx, target.blockNum)
+		if err != nil {
+			return nil, err
+		}
+		header := rawdb.ReadHeaderByNumber(tx, target.blockNum)
+		if header == nil || checkpoint == (types.Hash{}) || checkpoint != header.Root {
+			return nil, errors.New("historical MPT root differs from canonical header")
+		}
+		if id, ok := blockNrOrHash.Hash(); ok && id != header.Hash() {
+			return nil, errors.New("noncanonical MPT proof target")
+		}
+
+		// Zeth 证明 block N 时会请求 parent block N-1 的 pre-state proof。
+		// 这里恢复对应高度的 trie，并用 StateAt 读取该高度的账户/storage。
+		rootComputer = commitment.NewHistoricalMPTRootComputer(target.blockNum)
+		rootComputer.SetReadTx(tx)
+		rootComputer.SetStateReader(commitment.NewStateReaderMPTReader(state.NewPlainState(tx, target.blockNum+1)))
+		if err := rootComputer.RestoreTrieState(trieState); err != nil {
+			return nil, fmt.Errorf("restore historical MPT trie state for block %d: %w", target.blockNum, err)
+		}
+	} else {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		rootComputer.SetReadTx(tx)
+		rootComputer.SetStateReader(commitment.NewPlainStateMPTReader(tx))
+	}
+
+	updates := libcommit.NewUpdates(libcommit.ModeDirect, "", libcommit.KeyToHexNibbleHash)
+	defer updates.Close()
+	updates.TouchPlainKey(string(address[:]), nil, updates.TouchAccount)
+	for _, slot := range slots {
+		var key [52]byte
+		copy(key[:20], address[:])
+		copy(key[20:], slot[:])
+		updates.TouchPlainKey(string(key[:]), nil, updates.TouchStorage)
+	}
+
+	witnessTrie, _, err := rootComputer.Trie().GenerateWitness(context.Background(), updates, nil, "eth-getProof")
+	if err != nil {
+		return nil, fmt.Errorf("generate MPT witness: %w", err)
+	}
+	if witnessTrie == nil {
+		return nil, errors.New("generate MPT witness: empty witness trie")
+	}
+
+	hashedAddr, err := compactHashedKey(address[:])
+	if err != nil {
+		return nil, err
+	}
+	accountProof, err := witnessTrie.Prove(hashedAddr, 0, false)
+	if err != nil {
+		return nil, fmt.Errorf("prove account: %w", err)
+	}
+
+	storageHash := committrie.EmptyRoot
+	accountNode, found := witnessTrie.GetAccount(hashedAddr)
+	if found && accountNode != nil {
+		storageHash = accountNode.Account.Root
+	}
+
+	if target.historical {
+		leaf, err := ethmpt.VerifyAccountProof(checkpoint, address, accountProof)
+		if err != nil {
+			return nil, fmt.Errorf("verify historical account: %w", err)
+		}
+		if len(leaf) > 0 {
+			account, err := ethmpt.DecodeStateAccount(leaf)
+			if err != nil {
+				return nil, err
+			}
+			if account.StorageRoot != storageHash {
+				return nil, errors.New("inconsistent storage root")
+			}
+		} else if storageHash != committrie.EmptyRoot {
+			return nil, errors.New("storage on absent account")
+		}
+	}
+	storageProofs := make(map[types.Hash][][]byte, len(slots))
+	if storageHash != committrie.EmptyRoot {
+		for _, slot := range slots {
+			slotHash := crypto.Keccak256(slot[:])
+			proof, err := witnessTrie.ProveStorage(hashedAddr, slotHash)
+			if err != nil {
+				return nil, fmt.Errorf("prove storage slot %s: %w", slot, err)
+			}
+			if target.historical {
+				if _, err := ethmpt.VerifyStorageProof(storageHash, slot, proof); err != nil {
+					return nil, fmt.Errorf("verify historical storage: %w", err)
+				}
+			}
+			storageProofs[slot] = proof
+		}
+	} else {
+		for _, slot := range slots {
+			storageProofs[slot] = nil
+		}
+	}
+
+	return &ethereumMPTProof{
+		accountProof:  accountProof,
+		storageHash:   storageHash,
+		storageProofs: storageProofs,
+	}, nil
+}
+
+type mptProofTarget struct {
+	blockNum   uint64
+	historical bool
+}
+
+func resolveMPTProofTarget(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) (mptProofTarget, error) {
+	if blockNr, ok := blockNrOrHash.Number(); ok {
+		switch blockNr {
+		case jsonrpc.LatestBlockNumber, jsonrpc.PendingBlockNumber,
+			jsonrpc.SafeBlockNumber, jsonrpc.FinalizedBlockNumber:
+			return mptProofTarget{}, nil
+		default:
+			if blockNr < 0 {
+				return mptProofTarget{}, fmt.Errorf("unsupported MPT proof block number %d", blockNr)
+			}
+			return mptProofTarget{blockNum: uint64(blockNr), historical: true}, nil
+		}
+	}
+	if hash, ok := blockNrOrHash.Hash(); ok {
+		header, err := rawdb.ReadHeaderByHash(tx, hash)
+		if err != nil {
+			return mptProofTarget{}, err
+		}
+		if header == nil {
+			return mptProofTarget{}, fmt.Errorf("header not found for MPT proof block hash %s", hash)
+		}
+		return mptProofTarget{blockNum: header.Number.Uint64(), historical: true}, nil
+	}
+	return mptProofTarget{}, nil
+}
+
+func compactHashedKey(plainKey []byte) ([]byte, error) {
+	return libcommit.CompactKey(libcommit.KeyToHexNibbleHash(plainKey))
+}
+
+func encodeMPTProofNodes(proof [][]byte) []string {
+	nodes := make([]string, len(proof))
+	for i, node := range proof {
+		nodes[i] = hexutil.Encode(node)
+	}
+	return nodes
 }
