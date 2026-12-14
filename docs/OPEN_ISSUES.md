@@ -31,6 +31,26 @@ normal merge path with an independent review.
 `pin-candidate/lowered-lock-guard-3fc75ccb` is kept as a record only and is
 not built. A consensus-record checksum is a follow-up.
 
+## Legacy-path replay resume with TreeType mpt or bmt panics in the state root (2026-12-13, open)
+
+Reported by the independent review of 65459ced1 on 2026-12-13
+(`/data/n42-build/audit-notes/gov5-65459ced1-witness-review-duet-2026-12-13.md`,
+finding 6). On the test fixture, the legacy replay path (`engine_v2.go`, not
+Profile 1) with the default `TreeType: "mpt"`, and with `bmt`, panics in the
+state-root computation when a target is resumed from block 3 to block 6
+(`empty branch data read during unfold` for mpt, `bmt: missing node` for
+bmt). It happens with `--block-witness` on or off, and it reproduces on the
+parent commit `65459ced1^`, so 65459ced1 did not introduce it. `qmdb` is not
+affected, and Profile 1 uses qmdb.
+
+Blast radius: only resuming an interrupted or extended legacy-path replay
+with mpt or bmt. The reviewer did not trace the root cause and did not test
+on real data (fixtures of 6 to 140 blocks, transfers plus one contract
+creation).
+
+Done when: a legacy-path resume 3 -> 6 with `TreeType` mpt and bmt completes
+and matches an uninterrupted run, with a regression test.
+
 ## Parallel vs serial state root: the documented divergence was a test artifact (2026-12-13, verification open)
 
 `TestCoreTProcessParallelMatchesSequential` in
