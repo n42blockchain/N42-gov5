@@ -90,8 +90,21 @@ func (w *ParallelStateWriter) updateAccountData(address types.Address, original,
 		return nil
 	}
 	w.rw.RecordWrite(key, w.slab.encodeAccount(acc))
+	// A code clear (an EIP-7702 authorization to the zero address) leaves
+	// the account with the empty code hash and a nil code, and the
+	// IntraBlockState hands the writer no UpdateAccountCode for nil code:
+	// the account row alone carries it. The fold of the final writes sets
+	// only balance and nonce from that row, so record the clear as a code
+	// write or the old delegation survives it (and a later transaction
+	// reads the old code).
+	if original != nil && acc != nil && !account.IsEmptyCodeHash(original.CodeHash) && account.IsEmptyCodeHash(acc.CodeHash) {
+		_ = w.UpdateAccountCode(address, emptyCodeHash, nil)
+	}
 	return nil
 }
+
+// emptyCodeHash is keccak256 of no code.
+var emptyCodeHash = types.HexToHash("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
 
 // UpdateAccountCode records a code update.
 func (w *ParallelStateWriter) UpdateAccountCode(address types.Address, codeHash types.Hash, code []byte) error {
