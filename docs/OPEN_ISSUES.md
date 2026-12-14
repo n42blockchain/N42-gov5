@@ -620,3 +620,7 @@ TestOwnBlockPrep/plain (internal/own_block_prep_test.go:45) fails with "no
 ahead run adopted a preparation". It fails the same way with the
 serial-vs-parallel fixes reverted, so it is not caused by them. Fix the test
 or delete it.
+
+## Unguarded BuildParallel/BuildParallelFrames on pre-Cancun rules (2026-12-14)
+
+Unguarded BuildParallel/BuildParallelFrames on pre-Cancun rules: accepted on perf/g5-s2 only (perf genesis is Osaka); hard gate for any main port — the port must either guard the builders and fix the London-config tests, or refuse parallel build at startup on a chain whose config is pre-Cancun at the head.
