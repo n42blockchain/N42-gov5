@@ -81,6 +81,18 @@ that touches it. The current pin's data holds none: 0 of 6,733,137 accounts at h
 and rs's row count at the N7 bundle equals its live key count. This rule makes the check part of
 every cutover instead of a one-off.
 
+
+Amendment (2026-12-14, outside review of the gate): checking the sum alone can hide a missing row. For
+example, n42-rs counts a zero-value slot row in the dump as a slot although it is no leaf. So each n42-rs
+and n42-26 member's init must report, each separately:
+- accounts == the export's `accounts`;
+- slots == the export's `storage_slots`;
+- accounts + slots == `qmdb_live_leaves`.
+n42-rs's and n42-26's numbers must also equal each other. Any mismatch stops the cutover. At the N7 cell all
+of these held: 6,755,988 accounts, 24,587 slots, 6,780,575 live leaves, on both n42-rs and n42-26.
+gov5's export never writes a zero-value slot row. The plain writer deletes a zero slot
+(`PlainStateWriter.WriteAccountStorage`), and the export authenticates every slot row against a live QMDB
+leaf (`VerifyExportValue` in `internal/snapshotjoin/jsonl.go`), which a zero slot does not have.
 ## R5. Starting a rebuilt validator (2026-12-14, perf coordinator ruling, all three clients)
 
 A rebuilt validator is started only after its old instance is stopped. Its vote floor is the highest
