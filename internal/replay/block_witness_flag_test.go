@@ -8,7 +8,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -287,4 +290,100 @@ func TestApplyBlockWitnessFlag(t *testing.T) {
 	require.Empty(t, get())
 	require.False(t, apply(true), "no key: unknown, no warning")
 	require.Equal(t, []byte{1}, get())
+}
+
+const witnessFlagWarnMsg = "resuming with a different --block-witness value"
+
+// countWitnessFlagWarns counts the mismatch warnings in the target's replay.log.
+func countWitnessFlagWarns(t *testing.T, dst string) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dst, "replay.log"))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	require.NoError(t, err)
+	return strings.Count(string(b), witnessFlagWarnMsg)
+}
+
+func deleteWitnessFlag(t *testing.T, chaindata string) {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).Path(chaindata).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		return tx.Delete(modules.QMDBMeta, blockWitnessFlagKey)
+	}))
+}
+
+// witnessFlagResumeSteps drives one target through real replay runs and checks
+// the warning count (read from the target's replay.log) and the recorded key
+// after each: the first run records the flag silently, the opposite flag warns
+// exactly once and flips the key, and a target whose key was deleted resumes
+// with no error and no new warning and gets the key back.
+func witnessFlagResumeSteps(t *testing.T, dst string, first bool, run func(to uint64, witness bool) error, tos [3]uint64) {
+	t.Helper()
+	b := func(v bool) []byte {
+		if v {
+			return []byte{1}
+		}
+		return []byte{0}
+	}
+	require.NoError(t, run(tos[0], first))
+	require.Equal(t, b(first), readWitnessFlag(t, dst+"/chaindata"))
+	require.Equal(t, 0, countWitnessFlagWarns(t, dst), "first run records the flag silently")
+
+	require.NoError(t, run(tos[1], !first))
+	require.Equal(t, 1, countWitnessFlagWarns(t, dst), "opposite flag warns exactly once")
+	require.Equal(t, b(!first), readWitnessFlag(t, dst+"/chaindata"), "key flipped")
+
+	deleteWitnessFlag(t, dst+"/chaindata")
+	require.Empty(t, readWitnessFlag(t, dst+"/chaindata"))
+	require.NoError(t, run(tos[2], first))
+	require.Equal(t, 1, countWitnessFlagWarns(t, dst), "missing key: no new warning")
+	require.Equal(t, b(first), readWitnessFlag(t, dst+"/chaindata"), "missing key is written back")
+}
+
+func TestEngineV2_BlockWitnessFlagResume(t *testing.T) {
+	src := rpTBuildSourceChain(t, 9)
+	for _, first := range []bool{false, true} {
+		dst := t.TempDir()
+		run := func(to uint64, witness bool) error {
+			cfg := DefaultConfigV2()
+			cfg.SourcePath = src.Dir
+			cfg.TargetPath = dst
+			cfg.ChainConfig = src.Config
+			cfg.ChainName = "rpT_does_not_exist"
+			cfg.TreeType = "qmdb" // mpt/bmt legacy resume panics (docs/OPEN_ISSUES.md)
+			cfg.FillGaps = false
+			cfg.SnapshotAtEnd = false
+			cfg.AutoTopup = true
+			cfg.FromBlock, cfg.ToBlock = 1, to
+			cfg.WriteBlockWitness = witness
+			cfg.LogFile = filepath.Join(dst, "replay.log")
+			e, err := NewEngineV2(cfg)
+			if err != nil {
+				return err
+			}
+			defer e.Close()
+			_, err = e.Run(context.Background())
+			return err
+		}
+		witnessFlagResumeSteps(t, dst, first, run, [3]uint64{3, 6, 9})
+	}
+}
+
+func TestP1Replay_BlockWitnessFlagResume(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	for _, first := range []bool{false, true} {
+		dst := t.TempDir()
+		run := func(to uint64, witness bool) error {
+			_, err := env.run(t, p1xRun{dst: dst, to: to, witness: witness})
+			return err
+		}
+		witnessFlagResumeSteps(t, dst, first, run, [3]uint64{2, 4, 6})
+	}
 }
