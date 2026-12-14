@@ -45,3 +45,23 @@ Why: at restart the node installs its persisted committed QC without
 verifying it, and as leader it embeds that QC in its own proposals. If the
 stored copy is damaged, peers reject those proposals. The next commit by
 another leader replaces it. This is a liveness gap only; a fix is planned on main.
+
+## R3. Start the launcher from a clean shell (2026-12-13, perf coordinator)
+
+The frozen gov5 launcher does not clear the environment: it has no `env -i`
+and no exports. Node processes inherit the operator's shell, and the node
+reads many `N42_*` switches from it. For example, `N42_SEPARATE_VOTE_DB`
+decides whether a second consensus-record copy exists, and others change
+execution, storage or consensus behaviour.
+
+Before starting the launcher, check that this prints nothing:
+
+    env | grep '^N42_'
+
+If it prints anything, unset those variables or open a new login shell. Do
+not edit the launcher; it stays frozen. The names the pin's `n42` binary can
+read are listed in `docs/CHAIN94_PIN_N42_ENV.txt`. That list is generated
+from the pin sources and is a superset.
+
+With a clean shell, m0/m1 keep the consensus record in chaindata only, as a
+single copy. That is the mode R1 assumes.
