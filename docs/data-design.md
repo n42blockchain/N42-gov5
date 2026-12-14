@@ -172,6 +172,8 @@ Produced by `cmd/ethexec` running blocks.
 | `BlockWitness` | MDBX | block_num(8B BE) | serialized witness (state access set) | custom (`witness.go`) | mobile-SDK stateless verifier input |
 | `witness` | freezer | item = block_num | same as `BlockWitness`, batch zstd | custom + zstd | per-block verify replay |
 
+`replay-v2` records the `--block-witness` value of its last run in `QMDBMeta` key `block_witness_flag` (1 byte: `0x00` off, `0x01` on). It warns once when a resume uses the opposite value, because the `BlockWitness` table then covers only part of the blocks. Absence of the key means "unknown": a target written before this key existed resumes without an error or a warning, and gets the key written. Targets written from this version differ from earlier ones by that one `QMDBMeta` key (plus `BlockWitness` rows when the flag is on); no other table's bytes change.
+
 ### 3.4 状态数据 — Plain state (current state, in MDBX)
 
 | Table | Key | Value | Flags | Notes |
