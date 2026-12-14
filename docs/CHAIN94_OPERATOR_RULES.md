@@ -27,8 +27,9 @@ older valid QC while the vote journal stays intact. The restarted validator
 then accepts a proposal justified between the old lock and the true one. A
 Byzantine leader can use that to commit a block that conflicts with an
 already committed one. Normal operation cannot lower the lock:
-`mergeQCMonotonic` keeps the higher view. A start-time guard on main is in
-progress; the pin does not have it.
+`mergeQCMonotonic` keeps the higher view. A start-time guard is going to
+main. Owner decision (2026-12-13): no re-pin for this gap. Pin 3fc75ccb
+stays, and this rule carries the cutover.
 
 Separate vote store: on the pin it is enabled only with
 `N42_SEPARATE_VOTE_DB=1` (`internal/node/node.go`, `ConfigureVoteStore`).

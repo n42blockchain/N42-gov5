@@ -4,6 +4,33 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## A lowered persisted lock is not detected at restart (2026-12-13, pin 3fc75ccb and main, open on the pin by decision)
+
+The HotStuff-2 vote rule (`IsSafeToVote`,
+`internal/consensus/hotstuff/round_state.go`) compares only the justify QC's
+view with the locked QC's view. At restart the persisted lock is installed
+as stored. The record has no checksum, and nothing checks the lock against
+the journalled commit vote (`LastCommitVotedView`/hash).
+
+Failure case: the lock is replaced by an older VALID QC while the vote
+journal stays intact, in practice a partial restore from an old copy. A
+Byzantine leader can then get the restarted validator to vote for a sibling
+of an already committed block. Normal operation cannot lower the lock:
+`mergeQCMonotonic` keeps the higher view. Random damage does not produce a
+valid older QC.
+
+Decision (owner, 2026-12-13): no re-pin. Pin 3fc75ccb stays for the chain-94
+cutover, and the gap is carried by operator rules R1 and R3 in
+`docs/CHAIN94_OPERATOR_RULES.md` (never restore consensus state from a copy;
+start from a shell with no `N42_*` variables).
+
+Fix on main: a start-time guard that refuses when
+`LastCommitVotedView > L.view`, or when the views are equal and the hashes
+differ, on branch `fix/lowered-lock-restart-guard`. It goes through the
+normal merge path with an independent review.
+`pin-candidate/lowered-lock-guard-3fc75ccb` is kept as a record only and is
+not built. A consensus-record checksum is a follow-up.
+
 ## Parallel vs serial state root: the documented divergence was a test artifact (2026-12-13, verification open)
 
 `TestCoreTProcessParallelMatchesSequential` in
