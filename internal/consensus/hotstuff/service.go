@@ -631,6 +631,10 @@ type Service struct {
 	// journalStart: the start found a vote journal, so AM42 item 1
 	// announces the stored view once the first peer is up.
 	journalStart bool
+	// restartLockGuardOff skips the restart lock guard (restart_lock_guard.go).
+	// Tests only: the shared AM48 vector rows journal vote watermarks with no
+	// lock behind them, which no honest record holds. Never set elsewhere.
+	restartLockGuardOff bool
 	// viewCertClient is the R3 asker, nil when this node does not ask.
 	viewCertClient *ViewCertClient
 	// AM42 transport: the network (nil: gossip only), the receiver's rate
@@ -2038,6 +2042,16 @@ func (s *Service) recoverState() error {
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
 		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
+
+	// The lock about to be installed must cover the journalled commit vote
+	// (restart_lock_guard.go); a lowered lock would let the view-only vote
+	// rule accept a sibling of a block this node helped commit.
+	if err := checkRestoredLockCoversCommitVote(state); err != nil && !s.restartLockGuardOff {
+		log.Error("hotstuff: persisted lock does not cover the journalled commit vote; refusing to start",
+			"lockedQCView", state.LockedQC.View, "lockedQCHash", state.LockedQC.BlockHash,
+			"lastCommitVotedView", state.LastCommitVotedView, "lastCommitVotedHash", state.LastCommitVotedHash)
+		return err
+	}
 
 	// The engine was already created by adapter.New(). Reinitialize it with
 	// the recovered state whenever a journal exists, whatever its view: a
