@@ -24,7 +24,9 @@ package internal
 // params/chainspecs/mainnet_qmdb_staggered.json with the block-numbered forks
 // at 0, stamped after osakaTime: Prague/EIP-7702/EIP-7623 active) and
 // osaka-collector (as osaka with an EIP-1559 fee collector) and osaka-p1
-// (as osaka with N42Profile=1).
+// (as osaka with N42Profile=1; equal to osaka on this branch) and
+// osaka-netchange (as osaka with StorageNetChangeTime and
+// UnchangedAccountNoOpTime at 0).
 //
 // Without a root computer ibs.IntermediateRoot() is GenerateRootHash, a hash
 // over the IntraBlockState's dirty accounts only; the parallel fold leaves
@@ -268,7 +270,7 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 			IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0), ShanghaiBlock: big.NewInt(0),
 		}, 1000
-	case "osaka", "osaka-collector", "osaka-p1":
+	case "osaka", "osaka-collector", "osaka-p1", "osaka-netchange":
 		// Chain 94's forks (params/chainspecs/mainnet_qmdb_staggered.json)
 		// with the block-numbered ones at 0, a Faker engine and a test chain
 		// id; blocks are stamped after osakaTime and before mobileAnchorTime.
@@ -281,8 +283,18 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 		c.ChainID = big.NewInt(1337)
 		c.Consensus = params.Faker
 		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
+		if name == "osaka-netchange" {
+			// Osaka with the net-change storage rule and the unchanged-account
+			// rule from genesis: serial then drops slots a block leaves at
+			// their old value.
+			c.StorageNetChangeTime = big.NewInt(0)
+			c.UnchangedAccountNoOpTime = big.NewInt(0)
+		}
 		if name == "osaka-p1" {
-			// Chain 94's rules under Standard Profile 1.
+			// Chain 94's rules under Standard Profile 1. On this branch
+			// N42Profile has no effect on execution, so this equals osaka
+			// (on main, Profile 1 forces the net-change rules: see
+			// osaka-netchange).
 			c.N42Profile = params.N42Profile1
 			require.True(t, c.IsProfile1())
 		}

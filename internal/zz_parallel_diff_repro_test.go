@@ -113,13 +113,17 @@ func TestParallelDiffRepro(t *testing.T) {
 				call(1, w.tools[2], pdWords(pdOpAdd, 3, 1), "add on another slot"))
 		}},
 	}
+	// The same two no-op slot write shapes under the net-change rules, where
+	// serial drops the slot a failed or reverted transaction left unchanged.
+	cases["no-op slot write of a failed tx, net-change rules"] = rcase{"osaka-netchange", cases["no-op slot write of a failed tx"].build}
+	cases["no-op slot write of a reverted tx, net-change rules"] = rcase{"osaka-netchange", cases["no-op slot write of a reverted tx"].build}
 	names := make([]string, 0, len(cases))
 	for n := range cases {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	worlds := map[string]*pdWorld{} // built on the parent test: its database outlives the subtests
-	for _, cfg := range []string{"shanghai", "osaka"} {
+	for _, cfg := range []string{"shanghai", "osaka", "osaka-netchange"} {
 		worlds[cfg] = pdNewWorld(t, cfg)
 	}
 	for _, name := range names {
