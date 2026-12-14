@@ -1363,21 +1363,17 @@ func (w *worker) taskLoop() error {
 	defer w.cancel()
 	defer w.stop()
 
-	var (
-		stopCh chan struct{}
-		prev   types.Hash
-	)
-
-	interrupt := func() {
-		if stopCh != nil {
-			close(stopCh)
-			stopCh = nil
-		}
-	}
+	// Seal can block sending to resultLoop after it exits. Shutdown must
+	// interrupt the active seal even when no replacement task arrives.
+	var prev types.Hash
+	var cancelSeal context.CancelFunc
 
 	for {
 		select {
 		case <-w.ctx.Done():
+			if cancelSeal != nil {
+				cancelSeal()
+			}
 			return w.ctx.Err()
 		case task := <-w.taskCh:
 
@@ -1398,8 +1394,12 @@ func (w *worker) taskLoop() error {
 				// 7-node restart at a stalled height).
 				continue
 			}
-			interrupt()
-			stopCh, prev = make(chan struct{}), sealHash
+			if cancelSeal != nil {
+				cancelSeal()
+			}
+			var sealCtx context.Context
+			sealCtx, cancelSeal = context.WithCancel(w.ctx)
+			prev = sealHash
 			w.mu.Lock()
 			// Same critical section that publishes the task, so resultLoop's
 			// pendingTasks read under RLock also observes sealStart.
@@ -1415,7 +1415,7 @@ func (w *worker) taskLoop() error {
 			// commits the SEALED block. The reliable direct push happens in
 			// resultLoop after sealing, so followers receive the same sealed block
 			// that consensus commits (otherwise CommitToCanonical can't find it).
-			if err := w.engine.Seal(w.chain, task.block, w.resultCh, stopCh); err != nil {
+			if err := w.engine.Seal(w.chain, task.block, w.resultCh, sealCtx.Done()); err != nil {
 				w.mu.Lock()
 				delete(w.pendingTasks, sealHash)
 				w.mu.Unlock()
