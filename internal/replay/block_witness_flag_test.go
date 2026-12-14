@@ -5,11 +5,15 @@ package replay
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"sort"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -89,4 +93,126 @@ func TestP1Replay_BlockWitnessFlag(t *testing.T) {
 			require.Equal(t, 0, n)
 		}
 	}
+}
+
+type witTable struct {
+	rows int
+	sum  [32]byte
+}
+
+// dumpChaindataTables hashes every chaindata table as (len k, k, len v, v)
+// so two target directories can be compared byte for byte.
+func dumpChaindataTables(t *testing.T, chaindata string) map[string]witTable {
+	t.Helper()
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).Path(chaindata).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	names := make([]string, 0, len(kv.ChaindataTablesCfg))
+	for n := range kv.ChaindataTablesCfg {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := map[string]witTable{}
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		for _, name := range names {
+			c, err := tx.Cursor(name)
+			if err != nil {
+				continue
+			}
+			h := sha256.New()
+			n := 0
+			var lb [4]byte
+			for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+				if err != nil {
+					c.Close()
+					return err
+				}
+				binary.BigEndian.PutUint32(lb[:], uint32(len(k)))
+				h.Write(lb[:])
+				h.Write(k)
+				binary.BigEndian.PutUint32(lb[:], uint32(len(v)))
+				h.Write(lb[:])
+				h.Write(v)
+				n++
+			}
+			c.Close()
+			var s [32]byte
+			copy(s[:], h.Sum(nil))
+			out[name] = witTable{rows: n, sum: s}
+		}
+		return nil
+	}))
+	return out
+}
+
+// requireTablesEqualExceptWitness asserts every table other than BlockWitness
+// is identical, and that the witness table is the only one the flag changes.
+func requireTablesEqualExceptWitness(t *testing.T, off, on map[string]witTable, wantWitnessRows int) {
+	t.Helper()
+	nonEmpty := 0
+	for name, a := range off {
+		if a.rows > 0 {
+			nonEmpty++
+		}
+		if name == modules.BlockWitness {
+			continue
+		}
+		require.Equal(t, a, on[name], "table %s differs between witness off and on", name)
+	}
+	for name := range on {
+		_, ok := off[name]
+		require.True(t, ok, "table %s only present with witness on", name)
+	}
+	require.Greater(t, nonEmpty, 5, "comparison must cover real data")
+	require.Equal(t, 0, off[modules.BlockWitness].rows)
+	require.Equal(t, wantWitnessRows, on[modules.BlockWitness].rows)
+}
+
+// One source chain, replayed with the flag off and on: every chaindata table
+// except BlockWitness is byte-identical.
+func TestEngineV2_BlockWitnessFlagLeavesOtherTablesIdentical(t *testing.T) {
+	src := rpTBuildSourceChain(t, 3)
+	run := func(witness bool) string {
+		cfg := DefaultConfigV2()
+		cfg.SourcePath = src.Dir
+		cfg.TargetPath = t.TempDir()
+		cfg.ChainConfig = src.Config
+		cfg.ChainName = "rpT_does_not_exist"
+		cfg.FillGaps = false
+		cfg.SnapshotAtEnd = false
+		cfg.AutoTopup = true
+		cfg.FromBlock = 1
+		cfg.WriteBlockWitness = witness
+		e, err := NewEngineV2(cfg)
+		require.NoError(t, err)
+		_, err = e.Run(context.Background())
+		require.NoError(t, err)
+		e.Close()
+		return cfg.TargetPath
+	}
+	off, on := run(false), run(true)
+	requireTablesEqualExceptWitness(t,
+		dumpChaindataTables(t, off+"/chaindata"), dumpChaindataTables(t, on+"/chaindata"), 3)
+}
+
+// Profile 1: same environment, flag off vs on; other tables, head hash and
+// state root must match.
+func TestP1Replay_BlockWitnessFlagLeavesOtherTablesIdentical(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	off, on := t.TempDir(), t.TempDir()
+	_, err := env.run(t, p1xRun{dst: off, to: 6})
+	require.NoError(t, err)
+	_, err = env.run(t, p1xRun{dst: on, to: 6, witness: true})
+	require.NoError(t, err)
+	hOff, hOn := p1xReadHead(t, off), p1xReadHead(t, on)
+	require.Equal(t, hOff, hOn)
+	require.NotEqual(t, types.Hash{}, hOff.hash)
+	require.NotEqual(t, types.Hash{}, hOff.root)
+	tOn := dumpChaindataTables(t, on+"/chaindata")
+	requireTablesEqualExceptWitness(t, dumpChaindataTables(t, off+"/chaindata"), tOn, tOn[modules.BlockWitness].rows)
+	require.Greater(t, tOn[modules.BlockWitness].rows, 0)
 }
