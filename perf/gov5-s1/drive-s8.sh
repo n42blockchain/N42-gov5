@@ -91,7 +91,7 @@ for sz in $SEQ; do
   if [ -d $R/$tag/g5l1-B1 ]; then
     say "leg $tag PERF-S1 WARN per node: $(for i in 0 1 2 3 4 5 6; do echo -n "n$i=$(cat $R/$tag/g5l1-B1/node$i/n42.log* 2>/dev/null | grep -c 'PERF S1: light node votes') "; done)"
     say "leg $tag leader-build triggers per node: $(for i in 0 1 2 3 4 5 6; do echo -n "n$i=$(cat $R/$tag/g5l1-B1/node$i/n42.log* 2>/dev/null | grep -c 'build triggered (leader view)') "; done)"
-    say "leg $tag node0 RULE-BREAKING warns: $(grep -c 'RULE-BREAKING: not durable' $R/$tag/g5l1-B1/node0/n42.log* 2>/dev/null | tr '\n' ' ') MDBX-reduced: $(cat $R/$tag/g5l1-B1/node0/n42.log* 2>/dev/null | grep -c 'MDBX durability reduced')"
+    say "leg $tag node0 RULE-BREAKING warns: $(zcat -f $R/$tag/g5l1-B1/node0/n42*.log* | grep -ac 'RULE-BREAKING: not durable' 2>/dev/null | tr '\n' ' ') MDBX-reduced: $(zcat -f $R/$tag/g5l1-B1/node0/n42*.log* 2>/dev/null | grep -ac 'MDBX durability reduced')"
   fi
   say "leg $tag S2 counters node0: $(cat $R/$tag/g5l1-B1/node0/n42.log 2>/dev/null | grep 'ingest frames perf S2' | tail -1 | grep -o '"trusted":[0-9]*\|"audited":[0-9]*\|"auditMismatch":[0-9]*' | tr '\n' ' ')"
   [ -d "$L1_CORPUSDIR" ] && [ ! -f $R/$tag/corpus.sha256 ] && ( cd $L1_CORPUSDIR && for f in *; do echo "$(head -c 16777216 $f | sha256sum | cut -c1-64)  $(stat -c %s $f)  $f"; done > $R/$tag/corpus.sha256 2>/dev/null; say "leg $tag corpus sha256 file: $(wc -l < $R/$tag/corpus.sha256) files" )

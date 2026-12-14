@@ -3,9 +3,9 @@
 cd /data/blockchain/gov5-work/l1a
 export TZ=America/New_York GOTOOLCHAIN=local TMPDIR=/data/blockchain/gov5-work/tmp GOTMPDIR=/data/blockchain/gov5-work/tmp
 O=/data/blockchain/gov5-work/l1a/build-s2c.out; : > $O
-while pgrep -x -f "/bin/bash ./w2-rerun.sh" >/dev/null; do touch /data/n42-build/perf/WAITING.gov5; sleep 30; done
+while pgrep -x -f "/bin/bash ./w2-rerun.sh" >/dev/null; do [ -f /data/n42-build/perf/WAITING.gov5 ] || date -u +%FT%TZ > /data/n42-build/perf/WAITING.gov5; sleep 30; done
 P=/data/n42-build/perf
-until [ "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)" = 0 ]; do touch $P/WAITING.gov5; sleep 60; done
+until [ "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)" = 0 ]; do [ -f $P/WAITING.gov5 ] || date -u +%FT%TZ > $P/WAITING.gov5; sleep 60; done
 ./take-slot.sh "gov5 build+test n42-s2c (frame log sync switch), no fleet" 30 >> $O 2>&1
 rel(){ /data/blockchain/gov5-work/l1a/release-slot.sh; echo "lock released" >> $O; }
 cd /data/blockchain/gov5-work/wt-s2 || { rel; exit 1; }

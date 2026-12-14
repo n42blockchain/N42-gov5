@@ -18,7 +18,7 @@ while :; do
   others=$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)
   [ "$others" = 0 ] && [ ! -d $P/SLOT.lock ] && break
   [ $(( $(date +%s) - t0 )) -gt 14400 ] && break
-  touch $P/WAITING.gov5; sleep 60
+  [ -f $P/WAITING.gov5 ] || date -u +%FT%TZ > $P/WAITING.gov5; sleep 60
 done
 ./take-slot.sh "$LOCKCASE" ${LOCKMIN:-88} > take.log 2>&1
 exec ./$DRIVER

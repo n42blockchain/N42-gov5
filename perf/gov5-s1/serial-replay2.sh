@@ -4,7 +4,7 @@ cd /data/blockchain/gov5-work/l1a
 export TZ=America/New_York GOTOOLCHAIN=local
 W=/data/blockchain/wr-logs; TAG=s10-S12lx1-1; K=$W/keep-node0-$TAG; P=/data/n42-build/perf; O=/data/blockchain/gov5-work/l1a/serial-replay2.out; : > $O
 while kill -0 760901 2>/dev/null; do sleep 20; done          # after w2-par-test2
-until [ "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)" = 0 ]; do touch $P/WAITING.gov5; sleep 60; done
+until [ "$(ls $P/WAITING.* 2>/dev/null | grep -v WAITING.gov5 | wc -l)" = 0 ]; do [ -f $P/WAITING.gov5 ] || date -u +%FT%TZ > $P/WAITING.gov5; sleep 60; done
 /data/blockchain/gov5-work/l1a/take-slot.sh "gov5 serial replay check on node0 datadir copy (no fleet)" 40 >> $O 2>&1
 BIN=/data/blockchain/gov5-work/n42-s2c
 loadenv(){ # $1 = "full" keeps every captured var; "serial" drops the parallel/lanes/S2/E1 switches
