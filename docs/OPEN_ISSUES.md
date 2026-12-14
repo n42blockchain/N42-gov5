@@ -63,7 +63,7 @@ creation).
 Done when: a legacy-path resume 3 -> 6 with `TreeType` mpt and bmt completes
 and matches an uninterrupted run, with a regression test.
 
-## Parallel vs serial state root: the documented divergence was a test artifact (2026-12-13, verification open)
+## Parallel execution differs from serial: real defects found (2026-12-14, open; the 2026-12-13 "write sets match" note is superseded)
 
 `TestCoreTProcessParallelMatchesSequential` in
 `internal/coreT_parallel_processor_test.go` (3f953f07e, 2026-10-02) logs a
@@ -85,6 +85,26 @@ block and for 10 shapes in `internal/w2_parallel_test.go`:
 The coreT fixture also had an order dependency: run alone, it opened its
 database before the N42 table config was set and failed with
 "permission denied". f71e24017 fixes that as well.
+
+Superseded (2026-12-14). An outside random differential, serial `Process` vs `ProcessParallel` on
+perf/g5-s2 f71e24017 (171,000 blocks, three rule sets), found real parallel != serial defects.
+Summary: `/data/n42-build/audit-notes/gov5-parallel-vs-serial-diff-duet-2026-12-14.md`. Its patch is not yet received.
+Pure-transfer blocks showed no difference. Mixed blocks showed three classes; serial is the reference:
+1. An EIP-7702 delegation clear (authorization to the zero address) is lost on the parallel path:
+   the nonce advances, the old delegation code stays. Suspected cause:
+   `internal/parallel_processor.go:1887-1889` (`if value != nil`) drops the nil-code write.
+2. Pre-Cancun SELFDESTRUCT followed by a credit in the same block: parallel keeps the old storage.
+   This affects history replay below Cancun only.
+3. A reverted write whose slot ends equal to its pre-block value: serial hands it to the root,
+   parallel does not. NOT a Profile 1 issue: on Profile 1 the root drops every slot whose block-end
+   value equals its pre-block value (D5, `IsStorageNetChange` forced by `IsProfile1`,
+   `rootStorageKeys` in `modules/state/intra_block_state.go`). It applies only to rule sets
+   without `StorageNetChangeTime`.
+Also: 8 tests compare keccak("") instead of a root on the parallel side (TestExecLeanBuildDifferential,
+the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
+TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare
+real roots or write sets.
+No gov5 W2 or contract perf number counts until class 1 is fixed and the reviewer's test passes.
 
 Still open:
 - main's coreT test keeps the misleading "KNOWN DEFECT" log. Port the
