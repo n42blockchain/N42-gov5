@@ -138,6 +138,22 @@ func (e *ConsensusEngine) verifyRestoreQCLocked(qc *QuorumCertificate, vs *Valid
 	return err
 }
 
+// committedQCMergeCheck is the record merge's committed-QC check (review
+// finding E): the restart check of planRestartLocked, against the exact set
+// for the QC's view, under the engine lock. A QC whose set is not known
+// exactly is not checked. Callers inside a database transaction may use it
+// only before the engine runs (openVoteStore), so the lock is never held by
+// a goroutine waiting for that transaction.
+func (e *ConsensusEngine) committedQCMergeCheck(qc *QuorumCertificate) (ok, checked bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	vs, exact := e.exactSetForViewLocked(qc.View)
+	if !exact {
+		return false, false
+	}
+	return e.verifyRestoreQCLocked(qc, vs) == nil, true
+}
+
 // restartPlan is the outcome of the 1.5b restore: the restart view, whether
 // L or C set it (c resets), and the marks.
 type restartPlan struct {
