@@ -4,6 +4,10 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
+
+- Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
+
 ## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
 
 `--parallel-evm` (Block-STM import, `ProcessParallel`) and
