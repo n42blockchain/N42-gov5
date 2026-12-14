@@ -4,6 +4,18 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## EEST cross-client fixtures are not run by the full test log (2026-12-14, open, no action now)
+
+`tests/eest_state_test.go` and `internal/api/eest_blockchain_test.go` skip unless an extracted EEST
+fixtures directory is set (`eest.EnvDir`), and the full log sets none, so no Ethereum cross-client fixture
+runs on main or on the pin. For Profile 1 the fixtures would have to be the Amsterdam (Glamsterdam) fork set:
+EIP-8037 state gas, EIP-8038 access costs and EIP-2780 are what Profile 1 executes from genesis. Only the state
+tests apply as-is. The blockchain tests do not, because Profile 1 headers carry the parent's execution
+results (k = 1) and extraData is the config digest (AM39), so their block hashes and roots cannot match.
+
+Done when: a pinned Amsterdam EEST state-test release is fetched by a script, its sha256 is recorded, and
+the full log runs it on main.
+
 ## A lowered persisted lock is not detected at restart (2026-12-13, pin 3fc75ccb and main, open on the pin by decision)
 
 The HotStuff-2 vote rule (`IsSafeToVote`,
