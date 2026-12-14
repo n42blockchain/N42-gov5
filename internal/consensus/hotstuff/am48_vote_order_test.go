@@ -153,6 +153,19 @@ var (
 	am48Stores = []string{"main", "separate"}
 )
 
+// am48NoLockGuard turns the restart lock guard off for the shared vector
+// rows: they journal watermarks without the lock an honest commit vote
+// writes (the table abstracts the lock away), so the guard would refuse
+// them before the 5a/5b rules under test run. The guard has its own tests
+// (restart_lock_lowered_test.go).
+var am48NoLockGuard bool
+
+// am48VectorRows sets am48NoLockGuard for the rest of the test.
+func am48VectorRows(t *testing.T) {
+	am48NoLockGuard = true
+	t.Cleanup(func() { am48NoLockGuard = false })
+}
+
 type am48Node struct {
 	s  *Service
 	e  *ConsensusEngine
@@ -178,6 +191,7 @@ func am48Start(t *testing.T, setup *testSetup, mode string, db kv.RwDB, path str
 			t.Fatal(err)
 		}
 	}
+	s.restartLockGuardOff = am48NoLockGuard
 	if err := s.SetOperatorVoteFloor(0); err != nil {
 		t.Fatal(err)
 	}
@@ -396,6 +410,7 @@ func am48Deliver(t *testing.T, setup *testSetup, n *am48Node, mode, kind string,
 // commit_below_higher_commit_vote fail (all modes and stores); C2 removed ->
 // round1_below_higher_vote and round1_below_higher_commit_vote fail.
 func TestAM48VoteOrderSignRows(t *testing.T) {
+	am48VectorRows(t)
 	tab := am48LoadTable(t)
 	run, passed := 0, 0
 	for _, row := range tab.SignRows {
@@ -445,6 +460,7 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 // persisted view instead of refusing, because the 1.5b C refusal waits for
 // its precondition (a pin-written C.view > V that re-verifies), still OPEN.
 func TestAM48VoteOrderRestartRows(t *testing.T) {
+	am48VectorRows(t)
 	tab := am48LoadTable(t)
 	const c0 = 3 // c in the record: kept unless L or C sets the view
 	for _, row := range tab.RestartRows {
@@ -574,6 +590,7 @@ func am48TryStart(t *testing.T, setup *testSetup, mode string, db kv.RwDB, path 
 			t.Fatal(err)
 		}
 	}
+	s.restartLockGuardOff = am48NoLockGuard
 	if err := s.SetOperatorVoteFloor(0); err != nil {
 		t.Fatal(err)
 	}

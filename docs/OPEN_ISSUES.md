@@ -37,6 +37,10 @@ the set of every committed view is known exactly at restart (persisted per
 epoch), so both checks verify C in any epoch and the counter stays zero on
 a clean restart in epoch >= 1.
 
+## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
+
+- Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
+
 ## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
 
 `--parallel-evm` (Block-STM import, `ProcessParallel`) and
