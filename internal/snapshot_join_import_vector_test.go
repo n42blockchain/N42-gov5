@@ -36,7 +36,12 @@ const importVectorEncoding = "next-block.rlp and block_p2_rlp: gov5 Block.Encode
 	"slot absent: the bytes gov5 sends to n42-rs and n42-26 on bodies_by_range/2 (internal/sync/v11/range.go " +
 	"EncodeBlockPayload). Headers: canonical header RLP. bundle_files_hex: each CP1 bundle file's bytes."
 
-const nextBlockImportVectorPath = "snapshotjoin/testdata/cp1_next_block_vector_v2.json"
+// v2 is frozen: the pin exporter's bundle, whose bundle.json has no
+// empty_counts_complete and no counters. v3 is the same chain with them.
+const (
+	nextBlockImportVectorPath   = "snapshotjoin/testdata/cp1_next_block_vector_v2.json"
+	nextBlockImportVectorV3Path = "snapshotjoin/testdata/cp1_next_block_vector_v3.json"
+)
 
 // importVectorPivot is P: blocks 1..P build state, P+1 is the vector block,
 // P+2 carries P+1's commit QC and its executed result (deferred depth 1).
@@ -108,7 +113,7 @@ func (p *p1Builder) signLegacy(to *types.Address, value uint64, data []byte) *tr
 // with next-block.rlp, into a directory. Every step is synchronous, so the
 // bytes are deterministic. It returns the chain, the bundle directory and
 // block P+2.
-func importVectorChain(t *testing.T) (*p1Fixture, string, *block.Block, types.Address) {
+func importVectorChain(t *testing.T, omitCounts bool) (*p1Fixture, string, *block.Block, types.Address) {
 	t.Helper()
 	f, sender := newP1SourceChainFrom(t, p1VectorGenesisJSON(t))
 	f.pivot = importVectorPivot
@@ -150,15 +155,15 @@ func importVectorChain(t *testing.T) (*p1Fixture, string, *block.Block, types.Ad
 		}
 	}
 	dir := filepath.Join(t.TempDir(), "bundle")
-	if _, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, dir, snapshotjoin.ExportOptions{}); err != nil {
+	if _, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, dir, snapshotjoin.ExportOptions{OmitEmptyCounts: omitCounts}); err != nil {
 		t.Fatalf("finish the bundle: %v", err)
 	}
 	return f, dir, f.blocks[f.pivot+1], sender
 }
 
-func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
+func buildImportVector(t *testing.T, v3 bool) (*p1Fixture, importVector) {
 	t.Helper()
-	f, dir, p2, sender := importVectorChain(t)
+	f, dir, p2, sender := importVectorChain(t, !v3)
 	readFile := func(name string) []byte {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
@@ -195,7 +200,7 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 		t.Fatalf("header P+1 carries no parent QC: %v", err)
 	}
 	v := importVector{
-		Description: "CP1 next-block.rlp vector v2 (import vector; v1 is cp1_next_block_vector.json, whose header is synthetic): block P+1 of a profile-1 chain that gov5 built and executed " +
+		Description: "CP1 next-block.rlp vector " + map[bool]string{false: "v2", true: "v3"}[v3] + " (import vector; v1 is cp1_next_block_vector.json, whose header is synthetic): block P+1 of a profile-1 chain that gov5 built and executed " +
 			"(the snapshot-join test chain: V1 8-second genesis, 4 test validators, real H2-v4 headers), with the " +
 			"complete CP1 bundle of P that carries it. An importer installs the bundle, checks next-block.rlp " +
 			"(a)-(e), executes P+1 on the imported state and must reach expected_p1_execution, which header(P+2) " +
@@ -239,6 +244,9 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 			"P+1's txs: [0] protected legacy call clearing slot 5, [1] EIP-1559 call writing slot 6, [2] EIP-1559 transfer to a new account.",
 		},
 	}
+	if v3 {
+		v.Description += " v3 is v2's chain with the empty-account counters: its bundle.json carries empty_counts_complete and the three counters (all zero on this chain, which has no empty account row and no retained empty leaf); v2's bundle.json has none of the four keys and stays frozen."
+	}
 	for _, tx := range next.Transactions() {
 		v.Txs = append(v.Txs, ivTx{Type: tx.Type(), Protected: tx.Protected(), Hash: tx.Hash().Hex(), Sender: sender.Hex()})
 	}
@@ -252,29 +260,45 @@ func buildImportVector(t *testing.T) (*p1Fixture, importVector) {
 }
 
 func TestNextBlockImportVector(t *testing.T) {
-	f, v := buildImportVector(t)
+	runImportVector(t, nextBlockImportVectorPath, false)
+}
+
+func runImportVector(t *testing.T, vectorPath string, v3 bool) {
+	f, v := buildImportVector(t, v3)
 	want, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = append(want, '\n')
 	if os.Getenv("N42_UPDATE_VECTORS") == "1" {
-		if err := os.WriteFile(nextBlockImportVectorPath, want, 0o644); err != nil {
+		if err := os.WriteFile(vectorPath, want, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := os.ReadFile(nextBlockImportVectorPath)
+	got, err := os.ReadFile(vectorPath)
 	if err != nil {
 		t.Fatalf("read the vector (N42_UPDATE_VECTORS=1 writes it): %v", err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("%s does not regenerate byte for byte", nextBlockImportVectorPath)
+		t.Fatalf("%s does not regenerate byte for byte", vectorPath)
 	}
 
 	// From here on only the stored vector is used.
 	var sv importVector
 	if err := json.Unmarshal(got, &sv); err != nil {
 		t.Fatal(err)
+	}
+	// v2 is the pin exporter's shape (none of the four keys), v3 carries them.
+	var manifestKeys map[string]any
+	if mraw, err := hex.DecodeString(sv.BundleFiles[snapshotjoin.FileManifest][2:]); err != nil {
+		t.Fatal(err)
+	} else if err := json.Unmarshal(mraw, &manifestKeys); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"empty_counts_complete", "empty_accounts", "empty_accounts_with_storage", "retained_empty"} {
+		if _, has := manifestKeys[key]; has != v3 {
+			t.Fatalf("bundle.json key %s present = %v, want %v", key, has, v3)
+		}
 	}
 	unhex := func(s string) []byte {
 		b, err := hex.DecodeString(s[2:])

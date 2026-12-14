@@ -43,6 +43,11 @@ type ExportOptions struct {
 	// OnStateRead, when set, is called once the state of the pivot has been
 	// read and its read transaction closed, before the anchor is looked for.
 	OnStateRead func(pivot uint64, hash types.Hash)
+	// OmitEmptyCounts writes the manifest in the shape of the pin exporter:
+	// no empty_counts_complete flag and none of the three counters. It
+	// reproduces bundles (and the frozen v2 vector) written before the
+	// counters existed.
+	OmitEmptyCounts bool
 }
 
 // ExportBundle writes the bundle of db's applied QMDB head P into dir. One
@@ -469,7 +474,9 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		NextSlot:      st.NextSlot,
 		Files:         map[string]string{},
 	}
-	m.setEmptyCounts(st)
+	if !opts.OmitEmptyCounts {
+		m.setEmptyCounts(st)
+	}
 	published := []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock}
 	if nextBlockRLP != nil {
 		published = append(published, FileNextBlock)
