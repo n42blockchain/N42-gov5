@@ -80,3 +80,28 @@ skips it, or a client that reads it as absent, would reach a different state roo
 that touches it. The current pin's data holds none: 0 of 6,733,137 accounts at height 14,700,568,
 and rs's row count at the N7 bundle equals its live key count. This rule makes the check part of
 every cutover instead of a one-off.
+
+## R5. Starting a rebuilt validator (2026-12-14, perf coordinator ruling, all three clients)
+
+A rebuilt validator is started only after its old instance is stopped. Its vote floor is the highest
+view seen on the network at that moment plus 20, never the old instance's last signed view.
+
+Before the network view passes the floor, the operator confirms in the member's log a commit at a view
+above that reading:
+- gov5: `hotstuff: block committed` with `view=V` (any member), or `received Decide, committing block`
+  with `view=V` (a follower);
+- n42-rs and n42-26: their Decide lines.
+
+If no such commit appears (the chain only timed out), stop the member and restart it with a higher floor.
+Rebuild one member at a time. Start the next only after the previous one has voted again.
+
+Why: a rebuilt member has lost its lock. Until a commit raises it, one of its votes could back a block
+that conflicts with one it had commit-voted. While below the floor, gov5 still processes Decide and
+PrepareQC and raises its lock (pin 3fc75ccb: `timeout.go:747`, `:794-795`; `proposal.go:863-865`). The
+raised lock is on disk before its first vote (`engine.go:418`). Nothing in the code enforces the commit
+check, so it is an operator step. The coded rule ("every vote must extend the committed head") is a main
+item; a design note comes first.
+
+Relation to R2: a rebuilt member can be leader above its floor before it has seen a commit. Its proposals
+are then rejected because its lock is low. That costs liveness only, and R2's remedy applies: wait for
+the next commit by another leader. Do not restart it and do not lower its floor.
