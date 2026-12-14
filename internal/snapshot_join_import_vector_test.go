@@ -263,6 +263,11 @@ func TestNextBlockImportVector(t *testing.T) {
 	runImportVector(t, nextBlockImportVectorPath, false)
 }
 
+// The v3 vector regenerates byte for byte, and its bundle imports.
+func TestNextBlockImportVectorV3(t *testing.T) {
+	runImportVector(t, nextBlockImportVectorV3Path, true)
+}
+
 func runImportVector(t *testing.T, vectorPath string, v3 bool) {
 	f, v := buildImportVector(t, v3)
 	want, err := json.MarshalIndent(v, "", "  ")
