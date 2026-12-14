@@ -75,6 +75,9 @@ var (
 	// restart (C at or below the view) or in the vote store merge because
 	// their validator set is not known exactly (docs/OPEN_ISSUES.md).
 	metricCommittedQCUnchecked = prometheus.GetOrCreateCounter("hotstuff_committed_qc_unchecked_total", false)
+	// metricLockRaisedToCommitted counts restarts whose persisted lock was
+	// below the verified committed QC and was raised to it (review R3).
+	metricLockRaisedToCommitted = prometheus.GetOrCreateCounter("hotstuff_restart_lock_raised_to_committed_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -178,6 +181,9 @@ type restartPlan struct {
 	commitMark    restoreMark
 	// lockRechecked: a mark persisted with L was checked and cleared.
 	lockRechecked bool
+	// lockFromCommitted: C verified and is above L, so the lock is raised
+	// to C (the restart form of RoundState.Commit raising the lock).
+	lockFromCommitted bool
 }
 
 // PlanRestart is planRestartLocked under the engine lock.
@@ -229,6 +235,7 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 	}
 
 	committed := &st.LastCommittedQC
+	verifiedC := false
 	commitMarked := restoreMarkNames(st.UnverifiedCommitView, st.UnverifiedCommitHash, committed)
 	if restoreMarkNames(st.FailedCommitView, st.FailedCommitHash, committed) {
 		// Review F3: failed at an earlier start or at runtime. Never
@@ -258,8 +265,11 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 				"shipped (precondition open): falling back to the persisted view for this term, C is kept "+
 				"out of production", "committedView", committed.View, "block", committed.BlockHash,
 				"persistedView", v, "err", err)
-		} else if committed.View > v && committed.View+1 > plan.view {
-			plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
+		} else {
+			verifiedC = true
+			if committed.View > v && committed.View+1 > plan.view {
+				plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
+			}
 		}
 	} else if committed.View != 0 {
 		// Review finding C: a C at or below the view (every C the message
@@ -277,7 +287,24 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 			log.Error("hotstuff: AM48 1.5b committed QC at or below the view FAILS its check; "+
 				"it is not installed and is kept out of production", "committedView", committed.View,
 				"block", committed.BlockHash, "persistedView", v, "err", err)
+		} else {
+			verifiedC = true
 		}
+	}
+	if verifiedC && committed.View > lock.View {
+		// Review R3 (lock guard review, 2026-12-14): a lock below this
+		// node's own verified committed QC is outside the protocol
+		// (Commit and Decide raise the lock to the CommitQC, so an honest
+		// record has L >= C). Restoring it would let the view-only vote
+		// rule accept a sibling of the committed block, so the lock is
+		// raised to C. A C that failed, or whose set is not known
+		// exactly, raises nothing. The old lock's AM50 mark goes with it.
+		plan.lockFromCommitted = true
+		plan.lockMark = restoreMark{}
+		metricLockRaisedToCommitted.Inc()
+		log.Warn("hotstuff: persisted lock below the verified committed QC; lock raised to the committed QC",
+			"lockView", lock.View, "lockBlock", lock.BlockHash, "committedView", committed.View,
+			"committedBlock", committed.BlockHash, "persistedView", v)
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
 		// Unreachable: fixed membership makes every lookup exact.

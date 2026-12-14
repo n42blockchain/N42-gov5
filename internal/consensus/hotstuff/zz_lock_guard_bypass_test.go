@@ -121,26 +121,71 @@ func TestZZGuardPassesDeletedRecordWithFloor(t *testing.T) {
 
 // R3: the record holds the committed QC of B10 (v-2) but a lock below it
 // and no commit vote (a record written by a tool, or by a binary that did
-// not journal commit votes). The guard only looks at the commit vote.
+// not journal commit votes). The guard only looks at the commit vote; the
+// restart plan closes the gap: the verified C is above the lock, so the
+// lock is raised to C (journalled), and B'(v) justified by QC(v-3) gets no
+// vote in any mode.
 func TestZZGuardPassesLockBelowCommittedQC(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	v := am48Base(t, setup)
 	for _, mode := range lgModes {
 		t.Run(mode, func(t *testing.T) {
 			qc9 := am48QC(t, setup, mode, v-3, lgB9)
-			st := ConsensusState{View: v - 1, LockedQC: qc9, LastCommittedQC: zzCommitQC(t, setup, mode, v-2, lgB10),
+			c := zzCommitQC(t, setup, mode, v-2, lgB10)
+			st := ConsensusState{View: v - 1, LockedQC: qc9, LastCommittedQC: c,
 				LastVotedView: v - 2, LastVotedHash: lgB10}
 			db := memdb.NewTestDB(t)
 			lgReplace(t, db, st)
+			before := metricLockRaisedToCommitted.Get()
 			n, err := zzStart(t, setup, mode, db, 0)
 			if err != nil {
-				t.Logf("%s: start refused: %v", mode, err)
-				return
+				t.Fatalf("start refused: %v", err)
 			}
 			n.e.mu.Lock()
 			lock, committed := n.e.roundState.LockedQC().Clone(), n.e.roundState.LastCommittedQC().Clone()
 			n.e.mu.Unlock()
-			t.Logf("%s: started, lock view %d, committed view %d; votes for B'(%d): %d", mode, lock.View, committed.View, v, zzVotesForSibling(t, setup, n, mode, v, qc9))
+			if !rsSameQC(lock, c) || !rsSameQC(committed, c) {
+				t.Fatalf("lock view %d committed view %d, want both C(%d)", lock.View, committed.View, c.View)
+			}
+			if got := metricLockRaisedToCommitted.Get(); got != before+1 {
+				t.Fatalf("raise counter %d, want %d", got, before+1)
+			}
+			if rec := am48LoadRecord(t, db); !rsSameQC(rec.LockedQC, c) {
+				t.Fatalf("raised lock not journalled: record lock view %d", rec.LockedQC.View)
+			}
+			if votes := zzVotesForSibling(t, setup, n, mode, v, qc9); votes != 0 {
+				t.Fatalf("voted %d times for the sibling B'(%d)", votes, v)
+			}
+		})
+	}
+}
+
+// An honest record (L >= C: L = C as after a Decide, or a PrepareQC lock
+// above C) is restored as it is: no raise, the lock is the record's.
+func TestZZHonestRecordLockNotRaised(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		t.Run(mode, func(t *testing.T) {
+			c := zzCommitQC(t, setup, mode, v-2, lgB10)
+			higher := am48QC(t, setup, mode, v-1, types.Hash{0xB1, 0x01})
+			for _, l := range []QuorumCertificate{c, higher} {
+				st := ConsensusState{View: v - 1, LockedQC: l, LastCommittedQC: c,
+					LastVotedView: l.View, LastVotedHash: l.BlockHash}
+				db := memdb.NewTestDB(t)
+				lgReplace(t, db, st)
+				before := metricLockRaisedToCommitted.Get()
+				n, err := zzStart(t, setup, mode, db, 0)
+				if err != nil {
+					t.Fatalf("lock %d: start refused: %v", l.View, err)
+				}
+				if lock := lgLock(t, n.e); !rsSameQC(lock, l) {
+					t.Fatalf("lock view %d, want the record's lock (%d)", lock.View, l.View)
+				}
+				if got := metricLockRaisedToCommitted.Get(); got != before {
+					t.Fatalf("lock %d: raise counter moved on an honest record", l.View)
+				}
+			}
 		})
 	}
 }

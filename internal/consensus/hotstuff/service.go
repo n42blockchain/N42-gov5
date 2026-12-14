@@ -2176,6 +2176,12 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 		}
 		changed = true
 	}
+	if plan.lockFromCommitted && !sameQC(&state.LockedQC, &state.LastCommittedQC) {
+		// Review R3: the lock is raised to the verified committed QC and
+		// journalled before the engine is restored with it.
+		state.LockedQC = state.LastCommittedQC.Clone()
+		changed = true
+	}
 	if m := plan.lockMark; m.isSet() && (state.UnverifiedLockView != m.view || state.UnverifiedLockHash != m.hash) {
 		state.UnverifiedLockView, state.UnverifiedLockHash = m.view, m.hash
 		changed = true
