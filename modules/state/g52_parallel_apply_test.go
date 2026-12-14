@@ -121,3 +121,54 @@ func TestG52ApplyBlockCommitToIBS(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestApplyBlockCommitToIBSClearsCode: an account row with the empty code
+// hash and no code entry (an EIP-7702 delegation clear) clears the code the
+// account had in the pre-state.
+func TestApplyBlockCommitToIBSClearsCode(t *testing.T) {
+	db := memdb.NewTestDB(t)
+	ctx := context.Background()
+	addr := types.HexToAddress("0x00000000000000000000000000000000000000fc")
+	delegation := append([]byte{0xef, 0x01, 0x00}, make([]byte, 20)...)
+	delegation[3] = 0x42
+	dh := types.BytesToHash(mustKeccak(delegation))
+	if err := db.Update(ctx, func(tx kv.RwTx) error {
+		orig := account.NewAccount()
+		pre := account.NewAccount()
+		pre.Initialised = true
+		pre.Nonce = 1
+		pre.CodeHash = dh
+		w := NewPlainStateWriter(tx, tx, 1)
+		if err := w.UpdateAccountData(addr, &orig, &pre); err != nil {
+			return err
+		}
+		return w.UpdateAccountCode(addr, dh, delegation)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := account.NewAccount()
+	a.Initialised = true
+	a.Nonce = 2
+	a.CodeHash = emptyCodeHashH
+	buf := make([]byte, a.EncodingLengthForStorage())
+	a.EncodeForStorage(buf)
+	bc := &BlockCommit{Writes: []CommitEntry{{Key: EncodeAccountKey(addr), Value: buf}}}
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		ibs := New(NewPlainStateReader(tx))
+		if len(ibs.GetCode(addr)) == 0 {
+			t.Fatal("harness: the pre-state has no code")
+		}
+		if err := ApplyBlockCommitToIBS(bc, ibs); err != nil {
+			t.Fatal(err)
+		}
+		if got := ibs.GetCode(addr); len(got) != 0 {
+			t.Fatalf("code after the clear = %x, want none", got)
+		}
+		if got := ibs.GetNonce(addr); got != 2 {
+			t.Fatalf("nonce = %d, want 2", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
