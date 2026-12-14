@@ -632,8 +632,10 @@ type Service struct {
 	// announces the stored view once the first peer is up.
 	journalStart bool
 	// restartLockGuardOff skips the restart lock guard (restart_lock_guard.go).
-	// Tests only: the shared AM48 vector rows journal vote watermarks with no
-	// lock behind them, which no honest record holds. Never set elsewhere.
+	// TEST-ONLY: set only by the AM48 vector harness (am48_vote_order_test.go)
+	// for rows that journal vote watermarks with no lock behind them, which no
+	// honest record holds. Never set by an env var, flag, config field or
+	// exported setter; NewService leaves it false.
 	restartLockGuardOff bool
 	// viewCertClient is the R3 asker, nil when this node does not ask.
 	viewCertClient *ViewCertClient

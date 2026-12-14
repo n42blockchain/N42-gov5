@@ -4,20 +4,23 @@
 // Restart lock guard: the persisted lock must cover the journalled commit
 // vote.
 //
-// In HotStuff-2 a CommitVote (Round 2) at view v is a vote on PrepareQC(v),
-// and the node locks on that QC before the vote is journalled: both commit
-// vote paths raise the in-memory lock to PrepareQC(v) (processPrepareQC and
-// tryFormPrepareQC) before journalCommitVote, which writes the
-// FULL in-memory lock with the commitment (never the profile-1 AM35 clamp)
-// and raises persistedLock to it, so every later snapshot carries a lock of
-// at least v as well. The on-disk merge never lowers a lock, and the vote
-// store merge into chaindata keeps the higher copy. So an honest record
-// always satisfies
+// Invariant (an honest record, killed at any instant, in either store):
 //
-//	LockedQC.View >= LastCommitVotedView, and
-//	LockedQC.BlockHash == LastCommitVotedHash when the views are equal
-//	(the lock is PrepareQC(v) itself; a second QC at v for another block
-//	needs more than f faulty signers).
+//	LockedQC.View >= LastCommitVotedView, and LockedQC.BlockHash ==
+//	LastCommitVotedHash when the views are equal
+//
+// It rests on this write order (main, at the guard's commit):
+//   - the lock is raised to PrepareQC(v) before the commit vote is
+//     journalled (proposal.go:1056 -> :1063, voting.go:257 -> :308/:393);
+//   - journalCommitVote puts the full lock, persistedLock and the watermark
+//     in ONE record written in ONE MDBX txn (engine.go:814-828 ->
+//     service.go:1801); the in-memory watermark is set only after that
+//     write (engine.go:840), so every later snapshot carries lock >= v;
+//   - the record merge keeps each field's maximum (persistence.go:364,
+//     :411), and the vote-store merge into chaindata is one txn
+//     (vote_store.go:318).
+// WARNING: whoever splits that record into separate writes must redo this
+// analysis, or the guard may refuse honest crashed validators.
 //
 // A record that breaks this was lowered outside the protocol (a damaged or
 // edited record, a copy restored from an older backup). Restoring it would

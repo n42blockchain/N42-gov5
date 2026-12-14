@@ -61,6 +61,7 @@ a clean restart in epoch >= 1.
 ## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
 
 - Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
+- Pin 3fc75ccb only: recoverState installs the persisted lock only when the record view > 1, so a member that commit-voted at view 1 restarts with the genesis lock and the restart lock guard passes it. Fixed on main; not reachable at chain 94 heights.
 
 ## Parallel execution can commit a different state root than serial execution (2026-12-13, open)
 
