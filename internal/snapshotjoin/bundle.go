@@ -60,24 +60,29 @@ const LegacyManifestFormat = "n42-profile1-snapshot-bundle/1"
 // bundle from the anchor, not from the manifest, and checks the file digests
 // only to catch a damaged copy early.
 type Manifest struct {
-	Format        string            `json:"format"`
-	ChainID       uint64            `json:"chain_id"`
-	GenesisHash   string            `json:"genesis_hash"`
-	PivotNumber   uint64            `json:"pivot_number"`
-	PivotHash     string            `json:"pivot_hash"`
-	PostStateRoot string            `json:"post_state_root"`
-	DeferredDepth uint64            `json:"deferred_depth"`
-	RootLabel     string            `json:"root_label"`
-	AnchorQCView  uint64            `json:"anchor_qc_view"`
-	AnchorNumber  uint64            `json:"anchor_block_number"`
-	AnchorHash    string            `json:"anchor_block_hash"`
-	AnchorDomain  string            `json:"anchor_domain"`
-	AnchorLow     uint64            `json:"anchor_lowest_header"`
-	Accounts      uint64            `json:"accounts"`
-	StorageSlots  uint64            `json:"storage_slots"`
-	LiveLeaves    uint64            `json:"qmdb_live_leaves"`
-	NextSlot      uint64            `json:"qmdb_next_slot"`
-	Files         map[string]string `json:"files_sha256"`
+	Format        string `json:"format"`
+	ChainID       uint64 `json:"chain_id"`
+	GenesisHash   string `json:"genesis_hash"`
+	PivotNumber   uint64 `json:"pivot_number"`
+	PivotHash     string `json:"pivot_hash"`
+	PostStateRoot string `json:"post_state_root"`
+	DeferredDepth uint64 `json:"deferred_depth"`
+	RootLabel     string `json:"root_label"`
+	AnchorQCView  uint64 `json:"anchor_qc_view"`
+	AnchorNumber  uint64 `json:"anchor_block_number"`
+	AnchorHash    string `json:"anchor_block_hash"`
+	AnchorDomain  string `json:"anchor_domain"`
+	AnchorLow     uint64 `json:"anchor_lowest_header"`
+	Accounts      uint64 `json:"accounts"`
+	StorageSlots  uint64 `json:"storage_slots"`
+	// EmptyAccounts and EmptyWithStorage are additive: bundles written
+	// before they existed read as zero.
+	EmptyAccounts    uint64            `json:"empty_accounts"`
+	EmptyWithStorage uint64            `json:"empty_accounts_with_storage"`
+	RetainedEmpty    uint64            `json:"retained_empty"`
+	LiveLeaves       uint64            `json:"qmdb_live_leaves"`
+	NextSlot         uint64            `json:"qmdb_next_slot"`
+	Files            map[string]string `json:"files_sha256"`
 }
 
 // rootLabelText is the manifest's statement of the k = 1 label rule.

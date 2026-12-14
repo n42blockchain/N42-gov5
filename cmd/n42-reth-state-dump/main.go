@@ -121,8 +121,11 @@ func runBundle(dbPath, dir string, chainID uint64, wait time.Duration) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("bundle %s: chain %d pivot %d %s post-state root %s (= header(%d).Root), anchor QC view %d on block %d, %d accounts, %d slots, %d live leaves\n",
-		dir, m.ChainID, m.PivotNumber, m.PivotHash, m.PostStateRoot, m.PivotNumber+1, m.AnchorQCView, m.AnchorNumber, m.Accounts, m.StorageSlots, m.LiveLeaves)
+	fmt.Printf("bundle %s: chain %d pivot %d %s post-state root %s (= header(%d).Root), anchor QC view %d on block %d, %d accounts, %d slots, %d live leaves, %d empty accounts, %d empty accounts with storage, %d retained empty\n",
+		dir, m.ChainID, m.PivotNumber, m.PivotHash, m.PostStateRoot, m.PivotNumber+1, m.AnchorQCView, m.AnchorNumber, m.Accounts, m.StorageSlots, m.LiveLeaves, m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty)
+	if w := snapshotjoin.RetainedEmptyWarning(m.RetainedEmpty); w != "" {
+		fmt.Println(w)
+	}
 	return nil
 }
 

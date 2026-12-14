@@ -80,16 +80,21 @@ const FileStage = "stage.json"
 // transaction, with their digests. FinishBundle completes it once the
 // anchor exists.
 type StagedState struct {
-	ChainID      uint64            `json:"chain_id"`
-	GenesisHash  types.Hash        `json:"genesis_hash"`
-	PivotNumber  uint64            `json:"pivot_number"`
-	PivotHash    types.Hash        `json:"pivot_hash"`
-	Root         types.Hash        `json:"root"`
-	NextSlot     uint64            `json:"qmdb_next_slot"`
-	LiveLeaves   uint64            `json:"qmdb_live_leaves"`
-	Accounts     uint64            `json:"accounts"`
-	StorageSlots uint64            `json:"storage_slots"`
-	Files        map[string]string `json:"files_sha256"`
+	ChainID      uint64     `json:"chain_id"`
+	GenesisHash  types.Hash `json:"genesis_hash"`
+	PivotNumber  uint64     `json:"pivot_number"`
+	PivotHash    types.Hash `json:"pivot_hash"`
+	Root         types.Hash `json:"root"`
+	NextSlot     uint64     `json:"qmdb_next_slot"`
+	LiveLeaves   uint64     `json:"qmdb_live_leaves"`
+	Accounts     uint64     `json:"accounts"`
+	StorageSlots uint64     `json:"storage_slots"`
+	// EmptyAccounts counts the exported accounts with nonce 0, balance 0 and
+	// no code; EmptyWithStorage those of them with a storage slot.
+	EmptyAccounts    uint64            `json:"empty_accounts"`
+	EmptyWithStorage uint64            `json:"empty_accounts_with_storage"`
+	RetainedEmpty    uint64            `json:"retained_empty"`
+	Files            map[string]string `json:"files_sha256"`
 }
 
 // stagedFiles are the files StageState writes.
@@ -186,10 +191,12 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 			_ = out.Close()
 			return err
 		}
-		if st.Accounts, st.StorageSlots, err = ExportAccounts(tx, tree, encoder, 0, opts.Logger, started); err != nil {
+		var empties EmptyCounts
+		if st.Accounts, st.StorageSlots, err = ExportAccountsCounted(tx, tree, encoder, 0, opts.Logger, started, &empties); err != nil {
 			_ = out.Close()
 			return err
 		}
+		st.EmptyAccounts, st.EmptyWithStorage, st.RetainedEmpty = empties.Accounts, empties.AccountsWithStorage, empties.Retained
 		if err := closeSynced(out, buffered); err != nil {
 			return err
 		}
@@ -249,7 +256,8 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		return nil, err
 	}
 	opts.Logger.Info("snapshot bundle: state read", "pivot", st.PivotNumber, "hash", st.PivotHash, "root", st.Root,
-		"accounts", st.Accounts, "storageSlots", st.StorageSlots, "liveLeaves", st.LiveLeaves, "elapsed", time.Since(started).Round(time.Millisecond))
+		"accounts", st.Accounts, "storageSlots", st.StorageSlots, "liveLeaves", st.LiveLeaves,
+		"emptyAccounts", st.EmptyAccounts, "emptyAccountsWithStorage", st.EmptyWithStorage, "retainedEmpty", st.RetainedEmpty, "elapsed", time.Since(started).Round(time.Millisecond))
 	return &st, nil
 }
 
@@ -441,24 +449,27 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		}
 	}
 	m := &Manifest{
-		Format:        ManifestFormat,
-		ChainID:       st.ChainID,
-		GenesisHash:   st.GenesisHash.Hex(),
-		PivotNumber:   pivotNumber,
-		PivotHash:     pivotHash.Hex(),
-		PostStateRoot: st.Root.Hex(),
-		DeferredDepth: 1,
-		RootLabel:     rootLabelText,
-		AnchorQCView:  anchor.QC.View,
-		AnchorNumber:  anchor.Headers[0].Number.Uint64(),
-		AnchorHash:    anchor.QC.BlockHash.Hex(),
-		AnchorDomain:  anchorDomainText,
-		AnchorLow:     anchor.Headers[len(anchor.Headers)-1].Number.Uint64(),
-		Accounts:      st.Accounts,
-		StorageSlots:  st.StorageSlots,
-		LiveLeaves:    st.LiveLeaves,
-		NextSlot:      st.NextSlot,
-		Files:         map[string]string{},
+		Format:           ManifestFormat,
+		ChainID:          st.ChainID,
+		GenesisHash:      st.GenesisHash.Hex(),
+		PivotNumber:      pivotNumber,
+		PivotHash:        pivotHash.Hex(),
+		PostStateRoot:    st.Root.Hex(),
+		DeferredDepth:    1,
+		RootLabel:        rootLabelText,
+		AnchorQCView:     anchor.QC.View,
+		AnchorNumber:     anchor.Headers[0].Number.Uint64(),
+		AnchorHash:       anchor.QC.BlockHash.Hex(),
+		AnchorDomain:     anchorDomainText,
+		AnchorLow:        anchor.Headers[len(anchor.Headers)-1].Number.Uint64(),
+		Accounts:         st.Accounts,
+		StorageSlots:     st.StorageSlots,
+		EmptyAccounts:    st.EmptyAccounts,
+		EmptyWithStorage: st.EmptyWithStorage,
+		RetainedEmpty:    st.RetainedEmpty,
+		LiveLeaves:       st.LiveLeaves,
+		NextSlot:         st.NextSlot,
+		Files:            map[string]string{},
 	}
 	published := []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock}
 	if nextBlockRLP != nil {

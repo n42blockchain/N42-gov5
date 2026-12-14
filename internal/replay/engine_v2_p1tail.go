@@ -215,7 +215,7 @@ func (e *EngineV2) p1TailBundle(ctx context.Context) (*snapshotjoin.Manifest, er
 func (e *EngineV2) p1TailLog(dir string, m *snapshotjoin.Manifest, t *p1TailMarker) {
 	e.log.Info("profile-1 tail bundle written", "dir", dir, "pivot", m.PivotNumber, "pivotHash", m.PivotHash,
 		"postStateRoot", m.PostStateRoot, "anchorBlock", m.AnchorNumber, "anchorView", m.AnchorQCView,
-		"anchorLow", m.AnchorLow, "accounts", m.Accounts, "storageSlots", m.StorageSlots, "liveLeaves", m.LiveLeaves,
+		"anchorLow", m.AnchorLow, "accounts", m.Accounts, "storageSlots", m.StorageSlots, "liveLeaves", m.LiveLeaves, "emptyAccounts", m.EmptyAccounts, "emptyAccountsWithStorage", m.EmptyWithStorage, "retainedEmpty", m.RetainedEmpty,
 		"tailBlock", t.Tail, "tailHash", t.TailHash)
 }
 
