@@ -22,7 +22,7 @@ import (
 // fast2AheadOutcome is what an ahead run (ExecuteParallelAhead) produced: the state root, every receipt's encoding, the
 // receipts root and the gas.
 type fast2AheadOutcome struct {
-	stateRoot    types.Hash
+	writes       writeSet
 	receiptsRoot types.Hash
 	receiptBytes [][]byte
 	usedGas      uint64
@@ -52,7 +52,7 @@ func runFast2Ahead(t *testing.T, db kv.RwDB, fx *transferBlockFixture, on bool) 
 			out.receiptBytes = append(out.receiptBytes, buf.Bytes())
 		}
 		out.receiptsRoot = DeriveSha(receipts)
-		out.stateRoot = ibs.IntermediateRoot()
+		out.writes = commitWrites(t, ibs, fx.cfg.Rules(fx.header.Number.Uint64()))
 		return nil
 	}))
 	out.plans = planTransfers.Load() - plans0
@@ -62,7 +62,7 @@ func runFast2Ahead(t *testing.T, db kv.RwDB, fx *transferBlockFixture, on bool) 
 // TestTransferFast2Equivalence runs transfer blocks shaped like the bench's
 // (sender chains and distinct senders, Zipf recipients) on the ahead path
 // and the builder's path with N42_TRANSFER_FAST2 off and on, and requires
-// the same state root, receipts and gas. The transfer lanes stay off: they
+// the same committed write set (every touched account's nonce and balance), receipts and gas. The transfer lanes stay off: they
 // take these blocks without applying plans (their own differential tests
 // cover them).
 func TestTransferFast2Equivalence(t *testing.T) {
@@ -98,9 +98,9 @@ func TestTransferFast2Equivalence(t *testing.T) {
 			b1 := runFastPathBlockMode(t, db, fx.cfg, fx.header, fx.txs, true, true)
 			restore()
 			require.Equal(t, b0, b1, "builder run")
-			require.Equal(t, slow.stateRoot, b1.stateRoot, "builder run against the EVM")
+			requireSameWrites(t, slow.writes, b1.writes, "builder run against the EVM")
 			require.Equal(t, slow.receiptBytes, b1.receiptBytes, "builder receipts against the EVM")
-			require.Equal(t, old.stateRoot, b1.stateRoot, "ahead and builder state roots")
+			requireSameWrites(t, old.writes, b1.writes, "ahead and builder write sets")
 		})
 	}
 }

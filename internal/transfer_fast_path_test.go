@@ -224,7 +224,7 @@ func (w *fastPathWorld) randomBlock(t *testing.T, rng *rand.Rand, cfg *params.Ch
 }
 
 type fastPathOutcome struct {
-	stateRoot    types.Hash
+	writes       writeSet // CommitBlock's account, slot and code writes: nonces and balances of every touched account
 	receiptsRoot types.Hash
 	receiptBytes [][]byte
 	receipts     block.Receipts
@@ -271,14 +271,14 @@ func runFastPathBlockMode(t *testing.T, db kv.RwDB, cfg *params.ChainConfig, hea
 		if cfg.Eip1559FeeCollector != nil {
 			out.collector = *ibs.GetBalance(*cfg.Eip1559FeeCollector)
 		}
-		out.stateRoot = ibs.IntermediateRoot()
+		out.writes = commitWrites(t, ibs, cfg.Rules(header.Number.Uint64()))
 		return nil
 	}))
 	return out
 }
 
 // TestTransferFastPathMatchesEVM executes random blocks on both paths and
-// requires the same state root, receipts (root, bytes and fields), gas,
+// requires the same committed write set (nonce and balance of every touched account, slots, code), receipts (root, bytes and fields), gas,
 // inclusion and coinbase/collector credit.
 func TestTransferFastPathMatchesEVM(t *testing.T) {
 	collector := types.BytesToAddress(crypto.Keccak256([]byte("fee-collector")))
@@ -364,7 +364,7 @@ func TestTransferFastPathMatchesEVM(t *testing.T) {
 				}
 				require.Equal(t, slow.coinbase, fast.coinbase, "coinbase balance")
 				require.Equal(t, slow.collector, fast.collector, "collector balance")
-				require.Equal(t, slow.stateRoot, fast.stateRoot, "state root")
+				requireSameWrites(t, slow.writes, fast.writes, "fast vs EVM")
 				t.Logf("seed %d: %d txs, %d included, %d failed, %d fast, %d direct", seed, len(txs), len(fast.included), fast.failed, took, tookDirect)
 
 				// With contract, delegated and precompile recipients and
@@ -382,7 +382,7 @@ func TestTransferFastPathMatchesEVM(t *testing.T) {
 				require.Equal(t, mixedSlow.usedGas, mixedFast.usedGas, "mixed: gas used")
 				require.Equal(t, mixedSlow.receiptsRoot, mixedFast.receiptsRoot, "mixed: receipts root")
 				require.Equal(t, mixedSlow.coinbase, mixedFast.coinbase, "mixed: coinbase balance")
-				require.Equal(t, mixedSlow.stateRoot, mixedFast.stateRoot, "mixed: state root")
+				requireSameWrites(t, mixedSlow.writes, mixedFast.writes, "mixed: fast vs EVM")
 			}
 		})
 	}
