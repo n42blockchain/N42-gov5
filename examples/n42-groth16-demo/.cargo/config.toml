@@ -1,0 +1,8 @@
+[source.crates-io]
+replace-with = "locked"
+
+[source.locked]
+directory = ".build/vendor"
+
+[net]
+offline = true

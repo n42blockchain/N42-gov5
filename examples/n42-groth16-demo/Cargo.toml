@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["methods", "host"]
+
+[profile.release]
+lto = false

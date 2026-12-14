@@ -1,0 +1,8 @@
+/.build/
+/build/
+/target/
+/methods/guest/target/
+__pycache__/
+*.pyc
+/evidence-*/
+*.log
