@@ -80,6 +80,10 @@ func ApplyBlockCommitToIBS(bc *BlockCommit, ibs *IntraBlockState) error {
 		ibs.SetNonce(addr, a.Nonce)
 		if code, ok := codeByHash[a.CodeHash]; ok {
 			ibs.SetCode(addr, code)
+		} else if account.IsEmptyCodeHash(a.CodeHash) && !account.IsEmptyCodeHash(ibs.GetCodeHash(addr)) {
+			// A code clear (EIP-7702 delegation reset) writes no code entry:
+			// the empty code hash in the account row is all that records it.
+			ibs.SetCode(addr, nil)
 		}
 	}
 

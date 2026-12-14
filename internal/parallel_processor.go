@@ -850,9 +850,10 @@ func applyMVSToIBS(mvs *parallel.MVS, numTxs int, ibs *state.IntraBlockState) er
 		case parallel.FieldStorage:
 			storages = append(storages, storageEntry{addr: key.Address, slot: key.Slot, value: value})
 		case parallel.FieldCode:
-			if value != nil {
-				codes = append(codes, codeEntry{addr: key.Address, code: value})
-			}
+			// A nil value is a code clear (an EIP-7702 delegation reset
+			// records nil code): the entry exists only because a
+			// transaction wrote it, so it is applied, as serial does.
+			codes = append(codes, codeEntry{addr: key.Address, code: value})
 		case parallel.FieldStorageWipe:
 			if value != nil {
 				wipes = append(wipes, key.Address)
