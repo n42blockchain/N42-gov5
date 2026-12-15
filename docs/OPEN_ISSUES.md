@@ -4,6 +4,21 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## qmdb root flakes under check mode: main clean, ShardApply (perf-only) fails (2026-12-15, closed for main and the pin)
+
+Suspected flaky QMDB roots (random hash mismatches in lib/qmdb tests, first seen on
+perf/g5-s2 in check mode, unpinned) were tested in two gov5 BUILD turns. Main
+402823c6 lib/qmdb: 160 full-package runs under load (8 parallel lanes plus the
+commitment tests), 80 unpinned and 80 pinned to cores 0-98,100-226,228-255,
+0 failures. Turn 1 (4 tests per process) also had 0 failures on the clean set,
+on core 99 alone and on core 227 alone. The only failure reproduced is
+TestShardApplyEquivalence, perf-only code (lib/qmdb/shard_apply.go on
+perf/g5-s2, absent on main and the pin): 1 of 64 unpinned full-package runs
+(sharded/hist=false/n6000/w32, sibling block 1: seq c82370521bb55756 != sharded
+69775f8bcdec7afd), 0 of 64 on the clean set. Evidence:
+/data/blockchain/gov5-work/flake/turn2.log and flake/G/l1-i8.log. The perf
+follow-up (CPU 99/227 vs clean set at w32, -race) stays on perf/g5-s2.
+
 ## The QMDB scalar fallback has never compiled on amd64 (2026-12-15, open, test gap)
 
 `lib/qmdb/simd_noasm.go` is the scalar path for `!amd64 || purego`, but the three
