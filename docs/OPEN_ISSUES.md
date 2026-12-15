@@ -77,6 +77,65 @@ creation).
 Done when: a legacy-path resume 3 -> 6 with `TreeType` mpt and bmt completes
 and matches an uninterrupted run, with a regression test.
 
+## A re-sent own Timeout after restart counts only through gossip loopback (2026-12-14, open, minor)
+
+After a restart with view v recorded as timed out, `sendTimeout` takes
+the repeat branch (`internal/consensus/hotstuff/timeout.go:65-128`), which
+emits Timeout(v) but never adds it to the member's own collector; only the
+first send does (`processOwnTimeout`, `timeout.go:198`). The member counts
+its own signature only when gossipsub delivers its own publish back to its
+subscription and the receive loop hands it to the engine.
+`TestRestartResentTimeoutCountsOwnSignatureViaGossip`
+(`restart_timeout_loopback_test.go`) passes with that loopback; with
+publishes dropped the TC does not form.
+
+Blast radius: liveness only. If gossip publishing fails and only the AM42
+direct copies leave, the member does not count itself and cannot form
+TC(v) locally with exactly 2f other Timeouts. Peers still count its
+Timeout, so the fleet forms TC(v) elsewhere and the member follows it.
+
+Done when: the repeat branch adds the member's own Timeout to its
+collector (as the first send does), and the test passes with publishes
+dropped.
+
+## Restart does not verify the committed QC once the validator set has changed (2026-12-14, open)
+
+The restart check of the last committed QC C (`planRestartLocked`,
+`internal/consensus/hotstuff/am50_restore.go`) and the record merge's
+preference for the copy of C that verifies (`committedQCMergeCheck`, used by
+`openVoteStore` in `vote_store.go`) both verify only against a validator set
+known exactly (`ExactValidatorSetForView`). Review findings C and E of the
+duet restart report (2026-12-13), fixed on fix/restart-committed-qc-verify,
+leave two limits:
+
+- A C at or below the persisted view is skipped when its set is not exact,
+  which covers every view in epoch >= 1 without a held set change. It is
+  installed unchecked and unmarked, as before. Marking it instead (the AM50
+  path used for C above the view) would refuse production at every restart
+  in a later epoch.
+- `openVoteStore` merges the vote store into chaindata before
+  `recoverEpochState` restores the epoch state, so the merge check sees the
+  engine's start-up epoch state. For views past epoch 0 it reports "not
+  checked" and the incoming copy is kept, as before.
+
+Each skip logs a WARN (`committed QC NOT verified`, reason `set-not-exact`)
+and counts `hotstuff_committed_qc_unchecked_total`
+(`TestCommittedQCUncheckedInLaterEpochIsReported`).
+
+Blast radius: liveness and serving only. A damaged C can be installed and
+served (commit_qc/1) until the next commit replaces it. No vote depends on
+it.
+
+Done when: the epoch state is restored before `openVoteStore` merges, and
+the set of every committed view is known exactly at restart (persisted per
+epoch), so both checks verify C in any epoch and the counter stays zero on
+a clean restart in epoch >= 1.
+
+## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
+
+- Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
+- Pin 3fc75ccb only: recoverState installs the persisted lock only when the record view > 1, so a member that commit-voted at view 1 restarts with the genesis lock and the restart lock guard passes it. Fixed on main; not reachable at chain 94 heights.
+
 ## Parallel execution differs from serial: real defects found (2026-12-14, open; the 2026-12-13 "write sets match" note is superseded)
 
 `TestCoreTProcessParallelMatchesSequential` in

@@ -315,7 +315,13 @@ func (s *Service) openVoteStore() (retErr error) {
 			if e = s.profile1CheckStoredEpochs("chaindata", tx); e != nil {
 				return e
 			}
-			if e = SaveConsensusState(tx, journal); e != nil {
+			// Review finding E: of two copies of the same committed QC,
+			// the one that verifies wins, whichever store holds it.
+			var check committedQCCheck
+			if ce := s.engine.Engine(); ce != nil {
+				check = ce.committedQCMergeCheck
+			}
+			if e = saveConsensusStateChecked(tx, journal, check); e != nil {
 				return e
 			}
 			return saveVoteEpoch(tx, epochs)

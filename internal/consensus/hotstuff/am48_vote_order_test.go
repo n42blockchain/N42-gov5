@@ -153,6 +153,30 @@ var (
 	am48Stores = []string{"main", "separate"}
 )
 
+// am48NoLockGuard turns the restart lock guard off for the shared vector
+// rows: they journal watermarks without the lock an honest commit vote
+// writes (the table abstracts the lock away), so the guard would refuse
+// them before the 5a/5b rules under test run. The guard has its own tests
+// (restart_lock_lowered_test.go).
+var am48NoLockGuard bool
+
+// am48VectorRowLock sets am48NoLockGuard for the rest of the (sub)test
+// when the row's record breaks the guard's invariant (its commit-vote
+// watermark is not covered by its lock), and logs that it did.
+func am48VectorRowLock(t *testing.T, lock QuorumCertificate, lcvv ViewNumber) {
+	t.Helper()
+	st := &ConsensusState{LockedQC: lock, LastCommitVotedView: lcvv}
+	if lcvv > 0 {
+		st.LastCommitVotedHash = am48XCommit
+	}
+	if checkRestoredLockCoversCommitVote(st) == nil {
+		return
+	}
+	t.Logf("AM48 vector row needs the lock-guard switch: lock view %d, commit-vote watermark %d", lock.View, lcvv)
+	am48NoLockGuard = true
+	t.Cleanup(func() { am48NoLockGuard = false })
+}
+
 type am48Node struct {
 	s  *Service
 	e  *ConsensusEngine
@@ -178,6 +202,7 @@ func am48Start(t *testing.T, setup *testSetup, mode string, db kv.RwDB, path str
 			t.Fatal(err)
 		}
 	}
+	s.restartLockGuardOff = am48NoLockGuard
 	if err := s.SetOperatorVoteFloor(0); err != nil {
 		t.Fatal(err)
 	}
@@ -407,6 +432,8 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 					setup := newTestSetup(t, 4)
 					v := am48Base(t, setup)
 					w := row.Watermarks
+					// The record keeps the fresh start's genesis lock.
+					am48VectorRowLock(t, GenesisQC(), am48Map(*w.LastCommitVotedView, v))
 					n := am48RestartFrom(t, setup, mode, store, am48Map(*row.NodeView, v),
 						am48Map(*w.LastVotedView, v), am48Map(*w.LastCommitVotedView, v), am48Map(*w.TimeoutView, v))
 					vIn := am48Map(*row.Incoming.View, v)
@@ -467,6 +494,13 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					lock, committed := qc(row.LockView, 1, row.LockVerifies), qc(row.CommittedView, 2, row.CommittedVerifies)
 					w := row.Watermarks
 					lvv, lcvv, tv := m(w.LastVotedView), m(w.LastCommitVotedView), m(w.TimeoutView)
+					if lcvv > 0 && lock.View == lcvv {
+						// An honest record holds, at the commit vote's view,
+						// the lock on the block it commit-voted (PrepareQC(v)
+						// journalled with the vote): the table leaves the
+						// block open, so it is the commit-vote block here.
+						lock = am48QC(t, setup, mode, lock.View, am48XCommit)
+					}
 
 					db := memdb.NewTestDB(t)
 					path := ""
@@ -494,6 +528,7 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 						x := uint64(*row.PersistedView)
 						want = &x
 					}
+					am48VectorRowLock(t, lock, lcvv)
 					n, err := am48TryStart(t, setup, mode, db, path)
 					if want == nil {
 						if err == nil || !errors.Is(err, ErrRestoreLockFailed) {
@@ -574,6 +609,7 @@ func am48TryStart(t *testing.T, setup *testSetup, mode string, db kv.RwDB, path 
 			t.Fatal(err)
 		}
 	}
+	s.restartLockGuardOff = am48NoLockGuard
 	if err := s.SetOperatorVoteFloor(0); err != nil {
 		t.Fatal(err)
 	}
