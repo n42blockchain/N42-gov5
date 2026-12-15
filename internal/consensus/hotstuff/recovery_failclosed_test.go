@@ -30,7 +30,7 @@ func TestServiceRejectsCorruptRecovery(t *testing.T) {
 					if mode == "future-qc-behind" {
 						e.roundState.AdvanceView(20)
 					}
-					st := &ConsensusState{View: 10, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), LastVotedView: 10, LastVotedHash: types.Hash{42}}
+					st := &ConsensusState{View: 10, LockedQC: QuorumCertificate{View: 9, BlockHash: types.Hash{41}}, LastCommittedQC: GenesisQC(), LastVotedView: 10, LastVotedHash: types.Hash{42}}
 					st.LockedQC.View = 11
 					return SaveConsensusState(tx, st)
 				}
@@ -59,7 +59,7 @@ func TestServiceRecoveryPreservesVoteCommitments(t *testing.T) {
 	if err := s.recoverState(); err != nil {
 		t.Fatalf("fresh store: %v", err)
 	}
-	st := &ConsensusState{View: 10, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), LastVotedView: 10, LastVotedHash: types.Hash{42}, LastCommitVotedView: 9, LastCommitVotedHash: types.Hash{41}}
+	st := &ConsensusState{View: 10, LockedQC: QuorumCertificate{View: 9, BlockHash: types.Hash{41}}, LastCommittedQC: GenesisQC(), LastVotedView: 10, LastVotedHash: types.Hash{42}, LastCommitVotedView: 9, LastCommitVotedHash: types.Hash{41}}
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
 		t.Fatal(err)
 	}

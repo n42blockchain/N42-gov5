@@ -631,6 +631,12 @@ type Service struct {
 	// journalStart: the start found a vote journal, so AM42 item 1
 	// announces the stored view once the first peer is up.
 	journalStart bool
+	// restartLockGuardOff skips the restart lock guard (restart_lock_guard.go).
+	// TEST-ONLY: set only by the AM48 vector harness (am48_vote_order_test.go)
+	// for rows that journal vote watermarks with no lock behind them, which no
+	// honest record holds. Never set by an env var, flag, config field or
+	// exported setter; NewService leaves it false.
+	restartLockGuardOff bool
 	// viewCertClient is the R3 asker, nil when this node does not ask.
 	viewCertClient *ViewCertClient
 	// AM42 transport: the network (nil: gossip only), the receiver's rate
@@ -2012,8 +2018,11 @@ func (s *Service) recoverState() error {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
 	// A lock or committed QC above the persisted view is no longer refused
-	// here: the AM48 1.5b repair below re-checks it (a pin binary writes
-	// L > V, and so does a crash between the lock write and the view write).
+	// here: the AM48 1.5b repair below re-checks it. Records this binary
+	// writes through its own message flow never hold one (every crash point
+	// keeps L.view <= V and C.view < V, TestRestartE2ERecordInvariant), so
+	// that entry guards records from older binaries (a pin binary writes
+	// L > V) and damaged or edited records only.
 	// The active epoch may have reached disk before its round checkpoint.
 	// Never seed an already-restored validator set back into an earlier epoch.
 	ce := s.engine.Engine()
@@ -2039,6 +2048,16 @@ func (s *Service) recoverState() error {
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
 		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
 
+	// The lock about to be installed must cover the journalled commit vote
+	// (restart_lock_guard.go); a lowered lock would let the view-only vote
+	// rule accept a sibling of a block this node helped commit.
+	if err := checkRestoredLockCoversCommitVote(state); err != nil && !s.restartLockGuardOff {
+		log.Error("hotstuff: persisted lock does not cover the journalled commit vote; refusing to start",
+			"lockedQCView", state.LockedQC.View, "lockedQCHash", state.LockedQC.BlockHash,
+			"lastCommitVotedView", state.LastCommitVotedView, "lastCommitVotedHash", state.LastCommitVotedHash)
+		return err
+	}
+
 	// The engine was already created by adapter.New(). Reinitialize it with
 	// the recovered state whenever a journal exists, whatever its view: a
 	// fresh engine is at view 1, and a journal at view 1 (a commit vote in
@@ -2049,8 +2068,9 @@ func (s *Service) recoverState() error {
 	if ce == nil {
 		return nil
 	}
-	// AM48 1.5b / AM50: the restart view, the re-check of L and C above the
-	// view, the unverified-at-restore marks. Journalled before anything is
+	// AM48 1.5b / AM50: the restart view, the re-check of L above the view
+	// and of C (at any view when its set is known exactly, review finding
+	// C), the unverified-at-restore marks. Journalled before anything is
 	// applied, and nothing is signed before the engine runs.
 	plan, err := ce.PlanRestart(state)
 	if err != nil {
@@ -2156,6 +2176,12 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 		if plan.resetTimeouts {
 			state.ConsecutiveTimeouts = 0
 		}
+		changed = true
+	}
+	if plan.lockFromCommitted && !sameQC(&state.LockedQC, &state.LastCommittedQC) {
+		// Review R3: the lock is raised to the verified committed QC and
+		// journalled before the engine is restored with it.
+		state.LockedQC = state.LastCommittedQC.Clone()
 		changed = true
 	}
 	if m := plan.lockMark; m.isSet() && (state.UnverifiedLockView != m.view || state.UnverifiedLockHash != m.hash) {

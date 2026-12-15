@@ -163,7 +163,19 @@ type ConsensusState struct {
 // window re-votes in a view it had already committed to — the exact
 // equivocation the vote journal exists to prevent.
 func SaveConsensusState(tx kv.RwTx, state *ConsensusState) error {
-	state, err := mergeMonotonic(tx, state)
+	return saveConsensusStateChecked(tx, state, nil)
+}
+
+// committedQCCheck checks a committed QC for the record merge (review
+// finding E): ok when it verifies, checked false when it cannot be checked
+// (its validator set is not known exactly).
+type committedQCCheck func(qc *QuorumCertificate) (ok, checked bool)
+
+// saveConsensusStateChecked is SaveConsensusState whose merge prefers, of
+// two different certificates for the same view and block, the committed QC
+// that verifies under check (nil: no check, the incoming copy is kept).
+func saveConsensusStateChecked(tx kv.RwTx, state *ConsensusState, check committedQCCheck) error {
+	state, err := mergeMonotonic(tx, state, check)
 	if err != nil {
 		return err
 	}
@@ -332,7 +344,7 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 //
 // Both reset tools (cmd/hotstuff-reset, cmd/qs-hsreset) DELETE the key rather
 // than writing a lower state, so deliberate rollback still works.
-func mergeMonotonic(tx kv.RwTx, state *ConsensusState) (*ConsensusState, error) {
+func mergeMonotonic(tx kv.RwTx, state *ConsensusState, check committedQCCheck) (*ConsensusState, error) {
 	prev, err := LoadConsensusState(tx)
 	if err != nil {
 		// An unreadable record must not silently become a blank slate: refusing
@@ -342,10 +354,14 @@ func mergeMonotonic(tx kv.RwTx, state *ConsensusState) (*ConsensusState, error) 
 	if prev == nil {
 		return state, nil
 	}
-	return mergeConsensusStates(state, prev)
+	return mergeConsensusStatesChecked(state, prev, check)
 }
 
 func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) {
+	return mergeConsensusStatesChecked(state, prev, nil)
+}
+
+func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCCheck) (*ConsensusState, error) {
 	if prev == nil {
 		return state, nil
 	}
@@ -411,7 +427,7 @@ func mergeConsensusStates(state, prev *ConsensusState) (*ConsensusState, error) 
 	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
 		return nil, err
 	}
-	if err := mergeCommittedQC(&merged.LastCommittedQC, state, prev); err != nil {
+	if err := mergeCommittedQC(&merged.LastCommittedQC, state, prev, check); err != nil {
 		return nil, err
 	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
@@ -461,7 +477,12 @@ func committedFailed(rec, other *ConsensusState) bool {
 // conflicting with it, so a valid commit for that view never makes every
 // state write fail. dst starts as state's QC. A failed QC never replaces one
 // that is not failed; unverified (kind 2) QCs keep the monotonic rule.
-func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error {
+//
+// Review finding E: two different certificates for the same view and block
+// (a damaged copy in one store) keep the incoming one, unless check says the
+// incoming copy fails and the other verifies. If both verify, or either
+// cannot be checked, the incoming copy is kept as before.
+func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState, check committedQCCheck) error {
 	stateQC, prevQC := &state.LastCommittedQC, &prev.LastCommittedQC
 	stateFailed, prevFailed := committedFailed(state, prev), committedFailed(prev, state)
 	switch {
@@ -473,7 +494,24 @@ func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error
 		*dst = *prevQC
 		return nil
 	}
+	if check != nil && stateQC.View != 0 && stateQC.View == prevQC.View &&
+		stateQC.BlockHash == prevQC.BlockHash && !sameQC(stateQC, prevQC) && preferPrevCommittedQC(stateQC, prevQC, check) {
+		log.Warn("hotstuff: record merge kept the stored committed QC: the incoming copy for the same view and block fails its check",
+			"view", prevQC.View, "block", prevQC.BlockHash)
+		*dst = *prevQC
+		return nil
+	}
 	return mergeQCMonotonic(dst, *prevQC, "last committed")
+}
+
+// preferPrevCommittedQC reports whether the incoming copy was checked and
+// fails while the stored copy verifies.
+func preferPrevCommittedQC(stateQC, prevQC *QuorumCertificate, check committedQCCheck) bool {
+	if ok, checked := check(stateQC); !checked || ok {
+		return false
+	}
+	ok, checked := check(prevQC)
+	return checked && ok
 }
 
 // warnFailedCommitReplaced logs (WARN + counter) a failed committed QC
@@ -487,7 +525,8 @@ func mergeCommittedQC(dst *QuorumCertificate, state, prev *ConsensusState) error
 // no evidence of a commit, and refusing would only turn a corrupted record
 // into a node that never starts. The winner is not trusted blindly either:
 // a C above the restored view goes through the restart plan's check, like
-// any on-disk C, and a C at or below it sets nothing.
+// any on-disk C, and so does a C at or below it whose set is known exactly
+// (review finding C).
 func warnFailedCommitReplaced(failed, kept *QuorumCertificate) {
 	if failed.View != kept.View || sameQC(failed, kept) {
 		return

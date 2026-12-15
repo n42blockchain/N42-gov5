@@ -1,0 +1,145 @@
+# Committed-head vote rule (design note, 2026-12-14, not implemented on main)
+
+Status: design only. Port of the perf-branch rule (gov5 commits 031dd49fb
+and 6c6d0affb: `internal/consensus/hotstuff/committed_floor.go`,
+`vote_defer_retry.go`; the safety halt in `safety_halt.go` is already on
+main). Written client-neutral so gov5, rs and 26 implement the same rule.
+
+## Problem
+
+The HotStuff-2 vote rule compares views only: a proposal is voted when
+`justify.view >= lock.view` and the block extends its justify block. Both
+inputs come from the consensus record. When that record is gone or lower
+than what the node actually did, nothing stops the node from voting for a
+block that conflicts with a block it has already committed:
+
+- R2 (lock guard review, 2026-12-14): the record is lost, the member is
+  rebuilt by sync and started with an operator vote floor. Its lock is
+  genesis, and above the floor it votes for a sibling of its committed
+  block. The AM43 floor only refuses views at or below the floor.
+- Round S131 (2026-10-24): every consensus record was reset; three nodes
+  that had committed block f343 voted for its sibling at the same height,
+  and the fleet split.
+
+The chain layer refuses to COMMIT a conflicting block (commit-conflict
+check, safety halt), but by then the conflicting QC may already exist. The
+rule below stops the node from helping to form it.
+
+## Rule
+
+**Every vote must extend the committed head. A vote whose ancestry to the
+committed head is unresolved abstains; it never passes by default.**
+
+- Committed head (C): the highest block this node's chain has committed,
+  as the chain database records it. This is the QC-backed committed-head
+  marker that only the commit-to-canonical step writes (gov5:
+  `HotStuffCommittedHead`), not the consensus record and not the in-memory
+  lock. It survives the loss or reset of the consensus record because it
+  lives with the chain data, and a node rebuilt by sync has it from sync.
+- Applies to every signature that endorses a block: the Round-1 (prepare)
+  vote, the Round-2 (commit) vote, a leader's proposal (the proposal is
+  the leader's Round-1 commitment), and every held, deferred or re-sent
+  form of these. It does not apply to Timeouts, which endorse no block.
+- Verdict for block B against C (height h_C):
+  - **allow**: B == C; or B is at or below h_C and is the canonical
+    (committed) block at its height; or B is above h_C and its ancestor at
+    height h_C is C.
+  - **refuse**: B is at or below h_C and is not the committed block at its
+    height; or the walk from B down to height h_C reaches a block other
+    than C.
+  - **wait** (unresolved ancestry): some link from B down to height h_C is
+    not known locally; or the walk exceeds a bound (gov5: 4 x the imported
+    block window); or the committed-head marker cannot be read.
+- A refuse drops the vote for good (logged, counted). A wait holds it and
+  re-checks on every event that can add a link or move C: a header becomes
+  known, a block is checked or imported, the committed head advances. Gov5
+  also uses a bounded timer (20 ms steps, about 6 s). The held vote is
+  released only by running the vote path again, so every other check of an
+  immediate vote applies; a view change drops it.
+- No committed head beyond genesis: allow (a fresh chain has nothing to
+  conflict with).
+- Local commit: a Decide or CommitQC whose block refuses is not committed
+  locally (the view still follows), and the existing safety halt handles a
+  verified conflicting CommitQC.
+
+## What "unresolved ancestry" means after a sync or a floor start
+
+- After a sync the chain database holds the committed chain up to C, with
+  headers. Blocks above C are proposals not yet seen: their parent links
+  arrive with the proposal and the block-known events. A proposal whose
+  parent is C, or whose parent is a block the node has seen extend C,
+  resolves at once. One whose parent the node has never seen (it is behind
+  by more than the window, or the parent's header has not arrived yet)
+  waits until the header or block arrives.
+- After a floor start with no record, the lock is genesis but C is the
+  synced committed head, so the rule protects from the first vote. Until
+  the first new commit, every proposal must extend C. A proposal for a
+  sibling of C refuses even though the view-only lock rule would pass it.
+- The window matters: a node lagging behind by more than its parent window
+  waits instead of voting; it does not fail open. Gov5's
+  `N42_FLOOR_LAG_HEADERS` keeps hash-bound parent links in a 1024-block
+  window for this case.
+
+## Liveness
+
+Honest members still reach 2f+1:
+
+- An honest leader proposes on the highest certified block. Any committed
+  block is an ancestor of every later certified block (HotStuff-2 safety
+  among honest quorums), so every honest member's C is an ancestor of the
+  proposal, and their verdict is allow once they have the links.
+- The links arrive with the normal flow: the proposal names its parent,
+  the parent's header is known from the previous view, and the commit of C
+  happened through blocks every member imported or saw. A member that is
+  briefly missing a link waits, and the re-check on header-known, checked,
+  imported and committed-head events releases it within the view. The
+  6c6d0affb fix exists because the first version dropped waits instead of
+  holding them, and a lagging trio then let a view time out.
+- A wait is never worse than an abstention: if more than f members wait
+  for the whole view, the view times out and the next leader re-proposes.
+  Timeouts are not gated, so view change still works.
+- Members whose C is behind the others' (they missed a commit) still
+  allow: the proposal extends their C too, because it extends the newer
+  committed block, which extends theirs.
+
+## Interaction with the AM43 vote floor and runbook R5
+
+- The AM43 floor and this rule are independent and both apply: the floor
+  refuses any signature at or below the floor view (equivocation
+  protection for a key whose journal is lost); this rule refuses any block
+  that conflicts with the committed chain (protection for a lock that is
+  lost or lowered). The floor says nothing about which block; this rule
+  says nothing about views.
+- Proposed runbook rule R5 (rebuilt validator): start only after the old
+  instance is stopped; floor = highest view seen on the network + 20;
+  before the floor ends, the operator confirms in the log that the member
+  processed a commit above that reading; one rebuilt member at a time.
+  - With this rule, R5's commit check stops being a safety step and
+    becomes a liveness check. Even if the floor ends before the member saw
+    a new commit, its votes cannot conflict with its synced committed head.
+  - What R5 still covers that this rule does not: a sibling of a block the
+    member never committed locally but had commit-voted before the loss
+    (its synced C is below that block). Only the lock protects that block,
+    and the lock is gone. The floor (signatures above the old instance's
+    views) plus seeing a commit above the reading (which raises the lock
+    past it) is what covers that window. Keep R5.
+  - Leader at a view above the floor before any commit: with this rule its
+    proposal must also extend C. Peers may still reject it (its justify is
+    old), which is the R2 runbook case (wait for the next commit by
+    another leader). It costs liveness only.
+
+## Not in scope
+
+- The rule needs the committed head from the chain database, so a client
+  that keeps consensus and chain data in different stores must read the
+  chain's marker, not the consensus record.
+- Restoring a lowered lock from the committed QC at restart is a separate,
+  smaller fix (gov5 `planRestartLocked`, lock raised to a verified C). It
+  covers a lock below the record's own C, not a lost record.
+
+Done when: every vote site in each client (prepare, commit, proposal, held,
+deferred and re-sent votes) checks the verdict, refuse and wait are kept
+apart with wait held and re-checked, the R2 shape of the lock guard review
+(record lost, operator floor, sibling of the committed block) gets no vote,
+and an honest fleet with one member lagging by more than one block still
+commits every view.

@@ -71,6 +71,13 @@ var (
 	// metricFailedCommitReplaced counts failed committed QCs replaced in the
 	// record merge by a different certificate at the same view (review R3-2).
 	metricFailedCommitReplaced = prometheus.GetOrCreateCounter("hotstuff_failed_commit_replaced_same_view_total", false)
+	// metricCommittedQCUnchecked counts committed QCs left unverified at
+	// restart (C at or below the view) or in the vote store merge because
+	// their validator set is not known exactly (docs/OPEN_ISSUES.md).
+	metricCommittedQCUnchecked = prometheus.GetOrCreateCounter("hotstuff_committed_qc_unchecked_total", false)
+	// metricLockRaisedToCommitted counts restarts whose persisted lock was
+	// below the verified committed QC and was raised to it (review R3).
+	metricLockRaisedToCommitted = prometheus.GetOrCreateCounter("hotstuff_restart_lock_raised_to_committed_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -138,6 +145,32 @@ func (e *ConsensusEngine) verifyRestoreQCLocked(qc *QuorumCertificate, vs *Valid
 	return err
 }
 
+// committedQCMergeCheck is the record merge's committed-QC check (review
+// finding E): the restart check of planRestartLocked, against the exact set
+// for the QC's view, under the engine lock. A QC whose set is not known
+// exactly is not checked. Callers inside a database transaction may use it
+// only before the engine runs (openVoteStore), so the lock is never held by
+// a goroutine waiting for that transaction.
+func (e *ConsensusEngine) committedQCMergeCheck(qc *QuorumCertificate) (ok, checked bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	vs, exact := e.exactSetForViewLocked(qc.View)
+	if !exact {
+		noteCommittedQCUnchecked("vote-store-merge", qc)
+		return false, false
+	}
+	return e.verifyRestoreQCLocked(qc, vs) == nil, true
+}
+
+// noteCommittedQCUnchecked logs (WARN + counter) a committed QC that is not
+// verified because the validator set of its view is not known exactly
+// (epoch >= 1 without a held set change). where names the check skipped.
+func noteCommittedQCUnchecked(where string, qc *QuorumCertificate) {
+	metricCommittedQCUnchecked.Inc()
+	log.Warn("hotstuff: committed QC NOT verified: its validator set is not known exactly",
+		"check", where, "committedView", qc.View, "block", qc.BlockHash, "reason", "set-not-exact")
+}
+
 // restartPlan is the outcome of the 1.5b restore: the restart view, whether
 // L or C set it (c resets), and the marks.
 type restartPlan struct {
@@ -148,6 +181,9 @@ type restartPlan struct {
 	commitMark    restoreMark
 	// lockRechecked: a mark persisted with L was checked and cleared.
 	lockRechecked bool
+	// lockFromCommitted: C verified and is above L, so the lock is raised
+	// to C (the restart form of RoundState.Commit raising the lock).
+	lockFromCommitted bool
 }
 
 // PlanRestart is planRestartLocked under the engine lock.
@@ -199,6 +235,7 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 	}
 
 	committed := &st.LastCommittedQC
+	verifiedC := false
 	commitMarked := restoreMarkNames(st.UnverifiedCommitView, st.UnverifiedCommitHash, committed)
 	if restoreMarkNames(st.FailedCommitView, st.FailedCommitHash, committed) {
 		// Review F3: failed at an earlier start or at runtime. Never
@@ -228,9 +265,46 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 				"shipped (precondition open): falling back to the persisted view for this term, C is kept "+
 				"out of production", "committedView", committed.View, "block", committed.BlockHash,
 				"persistedView", v, "err", err)
-		} else if committed.View > v && committed.View+1 > plan.view {
-			plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
+		} else {
+			verifiedC = true
+			if committed.View > v && committed.View+1 > plan.view {
+				plan.view, plan.resetTimeouts, plan.source = committed.View+1, true, "committed"
+			}
 		}
+	} else if committed.View != 0 {
+		// Review finding C: a C at or below the view (every C the message
+		// flow writes) is checked too when its set is known exactly, and a
+		// failure takes the failed-C path above. A C whose set is not
+		// known exactly is installed unchecked and unmarked as before: a
+		// mark here would refuse production at every restart in a later
+		// epoch.
+		if vs, exact := e.exactSetForViewLocked(committed.View); !exact {
+			noteCommittedQCUnchecked("restart", committed)
+		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+			plan.commitMark = markOf(committed)
+			plan.commitMark.failed = true
+			metricAM48CommitFallback.Inc()
+			log.Error("hotstuff: AM48 1.5b committed QC at or below the view FAILS its check; "+
+				"it is not installed and is kept out of production", "committedView", committed.View,
+				"block", committed.BlockHash, "persistedView", v, "err", err)
+		} else {
+			verifiedC = true
+		}
+	}
+	if verifiedC && committed.View > lock.View {
+		// Review R3 (lock guard review, 2026-12-14): a lock below this
+		// node's own verified committed QC is outside the protocol
+		// (Commit and Decide raise the lock to the CommitQC, so an honest
+		// record has L >= C). Restoring it would let the view-only vote
+		// rule accept a sibling of the committed block, so the lock is
+		// raised to C. A C that failed, or whose set is not known
+		// exactly, raises nothing. The old lock's AM50 mark goes with it.
+		plan.lockFromCommitted = true
+		plan.lockMark = restoreMark{}
+		metricLockRaisedToCommitted.Inc()
+		log.Warn("hotstuff: persisted lock below the verified committed QC; lock raised to the committed QC",
+			"lockView", lock.View, "lockBlock", lock.BlockHash, "committedView", committed.View,
+			"committedBlock", committed.BlockHash, "persistedView", v)
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
 		// Unreachable: fixed membership makes every lookup exact.
