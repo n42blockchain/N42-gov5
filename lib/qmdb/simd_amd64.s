@@ -1,3 +1,5 @@
+//go:build !purego
+
 // 8-way BLAKE3 single-block compression with VERBATIM flags.
 // Vendored from lukechampine.com/blake3@v1.4.1 guts/compress_amd64.s
 // (avo-generated, BSD licensed) with two changes:

@@ -25,6 +25,8 @@ import (
 )
 
 func main() {
+	// The scalar fallback (simd_noasm.go) builds under purego; the kernels must not.
+	ConstraintExpr("!purego")
 	genGlobals()
 	genCompressNodes16AVX512()
 	genCompressLeaves16AVX512()

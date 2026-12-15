@@ -4,6 +4,17 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## The QMDB scalar fallback has never compiled on amd64 (2026-12-15, open, test gap)
+
+`lib/qmdb/simd_noasm.go` is the scalar path for `!amd64 || purego`, but the three
+amd64 assembly files had no build constraint, so `go build -tags purego ./lib/qmdb/`
+on amd64 failed ("prefetcht0 defined in both Go and assembly"). The scalar
+hashNode / hashNodesRun / leaf paths are therefore untested on this box: no CI run
+and no equivalence test has ever executed them against the AVX2 / AVX-512 kernels.
+Branch fix/qmdb-purego-build makes the package build under purego (constraint on
+each .s, avo generator emits it). Done = that build fix merged plus a CI step that
+runs lib/qmdb under `-tags purego` and compares roots with the SIMD build.
+
 ## A re-sent own Timeout after restart counts only through gossip loopback (2026-12-14, open, minor)
 
 After a restart with view v recorded as timed out, `sendTimeout` takes
