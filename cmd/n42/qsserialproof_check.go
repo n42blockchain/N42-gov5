@@ -73,9 +73,9 @@ func (c *serialProofChecker) checkHeader(n uint64, hdr rawdb.ExecutedResult) (ui
 func diffExecuted(what string, theirs, mine rawdb.ExecutedResult) string {
 	switch {
 	case theirs.Root != mine.Root:
-		return fmt.Sprintf("%s: state root %x != serial %x", what, theirs.Root[:8], mine.Root[:8])
+		return fmt.Sprintf("%s: state root %x != serial %x", what, theirs.Root, mine.Root)
 	case theirs.ReceiptHash != mine.ReceiptHash:
-		return fmt.Sprintf("%s: receipts root %x != serial %x", what, theirs.ReceiptHash[:8], mine.ReceiptHash[:8])
+		return fmt.Sprintf("%s: receipts root %x != serial %x", what, theirs.ReceiptHash, mine.ReceiptHash)
 	case theirs.GasUsed != mine.GasUsed:
 		return fmt.Sprintf("%s: gas used %d != serial %d", what, theirs.GasUsed, mine.GasUsed)
 	case theirs.Bloom != mine.Bloom:
