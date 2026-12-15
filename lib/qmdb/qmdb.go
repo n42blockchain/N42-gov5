@@ -194,6 +194,11 @@ type twig struct {
 	metaDirty bool
 	// inSet: the twig is in the tree's changed-twig set (twig_set.go).
 	inSet bool
+	// blobOnDisk: a leaf blob for this twig was observed in the leaf store
+	// (hydrated from it, or found by FlushTo's presence check). FlushTo only
+	// reclaims a sealed twig's dead entry rows once its blob is known to be
+	// persisted, since the blob is then the only record of the frozen leaves.
+	blobOnDisk bool
 }
 
 var bitsDomain = [1]byte{0x03}
