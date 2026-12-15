@@ -371,6 +371,14 @@ type Tree struct {
 	// rows on disk).
 	stagedDead []uint64
 
+	// stagedBlobs holds the twigs whose leaf blob the last FlushTo wrote
+	// while their surrounding transaction has not committed yet. CommitFlush
+	// marks them blobOnDisk, so the dead-row reclaim knows the blob exists
+	// without reading it back through the leaf store (on perf/g5-s2 the
+	// lag writer's capture runs with the leaf store on a finished import
+	// read tx, where every read fails). AbortFlush drops them.
+	stagedBlobs []int
+
 	// Incremental upper tree (binary Merkle over twig roots). upper is a heap of
 	// size 2*upCap (upCap = pow2 >= len(twigs)): upper[1] is the world root and
 	// the twig roots occupy [upCap, upCap+len(twigs)), padded with nullHash. Twig

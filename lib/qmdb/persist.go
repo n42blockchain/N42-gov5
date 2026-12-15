@@ -286,6 +286,7 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 		// errTwigMetaInconsistent. Make sure the blob exists first (rebuilding
 		// it from the still-present rows), and keep the rows when it cannot.
 		keep := t.ensureBlobsForReclaim()
+		staged := len(t.stagedDead)
 		for _, s := range t.deadFlushed {
 			if _, hold := keep[int(s/TwigSize)]; hold {
 				// No blob and none could be rebuilt: the row stays on disk
@@ -300,7 +301,7 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 			// re-queues.
 			t.stagedDead = append(t.stagedDead, s)
 		}
-		st.DeadRows = len(t.stagedDead)
+		st.DeadRows = len(t.stagedDead) - staged
 		t.deadFlushed = t.deadFlushed[:0]
 	}
 	now = time.Now()
@@ -347,6 +348,7 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 				return flushedThrough, bytesW, err
 			}
 			bytesW += 8 + len(blob)
+			t.stagedBlobs = append(t.stagedBlobs, id)
 			leafRows++
 			leafBytes += 8 + len(blob)
 		}
@@ -428,6 +430,12 @@ func (t *Tree) scanFlushTwigs(sel []int) []int {
 // committed: the staged dead-row deletes are durable and can be forgotten.
 func (t *Tree) CommitFlush() {
 	t.stagedDead = t.stagedDead[:0]
+	for _, id := range t.stagedBlobs {
+		if id < len(t.twigs) && t.twigs[id] != nil {
+			t.twigs[id].blobOnDisk = true
+		}
+	}
+	t.stagedBlobs = t.stagedBlobs[:0]
 	if t.stagedFlushValid {
 		t.flushedThrough = t.stagedFlushThrough
 		t.stagedFlushValid = false
@@ -442,6 +450,7 @@ func (t *Tree) AbortFlush() {
 	t.stagedFlushValid = false
 	t.deadFlushed = append(t.deadFlushed, t.stagedDead...)
 	t.stagedDead = t.stagedDead[:0]
+	t.stagedBlobs = t.stagedBlobs[:0]
 }
 
 // LoadFrom rebuilds the in-memory forest from a previously-flushed positional
@@ -535,6 +544,7 @@ func (t *Tree) resetForLoad() {
 	t.nDirtyTwigs = 0
 	t.deadFlushed = nil
 	t.stagedDead = nil
+	t.stagedBlobs = nil
 	t.flushedResident = 0
 	// A reload replaces the in-memory tree wholesale, so any death stamps still
 	// pending in the recorder describe the ABANDONED tree (e.g. a failed
