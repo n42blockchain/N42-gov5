@@ -117,3 +117,28 @@ item; a design note comes first.
 Relation to R2: a rebuilt member can be leader above its floor before it has seen a commit. Its proposals
 are then rejected because its lock is low. That costs liveness only, and R2's remedy applies: wait for
 the next commit by another leader. Do not restart it and do not lower its floor.
+
+## R6. CPU affinity of every member (2026-12-15, perf coordinator ruling, all three clients)
+
+Every n7 member process runs with a CPU affinity that excludes CPUs 99 and 227. Those two CPUs are one
+physical core with a history of wrong vector results and process crashes. This is an operator procedure only:
+the frozen launcher is not edited and the pin does not change.
+
+Core set: PLAN-N7 §5 gives the members (gov5 m0, m1 and the follower included) CPUs `64-98,100-127`, and
+tools `32-63`. Where no set is assigned, use `0-98,100-226,228-255`.
+
+gov5 wraps every launcher call that starts a process (start, restart, follower-start); the children inherit
+the affinity:
+
+    taskset -c 64-98,100-127 gov5-n7-launcher.sh <command> ...
+
+After the start and before the cutover go, record the affinity of every member pid:
+
+    for p in <member pids>; do echo "$p $(grep Cpus_allowed_list /proc/$p/status)"; done
+
+Use the real node pid, not the setsid wrapper. A member whose list contains 99 or 227 is stopped and
+restarted correctly under the restart rules in force: the old instance is stopped first, and the
+consensus state is left untouched.
+
+At the N7 cell, no affinity record exists for the gov5 members: the frozen launcher sets none, and the gov5
+notes record no wrapper.
