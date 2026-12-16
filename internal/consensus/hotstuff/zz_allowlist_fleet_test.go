@@ -259,7 +259,11 @@ type alFleet struct {
 // newAlFleet builds the fleet. listed[i], when set, is the (stale) id the
 // others list for validator i. extra are further allowlisted peers (the
 // operator's relays). The services are started after every list is in.
-func newAlFleet(t *testing.T, n int, listed map[int]peer.ID, extra func() []peer.ID) *alFleet {
+//
+// h2v4 switches the validators to the chain-bound H2-v4 signing profile,
+// so every Decide is also published on the H2-v4 topic (the one Decide
+// followers take).
+func newAlFleet(t *testing.T, n int, listed map[int]peer.ID, extra func() []peer.ID, h2v4 bool) *alFleet {
 	t.Helper()
 	f := &alFleet{setup: newTestSetup(t, n), chain: &alChain{parent: map[types.Hash]types.Hash{}, madeAt: map[types.Hash]time.Time{}}}
 	ids := make([]peer.ID, n)
@@ -293,7 +297,15 @@ func newAlFleet(t *testing.T, n int, listed map[int]peer.ID, extra func() []peer
 		if err := h.InitEngine(f.setup.validators, f.setup.f); err != nil {
 			t.Fatal(err)
 		}
+		if h2v4 {
+			if err := h.EnableH2V4(p1TestIdentity); err != nil {
+				t.Fatal(err)
+			}
+		}
 		s := NewService(h, alP2P{ps}, memdb.NewTestDB(t), gossipTopic, p2p.RPCHotStuffDirectTopicV1)
+		if h2v4 {
+			s.SetH2V4Identity(p1TestIdentity)
+		}
 		if err := s.ConfigureVoteStore(filepath.Join(t.TempDir(), "hotstuff-votes"), p1TestIdentity.GenesisHash, true); err != nil {
 			t.Fatal(err)
 		}
@@ -356,7 +368,7 @@ func (f *alFleet) run(d time.Duration) []int {
 // over real libp2p; a stranger dialling every validator connects to none.
 func TestAllowlistFleetSevenCommitsRealLibp2p(t *testing.T) {
 	alSkipShort(t)
-	f := newAlFleet(t, 7, nil, nil)
+	f := newAlFleet(t, 7, nil, nil, false)
 	stranger := alNewP2P(t)
 	stranger.Start()
 	f.connect(t, nil, stranger)
@@ -385,7 +397,7 @@ func TestAllowlistFleetSevenCommitsRealLibp2p(t *testing.T) {
 func TestAllowlistFleetStaleIDSixCommitRealLibp2p(t *testing.T) {
 	alSkipShort(t)
 	const n, s = 7, 6
-	f := newAlFleet(t, n, map[int]peer.ID{s: alRandomID(t)}, nil)
+	f := newAlFleet(t, n, map[int]peer.ID{s: alRandomID(t)}, nil, false)
 	f.connect(t, map[int]bool{s: true})
 	f.start(t)
 	commits := f.run(12 * time.Second)
@@ -402,4 +414,90 @@ func TestAllowlistFleetStaleIDSixCommitRealLibp2p(t *testing.T) {
 		}
 	}
 	f.chain.sameCommits(t, []int{0, 1, 2, 3, 4, 5})
+}
+
+// alFollowerChain records a Decide follower's commits.
+type alFollowerChain struct {
+	mu        sync.Mutex
+	committed map[types.Hash]struct{}
+}
+
+func (c *alFollowerChain) CommitToCanonical(h types.Hash) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.committed[h] = struct{}{}
+	return nil
+}
+
+func (c *alFollowerChain) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.committed)
+}
+
+// Ruling point 4: a plain follower behind a listed relay. Seven validators
+// with allowlists naming one another plus the relay R (--p2p.allow-peers);
+// R and the follower F run main's Decide follower (DecideFollower: the
+// decode-only H2-v4 topic validator, then gossipsub forwarding, no
+// verify-before-forward). F has no allowlist and is on no validator's
+// list: its dials to the validators are refused, its only link is R. F
+// commits the blocks the validators commit, every one through a Decide
+// that crossed R over real libp2p.
+func TestAllowlistFleetFollowerBehindRelayRealLibp2p(t *testing.T) {
+	alSkipShort(t)
+	relay, follower := alNewP2P(t), alNewP2P(t)
+	f := newAlFleet(t, 7, nil, func() []peer.ID { return []peer.ID{relay.Host().ID()} }, true)
+	relay.Start()
+	follower.Start()
+
+	startFollower := func(ps *p2p.Service) *alFollowerChain {
+		chain := &alFollowerChain{committed: map[types.Hash]struct{}{}}
+		df, err := NewDecideFollower(newFollowerTestEngine(t, f.setup), chain, alP2P{ps}, p1TestIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := df.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(df.Stop)
+		return chain
+	}
+	relayChain, followerChain := startFollower(relay), startFollower(follower)
+
+	f.connect(t, nil)
+	for _, v := range f.p2ps {
+		alConnect(relay, v)
+		alSettle(t, relay, v, true)
+		alConnect(follower, v)
+		alConnect(v, follower)
+		alSettle(t, follower, v, false)
+	}
+	alConnect(follower, relay)
+	alSettle(t, follower, relay, true)
+
+	f.start(t)
+	commits := f.run(8 * time.Second)
+	got := followerChain.count()
+	t.Logf("follower behind relay, 8 s: validators committed %v, relay %d, follower %d", commits, relayChain.count(), got)
+	if commits[0] < 5 {
+		t.Fatalf("validators committed %d blocks, want at least 5", commits[0])
+	}
+	// The follower may trail by the Decides still in flight when the run stops.
+	if got < commits[0]-3 {
+		t.Fatalf("follower committed %d of the validators' %d blocks", got, commits[0])
+	}
+	f.chain.mu.Lock()
+	followerChain.mu.Lock()
+	for h := range followerChain.committed {
+		if _, ok := f.chain.committed[0][h]; !ok {
+			t.Errorf("follower committed %s, which validator 0 did not", h.Hex()[:12])
+		}
+	}
+	followerChain.mu.Unlock()
+	f.chain.mu.Unlock()
+	for _, v := range f.p2ps {
+		if alConnected(follower, v) || alConnected(v, follower) {
+			t.Fatal("follower connected to a validator")
+		}
+	}
 }
