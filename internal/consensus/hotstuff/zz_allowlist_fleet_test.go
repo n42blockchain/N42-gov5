@@ -16,16 +16,20 @@
 // timeout crosses libp2p: the gossip topic and the direct streams. Only
 // block production and import are modelled (alChain): a leader's block
 // is announced to every engine as imported, then handed to the leader.
-
-// Not built under -race: seven Services in one process share the package-
-// global hotstuff gauges (metrics.go:186, :200, hotstuff_current_view), and
+//
+// BUILD TAG !race, reason: package-global metrics written by seven
+// Services in one process. The hotstuff gauges are package globals
+// (metrics.go:186 updateMetricsBlockCommitted, :200
+// updateMetricsViewChanged, hotstuff_current_view), and
 // the vendored victoria-metrics Counter.Set reads its value without
 // atomics (ledgerwatch/victoria-metrics v0.0.4 counter.go:66) before its
 // atomic store, so two Services' processOutputs goroutines race there. A
 // node runs one Service, so production never has two writers; neither the
 // allowlist nor this test's code is in the reports. The allowlist and gate
 // code is covered under -race by internal/p2p allowlist_test.go and the
-// hotstuff member-gate, refusal-log and stale-member tests.
+// hotstuff member-gate, refusal-log and stale-member tests. These tests do
+// run in the ordinary (non-race) full run. docs/OPEN_ISSUES.md, "Package-
+// global hotstuff metrics race with several Services in one process".
 
 package hotstuff
 
