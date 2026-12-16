@@ -252,7 +252,7 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 
 	// Verify embedded high_qc.
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
-		log.Warn("rejecting timeout with invalid high_qc",
+		warnRefusal(refuseInvalid, "rejecting timeout with invalid high_qc",
 			"view", view, "sender", timeout.Sender, "err", err)
 		return err
 	}
@@ -318,7 +318,14 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 // from another member (profile 1), so a leg report can time the (f+1)th
 // receipt against the AM33(b) join. Logging only; a variable so tests can
 // observe it.
+//
+// At most one line per sender per second: the timeout is not verified yet
+// here, so a forged flood naming a member would otherwise write one line per
+// message. An honest member sends one timeout per view.
 var noteTimeoutReceived = func(view ViewNumber, sender ValidatorIndex, count int) {
+	if ok, _ := engineRefusalLog.allow(fmt.Sprintf("timeout received/%d", sender), time.Second); !ok {
+		return
+	}
 	log.Info("hotstuff: timeout received", "view", view, "sender", sender, "count", count,
 		"tMs", time.Now().UnixMilli())
 }

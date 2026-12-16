@@ -106,3 +106,39 @@ func TestRefusalLogGossipFlood(t *testing.T) {
 		t.Fatalf("decode failures %d, want 10000", s.decodeFailures.Load())
 	}
 }
+
+// The engine's refusal lines (no peer known there) are limited per line:
+// a 10k forged flood writes one line, then one per interval with the count.
+func TestEngineRefusalLogLimited(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	prevNow, prevLogf := engineRefusalLog.now, engineRefusalLogf
+	engineRefusalLog.now = func() time.Time { return clock }
+	out := &refusalLines{}
+	engineRefusalLogf = out.logf
+	t.Cleanup(func() { engineRefusalLog.now, engineRefusalLogf = prevNow, prevLogf })
+
+	const msg = "test: rejecting timeout with invalid high_qc"
+	for i := 0; i < 10_000; i++ {
+		clock = clock.Add(100 * time.Microsecond)
+		warnRefusal(refuseInvalid, msg, "view", i)
+	}
+	if len(out.lines) != 1 {
+		t.Fatalf("10k engine refusals in 1 s logged %d lines, want 1", len(out.lines))
+	}
+	clock = clock.Add(refusalLogInterval)
+	warnRefusal(refuseInvalid, msg, "view", 0)
+	if len(out.lines) != 2 || out.field(1, "suppressedSinceLast") != "9999" {
+		t.Fatalf("second line %v, want suppressedSinceLast=9999", out.lines)
+	}
+	// "timeout received" (unverified at that point): one line per sender
+	// per second.
+	n := 0
+	for i := 0; i < 10_000; i++ {
+		if ok, _ := engineRefusalLog.allow("timeout received/7", time.Second); ok {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("timeout received allowed %d times in one instant, want 1", n)
+	}
+}
