@@ -1043,9 +1043,16 @@ func (bc *BlockChain) alignCanonicalToAppliedOnStartup() {
 		if werr := rawdb.WriteHeadHeaderHash(tx, appliedHash); werr != nil {
 			return werr
 		}
-		if werr := rawdb.WriteHotStuffCommittedHead(tx, appliedHash); werr != nil {
-			return werr
-		}
+		// The HotStuffCommittedHead marker is NOT written here: no commit QC
+		// stands behind the applied head, which may be a block executed but
+		// never committed, or a sibling of the committed one. The marker
+		// keeps its last QC-backed value (written only by CommitToCanonical
+		// and a verified snapshot-join anchor). When it sits above the
+		// applied head, its canonical rows are gone until the next commit
+		// rewrites them: late commits of the span below it are skipped
+		// (commit_conflict.go), the committed-head vote rule walks the
+		// marker's stored ancestry, and Profile-1 range serving fails closed
+		// until then.
 		bc.currentBlock.Store(blk)
 		n42HeadNumberGauge.Set(blk.Number64().Uint64())
 		return nil
