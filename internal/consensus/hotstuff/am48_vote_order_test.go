@@ -495,7 +495,16 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					qc := func(x *uint64, tag byte, verifies *bool) QuorumCertificate {
 						return qcFor(m(x), types.Hash{0xA4, 0x50, tag}, types.Hash{0xA4, 0x5F, tag}, verifies)
 					}
-					lock, committed := qc(row.LockView, 1, row.LockVerifies), qc(row.CommittedView, 2, row.CommittedVerifies)
+					// The committed QC is a CommitQC: the restart verifies C
+					// in the commit signing domain only.
+					commitFor := func(x *uint64, tag byte, verifies *bool) QuorumCertificate {
+						q := zzCommitQC(t, setup, mode, m(x), types.Hash{0xA4, 0x50, tag})
+						if verifies != nil && !*verifies {
+							q.BlockHash = types.Hash{0xA4, 0x5F, tag}
+						}
+						return q
+					}
+					lock, committed := qc(row.LockView, 1, row.LockVerifies), commitFor(row.CommittedView, 2, row.CommittedVerifies)
 					w := row.Watermarks
 					lvv, lcvv, tv := m(w.LastVotedView), m(w.LastCommitVotedView), m(w.TimeoutView)
 					lockOnCommitVote := lcvv > 0 && lock.View == lcvv
