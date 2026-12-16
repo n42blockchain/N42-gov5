@@ -75,6 +75,19 @@ var (
 	// after the miner's re-proposal gate let the block through.
 	metricProposalHeaderView = prometheus.GetOrCreateCounter("hotstuff_proposal_header_view_total", false)
 
+	// Committed-head vote rule (committed_head_rule.go), refuse and wait
+	// apart (condition 4). Refused: a block-endorsing signature dropped for
+	// good because the block conflicts with this node's committed head.
+	// Wait: one whose ancestry to the committed head was not resolved yet
+	// (counted once per view, block and site). Held/released: commit votes
+	// held on a wait and later re-evaluated. Expired: views whose wait
+	// budget ended, so the node abstained in them.
+	metricCommittedHeadRefused  = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_refused_total", false)
+	metricCommittedHeadWait     = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_wait_total", false)
+	metricCommittedHeadHeld     = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_held_total", false)
+	metricCommittedHeadReleased = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_released_total", false)
+	metricCommittedHeadExpired  = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_wait_expired_total", false)
+
 	// Vote counts of the last committed view (gauges).
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)
 	metricCommitVotes  = prometheus.GetOrCreateCounter("hotstuff_commit_votes", true)

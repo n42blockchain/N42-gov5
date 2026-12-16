@@ -175,6 +175,9 @@ type ConsensusEngine struct {
 	// Output channel for actions requested from the outer node.
 	outputCh chan<- EngineOutput
 
+	// ch is the committed-head vote rule's state (committed_head_rule.go).
+	ch committedHeadState
+
 	// Block tracking
 	importedBlocks  map[types.Hash]bool
 	importedParents map[types.Hash]types.Hash // imported blockHash → its parent hash (extends-check at vote time)
