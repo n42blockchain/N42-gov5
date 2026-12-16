@@ -1077,6 +1077,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 				s.pendingMu.Lock()
 				delete(s.pendingCommits, output.Hash)
 				s.pendingMu.Unlock()
+				s.recheckCommittedHeadWaits()
 			}
 			dCanon = time.Since(tCanon)
 		}
@@ -2626,6 +2627,7 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 			log.Debug("hotstuff: deferred commit-to-canonical retry failed", "hash", hash, "err", err)
 		} else {
 			log.Info("hotstuff: deferred commit-to-canonical completed", "hash", hash)
+			s.recheckCommittedHeadWaits()
 		}
 	}
 
@@ -2858,6 +2860,18 @@ func (s *Service) evictNotifiedLocked() {
 	}
 }
 
+// recheckCommittedHeadWaits re-evaluates the votes the committed-head rule
+// holds once this node's committed head advanced (committed_head_rule.go).
+// Runs on the output goroutine, never under the engine lock.
+func (s *Service) recheckCommittedHeadWaits() {
+	if s.engine == nil {
+		return
+	}
+	if ce := s.engine.Engine(); ce != nil {
+		ce.RecheckCommittedHeadWaits()
+	}
+}
+
 // maybeCommitFromHeaderQC advances the canonical chain from the CommitQC a
 // just-imported block carries in its header extra (buildHeaderExtra embeds the
 // leader's LastCommittedQC into every block). Import-time fork choice is
@@ -2923,6 +2937,7 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 	} else if cerr != nil {
 		log.Debug("hotstuff: header-QC commit-to-canonical deferred", "hash", qc.BlockHash, "err", cerr)
 	} else {
+		s.recheckCommittedHeadWaits()
 		log.Info("hotstuff: canonical advanced from header-embedded CommitQC",
 			"number", *qcNum, "hash", qc.BlockHash)
 	}
