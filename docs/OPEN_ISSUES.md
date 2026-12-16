@@ -212,14 +212,98 @@ Each skip logs a WARN (`committed QC NOT verified`, reason `set-not-exact`)
 and counts `hotstuff_committed_qc_unchecked_total`
 (`TestCommittedQCUncheckedInLaterEpochIsReported`).
 
-Blast radius: liveness and serving only. A damaged C can be installed and
-served (commit_qc/1) until the next commit replaces it. No vote depends on
-it.
+- The restart raises a persisted lock below a verified C to C (review R3,
+  `hotstuff_restart_lock_raised_to_committed_total`), and replaces a lock at
+  C's view that names another block by C (C+E follow-up ruling (b),
+  `hotstuff_restart_lock_replaced_same_view_total`). A C whose set is not
+  exact is not verified, so it raises and replaces nothing and leaves no
+  mark: a record whose lock is below such a C keeps that lock. After a
+  same-view replacement the view-only vote rule still accepts a child of
+  the old lock's block justified by the old same-view QC (that QC exists
+  only with more than f equivocating signers;
+  `TestRestartLockReplacedSameViewOldBlockChild` records it).
+- A same-view replacement over a record whose commit vote names the old
+  block journals lock = C next to that vote, and the restart lock guard
+  refuses the next start (on purpose; it needs more than f equivocators or
+  a damaged lock to arise). Operator consequence: the member stays down and
+  is rebuilt by sync under runbook R5
+  (`TestRestartLockSameViewReplaceThenGuardRefusesNextStart`, torn-journal
+  variant `TestRestartLockSameViewTornJournalCommitVotedRefused`).
+- C is verified in the commit signing domain only: a Round-1/Prepare QC in
+  the record's committed-QC field is not C and raises or replaces nothing
+  (`TestRestartPrepareDomainQCIsNotCommitted`). Every runtime writer stores
+  a commit-domain certificate (tryFormCommitQC, Decide).
+
+Blast radius: a damaged C can be installed and served (commit_qc/1) until
+the next commit replaces it. Votes: with a lock below an unexact C, the
+view-only vote rule lets a Byzantine leader get one sibling vote of the
+committed block from the restarted member (duet review task 20,
+2026-12-15, run). One sibling vote possible; not Profile 1 / chain 94
+(fixed membership: every set is exact there, so C is always verified and
+the lock always raised).
 
 Done when: the epoch state is restored before `openVoteStore` merges, and
 the set of every committed view is known exactly at restart (persisted per
 epoch), so both checks verify C in any epoch and the counter stays zero on
-a clean restart in epoch >= 1.
+a clean restart in epoch >= 1. The sibling-vote case is closed separately by
+the committed-head vote rule port (every vote must extend the
+HotStuffCommittedHead marker, `docs/design/committed-head-vote-rule.md`),
+which does not depend on verifying C at restart.
+
+Update 2026-12-16: the sibling-vote case is closed on branch
+`feat/committed-head-vote-rule`: the unexact-C sibling and the same-view
+residual both get no vote there
+(`TestCommittedHeadRuleRefusesUnexactCSiblingVote`,
+`TestCommittedHeadRuleClosesSameViewResidual`). What stays open in this
+entry is the verification itself (liveness and serving).
+
+## Committed-head vote rule: review notes left open (2026-12-16, branch `feat/committed-head-vote-rule`)
+
+- **The local-commit refusal of the perf branch is not ported, and the
+  replacement covers it only in part.** On main a Decide or CommitQC whose
+  block conflicts with the committed chain is stopped by
+  `commitConflictsWithFloor` (`internal/commit_conflict.go`) and the safety
+  halt. As it stands that check passes when the target's ancestry is not
+  local (:112), when the gap to the marker is above 4,096 blocks (:107), or
+  when there is no marker (:52); `N42_SYNC_LEGACY_COMMIT_REWRITE=1` turns it
+  off entirely (:48). That switch is refused on Profile 1: every
+  `N42_SYNC_LEGACY_*` variable is in `profile1ForbiddenEnvPrefixes`
+  (`params/profile1_env.go:57`), enforced at start
+  (`internal/node/node.go:810`). The halt is in memory only, and the engine
+  has already committed internally when the chain refuses. It is a reaction
+  after a safety failure, not a prevention.
+- **Wait budget not tied to the view timeout.** The committed-head wait is a
+  fixed 300 x 20 ms (about 6 s, `chRetryMaxAttempts`), whatever the
+  pacemaker's view timeout is.
+- **Read transactions under the engine lock.** The worst-case walk (4 x 64 +
+  1,024 steps, two reads per stored header plus the marker) opens about
+  1,280 read transactions while `e.mu` is held. Correct, but a latency cost
+  on a deep walk.
+- **offlineguard on a datadir with no stored genesis.** `offlineguard.Inspect`
+  treats a datadir with no stored genesis or chain config as not Profile 1
+  (`internal/offlineguard/guard.go:96-103`), so `qs-replay` is not refused
+  there.
+- **Every member pulled back at once serves no ranges above genesis.** The
+  startup alignment no longer moves the marker; a Profile 1 node whose
+  canonical span was pulled back serves no block ranges above genesis until
+  its next commit rewrites the rows. If every member is pulled back at the
+  same time, no member serves ranges until the network commits again.
+- **Undecidable restart-C-versus-marker cases pass.** When the stored headers
+  cannot decide whether the verified restart C extends the marker,
+  `checkRestartCommittedAgainstMarkerLocked` lets the start go on, and the
+  higher of the two (C alone, when it is higher) is then used as the rule's
+  committed point.
+- **Not yet run on real data.** Before this rule can be part of a pin set it
+  must pass the baseline on replay-output data (rehearsal copy and rehearsal
+  keys, never t-final): a 7-member fleet starts, every member verifies the
+  same C from its record with no marker, votes and commits, and the marker
+  appears after the first commit; plus one member rebuilt by sync under R5
+  into that fleet. The gov5-only half (2 gov5 members + follower on replay
+  output, the other five at the pin) can run before rs and n42-26 have the
+  rule.
+- Closed on the branch (2026-12-16): the startup alignment no longer writes
+  the marker; a verified restart CommitQC stands in for a missing marker
+  (replay output carries none) and must lie on the marker's chain.
 
 ## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
 

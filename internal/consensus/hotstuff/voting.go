@@ -300,6 +300,24 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		return nil
 	}
 
+	// Committed-head vote rule: the leader's own CommitVote, like every
+	// block-endorsing signature, needs its block to extend this node's
+	// committed head. Otherwise only the PrepareQC (a certificate, not a vote
+	// of this node) is broadcast, as on the AM48 5a refusal below.
+	if !e.committedHeadAllowsOwn(view, blockHash, e.ownJustifyBlock(view, blockHash), "leader-commit") {
+		if leaderWriteAfterJournalEnabled {
+			e.fireWriteLatch(blockHash, "refused")
+		}
+		if err := e.emit(EngineOutput{
+			Type:    OutputBroadcast,
+			Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
+		}); err != nil {
+			e.prepareQC = nil
+			return err
+		}
+		return nil
+	}
+
 	// Journal the lock just advanced above together with the Round 2 commitment
 	// the leader is about to make (its self commit-vote, which counts toward the
 	// CommitQC) — before either leaves this node. Abstaining on a journal failure
@@ -389,6 +407,9 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 	}
 	if e.voteRefusedAfterTimeout(view, "commit") {
 		return nil
+	}
+	if !e.committedHeadAllowsOwn(view, blockHash, e.ownJustifyBlock(view, blockHash), "leader-commit") {
+		return nil // committed-head vote rule: withheld
 	}
 	if err := e.journalCommitVote(view, blockHash); err != nil {
 		if errors.Is(err, errVoteOrder) {

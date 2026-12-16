@@ -78,6 +78,10 @@ var (
 	// metricLockRaisedToCommitted counts restarts whose persisted lock was
 	// below the verified committed QC and was raised to it (review R3).
 	metricLockRaisedToCommitted = prometheus.GetOrCreateCounter("hotstuff_restart_lock_raised_to_committed_total", false)
+	// metricLockReplacedSameView counts restarts whose persisted lock had
+	// the view of the verified committed QC but named another block, and
+	// was replaced by it (C+E follow-up ruling (b)).
+	metricLockReplacedSameView = prometheus.GetOrCreateCounter("hotstuff_restart_lock_replaced_same_view_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -130,9 +134,10 @@ func (e *ConsensusEngine) exactSetForViewLocked(view ViewNumber) (*ValidatorSet,
 }
 
 // verifyRestoreQCLocked checks qc against vs, which the caller looked up
-// exactly, in either signing domain. It never consults the certificate
-// cache (AM50 1a): neither a cached success nor a cached failure stands in
-// for the pairing. A bitmap that does not fit vs fails. Caller must hold
+// exactly, in either signing domain (a lock may be a Round-1 QC; a
+// committed QC goes through verifyRestoreCommittedQCLocked). It never
+// consults the certificate cache (AM50 1a): neither a cached success nor a
+// cached failure stands in for the pairing. A bitmap that does not fit vs fails. Caller must hold
 // e.mu.
 func (e *ConsensusEngine) verifyRestoreQCLocked(qc *QuorumCertificate, vs *ValidatorSet) error {
 	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
@@ -140,6 +145,21 @@ func (e *ConsensusEngine) verifyRestoreQCLocked(qc *QuorumCertificate, vs *Valid
 	}
 	if _, err := checkQCAggregate(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC"); err == nil {
 		return nil
+	}
+	_, err := checkQCAggregate(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
+	return err
+}
+
+// verifyRestoreCommittedQCLocked checks a committed QC ("C") against vs in
+// the commit signing domain only. Every runtime writer of LastCommittedQC
+// stores a commit-domain certificate (tryFormCommitQC, the Decide path); a
+// Round-1/Prepare QC certifies no commit, so one found in the committed-QC
+// field of a record (damaged or foreign) must not pass as C: it would raise
+// or replace the lock, and seed the committed head, with a block that may
+// not be committed. Caller must hold e.mu.
+func (e *ConsensusEngine) verifyRestoreCommittedQCLocked(qc *QuorumCertificate, vs *ValidatorSet) error {
+	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
+		return err
 	}
 	_, err := checkQCAggregate(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
 	return err
@@ -159,7 +179,7 @@ func (e *ConsensusEngine) committedQCMergeCheck(qc *QuorumCertificate) (ok, chec
 		noteCommittedQCUnchecked("vote-store-merge", qc)
 		return false, false
 	}
-	return e.verifyRestoreQCLocked(qc, vs) == nil, true
+	return e.verifyRestoreCommittedQCLocked(qc, vs) == nil, true
 }
 
 // noteCommittedQCUnchecked logs (WARN + counter) a committed QC that is not
@@ -181,9 +201,14 @@ type restartPlan struct {
 	commitMark    restoreMark
 	// lockRechecked: a mark persisted with L was checked and cleared.
 	lockRechecked bool
-	// lockFromCommitted: C verified and is above L, so the lock is raised
-	// to C (the restart form of RoundState.Commit raising the lock).
+	// lockFromCommitted: C verified and is above L, or at L's view for
+	// another block, so the lock is set to C (the restart form of
+	// RoundState.Commit raising the lock).
 	lockFromCommitted bool
+	// committedVerified: C verified against its exact set. Its block is a
+	// floor under the chain's committed-head marker for the vote rule
+	// (committed_head_rule.go, condition 7).
+	committedVerified bool
 }
 
 // PlanRestart is planRestartLocked under the engine lock.
@@ -253,7 +278,7 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 				"it does not set the restart view and is kept out of production and gossip until verified",
 				"committedView", committed.View, "block", committed.BlockHash, "persistedView", v,
 				"persistedMark", commitMarked, "reason", "am50-set-not-exact")
-		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+		} else if err := e.verifyRestoreCommittedQCLocked(committed, vs); err != nil {
 			// AM48 1.5b, gov5 precondition: no refusal for C until a
 			// pin-written C.view > V case re-verifies (still OPEN). Fall
 			// back to the persisted view for this term. The failed C is
@@ -280,7 +305,7 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		// epoch.
 		if vs, exact := e.exactSetForViewLocked(committed.View); !exact {
 			noteCommittedQCUnchecked("restart", committed)
-		} else if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+		} else if err := e.verifyRestoreCommittedQCLocked(committed, vs); err != nil {
 			plan.commitMark = markOf(committed)
 			plan.commitMark.failed = true
 			metricAM48CommitFallback.Inc()
@@ -289,6 +314,15 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 				"block", committed.BlockHash, "persistedView", v, "err", err)
 		} else {
 			verifiedC = true
+		}
+	}
+	plan.committedVerified = verifiedC
+	if verifiedC {
+		// Committed-head port review (2): the verified C and the
+		// committed-head marker are both commit evidence; on different
+		// chains the start is refused.
+		if err := e.checkRestartCommittedAgainstMarkerLocked(committed); err != nil {
+			return plan, err
 		}
 	}
 	if verifiedC && committed.View > lock.View {
@@ -304,6 +338,21 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		metricLockRaisedToCommitted.Inc()
 		log.Warn("hotstuff: persisted lock below the verified committed QC; lock raised to the committed QC",
 			"lockView", lock.View, "lockBlock", lock.BlockHash, "committedView", committed.View,
+			"committedBlock", committed.BlockHash, "persistedView", v)
+	} else if verifiedC && committed.View == lock.View && committed.BlockHash != lock.BlockHash {
+		// C+E follow-up ruling (b): the lock and the verified committed QC
+		// share a view but name different blocks. Only one block of a view
+		// can be committed without more than f equivocating signers, and
+		// C, verified in the commit signing domain only
+		// (verifyRestoreCommittedQCLocked; a Round-1/Prepare QC in the
+		// committed-QC field fails as C), is that evidence, so it wins: the
+		// lock is replaced by C, journalled like the raise (the record merge keeps
+		// a lock that is the record's own committed QC, persistence.go).
+		plan.lockFromCommitted = true
+		plan.lockMark = restoreMark{}
+		metricLockReplacedSameView.Inc()
+		log.Error("hotstuff: persisted lock and the verified committed QC name different blocks at one view; "+
+			"lock replaced by the committed QC", "view", committed.View, "lockBlock", lock.BlockHash,
 			"committedBlock", committed.BlockHash, "persistedView", v)
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {
@@ -321,6 +370,11 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 // Caller must hold e.mu.
 func (e *ConsensusEngine) applyRestartPlanLocked(plan restartPlan) {
 	e.lockMark, e.commitMark = restoreMark{}, restoreMark{}
+	if plan.committedVerified && !plan.commitMark.isSet() {
+		// The marker may be missing (replay output) or behind C
+		// (condition 7): C is the higher verified of the two.
+		e.noteRestartCommitted(e.roundState.LastCommittedQC())
+	}
 	if plan.lockMark.names(e.roundState.LockedQC()) {
 		e.lockMark = plan.lockMark
 	}
@@ -409,7 +463,7 @@ func (e *ConsensusEngine) recheckRestoreMarksLocked() {
 			e.commitMark = restoreMark{}
 		case !e.commitMark.failed:
 			if vs, exact := e.exactSetForViewLocked(committed.View); exact {
-				if err := e.verifyRestoreQCLocked(committed, vs); err != nil {
+				if err := e.verifyRestoreCommittedQCLocked(committed, vs); err != nil {
 					// No C refusal in gov5 (1.5b precondition open), no
 					// stop: the failed C is uninstalled (review F3), so it
 					// is never a header QC, a persisted lock, or a floor a

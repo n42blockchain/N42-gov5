@@ -1162,6 +1162,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 				s.pendingMu.Lock()
 				delete(s.pendingCommits, output.Hash)
 				s.pendingMu.Unlock()
+				s.recheckCommittedHeadWaits()
 			}
 			dCanon = time.Since(tCanon)
 		}
@@ -2282,7 +2283,8 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 		changed = true
 	}
 	if plan.lockFromCommitted && !sameQC(&state.LockedQC, &state.LastCommittedQC) {
-		// Review R3: the lock is raised to the verified committed QC and
+		// Review R3 / C+E ruling (b): the lock is set to the verified
+		// committed QC (raised, or replaced at the same view) and
 		// journalled before the engine is restored with it.
 		state.LockedQC = state.LastCommittedQC.Clone()
 		changed = true
@@ -2302,7 +2304,14 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 	if !changed || s.db == nil {
 		return nil
 	}
-	write := func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }
+	// The merge check lets a lock replaced at the same view (ruling (b))
+	// displace the stored one: mergeLockedQC keeps the lock that is the
+	// verified committed QC.
+	var check committedQCCheck
+	if ce := s.engine.Engine(); ce != nil {
+		check = ce.committedQCMergeCheck
+	}
+	write := func(tx kv.RwTx) error { return saveConsensusStateChecked(tx, state, check) }
 	if s.voteDB != nil {
 		if err := s.voteDB.Update(s.ctx, write); err != nil {
 			return err
@@ -2768,6 +2777,7 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 			log.Debug("hotstuff: deferred commit-to-canonical retry failed", "hash", hash, "err", err)
 		} else {
 			log.Info("hotstuff: deferred commit-to-canonical completed", "hash", hash)
+			s.recheckCommittedHeadWaits()
 		}
 	}
 
@@ -3000,6 +3010,18 @@ func (s *Service) evictNotifiedLocked() {
 	}
 }
 
+// recheckCommittedHeadWaits re-evaluates the votes the committed-head rule
+// holds once this node's committed head advanced (committed_head_rule.go).
+// Runs on the output goroutine, never under the engine lock.
+func (s *Service) recheckCommittedHeadWaits() {
+	if s.engine == nil {
+		return
+	}
+	if ce := s.engine.Engine(); ce != nil {
+		ce.RecheckCommittedHeadWaits()
+	}
+}
+
 // maybeCommitFromHeaderQC advances the canonical chain from the CommitQC a
 // just-imported block carries in its header extra (buildHeaderExtra embeds the
 // leader's LastCommittedQC into every block). Import-time fork choice is
@@ -3065,6 +3087,7 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 	} else if cerr != nil {
 		log.Debug("hotstuff: header-QC commit-to-canonical deferred", "hash", qc.BlockHash, "err", cerr)
 	} else {
+		s.recheckCommittedHeadWaits()
 		log.Info("hotstuff: canonical advanced from header-embedded CommitQC",
 			"number", *qcNum, "hash", qc.BlockHash)
 	}

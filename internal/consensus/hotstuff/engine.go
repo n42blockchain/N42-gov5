@@ -181,6 +181,9 @@ type ConsensusEngine struct {
 	// Atomic: the service installs it at Start, after the engine exists.
 	ownNetLane atomic.Pointer[chan EngineOutput]
 
+	// ch is the committed-head vote rule's state (committed_head_rule.go).
+	ch committedHeadState
+
 	// Block tracking
 	importedBlocks  map[types.Hash]bool
 	importedParents map[types.Hash]types.Hash // imported blockHash → its parent hash (extends-check at vote time)
@@ -2324,6 +2327,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 
 	// Save current PrepareQC for piggybacking.
 	e.previousPrepareQC = e.prepareQC
+	e.dropCommittedHeadWaitsOnViewChange(newView)
 
 	// Cross every epoch boundary between the current epoch and newView's epoch,
 	// not only a newView that lands exactly on a boundary: a SyncInfo/TC jump

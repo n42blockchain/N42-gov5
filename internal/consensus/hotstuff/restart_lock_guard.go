@@ -22,8 +22,17 @@
 // WARNING: whoever splits that record into separate writes must redo this
 // analysis, or the guard may refuse honest crashed validators.
 //
-// A record that breaks this was lowered outside the protocol (a damaged or
-// edited record, a copy restored from an older backup). Restoring it would
+// One protocol path writes a record the guard refuses, on purpose: the
+// restart's same-view replacement (C+E follow-up ruling (b),
+// am50_restore.go) journals lock = C(B') next to a commit vote (v, B) for
+// the old block. Two certificates at one view for different blocks need
+// more than f equivocating signers or a damaged lock, and a member that
+// commit-voted B may not vote on as if it had not; so the next start is
+// refused, the member stays down and is rebuilt by sync under runbook R5
+// (TestRestartLockSameViewReplaceThenGuardRefusesNextStart).
+//
+// Any other record that breaks this was lowered outside the protocol (a
+// damaged or edited record, a copy restored from an older backup). Restoring it would
 // let the vote rule (justify.View >= lock.View, views only) accept a sibling
 // of a block this node may have helped commit: with B committed at view 10
 // and the lock lowered to an older valid QC9, a proposal for B' at view 12

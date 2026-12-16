@@ -2072,6 +2072,10 @@ func (n *Node) Start() error {
 		forkDigest := utils.ToBytes4(n.p2pGenesisHash[:])
 		gossipTopic := fmt.Sprintf(p2p.HotStuffConsensusTopicFormat, forkDigest)
 		rpcTopic := p2p.RPCHotStuffDirectTopicV1
+		// Committed-head vote rule: no block-endorsing signature may
+		// conflict with this node's committed head, read from the chain
+		// database's HotStuffCommittedHead marker.
+		hs.SetCommittedChain(hotstuff.NewDBCommittedChain(context.Background(), n.db))
 		svc := hotstuff.NewService(hs, newHotstuffP2PAdapterFor(n.p2p, n.config.ChainCfg), n.db, gossipTopic, rpcTopic)
 		hotstuff.DefaultEquivocationStore.SetJSONLPath(filepath.Join(n.config.NodeCfg.DataDir, "equivocations.jsonl"))
 		if hs.Config().InteropV4 || n.config.ChainCfg.IsProfile1() {

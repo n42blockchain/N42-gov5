@@ -424,10 +424,10 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if prev.EntryQC != nil && (merged.EntryQC == nil || prev.EntryQC.View > merged.EntryQC.View) {
 		merged.EntryQC = prev.EntryQC
 	}
-	if err := mergeQCMonotonic(&merged.LockedQC, prev.LockedQC, "locked"); err != nil {
+	if err := mergeCommittedQC(&merged.LastCommittedQC, state, prev, check); err != nil {
 		return nil, err
 	}
-	if err := mergeCommittedQC(&merged.LastCommittedQC, state, prev, check); err != nil {
+	if err := mergeLockedQC(&merged.LockedQC, &merged.LastCommittedQC, state, prev, check); err != nil {
 		return nil, err
 	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
@@ -660,6 +660,46 @@ func mergeVoteCommitment(dstView *ViewNumber, dstHash *types.Hash, prevView View
 		return fmt.Errorf("conflicting durable %s votes at view %d: %x != %x", round, prevView, prevHash, *dstHash)
 	}
 	return nil
+}
+
+// mergeLockedQC is mergeQCMonotonic for the lock, except that two locks for
+// the same view naming different blocks resolve to the one that is the
+// merged record's committed QC, when check verifies that QC (never without
+// a check, nor for a QC marked failed or one not checkable). A restart
+// replaces such a lock by the verified committed QC (C+E follow-up ruling
+// (b), planRestartLocked) and journals it in the vote store and chaindata in
+// two transactions; without this rule a crash between them would leave two
+// stores whose merge fails at every later start. Any other conflict is
+// still refused. dst starts as state's lock; committed is the merged QC.
+func mergeLockedQC(dst, committed *QuorumCertificate, state, prev *ConsensusState, check committedQCCheck) error {
+	other := &prev.LockedQC
+	if check != nil && other.View != 0 && other.View == dst.View && other.View == committed.View &&
+		dst.BlockHash != (types.Hash{}) && other.BlockHash != (types.Hash{}) && other.BlockHash != dst.BlockHash &&
+		!committedFailed(state, prev) && !committedFailed(prev, state) && committedVerifies(committed, check) {
+		switch {
+		case sameQC(dst, committed):
+			warnLockConflictResolved(other, dst)
+			return nil
+		case sameQC(other, committed):
+			warnLockConflictResolved(dst, other)
+			*dst = *other
+			return nil
+		}
+	}
+	return mergeQCMonotonic(dst, *other, "locked")
+}
+
+// committedVerifies reports whether check verified qc.
+func committedVerifies(qc *QuorumCertificate, check committedQCCheck) bool {
+	ok, checked := check(qc)
+	return checked && ok
+}
+
+// warnLockConflictResolved logs a same-view lock conflict the record merge
+// resolved to the committed QC (mergeLockedQC).
+func warnLockConflictResolved(dropped, kept *QuorumCertificate) {
+	log.Warn("hotstuff: record merge kept the lock that is the committed QC; the other lock at the same view names another block",
+		"view", kept.View, "keptBlock", kept.BlockHash, "droppedBlock", dropped.BlockHash)
 }
 
 func mergeQCMonotonic(dst *QuorumCertificate, prev QuorumCertificate, name string) error {

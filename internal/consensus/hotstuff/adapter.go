@@ -134,6 +134,11 @@ type HotStuff struct {
 	committeePool CommitteePool
 	ceReader      CEReader
 
+	// committedChain is this node's committed chain for the engine's
+	// committed-head vote rule (committed_head_rule.go); kept here so an
+	// engine built after SetCommittedChain still receives it.
+	committedChain CommittedChainReader
+
 	// Profile 1 (header_profile.go): the fixed genesis validator set and the
 	// chain-bound H2-v4 identity the header QCs are checked against.
 	p1Validators profile1Validators
@@ -147,6 +152,18 @@ type HotStuff struct {
 	p1Stamps profile1Stamps
 	// now is the clock of the profile-1 timestamp stamp (tests override it).
 	now func() time.Time
+}
+
+// SetCommittedChain hands the engine this node's committed chain: no
+// block-endorsing signature may conflict with its committed head. Call
+// before the service starts. Nil disables the rule.
+func (h *HotStuff) SetCommittedChain(r CommittedChainReader) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	h.committedChain = r
+	if h.engine != nil {
+		h.engine.SetCommittedChain(r)
+	}
 }
 
 // SetCommitteeEvidence injects the live BLS committee pool and the consensus-
@@ -308,6 +325,9 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	}
 	if observer {
 		h.engine.removed = true // inactive until reconfig adds it; still processes events
+	}
+	if h.committedChain != nil {
+		h.engine.SetCommittedChain(h.committedChain)
 	}
 
 	if h.config.TwoPhaseVoteGate || h.chainConfig.IsProfile1() {

@@ -1,6 +1,9 @@
-# Committed-head vote rule (design note, 2026-12-14, not implemented on main)
+# Committed-head vote rule (design note, 2026-12-14)
 
-Status: design only. Port of the perf-branch rule (gov5 commits 031dd49fb
+Status: implemented for main on branch `feat/committed-head-vote-rule`
+(`internal/consensus/hotstuff/committed_head_rule.go`); see "gov5
+implementation" at the end. Not for the pin (R5 covers the pin).
+Originally design only. Port of the perf-branch rule (gov5 commits 031dd49fb
 and 6c6d0affb: `internal/consensus/hotstuff/committed_floor.go`,
 `vote_defer_retry.go`; the safety halt in `safety_halt.go` is already on
 main). Written client-neutral so gov5, rs and 26 implement the same rule.
@@ -143,3 +146,120 @@ apart with wait held and re-checked, the R2 shape of the lock guard review
 (record lost, operator floor, sibling of the committed block) gets no vote,
 and an honest fleet with one member lagging by more than one block still
 commits every view.
+
+## gov5 implementation (feat/committed-head-vote-rule, 2026-12-16)
+
+Coordinator conditions of 2026-12-14 (conditions 1-8) and how gov5 meets
+them.
+
+**Where the verdict runs.** `extendsJustify` (every Round-1 path: proposal
+already imported, header vote, deferred vote, import notice, standing-vote
+catch-up), `processPrepareQC` (Round-2 commit vote, also the re-entry of
+every held commit vote), the leader's proposal before its Round-1 journal
+entry, and the leader's own commit vote (`tryFormPrepareQC`,
+`castLeaderSelfCommitVote`). Timeouts are not gated. With no reader wired
+the rule is off (unit tests); `internal/node` wires
+`NewDBCommittedChain(chaindata)` for every HotStuff service.
+
+**Condition 1, the marker and its writers.** C is read from
+`HotStuffCommittedHead` only (`DBCommittedChain`). Writers on main:
+
+| Writer | Backed by |
+|---|---|
+| `CommitToCanonicalWith` (`internal/blockchain.go`, the commit step) | its callers: the engine's `OutputBlockCommitted` (a CommitQC this engine formed or a verified Decide), the pending-commit retry of such a block, `maybeCommitFromHeaderQC` (`VerifyCommitQCWithResolvedSet`, commit domain only), the Decide follower (`VerifyH2V4Decide`) and its tip poll (`VerifyH2V4CommitQC`) |
+| `snapshotjoin` import (`import.go`, pivot) | the bundle's verified anchor (CP1) |
+| `alignCanonicalToAppliedOnStartup` (`blockchain.go`) | no longer a writer (review of the port, 2026-12-16): it pulls canonical back to the applied head and leaves the marker at its last QC-backed value (`TestAlignCanonicalKeepsMarkerBelowApplied`) |
+| `qs-replay` `withPinnedFloor` / its restore (`cmd/n42/qsreplay_floor.go`) | none: pins the marker at the replay base (condition 8) |
+
+C never rests on a Round-1 QC: the marker writers above take commit-domain
+QCs or the verified anchor only, and the restart's C (condition 7) is
+verified in the commit signing domain only
+(`verifyRestoreCommittedQCLocked`, `TestRestartPrepareDomainQCIsNotCommitted`).
+
+A synced or imported block never writes the marker: import on a HotStuff
+chain is canonical-by-commit-only (`canonicalByCommitOnly`, it returns
+before `writeHeadBlock`), and range catch-up canonicalizes through the
+header-QC path above, which verifies a commit-domain QC first.
+
+**Condition 2.** A wait arms a 20 ms re-check (`chRetryInterval`) on top of
+the event re-checks (header known, checked, imported, committed head
+advanced). After `chRetryMaxAttempts` (300, about 6 s) the waiting votes are
+dropped and the node abstains in that view (`abstainView`); nothing turns a
+wait into an allow by time (`TestCommittedHeadWaitBudget`).
+
+**Condition 3.** A missing marker allows only when the chain database is at
+genesis: no canonical block at height 1 and the head block is genesis or
+unset. Both move only with a commit on a HotStuff chain, so a fresh chain
+votes for its first blocks, while a chain that committed anything (a
+snapshot-joined one included) and lost its marker waits. An unreadable
+marker, or one naming a block whose header is missing, waits.
+
+**Condition 4.** `hotstuff_vote_committed_head_refused_total` and
+`hotstuff_vote_committed_head_wait_total`, each logged once per view, block
+and site with `view`, `blockHash`, `committedNumber` (h_C) and
+`committedHash`. Also `..._held_total`, `..._released_total`,
+`..._wait_expired_total`.
+
+**Condition 5, tests** (`committed_head_rule_test.go`,
+`committed_head_fleet_test.go`): R2 shape and S131 shape get no vote in all
+three modes (and one vote without the rule); the same-view residual of the
+C+E follow-up and the unexact-C sibling vote (C+E ruling (a)) get no vote;
+a 7-member fleet with one member that missed four blocks' notices: the
+member waits and signs nothing, the six others commit every view it does
+not lead (its own views time out: its proposal waits as well); a fleet with
+the rule on four of seven members signs and commits exactly as one without
+it; a leader whose committed head conflicts with its block does not
+propose; the verdict table, the wait budget, and a held commit vote
+released when the committed head advances.
+
+**Condition 6, upgrade and seeding.** gov5 writes the marker since
+e251f0384 (2026-07-10), on the pin 3fc75ccb and on main, at every commit and
+at a snapshot join. A chain-94 member upgraded in place therefore holds a
+marker written by its own commits (QC-backed): no seeding step is needed,
+and a fleet-wide restart onto the new binary keeps voting. A datadir that
+has committed blocks but no marker (an older binary, a store built by
+replay or a seed tool that wrote canonical rows without the marker) waits
+on every vote unless its restart record holds a CommitQC the restart
+verifies (condition 7): that CommitQC is C. Replay output is such a store:
+the replay engine writes canonical rows, the head and the continuation
+record (lock = committed = the head's CommitQC, `internal/replay/
+profile1.go` ContinuationState) but no marker, so on Profile 1 (exact set)
+it votes from the record's CommitQC until its first commit writes the
+marker (`TestCommittedHeadMissingMarkerUsesRestartC`). Without either, if
+every member is such a datadir the chain stops; such a store must be
+rebuilt from a snapshot bundle (the pivot writes the marker), or the chain
+started from genesis. The marker is never seeded from a PrepareQC.
+
+**Condition 7.** C is the higher verified of the marker and the restart
+record's CommitQC. The restart records the committed QC it verified against
+its exact set in the commit domain (`restartPlan.committedVerified`,
+`noteRestartCommitted`); while the marker is missing or below that block, C
+is that block (located by its stored header; a missing header waits). Blocks
+between the two resolve by walking C's ancestry (the canonical rows above
+the lowered marker are truncated); an unresolved link waits. The floor
+retires once the marker reaches C's height. A C that failed or whose set is
+not exact is not used (only the marker). The two must agree: a verified
+restart C off the marker's chain (above it not extending it, at its height
+another block, below it not its ancestor) refuses the start
+(`ErrRestartCommittedConflictsMarker`,
+`TestRestartCommittedQCMustExtendMarker`); a side the stored headers cannot
+decide passes and the vote rule waits on it.
+
+**Condition 8.** `qs-replay` refuses every Profile-1 datadir
+(`offlineguard.RefuseOnProfile1`), follower or validator: its marker pin has
+no CommitQC.
+
+**Walk.** The engine's hash-bound parent links (importedParents plus a
+1,024-link window, the perf branch's `N42_FLOOR_LAG_HEADERS`, always on),
+then stored headers. Bound: 4 x 64 + 1,024 steps; past it, wait.
+
+**Not ported.** The perf branch also stopped a Decide or CommitQC whose
+block refuses from committing locally. On main the chain's commit-conflict
+check refuses such a commit and the safety halt stops the node
+(`safety_halt.go`); skipping the local commit would bypass that halt, so
+the commit path is unchanged. That covers it only in part: the
+commit-conflict check passes when the ancestry is not local, when the gap to
+the marker exceeds 4,096 blocks, or when there is no marker;
+`N42_SYNC_LEGACY_COMMIT_REWRITE=1` turns it off (refused on Profile 1); the
+halt is in memory only, and the engine has already committed internally.
+See docs/OPEN_ISSUES.md.
