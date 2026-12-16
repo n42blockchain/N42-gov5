@@ -168,8 +168,13 @@ the rule is off (unit tests); `internal/node` wires
 |---|---|
 | `CommitToCanonicalWith` (`internal/blockchain.go`, the commit step) | its callers: the engine's `OutputBlockCommitted` (a CommitQC this engine formed or a verified Decide), the pending-commit retry of such a block, `maybeCommitFromHeaderQC` (`VerifyCommitQCWithResolvedSet`, commit domain only), the Decide follower (`VerifyH2V4Decide`) and its tip poll (`VerifyH2V4CommitQC`) |
 | `snapshotjoin` import (`import.go`, pivot) | the bundle's verified anchor (CP1) |
-| `alignCanonicalToAppliedOnStartup` (`blockchain.go`) | none: it LOWERS the marker to the applied head (condition 7) |
+| `alignCanonicalToAppliedOnStartup` (`blockchain.go`) | no longer a writer (review of the port, 2026-12-16): it pulls canonical back to the applied head and leaves the marker at its last QC-backed value (`TestAlignCanonicalKeepsMarkerBelowApplied`) |
 | `qs-replay` `withPinnedFloor` / its restore (`cmd/n42/qsreplay_floor.go`) | none: pins the marker at the replay base (condition 8) |
+
+C never rests on a Round-1 QC: the marker writers above take commit-domain
+QCs or the verified anchor only, and the restart's C (condition 7) is
+verified in the commit signing domain only
+(`verifyRestoreCommittedQCLocked`, `TestRestartPrepareDomainQCIsNotCommitted`).
 
 A synced or imported block never writes the marker: import on a HotStuff
 chain is canonical-by-commit-only (`canonicalByCommitOnly`, it returns
@@ -214,20 +219,31 @@ marker written by its own commits (QC-backed): no seeding step is needed,
 and a fleet-wide restart onto the new binary keeps voting. A datadir that
 has committed blocks but no marker (an older binary, a store built by
 replay or a seed tool that wrote canonical rows without the marker) waits
-on every vote; if every member is such a datadir the chain stops. Such a
-store must be rebuilt from a snapshot bundle (the pivot writes the marker),
-or the chain started from genesis. The marker is never seeded from a
-PrepareQC.
+on every vote unless its restart record holds a CommitQC the restart
+verifies (condition 7): that CommitQC is C. Replay output is such a store:
+the replay engine writes canonical rows, the head and the continuation
+record (lock = committed = the head's CommitQC, `internal/replay/
+profile1.go` ContinuationState) but no marker, so on Profile 1 (exact set)
+it votes from the record's CommitQC until its first commit writes the
+marker (`TestCommittedHeadMissingMarkerUsesRestartC`). Without either, if
+every member is such a datadir the chain stops; such a store must be
+rebuilt from a snapshot bundle (the pivot writes the marker), or the chain
+started from genesis. The marker is never seeded from a PrepareQC.
 
-**Condition 7.** `alignCanonicalToAppliedOnStartup` may move the marker
-back to the applied head. The restart records the committed QC it verified
-against its exact set (`restartPlan.committedVerified`,
-`noteRestartCommitted`); while the marker is below that block, C is that
-block (located by its stored header; a missing header waits). Blocks
+**Condition 7.** C is the higher verified of the marker and the restart
+record's CommitQC. The restart records the committed QC it verified against
+its exact set in the commit domain (`restartPlan.committedVerified`,
+`noteRestartCommitted`); while the marker is missing or below that block, C
+is that block (located by its stored header; a missing header waits). Blocks
 between the two resolve by walking C's ancestry (the canonical rows above
 the lowered marker are truncated); an unresolved link waits. The floor
 retires once the marker reaches C's height. A C that failed or whose set is
-not exact is not used (only the marker).
+not exact is not used (only the marker). The two must agree: a verified
+restart C off the marker's chain (above it not extending it, at its height
+another block, below it not its ancestor) refuses the start
+(`ErrRestartCommittedConflictsMarker`,
+`TestRestartCommittedQCMustExtendMarker`); a side the stored headers cannot
+decide passes and the vote rule waits on it.
 
 **Condition 8.** `qs-replay` refuses every Profile-1 datadir
 (`offlineguard.RefuseOnProfile1`), follower or validator: its marker pin has
@@ -241,4 +257,9 @@ then stored headers. Bound: 4 x 64 + 1,024 steps; past it, wait.
 block refuses from committing locally. On main the chain's commit-conflict
 check refuses such a commit and the safety halt stops the node
 (`safety_halt.go`); skipping the local commit would bypass that halt, so
-the commit path is unchanged.
+the commit path is unchanged. That covers it only in part: the
+commit-conflict check passes when the ancestry is not local, when the gap to
+the marker exceeds 4,096 blocks, or when there is no marker;
+`N42_SYNC_LEGACY_COMMIT_REWRITE=1` turns it off (refused on Profile 1); the
+halt is in memory only, and the engine has already committed internally.
+See docs/OPEN_ISSUES.md.
