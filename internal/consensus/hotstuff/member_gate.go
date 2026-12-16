@@ -362,3 +362,32 @@ func (g *memberGate) pruneLocked(now time.Time) {
 		}
 	}
 }
+
+// memberGateUngatedMsg is the start-up error when a profile-1 node runs with
+// no member list.
+const memberGateUngatedMsg = "consensus input accepted from any peer; R7 must hold"
+
+// memberGateErrorLog is the logger for memberGateUngatedMsg (tests swap it).
+var memberGateErrorLog = log.Error
+
+// reportMemberGate sets the gate gauges and, on a profile-1 chain with the
+// gate off, logs memberGateUngatedMsg once at start. It never refuses the
+// start: the frozen launcher passes no list.
+func reportMemberGate(g *memberGate, profile1 bool) {
+	if g.enabled() {
+		mxGateEnabled.Set(1)
+	} else {
+		mxGateEnabled.Set(0)
+	}
+	mxGateMembers.Set(uint64(g.memberCount()))
+	if !g.enabled() && profile1 {
+		memberGateErrorLog(memberGateUngatedMsg,
+			"flag", "--consensus.member-peers", "members", 0)
+		return
+	}
+	if g.enabled() {
+		log.Info("hotstuff: consensus member gate on", "members", g.memberCount(),
+			"peerRate", g.cfg.PeerRate, "peerBurst", g.cfg.PeerBurst,
+			"relayRate", g.cfg.RelayRate, "relayBurst", g.cfg.RelayBurst, "deny", g.cfg.Deny)
+	}
+}

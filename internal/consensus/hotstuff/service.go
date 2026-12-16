@@ -904,6 +904,9 @@ func (s *Service) Start() error {
 	// AM42 transport: Timeouts point to point.
 	s.startConsensusMsgs()
 
+	// Consensus member gate: gauges, and the ungated warning on profile 1.
+	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
+
 	s.wg.Add(3)
 	go s.processOutputs()
 	go s.pacemakerLoop()

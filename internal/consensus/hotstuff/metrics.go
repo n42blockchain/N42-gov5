@@ -36,7 +36,10 @@ var (
 	metricN42Equivocations   = prometheus.GetOrCreateCounter("n42_equivocations_total", false)
 
 	mxOutputDrops             = prometheus.GetOrCreateCounter("hotstuff_output_drops", false)
-	// Consensus member gate (member_gate.go).
+	// Consensus member gate (member_gate.go). enabled and members are
+	// gauges, so a node running ungated by omission is visible.
+	mxGateEnabled          = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_enabled", true)
+	mxGateMembers          = prometheus.GetOrCreateCounter("hotstuff_consensus_member_count", true)
 	mxGateNonMemberIgnored = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_nonmember_ignored_total", false)
 	mxGateOverBudget       = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_over_budget_total", false)
 	mxGateDisconnects      = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_disconnects_total", false)
