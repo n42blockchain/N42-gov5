@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	gosync "sync"
 	"sync/atomic"
@@ -314,24 +315,69 @@ func ltCheckHonest(t *testing.T, r ltGateFloodResult, maxThrottled int64) {
 	}
 }
 
-// TestLivenessT2GossipFloodMemberKey: the same flood from a configured
-// member peer (forged signatures). A member is never cut off for what it
-// relays: every forged message reaches the bounded pool, which checks what
-// its workers can and drops the rest unverified. The model offers forged
-// messages as fast as one goroutine can encode them (~400k/s), so the
-// outcome depends on the CPU left to M: alone on the box, 0 of 300 honest
-// messages throttled and no timed-out view; inside the full package run
-// (-p 8), up to 21 of ~260 honest messages found every validation slot
-// taken (pubsub's throttle) and up to 4 views timed out. Those two are
-// therefore measured and logged, not asserted. Asserted: no forged message
-// accepted, no honest message ignored by the validator or dropped at the
-// queue, no own drop, the member never cut off.
-func TestLivenessT2GossipFloodMemberKey(t *testing.T) {
+// The member-key flood: a configured member peer floods forged messages as
+// fast as one goroutine can encode them (~400k/s). A member is never cut off
+// for what it relays: every forged message reaches the bounded pool, which
+// checks what its workers can and drops the rest unverified. Two variants:
+//
+//   - TestLivenessT2GossipFloodMemberKeySafety runs in every package run and
+//     asserts only what must hold whatever CPU M gets: no forged message
+//     accepted, no honest message ignored by the validator or dropped at the
+//     queue, no own output dropped, the member never cut off.
+//
+//   - TestLivenessT2GossipFloodMemberKeySolo adds the performance bounds
+//     (commit lag, view lag, timed-out views, honest messages throttled by
+//     the validation concurrency). They hold only when the test has the CPU
+//     to itself, so it is skipped unless N42_SOLO_FLOOD=1. Run it alone:
+//
+//     N42_SOLO_FLOOD=1 go test -tags nosqlite,noboltdb -count=1 -v \
+//     -run 'TestLivenessT2GossipFloodMemberKeySolo$' ./internal/consensus/hotstuff/
+func TestLivenessT2GossipFloodMemberKeySafety(t *testing.T) {
 	ltSkipShort(t)
 	r := ltGateFlood(t, "byzantine-member", true)
-	ltLogGateFlood(t, "T2-verified member-key", r)
+	ltLogGateFlood(t, "T2-verified member-key (safety)", r)
+	ltCheckMemberKeySafety(t, r)
+}
+
+func ltCheckMemberKeySafety(t *testing.T, r ltGateFloodResult) {
+	t.Helper()
 	ltCheckHonest(t, r, r.honestThrottled)
 	if len(r.disconnects) != 0 {
 		t.Errorf("member cut off at %v for what it relayed", r.disconnects)
+	}
+}
+
+// Solo bounds. Six solo runs (2026-12-16, slotguard, cores 192-255 minus
+// 227, box load ~30): commit lag max 4-36 ms, view lag 1, 0 timed-out
+// views, 0-3 of ~300 honest messages throttled (at most 1%). Each bound
+// leaves margin: one view gap (250 ms) of lag, one extra view behind, one
+// timed-out view, three times the worst throttle rate. A solo run on a box
+// busier than that (one rerun gave 2 timed-out views and 10 throttled)
+// can exceed them: run it on a quiet box.
+const (
+	ltSoloMaxCommitLag   = 250 * time.Millisecond
+	ltSoloMaxViewLag     = 2
+	ltSoloMaxTimeouts    = 1
+	ltSoloMaxThrottledPc = 3 // percent of honest messages
+)
+
+func TestLivenessT2GossipFloodMemberKeySolo(t *testing.T) {
+	if os.Getenv("N42_SOLO_FLOOD") != "1" {
+		t.Skip("performance bounds need the CPU to themselves: set N42_SOLO_FLOOD=1 and run this test alone")
+	}
+	r := ltGateFlood(t, "byzantine-member", true)
+	ltLogGateFlood(t, "T2-verified member-key (solo)", r)
+	ltCheckMemberKeySafety(t, r)
+	if r.floodMax > ltSoloMaxCommitLag {
+		t.Errorf("M commit lag max %v, want at most %v", r.floodMax, ltSoloMaxCommitLag)
+	}
+	if r.floodViewLg > ltSoloMaxViewLag {
+		t.Errorf("M lagged %d views, want at most %d", r.floodViewLg, ltSoloMaxViewLag)
+	}
+	if r.floodTO > ltSoloMaxTimeouts {
+		t.Errorf("%d views timed out, want at most %d", r.floodTO, ltSoloMaxTimeouts)
+	}
+	if limit := r.honestIn * ltSoloMaxThrottledPc / 100; r.honestThrottled > limit {
+		t.Errorf("%d honest messages throttled of %d, want at most %d", r.honestThrottled, r.honestIn, limit)
 	}
 }
