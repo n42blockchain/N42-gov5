@@ -55,6 +55,7 @@ var (
 	mxGossipVerifies      = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
 	mxGossipVerifyDropped = prometheus.GetOrCreateCounter("hotstuff_gossip_verify_dropped_total", false)
 	mxGossipFailureCuts   = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
+	mxGateStaleMemberList = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks
