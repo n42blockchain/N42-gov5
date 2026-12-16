@@ -23,11 +23,21 @@
 //     when it stays far over its budget (memberFarOverFactor times) for
 //     memberStreak, and is never denied, so a burst never costs a member
 //     its connection.
-//   - A global relay budget bounds what this node accepts for forwarding:
-//     over it a relayed message is still handed to the engine, but reported
-//     Ignore so pubsub does not forward it. Own publishes never pass through
-//     a budget, so relayed traffic cannot crowd them out of the per-peer
-//     outbound queues.
+//   - A relay budget bounds what this node accepts for forwarding: a global
+//     bucket, and within it a share per delivering peer (half the global),
+//     so one peer cannot use all of it. Over it a relayed message is still
+//     handed to the engine, but reported Ignore so pubsub does not forward
+//     it. Own publishes never pass through a budget, so relayed traffic
+//     cannot crowd them out of the per-peer outbound queues.
+//
+// Pubsub runs StrictNoSign / WithNoAuthor: a message names no author, so
+// the only identity a budget can be charged to is the delivering peer
+// (ReceivedFrom), which for relayed traffic is the relay, not the
+// publisher. The relay budget is therefore kept at or below half the
+// per-peer budget (enforced): whatever an honest member forwards, its own
+// messages included, stays inside the budget its neighbours give it, so a
+// Byzantine member flooding through an honest relay can never push that
+// relay over budget, let alone get it disconnected (4x for 10 s).
 //
 // Nothing on the wire changes: topics, protocols, encodings and pubsub
 // parameters are the same, and every refusal is Ignore.
@@ -51,16 +61,17 @@ import (
 // 3n+3 messages per view (one proposal, n Round-1 votes, a PrepareQC, n
 // commit votes, a Decide, and n timeouts in a bad view); a member in a full
 // mesh relays all of it. At n = 7 and 10 views/s (the fastest qs cadence)
-// that is ~240 msg/s; at chain-94 pacing it is ~25 msg/s. The per-peer
-// default is twice the fastest case and twenty times the chain-94 case; the
-// burst holds four seconds of it.
+// that is ~240 msg/s; at chain-94 pacing it is ~25 msg/s. The relay default
+// is twice the fastest case and twenty times the chain-94 case; the
+// per-peer default is twice the relay budget (see the file comment); each
+// burst holds four seconds.
 const (
-	DefaultMemberGatePeerRate  = 512.0
-	DefaultMemberGatePeerBurst = 2048.0
-	// The relay budget covers every peer together: two peers at the
-	// per-peer default.
-	DefaultMemberGateRelayRate  = 1024.0
-	DefaultMemberGateRelayBurst = 4096.0
+	DefaultMemberGatePeerRate  = 1024.0
+	DefaultMemberGatePeerBurst = 4096.0
+	// The relay budget covers every peer together; one delivering peer may
+	// use at most relaySourceShare of it.
+	DefaultMemberGateRelayRate  = 512.0
+	DefaultMemberGateRelayBurst = 2048.0
 	// DefaultMemberGateDeny is how long a disconnected non-member is refused.
 	DefaultMemberGateDeny = 2 * time.Minute
 )
@@ -80,6 +91,12 @@ const (
 	// for gatePeerIdle are pruned.
 	gatePeerTableMax = 4096
 	gatePeerIdle     = time.Minute
+	// relaySourceShare: the fraction of the relay budget one delivering
+	// peer may use.
+	relaySourceShare = 0.5
+	// relayPeerRatio: the relay budget is at most this fraction of the
+	// per-peer budget.
+	relayPeerRatio = 0.5
 )
 
 // MemberGateConfig configures the consensus member gate. A zero rate, burst
@@ -168,6 +185,7 @@ func (b *tokenBucket) take(now time.Time, rate, burst float64) bool {
 
 type gatePeer struct {
 	bucket        tokenBucket
+	relay         tokenBucket // this peer's share of the relay budget
 	streakStart   time.Time
 	lastRefused   time.Time
 	streakRefused float64
@@ -224,6 +242,17 @@ func newMemberGate(cfg MemberGateConfig, self peer.ID) *memberGate {
 	}
 	if cfg.Deny <= 0 {
 		cfg.Deny = DefaultMemberGateDeny
+	}
+	// Keep the relay budget inside the budget our neighbours give us.
+	if limit := cfg.PeerRate * relayPeerRatio; cfg.RelayRate > limit {
+		log.Warn("hotstuff: member gate relay rate above half the per-peer rate, lowered",
+			"relayRate", cfg.RelayRate, "peerRate", cfg.PeerRate, "now", limit)
+		cfg.RelayRate = limit
+	}
+	if limit := cfg.PeerBurst * relayPeerRatio; cfg.RelayBurst > limit {
+		log.Warn("hotstuff: member gate relay burst above half the per-peer burst, lowered",
+			"relayBurst", cfg.RelayBurst, "peerBurst", cfg.PeerBurst, "now", limit)
+		cfg.RelayBurst = limit
 	}
 	g := &memberGate{
 		members: make(map[peer.ID]struct{}, len(cfg.Members)),
@@ -325,13 +354,20 @@ func (g *memberGate) admit(from peer.ID, now time.Time) gateVerdict {
 	return gateAdmit
 }
 
-// allowRelay takes one token from the global relay budget (true when the gate is off).
-func (g *memberGate) allowRelay(now time.Time) bool {
+// allowRelay takes one token from from's share of the relay budget and one
+// from the global relay budget (true when the gate is off).
+func (g *memberGate) allowRelay(from peer.ID, now time.Time) bool {
 	if g == nil {
 		return true
 	}
 	g.mu.Lock()
-	ok := g.relay.take(now, g.cfg.RelayRate, g.cfg.RelayBurst)
+	ok := true
+	if p := g.peers[from]; p != nil {
+		ok = p.relay.take(now, g.cfg.RelayRate*relaySourceShare, max(1, g.cfg.RelayBurst*relaySourceShare))
+	}
+	if ok {
+		ok = g.relay.take(now, g.cfg.RelayRate, g.cfg.RelayBurst)
+	}
 	g.mu.Unlock()
 	if !ok {
 		g.relayLocalOnly.Add(1)

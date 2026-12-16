@@ -397,7 +397,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		// Relay budget (gate on): past it a relayed message still reaches
 		// the engine, through the late-message loop's ordinary entry
 		// point, but is not forwarded. Own messages are never budgeted.
-		if !own && !delivered && !s.memberGate.allowRelay(time.Now()) {
+		if !own && !delivered && !s.memberGate.allowRelay(from, time.Now()) {
 			select {
 			case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
 			default:

@@ -167,12 +167,13 @@ type NodeConfig struct {
 	ConsensusMemberPeers []string `json:"consensus_member_peers,omitempty" yaml:"consensus_member_peers,omitempty"`
 	// ConsensusPeerRate / ConsensusPeerBurst (--consensus.peer-rate,
 	// --consensus.peer-burst) are the gate's per-peer consensus message
-	// budget (msg/s, bucket depth); 0 = default (512, 2048).
+	// budget (msg/s, bucket depth); 0 = default (1024, 4096).
 	ConsensusPeerRate  float64 `json:"consensus_peer_rate,omitempty" yaml:"consensus_peer_rate,omitempty"`
 	ConsensusPeerBurst float64 `json:"consensus_peer_burst,omitempty" yaml:"consensus_peer_burst,omitempty"`
 	// ConsensusRelayRate / ConsensusRelayBurst (--consensus.relay-rate,
 	// --consensus.relay-burst) bound the relayed consensus messages accepted
-	// for forwarding, all peers together; 0 = default (1024, 4096).
+	// for forwarding, all peers together, one delivering peer at most half;
+	// 0 = default (512, 2048). Kept at most half the per-peer budget.
 	ConsensusRelayRate  float64 `json:"consensus_relay_rate,omitempty" yaml:"consensus_relay_rate,omitempty"`
 	ConsensusRelayBurst float64 `json:"consensus_relay_burst,omitempty" yaml:"consensus_relay_burst,omitempty"`
 	// ConsensusNonMemberDeny (--consensus.nonmember-deny) is how long a

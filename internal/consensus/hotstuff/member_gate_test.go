@@ -73,7 +73,7 @@ func TestMemberGateOffWhenEmpty(t *testing.T) {
 		if v := g.admit("anyone", now); v != gateAdmit {
 			t.Fatalf("message %d: verdict %d, want admit", i, v)
 		}
-		if !g.admitMember("anyone") || !g.allowRelay(now) {
+		if !g.admitMember("anyone") || !g.allowRelay("anyone", now) {
 			t.Fatal("gate off refused something")
 		}
 	}
@@ -82,7 +82,7 @@ func TestMemberGateOffWhenEmpty(t *testing.T) {
 func mgTestGate(t *testing.T, members ...peer.ID) (*memberGate, chan [2]any) {
 	t.Helper()
 	g := newMemberGate(MemberGateConfig{Members: members, PeerRate: 10, PeerBurst: 20,
-		RelayRate: 10, RelayBurst: 20, Deny: time.Minute}, "self")
+		RelayRate: 5, RelayBurst: 10, Deny: time.Minute}, "self")
 	cuts := make(chan [2]any, 16)
 	g.disconnect = func(pid peer.ID, deny time.Duration) { cuts <- [2]any{pid, deny} }
 	return g, cuts
@@ -168,19 +168,37 @@ func TestMemberGateRateBoundAndDisconnect(t *testing.T) {
 }
 
 func TestMemberGateRelayBudget(t *testing.T) {
-	g, _ := mgTestGate(t, "m1")
+	g, _ := mgTestGate(t, "m1", "m2", "m3")
 	t0 := time.Unix(1_800_000_000, 0)
-	n := 0
-	for i := 0; i < 100; i++ {
-		if g.allowRelay(t0) {
-			n++
+	for _, p := range []peer.ID{"m1", "m2", "m3"} {
+		g.admit(p, t0) // known peers
+	}
+	relay := func(p peer.ID, k int) (n int) {
+		for i := 0; i < k; i++ {
+			if g.allowRelay(p, t0) {
+				n++
+			}
 		}
+		return
 	}
-	if n != 20 || g.relayLocalOnly.Load() != 80 {
-		t.Fatalf("relay budget allowed %d (local-only %d), want 20 (80)", n, g.relayLocalOnly.Load())
+	// One peer gets at most its share (half of the burst of 10).
+	if n := relay("m1", 100); n != 5 {
+		t.Fatalf("one peer relayed %d, want its share 5", n)
 	}
-	if !g.allowRelay(t0.Add(time.Second)) {
+	// Another peer still gets its share; the global bucket is then empty.
+	if n := relay("m2", 100); n != 5 {
+		t.Fatalf("second peer relayed %d, want 5", n)
+	}
+	if n := relay("m3", 100); n != 0 {
+		t.Fatalf("third peer relayed %d past the global budget, want 0", n)
+	}
+	if !g.allowRelay("m3", t0.Add(time.Second)) {
 		t.Fatal("relay budget did not refill")
+	}
+	// A relay budget above half the per-peer budget is lowered.
+	h := newMemberGate(MemberGateConfig{Members: []peer.ID{"m"}, PeerRate: 100, PeerBurst: 400, RelayRate: 300, RelayBurst: 900}, "self")
+	if h.cfg.RelayRate != 50 || h.cfg.RelayBurst != 200 {
+		t.Fatalf("relay budget %v/%v, want lowered to 50/200", h.cfg.RelayRate, h.cfg.RelayBurst)
 	}
 }
 
@@ -421,5 +439,61 @@ func TestMemberGateGossipEndToEnd(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := received() - before; n != 1 {
 		t.Fatalf("b's engine received %d votes from the member, want 1", n)
+	}
+}
+
+// Pubsub messages carry no author (StrictNoSign, WithNoAuthor), so a gate
+// charges the delivering peer: an honest relay is charged for what it
+// forwards. A Byzantine member B flooding the honest member M1 for 30 s at
+// 20k msg/s: M1 forwards at most its relay budget, which is half the budget
+// M2 gives M1, so M2 never refuses M1 (own and honest relayed traffic
+// included) and never disconnects it; B is disconnected by M1.
+func TestMemberGateHonestRelayNeverChargedOverBudget(t *testing.T) {
+	members := []peer.ID{"B", "M1", "M2", "M3"}
+	m1 := newMemberGate(MemberGateConfig{Members: members}, "M1")
+	m2 := newMemberGate(MemberGateConfig{Members: members}, "M2")
+	cuts1, cuts2 := make(chan peer.ID, 64), make(chan peer.ID, 64)
+	m1.disconnect = func(pid peer.ID, _ time.Duration) { cuts1 <- pid }
+	m2.disconnect = func(pid peer.ID, _ time.Duration) { cuts2 <- pid }
+	t0 := time.Unix(1_800_000_000, 0)
+	var forwarded, refusedAtM2, bAdmitted int
+	forward := func(now time.Time) {
+		forwarded++
+		if m2.admit("M1", now) != gateAdmit {
+			refusedAtM2++
+		}
+	}
+	for ms := 0; ms < 30_000; ms++ {
+		now := t0.Add(time.Duration(ms) * time.Millisecond)
+		for k := 0; k < 20; k++ { // B: 20k msg/s
+			if m1.admit("B", now) == gateAdmit {
+				bAdmitted++
+				if m1.allowRelay("B", now) {
+					forward(now)
+				}
+			}
+		}
+		if ms%5 == 0 { // honest traffic relayed from M3: 200 msg/s
+			if m1.admit("M3", now) == gateAdmit && m1.allowRelay("M3", now) {
+				forward(now)
+			}
+		}
+		if ms%20 == 0 { // M1's own messages: 50 msg/s, never budgeted at M1
+			forward(now)
+		}
+	}
+	t.Logf("B admitted at M1 %d (of 600000), M1 forwarded %d to M2, M2 refused M1 %d", bAdmitted, forwarded, refusedAtM2)
+	if refusedAtM2 != 0 {
+		t.Fatalf("M2 refused %d messages from the honest relay M1", refusedAtM2)
+	}
+	select {
+	case pid := <-cuts2:
+		t.Fatalf("M2 disconnected %s", pid)
+	case pid := <-cuts1:
+		if pid != "B" {
+			t.Fatalf("M1 disconnected %s, want B", pid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("M1 never disconnected the flooding member B")
 	}
 }
