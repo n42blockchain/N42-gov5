@@ -256,6 +256,24 @@ func (s *Service) watchAllowlistMembers(a *connAllowlist, start time.Time) {
 	})
 }
 
+// discoveryEnabled reports whether Start runs discv5: as main (not
+// --p2p.no-discovery) unless the connection allowlist is on. With the list
+// on, every peer discv5 found would be refused at the dial anyway, and the
+// listener would only keep a public unauthenticated UDP port open and
+// publish this validator's ENR (address and ports); so discovery is forced
+// off, with one INFO line. Peer scoring (peerScoringEnabled) still follows
+// the flag only.
+func (s *Service) discoveryEnabled() bool {
+	if s.cfg.NoDiscovery {
+		return false
+	}
+	if s.allowlist.Load() != nil {
+		log.Info("p2p: discovery off because the connection allowlist is on (no discv5 UDP listener, no ENR published)")
+		return false
+	}
+	return true
+}
+
 // goEvery runs fn every d until the service context ends.
 func (s *Service) goEvery(d time.Duration, fn func(now time.Time)) {
 	if s.ctx == nil {

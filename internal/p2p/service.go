@@ -226,7 +226,7 @@ func (s *Service) Start() {
 		}
 	}
 
-	if !s.cfg.NoDiscovery {
+	if s.discoveryEnabled() {
 		ipAddr := utils.IPAddr()
 		listener, err := s.startDiscoveryV5(ipAddr, s.privKey)
 		if err != nil {

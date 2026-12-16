@@ -383,3 +383,43 @@ func TestParsePeerIDs(t *testing.T) {
 		t.Fatal("bad id accepted")
 	}
 }
+
+// A non-empty allowlist forces discovery off: Start runs no discv5
+// listener (so no UDP port, no ENR), with one INFO line; peer scoring
+// still follows the flag. An empty list leaves discovery as main: on
+// unless --p2p.no-discovery.
+func TestConnectionAllowlistForcesDiscoveryOff(t *testing.T) {
+	member := alRandomID(t)
+	dir := t.TempDir()
+	cfg := &conf.P2PConfig{DataDir: dir, LocalIP: "127.0.0.1", MaxPeers: 40}
+	s, err := NewService(context.Background(), types.Hash{0x94}, cfg, conf.NodeConfig{DataDir: dir})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Stop(); _ = s.host.Close() })
+	if !s.discoveryEnabled() {
+		t.Fatal("no list, discovery flag on: discovery off")
+	}
+	empty := &Service{cfg: &conf.P2PConfig{}}
+	empty.allowlistLog = func(string, ...interface{}) {}
+	empty.SetConnectionAllowlist(nil, nil, nil) // empty: as main
+	if !empty.discoveryEnabled() {
+		t.Fatal("empty list turned discovery off")
+	}
+	s.SetConnectionAllowlist([]peer.ID{member}, nil, nil)
+	if s.discoveryEnabled() {
+		t.Fatal("non-empty list left discovery on")
+	}
+	if !s.peerScoringEnabled() {
+		t.Fatal("the list changed peer scoring")
+	}
+	s.Start()
+	if s.dv5Listener != nil || s.ENR() != nil {
+		t.Fatal("discv5 listener started (ENR published) with the allowlist on")
+	}
+	cfg.NoDiscovery = true
+	off := &Service{cfg: cfg}
+	if off.discoveryEnabled() {
+		t.Fatal("--p2p.no-discovery ignored")
+	}
+}
