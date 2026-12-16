@@ -54,10 +54,19 @@ but does not stall; restart works.
 - Restart on the same datadir from behind: network head reached in ~0.27 s, first vote in a view above the
   journal's last view, no double vote.
 
-Still open before any operator restart line: the same body-withheld and restart-from-behind cases under
-Profile 1 with the pin's gates (Round-1 execution gate, durable commit vote, leader rejected after restart, vote
-journal checks). The default-profile engines sign commit votes for blocks the member has not executed; whether
-Profile 1 differs is untested.
+Profile 1, tested 2026-12-16 (main `test/liveness-drop-commit` ef2dd3550, pin `test/liveness-drop-commit-pin`
+10f84637f; engines in Profile 1 mode, the member's real Service with the durable commit-vote gate; identical on
+both): body withheld 20 s: 0 Round-1 and 0 commit votes during the outage and 0 votes for unexecuted blocks over
+the run (the default profile signed 60 commit votes for unexecuted blocks), applied 12 ms after release, voting
+again after 242 ms. Restart from behind: head after ~266 ms, first vote above the journal after ~257 ms, no double
+vote. Restarted leader with its proposal journalled: `ProductionRefused` gives `already_voted_view` for a
+different block (the same block may be re-pushed); a different block forced into the engine produces no proposal.
+Not exercised in-process (they need a sealed Profile 1 header): the `sealed_view_reserved` seal rule,
+`VoteGateHeaderCheck` refusals and the Profile 1 view timer; these were exercised with real restarts in the n7
+joint rehearsals. Operator rule: R8 in `docs/CHAIN94_OPERATOR_RULES.md`.
+
+Open: the flood degradation (pre-queue sender checks, a per-peer bound on gossip, own messages never dropped for
+relayed traffic, verify before forward). R7 stays in force until then.
 
 ## Retained empty QMDB account leaves: rule "retained_empty must be 0 at every export" (2026-12-14, backlog)
 

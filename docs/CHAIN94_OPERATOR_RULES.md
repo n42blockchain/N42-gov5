@@ -154,3 +154,14 @@ Reason: with the n7 genesis carrying no peer-id bindings, a member accepts conse
 connected peer. On n42-26's pin one peer filled the inbound queue with future proposals in about 1 s and
 displaced an honest message. gov5 gossip is likewise enqueued before signature and validator checks, and
 the pin has no per-peer limiter (docs/OPEN_ISSUES.md, "Inbound queues drop ...").
+
+## R8. A member whose execution head is stuck (2026-12-16, perf coordinator ruling, gov5)
+
+A member whose execution head is stuck while the network commits: stop it (the real node pid, not a wrapper),
+restart it on the same datadir from a shell with no `N42_*` variables, under R6's affinity. Check that it
+reaches the network head and votes in views above its journal's last view. A restarted leader that is refused
+waits for the next commit (existing rule). If the restart does not recover it: rebuild by sync under R5.
+
+Basis: Profile 1 liveness tests on the pin 3fc75ccb and on main (docs/OPEN_ISSUES.md, "Inbound queues drop
+..."): body withheld 20 s, restart from behind, restarted leader refused; plus the real restarts of the n7
+joint rehearsals for the sealed-header path, the header vote gate and the Profile 1 view timer.
