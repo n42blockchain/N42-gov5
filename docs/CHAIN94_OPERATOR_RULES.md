@@ -165,3 +165,18 @@ waits for the next commit (existing rule). If the restart does not recover it: r
 Basis: Profile 1 liveness tests on the pin 3fc75ccb and on main (docs/OPEN_ISSUES.md, "Inbound queues drop
 ..."): body withheld 20 s, restart from behind, restarted leader refused; plus the real restarts of the n7
 joint rehearsals for the sealed-header path, the header vote gate and the Profile 1 view timer.
+
+## R9. The G4 export fails with "does not extend pivot" (2026-12-16, perf coordinator ruling, gov5)
+
+If the export prints `canonical block N does not extend pivot N-1`: nothing was published. Check that
+`<ROOT>/bundle` is empty and remove it with `rmdir` (never `rm -r`; if `rmdir` refuses, stop and report).
+Wait for the next commit, run the export again. At most 3 tries; a third failure stops the cutover step and
+is reported. Never use a bundle from a run whose output printed that error. Record P, Q and the anchor view
+of the bundle that is used.
+
+Basis: the exporter reads the pivot (the QMDB applied head) and the canonical chain in different read
+transactions while node0 runs; on a live gov5 follower (cell 4391, 1 block/s) one export failed this way and
+the retry passed. Same code on the pin 3fc75ccb (internal/snapshotjoin/anchor.go:286). Fail-closed: the tool
+stages under `<ROOT>/bundle/.stage-*` and removes the stage on error (pin export.go:60, :72), so the bundle
+directory is left empty; the frozen launcher creates it before running the tool (gov5-n7-launcher.sh:203)
+and refuses an existing one (:202), hence the `rmdir`. Fix (one read snapshot) is queued for main, not the pin.
