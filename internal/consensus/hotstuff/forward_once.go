@@ -58,10 +58,11 @@ import (
 )
 
 const (
-	// forwardOnceMax bounds the table; forwardOnceKeep is how many views
-	// either side of the current view survive a prune.
-	forwardOnceMax  = 16384
-	forwardOnceKeep = 64
+	// forwardOncePerSigner bounds the keys kept for one signer (one table
+	// for the certificate kinds, PrepareQC and Decide); forwardOnceKeep is
+	// how many views below that signer's highest survive a prune.
+	forwardOncePerSigner = 4096
+	forwardOnceKeep      = 256
 	// forwardAttachChecks bounds the HighTC checks per key after the first.
 	forwardAttachChecks = 4
 )
@@ -69,7 +70,15 @@ const (
 type forwardKey struct {
 	kind   ConsensusMsgType
 	view   ViewNumber
-	signer ValidatorIndex // none for PrepareQC and Decide
+	signer ValidatorIndex // zero for the certificate kinds
+	cert   bool           // PrepareQC or Decide: no signer of its own
+}
+
+// forwardBucket names the table a key lives in: one per signer, one for
+// the certificate kinds.
+type forwardBucket struct {
+	signer ValidatorIndex
+	cert   bool
 }
 
 type forwardEntry struct {
@@ -81,15 +90,35 @@ type forwardEntry struct {
 	checks   int        // HighTC checks after the first copy
 }
 
-// forwardOnce is the per-topic table. The zero value is unusable: build it
+// forwardTable is one signer's keys and the highest view among them.
+type forwardTable struct {
+	m    map[forwardKey]*forwardEntry
+	high ViewNumber
+}
+
+// forwardOnce is the per-topic table. Keys exist only for verified
+// messages, so only a validator key (or a quorum, for the certificate
+// kinds) can add them, whoever relays; each signer has its own bounded
+// table, pruned against its own highest view, so a signer flooding views
+// (whatever peer relays it) only ever drops its own keys, and nothing
+// depends on this node's view: a node far behind the network, or just
+// restarted, keeps the same keys. The zero value is unusable: build it
 // with newForwardOnce.
 type forwardOnce struct {
 	mu sync.Mutex
-	m  map[forwardKey]*forwardEntry
+	t  map[forwardBucket]*forwardTable
 }
 
 func newForwardOnce() *forwardOnce {
-	return &forwardOnce{m: make(map[forwardKey]*forwardEntry)}
+	return &forwardOnce{t: make(map[forwardBucket]*forwardTable)}
+}
+
+// entryLocked is k's entry, nil when none. Caller holds f.mu.
+func (f *forwardOnce) entryLocked(k forwardKey) *forwardEntry {
+	if t := f.t[forwardBucket{k.signer, k.cert}]; t != nil {
+		return t.m[k]
+	}
+	return nil
 }
 
 // forwardKeyOf names msg's signed content and the views of the
@@ -120,9 +149,9 @@ func forwardKeyOf(msg *ConsensusMsg) (k forwardKey, qc, tc ViewNumber, txRoot ty
 	case *NewViewMsg:
 		k.view, k.signer, tc = p.View, p.Leader, p.TimeoutCert.View
 	case *PrepareQCMsg:
-		k.view = p.View
+		k.view, k.cert = p.View, true
 	case *Decide:
-		k.view = p.View
+		k.view, k.cert = p.View, true
 	default:
 		return k, 0, 0, txRoot, false
 	}
@@ -141,7 +170,7 @@ func (f *forwardOnce) attachVerdict(msg *ConsensusMsg, check func() error) bool 
 		return check() == nil
 	}
 	f.mu.Lock()
-	switch e := f.m[k]; {
+	switch e := f.entryLocked(k); {
 	case e == nil:
 	case e.attachOK && tc <= e.tc:
 		f.mu.Unlock()
@@ -158,21 +187,27 @@ func (f *forwardOnce) attachVerdict(msg *ConsensusMsg, check func() error) bool 
 
 // admit records a verified msg and reports whether to forward it and
 // whether to hand it to the engine. own: this node published it. attachOK:
-// its HighTC verified (or it has none). cur is the current view, for
-// pruning.
-func (f *forwardOnce) admit(msg *ConsensusMsg, own, attachOK bool, cur ViewNumber) (forward, deliver bool) {
+// its HighTC verified (or it has none).
+func (f *forwardOnce) admit(msg *ConsensusMsg, own, attachOK bool) (forward, deliver bool) {
 	k, qc, tc, txRoot, ok := forwardKeyOf(msg)
 	if f == nil || !ok {
 		return true, true
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	e := f.m[k]
+	b := forwardBucket{k.signer, k.cert}
+	t := f.t[b]
+	if t == nil {
+		t = &forwardTable{m: make(map[forwardKey]*forwardEntry)}
+		f.t[b] = t
+	}
+	e := t.m[k]
 	if e == nil {
-		if len(f.m) >= forwardOnceMax {
-			f.pruneLocked(cur)
+		t.high = max(t.high, k.view)
+		if len(t.m) >= forwardOncePerSigner {
+			t.prune()
 		}
-		f.m[k] = &forwardEntry{qc: qc, tc: tc, txRoot: txRoot, attachOK: attachOK}
+		t.m[k] = &forwardEntry{qc: qc, tc: tc, txRoot: txRoot, attachOK: attachOK}
 		return true, true
 	}
 	if attachOK && (qc > e.qc || tc > e.tc) {
@@ -194,17 +229,18 @@ func (f *forwardOnce) admit(msg *ConsensusMsg, own, attachOK bool, cur ViewNumbe
 	return false, deliver
 }
 
-// pruneLocked drops entries more than forwardOnceKeep views from cur; when
-// that is not enough (a flood of far views), it starts over: a copy whose
-// key was dropped is forwarded once more. Caller holds f.mu.
-func (f *forwardOnce) pruneLocked(cur ViewNumber) {
-	for k := range f.m {
-		if k.view+forwardOnceKeep < cur || k.view > cur+forwardOnceKeep {
-			delete(f.m, k)
+// prune drops the keys more than forwardOnceKeep views below the table's
+// highest; when that is not enough (the signer signed a flood of nearby
+// views), it starts over: a copy whose key was dropped is forwarded once
+// more.
+func (t *forwardTable) prune() {
+	for k := range t.m {
+		if k.view+forwardOnceKeep < t.high {
+			delete(t.m, k)
 		}
 	}
-	if len(f.m) >= forwardOnceMax*3/4 {
-		clear(f.m)
+	if len(t.m) >= forwardOncePerSigner*3/4 {
+		clear(t.m)
 	}
 }
 
@@ -212,5 +248,9 @@ func (f *forwardOnce) pruneLocked(cur ViewNumber) {
 func (f *forwardOnce) size() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.m)
+	n := 0
+	for _, t := range f.t {
+		n += len(t.m)
+	}
+	return n
 }

@@ -465,7 +465,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 		}
-		forward, handOver := s.gossipForward.admit(msg, own, attachOK, ViewNumber(ce.viewHint.Load()))
+		forward, handOver := s.gossipForward.admit(msg, own, attachOK)
 		if !forward {
 			if handOver && !delivered {
 				deliver(lateGossip{msg: msg, from: from, rxAt: rxAt})
@@ -657,7 +657,7 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			f.noteFailure(from, refuseSignature, err)
 			return pubsub.ValidationIgnore
 		}
-		if fwd, _ := f.forward.admit(env.Message, false, true, decide.View); !fwd {
+		if fwd, _ := f.forward.admit(env.Message, false, true); !fwd {
 			return pubsub.ValidationIgnore // the block is the one already forwarded
 		}
 		m.ValidatorData = &verifiedDecide{env: env, decide: decide}

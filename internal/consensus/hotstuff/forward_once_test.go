@@ -168,18 +168,58 @@ func TestForwardOnceProposal(t *testing.T) {
 	foExpect(t, val, late, "third TxRootHash", prop(qcA, 3), pubsub.ValidationIgnore, false)
 }
 
-// The table stays bounded: past forwardOnceMax keys it drops those far
-// from the current view.
-func TestForwardOncePrune(t *testing.T) {
+// The table stays bounded per signer and never prunes against this node's
+// view: a signer flooding views (whoever relays it) drops only its own
+// keys, and another signer's key survives.
+func TestForwardOncePerSignerTable(t *testing.T) {
 	f := newForwardOnce()
-	for i := 0; i < forwardOnceMax; i++ {
-		f.admit(&ConsensusMsg{Type: MsgVote, Payload: &Vote{View: ViewNumber(i), Voter: 1}}, false, true, 0)
+	vote := func(view ViewNumber, voter ValidatorIndex) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: view, Voter: voter}}
 	}
-	if f.size() != forwardOnceMax {
-		t.Fatalf("%d keys, want %d", f.size(), forwardOnceMax)
+	if fwd, _ := f.admit(vote(7, 1), false, true); !fwd {
+		t.Fatal("first vote not forwarded")
 	}
-	f.admit(&ConsensusMsg{Type: MsgVote, Payload: &Vote{View: 1000, Voter: 2}}, false, true, 1000)
-	if n := f.size(); n > 2*forwardOnceKeep+2 {
-		t.Fatalf("%d keys after the prune, want at most %d", n, 2*forwardOnceKeep+2)
+	for i := 0; i < 3*forwardOncePerSigner; i++ {
+		f.admit(vote(ViewNumber(1_000_000+i), 3), false, true)
+	}
+	if n := f.size(); n > forwardOncePerSigner+1 {
+		t.Fatalf("%d keys, want at most %d", n, forwardOncePerSigner+1)
+	}
+	if fwd, _ := f.admit(vote(7, 1), false, true); fwd {
+		t.Fatal("signer 3's flood pruned signer 1's key: the copy was forwarded again")
+	}
+	// Certificate kinds have their own table.
+	d := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 7}}
+	if fwd, _ := f.admit(d, false, true); !fwd {
+		t.Fatal("first Decide not forwarded")
+	}
+	if fwd, _ := f.admit(d, false, true); fwd {
+		t.Fatal("second Decide of the view forwarded")
+	}
+}
+
+// A node far behind the network (or just restarted) accepts and forwards
+// honest messages for the network's views, and still forwards one per
+// signed content: nothing is keyed on its own view.
+func TestGossipVerifyLaggingNode(t *testing.T) {
+	setup, e, s, _ := gvService(t, "member")
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
+	ctx := context.Background()
+	if v := e.CurrentView(); v > 1 {
+		t.Fatalf("engine starts at view %d", v)
+	}
+	const from, to = ViewNumber(500), ViewNumber(1500)
+	for v := from; v < to; v++ {
+		msg := vtfVote(setup, e, v, ValidatorIndex(v%4), types.Hash{0x70, byte(v), byte(v >> 8)})
+		if r := val(ctx, "member", vtfPubsubMsg(vtfGossip(t, msg), false)); r != pubsub.ValidationAccept {
+			t.Fatalf("honest vote for view %d at a node on view %d: %v, want accept", v, e.CurrentView(), r)
+		}
+	}
+	// The first key is still held: a re-wrapped copy (a genuine HighTC
+	// added) is not forwarded.
+	re := vtfVote(setup, e, from, ValidatorIndex(from%4), types.Hash{0x70, byte(from & 0xff), byte(from >> 8)})
+	re.Payload.(*Vote).HighTC = foTC(t, setup, e, 3, 0, 1, 2)
+	if r := val(ctx, "stranger", vtfPubsubMsg(vtfGossip(t, re), false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("re-wrapped vote at a lagging node: %v, want ignore", r)
 	}
 }
