@@ -38,6 +38,9 @@ func (s *Service) isProtectedPeer(pid peer.ID) bool {
 
 // InterceptPeerDial tests whether we're permitted to Dial the specified peer.
 func (s *Service) InterceptPeerDial(pid peer.ID) (allow bool) {
+	if !s.allowedByList(pid) {
+		return false
+	}
 	if s.isDenied(pid) {
 		return false
 	}
@@ -51,6 +54,9 @@ func (s *Service) InterceptPeerDial(pid peer.ID) (allow bool) {
 // InterceptAddrDial tests whether we're permitted to dial the specified
 // multiaddr for the given peer.
 func (s *Service) InterceptAddrDial(pid peer.ID, m multiaddr.Multiaddr) (allow bool) {
+	if !s.allowedByList(pid) {
+		return false
+	}
 	if s.isDenied(pid) {
 		return false
 	}
@@ -81,8 +87,12 @@ func (s *Service) InterceptAccept(n network.ConnMultiaddrs) (allow bool) {
 }
 
 // InterceptSecured tests whether a given connection, now authenticated,
-// is allowed. Rejects bad peers and inbound connections at peer limit.
+// is allowed. Rejects peers off the Profile-1 validator connection allowlist
+// (allowlist.go), bad peers and inbound connections at peer limit.
 func (s *Service) InterceptSecured(dir network.Direction, pid peer.ID, _ network.ConnMultiaddrs) (allow bool) {
+	if !s.allowedByListDir(pid, dir) {
+		return false
+	}
 	if s.isDenied(pid) {
 		log.Debug("Rejecting secured connection from denied peer", "peer", pid, "direction", dir)
 		return false
