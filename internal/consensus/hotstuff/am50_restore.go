@@ -317,6 +317,14 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		}
 	}
 	plan.committedVerified = verifiedC
+	if verifiedC {
+		// Committed-head port review (2): the verified C and the
+		// committed-head marker are both commit evidence; on different
+		// chains the start is refused.
+		if err := e.checkRestartCommittedAgainstMarkerLocked(committed); err != nil {
+			return plan, err
+		}
+	}
 	if verifiedC && committed.View > lock.View {
 		// Review R3 (lock guard review, 2026-12-14): a lock below this
 		// node's own verified committed QC is outside the protocol

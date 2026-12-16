@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -39,6 +40,56 @@ func chStartWithChain(t *testing.T, setup *testSetup, mode string, db kv.RwDB, c
 	}
 	e.SetVoteJournal(s)
 	return &am48Node{s: s, e: e, ch: ch}, nil
+}
+
+// Review (2): the verified restart C must lie on the marker's chain. G - A1
+// - A2 (marker) - A3, and S2 (on A1) - S3 stored.
+func TestRestartCommittedQCMustExtendMarker(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	a := func(n byte) types.Hash { return chHash('a', n) }
+	s := func(n byte) types.Hash { return chHash('s', n) }
+	build := func() *fakeCommittedChain {
+		c := newFakeCommittedChain(chHash(0, 0))
+		c.add(a(1), chHash(0, 0))
+		c.add(a(2), a(1))
+		c.add(a(3), a(2))
+		c.add(s(2), a(1))
+		c.add(s(3), s(2))
+		c.commit(a(2))
+		return c
+	}
+	for _, mode := range lgModes {
+		for _, tc := range []struct {
+			name    string
+			block   types.Hash
+			refused bool
+		}{
+			{"extends the marker", a(3), false},
+			{"is the marker", a(2), false},
+			{"below, on the marker's chain", a(1), false},
+			{"above, on another chain", s(3), true},
+			{"at the marker's height, another block", s(2), true},
+			{"header not stored", chHash('u', 9), false},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				c := zzCommitQC(t, setup, mode, v-2, tc.block)
+				db := memdbFor(t)
+				lgReplace(t, db, ConsensusState{View: v - 1, LockedQC: c, LastCommittedQC: c,
+					LastVotedView: v - 2, LastVotedHash: tc.block})
+				_, err := chStartWithChain(t, setup, mode, db, build())
+				if tc.refused {
+					if !errors.Is(err, ErrRestartCommittedConflictsMarker) {
+						t.Fatalf("start: %v, want ErrRestartCommittedConflictsMarker", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("start refused: %v", err)
+				}
+			})
+		}
+	}
 }
 
 // Ruling 7 with no marker at all (replay output carries none): the restart

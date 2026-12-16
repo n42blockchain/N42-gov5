@@ -533,6 +533,55 @@ func (e *ConsensusEngine) retryCommittedHeadWaits(trigger string) {
 	}
 }
 
+// ErrRestartCommittedConflictsMarker: the committed QC the restart verified
+// and the HotStuffCommittedHead marker name blocks on different chains. Both
+// are verified commit evidence, so this is a safety failure upstream (or a
+// damaged store); the start is refused.
+var ErrRestartCommittedConflictsMarker = errors.New("hotstuff: the verified committed QC of the restart record conflicts with the committed-head marker; refusing to start")
+
+// checkRestartCommittedAgainstMarkerLocked refuses a verified restart C that
+// does not lie on the marker's chain: above the marker it must extend it, at
+// the marker's height it must be it, below it must be its ancestor. A side
+// that cannot be decided from the stored headers (missing header, walk past
+// chMaxWalk) passes here; the vote rule then waits on it. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCertificate) error {
+	if e.ch.chain == nil || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
+		return nil
+	}
+	mNum, mHash, present, err := e.ch.chain.CommittedHead()
+	if err != nil || !present || mHash == qc.BlockHash {
+		return nil
+	}
+	cNum, _, found := e.ch.chain.HeaderInfo(qc.BlockHash)
+	if !found {
+		return nil
+	}
+	hi, hiNum, lo, loNum := qc.BlockHash, cNum, mHash, mNum
+	if cNum < mNum {
+		hi, hiNum, lo, loNum = mHash, mNum, qc.BlockHash, cNum
+	}
+	cur := hi
+	for n := hiNum; n > loNum; n-- {
+		if hiNum-n > chMaxWalk {
+			return nil
+		}
+		_, p, ok := e.ch.chain.HeaderInfo(cur)
+		if !ok {
+			return nil
+		}
+		cur = p
+	}
+	if cur == lo {
+		return nil
+	}
+	log.Error("hotstuff: verified restart committed QC and the committed-head marker are on different chains",
+		"committedView", qc.View, "committedBlock", qc.BlockHash, "committedNumber", cNum,
+		"marker", mHash, "markerNumber", mNum)
+	return fmt.Errorf("%w: committed QC view %d block %x (number %d), marker %x (number %d)",
+		ErrRestartCommittedConflictsMarker, qc.View, qc.BlockHash, cNum, mHash, mNum)
+}
+
 // noteRestartCommitted records the committed QC the restart verified as a
 // floor under the marker (condition 7). Caller must hold e.mu.
 func (e *ConsensusEngine) noteRestartCommitted(qc *QuorumCertificate) {
