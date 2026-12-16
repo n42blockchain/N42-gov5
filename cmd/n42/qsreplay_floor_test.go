@@ -121,8 +121,11 @@ func TestQsReplayRefuse(t *testing.T) {
 	if err := qsReplayRefuse(mk(1, true)); err == nil {
 		t.Fatal("Profile-1 validator not refused")
 	}
-	if err := qsReplayRefuse(mk(1, false)); err != nil {
-		t.Fatalf("Profile-1 follower refused: %v", err)
+	// The tool writes the committed-head marker without a QC: refused on
+	// every Profile-1 datadir, a follower's too (committed-head rule,
+	// condition 8).
+	if err := qsReplayRefuse(mk(1, false)); err == nil {
+		t.Fatal("Profile-1 follower not refused")
 	}
 	if err := qsReplayRefuse(mk(0, true)); err != nil {
 		t.Fatalf("non-Profile-1 refused: %v", err)

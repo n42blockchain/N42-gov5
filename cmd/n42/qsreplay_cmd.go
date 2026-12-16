@@ -284,9 +284,13 @@ func qsReplayCanonical(cliCtx *cli.Context, db kv.RwDB, n uint64) (types.Hash, e
 	return h, err
 }
 
-// qsReplayRefuse is the AM41 guard: refuse a Profile-1 datadir that holds a
-// consensus journal or vote store. A Profile-1 follower or replay target
-// (no journal) may run.
+// qsReplayRefuse refuses every Profile-1 datadir (chain 94 included). The
+// run pins the HotStuffCommittedHead marker at the replay base without a
+// CommitQC (withPinnedFloor), and the committed-head vote rule reads that
+// marker as this node's committed chain, so on Profile 1 the marker is
+// written by the QC-verified commit step only (committed-head rule port,
+// condition 8). It also covers AM41 (a Profile-1 validator's journal must
+// never meet an offline rewind).
 func qsReplayRefuse(datadir string) error {
-	return offlineguard.RefuseOnProfile1Validator(datadir, "qs-replay")
+	return offlineguard.RefuseOnProfile1(datadir, "qs-replay")
 }
