@@ -142,3 +142,15 @@ consensus state is left untouched.
 
 At the N7 cell, no affinity record exists for the gov5 members: the frozen launcher sets none, and the gov5
 notes record no wrapper.
+
+## R7. Consensus ports reachable only from the other members (2026-12-16, perf coordinator ruling, all three clients, in force now)
+
+The consensus ports of every n7 member accept connections only from the other members' addresses, enforced
+outside the node (loopback or a private interface, or a host firewall allowlist). The operator records the
+listening addresses and the allowlist of each member before the go. No member's consensus port is reachable
+from the public network until pre-queue sender checks are in the running version.
+
+Reason: with the n7 genesis carrying no peer-id bindings, a member accepts consensus messages from any
+connected peer. On n42-26's pin one peer filled the inbound queue with future proposals in about 1 s and
+displaced an honest message. gov5 gossip is likewise enqueued before signature and validator checks, and
+the pin has no per-peer limiter (docs/OPEN_ISSUES.md, "Inbound queues drop ...").
