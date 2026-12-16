@@ -212,14 +212,32 @@ Each skip logs a WARN (`committed QC NOT verified`, reason `set-not-exact`)
 and counts `hotstuff_committed_qc_unchecked_total`
 (`TestCommittedQCUncheckedInLaterEpochIsReported`).
 
-Blast radius: liveness and serving only. A damaged C can be installed and
-served (commit_qc/1) until the next commit replaces it. No vote depends on
-it.
+- The restart raises a persisted lock below a verified C to C (review R3,
+  `hotstuff_restart_lock_raised_to_committed_total`), and replaces a lock at
+  C's view that names another block by C (C+E follow-up ruling (b),
+  `hotstuff_restart_lock_replaced_same_view_total`). A C whose set is not
+  exact is not verified, so it raises and replaces nothing and leaves no
+  mark: a record whose lock is below such a C keeps that lock. After a
+  same-view replacement the view-only vote rule still accepts a child of
+  the old lock's block justified by the old same-view QC (that QC exists
+  only with more than f equivocating signers;
+  `TestRestartLockReplacedSameViewOldBlockChild` records it).
+
+Blast radius: a damaged C can be installed and served (commit_qc/1) until
+the next commit replaces it. Votes: with a lock below an unexact C, the
+view-only vote rule lets a Byzantine leader get one sibling vote of the
+committed block from the restarted member (duet review task 20,
+2026-12-15, run). One sibling vote possible; not Profile 1 / chain 94
+(fixed membership: every set is exact there, so C is always verified and
+the lock always raised).
 
 Done when: the epoch state is restored before `openVoteStore` merges, and
 the set of every committed view is known exactly at restart (persisted per
 epoch), so both checks verify C in any epoch and the counter stays zero on
-a clean restart in epoch >= 1.
+a clean restart in epoch >= 1. The sibling-vote case is closed separately by
+the committed-head vote rule port (every vote must extend the
+HotStuffCommittedHead marker, `docs/design/committed-head-vote-rule.md`),
+which does not depend on verifying C at restart.
 
 ## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
 
