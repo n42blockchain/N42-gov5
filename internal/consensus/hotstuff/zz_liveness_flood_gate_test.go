@@ -1,21 +1,26 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// T2 rerun with the consensus member gate (member_gate.go) on M, on the
+// T2 rerun with verify-before-forward on M's consensus gossip topic
+// (gossip_verify.go, gossip_validator.go) and M's member list, on the
 // liveness harness (zz_liveness_harness_test.go) and the T2 subscription
 // queue model (zz_liveness_flood_restart_test.go).
 //
-// LAYER: as T2, no libp2p. What the gossip topic validator does before
-// decode is modelled by calling the real memberGate.admit with the
-// delivering peer before a message enters M's subscription queue, as the
-// validator does before pubsub delivers. Honest messages arrive from the
-// peer id of the member that sent them (a full static mesh). A disconnect
-// by the gate stops the flooder: a non-member for good (it is denied), a
-// member for 1 s, after which it reconnects (static redial) and resumes.
-
+// LAYER: as T2, no libp2p. Every message for M, honest or forged, is
+// encoded to its gossip bytes and judged by M's real consensus topic
+// validator (decode, field checks, age, BLS through the bounded verify
+// pool), each call on its own goroutine as pubsub runs async validators,
+// under pubsub's per-topic validation concurrency (gossipValidateConcurrency: a message offered
+// past it is dropped, as pubsub's throttle does). An Accept enters M's
+// subscription queue; a late message reaches the engine through the late
+// loop. Honest messages arrive from the peer id of the member that sent
+// them (a full static mesh). A cut-off by the member list stops a
+// non-member flooder for good (it is denied).
 package hotstuff
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"sort"
 	gosync "sync"
@@ -23,7 +28,11 @@ import (
 	"testing"
 	"time"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
 func ltMemberPeer(i int) peer.ID { return peer.ID(fmt.Sprintf("member-%d", i)) }
@@ -44,7 +53,9 @@ type ltGateFloodResult struct {
 	baseViewLag, floodViewLg ViewNumber
 	floodIn, floodAdmitted   int64
 	honestIn, honestDropped  int64
-	honestGated              int64
+	honestGated              int64 // honest messages Ignored, late ones excluded
+	honestThrottled          int64 // honest messages past the validation concurrency
+	verifies, verifyDropped  uint64
 	ownDrops                 uint64
 	votesDuring, commitsDur  int
 	disconnects              []time.Duration
@@ -88,7 +99,7 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	}
 
 	q := &ltQueue{ch: make(chan ltQueued, consensusSubscriptionBuffer)}
-	var honestGated atomic.Int64
+	var honestGated, honestThrottled, lateIn atomic.Int64
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -104,18 +115,66 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 			}
 		}
 	}()
-	n.mu.Lock()
-	n.inbox = func(msg ConsensusMsg) {
-		from := ltFromPeer(n, msg)
-		if gate.admit(from, time.Now()) != gateAdmit {
-			honestGated.Add(1)
+	// M's consensus topic validator and its late loop.
+	enc := &encoder.SszNetworkEncoder{}
+	late := make(chan lateGossip, lateGossipQueue)
+	val := s.consensusTopicValidator(enc, late)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case g := <-late:
+				lateIn.Add(1)
+				_, s := n.member()
+				ltProcess(s, g.msg, g.from)
+			}
+		}
+	}()
+	encode := func(msg *ConsensusMsg) []byte {
+		raw, err := EncodeConsensusMsg(msg)
+		if err != nil {
+			panic(err)
+		}
+		var buf bytes.Buffer
+		if _, err := enc.EncodeGossip(&buf, &rawSSZMarshaler{data: raw}); err != nil {
+			panic(err)
+		}
+		return buf.Bytes()
+	}
+	slots := make(chan struct{}, gossipValidateConcurrency) // pubsub's per-topic validation concurrency
+	var admitted atomic.Int64
+	validate := func(msg ConsensusMsg, from peer.ID, flood bool) {
+		data := encode(&msg)
+		select {
+		case slots <- struct{}{}:
+		default:
+			if !flood {
+				honestThrottled.Add(1)
+			}
 			return
 		}
-		q.push(ltQueued{msg: msg, from: from})
+		go func() {
+			defer func() { <-slots }()
+			pm := &pubsub.Message{Message: &pubsubpb.Message{Data: data}}
+			e, _ := n.member()
+			current := classifyGossipAge(&msg, ViewNumber(e.viewHint.Load())) == gossipCurrent
+			if val(context.Background(), from, pm) != pubsub.ValidationAccept {
+				if !flood && current {
+					honestGated.Add(1)
+				}
+				return
+			}
+			if flood {
+				admitted.Add(1)
+			}
+			q.push(ltQueued{msg: *pm.ValidatorData.(*decodedGossip).msg, from: from, flood: flood})
+		}()
 	}
+	n.mu.Lock()
+	n.inbox = func(msg ConsensusMsg) { validate(msg, ltFromPeer(n, msg), false) }
 	n.mu.Unlock()
 
-	// View lag sampler: honest view minus M's view, max per window.
 	var lagMu gosync.Mutex
 	var maxLag ViewNumber
 	go func() {
@@ -154,9 +213,11 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	floodStart := time.Now()
 	floodStartAt.Store(floodStart.UnixNano())
 	honestInBefore, honestDroppedBefore, gatedBefore := q.honestIn.Load(), q.honestDropped.Load(), honestGated.Load()
+	throttledBefore := honestThrottled.Load()
+	verifiesBefore, vDroppedBefore := s.gossipVerify.verifies.Load(), s.gossipVerify.dropped.Load()
 	floodStop := make(chan struct{})
 	floodDone := make(chan struct{})
-	var admitted atomic.Int64
+	var offered atomic.Int64
 	go func() {
 		defer close(floodDone)
 		for i := 0; ; i++ {
@@ -169,13 +230,8 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 				time.Sleep(time.Millisecond)
 				continue
 			}
-			q.floodIn.Add(1)
-			if gate.admit(attacker, time.Now()) != gateAdmit {
-				continue // Ignored by the validator before decode
-			}
-			admitted.Add(1)
-			q.floodIn.Add(-1) // push counts it again
-			q.push(ltQueued{msg: ltForged(n, i), from: attacker, flood: true})
+			offered.Add(1)
+			validate(ltForged(n, i), attacker, true)
 		}
 	}()
 	n.run(20*time.Second, ltGap, nil)
@@ -185,7 +241,10 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	r.floodViewLg = takeLag()
 	r.floodMed, r.floodMax, _ = n.memberCommitLag(floodStart, floodEnd)
 	r.baseTimeouts, r.floodTO = n.timeoutsBetween(t0, floodStart), n.timeoutsBetween(floodStart, floodEnd)
-	r.floodIn, r.floodAdmitted = q.floodIn.Load(), admitted.Load()
+	r.floodIn, r.floodAdmitted = offered.Load(), admitted.Load()
+	r.honestThrottled = honestThrottled.Load() - throttledBefore
+	r.verifies = s.gossipVerify.verifies.Load() - verifiesBefore
+	r.verifyDropped = s.gossipVerify.dropped.Load() - vDroppedBefore
 	r.honestIn = q.honestIn.Load() - honestInBefore
 	r.honestDropped = q.honestDropped.Load() - honestDroppedBefore
 	r.honestGated = honestGated.Load() - gatedBefore
@@ -215,45 +274,71 @@ func ltLogGateFlood(t *testing.T, label string, r ltGateFloodResult) {
 	t.Logf("%s flood 20 s: M commit lag median %v max %v; max view lag %d; timed-out views %d; M signed %d, committed %d; network %d -> %d, M canonical %d at flood stop",
 		label, r.floodMed.Round(time.Millisecond), r.floodMax.Round(time.Millisecond), r.floodViewLg, r.floodTO,
 		r.votesDuring, r.commitsDur, r.netStart, r.netEnd, r.mCanon)
-	t.Logf("%s flood traffic: forged offered %d, admitted past the gate %d; honest for M %d, gated %d, dropped at the queue %d; own-output drops %d; flooder disconnects at %v",
-		label, r.floodIn, r.floodAdmitted, r.honestIn, r.honestGated, r.honestDropped, r.ownDrops, r.disconnects)
+	t.Logf("%s flood traffic: forged offered %d, accepted %d; BLS checks %d, dropped unverified %d; honest for M accepted %d, ignored (not late) %d, throttled %d, dropped at the queue %d; own-output drops %d; flooder disconnects at %v",
+		label, r.floodIn, r.floodAdmitted, r.verifies, r.verifyDropped, r.honestIn, r.honestGated, r.honestThrottled, r.honestDropped, r.ownDrops, r.disconnects)
 }
 
-// TestLivenessT2GossipFloodGated: the T2 forged-signature flood from ONE
-// non-member peer, with M's member gate on. Pass: M's view lag at most one
-// view, no own output dropped, no honest message gated or dropped, the
-// flooder disconnected, nothing forged admitted.
+// TestLivenessT2GossipFloodGated: a non-member floods forged consensus
+// messages at M as fast as it can. Asserted: no forged message accepted, no
+// honest message ignored, throttled or dropped, no own drop, M at most one
+// view behind, the flooder cut off within 2 s.
 func TestLivenessT2GossipFloodGated(t *testing.T) {
 	ltSkipShort(t)
 	r := ltGateFlood(t, "attacker", false)
-	ltLogGateFlood(t, "T2-gated non-member", r)
+	ltLogGateFlood(t, "T2-verified non-member", r)
 	if r.floodViewLg > 1 {
 		t.Errorf("M lagged %d views during the flood, want at most 1", r.floodViewLg)
 	}
-	if r.ownDrops != 0 || r.honestGated != 0 || r.honestDropped != 0 {
-		t.Errorf("own drops %d, honest gated %d, honest dropped %d; want 0", r.ownDrops, r.honestGated, r.honestDropped)
-	}
-	if r.floodAdmitted != 0 {
-		t.Errorf("%d forged messages from a non-member admitted", r.floodAdmitted)
+	ltCheckHonest(t, r, 0)
+	// Every honest message accepted cost one check; the flooder at most its
+	// failure budget, the one that cut it, and one per busy worker.
+	if bound := uint64(r.honestIn) + uint64(gossipFailBurst) + 1 + gossipVerifyWorkers; r.verifies > bound {
+		t.Errorf("%d checks for %d honest messages, want at most %d", r.verifies, r.honestIn, bound)
 	}
 	if len(r.disconnects) == 0 || r.disconnects[0] > 2*time.Second {
 		t.Errorf("non-member flooder disconnects %v, want one within 2 s", r.disconnects)
 	}
 }
 
+// ltCheckHonest asserts the flood cost nothing honest past the validation
+// concurrency: at most maxThrottled honest messages offered while every
+// validation slot was taken.
+func ltCheckHonest(t *testing.T, r ltGateFloodResult, maxThrottled int64) {
+	t.Helper()
+	if r.floodAdmitted != 0 {
+		t.Errorf("%d forged messages accepted", r.floodAdmitted)
+	}
+	if r.ownDrops != 0 || r.honestGated != 0 || r.honestDropped != 0 || r.honestThrottled > maxThrottled {
+		t.Errorf("own drops %d, honest ignored %d, dropped %d, throttled %d; want 0, 0, 0, at most %d",
+			r.ownDrops, r.honestGated, r.honestDropped, r.honestThrottled, maxThrottled)
+	}
+}
+
 // TestLivenessT2GossipFloodMemberKey: the same flood from a configured
-// member peer (forged signatures, far over its budget). Measured: how much
-// gets past the per-peer bucket, M's lag, own drops and whether the member
-// is cut off (10 s at 4x its budget). Asserted: no own drop, no honest
-// message lost, the flooder disconnected at least once.
+// member peer (forged signatures). A member is never cut off for what it
+// relays: every forged message reaches the bounded pool, which checks what
+// its workers can and drops the rest unverified. The model offers forged
+// messages as fast as one goroutine can encode them (~350k/s), far past
+// pubsub's per-topic validation concurrency (gossipValidateConcurrency), so an
+// honest message may find every slot taken (pubsub's throttle, which drops
+// after marking the id seen). Measured: M's lag, the checks spent, honest
+// messages throttled (0 of 300 at 4096 slots; 2-7 of ~300 at pubsub's
+// default 1024, which is why the topics raise it). Asserted: no forged
+// message accepted, at most 3% of honest messages throttled and none
+// otherwise lost, no own drop, no timed-out view, the member never cut
+// off, M at most two views behind.
 func TestLivenessT2GossipFloodMemberKey(t *testing.T) {
 	ltSkipShort(t)
 	r := ltGateFlood(t, "byzantine-member", true)
-	ltLogGateFlood(t, "T2-gated member-key", r)
-	if r.ownDrops != 0 || r.honestGated != 0 || r.honestDropped != 0 {
-		t.Errorf("own drops %d, honest gated %d, honest dropped %d; want 0", r.ownDrops, r.honestGated, r.honestDropped)
+	ltLogGateFlood(t, "T2-verified member-key", r)
+	ltCheckHonest(t, r, max(1, 3*r.honestIn/100))
+	if r.floodTO != 0 {
+		t.Errorf("%d views timed out during the flood", r.floodTO)
 	}
-	if len(r.disconnects) == 0 {
-		t.Error("member flooding at many times its budget for 20 s was never disconnected")
+	if len(r.disconnects) != 0 {
+		t.Errorf("member cut off at %v for what it relayed", r.disconnects)
+	}
+	if r.floodViewLg > 2 {
+		t.Errorf("M lagged %d views during the flood, want at most 2", r.floodViewLg)
 	}
 }
