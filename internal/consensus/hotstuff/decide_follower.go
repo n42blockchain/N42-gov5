@@ -46,10 +46,15 @@ type DecideFollower struct {
 	tipSource    TipCommitQCSource
 	tipCatchUpTo func(hash types.Hash, number uint64)
 
-	// gate is the consensus member gate on the Decide topic (nil = off),
-	// refusals its rate-limited log; set before Start (SetMemberGate).
+	// gate is the consensus member gate (nil = off): on the Decide topic it
+	// only decides who is cut off for failed verifications (a non-member
+	// past its failure budget). refusals is the rate-limited log; set
+	// before Start (SetMemberGate).
 	gate     *memberGate
 	refusals refusalLogger
+	// forward forwards one verified Decide per view (forward_once.go),
+	// built with the topic validator.
+	forward *forwardOnce
 
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending
@@ -138,12 +143,12 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 	}, nil
 }
 
-// SetMemberGate gates the Decide topic like the member's consensus entry
-// points (member_gate.go): with a member list, a Decide delivered by a
-// non-member or by a peer over its budget is ignored before decode, and a
-// flooding peer is disconnected. A follower then takes Decides only from
-// the members it is connected to (it must have member peers). Empty list:
-// gate off. self is this node's peer id; call before Start.
+// SetMemberGate configures the member list on the Decide topic. Gossip is
+// verified before it is forwarded, whoever relayed it (gossip_verify.go);
+// the list only decides who may be cut off: a non-member that delivers
+// more than its budget of Decides that fail to decode or verify is
+// disconnected and denied, a member is only counted. Empty list: nobody is
+// cut off. self is this node's peer id; call before Start.
 func (f *DecideFollower) SetMemberGate(cfg MemberGateConfig, self peer.ID) {
 	g := newMemberGate(cfg, self)
 	if g != nil {
@@ -160,28 +165,22 @@ func (f *DecideFollower) SetMemberGate(cfg MemberGateConfig, self peer.ID) {
 	mxGateEnabled.Set(0)
 	if g.enabled() {
 		mxGateEnabled.Set(1)
-		log.Info("hotstuff decide follower: member gate on", "members", g.memberCount())
+		log.Info("hotstuff decide follower: member list on", "members", g.memberCount())
 	}
 	mxGateMembers.Set(uint64(g.memberCount()))
 }
 
-// admitDecide is the gate check for one Decide delivered by from.
-func (f *DecideFollower) admitDecide(from peer.ID) bool {
-	if v := f.gate.admit(from, time.Now()); v != gateAdmit {
-		reason := refuseNonMember
-		if v == gateOverBudget {
-			reason = refuseOverBudget
-		}
-		f.refusals.note(from, reason, "decide", nil)
-		return false
-	}
-	return true
+// noteFailure counts one Decide that failed to decode or verify against the
+// delivering peer; a non-member past its budget is cut off.
+func (f *DecideFollower) noteFailure(from peer.ID, reason string, err error) {
+	f.refusals.note(from, reason, "decide", err)
+	f.gate.noteGossipFailure(from, time.Now())
 }
 
 // Start subscribes to the H2-v4 Decide topic and runs the commit loop.
 func (f *DecideFollower) Start() error {
 	// AM36: validate, then forward. Registered before the subscription so
-	// nothing is relayed undecoded.
+	// nothing is relayed unverified.
 	unregister, err := registerTopicValidator(f.p2p, h2V4GossipTopic, f.decideTopicValidator())
 	if err != nil {
 		return fmt.Errorf("hotstuff decide follower: register validator for %s: %w", h2V4GossipTopic, err)
@@ -205,15 +204,10 @@ func (f *DecideFollower) Start() error {
 			if err != nil {
 				return // context cancelled or subscription closed
 			}
-			if env, ok := msg.ValidatorData.(*H2V4Envelope); ok && env != nil {
-				// Decoded by the topic validator: verify and commit only.
-				if err := f.handleEnvelope(env); err != nil {
-					log.Debug("hotstuff decide follower: message refused", "err", err)
-				}
+			if vd, ok := msg.ValidatorData.(*verifiedDecide); ok && vd != nil {
+				// Verified by the topic validator: commit only.
+				f.commitDecide(vd.decide)
 				continue
-			}
-			if !f.admitDecide(msg.ReceivedFrom) {
-				continue // no validator registered: the gate runs here
 			}
 			if err := f.HandleMessage(msg.Data); err != nil {
 				log.Debug("hotstuff decide follower: message refused", "err", err)
@@ -260,19 +254,34 @@ func (f *DecideFollower) HandleMessage(data []byte) error {
 
 // handleEnvelope verifies a decoded H2-v4 Decide and commits its block.
 func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
-	decide, err := VerifyH2V4Decide(env, f.set)
+	decide, err := f.verifyEnvelope(env)
 	if err != nil {
 		return err
 	}
-	if decide.CommitQC.SignerCount() < f.set.QuorumSize() {
-		return fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", decide.CommitQC.SignerCount(), f.set.QuorumSize())
+	f.commitDecide(decide)
+	return nil
+}
+
+// verifyEnvelope verifies a decoded H2-v4 Decide against the follower's set:
+// its CommitQC verifies and carries a quorum.
+func (f *DecideFollower) verifyEnvelope(env *H2V4Envelope) (*Decide, error) {
+	decide, err := VerifyH2V4Decide(env, f.set)
+	if err != nil {
+		return nil, err
 	}
+	if decide.CommitQC.SignerCount() < f.set.QuorumSize() {
+		return nil, fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", decide.CommitQC.SignerCount(), f.set.QuorumSize())
+	}
+	return decide, nil
+}
+
+// commitDecide commits the block of a verified Decide.
+func (f *DecideFollower) commitDecide(decide *Decide) {
 	qc := decide.CommitQC.Clone()
 	f.mu.Lock()
 	f.lastDecide = time.Now()
 	f.mu.Unlock()
 	f.commit(decide.View, decide.BlockHash, &qc)
-	return nil
 }
 
 // commit canonicalizes hash; a block not yet imported or applied is kept for

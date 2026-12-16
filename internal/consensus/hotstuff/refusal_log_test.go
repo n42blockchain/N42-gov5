@@ -14,6 +14,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
@@ -78,8 +79,9 @@ func TestRefusalLogGlobalCap(t *testing.T) {
 	}
 }
 
-// End to end on the gossip validator: a 10k flood of non-member and of
-// malformed member messages writes a handful of lines.
+// End to end on the gossip validator: 10k malformed messages from a
+// non-member and from a member, and 2k forged member messages, write a
+// handful of lines.
 func TestRefusalLogGossipFlood(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	e, _ := newTestEngine(t, setup, 0)
@@ -91,19 +93,29 @@ func TestRefusalLogGossipFlood(t *testing.T) {
 	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
 	ctx := context.Background()
 	garbage := vtfPubsubMsg([]byte{0xde, 0xad, 0xbe, 0xef}, false)
+	forged := vtfGossip(t, gvForgedVote(setup, e, e.CurrentView(), 1, types.Hash{0x22}))
 	for i := 0; i < 10_000; i++ {
-		if r := val(ctx, "stranger", garbage); r != pubsub.ValidationIgnore {
+		// A non-member is cut off after its failure budget (below pubsub,
+		// so in a node nothing more arrives); what still reaches the
+		// validator is judged on its content: Reject, all on its one line
+		// per interval.
+		if r := val(ctx, "stranger", garbage); r != pubsub.ValidationReject {
 			t.Fatalf("non-member: %v", r)
 		}
 		if r := val(ctx, "member", garbage); r != pubsub.ValidationReject {
 			t.Fatalf("malformed: %v", r)
 		}
 	}
-	if n := len(out.lines); n > 4 {
-		t.Fatalf("20k refused messages logged %d lines, want at most 4", n)
+	for i := 0; i < 2_000; i++ {
+		if r := val(ctx, "member", vtfPubsubMsg(forged, false)); r != pubsub.ValidationIgnore {
+			t.Fatalf("forged: %v", r)
+		}
 	}
-	if s.decodeFailures.Load() != 10_000 {
-		t.Fatalf("decode failures %d, want 10000", s.decodeFailures.Load())
+	if n := len(out.lines); n > 4 {
+		t.Fatalf("22k refused messages logged %d lines, want at most 4", n)
+	}
+	if want := uint64(20_000); s.decodeFailures.Load() != want {
+		t.Fatalf("decode failures %d, want %d", s.decodeFailures.Load(), want)
 	}
 }
 

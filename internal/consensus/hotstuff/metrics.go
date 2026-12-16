@@ -35,7 +35,7 @@ var (
 	metricN42TCFormed        = prometheus.GetOrCreateCounter("n42_tc_formed_total", false)
 	metricN42Equivocations   = prometheus.GetOrCreateCounter("n42_equivocations_total", false)
 
-	mxOutputDrops             = prometheus.GetOrCreateCounter("hotstuff_output_drops", false)
+	mxOutputDrops = prometheus.GetOrCreateCounter("hotstuff_output_drops", false)
 	// Own Broadcast / SendToValidator outputs lost because the output
 	// channel and the reserved network lane were both full (emit).
 	mxOwnOutputDrops = prometheus.GetOrCreateCounter("hotstuff_own_output_drops_total", false)
@@ -49,8 +49,13 @@ var (
 	mxGateNonMemberIgnored = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_nonmember_ignored_total", false)
 	mxGateOverBudget       = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_over_budget_total", false)
 	mxGateDisconnects      = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_disconnects_total", false)
-	mxGateRelayLocalOnly   = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_relay_local_only_total", false)
 	mxRotorForwardRefused  = prometheus.GetOrCreateCounter("hotstuff_rotor_forward_unverified_total", false)
+
+	// Gossip verify-before-forward (gossip_verify.go).
+	mxGossipVerifies      = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
+	mxGossipForwardOnce   = prometheus.GetOrCreateCounter("hotstuff_gossip_rewrapped_total", false)
+	mxGossipFailureCuts   = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
+	mxGateStaleMemberList = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks

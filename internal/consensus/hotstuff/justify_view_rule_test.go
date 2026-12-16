@@ -315,6 +315,7 @@ func TestConsensusTopicValidatorRejectsJustifyNotBelowView(t *testing.T) {
 		setup := newTestSetup(t, 4)
 		e, _ := newTestEngine(t, setup, 0)
 		if p1 {
+			e.EnableH2V4(p1TestIdentity)
 			e.SetProfile1(setup.vs)
 		}
 		const current = ViewNumber(20)
@@ -328,12 +329,14 @@ func TestConsensusTopicValidatorRejectsJustifyNotBelowView(t *testing.T) {
 		late := make(chan lateGossip, 4)
 		val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
 		ctx := context.Background()
-		sig := make([]byte, 96)
 		prop := func(view, justify ViewNumber) *ConsensusMsg {
-			q := vtfFullQC(setup, justify)
+			// Signed, with a real JustifyQC: gossip is verified before it
+			// is forwarded.
+			q := *signedQC(t, setup, justify, types.Hash{0x11}, e.voteSigningMessage(justify, types.Hash{0x11}))
 			if justify == 0 {
 				q = GenesisQC()
 			}
+			sig := setup.keys[1].Sign(e.proposalSigningMessage(view, types.Hash{})).Marshal()
 			return &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: q}}
 		}
 		for _, c := range []struct {

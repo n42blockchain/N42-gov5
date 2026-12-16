@@ -510,6 +510,32 @@ type ltNet struct {
 	crashOnLead func(b *ltBlock) bool
 	// mProposals are the proposals M sent.
 	mProposals []ltSigned
+	// links, when set, is the connection graph: a Broadcast floods along
+	// it (gossip, every node forwarding what verifies, deduplicated), a
+	// SendToValidator goes direct over a link and is always gossiped too
+	// (handleSendToValidator). directSent / directDelivered count the
+	// SendToValidator messages and those that reached their target.
+	links           func(i, j int) bool
+	directSent      atomic.Int64
+	directDelivered atomic.Int64
+}
+
+// flood delivers msg from i to every node reachable along n.links, once.
+func (n *ltNet) flood(i int, msg ConsensusMsg, reached map[int]bool) {
+	queue := []int{i}
+	reached[i] = true
+	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
+		for j := range n.nodes {
+			if reached[j] || !n.links(k, j) || !n.nodes[j].alive.Load() {
+				continue
+			}
+			reached[j] = true
+			n.deliver(j, msg)
+			queue = append(queue, j)
+		}
+	}
 }
 
 func newLTNet(t *testing.T, n, m int) *ltNet { return newLTNetProfile(t, n, m, false) }
@@ -715,12 +741,30 @@ func (n *ltNet) route(i int, o EngineOutput) {
 	}
 	switch o.Type {
 	case OutputBroadcast:
+		if n.links != nil {
+			n.flood(i, *o.Message, map[int]bool{})
+			return
+		}
 		for j := range n.nodes {
 			if j != i {
 				n.deliver(j, *o.Message)
 			}
 		}
 	case OutputSendToValidator:
+		if n.links != nil {
+			target := int(o.Target)
+			n.directSent.Add(1)
+			reached := map[int]bool{}
+			direct := target == i || n.links(i, target)
+			if direct {
+				n.deliver(target, *o.Message)
+			}
+			n.flood(i, *o.Message, reached)
+			if direct || reached[target] {
+				n.directDelivered.Add(1)
+			}
+			return
+		}
 		n.deliver(int(o.Target), *o.Message)
 	case OutputBlockCommitted:
 		if i != n.m {

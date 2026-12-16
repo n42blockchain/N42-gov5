@@ -665,6 +665,16 @@ type Service struct {
 	// refusals is the per-peer rate-limited log of refused inbound
 	// consensus messages (refusal_log.go).
 	refusals refusalLogger
+	// staleMembers samples refused non-members on the direct streams for
+	// validators missing from the member list (stale_members.go).
+	staleMembers staleMemberDetector
+	// gossipForward forwards one verified message per signed content
+	// (forward_once.go).
+	gossipForward *forwardOnce
+	// gossipVerifies / gossipFailures count the consensus gossip
+	// verifications run and failed (gossip_verify.go).
+	gossipVerifies atomic.Uint64
+	gossipFailures atomic.Uint64
 	// ownLane is the reserved lane for own network outputs when the engine
 	// output channel is full (emit); drained by ownLaneLoop.
 	ownLane chan EngineOutput
@@ -912,6 +922,11 @@ func (s *Service) Start() error {
 
 	// Consensus member gate: gauges, and the ungated warning on profile 1.
 	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
+	if vs := s.engine.Engine().p1SetHint.Load(); vs != nil {
+		reportMemberListSize(s.memberGate, int(vs.Len()))
+	} else if vs := s.engine.Engine().CurrentValidatorSet(); vs != nil {
+		reportMemberListSize(s.memberGate, int(vs.Len()))
+	}
 
 	// Reserved lane for own network outputs (engine.emit).
 	s.ownLane = make(chan EngineOutput, ownLaneDepth)
@@ -2566,6 +2581,12 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	// dropped (neither processed nor relayed).
 	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
 		s.noteGateRefusal(from, v, "rotor")
+		if v == gateNonMember {
+			s.checkRefusedValidator(from, "rotor", func() (*ConsensusMsg, error) {
+				msg, _, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
+				return msg, err
+			})
+		}
 		return
 	}
 	// Process the message as if received via gossip.

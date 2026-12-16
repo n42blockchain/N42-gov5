@@ -162,11 +162,12 @@ func TestConsensusTopicValidatorRejectsAndAccepts(t *testing.T) {
 	if !ok || dg.msg == nil || dg.msg.Type != MsgVote {
 		t.Fatalf("validator data %#v, want the decoded vote", m.ValidatorData)
 	}
-	// A bad signature is not a decode-level failure: the handler verifies it.
+	// A bad signature is not a decode-level failure (no Reject), but gossip
+	// is verified before it is forwarded: Ignore.
 	bad := vtfVote(setup, e, view, 1, types.Hash{0x22})
 	bad.Payload.(*Vote).Signature = setup.keys[2].Sign([]byte("other")).Marshal()
-	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, bad), false)); r != pubsub.ValidationAccept {
-		t.Fatalf("well-formed vote with a wrong signature: %v, want accept (BLS stays in the handler)", r)
+	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, bad), false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("well-formed vote with a wrong signature: %v, want ignore (verified before forward)", r)
 	}
 	// Future views are forwarded: the engine buffers or view-jumps on them.
 	future := vtfVote(setup, e, view+FutureViewWindow+5, 1, types.Hash{0x22})
@@ -222,10 +223,15 @@ func TestConsensusTopicValidatorIgnoresStale(t *testing.T) {
 	if len(late) != 0 {
 		t.Fatal("vote beyond the late window queued")
 	}
-	full := vtfFullQC(setup, 3)
-	decide := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: full.BlockHash, CommitQC: full}}
+	cqc := signedQC(t, setup, 3, types.Hash{0x11}, e.commitSigningMessage(3, types.Hash{0x11}))
+	decide := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: cqc.BlockHash, CommitQC: *cqc}}
 	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, decide), false)); r != pubsub.ValidationAccept {
 		t.Fatalf("stale Decide: %v, want accept", r)
+	}
+	full := vtfFullQC(setup, 3)
+	forged := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: full.BlockHash, CommitQC: full}}
+	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, forged), false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("stale Decide with a forged CommitQC: %v, want ignore", r)
 	}
 	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, recent), true)); r != pubsub.ValidationAccept {
 		t.Fatalf("own stale vote: %v, want accept", r)
@@ -377,8 +383,8 @@ func TestConsensusTopicValidateThenForward(t *testing.T) {
 }
 
 // AM36 on the H2-v4 Decide topic: malformed or non-Decide -> Reject; another
-// chain's Decide -> Ignore; a well-formed Decide -> Accept with the decoded
-// envelope handed over, which the handler verifies and commits once.
+// chain's Decide -> Ignore; a Decide whose CommitQC verifies -> Accept with
+// the verified Decide handed over, which the handler commits once.
 func TestDecideTopicValidator(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
@@ -420,13 +426,11 @@ func TestDecideTopicValidator(t *testing.T) {
 	if r := val(ctx, "p", m); r != pubsub.ValidationAccept {
 		t.Fatalf("valid Decide: %v, want accept", r)
 	}
-	env, ok := m.ValidatorData.(*H2V4Envelope)
-	if !ok || env == nil {
-		t.Fatalf("validator data %#v, want the decoded envelope", m.ValidatorData)
+	vd, ok := m.ValidatorData.(*verifiedDecide)
+	if !ok || vd == nil || vd.decide == nil {
+		t.Fatalf("validator data %#v, want the verified Decide", m.ValidatorData)
 	}
-	if err := f.handleEnvelope(env); err != nil {
-		t.Fatal(err)
-	}
+	f.commitDecide(vd.decide)
 	if len(chain.committed) != 1 || chain.committed[0] != b1 {
 		t.Fatalf("commits %v, want b1 once", chain.committed)
 	}

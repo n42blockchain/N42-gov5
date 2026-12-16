@@ -158,8 +158,10 @@ var nodeFlg = []cli.Flag{
 	&cli.StringSliceFlag{
 		Name: "consensus.member-peers",
 		Usage: "Consensus member peer ids (bare ids or multiaddrs ending in /p2p/<id>; repeat or comma-separate). " +
-			"Non-empty turns the consensus member gate on: consensus gossip, /hotstuff_direct and consensus_msg input " +
-			"from any other peer is ignored before decode, and a flooding peer is disconnected. Default empty (gate off)",
+			"Non-empty turns the consensus member gate on: /hotstuff_direct and consensus_msg input from any other peer " +
+			"is ignored before decode, and a flooding peer is disconnected; on consensus gossip (verified before it is " +
+			"forwarded, whoever relayed it) a non-member past its budget of failed verifications is disconnected. " +
+			"Default empty (gate off)",
 		Category: "NODE",
 		Action: func(_ *cli.Context, v []string) error {
 			DefaultConfig.NodeCfg.ConsensusMemberPeers = v
@@ -168,31 +170,19 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.Float64Flag{
 		Name:        "consensus.peer-rate",
-		Usage:       "Member gate: consensus messages per second accepted from one peer (0 = default 512)",
+		Usage:       "Member gate: /hotstuff_direct messages per second accepted from one peer (0 = default 1024)",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.ConsensusPeerRate,
 	},
 	&cli.Float64Flag{
 		Name:        "consensus.peer-burst",
-		Usage:       "Member gate: per-peer consensus message bucket depth (0 = default 2048)",
+		Usage:       "Member gate: per-peer /hotstuff_direct message bucket depth (0 = default 4096)",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.ConsensusPeerBurst,
 	},
-	&cli.Float64Flag{
-		Name:        "consensus.relay-rate",
-		Usage:       "Member gate: relayed consensus messages per second accepted for forwarding, all peers together (0 = default 1024)",
-		Category:    "NODE",
-		Destination: &DefaultConfig.NodeCfg.ConsensusRelayRate,
-	},
-	&cli.Float64Flag{
-		Name:        "consensus.relay-burst",
-		Usage:       "Member gate: relay budget bucket depth (0 = default 4096)",
-		Category:    "NODE",
-		Destination: &DefaultConfig.NodeCfg.ConsensusRelayBurst,
-	},
 	&cli.DurationFlag{
 		Name:        "consensus.nonmember-deny",
-		Usage:       "Member gate: how long a flooding non-member is refused after its disconnect (0 = default 2m)",
+		Usage:       "Member gate: how long a non-member cut off for flooding or failed verifications is refused (0 = default 2m)",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.ConsensusNonMemberDeny,
 	},

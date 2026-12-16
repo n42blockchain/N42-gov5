@@ -4,7 +4,6 @@
 package hotstuff
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -15,10 +14,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
-	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
-
-	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
 func mgPeerID(t *testing.T) peer.ID {
@@ -73,7 +68,7 @@ func TestMemberGateOffWhenEmpty(t *testing.T) {
 		if v := g.admit("anyone", now); v != gateAdmit {
 			t.Fatalf("message %d: verdict %d, want admit", i, v)
 		}
-		if !g.admitMember("anyone") || !g.allowRelay(now) {
+		if !g.admitMember("anyone") || g.noteGossipFailure("anyone", now) || g.isCut("anyone", now) {
 			t.Fatal("gate off refused something")
 		}
 	}
@@ -82,7 +77,7 @@ func TestMemberGateOffWhenEmpty(t *testing.T) {
 func mgTestGate(t *testing.T, members ...peer.ID) (*memberGate, chan [2]any) {
 	t.Helper()
 	g := newMemberGate(MemberGateConfig{Members: members, PeerRate: 10, PeerBurst: 20,
-		RelayRate: 10, RelayBurst: 20, Deny: time.Minute}, "self")
+		Deny: time.Minute}, "self")
 	cuts := make(chan [2]any, 16)
 	g.disconnect = func(pid peer.ID, deny time.Duration) { cuts <- [2]any{pid, deny} }
 	return g, cuts
@@ -167,23 +162,6 @@ func TestMemberGateRateBoundAndDisconnect(t *testing.T) {
 	}
 }
 
-func TestMemberGateRelayBudget(t *testing.T) {
-	g, _ := mgTestGate(t, "m1")
-	t0 := time.Unix(1_800_000_000, 0)
-	n := 0
-	for i := 0; i < 100; i++ {
-		if g.allowRelay(t0) {
-			n++
-		}
-	}
-	if n != 20 || g.relayLocalOnly.Load() != 80 {
-		t.Fatalf("relay budget allowed %d (local-only %d), want 20 (80)", n, g.relayLocalOnly.Load())
-	}
-	if !g.allowRelay(t0.Add(time.Second)) {
-		t.Fatal("relay budget did not refill")
-	}
-}
-
 // mgProbe makes every decode on s fail the test (when forbid) and counts them.
 func mgProbe(t *testing.T, s *Service, forbid *bool) *int {
 	n := new(int)
@@ -194,61 +172,6 @@ func mgProbe(t *testing.T, s *Service, forbid *bool) *int {
 		*n++
 	}
 	return n
-}
-
-// Gossip topic validator: a non-member's or an over-budget peer's message is
-// Ignored before decode; a member's is decoded.
-func TestMemberGateGossipIgnoresBeforeDecode(t *testing.T) {
-	setup := newTestSetup(t, 4)
-	e, _ := newTestEngine(t, setup, 0)
-	e.SetProfile1(setup.vs)
-	s := vtfService(t, e)
-	s.memberGate, _ = mgTestGate(t, "member")
-	forbid := true
-	n := mgProbe(t, s, &forbid)
-	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
-	ctx := context.Background()
-	good := vtfGossip(t, vtfVote(setup, e, e.CurrentView(), 1, types.Hash{0x22}))
-	for i := 0; i < 100; i++ {
-		if r := val(ctx, "stranger", vtfPubsubMsg(good, false)); r != pubsub.ValidationIgnore {
-			t.Fatalf("non-member: %v, want ignore", r)
-		}
-	}
-	forbid = false
-	if r := val(ctx, "member", vtfPubsubMsg(good, false)); r != pubsub.ValidationAccept || *n != 1 {
-		t.Fatalf("member: %v after %d decodes, want accept after 1", r, *n)
-	}
-	// Over budget (burst 20): Ignored before decode.
-	for i := 0; i < 19; i++ {
-		val(ctx, "member", vtfPubsubMsg(good, false))
-	}
-	forbid = true
-	if r := val(ctx, "member", vtfPubsubMsg(good, false)); r != pubsub.ValidationIgnore {
-		t.Fatalf("member over budget: %v, want ignore", r)
-	}
-}
-
-// Relay budget: past it a relayed message reaches the engine (late loop)
-// but is Ignored, so pubsub does not forward it.
-func TestMemberGateGossipRelayBudgetDeliversLocally(t *testing.T) {
-	setup := newTestSetup(t, 4)
-	e, _ := newTestEngine(t, setup, 0)
-	e.SetProfile1(setup.vs)
-	s := vtfService(t, e)
-	s.memberGate = newMemberGate(MemberGateConfig{Members: []peer.ID{"member"}, RelayRate: 1, RelayBurst: 1}, "self")
-	late := make(chan lateGossip, 4)
-	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
-	ctx := context.Background()
-	v := e.CurrentView()
-	if r := val(ctx, "member", vtfPubsubMsg(vtfGossip(t, vtfVote(setup, e, v, 1, types.Hash{1})), false)); r != pubsub.ValidationAccept {
-		t.Fatalf("first relayed: %v, want accept", r)
-	}
-	if r := val(ctx, "member", vtfPubsubMsg(vtfGossip(t, vtfVote(setup, e, v, 2, types.Hash{2})), false)); r != pubsub.ValidationIgnore {
-		t.Fatalf("over the relay budget: %v, want ignore", r)
-	}
-	if len(late) != 1 {
-		t.Fatalf("%d handed to the engine past the budget, want 1", len(late))
-	}
 }
 
 // Rotor (/hotstuff_direct) stream: gated before decode.
@@ -304,122 +227,3 @@ type mgP2P struct{ *hsTP2P }
 
 func (p mgP2P) PubSub() *pubsub.PubSub { return p.ps }
 func (p mgP2P) PeerID() peer.ID        { return p.h.ID() }
-
-// End to end over gossipsub on a line a - b - c, b gated with c as its only
-// member: a non-member's vote is neither handled on b nor forwarded to c;
-// b's own publish and a member's message still reach the non-member a.
-func TestMemberGateGossipEndToEnd(t *testing.T) {
-	setup := newTestSetup(t, 4)
-	mn := mocknet.New()
-	t.Cleanup(func() { _ = mn.Close() })
-	var hosts [3]*hsTP2P
-	for i := range hosts {
-		h, err := mn.GenPeer()
-		if err != nil {
-			t.Fatal(err)
-		}
-		hosts[i] = newHsTP2P(t, h)
-	}
-	if err := mn.LinkAll(); err != nil {
-		t.Fatal(err)
-	}
-	a, b, c := hosts[0], hosts[1], hosts[2]
-	for _, pair := range [][2]*hsTP2P{{a, b}, {b, c}} {
-		if _, err := mn.ConnectPeers(pair[0].h.ID(), pair[1].h.ID()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	const gossipTopic = "/n42/hotstuff/gossip"
-	view := ViewNumber(1)
-	leader := int(LeaderForView(view, setup.vs))
-	s := hsTNewWiredService(t, setup, leader, mgP2P{b}, gossipTopic, "/n42/hotstuff/rpc")
-	s.engine.chainConfig = vtfProfile1Config()
-	s.SetMemberGate(MemberGateConfig{Members: []peer.ID{c.h.ID()}})
-	if !s.memberGate.enabled() || s.memberGate.self != b.h.ID() {
-		t.Fatal("gate not configured with b's own id")
-	}
-	eng := s.engine.Engine()
-	eng.SetProfile1(setup.vs)
-	s.wg.Add(1)
-	go s.subscribeMessages()
-	t.Cleanup(func() { s.cancel(); s.wg.Wait() })
-
-	fullTopic := gossipTopic + s.engineEncodingSuffix()
-	asub, err := a.SubscribeToTopic(fullTopic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	csub, err := c.SubscribeToTopic(fullTopic)
-	if err != nil {
-		t.Fatal(err)
-	}
-	atopic, _ := a.joinTopic(fullTopic)
-	hsTWaitForTopicPeer(t, atopic)
-	ctopic, _ := c.joinTopic(fullTopic)
-	hsTWaitForTopicPeer(t, ctopic)
-	time.Sleep(1500 * time.Millisecond)
-
-	block := types.Hash{0x51, 0x82}
-	if err := eng.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: block}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	received := func() int {
-		eng.mu.Lock()
-		defer eng.mu.Unlock()
-		return eng.voteStats.received
-	}
-
-	// 1. Non-member a publishes a valid vote: b ignores it before decode.
-	fromA := vtfGossip(t, vtfVote(setup, eng, view, ValidatorIndex((leader+1)%4), block))
-	if err := a.PublishToTopic(ctx, fullTopic, fromA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := asub.Next(ctx); err != nil { // a's own copy
-		t.Fatal(err)
-	}
-	short, cancelShort := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	if m, err := csub.Next(short); err == nil {
-		t.Fatalf("c received %x, a non-member's message forwarded by b", m.Data)
-	}
-	cancelShort()
-	if n := received(); n != 0 {
-		t.Fatalf("b's engine received %d votes from a non-member, want 0", n)
-	}
-
-	// 2. b publishes its own message: the non-member a receives it.
-	own := vtfGossip(t, vtfVote(setup, eng, view, ValidatorIndex(leader), block))
-	if err := b.PublishToTopic(ctx, fullTopic, own); err != nil {
-		t.Fatal(err)
-	}
-	if m, err := asub.Next(ctx); err != nil || !bytes.Equal(m.Data, own) {
-		t.Fatalf("non-member a did not receive b's own publish: %v", err)
-	}
-
-	time.Sleep(300 * time.Millisecond)
-	before := received() // b's own copy may count
-
-	// 3. Member c publishes: b handles it and forwards it to a.
-	fromC := vtfGossip(t, vtfVote(setup, eng, view, ValidatorIndex((leader+2)%4), block))
-	if err := c.PublishToTopic(ctx, fullTopic, fromC); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		m, err := asub.Next(ctx)
-		if err != nil {
-			t.Fatalf("non-member a did not receive the member's message via b: %v", err)
-		}
-		if bytes.Equal(m.Data, fromC) {
-			break
-		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for received() < before+1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := received() - before; n != 1 {
-		t.Fatalf("b's engine received %d votes from the member, want 1", n)
-	}
-}
