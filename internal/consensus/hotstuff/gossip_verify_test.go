@@ -44,8 +44,8 @@ func gvService(t *testing.T, members ...peer.ID) (*testSetup, *ConsensusEngine, 
 // Gossip is verified before it is forwarded, whoever relayed it: an honest
 // vote relayed by a non-member is accepted; a forged one is ignored and
 // counted against the relay; a member relaying forgeries is never cut off;
-// a non-member past its failure budget is cut off, and then ignored before
-// decode.
+// a non-member past its failure budget is cut off, and what it delivered
+// is still judged on its content.
 func TestGossipVerifyBeforeForward(t *testing.T) {
 	setup, e, s, cuts := gvService(t, "member")
 	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
@@ -77,14 +77,13 @@ func TestGossipVerifyBeforeForward(t *testing.T) {
 	mgNoCut(t, cuts)
 	val(ctx, "stranger", vtfPubsubMsg(forged, false))
 	mgCut(t, cuts, "stranger", time.Minute)
-	// Cut off: even an honest message is ignored, before decode.
-	forbid := true
-	mgProbe(t, s, &forbid)
-	if r := val(ctx, "stranger", vtfPubsubMsg(honest, false)); r != pubsub.ValidationIgnore {
-		t.Fatalf("cut-off peer: %v, want ignore", r)
+	// Cut off below pubsub (the deny); what it delivered before is still
+	// judged on its content: an honest message is accepted.
+	honest2 := vtfGossip(t, vtfVote(setup, e, v, 2, types.Hash{0x24}))
+	if r := val(ctx, "stranger", vtfPubsubMsg(honest2, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("cut-off peer's honest message: %v, want accept", r)
 	}
 	// Own publishes are never verified or counted.
-	forbid = false
 	if r := val(ctx, "", vtfPubsubMsg(forged, true)); r != pubsub.ValidationAccept {
 		t.Fatalf("own publish: %v, want accept", r)
 	}
@@ -117,65 +116,136 @@ func TestGossipVerifyWithoutMemberList(t *testing.T) {
 	}
 }
 
-// The pool drops the oldest waiting message of the peer with the most
-// waiting messages: a flooding peer evicts its own, never a member's.
-func TestGossipVerifierEvictsHeaviestPeer(t *testing.T) {
+// The pool never answers a message without a check: a member at its cap is
+// deferred (and its late check runs once nothing waits), a non-member at
+// its cap is cut off and still verified, checks run round-robin over the
+// delivering peers, and only the deferred list's bound drops anything, the
+// heaviest peer's first.
+func TestGossipVerifierDefersNotDrops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	v := newGossipVerifier(ctx, 1, 4)
+	v := newGossipVerifier(ctx, 1)
+	v.pending, v.perPeer, v.defMax = 4, 2, 3
+	cutAsked := map[peer.ID]int{}
+	v.cutOff = func(pid peer.ID) bool { cutAsked[pid]++; return pid == "stranger" }
 	release := make(chan struct{})
-	block := func() error { <-release; return nil }
+	var orderMu sync.Mutex
+	var order []peer.ID
+	job := func(from peer.ID) func() error {
+		return func() error {
+			<-release
+			orderMu.Lock()
+			order = append(order, from)
+			orderMu.Unlock()
+			return nil
+		}
+	}
 	results := make(chan [2]any, 64)
-	submit := func(from peer.ID) {
+	submit := func(from peer.ID, after func(error)) {
 		go func() {
-			r, _ := v.verify(ctx, from, block)
+			r, _ := v.verify(ctx, from, job(from), after)
 			results <- [2]any{from, r}
 		}()
 	}
-	waitPending := func(n int) {
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
-		for v.pendingLen() != n {
+		for !cond() {
 			if time.Now().After(deadline) {
-				t.Fatalf("pending %d, want %d", v.pendingLen(), n)
+				t.Fatalf("timed out waiting for %s", what)
 			}
 			time.Sleep(time.Millisecond)
 		}
 	}
-	submit("flooder") // taken by the worker, blocks
-	deadline := time.Now().Add(5 * time.Second)
-	for v.verifies.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	started := make(chan struct{})
+	go func() { // taken by the worker, blocks on release
+		r, _ := v.verify(ctx, "member", func() error { close(started); return job("member")() }, nil)
+		results <- [2]any{peer.ID("member"), r}
+	}()
+	<-started
+	for i := 0; i < 2; i++ {
+		submit("member", nil)
 	}
-	submit("member")
-	waitPending(1)
-	for i := 0; i < 3; i++ {
-		submit("flooder")
-		waitPending(2 + i)
-	}
-	for i := 0; i < 20; i++ { // full: each evicts a flooder message
-		submit("flooder")
-	}
-	dropped := map[peer.ID]int{}
-	for i := 0; i < 20; i++ {
-		r := <-results
-		if r[1].(verifyResult) == verifyDropped {
-			dropped[r[0].(peer.ID)]++
+	waitFor("member at its cap", func() bool { return v.pendingLen() == 2 })
+	var lateMu sync.Mutex
+	late := map[peer.ID]int{}
+	after := func(from peer.ID) func(error) {
+		return func(err error) {
+			if err != nil {
+				t.Errorf("deferred check of %s: %v", from, err)
+			}
+			lateMu.Lock()
+			late[from]++
+			lateMu.Unlock()
 		}
 	}
-	if dropped["member"] != 0 || dropped["flooder"] != 20 {
-		t.Fatalf("dropped %v, want 20 flooder messages and no member message", dropped)
+	submit("member", after("member")) // at its cap: deferred, not dropped
+	if r := <-results; r[1].(verifyResult) != verifyDeferred {
+		t.Fatalf("member at its cap: %v, want deferred", r)
+	}
+	// A non-member at its cap is cut off, and its messages still wait for
+	// a verdict.
+	for i := 0; i < 4; i++ {
+		submit("stranger", nil)
+	}
+	waitFor("the stranger's messages to wait", func() bool { return v.pendingLen() == 6 })
+	if cutAsked["stranger"] == 0 {
+		t.Fatal("non-member at its cap was not cut off")
+	}
+	submit("relay", nil)
+	waitFor("the relay's message to wait", func() bool { return v.pendingLen() == 7 })
+	// The cut-off stranger's backlog does not count against the total.
+	submit("stranger", nil)
+	waitFor("the stranger's next message to wait", func() bool { return v.pendingLen() == 8 })
+	submit("relay2", nil)
+	waitFor("pool full", func() bool { return v.pendingLen() == 9 })
+	// The total (4: two member checks and the relays') reached: the next
+	// is deferred; past the deferred bound (3) the heaviest deferred peer
+	// loses its oldest.
+	for i := 0; i < 3; i++ {
+		submit("flooder", after("flooder"))
+	}
+	for i := 0; i < 3; i++ {
+		if r := <-results; r[1].(verifyResult) != verifyDeferred {
+			t.Fatalf("pool full: %v, want deferred", r)
+		}
+	}
+	if v.deferredLen() != 3 || v.deferredDropped.Load() != 1 {
+		t.Fatalf("deferred %d, dropped %d; want 3 and 1 (the flooder's oldest)", v.deferredLen(), v.deferredDropped.Load())
 	}
 	close(release)
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 10; i++ { // every waited message gets its verdict
 		if r := <-results; r[1].(verifyResult) != verifyOK {
 			t.Fatalf("%v: %v, want ok", r[0], r[1])
 		}
 	}
+	waitFor("the deferred checks", func() bool {
+		lateMu.Lock()
+		defer lateMu.Unlock()
+		return late["member"] == 1 && late["flooder"] == 2
+	})
+	// Round-robin: after the running member check, the relay is served
+	// before the stranger's backlog ends.
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	relayAt, lastStranger := -1, -1
+	for i, p := range order {
+		if p == "relay" && relayAt < 0 {
+			relayAt = i
+		}
+		if p == "stranger" {
+			lastStranger = i
+		}
+	}
+	if relayAt < 0 || relayAt > lastStranger {
+		t.Fatalf("check order %v: the relay waited for the whole backlog", order)
+	}
 }
 
 // A non-member floods 5000 forged votes per second (real BLS checks): it is
-// cut off after its failure budget, so the checks spent on it are bounded
-// by gossipFailBurst + 1 + gossipVerifyWorkers whatever the rate, and a
+// cut off (its cap or its failure budget) and, as the deny below pubsub
+// would, sends nothing after. Every message it delivered gets a verdict
+// from its content (a check, or a counted drop at the deferred bound), and a
 // member's honest votes, sent alongside, are all accepted.
 func TestGossipVerifyFloodBound(t *testing.T) {
 	setup, e, s, cuts := gvService(t, "member")
@@ -193,7 +263,8 @@ func TestGossipVerifyFloodBound(t *testing.T) {
 	go func() { // the member: 100 honest votes per second
 		defer wg.Done()
 		for i := 0; time.Now().Before(stop); i++ {
-			msg := vtfGossip(t, vtfVote(setup, e, v, ValidatorIndex(i%4), types.Hash{0x55, byte(i), byte(i >> 8)}))
+			// One vote per (voter, view): forward_once.go forwards one.
+			msg := vtfGossip(t, vtfVote(setup, e, v+ViewNumber(i/4), ValidatorIndex(i%4), types.Hash{0x55, byte(i), byte(i >> 8)}))
 			honestSent.Add(1)
 			wg.Add(1)
 			go func() {
@@ -211,6 +282,9 @@ func TestGossipVerifyFloodBound(t *testing.T) {
 	defer tick.Stop()
 	for time.Now().Before(stop) { // 5 per millisecond
 		<-tick.C
+		if cutAt != 0 {
+			continue // denied below pubsub: nothing more arrives
+		}
 		for k := 0; k < 5; k++ {
 			msg := forged[int(junkSent.Add(1))%len(forged)]
 			wg.Add(1)
@@ -225,12 +299,22 @@ func TestGossipVerifyFloodBound(t *testing.T) {
 	}
 	wg.Wait()
 	mgCut(t, cuts, "flooder", time.Minute)
-	junkChecks := int64(s.gossipVerify.verifies.Load()) - honestSent.Load()
-	t.Logf("flooder sent %d in %v, cut after %v; BLS checks on its messages %d (bound %d); dropped unverified %d; member honest %d/%d accepted",
-		junkSent.Load(), time.Since(t0).Round(time.Millisecond), cutAt, junkChecks,
-		int(gossipFailBurst)+1+gossipVerifyWorkers, s.gossipVerify.dropped.Load(), honestOK.Load(), honestSent.Load())
-	if junkChecks > int64(gossipFailBurst)+1+gossipVerifyWorkers {
-		t.Fatalf("%d checks spent on the flooder, want at most %d", junkChecks, int(gossipFailBurst)+1+gossipVerifyWorkers)
+	gv := s.gossipVerify
+	judged := func() int64 {
+		return int64(gv.verifies.Load()) - honestSent.Load() + int64(gv.deferredDropped.Load())
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for judged() < junkSent.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Logf("flooder sent %d in %v, cut after %v; BLS checks on its messages %d, deferred %d, dropped at the deferred bound %d; member honest %d/%d accepted",
+		junkSent.Load(), time.Since(t0).Round(time.Millisecond), cutAt, int64(gv.verifies.Load())-honestSent.Load(),
+		gv.deferredN.Load(), gv.deferredDropped.Load(), honestOK.Load(), honestSent.Load())
+	if cutAt == 0 || cutAt > time.Second {
+		t.Fatalf("flooder cut after %v, want within 1 s", cutAt)
+	}
+	if judged() != junkSent.Load() {
+		t.Fatalf("%d of the flooder's %d messages judged (checked or dropped at the deferred bound)", judged(), junkSent.Load())
 	}
 	if honestOK.Load() != honestSent.Load() {
 		t.Fatalf("member: %d of %d honest votes accepted", honestOK.Load(), honestSent.Load())

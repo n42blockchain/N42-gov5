@@ -25,8 +25,7 @@ func (p mgDecideP2P) Disconnect(pid peer.ID) error { p.cut <- pid; return nil }
 // a non-member's valid Decide is accepted and committed; a Decide whose
 // CommitQC does not verify is ignored and counted against the relay; a
 // member is never cut off for that, a non-member past its failure budget
-// is disconnected and then ignored before decode. With no member list
-// nobody is cut off.
+// is disconnected (what it delivered is still judged). With no member list nobody is cut off.
 func TestDecideTopicVerifyBeforeForward(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
@@ -104,8 +103,11 @@ func TestDecideTopicVerifyBeforeForward(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("non-member past its failure budget not disconnected")
 	}
-	if r := val(ctx, "flooder", vtfPubsubMsg(good, false)); r != pubsub.ValidationIgnore {
-		t.Fatalf("cut-off peer: %v, want ignore", r)
+	// Cut off below pubsub (the deny); what it delivered before is still
+	// judged on its content.
+	good4 := followerDecideGossip(t, setup, identity, 4, repeatedHash(0x04), []int{0, 1, 2})
+	if r := val(ctx, "flooder", vtfPubsubMsg(good4, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("cut-off peer's valid Decide: %v, want accept", r)
 	}
 	select {
 	case pid := <-p2p.cut:

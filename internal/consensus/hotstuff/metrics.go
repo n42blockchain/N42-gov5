@@ -52,10 +52,11 @@ var (
 	mxRotorForwardRefused  = prometheus.GetOrCreateCounter("hotstuff_rotor_forward_unverified_total", false)
 
 	// Gossip verify-before-forward (gossip_verify.go).
-	mxGossipVerifies      = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
-	mxGossipVerifyDropped = prometheus.GetOrCreateCounter("hotstuff_gossip_verify_dropped_total", false)
-	mxGossipFailureCuts   = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
-	mxGateStaleMemberList = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
+	mxGossipVerifies        = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
+	mxGossipDeferred        = prometheus.GetOrCreateCounter("hotstuff_gossip_deferred_total", false)
+	mxGossipDeferredDropped = prometheus.GetOrCreateCounter("hotstuff_gossip_deferred_dropped_total", false)
+	mxGossipFailureCuts     = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
+	mxGateStaleMemberList   = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks

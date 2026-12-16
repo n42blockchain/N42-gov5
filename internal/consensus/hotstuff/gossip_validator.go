@@ -316,19 +316,21 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 }
 
 // consensusTopicValidator returns the consensus topic's pubsub validator.
-// late receives the stale messages still inside the late-message window.
+// late receives the stale messages still inside the late-message window,
+// and the messages judged after their verdict (deferred).
 //
-// Verdicts:
-//   - Ignore: the delivering peer was cut off for failed verifications
-//     (gossip_verify.go) and its deny period runs, before decode;
+// Every verdict comes from the message's content; none from who relayed it
+// or how busy the node is (gossip_verify.go):
 //   - Reject: does not decode (snappy, size cap, SSZ, unknown type), or a
 //     field is out of range (checkConsensusMsgFields), or a Proposal's
 //     justify QC is not below its view (checkConsensusMsgJustify);
 //   - Ignore: no engine or no validator set yet (nothing to judge with); a
 //     stale message (classifyGossipAge), after a late one is queued for the
 //     engine; a signature or certificate that does not verify
-//     (verifyGossipMsg); a message dropped unverified by the bounded
-//     verify pool;
+//     (verifyGossipMsg);
+//   - Ignore, judged later: the verify pool keeps the message for a late
+//     check (its delivering peer at its cap, or the pool full) and hands it
+//     to the engine if it verifies;
 //   - Accept: everything that verifies, whoever relayed it, including
 //     future views (the engine buffers or view-jumps on them). A message
 //     this node published itself is accepted once it decodes, unverified
@@ -351,17 +353,28 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.gossipVerify = newGossipVerifier(ctx, gossipVerifyWorkers, gossipVerifyPending)
+	s.gossipVerify = newGossipVerifier(ctx, gossipVerifyWorkers)
+	s.gossipVerify.cutOff = func(pid peer.ID) bool {
+		return s.memberGate.cutNonMember(pid, time.Now(), "verify backlog at its cap")
+	}
+	deliver := func(g lateGossip) {
+		select {
+		case late <- g:
+		case <-ctx.Done():
+		}
+	}
+	s.consensusDeferThrottled = func(from peer.ID, data []byte) {
+		if from == self {
+			return // own publish: the engine has it
+		}
+		s.deferConsensusGossip(enc, from, data, deliver)
+	}
 	return func(vctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		var rxAt time.Time
 		if contentionDiagEnabled {
 			rxAt = time.Now()
 		}
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
-		if !own && s.memberGate.isCut(from, time.Now()) {
-			s.refusals.note(from, refuseCutOff, "gossip-validate", nil)
-			return pubsub.ValidationIgnore
-		}
 		s.probeDecode("gossip")
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
@@ -417,14 +430,21 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 			r, err := s.gossipVerify.verify(vctx, from, func() error {
-				// Cut off while it waited: no check spent on it.
-				if s.memberGate.isCut(from, time.Now()) {
-					return errGossipCutOff
-				}
 				return ce.verifyGossipMsg(msg, vs)
+			}, func(err error) {
+				// Judged late: this node's id for it is seen, so it is
+				// not forwarded from here; the engine still gets it.
+				if err != nil {
+					s.refusals.note(from, refuseSignature, "gossip-deferred", err)
+					s.noteGossipFailure(from, false)
+					return
+				}
+				if !delivered {
+					deliver(lateGossip{msg: msg, from: from, rxAt: rxAt})
+				}
 			})
 			switch r {
-			case verifyDropped:
+			case verifyDeferred, verifyStopped:
 				return pubsub.ValidationIgnore
 			case verifyFailed:
 				s.refusals.note(from, refuseSignature, "gossip-validate", err)
@@ -437,16 +457,71 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 	}
 }
 
+// errGossipNoJudge: a deferred message could not be judged (no engine or
+// validator set yet); not counted against its sender.
+var errGossipNoJudge = errors.New("consensus gossip: nothing to judge with")
+
+// deferConsensusGossip keeps a consensus message pubsub throttled for a late
+// check (decode, fields, age, signature) and hands it to the engine through
+// deliver when it verifies. This node's id for it is already seen, so it is
+// not forwarded from here.
+func (s *Service) deferConsensusGossip(enc encoder.NetworkEncoding, from peer.ID, data []byte, deliver func(lateGossip)) {
+	var msg *ConsensusMsg
+	var delivered bool
+	s.gossipVerify.deferJob(from, func() error {
+		m, stage, err := s.decodeConsensusWire(enc, data)
+		if err != nil {
+			s.noteDecodeFailure(from, stage, "gossip-deferred", err)
+			return err
+		}
+		var ce *ConsensusEngine
+		if s.engine != nil {
+			ce = s.engine.Engine()
+		}
+		if ce == nil {
+			return errGossipNoJudge
+		}
+		vs := ce.p1SetHint.Load()
+		if err := checkConsensusMsgFields(m, vs); err != nil {
+			return err
+		}
+		if err := checkConsensusMsgJustify(m); err != nil {
+			return err
+		}
+		if classifyGossipAge(m, ViewNumber(ce.viewHint.Load())) == gossipTooLate {
+			return nil // stale: a verdict, and nothing to hand over
+		}
+		if vs == nil {
+			vs = ce.CurrentValidatorSet()
+		}
+		if vs == nil {
+			return errGossipNoJudge
+		}
+		if err := ce.verifyGossipMsg(m, vs); err != nil {
+			return err
+		}
+		msg, delivered = m, s.gossipSeenViaConsensusMsg(m)
+		return nil
+	}, func(err error) {
+		switch {
+		case errors.Is(err, errGossipNoJudge):
+		case err != nil:
+			s.refusals.note(from, refuseSignature, "gossip-deferred", err)
+			s.noteGossipFailure(from, false)
+		case msg != nil && !delivered:
+			deliver(lateGossip{msg: msg, from: from})
+		}
+	})
+}
+
 // noteGossipFailure counts a failed gossip message against the delivering
 // peer (never this node's own): a non-member past its failure budget is
-// cut off and its messages waiting for verification are dropped.
+// cut off. What it already delivered is still judged.
 func (s *Service) noteGossipFailure(from peer.ID, own bool) {
 	if own {
 		return
 	}
-	if s.memberGate.noteGossipFailure(from, time.Now()) {
-		s.gossipVerify.purge(from)
-	}
+	s.memberGate.noteGossipFailure(from, time.Now())
 }
 
 // lateGossipLoop feeds stale messages the validator withheld from the
@@ -484,7 +559,24 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 	if unregister == nil {
 		return nil, nil
 	}
+	// Messages pubsub's validation throttle dropped after marking them
+	// seen come back here for a late check (gossip_verify.go).
+	th, ok := s.p2p.(gossipThrottleHandler)
+	if ok && s.consensusDeferThrottled != nil {
+		th.SetThrottledHandler(topic, s.consensusDeferThrottled)
+		inner := unregister
+		unregister = func() {
+			th.SetThrottledHandler(topic, nil)
+			inner()
+		}
+	}
 	return late, unregister
+}
+
+// gossipThrottleHandler is the P2P layer's hook for messages pubsub
+// throttled after marking them seen (p2p.Service.SetThrottledHandler).
+type gossipThrottleHandler interface {
+	SetThrottledHandler(topic string, fn func(from peer.ID, data []byte))
 }
 
 // verifiedDecide is what the Decide topic validator leaves in
@@ -496,26 +588,21 @@ type verifiedDecide struct {
 
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.
 //
-// Verdicts:
-//   - Ignore: the delivering peer was cut off for failed verifications and
-//     its deny period runs, before decode;
+// Verdicts, all from the content (gossip_verify.go):
 //   - Reject: the envelope or its payload does not decode, the payload is not
 //     a Decide, the Decide does not match its CommitQC, or a field is out of
 //     range;
 //   - Ignore: the envelope names another chain (the topic name carries no
 //     chain identity, so an honest member of another chain may publish on
-//     it); the CommitQC does not verify or lacks a quorum; dropped
-//     unverified by the bounded verify pool;
+//     it); the CommitQC does not verify or lacks a quorum;
+//   - Ignore, judged later: kept by the verify pool for a late check and
+//     committed if it verifies;
 //   - Accept: a Decide whose CommitQC verifies, whoever relayed it.
 //
 // Rejects and failed verifications count against the delivering peer, as
 // on the consensus topic.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 	return func(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
-		if f.gate.isCut(from, time.Now()) {
-			f.refusals.note(from, refuseCutOff, "decide", nil)
-			return pubsub.ValidationIgnore
-		}
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
 			if errors.Is(err, errH2V4IdentityMismatch) {
@@ -524,26 +611,24 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			f.noteFailure(from, refuseMalformed, err)
 			return pubsub.ValidationReject
 		}
-		d, ok := env.Message.Payload.(*Decide)
-		if env.Message.Type != MsgDecide || !ok || d == nil || d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
-			f.noteFailure(from, refuseFields, errors.New("not a Decide bound to its CommitQC"))
-			return pubsub.ValidationReject
-		}
-		if err := checkConsensusMsgFields(env.Message, f.set); err != nil {
+		if err := f.checkDecide(env); err != nil {
 			f.noteFailure(from, refuseFields, err)
 			return pubsub.ValidationReject
 		}
 		var decide *Decide
 		r, err := f.verify.verify(ctx, from, func() error {
-			if f.gate.isCut(from, time.Now()) {
-				return errGossipCutOff
-			}
 			var err error
 			decide, err = f.verifyEnvelope(env)
 			return err
+		}, func(err error) {
+			if err != nil {
+				f.noteFailure(from, refuseSignature, err)
+				return
+			}
+			f.commitDecide(decide)
 		})
 		switch r {
-		case verifyDropped:
+		case verifyDeferred, verifyStopped:
 			return pubsub.ValidationIgnore
 		case verifyFailed:
 			f.noteFailure(from, refuseSignature, err)
@@ -552,4 +637,41 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 		m.ValidatorData = &verifiedDecide{env: env, decide: decide}
 		return pubsub.ValidationAccept
 	}
+}
+
+// checkDecide is the Decide topic's field check: a Decide bound to its
+// CommitQC with fields in range.
+func (f *DecideFollower) checkDecide(env *H2V4Envelope) error {
+	d, ok := env.Message.Payload.(*Decide)
+	if env.Message.Type != MsgDecide || !ok || d == nil || d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
+		return errors.New("not a Decide bound to its CommitQC")
+	}
+	return checkConsensusMsgFields(env.Message, f.set)
+}
+
+// deferThrottled keeps a Decide pubsub throttled for a late check and
+// commits it if it verifies.
+func (f *DecideFollower) deferThrottled(from peer.ID, data []byte) {
+	var decide *Decide
+	f.verify.deferJob(from, func() error {
+		env, err := DecodeH2V4Gossip(data, f.identity)
+		if errors.Is(err, errH2V4IdentityMismatch) {
+			return nil // another chain's: a verdict, nothing to commit
+		}
+		if err != nil {
+			return err
+		}
+		if err := f.checkDecide(env); err != nil {
+			return err
+		}
+		decide, err = f.verifyEnvelope(env)
+		return err
+	}, func(err error) {
+		switch {
+		case err != nil:
+			f.noteFailure(from, refuseSignature, err)
+		case decide != nil:
+			f.commitDecide(decide)
+		}
+	})
 }

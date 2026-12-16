@@ -174,20 +174,30 @@ func (f *DecideFollower) SetMemberGate(cfg MemberGateConfig, self peer.ID) {
 // delivering peer; a non-member past its budget is cut off.
 func (f *DecideFollower) noteFailure(from peer.ID, reason string, err error) {
 	f.refusals.note(from, reason, "decide", err)
-	if f.gate.noteGossipFailure(from, time.Now()) {
-		f.verify.purge(from)
-	}
+	f.gate.noteGossipFailure(from, time.Now())
 }
 
 // Start subscribes to the H2-v4 Decide topic and runs the commit loop.
 func (f *DecideFollower) Start() error {
 	// AM36: validate, then forward. Registered before the subscription so
 	// nothing is relayed unverified.
-	f.verify = newGossipVerifier(f.ctx, gossipVerifyWorkers, gossipVerifyPending)
+	f.verify = newGossipVerifier(f.ctx, gossipVerifyWorkers)
+	f.verify.cutOff = func(pid peer.ID) bool {
+		return f.gate.cutNonMember(pid, time.Now(), "verify backlog at its cap")
+	}
 	unregister, err := registerTopicValidator(f.p2p, h2V4GossipTopic, f.decideTopicValidator(),
 		pubsub.WithValidatorConcurrency(gossipValidateConcurrency))
 	if err != nil {
 		return fmt.Errorf("hotstuff decide follower: register validator for %s: %w", h2V4GossipTopic, err)
+	}
+	// Decides pubsub throttled after marking them seen get a late check.
+	if th, ok := f.p2p.(gossipThrottleHandler); ok && unregister != nil {
+		th.SetThrottledHandler(h2V4GossipTopic, f.deferThrottled)
+		inner := unregister
+		unregister = func() {
+			th.SetThrottledHandler(h2V4GossipTopic, nil)
+			inner()
+		}
 	}
 	sub, err := f.p2p.SubscribeToTopic(h2V4GossipTopic)
 	if err != nil {

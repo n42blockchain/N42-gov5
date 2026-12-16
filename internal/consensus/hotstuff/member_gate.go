@@ -348,9 +348,28 @@ func (g *memberGate) noteGossipFailure(from peer.ID, now time.Time) bool {
 	return cut
 }
 
-// isCut reports whether from was cut off for failed gossip verifications
-// and its deny period has not passed: its messages still queued in pubsub
-// are ignored without decode.
+// cutNonMember cuts a non-member off below pubsub (denied and disconnected)
+// unless it already is, and reports whether pid is a cut-off non-member.
+// A member, this node and a nil gate are never cut: false.
+func (g *memberGate) cutNonMember(pid peer.ID, now time.Time, why string) bool {
+	if g == nil || g.isMember(pid) {
+		return false
+	}
+	g.mu.Lock()
+	p := g.peerLocked(pid, now)
+	fresh := !now.Before(p.cutUntil)
+	if fresh {
+		p.cutUntil = now.Add(g.cfg.Deny)
+	}
+	g.mu.Unlock()
+	if fresh {
+		g.cut(pid, false, why)
+	}
+	return true
+}
+
+// isCut reports whether from was cut off and its deny period has not
+// passed.
 func (g *memberGate) isCut(from peer.ID, now time.Time) bool {
 	if g == nil {
 		return false
