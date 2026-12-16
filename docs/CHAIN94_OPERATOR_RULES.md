@@ -172,8 +172,26 @@ fix, RULING-flood-phase1-connection-allowlist-2026-12-16; branch `feat/p1-allowl
       operator's own relays and followers) are recorded before the go, and neither the member's start
       line nor its log shows `runs WITHOUT a connection allowlist`. A member with an empty list starts
       without the allowlist and logs that ERROR line every minute.
+- [ ] **Every member is also a `--p2p.peer`.** With the allowlist on, discovery is off and a node dials
+      only its `--p2p.peer` static peers; `--consensus.member-peers` gives identities, never addresses (a
+      multiaddr in an entry is read for its peer id only). Each member's `--p2p.peer` names every other
+      member's address, and its start log has neither `consensus members with no dial address` nor
+      `connection allowlist on but no members listed`.
 - [ ] Every member's log is free of `configured consensus member not connected` and of
       `consensus member list names fewer peers` once all members are up.
+
+Known behaviours of that version (not faults):
+
+- **Member disconnect rule.** A member sending on the Rotor direct stream (`/hotstuff_direct`) above its
+  budget (`--consensus.peer-rate` 1024 msg/s, `--consensus.peer-burst` 4096) is refused the excess; if it
+  keeps offering about 4096 msg/s or more (refusals at least 3x the rate, under 250 ms apart) for 10 s,
+  it is disconnected, never denied: the static-peer watch redials it, and its gossip is lost until then.
+  No honest catch-up or view change reaches that rate.
+- **A listed relay is not a member.** A peer on `--p2p.allow-peers` (a relay, a follower) that floods the
+  direct stream for 1 s is disconnected and denied for `--consensus.nonmember-deny` (default 2 min); it
+  reconnects after that.
+- **Engine WARN lines are rate-limited on every chain.** Each engine refusal WARN text is logged at most once
+  per 10 s, and `timeout received` once per sender per second. Do not time events from these lines.
 - R7 stays in force until every validator runs this version and its lists are recorded. Opening any
   consensus port to the public network needs a separate ruling after that.
 
