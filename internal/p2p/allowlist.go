@@ -227,6 +227,7 @@ func (s *Service) watchAllowlistMembers(a *connAllowlist, start time.Time) {
 	for _, id := range a.members {
 		since[id] = start
 	}
+	staleAfter := allowlistStaleAfter // read once: the watcher outlives a test's restore
 	s.goEvery(allowlistWatchEvery, func(now time.Time) {
 		stale := 0
 		for _, id := range a.members {
@@ -236,11 +237,11 @@ func (s *Service) watchAllowlistMembers(a *connAllowlist, start time.Time) {
 				continue
 			}
 			down := now.Sub(since[id])
-			if down <= allowlistStaleAfter {
+			if down <= staleAfter {
 				continue
 			}
 			stale++
-			if last, ok := logged[id]; ok && now.Sub(last) < allowlistStaleAfter {
+			if last, ok := logged[id]; ok && now.Sub(last) < staleAfter {
 				continue
 			}
 			logged[id] = now
