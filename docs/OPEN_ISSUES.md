@@ -222,6 +222,17 @@ and counts `hotstuff_committed_qc_unchecked_total`
   the old lock's block justified by the old same-view QC (that QC exists
   only with more than f equivocating signers;
   `TestRestartLockReplacedSameViewOldBlockChild` records it).
+- A same-view replacement over a record whose commit vote names the old
+  block journals lock = C next to that vote, and the restart lock guard
+  refuses the next start (on purpose; it needs more than f equivocators or
+  a damaged lock to arise). Operator consequence: the member stays down and
+  is rebuilt by sync under runbook R5
+  (`TestRestartLockSameViewReplaceThenGuardRefusesNextStart`, torn-journal
+  variant `TestRestartLockSameViewTornJournalCommitVotedRefused`).
+- C is verified in the commit signing domain only: a Round-1/Prepare QC in
+  the record's committed-QC field is not C and raises or replaces nothing
+  (`TestRestartPrepareDomainQCIsNotCommitted`). Every runtime writer stores
+  a commit-domain certificate (tryFormCommitQC, Decide).
 
 Blast radius: a damaged C can be installed and served (commit_qc/1) until
 the next commit replaces it. Votes: with a lock below an unexact C, the
