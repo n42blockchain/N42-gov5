@@ -156,6 +156,13 @@ perf/g5-s2, absent on main and the pin): 1 of 64 unpinned full-package runs
 /data/blockchain/gov5-work/flake/turn2.log and flake/G/l1-i8.log. The perf
 follow-up (CPU 99/227 vs clean set at w32, -race) stays on perf/g5-s2.
 
+Perf follow-up result (2026-12-16, turn 3 plus a -race run, ShardApply w32 only): not resolved, perf-only.
+Never on the clean set (0/668), never on CPU 99 or 227 alone (0/889), never under -race (0/100); 2/568
+unpinned (flake/T3-unpinned/l5-i6.log: block 7, seq 644a682867760a31 != sharded 7b3b43cc06698031); not
+significant. A gov5 perf figure produced with shard apply on is quotable only if its leg ran pinned to the
+clean set and a complete serial replay of its loaded blocks shows 0 mismatches. Details:
+/data/n42-build/perf/gov5/REPRO.md.
+
 ## The QMDB scalar fallback has never compiled on amd64 (2026-12-15, open, test gap)
 
 `lib/qmdb/simd_noasm.go` is the scalar path for `!amd64 || purego`, but the three
