@@ -78,6 +78,10 @@ var (
 	// metricLockRaisedToCommitted counts restarts whose persisted lock was
 	// below the verified committed QC and was raised to it (review R3).
 	metricLockRaisedToCommitted = prometheus.GetOrCreateCounter("hotstuff_restart_lock_raised_to_committed_total", false)
+	// metricLockReplacedSameView counts restarts whose persisted lock had
+	// the view of the verified committed QC but named another block, and
+	// was replaced by it (C+E follow-up ruling (b)).
+	metricLockReplacedSameView = prometheus.GetOrCreateCounter("hotstuff_restart_lock_replaced_same_view_total", false)
 	// metricRestoreSignRefused counts signatures refused by the latch.
 	metricRestoreSignRefused = prometheus.GetOrCreateCounter("hotstuff_am50_signing_refused_total", false)
 )
@@ -181,8 +185,9 @@ type restartPlan struct {
 	commitMark    restoreMark
 	// lockRechecked: a mark persisted with L was checked and cleared.
 	lockRechecked bool
-	// lockFromCommitted: C verified and is above L, so the lock is raised
-	// to C (the restart form of RoundState.Commit raising the lock).
+	// lockFromCommitted: C verified and is above L, or at L's view for
+	// another block, so the lock is set to C (the restart form of
+	// RoundState.Commit raising the lock).
 	lockFromCommitted bool
 }
 
@@ -304,6 +309,19 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 		metricLockRaisedToCommitted.Inc()
 		log.Warn("hotstuff: persisted lock below the verified committed QC; lock raised to the committed QC",
 			"lockView", lock.View, "lockBlock", lock.BlockHash, "committedView", committed.View,
+			"committedBlock", committed.BlockHash, "persistedView", v)
+	} else if verifiedC && committed.View == lock.View && committed.BlockHash != lock.BlockHash {
+		// C+E follow-up ruling (b): the lock and the verified committed QC
+		// share a view but name different blocks. Only one block of a view
+		// can be committed without more than f equivocating signers, and
+		// the verified CommitQC is that evidence, so it wins: the lock is
+		// replaced by C, journalled like the raise (the record merge keeps
+		// a lock that is the record's own committed QC, persistence.go).
+		plan.lockFromCommitted = true
+		plan.lockMark = restoreMark{}
+		metricLockReplacedSameView.Inc()
+		log.Error("hotstuff: persisted lock and the verified committed QC name different blocks at one view; "+
+			"lock replaced by the committed QC", "view", committed.View, "lockBlock", lock.BlockHash,
 			"committedBlock", committed.BlockHash, "persistedView", v)
 	}
 	if e.profile1() && (plan.lockMark.isSet() || plan.commitMark.isSet() && !plan.commitMark.failed) {

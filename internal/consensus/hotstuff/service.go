@@ -2179,7 +2179,8 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 		changed = true
 	}
 	if plan.lockFromCommitted && !sameQC(&state.LockedQC, &state.LastCommittedQC) {
-		// Review R3: the lock is raised to the verified committed QC and
+		// Review R3 / C+E ruling (b): the lock is set to the verified
+		// committed QC (raised, or replaced at the same view) and
 		// journalled before the engine is restored with it.
 		state.LockedQC = state.LastCommittedQC.Clone()
 		changed = true
@@ -2199,7 +2200,14 @@ func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) er
 	if !changed || s.db == nil {
 		return nil
 	}
-	write := func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }
+	// The merge check lets a lock replaced at the same view (ruling (b))
+	// displace the stored one: mergeLockedQC keeps the lock that is the
+	// verified committed QC.
+	var check committedQCCheck
+	if ce := s.engine.Engine(); ce != nil {
+		check = ce.committedQCMergeCheck
+	}
+	write := func(tx kv.RwTx) error { return saveConsensusStateChecked(tx, state, check) }
 	if s.voteDB != nil {
 		if err := s.voteDB.Update(s.ctx, write); err != nil {
 			return err

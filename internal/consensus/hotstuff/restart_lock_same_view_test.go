@@ -18,6 +18,136 @@ func svRecord(v ViewNumber, lock, c QuorumCertificate) ConsensusState {
 		LastVotedView: v - 2, LastVotedHash: lock.BlockHash}
 }
 
+// svVotesForChildOf delivers lgBx(v), a child of justify's block, justified
+// by justify, and returns the node's Round-1 votes for it.
+func svVotesForChildOf(t *testing.T, setup *testSetup, n *am48Node, mode string, v ViewNumber, justify QuorumCertificate) int {
+	t.Helper()
+	n.e.mu.Lock()
+	if n.e.roundState.CurrentView() < v {
+		if err := n.e.advanceToView(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n.e.mu.Unlock()
+	drainOutputs(n.ch)
+	am48Imported(n.e, mode, justify.View, justify.BlockHash, am48Genesis)
+	am48Imported(n.e, mode, v, lgBx, justify.BlockHash)
+	if err := p1Deliver(n.e, MsgProposal, am48Proposal(setup, n.e, mode, v, lgBx, justify)); err != nil {
+		t.Logf("proposal B'(%d): %v", v, err)
+	}
+	return am48Outs(n.ch, v).vote
+}
+
+func TestRestartLockReplacedBySameViewCommittedQC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		for _, separate := range []bool{false, true} {
+			name := mode + "/chaindata"
+			if separate {
+				name = mode + "/separate"
+			}
+			t.Run(name, func(t *testing.T) {
+				lock := am48QC(t, setup, mode, v-2, lgB10x)
+				c := zzCommitQC(t, setup, mode, v-2, lgB10)
+				db, path := lgStores(t, setup, mode, separate)
+				st := svRecord(v, lock, c)
+				lgReplace(t, db, st)
+				if separate {
+					lgReplaceVoteStore(t, path, st)
+				}
+				replaced, raised := metricLockReplacedSameView.Get(), metricLockRaisedToCommitted.Get()
+				n, err := am48TryStart(t, setup, mode, db, path)
+				if err != nil {
+					t.Fatalf("start refused: %v", err)
+				}
+				if got := lgLock(t, n.e); !rsSameQC(got, c) {
+					t.Fatalf("lock view %d block %x, want C(%d) block %x", got.View, got.BlockHash, c.View, c.BlockHash)
+				}
+				if got := metricLockReplacedSameView.Get(); got != replaced+1 {
+					t.Fatalf("same-view counter %d, want %d", got, replaced+1)
+				}
+				if got := metricLockRaisedToCommitted.Get(); got != raised {
+					t.Fatalf("raise counter moved: %d, want %d", got, raised)
+				}
+				if rec := am48LoadRecord(t, db); !rsSameQC(rec.LockedQC, c) {
+					t.Fatalf("replaced lock not journalled in chaindata: block %x", rec.LockedQC.BlockHash)
+				}
+				// No vote for a sibling of the committed block justified by a QC
+				// below the replaced lock.
+				qc9 := am48QC(t, setup, mode, v-3, lgB9)
+				if votes := zzVotesForSibling(t, setup, n, mode, v, qc9); votes != 0 {
+					t.Fatalf("voted %d times for the sibling B'(%d) justified by QC(%d)", votes, v, v-3)
+				}
+				if separate {
+					n.crash()
+					vdb := openCrashMain(t, path)
+					rec := am48LoadRecord(t, vdb)
+					vdb.Close()
+					if !rsSameQC(rec.LockedQC, c) {
+						t.Fatalf("replaced lock not journalled in the vote store: block %x", rec.LockedQC.BlockHash)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The residual of the view-only vote rule after the replacement: a child of
+// the lock's old block justified by the old lock itself (justify view equal
+// to the lock view) still passes it. That case is closed by the
+// committed-head vote rule; this test records today's behaviour.
+func TestRestartLockReplacedSameViewOldBlockChild(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		t.Run(mode, func(t *testing.T) {
+			lock := am48QC(t, setup, mode, v-2, lgB10x)
+			c := zzCommitQC(t, setup, mode, v-2, lgB10)
+			db, path := lgStores(t, setup, mode, false)
+			lgReplace(t, db, svRecord(v, lock, c))
+			n, err := am48TryStart(t, setup, mode, db, path)
+			if err != nil {
+				t.Fatalf("start refused: %v", err)
+			}
+			t.Logf("%s: votes for a child of the old lock block at %d: %d", mode, v,
+				svVotesForChildOf(t, setup, n, mode, v, lock))
+		})
+	}
+}
+
+// Same view and same block: nothing changes, the record's lock (the
+// PrepareQC, a different certificate for the committed block) is kept.
+func TestRestartLockSameViewSameBlockUnchanged(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		t.Run(mode, func(t *testing.T) {
+			lock := am48QC(t, setup, mode, v-2, lgB10)
+			c := zzCommitQC(t, setup, mode, v-2, lgB10)
+			if rsSameQC(lock, c) {
+				t.Fatal("fixture: the lock must be another certificate for the committed block")
+			}
+			db, path := lgStores(t, setup, mode, false)
+			lgReplace(t, db, svRecord(v, lock, c))
+			replaced, raised := metricLockReplacedSameView.Get(), metricLockRaisedToCommitted.Get()
+			n, err := am48TryStart(t, setup, mode, db, path)
+			if err != nil {
+				t.Fatalf("start refused: %v", err)
+			}
+			if got := lgLock(t, n.e); !rsSameQC(got, lock) {
+				t.Fatalf("lock view %d block %x, want the record's lock", got.View, got.BlockHash)
+			}
+			if metricLockReplacedSameView.Get() != replaced || metricLockRaisedToCommitted.Get() != raised {
+				t.Fatal("a lock counter moved on an equal-view, equal-block record")
+			}
+			if rec := am48LoadRecord(t, db); !rsSameQC(rec.LockedQC, lock) {
+				t.Fatalf("record lock changed to block %x", rec.LockedQC.BlockHash)
+			}
+		})
+	}
+}
+
 // A crash between the two journal writes of the replacement leaves one
 // store with lock = C and the other with the old lock. The vote store
 // merge keeps the lock that is the verified committed QC, in either
