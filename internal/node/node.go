@@ -1865,6 +1865,18 @@ func (n *Node) startHotStuffDecideFollower() error {
 	if err != nil {
 		return err
 	}
+	members, err := hotstuff.ParseMemberPeers(n.config.NodeCfg.ConsensusMemberPeers)
+	if err != nil {
+		return fmt.Errorf("configure decide follower member gate: %w", err)
+	}
+	f.SetMemberGate(hotstuff.MemberGateConfig{
+		Members:    members,
+		PeerRate:   n.config.NodeCfg.ConsensusPeerRate,
+		PeerBurst:  n.config.NodeCfg.ConsensusPeerBurst,
+		RelayRate:  n.config.NodeCfg.ConsensusRelayRate,
+		RelayBurst: n.config.NodeCfg.ConsensusRelayBurst,
+		Deny:       n.config.NodeCfg.ConsensusNonMemberDeny,
+	}, n.p2p.PeerID())
 	if n.sync != nil {
 		// A follower that is behind (restart, or a join from a snapshot)
 		// range-syncs up to the blocks its verified Decides name.
