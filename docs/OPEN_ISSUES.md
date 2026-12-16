@@ -4,6 +4,61 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Consensus gossip flood, phase 2: what the connection allowlist does not cover (2026-12-16, open, branch `feat/p1-allowlist-min`)
+
+Phase 1 (RULING-flood-phase1-connection-allowlist-2026-12-16, split
+ruling) makes a Profile-1 validator accept and dial connections only with
+configured peer ids (internal/p2p/allowlist.go): the consensus members,
+the operator's own relays and followers (`--p2p.allow-peers`), the static
+peers and the relay node. A peer off the list has no connection, so no
+stream. The direct streams also take input from members only
+(member_gate.go). The gossip path is main's: the topic validator decodes
+only, at pubsub's default concurrency. Left for phase 2, under one
+cross-client spec:
+
+1. **A configured peer flooding** (a byzantine member, a compromised
+   relay, or an old-version member relaying a flood). It is on the list, so
+   its gossip reaches the validator's pubsub and is checked only by the
+   engine after delivery; it competes with honest messages for pubsub's
+   validation queue and throttles (item 4).
+2. **Carried certificate fields outside the signing root**: Proposal
+   JustifyQC, PrepareQC and TxRootHash; Vote and CommitVote HighTC;
+   Timeout HighQC and HighTC; NewView TC (interop_v4.go:124-150 signs only
+   view, block hash and the zero changes hash). A relay can re-wrap a
+   signed message with another carried certificate; gossip has no
+   verify-before-forward and no one-copy-per-signed-content rule.
+3. **A signed hello**: peers are admitted by peer id only; nothing binds a
+   peer id to a validator key on the wire.
+4. **go-libp2p-pubsub v0.19.0 order, pre-existing upstream**: in
+   handleIncomingRPC (pubsub.go:1494) the RPC inspector (:1496), the
+   subscription filter, AcceptFrom and the blacklist checks (:1603, :1610)
+   run first; then rt.Preprocess (:1579) sends IDONTWANT for messages of at
+   least 1024 bytes (gossipsub.go:876-911) before validation; then
+   pushMsg -> val.Push drops the message when the validation queue is full
+   (validation.go:257, RejectValidationQueueFull, before the seen mark), and
+   after markSeen (validation.go:329) the global (:375) and per-topic (:418)
+   validation throttles drop it (RejectValidationThrottled). A message
+   dropped at the throttles was already marked seen and IDONTWANT was
+   already sent: the honest copy that follows from another peer is not
+   taken. With the allowlist only configured peers can fill those queues
+   (item 1).
+5. **H3: the late path hands unverified messages to the engine.** A stale
+   message inside the late window is queued by the topic validator and
+   delivered by lateGossipLoop (gossip_validator.go:398-408) to
+   processConsensusMsg without a signature or certificate check; the
+   engine's late paths (checkLateVote, checkLateCommitVote,
+   checkStaleProposal, TC recording) are its only check.
+6. **A re-wrapped Timeout's HighQC is discarded before adoption.** The
+   engine drops a timeout whose (sender, signature) it already collected
+   (timeout.go:237, timeoutCollector.HasSignature) before it looks at the
+   carried HighQC. A copy whose signature matches an earlier one but
+   carries a higher, valid HighQC is lost; with item 2 a relay that first
+   delivers a copy with a stale HighQC hides the real one.
+
+Done when: a cross-client spec covers items 1-3, 5 and 6 and the
+validator path has a test for each; item 4 is either fixed upstream or
+bounded by that spec.
+
 ## Inbound queues drop, and a dropped commit output may leave a member's execution head stalled (2026-12-15, open, liveness not safety)
 
 Found by reading gov5 main 402823c6, after n42-26 saw a member's execution head stay stuck until restart when a
