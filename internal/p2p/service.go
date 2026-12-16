@@ -60,6 +60,9 @@ type Service struct {
 	// deniedPeers maps a peer id to the time its local deny ends
 	// (DenyPeerFor); the gater refuses it until then.
 	deniedPeers sync.Map
+	// throttledHandlers maps a topic to the handler of its messages pubsub
+	// throttled after marking them seen (SetThrottledHandler).
+	throttledHandlers sync.Map
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map
@@ -374,6 +377,20 @@ func (s *Service) DenyPeerFor(pid peer.ID, d time.Duration) {
 		return
 	}
 	s.deniedPeers.Store(pid, time.Now().Add(d))
+}
+
+// SetThrottledHandler installs fn for messages on topic that pubsub drops
+// because its validation is throttled. Pubsub marks a message id seen before
+// it validates, so a throttled message is lost at this node for the seen TTL
+// whatever copy follows; fn gets its bytes and the delivering peer so the
+// caller can still judge and use it locally. fn runs on pubsub's goroutine
+// and must not block. A nil fn removes the handler.
+func (s *Service) SetThrottledHandler(topic string, fn func(from peer.ID, data []byte)) {
+	if fn == nil {
+		s.throttledHandlers.Delete(topic)
+		return
+	}
+	s.throttledHandlers.Store(topic, fn)
 }
 
 // isDenied reports whether pid is inside a DenyPeerFor period, dropping an

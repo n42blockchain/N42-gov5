@@ -84,6 +84,16 @@ func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
 	}
 }
 
+// SetThrottledHandler forwards the throttled-message handler to the P2P
+// service when it supports one (p2p.Service does).
+func (a *hotstuffP2PAdapter) SetThrottledHandler(topic string, fn func(peer.ID, []byte)) {
+	if th, ok := a.P2P.(interface {
+		SetThrottledHandler(string, func(peer.ID, []byte))
+	}); ok {
+		th.SetThrottledHandler(topic, fn)
+	}
+}
+
 // TopicPeerCount returns how many peers are subscribed to topic (zero when
 // the topic cannot be joined).
 func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {

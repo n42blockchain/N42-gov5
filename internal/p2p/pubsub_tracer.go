@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,9 @@ var _ = pubsub.RawTracer(gossipTracer{})
 // for messages received and broadcasted through GossipSub.
 type gossipTracer struct {
 	host host.Host
+	// throttled maps a topic to its throttled-message handler
+	// (Service.SetThrottledHandler); nil: none.
+	throttled *sync.Map
 }
 
 func (g gossipTracer) AddPeer(_ peer.ID, _ protocol.ID) {}
@@ -59,11 +63,18 @@ func (g gossipTracer) DeliverMessage(msg *pubsub.Message) {
 	pubsubMessageDeliver.WithLabelValues(*msg.Topic).Inc()
 }
 
-func (g gossipTracer) RejectMessage(msg *pubsub.Message, _ string) {
+func (g gossipTracer) RejectMessage(msg *pubsub.Message, reason string) {
 	if msg == nil || msg.Topic == nil {
 		return
 	}
 	pubsubMessageReject.WithLabelValues(*msg.Topic).Inc()
+	// Throttled validation drops a message whose id is already marked seen
+	// (pubsub validation.go): hand it to the topic's handler, if any.
+	if reason == pubsub.RejectValidationThrottled && g.throttled != nil {
+		if fn, ok := g.throttled.Load(*msg.Topic); ok {
+			fn.(func(peer.ID, []byte))(msg.ReceivedFrom, msg.Data)
+		}
+	}
 }
 
 func (g gossipTracer) DuplicateMessage(msg *pubsub.Message) {
