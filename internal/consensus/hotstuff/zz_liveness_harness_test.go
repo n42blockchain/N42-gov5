@@ -97,6 +97,8 @@ type ltNetwork struct {
 	firstCommit map[types.Hash]time.Time
 	// unserved, when set, withholds a block from M's fetches.
 	unserved func(b *ltBlock) bool
+	// genesis is the parent of block 1 (zero, or the profile-1 genesis hash).
+	genesis types.Hash
 }
 
 func (n *ltNetwork) serve(h types.Hash) *ltBlock {
@@ -120,7 +122,7 @@ func (n *ltNetwork) serveNum(num uint64) *ltBlock {
 }
 
 func (n *ltNetwork) number(h types.Hash) (uint64, bool) {
-	if h == (types.Hash{}) {
+	if h == (types.Hash{}) || h == n.genesis {
 		return 0, true
 	}
 	n.mu.Lock()
@@ -150,8 +152,15 @@ type ltChain struct {
 	fetchMiss    map[types.Hash]time.Time
 	byHashTarget map[types.Hash]string // CatchUpToHash targets waiting for a body
 	events       []ltEvent
-	ctx          context.Context
-	cancel       context.CancelFunc
+	// p1, when set, delivers the profile-1 notices of the deferred-execution
+	// sync path: header seen (noteHeader, the engine step of
+	// VoteGateHeaderCheck), NotifyBlockChecked once the parent is applied,
+	// NotifyBlockExecuted (early, pre-persist) and NotifyBlockImported
+	// (durable) when the block applies.
+	p1         bool
+	noteHeader func(b *ltBlock)
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 func newLTChain(net *ltNetwork, db kv.RwDB) *ltChain {
@@ -210,6 +219,9 @@ func (c *ltChain) receive(b *ltBlock, path string) {
 	_, wanted := c.byHashTarget[b.hash]
 	delete(c.byHashTarget, b.hash)
 	c.mu.Unlock()
+	if c.noteHeader != nil {
+		c.noteHeader(b)
+	}
 	c.align(b.hash)
 	if wanted {
 		go c.rangeCatchUp(b.number, "commit-byhash-range")
@@ -228,7 +240,7 @@ func (c *ltChain) align(_ types.Hash) {
 			if c.applied[h] {
 				continue
 			}
-			if b.parent == (types.Hash{}) || c.applied[b.parent] {
+			if b.parent == (types.Hash{}) || b.parent == c.net.genesis || c.applied[b.parent] {
 				c.applied[h] = true
 				c.appliedAt[h] = time.Now()
 				notify = append(notify, b)
@@ -253,6 +265,10 @@ func (c *ltChain) align(_ types.Hash) {
 		})
 		c.note("applied", "number=%d", b.number)
 		if s := c.svc.Load(); s != nil {
+			if c.p1 {
+				s.NotifyBlockChecked(b.hash, b.parent)
+				s.NotifyBlockExecuted(b.hash, types.Hash{}, b.parent, b.number, nil)
+			}
 			s.NotifyBlockImported(b.hash, types.Hash{})
 		}
 	}
@@ -372,6 +388,9 @@ func (c *ltChain) CatchUpToHash(h types.Hash) {
 func (c *ltChain) BlockApplied(h types.Hash, _ uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if h == c.net.genesis && h != (types.Hash{}) {
+		return true
+	}
 	return c.applied[h]
 }
 
@@ -479,16 +498,46 @@ type ltNet struct {
 	routerDone chan struct{}
 	// timeoutViews records when step() had to time a view out.
 	timeoutViews []time.Time
+	// p1 runs every engine (and M's service) on profile 1.
+	p1 bool
+	// muteM discards everything M emits (M crashed before sending).
+	muteM atomic.Bool
+	// refusedLead counts views M led but ProductionRefused refused, by reason.
+	refusedLead map[string]int
+	// crashOnLead, when set and true for M's block, mutes M before it
+	// proposes the block and kills it right after (a crash after the
+	// proposal was journalled, before anything left the node).
+	crashOnLead func(b *ltBlock) bool
+	// mProposals are the proposals M sent.
+	mProposals []ltSigned
 }
 
-func newLTNet(t *testing.T, n, m int) *ltNet {
+func newLTNet(t *testing.T, n, m int) *ltNet { return newLTNetProfile(t, n, m, false) }
+
+// newLTNetP1 is newLTNet with every engine on profile 1 (H2-v4 domain,
+// fixed genesis set, two-phase vote gate, durable commit vote), as
+// newP1Engine sets them up, and M's service on a profile-1 chain config.
+func newLTNetP1(t *testing.T, n, m int) *ltNet { return newLTNetProfile(t, n, m, true) }
+
+func newLTNetProfile(t *testing.T, n, m int, p1 bool) *ltNet {
 	t.Helper()
 	net := &ltNet{
-		t: t, setup: newTestSetup(t, n), m: m,
+		t: t, setup: newTestSetup(t, n), m: m, p1: p1, refusedLead: map[string]int{},
 		net: &ltNetwork{byHash: map[types.Hash]*ltBlock{}, byNum: map[uint64]*ltBlock{}},
 		db:  memdb.NewTestDB(t),
 	}
+	if p1 {
+		net.net.genesis = p1TestIdentity.GenesisHash
+	}
 	net.chain = newLTChain(net.net, net.db)
+	net.chain.p1 = p1
+	if p1 {
+		net.chain.noteHeader = func(b *ltBlock) {
+			if e, _ := net.member(); e != nil {
+				ltNoteHeader(e, b.hash, b.view, b.parent)
+			}
+		}
+	}
 	t.Cleanup(net.chain.cancel)
 	for i := 0; i < n; i++ {
 		node := &ltNode{idx: i}
@@ -503,7 +552,17 @@ func newLTNet(t *testing.T, n, m int) *ltNet {
 		node.out = make(chan EngineOutput, 4096)
 		node.e = NewConsensusEngineWithEpochManager(ValidatorIndex(i), net.setup.keys[i], em, 1000, 10000, node.out)
 		node.e.SetSelfAddress(net.setup.validators[i].Address)
+		if p1 {
+			node.e.EnableH2V4(p1TestIdentity)
+			node.e.SetProfile1(net.setup.vs)
+		}
 		node.alive.Store(true)
+	}
+	if p1 {
+		e, s := net.member()
+		if !e.profile1() || !net.nodes[(m+1)%n].e.profile1() || !s.durableCommitVote() {
+			t.Fatal("profile 1 not active on the engines or the member's service")
+		}
 	}
 	net.routerStop, net.routerDone = make(chan struct{}), make(chan struct{})
 	go net.router()
@@ -521,10 +580,14 @@ func (n *ltNet) startMember(floor *uint64) error {
 	out := make(chan EngineOutput, 4096)
 	e := NewConsensusEngineWithEpochManager(ValidatorIndex(n.m), n.setup.keys[n.m], em, 1000, 10000, out)
 	e.SetSelfAddress(n.setup.validators[n.m].Address)
+	if n.p1 {
+		e.EnableH2V4(p1TestIdentity)
+		e.SetProfile1(n.setup.vs)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n.t.Cleanup(cancel)
 	s := &Service{
-		engine: ltHotStuff(e, n.t.TempDir()), db: n.db, ctx: ctx, cancel: cancel,
+		engine: ltHotStuff(e, n.t.TempDir(), n.p1), db: n.db, ctx: ctx, cancel: cancel,
 		blockFetcher: n.chain, blockProducer: n.chain,
 		pendingExecutions: make(map[types.Hash]struct{}),
 		notifiedImports:   make(map[types.Hash]struct{}),
@@ -563,6 +626,9 @@ func (n *ltNet) stopMember() {
 func (n *ltNet) member() (*ConsensusEngine, *Service) {
 	n.svcMu.Lock()
 	defer n.svcMu.Unlock()
+	if n.m >= len(n.nodes) {
+		return nil, nil
+	}
 	return n.nodes[n.m].e, n.svc
 }
 
@@ -590,6 +656,9 @@ func (n *ltNet) router() {
 			n.svcMu.Unlock()
 			for _, o := range drainOutputs(out) {
 				progress = true
+				if i == n.m && n.muteM.Load() {
+					continue
+				}
 				if node.alive.Load() {
 					n.route(i, o)
 				}
@@ -624,6 +693,12 @@ func (n *ltNet) deliver(j int, msg ConsensusMsg) {
 func (n *ltNet) route(i int, o EngineOutput) {
 	if i == n.m && o.Message != nil && (o.Type == OutputBroadcast || o.Type == OutputSendToValidator) {
 		switch p := o.Message.Payload.(type) {
+		case *Proposal:
+			if int(p.Proposer) == n.m {
+				n.mu.Lock()
+				n.mProposals = append(n.mProposals, ltSigned{MsgProposal, p.View, p.BlockHash, time.Now()})
+				n.mu.Unlock()
+			}
 		case *Vote:
 			if int(p.Voter) == n.m {
 				n.mu.Lock()
@@ -749,13 +824,25 @@ func (n *ltNet) timeoutAll() {
 func (n *ltNet) step() *ltBlock {
 	n.t.Helper()
 	v := n.honestView()
-	leader := int(LeaderForView(v, n.setup.vs))
+	leader := n.leaderFor(v)
 	parent := n.honestParent()
+	if parent == (types.Hash{}) {
+		parent = n.net.genesis
+	}
 	if leader == n.m {
 		e, _ := n.member()
 		ok := n.nodes[n.m].alive.Load() && e.CurrentView() == v && n.chain.BlockApplied(parent, 0)
 		if parent == (types.Hash{}) {
 			ok = n.nodes[n.m].alive.Load() && e.CurrentView() == v
+		}
+		if ok && n.p1 {
+			// The service's production gate (triggerBlockProduction).
+			if reason := e.ProductionRefused(v); reason != "" {
+				n.mu.Lock()
+				n.refusedLead[reason]++
+				n.mu.Unlock()
+				ok = false
+			}
 		}
 		if !ok {
 			n.timeoutAll()
@@ -774,6 +861,13 @@ func (n *ltNet) step() *ltBlock {
 		if i == n.m || !node.alive.Load() {
 			continue
 		}
+		if n.p1 {
+			// p1Smoke.imported: header view, deferred check, executed import.
+			ltNoteHeader(node.e, b.hash, v, parent)
+			_ = node.e.ProcessEvent(ConsensusEvent{Type: EventBlockChecked, Hash: b.hash, ParentHash: parent})
+			_ = node.e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: b.hash, ParentHash: parent, Executed: true})
+			continue
+		}
 		_ = node.e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: b.hash, ParentHash: parent})
 	}
 	if n.nodes[n.m].alive.Load() && (n.withholdPush == nil || !n.withholdPush(b)) {
@@ -783,8 +877,18 @@ func (n *ltNet) step() *ltBlock {
 	if leader == n.m {
 		le, _ = n.member()
 	}
+	crash := leader == n.m && n.crashOnLead != nil && n.crashOnLead(b)
+	if crash {
+		n.muteM.Store(true)
+	}
 	if err := le.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: b.hash}); err != nil {
 		n.t.Logf("view %d: leader %d block ready: %v", v, leader, err)
+	}
+	if crash {
+		n.stopMember()
+		n.timeoutAll()
+		n.waitHonestPast(v, 2*time.Second)
+		return b
 	}
 	if !n.waitHonestPast(v, 2*time.Second) {
 		n.t.Logf("view %d: no progress, timing out", v)
@@ -894,4 +998,32 @@ func (n *ltNet) memberInStepAfter(t time.Time, tol time.Duration) time.Duration 
 		}
 	}
 	return -1
+}
+
+// leaderFor is the leader of view v under the honest engines' schedule
+// (profile 1 uses leader tenure).
+func (n *ltNet) leaderFor(v ViewNumber) int {
+	for i, node := range n.nodes {
+		if i != n.m {
+			return int(LeaderForViewWithTenure(v, n.setup.vs, node.e.leaderTenure))
+		}
+	}
+	return int(LeaderForView(v, n.setup.vs))
+}
+
+// memberUnexecutedVotes counts M's signed votes and commit votes, since t0,
+// for blocks M had not applied when it signed them.
+func (n *ltNet) memberUnexecutedVotes(t0 time.Time) (round1, commit int) {
+	for _, s := range n.memberSignedSince(t0) {
+		at, ok := n.chain.appliedTime(s.hash)
+		if ok && !at.After(s.at) {
+			continue
+		}
+		if s.kind == MsgVote {
+			round1++
+		} else {
+			commit++
+		}
+	}
+	return round1, commit
 }
