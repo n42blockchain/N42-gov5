@@ -342,6 +342,13 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		if contentionDiagEnabled {
 			rxAt = time.Now()
 		}
+		// Member gate, before decode: a non-member or an over-budget peer
+		// is Ignored (never Rejected: no score effect, no wire change).
+		own := m.Local || (self != "" && m.ReceivedFrom == self)
+		if !own && s.memberGate.admit(from, time.Now()) != gateAdmit {
+			return pubsub.ValidationIgnore
+		}
+		s.probeDecode("gossip")
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
 			s.noteDecodeFailure(stage, "gossip-validate", err)
@@ -363,7 +370,6 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			s.noteDecodeFailure("fields", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
-		own := m.Local || (self != "" && m.ReceivedFrom == self)
 		// AM42 (amended, n42-52 review C2): rpc delivery never suppresses
 		// gossip forwarding. A copy the transport already delivered is
 		// validated and accepted like any other, so it is forwarded to
@@ -385,7 +391,35 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 		}
+		// Relay budget (gate on): past it a relayed message still reaches
+		// the engine, through the late-message loop's ordinary entry
+		// point, but is not forwarded. Own messages are never budgeted.
+		if !own && !delivered && !s.memberGate.allowRelay(time.Now()) {
+			select {
+			case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
+			default:
+			}
+			return pubsub.ValidationIgnore
+		}
 		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
+		return pubsub.ValidationAccept
+	}
+}
+
+// memberGateTopicValidator is the consensus topic validator on a chain
+// without the profile-1 validator: the member gate alone, Accept otherwise.
+func (s *Service) memberGateTopicValidator() pubsub.ValidatorEx {
+	var self peer.ID
+	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
+		self = p.PeerID()
+	}
+	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+		if m.Local || (self != "" && m.ReceivedFrom == self) {
+			return pubsub.ValidationAccept
+		}
+		if s.memberGate.admit(from, time.Now()) != gateAdmit {
+			return pubsub.ValidationIgnore
+		}
 		return pubsub.ValidationAccept
 	}
 }
@@ -408,11 +442,22 @@ func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 }
 
 // registerConsensusTopicValidator installs the consensus topic validator on
-// profile-1 chains. It returns the late-message channel and the unregister
-// function, both nil when no validator was registered (other chains, or a
-// P2P layer without a pubsub router).
+// profile-1 chains, and the member gate alone on other chains when the gate
+// is on. It returns the late-message channel (nil for the gate alone) and the
+// unregister function, both nil when no validator was registered (other
+// chains with the gate off, or a P2P layer without a pubsub router).
 func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.NetworkEncoding) (chan lateGossip, func()) {
 	if s.engine == nil || !s.engine.chainConfig.IsProfile1() {
+		if s.memberGate.enabled() {
+			unregister, err := registerTopicValidator(s.p2p, topic, s.memberGateTopicValidator())
+			if err != nil {
+				log.Error("hotstuff: failed to register the member gate validator", "topic", topic, "err", err)
+				return nil, nil
+			}
+			// No late messages on this path: the loop only waits for
+			// the service to stop.
+			return nil, unregister
+		}
 		return nil, nil
 	}
 	late := make(chan lateGossip, lateGossipQueue)
