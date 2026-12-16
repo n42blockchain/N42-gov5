@@ -4,6 +4,19 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## CP1 export from a running node can fail once on a race between the applied head and the canonical chain (2026-12-16, open, fail-closed)
+
+- Seen on cell 4391 (n42-26-only Profile-1 test cell, fresh test genesis), exporting with `n42-reth-state-dump` (main 121eaab1a) from a RUNNING gov5 follower at head ~107: `canonical block 107 does not extend pivot 106 56df097a…` (internal/snapshotjoin/anchor.go:286, same line on the pin 3fc75ccb). A retry a few seconds later succeeded; six more exports on the live node all succeeded. Not investigated; likely the QMDB applied marker (the pivot) and the canonical-chain read are taken in different read transactions while the node advances.
+- Fail-closed: the export stages its files and renames them into place only after the root and anchor checks pass (internal/snapshotjoin/export.go:69, :77), so a failed export publishes no bundle.
+- The cutover exports from a RUNNING node on purpose: OPERATORS_CHAIN94_N7_CUTOVER.md, step G4 (line 604, "从运行中的节点 0 导出状态包"); the launcher refuses a stopped node0 (gov5-n7-launcher.sh:202) and creates `<ROOT>/bundle` before running the tool (:203), so after this error the directory exists (empty) and a plain re-run is refused with "exists". Runbook rule needed for G4: on this error, check that `<ROOT>/bundle` is empty, remove it, re-run `export`; never use a bundle from a run whose export output printed this error.
+- Evidence: /data2/gov5-work/cp1-cell4391/ (export-q1.out; node log node/log/n42.log).
+
+## Cross-client evidence: a gov5 follower syncs from n42-26-only members (2026-12-16)
+
+- Cell 4391 (chain 4391, Profile 1, test genesis 0x4843f79a…832c66, four n42-26 members listening on 127.0.0.1:39500-39503). A gov5 main-binary (121eaab1a) non-validator follower with no keys, `--p2p.peer` to the members and `--p2p.no-discovery`, logged "hotstuff decide follower: verified peer tip commit QC, catching up", then committed as follower at the cell's 1 block/s up to 159.
+- Its CP1 export: P=112, Q=113 (= P+1), anchor QC view 135, headers down to 1, self-verify OK; the exporter always gives Q = P+1 on a live node (depth 1 at export.go:344/:373).
+- Logs: /data2/gov5-work/cp1-cell4391/node/log/n42.log, run.log; bundle: /data2/gov5-work/cp1-cell4391/bundle-q1/ (sha256s in bundle-q1.sha256).
+
 ## Inbound queues drop, and a dropped commit output may leave a member's execution head stalled (2026-12-15, open, liveness not safety)
 
 Found by reading gov5 main 402823c6, after n42-26 saw a member's execution head stay stuck until restart when a
