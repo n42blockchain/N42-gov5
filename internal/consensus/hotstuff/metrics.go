@@ -49,8 +49,12 @@ var (
 	mxGateNonMemberIgnored = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_nonmember_ignored_total", false)
 	mxGateOverBudget       = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_over_budget_total", false)
 	mxGateDisconnects      = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_disconnects_total", false)
-	mxGateRelayLocalOnly   = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_relay_local_only_total", false)
 	mxRotorForwardRefused  = prometheus.GetOrCreateCounter("hotstuff_rotor_forward_unverified_total", false)
+
+	// Gossip verify-before-forward (gossip_verify.go).
+	mxGossipVerifies      = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
+	mxGossipVerifyDropped = prometheus.GetOrCreateCounter("hotstuff_gossip_verify_dropped_total", false)
+	mxGossipFailureCuts   = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks

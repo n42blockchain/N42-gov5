@@ -21,20 +21,24 @@ type mgDecideP2P struct {
 
 func (p mgDecideP2P) Disconnect(pid peer.ID) error { p.cut <- pid; return nil }
 
-// The Decide topic (DecideFollower) is gated like the member's entry
-// points: a non-member's or an over-budget peer's Decide is Ignored before
-// decode (garbage would otherwise be Rejected), a member's valid Decide is
-// still accepted and committed, a flooding non-member is disconnected, and
-// with no member list nothing changes.
-func TestDecideTopicMemberGate(t *testing.T) {
+// The Decide topic is verified before it is forwarded, whoever relayed it:
+// a non-member's valid Decide is accepted and committed; a Decide whose
+// CommitQC does not verify is ignored and counted against the relay; a
+// member is never cut off for that, a non-member past its failure budget
+// is disconnected and then ignored before decode. With no member list
+// nobody is cut off.
+func TestDecideTopicVerifyBeforeForward(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
 	ctx := context.Background()
-	garbage := vtfPubsubMsg([]byte{0x01, 0x02}, false)
+	b1 := repeatedHash(0x01)
+	good := followerDecideGossip(t, setup, identity, 2, b1, []int{0, 1, 2})
+	short := followerDecideGossip(t, setup, identity, 3, repeatedHash(0x02), []int{0, 1}) // below quorum
 
-	// Gate off: unchanged.
+	// No member list: verified, nobody cut off.
 	chain0 := &followerChain{missing: map[types.Hash]bool{}}
-	f0, err := NewDecideFollower(newFollowerTestEngine(t, setup), chain0, noopFollowerP2P{}, identity)
+	p2p0 := mgDecideP2P{cut: make(chan peer.ID, 4)}
+	f0, err := NewDecideFollower(newFollowerTestEngine(t, setup), chain0, p2p0, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,8 +46,19 @@ func TestDecideTopicMemberGate(t *testing.T) {
 	if f0.gate.enabled() || mxGateEnabled.Get() != 0 {
 		t.Fatal("gate on with no member list")
 	}
-	if r := f0.decideTopicValidator()(ctx, "anyone", garbage); r != pubsub.ValidationReject {
-		t.Fatalf("gate off, garbage: %v, want reject (decoded)", r)
+	val0 := f0.decideTopicValidator()
+	for i := 0; i < 100; i++ {
+		if r := val0(ctx, "anyone", vtfPubsubMsg(short, false)); r != pubsub.ValidationIgnore {
+			t.Fatalf("no list, unverifiable Decide: %v, want ignore", r)
+		}
+	}
+	if r := val0(ctx, "anyone", vtfPubsubMsg(good, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("no list, valid Decide: %v, want accept", r)
+	}
+	select {
+	case pid := <-p2p0.cut:
+		t.Fatalf("no list: %s disconnected", pid)
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	chain := &followerChain{missing: map[types.Hash]bool{}}
@@ -52,43 +67,34 @@ func TestDecideTopicMemberGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.SetMemberGate(MemberGateConfig{Members: []peer.ID{"member"}, PeerRate: 10, PeerBurst: 20}, "self")
+	f.SetMemberGate(MemberGateConfig{Members: []peer.ID{"member"}}, "self")
 	if mxGateEnabled.Get() != 1 || mxGateMembers.Get() != 1 {
 		t.Fatal("gate gauges not set")
 	}
 	val := f.decideTopicValidator()
-	b1 := repeatedHash(0x01)
-	good := followerDecideGossip(t, setup, identity, 2, b1, []int{0, 1, 2})
 
-	// A non-member's Decide, valid or not, is Ignored before decode.
-	if r := val(ctx, "stranger", vtfPubsubMsg(good, false)); r != pubsub.ValidationIgnore {
-		t.Fatalf("non-member valid Decide: %v, want ignore", r)
-	}
-	if r := val(ctx, "stranger", garbage); r != pubsub.ValidationIgnore {
-		t.Fatalf("non-member garbage: %v, want ignore (before decode)", r)
-	}
-	// A member's valid Decide is accepted and committed.
+	// A non-member relaying a valid Decide: accepted and committed.
 	m := vtfPubsubMsg(good, false)
-	if r := val(ctx, "member", m); r != pubsub.ValidationAccept {
-		t.Fatalf("member's Decide: %v, want accept", r)
+	if r := val(ctx, "stranger", m); r != pubsub.ValidationAccept {
+		t.Fatalf("valid Decide via a non-member: %v, want accept", r)
 	}
-	if err := f.handleEnvelope(m.ValidatorData.(*H2V4Envelope)); err != nil {
-		t.Fatal(err)
-	}
+	f.commitDecide(m.ValidatorData.(*verifiedDecide).decide)
 	if len(chain.committed) != 1 || chain.committed[0] != b1 {
 		t.Fatalf("commits %v, want b1", chain.committed)
 	}
-	// Over its budget (depth 20) a member's input is Ignored before decode.
-	for i := 0; i < 19; i++ {
-		val(ctx, "member", garbage)
+	// A member relaying unverifiable Decides is only counted.
+	for i := 0; i < 100; i++ {
+		if r := val(ctx, "member", vtfPubsubMsg(short, false)); r != pubsub.ValidationIgnore {
+			t.Fatalf("member, unverifiable Decide: %v, want ignore", r)
+		}
 	}
-	if r := val(ctx, "member", garbage); r != pubsub.ValidationIgnore {
-		t.Fatalf("member over budget: %v, want ignore", r)
+	// A non-member is cut off at the failure past its budget.
+	garbage := vtfPubsubMsg([]byte{0x01, 0x02}, false)
+	for i := 0; i < int(gossipFailBurst); i++ {
+		val(ctx, "flooder", vtfPubsubMsg(short, false))
 	}
-	// A non-member flooding for over a second is disconnected.
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		val(ctx, "flooder", garbage)
+	if r := val(ctx, "flooder", garbage); r != pubsub.ValidationReject {
+		t.Fatalf("garbage: %v, want reject", r)
 	}
 	select {
 	case pid := <-p2p.cut:
@@ -96,6 +102,14 @@ func TestDecideTopicMemberGate(t *testing.T) {
 			t.Fatalf("disconnected %s, want flooder", pid)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("flooding non-member not disconnected")
+		t.Fatal("non-member past its failure budget not disconnected")
+	}
+	if r := val(ctx, "flooder", vtfPubsubMsg(good, false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("cut-off peer: %v, want ignore", r)
+	}
+	select {
+	case pid := <-p2p.cut:
+		t.Fatalf("%s disconnected, want only the flooder", pid)
+	case <-time.After(50 * time.Millisecond):
 	}
 }

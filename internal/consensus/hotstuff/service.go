@@ -665,6 +665,9 @@ type Service struct {
 	// refusals is the per-peer rate-limited log of refused inbound
 	// consensus messages (refusal_log.go).
 	refusals refusalLogger
+	// gossipVerify is the bounded verify-before-forward pool of the
+	// consensus topic validator (gossip_verify.go); nil checks inline.
+	gossipVerify *gossipVerifier
 	// ownLane is the reserved lane for own network outputs when the engine
 	// output channel is full (emit); drained by ownLaneLoop.
 	ownLane chan EngineOutput

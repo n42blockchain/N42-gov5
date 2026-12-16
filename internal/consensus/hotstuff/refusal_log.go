@@ -36,12 +36,13 @@ const (
 	refuseFields     = "fields"    // AM36 stateless field checks
 	refuseSignature  = "bad_signature"
 	refuseInvalid    = "invalid" // other verified refusals (embedded QC/TC)
+	refuseCutOff     = "cut_off" // gossip from a peer cut off for failed verifications
 )
 
 var refusalCounters = map[string]prometheus.Counter{}
 
 func init() {
-	for _, r := range []string{refuseNonMember, refuseOverBudget, refuseMalformed, refuseFields, refuseSignature, refuseInvalid} {
+	for _, r := range []string{refuseNonMember, refuseOverBudget, refuseMalformed, refuseFields, refuseSignature, refuseInvalid, refuseCutOff} {
 		refusalCounters[r] = prometheus.GetOrCreateCounter("hotstuff_inbound_refused_"+r+"_total", false)
 	}
 }

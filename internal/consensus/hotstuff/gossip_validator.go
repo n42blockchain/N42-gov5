@@ -48,7 +48,7 @@ type pubsubValidatorRegistrar interface {
 // registerTopicValidator registers val for topic when p exposes the pubsub
 // router. It returns the matching unregister function, or nil when nothing
 // was registered.
-func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func(), error) {
+func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx, opts ...pubsub.ValidatorOpt) (func(), error) {
 	r, ok := p.(pubsubValidatorRegistrar)
 	if !ok {
 		return nil, nil
@@ -57,7 +57,7 @@ func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func()
 	if ps == nil {
 		return nil, nil
 	}
-	if err := ps.RegisterTopicValidator(topic, val); err != nil {
+	if err := ps.RegisterTopicValidator(topic, val, opts...); err != nil {
 		return nil, err
 	}
 	return func() { _ = ps.UnregisterTopicValidator(topic) }, nil
@@ -319,42 +319,54 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 // late receives the stale messages still inside the late-message window.
 //
 // Verdicts:
+//   - Ignore: the delivering peer was cut off for failed verifications
+//     (gossip_verify.go) and its deny period runs, before decode;
 //   - Reject: does not decode (snappy, size cap, SSZ, unknown type), or a
 //     field is out of range (checkConsensusMsgFields), or a Proposal's
 //     justify QC is not below its view (checkConsensusMsgJustify);
-//   - Ignore: no engine yet (nothing to judge with); a stale message
-//     (classifyGossipAge), after a late one is queued for the engine;
-//   - Accept: everything else, including future views (the engine buffers
-//     or view-jumps on them) and every Decide / NewView. A message this node
-//     published itself is accepted once it decodes: it is judged against the
-//     view it names, not against the view this node has moved to since. An
-//     ordinary publish does not set m.Local (pubsub v0.18), so own messages
-//     are recognised by ReceivedFrom == this node's peer ID. Without that a
-//     Timeout that completed a TC locally -- moving the view before the async
-//     publish ran -- was dropped here as stale and never left the node.
+//   - Ignore: no engine or no validator set yet (nothing to judge with); a
+//     stale message (classifyGossipAge), after a late one is queued for the
+//     engine; a signature or certificate that does not verify
+//     (verifyGossipMsg); a message dropped unverified by the bounded
+//     verify pool;
+//   - Accept: everything that verifies, whoever relayed it, including
+//     future views (the engine buffers or view-jumps on them). A message
+//     this node published itself is accepted once it decodes, unverified
+//     and outside every budget: it is judged against the view it names,
+//     not against the view this node has moved to since. An ordinary
+//     publish does not set m.Local (pubsub v0.18), so own messages are
+//     recognised by ReceivedFrom == this node's peer ID. Without that a
+//     Timeout that completed a TC locally -- moving the view before the
+//     async publish ran -- was dropped here as stale and never left the
+//     node.
+//
+// Every Reject and every failed verification is counted against the
+// delivering peer (noteGossipFailure).
 func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan<- lateGossip) pubsub.ValidatorEx {
 	var self peer.ID
 	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
 		self = p.PeerID()
 	}
-	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.gossipVerify = newGossipVerifier(ctx, gossipVerifyWorkers, gossipVerifyPending)
+	return func(vctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		var rxAt time.Time
 		if contentionDiagEnabled {
 			rxAt = time.Now()
 		}
-		// Member gate, before decode: a non-member or an over-budget peer
-		// is Ignored (never Rejected: no score effect, no wire change).
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
-		if !own {
-			if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
-				s.noteGateRefusal(from, v, "gossip-validate")
-				return pubsub.ValidationIgnore
-			}
+		if !own && s.memberGate.isCut(from, time.Now()) {
+			s.refusals.note(from, refuseCutOff, "gossip-validate", nil)
+			return pubsub.ValidationIgnore
 		}
 		s.probeDecode("gossip")
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
 			s.noteDecodeFailure(from, stage, "gossip-validate", err)
+			s.noteGossipFailure(from, own)
 			return pubsub.ValidationReject
 		}
 		var ce *ConsensusEngine
@@ -364,13 +376,16 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		if ce == nil {
 			return pubsub.ValidationIgnore
 		}
-		if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
+		vs := ce.p1SetHint.Load()
+		if err := checkConsensusMsgFields(msg, vs); err != nil {
 			s.noteDecodeFailure(from, "fields", "gossip-validate", err)
+			s.noteGossipFailure(from, own)
 			return pubsub.ValidationReject
 		}
 		// AM36 item 5: a field failure like the others (Reject).
 		if err := checkConsensusMsgJustify(msg); err != nil {
 			s.noteDecodeFailure(from, "fields", "gossip-validate", err)
+			s.noteGossipFailure(from, own)
 			return pubsub.ValidationReject
 		}
 		// AM42 (amended, n42-52 review C2): rpc delivery never suppresses
@@ -393,38 +408,44 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			case gossipTooLate:
 				return pubsub.ValidationIgnore
 			}
-		}
-		// Relay budget (gate on): past it a relayed message still reaches
-		// the engine, through the late-message loop's ordinary entry
-		// point, but is not forwarded. Own messages are never budgeted.
-		if !own && !delivered && !s.memberGate.allowRelay(from, time.Now()) {
-			select {
-			case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
-			default:
+			// Verify before forward, against the profile-1 genesis set
+			// (set by InitEngine before Start), else the current set.
+			if vs == nil {
+				vs = ce.CurrentValidatorSet()
 			}
-			return pubsub.ValidationIgnore
+			if vs == nil {
+				return pubsub.ValidationIgnore
+			}
+			r, err := s.gossipVerify.verify(vctx, from, func() error {
+				// Cut off while it waited: no check spent on it.
+				if s.memberGate.isCut(from, time.Now()) {
+					return errGossipCutOff
+				}
+				return ce.verifyGossipMsg(msg, vs)
+			})
+			switch r {
+			case verifyDropped:
+				return pubsub.ValidationIgnore
+			case verifyFailed:
+				s.refusals.note(from, refuseSignature, "gossip-validate", err)
+				s.noteGossipFailure(from, false)
+				return pubsub.ValidationIgnore
+			}
 		}
 		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
 		return pubsub.ValidationAccept
 	}
 }
 
-// memberGateTopicValidator is the consensus topic validator on a chain
-// without the profile-1 validator: the member gate alone, Accept otherwise.
-func (s *Service) memberGateTopicValidator() pubsub.ValidatorEx {
-	var self peer.ID
-	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
-		self = p.PeerID()
+// noteGossipFailure counts a failed gossip message against the delivering
+// peer (never this node's own): a non-member past its failure budget is
+// cut off and its messages waiting for verification are dropped.
+func (s *Service) noteGossipFailure(from peer.ID, own bool) {
+	if own {
+		return
 	}
-	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
-		if m.Local || (self != "" && m.ReceivedFrom == self) {
-			return pubsub.ValidationAccept
-		}
-		if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
-			s.noteGateRefusal(from, v, "gossip-validate")
-			return pubsub.ValidationIgnore
-		}
-		return pubsub.ValidationAccept
+	if s.memberGate.noteGossipFailure(from, time.Now()) {
+		s.gossipVerify.purge(from)
 	}
 }
 
@@ -446,26 +467,16 @@ func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 }
 
 // registerConsensusTopicValidator installs the consensus topic validator on
-// profile-1 chains, and the member gate alone on other chains when the gate
-// is on. It returns the late-message channel (nil for the gate alone) and the
-// unregister function, both nil when no validator was registered (other
-// chains with the gate off, or a P2P layer without a pubsub router).
+// profile-1 chains. It returns the late-message channel and the unregister
+// function, both nil when no validator was registered (other chains, or a
+// P2P layer without a pubsub router).
 func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.NetworkEncoding) (chan lateGossip, func()) {
 	if s.engine == nil || !s.engine.chainConfig.IsProfile1() {
-		if s.memberGate.enabled() {
-			unregister, err := registerTopicValidator(s.p2p, topic, s.memberGateTopicValidator())
-			if err != nil {
-				log.Error("hotstuff: failed to register the member gate validator", "topic", topic, "err", err)
-				return nil, nil
-			}
-			// No late messages on this path: the loop only waits for
-			// the service to stop.
-			return nil, unregister
-		}
 		return nil, nil
 	}
 	late := make(chan lateGossip, lateGossipQueue)
-	unregister, err := registerTopicValidator(s.p2p, topic, s.consensusTopicValidator(enc, late))
+	unregister, err := registerTopicValidator(s.p2p, topic, s.consensusTopicValidator(enc, late),
+		pubsub.WithValidatorConcurrency(gossipValidateConcurrency))
 	if err != nil {
 		log.Error("hotstuff: failed to register consensus topic validator", "topic", topic, "err", err)
 		return nil, nil
@@ -476,21 +487,33 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 	return late, unregister
 }
 
+// verifiedDecide is what the Decide topic validator leaves in
+// pubsub.Message.ValidatorData: the envelope and its verified Decide.
+type verifiedDecide struct {
+	env    *H2V4Envelope
+	decide *Decide
+}
+
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.
 //
 // Verdicts:
-//   - Ignore: the member gate refuses the delivering peer (SetMemberGate),
-//     before decode;
+//   - Ignore: the delivering peer was cut off for failed verifications and
+//     its deny period runs, before decode;
 //   - Reject: the envelope or its payload does not decode, the payload is not
 //     a Decide, the Decide does not match its CommitQC, or a field is out of
 //     range;
 //   - Ignore: the envelope names another chain (the topic name carries no
-//     chain identity, so an honest member of another chain may publish on it);
-//   - Accept: everything else. The CommitQC is verified by the handler.
+//     chain identity, so an honest member of another chain may publish on
+//     it); the CommitQC does not verify or lacks a quorum; dropped
+//     unverified by the bounded verify pool;
+//   - Accept: a Decide whose CommitQC verifies, whoever relayed it.
+//
+// Rejects and failed verifications count against the delivering peer, as
+// on the consensus topic.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
-	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
-		// Member gate, before decode (a Decide's CommitQC costs a verify).
-		if !f.admitDecide(from) {
+	return func(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+		if f.gate.isCut(from, time.Now()) {
+			f.refusals.note(from, refuseCutOff, "decide", nil)
 			return pubsub.ValidationIgnore
 		}
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
@@ -498,19 +521,35 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			if errors.Is(err, errH2V4IdentityMismatch) {
 				return pubsub.ValidationIgnore
 			}
+			f.noteFailure(from, refuseMalformed, err)
 			return pubsub.ValidationReject
 		}
 		d, ok := env.Message.Payload.(*Decide)
-		if env.Message.Type != MsgDecide || !ok || d == nil {
-			return pubsub.ValidationReject
-		}
-		if d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
+		if env.Message.Type != MsgDecide || !ok || d == nil || d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
+			f.noteFailure(from, refuseFields, errors.New("not a Decide bound to its CommitQC"))
 			return pubsub.ValidationReject
 		}
 		if err := checkConsensusMsgFields(env.Message, f.set); err != nil {
+			f.noteFailure(from, refuseFields, err)
 			return pubsub.ValidationReject
 		}
-		m.ValidatorData = env
+		var decide *Decide
+		r, err := f.verify.verify(ctx, from, func() error {
+			if f.gate.isCut(from, time.Now()) {
+				return errGossipCutOff
+			}
+			var err error
+			decide, err = f.verifyEnvelope(env)
+			return err
+		})
+		switch r {
+		case verifyDropped:
+			return pubsub.ValidationIgnore
+		case verifyFailed:
+			f.noteFailure(from, refuseSignature, err)
+			return pubsub.ValidationIgnore
+		}
+		m.ValidatorData = &verifiedDecide{env: env, decide: decide}
 		return pubsub.ValidationAccept
 	}
 }

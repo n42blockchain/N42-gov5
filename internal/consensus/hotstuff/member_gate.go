@@ -8,39 +8,29 @@
 // the set is empty the gate is off and every check below admits everything,
 // as before.
 //
-// With the gate on, every consensus input is judged by its transport peer
-// (pubsub's propagation source, the stream's remote peer) BEFORE it is
-// decoded, on all three entry points: the consensus gossip topic validator,
-// the /hotstuff_direct (Rotor) stream and the AM42 consensus_msg stream.
+// Gossip (the consensus topic and the H2-v4 Decide topic) is not gated by
+// membership or rate: it is verified before it is forwarded, whoever relayed
+// it (gossip_verify.go). The member set there only decides who may be cut
+// off for failed verifications: a non-member past its failure budget is
+// disconnected and denied, a member is only counted.
 //
-//   - A non-member's input is ignored (gossip: ValidationIgnore, never
-//     Reject; streams: dropped / answered 0). Non-members still receive:
-//     nothing on the publish or forward side changes.
-//   - Every peer's gossip and /hotstuff_direct input is counted in a
-//     per-peer token bucket; over budget the input is ignored. A non-member
-//     that stays over its bucket for nonMemberStreak is disconnected and
-//     denied for the configured deny period; a member is disconnected only
-//     when it stays far over its budget (memberFarOverFactor times) for
+// The point-to-point streams -- /hotstuff_direct (Rotor) and the AM42
+// consensus_msg stream -- have no shared dedup cache, so they keep the gate:
+// every input is judged by its transport peer BEFORE it is decoded.
+//
+//   - A non-member's input is ignored (dropped / answered 0). Non-members
+//     still receive: nothing on the publish or forward side changes.
+//   - Every peer's /hotstuff_direct input is counted in a per-peer token
+//     bucket; over budget the input is ignored. A non-member that stays
+//     over its bucket for nonMemberStreak is disconnected and denied for
+//     the configured deny period; a member is disconnected only when it
+//     stays far over its budget (memberFarOverFactor times) for
 //     memberStreak, and is never denied, so a burst never costs a member
-//     its connection.
-//   - A relay budget bounds what this node accepts for forwarding: a global
-//     bucket, and within it a share per delivering peer (half the global),
-//     so one peer cannot use all of it. Over it a relayed message is still
-//     handed to the engine, but reported Ignore so pubsub does not forward
-//     it. Own publishes never pass through a budget, so relayed traffic
-//     cannot crowd them out of the per-peer outbound queues.
-//
-// Pubsub runs StrictNoSign / WithNoAuthor: a message names no author, so
-// the only identity a budget can be charged to is the delivering peer
-// (ReceivedFrom), which for relayed traffic is the relay, not the
-// publisher. The relay budget is therefore kept at or below half the
-// per-peer budget (enforced): whatever an honest member forwards, its own
-// messages included, stays inside the budget its neighbours give it, so a
-// Byzantine member flooding through an honest relay can never push that
-// relay over budget, let alone get it disconnected (4x for 10 s).
+//     its connection. A stream carries only what its sender sends itself,
+//     so this budget never charges a relay for others' traffic.
 //
 // Nothing on the wire changes: topics, protocols, encodings and pubsub
-// parameters are the same, and every refusal is Ignore.
+// parameters are the same, and every refusal is an Ignore.
 
 package hotstuff
 
@@ -57,21 +47,16 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-// Defaults for the member gate's budgets. The honest consensus rate is about
-// 3n+3 messages per view (one proposal, n Round-1 votes, a PrepareQC, n
-// commit votes, a Decide, and n timeouts in a bad view); a member in a full
-// mesh relays all of it. At n = 7 and 10 views/s (the fastest qs cadence)
-// that is ~240 msg/s; at chain-94 pacing it is ~25 msg/s. The relay default
-// is twice the fastest case and twenty times the chain-94 case; the
-// per-peer default is twice the relay budget (see the file comment); each
-// burst holds four seconds.
+// Defaults for the member gate's direct-stream budget. The honest consensus
+// rate is about 3n+3 messages per view (one proposal, n Round-1 votes, a
+// PrepareQC, n commit votes, a Decide, and n timeouts in a bad view). At
+// n = 7 and 10 views/s (the fastest qs cadence) that is ~240 msg/s over all
+// senders; at chain-94 pacing it is ~25 msg/s. One peer's direct input is a
+// fraction of it; the default is four times the whole, the burst four
+// seconds of it.
 const (
 	DefaultMemberGatePeerRate  = 1024.0
 	DefaultMemberGatePeerBurst = 4096.0
-	// The relay budget covers every peer together; one delivering peer may
-	// use at most relaySourceShare of it.
-	DefaultMemberGateRelayRate  = 512.0
-	DefaultMemberGateRelayBurst = 2048.0
 	// DefaultMemberGateDeny is how long a disconnected non-member is refused.
 	DefaultMemberGateDeny = 2 * time.Minute
 )
@@ -91,23 +76,15 @@ const (
 	// for gatePeerIdle are pruned.
 	gatePeerTableMax = 4096
 	gatePeerIdle     = time.Minute
-	// relaySourceShare: the fraction of the relay budget one delivering
-	// peer may use.
-	relaySourceShare = 0.5
-	// relayPeerRatio: the relay budget is at most this fraction of the
-	// per-peer budget.
-	relayPeerRatio = 0.5
 )
 
 // MemberGateConfig configures the consensus member gate. A zero rate, burst
 // or deny period takes its default.
 type MemberGateConfig struct {
-	Members    []peer.ID
-	PeerRate   float64
-	PeerBurst  float64
-	RelayRate  float64
-	RelayBurst float64
-	Deny       time.Duration
+	Members   []peer.ID
+	PeerRate  float64
+	PeerBurst float64
+	Deny      time.Duration
 }
 
 // ParseMemberPeers parses the operator's member list: each entry is a bare
@@ -185,7 +162,8 @@ func (b *tokenBucket) take(now time.Time, rate, burst float64) bool {
 
 type gatePeer struct {
 	bucket        tokenBucket
-	relay         tokenBucket // this peer's share of the relay budget
+	fail          tokenBucket // gossip verification failures
+	cutUntil      time.Time   // cut off for failed verifications until
 	streakStart   time.Time
 	lastRefused   time.Time
 	streakRefused float64
@@ -210,7 +188,6 @@ type memberGate struct {
 
 	mu    sync.Mutex
 	peers map[peer.ID]*gatePeer
-	relay tokenBucket
 
 	// disconnect is called (on its own goroutine) for a peer to cut off;
 	// deny is the deny period, zero for a member.
@@ -219,7 +196,8 @@ type memberGate struct {
 	nonMemberIgnored atomic.Uint64
 	overBudget       atomic.Uint64
 	disconnects      atomic.Uint64
-	relayLocalOnly   atomic.Uint64
+	failures         atomic.Uint64 // gossip verification failures
+	failureCuts      atomic.Uint64 // non-members cut for them
 }
 
 // newMemberGate returns the gate for cfg, or nil when cfg names no member
@@ -234,25 +212,8 @@ func newMemberGate(cfg MemberGateConfig, self peer.ID) *memberGate {
 	if cfg.PeerBurst <= 0 {
 		cfg.PeerBurst = DefaultMemberGatePeerBurst
 	}
-	if cfg.RelayRate <= 0 {
-		cfg.RelayRate = DefaultMemberGateRelayRate
-	}
-	if cfg.RelayBurst <= 0 {
-		cfg.RelayBurst = DefaultMemberGateRelayBurst
-	}
 	if cfg.Deny <= 0 {
 		cfg.Deny = DefaultMemberGateDeny
-	}
-	// Keep the relay budget inside the budget our neighbours give us.
-	if limit := cfg.PeerRate * relayPeerRatio; cfg.RelayRate > limit {
-		log.Warn("hotstuff: member gate relay rate above half the per-peer rate, lowered",
-			"relayRate", cfg.RelayRate, "peerRate", cfg.PeerRate, "now", limit)
-		cfg.RelayRate = limit
-	}
-	if limit := cfg.PeerBurst * relayPeerRatio; cfg.RelayBurst > limit {
-		log.Warn("hotstuff: member gate relay burst above half the per-peer burst, lowered",
-			"relayBurst", cfg.RelayBurst, "peerBurst", cfg.PeerBurst, "now", limit)
-		cfg.RelayBurst = limit
 	}
 	g := &memberGate{
 		members: make(map[peer.ID]struct{}, len(cfg.Members)),
@@ -310,14 +271,7 @@ func (g *memberGate) admit(from peer.ID, now time.Time) gateVerdict {
 	member := g.isMember(from)
 	var cut bool
 	g.mu.Lock()
-	p := g.peers[from]
-	if p == nil {
-		if len(g.peers) >= gatePeerTableMax {
-			g.pruneLocked(now)
-		}
-		p = &gatePeer{}
-		g.peers[from] = p
-	}
+	p := g.peerLocked(from, now)
 	ok := p.bucket.take(now, g.cfg.PeerRate, g.cfg.PeerBurst)
 	if !ok {
 		if p.streakStart.IsZero() || now.Sub(p.lastRefused) > streakGap {
@@ -339,7 +293,7 @@ func (g *memberGate) admit(from peer.ID, now time.Time) gateVerdict {
 	}
 	g.mu.Unlock()
 	if cut {
-		g.cut(from, member)
+		g.cut(from, member, "over its rate budget")
 	}
 	switch {
 	case !member:
@@ -354,46 +308,82 @@ func (g *memberGate) admit(from peer.ID, now time.Time) gateVerdict {
 	return gateAdmit
 }
 
-// allowRelay takes one token from from's share of the relay budget and one
-// from the global relay budget (true when the gate is off).
-func (g *memberGate) allowRelay(from peer.ID, now time.Time) bool {
-	if g == nil {
-		return true
+// peerLocked returns pid's entry, creating it. Caller holds g.mu.
+func (g *memberGate) peerLocked(pid peer.ID, now time.Time) *gatePeer {
+	p := g.peers[pid]
+	if p == nil {
+		if len(g.peers) >= gatePeerTableMax {
+			g.pruneLocked(now)
+		}
+		p = &gatePeer{}
+		g.peers[pid] = p
 	}
-	g.mu.Lock()
-	ok := true
-	if p := g.peers[from]; p != nil {
-		ok = p.relay.take(now, g.cfg.RelayRate*relaySourceShare, max(1, g.cfg.RelayBurst*relaySourceShare))
-	}
-	if ok {
-		ok = g.relay.take(now, g.cfg.RelayRate, g.cfg.RelayBurst)
-	}
-	g.mu.Unlock()
-	if !ok {
-		g.relayLocalOnly.Add(1)
-		mxGateRelayLocalOnly.Inc()
-	}
-	return ok
+	return p
 }
 
-func (g *memberGate) cut(pid peer.ID, member bool) {
+// noteGossipFailure counts one failed gossip verification (or an
+// undecodable / out-of-range message) against the delivering peer. A
+// non-member past its failure budget is cut off (disconnected and denied)
+// and true is returned; a member, and this node, are only counted.
+func (g *memberGate) noteGossipFailure(from peer.ID, now time.Time) bool {
+	if g == nil {
+		return false
+	}
+	g.failures.Add(1)
+	if g.isMember(from) {
+		return false
+	}
+	g.mu.Lock()
+	p := g.peerLocked(from, now)
+	cut := !p.fail.take(now, gossipFailRate, gossipFailBurst) && !now.Before(p.cutUntil)
+	if cut {
+		p.cutUntil = now.Add(g.cfg.Deny)
+	}
+	g.mu.Unlock()
+	if cut {
+		g.failureCuts.Add(1)
+		mxGossipFailureCuts.Inc()
+		g.cut(from, false, "past its gossip verification failure budget")
+	}
+	return cut
+}
+
+// isCut reports whether from was cut off for failed gossip verifications
+// and its deny period has not passed: its messages still queued in pubsub
+// are ignored without decode.
+func (g *memberGate) isCut(from peer.ID, now time.Time) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p := g.peers[from]
+	return p != nil && now.Before(p.cutUntil)
+}
+
+func (g *memberGate) cut(pid peer.ID, member bool, why string) {
 	g.disconnects.Add(1)
 	mxGateDisconnects.Inc()
 	deny := g.cfg.Deny
 	if member {
 		deny = 0
 	}
-	log.Warn("hotstuff: consensus peer over its rate budget, disconnecting",
+	log.Warn("hotstuff: consensus peer "+why+", disconnecting",
 		"peer", pid, "member", member, "deny", deny)
 	if g.disconnect != nil {
 		go g.disconnect(pid, deny)
 	}
 }
 
-// pruneLocked drops entries idle for gatePeerIdle. Caller holds g.mu.
+// pruneLocked drops entries idle for gatePeerIdle, keeping peers still cut
+// off. Caller holds g.mu.
 func (g *memberGate) pruneLocked(now time.Time) {
 	for id, p := range g.peers {
-		if now.Sub(p.bucket.last) >= gatePeerIdle {
+		last := p.bucket.last
+		if p.fail.last.After(last) {
+			last = p.fail.last
+		}
+		if now.Sub(last) >= gatePeerIdle && !now.Before(p.cutUntil) {
 			delete(g.peers, id)
 		}
 	}
@@ -423,7 +413,6 @@ func reportMemberGate(g *memberGate, profile1 bool) {
 	}
 	if g.enabled() {
 		log.Info("hotstuff: consensus member gate on", "members", g.memberCount(),
-			"peerRate", g.cfg.PeerRate, "peerBurst", g.cfg.PeerBurst,
-			"relayRate", g.cfg.RelayRate, "relayBurst", g.cfg.RelayBurst, "deny", g.cfg.Deny)
+			"peerRate", g.cfg.PeerRate, "peerBurst", g.cfg.PeerBurst, "deny", g.cfg.Deny)
 	}
 }
