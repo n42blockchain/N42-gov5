@@ -662,6 +662,9 @@ type Service struct {
 	// decodeProbe, when set (tests only), is called with the entry name
 	// right before an inbound consensus message is decoded.
 	decodeProbe func(entry string)
+	// refusals is the per-peer rate-limited log of refused inbound
+	// consensus messages (refusal_log.go).
+	refusals refusalLogger
 	// ownLane is the reserved lane for own network outputs when the engine
 	// output channel is full (emit); drained by ownLaneLoop.
 	ownLane chan EngineOutput
@@ -1680,13 +1683,13 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 	// Decompress snappy.
 	raw := &rawSSZMarshaler{}
 	if err := s.decodeConsensusGossip(enc, data, raw); err != nil {
-		s.noteDecodeFailure("gossip", via, err)
+		s.noteDecodeFailure(from, "gossip", via, err)
 		return nil
 	}
 
 	consensusMsg, err := DecodeConsensusMsg(raw.data)
 	if err != nil {
-		s.noteDecodeFailure("consensus", via, err)
+		s.noteDecodeFailure(from, "consensus", via, err)
 		return nil
 	}
 	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
@@ -1707,7 +1710,7 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 	// a malformed proposal is dropped here, before any use of it. The
 	// engine checks it again (processMessage, processProposal).
 	if err := checkConsensusMsgJustify(consensusMsg); err != nil {
-		s.noteDecodeFailure("fields", via, err)
+		s.noteDecodeFailure(from, "fields", via, err)
 		return err
 	}
 	ce := s.engine.Engine()
@@ -1737,19 +1740,37 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 		RxAt:       rxAt,
 		Via:        via,
 	}); err != nil {
-		log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
+		var sigErr *InvalidSignatureError
+		if errors.As(err, &sigErr) {
+			s.refusals.note(from, refuseSignature, via, err)
+		} else {
+			log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
+		}
 		return err
 	}
 	return nil
 }
 
-// noteDecodeFailure reports an inbound consensus message that did not
-// decode. Throttled: the first five, then every hundredth.
-func (s *Service) noteDecodeFailure(stage, via string, err error) {
-	n := s.decodeFailures.Add(1)
-	if n <= 5 || n%100 == 0 {
-		log.Warn("hotstuff: inbound consensus message failed to decode", "stage", stage, "via", via, "count", n, "err", err)
+// noteDecodeFailure reports an inbound consensus message from peer from
+// that did not decode (stage "gossip" or "consensus") or failed a field
+// check (stage "fields"): counted, and logged rate-limited per peer
+// (refusal_log.go), never one line per message.
+func (s *Service) noteDecodeFailure(from peer.ID, stage, via string, err error) {
+	s.decodeFailures.Add(1)
+	reason := refuseMalformed
+	if stage == "fields" {
+		reason = refuseFields
 	}
+	s.refusals.note(from, reason, via, err)
+}
+
+// noteGateRefusal logs a member gate refusal (rate-limited per peer).
+func (s *Service) noteGateRefusal(from peer.ID, v gateVerdict, via string) {
+	reason := refuseNonMember
+	if v == gateOverBudget {
+		reason = refuseOverBudget
+	}
+	s.refusals.note(from, reason, via, nil)
 }
 
 // messageSenderIndex extracts the originating validator index from a decoded
@@ -2543,7 +2564,8 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	}
 	// Member gate, before decode: a non-member or an over-budget peer is
 	// dropped (neither processed nor relayed).
-	if s.memberGate.admit(from, time.Now()) != gateAdmit {
+	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+		s.noteGateRefusal(from, v, "rotor")
 		return
 	}
 	// Process the message as if received via gossip.
@@ -2554,7 +2576,7 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	s.probeDecode("rotor")
 	msg, stage, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
 	if err != nil {
-		s.noteDecodeFailure(stage, "rotor", err)
+		s.noteDecodeFailure(from, stage, "rotor", err)
 		return
 	}
 	if err := s.processConsensusMsg(msg, from, tRx, tArrive, "rotor"); errors.Is(err, errConsensusField) {

@@ -316,6 +316,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// ignored (answer 0, "taken or ignored": no retry, no penalty) and
 	// uses no rate-limit entry.
 	if !s.memberGate.admitMember(from) {
+		s.noteGateRefusal(from, gateNonMember, "consensus-msg")
 		return consensusMsgTaken
 	}
 	// Rate limit by transport peer, before anything is validated. Bytes
@@ -338,7 +339,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		if errors.Is(err, errH2V4IdentityMismatch) {
 			return consensusMsgTaken // another chain: gossip ignores it too
 		}
-		s.noteDecodeFailure("consensus", "consensus-msg", err)
+		s.noteDecodeFailure(from, "consensus", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
 	if env.ChangesHash != (types.Hash{}) {
@@ -351,11 +352,11 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		p1 = ce.p1SetHint.Load()
 	}
 	if err := checkConsensusMsgStateless(msg, p1); err != nil {
-		s.noteDecodeFailure("fields", "consensus-msg", err)
+		s.noteDecodeFailure(from, "fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
 	if err := checkConsensusMsgCertViews(msg); err != nil {
-		s.noteDecodeFailure("fields", "consensus-msg", err)
+		s.noteDecodeFailure(from, "fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
 	timeout, ok := msg.Payload.(*TimeoutMessage)
@@ -366,7 +367,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// 1, as before the index check moved. Other kinds' signer index is
 	// never judged.
 	if !s.consensusMsgReady(ce) {
-		if isTimeout && s.consensusMsgSignerInvalid(msg, p1) {
+		if isTimeout && s.consensusMsgSignerInvalid(msg, p1, from) {
 			return consensusMsgInvalid
 		}
 		return consensusMsgRateLimited
@@ -387,11 +388,11 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// genesis set; elsewhere the BLS step below refuses a sender outside
 	// the current set (VerifyTimeoutSignature) and the engine bounds the
 	// HighQC width when it verifies it (checkQCAggregate).
-	if s.consensusMsgSignerInvalid(msg, p1) {
+	if s.consensusMsgSignerInvalid(msg, p1, from) {
 		return consensusMsgInvalid
 	}
 	if err := checkCert(p1, timeout.HighQC.View, len(timeout.HighQC.Signers), true); err != nil {
-		s.noteDecodeFailure("fields", "consensus-msg", err)
+		s.noteDecodeFailure(from, "fields", "consensus-msg", err)
 		return consensusMsgInvalid
 	}
 	// BLS verify before any state change, off the engine lock and bounded:
@@ -401,6 +402,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		return consensusMsgRateLimited
 	}
 	if !ok {
+		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
 	// The seen set (which makes a later gossip copy forward-only) is filled
@@ -437,9 +439,9 @@ func checkConsensusMsgCertViews(msg *ConsensusMsg) error {
 
 // consensusMsgSignerInvalid runs the signer-index check against set (the
 // profile-1 genesis set; nil: no check) and records a failure.
-func (s *Service) consensusMsgSignerInvalid(msg *ConsensusMsg, set *ValidatorSet) bool {
+func (s *Service) consensusMsgSignerInvalid(msg *ConsensusMsg, set *ValidatorSet, from peer.ID) bool {
 	if err := checkConsensusMsgSignerIndex(msg, set); err != nil {
-		s.noteDecodeFailure("fields", "consensus-msg", err)
+		s.noteDecodeFailure(from, "fields", "consensus-msg", err)
 		return true
 	}
 	return false
