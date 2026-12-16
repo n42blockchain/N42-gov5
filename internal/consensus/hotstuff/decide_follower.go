@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
@@ -44,6 +45,11 @@ type DecideFollower struct {
 	// tipSource and tipCatchUpTo drive the tip poll (follower_tip_poll.go).
 	tipSource    TipCommitQCSource
 	tipCatchUpTo func(hash types.Hash, number uint64)
+
+	// gate is the consensus member gate on the Decide topic (nil = off),
+	// refusals its rate-limited log; set before Start (SetMemberGate).
+	gate     *memberGate
+	refusals refusalLogger
 
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending
@@ -132,6 +138,46 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 	}, nil
 }
 
+// SetMemberGate gates the Decide topic like the member's consensus entry
+// points (member_gate.go): with a member list, a Decide delivered by a
+// non-member or by a peer over its budget is ignored before decode, and a
+// flooding peer is disconnected. A follower then takes Decides only from
+// the members it is connected to (it must have member peers). Empty list:
+// gate off. self is this node's peer id; call before Start.
+func (f *DecideFollower) SetMemberGate(cfg MemberGateConfig, self peer.ID) {
+	g := newMemberGate(cfg, self)
+	if g != nil {
+		g.disconnect = func(pid peer.ID, deny time.Duration) {
+			if d, ok := f.p2p.(peerDenier); ok && deny > 0 {
+				d.DenyPeerFor(pid, deny)
+			}
+			if d, ok := f.p2p.(peerDisconnector); ok {
+				_ = d.Disconnect(pid)
+			}
+		}
+	}
+	f.gate = g
+	mxGateEnabled.Set(0)
+	if g.enabled() {
+		mxGateEnabled.Set(1)
+		log.Info("hotstuff decide follower: member gate on", "members", g.memberCount())
+	}
+	mxGateMembers.Set(uint64(g.memberCount()))
+}
+
+// admitDecide is the gate check for one Decide delivered by from.
+func (f *DecideFollower) admitDecide(from peer.ID) bool {
+	if v := f.gate.admit(from, time.Now()); v != gateAdmit {
+		reason := refuseNonMember
+		if v == gateOverBudget {
+			reason = refuseOverBudget
+		}
+		f.refusals.note(from, reason, "decide", nil)
+		return false
+	}
+	return true
+}
+
 // Start subscribes to the H2-v4 Decide topic and runs the commit loop.
 func (f *DecideFollower) Start() error {
 	// AM36: validate, then forward. Registered before the subscription so
@@ -165,6 +211,9 @@ func (f *DecideFollower) Start() error {
 					log.Debug("hotstuff decide follower: message refused", "err", err)
 				}
 				continue
+			}
+			if !f.admitDecide(msg.ReceivedFrom) {
+				continue // no validator registered: the gate runs here
 			}
 			if err := f.HandleMessage(msg.Data); err != nil {
 				log.Debug("hotstuff decide follower: message refused", "err", err)

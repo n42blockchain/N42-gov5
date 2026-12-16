@@ -479,6 +479,8 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.
 //
 // Verdicts:
+//   - Ignore: the member gate refuses the delivering peer (SetMemberGate),
+//     before decode;
 //   - Reject: the envelope or its payload does not decode, the payload is not
 //     a Decide, the Decide does not match its CommitQC, or a field is out of
 //     range;
@@ -486,7 +488,11 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 //     chain identity, so an honest member of another chain may publish on it);
 //   - Accept: everything else. The CommitQC is verified by the handler.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
-	return func(_ context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+		// Member gate, before decode (a Decide's CommitQC costs a verify).
+		if !f.admitDecide(from) {
+			return pubsub.ValidationIgnore
+		}
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
 			if errors.Is(err, errH2V4IdentityMismatch) {
