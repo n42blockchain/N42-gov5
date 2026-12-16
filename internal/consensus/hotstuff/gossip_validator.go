@@ -345,13 +345,16 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		// Member gate, before decode: a non-member or an over-budget peer
 		// is Ignored (never Rejected: no score effect, no wire change).
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
-		if !own && s.memberGate.admit(from, time.Now()) != gateAdmit {
-			return pubsub.ValidationIgnore
+		if !own {
+			if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+				s.noteGateRefusal(from, v, "gossip-validate")
+				return pubsub.ValidationIgnore
+			}
 		}
 		s.probeDecode("gossip")
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
-			s.noteDecodeFailure(stage, "gossip-validate", err)
+			s.noteDecodeFailure(from, stage, "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
 		var ce *ConsensusEngine
@@ -362,12 +365,12 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			return pubsub.ValidationIgnore
 		}
 		if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
-			s.noteDecodeFailure("fields", "gossip-validate", err)
+			s.noteDecodeFailure(from, "fields", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
 		// AM36 item 5: a field failure like the others (Reject).
 		if err := checkConsensusMsgJustify(msg); err != nil {
-			s.noteDecodeFailure("fields", "gossip-validate", err)
+			s.noteDecodeFailure(from, "fields", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
 		// AM42 (amended, n42-52 review C2): rpc delivery never suppresses
@@ -417,7 +420,8 @@ func (s *Service) memberGateTopicValidator() pubsub.ValidatorEx {
 		if m.Local || (self != "" && m.ReceivedFrom == self) {
 			return pubsub.ValidationAccept
 		}
-		if s.memberGate.admit(from, time.Now()) != gateAdmit {
+		if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+			s.noteGateRefusal(from, v, "gossip-validate")
 			return pubsub.ValidationIgnore
 		}
 		return pubsub.ValidationAccept
