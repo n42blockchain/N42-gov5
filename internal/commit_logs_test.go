@@ -201,10 +201,11 @@ func TestCommitLogsUnreadableBlockCounted(t *testing.T) {
 	}
 }
 
-// A restart whose start-up repair pulls the committed head back (the
+// A restart whose start-up repair pulls the canonical head back (the
 // applied head A is below the stored committed head H) re-commits A+1..H
-// later. The announcer's floor is the post-repair head A, so each of
-// A+1..H gets exactly one event, ascending, when it is committed again.
+// later. The repair leaves the QC-backed committed-head marker at H (it has
+// no commit QC for A), so the announcer's floor stays H: A+1..H, announced
+// when first committed, are not announced again.
 func TestCommitLogsRestartAfterCanonicalPullBack(t *testing.T) {
 	topic := commitLogsTopicFor(t)
 	c := NewP1LogChainForTest(t)
@@ -234,7 +235,8 @@ func TestCommitLogsRestartAfterCanonicalPullBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Applied head A < committed head H: Start's alignment pulls the
-	// committed head back to A.
+	// canonical head back to A and leaves the QC-backed committed-head
+	// marker at H (it writes no marker without a commit QC).
 	if err := c.DB.Update(context.Background(), func(tx kv.RwTx) error {
 		return rawdb.WriteQMDBApplied(tx, uint64(a), c.Blocks[a-1].Hash())
 	}); err != nil {
@@ -242,8 +244,8 @@ func TestCommitLogsRestartAfterCanonicalPullBack(t *testing.T) {
 	}
 	c.Restart()
 	hash, num, ok := c.Chain.committedHeadForLogs()
-	if !ok || num != uint64(a) || hash != c.Blocks[a-1].Hash() {
-		t.Fatalf("after restart committed head %d %x (ok %v), want the applied head %d", num, hash, ok, a)
+	if !ok || num != uint64(h) || hash != tip.Hash() {
+		t.Fatalf("after restart committed head %d %x (ok %v), want the committed head %d", num, hash, ok, h)
 	}
 
 	ch := commitLogsSubscribe(t, 64)
@@ -261,5 +263,7 @@ func TestCommitLogsRestartAfterCanonicalPullBack(t *testing.T) {
 	if err := c.Chain.CommitToCanonical(tip.Hash()); err != nil {
 		t.Fatalf("re-commit block %d: %v", h, err)
 	}
-	wantAscending(t, commitLogsBlocks(ch, topic, 700*time.Millisecond), uint64(a+1), uint64(h))
+	if got := commitLogsBlocks(ch, topic, 700*time.Millisecond); len(got) != 0 {
+		t.Fatalf("re-commit of %d..%d announced blocks %v again", a+1, h, got)
+	}
 }
