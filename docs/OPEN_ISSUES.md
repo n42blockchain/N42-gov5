@@ -35,10 +35,29 @@ size (64 KiB), field ranges and justify only. The per-peer limiter `consensusMsg
 AM42 `consensus_msg` stream, not on gossip, and is absent at the pin (as are the future-buffer per-sender
 caps). One peer publishing fast enough can fill the subscription queue.
 
-No operator recovery step is issued: a restart of a stalled member is untested here. Done when: tests on main
-and on the pin show recover or stall for (1) one dropped `OutputBlockCommitted` while later commits continue,
-(2) a single-peer gossip flood, and (3) a restart on the same datadir reaching head and voting above its
-journal's last view; any stall gets a fix on main.
+Tested 2026-12-16 on main 402823c6 and the pin 3fc75ccb, default profile (tests only: branches
+`test/liveness-drop-commit` 2e3d9125a and `test/liveness-drop-commit-pin` 4442cc25f; 4 real engines and a real
+Service in wall time, the member's chain/sync modelled from blockchain.go and sync, chain and sync also tested for
+real in their own packages). Result, same on both: the member recovers by itself; a single-source flood degrades
+but does not stall; restart works.
+- Dropped `OutputBlockCommitted`: the canonical head passes the block 250 ms after the drop (body held) or 252 ms
+  (body fetched by hash). Body withheld 20 s: no Round-1 votes meanwhile; applied 5-7 ms after release.
+- On QMDB chains the early return cannot leave a permanent hole: the applied-lineage guard refuses to move the
+  canonical head past an unexecuted block, so `CurrentBlock()` (the canonical head) stays below the hole.
+- Hazard, non-QMDB HotStuff chains: the canonical head can pass a block that was stored but never executed, and
+  `CatchUpTo` and the 8 s tick stay silent until a higher target appears; range catch-up steps back and fills
+  the hole once the network moves on. Asserted as current behaviour in
+  `TestLivenessCatchUpToEarlyReturnLeavesHoleBelowCanonical`.
+- Single-source forged-gossip flood, 20 s (model of the 16384 subscription queue, not libp2p): the member keeps
+  voting but lags a median ~3 s (max 4.6 s), 3-4% of honest messages are dropped, nearly every view it leads
+  times out, and the network makes ~27% fewer blocks; back in step 2.8-4.5 s after the flood.
+- Restart on the same datadir from behind: network head reached in ~0.27 s, first vote in a view above the
+  journal's last view, no double vote.
+
+Still open before any operator restart line: the same body-withheld and restart-from-behind cases under
+Profile 1 with the pin's gates (Round-1 execution gate, durable commit vote, leader rejected after restart, vote
+journal checks). The default-profile engines sign commit votes for blocks the member has not executed; whether
+Profile 1 differs is untested.
 
 ## Retained empty QMDB account leaves: rule "retained_empty must be 0 at every export" (2026-12-14, backlog)
 
