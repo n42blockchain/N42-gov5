@@ -174,6 +174,12 @@ type ConsensusEngine struct {
 
 	// Output channel for actions requested from the outer node.
 	outputCh chan<- EngineOutput
+	// ownNetLane, when set, takes an own Broadcast / SendToValidator output
+	// that finds outputCh full (emit). The service drains it on its own
+	// goroutine, so a full output channel -- the serial output loop busy
+	// with a commit -- never loses an own proposal, vote or timeout.
+	// Atomic: the service installs it at Start, after the engine exists.
+	ownNetLane atomic.Pointer[chan EngineOutput]
 
 	// Block tracking
 	importedBlocks  map[types.Hash]bool
@@ -2155,13 +2161,41 @@ func (e *ConsensusEngine) emit(output EngineOutput) error {
 		return nil
 	default:
 	}
-	// Channel full — log and drop. Never sleep with engine lock held.
+	// Channel full. An own network output takes the reserved lane; it is
+	// never blocked on: emit runs under the engine lock.
+	if isOwnNetOutput(output.Type) {
+		if lane := e.ownNetLane.Load(); lane != nil {
+			select {
+			case *lane <- output:
+				mxOwnOutputReserved.Inc()
+				return nil
+			default:
+			}
+		}
+		mxOwnOutputDrops.Inc()
+	}
+	// Log and drop. Never sleep with engine lock held.
 	if isCriticalOutput(output.Type) {
 		log.Error("CRITICAL: consensus output channel full, dropping", "type", output.Type, "view", e.roundState.CurrentView())
 	}
 	mxOutputDrops.Inc()
 	log.Warn("consensus output dropped (channel full)", "type", output.Type, "view", e.roundState.CurrentView())
 	return ErrOutputChannelClosed
+}
+
+// isOwnNetOutput: an output that puts this node's own message on the wire.
+func isOwnNetOutput(t EngineOutputType) bool {
+	return t == OutputBroadcast || t == OutputSendToValidator
+}
+
+// SetOwnNetLane installs the reserved lane for own network outputs (nil
+// removes it).
+func (e *ConsensusEngine) SetOwnNetLane(lane chan EngineOutput) {
+	if lane == nil {
+		e.ownNetLane.Store(nil)
+		return
+	}
+	e.ownNetLane.Store(&lane)
 }
 
 func isCriticalOutput(t EngineOutputType) bool {

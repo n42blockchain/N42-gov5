@@ -36,6 +36,12 @@ var (
 	metricN42Equivocations   = prometheus.GetOrCreateCounter("n42_equivocations_total", false)
 
 	mxOutputDrops             = prometheus.GetOrCreateCounter("hotstuff_output_drops", false)
+	// Own Broadcast / SendToValidator outputs lost because the output
+	// channel and the reserved network lane were both full (emit).
+	mxOwnOutputDrops = prometheus.GetOrCreateCounter("hotstuff_own_output_drops_total", false)
+	// Own network outputs that took the reserved lane (output channel full).
+	mxOwnOutputReserved = prometheus.GetOrCreateCounter("hotstuff_own_output_reserved_total", false)
+
 	// Consensus member gate (member_gate.go). enabled and members are
 	// gauges, so a node running ungated by omission is visible.
 	mxGateEnabled          = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_enabled", true)

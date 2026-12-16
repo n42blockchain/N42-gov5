@@ -662,6 +662,9 @@ type Service struct {
 	// decodeProbe, when set (tests only), is called with the entry name
 	// right before an inbound consensus message is decoded.
 	decodeProbe func(entry string)
+	// ownLane is the reserved lane for own network outputs when the engine
+	// output channel is full (emit); drained by ownLaneLoop.
+	ownLane chan EngineOutput
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -907,7 +910,12 @@ func (s *Service) Start() error {
 	// Consensus member gate: gauges, and the ungated warning on profile 1.
 	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
 
-	s.wg.Add(3)
+	// Reserved lane for own network outputs (engine.emit).
+	s.ownLane = make(chan EngineOutput, ownLaneDepth)
+	s.engine.Engine().SetOwnNetLane(s.ownLane)
+
+	s.wg.Add(4)
+	go s.ownLaneLoop()
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
@@ -960,6 +968,25 @@ func (s *Service) produceForStartView() {
 	view := ce.CurrentView()
 	log.Info("hotstuff: leading the start view, building", "view", uint64(view))
 	s.triggerBlockProduction(view, ce.LockedQC().BlockHash)
+}
+
+// ownLaneDepth is the reserved lane's depth: far more own messages than a
+// node emits in many views.
+const ownLaneDepth = 1024
+
+// ownLaneLoop dispatches own network outputs that found the engine output
+// channel full. handleOutput only starts the publish goroutine for these,
+// so this loop never waits behind the serial output loop's heavy work.
+func (s *Service) ownLaneLoop() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case output := <-s.ownLane:
+			s.handleOutput(output, time.Time{})
+		}
+	}
 }
 
 // processOutputs reads EngineOutput actions and dispatches them.
