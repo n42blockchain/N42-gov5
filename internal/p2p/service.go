@@ -57,6 +57,9 @@ type Service struct {
 	handshakeReady chan struct{}
 	handshakeOnce  sync.Once
 	protectedPeers map[peer.ID]struct{}
+	// deniedPeers maps a peer id to the time its local deny ends
+	// (DenyPeerFor); the gater refuses it until then.
+	deniedPeers sync.Map
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map
@@ -361,6 +364,30 @@ func (s *Service) PeerID() peer.ID {
 // Disconnect from a peer.
 func (s *Service) Disconnect(pid peer.ID) error {
 	return s.host.Network().ClosePeer(pid)
+}
+
+// DenyPeerFor refuses every connection with pid, in either direction, for
+// d. Local only: nothing is sent to the peer. A protected (static) peer is
+// denied too; the caller decides who to deny.
+func (s *Service) DenyPeerFor(pid peer.ID, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.deniedPeers.Store(pid, time.Now().Add(d))
+}
+
+// isDenied reports whether pid is inside a DenyPeerFor period, dropping an
+// expired entry.
+func (s *Service) isDenied(pid peer.ID) bool {
+	v, ok := s.deniedPeers.Load(pid)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(v.(time.Time)) {
+		return true
+	}
+	s.deniedPeers.CompareAndDelete(pid, v)
+	return false
 }
 
 // Connect to a specific peer.
