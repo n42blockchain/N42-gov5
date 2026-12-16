@@ -392,9 +392,24 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 	if job == nil {
 		writeTag = "blockWriteSync"
 	}
+	// The live QMDB tree's cold reader and leaf store still point at the
+	// import's read tx, which evmRecord rolled back before this write.
+	// FlushTo's dead-row reclaim may read leaf blobs and entry rows through
+	// them (a sealed twig whose blob this tree has not seen), and through a
+	// finished tx every read fails: the twig is taken for blob-less and its
+	// dead rows are kept, with a warning per twig per flush. Point both at
+	// THIS write tx for a write on the import goroutine (main a889f8893).
+	// The ordered writer (job != nil) never touches the tree: its rows were
+	// captured at the hand-off. Not detached afterwards: the tree keeps a
+	// finished tx exactly as it did before this change, and the next import
+	// re-points it.
+	liveQMDBWrite := job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil
 	if err := bc.ChainDB.Update(kv.WithRwTag(writeCtx, writeTag), func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		job.mark(lwpBody)
+		if liveQMDBWrite {
+			bc.qmdbRootComputer.SetCold(tx)
+		}
 		if d, ok := tx.(interface {
 			RwBeginBehind() (time.Duration, string)
 			RwWaitHolder() string
