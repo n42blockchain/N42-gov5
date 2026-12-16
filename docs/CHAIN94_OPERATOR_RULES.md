@@ -216,7 +216,8 @@ of the bundle that is used.
 
 Basis: the exporter reads the pivot (the QMDB applied head) and the canonical chain in different read
 transactions while node0 runs; on a live gov5 follower (cell 4391, 1 block/s) one export failed this way and
-the retry passed. Same code on the pin 3fc75ccb (internal/snapshotjoin/anchor.go:286). Fail-closed: the tool
+the retry passed. Seen once in 47 live exports (0/20 with the pin tool, 0/20 with the main tool, 4 s apart), shortly
+after the node had started: let node0 commit a few blocks before exporting. Same code on the pin 3fc75ccb (internal/snapshotjoin/anchor.go:286). Fail-closed: the tool
 stages under `<ROOT>/bundle/.stage-*` and removes the stage on error (pin export.go:60, :72), so the bundle
 directory is left empty; the frozen launcher creates it before running the tool (gov5-n7-launcher.sh:203)
 and refuses an existing one (:202), hence the `rmdir`. Fix (one read snapshot) is queued for main, not the pin.
