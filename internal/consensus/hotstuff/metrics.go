@@ -50,6 +50,7 @@ var (
 	mxGateOverBudget       = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_over_budget_total", false)
 	mxGateDisconnects      = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_disconnects_total", false)
 	mxGateRelayLocalOnly   = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_relay_local_only_total", false)
+	mxRotorForwardRefused  = prometheus.GetOrCreateCounter("hotstuff_rotor_forward_unverified_total", false)
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks

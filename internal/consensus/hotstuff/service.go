@@ -2568,10 +2568,36 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	myIndex := ce.MyIndex()
 
 	if s.rotor.IsRelay(view, vs, leader, myIndex) {
+		// Verify before forward: only a proposal whose proposer signature
+		// verifies is relayed. A forged one is processed (and refused) by
+		// the engine above, but never re-sent.
+		if !rotorForwardable(ce, vs, msg) {
+			mxRotorForwardRefused.Inc()
+			return
+		}
 		ds := &serviceSender{sender: sender}
 		s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
 			ds, s.rpcTopic, data)
 	}
+}
+
+// rotorForwardable reports whether a Rotor relay may forward msg: a
+// Proposal whose BLS signature verifies under its named proposer's key in
+// vs. Leadership is left to the engine (rotate-on-timeout moves it). Rotor
+// relays proposals only; any other kind is not forwarded.
+func rotorForwardable(ce *ConsensusEngine, vs *ValidatorSet, msg *ConsensusMsg) bool {
+	if msg == nil || msg.Type != MsgProposal || vs == nil {
+		return false
+	}
+	p, ok := msg.Payload.(*Proposal)
+	if !ok || p == nil {
+		return false
+	}
+	pk, err := vs.GetPublicKey(p.Proposer)
+	if err != nil {
+		return false
+	}
+	return VerifyBLSSignature(p.Signature, pk, ce.proposalSigningMessage(p.View, p.BlockHash))
 }
 
 // Rotor returns the service's Rotor instance for external configuration.
