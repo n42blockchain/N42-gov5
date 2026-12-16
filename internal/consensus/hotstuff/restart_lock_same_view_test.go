@@ -217,6 +217,95 @@ func TestMergeLockedQCSameViewNeedsVerifiedCommittedQC(t *testing.T) {
 	}
 }
 
+// svRecordCommitVoted is svRecord with a journalled commit vote at v-2 for
+// the lock's block: the honest record of a node that commit-voted the old
+// block before the restart replaced its lock.
+func svRecordCommitVoted(v ViewNumber, lock, c QuorumCertificate) ConsensusState {
+	st := svRecord(v, lock, c)
+	st.LastCommitVotedView, st.LastCommitVotedHash = lock.View, lock.BlockHash
+	return st
+}
+
+// A same-view replacement over a record whose commit vote names the old
+// block journals lock = C(B') next to commit vote (v, B). The restart lock
+// guard refuses that record at the next start, on purpose (see
+// restart_lock_guard.go): the member stays down and is rebuilt by sync.
+func TestRestartLockSameViewReplaceThenGuardRefusesNextStart(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		for _, separate := range []bool{false, true} {
+			name := mode + "/chaindata"
+			if separate {
+				name = mode + "/separate"
+			}
+			t.Run(name, func(t *testing.T) {
+				lock := am48QC(t, setup, mode, v-2, lgB10x)
+				c := zzCommitQC(t, setup, mode, v-2, lgB10)
+				db, path := lgStores(t, setup, mode, separate)
+				st := svRecordCommitVoted(v, lock, c)
+				lgReplace(t, db, st)
+				if separate {
+					lgReplaceVoteStore(t, path, st)
+				}
+				replaced := metricLockReplacedSameView.Get()
+				n, err := am48TryStart(t, setup, mode, db, path)
+				if err != nil {
+					t.Fatalf("first start refused: %v", err)
+				}
+				if got := metricLockReplacedSameView.Get(); got != replaced+1 {
+					t.Fatalf("same-view counter %d, want %d", got, replaced+1)
+				}
+				if got := lgLock(t, n.e); !rsSameQC(got, c) {
+					t.Fatalf("lock block %x, want C block %x", got.BlockHash, c.BlockHash)
+				}
+				rec := am48LoadRecord(t, db)
+				if !rsSameQC(rec.LockedQC, c) || rec.LastCommitVotedView != v-2 || rec.LastCommitVotedHash != lgB10x {
+					t.Fatalf("journalled lock block %x, commit vote %d/%x; want C next to the old commit vote",
+						rec.LockedQC.BlockHash, rec.LastCommitVotedView, rec.LastCommitVotedHash)
+				}
+				n.crash()
+				_, err = am48TryStart(t, setup, mode, db, path)
+				lgRefused(t, err, c, v-2)
+			})
+		}
+	}
+}
+
+// The torn-journal case of the replacement over a commit-voted record: one
+// store holds lock = C(B') with commit vote (v, B), the other the old
+// record. The vote store merge keeps lock = C, so the guard refuses the
+// next start in either direction.
+func TestRestartLockSameViewTornJournalCommitVotedRefused(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		for _, voteStoreHasC := range []bool{true, false} {
+			name := mode + "/chaindata-has-C"
+			if voteStoreHasC {
+				name = mode + "/votestore-has-C"
+			}
+			t.Run(name, func(t *testing.T) {
+				lock := am48QC(t, setup, mode, v-2, lgB10x)
+				c := zzCommitQC(t, setup, mode, v-2, lgB10)
+				db, path := lgStores(t, setup, mode, true)
+				oldRec := svRecordCommitVoted(v, lock, c)
+				newRec := oldRec
+				newRec.LockedQC = c
+				if voteStoreHasC {
+					lgReplaceVoteStore(t, path, newRec)
+					lgReplace(t, db, oldRec)
+				} else {
+					lgReplaceVoteStore(t, path, oldRec)
+					lgReplace(t, db, newRec)
+				}
+				_, err := am48TryStart(t, setup, mode, db, path)
+				lgRefused(t, err, c, v-2)
+			})
+		}
+	}
+}
+
 // A Round-1/Prepare QC in the committed-QC field is not C, even when it
 // verifies in its own domain: it neither replaces a same-view lock nor
 // raises a lower one (Q1 of the follow-up review).
