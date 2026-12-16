@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -212,6 +213,45 @@ func TestMergeLockedQCSameViewNeedsVerifiedCommittedQC(t *testing.T) {
 		}
 		if !sameQC(&m.LockedQC, &c) {
 			t.Fatalf("merged lock block %x, want the committed QC", m.LockedQC.BlockHash)
+		}
+	}
+}
+
+// A Round-1/Prepare QC in the committed-QC field is not C, even when it
+// verifies in its own domain: it neither replaces a same-view lock nor
+// raises a lower one (Q1 of the follow-up review).
+func TestRestartPrepareDomainQCIsNotCommitted(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		for _, lockView := range []ViewNumber{v - 2, v - 3} {
+			t.Run(fmt.Sprintf("%s/lock%d", mode, v-lockView), func(t *testing.T) {
+				lockHash := lgB10x
+				if lockView == v-3 {
+					lockHash = lgB9
+				}
+				lock := am48QC(t, setup, mode, lockView, lockHash)
+				prep := am48QC(t, setup, mode, v-2, lgB10)
+				db, path := lgStores(t, setup, mode, false)
+				lgReplace(t, db, svRecord(v, lock, prep))
+				replaced, raised := metricLockReplacedSameView.Get(), metricLockRaisedToCommitted.Get()
+				n, err := am48TryStart(t, setup, mode, db, path)
+				if err != nil {
+					t.Fatalf("start refused: %v", err)
+				}
+				if got := lgLock(t, n.e); !rsSameQC(got, lock) {
+					t.Fatalf("lock view %d block %x, want the record's lock", got.View, got.BlockHash)
+				}
+				if metricLockReplacedSameView.Get() != replaced || metricLockRaisedToCommitted.Get() != raised {
+					t.Fatal("a Prepare QC in the committed-QC field moved a lock counter")
+				}
+				n.e.mu.Lock()
+				installed := n.e.roundState.LastCommittedQC().Clone()
+				n.e.mu.Unlock()
+				if rsSameQC(installed, prep) {
+					t.Fatal("a Prepare QC was installed as the committed QC")
+				}
+			})
 		}
 	}
 }
