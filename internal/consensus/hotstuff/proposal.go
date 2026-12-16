@@ -229,6 +229,14 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		metricProductionRefused("voted_other_block", "propose").Inc()
 		return nil
 	}
+	// Committed-head vote rule: the proposal is the leader's Round-1
+	// commitment, so its block must extend this node's committed head. A
+	// refuse or a wait drops it before anything is journalled or signed.
+	if !e.committedHeadAllowsOwn(view, blockHash, e.roundState.LockedQC().BlockHash, "propose") {
+		log.Warn("hotstuff: sealed block dropped — it does not (yet) extend this node's committed head",
+			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
 		return voteOrderAbstain(err)
 	}
@@ -906,9 +914,11 @@ func (e *ConsensusEngine) onBlockChecked(blockHash types.Hash, parentHash types.
 	}
 	if parentHash != (types.Hash{}) {
 		e.importedParents[blockHash] = parentHash // the extends-check reads it
+		e.recordCommittedHeadParent(blockHash, parentHash)
 	}
 	_, err := e.tryDeferredVote(e.roundState.CurrentView())
 	e.castHeldCommitVoteIfAttested(blockHash, "checked")
+	e.retryCommittedHeadWaits("checked")
 	return err
 }
 
@@ -937,7 +947,9 @@ func (e *ConsensusEngine) onBlockHeaderKnown(blockHash, parentHash types.Hash, _
 		e.headerKnownFIFO = append(e.headerKnownFIFO, blockHash)
 	}
 	e.importedParents[blockHash] = parentHash
+	e.recordCommittedHeadParent(blockHash, parentHash)
 	_, err := e.tryHeaderVote(e.roundState.CurrentView())
+	e.retryCommittedHeadWaits("header")
 	return err
 }
 
@@ -1040,6 +1052,21 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// deferredAttested true), so extendsJustify can resolve for real instead
 	// of failing open; refuse the commit vote if it does not extend its own
 	// JustifyQC block (recorded from this view's Proposal).
+	// Committed-head vote rule (committed_head_rule.go): a block that
+	// conflicts with this node's committed head gets no commit vote; one
+	// whose ancestry is not resolved yet is held and re-checked.
+	if e.isMember() {
+		switch e.committedHeadVerdict(view, pqc.BlockHash, "commit") {
+		case headRefuse:
+			// The PrepareQC was verified above; it still raises the lock
+			// (AM38 item 1). No vote.
+			_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-committed-head-refused", carrierView: pqc.View})
+			return nil
+		case headWait:
+			e.holdCommittedHeadCommit(pqc)
+			return nil
+		}
+	}
 	if !e.extendsJustifyRound2(view, pqc.BlockHash) {
 		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block",
 			"view", view, "blockHash", pqc.BlockHash)
@@ -1204,7 +1231,13 @@ func (e *ConsensusEngine) rememberImportedAt(h types.Hash, parent types.Hash, pr
 // zero (genesis) justify still passes.
 // Profile 1 has no fail-open for the genesis justify: the block's parent must
 // be the genesis block (profile1ExtendsGenesis).
+//
+// Every Round-1 path also requires the block to extend this node's
+// committed head (committed_head_rule.go); a wait verdict arms the re-check.
 func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) bool {
+	if !e.committedHeadAllowsPrepare(view, blockHash) {
+		return false
+	}
 	return e.extendsJustifyRule(view, blockHash, true)
 }
 
@@ -1334,6 +1367,10 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 // prepare vote but, on profile 1, never the commit vote (AM35).
 func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash, prePersist bool) error {
 	e.rememberImportedAt(blockHash, parentHash, prePersist)
+	e.recordCommittedHeadParent(blockHash, parentHash)
+	// An import can resolve a waiting vote's ancestry; re-check after this
+	// event's own work (committed_head_rule.go).
+	defer e.retryCommittedHeadWaits("import")
 
 	// Baby Raptr DA verification: compare the proposal's TxRootHash with
 	// the actual transaction root computed during block import.

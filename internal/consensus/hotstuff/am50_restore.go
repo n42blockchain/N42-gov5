@@ -189,6 +189,10 @@ type restartPlan struct {
 	// another block, so the lock is set to C (the restart form of
 	// RoundState.Commit raising the lock).
 	lockFromCommitted bool
+	// committedVerified: C verified against its exact set. Its block is a
+	// floor under the chain's committed-head marker for the vote rule
+	// (committed_head_rule.go, condition 7).
+	committedVerified bool
 }
 
 // PlanRestart is planRestartLocked under the engine lock.
@@ -296,6 +300,7 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 			verifiedC = true
 		}
 	}
+	plan.committedVerified = verifiedC
 	if verifiedC && committed.View > lock.View {
 		// Review R3 (lock guard review, 2026-12-14): a lock below this
 		// node's own verified committed QC is outside the protocol
@@ -339,6 +344,10 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 // Caller must hold e.mu.
 func (e *ConsensusEngine) applyRestartPlanLocked(plan restartPlan) {
 	e.lockMark, e.commitMark = restoreMark{}, restoreMark{}
+	if plan.committedVerified && !plan.commitMark.isSet() {
+		// The marker may have been lowered at startup (condition 7).
+		e.noteRestartCommitted(e.roundState.LastCommittedQC())
+	}
 	if plan.lockMark.names(e.roundState.LockedQC()) {
 		e.lockMark = plan.lockMark
 	}
