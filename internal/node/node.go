@@ -45,6 +45,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/gofrs/flock"
 	"github.com/holiman/uint256"
+	"github.com/libp2p/go-libp2p/core/peer"
 	pkgerrors "github.com/pkg/errors"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/zap"
@@ -1848,6 +1849,25 @@ func (n *Node) authorizeMiningEngine(etherbase types.Address) error {
 // engine (no validator key) follow the committed chain: without it the node
 // imports and executes every block but its canonical head, moved only by a
 // HotStuff commit, never leaves genesis. No-op on other chains and engines.
+// setValidatorConnectionAllowlist turns on the Profile-1 validator
+// connection allowlist (internal/p2p/allowlist.go): the consensus members,
+// the --p2p.allow-peers relays and followers, and (added by the p2p layer)
+// the static peers and relay node. It runs before the p2p service starts.
+func (n *Node) setValidatorConnectionAllowlist(members []peer.ID) error {
+	extra, err := p2p.ParsePeerIDs(n.config.P2PCfg.AllowPeers)
+	if err != nil {
+		return fmt.Errorf("configure p2p allow-peers: %w", err)
+	}
+	al, ok := n.p2p.(interface {
+		SetConnectionAllowlist(members, extra []peer.ID)
+	})
+	if !ok {
+		return errors.New("p2p layer has no connection allowlist")
+	}
+	al.SetConnectionAllowlist(members, extra)
+	return nil
+}
+
 func (n *Node) startHotStuffDecideFollower() error {
 	hs, ok := resolveHotStuffEngine(n.engine)
 	if !ok || hs.Engine() != nil || !n.config.ChainCfg.IsProfile1() || n.p2p == nil {
@@ -2109,6 +2129,11 @@ func (n *Node) Start() error {
 			PeerBurst: n.config.NodeCfg.ConsensusPeerBurst,
 			Deny:      n.config.NodeCfg.ConsensusNonMemberDeny,
 		})
+		if n.config.ChainCfg.IsProfile1() {
+			if err := n.setValidatorConnectionAllowlist(members); err != nil {
+				return err
+			}
+		}
 		svc.SetBlockProducer(n.miner)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
