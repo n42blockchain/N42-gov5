@@ -118,6 +118,15 @@ Relation to R2: a rebuilt member can be leader above its floor before it has see
 are then rejected because its lock is low. That costs liveness only, and R2's remedy applies: wait for
 the next commit by another leader. Do not restart it and do not lower its floor.
 
+Addendum, p2p identity (DRAFT, for the version that carries the connection allowlist, phase 1 of the
+gossip-flood fix, branch `feat/p1-allowlist-min`): the p2p identity key is part of what a rebuild keeps or
+re-registers. The other members list each validator by its peer id (`--consensus.member-peers`); a rebuilt
+validator with a new key is refused by all of them and reaches nobody. Keep the key file (the default key
+path under `--p2p.static-id`, or the `--p2p.priv-key` file) across the rebuild, or record the new peer id
+(the start line `p2p: this validator's peer id`) and update every other member's list before the start.
+gov5 refuses to start a Profile-1 validator with a non-empty list unless the identity is fixed
+(`--p2p.static-id` or `--p2p.priv-key`).
+
 ## R6. CPU affinity of every member (2026-12-15, perf coordinator ruling, all three clients)
 
 Every n7 member process runs with a CPU affinity that excludes CPUs 99 and 227. Those two CPUs are one
@@ -154,6 +163,37 @@ Reason: with the n7 genesis carrying no peer-id bindings, a member accepts conse
 connected peer. On n42-26's pin one peer filled the inbound queue with future proposals in about 1 s and
 displaced an honest message. gov5 gossip is likewise enqueued before signature and validator checks, and
 the pin has no per-peer limiter (docs/OPEN_ISSUES.md, "Inbound queues drop ...").
+
+Pre-go check for the version that carries the connection allowlist (DRAFT, phase 1 of the gossip-flood
+fix, RULING-flood-phase1-connection-allowlist-2026-12-16; branch `feat/p1-allowlist-min`):
+
+- [ ] **Lists recorded and non-empty on every member.** For each member, `--consensus.member-peers` (the
+      other members' peer ids, preferably as `<validator index>=<peer id>`) and `--p2p.allow-peers` (that
+      operator's own relays and followers) are recorded before the go, and neither the member's start
+      line nor its log shows `runs WITHOUT a connection allowlist`. A member with an empty list starts
+      without the allowlist and logs that ERROR line every minute.
+- [ ] **Every member is also a `--p2p.peer`.** With the allowlist on, discovery is off and a node dials
+      only its `--p2p.peer` static peers; `--consensus.member-peers` gives identities, never addresses (a
+      multiaddr in an entry is read for its peer id only). Each member's `--p2p.peer` names every other
+      member's address, and its start log has neither `consensus members with no dial address` nor
+      `connection allowlist on but no members listed`.
+- [ ] Every member's log is free of `configured consensus member not connected` and of
+      `consensus member list names fewer peers` once all members are up.
+
+Known behaviours of that version (not faults):
+
+- **Member disconnect rule.** A member sending on the Rotor direct stream (`/hotstuff_direct`) above its
+  budget (`--consensus.peer-rate` 1024 msg/s, `--consensus.peer-burst` 4096) is refused the excess; if it
+  keeps offering about 4096 msg/s or more (refusals at least 3x the rate, under 250 ms apart) for 10 s,
+  it is disconnected, never denied: the static-peer watch redials it, and its gossip is lost until then.
+  No honest catch-up or view change reaches that rate.
+- **A listed relay is not a member.** A peer on `--p2p.allow-peers` (a relay, a follower) that floods the
+  direct stream for 1 s is disconnected and denied for `--consensus.nonmember-deny` (default 2 min); it
+  reconnects after that.
+- **Engine WARN lines are rate-limited on every chain.** Each engine refusal WARN text is logged at most once
+  per 10 s, and `timeout received` once per sender per second. Do not time events from these lines.
+- R7 stays in force until every validator runs this version and its lists are recorded. Opening any
+  consensus port to the public network needs a separate ruling after that.
 
 ## R8. A member whose execution head is stuck (2026-12-16, perf coordinator ruling, gov5)
 

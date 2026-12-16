@@ -656,6 +656,20 @@ type Service struct {
 	p2p                           P2PPublisher
 	db                            kv.RwDB
 
+	// memberGate is the consensus member gate on the direct streams
+	// (member_gate.go); nil = off. Set before Start (SetMemberGate) and read
+	// without a lock after.
+	memberGate *memberGate
+	// decodeProbe, when set (tests only), is called with the entry name
+	// right before a direct-stream consensus message is decoded.
+	decodeProbe func(entry string)
+	// refusals is the per-peer rate-limited log of refused direct-stream
+	// consensus messages (refusal_log.go).
+	refusals refusalLogger
+	// staleMembers samples refused non-members on the direct streams for
+	// validators missing from the member list (stale_members.go).
+	staleMembers staleMemberDetector
+
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
 	h2V4Identity *H2V4ChainIdentity
@@ -804,6 +818,50 @@ func (s *Service) SetPeerRefreshFn(fn func()) {
 	s.peerRefreshFn = fn
 }
 
+// SetMemberGate configures the consensus member gate (member_gate.go) on
+// the direct streams. It must be called before Start; an empty member list
+// leaves the gate off.
+func (s *Service) SetMemberGate(cfg MemberGateConfig) {
+	var self peer.ID
+	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
+		self = p.PeerID()
+	}
+	g := newMemberGate(cfg, self)
+	if g != nil {
+		g.disconnect = s.cutPeer
+	}
+	s.memberGate = g
+}
+
+// cutPeer denies (deny > 0) and disconnects pid through the P2P layer, when
+// it offers either.
+func (s *Service) cutPeer(pid peer.ID, deny time.Duration) {
+	if d, ok := s.p2p.(peerDenier); ok && deny > 0 {
+		d.DenyPeerFor(pid, deny)
+	}
+	if d, ok := s.p2p.(peerDisconnector); ok {
+		if err := d.Disconnect(pid); err != nil {
+			log.Debug("hotstuff: disconnect over-budget peer failed", "peer", pid, "err", err)
+		}
+	}
+}
+
+// noteGateRefusal logs a member gate refusal (rate-limited per peer).
+func (s *Service) noteGateRefusal(from peer.ID, v gateVerdict, via string) {
+	reason := refuseNonMember
+	if v == gateOverBudget {
+		reason = refuseOverBudget
+	}
+	s.refusals.note(from, reason, via, nil)
+}
+
+// probeDecode calls the test decode probe, if any.
+func (s *Service) probeDecode(entry string) {
+	if s.decodeProbe != nil {
+		s.decodeProbe(entry)
+	}
+}
+
 // SetH2V4Identity enables publication of chain-bound Decide proofs for
 // cross-client observers. Consensus messages continue on the existing topic.
 func (s *Service) SetH2V4Identity(identity H2V4ChainIdentity) {
@@ -862,6 +920,18 @@ func (s *Service) Start() error {
 	s.startViewCerts()
 	// AM42 transport: Timeouts point to point.
 	s.startConsensusMsgs()
+
+	// Consensus member gate: gauges, and the ungated warning on profile 1.
+	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
+	if ce := s.engine.Engine(); ce != nil {
+		vs := ce.p1SetHint.Load()
+		if vs == nil {
+			vs = ce.CurrentValidatorSet()
+		}
+		if vs != nil {
+			reportMemberListSize(s.memberGate, int(vs.Len()), ce.MyIndex())
+		}
+	}
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -2470,6 +2540,19 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	if contentionDiagEnabled {
 		tRx = time.Now()
 	}
+	// Member gate, before decode: a non-member or an over-budget peer is
+	// dropped (neither processed nor relayed).
+	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+		s.noteGateRefusal(from, v, "rotor")
+		if v == gateNonMember {
+			s.checkRefusedValidator(from, "rotor", func() (*ConsensusMsg, error) {
+				msg, _, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
+				return msg, err
+			})
+		}
+		return
+	}
+	s.probeDecode("rotor")
 	// Process the message as if received via gossip.
 	enc := s.p2p.Encoding()
 	if err := s.processGossipMessage(data, enc, from, tRx, "rotor"); errors.Is(err, errConsensusField) {

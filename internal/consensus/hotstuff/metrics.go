@@ -37,6 +37,15 @@ var (
 
 	mxOutputDrops             = prometheus.GetOrCreateCounter("hotstuff_output_drops", false)
 
+	// Consensus member gate (member_gate.go). enabled and members are
+	// gauges, so a node running ungated by omission is visible.
+	mxGateEnabled          = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_enabled", true)
+	mxGateMembers          = prometheus.GetOrCreateCounter("hotstuff_consensus_member_count", true)
+	mxGateNonMemberIgnored = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_nonmember_ignored_total", false)
+	mxGateOverBudget       = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_over_budget_total", false)
+	mxGateDisconnects      = prometheus.GetOrCreateCounter("hotstuff_consensus_member_gate_disconnects_total", false)
+	mxGateStaleMemberList  = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
+
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks
 	// until an operator clears the persisted state (see cmd/hotstuff-reset).

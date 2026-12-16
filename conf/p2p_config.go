@@ -51,6 +51,12 @@ type P2PConfig struct {
 	DenyListCIDR        []string `json:"deny_list_cidr" yaml:"deny_list_cidr"`
 	MinSyncPeers        int      `json:"min_sync_peers" yaml:"min_sync_peers"`
 
+	// AllowPeers (--p2p.allow-peers) lists the operator's own relay and
+	// follower peer ids a Profile-1 validator may connect with, next to the
+	// consensus members (--consensus.member-peers) and the static peers
+	// (internal/p2p/allowlist.go). Ignored on other nodes.
+	AllowPeers []string `json:"allow_peers,omitempty" yaml:"allow_peers,omitempty"`
+
 	// IdentifyPrivate (default false) makes the node dial peers only at
 	// configured addresses (static peers, bootstrap nodes, relay node,
 	// admin_addPeer) and announce no listen addresses in identify. The libp2p

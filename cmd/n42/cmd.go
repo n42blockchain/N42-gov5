@@ -155,6 +155,37 @@ var nodeFlg = []cli.Flag{
 			return nil
 		},
 	},
+	&cli.StringSliceFlag{
+		Name: "consensus.member-peers",
+		Usage: "Consensus member peer ids (bare ids or multiaddrs ending in /p2p/<id>, each optionally prefixed with " +
+			"the member's validator index, e.g. 3=<id>; repeat or comma-separate). Non-empty turns the consensus member " +
+			"gate on: /hotstuff_direct and consensus_msg input from any other peer is ignored before decode, and a " +
+			"flooding peer is disconnected. On a Profile-1 validator the ids are also on the connection allowlist " +
+			"(see --p2p.allow-peers). Default empty (gate off)",
+		Category: "NODE",
+		Action: func(_ *cli.Context, v []string) error {
+			DefaultConfig.NodeCfg.ConsensusMemberPeers = v
+			return nil
+		},
+	},
+	&cli.Float64Flag{
+		Name:        "consensus.peer-rate",
+		Usage:       "Member gate: /hotstuff_direct messages per second accepted from one peer (0 = default 1024)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusPeerRate,
+	},
+	&cli.Float64Flag{
+		Name:        "consensus.peer-burst",
+		Usage:       "Member gate: per-peer /hotstuff_direct message bucket depth (0 = default 4096)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusPeerBurst,
+	},
+	&cli.DurationFlag{
+		Name:        "consensus.nonmember-deny",
+		Usage:       "Member gate: how long a non-member cut off for flooding a direct stream is refused (0 = default 2m)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusNonMemberDeny,
+	},
 	&cli.Uint64Flag{
 		Name:        "state.qmdb-undo-window",
 		Usage:       "Recent blocks whose QMDB undo records are kept (recent-heights eth_getProof and sibling-switch reach); default and minimum 256, maximum 8192",
@@ -621,6 +652,20 @@ var (
 			"default is to accept all connections.",
 		Destination: p2pDenyList,
 	}
+	P2PAllowPeers = &cli.StringSliceFlag{
+		Name: "p2p.allow-peers",
+		Usage: "Profile-1 validators only: peer ids of the operator's own relays and followers (bare ids or " +
+			"multiaddrs ending in /p2p/<id>; repeat or comma-separate). With --consensus.member-peers they form the " +
+			"connection allowlist: the validator accepts and dials connections only with these ids, the consensus " +
+			"members, the --p2p.peer static peers and the --p2p.relay-node, and needs a fixed peer id " +
+			"(--p2p.static-id or --p2p.priv-key). With neither flag set the validator runs without the allowlist " +
+			"and logs an ERROR line every minute (runbook R7 must then keep its consensus ports closed). " +
+			"Ignored on other nodes",
+		Action: func(_ *cli.Context, v []string) error {
+			DefaultConfig.P2PCfg.AllowPeers = v
+			return nil
+		},
+	}
 	P2PMinSyncPeers = &cli.IntFlag{
 		Name:        "p2p.min-sync-peers",
 		Usage:       "The required number of valid peers to connect with before syncing.",
@@ -838,6 +883,7 @@ var (
 		P2PAllowList,
 		P2PBootstrapNode,
 		P2PDenyList,
+		P2PAllowPeers,
 		P2PIP,
 		P2PHost,
 		P2PMaxPeers,

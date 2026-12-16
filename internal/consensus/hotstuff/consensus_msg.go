@@ -312,6 +312,20 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	if s.h2V4Identity == nil || s.consensusMsgLimit == nil {
 		return consensusMsgRateLimited
 	}
+	// Member gate, before anything else is read: a non-member's request is
+	// ignored (answer 0, "taken or ignored": no retry, no penalty) and
+	// uses no rate-limit entry.
+	if !s.memberGate.admitMember(from) {
+		s.noteGateRefusal(from, gateNonMember, "consensus-msg")
+		s.checkRefusedValidator(from, "consensus-msg", func() (*ConsensusMsg, error) {
+			env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
+			if err != nil {
+				return nil, err
+			}
+			return env.Message, nil
+		})
+		return consensusMsgTaken
+	}
 	// Rate limit by transport peer, before anything is validated. Bytes
 	// too short to name a kind and a view leave no entry. Every other
 	// request counts once here, including one answered 2 below.
@@ -326,6 +340,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// Decode and AM36, as gossip, except the signer index: structural
 	// failures are 1 whatever the view. The signer index is judged only
 	// against the committee of the message's view, once it is known.
+	s.probeDecode("consensus_msg")
 	env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
 	if err != nil {
 		if errors.Is(err, errH2V4IdentityMismatch) {
@@ -394,6 +409,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		return consensusMsgRateLimited
 	}
 	if !ok {
+		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
 	// The seen set (which makes a later gossip copy forward-only) is filled
