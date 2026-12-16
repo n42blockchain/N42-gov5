@@ -142,7 +142,7 @@ func TestRestartHighViewContinuationRestores(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	const h = 3_000_000
 	head := types.Hash{0xAE}
-	qcH := *buildPaperTestQC(t, setup, h, head)
+	qcH := *buildPaperTestCommitQC(t, setup, h, head) // ContinuationState holds the head's CommitQC
 	base, _ := newTestServiceWithDB(t, setup)
 	restartSaveJournal(t, base, &ConsensusState{View: h + 1, ConsecutiveTimeouts: 2, LockedQC: qcH, LastCommittedQC: qcH})
 	s, e, _ := e7aService(t, setup, base)
@@ -171,7 +171,7 @@ func TestRestartCP1JournalRestores(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			lockView := tc.view - 1
 			lock := *buildPaperTestQC(t, setup, lockView, types.Hash{0x10, byte(lockView)})
-			committed := *buildPaperTestQC(t, setup, lockView-1, types.Hash{0x20, byte(lockView)})
+			committed := *buildPaperTestCommitQC(t, setup, lockView-1, types.Hash{0x20, byte(lockView)})
 			base, _ := newTestServiceWithDB(t, setup)
 			cp1WriteQ(t, base, q)
 			restartSaveJournal(t, base, &ConsensusState{
