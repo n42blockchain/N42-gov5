@@ -55,6 +55,7 @@ var (
 	mxGossipVerifies        = prometheus.GetOrCreateCounter("hotstuff_gossip_verifies_total", false)
 	mxGossipDeferred        = prometheus.GetOrCreateCounter("hotstuff_gossip_deferred_total", false)
 	mxGossipDeferredDropped = prometheus.GetOrCreateCounter("hotstuff_gossip_deferred_dropped_total", false)
+	mxGossipForwardOnce     = prometheus.GetOrCreateCounter("hotstuff_gossip_rewrapped_total", false)
 	mxGossipFailureCuts     = prometheus.GetOrCreateCounter("hotstuff_gossip_failure_cuts_total", false)
 	mxGateStaleMemberList   = prometheus.GetOrCreateCounter("hotstuff_consensus_member_list_stale_total", false)
 

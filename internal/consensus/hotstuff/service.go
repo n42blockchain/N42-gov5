@@ -671,6 +671,9 @@ type Service struct {
 	// gossipVerify is the bounded verify-before-forward pool of the
 	// consensus topic validator (gossip_verify.go); nil checks inline.
 	gossipVerify *gossipVerifier
+	// gossipForward forwards one verified message per signed content
+	// (forward_once.go).
+	gossipForward *forwardOnce
 	// consensusDeferThrottled takes the consensus messages pubsub
 	// throttled after marking them seen.
 	consensusDeferThrottled func(from peer.ID, data []byte)

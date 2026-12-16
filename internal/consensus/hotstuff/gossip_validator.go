@@ -317,7 +317,7 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 
 // consensusTopicValidator returns the consensus topic's pubsub validator.
 // late receives the stale messages still inside the late-message window,
-// and the messages judged after their verdict (deferred).
+// and the messages judged after their verdict (deferred, re-wrapped).
 //
 // Every verdict comes from the message's content; none from who relayed it
 // or how busy the node is (gossip_verify.go):
@@ -327,7 +327,9 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 //   - Ignore: no engine or no validator set yet (nothing to judge with); a
 //     stale message (classifyGossipAge), after a late one is queued for the
 //     engine; a signature or certificate that does not verify
-//     (verifyGossipMsg);
+//     (verifyGossipMsg); a verified copy of content already forwarded under
+//     another id (forward_once.go), handed to the engine when it carries a
+//     higher certificate;
 //   - Ignore, judged later: the verify pool keeps the message for a late
 //     check (its delivering peer at its cap, or the pool full) and hands it
 //     to the engine if it verifies;
@@ -357,6 +359,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 	s.gossipVerify.cutOff = func(pid peer.ID) bool {
 		return s.memberGate.cutNonMember(pid, time.Now(), "verify backlog at its cap")
 	}
+	s.gossipForward = newForwardOnce()
 	deliver := func(g lateGossip) {
 		select {
 		case late <- g:
@@ -407,6 +410,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		// peers the transport did not reach, but not handed to the engine
 		// a second time.
 		delivered := !own && s.gossipSeenViaConsensusMsg(msg)
+		attachOK := own // own publishes are not checked
 		if !own {
 			switch classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) {
 			case gossipLate:
@@ -430,7 +434,13 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 			r, err := s.gossipVerify.verify(vctx, from, func() error {
-				return ce.verifyGossipMsg(msg, vs)
+				if err := ce.verifyGossipMsg(msg, vs); err != nil {
+					return err
+				}
+				// The SyncInfo HighTC decides only what forward_once.go
+				// does with a copy, never the verdict.
+				attachOK = s.gossipForward.attachVerdict(msg, func() error { return ce.verifySyncInfo(msg, vs) })
+				return nil
 			}, func(err error) {
 				// Judged late: this node's id for it is seen, so it is
 				// not forwarded from here; the engine still gets it.
@@ -451,6 +461,13 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				s.noteGossipFailure(from, false)
 				return pubsub.ValidationIgnore
 			}
+		}
+		forward, handOver := s.gossipForward.admit(msg, own, attachOK, ViewNumber(ce.viewHint.Load()))
+		if !forward {
+			if handOver && !delivered {
+				deliver(lateGossip{msg: msg, from: from, rxAt: rxAt})
+			}
+			return pubsub.ValidationIgnore
 		}
 		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
 		return pubsub.ValidationAccept
@@ -594,7 +611,9 @@ type verifiedDecide struct {
 //     range;
 //   - Ignore: the envelope names another chain (the topic name carries no
 //     chain identity, so an honest member of another chain may publish on
-//     it); the CommitQC does not verify or lacks a quorum;
+//     it); the CommitQC does not verify or lacks a quorum; a verified Decide
+//     of a view already forwarded under another id (forward_once.go: a
+//     CommitQC with another signer bitmap);
 //   - Ignore, judged later: kept by the verify pool for a late check and
 //     committed if it verifies;
 //   - Accept: a Decide whose CommitQC verifies, whoever relayed it.
@@ -602,6 +621,7 @@ type verifiedDecide struct {
 // Rejects and failed verifications count against the delivering peer, as
 // on the consensus topic.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
+	f.forward = newForwardOnce()
 	return func(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
@@ -633,6 +653,9 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 		case verifyFailed:
 			f.noteFailure(from, refuseSignature, err)
 			return pubsub.ValidationIgnore
+		}
+		if fwd, _ := f.forward.admit(env.Message, false, true, decide.View); !fwd {
+			return pubsub.ValidationIgnore // the block is the one already forwarded
 		}
 		m.ValidatorData = &verifiedDecide{env: env, decide: decide}
 		return pubsub.ValidationAccept

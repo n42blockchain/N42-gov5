@@ -55,6 +55,9 @@ type DecideFollower struct {
 	// verify is the bounded verify-before-forward pool (gossip_verify.go),
 	// built by Start; nil checks inline.
 	verify *gossipVerifier
+	// forward forwards one verified Decide per view (forward_once.go),
+	// built with the topic validator.
+	forward *forwardOnce
 
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending

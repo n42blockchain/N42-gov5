@@ -56,6 +56,7 @@ type ltGateFloodResult struct {
 	honestIn, honestDropped  int64
 	honestGated              int64 // honest messages Ignored, late ones excluded
 	honestThrottled          int64 // honest messages past the validation concurrency
+	honestRewrapped          int64 // honest copies Ignored as content already forwarded
 	floodDelivered           int64 // forged messages that reached the validator
 	verifies                 uint64
 	deferred, deferDropped   uint64
@@ -102,7 +103,8 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	}
 
 	q := &ltQueue{ch: make(chan ltQueued, consensusSubscriptionBuffer)}
-	var honestGated, honestThrottled, floodDelivered, lateIn atomic.Int64
+	var honestGated, honestThrottled, honestRewrapped, floodDelivered, lateIn atomic.Int64
+	var forwardedKeys gosync.Map // forwardKey of every honest message accepted
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -165,14 +167,21 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 			pm := &pubsub.Message{Message: &pubsubpb.Message{Data: data}}
 			e, _ := n.member()
 			current := classifyGossipAge(&msg, ViewNumber(e.viewHint.Load())) == gossipCurrent
+			k, _, _, _, _ := forwardKeyOf(&msg)
 			if val(context.Background(), from, pm) != pubsub.ValidationAccept {
 				if !flood && current {
-					honestGated.Add(1)
+					if _, ok := forwardedKeys.Load(k); ok {
+						honestRewrapped.Add(1) // forward_once.go: content already forwarded
+					} else {
+						honestGated.Add(1)
+					}
 				}
 				return
 			}
 			if flood {
 				admitted.Add(1)
+			} else {
+				forwardedKeys.Store(k, true)
 			}
 			q.push(ltQueued{msg: *pm.ValidatorData.(*decodedGossip).msg, from: from, flood: flood})
 		}()
@@ -222,7 +231,7 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	throttledBefore := honestThrottled.Load()
 	gv := s.gossipVerify
 	verifiesBefore, deferredBefore, deferDroppedBefore := gv.verifies.Load(), gv.deferredN.Load(), gv.deferredDropped.Load()
-	floodDeliveredBefore := floodDelivered.Load()
+	rewrappedBefore, floodDeliveredBefore := honestRewrapped.Load(), floodDelivered.Load()
 	floodStop := make(chan struct{})
 	floodDone := make(chan struct{})
 	var offered atomic.Int64
@@ -254,6 +263,7 @@ func ltGateFlood(t *testing.T, attacker peer.ID, attackerIsMember bool) ltGateFl
 	r.verifies = gv.verifies.Load() - verifiesBefore
 	r.deferred = gv.deferredN.Load() - deferredBefore
 	r.deferDropped = gv.deferredDropped.Load() - deferDroppedBefore
+	r.honestRewrapped = honestRewrapped.Load() - rewrappedBefore
 	r.floodDelivered = floodDelivered.Load() - floodDeliveredBefore
 	r.honestIn = q.honestIn.Load() - honestInBefore
 	r.honestDropped = q.honestDropped.Load() - honestDroppedBefore
@@ -284,8 +294,8 @@ func ltLogGateFlood(t *testing.T, label string, r ltGateFloodResult) {
 	t.Logf("%s flood 20 s: M commit lag median %v max %v; max view lag %d; timed-out views %d; M signed %d, committed %d; network %d -> %d, M canonical %d at flood stop",
 		label, r.floodMed.Round(time.Millisecond), r.floodMax.Round(time.Millisecond), r.floodViewLg, r.floodTO,
 		r.votesDuring, r.commitsDur, r.netStart, r.netEnd, r.mCanon)
-	t.Logf("%s flood traffic: forged offered %d, reached the validator %d, accepted %d; checks %d, deferred %d, dropped at the deferred bound %d; honest for M accepted %d, ignored (not late) %d, throttled %d, dropped at the queue %d; own-output drops %d; flooder disconnects at %v",
-		label, r.floodIn, r.floodDelivered, r.floodAdmitted, r.verifies, r.deferred, r.deferDropped, r.honestIn, r.honestGated, r.honestThrottled, r.honestDropped, r.ownDrops, r.disconnects)
+	t.Logf("%s flood traffic: forged offered %d, reached the validator %d, accepted %d; checks %d, deferred %d, dropped at the deferred bound %d; honest for M accepted %d, ignored (not late) %d, ignored as content already forwarded %d, throttled %d, dropped at the queue %d; own-output drops %d; flooder disconnects at %v",
+		label, r.floodIn, r.floodDelivered, r.floodAdmitted, r.verifies, r.deferred, r.deferDropped, r.honestIn, r.honestGated, r.honestRewrapped, r.honestThrottled, r.honestDropped, r.ownDrops, r.disconnects)
 }
 
 // TestLivenessT2GossipFloodGated: a non-member floods forged consensus
