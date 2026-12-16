@@ -95,9 +95,11 @@ func TestRefusalLogGossipFlood(t *testing.T) {
 	garbage := vtfPubsubMsg([]byte{0xde, 0xad, 0xbe, 0xef}, false)
 	forged := vtfGossip(t, gvForgedVote(setup, e, e.CurrentView(), 1, types.Hash{0x22}))
 	for i := 0; i < 10_000; i++ {
-		// A non-member is cut off after its failure budget: Reject, then
-		// Ignore (cut_off), all on its one line per interval.
-		if r := val(ctx, "stranger", garbage); r != pubsub.ValidationReject && r != pubsub.ValidationIgnore {
+		// A non-member is cut off after its failure budget (below pubsub,
+		// so in a node nothing more arrives); what still reaches the
+		// validator is judged on its content: Reject, all on its one line
+		// per interval.
+		if r := val(ctx, "stranger", garbage); r != pubsub.ValidationReject {
 			t.Fatalf("non-member: %v", r)
 		}
 		if r := val(ctx, "member", garbage); r != pubsub.ValidationReject {
@@ -112,7 +114,7 @@ func TestRefusalLogGossipFlood(t *testing.T) {
 	if n := len(out.lines); n > 4 {
 		t.Fatalf("22k refused messages logged %d lines, want at most 4", n)
 	}
-	if want := uint64(10_000 + gossipFailBurst + 1); s.decodeFailures.Load() != want {
+	if want := uint64(20_000); s.decodeFailures.Load() != want {
 		t.Fatalf("decode failures %d, want %d", s.decodeFailures.Load(), want)
 	}
 }
