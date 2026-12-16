@@ -283,6 +283,24 @@ entry is the verification itself (liveness and serving).
   treats a datadir with no stored genesis or chain config as not Profile 1
   (`internal/offlineguard/guard.go:96-103`), so `qs-replay` is not refused
   there.
+- **Every member pulled back at once serves no ranges above genesis.** The
+  startup alignment no longer moves the marker; a Profile 1 node whose
+  canonical span was pulled back serves no block ranges above genesis until
+  its next commit rewrites the rows. If every member is pulled back at the
+  same time, no member serves ranges until the network commits again.
+- **Undecidable restart-C-versus-marker cases pass.** When the stored headers
+  cannot decide whether the verified restart C extends the marker,
+  `checkRestartCommittedAgainstMarkerLocked` lets the start go on, and the
+  higher of the two (C alone, when it is higher) is then used as the rule's
+  committed point.
+- **Not yet run on real data.** Before this rule can be part of a pin set it
+  must pass the baseline on replay-output data (rehearsal copy and rehearsal
+  keys, never t-final): a 7-member fleet starts, every member verifies the
+  same C from its record with no marker, votes and commits, and the marker
+  appears after the first commit; plus one member rebuilt by sync under R5
+  into that fleet. The gov5-only half (2 gov5 members + follower on replay
+  output, the other five at the pin) can run before rs and n42-26 have the
+  rule.
 - Closed on the branch (2026-12-16): the startup alignment no longer writes
   the marker; a verified restart CommitQC stands in for a missing marker
   (replay output carries none) and must lie on the marker's chain.
