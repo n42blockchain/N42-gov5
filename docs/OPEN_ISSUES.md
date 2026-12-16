@@ -239,6 +239,13 @@ the committed-head vote rule port (every vote must extend the
 HotStuffCommittedHead marker, `docs/design/committed-head-vote-rule.md`),
 which does not depend on verifying C at restart.
 
+Update 2026-12-16: the sibling-vote case is closed on branch
+`feat/committed-head-vote-rule`: the unexact-C sibling and the same-view
+residual both get no vote there
+(`TestCommittedHeadRuleRefusesUnexactCSiblingVote`,
+`TestCommittedHeadRuleClosesSameViewResidual`). What stays open in this
+entry is the verification itself (liveness and serving).
+
 ## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
 
 - Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
