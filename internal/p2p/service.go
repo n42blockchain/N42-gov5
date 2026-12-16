@@ -60,6 +60,9 @@ type Service struct {
 	// deniedPeers maps a peer id to the time its local deny ends
 	// (DenyPeerFor); the gater refuses it until then.
 	deniedPeers sync.Map
+	// allowlistState: the Profile-1 validator connection allowlist
+	// (allowlist.go); off until SetConnectionAllowlist.
+	allowlistState
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map
