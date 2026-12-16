@@ -74,6 +74,16 @@ func newHotstuffP2PAdapterFor(svc p2p.P2P, cfg *params.ChainConfig) *hotstuffP2P
 	return a
 }
 
+// DenyPeerFor forwards the consensus member gate's local deny to the P2P
+// service when it supports one (p2p.Service does).
+func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
+	if dn, ok := a.P2P.(interface {
+		DenyPeerFor(peer.ID, time.Duration)
+	}); ok {
+		dn.DenyPeerFor(pid, d)
+	}
+}
+
 // TopicPeerCount returns how many peers are subscribed to topic (zero when
 // the topic cannot be joined).
 func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {

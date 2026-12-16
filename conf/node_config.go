@@ -25,6 +25,7 @@ package conf
 import (
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const datadirDefaultKeyStore = "keystore"
@@ -158,6 +159,25 @@ type NodeConfig struct {
 	// never lowers a floor taken from an existing journal. nil = unset; zero
 	// is valid (the key never signed anything).
 	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
+
+	// ConsensusMemberPeers (--consensus.member-peers) lists the consensus
+	// member peer ids (bare ids or multiaddrs ending in /p2p/<id>). Non-empty
+	// turns the consensus member gate on: consensus input from any other
+	// peer is ignored before decode. Empty (default) leaves it off.
+	ConsensusMemberPeers []string `json:"consensus_member_peers,omitempty" yaml:"consensus_member_peers,omitempty"`
+	// ConsensusPeerRate / ConsensusPeerBurst (--consensus.peer-rate,
+	// --consensus.peer-burst) are the gate's per-peer consensus message
+	// budget (msg/s, bucket depth); 0 = default (512, 2048).
+	ConsensusPeerRate  float64 `json:"consensus_peer_rate,omitempty" yaml:"consensus_peer_rate,omitempty"`
+	ConsensusPeerBurst float64 `json:"consensus_peer_burst,omitempty" yaml:"consensus_peer_burst,omitempty"`
+	// ConsensusRelayRate / ConsensusRelayBurst (--consensus.relay-rate,
+	// --consensus.relay-burst) bound the relayed consensus messages accepted
+	// for forwarding, all peers together; 0 = default (1024, 4096).
+	ConsensusRelayRate  float64 `json:"consensus_relay_rate,omitempty" yaml:"consensus_relay_rate,omitempty"`
+	ConsensusRelayBurst float64 `json:"consensus_relay_burst,omitempty" yaml:"consensus_relay_burst,omitempty"`
+	// ConsensusNonMemberDeny (--consensus.nonmember-deny) is how long a
+	// flooding non-member is refused after its disconnect; 0 = default (2m).
+	ConsensusNonMemberDeny time.Duration `json:"consensus_nonmember_deny,omitempty" yaml:"consensus_nonmember_deny,omitempty"`
 
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`
