@@ -156,3 +156,83 @@ func formatRefusalCounts(m map[string]uint64) string {
 	}
 	return strings.Join(parts, ",")
 }
+
+// keyedLogLimiter bounds the engine's refusal lines, which do not know the
+// delivering peer (the engine sees only the decoded message): at most one
+// line per key per interval, carrying the number withheld since the last
+// one. Keys are the message text, or text plus a validator index where one
+// line per signer is wanted.
+type keyedLogLimiter struct {
+	mu   sync.Mutex
+	keys map[string]*keyedLogEntry
+	now  func() time.Time
+}
+
+type keyedLogEntry struct {
+	last       time.Time
+	suppressed uint64
+}
+
+// keyedLogMax bounds the key table (keys are code-chosen; the bound only
+// guards a per-signer key against a huge validator index).
+const keyedLogMax = 4096
+
+// allow reports whether a line for key may be written now, and how many
+// were withheld since the previous one.
+func (l *keyedLogLimiter) allow(key string, interval time.Duration) (bool, uint64) {
+	now := time.Now()
+	if l.now != nil {
+		now = l.now()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.keys == nil {
+		l.keys = make(map[string]*keyedLogEntry)
+	}
+	e := l.keys[key]
+	if e == nil {
+		if len(l.keys) >= keyedLogMax {
+			for k, v := range l.keys {
+				if now.Sub(v.last) >= refusalLogIdle {
+					delete(l.keys, k)
+				}
+			}
+			if len(l.keys) >= keyedLogMax {
+				return false, 0
+			}
+		}
+		e = &keyedLogEntry{}
+		l.keys[key] = e
+	}
+	if !e.last.IsZero() && now.Sub(e.last) < interval {
+		e.suppressed++
+		return false, 0
+	}
+	e.last = now
+	s := e.suppressed
+	e.suppressed = 0
+	return true, s
+}
+
+// engineRefusalLog limits the engine's per-message refusal lines.
+var engineRefusalLog keyedLogLimiter
+
+// engineRefusalLogf is the writer for engineRefusalLog lines (tests swap it).
+var engineRefusalLogf = log.Warn
+
+// warnRefusal counts an engine-side refusal under reason and writes msg at
+// most once per refusalLogInterval, with the count withheld since the last
+// line.
+func warnRefusal(reason, msg string, ctx ...interface{}) {
+	if c := refusalCounters[reason]; c != nil {
+		c.Inc()
+	}
+	ok, suppressed := engineRefusalLog.allow(msg, refusalLogInterval)
+	if !ok {
+		return
+	}
+	if suppressed > 0 {
+		ctx = append(ctx, "suppressedSinceLast", suppressed)
+	}
+	engineRefusalLogf(msg, ctx...)
+}

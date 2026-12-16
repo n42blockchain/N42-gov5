@@ -233,7 +233,7 @@ func (tc *TimeoutCollector) AddPendingTimeout(validatorIndex ValidatorIndex, sig
 				return &DuplicateVoteError{View: tc.view, ValidatorIndex: validatorIndex}
 			}
 		}
-		log.Warn("timeout collector: replacing an invalid pending timeout", "view", tc.view, "validator", validatorIndex)
+		warnRefusal(refuseSignature, "timeout collector: replacing an invalid pending timeout", "view", tc.view, "validator", validatorIndex)
 	}
 	tc.timeouts[validatorIndex] = timeoutEntry{
 		signature: signature,
@@ -323,7 +323,7 @@ func (tc *TimeoutCollector) verifyPending(vs *ValidatorSet, message []byte) []Va
 	}
 	check(0, len(idxs))
 	for _, idx := range bad {
-		log.Warn("timeout collector: dropping timeout with an invalid signature", "view", tc.view, "validator", idx)
+		warnRefusal(refuseSignature, "timeout collector: dropping timeout with an invalid signature", "view", tc.view, "validator", idx)
 		delete(tc.timeouts, idx)
 		delete(tc.verified, idx)
 	}

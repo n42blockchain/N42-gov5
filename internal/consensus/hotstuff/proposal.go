@@ -423,7 +423,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	// Verify justify_qc aggregate BLS signature (genesis QC is exempt).
 	if proposal.JustifyQC.View > 0 {
 		if vErr := e.verifyQCAnyDomainWithSet(&proposal.JustifyQC, e.resolveQCValidatorSet(proposal.JustifyQC.View, len(proposal.JustifyQC.Signers))); vErr != nil {
-			log.Warn("rejecting proposal with invalid justify_qc",
+			warnRefusal(refuseInvalid, "rejecting proposal with invalid justify_qc",
 				"view", view, "proposer", proposal.Proposer, "err", vErr)
 			return vErr
 		}
@@ -462,7 +462,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 				return err
 			}
 		} else {
-			log.Warn("rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
+			warnRefusal(refuseInvalid, "rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
 		}
 	}
 
