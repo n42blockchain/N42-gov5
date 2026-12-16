@@ -169,6 +169,10 @@ func TestConnectionAllowlistEmptyErrorEveryMinute(t *testing.T) {
 	if n := l.count("WITHOUT a connection allowlist"); n < 3 {
 		t.Fatalf("%d empty-list ERROR lines, want one at start and one every period", n)
 	}
+	// The line tells the operator R7 is what protects the node meanwhile.
+	if n := l.count("consensus ports must stay closed to non-members (runbook R7) until --consensus.member-peers/--p2p.allow-peers are set"); n < 3 {
+		t.Fatalf("%d empty-list ERROR lines name runbook R7, want every one", n)
+	}
 }
 
 // Point 8, item 1, on real libp2p (TCP on loopback, the production message

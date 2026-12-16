@@ -49,6 +49,12 @@ var (
 	allowlistRefusedTotal = promauto.NewCounter(prometheus.CounterOpts{Name: "p2p_connection_allowlist_refused_total", Help: "Connections and dials refused by the Profile-1 validator connection allowlist"})
 )
 
+// allowlistEmptyMsg is the ERROR line of a Profile-1 validator without a
+// list: until it has one, runbook R7 (docs/CHAIN94_OPERATOR_RULES.md) is
+// what keeps non-members off its consensus ports.
+const allowlistEmptyMsg = "p2p: Profile-1 validator runs WITHOUT a connection allowlist, any peer can connect: " +
+	"its consensus ports must stay closed to non-members (runbook R7) until --consensus.member-peers/--p2p.allow-peers are set"
+
 // connAllowlist is the immutable allowlist installed by
 // SetConnectionAllowlist.
 type connAllowlist struct {
@@ -106,12 +112,8 @@ func (s *Service) SetConnectionAllowlist(members, extra []peer.ID) {
 	if len(members) == 0 && len(extra) == 0 {
 		allowlistEmptyGauge.Set(1)
 		allowlistSizeGauge.Set(0)
-		s.allowlistError("p2p: Profile-1 validator runs WITHOUT a connection allowlist: any peer can connect; " +
-			"set --consensus.member-peers and --p2p.allow-peers")
-		s.goEvery(allowlistEmptyEvery, func(time.Time) {
-			s.allowlistError("p2p: Profile-1 validator runs WITHOUT a connection allowlist: any peer can connect; " +
-				"set --consensus.member-peers and --p2p.allow-peers")
-		})
+		s.allowlistError(allowlistEmptyMsg)
+		s.goEvery(allowlistEmptyEvery, func(time.Time) { s.allowlistError(allowlistEmptyMsg) })
 		return
 	}
 	a := &connAllowlist{ids: make(map[peer.ID]struct{})}
