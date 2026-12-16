@@ -316,6 +316,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// ignored (answer 0, "taken or ignored": no retry, no penalty) and
 	// uses no rate-limit entry.
 	if !s.memberGate.admitMember(from) {
+		s.noteGateRefusal(from, gateNonMember, "consensus-msg")
 		return consensusMsgTaken
 	}
 	// Rate limit by transport peer, before anything is validated. Bytes
@@ -401,6 +402,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		return consensusMsgRateLimited
 	}
 	if !ok {
+		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
 	// The seen set (which makes a later gossip copy forward-only) is filled

@@ -657,7 +657,7 @@ func batchVerifyVotes(votes []pendingVote) []pendingVote {
 		if VerifyBLSSignature(votes[0].sigBytes, votes[0].pk, votes[0].message) {
 			return votes
 		}
-		log.Warn("BLS vote verification failed (single)", "voter", votes[0].voter)
+		warnRefusal(refuseSignature, "BLS vote verification failed (single)", "voter", votes[0].voter)
 		return nil
 	}
 
@@ -680,16 +680,16 @@ func batchVerifyVotes(votes []pendingVote) []pendingVote {
 
 	// Batch failed: fall back to individual verification to find bad votes.
 	if err != nil {
-		log.Warn("BLS batch verification error, falling back to individual", "err", err, "count", len(votes))
+		warnRefusal(refuseSignature, "BLS batch verification error, falling back to individual", "err", err, "count", len(votes))
 	} else {
-		log.Warn("BLS batch verification failed, isolating invalid signatures", "count", len(votes))
+		warnRefusal(refuseSignature, "BLS batch verification failed, isolating invalid signatures", "count", len(votes))
 	}
 	valid := make([]pendingVote, 0, len(votes))
 	for _, v := range votes {
 		if VerifyBLSSignature(v.sigBytes, v.pk, v.message) {
 			valid = append(valid, v)
 		} else {
-			log.Warn("BLS vote verification failed (individual fallback)", "voter", v.voter)
+			warnRefusal(refuseSignature, "BLS vote verification failed (individual fallback)", "voter", v.voter)
 		}
 	}
 	return valid

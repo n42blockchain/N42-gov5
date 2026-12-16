@@ -663,6 +663,9 @@ type Service struct {
 	// decodeProbe, when set (tests only), is called with the entry name
 	// right before a direct-stream consensus message is decoded.
 	decodeProbe func(entry string)
+	// refusals is the per-peer rate-limited log of refused direct-stream
+	// consensus messages (refusal_log.go).
+	refusals refusalLogger
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -838,6 +841,15 @@ func (s *Service) cutPeer(pid peer.ID, deny time.Duration) {
 			log.Debug("hotstuff: disconnect over-budget peer failed", "peer", pid, "err", err)
 		}
 	}
+}
+
+// noteGateRefusal logs a member gate refusal (rate-limited per peer).
+func (s *Service) noteGateRefusal(from peer.ID, v gateVerdict, via string) {
+	reason := refuseNonMember
+	if v == gateOverBudget {
+		reason = refuseOverBudget
+	}
+	s.refusals.note(from, reason, via, nil)
 }
 
 // probeDecode calls the test decode probe, if any.
@@ -2519,6 +2531,7 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	// Member gate, before decode: a non-member or an over-budget peer is
 	// dropped (neither processed nor relayed).
 	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+		s.noteGateRefusal(from, v, "rotor")
 		return
 	}
 	s.probeDecode("rotor")
