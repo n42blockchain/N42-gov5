@@ -6,6 +6,7 @@ package hotstuff
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -459,4 +460,135 @@ func TestGossipVerifyNonMemberFirstRealLibp2p(t *testing.T) {
 		}
 	}
 	waitReceived(before + 2)
+}
+
+// Members and non-members never share a budget: with the non-member pool
+// and deferred list full, and one member flooding past its own cap and its
+// own deferred share, another member's message still waits for its check
+// (it is not deferred), and a deferred message of that member is never
+// evicted by the others.
+func TestGossipVerifierClassesNeverShare(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	v := newGossipVerifier(ctx, 1)
+	v.pending, v.perPeer, v.defMax, v.defPeer = 4, 2, 3, 2
+	v.isMember = func(pid peer.ID) bool { return pid == "m1" || pid == "m2" }
+	v.cutOff = func(peer.ID) bool { return false } // no gate action here
+	release := make(chan struct{})
+	blocked := func() error { <-release; return nil }
+	started := make(chan struct{})
+	go func() { _, _ = v.verify(ctx, "m1", func() error { close(started); return blocked() }, nil) }()
+	<-started
+	// m2's own deferred message, queued before the floods.
+	var lateMu sync.Mutex
+	late := map[peer.ID]int{}
+	after := func(from peer.ID) func(error) {
+		return func(error) { lateMu.Lock(); late[from]++; lateMu.Unlock() }
+	}
+	v.deferJob("m2", blocked, after("m2"))
+	results := make(chan verifyResult, 256)
+	submit := func(from peer.ID) {
+		go func() { r, _ := v.verify(ctx, from, blocked, after(from)); results <- r }()
+	}
+	// m1 floods: 2 wait (its cap), the rest are deferred into its own
+	// share, which then drops m1's own oldest.
+	for i := 0; i < 2; i++ {
+		submit("m1")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for v.pendingLen() != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for i := 0; i < 10; i++ {
+		submit("m1")
+	}
+	// Non-members fill their pool (4) and their deferred list (3) many
+	// times over.
+	for i := 0; i < 40; i++ {
+		submit(peer.ID(fmt.Sprintf("sybil-%d", i)))
+	}
+	for i := 0; i < 10+36; i++ {
+		if r := <-results; r != verifyDeferred {
+			t.Fatalf("flood message %d: %v, want deferred", i, r)
+		}
+	}
+	if n := v.deferredLen(); n != 1+2+3 {
+		t.Fatalf("deferred %d, want 6 (m2 1, m1 its share 2, non-members 3)", n)
+	}
+	// m2's honest message waits for its check.
+	m2 := make(chan verifyResult, 1)
+	go func() { r, _ := v.verify(ctx, "m2", func() error { return nil }, nil); m2 <- r }()
+	select {
+	case r := <-m2:
+		t.Fatalf("m2 answered %v before the workers were free, want a wait", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if r := <-m2; r != verifyOK {
+		t.Fatalf("m2: %v, want ok", r)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		lateMu.Lock()
+		n := late["m2"]
+		lateMu.Unlock()
+		if n == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("m2's deferred message was evicted or never checked")
+}
+
+// The same through the consensus topic validator: a non-member and one
+// flooding member fill everything; an honest vote via another member is
+// accepted (delivered and forwarded) once the workers are free.
+func TestGossipVerifyMemberNotCrowdedOut(t *testing.T) {
+	setup, e, s, _ := gvService(t, "m1", "m2")
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
+	ctx := context.Background()
+	gv := s.gossipVerify
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	blocked := func() error { <-release; return nil }
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer free()
+	for i := 0; i < gossipVerifyWorkers+gossipVerifyPerPeer+2*gossipDeferredPerMember; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = gv.verify(ctx, "m1", blocked, func(error) {}) }()
+	}
+	for i := 0; i < gossipVerifyPending+2*gossipDeferredMax; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// One message per sybil: below the per-peer cap, nobody is cut.
+			_, _ = gv.verify(ctx, peer.ID(fmt.Sprintf("sybil-%d", i)), blocked, func(error) {})
+		}()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for (gv.deferredLen() < gossipDeferredPerMember+gossipDeferredMax) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if gv.deferredLen() < gossipDeferredPerMember+gossipDeferredMax {
+		t.Fatalf("deferred %d, the floods did not fill the lists", gv.deferredLen())
+	}
+	honest := vtfGossip(t, vtfVote(setup, e, e.CurrentView(), 2, types.Hash{0x81}))
+	res := make(chan pubsub.ValidationResult, 1)
+	before := gv.deferredN.Load()
+	go func() { res <- val(ctx, "m2", vtfPubsubMsg(honest, false)) }()
+	time.Sleep(50 * time.Millisecond)
+	if gv.deferredN.Load() != before {
+		t.Fatal("the member's honest vote was deferred by the others' floods")
+	}
+	free()
+	select {
+	case r := <-res:
+		if r != pubsub.ValidationAccept {
+			t.Fatalf("honest vote via member m2: %v, want accept", r)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("honest vote via member m2 never judged")
+	}
 }

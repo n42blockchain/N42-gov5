@@ -356,6 +356,9 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		ctx = context.Background()
 	}
 	s.gossipVerify = newGossipVerifier(ctx, gossipVerifyWorkers)
+	s.gossipVerify.isMember = func(pid peer.ID) bool {
+		return s.memberGate.enabled() && s.memberGate.isMember(pid)
+	}
 	s.gossipVerify.cutOff = func(pid peer.ID) bool {
 		return s.memberGate.cutNonMember(pid, time.Now(), "verify backlog at its cap")
 	}

@@ -21,23 +21,29 @@
 // A message leaves the pool only with a verdict from its content. Every
 // path that would end a message without one is closed:
 //
-//   - Waiting is bounded per delivering peer (gossipVerifyPerPeer) and in
-//     all (gossipVerifyPending). A non-member at its own cap is cut off
-//     below pubsub (denied and disconnected, so nothing more of it reaches
+//   - Members and non-members never share a budget. Waiting is bounded per
+//     delivering peer (gossipVerifyPerPeer); non-members together also by
+//     gossipVerifyPending. A non-member at its own cap is cut off below
+//     pubsub (denied and disconnected, so nothing more of it reaches
 //     validation) and its backlog is still verified; that backlog is
 //     bounded by pubsub's validation concurrency and does not count
-//     against the total. A member at its cap, or anyone when the pool is
-//     full, is answered Ignore (not forwarded) and its message is kept for
-//     a late check with local delivery (the deferred list). Checks run round-robin over the
-//     delivering peers, so a long backlog delays another peer by at most
-//     one check per turn.
+//     against the total. A member at its cap, or a non-member when the
+//     non-member total is full, is answered Ignore (not forwarded) and its
+//     message is kept for a late check with local delivery (the deferred
+//     list). Workers alternate between the classes and, inside a class,
+//     between the delivering peers.
 //   - Pubsub's own validation throttle drops a message after marking it
 //     seen; those messages come back through the P2P layer's throttled
 //     handler into the same deferred list.
-//   - The deferred list is bounded (gossipDeferredMax); past it the oldest
-//     message of the peer holding the most deferred messages is dropped,
-//     counted in hotstuff_gossip_deferred_dropped_total. That is the only
-//     loss left, and it is the flooding peer's own first.
+//   - The deferred list is bounded per member (gossipDeferredPerMember:
+//     past it that member's own oldest is dropped) and for non-members
+//     together (gossipDeferredMax: past it the oldest of the non-member
+//     holding the most is dropped), counted in
+//     hotstuff_gossip_deferred_dropped_total. That is the only loss left,
+//     and it falls on the flooding peer's own messages: nothing a
+//     non-member or another member does evicts a member's message.
+//   - None of it depends on this node's view: a node far behind the
+//     network, or just restarted, treats honest messages the same.
 //
 // A deferred message that verifies is handed to the engine (the late-message
 // path) or committed (Decide follower); it is not forwarded by this node,
@@ -71,8 +77,10 @@ const (
 	// gossipVerifyPerPeer from one delivering peer that is not cut off.
 	gossipVerifyPending = 2048
 	gossipVerifyPerPeer = 64
-	// gossipDeferredMax bounds the messages kept for a late check.
-	gossipDeferredMax = 1024
+	// gossipDeferredMax bounds the non-members' messages kept for a late
+	// check, gossipDeferredPerMember each member's (its own share).
+	gossipDeferredMax       = 1024
+	gossipDeferredPerMember = 256
 	// gossipFailBurst / gossipFailRate: the failure budget of a delivering
 	// peer (a token bucket). A non-member that exhausts it is cut off.
 	gossipFailBurst = 16.0
@@ -101,8 +109,9 @@ const (
 )
 
 type verifyJob struct {
-	from peer.ID
-	run  func() error
+	from  peer.ID
+	class int
+	run   func() error
 	err  error
 	// done receives the verdict of a waited check; after is called with
 	// the outcome of a deferred one.
@@ -177,24 +186,35 @@ func (q *peerQueues) heaviest() peer.ID {
 	return worst
 }
 
+// Peer classes: a configured member and everyone else never share a
+// budget. Without a member list every peer is in classOther.
+const (
+	classMember = 0
+	classOther  = 1
+)
+
 // gossipVerifier is the bounded verify pool. The zero value is unusable:
 // build it with newGossipVerifier.
 type gossipVerifier struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
-	waited   peerQueues // checks a pubsub validator waits on
-	deferred peerQueues // late checks, run when nothing waits
-	pending  int
+	waited   [2]peerQueues // per class: checks a pubsub validator waits on
+	deferred [2]peerQueues // per class: late checks, run when nothing waits
+	turn     int           // class served first by the next worker pick
+	pending  int           // classOther total, cut-off backlogs excluded
 	perPeer  int
-	defMax   int
+	defMax   int // classOther deferred total
+	defPeer  int // deferred per member (its reserved share)
 	closed   bool
-	// cut marks the delivering peers cut off at their cap while they still
+	// cut marks the non-members cut off at their cap while they still
 	// have checks waiting; cutN counts those checks, which do not count
 	// against pending (pubsub's validation concurrency bounds them).
 	cut  map[peer.ID]bool
 	cutN int
-	// cutOff, when set, is asked about a peer at its own cap: true when it
-	// is a non-member now cut off (its backlog is then still verified).
+	// isMember classifies a delivering peer (nil: nobody is a member).
+	isMember func(peer.ID) bool
+	// cutOff, when set, is asked about a non-member at its own cap: true
+	// when it is now cut off (its backlog is then still verified).
 	cutOff func(peer.ID) bool
 
 	verifies        atomic.Uint64 // checks run
@@ -206,9 +226,11 @@ type gossipVerifier struct {
 // newGossipVerifier starts workers goroutines that stop when ctx ends.
 func newGossipVerifier(ctx context.Context, workers int) *gossipVerifier {
 	v := &gossipVerifier{
-		waited: newPeerQueues(), deferred: newPeerQueues(), cut: make(map[peer.ID]bool),
-		pending: gossipVerifyPending, perPeer: gossipVerifyPerPeer,
-		defMax: gossipDeferredMax,
+		waited:   [2]peerQueues{newPeerQueues(), newPeerQueues()},
+		deferred: [2]peerQueues{newPeerQueues(), newPeerQueues()},
+		cut:      make(map[peer.ID]bool),
+		pending:  gossipVerifyPending, perPeer: gossipVerifyPerPeer,
+		defMax: gossipDeferredMax, defPeer: gossipDeferredPerMember,
 	}
 	v.cond = sync.NewCond(&v.mu)
 	for i := 0; i < workers; i++ {
@@ -221,11 +243,18 @@ func newGossipVerifier(ctx context.Context, workers int) *gossipVerifier {
 	return v
 }
 
+func (v *gossipVerifier) classOf(pid peer.ID) int {
+	if v.isMember != nil && v.isMember(pid) {
+		return classMember
+	}
+	return classOther
+}
+
 // verify checks run for from and waits for its verdict; err is run's error
 // when the result is verifyFailed. When from is at its cap (and is not a
-// non-member just cut off) or the pool is full, run is kept for a late
-// check instead, after gets its outcome, and the result is verifyDeferred.
-// A nil pool runs the check inline.
+// non-member just cut off) or the non-member pool is full, run is kept for
+// a late check instead, after gets its outcome, and the result is
+// verifyDeferred. A nil pool runs the check inline.
 func (v *gossipVerifier) verify(ctx context.Context, from peer.ID, run func() error, after func(error)) (verifyResult, error) {
 	if v == nil {
 		mxGossipVerifies.Inc()
@@ -239,13 +268,14 @@ func (v *gossipVerifier) verify(ctx context.Context, from peer.ID, run func() er
 		v.mu.Unlock()
 		return verifyStopped, nil
 	}
-	if v.mustDeferLocked(from) {
-		v.deferLocked(from, run, after)
+	c := v.classOf(from)
+	if v.mustDeferLocked(from, c) {
+		v.deferLocked(from, c, run, after)
 		v.mu.Unlock()
 		return verifyDeferred, nil
 	}
-	j := &verifyJob{from: from, run: run, done: make(chan verifyResult, 1)}
-	v.waited.push(j)
+	j := &verifyJob{from: from, class: c, run: run, done: make(chan verifyResult, 1)}
+	v.waited[c].push(j)
 	if v.cut[from] {
 		v.cutN++
 	}
@@ -259,23 +289,24 @@ func (v *gossipVerifier) verify(ctx context.Context, from peer.ID, run func() er
 	}
 }
 
-// mustDeferLocked reports whether a message from from is kept for a late
-// check instead of waiting. Caller holds v.mu.
-func (v *gossipVerifier) mustDeferLocked(from peer.ID) bool {
+// mustDeferLocked reports whether a message from from (class c) is kept
+// for a late check instead of waiting. A member is bounded only by its own
+// cap; non-members also by their shared total. Caller holds v.mu.
+func (v *gossipVerifier) mustDeferLocked(from peer.ID, c int) bool {
 	if v.cut[from] {
 		return false
 	}
-	if len(v.waited.jobs[from]) >= v.perPeer {
+	if len(v.waited[c].jobs[from]) >= v.perPeer {
 		// A non-member at its cap is cut off below pubsub; what it already
-		// delivered still gets a verdict. Anyone else is deferred.
-		if v.cutOff == nil || !v.cutOff(from) {
+		// delivered still gets a verdict. A member is deferred.
+		if c == classMember || v.cutOff == nil || !v.cutOff(from) {
 			return true
 		}
 		v.cut[from] = true
-		v.cutN += len(v.waited.jobs[from])
+		v.cutN += len(v.waited[c].jobs[from])
 		return false
 	}
-	return v.waited.n-v.cutN >= v.pending
+	return c == classOther && v.waited[classOther].n-v.cutN >= v.pending
 }
 
 // deferJob keeps run for a late check (a message pubsub throttled).
@@ -286,21 +317,31 @@ func (v *gossipVerifier) deferJob(from peer.ID, run func() error, after func(err
 	}
 	v.mu.Lock()
 	if !v.closed {
-		v.deferLocked(from, run, after)
+		v.deferLocked(from, v.classOf(from), run, after)
 	}
 	v.mu.Unlock()
 }
 
-// deferLocked queues a late check; at the bound, the oldest deferred
-// message of the peer with the most deferred messages is dropped first.
-// Caller holds v.mu.
-func (v *gossipVerifier) deferLocked(from peer.ID, run func() error, after func(error)) {
-	if v.deferred.n >= v.defMax {
-		v.deferred.take(v.deferred.heaviest(), false)
+// deferLocked queues a late check. A member has its own share
+// (defPeer): at it, its own oldest deferred message is dropped. Non-members
+// share defMax: at it, the oldest deferred message of the non-member with
+// the most is dropped. One class never evicts the other, and a member never
+// evicts another member. Caller holds v.mu.
+func (v *gossipVerifier) deferLocked(from peer.ID, c int, run func() error, after func(error)) {
+	q := &v.deferred[c]
+	drop := peer.ID("")
+	switch {
+	case c == classMember && len(q.jobs[from]) >= v.defPeer:
+		drop = from
+	case c == classOther && q.n >= v.defMax:
+		drop = q.heaviest()
+	}
+	if drop != "" {
+		q.take(drop, false)
 		v.deferredDropped.Add(1)
 		mxGossipDeferredDropped.Inc()
 	}
-	v.deferred.push(&verifyJob{from: from, run: run, after: after})
+	q.push(&verifyJob{from: from, class: c, run: run, after: after})
 	v.deferredN.Add(1)
 	mxGossipDeferred.Inc()
 	v.cond.Signal()
@@ -309,8 +350,10 @@ func (v *gossipVerifier) deferLocked(from peer.ID, run func() error, after func(
 func (v *gossipVerifier) close() {
 	v.mu.Lock()
 	v.closed = true
-	for v.waited.n > 0 {
-		v.waited.pop().done <- verifyStopped
+	for c := range v.waited {
+		for v.waited[c].n > 0 {
+			v.waited[c].pop().done <- verifyStopped
+		}
 	}
 	clear(v.cut)
 	v.cutN = 0
@@ -322,40 +365,53 @@ func (v *gossipVerifier) close() {
 func (v *gossipVerifier) pendingLen() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.waited.n
+	return v.waited[0].n + v.waited[1].n
 }
 
 // deferredLen is the number of messages kept for a late check.
 func (v *gossipVerifier) deferredLen() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.deferred.n
+	return v.deferred[0].n + v.deferred[1].n
 }
 
-// worker runs waited checks round-robin over the delivering peers, and
-// deferred ones when nothing waits.
+// nextLocked takes the next job: waited checks before deferred ones; the
+// two classes alternate, and inside a class the delivering peers take
+// turns, so neither class nor any one peer holds the workers. Caller holds
+// v.mu and has checked there is a job.
+func (v *gossipVerifier) nextLocked() *verifyJob {
+	for _, qs := range []*[2]peerQueues{&v.waited, &v.deferred} {
+		for k := 0; k < 2; k++ {
+			c := (v.turn + k) % 2
+			if qs[c].n == 0 {
+				continue
+			}
+			v.turn = 1 - c
+			j := qs[c].pop()
+			if qs == &v.waited && v.cut[j.from] {
+				v.cutN--
+				if len(qs[c].jobs[j.from]) == 0 {
+					delete(v.cut, j.from)
+				}
+			}
+			return j
+		}
+	}
+	return nil
+}
+
+// worker runs checks as nextLocked orders them.
 func (v *gossipVerifier) worker() {
 	for {
 		v.mu.Lock()
-		for v.waited.n == 0 && v.deferred.n == 0 && !v.closed {
+		for v.waited[0].n+v.waited[1].n+v.deferred[0].n+v.deferred[1].n == 0 && !v.closed {
 			v.cond.Wait()
 		}
 		if v.closed {
 			v.mu.Unlock()
 			return
 		}
-		var j *verifyJob
-		if v.waited.n > 0 {
-			j = v.waited.pop()
-			if v.cut[j.from] {
-				v.cutN--
-				if len(v.waited.jobs[j.from]) == 0 {
-					delete(v.cut, j.from)
-				}
-			}
-		} else {
-			j = v.deferred.pop()
-		}
+		j := v.nextLocked()
 		v.mu.Unlock()
 		err := j.run()
 		v.verifies.Add(1)

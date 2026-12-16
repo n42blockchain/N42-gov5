@@ -185,6 +185,9 @@ func (f *DecideFollower) Start() error {
 	// AM36: validate, then forward. Registered before the subscription so
 	// nothing is relayed unverified.
 	f.verify = newGossipVerifier(f.ctx, gossipVerifyWorkers)
+	f.verify.isMember = func(pid peer.ID) bool {
+		return f.gate.enabled() && f.gate.isMember(pid)
+	}
 	f.verify.cutOff = func(pid peer.ID) bool {
 		return f.gate.cutNonMember(pid, time.Now(), "verify backlog at its cap")
 	}
