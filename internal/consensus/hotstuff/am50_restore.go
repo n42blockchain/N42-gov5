@@ -363,7 +363,8 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 func (e *ConsensusEngine) applyRestartPlanLocked(plan restartPlan) {
 	e.lockMark, e.commitMark = restoreMark{}, restoreMark{}
 	if plan.committedVerified && !plan.commitMark.isSet() {
-		// The marker may have been lowered at startup (condition 7).
+		// The marker may be missing (replay output) or behind C
+		// (condition 7): C is the higher verified of the two.
 		e.noteRestartCommitted(e.roundState.LastCommittedQC())
 	}
 	if plan.lockMark.names(e.roundState.LockedQC()) {

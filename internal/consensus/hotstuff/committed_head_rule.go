@@ -204,11 +204,13 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 		log.Warn("hotstuff: committed head unreadable, the vote waits", "err", err)
 		return 0, types.Hash{}, false, headWait
 	}
-	if !present {
+	if !present && e.ch.restartCommitted == (types.Hash{}) {
 		atGenesis, gerr := e.ch.chain.AtGenesis()
 		if gerr != nil || !atGenesis {
 			// Condition 3: a missing marker on a chain with blocks is no
-			// pass; neither is an unreadable chain.
+			// pass; neither is an unreadable chain. A commit QC the restart
+			// verified stands in for it (ruling 7: C is the higher verified
+			// of the marker and the record's CommitQC), below.
 			return 0, types.Hash{}, false, headWait
 		}
 	}
