@@ -77,6 +77,32 @@ creation).
 Done when: a legacy-path resume 3 -> 6 with `TreeType` mpt and bmt completes
 and matches an uninterrupted run, with a regression test.
 
+## qmdb root flakes under check mode: main clean, ShardApply (perf-only) fails (2026-12-15, closed for main and the pin)
+
+Suspected flaky QMDB roots (random hash mismatches in lib/qmdb tests, first seen on
+perf/g5-s2 in check mode, unpinned) were tested in two gov5 BUILD turns. Main
+402823c6 lib/qmdb: 160 full-package runs under load (8 parallel lanes plus the
+commitment tests), 80 unpinned and 80 pinned to cores 0-98,100-226,228-255,
+0 failures. Turn 1 (4 tests per process) also had 0 failures on the clean set,
+on core 99 alone and on core 227 alone. The only failure reproduced is
+TestShardApplyEquivalence, perf-only code (lib/qmdb/shard_apply.go on
+perf/g5-s2, absent on main and the pin): 1 of 64 unpinned full-package runs
+(sharded/hist=false/n6000/w32, sibling block 1: seq c82370521bb55756 != sharded
+69775f8bcdec7afd), 0 of 64 on the clean set. Evidence:
+/data/blockchain/gov5-work/flake/turn2.log and flake/G/l1-i8.log. The perf
+follow-up (CPU 99/227 vs clean set at w32, -race) stays on perf/g5-s2.
+
+## The QMDB scalar fallback has never compiled on amd64 (2026-12-15, open, test gap)
+
+`lib/qmdb/simd_noasm.go` is the scalar path for `!amd64 || purego`, but the three
+amd64 assembly files had no build constraint, so `go build -tags purego ./lib/qmdb/`
+on amd64 failed ("prefetcht0 defined in both Go and assembly"). The scalar
+hashNode / hashNodesRun / leaf paths are therefore untested on this box: no CI run
+and no equivalence test has ever executed them against the AVX2 / AVX-512 kernels.
+Branch fix/qmdb-purego-build makes the package build under purego (constraint on
+each .s, avo generator emits it). Done = that build fix merged plus a CI step that
+runs lib/qmdb under `-tags purego` and compares roots with the SIMD build.
+
 ## A re-sent own Timeout after restart counts only through gossip loopback (2026-12-14, open, minor)
 
 After a restart with view v recorded as timed out, `sendTimeout` takes
