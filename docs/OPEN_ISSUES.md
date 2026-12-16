@@ -4,6 +4,18 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Package-global hotstuff metrics race with several Services in one process (2026-12-16, open, tests only)
+
+The hotstuff gauges are package globals (internal/consensus/hotstuff/
+metrics.go:186 updateMetricsBlockCommitted, :200 updateMetricsViewChanged)
+and the vendored victoria-metrics Counter.Set reads its value without
+atomics before its atomic store (ledgerwatch/victoria-metrics v0.0.4
+counter.go:66). Seven Services in one test process race there under
+`-race`, so zz_allowlist_fleet_test.go (real-libp2p fleets) is built
+`!race` and runs only in the ordinary full run. A node runs one Service
+(one writer), so production is not affected. Done when: the gauges are
+per Service or Set is race-free, and the build tag is removed.
+
 ## Consensus gossip flood, phase 2: what the connection allowlist does not cover (2026-12-16, open, branch `feat/p1-allowlist-min`)
 
 Phase 1 (RULING-flood-phase1-connection-allowlist-2026-12-16, split
