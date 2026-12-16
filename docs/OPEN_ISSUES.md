@@ -257,6 +257,36 @@ residual both get no vote there
 `TestCommittedHeadRuleClosesSameViewResidual`). What stays open in this
 entry is the verification itself (liveness and serving).
 
+## Committed-head vote rule: review notes left open (2026-12-16, branch `feat/committed-head-vote-rule`)
+
+- **The local-commit refusal of the perf branch is not ported, and the
+  replacement covers it only in part.** On main a Decide or CommitQC whose
+  block conflicts with the committed chain is stopped by
+  `commitConflictsWithFloor` (`internal/commit_conflict.go`) and the safety
+  halt. As it stands that check passes when the target's ancestry is not
+  local (:112), when the gap to the marker is above 4,096 blocks (:107), or
+  when there is no marker (:52); `N42_SYNC_LEGACY_COMMIT_REWRITE=1` turns it
+  off entirely (:48). That switch is refused on Profile 1: every
+  `N42_SYNC_LEGACY_*` variable is in `profile1ForbiddenEnvPrefixes`
+  (`params/profile1_env.go:57`), enforced at start
+  (`internal/node/node.go:810`). The halt is in memory only, and the engine
+  has already committed internally when the chain refuses. It is a reaction
+  after a safety failure, not a prevention.
+- **Wait budget not tied to the view timeout.** The committed-head wait is a
+  fixed 300 x 20 ms (about 6 s, `chRetryMaxAttempts`), whatever the
+  pacemaker's view timeout is.
+- **Read transactions under the engine lock.** The worst-case walk (4 x 64 +
+  1,024 steps, two reads per stored header plus the marker) opens about
+  1,280 read transactions while `e.mu` is held. Correct, but a latency cost
+  on a deep walk.
+- **offlineguard on a datadir with no stored genesis.** `offlineguard.Inspect`
+  treats a datadir with no stored genesis or chain config as not Profile 1
+  (`internal/offlineguard/guard.go:96-103`), so `qs-replay` is not refused
+  there.
+- Closed on the branch (2026-12-16): the startup alignment no longer writes
+  the marker; a verified restart CommitQC stands in for a missing marker
+  (replay output carries none) and must lie on the marker's chain.
+
 ## Consensus record checksum (2026-12-13, open, follow-up to the restart lock guard)
 
 - Not done: the HotStuff state record (chaindata and the separate vote store) carries no checksum; follow-up to the restart lock guard (`restart_lock_guard.go`), which only catches a lock lowered below the journalled commit vote.
