@@ -483,23 +483,30 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					v := am48Base(t, setup)
 					m := func(x *uint64) ViewNumber { return am48Map(*x, v) }
 					view := max(m(row.PersistedView), m(row.EntryView))
-					qc := func(x *uint64, tag byte, verifies *bool) QuorumCertificate {
-						h := types.Hash{0xA4, 0x50, tag}
-						q := am48QC(t, setup, mode, m(x), h)
+					// qcFor signs view x over h; a row whose QC does not
+					// verify gets the signature moved onto forged.
+					qcFor := func(x ViewNumber, h, forged types.Hash, verifies *bool) QuorumCertificate {
+						q := am48QC(t, setup, mode, x, h)
 						if verifies != nil && !*verifies {
-							q.BlockHash = types.Hash{0xA4, 0x5F, tag} // signed over another block
+							q.BlockHash = forged // signed over another block
 						}
 						return q
+					}
+					qc := func(x *uint64, tag byte, verifies *bool) QuorumCertificate {
+						return qcFor(m(x), types.Hash{0xA4, 0x50, tag}, types.Hash{0xA4, 0x5F, tag}, verifies)
 					}
 					lock, committed := qc(row.LockView, 1, row.LockVerifies), qc(row.CommittedView, 2, row.CommittedVerifies)
 					w := row.Watermarks
 					lvv, lcvv, tv := m(w.LastVotedView), m(w.LastCommitVotedView), m(w.TimeoutView)
-					if lcvv > 0 && lock.View == lcvv {
+					lockOnCommitVote := lcvv > 0 && lock.View == lcvv
+					if lockOnCommitVote {
 						// An honest record holds, at the commit vote's view,
 						// the lock on the block it commit-voted (PrepareQC(v)
 						// journalled with the vote): the table leaves the
 						// block open, so it is the commit-vote block here.
-						lock = am48QC(t, setup, mode, lock.View, am48XCommit)
+						// The row's lock_verifies is kept (review C+E (3)):
+						// a lock that must not verify is still forged.
+						lock = qcFor(lock.View, am48XCommit, types.Hash{0xA4, 0x5F, 1}, row.LockVerifies)
 					}
 
 					db := memdb.NewTestDB(t)
@@ -567,6 +574,23 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					}
 					if lockMarked, committedMarked := n.e.RestoreMarks(); lockMarked || committedMarked {
 						t.Fatalf("restore marks lock %v committed %v", lockMarked, committedMarked)
+					}
+					if lockOnCommitVote {
+						// The lag rows: the restored lock is the record's
+						// commit-vote lock, and it verifies as the row says.
+						n.e.mu.Lock()
+						got := n.e.roundState.LockedQC().Clone()
+						vs, exact := n.e.exactSetForViewLocked(got.View)
+						verr := n.e.verifyRestoreQCLocked(&got, vs)
+						n.e.mu.Unlock()
+						if !rsSameQC(got, lock) {
+							t.Fatalf("restored lock view %d block %x, want the record's lock", got.View, got.BlockHash)
+						}
+						wantVerifies := row.LockVerifies == nil || *row.LockVerifies
+						if !exact || (verr == nil) != wantVerifies {
+							t.Fatalf("restored lock verifies %v (exact %v, err %v), table says %v",
+								verr == nil, exact, verr, wantVerifies)
+						}
 					}
 					if row.Name == "restart_committed_above_view_unverifiable" {
 						// gov5 column: the forged C fails against its exact set.
