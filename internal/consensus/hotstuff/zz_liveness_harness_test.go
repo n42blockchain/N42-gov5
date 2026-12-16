@@ -518,7 +518,17 @@ type ltNet struct {
 	links           func(i, j int) bool
 	directSent      atomic.Int64
 	directDelivered atomic.Int64
+	// excluded, when set, names members cut off from the fleet (a stale
+	// peer id on everyone's connection allowlist): they are not waited for
+	// and a view they lead is timed out.
+	excluded func(i int) bool
+	// onBroadcast, when set, sees every Broadcast output (node i's
+	// message) before it is routed.
+	onBroadcast func(i int, msg ConsensusMsg)
 }
+
+// out reports whether node i is cut off from the fleet (excluded).
+func (n *ltNet) out(i int) bool { return n.excluded != nil && n.excluded(i) }
 
 // flood delivers msg from i to every node reachable along n.links, once.
 func (n *ltNet) flood(i int, msg ConsensusMsg, reached map[int]bool) {
@@ -741,6 +751,9 @@ func (n *ltNet) route(i int, o EngineOutput) {
 	}
 	switch o.Type {
 	case OutputBroadcast:
+		if n.onBroadcast != nil {
+			n.onBroadcast(i, *o.Message)
+		}
 		if n.links != nil {
 			n.flood(i, *o.Message, map[int]bool{})
 			return
@@ -809,7 +822,7 @@ func (n *ltNet) route(i int, o EngineOutput) {
 func (n *ltNet) honestView() ViewNumber {
 	var v ViewNumber
 	for i, node := range n.nodes {
-		if i != n.m && node.e.CurrentView() > v {
+		if i != n.m && !n.out(i) && node.e.CurrentView() > v {
 			v = node.e.CurrentView()
 		}
 	}
@@ -819,7 +832,7 @@ func (n *ltNet) honestView() ViewNumber {
 func (n *ltNet) honestParent() types.Hash {
 	var parent QuorumCertificate
 	for i, node := range n.nodes {
-		if i == n.m {
+		if i == n.m || n.out(i) {
 			continue
 		}
 		if lq := node.e.LockedQC(); lq.View >= parent.View {
@@ -834,7 +847,7 @@ func (n *ltNet) waitHonestPast(v ViewNumber, d time.Duration) bool {
 	for time.Now().Before(deadline) {
 		past := true
 		for i, node := range n.nodes {
-			if i != n.m && node.e.CurrentView() <= v {
+			if i != n.m && !n.out(i) && node.e.CurrentView() <= v {
 				past = false
 			}
 		}
@@ -872,6 +885,12 @@ func (n *ltNet) step() *ltBlock {
 	parent := n.honestParent()
 	if parent == (types.Hash{}) {
 		parent = n.net.genesis
+	}
+	if n.out(leader) {
+		// A leader cut off from the fleet: its proposal reaches nobody.
+		n.timeoutAll()
+		n.waitHonestPast(v, 2*time.Second)
+		return nil
 	}
 	if leader == n.m {
 		e, _ := n.member()
