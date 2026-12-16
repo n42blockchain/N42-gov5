@@ -37,6 +37,24 @@ type DumpAccount struct {
 // limit, every live leaf must also be covered (EmptyAccountCoverage). It
 // returns the numbers of accounts and storage slots written.
 func ExportAccounts(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint64, logger log.Logger, started time.Time) (uint64, uint64, error) {
+	return ExportAccountsCounted(tx, tree, encoder, limit, logger, started, nil)
+}
+
+// EmptyCounts are the exported rows without nonce, balance or code, and of
+// those the rows that carry at least one storage slot.
+type EmptyCounts struct {
+	Accounts            uint64
+	AccountsWithStorage uint64
+	// Retained counts the live QMDB empty-account leaves without a row (set only by a full export, limit 0).
+	Retained uint64
+	// Complete is set by a full export (limit 0) that passed the coverage
+	// check; the counts of a limited export are not complete.
+	Complete bool
+}
+
+// ExportAccountsCounted is ExportAccounts that also counts the empty
+// accounts it writes into counts (nil to skip).
+func ExportAccountsCounted(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint64, logger log.Logger, started time.Time, counts *EmptyCounts) (uint64, uint64, error) {
 	accountCursor, err := tx.Cursor(modules.Account)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open Account cursor: %w", err)
@@ -108,6 +126,13 @@ func ExportAccounts(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint
 			}
 		}
 
+		if counts != nil && bytes.Equal(accountValue, emptyAccountLeaf) {
+			counts.Accounts++
+			if len(storage) != 0 {
+				counts.AccountsWithStorage++
+			}
+		}
+
 		item := DumpAccount{
 			Address: "0x" + hex.EncodeToString(address),
 			Balance: Quantity(stateAccount.Balance.Bytes()),
@@ -144,8 +169,16 @@ func ExportAccounts(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint
 		return accounts, slots, fmt.Errorf("iterate Storage: %w", storageErr)
 	}
 	if limit == 0 {
-		if err := VerifyExportCoverage(tx, tree, accounts+slots, exportedEmptyAccounts); err != nil {
+		retained, err := verifyExportCoverage(tx, tree, accounts+slots, exportedEmptyAccounts)
+		if err != nil {
 			return accounts, slots, err
+		}
+		if counts != nil {
+			// retained counts every live empty leaf, exported rows included
+			// (checkCoverage subtracts the rows back); report those with
+			// no row.
+			counts.Retained = retained - exportedEmptyAccounts
+			counts.Complete = true
 		}
 	}
 	return accounts, slots, nil
@@ -160,6 +193,13 @@ var emptyAccountLeaf = []byte{0}
 // their canonical account value is one zero byte, storage values are 32
 // bytes. All other live keys must appear exactly once among the rows.
 func VerifyExportCoverage(tx kv.Tx, tree *qmdb.Tree, exported, exportedEmpty uint64) error {
+	_, err := verifyExportCoverage(tx, tree, exported, exportedEmpty)
+	return err
+}
+
+// verifyExportCoverage is VerifyExportCoverage that also returns the number
+// of retained empty accounts it counted.
+func verifyExportCoverage(tx kv.Tx, tree *qmdb.Tree, exported, exportedEmpty uint64) (uint64, error) {
 	var retainedEmpty uint64
 	err := tx.ForEach(qmdb.EntryTable, nil, func(k, v []byte) error {
 		if len(k) != 8 {
@@ -172,9 +212,9 @@ func VerifyExportCoverage(tx kv.Tx, tree *qmdb.Tree, exported, exportedEmpty uin
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("check export coverage: %w", err)
+		return 0, fmt.Errorf("check export coverage: %w", err)
 	}
-	return checkCoverage(uint64(tree.LiveCount()), retainedEmpty, exported, exportedEmpty)
+	return retainedEmpty, checkCoverage(uint64(tree.LiveCount()), retainedEmpty, exported, exportedEmpty)
 }
 
 // checkCoverage is the coverage rule both the exporter and the importer
@@ -206,4 +246,13 @@ func Quantity(value []byte) string {
 		return "0x0"
 	}
 	return "0x" + digits
+}
+
+// RetainedEmptyWarning is the line an export prints when QMDB retains live
+// empty-account leaves that have no row (empty when there are none).
+func RetainedEmptyWarning(retained uint64) string {
+	if retained == 0 {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: %d retained empty account leaves have no state.jsonl row; clients may compute different roots when one is touched", retained)
 }

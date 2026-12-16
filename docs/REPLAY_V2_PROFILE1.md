@@ -446,6 +446,19 @@ A snapshot bundle of pivot P needs header(P+1), whose Root is the state after P,
 
 After this, the output's head is H+1. Its continuation state is view H+2, locked on and committed at QC(H+1). The audit covers H+1.
 
+### Empty-account counters in bundle.json
+
+`bundle.json` (the manifest, format string unchanged) carries additive fields next to `accounts`, `storage_slots` and `qmdb_live_leaves`:
+
+- `empty_counts_complete`: `true`, written only by a full export (limit 0) whose coverage check passed. It is absent otherwise.
+- `empty_accounts`: state.jsonl rows with nonce 0, balance 0 and empty code (account leaf value `{0}`).
+- `empty_accounts_with_storage`: those rows that have at least one storage slot.
+- `retained_empty`: live empty-account leaves without a row (no state.jsonl row is written for them).
+
+The three counters are written only together with `empty_counts_complete: true`; otherwise they are omitted. A reader (R4 at cutover, rs and n42-26 init) that finds no `empty_counts_complete` flag IGNORES the three empty counters and still accepts the bundle. The pin exporter (3fc75ccb) writes no flag, and there R4 is the gate: `accounts`, `storage_slots` and `qmdb_live_leaves`, each checked separately, with rs equal to n42-26. A reader refuses the bundle only when the flag is true and a counter is missing, or when the flag is true and `retained_empty` is not covered by rows. gov5's own reader reads the counters as 0 without the flag and exposes the flag as `Manifest.EmptyCountsComplete`.
+
+export.out prints both numbers (and the retained count) after `live leaves`. When `retained_empty` is above 0, export.out and the `--p1-tail-bundle` log also carry a WARNING line that clients may compute different roots when one is touched. Older bundles import unchanged; the manifest reader ignores unknown fields.
+
 With the marker present, the tool never signs again.
 - `--p1-tail-bundle` only re-exports the same bundle, byte for byte, into an empty directory.
 - A run with source blocks left to replay is refused.

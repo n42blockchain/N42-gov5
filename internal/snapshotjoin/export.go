@@ -43,6 +43,11 @@ type ExportOptions struct {
 	// OnStateRead, when set, is called once the state of the pivot has been
 	// read and its read transaction closed, before the anchor is looked for.
 	OnStateRead func(pivot uint64, hash types.Hash)
+	// OmitEmptyCounts writes the manifest in the shape of the pin exporter:
+	// no empty_counts_complete flag and none of the three counters. It
+	// reproduces bundles (and the frozen v2 vector) written before the
+	// counters existed.
+	OmitEmptyCounts bool
 }
 
 // ExportBundle writes the bundle of db's applied QMDB head P into dir. One
@@ -80,16 +85,22 @@ const FileStage = "stage.json"
 // transaction, with their digests. FinishBundle completes it once the
 // anchor exists.
 type StagedState struct {
-	ChainID      uint64            `json:"chain_id"`
-	GenesisHash  types.Hash        `json:"genesis_hash"`
-	PivotNumber  uint64            `json:"pivot_number"`
-	PivotHash    types.Hash        `json:"pivot_hash"`
-	Root         types.Hash        `json:"root"`
-	NextSlot     uint64            `json:"qmdb_next_slot"`
-	LiveLeaves   uint64            `json:"qmdb_live_leaves"`
-	Accounts     uint64            `json:"accounts"`
-	StorageSlots uint64            `json:"storage_slots"`
-	Files        map[string]string `json:"files_sha256"`
+	ChainID      uint64     `json:"chain_id"`
+	GenesisHash  types.Hash `json:"genesis_hash"`
+	PivotNumber  uint64     `json:"pivot_number"`
+	PivotHash    types.Hash `json:"pivot_hash"`
+	Root         types.Hash `json:"root"`
+	NextSlot     uint64     `json:"qmdb_next_slot"`
+	LiveLeaves   uint64     `json:"qmdb_live_leaves"`
+	Accounts     uint64     `json:"accounts"`
+	StorageSlots uint64     `json:"storage_slots"`
+	// EmptyAccounts counts the exported accounts with nonce 0, balance 0 and
+	// no code; EmptyWithStorage those of them with a storage slot.
+	EmptyCountsComplete bool              `json:"empty_counts_complete,omitempty"`
+	EmptyAccounts       uint64            `json:"empty_accounts"`
+	EmptyWithStorage    uint64            `json:"empty_accounts_with_storage"`
+	RetainedEmpty       uint64            `json:"retained_empty"`
+	Files               map[string]string `json:"files_sha256"`
 }
 
 // stagedFiles are the files StageState writes.
@@ -186,10 +197,12 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 			_ = out.Close()
 			return err
 		}
-		if st.Accounts, st.StorageSlots, err = ExportAccounts(tx, tree, encoder, 0, opts.Logger, started); err != nil {
+		var empties EmptyCounts
+		if st.Accounts, st.StorageSlots, err = ExportAccountsCounted(tx, tree, encoder, 0, opts.Logger, started, &empties); err != nil {
 			_ = out.Close()
 			return err
 		}
+		st.setEmptyCounts(empties)
 		if err := closeSynced(out, buffered); err != nil {
 			return err
 		}
@@ -249,7 +262,8 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		return nil, err
 	}
 	opts.Logger.Info("snapshot bundle: state read", "pivot", st.PivotNumber, "hash", st.PivotHash, "root", st.Root,
-		"accounts", st.Accounts, "storageSlots", st.StorageSlots, "liveLeaves", st.LiveLeaves, "elapsed", time.Since(started).Round(time.Millisecond))
+		"accounts", st.Accounts, "storageSlots", st.StorageSlots, "liveLeaves", st.LiveLeaves,
+		"emptyAccounts", st.EmptyAccounts, "emptyAccountsWithStorage", st.EmptyWithStorage, "retainedEmpty", st.RetainedEmpty, "elapsed", time.Since(started).Round(time.Millisecond))
 	return &st, nil
 }
 
@@ -460,6 +474,9 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		NextSlot:      st.NextSlot,
 		Files:         map[string]string{},
 	}
+	if !opts.OmitEmptyCounts {
+		m.setEmptyCounts(st)
+	}
 	published := []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock}
 	if nextBlockRLP != nil {
 		published = append(published, FileNextBlock)
@@ -631,3 +648,15 @@ func (s *sha256Reader) Read(p []byte) (int, error) {
 }
 
 func (s *sha256Reader) hex() string { return hex.EncodeToString(s.h.Sum(nil)) }
+
+// setEmptyCounts records the counters of a full export in the stage record.
+func (st *StagedState) setEmptyCounts(c EmptyCounts) {
+	st.EmptyCountsComplete = c.Complete
+	st.EmptyAccounts, st.EmptyWithStorage, st.RetainedEmpty = c.Accounts, c.AccountsWithStorage, c.Retained
+}
+
+// setEmptyCounts copies the counters of the stage record into the manifest.
+func (m *Manifest) setEmptyCounts(st *StagedState) {
+	m.EmptyCountsComplete = st.EmptyCountsComplete
+	m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty = st.EmptyAccounts, st.EmptyWithStorage, st.RetainedEmpty
+}
