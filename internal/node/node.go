@@ -1868,7 +1868,8 @@ func (n *Node) setValidatorConnectionAllowlist(members []peer.ID, indexes map[pe
 	if !ok {
 		return errors.New("p2p layer has no connection allowlist")
 	}
-	if (len(members) > 0 || len(extra) > 0) && !n.config.P2PCfg.StaticPeerID && n.config.P2PCfg.PrivateKey == "" {
+	fixedBy := p2pIdentityFixedBy(n.config.P2PCfg)
+	if (len(members) > 0 || len(extra) > 0) && fixedBy == "" {
 		return errors.New("connection allowlist configured but the p2p identity is not fixed: " +
 			"set --p2p.static-id (or --p2p.priv-key) so this validator keeps the peer id the other members list")
 	}
@@ -1881,10 +1882,27 @@ func (n *Node) setValidatorConnectionAllowlist(members []peer.ID, indexes map[pe
 		}
 	}
 	if pid, ok := n.p2p.(interface{ PeerID() peer.ID }); ok {
-		log.Info("p2p: this validator's peer id (record it in the other members' lists)", "peerID", pid.PeerID().String())
+		if fixedBy == "" {
+			fixedBy = "none (regenerated at every start)"
+		}
+		log.Info("p2p: this validator's peer id (record it in the other members' lists)",
+			"peerID", pid.PeerID().String(), "fixedBy", fixedBy)
 	}
 	al.SetConnectionAllowlist(members, labels, extra)
 	return nil
+}
+
+// p2pIdentityFixedBy names what keeps this node's p2p identity across
+// restarts, "" when nothing does. --p2p.priv-key wins over --p2p.static-id,
+// as in the key loader (internal/p2p/utils.go privKey).
+func p2pIdentityFixedBy(cfg *conf.P2PConfig) string {
+	switch {
+	case cfg.PrivateKey != "":
+		return "--p2p.priv-key"
+	case cfg.StaticPeerID:
+		return "--p2p.static-id"
+	}
+	return ""
 }
 
 func (n *Node) startHotStuffDecideFollower() error {

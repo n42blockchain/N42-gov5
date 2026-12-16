@@ -75,6 +75,19 @@ func TestSetValidatorConnectionAllowlist(t *testing.T) {
 	if err := n.setValidatorConnectionAllowlist(nil, nil); err == nil {
 		t.Fatal("bad --p2p.allow-peers entry accepted")
 	}
+	for _, c := range []struct {
+		cfg  conf.P2PConfig
+		want string
+	}{
+		{conf.P2PConfig{StaticPeerID: true}, "--p2p.static-id"},
+		{conf.P2PConfig{PrivateKey: "/k"}, "--p2p.priv-key"},
+		{conf.P2PConfig{StaticPeerID: true, PrivateKey: "/k"}, "--p2p.priv-key"},
+		{conf.P2PConfig{}, ""},
+	} {
+		if got := p2pIdentityFixedBy(&c.cfg); got != c.want {
+			t.Fatalf("fixed by %q, want %q (%+v)", got, c.want, c.cfg)
+		}
+	}
 	n = &Node{config: &conf.Config{P2PCfg: &conf.P2PConfig{StaticPeerID: true}}, p2p: nilHostP2P{}}
 	if err := n.setValidatorConnectionAllowlist(nil, nil); err == nil {
 		t.Fatal("p2p layer without an allowlist accepted")
