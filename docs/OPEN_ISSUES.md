@@ -54,22 +54,26 @@ cross-client spec:
    already sent: the honest copy that follows from another peer is not
    taken. With the allowlist only configured peers can fill those queues
    (item 1).
-5. **H3: the late path hands unverified messages to the engine.** A stale
+5. **The allowlist is checked after the Noise handshake.** InterceptSecured
+   needs the authenticated peer id, so a refused peer still costs a TCP
+   (or QUIC) accept and a full handshake; InterceptAccept has no peer id.
+   A source-address limit or a host firewall (R7) is the only bound today.
+6. **H3: the late path hands unverified messages to the engine.** A stale
    message inside the late window is queued by the topic validator and
    delivered by lateGossipLoop (gossip_validator.go:398-408) to
    processConsensusMsg without a signature or certificate check; the
    engine's late paths (checkLateVote, checkLateCommitVote,
    checkStaleProposal, TC recording) are its only check.
-6. **A re-wrapped Timeout's HighQC is discarded before adoption.** The
+7. **A re-wrapped Timeout's HighQC is discarded before adoption.** The
    engine drops a timeout whose (sender, signature) it already collected
    (timeout.go:237, timeoutCollector.HasSignature) before it looks at the
    carried HighQC. A copy whose signature matches an earlier one but
    carries a higher, valid HighQC is lost; with item 2 a relay that first
    delivers a copy with a stale HighQC hides the real one.
 
-Done when: a cross-client spec covers items 1-3, 5 and 6 and the
-validator path has a test for each; item 4 is either fixed upstream or
-bounded by that spec.
+Done when: a cross-client spec covers items 1-3, 6 and 7 and the
+validator path has a test for each; items 4 and 5 are either fixed
+upstream or bounded by that spec.
 
 ## Inbound queues drop, and a dropped commit output may leave a member's execution head stalled (2026-12-15, open, liveness not safety)
 
