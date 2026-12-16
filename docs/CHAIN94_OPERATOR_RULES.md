@@ -155,6 +155,17 @@ connected peer. On n42-26's pin one peer filled the inbound queue with future pr
 displaced an honest message. gov5 gossip is likewise enqueued before signature and validator checks, and
 the pin has no per-peer limiter (docs/OPEN_ISSUES.md, "Inbound queues drop ...").
 
+Pre-go check for the version that carries the connection allowlist (DRAFT, phase 1 of the gossip-flood
+fix, RULING-flood-phase1-connection-allowlist-2026-12-16; branch `feat/p1-validator-allowlist`):
+
+- [ ] **Lists recorded and non-empty on every member.** For each member, `--consensus.member-peers` (the
+      other members' peer ids) and `--p2p.allow-peers` (that operator's own relays and followers) are
+      recorded before the go, and neither the member's start line nor its log shows
+      `runs WITHOUT a connection allowlist`. A member with an empty list starts without the allowlist and
+      logs that ERROR line every minute.
+- R7 stays in force until every validator runs this version and its lists are recorded. Opening any
+  consensus port to the public network needs a separate ruling after that.
+
 ## R8. A member whose execution head is stuck (2026-12-16, perf coordinator ruling, gov5)
 
 A member whose execution head is stuck while the network commits: stop it (the real node pid, not a wrapper),
