@@ -4,6 +4,48 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Consensus gossip flood, phase 2: what the connection allowlist does not cover (2026-12-16, open, branch `feat/p1-validator-allowlist`)
+
+Phase 1 (RULING-flood-phase1-connection-allowlist-2026-12-16) makes a
+Profile-1 validator accept and dial connections only with configured peer
+ids (internal/p2p/allowlist.go): the consensus members, the operator's own
+relays and followers (`--p2p.allow-peers`), the static peers and the relay
+node. A peer off the list has no connection, so no stream. Left for phase 2,
+under one cross-client spec:
+
+1. **A configured peer flooding** (a byzantine member or a compromised
+   relay). It is on the list, so its gossip reaches the validator's pubsub.
+   Verification is inline in the topic validator (gossip_verify.go); a
+   member is never cut off for what it relays, only counted. Its flood
+   competes with honest messages for pubsub's validation queue and
+   throttles (item 4).
+2. **Carried certificate fields outside the signing root**: Proposal
+   JustifyQC, PrepareQC and TxRootHash; Vote and CommitVote HighTC;
+   Timeout HighQC and HighTC; NewView TC (interop_v4.go:40-63 signs only
+   view, block hash and the zero changes hash). Phase 1 checks the carried
+   certificates before forwarding and forwards one copy per signed content
+   (forward_once.go), but a relay can still re-wrap a signed message with
+   another valid carried certificate.
+3. **A signed hello**: peers are admitted by peer id only; nothing binds a
+   peer id to a validator key on the wire. No wire message was added in
+   phase 1.
+4. **go-libp2p-pubsub v0.19.0 order, pre-existing upstream**: in
+   handleIncomingRPC (pubsub.go:1494) the RPC inspector (:1496), the
+   subscription filter, AcceptFrom and the blacklist checks (:1603, :1610)
+   run first; then rt.Preprocess (:1579) sends IDONTWANT for messages of at
+   least 1024 bytes (gossipsub.go:876-911) before validation; then
+   pushMsg -> val.Push drops the message when the validation queue is full
+   (validation.go:257, RejectValidationQueueFull, before the seen mark), and
+   after markSeen (validation.go:329) the global (:375) and per-topic (:418)
+   validation throttles drop it (RejectValidationThrottled). So a message
+   dropped at the throttles was already marked seen and IDONTWANT was
+   already sent for it: the honest copy that follows from another peer is
+   not taken, and peers were told not to send it. On a validator with the
+   allowlist only configured peers can fill those queues (item 1).
+
+Done when: a cross-client spec covers items 1-3 and the validator path has
+a test for each; item 4 is either fixed upstream or bounded by that spec.
+
 ## Inbound queues drop, and a dropped commit output may leave a member's execution head stalled (2026-12-15, open, liveness not safety)
 
 Found by reading gov5 main 402823c6, after n42-26 saw a member's execution head stay stuck until restart when a
