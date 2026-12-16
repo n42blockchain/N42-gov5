@@ -160,7 +160,45 @@ func (s *Service) SetConnectionAllowlist(members []peer.ID, labels map[peer.ID]s
 			}
 		}
 	}
+	s.reportUndialledMembers(a)
 	s.watchAllowlistMembers(a, time.Now())
+}
+
+const (
+	allowlistNoMembersMsg = "p2p: connection allowlist on but no members listed (--consensus.member-peers is empty): " +
+		"the other validators are refused unless they are --p2p.peer static peers"
+	allowlistNoDialMsg = "p2p: consensus members with no dial address: with the allowlist on, discovery is off and a member " +
+		"is dialled only if it is a --p2p.peer static peer; two members that each wait for the other to dial never connect"
+)
+
+// reportUndialledMembers logs, at start, the operator mistakes the
+// allowlist turns into silent isolation: a list with no consensus member
+// (only --p2p.allow-peers), and members that are not --p2p.peer static
+// peers. Discovery is off with the list on (discoveryEnabled), so the
+// static peers are the only addresses this node dials; the member list
+// gives identities only, never addresses (a multiaddr in an entry is
+// parsed for its peer id). A member missing here stays unconnected unless
+// it dials in, and the stale-member ERROR then repeats every
+// allowlistStaleAfter.
+func (s *Service) reportUndialledMembers(a *connAllowlist) {
+	if len(a.members) == 0 {
+		s.allowlistError(allowlistNoMembersMsg)
+		return
+	}
+	var missing []string
+	for _, id := range a.members {
+		if _, ok := s.protectedPeers[id]; ok {
+			continue
+		}
+		label := a.labels[id]
+		if label == "" {
+			label = "member"
+		}
+		missing = append(missing, label+"="+id.String())
+	}
+	if len(missing) > 0 {
+		s.allowlistError(allowlistNoDialMsg, "members", strings.Join(missing, ","))
+	}
 }
 
 // allowedByList reports whether the connection allowlist (if on) admits

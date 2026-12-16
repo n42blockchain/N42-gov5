@@ -49,6 +49,25 @@ func (l *alLog) count(sub string) int {
 	return n
 }
 
+func (l *alLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
+// countBoth counts the lines containing both a and b.
+func (l *alLog) countBoth(a, b string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.lines {
+		if strings.Contains(s, a) && strings.Contains(s, b) {
+			n++
+		}
+	}
+	return n
+}
+
 func alGauge(g prometheus.Gauge) float64 {
 	var m dto.Metric
 	if err := g.Write(&m); err != nil {
@@ -348,11 +367,11 @@ func TestConnectionAllowlistStaleMemberError(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	for i, nd := range nodes[:n-1] {
-		if c := nd.log.count(stale.String()); c == 0 || nd.log.count(fmt.Sprintf("validator %d", n-1)) == 0 {
+		if c := nd.log.countBoth("not connected", stale.String()); c == 0 || nd.log.countBoth("not connected", fmt.Sprintf("validator %d", n-1)) == 0 {
 			t.Errorf("validator %d logged no ERROR naming validator %d and the stale id", i, n-1)
 		}
 		for j, id := range ids[:n-1] {
-			if c := nd.log.count(id.String()); c != 0 {
+			if c := nd.log.countBoth("not connected", id.String()); c != 0 {
 				t.Errorf("validator %d logged %d ERROR lines for connected member %d", i, c, j)
 			}
 			if j != i && nd.s.host.Network().Connectedness(id) != network.Connected {
@@ -361,12 +380,21 @@ func TestConnectionAllowlistStaleMemberError(t *testing.T) {
 		}
 	}
 	for j, id := range ids[:n-1] {
-		if nodes[n-1].log.count(id.String()) == 0 {
+		if nodes[n-1].log.countBoth("not connected", id.String()) == 0 {
 			t.Errorf("restarted validator logged no ERROR for member %d", j)
 		}
 	}
 	if alGauge(allowlistStaleGauge) < 1 {
 		t.Error("unconnected-member gauge not set")
+	}
+	// The ERROR keeps repeating (every allowlistStaleAfter, 300 ms here)
+	// while the member stays unconnected.
+	deadline = time.Now().Add(5 * time.Second)
+	for nodes[0].log.countBoth("not connected", stale.String()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if c := nodes[0].log.countBoth("not connected", stale.String()); c < 3 {
+		t.Errorf("stale-member ERROR logged %d times in 5 s at a 300 ms period, want it repeated", c)
 	}
 }
 
@@ -421,5 +449,36 @@ func TestConnectionAllowlistForcesDiscoveryOff(t *testing.T) {
 	off := &Service{cfg: cfg}
 	if off.discoveryEnabled() {
 		t.Fatal("--p2p.no-discovery ignored")
+	}
+}
+
+// At start, with the allowlist on: a list without consensus members is an
+// ERROR, and every member that is not a --p2p.peer static peer (so never
+// dialled: discovery is off) is named in one ERROR line.
+func TestConnectionAllowlistUndialledMembersError(t *testing.T) {
+	m0, m1, m2, relay := alRandomID(t), alRandomID(t), alRandomID(t), alRandomID(t)
+	var lines alLog
+	s := &Service{cfg: &conf.P2PConfig{}, protectedPeers: map[peer.ID]struct{}{m0: {}}}
+	s.allowlistLog = lines.log
+	s.SetConnectionAllowlist([]peer.ID{m0, m1, m2}, map[peer.ID]string{m0: "validator 0", m1: "validator 1"}, nil)
+	if lines.count("no dial address") != 1 || lines.count("validator 1="+m1.String()) != 1 ||
+		lines.count("member="+m2.String()) != 1 || lines.count(m0.String()) != 0 {
+		t.Fatalf("undialled-member ERROR wrong: %q", lines.all())
+	}
+
+	var only alLog
+	r := &Service{cfg: &conf.P2PConfig{}, protectedPeers: map[peer.ID]struct{}{}}
+	r.allowlistLog = only.log
+	r.SetConnectionAllowlist(nil, nil, []peer.ID{relay})
+	if only.count("no members listed") != 1 {
+		t.Fatalf("relay-only list: %q", only.all())
+	}
+
+	var ok alLog
+	full := &Service{cfg: &conf.P2PConfig{}, protectedPeers: map[peer.ID]struct{}{m0: {}, m1: {}}}
+	full.allowlistLog = ok.log
+	full.SetConnectionAllowlist([]peer.ID{m0, m1}, nil, nil)
+	if len(ok.all()) != 0 {
+		t.Fatalf("every member a static peer, logged %q", ok.all())
 	}
 }
