@@ -317,6 +317,13 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// uses no rate-limit entry.
 	if !s.memberGate.admitMember(from) {
 		s.noteGateRefusal(from, gateNonMember, "consensus-msg")
+		s.checkRefusedValidator(from, "consensus-msg", func() (*ConsensusMsg, error) {
+			env, err := DecodeH2V4Envelope(envelope, *s.h2V4Identity)
+			if err != nil {
+				return nil, err
+			}
+			return env.Message, nil
+		})
 		return consensusMsgTaken
 	}
 	// Rate limit by transport peer, before anything is validated. Bytes

@@ -666,6 +666,9 @@ type Service struct {
 	// refusals is the per-peer rate-limited log of refused direct-stream
 	// consensus messages (refusal_log.go).
 	refusals refusalLogger
+	// staleMembers samples refused non-members on the direct streams for
+	// validators missing from the member list (stale_members.go).
+	staleMembers staleMemberDetector
 
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
@@ -920,6 +923,15 @@ func (s *Service) Start() error {
 
 	// Consensus member gate: gauges, and the ungated warning on profile 1.
 	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
+	if ce := s.engine.Engine(); ce != nil {
+		vs := ce.p1SetHint.Load()
+		if vs == nil {
+			vs = ce.CurrentValidatorSet()
+		}
+		if vs != nil {
+			reportMemberListSize(s.memberGate, int(vs.Len()), ce.MyIndex())
+		}
+	}
 
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -2532,6 +2544,12 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 	// dropped (neither processed nor relayed).
 	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
 		s.noteGateRefusal(from, v, "rotor")
+		if v == gateNonMember {
+			s.checkRefusedValidator(from, "rotor", func() (*ConsensusMsg, error) {
+				msg, _, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
+				return msg, err
+			})
+		}
 		return
 	}
 	s.probeDecode("rotor")

@@ -34,6 +34,7 @@ package hotstuff
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,18 +80,30 @@ const (
 // MemberGateConfig configures the consensus member gate. A zero rate, burst
 // or deny period takes its default.
 type MemberGateConfig struct {
-	Members   []peer.ID
+	Members []peer.ID
+	// Indexes, when set, maps a member to the validator index its entry
+	// named ("<index>=<peer id>", ParseMemberPeerList).
+	Indexes   map[peer.ID]int
 	PeerRate  float64
 	PeerBurst float64
 	Deny      time.Duration
 }
 
 // ParseMemberPeers parses the operator's member list: each entry is a bare
-// peer id or a multiaddr ending in /p2p/<id>. An entry naming no peer id is
+// peer id or a multiaddr ending in /p2p/<id>, optionally prefixed with the
+// member's validator index ("3=<peer id>"). An entry naming no peer id is
 // an error: membership is by peer id only, so an address alone would admit
 // nobody and silently cut that member off.
 func ParseMemberPeers(entries []string) ([]peer.ID, error) {
+	ids, _, err := ParseMemberPeerList(entries)
+	return ids, err
+}
+
+// ParseMemberPeerList is ParseMemberPeers that also returns the validator
+// index each "<index>=" entry names (empty when no entry names one).
+func ParseMemberPeerList(entries []string) ([]peer.ID, map[peer.ID]int, error) {
 	var out []peer.ID
+	indexes := make(map[peer.ID]int)
 	seen := make(map[peer.ID]struct{})
 	for _, raw := range entries {
 		for _, e := range strings.Split(raw, ",") {
@@ -98,23 +111,34 @@ func ParseMemberPeers(entries []string) ([]peer.ID, error) {
 			if e == "" {
 				continue
 			}
+			index := -1
+			if k := strings.IndexByte(e, '='); k > 0 {
+				n, err := strconv.Atoi(e[:k])
+				if err != nil || n < 0 {
+					return nil, nil, fmt.Errorf("consensus member %q: bad validator index", e)
+				}
+				index, e = n, e[k+1:]
+			}
 			var id peer.ID
 			if strings.HasPrefix(e, "/") {
 				addr, err := ma.NewMultiaddr(e)
 				if err != nil {
-					return nil, fmt.Errorf("consensus member %q: %w", e, err)
+					return nil, nil, fmt.Errorf("consensus member %q: %w", e, err)
 				}
 				ai, err := peer.AddrInfoFromP2pAddr(addr)
 				if err != nil {
-					return nil, fmt.Errorf("consensus member %q names no peer id: %w", e, err)
+					return nil, nil, fmt.Errorf("consensus member %q names no peer id: %w", e, err)
 				}
 				id = ai.ID
 			} else {
 				d, err := peer.Decode(e)
 				if err != nil {
-					return nil, fmt.Errorf("consensus member %q: %w", e, err)
+					return nil, nil, fmt.Errorf("consensus member %q: %w", e, err)
 				}
 				id = d
+			}
+			if index >= 0 {
+				indexes[id] = index
 			}
 			if _, dup := seen[id]; dup {
 				continue
@@ -123,7 +147,7 @@ func ParseMemberPeers(entries []string) ([]peer.ID, error) {
 			out = append(out, id)
 		}
 	}
-	return out, nil
+	return out, indexes, nil
 }
 
 // gateVerdict is the gate's answer for one inbound consensus input.
@@ -179,6 +203,7 @@ type peerDenier interface {
 // read without a lock.
 type memberGate struct {
 	members map[peer.ID]struct{}
+	indexes map[peer.ID]int // validator index per member, when the entries name one
 	self    peer.ID
 	cfg     MemberGateConfig
 
@@ -214,6 +239,7 @@ func newMemberGate(cfg MemberGateConfig, self peer.ID) *memberGate {
 		self:    self,
 		cfg:     cfg,
 		peers:   make(map[peer.ID]*gatePeer),
+		indexes: cfg.Indexes,
 	}
 	for _, id := range cfg.Members {
 		g.members[id] = struct{}{}

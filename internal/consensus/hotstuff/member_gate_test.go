@@ -227,3 +227,19 @@ type mgP2P struct{ *hsTP2P }
 
 func (p mgP2P) PubSub() *pubsub.PubSub { return p.ps }
 func (p mgP2P) PeerID() peer.ID        { return p.h.ID() }
+
+// "<index>=" entries name the member's validator index; a bad index is an
+// error.
+func TestParseMemberPeerListIndexes(t *testing.T) {
+	a, b := mgPeerID(t), mgPeerID(t)
+	ids, idx, err := ParseMemberPeerList([]string{"2=" + a.String(), "/ip4/10.0.0.1/tcp/1/p2p/" + b.String()})
+	if err != nil || len(ids) != 2 || idx[a] != 2 || len(idx) != 1 {
+		t.Fatalf("ids %v indexes %v err %v", ids, idx, err)
+	}
+	if _, _, err := ParseMemberPeerList([]string{"x=" + a.String()}); err == nil {
+		t.Fatal("bad index accepted")
+	}
+	if ids, err := ParseMemberPeers([]string{"5=" + b.String()}); err != nil || len(ids) != 1 || ids[0] != b {
+		t.Fatalf("ParseMemberPeers with an index: %v %v", ids, err)
+	}
+}
