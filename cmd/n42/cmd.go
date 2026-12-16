@@ -652,6 +652,20 @@ var (
 			"default is to accept all connections.",
 		Destination: p2pDenyList,
 	}
+	P2PAllowPeers = &cli.StringSliceFlag{
+		Name: "p2p.allow-peers",
+		Usage: "Profile-1 validators only: peer ids of the operator's own relays and followers (bare ids or " +
+			"multiaddrs ending in /p2p/<id>; repeat or comma-separate). With --consensus.member-peers they form the " +
+			"connection allowlist: the validator accepts and dials connections only with these ids, the consensus " +
+			"members, the --p2p.peer static peers and the --p2p.relay-node, and needs a fixed peer id " +
+			"(--p2p.static-id or --p2p.priv-key). With neither flag set the validator runs without the allowlist " +
+			"and logs an ERROR line every minute (runbook R7 must then keep its consensus ports closed). " +
+			"Ignored on other nodes",
+		Action: func(_ *cli.Context, v []string) error {
+			DefaultConfig.P2PCfg.AllowPeers = v
+			return nil
+		},
+	}
 	P2PMinSyncPeers = &cli.IntFlag{
 		Name:        "p2p.min-sync-peers",
 		Usage:       "The required number of valid peers to connect with before syncing.",
@@ -869,6 +883,7 @@ var (
 		P2PAllowList,
 		P2PBootstrapNode,
 		P2PDenyList,
+		P2PAllowPeers,
 		P2PIP,
 		P2PHost,
 		P2PMaxPeers,
