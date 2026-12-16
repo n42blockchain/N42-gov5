@@ -4,6 +4,42 @@ Known defects and deferred work that no round or commit has resolved yet.
 Each entry names the evidence, the blast radius, and what "done" is. Newest
 first; move an entry to the commit that closes it, do not delete it here.
 
+## Inbound queues drop, and a dropped commit output may leave a member's execution head stalled (2026-12-15, open, liveness not safety)
+
+Found by reading gov5 main 402823c6, after n42-26 saw a member's execution head stay stuck until restart when a
+bounded inbound queue overflowed under an empty-block storm. The pin 3fc75ccb has the same mechanisms; differences
+are noted below. Not reproduced on gov5 yet; a test on main and on the pin is in progress.
+
+Queues that drop when full:
+- Engine output channel `outputCh`, capacity 1024 (`internal/consensus/hotstuff/adapter.go:193`). `emit()`
+  (`engine.go:~2151-2165`) sends without blocking and drops on full: Error log for critical outputs, Warn log,
+  counter `mxOutputDrops`. The consumer is one serial loop that runs `CommitToCanonical` and `persistState`
+  inline (`service.go:~930-1100`), so a slow commit backs the channel up.
+- Consensus pubsub subscription, buffer 16384 (`service.go:~1501-1535`). go-libp2p-pubsub drops on full,
+  visible only in a pubsub Info log, with no N42 log or counter.
+- Late-gossip queue, capacity 4096 (`gossip_validator.go:~299-302, 381-384`). Dropped silently.
+Block bodies have no dropping queue.
+
+Cost of a dropped `OutputBlockCommitted`: `handleOutput` never runs `observeCommittedExecution` /
+`requestCommittedCatchUp` (`service.go:210-301`) for that block. Nothing retries that hash. Recovery relies on
+the next commit's range catch-up (`CatchUpTo`) and the 8 s `catchUpTick` toward the highest peer-advertised
+height (`internal/sync/service.go:300`, `rpc_catchup.go:726`).
+
+Suspected permanent-stall path: `CatchUpTo` returns early when the target is at or below
+`currentBlockNumber(chain)` (`internal/sync/rpc_catchup.go:123`, `sync/block_number.go:30-35`,
+`chain.CurrentBlock()`). If the current block has moved past the hole, no range is requested and the missing
+body is never fetched. Unconfirmed: whether `CurrentBlock()` is the canonical or the applied head.
+
+Gossip is enqueued before any signature or validator check. The profile-1 topic validator checks decode,
+size (64 KiB), field ranges and justify only. The per-peer limiter `consensusMsgLimiter` exists only on the
+AM42 `consensus_msg` stream, not on gossip, and is absent at the pin (as are the future-buffer per-sender
+caps). One peer publishing fast enough can fill the subscription queue.
+
+No operator recovery step is issued: a restart of a stalled member is untested here. Done when: tests on main
+and on the pin show recover or stall for (1) one dropped `OutputBlockCommitted` while later commits continue,
+(2) a single-peer gossip flood, and (3) a restart on the same datadir reaching head and voting above its
+journal's last view; any stall gets a fix on main.
+
 ## Retained empty QMDB account leaves: rule "retained_empty must be 0 at every export" (2026-12-14, backlog)
 
 A QMDB account leaf with value 0x00 (Initialised, nonce 0, balance 0, no code) whose plain `Account` row is
