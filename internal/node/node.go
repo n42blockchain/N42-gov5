@@ -2089,6 +2089,17 @@ func (n *Node) Start() error {
 				return fmt.Errorf("configure hotstuff vote floor: %w", err)
 			}
 		}
+		members, memberIndexes, err := hotstuff.ParseMemberPeerList(n.config.NodeCfg.ConsensusMemberPeers)
+		if err != nil {
+			return fmt.Errorf("configure consensus member gate: %w", err)
+		}
+		svc.SetMemberGate(hotstuff.MemberGateConfig{
+			Members:   members,
+			Indexes:   memberIndexes,
+			PeerRate:  n.config.NodeCfg.ConsensusPeerRate,
+			PeerBurst: n.config.NodeCfg.ConsensusPeerBurst,
+			Deny:      n.config.NodeCfg.ConsensusNonMemberDeny,
+		})
 		svc.SetBlockProducer(n.miner)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
