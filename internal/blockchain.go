@@ -1463,6 +1463,9 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	var committedNumber uint64
 	var notify bool
 	var committedBlk *block.Block
+	// The committed-head marker before this commit's write, for the
+	// first-write INFO line logged after the transaction commits.
+	var markerPrev types.Hash
 	var seq uint64
 	// Phase timings: this runs inline on HotStuff's serial output loop, and its
 	// two transaction-count-proportional steps (reading the block's bodies and
@@ -1657,10 +1660,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// permanently blocked the authorized branch switch that would have let
 		// the node rejoin the committed chain).
 		if !committedHeadFirstWriteLogged.Load() {
-			prev := rawdb.ReadHotStuffCommittedHead(tx)
-			committedHeadFirstWriteLogged.Store(true)
-			log.Info("committed-head marker: first write in this process", "number", headNum, "hash", hash,
-				"previous", prev)
+			markerPrev = rawdb.ReadHotStuffCommittedHead(tx)
 		}
 		if werr := rawdb.WriteHotStuffCommittedHead(tx, hash); werr != nil {
 			return werr
@@ -1737,6 +1737,10 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 	})
 	if err != nil {
 		return err
+	}
+	if committedBlk != nil && committedHeadFirstWriteLogged.CompareAndSwap(false, true) {
+		log.Info("committed-head marker: first write in this process", "number", committedNumber,
+			"hash", committedBlk.Hash(), "previous", markerPrev)
 	}
 	if committedBlk != nil {
 		// CommitToCanonical runs on several goroutines (HotStuff's decide
