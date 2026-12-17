@@ -145,3 +145,43 @@ These rulings supersede the corresponding text above.
    - A read-only helper is fine as a tool, but the rule is the two-client reading.
 
 The rehearsal on rehB waits for the owner's answer on keeping it.
+
+## 8. Export from any node index (design half-page, 2026-12-17)
+
+What the export takes, from `internal/snapshotjoin/export.go` and `cmd/n42-reth-state-dump`:
+
+- **P (pivot):** the source node's own QMDB applied head (`rawdb.ReadQMDBApplied`), read in one read
+  transaction together with its block, the chain config and the state. P is a property of what that node has
+  executed. It is not tied to being leader or to index 0.
+- **Q = P+1:** the export waits up to `--anchor-wait` (default 2 m) for header(P+1) to be stored and for a
+  commit QC reaching it, so the bundle's post-state root (header(P+1).Root, k = 1) is certified.
+- **Anchor:** that commit QC (rehearsal B: QC view 14,743,522 on block 14,741,731).
+  - A validator stores the commit QCs of blocks it committed, from its own Commit/Decide.
+  - A follower stores them from Decide (`received Decide, committing block`).
+  - So any node that commits blocks, at any index, validator or follower, produces the same three items. Two
+    nodes exporting at the same moment may pick different P, both valid.
+- **The importer** (`init-snapshot`) verifies the anchor against the genesis validator set and the header chain
+  and recomputes the root. It does not depend on which node exported.
+
+Launcher change, in a NEW launcher version (the frozen one is untouched):
+
+- `export` takes `EXPORT_IDX=<i|follower>` (default 0, so today's call keeps its meaning) and reads
+  `$ROOT/node<i>/chaindata` or `$ROOT/follower/chaindata`.
+- It refuses unless that node is RUNNING (the anchor needs a live commit), and it refuses `SEALED` nodes.
+- The bundle directory becomes `$ROOT/bundle-<i>-<date>`, so two exports never share a path.
+- The record (`export.out`, `bundle.sha256`) names the source index, its pid and its head at the time.
+
+Choice of source for a rebuild:
+
+- Never the member being rebuilt.
+- Prefer a member of the same operator that is committing normally (head height current, amendment E).
+- A gov5 follower is as good as a validator, because it holds no key, and it is the safest source.
+
+**R9 race unchanged:** "does not extend pivot" means the source committed past P on another lineage while the
+export read P (the exporter reads more than one snapshot). The rule stays: at most 3 tries, rmdir an empty
+bundle dir. The exporter fix (one read snapshot for the whole export) is a separate main item, already queued;
+with it, R9 goes away for every index alike.
+
+Test before the procedure names it: export from node 1 and from the follower of a running fleet, import each
+with `init-snapshot` into an empty datadir, and compare P/Q/anchor and the post-state root with an export from
+node 0 taken at the same P (or check that both roots equal header(P+1).Root for their own P).
