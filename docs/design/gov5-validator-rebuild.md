@@ -121,3 +121,27 @@ key max for the member is above F, and KEY-VIEWS.md is updated at the stop.
 - Should the rebuilt datadir keep the member's old p2p identity always, or only when the allowlist is on?
 - Who reads the network max view for R5 when the rebuilt member is gov5's: gov5 from its own other member,
   or the coordinator from all clients?
+
+## 7. Coordinator rulings on section 6 (2026-12-17)
+
+These rulings supersede the corresponding text above.
+
+1. **Bundle path.**
+   - The primary path is a bundle exported from a RUNNING member by its operator (G4 export, R9), as rs and
+     26 did in rehearsal B. Its origin is recorded, and it needs no network trust at rebuild time.
+   - `init-snapshot --from-peers` is secondary. It is allowed only once a test of its own shows that it
+     applies the same checks (anchor commit QC verified against the genesis set, every block hash-linked to
+     the anchor) and that it fetches from listed members only. The procedure names it only after that test.
+   - So the missing item that matters most is **export from any node index**: section 4 item 2 comes first.
+2. **p2p identity.** Keep the old p2p identity ALWAYS. Every other member's static-peer list and allowlist
+   names it, and a rebuilt member that changes identity cannot be told from an outsider (rs reused m3's node
+   key). The consensus key and the identity key both stay. Only the datadir is new. The old datadir is kept
+   aside until the rebuild is confirmed.
+3. **R5 network-max reading for a gov5 member.**
+   - Take the highest of readings from at least two running members of at least two clients, so not only
+     gov5's own view, at the moment the old process is verified gone.
+   - Record the reader and the two values.
+   - F = max(that + 20, sealed maxviews + 1).
+   - A read-only helper is fine as a tool, but the rule is the two-client reading.
+
+The rehearsal on rehB waits for the owner's answer on keeping it.
