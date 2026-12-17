@@ -543,19 +543,39 @@ var ErrRestartCommittedConflictsMarker = errors.New("hotstuff: the verified comm
 // does not lie on the marker's chain: above the marker it must extend it, at
 // the marker's height it must be it, below it must be its ancestor. A side
 // that cannot be decided from the stored headers (missing header, walk past
-// chMaxWalk) passes here; the vote rule then waits on it. Caller must hold
-// e.mu.
-func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCertificate) error {
+// chMaxWalk) passes here; the vote rule then waits on it. Every outcome is
+// logged once per start, so an operator can tell a checked pass from one
+// that could not be decided. source names where C came from. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCertificate, source string) error {
 	if e.ch.chain == nil || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return nil
 	}
+	log.Info("hotstuff: restart committed QC verified; checking it against the committed-head marker",
+		"committedView", qc.View, "committedBlock", qc.BlockHash, "source", source)
+	undecided := func(reason string, kv ...interface{}) error {
+		log.Warn("hotstuff: restart committed QC not checked against the committed-head marker; "+
+			"the vote rule waits on it", append([]interface{}{"reason", reason,
+			"committedView", qc.View, "committedBlock", qc.BlockHash}, kv...)...)
+		return nil
+	}
 	mNum, mHash, present, err := e.ch.chain.CommittedHead()
-	if err != nil || !present || mHash == qc.BlockHash {
+	if err != nil {
+		return undecided("marker-unreadable", "err", err)
+	}
+	if !present {
+		log.Info("hotstuff: no committed-head marker stored; restart committed QC accepted as is",
+			"committedView", qc.View, "committedBlock", qc.BlockHash)
+		return nil
+	}
+	if mHash == qc.BlockHash {
+		log.Info("hotstuff: restart committed QC names the committed-head marker",
+			"committedView", qc.View, "marker", mHash, "markerNumber", mNum)
 		return nil
 	}
 	cNum, _, found := e.ch.chain.HeaderInfo(qc.BlockHash)
 	if !found {
-		return nil
+		return undecided("committed-header-missing", "marker", mHash, "markerNumber", mNum)
 	}
 	hi, hiNum, lo, loNum := qc.BlockHash, cNum, mHash, mNum
 	if cNum < mNum {
@@ -564,15 +584,19 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 	cur := hi
 	for n := hiNum; n > loNum; n-- {
 		if hiNum-n > chMaxWalk {
-			return nil
+			return undecided("walk-limit", "committedNumber", cNum, "marker", mHash, "markerNumber", mNum,
+				"maxWalk", chMaxWalk)
 		}
 		_, p, ok := e.ch.chain.HeaderInfo(cur)
 		if !ok {
-			return nil
+			return undecided("ancestor-header-missing", "committedNumber", cNum, "marker", mHash,
+				"markerNumber", mNum, "missing", cur, "missingNumber", n)
 		}
 		cur = p
 	}
 	if cur == lo {
+		log.Info("hotstuff: restart committed QC is on the committed-head marker's chain",
+			"committedView", qc.View, "committedNumber", cNum, "marker", mHash, "markerNumber", mNum)
 		return nil
 	}
 	log.Error("hotstuff: verified restart committed QC and the committed-head marker are on different chains",

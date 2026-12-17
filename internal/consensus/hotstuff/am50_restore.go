@@ -318,10 +318,14 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 	}
 	plan.committedVerified = verifiedC
 	if verifiedC {
+		source := "restart record, at or below the persisted view"
+		if committed.View > v {
+			source = "restart record, above the persisted view"
+		}
 		// Committed-head port review (2): the verified C and the
 		// committed-head marker are both commit evidence; on different
 		// chains the start is refused.
-		if err := e.checkRestartCommittedAgainstMarkerLocked(committed); err != nil {
+		if err := e.checkRestartCommittedAgainstMarkerLocked(committed, source); err != nil {
 			return plan, err
 		}
 	}
