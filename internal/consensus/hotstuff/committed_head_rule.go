@@ -548,15 +548,20 @@ var ErrRestartCommittedConflictsMarker = errors.New("hotstuff: the verified comm
 // that could not be decided. source names where C came from. Caller must
 // hold e.mu.
 func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCertificate, source string) error {
-	if e.ch.chain == nil || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
+	if e.ch.chain == nil || qc == nil || qc.View == 0 {
+		return nil
+	}
+	if qc.BlockHash == (types.Hash{}) {
+		log.Warn("hotstuff: restart committed QC names no block; not checked against the committed-head marker",
+			"committedView", qc.View)
 		return nil
 	}
 	log.Info("hotstuff: restart committed QC verified; checking it against the committed-head marker",
 		"committedView", qc.View, "committedBlock", qc.BlockHash, "source", source)
-	undecided := func(reason string, kv ...interface{}) error {
+	undecided := func(reason string, extra ...interface{}) error {
 		log.Warn("hotstuff: restart committed QC not checked against the committed-head marker; "+
 			"the vote rule waits on it", append([]interface{}{"reason", reason,
-			"committedView", qc.View, "committedBlock", qc.BlockHash}, kv...)...)
+			"committedView", qc.View, "committedBlock", qc.BlockHash}, extra...)...)
 		return nil
 	}
 	mNum, mHash, present, err := e.ch.chain.CommittedHead()
