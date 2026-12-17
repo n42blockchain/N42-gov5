@@ -21,6 +21,10 @@ cross-client rule, so gov5 does not ship it alone.
 
 ## 2. Goal
 
+Placement (coordinator ruling 2026-12-17): verify-before-forward runs on RELAYS first. On a validator it may
+run only behind the connection allowlist (phase 1), where every sender is one of a small configured set, and
+only together with section 7. "A member" below means a node where it runs under that placement.
+
 A member forwards a consensus message only when:
 1. its own signature verifies against the exact validator set of its view;
 2. every certificate it carries verifies;
@@ -44,17 +48,16 @@ member's liveness is unchanged. A message the member signed itself is never drop
      keyed by (kind, view, block hash, signer bitmap, aggregate signature). The same certificate rides on
      many messages, so the cache makes this one verification per certificate.
    - A certificate that fails: Ignore (later Reject, rule 6).
-3. **One copy per signed content.**
+3. **One copy per signed content, with carried-certificate precedence (section 8).**
    - Key = (message type, view, signer index, signing-root hash).
    - The first copy whose signature and carried certificates verify is Accepted and forwarded.
-   - A later copy with the same key and different carried fields is Ignored: not forwarded, no penalty,
-     still delivered locally once per distinct carried certificate, so a higher HighQC is not lost.
+   - A later copy with the same key is forwarded only under section 8. Otherwise it is Ignored: not
+     forwarded, no penalty, still delivered locally once per distinct carried certificate.
    - The key set is pruned below the node's current view minus the late window (AM34 item 6).
-4. **Own messages first.**
-   - Locally published messages skip the queue (they are already signed and verified by construction).
-   - The validator's concurrency and the per-topic throttle are sized so relayed verification can never
-     delay or drop this member's own votes, commit votes, timeouts or proposals. Concretely: a separate
-     priority path, or a reserve of the validation workers that relayed traffic cannot take.
+4. **Own messages first.** Locally published messages are validated inline by pubsub (`local`) and never wait in
+   `validateQ`. Relayed traffic is bounded per configured peer before it reaches the shared queue (section 7),
+   so it cannot delay or drop this member's own votes, commit votes, timeouts or proposals. Sizing or reserving
+   workers is not relied on.
 5. **Cost bound.**
    - One BLS verification is ~1 ms. Per view a member sees about n votes + n commit votes + n timeouts +
      1 proposal with a few certificates, ~3n + 4 verifications. With n = 7 that is ~25 ms of CPU per view,
@@ -93,9 +96,85 @@ member's liveness is unchanged. A message the member signed itself is never drop
 - **Mixed fleet:** one verifying gov5 member among non-verifying members (pin) for 15 minutes of commits.
   Then all three clients verifying. Measure timeouts, commit cadence and CPU per view.
 
-## 6. Open questions for the coordinator
+## 6. Coordinator answers (2026-12-17)
 
-1. Release 1 Ignore-only, Reject later: agreed?
-2. Should a message with a valid signature and an invalid carried certificate be delivered locally (the
-   engine verifies and drops the certificate) or dropped outright?
-3. Is a per-peer failure bound (rule 5) wanted in release 1, or only after measurement?
+1. Release 1 is Ignore-only. Reject comes later, by a separate ruling once all three clients verify.
+2. A valid signature with an invalid carried certificate is delivered locally (the engine already verifies
+   carried certificates before use, on the pin and on main) and not forwarded. Dropping it outright would let
+   a configured peer suppress an honest member's vote or Timeout by re-wrapping it first.
+3. The per-peer failure bound comes after measurement, not in release 1.
+
+## 7. The dropped-honest-copy class (pubsub v0.19.0, the version in main's go.mod)
+
+The flood failure: a flooder fills validation, an honest copy is dropped, but its message id is already
+marked seen, so the same honest copy from another peer is refused as a duplicate and the content is lost.
+Sizing workers or reserving some was tried and does not hold under a sustained flood. What can be shown from
+the v0.19.0 source:
+
+- **Where a message can be dropped, and whether it is marked seen first** (`handleIncomingRPC`, `pubsub.go`;
+  `validation.go`):
+  1. App-specific RPC inspector (`WithAppSpecificRpcInspector`, `pubsub.go:1496`): runs first, on the whole
+     RPC. A drop here happens before IDONTWANT and before any seen mark.
+  2. `AcceptFrom` (`:1555`), blacklist, subscription filter: before seen.
+  3. `rt.Preprocess` (`:1579`): sends IDONTWANT for messages of at least `IDontWantMessageThreshold` bytes
+     (default 1024, `gossipsub.go:82`, `:876-911`) BEFORE validation.
+  4. `validation.Push` (`validation.go:251-262`): a full `validateQ` drops the message BEFORE `markSeen`
+     (`RejectValidationQueueFull`). A later copy of the same id is processed.
+  5. `validate` (`:329`) marks it seen, then splits the validators. **Inline** validators
+     (`WithValidatorInline(true)`) run right there on the validate worker, with no throttle (`:346-360`).
+     **Async** validators (the default) go through the global throttle (`:369-376`) and the per-topic throttle
+     (`validateSingleTopic`, `:480-488`). Both drop AFTER the seen mark (`RejectValidationThrottled`).
+- **Today the hotstuff consensus validator is async**: `gossip_validator.go:60` registers it without
+  `WithValidatorInline`. So the throttle drop after the seen mark, the failing case, applies today.
+
+The specification (behind the allowlist, senders = the configured set S, |S| small):
+
+- **(a) Per-configured-peer bounded queues with fair service.** An app-specific RPC inspector keeps one
+  budget per configured peer: messages per window, for the consensus topics only. An RPC whose messages
+  exceed the sending peer's budget is dropped at point 1: before IDONTWANT, before any seen mark, before the
+  shared queue. A flooder exhausts only its own budget. Honest peers' budgets are untouched, and a dropped
+  honest copy (if an honest peer ever overran) is not marked seen, so another peer's copy of it is still
+  taken.
+- **(b) Inline validation.** Register the consensus validators with `WithValidatorInline(true)`. The only
+  remaining drop inside pubsub is then the full `validateQ` at point 4, which is before the seen mark. The
+  bound that keeps it from filling: the sum over S of the per-peer budgets (in messages per window) times
+  the per-message validation cost must stay below the validate workers' capacity per window, and the sum of
+  budgets must stay below `WithValidateQueueSize`. With |S| = 6 peers, about 3n + 4 consensus messages per
+  view per origin, and a verified-certificate cache, this is a measured number, not a guess. It goes into
+  the spec with the measurement.
+- **(c) IDONTWANT.** Set `IDontWantMessageThreshold` above the consensus maximum message size for these
+  nodes, so a copy is never announced as "don't want" before it has been validated. Alternatively, show that
+  under (a) and (b) no message is dropped after Preprocess. The first is simpler.
+- **What this does not cover:** a message id is a hash of topic and data (`internal/p2p/message_id.go`), so a
+  re-wrapped copy has a different id from the honest one. The seen mark of one never blocks the other.
+  Section 8 decides which of them propagates.
+- **If (a)-(c) cannot be shown by test** (a flood test where an honest copy arrives during a sustained flood
+  from one configured peer and must be delivered and forwarded), the rule stays relay-only and is not run on
+  validators.
+
+## 8. Carried-certificate precedence (the "first copy decides" lever)
+
+Attack: a configured Byzantine peer forwards an honest member's Timeout re-wrapped with a valid but LOWER
+HighQC before the honest copy arrives. With "first verified copy wins", the honest copy with the higher
+HighQC is only delivered locally. Beyond a full mesh (relays, followers, a partitioned member) the highest QC
+then never arrives: a liveness lever.
+
+Rule:
+- For each key (section 3, rule 3), keep the highest carried-certificate view forwarded so far, per carried
+  field (HighQC, HighTC, JustifyQC, PrepareQC).
+- A later copy with the same key is **forwarded** when it verifies and at least one carried certificate is
+  strictly higher by view than any forwarded for that key, and none is lower than the forwarded one in a
+  field where the earlier copy carried one. It is bounded to **2 extra forwards per key**. After that, later
+  copies are delivered locally only.
+- **Prefer the signer's own copy.** A copy received directly from its signer (the pubsub sender's peer id is
+  the signer's configured peer id) is forwarded even if a copy with the same key was forwarded before. It
+  counts toward the per-key bound only when it adds nothing higher.
+- TxRootHash on a proposal is not ordered. Proposals travel on the Rotor direct streams from the leader
+  too. A gossip proposal copy whose TxRootHash differs from the forwarded one is not forwarded; it is
+  delivered locally, and the engine's own checks decide.
+
+## 9. Open before the spec goes to rs and 26
+
+- The budget numbers in 7(a)/(b), from a measurement on the T2 flood set with inline validation.
+- rs and 26: the equivalent of points 1-5 in their gossip stacks. The spec states the property (no drop after
+  a seen mark; per-peer fairness), not the Go mechanism.
