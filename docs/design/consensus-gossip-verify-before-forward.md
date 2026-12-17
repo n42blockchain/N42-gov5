@@ -178,3 +178,19 @@ Rule:
 - The budget numbers in 7(a)/(b), from a measurement on the T2 flood set with inline validation.
 - rs and 26: the equivalent of points 1-5 in their gossip stacks. The spec states the property (no drop after
   a seen mark; per-peer fairness), not the Go mechanism.
+
+## 10. Coordinator ruling on section 7 (2026-12-17)
+
+The spec in section 7 is approved for a PROTOTYPE on a branch, not for merge: a per-configured-peer budget in
+the RPC inspector before any seen mark, `WithValidatorInline(true)`, and the IDONTWANT threshold above the
+consensus maximum size.
+
+The proof is the flood test: a member key floods valid and invalid copies at the rates n42-26 measured
+(3-4k messages/s). Pass:
+- no honest message is lost, counted as honest copies delivered per member, not only commit cadence;
+- no own message is delayed;
+- the inline BLS cost (~1 ms per message on the read path) does not stall the pubsub loop. The per-peer budget
+  must bound it, with the cost of an honest burst of 3n + 4 messages per view shown.
+
+If the test cannot show this, the rule is relay-only. The note goes to rs and 26 as the cross-client spec
+DRAFT only after the prototype result, with the numbers.

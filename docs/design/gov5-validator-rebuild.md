@@ -160,8 +160,13 @@ What the export takes, from `internal/snapshotjoin/export.go` and `cmd/n42-reth-
   - A follower stores them from Decide (`received Decide, committing block`).
   - So any node that commits blocks, at any index, validator or follower, produces the same three items. Two
     nodes exporting at the same moment may pick different P, both valid.
+- **A follower source** must hold that commit QC verified: the QC it stored from Decide must have passed its
+  own verification against the validator set. Otherwise the export waits or fails; it never writes an
+  unverified anchor.
 - **The importer** (`init-snapshot`) verifies the anchor against the genesis validator set and the header chain
-  and recomputes the root. It does not depend on which node exported.
+  and recomputes the root. **Its checks are unchanged whatever the source** (validator, follower, any index).
+- Coordinator ruling 2026-12-17: this design is accepted (P = the source's own applied head, Q = P+1,
+  anchor = the commit QC reaching Q; EXPORT_IDX in a new launcher version, default 0; R9 unchanged).
 
 Launcher change, in a NEW launcher version (the frozen one is untouched):
 
