@@ -1656,6 +1656,12 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		// import-time writers polluted (a losing sibling stamped as "head"
 		// permanently blocked the authorized branch switch that would have let
 		// the node rejoin the committed chain).
+		if !committedHeadFirstWriteLogged.Load() {
+			prev := rawdb.ReadHotStuffCommittedHead(tx)
+			committedHeadFirstWriteLogged.Store(true)
+			log.Info("committed-head marker: first write in this process", "number", headNum, "hash", hash,
+				"previous", prev)
+		}
 		if werr := rawdb.WriteHotStuffCommittedHead(tx, hash); werr != nil {
 			return werr
 		}
@@ -4236,3 +4242,8 @@ func (bc *BlockChain) executedRootIn(tx kv.Getter, h *block.Header) (types.Hash,
 	}
 	return r.Root, true
 }
+
+// committedHeadFirstWriteLogged makes the first committed-head marker write
+// of the process log one INFO line (operators check it after a restart or an
+// upgrade); later writes are silent.
+var committedHeadFirstWriteLogged atomic.Bool
