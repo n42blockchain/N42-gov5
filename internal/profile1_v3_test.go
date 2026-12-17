@@ -166,6 +166,8 @@ type v3Runner struct {
 	lastGP       *common.GasPool
 	lastUsedGas  uint64
 	lastRequests []hexutil.Bytes
+	// lastReturns holds each transaction's return data of the last run.
+	lastReturns [][]byte
 }
 
 func newV3Runner(t *testing.T, add map[types.Address]conf.GenesisAccount) (*v3Runner, types.Hash) {
@@ -330,13 +332,15 @@ func (r *v3Runner) execute(name string, header *block.Header, txs []*transaction
 	hashFn := func(uint64) types.Hash { return types.Hash{} }
 	raw := make([]hexutil.Bytes, 0, len(txs))
 	receipts := make([]*block.Receipt, 0, len(txs))
+	returns := make([][]byte, 0, len(txs))
 	for i, tx := range txs {
 		ibs.Prepare(tx.Hash(), types.Hash{}, i)
-		receipt, _, err := ApplyTransaction(r.cfg, hashFn, nil, &coinbase, gp, ibs, state.NewNoopWriter(), header, tx, &usedGas, vm2.Config{})
+		receipt, ret, err := ApplyTransaction(r.cfg, hashFn, nil, &coinbase, gp, ibs, state.NewNoopWriter(), header, tx, &usedGas, vm2.Config{})
 		if err != nil {
 			r.t.Fatalf("%s: tx %d: %v", name, i, err)
 		}
 		receipts = append(receipts, receipt)
+		returns = append(returns, ret)
 		enc, err := transaction.EncodeEthereumTransaction(tx)
 		if err != nil {
 			r.t.Fatal(err)
@@ -358,7 +362,7 @@ func (r *v3Runner) execute(name string, header *block.Header, txs []*transaction
 	if err := ibs.CommitBlock(rules, state.NewPlainStateWriter(rwtx, rwtx, number)); err != nil {
 		r.t.Fatalf("%s: commit: %v", name, err)
 	}
-	r.lastHeader, r.lastRoot, r.lastReceipts, r.lastGP, r.lastUsedGas, r.lastRequests = header, root, receipts, gp, usedGas, requests
+	r.lastHeader, r.lastRoot, r.lastReceipts, r.lastGP, r.lastUsedGas, r.lastRequests, r.lastReturns = header, root, receipts, gp, usedGas, requests, returns
 	return root, accounts, storage, raw
 }
 
