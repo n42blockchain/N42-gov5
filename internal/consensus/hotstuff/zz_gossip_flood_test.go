@@ -361,6 +361,8 @@ type floodRun struct {
 	// genuine one only. certDelivered: the genuine copy reached the member.
 	certView      ViewNumber
 	certRoots     [floodN][2]int
+	certBadCert   [floodN]uint64 // guard BadCert delta over the certificate-only view
+	certForgedN   int            // forged copies published
 	certDelivered [floodN][2]bool
 	sideStalls    [floodN]uint64 // side-record queue full (sender waited)
 	floodSent     uint64
@@ -734,6 +736,9 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: d, CommitQC: certs[v-1]}}, // vote domain
 			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: floodBlock(v - 5), CommitQC: k.commitQC(v - 1)}},
 			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: d, CommitQC: zeroCQC}},
+			// Mismatched view (review B1(ii)): a genuine CommitQC of
+			// another view inside a Decide of view v-1.
+			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: floodBlock(v - 2), CommitQC: k.commitQC(v - 2)}},
 		} {
 			certForged = append(certForged, vtfGossipTB(t, m))
 		}
@@ -897,6 +902,12 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			}
 		}
 		if j == certJ {
+			run.certForgedN = len(certForged)
+			for i := 0; i < floodByz; i++ {
+				if g := svcs[i].guard; g != nil {
+					run.certBadCert[i] = g.stats().BadCert
+				}
+			}
 			for _, w := range certForged {
 				if err := topics[floodByz].Publish(ctx, w); err != nil {
 					t.Errorf("forged certificate-only publish: %v", err)
@@ -990,6 +1001,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				if g := svcs[i].guard; g != nil {
 					run.certRoots[i][0] = g.forwardedRoots(guardKey{typ: MsgPrepareQC, view: run.certView, signer: guardCertOnlySigner})
 					run.certRoots[i][1] = g.forwardedRoots(guardKey{typ: MsgDecide, view: run.certView - 1, signer: guardCertOnlySigner})
+					run.certBadCert[i] = g.stats().BadCert - run.certBadCert[i]
 				}
 			}
 		}
@@ -1249,6 +1261,15 @@ func TestConsensusGossipFlood(t *testing.T) {
 	t.Logf("BOUND: all 6 peers at full budget: %d msgs per %v <= validate queue 1024; %v of validate time per %v",
 		6*budget, window, time.Duration(6*budget)*perMsg, window)
 
+	// Nit N-f: the side record never held up delivery in any timed leg.
+	for _, r := range runs {
+		for i := 0; i < floodByz; i++ {
+			if r.sideStalls[i] != 0 {
+				t.Errorf("%s: member %d side-record queue full %d times: latency may be contaminated", r.name, i, r.sideStalls[i])
+			}
+		}
+	}
+
 	// Own-lane case: the flooder empties its relay lane relaying, and its
 	// own honest votes still reach every honest member, on its own-signed
 	// lane. (The contrast run, lane off, is reported, not asserted.)
@@ -1328,6 +1349,11 @@ func TestConsensusGossipFlood(t *testing.T) {
 		// take no root slot; the genuine PrepareQC and Decide are the one
 		// root forwarded and reach every honest member.
 		for slot, name := range []string{"PrepareQC", "Decide"} {
+			if slot == 0 && on.certBadCert[i] < uint64(on.certForgedN) {
+				// Nit N-g: the forged copies reached this member's guard
+				// and failed there (else the case passes vacuously).
+				t.Errorf("guard on: member %d BadCert rose by %d over view %d, want >= %d forged copies", i, on.certBadCert[i], on.certView, on.certForgedN)
+			}
 			if n := on.certRoots[i][slot]; n != 1 {
 				t.Errorf("guard on: member %d forwarded %d %s roots at view %d after forged copies, want 1 (the genuine)", i, n, name, on.certView)
 			}
@@ -1416,8 +1442,8 @@ func floodReport(t *testing.T, r *floodRun) {
 			}
 		}
 		fmt.Fprintf(&b, "side-record queue stalls per member: %v\n", r.sideStalls[:floodByz])
-		fmt.Fprintf(&b, "certificate-only (forged PrepareQC/Decide first, view %d): genuine roots forwarded per member %v, delivered %v\n",
-			r.certView, r.certRoots[:floodByz], r.certDelivered[:floodByz])
+		fmt.Fprintf(&b, "certificate-only (%d forged PrepareQC/Decide first, view %d): genuine roots forwarded per member %v, delivered %v, BadCert delta %v\n",
+			r.certForgedN, r.certView, r.certRoots[:floodByz], r.certDelivered[:floodByz], r.certBadCert[:floodByz])
 		fmt.Fprintf(&b, "re-sent Timeout (member 0, view %d, HighQC raised twice) re-forwards counted per member: %v\n", r.eqView[0], r.resendReforwards[:floodByz])
 		fmt.Fprintf(&b, "re-wrap attack on member %d's Timeout at view %d (want HighQC %d at the engine): highest HighQC handed to each engine %v\n",
 			floodVictim, r.attackView, r.attackView+2, r.victimHigh[:floodByz])
