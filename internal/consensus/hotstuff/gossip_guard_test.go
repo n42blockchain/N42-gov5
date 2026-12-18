@@ -1128,3 +1128,29 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	}
 	_ = s2
 }
+
+// Fourth review N1: an adopted Decide whose view entry cannot be journalled
+// rolls the round state back, committed QC included; the guard's committed
+// hint follows it back instead of staying one adoption jump above.
+func TestCommittedHintFollowsAdoptionUnwind(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const v ViewNumber = 6
+	e, out := am33bEngine(t, setup, 0, v, true)
+	j := &v131OrderJournal{out: out, fail: true, newViewAt: map[ViewNumber]bool{}}
+	e.SetVoteJournal(j)
+	e.mu.Lock()
+	before := e.roundState.LastCommittedQC().View
+	qc := QuorumCertificate{View: v + 3, BlockHash: repeatedHash(0x33)}
+	_, err := e.enterAdopted(&qc, v+4, adoptSrc{name: "test-decide", decide: true})
+	after := e.roundState.LastCommittedQC().View
+	e.mu.Unlock()
+	if err == nil {
+		t.Fatal("entry journalled despite the failing journal")
+	}
+	if after != before {
+		t.Fatalf("committed QC %d after the unwind, want %d", after, before)
+	}
+	if h := ViewNumber(e.committedHint.Load()); h != after {
+		t.Fatalf("committed hint %d, round state %d", h, after)
+	}
+}
