@@ -35,8 +35,10 @@
 // box); it must move off the lock before |V| exceeds about 20 or views drop
 // below about 500 ms.
 //
-// Stated limit: this evidence is BEST EFFORT. A forger who saturates the
-// bound in a view stops NON-LEADER evidence for that view. The leader path is
+// Stated limit: this evidence is BEST EFFORT. A forger who drains the
+// engine-wide bucket (about 4n+8 forged copies per second) stops NON-LEADER
+// evidence in every reachable view for that refill interval; a forger who
+// spends one view's cap stops it for that view. The leader path is
 // unchanged, so the result is never worse than before (leader-only evidence).
 //
 // Scope: the current view and the late window (lateVoteWindow views back).
@@ -58,8 +60,9 @@ import (
 
 // sideVerifyCap is the most side-record signature verifications one view
 // may spend: 4 per validator (two rounds, a first copy and a conflicting one
-// each) plus a small slack. Saturating it stops non-leader evidence for that
-// view only; the leader path is unchanged, so the result is never worse than
+// each) plus a small slack. Spending it stops non-leader evidence for that
+// view (draining the engine-wide bucket stops it in every reachable view for
+// the refill interval); the leader path is unchanged, so never worse than
 // leader-only evidence.
 func sideVerifyCap(n uint32) int { return 4*int(n) + 8 }
 
@@ -193,7 +196,7 @@ func (e *ConsensusEngine) checkLateSideVote(commit bool, view ViewNumber, voter 
 // reports whether a verification ran. It is the side record's only
 // signature check and counts every call (e.sideVoteVerifies) for tests.
 func (e *ConsensusEngine) sideVerify(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte) (ok, done bool) {
-	if b.verifies >= sideVerifyCap(b.vs.Len()) || !e.sideBucket.take(b.vs.Len(), e.roundState.CurrentView()) {
+	if b.verifies >= sideVerifyCap(b.vs.Len()) || !e.sideBucket.take(e.sideBucketSize(b), e.roundState.CurrentView()) {
 		return false, false
 	}
 	b.verifies++
@@ -318,4 +321,14 @@ func peerTag(from string) string {
 		return "local"
 	}
 	return peer.ID(from).String()
+}
+
+// sideBucketSize is the engine-wide bucket's refill size: the current set's
+// |V| (not the asking record's, which may be a late record of an older
+// epoch), falling back to the record's set only when no current set exists.
+func (e *ConsensusEngine) sideBucketSize(b *sideVoteView) uint32 {
+	if vs := e.validatorSet(); vs != nil {
+		return vs.Len()
+	}
+	return b.vs.Len()
 }
