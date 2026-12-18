@@ -716,3 +716,19 @@ Fixes on top of 65e3a074e (review `audit-notes/REVIEW-consensus-gossip-guard-65e
 - **N-a.** The own-signed lane is enabled for `encoder.SszNetworkEncoder` by value or by pointer.
 - **N-b.** The off-path signature counter is `signerSigVerified` and counts these NewViews as well as stale and
   far-ahead votes.
+
+### 14.7 Seventh review (2026-12-18)
+
+Fixes on top of f1969aec2 (review `audit-notes/REVIEW-consensus-gossip-guard-f1969aec2-20261218-1030.md`).
+- **S1, TC of a stall-window NewView.** A NewView below the F2 floor is handed off only if `TimeoutCert.View` is
+  non-zero, certifiable and `viewAfterTC(TimeoutCert.View) == View` (the rule `processNewView` applies on the
+  forward path), and its HighQC verifies explicitly (a view-0 HighQC must be the genesis QC). A view-0 TC used to
+  skip the HighQC, which the engine's late path (`adoptLateNewViewQC`) verifies under `e.mu`.
+- **View-0 certificates on every path.** `verifyCarriedCerts` treated any view-0 certificate as absent, so a genuine
+  vote, timeout, proposal or NewView re-wrapped with a view-0 HighTC around a forged HighQC was forwarded on the
+  main path. A view-0 QC must now be the genesis QC and a view-0 TC must be empty (no signers, no signature, empty
+  HighQC); anything else takes the bad-certificate path. Honest nodes start at view 1 and never certify view 0.
+  Where a view-0 certificate is still treated as absent: `carriedOf` and `carriedID` (only empty ones reach them on
+  the verified path), `certOnlyBinding` and the H2-v4 Decide check (dropped, never handed off). In the engine a
+  view-0 certificate is never verified or adopted (`processEmbeddedTC`, `verifyEmbeddedQC`, `adoptEmbeddedQC`), so
+  a copy handed off with one costs no pairing under `e.mu`.
