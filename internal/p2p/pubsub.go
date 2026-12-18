@@ -270,8 +270,15 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 		pubsub.WithMaxMessageSize(int(GossipMaxSize())),
 		pubsub.WithValidateQueueSize(pubsubQueueSize),
 		pubsub.WithSeenMessagesTTL(seenMessagesTTL),
-		pubsub.WithGossipSubParams(pubsubGossipParam()),
-		pubsub.WithRawTracer(gossipTracer{host: s.host}),
+		pubsub.WithGossipSubParams(s.gossipParams()),
+		pubsub.WithRawTracer(gossipTracer{host: s.host, drops: &s.gossipDrops}),
+	}
+	// PROTOTYPE consensus gossip guard (consensus_gossip_guard.go), off by
+	// default: (a) the per-peer consensus budget, before any seen mark.
+	if s.gossipGuard != nil {
+		opts = append(opts, pubsub.WithAppSpecificRpcInspector(s.gossipGuard.Inspect))
+		log.Warn("PROTOTYPE consensus gossip guard on", "budget", s.gossipGuard.Config().Budget,
+			"window", s.gossipGuard.Config().Window, "idontwantThreshold", s.gossipParams().IDontWantMessageThreshold)
 	}
 	// Peer scoring defends against peers this node did not choose. With
 	// discovery off the peer set is exactly the explicit --p2p.peer list, so
@@ -290,6 +297,20 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 	}
 	return opts
 }
+
+// gossipParams is pubsubGossipParam with, when the prototype consensus
+// gossip guard is on, (c): IDONTWANT only above the gossip wire cap.
+func (s *Service) gossipParams() pubsub.GossipSubParams {
+	p := pubsubGossipParam()
+	if s.gossipGuard != nil {
+		p = consensusGossipGuardParams(p)
+	}
+	return p
+}
+
+// GossipDropCounters returns the consensus-topic drop counters by pubsub
+// drop point.
+func (s *Service) GossipDropCounters() GossipDropCounts { return s.gossipDrops.snapshot() }
 
 func pubsubGossipParam() pubsub.GossipSubParams {
 	p := pubsub.DefaultGossipSubParams()

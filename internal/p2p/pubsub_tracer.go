@@ -18,6 +18,47 @@ var _ = pubsub.RawTracer(gossipTracer{})
 // for messages received and broadcasted through GossipSub.
 type gossipTracer struct {
 	host host.Host
+	// drops counts, per drop point, the consensus-topic messages this
+	// service dropped (nil: not counted). Read by GossipDropCounters.
+	drops *gossipDropCounters
+}
+
+// gossipDropCounters are the consensus-topic drop counters by pubsub drop
+// point (design note consensus-gossip-verify-before-forward, section 7).
+type gossipDropCounters struct {
+	queueFull     atomic.Uint64 // validate queue full (before the seen mark)
+	throttled     atomic.Uint64 // async validation throttled (after the seen mark)
+	ignored       atomic.Uint64 // validator Ignore
+	rejected      atomic.Uint64 // validator Reject
+	duplicate     atomic.Uint64 // already seen
+	delivered     atomic.Uint64 // delivered to the local subscription
+	validated     atomic.Uint64 // entered validation (marked seen)
+	undeliverable atomic.Uint64 // local subscriber too slow
+	throttledPeer atomic.Uint64 // router peer gater (all topics)
+	droppedRPC    atomic.Uint64 // outbound RPCs dropped, queue full (all topics)
+}
+
+// GossipDropCounts is a snapshot of gossipDropCounters.
+type GossipDropCounts struct {
+	QueueFull, Throttled, Ignored, Rejected, Duplicate, Delivered, Validated, Undeliverable uint64
+	ThrottledPeer, DroppedOutboundRPC                                                       uint64
+}
+
+func (c *gossipDropCounters) snapshot() GossipDropCounts {
+	if c == nil {
+		return GossipDropCounts{}
+	}
+	return GossipDropCounts{
+		QueueFull: c.queueFull.Load(), Throttled: c.throttled.Load(), Ignored: c.ignored.Load(),
+		Rejected: c.rejected.Load(), Duplicate: c.duplicate.Load(), Delivered: c.delivered.Load(),
+		Validated: c.validated.Load(), Undeliverable: c.undeliverable.Load(),
+		ThrottledPeer: c.throttledPeer.Load(), DroppedOutboundRPC: c.droppedRPC.Load(),
+	}
+}
+
+// consensusMsg reports whether msg is on a consensus topic and counted.
+func (g gossipTracer) consensusMsg(msg *pubsub.Message) bool {
+	return g.drops != nil && msg != nil && msg.Topic != nil && isConsensusGossipTopic(*msg.Topic)
 }
 
 func (g gossipTracer) AddPeer(_ peer.ID, _ protocol.ID) {}
@@ -50,6 +91,9 @@ func (g gossipTracer) ValidateMessage(msg *pubsub.Message) {
 		return
 	}
 	pubsubMessageValidate.WithLabelValues(*msg.Topic).Inc()
+	if g.consensusMsg(msg) {
+		g.drops.validated.Add(1)
+	}
 }
 
 func (g gossipTracer) DeliverMessage(msg *pubsub.Message) {
@@ -57,13 +101,29 @@ func (g gossipTracer) DeliverMessage(msg *pubsub.Message) {
 		return
 	}
 	pubsubMessageDeliver.WithLabelValues(*msg.Topic).Inc()
+	if g.consensusMsg(msg) {
+		g.drops.delivered.Add(1)
+	}
 }
 
-func (g gossipTracer) RejectMessage(msg *pubsub.Message, _ string) {
+func (g gossipTracer) RejectMessage(msg *pubsub.Message, reason string) {
 	if msg == nil || msg.Topic == nil {
 		return
 	}
 	pubsubMessageReject.WithLabelValues(*msg.Topic).Inc()
+	if !g.consensusMsg(msg) {
+		return
+	}
+	switch reason {
+	case pubsub.RejectValidationQueueFull:
+		g.drops.queueFull.Add(1)
+	case pubsub.RejectValidationThrottled:
+		g.drops.throttled.Add(1)
+	case pubsub.RejectValidationIgnored:
+		g.drops.ignored.Add(1)
+	default:
+		g.drops.rejected.Add(1)
+	}
 }
 
 func (g gossipTracer) DuplicateMessage(msg *pubsub.Message) {
@@ -71,6 +131,9 @@ func (g gossipTracer) DuplicateMessage(msg *pubsub.Message) {
 		return
 	}
 	pubsubMessageDuplicate.WithLabelValues(*msg.Topic).Inc()
+	if g.consensusMsg(msg) {
+		g.drops.duplicate.Add(1)
+	}
 }
 
 func (g gossipTracer) UndeliverableMessage(msg *pubsub.Message) {
@@ -78,6 +141,9 @@ func (g gossipTracer) UndeliverableMessage(msg *pubsub.Message) {
 		return
 	}
 	pubsubMessageUndeliverable.WithLabelValues(*msg.Topic).Inc()
+	if g.consensusMsg(msg) {
+		g.drops.undeliverable.Add(1)
+	}
 	// The library drops the message for a subscriber whose queue is full and
 	// says so only in its own Info log. Surface it: a dropped consensus
 	// message is a missing vote or timeout.
@@ -94,6 +160,9 @@ var undeliverableMessages atomic.Uint64
 func (g gossipTracer) ThrottlePeer(p peer.ID) {
 	agent := agentFromPid(p, g.host.Peerstore())
 	pubsubPeerThrottle.WithLabelValues(agent).Inc()
+	if g.drops != nil {
+		g.drops.throttledPeer.Add(1)
+	}
 }
 
 func (g gossipTracer) RecvRPC(rpc *pubsub.RPC) {
@@ -109,6 +178,9 @@ func (g gossipTracer) SendRPCCompleted(_ *pubsub.RPC, _ peer.ID, _ time.Duration
 
 func (g gossipTracer) DropRPC(rpc *pubsub.RPC, _ peer.ID) {
 	recordRPCMetrics(pubsubRPCSubDrop, pubsubRPCDrop, rpc)
+	if g.drops != nil {
+		g.drops.droppedRPC.Add(1)
+	}
 }
 
 // recordRPCMetrics records subscription and control message metrics from an RPC.

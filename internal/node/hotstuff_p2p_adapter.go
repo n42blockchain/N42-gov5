@@ -84,6 +84,16 @@ func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
 	}
 }
 
+// ConsensusGossipGuardEnabled forwards the PROTOTYPE consensus gossip guard
+// switch of the P2P service (false when it has none), so the hotstuff
+// consensus topic validator is registered inline with BLS verification.
+func (a *hotstuffP2PAdapter) ConsensusGossipGuardEnabled() bool {
+	if g, ok := a.P2P.(interface{ ConsensusGossipGuardEnabled() bool }); ok {
+		return g.ConsensusGossipGuardEnabled()
+	}
+	return false
+}
+
 // TopicPeerCount returns how many peers are subscribed to topic (zero when
 // the topic cannot be joined).
 func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {

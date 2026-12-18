@@ -63,6 +63,11 @@ type Service struct {
 	// allowlistState: the Profile-1 validator connection allowlist
 	// (allowlist.go); off until SetConnectionAllowlist.
 	allowlistState
+	// gossipGuard is the PROTOTYPE consensus gossip guard
+	// (consensus_gossip_guard.go); nil unless cfg.ConsensusGossipGuard.
+	gossipGuard *ConsensusGossipGuard
+	// gossipDrops counts consensus-topic drops by pubsub drop point.
+	gossipDrops gossipDropCounters
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map
@@ -103,6 +108,12 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		protectedPeers: make(map[peer.ID]struct{}),
 	}
 	s.isPreGenesis.Store(true)
+	if cfg.ConsensusGossipGuard {
+		s.gossipGuard = NewConsensusGossipGuard(ConsensusGossipGuardConfig{
+			Budget: cfg.ConsensusGossipBudget,
+			Window: time.Duration(cfg.ConsensusGossipWindowMs) * time.Millisecond,
+		})
+	}
 
 	// Static peers form the permanent mesh of a fixed validator set: protect
 	// them from the connection gater's bad-score rejection so a transient
