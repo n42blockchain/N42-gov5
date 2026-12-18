@@ -1017,8 +1017,11 @@ func (g *gossipGuard) stallNewView(ce *ConsensusEngine, msg *ConsensusMsg) (guar
 	// NewView succeeds, as processNewView requires on the forward path.
 	// verifyCarriedCerts treats a view-0 TC as absent and would then skip
 	// its HighQC, which the engine's late path (adoptLateNewViewQC)
-	// verifies under e.mu. viewAfterTC reads only chain rules fixed before
-	// the engine starts, so it is safe off the lock.
+	// verifies under e.mu. viewAfterTC is safe off the lock: it reads
+	// rotateOnTimeout / rotateOnTimeoutFrom / leaderTenure (set before the
+	// engine starts) and epochManager.EpochLength() (the engine's
+	// epochManager is set once at construction and its epochLength only
+	// by the EpochManager constructors; eighth review N2).
 	tcv := nv.TimeoutCert.View
 	if tcv == 0 || !certViewValid(tcv) || ce.viewAfterTC(tcv) != nv.View {
 		g.badCert.Add(1)

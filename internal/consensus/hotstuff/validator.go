@@ -309,6 +309,9 @@ func IsLeader(validatorIndex ValidatorIndex, view ViewNumber, vs *ValidatorSet) 
 
 // EpochManager manages validator set transitions across epochs.
 type EpochManager struct {
+	// epochLength is written only by the constructors and never after,
+	// so it may be read without a lock (the gossip guard's off-lock
+	// viewAfterTC relies on this).
 	epochLength    uint64
 	currentEpoch   uint64
 	currentSet     *ValidatorSet
