@@ -69,6 +69,7 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.viewCertReadyLocked() {
 		return ViewCertReceipt{}, ErrViewCertUnavailable
 	}
