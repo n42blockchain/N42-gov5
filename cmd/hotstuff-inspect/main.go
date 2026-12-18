@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -45,6 +46,48 @@ type record struct {
 	dir     string
 	state   *hotstuff.ConsensusState
 	journal int
+	ev      evidenceCount
+}
+
+// evidenceCount counts the raw keys under "equivocation/" in HotStuffState by
+// shape: legacy "equivocation/<view>/<validator>" (written before b16a5bf05),
+// kinded "equivocation/<view>/<validator>/<kind>", and anything else. The
+// count reads keys only, so a malformed key is counted, not skipped.
+type evidenceCount struct {
+	legacy, kinded, other int
+}
+
+const evidencePrefix = "equivocation/"
+
+func countEvidence(tx kv.Tx) (evidenceCount, error) {
+	var n evidenceCount
+	c, err := tx.Cursor(modules.HotStuffState)
+	if err != nil {
+		return n, nil // table absent on this node
+	}
+	defer c.Close()
+	for k, _, err := c.Seek([]byte(evidencePrefix)); k != nil; k, _, err = c.Next() {
+		if err != nil {
+			return n, err
+		}
+		key := string(k)
+		if !strings.HasPrefix(key, evidencePrefix) {
+			break
+		}
+		n.add(key)
+	}
+	return n, nil
+}
+
+func (n *evidenceCount) add(key string) {
+	switch len(strings.Split(strings.TrimPrefix(key, evidencePrefix), "/")) {
+	case 2:
+		n.legacy++
+	case 3:
+		n.kinded++
+	default:
+		n.other++
+	}
 }
 
 func main() {
@@ -116,6 +159,9 @@ func inspect(dir string) (record, error) {
 			return e
 		}
 		r.state = st
+		if r.ev, e = countEvidence(tx); e != nil {
+			return e
+		}
 		// Journal size is reported alongside because a non-empty journal is what
 		// the restore path has to survive on the next start.
 		c, e := tx.Cursor(modules.TxPoolJournal)
@@ -140,6 +186,7 @@ func inspect(dir string) (record, error) {
 func printRecord(r record) {
 	if r.state == nil {
 		fmt.Printf("%s: no persisted consensus state (journal=%d)\n", r.dir, r.journal)
+		printEvidence(r.ev)
 		fmt.Println("MAXVIEW=none")
 		return
 	}
@@ -160,7 +207,15 @@ func printRecord(r record) {
 		fmt.Printf("  WARNING: lastVoted (%d) is behind lockedQC (%d) — the vote record may have regressed\n",
 			s.LastVotedView, s.LockedQC.View)
 	}
+	printEvidence(r.ev)
 	fmt.Printf("MAXVIEW=%d\n", maxView(s))
+}
+
+// printEvidence prints the equivocation evidence key counts on one line. Before
+// a downgrade to a binary older than b16a5bf05, kinded must be 0 (runbook
+// "Equivocation evidence keys and downgrade").
+func printEvidence(n evidenceCount) {
+	fmt.Printf("EVIDENCE legacy=%d kinded=%d other=%d\n", n.legacy, n.kinded, n.other)
 }
 
 // maxView returns the highest view the record shows this node may have signed
