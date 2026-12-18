@@ -354,9 +354,18 @@ type floodRun struct {
 	// handed to each member's engine.
 	attackView ViewNumber
 	victimHigh [floodN]ViewNumber
-	floodSent  uint64
-	floodWall  time.Duration
-	wall       time.Duration
+	// Certificate-only case (amendment 2 point A, flood runs): at certView,
+	// before the honest burst, the flooder publishes forged PrepareQC (at
+	// certView) and Decide (at certView-1) copies. certRoots is the roots
+	// each member's guard forwarded per type (PrepareQC, Decide): the
+	// genuine one only. certDelivered: the genuine copy reached the member.
+	certView      ViewNumber
+	certRoots     [floodN][2]int
+	certDelivered [floodN][2]bool
+	sideStalls    [floodN]uint64 // side-record queue full (sender waited)
+	floodSent     uint64
+	floodWall     time.Duration
+	wall          time.Duration
 
 	// Snapshots at the start and end of the flood views.
 	guardAtStart, guardAtEnd     [floodN]gossipGuardStats
@@ -704,6 +713,31 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		}
 		victimOwn = attack[2]
 	}
+	// Certificate-only case: three forged copies per type, each a distinct
+	// root, sent before the genuine ones (honest burst of certView).
+	const certJ = attackJ + 1
+	run.certView = first + certJ
+	var certForged [][]byte
+	if flood && !opt.relayOnly {
+		v := run.certView
+		b, d := floodBlock(v), floodBlock(v-1)
+		zeroQC := certs[v]
+		zeroQC.View = 0
+		badQC := certs[v]
+		badQC.AggregateSignature = k.sign(floodByz, []byte("forged"))
+		zeroCQC := k.commitQC(v - 1)
+		zeroCQC.View = 0
+		for _, m := range []*ConsensusMsg{
+			{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: zeroQC}},
+			{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: k.commitQC(v)}}, // commit domain
+			{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: badQC}},
+			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: d, CommitQC: certs[v-1]}}, // vote domain
+			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: floodBlock(v - 5), CommitQC: k.commitQC(v - 1)}},
+			{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: d, CommitQC: zeroCQC}},
+		} {
+			certForged = append(certForged, vtfGossipTB(t, m))
+		}
+	}
 	// Member 0 re-sends its eqView Timeout twice, each with a higher HighQC.
 	var resend []floodMsg
 	{
@@ -862,6 +896,14 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				run.window = time.Since(run.windowStart)
 			}
 		}
+		if j == certJ {
+			for _, w := range certForged {
+				if err := topics[floodByz].Publish(ctx, w); err != nil {
+					t.Errorf("forged certificate-only publish: %v", err)
+				}
+			}
+			time.Sleep(50 * time.Millisecond) // forged copies arrive first
+		}
 		// Each honest member publishes its own messages of the burst.
 		var pw sync.WaitGroup
 		for i := 0; i < floodByz; i++ {
@@ -943,6 +985,14 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				}
 			}
 		}
+		if j == certJ+1 {
+			for i := 0; i < floodByz; i++ {
+				if g := svcs[i].guard; g != nil {
+					run.certRoots[i][0] = g.forwardedRoots(guardKey{typ: MsgPrepareQC, view: run.certView, signer: guardCertOnlySigner})
+					run.certRoots[i][1] = g.forwardedRoots(guardKey{typ: MsgDecide, view: run.certView - 1, signer: guardCertOnlySigner})
+				}
+			}
+		}
 		for c, ej := range eqJs {
 			if j != ej+1 {
 				continue
@@ -994,6 +1044,21 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		}
 		run.other[i] = rec.other[i]
 		run.viaLocal[i] = rec.viaLocal[i]
+		run.sideStalls[i] = sideStalls[i].Load()
+		for _, m := range perView[certJ] {
+			slot := -1
+			switch m.msg.Type {
+			case MsgPrepareQC:
+				slot = 0
+			case MsgDecide:
+				slot = 1
+			}
+			if slot < 0 {
+				continue
+			}
+			_, got := rec.got[i][m.hash]
+			run.certDelivered[i][slot] = got || m.origin == i
+		}
 		run.victimHigh[i] = rec.victimHigh[i]
 		for c := range rec.eqRoots {
 			for slot := range rec.eqRoots[c][i] {
@@ -1259,6 +1324,17 @@ func TestConsensusGossipFlood(t *testing.T) {
 		if i != floodVictim && on.victimHigh[i] != on.attackView+2 {
 			t.Errorf("guard on: member %d engine got the victim's Timeout with HighQC %d, want %d", i, on.victimHigh[i], on.attackView+2)
 		}
+		// Amendment 2 point A: forged certificate-only copies sent first
+		// take no root slot; the genuine PrepareQC and Decide are the one
+		// root forwarded and reach every honest member.
+		for slot, name := range []string{"PrepareQC", "Decide"} {
+			if n := on.certRoots[i][slot]; n != 1 {
+				t.Errorf("guard on: member %d forwarded %d %s roots at view %d after forged copies, want 1 (the genuine)", i, n, name, on.certView)
+			}
+			if !on.certDelivered[i][slot] {
+				t.Errorf("guard on: member %d never got the genuine %s of view %d after forged copies", i, name, on.certView)
+			}
+		}
 		// Ruling item 3: the late-path hand-off is behind the inspector,
 		// so it never exceeds what the per-peer budget admitted.
 		if on.guardSt[i].LocalHandoff > on.budget[i].Admitted {
@@ -1339,6 +1415,9 @@ func floodReport(t *testing.T, r *floodRun) {
 					i, r.eqForwarded[c][i], r.eqDelivered[c][i], r.eqEvidence[c][i], r.eqVoteEvidence[c][i], role)
 			}
 		}
+		fmt.Fprintf(&b, "side-record queue stalls per member: %v\n", r.sideStalls[:floodByz])
+		fmt.Fprintf(&b, "certificate-only (forged PrepareQC/Decide first, view %d): genuine roots forwarded per member %v, delivered %v\n",
+			r.certView, r.certRoots[:floodByz], r.certDelivered[:floodByz])
 		fmt.Fprintf(&b, "re-sent Timeout (member 0, view %d, HighQC raised twice) re-forwards counted per member: %v\n", r.eqView[0], r.resendReforwards[:floodByz])
 		fmt.Fprintf(&b, "re-wrap attack on member %d's Timeout at view %d (want HighQC %d at the engine): highest HighQC handed to each engine %v\n",
 			floodVictim, r.attackView, r.attackView+2, r.victimHigh[:floodByz])
