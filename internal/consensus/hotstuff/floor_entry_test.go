@@ -317,3 +317,40 @@ func TestFloorEntryRecordPinLayout(t *testing.T) {
 		}
 	}
 }
+
+// One WARN line per entry, naming F, E and the mode; none when nothing is
+// entered (switch off, a second start at E, a refused entry).
+func TestFloorEntryLogsOneLine(t *testing.T) {
+	type line struct {
+		mode     FloorEntryMode
+		floor, e ViewNumber
+	}
+	var lines []line
+	prev := logFloorEntry
+	logFloorEntry = func(mode FloorEntryMode, floor, entry, _, _, _ ViewNumber) {
+		lines = append(lines, line{mode, floor, entry})
+	}
+	t.Cleanup(func() { logFloorEntry = prev })
+
+	setup := newTestSetup(t, 7)
+	db := memdb.NewTestDB(t)
+	start := func(floor uint64, mode FloorEntryMode) {
+		e, _, s := feMember(t, setup, 0, db, &floor, mode)
+		if err := s.recoverState(); err != nil {
+			t.Fatal(err)
+		}
+		e.SetVoteJournal(s)
+	}
+	start(395, FloorEntryOff)
+	if len(lines) != 0 {
+		t.Fatalf("switch off logged %v", lines)
+	}
+	start(395, FloorEntryDirect)
+	if len(lines) != 1 || lines[0] != (line{FloorEntryDirect, 395, 400}) {
+		t.Fatalf("entry logged %v, want one line F 395 E 400 mode direct", lines)
+	}
+	start(395, FloorEntryDirect) // already at E: no second line
+	if len(lines) != 1 {
+		t.Fatalf("restart at E logged again: %v", lines)
+	}
+}
