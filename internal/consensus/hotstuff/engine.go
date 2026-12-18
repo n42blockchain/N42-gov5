@@ -449,6 +449,14 @@ type ConsensusEngine struct {
 	// floorEntryMode selects the floor-entry prototype (floor_entry.go);
 	// FloorEntryOff keeps the TC walk. Guarded by e.mu.
 	floorEntryMode FloorEntryMode
+	// journalFloor is the highest floor restored from the journal
+	// (RestoreVoteFloor): a direct floor entry is one-shot and refuses an
+	// operator floor at or below it. Guarded by e.mu.
+	journalFloor ViewNumber
+	// eventsStarted is set by the first event, timer expiry or announce
+	// the engine handles; EnterOperatorFloor refuses after it. Guarded by
+	// e.mu.
+	eventsStarted bool
 
 	// joinCert is the highest join certificate this node formed (V14-1 JC
 	// amendment): the f + 1 verified Timeouts of its latest weak-sync join.
@@ -1979,6 +1987,7 @@ func (e *ConsensusEngine) ConsecutiveTimeouts() uint32 {
 func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	// AM50 3a: re-check a lock kept unverified at restore before and after
 	// every event (an event can stage or enter the epoch of its view); a
 	// failed authoritative check stops this engine.
@@ -2020,6 +2029,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 func (e *ConsensusEngine) OnTimeout() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	e.recheckRestoreMarksLocked() // AM50 3a, as in ProcessEvent
 	if e.restoreHalt != nil {
 		return e.restoreHalt

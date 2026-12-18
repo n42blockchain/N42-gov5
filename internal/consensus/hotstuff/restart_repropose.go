@@ -105,6 +105,7 @@ func (e *ConsensusEngine) restartReproposalRefusedLocked(view ViewNumber, bound 
 func (e *ConsensusEngine) AnnounceStartViewWith(view ViewNumber, held *StartViewBlock) (sent, repropose bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.isMember() || e.roundState.CurrentView() != view || e.caughtUpView == view {
 		return false, false, nil
 	}
