@@ -2146,6 +2146,11 @@ func (n *Node) Start() error {
 				return fmt.Errorf("configure hotstuff vote floor: %w", err)
 			}
 		}
+		mode, err := hotstuff.ParseFloorEntryMode(n.config.NodeCfg.ConsensusFloorEntry)
+		if err != nil {
+			return err
+		}
+		svc.SetFloorEntryMode(mode)
 		members, memberIndexes, err := hotstuff.ParseMemberPeerList(n.config.NodeCfg.ConsensusMemberPeers)
 		if err != nil {
 			return fmt.Errorf("configure consensus member gate: %w", err)
