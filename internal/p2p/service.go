@@ -123,6 +123,7 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 			// Signer decodes per Window per mapped peer (0 = default).
 			DecodeBudget: cfg.ConsensusGossipDecodeBudget,
 		})
+		s.gossipGuard.SetTrustedPeers(s.guardTrustedPeer)
 	}
 
 	// Static peers form the permanent mesh of a fixed validator set: protect

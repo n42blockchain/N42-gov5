@@ -373,3 +373,19 @@ type allowlistState struct {
 	allowlistWarnWindow time.Time
 	allowlistWarnLines  int
 }
+
+// guardTrustedPeer reports a peer the node chose: on the connection
+// allowlist (when it is on) or a static peer. The consensus gossip guard
+// starts such a peer's bucket full and never puts it in the overflow
+// entry (third review NS2).
+func (s *Service) guardTrustedPeer(pid peer.ID) bool {
+	if _, ok := s.protectedPeers[pid]; ok {
+		return true
+	}
+	a := s.allowlist.Load()
+	if a == nil {
+		return false
+	}
+	_, ok := a.ids[pid]
+	return ok
+}

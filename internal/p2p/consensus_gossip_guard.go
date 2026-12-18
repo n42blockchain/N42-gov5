@@ -91,6 +91,9 @@ const (
 	// consensusGuardSweepEvery is how often idle per-peer state is removed:
 	// a bucket that would be full again is the same as no bucket.
 	consensusGuardSweepEvery = time.Minute
+	// consensusGuardNewPeerFillDiv: an unknown peer's new relay bucket
+	// starts at burst / this (third review NS2).
+	consensusGuardNewPeerFillDiv = 4
 )
 
 // consensusGuardOverflowPeer keys the shared state of peers above
@@ -168,6 +171,9 @@ type ConsensusGossipGuard struct {
 	now     func() time.Time
 
 	lane atomic.Pointer[signerLane]
+	// trusted reports a peer the node chose (allowlisted or static): its
+	// relay bucket starts full and never shares the overflow entry.
+	trusted atomic.Pointer[func(peer.ID) bool]
 
 	mu         sync.Mutex
 	buckets    map[peer.ID]*guardBucket
@@ -227,19 +233,42 @@ func (g *ConsensusGossipGuard) SetSignerLane(decode ConsensusSignerDecoder, peer
 func (g *ConsensusGossipGuard) Config() ConsensusGossipGuardConfig { return g.cfg }
 
 // take spends one token of from's relay bucket; false when it is empty.
-func (g *ConsensusGossipGuard) take(from peer.ID, now time.Time) bool {
-	return takeToken(g.buckets, from, now, g.cfg.Budget, g.rate)
+func (g *ConsensusGossipGuard) take(from peer.ID, now time.Time, known bool) bool {
+	return takeToken(g.buckets, from, now, g.cfg.Budget, g.rate, known)
 }
 
 // takeOwn spends one token of from's own-signed bucket.
 func (g *ConsensusGossipGuard) takeOwn(from peer.ID, now time.Time) bool {
-	return takeToken(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate)
+	return takeToken(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate, true)
+}
+
+// SetTrustedPeers sets the test for peers the node chose (allowlisted or
+// static); nil clears it.
+func (g *ConsensusGossipGuard) SetTrustedPeers(trusted func(peer.ID) bool) {
+	if trusted == nil {
+		g.trusted.Store(nil)
+		return
+	}
+	g.trusted.Store(&trusted)
+}
+
+// knownPeer: from is mapped to a member index or trusted.
+func (g *ConsensusGossipGuard) knownPeer(from peer.ID) bool {
+	if lane := g.lane.Load(); lane != nil {
+		if _, ok := lane.peerIndex[from]; ok {
+			return true
+		}
+	}
+	if t := g.trusted.Load(); t != nil {
+		return (*t)(from)
+	}
+	return false
 }
 
 // noteDropLocked counts a drop for from, in the overflow entry once the
 // map holds consensusGuardMaxPeers peers.
-func (g *ConsensusGossipGuard) noteDropLocked(from peer.ID) {
-	if _, ok := g.dropped[from]; !ok && len(g.dropped) >= consensusGuardMaxPeers {
+func (g *ConsensusGossipGuard) noteDropLocked(from peer.ID, known bool) {
+	if _, ok := g.dropped[from]; !ok && !known && len(g.dropped) >= consensusGuardMaxPeers {
 		from = consensusGuardOverflowPeer
 	}
 	g.dropped[from]++
@@ -276,9 +305,9 @@ func sweepBuckets(buckets map[peer.ID]*guardBucket, now time.Time, burst int, ra
 // budget allows now, the own-decode allowance (used only once the shared
 // one is spent) and its own-lane tokens (third review NB1).
 func (g *ConsensusGossipGuard) decodeAllowanceLocked(from peer.ID, now time.Time) (shared, ownDec, ownLane int) {
-	shared = int(peekTokens(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate))
-	ownDec = int(peekTokens(g.ownDecBuckets, from, now, consensusOwnDecodeFactor*g.cfg.OwnBudget, g.ownDecRate))
-	ownLane = int(peekTokens(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate))
+	shared = int(peekTokens(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate, true))
+	ownDec = int(peekTokens(g.ownDecBuckets, from, now, consensusOwnDecodeFactor*g.cfg.OwnBudget, g.ownDecRate, true))
+	ownLane = int(peekTokens(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate, true))
 	return shared, ownDec, ownLane
 }
 
@@ -293,22 +322,22 @@ func (g *ConsensusGossipGuard) chargeDecodes(from peer.ID, now time.Time, shared
 	}
 	g.mu.Lock()
 	for i := 0; i < shared; i++ {
-		takeToken(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate)
+		takeToken(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate, true)
 	}
 	for i := 0; i < ownDec; i++ {
-		takeToken(g.ownDecBuckets, from, now, consensusOwnDecodeFactor*g.cfg.OwnBudget, g.ownDecRate)
+		takeToken(g.ownDecBuckets, from, now, consensusOwnDecodeFactor*g.cfg.OwnBudget, g.ownDecRate, true)
 	}
 	g.mu.Unlock()
 }
 
 // peekTokens is the tokens from's bucket would hold now, without taking.
-func peekTokens(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64) float64 {
+func peekTokens(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64, known bool) float64 {
 	b, ok := buckets[from]
-	if !ok && len(buckets) >= consensusGuardMaxPeers {
+	if !ok && !known && len(buckets) >= consensusGuardMaxPeers {
 		b, ok = buckets[consensusGuardOverflowPeer]
 	}
 	if !ok {
-		return float64(burst)
+		return newBucketTokens(burst, known)
 	}
 	t := b.tokens
 	if el := now.Sub(b.last); el > 0 {
@@ -320,16 +349,29 @@ func peekTokens(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, b
 	return t
 }
 
-// takeToken takes one token from from's bucket; a new peer above
-// consensusGuardMaxPeers uses the shared overflow bucket.
-func takeToken(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64) bool {
+// newBucketTokens is a new bucket's fill (third review NS2): full for a
+// known peer (mapped to a member index, allowlisted or a static peer), a
+// quarter of the burst for any other, so a peer-id churner gets no full
+// burst per new id.
+func newBucketTokens(burst int, known bool) float64 {
+	if known {
+		return float64(burst)
+	}
+	return float64(burst) / consensusGuardNewPeerFillDiv
+}
+
+// takeToken takes one token from from's bucket. A new unknown peer above
+// consensusGuardMaxPeers uses the shared overflow bucket; a known peer is
+// never put there (third review NS2), its own entries are bounded by the
+// member and allowlist sizes.
+func takeToken(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64, known bool) bool {
 	b, ok := buckets[from]
-	if !ok && len(buckets) >= consensusGuardMaxPeers {
+	if !ok && !known && len(buckets) >= consensusGuardMaxPeers {
 		from = consensusGuardOverflowPeer
 		b, ok = buckets[from]
 	}
 	if !ok {
-		b = &guardBucket{tokens: float64(burst), last: now}
+		b = &guardBucket{tokens: newBucketTokens(burst, known), last: now}
 		buckets[from] = b
 	} else if el := now.Sub(b.last); el > 0 {
 		b.tokens += float64(el.Nanoseconds()) * rate
@@ -403,6 +445,7 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 	}
 	var kept []*pb.Message
 	trimmed := false
+	known := g.knownPeer(from)
 	now := g.now()
 	g.mu.Lock()
 	g.sweepLocked(now)
@@ -425,7 +468,7 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 			}
 			g.ownOverflow.Add(1)
 		}
-		if g.take(from, now) {
+		if g.take(from, now, known) {
 			g.admittedTotal.Add(1)
 			if trimmed {
 				kept = append(kept, m)
@@ -433,7 +476,7 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 			continue
 		}
 		g.droppedTotal.Add(1)
-		g.noteDropLocked(from)
+		g.noteDropLocked(from, known)
 		if isOwn {
 			g.ownDropped.Add(1)
 		}

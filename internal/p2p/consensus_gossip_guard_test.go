@@ -35,6 +35,8 @@ func TestConsensusGossipGuardBudget(t *testing.T) {
 	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 3, Window: time.Second})
 	now := time.Unix(1000, 0)
 	g.now = func() time.Time { return now }
+	// Known peers start with a full bucket (unknown ones: TestConsensusGossipGuardNewPeerFill).
+	g.SetTrustedPeers(func(peer.ID) bool { return true })
 	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
 	other := "/n42/01020304/" + GossipTransactionMessage + "/ssz_snappy"
 	a, b := peer.ID("a"), peer.ID("b")
@@ -156,11 +158,12 @@ func TestConsensusGossipGuardOwnLane(t *testing.T) {
 	if got := signers(rpc); got != "11111" {
 		t.Fatalf("other kept %q, want 11111 (3 own + 2 overflow on its relay lane)", got)
 	}
-	// An unmapped peer only has the relay lane, whatever it carries.
+	// An unmapped (unknown) peer only has the relay lane, whatever it
+	// carries, and its new bucket starts at a quarter of the burst (NS2).
 	rpc = msgs('5', '5', '5', '5', '5')
 	_ = g.Inspect(unmapped, rpc)
-	if got := signers(rpc); got != "5555" {
-		t.Fatalf("unmapped kept %q, want 5555", got)
+	if got := signers(rpc); got != "5" {
+		t.Fatalf("unmapped kept %q, want 5", got)
 	}
 	// The lane off: everything is relay traffic again.
 	g.SetSignerLane(nil, nil)
@@ -210,7 +213,7 @@ func TestConsensusGossipGuardOffOptions(t *testing.T) {
 
 // Review S4: idle per-peer state is swept and every map is capped.
 func TestConsensusGossipGuardStateBounded(t *testing.T) {
-	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 2, Window: time.Second})
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 8, Window: time.Second}) // unknown peers start at 2
 	now := time.Unix(1000, 0)
 	g.now = func() time.Time { return now }
 	topic := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
@@ -332,5 +335,49 @@ func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
 	}
 	if p, _ := peerScoringParams(); p.BehaviourPenaltyWeight != params.BehaviourPenaltyWeight {
 		t.Fatal("BehaviourPenaltyWeight changed")
+	}
+}
+
+// Third review NS2: an unknown peer's new relay bucket starts at a quarter
+// of the burst; a known peer (mapped or trusted) starts full and never
+// shares the overflow entry, even with the maps at their cap.
+func TestConsensusGossipGuardNewPeerFill(t *testing.T) {
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 8, Window: time.Second})
+	now := time.Unix(1000, 0)
+	g.now = func() time.Time { return now }
+	topic := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
+	g.SetTrustedPeers(func(p peer.ID) bool { return p == "validator" })
+	g.SetSignerLane(func(string, []byte) (int, bool) { return 0, false }, map[peer.ID]int{"member": 1})
+	kept := func(p peer.ID, n int) int {
+		rpc := &pubsub.RPC{}
+		for i := 0; i < n; i++ {
+			rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &topic, Data: []byte{byte(i)}})
+		}
+		_ = g.Inspect(p, rpc)
+		return len(rpc.Publish)
+	}
+	if n := kept("stranger", 8); n != 2 {
+		t.Fatalf("unknown peer kept %d of 8, want 2 (a quarter of the burst)", n)
+	}
+	for _, p := range []peer.ID{"validator", "member"} {
+		if n := kept(p, 8); n != 8 {
+			t.Fatalf("%s kept %d of 8, want the full burst", p, n)
+		}
+	}
+	// Fill the map with churn ids, then spend the overflow bucket.
+	for i := 0; i < consensusGuardMaxPeers+10; i++ {
+		kept(peer.ID(fmt.Sprintf("churn-%d", i)), 8)
+	}
+	g.mu.Lock()
+	delete(g.buckets, "validator")
+	delete(g.buckets, "member")
+	g.mu.Unlock()
+	for _, p := range []peer.ID{"validator", "member"} {
+		if n := kept(p, 8); n != 8 {
+			t.Fatalf("%s kept %d of 8 with the map at its cap: put in the overflow entry", p, n)
+		}
+	}
+	if n := kept("late-stranger", 8); n != 0 {
+		t.Fatalf("unknown peer above the cap kept %d, want 0 (spent overflow entry)", n)
 	}
 }
