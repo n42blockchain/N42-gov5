@@ -1048,3 +1048,83 @@ func TestGossipGuardExtraRootRecordsSignerCopy(t *testing.T) {
 		t.Fatalf("the extra root handed over %d times (relay, then the signer's peer), want 1", n)
 	}
 }
+
+// Coordinator ruling F2: commits stall at view 100 while views advance by
+// TC to 130. NewViews of the stall views below current - lateVoteWindow - 1
+// (replays) are not forwarded and keep no key, though they still reach
+// the engine (a forwarding floor only); NewViews near the current view are
+// forwarded. A node lagging at view 110 still forwards the stall views it
+// has not passed and takes the leaders' later NewViews to catch up.
+func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const committed, current = ViewNumber(100), ViewNumber(130)
+	newView := func(v ViewNumber) *ConsensusMsg {
+		leader := int(v % floodByz)
+		return &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k.tc(v-1, k.voteQC(committed)),
+			Leader: ValidatorIndex(leader), Signature: k.sign(leader, e.newViewSigningMessage(v))}}
+	}
+	drain := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	e.committedHint.Store(uint64(committed))
+	e.viewHint.Store(uint64(current))
+	floor := current - lateVoteWindow - 1
+	for v := committed - lateVoteWindow; v < floor; v++ {
+		if r := val(ctx, "byz", guardMsg(t, newView(v), "byz")); r != pubsub.ValidationIgnore {
+			t.Fatalf("replayed stall NewView %d (floor %d): %v, want ignore", v, floor, r)
+		}
+	}
+	if n, want := drain(), int(floor-(committed-lateVoteWindow)); n != want {
+		t.Fatalf("%d stall NewViews handed to the engine, want %d (local delivery unchanged)", n, want)
+	}
+	s.guard.mu.Lock()
+	keys := len(s.guard.forwarded)
+	s.guard.mu.Unlock()
+	if keys != 0 {
+		t.Fatalf("%d keys kept for replayed stall NewViews", keys)
+	}
+	if st := s.guard.stats(); st.StaleNewView != uint64(floor-(committed-lateVoteWindow)) || st.BLSVerified != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	for _, v := range []ViewNumber{floor, current - 1, current} {
+		if r := val(ctx, "relay", guardMsg(t, newView(v), "relay")); r != pubsub.ValidationAccept {
+			t.Fatalf("NewView %d at the floor or above: %v, want accept", v, r)
+		}
+	}
+
+	// A lagging node (same commit stall, view 110).
+	k2, e2, s2, val2, late2 := guardFixture(t)
+	e2.committedHint.Store(uint64(committed))
+	e2.viewHint.Store(110)
+	for _, v := range []ViewNumber{105, 110, 111} {
+		m := &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k2.tc(v-1, k2.voteQC(committed)),
+			Leader: ValidatorIndex(int(v % floodByz)), Signature: k2.sign(int(v%floodByz), e2.newViewSigningMessage(v))}}
+		if r := val2(ctx, "relay", guardMsg(t, m, "relay")); r != pubsub.ValidationAccept {
+			t.Fatalf("lagging node, NewView %d: %v, want accept", v, r)
+		}
+	}
+	// The leaders' later NewViews (far ahead of it) reach its engine, so it
+	// view-jumps.
+	far := ViewNumber(129)
+	m := &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: far, TimeoutCert: k2.tc(far-1, k2.voteQC(committed)),
+		Leader: ValidatorIndex(int(far % floodByz)), Signature: k2.sign(int(far%floodByz), e2.newViewSigningMessage(far))}}
+	_ = val2(ctx, "relay", guardMsg(t, m, "relay"))
+	select {
+	case g := <-late2:
+		if messageView(*g.msg) != far {
+			t.Fatalf("lagging node got view %d", messageView(*g.msg))
+		}
+	default:
+		t.Fatal("lagging node: the leaders' later NewView did not reach its engine")
+	}
+	_ = s2
+}

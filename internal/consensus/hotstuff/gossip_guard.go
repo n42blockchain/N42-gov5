@@ -316,6 +316,7 @@ type gossipGuard struct {
 	dupKey       atomic.Uint64 // copies of a known (key, root) not re-forwarded
 	farFuture    atomic.Uint64
 	stale        atomic.Uint64 // Decide / NewView below the committed floor, dropped (NB2)
+	staleNewView atomic.Uint64 // NewView below the current-view floor, local only (F2)
 	unknownSet   atomic.Uint64
 	localHandoff atomic.Uint64 // handed to the engine via the late path
 	lateFull     atomic.Uint64 // local hand-off queue full, dropped
@@ -354,7 +355,7 @@ func (g *gossipGuard) handOff(lg lateGossip) {
 type gossipGuardStats struct {
 	Validated, BLSVerified, Forward, SecondRoot, ExtraRoot, Reforward, OwnCopy, LocalDeliver uint64
 	BadSig, BadCert, DupKey, FarFuture, UnknownSet, LocalHandoff, LateFull                   uint64
-	Stale                                                                                    uint64
+	Stale, StaleNewView                                                                      uint64
 	ValidateTime, BLSTime, CertTime                                                          time.Duration
 }
 
@@ -365,7 +366,7 @@ func (g *gossipGuard) stats() gossipGuardStats {
 		OwnCopy: g.ownCopy.Load(), LocalDeliver: g.localDeliver.Load(),
 		BadSig: g.badSig.Load(), BadCert: g.badCert.Load(), DupKey: g.dupKey.Load(), FarFuture: g.farFuture.Load(),
 		UnknownSet: g.unknownSet.Load(), LocalHandoff: g.localHandoff.Load(), LateFull: g.lateFull.Load(),
-		Stale:        g.stale.Load(),
+		Stale: g.stale.Load(), StaleNewView: g.staleNewView.Load(),
 		ValidateTime: time.Duration(g.validateNs.Load()), BLSTime: time.Duration(g.blsNs.Load()),
 		CertTime: time.Duration(g.certNs.Load()),
 	}
@@ -582,6 +583,17 @@ func staleFloor(committed ViewNumber) ViewNumber {
 	return committed - lateVoteWindow
 }
 
+// newViewBelowForwardFloor reports a NewView below current -
+// lateVoteWindow - 1, the guard's prune floor (coordinator ruling F2). With
+// belowCommittedFloor this makes a NewView's forwarding floor
+// max(committed - lateVoteWindow, current - lateVoteWindow - 1).
+func newViewBelowForwardFloor(msg *ConsensusMsg, current ViewNumber) bool {
+	if msg.Type != MsgNewView || current <= lateVoteWindow+1 {
+		return false
+	}
+	return messageView(*msg) < current-lateVoteWindow-1
+}
+
 // belowCommittedFloor reports a Decide or NewView whose view is below
 // staleFloor(committed) (third review NB2). Other types have their own age
 // rule (classifyGossipAge) before the guard.
@@ -661,6 +673,15 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		// it has committed past it, so it is of no use there.
 		g.stale.Add(1)
 		return guardDrop, false
+	}
+	if newViewBelowForwardFloor(msg, current) {
+		// Coordinator ruling F2: during a commit stall the committed floor
+		// stops while views advance by TC, so a NewView is also not
+		// forwarded below current - lateVoteWindow - 1 (where its key would
+		// be pruned at once). A forwarding floor only: the copy still goes
+		// to the engine as before; no key is kept.
+		g.staleNewView.Add(1)
+		return guardLocalOnly, false
 	}
 	if view > current+guardForwardAhead {
 		// No key state is ever kept above the forward window (Decide
