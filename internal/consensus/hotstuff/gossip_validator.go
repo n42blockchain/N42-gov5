@@ -459,6 +459,11 @@ func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 // P2P layer without a pubsub router).
 func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.NetworkEncoding) (chan lateGossip, func()) {
 	if s.engine == nil || !s.engine.chainConfig.IsProfile1() {
+		if gossipGuardOn(s.p2p) {
+			for _, w := range gossipGuardSetupWarnings(false, 0) {
+				log.Warn("hotstuff: consensus gossip guard: " + w)
+			}
+		}
 		return nil, nil
 	}
 	late := make(chan lateGossip, lateGossipQueue)
@@ -483,7 +488,14 @@ func (s *Service) setupGossipGuard(topic string, enc encoder.NetworkEncoding) []
 		return nil
 	}
 	s.guard = newGossipGuard()
-	if s.memberGate != nil && len(s.memberGate.indexes) > 0 {
+	entries := 0
+	if s.memberGate != nil {
+		entries = len(s.memberGate.indexes)
+	}
+	for _, w := range gossipGuardSetupWarnings(true, entries) {
+		log.Warn("hotstuff: consensus gossip guard: "+w, "topic", topic)
+	}
+	if entries > 0 {
 		s.guard.signerPeer = make(map[ValidatorIndex]peer.ID, len(s.memberGate.indexes))
 		for pid, idx := range s.memberGate.indexes {
 			s.guard.signerPeer[ValidatorIndex(idx)] = pid
@@ -499,6 +511,21 @@ func (s *Service) setupGossipGuard(topic string, enc encoder.NetworkEncoding) []
 	}
 	log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)
 	return []pubsub.ValidatorOpt{pubsub.WithValidatorInline(true)}
+}
+
+// gossipGuardSetupWarnings lists what an operator must know about a guard
+// that is on but cannot do all its work (review N2, N3).
+func gossipGuardSetupWarnings(profile1 bool, memberIndexEntries int) []string {
+	var w []string
+	if !profile1 {
+		w = append(w, "on, but the chain is not profile 1: the P2P budget and IDONTWANT setting apply, "+
+			"no signature or certificate is verified before forwarding")
+	}
+	if profile1 && memberIndexEntries == 0 {
+		w = append(w, "no <index>=<peer id> entries in the member list: the own-signed lane and "+
+			"local-delivery rule (a) are off; entries are read once, at startup")
+	}
+	return w
 }
 
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.

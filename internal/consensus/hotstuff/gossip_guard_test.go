@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -728,5 +729,19 @@ func TestGossipGuardOwnHandOffQueue(t *testing.T) {
 	_ = val(ctx, "relay", guardMsg(t, bad(3), "relay"))
 	if st := s.guard.stats(); st.LateFull != 1 || st.LocalHandoff != 2 {
 		t.Fatalf("stats %+v, want 2 hand-offs and 1 counted drop", st)
+	}
+}
+
+// Review N2, N3: the guard warns when it is on without member index
+// entries, or on a chain that is not profile 1, and is silent otherwise.
+func TestGossipGuardSetupWarnings(t *testing.T) {
+	if w := gossipGuardSetupWarnings(true, 7); len(w) != 0 {
+		t.Fatalf("profile 1 with entries: %q", w)
+	}
+	if w := gossipGuardSetupWarnings(true, 0); len(w) != 1 || !strings.Contains(w[0], "<index>=<peer id>") {
+		t.Fatalf("no entries: %q", w)
+	}
+	if w := gossipGuardSetupWarnings(false, 0); len(w) != 1 || !strings.Contains(w[0], "not profile 1") {
+		t.Fatalf("not profile 1: %q", w)
 	}
 }
