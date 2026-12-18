@@ -1,0 +1,810 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// PROTOTYPE flood test for the consensus gossip guard
+// (docs/design/consensus-gossip-verify-before-forward.md sections 7 and 10;
+// internal/p2p/consensus_gossip_guard.go, gossip_guard.go).
+//
+// LAYER: seven members, each a real p2p.Service (TCP on 127.0.0.1, the
+// production pubsub options, message id, topic name and connection
+// allowlist) in a full mesh. Six honest members run the real hotstuff
+// consensus topic validator (registerConsensusTopicValidator, so inline and
+// BLS-verifying when the guard is on) on a profile-1 H2-v4 engine with real
+// BLS keys. The engines are not started: the view hint is advanced by the
+// test, and the subscription is drained by a recorder instead of the
+// handler, so what is measured is the gossip path alone (pubsub + the
+// validator), and a slow engine cannot add drops of its own. The seventh
+// member is Byzantine: it holds a member key and floods the topic.
+//
+// Run (about two minutes; not part of the ordinary suite):
+//
+//	N42_GOSSIP_FLOOD=1 go test -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ \
+//	    -run TestConsensusGossipFlood -count=1 -v -timeout 20m
+//
+// Optional: N42_GOSSIP_FLOOD_RATE (msgs/s, default 3500),
+// N42_GOSSIP_FLOOD_VIEWS (default 20), N42_GOSSIP_FLOOD_VIEW_MS (default 1000).
+
+package hotstuff
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto/bls"
+	"github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
+)
+
+const (
+	floodN         = 7
+	floodByz       = floodN - 1
+	floodWarmViews = 3 // views before the flood starts
+	floodTailViews = 2 // views after it stops
+)
+
+func floodEnvInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+// floodP2P is alP2P plus the guard switch the node adapter forwards.
+type floodP2P struct{ alP2P }
+
+func (f floodP2P) ConsensusGossipGuardEnabled() bool { return f.svc.ConsensusGossipGuardEnabled() }
+
+func floodNewP2P(t *testing.T, guard bool) *p2p.Service {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &conf.P2PConfig{DataDir: dir, LocalIP: "127.0.0.1", MaxPeers: 40, NoDiscovery: true, ConsensusGossipGuard: guard}
+	s, err := p2p.NewService(context.Background(), p1TestIdentity.GenesisHash, cfg, conf.NodeConfig{DataDir: dir})
+	if err != nil {
+		t.Fatalf("p2p.NewService: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = s.Stop()
+		_ = s.Host().Close()
+	})
+	return s
+}
+
+// floodKeys holds the per-view honest messages and certificates.
+type floodKeys struct {
+	setup *testSetup
+	ref   *ConsensusEngine // signing domains (H2-v4)
+}
+
+func (k *floodKeys) sign(i int, msg []byte) []byte {
+	return k.setup.keys[i].Sign(msg).Marshal()
+}
+
+func (k *floodKeys) aggregate(msg []byte, signers []int) ([]byte, []bool) {
+	sigs := make([]common.Signature, 0, len(signers))
+	bm := make([]bool, floodN)
+	for _, i := range signers {
+		sigs = append(sigs, k.setup.keys[i].Sign(msg))
+		bm[i] = true
+	}
+	return bls.AggregateSignatures(sigs).Marshal(), bm
+}
+
+var floodQuorum = []int{0, 1, 2, 3, 4} // 2f+1 = 5 of 7, honest only
+
+func floodBlock(v ViewNumber) types.Hash {
+	var h types.Hash
+	h[0] = 0xb1
+	binary.BigEndian.PutUint64(h[8:], uint64(v))
+	return h
+}
+
+func (k *floodKeys) voteQC(v ViewNumber) QuorumCertificate {
+	sig, bm := k.aggregate(k.ref.voteSigningMessage(v, floodBlock(v)), floodQuorum)
+	return QuorumCertificate{View: v, BlockHash: floodBlock(v), AggregateSignature: sig, Signers: bm}
+}
+
+func (k *floodKeys) commitQC(v ViewNumber) QuorumCertificate {
+	sig, bm := k.aggregate(k.ref.commitSigningMessage(v, floodBlock(v)), floodQuorum)
+	return QuorumCertificate{View: v, BlockHash: floodBlock(v), AggregateSignature: sig, Signers: bm}
+}
+
+func (k *floodKeys) tc(v ViewNumber, high QuorumCertificate) TimeoutCertificate {
+	sig, bm := k.aggregate(k.ref.timeoutSigningMessage(v), floodQuorum)
+	return TimeoutCertificate{View: v, AggregateSignature: sig, Signers: bm, HighQC: high}
+}
+
+// floodMsg is one honest message: its origin, wire bytes and content hash.
+type floodMsg struct {
+	origin int
+	msg    *ConsensusMsg
+	wire   []byte
+	hash   [32]byte
+}
+
+func floodContentHash(t testing.TB, msg *ConsensusMsg) [32]byte {
+	raw, err := EncodeConsensusMsg(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256.Sum256(raw)
+}
+
+// honestView builds view v's honest burst: every honest member's Vote,
+// CommitVote and Timeout, and the leader's Proposal, PrepareQCMsg, NewView
+// and the Decide of v-1: 3*6 + 4 = 22, which with the Byzantine member's
+// own three is the 3n+4 = 25 of section 3 rule 5.
+func (k *floodKeys) honestView(t testing.TB, v ViewNumber, certs map[ViewNumber]QuorumCertificate) []floodMsg {
+	leader := int(v % floodByz)
+	b := floodBlock(v)
+	var out []floodMsg
+	add := func(origin int, m *ConsensusMsg) {
+		wire := vtfGossipTB(t, m)
+		out = append(out, floodMsg{origin: origin, msg: m, wire: wire, hash: floodContentHash(t, m)})
+	}
+	prev := certs[v-1]
+	add(leader, &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: v, BlockHash: b, JustifyQC: prev, Proposer: ValidatorIndex(leader),
+		Signature: k.sign(leader, k.ref.proposalSigningMessage(v, b))}})
+	for i := 0; i < floodByz; i++ {
+		add(i, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: b, Voter: ValidatorIndex(i),
+			Signature: k.sign(i, k.ref.voteSigningMessage(v, b))}})
+	}
+	add(leader, &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: certs[v]}})
+	for i := 0; i < floodByz; i++ {
+		add(i, &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: b, Voter: ValidatorIndex(i),
+			Signature: k.sign(i, k.ref.commitSigningMessage(v, b))}})
+	}
+	add(leader, &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v - 1, BlockHash: floodBlock(v - 1), CommitQC: k.commitQC(v - 1)}})
+	for i := 0; i < floodByz; i++ {
+		add(i, &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: prev, Sender: ValidatorIndex(i),
+			Signature: k.sign(i, k.ref.timeoutSigningMessage(v))}})
+	}
+	add(leader, &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k.tc(v-1, certs[v-2]), Leader: ValidatorIndex(leader),
+		Signature: k.sign(leader, k.ref.newViewSigningMessage(v))}})
+	return out
+}
+
+func vtfGossipTB(t testing.TB, msg *ConsensusMsg) []byte {
+	raw, err := EncodeConsensusMsg(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	if _, err := (&encoder.SszNetworkEncoder{}).EncodeGossip(&buf, &rawSSZMarshaler{data: raw}); err != nil {
+		t.Fatal(err)
+	}
+	return []byte(buf.String())
+}
+
+// floodRecorder records, per honest member, the first arrival of each
+// honest message (by content hash) through the subscription or the late
+// (local-delivery) path.
+type floodRecorder struct {
+	mu       sync.Mutex
+	pubAt    map[[32]byte]time.Time
+	origin   map[[32]byte]int
+	got      [floodN]map[[32]byte]time.Time
+	other    [floodN]uint64 // non-honest deliveries (flood copies)
+	viaLocal [floodN]uint64 // honest messages first seen on the local path
+}
+
+func newFloodRecorder() *floodRecorder {
+	r := &floodRecorder{pubAt: map[[32]byte]time.Time{}, origin: map[[32]byte]int{}}
+	for i := range r.got {
+		r.got[i] = map[[32]byte]time.Time{}
+	}
+	return r
+}
+
+func (r *floodRecorder) record(i int, h [32]byte, local bool) {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.origin[h]; !ok {
+		r.other[i]++
+		return
+	}
+	if _, ok := r.got[i][h]; !ok {
+		r.got[i][h] = now
+		if local {
+			r.viaLocal[i]++
+		}
+	}
+}
+
+type floodRun struct {
+	name      string
+	guard     bool
+	flood     bool
+	rate      int
+	views     int
+	viewDur   time.Duration
+	delivered [floodN]int
+	expected  [floodN]int
+	lat       []time.Duration
+	other     [floodN]uint64
+	viaLocal  [floodN]uint64
+	drops     [floodN]p2p.GossipDropCounts
+	budget    [floodN]p2p.ConsensusGossipGuardStats
+	guardSt   [floodN]gossipGuardStats
+	floodSent uint64
+	floodWall time.Duration
+	wall      time.Duration
+
+	// Snapshots at the start and end of the flood views.
+	guardAtStart, guardAtEnd     [floodN]gossipGuardStats
+	handlerAtStart, handlerAtEnd [floodN]time.Duration
+	windowStart                  time.Time
+	window                       time.Duration
+}
+
+// byzPool is the Byzantine member's material, pre-signed so the flood loop
+// only encodes.
+type byzPool struct {
+	foreignSigs [][]byte // valid G2 points that verify for nothing they are put on
+	own         map[ViewNumber][]*ConsensusMsg
+}
+
+func newByzPool(k *floodKeys, views int, first ViewNumber) *byzPool {
+	p := &byzPool{own: map[ViewNumber][]*ConsensusMsg{}}
+	for i := 0; i < 256; i++ {
+		var r [32]byte
+		_, _ = rand.Read(r[:])
+		p.foreignSigs = append(p.foreignSigs, k.sign(floodByz, r[:]))
+	}
+	// Own validly signed messages: per view, equivocating votes and commit
+	// votes for 12 random blocks, a timeout, and votes for the next 6
+	// views (the far-future share).
+	for v := first; v < first+ViewNumber(views); v++ {
+		var list []*ConsensusMsg
+		for j := 0; j < 12; j++ {
+			var h types.Hash
+			_, _ = rand.Read(h[:])
+			list = append(list,
+				&ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: floodByz, Signature: k.sign(floodByz, k.ref.voteSigningMessage(v, h))}},
+				&ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: h, Voter: floodByz, Signature: k.sign(floodByz, k.ref.commitSigningMessage(v, h))}})
+		}
+		list = append(list, &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, Sender: floodByz, Signature: k.sign(floodByz, k.ref.timeoutSigningMessage(v))}})
+		for d := ViewNumber(1); d <= 6; d++ {
+			h := floodBlock(v + d)
+			list = append(list, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + d, BlockHash: h, Voter: floodByz, Signature: k.sign(floodByz, k.ref.voteSigningMessage(v+d, h))}})
+		}
+		p.own[v] = list
+	}
+	return p
+}
+
+// floodCopy is flood message number seq for view v. Mix:
+//   - 40%: forged signature: an honest member's Vote / CommitVote /
+//     Proposal for view v naming a varied block, signed with a valid G2
+//     point that is not that member's signature (full pairing cost);
+//   - 30%: an honest message of view v with a valid signature, rewrapped
+//     with an invalid carried certificate (a TC whose aggregate is a valid
+//     point that does not verify), varied per copy;
+//   - 30%: the Byzantine member's own validly signed messages:
+//     equivocations at v and votes for future views.
+func (p *byzPool) floodCopy(k *floodKeys, v ViewNumber, honest []floodMsg, seq uint64) *ConsensusMsg {
+	sig := p.foreignSigs[seq%uint64(len(p.foreignSigs))]
+	var h types.Hash
+	h[0] = 0xf1
+	binary.BigEndian.PutUint64(h[8:], seq)
+	binary.BigEndian.PutUint64(h[16:], uint64(v))
+	signer := ValidatorIndex(seq % floodByz)
+	switch r := seq % 10; {
+	case r < 4:
+		switch seq % 3 {
+		case 0:
+			return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: signer, Signature: sig}}
+		case 1:
+			return &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: h, Voter: signer, Signature: sig}}
+		default:
+			return &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: v, BlockHash: h, Proposer: signer, Signature: sig,
+				JustifyQC: QuorumCertificate{View: v - 1, BlockHash: floodBlock(v - 1), AggregateSignature: sig, Signers: make([]bool, floodN)}}}
+		}
+	case r < 7:
+		if len(honest) == 0 {
+			return nil
+		}
+		bad := &TimeoutCertificate{View: v - 1 - ViewNumber(seq%3), AggregateSignature: sig, Signers: append([]bool(nil), floodQuorumBitmap()...)}
+		src := honest[seq%uint64(len(honest))].msg
+		switch pl := src.Payload.(type) {
+		case *Vote:
+			c := *pl
+			c.HighTC = bad
+			return &ConsensusMsg{Type: MsgVote, Payload: &c}
+		case *CommitVote:
+			c := *pl
+			c.HighTC = bad
+			return &ConsensusMsg{Type: MsgCommitVote, Payload: &c}
+		case *TimeoutMessage:
+			c := *pl
+			c.HighTC = bad
+			return &ConsensusMsg{Type: MsgTimeout, Payload: &c}
+		default:
+			return nil
+		}
+	default:
+		own := p.own[v]
+		if len(own) == 0 {
+			return nil
+		}
+		return own[seq%uint64(len(own))]
+	}
+}
+
+func floodQuorumBitmap() []bool {
+	bm := make([]bool, floodN)
+	for _, i := range floodQuorum {
+		bm[i] = true
+	}
+	return bm
+}
+
+func floodPct(d []time.Duration, p float64) time.Duration {
+	if len(d) == 0 {
+		return 0
+	}
+	i := int(float64(len(d)-1) * p)
+	return d[i]
+}
+
+// runFlood runs one configuration and returns its measurements.
+func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, viewDur time.Duration) *floodRun {
+	t.Helper()
+	run := &floodRun{guard: guard, flood: flood, rate: rate, views: views, viewDur: viewDur}
+	run.name = fmt.Sprintf("guard=%v flood=%v", guard, flood)
+
+	ps := make([]*p2p.Service, floodN)
+	ids := make([]peer.ID, floodN)
+	for i := range ps {
+		ps[i] = floodNewP2P(t, guard)
+		ids[i] = ps[i].Host().ID()
+	}
+	for _, s := range ps {
+		s.SetConnectionAllowlist(ids, nil, nil)
+		s.Start()
+	}
+	for i := range ps {
+		for j := i + 1; j < floodN; j++ {
+			alConnect(ps[i], ps[j])
+		}
+	}
+	for i := range ps {
+		for j := i + 1; j < floodN; j++ {
+			alSettle(t, ps[i], ps[j], true)
+		}
+	}
+
+	forkDigest := [4]byte{p1TestIdentity.GenesisHash[0], p1TestIdentity.GenesisHash[1], p1TestIdentity.GenesisHash[2], p1TestIdentity.GenesisHash[3]}
+	enc := &encoder.SszNetworkEncoder{}
+	topic := fmt.Sprintf(p2p.HotStuffConsensusTopicFormat, forkDigest) + enc.ProtocolSuffix()
+
+	rec := newFloodRecorder()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	engines := make([]*ConsensusEngine, floodN)
+	var handlerNs [floodN]atomic.Int64
+	svcs := make([]*Service, floodN)
+	topics := make([]*pubsub.Topic, floodN)
+	for i := 0; i < floodN; i++ {
+		th, err := ps[i].JoinTopic(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		topics[i] = th
+		if i == floodByz {
+			// The Byzantine member subscribes (so it is in the mesh) and
+			// runs no validator.
+			sub, err := ps[i].SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					if _, err := sub.Next(ctx); err != nil {
+						return
+					}
+				}
+			}()
+			continue
+		}
+		e, _ := newTestEngine(t, k.setup, i)
+		e.EnableH2V4(p1TestIdentity)
+		e.SetProfile1(k.setup.vs)
+		engines[i] = e
+		sctx, scancel := context.WithCancel(ctx)
+		s := &Service{engine: &HotStuff{chainConfig: vtfProfile1Config(), engine: e}, p2p: floodP2P{alP2P{ps[i]}}, ctx: sctx, cancel: scancel}
+		svcs[i] = s
+		late, unregister := s.registerConsensusTopicValidator(topic, enc)
+		if unregister == nil {
+			t.Fatal("validator not registered")
+		}
+		t.Cleanup(unregister)
+		if guard != (s.guard != nil) {
+			t.Fatalf("member %d: guard %v, want %v", i, s.guard != nil, guard)
+		}
+		i := i
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case g := <-late:
+					rec.record(i, floodContentHash(t, g.msg), true)
+				}
+			}
+		}()
+		sub, err := ps[i].SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer wg.Done()
+			for {
+				m, err := sub.Next(ctx)
+				if err != nil {
+					return
+				}
+				if m.ReceivedFrom == ps[i].Host().ID() {
+					continue // own publish
+				}
+				dg, ok := m.ValidatorData.(*decodedGossip)
+				if !ok || dg == nil {
+					continue
+				}
+				// Handler model: the engine's serial gossip handler
+				// verifies the signer's BLS signature of every delivered
+				// message before using it (one pairing; carried
+				// certificates hit its cache).
+				t0 := time.Now()
+				floodHandlerVerify(k, e, dg.msg)
+				handlerNs[i].Add(int64(time.Since(t0)))
+				rec.record(i, floodContentHash(t, dg.msg), false)
+			}
+		}()
+	}
+	time.Sleep(3 * time.Second) // subscriptions propagate, the mesh grafts
+
+	const first = ViewNumber(100)
+	certs := map[ViewNumber]QuorumCertificate{}
+	for v := first - 2; v < first+ViewNumber(views); v++ {
+		certs[v] = k.voteQC(v)
+	}
+	perView := make([][]floodMsg, views)
+	for j := range perView {
+		perView[j] = k.honestView(t, first+ViewNumber(j), certs)
+		rec.mu.Lock()
+		for _, m := range perView[j] {
+			rec.origin[m.hash] = m.origin
+		}
+		rec.mu.Unlock()
+	}
+	var pool *byzPool
+	if flood {
+		pool = newByzPool(k, views, first)
+	}
+
+	var curHonest atomic.Pointer[[]floodMsg]
+	var curView atomic.Uint64
+	floodStart := floodWarmViews
+	floodEnd := views - floodTailViews
+	var floodOn atomic.Bool
+	var sent atomic.Uint64
+	floodDone := make(chan struct{})
+	var floodWall time.Duration
+	if flood {
+		go func() {
+			defer close(floodDone)
+			const tick = 5 * time.Millisecond
+			tk := time.NewTicker(tick)
+			defer tk.Stop()
+			var seq uint64
+			var started time.Time
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+				}
+				if !floodOn.Load() {
+					if !started.IsZero() {
+						floodWall = time.Since(started)
+						return
+					}
+					continue
+				}
+				if started.IsZero() {
+					started = time.Now()
+				}
+				v := ViewNumber(curView.Load())
+				var honest []floodMsg
+				if hp := curHonest.Load(); hp != nil {
+					honest = *hp
+				}
+				// Paced on elapsed time, so ticker jitter does not lower
+				// the rate.
+				due := uint64(time.Since(started).Seconds() * float64(rate))
+				for sent.Load() < due {
+					seq++
+					m := pool.floodCopy(k, v, honest, seq)
+					if m == nil {
+						continue
+					}
+					if err := topics[floodByz].Publish(ctx, vtfGossipTB(t, m)); err != nil {
+						return
+					}
+					sent.Add(1)
+				}
+			}
+		}()
+	} else {
+		close(floodDone)
+	}
+
+	start := time.Now()
+	for j := 0; j < views; j++ {
+		v := first + ViewNumber(j)
+		viewStart := time.Now()
+		for i := 0; i < floodByz; i++ {
+			engines[i].viewHint.Store(uint64(v))
+		}
+		curView.Store(uint64(v))
+		if flood {
+			floodOn.Store(j >= floodStart && j < floodEnd)
+		}
+		if j == floodStart || j == floodEnd {
+			for i := 0; i < floodByz; i++ {
+				if svcs[i].guard != nil {
+					st := svcs[i].guard.stats()
+					if j == floodStart {
+						run.guardAtStart[i] = st
+					} else {
+						run.guardAtEnd[i] = st
+					}
+				}
+				if j == floodStart {
+					run.handlerAtStart[i] = time.Duration(handlerNs[i].Load())
+				} else {
+					run.handlerAtEnd[i] = time.Duration(handlerNs[i].Load())
+				}
+			}
+			if j == floodStart {
+				run.windowStart = time.Now()
+			} else {
+				run.window = time.Since(run.windowStart)
+			}
+		}
+		// Each honest member publishes its own messages of the burst.
+		var pw sync.WaitGroup
+		for i := 0; i < floodByz; i++ {
+			i := i
+			pw.Add(1)
+			go func() {
+				defer pw.Done()
+				for _, m := range perView[j] {
+					if m.origin != i {
+						continue
+					}
+					rec.mu.Lock()
+					rec.pubAt[m.hash] = time.Now()
+					rec.mu.Unlock()
+					if err := topics[i].Publish(ctx, m.wire); err != nil {
+						t.Errorf("member %d publish: %v", i, err)
+					}
+				}
+			}()
+		}
+		pw.Wait()
+		hv := perView[j]
+		curHonest.Store(&hv)
+		if d := viewDur - time.Since(viewStart); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	floodOn.Store(false)
+	<-floodDone
+	time.Sleep(2 * time.Second) // drain
+	run.wall = time.Since(start)
+	run.floodSent = sent.Load()
+	run.floodWall = floodWall
+
+	rec.mu.Lock()
+	for i := 0; i < floodByz; i++ {
+		for h, o := range rec.origin {
+			if o == i {
+				continue
+			}
+			run.expected[i]++
+			if at, ok := rec.got[i][h]; ok {
+				run.delivered[i]++
+				run.lat = append(run.lat, at.Sub(rec.pubAt[h]))
+			}
+		}
+		run.other[i] = rec.other[i]
+		run.viaLocal[i] = rec.viaLocal[i]
+	}
+	rec.mu.Unlock()
+	sort.Slice(run.lat, func(a, b int) bool { return run.lat[a] < run.lat[b] })
+	for i := 0; i < floodN; i++ {
+		run.drops[i] = ps[i].GossipDropCounters()
+		if g := ps[i].ConsensusGossipGuard(); g != nil {
+			run.budget[i] = g.Stats()
+		}
+		if svcs[i] != nil && svcs[i].guard != nil {
+			run.guardSt[i] = svcs[i].guard.stats()
+		}
+	}
+	cancel()
+	wg.Wait()
+	return run
+}
+
+// floodHandlerVerify is the handler model's cost: the signer's BLS
+// signature, verified as the engine does after delivery.
+func floodHandlerVerify(k *floodKeys, e *ConsensusEngine, msg *ConsensusMsg) {
+	_, signer, sig, signing := gossipGuardKey(e, msg)
+	if signing == nil {
+		return
+	}
+	if pk, err := k.setup.vs.GetPublicKey(signer); err == nil {
+		_ = VerifyBLSSignature(sig, pk, signing)
+	}
+}
+
+// floodBLSCost measures one individual BLS verification and one burst of
+// the guard's checks on a cold certificate cache.
+func floodBLSCost(t *testing.T, k *floodKeys) (perSig time.Duration, burst time.Duration, burstMsgs int, perAgg time.Duration) {
+	t.Helper()
+	pk := k.setup.pubKeys[0]
+	msg := k.ref.voteSigningMessage(7, floodBlock(7))
+	sig := k.sign(0, msg)
+	const n = 300
+	t0 := time.Now()
+	for i := 0; i < n; i++ {
+		if !VerifyBLSSignature(sig, pk, msg) {
+			t.Fatal("verify")
+		}
+	}
+	perSig = time.Since(t0) / n
+	qc := k.voteQC(7)
+	qmsg := k.ref.voteSigningMessage(qc.View, qc.BlockHash)
+	t1 := time.Now()
+	for i := 0; i < n; i++ {
+		if _, err := checkQCAggregate(&qc, k.setup.vs, qmsg, "QC"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	perAgg = time.Since(t1) / n
+
+	e, _ := newTestEngine(t, k.setup, 0)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(k.setup.vs)
+	e.viewHint.Store(50)
+	certs := map[ViewNumber]QuorumCertificate{48: k.voteQC(48), 49: k.voteQC(49), 50: k.voteQC(50)}
+	msgs := k.honestView(t, 50, certs)
+	g := newGossipGuard()
+	t2 := time.Now()
+	for _, m := range msgs {
+		if v := g.verdict(e, m.msg); v != guardForward {
+			t.Fatalf("honest %v: verdict %v", m.msg.Type, v)
+		}
+	}
+	return perSig, time.Since(t2), len(msgs), perAgg
+}
+
+func TestConsensusGossipFlood(t *testing.T) {
+	if os.Getenv("N42_GOSSIP_FLOOD") != "1" {
+		t.Skip("set N42_GOSSIP_FLOOD=1: two-minute flood measurement on real libp2p")
+	}
+	rate := floodEnvInt("N42_GOSSIP_FLOOD_RATE", 3500)
+	views := floodEnvInt("N42_GOSSIP_FLOOD_VIEWS", 20)
+	viewDur := time.Duration(floodEnvInt("N42_GOSSIP_FLOOD_VIEW_MS", 1000)) * time.Millisecond
+
+	setup := newTestSetup(t, floodN)
+	ref, _ := newTestEngine(t, setup, 0)
+	ref.EnableH2V4(p1TestIdentity)
+	k := &floodKeys{setup: setup, ref: ref}
+
+	perSig, burst, burstMsgs, perAgg := floodBLSCost(t, k)
+
+	var runs []*floodRun
+	for _, c := range []struct{ guard, flood bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		r := runFlood(t, k, c.guard, c.flood, rate, views, viewDur)
+		runs = append(runs, r)
+		floodReport(t, r)
+	}
+
+	budget := p2p.DefaultConsensusGossipBudget
+	window := p2p.DefaultConsensusGossipWindow
+	perMsg := perSig + perAgg // worst admitted flood copy: one signature + one failed certificate
+	t.Logf("COST: one BLS verify %v; one aggregate (cert) verify %v; honest burst of %d messages (+3 Byzantine-own = 3n+4) through the guard, cold cert cache: %v (%v/msg)",
+		perSig, perAgg, burstMsgs, burst, burst/time.Duration(burstMsgs))
+	t.Logf("BOUND: budget %d msgs per %v per peer -> one flooding peer costs a member at most %d x %v = %v of validate time per %v (%.1f%% of one core)",
+		budget, window, budget, perMsg, time.Duration(budget)*perMsg, window, 100*float64(time.Duration(budget)*perMsg)/float64(window))
+	t.Logf("BOUND: all 6 peers at full budget: %d msgs per %v <= validate queue 1024; %v of validate time per %v",
+		6*budget, window, time.Duration(6*budget)*perMsg, window)
+
+	// Pass criteria, guard on under flood.
+	on, base := runs[3], runs[2]
+	for i := 0; i < floodByz; i++ {
+		if on.delivered[i] != on.expected[i] {
+			t.Errorf("guard on, flood: member %d delivered %d of %d honest messages", i, on.delivered[i], on.expected[i])
+		}
+	}
+	if p99, b := floodPct(on.lat, 0.99), floodPct(base.lat, 0.99); p99 > b+100*time.Millisecond && p99 > 2*b {
+		t.Errorf("guard on, flood: honest p99 %v vs no-flood %v", p99, b)
+	}
+}
+
+func floodReport(t *testing.T, r *floodRun) {
+	t.Helper()
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n=== %s (views %d x %v", r.name, r.views, r.viewDur)
+	if r.flood {
+		rate := 0.0
+		if r.floodWall > 0 {
+			rate = float64(r.floodSent) / r.floodWall.Seconds()
+		}
+		fmt.Fprintf(&b, ", flood views %d-%d, target %d/s, published %d in %v = %.0f/s", floodWarmViews, r.views-floodTailViews-1, r.rate, r.floodSent, r.floodWall.Round(time.Millisecond), rate)
+	}
+	fmt.Fprintf(&b, ")\n")
+	totalD, totalE := 0, 0
+	for i := 0; i < floodByz; i++ {
+		totalD += r.delivered[i]
+		totalE += r.expected[i]
+	}
+	fmt.Fprintf(&b, "honest delivered %d/%d (lost %d); latency p50 %v p99 %v max %v (n=%d)\n", totalD, totalE, totalE-totalD,
+		floodPct(r.lat, 0.5).Round(10*time.Microsecond), floodPct(r.lat, 0.99).Round(10*time.Microsecond), floodPct(r.lat, 1).Round(10*time.Microsecond), len(r.lat))
+	fmt.Fprintf(&b, "%-4s %9s %6s %8s | %8s %8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s | %7s %7s %7s %7s %7s %7s %9s %6s\n",
+		"node", "honest", "local", "floodDlv", "budgDrop", "valQFull", "thrott", "ignored", "reject", "dup", "undeliv", "dropRPC",
+		"validTot", "valBusy", "hdlBusy", "fwd", "badSig", "badCert", "dupKey", "future", "handoff", "blsAvg", "valAvg")
+	for i := 0; i < floodN; i++ {
+		d := r.drops[i]
+		g := r.guardSt[i]
+		honest := "-"
+		if i < floodByz {
+			honest = fmt.Sprintf("%d/%d", r.delivered[i], r.expected[i])
+		}
+		busy := 0.0
+		if r.window > 0 {
+			busy = 100 * (r.guardAtEnd[i].ValidateTime - r.guardAtStart[i].ValidateTime).Seconds() / r.window.Seconds()
+		}
+		hbusy := 0.0
+		if r.window > 0 {
+			hbusy = 100 * (r.handlerAtEnd[i] - r.handlerAtStart[i]).Seconds() / r.window.Seconds()
+		}
+		var blsAvg, valAvg time.Duration
+		if g.BLSVerified > 0 {
+			blsAvg = g.BLSTime / time.Duration(g.BLSVerified)
+		}
+		if g.Validated > 0 {
+			valAvg = g.ValidateTime / time.Duration(g.Validated)
+		}
+		fmt.Fprintf(&b, "%-4d %9s %6d %8d | %8d %8d %8d %8d %8d %8d %8d %8d | %8d %7.1f%% %7.1f%% | %7d %7d %7d %7d %7d %7d %9v %6v\n",
+			i, honest, r.viaLocal[i], r.other[i], r.budget[i].Dropped, d.QueueFull, d.Throttled, d.Ignored, d.Rejected, d.Duplicate,
+			d.Undeliverable, d.DroppedOutboundRPC, d.Validated, busy, hbusy, g.Forward, g.BadSig, g.BadCert, g.DupKey, g.FarFuture, g.LocalHandoff,
+			blsAvg.Round(time.Microsecond), valAvg.Round(time.Microsecond))
+	}
+	t.Log(b.String())
+}
