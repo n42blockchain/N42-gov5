@@ -192,6 +192,11 @@ var (
 // ErrFloorEntryStarted enforces. When a journal is installed (tests), the
 // entry is journalled before the view moves.
 //
+// Callers must refuse a start without a consensus record that is not a
+// CP1 snapshot start before calling it (ErrFloorEntryNoJournal): the
+// engine cannot tell a fresh record from a recovered one.
+// Service.applyFloorEntry, the only caller, does.
+//
 // No certificate is formed or kept. The lock, the committed QC, the vote
 // record and the entry certificates are left as they are. It returns the
 // views before and after; from == to when nothing was entered (the mode is
