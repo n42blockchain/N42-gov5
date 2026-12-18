@@ -622,6 +622,9 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
+	// floorEntryMode is the --consensus.floor-entry prototype switch
+	// (floor_entry.go); off by default.
+	floorEntryMode FloorEntryMode
 	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
 	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
 	viewReportMinFloor ViewNumber
@@ -3109,6 +3112,38 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 	return nil
 }
 
+// SetFloorEntryMode sets the --consensus.floor-entry prototype switch
+// (floor_entry.go). Call before Start.
+func (s *Service) SetFloorEntryMode(m FloorEntryMode) { s.floorEntryMode = m }
+
+// applyFloorEntry hands the engine the floor-entry mode and, under
+// FloorEntryDirect with an operator floor in this start, enters it
+// (EnterOperatorFloor). The entered view and the raised floor are written
+// to the main store before anything is signed (seedVoteStore copies them
+// into a separate vote store right after recovery). A floor from the
+// journal alone, or from V14-1 view reports, never enters: only the
+// operator knob does.
+func (s *Service) applyFloorEntry(ce *ConsensusEngine) error {
+	ce.SetFloorEntryMode(s.floorEntryMode)
+	if s.floorEntryMode != FloorEntryDirect || s.operatorVoteFloor == nil {
+		return nil
+	}
+	from, to, err := ce.EnterOperatorFloor()
+	if err != nil {
+		return err
+	}
+	if to == from {
+		return nil
+	}
+	ce.mu.Lock()
+	st := ce.snapshotState()
+	ce.mu.Unlock()
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+		return fmt.Errorf("journal the floor entry to view %d: %w", to, err)
+	}
+	return nil
+}
+
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
 // (or abstention), raised by the operator floor, never lowered by it; with
 // no journal and no operator floor the node abstains until V14-1 signed
@@ -3163,6 +3198,9 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		}
 		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
 			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
+	}
+	if err := s.applyFloorEntry(ce); err != nil {
+		return err
 	}
 	if !noJournal {
 		return nil
