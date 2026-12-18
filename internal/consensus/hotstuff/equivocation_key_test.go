@@ -175,3 +175,92 @@ func TestEquivocationStore_DedupUnorderedPair(t *testing.T) {
 		t.Fatalf("stored entry must keep arrival order: %+v", second)
 	}
 }
+
+// TestEquivocationEvidence_LegacyThroughExecutor: a legacy record and a
+// proposal record for one validator both go through ProcessPendingSlashing;
+// both keys are deleted and the validator is counted once.
+func TestEquivocationEvidence_LegacyThroughExecutor(t *testing.T) {
+	db := memdb.NewTestDB(t)
+	setup := newTestSetup(t, 4)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		val := make([]byte, 64)
+		val[0], val[32] = 0x51, 0x52
+		if err := tx.Put(modules.HotStuffState, []byte("equivocation/6/1"), val); err != nil {
+			return err
+		}
+		return SaveEquivocationEvidence(tx, 6, 1, EvidenceKindProposal, types.Hash{0x61}, types.Hash{0x62})
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	se := NewSlashingExecutor(db, func() *ValidatorSet { return setup.vs })
+	n, err := se.ProcessPendingSlashing(context.Background())
+	if err != nil {
+		t.Fatalf("ProcessPendingSlashing: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("slashed count = %d, want 1", n)
+	}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		for _, k := range []string{"equivocation/6/1", "equivocation/6/1/proposal"} {
+			v, err := tx.GetOne(modules.HotStuffState, []byte(k))
+			if err != nil {
+				return err
+			}
+			if v != nil {
+				t.Fatalf("key %s not cleared", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+}
+
+// TestEquivocationEvidence_NonCanonicalKeySkipped: keys that do not
+// round-trip (leading zeros, explicit sign) are skipped by the loader, so
+// the executor neither slashes on them nor deletes a different key.
+func TestEquivocationEvidence_NonCanonicalKeySkipped(t *testing.T) {
+	for _, k := range []string{"equivocation/05/3", "equivocation/5/03", "equivocation/05/3/vote", "equivocation/+5/3"} {
+		if _, _, _, ok := parseEquivocationKey(k); ok {
+			t.Fatalf("non-canonical key %q must not parse", k)
+		}
+	}
+
+	db := memdb.NewTestDB(t)
+	setup := newTestSetup(t, 4)
+	val := make([]byte, 64)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := tx.Put(modules.HotStuffState, []byte("equivocation/05/3"), val); err != nil {
+			return err
+		}
+		// The canonical twin must survive: it is not what the bad key names.
+		return tx.Put(modules.HotStuffState, []byte("equivocation/5/3/vote"), val)
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	recs := loadEvidence(t, db)
+	if len(recs) != 1 || recs[0].Kind != EvidenceKindVote {
+		t.Fatalf("want only the canonical record, got %+v", recs)
+	}
+
+	se := NewSlashingExecutor(db, func() *ValidatorSet { return setup.vs })
+	if _, err := se.ProcessPendingSlashing(context.Background()); err != nil {
+		t.Fatalf("ProcessPendingSlashing: %v", err)
+	}
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		v, err := tx.GetOne(modules.HotStuffState, []byte("equivocation/05/3"))
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			t.Fatal("non-canonical key must be left untouched")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if left := loadEvidence(t, db); len(left) != 0 {
+		t.Fatalf("canonical record not cleared: %+v", left)
+	}
+}
