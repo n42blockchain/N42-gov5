@@ -151,6 +151,12 @@ func floodContentHash(t testing.TB, msg *ConsensusMsg) [32]byte {
 // and the Decide of v-1: 3*6 + 4 = 22, which with the Byzantine member's
 // own three is the 3n+4 = 25 of section 3 rule 5.
 func (k *floodKeys) honestView(t testing.TB, v ViewNumber, certs map[ViewNumber]QuorumCertificate) []floodMsg {
+	return k.honestViewOpt(t, v, certs, false)
+}
+
+// honestViewOpt is honestView; noProposal leaves the proposal out (the
+// equivocation view, where the Byzantine member proposes).
+func (k *floodKeys) honestViewOpt(t testing.TB, v ViewNumber, certs map[ViewNumber]QuorumCertificate, noProposal bool) []floodMsg {
 	leader := int(v % floodByz)
 	b := floodBlock(v)
 	var out []floodMsg
@@ -159,8 +165,10 @@ func (k *floodKeys) honestView(t testing.TB, v ViewNumber, certs map[ViewNumber]
 		out = append(out, floodMsg{origin: origin, msg: m, wire: wire, hash: floodContentHash(t, m)})
 	}
 	prev := certs[v-1]
-	add(leader, &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: v, BlockHash: b, JustifyQC: prev, Proposer: ValidatorIndex(leader),
-		Signature: k.sign(leader, k.ref.proposalSigningMessage(v, b))}})
+	if !noProposal {
+		add(leader, &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: v, BlockHash: b, JustifyQC: prev, Proposer: ValidatorIndex(leader),
+			Signature: k.sign(leader, k.ref.proposalSigningMessage(v, b))}})
+	}
 	for i := 0; i < floodByz; i++ {
 		add(i, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: b, Voter: ValidatorIndex(i),
 			Signature: k.sign(i, k.ref.voteSigningMessage(v, b))}})
@@ -202,6 +210,38 @@ type floodRecorder struct {
 	got      [floodN]map[[32]byte]time.Time
 	other    [floodN]uint64 // non-honest deliveries (flood copies)
 	viaLocal [floodN]uint64 // honest messages first seen on the local path
+	eqView   ViewNumber
+	eqRoots  [floodN][3]map[string]struct{}
+}
+
+// noteEq records a flooder proposal / vote / commit vote of the
+// equivocation view delivered to member i.
+func (r *floodRecorder) noteEq(i int, e *ConsensusEngine, msg *ConsensusMsg) {
+	if r.eqView == 0 || messageView(*msg) != r.eqView {
+		return
+	}
+	k, _, _, signing := gossipGuardKey(e, msg)
+	if k.signer != floodByz || signing == nil {
+		return
+	}
+	slot := -1
+	switch msg.Type {
+	case MsgProposal:
+		slot = 0
+	case MsgVote:
+		slot = 1
+	case MsgCommitVote:
+		slot = 2
+	}
+	if slot < 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.eqRoots[i][slot] == nil {
+		r.eqRoots[i][slot] = map[string]struct{}{}
+	}
+	r.eqRoots[i][slot][string(signing)] = struct{}{}
 }
 
 func newFloodRecorder() *floodRecorder {
@@ -243,9 +283,18 @@ type floodRun struct {
 	drops     [floodN]p2p.GossipDropCounts
 	budget    [floodN]p2p.ConsensusGossipGuardStats
 	guardSt   [floodN]gossipGuardStats
-	floodSent uint64
-	floodWall time.Duration
-	wall      time.Duration
+
+	// Equivocation case (flood runs): at view eqView the flooder signs
+	// three distinct proposals, votes and commit votes.
+	eqView      ViewNumber
+	eqForwarded [floodN][3]int // roots the guard forwarded per type (P, V, CV)
+	eqDelivered [floodN][3]int // distinct roots delivered (gossip or late path)
+	eqEvidence  [floodN]uint64 // engine OutputEquivocationDetected for the flooder
+	// Timeout re-sent twice with a higher HighQC by member 0 at eqView.
+	resendReforwards [floodN]int
+	floodSent        uint64
+	floodWall        time.Duration
+	wall             time.Duration
 
 	// Snapshots at the start and end of the flood views.
 	guardAtStart, guardAtEnd     [floodN]gossipGuardStats
@@ -401,6 +450,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	var wg sync.WaitGroup
 	engines := make([]*ConsensusEngine, floodN)
 	var handlerNs [floodN]atomic.Int64
+	var evidence [floodN]atomic.Uint64
 	svcs := make([]*Service, floodN)
 	topics := make([]*pubsub.Topic, floodN)
 	for i := 0; i < floodN; i++ {
@@ -427,13 +477,20 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			}()
 			continue
 		}
-		e, _ := newTestEngine(t, k.setup, i)
+		e, outCh := newTestEngine(t, k.setup, i)
 		e.EnableH2V4(p1TestIdentity)
 		e.SetProfile1(k.setup.vs)
 		engines[i] = e
 		sctx, scancel := context.WithCancel(ctx)
 		s := &Service{engine: &HotStuff{chainConfig: vtfProfile1Config(), engine: e}, p2p: floodP2P{alP2P{ps[i]}}, ctx: sctx, cancel: scancel}
 		svcs[i] = s
+		// The member gate's "<index>=<peer id>" entries give the guard
+		// each signer's peer id (own-copy preference).
+		indexes := make(map[peer.ID]int, floodN)
+		for j, id := range ids {
+			indexes[id] = j
+		}
+		s.SetMemberGate(MemberGateConfig{Members: ids, Indexes: indexes})
 		late, unregister := s.registerConsensusTopicValidator(topic, enc)
 		if unregister == nil {
 			t.Fatal("validator not registered")
@@ -443,7 +500,20 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			t.Fatalf("member %d: guard %v, want %v", i, s.guard != nil, guard)
 		}
 		i := i
-		wg.Add(2)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case o := <-outCh:
+					if o.Type == OutputEquivocationDetected && o.Validator == floodByz {
+						evidence[i].Add(1)
+					}
+				}
+			}
+		}()
 		go func() {
 			defer wg.Done()
 			for {
@@ -451,6 +521,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				case <-ctx.Done():
 					return
 				case g := <-late:
+					rec.noteEq(i, e, g.msg)
 					rec.record(i, floodContentHash(t, g.msg), true)
 				}
 			}
@@ -480,6 +551,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				t0 := time.Now()
 				floodHandlerVerify(k, e, dg.msg)
 				handlerNs[i].Add(int64(time.Since(t0)))
+				rec.noteEq(i, e, dg.msg)
 				rec.record(i, floodContentHash(t, dg.msg), false)
 			}
 		}()
@@ -491,9 +563,44 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	for v := first - 2; v < first+ViewNumber(views); v++ {
 		certs[v] = k.voteQC(v)
 	}
+	eqJ := floodWarmViews + 2
+	run.eqView = first + ViewNumber(eqJ)
+	rec.mu.Lock()
+	rec.eqView = run.eqView
+	rec.mu.Unlock()
+	// Member 0 re-sends its eqView Timeout twice, each with a higher HighQC.
+	var resend []floodMsg
+	{
+		v := run.eqView
+		sig := k.sign(0, k.ref.timeoutSigningMessage(v))
+		for _, high := range []ViewNumber{v, v + 1} {
+			m := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: certs[high], Sender: 0, Signature: sig}}
+			resend = append(resend, floodMsg{origin: 0, msg: m, wire: vtfGossipTB(t, m), hash: floodContentHash(t, m)})
+		}
+		rec.mu.Lock()
+		for _, m := range resend {
+			rec.origin[m.hash] = 0
+		}
+		rec.mu.Unlock()
+	}
+	var eqWires [][]byte
+	if flood {
+		v := run.eqView
+		for j := 0; j < 3; j++ {
+			h := floodBlock(v)
+			h[1] = 0xe0 + byte(j)
+			eqWires = append(eqWires,
+				vtfGossipTB(t, &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: v, BlockHash: h, JustifyQC: certs[v-1], Proposer: floodByz,
+					Signature: k.sign(floodByz, k.ref.proposalSigningMessage(v, h))}}),
+				vtfGossipTB(t, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, k.ref.voteSigningMessage(v, h))}}),
+				vtfGossipTB(t, &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, k.ref.commitSigningMessage(v, h))}}))
+		}
+	}
 	perView := make([][]floodMsg, views)
 	for j := range perView {
-		perView[j] = k.honestView(t, first+ViewNumber(j), certs)
+		perView[j] = k.honestViewOpt(t, first+ViewNumber(j), certs, j == eqJ)
 		rec.mu.Lock()
 		for _, m := range perView[j] {
 			rec.origin[m.hash] = m.origin
@@ -618,6 +725,41 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		pw.Wait()
 		hv := perView[j]
 		curHonest.Store(&hv)
+		if j == eqJ {
+			// Equivocation: two distinct roots, then a third, per type.
+			for n, w := range eqWires {
+				if n == 6 {
+					time.Sleep(50 * time.Millisecond)
+				}
+				if err := topics[floodByz].Publish(ctx, w); err != nil {
+					t.Errorf("flooder equivocation publish: %v", err)
+				}
+			}
+			// Member 0 re-sends its Timeout with a higher HighQC, twice.
+			for _, m := range resend {
+				time.Sleep(100 * time.Millisecond)
+				rec.mu.Lock()
+				rec.pubAt[m.hash] = time.Now()
+				rec.mu.Unlock()
+				if err := topics[0].Publish(ctx, m.wire); err != nil {
+					t.Errorf("member 0 re-send: %v", err)
+				}
+			}
+		}
+		if j == eqJ+1 {
+			// The eqView keys, before they are pruned.
+			for i := 0; i < floodByz; i++ {
+				g := svcs[i].guard
+				if g == nil {
+					continue
+				}
+				for slot, typ := range []ConsensusMsgType{MsgProposal, MsgVote, MsgCommitVote} {
+					run.eqForwarded[i][slot] = g.forwardedRoots(guardKey{typ: typ, view: run.eqView, signer: floodByz})
+				}
+				run.resendReforwards[i] = g.reforwardsOf(guardKey{typ: MsgTimeout, view: run.eqView, signer: 0},
+					string(k.ref.timeoutSigningMessage(run.eqView)))
+			}
+		}
 		if d := viewDur - time.Since(viewStart); d > 0 {
 			time.Sleep(d)
 		}
@@ -643,6 +785,10 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		}
 		run.other[i] = rec.other[i]
 		run.viaLocal[i] = rec.viaLocal[i]
+		for slot := range rec.eqRoots[i] {
+			run.eqDelivered[i][slot] = len(rec.eqRoots[i][slot])
+		}
+		run.eqEvidence[i] = evidence[i].Load()
 	}
 	rec.mu.Unlock()
 	sort.Slice(run.lat, func(a, b int) bool { return run.lat[a] < run.lat[b] })
@@ -662,13 +808,27 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 
 // floodHandlerVerify is the handler model's cost: the signer's BLS
 // signature, verified as the engine does after delivery.
+//
+// A verified proposal is then handed to the engine's proposal evidence hook
+// (observeProposal, as processProposal does), which emits
+// OutputEquivocationDetected for a second proposal of a view. The vote and
+// commit-vote evidence paths need the engine's leader vote state
+// (equivocationTracker, filled by its batch flush), which these unstarted
+// engines do not have, so vote equivocation is asserted at the guard and
+// delivery level only.
 func floodHandlerVerify(k *floodKeys, e *ConsensusEngine, msg *ConsensusMsg) {
 	_, signer, sig, signing := gossipGuardKey(e, msg)
 	if signing == nil {
 		return
 	}
-	if pk, err := k.setup.vs.GetPublicKey(signer); err == nil {
-		_ = VerifyBLSSignature(sig, pk, signing)
+	pk, err := k.setup.vs.GetPublicKey(signer)
+	if err != nil || !VerifyBLSSignature(sig, pk, signing) {
+		return
+	}
+	if p, ok := msg.Payload.(*Proposal); ok {
+		e.mu.Lock()
+		e.observeProposal(p, pk, signing)
+		e.mu.Unlock()
 	}
 }
 
@@ -706,7 +866,7 @@ func floodBLSCost(t *testing.T, k *floodKeys) (perSig time.Duration, burst time.
 	g := newGossipGuard()
 	t2 := time.Now()
 	for _, m := range msgs {
-		if v := g.verdict(e, m.msg); v != guardForward {
+		if v := g.verdict(e, m.msg, "relay"); v != guardForward {
 			t.Fatalf("honest %v: verdict %v", m.msg.Type, v)
 		}
 	}
@@ -754,6 +914,32 @@ func TestConsensusGossipFlood(t *testing.T) {
 	}
 	if p99, b := floodPct(on.lat, 0.99), floodPct(base.lat, 0.99); p99 > b+100*time.Millisecond && p99 > 2*b {
 		t.Errorf("guard on, flood: honest p99 %v vs no-flood %v", p99, b)
+	}
+	// Equivocation case: exactly two roots forwarded per type, every honest
+	// member holds both (gossip or late path), and the engine's proposal
+	// evidence hook fired.
+	for i := 0; i < floodByz; i++ {
+		for slot, name := range []string{"proposal", "vote", "commit vote"} {
+			if n := on.eqForwarded[i][slot]; n != 2 {
+				t.Errorf("guard on: member %d forwarded %d %s roots of the flooder at view %d, want 2", i, n, name, on.eqView)
+			}
+			if n := on.eqDelivered[i][slot]; n < 2 {
+				t.Errorf("guard on: member %d holds %d %s roots of the flooder at view %d, want >= 2", i, n, name, on.eqView)
+			}
+		}
+		if on.eqEvidence[i] == 0 {
+			t.Errorf("guard on: member %d engine recorded no proposal equivocation of the flooder", i)
+		}
+		// Re-sent Timeout: delivered (counted with the honest messages
+		// above) and within the bound of 2.
+		if i != 0 && (on.resendReforwards[i] < 0 || on.resendReforwards[i] > guardMaxReforwards) {
+			t.Errorf("guard on: member %d re-forwards of the re-sent Timeout %d, want 0..%d", i, on.resendReforwards[i], guardMaxReforwards)
+		}
+		// Ruling item 3: the late-path hand-off is behind the inspector,
+		// so it never exceeds what the per-peer budget admitted.
+		if on.guardSt[i].LocalHandoff > on.budget[i].Admitted {
+			t.Errorf("guard on: member %d handed %d to the late path, budget admitted %d", i, on.guardSt[i].LocalHandoff, on.budget[i].Admitted)
+		}
 	}
 }
 
@@ -806,5 +992,18 @@ func floodReport(t *testing.T, r *floodRun) {
 			d.Undeliverable, d.DroppedOutboundRPC, d.Validated, busy, hbusy, g.Forward, g.BadSig, g.BadCert, g.DupKey, g.FarFuture, g.LocalHandoff,
 			blsAvg.Round(time.Microsecond), valAvg.Round(time.Microsecond))
 	}
+	if r.flood {
+		fmt.Fprintf(&b, "equivocation view %d (flooder: 3 distinct proposals, votes, commit votes):\n", r.eqView)
+		for i := 0; i < floodByz; i++ {
+			fmt.Fprintf(&b, "  member %d: roots forwarded P/V/CV %v, roots held P/V/CV %v, engine proposal evidence %d, re-sent Timeout re-forwards %d\n",
+				i, r.eqForwarded[i], r.eqDelivered[i], r.eqEvidence[i], r.resendReforwards[i])
+		}
+	}
+	fmt.Fprintf(&b, "guard detail: ")
+	for i := 0; i < floodByz; i++ {
+		g := r.guardSt[i]
+		fmt.Fprintf(&b, "[%d] 2nd-root %d extra-root %d reforward %d own-copy %d handoff %d/admitted %d  ", i, g.SecondRoot, g.ExtraRoot, g.Reforward, g.OwnCopy, g.LocalHandoff, r.budget[i].Admitted)
+	}
+	b.WriteString("\n")
 	t.Log(b.String())
 }
