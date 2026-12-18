@@ -211,7 +211,28 @@ type floodRecorder struct {
 	other    [floodN]uint64 // non-honest deliveries (flood copies)
 	viaLocal [floodN]uint64 // honest messages first seen on the local path
 	eqViews  [2]ViewNumber
-	eqRoots  [2][floodN][3]map[string]struct{}
+	// Re-wrap attack on member floodVictim's Timeout at attackView: the
+	// highest HighQC view of it handed to each member's engine.
+	attackView ViewNumber
+	victimHigh [floodN]ViewNumber
+	eqRoots    [2][floodN][3]map[string]struct{}
+}
+
+// floodVictim is the honest member whose Timeout the flooder re-wraps.
+const floodVictim = 4
+
+// noteVictim records the HighQC of the victim's attack-view Timeout handed
+// to member i's engine (gossip delivery or the late path).
+func (r *floodRecorder) noteVictim(i int, msg *ConsensusMsg) {
+	tm, ok := msg.Payload.(*TimeoutMessage)
+	if !ok || tm.Sender != floodVictim {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.attackView != 0 && tm.View == r.attackView && tm.HighQC.View > r.victimHigh[i] {
+		r.victimHigh[i] = tm.HighQC.View
+	}
 }
 
 // noteEq records a flooder proposal / vote / commit vote of the
@@ -300,9 +321,16 @@ type floodRun struct {
 	eqEvidence  [2][floodN]uint64 // engine OutputEquivocationDetected for the flooder
 	// Timeout re-sent twice with a higher HighQC by member 0 at eqView.
 	resendReforwards [floodN]int
-	floodSent        uint64
-	floodWall        time.Duration
-	wall             time.Duration
+	// Re-wrap attack (flood runs): at attackView the flooder re-wraps the
+	// victim's Timeout with HighQC v and v+1 (burning both re-forwards),
+	// then relays the victim's own copy with HighQC v+2 before the victim
+	// publishes it. victimHigh is the highest HighQC of that Timeout
+	// handed to each member's engine.
+	attackView ViewNumber
+	victimHigh [floodN]ViewNumber
+	floodSent  uint64
+	floodWall  time.Duration
+	wall       time.Duration
 
 	// Snapshots at the start and end of the flood views.
 	guardAtStart, guardAtEnd     [floodN]gossipGuardStats
@@ -534,6 +562,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 					return
 				case g := <-late:
 					rec.noteEq(i, e, g.msg)
+					rec.noteVictim(i, g.msg)
 					rec.record(i, floodContentHash(t, g.msg), true)
 				}
 			}
@@ -564,6 +593,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				floodHandlerVerify(k, e, dg.msg)
 				handlerNs[i].Add(int64(time.Since(t0)))
 				rec.noteEq(i, e, dg.msg)
+				rec.noteVictim(i, dg.msg)
 				rec.record(i, floodContentHash(t, dg.msg), false)
 			}
 		}()
@@ -582,9 +612,25 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	for c, j := range eqJs {
 		run.eqView[c] = first + ViewNumber(j)
 	}
+	const attackJ = 1
+	run.attackView = first + attackJ
 	rec.mu.Lock()
 	rec.eqViews = run.eqView
+	if flood {
+		rec.attackView = run.attackView
+	}
 	rec.mu.Unlock()
+	var attack [][]byte
+	var victimOwn []byte
+	if flood {
+		v := run.attackView
+		sig := k.sign(floodVictim, k.ref.timeoutSigningMessage(v))
+		for _, high := range []ViewNumber{v, v + 1, v + 2} {
+			w := vtfGossipTB(t, &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: certs[high], Sender: floodVictim, Signature: sig}})
+			attack = append(attack, w)
+		}
+		victimOwn = attack[2]
+	}
 	// Member 0 re-sends its eqView Timeout twice, each with a higher HighQC.
 	var resend []floodMsg
 	{
@@ -740,6 +786,21 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		pw.Wait()
 		hv := perView[j]
 		curHonest.Store(&hv)
+		if flood && j == attackJ {
+			// The victim's burst Timeout (HighQC v-1) is the first copy;
+			// the flooder burns both re-forwards, then relays the
+			// victim's highest copy before the victim sends it.
+			for _, w := range attack {
+				time.Sleep(30 * time.Millisecond)
+				if err := topics[floodByz].Publish(ctx, w); err != nil {
+					t.Errorf("attack publish: %v", err)
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+			if err := topics[floodVictim].Publish(ctx, victimOwn); err != nil {
+				t.Logf("victim publish (a duplicate by now): %v", err)
+			}
+		}
 		for c, ej := range eqJs {
 			if j != ej || !flood {
 				continue
@@ -814,6 +875,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		}
 		run.other[i] = rec.other[i]
 		run.viaLocal[i] = rec.viaLocal[i]
+		run.victimHigh[i] = rec.victimHigh[i]
 		for c := range rec.eqRoots {
 			for slot := range rec.eqRoots[c][i] {
 				run.eqDelivered[c][i][slot] = len(rec.eqRoots[c][i][slot])
@@ -979,6 +1041,11 @@ func TestConsensusGossipFlood(t *testing.T) {
 		if i != 0 && (on.resendReforwards[i] < 0 || on.resendReforwards[i] > guardMaxReforwards) {
 			t.Errorf("guard on: member %d re-forwards of the re-sent Timeout %d, want 0..%d", i, on.resendReforwards[i], guardMaxReforwards)
 		}
+		// Re-wrap attack: the victim's highest HighQC reaches every other
+		// honest member's engine although its forward bound was burnt.
+		if i != floodVictim && on.victimHigh[i] != on.attackView+2 {
+			t.Errorf("guard on: member %d engine got the victim's Timeout with HighQC %d, want %d", i, on.victimHigh[i], on.attackView+2)
+		}
 		// Ruling item 3: the late-path hand-off is behind the inspector,
 		// so it never exceeds what the per-peer budget admitted.
 		if on.guardSt[i].LocalHandoff > on.budget[i].Admitted {
@@ -1045,11 +1112,13 @@ func floodReport(t *testing.T, r *floodRun) {
 			}
 		}
 		fmt.Fprintf(&b, "re-sent Timeout (member 0, view %d, HighQC raised twice) re-forwards counted per member: %v\n", r.eqView[0], r.resendReforwards[:floodByz])
+		fmt.Fprintf(&b, "re-wrap attack on member %d's Timeout at view %d (want HighQC %d at the engine): highest HighQC handed to each engine %v\n",
+			floodVictim, r.attackView, r.attackView+2, r.victimHigh[:floodByz])
 	}
 	fmt.Fprintf(&b, "guard detail: ")
 	for i := 0; i < floodByz; i++ {
 		g := r.guardSt[i]
-		fmt.Fprintf(&b, "[%d] 2nd-root %d extra-root %d reforward %d own-copy %d handoff %d/admitted %d  ", i, g.SecondRoot, g.ExtraRoot, g.Reforward, g.OwnCopy, g.LocalHandoff, r.budget[i].Admitted)
+		fmt.Fprintf(&b, "[%d] 2nd-root %d extra-root %d reforward %d own-copy %d local-deliver %d handoff %d/admitted %d  ", i, g.SecondRoot, g.ExtraRoot, g.Reforward, g.OwnCopy, g.LocalDeliver, g.LocalHandoff, r.budget[i].Admitted)
 	}
 	b.WriteString("\n")
 	t.Log(b.String())
