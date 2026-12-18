@@ -52,6 +52,10 @@ type DecideFollower struct {
 	lastDecide   time.Time
 	tipCommitted types.Hash
 
+	// guard: the consensus gossip guard is on (read at Start); the topic
+	// validator then verifies the CommitQC before forwarding.
+	guard bool
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -136,6 +140,7 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 func (f *DecideFollower) Start() error {
 	// AM36: validate, then forward. Registered before the subscription so
 	// nothing is relayed undecoded.
+	f.guard = gossipGuardOn(f.p2p)
 	unregister, err := registerTopicValidator(f.p2p, h2V4GossipTopic, f.decideTopicValidator())
 	if err != nil {
 		return fmt.Errorf("hotstuff decide follower: register validator for %s: %w", h2V4GossipTopic, err)

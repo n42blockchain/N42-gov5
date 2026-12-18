@@ -536,8 +536,12 @@ func gossipGuardSetupWarnings(profile1 bool, memberIndexEntries int) []string {
 //     range;
 //   - Ignore: the envelope names another chain (the topic name carries no
 //     chain identity, so an honest member of another chain may publish on it);
-//   - Accept: everything else. The CommitQC is verified by the handler.
+//   - Ignore, with the consensus gossip guard on: the CommitQC does not
+//     verify against the set and chain identity, or is at view 0;
+//   - Accept: everything else. Without the guard the CommitQC is verified
+//     by the handler only.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
+	guard := f.guard
 	return func(_ context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
@@ -555,6 +559,18 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 		}
 		if err := checkConsensusMsgFields(env.Message, f.set); err != nil {
 			return pubsub.ValidationReject
+		}
+		// Consensus gossip guard (amendment 2 point A, review N1): forward
+		// only a Decide whose CommitQC verifies, in the commit domain and
+		// against the chain identity, and is bound to it (view, block hash,
+		// a view other than 0). Added by the guard, so it answers Ignore.
+		if guard {
+			if d.CommitQC.View == 0 {
+				return pubsub.ValidationIgnore
+			}
+			if _, err := VerifyH2V4Decide(env, f.set); err != nil {
+				return pubsub.ValidationIgnore
+			}
 		}
 		m.ValidatorData = env
 		return pubsub.ValidationAccept

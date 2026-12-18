@@ -11,6 +11,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
@@ -743,5 +744,52 @@ func TestGossipGuardSetupWarnings(t *testing.T) {
 	}
 	if w := gossipGuardSetupWarnings(false, 0); len(w) != 1 || !strings.Contains(w[0], "not profile 1") {
 		t.Fatalf("not profile 1: %q", w)
+	}
+}
+
+// Amendment 2 point A, review N1: with the guard on, the H2-v4 Decide topic
+// forwards only a Decide whose CommitQC verifies and is bound to it; a
+// failing one is Ignored (a guard check). Without the guard it is Accepted
+// as before (the handler verifies). The existing Rejects stay.
+func TestDecideTopicValidatorGuard(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
+	f, err := NewDecideFollower(newFollowerTestEngine(t, setup), &followerChain{missing: map[types.Hash]bool{}}, noopFollowerP2P{}, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	b := repeatedHash(0x01)
+	short := followerDecideGossip(t, setup, identity, 2, b, []int{0}) // below quorum
+	// A quorum bitmap, but the aggregate signs another block.
+	other := followerDecideGossip(t, setup, identity, 2, repeatedHash(0x02), []int{0, 1, 2})
+	envOther, err := DecodeH2V4Gossip(other, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := envOther.Message.Payload.(*Decide)
+	d.BlockHash, d.CommitQC.BlockHash = b, b
+	wrongSig, err := EncodeH2V4Gossip(*envOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := followerDecideGossip(t, setup, identity, 2, b, []int{0, 1, 2})
+
+	off := f.decideTopicValidator()
+	if r := off(ctx, "p", vtfPubsubMsg(short, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("guard off, below quorum: %v, want accept (handler verifies)", r)
+	}
+	f.guard = true
+	on := f.decideTopicValidator()
+	for name, data := range map[string][]byte{"below quorum": short, "signs another block": wrongSig} {
+		if r := on(ctx, "p", vtfPubsubMsg(data, false)); r != pubsub.ValidationIgnore {
+			t.Fatalf("guard on, %s: %v, want ignore", name, r)
+		}
+	}
+	if r := on(ctx, "p", vtfPubsubMsg(good, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("guard on, genuine: %v, want accept", r)
+	}
+	if r := on(ctx, "p", vtfPubsubMsg([]byte{0x01, 0x02}, false)); r != pubsub.ValidationReject {
+		t.Fatalf("guard on, garbage: %v, want reject (unchanged)", r)
 	}
 }
