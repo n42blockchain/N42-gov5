@@ -148,8 +148,15 @@ var (
 	ErrFloorEntryStarted = errors.New("floor entry refused: the engine has started")
 	// ErrFloorEntryRepeat: the journal already holds a floor >= F (one-shot).
 	ErrFloorEntryRepeat = errors.New("floor entry refused: the journal already holds a floor at or above the operator floor (one-shot)")
-	// ErrFloorEntryGap: E - view < FloorEntryMinGap (not a cutover gap).
+	// ErrFloorEntryGap: 0 < E - view < FloorEntryMinGap (not a cutover gap).
 	ErrFloorEntryGap = errors.New("floor entry refused: the entry view is less than FloorEntryMinGap views above the current view")
+	// ErrFloorEntryPast: the member is already at or past E.
+	ErrFloorEntryPast = errors.New("floor entry refused: the member is already at or past the entry view")
+	// ErrFloorEntryNoJournal: a start without a consensus record that is
+	// not a CP1 snapshot start (genesis sync, a wiped or foreign datadir).
+	// Cutover preparation members start from a copy of the source datadir,
+	// which carries the record.
+	ErrFloorEntryNoJournal = errors.New("floor entry refused: no consensus record and not a CP1 snapshot start")
 )
 
 // EnterOperatorFloor is the direct floor entry (FloorEntryDirect), for
@@ -158,10 +165,12 @@ var (
 // view-report floor or anything a peer sent never enters) and
 // E = FloorEntryView(F), it refuses, failing the start:
 //
-//   - ErrFloorEntryStarted once the engine handled any event (it runs at
-//     recovery, before Service.Start installs the vote journal and starts
-//     the event loop, the timer and the announce);
+//   - ErrFloorEntryStarted once the engine handled any event, timer
+//     expiry, announce, view report, view certificate or seal reservation
+//     (it runs at recovery, before Service.Start installs the vote journal
+//     and starts any of them);
 //   - ErrFloorEntryRepeat when the journal holds a floor >= F (one-shot);
+//   - ErrFloorEntryPast when the member is already at or past E;
 //   - ErrFloorEntryGap when E - view < FloorEntryMinGap;
 //   - ErrFloorEntryEpoch unless the validator set at E is the current set
 //     exactly: a fixed set (profile 1) or epochs disabled, or E in the
@@ -202,7 +211,10 @@ func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) 
 		return refuse(ErrFloorEntryRepeat, "one-shot, the journal already holds a floor >= F", "journalFloor", e.journalFloor)
 	}
 	target := e.enterRuleLocked().FloorEntryView(e.operatorFloor)
-	if !certViewValid(target) || target <= from || target-from < FloorEntryMinGap {
+	if target <= from {
+		return refuse(ErrFloorEntryPast, "the member is already at or past E, remove the flag", "E", target)
+	}
+	if !certViewValid(target) || target-from < FloorEntryMinGap {
 		return refuse(ErrFloorEntryGap, "not a cutover gap", "E", target, "minGap", FloorEntryMinGap)
 	}
 	if em := e.epochManager; em != nil && em.EpochsEnabled() && !em.FixedSet() {
