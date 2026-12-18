@@ -160,6 +160,12 @@ type NodeConfig struct {
 	// is valid (the key never signed anything).
 	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
 
+	// ConsensusFloorEntry (--consensus.floor-entry) selects the floor-entry
+	// prototype: "" or "off" (default, walk up by TCs), "direct" (enter the
+	// operator floor at start) or "fixed-base" (no back-off below the floor).
+	// See docs/design/vote-floor-entry.md.
+	ConsensusFloorEntry string `json:"consensus_floor_entry,omitempty" yaml:"consensus_floor_entry,omitempty"`
+
 	// ConsensusMemberPeers (--consensus.member-peers) lists the consensus
 	// member peer ids (bare ids or multiaddrs ending in /p2p/<id>, each
 	// optionally prefixed with the member's validator index, "3=<id>").

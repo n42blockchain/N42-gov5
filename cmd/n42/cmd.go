@@ -155,6 +155,13 @@ var nodeFlg = []cli.Flag{
 			return nil
 		},
 	},
+	&cli.StringFlag{
+		Name:        "consensus.floor-entry",
+		Usage:       "Floor-entry prototype (default off): off walks up to --consensus.vote-floor by timeout certificates; direct enters the operator floor at start without a certificate; fixed-base keeps the walk with no timer back-off below the floor",
+		Category:    "NODE",
+		Value:       "off",
+		Destination: &DefaultConfig.NodeCfg.ConsensusFloorEntry,
+	},
 	&cli.StringSliceFlag{
 		Name: "consensus.member-peers",
 		Usage: "Consensus member peer ids (bare ids or multiaddrs ending in /p2p/<id>, each optionally prefixed with " +
