@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
@@ -50,20 +51,26 @@ type record struct {
 }
 
 // evidenceCount counts the raw keys under "equivocation/" in HotStuffState by
-// shape: legacy "equivocation/<view>/<validator>" (written before b16a5bf05),
-// kinded "equivocation/<view>/<validator>/<kind>", and anything else. The
-// count reads keys only, so a malformed key is counted, not skipped.
+// shape. legacy: the canonical "equivocation/<view>/<validator>" (written
+// before the kinded format). kinded: the canonical
+// "equivocation/<view>/<validator>/<kind>". other: anything else under the
+// prefix, which no binary writes but an older binary may load and never
+// delete. The count reads keys only, so a malformed key is counted, not
+// skipped. Before a downgrade to a binary that predates kinded keys, kinded
+// and other must both be 0.
 type evidenceCount struct {
 	legacy, kinded, other int
 }
 
 const evidencePrefix = "equivocation/"
 
+// countEvidence fails on any cursor error: it is a safety gate, so it must
+// never report zero keys it could not read.
 func countEvidence(tx kv.Tx) (evidenceCount, error) {
 	var n evidenceCount
 	c, err := tx.Cursor(modules.HotStuffState)
 	if err != nil {
-		return n, nil // table absent on this node
+		return n, fmt.Errorf("open %s cursor: %w", modules.HotStuffState, err)
 	}
 	defer c.Close()
 	for k, _, err := c.Seek([]byte(evidencePrefix)); k != nil; k, _, err = c.Next() {
@@ -80,13 +87,26 @@ func countEvidence(tx kv.Tx) (evidenceCount, error) {
 }
 
 func (n *evidenceCount) add(key string) {
-	switch len(strings.Split(strings.TrimPrefix(key, evidencePrefix), "/")) {
-	case 2:
-		n.legacy++
-	case 3:
-		n.kinded++
-	default:
+	parts := strings.Split(strings.TrimPrefix(key, evidencePrefix), "/")
+	if len(parts) < 2 || len(parts) > 3 {
 		n.other++
+		return
+	}
+	v, err1 := strconv.ParseUint(parts[0], 10, 64)
+	i, err2 := strconv.ParseUint(parts[1], 10, 32)
+	canonical := fmt.Sprintf("%s%d/%d", evidencePrefix, v, i)
+	if len(parts) == 3 {
+		canonical += "/" + parts[2]
+	}
+	switch {
+	case err1 != nil || err2 != nil || canonical != key:
+		n.other++
+	case len(parts) == 2:
+		n.legacy++
+	case parts[2] == "":
+		n.other++
+	default:
+		n.kinded++
 	}
 }
 
@@ -200,6 +220,7 @@ func printRecord(r record) {
 		voteString(s.LastCommitVotedView, s.LastCommitVotedHash[:6]))
 	fmt.Printf("  highestTimeout=%d  sealReserved=%s\n",
 		s.HighestTimeoutView, voteString(s.SealReservedView, s.SealReservedHash[:6]))
+	fmt.Printf("  voteFloor=%d\n", s.VoteFloor)
 	// A vote behind the lock is the shape a regressed write leaves behind: the
 	// node would consider itself free to vote again in a view it already
 	// committed to.
@@ -212,8 +233,8 @@ func printRecord(r record) {
 }
 
 // printEvidence prints the equivocation evidence key counts on one line. Before
-// a downgrade to a binary older than b16a5bf05, kinded must be 0 (runbook
-// "Equivocation evidence keys and downgrade").
+// a downgrade to a binary that predates kinded keys (cfc8d4750), kinded and
+// other must be 0 (runbook "Equivocation evidence keys and downgrade").
 func printEvidence(n evidenceCount) {
 	fmt.Printf("EVIDENCE legacy=%d kinded=%d other=%d\n", n.legacy, n.kinded, n.other)
 }
