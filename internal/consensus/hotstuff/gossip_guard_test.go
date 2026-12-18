@@ -507,7 +507,7 @@ func TestGossipGuardLocalDelivery(t *testing.T) {
 func TestGossipGuardSignerDecoder(t *testing.T) {
 	s := &Service{engine: &HotStuff{chainConfig: vtfProfile1Config()}}
 	const topic = "/n42/consensus/ssz_snappy"
-	dec := s.consensusSignerDecoder(&encoder.SszNetworkEncoder{}, topic)
+	dec := s.consensusSignerDecoder(topic)
 	var h [32]byte
 	h[0] = 1
 	sig := make([]byte, 96)

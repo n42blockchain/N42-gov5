@@ -503,10 +503,17 @@ func (s *Service) setupGossipGuard(topic string, enc encoder.NetworkEncoding) []
 		// Own-signed lane of the per-peer budget (design note section
 		// 12 (1)): the RPC inspector reads each message's signer with
 		// this decoder and compares it with the sending peer's index.
-		if sl, ok := s.p2p.(interface {
+		// The decoder peeks a snappy block (consensusSignerDecoder):
+		// with any other encoding the lane stays off (every message on
+		// the relay lane) rather than misreading signers.
+		sl, ok := s.p2p.(interface {
 			SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
-		}); ok {
-			sl.SetConsensusSignerLane(s.consensusSignerDecoder(enc, topic), s.memberGate.indexes)
+		})
+		if _, ssz := enc.(*encoder.SszNetworkEncoder); ok && !ssz {
+			log.Warn("hotstuff: consensus gossip guard: own-signed lane off, gossip encoding is not ssz_snappy",
+				"topic", topic, "encoding", fmt.Sprintf("%T", enc))
+		} else if ok {
+			sl.SetConsensusSignerLane(s.consensusSignerDecoder(topic), s.memberGate.indexes)
 		}
 	}
 	log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)

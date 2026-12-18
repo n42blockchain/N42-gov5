@@ -69,7 +69,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -994,8 +993,10 @@ func consensusMsgSigner(msg *ConsensusMsg) (ValidatorIndex, bool) {
 // so it costs the same at any message size and the guard can run it on
 // every copy before any budget is charged (coordinator ruling F1). No BLS,
 // no engine state: safe on pubsub's event loop.
-func (s *Service) consensusSignerDecoder(enc encoder.NetworkEncoding, topic string) func(string, []byte) (int, bool) {
-	_ = enc // the gossip encoding is one snappy block (encoder.SszNetworkEncoder)
+// The peek assumes the gossip encoding is one snappy block of the SSZ
+// envelope (encoder.SszNetworkEncoder); setupGossipGuard checks that once
+// before installing it.
+func (s *Service) consensusSignerDecoder(topic string) func(string, []byte) (int, bool) {
 	return func(t string, data []byte) (int, bool) {
 		if t != topic {
 			return 0, false
