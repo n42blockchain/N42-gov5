@@ -68,6 +68,21 @@
 4. 启动后检查 `eth_blockNumber`、`eth_chainId`、`rpc_modules`。
 5. 若回滚原因与恢复性有关，再跑一次 `make maturity-smoke`。
 
+### Equivocation evidence keys and downgrade
+
+Since b16a5bf05, HotStuff equivocation evidence in the `HotStuffState` table is
+keyed `equivocation/<view>/<validator>/<kind>` (kind = `vote`, `commit_vote`,
+`proposal` or `unknown`); older binaries wrote `equivocation/<view>/<validator>`.
+An older binary still loads the kinded keys but can never delete them, so its
+slashing executor would slash the same validator again on every commit, including
+any new deposit. Before downgrading to a binary older than b16a5bf05, delete every
+kinded key (`equivocation/<v>/<i>/<kind>`) from `HotStuffState`; leave the
+two-segment legacy keys alone. Today nothing calls the slashing executor (not at
+the pin 3fc75ccb, not at main), so stale keys would only sit there unused; once
+the executor has a caller, this deletion is mandatory before any such downgrade.
+A guard test (`TestSlashingExecutorNotWired` in `internal/consensus/hotstuff`)
+fails when a caller is added.
+
 ## 5. 数据目录备份与恢复
 
 备份时至少包含：
