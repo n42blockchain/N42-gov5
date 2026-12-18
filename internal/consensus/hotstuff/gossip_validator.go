@@ -392,7 +392,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		}
 		// Consensus gossip guard (gossip_guard.go): verify before forward.
 		if guard != nil && !own {
-			switch guard.verdict(ce, msg) {
+			switch guard.verdict(ce, msg, m.ReceivedFrom) {
 			case guardDrop:
 				return pubsub.ValidationIgnore
 			case guardLocalOnly:
@@ -442,6 +442,12 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 	var opts []pubsub.ValidatorOpt
 	if gossipGuardOn(s.p2p) {
 		s.guard = newGossipGuard()
+		if s.memberGate != nil && len(s.memberGate.indexes) > 0 {
+			s.guard.signerPeer = make(map[ValidatorIndex]peer.ID, len(s.memberGate.indexes))
+			for pid, idx := range s.memberGate.indexes {
+				s.guard.signerPeer[ValidatorIndex(idx)] = pid
+			}
+		}
 		opts = append(opts, pubsub.WithValidatorInline(true))
 		log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)
 	}

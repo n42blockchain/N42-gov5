@@ -1,11 +1,12 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// Verify before forward on the consensus topic, part (b) of
+// PROTOTYPE (branch perf/gossip-verify-proto, not for merge): verify before
+// forward on the consensus topic, part (b) of
 // docs/design/consensus-gossip-verify-before-forward.md section 10. Active
 // only when the P2P service reports ConsensusGossipGuardEnabled (the
 // --p2p.consensus-gossip-guard switch, internal/p2p/consensus_gossip_guard.go);
-// otherwise the validator is exactly that of a guard-less node.
+// otherwise the validator is exactly main's.
 //
 // With the guard on, the consensus topic validator is registered inline
 // (pubsub.WithValidatorInline) and, for a relayed message that passed the
@@ -13,10 +14,8 @@
 //
 //  1. a view more than guardForwardAhead views ahead of this node is not
 //     forwarded; inside FutureViewWindow it is still handed to the engine;
-//  2. the first copy of each (type, view, signer) that verifies is the only
-//     one forwarded; a later copy with the same key is Ignored before any BLS
-//     work and not delivered (the engine already has this signer's message
-//     for that view);
+//  2. the one-copy rule below decides, before any BLS work where it can,
+//     whether a copy may be forwarded;
 //  3. the signer's BLS signature over its signing root, against the
 //     profile-1 set, must verify; otherwise Ignore (release 1: never Reject);
 //  4. every carried certificate (JustifyQC, PrepareQC, HighQC, HighTC, the
@@ -30,8 +29,27 @@
 // Ignore, and hand the decoded message to the engine through the
 // lateGossip channel (processConsensusMsg, the handler's entry point).
 //
-// Not done (section 8, carried-certificate precedence): a later copy with a
-// higher carried certificate is not forwarded.
+// One-copy rule (coordinator ruling on section 3 rule 3 and section 8):
+//
+//   - the key is (type, view, signer); per key at most guardMaxRoots (2)
+//     distinct signing roots are forwarded. The second root is proof of
+//     equivocation and must reach every member's evidence path; a third or
+//     later root (signature verified) is delivered locally only;
+//   - per (key, root) at most guardMaxReforwards (2) re-forwards, each only
+//     when a carried certificate is strictly higher by view than any
+//     forwarded for that (key, root) and no field carried before is lower;
+//   - a copy received directly from its signer's peer id (member gate
+//     "<index>=<peer id>" entries) is forwarded, and counts toward the
+//     re-forward bound only when it adds nothing higher.
+//   - a proposal copy of a known root with another TxRootHash (not in the
+//     signing root, not ordered) is delivered locally only;
+//   - any other copy of a known root is dropped (prototype: the "delivered
+//     locally once per distinct carried certificate" of section 3 rule 3 is
+//     not implemented).
+//
+// Every message reaching this validator passed the per-peer budget of the
+// RPC inspector (internal/p2p/consensus_gossip_guard.go), so the late-path
+// hand-off (guardLocalOnly) is bounded by the sending peer's budget too.
 
 package hotstuff
 
@@ -39,6 +57,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/types"
 )
 
 // guardForwardAhead is how many views ahead of this node a relayed message
@@ -48,6 +70,12 @@ const guardForwardAhead = 2
 // guardCertOnlySigner is the key's signer slot for certificate-only
 // messages (PrepareQCMsg, Decide).
 const guardCertOnlySigner = ^uint32(0)
+
+// guardMaxRoots is the number of distinct signing roots forwarded per key.
+const guardMaxRoots = 2
+
+// guardMaxReforwards bounds the re-forwards of one (key, root).
+const guardMaxReforwards = 2
 
 type guardKey struct {
 	typ    ConsensusMsgType
@@ -63,11 +91,87 @@ const (
 	guardLocalOnly                     // Ignore, delivered to the engine via the late path
 )
 
-// gossipGuard is the hotstuff side of the consensus gossip guard.
+// guardCarried is the view of each carried certificate slot of a message:
+// 0 its QC (Proposal JustifyQC, Timeout HighQC), 1 Proposal PrepareQC,
+// 2 its TC (Vote / CommitVote / Timeout HighTC, NewView TC).
+type guardCarried [3]struct {
+	present bool
+	view    ViewNumber
+}
+
+// higherThan reports whether c may be re-forwarded after rec: some slot is
+// strictly higher (or newly present) and none that rec carried is lower or
+// missing.
+func (c guardCarried) higherThan(rec guardCarried) bool {
+	improved := false
+	for i := range c {
+		switch {
+		case rec[i].present && (!c[i].present || c[i].view < rec[i].view):
+			return false
+		case c[i].present && (!rec[i].present || c[i].view > rec[i].view):
+			improved = true
+		}
+	}
+	return improved
+}
+
+func (c *guardCarried) raise(o guardCarried) {
+	for i := range c {
+		if o[i].present && (!c[i].present || o[i].view > c[i].view) {
+			c[i] = o[i]
+		}
+	}
+}
+
+func carriedOf(msg *ConsensusMsg) guardCarried {
+	var c guardCarried
+	set := func(i int, v ViewNumber) { c[i].present, c[i].view = true, v }
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		set(0, p.JustifyQC.View)
+		if p.PrepareQC != nil {
+			set(1, p.PrepareQC.View)
+		}
+	case *Vote:
+		if p.HighTC != nil {
+			set(2, p.HighTC.View)
+		}
+	case *CommitVote:
+		if p.HighTC != nil {
+			set(2, p.HighTC.View)
+		}
+	case *TimeoutMessage:
+		set(0, p.HighQC.View)
+		if p.HighTC != nil {
+			set(2, p.HighTC.View)
+		}
+	case *NewViewMsg:
+		set(2, p.TimeoutCert.View)
+	}
+	return c
+}
+
+// guardRoot is what was forwarded for one (key, root).
+type guardRoot struct {
+	txRoot     types.Hash   // a proposal's TxRootHash (not in the signing root)
+	sig        []byte       // the verified signature (a repeat skips BLS)
+	carried    guardCarried // highest certificate per slot forwarded
+	reforwards int
+}
+
+type guardEntry struct {
+	roots map[string]*guardRoot
+}
+
+// gossipGuard is the hotstuff side of the prototype guard.
 type gossipGuard struct {
 	mu        sync.Mutex
-	forwarded map[guardKey]struct{}
+	forwarded map[guardKey]*guardEntry
 	floor     ViewNumber // keys below it were pruned
+
+	// signerPeer maps a validator index to its peer id (member gate
+	// "<index>=<peer id>" entries); empty: no own-copy preference.
+	signerPeer map[ValidatorIndex]peer.ID
 
 	// Counters (test and diagnostics).
 	validateNs   atomic.Int64  // wall time in the validator, guard on
@@ -76,9 +180,13 @@ type gossipGuard struct {
 	blsNs        atomic.Int64  // time in individual signature verification
 	certNs       atomic.Int64  // time in carried certificate verification
 	forward      atomic.Uint64
+	secondRoot   atomic.Uint64 // forwards of a second root (equivocation)
+	extraRoot    atomic.Uint64 // third or later roots, delivered locally
+	reforward    atomic.Uint64 // re-forwards of a known (key, root)
+	ownCopy      atomic.Uint64 // forwards of the signer's own copy that added nothing
 	badSig       atomic.Uint64
 	badCert      atomic.Uint64
-	dupKey       atomic.Uint64
+	dupKey       atomic.Uint64 // copies of a known (key, root) not re-forwarded
 	farFuture    atomic.Uint64
 	unknownSet   atomic.Uint64
 	localHandoff atomic.Uint64 // handed to the engine via the late path
@@ -86,52 +194,147 @@ type gossipGuard struct {
 }
 
 func newGossipGuard() *gossipGuard {
-	return &gossipGuard{forwarded: make(map[guardKey]struct{})}
+	return &gossipGuard{forwarded: make(map[guardKey]*guardEntry)}
 }
 
 // gossipGuardStats is a snapshot of the counters.
 type gossipGuardStats struct {
-	Validated, BLSVerified, Forward, BadSig, BadCert, DupKey, FarFuture, UnknownSet, LocalHandoff, LateFull uint64
-	ValidateTime, BLSTime, CertTime                                                                         time.Duration
+	Validated, BLSVerified, Forward, SecondRoot, ExtraRoot, Reforward, OwnCopy uint64
+	BadSig, BadCert, DupKey, FarFuture, UnknownSet, LocalHandoff, LateFull     uint64
+	ValidateTime, BLSTime, CertTime                                            time.Duration
 }
 
 func (g *gossipGuard) stats() gossipGuardStats {
 	return gossipGuardStats{
 		Validated: g.validated.Load(), BLSVerified: g.blsVerified.Load(), Forward: g.forward.Load(),
-		BadSig: g.badSig.Load(), BadCert: g.badCert.Load(), DupKey: g.dupKey.Load(), FarFuture: g.farFuture.Load(),
+		SecondRoot: g.secondRoot.Load(), ExtraRoot: g.extraRoot.Load(), Reforward: g.reforward.Load(),
+		OwnCopy: g.ownCopy.Load(),
+		BadSig:  g.badSig.Load(), BadCert: g.badCert.Load(), DupKey: g.dupKey.Load(), FarFuture: g.farFuture.Load(),
 		UnknownSet: g.unknownSet.Load(), LocalHandoff: g.localHandoff.Load(), LateFull: g.lateFull.Load(),
 		ValidateTime: time.Duration(g.validateNs.Load()), BLSTime: time.Duration(g.blsNs.Load()),
 		CertTime: time.Duration(g.certNs.Load()),
 	}
 }
 
-func (g *gossipGuard) seen(k guardKey) bool {
+// forwardedRoots returns the number of roots forwarded for k (tests).
+func (g *gossipGuard) forwardedRoots(k guardKey) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	_, ok := g.forwarded[k]
-	return ok
+	if e := g.forwarded[k]; e != nil {
+		return len(e.roots)
+	}
+	return 0
 }
 
-// take records k as forwarded; false when another copy took it first.
-// Keys more than lateVoteWindow views below current are pruned.
-func (g *gossipGuard) take(k guardKey, current ViewNumber) bool {
+// reforwardsOf returns the re-forwards used for (k, root) (tests).
+func (g *gossipGuard) reforwardsOf(k guardKey, root string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.forwarded[k]; ok {
-		return false
-	}
-	g.forwarded[k] = struct{}{}
-	if current > lateVoteWindow+1 {
-		if floor := current - lateVoteWindow - 1; floor > g.floor {
-			g.floor = floor
-			for old := range g.forwarded {
-				if old.view < floor {
-					delete(g.forwarded, old)
-				}
-			}
+	if e := g.forwarded[k]; e != nil {
+		if r := e.roots[root]; r != nil {
+			return r.reforwards
 		}
 	}
-	return true
+	return -1
+}
+
+// guardPlan is the decision taken before any BLS work.
+type guardPlan uint8
+
+const (
+	planNewRoot   guardPlan = iota // unknown root, a root slot is free
+	planExtraRoot                  // unknown root, both slots taken: local only once verified
+	planReforward                  // known root, may be re-forwarded
+	planLocal                      // known proposal root, other TxRootHash: local only once verified
+	planDrop                       // known root, nothing to forward
+)
+
+// plan looks k / root up. For a known root it also returns the recorded
+// signature, so a repeat of it skips the pairing.
+func (g *gossipGuard) plan(k guardKey, root string, tx types.Hash, c guardCarried, fromSigner bool) (guardPlan, []byte) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e := g.forwarded[k]
+	if e == nil {
+		return planNewRoot, nil
+	}
+	r, ok := e.roots[root]
+	if !ok {
+		if len(e.roots) >= guardMaxRoots {
+			return planExtraRoot, nil
+		}
+		return planNewRoot, nil
+	}
+	if r.txRoot != tx {
+		// Section 8: TxRootHash is not ordered; the engine decides.
+		return planLocal, r.sig
+	}
+	higher := c.higherThan(r.carried)
+	if (higher || fromSigner) && (r.reforwards < guardMaxReforwards || (fromSigner && higher)) {
+		return planReforward, r.sig
+	}
+	return planDrop, nil
+}
+
+// commit records a verified forward; false when a concurrent copy used the
+// slot first (the caller then re-plans as local only or drop).
+func (g *gossipGuard) commit(k guardKey, root string, tx types.Hash, sig []byte, c guardCarried, fromSigner bool, current ViewNumber) (guardVerdict, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e := g.forwarded[k]
+	if e == nil {
+		e = &guardEntry{roots: make(map[string]*guardRoot, 1)}
+		g.forwarded[k] = e
+		g.pruneLocked(current)
+	}
+	r, ok := e.roots[root]
+	if !ok {
+		if len(e.roots) >= guardMaxRoots {
+			g.extraRoot.Add(1)
+			return guardLocalOnly, true
+		}
+		e.roots[root] = &guardRoot{txRoot: tx, sig: append([]byte(nil), sig...), carried: c}
+		if len(e.roots) == 2 {
+			g.secondRoot.Add(1)
+		}
+		return guardForward, true
+	}
+	if r.txRoot != tx {
+		return guardLocalOnly, true
+	}
+	higher := c.higherThan(r.carried)
+	switch {
+	case fromSigner && higher:
+		// The signer's own copy that adds something: no count.
+	case higher && r.reforwards < guardMaxReforwards:
+		r.reforwards++
+	case fromSigner && !higher && r.reforwards < guardMaxReforwards:
+		r.reforwards++
+		g.ownCopy.Add(1)
+	default:
+		g.dupKey.Add(1)
+		return guardDrop, true
+	}
+	r.carried.raise(c)
+	g.reforward.Add(1)
+	return guardForward, true
+}
+
+// pruneLocked drops keys more than lateVoteWindow views below current.
+func (g *gossipGuard) pruneLocked(current ViewNumber) {
+	if current <= lateVoteWindow+1 {
+		return
+	}
+	floor := current - lateVoteWindow - 1
+	if floor <= g.floor {
+		return
+	}
+	g.floor = floor
+	for old := range g.forwarded {
+		if old.view < floor {
+			delete(g.forwarded, old)
+		}
+	}
 }
 
 // gossipGuardKey is the one-copy key of msg and its signer's signature and
@@ -200,8 +403,24 @@ func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet
 	return nil
 }
 
-// verdict runs rules 1-4 on a relayed, field-checked, non-stale message.
-func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg) guardVerdict {
+// guardRootOf is the signing root of msg: its signing message, or for a
+// certificate-only message the certified block.
+func guardRootOf(msg *ConsensusMsg, signing []byte) string {
+	if signing != nil {
+		return string(signing)
+	}
+	switch p := msg.Payload.(type) {
+	case *PrepareQCMsg:
+		return string(p.QC.BlockHash[:])
+	case *Decide:
+		return string(p.CommitQC.BlockHash[:])
+	}
+	return ""
+}
+
+// verdict runs the guard on a relayed, field-checked, non-stale message
+// received from peer from.
+func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) guardVerdict {
 	g.validated.Add(1)
 	current := ViewNumber(ce.viewHint.Load())
 	view := messageView(*msg)
@@ -213,7 +432,15 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg) guardVerdi
 		return guardDrop
 	}
 	k, signer, sig, signing := gossipGuardKey(ce, msg)
-	if g.seen(k) {
+	root := guardRootOf(msg, signing)
+	carried := carriedOf(msg)
+	fromSigner := signing != nil && from != "" && g.signerPeer[signer] == from
+	var tx types.Hash
+	if p, ok := msg.Payload.(*Proposal); ok {
+		tx = p.TxRootHash
+	}
+	plan, knownSig := g.plan(k, root, tx, carried, fromSigner)
+	if plan == planDrop {
 		g.dupKey.Add(1)
 		return guardDrop
 	}
@@ -222,7 +449,7 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg) guardVerdi
 		g.unknownSet.Add(1)
 		return guardLocalOnly
 	}
-	if signing != nil {
+	if signing != nil && (knownSig == nil || string(knownSig) != string(sig)) {
 		t0 := time.Now()
 		pk, err := vs.GetPublicKey(signer)
 		ok := err == nil && pk != nil && VerifyBLSSignature(sig, pk, signing)
@@ -240,15 +467,21 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg) guardVerdi
 		g.badCert.Add(1)
 		return guardLocalOnly
 	}
-	if !g.take(k, current) {
-		g.dupKey.Add(1)
-		return guardDrop
+	switch plan {
+	case planExtraRoot:
+		g.extraRoot.Add(1)
+		return guardLocalOnly
+	case planLocal:
+		return guardLocalOnly
 	}
-	g.forward.Add(1)
-	return guardForward
+	v, _ := g.commit(k, root, tx, sig, carried, fromSigner, current)
+	if v == guardForward {
+		g.forward.Add(1)
+	}
+	return v
 }
 
-// gossipGuardOn reports whether the P2P layer runs the consensus gossip guard.
+// gossipGuardOn reports whether the P2P layer runs the prototype guard.
 func gossipGuardOn(p any) bool {
 	g, ok := p.(interface{ ConsensusGossipGuardEnabled() bool })
 	return ok && g.ConsensusGossipGuardEnabled()
