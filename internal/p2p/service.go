@@ -66,6 +66,9 @@ type Service struct {
 	// gossipGuard is the consensus gossip guard (consensus_gossip_guard.go);
 	// nil unless cfg.ConsensusGossipGuard.
 	gossipGuard *ConsensusGossipGuard
+	// gossipDrops counts consensus-topic drops by pubsub drop point while
+	// the guard is on.
+	gossipDrops gossipDropCounters
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map

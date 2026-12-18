@@ -271,7 +271,7 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 		pubsub.WithValidateQueueSize(pubsubQueueSize),
 		pubsub.WithSeenMessagesTTL(seenMessagesTTL),
 		pubsub.WithGossipSubParams(s.gossipParams()),
-		pubsub.WithRawTracer(gossipTracer{host: s.host}),
+		pubsub.WithRawTracer(s.gossipTracer()),
 	}
 	// Consensus gossip guard (consensus_gossip_guard.go), off by default:
 	// (a) the per-peer consensus budget, before any seen mark. With the
@@ -311,6 +311,20 @@ func (s *Service) gossipParams() pubsub.GossipSubParams {
 	}
 	return p
 }
+
+// gossipTracer is the router's raw tracer; it counts consensus-topic drops
+// by drop point only while the consensus gossip guard is on.
+func (s *Service) gossipTracer() gossipTracer {
+	t := gossipTracer{host: s.host}
+	if s.gossipGuard != nil {
+		t.drops = &s.gossipDrops
+	}
+	return t
+}
+
+// GossipDropCounters returns the consensus-topic drop counters by pubsub
+// drop point (all zero while the consensus gossip guard is off).
+func (s *Service) GossipDropCounters() GossipDropCounts { return s.gossipDrops.snapshot() }
 
 func pubsubGossipParam() pubsub.GossipSubParams {
 	p := pubsub.DefaultGossipSubParams()
