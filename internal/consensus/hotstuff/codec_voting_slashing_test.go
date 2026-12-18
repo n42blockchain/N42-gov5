@@ -73,7 +73,7 @@ func TestSlashing_LoadClearProcess(t *testing.T) {
 	prev := types.Hash{0x01}
 	next := types.Hash{0x02}
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveEquivocationEvidence(tx, ViewNumber(4), ValidatorIndex(1), prev, next)
+		return SaveEquivocationEvidence(tx, ViewNumber(4), ValidatorIndex(1), EvidenceKindVote, prev, next)
 	}); err != nil {
 		t.Fatalf("SaveEquivocationEvidence: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestClearEquivocationEvidence_Idempotent(t *testing.T) {
 	db := memdb.NewTestDB(t)
 	do := func() error {
 		return db.Update(context.Background(), func(tx kv.RwTx) error {
-			return ClearEquivocationEvidence(tx, ViewNumber(1), ValidatorIndex(2))
+			return ClearEquivocationEvidence(tx, ViewNumber(1), ValidatorIndex(2), EvidenceKindVote)
 		})
 	}
 	if err := do(); err != nil {

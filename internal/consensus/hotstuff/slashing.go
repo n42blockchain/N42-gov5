@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -22,15 +23,87 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
+// equivocationPrefix starts every persisted equivocation evidence key.
+const equivocationPrefix = "equivocation/"
+
+// equivocationUnknownKind replaces an empty evidence kind in a new-format key,
+// so evidence without a kind still never lands on the legacy key.
+const equivocationUnknownKind = "unknown"
+
 // EquivocationRecord is a persisted proof of double-voting.
 type EquivocationRecord struct {
 	View      ViewNumber
 	Validator ValidatorIndex
-	PrevHash  types.Hash
-	NewHash   types.Hash
+	// Kind is the evidence kind (EvidenceKindVote, EvidenceKindCommitVote,
+	// EvidenceKindProposal, or equivocationUnknownKind). It is "" for a
+	// legacy entry, whose key carries no kind.
+	Kind     string
+	PrevHash types.Hash
+	NewHash  types.Hash
 }
 
-// LoadEquivocationEvidence reads all persisted equivocation evidence from MDBX.
+// Persisted key formats, both in modules.HotStuffState:
+//
+//	current: equivocation/<view>/<validator>/<kind>
+//	legacy:  equivocation/<view>/<validator>
+//
+// The legacy key had no kind, so R1-vote, commit-vote and proposal evidence
+// for one (view, validator) overwrote each other; it is no longer written.
+// Legacy entries are never migrated or deleted on upgrade; they are only
+// read, and removed when the slashing executor consumes them.
+//
+// The kind is the last segment so a pre-fix binary, whose reader parses
+// "equivocation/%d/%d" and ignores the rest, still sees new-format entries.
+func equivocationKey(view ViewNumber, validator ValidatorIndex, kind string) []byte {
+	if kind == "" {
+		return fmt.Appendf(nil, "%s%d/%d", equivocationPrefix, view, validator)
+	}
+	return fmt.Appendf(nil, "%s%d/%d/%s", equivocationPrefix, view, validator, kind)
+}
+
+// parseEquivocationKey parses a current or legacy evidence key. kind is ""
+// for a legacy key. ok is false for any other shape.
+func parseEquivocationKey(key string) (view ViewNumber, validator ValidatorIndex, kind string, ok bool) {
+	rest, found := strings.CutPrefix(key, equivocationPrefix)
+	if !found {
+		return 0, 0, "", false
+	}
+	parts := strings.Split(rest, "/")
+	switch len(parts) {
+	case 2: // legacy
+	case 3:
+		if parts[2] == "" {
+			return 0, 0, "", false
+		}
+		kind = parts[2]
+	default:
+		return 0, 0, "", false
+	}
+	v, err := strconv.ParseUint(parts[0], 10, 64)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	idx, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return 0, 0, "", false
+	}
+	return ViewNumber(v), ValidatorIndex(idx), kind, true
+}
+
+// LoadEquivocationEvidence reads all persisted equivocation evidence from MDBX,
+// current-format and legacy entries alike.
+//
+// Order: raw key order of the table (byte-wise, so views compare as decimal
+// strings, not numerically). A legacy key equivocation/<v>/<i> is a strict
+// prefix of its current-format siblings equivocation/<v>/<i>/<kind>, so it
+// comes immediately before them.
+//
+// Dedup: none. Every key is its own record. A legacy entry is reported with
+// Kind "" even when a current-format entry for the same (view, validator)
+// holds the same hash pair: a node writes one format per detection, so the
+// two are separate writes, and both must stay visible so the slashing
+// executor clears each key. Entries with a malformed key or a value shorter
+// than 64 bytes are skipped.
 func LoadEquivocationEvidence(tx kv.Tx) ([]EquivocationRecord, error) {
 	c, err := tx.Cursor(modules.HotStuffState)
 	if err != nil {
@@ -38,28 +111,25 @@ func LoadEquivocationEvidence(tx kv.Tx) ([]EquivocationRecord, error) {
 	}
 	defer c.Close()
 
-	prefix := []byte("equivocation/")
+	prefix := []byte(equivocationPrefix)
 	var records []EquivocationRecord
 	for k, v, err := c.Seek(prefix); k != nil; k, v, err = c.Next() {
 		if err != nil {
 			return nil, err
 		}
 		key := string(k)
-		if !strings.HasPrefix(key, "equivocation/") {
+		if !strings.HasPrefix(key, equivocationPrefix) {
 			break
 		}
 		if len(v) < 64 {
 			continue
 		}
-		var view uint64
-		var validator uint32
-		if n, _ := fmt.Sscanf(key, "equivocation/%d/%d", &view, &validator); n != 2 {
+		view, validator, kind, ok := parseEquivocationKey(key)
+		if !ok {
 			continue // skip malformed keys
 		}
 
-		var rec EquivocationRecord
-		rec.View = ViewNumber(view)
-		rec.Validator = ValidatorIndex(validator)
+		rec := EquivocationRecord{View: view, Validator: validator, Kind: kind}
 		copy(rec.PrevHash[:], v[:32])
 		copy(rec.NewHash[:], v[32:64])
 		records = append(records, rec)
@@ -67,10 +137,10 @@ func LoadEquivocationEvidence(tx kv.Tx) ([]EquivocationRecord, error) {
 	return records, nil
 }
 
-// ClearEquivocationEvidence removes a specific evidence entry.
-func ClearEquivocationEvidence(tx kv.RwTx, view ViewNumber, validator ValidatorIndex) error {
-	key := fmt.Appendf(nil, "equivocation/%d/%d", view, validator)
-	return tx.Delete(modules.HotStuffState, key)
+// ClearEquivocationEvidence removes a specific evidence entry. An empty kind
+// names the legacy key equivocation/<view>/<validator>.
+func ClearEquivocationEvidence(tx kv.RwTx, view ViewNumber, validator ValidatorIndex, kind string) error {
+	return tx.Delete(modules.HotStuffState, equivocationKey(view, validator, kind))
 }
 
 // SlashingExecutor reads persisted equivocation evidence and slashes validator deposits.
@@ -118,13 +188,14 @@ func (se *SlashingExecutor) ProcessPendingSlashing(ctx context.Context) (int, er
 				return err
 			}
 
-			if err := ClearEquivocationEvidence(tx, rec.View, rec.Validator); err != nil {
+			if err := ClearEquivocationEvidence(tx, rec.View, rec.Validator, rec.Kind); err != nil {
 				return err
 			}
 
 			log.Warn("validator slashed for equivocation",
 				"validator", addr.Hex(),
 				"view", rec.View,
+				"kind", rec.Kind,
 				"prevHash", rec.PrevHash.Hex(),
 				"newHash", rec.NewHash.Hex())
 			slashed++

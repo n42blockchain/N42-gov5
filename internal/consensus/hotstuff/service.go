@@ -1255,7 +1255,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// Persist evidence for future slashing.
 		if s.db != nil {
 			if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
-				return SaveEquivocationEvidence(tx, output.View, output.Validator, output.Hash1, output.Hash2)
+				return SaveEquivocationEvidence(tx, output.View, output.Validator, output.EvidenceKind, output.Hash1, output.Hash2)
 			}); err != nil {
 				log.Error("failed to persist equivocation evidence", "err", err)
 			}

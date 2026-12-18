@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
@@ -1248,8 +1249,18 @@ func ClearPendingVotes(tx kv.RwTx) error {
 }
 
 // SaveEquivocationEvidence persists equivocation evidence for future slashing.
-func SaveEquivocationEvidence(tx kv.RwTx, view ViewNumber, validator ValidatorIndex, prevHash, newHash types.Hash) error {
-	key := fmt.Appendf(nil, "equivocation/%d/%d", view, validator)
+// The key is equivocation/<view>/<validator>/<kind> (see equivocationKey), so
+// vote, commit-vote and proposal evidence for one (view, validator) are kept
+// side by side instead of overwriting each other.
+// An empty kind is stored as equivocationUnknownKind, never on the legacy key.
+func SaveEquivocationEvidence(tx kv.RwTx, view ViewNumber, validator ValidatorIndex, kind string, prevHash, newHash types.Hash) error {
+	if kind == "" {
+		kind = equivocationUnknownKind
+	}
+	if strings.Contains(kind, "/") {
+		return fmt.Errorf("equivocation evidence kind %q contains '/'", kind)
+	}
+	key := equivocationKey(view, validator, kind)
 	// Value: prevHash(32) + newHash(32) = 64 bytes
 	val := make([]byte, 64)
 	copy(val[0:32], prevHash[:])
