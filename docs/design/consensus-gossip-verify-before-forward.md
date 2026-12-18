@@ -597,7 +597,8 @@ section 9 turn is the coordinator's.
 - **S7 strict (ruling point B).** A re-forward needs a strictly higher carried certificate, the signer's own copy
   included. Only a strictly higher copy received from the peer mapped to its signer passes the bound of two
   (bounded by that peer's own lane); no mapping, no exemption.
-- **S9.** Local deliveries outside the forward path are bounded: a third root by rule (a)/(b); other TxRootHashes of
+- **S9.** Local deliveries outside the forward path are bounded: each distinct third or later root once, at most 2
+  per key (a repeat under rule (a)/(b) only); other TxRootHashes of
   a forwarded proposal root at most 2 distinct; bad-certificate copies once per key from relays, once per carried
   certificate from the signer's peer.
 - **S6.** Stale (late window) and far-ahead votes and commit votes get the guard's signature check with no forwarding
