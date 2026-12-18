@@ -194,3 +194,76 @@ The proof is the flood test: a member key floods valid and invalid copies at the
 
 If the test cannot show this, the rule is relay-only. The note goes to rs and 26 as the cross-client spec
 DRAFT only after the prototype result, with the numbers.
+
+## 11. Prototype result (2026-12-17, branch perf/gossip-verify-proto, not for merge)
+
+What was built, all behind `--p2p.consensus-gossip-guard` (`P2PConfig.ConsensusGossipGuard`, default off; with it
+off the pubsub options and the validator are main's):
+- (a) `internal/p2p/consensus_gossip_guard.go`: an app-specific RPC inspector with one token bucket per sending
+  peer, consensus topics only (hotstuff consensus and H2-v4), 128 messages per 1 s, burst 128. Over-budget
+  messages are cut out of the RPC (control messages and other topics stay): before IDONTWANT, before
+  `validateQ`, before any seen mark.
+- (b) `internal/consensus/hotstuff/gossip_guard.go`: the consensus validator registered with
+  `WithValidatorInline(true)`. For a relayed message: signer BLS signature against the profile-1 set (Ignore on
+  failure, never Reject); every carried certificate through the engine's cert cache (failure: Ignore and hand
+  to the engine via the existing late path, key not taken); one forward per (type, view, signer); views more
+  than 2 ahead delivered locally only. Own messages bypass the guard (local publish validates inline anyway).
+- (c) `IDontWantMessageThreshold` = gossip wire cap + 1.
+
+Not done: section 8 precedence (a later copy with a higher carried certificate is not forwarded).
+
+Two findings against the text above:
+1. pubsub v0.19 has no "deliver locally, do not forward" verdict: Ignore withholds both. The prototype Ignores
+   and hands the decoded message to the engine through the late-message channel (`processConsensusMsg`), as
+   the stale path already does. A full late channel drops it (counted).
+2. The rule-3 key with the signing root lets a member flood its own validly signed equivocations (one per
+   block hash): each is a new key, every honest member forwards it, and the forwarded copies eat honest
+   peers' budgets. The prototype keys on (type, view, signer) and does not forward later copies, and bounds
+   forwarding to 2 views ahead (FutureViewWindow is 50). An honest Timeout re-sent with a new HighQC has the
+   same key and is then not forwarded: section 8 has to settle that.
+
+Flood test: `TestConsensusGossipFlood` (`zz_gossip_flood_test.go`). Seven real `p2p.Service` members on
+loopback TCP in a full mesh, production pubsub options and allowlist; six honest members run the real
+validator on a profile-1 H2-v4 engine with real BLS keys (engines not started, view hint advanced by the
+test); the subscription is drained by a handler model that verifies each delivered message's signature
+serially, as the engine's gossip handler does. The seventh member floods for 15 s: 40% forged signatures
+(valid G2 points, full pairing cost), 30% honest messages rewrapped with an invalid HighTC, 30% its own valid
+equivocations and future-view votes. Honest burst per view: 6 x (Vote, CommitVote, Timeout) + leader Proposal,
+PrepareQCMsg, NewView (with TC) and Decide = 22, plus the flooder's own 3 = 3n+4. Views compressed to 1 s (real
+8 s), 20 views, flood in views 3-17. One process, 32 cores (taskset 32-63), nice 19.
+
+| run (flood 3,500/s published) | honest delivered | latency p50 / p99 / max | handler busy | validate busy | drops |
+|---|---|---|---|---|---|
+| off, no flood | 2200/2200 | 7.4 / 12.7 / 14.6 ms | 1.3% | - | none |
+| off, flood | **1650/2200 (550 not delivered by run end + 2 s)** | 2.69 s / 7.27 s / 7.28 s | **99.7%** | - | none in pubsub: the backlog is in the handler |
+| on, no flood | 2200/2200 | 10.1 / 22.5 / 27.9 ms | 1.3% | 3.3% of a core | none |
+| on, flood | **2200/2200** | **9.7 / 16.6 / 20.4 ms** | 1.4% | 5.6-7.1% of a core | budget 34.5k/member, Ignore ~2.0k, valQFull 0, throttled 0 |
+
+At 4,000/s: off 1540/2200, p50 2.74 s, p99 8.9 s; on 2200/2200, p50 9.7 ms, p99 38.2 ms, max 46.1 ms (no-flood on:
+p99 16.3 ms), budget drops 39.6k per member, valQFull 0, throttled 0.
+
+Per member with the guard on under flood (3,500/s): forwarded 379-383 (368 honest + the first copy of each
+flooder key), bad signature 378-718, bad certificate 82-105 (handed to the engine), duplicate key 1.2-1.5k (no
+BLS), far future 3. In-flood mean BLS 0.9 ms, mean validator call 0.4-0.5 ms.
+
+Cost: one BLS verify 0.66 ms, one aggregate certificate verify 0.68 ms (single thread). One honest burst of 22
+messages through the guard on a cold certificate cache: 17.4 ms (0.79 ms/message), so ~20 ms for 3n+4. The
+budget bounds one flooding peer at 128 x 1.34 ms = 172 ms of validate time per second (17% of one core); all six
+peers at full budget: 768 messages per second (below `validateQ` 1024), ~1.0 s of validate time per second,
+spread over the validate workers (NumCPU).
+
+Against the section 10 criteria, in this harness:
+- no honest message lost: PASS (on), and off loses 25-30% within the run;
+- no own message delayed: PASS; under flood on, p99 is within the no-flood on run (3,500/s) or +22 ms
+  (4,000/s). Inline verification costs ~2-3 ms p50 per message versus off without flood;
+- inline BLS bounded by the budget: PASS (validate path 6-7% of one core under flood, no queue-full or
+  throttle drop).
+
+Limits: in this harness off loses messages through handler backlog, not through the section 7 throttle drop
+after the seen mark (the decode-only async validator never reached the 8,192 throttle); IDONTWANT plays no part
+here because every consensus message is under 1 KiB; the engine still re-verifies after delivery (no skip of
+the second verification); the 8 s-cadence run was not done (box PERF slot taken). Reproduce:
+
+    N42_GOSSIP_FLOOD=1 go test -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ \
+        -run TestConsensusGossipFlood -count=1 -v -timeout 20m
+    # N42_GOSSIP_FLOOD_RATE=4000, N42_GOSSIP_FLOOD_VIEWS, N42_GOSSIP_FLOOD_VIEW_MS
