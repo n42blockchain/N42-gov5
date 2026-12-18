@@ -132,3 +132,146 @@ func TestGossipGuardOffIsMain(t *testing.T) {
 		t.Fatalf("guard off: %v, want accept (main behaviour)", r)
 	}
 }
+
+// guardFixture is a guard-on validator at view 50 of a seven-member set.
+func guardFixture(t *testing.T) (*floodKeys, *ConsensusEngine, *Service, pubsub.ValidatorEx, chan lateGossip) {
+	t.Helper()
+	setup := newTestSetup(t, floodN)
+	e, _ := newTestEngine(t, setup, 0)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	s := vtfService(t, e)
+	s.p2p = struct {
+		guardOnP2P
+		vtfSelfP2P
+	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}
+	s.guard = newGossipGuard()
+	late := make(chan lateGossip, 64)
+	e.viewHint.Store(50)
+	return &floodKeys{setup: setup, ref: e}, e, s, s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late), late
+}
+
+func guardMsg(t *testing.T, m *ConsensusMsg, from peer.ID) *pubsub.Message {
+	x := vtfPubsubMsg(vtfGossip(t, m), false)
+	x.ReceivedFrom = from
+	return x
+}
+
+// Ruling item 1: per (type, view, signer) two distinct roots are
+// forwarded (the second is equivocation evidence); a third valid root is
+// delivered locally only.
+func TestGossipGuardTwoRoots(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	for _, typ := range []ConsensusMsgType{MsgProposal, MsgVote, MsgCommitVote} {
+		var got []pubsub.ValidationResult
+		for j := 0; j < 3; j++ {
+			h := floodBlock(1000 + ViewNumber(j))
+			var m *ConsensusMsg
+			switch typ {
+			case MsgProposal:
+				m = &ConsensusMsg{Type: typ, Payload: &Proposal{View: v, BlockHash: h, Proposer: floodByz,
+					JustifyQC: k.voteQC(v - 1), Signature: k.sign(floodByz, e.proposalSigningMessage(v, h))}}
+			case MsgVote:
+				m = &ConsensusMsg{Type: typ, Payload: &Vote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, e.voteSigningMessage(v, h))}}
+			default:
+				m = &ConsensusMsg{Type: typ, Payload: &CommitVote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, e.commitSigningMessage(v, h))}}
+			}
+			got = append(got, val(ctx, "relay", guardMsg(t, m, "relay")))
+		}
+		want := []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore}
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("%v root %d: %v, want %v", typ, j+1, got[j], want[j])
+			}
+		}
+		if n := s.guard.forwardedRoots(guardKey{typ: typ, view: v, signer: floodByz}); n != 2 {
+			t.Fatalf("%v: %d roots forwarded, want 2", typ, n)
+		}
+		select {
+		case <-late:
+		default:
+			t.Fatalf("%v: third root not handed to the engine", typ)
+		}
+	}
+	st := s.guard.stats()
+	if st.SecondRoot != 3 || st.ExtraRoot != 3 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Ruling item 2 (section 8): a Timeout re-sent with a strictly higher
+// HighQC is re-forwarded, at most twice per (key, root); a lower one is not;
+// the signer's own copy is forwarded and counts only when it adds nothing.
+func TestGossipGuardReforwardHigherCert(t *testing.T) {
+	k, e, s, val, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	signerPeer := peer.ID("member-2")
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{2: signerPeer}
+	sig := k.sign(2, e.timeoutSigningMessage(v))
+	tm := func(high ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(high), Sender: 2, Signature: sig}}
+	}
+	steps := []struct {
+		name string
+		high ViewNumber
+		from peer.ID
+		want pubsub.ValidationResult
+	}{
+		{"first", v - 3, "relay", pubsub.ValidationAccept},
+		{"lower", v - 4, "relay", pubsub.ValidationIgnore},
+		{"same", v - 3, "relay", pubsub.ValidationIgnore},
+		{"higher 1", v - 2, "relay", pubsub.ValidationAccept},
+		{"higher 2", v - 1, "relay", pubsub.ValidationAccept},
+		{"higher 3, bound reached", v, "relay", pubsub.ValidationIgnore},
+		{"signer's own, higher: no count", v, signerPeer, pubsub.ValidationAccept},
+		{"signer's own, nothing higher, bound reached", v, signerPeer, pubsub.ValidationIgnore},
+	}
+	for _, st := range steps {
+		if r := val(ctx, st.from, guardMsg(t, tm(st.high), st.from)); r != st.want {
+			t.Fatalf("%s: %v, want %v", st.name, r, st.want)
+		}
+	}
+	if st := s.guard.stats(); st.Reforward != 3 || st.BLSVerified != 1 {
+		t.Fatalf("stats %+v (want 3 re-forwards and one pairing for the one signature)", st)
+	}
+
+	// A fresh key: the signer's own copy that adds nothing counts toward the
+	// bound (two such copies forwarded, the third not).
+	sig3 := k.sign(3, e.timeoutSigningMessage(v))
+	t3 := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(v - 1), Sender: 3, Signature: sig3}}
+	s.guard.signerPeer[3] = "member-3"
+	for j, want := range []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore} {
+		if r := val(ctx, "member-3", guardMsg(t, t3, "member-3")); r != want {
+			t.Fatalf("own copy %d: %v, want %v", j, r, want)
+		}
+	}
+}
+
+// Section 8: a proposal copy of a forwarded root with another TxRootHash is
+// delivered locally only, never forwarded.
+func TestGossipGuardProposalTxRoot(t *testing.T) {
+	k, e, _, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	h := floodBlock(v)
+	p := &Proposal{View: v, BlockHash: h, Proposer: 2, JustifyQC: k.voteQC(v - 1), TxRootHash: floodBlock(1),
+		Signature: k.sign(2, e.proposalSigningMessage(v, h))}
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: p}, "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("first: %v", r)
+	}
+	q := *p
+	q.TxRootHash = floodBlock(2)
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: &q}, "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("other TxRootHash: %v, want ignore", r)
+	}
+	select {
+	case <-late:
+	default:
+		t.Fatal("other TxRootHash not handed to the engine")
+	}
+}
