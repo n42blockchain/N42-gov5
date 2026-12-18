@@ -30,22 +30,38 @@ seconds. The large gap comes only from rehearsals that signed with the live keys
 |---|---|
 | `off` (default) | today: walk to F by TCs, with back-off |
 | `direct` | floor entry: at start, enter E = FloorEntryView(F) without a certificate |
-| `fixed-base` | fallback: keep the TC walk, but while view < floor the view timer is the base timeout (c = 0 for the timer only; c itself is still counted and journalled) |
+| `fixed-base` | fallback: keep the TC walk, but while view <= F (the operator floor of this start, the last walk view included) the view timer is the base timeout (c = 0 for the timer only; c itself is still counted and journalled). A journalled or view-report floor alone never switches the back-off off. Applied on the production arm paths: `resetPacemakerOnEntry` -> `armAnchored` on every view entry; `rearmBase` after the node's own Timeout is the base in every mode |
 
 ### 2.1 Direct entry (`EnterOperatorFloor`)
 
-With F the operator floor of **this** start, and E = FloorEntryView(F) above the current view:
+With F the operator floor of **this** start, and E = FloorEntryView(F):
 
-1. Refuse with `ErrFloorEntryEpoch` (the start fails) unless the validator set at E is known exactly
-   (section 7).
+1. Refuse, failing the start, in any of these cases (S1: `direct` is structurally cutover-only, not
+   only by the launcher):
+   - `ErrFloorEntryStarted`: the engine already handled an event, timer expiry or announce. The entry
+     runs only at recovery.
+   - `ErrFloorEntryRepeat` (one-shot): the journal already holds a floor >= F. A second start with the
+     same (or a lower) F, after a direct entry or after an `off` start that journalled F, is refused;
+     the operator removes `--consensus.floor-entry`.
+   - `ErrFloorEntryGap`: E - view < `FloorEntryMinGap` = 200 views (one chain-94 epoch). An R5 rebuild
+     floor is about 20 views above the network and must keep the TC walk (it takes seconds there, and
+     a quorum with one member down needs the Timeouts below the floor, the mxb3 Q4 stall). The cutover
+     gap is about 2,767 views. A `direct` left in a unit file or config therefore fails the next R5
+     start instead of jumping.
+   - `ErrFloorEntryEpoch`: the validator set at E is not known exactly (section 7).
 2. Raise the vote floor to E. E >= F, so no vote, CommitVote or proposal happens at E either. The node
    only times out there.
 3. Reset c. The entry is a fresh start, and the first timer at E is the base timeout, as after a
    restart.
-4. Journal the entry (view E, floor E) before the view moves. At recovery the service writes the
-   record to the main store, and `seedVoteStore` copies it to a separate vote store. Both happen before
-   anything is signed.
-5. `advanceToView(E)`. The epochs of a fixed set are carried forward, and the view timer is armed.
+4. `advanceToView(E)`. The epochs of a fixed set are carried forward, and the view timer is armed.
+5. Persist. Production order: at recovery the engine has no vote journal yet (`voteJournal` is nil
+   during `recoverState`), so the view moves in memory first (steps 2-4), and then
+   `Service.applyFloorEntry` writes the record (view E, floor E) to the main store. `Start` then copies
+   it to a separate vote store (`seedVoteStore`), installs the journal, and only then starts the event
+   loop, the timer goroutine and the announce. Nothing is signed in between: `ErrFloorEntryStarted`
+   enforces that the engine has handled nothing. The engine's own branch (journal the entry before the
+   view moves) runs only when a journal is already installed, which is the case in tests, not in
+   production.
 
 No certificate is formed or kept. The lock, the committed QC, the vote record and the entry
 certificates stay as they were. All of them are monotone.
@@ -196,8 +212,18 @@ the pre-restart lock.
 **(4) Operator path only.** `EnterOperatorFloor` reads `operatorFloor`. Only `SetOperatorVoteFloor`
 sets it (`--consensus.vote-floor` in this start, which includes a refloor restart). A journalled floor
 (`RestoreVoteFloor`) never enters, nor a V14-1 floor (`SetViewReportFloorFrom`), nor anything a peer
-sends. Test: `TestFloorEntryOperatorOnly`. It covers a journalled floor, a view-report floor, f+1 peer
-Timeouts at F, and a service restart without the knob. None of them enters; the knob does.
+sends. Test: `TestFloorEntryOperatorOnly`. It covers a journalled floor, a view-report floor and a
+service restart without the knob. None of them enters; the knob does. `TestFloorEntryPeerTimeoutsInWindow`
+sends peer Timeouts inside the 50-view window (view 60 from view 30, operator floor 1008): f senders
+move nothing, f + 1 move the node only by the ordinary weak-sync join to their view (60, not E), the
+floor stays the operator's, and a direct entry afterwards is refused as started.
+
+**Fleet floors.** `TestFloorEntryFleetDirect` runs three floors: a tenure multiple (E = F), F = 1011
+(E = 1016 > F, the floor raised to E), and an epoch boundary F = 1001 (E = F). In each, the signed record
+is reset before the restarts, so it covers the restarts, the re-import and the walk: nothing below E
+is signed (vote, CommitVote, Timeout, proposal, NewView) or produced (speculative build, rebuild, a
+leader view with production allowed), no seal reservation is held below E, and `ProductionRefused`
+and `ReserveSealedBlock` refuse E - 1.
 
 **(5) Epoch boundaries.** See section 7.
 
@@ -208,12 +234,14 @@ Timeouts at F, and a service restart without the knob. None of them enters; the 
 `decodeConsensusStateV2` reads these at the same offsets: magic, fixed header, two length-prefixed QCs,
 highest_timeout_view, vote_floor + flags.
 
-- `TestFloorEntryRecordPinLayout` writes a record after an entry at the cutover numbers and decodes view
-  and floor with a replica of the pin's offsets.
-- Checked once with the pin's own decoder, in a throwaway detached worktree of 3fc75ccb (not
-  committed). The fresh-entry record decoded to view 14,744,488, floor 14,744,488, c = 0. The
-  post-commit record from the fleet test (node 0, with entry TC, lock and votes) decoded to view 1017,
-  floor 1008, lock = committed = 1016, timeout view 1008, entry TC present.
+- `floor_entry_pin_decoder_test.go` holds the pin's `decodeConsensusStateV2`, copied verbatim (only the
+  name differs). `TestFloorEntryPinDecoderSource` re-checks the copy against `git show 3fc75ccb` and
+  checks that the helpers it calls (`codec.go`, `join_cert.go` byte-identical, `readLenPrefixed`, the
+  record constants) are unchanged since the pin; it skips when the pin commit is not in the local
+  repository.
+- `TestFloorEntryRecordPinLayout` decodes the fresh-entry record at the cutover numbers with that copy:
+  view = floor = E = 14,744,488, not pending. `TestFloorEntryFleetDirect` decodes node 0's record after
+  the walk with it: view past the commit, floor E, lock and committed QC from the walk.
 - The pin's merge keeps the max of view and floor, so a pin restart never falls below E.
 - Members 0 and 1 restarted on the pin after the walk resume at view >= VAT(E) + commits, floor >= F.
 
@@ -332,7 +360,9 @@ Conditions of this note (all four must hold):
 
 ## 10. What is not covered
 
-- No real network, timing or flood test; the fleet is in-process and deterministic.
+- The deterministic fleet tests are in-process. One test (`TestFloorEntryFleetServiceStartRealLibp2p`)
+  starts seven members through `Service.Start` on real libp2p hosts with F = 1000 and checks they
+  commit above F within 10 s; there is no flood or adverse-timing test.
 - The rs and n42-26 ports are not changed; section 3.1 lists what they must accept if they ever run
   alongside floor-entered members.
 - The switch is per node. Mixing `direct` with `off` members is covered only for the lower-floor case
