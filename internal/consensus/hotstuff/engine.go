@@ -448,9 +448,10 @@ type ConsensusEngine struct {
 	// (RestoreVoteFloor): a direct floor entry is one-shot and refuses an
 	// operator floor at or below it. Guarded by e.mu.
 	journalFloor ViewNumber
-	// eventsStarted is set by the first event, timer expiry or announce
-	// the engine handles; EnterOperatorFloor refuses after it. Guarded by
-	// e.mu.
+	// eventsStarted is set by the first event, timer expiry, announce,
+	// view report (built, adopted or floor-setting), view certificate or
+	// seal reservation the engine handles; EnterOperatorFloor refuses
+	// after it. Guarded by e.mu.
 	eventsStarted bool
 
 	// joinCert is the highest join certificate this node formed (V14-1 JC

@@ -160,6 +160,7 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Hash) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.profile1() {
 		return ""
 	}
@@ -202,6 +203,7 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 func (e *ConsensusEngine) RedirectSealReservation(view ViewNumber, from, kept types.Hash) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.profile1() {
 		return ""
 	}

@@ -248,6 +248,7 @@ func (e *ConsensusEngine) heldViewReportCertsLocked(withJC bool) []viewReportCer
 func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.viewReportReadyLocked() {
 		return nil, ErrViewReportUnavailable
 	}
@@ -302,6 +303,7 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.profile1() {
 		return nil
 	}
@@ -359,6 +361,7 @@ func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumbe
 func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, senders []uint32) (ViewNumber, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.floorPending {
 		return e.voteFloor, false, nil
 	}
