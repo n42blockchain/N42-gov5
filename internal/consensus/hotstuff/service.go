@@ -1735,6 +1735,9 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 		ReceivedAt: tArrive,
 		RxAt:       rxAt,
 		Via:        via,
+		// The delivering peer (gossip forwarder or direct-stream sender),
+		// for the per-peer bound of the non-leader equivocation record.
+		From: string(from),
 	}); err != nil {
 		log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
 		return err

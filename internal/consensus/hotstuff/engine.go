@@ -245,6 +245,11 @@ type ConsensusEngine struct {
 	// R1 and commit votes of the last views this node led, for conflicting
 	// votes that arrive after the view closed (late_votes.go).
 	closedLedViews []*closedLedView
+	// Side record of R1 and commit votes seen by a non-leader, for vote
+	// equivocation evidence from every member (nonleader_equivocation.go).
+	sideVoteViews []*sideVoteView
+	// sideVoteVerifies counts the side record's signature verifications.
+	sideVoteVerifies uint64
 	// First verified proposal per view for proposal equivocation detection,
 	// bounded to the last proposalEquivocationWindow views (FIFO order).
 	proposalSeen      map[ViewNumber]*proposalRecord
@@ -854,6 +859,8 @@ type futureMsg struct {
 	// raw is msg's wire encoding (nil if it did not encode), for the
 	// byte-identical dedup in bufferFutureMsg.
 	raw []byte
+	// from is the peer that delivered msg, passed on at replay.
+	from string
 }
 
 // futureMsgSetLocked is the validator set of view when this node knows it
@@ -949,7 +956,7 @@ func (e *ConsensusEngine) futureProposalSigKnown(view ViewNumber, p *Proposal) b
 // maxFutureCopiesPerKey copies per (type, view, sender, block hash).
 // Everything else, the bounds and the choice among copies of one signed
 // Proposal, is admitFutureMsg's. Caller must hold e.mu.
-func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
+func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, from string) {
 	// The same bytes get the same verdict, so a replay costs no crypto and
 	// cannot poison the check.
 	raw, encErr := EncodeConsensusMsg(&msg)
@@ -977,7 +984,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg) {
 		}
 	}
 	verified := checked && passed
-	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw}
+	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw, from: from}
 	if verified {
 		if prop, ok := msg.Payload.(*Proposal); ok {
 			if prop.JustifyQC.View < e.roundState.LockedQC().View {
@@ -1965,7 +1972,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 
 	switch event.Type {
 	case EventMessage:
-		return e.processMessage(event.Msg, msgTiming{arrive: event.ReceivedAt, rx: event.RxAt, via: event.Via})
+		return e.processMessage(event.Msg, msgTiming{arrive: event.ReceivedAt, rx: event.RxAt, via: event.Via, from: event.From})
 	case EventBlockReady:
 		return e.onBlockReady(event.Hash, event.TxRootHash)
 	case EventBlockImported:
@@ -2046,6 +2053,9 @@ type ConsensusEvent struct {
 	// unless N42_CONTENTION_DIAG=1.
 	RxAt time.Time
 	Via  string
+	// From identifies the peer that delivered an EventMessage (the libp2p
+	// peer.ID bytes), "" when there is none.
+	From string
 }
 
 // msgTiming bundles S14/S17's diagnostic inbound timestamps for one
@@ -2059,6 +2069,10 @@ type msgTiming struct {
 	arrive time.Time // t_arrive (S14): first line of processGossipMessage, before decode
 	rx     time.Time // t_rx (S17): earliest point the bytes were in-process
 	via    string    // "rotor" | "gossip": which transport delivered THIS copy
+	// from is the sending peer of THIS copy ("" when none: locally produced
+	// or test-injected). Only the non-leader vote equivocation record uses
+	// it, to bound failed verifications per peer.
+	from string
 }
 
 // ConsensusEventType identifies the type of consensus event.
@@ -2273,6 +2287,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	// Keep the closing view's R1 and commit votes (if this node led it)
 	// before the trackers are reset and before an epoch boundary changes the set.
 	e.closeLedView()
+	e.closeSideVoteView()
 
 	// S19 (6co): the view this node (possibly as leader) is about to leave is
 	// ending, one way or another. If it proposed a block that never reached
@@ -2410,11 +2425,11 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	// Replay buffered messages for the new view.
 	// The kept entries are filtered in place (a subset, so every bound
 	// still holds); only admitFutureMsg appends.
-	var toReplay []ConsensusMsg
+	var toReplay []futureMsg
 	kept := e.futureMsgBuffer[:0]
 	for _, fm := range e.futureMsgBuffer {
 		if fm.view == newView {
-			toReplay = append(toReplay, fm.msg)
+			toReplay = append(toReplay, fm)
 		} else if fm.view > newView && fm.view <= newView+FutureViewWindow {
 			kept = append(kept, fm)
 		}
@@ -2424,11 +2439,12 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	}
 	e.futureMsgBuffer = kept
 
-	for _, msg := range toReplay {
+	for _, fm := range toReplay {
 		// time.Time{}: a replayed future-buffered message's original network
 		// arrival time is not retained in futureMsg, so its contention stamps
-		// (S14) are correctly left unmeasured rather than misattributed.
-		if err := e.dispatchMessage(msg, msgTiming{}); err != nil {
+		// (S14) are correctly left unmeasured rather than misattributed. Its
+		// sending peer is retained and passed on.
+		if err := e.dispatchMessage(fm.msg, msgTiming{from: fm.from}); err != nil {
 			log.Debug("buffered message replay failed", "view", newView, "err", err)
 		}
 	}
@@ -2553,7 +2569,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 
 		if msgView > currentView && !isExempt {
 			if msgView <= currentView+FutureViewWindow {
-				e.bufferFutureMsg(msgView, msg)
+				e.bufferFutureMsg(msgView, msg, mt.from)
 				return nil
 			}
 
@@ -2565,7 +2581,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow {
-					e.bufferFutureMsg(msgView, msg) // admitFutureMsg enforces the bounds
+					e.bufferFutureMsg(msgView, msg, mt.from) // admitFutureMsg enforces the bounds
 				}
 			}
 			return nil
@@ -2586,12 +2602,12 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		}
 		if msg.Type == MsgCommitVote {
 			if cv, ok := msg.Payload.(*CommitVote); ok && cv != nil {
-				e.checkLateCommitVote(cv)
+				e.checkLateCommitVote(cv, mt.from)
 			}
 		}
 		if msg.Type == MsgVote {
 			if v, ok := msg.Payload.(*Vote); ok && v != nil {
-				e.checkLateVote(v)
+				e.checkLateVote(v, mt.from)
 			}
 		}
 		if msg.Type == MsgTimeout {
