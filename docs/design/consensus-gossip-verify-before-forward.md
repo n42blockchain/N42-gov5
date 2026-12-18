@@ -232,7 +232,10 @@ off the pubsub options and the validator are main's):
 - (a) `internal/p2p/consensus_gossip_guard.go`: an app-specific RPC inspector with one token bucket per sending
   peer, consensus topics only (hotstuff consensus and H2-v4), 128 messages per 1 s, burst 128. Over-budget
   messages are cut out of the RPC (control messages and other topics stay): before IDONTWANT, before
-  `validateQ`, before any seen mark.
+  `validateQ`, before any seen mark. Since the two-lane ruling (section 12 (1)) each peer has two lanes: an
+  own-signed lane (16 per 1 s, burst 16) for messages whose signer index, read by a snappy + SSZ decode that the
+  hotstuff service injects, equals the index the member list maps to the sending peer; everything else, and
+  own-signed overflow, on the relay lane (128 per 1 s).
 - (b) `internal/consensus/hotstuff/gossip_guard.go`: the consensus validator registered with
   `WithValidatorInline(true)`. For a relayed message: signer BLS signature against the profile-1 set (Ignore on
   failure, never Reject); every carried certificate through the engine's cert cache (failure: Ignore and hand
@@ -240,7 +243,9 @@ off the pubsub options and the validator are main's):
   two roots per (type, view, signer), a third valid root local only; up to 2 re-forwards per (key, root) on a
   strictly higher carried certificate; the signer's own copy (peer id from the member list's
   `<index>=<peer id>` entries) forwarded, counting only when it adds nothing higher; a proposal copy with another
-  TxRootHash local only; views more than 2 ahead local only. A repeat of a recorded signature skips the
+  TxRootHash local only; views more than 2 ahead local only. Local delivery as ruled in section 8 (a)/(b): a copy
+  from its signer once per (key, carried certificate), and a copy with a carried certificate strictly higher
+  than every one delivered locally for its key, both through the late path when not forwarded. A repeat of a recorded signature skips the
   pairing. Own messages bypass the guard (local publish validates inline anyway).
 - (c) `IDontWantMessageThreshold` = gossip wire cap + 1.
 
@@ -258,7 +263,15 @@ Findings against the text above:
    flood only the copies that fit its budget enter (1-2 roots per type); every root an honest member forwarded
    reached every honest member. In a quiet view exactly 2 roots per type were forwarded and every member's
    engine recorded the proposal equivocation.
-4. Without the guard, the loss below is handler backlog (the serial handler verifies every forwarded flood
+4. Re-wrap attack (rule (b)): the flooder re-wraps member 4's Timeout of view 101 with valid QCs of rising view
+   (101, 102) and relays them first, burning that key's re-forwards, then relays member 4's own copy with HighQC
+   103 before member 4 publishes it. Observed at each honest engine's entry point (what the handler model or the
+   late path hands the engine): the highest HighQC delivered for (Timeout, 101, member 4) is 103 on all six
+   members, in both cadences. The guard's (a)/(b) local-delivery counter reads 1 on members 0-3 and 5 and 0 on
+   member 4 (the signer) in every flood run, consistent with one copy delivered but not forwarded. Without the
+   guard the engines also see 103 (every copy is delivered), so the case guards against a regression the guard
+   could introduce, not one main has.
+5. Without the guard, the loss below is handler backlog (the serial handler verifies every forwarded flood
    copy and falls behind), not the section 7 throttle drop after the seen mark: in this harness pubsub dropped
    nothing (validateQ full 0, throttled 0).
 
@@ -275,16 +288,45 @@ the flooder signs two, then a third distinct proposal, vote and commit vote, onc
 first quiet view (mid-view, budget refilled); in those two views the honest leader does not propose. Member 0
 re-sends its mid-flood Timeout twice with a higher HighQC. One process, 32 cores (taskset 32-63), nice 19.
 
+Rerun after the (a)/(b) local-delivery change (2026-12-17 21:43-21:51 EST; the earlier run is in brackets where
+it differs):
+
 | run (3,500/s published) | honest delivered | latency p50 / p99 / max | handler busy | validate busy (1 core) | drops |
 |---|---|---|---|---|---|
-| 1 s views x 20, flood 15 s: off, no flood | 2200/2200 | 7.4 / 13.5 / 16.9 ms | 1.3% | - | none |
-| off, flood | **1655/2200** (545 not delivered by run end + 2 s) | 2.69 s / 7.28 s / 7.29 s | **99.7%** | - | none in pubsub |
-| on, no flood | 2200/2200 | 9.5 / 16.0 / 18.8 ms | 1.3% | 2.8% | none |
-| on, flood | **2200/2200** | **9.3 / 15.5 / 18.2 ms** | 1.4% | 12.5-12.9% | budget 34.5k/member, Ignore ~2.0k, valQFull 0, throttled 0 |
-| 8 s views x 7, flood 16 s: off, no flood | 770/770 | 6.9 / 12.3 / 13.1 ms | 0.2% | - | none |
-| off, flood | 770/770 | 9.5 ms / **6.91 s** / 6.92 s | **99.7%** | - | none in pubsub |
-| on, no flood | 770/770 | 9.3 / 15.9 / 18.3 ms | 0.2% | 0.3% | none |
-| on, flood | **770/770** | **9.4 / 16.7 / 17.8 ms** | 0.2% | 9.8-10.0% | budget 31.6k/member, Ignore ~2.15k, valQFull 0, throttled 0 |
+| 1 s views x 20, flood 15 s: off, no flood | 2200/2200 | 7.2 / 13.8 / 16.1 ms | 1.2% | - | none |
+| off, flood | **1655/2200** (545 not delivered by run end + 2 s) | 3.33 s / 7.88 s / 7.89 s [2.69 / 7.28 / 7.29 s] | **99.6-99.7%** | - | none in pubsub |
+| on, no flood | 2200/2200 | 9.9 / 16.5 / 18.3 ms | 1.3% | 2.8-3.0% | none |
+| on, flood | **2200/2200** | **9.4 / 16.5 / 19.6 ms** [9.3 / 15.5 / 18.2] | 1.4-1.5% | 12.7-12.9% | budget 34.5k/member, Ignore ~2.0k, valQFull 0, throttled 0 |
+| 8 s views x 7, flood 16 s: off, no flood | 770/770 | 7.1 / 12.3 / 12.7 ms; rerun 7.3 / 12.1 / 13.1 | 0.1-0.2% | - | none |
+| off, flood | 770/770 | 9.7 ms / **7.45 s** / 7.45 s; rerun 9.5 ms / 6.90 s / 6.90 s | **99.6%** | - | none in pubsub |
+| on, no flood | 770/770 | 9.5 / 15.2 / 16.4 ms; rerun 9.7 / 15.7 / 16.9 | 0.2% | 0.3-0.4% | none |
+| on, flood | **770/770** | **9.7 / 20.2 / 22.2 ms; rerun 9.3 / 17.4 / 18.8** [9.4 / 16.7 / 17.8] | 0.2% | 10.0-10.5% | budget 31.6k/member, Ignore ~2.15k, valQFull 0, throttled 0 |
+
+The 8 s run was repeated at 21:51 EST because its guard-on flood p99 (20.2 ms) was 5 ms above its no-flood run;
+the rerun gave 17.4 vs 15.7 ms (+1.6 ms). Section 10's "within 1 ms" therefore holds at 1 s views and misses by
+0.6-5 ms at 8 s views on this box; the spread between runs is larger than the margin.
+
+Two-lane rerun (code 42422747d + test b7812856c, 2026-12-17 23:39-23:41 EST, 1 s views only). **rs took the PERF
+slot at 23:39:17, 16 s after this run started, so its latency and CPU numbers are void** (the guard-off no-flood
+baseline p99 rose to 33.6 ms); the pass/fail assertions held (`--- PASS`). The 8 s run of the two-lane code was
+not done: the slot was held until after the 01:00 deadline.
+
+| run (1 s views, 3,500/s) | honest delivered | flooder's own Vote / CommitVote / Timeout delivered per member | inspector own lane admitted / overflow / dropped |
+|---|---|---|---|
+| on, flood (mixed, section 11 mix) | 2200/2200 | - | - |
+| on, relay-only flood + flooder's own votes, own lane on | 2190/2190 | **60/60 on all six** | 390-393 / 0 / 0 |
+| same, own lane off (contrast) | 2190/2190 | **18/60 on all six** (22/60 in the earlier, also overlapped, run) | 0 / 0 / 0 |
+
+The relay-only case: the flooder publishes 3,500/s copies that name honest signers (forged or rewrapped), which
+empties its relay lane at every member (budget drops ~34k per member), and its own honest Vote, CommitVote and
+Timeout mid-view every view. With the own lane they reach every honest member; without it only those of the
+flood-free views and a few that catch a relay token arrive. The own-lane count also includes every honest
+member's own messages to its peers (about 330 of the ~390).
+
+The own lane also changes the mixed-flood run: the flooder's own equivocations now enter on its own lane, so in
+the middle of the flood 2 / 2 / 2 roots were forwarded and the engine recorded the proposal equivocation on all
+six members (before: 0-1 roots, no evidence), and validate time rose to 13.8-14.2% of one core (from 12.7-12.9%):
+up to 16 more of the flooder's messages per second are admitted and verified.
 
 With 8 s views the backlog without the guard drains inside the view (no loss) but delays honest messages up to
 6.9 s, most of a view.
@@ -293,15 +335,21 @@ Equivocation, guard on (every honest member alike):
 
 | case | roots forwarded P / V / CV | roots held P / V / CV | engine proposal evidence |
 |---|---|---|---|
-| 1 s run, mid-flood (view 110) | 1 / 1 / 2 | 1-2 / 1-2 / 2 | 0 (one proposal root entered) |
+| 1 s run, mid-flood (view 110) | 0 / 1 / 0 [1 / 1 / 2] | 0 / 1 / 0 | 0 (no proposal root entered) |
 | 1 s run, quiet view (118) | **2 / 2 / 2** | 3 / 3 / 3 (third via the late path) | 1 |
-| 8 s run, mid-flood (view 104) | 2 / 2 / 1 | 2 / 2 / 1 | 1 |
+| 8 s run, mid-flood (view 104) | 1 / 2 / 0 [2 / 2 / 1] | 1 / 2 / 0 | 0 [1] |
 | 8 s run, quiet view (105) | **2 / 2 / 2** | 3 / 4 / 3 | 1 |
+| two-lane 1 s run, mid-flood (110) | 2 / 2 / 2 | 2-3 / 7 / 7-8 | 1 |
+| two-lane 1 s run, quiet view (118) | **2 / 2 / 2** | 3 / 3 / 3 | 1 |
 
-Vote and commit-vote evidence is asserted at the guard and delivery level only: the engine's vote evidence
-paths (`processVote`, `processCommitVote`) need the leader's verified-vote tracker, which the unstarted harness
-engines do not have. Re-sent Timeout: delivered to every member (counted in the honest totals); counted
-re-forwards 0 on every member (the direct copies come from the signer and add a higher HighQC), within the bound
+(21:43-21:51 rerun, brackets: the earlier run. Mid-flood, before the two lanes, the flooder's equivocations
+compete with its own flood for one budget, so which of them enter varies run to run.)
+
+**Limit: vote and commit-vote equivocation evidence is asserted at the guard level only; the mixed-fleet test
+must show the engine's tracker records it.** The engine's vote evidence paths (`processVote`,
+`processCommitVote`) run only on the view's leader and need its verified-vote tracker, which the unstarted
+harness engines do not have (section 12 (4)). Re-sent Timeout: delivered to every member (counted in the honest totals); counted
+re-forwards 0 on every other member (member 0 is the sender; the report prints -1 for it) (the direct copies come from the signer and add a higher HighQC), within the bound
 of 2. Guard counters per member under flood: second roots 7-12, third-or-later roots 14-15 (local only).
 
 Cost: one BLS verify 0.66 ms, one aggregate certificate verify 0.67 ms (single thread). One honest burst of 22
@@ -311,8 +359,10 @@ peers at full budget: 768 messages per second (below `validateQ` 1024), ~1.0 s o
 spread over the validate workers (NumCPU).
 
 Against the section 10 criteria, in this harness, with the guard on: no honest message lost (PASS, both
-cadences); no own message delayed (PASS: flood p99 within 1 ms of the no-flood run at both cadences); inline BLS
-bounded by the budget (PASS: 10-13% of one core, no queue-full or throttle drop).
+cadences); no own message delayed (1 s views: PASS, flood p99 16.5 vs 16.5 ms; 8 s views: +1.6 to +5.0 ms in the
+21:47-21:51 runs, against +0.8 ms earlier, so not shown within 1 ms there); inline BLS bounded by the budget
+(PASS: 10-14% of one core, no queue-full or throttle drop); a member over its relay budget still gets its own
+votes to every member (PASS with the own lane, 1 s views, run overlapped by another slot as noted above).
 
 Limits: IDONTWANT plays no part here because every consensus message is under 1 KiB; the engine still
 re-verifies after delivery; a non-forwarded copy of a known root is dropped, not delivered once per distinct
@@ -341,6 +391,26 @@ rs `perf/rs/GOSSIP-VBF-MAPPING-rs.md`, and the joint rs + n42-26 note `audit-not
        not see the sender, so an outer behaviour wrapper records the PeerId in `on_connection_handler_event` before
        delegating (one handler event is one RPC from one peer).
      - Fallback: an over-budget message is delivered locally and never lost; only its forward is refused.
+   - **Two lanes per peer (coordinator ruling, 2026-12-17, all three clients).** The property: own-signed copies
+     from their signer are budgeted separately from relayed copies.
+     - Own-signed lane: a message whose signer index equals the index operator config maps to the sending peer
+       id. The index comes from a cheap decode of the message body (no BLS), the peer from the transport, so
+       Anonymous / StrictNoSign mode is fine. Burst about 2x one signer's messages per view, re-sends included;
+       refill per view or the equivalent rate. These messages are verified and forwarded normally and never
+       compete with relayed traffic. When the own bucket is empty they fall back to the relay lane.
+     - Relay lane: everything else, under the per-peer budget above.
+     - A wrong peer-to-index mapping costs that member only the preference (its own messages share the relay
+       lane), never validity.
+     - Why: in a mixed fleet the member over budget may be an honest old-version forwarder; its own votes must
+       not be collateral. n42-26 measured it (joint note, "Two lanes"): with the relay budget only, an honest old
+       forwarder's own messages reached a 2-hop member 191/500; with the own lane 500/500, and the flooder's own
+       votes 20/20.
+     - gov5 prototype: both lanes in the RPC inspector (`internal/p2p/consensus_gossip_guard.go`). The hotstuff
+       service injects the signer decoder (snappy + SSZ decode; Proposal, Vote, CommitVote, Timeout and NewView
+       carry one signer, PrepareQC and Decide go on the relay lane) and the member gate's index map, so p2p does
+       not import hotstuff. Own lane 16 per second, burst 16 (a signer sends at most 5 messages per view as leader;
+       about 2x with re-sends, at one-second views); relay lane unchanged at 128 per second. n42-26 runs relay
+       512/s burst 256 at n = 7 for reference.
 2. **Verification placement is per client.** gov5 verifies inline (`WithValidatorInline`) on pubsub's validate
    workers. rs and n42-26 verify off the network/service task, on a worker pool with per-peer fair queues, and report
    the verdict asynchronously; rs runs BLS off the service task. The property in every client: own messages never
