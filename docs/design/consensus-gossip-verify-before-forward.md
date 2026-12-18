@@ -55,10 +55,11 @@ member's liveness is unchanged. A message the member signed itself is never drop
      member and every engine's evidence path, so it is forwarded. A third or later root is not forwarded; it is
      delivered locally only (Ignore plus the late path), after its signature verifies.
    - A later copy of a forwarded (key, root) is forwarded only under section 8. Otherwise it is Ignored: not
-     forwarded, no penalty. (The prototype does not deliver it locally; delivery once per distinct carried
-     certificate is still open.)
+     forwarded, no penalty, and delivered locally (Ignore plus the late path) when section 8 (a) or (b) allows
+     it; any other copy is dropped.
    - The key set is pruned below the node's current view minus the late window (AM34 item 6).
-   - Every local-only hand-off (third root, invalid carried certificate, unknown set, far future) is of a
+   - Every local-only hand-off (third root, invalid carried certificate, unknown set, far future, section 8
+     (a)/(b)) is of a
      message that already passed the sending peer's budget in the RPC inspector (section 7 (a)), so the
      hand-off to the engine is bounded by the same per-peer budget.
 4. **Own messages first.** Locally published messages are validated inline by pubsub (`local`) and never wait in
@@ -87,6 +88,11 @@ member's liveness is unchanged. A message the member signed itself is never drop
 - Ignore vs Reject per failure, and the release in which each becomes Reject.
 - What "own message" means for each client's pubsub stack (rs: rust-libp2p gossipsub; 26: its stack), and
   how each keeps its own messages ahead of relayed ones.
+- Peer id to signer index (section 8's signer's own copy, rules (a)/(b)): operator config in every client, used
+  only to steer forwarding preference and budgets, never validity. gov5: the member list
+  `--consensus.member-peers <index>=<peer id>` (`cmd/n42/cmd.go:159`), parsed by `ParseMemberPeerList`
+  (`internal/consensus/hotstuff/member_gate.go:104`) into `MemberGateConfig.Indexes` (`member_gate.go:86`,
+  wired at `internal/node/node.go:2149-2155`). rs: `--peer <index>=<peer id>`. Details per client: section 12 (3).
 
 ## 5. Tests
 
@@ -152,6 +158,7 @@ The specification (behind the allowlist, senders = the configured set S, |S| sma
 - **(c) IDONTWANT.** Set `IDontWantMessageThreshold` above the consensus maximum message size for these
   nodes, so a copy is never announced as "don't want" before it has been validated. Alternatively, show that
   under (a) and (b) no message is dropped after Preprocess. The first is simpler.
+  Per client: section 12 (5) (required only where IDONTWANT would otherwise be sent before the pre-seen budget).
 - **What this does not cover:** a message id is a hash of topic and data (`internal/p2p/message_id.go`), so a
   re-wrapped copy has a different id from the honest one. The seen mark of one never blocks the other.
   Section 8 decides which of them propagates.
@@ -178,6 +185,15 @@ Rule (coordinator ruling 2026-12-17):
   copy of the same (key, root) was forwarded before. It counts toward the bound only when it adds nothing
   higher. This settles an honest Timeout re-sent with a higher HighQC: same key and root, higher HighQC,
   forwarded.
+- **Local delivery is not bounded by the forward counters** (coordinator ruling 2026-12-17, second). A copy
+  that is not forwarded is still delivered to the local engine (Ignore plus the late path) when:
+  - (a) it came directly from its signer (sending peer id = the signer's configured id): always, whatever the
+    forward counters say, at most once per (type, view, signer, carried certificate);
+  - (b) its carried certificate is strictly higher by view than every one delivered locally for that key
+    (forwarded copies count as delivered), and no field delivered before is lower.
+  Both are refused only by the sending peer's budget. Without them a Byzantine peer re-wraps an honest
+  member's Timeout with valid, slowly rising QCs (the first copy plus 2 re-forwards) and the honest copy with
+  the highest QC, arriving after, is dropped even locally.
 - TxRootHash on a proposal is not ordered. Proposals travel on the Rotor direct streams from the leader
   too. A gossip proposal copy whose TxRootHash differs from the forwarded one is not forwarded; it is
   delivered locally, and the engine's own checks decide.
@@ -186,7 +202,12 @@ Rule (coordinator ruling 2026-12-17):
 
 - The budget numbers in 7(a)/(b), from a measurement on the T2 flood set with inline validation.
 - rs and 26: the equivalent of points 1-5 in their gossip stacks. The spec states the property (no drop after
-  a seen mark; per-peer fairness), not the Go mechanism.
+  a seen mark; per-peer fairness), not the Go mechanism. Mapped in section 12.
+- **For the coordinator:** on n42-26, with peer scoring on, an over-budget copy refused by the `inbound_transform`
+  Err is scored as an invalid delivery for the sender (topic weight x `invalid_message_deliveries_weight` -10),
+  which under a sustained flood graylists the flooder. That conflicts with "Ignore-only, no penalty" in release 1
+  (section 6 item 1). Ruling needed: accept the penalty on 26 for the over-budget case only, or set the consensus
+  topics' invalid weight to 0 while release 1 runs (joint note `gossip-g1-optionA-rs-26.md`, addendum).
 
 ## 10. Coordinator ruling on section 7 (2026-12-17)
 
@@ -300,3 +321,60 @@ carried certificate. Reproduce:
     N42_GOSSIP_FLOOD=1 N42_GOSSIP_FLOOD_RATE=3500 go test -tags nosqlite,noboltdb ./internal/consensus/hotstuff/ \
         -run TestConsensusGossipFlood -count=1 -v -timeout 20m
     # 8 s cadence: add N42_GOSSIP_FLOOD_VIEWS=7 N42_GOSSIP_FLOOD_VIEW_MS=8000
+
+## 12. Per-client mechanism (rules unchanged)
+
+The rules of sections 3, 7 and 8 are the same in all three clients. This section maps each property onto each
+client's stack; it prescribes no mechanism. Sources: n42-26 `audit-notes/n42-26-gossip-vbf-mapping-20261217.md`,
+rs `perf/rs/GOSSIP-VBF-MAPPING-rs.md`, and the joint rs + n42-26 note `audit-notes/gossip-g1-optionA-rs-26.md`.
+
+1. **Pre-seen per-peer budget.** The property: a copy over its sending peer's budget is never marked seen and is
+   never lost to local delivery.
+   - gov5: the app-specific RPC inspector (per-peer token bucket, consensus topics, before IDONTWANT, `validateQ`
+     and the seen mark) plus the inline validator (section 11). Every local-only hand-off is behind the inspector.
+   - rs and n42-26 (rust-libp2p gossipsub, no fork), two layers:
+     - substream backpressure on the gossipsub inbound substream, keyed by PeerId, applied between RPCs (n42-26
+       prototypes it first; rs reviews and reproduces it);
+     - the gossipsub `inbound_transform` hook as an exact per-peer, per-message budget. rs found that it runs before
+       IDONTWANT and before the seen mark (libp2p-gossipsub 0.50.1 `behaviour.rs:1941`, `:1960`, `:1992`; n42-26's
+       6348a0be `:1931`, `:1952`, `:1984`); an Err there leaves no seen mark and sends no IDONTWANT. The hook does
+       not see the sender, so an outer behaviour wrapper records the PeerId in `on_connection_handler_event` before
+       delegating (one handler event is one RPC from one peer).
+     - Fallback: an over-budget message is delivered locally and never lost; only its forward is refused.
+2. **Verification placement is per client.** gov5 verifies inline (`WithValidatorInline`) on pubsub's validate
+   workers. rs and n42-26 verify off the network/service task, on a worker pool with per-peer fair queues, and report
+   the verdict asynchronously; rs runs BLS off the service task. The property in every client: own messages never
+   wait behind verification of relayed copies (gov5: a local publish validates inline and never enters
+   `validateQ`; rs: own messages never wait behind that pool).
+3. **Peer id to signer index.** Operator config in all three clients. It steers forwarding preference (section 8,
+   the signer's own copy, rules (a)/(b)) and budgets only, never validity: a message's validity is its BLS
+   signature and certificates.
+   - gov5 today: the member gate's `<index>=<peer id>` entries of `--consensus.member-peers`
+     (`NodeCfg.ConsensusMemberPeers`; flag `cmd/n42/cmd.go:159`), parsed by `ParseMemberPeerList`
+     (`internal/consensus/hotstuff/member_gate.go:104`) into `MemberGateConfig.Indexes` (`member_gate.go:86`), set
+     by the node at `internal/node/node.go:2149-2155`. The prototype guard copies them into its signer map
+     (`internal/consensus/hotstuff/gossip_validator.go:446-448`). An entry without an index gives no mapping for
+     that peer: its copies are then never "the signer's own".
+   - rs: `--peer <index>=<peer id>`.
+   - n42-26: its configured peers (allowlist) with the same `<index>=<peer id>` form.
+4. **Equivocation evidence.** The rule: every member that sees two roots for one (type, view, signer) records it,
+   not only the leader. gov5's engine today:
+   - Proposals: every member. `processProposal` calls `observeProposal` (`internal/consensus/hotstuff/proposal.go:427`,
+     `proposal_equivocation.go:35`), and a stale one goes through `checkStaleProposal` (`proposal_equivocation.go:90`).
+   - Votes and commit votes: **only the view's leader.** `processVote` returns at `voting.go:50` on a non-leader
+     before the equivocation check at `voting.go:71`; `processCommitVote` likewise at `voting.go:444` before
+     `voting.go:459`. The trackers are filled only by the leader's batch flush (`voting.go:120`, `:208`). The late
+     path (`late_votes.go:102`, `checkLateSigned`) only looks at `closedLedViews`, views this node led. rs has the
+     same limit (`voting.rs:247-251`, `:470-474`).
+   - Timeout: **no equivocation kind** in gov5 (`equivocation_store.go:21-23`: vote, commit_vote, proposal) nor in
+     rs (`equivocation.rs:21-30`).
+   - So for votes and commit votes the rule is met at the gossip layer only: the guard forwards the second root
+     to every member (section 11), but a non-leader's engine does not record it. Gap, for the mixed-fleet test or a
+     follow-up. **Required: a design line before code** for any engine change that makes every member record
+     vote and commit-vote equivocation (and for a Timeout kind). No engine code is changed by this prototype.
+5. **7(c) is per client.** An IDONTWANT threshold above the consensus maximum is required only where IDONTWANT
+   would otherwise be sent before the pre-seen budget. gov5 sends it in `Preprocess`, after the inspector but
+   before validation, so the prototype raises it. In rs and n42-26 the `inbound_transform` budget runs before
+   IDONTWANT, and rs delivers every Ignored copy locally, so an IDONTWANT cannot cost content. rs keeps its 1024 B
+   threshold and the V9 wire vector that pins it (rs objects to 7(c) for this reason).
+
