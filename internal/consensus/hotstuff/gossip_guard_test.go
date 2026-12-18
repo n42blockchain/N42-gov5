@@ -793,3 +793,65 @@ func TestDecideTopicValidatorGuard(t *testing.T) {
 		t.Fatalf("guard on, garbage: %v, want reject (unchanged)", r)
 	}
 }
+
+// Amendment 2, review N4: with the guard on, malformed and field-invalid
+// messages are still Rejected as without it; every check the guard adds
+// (signature, carried certificate, certificate-only binding, far ahead,
+// root bound, re-forward bound) answers Ignore, never Reject.
+func TestGossipGuardRejectsUnchangedAddsIgnoreOnly(t *testing.T) {
+	k, e, s, val, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	rejects := map[string]*pubsub.Message{
+		"garbage": vtfPubsubMsg([]byte{0x01, 0x02, 0x03}, false),
+		"signer out of range": guardMsg(t, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 99,
+			Signature: k.sign(1, e.voteSigningMessage(v, floodBlock(v)))}}, "byz"),
+		"view 2^64-1": guardMsg(t, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: ^ViewNumber(0), BlockHash: floodBlock(v), Voter: 1,
+			Signature: k.sign(1, e.voteSigningMessage(v, floodBlock(v)))}}, "byz"),
+	}
+	for name, m := range rejects {
+		m.ReceivedFrom = "byz"
+		if r := val(ctx, "byz", m); r != pubsub.ValidationReject {
+			t.Fatalf("guard on, %s: %v, want reject (unchanged)", name, r)
+		}
+		guard := s.guard
+		s.guard = nil
+		off := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, make(chan lateGossip, 4))
+		if r := off(ctx, "byz", m); r != pubsub.ValidationReject {
+			t.Fatalf("guard off, %s: %v, want reject", name, r)
+		}
+		s.guard = guard
+	}
+
+	b := floodBlock(v)
+	badAgg := k.sign(floodByz, []byte("x"))
+	ignores := map[string]*ConsensusMsg{
+		"bad signature": {Type: MsgVote, Payload: &Vote{View: v, BlockHash: b, Voter: 2, Signature: k.sign(3, e.voteSigningMessage(v, b))}},
+		"bad carried certificate": {Type: MsgTimeout, Payload: &TimeoutMessage{View: v, Sender: 2, Signature: k.sign(2, e.timeoutSigningMessage(v)),
+			HighQC: QuorumCertificate{View: v - 1, BlockHash: floodBlock(v - 1), AggregateSignature: badAgg, Signers: floodQuorumBitmap()}}},
+		"certificate-only, unbound": {Type: MsgDecide, Payload: &Decide{View: v, BlockHash: floodBlock(v - 3), CommitQC: k.commitQC(v)}},
+		"certificate-only, bad certificate": {Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b,
+			QC: QuorumCertificate{View: v, BlockHash: b, AggregateSignature: badAgg, Signers: floodQuorumBitmap()}}},
+		"far ahead": {Type: MsgTimeout, Payload: &TimeoutMessage{View: v + 1000, HighQC: k.voteQC(v - 1), Sender: 2,
+			Signature: k.sign(2, e.timeoutSigningMessage(v+1000))}},
+	}
+	for name, m := range ignores {
+		if r := val(ctx, "byz", guardMsg(t, m, "byz")); r != pubsub.ValidationIgnore {
+			t.Fatalf("%s: %v, want ignore", name, r)
+		}
+	}
+	// Root bound: a third root of one key.
+	for i, want := range []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore} {
+		h := floodBlock(v + ViewNumber(100+i))
+		m := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: 4, Signature: k.sign(4, e.voteSigningMessage(v, h))}}
+		if r := val(ctx, "relay", guardMsg(t, m, "relay")); r != want {
+			t.Fatalf("root %d: %v, want %v", i, r, want)
+		}
+	}
+	// Duplicate of a known root, nothing higher.
+	h := floodBlock(v + 100)
+	dup := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: 4, Signature: k.sign(4, e.voteSigningMessage(v, h))}}
+	if r := val(ctx, "relay2", guardMsg(t, dup, "relay2")); r != pubsub.ValidationIgnore {
+		t.Fatalf("duplicate root: %v, want ignore", r)
+	}
+}
