@@ -228,6 +228,12 @@ func (rs *RoundState) Timeout() {
 	}
 }
 
+// SetConsecutiveTimeouts sets the timeout counter (a rollback to a value
+// read from this round state earlier).
+func (rs *RoundState) SetConsecutiveTimeouts(c uint32) {
+	rs.consecutiveTimeouts = c
+}
+
 // ResetConsecutiveTimeouts resets the timeout counter.
 func (rs *RoundState) ResetConsecutiveTimeouts() {
 	rs.consecutiveTimeouts = 0
