@@ -145,8 +145,9 @@ func TestLateCommitVoteBadSecondSignature(t *testing.T) {
 	}
 }
 
-// Beyond the window, or for a view this node did not lead, late votes are
-// dropped as before.
+// Beyond the window late votes are dropped. A follower keeps no closed led
+// view; its late votes go to the non-leader side record, which proves a
+// verified pair (nonleader_equivocation.go).
 func TestLateCommitVoteWindowAndLeader(t *testing.T) {
 	setup, e, out, _ := lateCommitLeader(t)
 	if err := e.advanceToView(2 + lateVoteWindow); err != nil {
@@ -171,8 +172,8 @@ func TestLateCommitVoteWindowAndLeader(t *testing.T) {
 	}
 	_ = f.ProcessEvent(lateCommitEvent(f, setup, 1, 0, lateHashA))
 	_ = f.ProcessEvent(lateCommitEvent(f, setup, 1, 0, lateHashB))
-	if ev := commitEvidence(t, fout); len(ev) != 0 {
-		t.Fatal("follower produced commit-vote evidence")
+	if ev := commitEvidence(t, fout); len(ev) != 1 {
+		t.Fatalf("follower produced %d commit-vote evidence outputs, want 1 from its side record", len(ev))
 	}
 }
 
