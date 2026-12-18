@@ -302,6 +302,7 @@ type gossipGuard struct {
 	unknownSet   atomic.Uint64
 	localHandoff atomic.Uint64 // handed to the engine via the late path
 	lateFull     atomic.Uint64 // late path full, dropped
+	lateVerified atomic.Uint64 // stale or far-ahead votes whose signature voteSig verified
 }
 
 func newGossipGuard() *gossipGuard {
@@ -761,10 +762,49 @@ func (g *gossipGuard) farAhead(ce *ConsensusEngine, msg *ConsensusMsg, current, 
 		}
 		return guardDrop, false
 	}
-	if inWindow {
-		return guardLocalOnly, false
+	if !inWindow {
+		return guardDrop, false
 	}
-	return guardDrop, false
+	if msg.Type == MsgVote || msg.Type == MsgCommitVote {
+		// Review S6: a far-ahead vote is not forwarded but its signature
+		// is checked, so a forged copy never reaches the engine's side
+		// record and a genuine one carries the verified flag.
+		ok, verified := g.voteSig(ce, msg)
+		if !ok {
+			return guardDrop, false
+		}
+		return guardLocalOnly, verified
+	}
+	return guardLocalOnly, false
+}
+
+// voteSig checks the voter's BLS signature of a Vote or CommitVote that is
+// not forwarded (stale inside the late window, or far ahead), with no
+// forwarding bookkeeping (review S6). ok is false for a forged copy (drop
+// it); verified reports that the signature was checked (false with no known
+// set, when the copy goes on unflagged as without the guard). Other types:
+// ok, not verified.
+func (g *gossipGuard) voteSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verified bool) {
+	if msg.Type != MsgVote && msg.Type != MsgCommitVote {
+		return true, false
+	}
+	vs := ce.p1SetHint.Load()
+	if vs == nil {
+		g.unknownSet.Add(1)
+		return true, false
+	}
+	_, signer, sig, signing := gossipGuardKey(ce, msg)
+	t0 := time.Now()
+	pk, err := vs.GetPublicKey(signer)
+	good := err == nil && pk != nil && VerifyBLSSignature(sig, pk, signing)
+	g.blsNs.Add(int64(time.Since(t0)))
+	g.blsVerified.Add(1)
+	if !good {
+		g.badSig.Add(1)
+		return false, false
+	}
+	g.lateVerified.Add(1)
+	return true, true
 }
 
 // localOrDrop delivers a verified, non-forwarded copy locally when the

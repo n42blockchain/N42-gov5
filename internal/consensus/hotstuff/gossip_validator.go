@@ -387,8 +387,19 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				if delivered {
 					return pubsub.ValidationIgnore // late anyway; the engine has it
 				}
+				lateVerified := false
+				if guard != nil {
+					// Review S6: a stale vote or commit vote gets the
+					// guard's signature check (no forwarding state): a
+					// forged copy is dropped, a genuine one is flagged.
+					ok, v := guard.voteSig(ce, msg)
+					if !ok {
+						return pubsub.ValidationIgnore
+					}
+					lateVerified = v
+				}
 				select {
-				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
+				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt, verified: lateVerified}:
 				default:
 				}
 				return pubsub.ValidationIgnore

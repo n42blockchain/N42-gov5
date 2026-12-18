@@ -200,14 +200,83 @@ func TestGossipGuardVerifiedFlag(t *testing.T) {
 	if !pm.ValidatorData.(*decodedGossip).verified || s.guard.stats().BLSVerified != bls {
 		t.Fatal("re-forward of a verified signature not flagged without a pairing")
 	}
-	// Far future: handed to the engine unverified, so unflagged.
+	// Far future: not forwarded, but the vote's signature is checked
+	// (review S6), so it is handed over flagged. A far-future Timeout is
+	// handed over unchecked, unflagged.
 	far := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + 10, BlockHash: floodBlock(v + 10), Voter: 2,
 		Signature: k.sign(2, e.voteSigningMessage(v+10, floodBlock(v+10)))}}
 	if r := val(ctx, "relay", guardMsg(t, far, "relay")); r != pubsub.ValidationIgnore {
 		t.Fatalf("far future: %v, want ignore", r)
 	}
+	if g := <-late; !g.verified {
+		t.Fatal("far-future vote handed over unflagged")
+	}
+	farTm := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v + 10, HighQC: k.voteQC(v - 1), Sender: 2,
+		Signature: k.sign(2, e.timeoutSigningMessage(v+10))}}
+	if r := val(ctx, "relay", guardMsg(t, farTm, "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("far-future timeout: %v, want ignore", r)
+	}
 	if g := <-late; g.verified {
-		t.Fatal("far-future copy flagged without a check")
+		t.Fatal("far-future timeout flagged without a check")
+	}
+}
+
+// Review S6: stale (late window) and far-ahead votes and commit votes get
+// the guard's signature check without forwarding state. Forged copies are
+// dropped before the engine; genuine ones are handed over flagged. Guard
+// off: stale copies are handed over unchecked and unflagged, as before.
+func TestGossipGuardStaleAndFarVotesChecked(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	mk := func(commit bool, view ViewNumber, signer int) *ConsensusMsg {
+		b := floodBlock(view)
+		if commit {
+			return &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: view, BlockHash: b, Voter: 2, Signature: k.sign(signer, e.commitSigningMessage(view, b))}}
+		}
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: view, BlockHash: b, Voter: 2, Signature: k.sign(signer, e.voteSigningMessage(view, b))}}
+	}
+	for _, commit := range []bool{false, true} {
+		for _, view := range []ViewNumber{v - 2, v + 10} {
+			if r := val(ctx, "byz", guardMsg(t, mk(commit, view, 3), "byz")); r != pubsub.ValidationIgnore {
+				t.Fatalf("forged commit=%v view %d: %v, want ignore", commit, view, r)
+			}
+			select {
+			case <-late:
+				t.Fatalf("forged commit=%v view %d handed to the engine", commit, view)
+			default:
+			}
+			if r := val(ctx, "relay", guardMsg(t, mk(commit, view, 2), "relay")); r != pubsub.ValidationIgnore {
+				t.Fatalf("genuine commit=%v view %d: %v, want ignore (not forwarded)", commit, view, r)
+			}
+			select {
+			case g := <-late:
+				if !g.verified {
+					t.Fatalf("genuine commit=%v view %d handed over unflagged", commit, view)
+				}
+			default:
+				t.Fatalf("genuine commit=%v view %d not handed to the engine", commit, view)
+			}
+		}
+	}
+	s.guard.mu.Lock()
+	n := len(s.guard.forwarded)
+	s.guard.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d keys kept for copies that are not forwarded", n)
+	}
+
+	// Guard off: a stale forged vote reaches the late path unflagged.
+	s.guard = nil
+	off := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
+	_ = off(ctx, "byz", guardMsg(t, mk(false, v-2, 3), "byz"))
+	select {
+	case g := <-late:
+		if g.verified {
+			t.Fatal("guard off: stale copy flagged")
+		}
+	default:
+		t.Fatal("guard off: stale copy not handed to the late path")
 	}
 }
 
