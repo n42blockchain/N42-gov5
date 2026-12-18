@@ -191,8 +191,16 @@ func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) 
 		return from, e.roundState.CurrentView(), err
 	}
 	to = e.roundState.CurrentView()
-	log.Warn("hotstuff: entered the operator vote floor directly (floor entry, no entry certificate)",
-		"fromView", from, "operatorFloor", e.operatorFloor, "entryView", to, "voteFloor", e.voteFloor,
-		"lockedQCView", e.roundState.LockedQC().View, "committedQCView", e.roundState.LastCommittedQC().View)
+	logFloorEntry(e.floorEntryMode, e.operatorFloor, to, from, e.roundState.LockedQC().View,
+		e.roundState.LastCommittedQC().View)
 	return from, to, nil
+}
+
+// logFloorEntry writes the one WARN line of a floor entry, naming F, E and
+// the mode (cutover preparation only; docs/design/vote-floor-entry-runbook.md).
+// A variable so tests can count it.
+var logFloorEntry = func(mode FloorEntryMode, floor, entry, from, lockView, committedView ViewNumber) {
+	log.Warn("hotstuff: floor entry: entered the operator vote floor without a certificate (cutover preparation only)",
+		"mode", mode.String(), "F", floor, "E", entry, "fromView", from,
+		"lockedQCView", lockView, "committedQCView", committedView)
 }
