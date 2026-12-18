@@ -232,7 +232,8 @@ func TestConsensusGossipGuardStateBounded(t *testing.T) {
 		t.Fatalf("buckets %d, dropped %d: above the cap %d", nb, nd, consensusGuardMaxPeers)
 	}
 	// Peers above the cap share the overflow bucket: its budget is spent.
-	rpc := &pubsub.RPC{Publish: []*pb.Message{{Topic: &topic, Data: []byte{1}}}}
+	rpc := &pubsub.RPC{}
+	rpc.Publish = []*pb.Message{{Topic: &topic, Data: []byte{1}}}
 	_ = g.Inspect("one-more", rpc)
 	if len(rpc.Publish) != 0 {
 		t.Fatal("a peer above the cap did not share the spent overflow bucket")

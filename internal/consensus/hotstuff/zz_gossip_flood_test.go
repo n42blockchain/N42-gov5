@@ -582,8 +582,8 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		// The non-leader side record runs on its own goroutine behind a
 		// buffered channel: it takes e.mu (and BLS for unflagged copies),
 		// which must not hold up the subscription loop's next arrival.
-		side := make(chan floodSide, floodSideQueue)
-		sideRecord := func(fs floodSide) {
+		side := make(chan floodSideItem, floodSideQueue)
+		sideRecord := func(fs floodSideItem) {
 			select {
 			case side <- fs:
 			default:
@@ -645,7 +645,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				rec.noteEq(i, e, g.msg)
 				rec.noteVictim(i, g.msg)
 				rec.record(i, floodContentHash(t, g.msg), true)
-				sideRecord(floodSide{msg: g.msg, from: string(g.from), verified: g.verified})
+				sideRecord(floodSideItem{msg: g.msg, from: string(g.from), verified: g.verified})
 			}
 		}()
 		sub, err := ps[i].SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
@@ -676,7 +676,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				rec.noteEq(i, e, dg.msg)
 				rec.noteVictim(i, dg.msg)
 				rec.record(i, floodContentHash(t, dg.msg), false)
-				sideRecord(floodSide{msg: dg.msg, from: string(m.ReceivedFrom), verified: dg.verified})
+				sideRecord(floodSideItem{msg: dg.msg, from: string(m.ReceivedFrom), verified: dg.verified})
 			}
 		}()
 	}
@@ -1115,8 +1115,8 @@ func floodHandlerVerify(k *floodKeys, e *ConsensusEngine, msg *ConsensusMsg) {
 	}
 }
 
-// floodSide is one delivered copy queued for floodSideRecord.
-type floodSide struct {
+// floodSideItem is one delivered copy queued for floodSideRecord.
+type floodSideItem struct {
 	msg      *ConsensusMsg
 	from     string
 	verified bool
