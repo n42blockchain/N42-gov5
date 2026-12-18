@@ -2069,9 +2069,10 @@ type msgTiming struct {
 	arrive time.Time // t_arrive (S14): first line of processGossipMessage, before decode
 	rx     time.Time // t_rx (S17): earliest point the bytes were in-process
 	via    string    // "rotor" | "gossip": which transport delivered THIS copy
-	// from is the sending peer of THIS copy ("" when none: locally produced
-	// or test-injected). Only the non-leader vote equivocation record uses
-	// it, to bound failed verifications per peer.
+	// from is the peer that delivered THIS copy ("" when none: locally
+	// produced or test-injected). It is the gossip FORWARDER, not the author
+	// (gossip carries no author), so nothing may be decided by it while
+	// relays do not verify; the non-leader equivocation record only keeps it.
 	from string
 }
 
@@ -2287,7 +2288,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	// Keep the closing view's R1 and commit votes (if this node led it)
 	// before the trackers are reset and before an epoch boundary changes the set.
 	e.closeLedView()
-	e.closeSideVoteView()
+	e.closeSideVoteView(newView)
 
 	// S19 (6co): the view this node (possibly as leader) is about to leave is
 	// ending, one way or another. If it proposed a block that never reached
