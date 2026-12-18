@@ -275,3 +275,61 @@ func TestGossipGuardProposalTxRoot(t *testing.T) {
 		t.Fatal("other TxRootHash not handed to the engine")
 	}
 }
+
+// Section 8 (a)/(b) (coordinator ruling): once a Timeout's forward bound is
+// burnt, (a) the signer's own copy is still handed to the engine, once per
+// carried certificate, and (b) a relayed copy whose HighQC is higher than
+// every one delivered locally is handed to the engine; neither is
+// forwarded, and anything else is dropped.
+func TestGossipGuardLocalDelivery(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	h := peer.ID("member-4")
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{4: h}
+	sig := k.sign(4, e.timeoutSigningMessage(v))
+	tm := func(high ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(high), Sender: 4, Signature: sig}}
+	}
+	handed := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	// The attacker burns the first copy and both re-forwards.
+	for _, high := range []ViewNumber{v - 4, v - 3, v - 2} {
+		if r := val(ctx, "byz", guardMsg(t, tm(high), "byz")); r != pubsub.ValidationAccept {
+			t.Fatalf("attacker copy %d: %v, want accept", high, r)
+		}
+	}
+	steps := []struct {
+		name   string
+		high   ViewNumber
+		from   peer.ID
+		handed int
+	}{
+		{"(b) relayed, higher than every local delivery", v - 1, "relay", 1},
+		{"(b) same certificate again", v - 1, "relay", 0},
+		{"lower, relayed", v - 3, "relay", 0},
+		{"(a) the signer's own copy, lower", v - 3, h, 1},
+		{"(a) the same own copy again", v - 3, h, 0},
+		{"(a) the signer's own copy, another certificate", v - 4, h, 1},
+	}
+	for _, st := range steps {
+		if r := val(ctx, st.from, guardMsg(t, tm(st.high), st.from)); r != pubsub.ValidationIgnore {
+			t.Fatalf("%s: %v, want ignore (not forwarded)", st.name, r)
+		}
+		if n := handed(); n != st.handed {
+			t.Fatalf("%s: handed to the engine %d times, want %d", st.name, n, st.handed)
+		}
+	}
+	if got := s.guard.stats().LocalDeliver; got != 3 {
+		t.Fatalf("local deliveries %d, want 3", got)
+	}
+}
