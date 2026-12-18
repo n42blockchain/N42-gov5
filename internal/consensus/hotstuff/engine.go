@@ -250,6 +250,8 @@ type ConsensusEngine struct {
 	sideVoteViews []*sideVoteView
 	// sideVoteVerifies counts the side record's signature verifications.
 	sideVoteVerifies uint64
+	// sideBucket caps side verifications engine-wide in wall time.
+	sideBucket sideVerifyBucket
 	// First verified proposal per view for proposal equivocation detection,
 	// bounded to the last proposalEquivocationWindow views (FIFO order).
 	proposalSeen      map[ViewNumber]*proposalRecord

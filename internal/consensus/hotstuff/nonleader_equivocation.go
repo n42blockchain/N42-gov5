@@ -9,11 +9,14 @@
 //
 // A non-leader keeps a side record per (round, view, voter): the first copy
 // it sees, unverified, and at most one conflicting root. No signature is
-// checked on the normal path. Only when a copy with a DIFFERENT block hash
-// arrives for the same key are both signatures verified individually
-// against the view's validator set, and evidence (the same shape and store
-// key as the leader path) is emitted only when both verify. A recorded first
-// copy that fails verification is replaced by the verified one.
+// checked on the normal path (an identical copy costs a map lookup). A copy
+// with a DIFFERENT block hash for the same key makes both signatures be
+// verified individually against the view's validator set, and evidence (the
+// same shape and store key as the leader path) is emitted only when both
+// verify. A copy of the SAME root with different signature bytes (one of the
+// two is forged, BLS being deterministic) makes the recorded copy be
+// verified once. A recorded first copy that fails verification is replaced
+// by the incoming one.
 //
 // Bound (guard off, amendment 1 to the flood-phase2 ruling,
 // /data/n42-build/audit-notes/RULING-flood-phase2-amendment-1-evidence-bound-2026-12-18.md):
@@ -21,10 +24,16 @@
 // so the sending peer of a forged copy is usually an honest forwarder and no
 // per-peer bound may decide anything. A per-key bound is ruled out too (an
 // ally of the equivocator could burn the equivocator's own key). Instead each
-// side-record view allows at most sideVerifyCap(|V|) verifications. A
+// side-record view allows at most sideVerifyCap(|V|) verifications, and an
+// engine-wide token bucket (sideVerifyBucket) caps them across all records
+// in wall time, since every view advance opens a record with a fresh cap. A
 // verified recorded root is never deleted and an incoming copy is never
 // dropped because of the bound; past it a copy may still fill an empty first
 // slot but triggers no verification.
+//
+// Verification runs under e.mu (about 0.66 ms per BLS verify on the perf
+// box); it must move off the lock before |V| exceeds about 20 or views drop
+// below about 500 ms.
 //
 // Stated limit: this evidence is BEST EFFORT. A forger who saturates the
 // bound in a view stops NON-LEADER evidence for that view. The leader path is
@@ -38,8 +47,12 @@ package hotstuff
 
 import (
 	"bytes"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -50,11 +63,49 @@ import (
 // leader-only evidence.
 func sideVerifyCap(n uint32) int { return 4*int(n) + 8 }
 
+// sideVerifyRefill is the shortest time between two refills of the
+// engine-wide bucket. A refill also needs a view advance since the last one,
+// so the bucket refills at most once per max(view advance, 1 s).
+const sideVerifyRefill = time.Second
+
+// sideVerifyBucket is the engine-wide token bucket over all side records.
+// It holds at most sideVerifyCap(|V|) tokens, refilled to full at most once
+// per max(view advance, sideVerifyRefill). Below the per-view caps an honest
+// view never comes near it; it only stops a forger from multiplying the
+// per-view cap by the view-advance rate (catch-up, short views).
+type sideVerifyBucket struct {
+	init     bool
+	tokens   int
+	refillAt time.Time
+	view     ViewNumber
+	now      func() time.Time // test hook; nil means time.Now
+}
+
+// take spends one token for a verification in a view whose set has n
+// members, refilling first when allowed. Reports whether one was available.
+func (k *sideVerifyBucket) take(n uint32, view ViewNumber) bool {
+	now := time.Now
+	if k.now != nil {
+		now = k.now
+	}
+	t := now()
+	if !k.init || (view > k.view && t.Sub(k.refillAt) >= sideVerifyRefill) {
+		k.init, k.tokens, k.refillAt, k.view = true, sideVerifyCap(n), t, view
+	}
+	if k.tokens <= 0 {
+		return false
+	}
+	k.tokens--
+	return true
+}
+
 // TODO(guard): copies carrying the gossip layer's verified flag skip the
 // re-verification and the bound (amendment 1, point 2).
 
 // sideRoot is one recorded copy of a vote: its block hash, signature and the
-// peer that delivered it ("" for a message without a network sender).
+// peer that delivered it ("" for a message without a network sender). from
+// is DIAGNOSTIC ONLY (logged with evidence): it is the gossip forwarder, not
+// the author, and must not decide anything while relays do not verify.
 type sideRoot struct {
 	hash     types.Hash
 	sig      []byte
@@ -142,7 +193,7 @@ func (e *ConsensusEngine) checkLateSideVote(commit bool, view ViewNumber, voter 
 // reports whether a verification ran. It is the side record's only
 // signature check and counts every call (e.sideVoteVerifies) for tests.
 func (e *ConsensusEngine) sideVerify(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte) (ok, done bool) {
-	if b.verifies >= sideVerifyCap(b.vs.Len()) {
+	if b.verifies >= sideVerifyCap(b.vs.Len()) || !e.sideBucket.take(b.vs.Len(), e.roundState.CurrentView()) {
 		return false, false
 	}
 	b.verifies++
@@ -160,6 +211,9 @@ func (e *ConsensusEngine) sideVerify(b *sideVoteView, commit bool, voter Validat
 
 // checkSideVote applies one copy of a vote to b. Caller must hold e.mu.
 func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
+	if len(sig) != blst.BLSSignatureLength {
+		return // never a valid signature; not stored, so no copy can grow the record
+	}
 	pk, err := b.vs.GetPublicKey(voter)
 	if err != nil {
 		return
@@ -239,7 +293,8 @@ func (e *ConsensusEngine) emitSideEvidence(b *sideVoteView, commit bool, voter V
 		signing, kind = e.commitSigningMessage, EvidenceKindCommitVote
 	}
 	log.Warn("non-leader vote equivocation detected", "commit", commit,
-		"view", b.view, "validator", voter, "hash1", first.hash, "hash2", second.hash)
+		"view", b.view, "validator", voter, "hash1", first.hash, "hash2", second.hash,
+		"from1", peerTag(first.from), "from2", peerTag(second.from))
 	_ = e.emit(EngineOutput{
 		Type:      OutputEquivocationDetected,
 		View:      b.view,
@@ -254,4 +309,13 @@ func (e *ConsensusEngine) emitSideEvidence(b *sideVoteView, commit bool, voter V
 		Sig1:         first.sig,
 		Sig2:         second.sig,
 	})
+}
+
+// peerTag renders a delivering peer for logs (diagnostic only): the raw
+// peer.ID in its usual text form, "local" when there is none.
+func peerTag(from string) string {
+	if from == "" {
+		return "local"
+	}
+	return peer.ID(from).String()
 }
