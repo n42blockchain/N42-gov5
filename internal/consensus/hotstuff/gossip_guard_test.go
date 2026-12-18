@@ -959,3 +959,67 @@ func TestDecideTopicValidatorGuardStaleFloor(t *testing.T) {
 		t.Fatalf("committed view %d after committing view 30", v)
 	}
 }
+
+// Coordinator ruling on the third review: only a copy whose BLS check
+// passed takes one of the guardMaxExtraRootsLocal extra-root slots. A
+// forged (bad signature), undecidable (no profile-1 set) or unverified
+// copy never does, so the two slots stay for genuine roots.
+func TestGossipGuardExtraRootSlotsVerifiedOnly(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	drain := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	vote := func(j int, signer int) *ConsensusMsg {
+		h := floodBlock(v + ViewNumber(300+j))
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: 2, Signature: k.sign(signer, e.voteSigningMessage(v, h))}}
+	}
+	key := guardKey{typ: MsgVote, view: v, signer: 2}
+	for j := 0; j < 2; j++ {
+		if r := val(ctx, "relay", guardMsg(t, vote(j, 2), "relay")); r != pubsub.ValidationAccept {
+			t.Fatalf("root %d: %v", j, r)
+		}
+	}
+	drain()
+	extraSlots := func() int {
+		s.guard.mu.Lock()
+		defer s.guard.mu.Unlock()
+		return len(s.guard.forwarded[key].extraLocal)
+	}
+	// Forged third roots: dropped, no slot.
+	for j := 2; j < 6; j++ {
+		_ = val(ctx, "byz", guardMsg(t, vote(j, 3), "byz"))
+	}
+	// Undecidable: no profile-1 set known.
+	set := e.p1SetHint.Load()
+	e.p1SetHint.Store(nil)
+	for j := 6; j < 9; j++ {
+		_ = val(ctx, "byz", guardMsg(t, vote(j, 2), "byz"))
+	}
+	e.p1SetHint.Store(set)
+	// Unverified, straight to the slot decision.
+	_ = s.guard.extraRootOrDrop(key, "unverified-root", "", guardCarried{}, false, false)
+	if n := extraSlots(); n != 0 {
+		t.Fatalf("%d extra-root slots taken by forged, undecidable or unverified copies", n)
+	}
+	drain()
+	// Genuine third and fourth roots take the two slots; a fifth does not.
+	for j := 10; j < 13; j++ {
+		_ = val(ctx, "relay", guardMsg(t, vote(j, 2), "relay"))
+	}
+	if n := extraSlots(); n != guardMaxExtraRootsLocal {
+		t.Fatalf("%d extra-root slots after genuine roots, want %d", n, guardMaxExtraRootsLocal)
+	}
+	if n := drain(); n != guardMaxExtraRootsLocal {
+		t.Fatalf("%d genuine extra roots handed over, want %d", n, guardMaxExtraRootsLocal)
+	}
+}

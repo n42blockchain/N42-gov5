@@ -302,7 +302,7 @@ type gossipGuard struct {
 	certNs       atomic.Int64  // time in carried certificate verification
 	forward      atomic.Uint64
 	secondRoot   atomic.Uint64 // forwards of a second root (equivocation)
-	extraRoot    atomic.Uint64 // third or later roots, delivered locally
+	extraRoot    atomic.Uint64 // distinct third or later roots delivered locally (extra-root slots taken)
 	reforward    atomic.Uint64 // re-forwards of a known (key, root)
 	localDeliver atomic.Uint64 // not forwarded, delivered locally by section 8 (a)/(b)
 	ownCopy      atomic.Uint64 // re-forwards of the signer's own, higher copy past the bound (exemption)
@@ -446,7 +446,6 @@ func (g *gossipGuard) commit(k guardKey, root, cid string, tx types.Hash, sig []
 	r, ok := e.roots[root]
 	if !ok {
 		if len(e.roots) >= guardMaxRoots {
-			g.extraRoot.Add(1)
 			return guardLocalOnly, true
 		}
 		e.roots[root] = &guardRoot{txRoot: tx, sig: append([]byte(nil), sig...), carried: c}
@@ -709,10 +708,13 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		}
 		return g.badCertLocalOrDrop(k, cid, fromSigner, current), sigOK
 	}
+	// Only a copy whose BLS check passed here (the signer's signature, or
+	// for a certificate-only message its certificate, just verified) may
+	// take an extra-root slot (coordinator ruling on the third review).
+	verified := sigOK || signing == nil
 	switch plan {
 	case planExtraRoot:
-		g.extraRoot.Add(1)
-		return g.extraRootOrDrop(k, root, cid, carried, fromSigner), sigOK
+		return g.extraRootOrDrop(k, root, cid, carried, fromSigner, verified), sigOK
 	case planLocal:
 		return g.localTxOrDrop(k, root, tx, cid, carried, fromSigner), sigOK
 	case planLocalDeliver:
@@ -725,8 +727,11 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	case guardLocalOnly:
 		// A concurrent copy took the last root slot or another TxRootHash
 		// was forwarded first: the same local rules as above.
-		if p, _ := g.plan(k, root, cid, tx, carried, fromSigner); p == planLocal {
+		switch p, _ := g.plan(k, root, cid, tx, carried, fromSigner); p {
+		case planLocal:
 			return g.localTxOrDrop(k, root, tx, cid, carried, fromSigner), sigOK
+		case planExtraRoot:
+			return g.extraRootOrDrop(k, root, cid, carried, fromSigner, verified), sigOK
 		}
 		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	case guardDrop:
@@ -736,10 +741,15 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	return v, sigOK
 }
 
-// extraRootOrDrop delivers locally a verified third or later root of a key:
-// each distinct one once, up to guardMaxExtraRootsLocal, otherwise under
-// rule (a)/(b) (review S9).
-func (g *gossipGuard) extraRootOrDrop(k guardKey, root, cid string, c guardCarried, fromSigner bool) guardVerdict {
+// extraRootOrDrop delivers locally a third or later root of a key: each
+// distinct one once, up to guardMaxExtraRootsLocal, otherwise under rule
+// (a)/(b) (review S9). Only a verified copy takes a slot; an unverified one
+// never does (coordinator ruling on the third review), it goes by rule
+// (a)/(b) only.
+func (g *gossipGuard) extraRootOrDrop(k guardKey, root, cid string, c guardCarried, fromSigner, verified bool) guardVerdict {
+	if !verified {
+		return g.localOrDrop(k, cid, c, fromSigner)
+	}
 	g.mu.Lock()
 	e := g.forwarded[k]
 	if e != nil {
@@ -751,6 +761,7 @@ func (g *gossipGuard) extraRootOrDrop(k guardKey, root, cid string, c guardCarri
 			if e.localEligibleLocked(cid, c, fromSigner) {
 				e.noteLocalLocked(cid, c, fromSigner)
 			}
+			g.extraRoot.Add(1)
 			g.localDeliver.Add(1)
 			g.mu.Unlock()
 			return guardLocalOnly
