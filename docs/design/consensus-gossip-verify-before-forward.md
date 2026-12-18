@@ -667,7 +667,9 @@ re-measured; the section 9 turn is the coordinator's.
   The inspector peeks every consensus copy of a mapped peer before any budget is charged, so the own lane holds at
   any relayed rate and only the relay lane sheds; the decode budget, the own-decode allowance,
   `P2PConfig.ConsensusGossipDecodeBudget` and `DecodeSkipped` are removed. Test: five own messages behind
-  20 x (relay + own budget) relayed copies all reach the own lane.
+  20 x (relay + own budget) relayed copies all reach the own lane. A config file that still sets the removed key
+  `consensus_gossip_decode_budget` loads without error: `conf.LoadConfigFromFile` decodes YAML without
+  `KnownFields(true)`, so the key is silently ignored (no warning).
 - **The real bound (N5).** The peek runs in the RPC inspector, on pubsub's event loop, once per consensus copy from
   a mapped peer, at most about 175 ns and 1 KiB of output per copy whatever the message size. Nothing caps the copy
   count but the peer's bandwidth and pubsub's RPC limits: a copy is at least about 100 wire bytes, so a mapped peer
@@ -686,3 +688,18 @@ re-measured; the section 9 turn is the coordinator's.
 - **N1.** Both adoption unwinds re-note the committed hint after restoring the round state (test).
 - **N3.** `--p2p.behaviour-penalty-weight` shows `-15.92 (unset)` as its default; NaN and +-Inf are refused like a
   positive weight.
+
+### 14.5 Fifth review (2026-12-18)
+
+Fixes on top of 270a10382 (review `audit-notes/REVIEW-consensus-gossip-guard-270a10382-20261218-1015.md`).
+- **S1.** A NewView between the two F2 floors was handed to the engine unchecked, so forged copies during a stall
+  made the engine verify forged certificates under `e.mu`. The validator now checks the leader's BLS signature
+  there, off the engine lock: a bad signature drops the copy, a good one is handed off as verified. Still a
+  forwarding floor only (no key, no forward). Test: forged copy not handed to the engine, genuine one handed off
+  verified.
+- **N1.** Named hostile snappy blocks (copy offset past the output, varint above 2^32 and overflowing, declared
+  total below the prefix) and `FuzzPeekConsensusSigner` (peek fails or equals `consensusMsgSigner` whenever the
+  full decode succeeds; seed corpus only under go test).
+- **N2.** The signer decoder takes no encoding; the own-signed lane is installed only for
+  `*encoder.SszNetworkEncoder`, otherwise it stays off with a warning.
+- **N3.** The removed `consensus_gossip_decode_budget` key is ignored silently by the non-strict loader (14.4).
