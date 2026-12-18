@@ -448,3 +448,23 @@ rs `perf/rs/GOSSIP-VBF-MAPPING-rs.md`, and the joint rs + n42-26 note `audit-not
    IDONTWANT, and rs delivers every Ignored copy locally, so an IDONTWANT cannot cost content. rs keeps its 1024 B
    threshold and the V9 wire vector that pins it (rs objects to 7(c) for this reason).
 
+
+### 11.x Clean rerun under gov5's own slot (2026-12-18 01:18-01:26 EST, code ead4af097)
+
+Run as a measurement turn under gov5's SLOT.lock (perf/RULES.md 2026-12-18), test binary built before the lock, box gate
+before each leg (MemAvailable 129 G, kcompactd 0%, load1 1.0 and 5.2), swap-out delta 0 in both legs. Output:
+`/data/n42-build/perf/gov5/runs/gossip-flood-20261217-2344/`. Flood 3,500 msg/s from one member.
+
+| views | guard on, no flood: delivered, p99 | guard on, flood: delivered, p99 (delta) | guard off, flood |
+|---|---|---|---|
+| 1 s x 20 | 2200/2200, 15.46 ms | 2200/2200, 17.86 ms (+2.4 ms) | 1655/2200, p99 7.27 s |
+| 8 s x 7 | 770/770, 16.13 ms | 770/770, 17.12 ms (+1.0 ms) | 770/770, p99 6.90 s |
+
+Both cadences meet the ruled criterion (own-message p99 at most 5 ms above the same run's no-flood p99 and under 50 ms).
+Validate time under flood 13.0-14.3% of one core per member (1 s views); validateQ full 0, throttled 0.
+
+- Own lane: the flooder's own Vote/CommitVote/Timeout delivered 60/60 per member with the lane (1 s views; 20/60 without),
+  21/21 at 8 s views (16/21 without). Own lane overflow 0.
+- Equivocation: 2/2/2 roots forwarded (P/V/CV) on all six members both in the flood and in the quiet view, at both
+  cadences; engine proposal evidence recorded on all six.
+- Re-wrap attack: highest HighQC handed to every engine 103 on all six, at both cadences.
