@@ -46,6 +46,7 @@
 package p2p
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -481,3 +482,25 @@ func (s *Service) SetConsensusSignerLane(decode ConsensusSignerDecoder, peerInde
 
 // ConsensusGossipGuard returns the guard, nil when off.
 func (s *Service) ConsensusGossipGuard() *ConsensusGossipGuard { return s.gossipGuard }
+
+// checkConsensusGossipGuardScoring refuses the guard together with peer
+// scoring that penalises broken promises (amendment 2, review S3). The
+// guard drops consensus messages before pubsub's promise tracking sees
+// them, so an IWANT answered with a message the guard dropped counts as a
+// broken promise of an honest peer; with a non-zero BehaviourPenaltyWeight
+// that would score honest validators down under a flood. The weight is
+// never zeroed silently: the operator turns discovery off (no peer
+// scoring) or the guard off.
+func (s *Service) checkConsensusGossipGuardScoring() error {
+	if !s.cfg.ConsensusGossipGuard || !s.peerScoringEnabled() {
+		return nil
+	}
+	params, _ := peerScoringParams()
+	if params.BehaviourPenaltyWeight == 0 {
+		return nil
+	}
+	return fmt.Errorf("p2p: --p2p.consensus-gossip-guard cannot run with peer scoring on "+
+		"(discovery on, --p2p.no-discovery not set) and BehaviourPenaltyWeight %v: "+
+		"the guard's drops would count as broken promises of honest peers; "+
+		"set --p2p.no-discovery or turn the guard off", params.BehaviourPenaltyWeight)
+}

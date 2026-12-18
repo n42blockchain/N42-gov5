@@ -109,6 +109,10 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		protectedPeers: make(map[peer.ID]struct{}),
 	}
 	s.isPreGenesis.Store(true)
+	if err := s.checkConsensusGossipGuardScoring(); err != nil {
+		cancel()
+		return nil, err
+	}
 	if cfg.ConsensusGossipGuard {
 		s.gossipGuard = NewConsensusGossipGuard(ConsensusGossipGuardConfig{
 			Budget: cfg.ConsensusGossipBudget,

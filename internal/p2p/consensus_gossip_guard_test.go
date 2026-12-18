@@ -4,8 +4,10 @@
 package p2p
 
 import (
+	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
 )
 
@@ -288,5 +291,35 @@ func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
 	}
 	if st := g.Stats(); st.OwnAdmitted != 2 || st.DecodeSkipped == 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Amendment 2, review S3: the guard with peer scoring on and a non-zero
+// BehaviourPenaltyWeight refuses to start, naming both settings; the
+// weight is never zeroed. Guard off, or discovery off, starts.
+func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
+	params, _ := peerScoringParams()
+	if params.BehaviourPenaltyWeight == 0 {
+		t.Fatal("BehaviourPenaltyWeight is 0: the test no longer covers the refusal")
+	}
+	err := (&Service{cfg: &conf.P2PConfig{ConsensusGossipGuard: true}}).checkConsensusGossipGuardScoring()
+	if err == nil {
+		t.Fatal("guard on with peer scoring on: no error")
+	}
+	for _, want := range []string{"--p2p.consensus-gossip-guard", "--p2p.no-discovery", "BehaviourPenaltyWeight"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %s", err, want)
+		}
+	}
+	if _, nerr := NewService(context.Background(), types.Hash{}, &conf.P2PConfig{ConsensusGossipGuard: true}, conf.NodeConfig{}); nerr == nil {
+		t.Fatal("NewService started the guard with peer scoring on")
+	}
+	for _, cfg := range []*conf.P2PConfig{{ConsensusGossipGuard: true, NoDiscovery: true}, {}} {
+		if err := (&Service{cfg: cfg}).checkConsensusGossipGuardScoring(); err != nil {
+			t.Fatalf("%+v: %v", cfg, err)
+		}
+	}
+	if p, _ := peerScoringParams(); p.BehaviourPenaltyWeight != params.BehaviourPenaltyWeight {
+		t.Fatal("BehaviourPenaltyWeight changed")
 	}
 }
