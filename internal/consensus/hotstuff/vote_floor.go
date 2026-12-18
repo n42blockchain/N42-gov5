@@ -59,6 +59,9 @@ func (e *ConsensusEngine) SetOperatorVoteFloor(floor ViewNumber) {
 	if floor > e.voteFloor {
 		e.voteFloor = floor
 	}
+	if floor > e.operatorFloor {
+		e.operatorFloor = floor
+	}
 	e.floorPending = false
 }
 

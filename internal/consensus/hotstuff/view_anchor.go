@@ -133,7 +133,7 @@ func (e *ConsensusEngine) resetPacemakerOnEntry(view ViewNumber) {
 		return
 	}
 	e.syncPacemakerCommittee()
-	e.armAnchored(view, e.roundState.ConsecutiveTimeouts())
+	e.armAnchored(view, e.timerTimeouts(view))
 }
 
 // wireProfile1ViewTimer hands the engine its AM46 anchor inputs on a
