@@ -475,3 +475,34 @@ Validate time under flood 13.0-14.3% of one core per member (1 s views); validat
 - Equivocation: 2/2/2 roots forwarded (P/V/CV) on all six members both in the flood and in the quiet view, at both
   cadences; engine proposal evidence recorded on all six.
 - Re-wrap attack: highest HighQC handed to every engine 103 on all six, at both cadences.
+
+## 13. Vote equivocation evidence on every member (2026-12-18)
+
+R1 and commit vote equivocation used to be recorded only by the view's leader (and, after the view closed, only
+for views it led). Every member now keeps a side record per (round, view, voter), bounded to the current view
+plus the late window (`lateVoteWindow`) and to two roots per key (`nonleader_equivocation.go`). The first copy
+is stored unverified, so the normal path costs no BLS. A copy with a different block hash triggers individual
+verification of both copies, and evidence is emitted in the leader path's shape and store key when both verify;
+a copy of the same root with different signature bytes triggers one verification of the recorded copy (one of
+the two is forged). A signature that is not 96 bytes is never stored or verified.
+
+Bound (amendment 1, `/data/n42-build/audit-notes/RULING-flood-phase2-amendment-1-evidence-bound-2026-12-18.md`):
+with the guard off, relays forward votes unverified and gossip carries no author, so the delivering peer
+(`ConsensusEvent.From`, the gossip forwarder) is usually an honest relay and no per-peer bound decides anything;
+a per-key bound stays ruled out. Each side-record view allows at most 4n+8 verifications, and an engine-wide
+token bucket of 4n+8, refilled at most once per max(view advance, 1 s), stops a forger from multiplying the
+per-view cap by the view-advance rate (its size follows the current set). A verified recorded root is never
+deleted and an incoming copy is never dropped because of the bound; past it a copy may fill an empty first slot
+but triggers no verification.
+
+Stated limit: non-leader evidence is best effort. A forger who drains the engine-wide bucket (about 4n+8 forged
+copies per second) stops NON-LEADER evidence in every reachable view for that refill interval; one who spends a
+view's cap stops it for that view. The leader path is unchanged, so the result is never worse than before
+(leader-only).
+Until the guard runs on every validator, the leader's record remains the only guaranteed one. With the guard
+on, copies carrying the verified flag will skip re-verification and the bound (not implemented yet).
+
+Verification runs under the engine lock (`e.mu`), about 0.66 ms per BLS verify on the perf box, so up to
+(4n+8) x 0.66 ms of lock hold per second. That is acceptable at today's |V| and view times. Moving it off the
+lock (record under the lock, verify in a bounded worker, re-lock only to emit, as the AM42 timeout path does)
+is required before |V| exceeds about 20 or views drop below about 500 ms, whichever comes first.
