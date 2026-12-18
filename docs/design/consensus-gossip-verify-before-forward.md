@@ -774,7 +774,9 @@ Ruling `audit-notes/RULING-flood-phase2-amendment-4-strip-optional-cert-2026-12-
   - signing roots: `voteSigningMessage(view, blockHash)` (internal/consensus/hotstuff/interop_v4.go:124),
     `commitSigningMessage(view, blockHash)` (interop_v4.go:131), `timeoutSigningMessage(view)` (interop_v4.go:138);
     the guard keys and checks the signature with these (gossip_guard.go `gossipGuardKey`), and the engine checks
-    Vote, CommitVote and Timeout signatures with the same functions (engine.go:932-936);
+    Vote, CommitVote and Timeout signatures with the same functions: on the main path in `processVote`
+    (internal/consensus/hotstuff/voting.go:78, :119 and :132), `processCommitVote` (voting.go:468) and
+    `processTimeout` (timeout.go:246), and in the future-buffer pre-check `checkFutureMsg` (engine.go:932-936);
   - the HighTC is optional on the wire (`encodeOptionalTC` / `decodeOptionalTC`, codec.go:188: an absent field decodes
     to nil), honest messages carry no HighTC when the node holds no TC, and the engine skips a nil HighTC
     (`processEmbeddedTC`, engine.go:2817-2821).
@@ -784,5 +786,9 @@ Ruling `audit-notes/RULING-flood-phase2-amendment-4-strip-optional-cert-2026-12-
   stripped; the same vote re-wrapped with another forged HighTC from the signer's own peer is not handed off again; a
   Timeout whose HighQC fails is dropped; a Timeout with only a forged HighTC is delivered stripped and the genuine one
   is still forwarded. `TestGossipGuardOffPathCarriedCerts` and `TestGossipGuardLocalDeliveryBounds` updated.
+- **Mixed fleet (ninth review N2).** A pin-version member that always piggybacks a HighTC that fails verification
+  has every copy of its votes stripped and delivered locally by a guard node, never forwarded (the guard cannot
+  forward modified bytes), so behind relays its votes stop at the first guard hop; the mixed-fleet plan (section 10)
+  must account for this (e.g. those members peer directly with the leaders, or are upgraded first).
 - **Interop (amendment 4 point 4).** The view-0 emptiness rule (14.7) assumes all three clients encode the genesis QC
   and an absent HighTC as empty; to be confirmed per client before guard nodes run in a mixed fleet.
