@@ -7,7 +7,9 @@ The gov5 path to merge is the ruling's section 10: a new branch from main, flag 
 section-9 results, every code commit listed. The engine item (ruling section 7: vote and commit-vote evidence recorded by
 every member, not only the leader) needs a design line ruled before code. R7 stays until every validator runs release 1.
 
-Status (2026-12-17 text): design only, nothing implemented on main; see the prototype in section 11. This is phase 2 of the gossip-flood fix (docs/OPEN_ISSUES.md,
+Status: the production branch `feat/consensus-gossip-guard` (from main 0d7655831, flag default off) carries the
+guard and amendment 1 point 2; its mechanism and section-9 results are in section 14. Earlier status (2026-12-17
+text): design only, nothing implemented on main; see the prototype in section 11. This is phase 2 of the gossip-flood fix (docs/OPEN_ISSUES.md,
 items 1 and 2 of the allowlist entry, and the open flood item). Phase 1, the connection allowlist, stays the
 first line. R7 stays in force until this phase is in every client. Any change to what a member forwards is a
 cross-client rule, so gov5 does not ship it alone.
@@ -500,9 +502,81 @@ copies per second) stops NON-LEADER evidence in every reachable view for that re
 view's cap stops it for that view. The leader path is unchanged, so the result is never worse than before
 (leader-only).
 Until the guard runs on every validator, the leader's record remains the only guaranteed one. With the guard
-on, copies carrying the verified flag will skip re-verification and the bound (not implemented yet).
+on, copies carrying the verified flag skip re-verification and the bound: implemented on
+`feat/consensus-gossip-guard`, see section 14.
 
 Verification runs under the engine lock (`e.mu`), about 0.66 ms per BLS verify on the perf box, so up to
 (4n+8) x 0.66 ms of lock hold per second. That is acceptable at today's |V| and view times. Moving it off the
 lock (record under the lock, verify in a bounded worker, re-lock only to emit, as the AM42 timeout path does)
 is required before |V| exceeds about 20 or views drop below about 500 ms, whichever comes first.
+
+## 14. Production branch `feat/consensus-gossip-guard` (2026-12-18)
+
+The prototype's final code ported onto main 0d7655831 as small commits, resolved against main's non-leader
+evidence (section 13) and kind-keyed evidence; nothing cherry-picked. Flag `--p2p.consensus-gossip-guard`
+(`P2PConfig.ConsensusGossipGuard`), default off. Bucket sizes unchanged: relay 128/s burst 128, own-signed 16/s
+burst 16 (reasons in sections 11 and 12 (1)); optional overrides `ConsensusGossipBudget` / `WindowMs` /
+`OwnBudget` / `OwnWindowMs` (0 = default).
+
+Mechanism, as in section 11 (a)-(c) and section 12, with these differences from the prototype:
+- **Flag off is exactly a guard-less node.** No guard is constructed, so the pubsub option list, gossip parameters
+  (IDONTWANT threshold included) and raw tracer are unchanged (the per-drop-point consensus counters are attached
+  only with the guard on), and `setupGossipGuard` returns no validator option (not inline) and leaves the hotstuff
+  service without a guard. Tests: `TestConsensusGossipGuardOffOptions` (p2p), `TestGossipGuardOffIsMain` (hotstuff).
+- **Amendment 1 point 2 (verified flag).** `gossipGuard.check` reports whether it verified the signer's own
+  signature (a pairing, or bytes identical to the signature verified for the same key and root). The flag travels
+  `decodedGossip.verified` / `lateGossip.verified` -> `processConsensusMsg` -> `ConsensusEvent.Verified` ->
+  `msgTiming.verified`, through the future buffer (`futureMsg.gossipVerified`, kept apart from the buffer's own
+  `verified`; a byte-identical flagged copy upgrades a buffered one) and the late path (`checkLateVote` /
+  `checkLateCommitVote`) to the non-leader side record. There a flagged vote or commit vote is taken as verified
+  with no pairing and without spending the per-view cap or the engine-wide bucket, when the voter's key in the
+  record's set equals the profile-1 key the guard used (`gossipVerifiedKey`). It fills an empty slot verified;
+  marks a recorded copy of its root verified (replacing one with other signature bytes, which was forged); against
+  a verified first of another root it is evidence at once; against an unverified first of another root the first
+  is still verified under the bound, and when the bound is spent the flagged copy takes that slot. A verified root
+  is never deleted. Copies from other paths (direct stream, AM42 transport, a stale copy the validator sends to
+  the late path before the guard) carry no flag and stay under the bound. With the guard off nothing sets the flag.
+  The TODO(guard) in `nonleader_equivocation.go` is gone. Tests: `nonleader_equivocation_verified_test.go`
+  (saturated bound + flagged pair -> evidence with zero pairings; same without the flag -> no evidence, unchanged).
+- **Engine evidence in the flood test.** Delivered votes and commit votes go to each engine's non-leader side
+  record with the guard's flag (`floodSideRecord`, after the arrival stamp); the test asserts one vote and one
+  commit-vote equivocation of the flooder on every non-leader in the quiet view. This closes the ruling's
+  section 11 gov5 item for non-leaders in this harness; the view's leader path (batch-flushed tracker) is still not
+  run by the unstarted engines.
+
+### 14.1 Section-9 results (gov5's own slot, 2026-12-18 06:11-06:20 EST)
+
+Code c0437e8c8 (`feat/consensus-gossip-guard`), test binary built before the lock (sha256 in `env.txt`), one
+process, taskset 32-63, nice 19. Gate: MemAvailable 128-129 G, kcompactd 0%, load1 0.0 / 1.4; swap-out delta 0 in
+both legs. Warm-up: 3 s mesh graft and 3 views before the flood. One run per cadence (not >= 3). Output:
+`/data/n42-build/perf/gov5/runs/gossip-guard-20261218-0556/`. Commands: `N42_GOSSIP_FLOOD=1
+N42_GOSSIP_FLOOD_RATE=3500` on `-run TestConsensusGossipFlood`, then with `N42_GOSSIP_FLOOD_VIEWS=7
+N42_GOSSIP_FLOOD_VIEW_MS=8000`. Both legs `--- PASS`.
+
+| views | guard on, no flood: delivered, p99 | guard on, flood: delivered, p99 (delta) | guard off, flood | prototype clean rerun (11.x) delta |
+|---|---|---|---|---|
+| 1 s x 20 | 2200/2200, 14.78 ms | 2200/2200, 19.43 ms (+4.65 ms) | 1655/2200, p99 7.38 s | +2.4 ms |
+| 8 s x 7 | 770/770, 14.96 ms | 770/770, 22.48 ms (**+7.52 ms**) | 770/770, p99 7.06 s | +1.0 ms |
+
+| section 9 criterion | 1 s views | 8 s views |
+|---|---|---|
+| every honest copy delivered at every member | PASS (366-369 per member, 2200/2200) | PASS (770/770) |
+| own-message p99 <= no-flood p99 + 5 ms and < 50 ms | PASS (+4.65 ms, 19.4 ms) | **FAIL on the +5 ms margin** (+7.52 ms; 22.5 ms < 50 ms) |
+| flooder's own valid messages forwarded at the no-flood rate | PASS (own lane 60/60 per member; 20/60 lane off) | PASS (21/21; 17/21 lane off) |
+| honest old-version forwarder keeps 100% of its own messages | PASS by proxy: the relay-only flooder's own messages 100% with the lane (own-lane overflow 0) | same |
+| exactly two roots forwarded on equivocation, evidence recorded by the engines | PASS: 2/2/2 (P/V/CV) on all six, flood and quiet view; proposal evidence on all six; vote and commit-vote evidence 1/1 on every non-leader (leader: tracker not run) | PASS, same |
+| burned re-forward leaves the highest certificate visible to every engine | PASS (HighQC 103 on all six) | PASS |
+| no honest peer pruned, no mesh loss, no cross-connection stall | not measured beyond delivery (no loss, valQFull 0, throttled 0) | same |
+| control messages of a backpressured peer still read in time | not measured separately | same |
+| flag off = wire-identical | unit tests (options, params, validator); no wire capture | same |
+
+Validate time under flood 13.8-14.2% of one core per member at 1 s views, 10.3-10.6% at 8 s views; budget drops
+~34.3k (1 s) and ~31.6k (8 s) per member; Ignore ~2.18k; validateQ full 0, throttled 0; late-path hand-offs
+711-725 (1 s), 512-541 (8 s), each below the budget-admitted count. Guard-off rows show zero pubsub drop counters
+now because those counters exist only with the guard on.
+
+The 8 s guard-on flood p99 (+7.5 ms) misses the +5 ms margin; the prototype's clean rerun gave +1.0 ms and its
+earlier runs +0.8 to +5.0 ms at the same cadence, so the spread between single runs at 8 s views is about the size
+of the margin. Not yet separated from noise: needs >= 3 interleaved runs in one slot, with and without the
+`floodSideRecord` step (the only change on the measured path besides the flag plumbing).
+
