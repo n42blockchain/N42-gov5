@@ -13,9 +13,9 @@ package hotstuff
 import (
 	"context"
 	"fmt"
-	"os"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -112,8 +112,20 @@ func feMember(t *testing.T, setup *testSetup, i int, db kv.RwDB, floor *uint64, 
 	return e, out, s
 }
 
-// observe records what the sender signed and every TC view on the wire.
+// observe records what the sender signed and every TC view on the wire,
+// and every production step it asked for: a speculative build or a rebuild
+// for a view, or a view entered as its leader with production allowed (the
+// service's build trigger runs the same ProductionRefused gate).
 func (f *feFleet) observe(from int, o EngineOutput) {
+	switch o.Type {
+	case OutputSpeculativeBuild, OutputRebuild:
+		f.signed[from] = append(f.signed[from], feSig{"production", o.View})
+	case OutputViewChanged:
+		e := f.engines[from]
+		if LeaderForViewWithTenure(o.View, f.setup.vs, feTenure) == ValidatorIndex(from) && e.ProductionRefused(o.View) == "" {
+			f.signed[from] = append(f.signed[from], feSig{"production", o.View})
+		}
+	}
 	if o.Message == nil || (o.Type != OutputBroadcast && o.Type != OutputSendToValidator) {
 		return
 	}
@@ -158,6 +170,26 @@ func (f *feFleet) resetSigned() {
 	}
 	f.tcViews = map[ViewNumber]bool{}
 	f.proposals, f.newViews = map[ViewNumber]*Proposal{}, map[ViewNumber]*NewViewMsg{}
+}
+
+// assertNoProductionBelow checks that member i holds no seal reservation
+// below v and that its production gate refuses v - 1 (the seal
+// reservation of a block for v - 1 is refused and writes nothing).
+func (f *feFleet) assertNoProductionBelow(i int, v ViewNumber) {
+	f.t.Helper()
+	e := f.engines[i]
+	e.mu.Lock()
+	reserved := e.sealReservedView
+	e.mu.Unlock()
+	if reserved != 0 && reserved < v {
+		f.t.Fatalf("node %d holds a seal reservation for view %d < %d", i, reserved, v)
+	}
+	if r := e.ProductionRefused(v - 1); r == "" {
+		f.t.Fatalf("node %d may still produce in view %d < %d", i, v-1, v)
+	}
+	if r := e.ReserveSealedBlock(v-1, types.Hash{0xFE}); r == "" {
+		f.t.Fatalf("node %d reserved a sealed block for view %d < %d", i, v-1, v)
+	}
 }
 
 // signedBelow lists what member i signed in a view < v.
@@ -268,6 +300,10 @@ func feWarm(t *testing.T, n int, plan func(before ViewNumber) ([]*uint64, []Floo
 		before = max(before, e.CurrentView())
 	}
 	floors, modes := plan(before)
+	// The record covers the restarts and the re-import (S3): anything a
+	// member signs at recovery or on the replayed blocks counts.
+	f.pump()
+	f.resetSigned()
 	for i := 0; i < n; i++ {
 		if err := f.start(i, floors[i], modes[i]); err != nil {
 			t.Fatalf("node %d restart (floor %v, %v): %v", i, floors[i], modes[i], err)
@@ -276,7 +312,6 @@ func feWarm(t *testing.T, n int, plan func(before ViewNumber) ([]*uint64, []Floo
 	for i := 0; i < n; i++ {
 		f.reimport(i)
 	}
-	f.resetSigned()
 	return f, before
 }
 
@@ -321,36 +356,54 @@ func feViews(f *feFleet) string {
 
 // TestFloorEntryFleetDirect: seven members restart with the same floor F
 // about 1,000 views (five epochs) above the fleet. With the switch on they
-// enter E = F at once, sign nothing below F (votes, commit votes,
-// timeouts, proposals), time out once at E, and the leader of VAT(E)
-// proposes on TC(E): the first commit at or above F follows exactly one TC.
+// enter E = FloorEntryView(F) at once, sign nothing below E (votes, commit
+// votes, timeouts, proposals, NewViews, production), from the restart on,
+// time out once at E, and the leader of VAT(E) proposes on TC(E): the
+// first commit at or above F follows exactly one TC. Three floors: a
+// multiple of the tenure (E = F), one that is not (E > F, the floor is
+// raised to E), and an epoch boundary (E = F = 5*200 + 1).
 func TestFloorEntryFleetDirect(t *testing.T) {
+	cases := []struct {
+		name  string
+		floor func(before ViewNumber) ViewNumber
+	}{
+		{"tenure multiple", func(b ViewNumber) ViewNumber { return ViewNumber(feFloorAbove(b, 1000)) }},
+		{"E above F", func(b ViewNumber) ViewNumber { return ViewNumber(feFloorAbove(b, 1000)) + 3 }},
+		{"epoch boundary", func(ViewNumber) ViewNumber { return 5*feEpoch + 1 }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) { feRunDirect(t, c.floor) })
+	}
+}
+
+func feRunDirect(t *testing.T, floorOf func(ViewNumber) ViewNumber) {
 	const n = 7
 	var F ViewNumber
 	f, before := feWarm(t, n, func(before ViewNumber) ([]*uint64, []FloorEntryMode) {
-		F = ViewNumber(feFloorAbove(before, 1000))
+		F = floorOf(before)
 		return feSame(n, uint64(F), FloorEntryDirect)
 	})
-	E := f.engines[0].EnterRule().FloorEntryView(F)
-	if E != F {
-		t.Fatalf("E = %d for F = %d, want F (a multiple of the tenure)", E, F)
+	rule := f.engines[0].EnterRule()
+	E := rule.FloorEntryView(F)
+	if E < F || (F%feTenure == 0 && E != F) {
+		t.Fatalf("E = %d for F = %d", E, F)
 	}
 	for i, e := range f.engines {
 		if got := e.CurrentView(); got != E {
 			t.Fatalf("node %d at view %d after the restart, want E = %d", i, got, E)
 		}
 		if floor, pending := e.VoteFloor(); floor != E || pending {
-			t.Fatalf("node %d floor %d pending %v, want %d", i, floor, pending, E)
+			t.Fatalf("node %d floor %d pending %v, want E = %d", i, floor, pending, E)
 		}
-		if st := loadState(t, f.dbs[i]); st.View < E || st.VoteFloor < F {
-			t.Fatalf("node %d record view %d floor %d, want >= %d / >= %d", i, st.View, st.VoteFloor, E, F)
+		if st := loadState(t, f.dbs[i]); st.View != E || st.VoteFloor != E {
+			t.Fatalf("node %d record view %d floor %d, want %d / %d", i, st.View, st.VoteFloor, E, E)
 		}
 	}
 	commit, steps, ok := f.feWalk(feAll(n), 0, F, 20)
 	if !ok {
 		t.Fatalf("no commit at or above F = %d after %d steps; views:%s", F, steps, feViews(f))
 	}
-	vat := f.engines[0].EnterRule().VAT(E)
+	vat := rule.VAT(E)
 	if commit != vat {
 		t.Fatalf("first commit at or above F at view %d, want VAT(E) = %d", commit, vat)
 	}
@@ -358,9 +411,10 @@ func TestFloorEntryFleetDirect(t *testing.T) {
 		t.Fatalf("TCs before the first commit: %d (%v), want exactly TC(E = %d)", got, f.tcViews, E)
 	}
 	for i := 0; i < n; i++ {
-		if bad := f.signedBelow(i, F); len(bad) > 0 {
-			t.Fatalf("node %d signed below F = %d: %v", i, F, bad)
+		if bad := f.signedBelow(i, E); len(bad) > 0 {
+			t.Fatalf("node %d signed or produced below E = %d (F %d): %v", i, E, F, bad)
 		}
+		f.assertNoProductionBelow(i, E)
 	}
 	// Point (3): the first proposal after the entry is in VAT(E), its
 	// leader entered on TC(E) (the NewView carries it), and it extends
@@ -383,21 +437,24 @@ func TestFloorEntryFleetDirect(t *testing.T) {
 			t.Fatalf("a proposal in view %d < VAT(E)", v)
 		}
 	}
-	if p := os.Getenv("FLOOR_ENTRY_PIN_RECORD_WALK"); p != "" {
-		var raw []byte
-		if err := f.dbs[0].View(context.Background(), func(tx kv.Tx) error {
-			v, err := tx.GetOne(modules.HotStuffState, hotstuffStateKey)
-			raw = append([]byte(nil), v...)
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	// The record after the walk, read by the pin's own decoder: the view
+	// past the commit, the floor E, the lock and committed QC from the
+	// walk, the entry TC.
+	var raw []byte
+	if err := f.dbs[0].View(context.Background(), func(tx kv.Tx) error {
+		v, err := tx.GetOne(modules.HotStuffState, hotstuffStateKey)
+		raw = append([]byte(nil), v...)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("direct: fleet at view %d before the restart, F = E = %d, first commit at view %d = VAT(E), views walked %d, TCs %d",
-		before, F, commit, uint64(commit-before), f.tcsIn(0, commit))
+	pin := pinDecode(t, raw)
+	if pin.View <= commit || pin.VoteFloor != E || pin.LockedQC.View < commit || pin.LastCommittedQC.View < commit-1 {
+		t.Fatalf("pin decoder after the walk: view %d floor %d lock %d committed %d (commit %d, E %d)",
+			pin.View, pin.VoteFloor, pin.LockedQC.View, pin.LastCommittedQC.View, commit, E)
+	}
+	t.Logf("direct: fleet at view %d before the restart, F = %d, E = %d, first commit at view %d = VAT(E), views walked %d, TCs %d",
+		before, F, E, commit, uint64(commit-before), f.tcsIn(0, commit))
 }
 
 // feExpectedWalk is the TC walk with the switch off: from view start every
@@ -612,4 +669,44 @@ func TestFloorEntryFleetOneMemberFarAhead(t *testing.T) {
 	if voted == 0 {
 		t.Fatal("far member never voted after the fleet arrived")
 	}
+}
+
+// S2: seven validators on real libp2p hosts, each started through
+// Service.Start (vote store, recoverState with the operator floor, seed,
+// journal, pacemaker, announce) with the switch on and F about 1,000
+// views above genesis. Every member enters E at recovery, the fleet times
+// out once there and commits above F within seconds; a walk of ~1,000 TCs
+// at the 1.5 s base would not finish in the test's window.
+func TestFloorEntryFleetServiceStartRealLibp2p(t *testing.T) {
+	alSkipShort(t)
+	const F = ViewNumber(1000)
+	f := newAlFleet(t, 7, nil, nil, true)
+	for _, s := range f.svcs {
+		floor := uint64(F)
+		if err := s.SetOperatorVoteFloor(floor); err != nil {
+			t.Fatal(err)
+		}
+		s.SetFloorEntryMode(FloorEntryDirect)
+	}
+	f.connect(t, nil)
+	f.start(t)
+	E := f.svcs[0].engine.Engine().EnterRule().FloorEntryView(F)
+	commits := f.run(10 * time.Second)
+	for i, s := range f.svcs {
+		e := s.engine.Engine()
+		if c := e.LastCommittedQC().View; c < F {
+			t.Fatalf("validator %d committed QC at view %d, want >= F = %d (commits %v)", i, c, F, commits)
+		}
+		if floor, _ := e.VoteFloor(); floor < E {
+			t.Fatalf("validator %d floor %d, want >= E = %d", i, floor, E)
+		}
+	}
+	f.chain.sameCommits(t, []int{0, 1, 2, 3, 4, 5, 6})
+	t.Logf("7 validators through Service.Start, F = %d, E = %d: commits per node %v, views %v", F, E, commits, func() []ViewNumber {
+		var v []ViewNumber
+		for _, s := range f.svcs {
+			v = append(v, s.engine.Engine().CurrentView())
+		}
+		return v
+	}())
 }
