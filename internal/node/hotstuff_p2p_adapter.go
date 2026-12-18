@@ -84,6 +84,16 @@ func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
 	}
 }
 
+// ConsensusGossipGuardEnabled forwards the consensus gossip guard switch of
+// the P2P service (false when it has none), so the hotstuff consensus topic
+// validator is registered inline with BLS verification.
+func (a *hotstuffP2PAdapter) ConsensusGossipGuardEnabled() bool {
+	if g, ok := a.P2P.(interface{ ConsensusGossipGuardEnabled() bool }); ok {
+		return g.ConsensusGossipGuardEnabled()
+	}
+	return false
+}
+
 // SetConsensusSignerLane forwards the consensus gossip guard's own-signed
 // lane setup to the P2P service (false when it has no guard).
 func (a *hotstuffP2PAdapter) SetConsensusSignerLane(decode func(topic string, data []byte) (int, bool), peerIndex map[peer.ID]int) bool {

@@ -109,6 +109,15 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		protectedPeers: make(map[peer.ID]struct{}),
 	}
 	s.isPreGenesis.Store(true)
+	if cfg.ConsensusGossipGuard {
+		s.gossipGuard = NewConsensusGossipGuard(ConsensusGossipGuardConfig{
+			Budget: cfg.ConsensusGossipBudget,
+			Window: time.Duration(cfg.ConsensusGossipWindowMs) * time.Millisecond,
+			// Own-signed lane; on once the consensus layer sets its decoder.
+			OwnBudget: cfg.ConsensusGossipOwnBudget,
+			OwnWindow: time.Duration(cfg.ConsensusGossipOwnWindowMs) * time.Millisecond,
+		})
+	}
 
 	// Static peers form the permanent mesh of a fixed validator set: protect
 	// them from the connection gater's bad-score rejection so a transient

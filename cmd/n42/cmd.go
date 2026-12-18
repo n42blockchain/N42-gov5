@@ -557,6 +557,13 @@ var (
 		Usage:       "Enable only local network p2p and do not connect to cloud bootstrap nodes.",
 		Destination: &DefaultConfig.P2PCfg.NoDiscovery,
 	}
+	P2PConsensusGossipGuard = &cli.BoolFlag{
+		Name: "p2p.consensus-gossip-guard",
+		Usage: "Consensus gossip guard, default off: per-peer consensus gossip budget before pubsub's seen mark, inline BLS " +
+			"verification before forwarding consensus messages, no IDONTWANT before validation " +
+			"(docs/design/consensus-gossip-verify-before-forward.md section 10).",
+		Destination: &DefaultConfig.P2PCfg.ConsensusGossipGuard,
+	}
 	P2PIdentifyPrivate = &cli.BoolFlag{
 		Name: "p2p.identify-private",
 		Usage: "Announce no listen addresses in identify and dial peers only at configured addresses " +
@@ -879,6 +886,7 @@ var (
 	p2pFlags = []cli.Flag{
 		P2PTxGossip,
 		P2PNoDiscovery,
+		P2PConsensusGossipGuard,
 		P2PIdentifyPrivate,
 		P2PAllowList,
 		P2PBootstrapNode,

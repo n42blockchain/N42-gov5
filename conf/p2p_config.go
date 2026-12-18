@@ -86,6 +86,22 @@ type P2PConfig struct {
 	TxGossipBatchSize int  `json:"tx_gossip_batch_size" yaml:"tx_gossip_batch_size"` // default 50
 	TxGossipFlushMs   int  `json:"tx_gossip_flush_ms" yaml:"tx_gossip_flush_ms"`     // default 100
 
+	// ConsensusGossipGuard (default false;
+	// --p2p.consensus-gossip-guard) turns on the consensus gossip guard of
+	// docs/design/consensus-gossip-verify-before-forward.md section 10: a
+	// per-peer budget for consensus messages in pubsub's RPC inspector,
+	// inline BLS verification before forwarding in the consensus topic
+	// validator, and no IDONTWANT before validation. Budget and window: 0 =
+	// defaults (128 messages per 1000 ms).
+	ConsensusGossipGuard    bool `json:"consensus_gossip_guard,omitempty" yaml:"consensus_gossip_guard,omitempty"`
+	ConsensusGossipBudget   int  `json:"consensus_gossip_budget,omitempty" yaml:"consensus_gossip_budget,omitempty"`
+	ConsensusGossipWindowMs int  `json:"consensus_gossip_window_ms,omitempty" yaml:"consensus_gossip_window_ms,omitempty"`
+	// ConsensusGossipOwnBudget / OwnWindowMs size the guard's own-signed
+	// lane (a message signed by the validator index mapped to its sending
+	// peer): 0 = defaults (16 messages per 1000 ms).
+	ConsensusGossipOwnBudget   int `json:"consensus_gossip_own_budget,omitempty" yaml:"consensus_gossip_own_budget,omitempty"`
+	ConsensusGossipOwnWindowMs int `json:"consensus_gossip_own_window_ms,omitempty" yaml:"consensus_gossip_own_window_ms,omitempty"`
+
 	P2PLimit *P2PLimit
 }
 
