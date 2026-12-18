@@ -155,7 +155,8 @@ func NewSlashingExecutor(db kv.RwDB, valSetFn func() *ValidatorSet) *SlashingExe
 }
 
 // ProcessPendingSlashing reads evidence, resolves addresses, and slashes deposits.
-// Returns count of slashed validators.
+// Returns count of slashed validators: a validator with several evidence
+// records in one pass (e.g. vote and commit-vote evidence) counts once.
 func (se *SlashingExecutor) ProcessPendingSlashing(ctx context.Context) (int, error) {
 	vs := se.valSet()
 	if vs == nil {
@@ -163,6 +164,7 @@ func (se *SlashingExecutor) ProcessPendingSlashing(ctx context.Context) (int, er
 	}
 
 	slashed := 0
+	counted := make(map[ValidatorIndex]struct{})
 	if err := se.db.Update(ctx, func(tx kv.RwTx) error {
 		records, err := LoadEquivocationEvidence(tx)
 		if err != nil {
@@ -198,7 +200,10 @@ func (se *SlashingExecutor) ProcessPendingSlashing(ctx context.Context) (int, er
 				"kind", rec.Kind,
 				"prevHash", rec.PrevHash.Hex(),
 				"newHash", rec.NewHash.Hex())
-			slashed++
+			if _, done := counted[rec.Validator]; !done {
+				counted[rec.Validator] = struct{}{}
+				slashed++
+			}
 		}
 		return nil
 	}); err != nil {
