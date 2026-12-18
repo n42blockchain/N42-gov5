@@ -1206,3 +1206,42 @@ func TestIsSnappySSZEncoding(t *testing.T) {
 		t.Fatal("nil encoding recognised")
 	}
 }
+
+// Seventh review S1 audit: a view-0 certificate counts as absent and is not
+// verified, so it must be the empty one. A genuine vote re-wrapped with a
+// view-0 HighTC around a forged HighQC, or a genuine timeout with a
+// non-genesis view-0 HighQC, is not forwarded (bad-certificate path);
+// the honest empty forms still are.
+func TestGossipGuardViewZeroCertMustBeEmpty(t *testing.T) {
+	k, e, _, val, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	e.viewHint.Store(uint64(v))
+	forgedHigh := k.voteQC(v - 1)
+	forgedHigh.AggregateSignature = k.sign(0, []byte("not a quorum"))
+	vote := func(i int, tc *TimeoutCertificate) *pubsub.Message {
+		return guardMsg(t, &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: ValidatorIndex(i),
+			Signature: k.sign(i, e.voteSigningMessage(v, floodBlock(v))), HighTC: tc}}, "relay")
+	}
+	if r := val(ctx, "relay", vote(1, &TimeoutCertificate{View: 0, HighQC: forgedHigh})); r == pubsub.ValidationAccept {
+		t.Fatal("vote with a view-0 HighTC around a forged HighQC forwarded")
+	}
+	if r := val(ctx, "relay", vote(2, nil)); r != pubsub.ValidationAccept {
+		t.Fatalf("honest vote without HighTC: %v, want accept", r)
+	}
+	if r := val(ctx, "relay", vote(3, &TimeoutCertificate{View: 0, HighQC: GenesisQC()})); r != pubsub.ValidationAccept {
+		t.Fatalf("vote with the empty view-0 HighTC: %v, want accept", r)
+	}
+	timeout := func(i int, high QuorumCertificate) *pubsub.Message {
+		return guardMsg(t, &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: high, Sender: ValidatorIndex(i),
+			Signature: k.sign(i, e.timeoutSigningMessage(v))}}, "relay")
+	}
+	bad0 := GenesisQC()
+	bad0.BlockHash = floodBlock(v - 1)
+	if r := val(ctx, "relay", timeout(4, bad0)); r == pubsub.ValidationAccept {
+		t.Fatal("timeout with a non-genesis view-0 HighQC forwarded")
+	}
+	if r := val(ctx, "relay", timeout(5, GenesisQC())); r != pubsub.ValidationAccept {
+		t.Fatalf("timeout with the genesis HighQC: %v, want accept", r)
+	}
+}

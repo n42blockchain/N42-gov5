@@ -527,16 +527,38 @@ func gossipGuardKey(ce *ConsensusEngine, msg *ConsensusMsg) (guardKey, Validator
 	return k, 0, nil, nil
 }
 
+var errNonEmptyViewZeroCert = errors.New("hotstuff: view-0 certificate is not the empty genesis certificate")
+
 // verifyCarriedCerts verifies every certificate msg carries against vs.
+// A view-0 certificate is not verified (nothing signs view 0) and counts as
+// absent, so it must be the empty one (seventh review S1): a view-0 QC is
+// the genesis QC (no hash, signers or signature; isEmptyHeaderQC), and a
+// view-0 TC has no signers or signature and an empty HighQC. Honest nodes
+// start at view 1 and never certify view 0, so only a re-wrapped copy fails
+// this; it then takes the bad-certificate path (never forwarded; locally
+// at most as ruling section 4 allows) instead of being forwarded with a
+// HighQC nobody verified.
 func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet) error {
 	qc := func(q *QuorumCertificate) error {
-		if q == nil || q.View == 0 {
+		if q == nil {
+			return nil
+		}
+		if q.View == 0 {
+			if !isEmptyHeaderQC(q) {
+				return errNonEmptyViewZeroCert
+			}
 			return nil
 		}
 		return ce.verifyQCAnyDomainWithSet(q, vs)
 	}
 	tc := func(t *TimeoutCertificate) error {
-		if t == nil || t.View == 0 {
+		if t == nil {
+			return nil
+		}
+		if t.View == 0 {
+			if len(t.AggregateSignature) != 0 || len(t.Signers) != 0 || !isEmptyHeaderQC(&t.HighQC) {
+				return errNonEmptyViewZeroCert
+			}
 			return nil
 		}
 		if err := ce.verifyTCWithSet(t, vs); err != nil {
