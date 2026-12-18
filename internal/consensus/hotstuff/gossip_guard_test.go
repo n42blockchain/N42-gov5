@@ -1188,3 +1188,13 @@ func TestCommittedHintFollowsAdoptionUnwind(t *testing.T) {
 		t.Fatalf("committed hint %d, round state %d", h, after)
 	}
 }
+
+// Sixth review N-a: both forms of the ssz_snappy encoder enable the lane.
+func TestIsSnappySSZEncoding(t *testing.T) {
+	if !isSnappySSZEncoding(encoder.SszNetworkEncoder{}) || !isSnappySSZEncoding(&encoder.SszNetworkEncoder{}) {
+		t.Fatal("ssz_snappy encoder not recognised")
+	}
+	if isSnappySSZEncoding(nil) {
+		t.Fatal("nil encoding recognised")
+	}
+}

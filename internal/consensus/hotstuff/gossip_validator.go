@@ -479,6 +479,16 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 	return late, unregister
 }
 
+// isSnappySSZEncoding reports whether enc is the ssz_snappy gossip encoding
+// (value or pointer form), whose wire bytes the signer peek reads.
+func isSnappySSZEncoding(enc encoder.NetworkEncoding) bool {
+	switch enc.(type) {
+	case encoder.SszNetworkEncoder, *encoder.SszNetworkEncoder:
+		return true
+	}
+	return false
+}
+
 // setupGossipGuard creates the consensus gossip guard when the P2P layer
 // runs it and returns the validator options it needs: inline, BLS verified
 // before forwarding. With the guard off it returns nil and leaves s.guard
@@ -509,7 +519,7 @@ func (s *Service) setupGossipGuard(topic string, enc encoder.NetworkEncoding) []
 		sl, ok := s.p2p.(interface {
 			SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
 		})
-		if _, ssz := enc.(*encoder.SszNetworkEncoder); ok && !ssz {
+		if !isSnappySSZEncoding(enc) && ok {
 			log.Warn("hotstuff: consensus gossip guard: own-signed lane off, gossip encoding is not ssz_snappy",
 				"topic", topic, "encoding", fmt.Sprintf("%T", enc))
 		} else if ok {
