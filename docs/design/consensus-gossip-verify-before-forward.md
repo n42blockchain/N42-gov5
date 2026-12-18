@@ -194,3 +194,16 @@ The proof is the flood test: a member key floods valid and invalid copies at the
 
 If the test cannot show this, the rule is relay-only. The note goes to rs and 26 as the cross-client spec
 DRAFT only after the prototype result, with the numbers.
+
+## 11. Vote equivocation evidence on every member (2026-12-18)
+
+R1 and commit vote equivocation used to be recorded only by the view's leader (and, after the view closed, only
+for views it led). Every member now keeps a side record per (round, view, voter), bounded to the current view
+plus the late window (`lateVoteWindow`) and to two roots per key (`nonleader_equivocation.go`). The first copy
+is stored unverified, so the normal path costs no BLS; only a copy with a different block hash triggers
+individual verification of both copies, and evidence is emitted in the leader path's shape and store key when
+both verify. Failed verifications are charged to the sending peer per view (`sideVoteFailBudget` = 4), not to
+the key, so forged copies from one peer can never stop a genuine pair delivered by another from being checked.
+The sending peer reaches the engine as `ConsensusEvent.From` (the libp2p peer.ID of the gossip forwarder or
+direct-stream sender), kept across the future buffer; "" (local or injected) is its own bucket. Nothing in this
+note's gossip rules depends on it, and the leader path and the wire are unchanged.
