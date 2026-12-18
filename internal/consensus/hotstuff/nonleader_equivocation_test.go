@@ -627,3 +627,72 @@ func TestNonLeaderSideRejectsBadSignatureLength(t *testing.T) {
 		t.Fatal("an oversized signature was stored")
 	}
 }
+
+// F2a: time alone does not refill the bucket; a view advance is needed too.
+func TestNonLeaderSideBucketNoRefillWithoutAdvance(t *testing.T) {
+	setup, e, _, v := nonLeaderEngine(t)
+	clock := time.Now()
+	e.sideBucket.now = func() time.Time { return clock }
+	forger := (v + 1) % 4
+	other := (v + 2) % 4
+	capN := sideVerifyCap(setup.vs.Len())
+	w := nextNonLedView(t, e, setup, 1)
+	if err := e.advanceToView(w); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the bucket through the late record of view 1.
+	floodSide(e, setup, false, 1, v, forger, 0x20, 2*capN, "P")
+	if e.sideVoteVerifies != uint64(capN) {
+		t.Fatalf("%d verifies, want the bucket %d", e.sideVoteVerifies, capN)
+	}
+	// Well past the refill interval, still in view w: no refill.
+	clock = clock.Add(10 * sideVerifyRefill)
+	floodSide(e, setup, false, w, other, forger, 0x20, 2*capN, "P")
+	if e.sideVoteVerifies != uint64(capN) {
+		t.Fatalf("%d verifies after time without a view advance, want %d", e.sideVoteVerifies, capN)
+	}
+	if b := e.sideVoteViewFor(w, nil, false); b == nil || b.verifies != 0 {
+		t.Fatal("the current view verified without a refill")
+	}
+	// A view advance after the interval refills it.
+	x := nextNonLedView(t, e, setup, w)
+	if err := e.advanceToView(x); err != nil {
+		t.Fatal(err)
+	}
+	floodSide(e, setup, false, x, other, forger, 0x20, 4, "P")
+	if e.sideVoteVerifies == uint64(capN) {
+		t.Fatal("no refill after the interval and a view advance")
+	}
+}
+
+// F2b: one late record collecting tokens over several refills never spends
+// more than its own per-view cap.
+func TestNonLeaderSideLateRecordKeepsPerViewCap(t *testing.T) {
+	setup, e, _, v := nonLeaderEngine(t)
+	clock := time.Now()
+	e.sideBucket.now = func() time.Time { return clock }
+	forger := (v + 1) % 4
+	other := (v + 2) % 4
+	capN := sideVerifyCap(setup.vs.Len())
+	late := e.sideVoteViewFor(1, setup.vs, true)
+	view := ViewNumber(1)
+	for round := 0; round < 5; round++ {
+		clock = clock.Add(sideVerifyRefill)
+		view = nextNonLedView(t, e, setup, view)
+		if view-1 > lateVoteWindow {
+			t.Fatalf("view %d left the late window of view 1", view)
+		}
+		if err := e.advanceToView(view); err != nil {
+			t.Fatal(err)
+		}
+		// The current view takes 16 tokens, leaving 8 for the late record.
+		floodSide(e, setup, false, view, other, forger, 0x20, 16, "P")
+		floodSide(e, setup, true, 1, v, forger, 0x40, 2*capN, "P")
+		if late.verifies > capN {
+			t.Fatalf("round %d: late record spent %d verifies, cap %d", round, late.verifies, capN)
+		}
+	}
+	if late.verifies != capN {
+		t.Fatalf("late record spent %d verifies over the refills, want exactly its cap %d", late.verifies, capN)
+	}
+}
