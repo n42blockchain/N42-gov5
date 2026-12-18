@@ -624,7 +624,7 @@ section 9 turn is the coordinator's.
 Fixes on top of 102cce598 (review `audit-notes/REVIEW-consensus-gossip-guard-102cce598-20261218-0945.md`). They
 supersede the S3 and S5 lines of 14.2. Not re-measured; the section 9 turn, relay-only leg included, is the
 coordinator's.
-- **NB1, decode budget behind the lane split.** A decode that finds the peer's own message while its own lane has
+- **NB1, decode budget behind the lane split** (superseded by 14.4 F1: the budget is gone). A decode that finds the peer's own message while its own lane has
   tokens is paid by the own lane; every other decode is charged to the shared budget, default 4096 per window
   (sized for the wire rate of a relayed flood; `P2PConfig.ConsensusGossipDecodeBudget`). When the shared budget is
   spent, an own-decode allowance (4 x OwnBudget) keeps decoding. The own-lane-empty skip is gone, so `OwnOverflow`
@@ -648,3 +648,41 @@ coordinator's.
   rule (a). N-e: the own-copy exemption is bounded by the distinct strictly higher verified certificates and the
   peer's budget. N-f: every timed flood leg asserts zero side-record stalls. N-g: the certificate-only flood case
   adds a mismatched-view Decide and asserts a BadCert rise of at least the forged count per member.
+
+### 14.4 Fourth review and coordinator rulings (2026-12-18)
+
+Fixes on top of 31f9b0dd2 (review `audit-notes/REVIEW-consensus-gossip-guard-31f9b0dd2-20261218-1015.md`). Not
+re-measured; the section 9 turn is the coordinator's.
+- **F1, own lane at any relayed rate (signer peek).** The third-round decode budget capped a mapped peer's decodes
+  at 4096 + 4 x 16 = 4160 per window, so a relayed flood above that could hide its own messages. A fixed margin was
+  not accepted; the signer is now read by a peek, not a decode. The gossip data is one snappy block, whose copy
+  elements only reference output already produced, so a decoded prefix can be produced alone; the decoded envelope
+  is `type(1) || len(4) || payload`, and every signed payload is `view(8)`, one length-prefixed field (block hash,
+  high QC or timeout certificate; a Proposal has two: block hash, justify QC), then the uint32 signer. PrepareQC and
+  Decide have no signer. `hotstuff.peekConsensusSigner` decodes at most 1 KiB of prefix (an honest NewView with a
+  512-member TC needs about 420 B) and validates nothing else; a copy it labels own still gets the full decode and
+  every check in the topic validator, and a forged label only moves a copy to the peer's own 16/s lane. Cost at 512
+  members (`go test -bench BenchmarkSignerPeek -benchtime 20000x`, under slotwatch): 68 ns Vote, 145 ns Proposal,
+  174 ns NewView, no allocation; the full snappy + SSZ decode it replaces is 2.1-2.2 us with 19-21 allocations.
+  The inspector peeks every consensus copy of a mapped peer before any budget is charged, so the own lane holds at
+  any relayed rate and only the relay lane sheds; the decode budget, the own-decode allowance,
+  `P2PConfig.ConsensusGossipDecodeBudget` and `DecodeSkipped` are removed. Test: five own messages behind
+  20 x (relay + own budget) relayed copies all reach the own lane.
+- **The real bound (N5).** The peek runs in the RPC inspector, on pubsub's event loop, once per consensus copy from
+  a mapped peer, at most about 175 ns and 1 KiB of output per copy whatever the message size. Nothing caps the copy
+  count but the peer's bandwidth and pubsub's RPC limits: a copy is at least about 100 wire bytes, so a mapped peer
+  saturating 1 Gbit/s with minimal copies costs at most about a fifth of a core. The full snappy + SSZ decode (and
+  BLS) runs only in the topic validator, on copies the per-peer budgets admitted (128/s relay + 16/s own); for a
+  large proposal that decode is far more than a few microseconds, which is why it is not on the inspector path. The
+  earlier comment ("a few microseconds, a header read") was wrong and is removed.
+- **F2, NewView forwarding floor in a commit stall.** For NewView only, the forwarding floor is
+  `max(committed - lateVoteWindow, current - lateVoteWindow - 1)`: during a commit stall the committed floor stops
+  while views advance by TC, so replays of the stall's NewViews were verified, keyed below the prune floor and
+  forwarded again. A NewView between the two floors is not forwarded and keeps no key, but still reaches the engine
+  (a forwarding floor; local delivery unchanged; counted as `StaleNewView`). Decide keeps the committed floor; the
+  H2-v4 floor is unchanged. Stall test: commits at 100, views at 130; replays not forwarded and still delivered;
+  recent NewViews forwarded; a node lagging at 110 forwards the views it has not passed and gets the leaders' later
+  NewViews.
+- **N1.** Both adoption unwinds re-note the committed hint after restoring the round state (test).
+- **N3.** `--p2p.behaviour-penalty-weight` shows `-15.92 (unset)` as its default; NaN and +-Inf are refused like a
+  positive weight.
