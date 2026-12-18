@@ -17,9 +17,17 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
 - The default is `off`. `fixed-base` is the fallback that keeps the TC walk and only removes the timer
   back-off below the floor. It is not part of this procedure.
 - The binary enforces the scope as well (design note 2.1, step 1). A `direct` start is refused, and the
-  start fails, when E is less than 200 views (`FloorEntryMinGap`) above the member's view, which is
-  every R5 or single-member case; when the journal already holds a floor >= F (one-shot); or when the
-  engine has started.
+  start fails, in these cases:
+  - the datadir holds no consensus record and is not a CP1 snapshot start (genesis sync, a wiped or
+    foreign datadir). Prep members never start that way: the launcher's `init` copies the source
+    datadir's `chaindata/mdbx.dat`, and t-final-nowit carries the record (view 14,741,721, lock and
+    committed QC 14,741,720; `nowit/hsinspect-nowit.txt`);
+  - E is less than 200 views (`FloorEntryMinGap`) above the member's view, or the member is already at
+    or past E. A member rebuilt near the network (an R5 CP1 start at q + 1) is caught here. The gap is
+    measured from the member's own view, so a member with an old record far behind the network is
+    **not** caught by the binary: for it, the prep-verb-only rule (section 2) is the control;
+  - the journal already holds a floor >= F (one-shot);
+  - the engine has already handled anything.
 
 ## 2. Which verb passes the flag
 
@@ -32,9 +40,9 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
   the journal already holds a floor >= F"): drop the flag.
 - **No journal-less restarts until TC(E).** Until TC(E) has formed and the first commit at VAT(E) is
   seen, every restart of a prep member keeps its vote store and chain data (no `--consensus.vote-store`
-  change, no wiped datadir). A member restarted without its journal starts floor-pending: the entry is
-  skipped, it stays at its old view and abstains until the view reports set its floor, so it adds
-  nothing to TC(E) and can turn a five-member start into a stall (section 4).
+  change, no wiped datadir). A member restarted without its journal is refused with the flag, and
+  without it starts floor-pending at its old view and abstains until the view reports set its floor,
+  so it adds nothing to TC(E) and can turn a five-member start into a stall (section 4).
 
 ## 3. What to check at start
 
@@ -44,13 +52,19 @@ Each member logs exactly one WARN line when it enters the floor:
 `mode=direct F=<F> E=<E> fromView=<v> ...`
 
 - All seven lines must show the same F and the same E. With F a multiple of 8, E = F.
-- No line means no entry. Either the flag was missing, or the member was already at or above E. In both
-  cases the member walks or waits as before.
+- With the flag, every member either logs this line or **fails to start** with one ERROR line
+  "hotstuff: floor entry refused: ..." (below). There is no silent no-op. A member that started with
+  no line and no failure did not have the flag (or had no `--consensus.vote-floor`): it walks or waits
+  as before.
 - A start that fails with "floor entry refused: the validator set at the entry view is not known
   exactly" happens only on a chain without the fixed profile-1 set. Stop. Do not retry with a guess.
-- A start that fails with "floor entry refused: not a cutover gap" means E is less than 200 views above
-  the member's view: wrong F, or this is not a cutover. Stop and check F.
-- A start that fails with "floor entry refused: one-shot" means this member already holds F in its
+- "floor entry refused: not a cutover gap": E is less than 200 views above the member's view. Wrong F,
+  or this is not a cutover. Stop and check F.
+- "floor entry refused: the member is already at or past E, remove the flag": this member's view is at
+  or above E already (it entered before, or F is below its view). Restart it without the flag.
+- "floor entry refused: no consensus record and not a CP1 snapshot start": the datadir is not a copy
+  of the source. Stop: it was not initialised by the launcher's `init`.
+- "floor entry refused: one-shot": this member already holds F in its
   journal (it entered before, or started with F and the flag off). Restart it without the flag.
 
 Expected next: after one base timeout (6-12 s), TC(E) forms, the leader of VAT(E) proposes, and the
@@ -74,7 +88,11 @@ line are the low members.
    A low member that already started with the same F and the flag off is refused (one-shot). If that
    leaves fewer than five able to reach E, restart **all seven** through the prep verb with
    F' = F + 200 (a multiple of 8, `FloorEntryMinGap` above E): every journal floor is below F', so all
-   enter E' = F' together.
+   enter E' = E + 200 together, form TC(E') and commit at VAT(E') (`TestFloorEntryFleetStallRecovery`:
+   four members at E, three low with the same F and the flag off, then all seven with F + 200).
+   This assumes 8 divides 200 (true on chain 94: tenure 8, epoch 200): the TC-enterable views then
+   repeat every 200 views, so E' = E + 200 exactly and E' - E passes the 200-view gap. With another
+   tenure or epoch length, recompute E' with `FloorEntryView`.
 2. Never try to bring the members at E back down. Their view and floor are journalled and only rise.
 3. If F was mistyped high on some members, refloor the others to that same higher F. The only cost is
    unused view numbers. Section 5 (2) of the design note explains why the gap is harmless.
