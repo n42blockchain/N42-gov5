@@ -129,7 +129,14 @@ func (c *guardCarried) raise(o guardCarried) {
 
 func carriedOf(msg *ConsensusMsg) guardCarried {
 	var c guardCarried
-	set := func(i int, v ViewNumber) { c[i].present, c[i].view = true, v }
+	// A certificate at view 0 is never verified (verifyCarriedCerts skips
+	// it), so it counts as absent: it can neither raise a slot nor make a
+	// copy "higher" (review S1).
+	set := func(i int, v ViewNumber) {
+		if v != 0 {
+			c[i].present, c[i].view = true, v
+		}
+	}
 	switch p := msg.Payload.(type) {
 	case *Proposal:
 		set(0, p.JustifyQC.View)
@@ -201,15 +208,15 @@ func (e *guardEntry) noteLocalLocked(cid string, c guardCarried, fromSigner bool
 func carriedID(msg *ConsensusMsg) string {
 	var b []byte
 	qc := func(q *QuorumCertificate) {
-		if q == nil {
-			b = append(b, 0)
+		if q == nil || q.View == 0 {
+			b = append(b, 0) // view 0: absent, as in carriedOf
 			return
 		}
 		b = append(b, 1, byte(q.View), byte(q.View>>8), byte(q.View>>16), byte(q.View>>24), byte(q.View>>32), byte(q.View>>40), byte(q.View>>48), byte(q.View>>56))
 		b = append(b, q.AggregateSignature...)
 	}
 	tc := func(t *TimeoutCertificate) {
-		if t == nil {
+		if t == nil || t.View == 0 {
 			b = append(b, 0)
 			return
 		}

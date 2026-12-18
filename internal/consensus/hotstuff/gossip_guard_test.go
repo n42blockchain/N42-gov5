@@ -520,3 +520,32 @@ func TestGossipGuardCertOnlyBinding(t *testing.T) {
 	s.guard.mu.Unlock()
 	_ = e
 }
+
+// Review S1: a carried certificate at view 0 counts as absent, so a copy
+// re-wrapped with one is not "higher" and burns no re-forward (and no
+// pairing).
+func TestGossipGuardViewZeroCertIsAbsent(t *testing.T) {
+	k, e, s, val, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	sig := k.sign(2, e.voteSigningMessage(v, floodBlock(v)))
+	vote := func(tc *TimeoutCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 2, Signature: sig, HighTC: tc}}
+	}
+	if r := val(ctx, "relay", guardMsg(t, vote(nil), "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("first: %v, want accept", r)
+	}
+	zero := &TimeoutCertificate{View: 0}
+	for i := 0; i < 3; i++ {
+		if r := val(ctx, "byz", guardMsg(t, vote(zero), "byz")); r != pubsub.ValidationIgnore {
+			t.Fatalf("view-0 HighTC copy %d: %v, want ignore", i, r)
+		}
+	}
+	k0, _, _, signing := gossipGuardKey(e, vote(nil))
+	if n := s.guard.reforwardsOf(k0, string(signing)); n != 0 {
+		t.Fatalf("view-0 certificate burned %d re-forwards", n)
+	}
+	if carriedOf(vote(zero)) != carriedOf(vote(nil)) || carriedID(vote(zero)) != carriedID(vote(nil)) {
+		t.Fatal("a view-0 certificate is not absent in carriedOf / carriedID")
+	}
+}
