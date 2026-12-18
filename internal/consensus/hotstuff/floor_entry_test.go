@@ -154,6 +154,7 @@ func TestFloorEntryEpochSets(t *testing.T) {
 
 	// Through the service: the refusal fails the start.
 	db := memdb.NewTestDB(t)
+	feSeed(t, db, view)
 	em = NewEpochManagerWithLength(setup.vs, feEpoch)
 	e = feEngine(t, setup, em, view, 0, FloorEntryOff, false)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,6 +168,13 @@ func TestFloorEntryEpochSets(t *testing.T) {
 	if err := s.recoverState(); !errors.Is(err, ErrFloorEntryEpoch) {
 		t.Fatalf("service start: %v, want ErrFloorEntryEpoch", err)
 	}
+}
+
+// feSeed writes the consensus record a member carries in a copy of the
+// source datadir (view, genesis lock): the start is not journal-less.
+func feSeed(t *testing.T, db kv.RwDB, view ViewNumber) {
+	t.Helper()
+	saveState(t, db, &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()})
 }
 
 // feFixedEM is a fixed-set epoch manager of setup (profile 1).
@@ -263,6 +271,7 @@ func TestFloorEntryRefusals(t *testing.T) {
 
 	// One-shot: the journal already holds a floor >= F.
 	db := memdb.NewTestDB(t)
+	feSeed(t, db, 1)
 	start := func(floor uint64, mode FloorEntryMode) (*ConsensusEngine, error) {
 		e, _, s := feMember(t, setup, 0, db, &floor, mode)
 		err := s.recoverState()
@@ -279,6 +288,7 @@ func TestFloorEntryRefusals(t *testing.T) {
 		t.Fatalf("second start with a lower F: %v, want ErrFloorEntryRepeat", err)
 	}
 	db2 := memdb.NewTestDB(t)
+	feSeed(t, db2, 1)
 	e, _, s := feMember(t, setup, 0, db2, new(uint64), FloorEntryOff)
 	if err := s.recoverState(); err != nil {
 		t.Fatal(err)
@@ -305,7 +315,7 @@ func TestFloorEntryRefusals(t *testing.T) {
 	for _, c := range []struct{ view, floor ViewNumber }{
 		{1000, 1024}, // R5: network + ~20
 		{1000, 1192}, // E - view = 192 < 200
-		{1000, 1000}, // at the view
+		{999, 1000},  // one view up
 	} {
 		e := feEngine(t, setup, feFixedEM(setup), c.view, c.floor, FloorEntryDirect, true)
 		if _, to, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryGap) || to != c.view {
@@ -319,6 +329,14 @@ func TestFloorEntryRefusals(t *testing.T) {
 		t.Fatal("E - view = 200 refused")
 	}
 
+	// Past: the member is already at or past E (its own error, not a gap).
+	for _, v := range []ViewNumber{1008, 1200} {
+		e := feEngine(t, setup, feFixedEM(setup), v, 1008, FloorEntryDirect, true)
+		if _, to, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryPast) || to != v {
+			t.Fatalf("view %d floor 1008: to %d err %v, want ErrFloorEntryPast", v, to, err)
+		}
+	}
+
 	// Not started: once the engine handled an event the entry is refused.
 	e = feEngine(t, setup, feFixedEM(setup), 30, 1008, FloorEntryDirect, true)
 	if err := timeoutNow(e); err != nil {
@@ -329,11 +347,50 @@ func TestFloorEntryRefusals(t *testing.T) {
 	}
 }
 
+// R1: a direct start without a consensus record is refused unless it is a
+// CP1 snapshot start (then the start view is q + 1 and the gap rule
+// applies). With a record (the source-datadir copy) it enters.
+func TestFloorEntryNoJournalStart(t *testing.T) {
+	setup := newTestSetup(t, 7)
+	f := uint64(1008)
+	start := func(db kv.RwDB) (*ConsensusEngine, error) {
+		e, _, s := feMember(t, setup, 0, db, &f, FloorEntryDirect)
+		return e, s.recoverState()
+	}
+	// Journal-less, not CP1 (genesis sync, wiped datadir): refused.
+	db := memdb.NewTestDB(t)
+	if e, err := start(db); !errors.Is(err, ErrFloorEntryNoJournal) || e.CurrentView() >= 1008 {
+		t.Fatalf("journal-less start: view %d err %v, want ErrFloorEntryNoJournal", e.CurrentView(), err)
+	}
+	// Journal-less CP1 start, q = 600: starts at q + 1, E - 601 = 407 >= 200, enters.
+	db = memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error { return WriteCP1AnchorView(tx, 600) }); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := start(db); err != nil || e.CurrentView() != 1008 {
+		t.Fatalf("CP1 start: view %d err %v, want 1008", e.CurrentView(), err)
+	}
+	// Journal-less CP1 start, q = 900: q + 1 is 107 below E, refused as a gap.
+	db = memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error { return WriteCP1AnchorView(tx, 900) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := start(db); !errors.Is(err, ErrFloorEntryGap) {
+		t.Fatalf("CP1 start near E: %v, want ErrFloorEntryGap", err)
+	}
+	// With a record (the source copy): enters.
+	db = memdb.NewTestDB(t)
+	feSeed(t, db, 30)
+	if e, err := start(db); err != nil || e.CurrentView() != 1008 {
+		t.Fatalf("start with a record: view %d err %v", e.CurrentView(), err)
+	}
+}
+
 // S2: the fallback on the production arm paths. A view entered through
 // advanceToView arms resetPacemakerOnEntry -> armAnchored (AM46a, with the
-// slot anchor wired): at or below the operator floor the timeout term is
-// the base whatever c is; above it the back-off returns; with the switch
-// off it backs off. rearmBase (after the node's own Timeout) is the base
+// slot anchor wired): at or below E = FloorEntryView(F) (F = 100 is not a
+// tenure multiple, E = 104) the timeout term is the base whatever c is;
+// above E the back-off returns; with the switch off it backs off. rearmBase (after the node's own Timeout) is the base
 // in every mode.
 func TestFloorEntryFixedBaseTimer(t *testing.T) {
 	setup := newTestSetup(t, 7) // g = min(f + 1, 3) = 3
@@ -372,8 +429,9 @@ func TestFloorEntryFixedBaseTimer(t *testing.T) {
 		c    uint32
 	}{
 		{FloorEntryFixedBase, 50, 0},
-		{FloorEntryFixedBase, F, 0}, // the last walk view: still the base
-		{FloorEntryFixedBase, F + 1, 9},
+		{FloorEntryFixedBase, F, 0},
+		{FloorEntryFixedBase, F + 4, 0}, // E, the last walk view: still the base
+		{FloorEntryFixedBase, F + 5, 9},
 		{FloorEntryOff, 50, 9},
 	} {
 		onEntry, rearm := arm(c.mode, c.view)
@@ -404,6 +462,7 @@ func TestFloorEntryRecordPinLayout(t *testing.T) {
 	db := memdb.NewTestDB(t)
 	const F = ViewNumber(14_744_488)
 	f := uint64(F)
+	feSeed(t, db, 14_741_721) // the t-final record
 	e, _, s := feMember(t, setup, 0, db, &f, FloorEntryDirect)
 	e.RestoreState(14_741_721, GenesisQC(), GenesisQC(), 7)
 	if err := s.recoverState(); err != nil {
