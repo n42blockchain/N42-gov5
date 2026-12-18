@@ -107,12 +107,6 @@ type P2PConfig struct {
 	// peer): 0 = defaults (16 messages per 1000 ms).
 	ConsensusGossipOwnBudget   int `json:"consensus_gossip_own_budget,omitempty" yaml:"consensus_gossip_own_budget,omitempty"`
 	ConsensusGossipOwnWindowMs int `json:"consensus_gossip_own_window_ms,omitempty" yaml:"consensus_gossip_own_window_ms,omitempty"`
-	// ConsensusGossipDecodeBudget is the guard's signer-decode budget per
-	// mapped peer per ConsensusGossipWindowMs, charged to copies that are
-	// not the peer's own: 0 = default (4096). Size it for the wire rate of
-	// a relayed flood, not for the admit rate, so a member relaying a flood
-	// keeps its own messages on the own-signed lane.
-	ConsensusGossipDecodeBudget int `json:"consensus_gossip_decode_budget,omitempty" yaml:"consensus_gossip_decode_budget,omitempty"`
 
 	// BehaviourPenaltyWeight (--p2p.behaviour-penalty-weight) overrides
 	// gossipsub's behaviour (broken-promise) penalty weight, -15.92 when

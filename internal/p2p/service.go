@@ -120,8 +120,6 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 			// Own-signed lane; on once the consensus layer sets its decoder.
 			OwnBudget: cfg.ConsensusGossipOwnBudget,
 			OwnWindow: time.Duration(cfg.ConsensusGossipOwnWindowMs) * time.Millisecond,
-			// Signer decodes per Window per mapped peer (0 = default).
-			DecodeBudget: cfg.ConsensusGossipDecodeBudget,
 		})
 		s.gossipGuard.SetTrustedPeers(s.guardTrustedPeer)
 	}

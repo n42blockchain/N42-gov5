@@ -4,7 +4,6 @@
 package p2p
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"reflect"
@@ -95,8 +94,7 @@ func TestConsensusGossipGuardIDontWant(t *testing.T) {
 // itself through, on its own-signed lane; a message naming another signer
 // stays on the relay lane; an unmapped peer has no own lane.
 func TestConsensusGossipGuardOwnLane(t *testing.T) {
-	// The decode budget is out of the way here; TestConsensusGossipGuardDecodeBudget.
-	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 4, Window: time.Second, OwnBudget: 3, OwnWindow: time.Second, DecodeBudget: 64})
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 4, Window: time.Second, OwnBudget: 3, OwnWindow: time.Second})
 	now := time.Unix(1000, 0)
 	g.now = func() time.Time { return now }
 	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
@@ -140,7 +138,7 @@ func TestConsensusGossipGuardOwnLane(t *testing.T) {
 		t.Fatalf("over relay budget kept %q, want 555", got)
 	}
 	st := g.Stats()
-	if st.OwnAdmitted != 3 || st.OwnOverflow != 1 || st.OwnDropped != 1 || st.DecodeSkipped != 0 {
+	if st.OwnAdmitted != 3 || st.OwnOverflow != 1 || st.OwnDropped != 1 {
 		t.Fatalf("own lane stats %+v", st)
 	}
 	// Own messages do not spend the relay lane: with the own lane full,
@@ -253,58 +251,52 @@ func TestConsensusGossipGuardStateBounded(t *testing.T) {
 	}
 }
 
-// Review S5 and third review NB1: signer decodes are bounded per peer, but
-// the budget sits behind the lane split. A decode that finds the peer's own
-// message is paid by its own lane, and once the shared budget is spent the
-// own-decode allowance (4 x OwnBudget) keeps decoding, so a relayed flood
-// above the shared budget does not hide the peer's own messages.
-func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
-	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 1000, Window: time.Second, OwnBudget: 2, OwnWindow: time.Second, DecodeBudget: 5})
+// Coordinator ruling F1 on the fourth review: the signer of every copy from
+// a mapped peer is read before any budget is charged, so the peer's own
+// messages reach its own lane behind a relayed flood of any size (here 20x
+// relay + own budget per window, own messages last), and only relayed
+// copies are shed. Every copy is peeked once.
+func TestConsensusGossipGuardOwnBehindFlood(t *testing.T) {
+	const budget, ownBudget = 128, 16
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: budget, Window: time.Second, OwnBudget: ownBudget, OwnWindow: time.Second})
 	now := time.Unix(1000, 0)
 	g.now = func() time.Time { return now }
 	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
-	calls := 0
-	decode := func(topic string, data []byte) (int, bool) {
-		calls++
+	peeks := 0
+	g.SetSignerLane(func(_ string, data []byte) (int, bool) {
+		peeks++
 		return int(data[0]), true
+	}, map[peer.ID]int{"m": 7})
+	flood := 20 * (budget + ownBudget)
+	rpc := &pubsub.RPC{}
+	for i := 0; i < flood; i++ {
+		tp := cons
+		rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &tp, Data: []byte{1}})
 	}
-	g.SetSignerLane(decode, map[peer.ID]int{"m": 7})
-	rpc := func(signers ...byte) *pubsub.RPC {
-		r := &pubsub.RPC{}
-		for _, s := range signers {
-			tp := cons
-			r.Publish = append(r.Publish, &pb.Message{Topic: &tp, Data: []byte{s}})
+	const own = 5 // a member's own messages of one view
+	for i := 0; i < own; i++ {
+		tp := cons
+		rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &tp, Data: []byte{7}})
+	}
+	_ = g.Inspect("m", rpc)
+	if peeks != flood+own {
+		t.Fatalf("%d peeks, want one per copy (%d)", peeks, flood+own)
+	}
+	st := g.Stats()
+	if st.OwnAdmitted != own || st.OwnDropped != 0 {
+		t.Fatalf("stats %+v: own messages behind a %d-copy flood not all admitted on the own lane", st, flood)
+	}
+	if st.Dropped != uint64(flood-budget) {
+		t.Fatalf("dropped %d, want %d (relay lane sheds the flood beyond its budget)", st.Dropped, flood-budget)
+	}
+	ownKept := 0
+	for _, m := range rpc.Publish {
+		if m.Data[0] == 7 {
+			ownKept++
 		}
-		return r
 	}
-	relays := func(n int) []byte { return bytes.Repeat([]byte{1}, n) }
-	// Relayed copies only: the shared budget (5), then the own-decode
-	// allowance (8); the rest are not decoded.
-	_ = g.Inspect("m", rpc(relays(20)...))
-	if calls != 13 || g.Stats().DecodeSkipped != 7 {
-		t.Fatalf("%d decodes, %d skipped; want 13 and 7", calls, g.Stats().DecodeSkipped)
-	}
-	// Both spent: nothing decoded, an own message rides the relay lane.
-	_ = g.Inspect("m", rpc(7))
-	if calls != 13 || g.Stats().OwnAdmitted != 0 {
-		t.Fatalf("%d decodes, stats %+v; want 13 and no own admission", calls, g.Stats())
-	}
-	// Refilled: own copies with own-lane tokens are not charged to the
-	// shared budget; a third own copy (own lane empty) is, and overflows.
-	now = now.Add(time.Second)
-	_ = g.Inspect("m", rpc(7, 7, 7, 1, 1, 1, 1))
-	if calls != 20 {
-		t.Fatalf("%d decodes, want 20 (all seven: two own free, five shared)", calls)
-	}
-	if st := g.Stats(); st.OwnAdmitted != 2 || st.OwnOverflow != 1 {
-		t.Fatalf("stats %+v, want 2 own admitted and 1 overflow", st)
-	}
-	// A relayed flood above the shared budget, own message last: still
-	// decoded (own-decode allowance) and admitted on the own lane.
-	now = now.Add(time.Second)
-	_ = g.Inspect("m", rpc(append(relays(10), 7)...))
-	if st := g.Stats(); st.OwnAdmitted != 3 {
-		t.Fatalf("stats %+v: own message behind a relayed flood not admitted on the own lane", st)
+	if ownKept != own || len(rpc.Publish) != budget+own {
+		t.Fatalf("kept %d copies (%d own), want %d relayed + %d own", len(rpc.Publish), ownKept, budget, own)
 	}
 }
 
