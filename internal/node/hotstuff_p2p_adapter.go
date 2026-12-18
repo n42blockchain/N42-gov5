@@ -84,6 +84,17 @@ func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
 	}
 }
 
+// SetConsensusSignerLane forwards the consensus gossip guard's own-signed
+// lane setup to the P2P service (false when it has no guard).
+func (a *hotstuffP2PAdapter) SetConsensusSignerLane(decode func(topic string, data []byte) (int, bool), peerIndex map[peer.ID]int) bool {
+	if g, ok := a.P2P.(interface {
+		SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
+	}); ok {
+		return g.SetConsensusSignerLane(decode, peerIndex)
+	}
+	return false
+}
+
 // TopicPeerCount returns how many peers are subscribed to topic (zero when
 // the topic cannot be joined).
 func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {

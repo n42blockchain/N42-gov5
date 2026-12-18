@@ -63,6 +63,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
 // guardForwardAhead is how many views ahead of this node a relayed message
@@ -584,6 +585,42 @@ func (g *gossipGuard) localOrDrop(k guardKey, cid string, c guardCarried, fromSi
 	}
 	g.dupKey.Add(1)
 	return guardDrop
+}
+
+// consensusMsgSigner is the signer index a message names, without any
+// check; false for certificate-only messages (PrepareQC, Decide), which go
+// on the relay lane.
+func consensusMsgSigner(msg *ConsensusMsg) (ValidatorIndex, bool) {
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		return p.Proposer, true
+	case *Vote:
+		return p.Voter, true
+	case *CommitVote:
+		return p.Voter, true
+	case *TimeoutMessage:
+		return p.Sender, true
+	case *NewViewMsg:
+		return p.Leader, true
+	}
+	return 0, false
+}
+
+// consensusSignerDecoder is the p2p guard's own-signed lane decoder for
+// topic: snappy and SSZ decode only (no BLS, no engine state), so it is
+// safe on pubsub's event loop.
+func (s *Service) consensusSignerDecoder(enc encoder.NetworkEncoding, topic string) func(string, []byte) (int, bool) {
+	return func(t string, data []byte) (int, bool) {
+		if t != topic {
+			return 0, false
+		}
+		msg, _, err := s.decodeConsensusWire(enc, data)
+		if err != nil {
+			return 0, false
+		}
+		idx, ok := consensusMsgSigner(msg)
+		return int(idx), ok
+	}
 }
 
 // gossipGuardOn reports whether the P2P layer runs the consensus gossip guard.
