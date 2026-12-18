@@ -698,6 +698,16 @@ func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
 	if n := handed(); n != 1 {
 		t.Fatalf("signer's bad-certificate copy handed over %d times, want 1", n)
 	}
+	// Third and later roots: each distinct one once, at most
+	// guardMaxExtraRootsLocal per key.
+	for j := 0; j < 6; j++ {
+		h := floodBlock(v + ViewNumber(200+j))
+		m := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: 5, Signature: k.sign(5, e.voteSigningMessage(v, h))}}
+		_ = val(ctx, "relay", guardMsg(t, m, "relay"))
+	}
+	if n := handed(); n != guardMaxExtraRootsLocal {
+		t.Fatalf("%d extra roots handed over, want %d", n, guardMaxExtraRootsLocal)
+	}
 	// None of them took a root slot: the genuine vote is still forwarded.
 	good := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 3, Signature: sig}}
 	if r := val(ctx, "relay", guardMsg(t, good, "relay")); r != pubsub.ValidationAccept {

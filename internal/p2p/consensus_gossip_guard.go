@@ -77,7 +77,7 @@ const (
 
 	// consensusGuardMaxPeers caps the per-peer state of each map (buckets,
 	// own buckets, drop counts; review S4). Above it new peers share one
-	// overflow entry, so a peer-id churner cannot grow the maps; the node's
+	// overflow entry (so a map holds at most this plus one), so a peer-id churner cannot grow the maps; the node's
 	// connection limits keep honest peers far below it.
 	consensusGuardMaxPeers = 4096
 	// consensusGuardSweepEvery is how often idle per-peer state is removed:

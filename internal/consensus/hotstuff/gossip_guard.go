@@ -189,6 +189,13 @@ const guardMaxLocalTxRoots = 2
 // once per carried certificate, as in rule (a).
 const guardMaxBadCertLocal = 1
 
+// guardMaxExtraRootsLocal bounds the distinct third and later roots of one
+// key delivered locally (ruling section 8: a third root is delivered, not
+// forwarded). Two roots already prove the equivocation; without a bound a
+// Byzantine signer could push any number of signed roots into the engine.
+// A repeat of a delivered extra root goes through rule (a)/(b) only.
+const guardMaxExtraRootsLocal = 2
+
 type guardEntry struct {
 	roots map[string]*guardRoot
 	// localMax is the highest certificate per slot delivered to the local
@@ -198,6 +205,9 @@ type guardEntry struct {
 	signerSeen map[string]struct{}
 	// badCertLocal counts relayed bad-certificate copies delivered locally.
 	badCertLocal int
+	// extraLocal holds the third and later roots delivered locally (at
+	// most guardMaxExtraRootsLocal; review S9).
+	extraLocal map[string]struct{}
 }
 
 // localEligibleLocked is the local-delivery rule for a copy that is not
@@ -671,7 +681,7 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	switch plan {
 	case planExtraRoot:
 		g.extraRoot.Add(1)
-		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
+		return g.extraRootOrDrop(k, root, cid, carried, fromSigner), sigOK
 	case planLocal:
 		return g.localTxOrDrop(k, root, tx, cid, carried, fromSigner), sigOK
 	case planLocalDeliver:
@@ -693,6 +703,30 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
 	return v, sigOK
+}
+
+// extraRootOrDrop delivers locally a verified third or later root of a key:
+// each distinct one once, up to guardMaxExtraRootsLocal, otherwise under
+// rule (a)/(b) (review S9).
+func (g *gossipGuard) extraRootOrDrop(k guardKey, root, cid string, c guardCarried, fromSigner bool) guardVerdict {
+	g.mu.Lock()
+	e := g.forwarded[k]
+	if e != nil {
+		if _, seen := e.extraLocal[root]; !seen && len(e.extraLocal) < guardMaxExtraRootsLocal {
+			if e.extraLocal == nil {
+				e.extraLocal = make(map[string]struct{}, guardMaxExtraRootsLocal)
+			}
+			e.extraLocal[root] = struct{}{}
+			if e.localEligibleLocked(cid, c, fromSigner) {
+				e.noteLocalLocked(cid, c, fromSigner)
+			}
+			g.localDeliver.Add(1)
+			g.mu.Unlock()
+			return guardLocalOnly
+		}
+	}
+	g.mu.Unlock()
+	return g.localOrDrop(k, cid, c, fromSigner)
 }
 
 // localTxOrDrop delivers locally a verified proposal copy of a forwarded

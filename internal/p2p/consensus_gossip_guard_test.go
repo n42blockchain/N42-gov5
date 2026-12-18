@@ -228,8 +228,9 @@ func TestConsensusGossipGuardStateBounded(t *testing.T) {
 	g.mu.Lock()
 	nb, nd := len(g.buckets), len(g.dropped)
 	g.mu.Unlock()
-	if nb > consensusGuardMaxPeers || nd > consensusGuardMaxPeers {
-		t.Fatalf("buckets %d, dropped %d: above the cap %d", nb, nd, consensusGuardMaxPeers)
+	// The cap counts peers; the one shared overflow entry comes on top.
+	if nb > consensusGuardMaxPeers+1 || nd > consensusGuardMaxPeers+1 {
+		t.Fatalf("buckets %d, dropped %d: above the cap %d plus the overflow entry", nb, nd, consensusGuardMaxPeers)
 	}
 	// Peers above the cap share the overflow bucket: its budget is spent.
 	rpc := &pubsub.RPC{}
