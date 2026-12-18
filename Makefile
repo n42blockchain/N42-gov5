@@ -231,6 +231,15 @@ test-verbose: go-version
 	@echo "==> go test -v ./..."
 	$(GO) test -v ./...
 
+# Opt-in: the floor-entry pin tests (internal/consensus/hotstuff) with the
+# check of the copied pin 3fc75ccb record decoder required: fails, rather
+# than skips, when the pin commit is missing (needs the full history).
+.PHONY: test-pin-source
+test-pin-source:
+	@echo "==> go test floor-entry pin tests (N42_REQUIRE_PIN_SOURCE=1)"
+	N42_REQUIRE_PIN_SOURCE=1 $(GO) test -tags $(BUILD_TAGS) -count=1 \
+		-run 'TestFloorEntryPinDecoderSource|TestFloorEntryRecordPinLayout' ./internal/consensus/hotstuff/
+
 eest-log:
 	@if [ -z "$(LOG)" ]; then echo "Usage: make eest-log LOG=/abs/path/to/pytest.log"; exit 1; fi
 	@bash ./scripts/check_eest_log.sh "$(LOG)"
