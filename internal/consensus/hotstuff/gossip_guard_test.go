@@ -916,3 +916,46 @@ func TestGossipGuardStaleDecideNewViewReplay(t *testing.T) {
 		}
 	}
 }
+
+// Third review NB2 on the H2-v4 Decide topic: with the guard on, a Decide
+// below the follower's committed floor is Ignored, verified or not; above
+// it, Accepted. Guard off: unchanged (Accepted, the handler decides).
+func TestDecideTopicValidatorGuardStaleFloor(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	identity := H2V4ChainIdentity{ChainID: 94, GenesisHash: repeatedHash(0x11)}
+	f, err := NewDecideFollower(newFollowerTestEngine(t, setup), &followerChain{missing: map[types.Hash]bool{}}, noopFollowerP2P{}, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f.committedView.Store(40)
+	old := followerDecideGossip(t, setup, identity, 5, repeatedHash(0x05), []int{0, 1, 2})
+	recent := followerDecideGossip(t, setup, identity, 40-lateVoteWindow, repeatedHash(0x06), []int{0, 1, 2})
+	if r := f.decideTopicValidator()(ctx, "p", vtfPubsubMsg(old, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("guard off, old Decide: %v, want accept (unchanged)", r)
+	}
+	f.guard = true
+	on := f.decideTopicValidator()
+	if r := on(ctx, "p", vtfPubsubMsg(old, false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("guard on, replayed Decide at view 5 (committed 40): %v, want ignore", r)
+	}
+	if r := on(ctx, "p", vtfPubsubMsg(recent, false)); r != pubsub.ValidationAccept {
+		t.Fatalf("guard on, Decide at the floor: %v, want accept", r)
+	}
+	// The floor follows the follower's commits.
+	chain := &followerChain{missing: map[types.Hash]bool{}}
+	g, err := NewDecideFollower(newFollowerTestEngine(t, setup), chain, noopFollowerP2P{}, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := DecodeH2V4Gossip(followerDecideGossip(t, setup, identity, 30, repeatedHash(0x07), []int{0, 1, 2}), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.handleEnvelope(env); err != nil {
+		t.Fatal(err)
+	}
+	if v := g.committedView.Load(); v != 30 {
+		t.Fatalf("committed view %d after committing view 30", v)
+	}
+}

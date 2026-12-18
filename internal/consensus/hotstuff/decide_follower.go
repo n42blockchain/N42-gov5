@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -55,6 +56,10 @@ type DecideFollower struct {
 	// guard: the consensus gossip guard is on (read at Start); the topic
 	// validator then verifies the CommitQC before forwarding.
 	guard bool
+	// committedView is the highest view this follower committed a Decide
+	// of: the stale floor of the guarded topic validator (third review
+	// NB2).
+	committedView atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -260,6 +265,12 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 	switch {
 	case err == nil:
 		delete(f.pending, hash)
+		for {
+			cur := f.committedView.Load()
+			if uint64(view) <= cur || f.committedView.CompareAndSwap(cur, uint64(view)) {
+				break
+			}
+		}
 		log.Info("hotstuff: block committed (follower)", "view", view, "hash", hash)
 	case errors.As(err, &ce):
 		delete(f.pending, hash)

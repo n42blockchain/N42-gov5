@@ -568,6 +568,11 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			if d.CommitQC.View == 0 {
 				return pubsub.ValidationIgnore
 			}
+			// Third review NB2: a Decide below the committed floor (a
+			// replay of history) is not forwarded; verified or not.
+			if d.View < staleFloor(ViewNumber(f.committedView.Load())) {
+				return pubsub.ValidationIgnore
+			}
 			if _, err := VerifyH2V4Decide(env, f.set); err != nil {
 				return pubsub.ValidationIgnore
 			}
