@@ -12,8 +12,10 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -580,6 +582,91 @@ func TestFloorEntryFleetRestartKeepsEntry(t *testing.T) {
 	}
 }
 
+// R3: the runbook's stall and recovery. Four members enter E with the
+// switch on; three restart with the same F and the switch off (they
+// journal F and walk from the old view). No TC forms anywhere: four at E
+// are short of 2f + 1 = 5, and the three low members' Timeouts at E's
+// side are outside their 50-view window. The low members cannot re-enter
+// with the same F (one-shot). Recovery: all seven restart with the switch
+// on and F' = F + 200 (8 divides 200, so E' = E + 200 and E' - E is
+// exactly the minimum gap). They enter E', form TC(E') and commit at
+// VAT(E'), and nothing is signed below E' after the second restart.
+func TestFloorEntryFleetStallRecovery(t *testing.T) {
+	const n = 7
+	var F ViewNumber
+	f, _ := feWarm(t, n, func(before ViewNumber) ([]*uint64, []FloorEntryMode) {
+		F = ViewNumber(feFloorAbove(before, 1000))
+		floors, modes := feSame(n, uint64(F), FloorEntryDirect)
+		for i := 4; i < n; i++ {
+			modes[i] = FloorEntryOff
+		}
+		return floors, modes
+	})
+	rule := f.engines[0].EnterRule()
+	E := rule.FloorEntryView(F)
+	for i := 0; i < n; i++ {
+		v := f.engines[i].CurrentView()
+		if (i < 4) != (v == E) {
+			t.Fatalf("node %d at view %d after the first restart (E = %d)", i, v, E)
+		}
+	}
+	// The stall: everyone keeps timing out, nothing forms.
+	tcs := len(f.tcViews)
+	for k := 0; k < 12; k++ {
+		f.stepLive(feAll(n))
+	}
+	for i := 0; i < n; i++ {
+		if c, ok := f.committedAtOrAbove(i, F); ok {
+			t.Fatalf("node %d committed at %d during the stall", i, c)
+		}
+	}
+	for v := range f.tcViews {
+		if v >= F {
+			t.Fatalf("TC(%d) formed during the stall", v)
+		}
+	}
+	t.Logf("stall: 12 steps, TCs before %d after %d (all below F = %d); views:%s", tcs, len(f.tcViews), F, feViews(f))
+	// A low member cannot re-enter with the same F: one-shot.
+	same := uint64(F)
+	if err := f.start(4, &same, FloorEntryDirect); !errors.Is(err, ErrFloorEntryRepeat) {
+		t.Fatalf("low member re-entry with the same F: %v, want ErrFloorEntryRepeat", err)
+	}
+	// Recovery: all seven with F' = F + 200.
+	F2 := F + 200
+	E2 := rule.FloorEntryView(F2)
+	if E2 != E+200 {
+		t.Fatalf("E' = %d, want E + 200 = %d", E2, E+200)
+	}
+	f.pump()
+	f.resetSigned()
+	for i := 0; i < n; i++ {
+		v := uint64(F2)
+		if err := f.start(i, &v, FloorEntryDirect); err != nil {
+			t.Fatalf("node %d recovery start (F' %d): %v", i, F2, err)
+		}
+	}
+	for i := 0; i < n; i++ {
+		f.reimport(i)
+		if v := f.engines[i].CurrentView(); v != E2 {
+			t.Fatalf("node %d at view %d after the recovery start, want E' = %d", i, v, E2)
+		}
+	}
+	commit, steps, ok := f.feWalk(feAll(n), 0, F2, 20)
+	if !ok {
+		t.Fatalf("no commit at or above F' = %d after %d steps; views:%s", F2, steps, feViews(f))
+	}
+	if vat := rule.VAT(E2); commit != vat || !f.tcViews[E2] {
+		t.Fatalf("first commit at %d (TC(E') %v), want VAT(E') = %d after TC(E')", commit, f.tcViews[E2], vat)
+	}
+	for i := 0; i < n; i++ {
+		if bad := f.signedBelow(i, E2); len(bad) > 0 {
+			t.Fatalf("node %d signed below E' = %d after the recovery start: %v", i, E2, bad)
+		}
+		f.assertNoProductionBelow(i, E2)
+	}
+	t.Logf("recovery: F = %d, E = %d, F' = %d, E' = %d, first commit at %d = VAT(E')", F, E, F2, E2, commit)
+}
+
 func feFloor(e *ConsensusEngine) ViewNumber {
 	floor, _ := e.VoteFloor()
 	return floor
@@ -681,7 +768,22 @@ func TestFloorEntryFleetServiceStartRealLibp2p(t *testing.T) {
 	alSkipShort(t)
 	const F = ViewNumber(1000)
 	f := newAlFleet(t, 7, nil, nil, true)
+	type entry struct{ floor, e, from ViewNumber }
+	var (
+		mu      sync.Mutex
+		entries []entry
+	)
+	orig := logFloorEntry
+	logFloorEntry = func(mode FloorEntryMode, floor, e, from, lock, committed ViewNumber) {
+		mu.Lock()
+		entries = append(entries, entry{floor, e, from})
+		mu.Unlock()
+		orig(mode, floor, e, from, lock, committed)
+	}
+	t.Cleanup(func() { logFloorEntry = orig })
 	for _, s := range f.svcs {
+		// The record a copy of the source datadir carries (view 1).
+		saveState(t, s.db, &ConsensusState{View: 1, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()})
 		floor := uint64(F)
 		if err := s.SetOperatorVoteFloor(floor); err != nil {
 			t.Fatal(err)
@@ -689,8 +791,26 @@ func TestFloorEntryFleetServiceStartRealLibp2p(t *testing.T) {
 		s.SetFloorEntryMode(FloorEntryDirect)
 	}
 	f.connect(t, nil)
-	f.start(t)
 	E := f.svcs[0].engine.Engine().EnterRule().FloorEntryView(F)
+	for i, s := range f.svcs {
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start %d: %v", i, err)
+		}
+		t.Cleanup(s.Stop)
+		// The jump itself: right after Start the member is at E, with one
+		// entry logged per member so far (a walk would log nothing).
+		if v := s.engine.Engine().CurrentView(); v < E {
+			t.Fatalf("validator %d at view %d right after Start, want E = %d", i, v, E)
+		}
+		mu.Lock()
+		n := len(entries)
+		last := entries[n-1:]
+		mu.Unlock()
+		if n != i+1 || last[0] != (entry{F, E, 1}) {
+			t.Fatalf("after starting validator %d: entry log %v, want %d lines, the last F %d E %d from 1", i, last, i+1, F, E)
+		}
+	}
+	time.Sleep(2 * time.Second) // as alFleet.start: subscriptions propagate
 	commits := f.run(10 * time.Second)
 	for i, s := range f.svcs {
 		e := s.engine.Engine()
