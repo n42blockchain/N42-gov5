@@ -4,6 +4,7 @@
 package p2p
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -199,5 +200,45 @@ func TestConsensusGossipGuardOffOptions(t *testing.T) {
 		if s.gossipTracer().drops == nil {
 			t.Fatal("guard on: tracer does not count drops")
 		}
+	}
+}
+
+// Review S4: idle per-peer state is swept and every map is capped.
+func TestConsensusGossipGuardStateBounded(t *testing.T) {
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 2, Window: time.Second})
+	now := time.Unix(1000, 0)
+	g.now = func() time.Time { return now }
+	topic := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
+	send := func(p peer.ID, n int) {
+		rpc := &pubsub.RPC{}
+		for i := 0; i < n; i++ {
+			rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &topic, Data: []byte{byte(i)}})
+		}
+		_ = g.Inspect(p, rpc)
+	}
+	// More peers than the cap, each over its budget: maps stay capped.
+	for i := 0; i < consensusGuardMaxPeers+100; i++ {
+		send(peer.ID(fmt.Sprintf("churn-%d", i)), 3)
+	}
+	g.mu.Lock()
+	nb, nd := len(g.buckets), len(g.dropped)
+	g.mu.Unlock()
+	if nb > consensusGuardMaxPeers || nd > consensusGuardMaxPeers {
+		t.Fatalf("buckets %d, dropped %d: above the cap %d", nb, nd, consensusGuardMaxPeers)
+	}
+	// Peers above the cap share the overflow bucket: its budget is spent.
+	rpc := &pubsub.RPC{Publish: []*pb.Message{{Topic: &topic, Data: []byte{1}}}}
+	_ = g.Inspect("one-more", rpc)
+	if len(rpc.Publish) != 0 {
+		t.Fatal("a peer above the cap did not share the spent overflow bucket")
+	}
+	// After the sweep interval every idle bucket is full again: swept.
+	now = now.Add(consensusGuardSweepEvery + time.Second)
+	send("fresh", 1)
+	g.mu.Lock()
+	nb, nd = len(g.buckets), len(g.dropped)
+	g.mu.Unlock()
+	if nb != 1 || nd != 0 {
+		t.Fatalf("after the sweep: %d buckets, %d drop counts, want 1 and 0", nb, nd)
 	}
 }

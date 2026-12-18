@@ -73,7 +73,20 @@ const (
 	DefaultConsensusGossipOwnBudget = 16
 	// DefaultConsensusGossipOwnWindow is the refill period of the own lane.
 	DefaultConsensusGossipOwnWindow = time.Second
+
+	// consensusGuardMaxPeers caps the per-peer state of each map (buckets,
+	// own buckets, drop counts; review S4). Above it new peers share one
+	// overflow entry, so a peer-id churner cannot grow the maps; the node's
+	// connection limits keep honest peers far below it.
+	consensusGuardMaxPeers = 4096
+	// consensusGuardSweepEvery is how often idle per-peer state is removed:
+	// a bucket that would be full again is the same as no bucket.
+	consensusGuardSweepEvery = time.Minute
 )
+
+// consensusGuardOverflowPeer keys the shared state of peers above
+// consensusGuardMaxPeers (an empty peer.ID is never a real peer).
+const consensusGuardOverflowPeer = peer.ID("")
 
 // ConsensusSignerDecoder returns the signer index of one consensus gossip
 // message (topic and raw data as received) without verifying anything; ok
@@ -139,6 +152,7 @@ type ConsensusGossipGuard struct {
 	buckets    map[peer.ID]*guardBucket
 	ownBuckets map[peer.ID]*guardBucket
 	dropped    map[peer.ID]uint64
+	lastSweep  time.Time
 
 	admittedTotal atomic.Uint64
 	droppedTotal  atomic.Uint64
@@ -190,8 +204,48 @@ func (g *ConsensusGossipGuard) takeOwn(from peer.ID, now time.Time) bool {
 	return takeToken(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate)
 }
 
+// noteDropLocked counts a drop for from, in the overflow entry once the
+// map holds consensusGuardMaxPeers peers.
+func (g *ConsensusGossipGuard) noteDropLocked(from peer.ID) {
+	if _, ok := g.dropped[from]; !ok && len(g.dropped) >= consensusGuardMaxPeers {
+		from = consensusGuardOverflowPeer
+	}
+	g.dropped[from]++
+}
+
+// sweepLocked removes, at most once per consensusGuardSweepEvery, the
+// buckets that would be full again (idle peers, disconnected ones
+// included) and the drop counts of peers with no bucket left (review S4).
+func (g *ConsensusGossipGuard) sweepLocked(now time.Time) {
+	if now.Sub(g.lastSweep) < consensusGuardSweepEvery {
+		return
+	}
+	g.lastSweep = now
+	sweepBuckets(g.buckets, now, g.cfg.Budget, g.rate)
+	sweepBuckets(g.ownBuckets, now, g.cfg.OwnBudget, g.ownRate)
+	for p := range g.dropped {
+		if _, ok := g.buckets[p]; !ok {
+			delete(g.dropped, p)
+		}
+	}
+}
+
+func sweepBuckets(buckets map[peer.ID]*guardBucket, now time.Time, burst int, rate float64) {
+	for p, b := range buckets {
+		if b.tokens+float64(now.Sub(b.last).Nanoseconds())*rate >= float64(burst) {
+			delete(buckets, p)
+		}
+	}
+}
+
+// takeToken takes one token from from's bucket; a new peer above
+// consensusGuardMaxPeers uses the shared overflow bucket.
 func takeToken(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64) bool {
 	b, ok := buckets[from]
+	if !ok && len(buckets) >= consensusGuardMaxPeers {
+		from = consensusGuardOverflowPeer
+		b, ok = buckets[from]
+	}
 	if !ok {
 		b = &guardBucket{tokens: float64(burst), last: now}
 		buckets[from] = b
@@ -238,6 +292,7 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 	trimmed := false
 	now := g.now()
 	g.mu.Lock()
+	g.sweepLocked(now)
 	for i, m := range rpc.Publish {
 		if !isConsensusGossipTopic(m.GetTopic()) {
 			if trimmed {
@@ -265,7 +320,7 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 			continue
 		}
 		g.droppedTotal.Add(1)
-		g.dropped[from]++
+		g.noteDropLocked(from)
 		if isOwn {
 			g.ownDropped.Add(1)
 		}
