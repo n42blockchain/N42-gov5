@@ -7,7 +7,8 @@
 // TestFloorEntryPinDecoderSource checks the copy against `git show
 // 3fc75ccb` and that the helpers it calls (codec.go, join_cert.go,
 // readLenPrefixed) are unchanged since the pin, when that commit is in the
-// local repository.
+// local repository; with N42_REQUIRE_PIN_SOURCE=1 (CI) it fails instead
+// of skipping.
 
 package hotstuff
 
@@ -174,18 +175,93 @@ func pinFuncSource(t *testing.T, src []byte, name, as string) string {
 	return ""
 }
 
+// pinUnavailable skips, or fails under N42_REQUIRE_PIN_SOURCE=1.
+func pinUnavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("N42_REQUIRE_PIN_SOURCE") == "1" {
+		t.Fatalf(format+" (N42_REQUIRE_PIN_SOURCE=1)", args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func pinShow(t *testing.T, path string) []byte {
 	t.Helper()
 	out, err := exec.Command("git", "show", pinCommit+":internal/consensus/hotstuff/"+path).Output()
 	if err != nil {
-		t.Skipf("pin %s not available here (%v): the copy is not re-checked", pinCommit, err)
+		pinUnavailable(t, "pin %s not available here (%v): the copy is not re-checked", pinCommit, err)
+	}
+	return out
+}
+
+// pinConstValues evaluates the top-level constants and []byte("...")
+// variables named in names from src: integer sums of literals, or the
+// string of a []byte conversion. Anything else fails the test.
+func pinConstValues(t *testing.T, src []byte, names ...string) map[string]string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "pin.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	var eval func(ast.Expr) (int64, bool)
+	eval = func(x ast.Expr) (int64, bool) {
+		switch x := x.(type) {
+		case *ast.BasicLit:
+			var v int64
+			_, err := fmt.Sscan(x.Value, &v)
+			return v, x.Kind == token.INT && err == nil
+		case *ast.BinaryExpr:
+			a, ok1 := eval(x.X)
+			b, ok2 := eval(x.Y)
+			return a + b, ok1 && ok2 && x.Op == token.ADD
+		case *ast.ParenExpr:
+			return eval(x.X)
+		}
+		return 0, false
+	}
+	out := map[string]string{}
+	for _, d := range f.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, sp := range g.Specs {
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, id := range vs.Names {
+				if !want[id.Name] || i >= len(vs.Values) {
+					continue
+				}
+				if c, ok := vs.Values[i].(*ast.CallExpr); ok && len(c.Args) == 1 {
+					if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						out[id.Name] = lit.Value
+						continue
+					}
+				}
+				v, ok := eval(vs.Values[i])
+				if !ok {
+					t.Fatalf("pin %s: cannot evaluate %s", pinCommit, id.Name)
+				}
+				out[id.Name] = fmt.Sprint(v)
+			}
+		}
+	}
+	for _, n := range names {
+		if _, ok := out[n]; !ok {
+			t.Fatalf("pin %s does not define %s", pinCommit, n)
+		}
 	}
 	return out
 }
 
 func TestFloorEntryPinDecoderSource(t *testing.T) {
 	if err := exec.Command("git", "cat-file", "-e", pinCommit+"^{commit}").Run(); err != nil {
-		t.Skipf("pin %s not in this repository: %v", pinCommit, err)
+		pinUnavailable(t, "pin %s not in this repository: %v", pinCommit, err)
 	}
 	read := func(path string) []byte {
 		b, err := os.ReadFile(path)
@@ -208,12 +284,14 @@ func TestFloorEntryPinDecoderSource(t *testing.T) {
 			t.Fatalf("%s changed since the pin: the QC/TC/JC decoders the copy calls may differ", f)
 		}
 	}
-	for _, c := range []string{"consensusStateMagicV2", "consensusStateHeaderV2", "sealReservationLen"} {
-		if !bytes.Contains(pinPersist, []byte(fmt.Sprintf("%s = ", c))) {
-			t.Fatalf("%s not defined in the pin", c)
-		}
+	pin := pinConstValues(t, pinPersist, "consensusStateMagicV2", "consensusStateHeaderV2", "sealReservationLen")
+	if got := pin["consensusStateMagicV2"]; got != fmt.Sprintf("%q", consensusStateMagicV2) {
+		t.Fatalf("record magic: pin %s, now %q", got, consensusStateMagicV2)
 	}
-	if consensusStateHeaderV2 != 8+8+4+8+32+8+32 || sealReservationLen != 8+32 || string(consensusStateMagicV2) != "N42HSSv2" {
-		t.Fatal("record constants changed since the pin")
+	if got := pin["consensusStateHeaderV2"]; got != fmt.Sprint(consensusStateHeaderV2) {
+		t.Fatalf("record header: pin %s, now %d", got, consensusStateHeaderV2)
+	}
+	if got := pin["sealReservationLen"]; got != fmt.Sprint(sealReservationLen) {
+		t.Fatalf("seal reservation: pin %s, now %d", got, sealReservationLen)
 	}
 }
