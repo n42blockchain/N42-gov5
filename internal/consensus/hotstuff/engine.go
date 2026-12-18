@@ -336,6 +336,10 @@ type ConsensusEngine struct {
 	// view, never leads it, so a message it calls stale is stale. Zero means
 	// unknown.
 	viewHint atomic.Uint64
+	// committedHint mirrors roundState's last committed view for the
+	// gossip guard's stale floor (third review NB2); raised and lowered
+	// with it by noteCommittedHint, under e.mu. Zero means none.
+	committedHint atomic.Uint64
 	// viewCertObs is the view_cert client (TC gap rule R3), told of every
 	// own Timeout and every view entered. Set once before the engine runs;
 	// called under e.mu, so it must not block or take e.mu.
@@ -1578,6 +1582,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 		committedQC = cur.Clone()
 	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
+	e.noteCommittedHint()
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	// AM48 5a': the vote watermarks held in memory survive the new round
 	// state; RestoreVoteCommitments then only raises them.
@@ -3014,4 +3019,10 @@ func (e *ConsensusEngine) verifyEmbeddedQC(qc *QuorumCertificate) error {
 		return nil
 	}
 	return e.verifyQCAnyDomainWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers)))
+}
+
+// noteCommittedHint copies the last committed view to committedHint for the
+// gossip guard. Caller holds e.mu.
+func (e *ConsensusEngine) noteCommittedHint() {
+	e.committedHint.Store(uint64(e.roundState.LastCommittedQC().View))
 }

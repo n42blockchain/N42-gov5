@@ -865,3 +865,54 @@ func TestGossipGuardRejectsUnchangedAddsIgnoreOnly(t *testing.T) {
 		t.Fatalf("duplicate root: %v, want ignore", r)
 	}
 }
+
+// Third review NB2: with the guard on, a replayed genuine Decide or NewView
+// below the committed floor (committed view minus lateVoteWindow) is
+// Ignored, not handed to the engine, and creates no key; at or above the
+// floor it is forwarded as before.
+func TestGossipGuardStaleDecideNewViewReplay(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const current = ViewNumber(100)
+	e.viewHint.Store(uint64(current))
+	e.committedHint.Store(uint64(current - 1))
+	floor := staleFloor(current - 1)
+	if floor != current-1-lateVoteWindow {
+		t.Fatalf("floor %d", floor)
+	}
+	decide := func(v ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: floodBlock(v), CommitQC: k.commitQC(v)}}
+	}
+	newView := func(v ViewNumber) *ConsensusMsg {
+		leader := int(v % floodByz)
+		return &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k.tc(v-1, k.voteQC(v-2)),
+			Leader: ValidatorIndex(leader), Signature: k.sign(leader, e.newViewSigningMessage(v))}}
+	}
+	for _, v := range []ViewNumber{10, 50, floor - 1} {
+		for _, m := range []*ConsensusMsg{decide(v), newView(v)} {
+			if r := val(ctx, "byz", guardMsg(t, m, "byz")); r != pubsub.ValidationIgnore {
+				t.Fatalf("replayed %v at view %d (floor %d): %v, want ignore", m.Type, v, floor, r)
+			}
+			select {
+			case <-late:
+				t.Fatalf("replayed %v at view %d handed to the engine", m.Type, v)
+			default:
+			}
+		}
+	}
+	s.guard.mu.Lock()
+	n := len(s.guard.forwarded)
+	s.guard.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d keys created by replays", n)
+	}
+	if st := s.guard.stats(); st.Stale != 6 || st.BLSVerified != 0 {
+		t.Fatalf("stats %+v, want 6 stale and no verification", st)
+	}
+	// At the floor and in the current window: forwarded.
+	for _, m := range []*ConsensusMsg{decide(floor), decide(current - 1), newView(current)} {
+		if r := val(ctx, "relay", guardMsg(t, m, "relay")); r != pubsub.ValidationAccept {
+			t.Fatalf("%v at view %d: %v, want accept", m.Type, messageView(*m), r)
+		}
+	}
+}

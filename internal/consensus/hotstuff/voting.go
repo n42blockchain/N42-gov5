@@ -613,6 +613,7 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 	log.Info("block committed!", "view", view, "blockHash", blockHash)
 
 	e.roundState.Commit(commitQC.Clone())
+	e.noteCommittedHint()
 
 	// Broadcast Decide.
 	decide := &Decide{

@@ -182,6 +182,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	e.roundState.UpdateLockedQC(qc)
 	if src.decide {
 		e.roundState.Commit(qc.Clone())
+		e.noteCommittedHint()
 	}
 	if src.qcEntry {
 		// V14-1: the view is entered by this QC; journalEntryAhead writes it

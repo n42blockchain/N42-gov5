@@ -310,6 +310,7 @@ type gossipGuard struct {
 	badCert      atomic.Uint64
 	dupKey       atomic.Uint64 // copies of a known (key, root) not re-forwarded
 	farFuture    atomic.Uint64
+	stale        atomic.Uint64 // Decide / NewView below the committed floor, dropped (NB2)
 	unknownSet   atomic.Uint64
 	localHandoff atomic.Uint64 // handed to the engine via the late path
 	lateFull     atomic.Uint64 // local hand-off queue full, dropped
@@ -348,6 +349,7 @@ func (g *gossipGuard) handOff(lg lateGossip) {
 type gossipGuardStats struct {
 	Validated, BLSVerified, Forward, SecondRoot, ExtraRoot, Reforward, OwnCopy, LocalDeliver uint64
 	BadSig, BadCert, DupKey, FarFuture, UnknownSet, LocalHandoff, LateFull                   uint64
+	Stale                                                                                    uint64
 	ValidateTime, BLSTime, CertTime                                                          time.Duration
 }
 
@@ -358,6 +360,7 @@ func (g *gossipGuard) stats() gossipGuardStats {
 		OwnCopy: g.ownCopy.Load(), LocalDeliver: g.localDeliver.Load(),
 		BadSig: g.badSig.Load(), BadCert: g.badCert.Load(), DupKey: g.dupKey.Load(), FarFuture: g.farFuture.Load(),
 		UnknownSet: g.unknownSet.Load(), LocalHandoff: g.localHandoff.Load(), LateFull: g.lateFull.Load(),
+		Stale:        g.stale.Load(),
 		ValidateTime: time.Duration(g.validateNs.Load()), BLSTime: time.Duration(g.blsNs.Load()),
 		CertTime: time.Duration(g.certNs.Load()),
 	}
@@ -563,6 +566,27 @@ func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet
 
 // errCertOnlyBinding: a certificate-only message whose certificate is not
 // bound to it.
+// staleFloor is the lowest view a Decide or NewView may carry to be
+// forwarded: the node's committed view minus the late window already used
+// for votes (lateVoteWindow); 0 (no floor) while the committed view is at
+// most the window.
+func staleFloor(committed ViewNumber) ViewNumber {
+	if committed <= lateVoteWindow {
+		return 0
+	}
+	return committed - lateVoteWindow
+}
+
+// belowCommittedFloor reports a Decide or NewView whose view is below
+// staleFloor(committed) (third review NB2). Other types have their own age
+// rule (classifyGossipAge) before the guard.
+func belowCommittedFloor(msg *ConsensusMsg, committed ViewNumber) bool {
+	if msg.Type != MsgDecide && msg.Type != MsgNewView {
+		return false
+	}
+	return messageView(*msg) < staleFloor(committed)
+}
+
 var errCertOnlyBinding = errors.New("hotstuff: certificate-only message not bound to its certificate")
 
 // certOnlyBinding checks that a certificate-only message (PrepareQCMsg,
@@ -624,6 +648,13 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	if err := certOnlyBinding(msg); err != nil {
 		// Amendment 2 point A: never forwarded, takes no root slot.
 		g.badCert.Add(1)
+		return guardDrop, false
+	}
+	if belowCommittedFloor(msg, ViewNumber(ce.committedHint.Load())) {
+		// Third review NB2: an old Decide or NewView (a replay) is not
+		// forwarded and creates no key. Not handed to the engine either:
+		// it has committed past it, so it is of no use there.
+		g.stale.Add(1)
 		return guardDrop, false
 	}
 	if view > current+guardForwardAhead {
