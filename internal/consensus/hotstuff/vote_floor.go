@@ -164,6 +164,7 @@ func (e *ConsensusEngine) RestoreVoteFloor(floor ViewNumber, pending bool) {
 	if floor > e.voteFloor {
 		e.voteFloor = floor
 	}
+	e.journalFloor = max(e.journalFloor, floor)
 	if e.voteFloor > 0 {
 		e.floorPending = false
 		return
