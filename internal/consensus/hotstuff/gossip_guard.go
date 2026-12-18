@@ -953,6 +953,17 @@ func (g *gossipGuard) stallNewView(ce *ConsensusEngine, msg *ConsensusMsg) (guar
 		g.badSig.Add(1)
 		return guardDrop, false
 	}
+	// Seventh review S1: the TC must be a real one for the view this
+	// NewView succeeds, as processNewView requires on the forward path.
+	// verifyCarriedCerts treats a view-0 TC as absent and would then skip
+	// its HighQC, which the engine's late path (adoptLateNewViewQC)
+	// verifies under e.mu. viewAfterTC reads only chain rules fixed before
+	// the engine starts, so it is safe off the lock.
+	tcv := nv.TimeoutCert.View
+	if tcv == 0 || !certViewValid(tcv) || ce.viewAfterTC(tcv) != nv.View {
+		g.badCert.Add(1)
+		return guardDrop, false
+	}
 	if ok, verified := g.signerSig(ce, msg); !ok || !verified {
 		if !ok {
 			return guardDrop, false
@@ -961,6 +972,17 @@ func (g *gossipGuard) stallNewView(ce *ConsensusEngine, msg *ConsensusMsg) (guar
 	}
 	t1 := time.Now()
 	err := verifyCarriedCerts(ce, msg, vs)
+	if err == nil {
+		// The HighQC explicitly (it is what the engine's late path
+		// adopts): a view-0 HighQC must be the genesis QC, any other is
+		// verified (certificate cache; a repeat of the check above).
+		err = strictHighQCError(&nv.TimeoutCert.HighQC, func(q *QuorumCertificate) error {
+			if !certViewValid(q.View) {
+				return errors.New(errCertViewOverflow)
+			}
+			return ce.verifyQCAnyDomainWithSet(q, vs)
+		})
+	}
 	g.certNs.Add(int64(time.Since(t1)))
 	if err != nil {
 		g.badCert.Add(1)

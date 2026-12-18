@@ -1115,7 +1115,15 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	nonLeader := newView(sv)
 	nonLeader.Payload.(*NewViewMsg).Leader = ValidatorIndex(other)
 	nonLeader.Payload.(*NewViewMsg).Signature = k.sign(other, e.newViewSigningMessage(sv))
-	for name, m := range map[string]*ConsensusMsg{"forged signature": forged, "forged HighQC": rewrapped, "non-leader": nonLeader} {
+	// Seventh review S1: a genuine NewView re-wrapped around a view-0 TC
+	// (treated as absent by verifyCarriedCerts) carrying a forged HighQC;
+	// and one whose real TC is for another view.
+	tc0 := newView(sv)
+	tc0.Payload.(*NewViewMsg).TimeoutCert = TimeoutCertificate{View: 0, HighQC: badHigh}
+	wrongTC := newView(sv)
+	wrongTC.Payload.(*NewViewMsg).TimeoutCert = k.tc(sv-2, k.voteQC(committed))
+	for name, m := range map[string]*ConsensusMsg{"forged signature": forged, "forged HighQC": rewrapped, "non-leader": nonLeader,
+		"view-0 TC, forged HighQC": tc0, "TC for another view": wrongTC} {
 		if r := val(ctx, "byz", guardMsg(t, m, "byz")); r != pubsub.ValidationIgnore {
 			t.Fatalf("%s stall NewView: %v, want ignore", name, r)
 		}
