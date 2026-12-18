@@ -63,6 +63,9 @@ type Service struct {
 	// allowlistState: the Profile-1 validator connection allowlist
 	// (allowlist.go); off until SetConnectionAllowlist.
 	allowlistState
+	// gossipGuard is the consensus gossip guard (consensus_gossip_guard.go);
+	// nil unless cfg.ConsensusGossipGuard.
+	gossipGuard *ConsensusGossipGuard
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map

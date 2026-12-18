@@ -270,8 +270,18 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 		pubsub.WithMaxMessageSize(int(GossipMaxSize())),
 		pubsub.WithValidateQueueSize(pubsubQueueSize),
 		pubsub.WithSeenMessagesTTL(seenMessagesTTL),
-		pubsub.WithGossipSubParams(pubsubGossipParam()),
+		pubsub.WithGossipSubParams(s.gossipParams()),
 		pubsub.WithRawTracer(gossipTracer{host: s.host}),
+	}
+	// Consensus gossip guard (consensus_gossip_guard.go), off by default:
+	// (a) the per-peer consensus budget, before any seen mark. With the
+	// guard off this list is unchanged.
+	if s.gossipGuard != nil {
+		opts = append(opts, pubsub.WithAppSpecificRpcInspector(s.gossipGuard.Inspect))
+		cfg := s.gossipGuard.Config()
+		log.Info("Consensus gossip guard on", "relayBudget", cfg.Budget, "relayWindow", cfg.Window,
+			"ownBudget", cfg.OwnBudget, "ownWindow", cfg.OwnWindow,
+			"idontwantThreshold", s.gossipParams().IDontWantMessageThreshold)
 	}
 	// Peer scoring defends against peers this node did not choose. With
 	// discovery off the peer set is exactly the explicit --p2p.peer list, so
@@ -289,6 +299,17 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 		log.Info("Peer scoring disabled: discovery is off, so the peer set is the configured list")
 	}
 	return opts
+}
+
+// gossipParams is pubsubGossipParam with, when the consensus gossip guard is
+// on, (c): IDONTWANT only above the gossip wire cap. With the guard off it is
+// pubsubGossipParam unchanged.
+func (s *Service) gossipParams() pubsub.GossipSubParams {
+	p := pubsubGossipParam()
+	if s.gossipGuard != nil {
+		p = consensusGossipGuardParams(p)
+	}
+	return p
 }
 
 func pubsubGossipParam() pubsub.GossipSubParams {
