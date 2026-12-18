@@ -10,15 +10,14 @@ package hotstuff
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/params"
 )
 
 var feRule = EnterRule{Tenure: feTenure, EpochLength: feEpoch, Rotate: true}
@@ -136,18 +135,20 @@ func TestFloorEntryEpochSets(t *testing.T) {
 		t.Fatalf("refused entry moved the epoch to %d", em.CurrentEpoch())
 	}
 
-	// Not fixed, E in the current epoch, a set change staged: refused.
-	em = NewEpochManagerWithLength(setup.vs, feEpoch)
+	// Epochs of 1000 views, so a cutover-size gap (>= FloorEntryMinGap)
+	// fits in the current epoch. A set change staged: refused.
+	const long, inEpoch = 1000, ViewNumber(400)
+	em = NewEpochManagerWithLength(setup.vs, long)
 	em.StageNextEpoch(other.validators, other.f)
-	e = feEngine(t, setup, em, view, 160, FloorEntryDirect, false)
+	e = feEngine(t, setup, em, view, inEpoch, FloorEntryDirect, false)
 	if _, _, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryEpoch) || e.CurrentView() != view {
 		t.Fatalf("staged change: err %v view %d", err, e.CurrentView())
 	}
 
 	// Not fixed, same epoch, nothing staged: entered.
-	em = NewEpochManagerWithLength(setup.vs, feEpoch)
-	e = feEngine(t, setup, em, view, 160, FloorEntryDirect, false)
-	if _, to, err := e.EnterOperatorFloor(); err != nil || to != 160 {
+	em = NewEpochManagerWithLength(setup.vs, long)
+	e = feEngine(t, setup, em, view, inEpoch, FloorEntryDirect, false)
+	if _, to, err := e.EnterOperatorFloor(); err != nil || to != inEpoch {
 		t.Fatalf("same epoch: entered %d err %v", to, err)
 	}
 
@@ -168,26 +169,28 @@ func TestFloorEntryEpochSets(t *testing.T) {
 	}
 }
 
+// feFixedEM is a fixed-set epoch manager of setup (profile 1).
+func feFixedEM(setup *testSetup) *EpochManager {
+	em := NewEpochManagerWithLength(setup.vs, feEpoch)
+	em.SetFixedSet()
+	return em
+}
+
 // Point (4): only the operator knob of this start enters. A journalled
 // floor, a V14-1 floor and peers' Timeouts never do.
 func TestFloorEntryOperatorOnly(t *testing.T) {
 	setup := newTestSetup(t, 7)
-	newEM := func() *EpochManager {
-		em := NewEpochManagerWithLength(setup.vs, feEpoch)
-		em.SetFixedSet()
-		return em
-	}
 	const view, F = ViewNumber(30), ViewNumber(1008)
 
 	// A journalled floor.
-	e := feEngine(t, setup, newEM(), view, 0, FloorEntryDirect, true)
+	e := feEngine(t, setup, feFixedEM(setup), view, 0, FloorEntryDirect, true)
 	e.RestoreVoteFloor(F, false)
 	if _, to, err := e.EnterOperatorFloor(); err != nil || to != view {
 		t.Fatalf("journalled floor entered %d (err %v)", to, err)
 	}
 
 	// A V14-1 view-report floor.
-	e = feEngine(t, setup, newEM(), view, 0, FloorEntryDirect, true)
+	e = feEngine(t, setup, feFixedEM(setup), view, 0, FloorEntryDirect, true)
 	j := &dbVoteJournal{db: memdb.NewTestDB(t)}
 	e.SetVoteJournal(j)
 	e.StartNoJournalAbstain()
@@ -198,92 +201,204 @@ func TestFloorEntryOperatorOnly(t *testing.T) {
 		t.Fatalf("view-report floor entered %d (err %v)", to, err)
 	}
 
-	// Peers' Timeouts at the far view (f + 1 = 3 senders) move nothing.
-	for i := 1; i <= 3; i++ {
-		tm := &TimeoutMessage{View: F, HighQC: GenesisQC(), Sender: ValidatorIndex(i),
-			Signature: setup.keys[i].Sign(e.timeoutSigningMessage(F)).Marshal()}
-		_ = p1Deliver(e, MsgTimeout, tm)
-	}
-	if e.CurrentView() != view {
-		t.Fatalf("peer Timeouts at %d moved the node to %d", F, e.CurrentView())
-	}
-
 	// Through the service: a floor journalled by an earlier operator start
-	// (switch off) does not enter on a start without the knob; the knob
-	// in this start does.
+	// (switch off) does not enter on a start without the knob; a higher
+	// knob in this start does.
 	db := memdb.NewTestDB(t)
-	start := func(floor *uint64, mode FloorEntryMode) *ConsensusEngine {
+	start := func(floor *uint64, mode FloorEntryMode) (*ConsensusEngine, error) {
 		e, _, s := feMember(t, setup, 0, db, floor, mode)
-		if err := s.recoverState(); err != nil {
-			t.Fatal(err)
-		}
+		err := s.recoverState()
 		e.SetVoteJournal(s)
-		return e
+		return e, err
 	}
-	f := uint64(F)
-	if e := start(&f, FloorEntryOff); e.CurrentView() >= F || feFloor(e) != F {
-		t.Fatalf("switch off: view %d floor %d", e.CurrentView(), feFloor(e))
+	f0, f := uint64(500), uint64(F)
+	if e, err := start(&f0, FloorEntryOff); err != nil || e.CurrentView() >= ViewNumber(f0) || feFloor(e) != ViewNumber(f0) {
+		t.Fatalf("switch off: view %d floor %d err %v", e.CurrentView(), feFloor(e), err)
 	}
-	if e := start(nil, FloorEntryDirect); e.CurrentView() >= F {
-		t.Fatalf("journalled floor without the knob entered: view %d", e.CurrentView())
+	if e, err := start(nil, FloorEntryDirect); err != nil || e.CurrentView() >= ViewNumber(f0) {
+		t.Fatalf("journalled floor without the knob entered: view %d err %v", e.CurrentView(), err)
 	}
-	if e := start(&f, FloorEntryDirect); e.CurrentView() != F {
-		t.Fatalf("operator knob did not enter: view %d", e.CurrentView())
+	if e, err := start(&f, FloorEntryDirect); err != nil || e.CurrentView() != F {
+		t.Fatalf("operator knob did not enter: view %d err %v", e.CurrentView(), err)
 	}
 }
 
-// The fallback: below the floor the timer is the base, whatever c is;
-// at and above it the back-off applies again; the switch off backs off.
+// N4: peers' Timeouts inside the 50-view window move a node with the
+// switch on and an operator floor only through the ordinary weak-sync
+// join (f + 1 senders, with a JC), to their view, never to E; f senders
+// move nothing.
+func TestFloorEntryPeerTimeoutsInWindow(t *testing.T) {
+	setup := newTestSetup(t, 7) // f = 2
+	const view, F, peerView = ViewNumber(30), ViewNumber(1008), ViewNumber(60)
+	e := feEngine(t, setup, feFixedEM(setup), view, F, FloorEntryDirect, true)
+	send := func(i int) {
+		tm := &TimeoutMessage{View: peerView, HighQC: GenesisQC(), Sender: ValidatorIndex(i),
+			Signature: setup.keys[i].Sign(e.timeoutSigningMessage(peerView)).Marshal()}
+		if err := p1Deliver(e, MsgTimeout, tm); err != nil {
+			t.Fatalf("deliver Timeout of %d: %v", i, err)
+		}
+	}
+	send(1)
+	send(2)
+	if got := e.CurrentView(); got != view {
+		t.Fatalf("f peer Timeouts moved the node to %d", got)
+	}
+	send(3)
+	if got := e.CurrentView(); got != peerView {
+		t.Fatalf("f + 1 peer Timeouts at %d: node at %d, want the ordinary join to %d (not E = %d)", peerView, got, peerView, F)
+	}
+	if floor := feFloor(e); floor != F {
+		t.Fatalf("floor %d after the join, want the operator floor %d", floor, F)
+	}
+	// The join started the engine: a direct entry is now refused.
+	if _, _, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryStarted) {
+		t.Fatalf("entry after events: %v, want ErrFloorEntryStarted", err)
+	}
+}
+
+// S1 / N1: the three structural refusals of a direct entry, each failing
+// the start (service) or returned by the engine, with nothing moved.
+func TestFloorEntryRefusals(t *testing.T) {
+	setup := newTestSetup(t, 7)
+
+	// One-shot: the journal already holds a floor >= F.
+	db := memdb.NewTestDB(t)
+	start := func(floor uint64, mode FloorEntryMode) (*ConsensusEngine, error) {
+		e, _, s := feMember(t, setup, 0, db, &floor, mode)
+		err := s.recoverState()
+		e.SetVoteJournal(s)
+		return e, err
+	}
+	if e, err := start(1008, FloorEntryDirect); err != nil || e.CurrentView() != 1008 {
+		t.Fatalf("first entry: view %d err %v", e.CurrentView(), err)
+	}
+	if _, err := start(1008, FloorEntryDirect); !errors.Is(err, ErrFloorEntryRepeat) {
+		t.Fatalf("second start with the same F: %v, want ErrFloorEntryRepeat", err)
+	}
+	if _, err := start(1000, FloorEntryDirect); !errors.Is(err, ErrFloorEntryRepeat) {
+		t.Fatalf("second start with a lower F: %v, want ErrFloorEntryRepeat", err)
+	}
+	db2 := memdb.NewTestDB(t)
+	e, _, s := feMember(t, setup, 0, db2, new(uint64), FloorEntryOff)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	e, _, s = feMember(t, setup, 0, db2, func() *uint64 { v := uint64(504); return &v }(), FloorEntryOff)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	// Switch off: the floor reaches the journal with the first record the
+	// node writes (its first Timeout).
+	e.SetVoteJournal(s)
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	if st := loadState(t, db2); st.VoteFloor != 504 {
+		t.Fatalf("journal floor %d, want 504", st.VoteFloor)
+	}
+	e, _, s = feMember(t, setup, 0, db2, func() *uint64 { v := uint64(504); return &v }(), FloorEntryDirect)
+	if err := s.recoverState(); !errors.Is(err, ErrFloorEntryRepeat) || e.CurrentView() >= 504 {
+		t.Fatalf("direct after an off start with the same F: %v view %d", err, e.CurrentView())
+	}
+
+	// Gap: E - view < FloorEntryMinGap (an R5-size floor, ~20 views up).
+	for _, c := range []struct{ view, floor ViewNumber }{
+		{1000, 1024}, // R5: network + ~20
+		{1000, 1192}, // E - view = 192 < 200
+		{1000, 1000}, // at the view
+	} {
+		e := feEngine(t, setup, feFixedEM(setup), c.view, c.floor, FloorEntryDirect, true)
+		if _, to, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryGap) || to != c.view {
+			t.Fatalf("view %d floor %d: to %d err %v, want ErrFloorEntryGap", c.view, c.floor, to, err)
+		}
+	}
+	if e := feEngine(t, setup, feFixedEM(setup), 1000, 1200, FloorEntryDirect, true); func() error {
+		_, _, err := e.EnterOperatorFloor()
+		return err
+	}() != nil {
+		t.Fatal("E - view = 200 refused")
+	}
+
+	// Not started: once the engine handled an event the entry is refused.
+	e = feEngine(t, setup, feFixedEM(setup), 30, 1008, FloorEntryDirect, true)
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	if _, to, err := e.EnterOperatorFloor(); !errors.Is(err, ErrFloorEntryStarted) || to != 30 {
+		t.Fatalf("after a timer expiry: to %d err %v, want ErrFloorEntryStarted", to, err)
+	}
+}
+
+// S2: the fallback on the production arm paths. A view entered through
+// advanceToView arms resetPacemakerOnEntry -> armAnchored (AM46a, with the
+// slot anchor wired): at or below the operator floor the timeout term is
+// the base whatever c is; above it the back-off returns; with the switch
+// off it backs off. rearmBase (after the node's own Timeout) is the base
+// in every mode.
 func TestFloorEntryFixedBaseTimer(t *testing.T) {
 	setup := newTestSetup(t, 7) // g = min(f + 1, 3) = 3
-	arm := func(mode FloorEntryMode, view ViewNumber) time.Duration {
-		em := NewEpochManagerWithLength(setup.vs, feEpoch)
-		em.SetFixedSet()
-		e := feEngine(t, setup, em, view, 100, mode, false)
+	const (
+		F          = ViewNumber(100)
+		intervalMs = 8000
+		genesis    = 1_700_000_000 // s
+	)
+	entry := time.UnixMilli(genesis*1000 + 123_456_789)
+	arm := func(mode FloorEntryMode, view ViewNumber) (time.Time, time.Time) {
+		em := feFixedEM(setup)
+		e := feEngine(t, setup, em, view-1, F, mode, true)
+		e.SetProfile1ViewTimer(genesis, intervalMs, nil)
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		e.roundState.consecutiveTimeouts = 9 // 2^(9/3) = 8 x base
-		e.resetPacemaker(view)
-		return e.pacemaker.Remaining()
+		e.p1Timer.now = func() time.Time { return entry }
+		e.roundState.SetConsecutiveTimeouts(9) // 2^(9/3) = 8 x base
+		if err := e.advanceToView(view); err != nil {
+			t.Fatal(err)
+		}
+		onEntry := e.pacemaker.Deadline()
+		e.rearmBase(view)
+		return onEntry, e.pacemaker.Deadline()
 	}
-	within := func(d, want time.Duration) bool { return d <= want && d > want-200*time.Millisecond }
-	if d := arm(FloorEntryFixedBase, 50); !within(d, time.Second) {
-		t.Fatalf("fixed-base below the floor: %v, want the base 1s", d)
+	want := func(c uint32) time.Time {
+		p := NewPacemaker(1000, 10000)
+		p.SetCommitteeSize(7)
+		tMs := uint64(p.TimeoutDuration(c).Milliseconds())
+		anchor := params.Profile1ViewAnchorMs(genesis, intervalMs, 0, uint64(entry.UnixMilli()))
+		d, _, _ := params.Profile1AM46aDeadlineMs(uint64(entry.UnixMilli()), anchor, tMs, intervalMs, 1000)
+		return time.UnixMilli(int64(d))
 	}
-	if d := arm(FloorEntryFixedBase, 150); !within(d, 8*time.Second) {
-		t.Fatalf("fixed-base above the floor: %v, want 8s", d)
+	for _, c := range []struct {
+		mode FloorEntryMode
+		view ViewNumber
+		c    uint32
+	}{
+		{FloorEntryFixedBase, 50, 0},
+		{FloorEntryFixedBase, F, 0}, // the last walk view: still the base
+		{FloorEntryFixedBase, F + 1, 9},
+		{FloorEntryOff, 50, 9},
+	} {
+		onEntry, rearm := arm(c.mode, c.view)
+		if w := want(c.c); !onEntry.Equal(w) {
+			t.Fatalf("%v view %d: entry arm %v, want the AM46a deadline with c = %d (%v)", c.mode, c.view, onEntry, c.c, w)
+		}
+		if d := time.Until(rearm); d > time.Second || d < time.Second-200*time.Millisecond {
+			t.Fatalf("%v view %d: rearmBase %v from now, want the base 1s", c.mode, c.view, d)
+		}
 	}
-	if d := arm(FloorEntryOff, 50); !within(d, 8*time.Second) {
-		t.Fatalf("switch off below the floor: %v, want 8s", d)
+	// A journalled floor alone does not switch the back-off off.
+	e := feEngine(t, setup, feFixedEM(setup), 49, 0, FloorEntryFixedBase, true)
+	e.RestoreVoteFloor(F, false)
+	e.mu.Lock()
+	e.roundState.SetConsecutiveTimeouts(9)
+	got := e.timerTimeouts(50)
+	e.mu.Unlock()
+	if got != 9 {
+		t.Fatalf("journalled floor only: timer c %d, want 9 (back-off kept)", got)
 	}
-}
-
-// pinDecodeViewFloor reads view and vote floor from a record exactly as
-// the pin 3fc75ccb's decodeConsensusStateV2 does (magic, fixed header, two
-// length-prefixed QCs, highest_timeout_view, vote_floor + flags); the
-// fields after them are not needed for these two.
-func pinDecodeViewFloor(t *testing.T, val []byte) (view, floor ViewNumber) {
-	t.Helper()
-	if !bytes.HasPrefix(val, []byte("N42HSSv2")) || len(val) < consensusStateHeaderV2+8 {
-		t.Fatalf("not a v2 record (%d bytes)", len(val))
-	}
-	view = binary.LittleEndian.Uint64(val[8:])
-	pos := consensusStateHeaderV2
-	for range 2 { // locked_qc, committed_qc
-		n := int(binary.LittleEndian.Uint32(val[pos:]))
-		pos += 4 + n
-	}
-	pos += 8 // highest_timeout_view
-	if len(val)-pos < 9 {
-		t.Fatalf("record has no vote_floor field")
-	}
-	return view, binary.LittleEndian.Uint64(val[pos:])
 }
 
 // (A): the record a floor entry leaves carries the entered view and the
-// floor in the fields the pin reads (View, VoteFloor); no new field. With
-// FLOOR_ENTRY_PIN_RECORD set, the raw record is written there for the
-// pin's own decoder.
+// floor in the fields the pin reads (View, VoteFloor); no new field. It is
+// decoded with the pin's own decoder (floor_entry_pin_decoder_test.go).
 func TestFloorEntryRecordPinLayout(t *testing.T) {
 	setup := newTestSetup(t, 7)
 	db := memdb.NewTestDB(t)
@@ -303,18 +418,13 @@ func TestFloorEntryRecordPinLayout(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	view, floor := pinDecodeViewFloor(t, raw)
-	if view < E || floor < F {
-		t.Fatalf("pin layout: view %d floor %d, want >= %d / >= %d", view, floor, E, F)
+	pin := pinDecode(t, raw)
+	if pin.View != E || pin.VoteFloor != E || pin.VoteFloorPending {
+		t.Fatalf("pin decoder: view %d floor %d pending %v, want %d / %d", pin.View, pin.VoteFloor, pin.VoteFloorPending, E, E)
 	}
 	st := loadState(t, db)
-	if st.View != view || st.VoteFloor != floor || st.VoteFloorPending || st.ConsecutiveTimeouts != 0 {
+	if st.View != pin.View || st.VoteFloor != pin.VoteFloor || st.VoteFloorPending || st.ConsecutiveTimeouts != 0 {
 		t.Fatalf("current decoder: %+v", st)
-	}
-	if p := os.Getenv("FLOOR_ENTRY_PIN_RECORD"); p != "" {
-		if err := os.WriteFile(p, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -334,23 +444,19 @@ func TestFloorEntryLogsOneLine(t *testing.T) {
 
 	setup := newTestSetup(t, 7)
 	db := memdb.NewTestDB(t)
-	start := func(floor uint64, mode FloorEntryMode) {
+	start := func(floor uint64, mode FloorEntryMode) error {
 		e, _, s := feMember(t, setup, 0, db, &floor, mode)
-		if err := s.recoverState(); err != nil {
-			t.Fatal(err)
-		}
+		err := s.recoverState()
 		e.SetVoteJournal(s)
+		return err
 	}
-	start(395, FloorEntryOff)
-	if len(lines) != 0 {
-		t.Fatalf("switch off logged %v", lines)
+	if err := start(0, FloorEntryOff); err != nil || len(lines) != 0 {
+		t.Fatalf("switch off: err %v logged %v", err, lines)
 	}
-	start(395, FloorEntryDirect)
-	if len(lines) != 1 || lines[0] != (line{FloorEntryDirect, 395, 400}) {
-		t.Fatalf("entry logged %v, want one line F 395 E 400 mode direct", lines)
+	if err := start(395, FloorEntryDirect); err != nil || len(lines) != 1 || lines[0] != (line{FloorEntryDirect, 395, 400}) {
+		t.Fatalf("entry: err %v logged %v, want one line F 395 E 400 mode direct", err, lines)
 	}
-	start(395, FloorEntryDirect) // already at E: no second line
-	if len(lines) != 1 {
-		t.Fatalf("restart at E logged again: %v", lines)
+	if err := start(395, FloorEntryDirect); !errors.Is(err, ErrFloorEntryRepeat) || len(lines) != 1 {
+		t.Fatalf("restart at E: err %v, logged %v", err, lines)
 	}
 }
