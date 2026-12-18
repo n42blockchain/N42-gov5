@@ -732,3 +732,24 @@ Fixes on top of f1969aec2 (review `audit-notes/REVIEW-consensus-gossip-guard-f19
   the verified path), `certOnlyBinding` and the H2-v4 Decide check (dropped, never handed off). In the engine a
   view-0 certificate is never verified or adopted (`processEmbeddedTC`, `verifyEmbeddedQC`, `adoptEmbeddedQC`), so
   a copy handed off with one costs no pairing under `e.mu`.
+
+### 14.8 Off-path hand-offs verify carried certificates (coordinator ruling, 2026-12-18)
+
+Every copy handed to the engine off the forwarding path now passes `verifyCarriedCerts` off the engine lock first
+(`offPathCertsOK`: certificate cache, view-0 certificates must be empty) and is dropped if it fails. Forged
+certificates can be unique per copy, so the engine's failure cache does not bound the pairings they would cost
+under `e.mu`. The paths:
+- stale votes and commit votes (late window) and far-ahead ones inside the future window: signature (review S6),
+  then the carried HighTC;
+- far-ahead Proposals (JustifyQC, PrepareQC), Timeouts (HighQC, HighTC) and NewViews (TimeoutCert and its HighQC)
+  inside the future window: carried certificates only; a copy that passes is still delivered locally without a
+  signature check, as before;
+- NewViews below the F2 floor (14.6, 14.7) and far-ahead Decide/PrepareQC (unchanged) already did.
+
+With no known validator set nothing can be verified and the copy goes on as without the guard (as on the main
+path, counted as `UnknownSet`). Test: `TestGossipGuardOffPathCarriedCerts`, one forged and one genuine copy per
+hand-off kind.
+
+Not changed: the bad-certificate local delivery of ruling section 4 (`badCertLocalOrDrop`) still hands a copy whose
+signature verified but whose certificate failed to the engine, bounded per key (`guardMaxBadCertLocal` relayed
+copies, and the signer's own copy once per distinct carried certificate, within its own-lane budget).
