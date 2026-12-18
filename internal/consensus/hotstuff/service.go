@@ -3155,11 +3155,22 @@ func (s *Service) SetFloorEntryMode(m FloorEntryMode) { s.floorEntryMode = m }
 // to the main store before anything is signed (seedVoteStore copies them
 // into a separate vote store right after recovery). A floor from the
 // journal alone, or from V14-1 view reports, never enters: only the
-// operator knob does.
-func (s *Service) applyFloorEntry(ce *ConsensusEngine) error {
+// operator knob does. A start without a consensus record that is not a
+// CP1 snapshot start is refused (ErrFloorEntryNoJournal).
+func (s *Service) applyFloorEntry(ce *ConsensusEngine, noJournal, fromCP1 bool) error {
 	ce.SetFloorEntryMode(s.floorEntryMode)
-	if s.floorEntryMode != FloorEntryDirect || s.operatorVoteFloor == nil {
+	if s.floorEntryMode != FloorEntryDirect || s.operatorVoteFloor == nil || *s.operatorVoteFloor == 0 {
 		return nil
+	}
+	// A start without a consensus record that is not a CP1 snapshot start
+	// (genesis sync, a wiped or foreign datadir) recovers far below the
+	// network: the minimum gap would not catch it. Cutover preparation
+	// members never start that way (they start from a copy of the source
+	// datadir, which carries the record).
+	if noJournal && !fromCP1 {
+		log.Error("hotstuff: floor entry refused: no consensus record and not a CP1 snapshot start",
+			"view", ce.CurrentView(), "F", *s.operatorVoteFloor)
+		return fmt.Errorf("%w (F %d)", ErrFloorEntryNoJournal, *s.operatorVoteFloor)
 	}
 	from, to, err := ce.EnterOperatorFloor()
 	if err != nil {
@@ -3245,7 +3256,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
 			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
 	}
-	if err := s.applyFloorEntry(ce); err != nil {
+	if err := s.applyFloorEntry(ce, noJournal, fromQ); err != nil {
 		return err
 	}
 	if !noJournal {
