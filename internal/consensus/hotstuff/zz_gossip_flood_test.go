@@ -71,6 +71,21 @@ type floodP2P struct{ alP2P }
 
 func (f floodP2P) ConsensusGossipGuardEnabled() bool { return f.svc.ConsensusGossipGuardEnabled() }
 
+func (f floodP2P) SetConsensusSignerLane(decode func(string, []byte) (int, bool), peerIndex map[peer.ID]int) bool {
+	return f.svc.SetConsensusSignerLane(decode, peerIndex)
+}
+
+// floodOpt selects the own-lane case: the flooder relays only (forged and
+// rewrapped copies naming honest signers, none signed by itself) at the
+// flood rate, which empties its relay lane, and publishes its own honest
+// Vote, CommitVote and Timeout every view. ownLaneOff turns the guard's
+// own-signed lane off on every member (the contrast run). The equivocation,
+// re-sent Timeout and re-wrap cases are skipped in this mode.
+type floodOpt struct {
+	relayOnly  bool
+	ownLaneOff bool
+}
+
 func floodNewP2P(t *testing.T, guard bool) *p2p.Service {
 	t.Helper()
 	dir := t.TempDir()
@@ -296,20 +311,25 @@ func (r *floodRecorder) record(i int, h [32]byte, local bool) {
 }
 
 type floodRun struct {
-	name      string
-	guard     bool
-	flood     bool
-	rate      int
-	views     int
-	viewDur   time.Duration
-	delivered [floodN]int
-	expected  [floodN]int
-	lat       []time.Duration
-	other     [floodN]uint64
-	viaLocal  [floodN]uint64
-	drops     [floodN]p2p.GossipDropCounts
-	budget    [floodN]p2p.ConsensusGossipGuardStats
-	guardSt   [floodN]gossipGuardStats
+	name  string
+	guard bool
+	flood bool
+	opt   floodOpt
+	// Own-lane case: the flooder's own honest messages delivered to and
+	// expected at each honest member (not in delivered/expected).
+	ownDelivered [floodN]int
+	ownExpected  [floodN]int
+	rate         int
+	views        int
+	viewDur      time.Duration
+	delivered    [floodN]int
+	expected     [floodN]int
+	lat          []time.Duration
+	other        [floodN]uint64
+	viaLocal     [floodN]uint64
+	drops        [floodN]p2p.GossipDropCounts
+	budget       [floodN]p2p.ConsensusGossipGuardStats
+	guardSt      [floodN]gossipGuardStats
 
 	// Equivocation cases (flood runs): at eqView[c] the flooder signs
 	// three distinct proposals, votes and commit votes (two, then a
@@ -450,10 +470,13 @@ func floodPct(d []time.Duration, p float64) time.Duration {
 }
 
 // runFlood runs one configuration and returns its measurements.
-func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, viewDur time.Duration) *floodRun {
+func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, viewDur time.Duration, opt floodOpt) *floodRun {
 	t.Helper()
-	run := &floodRun{guard: guard, flood: flood, rate: rate, views: views, viewDur: viewDur}
+	run := &floodRun{guard: guard, flood: flood, rate: rate, views: views, viewDur: viewDur, opt: opt}
 	run.name = fmt.Sprintf("guard=%v flood=%v", guard, flood)
+	if opt.relayOnly {
+		run.name += fmt.Sprintf(" relay-only flood + flooder's own votes, own lane %v", !opt.ownLaneOff)
+	}
 
 	ps := make([]*p2p.Service, floodN)
 	ids := make([]peer.ID, floodN)
@@ -534,6 +557,9 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		t.Cleanup(unregister)
 		if guard != (s.guard != nil) {
 			t.Fatalf("member %d: guard %v, want %v", i, s.guard != nil, guard)
+		}
+		if opt.ownLaneOff {
+			ps[i].SetConsensusSignerLane(nil, nil)
 		}
 		i := i
 		wg.Add(3)
@@ -674,6 +700,26 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	if flood {
 		pool = newByzPool(k, views, first)
 	}
+	// The flooder's own honest messages per view (own-lane case).
+	byzOwn := make([][]floodMsg, views)
+	if opt.relayOnly {
+		for j := range byzOwn {
+			v := first + ViewNumber(j)
+			b := floodBlock(v)
+			for _, m := range []*ConsensusMsg{
+				{Type: MsgVote, Payload: &Vote{View: v, BlockHash: b, Voter: floodByz, Signature: k.sign(floodByz, k.ref.voteSigningMessage(v, b))}},
+				{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: b, Voter: floodByz, Signature: k.sign(floodByz, k.ref.commitSigningMessage(v, b))}},
+				{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: certs[v-1], Sender: floodByz, Signature: k.sign(floodByz, k.ref.timeoutSigningMessage(v))}},
+			} {
+				byzOwn[j] = append(byzOwn[j], floodMsg{origin: floodByz, msg: m, wire: vtfGossipTB(t, m), hash: floodContentHash(t, m)})
+			}
+			rec.mu.Lock()
+			for _, m := range byzOwn[j] {
+				rec.origin[m.hash] = floodByz
+			}
+			rec.mu.Unlock()
+		}
+	}
 
 	var curHonest atomic.Pointer[[]floodMsg]
 	var curView atomic.Uint64
@@ -715,6 +761,9 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				due := uint64(time.Since(started).Seconds() * float64(rate))
 				for sent.Load() < due {
 					seq++
+					if opt.relayOnly && seq%10 >= 7 {
+						continue // no copies signed by the flooder itself
+					}
 					m := pool.floodCopy(k, v, honest, seq)
 					if m == nil {
 						continue
@@ -786,7 +835,20 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 		pw.Wait()
 		hv := perView[j]
 		curHonest.Store(&hv)
-		if flood && j == attackJ {
+		// Own-lane case: the flooder's own honest messages, mid-view, while
+		// its relay lane is empty.
+		if opt.relayOnly {
+			time.Sleep(viewDur / 4)
+			for _, m := range byzOwn[j] {
+				rec.mu.Lock()
+				rec.pubAt[m.hash] = time.Now()
+				rec.mu.Unlock()
+				if err := topics[floodByz].Publish(ctx, m.wire); err != nil {
+					t.Errorf("flooder own publish: %v", err)
+				}
+			}
+		}
+		if flood && j == attackJ && !opt.relayOnly {
 			// The victim's burst Timeout (HighQC v-1) is the first copy;
 			// the flooder burns both re-forwards, then relays the
 			// victim's highest copy before the victim sends it.
@@ -802,7 +864,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			}
 		}
 		for c, ej := range eqJs {
-			if j != ej || !flood {
+			if j != ej || !flood || opt.relayOnly {
 				continue
 			}
 			if c == 1 {
@@ -819,7 +881,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				}
 			}
 		}
-		if j == eqJ {
+		if j == eqJ && !opt.relayOnly {
 			// Member 0 re-sends its Timeout with a higher HighQC, twice.
 			for _, m := range resend {
 				time.Sleep(100 * time.Millisecond)
@@ -865,6 +927,13 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	for i := 0; i < floodByz; i++ {
 		for h, o := range rec.origin {
 			if o == i {
+				continue
+			}
+			if o == floodByz {
+				run.ownExpected[i]++
+				if _, ok := rec.got[i][h]; ok {
+					run.ownDelivered[i]++
+				}
 				continue
 			}
 			run.expected[i]++
@@ -1009,8 +1078,14 @@ func TestConsensusGossipFlood(t *testing.T) {
 	perSig, burst, burstMsgs, perAgg := floodBLSCost(t, k)
 
 	var runs []*floodRun
-	for _, c := range []struct{ guard, flood bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
-		r := runFlood(t, k, c.guard, c.flood, rate, views, viewDur)
+	for _, c := range []struct {
+		guard, flood bool
+		opt          floodOpt
+	}{
+		{false, false, floodOpt{}}, {false, true, floodOpt{}}, {true, false, floodOpt{}}, {true, true, floodOpt{}},
+		{true, true, floodOpt{relayOnly: true}}, {true, true, floodOpt{relayOnly: true, ownLaneOff: true}},
+	} {
+		r := runFlood(t, k, c.guard, c.flood, rate, views, viewDur, c.opt)
 		runs = append(runs, r)
 		floodReport(t, r)
 	}
@@ -1024,6 +1099,22 @@ func TestConsensusGossipFlood(t *testing.T) {
 		budget, window, budget, perMsg, time.Duration(budget)*perMsg, window, 100*float64(time.Duration(budget)*perMsg)/float64(window))
 	t.Logf("BOUND: all 6 peers at full budget: %d msgs per %v <= validate queue 1024; %v of validate time per %v",
 		6*budget, window, time.Duration(6*budget)*perMsg, window)
+
+	// Own-lane case: the flooder empties its relay lane relaying, and its
+	// own honest votes still reach every honest member, on its own-signed
+	// lane. (The contrast run, lane off, is reported, not asserted.)
+	lane := runs[4]
+	for i := 0; i < floodByz; i++ {
+		if lane.ownExpected[i] == 0 || lane.ownDelivered[i] != lane.ownExpected[i] {
+			t.Errorf("own lane: member %d got %d of the flooder's %d own messages", i, lane.ownDelivered[i], lane.ownExpected[i])
+		}
+		if lane.delivered[i] != lane.expected[i] {
+			t.Errorf("own lane: member %d delivered %d of %d honest messages", i, lane.delivered[i], lane.expected[i])
+		}
+	}
+	if lane.budget[0].Dropped == 0 {
+		t.Errorf("own lane: the flooder's relay lane was never exhausted at member 0")
+	}
 
 	// Pass criteria, guard on under flood.
 	on, base := runs[3], runs[2]
@@ -1130,7 +1221,18 @@ func floodReport(t *testing.T, r *floodRun) {
 			d.Undeliverable, d.DroppedOutboundRPC, d.Validated, busy, hbusy, g.Forward, g.BadSig, g.BadCert, g.DupKey, g.FarFuture, g.LocalHandoff,
 			blsAvg.Round(time.Microsecond), valAvg.Round(time.Microsecond))
 	}
-	if r.flood {
+	if r.opt.relayOnly {
+		fmt.Fprintf(&b, "flooder's own Vote/CommitVote/Timeout delivered per member:")
+		for i := 0; i < floodByz; i++ {
+			fmt.Fprintf(&b, " %d/%d", r.ownDelivered[i], r.ownExpected[i])
+		}
+		fmt.Fprintf(&b, "; inspector own lane admitted/overflow/dropped per member:")
+		for i := 0; i < floodByz; i++ {
+			fmt.Fprintf(&b, " %d/%d/%d", r.budget[i].OwnAdmitted, r.budget[i].OwnOverflow, r.budget[i].OwnDropped)
+		}
+		b.WriteString("\n")
+	}
+	if r.flood && !r.opt.relayOnly {
 		for c, what := range []string{"in the flood", "quiet view after the flood, mid-view"} {
 			fmt.Fprintf(&b, "equivocation at view %d, %s (flooder: 2 then a 3rd distinct proposal, vote, commit vote):\n", r.eqView[c], what)
 			for i := 0; i < floodByz; i++ {
