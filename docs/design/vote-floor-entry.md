@@ -252,9 +252,9 @@ highest_timeout_view, vote_floor + flags.
   name differs). `TestFloorEntryPinDecoderSource` re-checks the copy against `git show 3fc75ccb` and
   checks that the helpers it calls (`codec.go`, `join_cert.go` byte-identical, `readLenPrefixed`, the
   record constants) are unchanged since the pin; it skips when the pin commit is not in the local
-  repository, and fails instead under `N42_REQUIRE_PIN_SOURCE=1`. The Makefile exports it for `test`,
-  `test-short`, `test-verbose`, `race`, `cover` and `test-cover` (so `make ci` and `make ci-full` set
-  it); those targets need the full history. The pin's record constants are parsed
+  repository, and fails instead under `N42_REQUIRE_PIN_SOURCE=1`. The opt-in target `make test-pin-source` runs
+  the floor-entry pin tests with it set (it needs the full history); the ordinary test targets do not
+  set it. The pin's record constants are parsed
   from its source and compared with the current values.
 - `TestFloorEntryRecordPinLayout` decodes the fresh-entry record at the cutover numbers with that copy:
   view = floor = E = 14,744,488, not pending. `TestFloorEntryFleetDirect` decodes node 0's record after
