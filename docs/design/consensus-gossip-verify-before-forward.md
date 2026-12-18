@@ -618,3 +618,33 @@ section 9 turn is the coordinator's.
   goroutine, inside the measured path); new certificate-only case: three forged PrepareQC and three forged Decide
   copies before the genuine ones, which must be the one root forwarded and reach every member.
 - N5 unchanged (held).
+
+### 14.3 Third review and coordinator rulings (2026-12-18)
+
+Fixes on top of 102cce598 (review `audit-notes/REVIEW-consensus-gossip-guard-102cce598-20261218-0945.md`). They
+supersede the S3 and S5 lines of 14.2. Not re-measured; the section 9 turn, relay-only leg included, is the
+coordinator's.
+- **NB1, decode budget behind the lane split.** A decode that finds the peer's own message while its own lane has
+  tokens is paid by the own lane; every other decode is charged to the shared budget, default 4096 per window
+  (sized for the wire rate of a relayed flood; `P2PConfig.ConsensusGossipDecodeBudget`). When the shared budget is
+  spent, an own-decode allowance (4 x OwnBudget) keeps decoding. The own-lane-empty skip is gone, so `OwnOverflow`
+  and `OwnDropped` count again.
+- **NB2, committed floor.** With the guard on, a Decide or NewView below the node's committed view minus
+  `lateVoteWindow` is Ignored before any verification, creates no key and is not handed to the engine (it has
+  committed past it). The same floor, from the follower's highest committed Decide, applies on the H2-v4 Decide topic.
+- **NS1, behaviour penalty weight.** New `--p2p.behaviour-penalty-weight` (`P2PConfig.BehaviourPenaltyWeight`, nil =
+  -15.92). Guard on + scoring on + non-zero weight refuses to start, naming `--p2p.consensus-gossip-guard` and
+  `--p2p.behaviour-penalty-weight`; the operator passes 0 with the guard, so relays keep discovery and the rest of
+  scoring. `--p2p.no-discovery` (no scoring) still satisfies the check on allowlisted validators. A positive weight
+  is refused. Stated in both flags' help, the conf comments and docs/engineering/OPERATIONS_RUNBOOK.md.
+- **NS2.** An unknown peer's new relay bucket starts at a quarter of the burst; mapped, allowlisted and static peers
+  start full and never share the overflow entry.
+- **Third roots.** At most 2 distinct extra roots per key are delivered locally (design note section 3; bound by
+  coordinator ruling). Only a copy whose BLS check passed takes a slot; forged, undecidable or unverified copies
+  never do. Two verified roots are all the engine needs for equivocation evidence, so the bound loses nothing.
+- **Nits.** N-a: far-ahead Decides and the H2-v4 topic keep no per-key state, so every verified variant is forwarded
+  (bounded by the per-peer budget), stated in comments. N-b: the concurrent-commit path takes the same extra-root
+  decision. N-c: `ExtraRoot` counts extra-root slots taken. N-d: an extra root delivered from a relay is recorded under
+  rule (a). N-e: the own-copy exemption is bounded by the distinct strictly higher verified certificates and the
+  peer's budget. N-f: every timed flood leg asserts zero side-record stalls. N-g: the certificate-only flood case
+  adds a mismatched-view Decide and asserts a BadCert rise of at least the forged count per member.
