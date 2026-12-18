@@ -89,7 +89,8 @@ func TestConsensusGossipGuardIDontWant(t *testing.T) {
 // itself through, on its own-signed lane; a message naming another signer
 // stays on the relay lane; an unmapped peer has no own lane.
 func TestConsensusGossipGuardOwnLane(t *testing.T) {
-	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 4, Window: time.Second, OwnBudget: 3, OwnWindow: time.Second})
+	// The decode budget is out of the way here; TestConsensusGossipGuardDecodeBudget.
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 4, Window: time.Second, OwnBudget: 3, OwnWindow: time.Second, DecodeBudget: 64})
 	now := time.Unix(1000, 0)
 	g.now = func() time.Time { return now }
 	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
@@ -125,15 +126,16 @@ func TestConsensusGossipGuardOwnLane(t *testing.T) {
 		t.Fatalf("relay lane kept %q, want 0123", got)
 	}
 	// Over its relay budget, its own messages still pass (3 = own burst);
-	// a fourth own message overflows to the empty relay lane and is cut,
-	// and relayed copies stay cut.
+	// once the own lane is empty nothing more is decoded (review S5: the
+	// last two copies, DecodeSkipped 2), so a fourth own message is relay
+	// traffic, cut, as are relayed copies.
 	rpc = msgs('5', '2', '5', '5', '3', '5')
 	_ = g.Inspect(relayer, rpc)
 	if got := signers(rpc); got != "555" {
 		t.Fatalf("over relay budget kept %q, want 555", got)
 	}
 	st := g.Stats()
-	if st.OwnAdmitted != 3 || st.OwnOverflow != 1 || st.OwnDropped != 1 {
+	if st.OwnAdmitted != 3 || st.OwnOverflow != 0 || st.OwnDropped != 0 || st.DecodeSkipped != 2 {
 		t.Fatalf("own lane stats %+v", st)
 	}
 	// Own messages do not spend the relay lane: with the own lane full,
@@ -240,5 +242,51 @@ func TestConsensusGossipGuardStateBounded(t *testing.T) {
 	g.mu.Unlock()
 	if nb != 1 || nd != 0 {
 		t.Fatalf("after the sweep: %d buckets, %d drop counts, want 1 and 0", nb, nd)
+	}
+}
+
+// Review S5: signer decodes have their own per-peer budget, and none runs
+// while the peer's own lane is empty.
+func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 1000, Window: time.Second, OwnBudget: 2, OwnWindow: time.Second, DecodeBudget: 5})
+	now := time.Unix(1000, 0)
+	g.now = func() time.Time { return now }
+	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
+	calls := 0
+	decode := func(topic string, data []byte) (int, bool) {
+		calls++
+		return int(data[0]), true
+	}
+	g.SetSignerLane(decode, map[peer.ID]int{"m": 7})
+	rpc := func(signers ...byte) *pubsub.RPC {
+		r := &pubsub.RPC{}
+		for _, s := range signers {
+			tp := cons
+			r.Publish = append(r.Publish, &pb.Message{Topic: &tp, Data: []byte{s}})
+		}
+		return r
+	}
+	// Relayed copies only: at most the decode budget (5) is decoded.
+	_ = g.Inspect("m", rpc(1, 2, 3, 4, 5, 6, 1, 2, 3, 4))
+	if calls != 5 {
+		t.Fatalf("%d decodes, want the decode budget 5", calls)
+	}
+	_ = g.Inspect("m", rpc(1, 2, 3))
+	if calls != 5 {
+		t.Fatalf("%d decodes with the decode budget spent, want 5", calls)
+	}
+	// Refilled: two own messages empty the own lane; no decode after that,
+	// in this RPC or the next one.
+	now = now.Add(time.Second)
+	_ = g.Inspect("m", rpc(7, 7, 7, 1))
+	if calls != 7 {
+		t.Fatalf("%d decodes, want 7 (two own, then the own lane is empty)", calls)
+	}
+	_ = g.Inspect("m", rpc(7, 1, 2))
+	if calls != 7 {
+		t.Fatalf("%d decodes with the own lane empty, want 7", calls)
+	}
+	if st := g.Stats(); st.OwnAdmitted != 2 || st.DecodeSkipped == 0 {
+		t.Fatalf("stats %+v", st)
 	}
 }

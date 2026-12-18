@@ -107,6 +107,11 @@ type ConsensusGossipGuardConfig struct {
 	// OwnBudget / OwnWindow size the own-signed lane.
 	OwnBudget int
 	OwnWindow time.Duration
+	// DecodeBudget is the number of signer decodes per Window per mapped
+	// peer (review S5); 0 means Budget + OwnBudget, what the two lanes can
+	// admit, so an honest peer never reaches it and a flooding member's
+	// decode CPU is bounded at the rate its messages could be admitted.
+	DecodeBudget int
 }
 
 func (c ConsensusGossipGuardConfig) withDefaults() ConsensusGossipGuardConfig {
@@ -121,6 +126,9 @@ func (c ConsensusGossipGuardConfig) withDefaults() ConsensusGossipGuardConfig {
 	}
 	if c.OwnWindow <= 0 {
 		c.OwnWindow = DefaultConsensusGossipOwnWindow
+	}
+	if c.DecodeBudget <= 0 {
+		c.DecodeBudget = c.Budget + c.OwnBudget
 	}
 	return c
 }
@@ -151,6 +159,8 @@ type ConsensusGossipGuard struct {
 	mu         sync.Mutex
 	buckets    map[peer.ID]*guardBucket
 	ownBuckets map[peer.ID]*guardBucket
+	decBuckets map[peer.ID]*guardBucket // signer decodes (review S5)
+	decRate    float64
 	dropped    map[peer.ID]uint64
 	lastSweep  time.Time
 
@@ -159,6 +169,7 @@ type ConsensusGossipGuard struct {
 	ownAdmitted   atomic.Uint64 // admitted on the own-signed lane
 	ownOverflow   atomic.Uint64 // own-signed, own lane empty, sent to the relay lane
 	ownDropped    atomic.Uint64 // own-signed and dropped (both lanes empty)
+	decodeSkipped atomic.Uint64 // signer decodes skipped (decode budget or own lane empty)
 }
 
 // NewConsensusGossipGuard returns a guard with cfg (zero fields: defaults).
@@ -171,6 +182,8 @@ func NewConsensusGossipGuard(cfg ConsensusGossipGuardConfig) *ConsensusGossipGua
 		now:        time.Now,
 		buckets:    make(map[peer.ID]*guardBucket),
 		ownBuckets: make(map[peer.ID]*guardBucket),
+		decBuckets: make(map[peer.ID]*guardBucket),
+		decRate:    float64(cfg.DecodeBudget) / float64(cfg.Window.Nanoseconds()),
 		dropped:    make(map[peer.ID]uint64),
 	}
 }
@@ -223,6 +236,7 @@ func (g *ConsensusGossipGuard) sweepLocked(now time.Time) {
 	g.lastSweep = now
 	sweepBuckets(g.buckets, now, g.cfg.Budget, g.rate)
 	sweepBuckets(g.ownBuckets, now, g.cfg.OwnBudget, g.ownRate)
+	sweepBuckets(g.decBuckets, now, g.cfg.DecodeBudget, g.decRate)
 	for p := range g.dropped {
 		if _, ok := g.buckets[p]; !ok {
 			delete(g.dropped, p)
@@ -236,6 +250,53 @@ func sweepBuckets(buckets map[peer.ID]*guardBucket, now time.Time, burst int, ra
 			delete(buckets, p)
 		}
 	}
+}
+
+// decodeAllowanceLocked returns how many signer decodes from may run now
+// (its decode bucket) and how many own-lane tokens it has (review S5). No
+// decode runs while the own lane is empty: an own-signed copy would go to
+// the relay lane anyway. The decodes run are charged by chargeDecodes.
+func (g *ConsensusGossipGuard) decodeAllowanceLocked(from peer.ID, now time.Time) (decodes, own int) {
+	own = int(peekTokens(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate))
+	if own == 0 {
+		return 0, 0
+	}
+	return int(peekTokens(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate)), own
+}
+
+// chargeDecodes takes used tokens from from's decode bucket and counts the
+// want-used consensus messages not decoded.
+func (g *ConsensusGossipGuard) chargeDecodes(from peer.ID, now time.Time, used, want int) {
+	if want > used {
+		g.decodeSkipped.Add(uint64(want - used))
+	}
+	if used == 0 {
+		return
+	}
+	g.mu.Lock()
+	for i := 0; i < used; i++ {
+		takeToken(g.decBuckets, from, now, g.cfg.DecodeBudget, g.decRate)
+	}
+	g.mu.Unlock()
+}
+
+// peekTokens is the tokens from's bucket would hold now, without taking.
+func peekTokens(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64) float64 {
+	b, ok := buckets[from]
+	if !ok && len(buckets) >= consensusGuardMaxPeers {
+		b, ok = buckets[consensusGuardOverflowPeer]
+	}
+	if !ok {
+		return float64(burst)
+	}
+	t := b.tokens
+	if el := now.Sub(b.last); el > 0 {
+		t += float64(el.Nanoseconds()) * rate
+	}
+	if max := float64(burst); t > max {
+		t = max
+	}
+	return t
 }
 
 // takeToken takes one token from from's bucket; a new peer above
@@ -275,17 +336,34 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 	var own []bool
 	if lane := g.lane.Load(); lane != nil {
 		if idx, mapped := lane.peerIndex[from]; mapped {
+			want := 0
+			for _, m := range rpc.Publish {
+				if isConsensusGossipTopic(m.GetTopic()) {
+					want++
+				}
+			}
+			now := g.now()
+			g.mu.Lock()
+			decodes, ownLeft := g.decodeAllowanceLocked(from, now)
+			g.mu.Unlock()
+			used := 0
 			for i, m := range rpc.Publish {
+				if used == decodes || ownLeft == 0 {
+					break // the rest go to the relay lane undecoded
+				}
 				if !isConsensusGossipTopic(m.GetTopic()) {
 					continue
 				}
+				used++
 				if s, ok := lane.decode(m.GetTopic(), m.GetData()); ok && s == idx {
+					ownLeft--
 					if own == nil {
 						own = make([]bool, len(rpc.Publish))
 					}
 					own[i] = true
 				}
 			}
+			g.chargeDecodes(from, now, used, want)
 		}
 	}
 	var kept []*pb.Message
@@ -346,6 +424,8 @@ type ConsensusGossipGuardStats struct {
 	// Own-signed lane: admitted on it, overflowed to the relay lane, and
 	// dropped with both lanes empty.
 	OwnAdmitted, OwnOverflow, OwnDropped uint64
+	// DecodeSkipped counts signer decodes not run (review S5).
+	DecodeSkipped uint64
 }
 
 // Stats returns the guard's counters.
@@ -357,7 +437,8 @@ func (g *ConsensusGossipGuard) Stats() ConsensusGossipGuardStats {
 	}
 	g.mu.Unlock()
 	return ConsensusGossipGuardStats{Admitted: g.admittedTotal.Load(), Dropped: g.droppedTotal.Load(), DroppedByPeer: by,
-		OwnAdmitted: g.ownAdmitted.Load(), OwnOverflow: g.ownOverflow.Load(), OwnDropped: g.ownDropped.Load()}
+		OwnAdmitted: g.ownAdmitted.Load(), OwnOverflow: g.ownOverflow.Load(), OwnDropped: g.ownDropped.Load(),
+		DecodeSkipped: g.decodeSkipped.Load()}
 }
 
 // ConsensusGossipIDontWantThreshold is the IDONTWANT threshold with the
