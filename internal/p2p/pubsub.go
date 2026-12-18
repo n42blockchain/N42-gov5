@@ -293,7 +293,7 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 	// message, so it grows with throughput.
 	if s.peerScoringEnabled() {
 		opts = append(opts,
-			pubsub.WithPeerScore(peerScoringParams()),
+			pubsub.WithPeerScore(s.scoringParams()),
 			pubsub.WithPeerScoreInspect(s.peerInspector, time.Minute))
 	} else {
 		log.Info("Peer scoring disabled: discovery is off, so the peer set is the configured list")

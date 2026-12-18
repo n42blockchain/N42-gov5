@@ -26,6 +26,16 @@ var (
 	tenBlocks          = 10 * oneBlockDuration()
 )
 
+// scoringParams is peerScoringParams with the operator's behaviour
+// (broken-promise) penalty weight, --p2p.behaviour-penalty-weight, when set.
+func (s *Service) scoringParams() (*pubsub.PeerScoreParams, *pubsub.PeerScoreThresholds) {
+	params, thresholds := peerScoringParams()
+	if s.cfg != nil && s.cfg.BehaviourPenaltyWeight != nil {
+		params.BehaviourPenaltyWeight = *s.cfg.BehaviourPenaltyWeight
+	}
+	return params, thresholds
+}
+
 func peerScoringParams() (*pubsub.PeerScoreParams, *pubsub.PeerScoreThresholds) {
 	thresholds := &pubsub.PeerScoreThresholds{
 		GossipThreshold:             -4000,

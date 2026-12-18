@@ -562,23 +562,28 @@ func (s *Service) SetConsensusSignerLane(decode ConsensusSignerDecoder, peerInde
 func (s *Service) ConsensusGossipGuard() *ConsensusGossipGuard { return s.gossipGuard }
 
 // checkConsensusGossipGuardScoring refuses the guard together with peer
-// scoring that penalises broken promises (amendment 2, review S3). The
-// guard drops consensus messages before pubsub's promise tracking sees
-// them, so an IWANT answered with a message the guard dropped counts as a
-// broken promise of an honest peer; with a non-zero BehaviourPenaltyWeight
-// that would score honest validators down under a flood. The weight is
-// never zeroed silently: the operator turns discovery off (no peer
-// scoring) or the guard off.
+// scoring that penalises broken promises (amendment 2 C, coordinator ruling
+// on third review NS1). The guard drops consensus messages before pubsub's
+// promise tracking sees them, so an IWANT answered with a message the guard
+// dropped counts as a broken promise of an honest peer; with a non-zero
+// behaviour penalty weight that would score honest validators down under a
+// flood. The weight is never zeroed silently: the operator passes
+// --p2p.behaviour-penalty-weight 0 with the guard (a relay keeps discovery
+// and scoring that way), or runs with --p2p.no-discovery (no peer scoring;
+// fine on allowlisted validators). A positive weight is refused always.
 func (s *Service) checkConsensusGossipGuardScoring() error {
+	if w := s.cfg.BehaviourPenaltyWeight; w != nil && *w > 0 {
+		return fmt.Errorf("p2p: --p2p.behaviour-penalty-weight %v is positive; it must be 0 or negative", *w)
+	}
 	if !s.cfg.ConsensusGossipGuard || !s.peerScoringEnabled() {
 		return nil
 	}
-	params, _ := peerScoringParams()
+	params, _ := s.scoringParams()
 	if params.BehaviourPenaltyWeight == 0 {
 		return nil
 	}
-	return fmt.Errorf("p2p: --p2p.consensus-gossip-guard cannot run with peer scoring on "+
-		"(discovery on, --p2p.no-discovery not set) and BehaviourPenaltyWeight %v: "+
-		"the guard's drops would count as broken promises of honest peers; "+
-		"set --p2p.no-discovery or turn the guard off", params.BehaviourPenaltyWeight)
+	return fmt.Errorf("p2p: --p2p.consensus-gossip-guard cannot run with peer scoring on (discovery on) and "+
+		"--p2p.behaviour-penalty-weight %v (behaviour / broken-promise penalty weight): the guard's drops would count "+
+		"as broken promises of honest peers; pass --p2p.behaviour-penalty-weight 0 with the guard, "+
+		"run with --p2p.no-discovery (no peer scoring), or turn the guard off", params.BehaviourPenaltyWeight)
 }

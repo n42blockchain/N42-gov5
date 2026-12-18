@@ -83,6 +83,23 @@ the executor has a caller, this deletion is mandatory before any such downgrade.
 A guard test (`TestSlashingExecutorNotWired` in `internal/consensus/hotstuff`)
 fails when a caller is added.
 
+### Consensus gossip guard and peer scoring
+
+`--p2p.consensus-gossip-guard` (default off) drops over-budget and unverified
+consensus copies before gossipsub's promise tracking sees them. With peer scoring
+on, such a drop answering an IWANT would count as a broken promise of an honest
+peer. So with the guard on, scoring on (discovery on) and a non-zero behaviour
+(broken-promise) penalty weight, the node refuses to start and the error names
+`--p2p.consensus-gossip-guard` and `--p2p.behaviour-penalty-weight`. Nothing zeroes
+the weight for you:
+- relays (discovery kept): pass `--p2p.behaviour-penalty-weight 0` (conf
+  `behaviour_penalty_weight: 0`) together with the guard flag; all other scoring
+  stays on;
+- allowlisted validators: `--p2p.no-discovery` also satisfies the check, since it
+  turns peer scoring off (the peer set is the configured list).
+A positive weight is always refused. The default weight with the guard off is
+-15.92, unchanged.
+
 ## 5. 数据目录备份与恢复
 
 备份时至少包含：

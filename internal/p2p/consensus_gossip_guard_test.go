@@ -308,9 +308,11 @@ func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
 	}
 }
 
-// Amendment 2, review S3: the guard with peer scoring on and a non-zero
-// BehaviourPenaltyWeight refuses to start, naming both settings; the
-// weight is never zeroed. Guard off, or discovery off, starts.
+// Amendment 2 C, review S3 and the ruling on third review NS1: the guard
+// with peer scoring on and a non-zero behaviour penalty weight refuses to
+// start, naming both settings; the weight is never zeroed by the guard. The
+// operator's --p2p.behaviour-penalty-weight 0 (discovery kept) or
+// --p2p.no-discovery satisfies it; a positive weight is always refused.
 func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
 	params, _ := peerScoringParams()
 	if params.BehaviourPenaltyWeight == 0 {
@@ -320,7 +322,7 @@ func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
 	if err == nil {
 		t.Fatal("guard on with peer scoring on: no error")
 	}
-	for _, want := range []string{"--p2p.consensus-gossip-guard", "--p2p.no-discovery", "BehaviourPenaltyWeight"} {
+	for _, want := range []string{"--p2p.consensus-gossip-guard", "--p2p.behaviour-penalty-weight"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error %q does not name %s", err, want)
 		}
@@ -328,13 +330,29 @@ func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
 	if _, nerr := NewService(context.Background(), types.Hash{}, &conf.P2PConfig{ConsensusGossipGuard: true}, conf.NodeConfig{}); nerr == nil {
 		t.Fatal("NewService started the guard with peer scoring on")
 	}
-	for _, cfg := range []*conf.P2PConfig{{ConsensusGossipGuard: true, NoDiscovery: true}, {}} {
+	zero, neg, pos := 0.0, -3.0, 1.0
+	for _, cfg := range []*conf.P2PConfig{
+		{ConsensusGossipGuard: true, BehaviourPenaltyWeight: &zero}, // relay: discovery and scoring kept
+		{ConsensusGossipGuard: true, NoDiscovery: true},             // allowlisted validator
+		{BehaviourPenaltyWeight: &neg},                              // guard off
+		{},
+	} {
 		if err := (&Service{cfg: cfg}).checkConsensusGossipGuardScoring(); err != nil {
 			t.Fatalf("%+v: %v", cfg, err)
 		}
 	}
-	if p, _ := peerScoringParams(); p.BehaviourPenaltyWeight != params.BehaviourPenaltyWeight {
-		t.Fatal("BehaviourPenaltyWeight changed")
+	if err := (&Service{cfg: &conf.P2PConfig{ConsensusGossipGuard: true, BehaviourPenaltyWeight: &neg}}).checkConsensusGossipGuardScoring(); err == nil {
+		t.Fatal("guard on, scoring on, operator weight -3: no error")
+	}
+	if err := (&Service{cfg: &conf.P2PConfig{BehaviourPenaltyWeight: &pos}}).checkConsensusGossipGuardScoring(); err == nil {
+		t.Fatal("positive weight accepted")
+	}
+	// The setting reaches the router's parameters; unset keeps the default.
+	if p, _ := (&Service{cfg: &conf.P2PConfig{BehaviourPenaltyWeight: &zero}}).scoringParams(); p.BehaviourPenaltyWeight != 0 {
+		t.Fatalf("operator weight 0 not applied: %v", p.BehaviourPenaltyWeight)
+	}
+	if p, _ := (&Service{cfg: &conf.P2PConfig{}}).scoringParams(); p.BehaviourPenaltyWeight != params.BehaviourPenaltyWeight {
+		t.Fatal("unset weight changed the default")
 	}
 }
 

@@ -553,16 +553,30 @@ var (
 		Destination: &DefaultConfig.P2PCfg.TxGossipEnabled,
 	}
 	P2PNoDiscovery = &cli.BoolFlag{
-		Name:        "p2p.no-discovery",
-		Usage:       "Enable only local network p2p and do not connect to cloud bootstrap nodes.",
+		Name: "p2p.no-discovery",
+		Usage: "Enable only local network p2p and do not connect to cloud bootstrap nodes. Also turns gossipsub peer " +
+			"scoring off (the peer set is the configured list); that satisfies the --p2p.consensus-gossip-guard " +
+			"scoring check on allowlisted validators.",
 		Destination: &DefaultConfig.P2PCfg.NoDiscovery,
 	}
 	P2PConsensusGossipGuard = &cli.BoolFlag{
 		Name: "p2p.consensus-gossip-guard",
 		Usage: "Consensus gossip guard, default off: per-peer consensus gossip budget before pubsub's seen mark, inline BLS " +
 			"verification before forwarding consensus messages, no IDONTWANT before validation " +
-			"(docs/design/consensus-gossip-verify-before-forward.md section 10).",
+			"(docs/design/consensus-gossip-verify-before-forward.md section 10). With peer scoring on (discovery on) " +
+			"it needs --p2p.behaviour-penalty-weight 0, else the node refuses to start; --p2p.no-discovery (no " +
+			"scoring) also satisfies it.",
 		Destination: &DefaultConfig.P2PCfg.ConsensusGossipGuard,
+	}
+	P2PBehaviourPenaltyWeight = &cli.Float64Flag{
+		Name: "p2p.behaviour-penalty-weight",
+		Usage: "Gossipsub behaviour (broken-promise) penalty weight, default -15.92; applies only with peer scoring " +
+			"on (discovery on). Must be 0 with --p2p.consensus-gossip-guard and scoring on, else the node refuses " +
+			"to start; a positive value is refused.",
+		Action: func(_ *cli.Context, v float64) error {
+			DefaultConfig.P2PCfg.BehaviourPenaltyWeight = &v
+			return nil
+		},
 	}
 	P2PIdentifyPrivate = &cli.BoolFlag{
 		Name: "p2p.identify-private",
@@ -887,6 +901,7 @@ var (
 		P2PTxGossip,
 		P2PNoDiscovery,
 		P2PConsensusGossipGuard,
+		P2PBehaviourPenaltyWeight,
 		P2PIdentifyPrivate,
 		P2PAllowList,
 		P2PBootstrapNode,

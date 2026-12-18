@@ -93,6 +93,12 @@ type P2PConfig struct {
 	// inline BLS verification before forwarding in the consensus topic
 	// validator, and no IDONTWANT before validation. Budget and window: 0 =
 	// defaults (128 messages per 1000 ms).
+	//
+	// With peer scoring on (discovery on) the guard needs
+	// BehaviourPenaltyWeight = 0 (--p2p.behaviour-penalty-weight 0), else the
+	// node refuses to start, naming both settings: the guard's drops would
+	// count as broken promises of honest peers. --p2p.no-discovery turns
+	// scoring off and also satisfies the check (allowlisted validators).
 	ConsensusGossipGuard    bool `json:"consensus_gossip_guard,omitempty" yaml:"consensus_gossip_guard,omitempty"`
 	ConsensusGossipBudget   int  `json:"consensus_gossip_budget,omitempty" yaml:"consensus_gossip_budget,omitempty"`
 	ConsensusGossipWindowMs int  `json:"consensus_gossip_window_ms,omitempty" yaml:"consensus_gossip_window_ms,omitempty"`
@@ -107,6 +113,13 @@ type P2PConfig struct {
 	// a relayed flood, not for the admit rate, so a member relaying a flood
 	// keeps its own messages on the own-signed lane.
 	ConsensusGossipDecodeBudget int `json:"consensus_gossip_decode_budget,omitempty" yaml:"consensus_gossip_decode_budget,omitempty"`
+
+	// BehaviourPenaltyWeight (--p2p.behaviour-penalty-weight) overrides
+	// gossipsub's behaviour (broken-promise) penalty weight, -15.92 when
+	// nil. It applies only with peer scoring on (discovery on); 0 turns the
+	// penalty off and is required with ConsensusGossipGuard and scoring on.
+	// A positive value is refused at start.
+	BehaviourPenaltyWeight *float64 `json:"behaviour_penalty_weight,omitempty" yaml:"behaviour_penalty_weight,omitempty"`
 
 	P2PLimit *P2PLimit
 }
