@@ -576,6 +576,10 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			if _, err := VerifyH2V4Decide(env, f.set); err != nil {
 				return pubsub.ValidationIgnore
 			}
+			// No per-key root or re-forward bound on this topic (nit
+			// N-a): every verified variant above the floor (another
+			// 2f+1 subset of the same commit votes) is forwarded. The
+			// per-peer budget bounds it.
 		}
 		m.ValidatorData = env
 		return pubsub.ValidationAccept

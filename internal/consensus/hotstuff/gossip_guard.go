@@ -28,7 +28,7 @@
 // Ignore, and hand the decoded message to the engine through the
 // lateGossip channel (processConsensusMsg, the handler's entry point).
 //
-// One-copy rule (coordinator ruling on section 3 rule 3 and section 8):
+// One-copy rule (design note section 3 rule 3 and section 8; coordinator rulings):
 //
 //   - the key is (type, view, signer); per key at most guardMaxRoots (2)
 //     distinct signing roots are forwarded. The second root is proof of
@@ -41,8 +41,10 @@
 //     (amendment 2 point B): a copy received directly from the peer mapped
 //     to its signer (member gate "<index>=<peer id>" entries) with a
 //     strictly higher certificate is forwarded even after the two
-//     re-forwards are used, bounded by that peer's own-signed lane; without
-//     a mapping there is no exemption;
+//     re-forwards are used; without a mapping there is no exemption. The
+//     copy is the mapped peer's whichever lane admitted it, so in practice
+//     the exemption is bounded by the distinct, strictly higher, verified
+//     certificates there are (finite), and by that peer's budget;
 //   - a proposal copy of a known root with another TxRootHash (not in the
 //     signing root, not ordered) is delivered locally only;
 //   - a copy of a known root that is not forwarded is still delivered to the
@@ -190,10 +192,13 @@ const guardMaxLocalTxRoots = 2
 const guardMaxBadCertLocal = 1
 
 // guardMaxExtraRootsLocal bounds the distinct third and later roots of one
-// key delivered locally (ruling section 8: a third root is delivered, not
-// forwarded). Two roots already prove the equivocation; without a bound a
-// Byzantine signer could push any number of signed roots into the engine.
-// A repeat of a delivered extra root goes through rule (a)/(b) only.
+// key delivered locally (design note section 3: a third or later root is
+// delivered locally only, not forwarded; the bound of two is the
+// coordinator's ruling on the third review). Two verified roots are all the
+// engine needs for equivocation evidence, so the bound loses nothing;
+// without it a Byzantine signer could push any number of signed roots into
+// the engine. Only a verified copy takes a slot; a repeat of a delivered
+// extra root goes through rule (a)/(b) only.
 const guardMaxExtraRootsLocal = 2
 
 type guardEntry struct {
@@ -466,7 +471,8 @@ func (g *gossipGuard) commit(k guardKey, root, cid string, tx types.Hash, sig []
 	case fromSigner:
 		// Amendment 2 point B: the copy received from the peer mapped to
 		// its signer, strictly higher, past the bound of two. Bounded by
-		// that peer's own-signed lane.
+		// the distinct strictly higher verified certificates and that
+		// peer's budget (whichever lane admitted it).
 		g.ownCopy.Add(1)
 	default:
 		return guardDrop, true
@@ -758,9 +764,11 @@ func (g *gossipGuard) extraRootOrDrop(k guardKey, root, cid string, c guardCarri
 				e.extraLocal = make(map[string]struct{}, guardMaxExtraRootsLocal)
 			}
 			e.extraLocal[root] = struct{}{}
-			if e.localEligibleLocked(cid, c, fromSigner) {
-				e.noteLocalLocked(cid, c, fromSigner)
-			}
+			// Recorded as delivered under rule (a) whoever sent it, so a
+			// later copy from the signer's peer with the same carried
+			// certificate (rule (a)'s key) is not delivered once more
+			// (nit N-d). c verified, so raising localMax with it is sound.
+			e.noteLocalLocked(cid, c, true)
 			g.extraRoot.Add(1)
 			g.localDeliver.Add(1)
 			g.mu.Unlock()
@@ -856,6 +864,12 @@ func (g *gossipGuard) farAhead(ce *ConsensusEngine, msg *ConsensusMsg, current, 
 			g.badCert.Add(1)
 			return guardDrop, false
 		case msg.Type == MsgDecide:
+			// No key state above the window, so there is no per-key
+			// bound here (nit N-a): every verified variant of a far-ahead
+			// Decide is forwarded, e.g. another 2f+1 subset of the same
+			// commit votes. Only a node lagging that far forwards it, and
+			// the sender's per-peer budget bounds it; section 3's root and
+			// re-forward bounds do not hold on this path.
 			g.forward.Add(1)
 			return guardForward, false
 		case inWindow:

@@ -1023,3 +1023,28 @@ func TestGossipGuardExtraRootSlotsVerifiedOnly(t *testing.T) {
 		t.Fatalf("%d genuine extra roots handed over, want %d", n, guardMaxExtraRootsLocal)
 	}
 }
+
+// Nit N-d: an extra root delivered from a relay is recorded under rule (a),
+// so the same copy from the signer's own peer is not delivered again.
+func TestGossipGuardExtraRootRecordsSignerCopy(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{2: "member-2"}
+	vote := func(j int) *ConsensusMsg {
+		h := floodBlock(v + ViewNumber(400+j))
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: h, Voter: 2, Signature: k.sign(2, e.voteSigningMessage(v, h))}}
+	}
+	for j := 0; j < 2; j++ {
+		_ = val(ctx, "relay", guardMsg(t, vote(j), "relay"))
+	}
+	for len(late) > 0 {
+		<-late
+	}
+	third := vote(2)
+	_ = val(ctx, "relay", guardMsg(t, third, "relay"))
+	_ = val(ctx, "member-2", guardMsg(t, third, "member-2"))
+	if n := len(late); n != 1 {
+		t.Fatalf("the extra root handed over %d times (relay, then the signer's peer), want 1", n)
+	}
+}
