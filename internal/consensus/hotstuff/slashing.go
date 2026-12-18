@@ -52,8 +52,13 @@ type EquivocationRecord struct {
 // Legacy entries are never migrated or deleted on upgrade; they are only
 // read, and removed when the slashing executor consumes them.
 //
-// The kind is the last segment so a pre-fix binary, whose reader parses
-// "equivocation/%d/%d" and ignores the rest, still sees new-format entries.
+// Downgrade is UNSUPPORTED once any new-format key exists. A pre-fix binary
+// parses "equivocation/%d/%d" and ignores the rest, so it loads a
+// new-format entry, but its ClearEquivocationEvidence deletes only the legacy
+// key, so the entry is never removed: the slashing executor would re-slash
+// (DeleteDeposit, including any re-deposit) on every commit. Before
+// downgrading, the operator must delete every equivocation/<v>/<i>/<kind>
+// key from HotStuffState.
 func equivocationKey(view ViewNumber, validator ValidatorIndex, kind string) []byte {
 	if kind == "" {
 		return fmt.Appendf(nil, "%s%d/%d", equivocationPrefix, view, validator)
