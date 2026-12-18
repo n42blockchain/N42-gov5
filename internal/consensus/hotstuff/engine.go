@@ -441,6 +441,14 @@ type ConsensusEngine struct {
 	// Guarded by e.mu.
 	voteFloor    ViewNumber
 	floorPending bool
+	// operatorFloor is the floor given by the operator (SetOperatorVoteFloor)
+	// in this run, the only source a direct floor entry may use
+	// (EnterOperatorFloor). Not journalled: the entered view and the raised
+	// floor are. Guarded by e.mu.
+	operatorFloor ViewNumber
+	// floorEntryMode selects the floor-entry prototype (floor_entry.go);
+	// FloorEntryOff keeps the TC walk. Guarded by e.mu.
+	floorEntryMode FloorEntryMode
 
 	// joinCert is the highest join certificate this node formed (V14-1 JC
 	// amendment): the f + 1 verified Timeouts of its latest weak-sync join.
@@ -1468,7 +1476,7 @@ func (e *ConsensusEngine) syncPacemakerCommittee() {
 // consecutive-timeout count and committee size.
 func (e *ConsensusEngine) resetPacemaker(view ViewNumber) {
 	e.syncPacemakerCommittee()
-	e.pacemaker.ResetForView(view, e.roundState.ConsecutiveTimeouts())
+	e.pacemaker.ResetForView(view, e.timerTimeouts(view))
 }
 
 // WithRecoveredState creates an engine with recovered state from a persisted snapshot.
