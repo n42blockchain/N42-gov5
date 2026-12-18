@@ -6,6 +6,7 @@ package hotstuff
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -122,6 +123,87 @@ func TestPeekConsensusSignerHostile(t *testing.T) {
 			t.Fatalf("junk %x peeked a signer", junk)
 		}
 	}
+}
+
+// Fifth review N1: three named hostile snappy blocks.
+func TestPeekConsensusSignerHostileBlocks(t *testing.T) {
+	vote := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: 9, BlockHash: floodBlock(0), Voter: 6,
+		Signature: bytes.Repeat([]byte{0x11}, 96)}}
+	raw, err := EncodeConsensusMsg(vote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// literal emits raw (up to 60 bytes per element) as snappy literals.
+	literal := func(b []byte) []byte {
+		var out []byte
+		for len(b) > 0 {
+			n := len(b)
+			if n > 60 {
+				n = 60
+			}
+			out = append(out, byte(n-1)<<2)
+			out = append(out, b[:n]...)
+			b = b[n:]
+		}
+		return out
+	}
+	uvarint := func(x uint64) []byte { return binary.AppendUvarint(nil, x) }
+	cases := []struct {
+		name  string
+		block []byte
+	}{
+		// Two literal bytes, then a copy (1-byte offset form) of 4 bytes
+		// at offset 10: past the produced output.
+		{"copy offset past output", append(append(uvarint(uint64(len(raw))), literal(raw[:2])...), 0x01, 10)},
+		// Copy offset 0 (never valid).
+		{"copy offset zero", append(append(uvarint(uint64(len(raw))), literal(raw[:2])...), 0x01, 0)},
+		// Declared decoded length above 2^32.
+		{"varint above 2^32", append(uvarint(1<<33), literal(raw)...)},
+		// A varint that overflows 64 bits.
+		{"varint overflow", append(bytes.Repeat([]byte{0xff}, 11), literal(raw)...)},
+		// Declared total smaller than the prefix the signer needs: the
+		// elements carry the whole message, but the block claims 20 bytes.
+		{"total below prefix", append(uvarint(20), literal(raw)...)},
+		{"total below envelope", append(uvarint(4), literal(raw)...)},
+	}
+	for _, c := range cases {
+		if _, _, ok := peekConsensusSigner(c.block, nil); ok {
+			t.Fatalf("%s: peek read a signer", c.name)
+		}
+	}
+	// Control: the same literal encoding with the true length peeks fine.
+	if _, signer, ok := peekConsensusSigner(append(uvarint(uint64(len(raw))), literal(raw)...), nil); !ok || signer != 6 {
+		t.Fatalf("control: peek (%d, %v), want (6, true)", signer, ok)
+	}
+}
+
+// FuzzPeekConsensusSigner: whenever the full decode (snappy, then
+// DecodeConsensusMsg) succeeds, the peek either fails or names the same
+// type and signer as consensusMsgSigner. The peek must never panic. Seeds:
+// one message of each type (go test runs the seeds only).
+func FuzzPeekConsensusSigner(f *testing.F) {
+	for _, m := range peekTestMsgs(f, 7) {
+		raw, err := EncodeConsensusMsg(m)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(snappy.Encode(nil, raw))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		typ, signer, ok := peekConsensusSigner(data, nil)
+		dec, err := snappy.Decode(nil, data)
+		if err != nil {
+			return
+		}
+		msg, err := DecodeConsensusMsg(dec)
+		if err != nil || !ok {
+			return
+		}
+		want, wantOK := consensusMsgSigner(msg)
+		if typ != msg.Type || !wantOK || signer != want {
+			t.Fatalf("peek (%v, %d), decode (%v, %d, %v)", typ, signer, msg.Type, want, wantOK)
+		}
+	})
 }
 
 // BenchmarkSignerPeek compares the peek with the full decode it replaces
