@@ -966,7 +966,34 @@ func floodBLSCost(t *testing.T, k *floodKeys) (perSig time.Duration, burst time.
 	return perSig, time.Since(t2), len(msgs), perAgg
 }
 
+// floodSlotLock is the perf box's slot lock (perf/RULES.md): while another
+// client holds it, nobody else runs tests.
+const floodSlotLock = "/data/n42-build/perf/SLOT.lock/info"
+
+// floodCheckSlot fails the test when another client holds the perf slot,
+// so a run inside someone else's slot can never look like a pass.
+func floodCheckSlot(t *testing.T) {
+	t.Helper()
+	b, err := os.ReadFile(floodSlotLock)
+	if err != nil {
+		return // no lock (or not this box)
+	}
+	var owner, cs string
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "owner="); ok {
+			owner = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(l, "case="); ok {
+			cs = strings.TrimSpace(v)
+		}
+	}
+	if owner != "gov5" {
+		t.Fatalf("perf SLOT.lock held by %q (case: %s): no tests during another client's slot", owner, cs)
+	}
+}
+
 func TestConsensusGossipFlood(t *testing.T) {
+	floodCheckSlot(t)
 	if os.Getenv("N42_GOSSIP_FLOOD") != "1" {
 		t.Skip("set N42_GOSSIP_FLOOD=1: two-minute flood measurement on real libp2p")
 	}
