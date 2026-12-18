@@ -4,6 +4,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"reflect"
@@ -129,16 +130,15 @@ func TestConsensusGossipGuardOwnLane(t *testing.T) {
 		t.Fatalf("relay lane kept %q, want 0123", got)
 	}
 	// Over its relay budget, its own messages still pass (3 = own burst);
-	// once the own lane is empty nothing more is decoded (review S5: the
-	// last two copies, DecodeSkipped 2), so a fourth own message is relay
-	// traffic, cut, as are relayed copies.
+	// a fourth own message overflows to the empty relay lane and is cut,
+	// and relayed copies stay cut.
 	rpc = msgs('5', '2', '5', '5', '3', '5')
 	_ = g.Inspect(relayer, rpc)
 	if got := signers(rpc); got != "555" {
 		t.Fatalf("over relay budget kept %q, want 555", got)
 	}
 	st := g.Stats()
-	if st.OwnAdmitted != 3 || st.OwnOverflow != 0 || st.OwnDropped != 0 || st.DecodeSkipped != 2 {
+	if st.OwnAdmitted != 3 || st.OwnOverflow != 1 || st.OwnDropped != 1 || st.DecodeSkipped != 0 {
 		t.Fatalf("own lane stats %+v", st)
 	}
 	// Own messages do not spend the relay lane: with the own lane full,
@@ -250,8 +250,11 @@ func TestConsensusGossipGuardStateBounded(t *testing.T) {
 	}
 }
 
-// Review S5: signer decodes have their own per-peer budget, and none runs
-// while the peer's own lane is empty.
+// Review S5 and third review NB1: signer decodes are bounded per peer, but
+// the budget sits behind the lane split. A decode that finds the peer's own
+// message is paid by its own lane, and once the shared budget is spent the
+// own-decode allowance (4 x OwnBudget) keeps decoding, so a relayed flood
+// above the shared budget does not hide the peer's own messages.
 func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
 	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 1000, Window: time.Second, OwnBudget: 2, OwnWindow: time.Second, DecodeBudget: 5})
 	now := time.Unix(1000, 0)
@@ -271,28 +274,34 @@ func TestConsensusGossipGuardDecodeBudget(t *testing.T) {
 		}
 		return r
 	}
-	// Relayed copies only: at most the decode budget (5) is decoded.
-	_ = g.Inspect("m", rpc(1, 2, 3, 4, 5, 6, 1, 2, 3, 4))
-	if calls != 5 {
-		t.Fatalf("%d decodes, want the decode budget 5", calls)
+	relays := func(n int) []byte { return bytes.Repeat([]byte{1}, n) }
+	// Relayed copies only: the shared budget (5), then the own-decode
+	// allowance (8); the rest are not decoded.
+	_ = g.Inspect("m", rpc(relays(20)...))
+	if calls != 13 || g.Stats().DecodeSkipped != 7 {
+		t.Fatalf("%d decodes, %d skipped; want 13 and 7", calls, g.Stats().DecodeSkipped)
 	}
-	_ = g.Inspect("m", rpc(1, 2, 3))
-	if calls != 5 {
-		t.Fatalf("%d decodes with the decode budget spent, want 5", calls)
+	// Both spent: nothing decoded, an own message rides the relay lane.
+	_ = g.Inspect("m", rpc(7))
+	if calls != 13 || g.Stats().OwnAdmitted != 0 {
+		t.Fatalf("%d decodes, stats %+v; want 13 and no own admission", calls, g.Stats())
 	}
-	// Refilled: two own messages empty the own lane; no decode after that,
-	// in this RPC or the next one.
+	// Refilled: own copies with own-lane tokens are not charged to the
+	// shared budget; a third own copy (own lane empty) is, and overflows.
 	now = now.Add(time.Second)
-	_ = g.Inspect("m", rpc(7, 7, 7, 1))
-	if calls != 7 {
-		t.Fatalf("%d decodes, want 7 (two own, then the own lane is empty)", calls)
+	_ = g.Inspect("m", rpc(7, 7, 7, 1, 1, 1, 1))
+	if calls != 20 {
+		t.Fatalf("%d decodes, want 20 (all seven: two own free, five shared)", calls)
 	}
-	_ = g.Inspect("m", rpc(7, 1, 2))
-	if calls != 7 {
-		t.Fatalf("%d decodes with the own lane empty, want 7", calls)
+	if st := g.Stats(); st.OwnAdmitted != 2 || st.OwnOverflow != 1 {
+		t.Fatalf("stats %+v, want 2 own admitted and 1 overflow", st)
 	}
-	if st := g.Stats(); st.OwnAdmitted != 2 || st.DecodeSkipped == 0 {
-		t.Fatalf("stats %+v", st)
+	// A relayed flood above the shared budget, own message last: still
+	// decoded (own-decode allowance) and admitted on the own lane.
+	now = now.Add(time.Second)
+	_ = g.Inspect("m", rpc(append(relays(10), 7)...))
+	if st := g.Stats(); st.OwnAdmitted != 3 {
+		t.Fatalf("stats %+v: own message behind a relayed flood not admitted on the own lane", st)
 	}
 }
 
