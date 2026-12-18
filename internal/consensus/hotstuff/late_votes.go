@@ -87,19 +87,20 @@ func (e *ConsensusEngine) closeLedView() {
 }
 
 // checkLateVote checks an R1 vote for a view this node has left.
-func (e *ConsensusEngine) checkLateVote(v *Vote) {
-	e.checkLateSigned(false, v.View, v.Voter, v.BlockHash, v.Signature)
+func (e *ConsensusEngine) checkLateVote(v *Vote, from string) {
+	e.checkLateSigned(false, v.View, v.Voter, v.BlockHash, v.Signature, from)
 }
 
 // checkLateCommitVote checks a commit vote for a view this node has left.
-func (e *ConsensusEngine) checkLateCommitVote(cv *CommitVote) {
-	e.checkLateSigned(true, cv.View, cv.Voter, cv.BlockHash, cv.Signature)
+func (e *ConsensusEngine) checkLateCommitVote(cv *CommitVote, from string) {
+	e.checkLateSigned(true, cv.View, cv.Voter, cv.BlockHash, cv.Signature, from)
 }
 
 // checkLateSigned checks a late vote of one round against the votes kept for
 // its view and emits evidence for a verified conflicting pair. A late vote is
-// never acted on otherwise, so nothing is returned.
-func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte) {
+// never acted on otherwise, so nothing is returned. A view this node did not
+// lead goes to its non-leader side record instead (nonleader_equivocation.go).
+func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
 	current := e.roundState.CurrentView()
 	if view >= current || current-view > lateVoteWindow {
 		return
@@ -112,6 +113,7 @@ func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter Va
 		}
 	}
 	if rec == nil {
+		e.checkLateSideVote(commit, view, voter, hash, sig, from)
 		return
 	}
 	book, signing, kind := rec.prepare, e.voteSigningMessage, EvidenceKindVote
