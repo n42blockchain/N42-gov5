@@ -447,6 +447,14 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 			for pid, idx := range s.memberGate.indexes {
 				s.guard.signerPeer[ValidatorIndex(idx)] = pid
 			}
+			// Own-signed lane of the per-peer budget (design note section
+			// 12 (1)): the RPC inspector reads each message's signer with
+			// this decoder and compares it with the sending peer's index.
+			if sl, ok := s.p2p.(interface {
+				SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
+			}); ok {
+				sl.SetConsensusSignerLane(s.consensusSignerDecoder(enc, topic), s.memberGate.indexes)
+			}
 		}
 		opts = append(opts, pubsub.WithValidatorInline(true))
 		log.Warn("hotstuff: PROTOTYPE consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)

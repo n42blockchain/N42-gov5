@@ -96,6 +96,11 @@ type P2PConfig struct {
 	ConsensusGossipGuard    bool `json:"consensus_gossip_guard,omitempty" yaml:"consensus_gossip_guard,omitempty"`
 	ConsensusGossipBudget   int  `json:"consensus_gossip_budget,omitempty" yaml:"consensus_gossip_budget,omitempty"`
 	ConsensusGossipWindowMs int  `json:"consensus_gossip_window_ms,omitempty" yaml:"consensus_gossip_window_ms,omitempty"`
+	// ConsensusGossipOwnBudget / OwnWindowMs size the guard's own-signed
+	// lane (a message signed by the validator index mapped to its sending
+	// peer): 0 = defaults (16 messages per 1000 ms).
+	ConsensusGossipOwnBudget   int `json:"consensus_gossip_own_budget,omitempty" yaml:"consensus_gossip_own_budget,omitempty"`
+	ConsensusGossipOwnWindowMs int `json:"consensus_gossip_own_window_ms,omitempty" yaml:"consensus_gossip_own_window_ms,omitempty"`
 
 	P2PLimit *P2PLimit
 }

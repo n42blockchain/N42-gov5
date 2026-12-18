@@ -112,6 +112,9 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		s.gossipGuard = NewConsensusGossipGuard(ConsensusGossipGuardConfig{
 			Budget: cfg.ConsensusGossipBudget,
 			Window: time.Duration(cfg.ConsensusGossipWindowMs) * time.Millisecond,
+			// Own-signed lane; on once the consensus layer sets its decoder.
+			OwnBudget: cfg.ConsensusGossipOwnBudget,
+			OwnWindow: time.Duration(cfg.ConsensusGossipOwnWindowMs) * time.Millisecond,
 		})
 	}
 

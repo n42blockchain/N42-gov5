@@ -25,6 +25,21 @@
 // Under the connection allowlist (phase 1) every sender is a configured
 // peer, so the budget is per configured peer. Without the list every peer
 // gets its own budget.
+//
+// The budget has two lanes per peer (coordinator ruling, design note
+// section 12 (1)):
+//
+//   - own-signed: a message whose signer index (read by a cheap decode, no
+//     BLS) equals the validator index operator config maps to the sending
+//     peer id. Small bucket, about twice one signer's messages per view.
+//     When it is empty the message falls through to the relay lane.
+//   - relay: everything else, the budget above.
+//
+// So an honest member that relays more than its budget (an old-version
+// forwarder in a mixed fleet) still gets its own votes through. A wrong
+// mapping only moves that member's own messages to the relay lane; it never
+// decides validity. The decoder comes from the consensus layer
+// (SetConsensusSignerLane), so this package does not import hotstuff.
 
 package p2p
 
@@ -48,12 +63,35 @@ const (
 	DefaultConsensusGossipBudget = 128
 	// DefaultConsensusGossipWindow is the refill period of the budget.
 	DefaultConsensusGossipWindow = time.Second
+	// DefaultConsensusGossipOwnBudget is the own-signed lane: messages per
+	// DefaultConsensusGossipOwnWindow, also the burst. One signer sends
+	// Vote, CommitVote and Timeout per view, plus Proposal and NewView as
+	// leader: at most 5, so 16 is about twice that with re-sends, per
+	// one-second view.
+	DefaultConsensusGossipOwnBudget = 16
+	// DefaultConsensusGossipOwnWindow is the refill period of the own lane.
+	DefaultConsensusGossipOwnWindow = time.Second
 )
+
+// ConsensusSignerDecoder returns the signer index of one consensus gossip
+// message (topic and raw data as received) without verifying anything; ok
+// is false for a message with no single signer or one it cannot decode.
+// An alias, so the consensus layer can pass a plain func without importing
+// this package.
+type ConsensusSignerDecoder = func(topic string, data []byte) (signer int, ok bool)
+
+type signerLane struct {
+	decode    ConsensusSignerDecoder
+	peerIndex map[peer.ID]int
+}
 
 // ConsensusGossipGuardConfig sizes the per-peer budget (a).
 type ConsensusGossipGuardConfig struct {
 	Budget int           // messages per Window per peer; also the burst
 	Window time.Duration // refill period
+	// OwnBudget / OwnWindow size the own-signed lane.
+	OwnBudget int
+	OwnWindow time.Duration
 }
 
 func (c ConsensusGossipGuardConfig) withDefaults() ConsensusGossipGuardConfig {
@@ -62,6 +100,12 @@ func (c ConsensusGossipGuardConfig) withDefaults() ConsensusGossipGuardConfig {
 	}
 	if c.Window <= 0 {
 		c.Window = DefaultConsensusGossipWindow
+	}
+	if c.OwnBudget <= 0 {
+		c.OwnBudget = DefaultConsensusGossipOwnBudget
+	}
+	if c.OwnWindow <= 0 {
+		c.OwnWindow = DefaultConsensusGossipOwnWindow
 	}
 	return c
 }
@@ -82,42 +126,76 @@ type guardBucket struct {
 // pubsub's event loop, so it must stay cheap: one map lookup and a few
 // float operations per consensus message.
 type ConsensusGossipGuard struct {
-	cfg  ConsensusGossipGuardConfig
-	rate float64 // tokens per nanosecond
-	now  func() time.Time
+	cfg     ConsensusGossipGuardConfig
+	rate    float64 // relay lane tokens per nanosecond
+	ownRate float64 // own lane tokens per nanosecond
+	now     func() time.Time
 
-	mu      sync.Mutex
-	buckets map[peer.ID]*guardBucket
-	dropped map[peer.ID]uint64
+	lane atomic.Pointer[signerLane]
+
+	mu         sync.Mutex
+	buckets    map[peer.ID]*guardBucket
+	ownBuckets map[peer.ID]*guardBucket
+	dropped    map[peer.ID]uint64
 
 	admittedTotal atomic.Uint64
 	droppedTotal  atomic.Uint64
+	ownAdmitted   atomic.Uint64 // admitted on the own-signed lane
+	ownOverflow   atomic.Uint64 // own-signed, own lane empty, sent to the relay lane
+	ownDropped    atomic.Uint64 // own-signed and dropped (both lanes empty)
 }
 
 // NewConsensusGossipGuard returns a guard with cfg (zero fields: defaults).
 func NewConsensusGossipGuard(cfg ConsensusGossipGuardConfig) *ConsensusGossipGuard {
 	cfg = cfg.withDefaults()
 	return &ConsensusGossipGuard{
-		cfg:     cfg,
-		rate:    float64(cfg.Budget) / float64(cfg.Window.Nanoseconds()),
-		now:     time.Now,
-		buckets: make(map[peer.ID]*guardBucket),
-		dropped: make(map[peer.ID]uint64),
+		cfg:        cfg,
+		rate:       float64(cfg.Budget) / float64(cfg.Window.Nanoseconds()),
+		ownRate:    float64(cfg.OwnBudget) / float64(cfg.OwnWindow.Nanoseconds()),
+		now:        time.Now,
+		buckets:    make(map[peer.ID]*guardBucket),
+		ownBuckets: make(map[peer.ID]*guardBucket),
+		dropped:    make(map[peer.ID]uint64),
 	}
+}
+
+// SetSignerLane turns the own-signed lane on: decode reads a message's
+// signer index, peerIndex is the operator's peer id to validator index map
+// (the member list's "<index>=<peer id>" entries). Either empty turns the
+// lane off, and every message is on the relay lane.
+func (g *ConsensusGossipGuard) SetSignerLane(decode ConsensusSignerDecoder, peerIndex map[peer.ID]int) {
+	if decode == nil || len(peerIndex) == 0 {
+		g.lane.Store(nil)
+		return
+	}
+	m := make(map[peer.ID]int, len(peerIndex))
+	for p, i := range peerIndex {
+		m[p] = i
+	}
+	g.lane.Store(&signerLane{decode: decode, peerIndex: m})
 }
 
 // Config returns the guard's effective budget.
 func (g *ConsensusGossipGuard) Config() ConsensusGossipGuardConfig { return g.cfg }
 
-// take spends one token of from's bucket; false when it is empty.
+// take spends one token of from's relay bucket; false when it is empty.
 func (g *ConsensusGossipGuard) take(from peer.ID, now time.Time) bool {
-	b, ok := g.buckets[from]
+	return takeToken(g.buckets, from, now, g.cfg.Budget, g.rate)
+}
+
+// takeOwn spends one token of from's own-signed bucket.
+func (g *ConsensusGossipGuard) takeOwn(from peer.ID, now time.Time) bool {
+	return takeToken(g.ownBuckets, from, now, g.cfg.OwnBudget, g.ownRate)
+}
+
+func takeToken(buckets map[peer.ID]*guardBucket, from peer.ID, now time.Time, burst int, rate float64) bool {
+	b, ok := buckets[from]
 	if !ok {
-		b = &guardBucket{tokens: float64(g.cfg.Budget), last: now}
-		g.buckets[from] = b
+		b = &guardBucket{tokens: float64(burst), last: now}
+		buckets[from] = b
 	} else if el := now.Sub(b.last); el > 0 {
-		b.tokens += float64(el.Nanoseconds()) * g.rate
-		if max := float64(g.cfg.Budget); b.tokens > max {
+		b.tokens += float64(el.Nanoseconds()) * rate
+		if max := float64(burst); b.tokens > max {
 			b.tokens = max
 		}
 		b.last = now
@@ -136,6 +214,24 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 	if rpc == nil || len(rpc.Publish) == 0 {
 		return nil
 	}
+	// Own-signed flags first, outside the lock: the decode is the only
+	// per-message cost beyond the bucket.
+	var own []bool
+	if lane := g.lane.Load(); lane != nil {
+		if idx, mapped := lane.peerIndex[from]; mapped {
+			for i, m := range rpc.Publish {
+				if !isConsensusGossipTopic(m.GetTopic()) {
+					continue
+				}
+				if s, ok := lane.decode(m.GetTopic(), m.GetData()); ok && s == idx {
+					if own == nil {
+						own = make([]bool, len(rpc.Publish))
+					}
+					own[i] = true
+				}
+			}
+		}
+	}
 	var kept []*pb.Message
 	trimmed := false
 	now := g.now()
@@ -147,6 +243,18 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 			}
 			continue
 		}
+		isOwn := own != nil && own[i]
+		if isOwn {
+			if g.takeOwn(from, now) {
+				g.ownAdmitted.Add(1)
+				g.admittedTotal.Add(1)
+				if trimmed {
+					kept = append(kept, m)
+				}
+				continue
+			}
+			g.ownOverflow.Add(1)
+		}
 		if g.take(from, now) {
 			g.admittedTotal.Add(1)
 			if trimmed {
@@ -156,6 +264,9 @@ func (g *ConsensusGossipGuard) Inspect(from peer.ID, rpc *pubsub.RPC) error {
 		}
 		g.droppedTotal.Add(1)
 		g.dropped[from]++
+		if isOwn {
+			g.ownDropped.Add(1)
+		}
 		if !trimmed {
 			trimmed = true
 			kept = append(make([]*pb.Message, 0, len(rpc.Publish)), rpc.Publish[:i]...)
@@ -175,6 +286,9 @@ type ConsensusGossipGuardStats struct {
 	// DroppedByPeer is the number of consensus messages dropped per
 	// sending peer.
 	DroppedByPeer map[peer.ID]uint64
+	// Own-signed lane: admitted on it, overflowed to the relay lane, and
+	// dropped with both lanes empty.
+	OwnAdmitted, OwnOverflow, OwnDropped uint64
 }
 
 // Stats returns the guard's counters.
@@ -185,7 +299,8 @@ func (g *ConsensusGossipGuard) Stats() ConsensusGossipGuardStats {
 		by[p] = n
 	}
 	g.mu.Unlock()
-	return ConsensusGossipGuardStats{Admitted: g.admittedTotal.Load(), Dropped: g.droppedTotal.Load(), DroppedByPeer: by}
+	return ConsensusGossipGuardStats{Admitted: g.admittedTotal.Load(), Dropped: g.droppedTotal.Load(), DroppedByPeer: by,
+		OwnAdmitted: g.ownAdmitted.Load(), OwnOverflow: g.ownOverflow.Load(), OwnDropped: g.ownDropped.Load()}
 }
 
 // consensusGossipGuardParams applies (c) to p: no IDONTWANT for any message
@@ -199,6 +314,16 @@ func consensusGossipGuardParams(p pubsub.GossipSubParams) pubsub.GossipSubParams
 // the hotstuff service reads it to register its validator inline with BLS
 // verification (b).
 func (s *Service) ConsensusGossipGuardEnabled() bool { return s.gossipGuard != nil }
+
+// SetConsensusSignerLane turns on the guard's own-signed lane (see
+// ConsensusGossipGuard.SetSignerLane); false when the guard is off.
+func (s *Service) SetConsensusSignerLane(decode ConsensusSignerDecoder, peerIndex map[peer.ID]int) bool {
+	if s.gossipGuard == nil {
+		return false
+	}
+	s.gossipGuard.SetSignerLane(decode, peerIndex)
+	return true
+}
 
 // ConsensusGossipGuard returns the guard, nil when off.
 func (s *Service) ConsensusGossipGuard() *ConsensusGossipGuard { return s.gossipGuard }
