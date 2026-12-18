@@ -210,11 +210,14 @@ with the guard off, relays forward votes unverified and gossip carries no author
 (`ConsensusEvent.From`, the gossip forwarder) is usually an honest relay and no per-peer bound decides anything;
 a per-key bound stays ruled out. Each side-record view allows at most 4n+8 verifications, and an engine-wide
 token bucket of 4n+8, refilled at most once per max(view advance, 1 s), stops a forger from multiplying the
-per-view cap by the view-advance rate. A verified recorded root is never deleted and an incoming copy is never dropped because of the bound; past it a copy may fill an
-empty first slot but triggers no verification.
+per-view cap by the view-advance rate (its size follows the current set). A verified recorded root is never
+deleted and an incoming copy is never dropped because of the bound; past it a copy may fill an empty first slot
+but triggers no verification.
 
-Stated limit: non-leader evidence is best effort. A forger who saturates the bound in a view stops NON-LEADER
-evidence for that view. The leader path is unchanged, so the result is never worse than before (leader-only).
+Stated limit: non-leader evidence is best effort. A forger who drains the engine-wide bucket (about 4n+8 forged
+copies per second) stops NON-LEADER evidence in every reachable view for that refill interval; one who spends a
+view's cap stops it for that view. The leader path is unchanged, so the result is never worse than before
+(leader-only).
 Until the guard runs on every validator, the leader's record remains the only guaranteed one. With the guard
 on, copies carrying the verified flag will skip re-verification and the bound (not implemented yet).
 
