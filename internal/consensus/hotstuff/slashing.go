@@ -67,7 +67,10 @@ func equivocationKey(view ViewNumber, validator ValidatorIndex, kind string) []b
 }
 
 // parseEquivocationKey parses a current or legacy evidence key. kind is ""
-// for a legacy key. ok is false for any other shape.
+// for a legacy key. ok is false for any other shape, and for any key that
+// does not round-trip through equivocationKey (e.g. a leading-zero view
+// "equivocation/05/3"): such a key is skipped, because clearing it by its
+// parsed fields would delete a different key and leave it to be re-slashed.
 func parseEquivocationKey(key string) (view ViewNumber, validator ValidatorIndex, kind string, ok bool) {
 	rest, found := strings.CutPrefix(key, equivocationPrefix)
 	if !found {
@@ -90,6 +93,9 @@ func parseEquivocationKey(key string) (view ViewNumber, validator ValidatorIndex
 	}
 	idx, err := strconv.ParseUint(parts[1], 10, 32)
 	if err != nil {
+		return 0, 0, "", false
+	}
+	if string(equivocationKey(ViewNumber(v), ValidatorIndex(idx), kind)) != key {
 		return 0, 0, "", false
 	}
 	return ViewNumber(v), ValidatorIndex(idx), kind, true
