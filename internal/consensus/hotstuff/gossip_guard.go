@@ -37,9 +37,12 @@
 //   - per (key, root) at most guardMaxReforwards (2) re-forwards, each only
 //     when a carried certificate is strictly higher by view than any
 //     forwarded for that (key, root) and no field carried before is lower;
-//   - a copy received directly from its signer's peer id (member gate
-//     "<index>=<peer id>" entries) is forwarded, and counts toward the
-//     re-forward bound only when it adds nothing higher.
+//   - the signer's own copy is no exception to "strictly higher"
+//     (amendment 2 point B): a copy received directly from the peer mapped
+//     to its signer (member gate "<index>=<peer id>" entries) with a
+//     strictly higher certificate is forwarded even after the two
+//     re-forwards are used, bounded by that peer's own-signed lane; without
+//     a mapping there is no exemption;
 //   - a proposal copy of a known root with another TxRootHash (not in the
 //     signing root, not ordered) is delivered locally only;
 //   - a copy of a known root that is not forwarded is still delivered to the
@@ -274,7 +277,7 @@ type gossipGuard struct {
 	extraRoot    atomic.Uint64 // third or later roots, delivered locally
 	reforward    atomic.Uint64 // re-forwards of a known (key, root)
 	localDeliver atomic.Uint64 // not forwarded, delivered locally by section 8 (a)/(b)
-	ownCopy      atomic.Uint64 // forwards of the signer's own copy that added nothing
+	ownCopy      atomic.Uint64 // re-forwards of the signer's own, higher copy past the bound (exemption)
 	badSig       atomic.Uint64
 	badCert      atomic.Uint64
 	dupKey       atomic.Uint64 // copies of a known (key, root) not re-forwarded
@@ -361,8 +364,10 @@ func (g *gossipGuard) plan(k guardKey, root, cid string, tx types.Hash, c guardC
 		// Section 8: TxRootHash is not ordered; the engine decides.
 		return planLocal, r.sig
 	}
-	higher := c.higherThan(r.carried)
-	if (higher || fromSigner) && (r.reforwards < guardMaxReforwards || (fromSigner && higher)) {
+	// Amendment 2 point B: a re-forward needs a strictly higher carried
+	// certificate, the signer's own copy included; only the copy from the
+	// peer mapped to the signer may pass the bound of two.
+	if c.higherThan(r.carried) && (r.reforwards < guardMaxReforwards || fromSigner) {
 		return planReforward, r.sig
 	}
 	if e.localEligibleLocked(cid, c, fromSigner) {
@@ -398,14 +403,15 @@ func (g *gossipGuard) commit(k guardKey, root, cid string, tx types.Hash, sig []
 	if r.txRoot != tx {
 		return guardLocalOnly, true
 	}
-	higher := c.higherThan(r.carried)
 	switch {
-	case fromSigner && higher:
-		// The signer's own copy that adds something: no count.
-	case higher && r.reforwards < guardMaxReforwards:
+	case !c.higherThan(r.carried):
+		return guardDrop, true
+	case r.reforwards < guardMaxReforwards:
 		r.reforwards++
-	case fromSigner && !higher && r.reforwards < guardMaxReforwards:
-		r.reforwards++
+	case fromSigner:
+		// Amendment 2 point B: the copy received from the peer mapped to
+		// its signer, strictly higher, past the bound of two. Bounded by
+		// that peer's own-signed lane.
 		g.ownCopy.Add(1)
 	default:
 		return guardDrop, true

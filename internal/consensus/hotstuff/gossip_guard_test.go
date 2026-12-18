@@ -306,8 +306,8 @@ func TestGossipGuardReforwardHigherCert(t *testing.T) {
 		{"higher 1", v - 2, "relay", pubsub.ValidationAccept},
 		{"higher 2", v - 1, "relay", pubsub.ValidationAccept},
 		{"higher 3, bound reached", v, "relay", pubsub.ValidationIgnore},
-		{"signer's own, higher: no count", v, signerPeer, pubsub.ValidationAccept},
-		{"signer's own, nothing higher, bound reached", v, signerPeer, pubsub.ValidationIgnore},
+		{"signer's own, higher, past the bound (exemption)", v, signerPeer, pubsub.ValidationAccept},
+		{"signer's own, nothing higher", v, signerPeer, pubsub.ValidationIgnore},
 	}
 	for _, st := range steps {
 		if r := val(ctx, st.from, guardMsg(t, tm(st.high), st.from)); r != st.want {
@@ -318,14 +318,28 @@ func TestGossipGuardReforwardHigherCert(t *testing.T) {
 		t.Fatalf("stats %+v (want 3 re-forwards and one pairing for the one signature)", st)
 	}
 
-	// A fresh key: the signer's own copy that adds nothing counts toward the
-	// bound (two such copies forwarded, the third not).
+	// A fresh key: the signer's own copy that adds nothing is not
+	// re-forwarded (amendment 2 point B, strict reading).
 	sig3 := k.sign(3, e.timeoutSigningMessage(v))
 	t3 := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(v - 1), Sender: 3, Signature: sig3}}
 	s.guard.signerPeer[3] = "member-3"
-	for j, want := range []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore} {
+	for j, want := range []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationIgnore, pubsub.ValidationIgnore} {
 		if r := val(ctx, "member-3", guardMsg(t, t3, "member-3")); r != want {
 			t.Fatalf("own copy %d: %v, want %v", j, r, want)
+		}
+	}
+	// Without a mapping there is no exemption: the bound of two holds for
+	// a strictly higher copy from the signer's (unmapped) peer.
+	sig4 := k.sign(4, e.timeoutSigningMessage(v))
+	t4 := func(high ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(high), Sender: 4, Signature: sig4}}
+	}
+	for j, st := range []struct {
+		high ViewNumber
+		want pubsub.ValidationResult
+	}{{v - 4, pubsub.ValidationAccept}, {v - 3, pubsub.ValidationAccept}, {v - 2, pubsub.ValidationAccept}, {v - 1, pubsub.ValidationIgnore}} {
+		if r := val(ctx, "member-4", guardMsg(t, t4(st.high), "member-4")); r != st.want {
+			t.Fatalf("unmapped signer copy %d: %v, want %v", j, r, st.want)
 		}
 	}
 }
