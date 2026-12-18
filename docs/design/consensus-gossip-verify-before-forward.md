@@ -580,3 +580,40 @@ earlier runs +0.8 to +5.0 ms at the same cadence, so the spread between single r
 of the margin. Not yet separated from noise: needs >= 3 interleaved runs in one slot, with and without the
 `floodSideRecord` step (the only change on the measured path besides the flag plumbing).
 
+
+### 14.2 Second review and amendment 2 (2026-12-18)
+
+Fixes on top of 8c7633476, one commit each with its test (review
+`audit-notes/REVIEW-consensus-gossip-guard-8c7633476-20261218-0632.md`, ruling
+`audit-notes/RULING-flood-phase2-amendment-2-cert-only-and-clarifications-2026-12-18.md`). Not re-measured: the
+section 9 turn is the coordinator's.
+- **A / B1, certificate-only messages.** A PrepareQCMsg or Decide must carry a certificate of its own view and block
+  hash, at a view other than 0, verified in its type's domain (vote for PrepareQC, commit for Decide). A failing copy
+  is Ignored, not handed to the engine, and takes no root slot. The forward-ahead gate covers every type, Decide
+  included, with no key state above current+2: a far Decide is forwarded only when its bound CommitQC verifies.
+- **N1.** With the guard on, the H2-v4 Decide topic validator verifies the CommitQC (`VerifyH2V4Decide`, view 0
+  refused) before Accept; a failure is Ignore.
+- **S1.** A carried certificate at view 0 is absent in `carriedOf` / `carriedID`.
+- **S7 strict (ruling point B).** A re-forward needs a strictly higher carried certificate, the signer's own copy
+  included. Only a strictly higher copy received from the peer mapped to its signer passes the bound of two
+  (bounded by that peer's own lane); no mapping, no exemption.
+- **S9.** Local deliveries outside the forward path are bounded: a third root by rule (a)/(b); other TxRootHashes of
+  a forwarded proposal root at most 2 distinct; bad-certificate copies once per key from relays, once per carried
+  certificate from the signer's peer.
+- **S6.** Stale (late window) and far-ahead votes and commit votes get the guard's signature check with no forwarding
+  state: forged copies are dropped, genuine ones carry the verified flag.
+- **S8.** Guard local hand-offs have their own queue (`gossipGuard.local`, 4096), drained next to the stale queue;
+  a full queue is counted and warned.
+- **N2 / N3.** Warnings when the guard runs without `<index>=<peer id>` entries, or on a chain that is not profile 1.
+- **S2 (section 7(c)).** IDONTWANT threshold = `MaxConsensusWireMsg` + 1 (76,491 B), pinned by a hotstuff test;
+  blocks and transactions above it keep IDONTWANT.
+- **S4.** Idle buckets swept once a minute; every per-peer map capped at 4096 peers (shared overflow entry above).
+- **S5.** The signer decode has its own per-peer budget (default relay + own budget per window), and no decode runs
+  while the own lane is empty.
+- **S3.** Guard on + peer scoring on (discovery on) + non-zero `BehaviourPenaltyWeight` refuses to start, naming
+  `--p2p.consensus-gossip-guard`, `--p2p.no-discovery` and the weight; the weight is never zeroed.
+- **N4.** Malformed and field-invalid messages are still Rejected; every guard check answers Ignore (test).
+- **Flood test.** `floodSideRecord` runs on its own goroutine behind a buffered channel (it was on the subscription
+  goroutine, inside the measured path); new certificate-only case: three forged PrepareQC and three forged Decide
+  copies before the genuine ones, which must be the one root forwarded and reach every member.
+- N5 unchanged (held).
