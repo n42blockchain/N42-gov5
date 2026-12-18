@@ -666,9 +666,12 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			m := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: certs[high], Sender: 0, Signature: sig}}
 			resend = append(resend, floodMsg{origin: 0, msg: m, wire: vtfGossipTB(t, m), hash: floodContentHash(t, m)})
 		}
+		// Expected only where it is sent (not in the own-lane case).
 		rec.mu.Lock()
 		for _, m := range resend {
-			rec.origin[m.hash] = 0
+			if !opt.relayOnly {
+				rec.origin[m.hash] = 0
+			}
 		}
 		rec.mu.Unlock()
 	}
