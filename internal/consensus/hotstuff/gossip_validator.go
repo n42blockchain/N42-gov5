@@ -417,12 +417,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			case guardLocalOnly:
 				if !delivered {
-					select {
-					case late <- lateGossip{msg: msg, from: from, rxAt: rxAt, verified: verified}:
-						guard.localHandoff.Add(1)
-					default:
-						guard.lateFull.Add(1)
-					}
+					guard.handOff(lateGossip{msg: msg, from: from, rxAt: rxAt, verified: verified})
 				}
 				return pubsub.ValidationIgnore
 			}
@@ -437,13 +432,22 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 // sends them down its late paths (checkLateVote, checkLateCommitVote,
 // checkStaleProposal) and records any piggybacked TC, as it did when the
 // handler saw every message.
+//
+// With the consensus gossip guard on it also drains the guard's own queue of
+// local-only copies (gossipGuard.local, review S8).
 func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 	defer s.wg.Done()
+	var local <-chan lateGossip
+	if s.guard != nil {
+		local = s.guard.local
+	}
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case g := <-late:
+			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip", g.verified)
+		case g := <-local:
 			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip", g.verified)
 		}
 	}

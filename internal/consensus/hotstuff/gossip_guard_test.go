@@ -37,6 +37,7 @@ func TestGossipGuardVerdicts(t *testing.T) {
 	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}
 	s.guard = newGossipGuard()
 	late := make(chan lateGossip, 64)
+	s.guard.local = late
 	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
 	ctx := context.Background()
 	const v = ViewNumber(50)
@@ -294,6 +295,9 @@ func guardFixture(t *testing.T) (*floodKeys, *ConsensusEngine, *Service, pubsub.
 	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}
 	s.guard = newGossipGuard()
 	late := make(chan lateGossip, 64)
+	// The tests read stale and guard hand-offs from one channel; the
+	// separate queues are tested in TestGossipGuardOwnHandOffQueue.
+	s.guard.local = late
 	e.viewHint.Store(50)
 	return &floodKeys{setup: setup, ref: e}, e, s, s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late), late
 }
@@ -696,5 +700,33 @@ func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
 	good := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 3, Signature: sig}}
 	if r := val(ctx, "relay", guardMsg(t, good, "relay")); r != pubsub.ValidationAccept {
 		t.Fatalf("genuine vote after bad-certificate copies: %v, want accept", r)
+	}
+}
+
+// Review S8: guard hand-offs have their own queue. A full stale late queue
+// does not stop a local-only copy from reaching the engine, and a full
+// guard queue is counted.
+func TestGossipGuardOwnHandOffQueue(t *testing.T) {
+	k, e, s, _, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	stale := make(chan lateGossip) // unbuffered, nobody reads: always full
+	s.guard.local = make(chan lateGossip, 1)
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, stale)
+	bad := func(voter int) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: ValidatorIndex(voter),
+			Signature: k.sign(voter, e.voteSigningMessage(v, floodBlock(v))),
+			HighTC:    &TimeoutCertificate{View: v - 1, AggregateSignature: k.sign(floodByz, []byte("x")), Signers: floodQuorumBitmap()}}}
+	}
+	_ = val(ctx, "relay", guardMsg(t, bad(1), "relay"))
+	select {
+	case <-s.guard.local:
+	default:
+		t.Fatal("local-only copy lost while the stale queue was full")
+	}
+	_ = val(ctx, "relay", guardMsg(t, bad(2), "relay"))
+	_ = val(ctx, "relay", guardMsg(t, bad(3), "relay"))
+	if st := s.guard.stats(); st.LateFull != 1 || st.LocalHandoff != 2 {
+		t.Fatalf("stats %+v, want 2 hand-offs and 1 counted drop", st)
 	}
 }

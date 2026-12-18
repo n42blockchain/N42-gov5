@@ -68,6 +68,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
+	"github.com/n42blockchain/N42/log"
 )
 
 // guardForwardAhead is how many views ahead of this node a relayed message
@@ -301,12 +302,36 @@ type gossipGuard struct {
 	farFuture    atomic.Uint64
 	unknownSet   atomic.Uint64
 	localHandoff atomic.Uint64 // handed to the engine via the late path
-	lateFull     atomic.Uint64 // late path full, dropped
+	lateFull     atomic.Uint64 // local hand-off queue full, dropped
+
+	// local is the queue of local-only copies to the engine (handOff),
+	// drained by lateGossipLoop next to the stale late queue.
+	local        chan lateGossip
 	lateVerified atomic.Uint64 // stale or far-ahead votes whose signature voteSig verified
 }
 
+// guardLocalQueue bounds the guard's local hand-offs to the engine. It is a
+// queue of its own (review S8): stale traffic on the late queue can never
+// crowd out a copy the guard decided to deliver but not forward, which
+// pubsub has already marked seen.
+const guardLocalQueue = 4096
+
 func newGossipGuard() *gossipGuard {
-	return &gossipGuard{forwarded: make(map[guardKey]*guardEntry)}
+	return &gossipGuard{forwarded: make(map[guardKey]*guardEntry), local: make(chan lateGossip, guardLocalQueue)}
+}
+
+// handOff queues a local-only copy for the engine; a full queue drops it,
+// counted and warned (it was marked seen, so no other copy replaces it).
+func (g *gossipGuard) handOff(lg lateGossip) {
+	select {
+	case g.local <- lg:
+		g.localHandoff.Add(1)
+	default:
+		if n := g.lateFull.Add(1); n <= 5 || n%100 == 0 {
+			log.Warn("hotstuff: gossip guard local hand-off queue full, copy dropped",
+				"type", lg.msg.Type, "view", messageView(*lg.msg), "dropped", n, "queue", guardLocalQueue)
+		}
+	}
 }
 
 // gossipGuardStats is a snapshot of the counters.

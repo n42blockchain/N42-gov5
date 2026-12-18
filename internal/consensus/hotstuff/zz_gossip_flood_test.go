@@ -595,19 +595,25 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				}
 			}
 		}()
+		var guardLocal <-chan lateGossip // the guard's own hand-off queue
+		if s.guard != nil {
+			guardLocal = s.guard.local
+		}
 		go func() {
 			defer wg.Done()
 			for {
+				var g lateGossip
 				select {
 				case <-ctx.Done():
 					return
-				case g := <-late:
-					rec.noteEq(i, e, g.msg)
-					rec.noteVictim(i, g.msg)
-					rec.record(i, floodContentHash(t, g.msg), true)
-					// After the arrival stamp, so it adds no latency.
-					floodSideRecord(e, g.msg, string(g.from), g.verified)
+				case g = <-late:
+				case g = <-guardLocal:
 				}
+				rec.noteEq(i, e, g.msg)
+				rec.noteVictim(i, g.msg)
+				rec.record(i, floodContentHash(t, g.msg), true)
+				// After the arrival stamp, so it adds no latency.
+				floodSideRecord(e, g.msg, string(g.from), g.verified)
 			}
 		}()
 		sub, err := ps[i].SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
