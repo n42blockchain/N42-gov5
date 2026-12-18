@@ -30,7 +30,7 @@ seconds. The large gap comes only from rehearsals that signed with the live keys
 |---|---|
 | `off` (default) | today: walk to F by TCs, with back-off |
 | `direct` | floor entry: at start, enter E = FloorEntryView(F) without a certificate |
-| `fixed-base` | fallback: keep the TC walk, but while view <= F (E = FloorEntryView(F), F the operator floor of this start; E is the last walk view) the view timer is the base timeout (c = 0 for the timer only; c itself is still counted and journalled). A journalled or view-report floor alone never switches the back-off off. Applied on the production arm paths: `resetPacemakerOnEntry` -> `armAnchored` on every view entry; `rearmBase` after the node's own Timeout is the base in every mode |
+| `fixed-base` | fallback: keep the TC walk, but while view <= E (E = FloorEntryView(F), F the operator floor of this start; E is the last walk view) the view timer is the base timeout (c = 0 for the timer only; c itself is still counted and journalled). A journalled or view-report floor alone never switches the back-off off. Applied on the production arm paths: `resetPacemakerOnEntry` -> `armAnchored` on every view entry; `rearmBase` after the node's own Timeout is the base in every mode |
 
 ### 2.1 Direct entry (`EnterOperatorFloor`)
 
@@ -45,7 +45,9 @@ With F the operator floor of **this** start, and E = FloorEntryView(F):
      CP1 start (view q + 1) is left to the gap rule.
    - `ErrFloorEntryStarted`: the engine already handled an event, timer expiry, announce, view report
      (built, adopted, or setting the floor), view certificate or seal reservation. The entry runs only
-     at recovery.
+     at recovery. The miner starts before the HotStuff service, so a seal reservation during
+     `recoverState` would fail a direct start with this error; that is the safe direction, and it is
+     unlikely because HotStuff sealing is leader-driven after the downloader finishes.
    - `ErrFloorEntryPast`: the member is already at or past E.
    - `ErrFloorEntryRepeat` (one-shot): the journal already holds a floor >= F. A second start with the
      same (or a lower) F, after a direct entry or after an `off` start that journalled F, is refused;
@@ -250,7 +252,9 @@ highest_timeout_view, vote_floor + flags.
   name differs). `TestFloorEntryPinDecoderSource` re-checks the copy against `git show 3fc75ccb` and
   checks that the helpers it calls (`codec.go`, `join_cert.go` byte-identical, `readLenPrefixed`, the
   record constants) are unchanged since the pin; it skips when the pin commit is not in the local
-  repository, and fails instead under `N42_REQUIRE_PIN_SOURCE=1`. The pin's record constants are parsed
+  repository, and fails instead under `N42_REQUIRE_PIN_SOURCE=1`. The Makefile exports it for `test`,
+  `test-short`, `test-verbose`, `race`, `cover` and `test-cover` (so `make ci` and `make ci-full` set
+  it); those targets need the full history. The pin's record constants are parsed
   from its source and compared with the current values.
 - `TestFloorEntryRecordPinLayout` decodes the fresh-entry record at the cutover numbers with that copy:
   view = floor = E = 14,744,488, not pending. `TestFloorEntryFleetDirect` decodes node 0's record after
