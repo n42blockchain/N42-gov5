@@ -938,12 +938,43 @@ func (g *gossipGuard) farAhead(ce *ConsensusEngine, msg *ConsensusMsg, current, 
 		}
 		return guardLocalOnly, verified
 	}
+	// Eighth-round ruling: a far-ahead Proposal, Timeout or NewView inside
+	// the future window is still delivered locally without a signature
+	// check, but only once its carried certificates verify off the engine
+	// lock (view-0 ones must be empty); otherwise it is dropped. Forged
+	// certificates are unique per copy, so the engine's failure cache
+	// would not bound their pairings under e.mu.
+	if !g.offPathCertsOK(ce, msg) {
+		return guardDrop, false
+	}
 	return guardLocalOnly, false
 }
 
-// voteSig checks the voter's BLS signature of a Vote or CommitVote that is
-// not forwarded (stale inside the late window, or far ahead), with no
-// forwarding bookkeeping (review S6). ok is false for a forged copy (drop
+// offPathCertsOK verifies the certificates a copy handed to the engine off
+// the forwarding path carries (verifyCarriedCerts, certificate cache,
+// view-0 emptiness rule), off the engine lock. With no known validator set
+// nothing can be verified and the copy goes on as without the guard (as
+// on the main path, counted as unknownSet).
+func (g *gossipGuard) offPathCertsOK(ce *ConsensusEngine, msg *ConsensusMsg) bool {
+	vs := ce.p1SetHint.Load()
+	if vs == nil {
+		g.unknownSet.Add(1)
+		return true
+	}
+	t0 := time.Now()
+	err := verifyCarriedCerts(ce, msg, vs)
+	g.certNs.Add(int64(time.Since(t0)))
+	if err != nil {
+		g.badCert.Add(1)
+		return false
+	}
+	return true
+}
+
+// voteSig checks a Vote or CommitVote that is not forwarded (stale inside
+// the late window, or far ahead), with no forwarding bookkeeping: the
+// voter's BLS signature (review S6) and, by the eighth-round ruling, its
+// carried HighTC (offPathCertsOK). ok is false for a forged copy (drop
 // it); verified reports that the signature was checked (false with no known
 // set, when the copy goes on unflagged as without the guard). Other types:
 // ok, not verified.
@@ -951,7 +982,14 @@ func (g *gossipGuard) voteSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verif
 	if msg.Type != MsgVote && msg.Type != MsgCommitVote {
 		return true, false
 	}
-	return g.signerSig(ce, msg)
+	ok, verified = g.signerSig(ce, msg)
+	if !ok || !verified {
+		return ok, verified
+	}
+	if !g.offPathCertsOK(ce, msg) {
+		return false, false
+	}
+	return true, true
 }
 
 // stallNewView checks a NewView below the F2 forwarding floor before it is

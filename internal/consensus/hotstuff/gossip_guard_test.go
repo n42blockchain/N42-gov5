@@ -1245,3 +1245,96 @@ func TestGossipGuardViewZeroCertMustBeEmpty(t *testing.T) {
 		t.Fatalf("timeout with the genesis HighQC: %v, want accept", r)
 	}
 }
+
+// Eighth-round ruling: every copy handed to the engine off the forwarding
+// path has its carried certificates verified first (view-0 ones must be
+// empty). For each hand-off kind (stale and far-ahead votes and commit
+// votes; far-ahead Proposal, Timeout and NewView inside the future
+// window) a copy with a forged carried certificate is not handed off, and
+// the same copy with a genuine certificate is.
+func TestGossipGuardOffPathCarriedCerts(t *testing.T) {
+	k, e, _, val, late := guardFixture(t)
+	ctx := context.Background()
+	const current = ViewNumber(50)
+	e.viewHint.Store(uint64(current))
+	drain := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	forgedQC := func(v ViewNumber) QuorumCertificate {
+		q := k.voteQC(v)
+		q.AggregateSignature = k.sign(0, []byte("not a quorum"))
+		return q
+	}
+	forgedTC := func(v ViewNumber) *TimeoutCertificate {
+		tc := k.tc(v, k.voteQC(v-1))
+		tc.HighQC = forgedQC(v - 1)
+		return &tc
+	}
+	goodTC := func(v ViewNumber) *TimeoutCertificate {
+		tc := k.tc(v, k.voteQC(v-1))
+		return &tc
+	}
+	view0TC := func(v ViewNumber) *TimeoutCertificate {
+		return &TimeoutCertificate{View: 0, HighQC: forgedQC(v - 1)}
+	}
+	stale, far := current-3, current+guardForwardAhead+5
+	signer := 0
+	vote := func(v ViewNumber, tc *TimeoutCertificate) *ConsensusMsg {
+		signer++
+		i := signer % floodByz
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: ValidatorIndex(i),
+			Signature: k.sign(i, e.voteSigningMessage(v, floodBlock(v))), HighTC: tc}}
+	}
+	commitVote := func(v ViewNumber, tc *TimeoutCertificate) *ConsensusMsg {
+		signer++
+		i := signer % floodByz
+		return &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: v, BlockHash: floodBlock(v), Voter: ValidatorIndex(i),
+			Signature: k.sign(i, e.commitSigningMessage(v, floodBlock(v))), HighTC: tc}}
+	}
+	proposal := func(justify QuorumCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: far, BlockHash: floodBlock(far), JustifyQC: justify,
+			Proposer: e.LeaderForView(far, e.p1SetHint.Load()), Signature: k.sign(0, []byte("unchecked far ahead")), TxRootHash: floodBlock(1)}}
+	}
+	timeout := func(high QuorumCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: far, HighQC: high, Sender: 2,
+			Signature: k.sign(2, e.timeoutSigningMessage(far))}}
+	}
+	newView := func(tc TimeoutCertificate) *ConsensusMsg {
+		l := e.LeaderForView(far, e.p1SetHint.Load())
+		return &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: far, TimeoutCert: tc, Leader: l,
+			Signature: k.sign(int(l), e.newViewSigningMessage(far))}}
+	}
+	cases := []struct {
+		name         string
+		forged, good *ConsensusMsg
+	}{
+		{"stale vote", vote(stale, forgedTC(stale-1)), vote(stale, goodTC(stale-1))},
+		{"stale vote, view-0 HighTC", vote(stale, view0TC(stale)), vote(stale, nil)},
+		{"stale commit vote", commitVote(stale, forgedTC(stale-1)), commitVote(stale, goodTC(stale-1))},
+		{"far-ahead vote", vote(far, forgedTC(far-1)), vote(far, goodTC(far-1))},
+		{"far-ahead commit vote", commitVote(far, forgedTC(far-1)), commitVote(far, goodTC(far-1))},
+		{"far-ahead proposal", proposal(forgedQC(far - 1)), proposal(k.voteQC(far - 1))},
+		{"far-ahead timeout", timeout(forgedQC(far - 2)), timeout(k.voteQC(far - 2))},
+		{"far-ahead new view", newView(*forgedTC(far - 1)), newView(*goodTC(far - 1))},
+	}
+	for _, c := range cases {
+		if r := val(ctx, "relay", guardMsg(t, c.forged, "relay")); r == pubsub.ValidationAccept {
+			t.Fatalf("%s with a forged certificate: forwarded", c.name)
+		}
+		if n := drain(); n != 0 {
+			t.Fatalf("%s with a forged certificate handed to the engine", c.name)
+		}
+		_ = val(ctx, "relay", guardMsg(t, c.good, "relay"))
+		if n := drain(); n != 1 {
+			t.Fatalf("%s with a genuine certificate: %d hand-offs, want 1", c.name, n)
+		}
+	}
+}
