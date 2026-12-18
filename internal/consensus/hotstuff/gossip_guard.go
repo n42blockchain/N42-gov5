@@ -953,21 +953,29 @@ func consensusMsgSigner(msg *ConsensusMsg) (ValidatorIndex, bool) {
 }
 
 // consensusSignerDecoder is the p2p guard's own-signed lane decoder for
-// topic: snappy and SSZ decode only (no BLS, no engine state), so it is
-// safe on pubsub's event loop.
+// topic. It peeks the type and signer index from a decoded prefix of at
+// most signerPeekMaxPrefix bytes (peekConsensusSigner), not a full decode,
+// so it costs the same at any message size and the guard can run it on
+// every copy before any budget is charged (coordinator ruling F1). No BLS,
+// no engine state: safe on pubsub's event loop.
 func (s *Service) consensusSignerDecoder(enc encoder.NetworkEncoding, topic string) func(string, []byte) (int, bool) {
+	_ = enc // the gossip encoding is one snappy block (encoder.SszNetworkEncoder)
 	return func(t string, data []byte) (int, bool) {
 		if t != topic {
 			return 0, false
 		}
-		msg, _, err := s.decodeConsensusWire(enc, data)
-		if err != nil {
-			return 0, false
-		}
-		idx, ok := consensusMsgSigner(msg)
+		bp := signerPeekBufs.Get().(*[]byte)
+		_, idx, ok := peekConsensusSigner(data, *bp)
+		signerPeekBufs.Put(bp)
 		return int(idx), ok
 	}
 }
+
+// signerPeekBufs holds the peek's prefix buffers.
+var signerPeekBufs = sync.Pool{New: func() any {
+	b := make([]byte, 0, signerPeekMaxPrefix)
+	return &b
+}}
 
 // gossipGuardOn reports whether the P2P layer runs the consensus gossip guard.
 func gossipGuardOn(p any) bool {
