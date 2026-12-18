@@ -753,3 +753,36 @@ hand-off kind.
 Not changed: the bad-certificate local delivery of ruling section 4 (`badCertLocalOrDrop`) still hands a copy whose
 signature verified but whose certificate failed to the engine, bounded per key (`guardMaxBadCertLocal` relayed
 copies, and the signer's own copy once per distinct carried certificate, within its own-lane budget).
+
+### 14.9 Amendment 4: optional certificates are stripped, not verified by the engine (2026-12-18)
+
+Ruling `audit-notes/RULING-flood-phase2-amendment-4-strip-optional-cert-2026-12-18.md` (eighth review SF1/SF2).
+- **Rule.** A copy whose signature verified but whose optional carried certificate failed (the HighTC of a Vote,
+  CommitVote or TimeoutMessage; `optionalCertSlot`) is delivered locally with that certificate removed, at most once
+  per (type, view, signer, root), never for a root already forwarded for the key, for at most 4 roots per key
+  (`guardMaxStrippedRoots` = forwarded roots + local extra roots), and is not forwarded. This holds on the main
+  bad-certificate path (`check`) and the off-path routes (stale and far-ahead votes and commit votes, far-ahead
+  Timeouts; `offPathCerts`). A far-ahead Timeout has its signature verified before it is stripped. The engine thus
+  receives the genuine signed message and never verifies a forged certificate, whatever number of distinct
+  certificates a sender forges, so the per-carried-certificate rule-(a) delivery of the old bad-certificate path
+  (`badCertLocalOrDrop`, removed) no longer bounds anything.
+- **Validity-defining certificates stay drop-on-fail.** Proposal JustifyQC and PrepareQC, the NewView TC and the
+  Timeout HighQC: a copy whose one of these fails is dropped, not forwarded, not delivered, and takes no slot, so a
+  genuine copy from another peer is unaffected (`verifyCarriedCertsSplit` reports the two classes separately).
+- **Why stripping is sound.** The HighTC is not in the signing root of any of the three types, so removing it changes
+  no byte the signature covers, and the engine verifies the stripped copy against the same message:
+  - signing roots: `voteSigningMessage(view, blockHash)` (internal/consensus/hotstuff/interop_v4.go:124),
+    `commitSigningMessage(view, blockHash)` (interop_v4.go:131), `timeoutSigningMessage(view)` (interop_v4.go:138);
+    the guard keys and checks the signature with these (gossip_guard.go `gossipGuardKey`), and the engine checks
+    Vote, CommitVote and Timeout signatures with the same functions (engine.go:932-936);
+  - the HighTC is optional on the wire (`encodeOptionalTC` / `decodeOptionalTC`, codec.go:188: an absent field decodes
+    to nil), honest messages carry no HighTC when the node holds no TC, and the engine skips a nil HighTC
+    (`processEmbeddedTC`, engine.go:2817-2821).
+  What a stripped copy loses is only the piggybacked TC (SyncInfo), which the node gets from any honest copy or
+  NewView instead.
+- **Tests.** `TestGossipGuardStripOptionalCert`: a genuine late vote with a forged HighTC is handed off once,
+  stripped; the same vote re-wrapped with another forged HighTC from the signer's own peer is not handed off again; a
+  Timeout whose HighQC fails is dropped; a Timeout with only a forged HighTC is delivered stripped and the genuine one
+  is still forwarded. `TestGossipGuardOffPathCarriedCerts` and `TestGossipGuardLocalDeliveryBounds` updated.
+- **Interop (amendment 4 point 4).** The view-0 emptiness rule (14.7) assumes all three clients encode the genesis QC
+  and an absent HighTC as empty; to be confirmed per client before guard nodes run in a mixed fleet.
