@@ -73,8 +73,11 @@ func TestConsensusGossipGuardBudget(t *testing.T) {
 // (c): no IDONTWANT below the router's message cap.
 func TestConsensusGossipGuardIDontWant(t *testing.T) {
 	p := consensusGossipGuardParams(pubsubGossipParam())
-	if p.IDontWantMessageThreshold <= int(GossipMaxSize()) {
-		t.Fatalf("threshold %d not above the wire cap %d", p.IDontWantMessageThreshold, GossipMaxSize())
+	if p.IDontWantMessageThreshold != ConsensusGossipIDontWantThreshold || ConsensusGossipIDontWantThreshold != 76490+1 {
+		t.Fatalf("threshold %d, want the consensus wire maximum 76490 + 1", p.IDontWantMessageThreshold)
+	}
+	if p.IDontWantMessageThreshold >= int(GossipMaxSize()) {
+		t.Fatalf("threshold %d at or above the wire cap %d: IDONTWANT off for every topic", p.IDontWantMessageThreshold, GossipMaxSize())
 	}
 	if pubsubGossipParam().IDontWantMessageThreshold != pubsub.GossipSubIDontWantMessageThreshold {
 		t.Fatal("default params changed")
@@ -189,7 +192,7 @@ func TestConsensusGossipGuardOffOptions(t *testing.T) {
 			t.Fatalf("guard on: %d options, want %d + 1", on, off)
 		}
 		want := pubsubGossipParam()
-		want.IDontWantMessageThreshold = int(GossipMaxSize()) + 1
+		want.IDontWantMessageThreshold = ConsensusGossipIDontWantThreshold
 		if !reflect.DeepEqual(s.gossipParams(), want) {
 			t.Fatal("guard on: gossip parameters differ beyond the IDONTWANT threshold")
 		}

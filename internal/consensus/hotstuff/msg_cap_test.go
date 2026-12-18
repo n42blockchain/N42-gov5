@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/n42blockchain/N42/internal/p2p"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/params"
 )
@@ -58,5 +59,13 @@ func TestDecodeConsensusGossipLegacyUnchanged(t *testing.T) {
 func TestMaxConsensusWireMsgCoversCap(t *testing.T) {
 	if MaxConsensusWireMsg < MaxConsensusMsg {
 		t.Fatalf("wire bound %d below decoded cap %d", MaxConsensusWireMsg, MaxConsensusMsg)
+	}
+}
+
+// The guard's IDONTWANT threshold (internal/p2p) is one byte above this
+// package's consensus wire maximum (review S2).
+func TestGossipGuardIDontWantThresholdIsConsensusWireMax(t *testing.T) {
+	if p2p.ConsensusGossipIDontWantThreshold != MaxConsensusWireMsg+1 {
+		t.Fatalf("p2p threshold %d, want MaxConsensusWireMsg+1 = %d", p2p.ConsensusGossipIDontWantThreshold, MaxConsensusWireMsg+1)
 	}
 }

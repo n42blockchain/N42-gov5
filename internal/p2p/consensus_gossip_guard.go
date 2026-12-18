@@ -305,10 +305,26 @@ func (g *ConsensusGossipGuard) Stats() ConsensusGossipGuardStats {
 		OwnAdmitted: g.ownAdmitted.Load(), OwnOverflow: g.ownOverflow.Load(), OwnDropped: g.ownDropped.Load()}
 }
 
-// consensusGossipGuardParams applies (c) to p: no IDONTWANT for any message
-// the router can carry, so none is sent before validation.
+// ConsensusGossipIDontWantThreshold is the IDONTWANT threshold with the
+// guard on (design note section 7(c), review S2): one byte above the
+// largest snappy encoding of a profile-1 consensus message
+// (hotstuff.MaxConsensusWireMsg = snappy.MaxEncodedLen(64 KiB); a hotstuff
+// test pins the equality, this package cannot import hotstuff).
+//
+// Trade-off: pubsub sends IDONTWANT in Preprocess, after the RPC inspector
+// but before validation. Above this size an IDONTWANT for a consensus
+// message is never sent, so no copy is suppressed before it is validated.
+// Blocks and transactions larger than it keep IDONTWANT (raising it to the
+// wire cap, as the prototype did, switched IDONTWANT off for them for no
+// consensus gain); those between the default 1 KiB and this size lose it on
+// guard nodes and cost some duplicate bandwidth.
+const ConsensusGossipIDontWantThreshold = 32 + (64 << 10) + (64<<10)/6 + 1
+
+// consensusGossipGuardParams applies (c) to p: no IDONTWANT for a message up
+// to the consensus wire maximum, so none is sent for a consensus message
+// before validation.
 func consensusGossipGuardParams(p pubsub.GossipSubParams) pubsub.GossipSubParams {
-	p.IDontWantMessageThreshold = int(GossipMaxSize()) + 1
+	p.IDontWantMessageThreshold = ConsensusGossipIDontWantThreshold
 	return p
 }
 
