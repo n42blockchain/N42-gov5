@@ -184,11 +184,10 @@ type guardRoot struct {
 // proposals into the engine at its budget rate.
 const guardMaxLocalTxRoots = 2
 
-// guardMaxBadCertLocal bounds, per key, the local deliveries of copies with
-// a valid signature and an invalid carried certificate that do not come
-// from the signer's peer (review S9). The signer's own copies are delivered
-// once per carried certificate, as in rule (a).
-const guardMaxBadCertLocal = 1
+// guardMaxStrippedRoots bounds, per key, the distinct roots delivered
+// stripped of a failing optional certificate (amendment 4): the forwarded
+// roots plus the local extra roots, as for verified copies.
+const guardMaxStrippedRoots = guardMaxRoots + guardMaxExtraRootsLocal
 
 // guardMaxExtraRootsLocal bounds the distinct third and later roots of one
 // key delivered locally (design note section 3: a third or later root is
@@ -207,8 +206,6 @@ type guardEntry struct {
 	// the carried-certificate ids of the signer's own copies delivered.
 	localMax   guardCarried
 	signerSeen map[string]struct{}
-	// badCertLocal counts relayed bad-certificate copies delivered locally.
-	badCertLocal int
 	// extraLocal holds the third and later roots delivered locally (at
 	// most guardMaxExtraRootsLocal; review S9).
 	extraLocal map[string]struct{}
@@ -293,6 +290,11 @@ type gossipGuard struct {
 	mu        sync.Mutex
 	forwarded map[guardKey]*guardEntry
 	floor     ViewNumber // keys below it were pruned
+	// stripped: the roots per key delivered stripped of a failing optional
+	// certificate (amendment 4), on the main path and off it. Keys exist
+	// only for verified signatures of real members inside [floor, current
+	// + FutureViewWindow], pruned with forwarded.
+	stripped map[guardKey]map[string]struct{}
 
 	// signerPeer maps a validator index to its peer id (member gate
 	// "<index>=<peer id>" entries); empty: no own-copy preference.
@@ -316,9 +318,12 @@ type gossipGuard struct {
 	farFuture    atomic.Uint64
 	stale        atomic.Uint64 // Decide / NewView below the committed floor, dropped (NB2)
 	staleNewView atomic.Uint64 // NewView below the current-view floor, local only (F2)
-	unknownSet   atomic.Uint64
-	localHandoff atomic.Uint64 // handed to the engine via the late path
-	lateFull     atomic.Uint64 // local hand-off queue full, dropped
+	// strippedCount: copies delivered with a failing optional certificate
+	// stripped (amendment 4).
+	strippedCount atomic.Uint64
+	unknownSet    atomic.Uint64
+	localHandoff  atomic.Uint64 // handed to the engine via the late path
+	lateFull      atomic.Uint64 // local hand-off queue full, dropped
 
 	// local is the queue of local-only copies to the engine (handOff),
 	// drained by lateGossipLoop next to the stale late queue.
@@ -357,7 +362,7 @@ func (g *gossipGuard) handOff(lg lateGossip) {
 type gossipGuardStats struct {
 	Validated, BLSVerified, Forward, SecondRoot, ExtraRoot, Reforward, OwnCopy, LocalDeliver uint64
 	BadSig, BadCert, DupKey, FarFuture, UnknownSet, LocalHandoff, LateFull                   uint64
-	Stale, StaleNewView                                                                      uint64
+	Stale, StaleNewView, Stripped                                                            uint64
 	ValidateTime, BLSTime, CertTime                                                          time.Duration
 }
 
@@ -368,7 +373,7 @@ func (g *gossipGuard) stats() gossipGuardStats {
 		OwnCopy: g.ownCopy.Load(), LocalDeliver: g.localDeliver.Load(),
 		BadSig: g.badSig.Load(), BadCert: g.badCert.Load(), DupKey: g.dupKey.Load(), FarFuture: g.farFuture.Load(),
 		UnknownSet: g.unknownSet.Load(), LocalHandoff: g.localHandoff.Load(), LateFull: g.lateFull.Load(),
-		Stale: g.stale.Load(), StaleNewView: g.staleNewView.Load(),
+		Stale: g.stale.Load(), StaleNewView: g.staleNewView.Load(), Stripped: g.strippedCount.Load(),
 		ValidateTime: time.Duration(g.validateNs.Load()), BLSTime: time.Duration(g.blsNs.Load()),
 		CertTime: time.Duration(g.certNs.Load()),
 	}
@@ -501,6 +506,11 @@ func (g *gossipGuard) pruneLocked(current ViewNumber) {
 			delete(g.forwarded, old)
 		}
 	}
+	for old := range g.stripped {
+		if old.view < floor {
+			delete(g.stripped, old)
+		}
+	}
 }
 
 // gossipGuardKey is the one-copy key of msg and its signer's signature and
@@ -539,6 +549,35 @@ var errNonEmptyViewZeroCert = errors.New("hotstuff: view-0 certificate is not th
 // at most as ruling section 4 allows) instead of being forwarded with a
 // HighQC nobody verified.
 func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet) error {
+	required, optional := verifyCarriedCertsSplit(ce, msg, vs)
+	if required != nil {
+		return required
+	}
+	return optional
+}
+
+// optionalCertSlot is the optional carried certificate of msg that lies
+// outside its signing root and may be stripped (amendment 4): the HighTC of
+// a Vote, CommitVote or TimeoutMessage. Nil for every other type, whose
+// carried certificates define validity (Proposal JustifyQC and PrepareQC,
+// NewView TC, Timeout HighQC).
+func optionalCertSlot(msg *ConsensusMsg) **TimeoutCertificate {
+	switch p := msg.Payload.(type) {
+	case *Vote:
+		return &p.HighTC
+	case *CommitVote:
+		return &p.HighTC
+	case *TimeoutMessage:
+		return &p.HighTC
+	}
+	return nil
+}
+
+// verifyCarriedCertsSplit verifies msg's carried certificates (rules of
+// verifyCarriedCerts) and reports the validity-defining ones (required) and
+// the optional one (optionalCertSlot; checked only when required is nil)
+// separately.
+func verifyCarriedCertsSplit(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet) (required, optional error) {
 	qc := func(q *QuorumCertificate) error {
 		if q == nil {
 			return nil
@@ -569,29 +608,29 @@ func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet
 	switch p := msg.Payload.(type) {
 	case *Proposal:
 		if err := qc(&p.JustifyQC); err != nil {
-			return err
+			return err, nil
 		}
-		return qc(p.PrepareQC)
+		return qc(p.PrepareQC), nil
 	case *Vote:
-		return tc(p.HighTC)
+		return nil, tc(p.HighTC)
 	case *CommitVote:
-		return tc(p.HighTC)
+		return nil, tc(p.HighTC)
 	case *TimeoutMessage:
 		if err := qc(&p.HighQC); err != nil {
-			return err
+			return err, nil
 		}
-		return tc(p.HighTC)
+		return nil, tc(p.HighTC)
 	case *NewViewMsg:
-		return tc(&p.TimeoutCert)
+		return tc(&p.TimeoutCert), nil
 	case *PrepareQCMsg:
 		// Bound to the message by certOnlyBinding; vote domain, as the
 		// engine checks it (verifyJumpQC).
-		return ce.verifyQCWithSet(&p.QC, vs)
+		return ce.verifyQCWithSet(&p.QC, vs), nil
 	case *Decide:
 		// Commit domain, as the engine checks it (verifyJumpQC).
-		return ce.verifyCommitQCWithSet(&p.CommitQC, vs)
+		return ce.verifyCommitQCWithSet(&p.CommitQC, vs), nil
 	}
-	return nil
+	return nil, nil
 }
 
 // errCertOnlyBinding: a certificate-only message whose certificate is not
@@ -751,16 +790,21 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		sigOK = true // identical to the signature verified for this root
 	}
 	t1 := time.Now()
-	err := verifyCarriedCerts(ce, msg, vs)
+	reqErr, optErr := verifyCarriedCertsSplit(ce, msg, vs)
 	g.certNs.Add(int64(time.Since(t1)))
-	if err != nil {
+	if reqErr != nil || optErr != nil {
 		g.badCert.Add(1)
-		if signing == nil {
-			// A certificate-only message is its certificate: dropped,
-			// not handed to the engine (amendment 2 point A).
+		if signing == nil || reqErr != nil {
+			// A certificate-only message is its certificate (amendment 2
+			// point A), and a certificate that defines a signed message's
+			// validity is part of it (amendment 4 point 2): dropped, not
+			// handed to the engine, no slot taken.
 			return guardDrop, false
 		}
-		return g.badCertLocalOrDrop(k, cid, fromSigner, current), sigOK
+		// Amendment 4 point 1: the signature verified and only the
+		// optional HighTC (outside the signing root) failed. Delivered
+		// locally with it stripped, once per (key, root); not forwarded.
+		return g.stripOptionalOrDrop(msg, k, root, current), sigOK
 	}
 	// Only a copy whose BLS check passed here (the signer's signature, or
 	// for a certificate-only message its certificate, just verified) may
@@ -857,36 +901,49 @@ func (g *gossipGuard) localTxOrDrop(k guardKey, root string, tx types.Hash, cid 
 	return guardDrop
 }
 
-// badCertLocalOrDrop decides local delivery of a copy whose signature
-// verified but whose carried certificate did not (ruling section 4: such a
-// copy is delivered locally and not forwarded). The signer's own copy is
-// delivered once per carried certificate (rule (a)); relayed copies at most
-// guardMaxBadCertLocal times per key. The invalid certificate never raises
-// what rule (b) compares against. Review S9.
-func (g *gossipGuard) badCertLocalOrDrop(k guardKey, cid string, fromSigner bool, current ViewNumber) guardVerdict {
+// stripOptionalOrDrop delivers a copy whose signature verified but whose
+// optional certificate (optionalCertSlot) failed with that certificate
+// stripped, at most once per (type, view, signer, root) on any path (main
+// or off-path), never for a root already forwarded for the key, and for at
+// most guardMaxStrippedRoots roots per key (amendment 4 point 1). The
+// engine then gets the genuine signed message and never verifies the
+// forged certificate, so the bound no longer depends on how many distinct
+// certificates a sender can forge. msg is stripped in place.
+func (g *gossipGuard) stripOptionalOrDrop(msg *ConsensusMsg, k guardKey, root string, current ViewNumber) guardVerdict {
+	slot := optionalCertSlot(msg)
+	if slot == nil {
+		g.dupKey.Add(1)
+		return guardDrop
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	e := g.forwarded[k]
-	if e == nil {
-		e = &guardEntry{roots: make(map[string]*guardRoot, 1)}
-		g.forwarded[k] = e
-		g.pruneLocked(current)
+	g.pruneLocked(current)
+	if k.view < g.floor {
+		g.dupKey.Add(1)
+		return guardDrop
 	}
-	if fromSigner {
-		if _, seen := e.signerSeen[cid]; !seen {
-			if e.signerSeen == nil {
-				e.signerSeen = make(map[string]struct{}, 1)
-			}
-			e.signerSeen[cid] = struct{}{}
-			return guardLocalOnly
+	if e := g.forwarded[k]; e != nil {
+		if _, known := e.roots[root]; known {
+			g.dupKey.Add(1) // the engine has this signed message already
+			return guardDrop
 		}
 	}
-	if e.badCertLocal < guardMaxBadCertLocal {
-		e.badCertLocal++
-		return guardLocalOnly
+	roots := g.stripped[k]
+	if _, seen := roots[root]; seen || len(roots) >= guardMaxStrippedRoots {
+		g.dupKey.Add(1)
+		return guardDrop
 	}
-	g.dupKey.Add(1)
-	return guardDrop
+	if roots == nil {
+		if g.stripped == nil {
+			g.stripped = make(map[guardKey]map[string]struct{})
+		}
+		roots = make(map[string]struct{}, 1)
+		g.stripped[k] = roots
+	}
+	roots[root] = struct{}{}
+	*slot = nil
+	g.strippedCount.Add(1)
+	return guardLocalOnly
 }
 
 // farAhead decides a message more than guardForwardAhead views ahead of
@@ -941,40 +998,60 @@ func (g *gossipGuard) farAhead(ce *ConsensusEngine, msg *ConsensusMsg, current, 
 	// Eighth-round ruling: a far-ahead Proposal, Timeout or NewView inside
 	// the future window is still delivered locally without a signature
 	// check, but only once its carried certificates verify off the engine
-	// lock (view-0 ones must be empty); otherwise it is dropped. Forged
-	// certificates are unique per copy, so the engine's failure cache
-	// would not bound their pairings under e.mu.
-	if !g.offPathCertsOK(ce, msg) {
+	// lock (view-0 ones must be empty); otherwise it is dropped, except
+	// that a Timeout whose only failing certificate is its optional
+	// HighTC is delivered with it stripped once its signature verifies
+	// (amendment 4). Forged certificates are unique per copy, so the
+	// engine's failure cache would not bound their pairings under e.mu.
+	ok, verified := g.offPathCerts(ce, msg, false)
+	if !ok {
 		return guardDrop, false
 	}
-	return guardLocalOnly, false
+	return guardLocalOnly, verified
 }
 
-// offPathCertsOK verifies the certificates a copy handed to the engine off
-// the forwarding path carries (verifyCarriedCerts, certificate cache,
-// view-0 emptiness rule), off the engine lock. With no known validator set
-// nothing can be verified and the copy goes on as without the guard (as
-// on the main path, counted as unknownSet).
-func (g *gossipGuard) offPathCertsOK(ce *ConsensusEngine, msg *ConsensusMsg) bool {
+// offPathCerts verifies the certificates a copy handed to the engine off
+// the forwarding path carries (verifyCarriedCertsSplit, certificate cache,
+// view-0 emptiness rule), off the engine lock. A failing validity-defining
+// certificate drops the copy (ok false). A failing optional one
+// (optionalCertSlot, amendment 4) is stripped once the signer's signature
+// verified (checked here if sigVerified is false), at most once per (key,
+// root) (stripOptionalOrDrop); otherwise the copy is dropped. verified
+// reports the signature checked. With no known validator set nothing can
+// be verified and the copy goes on as without the guard (as on the main
+// path, counted as unknownSet).
+func (g *gossipGuard) offPathCerts(ce *ConsensusEngine, msg *ConsensusMsg, sigVerified bool) (ok, verified bool) {
 	vs := ce.p1SetHint.Load()
 	if vs == nil {
 		g.unknownSet.Add(1)
-		return true
+		return true, sigVerified
 	}
 	t0 := time.Now()
-	err := verifyCarriedCerts(ce, msg, vs)
+	reqErr, optErr := verifyCarriedCertsSplit(ce, msg, vs)
 	g.certNs.Add(int64(time.Since(t0)))
-	if err != nil {
-		g.badCert.Add(1)
-		return false
+	if reqErr == nil && optErr == nil {
+		return true, sigVerified
 	}
-	return true
+	g.badCert.Add(1)
+	if reqErr != nil || optionalCertSlot(msg) == nil {
+		return false, false
+	}
+	if !sigVerified {
+		if sigOK, v := g.signerSig(ce, msg); !sigOK || !v {
+			return false, false
+		}
+	}
+	k, _, _, signing := gossipGuardKey(ce, msg)
+	if g.stripOptionalOrDrop(msg, k, guardRootOf(msg, signing), ViewNumber(ce.viewHint.Load())) != guardLocalOnly {
+		return false, false
+	}
+	return true, true
 }
 
 // voteSig checks a Vote or CommitVote that is not forwarded (stale inside
-// the late window, or far ahead), with no forwarding bookkeeping: the
-// voter's BLS signature (review S6) and, by the eighth-round ruling, its
-// carried HighTC (offPathCertsOK). ok is false for a forged copy (drop
+// the late window, or far ahead): the voter's BLS signature (review S6)
+// and, by the eighth-round ruling, its carried HighTC (offPathCerts: a
+// failing HighTC is stripped, amendment 4). ok is false for a forged copy (drop
 // it); verified reports that the signature was checked (false with no known
 // set, when the copy goes on unflagged as without the guard). Other types:
 // ok, not verified.
@@ -986,10 +1063,7 @@ func (g *gossipGuard) voteSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verif
 	if !ok || !verified {
 		return ok, verified
 	}
-	if !g.offPathCertsOK(ce, msg) {
-		return false, false
-	}
-	return true, true
+	return g.offPathCerts(ce, msg, true)
 }
 
 // stallNewView checks a NewView below the F2 forwarding floor before it is

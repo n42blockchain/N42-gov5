@@ -641,9 +641,9 @@ func TestGossipGuardViewZeroCertIsAbsent(t *testing.T) {
 
 // Review S9: local deliveries outside the forward path are bounded. Other
 // TxRootHashes of a forwarded proposal root: at most guardMaxLocalTxRoots
-// distinct ones, a repeat never; bad-certificate copies: once per key from
-// relays, once per carried certificate from the signer's peer; a third
-// root: under rule (a)/(b) only.
+// distinct ones, a repeat never; copies with a failing optional
+// certificate: once per (key, root), stripped (amendment 4); a third root:
+// under rule (a)/(b) only.
 func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
 	k, e, s, val, late := guardFixture(t)
 	ctx := context.Background()
@@ -678,8 +678,9 @@ func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
 		t.Fatalf("%d other-TxRootHash copies handed to the engine, want %d", n, guardMaxLocalTxRoots)
 	}
 
-	// Bad certificate: relayed copies once per key; the signer's peer once
-	// per carried certificate.
+	// Bad optional certificate (amendment 4): delivered stripped once per
+	// (key, root), whatever certificate each copy forges and whichever
+	// peer sends it.
 	s.guard.signerPeer = map[ValidatorIndex]peer.ID{3: "member-3"}
 	sig := k.sign(3, e.voteSigningMessage(v, floodBlock(v)))
 	bad := func(view ViewNumber) *ConsensusMsg {
@@ -689,14 +690,14 @@ func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		_ = val(ctx, "relay", guardMsg(t, bad(v-1-ViewNumber(i)), "relay"))
 	}
-	if n := handed(); n != guardMaxBadCertLocal {
-		t.Fatalf("%d relayed bad-certificate copies handed over, want %d", n, guardMaxBadCertLocal)
+	if n := handed(); n != 1 {
+		t.Fatalf("%d relayed bad-certificate copies handed over, want 1 (stripped)", n)
 	}
 	for i := 0; i < 2; i++ {
-		_ = val(ctx, "member-3", guardMsg(t, bad(v-1), "member-3"))
+		_ = val(ctx, "member-3", guardMsg(t, bad(v-1-ViewNumber(i)), "member-3"))
 	}
-	if n := handed(); n != 1 {
-		t.Fatalf("signer's bad-certificate copy handed over %d times, want 1", n)
+	if n := handed(); n != 0 {
+		t.Fatalf("signer's bad-certificate copies handed over %d more times, want 0", n)
 	}
 	// Third and later roots: each distinct one once, at most
 	// guardMaxExtraRootsLocal per key.
@@ -1257,11 +1258,13 @@ func TestGossipGuardOffPathCarriedCerts(t *testing.T) {
 	ctx := context.Background()
 	const current = ViewNumber(50)
 	e.viewHint.Store(uint64(current))
+	var lastHanded *ConsensusMsg
 	drain := func() int {
 		n := 0
 		for {
 			select {
-			case <-late:
+			case g := <-late:
+				lastHanded = g.msg
 				n++
 			default:
 				return n
@@ -1307,34 +1310,124 @@ func TestGossipGuardOffPathCarriedCerts(t *testing.T) {
 		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: far, HighQC: high, Sender: 2,
 			Signature: k.sign(2, e.timeoutSigningMessage(far))}}
 	}
+	timeoutTC := func(i int, tc *TimeoutCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: far, HighQC: k.voteQC(far - 3), Sender: ValidatorIndex(i),
+			Signature: k.sign(i, e.timeoutSigningMessage(far)), HighTC: tc}}
+	}
 	newView := func(tc TimeoutCertificate) *ConsensusMsg {
 		l := e.LeaderForView(far, e.p1SetHint.Load())
 		return &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: far, TimeoutCert: tc, Leader: l,
 			Signature: k.sign(int(l), e.newViewSigningMessage(far))}}
 	}
+	// stripped: the forged certificate is the optional HighTC (amendment
+	// 4): the copy is handed off once, without it. Otherwise the forged
+	// certificate defines validity and the copy is not handed off.
 	cases := []struct {
 		name         string
 		forged, good *ConsensusMsg
+		stripped     bool
 	}{
-		{"stale vote", vote(stale, forgedTC(stale-1)), vote(stale, goodTC(stale-1))},
-		{"stale vote, view-0 HighTC", vote(stale, view0TC(stale)), vote(stale, nil)},
-		{"stale commit vote", commitVote(stale, forgedTC(stale-1)), commitVote(stale, goodTC(stale-1))},
-		{"far-ahead vote", vote(far, forgedTC(far-1)), vote(far, goodTC(far-1))},
-		{"far-ahead commit vote", commitVote(far, forgedTC(far-1)), commitVote(far, goodTC(far-1))},
-		{"far-ahead proposal", proposal(forgedQC(far - 1)), proposal(k.voteQC(far - 1))},
-		{"far-ahead timeout", timeout(forgedQC(far - 2)), timeout(k.voteQC(far - 2))},
-		{"far-ahead new view", newView(*forgedTC(far - 1)), newView(*goodTC(far - 1))},
+		{"stale vote", vote(stale, forgedTC(stale-1)), vote(stale, goodTC(stale-1)), true},
+		{"stale vote, view-0 HighTC", vote(stale, view0TC(stale)), vote(stale, nil), true},
+		{"stale commit vote", commitVote(stale, forgedTC(stale-1)), commitVote(stale, goodTC(stale-1)), true},
+		{"far-ahead vote", vote(far, forgedTC(far-1)), vote(far, goodTC(far-1)), true},
+		{"far-ahead commit vote", commitVote(far, forgedTC(far-1)), commitVote(far, goodTC(far-1)), true},
+		{"far-ahead timeout, HighTC", timeoutTC(4, forgedTC(far-1)), timeoutTC(5, goodTC(far-1)), true},
+		{"far-ahead proposal", proposal(forgedQC(far - 1)), proposal(k.voteQC(far - 1)), false},
+		{"far-ahead timeout, HighQC", timeout(forgedQC(far - 2)), timeout(k.voteQC(far - 2)), false},
+		{"far-ahead new view", newView(*forgedTC(far - 1)), newView(*goodTC(far - 1)), false},
 	}
 	for _, c := range cases {
 		if r := val(ctx, "relay", guardMsg(t, c.forged, "relay")); r == pubsub.ValidationAccept {
 			t.Fatalf("%s with a forged certificate: forwarded", c.name)
 		}
-		if n := drain(); n != 0 {
+		n := drain()
+		switch {
+		case c.stripped && n != 1:
+			t.Fatalf("%s with a forged HighTC: %d hand-offs, want 1 (stripped)", c.name, n)
+		case c.stripped && *optionalCertSlot(lastHanded) != nil:
+			t.Fatalf("%s handed off with its forged HighTC", c.name)
+		case !c.stripped && n != 0:
 			t.Fatalf("%s with a forged certificate handed to the engine", c.name)
 		}
 		_ = val(ctx, "relay", guardMsg(t, c.good, "relay"))
 		if n := drain(); n != 1 {
 			t.Fatalf("%s with a genuine certificate: %d hand-offs, want 1", c.name, n)
 		}
+	}
+}
+
+// Amendment 4: a genuine late vote whose optional HighTC is forged is
+// handed off once, stripped; the same vote with another forged HighTC from
+// the signer's own peer is not handed off again. A Timeout whose HighQC
+// (validity-defining) fails is dropped, neither forwarded nor handed off.
+func TestGossipGuardStripOptionalCert(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const current = ViewNumber(50)
+	e.viewHint.Store(uint64(current))
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{3: "member-3", 4: "member-4"}
+	handed := func() []*ConsensusMsg {
+		var out []*ConsensusMsg
+		for {
+			select {
+			case g := <-late:
+				out = append(out, g.msg)
+			default:
+				return out
+			}
+		}
+	}
+	forgedTC := func(v, salt ViewNumber) *TimeoutCertificate {
+		return &TimeoutCertificate{View: v, AggregateSignature: k.sign(floodByz, []byte{byte(salt)}), Signers: floodQuorumBitmap(),
+			HighQC: k.voteQC(v - 1)}
+	}
+	lateView := current - 2
+	vote := func(tc *TimeoutCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: lateView, BlockHash: floodBlock(lateView), Voter: 3,
+			Signature: k.sign(3, e.voteSigningMessage(lateView, floodBlock(lateView))), HighTC: tc}}
+	}
+	if r := val(ctx, "relay", guardMsg(t, vote(forgedTC(lateView-1, 1)), "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("late vote with a forged HighTC: %v, want ignore", r)
+	}
+	got := handed()
+	if len(got) != 1 || got[0].Payload.(*Vote).HighTC != nil {
+		t.Fatalf("late vote with a forged HighTC: %d hand-offs, want 1 stripped", len(got))
+	}
+	if r := val(ctx, "member-3", guardMsg(t, vote(forgedTC(lateView-1, 2)), "member-3")); r != pubsub.ValidationIgnore {
+		t.Fatalf("signer's re-wrap: %v, want ignore", r)
+	}
+	if n := len(handed()); n != 0 {
+		t.Fatalf("signer's re-wrapped late vote handed off again (%d)", n)
+	}
+	if st := s.guard.stats(); st.Stripped != 1 {
+		t.Fatalf("stats %+v, want one stripped copy", st)
+	}
+
+	// Main path: a current-view Timeout from its signer's peer whose HighQC
+	// fails is dropped; the same Timeout with a forged HighTC only is
+	// delivered stripped, not forwarded.
+	high := k.voteQC(current - 1)
+	high.AggregateSignature = k.sign(0, []byte("not a quorum"))
+	tm := func(hq QuorumCertificate, tc *TimeoutCertificate) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: current, HighQC: hq, Sender: 4,
+			Signature: k.sign(4, e.timeoutSigningMessage(current)), HighTC: tc}}
+	}
+	if r := val(ctx, "member-4", guardMsg(t, tm(high, nil), "member-4")); r != pubsub.ValidationIgnore {
+		t.Fatalf("timeout with a failing HighQC: %v, want ignore", r)
+	}
+	if n := len(handed()); n != 0 {
+		t.Fatalf("timeout with a failing HighQC handed off (%d)", n)
+	}
+	if r := val(ctx, "member-4", guardMsg(t, tm(k.voteQC(current-1), forgedTC(current-1, 3)), "member-4")); r != pubsub.ValidationIgnore {
+		t.Fatalf("timeout with a forged HighTC: %v, want ignore", r)
+	}
+	if got := handed(); len(got) != 1 || got[0].Payload.(*TimeoutMessage).HighTC != nil {
+		t.Fatalf("timeout with a forged HighTC: %d hand-offs, want 1 stripped", len(got))
+	}
+	// The genuine Timeout is still forwarded afterwards: the dropped copies
+	// took no slot.
+	if r := val(ctx, "relay", guardMsg(t, tm(k.voteQC(current-1), nil), "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("genuine timeout: %v, want accept", r)
 	}
 }
