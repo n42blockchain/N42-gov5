@@ -82,8 +82,16 @@ func (s *EquivocationStore) SetJSONLPath(path string) {
 
 func evHex(b []byte) string { return "0x" + hex.EncodeToString(b) }
 
+// evidenceKey is the dedup key of an evidence entry. The hash pair is
+// canonicalised (smaller hex first) so the same equivocation reported in
+// either arrival order, (H1,H2) or (H2,H1), is recorded once. Only the key is
+// canonical: the stored entry keeps its arrival order, Sig1 with Msg1.
 func evidenceKey(ev *EquivocationEvidence) string {
-	return fmt.Sprintf("%s/%d/%d/%s/%s", ev.Kind, ev.View, ev.ValidatorIndex, ev.Hash1, ev.Hash2)
+	h1, h2 := ev.Hash1, ev.Hash2
+	if h2 < h1 {
+		h1, h2 = h2, h1
+	}
+	return fmt.Sprintf("%s/%d/%d/%s/%s", ev.Kind, ev.View, ev.ValidatorIndex, h1, h2)
 }
 
 // RecordOutput stores the evidence carried by an OutputEquivocationDetected.
