@@ -6,6 +6,7 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -336,8 +337,11 @@ func TestConsensusGossipGuardRefusesScoring(t *testing.T) {
 	if err := (&Service{cfg: &conf.P2PConfig{ConsensusGossipGuard: true, BehaviourPenaltyWeight: &neg}}).checkConsensusGossipGuardScoring(); err == nil {
 		t.Fatal("guard on, scoring on, operator weight -3: no error")
 	}
-	if err := (&Service{cfg: &conf.P2PConfig{BehaviourPenaltyWeight: &pos}}).checkConsensusGossipGuardScoring(); err == nil {
-		t.Fatal("positive weight accepted")
+	nan, inf, ninf := math.NaN(), math.Inf(1), math.Inf(-1)
+	for _, w := range []*float64{&pos, &nan, &inf, &ninf} { // fourth review N3
+		if err := (&Service{cfg: &conf.P2PConfig{BehaviourPenaltyWeight: w}}).checkConsensusGossipGuardScoring(); err == nil {
+			t.Fatalf("weight %v accepted", *w)
+		}
 	}
 	// The setting reaches the router's parameters; unset keeps the default.
 	if p, _ := (&Service{cfg: &conf.P2PConfig{BehaviourPenaltyWeight: &zero}}).scoringParams(); p.BehaviourPenaltyWeight != 0 {

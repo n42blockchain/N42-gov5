@@ -47,6 +47,7 @@ package p2p
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -482,8 +483,8 @@ func (s *Service) ConsensusGossipGuard() *ConsensusGossipGuard { return s.gossip
 // and scoring that way), or runs with --p2p.no-discovery (no peer scoring;
 // fine on allowlisted validators). A positive weight is refused always.
 func (s *Service) checkConsensusGossipGuardScoring() error {
-	if w := s.cfg.BehaviourPenaltyWeight; w != nil && *w > 0 {
-		return fmt.Errorf("p2p: --p2p.behaviour-penalty-weight %v is positive; it must be 0 or negative", *w)
+	if w := s.cfg.BehaviourPenaltyWeight; w != nil && (*w > 0 || math.IsNaN(*w) || math.IsInf(*w, 0)) {
+		return fmt.Errorf("p2p: --p2p.behaviour-penalty-weight %v is not a finite value <= 0", *w)
 	}
 	if !s.cfg.ConsensusGossipGuard || !s.peerScoringEnabled() {
 		return nil

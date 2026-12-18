@@ -572,7 +572,8 @@ var (
 		Name: "p2p.behaviour-penalty-weight",
 		Usage: "Gossipsub behaviour (broken-promise) penalty weight, default -15.92; applies only with peer scoring " +
 			"on (discovery on). Must be 0 with --p2p.consensus-gossip-guard and scoring on, else the node refuses " +
-			"to start; a positive value is refused.",
+			"to start; a positive, NaN or infinite value is refused.",
+		DefaultText: "-15.92 (unset)",
 		Action: func(_ *cli.Context, v float64) error {
 			DefaultConfig.P2PCfg.BehaviourPenaltyWeight = &v
 			return nil
