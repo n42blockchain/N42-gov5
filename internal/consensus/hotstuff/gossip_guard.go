@@ -171,7 +171,22 @@ type guardRoot struct {
 	sig        []byte       // the verified signature (a repeat skips BLS)
 	carried    guardCarried // highest certificate per slot forwarded
 	reforwards int
+	// localTx: the other TxRootHashes of this root delivered locally (at
+	// most guardMaxLocalTxRoots; review S9).
+	localTx map[types.Hash]struct{}
 }
+
+// guardMaxLocalTxRoots bounds the distinct other TxRootHashes of one
+// forwarded proposal root delivered locally beyond rule (a)/(b). TxRootHash
+// is not signed, so without a bound any peer could push re-wrapped
+// proposals into the engine at its budget rate.
+const guardMaxLocalTxRoots = 2
+
+// guardMaxBadCertLocal bounds, per key, the local deliveries of copies with
+// a valid signature and an invalid carried certificate that do not come
+// from the signer's peer (review S9). The signer's own copies are delivered
+// once per carried certificate, as in rule (a).
+const guardMaxBadCertLocal = 1
 
 type guardEntry struct {
 	roots map[string]*guardRoot
@@ -180,6 +195,8 @@ type guardEntry struct {
 	// the carried-certificate ids of the signer's own copies delivered.
 	localMax   guardCarried
 	signerSeen map[string]struct{}
+	// badCertLocal counts relayed bad-certificate copies delivered locally.
+	badCertLocal int
 }
 
 // localEligibleLocked is the local-delivery rule for a copy that is not
@@ -623,14 +640,14 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 			// not handed to the engine (amendment 2 point A).
 			return guardDrop, false
 		}
-		return guardLocalOnly, sigOK
+		return g.badCertLocalOrDrop(k, cid, fromSigner, current), sigOK
 	}
 	switch plan {
 	case planExtraRoot:
 		g.extraRoot.Add(1)
-		return guardLocalOnly, sigOK
+		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	case planLocal:
-		return guardLocalOnly, sigOK
+		return g.localTxOrDrop(k, root, tx, cid, carried, fromSigner), sigOK
 	case planLocalDeliver:
 		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
@@ -638,11 +655,80 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	switch v {
 	case guardForward:
 		g.forward.Add(1)
+	case guardLocalOnly:
+		// A concurrent copy took the last root slot or another TxRootHash
+		// was forwarded first: the same local rules as above.
+		if p, _ := g.plan(k, root, cid, tx, carried, fromSigner); p == planLocal {
+			return g.localTxOrDrop(k, root, tx, cid, carried, fromSigner), sigOK
+		}
+		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	case guardDrop:
 		// A concurrent copy used the forward slot first.
 		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
 	return v, sigOK
+}
+
+// localTxOrDrop delivers locally a verified proposal copy of a forwarded
+// root with another TxRootHash: under rule (a)/(b), or as one of at most
+// guardMaxLocalTxRoots distinct other TxRootHashes of that root (review S9).
+func (g *gossipGuard) localTxOrDrop(k guardKey, root string, tx types.Hash, cid string, c guardCarried, fromSigner bool) guardVerdict {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e := g.forwarded[k]
+	if e == nil {
+		g.dupKey.Add(1)
+		return guardDrop
+	}
+	if e.localEligibleLocked(cid, c, fromSigner) {
+		e.noteLocalLocked(cid, c, fromSigner)
+		g.localDeliver.Add(1)
+		return guardLocalOnly
+	}
+	if r := e.roots[root]; r != nil {
+		if _, seen := r.localTx[tx]; !seen && len(r.localTx) < guardMaxLocalTxRoots {
+			if r.localTx == nil {
+				r.localTx = make(map[types.Hash]struct{}, guardMaxLocalTxRoots)
+			}
+			r.localTx[tx] = struct{}{}
+			g.localDeliver.Add(1)
+			return guardLocalOnly
+		}
+	}
+	g.dupKey.Add(1)
+	return guardDrop
+}
+
+// badCertLocalOrDrop decides local delivery of a copy whose signature
+// verified but whose carried certificate did not (ruling section 4: such a
+// copy is delivered locally and not forwarded). The signer's own copy is
+// delivered once per carried certificate (rule (a)); relayed copies at most
+// guardMaxBadCertLocal times per key. The invalid certificate never raises
+// what rule (b) compares against. Review S9.
+func (g *gossipGuard) badCertLocalOrDrop(k guardKey, cid string, fromSigner bool, current ViewNumber) guardVerdict {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e := g.forwarded[k]
+	if e == nil {
+		e = &guardEntry{roots: make(map[string]*guardRoot, 1)}
+		g.forwarded[k] = e
+		g.pruneLocked(current)
+	}
+	if fromSigner {
+		if _, seen := e.signerSeen[cid]; !seen {
+			if e.signerSeen == nil {
+				e.signerSeen = make(map[string]struct{}, 1)
+			}
+			e.signerSeen[cid] = struct{}{}
+			return guardLocalOnly
+		}
+	}
+	if e.badCertLocal < guardMaxBadCertLocal {
+		e.badCertLocal++
+		return guardLocalOnly
+	}
+	g.dupKey.Add(1)
+	return guardDrop
 }
 
 // farAhead decides a message more than guardForwardAhead views ahead of

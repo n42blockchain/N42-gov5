@@ -563,3 +563,69 @@ func TestGossipGuardViewZeroCertIsAbsent(t *testing.T) {
 		t.Fatal("a view-0 certificate is not absent in carriedOf / carriedID")
 	}
 }
+
+// Review S9: local deliveries outside the forward path are bounded. Other
+// TxRootHashes of a forwarded proposal root: at most guardMaxLocalTxRoots
+// distinct ones, a repeat never; bad-certificate copies: once per key from
+// relays, once per carried certificate from the signer's peer; a third
+// root: under rule (a)/(b) only.
+func TestGossipGuardLocalDeliveryBounds(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	handed := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	h := floodBlock(v)
+	p := &Proposal{View: v, BlockHash: h, Proposer: 2, JustifyQC: k.voteQC(v - 1), TxRootHash: floodBlock(1),
+		Signature: k.sign(2, e.proposalSigningMessage(v, h))}
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: p}, "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("first: %v", r)
+	}
+	for i := 0; i < 5; i++ {
+		q := *p
+		q.TxRootHash = floodBlock(ViewNumber(10 + i))
+		for rep := 0; rep < 2; rep++ {
+			if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: &q}, "relay")); r != pubsub.ValidationIgnore {
+				t.Fatalf("other TxRootHash %d: %v, want ignore", i, r)
+			}
+		}
+	}
+	if n := handed(); n != guardMaxLocalTxRoots {
+		t.Fatalf("%d other-TxRootHash copies handed to the engine, want %d", n, guardMaxLocalTxRoots)
+	}
+
+	// Bad certificate: relayed copies once per key; the signer's peer once
+	// per carried certificate.
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{3: "member-3"}
+	sig := k.sign(3, e.voteSigningMessage(v, floodBlock(v)))
+	bad := func(view ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 3, Signature: sig,
+			HighTC: &TimeoutCertificate{View: view, AggregateSignature: k.sign(floodByz, []byte("x")), Signers: floodQuorumBitmap()}}}
+	}
+	for i := 0; i < 4; i++ {
+		_ = val(ctx, "relay", guardMsg(t, bad(v-1-ViewNumber(i)), "relay"))
+	}
+	if n := handed(); n != guardMaxBadCertLocal {
+		t.Fatalf("%d relayed bad-certificate copies handed over, want %d", n, guardMaxBadCertLocal)
+	}
+	for i := 0; i < 2; i++ {
+		_ = val(ctx, "member-3", guardMsg(t, bad(v-1), "member-3"))
+	}
+	if n := handed(); n != 1 {
+		t.Fatalf("signer's bad-certificate copy handed over %d times, want 1", n)
+	}
+	// None of them took a root slot: the genuine vote is still forwarded.
+	good := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v, BlockHash: floodBlock(v), Voter: 3, Signature: sig}}
+	if r := val(ctx, "relay", guardMsg(t, good, "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("genuine vote after bad-certificate copies: %v, want accept", r)
+	}
+}
