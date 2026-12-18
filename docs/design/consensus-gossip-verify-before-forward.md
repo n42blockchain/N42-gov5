@@ -703,3 +703,16 @@ Fixes on top of 270a10382 (review `audit-notes/REVIEW-consensus-gossip-guard-270
 - **N2.** The signer decoder takes no encoding; the own-signed lane is installed only for
   `*encoder.SszNetworkEncoder`, otherwise it stays off with a warning.
 - **N3.** The removed `consensus_gossip_decode_budget` key is ignored silently by the non-strict loader (14.4).
+
+### 14.6 Sixth review (2026-12-18)
+
+Fixes on top of 65e3a074e (review `audit-notes/REVIEW-consensus-gossip-guard-65e3a074e-20261218-1025.md`).
+- **S1, completed.** The leader's signature covers only the view, so a genuine NewView re-wrapped around a forged
+  `TimeoutCert.HighQC` still reached the engine. Below the F2 floor a NewView is now handed off only if its
+  `Leader` is the leader of its view, the leader's signature verifies and its carried certificates verify
+  (`verifyCarriedCerts`, engine certificate cache), all off the engine lock; any failure drops it. Test: a
+  re-wrapped NewView with a forged HighQC and one signed by a non-leader member are not handed off; the genuine one
+  is, verified.
+- **N-a.** The own-signed lane is enabled for `encoder.SszNetworkEncoder` by value or by pointer.
+- **N-b.** The off-path signature counter is `signerSigVerified` and counts these NewViews as well as stale and
+  far-ahead votes.
