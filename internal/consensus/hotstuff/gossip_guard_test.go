@@ -448,3 +448,75 @@ func TestGossipGuardSignerDecoder(t *testing.T) {
 		t.Fatal("garbage decoded")
 	}
 }
+
+// Amendment 2 point A (review B1): a certificate-only message is forwarded
+// only when its certificate verifies in its type's domain and is bound to
+// it (same view, same block hash, view not 0). A copy failing this is
+// Ignored, not handed to the engine, and takes no root slot, so two forged
+// copies cannot crowd out the genuine one. No key state is kept above the
+// forward window, Decide included.
+func TestGossipGuardCertOnlyBinding(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	b := floodBlock(v)
+	other := floodBlock(v - 7)
+	pqc := k.voteQC(v)
+	cqc := k.commitQC(v)
+	zero := QuorumCertificate{BlockHash: b, AggregateSignature: pqc.AggregateSignature, Signers: pqc.Signers}
+	mismatchedView := k.voteQC(v - 1)
+	forged := []struct {
+		name string
+		msg  *ConsensusMsg
+	}{
+		{"decide, QC view 0", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: b, CommitQC: zero}}},
+		{"decide, QC of another view", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: mismatchedView.BlockHash, CommitQC: k.commitQC(v - 1)}}},
+		{"decide, other block hash", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: other, CommitQC: cqc}}},
+		{"decide, vote-domain QC", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: b, CommitQC: pqc}}},
+		{"prepareQC, QC view 0", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: zero}}},
+		{"prepareQC, QC of another view", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: mismatchedView.BlockHash, QC: mismatchedView}}},
+		{"prepareQC, commit-domain QC", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: cqc}}},
+	}
+	for _, f := range forged {
+		if r := val(ctx, "byz", guardMsg(t, f.msg, "byz")); r != pubsub.ValidationIgnore {
+			t.Fatalf("%s: %v, want ignore", f.name, r)
+		}
+		select {
+		case <-late:
+			t.Fatalf("%s: handed to the engine", f.name)
+		default:
+		}
+	}
+	for _, typ := range []ConsensusMsgType{MsgDecide, MsgPrepareQC} {
+		if n := s.guard.forwardedRoots(guardKey{typ: typ, view: v, signer: guardCertOnlySigner}); n != 0 {
+			t.Fatalf("%v: %d root slots taken by forged copies", typ, n)
+		}
+	}
+	// The genuine messages are forwarded.
+	for _, m := range []*ConsensusMsg{
+		{Type: MsgDecide, Payload: &Decide{View: v, BlockHash: b, CommitQC: cqc}},
+		{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: v, BlockHash: b, QC: pqc}},
+	} {
+		if r := val(ctx, "relay", guardMsg(t, m, "relay")); r != pubsub.ValidationAccept {
+			t.Fatalf("genuine %v: %v, want accept", m.Type, r)
+		}
+	}
+	// Far ahead: no key state. A forged Decide is dropped; a genuine one
+	// is forwarded without a key.
+	far := v + 1_000_000
+	if r := val(ctx, "byz", guardMsg(t, &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: far, BlockHash: b, CommitQC: QuorumCertificate{View: far, BlockHash: b, AggregateSignature: cqc.AggregateSignature, Signers: cqc.Signers}}}, "byz")); r != pubsub.ValidationIgnore {
+		t.Fatalf("forged far Decide: %v, want ignore", r)
+	}
+	fv := v + 3
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: fv, BlockHash: floodBlock(fv), CommitQC: k.commitQC(fv)}}, "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("genuine far Decide: %v, want accept", r)
+	}
+	s.guard.mu.Lock()
+	for key := range s.guard.forwarded {
+		if key.view > v+guardForwardAhead {
+			t.Errorf("key state at view %d above the forward window", key.view)
+		}
+	}
+	s.guard.mu.Unlock()
+	_ = e
+}

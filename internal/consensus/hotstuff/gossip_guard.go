@@ -56,6 +56,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -484,9 +485,38 @@ func verifyCarriedCerts(ce *ConsensusEngine, msg *ConsensusMsg, vs *ValidatorSet
 	case *NewViewMsg:
 		return tc(&p.TimeoutCert)
 	case *PrepareQCMsg:
-		return qc(&p.QC)
+		// Bound to the message by certOnlyBinding; vote domain, as the
+		// engine checks it (verifyJumpQC).
+		return ce.verifyQCWithSet(&p.QC, vs)
 	case *Decide:
-		return qc(&p.CommitQC)
+		// Commit domain, as the engine checks it (verifyJumpQC).
+		return ce.verifyCommitQCWithSet(&p.CommitQC, vs)
+	}
+	return nil
+}
+
+// errCertOnlyBinding: a certificate-only message whose certificate is not
+// bound to it.
+var errCertOnlyBinding = errors.New("hotstuff: certificate-only message not bound to its certificate")
+
+// certOnlyBinding checks that a certificate-only message (PrepareQCMsg,
+// Decide) is bound to the certificate it carries (amendment 2 point A): the
+// same view, the same block hash, and a certificate view other than 0 (a
+// view-0 certificate is never verified). The signing domain is checked by
+// verifyCarriedCerts. Other types: nil.
+func certOnlyBinding(msg *ConsensusMsg) error {
+	var view, qcView ViewNumber
+	var hash, qcHash types.Hash
+	switch p := msg.Payload.(type) {
+	case *PrepareQCMsg:
+		view, hash, qcView, qcHash = p.View, p.BlockHash, p.QC.View, p.QC.BlockHash
+	case *Decide:
+		view, hash, qcView, qcHash = p.View, p.BlockHash, p.CommitQC.View, p.CommitQC.BlockHash
+	default:
+		return nil
+	}
+	if qcView == 0 || view != qcView || hash != qcHash {
+		return errCertOnlyBinding
 	}
 	return nil
 }
@@ -525,12 +555,16 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	g.validated.Add(1)
 	current := ViewNumber(ce.viewHint.Load())
 	view := messageView(*msg)
-	if current != 0 && view > current+guardForwardAhead && msg.Type != MsgDecide {
-		g.farFuture.Add(1)
-		if view <= current+FutureViewWindow {
-			return guardLocalOnly, false
-		}
+	if err := certOnlyBinding(msg); err != nil {
+		// Amendment 2 point A: never forwarded, takes no root slot.
+		g.badCert.Add(1)
 		return guardDrop, false
+	}
+	if view > current+guardForwardAhead {
+		// No key state is ever kept above the forward window (Decide
+		// included), so far-ahead keys cannot grow the map.
+		g.farFuture.Add(1)
+		return g.farAhead(ce, msg, current, view)
 	}
 	k, signer, sig, signing := gossipGuardKey(ce, msg)
 	root := guardRootOf(msg, signing)
@@ -571,6 +605,11 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 	g.certNs.Add(int64(time.Since(t1)))
 	if err != nil {
 		g.badCert.Add(1)
+		if signing == nil {
+			// A certificate-only message is its certificate: dropped,
+			// not handed to the engine (amendment 2 point A).
+			return guardDrop, false
+		}
 		return guardLocalOnly, sigOK
 	}
 	switch plan {
@@ -591,6 +630,42 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
 	return v, sigOK
+}
+
+// farAhead decides a message more than guardForwardAhead views ahead of
+// this node. It keeps no key state. A Decide whose bound CommitQC verifies
+// is forwarded (it is the commit proof a lagging node catches up on); a
+// PrepareQCMsg whose bound QC verifies is delivered locally inside the
+// future window; a certificate-only message that fails is dropped. Other
+// types are delivered locally inside the future window, unverified.
+func (g *gossipGuard) farAhead(ce *ConsensusEngine, msg *ConsensusMsg, current, view ViewNumber) (guardVerdict, bool) {
+	inWindow := view <= current+FutureViewWindow
+	switch msg.Type {
+	case MsgDecide, MsgPrepareQC:
+		vs := ce.p1SetHint.Load()
+		if vs == nil {
+			g.unknownSet.Add(1)
+			return guardDrop, false
+		}
+		t0 := time.Now()
+		err := verifyCarriedCerts(ce, msg, vs)
+		g.certNs.Add(int64(time.Since(t0)))
+		switch {
+		case err != nil:
+			g.badCert.Add(1)
+			return guardDrop, false
+		case msg.Type == MsgDecide:
+			g.forward.Add(1)
+			return guardForward, false
+		case inWindow:
+			return guardLocalOnly, false
+		}
+		return guardDrop, false
+	}
+	if inWindow {
+		return guardLocalOnly, false
+	}
+	return guardDrop, false
 }
 
 // localOrDrop delivers a verified, non-forwarded copy locally when the
