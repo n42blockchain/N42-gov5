@@ -1060,7 +1060,7 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	ctx := context.Background()
 	const committed, current = ViewNumber(100), ViewNumber(130)
 	newView := func(v ViewNumber) *ConsensusMsg {
-		leader := int(v % floodByz)
+		leader := int(e.LeaderForView(v, e.p1SetHint.Load()))
 		return &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k.tc(v-1, k.voteQC(committed)),
 			Leader: ValidatorIndex(leader), Signature: k.sign(leader, e.newViewSigningMessage(v))}}
 	}
@@ -1099,17 +1099,31 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 		st.BLSVerified != uint64(floor-(committed-lateVoteWindow)) {
 		t.Fatalf("stats %+v", st)
 	}
-	// Fifth review S1: a forged-signature NewView in the stall window is
-	// dropped before the engine (whose TC check would run under e.mu).
-	forged := newView(floor - 2)
-	forged.Payload.(*NewViewMsg).Signature = k.sign(int((floor-1)%floodByz), e.newViewSigningMessage(floor-2))
-	if r := val(ctx, "byz", guardMsg(t, forged, "byz")); r != pubsub.ValidationIgnore {
-		t.Fatalf("forged stall NewView: %v, want ignore", r)
+	// Fifth and sixth review S1: in the stall window, a forged-signature
+	// NewView, a genuine one re-wrapped around a forged HighQC, and one
+	// signed by a member that does not lead its view are all dropped
+	// before the engine (whose checks would run under e.mu).
+	sv := floor - 2
+	leader := int(e.LeaderForView(sv, e.p1SetHint.Load()))
+	other := (leader + 1) % floodByz
+	forged := newView(sv)
+	forged.Payload.(*NewViewMsg).Signature = k.sign(other, e.newViewSigningMessage(sv))
+	rewrapped := newView(sv)
+	badHigh := k.voteQC(committed)
+	badHigh.AggregateSignature = k.sign(0, []byte("not a quorum"))
+	rewrapped.Payload.(*NewViewMsg).TimeoutCert.HighQC = badHigh
+	nonLeader := newView(sv)
+	nonLeader.Payload.(*NewViewMsg).Leader = ValidatorIndex(other)
+	nonLeader.Payload.(*NewViewMsg).Signature = k.sign(other, e.newViewSigningMessage(sv))
+	for name, m := range map[string]*ConsensusMsg{"forged signature": forged, "forged HighQC": rewrapped, "non-leader": nonLeader} {
+		if r := val(ctx, "byz", guardMsg(t, m, "byz")); r != pubsub.ValidationIgnore {
+			t.Fatalf("%s stall NewView: %v, want ignore", name, r)
+		}
+		if n := drain(); n != 0 {
+			t.Fatalf("%s stall NewView handed to the engine (%d)", name, n)
+		}
 	}
-	if n := drain(); n != 0 {
-		t.Fatalf("forged stall NewView handed to the engine (%d)", n)
-	}
-	if r := val(ctx, "relay", guardMsg(t, newView(floor-2), "relay")); r != pubsub.ValidationIgnore {
+	if r := val(ctx, "relay", guardMsg(t, newView(sv), "relay")); r != pubsub.ValidationIgnore {
 		t.Fatalf("genuine stall NewView: %v, want ignore", r)
 	}
 	if n := drain(); n != 1 {
@@ -1127,7 +1141,7 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	e2.viewHint.Store(110)
 	for _, v := range []ViewNumber{105, 110, 111} {
 		m := &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: v, TimeoutCert: k2.tc(v-1, k2.voteQC(committed)),
-			Leader: ValidatorIndex(int(v % floodByz)), Signature: k2.sign(int(v%floodByz), e2.newViewSigningMessage(v))}}
+			Leader: e2.LeaderForView(v, e2.p1SetHint.Load()), Signature: k2.sign(int(e2.LeaderForView(v, e2.p1SetHint.Load())), e2.newViewSigningMessage(v))}}
 		if r := val2(ctx, "relay", guardMsg(t, m, "relay")); r != pubsub.ValidationAccept {
 			t.Fatalf("lagging node, NewView %d: %v, want accept", v, r)
 		}
@@ -1136,7 +1150,7 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	// view-jumps.
 	far := ViewNumber(129)
 	m := &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: far, TimeoutCert: k2.tc(far-1, k2.voteQC(committed)),
-		Leader: ValidatorIndex(int(far % floodByz)), Signature: k2.sign(int(far%floodByz), e2.newViewSigningMessage(far))}}
+		Leader: e2.LeaderForView(far, e2.p1SetHint.Load()), Signature: k2.sign(int(e2.LeaderForView(far, e2.p1SetHint.Load())), e2.newViewSigningMessage(far))}}
 	_ = val2(ctx, "relay", guardMsg(t, m, "relay"))
 	select {
 	case g := <-late2:

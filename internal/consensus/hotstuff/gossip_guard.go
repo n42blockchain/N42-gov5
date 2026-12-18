@@ -322,8 +322,11 @@ type gossipGuard struct {
 
 	// local is the queue of local-only copies to the engine (handOff),
 	// drained by lateGossipLoop next to the stale late queue.
-	local        chan lateGossip
-	lateVerified atomic.Uint64 // stale or far-ahead votes, and NewViews below the F2 floor, whose signature signerSig verified
+	local chan lateGossip
+	// signerSigVerified counts signatures signerSig verified off the
+	// forwarding path: stale or far-ahead votes, and NewViews below the F2
+	// forwarding floor (sixth review N-b; was lateVerified).
+	signerSigVerified atomic.Uint64
 }
 
 // guardLocalQueue bounds the guard's local hand-offs to the engine. It is a
@@ -678,16 +681,12 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		// stops while views advance by TC, so a NewView is also not
 		// forwarded below current - lateVoteWindow - 1 (where its key would
 		// be pruned at once). A forwarding floor only: no key, no forward.
-		// Fifth review S1: the leader's signature is checked here, off the
+		// Fifth and sixth review S1: the copy is checked here, off the
 		// engine lock, so forged copies in a stall never reach the engine
-		// (where their certificates would be verified under e.mu); a copy
-		// that passes is handed off as verified.
+		// (where they would be verified under e.mu); a copy that passes
+		// is handed off as verified.
 		g.staleNewView.Add(1)
-		ok, verified := g.signerSig(ce, msg)
-		if !ok {
-			return guardDrop, false
-		}
-		return guardLocalOnly, verified
+		return g.stallNewView(ce, msg)
 	}
 	if view > current+guardForwardAhead {
 		// No key state is ever kept above the forward window (Decide
@@ -933,6 +932,43 @@ func (g *gossipGuard) voteSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verif
 	return g.signerSig(ce, msg)
 }
 
+// stallNewView checks a NewView below the F2 forwarding floor before it is
+// handed to the engine (fifth and sixth review S1): its Leader must be the
+// leader of its view, the leader's signature must verify, and so must its
+// carried certificates (TimeoutCert and its HighQC; the leader's signature
+// covers only the view, so a genuine NewView re-wrapped around a forged
+// certificate passes the signature check). verifyCarriedCerts uses the
+// engine's certificate cache. Any failure drops the copy. With no known
+// set the copy is handed off unverified, as on the main path.
+func (g *gossipGuard) stallNewView(ce *ConsensusEngine, msg *ConsensusMsg) (guardVerdict, bool) {
+	nv, _ := msg.Payload.(*NewViewMsg)
+	vs := ce.p1SetHint.Load()
+	if nv == nil || vs == nil {
+		if vs == nil {
+			g.unknownSet.Add(1)
+		}
+		return guardLocalOnly, false
+	}
+	if nv.Leader != ce.LeaderForView(nv.View, vs) {
+		g.badSig.Add(1)
+		return guardDrop, false
+	}
+	if ok, verified := g.signerSig(ce, msg); !ok || !verified {
+		if !ok {
+			return guardDrop, false
+		}
+		return guardLocalOnly, false
+	}
+	t1 := time.Now()
+	err := verifyCarriedCerts(ce, msg, vs)
+	g.certNs.Add(int64(time.Since(t1)))
+	if err != nil {
+		g.badCert.Add(1)
+		return guardDrop, false
+	}
+	return guardLocalOnly, true
+}
+
 // signerSig verifies the signer's BLS signature of a signed message (vote,
 // or a NewView below the F2 forwarding floor): ok false means a bad
 // signature (drop); verified false with ok true means the validator set is
@@ -953,7 +989,7 @@ func (g *gossipGuard) signerSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, ver
 		g.badSig.Add(1)
 		return false, false
 	}
-	g.lateVerified.Add(1)
+	g.signerSigVerified.Add(1)
 	return true, true
 }
 
