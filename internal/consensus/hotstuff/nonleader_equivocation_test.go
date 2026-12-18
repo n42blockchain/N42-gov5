@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 )
@@ -266,7 +267,10 @@ func TestNonLeaderSideVerifyCap(t *testing.T) {
 	if ent := b.commit[v]; ent == nil || len(ent.roots) != 2 || !ent.roots[0].verified || !ent.roots[1].verified {
 		t.Fatal("a verified root was lost to the flood")
 	}
-	// The next view has its own bound.
+	// The next view has its own bound (once the engine-wide bucket refills).
+	clock := time.Now()
+	e.sideBucket.now = func() time.Time { return clock }
+	clock = clock.Add(sideVerifyRefill)
 	w := nextNonLedView(t, e, setup, 1)
 	if err := e.advanceToView(w); err != nil {
 		t.Fatal(err)
@@ -357,7 +361,7 @@ func TestNonLeaderSideRecordEpochBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	if e.epochManager.CurrentEpoch() != 1 || e.isLeader(e.myIndex, 3, e.validatorSet()) {
-		t.Skip("boundary did not activate the staged set with this node as a non-leader")
+		t.Fatal("boundary did not activate the staged set with this node as a non-leader")
 	}
 	b2 := e.sideVoteViewFor(2, nil, false)
 	if b2 == nil || b2.vs == e.validatorSet() {
@@ -494,5 +498,132 @@ func TestFutureBufferedVoteKeepsSender(t *testing.T) {
 	b := e.sideVoteViewFor(w, nil, false)
 	if b == nil || b.prepare[v] == nil || b.prepare[v].roots[0].from != "P" {
 		t.Fatal("replayed vote not recorded with its sender")
+	}
+}
+
+// S2 (review of add0f100c): V's own key flooded with conflicting forgeries
+// past the cap keeps V's genuine first copy, verified, and emits nothing.
+func TestNonLeaderCapKeepsFloodedKeysRoot(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		setup, e, out, v := nonLeaderEngine(t)
+		forger := (v + 1) % 4
+		_ = e.ProcessEvent(sideEvent(e, setup, commit, 1, v, v, sideHash(1), "Q"))
+		capN := sideVerifyCap(setup.vs.Len())
+		floodSide(e, setup, commit, 1, v, forger, 0x20, 2*capN, "P", "Q", "R")
+		b := e.sideVoteViewFor(1, nil, false)
+		if b.verifies != capN {
+			t.Fatalf("commit=%v: %d verifies, want the cap %d", commit, b.verifies, capN)
+		}
+		book := b.prepare
+		if commit {
+			book = b.commit
+		}
+		ent := book[v]
+		if ent == nil || len(ent.roots) != 1 || ent.roots[0].hash != sideHash(1) || !ent.roots[0].verified {
+			t.Fatalf("commit=%v: V's genuine root lost or unverified: %+v", commit, ent)
+		}
+		if len(sideEvidence(t, out)) != 0 {
+			t.Fatalf("commit=%v: forgeries produced evidence", commit)
+		}
+	}
+}
+
+// S2: with the cap already spent, V's genuine first copy still fills the
+// empty slot, and a genuine H2 neither verifies nor drops it.
+func TestNonLeaderCapSpentBeforeGenuineFirst(t *testing.T) {
+	setup, e, out, v := nonLeaderEngine(t)
+	forger := (v + 1) % 4
+	other := (v + 2) % 4
+	capN := sideVerifyCap(setup.vs.Len())
+	floodSide(e, setup, false, 1, other, forger, 0x20, 4*capN, "P")
+	b := e.sideVoteViewFor(1, nil, false)
+	if b.verifies != capN {
+		t.Fatalf("%d verifies, want the cap %d", b.verifies, capN)
+	}
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(2), "Q"))
+	ent := b.prepare[v]
+	if ent == nil || len(ent.roots) != 1 || ent.roots[0].hash != sideHash(1) || ent.roots[0].verified {
+		t.Fatalf("genuine first copy not kept unverified in its slot: %+v", ent)
+	}
+	if e.sideVoteVerifies != uint64(capN) || len(sideEvidence(t, out)) != 0 {
+		t.Fatal("verified past the cap")
+	}
+}
+
+// S1: the engine-wide bucket refills at most once per max(view advance,
+// sideVerifyRefill), so a burst of view advances does not multiply the
+// per-view cap.
+func TestNonLeaderSideBucketBurstOfAdvances(t *testing.T) {
+	setup, e, _, v := nonLeaderEngine(t)
+	clock := time.Now()
+	e.sideBucket.now = func() time.Time { return clock }
+	forger := (v + 1) % 4
+	capN := sideVerifyCap(setup.vs.Len())
+	view := ViewNumber(1)
+	for i := 0; i < 20; i++ {
+		if !e.isLeader(e.myIndex, view, setup.vs) {
+			floodSide(e, setup, false, view, v, forger, 0x20, 2*capN, "P")
+		}
+		view++
+		if err := e.advanceToView(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.sideVoteVerifies != uint64(capN) {
+		t.Fatalf("%d verifies over 20 advances in no time, want the bucket %d", e.sideVoteVerifies, capN)
+	}
+	clock = clock.Add(sideVerifyRefill)
+	before := e.sideVoteVerifies
+	w := nextNonLedView(t, e, setup, view)
+	if err := e.advanceToView(w); err != nil {
+		t.Fatal(err)
+	}
+	floodSide(e, setup, false, w, v, forger, 0x20, 2*capN, "P")
+	if got := e.sideVoteVerifies - before; got == 0 || got > uint64(capN) {
+		t.Fatalf("%d verifies after the refill window, want 1..%d", got, capN)
+	}
+}
+
+// N3: the exact pruning edge. A late pair at current-lateVoteWindow is
+// proven; one at current-lateVoteWindow-1 is not checked.
+func TestNonLeaderSideRecordPruneEdge(t *testing.T) {
+	setup, e, out, v := nonLeaderEngine(t)
+	x := ViewNumber(2)
+	for e.isLeader(e.myIndex, x, setup.vs) || e.isLeader(e.myIndex, x-1, setup.vs) {
+		x++
+	}
+	c := x + lateVoteWindow
+	for view := ViewNumber(2); view <= c; view++ {
+		if err := e.advanceToView(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.sideVoteViewFor(x-1, nil, false) != nil {
+		t.Fatalf("view %d kept at view %d", x-1, c)
+	}
+	if e.sideVoteViewFor(x, nil, false) == nil {
+		t.Fatalf("view %d dropped at view %d", x, c)
+	}
+	_ = e.ProcessEvent(sideEvent(e, setup, false, x-1, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, x-1, v, v, sideHash(2), "Q"))
+	if e.sideVoteVerifies != 0 || len(sideEvidence(t, out)) != 0 {
+		t.Fatal("a late pair past the window was checked")
+	}
+	_ = e.ProcessEvent(sideEvent(e, setup, false, x, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, x, v, v, sideHash(2), "Q"))
+	if ev := sideEvidence(t, out); len(ev) != 1 || ev[0].View != x {
+		t.Fatalf("late pair at the window edge: %d evidence outputs, want 1", len(ev))
+	}
+}
+
+// N2: a signature of the wrong length is never stored or verified.
+func TestNonLeaderSideRejectsBadSignatureLength(t *testing.T) {
+	setup, e, _, v := nonLeaderEngine(t)
+	ev := sideEvent(e, setup, false, 1, v, v, sideHash(1), "P")
+	ev.Msg.Payload.(*Vote).Signature = make([]byte, 4096)
+	_ = e.ProcessEvent(ev)
+	if b := e.sideVoteViewFor(1, nil, false); b != nil && b.prepare[v] != nil {
+		t.Fatal("an oversized signature was stored")
 	}
 }
