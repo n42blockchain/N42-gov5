@@ -165,52 +165,217 @@ func TestNonLeaderForgedPairNoEvidence(t *testing.T) {
 	}
 }
 
-// Once P has spent its failure budget in a view, its copies cause no BLS
-// verification in that view (its planted first copies included), while
-// other peers are still checked and P is checked again in the next view.
-func TestNonLeaderPerPeerFailureBudget(t *testing.T) {
+// floodSide sends count forged copies naming voter, each a distinct hash,
+// delivered round-robin by the given peers. Consecutive copies conflict, so
+// every second one asks for two verifications.
+func floodSide(e *ConsensusEngine, setup *testSetup, commit bool, view ViewNumber, voter, forger ValidatorIndex, base byte, count int, peers ...string) {
+	for i := 0; i < count; i++ {
+		_ = e.ProcessEvent(sideEvent(e, setup, commit, view, voter, forger, sideHash(base+byte(i)), peers[i%len(peers)]))
+	}
+}
+
+// P forwards V's real H1 first (so gossip never delivers it again), then
+// forges against V and other voters; H2 via Q is still proven, and V's
+// recorded root is never lost to P's forgeries.
+func TestNonLeaderRealFirstFromForgingPeer(t *testing.T) {
 	setup, e, out, v := nonLeaderEngine(t)
 	forger := (v + 1) % 4
 	other := (v + 2) % 4
-	// A forged first copy for another voter, planted before the budget runs out.
-	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, other, forger, sideHash(0x40), "P"))
-	for i := byte(0); i < 20; i++ {
-		_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, forger, sideHash(0x20+i), "P"))
-		_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, forger, sideHash(0x60+i), "P"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(1), "P"))
+	floodSide(e, setup, false, 1, other, forger, 0x20, 10, "P")
+	floodSide(e, setup, true, 1, other, forger, 0x40, 10, "P")
+	// Same-root forgeries against V's recorded copy, also from P.
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, forger, sideHash(1), "P"))
+	b := e.sideVoteViewFor(1, nil, false)
+	if r := b.prepare[v].roots[0]; r.hash != sideHash(1) || !r.verified {
+		t.Fatalf("V's real first copy lost or unverified: %+v", r)
 	}
-	if got := e.sideVoteVerifies; got != sideVoteFailBudget {
-		t.Fatalf("%d verifies for P's forgeries, want the budget %d", got, sideVoteFailBudget)
+	if len(sideEvidence(t, out)) != 0 {
+		t.Fatal("forgeries produced evidence")
 	}
-	if got := e.sideVoteViews[0].failures["P"]; got != sideVoteFailBudget {
-		t.Fatalf("P charged %d failures, want %d", got, sideVoteFailBudget)
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(2), "Q"))
+	ev := sideEvidence(t, out)
+	if len(ev) != 1 {
+		t.Fatalf("%d evidence outputs, want 1", len(ev))
 	}
-	// P's planted copy was dropped: Q's real pair for that voter costs two
-	// verifies, none spent on P's copy.
-	before := e.sideVoteVerifies
-	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, other, other, sideHash(1), "Q"))
-	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, other, other, sideHash(2), "Q"))
-	if got := e.sideVoteVerifies - before; got != 2 {
-		t.Fatalf("%d verifies for Q's real pair, want 2", got)
+	assertSidePair(t, setup, ev[0], false, 1, v)
+	if b.verifies > sideVerifyCap(setup.vs.Len()) {
+		t.Fatalf("%d verifies past the cap", b.verifies)
 	}
-	if ev := sideEvidence(t, out); len(ev) != 1 {
-		t.Fatalf("%d evidence outputs for Q's pair, want 1", len(ev))
+}
+
+// Forgeries spread across every forwarding peer, below the view's bound, do
+// not stop real roots arriving through those same peers.
+func TestNonLeaderForgeriesSpreadAcrossPeers(t *testing.T) {
+	setup, e, out, v := nonLeaderEngine(t)
+	forger := (v + 1) % 4
+	other := (v + 2) % 4
+	peers := []string{"P1", "P2", "P3", "P4"}
+	floodSide(e, setup, false, 1, v, forger, 0x20, 4, peers...)
+	floodSide(e, setup, false, 1, other, forger, 0x30, 4, peers...)
+	floodSide(e, setup, true, 1, v, forger, 0x40, 4, peers...)
+	b := e.sideVoteViewFor(1, nil, false)
+	if b.verifies >= sideVerifyCap(setup.vs.Len())-2 {
+		t.Fatalf("setup spent %d verifies, want room below the cap", b.verifies)
 	}
-	// Even real copies from P are ignored in this view.
-	before = e.sideVoteVerifies
-	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(1), "P"))
-	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(2), "P"))
-	if e.sideVoteVerifies != before || len(sideEvidence(t, out)) != 0 {
-		t.Fatal("an exhausted peer was still checked")
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(1), "P3"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(2), "P1"))
+	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(1), "P2"))
+	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(2), "P4"))
+	ev := sideEvidence(t, out)
+	if len(ev) != 2 {
+		t.Fatalf("%d evidence outputs, want 2 (vote and commit vote)", len(ev))
 	}
-	// The budget is per view.
+	for _, o := range ev {
+		assertSidePair(t, setup, o, o.EvidenceKind == EvidenceKindCommitVote, 1, v)
+	}
+}
+
+// The view's bound caps side verifications. Past it a copy still fills an
+// empty first slot but nothing is verified; verified roots stay; the next
+// view has its own bound.
+func TestNonLeaderSideVerifyCap(t *testing.T) {
+	setup, e, out, v := nonLeaderEngine(t)
+	forger := (v + 1) % 4
+	other := (v + 2) % 4
+	capN := sideVerifyCap(setup.vs.Len())
+	// A real pair proven before the flood.
+	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, true, 1, v, v, sideHash(2), "Q"))
+	if len(sideEvidence(t, out)) != 1 {
+		t.Fatal("no evidence before the flood")
+	}
+	peers := make([]string, 64)
+	for i := range peers {
+		peers[i] = string(rune('a' + i%26))
+	}
+	floodSide(e, setup, false, 1, other, forger, 0x20, 4*capN, peers...)
+	b := e.sideVoteViewFor(1, nil, false)
+	if b.verifies != capN || e.sideVoteVerifies != uint64(capN) {
+		t.Fatalf("%d / %d verifies, want exactly the cap %d", b.verifies, e.sideVoteVerifies, capN)
+	}
+	// Past the cap: a first copy is stored, a conflict is not verified.
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(2), "Q"))
+	if e.sideVoteVerifies != uint64(capN) || len(sideEvidence(t, out)) != 0 {
+		t.Fatal("verified past the cap")
+	}
+	if ent := b.prepare[v]; ent == nil || ent.roots[0].hash != sideHash(1) {
+		t.Fatal("first copy not stored past the cap")
+	}
+	if ent := b.commit[v]; ent == nil || len(ent.roots) != 2 || !ent.roots[0].verified || !ent.roots[1].verified {
+		t.Fatal("a verified root was lost to the flood")
+	}
+	// The next view has its own bound.
 	w := nextNonLedView(t, e, setup, 1)
 	if err := e.advanceToView(w); err != nil {
 		t.Fatal(err)
 	}
-	_ = e.ProcessEvent(sideEvent(e, setup, true, w, v, v, sideHash(1), "P"))
-	_ = e.ProcessEvent(sideEvent(e, setup, true, w, v, v, sideHash(2), "P"))
-	if ev := sideEvidence(t, out); len(ev) != 1 {
-		t.Fatalf("%d evidence outputs from P in a fresh view, want 1", len(ev))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, w, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, w, v, v, sideHash(2), "Q"))
+	if len(sideEvidence(t, out)) != 1 {
+		t.Fatal("no evidence in the next view")
+	}
+}
+
+// Saturating the side record loses evidence on non-leaders only: the same
+// flood and pair still give the leader its record and evidence.
+func TestSideSaturationLeavesLeaderEvidence(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	leader := LeaderForView(1, setup.vs)
+	hash1 := types.Hash{1}
+	v := (leader + 1) % 4
+	forged := (leader + 2) % 4
+	forger := (leader + 3) % 4
+
+	run := func(me ValidatorIndex) (*ConsensusEngine, []EngineOutput) {
+		e, out := newTestEngine(t, setup, int(me))
+		if me == leader {
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: hash1}); err != nil {
+				t.Fatal(err)
+			}
+			drainOutputs(out)
+		}
+		capN := sideVerifyCap(setup.vs.Len())
+		for i := 0; i < 4*capN; i++ {
+			_ = e.ProcessEvent(sideEvent(e, setup, false, 1, forged, forger, sideHash(byte(0x20+i)), "F"))
+		}
+		_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, hash1, "Q"))
+		_ = e.ProcessEvent(sideEvent(e, setup, false, 1, v, v, sideHash(2), "Q"))
+		return e, sideEvidence(t, out)
+	}
+
+	le, lev := run(leader)
+	if len(lev) != 1 || lev[0].Validator != v || lev[0].EvidenceKind != EvidenceKindVote {
+		t.Fatalf("leader evidence %+v, want one vote pair of %d", lev, v)
+	}
+	if le.equivocationTracker[v] != hash1 || len(le.sideVoteViews) != 0 {
+		t.Fatal("leader record changed by the flood")
+	}
+	nonLeader := (leader + 3) % 4
+	ne, nev := run(nonLeader)
+	if len(nev) != 0 {
+		t.Fatalf("saturated non-leader produced %d evidence outputs, want 0", len(nev))
+	}
+	if b := ne.sideVoteViewFor(1, nil, false); b == nil || b.verifies != sideVerifyCap(setup.vs.Len()) {
+		t.Fatal("non-leader side record not saturated")
+	}
+}
+
+// Across an epoch boundary the closing view's record keeps the closing set
+// (a late pair signed with the old key is proven) while the new view uses
+// the new set.
+func TestNonLeaderSideRecordEpochBoundary(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	// epochLength 2: views 1-2 are epoch 0, view 3 starts epoch 1.
+	var me ValidatorIndex
+	for i := 0; i < 4; i++ {
+		if LeaderForView(2, setup.vs) != ValidatorIndex(i) && LeaderForView(3, setup.vs) != ValidatorIndex(i) {
+			me = ValidatorIndex(i)
+			break
+		}
+	}
+	e, out := newEpochTestEngine(t, setup, int(me), 2)
+	if err := e.advanceToView(2); err != nil {
+		t.Fatal(err)
+	}
+	var v ValidatorIndex
+	for i := 0; i < 4; i++ {
+		if ValidatorIndex(i) != me {
+			v = ValidatorIndex(i)
+			break
+		}
+	}
+	// V rotates its key at the boundary; the members and their order stay.
+	newKey := newStagedValidatorSet(t, 1, 0x90)
+	staged := append([]ValidatorInfo(nil), setup.validators...)
+	staged[v] = ValidatorInfo{Address: setup.validators[v].Address, PublicKey: newKey[0].PublicKey}
+	e.epochManager.StageNextEpoch(staged, 1)
+
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 2, v, v, sideHash(1), "Q"))
+	if err := e.advanceToView(3); err != nil {
+		t.Fatal(err)
+	}
+	if e.epochManager.CurrentEpoch() != 1 || e.isLeader(e.myIndex, 3, e.validatorSet()) {
+		t.Skip("boundary did not activate the staged set with this node as a non-leader")
+	}
+	b2 := e.sideVoteViewFor(2, nil, false)
+	if b2 == nil || b2.vs == e.validatorSet() {
+		t.Fatal("closing view's record does not keep the closing set")
+	}
+	// Late H2 for view 2 with V's old key: proven against the closing set.
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 2, v, v, sideHash(2), "Q"))
+	if ev := sideEvidence(t, out); len(ev) != 1 || ev[0].View != 2 {
+		t.Fatalf("late pair across the boundary: %d evidence outputs, want 1", len(ev))
+	}
+	// In view 3 V's old key no longer verifies: the new set is used.
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 3, v, v, sideHash(1), "Q"))
+	_ = e.ProcessEvent(sideEvent(e, setup, false, 3, v, v, sideHash(2), "Q"))
+	if ev := sideEvidence(t, out); len(ev) != 0 {
+		t.Fatal("old-key pair proven against the new set")
+	}
+	if b3 := e.sideVoteViewFor(3, nil, false); b3 == nil || b3.vs != e.validatorSet() {
+		t.Fatal("new view's record does not use the new set")
 	}
 }
 
@@ -280,12 +445,12 @@ func TestNonLeaderSideRecordLateAndPruned(t *testing.T) {
 		if err := e.advanceToView(view); err != nil {
 			t.Fatal(err)
 		}
-		if len(e.sideVoteViews) > lateVoteWindow+1 {
+		if len(e.sideVoteViews) > lateVoteWindow {
 			t.Fatalf("%d side views kept at view %d", len(e.sideVoteViews), view)
 		}
 	}
 	for _, b := range e.sideVoteViews {
-		if b.view+lateVoteWindow < e.CurrentView()-1 {
+		if b.view+lateVoteWindow < e.CurrentView() {
 			t.Fatalf("view %d kept at view %d", b.view, e.CurrentView())
 		}
 		if b.view <= w {
