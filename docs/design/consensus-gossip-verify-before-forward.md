@@ -202,8 +202,16 @@ for views it led). Every member now keeps a side record per (round, view, voter)
 plus the late window (`lateVoteWindow`) and to two roots per key (`nonleader_equivocation.go`). The first copy
 is stored unverified, so the normal path costs no BLS; only a copy with a different block hash triggers
 individual verification of both copies, and evidence is emitted in the leader path's shape and store key when
-both verify. Failed verifications are charged to the sending peer per view (`sideVoteFailBudget` = 4), not to
-the key, so forged copies from one peer can never stop a genuine pair delivered by another from being checked.
-The sending peer reaches the engine as `ConsensusEvent.From` (the libp2p peer.ID of the gossip forwarder or
-direct-stream sender), kept across the future buffer; "" (local or injected) is its own bucket. Nothing in this
-note's gossip rules depends on it, and the leader path and the wire are unchanged.
+both verify.
+
+Bound (amendment 1, `/data/n42-build/audit-notes/RULING-flood-phase2-amendment-1-evidence-bound-2026-12-18.md`):
+with the guard off, relays forward votes unverified and gossip carries no author, so the delivering peer
+(`ConsensusEvent.From`, the gossip forwarder) is usually an honest relay and no per-peer bound decides anything;
+a per-key bound stays ruled out. Each side-record view allows at most 4n+8 verifications. A verified recorded
+root is never deleted and an incoming copy is never dropped because of the bound; past it a copy may fill an
+empty first slot but triggers no verification.
+
+Stated limit: non-leader evidence is best effort. A forger who saturates the bound in a view stops NON-LEADER
+evidence for that view. The leader path is unchanged, so the result is never worse than before (leader-only).
+Until the guard runs on every validator, the leader's record remains the only guaranteed one. With the guard
+on, copies carrying the verified flag will skip re-verification and the bound (not implemented yet).
