@@ -1025,6 +1025,7 @@ func (e *ConsensusEngine) countTCAdvance(tcView ViewNumber) {
 func (e *ConsensusEngine) OnCaughtUp() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.isMember() {
 		return nil
 	}
@@ -1098,6 +1099,7 @@ func (e *ConsensusEngine) AnnounceStartView(view ViewNumber) (bool, error) {
 func (e *ConsensusEngine) TimeoutViewNow(view ViewNumber) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.eventsStarted = true
 	if !e.isMember() || e.roundState.CurrentView() != view || e.roundState.TimedOutInView(view) ||
 		e.roundState.Phase() == PhaseTimedOut {
 		return nil

@@ -130,28 +130,58 @@ func (e *ConsensusEngine) timerTimeouts(view ViewNumber) uint32 {
 	return e.roundState.ConsecutiveTimeouts()
 }
 
-// EnterOperatorFloor is the direct floor entry (FloorEntryDirect). With F
-// the operator floor (SetOperatorVoteFloor, the only source: a journalled
-// floor, a view-report floor or anything a peer sent never enters) and
-// E = FloorEntryView(F) above the current view, it:
+// FloorEntryMinGap is the smallest distance E - view a direct floor entry
+// accepts: one epoch of the chain-94 schedule (200 views). An R5 rebuild
+// sets its floor about 20 views above the network (and the TC walk there
+// takes seconds); the cutover gap is about 2,767. A floor closer than this
+// is refused, so a "direct" left in a unit file or a config never turns a
+// single-member rebuild into a jump that gives up the Timeouts a quorum
+// with one member down needs (mxb3 Q4).
+const FloorEntryMinGap ViewNumber = 200
+
+// Refusals of a direct floor entry. Each fails the start: the operator
+// either removes --consensus.floor-entry or fixes F.
+var (
+	// ErrFloorEntryStarted: the engine already handled an event.
+	ErrFloorEntryStarted = errors.New("floor entry refused: the engine has started")
+	// ErrFloorEntryRepeat: the journal already holds a floor >= F (one-shot).
+	ErrFloorEntryRepeat = errors.New("floor entry refused: the journal already holds a floor at or above the operator floor (one-shot)")
+	// ErrFloorEntryGap: E - view < FloorEntryMinGap (not a cutover gap).
+	ErrFloorEntryGap = errors.New("floor entry refused: the entry view is less than FloorEntryMinGap views above the current view")
+)
+
+// EnterOperatorFloor is the direct floor entry (FloorEntryDirect), for
+// cutover preparation only. With F the operator floor of this start
+// (SetOperatorVoteFloor, the only source: a journalled floor, a
+// view-report floor or anything a peer sent never enters) and
+// E = FloorEntryView(F), it refuses, failing the start:
 //
-//  1. refuses (ErrFloorEntryEpoch) unless the validator set at E is the
-//     current set exactly: a fixed set (profile 1) or epochs disabled, or
-//     E in the current epoch with no set change staged;
-//  2. raises the vote floor to E (it was F; E >= F, so no vote, CommitVote
-//     or proposal at E either -- the node only times out there);
-//  3. resets c (the entry is a fresh start: the first timer at E is the
-//     base timeout, as after a restart);
-//  4. journals the entry (view E, floor E) when a journal is installed,
-//     before anything moves, and returns the error otherwise;
-//  5. advances to E (advanceToView: epochs of a fixed set carried forward,
-//     the view timer armed).
+//   - ErrFloorEntryStarted once the engine handled any event (it runs at
+//     recovery, before Service.Start installs the vote journal and starts
+//     the event loop, the timer and the announce);
+//   - ErrFloorEntryRepeat when the journal holds a floor >= F (one-shot);
+//   - ErrFloorEntryGap when E - view < FloorEntryMinGap;
+//   - ErrFloorEntryEpoch unless the validator set at E is the current set
+//     exactly: a fixed set (profile 1) or epochs disabled, or E in the
+//     current epoch with no set change staged.
 //
-// No certificate is formed or kept: E is entered without one. The lock,
-// the committed QC, the vote record and the entry certificates are left
-// as they are. It returns the views before and after; from == to when
-// nothing was entered. Must only be called before the engine starts
-// processing events (the service calls it at recovery).
+// Otherwise it raises the vote floor to E (E >= F: no vote, CommitVote or
+// proposal at E either, the node only times out there), resets c (the
+// first timer at E is the base timeout, as after a restart) and advances
+// to E (epochs of a fixed set carried forward, the view timer armed).
+//
+// Ordering: at recovery the engine has no journal yet, so the view moves
+// in memory first and Service.applyFloorEntry then writes the record (view
+// E, floor E) to the main store; Start copies it to a separate vote store
+// (seedVoteStore) and only then installs the journal and starts the event
+// loop. Nothing can be signed in between, which is what
+// ErrFloorEntryStarted enforces. When a journal is installed (tests), the
+// entry is journalled before the view moves.
+//
+// No certificate is formed or kept. The lock, the committed QC, the vote
+// record and the entry certificates are left as they are. It returns the
+// views before and after; from == to when nothing was entered (the mode is
+// not direct, or no operator floor was given).
 func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -159,9 +189,19 @@ func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) 
 	if e.floorEntryMode != FloorEntryDirect || e.operatorFloor == 0 || e.floorPending {
 		return from, from, nil
 	}
+	refuse := func(base error, msg string, ctx ...interface{}) (ViewNumber, ViewNumber, error) {
+		log.Error("hotstuff: floor entry refused: "+msg, append([]interface{}{"view", from, "F", e.operatorFloor}, ctx...)...)
+		return from, from, fmt.Errorf("%w (view %d, F %d)", base, from, e.operatorFloor)
+	}
+	if e.eventsStarted {
+		return refuse(ErrFloorEntryStarted, "the engine has started")
+	}
+	if e.journalFloor >= e.operatorFloor {
+		return refuse(ErrFloorEntryRepeat, "one-shot, the journal already holds a floor >= F", "journalFloor", e.journalFloor)
+	}
 	target := e.enterRuleLocked().FloorEntryView(e.operatorFloor)
-	if target <= from || !certViewValid(target) {
-		return from, from, nil
+	if !certViewValid(target) || target <= from || target-from < FloorEntryMinGap {
+		return refuse(ErrFloorEntryGap, "not a cutover gap", "E", target, "minGap", FloorEntryMinGap)
 	}
 	if em := e.epochManager; em != nil && em.EpochsEnabled() && !em.FixedSet() {
 		if em.HasStagedNext() || em.EpochForView(uint64(target)) != em.CurrentEpoch() {
@@ -182,7 +222,7 @@ func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) 
 		st.View = target
 		if err := e.voteJournal.JournalVote(st); err != nil {
 			e.voteFloor = prevFloor
-			e.roundState.consecutiveTimeouts = prevC
+			e.roundState.SetConsecutiveTimeouts(prevC)
 			return from, from, fmt.Errorf("floor entry to view %d not journalled: %w", target, err)
 		}
 		e.journalledEntryView = target
