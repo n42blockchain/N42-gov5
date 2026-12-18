@@ -31,6 +31,24 @@
 // dropped because of the bound; past it a copy may still fill an empty first
 // slot but triggers no verification.
 //
+// Guard on (amendment 1, point 2): a copy the consensus gossip guard
+// verified before forwarding carries ConsensusEvent.Verified (msgTiming
+// .verified). The side record takes it as verified without a second pairing
+// and without spending the per-view cap or the engine-wide bucket, provided
+// the voter's key in the record's set is the key of the profile-1 set the
+// guard verified against (gossipVerifiedKey). Such a copy fills an empty
+// slot verified, marks a recorded copy of its root verified (replacing one
+// with other signature bytes, which was forged), and against a verified
+// first root of another hash is evidence at once. Against an unverified
+// first of another root the first is still verified under the bound; when
+// the bound is spent the verified copy takes the unverified first's slot. So
+// with the guard on, a pair of roots that both arrive by gossip becomes
+// evidence whatever a forger did to the bound: "a forger cannot stop a
+// genuine pair from being recorded" holds. Copies from other paths (the
+// direct stream, the AM42 transport, a stale copy on the late path) carry no
+// flag and stay under the bound. With the guard off no copy carries the
+// flag and nothing below changes.
+//
 // Verification runs under e.mu (about 0.66 ms per BLS verify on the perf
 // box); it must move off the lock before |V| exceeds about 20 or views drop
 // below about 500 ms.
@@ -55,6 +73,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls/blst"
+	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -101,9 +120,6 @@ func (k *sideVerifyBucket) take(n uint32, view ViewNumber) bool {
 	k.tokens--
 	return true
 }
-
-// TODO(guard): copies carrying the gossip layer's verified flag skip the
-// re-verification and the bound (amendment 1, point 2).
 
 // sideRoot is one recorded copy of a vote: its block hash, signature and the
 // peer that delivered it ("" for a message without a network sender). from
@@ -178,17 +194,17 @@ func (e *ConsensusEngine) closeSideVoteView(newView ViewNumber) {
 
 // noteSideVote records a current-view vote seen by a non-leader. Caller
 // must hold e.mu.
-func (e *ConsensusEngine) noteSideVote(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
+func (e *ConsensusEngine) noteSideVote(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string, verified bool) {
 	if b := e.sideVoteViewFor(view, e.validatorSet(), true); b != nil {
-		e.checkSideVote(b, commit, voter, hash, sig, from)
+		e.checkSideVote(b, commit, voter, hash, sig, from, verified)
 	}
 }
 
 // checkLateSideVote checks a late vote for a view this node did not lead
 // against that view's side record, if one is kept. Caller must hold e.mu.
-func (e *ConsensusEngine) checkLateSideVote(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
+func (e *ConsensusEngine) checkLateSideVote(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string, verified bool) {
 	if b := e.sideVoteViewFor(view, nil, false); b != nil {
-		e.checkSideVote(b, commit, voter, hash, sig, from)
+		e.checkSideVote(b, commit, voter, hash, sig, from, verified)
 	}
 }
 
@@ -212,8 +228,24 @@ func (e *ConsensusEngine) sideVerify(b *sideVoteView, commit bool, voter Validat
 	return VerifyBLSSignature(sig, pk, signing(b.view, hash)), true
 }
 
-// checkSideVote applies one copy of a vote to b. Caller must hold e.mu.
-func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
+// gossipVerifiedKey reports whether a copy the consensus gossip guard
+// verified is verified for b: the guard checks against the profile-1 set
+// (p1SetHint), so the voter's key in b's set must be that set's key.
+func (e *ConsensusEngine) gossipVerifiedKey(b *sideVoteView, voter ValidatorIndex, pk common.PublicKey) bool {
+	if e.p1Set == nil {
+		return false
+	}
+	if b.vs == e.p1Set {
+		return true
+	}
+	p1pk, err := e.p1Set.GetPublicKey(voter)
+	return err == nil && p1pk != nil && p1pk.Equals(pk)
+}
+
+// checkSideVote applies one copy of a vote to b. verified: the consensus
+// gossip guard verified this copy (see the file comment). Caller must hold
+// e.mu.
+func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte, from string, verified bool) {
 	if len(sig) != blst.BLSSignatureLength {
 		return // never a valid signature; not stored, so no copy can grow the record
 	}
@@ -221,6 +253,7 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 	if err != nil {
 		return
 	}
+	trusted := verified && e.gossipVerifiedKey(b, voter, pk)
 	book := b.prepare
 	if commit {
 		book = b.commit
@@ -238,7 +271,7 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 	}
 	ent := book[voter]
 	if ent == nil {
-		book[voter] = &sideVoteEntry{roots: []sideRoot{copyRoot(false)}}
+		book[voter] = &sideVoteEntry{roots: []sideRoot{copyRoot(trusted)}}
 		return
 	}
 	if ent.reported {
@@ -246,7 +279,16 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 	}
 	first := &ent.roots[0]
 	if hash == first.hash {
-		if first.verified || bytes.Equal(sig, first.sig) {
+		if first.verified {
+			return
+		}
+		if trusted {
+			// The guard verified this copy: it is the root's signature (a
+			// recorded copy with other bytes was forged). No pairing here.
+			*first = copyRoot(true)
+			return
+		}
+		if bytes.Equal(sig, first.sig) {
 			return
 		}
 		// Same root, different signature bytes: BLS signatures are
@@ -261,15 +303,25 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 		return
 	}
 
-	// A different root for the same key: verify both individually.
+	// A different root for the same key: verify both individually (a copy
+	// the guard verified needs no pairing).
 	if !first.verified {
 		ok, done := e.sideVerify(b, commit, voter, first.hash, first.sig)
 		if !done {
-			return // bound spent: the recorded first copy stays
+			if trusted {
+				// Bound spent: the verified copy takes the unverified
+				// first's slot; a genuine first root arriving by gossip
+				// later is then evidence without a pairing.
+				*first = copyRoot(true)
+			}
+			return // otherwise the recorded first copy stays
 		}
 		if !ok {
 			// A forged first: this copy takes the slot, verified when it can be.
-			*first = copyRoot(false)
+			*first = copyRoot(trusted)
+			if trusted {
+				return
+			}
 			if ok2, done2 := e.sideVerify(b, commit, voter, hash, sig); done2 && !ok2 {
 				delete(book, voter) // neither verifies: the next copy becomes the first
 			} else if done2 {
@@ -279,9 +331,11 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 		}
 		first.verified = true
 	}
-	ok2, done := e.sideVerify(b, commit, voter, hash, sig)
-	if !done || !ok2 {
-		return
+	if !trusted {
+		ok2, done := e.sideVerify(b, commit, voter, hash, sig)
+		if !done || !ok2 {
+			return
+		}
 	}
 	second := copyRoot(true)
 	ent.roots = append(ent.roots[:1], second)

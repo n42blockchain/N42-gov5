@@ -86,21 +86,23 @@ func (e *ConsensusEngine) closeLedView() {
 	e.closedLedViews = append(kept, rec)
 }
 
-// checkLateVote checks an R1 vote for a view this node has left.
-func (e *ConsensusEngine) checkLateVote(v *Vote, from string) {
-	e.checkLateSigned(false, v.View, v.Voter, v.BlockHash, v.Signature, from)
+// checkLateVote checks an R1 vote for a view this node has left. verified:
+// the consensus gossip guard verified the signature (msgTiming.verified).
+func (e *ConsensusEngine) checkLateVote(v *Vote, from string, verified bool) {
+	e.checkLateSigned(false, v.View, v.Voter, v.BlockHash, v.Signature, from, verified)
 }
 
 // checkLateCommitVote checks a commit vote for a view this node has left.
-func (e *ConsensusEngine) checkLateCommitVote(cv *CommitVote, from string) {
-	e.checkLateSigned(true, cv.View, cv.Voter, cv.BlockHash, cv.Signature, from)
+func (e *ConsensusEngine) checkLateCommitVote(cv *CommitVote, from string, verified bool) {
+	e.checkLateSigned(true, cv.View, cv.Voter, cv.BlockHash, cv.Signature, from, verified)
 }
 
 // checkLateSigned checks a late vote of one round against the votes kept for
 // its view and emits evidence for a verified conflicting pair. A late vote is
 // never acted on otherwise, so nothing is returned. A view this node did not
-// lead goes to its non-leader side record instead (nonleader_equivocation.go).
-func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
+// lead goes to its non-leader side record instead (nonleader_equivocation.go),
+// which alone reads verified; the leader's record verifies every copy itself.
+func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter ValidatorIndex, hash types.Hash, sig []byte, from string, verified bool) {
 	current := e.roundState.CurrentView()
 	if view >= current || current-view > lateVoteWindow {
 		return
@@ -113,7 +115,7 @@ func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter Va
 		}
 	}
 	if rec == nil {
-		e.checkLateSideVote(commit, view, voter, hash, sig, from)
+		e.checkLateSideVote(commit, view, voter, hash, sig, from, verified)
 		return
 	}
 	book, signing, kind := rec.prepare, e.voteSigningMessage, EvidenceKindVote

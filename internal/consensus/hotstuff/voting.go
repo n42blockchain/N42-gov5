@@ -50,7 +50,7 @@ func (e *ConsensusEngine) processVote(vote *Vote, mt msgTiming) error {
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
 		st.notLeader++
 		// Not counted; kept only for equivocation evidence (no BLS here).
-		e.noteSideVote(false, view, vote.Voter, vote.BlockHash, vote.Signature, mt.from)
+		e.noteSideVote(false, view, vote.Voter, vote.BlockHash, vote.Signature, mt.from, mt.verified)
 		return nil
 	}
 
@@ -445,7 +445,7 @@ func (e *ConsensusEngine) processCommitVote(cv *CommitVote, mt msgTiming) error 
 
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
 		// Not counted; kept only for equivocation evidence (no BLS here).
-		e.noteSideVote(true, view, cv.Voter, cv.BlockHash, cv.Signature, mt.from)
+		e.noteSideVote(true, view, cv.Voter, cv.BlockHash, cv.Signature, mt.from, mt.verified)
 		return nil
 	}
 

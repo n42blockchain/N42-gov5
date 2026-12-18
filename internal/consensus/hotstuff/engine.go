@@ -863,6 +863,11 @@ type futureMsg struct {
 	raw []byte
 	// from is the peer that delivered msg, passed on at replay.
 	from string
+	// gossipVerified: the consensus gossip guard verified msg's signature
+	// before forwarding (ConsensusEvent.Verified), passed on at replay. It
+	// is kept apart from verified, which the buffer sets itself whatever
+	// the guard, so a node without the guard replays exactly as before.
+	gossipVerified bool
 }
 
 // futureMsgSetLocked is the validator set of view when this node knows it
@@ -958,7 +963,7 @@ func (e *ConsensusEngine) futureProposalSigKnown(view ViewNumber, p *Proposal) b
 // maxFutureCopiesPerKey copies per (type, view, sender, block hash).
 // Everything else, the bounds and the choice among copies of one signed
 // Proposal, is admitFutureMsg's. Caller must hold e.mu.
-func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, from string) {
+func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, from string, gossipVerified bool) {
 	// The same bytes get the same verdict, so a replay costs no crypto and
 	// cannot poison the check.
 	raw, encErr := EncodeConsensusMsg(&msg)
@@ -966,8 +971,12 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, fro
 		raw = nil
 	}
 	if raw != nil {
-		for _, fm := range e.futureMsgBuffer {
+		for i := range e.futureMsgBuffer {
+			fm := &e.futureMsgBuffer[i]
 			if fm.view == view && fm.msg.Type == msg.Type && bytes.Equal(fm.raw, raw) {
+				// The same bytes verified by the gossip guard: the kept
+				// copy carries the guard's flag from now on.
+				fm.gossipVerified = fm.gossipVerified || gossipVerified
 				log.Debug("hotstuff: future message dropped, byte-identical duplicate", "type", msg.Type, "view", view)
 				return
 			}
@@ -986,7 +995,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, fro
 		}
 	}
 	verified := checked && passed
-	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw, from: from}
+	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw, from: from, gossipVerified: gossipVerified}
 	if verified {
 		if prop, ok := msg.Payload.(*Proposal); ok {
 			if prop.JustifyQC.View < e.roundState.LockedQC().View {
@@ -1974,7 +1983,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 
 	switch event.Type {
 	case EventMessage:
-		return e.processMessage(event.Msg, msgTiming{arrive: event.ReceivedAt, rx: event.RxAt, via: event.Via, from: event.From})
+		return e.processMessage(event.Msg, msgTiming{arrive: event.ReceivedAt, rx: event.RxAt, via: event.Via, from: event.From, verified: event.Verified})
 	case EventBlockReady:
 		return e.onBlockReady(event.Hash, event.TxRootHash)
 	case EventBlockImported:
@@ -2058,6 +2067,13 @@ type ConsensusEvent struct {
 	// From identifies the peer that delivered an EventMessage (the libp2p
 	// peer.ID bytes), "" when there is none.
 	From string
+	// Verified, EventMessage only: the consensus gossip guard verified the
+	// signer's BLS signature against the profile-1 set before forwarding
+	// (gossipGuard.check). Only the non-leader equivocation record reads it,
+	// to take a vote or commit vote without a second pairing and outside
+	// its verification bound (amendment 1 to the flood-phase2 ruling, point
+	// 2). Never set with the guard off.
+	Verified bool
 }
 
 // msgTiming bundles S14/S17's diagnostic inbound timestamps for one
@@ -2076,6 +2092,9 @@ type msgTiming struct {
 	// (gossip carries no author), so nothing may be decided by it while
 	// relays do not verify; the non-leader equivocation record only keeps it.
 	from string
+	// verified is ConsensusEvent.Verified: set only by the consensus gossip
+	// guard, read only by the non-leader equivocation record.
+	verified bool
 }
 
 // ConsensusEventType identifies the type of consensus event.
@@ -2447,7 +2466,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		// arrival time is not retained in futureMsg, so its contention stamps
 		// (S14) are correctly left unmeasured rather than misattributed. Its
 		// sending peer is retained and passed on.
-		if err := e.dispatchMessage(fm.msg, msgTiming{from: fm.from}); err != nil {
+		if err := e.dispatchMessage(fm.msg, msgTiming{from: fm.from, verified: fm.gossipVerified}); err != nil {
 			log.Debug("buffered message replay failed", "view", newView, "err", err)
 		}
 	}
@@ -2572,7 +2591,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 
 		if msgView > currentView && !isExempt {
 			if msgView <= currentView+FutureViewWindow {
-				e.bufferFutureMsg(msgView, msg, mt.from)
+				e.bufferFutureMsg(msgView, msg, mt.from, mt.verified)
 				return nil
 			}
 
@@ -2584,7 +2603,7 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				if msgView == newCurrent {
 					return e.dispatchMessage(msg, mt)
 				} else if msgView > newCurrent && msgView <= newCurrent+FutureViewWindow {
-					e.bufferFutureMsg(msgView, msg, mt.from) // admitFutureMsg enforces the bounds
+					e.bufferFutureMsg(msgView, msg, mt.from, mt.verified) // admitFutureMsg enforces the bounds
 				}
 			}
 			return nil
@@ -2605,12 +2624,12 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		}
 		if msg.Type == MsgCommitVote {
 			if cv, ok := msg.Payload.(*CommitVote); ok && cv != nil {
-				e.checkLateCommitVote(cv, mt.from)
+				e.checkLateCommitVote(cv, mt.from, mt.verified)
 			}
 		}
 		if msg.Type == MsgVote {
 			if v, ok := msg.Payload.(*Vote); ok && v != nil {
-				e.checkLateVote(v, mt.from)
+				e.checkLateVote(v, mt.from, mt.verified)
 			}
 		}
 		if msg.Type == MsgTimeout {

@@ -509,15 +509,28 @@ func guardRootOf(msg *ConsensusMsg, signing []byte) string {
 // verdict runs the guard on a relayed, field-checked, non-stale message
 // received from peer from.
 func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) guardVerdict {
+	v, _ := g.check(ce, msg, from)
+	return v
+}
+
+// check is verdict that also reports whether the signer's own signature
+// (Proposal, Vote, CommitVote, Timeout, NewView) was verified against the
+// engine's profile-1 set: a BLS check here, or bytes identical to a
+// signature verified earlier for the same (type, view, signer) and signing
+// root. The engine takes such a copy as verified (ConsensusEvent.Verified)
+// and does not verify it again (amendment 1 to the flood-phase2 ruling,
+// point 2). False for every copy whose signature this call did not check:
+// a far-future view, no known set, certificate-only messages, and a drop.
+func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) (guardVerdict, bool) {
 	g.validated.Add(1)
 	current := ViewNumber(ce.viewHint.Load())
 	view := messageView(*msg)
 	if current != 0 && view > current+guardForwardAhead && msg.Type != MsgDecide {
 		g.farFuture.Add(1)
 		if view <= current+FutureViewWindow {
-			return guardLocalOnly
+			return guardLocalOnly, false
 		}
-		return guardDrop
+		return guardDrop, false
 	}
 	k, signer, sig, signing := gossipGuardKey(ce, msg)
 	root := guardRootOf(msg, signing)
@@ -531,13 +544,14 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg, from peer.
 	plan, knownSig := g.plan(k, root, cid, tx, carried, fromSigner)
 	if plan == planDrop {
 		g.dupKey.Add(1)
-		return guardDrop
+		return guardDrop, false
 	}
 	vs := ce.p1SetHint.Load()
 	if vs == nil {
 		g.unknownSet.Add(1)
-		return guardLocalOnly
+		return guardLocalOnly, false
 	}
+	sigOK := false
 	if signing != nil && (knownSig == nil || string(knownSig) != string(sig)) {
 		t0 := time.Now()
 		pk, err := vs.GetPublicKey(signer)
@@ -546,24 +560,27 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg, from peer.
 		g.blsVerified.Add(1)
 		if !ok {
 			g.badSig.Add(1)
-			return guardDrop
+			return guardDrop, false
 		}
+		sigOK = true
+	} else if signing != nil {
+		sigOK = true // identical to the signature verified for this root
 	}
 	t1 := time.Now()
 	err := verifyCarriedCerts(ce, msg, vs)
 	g.certNs.Add(int64(time.Since(t1)))
 	if err != nil {
 		g.badCert.Add(1)
-		return guardLocalOnly
+		return guardLocalOnly, sigOK
 	}
 	switch plan {
 	case planExtraRoot:
 		g.extraRoot.Add(1)
-		return guardLocalOnly
+		return guardLocalOnly, sigOK
 	case planLocal:
-		return guardLocalOnly
+		return guardLocalOnly, sigOK
 	case planLocalDeliver:
-		return g.localOrDrop(k, cid, carried, fromSigner)
+		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
 	v, _ := g.commit(k, root, cid, tx, sig, carried, fromSigner, current)
 	switch v {
@@ -571,9 +588,9 @@ func (g *gossipGuard) verdict(ce *ConsensusEngine, msg *ConsensusMsg, from peer.
 		g.forward.Add(1)
 	case guardDrop:
 		// A concurrent copy used the forward slot first.
-		return g.localOrDrop(k, cid, carried, fromSigner)
+		return g.localOrDrop(k, cid, carried, fromSigner), sigOK
 	}
-	return v
+	return v, sigOK
 }
 
 // localOrDrop delivers a verified, non-forwarded copy locally when the

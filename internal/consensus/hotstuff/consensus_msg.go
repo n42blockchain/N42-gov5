@@ -417,7 +417,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// (beyond its future window, e.g. while this node catches up) must stay
 	// deliverable by a later copy (n42-rs fifth review).
 	keepable := timeout.View <= ViewNumber(ce.viewHint.Load())+FutureViewWindow
-	if err := s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg"); err == nil && keepable {
+	if err := s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg", false); err == nil && keepable {
 		if wire, err := EncodeConsensusMsg(msg); err == nil {
 			s.consensusMsgSeen.add(wire, now)
 		}

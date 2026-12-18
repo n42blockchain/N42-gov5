@@ -1646,7 +1646,7 @@ func (s *Service) subscribeMessages() {
 				continue
 			}
 			// Decoded and field-checked by the validator: do not decode again.
-			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
+			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip", dg.verified)
 			continue
 		}
 		_ = s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
@@ -1691,7 +1691,7 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 		s.noteDecodeFailure("consensus", via, err)
 		return nil
 	}
-	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
+	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via, false)
 }
 
 // processConsensusMsg hands one decoded consensus message to the engine. It
@@ -1700,7 +1700,11 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 // errNoEngine: a message arrived before the engine exists.
 var errNoEngine = errors.New("hotstuff: no engine")
 
-func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string) error {
+// processConsensusMsg's verified is set only by the consensus gossip guard
+// (gossipGuard.check): the signer's signature was verified before
+// forwarding, so the engine's non-leader equivocation record takes the copy
+// without a second pairing.
+func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string, verified bool) error {
 	if contentionDiagEnabled && tArrive.IsZero() {
 		tArrive = time.Now()
 	}
@@ -1740,7 +1744,8 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 		Via:        via,
 		// The delivering peer (gossip forwarder or direct-stream sender),
 		// not the author; kept with the non-leader equivocation record.
-		From: string(from),
+		From:     string(from),
+		Verified: verified,
 	}); err != nil {
 		log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
 		return err

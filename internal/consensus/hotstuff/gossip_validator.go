@@ -286,6 +286,10 @@ type decodedGossip struct {
 	// the engine. The copy is accepted (so gossip forwards it) but not
 	// handed to the engine again.
 	deliveredByRPC bool
+	// verified: the consensus gossip guard verified the signer's signature
+	// (gossipGuard.check); the engine does not verify it again for its
+	// non-leader equivocation record. Always false with the guard off.
+	verified bool
 }
 
 // lateGossip is a stale consensus message handed from the validator to the
@@ -294,6 +298,8 @@ type lateGossip struct {
 	msg  *ConsensusMsg
 	from peer.ID
 	rxAt time.Time
+	// verified: as decodedGossip.verified.
+	verified bool
 }
 
 // lateGossipQueue bounds the validator -> late-loop hand-off. A full queue
@@ -391,14 +397,17 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			}
 		}
 		// Consensus gossip guard (gossip_guard.go): verify before forward.
+		verified := false
 		if guard != nil && !own {
-			switch guard.verdict(ce, msg, m.ReceivedFrom) {
+			var verdict guardVerdict
+			verdict, verified = guard.check(ce, msg, m.ReceivedFrom)
+			switch verdict {
 			case guardDrop:
 				return pubsub.ValidationIgnore
 			case guardLocalOnly:
 				if !delivered {
 					select {
-					case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
+					case late <- lateGossip{msg: msg, from: from, rxAt: rxAt, verified: verified}:
 						guard.localHandoff.Add(1)
 					default:
 						guard.lateFull.Add(1)
@@ -407,7 +416,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 		}
-		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
+		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered, verified: verified}
 		return pubsub.ValidationAccept
 	}
 }
@@ -424,7 +433,7 @@ func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 		case <-s.ctx.Done():
 			return
 		case g := <-late:
-			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip")
+			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip", g.verified)
 		}
 	}
 }
