@@ -216,6 +216,11 @@ build: go-version version-build
 	@echo "==> go build ./..."
 	$(GO) build $(GO_FLAGS) ./...
 
+# Targets that run the hotstuff tests fail, rather than skip, the check of
+# the copied pin 3fc75ccb record decoder when the pin commit is missing
+# (for example a shallow clone): fetch the full history to run them.
+test test-short test-verbose race cover test-cover: export N42_REQUIRE_PIN_SOURCE = 1
+
 # 全仓测试（不触发 go mod tidy）
 test: go-version
 	@echo "==> go test ./..."
