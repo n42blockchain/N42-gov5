@@ -16,6 +16,10 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
   may need those Timeouts (mxb3 Q4).
 - The default is `off`. `fixed-base` is the fallback that keeps the TC walk and only removes the timer
   back-off below the floor. It is not part of this procedure.
+- The binary enforces the scope as well (design note 2.1, step 1). A `direct` start is refused, and the
+  start fails, when E is less than 200 views (`FloorEntryMinGap`) above the member's view, which is
+  every R5 or single-member case; when the journal already holds a floor >= F (one-shot); or when the
+  engine has started.
 
 ## 2. Which verb passes the flag
 
@@ -24,7 +28,13 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
 - The `start`, `restart`, `refloor` and rebuild verbs **never** pass it. They leave it at the default
   (`off`).
 - A member that already entered E keeps its view and floor in its record. Restarting it without the
-  flag does not lower either.
+  flag does not lower either. Restarting it **with** the flag and the same F fails the start ("one-shot,
+  the journal already holds a floor >= F"): drop the flag.
+- **No journal-less restarts until TC(E).** Until TC(E) has formed and the first commit at VAT(E) is
+  seen, every restart of a prep member keeps its vote store and chain data (no `--consensus.vote-store`
+  change, no wiped datadir). A member restarted without its journal starts floor-pending: the entry is
+  skipped, it stays at its old view and abstains until the view reports set its floor, so it adds
+  nothing to TC(E) and can turn a five-member start into a stall (section 4).
 
 ## 3. What to check at start
 
@@ -38,6 +48,10 @@ Each member logs exactly one WARN line when it enters the floor:
   cases the member walks or waits as before.
 - A start that fails with "floor entry refused: the validator set at the entry view is not known
   exactly" happens only on a chain without the fixed profile-1 set. Stop. Do not retry with a guess.
+- A start that fails with "floor entry refused: not a cutover gap" means E is less than 200 views above
+  the member's view: wrong F, or this is not a cutover. Stop and check F.
+- A start that fails with "floor entry refused: one-shot" means this member already holds F in its
+  journal (it entered before, or started with F and the flag off). Restart it without the flag.
 
 Expected next: after one base timeout (6-12 s), TC(E) forms, the leader of VAT(E) proposes, and the
 first commit is at VAT(E) (E + 8 when E is a multiple of 8).
@@ -57,6 +71,10 @@ line are the low members.
 
 1. Restart the **low** members with the **same F** and the flag, through the prep verb. They enter E
    too. When five or more are at E, TC(E) forms and the fleet goes on. Those still below follow on TC(E).
+   A low member that already started with the same F and the flag off is refused (one-shot). If that
+   leaves fewer than five able to reach E, restart **all seven** through the prep verb with
+   F' = F + 200 (a multiple of 8, `FloorEntryMinGap` above E): every journal floor is below F', so all
+   enter E' = F' together.
 2. Never try to bring the members at E back down. Their view and floor are journalled and only rise.
 3. If F was mistyped high on some members, refloor the others to that same higher F. The only cost is
    unused view numbers. Section 5 (2) of the design note explains why the gap is harmless.
