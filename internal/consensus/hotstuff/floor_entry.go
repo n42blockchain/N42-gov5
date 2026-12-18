@@ -120,11 +120,13 @@ func (e *ConsensusEngine) FloorEntryMode() FloorEntryMode {
 }
 
 // timerTimeouts is the consecutive-timeout count the view timer of view
-// uses: c, or 0 under FloorEntryFixedBase while view is below the vote
-// floor. Only the timer duration changes; c itself (journalled, AM33) is
-// kept. Caller must hold e.mu.
+// uses: c, or 0 under FloorEntryFixedBase while view is at or below the
+// operator floor of this start (the last walk view F included: there the
+// node can still only time out). A journalled or view-report floor never
+// switches the back-off off. Only the timer duration changes; c itself
+// (journalled, AM33) is kept. Caller must hold e.mu.
 func (e *ConsensusEngine) timerTimeouts(view ViewNumber) uint32 {
-	if e.floorEntryMode == FloorEntryFixedBase && view < e.voteFloor {
+	if e.floorEntryMode == FloorEntryFixedBase && e.operatorFloor > 0 && view <= e.operatorFloor {
 		return 0
 	}
 	return e.roundState.ConsecutiveTimeouts()
