@@ -1038,7 +1038,10 @@ func (g *gossipGuard) stallNewView(ce *ConsensusEngine, msg *ConsensusMsg) (guar
 	if err == nil {
 		// The HighQC explicitly (it is what the engine's late path
 		// adopts): a view-0 HighQC must be the genesis QC, any other is
-		// verified (certificate cache; a repeat of the check above).
+		// verified. A deliberate second check (eighth review N3): with
+		// the TC view non-zero, verifyCarriedCerts already verified the
+		// HighQC, so this is a certificate-cache hit; it keeps the rule
+		// local, should verifyCarriedCerts change.
 		err = strictHighQCError(&nv.TimeoutCert.HighQC, func(q *QuorumCertificate) error {
 			if !certViewValid(q.View) {
 				return errors.New(errCertViewOverflow)
