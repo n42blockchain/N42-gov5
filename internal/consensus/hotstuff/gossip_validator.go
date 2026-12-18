@@ -48,7 +48,7 @@ type pubsubValidatorRegistrar interface {
 // registerTopicValidator registers val for topic when p exposes the pubsub
 // router. It returns the matching unregister function, or nil when nothing
 // was registered.
-func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func(), error) {
+func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx, opts ...pubsub.ValidatorOpt) (func(), error) {
 	r, ok := p.(pubsubValidatorRegistrar)
 	if !ok {
 		return nil, nil
@@ -57,7 +57,7 @@ func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func()
 	if ps == nil {
 		return nil, nil
 	}
-	if err := ps.RegisterTopicValidator(topic, val); err != nil {
+	if err := ps.RegisterTopicValidator(topic, val, opts...); err != nil {
 		return nil, err
 	}
 	return func() { _ = ps.UnregisterTopicValidator(topic) }, nil
@@ -337,10 +337,15 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
 		self = p.PeerID()
 	}
+	guard := s.guard
 	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		var rxAt time.Time
 		if contentionDiagEnabled {
 			rxAt = time.Now()
+		}
+		if guard != nil {
+			t0 := time.Now()
+			defer func() { guard.validateNs.Add(int64(time.Since(t0))) }()
 		}
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
@@ -385,6 +390,23 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 				return pubsub.ValidationIgnore
 			}
 		}
+		// Consensus gossip guard (gossip_guard.go): verify before forward.
+		if guard != nil && !own {
+			switch guard.verdict(ce, msg) {
+			case guardDrop:
+				return pubsub.ValidationIgnore
+			case guardLocalOnly:
+				if !delivered {
+					select {
+					case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
+						guard.localHandoff.Add(1)
+					default:
+						guard.lateFull.Add(1)
+					}
+				}
+				return pubsub.ValidationIgnore
+			}
+		}
 		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
 		return pubsub.ValidationAccept
 	}
@@ -416,7 +438,14 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 		return nil, nil
 	}
 	late := make(chan lateGossip, lateGossipQueue)
-	unregister, err := registerTopicValidator(s.p2p, topic, s.consensusTopicValidator(enc, late))
+	// Consensus gossip guard: inline, BLS verified before forwarding.
+	var opts []pubsub.ValidatorOpt
+	if gossipGuardOn(s.p2p) {
+		s.guard = newGossipGuard()
+		opts = append(opts, pubsub.WithValidatorInline(true))
+		log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)
+	}
+	unregister, err := registerTopicValidator(s.p2p, topic, s.consensusTopicValidator(enc, late), opts...)
 	if err != nil {
 		log.Error("hotstuff: failed to register consensus topic validator", "topic", topic, "err", err)
 		return nil, nil

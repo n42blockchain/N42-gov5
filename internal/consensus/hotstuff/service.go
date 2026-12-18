@@ -614,6 +614,9 @@ func (s *Service) retryBlockProduction() {
 //  3. Pacemaker loop — manages view timeout events
 //  4. State persister — periodically saves consensus state to DB
 type Service struct {
+	// guard is the consensus gossip guard (gossip_guard.go); nil
+	// unless the P2P layer runs it.
+	guard              *gossipGuard
 	voteDB             kv.RwDB
 	voteStorePath      string
 	voteStoreBinding   []byte
