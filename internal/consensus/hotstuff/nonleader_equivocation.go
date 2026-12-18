@@ -15,17 +15,24 @@
 // key as the leader path) is emitted only when both verify. A recorded first
 // copy that fails verification is replaced by the verified one.
 //
-// Failed verifications are bounded per SENDING PEER per view, not per key:
-// a per-key cap would let an ally of the equivocator spend it with forged
-// copies so that the real second root is never checked. A peer that has
-// spent sideVoteFailBudget failures in a view is ignored for evidence in
-// that view (and its unverified first copies are dropped), while copies
-// from every other peer are still checked, so a forger can never stop a
-// genuine pair from being verified.
+// Bound (guard off, amendment 1 to the flood-phase2 ruling,
+// /data/n42-build/audit-notes/RULING-flood-phase2-amendment-1-evidence-bound-2026-12-18.md):
+// relays do not verify votes before forwarding and gossip carries no author,
+// so the sending peer of a forged copy is usually an honest forwarder and no
+// per-peer bound may decide anything. A per-key bound is ruled out too (an
+// ally of the equivocator could burn the equivocator's own key). Instead each
+// side-record view allows at most sideVerifyCap(|V|) verifications. A
+// verified recorded root is never deleted and an incoming copy is never
+// dropped because of the bound; past it a copy may still fill an empty first
+// slot but triggers no verification.
 //
-// Scope: the current view and the late window (lateVoteWindow views back),
-// pruned like closedLedViews. Nothing here counts votes or changes the
-// leader path; the record only produces extra evidence.
+// Stated limit: this evidence is BEST EFFORT. A forger who saturates the
+// bound in a view stops NON-LEADER evidence for that view. The leader path is
+// unchanged, so the result is never worse than before (leader-only evidence).
+//
+// Scope: the current view and the late window (lateVoteWindow views back).
+// Nothing here counts votes or changes the leader path; the record only
+// produces extra evidence.
 
 package hotstuff
 
@@ -36,13 +43,15 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-// sideVoteFailBudget is how many failed signature verifications one sending
-// peer may cause in one view before its copies are ignored for evidence in
-// that view. An honest relay forwards copies that verify, so any failure
-// is a forgery (or a corrupted relay); a few are tolerated for transient
-// corruption, and 4 caps a forging peer at 4 BLS verifies (a few ms) per
-// view while staying well above what an honest peer can ever reach.
-const sideVoteFailBudget = 4
+// sideVerifyCap is the most side-record signature verifications one view
+// may spend: 4 per validator (two rounds, a first copy and a conflicting one
+// each) plus a small slack. Saturating it stops non-leader evidence for that
+// view only; the leader path is unchanged, so the result is never worse than
+// leader-only evidence.
+func sideVerifyCap(n uint32) int { return 4*int(n) + 8 }
+
+// TODO(guard): copies carrying the gossip layer's verified flag skip the
+// re-verification and the bound (amendment 1, point 2).
 
 // sideRoot is one recorded copy of a vote: its block hash, signature and the
 // peer that delivered it ("" for a message without a network sender).
@@ -62,11 +71,12 @@ type sideVoteEntry struct {
 
 // sideVoteView is the side record of one view this node did not lead.
 type sideVoteView struct {
-	view     ViewNumber
-	vs       *ValidatorSet
-	prepare  map[ValidatorIndex]*sideVoteEntry
-	commit   map[ValidatorIndex]*sideVoteEntry
-	failures map[string]int
+	view    ViewNumber
+	vs      *ValidatorSet
+	prepare map[ValidatorIndex]*sideVoteEntry
+	commit  map[ValidatorIndex]*sideVoteEntry
+	// verifies counts this view's side verifications against sideVerifyCap.
+	verifies int
 }
 
 // sideVoteViewFor returns the side record of view, created with vs when
@@ -85,15 +95,16 @@ func (e *ConsensusEngine) sideVoteViewFor(view ViewNumber, vs *ValidatorSet, cre
 	return b
 }
 
-// closeSideVoteView is called by advanceToView with closeLedView. It keeps
-// the closing view's side record (creating an empty one with the closing
-// view's validator set, so late copies of a view this node did not lead are
-// still checked) and drops records older than the late window.
-func (e *ConsensusEngine) closeSideVoteView() {
+// closeSideVoteView is called by advanceToView with closeLedView, before
+// the view advances to newView. It drops records a late vote in newView can
+// no longer reach and keeps the closing view's record (creating an empty one
+// with the closing view's validator set, so late copies of a view this node
+// did not lead are still checked).
+func (e *ConsensusEngine) closeSideVoteView(newView ViewNumber) {
 	view := e.roundState.CurrentView()
 	kept := e.sideVoteViews[:0]
 	for _, b := range e.sideVoteViews {
-		if b.view+lateVoteWindow >= view {
+		if b.view+lateVoteWindow >= newView {
 			kept = append(kept, b)
 		}
 	}
@@ -101,6 +112,9 @@ func (e *ConsensusEngine) closeSideVoteView() {
 		e.sideVoteViews[i] = nil
 	}
 	e.sideVoteViews = kept
+	if view+lateVoteWindow < newView {
+		return
+	}
 	vs := e.validatorSet()
 	if vs == nil || e.isLeader(e.myIndex, view, vs) {
 		return
@@ -124,46 +138,28 @@ func (e *ConsensusEngine) checkLateSideVote(commit bool, view ViewNumber, voter 
 	}
 }
 
-// sideVerify is the side record's only signature check; it counts every
-// call so tests can assert the per-peer bound.
-func (e *ConsensusEngine) sideVerify(sig []byte, hash types.Hash, b *sideVoteView, voter ValidatorIndex, commit bool) bool {
+// sideVerify verifies one recorded copy unless b's bound is spent; done
+// reports whether a verification ran. It is the side record's only
+// signature check and counts every call (e.sideVoteVerifies) for tests.
+func (e *ConsensusEngine) sideVerify(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte) (ok, done bool) {
+	if b.verifies >= sideVerifyCap(b.vs.Len()) {
+		return false, false
+	}
+	b.verifies++
 	e.sideVoteVerifies++
 	pk, err := b.vs.GetPublicKey(voter)
 	if err != nil {
-		return false
+		return false, true
 	}
 	signing := e.voteSigningMessage
 	if commit {
 		signing = e.commitSigningMessage
 	}
-	return VerifyBLSSignature(sig, pk, signing(b.view, hash))
-}
-
-// sideVoteFailed charges one failed verification to peer in b's view. At
-// the budget, the peer's unverified first copies are dropped so they can
-// cause no further verification in this view.
-func (e *ConsensusEngine) sideVoteFailed(b *sideVoteView, peer string) {
-	if b.failures == nil {
-		b.failures = make(map[string]int)
-	}
-	b.failures[peer]++
-	if b.failures[peer] < sideVoteFailBudget {
-		return
-	}
-	for _, book := range []map[ValidatorIndex]*sideVoteEntry{b.prepare, b.commit} {
-		for voter, ent := range book {
-			if !ent.reported && !ent.roots[0].verified && ent.roots[0].from == peer {
-				delete(book, voter)
-			}
-		}
-	}
+	return VerifyBLSSignature(sig, pk, signing(b.view, hash)), true
 }
 
 // checkSideVote applies one copy of a vote to b. Caller must hold e.mu.
 func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter ValidatorIndex, hash types.Hash, sig []byte, from string) {
-	if b.failures[from] >= sideVoteFailBudget {
-		return
-	}
 	pk, err := b.vs.GetPublicKey(voter)
 	if err != nil {
 		return
@@ -180,9 +176,12 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 			b.prepare = book
 		}
 	}
+	copyRoot := func(verified bool) sideRoot {
+		return sideRoot{hash: hash, sig: append([]byte(nil), sig...), from: from, verified: verified}
+	}
 	ent := book[voter]
 	if ent == nil {
-		book[voter] = &sideVoteEntry{roots: []sideRoot{{hash: hash, sig: append([]byte(nil), sig...), from: from}}}
+		book[voter] = &sideVoteEntry{roots: []sideRoot{copyRoot(false)}}
 		return
 	}
 	if ent.reported {
@@ -196,46 +195,41 @@ func (e *ConsensusEngine) checkSideVote(b *sideVoteView, commit bool, voter Vali
 		// Same root, different signature bytes: BLS signatures are
 		// deterministic, so one of the two copies is forged. Keep the one
 		// that verifies; this copy is checked when a conflict arrives.
-		if e.sideVerify(first.sig, first.hash, b, voter, commit) {
-			first.verified = true
+		ok, done := e.sideVerify(b, commit, voter, first.hash, first.sig)
+		if !done || ok {
+			first.verified = ok
 			return
 		}
-		bad := first.from
-		*first = sideRoot{hash: hash, sig: append([]byte(nil), sig...), from: from}
-		e.sideVoteFailed(b, bad)
+		*first = copyRoot(false)
 		return
 	}
 
 	// A different root for the same key: verify both individually.
-	var failed []string
-	ok1 := first.verified
-	if !ok1 {
-		if ok1 = e.sideVerify(first.sig, first.hash, b, voter, commit); ok1 {
-			first.verified = true
-		} else {
-			failed = append(failed, first.from)
+	if !first.verified {
+		ok, done := e.sideVerify(b, commit, voter, first.hash, first.sig)
+		if !done {
+			return // bound spent: the recorded first copy stays
 		}
+		if !ok {
+			// A forged first: this copy takes the slot, verified when it can be.
+			*first = copyRoot(false)
+			if ok2, done2 := e.sideVerify(b, commit, voter, hash, sig); done2 && !ok2 {
+				delete(book, voter) // neither verifies: the next copy becomes the first
+			} else if done2 {
+				first.verified = true
+			}
+			return
+		}
+		first.verified = true
 	}
-	ok2 := e.sideVerify(sig, hash, b, voter, commit)
-	if !ok2 {
-		failed = append(failed, from)
+	ok2, done := e.sideVerify(b, commit, voter, hash, sig)
+	if !done || !ok2 {
+		return
 	}
-	second := sideRoot{hash: hash, sig: append([]byte(nil), sig...), from: from, verified: true}
-	switch {
-	case ok1 && ok2:
-		ent.roots = append(ent.roots[:1], second)
-		ent.reported = true
-		e.emitSideEvidence(b, commit, voter, pk.Marshal(), ent.roots[0], second)
-	case ok2:
-		// A forged first: the slot goes to the verified copy.
-		ent.roots[0] = second
-	case !ok1:
-		// Neither verifies: the next copy becomes the first.
-		delete(book, voter)
-	}
-	for _, p := range failed {
-		e.sideVoteFailed(b, p)
-	}
+	second := copyRoot(true)
+	ent.roots = append(ent.roots[:1], second)
+	ent.reported = true
+	e.emitSideEvidence(b, commit, voter, pk.Marshal(), ent.roots[0], second)
 }
 
 // emitSideEvidence emits a verified pair in the leader path's evidence shape.
