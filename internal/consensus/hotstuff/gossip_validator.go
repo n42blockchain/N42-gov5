@@ -447,27 +447,7 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 		return nil, nil
 	}
 	late := make(chan lateGossip, lateGossipQueue)
-	// Consensus gossip guard: inline, BLS verified before forwarding.
-	var opts []pubsub.ValidatorOpt
-	if gossipGuardOn(s.p2p) {
-		s.guard = newGossipGuard()
-		if s.memberGate != nil && len(s.memberGate.indexes) > 0 {
-			s.guard.signerPeer = make(map[ValidatorIndex]peer.ID, len(s.memberGate.indexes))
-			for pid, idx := range s.memberGate.indexes {
-				s.guard.signerPeer[ValidatorIndex(idx)] = pid
-			}
-			// Own-signed lane of the per-peer budget (design note section
-			// 12 (1)): the RPC inspector reads each message's signer with
-			// this decoder and compares it with the sending peer's index.
-			if sl, ok := s.p2p.(interface {
-				SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
-			}); ok {
-				sl.SetConsensusSignerLane(s.consensusSignerDecoder(enc, topic), s.memberGate.indexes)
-			}
-		}
-		opts = append(opts, pubsub.WithValidatorInline(true))
-		log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)
-	}
+	opts := s.setupGossipGuard(topic, enc)
 	unregister, err := registerTopicValidator(s.p2p, topic, s.consensusTopicValidator(enc, late), opts...)
 	if err != nil {
 		log.Error("hotstuff: failed to register consensus topic validator", "topic", topic, "err", err)
@@ -477,6 +457,33 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 		return nil, nil
 	}
 	return late, unregister
+}
+
+// setupGossipGuard creates the consensus gossip guard when the P2P layer
+// runs it and returns the validator options it needs: inline, BLS verified
+// before forwarding. With the guard off it returns nil and leaves s.guard
+// nil, so the validator is registered exactly as on a guard-less node.
+func (s *Service) setupGossipGuard(topic string, enc encoder.NetworkEncoding) []pubsub.ValidatorOpt {
+	if !gossipGuardOn(s.p2p) {
+		return nil
+	}
+	s.guard = newGossipGuard()
+	if s.memberGate != nil && len(s.memberGate.indexes) > 0 {
+		s.guard.signerPeer = make(map[ValidatorIndex]peer.ID, len(s.memberGate.indexes))
+		for pid, idx := range s.memberGate.indexes {
+			s.guard.signerPeer[ValidatorIndex(idx)] = pid
+		}
+		// Own-signed lane of the per-peer budget (design note section
+		// 12 (1)): the RPC inspector reads each message's signer with
+		// this decoder and compares it with the sending peer's index.
+		if sl, ok := s.p2p.(interface {
+			SetConsensusSignerLane(func(string, []byte) (int, bool), map[peer.ID]int) bool
+		}); ok {
+			sl.SetConsensusSignerLane(s.consensusSignerDecoder(enc, topic), s.memberGate.indexes)
+		}
+	}
+	log.Info("hotstuff: consensus gossip guard on: inline validator, BLS verified before forwarding", "topic", topic)
+	return []pubsub.ValidatorOpt{pubsub.WithValidatorInline(true)}
 }
 
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.
