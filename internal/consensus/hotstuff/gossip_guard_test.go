@@ -333,3 +333,40 @@ func TestGossipGuardLocalDelivery(t *testing.T) {
 		t.Fatalf("local deliveries %d, want 3", got)
 	}
 }
+
+// The own-signed lane decoder reads the signer from the wire bytes of each
+// signed type, and reports none for certificate-only messages, for another
+// topic and for bytes that do not decode.
+func TestGossipGuardSignerDecoder(t *testing.T) {
+	s := &Service{engine: &HotStuff{chainConfig: vtfProfile1Config()}}
+	const topic = "/n42/consensus/ssz_snappy"
+	dec := s.consensusSignerDecoder(&encoder.SszNetworkEncoder{}, topic)
+	var h [32]byte
+	h[0] = 1
+	sig := make([]byte, 96)
+	cases := []struct {
+		msg  *ConsensusMsg
+		want int
+		ok   bool
+	}{
+		{&ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: 9, BlockHash: h, Proposer: 3, Signature: sig}}, 3, true},
+		{&ConsensusMsg{Type: MsgVote, Payload: &Vote{View: 9, BlockHash: h, Voter: 4, Signature: sig}}, 4, true},
+		{&ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: 9, BlockHash: h, Voter: 5, Signature: sig}}, 5, true},
+		{&ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: 9, Sender: 6, Signature: sig}}, 6, true},
+		{&ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: 9, Leader: 2, Signature: sig}}, 2, true},
+		{&ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 9, BlockHash: h}}, 0, false},
+	}
+	for _, c := range cases {
+		w := vtfGossipTB(t, c.msg)
+		got, ok := dec(topic, w)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Fatalf("%v: signer %d ok %v, want %d %v", c.msg.Type, got, ok, c.want, c.ok)
+		}
+		if _, ok := dec(topic+"x", w); ok {
+			t.Fatalf("%v: decoded on another topic", c.msg.Type)
+		}
+	}
+	if _, ok := dec(topic, []byte{0xff, 0x00, 0x01}); ok {
+		t.Fatal("garbage decoded")
+	}
+}

@@ -77,3 +77,85 @@ func TestConsensusGossipGuardIDontWant(t *testing.T) {
 		t.Fatal("default params changed")
 	}
 }
+
+// Two lanes: a peer over its relay budget still gets the messages it signed
+// itself through, on its own-signed lane; a message naming another signer
+// stays on the relay lane; an unmapped peer has no own lane.
+func TestConsensusGossipGuardOwnLane(t *testing.T) {
+	g := NewConsensusGossipGuard(ConsensusGossipGuardConfig{Budget: 4, Window: time.Second, OwnBudget: 3, OwnWindow: time.Second})
+	now := time.Unix(1000, 0)
+	g.now = func() time.Time { return now }
+	cons := "/n42/01020304/" + GossipHotStuffConsensusMessage + "/ssz_snappy"
+	relayer, other, unmapped := peer.ID("relayer"), peer.ID("other"), peer.ID("unmapped")
+	// Data is "s<index>": the signer the decoder reads.
+	decode := func(topic string, data []byte) (int, bool) {
+		if topic != cons || len(data) != 2 || data[0] != 's' {
+			return 0, false
+		}
+		return int(data[1] - '0'), true
+	}
+	g.SetSignerLane(decode, map[peer.ID]int{relayer: 5, other: 1})
+	msgs := func(signers ...byte) *pubsub.RPC {
+		rpc := &pubsub.RPC{}
+		for _, s := range signers {
+			tp, d := cons, []byte{'s', s}
+			rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &tp, Data: d})
+		}
+		return rpc
+	}
+	signers := func(rpc *pubsub.RPC) string {
+		var b []byte
+		for _, m := range rpc.Publish {
+			b = append(b, m.Data[1])
+		}
+		return string(b)
+	}
+
+	// The relayer exhausts its relay lane with copies signed by others.
+	rpc := msgs('0', '1', '2', '3', '4', '6', '0', '1')
+	_ = g.Inspect(relayer, rpc)
+	if got := signers(rpc); got != "0123" {
+		t.Fatalf("relay lane kept %q, want 0123", got)
+	}
+	// Over its relay budget, its own messages still pass (3 = own burst);
+	// a fourth own message overflows to the empty relay lane and is cut,
+	// and relayed copies stay cut.
+	rpc = msgs('5', '2', '5', '5', '3', '5')
+	_ = g.Inspect(relayer, rpc)
+	if got := signers(rpc); got != "555" {
+		t.Fatalf("over relay budget kept %q, want 555", got)
+	}
+	st := g.Stats()
+	if st.OwnAdmitted != 3 || st.OwnOverflow != 1 || st.OwnDropped != 1 {
+		t.Fatalf("own lane stats %+v", st)
+	}
+	// Own messages do not spend the relay lane: with the own lane full,
+	// after a refill the relay lane has exactly its refill.
+	now = now.Add(500 * time.Millisecond) // relay +2, own +1.5
+	rpc = msgs('5', '0', '1', '2')
+	_ = g.Inspect(relayer, rpc)
+	if got := signers(rpc); got != "501" {
+		t.Fatalf("after refill kept %q, want 501", got)
+	}
+	// Another mapped peer has its own lanes: 3 own, then the overflow
+	// spends its (untouched) relay lane.
+	rpc = msgs('1', '1', '1', '1', '1')
+	_ = g.Inspect(other, rpc)
+	if got := signers(rpc); got != "11111" {
+		t.Fatalf("other kept %q, want 11111 (3 own + 2 overflow on its relay lane)", got)
+	}
+	// An unmapped peer only has the relay lane, whatever it carries.
+	rpc = msgs('5', '5', '5', '5', '5')
+	_ = g.Inspect(unmapped, rpc)
+	if got := signers(rpc); got != "5555" {
+		t.Fatalf("unmapped kept %q, want 5555", got)
+	}
+	// The lane off: everything is relay traffic again.
+	g.SetSignerLane(nil, nil)
+	now = now.Add(10 * time.Second)
+	rpc = msgs('5', '5', '5', '5', '5', '5')
+	_ = g.Inspect(relayer, rpc)
+	if got := signers(rpc); got != "5555" {
+		t.Fatalf("lane off kept %q, want 5555", got)
+	}
+}
