@@ -1,0 +1,450 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package hotstuff
+
+import (
+	"context"
+	"testing"
+
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
+)
+
+// guardOnP2P reports the consensus gossip guard on and exposes no pubsub router.
+type guardOnP2P struct{}
+
+func (guardOnP2P) ConsensusGossipGuardEnabled() bool { return true }
+
+// Section 5 unit cases for the consensus gossip guard, through the real topic
+// validator: a valid message of every type is Accepted once; a forged
+// signature is Ignored and not delivered; a valid signature rewrapped with
+// an invalid certificate is Ignored, delivered locally and does not take
+// the key, so the honest copy is still Accepted; a far-future message is
+// delivered locally only; an own message bypasses the guard.
+func TestGossipGuardVerdicts(t *testing.T) {
+	setup := newTestSetup(t, floodN)
+	e, _ := newTestEngine(t, setup, 0)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	k := &floodKeys{setup: setup, ref: e}
+	s := vtfService(t, e)
+	s.p2p = struct {
+		guardOnP2P
+		vtfSelfP2P
+	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}
+	s.guard = newGossipGuard()
+	late := make(chan lateGossip, 64)
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	e.viewHint.Store(uint64(v))
+	certs := map[ViewNumber]QuorumCertificate{v - 2: k.voteQC(v - 2), v - 1: k.voteQC(v - 1), v: k.voteQC(v)}
+	msgs := k.honestView(t, v, certs)
+	from := peer.ID("relay")
+	pm := func(m *ConsensusMsg) *pubsub.Message {
+		x := vtfPubsubMsg(vtfGossip(t, m), false)
+		x.ReceivedFrom = from
+		return x
+	}
+	drainLate := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+
+	// Rewrapped first: valid signature, invalid HighTC.
+	vote := msgs[1].msg.Payload.(*Vote)
+	bad := *vote
+	bad.HighTC = &TimeoutCertificate{View: v - 1, AggregateSignature: k.sign(floodByz, []byte("x")), Signers: floodQuorumBitmap()}
+	if r := val(ctx, from, pm(&ConsensusMsg{Type: MsgVote, Payload: &bad})); r != pubsub.ValidationIgnore {
+		t.Fatalf("rewrapped vote: %v, want ignore", r)
+	}
+	if n := drainLate(); n != 1 {
+		t.Fatalf("rewrapped vote handed to the engine %d times, want 1", n)
+	}
+	// Every honest message is Accepted once, the second copy Ignored.
+	for _, m := range msgs {
+		if r := val(ctx, from, pm(m.msg)); r != pubsub.ValidationAccept {
+			t.Fatalf("%v from %d: %v, want accept", m.msg.Type, m.origin, r)
+		}
+		if r := val(ctx, from, pm(m.msg)); r != pubsub.ValidationIgnore {
+			t.Fatalf("second %v: %v, want ignore", m.msg.Type, r)
+		}
+	}
+	// Forged signature: a fresh key slot (view v+1), wrong signature.
+	forged := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + 1, BlockHash: floodBlock(v + 1), Voter: 2,
+		Signature: k.sign(3, e.voteSigningMessage(v+1, floodBlock(v+1)))}}
+	if r := val(ctx, from, pm(forged)); r != pubsub.ValidationIgnore {
+		t.Fatalf("forged: %v, want ignore", r)
+	}
+	if n := drainLate(); n != 0 {
+		t.Fatalf("forged vote handed to the engine %d times", n)
+	}
+	// The real one for that slot still passes.
+	good := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + 1, BlockHash: floodBlock(v + 1), Voter: 2,
+		Signature: k.sign(2, e.voteSigningMessage(v+1, floodBlock(v+1)))}}
+	if r := val(ctx, from, pm(good)); r != pubsub.ValidationAccept {
+		t.Fatalf("good after forged: %v, want accept", r)
+	}
+	// Far future: delivered locally, not forwarded.
+	far := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + 10, BlockHash: floodBlock(v + 10), Voter: 2,
+		Signature: k.sign(2, e.voteSigningMessage(v+10, floodBlock(v+10)))}}
+	if r := val(ctx, from, pm(far)); r != pubsub.ValidationIgnore {
+		t.Fatalf("far future: %v, want ignore", r)
+	}
+	if n := drainLate(); n != 1 {
+		t.Fatalf("far future handed to the engine %d times, want 1", n)
+	}
+	// Own message: not judged by the guard, even a duplicate key.
+	own := pm(msgs[1].msg)
+	own.ReceivedFrom = "self"
+	if r := val(ctx, "self", own); r != pubsub.ValidationAccept {
+		t.Fatalf("own: %v, want accept", r)
+	}
+	st := s.guard.stats()
+	if st.BadSig != 1 || st.BadCert != 1 || st.FarFuture != 1 || st.Forward != uint64(len(msgs))+1 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// With the guard off (no ConsensusGossipGuardEnabled, or reporting false),
+// no guard is set up, the validator is registered with no options (not
+// inline), a forged signature is Accepted as on a guard-less node, and no
+// copy carries the verified flag.
+func TestGossipGuardOffIsMain(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.SetProfile1(setup.vs)
+	s := vtfService(t, e)
+	for _, p := range []any{nil, vtfSelfP2P{id: "self"}, struct {
+		guardOffP2P
+		vtfSelfP2P
+	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}} {
+		if p != nil {
+			s.p2p = p.(P2PPublisher)
+		}
+		if gossipGuardOn(s.p2p) {
+			t.Fatal("guard on without the switch")
+		}
+		if opts := s.setupGossipGuard("topic", &encoder.SszNetworkEncoder{}); opts != nil || s.guard != nil {
+			t.Fatalf("guard off: %d validator options, guard %v; want none", len(opts), s.guard != nil)
+		}
+	}
+	val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, nil)
+	forged := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: e.CurrentView(), Voter: 1, Signature: make([]byte, 96)}}
+	m := vtfPubsubMsg(vtfGossip(t, forged), false)
+	if r := val(context.Background(), "p", m); r != pubsub.ValidationAccept {
+		t.Fatalf("guard off: %v, want accept (guard-less behaviour)", r)
+	}
+	if dg, ok := m.ValidatorData.(*decodedGossip); !ok || dg.verified {
+		t.Fatalf("guard off: validator data %+v, want unverified", m.ValidatorData)
+	}
+}
+
+// guardOffP2P has the switch and reports it off.
+type guardOffP2P struct{}
+
+func (guardOffP2P) ConsensusGossipGuardEnabled() bool { return false }
+
+// Amendment 1 point 2: the guard flags every copy whose signer signature it
+// verified (forwarded or handed to the engine locally), and no other.
+func TestGossipGuardVerifiedFlag(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	certs := map[ViewNumber]QuorumCertificate{v - 2: k.voteQC(v - 2), v - 1: k.voteQC(v - 1), v: k.voteQC(v)}
+	for _, m := range k.honestView(t, v, certs) {
+		pm := guardMsg(t, m.msg, "relay")
+		if r := val(ctx, "relay", pm); r != pubsub.ValidationAccept {
+			t.Fatalf("%v: %v, want accept", m.msg.Type, r)
+		}
+		_, _, _, signing := gossipGuardKey(e, m.msg)
+		if dg := pm.ValidatorData.(*decodedGossip); dg.verified != (signing != nil) {
+			t.Fatalf("%v: verified %v, want %v", m.msg.Type, dg.verified, signing != nil)
+		}
+	}
+	// A valid signature with an invalid carried certificate: delivered
+	// locally, flagged (the signature itself verified).
+	vote := &Vote{View: v + 1, BlockHash: floodBlock(v + 1), Voter: 2, Signature: k.sign(2, e.voteSigningMessage(v+1, floodBlock(v+1))),
+		HighTC: &TimeoutCertificate{View: v - 1, AggregateSignature: k.sign(floodByz, []byte("x")), Signers: floodQuorumBitmap()}}
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgVote, Payload: vote}, "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("rewrapped vote: %v, want ignore", r)
+	}
+	if g := <-late; !g.verified {
+		t.Fatal("rewrapped vote with a valid signature handed over unflagged")
+	}
+	// A re-forward of a known root (a Timeout whose HighQC is raised): the
+	// signature bytes are those verified before, so it is flagged without
+	// a second pairing.
+	tsig := k.sign(3, e.timeoutSigningMessage(v+1))
+	tm := func(high ViewNumber) *pubsub.Message {
+		return guardMsg(t, &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v + 1, HighQC: k.voteQC(high), Sender: 3, Signature: tsig}}, "relay")
+	}
+	if r := val(ctx, "relay", tm(v-2)); r != pubsub.ValidationAccept {
+		t.Fatalf("timeout: %v, want accept", r)
+	}
+	bls := s.guard.stats().BLSVerified
+	pm := tm(v - 1)
+	if r := val(ctx, "relay", pm); r != pubsub.ValidationAccept {
+		t.Fatalf("raised timeout: %v, want accept (re-forward)", r)
+	}
+	if !pm.ValidatorData.(*decodedGossip).verified || s.guard.stats().BLSVerified != bls {
+		t.Fatal("re-forward of a verified signature not flagged without a pairing")
+	}
+	// Far future: handed to the engine unverified, so unflagged.
+	far := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: v + 10, BlockHash: floodBlock(v + 10), Voter: 2,
+		Signature: k.sign(2, e.voteSigningMessage(v+10, floodBlock(v+10)))}}
+	if r := val(ctx, "relay", guardMsg(t, far, "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("far future: %v, want ignore", r)
+	}
+	if g := <-late; g.verified {
+		t.Fatal("far-future copy flagged without a check")
+	}
+}
+
+// guardFixture is a guard-on validator at view 50 of a seven-member set.
+func guardFixture(t *testing.T) (*floodKeys, *ConsensusEngine, *Service, pubsub.ValidatorEx, chan lateGossip) {
+	t.Helper()
+	setup := newTestSetup(t, floodN)
+	e, _ := newTestEngine(t, setup, 0)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	s := vtfService(t, e)
+	s.p2p = struct {
+		guardOnP2P
+		vtfSelfP2P
+	}{vtfSelfP2P: vtfSelfP2P{id: "self"}}
+	s.guard = newGossipGuard()
+	late := make(chan lateGossip, 64)
+	e.viewHint.Store(50)
+	return &floodKeys{setup: setup, ref: e}, e, s, s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late), late
+}
+
+func guardMsg(t *testing.T, m *ConsensusMsg, from peer.ID) *pubsub.Message {
+	x := vtfPubsubMsg(vtfGossip(t, m), false)
+	x.ReceivedFrom = from
+	return x
+}
+
+// Ruling item 1: per (type, view, signer) two distinct roots are
+// forwarded (the second is equivocation evidence); a third valid root is
+// delivered locally only.
+func TestGossipGuardTwoRoots(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	for _, typ := range []ConsensusMsgType{MsgProposal, MsgVote, MsgCommitVote} {
+		var got []pubsub.ValidationResult
+		for j := 0; j < 3; j++ {
+			h := floodBlock(1000 + ViewNumber(j))
+			var m *ConsensusMsg
+			switch typ {
+			case MsgProposal:
+				m = &ConsensusMsg{Type: typ, Payload: &Proposal{View: v, BlockHash: h, Proposer: floodByz,
+					JustifyQC: k.voteQC(v - 1), Signature: k.sign(floodByz, e.proposalSigningMessage(v, h))}}
+			case MsgVote:
+				m = &ConsensusMsg{Type: typ, Payload: &Vote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, e.voteSigningMessage(v, h))}}
+			default:
+				m = &ConsensusMsg{Type: typ, Payload: &CommitVote{View: v, BlockHash: h, Voter: floodByz,
+					Signature: k.sign(floodByz, e.commitSigningMessage(v, h))}}
+			}
+			got = append(got, val(ctx, "relay", guardMsg(t, m, "relay")))
+		}
+		want := []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore}
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("%v root %d: %v, want %v", typ, j+1, got[j], want[j])
+			}
+		}
+		if n := s.guard.forwardedRoots(guardKey{typ: typ, view: v, signer: floodByz}); n != 2 {
+			t.Fatalf("%v: %d roots forwarded, want 2", typ, n)
+		}
+		select {
+		case <-late:
+		default:
+			t.Fatalf("%v: third root not handed to the engine", typ)
+		}
+	}
+	st := s.guard.stats()
+	if st.SecondRoot != 3 || st.ExtraRoot != 3 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Ruling item 2 (section 8): a Timeout re-sent with a strictly higher
+// HighQC is re-forwarded, at most twice per (key, root); a lower one is not;
+// the signer's own copy is forwarded and counts only when it adds nothing.
+func TestGossipGuardReforwardHigherCert(t *testing.T) {
+	k, e, s, val, _ := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	signerPeer := peer.ID("member-2")
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{2: signerPeer}
+	sig := k.sign(2, e.timeoutSigningMessage(v))
+	tm := func(high ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(high), Sender: 2, Signature: sig}}
+	}
+	steps := []struct {
+		name string
+		high ViewNumber
+		from peer.ID
+		want pubsub.ValidationResult
+	}{
+		{"first", v - 3, "relay", pubsub.ValidationAccept},
+		{"lower", v - 4, "relay", pubsub.ValidationIgnore},
+		{"same", v - 3, "relay", pubsub.ValidationIgnore},
+		{"higher 1", v - 2, "relay", pubsub.ValidationAccept},
+		{"higher 2", v - 1, "relay", pubsub.ValidationAccept},
+		{"higher 3, bound reached", v, "relay", pubsub.ValidationIgnore},
+		{"signer's own, higher: no count", v, signerPeer, pubsub.ValidationAccept},
+		{"signer's own, nothing higher, bound reached", v, signerPeer, pubsub.ValidationIgnore},
+	}
+	for _, st := range steps {
+		if r := val(ctx, st.from, guardMsg(t, tm(st.high), st.from)); r != st.want {
+			t.Fatalf("%s: %v, want %v", st.name, r, st.want)
+		}
+	}
+	if st := s.guard.stats(); st.Reforward != 3 || st.BLSVerified != 1 {
+		t.Fatalf("stats %+v (want 3 re-forwards and one pairing for the one signature)", st)
+	}
+
+	// A fresh key: the signer's own copy that adds nothing counts toward the
+	// bound (two such copies forwarded, the third not).
+	sig3 := k.sign(3, e.timeoutSigningMessage(v))
+	t3 := &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(v - 1), Sender: 3, Signature: sig3}}
+	s.guard.signerPeer[3] = "member-3"
+	for j, want := range []pubsub.ValidationResult{pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationAccept, pubsub.ValidationIgnore} {
+		if r := val(ctx, "member-3", guardMsg(t, t3, "member-3")); r != want {
+			t.Fatalf("own copy %d: %v, want %v", j, r, want)
+		}
+	}
+}
+
+// Section 8: a proposal copy of a forwarded root with another TxRootHash is
+// delivered locally only, never forwarded.
+func TestGossipGuardProposalTxRoot(t *testing.T) {
+	k, e, _, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	h := floodBlock(v)
+	p := &Proposal{View: v, BlockHash: h, Proposer: 2, JustifyQC: k.voteQC(v - 1), TxRootHash: floodBlock(1),
+		Signature: k.sign(2, e.proposalSigningMessage(v, h))}
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: p}, "relay")); r != pubsub.ValidationAccept {
+		t.Fatalf("first: %v", r)
+	}
+	q := *p
+	q.TxRootHash = floodBlock(2)
+	if r := val(ctx, "relay", guardMsg(t, &ConsensusMsg{Type: MsgProposal, Payload: &q}, "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("other TxRootHash: %v, want ignore", r)
+	}
+	select {
+	case <-late:
+	default:
+		t.Fatal("other TxRootHash not handed to the engine")
+	}
+}
+
+// Section 8 (a)/(b) (coordinator ruling): once a Timeout's forward bound is
+// burnt, (a) the signer's own copy is still handed to the engine, once per
+// carried certificate, and (b) a relayed copy whose HighQC is higher than
+// every one delivered locally is handed to the engine; neither is
+// forwarded, and anything else is dropped.
+func TestGossipGuardLocalDelivery(t *testing.T) {
+	k, e, s, val, late := guardFixture(t)
+	ctx := context.Background()
+	const v = ViewNumber(50)
+	h := peer.ID("member-4")
+	s.guard.signerPeer = map[ValidatorIndex]peer.ID{4: h}
+	sig := k.sign(4, e.timeoutSigningMessage(v))
+	tm := func(high ViewNumber) *ConsensusMsg {
+		return &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: v, HighQC: k.voteQC(high), Sender: 4, Signature: sig}}
+	}
+	handed := func() int {
+		n := 0
+		for {
+			select {
+			case <-late:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	// The attacker burns the first copy and both re-forwards.
+	for _, high := range []ViewNumber{v - 4, v - 3, v - 2} {
+		if r := val(ctx, "byz", guardMsg(t, tm(high), "byz")); r != pubsub.ValidationAccept {
+			t.Fatalf("attacker copy %d: %v, want accept", high, r)
+		}
+	}
+	steps := []struct {
+		name   string
+		high   ViewNumber
+		from   peer.ID
+		handed int
+	}{
+		{"(b) relayed, higher than every local delivery", v - 1, "relay", 1},
+		{"(b) same certificate again", v - 1, "relay", 0},
+		{"lower, relayed", v - 3, "relay", 0},
+		{"(a) the signer's own copy, lower", v - 3, h, 1},
+		{"(a) the same own copy again", v - 3, h, 0},
+		{"(a) the signer's own copy, another certificate", v - 4, h, 1},
+	}
+	for _, st := range steps {
+		if r := val(ctx, st.from, guardMsg(t, tm(st.high), st.from)); r != pubsub.ValidationIgnore {
+			t.Fatalf("%s: %v, want ignore (not forwarded)", st.name, r)
+		}
+		if n := handed(); n != st.handed {
+			t.Fatalf("%s: handed to the engine %d times, want %d", st.name, n, st.handed)
+		}
+	}
+	if got := s.guard.stats().LocalDeliver; got != 3 {
+		t.Fatalf("local deliveries %d, want 3", got)
+	}
+}
+
+// The own-signed lane decoder reads the signer from the wire bytes of each
+// signed type, and reports none for certificate-only messages, for another
+// topic and for bytes that do not decode.
+func TestGossipGuardSignerDecoder(t *testing.T) {
+	s := &Service{engine: &HotStuff{chainConfig: vtfProfile1Config()}}
+	const topic = "/n42/consensus/ssz_snappy"
+	dec := s.consensusSignerDecoder(&encoder.SszNetworkEncoder{}, topic)
+	var h [32]byte
+	h[0] = 1
+	sig := make([]byte, 96)
+	cases := []struct {
+		msg  *ConsensusMsg
+		want int
+		ok   bool
+	}{
+		{&ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: 9, BlockHash: h, Proposer: 3, Signature: sig}}, 3, true},
+		{&ConsensusMsg{Type: MsgVote, Payload: &Vote{View: 9, BlockHash: h, Voter: 4, Signature: sig}}, 4, true},
+		{&ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: 9, BlockHash: h, Voter: 5, Signature: sig}}, 5, true},
+		{&ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: 9, Sender: 6, Signature: sig}}, 6, true},
+		{&ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: 9, Leader: 2, Signature: sig}}, 2, true},
+		{&ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 9, BlockHash: h}}, 0, false},
+	}
+	for _, c := range cases {
+		w := vtfGossipTB(t, c.msg)
+		got, ok := dec(topic, w)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Fatalf("%v: signer %d ok %v, want %d %v", c.msg.Type, got, ok, c.want, c.ok)
+		}
+		if _, ok := dec(topic+"x", w); ok {
+			t.Fatalf("%v: decoded on another topic", c.msg.Type)
+		}
+	}
+	if _, ok := dec(topic, []byte{0xff, 0x00, 0x01}); ok {
+		t.Fatal("garbage decoded")
+	}
+}
