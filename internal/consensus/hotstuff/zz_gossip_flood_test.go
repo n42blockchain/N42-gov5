@@ -515,6 +515,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 	var wg sync.WaitGroup
 	engines := make([]*ConsensusEngine, floodN)
 	var handlerNs [floodN]atomic.Int64
+	var sideStalls [floodN]atomic.Uint64
 	var evidence [2][floodN]atomic.Uint64
 	var voteEvidence [2][floodN][2]atomic.Uint64
 	svcs := make([]*Service, floodN)
@@ -569,7 +570,30 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 			ps[i].SetConsensusSignerLane(nil, nil)
 		}
 		i := i
-		wg.Add(3)
+		// The non-leader side record runs on its own goroutine behind a
+		// buffered channel: it takes e.mu (and BLS for unflagged copies),
+		// which must not hold up the subscription loop's next arrival.
+		side := make(chan floodSide, floodSideQueue)
+		sideRecord := func(fs floodSide) {
+			select {
+			case side <- fs:
+			default:
+				sideStalls[i].Add(1) // counted, then waited for: no copy is lost
+				side <- fs
+			}
+		}
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case fs := <-side:
+					floodSideRecord(e, fs.msg, fs.from, fs.verified)
+				}
+			}
+		}()
 		go func() {
 			defer wg.Done()
 			for {
@@ -612,8 +636,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				rec.noteEq(i, e, g.msg)
 				rec.noteVictim(i, g.msg)
 				rec.record(i, floodContentHash(t, g.msg), true)
-				// After the arrival stamp, so it adds no latency.
-				floodSideRecord(e, g.msg, string(g.from), g.verified)
+				sideRecord(floodSide{msg: g.msg, from: string(g.from), verified: g.verified})
 			}
 		}()
 		sub, err := ps[i].SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
@@ -644,8 +667,7 @@ func runFlood(t *testing.T, k *floodKeys, guard, flood bool, rate, views int, vi
 				rec.noteEq(i, e, dg.msg)
 				rec.noteVictim(i, dg.msg)
 				rec.record(i, floodContentHash(t, dg.msg), false)
-				// After the arrival stamp, so it adds no latency.
-				floodSideRecord(e, dg.msg, string(m.ReceivedFrom), dg.verified)
+				sideRecord(floodSide{msg: dg.msg, from: string(m.ReceivedFrom), verified: dg.verified})
 			}
 		}()
 	}
@@ -1027,6 +1049,16 @@ func floodHandlerVerify(k *floodKeys, e *ConsensusEngine, msg *ConsensusMsg) {
 		e.mu.Unlock()
 	}
 }
+
+// floodSide is one delivered copy queued for floodSideRecord.
+type floodSide struct {
+	msg      *ConsensusMsg
+	from     string
+	verified bool
+}
+
+// floodSideQueue is the side-record queue per member.
+const floodSideQueue = 1 << 14
 
 // floodSideRecord hands a delivered vote or commit vote to the engine's
 // non-leader side record, as processVote / processCommitVote do on a member
