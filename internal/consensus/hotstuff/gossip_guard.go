@@ -324,7 +324,7 @@ type gossipGuard struct {
 	// local is the queue of local-only copies to the engine (handOff),
 	// drained by lateGossipLoop next to the stale late queue.
 	local        chan lateGossip
-	lateVerified atomic.Uint64 // stale or far-ahead votes whose signature voteSig verified
+	lateVerified atomic.Uint64 // stale or far-ahead votes, and NewViews below the F2 floor, whose signature signerSig verified
 }
 
 // guardLocalQueue bounds the guard's local hand-offs to the engine. It is a
@@ -678,10 +678,17 @@ func (g *gossipGuard) check(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 		// Coordinator ruling F2: during a commit stall the committed floor
 		// stops while views advance by TC, so a NewView is also not
 		// forwarded below current - lateVoteWindow - 1 (where its key would
-		// be pruned at once). A forwarding floor only: the copy still goes
-		// to the engine as before; no key is kept.
+		// be pruned at once). A forwarding floor only: no key, no forward.
+		// Fifth review S1: the leader's signature is checked here, off the
+		// engine lock, so forged copies in a stall never reach the engine
+		// (where their certificates would be verified under e.mu); a copy
+		// that passes is handed off as verified.
 		g.staleNewView.Add(1)
-		return guardLocalOnly, false
+		ok, verified := g.signerSig(ce, msg)
+		if !ok {
+			return guardDrop, false
+		}
+		return guardLocalOnly, verified
 	}
 	if view > current+guardForwardAhead {
 		// No key state is ever kept above the forward window (Decide
@@ -924,6 +931,14 @@ func (g *gossipGuard) voteSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verif
 	if msg.Type != MsgVote && msg.Type != MsgCommitVote {
 		return true, false
 	}
+	return g.signerSig(ce, msg)
+}
+
+// signerSig verifies the signer's BLS signature of a signed message (vote,
+// or a NewView below the F2 forwarding floor): ok false means a bad
+// signature (drop); verified false with ok true means the validator set is
+// not known yet (handed off unverified, as on the main path).
+func (g *gossipGuard) signerSig(ce *ConsensusEngine, msg *ConsensusMsg) (ok, verified bool) {
 	vs := ce.p1SetHint.Load()
 	if vs == nil {
 		g.unknownSet.Add(1)

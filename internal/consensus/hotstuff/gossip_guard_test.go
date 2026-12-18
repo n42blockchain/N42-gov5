@@ -1068,7 +1068,10 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 		n := 0
 		for {
 			select {
-			case <-late:
+			case g := <-late:
+				if !g.verified {
+					t.Fatalf("stall NewView %d handed off unverified", messageView(*g.msg))
+				}
 				n++
 			default:
 				return n
@@ -1092,8 +1095,25 @@ func TestGossipGuardNewViewFloorDuringCommitStall(t *testing.T) {
 	if keys != 0 {
 		t.Fatalf("%d keys kept for replayed stall NewViews", keys)
 	}
-	if st := s.guard.stats(); st.StaleNewView != uint64(floor-(committed-lateVoteWindow)) || st.BLSVerified != 0 {
+	if st := s.guard.stats(); st.StaleNewView != uint64(floor-(committed-lateVoteWindow)) ||
+		st.BLSVerified != uint64(floor-(committed-lateVoteWindow)) {
 		t.Fatalf("stats %+v", st)
+	}
+	// Fifth review S1: a forged-signature NewView in the stall window is
+	// dropped before the engine (whose TC check would run under e.mu).
+	forged := newView(floor - 2)
+	forged.Payload.(*NewViewMsg).Signature = k.sign(int((floor-1)%floodByz), e.newViewSigningMessage(floor-2))
+	if r := val(ctx, "byz", guardMsg(t, forged, "byz")); r != pubsub.ValidationIgnore {
+		t.Fatalf("forged stall NewView: %v, want ignore", r)
+	}
+	if n := drain(); n != 0 {
+		t.Fatalf("forged stall NewView handed to the engine (%d)", n)
+	}
+	if r := val(ctx, "relay", guardMsg(t, newView(floor-2), "relay")); r != pubsub.ValidationIgnore {
+		t.Fatalf("genuine stall NewView: %v, want ignore", r)
+	}
+	if n := drain(); n != 1 {
+		t.Fatalf("genuine stall NewView: %d handed to the engine, want 1 (verified)", n)
 	}
 	for _, v := range []ViewNumber{floor, current - 1, current} {
 		if r := val(ctx, "relay", guardMsg(t, newView(v), "relay")); r != pubsub.ValidationAccept {
