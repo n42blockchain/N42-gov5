@@ -185,7 +185,7 @@ func compareDeferredResult(config *params.ChainConfig, header, target *block.Hea
 		return fmt.Errorf("deferred execution: header %d carries a bloom that differs from this node's", header.Number.Uint64())
 	}
 	if header.GasUsed != want.GasUsed {
-		return fmt.Errorf("deferred execution: header %d carries gas used %d, this node executed %d", header.Number.Uint64(), header.GasUsed, want.GasUsed)
+		return fmt.Errorf("deferred execution: header %d carries parent gas used %d, this node executed %d", header.Number.Uint64(), header.GasUsed, want.GasUsed)
 	}
 	if RequestsHashDeferred(config, header.Time) && (header.RequestsHash == nil || *header.RequestsHash != want.RequestsHash) {
 		got := "absent"
