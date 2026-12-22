@@ -109,7 +109,7 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 		if number-floorNum > maxCommitFloorWalk {
 			return false, nil
 		}
-		anc, ok := headerAncestorAt(tx, bc.strayHeader, parent, number-1, floorNum)
+		anc, ok := headerAncestorAt(tx, bc.strayHeaderOf, parent, number-1, floorNum)
 		if !ok {
 			return false, nil // ancestry not local: undecided, later guards apply
 		}
@@ -132,18 +132,25 @@ func (bc *BlockChain) noteStrayHeaders(blocks ...block.IBlock) {
 		return
 	}
 	for _, b := range blocks {
-		if h, ok := b.Header().(*block.Header); ok && h.Number != nil {
-			bc.strayHeaders.Add(b.Hash(), h)
+		if n := b.Number64(); n != nil {
+			bc.strayHeaders.Add(b.Hash(), strayHeader{number: n.Uint64(), parent: b.ParentHash()})
 		}
 	}
 }
 
-func (bc *BlockChain) strayHeader(hash types.Hash) *block.Header {
+// strayHeader is the part of such a header the walk needs. A flood of
+// parentless blocks costs little memory; it can push out older entries, and
+// then a conflict stays undecided (alarmed) until the blocks come again.
+type strayHeader struct {
+	number uint64
+	parent types.Hash
+}
+
+func (bc *BlockChain) strayHeaderOf(hash types.Hash) (strayHeader, bool) {
 	if bc.strayHeaders == nil {
-		return nil
+		return strayHeader{}, false
 	}
-	h, _ := bc.strayHeaders.Get(hash)
-	return h
+	return bc.strayHeaders.Get(hash)
 }
 
 // CommitLineage places a block named by a verified CommitQC without changing
@@ -152,17 +159,17 @@ func (bc *BlockChain) strayHeader(hash types.Hash) *block.Header {
 // its ancestry is not known here or it is not committed here yet.
 func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 	err = bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
-		hdr := bc.strayHeader(hash)
+		hdr, known := bc.strayHeaderOf(hash)
 		if n := rawdb.ReadHeaderNumber(tx, hash); n != nil {
 			if h := rawdb.ReadHeader(tx, hash, *n); h != nil {
-				hdr = h
+				hdr, known = strayHeader{number: *n, parent: h.ParentHash}, true
 			}
 		}
-		if hdr == nil {
+		if !known {
 			return nil
 		}
-		num := hdr.Number.Uint64()
-		if _, cerr := bc.commitConflictsWithFloor(tx, hash, hdr.ParentHash, num); cerr != nil {
+		num := hdr.number
+		if _, cerr := bc.commitConflictsWithFloor(tx, hash, hdr.parent, num); cerr != nil {
 			var ce *consensus.ConflictingCommitError
 			if errors.As(cerr, &ce) {
 				return cerr
@@ -182,22 +189,24 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 
 // headerAncestorAt walks stored headers, and those stray returns when it is
 // set, from (hash, number) down to height target and returns the hash there.
-func headerAncestorAt(tx kv.Getter, stray func(types.Hash) *block.Header, hash types.Hash, number, target uint64) (types.Hash, bool) {
+func headerAncestorAt(tx kv.Getter, stray func(types.Hash) (strayHeader, bool), hash types.Hash, number, target uint64) (types.Hash, bool) {
 	if target > number || number-target > maxCommitFloorWalk {
 		return types.Hash{}, false
 	}
 	cur := hash
 	for n := number; n > target; n-- {
-		hdr := rawdb.ReadHeader(tx, cur, n)
-		if hdr == nil && stray != nil {
-			if h := stray(cur); h != nil && h.Number.Uint64() == n {
-				hdr = h
-			}
+		if hdr := rawdb.ReadHeader(tx, cur, n); hdr != nil {
+			cur = hdr.ParentHash
+			continue
 		}
-		if hdr == nil {
+		if stray == nil {
 			return types.Hash{}, false
 		}
-		cur = hdr.ParentHash
+		h, ok := stray(cur)
+		if !ok || h.number != n {
+			return types.Hash{}, false
+		}
+		cur = h.parent
 	}
 	return cur, true
 }

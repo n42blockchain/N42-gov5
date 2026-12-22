@@ -172,7 +172,7 @@ func TestConflictingCommitLegacyRewrites(t *testing.T) {
 // leave the committed chain, and the commit halts instead of waiting for ever.
 func TestCommitOnARefusedBranchIsAConflict(t *testing.T) {
 	f := newConflictFixture(t)
-	f.bc.strayHeaders, _ = lru.New[types.Hash, *block.Header](maxStrayHeaders)
+	f.bc.strayHeaders, _ = lru.New[types.Hash, strayHeader](maxStrayHeaders)
 	if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil {
 		t.Fatal(err)
 	}
@@ -228,17 +228,17 @@ func TestCommitOnARefusedBranchIsAConflict(t *testing.T) {
 func TestStrayHeadersAreKeptAndBounded(t *testing.T) {
 	bc := &BlockChain{}
 	bc.noteStrayHeaders(conflictBlock(1, types.Hash{}, 1)) // no cache: no-op
-	bc.strayHeaders, _ = lru.New[types.Hash, *block.Header](2)
+	bc.strayHeaders, _ = lru.New[types.Hash, strayHeader](2)
 	bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
 	b := conflictBlock(7, types.Hash{0x07}, 7)
 	if err := bc.AddFutureBlock(b); err != nil {
 		t.Fatal(err)
 	}
-	if h := bc.strayHeader(b.Hash()); h == nil || h.ParentHash != b.ParentHash() {
+	if h, ok := bc.strayHeaderOf(b.Hash()); !ok || h.parent != b.ParentHash() || h.number != 7 {
 		t.Fatal("the header of a future block was not kept")
 	}
 	bc.noteStrayHeaders(conflictBlock(8, types.Hash{}, 8), conflictBlock(9, types.Hash{}, 9))
-	if bc.strayHeaders.Len() != 2 || bc.strayHeader(b.Hash()) != nil {
+	if _, ok := bc.strayHeaderOf(b.Hash()); ok || bc.strayHeaders.Len() != 2 {
 		t.Fatal("the kept headers are not bounded")
 	}
 }

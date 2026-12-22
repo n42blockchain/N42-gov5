@@ -126,7 +126,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 
 	blockCache := newBlockLRU(blockCacheLimit, blockCacheMaxTxs, blockCacheMinBlocks)
 	futureBlocks, _ := lru.New[types.Hash, *block.Block](maxFutureBlocks)
-	strayHeaders, _ := lru.New[types.Hash, *block.Header](maxStrayHeaders)
+	strayHeaders, _ := lru.New[types.Hash, strayHeader](maxStrayHeaders)
 	receiptsCache := newReceiptsCache(receiptsCacheLimit, receiptsCacheBudget)
 	tdCache, _ := lru.New[types.Hash, *uint256.Int](tdCacheLimit)
 	numberCache, _ := lru.New[types.Hash, uint64](numberCacheLimit)
@@ -1525,8 +1525,8 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		if blk == nil {
 			// A refused block is not stored, but its kept header may show that
 			// the commit conflicts: that must halt, not wait for the block.
-			if h := bc.strayHeader(hash); h != nil {
-				if _, cerr := bc.commitConflictsWithFloor(tx, hash, h.ParentHash, h.Number.Uint64()); cerr != nil {
+			if h, ok := bc.strayHeaderOf(hash); ok {
+				if _, cerr := bc.commitConflictsWithFloor(tx, hash, h.parent, h.number); cerr != nil {
 					return cerr
 				}
 			}
