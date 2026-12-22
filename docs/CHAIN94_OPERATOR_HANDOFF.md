@@ -78,7 +78,11 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   needs reports from 2f+1 others, so it gets no floor from them while f or
   more of the others are silent (4 validators: one; 7: two), whether they
   wait for such a certificate, abstain or are down. It then needs an operator
-  floor.
+  floor. A stalled chain alone does not
+  silence its validators: each holds the certificate by which it entered the
+  stalled view. A validator is silent in a stall only when it restarted in a
+  view above its certificates and signed a Timeout there, or has a floor it
+  has not passed.
 
 Rules for a validator (`--engine.miner`):
 

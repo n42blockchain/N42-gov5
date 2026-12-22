@@ -501,3 +501,31 @@ func TestV14StartRuleCountsHeldCertificatesOnly(t *testing.T) {
 		t.Fatalf("Timeout(10) signed, only genesis held: answered (%v)", err)
 	}
 }
+
+// TestV14StalledMembersStillAnswer: a chain that stalls does not silence its
+// members. Each entered the stalled view by a certificate, which covers the
+// Timeouts it signs there, so a member wiped during the stall gets its floor.
+func TestV14StalledMembersStillAnswer(t *testing.T) {
+	n := newLostNet(t)
+	for i := range n.engines {
+		n.receive(i, "TC", 9) // view 16
+		for k := 0; k < 3; k++ {
+			if err := timeoutNow(n.engines[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := n.engines[i].roundState.HighestTimeoutView(); got != 16 {
+			t.Fatalf("member %d: Timeout(%d), want 16", i, got)
+		}
+	}
+	n.fresh(1).StartNoJournalAbstain()
+	got, floor := n.ask(1, nil)
+	for _, id := range []string{"0", "2", "3"} {
+		if a := got[id]; a == nil || a.Enter != 16 {
+			t.Fatalf("member %s in the stalled view 16 answers %v", id, a)
+		}
+	}
+	if floor == nil || *floor != 24 {
+		t.Fatalf("floor %s, want VAT(16) = 24", lostFloor(floor))
+	}
+}
