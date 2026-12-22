@@ -1,9 +1,13 @@
 package commitment
 
 import (
+	"context"
 	"testing"
 
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/modules"
 )
 
 func qmdbTestKey(b byte) qmdb.Hash {
@@ -74,15 +78,14 @@ func TestVerifyReloadIndexCatchesSubstitutedKey(t *testing.T) {
 	}
 }
 
-// TestVerifyReloadIndexSkipsNonIterableIndex documents the MDBX-backed case: the
-// comparison cannot run, and the function says so rather than claiming a pass it
-// did not earn.
-func TestVerifyReloadIndexSkipsNonIterableIndex(t *testing.T) {
+// TestVerifyReloadIndexRefusesNonIterableIndex: a comparison that cannot run is
+// not a pass.
+func TestVerifyReloadIndexRefusesNonIterableIndex(t *testing.T) {
 	r, _, _ := newIndexPair(t, 4)
 	ref := qmdb.New()
 	ref.SetIndex(opaqueIndex{})
-	if !r.verifyReloadIndex(ref, "test") {
-		t.Fatal("non-iterable reference index should be skipped, not failed")
+	if r.verifyReloadIndex(ref, "test") {
+		t.Fatal("a comparison that did not run was reported as passed")
 	}
 }
 
@@ -94,3 +97,45 @@ func (opaqueIndex) Get(qmdb.Hash) (uint64, bool) { return 0, false }
 func (opaqueIndex) Put(qmdb.Hash, uint64)        {}
 func (opaqueIndex) Delete(qmdb.Hash)             {}
 func (opaqueIndex) Len() int                     { return 0 }
+
+// TestVerifyReloadComparesTheIndex runs the whole check against a store: it
+// must pass a sound tree, and refuse a stale mapping that leaves the root, the
+// live bits and the key count as they are.
+func TestVerifyReloadComparesTheIndex(t *testing.T) {
+	modules.N42Init()
+	prev := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prev })
+	db := memdb.NewTestDB(t)
+	r := NewQMDBRootComputer()
+	for i := byte(1); i <= 8; i++ {
+		r.t.Set(qmdbTestKey(i), []byte{i, 1})
+	}
+	r.t.Set(qmdbTestKey(5), []byte{5, 2}) // slot 4 is dead now
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		_, err := r.FlushTo(tx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.CommitFlushed()
+
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		if !r.verifyReload(tx, "test", 0) {
+			t.Error("a sound tree was refused")
+		}
+		idx := qmdb.NewMapIndex()
+		for i := byte(1); i <= 8; i++ {
+			slot, _ := r.t.IndexLookup(qmdbTestKey(i))
+			idx.Put(qmdbTestKey(i), slot)
+		}
+		idx.Put(qmdbTestKey(5), 4)
+		r.t.SetIndex(idx)
+		if r.verifyReload(tx, "test", 0) {
+			t.Error("a stale mapping passed")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

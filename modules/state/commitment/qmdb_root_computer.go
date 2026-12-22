@@ -527,7 +527,8 @@ func (r *QMDBRootComputer) afterReload(g qmdb.Getter, path string, since time.Ti
 // the from-scratch path (fresh index, no trust boundary, no reuse) and asserts
 // that the reload we just accepted agrees with it on the world root, the live-bit
 // population, the forest geometry AND the full keyHash -> slot index mapping.
-// Armed with N42_QMDB_RELOAD_VERIFY=1.
+// Armed with N42_QMDB_RELOAD_VERIFY=1. It reports whether every comparison ran
+// and agreed; the log carries the details.
 //
 // This is the only way the incremental path earns trust on a live chain: it
 // compares against the exact computation the incremental path is allowed to skip.
@@ -539,14 +540,17 @@ func (r *QMDBRootComputer) afterReload(g qmdb.Getter, path string, since time.Ti
 // without checking the live bit, so that stale mapping is a SILENT wrong read,
 // not a detectable one. Cardinality alone cannot see it either: the stale entry
 // keeps the count right. Only the mapping itself does.
-func (r *QMDBRootComputer) verifyReload(g qmdb.Getter, path string, elapsed time.Duration) {
+func (r *QMDBRootComputer) verifyReload(g qmdb.Getter, path string, elapsed time.Duration) bool {
 	t0 := time.Now()
 	ref := qmdb.New() // fresh in-RAM index => LoadFrom does the full rescan
+	// New's default index cannot be enumerated, and WalkLive would stop at a
+	// fossil live bit (see LiveBits): compare over a map index.
+	ref.SetIndex(qmdb.NewMapIndex())
 	ref.SetCold(qmdb.ColdReaderFromGetter(g))
 	ref.SetLeafStore(qmdb.LeafStoreFromGetter(g))
 	if err := ref.LoadFrom(g); err != nil {
 		log.Error("QMDB RELOAD VERIFY: reference full rebuild failed", "path", path, "err", err)
-		return
+		return false
 	}
 	got, want := r.t.Root(), ref.Root()
 	gotBits, wantBits := r.t.LiveBits(), ref.LiveBits()
@@ -561,13 +565,14 @@ func (r *QMDBRootComputer) verifyReload(g qmdb.Getter, path string, elapsed time
 			"indexKeys", gotKeys, "wantIndexKeys", wantKeys,
 			"twigs", gotTwigs, "wantTwigs", wantTwigs,
 			"nextSlot", gotNext, "wantNextSlot", wantNext)
-		return
+		return false
 	}
 	if !r.verifyReloadIndex(ref, path) {
-		return
+		return false
 	}
 	log.Info("QMDB RELOAD VERIFY ok", "path", path, "reload", elapsed, "referenceRebuild", time.Since(t0),
 		"root", types.Hash(got), "twigs", gotTwigs, "nextSlot", gotNext, "indexKeys", gotKeys)
+	return true
 }
 
 // verifyReloadIndex compares the reloaded tree's index against the reference
@@ -599,11 +604,10 @@ func (r *QMDBRootComputer) verifyReloadIndex(ref *qmdb.Tree, path string) bool {
 		return true // keep counting: the totals say how deep the damage goes
 	})
 	if !iterable {
-		// The MDBX-backed index is transactional with the store and is never
-		// rebuilt by the reload tiers, so it is out of scope here — but say so
-		// rather than let the "ok" line imply a check that did not run.
-		log.Info("QMDB RELOAD VERIFY: index comparison skipped (non-iterable index)", "path", path)
-		return true
+		// Not reached from verifyReload, whose reference has a map index. Never
+		// let the "ok" line follow a comparison that did not run.
+		log.Error("QMDB RELOAD VERIFY incomplete: the index comparison did not run (the reference index cannot be enumerated)", "path", path)
+		return false
 	}
 	if missing == 0 && mismatch == 0 {
 		return true
