@@ -12,7 +12,7 @@ import "github.com/n42blockchain/N42/internal/consensus"
 // header they belong to (compare with n), hdrParentUs the parent lookup,
 // hdrGasUs the gas-used bound's ancestor walk, hdrQcUs the QC check,
 // hdrCeUs the committee-evidence link, hdrAllUs the whole call, hdrQcCache
-// how the QC check was answered (N42_IMPORT_HEADER_VERIFY_CACHE).
+// what answered the QC check (consensus.HeaderVerifySplit.QCCache).
 func headerVerifyLogFields() []any {
 	s := consensus.LastHeaderVerify()
 	return []any{"hdrVerN", s.Number, "hdrParentUs", s.Parent.Microseconds(), "hdrGasUs", s.Gas.Microseconds(),

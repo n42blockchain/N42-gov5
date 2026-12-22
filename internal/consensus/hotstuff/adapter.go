@@ -509,6 +509,15 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		return nil
 	}
 
+	// r97a stamps: the split of this verification (consensus.LastHeaderVerify,
+	// logged on the import's "blockimport phases" line). Observation only.
+	tAll := time.Now()
+	sp := consensus.HeaderVerifySplit{Number: header.Number.Uint64()}
+	defer func() {
+		sp.All = time.Since(tAll)
+		consensus.NoteHeaderVerify(sp)
+	}()
+
 	profile1 := h.chainConfig.IsProfile1()
 	var headerView ViewNumber
 	var qc *QuorumCertificate
@@ -528,6 +537,7 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 	// mis-rejects any block built on the non-canonical sibling. Headers are
 	// stored keyed by (number, hash) for non-canonical blocks too, so the true
 	// parent is retrievable regardless of local canonical choice.
+	tParent := time.Now()
 	var parentHeader *block.Header
 	if batch != nil {
 		parentHeader = batch[header.ParentHash] // in-batch parent (range import)
@@ -554,6 +564,7 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		return fmt.Errorf("parent %x has height %v, want %v", header.ParentHash[:8], parentHeader.Number, &wantParentNum)
 	}
 
+	sp.Parent = time.Since(tParent)
 	if profile1 {
 		if err := h.checkProfile1Header(chain, header, parentHeader, batch); err != nil {
 			return err
@@ -565,6 +576,7 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 	// Execution consumes the header's own GasLimit (block gas pool), so an
 	// unchecked header lets a bad leader mint arbitrarily large blocks.
 	// This invariant holds for every honestly-produced AND replayed block.
+	tGas := time.Now()
 	usedLimit := header.GasLimit
 	checkUsed := true
 	if h.chainConfig != nil && chain != nil && h.chainConfig.IsDeferredExecution(header.Time) {
@@ -589,6 +601,7 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 			hash = ph.ParentHash
 		}
 	}
+	sp.Gas = time.Since(tGas)
 	if checkUsed && header.GasUsed > usedLimit {
 		return fmt.Errorf("gasUsed %d exceeds gasLimit %d", header.GasUsed, usedLimit)
 	}
@@ -622,9 +635,12 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		}
 
 		if ce := h.Engine(); ce != nil {
+			tQC := time.Now()
 			vs := ce.ResolveQCValidatorSet(qc.View, len(qc.Signers))
 			if vs != nil && !vs.IsEmpty() {
-				if vErr := ce.verifyQCAnyDomainWithSet(qc, vs); vErr != nil {
+				vErr := ce.verifyQCAnyDomainWithSet(qc, vs)
+				sp.QC, sp.QCCache = time.Since(tQC), "certcache"
+				if vErr != nil {
 					return fmt.Errorf("QC verification failed: %w", vErr)
 				}
 			}
@@ -639,6 +655,8 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 	pool := h.committeePool
 	h.lock.RUnlock()
 	if pool != nil {
+		tCE := time.Now()
+		defer func() { sp.CE = time.Since(tCE) }()
 		// Re-derive the parent's committee evidence from the ACTUAL parent header
 		// (fetched above) rather than the by-number CE store, so the link is
 		// immune to speculative same-height overwrites (see parentBeaconRootFromHeader).
