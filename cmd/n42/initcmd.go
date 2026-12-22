@@ -99,6 +99,10 @@ func initGenesis(cliCtx *cli.Context) error {
 // argument, applies the network preset to DefaultConfig and checks the
 // datadir binding: the common front half of init and init-snapshot.
 func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPreset) {
+	if err := refuseVoteFloorAtInit(&DefaultConfig.NodeCfg); err != nil {
+		utils.Fatalf("%v", err)
+	}
+
 	// Make sure we have a valid genesis JSON
 	genesisPath := cliCtx.Args().First()
 	if len(genesisPath) == 0 {
@@ -144,6 +148,17 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 		utils.Fatalf("Failed to validate datadir network binding: %v", err)
 	}
 	return genesis, preset
+}
+
+// refuseVoteFloorAtInit refuses --consensus.vote-floor on init and
+// init-snapshot: they do not store it, and an operator who believes the
+// datadir now carries the floor would start the validator without one.
+func refuseVoteFloorAtInit(nodeCfg *conf.NodeConfig) error {
+	if nodeCfg.ConsensusVoteFloor == nil {
+		return nil
+	}
+	return fmt.Errorf("--consensus.vote-floor %d refused: init does not store a vote floor; give it to the validator start together with --engine.miner",
+		*nodeCfg.ConsensusVoteFloor)
 }
 
 // readInitGenesisFile reads and parses the genesis file of init. A Profile-1
