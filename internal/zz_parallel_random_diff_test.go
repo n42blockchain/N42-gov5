@@ -22,9 +22,10 @@ package internal
 //
 // Configurations: shanghai (all forks to Shanghai at 0), osaka (chain 94's
 // params/chainspecs/mainnet_qmdb_staggered.json with the block-numbered forks
-// at 0, stamped after osakaTime: Prague/EIP-7702/EIP-7623 active) and
+// at 0 and without the two root rules, stamped after osakaTime:
+// Prague/EIP-7702/EIP-7623 active) and
 // osaka-collector (as osaka with an EIP-1559 fee collector) and osaka-p1
-// (as osaka with N42Profile=1; equal to osaka on this branch) and
+// (N42Profile=1, not run by default; see pdConfig) and
 // osaka-netchange (as osaka with StorageNetChangeTime and
 // UnchangedAccountNoOpTime at 0).
 //
@@ -283,6 +284,13 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 		c.ChainID = big.NewInt(1337)
 		c.Consensus = params.Faker
 		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
+		// The chain spec carries both root rules from genesis. Plain osaka and
+		// osaka-collector are the rule sets without them (what the known
+		// no-op slot write difference needs), so clear them here.
+		if name == "osaka" || name == "osaka-collector" {
+			c.StorageNetChangeTime, c.UnchangedAccountNoOpTime = nil, nil
+			require.False(t, c.IsStorageNetChange(c.OsakaTime.Uint64()+1000))
+		}
 		if name == "osaka-netchange" {
 			// Osaka with the net-change storage rule and the unchanged-account
 			// rule from genesis: serial then drops slots a block leaves at
@@ -291,10 +299,11 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			c.UnchangedAccountNoOpTime = big.NewInt(0)
 		}
 		if name == "osaka-p1" {
-			// Chain 94's rules under Standard Profile 1. On this branch
-			// N42Profile has no effect on execution, so this equals osaka
-			// (on main, Profile 1 forces the net-change rules: see
-			// osaka-netchange).
+			// Chain 94's rules under Standard Profile 1. Not run by default
+			// and not a valid Profile 1 chain: the header has no
+			// withdrawalsRoot, which serial refuses and the parallel path
+			// does not check, and there is no amsterdamTime, with which a
+			// real Profile 1 block always runs serial.
 			c.N42Profile = params.N42Profile1
 			require.True(t, c.IsProfile1())
 		}
@@ -635,6 +644,11 @@ func (w *pdWorld) header(parent *block.Header) *block.Header {
 		var root types.Hash
 		zero := uint64(0)
 		h.ParentBeaconRoot, h.BlobGasUsed, h.ExcessBlobGas = &root, &zero, &zero
+	}
+	if w.cfg.IsPrague(h.Time) {
+		// EIP-7685: both paths reject a block without it, or with another one.
+		requests := ExecutionRequestsHash(nil)
+		h.RequestsHash = &requests
 	}
 	return h
 }

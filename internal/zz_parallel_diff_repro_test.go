@@ -143,6 +143,9 @@ func TestParallelDiffRepro(t *testing.T) {
 			} else if !c.applicable {
 				t.Fatalf("block did not take the parallel path")
 			}
+			if len(d[pdBothErr]) > 0 {
+				t.Fatalf("both paths rejected the block, nothing was compared:%s", d)
+			}
 			t.Logf("worst difference %q:%s", pdWorst(d), d)
 			if len(d[pdConsensus]) > 0 || len(d[pdDB]) > 0 {
 				t.Errorf("parallel differs from serial")
