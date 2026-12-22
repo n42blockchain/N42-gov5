@@ -137,6 +137,12 @@ func initSnapshot(cliCtx *cli.Context) error {
 		if err := node.WriteChainConfig(tx, genesisBlock.Hash(), genesis); err != nil {
 			return err
 		}
+		// Bind the datadir before the import: a refused or killed import
+		// leaves an empty database, and without the binding a later start
+		// would run the built-in private chain on it without a word.
+		if err := node.PersistDataDirNetworkBinding(&DefaultConfig, genesis.Config, genesisBlock.Hash()); err != nil {
+			return fmt.Errorf("persist datadir network binding: %w", err)
+		}
 		if len(fromPeers) > 0 {
 			// The genesis hash is known only now; the write transaction stays
 			// open while the state downloads, so a refusal leaves nothing.
@@ -148,10 +154,7 @@ func initSnapshot(cliCtx *cli.Context) error {
 		res, err = snapshotjoin.Import(tx, genesis.Config, genesisBlock.Hash(), bundle, nil)
 		return err
 	}); err != nil {
-		utils.Fatalf("init-snapshot refused, nothing written: %v", err)
-	}
-	if err := node.PersistDataDirNetworkBinding(&DefaultConfig, genesis.Config, genesisBlock.Hash()); err != nil {
-		utils.Fatalf("Failed to persist datadir network binding: %v", err)
+		utils.Fatalf("init-snapshot refused, no chain written; no node will start on this datadir, remove it before a retry: %v", err)
 	}
 	log.Info("Snapshot installed", "genesis", genesisBlock.Hash(), "pivot", res.Pivot, "hash", res.PivotHash,
 		"postStateRoot", res.Root, "accounts", res.Accounts, "storageSlots", res.Slots, "anchorView", res.AnchorView,
