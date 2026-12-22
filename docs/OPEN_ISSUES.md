@@ -1796,3 +1796,25 @@ and the block the vote rule waits on (`undecided_commit.go`). Open:
   raises the lock but is not counted as an undecided commit.
 
 None is a commit-safety break.
+
+## Should a node without a validator key relay the consensus topic? (2026-12-22, design question, nothing changed)
+
+Today it does not. It subscribes only to the Decide topic (`decide_follower.go`),
+a validator only to the consensus topic (`subscribeMessages`). A validator that
+is connected only to such nodes gets blocks but no votes, Timeouts, proposals
+or Decides, and nobody hears it. `hotstuff_consensus_peers` is 0 then, and
+"NO CONSENSUS PEERS" is logged after a minute. The options for the next standard:
+
+- **Keep it.** Validators need direct links to each other. Simple, and a node
+  without a key spends nothing on consensus traffic. The operator must check
+  the peer lists; the alarm shows a mistake.
+- **Relay everything.** Validators may then hide behind their own nodes. A
+  relay must validate before it forwards (AM36), so it needs the validator set
+  and pays one BLS check per message. A relay without validation is a way to
+  flood the committee.
+- **Validators also read the Decide topic.** The smallest change: such a
+  validator follows the views and its own record rises, but its votes still
+  reach nobody. It must treat a Decide from there like one from the consensus
+  topic.
+
+All three clients have to do the same, so it is a matter for the standard.
