@@ -467,13 +467,17 @@ Fixed 2026-12-22:
   (`ProcessParallel`) and for the builder (`BuildParallel`). The parallel path itself is unchanged there.
 - a zero deferred fee credit no longer creates an absent fee recipient.
 - found by the second review (2026-12-22, `REVIEW-parallel-serial-parity-fcdf25831-20261222.md`), each with a
-  regression test in `internal/parallel_block_rules_test.go` that fails without the fix:
+  regression test that fails without the fix (`internal/parallel_block_rules_test.go`; for `balTime` a case in
+  `internal/parallel_rules_test.go`, which tests the fallback, not the hash):
   transactions did not see the block-start system writes (EIP-4788, EIP-2935), so a valid block could be
   rejected and an invalid one built; the block's shared gas pool was not enforced, so a block serial rejects
   could be accepted (chains without deferred execution); a block under `balTime` did not run serial, so the
   access list hash was not checked; a zero fee credit left a stored empty recipient alive before Prague.
+- found by its delta review: a zero fee credit no longer drops an existing recipient from the root on a chain
+  with the storage net-change rule but without the unchanged-account rule (introduced by the first fix, never
+  on main); of two faults in a block the first in transaction order is reported, as on the serial path.
 After the fixes the differential shows no difference in state root or stored rows: 4,000 mixed blocks under
-Osaka and 4,000 under Cancun, both with the net-change rule (up to 60 transactions each; about 4% of them
+Osaka and 4,000 under Cancun, both with the net-change rule (up to 60 transactions each; about 5% of them
 fall back to serial). Rule sets without that rule run serial, so the comparison says nothing there. Receipt
 metadata and the order of writer calls still differ; neither enters a root. Not covered by any
 serial/parallel test: blob transactions, EIP-6110 deposit logs, EIP-7251 requests, sequences of blocks.
