@@ -101,6 +101,8 @@ type p1Builder struct {
 	key      *ecdsa.PrivateKey
 	signer   transaction.Signer
 	nonce    uint64
+	// omitQC names the heights whose header carries no commit QC.
+	omitQC map[uint64]bool
 }
 
 func (p *p1Builder) commitQC(view uint64, blockHash types.Hash, signers ...int) *hotstuff.QuorumCertificate {
@@ -160,7 +162,7 @@ func (p *p1Builder) child(parent *block.Header, carried rawdb.ExecutedResult, tx
 	for i := 0; i < 8; i++ {
 		extra[4+i] = byte(view >> (8 * i))
 	}
-	if parent.Number.Uint64() > 0 {
+	if parent.Number.Uint64() > 0 && !p.omitQC[n] {
 		qc, err := hotstuff.EncodeQC(p.commitQC(pv, parent.Hash(), 0, 1, 2))
 		if err != nil {
 			t.Fatal(err)

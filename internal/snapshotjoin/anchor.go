@@ -291,6 +291,37 @@ func PostStateHeader(tx kv.Getter, cfg *params.ChainConfig, pivot *block.Header)
 	return next, nil
 }
 
+// ErrAnchorNotNext: the node holds no commit QC of the pivot's next block,
+// only of a later one.
+var ErrAnchorNotNext = errors.New("no stored commit QC names the pivot's next block")
+
+// nextAnchorLost reports whether no later header can carry the commit QC of
+// pivot+1 any more: a canonical header above it already carries the QC of a
+// higher block, and embedded QCs only grow along the chain.
+func nextAnchorLost(tx kv.Tx, pivot uint64) (bool, error) {
+	for n := pivot + 2; n <= pivot+1+MaxAnchorAhead; n++ {
+		h, err := rawdb.ReadCanonicalHash(tx, n)
+		if err != nil {
+			return false, err
+		}
+		if h == (types.Hash{}) {
+			return false, nil
+		}
+		hdr := rawdb.ReadHeader(tx, h, n)
+		if hdr == nil {
+			return false, nil
+		}
+		qc, err := hotstuff.ExtractHeaderQC(hdr.Extra)
+		if err != nil || qc == nil || qc.View == 0 {
+			continue
+		}
+		if num := rawdb.ReadHeaderNumber(tx, qc.BlockHash); num != nil && *num > pivot+1 {
+			return true, nil
+		}
+	}
+	return true, nil // past the range an anchor may lie in
+}
+
 // FindAnchor builds the anchor of pivot from a node's database: the lowest
 // commit QC it holds -- the persisted LastCommittedQC or a QC embedded in a
 // canonical header -- that names a canonical block A in pivot+depth ..

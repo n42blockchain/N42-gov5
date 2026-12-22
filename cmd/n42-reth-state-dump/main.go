@@ -59,6 +59,7 @@ func main() {
 	limit := flag.Uint64("limit", 0, "test-only account limit; output is not a complete state when non-zero")
 	bundleDir := flag.String("bundle", "", "write the profile-1 snapshot bundle (JSONL, header(P), portable QMDB 0x03, header(P+1), commit QC, block P, bundle.json) into this empty directory instead of --out")
 	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1) and a commit QC reaching it (a running source node)")
+	laterAnchor := flag.Bool("allow-later-anchor", false, "with --bundle: accept a commit QC that names a block above P+1 when none names P+1 (n42-26 starts without such an anchor)")
 	flag.Parse()
 
 	if *bundleDir != "" {
@@ -66,7 +67,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: n42-reth-state-dump --datadir <chaindata> --bundle <dir> [--anchor-wait 2m]")
 			os.Exit(2)
 		}
-		if err := runBundle(*dbPath, *bundleDir, *chainID, *anchorWait); err != nil {
+		if err := runBundle(*dbPath, *bundleDir, *chainID, *anchorWait, *laterAnchor); err != nil {
 			fmt.Fprintln(os.Stderr, "n42-reth-state-dump:", err)
 			os.Exit(1)
 		}
@@ -107,7 +108,7 @@ func openSource(dbPath string, logger log.Logger) (kv.RwDB, error) {
 // runBundle writes the profile-1 snapshot bundle of the source's applied
 // head. The source may be a running node: the state is read in one
 // transaction, the anchor appears once the pivot's successor is committed.
-func runBundle(dbPath, dir string, chainID uint64, wait time.Duration) error {
+func runBundle(dbPath, dir string, chainID uint64, wait time.Duration, laterAnchor bool) error {
 	if err := validateExportPaths(dbPath, dir); err != nil {
 		return err
 	}
@@ -117,7 +118,7 @@ func runBundle(dbPath, dir string, chainID uint64, wait time.Duration) error {
 		return fmt.Errorf("open source: %w", err)
 	}
 	defer db.Close()
-	m, err := snapshotjoin.ExportBundle(context.Background(), db, dir, snapshotjoin.ExportOptions{ChainID: chainID, Wait: wait, Logger: logger})
+	m, err := snapshotjoin.ExportBundle(context.Background(), db, dir, snapshotjoin.ExportOptions{ChainID: chainID, Wait: wait, AllowLaterAnchor: laterAnchor, Logger: logger})
 	if err != nil {
 		return err
 	}

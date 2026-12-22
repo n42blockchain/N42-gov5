@@ -38,6 +38,10 @@ type ExportOptions struct {
 	Wait time.Duration
 	// Poll is the interval between looks (default 500 ms).
 	Poll time.Duration
+	// AllowLaterAnchor accepts an anchor QC that names a block above P+1.
+	// Without it the export fails: an importer that adopts the anchor QC
+	// only for P+1 starts without it (n42-26), so another pivot is needed.
+	AllowLaterAnchor bool
 	// Logger receives progress (default log.New()).
 	Logger log.Logger
 	// OnStateRead, when set, is called once the state of the pivot has been
@@ -341,6 +345,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	var (
 		post   *block.Header
 		anchor *Anchor
+		later  uint64 // the block a QC above P+1 names, when only that is stored
 	)
 	deadline := time.Now().Add(opts.Wait)
 	for {
@@ -349,14 +354,28 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 			if post, err = PostStateHeader(tx, cfg, pivot); err != nil {
 				return err
 			}
-			anchor, err = FindAnchor(tx, id, pivotNumber, pivotHash, 1)
-			return err
+			if anchor, err = FindAnchor(tx, id, pivotNumber, pivotHash, 1); err != nil || anchor == nil || opts.AllowLaterAnchor {
+				return err
+			}
+			if n := anchor.Headers[0].Number.Uint64(); n != pivotNumber+1 {
+				lost, err := nextAnchorLost(tx, pivotNumber)
+				if err != nil {
+					return err
+				}
+				anchor, later = nil, n
+				if lost {
+					return fmt.Errorf("pivot %d: %w: the lowest one names block %d; export again, at another pivot", pivotNumber, ErrAnchorNotNext, n)
+				}
+			}
+			return nil
 		})
 		switch {
 		case err == nil && anchor != nil:
 		case err == nil || errors.Is(err, ErrPostStateHeaderMissing):
 			if time.Now().After(deadline) {
-				if err == nil {
+				if err == nil && later != 0 {
+					err = fmt.Errorf("%w: the lowest one names block %d", ErrAnchorNotNext, later)
+				} else if err == nil {
 					err = errors.New("no commit QC reaching the pivot's next block is stored yet")
 				}
 				return nil, fmt.Errorf("pivot %d: %w (waited %s; export from a running node with a longer wait)", pivotNumber, err, opts.Wait)
