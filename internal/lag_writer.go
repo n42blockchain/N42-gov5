@@ -632,7 +632,10 @@ func (bc *BlockChain) lagWriteFastCandidate(chain []block.IBlock, lag *lagInsert
 	if !ok || bc.chainConfig == nil || !bc.chainConfig.IsDeferredExecution(hdr.Time) {
 		return false
 	}
-	return block.DeferredDepthAt(n) >= 2
+	// At depth 1 the header reports the pending block itself. The depth-1
+	// pipeline checks it against that block's result in memory, the one the
+	// write stores (checkDeferredHeaderInflight).
+	return block.DeferredDepthAt(n) >= 2 || block.K1Pipeline()
 }
 
 // lagWriteFastReady re-checks, inside the import of the in-flight write's

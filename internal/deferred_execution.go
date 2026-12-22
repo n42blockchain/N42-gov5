@@ -139,6 +139,28 @@ func checkDeferredHeader(config *params.ChainConfig, tx kv.Getter, header, paren
 	return nil
 }
 
+// checkDeferredHeaderInflight is checkDeferredHeader for an import (bc.lock
+// held). Under the depth-1 pipeline the block header reports is the parent,
+// whose write may still be in flight: its result is then compared from the
+// write job, complete before the write and exactly what the write stores
+// (inflightExecutedResult), so the check is the same one on the same values.
+// It waits for the job's receipts part. A job that failed answers nothing:
+// the import is retried once the parent was executed again.
+func (bc *BlockChain) checkDeferredHeaderInflight(tx kv.Getter, header, parent *block.Header) error {
+	err := checkDeferredHeader(bc.chainConfig, tx, header, parent)
+	if !errors.Is(err, ErrDeferredResultUnknown) || !block.K1Pipeline() {
+		return err
+	}
+	j := bc.lagWrite.inflight
+	if j == nil || j.hash != header.ParentHash || !j.execRootOK || j.failed() || !j.future.matches(j.hash, j.receipts) {
+		return err
+	}
+	<-j.future.done
+	want := j.future.result
+	want.Root = j.execRoot
+	return compareDeferredResult(header, want)
+}
+
 // compareDeferredResult compares header's execution fields with want.
 func compareDeferredResult(header *block.Header, want rawdb.ExecutedResult) error {
 	if header.Root != want.Root {
