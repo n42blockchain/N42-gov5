@@ -1,0 +1,219 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package internal
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/account"
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/modules/state/commitment"
+	"github.com/n42blockchain/N42/params"
+)
+
+// builderChain is a chain of applied blocks with a builder's tree beside it.
+type builderChain struct {
+	*histProofChain
+	t  *testing.T
+	bc *BlockChain
+}
+
+func newBuilderChain(t *testing.T, n, window uint64) *builderChain {
+	t.Helper()
+	c := &builderChain{histProofChain: newHistProofChain(t, n, window), t: t}
+	c.bc = &BlockChain{ChainDB: c.db, ctx: context.Background(), qmdbEnabled: true, qmdbRootComputer: c.rc,
+		qmdbHistoryRequested: true, chainConfig: &params.ChainConfig{}, engine: transferTestEngine{}}
+	c.bc.blockCache = newBlockLRU(4, 4, 1)
+	c.bc.tdCache, _ = lru.New[types.Hash, *uint256.Int](4)
+	c.bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
+	c.view(func(tx kv.Tx) {
+		if !c.bc.PrewarmMinerRootComputer(tx) {
+			t.Fatal("no builder tree")
+		}
+	})
+	return c
+}
+
+func (c *builderChain) view(fn func(kv.Tx)) {
+	c.t.Helper()
+	if err := c.db.View(context.Background(), func(tx kv.Tx) error { fn(tx); return nil }); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *builderChain) hashAt(h uint64) (out types.Hash) {
+	c.t.Helper()
+	c.view(func(tx kv.Tx) {
+		var err error
+		if out, err = rawdb.ReadCanonicalHash(tx, h); err != nil {
+			c.t.Fatal(err)
+		}
+	})
+	return out
+}
+
+// apply writes block h onto parent. It changes keys accounts from first on.
+func (c *builderChain) apply(h uint64, parent types.Hash, first, keys int, nonce uint64) (types.Hash, error) {
+	changes := map[types.Address]*account.StateAccount{}
+	for i := range keys {
+		a := account.NewAccount()
+		a.Nonce = nonce
+		changes[histAddr(first+i)] = &a
+	}
+	var hash types.Hash
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		c.rc.SetCold(tx)
+		defer c.rc.SetCold(nil)
+		root, err := c.rc.ComputeRoot(changes, nil)
+		if err != nil {
+			return err
+		}
+		if _, err := c.rc.FlushTo(tx); err != nil {
+			return err
+		}
+		undo := c.rc.LastUndo()
+		if err := rawdb.WriteQMDBUndo(tx, h, undo); err != nil {
+			return err
+		}
+		if err := c.rc.RecordBlockHistory(tx, h, undo); err != nil {
+			return err
+		}
+		hdr := &block.Header{Number: uint256.NewInt(h), Difficulty: uint256.NewInt(1), Root: root, ParentHash: parent}
+		rawdb.WriteHeader(tx, hdr)
+		hash = hdr.Hash()
+		if err := rawdb.WriteCanonicalHash(tx, hash, h); err != nil {
+			return err
+		}
+		return rawdb.WriteQMDBApplied(tx, h, hash)
+	}); err != nil {
+		return hash, err
+	}
+	c.rc.CommitFlushed()
+	c.rc.EvictFlushed()
+	c.rc.TakeUndo()
+	return hash, nil
+}
+
+// build loads the builder's tree in tx and compares its root with the applied
+// block's.
+func (c *builderChain) build(tx kv.Tx) error {
+	n, hash, _, err := rawdb.ReadQMDBApplied(tx)
+	if err != nil {
+		return err
+	}
+	_, err = c.bc.NewMinerRootComputer(tx, rawdb.ReadHeader(tx, hash, n).Root)
+	return err
+}
+
+// reference returns an independently built index of tx's store.
+func (c *builderChain) reference(tx kv.Tx) *qmdb.Tree {
+	c.t.Helper()
+	ref := qmdb.New()
+	ref.SetIndex(qmdb.NewMapIndex())
+	ref.SetCold(qmdb.ColdReaderFromGetter(tx))
+	ref.SetLeafStore(qmdb.LeafStoreFromGetter(tx))
+	if err := ref.LoadFrom(tx); err != nil {
+		c.t.Fatal(err)
+	}
+	return ref
+}
+
+func (c *builderChain) indexExact(tx kv.Tx) bool {
+	c.t.Helper()
+	ref, tree := c.reference(tx), c.bc.minerRC.Tree()
+	same := ref.LiveCount() == tree.LiveCount()
+	if !ref.IndexRange(func(k qmdb.Hash, slot uint64) bool {
+		got, ok := tree.IndexLookup(k)
+		same = same && ok && got == slot
+		return same
+	}) && same {
+		c.t.Fatal("the reference index cannot be enumerated")
+	}
+	return same
+}
+
+func (c *builderChain) applied() (n uint64, hash types.Hash, ok bool) {
+	c.t.Helper()
+	c.view(func(tx kv.Tx) {
+		var err error
+		if n, hash, ok, err = rawdb.ReadQMDBApplied(tx); err != nil {
+			c.t.Fatal(err)
+		}
+	})
+	return
+}
+
+// TestRefusedOwnBlockRebuildsTheIndex: an index entry with an older slot of its
+// key passes the reload. The leader's write refuses the block that hits it; the
+// next build rebuilds the index and its block is written.
+func TestRefusedOwnBlockRebuildsTheIndex(t *testing.T) {
+	const n = 10
+	c := newBuilderChain(t, n, 8)
+	parent := c.hashAt(n)
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteTd(tx, parent, n, uint256.NewInt(1))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var addr types.Address
+	c.view(func(tx kv.Tx) {
+		undo, err := rawdb.ReadQMDBUndo(tx, n)
+		if err != nil || undo == nil {
+			t.Fatalf("undo: %v %v", undo, err)
+		}
+		wrong, ref := qmdb.NewMapIndex(), c.reference(tx)
+		ref.IndexRange(func(k qmdb.Hash, slot uint64) bool { wrong.Put(k, slot); return true })
+		for i := range 200 {
+			key := qmdb.Hash(commitment.AccountKeyHash(histAddr(i)))
+			for _, e := range undo.Entries {
+				if _, live := ref.IndexLookup(key); live && e.KeyHash == key && addr == (types.Address{}) {
+					addr = histAddr(i)
+					wrong.Put(key, e.Slot)
+				}
+			}
+		}
+		if addr == (types.Address{}) {
+			t.Fatal("no key was overwritten in the last block")
+		}
+		c.bc.minerRC.Tree().SetIndex(wrong)
+	})
+	write := func(nonce uint64) error {
+		tx, err := c.db.BeginRo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		builder, err := c.bc.NewMinerRootComputer(tx, c.rc.Root())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ibs := state.New(state.NewPlainStateReader(tx))
+		ibs.SetRootComputer(builder)
+		ibs.BeginWriteSnapshot()
+		ibs.BeginWriteCodes()
+		ibs.SetNonce(addr, nonce)
+		blk := block.NewBlock(&block.Header{Number: uint256.NewInt(n + 1), ParentHash: parent, Difficulty: uint256.NewInt(1),
+			Root: ibs.IntermediateRoot(), BaseFee: uint256.NewInt(0)}, nil)
+		return c.bc.WriteBlockWithState(blk, nil, ibs, nil)
+	}
+	if err := write(500); err == nil || !strings.Contains(err.Error(), "does not reproduce sealed root") {
+		t.Fatalf("first block: %v", err)
+	}
+	if err := write(501); err != nil {
+		t.Fatalf("second block: %v", err)
+	}
+	if n, _, _ := c.applied(); n != 11 {
+		t.Fatalf("applied head %d", n)
+	}
+}
