@@ -2620,8 +2620,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// their pre-check (they wrote nothing; a dropped nonce fails its sender's
 	// later candidates the same way), and hand the survivors to assemble.
 	// Bundles, BAL capture and fee-recipient candidates keep the serial path.
-	if parallelFillEnabled() && balCap == nil && env.tcount == 0 && !w.chainConfig.IsBAL(env.header.Time) && !w.chainConfig.IsGlamsterdam(env.header.Time) {
-		if bc, ok := w.chain.(*internal.BlockChain); ok {
+	if parallelFillEnabled() && balCap == nil && env.tcount == 0 {
+		if bc, ok := w.chain.(*internal.BlockChain); ok && bc.ParallelFillSupported(env.header) {
 			tPickP := time.Now()
 			budget := env.gasPool.Gas()
 			// The executor may drop candidates afterwards; every rule of the

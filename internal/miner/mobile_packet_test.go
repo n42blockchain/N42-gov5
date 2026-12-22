@@ -6,8 +6,6 @@ package miner
 import (
 	"bytes"
 	"errors"
-	"github.com/n42blockchain/N42/conf"
-	"github.com/n42blockchain/N42/params"
 	"math/big"
 	"reflect"
 	"sync"
@@ -22,10 +20,12 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/streamverify"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/params"
 )
 
 // mpSeal reproduces what the HotStuff seal does to a header: the trailing
@@ -516,6 +516,9 @@ func TestMobilePacketParallelFillNeverShipsShiftedLog(t *testing.T) {
 	w := mnTNewIdleWorker(t, f, &mnTStubTxsPool{})
 	w.setCoinbase(f.Coinbase)
 	_, env := mnTPrepareEnvAndState(t, w, f)
+	if bc, ok := w.chain.(*internal.BlockChain); !ok || !bc.ParallelFillSupported(env.header) {
+		t.Fatal("the fill would run serial")
+	}
 	w.txsPool = &mnTStubTxsPool{pending: mpFailingCandidatesPool(t, f)}
 
 	rec, base := mpFillWithRecorder(t, w, f, env)
