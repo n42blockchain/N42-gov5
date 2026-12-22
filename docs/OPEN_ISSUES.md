@@ -166,6 +166,21 @@ Open (backlog): trace which code path could ever write an Initialised empty acco
 (`ComputeRoot` writes a leaf for it because `isAccountEmpty` requires !Initialised). Rule until then:
 retained_empty must be 0 at every export.
 
+## Portable snapshot: a dead last twig can overstate the next slot (2026-12-22, open, low)
+
+The QMDB root does not commit to `qmdb_next_slot`. `ImportPortableSnapshot` refuses kind-2 records with a zero
+leaf hash, which closes padding by single slots. One case is left: if the last, partly filled twig holds no live
+slot, a kind-3 record with the same leaf root claims all 2048 slots under the same root. The importer cannot
+tell, and the follower appends at other slots and stops with a state_root mismatch at a later block. The last
+block of a normal chain appends live leaves, so the case needs every slot of the last twig to be dead.
+Mitigation: compare `qmdb_next_slot` and the file digests with a bundle of the same pivot from a second operator.
+
+## state.jsonl rows are limited to 64 MiB on import (2026-12-22, open)
+
+`importState` reads the file with a `bufio.Scanner` capped at 64 MiB per line, and the exporter has no such limit.
+A storage slot takes about 138 bytes, so an account with more than roughly 480,000 slots exports, but the import
+refuses it ("token too long"). Fix: read a row's storage as a stream instead of a line.
+
 ## EEST cross-client fixtures are not run by the full test log (2026-12-14, open, no action now)
 
 `tests/eest_state_test.go` and `internal/api/eest_blockchain_test.go` skip unless an extracted EEST

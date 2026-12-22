@@ -344,6 +344,28 @@ func TestPortableTombstoneRejections(t *testing.T) {
 	}
 }
 
+// Zero-leaf tombstones after the last slot leave the root as it is, so only
+// the record check can refuse the larger next slot they claim.
+func TestPortableTombstoneRefusesPaddedNextSlot(t *testing.T) {
+	raw := readPortableV2Fixture(t, "v2.bin")
+	at := portableSnapshotHeaderSize - 16 // next slot, entry count, tombstones
+	next := binary.LittleEndian.Uint64(raw[at:])
+	const pad = 3
+	bad := append([]byte{}, raw[:len(raw)-portableSnapshotDigestSize]...)
+	for i := 0; i < 3; i++ {
+		binary.LittleEndian.PutUint64(bad[at+8*i:], binary.LittleEndian.Uint64(bad[at+8*i:])+pad)
+	}
+	for i := uint64(0); i < pad; i++ {
+		bad = binary.LittleEndian.AppendUint64(bad, next+i)
+		bad = append(bad, PortableKindTombstone)
+		bad = append(bad, make([]byte, 32)...)
+	}
+	bad = reseal(append(bad, make([]byte, portableSnapshotDigestSize)...))
+	if _, _, err := ImportPortableSnapshot(bad, fixtureChainID, fixtureGenesis); err == nil || !strings.Contains(err.Error(), "zero leaf hash") {
+		t.Fatalf("padded next slot %d+%d: %v", next, pad, err)
+	}
+}
+
 func exportTombstoneFrom(t *testing.T, tree *Tree, g Getter) []byte {
 	t.Helper()
 	var buf bytes.Buffer

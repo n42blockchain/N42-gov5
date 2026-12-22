@@ -288,6 +288,11 @@ func ImportPortableSnapshot(encoded []byte, chainID uint64, genesisHash Hash) (*
 			if err := reader.hash(&leaf); err != nil {
 				return nil, nil, err
 			}
+			if leaf == nullHash {
+				// No written slot has the null leaf. Accepted, such records
+				// after the last slot would raise nextSlot under the same root.
+				return nil, nil, fmt.Errorf("qmdb: portable tombstone at slot %d has a zero leaf hash", slot)
+			}
 			tw := t.twigFor(slot)
 			tw.nodes[TwigSize+local] = leaf
 			t.entries[slot] = entry{hashOnly: true}
