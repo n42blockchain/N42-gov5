@@ -107,12 +107,13 @@ func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error)
 }
 
 // checkFloorAboveStoredBlocks refuses an operator floor that the chain
-// database contradicts. It is for a member without a complete vote record: none
-// on disk, or one marked as abstaining. Votes in a marked record do not make it
-// complete: an older binary kept the mark when it was given floor 0 and then
-// voted, and what the key signed before is still unknown. Blocks above genesis show that the chain has
-// run, so the key may have signed up to their views at least. A datadir that
-// was wiped completely holds no such evidence and passes.
+// database contradicts. It is for a member without a complete vote record:
+// none on disk, or one marked as abstaining. Votes in a marked record do not
+// make it complete: an older binary kept the mark when it was given floor 0
+// and then voted, and what the key signed before is still unknown. Blocks
+// above genesis show that the chain has run, so the key may have signed up to
+// their views at least. A datadir that was wiped completely holds no such
+// evidence and passes.
 func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 	var (
 		view   ViewNumber

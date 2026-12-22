@@ -220,7 +220,8 @@ func DropEntryCertificates(tx kv.RwTx, tc, jc, qc, undecided bool) error {
 // to floor, which ends a journalled abstention, and leaves every other field
 // as it is. Floor 0 ends an abstention too: the operator said that the key
 // never signed. It never lowers the floor: a record already at or above floor
-// that does not abstain is not written. A missing record is an error, since the caller recovered one.
+// that does not abstain is not written. A missing record is an error, since
+// the caller recovered one.
 func RaiseJournalledVoteFloor(tx kv.RwTx, floor ViewNumber) error {
 	st, err := LoadConsensusState(tx)
 	if err != nil {

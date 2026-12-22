@@ -3280,8 +3280,12 @@ func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 // that this node's own execution refuses does not halt it and does not
 // silence it.
 func (s *Service) serveViewReport(srv *ViewReportServer) func(types.Hash, peer.ID) ([]byte, bool) {
+	var logged sync.Once
 	return func(nonce types.Hash, from peer.ID) ([]byte, bool) {
 		if s.safetyHalted.Load() {
+			logged.Do(func() {
+				log.Warn("hotstuff: view report requests are not answered, node halted on a conflicting commit", "from", from)
+			})
 			return nil, false
 		}
 		body, ok := srv.Serve(nonce, from)
