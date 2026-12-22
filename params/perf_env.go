@@ -26,6 +26,8 @@ var perfOnlyEnv = []string{
 	"N42_PROPOSAL_PUSH_GRACE_MS", // when a Proposal follows its block's push
 	"N42_COMMIT_JOURNAL_EARLY",   // when the Round 2 commitment is journalled
 	"N42_GOSSIP_VOTE_LANE",       // vote delivery order
+	"N42_HS_STATE_COALESCE",      // when the steady-state persist is written
+	"N42_HS_STATE_COALESCE_MS",   // its idle flush
 	"N42_HS_STATE_JOURNAL",       // which store holds the steady-state persist
 	"N42_VOTE_JOURNAL_SEPARATE",  // which store holds the vote journal
 	"N42_ROTOR_MAP_FIX",          // vote routing

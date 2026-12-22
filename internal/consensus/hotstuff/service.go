@@ -788,6 +788,9 @@ type Service struct {
 	// commitCh feeds the commit loop (commit_loop.go); nil without the lag gate.
 	commitCh chan commitJob
 	voteLane chan struct{} // gossipVoteLane slots (gossip_vote_lane.go)
+	// coalesce holds the pending steady-state record under
+	// N42_HS_STATE_COALESCE (state_coalesce.go).
+	coalesce stateCoalescer
 
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
 	// production and no outbound consensus message afterwards.
@@ -995,6 +998,7 @@ func (s *Service) Start() error {
 func (s *Service) Stop() {
 	s.cancel()
 	s.wg.Wait()
+	s.stopCoalesce()
 
 	// Final state persist. NOT on s.ctx — that was just cancelled, and MDBX
 	// will not begin a write transaction on a cancelled context.
@@ -1956,8 +1960,15 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 	if s.voteDB != nil {
 		db, store = s.voteDB, "separate"
 	}
+	// N42_HS_STATE_COALESCE: a pending steady-state record rides this
+	// transaction (state_coalesce.go). The vote's own commitments are written
+	// as they are: the pending snapshot predates them.
+	rec, landed := state, func(error) {}
+	if hsStateCoalesceOn && s.voteDB == nil && s.journalDB != nil {
+		rec, landed = s.rideCoalesced(state)
+	}
 	write := func(tx kv.RwTx) error {
-		if err := SaveConsensusState(tx, state); err != nil {
+		if err := SaveConsensusState(tx, rec); err != nil {
 			return err
 		}
 		if s.voteDB != nil {
@@ -1966,7 +1977,9 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 		return nil
 	}
 	if !journalTrace {
-		return db.Update(s.ctx, write)
+		err := db.Update(s.ctx, write)
+		landed(err)
+		return err
 	}
 	start := time.Now()
 	var acquire, save time.Duration
@@ -1977,6 +1990,7 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 		save = time.Since(t)
 		return err
 	})
+	landed(err)
 	log.Info("hotstuff: vote journal phases", "store", store, "view", state.View,
 		"prepareView", state.LastVotedView, "commitView", state.LastCommitVotedView,
 		"prepareHash", state.LastVotedHash.Hex(), "commitHash", state.LastCommitVotedHash.Hex(),
@@ -1993,7 +2007,12 @@ func (s *Service) persistState() {
 	if h == nil {
 		return
 	}
-	s.persistHookTo(s.ctx, s.steadyStateDB(h), h)
+	db := s.steadyStateDB(h)
+	if hsStateCoalesceOn && db != s.db && db == s.journalDB && !h.staged {
+		s.coalescePersist(h)
+		return
+	}
+	s.persistHookTo(s.ctx, db, h)
 }
 
 // persistStateCtx is persistState with an explicit context. Shutdown must pass
@@ -2014,6 +2033,9 @@ type stateHook struct {
 	done bool // set by run on success; read only after the transaction returns
 	// staged: the snapshot carries a staged validator set (written with it).
 	staged bool
+	// state is the snapshot run writes (N42_HS_STATE_COALESCE keeps it
+	// pending instead).
+	state *ConsensusState
 }
 
 // stateHookCommitted reports whether the snapshot reached durable storage in
@@ -2041,7 +2063,7 @@ func (s *Service) newStateHook() *stateHook {
 	// to close.
 	state := ce.SnapshotState()
 	stagedEpoch, stagedVals, stagedF, hasStaged := ce.StagedEpochInfoSafe()
-	h := &stateHook{view: state.View, staged: hasStaged}
+	h := &stateHook{view: state.View, staged: hasStaged, state: state}
 	h.run = func(tx kv.RwTx) error {
 		if err := SaveConsensusState(tx, state); err != nil {
 			return err
