@@ -48,7 +48,7 @@ var (
 
 	// Set at startup when the recovered consensus state names a committed block
 	// that is not on the local canonical chain — the node cannot produce blocks
-	// until an operator clears the persisted state (see cmd/hotstuff-reset).
+	// until an operator resolves it (consensus.ForkedMemberAction).
 	metricPersistedStateDiverged = prometheus.GetOrCreateCounter("hotstuff_persisted_state_diverged_total", false)
 
 	// Incremented when a leader's consensus parent is not the applied head and

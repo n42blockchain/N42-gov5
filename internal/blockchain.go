@@ -4044,9 +4044,7 @@ func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, autho
 					log.Error("CONSENSUS STATE FORKED FROM APPLIED CHAIN: refusing to revert a committed block. "+
 						"The consensus-mandated parent is on a branch that would roll back an already-committed "+
 						"block, so this node cannot build or import on it and will stop producing. This normally "+
-						"means the persisted HotStuff state points at a branch this node never applied. Operator "+
-						"action: stop the node and clear the persisted consensus state with "+
-						"`go run ./cmd/hotstuff-reset -datadir <datadir>/chaindata -apply` (chain data is untouched).",
+						"means the persisted HotStuff state points at a branch this node never applied. "+consensus.ForkedMemberAction,
 						"incoming", n, "incomingParent", fmt.Sprintf("%x", parentHash[:8]),
 						"committedHeight", h, "committedBlock", fmt.Sprintf("%x", lineage[i][:8]),
 						"appliedHead", appliedNum, "committedHead", committedHead)

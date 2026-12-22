@@ -18,6 +18,13 @@ import (
 // never rewrite committed history.
 var ErrConflictingCommit = errors.New("commit conflicts with the committed chain")
 
+// ForkedMemberAction is what an operator does when consensus names a branch
+// this node never applied. Clearing the consensus state is not it: the member
+// would forget its votes and could sign a second block in a view, and nothing
+// would show that the chain had forked.
+const ForkedMemberAction = "Operator action: stop this node, keep its data, and compare its committed head with the other members' " +
+	"before any restart. If they differ, the chain has forked: stop them too. Do NOT clear the consensus state of a validator."
+
 // ConflictingCommitError carries the evidence of a conflicting commit.
 type ConflictingCommitError struct {
 	// Target is the block the incoming commit names, at TargetNumber.
