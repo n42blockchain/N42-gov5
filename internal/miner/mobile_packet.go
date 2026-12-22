@@ -117,24 +117,26 @@ func (j *mobilePacketJob) readLog(hdr *block.Header) (*streamverify.ReadLogRecor
 	if err := internal.ProcessExecutionBlockStart(hdr.ParentBeaconRoot, j.config, ibs, hdr, j.engine); err != nil {
 		return nil, fmt.Errorf("mobileverify: read log rebuild: block start: %w", err)
 	}
-	hashFn := func(uint64) types.Hash { return types.Hash{} }
-	if j.getHeader != nil {
-		hashFn = internal.GetHashFn(hdr, j.getHeader)
-	}
+	blockHashes := internal.NewBlockHashes(hdr, j.getHeader)
 	coinbase := j.coinbase
 	gp := new(common.GasPool).AddGas(hdr.GasLimit)
 	noop := state.NewNoopWriter()
 	var used uint64
 	for i, tx := range j.txs {
 		ibs.Prepare(tx.Hash(), types.Hash{}, i)
-		if _, _, err := internal.ApplyTransaction(j.config, hashFn, j.engine, &coinbase, gp, ibs, noop, hdr, tx, &used, vm.Config{}); err != nil {
+		if _, _, err := internal.ApplyTransaction(j.config, blockHashes.Get, j.engine, &coinbase, gp, ibs, noop, hdr, tx, &used, vm.Config{}); err != nil {
 			if rerr := recorded.Err(); rerr != nil {
 				err = rerr
+			} else if herr := blockHashes.Err(); herr != nil {
+				err = herr
 			}
 			return nil, fmt.Errorf("mobileverify: read log rebuild: tx %d: %w", i, err)
 		}
 	}
 	if err := recorded.Err(); err != nil {
+		return nil, fmt.Errorf("mobileverify: read log rebuild: %w", err)
+	}
+	if err := blockHashes.Err(); err != nil {
 		return nil, fmt.Errorf("mobileverify: read log rebuild: %w", err)
 	}
 	if used != j.gasUsed {
