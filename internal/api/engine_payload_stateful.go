@@ -236,7 +236,7 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 	var executedReceipts block.Receipts
 	err := withParentState(db, parentHeader.Number.Uint64(), parentState, func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error {
 		ibs.BeginWriteCodes()
-		blockHashFunc := internalcore.GetHashFn(header, func(_ types.Hash, number uint64) *block.Header {
+		blockHashes := internalcore.NewBlockHashes(header, func(_ types.Hash, number uint64) *block.Header {
 			if parentHeader.Number.Uint64() == number {
 				return parentHeader
 			}
@@ -265,7 +265,10 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 		for i, txn := range concreteBlock.Transactions() {
 			ibs.SetBlockAccessIndex(uint64(i) + 1)
 			ibs.Prepare(txn.Hash(), concreteBlock.Hash(), i)
-			receipt, _, err := internalcore.ApplyTransaction(cfg, blockHashFunc, e.api.api.engine, nil, gasPool, ibs, stateWriter, header, txn, &usedGas, vm2.Config{})
+			receipt, _, err := internalcore.ApplyTransaction(cfg, blockHashes.Get, e.api.api.engine, nil, gasPool, ibs, stateWriter, header, txn, &usedGas, vm2.Config{})
+			if herr := blockHashes.Err(); herr != nil {
+				return herr
+			}
 			if err != nil {
 				return err
 			}
@@ -549,7 +552,7 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 		}
 		return rawdb.ReadHeader(tx, canonicalHash, number)
 	}
-	blockHashFunc := internalcore.GetHashFn(header, getHeader)
+	blockHashes := internalcore.NewBlockHashes(header, getHeader)
 	gasPool := new(common.GasPool).AddGas(header.GasLimit)
 	stateWriter := state.NewNoopWriter()
 	vmConfig := vm2.Config{}
@@ -576,7 +579,7 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 		usedGasSnapshot := header.GasUsed
 		snapshot := ibs.Snapshot()
 		coinbase := header.Coinbase
-		receipt, _, err := internalcore.ApplyTransaction(e.chainConfig(), blockHashFunc, e.api.api.engine, &coinbase, gasPool, ibs, stateWriter, header, txn, &header.GasUsed, vmConfig)
+		receipt, _, err := internalcore.ApplyTransaction(e.chainConfig(), blockHashes.Get, e.api.api.engine, &coinbase, gasPool, ibs, stateWriter, header, txn, &header.GasUsed, vmConfig)
 		if err != nil {
 			ibs.RevertToSnapshot(snapshot)
 			// The next transaction takes this block access index.
@@ -619,6 +622,9 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 		default:
 			txSet.Shift()
 		}
+	}
+	if err := blockHashes.Err(); err != nil {
+		return nil, nil, err
 	}
 	// From Amsterdam the header carries the EIP-8037 block figure, not the
 	// receipts' cumulative gas.

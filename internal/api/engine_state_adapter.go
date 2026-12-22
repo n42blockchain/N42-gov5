@@ -698,7 +698,8 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		}
 		return rawdb.ReadHeader(tx, canonicalHash, number)
 	}
-	blockHashFunc := internalcore.GetHashFn(header, getHeader)
+	blockHashes := internalcore.NewBlockHashes(header, getHeader)
+	blockHashFunc, blockHashErr := blockHashes.Get, blockHashes.Err
 	if a.headerHashReader != nil {
 		// Freezer-direct BLOCKHASH (ethexec/witness-block-trace model): return the
 		// stored canonical hash straight from headerc (h.Hash() = SetHash value),
@@ -706,11 +707,16 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// hold (imported above the local freezer head). No GetHashFn ParentHash
 		// walk, so a columnar-stripped / seed-less datadir resolves correctly.
 		reader := a.headerHashReader
+		var missing error
+		blockHashErr = func() error { return missing }
 		blockHashFunc = func(m uint64) types.Hash {
 			if h, herr := reader.ReadHeader(m); herr == nil && h != nil {
 				return h.Hash()
 			}
-			ch, _ := rawdb.ReadCanonicalHash(tx, m)
+			ch, cerr := rawdb.ReadCanonicalHash(tx, m)
+			if missing == nil && (cerr != nil || ch == (types.Hash{})) {
+				missing = fmt.Errorf("%w: block %d: BLOCKHASH(%d): neither the freezer nor a canonical row has it (%v)", internalcore.ErrAncestorHashUnknown, blockNum, m, cerr)
+			}
 			return ch
 		}
 	}
@@ -788,6 +794,9 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			perTxWriter = balCap
 		}
 		receipt, retData, err := internalcore.ApplyTransaction(a.chainCfg, blockHashFunc, a.engine, nil, gasPool, ibs, perTxWriter, header, txn, &usedGas, vm2.Config{})
+		if herr := blockHashErr(); herr != nil {
+			return nil, herr
+		}
 		if err != nil {
 			if os.Getenv("N42_TXERR") != "" {
 				enc, _ := transaction.EncodeEthereumTransaction(txn)
