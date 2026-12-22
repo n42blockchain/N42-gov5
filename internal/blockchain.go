@@ -102,6 +102,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := checkPerfLagWritePair(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	block.TxRootBlake3Time = txRootBlake3Time(config)
 	block.DeferredExecutionTime = deferredExecutionTime(config)
 	if block.DeferredExecutionTime != 0 && !nativeQMDBChain(config) {
@@ -177,6 +181,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	bc.startPerfS1()
 	startPerfS2()
 	startPerfFrameLogSync()
+	startPerfLagWritePair()
 	return bc, nil
 }
 
@@ -2721,7 +2726,7 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 				if parentHdr == nil {
 					return nil, fmt.Errorf("%w: parent header %x of block %d not stored", ErrDeferredResultUnknown, hdr.ParentHash[:8], hdr.Number.Uint64())
 				}
-				if err := checkDeferredHeader(bc.chainConfig, tx, hdr, parentHdr); err != nil {
+				if err := bc.checkDeferredHeaderPending(tx, hdr, parentHdr); err != nil {
 					if errors.Is(err, ErrDeferredResultUnknown) {
 						// The parent is stored but not applied here yet: queue
 						// and retry after it lands, like a missing ancestor.
@@ -2822,7 +2827,19 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 		if bc.executedHook != nil {
 			if hdr, ok := blk.Header().(*block.Header); ok && hdr != nil {
 				h, th, ph, num, extra := blk.Hash(), blk.TxHash(), hdr.ParentHash, hdr.Number.Uint64(), hdr.Extra
-				go bc.executedHook(h, th, ph, num, extra)
+				if held := bc.lagPairInFlight(); held != nil {
+					// N42_LAG_WRITE_PAIR: this import began before its
+					// grandparent was durable; the vote does not.
+					lagPairStats.hooksHeld.Add(1)
+					go func() {
+						<-held.done
+						if held.err == nil {
+							bc.executedHook(h, th, ph, num, extra)
+						}
+					}()
+				} else {
+					go bc.executedHook(h, th, ph, num, extra)
+				}
 			}
 		}
 

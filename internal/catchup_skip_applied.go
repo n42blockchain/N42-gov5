@@ -88,6 +88,15 @@ func (bc *BlockChain) chainAppliedOrInFlightLocked(chain []block.IBlock) bool {
 		n := b.Number64().Uint64()
 		h := b.Hash()
 		if h == j.hash && n == j.number {
+			if j.first != nil {
+				// The second block of a pair: without the pair its hand-off
+				// (and this caller, behind bc.lock) waited for the first
+				// one's commit. Join it.
+				return false
+			}
+			continue
+		}
+		if f := j.first; f != nil && h == f.hash && n == f.number {
 			continue
 		}
 		if !bc.HasAppliedBlock(h, n) {

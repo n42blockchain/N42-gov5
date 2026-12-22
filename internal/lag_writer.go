@@ -54,7 +54,8 @@ import (
 //
 //   - Order: one write in flight. The hand-off of block N+1 waits for N's
 //     write (back-pressure), so writes land in block order and the memory
-//     a pending write holds is bounded by one block.
+//     a pending write holds is bounded by one block (by two with
+//     N42_LAG_WRITE_PAIR, lag_write_pair.go: the write may take N+1 in).
 //   - Memory first: what the next block's root and the ahead execution read
 //     -- the QMDB tree and the published post-state -- is updated on the
 //     import goroutine as before. The QMDB rows of the block are captured
@@ -98,7 +99,8 @@ func SetLagWriteAsyncForTest(on bool) func() {
 
 // lagWriteBeforeCommitForTest, when set, runs on the writer goroutine before
 // a block's transaction; an error aborts the write (tests: a crash before
-// the write lands, or a failed write).
+// the write lands, or a failed write). Not run for a block that joins its
+// parent's transaction (N42_LAG_WRITE_PAIR).
 var lagWriteBeforeCommitForTest func(number uint64) error
 
 // lagWriteJoinForTest, when set, runs when something starts waiting for the
@@ -116,6 +118,12 @@ type lagWriter struct {
 	// early: the executed result of the block being imported, published
 	// before its hand-off (N42_LAG_RESULT_EARLY, lag_gate_applied.go).
 	early atomic.Pointer[lagEarlyResult]
+	// offer: a hand-off waiting for the write in flight, whose block that
+	// write may take into its transaction (N42_LAG_WRITE_PAIR). pairHold: no
+	// block up to this height is offered -- a shared transaction holding it
+	// failed (under bc.lock).
+	offer    atomic.Pointer[lagPairOffer]
+	pairHold uint64
 
 	notifyOnce sync.Once
 	notify     chan *lagWriteJob
@@ -200,6 +208,13 @@ type lagWriteJob struct {
 	// the job finished; written by the writer goroutine before done closes.
 	marks [lwpCount]time.Time
 	end   time.Time
+
+	// first: the block below this one in the transaction they share; second:
+	// the block above, set by the writer (N42_LAG_WRITE_PAIR). Both jobs
+	// finish together, with one error. hidden: the job must not answer for
+	// the block's result before that.
+	first, second *lagWriteJob
+	hidden        bool
 
 	done chan struct{}
 	err  error
@@ -616,7 +631,8 @@ func (bc *BlockChain) lagWriteUsable(blk block.IBlock, ibs *state.IntraBlockStat
 // lagWriteFastCandidate reports whether chain is a lag import of the
 // in-flight write's child that may run while the write is in flight (bc.lock
 // held): at deferred depth >= 2 its header reports a durable block, so
-// nothing it checks needs the pending one's rows.
+// nothing it checks needs the pending one's rows. (On top of a pair it may
+// report the pair's first block: checkDeferredHeaderPending.)
 func (bc *BlockChain) lagWriteFastCandidate(chain []block.IBlock, lag *lagInsert) bool {
 	j := bc.lagWrite.inflight
 	if j == nil || lag == nil || len(chain) != 1 || j.failed() {
@@ -656,8 +672,13 @@ func (bc *BlockChain) lagWriteFastReady() bool {
 // lagWritePending returns the block whose write is in flight when it is
 // hash, else nil (any goroutine).
 func (bc *BlockChain) lagWritePending(hash types.Hash) *lagWriteJob {
-	if j := bc.lagWrite.visible.Load(); j != nil && j.hash == hash {
-		return j
+	if j := bc.lagWrite.visible.Load(); j != nil {
+		if j.hash == hash {
+			return j
+		}
+		if f := j.first; f != nil && f.hash == hash {
+			return f
+		}
 	}
 	return nil
 }
@@ -752,12 +773,23 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		handBusy = 1
 	}
 	_, _, handQueued := bc.LagStats()
-	doneWait, joined, err := bc.joinLagWriteMode(lean)
-	if err != nil {
-		return failed(err)
+	var (
+		doneWait time.Duration
+		joined   bool
+	)
+	// N42_LAG_WRITE_PAIR: the write in flight may take this block into its
+	// transaction instead of being waited for.
+	pair := bc.lagPairAwait(prevJob, blk, prep, logs, frames)
+	if pair != nil {
+		doneWait = time.Since(tWait)
+	} else {
+		var err error
+		if doneWait, joined, err = bc.joinLagWriteMode(lean); err != nil {
+			return failed(err)
+		}
 	}
 	bc.lagWrite.lastWait.Store(int64(time.Since(tWait)))
-	if prevJob != nil {
+	if prevJob != nil && pair == nil {
 		sp := prevJob.waitSplit(tWait)
 		bc.lagWrite.lastWaitSplit.Store(&sp)
 	} else {
@@ -769,7 +801,7 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		prep: prep, frames: frames, logs: logs, handAt: handAt, done: make(chan struct{}),
 		handBusy: handBusy, handQueued: handQueued}
 	rc := bc.qmdbRootComputer
-	if lean {
+	if lean || pair != nil {
 		// The undo record and the root first (neither depends on the
 		// flush or the eviction), then the previous block's eviction and
 		// this block's flush on their own goroutine, ordered here: they
@@ -782,8 +814,13 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		// Before StartFlushTo takes the tree's lock.
 		j.hist = bc.captureQMDBHistoryInputs()
 		j.gen = rc.AppliedState().Gen
-		j.capture = rc.StartFlushTo(&j.flush, joined)
-		lagLeanCaptures.Add(1)
+		if pair != nil {
+			// On top of the parent's flush, which has not committed.
+			j.capture = rc.StartFlushToStaged(&j.flush)
+		} else {
+			j.capture = rc.StartFlushTo(&j.flush, joined)
+			lagLeanCaptures.Add(1)
+		}
 	} else {
 		if _, err := rc.FlushTo(&j.flush); err != nil {
 			rc.AbortFlushed()
@@ -803,11 +840,26 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		j.post = par.post
 	}
 	p.mu.Unlock()
+	if pair != nil {
+		j.first = prevJob
+		// Without the pair this hand-off would have returned after the
+		// parent's commit: the job answers for its result no sooner, unless
+		// the early result already did.
+		if !bc.earlyResultOut(j.hash) {
+			j.hidden = true
+			lagPairStats.resultsHidden.Add(1)
+		}
+	}
 	bc.lagWrite.inflight = j
 	bc.lagWrite.visible.Store(j)
 	bc.lagWrite.handed.Add(1)
-	go bc.runLagWrite(j)
-	bc.lagResultReadySoon(j)
+	if pair != nil {
+		// The parent's writer goroutine writes it and finishes both.
+		pair.job <- j
+	} else {
+		go bc.runLagWrite(j)
+		bc.lagResultReadySoon(j)
+	}
 	bc.lagWrite.lastHandoff.Store(int64(time.Since(handAt) - doneWait))
 	return nil
 }
@@ -845,7 +897,9 @@ func (bc *BlockChain) LagHandoffStats() time.Duration {
 	return time.Duration(bc.lagWrite.lastHandoff.Load())
 }
 
-// runLagWrite is the writer goroutine of one block.
+// runLagWrite is the writer goroutine of one block (of two, when j's
+// transaction took the block queued behind it: both then have the outcome of
+// that one transaction, and everything below runs for j first, then for it).
 func (bc *BlockChain) runLagWrite(j *lagWriteJob) {
 	j.mark(lwpStart)
 	if canonFoldOn {
@@ -858,37 +912,51 @@ func (bc *BlockChain) runLagWrite(j *lagWriteJob) {
 	if j.err == nil {
 		_, j.err = bc.writeBlockWithStateJob(j)
 	}
-	if j.canonOpened {
-		// Before the job reports done: a folded commit's effects follow
-		// its durable write, and a commit handed to a failed write retries.
-		bc.canonFoldSettle(j, j.err)
+	jobs := []*lagWriteJob{j}
+	if j.second != nil {
+		j.second.err = j.err
+		jobs = append(jobs, j.second)
 	}
-	if j.capture != nil {
-		// Not done before the rows are captured, whatever the write did.
-		if _, cerr := j.capture.Wait(); cerr != nil && j.err == nil {
-			j.err = cerr
+	for _, j := range jobs {
+		if j.canonOpened {
+			// Before the job reports done: a folded commit's effects follow
+			// its durable write, and a commit handed to a failed write retries.
+			bc.canonFoldSettle(j, j.err)
 		}
 	}
-	if j.prep != nil && lagWriteTxnEarly {
-		// N42_LAG_WRITE_TXN_EARLY waits for the preparation inside the
-		// transaction: a write that failed before that point must not let
-		// the ahead run's reader go while the preparation still reads it.
-		_, _ = j.prep.wait()
-	}
-	if j.ahead != nil {
-		j.ahead.release()
+	for _, j := range jobs {
+		if j.capture != nil {
+			// Not done before the rows are captured, whatever the write did.
+			// (A write that succeeded waited for them itself.)
+			if _, cerr := j.capture.Wait(); cerr != nil && j.err == nil {
+				j.err = cerr
+			}
+		}
+		if j.prep != nil && lagWriteTxnEarly {
+			// N42_LAG_WRITE_TXN_EARLY waits for the preparation inside the
+			// transaction: a write that failed before that point must not let
+			// the ahead run's reader go while the preparation still reads it.
+			_, _ = j.prep.wait()
+		}
+		if j.ahead != nil {
+			j.ahead.release()
+		}
 	}
 	// Durable (the block cache and the store hold it now) or failed: either
 	// way readers stop seeing it as pending.
-	bc.lagWrite.visible.CompareAndSwap(j, nil)
-	if j.err != nil {
-		bc.lagWrite.failed.Add(1)
-		log.Error("lag writer: block write failed; memory is ahead of the store until the next import reloads it",
-			"number", j.number, "hash", j.hash, "err", j.err)
+	bc.lagWrite.visible.CompareAndSwap(jobs[len(jobs)-1], nil)
+	for _, j := range jobs {
+		if j.err != nil {
+			bc.lagWrite.failed.Add(1)
+			log.Error("lag writer: block write failed; memory is ahead of the store until the next import reloads it",
+				"number", j.number, "hash", j.hash, "err", j.err)
+		}
+		bc.lagWriteNotify(j)
 	}
-	bc.lagWriteNotify(j)
-	j.end = time.Now()
-	close(j.done)
+	for _, j := range jobs {
+		j.end = time.Now()
+		close(j.done)
+	}
 }
 
 // joinLagWrite waits for the write in flight (bc.lock held) and settles the
@@ -954,6 +1022,12 @@ func (bc *BlockChain) recoverLagWrite(j *lagWriteJob) error {
 	log.Warn("lag writer: QMDB tree reloaded from the store after a failed write", "number", j.number)
 	bc.clearReadThroughCache()
 	bc.lagPipeReset()
+	if j.first != nil {
+		// The shared transaction held both blocks: both execute again, and
+		// each is written alone this time.
+		bc.lagWrite.pairHold = j.number
+		bc.EnqueueLagImport(j.first.blk)
+	}
 	bc.EnqueueLagImport(j.blk)
 	return nil
 }

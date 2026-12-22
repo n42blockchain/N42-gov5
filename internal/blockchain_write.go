@@ -176,6 +176,9 @@ type blockWritePhases struct {
 	// Frames is the frame store write's run (its own transaction),
 	// FramesWait the write's wait for it before committing.
 	Frames, FramesWait time.Duration
+	// PairPos: 1 or 2 for the first or second block of a shared transaction
+	// (N42_LAG_WRITE_PAIR), 0 for a block written alone.
+	PairPos int
 }
 
 // blockWritePhasesHook, when set (benchmarks), receives every write's
@@ -197,11 +200,45 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 // goroutine): the same transaction, with the QMDB rows and undo record
 // captured at the hand-off and no tree bookkeeping after the commit (the
 // joiner does it).
+//
+// With N42_LAG_WRITE_PAIR the block queued behind j may join j's transaction
+// (lag_write_pair.go); it is then j.second and shares the outcome.
 func (bc *BlockChain) writeBlockWithStateJob(j *lagWriteJob) (WriteStatus, error) {
+	if lagWritePair {
+		return bc.writeBlockPairJob(j)
+	}
 	return bc.writeBlockWithStateOpt(j.blk, j.receipts, j.ibs, j.nopay, j)
 }
 
-func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, job *lagWriteJob) (status WriteStatus, retErr error) {
+func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, job *lagWriteJob) (WriteStatus, error) {
+	w, err := bc.prepareBlockWrite(blk, receipts, ibs, nopay, job)
+	if err != nil {
+		return NonStatTy, err
+	}
+	return w.finish(w.update(w.body))
+}
+
+// blockWrite is one block's write, split at its transaction: body puts the
+// block's rows (and nothing that depends on them being durable), finish does
+// everything that follows the transaction -- given its outcome, only once
+// that is known. update runs a body as the block's own transaction. Two
+// writes sharing one transaction run both bodies in the first one's update
+// and then both finishes with its error.
+type blockWrite struct {
+	update func(body func(tx kv.RwTx) error) error
+	body   func(tx kv.RwTx) error
+	finish func(txErr error) (WriteStatus, error)
+
+	// stats: the commit's figures, filled for the last body that ran.
+	stats *mdbx.CommitStats
+	// bodyEnd: when body returned; shared: the figures of a shared
+	// transaction (nil: the block's own), set before finish.
+	bodyEnd time.Time
+	shared  *pairedCommit
+}
+
+func (bc *BlockChain) prepareBlockWrite(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, job *lagWriteJob) (*blockWrite, error) {
+	w := &blockWrite{}
 	// The receipts future of this block: the import's, or the one the hand-off
 	// took with it.
 	var future *receiptsResultFuture
@@ -215,11 +252,11 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 	}
 	concreteBlock, err := requireConcreteBlock(blk, "unexpected block type")
 	if err != nil {
-		return NonStatTy, err
+		return nil, err
 	}
 	blockNumber, err := requireBlockNumber(concreteBlock, "block number unavailable")
 	if err != nil {
-		return NonStatTy, err
+		return nil, err
 	}
 	// OpenTelemetry: trace block write operations.
 	bcTracer := tracing.Tracer("blockchain")
@@ -230,7 +267,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		tracing.Int64Attr("block.tx_count", int64(len(blk.Body().Transactions()))),
 		tracing.Int64Attr("block.receipt_count", int64(len(receipts))),
 	)
-	defer func() {
+	settle := func(retErr error) {
 		if retErr == nil && bc.blockCache != nil {
 			// Commit-to-canonical of this block runs two views later and looks
 			// in the block cache first; nothing added the imported (or sealed)
@@ -252,7 +289,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 			tracing.SetSpanOK(span)
 		}
 		span.End()
-	}()
+	}
 
 	var externTd *uint256.Int
 	isolatedQMDBSeal := false
@@ -369,12 +406,14 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		tWait := time.Now()
 		if job.prep != nil && ibs != nil && !txnEarly {
 			if err := waitPrep(); err != nil {
-				return NonStatTy, err
+				settle(err)
+				return nil, err
 			}
 		}
 		if job.logs != nil && len(receipts) > 0 && !txnEarly {
 			if err := waitLogs(); err != nil {
-				return NonStatTy, err
+				settle(err)
+				return nil, err
 			}
 		}
 		dPrepWait = time.Since(tWait)
@@ -384,21 +423,26 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 	// The gate also tells a yielding history fold (N42_HISTORY_FOLD_YIELD,
 	// N42_HISTORY_BACKFILL_YIELD_WRITER) that a block write wants the writer.
 	lagTx := job != nil && (lagWriteDeferBG || historyFoldYieldOn || historyBackfillYieldWriterOn)
-	if lagTx {
-		lagBGGate.enter()
-	}
 	var commitStats mdbx.CommitStats
+	w.stats = &commitStats
 	writeTag := "blockWrite"
 	if job == nil {
 		writeTag = "blockWriteSync"
 	}
-	if err := bc.ChainDB.Update(kv.WithRwTag(writeCtx, writeTag), func(tx kv.RwTx) error {
+	w.update = func(body func(tx kv.RwTx) error) error {
+		if lagTx {
+			lagBGGate.enter()
+		}
+		return bc.ChainDB.Update(kv.WithRwTag(writeCtx, writeTag), body)
+	}
+	w.body = func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		job.mark(lwpBody)
 		if d, ok := tx.(interface {
 			RwBeginBehind() (time.Duration, string)
 			RwWaitHolder() string
-		}); ok {
+		}); ok && (job == nil || job.first == nil) {
+			// (The second block of a shared transaction did not wait for it.)
 			dBeginWait, beginBehind = d.RwBeginBehind()
 			beginHolder = d.RwWaitHolder()
 		}
@@ -993,286 +1037,310 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 				}
 			}
 		}
-		dInClosure = time.Since(tClosureStart)
+		w.bodyEnd = time.Now()
+		dInClosure = w.bodyEnd.Sub(tClosureStart)
 		job.mark(lwpCommit)
 		return nil
-	}); err != nil {
-		if lagTx {
+	}
+	w.finish = func(txErr error) (status WriteStatus, retErr error) {
+		defer func() { settle(retErr) }()
+		if txErr != nil {
+			if lagTx && !w.shared.isSecond() {
+				lagBGGate.exit()
+			}
+			if job == nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+				// The tx rolled back: discard the staged flush cursor and re-queue
+				// the staged dead-row reclaims. lastUndo is intentionally KEPT —
+				// the peel (revertUncommittedQMDBAppends / the next import's
+				// dangling-candidate peel) needs it to strip this block's appends
+				// off the in-memory tree.
+				bc.qmdbRootComputer.AbortFlushed()
+			}
+			// CommitBlock ran through a CachedStateWriter that eagerly populated
+			// the shared read-through cache with this block's post-state. The tx
+			// rolled back but the cache did not: the next execution/build would
+			// read the failed block's phantom nonces/balances through it. Drop
+			// the whole cache — a cold refill is cheap next to phantom state.
+			if cache := layered.ExtractCache(bc.ChainDB); cache != nil {
+				cache.Clear()
+			}
+			return NonStatTy, txErr
+		}
+		// Captured the instant Update returns, so `dUpdate - begin - inClosure`
+		// isolates the aggregate commit path from everything the closure did.
+		dUpdate := time.Since(tUpdateStart)
+		job.mark(lwpPost)
+		if commitDupFast && bc.blockCache != nil {
+			// A commit of this block may already be waiting for the writer just
+			// released: cache the instance now, not after the post-write work
+			// below (the deferred Add stays as the unconditional path).
+			bc.blockCache.Add(concreteBlock.Hash(), concreteBlock)
+		}
+		if lagTx && !w.shared.isSecond() {
 			lagBGGate.exit()
 		}
-		if job == nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
-			// The tx rolled back: discard the staged flush cursor and re-queue
-			// the staged dead-row reclaims. lastUndo is intentionally KEPT —
-			// the peel (revertUncommittedQMDBAppends / the next import's
-			// dangling-candidate peel) needs it to strip this block's appends
-			// off the in-memory tree.
-			bc.qmdbRootComputer.AbortFlushed()
+		if job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+			// The tx is durable: adopt the staged flush cursor, then evict the
+			// flushed window (its rows are now recoverable from cold) and consume
+			// the undo so a LATER failure can't peel this committed block's appends
+			// with a stale record.
+			tPhase = time.Now()
+			bc.qmdbRootComputer.CommitFlushed()
+			bc.qmdbRootComputer.EvictFlushed()
+			bc.qmdbRootComputer.TakeUndo()
+			dPost = time.Since(tPhase)
 		}
-		// CommitBlock ran through a CachedStateWriter that eagerly populated
-		// the shared read-through cache with this block's post-state. The tx
-		// rolled back but the cache did not: the next execution/build would
-		// read the failed block's phantom nonces/balances through it. Drop
-		// the whole cache — a cold refill is cheap next to phantom state.
-		if cache := layered.ExtractCache(bc.ChainDB); cache != nil {
-			cache.Clear()
-		}
-		return NonStatTy, err
-	}
-	// Captured the instant Update returns, so `dUpdate - begin - inClosure`
-	// isolates the aggregate commit path from everything the closure did.
-	dUpdate := time.Since(tUpdateStart)
-	job.mark(lwpPost)
-	if commitDupFast && bc.blockCache != nil {
-		// A commit of this block may already be waiting for the writer just
-		// released: cache the instance now, not after the post-write work
-		// below (the deferred Add stays as the unconditional path).
-		bc.blockCache.Add(concreteBlock.Hash(), concreteBlock)
-	}
-	if lagTx {
-		lagBGGate.exit()
-	}
-	if job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
-		// The tx is durable: adopt the staged flush cursor, then evict the
-		// flushed window (its rows are now recoverable from cold) and consume
-		// the undo so a LATER failure can't peel this committed block's appends
-		// with a stale record.
-		tPhase = time.Now()
-		bc.qmdbRootComputer.CommitFlushed()
-		bc.qmdbRootComputer.EvictFlushed()
-		bc.qmdbRootComputer.TakeUndo()
-		dPost = time.Since(tPhase)
-	}
 
-	// One compact, greppable line per written block. `commit` is the derived
-	// aggregate commit cost — see the timing block above. Demoted to Debug
-	// for sub-5ms writes so a bulk catch-up import (thousands of blocks/s)
-	// cannot flood the log; every block on a live 3s chain clears that floor.
-	//
-	// role=leader is the isolated-seal replay path (this node sealed the block,
-	// so root2 re-runs the dirty set on the live tree); role=import is every
-	// other write — a follower importing a proposal, and any non-QMDB chain,
-	// where root2 is 0 because the root was computed on the live tree already.
-	{
-		role := "import"
-		if isolatedQMDBSeal {
-			role = "leader"
-		}
-		dTotal := time.Since(tUpdateStart)
-		dBegin := tClosureStart.Sub(tUpdateStart) - dPrepWait
-		dCommit := dUpdate - dPrepWait - dBegin - dInClosure
-		fields := []interface{}{
-			"n", blockNumber.Uint64(), "role", role, "txs", len(blk.Transactions()),
-			"begin", dBegin, "receipts", dReceipts, "block", dBlock, "ce", dEvidence,
-			"state", dState, "chgset", dChangeset,
-			// chgset's three parts, so the phase can be attacked by name.
-			"chgTrunc", dChgTruncate, "chgSets", dChgSets, "chgHist", dChgHistory,
-			"root2", dRoot2,
-			"qflush", dQMDBFlush, "qmeta", dQMDBMeta, "snap", dSnapshot,
-			"commit", dCommit, "post", dPost, "total", dTotal,
-			"tMs", time.Now().UnixMilli(),
-		}
-		if txnEarly {
-			fields = append(fields, "txnEarly", 1, "prepWaitTxn", dPrepWaitTxn)
-		}
-		if commitStats.OK {
-			// The commit's own split (libmdbx): preparation, GC update,
-			// audit, page write, sync, ending, and the dirty volume written.
-			cl := &commitStats.Latency
-			fields = append(fields, "cPrep", cl.Preparation, "cGc", cl.GCWallClock, "cAudit", cl.Audit,
-				"cWrite", cl.Write, "cSync", cl.Sync, "cEnd", cl.Ending, "cWhole", cl.Whole,
-				"dirtyKB", commitStats.DirtyBytes>>10)
-		}
-		if job != nil {
-			// The QMDB rows the hand-off captured, by kind.
-			ent, del, twig, leaf, other := job.flush.counts()
-			fields = append(fields, "qEnt", ent, "qDel", del, "qTwig", twig, "qLeaf", leaf, "qOther", other)
-		}
-		if dPrep > 0 {
-			fields = append(fields, "prep", dPrep, "prepWait", dPrepWait+dPrepWaitTxn)
-			if prepEarly {
-				fields = append(fields, "prepEarly", 1, "prepLead", dPrepLead)
-				if lagWriteEarlyPrepDelay {
-					// Cumulative: early preparations started by the
-					// child's launch (the rest at the hand-off).
-					fields = append(fields, "prepDelay", 1, "prepByChild", lagEarlyPrepDelayed.Load())
+		// One compact, greppable line per written block. `commit` is the derived
+		// aggregate commit cost — see the timing block above. Demoted to Debug
+		// for sub-5ms writes so a bulk catch-up import (thousands of blocks/s)
+		// cannot flood the log; every block on a live 3s chain clears that floor.
+		//
+		// role=leader is the isolated-seal replay path (this node sealed the block,
+		// so root2 re-runs the dirty set on the live tree); role=import is every
+		// other write — a follower importing a proposal, and any non-QMDB chain,
+		// where root2 is 0 because the root was computed on the live tree already.
+		{
+			role := "import"
+			if isolatedQMDBSeal {
+				role = "leader"
+			}
+			dTotal := time.Since(tUpdateStart)
+			dBegin := tClosureStart.Sub(tUpdateStart) - dPrepWait
+			dCommit := dUpdate - dPrepWait - dBegin - dInClosure
+			commitLat := commitStats
+			if sh := w.shared; sh != nil {
+				// Two blocks, one commit: it is reported once, on the second
+				// block's line; the first one's says zero (not nothing, so a
+				// mean over the lines is a mean per block). total is each
+				// block's own time on the writer: the first's ends where the
+				// second's begins.
+				if sh.isSecond() {
+					dCommit, commitLat = sh.commit, sh.stats
+				} else {
+					dCommit, commitLat = 0, mdbx.CommitStats{OK: sh.stats.OK}
+					dTotal = sh.secondAt.Sub(tUpdateStart)
 				}
 			}
-			if ph := prepared.Phases(); ph.Commit > 0 {
-				fields = append(fields, "prepLoad", ph.Load, "prepMark", ph.Mark,
-					"prepCommit", ph.Commit, "prepReset", ph.Reset, "prepEncode", ph.Encode,
-					"prepMerge", ph.Merge, "prepTail", ph.Tail, "prepPending", ph.Pending, "prepLoaded", ph.Loaded)
+			fields := []interface{}{
+				"n", blockNumber.Uint64(), "role", role, "txs", len(blk.Transactions()),
+				"begin", dBegin, "receipts", dReceipts, "block", dBlock, "ce", dEvidence,
+				"state", dState, "chgset", dChangeset,
+				// chgset's three parts, so the phase can be attacked by name.
+				"chgTrunc", dChgTruncate, "chgSets", dChgSets, "chgHist", dChgHistory,
+				"root2", dRoot2,
+				"qflush", dQMDBFlush, "qmeta", dQMDBMeta, "snap", dSnapshot,
+				"commit", dCommit, "post", dPost, "total", dTotal,
+				"tMs", time.Now().UnixMilli(),
 			}
-		}
-		if future.matches(blk.Hash(), receipts) {
-			resUs, rowUs := future.timings()
-			fields = append(fields, "resFutUs", resUs, "rowFutUs", rowUs)
-		}
-		if dFrames > 0 {
-			fields = append(fields, "frames", dFrames, "framesWait", dFramesWait)
-			if framesW != nil {
-				fields = append(fields, "framesStartTMs", framesW.startTMs, "framesEndTMs", framesW.endTMs, "framesEarly", framesW.early)
-				// The frame log write's split: the wait for the log's mutex,
-				// the append with its data sync, the index update, and the
-				// segment roll this write did; frameLogRollUs is the last
-				// roll's time under the mutex.
-				ft := &framesW.times
-				rollUs, _, _ := rawdb.FrameLogRollStats()
-				fields = append(fields, "framesLockUs", ft.LockWait.Microseconds(), "framesIoUs", ft.IO.Microseconds(),
-					"framesIdxUs", ft.Index.Microseconds(), "framesRollUs", ft.Roll.Microseconds(), "frameLogRollUs", rollUs)
-				// r94a finer split: record build (CRC + copy), append vs
-				// data sync, the index's begin (frame store write lock),
-				// puts and commit, the whole call and the goroutine's own
-				// duration (framesTookUs - framesWholeUs = before the call).
-				fields = append(fields, "framesEncUs", ft.Encode.Microseconds(), "framesWriteUs", ft.Write.Microseconds(),
-					"framesSyncUs", ft.Sync.Microseconds(), "framesIdxBeginUs", ft.IdxBegin.Microseconds(),
-					"framesIdxPutUs", ft.IdxPut.Microseconds(), "framesIdxCommitUs", ft.IdxCommit.Microseconds(),
-					"framesWholeUs", ft.Whole.Microseconds(), "framesTookUs", framesW.took.Microseconds(), "framesKB", ft.Bytes>>10)
-				if ft.IdxPruned > 0 {
-					// N42_FRAME_INDEX_FLAT: dropped-segment rows deleted.
-					fields = append(fields, "framesIdxPruneUs", ft.IdxPrune.Microseconds(), "framesIdxPruned", ft.IdxPruned)
+			if txnEarly {
+				fields = append(fields, "txnEarly", 1, "prepWaitTxn", dPrepWaitTxn)
+			}
+			if job != nil && lagWritePair {
+				fields = append(fields, w.shared.logFields()...)
+			}
+			if commitLat.OK {
+				// The commit's own split (libmdbx): preparation, GC update,
+				// audit, page write, sync, ending, and the dirty volume written.
+				cl := &commitLat.Latency
+				fields = append(fields, "cPrep", cl.Preparation, "cGc", cl.GCWallClock, "cAudit", cl.Audit,
+					"cWrite", cl.Write, "cSync", cl.Sync, "cEnd", cl.Ending, "cWhole", cl.Whole,
+					"dirtyKB", commitLat.DirtyBytes>>10)
+			}
+			if job != nil {
+				// The QMDB rows the hand-off captured, by kind.
+				ent, del, twig, leaf, other := job.flush.counts()
+				fields = append(fields, "qEnt", ent, "qDel", del, "qTwig", twig, "qLeaf", leaf, "qOther", other)
+			}
+			if dPrep > 0 {
+				fields = append(fields, "prep", dPrep, "prepWait", dPrepWait+dPrepWaitTxn)
+				if prepEarly {
+					fields = append(fields, "prepEarly", 1, "prepLead", dPrepLead)
+					if lagWriteEarlyPrepDelay {
+						// Cumulative: early preparations started by the
+						// child's launch (the rest at the hand-off).
+						fields = append(fields, "prepDelay", 1, "prepByChild", lagEarlyPrepDelayed.Load())
+					}
+				}
+				if ph := prepared.Phases(); ph.Commit > 0 {
+					fields = append(fields, "prepLoad", ph.Load, "prepMark", ph.Mark,
+						"prepCommit", ph.Commit, "prepReset", ph.Reset, "prepEncode", ph.Encode,
+						"prepMerge", ph.Merge, "prepTail", ph.Tail, "prepPending", ph.Pending, "prepLoaded", ph.Loaded)
 				}
 			}
-		}
-		if job != nil {
-			// The QMDB flush's wait for the hand-off's capture, whether the
-			// state preparation still ran beside it, and (QFLUSH_READY)
-			// whether it ran before the state rows.
-			fields = append(fields, "qCapWaitUs", job.qCapWait.Microseconds(), "qPrepBusy", job.qPrepBusy)
-			if job.capture != nil {
-				fields = append(fields, "qCapTookUs", job.capture.Took().Microseconds())
-				// r96 stage 0: the capture's split. Eviction of the previous
-				// window (whole, fold, twig walk; twigs visited / evicted),
-				// history settle, root, entry rows, dead rows, the flush's
-				// twig walk, twig meta rows, leaf blobs; the forest size, the
-				// twigs the walk visited and the twig rows written; the walk
-				// kind (0 full scan, 1 changed-twig set, 2 check).
-				cs := job.capture.Stats()
-				fs := &cs.Flush
-				fields = append(fields,
-					"qcEvUs", cs.Evict.Microseconds(), "qcEvFoldUs", cs.EvictTwig.Fold.Microseconds(),
-					"qcEvWalkUs", cs.EvictTwig.Walk.Microseconds(), "qcEvVisit", cs.EvictTwig.Visited,
-					"qcEvicted", cs.EvictTwig.Evicted, "qcHistUs", cs.Hist.Microseconds(),
-					"qcRootUs", fs.Root.Microseconds(), "qcEntUs", fs.Entries.Microseconds(),
-					"qcDeadUs", fs.Dead.Microseconds(), "qcWalkUs", fs.TwigWalk.Microseconds(),
-					"qcTwigUs", fs.TwigRows.Microseconds(), "qcLeafUs", fs.Leaf.Microseconds(),
-					"qcMetaUs", fs.Meta.Microseconds(), "qcTwigs", fs.TwigsForest,
-					"qcVisit", fs.TwigsVisited, "qcTwigRows", fs.TwigRowsN, "qcLeafRows", fs.LeafRowsN,
-					"qcWalkMode", fs.SetMode)
+			if future.matches(blk.Hash(), receipts) {
+				resUs, rowUs := future.timings()
+				fields = append(fields, "resFutUs", resUs, "rowFutUs", rowUs)
 			}
-			// The writer's queue at the hand-off: whether the previous write
-			// was still running when the hand-off began, and how many blocks
-			// were waiting in the lag import queue.
-			fields = append(fields, "qHandBusy", job.handBusy, "qHandQueued", job.handQueued)
-			if txnEarly && lagWriteQFlushReady {
-				fields = append(fields, "qFirst", job.qFirst)
+			if dFrames > 0 {
+				fields = append(fields, "frames", dFrames, "framesWait", dFramesWait)
+				if framesW != nil {
+					fields = append(fields, "framesStartTMs", framesW.startTMs, "framesEndTMs", framesW.endTMs, "framesEarly", framesW.early)
+					// The frame log write's split: the wait for the log's mutex,
+					// the append with its data sync, the index update, and the
+					// segment roll this write did; frameLogRollUs is the last
+					// roll's time under the mutex.
+					ft := &framesW.times
+					rollUs, _, _ := rawdb.FrameLogRollStats()
+					fields = append(fields, "framesLockUs", ft.LockWait.Microseconds(), "framesIoUs", ft.IO.Microseconds(),
+						"framesIdxUs", ft.Index.Microseconds(), "framesRollUs", ft.Roll.Microseconds(), "frameLogRollUs", rollUs)
+					// r94a finer split: record build (CRC + copy), append vs
+					// data sync, the index's begin (frame store write lock),
+					// puts and commit, the whole call and the goroutine's own
+					// duration (framesTookUs - framesWholeUs = before the call).
+					fields = append(fields, "framesEncUs", ft.Encode.Microseconds(), "framesWriteUs", ft.Write.Microseconds(),
+						"framesSyncUs", ft.Sync.Microseconds(), "framesIdxBeginUs", ft.IdxBegin.Microseconds(),
+						"framesIdxPutUs", ft.IdxPut.Microseconds(), "framesIdxCommitUs", ft.IdxCommit.Microseconds(),
+						"framesWholeUs", ft.Whole.Microseconds(), "framesTookUs", framesW.took.Microseconds(), "framesKB", ft.Bytes>>10)
+					if ft.IdxPruned > 0 {
+						// N42_FRAME_INDEX_FLAT: dropped-segment rows deleted.
+						fields = append(fields, "framesIdxPruneUs", ft.IdxPrune.Microseconds(), "framesIdxPruned", ft.IdxPruned)
+					}
+				}
 			}
-			if job.canonOpened {
-				fields = append(fields, "canonFolded", nCanonFolded, "canonFoldUs", dCanonFold.Microseconds())
+			if job != nil {
+				// The QMDB flush's wait for the hand-off's capture, whether the
+				// state preparation still ran beside it, and (QFLUSH_READY)
+				// whether it ran before the state rows.
+				fields = append(fields, "qCapWaitUs", job.qCapWait.Microseconds(), "qPrepBusy", job.qPrepBusy)
+				if job.capture != nil {
+					fields = append(fields, "qCapTookUs", job.capture.Took().Microseconds())
+					// r96 stage 0: the capture's split. Eviction of the previous
+					// window (whole, fold, twig walk; twigs visited / evicted),
+					// history settle, root, entry rows, dead rows, the flush's
+					// twig walk, twig meta rows, leaf blobs; the forest size, the
+					// twigs the walk visited and the twig rows written; the walk
+					// kind (0 full scan, 1 changed-twig set, 2 check).
+					cs := job.capture.Stats()
+					fs := &cs.Flush
+					fields = append(fields,
+						"qcEvUs", cs.Evict.Microseconds(), "qcEvFoldUs", cs.EvictTwig.Fold.Microseconds(),
+						"qcEvWalkUs", cs.EvictTwig.Walk.Microseconds(), "qcEvVisit", cs.EvictTwig.Visited,
+						"qcEvicted", cs.EvictTwig.Evicted, "qcHistUs", cs.Hist.Microseconds(),
+						"qcRootUs", fs.Root.Microseconds(), "qcEntUs", fs.Entries.Microseconds(),
+						"qcDeadUs", fs.Dead.Microseconds(), "qcWalkUs", fs.TwigWalk.Microseconds(),
+						"qcTwigUs", fs.TwigRows.Microseconds(), "qcLeafUs", fs.Leaf.Microseconds(),
+						"qcMetaUs", fs.Meta.Microseconds(), "qcTwigs", fs.TwigsForest,
+						"qcVisit", fs.TwigsVisited, "qcTwigRows", fs.TwigRowsN, "qcLeafRows", fs.LeafRowsN,
+						"qcWalkMode", fs.SetMode)
+				}
+				// The writer's queue at the hand-off: whether the previous write
+				// was still running when the hand-off began, and how many blocks
+				// were waiting in the lag import queue.
+				fields = append(fields, "qHandBusy", job.handBusy, "qHandQueued", job.handQueued)
+				if txnEarly && lagWriteQFlushReady {
+					fields = append(fields, "qFirst", job.qFirst)
+				}
+				if job.canonOpened {
+					fields = append(fields, "canonFolded", nCanonFolded, "canonFoldUs", dCanonFold.Microseconds())
+				}
 			}
-		}
-		if dBeginWait >= time.Millisecond && (beginBehind != "" || beginHolder != "") {
-			fields = append(fields, "beginBehind", beginBehind, "beginWait", dBeginWait, "beginHolder", beginHolder)
-		}
-		if traceNativeCommit {
-			// Join native stage timings to this exact block and write transaction.
-			fields = append(fields, "mdbxTxID", writeTxID, "hash", blk.Hash().Hex())
-		}
-		if earlyWriteback {
-			fields = append(fields, "earlyWriteback", dEarlyWriteback, "earlyWritebackRequests", earlyWritebackRequests)
-		}
-		// Distinct accounts and slots the block changed. The commit cost is set
-		// by this COUNT, not by the byte volume: every account update is keyed
-		// by address, so each one can land on its own B-tree leaf and each of
-		// those pages is written out. 85 MB of device writes per block divided
-		// by this is the amplification per changed account.
-		if nAccts > 0 || nSlots > 0 {
-			fields = append(fields, "accts", nAccts, "slots", nSlots)
-		}
-		if fn := blockWritePhasesHook; fn != nil {
-			fn(blockNumber.Uint64(), blockWritePhases{
-				Begin: dBegin, Receipts: dReceipts, Block: dBlock, Evidence: dEvidence,
-				State: dState, ChgTruncate: dChgTruncate, ChgSets: dChgSets, ChgHistory: dChgHistory,
-				Root2: dRoot2, QMDBFlush: dQMDBFlush, QMDBMeta: dQMDBMeta, Snapshot: dSnapshot,
-				Commit: dCommit, Post: dPost, Total: dTotal, Prep: dPrep, PrepWait: dPrepWait + dPrepWaitTxn, PrepFast: prepFast,
-				PrepWaitTxn: dPrepWaitTxn, TxnEarly: txnEarly,
-				PrepEarly: prepEarly, PrepLead: dPrepLead, Frames: dFrames, FramesWait: dFramesWait,
-				PrepSharded: prepared != nil && prepared.Phases().Commit > 0,
-			})
-		}
-		if dTotal >= slowBlockThreshold {
-			log.Info("blockwrite phases", fields...)
-		} else {
-			log.Debug("blockwrite phases", fields...)
-		}
-	}
-
-	// Refresh the JMT backing store's RO transaction so it sees the just-committed nodes.
-	if bc.jmtStoreRefresh != nil {
-		bc.jmtStoreRefresh()
-	}
-
-	if externTd != nil {
-		bc.tdCache.Add(blk.Hash(), externTd)
-	}
-
-	// For leader-driven consensus (HotStuff) the canonical table, the head
-	// pointers and the in-memory head advance ONLY via CommitToCanonical — the
-	// QC commit is the single canonicalization authority. The height-first
-	// fork-choice below must not run AT ALL for these chains: bc.reorg rewrites
-	// canonical ancestor rows and HeadBlockHash via writeHeadBlock and truncates
-	// the rows above the fork, so running it for every speculative import on a
-	// sibling branch races the commit path — the canonical table goes through
-	// non-linked intermediate shapes that the by-number range server feeds to
-	// catching-up peers (wedging them; observed live at 13014242), and a
-	// HeadBlockHash left on an uncommitted branch poisons both the committed-
-	// height floor in unwindForReimport and the startup canonical repair.
-	if bc.canonicalByCommitOnly() {
-		if _, ok := bc.futureBlocks.Get(blk.Hash()); ok {
-			bc.futureBlocks.Remove(blk.Hash())
-		}
-		return SideStatTy, nil
-	}
-
-	reorg, err := bc.forker.ReorgNeeded(bc.CurrentBlock().Header(), blk.Header())
-	if err != nil {
-		return NonStatTy, err
-	}
-
-	if reorg {
-		if blk.ParentHash() != bc.CurrentBlock().Hash() {
-			if err := bc.reorg(nil, bc.CurrentBlock(), blk); err != nil {
-				return NonStatTy, err
+			if dBeginWait >= time.Millisecond && (beginBehind != "" || beginHolder != "") {
+				fields = append(fields, "beginBehind", beginBehind, "beginWait", dBeginWait, "beginHolder", beginHolder)
+			}
+			if traceNativeCommit {
+				// Join native stage timings to this exact block and write transaction.
+				fields = append(fields, "mdbxTxID", writeTxID, "hash", blk.Hash().Hex())
+			}
+			if earlyWriteback {
+				fields = append(fields, "earlyWriteback", dEarlyWriteback, "earlyWritebackRequests", earlyWritebackRequests)
+			}
+			// Distinct accounts and slots the block changed. The commit cost is set
+			// by this COUNT, not by the byte volume: every account update is keyed
+			// by address, so each one can land on its own B-tree leaf and each of
+			// those pages is written out. 85 MB of device writes per block divided
+			// by this is the amplification per changed account.
+			if nAccts > 0 || nSlots > 0 {
+				fields = append(fields, "accts", nAccts, "slots", nSlots)
+			}
+			if fn := blockWritePhasesHook; fn != nil {
+				fn(blockNumber.Uint64(), blockWritePhases{
+					Begin: dBegin, Receipts: dReceipts, Block: dBlock, Evidence: dEvidence,
+					State: dState, ChgTruncate: dChgTruncate, ChgSets: dChgSets, ChgHistory: dChgHistory,
+					Root2: dRoot2, QMDBFlush: dQMDBFlush, QMDBMeta: dQMDBMeta, Snapshot: dSnapshot,
+					Commit: dCommit, Post: dPost, Total: dTotal, Prep: dPrep, PrepWait: dPrepWait + dPrepWaitTxn, PrepFast: prepFast,
+					PrepWaitTxn: dPrepWaitTxn, TxnEarly: txnEarly,
+					PrepEarly: prepEarly, PrepLead: dPrepLead, Frames: dFrames, FramesWait: dFramesWait,
+					PrepSharded: prepared != nil && prepared.Phases().Commit > 0,
+					PairPos:     w.shared.pos(),
+				})
+			}
+			if dTotal >= slowBlockThreshold {
+				log.Info("blockwrite phases", fields...)
+			} else {
+				log.Debug("blockwrite phases", fields...)
 			}
 		}
-		status = CanonStatTy
-	} else {
-		status = SideStatTy
-	}
 
-	if status == CanonStatTy {
-		if err := bc.writeHeadBlock(nil, blk); err != nil {
-			log.Errorf("failed to save latest blocks, err: %v", err)
+		// Refresh the JMT backing store's RO transaction so it sees the just-committed nodes.
+		if bc.jmtStoreRefresh != nil {
+			bc.jmtStoreRefresh()
+		}
+
+		if externTd != nil {
+			bc.tdCache.Add(blk.Hash(), externTd)
+		}
+
+		// For leader-driven consensus (HotStuff) the canonical table, the head
+		// pointers and the in-memory head advance ONLY via CommitToCanonical — the
+		// QC commit is the single canonicalization authority. The height-first
+		// fork-choice below must not run AT ALL for these chains: bc.reorg rewrites
+		// canonical ancestor rows and HeadBlockHash via writeHeadBlock and truncates
+		// the rows above the fork, so running it for every speculative import on a
+		// sibling branch races the commit path — the canonical table goes through
+		// non-linked intermediate shapes that the by-number range server feeds to
+		// catching-up peers (wedging them; observed live at 13014242), and a
+		// HeadBlockHash left on an uncommitted branch poisons both the committed-
+		// height floor in unwindForReimport and the startup canonical repair.
+		if bc.canonicalByCommitOnly() {
+			if _, ok := bc.futureBlocks.Get(blk.Hash()); ok {
+				bc.futureBlocks.Remove(blk.Hash())
+			}
+			return SideStatTy, nil
+		}
+
+		reorg, err := bc.forker.ReorgNeeded(bc.CurrentBlock().Header(), blk.Header())
+		if err != nil {
 			return NonStatTy, err
 		}
 
-		// Notify ExEx extensions about the committed block.
-		if bc.exexManager != nil {
-			bc.exexManager.Notify(&exex.ExExNotification{
-				Type:     exex.NotificationCommit,
-				Block:    blk,
-				Receipts: receipts,
-				Hash:     blk.Hash(),
-				Number:   blockNumber.Uint64(),
-			})
+		if reorg {
+			if blk.ParentHash() != bc.CurrentBlock().Hash() {
+				if err := bc.reorg(nil, bc.CurrentBlock(), blk); err != nil {
+					return NonStatTy, err
+				}
+			}
+			status = CanonStatTy
+		} else {
+			status = SideStatTy
 		}
-		bc.framesCommitted(concreteBlock)
-		bc.notifyBlockCommitted(blockNumber.Uint64())
-	}
 
-	if _, ok := bc.futureBlocks.Get(blk.Hash()); ok {
-		bc.futureBlocks.Remove(blk.Hash())
+		if status == CanonStatTy {
+			if err := bc.writeHeadBlock(nil, blk); err != nil {
+				log.Errorf("failed to save latest blocks, err: %v", err)
+				return NonStatTy, err
+			}
+
+			// Notify ExEx extensions about the committed block.
+			if bc.exexManager != nil {
+				bc.exexManager.Notify(&exex.ExExNotification{
+					Type:     exex.NotificationCommit,
+					Block:    blk,
+					Receipts: receipts,
+					Hash:     blk.Hash(),
+					Number:   blockNumber.Uint64(),
+				})
+			}
+			bc.framesCommitted(concreteBlock)
+			bc.notifyBlockCommitted(blockNumber.Uint64())
+		}
+
+		if _, ok := bc.futureBlocks.Get(blk.Hash()); ok {
+			bc.futureBlocks.Remove(blk.Hash())
+		}
+		return status, nil
 	}
-	return status, nil
+	return w, nil
 }
 
 // writeConsensusEvidence writes blk's BLS committee evidence (nothing

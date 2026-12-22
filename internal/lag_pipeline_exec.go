@@ -772,6 +772,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	if a.es != nil {
 		pendOf = a.es.belowParent
 	}
+	var pairPost *state.PostState
 	if j := bc.lagWritePending(pendOf); j != nil {
 		// The grandparent's write is in flight (lag_writer.go): the store
 		// does not hold it yet, its post-state does. Checked before the
@@ -780,6 +781,11 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 			layers = append(layers, j.post)
 		} else {
 			<-j.done
+		}
+		if pairPost = j.pairPost(); pairPost != nil {
+			// So is the write of the block below it, in the same
+			// transaction (N42_LAG_WRITE_PAIR).
+			layers = append(layers, pairPost)
 		}
 	}
 	// The block's preparation, and with it the base prefill its tree reads
@@ -836,6 +842,10 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 			}
 		} else {
 			layers = bc.lagPipe.aheadBaseLayers(ab, par, layers)
+			if pairPost != nil && layers[len(layers)-1] != pairPost {
+				// The prefill's own layers may end above that block.
+				layers = append(layers, pairPost)
+			}
 			a.pf = ab.pf
 		}
 	}

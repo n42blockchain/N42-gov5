@@ -97,7 +97,7 @@ func (bc *BlockChain) pendingExecutedResult(hash types.Hash) (rawdb.ExecutedResu
 // N42_LAG_GATE_APPLIED says (the E=1 executor serves it, e1.go).
 func (bc *BlockChain) inflightExecutedResult(hash types.Hash) (rawdb.ExecutedResult, bool) {
 	j := bc.lagWritePending(hash)
-	if j == nil || !j.execRootOK || j.hdr == nil || bc.chainConfig == nil || !bc.chainConfig.IsDeferredExecution(j.hdr.Time) {
+	if j == nil || j.hidden || !j.execRootOK || j.hdr == nil || bc.chainConfig == nil || !bc.chainConfig.IsDeferredExecution(j.hdr.Time) {
 		return rawdb.ExecutedResult{}, false
 	}
 	f := j.future
@@ -185,6 +185,10 @@ type lagEarlyResult struct {
 	hash   types.Hash
 	root   types.Hash
 	future *receiptsResultFuture
+	// after: the pair in flight when the block was validated
+	// (N42_LAG_WRITE_PAIR): the result is out only once it is durable, the
+	// state the import used to start from. nil: at once.
+	after *lagWriteJob
 	// gone closes once the result is withdrawn.
 	gone chan struct{}
 	once sync.Once
@@ -196,6 +200,9 @@ func (e *lagEarlyResult) result() (rawdb.ExecutedResult, bool) {
 	select {
 	case <-e.future.done:
 	default:
+		return rawdb.ExecutedResult{}, false
+	}
+	if e.after != nil && !e.after.durable() {
 		return rawdb.ExecutedResult{}, false
 	}
 	r := e.future.result
@@ -226,7 +233,7 @@ func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.
 	if !ok {
 		return nil
 	}
-	e := &lagEarlyResult{hash: hash, root: root, future: f, gone: make(chan struct{})}
+	e := &lagEarlyResult{hash: hash, root: root, future: f, gone: make(chan struct{}), after: bc.lagPairInFlight()}
 	bc.lagWrite.early.Store(e)
 	lagResultsEarly.Add(1)
 	fn := bc.lagExec.resultHook.Load()
@@ -239,6 +246,16 @@ func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.
 		case <-f.done:
 		case <-e.gone:
 			return
+		}
+		if e.after != nil {
+			select {
+			case <-e.after.done:
+				if e.after.err != nil {
+					return
+				}
+			case <-e.gone:
+				return
+			}
 		}
 		if test != nil {
 			if r, ok := e.result(); ok {
