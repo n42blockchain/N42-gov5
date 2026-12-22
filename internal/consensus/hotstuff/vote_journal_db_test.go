@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"math/rand"
 	"sort"
@@ -61,15 +62,17 @@ func vjSave(t *testing.T, db kv.RwDB, st *ConsensusState) {
 
 // TestVoteJournalSeparateStore: with a journal store set, JournalVote writes
 // there and not to the chain database, and recovery merges the journal's
-// newer vote commitments into the chain record.
+// newer vote commitments into the chain record. The journalled record carries
+// the lock its commit vote was cast under, as every engine snapshot does.
 func TestVoteJournalSeparateStore(t *testing.T) {
-	s, _, _, _ := hsTNewNotifyService(t)
+	s, setup, _, _ := hsTNewNotifyService(t)
 	jdb := openTestVoteJournal(t)
 	s.SetVoteJournalDB(jdb)
 
 	vjSave(t, s.db, &ConsensusState{View: 10, LastVotedView: 10, LastVotedHash: types.Hash{0x0a}})
 	if err := s.JournalVote(&ConsensusState{View: 12, LastVotedView: 12, LastVotedHash: types.Hash{0x0c},
-		LastCommitVotedView: 11, LastCommitVotedHash: types.Hash{0x0b}}); err != nil {
+		LastCommitVotedView: 11, LastCommitVotedHash: types.Hash{0x0b},
+		LockedQC: *buildPaperTestQC(t, setup, 11, types.Hash{0x0b})}); err != nil {
 		t.Fatal(err)
 	}
 	if got := vjLoad(t, s.db); got.LastVotedView != 10 {
@@ -85,6 +88,19 @@ func TestVoteJournalSeparateStore(t *testing.T) {
 	view, hash, cview, chash := ce.roundState.VoteCommitments()
 	if view != 12 || hash != (types.Hash{0x0c}) || cview != 11 || chash != (types.Hash{0x0b}) {
 		t.Fatalf("restored commitments %d %x %d %x, want the journal's 12/0c 11/0b", view, hash[:1], cview, chash[:1])
+	}
+}
+
+// TestVoteJournalUnderLockGuard: the start-time lock guard sees the journal's
+// commit vote, so a journalled commit vote without its lock refuses the start.
+func TestVoteJournalUnderLockGuard(t *testing.T) {
+	s, _, _, _ := hsTNewNotifyService(t)
+	jdb := openTestVoteJournal(t)
+	s.SetVoteJournalDB(jdb)
+	vjSave(t, s.db, &ConsensusState{View: 10, LastVotedView: 10, LastVotedHash: types.Hash{0x0a}})
+	vjSave(t, jdb, &ConsensusState{View: 12, LastCommitVotedView: 11, LastCommitVotedHash: types.Hash{0x0b}})
+	if err := s.recoverState(); !errors.Is(err, ErrRestoreLockBelowCommitVote) {
+		t.Fatalf("recoverState = %v, want ErrRestoreLockBelowCommitVote", err)
 	}
 }
 
