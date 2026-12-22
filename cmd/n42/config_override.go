@@ -54,6 +54,10 @@ var guardedSettings = []guardedSetting{
 		value: func(c *conf.Config) string { return c.NodeCfg.DataDir }, canon: canonPath,
 	},
 	{
+		key: "node.key_store_dir", flags: []string{"keystore"},
+		value: func(c *conf.Config) string { return c.NodeCfg.KeyStoreDir }, canon: canonPath,
+	},
+	{
 		key: "node.chain", flags: []string{"chain"}, presets: []string{"testnet", "dev", "ethdev"},
 		value: func(c *conf.Config) string { return c.NodeCfg.Chain }, canon: canonChain,
 	},

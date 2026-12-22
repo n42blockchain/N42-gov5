@@ -76,6 +76,10 @@ func TestConfigFileMustNotOverrideExplicitFlag(t *testing.T) {
 			[]string{`"/a"`, `node.data_dir "/b"`}},
 		{"chain and profile", "node:\n  chain: testnet\n  profile: eth\n", []string{"--chain", "private", "--profile", "n42"},
 			[]string{`"private"`, `node.chain "testnet"`, `"n42"`, `node.profile "eth"`}},
+		{"keystore", "node:\n  key_store_dir: /b\n", []string{"--keystore", "/a"},
+			[]string{`--keystore gives "/a"`, `node.key_store_dir "/b"`}},
+		{"keystore dropped", "node:\n  key_store_dir: \"\"\n", []string{"--account.keystore", "/a"},
+			[]string{`--keystore gives "/a"`, `node.key_store_dir ""`}},
 		{"mine alias", "node:\n  miner: false\n", []string{"--mine"},
 			[]string{`--mine gives "true"`, `node.miner "false"`}},
 		{"etherbase alias", "miner:\n  etherbase: \"0x02\"\n", []string{"--etherbase", "0x01"},
@@ -140,6 +144,7 @@ func TestConfigFileSameValueOtherSpelling(t *testing.T) {
 		args       []string
 	}{
 		{"relative datadir", "node:\n  data_dir: " + filepath.Join(wd, "d") + "\n", []string{"--data.dir", "./d"}},
+		{"relative keystore", "node:\n  key_store_dir: k/\n", []string{"--keystore", filepath.Join(wd, "k")}},
 		{"address without 0x", "miner:\n  etherbase: \"" + strings.ToUpper(addr) + "\"\n", []string{"--engine.etherbase", "0x" + addr}},
 		{"profile alias", "node:\n  profile: ethereum\n", []string{"--profile", "eth"}},
 		{"chain case", "node:\n  chain: Private\n", []string{"--chain", "private"}},
