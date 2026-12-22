@@ -203,6 +203,10 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 			return err
 		}
 		st.setEmptyCounts(empties)
+		if err := checkRetainedEmpty(st.RetainedEmpty); err != nil {
+			_ = out.Close()
+			return err
+		}
 		if err := closeSynced(out, buffered); err != nil {
 			return err
 		}
@@ -293,6 +297,10 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	started := time.Now()
 	st, err := ReadStagedState(stage)
 	if err != nil {
+		return nil, err
+	}
+	// A stage written before StageState refused these.
+	if err := checkRetainedEmpty(st.RetainedEmpty); err != nil {
 		return nil, err
 	}
 	headerRLP, err := os.ReadFile(filepath.Join(stage, FileHeader))

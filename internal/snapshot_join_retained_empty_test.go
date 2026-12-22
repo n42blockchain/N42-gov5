@@ -28,7 +28,8 @@ import (
 // TestSnapshotJoinRetainedEmptyLeaf exports a chain whose QMDB tree holds
 // empty-account leaves and imports the bundle on the default index. A leaf with
 // a plain Account row is imported; a bundle with a leaf whose row is gone
-// (retained: no state.jsonl row) is refused. No profile-1 block writes either (see
+// (retained: no state.jsonl row) is refused, and the exporter does not write
+// one: it fails before the stage is complete. No profile-1 block writes either (see
 // TestSnapshotJoinEmptyCountsEndToEnd), so they are put into the source state
 // after block 1; header(2).Root and every later root commit to them.
 func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
@@ -44,20 +45,26 @@ func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := newP1SourceChain(t)
-			m := exportAtPivot3(t, f, tc.addrs, withRow)
+			m, stage, err := exportAtPivot3(t, f, tc.addrs, withRow)
+			if tc.wantRe != 0 {
+				want := fmt.Sprintf("%d empty-account leaves of the QMDB tree have no plain account row", tc.wantRe)
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("export: got %v, want an error with %q", err, want)
+				}
+				if _, err := os.Stat(filepath.Join(stage, snapshotjoin.FileStage)); !os.IsNotExist(err) {
+					t.Fatalf("the refused export completed its stage: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("export the state: %v", err)
+			}
 			if m.EmptyAccounts != tc.wantEmpty || m.RetainedEmpty != tc.wantRe {
 				t.Fatalf("manifest: %d empty rows, %d retained; want %d, %d", m.EmptyAccounts, m.RetainedEmpty, tc.wantEmpty, tc.wantRe)
 			}
 
 			joiner := openP1DB(t, filepath.Join(t.TempDir(), "joiner"))
 			res, err := f.importInto(t, joiner, f.bundle, nil)
-			if tc.wantRe != 0 {
-				want := fmt.Sprintf("%d of %d empty-account leaves have no row", tc.wantRe, tc.wantEmpty+tc.wantRe)
-				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "must not be used") {
-					t.Fatalf("got %v, want an error with %q", err, want)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("import of a valid bundle: %v", err)
 			}
@@ -83,7 +90,7 @@ func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
 				lines      []string
 			}{
 				{"missing account", "does not cover the QMDB tree", without("0xcc01")},
-				{"missing empty account", "1 of 1 empty-account leaves have no row", without("0xa2")},
+				{"missing empty account", "1 of 1 empty-account leaves have no row in state.jsonl: the bundle must not be used", without("0xa2")},
 				{"extra empty account", "is not authenticated by the QMDB root", append(append([]string{}, lines...), extra)},
 			} {
 				dir := copyBundle(t, f.bundle)
@@ -100,7 +107,8 @@ func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
 // exportAtPivot3 runs f's chain to block 3, exports it there and adds the
 // blocks that anchor it. The post-state of block 1 gains an empty-account leaf
 // for each of empties, and a plain Account row for withRow if it is one.
-func exportAtPivot3(t *testing.T, f *p1Fixture, empties []types.Address, withRow types.Address) *snapshotjoin.Manifest {
+// stageErr is the error of the state export; the chain then stays at block 3.
+func exportAtPivot3(t *testing.T, f *p1Fixture, empties []types.Address, withRow types.Address) (m *snapshotjoin.Manifest, stage string, stageErr error) {
 	t.Helper()
 	f.pivot = 3
 	other := types.Address{0xcc, 1}
@@ -143,13 +151,13 @@ func exportAtPivot3(t *testing.T, f *p1Fixture, empties []types.Address, withRow
 		step(i)
 	}
 	f.bundle = filepath.Join(t.TempDir(), "bundle")
-	stage := filepath.Join(t.TempDir(), "stage")
+	stage = filepath.Join(t.TempDir(), "stage")
 	if err := os.Mkdir(stage, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	opts := snapshotjoin.ExportOptions{ChainID: f.cfg.ChainID.Uint64(), Wait: time.Second, Poll: 20 * time.Millisecond}
 	if _, err := snapshotjoin.StageState(context.Background(), f.src.db, stage, opts); err != nil {
-		t.Fatalf("export the state: %v", err)
+		return nil, stage, err
 	}
 	for i := int(f.pivot); i < len(txs); i++ {
 		step(i)
@@ -158,7 +166,7 @@ func exportAtPivot3(t *testing.T, f *p1Fixture, empties []types.Address, withRow
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
-	return m
+	return m, stage, nil
 }
 
 // TestSnapshotJoinDuplicateSlotRefused: a slot listed a second time in another

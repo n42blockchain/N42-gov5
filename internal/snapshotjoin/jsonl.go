@@ -248,11 +248,12 @@ func Quantity(value []byte) string {
 	return "0x" + digits
 }
 
-// RetainedEmptyWarning is the line an export prints when QMDB retains live
-// empty-account leaves that have no row (empty when there are none).
-func RetainedEmptyWarning(retained uint64) string {
+// checkRetainedEmpty refuses a state whose QMDB tree retains live
+// empty-account leaves without a plain row. They get no state.jsonl row, so
+// every importer refuses the bundle: the export fails instead.
+func checkRetainedEmpty(retained uint64) error {
 	if retained == 0 {
-		return ""
+		return nil
 	}
-	return fmt.Sprintf("WARNING: %d retained empty account leaves have no state.jsonl row; clients may compute different roots when one is touched", retained)
+	return fmt.Errorf("%d empty-account leaves of the QMDB tree have no plain account row: no importer accepts a bundle of this state, export from a checked source", retained)
 }

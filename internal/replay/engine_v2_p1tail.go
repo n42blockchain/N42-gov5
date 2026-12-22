@@ -217,9 +217,6 @@ func (e *EngineV2) p1TailLog(dir string, m *snapshotjoin.Manifest, t *p1TailMark
 		"postStateRoot", m.PostStateRoot, "anchorBlock", m.AnchorNumber, "anchorView", m.AnchorQCView,
 		"anchorLow", m.AnchorLow, "accounts", m.Accounts, "storageSlots", m.StorageSlots, "liveLeaves", m.LiveLeaves, "emptyAccounts", m.EmptyAccounts, "emptyAccountsWithStorage", m.EmptyWithStorage, "retainedEmpty", m.RetainedEmpty,
 		"tailBlock", t.Tail, "tailHash", t.TailHash)
-	if w := snapshotjoin.RetainedEmptyWarning(m.RetainedEmpty); w != "" {
-		e.log.Warn(w)
-	}
 }
 
 // p1WriteTail appends the tail block pivot+1 to the target in its own write

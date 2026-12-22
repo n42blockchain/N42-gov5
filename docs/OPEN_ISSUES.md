@@ -159,7 +159,7 @@ empty". gov5 reads the plain table, so such an address reads as absent. A block 
 it empty makes gov5 emit a delete op, which removes the leaf. A client without that leaf emits nothing, and
 the two roots differ.
 Current pin data holds none: at the 14,700,568 bundle, rows + slots = qmdb_live_leaves with 0 empty rows.
-rs and 26 refuse an init with retained_empty > 0; the export on main prints the counters and a warning.
+rs and 26 refuse an init with retained_empty > 0; gov5's export prints the counters and, since 2026-12-22, fails when it is not 0.
 gov5's import refuses it too (2026-12-22): every empty-account leaf must have its state.jsonl row.
 
 Open (backlog): trace which code path could ever write an Initialised empty account that survives a block

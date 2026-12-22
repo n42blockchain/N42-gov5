@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -94,9 +96,8 @@ func TestExportCountsEmptyAccounts(t *testing.T) {
 	require.Equal(t, uint64(1), counts.AccountsWithStorage)
 	require.Equal(t, uint64(2), counts.Retained)
 	require.True(t, counts.Complete)
-	w := RetainedEmptyWarning(counts.Retained)
-	require.Contains(t, w, "clients may compute different roots when one is touched")
-	require.Empty(t, RetainedEmptyWarning(0))
+	require.ErrorContains(t, checkRetainedEmpty(counts.Retained), "2 empty-account leaves of the QMDB tree have no plain account row")
+	require.NoError(t, checkRetainedEmpty(0))
 }
 
 func TestManifestEmptyFields(t *testing.T) {
@@ -155,4 +156,18 @@ func TestEmptyCountsWiring(t *testing.T) {
 	raw, err = json.Marshal(&m)
 	require.NoError(t, err)
 	require.False(t, strings.Contains(string(raw), "empty_"), string(raw))
+}
+
+// A stage an older exporter completed with retained empty leaves is not
+// published either.
+func TestFinishBundleRefusesRetainedStage(t *testing.T) {
+	stage, dir := t.TempDir(), filepath.Join(t.TempDir(), "bundle")
+	raw, err := json.Marshal(&StagedState{EmptyCountsComplete: true, RetainedEmpty: 2})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(stage, FileStage), raw, 0o644))
+	_, err = FinishBundle(context.Background(), nil, stage, dir, ExportOptions{})
+	require.ErrorContains(t, err, "2 empty-account leaves of the QMDB tree have no plain account row")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
