@@ -110,6 +110,9 @@ func TestTailStaysBoundedUnderSteadyCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer segs.Close()
+	// The 8-bit fingerprint lets a newer segment claim a foreign hash now and
+	// then; confirm the candidate like the indexer does.
+	segs.SetVerifier(func(n uint64, h types.Hash) (uint64, bool) { return 123, h == boundedTestHash(n, 123) })
 	for _, n := range []uint64{1, 77, first - 1} {
 		got, err := segs.Lookup(nil, boundedTestHash(n, 123))
 		if err != nil || got == nil || *got != n {
