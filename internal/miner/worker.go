@@ -1052,6 +1052,9 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			bc.ForgetSealedHeader(blk.Hash())
 		}
+		if !pushedEarly && !proposedEarly {
+			w.forgetRefusedSeal(blk)
+		}
 		miningErrorsCounter.Inc()
 		return false
 	}
@@ -1328,6 +1331,22 @@ func (w *worker) firstSealedOnParent(parent types.Hash) block.IBlock {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.sealedOnParent[parent]
+}
+
+// forgetRefusedSeal drops a block whose write failed and which no peer has seen.
+// Left in place it would be pushed and proposed instead of the next block built
+// on this parent, and its result would be the base of builds on top of it.
+func (w *worker) forgetRefusedSeal(blk block.IBlock) {
+	hash, sealhash := blk.Hash(), w.engine.SealHash(blk.Header())
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.sealedOnParent[blk.ParentHash()]; ok && cur.Hash() == hash {
+		delete(w.sealedOnParent, blk.ParentHash())
+	}
+	delete(w.sealedByHash, hash)
+	delete(w.sealedPost, hash)
+	delete(w.sealedExec, hash)
+	delete(w.pendingTasks, sealhash)
 }
 
 // recordSealedOnParent records blk as the sole candidate for its parent (first
