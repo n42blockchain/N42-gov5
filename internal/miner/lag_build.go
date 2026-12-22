@@ -29,6 +29,7 @@ import (
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/consensus/misc"
+	"github.com/n42blockchain/N42/internal/txtailcap"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -183,9 +184,21 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 	maxFrames := frameBlockMaxFrames()
 	// Pool transactions against the latest executed state; the ones a local
 	// frame of an unexecuted block holds are left out.
-	ibs := state.New(state.NewPlainStateReader(tx))
-	local, own := w.fillLocalFrames(env, ibs, st, inFlight, budget, maxFrames)
-	gw := w.pickGatewayFrames(bc, tx, parent.Hash(), parent.Number.Uint64(), st, inFlight, own, budget-local.gas, maxFrames-len(local.hashes))
+	//
+	// N42_TXINDEX_TAIL_MAX_TX: while the unsealed transaction index is over
+	// its limit the block takes no frames. The leader still proposes (an
+	// ordinary empty block), so consensus keeps going, and the sealer works
+	// the tail down at its full rate; the frames stay in the store for later
+	// blocks. A smaller non-empty block would need an estimate of the
+	// sealer's rate to know it shrinks the tail at all.
+	var local, gw framePick
+	tailLimited := txtailcap.Limited()
+	if !tailLimited {
+		var own types.Address
+		ibs := state.New(state.NewPlainStateReader(tx))
+		local, own = w.fillLocalFrames(env, ibs, st, inFlight, budget, maxFrames)
+		gw = w.pickGatewayFrames(bc, tx, parent.Hash(), parent.Number.Uint64(), st, inFlight, own, budget-local.gas, maxFrames-len(local.hashes))
+	}
 	hashes := append(local.hashes, gw.hashes...)
 	raws := append(local.raws, gw.raws...)
 	if len(hashes) > 0 {
@@ -203,6 +216,9 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 	w.markLocalFramesInFlight(local.hashes, number)
 	heldN, heldFilled := countHeldBuild(gw)
 	ss := st.Stats()
+	if tailLimited {
+		log.Info("miner: lag build empty: txindex tail over its limit", "n", number)
+	}
 	log.Info("miner: lag build", "n", number, "parent", parent.Hash().Hex()[:12], "frames", len(hashes),
 		"localFrames", len(local.hashes), "txs", local.txs+gw.txs, "gasEst", local.gas+gw.gas,
 		"reports", number-uint64(block.DeferredDepthAt(number)), "fill", dFill, "total", time.Since(start),

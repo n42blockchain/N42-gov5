@@ -18,6 +18,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/frame/frametest"
 	"github.com/n42blockchain/N42/internal/frame/store"
+	"github.com/n42blockchain/N42/internal/txtailcap"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -176,5 +177,67 @@ func TestCommitWorkLaggedEmptyBlockIsOrdinary(t *testing.T) {
 	}
 	if tk.block.TxHash() != block.BodyTxRoot(body, tk.block.Time()) {
 		t.Fatal("tx root does not follow the body rule the verifier applies")
+	}
+}
+
+// TestCommitWorkLaggedTailLimited: with the unsealed transaction index over its
+// limit the leader still proposes, an ordinary empty block that leaves the
+// frames in the store; with the limit lifted the next build takes them.
+func TestCommitWorkLaggedTailLimited(t *testing.T) {
+	defer internal.SetFrameBlocksForTest(true)()
+	defer block.SetDeferredDepthForTest(2, 0)()
+	f := mnTNewChainFixture(t)
+	st, hashes := frameStoreOf(t, 4, 3)
+	f.Chain.SetFrameStore(st)
+	prevDeferred := block.DeferredExecutionTime
+	block.DeferredExecutionTime = 1
+	defer func() { block.DeferredExecutionTime = prevDeferred }()
+	w := mnTBareWorker(t, f, &mnTStubTxsPool{})
+	w.engine = lagTestEngine{}
+	w.coinbase = f.Coinbase
+	head := f.Chain.CurrentBlock().Hash()
+
+	build := func(limited bool) *block.Body {
+		t.Helper()
+		defer txtailcap.SetLimitedForTest(limited)()
+		if err := w.commitWork(nil, false, time.Now().Unix(), head, false, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case tk := <-w.taskCh:
+			return tk.block.Body().(*block.Body)
+		default:
+			t.Fatalf("limited %v: nothing proposed", limited)
+			return nil
+		}
+	}
+	if body := build(true); body.IsFrameBody() || len(body.FrameHashes) != 0 {
+		t.Fatalf("limited build took %d frames", len(body.FrameHashes))
+	}
+	if in := f.Chain.FramesInFlight(); in != nil && in(hashes[0]) {
+		t.Fatal("limited build marked a frame in flight")
+	}
+	if body := build(false); len(body.FrameHashes) != len(hashes) {
+		t.Fatalf("after the limit: %d frames, want %d", len(body.FrameHashes), len(hashes))
+	}
+}
+
+// TestImportProceedsWhileTailLimited: with the tail over its limit and nothing
+// sealing it, blocks still execute, import and become the head.
+func TestImportProceedsWhileTailLimited(t *testing.T) {
+	f := mnTNewChainFixture(t)
+	gate := txtailcap.New(1)
+	defer gate.Close()
+	gate.Observe(func() int { return 1 })
+	before := f.Chain.CurrentBlock().Number64().Uint64()
+	var last block.IBlock
+	for i := 0; i < 3; i++ {
+		last = f.mnTBuildAndInsert(t, []*transaction.Transaction{f.mnTSignedTransfer(t, 0, f.Senders[1], uint256.NewInt(5))})
+	}
+	if !txtailcap.Limited() {
+		t.Fatal("the limit was lost")
+	}
+	if cur := f.Chain.CurrentBlock(); cur.Hash() != last.Hash() || cur.Number64().Uint64() != before+3 {
+		t.Fatalf("head %d %x", cur.Number64().Uint64(), cur.Hash())
 	}
 }
