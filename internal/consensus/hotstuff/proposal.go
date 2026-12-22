@@ -1021,7 +1021,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	}
 
 	// Double-vote prevention: only send one Round 2 commit vote per view.
-	if e.roundState.HasCommitVotedInView(view) {
+	// A held vote journalled early (commit_journal_early.go) is recorded but
+	// not sent yet.
+	if e.roundState.HasCommitVotedInView(view) && !e.heldCommitJournaled(view, pqc.BlockHash) {
 		log.Debug("suppressing duplicate commit vote", "view", view)
 		return nil
 	}
@@ -1046,6 +1048,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		}
 		log.Info("two-phase vote: holding commit vote until block imports",
 			"view", view, "blockHash", pqc.BlockHash)
+		if e.journalEarly() {
+			e.journalHeldCommitVote(&held)
+		}
 		return nil
 	}
 
@@ -1092,7 +1097,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// also carries the lock just advanced above, so the lock and the vote it
 	// justifies become durable together — a restart can never resume with a
 	// commit vote on disk and a staler lock, or vice versa.
-	if err := e.journalCommitVote(view, pqc.BlockHash); err != nil {
+	if e.heldCommitJournaled(view, pqc.BlockHash) {
+		e.earlyCommit = earlyCommit{} // durable since it was held; released once
+	} else if err := e.journalCommitVote(view, pqc.BlockHash); err != nil {
 		return voteOrderAbstain(err) // abstain: refused or not durable
 	}
 

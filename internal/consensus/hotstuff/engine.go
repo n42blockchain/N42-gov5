@@ -355,6 +355,7 @@ type ConsensusEngine struct {
 	rotateOnTimeout     bool
 	rotateOnTimeoutFrom ViewNumber
 	pendingCommitQC     *PrepareQCMsg // two-phase R2 gate: PrepareQC held until the block imports
+	earlyCommit         earlyCommit   // held commit vote already journalled (commit_journal_early.go)
 	// voteOnAvailability (P2a, N42_VOTE_ON_AVAILABILITY=1, perf-only): a block
 	// checked for availability (static header fields, frame list, every frame
 	// held) is attested without its parent's import; votes attest ordering and

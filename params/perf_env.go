@@ -23,6 +23,7 @@ var perfOnlyEnv = []string{
 	"N42_CANON_FOLD",             // the committed head is written by the block's own transaction
 	"N42_CATCHUP_SKIP_APPLIED",   // when a committed block counts as missing here
 	"N42_PROPOSAL_PUSH_GRACE_MS", // when a Proposal follows its block's push
+	"N42_COMMIT_JOURNAL_EARLY",   // when the Round 2 commitment is journalled
 	"N42_GOSSIP_VOTE_LANE",       // vote delivery order
 	"N42_ROTOR_MAP_FIX",          // vote routing
 	"N42_COMMIT_DUP_FAST",        // a duplicate commit is decided outside the write transaction

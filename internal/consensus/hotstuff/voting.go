@@ -320,6 +320,10 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		return nil
 	}
 
+	if e.journalEarly() {
+		return e.broadcastPrepareQCThenSelfVote(view, blockHash, prepareQCMsg)
+	}
+
 	// Journal the lock just advanced above together with the Round 2 commitment
 	// the leader is about to make (its self commit-vote, which counts toward the
 	// CommitQC) — before either leaves this node. Abstaining on a journal failure
