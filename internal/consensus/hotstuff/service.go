@@ -931,6 +931,7 @@ func (s *Service) Start() error {
 	// Consensus member gate: gauges, and the ungated warning on profile 1.
 	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
 	if ce := s.engine.Engine(); ce != nil {
+		metricCurrentView.Set(ce.CurrentView()) // until the first view change
 		vs := ce.p1SetHint.Load()
 		if vs == nil {
 			vs = ce.CurrentValidatorSet()
@@ -945,7 +946,7 @@ func (s *Service) Start() error {
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
-	s.startConsensusPeersWatch()
+	s.startConsensusPeersWatch(consensusPeersPoll)
 	s.startAnnounceStartView()
 
 	log.Info("HotStuff service started",
@@ -2131,7 +2132,6 @@ func (s *Service) recoverState() error {
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
 		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
-	metricCurrentView.Set(state.View) // until the first view change
 
 	// The lock about to be installed must cover the journalled commit vote
 	// (restart_lock_guard.go); a lowered lock would let the view-only vote

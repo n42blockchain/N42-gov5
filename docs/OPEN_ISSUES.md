@@ -1799,7 +1799,7 @@ None is a commit-safety break.
 
 ## Should a node without a validator key relay the consensus topic? (2026-12-22, design question, nothing changed)
 
-Today it does not. It subscribes only to the Decide topic (`decide_follower.go`),
+On profile 1 it does not. It subscribes only to the Decide topic (`decide_follower.go`),
 a validator only to the consensus topic (`subscribeMessages`). A validator that
 is connected only to such nodes gets blocks but no votes, Timeouts, proposals
 or Decides, and nobody hears it. `hotstuff_consensus_peers` is 0 then, and
@@ -1809,9 +1809,9 @@ or Decides, and nobody hears it. `hotstuff_consensus_peers` is 0 then, and
   without a key spends nothing on consensus traffic. The operator must check
   the peer lists; the alarm shows a mistake.
 - **Relay everything.** Validators may then hide behind their own nodes. A
-  relay must validate before it forwards (AM36), so it needs the validator set
-  and pays one BLS check per message. A relay without validation is a way to
-  flood the committee.
+  relay runs the topic validator before it forwards (AM36: decoding and field
+  checks; a BLS check is optional there). It has the validator set already.
+  Its cost is the consensus traffic itself, on every such node.
 - **Validators also read the Decide topic.** The smallest change: such a
   validator follows the views and its own record rises, but its votes still
   reach nobody. It must treat a Decide from there like one from the consensus
