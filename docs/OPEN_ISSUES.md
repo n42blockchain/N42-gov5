@@ -160,6 +160,7 @@ it empty makes gov5 emit a delete op, which removes the leaf. A client without t
 the two roots differ.
 Current pin data holds none: at the 14,700,568 bundle, rows + slots = qmdb_live_leaves with 0 empty rows.
 rs and 26 refuse an init with retained_empty > 0; the export on main prints the counters and a warning.
+gov5's import refuses it too (2026-12-22): every empty-account leaf must have its state.jsonl row.
 
 Open (backlog): trace which code path could ever write an Initialised empty account that survives a block
 (`ComputeRoot` writes a leaf for it because `isAccountEmpty` requires !Initialised). Rule until then:

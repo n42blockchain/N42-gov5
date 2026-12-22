@@ -78,8 +78,8 @@ var stateTables = []string{
 //   - the portable snapshot is bound to this chain and genesis, labelled
 //     (P, hash(P)), and rebuilds to header(P+1).Root (k = 1);
 //   - the JSONL's root line is header(P+1).Root, every row is a live leaf
-//     with the same bytes, rows ascend by address, and every live leaf is a
-//     row except the EIP-161 empty accounts QMDB keeps (n42-rs's rule).
+//     with the same bytes, rows ascend by address, no slot is listed twice,
+//     and every live leaf, an empty account's included, is a row.
 //
 // It then writes the plain state and code from the JSONL, the QMDB forest,
 // headers max(P-255,1)..P as canonical, block P as the head (head, header,
@@ -545,6 +545,12 @@ func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Ma
 	}
 	if err := checkCoverage(uint64(tree.LiveCount()), retainedEmpty, matched, emptyRows); err != nil {
 		return 0, 0, fmt.Errorf("%s does not cover the QMDB tree: %w", FileState, err)
+	}
+	// The root cannot show whether the source had a row for an empty leaf,
+	// and a missing row changes execution when the account is touched. No
+	// profile-1 block leaves such a leaf without a row (n42-rs refuses too).
+	if retainedEmpty != emptyRows {
+		return 0, 0, fmt.Errorf("%d of %d empty-account leaves have no row in %s: the bundle must not be used, export it again from a checked source", retainedEmpty-emptyRows, retainedEmpty, FileState)
 	}
 	return accounts, slots, nil
 }

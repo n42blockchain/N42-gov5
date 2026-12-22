@@ -5,6 +5,7 @@ package internal
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,9 +26,9 @@ import (
 )
 
 // TestSnapshotJoinRetainedEmptyLeaf exports a chain whose QMDB tree holds
-// empty-account leaves and imports the bundle on the default index: one leaf
-// whose plain Account row is gone (retained: no state.jsonl row) and one whose
-// row exists. No profile-1 block writes either (see
+// empty-account leaves and imports the bundle on the default index. A leaf with
+// a plain Account row is imported; a bundle with a leaf whose row is gone
+// (retained: no state.jsonl row) is refused. No profile-1 block writes either (see
 // TestSnapshotJoinEmptyCountsEndToEnd), so they are put into the source state
 // after block 1; header(2).Root and every later root commit to them.
 func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
@@ -50,38 +51,40 @@ func TestSnapshotJoinRetainedEmptyLeaf(t *testing.T) {
 
 			joiner := openP1DB(t, filepath.Join(t.TempDir(), "joiner"))
 			res, err := f.importInto(t, joiner, f.bundle, nil)
+			if tc.wantRe != 0 {
+				want := fmt.Sprintf("%d of %d empty-account leaves have no row", tc.wantRe, tc.wantEmpty+tc.wantRe)
+				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "must not be used") {
+					t.Fatalf("got %v, want an error with %q", err, want)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("import of a valid bundle: %v", err)
 			}
 			if res.LiveLeaves != m.LiveLeaves || res.Accounts != m.Accounts {
 				t.Fatalf("imported %d leaves, %d accounts; exported %d, %d", res.LiveLeaves, res.Accounts, m.LiveLeaves, m.Accounts)
 			}
-			for _, a := range tc.addrs {
-				row := a == withRow
-				if got, want := readEmptyLeafState(t, joiner, a), (emptyLeafState{plainRow: row, plainEmpty: row, leafLive: true, leafEmpty: true}); got != want {
-					t.Fatalf("joiner %s: %+v, want %+v", a.Hex(), got, want)
-				}
+			if got, want := readEmptyLeafState(t, joiner, withRow), (emptyLeafState{plainRow: true, plainEmpty: true, leafLive: true, leafEmpty: true}); got != want {
+				t.Fatalf("joiner: %+v, want %+v", got, want)
 			}
 
-			// The empty leaves do not hide a missing or an extra account.
+			// The empty leaf hides no missing or extra account, itself included.
 			lines := readLines(t, filepath.Join(f.bundle, snapshotjoin.FileState))
-			var keep []string
-			for _, l := range lines {
-				if !strings.Contains(l, `"address":"0xcc01`) {
-					keep = append(keep, l)
+			without := func(addr string) []string {
+				keep := slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return strings.Contains(l, `"address":"`+addr) })
+				if len(keep) != len(lines)-1 {
+					t.Fatalf("dropped %d rows, want 1", len(lines)-len(keep))
 				}
-			}
-			if len(keep) != len(lines)-1 {
-				t.Fatalf("dropped %d rows, want 1", len(lines)-len(keep))
+				return keep
 			}
 			extra := `{"address":"0xffffffffffffffffffffffffffffffffffffff00","balance":"0x0","nonce":"0x0"}`
 			for _, bad := range []struct {
 				name, want string
 				lines      []string
 			}{
-				{"missing account", "does not cover the QMDB tree", keep},
+				{"missing account", "does not cover the QMDB tree", without("0xcc01")},
+				{"missing empty account", "1 of 1 empty-account leaves have no row", without("0xa2")},
 				{"extra empty account", "is not authenticated by the QMDB root", append(append([]string{}, lines...), extra)},
-				{"missing and extra", "is not authenticated by the QMDB root", append(append([]string{}, keep...), extra)},
 			} {
 				dir := copyBundle(t, f.bundle)
 				rewrite(t, dir, snapshotjoin.FileState, []byte(strings.Join(bad.lines, "\n")+"\n"))

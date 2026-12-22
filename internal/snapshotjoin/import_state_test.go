@@ -120,3 +120,37 @@ func TestDumpAccountStorageRoundTrip(t *testing.T) {
 	v := types.HexToHash(isValue)
 	require.Equal(t, rowStorage{types.HexToHash(isSlotA): v, types.HexToHash(isSlotB): v}, row.Storage)
 }
+
+// miscountIndex claims one key more than it holds.
+type miscountIndex struct{ qmdb.Index }
+
+func (m miscountIndex) Len() int { return m.Index.Len() + 1 }
+
+// A failed walk of the live leaves stops the import; it is not a count.
+func TestImportStateReportsWalkError(t *testing.T) {
+	tree := qmdb.New()
+	tree.SetIndex(miscountIndex{qmdb.NewMapIndex()})
+	a := account.NewAccount()
+	a.Nonce = 1
+	tree.Set(qmdb.Hash(commitment.AccountKeyHash(types.HexToAddress(isAddr1))), commitment.EncodeAccountValue(&a))
+	_, _, err := runImportState(t, tree, isRow(isAddr1, ""))
+	require.ErrorContains(t, err, "count the empty-account leaves")
+}
+
+func TestCheckCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		live, retained, matched, emptyRows uint64
+		ok                                 bool
+	}{
+		{10, 0, 10, 0, true},
+		{10, 2, 10, 2, true},
+		{10, 2, 8, 0, true}, // the export's rule; the import refuses it apart
+		{10, 0, 9, 0, false},
+		{10, 0, 11, 0, false}, // more rows than leaves
+		{10, 2, 11, 2, false},
+		{10, 1, 10, 2, false},
+		{10, 11, 0, 0, false},
+	} {
+		require.Equal(t, tc.ok, checkCoverage(tc.live, tc.retained, tc.matched, tc.emptyRows) == nil, "%+v", tc)
+	}
+}
