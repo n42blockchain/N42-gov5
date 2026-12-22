@@ -945,6 +945,7 @@ func (s *Service) Start() error {
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
+	s.startConsensusPeersWatch()
 	s.startAnnounceStartView()
 
 	log.Info("HotStuff service started",
@@ -2130,6 +2131,7 @@ func (s *Service) recoverState() error {
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
 		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
 		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
+	metricCurrentView.Set(state.View) // until the first view change
 
 	// The lock about to be installed must cover the journalled commit vote
 	// (restart_lock_guard.go); a lowered lock would let the view-only vote
