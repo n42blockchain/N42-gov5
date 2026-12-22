@@ -66,3 +66,33 @@ func TestSignJournalAllWithoutProfile1(t *testing.T) {
 		restore()
 	}
 }
+
+// A leader that also leads the next view builds that view's block right after
+// its own proposal. Under the signing rule the header must name the next
+// view: stamped with the current one, the seal gate refused every prebuilt
+// block (already_voted_view) and each such view timed out.
+func TestSignJournalAllPrebuiltBlockNamesTheNextView(t *testing.T) {
+	defer SetSignJournalAllForTest(true)()
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.leaderTenure = 1_000_000_000
+	v := e.CurrentView()
+	if !e.IsCurrentLeader() || !e.LeadsView(v+1) {
+		t.Fatal("test setup: want the leader of both views")
+	}
+	if got := e.BuildView(); got != v {
+		t.Fatalf("before the proposal: BuildView = %d, want %d", got, v)
+	}
+	e.mu.Lock()
+	err := e.journalPrepareVote(v, types.Hash{0x0B})
+	e.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.BuildView(); got != v+1 {
+		t.Fatalf("after the proposal: BuildView = %d, want %d", got, v+1)
+	}
+	if r := e.ProductionRefusedForBlock(e.BuildView(), types.Hash{0x0C}); r != "" {
+		t.Fatalf("prebuilt block refused at seal: %q", r)
+	}
+}

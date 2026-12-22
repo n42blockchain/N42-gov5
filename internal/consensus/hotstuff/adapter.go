@@ -773,10 +773,11 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 	rememberStamp := true
 	if ce := h.Engine(); ce != nil {
 		view = ce.CurrentView()
-		if profile1 {
+		if h.signJournalRule() {
 			// The header's view must be the view the block is proposed in
-			// (B2 binds the coinbase to that view's leader), including for a
-			// speculative build that runs during the previous view.
+			// (B2 binds the coinbase to that view's leader, and the seal and
+			// push gates judge the block by it), including for a speculative
+			// build that runs during the previous view.
 			cur := view
 			view = ce.BuildView()
 			rememberStamp = view == cur
