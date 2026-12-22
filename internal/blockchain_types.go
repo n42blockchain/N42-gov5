@@ -251,6 +251,7 @@ type BlockChain struct {
 	minerRC          *commitment.QMDBRootComputer // persistent speculative-build computer (guarded by minerRCMu; see NewMinerRootComputer)
 	minerPendingUndo []*qmdb.BlockUndo            // branch-switch undo records the miner tree has not applied yet (guarded by minerRCMu; newest last)
 	minerRCMu        sync.Mutex                   // serializes the startup pre-warm against the first leader build
+	minerIndexBad    atomic.Bool                  // an own block was refused for its root: the next build rebuilds the index
 	qmdbEnabled      bool
 
 	// Opt-in QMDB full-history journal (qmdb_history.go): requested by the

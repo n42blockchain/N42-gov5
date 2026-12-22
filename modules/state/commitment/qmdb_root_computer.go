@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -474,7 +476,7 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 	// metadata, so a decline/mismatch can only cost a fallback, never a wrong
 	// root.
 	t0 := time.Now()
-	err := r.t.LoadIncremental(g, prev, r.indexDelta)
+	err := r.t.LoadIncrementalWithUndos(g, prev, r.indexDelta, undosSince(g, prev))
 	if err == nil {
 		r.afterReload(g, "incremental", t0)
 		return nil
@@ -482,8 +484,8 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 	if errors.Is(err, qmdb.ErrIncrementalUnavailable) {
 		log.Debug("qmdb incremental speculative reload declined", "reason", err)
 	} else {
-		// The delta scan could not account for everything that moved (in-window
-		// delete, revert, compaction). Keep it LOUD: it is the signal that the
+		// The delta scan could not account for everything that moved (a delete
+		// without its undo record, revert, compaction). Keep it LOUD: it is the signal that the
 		// incremental path stopped carrying the fleet.
 		log.Warn("qmdb incremental speculative reload rejected; falling back to the full-forest reload",
 			"reason", err, "attempt", time.Since(t0))
@@ -509,6 +511,36 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 	}
 	r.afterReload(g, "meta-scan", t1)
 	return nil
+}
+
+// undosSince returns the undo records of the applied blocks that moved the
+// store's append cursor from prev to where it is now, oldest first, or nil if
+// the store does not hold all of them. A block that appended nothing leaves the
+// cursor where it was, so every record at prev is taken; one that this tree has
+// already loaded changes nothing.
+func undosSince(g qmdb.Getter, prev uint64) []*qmdb.BlockUndo {
+	tx, ok := g.(kv.Getter)
+	if !ok {
+		return nil
+	}
+	head, _, ok, err := rawdb.ReadQMDBApplied(tx)
+	if err != nil || !ok {
+		return nil
+	}
+	var undos []*qmdb.BlockUndo
+	for n := head; n > 0; n-- {
+		u, err := rawdb.ReadQMDBUndo(tx, n)
+		if err != nil {
+			log.Warn("qmdb speculative reload: undo record unreadable", "number", n, "err", err)
+			return nil
+		}
+		if u == nil || u.PrevNextSlot < prev {
+			break
+		}
+		undos = append(undos, u)
+	}
+	slices.Reverse(undos)
+	return undos
 }
 
 // afterReload adopts the cursors a completed reload established and, when the

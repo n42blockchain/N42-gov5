@@ -66,7 +66,17 @@ func incrUnavailable(format string, a ...any) error {
 // caller must fall back to LoadFromTrustedIndex / LoadFrom; the tree may be left
 // partially advanced, which those paths replace wholesale.
 func (t *Tree) LoadIncremental(g Getter, prevCursor uint64, expectDelta int) error {
-	if err := t.loadIncremental(g, prevCursor); err != nil {
+	return t.LoadIncrementalWithUndos(g, prevCursor, expectDelta, nil)
+}
+
+// LoadIncrementalWithUndos is LoadIncremental with the undo records of the
+// blocks the store gained since prevCursor, oldest first. A deleted key appends
+// nothing the delta scan could see; its undo entry names the key and the slot
+// that died. Records that do not cover [prevCursor, next) without a gap are
+// ignored. They only say where to look: the world root and the reconciliation
+// below decide as before.
+func (t *Tree) LoadIncrementalWithUndos(g Getter, prevCursor uint64, expectDelta int, undos []*BlockUndo) error {
+	if err := t.loadIncremental(g, prevCursor, undos); err != nil {
 		return err
 	}
 	// Secondary guard, kept identical to the full trusted reload: the root check
@@ -77,7 +87,19 @@ func (t *Tree) LoadIncremental(g Getter, prevCursor uint64, expectDelta int) err
 	return nil
 }
 
-func (t *Tree) loadIncremental(g Getter, prev uint64) error {
+// undosCover reports whether the records describe every slot appended in
+// [prev, next), one after another.
+func undosCover(undos []*BlockUndo, prev, next uint64) bool {
+	for _, u := range undos {
+		if u == nil || u.broken || u.PrevNextSlot != prev {
+			return false
+		}
+		prev += uint64(len(u.AppendedKeys))
+	}
+	return len(undos) > 0 && prev == next
+}
+
+func (t *Tree) loadIncremental(g Getter, prev uint64, undos []*BlockUndo) error {
 	// --- preconditions -----------------------------------------------------
 	// The tree must sit EXACTLY where it was last loaded: the caller peels the
 	// previous candidate's appends with ApplyUndo, which restores the cursor,
@@ -171,6 +193,22 @@ func (t *Tree) loadIncremental(g Getter, prev uint64) error {
 		}
 	}
 
+	// The slots below prev that the window's blocks killed, deletes included.
+	var killed []UndoEntry
+	if undosCover(undos, prev, next) {
+		for _, u := range undos {
+			for _, e := range u.Entries {
+				if e.Slot >= prev {
+					continue // appended inside the window: the scan reads its bit
+				}
+				killed = append(killed, e)
+				if vid := int(e.Slot / TwigSize); vid < reloadFrom {
+					victims[vid] = struct{}{}
+				}
+			}
+		}
+	}
+
 	if numTwigs > len(t.twigs) {
 		grown := make([]*twig, numTwigs)
 		copy(grown, t.twigs)
@@ -222,6 +260,19 @@ func (t *Tree) loadIncremental(g Getter, prev uint64) error {
 	if got := t.Root(); got != storedRoot {
 		return fmt.Errorf("%w: got %x, persisted %x (cursor %d->%d, twigs reloaded %d, sealed refreshed %d, unreadable new rows %d)",
 			ErrIncrementalRootMismatch, got[:8], storedRoot[:8], prev, next, numTwigs-reloadFrom, len(victims), unknownRows)
+	}
+
+	// --- 5. drop the keys the window deleted --------------------------------
+	// After the root check, so every live bit is the store's. A key written
+	// again already points at its new slot.
+	for i := range killed {
+		e := &killed[i]
+		if t.twigs[e.Slot/TwigSize].bit(e.Slot % TwigSize) {
+			return fmt.Errorf("%w: slot %d is live, its undo record says it died", ErrIndexReconcile, e.Slot)
+		}
+		if slot, ok := t.idx.Get(e.KeyHash); ok && slot == e.Slot {
+			t.idx.Delete(e.KeyHash)
+		}
 	}
 	return nil
 }
