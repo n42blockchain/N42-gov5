@@ -3866,7 +3866,7 @@ func (bc *BlockChain) HasAppliedBlock(hash types.Hash, number uint64) bool {
 		// snapshot import write linked rows). Without this a member that caught
 		// up by more than the window took a second copy of an old block for a
 		// sibling, and the committed-block guard reported a fork. A committed
-		// head more than 256 below the applied head still gives no.
+		// head 256 or more below the applied head still gives no.
 		cur, curN := ah, an
 		old := an-number >= 256
 		committed, haveCommitted := uint64(0), false
