@@ -71,6 +71,10 @@ func (c *builderChain) apply(h uint64, parent types.Hash, first, keys int, nonce
 		a.Nonce = nonce
 		changes[histAddr(first+i)] = &a
 	}
+	return c.applyChanges(h, parent, changes)
+}
+
+func (c *builderChain) applyChanges(h uint64, parent types.Hash, changes map[types.Address]*account.StateAccount) (types.Hash, error) {
 	var hash types.Hash
 	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
 		c.rc.SetCold(tx)
