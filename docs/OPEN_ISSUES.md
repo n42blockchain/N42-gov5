@@ -14,7 +14,7 @@ first; move an entry to the commit that closes it, do not delete it here.
 ## Cross-client evidence: a gov5 follower syncs from n42-26-only members (2026-12-16)
 
 - Cell 4391 (chain 4391, Profile 1, test genesis 0x4843f79a…832c66, four n42-26 members listening on 127.0.0.1:39500-39503). A gov5 main-binary (121eaab1a) non-validator follower with no keys, `--p2p.peer` to the members and `--p2p.no-discovery`, logged "hotstuff decide follower: verified peer tip commit QC, catching up", then committed as follower at the cell's 1 block/s up to 159.
-- Its CP1 export: P=112, Q=113 (= P+1), anchor QC view 135, headers down to 1, self-verify OK; the exporter always gives Q = P+1 on a live node (depth 1 at export.go:344/:373).
+- Its CP1 export: P=112, Q=113 (= P+1), anchor QC view 135, headers down to 1, self-verify OK; that exporter gave P+1 whenever a stored QC named it, and a later block otherwise (rehearsal B: 1 of 1,168 blocks, beside a view gap); since 2026-12-22 P+1 is required by default.
 - Logs: /data2/gov5-work/cp1-cell4391/node/log/n42.log, run.log; bundle: /data2/gov5-work/cp1-cell4391/bundle-q1/ (sha256s in bundle-q1.sha256).
 ## Package-global hotstuff metrics race with several Services in one process (2026-12-16, open, tests only)
 

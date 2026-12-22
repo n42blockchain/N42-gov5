@@ -103,6 +103,9 @@ type p1Builder struct {
 	nonce    uint64
 	// omitQC names the heights whose header carries no commit QC.
 	omitQC map[uint64]bool
+	// older, when set, is the header whose commit QC the next headers carry
+	// instead of their parent's.
+	older *block.Header
 }
 
 func (p *p1Builder) commitQC(view uint64, blockHash types.Hash, signers ...int) *hotstuff.QuorumCertificate {
@@ -163,7 +166,11 @@ func (p *p1Builder) child(parent *block.Header, carried rawdb.ExecutedResult, tx
 		extra[4+i] = byte(view >> (8 * i))
 	}
 	if parent.Number.Uint64() > 0 && !p.omitQC[n] {
-		qc, err := hotstuff.EncodeQC(p.commitQC(pv, parent.Hash(), 0, 1, 2))
+		qv, qh := pv, parent.Hash()
+		if p.older != nil {
+			qv, qh = p.older.Number.Uint64(), p.older.Hash()
+		}
+		qc, err := hotstuff.EncodeQC(p.commitQC(qv, qh, 0, 1, 2))
 		if err != nil {
 			t.Fatal(err)
 		}

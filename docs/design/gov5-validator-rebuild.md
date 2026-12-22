@@ -154,7 +154,11 @@ What the export takes, from `internal/snapshotjoin/export.go` and `cmd/n42-reth-
   transaction together with its block, the chain config and the state. P is a property of what that node has
   executed. It is not tied to being leader or to index 0.
 - **Q = P+1:** the export waits up to `--anchor-wait` (default 2 m) for header(P+1) to be stored and for a
-  commit QC reaching it, so the bundle's post-state root (header(P+1).Root, k = 1) is certified.
+  commit QC of P+1, so the bundle's post-state root (header(P+1).Root, k = 1) is certified. When only a QC of
+  a later block is stored (P+1 was committed through it after a view timeout), the export fails; export again,
+  the pivot is then the new applied head. `--allow-later-anchor` accepts the later QC, which n42-26 does not
+  adopt. Export tools built before 2026-12-22 accept it silently: check that `anchor_block_number` is
+  `pivot_number` + 1 in `bundle.json`.
 - **Anchor:** that commit QC (rehearsal B: QC view 14,743,522 on block 14,741,731).
   - A validator stores the commit QCs of blocks it committed, from its own Commit/Decide.
   - A follower stores them from Decide (`received Decide, committing block`).

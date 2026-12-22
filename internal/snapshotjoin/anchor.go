@@ -297,7 +297,8 @@ var ErrAnchorNotNext = errors.New("no stored commit QC names the pivot's next bl
 
 // nextAnchorLost reports whether no later header can carry the commit QC of
 // pivot+1 any more: a canonical header above it already carries the QC of a
-// higher block, and embedded QCs only grow along the chain.
+// higher block. It assumes that embedded QCs grow along the chain, which
+// leaders do but no rule enforces; a wrong yes only costs another export.
 func nextAnchorLost(tx kv.Tx, pivot uint64) (bool, error) {
 	for n := pivot + 2; n <= pivot+1+MaxAnchorAhead; n++ {
 		h, err := rawdb.ReadCanonicalHash(tx, n)
