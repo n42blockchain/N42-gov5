@@ -198,3 +198,75 @@ func TestProfile1SpeculativeStampDoesNotPinTheProposal(t *testing.T) {
 		t.Fatalf("rebuild in the proposal view stamped %d, first stamp %d", again.Time, real.Time)
 	}
 }
+
+// TestProfile1BuildAheadInsideATenureIsVoted: with full blocks or a short slot
+// the block built ahead during view v is still fresh when view v+1 starts, and
+// it is the one proposed. Its header passes the push gate, and a follower
+// votes for it on QC(v). With the header naming v it was refused at both.
+func TestProfile1BuildAheadInsideATenureIsVoted(t *testing.T) {
+	const v = ViewNumber(33) // tenure 8: member 0 leads 32..39
+	f := newP1Fixture(t)
+	parent := f.chainOf(1)[1] // the leader's own block of view v
+	setup := newTestSetup(t, 4)
+	leader, _ := newP1Engine(t, setup, 0)
+	follower, ch := newP1Engine(t, setup, 1)
+	for _, e := range []*ConsensusEngine{leader, follower} {
+		e.mu.Lock()
+		e.leaderTenure = 8
+		if err := e.advanceToView(v); err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Unlock()
+	}
+	f.hs.lock.Lock()
+	f.hs.engine = leader
+	f.hs.lock.Unlock()
+	leader.mu.Lock()
+	err := leader.journalPrepareVote(v, parent.Hash())
+	leader.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ahead := &block.Header{ParentHash: parent.Hash(), Number: uint256.NewInt(2)}
+	if err := f.hs.Prepare(f.chain, ahead); err != nil {
+		t.Fatal(err)
+	}
+	headerView, err := ExtractViewFromExtra(ahead.Extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := ahead.Hash()
+
+	// QC(v) forms: both are in v+1, and the parked block is handed over.
+	qc := p1VoteQC(t, setup, p1TestIdentity, v, parent.Hash())
+	for _, e := range []*ConsensusEngine{leader, follower} {
+		e.mu.Lock()
+		e.roundState.UpdateLockedQC(&qc)
+		if err := e.advanceToView(v + 1); err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Unlock()
+	}
+	if f.hs.SealedBlockRefused(ahead) || f.hs.ReproposalSuperseded(ahead) {
+		t.Fatalf("the leader cannot use its own block built ahead (header view %d)", headerView)
+	}
+	drainOutputs(ch)
+	if err := p1Deliver(follower, MsgProposal, p1Proposal(setup, p1TestIdentity, v+1, child, qc, 0)); err != nil {
+		t.Fatal(err)
+	}
+	follower.noteProfile1HeaderView(child, headerView) // the vote-time header check
+	p1Event(t, follower, EventBlockImported, parent.Hash(), types.Hash{})
+	p1Executed(t, follower, child, parent.Hash())
+	p1Event(t, follower, EventBlockChecked, child, parent.Hash())
+	if n := p1Votes(ch, MsgVote); n != 1 {
+		t.Fatalf("header view %d in view %d on QC(%d): %d votes, want 1", headerView, v+1, v, n)
+	}
+
+	// Timed out in v+1: a block still parked for it is refused, so the miner
+	// builds a new one for the next view instead of losing that view too.
+	leader.RestoreHighestTimeoutView(v + 1)
+	if !f.hs.SealedBlockRefused(ahead) {
+		t.Fatal("a block for a timed-out view passed the gate")
+	}
+}

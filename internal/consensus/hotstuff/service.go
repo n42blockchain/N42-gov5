@@ -2244,7 +2244,9 @@ func (s *Service) recoverState() error {
 	// And for a committed block that is applied but not placed yet: one above
 	// the canonical head, or an undecided commit whose write finished before
 	// the stop. Nothing announces an applied block again.
-	if qc, unplaced := ce.UndecidedCommit(); unplaced {
+	// Without an applied marker appliedOnRecovery says yes to any stored
+	// header; a lock on disk was durable here, an undecided block need not be.
+	if qc, unplaced := ce.UndecidedCommit(); unplaced && s.appliedMarkerPresent() {
 		if parent, ok := s.appliedOnRecovery(qc.BlockHash, false); ok {
 			ce.MarkImportedOnRecovery(qc.BlockHash, parent)
 		}
@@ -2329,6 +2331,16 @@ func (s *Service) restoreFailureSink(reason string) error {
 		restoreFatalExit(restoreFatalExitCode)
 	}
 	return err
+}
+
+// appliedMarkerPresent reports whether the store names an applied head.
+func (s *Service) appliedMarkerPresent() bool {
+	present := false
+	err := s.db.View(s.ctx, func(tx kv.Tx) (err error) {
+		_, _, present, err = rawdb.ReadQMDBApplied(tx)
+		return err
+	})
+	return err == nil && present
 }
 
 // restoreFatalExitCode is the process exit status after a runtime AM50

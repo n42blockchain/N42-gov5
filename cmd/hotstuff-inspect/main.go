@@ -220,6 +220,10 @@ func printRecord(r record) {
 		voteString(s.LastCommitVotedView, s.LastCommitVotedHash[:6]))
 	fmt.Printf("  highestTimeout=%d  sealReserved=%s\n",
 		s.HighestTimeoutView, voteString(s.SealReservedView, s.SealReservedHash[:6]))
+	if qc := s.UndecidedCommit; qc != nil {
+		fmt.Printf("  undecidedCommit=%d/%x: a CommitQC for a block that is not known to be on this node's chain; compare the committed heads of the members before a restart\n",
+			qc.View, qc.BlockHash[:6])
+	}
 	fmt.Printf("  voteFloor=%d\n", s.VoteFloor)
 	if s.VoteFloorPending {
 		fmt.Println("  voteFloorPending=true: not a vote journal, the views above do not show what the key signed; start with a vote floor above every view it signed")

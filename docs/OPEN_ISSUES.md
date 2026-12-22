@@ -1780,3 +1780,19 @@ executed notice, so this member stays silent on it for as long as the leader
 re-proposes it, not for one view only as the comment at `p1Round1Executed`
 says. A stall at one height with several restarted members can last until
 another leader proposes a new block. Liveness only.
+
+## A restored undecided commit: three narrow gaps (2026-12-22)
+
+After a restart the undecided CommitQC is the lock, the committed QC in memory
+and the block the vote rule waits on (`undecided_commit.go`). Open:
+
+- That block replaces the own committed QC as the floor, and `CommitLineage`
+  compares only with the marker. If the own commit was not canonical yet and
+  the other block is on a branch that also descends from the marker, the
+  conflict shows only when the second of the two is committed here. It needs a
+  fork and a crash before the own commit was written.
+- Nothing asks sync for the block; ordinary catch-up has to find it.
+- A CommitQC that arrives only as the high QC of a timeout or a proposal
+  raises the lock but is not counted as an undecided commit.
+
+None is a commit-safety break.

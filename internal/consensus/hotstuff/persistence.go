@@ -478,9 +478,6 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if prev.UndecidedCommit != nil && (merged.UndecidedCommit == nil || prev.UndecidedCommit.View > merged.UndecidedCommit.View) {
 		merged.UndecidedCommit = prev.UndecidedCommit
 	}
-	if merged.UndecidedCommit != nil && merged.UndecidedCommit.View <= merged.LastCommittedQC.View {
-		merged.UndecidedCommit = nil // decided, or passed by a decided one
-	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
 	// record keeps, from either side. A stale write therefore never drops
 	// the mark of the lock it keeps (the safe direction: at worst a verified
@@ -490,6 +487,12 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	merged.UnverifiedCommitView, merged.UnverifiedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
 		state.UnverifiedCommitView, state.UnverifiedCommitHash, prev.UnverifiedCommitView, prev.UnverifiedCommitHash)
 	merged.FailedCommitView, merged.FailedCommitHash = mergeFailedCommitMark(&merged.LastCommittedQC, state, prev)
+	// Decided, or passed by a decided one. A committed QC that failed its
+	// check decides nothing.
+	if merged.UndecidedCommit != nil && merged.FailedCommitView == 0 &&
+		merged.UndecidedCommit.View <= merged.LastCommittedQC.View {
+		merged.UndecidedCommit = nil
+	}
 	return &merged, nil
 }
 

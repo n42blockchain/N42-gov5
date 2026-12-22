@@ -1624,7 +1624,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 			// not, so a stale seal would be rejected by
 			// checkQMDBLeaderSealParent with nothing left to rebuild — the
 			// view is lost. One marker read keeps the fast path honest.
-			stale, staleTime, stalePool := false, false, false
+			stale, staleTime, stalePool, staleView := false, false, false, false
 			if bc, ok := w.chain.(*internal.BlockChain); ok && !bc.AppliedHeadIs(parentHash) {
 				stale = true
 			}
@@ -1651,7 +1651,13 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 					// near-empty blocks (gate 6c: 10 txs over 19 proposals).
 					// Rebuild at the slot start instead.
 					stalePool = !staleTime && profile1SpecPoolStale(st.createdAt, p1TargetMs)
-					if !staleTime && !stalePool {
+					// The header names the view it was built for. A block for
+					// a view this node timed out in or already voted in is
+					// refused at the seal, with the build spent.
+					if g, ok := w.engine.(sealedBlockGate); ok && !staleTime && !stalePool {
+						staleView = g.SealedBlockRefused(st.block.Header())
+					}
+					if !staleTime && !stalePool && !staleView {
 						if err := w.waitUntilMs(p1TargetMs); err != nil {
 							return err
 						}
@@ -1659,7 +1665,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				} else if err := w.pace(num, parentHash); err != nil {
 					return err
 				}
-				if !staleTime && !stalePool {
+				if !staleTime && !stalePool && !staleView {
 					if contentionDiagEnabled {
 						st.paceDur = time.Since(st.paceEnterAt)
 						st.specHitAt = time.Now()
@@ -1683,6 +1689,9 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				log.Info("miner: speculative build discarded, pool snapshot predates the slot",
 					"parent", parentHash.Hex()[:12], "txs", len(st.block.Transactions()),
 					"leadMs", int64(p1TargetMs)-st.createdAt.UnixMilli())
+			} else if staleView {
+				specReason = "stale-view"
+				log.Info("miner: speculative build discarded, its view cannot be used any more", "parent", parentHash.Hex()[:12])
 			} else if staleTime {
 				specReason = "stale-timestamp"
 				log.Info("miner: speculative build discarded, stamped for another slot",
