@@ -65,6 +65,7 @@ type framePick struct {
 	heldReady, heldUnready int
 	capped                 bool
 	hurried                int
+	hurry                  []types.Hash // the frames settle hands over
 	// skipped: frames passed over because the parent's chain or an
 	// unwritten ancestor already holds them (inFlight); scanned: every frame
 	// the scan visited. Observability only.
@@ -141,10 +142,17 @@ func envFrameReadyGrace() time.Duration {
 // order. A frame whose senders are not ready (store.ScanFillableReady)
 // holds back its gateway's frames from there on.
 func pickFrames(st *store.Store, inFlight func(types.Hash) bool, exclude types.Address, budget uint64, maxFrames int) framePick {
+	p := scanFramesReady(st, inFlight, exclude, budget, maxFrames)
+	p.settle(st)
+	return p
+}
+
+// scanFramesReady is pickFrames without its effects on the store.
+func scanFramesReady(st *store.Store, inFlight func(types.Hash) bool, exclude types.Address, budget uint64, maxFrames int) framePick {
 	scan := func(fn func(h types.Hash, e store.Entry, ready bool) bool) {
 		st.ScanFillableReady(frameReadyGrace, fn)
 	}
-	return pickFramesScan(st, scan, inFlight, exclude, budget, maxFrames)
+	return scanFrames(scan, inFlight, exclude, budget, maxFrames)
 }
 
 // pickFramesOnChain is pickFrames for a block whose chain's frames are known
@@ -153,13 +161,20 @@ func pickFrames(st *store.Store, inFlight func(types.Hash) bool, exclude types.A
 // for another branch (an abandoned sibling's) is taken in its arrival
 // position.
 func pickFramesOnChain(st *store.Store, onChain map[types.Hash]struct{}, exclude types.Address, budget uint64, maxFrames int) framePick {
+	p := scanFramesOnChain(st, onChain, exclude, budget, maxFrames)
+	p.settle(st)
+	return p
+}
+
+// scanFramesOnChain is pickFramesOnChain without its effects on the store.
+func scanFramesOnChain(st *store.Store, onChain map[types.Hash]struct{}, exclude types.Address, budget uint64, maxFrames int) framePick {
 	scan := func(fn func(h types.Hash, e store.Entry, ready bool) bool) {
 		st.ScanUncommittedReady(frameReadyGrace, func(h types.Hash, e store.Entry, ready, _ bool) bool {
 			return fn(h, e, ready)
 		})
 	}
 	skip := func(h types.Hash) bool { _, ok := onChain[h]; return ok }
-	return pickFramesScan(st, scan, skip, exclude, budget, maxFrames)
+	return scanFrames(scan, skip, exclude, budget, maxFrames)
 }
 
 // orphanReinjectPicks counts gateway picks made on the chain's own frames
@@ -191,9 +206,9 @@ func (w *worker) pickGatewayFramesOnce(bc *internal.BlockChain, tx kv.Getter, pa
 	return pickFrames(st, inFlight, exclude, budget, maxFrames)
 }
 
-// pickFramesScan is pickFrames over the frames scan yields, skipping those
-// inFlight reports.
-func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Entry, ready bool) bool), inFlight func(types.Hash) bool,
+// scanFrames is the pick over the frames scan yields, skipping those inFlight
+// reports. It reads the store and changes nothing; settle does the rest.
+func scanFrames(scan func(fn func(h types.Hash, e store.Entry, ready bool) bool), inFlight func(types.Hash) bool,
 	exclude types.Address, budget uint64, maxFrames int) framePick {
 	var p framePick
 	// Frames whose senders are not cached yet are left for a later block
@@ -209,7 +224,6 @@ func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Ent
 		}
 		return false
 	}
-	var hurry []types.Hash
 	collect := frameHeldWait > 0
 	scan(func(h types.Hash, e store.Entry, ready bool) bool {
 		p.scanned++
@@ -227,8 +241,8 @@ func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Ent
 					p.heldReady++
 				} else {
 					p.heldUnready++
-					if frameFillHeld && len(hurry) < frameHurryCap {
-						hurry = append(hurry, h)
+					if frameFillHeld && len(p.hurry) < frameHurryCap {
+						p.hurry = append(p.hurry, h)
 					}
 					if collect && len(p.unready) < frameHurryCap {
 						p.unready = append(p.unready, h)
@@ -241,8 +255,8 @@ func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Ent
 				p.held++
 				p.heldUnready++
 				p.heads = append(p.heads, h)
-				if frameFillHeld && len(hurry) < frameHurryCap {
-					hurry = append(hurry, h)
+				if frameFillHeld && len(p.hurry) < frameHurryCap {
+					p.hurry = append(p.hurry, h)
 				}
 				if collect && len(p.unready) < frameHurryCap {
 					p.unready = append(p.unready, h)
@@ -263,9 +277,16 @@ func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Ent
 	if maxFrames > 0 && len(p.hashes) >= maxFrames {
 		p.capped = true
 	}
-	if len(hurry) > 0 {
+	return p
+}
+
+// settle does what a pick owes the store once its frames are taken: the held
+// frames go to the recoverer's priority lane, and frames taken past the
+// grace are counted.
+func (p *framePick) settle(st *store.Store) {
+	if len(p.hurry) > 0 {
 		// After the scan: the scan holds the store's read lock.
-		p.hurried = st.Hurry(hurry)
+		p.hurried = st.Hurry(p.hurry)
 	}
 	if frameReadyPick && len(p.hashes) > 0 && st.Recovering() {
 		// Observability: frames taken as ready only past the grace.
@@ -288,7 +309,6 @@ func pickFramesScan(st *store.Store, scan func(fn func(h types.Hash, e store.Ent
 		}
 		internal.CountPickedUnreadyAfterGrace(late)
 	}
-	return p
 }
 
 // fillFrames fills a frame-referenced block: whole frames from the frame
@@ -586,20 +606,10 @@ func (w *worker) fillLocalFrames(env *environment, ibs *state.IntraBlockState, s
 	if poolGas > budget {
 		poolGas = budget
 	}
-	pending := w.txsPool.Pending(false)
+	pending := w.pendingForFrames(ibs.GetStateReader())
 	if len(pending) == 0 {
 		return p, s.Address
 	}
-	if block.LagBuild() {
-		// Execution runs behind: the pool still holds what unexecuted
-		// blocks' local frames took.
-		var committed uint64
-		if cur := w.chain.CurrentBlock(); cur != nil && cur.Number64() != nil {
-			committed = cur.Number64().Uint64()
-		}
-		w.dropInFlightPending(pending, committed)
-	}
-	trimStalePending(ibs.GetStateReader(), pending)
 	frames, err := packLocalFrames(s, func() uint64 { return w.localFrames.seq.Add(1) }, pending, env.header.BaseFee, poolGas)
 	if err != nil {
 		log.Warn("miner: local frames not built", "n", number, "err", err)
@@ -613,35 +623,65 @@ func (w *worker) fillLocalFrames(env *environment, ibs *state.IntraBlockState, s
 			// transactions are not this block's to include.
 			break
 		}
-		// Local frames bypass the store's budget (bounded by the pool gas
-		// of one block): the pool must not starve behind gateway frames.
-		if st.Admit(f.hash, store.Entry{Raw: f.raw, Gas: f.gas, Txs: len(f.txs)}, true) != store.Stored && !st.Has(f.hash) {
-			// Refused (a block already took it): the followers could not
-			// pull it, so it is not used.
+		if !w.admitLocalFrame(st, f, number) {
 			break
 		}
-		w.localFrames.mu.Lock()
-		if w.localFrames.built == nil {
-			w.localFrames.built = make(map[types.Hash]uint64)
-		}
-		w.localFrames.built[f.hash] = number
-		if block.LagBuild() {
-			if w.localFrames.txsOf == nil {
-				w.localFrames.txsOf = make(map[types.Hash][]types.Hash)
-			}
-			hs := make([]types.Hash, len(f.txs))
-			for i, tx := range f.txs {
-				hs[i] = tx.Hash()
-			}
-			w.localFrames.txsOf[f.hash] = hs
-		}
-		w.localFrames.mu.Unlock()
 		p.hashes = append(p.hashes, f.hash)
 		p.raws = append(p.raws, f.raw)
 		p.gas += f.gas
 		p.txs += len(f.txs)
 	}
 	return p, s.Address
+}
+
+// pendingForFrames returns the pool's pending transactions a local frame may
+// take: without those of unexecuted blocks' local frames, and without the
+// ones reader's state has already used.
+func (w *worker) pendingForFrames(reader state.StateReader) map[types.Address][]*transaction.Transaction {
+	pending := w.txsPool.Pending(false)
+	if len(pending) == 0 {
+		return pending
+	}
+	if block.LagBuild() {
+		// Execution runs behind: the pool still holds what unexecuted
+		// blocks' local frames took.
+		var committed uint64
+		if cur := w.chain.CurrentBlock(); cur != nil && cur.Number64() != nil {
+			committed = cur.Number64().Uint64()
+		}
+		w.dropInFlightPending(pending, committed)
+	}
+	trimStalePending(reader, pending)
+	return pending
+}
+
+// admitLocalFrame puts f, a frame of the block built at number, into the
+// frame store and records it; false when the store refuses it (a block
+// already took it): the followers could not pull it, so it is not used.
+func (w *worker) admitLocalFrame(st *store.Store, f localFrame, number uint64) bool {
+	// Local frames bypass the store's budget (bounded by the pool gas of one
+	// block): the pool must not starve behind gateway frames.
+	if st.Admit(f.hash, store.Entry{Raw: f.raw, Gas: f.gas, Txs: len(f.txs)}, true) != store.Stored && !st.Has(f.hash) {
+		return false
+	}
+	lf := &w.localFrames
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	if lf.built == nil {
+		lf.built = make(map[types.Hash]uint64)
+	}
+	lf.built[f.hash] = number
+	if block.LagBuild() {
+		if lf.txsOf == nil {
+			lf.txsOf = make(map[types.Hash][]types.Hash)
+		}
+		hs := make([]types.Hash, len(f.txs))
+		for i, tx := range f.txs {
+			hs[i] = tx.Hash()
+		}
+		lf.txsOf[f.hash] = hs
+	}
+	return true
 }
 
 // pruneLocalFrames drops local frames built localFramePruneDepth blocks

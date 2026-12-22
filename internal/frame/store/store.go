@@ -752,6 +752,14 @@ func (s *Store) Included(h types.Hash) bool {
 	return ok && sl.included()
 }
 
+// IsCommitted reports whether h is stored and held by a committed block.
+func (s *Store) IsCommitted(h types.Hash) bool {
+	s.mu.RLock()
+	sl, ok := s.m[h]
+	s.mu.RUnlock()
+	return ok && sl.commitAt != 0
+}
+
 // Scan calls fn for each stored frame in arrival order, oldest first,
 // until fn returns false. It holds the read lock for the walk, so fn must
 // be cheap and must not call back into the store.
