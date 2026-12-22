@@ -399,6 +399,10 @@ type worker struct {
 	// candidate per parent makes each node produce exactly one block per height.
 	// Guarded by mu; pruned below the branch-switch window as heights advance.
 	sealedOnParent map[types.Hash]block.IBlock
+	// sealedSent names the own blocks pushed to peers before, or without, a
+	// finished write, by hash with their number: such a block stays its
+	// parent's candidate whatever becomes of its write.
+	sealedSent map[types.Hash]uint64
 	// sealedByHash holds this node's recent sealed blocks by hash from the
 	// moment they are sealed, before their write lands: a speculative build
 	// whose parent is one of them builds on the miner tree's own post-state
@@ -505,6 +509,7 @@ func newWorker(ctx context.Context, group *errgroup.Group, chainConfig *params.C
 		resultCh:         make(chan block.IBlock),
 		pendingTasks:     make(map[types.Hash]*task),
 		sealedOnParent:   make(map[types.Hash]block.IBlock),
+		sealedSent:       make(map[types.Hash]uint64),
 		sealedByHash:     make(map[types.Hash]block.IBlock),
 		sealedPost:       make(map[types.Hash]*state.PostState),
 		sealedExec:       make(map[types.Hash]rawdb.ExecutedResult),
@@ -778,7 +783,7 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// THIS view instead — it is already imported and is what consensus is
 	// building on. Checked BEFORE import so the sibling never touches state.
 	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() &&
-		!w.reproposalSupersededLog(kept, blk, "first sealed block") {
+		!w.reproposalSupersededLog(kept, blk, "first sealed block") && w.keptIsHeld(kept) {
 		// S34 (docs/OPEN_ISSUES.md, the stale-re-proposal item;
 		// docs/QS_BLOCK_TIME_BUDGET.md 6dk): "kept" is only ever the FIRST
 		// block sealed on parentHash -- it says nothing about whether that
@@ -813,6 +818,7 @@ func (w *worker) handleSealed(blk block.IBlock) {
 				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
 			return
 		}
+		w.noteSealedSent(kept)
 		if err := w.chain.SealedBlock(kept); err != nil {
 			log.Warn("miner: re-push of kept sibling failed", "err", err)
 		}
@@ -904,6 +910,7 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		}
 		if canPush {
 			tPush = time.Now()
+			w.noteSealedSent(blk)
 			if perr := w.chain.SealedBlock(blk); perr != nil {
 				log.Error("push-before-write: broadcast failed", "err", perr)
 			} else {
@@ -1075,8 +1082,8 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			bc.ForgetSealedHeader(blk.Hash())
 		}
-		if !pushedEarly && !proposedEarly {
-			w.forgetRefusedSeal(blk)
+		if !w.sealedWasSent(hash) {
+			w.forgetRefusedSeal(blk, task)
 		}
 		miningErrorsCounter.Inc()
 		return false
@@ -1359,7 +1366,7 @@ func (w *worker) firstSealedOnParent(parent types.Hash) block.IBlock {
 // forgetRefusedSeal drops a block whose write failed and which no peer has seen.
 // Left in place it would be pushed and proposed instead of the next block built
 // on this parent, and its result would be the base of builds on top of it.
-func (w *worker) forgetRefusedSeal(blk block.IBlock) {
+func (w *worker) forgetRefusedSeal(blk block.IBlock, failed *task) {
 	hash, sealhash := blk.Hash(), w.engine.SealHash(blk.Header())
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1369,7 +1376,41 @@ func (w *worker) forgetRefusedSeal(blk block.IBlock) {
 	delete(w.sealedByHash, hash)
 	delete(w.sealedPost, hash)
 	delete(w.sealedExec, hash)
-	delete(w.pendingTasks, sealhash)
+	if w.pendingTasks[sealhash] == failed { // not the task of an identical rebuild
+		delete(w.pendingTasks, sealhash)
+	}
+}
+
+// noteSealedSent records that blk is about to leave for peers. It is called
+// before the push: a push that reports an error may have reached some of them.
+func (w *worker) noteSealedSent(blk block.IBlock) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sealedSent[blk.Hash()] = blk.Number64().Uint64()
+}
+
+func (w *worker) sealedWasSent(hash types.Hash) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, sent := w.sealedSent[hash]
+	return sent
+}
+
+// keptIsHeld reports whether the parent's kept candidate may be proposed again:
+// it was sent to peers, its write is queued or running, or the chain has it. A
+// block that was dropped before its write finished (a sibling was applied
+// first, a panic) is none of these. Proposing it would name a block this node
+// does not have, so it is forgotten and the fresh block takes its place.
+func (w *worker) keptIsHeld(kept block.IBlock) bool {
+	hash, number := kept.Hash(), kept.Number64().Uint64()
+	// The queue first: the writer drops its entry only after the write.
+	if w.sealedWasSent(hash) || w.asyncWriter != nil && w.asyncWriter.Owns(hash) || w.chain.HasBlock(hash, number) {
+		return true
+	}
+	log.Info("miner: first sealed block was never written nor sent; proposing the fresh block",
+		"number", number, "parent", kept.ParentHash().Hex()[:12], "forgotten", hash.Hex()[:12])
+	w.forgetRefusedSeal(kept, nil)
+	return false
 }
 
 // recordSealedOnParent records blk as the sole candidate for its parent (first
@@ -1397,6 +1438,11 @@ func (w *worker) recordSealedOnParent(parent types.Hash, blk block.IBlock) {
 	for p, b := range w.sealedOnParent {
 		if b.Number64().Uint64() < cutoff {
 			delete(w.sealedOnParent, p)
+		}
+	}
+	for h, n := range w.sealedSent {
+		if n < cutoff {
+			delete(w.sealedSent, h)
 		}
 	}
 }

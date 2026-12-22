@@ -48,6 +48,7 @@ func am38TwoSiblings(t *testing.T) (*worker, *am38GateEngine, block.IBlock, bloc
 	}
 	w.engine = eng
 	w.recordSealedOnParent(kept.ParentHash(), kept)
+	w.noteSealedSent(kept) // peers have it: it stays the candidate
 	w.mu.Lock()
 	w.pendingTasks[eng.SealHash(fresh.Header())] = freshTask
 	w.mu.Unlock()

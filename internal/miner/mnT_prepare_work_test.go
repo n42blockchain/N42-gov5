@@ -44,6 +44,7 @@ func mnTBareWorker(tb testing.TB, f *mnTChainFixture, pool common.ITxsPool) *wor
 		ctx:            context.Background(),
 		pendingTasks:   make(map[types.Hash]*task),
 		sealedOnParent: make(map[types.Hash]block.IBlock),
+		sealedSent:     make(map[types.Hash]uint64),
 		sealedByHash:   make(map[types.Hash]block.IBlock),
 		sealedPost:     make(map[types.Hash]*state.PostState),
 		sealedExec:     make(map[types.Hash]rawdb.ExecutedResult),

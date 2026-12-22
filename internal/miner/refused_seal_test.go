@@ -12,6 +12,7 @@ import (
 	"github.com/n42blockchain/N42/common"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -20,7 +21,12 @@ type refusingChain struct {
 	common.IBlockChain
 	refuse types.Hash
 	err    error
+	has    types.Hash // the chain claims to hold this block
 	pushed []types.Hash
+}
+
+func (c *refusingChain) HasBlock(hash types.Hash, number uint64) bool {
+	return hash == c.has && hash != (types.Hash{}) || c.IBlockChain.HasBlock(hash, number)
 }
 
 func (c *refusingChain) WriteBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs interface{}, nopay map[types.Address]*uint256.Int) error {
@@ -42,6 +48,7 @@ func TestRefusedOwnBlockIsNotKept(t *testing.T) {
 	w, eng, refused, fresh := am38TwoSiblings(t)
 	w.mu.Lock()
 	delete(w.sealedOnParent, refused.ParentHash())
+	delete(w.sealedSent, refused.Hash())
 	freshTask := w.pendingTasks[eng.SealHash(fresh.Header())]
 	w.pendingTasks[eng.SealHash(refused.Header())] = &task{block: refused, receipts: freshTask.receipts, state: freshTask.state,
 		createdAt: freshTask.createdAt, nopay: freshTask.nopay}
@@ -131,5 +138,85 @@ func TestRefusedOwnBlockThenALaterView(t *testing.T) {
 	w.handleSealed(child)
 	if len(eng.proposed) != 2 || eng.proposed[1] != child.Hash() || !f.Chain.HasBlock(child.Hash(), child.Number64().Uint64()) {
 		t.Fatalf("the block on top was not written and proposed: %x", eng.proposed)
+	}
+}
+
+// keptCase seals two blocks on one parent; the first is its candidate, but
+// nothing says that this node or a peer has it.
+func keptCase(t *testing.T) (*worker, *am38GateEngine, *refusingChain, block.IBlock, block.IBlock) {
+	t.Helper()
+	w, eng, kept, fresh := am38TwoSiblings(t)
+	w.mu.Lock()
+	delete(w.sealedSent, kept.Hash())
+	w.mu.Unlock()
+	chain := &refusingChain{IBlockChain: w.chain}
+	w.chain = chain
+	return w, eng, chain, kept, fresh
+}
+
+// TestKeptBlockMustBeHeld: the parent's first sealed block goes out again only
+// if a peer has it, its write is queued, or the chain holds it. Otherwise it is
+// forgotten and the fresh block goes out.
+func TestKeptBlockMustBeHeld(t *testing.T) {
+	for name, hold := range map[string]func(*worker, *refusingChain, block.IBlock){
+		"never written":     nil,
+		"sent to peers":     func(w *worker, _ *refusingChain, b block.IBlock) { w.noteSealedSent(b) },
+		"held by the chain": func(_ *worker, c *refusingChain, b block.IBlock) { c.has = b.Hash() },
+		"in the write queue": func(w *worker, _ *refusingChain, b block.IBlock) {
+			w.asyncWriter = &asyncBlockWriter{w: w, pending: []pendingWrite{{hash: b.Hash(), number: b.Number64().Uint64()}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, eng, chain, kept, fresh := keptCase(t)
+			want := fresh.Hash()
+			if hold != nil {
+				hold(w, chain, kept)
+				want = kept.Hash()
+			}
+			w.handleSealed(fresh)
+			if len(chain.pushed) != 1 || chain.pushed[0] != want || len(eng.proposed) != 1 || eng.proposed[0] != want {
+				t.Fatalf("pushed %x, proposed %x, want only %x", chain.pushed, eng.proposed, want)
+			}
+			if got := w.firstSealedOnParent(fresh.ParentHash()); got == nil || got.Hash() != want {
+				t.Fatal("wrong candidate for the parent")
+			}
+		})
+	}
+}
+
+// TestStaleOwnBlockIsNotProposedLater: a sibling was applied while this
+// member's block waited for its write, so the write dropped it as stale. When
+// the member leads again on the same parent, only the new block goes out.
+func TestStaleOwnBlockIsNotProposedLater(t *testing.T) {
+	w, eng, chain, stale, fresh := keptCase(t)
+	w.mu.Lock()
+	delete(w.sealedOnParent, stale.ParentHash())
+	ft := w.pendingTasks[eng.SealHash(fresh.Header())]
+	w.pendingTasks[eng.SealHash(stale.Header())] = &task{block: stale, receipts: ft.receipts, state: ft.state, createdAt: ft.createdAt, nopay: ft.nopay}
+	w.mu.Unlock()
+	chain.refuse, chain.err = stale.Hash(), internal.ErrStaleSeal
+	w.handleSealed(stale)
+	w.handleSealed(fresh)
+	if len(chain.pushed) != 1 || chain.pushed[0] != fresh.Hash() || len(eng.proposed) != 1 || eng.proposed[0] != fresh.Hash() {
+		t.Fatalf("pushed %x, proposed %x, want only %x", chain.pushed, eng.proposed, fresh.Hash())
+	}
+}
+
+// TestSentBlockIsKeptWhenItsWriteFails: a block peers already have stays the
+// parent's candidate; an identical rebuild's task is not dropped with it.
+func TestSentBlockIsKeptWhenItsWriteFails(t *testing.T) {
+	w, _, _, kept, fresh := keptCase(t)
+	w.noteSealedSent(kept)
+	if !w.keptIsHeld(kept) {
+		t.Fatal("a sent block was forgotten")
+	}
+	sealhash := w.engine.SealHash(fresh.Header())
+	w.forgetRefusedSeal(fresh, &task{block: fresh})
+	if w.pendingTasks[sealhash] == nil {
+		t.Fatal("the task of an identical rebuild was dropped")
+	}
+	w.forgetRefusedSeal(fresh, w.pendingTasks[sealhash])
+	if w.pendingTasks[sealhash] != nil {
+		t.Fatal("the failed task was not dropped")
 	}
 }

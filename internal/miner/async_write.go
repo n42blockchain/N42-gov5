@@ -155,6 +155,18 @@ func (aw *asyncBlockWriter) ExpectedParent() (hash types.Hash, number uint64, ok
 	return last.hash, last.number, true
 }
 
+// Owns reports whether the write of block hash is queued or running.
+func (aw *asyncBlockWriter) Owns(hash types.Hash) bool {
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	for _, p := range aw.pending {
+		if p.hash == hash {
+			return true
+		}
+	}
+	return false
+}
+
 // Enqueue records job as accepted (so ExpectedParent sees it immediately --
 // this must happen before the NEXT block's own seal-parent check can
 // possibly run, which is guaranteed here since handleSealed itself is the
