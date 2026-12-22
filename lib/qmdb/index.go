@@ -147,8 +147,9 @@ func (t *Tree) liveLen() int { return t.idx.Len() }
 func (t *Tree) IndexLookup(keyHash Hash) (uint64, bool) { return t.idx.Get(keyHash) }
 
 // IndexRange enumerates the live keyHash -> slot mappings, returning false when
-// the installed index cannot be iterated (the MDBX-backed one). Diagnostic use
-// only: the map it walks is the whole live key set.
+// the installed index cannot be iterated: the MDBX-backed one, the truncated
+// one and the default flatIndex of New(). False means nothing was visited, so a
+// caller must handle it; WalkLive visits the live entries with any index.
 func (t *Tree) IndexRange(fn func(keyHash Hash, slot uint64) bool) bool {
 	it, ok := t.idx.(IterableIndex)
 	if !ok {
