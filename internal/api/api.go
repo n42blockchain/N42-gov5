@@ -335,6 +335,24 @@ func (n *API) SetRPCMaxFilters(max int) { n.rpcMaxFilters = max }
 func (n *API) Database() kv.RwDB              { return n.db }
 func (n *API) Engine() consensus.Engine       { return n.engine }
 func (n *API) BlockChain() common.IBlockChain { return n.bc }
+
+// ancestorHeader finds a header for BLOCKHASH: in the engine overlay (blocks
+// not yet stored) or in the chain; nil when it is in neither.
+func (n *API) ancestorHeader(hash types.Hash, number uint64) *block.Header {
+	if n.engineOverlay != nil {
+		if blk := n.engineOverlay.blockByHash(hash); blk != nil {
+			if h := blockHeader(blk); h != nil {
+				return h
+			}
+		}
+	}
+	if n.bc == nil {
+		return nil
+	}
+	h, _ := n.bc.GetHeader(hash, uint256.NewInt(number)).(*block.Header)
+	return h
+}
+
 func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.IntraBlockState, header block.IHeader, vmConfig *vm2.Config) (*vm2.EVM, func() error, error) {
 	vmError := func() error { return nil }
 	if vmConfig == nil {
@@ -347,7 +365,7 @@ func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.Int
 	}
 
 	txContext := internal.NewEVMTxContext(msg)
-	context := internal.NewEVMBlockContext(concreteHeader, internal.GetHashFn(concreteHeader, nil), n.engine, n.GetChainConfig(), nil)
+	context := internal.NewCheckedEVMBlockContext(concreteHeader, n.ancestorHeader, n.engine, n.GetChainConfig())
 
 	return vm2.NewEVM(context, txContext, ibs, n.GetChainConfig(), *vmConfig), vmError, nil
 }
@@ -745,7 +763,7 @@ func (n *API) doWeb3Call(ctx context.Context, tx kv.Tx, to types.Address, callda
 		calldata, nil, false, true)
 
 	vmCfg := vm2.Config{NoBaseFee: true}
-	blockCtx := internal.NewEVMBlockContext(concreteHeader, internal.GetHashFn(concreteHeader, nil), n.engine, n.chainConfig, nil)
+	blockCtx := internal.NewCheckedEVMBlockContext(concreteHeader, n.ancestorHeader, n.engine, n.chainConfig)
 	txCtx := internal.NewEVMTxContext(msg)
 	evm := vm2.NewEVM(blockCtx, txCtx, ibs, n.chainConfig, vmCfg)
 

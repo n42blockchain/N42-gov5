@@ -259,7 +259,7 @@ func (b *API) GetEVM(ctx context.Context, msg *transaction.Message, ibs *state.I
 	if !ok {
 		return nil, nil, errors.New("consensus engine not available")
 	}
-	blockCtx := internal.NewEVMBlockContext(header, internal.GetHashFn(header, getHeader), engine, b.bc.Config(), nil)
+	blockCtx := internal.NewCheckedEVMBlockContext(header, getHeader, engine, b.bc.Config())
 	return vm.NewEVM(blockCtx, txContext, ibs, b.bc.Config(), *vmConfig), ibs.Error, nil
 }
 
@@ -324,7 +324,7 @@ func (eth *API) StateAtTransaction(ctx context.Context, dbTx kv.Tx, blk *block.B
 	if !ok {
 		return nil, evmtypes.BlockContext{}, nil, errors.New("unexpected block header type")
 	}
-	blockContext := internal.NewEVMBlockContext(blkHeader, internal.GetHashFn(blkHeader, getHeader), eth.Engine(), eth.BlockChain().Config(), nil)
+	blockContext := internal.NewCheckedEVMBlockContext(blkHeader, getHeader, eth.Engine(), eth.BlockChain().Config())
 	vmenv := vm.NewEVM(blockContext, evmtypes.TxContext{}, statedb, eth.BlockChain().Config(), vm.Config{})
 	rules := vmenv.ChainRules()
 
