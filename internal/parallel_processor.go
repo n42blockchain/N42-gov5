@@ -1271,8 +1271,24 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 	var skipped []bool
 	nSkipped := 0
 	var skipReasons FrameSkipCounts
+	// The serial path takes every transaction's gas limit out of one block
+	// pool and returns what it did not use, so a transaction whose limit
+	// exceeds the rest fails the block; checked in this same walk because the
+	// first fault is the serial path's error. Under deferred execution the
+	// check before the vote bounds the declared gas of the whole block
+	// (CheckDeferredBlock), so there is nothing left to find here.
+	gasPool := !lenient && !p.config.IsDeferredExecution(concreteHeader.Time)
+	gasLeft := concreteHeader.GasLimit
 	for i, r := range results {
 		if r.Err == nil {
+			if gasPool {
+				used := txResults[i].gasUsed
+				if txs[i].Gas() > gasLeft || used > gasLeft {
+					return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
+						i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
+				}
+				gasLeft -= used
+			}
 			continue
 		}
 		if skipInvalid {
@@ -1355,26 +1371,6 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 
 	// The final writes are known: the early snapshot may publish them now.
 	earlyOwned = earlyOffer && failed == 0 && claim.early(executor.MVS(), numTxs, earlyStart, executor.Release)
-
-	// The serial path takes every transaction's gas limit out of one block
-	// pool and returns what it did not use, so a transaction whose limit
-	// exceeds the rest fails the block. Under deferred execution the check
-	// before the vote bounds the declared gas of the whole block instead
-	// (CheckDeferredBlock), so there is nothing left to find here.
-	if !lenient && !p.config.IsDeferredExecution(concreteHeader.Time) {
-		left := concreteHeader.GasLimit
-		for i := range txs {
-			if skipped != nil && skipped[i] {
-				continue
-			}
-			if used := txResults[i].gasUsed; txs[i].Gas() > left || used > left {
-				return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
-					i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
-			} else {
-				left -= used
-			}
-		}
-	}
 
 	// Collect receipts and logs, fixing cumulative gas.
 	usedGas := uint64(0)
@@ -1552,7 +1548,7 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 			u256.SatAdd(t, t, &f.amount)
 		}
 	}
-	emptyTouched := false
+	zeroCredit := false
 	for _, r := range order {
 		// A zero total on a recipient that does not exist must not create
 		// it: serial's per-transaction touch of an absent, empty recipient
@@ -1562,14 +1558,17 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 		// and one stored as an empty account is removed (EIP-161), as
 		// serial's FinalizeTx does.
 		if totals[r].IsZero() {
-			if !ibs.Exist(r) {
+			// ExistPure: loading the recipient here would make the credit
+			// below skip marking it, and serial's root includes it as
+			// touched (without the unchanged-account rule).
+			if !ibs.ExistPure(r) {
 				continue
 			}
-			emptyTouched = emptyTouched || ibs.Empty(r)
+			zeroCredit = true
 		}
 		ibs.AddBalance(r, totals[r])
 	}
-	if emptyTouched {
+	if zeroCredit {
 		rules := chainConfig.RulesWithTimestamp(concreteHeader.Number.Uint64(), concreteHeader.Time)
 		if err := ibs.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
 			return nil, fmt.Errorf("ProcessParallel: remove empty fee recipient: %w", err)

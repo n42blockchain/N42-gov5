@@ -271,7 +271,7 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 			IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0), ShanghaiBlock: big.NewInt(0),
 		}, 1000
-	case "osaka", "osaka-collector", "osaka-p1", "osaka-netchange", "cancun-netchange":
+	case "osaka", "osaka-collector", "osaka-p1", "osaka-netchange", "cancun-netchange", "osaka-touched":
 		// Chain 94's forks (params/chainspecs/mainnet_qmdb_staggered.json)
 		// with the block-numbered ones at 0, a Faker engine and a test chain
 		// id; blocks are stamped after osakaTime and before mobileAnchorTime.
@@ -297,6 +297,11 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			// their old value.
 			c.StorageNetChangeTime = big.NewInt(0)
 			c.UnchangedAccountNoOpTime = big.NewInt(0)
+		}
+		if name == "osaka-touched" {
+			// The storage rule alone: a touched account enters the root also
+			// when it did not change.
+			c.StorageNetChangeTime, c.UnchangedAccountNoOpTime = big.NewInt(0), nil
 		}
 		if name == "cancun-netchange" {
 			// Both root rules without Prague: no block-end system call.
@@ -1224,7 +1229,7 @@ func TestParallelRandomDiff(t *testing.T) {
 	}
 	shrinkMax := pdEnvInt("N42_PDIFF_SHRINK", 3) // minimal repros per category
 	verbose := os.Getenv("N42_PDIFF_VERBOSE") == "1"
-	configs := []string{"shanghai", "osaka", "osaka-collector", "osaka-netchange", "cancun-netchange"}
+	configs := []string{"shanghai", "osaka", "osaka-collector", "osaka-netchange", "cancun-netchange", "osaka-touched"}
 	if c := os.Getenv("N42_PDIFF_CONFIG"); c != "" && c != "all" {
 		configs = strings.Split(c, ",")
 	}
@@ -1319,7 +1324,7 @@ func TestParallelRandomDiff(t *testing.T) {
 			// serial on both sides; under the others most must not.
 			if name == "shanghai" || name == "osaka" {
 				require.Zero(t, applicable, "blocks under unsupported rules took the parallel path")
-			} else {
+			} else if seeds >= 20 { // a few seeds may all fall back
 				require.Greater(t, applicable, fallback, "too few blocks took the parallel path")
 			}
 		})

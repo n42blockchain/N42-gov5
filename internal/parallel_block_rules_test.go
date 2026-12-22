@@ -120,3 +120,39 @@ func TestParallelRemovesEmptyFeeRecipient(t *testing.T) {
 		})
 	}
 }
+
+// A zero-tip block touches an existing fee recipient on both paths, also where
+// a touched but unchanged account enters the root.
+func TestParallelTouchesFeeRecipientWithZeroTip(t *testing.T) {
+	for _, cfg := range []string{"osaka-touched", "osaka-netchange", "cancun-netchange"} {
+		t.Run(cfg, func(t *testing.T) {
+			w := pdNewWorld(t, cfg)
+			var specs []pdSpec
+			for i := 0; i < 6; i++ {
+				specs = append(specs, pdSpec{kind: pdTransfer, sender: i, to: w.hot[0], value: 1, txType: 2, comment: "eth"})
+			}
+			pbrRequireSame(t, w, specs)
+		})
+	}
+}
+
+// Of two faults the first in transaction order decides the error, as on the
+// serial path: the import retries a nonce gap but not a full block.
+func TestParallelReportsFirstFault(t *testing.T) {
+	w := pdNewWorld(t, "osaka-netchange")
+	h := w.header(w.bc.CurrentBlock().Header().(*block.Header))
+	h.GasLimit = 1_100_000
+	burn := func(s int) pdSpec {
+		return pdSpec{kind: pdCall, sender: s, to: w.tools[0], data: pdWords(pdOpAddInvalid, 1, 5), txType: 2, tip: 1, comment: "burn"}
+	}
+	two := pdSpec{kind: pdTransfer, sender: 9, to: w.hot[0], value: 1, txType: 2, tip: 1, comment: "eth"}
+	all := w.materialise(t, h, pbrPad(w, burn(0), burn(1), two, two))
+	// Without sender 9's first transaction its second has a nonce gap.
+	txs := append(append(all[:2:2], all[4], all[5]), all[3])
+	blk := block.NewBlockFromReceipt(h, txs, nil, nil, nil).(*block.Block)
+	require.True(t, NewStateProcessor(w.cfg, w.bc, coreTFakerEngine{}).ParallelApplicable(blk))
+	ser, par := w.run(t, blk, false), w.run(t, blk, true)
+	require.ErrorIs(t, ser.err, ErrGasLimitReached)
+	require.ErrorIs(t, par.err, ErrGasLimitReached)
+	require.Equal(t, ser.err.Error(), par.err.Error())
+}
