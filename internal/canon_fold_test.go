@@ -207,6 +207,9 @@ func canonFoldChainRun(t *testing.T, keys []*ecdsa.PrivateKey, blks []*block.Blo
 		lc.bc.RememberAvailable(b)
 		lc.bc.EnqueueLagImport(b)
 		if i == 3 && sib != nil {
+			// A body row holds the next free transaction id, so the sibling's
+			// place among the writes must be the same in every run.
+			waitLagWritten(t, lc.bc, uint64(i+1))
 			require.NoError(t, lc.db.Update(context.Background(), func(tx kv.RwTx) error {
 				return rawdb.WriteBlock(tx, sib)
 			}))
