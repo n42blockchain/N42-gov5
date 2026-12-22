@@ -457,20 +457,27 @@ Also: 8 tests compare keccak("") instead of a root on the parallel side (TestExe
 the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
 TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare
 real roots or write sets.
-No gov5 W2 or contract perf number counts until class 1 is fixed and the reviewer's test passes.
-Until the main fix merges: `--parallel-evm` on a non-Profile-1 chain loses an EIP-7702 delegation clear;
-do not enable it. Main has the same bug (`internal/parallel_processor.go` `if value != nil`, and the
-parallel state writer records no code clear). Fixed on perf/g5-s2 bb942378b/7a3851053; a main fix branch
-follows.
+Classes 2 and 3 re-checked on main 2026-12-22 with that differential, now `TestParallelRandomDiff`
+(seeds 1..400, before the fix below): 151 of 400 blocks differ before Cancun, 153 of 400 under Osaka
+without `StorageNetChangeTime`, none with it.
+Fixed 2026-12-22:
+- class 1: the parallel writer applies a delegation clear;
+- classes 2 and 3: `parallelRulesUnsupported` (`internal/parallel_processor.go`) sends every block before
+  Cancun, without the storage net-change rule, or under Glamsterdam to the serial path, for imports
+  (`ProcessParallel`) and for the builder (`BuildParallel`). The parallel path itself is unchanged there.
+- a zero deferred fee credit no longer creates an absent fee recipient.
+After the fix the differential shows no difference in state root or stored rows: 400 seeds in each of its
+four rule sets, and with the net-change rule 9,000 mixed and 3,000 plain-transfer blocks (up to 60
+transactions each). Receipt metadata and the order of writer calls still differ; neither enters a root.
+Profile 1 refuses both switches at the start: `--parallel-evm` and, since 2026-12-22,
+`N42_MINER_PARALLEL_FILL` (the builder's use of the same executor).
 perf/g5-s2 is a research branch and will not be merged as a whole. Anything that goes to main is
 ported commit by commit under a separate ruling.
 
 Still open:
-- main's coreT test keeps the misleading "KNOWN DEFECT" log. Port the
-  corrected comparison to main.
 - No serial replay of real high-load blocks has yet compared roots
   (perf track, in progress).
-Until both close, keep `--parallel-evm` and `N42_MINER_PARALLEL_FILL=1` off
+Until that closes, keep `--parallel-evm` and `N42_MINER_PARALLEL_FILL=1` off
 wherever roots must match another client.
 
 Live chain 94 does not use the parallel path. The startup refuses
