@@ -736,6 +736,12 @@ type Service struct {
 	// deferred-execution rule, where the vote no longer waits for the body).
 	// Protected by pendingMu.
 	pendingCommits map[types.Hash]struct{}
+	// recoveredCommit is the persisted committed QC's block when it was
+	// above the canonical head at restart (recovered_commit.go, lag gate
+	// only): retried on its import notification until it is canonical.
+	// Protected by pendingMu.
+	recoveredCommit     types.Hash
+	recoveredCommitView ViewNumber
 	// deferredProduce remembers a leader view whose gate found the consensus
 	// parent not yet applied locally, so the import that lands it can re-run
 	// the gate instead of the view waiting out its 6 s timeout. Round 31: at
@@ -917,6 +923,9 @@ func (s *Service) Start() error {
 	if err := s.seedVoteStore(); err != nil {
 		return err
 	}
+	// A committed QC recovered above the canonical head: its block may be
+	// applied already (nothing will notify it again).
+	s.retryRecoveredCommit(types.Hash{})
 
 	// Install the durable vote journal before any event can be processed. From
 	// here on every vote this node casts is on disk before it goes on the wire.
@@ -1156,6 +1165,9 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 				s.pendingMu.Lock()
 				delete(s.pendingCommits, output.Hash)
 				s.pendingMu.Unlock()
+				// A committed block extends the recovered one, and the walk
+				// just canonicalized its lineage.
+				s.clearRecoveredCommit()
 				s.recheckCommittedHeadWaits()
 			}
 			dCanon = time.Since(tCanon)
@@ -2214,7 +2226,9 @@ func (s *Service) recoverState() error {
 		return err
 	}
 
-	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
+	status := s.reportPersistedStateDivergence(state)
+	s.noteRecoveredCommit(state, status)
+	if status == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
 		// the applied-marker lineage — canonical alone is not execution: a
 		// commit canonicalizes a block it has not executed) it counts as
@@ -2720,6 +2734,9 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 			s.recheckCommittedHeadWaits()
 		}
 	}
+
+	// The restart's pending commit (recovered_commit.go).
+	s.retryRecoveredCommit(hash)
 
 	// Best-effort parent lookup for the engine's extends-check (vote must only
 	// certify a block that extends its proposal's JustifyQC block). Zero when

@@ -2213,6 +2213,9 @@ func (n *Node) Start() error {
 			// N42_FRAME_BLOCKS on production chains). Blocks held but not
 			// executed yet are not refetched or reported as unexecuted commits.
 			svc.SetAvailabilityProbe(realBC.HasAvailableBlock)
+			// The last lagged write may become durable after the service
+			// stopped: finish the commits deferred on it.
+			realBC.SetLagDrainedHook(svc.FlushPendingCommits)
 			if internal.FrameBlocksEnabled() {
 				// Deferred depth k > 1 with frame blocks: the leader builds
 				// without executing and may propose height N once it has
