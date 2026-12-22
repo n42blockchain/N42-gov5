@@ -45,6 +45,11 @@ func interleavedDeathsTree(t *testing.T) (*Tree, mapStore, uint64, []uint64) {
 	tr.CommitFlush()
 	tr.EvictThrough(flushed)
 	tr.EvictTwigsThrough(flushed)
+	// CommitFlush notes the blobs it made durable; forget that here, as for
+	// twigs whose blob this tree never wrote or read (the case under test).
+	for id := 0; id < 2; id++ {
+		tr.twigs[id].blobOnDisk = false
+	}
 	for id := 0; id < 2; id++ {
 		if tw := tr.twigs[id]; tw.nodes != nil || tw.blobOnDisk {
 			t.Fatalf("precondition: twig %d resident=%v blobOnDisk=%v", id, tw.nodes != nil, tw.blobOnDisk)
