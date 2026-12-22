@@ -126,6 +126,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 
 	blockCache := newBlockLRU(blockCacheLimit, blockCacheMaxTxs, blockCacheMinBlocks)
 	futureBlocks, _ := lru.New[types.Hash, *block.Block](maxFutureBlocks)
+	strayHeaders, _ := lru.New[types.Hash, *block.Header](maxStrayHeaders)
 	receiptsCache := newReceiptsCache(receiptsCacheLimit, receiptsCacheBudget)
 	tdCache, _ := lru.New[types.Hash, *uint256.Int](tdCacheLimit)
 	numberCache, _ := lru.New[types.Hash, uint64](numberCacheLimit)
@@ -148,6 +149,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		blockCache:    blockCache,
 		tdCache:       tdCache,
 		futureBlocks:  futureBlocks,
+		strayHeaders:  strayHeaders,
 		receiptCache:  receiptsCache,
 		numberCache:   numberCache,
 		headerCache:   headerCache,
@@ -1521,13 +1523,20 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 		}
 		dRead = time.Since(tRead)
 		if blk == nil {
+			// A refused block is not stored, but its kept header may show that
+			// the commit conflicts: that must halt, not wait for the block.
+			if h := bc.strayHeader(hash); h != nil {
+				if _, cerr := bc.commitConflictsWithFloor(tx, hash, h.ParentHash, h.Number.Uint64()); cerr != nil {
+					return cerr
+				}
+			}
 			return fmt.Errorf("committed block %s not in db", hash.Hex())
 		}
 		committedNumber = blk.Number64().Uint64()
 		// Fail closed on a commit that does not extend the committed chain
 		// (commit_conflict.go): refuse before any row is touched, and before
 		// the applied-lineage guard turns it into an endless retry.
-		if skip, cerr := commitConflictsWithFloor(tx, hash, blk.ParentHash(), committedNumber); cerr != nil {
+		if skip, cerr := bc.commitConflictsWithFloor(tx, hash, blk.ParentHash(), committedNumber); cerr != nil {
 			return cerr
 		} else if skip {
 			return nil
@@ -2221,6 +2230,7 @@ func (bc *BlockChain) AddFutureBlock(blk block.IBlock) error {
 	}
 	log.Info("add future block", "hash", blk.Hash(), "number", blockNumber.Uint64(), "stateRoot", blk.StateRoot(), "txs", len(blk.Body().Transactions()))
 	bc.futureBlocks.Add(blk.Hash(), concreteBlock)
+	bc.noteStrayHeaders(blk)
 	return nil
 }
 
@@ -2247,7 +2257,7 @@ func (bc *BlockChain) InsertChain(chain []block.IBlock) (int, error) {
 	}
 	bc.lock.Lock()
 	defer bc.lock.Unlock()
-	return bc.insertChain(chain, false)
+	return bc.insertChainNoted(chain, false)
 }
 
 // InsertChainAuthorized imports blocks WITH branch-switch authority: if a
@@ -2274,7 +2284,17 @@ func (bc *BlockChain) InsertChainAuthorized(chain []block.IBlock) (int, error) {
 		bc.lock.Lock()
 	}
 	defer bc.lock.Unlock()
-	return bc.insertChain(chain, true)
+	return bc.insertChainNoted(chain, true)
+}
+
+// insertChainNoted is insertChain, keeping the headers of the blocks an
+// unknown or refused branch left out (commit_conflict.go).
+func (bc *BlockChain) insertChainNoted(chain []block.IBlock, authorizedSwitch bool) (int, error) {
+	n, err := bc.insertChain(chain, authorizedSwitch)
+	if err != nil && errors.Is(err, consensus.ErrUnknownAncestor) && n >= 0 && n < len(chain) {
+		bc.noteStrayHeaders(chain[n:]...)
+	}
+	return n, err
 }
 
 func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (int, error) {

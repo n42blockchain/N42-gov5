@@ -326,6 +326,18 @@ func (m *Miner) CommitToCanonical(hash types.Hash) error {
 	return m.CommitToCanonicalWith(hash, nil)
 }
 
+// CommitLineage places a block named by a verified CommitQC relative to the
+// committed chain (BlockChain.CommitLineage). Without chain support the
+// answer is "not known".
+func (m *Miner) CommitLineage(hash types.Hash) (onChain bool, err error) {
+	if c, ok := m.worker.chain.(interface {
+		CommitLineage(types.Hash) (bool, error)
+	}); ok {
+		return c.CommitLineage(hash)
+	}
+	return false, nil
+}
+
 // CommitToCanonicalWith forwards an in-transaction hook to the chain, letting
 // consensus persist its state inside the canonicalization transaction instead
 // of opening a second one per committed block. Falls back to the plain call
