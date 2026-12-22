@@ -20,6 +20,21 @@ func WriteQMDBUndo(tx kv.Putter, blockNum uint64, undo *qmdb.BlockUndo) error {
 	return tx.Put(modules.QMDBUndoWindow, key[:], undo.Marshal())
 }
 
+// ReadQMDBUndo returns one block's undo record, nil if there is none.
+func ReadQMDBUndo(tx kv.Getter, blockNum uint64) (*qmdb.BlockUndo, error) {
+	var key [8]byte
+	binary.BigEndian.PutUint64(key[:], blockNum)
+	v, err := tx.GetOne(modules.QMDBUndoWindow, key[:])
+	if err != nil || v == nil {
+		return nil, err
+	}
+	u, err := qmdb.UnmarshalBlockUndo(v)
+	if err != nil {
+		return nil, fmt.Errorf("qmdb undo block %d: %w", blockNum, err)
+	}
+	return u, nil
+}
+
 // ReadQMDBUndos loads the consecutive undo records for blocks (target, head] —
 // oldest first, exactly the shape qmdb.Tree.ProofAt expects. Returns nil (no
 // error) if any block in the range is missing: the window does not reach back
@@ -30,18 +45,12 @@ func ReadQMDBUndos(tx kv.Getter, target, head uint64) ([]*qmdb.BlockUndo, error)
 	}
 	out := make([]*qmdb.BlockUndo, 0, head-target)
 	for b := target + 1; b <= head; b++ {
-		var key [8]byte
-		binary.BigEndian.PutUint64(key[:], b)
-		v, err := tx.GetOne(modules.QMDBUndoWindow, key[:])
+		u, err := ReadQMDBUndo(tx, b)
 		if err != nil {
 			return nil, err
 		}
-		if v == nil {
+		if u == nil {
 			return nil, nil // window gap — target is out of reach
-		}
-		u, err := qmdb.UnmarshalBlockUndo(v)
-		if err != nil {
-			return nil, fmt.Errorf("qmdb undo block %d: %w", b, err)
 		}
 		out = append(out, u)
 	}
