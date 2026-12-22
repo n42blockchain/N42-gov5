@@ -3256,7 +3256,11 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 // no journal and no operator floor the node abstains until V14-1 signed
 // view reports give it VAT(N0) (startViewReports).
 // When no journal existed, the floor state is journalled at once, before
-// this node signs anything (AM43 item 4).
+// this node signs anything (AM43 item 4). With a journal, a floor raised
+// above the journalled one is written into the record at once too: waiting
+// for the next consensus record would lose it in a crash before that, and a
+// restart without the flag would sign below it. A failed write fails the
+// start.
 //
 // CP1 section 6: on a datadir initialised from a snapshot bundle, q (the
 // bundle's highest verified certificate view) bounds the floor from below:
@@ -3307,6 +3311,16 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
 	}
 	if !noJournal {
+		floor, _ := ce.VoteFloor()
+		if floor <= state.VoteFloor {
+			return nil
+		}
+		// The main store, as below: recovery reads it after merging a
+		// separate vote store into it, and seedVoteStore copies the floor
+		// there before the vote journal is installed.
+		if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return RaiseJournalledVoteFloor(tx, floor) }); err != nil {
+			return fmt.Errorf("journal AM43 vote floor %d: %w", floor, err)
+		}
 		return nil
 	}
 	if s.operatorVoteFloor == nil {
