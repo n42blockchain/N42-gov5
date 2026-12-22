@@ -422,10 +422,10 @@ func TestProfile1AM46UnanchoredArms(t *testing.T) {
 			e.mu.Unlock()
 			am46CheckUnanchored(t, r.Arm, e, before, r.AnchoredWouldBeMs)
 		case "announce-a-rearm", "return-from-catch-up":
-			e, _ := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
-			e.mu.Lock()
-			e.roundState.consecutiveTimeouts = 4
-			e.mu.Unlock()
+			e, setup := am46Engine(t, v, r.BlockIntervalMs, &now, &parent)
+			// A real certificate of the lock's block: the Timeout sent here
+			// carries it, and a view-0 QC that names a block is refused.
+			e.RestoreState(10, p1VoteQC(t, setup, p1TestIdentity, 5, am46LockQC().BlockHash), GenesisQC(), 4)
 			before := time.Now()
 			if err := e.OnCaughtUp(); err != nil {
 				t.Fatal(err)

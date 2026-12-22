@@ -387,7 +387,9 @@ func (tc *TimeoutCollector) BuildTCWithMessagesStrict(
 // (profile-1) mode, nil when it may be counted.
 func strictHighQCError(qc *QuorumCertificate, verifyHighQC func(*QuorumCertificate) error) error {
 	if qc.View == 0 {
-		if qc.BlockHash != (types.Hash{}) || qc.SignerCount() != 0 {
+		// Exactly the empty form: the Rust clients refuse a TC whose high QC
+		// is a view-0 QC with signature bytes or a bitmap.
+		if !isCanonicalGenesisQC(qc) {
 			return errors.New("view-0 high QC is not the genesis QC")
 		}
 		return nil

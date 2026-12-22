@@ -472,15 +472,29 @@ func TestProfile1TCRefusesTimeoutsWithAnUnverifiedHighQC(t *testing.T) {
 		t.Fatalf("strict TC formed without a quorum of verified high QCs: high QC view %d", cert.HighQC.View)
 	}
 
-	// A view-0 QC that is not the genesis QC is refused.
-	tc3 := NewTimeoutCollector(7, uint32(setup.vs.Len()))
-	forged := QuorumCertificate{View: 0, BlockHash: types.Hash{0x01}}
-	for i := 0; i < 3; i++ {
-		if err := tc3.AddVerifiedTimeout(ValidatorIndex(i), setup.keys[i].Sign(msg), forged); err != nil {
-			t.Fatal(err)
+	// A view-0 QC in any form but the exact genesis QC is refused, by the TC
+	// builder and in a message.
+	e, _, _ := am38Engine(t, setup, 7)
+	e.SetProfile1(setup.vs)
+	for name, qc := range map[string]QuorumCertificate{
+		"names a block":        {BlockHash: types.Hash{0x01}},
+		"signature bytes":      {AggregateSignature: make([]byte, 96)},
+		"an all-false bitmap":  {Signers: make([]bool, 4)},
+		"signers but no block": {Signers: []bool{true, true, true, false}},
+		"":                     GenesisQC(),
+	} {
+		tc3 := NewTimeoutCollector(7, uint32(setup.vs.Len()))
+		for i := 0; i < 3; i++ {
+			if err := tc3.AddVerifiedTimeout(ValidatorIndex(i), setup.keys[i].Sign(msg), qc); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if _, err := tc3.BuildTCWithMessagesStrict(setup.vs, msg, verify); err == nil {
-		t.Fatal("strict TC accepted a forged view-0 high QC")
+		_, err := tc3.BuildTCWithMessagesStrict(setup.vs, msg, verify)
+		if (err == nil) != (name == "") {
+			t.Errorf("strict TC over a view-0 high QC (%s): %v", name, err)
+		}
+		if err := e.verifyEmbeddedQC(&qc); (err == nil) != (name == "") {
+			t.Errorf("embedded view-0 QC (%s): %v", name, err)
+		}
 	}
 }

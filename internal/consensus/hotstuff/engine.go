@@ -2989,9 +2989,12 @@ func (e *ConsensusEngine) qcViewJump(qc *QuorumCertificate, src adoptSrc) (bool,
 }
 
 // verifyEmbeddedQC verifies a QC embedded in a timeout or NewView message.
-// Genesis QC (view 0) is exempt.
+// The genesis QC (view 0) is exempt; profile 1 takes only its exact form.
 func (e *ConsensusEngine) verifyEmbeddedQC(qc *QuorumCertificate) error {
 	if qc.View == 0 {
+		if e.profile1() && !isCanonicalGenesisQC(qc) {
+			return errors.New("view-0 QC is not the genesis QC")
+		}
 		return nil
 	}
 	return e.verifyQCAnyDomainWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers)))

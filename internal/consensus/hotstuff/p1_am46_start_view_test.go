@@ -189,7 +189,7 @@ func TestProfile1AM46AnnounceStartViewReplacesRestartArm(t *testing.T) {
 	}
 	for _, leads := range []bool{false, true} {
 		now, parent := time.UnixMilli(int64(restartMs)), parentTime
-		e, _ := am46Engine(t, v, iv, &now, &parent)
+		e, setup := am46Engine(t, v, iv, &now, &parent)
 		out := make(chan EngineOutput, 256)
 		e.mu.Lock()
 		e.outputCh = out
@@ -199,7 +199,10 @@ func TestProfile1AM46AnnounceStartViewReplacesRestartArm(t *testing.T) {
 		for (e.LeaderForView(view, e.validatorSet()) == e.myIndex) != leads {
 			view++
 		}
-		e.RestoreState(view, am46LockQC(), GenesisQC(), c)
+		// A real certificate of the lock's block: the Timeout sent below
+		// carries it, and a view-0 QC that names a block is refused.
+		lock := p1VoteQC(t, setup, p1TestIdentity, 5, am46LockQC().BlockHash)
+		e.RestoreState(view, lock, GenesisQC(), c)
 		if got := uint64(e.Pacemaker().Deadline().UnixMilli()); got != deadlineMs {
 			t.Fatalf("leads %v: restart deadline %d, want %d", leads, got, deadlineMs)
 		}
