@@ -34,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -208,6 +209,16 @@ func (b *BlockHashes) fail(n uint64, why string) types.Hash {
 		b.err = fmt.Errorf("%w: BLOCKHASH(%d): %s", ErrAncestorHashUnknown, n, why)
 	}
 	return types.Hash{}
+}
+
+// ReportAncestorHashUnknown logs that step (import, build) of block number
+// stopped on err, an ErrAncestorHashUnknown, which names the missing height and
+// hash. Every later attempt stops too, and a restart does not help, so the line
+// says what does.
+func ReportAncestorHashUnknown(step string, number uint64, err error) {
+	log.Error("this node lacks an ancestor's header and cannot execute the block",
+		"step", step, "block", number, "err", err,
+		"wayOut", "no verdict on the block, and it stops here again until the header is back: rebuild the data directory from a bundle or a healthy copy (keep the vote store and the key)")
 }
 
 // GetHashFn is NewBlockHashes(ref, getHeader).Get, for callers that cannot act

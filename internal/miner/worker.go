@@ -2484,6 +2484,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		// effects would differ from every importer's. The build stops, the
 		// block is never sealed.
 		if herr := blockHashes.Err(); herr != nil {
+			internal.ReportAncestorHashUnknown("build", headerNumber.Uint64(), herr)
 			retErr = herr
 		}
 	}()
