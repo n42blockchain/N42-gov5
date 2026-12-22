@@ -80,10 +80,10 @@ func TestView1ProposalGenesisQCVectors(t *testing.T) {
 	t.Logf("gov5 vector:\npublicKey %#x\nsignature %#x\nh2v4Envelope %#x\ngossipSnappy %#x",
 		sk.PublicKey().Marshal(), sk.Sign(msg).Marshal(), wire, gossip)
 
-	ownPinned := false
+	clients := map[string]bool{}
 	for _, v := range f.Vectors {
+		clients[v.Client] = true
 		if v.Client == "gov5" {
-			ownPinned = true
 			if !bytes.Equal(v.H2v4Envelope, wire) || !bytes.Equal(v.GossipSnappy, gossip) {
 				t.Error("gov5: the encoder no longer returns the pinned bytes")
 			}
@@ -122,7 +122,7 @@ func TestView1ProposalGenesisQCVectors(t *testing.T) {
 			}
 		}
 	}
-	if !ownPinned {
-		t.Error("no gov5 vector in the file")
+	if !clients["gov5"] || !clients["n42-rs"] || !clients["n42-26"] {
+		t.Errorf("a client's vector is missing: %v", clients)
 	}
 }

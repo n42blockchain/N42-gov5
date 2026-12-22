@@ -364,7 +364,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 				}
 				anchor, later = nil, n
 				if lost {
-					return fmt.Errorf("pivot %d: %w: the lowest one names block %d; export again, at another pivot, or allow a later anchor", pivotNumber, ErrAnchorNotNext, n)
+					return fmt.Errorf("pivot %d: %w: the lowest one names block %d", pivotNumber, ErrAnchorNotNext, n)
 				}
 			}
 			return nil

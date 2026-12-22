@@ -58,13 +58,13 @@ func main() {
 	chainID := flag.Uint64("chain-id", 0, "expected chain ID; the export is refused when the source chain config differs (default 0: use the source chain's ID)")
 	limit := flag.Uint64("limit", 0, "test-only account limit; output is not a complete state when non-zero")
 	bundleDir := flag.String("bundle", "", "write the profile-1 snapshot bundle (JSONL, header(P), portable QMDB 0x03, header(P+1), commit QC, block P, bundle.json) into this empty directory instead of --out")
-	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1) and a commit QC reaching it (a running source node)")
+	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1) and its commit QC (a running source node)")
 	laterAnchor := flag.Bool("allow-later-anchor", false, "with --bundle: accept a commit QC that names a block above P+1 when none names P+1 (n42-26 starts without such an anchor)")
 	flag.Parse()
 
 	if *bundleDir != "" {
 		if *dbPath == "" || *outPath != "" {
-			fmt.Fprintln(os.Stderr, "usage: n42-reth-state-dump --datadir <chaindata> --bundle <dir> [--anchor-wait 2m]")
+			fmt.Fprintln(os.Stderr, "usage: n42-reth-state-dump --datadir <chaindata> --bundle <dir> [--anchor-wait 2m] [--allow-later-anchor]")
 			os.Exit(2)
 		}
 		if err := runBundle(*dbPath, *bundleDir, *chainID, *anchorWait, *laterAnchor); err != nil {
@@ -119,6 +119,9 @@ func runBundle(dbPath, dir string, chainID uint64, wait time.Duration, laterAnch
 	}
 	defer db.Close()
 	m, err := snapshotjoin.ExportBundle(context.Background(), db, dir, snapshotjoin.ExportOptions{ChainID: chainID, Wait: wait, AllowLaterAnchor: laterAnchor, Logger: logger})
+	if errors.Is(err, snapshotjoin.ErrAnchorNotNext) {
+		return fmt.Errorf("%w (export again: the pivot is then the new applied head; or pass --allow-later-anchor)", err)
+	}
 	if err != nil {
 		return err
 	}

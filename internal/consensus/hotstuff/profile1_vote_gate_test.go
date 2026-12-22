@@ -473,7 +473,7 @@ func TestProfile1TCRefusesTimeoutsWithAnUnverifiedHighQC(t *testing.T) {
 	}
 
 	// A view-0 QC in any form but the exact genesis QC is refused, by the TC
-	// builder and in a message.
+	// builder and by the check every embedded QC passes.
 	e, _, _ := am38Engine(t, setup, 7)
 	e.SetProfile1(setup.vs)
 	for name, qc := range map[string]QuorumCertificate{
