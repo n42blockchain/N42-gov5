@@ -229,6 +229,8 @@ type parallelRun struct {
 //     receipts; a Glamsterdam header carries the EIP-8037 block figure,
 //     max(cumulative execution, cumulative state), which only the serial path
 //     keeps;
+//   - with block access lists only the serial path builds the list and checks
+//     its hash;
 //   - before Cancun it keeps storage and code a SELFDESTRUCT should have
 //     wiped when a later transaction of the block funds the destroyed
 //     account again;
@@ -240,7 +242,13 @@ func parallelRulesUnsupported(cfg *params.ChainConfig, h *block.Header) bool {
 	if h.Number != nil {
 		num = h.Number.Uint64()
 	}
-	return cfg.IsGlamsterdam(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+	return cfg.IsGlamsterdam(h.Time) || cfg.IsBAL(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+}
+
+// ParallelFillSupported reports whether BuildParallel can run a block built on
+// h, so the builder need not pick candidates for a run that will be refused.
+func (bc *BlockChain) ParallelFillSupported(h *block.Header) bool {
+	return !parallelRulesUnsupported(bc.chainConfig, h)
 }
 
 // ParallelApplicable reports whether ProcessParallel runs b on Block-STM
@@ -399,6 +407,10 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		postLayers, _ = state.PostStateLayers(ibs.GetStateReader())
 	}
 	var executor *parallel.Executor
+	// The workers' base is the parent's state plus this block's start: the
+	// block-start system calls (EIP-4788, EIP-2935) wrote into ibs only, and a
+	// transaction may read what they stored.
+	workerLayers := append([]*state.PostState{state.CapturePostState(ibs)}, postLayers...)
 	// One base-read cache for this block, shared by every worker (see
 	// parallel.BaseCache). Sized for the distinct accounts a block touches:
 	// the bench's blocks are ~163k transfers over ~23k recipients.
@@ -412,7 +424,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		if useQMDB {
 			base = commitment.NewQMDBStateReader(commitment.NewLookupSourceLocked(p.bc.qmdbRootComputer, tx), base, mode)
 		}
-		base = state.LayerPostStates(postLayers, base)
+		base = state.LayerPostStates(workerLayers, base)
 		wc := &workerCtx{tx: tx, base: base, observed: make(map[types.Address]struct{}, 8)}
 		wc.reader = parallel.NewParallelStateReader(base, executor.MVS(), nil, 0)
 		// One base-read cache for the whole block, shared by every worker: the
@@ -450,7 +462,8 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 
 		txIBS.Prepare(tx.Hash(), blockHash, txIndex)
 
-		// Each tx gets its own gas pool (block-level gas validation happens after).
+		// Each tx gets its own gas pool; the block's shared pool is checked
+		// in transaction order after the run (strict mode, below).
 		gp := new(common.GasPool)
 		gp.AddGas(concreteHeader.GasLimit)
 
@@ -627,6 +640,14 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			continue
 		}
 		tr := txResults[i]
+		// The serial path takes every transaction's gas limit out of one
+		// block pool and returns what it did not use, so a transaction
+		// whose limit exceeds the rest fails the block. (The builder picks
+		// its candidates by declared gas within the block's limit.)
+		if !lenient && (usedGas > concreteHeader.GasLimit || txs[i].Gas() > concreteHeader.GasLimit-usedGas) {
+			return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
+				i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
+		}
 		usedGas += tr.gasUsed
 		if tr.receipt != nil {
 			tr.receipt.CumulativeGasUsed = usedGas
@@ -705,16 +726,28 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			u256.SatAdd(t, t, f.amount)
 		}
 	}
+	emptyTouched := false
 	for _, r := range order {
 		// A zero total on a recipient that does not exist must not create
 		// it: serial's per-transaction touch of an absent, empty recipient
 		// is removed by FinalizeTx, but a block-end credit is not (before
 		// Prague no FinalizeTx runs after it), so it would stay a live empty
-		// leaf and change the root. An existing recipient is still touched.
-		if totals[r].IsZero() && !ibs.Exist(r) {
-			continue
+		// leaf and change the root. An existing recipient is still touched,
+		// and one stored as an empty account is removed (EIP-161), as
+		// serial's FinalizeTx does.
+		if totals[r].IsZero() {
+			if !ibs.Exist(r) {
+				continue
+			}
+			emptyTouched = emptyTouched || ibs.Empty(r)
 		}
 		ibs.AddBalance(r, totals[r])
+	}
+	if emptyTouched {
+		rules := chainConfig.RulesWithTimestamp(concreteHeader.Number.Uint64(), concreteHeader.Time)
+		if err := ibs.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
+			return nil, fmt.Errorf("ProcessParallel: remove empty fee recipient: %w", err)
+		}
 	}
 
 	// Strict: validate gas against the header, then block end and Finalize

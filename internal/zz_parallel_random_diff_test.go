@@ -270,7 +270,7 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 			IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0), ShanghaiBlock: big.NewInt(0),
 		}, 1000
-	case "osaka", "osaka-collector", "osaka-p1", "osaka-netchange":
+	case "osaka", "osaka-collector", "osaka-p1", "osaka-netchange", "cancun-netchange":
 		// Chain 94's forks (params/chainspecs/mainnet_qmdb_staggered.json)
 		// with the block-numbered ones at 0, a Faker engine and a test chain
 		// id; blocks are stamped after osakaTime and before mobileAnchorTime.
@@ -297,6 +297,13 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 			c.StorageNetChangeTime = big.NewInt(0)
 			c.UnchangedAccountNoOpTime = big.NewInt(0)
 		}
+		if name == "cancun-netchange" {
+			// Both root rules without Prague: no block-end system call.
+			tm := c.OsakaTime.Uint64() + 1000
+			c.PragueTime, c.PectraTime, c.OsakaTime, c.FusakaTime, c.GlamsterdamTime = nil, nil, nil, nil, nil
+			c.StorageNetChangeTime, c.UnchangedAccountNoOpTime = big.NewInt(0), big.NewInt(0)
+			return c, tm
+		}
 		if name == "osaka-p1" {
 			// Chain 94's rules under Standard Profile 1. Not run by default
 			// and not a valid Profile 1 chain: the header has no
@@ -318,6 +325,11 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 }
 
 func pdNewWorld(t *testing.T, name string) *pdWorld {
+	t.Helper()
+	return pdNewWorldWith(t, name, false)
+}
+
+func pdNewWorldWith(t *testing.T, name string, emptyCoinbase bool) *pdWorld {
 	cfg, tm := pdConfig(t, name)
 	w := &pdWorld{name: name, cfg: cfg, time: tm, coinbase: pdAddr(0xcb, 0), collector: cfg.Eip1559FeeCollector}
 	w.prague = cfg.RulesWithTimestamp(1, tm).IsPrague // chain 94 names it pectraTime
@@ -402,6 +414,13 @@ func pdNewWorld(t *testing.T, name string) *pdWorld {
 	w.bc = bcIface.(*BlockChain)
 	t.Cleanup(func() { w.bc.Close() })
 	w.db = db
+	if emptyCoinbase {
+		w.coinbase = pdAddr(0xce, 0) // stored as an empty account, not removed
+		require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+			return state.NewPlainStateWriter(tx, tx, 0).UpdateAccountData(w.coinbase, &account.StateAccount{},
+				&account.StateAccount{Initialised: true, CodeHash: types.BytesToHash(crypto.Keccak256(nil))})
+		}))
+	}
 	// Seed a QMDB tree with the genesis state, as a QMDB chain holds it.
 	rc := commitment.NewQMDBRootComputer()
 	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
@@ -1199,7 +1218,7 @@ func TestParallelRandomDiff(t *testing.T) {
 	}
 	shrinkMax := pdEnvInt("N42_PDIFF_SHRINK", 3) // minimal repros per category
 	verbose := os.Getenv("N42_PDIFF_VERBOSE") == "1"
-	configs := []string{"shanghai", "osaka", "osaka-collector", "osaka-netchange"}
+	configs := []string{"shanghai", "osaka", "osaka-collector", "osaka-netchange", "cancun-netchange"}
 	if c := os.Getenv("N42_PDIFF_CONFIG"); c != "" && c != "all" {
 		configs = strings.Split(c, ",")
 	}
@@ -1284,6 +1303,13 @@ func TestParallelRandomDiff(t *testing.T) {
 				}
 			}
 			require.Zero(t, genErrs, "generator produced invalid blocks")
+			// Blocks under rules the parallel path does not support run
+			// serial on both sides; under the others most must not.
+			if name == "shanghai" || name == "osaka" {
+				require.Zero(t, applicable, "blocks under unsupported rules took the parallel path")
+			} else {
+				require.Greater(t, applicable, fallback, "too few blocks took the parallel path")
+			}
 		})
 	}
 }

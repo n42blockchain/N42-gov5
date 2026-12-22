@@ -28,6 +28,8 @@ func TestParallelRulesUnsupported(t *testing.T) {
 	}{
 		"supported":     {func(*params.ChainConfig) {}, false},
 		"pre-Cancun":    {func(c *params.ChainConfig) { c.CancunBlock = nil }, true},
+		"access lists":  {func(c *params.ChainConfig) { c.BALTime = big.NewInt(0) }, true},
+		"Glamsterdam":   {func(c *params.ChainConfig) { c.GlamsterdamTime = big.NewInt(0) }, true},
 		"no net-change": {func(c *params.ChainConfig) { c.StorageNetChangeTime = nil }, true},
 		"net-change later": {func(c *params.ChainConfig) {
 			c.StorageNetChangeTime = big.NewInt(1000)
