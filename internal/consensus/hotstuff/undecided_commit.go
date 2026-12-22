@@ -152,7 +152,14 @@ type undecidedCommitWatch struct {
 // durable, halts the member, or stays undecided and is reported.
 func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 	ce := s.engine.Engine()
-	if ce == nil || s.safetyHalted.Load() {
+	if ce == nil {
+		return
+	}
+	if s.safetyHalted.Load() { // decided: it conflicts
+		if !w.since.IsZero() {
+			metricUndecidedCommit.Set(0)
+			*w = undecidedCommitWatch{}
+		}
 		return
 	}
 	qc, undecided := ce.UndecidedCommit()
@@ -191,7 +198,7 @@ func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 		w.alarmed = now
 		log.Error("hotstuff: UNDECIDED COMMIT, STILL: this member cannot tell whether the committed blocks of the others extend its own chain: "+
 			"it is far behind, or the chain has forked. Operator action: compare its committed head with another member before any restart.",
-			"for", now.Sub(w.since).Round(time.Second), "view", qc.View, "block", qc.BlockHash)
+			"for", now.Sub(w.since).Round(time.Second).String(), "view", qc.View, "block", qc.BlockHash)
 	}
 }
 

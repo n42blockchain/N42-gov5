@@ -92,10 +92,21 @@ func TestUndecidedCommitIsReportedThenWritten(t *testing.T) {
 func TestUndecidedCommitThatConflictsHalts(t *testing.T) {
 	s, _, p, own, unknown := undecidedService(t)
 	p.err = &consensus.ConflictingCommitError{Target: unknown, TargetNumber: 11, Height: 9, Committed: own.BlockHash, Incoming: types.Hash{0xC9}}
+	conflict := p.err
+	p.err = nil
 	var w undecidedCommitWatch
+	s.checkUndecidedCommit(&w, time.Now())
+	if s.SafetyHalted() || metricUndecidedCommit.Get() != 1 {
+		t.Fatalf("setup: halted %v, gauge %d, want an undecided commit", s.SafetyHalted(), metricUndecidedCommit.Get())
+	}
+	p.err = conflict
 	s.checkUndecidedCommit(&w, time.Now())
 	if !s.SafetyHalted() {
 		t.Fatal("a conflicting commit did not halt the member")
+	}
+	s.checkUndecidedCommit(&w, time.Now())
+	if metricUndecidedCommit.Get() != 0 {
+		t.Fatal("the gauge still says undecided after the halt")
 	}
 	s.persistState()
 	if got := storedCommitted(t, s); got != own.BlockHash {
