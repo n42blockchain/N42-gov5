@@ -23,11 +23,12 @@ package internal
 // Configurations: shanghai (all forks to Shanghai at 0), osaka (chain 94's
 // params/chainspecs/mainnet_qmdb_staggered.json with the block-numbered forks
 // at 0 and without the two root rules, stamped after osakaTime:
-// Prague/EIP-7702/EIP-7623 active) and
-// osaka-collector (as osaka with an EIP-1559 fee collector) and osaka-p1
-// (N42Profile=1, not run by default; see pdConfig) and
+// Prague/EIP-7702/EIP-7623 active),
 // osaka-netchange (as osaka with StorageNetChangeTime and
-// UnchangedAccountNoOpTime at 0).
+// UnchangedAccountNoOpTime at 0), osaka-touched (StorageNetChangeTime only),
+// cancun-netchange (both root rules, no Prague), osaka-collector (both root
+// rules as in the chain spec, with an EIP-1559 fee collector) and osaka-p1
+// (N42Profile=1, not run by default; see pdConfig).
 //
 // Without a root computer ibs.IntermediateRoot() is GenerateRootHash, a hash
 // over the IntraBlockState's dirty accounts only; the parallel fold leaves
@@ -38,7 +39,7 @@ package internal
 //
 //	N42_PDIFF_SEEDS    blocks per configuration (default 40)
 //	N42_PDIFF_SEED0    first seed (default 1)
-//	N42_PDIFF_CONFIG   comma list of shanghai, osaka, osaka-collector, osaka-p1, osaka-netchange (default: all but osaka-p1)
+//	N42_PDIFF_CONFIG   comma list of the names above (default: all but osaka-p1)
 //	N42_PDIFF_MAXTX    upper bound on transactions per block (default 60)
 //	N42_PDIFF_FAIL     categories that fail the test (default consensus,db,botherr)
 //	N42_PDIFF_SHRINK   minimal repros printed per category (default 3, 0 none)

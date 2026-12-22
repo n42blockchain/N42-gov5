@@ -476,10 +476,10 @@ Fixed 2026-12-22:
 - found by its delta review: a zero fee credit no longer drops an existing recipient from the root on a chain
   with the storage net-change rule but without the unchanged-account rule (introduced by the first fix, never
   on main); of two faults in a block the first in transaction order is reported, as on the serial path.
-After the fixes the differential shows no difference in state root or stored rows: 4,000 mixed blocks under
+Measured on b3f411883 (before the last two fixes above), the differential shows no difference in state root or stored rows: 4,000 mixed blocks under
 Osaka and 4,000 under Cancun, both with the net-change rule (up to 60 transactions each; about 5% of them
 fall back to serial). Rule sets without that rule run serial, so the comparison says nothing there. Receipt
-metadata and the order of writer calls still differ; neither enters a root. Not covered by any
+metadata and the set and order of writer calls still differ; neither enters a root. Not covered by any
 serial/parallel test: blob transactions, EIP-6110 deposit logs, EIP-7251 requests, sequences of blocks.
 Profile 1 refuses both switches at the start: `--parallel-evm` and, since 2026-12-22,
 `N42_MINER_PARALLEL_FILL` (the builder's use of the same executor).

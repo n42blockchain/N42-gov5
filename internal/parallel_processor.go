@@ -553,9 +553,11 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	// The serial path takes every transaction's gas limit out of one block
 	// pool and returns what it did not use, so a transaction whose limit
 	// exceeds the rest fails the block. Found in transaction order together
-	// with the failures below: the first of them is the serial path's error,
-	// and the import retries some errors. (The builder picks its candidates by
-	// declared gas within the block's limit.)
+	// with the failures below, so the first faulty transaction is the serial
+	// path's one: the import retries some errors. (If that transaction also
+	// fails a check serial makes after taking the gas, such as intrinsic gas,
+	// the error text can differ. The builder picks its candidates by declared
+	// gas within the block's limit.)
 	if !lenient {
 		left := concreteHeader.GasLimit
 		for i := 0; i < numTxs && results[i].Err == nil; i++ {
