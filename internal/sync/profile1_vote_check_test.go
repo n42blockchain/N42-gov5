@@ -161,3 +161,21 @@ func TestProfile1PassedBlockIsReportedAgain(t *testing.T) {
 		t.Fatalf("calls=%d reports=%x, want 2 calls and one report of %x", chain.callCount(), notifier.again, passed.Hash())
 	}
 }
+
+// notAppliedP1Chain holds no block as applied (unwound since the check).
+type notAppliedP1Chain struct{ *p1TestChain }
+
+func (c *notAppliedP1Chain) HasAppliedBlock(types.Hash, uint64) bool { return false }
+
+// A block that passed but is no longer applied is not reported again.
+func TestProfile1PassedBlockNotAppliedIsNotReported(t *testing.T) {
+	notifier := &passedAgainNotifier{}
+	chain := &notAppliedP1Chain{&p1TestChain{deferredTestChain: &deferredTestChain{results: []deferredResult{{checked: true}}}, cfg: p1Config}}
+	svc := &Service{cfg: &config{chain: chain, blockImportNotifier: notifier}}
+	blk := testBlock(25, types.Hash{0xA8})
+	svc.p1Verdicts.put(blk.Hash(), true)
+	svc.profile1CheckImported(blk)
+	if len(notifier.again) != 0 || chain.callCount() != 0 {
+		t.Fatalf("%d reports, %d checks of a block that is not applied, want none", len(notifier.again), chain.callCount())
+	}
+}

@@ -1,0 +1,17 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package node
+
+import (
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/miner"
+	n42sync "github.com/n42blockchain/N42/internal/sync"
+)
+
+// These interfaces are found by type assertion at run time: a renamed method
+// would switch the feature off without a word.
+var (
+	_ n42sync.PassedBlockNotifier   = (*hotstuff.Service)(nil)
+	_ hotstuff.CommitLineageChecker = (*miner.Miner)(nil)
+)
