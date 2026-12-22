@@ -41,6 +41,8 @@ type QMDBRootComputer struct {
 	flushedThrough  uint64         // entry-log slots already persisted (for incremental flush)
 	stagedFlushed   uint64         // FlushTo's advanced cursor, adopted only by CommitFlushed
 	stagedValid     bool           // stagedFlushed holds a not-yet-committed FlushTo
+	stagedFirst     uint64         // two flushes staged (StartFlushToStaged): the end of the first; else 0
+	evictFirst      uint64         // the same cursor once committed, for the next eviction's lag; else 0
 	mdbxIdx         *qmdbMDBXIndex // non-nil when the live-key index is MDBX-backed
 	indexTrusted    uint64         // slot cursor below which the in-RAM index matches the store (ReloadForBuild fast path); 0 = never fully loaded
 	indexDelta      int            // live-bits minus index-size baseline after the last full rebuild (fossil slots; see LoadFromTrustedIndex)
@@ -127,12 +129,17 @@ func (r *QMDBRootComputer) SetEvictLag(k int) {
 // evictLaggedLocked evicts through `through` per the residency lag
 // (qmdb.EvictLag). Caller holds readers exclusively.
 func (r *QMDBRootComputer) evictLaggedLocked(through uint64) {
-	if through > r.retainedEntries {
-		through -= r.retainedEntries
-	} else {
-		through = 0
+	retained := func(c uint64) uint64 {
+		if c > r.retainedEntries {
+			return c - r.retainedEntries
+		}
+		return 0
 	}
-	r.evictLag.Evict(r.t, through, r.flushedThrough)
+	if r.evictFirst != 0 {
+		r.evictLag.Note(retained(r.evictFirst))
+		r.evictFirst = 0
+	}
+	r.evictLag.Evict(r.t, retained(through), r.flushedThrough)
 }
 
 // Lookup reads the live value for keyHash from another goroutine. cold is
@@ -394,6 +401,7 @@ func (r *QMDBRootComputer) RewindForUndo(cold kv.Getter, u *qmdb.BlockUndo) erro
 		r.flushedThrough = u.PrevNextSlot
 	}
 	r.stagedValid = false
+	r.stagedFirst, r.evictFirst = 0, 0
 	return nil
 }
 
@@ -482,6 +490,7 @@ func (r *QMDBRootComputer) loadFromLocked(g qmdb.Getter) error {
 	}
 	r.flushedThrough = r.t.NextSlot()
 	r.stagedValid = false // any staged flush described the abandoned layout
+	r.stagedFirst, r.evictFirst = 0, 0
 	r.indexTrusted = r.t.NextSlot()
 	// Baseline for trusted-reload reconciliation: fossil live bits (rows lost
 	// to the fixed deadFlushed carryover bug) make this nonzero fleet-wide;
@@ -570,6 +579,7 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 func (r *QMDBRootComputer) afterReload(g qmdb.Getter, path string, since time.Time) {
 	r.flushedThrough = r.t.NextSlot()
 	r.stagedValid = false
+	r.stagedFirst, r.evictFirst = 0, 0
 	r.indexTrusted = r.t.NextSlot()
 	r.indexDelta = r.t.LiveBits() - r.t.LiveCount()
 	if reloadVerify {
@@ -684,6 +694,15 @@ func (r *QMDBRootComputer) FlushTo(p qmdb.Putter) (int, error) {
 
 // flushToLocked is FlushTo with readers held exclusively.
 func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
+	return r.flushLocked(p, false)
+}
+
+// flushLocked is flushToLocked; with extend the flush goes on top of the
+// staged one, into the same transaction (qmdb.Tree.FlushToStaged).
+func (r *QMDBRootComputer) flushLocked(p qmdb.Putter, extend bool) (int, error) {
+	if extend && !r.stagedValid {
+		return 0, errors.New("qmdb: no staged flush to extend")
+	}
 	// Settle the batch's accumulated death-stamp deltas first (one
 	// read-modify-write per touched twig per batch), same tx as the flush.
 	tHist := time.Now()
@@ -692,9 +711,18 @@ func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	next, n, err := r.t.FlushTo(p, r.flushedThrough)
+	var next uint64
+	var n int
+	if extend {
+		next, n, err = r.t.FlushToStaged(p)
+	} else {
+		next, n, err = r.t.FlushTo(p, r.flushedThrough)
+	}
 	if err != nil {
 		return n, err
+	}
+	if extend {
+		r.stagedFirst = r.stagedFlushed
 	}
 	r.stagedFlushed = next
 	r.stagedValid = true
@@ -725,6 +753,7 @@ func (r *QMDBRootComputer) CommitFlushed() {
 		r.flushedThrough = r.stagedFlushed
 		r.stagedValid = false
 	}
+	r.evictFirst, r.stagedFirst = r.stagedFirst, 0
 	r.t.CommitFlush()
 }
 
@@ -741,6 +770,7 @@ func (r *QMDBRootComputer) AbortFlushed() {
 
 func (r *QMDBRootComputer) abortFlushedLocked() {
 	r.stagedValid = false
+	r.stagedFirst = 0
 	r.t.AbortFlush()
 }
 
@@ -870,6 +900,7 @@ func (r *QMDBRootComputer) AdoptOwnAppends(liveNext, liveFlushed uint64) bool {
 		r.flushedThrough = liveFlushed
 	}
 	r.stagedValid = false
+	r.stagedFirst, r.evictFirst = 0, 0
 	r.indexDelta = r.t.LiveBits() - r.t.LiveCount()
 	if r.evictLag.K > 0 {
 		r.t.AdoptFlushedKeep()

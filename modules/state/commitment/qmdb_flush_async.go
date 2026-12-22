@@ -76,6 +76,19 @@ func (c *FlushCapture) Took() time.Duration {
 // On a flush error the staged flush is aborted (AbortFlushed) before the
 // lock is released.
 func (r *QMDBRootComputer) StartFlushTo(p qmdb.Putter, evictFirst bool) *FlushCapture {
+	return r.startFlush(p, evictFirst, false)
+}
+
+// StartFlushToStaged is StartFlushTo on top of a flush whose transaction has
+// not committed yet; p's rows go into that transaction after the first
+// flush's. Nothing is evicted before it. One CommitFlushed (or AbortFlushed)
+// settles both flushes. A flush error aborts both: the shared transaction
+// must then roll back.
+func (r *QMDBRootComputer) StartFlushToStaged(p qmdb.Putter) *FlushCapture {
+	return r.startFlush(p, false, true)
+}
+
+func (r *QMDBRootComputer) startFlush(p qmdb.Putter, evictFirst, extend bool) *FlushCapture {
 	c := &FlushCapture{done: make(chan struct{})}
 	unlock := r.lockWriter(holderFlushAsync)
 	go func() {
@@ -86,7 +99,7 @@ func (r *QMDBRootComputer) StartFlushTo(p qmdb.Putter, evictFirst bool) *FlushCa
 			c.st.EvictTwig = r.t.LastEvictStats()
 		}
 		c.st.Evict = time.Since(t0)
-		c.n, c.err = r.flushToLocked(p)
+		c.n, c.err = r.flushLocked(p, extend)
 		c.st.Flush = r.t.LastFlushStats()
 		c.st.Hist = r.lastFlushHist
 		if c.err != nil {
