@@ -12,7 +12,8 @@
 // the service logs both sides, raises hotstuff_conflicting_commit_total and
 // hotstuff_safety_halted, and stops participating on this chain: no block
 // production, and no outbound consensus message (votes, proposals,
-// timeouts). Inbound processing continues so the evidence stays observable.
+// timeouts). It still answers requests for view reports and certificates:
+// they state what the node holds and commit it to nothing new. Inbound processing continues so the evidence stays observable.
 // The halt is durable (safety_halt_file.go): a restart starts halted until an
 // operator has decided which chain is correct and moved the file away.
 //
@@ -63,10 +64,7 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 			"local committed QC: view %d block %s\ncommitted head: %d %s",
 			source, uint64(qcView), qcHash.Hex(), ce.TargetNumber, ce.Height, ce.Committed.Hex(), ce.Incoming.Hex(),
 			uint64(lastView), lastHash.Hex(), ce.CommittedHeadNumber, ce.CommittedHead.Hex())
-		if werr := writeSafetyHaltFile(s.engine.DataDir(), evidence); werr != nil {
-			log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
-				"do not restart it", "err", werr)
-		}
+		s.recordSafetyHalt(evidence)
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT -- halting block production and voting on this chain. "+
 		"A verified CommitQC names a block that does not extend this node's committed chain; "+

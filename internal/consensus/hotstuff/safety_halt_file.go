@@ -21,6 +21,11 @@ import (
 // SafetyHaltFileName is the halt file's name in the node's datadir.
 const SafetyHaltFileName = "hotstuff-safety-halt"
 
+var errNoHaltDataDir = errors.New("no datadir configured for the safety halt file")
+
+// haltFileRetry is the pause between attempts to write the halt file.
+var haltFileRetry = 10 * time.Second
+
 // SafetyHaltFilePath is the halt file's path in dataDir.
 func SafetyHaltFilePath(dataDir string) string {
 	return filepath.Join(dataDir, SafetyHaltFileName)
@@ -28,14 +33,20 @@ func SafetyHaltFilePath(dataDir string) string {
 
 // writeSafetyHaltFile records the halt in dataDir and makes it durable: the
 // file is synced, then the directory entry. An existing file is kept, the
-// first conflict is the evidence; its mere presence is the halt.
+// first conflict is the evidence; its mere presence is the halt. It is
+// synced again all the same, since the write that made it may have failed
+// half way.
 func writeSafetyHaltFile(dataDir, evidence string) error {
 	if dataDir == "" {
-		return errors.New("no datadir configured for the safety halt file")
+		return errNoHaltDataDir
 	}
-	f, err := os.OpenFile(SafetyHaltFilePath(dataDir), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	path := SafetyHaltFilePath(dataDir)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
-		return nil
+		if f, err = os.Open(path); err != nil {
+			return err
+		}
+		return errors.Join(f.Sync(), f.Close(), syncHaltDir(dataDir))
 	}
 	if err != nil {
 		return err
@@ -43,16 +54,52 @@ func writeSafetyHaltFile(dataDir, evidence string) error {
 	_, werr := fmt.Fprintf(f, "time: %s\n%s\n"+
 		"A verified CommitQC named a block that does not extend this node's committed chain.\n"+
 		"The node starts halted while this file exists: it neither votes nor produces.\n"+
-		"Move the file out of the datadir only after deciding which chain is correct.\n",
+		"Decide which chain is correct before moving the file out of the datadir. The consensus record of this node\n"+
+		"may hold the conflicting QC as its lock or its last commit: examine it, and rebuild the node if it was on\n"+
+		"the wrong side.\n",
 		time.Now().UTC().Format(time.RFC3339), evidence)
 	if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
 		return err
 	}
+	return syncHaltDir(dataDir)
+}
+
+func syncHaltDir(dataDir string) error {
 	dir, err := os.Open(dataDir)
 	if err != nil {
 		return err
 	}
 	return errors.Join(dir.Sync(), dir.Close())
+}
+
+// recordSafetyHalt writes the halt file. A failed write is tried again until
+// it succeeds or the service stops: until then only this process knows that
+// the node must stay halted.
+func (s *Service) recordSafetyHalt(evidence string) {
+	dataDir := s.engine.DataDir()
+	err := writeSafetyHaltFile(dataDir, evidence)
+	if err == nil {
+		return
+	}
+	log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
+		"do not restart it", "err", err)
+	if errors.Is(err, errNoHaltDataDir) {
+		return
+	}
+	every := haltFileRetry
+	go func() {
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(every):
+			}
+			if err := writeSafetyHaltFile(dataDir, evidence); err == nil {
+				log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(dataDir))
+				return
+			}
+		}
+	}()
 }
 
 // restoreSafetyHalt halts the node when dataDir holds the halt file, or when

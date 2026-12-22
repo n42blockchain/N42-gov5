@@ -100,3 +100,36 @@ func TestP1EvictionKeepsLockedAndCommitted(t *testing.T) {
 		next++
 	}
 }
+
+// Protection is only against eviction by size: a lock that moves on frees
+// the old block, an unwind still withdraws a locked block's records, and a
+// kept block keeps its "not durable" mark.
+func TestP1EvictionProtectionEnds(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	l1, l2 := types.Hash{0xB1}, types.Hash{0xB2}
+	n := 0
+	fill := func(k int) {
+		for i := 0; i < k; i++ {
+			n++
+			e.rememberImported(types.Hash{0xEE, byte(n), byte(n >> 8)}, types.Hash{0x01})
+		}
+	}
+	e.mu.Lock()
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 4, BlockHash: l1})
+	e.rememberImportedAt(l1, types.Hash{0x01}, true)
+	fill(2 * MaxImportedBlocks)
+	if !e.importedBlocks[l1] || !e.notDurable[l1] {
+		t.Fatal("locked block or its not-durable mark lost")
+	}
+	e.rememberImported(l2, l1)
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: l2})
+	fill(1)
+	if e.importedBlocks[l1] || e.notDurable[l1] {
+		t.Fatal("the former lock is not the next one evicted")
+	}
+	e.mu.Unlock()
+	if dropped := e.DropUnwoundImports([]types.Hash{l2}); dropped != 1 || e.importedBlocks[l2] {
+		t.Fatalf("unwound locked block kept its import mark (dropped %d)", dropped)
+	}
+}

@@ -6,6 +6,7 @@ package hotstuff
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -91,4 +92,44 @@ func TestSafetyHaltUnreadableFileHalts(t *testing.T) {
 	if !s.SafetyHalted() {
 		t.Fatal("unreadable halt file did not halt the node")
 	}
+}
+
+// A halted leader that restarts bound to a block it holds pushes nothing when
+// sync reports it caught up; the same node without the halt does.
+func TestSafetyHaltStopsCaughtUpRepush(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for _, halted := range []bool{true, false} {
+		_, _, s, p, _ := reproposeServiceAt(t, setup, 5, 1)
+		s.safetyHalted.Store(halted)
+		s.NotifyCaughtUp()
+		if got := len(p.repushed); (got == 0) != halted {
+			t.Fatalf("halted %v: %d blocks re-pushed", halted, got)
+		}
+	}
+}
+
+// A halt file that cannot be written is tried again until it is there.
+func TestSafetyHaltFileIsRetried(t *testing.T) {
+	defer func(d time.Duration) { haltFileRetry = d }(haltFileRetry)
+	haltFileRetry = 5 * time.Millisecond
+	dir := filepath.Join(t.TempDir(), "missing")
+	s, _, producer := hsTNewOutputService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.ctx = ctx
+	s.engine.SetDataDir(dir)
+	haltByConflict(s, producer, types.HexToHash("0xbb"))
+	if !s.SafetyHalted() {
+		t.Fatal("not halted")
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1000; i++ {
+		if _, err := os.Stat(SafetyHaltFilePath(dir)); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("halt file never written")
 }

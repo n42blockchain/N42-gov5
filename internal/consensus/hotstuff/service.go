@@ -3315,6 +3315,11 @@ type HeldBlockRepusher interface {
 // announcement did nothing. A re-proposal that was decided but then sent
 // nothing (the view moved before the settle step) is not acted.
 func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent, acted bool, err error) {
+	// A halted node announces nothing, at the start or when sync reports
+	// caught up: the re-push of a held block does not pass haltDropsOutput.
+	if s.safetyHalted.Load() {
+		return false, false, nil
+	}
 	var (
 		blk  block.IBlock
 		held *StartViewBlock
@@ -3398,11 +3403,6 @@ type TopicPeerCounter interface {
 // nothing): the view timer announces the view, and R3(a) opens at once.
 // Nothing is done once the node has left its start view.
 func (s *Service) startAnnounceStartView() {
-	// A halted node announces nothing: the re-push of a held block does not
-	// pass haltDropsOutput.
-	if s.safetyHalted.Load() {
-		return
-	}
 	ce := s.consensusEngine()
 	if ce == nil || !s.journalStart || s.viewCertArmAtStart || s.p2p == nil {
 		return
