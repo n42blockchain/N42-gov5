@@ -63,10 +63,10 @@ func TestCallReadsAncestorHashes(t *testing.T) {
 	}
 
 	// The call holds one read transaction and needs no second one.
-	limited := *api
+	limited := apiXNewAPIForFixture(fx)
 	limited.bc = noHeaderChain{IBlockChain: api.bc, t: t}
 	code := hashReturnCode(3)
-	res, err := DoCall(context.Background(), &limited, args, latest, &StateOverride{probe: {Code: &code}}, 0, 1_000_000)
+	res, err := DoCall(context.Background(), limited, args, latest, &StateOverride{probe: {Code: &code}}, 0, 1_000_000)
 	require.NoError(t, err)
 	require.Equal(t, hashAt(head-3), types.BytesToHash(res.Return()))
 
