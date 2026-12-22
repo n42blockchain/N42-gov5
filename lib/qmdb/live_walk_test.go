@@ -122,6 +122,21 @@ func TestWalkLiveRefusesIncompleteTree(t *testing.T) {
 		tr.idx.Delete(key(9))
 		expect(t, tr, "does not map live slot 9")
 	})
+	t.Run("live key indexed at another slot", func(t *testing.T) {
+		tr, _ := walkTree(t, nil)
+		tr.idx.Put(key(9), 10)
+		expect(t, tr, "does not map live slot 9")
+	})
+	t.Run("live bit beyond the entry log", func(t *testing.T) {
+		tr, _ := walkTree(t, nil)
+		tr.nextSlot--
+		expect(t, tr, "beyond the entry log")
+	})
+	t.Run("twig not loaded", func(t *testing.T) {
+		tr, _ := walkTree(t, nil)
+		tr.twigs[1] = nil
+		expect(t, tr, "twig 1 is not loaded")
+	})
 	t.Run("indexed key not live", func(t *testing.T) {
 		tr, _ := walkTree(t, nil)
 		tr.idx.Put(key(1<<40), 4)

@@ -11,7 +11,8 @@ import "fmt"
 // nothing per key. It succeeds only when every live entry was visited: an
 // entry that cannot be read, that the index does not map to its slot, or a
 // number of live bits other than LiveCount is an error. An error from fn stops
-// the walk and is returned. fn must not modify the tree or keep value.
+// the walk and is returned. fn must not modify the tree or keep value. Like the
+// other reads, WalkLive takes no lock: the caller must keep writers out.
 func (t *Tree) WalkLive(fn func(slot uint64, keyHash Hash, value []byte) error) error {
 	var visited uint64
 	for id, tw := range t.twigs {
