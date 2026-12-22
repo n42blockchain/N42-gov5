@@ -720,6 +720,23 @@ func (e *ConsensusEngine) IsCurrentLeader() bool {
 	return e.isLeader(e.myIndex, e.roundState.CurrentView(), e.validatorSet())
 }
 
+// LeadsAfter reports whether this validator leads the view after parentView,
+// or the current one when that is later: the view a child of a block of
+// parentView is expected in. It is a prediction; the proposal rules are
+// applied when that view starts.
+func (e *ConsensusEngine) LeadsAfter(parentView ViewNumber) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.removed || !e.isMember() {
+		return false
+	}
+	view := parentView + 1
+	if cur := e.roundState.CurrentView(); cur > view {
+		view = cur
+	}
+	return e.isLeader(e.myIndex, view, e.validatorSet())
+}
+
 // LeaderForView resolves a leader under this engine's immutable chain rule.
 // The supplied validator set may be current or historical.
 func (e *ConsensusEngine) LeaderForView(view ViewNumber, vs *ValidatorSet) ValidatorIndex {

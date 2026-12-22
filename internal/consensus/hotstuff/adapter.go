@@ -967,6 +967,22 @@ func (h *HotStuff) AssembleWithoutExecution(chain consensus.ChainHeaderReader, h
 	return b, nil
 }
 
+// ExpectsToLeadChildOf predicts whether this node proposes the child of
+// parent, a block of its header's view (the miner's drafts under
+// N42_K1_PIPELINE).
+func (h *HotStuff) ExpectsToLeadChildOf(parent *block.Header) bool {
+	ce := h.Engine()
+	if ce == nil || parent == nil {
+		return false
+	}
+	view, err := ExtractViewFromExtra(parent.Extra)
+	if err != nil {
+		// Genesis has no view.
+		view = 0
+	}
+	return ce.LeadsAfter(view)
+}
+
 // NotifyBlockAvailable tells the engine this node holds every frame of a
 // block it sealed without executing (P2a): with vote on availability the
 // leader's own Round-2 gate is then met, as a follower's is by its check.
