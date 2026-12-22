@@ -401,9 +401,21 @@ func feRunDirect(t *testing.T, floorOf func(ViewNumber) ViewNumber) {
 			t.Fatalf("node %d record view %d floor %d, want %d / %d", i, st.View, st.VoteFloor, E, E)
 		}
 	}
+	// No certificate enters E, so no member answers a view request until it
+	// holds TC(E).
+	for i, e := range f.engines {
+		if _, err := e.BuildViewReport(types.Hash{1}); !errors.Is(err, ErrViewReportWithheld) {
+			t.Fatalf("node %d view report at E without TC(E): %v, want ErrViewReportWithheld", i, err)
+		}
+	}
 	commit, steps, ok := f.feWalk(feAll(n), 0, F, 20)
 	if !ok {
 		t.Fatalf("no commit at or above F = %d after %d steps; views:%s", F, steps, feViews(f))
+	}
+	for i, e := range f.engines {
+		if _, err := e.BuildViewReport(types.Hash{2}); err != nil {
+			t.Fatalf("node %d view report after TC(E): %v", i, err)
+		}
 	}
 	vat := rule.VAT(E)
 	if commit != vat {
