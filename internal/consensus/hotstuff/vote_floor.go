@@ -6,7 +6,12 @@
 // floor comes from the operator (--consensus.vote-floor) or, on profile 1,
 // from V14-1 signed view reports (VAT(N0), view_report_service.go). Until one
 // of them gives it, the node abstains -- it sends Timeouts, never votes or
-// proposes. The floor is journalled, so a restart keeps it.
+// proposes, and it answers no view report either. The floor is journalled,
+// so a restart keeps it.
+//
+// A brand-new chain therefore does not start by itself: its members have no
+// record, abstain, and do not answer each other. The operators say that the
+// keys never signed by starting every validator with --consensus.vote-floor 0.
 
 package hotstuff
 
@@ -27,7 +32,8 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	}
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
-		"detail", "Timeouts only, no votes, no proposals, until 2f+1 signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)")
+		"detail", "Timeouts only, no votes, no proposals, no view reports, until 2f+1 other members' signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)",
+		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0; never give 0 to a key that may have signed on this chain")
 }
 
 // RestoreVoteFloor reinstates a journalled floor (AM43): an established

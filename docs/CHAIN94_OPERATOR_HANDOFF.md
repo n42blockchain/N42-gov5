@@ -63,6 +63,15 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   (source: internal/node/node.go:306).
 - `--consensus.vote-floor`: cmd/n42/cmd.go:150. Only for a start that has to
   supply a floor (section 5).
+- A brand-new profile-1 chain does not start by itself. Its validators have no
+  vote record, so they abstain, and an abstaining validator sends no view
+  report. Start every validator once with `--consensus.vote-floor 0`, which
+  says that its key never signed on this chain. Then remove the flag. Never
+  give 0 to a key that may have signed.
+- A validator with a floor sends no view report until it holds a certificate
+  that enters its floor or a later view. While more than f validators are in
+  that state, another validator that lost its record gets no floor from
+  reports. It needs an operator floor.
 
 Rules for a validator (`--engine.miner`):
 

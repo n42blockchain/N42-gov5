@@ -2213,10 +2213,10 @@ func (s *Service) recoverState() error {
 			return fmt.Errorf("drop unverified entry certificates: %w", err)
 		}
 	}
-	logV14StartRule(ce, state, noJournal)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
 	}
+	logV14StartRule(ce, state, noJournal)
 
 	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
@@ -3524,21 +3524,24 @@ func (s *Service) NotifyCaughtUp() {
 // logV14StartRule applies the V14-1 start rule on a profile-1 member and
 // logs it in one line ("hotstuff: V14-1 start rule E/S"). E is the
 // maximal enter() over the journalled certificates, S the highest view the
-// vote record says was signed. E >= S: consistent, nothing changes. E < S
+// key may have signed: the vote record and the vote floor in force (call it
+// after applyVoteFloor). E >= S: consistent, nothing changes. E < S
 // with a journal (first upgrade from v1.3, a v1.3 interlude, a damaged
 // entry section): no abstention, the node signs by its vote record as the
 // pin does, but withholds V14-1 view reports until it holds a certificate
-// with enter() >= S. No journal: the AM43 abstention as before.
+// with enter() >= S. No journal: S is the operator floor, and without one
+// the member abstains (AM43) and sends no report.
 func logV14StartRule(ce *ConsensusEngine, state *ConsensusState, noJournal bool) {
 	if !ce.profile1() {
 		return
 	}
 	rule := ce.EnterRule()
+	floor, _ := ce.VoteFloor()
 	if noJournal {
-		log.Warn("hotstuff: V14-1 start rule E/S", "E", 0, "S", 0, "mode", "no-journal")
+		log.Warn("hotstuff: V14-1 start rule E/S", "E", 0, "S", floor, "mode", "no-journal")
 		return
 	}
-	enter, signed := JournalEnter(state, rule), JournalSigned(state)
+	enter, signed := JournalEnter(state, rule), max(JournalSigned(state), floor)
 	if enter >= signed {
 		log.Info("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "consistent")
 		return

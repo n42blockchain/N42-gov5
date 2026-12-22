@@ -19,10 +19,11 @@ import (
 // reports (not profile 1, no H2-v4 identity, or not a member).
 var ErrViewReportUnavailable = errors.New("view report: not a profile-1 member with an H2-v4 identity")
 
-// ErrViewReportWithheld: the V14-1 start rule found E < S in the journal
-// and this node holds no certificate with enter() >= S yet; it answers no
-// view request (WithholdViewReportsBelow).
-var ErrViewReportWithheld = errors.New("view report: withheld, E < S since the start")
+// ErrViewReportWithheld: this member answers no view request, because its
+// key may have signed in a view its best certificate does not cover. Either
+// it abstains (no record, no floor: nobody knows what the key signed), or it
+// holds no certificate with enter() >= S, S = max(vote record, vote floor).
+var ErrViewReportWithheld = errors.New("view report: withheld, no certificate covers every view this key may have signed")
 
 // JournalEnter is E of the V14-1 start rule: the maximal enter() over the
 // certificates a journal record holds (lock, committed QC, entry TC, entry
@@ -44,31 +45,63 @@ func JournalEnter(st *ConsensusState, rule EnterRule) ViewNumber {
 	return e
 }
 
-// JournalSigned is S of the V14-1 start rule: the highest view the record
-// says this node signed in (Round-1 vote, commit vote, Timeout).
+// JournalSigned is S of the V14-1 start rule: the highest view this key may
+// have signed in according to the record (Round-1 vote, commit vote,
+// Timeout, and the vote floor, which stands for a record that was lost).
 func JournalSigned(st *ConsensusState) ViewNumber {
 	if st == nil {
 		return 0
 	}
-	return max(st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView)
+	return max(st.LastVotedView, st.LastCommitVotedView, st.HighestTimeoutView, st.VoteFloor)
 }
 
 // WithholdViewReportsBelow makes the responder answer no view request
 // until it holds a certificate with enter() >= s (the V14-1 start rule for
-// a journal with E < S). Must only be called before the engine starts
-// processing events.
+// a journal with E < S). The vote floor needs no call: every answer is
+// checked against it (viewReportSignedLocked). Must only be called before
+// the engine starts processing events.
 func (e *ConsensusEngine) WithholdViewReportsBelow(s ViewNumber) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.reportsWithheldBelow = s
 }
 
-// ViewReportsWithheld reports whether the responder still withholds
-// (E < S since the start).
+// ViewReportsWithheld reports whether the responder answers no view request
+// now: it abstains, or no certificate it holds reaches S.
 func (e *ConsensusEngine) ViewReportsWithheld() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.reportsWithheldBelow > 0
+	if e.floorPending {
+		return true
+	}
+	rule := e.enterRuleLocked()
+	best := e.bestViewReportCertLocked(rule)
+	return rule.Enter(best.kind, best.view) < e.viewReportSignedLocked()
+}
+
+// viewReportSignedLocked is the view a reported certificate must reach by
+// enter(): the vote floor in force, whatever set it and whenever (operator,
+// journal, signed view reports), and the S the start rule found. The
+// requester takes a report as covering every view the reporter's key may
+// have signed; below the floor that is unknown. Caller must hold e.mu.
+func (e *ConsensusEngine) viewReportSignedLocked() ViewNumber {
+	return max(e.reportsWithheldBelow, e.voteFloor)
+}
+
+// bestViewReportCertLocked is the held certificate with the maximal enter().
+// Every held certificate competes by enter(): a TC that entered a later
+// tenure window beats a QC of a higher view. The held certificates only
+// rise (lock, committed QC, EntryQC, highest TC, JC), so the reported
+// enter() never goes down. A node that holds none reports genesis. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) bestViewReportCertLocked(rule EnterRule) viewReportCert {
+	best, _ := e.viewReportQCLocked(&QuorumCertificate{})
+	for i, c := range e.heldViewReportCertsLocked(true) {
+		if i == 0 || betterViewReportCert(rule, c, best) {
+			best = c
+		}
+	}
+	return best
 }
 
 // viewReportReadyLocked reports whether V14-1 applies to this engine.
@@ -243,36 +276,35 @@ func (e *ConsensusEngine) heldViewReportCertsLocked(withJC bool) []viewReportCer
 // certificate, QC, TC or JC, with the maximal enter() (ties: the higher
 // view, then QC, TC, JC; tenure amendment), with
 // v_m = min(current view, enter(cert)), signed over nonce. A node that
-// holds only the genesis QC reports it. A journal-less node answers too: it
-// reports only certificates it verified.
+// holds only the genesis QC reports it.
+//
+// Invariant: a report covers every view the reporter's key may have signed.
+// So a member that abstains (no record, no floor) sends none, and a member
+// with a floor sends none until it holds a certificate with enter() at or
+// above it. Otherwise two keys that lose their records one after the other,
+// plus one liar, can give a second Round-1 vote in one view.
 func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.viewReportReadyLocked() {
 		return nil, ErrViewReportUnavailable
 	}
-	// Every held certificate competes by enter(): a TC that entered a later
-	// tenure window beats a QC of a higher view. The held certificates only
-	// rise (lock, committed QC, EntryQC, highest TC, JC), so the reported
-	// enter() never goes down. A node that holds none reports genesis.
-	rule := e.enterRuleLocked()
-	best, _ := e.viewReportQCLocked(&QuorumCertificate{})
-	for i, c := range e.heldViewReportCertsLocked(true) {
-		if i == 0 || betterViewReportCert(rule, c, best) {
-			best = c
-		}
+	if e.floorPending {
+		return nil, ErrViewReportWithheld
 	}
-	if s := e.reportsWithheldBelow; s > 0 {
-		enter := rule.Enter(best.kind, best.view)
-		if enter < s {
-			if enter != e.reportsWithheldLoggedE {
-				e.reportsWithheldLoggedE = enter
-				log.Warn("hotstuff: view report refused: E<S", "E", enter, "S", s, "view", e.roundState.CurrentView())
-			}
-			return nil, ErrViewReportWithheld
+	rule := e.enterRuleLocked()
+	best := e.bestViewReportCertLocked(rule)
+	enter, s := rule.Enter(best.kind, best.view), e.viewReportSignedLocked()
+	if enter < s {
+		if enter != e.reportsWithheldLoggedE {
+			e.reportsWithheldLoggedE = enter
+			log.Warn("hotstuff: view report refused: E<S", "E", enter, "S", s, "floor", e.voteFloor, "view", e.roundState.CurrentView())
 		}
+		return nil, ErrViewReportWithheld
+	}
+	if e.reportsWithheldBelow > 0 || e.reportsWithheldLoggedE > 0 {
 		log.Warn("hotstuff: view reports resumed: E>=S", "E", enter, "S", s, "view", e.roundState.CurrentView())
-		e.reportsWithheldBelow = 0
+		e.reportsWithheldBelow, e.reportsWithheldLoggedE = 0, 0
 	}
 	vm := min(e.roundState.CurrentView(), rule.Enter(best.kind, best.view))
 	var zero types.Hash

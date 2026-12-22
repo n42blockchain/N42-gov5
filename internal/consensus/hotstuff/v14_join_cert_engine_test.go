@@ -11,6 +11,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -160,8 +161,13 @@ func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
 		t.Fatalf("journalled JC does not verify: %v", err)
 	}
 
-	// The responder reports it.
+	// The responder reports it, once the operator has said what the key signed:
+	// an abstaining member answers nobody.
 	nonce := types.Hash{0x4a}
+	if _, err := e.BuildViewReport(nonce); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("an abstaining member answered a view request: %v", err)
+	}
+	e.SetOperatorVoteFloor(5)
 	body, err := e.BuildViewReport(nonce)
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +211,10 @@ func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 		t.Fatalf("restart holds JC %+v, want view 4", held)
 	}
 	nonce := types.Hash{0x4b}
+	if _, err := e2.BuildViewReport(nonce); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("an abstaining member answered a view request after a restart: %v", err)
+	}
+	e2.SetOperatorVoteFloor(5)
 	body, err := e2.BuildViewReport(nonce)
 	if err != nil {
 		t.Fatal(err)
@@ -393,6 +403,9 @@ func TestTenure8TCSlotSurvivesHigherViewQC(t *testing.T) {
 		e.leaderTenure = 8
 		e.mu.Unlock()
 		e.SetRotateOnTimeout(true, 0)
+		if err := s.SetOperatorVoteFloor(0); err != nil { // a member that abstains reports nothing
+			t.Fatal(err)
+		}
 		if err := s.recoverState(); err != nil {
 			t.Fatal(err)
 		}
