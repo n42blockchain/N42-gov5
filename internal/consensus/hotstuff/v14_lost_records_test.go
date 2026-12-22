@@ -4,12 +4,14 @@
 // V14-1 with S = max(vote record, vote floor): a member answers no view
 // request while its key may have signed in a view its certificates do not
 // cover. testdata/v14_lost_records.json is the cross-client vector file
-// "n42-v14-lost-records-2" (sha256 76c17ad51f12a309fd4e17f765584b3169a2b70e37cc49aa3d06f85c04bc94dc).
+// "n42-v14-lost-records-3" (sha256: lostRecordsSHA256).
 
 package hotstuff
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +27,8 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
+
+const lostRecordsSHA256 = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97"
 
 type lostAnswer struct {
 	VM    uint64     `json:"v_m"`
@@ -55,6 +59,13 @@ type lostStep struct {
 		Voted ViewNumber `json:"voted"`
 		Lock  ViewNumber `json:"lock"`
 	} `json:"restarts_with"`
+	// The vote record alone is lost; a trace of DiskShows is left on the disk.
+	LosesVoteRecord bool       `json:"loses_vote_record"`
+	DiskShows       ViewNumber `json:"disk_shows_view"`
+	Starts          []struct {
+		Floor    uint64 `json:"floor"`
+		Accepted bool   `json:"accepted"`
+	} `json:"starts"`
 	IsAsked bool        `json:"is_asked"`
 	Answer  *lostAnswer `json:"answer"`
 
@@ -207,13 +218,32 @@ func (n *v14Net) addServer(name string, build func(types.Hash) ([]byte, error)) 
 	}})
 }
 
-// TestV14LostRecordVectors replays both cases on real engines. It does not
+// startOver starts a member without a vote record over a database that shows
+// view, with the operator floor. The trace is the header of a block that was
+// received and never committed: in gov5 the certificates are part of the vote
+// record and are lost with it (TestVoteStoreLostAloneNeverAllowsASecondVote).
+func (n *lostNet) startOver(view ViewNumber, floor uint64) error {
+	n.t.Helper()
+	base, _ := newTestServiceWithDB(n.t, n.setup)
+	storeHeader(n.t, base, 0, 0, 0)
+	storeHeader(n.t, base, 1, view, 1)
+	_, err := floorStartErr(n.t, n.setup, base, floor)
+	if err != nil && !strings.Contains(err.Error(), fmt.Sprintf("blocks up to view %d", view)) {
+		n.t.Fatalf("floor %d refused for another reason: %v", floor, err)
+	}
+	return err
+}
+
+// TestV14LostRecordVectors replays the cases on real engines. It does not
 // stop at a wrong answer, so a run against code without the rule shows what
 // follows from it: the floor 8 and the second Round-1 vote in view 16.
 func TestV14LostRecordVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/v14_lost_records.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != lostRecordsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, lostRecordsSHA256)
 	}
 	var file struct {
 		Schema  string `json:"schema"`
@@ -225,7 +255,7 @@ func TestV14LostRecordVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-2" || len(file.Vectors) != 3 {
+	if file.Schema != "n42-v14-lost-records-3" || len(file.Vectors) != 4 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	for _, withRule := range []bool{true, false} {
@@ -272,6 +302,27 @@ func TestV14LostRecordVectors(t *testing.T) {
 						continue
 					}
 					i := *s.Member
+					if s.LosesVoteRecord {
+						if len(s.Starts) == 0 {
+							t.Fatalf("step %d: no starts", k)
+						}
+						for _, st := range s.Starts {
+							if err := n.startOver(s.DiskShows, st.Floor); (err == nil) != st.Accepted {
+								t.Errorf("step %d: floor %d: %v, want accepted %v", k, st.Floor, err, st.Accepted)
+							}
+						}
+						n.fresh(i)
+						if w := s.WithoutTheRule; !withRule && w != nil {
+							// "member 1 votes B in view 16, its second Round-1 vote there"
+							n.engines[i].SetOperatorVoteFloor(w.Floor)
+							if !n.offer(i, "B") {
+								t.Fatalf("step %d: without the rule: no second vote (%s)", k, w.Then)
+							}
+							controls++
+							break
+						}
+						continue
+					}
 					switch {
 					case s.RestartsWith != nil:
 						if s.RestartsWith.Lock != 8 {
