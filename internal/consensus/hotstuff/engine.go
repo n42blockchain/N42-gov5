@@ -1871,15 +1871,18 @@ func (e *ConsensusEngine) IsCurrentLeader() bool {
 // (OutputSpeculativeBuild) runs during the view before the one its block is
 // proposed in, so stamping the current view there would name a view this node
 // does not lead. Profile 1 checks the header's view against its coinbase (B2),
-// and every follower refused such a block. With a leader tenure above one a
-// node can lead both views and this cannot tell a speculative build from a
-// current-view one; profile 1 runs tenure 1.
-func (e *ConsensusEngine) BuildView() ViewNumber {
+// and every follower refused such a block. A leader of both views (tenure
+// above one) builds for the next one when parent is the block it proposed in
+// the current view: such a child is justified by that view's QC, and its
+// header view must be above the justify view (AM38 item 6).
+func (e *ConsensusEngine) BuildView(parent types.Hash) ViewNumber {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	v := e.roundState.CurrentView()
 	if e.isLeader(e.myIndex, v, e.validatorSet()) {
-		return v
+		if own, voted := e.roundState.VotedHashInView(v); !voted || own != parent {
+			return v
+		}
 	}
 	if e.isLeader(e.myIndex, v+1, e.validatorSetForView(v+1)) {
 		return v + 1

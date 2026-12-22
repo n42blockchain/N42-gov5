@@ -135,7 +135,7 @@ func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
 	}
 	// Own proposals only: a block whose header view another member leads
 	// is never re-proposed (onBlockReady drops it).
-	if ce.LockedQC().View >= view || !ce.LeadsView(view) || view > ce.BuildView() {
+	if ce.LockedQC().View >= view || !ce.LeadsView(view) || view > ce.BuildView(hdr.ParentHash) {
 		return true
 	}
 	// The proposal needs the block's header view and parent. Their record is

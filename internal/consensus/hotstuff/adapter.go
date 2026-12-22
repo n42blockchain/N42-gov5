@@ -723,7 +723,7 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 			// (B2 binds the coinbase to that view's leader), including for a
 			// speculative build that runs during the previous view.
 			cur := view
-			view = ce.BuildView()
+			view = ce.BuildView(header.ParentHash)
 			rememberStamp = view == cur
 		}
 		lastCommittedQC := ce.LastCommittedQC()

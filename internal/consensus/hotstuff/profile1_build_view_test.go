@@ -31,8 +31,45 @@ func TestProfile1BuildViewNamesTheProposalView(t *testing.T) {
 		if i == next {
 			want = v + 1
 		}
-		if got := e.BuildView(); got != want {
+		if got := e.BuildView(types.Hash{0xB0}); got != want {
 			t.Errorf("node %d: BuildView = %d, want %d (current %d, leader %d, next leader %d)", i, got, want, v, cur, next)
+		}
+	}
+}
+
+// TestProfile1BuildViewInsideATenure: chain 94 runs tenure 8, so a leader
+// mostly builds on its own block of the current view. That child can only be
+// proposed in the next view: stamped with the current one, its header view
+// equals the justify view and every member refuses it (AM38 item 6).
+func TestProfile1BuildViewInsideATenure(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	e.leaderTenure = 8
+	parent, own := types.Hash{0xB0}, types.Hash{0xB1}
+	for _, tc := range []struct{ view, child ViewNumber }{
+		{33, 34}, // the leader of 33 leads 34 too
+		{39, 39}, // the last view of the tenure: another member leads 40
+	} {
+		e.mu.Lock()
+		e.roundState.AdvanceView(tc.view)
+		e.mu.Unlock()
+		if !e.LeadsView(tc.view) || e.LeadsView(tc.view+1) != (tc.child > tc.view) {
+			t.Fatalf("view %d: the tenure is not what the test needs", tc.view)
+		}
+		if got := e.BuildView(parent); got != tc.view {
+			t.Errorf("view %d, before the own proposal: BuildView %d", tc.view, got)
+		}
+		e.mu.Lock()
+		err := e.journalPrepareVote(tc.view, own)
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.BuildView(own); got != tc.child {
+			t.Errorf("view %d, a child of the block proposed in it: BuildView %d, want %d", tc.view, got, tc.child)
+		}
+		if got := e.BuildView(parent); got != tc.view {
+			t.Errorf("view %d, a sibling of the block proposed in it: BuildView %d", tc.view, got)
 		}
 	}
 }
