@@ -729,7 +729,7 @@ var e7aRoundBits = map[string]uint8{"prepare": 1, "commit": 2, "resend": 4, "pro
 // view_journal_failed): a restart could restore below the view and propose
 // a second block in it. Caller must hold e.mu.
 func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
-	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
+	if !e.signJournalRule() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
 		return
 	}
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
@@ -746,7 +746,7 @@ func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
 // journal does not apply (not profile 1, no journal, not a member).
 // Caller must hold e.mu.
 func (e *ConsensusEngine) viewEntryDurable(view ViewNumber) bool {
-	if !e.profile1() || e.voteJournal == nil || !e.isMember() {
+	if !e.signJournalRule() || e.voteJournal == nil || !e.isMember() {
 		return true
 	}
 	return e.journalledEntryView >= view

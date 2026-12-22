@@ -24,6 +24,7 @@ import (
 // is refused in a voted view, a known block only when it is not the one
 // voted for.
 func TestP1ProductionRefusedInVotedView(t *testing.T) {
+	defer SetSignJournalAllForTest(false)() // the profile-1 gate alone
 	setup := newTestSetup(t, 4)
 	const view ViewNumber = 5
 	h1, h2 := types.Hash{0xC1}, types.Hash{0xC2}
@@ -108,6 +109,7 @@ func TestP1ProposalInFreshViewUnaffected(t *testing.T) {
 // The propose-path check also holds off profile 1: a node never signs a
 // second block in a view it holds a vote in.
 func TestProposeRefusesOtherBlockInVotedView(t *testing.T) {
+	defer SetSignJournalAllForTest(false)() // the profile-1 gate alone
 	setup := newTestSetup(t, 4)
 	const view ViewNumber = 5
 	probe, _ := newTestEngine(t, setup, 0)

@@ -24,6 +24,7 @@ func productionRefusedCount(reason, stage string) uint64 {
 }
 
 func TestP1ProductionRefusedReasons(t *testing.T) {
+	defer SetSignJournalAllForTest(false)() // the profile-1 gate alone
 	setup := newTestSetup(t, 4)
 
 	plain, _ := newTestEngine(t, setup, 0)

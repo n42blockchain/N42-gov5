@@ -120,7 +120,7 @@ func (e *ConsensusEngine) productionRefusedLocked(view ViewNumber) string {
 // PhaseWaitingForProposal and the speculative build is for view+1. The
 // same block is still allowed so a re-push of it is not refused.
 func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHash types.Hash) string {
-	if !e.profile1() {
+	if !e.signJournalRule() {
 		return ""
 	}
 	switch {
@@ -128,9 +128,9 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 		return "view_journal_failed"
 	case e.roundState.TimedOutInView(view):
 		return "timed_out_view"
-	case e.floorPending:
+	case e.profile1() && e.floorPending:
 		return "no_journal_abstain"
-	case view <= e.voteFloor:
+	case e.profile1() && view <= e.voteFloor:
 		return "vote_floor"
 	}
 	if voted, ok := e.roundState.VotedHashInView(view); ok && (blockHash == (types.Hash{}) || blockHash != voted) {
@@ -156,7 +156,7 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Hash) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.profile1() {
+	if !e.signJournalRule() {
 		return ""
 	}
 	if reason := e.productionRefusedBlockLocked(view, blockHash); reason != "" {
@@ -198,7 +198,7 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 func (e *ConsensusEngine) RedirectSealReservation(view ViewNumber, from, kept types.Hash) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.profile1() {
+	if !e.signJournalRule() {
 		return ""
 	}
 	if view == e.sealReservedView && kept == e.sealReservedHash {

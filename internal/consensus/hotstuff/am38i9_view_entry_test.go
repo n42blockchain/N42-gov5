@@ -52,6 +52,7 @@ func am33bEngine(t *testing.T, setup *testSetup, idx int, atView ViewNumber, p1 
 
 // AM38 item 9: entering a view journals it; off profile 1 nothing changes.
 func TestAM38i9ViewEntryJournalled(t *testing.T) {
+	defer SetSignJournalAllForTest(false)() // the profile-1 gate alone
 	setup := newTestSetup(t, 4)
 	for _, p1 := range []bool{true, false} {
 		var e *ConsensusEngine

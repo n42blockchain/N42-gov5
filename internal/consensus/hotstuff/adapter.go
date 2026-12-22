@@ -1204,7 +1204,7 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 // block's view is also reserved in the journal (ReserveSealedBlock) before
 // it leaves the node. A header whose view does not decode is refused.
 func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, reserve bool) (ViewNumber, bool) {
-	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+	if !h.signJournalRule() {
 		return 0, false
 	}
 	ce := h.Engine()
@@ -1252,7 +1252,7 @@ func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
 // view moves to kept (RedirectSealReservation), journalled, before kept is
 // re-pushed and proposed in that view; true means kept must not be.
 func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool {
-	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+	if !h.signJournalRule() {
 		return false
 	}
 	ce := h.Engine()
