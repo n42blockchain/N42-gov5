@@ -68,8 +68,29 @@ var profile1EnvAllowedValue = map[string]string{
 	"N42_MDBX_SYNC": "durable",
 }
 
+// profile1EnvMustBeOff are switches that a Profile-1 node may only see
+// switched off: unset, empty, "false" or "0". The value is the reason shown
+// to the operator. Any other value is refused, also one the code reading the
+// switch would not take as on today. NO_SYNC has no N42_ prefix, so a launcher
+// that clears N42_* lets it through.
+var profile1EnvMustBeOff = map[string]string{
+	// lib/kv/mdbx applyDebugOverrides: SafeNoSync on every environment, the
+	// chaindata and the separate vote store alike. A power cut could then
+	// drop a vote record whose vote is already on the wire, and the
+	// restarted validator could sign a second, different vote in that view.
+	"NO_SYNC": "opens every MDBX database without fsync, so a power loss can drop vote records and blocks",
+	// The plain Account table stops being maintained. A later start without
+	// the pair would execute blocks from the stale rows, and the state-sync
+	// server would serve them (docs/OPEN_ISSUES.md). The node start refuses a
+	// datadir frozen this way by its accountFrozenAt marker.
+	"N42_STATE_WRITE_QMDB_ONLY": "freezes the plain Account table; a datadir that already ran with it must be rebuilt, unsetting it is not enough",
+	// "verify" is refused too: Profile 1 has one state source.
+	"N42_STATE_READ_QMDB": "experimental: moves every head-state read to the QMDB tree; a datadir that needs it has a frozen Account table and must be rebuilt",
+}
+
 // Profile1ForbiddenEnv returns, sorted, the names in environ ("KEY=VALUE"
-// entries, as os.Environ returns) that a Profile-1 node must refuse.
+// entries, as os.Environ returns) that a Profile-1 node must refuse. A name
+// from profile1EnvMustBeOff is followed by its reason in parentheses.
 func Profile1ForbiddenEnv(environ []string) []string {
 	exact := make(map[string]bool, len(profile1ForbiddenEnv))
 	for _, k := range profile1ForbiddenEnv {
@@ -85,6 +106,12 @@ func Profile1ForbiddenEnv(environ []string) []string {
 		if want, ok := profile1EnvAllowedValue[key]; ok {
 			if value != want {
 				out = append(out, key)
+			}
+			continue
+		}
+		if reason, ok := profile1EnvMustBeOff[key]; ok {
+			if value != "" && value != "false" && value != "0" {
+				out = append(out, key+" ("+reason+")")
 			}
 			continue
 		}

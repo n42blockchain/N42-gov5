@@ -42,7 +42,12 @@ type hsTP2P struct {
 
 func newHsTP2P(t *testing.T, h host.Host) *hsTP2P {
 	t.Helper()
-	ps, err := pubsub.NewGossipSub(context.Background(), h)
+	// Same queue sizes as the node (pubsubQueueSize in internal/p2p). The library
+	// default of 32 drops messages of a burst when the machine is busy.
+	const queueSize = 1024
+	ps, err := pubsub.NewGossipSub(context.Background(), h,
+		pubsub.WithPeerOutboundQueueSize(queueSize),
+		pubsub.WithValidateQueueSize(queueSize))
 	if err != nil {
 		t.Fatalf("pubsub.NewGossipSub: %v", err)
 	}

@@ -642,6 +642,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	}
 	cfg.NodeCfg.Profile = profile.String()
 
+	// Before any database is opened: a refused start writes nothing.
+	if err := checkVoteFloorNeedsMiner(&cfg.NodeCfg); err != nil {
+		return nil, err
+	}
+
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
 		return nil, err
@@ -799,6 +804,10 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	cfg.ChainCfg = chainConfig
 
+	if err := checkVoteFloorConsensus(&cfg.NodeCfg, chainConfig); err != nil {
+		return nil, err
+	}
+
 	// A chain that names an N42 profile is re-checked against it on every
 	// start, from the stored config (standard P4: fail closed).
 	if chainConfig != nil && chainConfig.N42Profile != 0 {
@@ -807,6 +816,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		}
 		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
 			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+		// Before the environment check, whose advice to unset the QMDB
+		// variables would be wrong for a datadir this refuses.
+		if err := checkProfile1AccountTable(ctx, chainKv); err != nil {
+			return nil, err
 		}
 		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
 			return nil, err
@@ -2190,6 +2204,8 @@ func (n *Node) Start() error {
 			// one waits for a new durable import (AM35, profile 1).
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 		}
+	} else if n.config.NodeCfg.ConsensusVoteFloor != nil {
+		return errVoteFloorNoService
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
 	}

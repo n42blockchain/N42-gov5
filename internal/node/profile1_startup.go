@@ -17,6 +17,9 @@
 package node
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,6 +29,9 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/testhooks"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -67,6 +73,33 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	cfg.Miner.GasCeil = chainConfig.HotStuff.GasLimit
 	cfg.Miner.BlockIntervalMs = chainConfig.HotStuff.BlockIntervalMs
 	return nil
+}
+
+// checkProfile1AccountTable refuses a Profile-1 datadir that carries the
+// accountFrozenAt marker: it once ran with N42_STATE_WRITE_QMDB_ONLY=1 and its
+// plain Account table has missed every block since. A Profile-1 start executes
+// from that table, so it would reject good blocks or propose bad ones. The
+// QMDB read mode that hides the gap is refused on Profile 1, and no tool
+// repairs the table, so only a new datadir helps.
+func checkProfile1AccountTable(ctx context.Context, db kv.RoDB) error {
+	var marker []byte
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		v, err := tx.GetOne(modules.QMDBMeta, commitment.QMDBAccountFrozenAtKey)
+		marker = bytes.Clone(v)
+		return err
+	}); err != nil {
+		return fmt.Errorf("profile 1: read the accountFrozenAt marker: %w", err)
+	}
+	if len(marker) == 0 {
+		return nil
+	}
+	since := "an unknown block"
+	if len(marker) == 8 {
+		since = fmt.Sprintf("block %d", binary.BigEndian.Uint64(marker))
+	}
+	return fmt.Errorf("profile-1 datadir refused: its plain Account table is frozen since %s (accountFrozenAt marker, "+
+		"left by a run with N42_STATE_WRITE_QMDB_ONLY=1), so this node would execute blocks from stale accounts; "+
+		"no environment setting makes the datadir usable: rebuild it from a snapshot or a replay", since)
 }
 
 // checkTestHooksStartup applies AM41 at start: a release build refuses a

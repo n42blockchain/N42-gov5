@@ -1110,6 +1110,8 @@ node has (the live tree and the miner's speculative tree).
 `accountFrozenAt`. Every later start of those datadirs needs
 `N42_STATE_READ_QMDB=1`, or the miner, txpool and RPC read stale accounts.
 No repair tool rebuilds the table from the tree yet.
+A Profile-1 start refuses a datadir with the marker, whatever the environment
+(`checkProfile1AccountTable`); other chains start as before.
 
 ## Root divergence on the first block after a restart -- mechanism found (2026-09-10)
 
@@ -1718,3 +1720,22 @@ N42_TXINDEX_TAIL=1; the tier is off by default.
   production or admission slows down instead of the tail growing. The cap must
   not stall import of blocks that are already committed. A metric or log line
   for the tail size belongs with it.
+
+## Command-line settings still lost with a --config file (2026-12-22, review F-4)
+
+A start refuses when the config file contradicts an explicit vote floor,
+miner, etherbase, datadir, keystore, chain or profile flag
+(`cmd/n42/config_override.go`). Still open:
+
+1. With any `--config` file, `appRun` never copies `--p2p.peer`,
+   `--p2p.bootstrap-node`, `--p2p.denylist`, `--p2p.listen`, `--p2p.bootstrap`
+   and `--p2p.key` into the config, even if the file does not mention them.
+   mobileverify and coprocessor are not enabled by default either.
+2. A file with `[]` for the consensus member peers or the p2p allow-peers
+   silently empties `--consensus.member-peers` and `--p2p.allow-peers`.
+3. `account list` and `account new` load the file without the check, so
+   `account new` can write a key into the file's keystore.
+
+Effect of 1 and 2: a validator without its static peers or member gate
+(liveness and exposure, not signing). Until fixed, start validators without
+`--config`, as the chain-94 launchers do.
