@@ -30,7 +30,9 @@ import (
 // endJournalledAbstention makes the operator's floor, 0 included, durable
 // before anything is signed under it. Both stores are written without the
 // record merge, which would keep the abstention while the floor is 0. After a
-// crash between the two writes the member abstains again, which is safe.
+// crash between the two writes the member abstains again, or keeps the floor the
+// operator gave (direct floor entry wrote it to the main store first). Both are
+// safe.
 func (s *Service) endJournalledAbstention(floor ViewNumber) error {
 	for _, db := range []kv.RwDB{s.voteDB, s.db} {
 		if db == nil {
