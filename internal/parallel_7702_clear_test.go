@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -214,7 +215,8 @@ func TestParallelEIP7702DelegationClear(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testStateTransitionChainConfig()
-			cfg.OsakaTime = nil // Prague (type-4 transactions), not Glamsterdam
+			cfg.StorageNetChangeTime = big.NewInt(0) // without it the block runs serial
+			cfg.OsakaTime = nil                      // Prague (type-4 transactions), not Glamsterdam
 			target := types.Address{19: 0x42}
 
 			const nSender = 6

@@ -6,6 +6,8 @@ package miner
 import (
 	"bytes"
 	"errors"
+	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/params"
 	"math/big"
 	"reflect"
 	"sync"
@@ -506,7 +508,11 @@ func mpWithGas(t *testing.T, f *mnTChainFixture, senderIdx int, tx *transaction.
 // ships a log a device would consume shifted.
 func TestMobilePacketParallelFillNeverShipsShiftedLog(t *testing.T) {
 	t.Setenv("N42_MINER_PARALLEL_FILL", "1")
-	f := mnTNewChainFixture(t)
+	f := mnTNewChainFixtureWith(t, func(c *params.ChainConfig, _ conf.GenesisAlloc) {
+		// Without these rules the fill falls back to the serial path.
+		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
+		c.StorageNetChangeTime = big.NewInt(0)
+	})
 	w := mnTNewIdleWorker(t, f, &mnTStubTxsPool{})
 	w.setCoinbase(f.Coinbase)
 	_, env := mnTPrepareEnvAndState(t, w, f)

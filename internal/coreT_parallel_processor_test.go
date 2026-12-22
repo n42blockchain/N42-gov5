@@ -11,6 +11,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/state"
@@ -158,6 +159,7 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	})
 
 	parRoot, parReceipts, parGas := runOn(func(ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
+		require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 		return proc.ProcessParallel(blk, ibs, reader, writer, blockHashFunc)
 	})
 
@@ -183,9 +185,37 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	// would commit a state root that disagrees with a node (or the same node
 	// re-validating) using the sequential Process -- a consensus-breaking
 	// bug if such blocks occur live.
+	emptyKeccak := types.BytesToHash(crypto.Keccak256(nil))
+	// Write-set comparison (the root above is not a valid comparison: the
+	// parallel ibs hashes to keccak(empty)). Both paths again, committed into
+	// a recording writer.
+	recOf := func(parallel bool) *w2RecWriter {
+		rec := newW2RecWriter()
+		require.NoError(t, bc.ChainDB.View(ctx, func(tx kv.Tx) error {
+			reader := state.NewPlainStateReader(tx)
+			ibs := state.New(reader)
+			var ferr error
+			if parallel {
+				require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
+				_, _, _, _, ferr = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
+			} else {
+				_, _, _, _, ferr = proc.Process(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
+			}
+			if ferr != nil {
+				return ferr
+			}
+			return ibs.CommitBlock(f.Config.Rules(header.Number.Uint64()), rec)
+		}))
+		return rec
+	}
+	serRec, parRec := recOf(false), recOf(true)
+	require.NotEmpty(t, serRec.acc)
+	require.Zero(t, w2Diff(t, serRec, parRec), "coreT block: parallel write set must equal serial")
+	t.Logf("coreT roots: serial %s parallel %s; parallel == keccak256(empty): %v; serial == keccak256(empty): %v", seqRoot.Hex(), parRoot.Hex(), parRoot == emptyKeccak, seqRoot == emptyKeccak)
 	t.Logf("KNOWN DEFECT: sequential root %s != parallel root %s for a block mixing repeated senders with a shared recipient", seqRoot.Hex(), parRoot.Hex())
 
 	parRoot2, _, parGas2 := runOn(func(ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
+		require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 		return proc.ProcessParallel(blk, ibs, reader, writer, blockHashFunc)
 	})
 	require.Equal(t, parGas, parGas2)

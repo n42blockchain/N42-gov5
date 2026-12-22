@@ -223,6 +223,35 @@ type parallelRun struct {
 	Nopay    map[types.Address]*uint256.Int
 }
 
+// parallelRulesUnsupported reports whether h runs under rules the parallel
+// path does not reproduce, so the block runs serial (docs/OPEN_ISSUES.md):
+//   - the executor meters each transaction with its own gas pool and sums the
+//     receipts; a Glamsterdam header carries the EIP-8037 block figure,
+//     max(cumulative execution, cumulative state), which only the serial path
+//     keeps;
+//   - before Cancun it keeps storage and code a SELFDESTRUCT should have
+//     wiped when a later transaction of the block funds the destroyed
+//     account again;
+//   - without the storage net-change rule the state root includes every slot
+//     the block stored to, also one a failed or reverted transaction left
+//     unchanged, and the parallel path does not record those.
+func parallelRulesUnsupported(cfg *params.ChainConfig, h *block.Header) bool {
+	var num uint64
+	if h.Number != nil {
+		num = h.Number.Uint64()
+	}
+	return cfg.IsGlamsterdam(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+}
+
+// ParallelApplicable reports whether ProcessParallel runs b on Block-STM
+// (rather than falling back to the serial Process). A block that sends from
+// or to a fee recipient cannot defer the credit (see runParallel).
+func (p *StateProcessor) ParallelApplicable(b *block.Block) bool {
+	txs := b.Transactions()
+	hdr, ok := b.Header().(*block.Header)
+	return ok && len(txs) > 4 && !parallelRulesUnsupported(p.config, hdr) && !touchesAny(txs, deferredFeeRecipients(p.config, hdr))
+}
+
 // ProcessParallel executes a block's transactions with Block-STM (strict:
 // any transaction failure fails the block) and finalizes it.
 func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockState, stateReader state.StateReader, stateWriter state.WriterWithChangeSets, blockHashFunc func(n uint64) types.Hash) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
@@ -234,16 +263,7 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 	if !ok {
 		return nil, nil, nil, 0, fmt.Errorf("ProcessParallel: invalid header type assertion for block %v", b.Number64())
 	}
-	// The executor meters each transaction with its own gas pool and sums
-	// the receipts; a Glamsterdam header carries the EIP-8037 block figure,
-	// max(cumulative execution, cumulative state), which only the serial
-	// path keeps.
-	if p.config.IsGlamsterdam(concreteHeader.Time) {
-		return p.Process(b, ibs, stateReader, stateWriter, blockHashFunc)
-	}
-	if touchesAny(txs, deferredFeeRecipients(p.config, concreteHeader)) {
-		// A block that sends from or to a fee recipient cannot defer the
-		// credit (see runParallel) and runs sequentially.
+	if !p.ParallelApplicable(b) {
 		return p.Process(b, ibs, stateReader, stateWriter, blockHashFunc)
 	}
 	run, err := p.runParallel(concreteHeader, b.Hash(), txs, ibs, blockHashFunc, false)
@@ -259,8 +279,8 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 // does that. ErrParallelNotApplicable when a candidate touches a fee
 // recipient.
 func (p *StateProcessor) BuildParallel(header *block.Header, txs []*transaction.Transaction, ibs *state.IntraBlockState, blockHashFunc func(n uint64) types.Hash) (*parallelRun, error) {
-	if p.config.IsGlamsterdam(header.Time) {
-		return nil, ErrParallelNotApplicable // see ProcessParallel
+	if parallelRulesUnsupported(p.config, header) {
+		return nil, ErrParallelNotApplicable
 	}
 	if touchesAny(txs, deferredFeeRecipients(p.config, header)) {
 		return nil, ErrParallelNotApplicable

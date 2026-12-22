@@ -5,6 +5,7 @@ package internal
 
 import (
 	"crypto/ecdsa"
+	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -26,6 +27,7 @@ import (
 // root.
 func TestParallelZeroTipDoesNotCreateFeeRecipient(t *testing.T) {
 	cfg := testStateTransitionChainConfig()
+	cfg.StorageNetChangeTime = big.NewInt(0) // without it the block runs serial
 	cfg.PragueTime, cfg.OsakaTime = nil, nil // pre-Prague: no block-end FinalizeTx
 	coinbase := types.Address{18: 1}
 

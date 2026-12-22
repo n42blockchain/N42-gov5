@@ -167,6 +167,11 @@ func coreTGetChainFixture(tb testing.TB) *coreTChainFixture {
 		dir, err := os.MkdirTemp("", "coreT-fixture")
 		require.NoError(tb, err)
 		coreTFixtureDir = dir
+		// The table set must be in place BEFORE the database is opened: run
+		// alone (-run), nothing else has set it yet and memdb.New would open
+		// without the N42 tables ("table ChainConfig: permission denied").
+		modules.N42Init()
+		kv.ChaindataTablesCfg = modules.N42TableCfg
 		coreTFixtureValue = coreTBuildChainFixture(tb, memdb.New(dir))
 	})
 	if coreTFixtureValue == nil {
@@ -227,6 +232,10 @@ func coreTBuildChainFixture(tb testing.TB, db kv.RwDB) *coreTChainFixture {
 		IstanbulBlock:         big.NewInt(0),
 		BerlinBlock:           big.NewInt(0),
 		LondonBlock:           big.NewInt(0),
+		// Without these the block runs serial (parallelRulesUnsupported).
+		ShanghaiBlock:        big.NewInt(0),
+		CancunBlock:          big.NewInt(0),
+		StorageNetChangeTime: big.NewInt(0),
 	}
 
 	const numAccounts = 4
