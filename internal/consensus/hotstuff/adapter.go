@@ -319,7 +319,7 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 		maxTimeout,
 		h.outputCh,
 	)
-	h.engine.leaderTenure = max(h.config.LeaderTenure, 1)
+	h.engine.leaderTenure = h.effectiveTenure()
 	if on, from := rotateOnTimeoutFor(h.chainConfig, h.config); on {
 		h.engine.SetRotateOnTimeout(true, from)
 		log.Info("HotStuff rotate-on-timeout ENABLED", "fromTCView", from, "tenure", h.engine.leaderTenure)
@@ -352,6 +352,17 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 		"validators", vs.Len(), "quorum", vs.QuorumSize())
 
 	return nil
+}
+
+// effectiveTenure is the chainspec's leader tenure; a chainspec without one
+// takes the process-wide N42_HOTSTUFF_LEADER_TENURE (perf-only, default 1),
+// which every validator of a benchmark fleet must set alike. Profile 1 never
+// reads the environment.
+func (h *HotStuff) effectiveTenure() uint64 {
+	if h.config.LeaderTenure > 0 || h.chainConfig.IsProfile1() {
+		return max(h.config.LeaderTenure, 1)
+	}
+	return max(LeaderTenure(), 1)
 }
 
 // InitEngineFromConfig parses the genesis validator set from chain config and

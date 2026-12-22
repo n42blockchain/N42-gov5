@@ -31,6 +31,7 @@ var perfOnlyEnv = []string{
 	"N42_HS_STATE_JOURNAL",        // which store holds the steady-state persist
 	"N42_VOTE_JOURNAL_SEPARATE",   // which store holds the vote journal
 	"N42_ATTEST_VALIDATORS_CACHE", // reads the validator set without the engine lock
+	"N42_HOTSTUFF_LEADER_TENURE",  // leader schedule
 	"N42_ROTOR_MAP_FIX",           // vote routing
 	"N42_COMMIT_DUP_FAST",         // a duplicate commit is decided outside the write transaction
 }
