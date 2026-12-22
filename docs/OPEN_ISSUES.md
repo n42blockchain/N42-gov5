@@ -466,18 +466,29 @@ Fixed 2026-12-22:
   Cancun, without the storage net-change rule, or under Glamsterdam to the serial path, for imports
   (`ProcessParallel`) and for the builder (`BuildParallel`). The parallel path itself is unchanged there.
 - a zero deferred fee credit no longer creates an absent fee recipient.
-After the fix the differential shows no difference in state root or stored rows: 400 seeds in each of its
-four rule sets, and with the net-change rule 9,000 mixed and 3,000 plain-transfer blocks (up to 60
-transactions each). Receipt metadata and the order of writer calls still differ; neither enters a root.
+- found by the second review (2026-12-22, `REVIEW-parallel-serial-parity-fcdf25831-20261222.md`), each with a
+  regression test in `internal/parallel_block_rules_test.go` that fails without the fix:
+  transactions did not see the block-start system writes (EIP-4788, EIP-2935), so a valid block could be
+  rejected and an invalid one built; the block's shared gas pool was not enforced, so a block serial rejects
+  could be accepted (chains without deferred execution); a block under `balTime` did not run serial, so the
+  access list hash was not checked; a zero fee credit left a stored empty recipient alive before Prague.
+After the fixes the differential shows no difference in state root or stored rows: 4,000 mixed blocks under
+Osaka and 4,000 under Cancun, both with the net-change rule (up to 60 transactions each; about 4% of them
+fall back to serial). Rule sets without that rule run serial, so the comparison says nothing there. Receipt
+metadata and the order of writer calls still differ; neither enters a root. Not covered by any
+serial/parallel test: blob transactions, EIP-6110 deposit logs, EIP-7251 requests, sequences of blocks.
 Profile 1 refuses both switches at the start: `--parallel-evm` and, since 2026-12-22,
 `N42_MINER_PARALLEL_FILL` (the builder's use of the same executor).
 perf/g5-s2 is a research branch and will not be merged as a whole. Anything that goes to main is
 ported commit by commit under a separate ruling.
 
 Still open:
+- `internal/ethel` has a parallel executor of its own (`ethexec --parallel-evm`). By reading (same review): it
+  too gives each transaction a full gas pool and then checks only the sum, and its refusal of Prague blocks
+  tests a block number against a timestamp, so it does not fire on timestamp forks. Not tested, not fixed.
 - No serial replay of real high-load blocks has yet compared roots
   (perf track, in progress).
-Until that closes, keep `--parallel-evm` and `N42_MINER_PARALLEL_FILL=1` off
+Until these close, keep `--parallel-evm` and `N42_MINER_PARALLEL_FILL=1` off
 wherever roots must match another client.
 
 Live chain 94 does not use the parallel path. The startup refuses
