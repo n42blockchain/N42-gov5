@@ -484,12 +484,14 @@ func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Ma
 		return 0, 0, fmt.Errorf("bundle file %s: sha256 %s, manifest %s (damaged copy)", FileState, digest.hex(), want)
 	}
 	var retainedEmpty uint64
-	tree.IndexRange(func(keyHash qmdb.Hash, _ uint64) bool {
-		if v, ok := tree.Get(keyHash); ok && bytes.Equal(v, emptyAccountLeaf) {
+	if err := tree.WalkLive(func(_ uint64, _ qmdb.Hash, value []byte) error {
+		if bytes.Equal(value, emptyAccountLeaf) {
 			retainedEmpty++
 		}
-		return true
-	})
+		return nil
+	}); err != nil {
+		return 0, 0, fmt.Errorf("count the empty-account leaves: %w", err)
+	}
 	if err := checkCoverage(uint64(tree.LiveCount()), retainedEmpty, matched, emptyRows); err != nil {
 		return 0, 0, fmt.Errorf("%s does not cover the QMDB tree: %w", FileState, err)
 	}
