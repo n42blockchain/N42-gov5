@@ -3870,10 +3870,36 @@ func (bc *BlockChain) HasAppliedBlock(hash types.Hash, number uint64) bool {
 			cur = hdr.ParentHash
 			curN--
 		}
-		applied = curN == number && cur == hash
+		if curN == number {
+			applied = cur == hash
+			return nil
+		}
+		// Below the window: the lineage has reached a committed block, and the
+		// canonical table is that block's own chain. Without this a member that
+		// caught up by more than the window took a second copy of an old block
+		// for a sibling, and the committed-block guard reported a fork.
+		if number < curN && appliedOnCommittedChain(tx, cur, curN) {
+			ch, cerr := rawdb.ReadCanonicalHash(tx, number)
+			applied = cerr == nil && ch == hash && hash != (types.Hash{})
+		}
 		return nil
 	})
 	return applied
+}
+
+// appliedOnCommittedChain reports whether block hash at number is at or below
+// the committed head and canonical.
+func appliedOnCommittedChain(tx kv.Getter, hash types.Hash, number uint64) bool {
+	head := rawdb.ReadHotStuffCommittedHead(tx)
+	if head == (types.Hash{}) {
+		return false
+	}
+	n := rawdb.ReadHeaderNumber(tx, head)
+	if n == nil || *n < number {
+		return false
+	}
+	ch, err := rawdb.ReadCanonicalHash(tx, number)
+	return err == nil && ch == hash
 }
 
 func (bc *BlockChain) revertUncommittedQMDBAppends(blockNum uint64) {

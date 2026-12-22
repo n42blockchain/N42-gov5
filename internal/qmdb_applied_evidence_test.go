@@ -81,6 +81,80 @@ func TestHasAppliedBlock(t *testing.T) {
 	}
 }
 
+// TestHasAppliedBlockBelowTheWindow: a block more than 256 below the applied
+// head counts as applied if the applied lineage reaches the committed chain, and
+// only the block on that chain does. A second copy of a long catch-up's first
+// range then is a known block and does not reach the committed-block guard,
+// which printed "CONSENSUS STATE FORKED" on a healthy node.
+func TestHasAppliedBlockBelowTheWindow(t *testing.T) {
+	const head, old = 600, 100
+	run := func(committed uint64, appliedForksAt uint64) (own, sibling bool) {
+		db := newRealignTestDB(t)
+		blocks := map[uint64]*block.Block{}
+		var sib *block.Block
+		mk := func(n uint64, parent types.Hash, tag byte) *block.Block {
+			return block.NewBlock(&block.Header{Number: uint256.NewInt(n), ParentHash: parent, Difficulty: uint256.NewInt(1), Extra: []byte{tag}}, nil).(*block.Block)
+		}
+		if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+			parent := types.Hash{0x07}
+			for n := uint64(1); n <= head; n++ {
+				b := mk(n, parent, 1)
+				if err := rawdb.WriteBlock(tx, b); err != nil {
+					return err
+				}
+				if err := rawdb.WriteCanonicalHash(tx, b.Hash(), n); err != nil {
+					return err
+				}
+				if n == old {
+					sib = mk(n, parent, 2)
+					if err := rawdb.WriteBlock(tx, sib); err != nil {
+						return err
+					}
+				}
+				blocks[n], parent = b, b.Hash()
+			}
+			if committed > 0 {
+				if err := rawdb.WriteHotStuffCommittedHead(tx, blocks[committed].Hash()); err != nil {
+					return err
+				}
+			}
+			applied := blocks[head].Hash()
+			if appliedForksAt > 0 { // the applied state sits on a losing branch
+				parent = blocks[appliedForksAt-1].Hash()
+				for n := appliedForksAt; n <= head; n++ {
+					b := mk(n, parent, 3)
+					if err := rawdb.WriteBlock(tx, b); err != nil {
+						return err
+					}
+					parent = b.Hash()
+				}
+				applied = parent
+			}
+			return rawdb.WriteQMDBApplied(tx, head, applied)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bc := &BlockChain{ChainDB: db, ctx: context.Background(), qmdbEnabled: true}
+		return bc.HasAppliedBlock(blocks[old].Hash(), old), bc.HasAppliedBlock(sib.Hash(), old)
+	}
+	for _, c := range []struct {
+		name              string
+		committed, forkAt uint64
+		want              bool
+	}{
+		{"committed head is the applied head", head, 0, true},
+		{"committed head inside the window, above its end", head - 10, 0, true},
+		{"nothing committed", 0, 0, false},
+		{"committed head below the window's end", old + 1, 0, false},
+		{"applied state on a branch from below the window", head, 200, false},
+	} {
+		own, sibling := run(c.committed, c.forkAt)
+		if own != c.want || sibling {
+			t.Errorf("%s: block %v (want %v), sibling %v (want false)", c.name, own, c.want, sibling)
+		}
+	}
+}
+
 // TestHasAppliedBlock_NoMarkerFallsBackToBody: chains without an applied
 // marker keep the pre-gate behavior (body presence).
 func TestHasAppliedBlock_NoMarkerFallsBackToBody(t *testing.T) {
