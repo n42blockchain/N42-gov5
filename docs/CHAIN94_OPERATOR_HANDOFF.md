@@ -72,7 +72,10 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
 - A new chain whose members only waited has signed Timeouts, and its old
   timeout certificates still verify. To start it again with new datadirs, give
   all members one common floor above every view that any of them reached or
-  timed out in, or make a new genesis.
+  timed out in. **This is safe only if no key ever cast a vote (Round 1 or
+  commit) on this genesis.** If any key voted, or nobody can prove that none
+  did, make a new genesis: new datadirs throw all locks away, and a floor does
+  not replace a lock.
 - With one vote store, a Timeout in view 1 leaves no other trace in the
   datadir, so floor 0 is given once, at the first start, and then removed. For
   the stronger guarantee on a new chain, set `N42_SEPARATE_VOTE_DB=1` from the

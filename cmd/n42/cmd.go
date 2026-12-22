@@ -148,7 +148,7 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.Uint64Flag{
 		Name:     "consensus.vote-floor",
-		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor); 0 = this key never signed anything on this genesis, not even a Timeout: every validator of a brand-new chain needs it at its first start, remove the flag afterwards; new datadirs for a genesis whose members have signed: one common floor on all of them, above every view any of them reached or timed out in, or a new genesis; without a vote record a floor must be above the view of every stored block; needs --engine.miner",
+		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor); 0 = this key never signed anything on this genesis, not even a Timeout: every validator of a brand-new chain needs it at its first start, remove the flag afterwards; new datadirs for a genesis whose members have signed: a new genesis, because they throw every lock away and a floor replaces none; only if no key ever cast a vote (Timeouts only), one common floor on all members, above every view any of them reached or timed out in; without a vote record a floor must be above the view of every stored block; needs --engine.miner",
 		Category: "NODE",
 		Action: func(_ *cli.Context, v uint64) error {
 			DefaultConfig.NodeCfg.ConsensusVoteFloor = &v
