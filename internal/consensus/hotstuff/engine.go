@@ -355,6 +355,11 @@ type ConsensusEngine struct {
 	rotateOnTimeout     bool
 	rotateOnTimeoutFrom ViewNumber
 	pendingCommitQC     *PrepareQCMsg // two-phase R2 gate: PrepareQC held until the block imports
+	// voteOnAvailability (P2a, N42_VOTE_ON_AVAILABILITY=1, perf-only): a block
+	// checked for availability (static header fields, frame list, every frame
+	// held) is attested without its parent's import; votes attest ordering and
+	// availability, execution runs behind. Never true on profile 1.
+	voteOnAvailability bool
 
 	// Batch BLS verification buffers (votes await batch pairing before
 	// being added to the collector). Reset on every view change.
@@ -2150,6 +2155,17 @@ func (e *ConsensusEngine) SetTwoPhaseVote(on bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.twoPhaseVote = on
+}
+
+// SetVoteOnAvailability makes a checked block attested on its own (P2a): the
+// deferred vote and the held commit vote no longer wait for the parent's
+// import. This weakens what a QC proves: a quorum holds the block, not that a
+// quorum executed its parent. Ignored on profile 1. Call before Start;
+// thread-safe.
+func (e *ConsensusEngine) SetVoteOnAvailability(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.voteOnAvailability = on && !e.profile1()
 }
 
 // CurrentValidatorSet returns the active validator set (thread-safe).
