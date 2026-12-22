@@ -1550,7 +1550,8 @@ func (s *Service) handleSendToValidator(output EngineOutput, tDeq time.Time) {
 						enc := s.p2p.Encoding()
 						if _, encErr := enc.EncodeGossip(&buf, &rawSSZMarshaler{data: data}); encErr == nil {
 							rotorAttempted = true
-							if sendErr := sender.SendRawBytes(s.ctx, buf.Bytes(), s.rpcTopic, pid); sendErr == nil {
+							sendErr := sender.SendRawBytes(s.ctx, buf.Bytes(), s.rpcTopic, pid)
+							if sendErr == nil {
 								s.rotor.RecordVoteDirect()
 								s.logVoteRouting()
 								directDelivered = true
@@ -1569,10 +1570,17 @@ func (s *Service) handleSendToValidator(output EngineOutput, tDeq time.Time) {
 							// from that validator re-learns the fresh peer.ID
 							// (learnValidatorPeer). Safety is unaffected either
 							// way — this path already falls back to broadcast.
-							if addr, aerr := vs.GetAddress(output.Target); aerr == nil {
-								s.rotor.UnregisterValidator(addr)
-								log.Debug("hotstuff: dropped stale rotor peer mapping after failed direct send",
-									"validator", addr, "peer", pid)
+							//
+							// Without rotorMapFix this also runs after a send that
+							// succeeded, so every direct vote drops its target's
+							// mapping and the next vote to the same leader goes
+							// gossip only.
+							if sendErr != nil || !rotorMapFix {
+								if addr, aerr := vs.GetAddress(output.Target); aerr == nil {
+									s.rotor.UnregisterValidator(addr)
+									log.Debug("hotstuff: dropped stale rotor peer mapping after failed direct send",
+										"validator", addr, "peer", pid)
+								}
 							}
 						}
 					}
@@ -1779,7 +1787,10 @@ func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, 
 	// so learning it from any successfully decoded message is sufficient.
 	// Not from the AM42 transport: any peer may replay an old, validly
 	// signed Timeout there, and the sender is not the author.
-	if via != "consensus_msg" {
+	//
+	// Under rotorMapFix not from a Proposal on a Rotor stream either: it
+	// comes from the relay that forwarded it, not from its proposer.
+	if via != "consensus_msg" && !(rotorMapFix && via == "rotor" && consensusMsg.Type == MsgProposal) {
 		s.learnValidatorPeer(consensusMsg, from)
 	}
 
