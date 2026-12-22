@@ -43,6 +43,9 @@ var profile1ForbiddenEnv = []string{
 	// PrepareQC, the leader's lock and its self commit vote could name a
 	// block that is durable nowhere.
 	"N42_PROPOSE_BEFORE_WRITE",
+	// The block would leave before the leader's own write has checked its
+	// root and stored it: peers could hold a block its leader refused.
+	"N42_PUSH_BEFORE_WRITE",
 	// AM44: the block-push path would hand a block to InsertChain before,
 	// or concurrently with, its vote-time check (CheckDeferredBlock, which
 	// also records the header view AM38 item 6 reads). Profile 1 pins the

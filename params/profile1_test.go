@@ -297,11 +297,12 @@ func TestProfile1ForbiddenEnv(t *testing.T) {
 
 // AM35: a commit vote certifies a durable block, so profile 1 refuses the
 // chaindata fsync opt-out (and any spelling other than the default).
-// AM35: the Proposal must not precede the leader's durable write.
-func TestProfile1RefusesProposeBeforeWrite(t *testing.T) {
+// AM35: neither the Proposal nor the block itself may precede the leader's
+// durable write.
+func TestProfile1RefusesSendBeforeWrite(t *testing.T) {
 	got := Profile1ForbiddenEnv([]string{"N42_PROPOSE_BEFORE_WRITE=1", "N42_PUSH_BEFORE_WRITE=1"})
-	if !reflect.DeepEqual(got, []string{"N42_PROPOSE_BEFORE_WRITE"}) {
-		t.Fatalf("forbidden = %v, want only N42_PROPOSE_BEFORE_WRITE", got)
+	if want := []string{"N42_PROPOSE_BEFORE_WRITE", "N42_PUSH_BEFORE_WRITE"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("forbidden = %v, want %v", got, want)
 	}
 }
 
