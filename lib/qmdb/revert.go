@@ -166,6 +166,9 @@ func (t *Tree) ApplyUndo(u *BlockUndo) error {
 		t.flushedThrough = prev
 	}
 	t.stagedFlushValid = false
+	if t.stagedBelow > prev {
+		t.stagedBelow = prev
+	}
 	if t.entriesBase <= prev {
 		if keep := prev - t.entriesBase; keep < uint64(len(t.entries)) {
 			t.entries = t.entries[:keep]

@@ -208,6 +208,7 @@ func (t *Tree) loadIncremental(g Getter, prev uint64) error {
 	t.flushedThrough = next
 	t.stagedFlushThrough = 0
 	t.stagedFlushValid = false
+	t.stagedBelow = 0
 	t.evicted = next
 	t.nextSlot = next
 	t.flushedResident = 0

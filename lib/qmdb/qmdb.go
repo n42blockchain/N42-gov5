@@ -336,6 +336,11 @@ type Tree struct {
 	root               Hash
 	rootDirty          bool
 
+	// stagedBelow: with two flushes staged in one transaction
+	// (FlushToStaged), the end of the first; slots below it that die are
+	// reclaimed like flushed ones. 0 otherwise.
+	stagedBelow uint64
+
 	// nDirtyTwigs counts twigs with stale internal nodes (dirty=true). Steady
 	// state is ZERO (setLeaf keeps roots current), letting recomputeDirtyTwigs
 	// return without scanning the O(numTwigs) forest on every block — the scan
@@ -568,7 +573,7 @@ func (t *Tree) deactivate(slot uint64) {
 			t.entries[i].active = false
 		}
 	}
-	if slot < t.entriesBase || (slot < max(t.flushedThrough, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
+	if slot < t.entriesBase || (slot < max(t.flushedThrough, t.flushedResident, t.stagedBelow) && t.leafStore != nil && !t.retainDeadRows()) {
 		// A committed row can still be resident in a retained hot window.
 		// Disk reclamation must not depend on whether RAM was evicted.
 		t.deadFlushed = append(t.deadFlushed, slot)

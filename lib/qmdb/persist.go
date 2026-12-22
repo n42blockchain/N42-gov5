@@ -207,6 +207,37 @@ func be8(v uint64) []byte {
 // twig metadata (sequential by id), and the recovery meta. Returns bytes written.
 // flushedThrough is the slot cursor already persisted (0 on first flush).
 func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
+	return t.flushTo(p, flushedThrough, 0)
+}
+
+// FlushToStaged is FlushTo on top of an earlier FlushTo whose transaction has
+// not settled yet: p writes into that same transaction, after the earlier
+// rows. It appends the entries from the staged cursor on, and extends the
+// staged window: one CommitFlush adopts both flushes, one AbortFlush undoes
+// both. The two therefore must share one transaction.
+//
+// The final rows are those of a commit and an eviction between the two
+// flushes. Twigs that lie wholly below the staged cursor are still resident
+// here (the first flush is not durable, so nothing may be evicted); their
+// leaves are frozen and the first flush wrote them, so only a changed meta
+// row is written again. Until the flushes settle, slots of the first one that
+// die are queued for reclaim as flushed slots are (stagedBelow): the next
+// FlushTo, which runs after the commit, deletes their rows.
+func (t *Tree) FlushToStaged(p Putter) (uint64, int, error) {
+	if !t.stagedFlushValid {
+		return 0, 0, errors.New("qmdb: no staged flush to extend")
+	}
+	base := t.stagedFlushThrough
+	next, n, err := t.flushTo(p, base, int(base/TwigSize))
+	if err == nil {
+		t.stagedBelow = base
+	}
+	return next, n, err
+}
+
+// flushTo is FlushTo; twigs with an id below frozen have their leaf blob
+// written already, by the staged flush this one extends (0: none).
+func (t *Tree) flushTo(p Putter, flushedThrough uint64, frozen int) (uint64, int, error) {
 	bytesW := 0
 	// Per-table accounting. The MDBX commit that follows costs in proportion to
 	// the PAGES this flush dirties, and the three tables dirty pages very
@@ -303,6 +334,9 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	var leafTime time.Duration
 	for _, id := range sel {
 		tw := t.twigs[id]
+		if id < frozen && !tw.metaDirty {
+			continue
+		}
 		meta := make([]byte, 32+32+TwigSize/8)
 		copy(meta[:32], tw.root[:])
 		copy(meta[32:64], tw.leafRoot[:])
@@ -319,7 +353,7 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 		// entry hash — dead slots included, since the frozen leaf tree commits
 		// them forever (sparse encoding still elides never-appended tail slots).
 		// Skipped for evicted twigs (nodes==nil): their frozen blob is current.
-		if t.leafStore != nil && tw.nodes != nil {
+		if t.leafStore != nil && tw.nodes != nil && id >= frozen {
 			tLeaf := time.Now()
 			blob := encodeSparseLeaves(tw.nodes)
 			err := p.Put(LeavesTable, be8(uint64(id)), blob)
@@ -409,6 +443,7 @@ func (t *Tree) scanFlushTwigs(sel []int) []int {
 // committed: the staged dead-row deletes are durable and can be forgotten.
 func (t *Tree) CommitFlush() {
 	t.stagedDead = t.stagedDead[:0]
+	t.stagedBelow = 0
 	if t.stagedFlushValid {
 		t.flushedThrough = t.stagedFlushThrough
 		t.stagedFlushValid = false
@@ -421,6 +456,7 @@ func (t *Tree) CommitFlush() {
 // peel prunes revived slots out of deadFlushed and must see the full list.
 func (t *Tree) AbortFlush() {
 	t.stagedFlushValid = false
+	t.stagedBelow = 0
 	t.deadFlushed = append(t.deadFlushed, t.stagedDead...)
 	t.stagedDead = t.stagedDead[:0]
 }
@@ -509,6 +545,7 @@ func (t *Tree) resetForLoad() {
 	t.flushedThrough = 0
 	t.stagedFlushThrough = 0
 	t.stagedFlushValid = false
+	t.stagedBelow = 0
 	t.evicted = 0
 	t.nextSlot = 0
 	t.root = nullHash

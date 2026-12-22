@@ -198,16 +198,26 @@ func (l *EvictLag) Evict(t *Tree, through, flushedNow uint64) {
 	}
 	t.flushedResident = flushedNow
 	l.ring = append(l.ring, through)
-	if len(l.ring) <= l.K {
+	over := len(l.ring) - l.K
+	if over <= 0 {
 		return
 	}
-	w := l.ring[0]
-	copy(l.ring, l.ring[1:])
-	l.ring = l.ring[:len(l.ring)-1]
+	w := l.ring[over-1]
+	copy(l.ring, l.ring[over:])
+	l.ring = l.ring[:l.K]
 	if w > flushedNow {
 		w = flushedNow
 	}
 	t.evictThrough(w, true)
+}
+
+// Note records a block's flushed cursor without evicting: the first of two
+// blocks made durable by one transaction, right before the Evict of the
+// second (so the lag stays K blocks, not K transactions).
+func (l *EvictLag) Note(through uint64) {
+	if l.K > 0 {
+		l.ring = append(l.ring, through)
+	}
 }
 
 // Reset forgets the recorded cursors (the next K evictions are skipped).
