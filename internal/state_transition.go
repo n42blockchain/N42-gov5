@@ -396,6 +396,11 @@ func ApplyMessageWithFeeSink(evm vm2.VMInterface, msg Message, gp *common.GasPoo
 	st.feeSink = sink
 	res, err := st.TransitionDb(refunds, gasBailout)
 	st.release()
+	if hashErr := evm.Context().HashErr; hashErr != nil {
+		if herr := hashErr(); herr != nil {
+			return nil, herr
+		}
+	}
 	return res, err
 }
 

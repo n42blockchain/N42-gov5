@@ -840,11 +840,22 @@ func (s *BlockChainAPI) SimulateV1(ctx context.Context, blocks []SimulateV1Block
 	results := make([]SimulateV1BlockResult, 0, len(blocks))
 
 	// Process each simulated block
+	// Each simulated block is the parent of the next, and none is stored.
+	parentHash := baseHeader.Hash()
+	simulated := make(map[types.Hash]*block.Header, len(blocks))
+	getHeader := func(hash types.Hash, number uint64) *block.Header {
+		if h := simulated[hash]; h != nil {
+			return h
+		}
+		return s.api.ancestorHeader(hash, number)
+	}
 	for blockIdx, simBlock := range blocks {
-		blockResult, err := s.simulateBlock(ctx, simBlock, baseHeader, uint64(blockIdx))
+		blockResult, simHeader, err := s.simulateBlock(ctx, simBlock, baseHeader, parentHash, getHeader, uint64(blockIdx))
 		if err != nil {
 			return nil, err
 		}
+		parentHash = blockResult.Hash
+		simulated[parentHash] = simHeader
 		results = append(results, *blockResult)
 	}
 
@@ -852,7 +863,7 @@ func (s *BlockChainAPI) SimulateV1(ctx context.Context, blocks []SimulateV1Block
 }
 
 // simulateBlock simulates a single block with calls
-func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1BlockStateCalls, baseHeader *block.Header, blockOffset uint64) (*SimulateV1BlockResult, error) {
+func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1BlockStateCalls, baseHeader *block.Header, parentHash types.Hash, getHeader func(types.Hash, uint64) *block.Header, blockOffset uint64) (*SimulateV1BlockResult, *block.Header, error) {
 	// Set up block parameters
 	blockNumber := uint256ToUint64OrZero(baseHeader.Number64()) + blockOffset + 1
 	blockTime := baseHeader.Time + (blockOffset+1)*12 // Assume 12s block time
@@ -878,7 +889,7 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 		if simBlock.BlockOverrides.BaseFeePerGas != nil {
 			convertedBaseFee, err := uint256FromBig(simBlock.BlockOverrides.BaseFeePerGas.ToInt())
 			if err != nil {
-				return nil, fmt.Errorf("invalid baseFeePerGas: %w", err)
+				return nil, nil, fmt.Errorf("invalid baseFeePerGas: %w", err)
 			}
 			baseFee = convertedBaseFee
 		}
@@ -895,7 +906,7 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 		Coinbase:   feeRecipient,
 		BaseFee:    baseFee,
 		MixDigest:  prevRandao,
-		ParentHash: baseHeader.Hash(),
+		ParentHash: parentHash,
 		Difficulty: baseHeader.Difficulty,
 	}
 
@@ -913,13 +924,13 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Apply state overrides
 	if simBlock.StateOverrides != nil {
 		if err := simBlock.StateOverrides.Apply(ibs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -929,7 +940,7 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	gp := new(common.GasPool).AddGas(gasLimit)
 
 	for _, call := range simBlock.Calls {
-		callResult := s.simulateCall(ctx, call, simHeader, ibs, gp)
+		callResult := s.simulateCall(ctx, call, simHeader, getHeader, ibs, gp)
 		totalGasUsed += uint64(callResult.GasUsed)
 		callResults = append(callResults, callResult)
 	}
@@ -944,11 +955,11 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 		BaseFeePerGas: (*hexutil.Big)(uint256ToBigOrZero(baseFee)),
 		PrevRandao:    prevRandao,
 		Calls:         callResults,
-	}, nil
+	}, simHeader, nil
 }
 
 // simulateCall simulates a single call
-func (s *BlockChainAPI) simulateCall(ctx context.Context, args TransactionArgs, header *block.Header, ibs *state.IntraBlockState, gp *common.GasPool) SimulateV1CallResult {
+func (s *BlockChainAPI) simulateCall(ctx context.Context, args TransactionArgs, header *block.Header, getHeader func(types.Hash, uint64) *block.Header, ibs *state.IntraBlockState, gp *common.GasPool) SimulateV1CallResult {
 	// eth_simulateV1: a call without an explicit gas limit defaults to the
 	// block's REMAINING gas (gp drains across the block's calls). Pin it here so
 	// setDefaults does not fall back to DoEstimateGas — running a binary-search
@@ -985,7 +996,7 @@ func (s *BlockChainAPI) simulateCall(ctx context.Context, args TransactionArgs, 
 	// Set up EVM
 	vmConfig := vm.Config{NoBaseFee: true}
 	txContext := internal.NewEVMTxContext(msg)
-	blockContext := internal.NewEVMBlockContext(header, internal.GetHashFn(header, nil), s.api.engine, s.api.GetChainConfig(), nil)
+	blockContext := internal.NewCheckedEVMBlockContext(header, getHeader, s.api.engine, s.api.GetChainConfig())
 	evm := vm.NewEVM(blockContext, txContext, ibs, s.api.GetChainConfig(), vmConfig)
 
 	// Abort the EVM if the request deadline (carried by ctx from SimulateV1)
