@@ -3860,9 +3860,27 @@ func (bc *BlockChain) HasAppliedBlock(hash types.Hash, number uint64) bool {
 		// trust the canonical table here: CommitToCanonical may already name a
 		// winning sibling while QMDB still sits on a losing speculative branch.
 		// Walk only the recent undo window; consensus proposals and catch-up
-		// branch switches are necessarily within it.
+		// branch switches are necessarily within it. For an older block the
+		// walk only has to reach the committed chain: below that point the
+		// canonical table is the lineage itself (CommitToCanonical and the
+		// snapshot import write linked rows). Without this a member that caught
+		// up by more than the window took a second copy of an old block for a
+		// sibling, and the committed-block guard reported a fork. A committed
+		// head more than 256 below the applied head still gives no.
 		cur, curN := ah, an
+		old := an-number >= 256
+		committed, haveCommitted := uint64(0), false
+		if old {
+			committed, haveCommitted = committedHeadNumber(tx)
+		}
 		for curN > number && an-curN < 256 {
+			if old && haveCommitted && curN <= committed {
+				if ch, cerr := rawdb.ReadCanonicalHash(tx, curN); cerr == nil && ch == cur {
+					ch, cerr = rawdb.ReadCanonicalHash(tx, number)
+					applied = cerr == nil && ch == hash && hash != (types.Hash{})
+					return nil
+				}
+			}
 			hdr := rawdb.ReadHeader(tx, cur, curN)
 			if hdr == nil || hdr.Number == nil || hdr.Number.BitLen() > 64 || hdr.Number.Uint64() != curN || hdr.Hash() != cur {
 				return nil
@@ -3870,36 +3888,23 @@ func (bc *BlockChain) HasAppliedBlock(hash types.Hash, number uint64) bool {
 			cur = hdr.ParentHash
 			curN--
 		}
-		if curN == number {
-			applied = cur == hash
-			return nil
-		}
-		// Below the window: the lineage has reached a committed block, and the
-		// canonical table is that block's own chain. Without this a member that
-		// caught up by more than the window took a second copy of an old block
-		// for a sibling, and the committed-block guard reported a fork.
-		if number < curN && appliedOnCommittedChain(tx, cur, curN) {
-			ch, cerr := rawdb.ReadCanonicalHash(tx, number)
-			applied = cerr == nil && ch == hash && hash != (types.Hash{})
-		}
+		applied = curN == number && cur == hash
 		return nil
 	})
 	return applied
 }
 
-// appliedOnCommittedChain reports whether block hash at number is at or below
-// the committed head and canonical.
-func appliedOnCommittedChain(tx kv.Getter, hash types.Hash, number uint64) bool {
+// committedHeadNumber is the height of the HotStuff committed head.
+func committedHeadNumber(tx kv.Getter) (uint64, bool) {
 	head := rawdb.ReadHotStuffCommittedHead(tx)
 	if head == (types.Hash{}) {
-		return false
+		return 0, false
 	}
 	n := rawdb.ReadHeaderNumber(tx, head)
-	if n == nil || *n < number {
-		return false
+	if n == nil {
+		return 0, false
 	}
-	ch, err := rawdb.ReadCanonicalHash(tx, number)
-	return err == nil && ch == hash
+	return *n, true
 }
 
 func (bc *BlockChain) revertUncommittedQMDBAppends(blockNum uint64) {

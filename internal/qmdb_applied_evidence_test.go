@@ -147,6 +147,7 @@ func TestHasAppliedBlockBelowTheWindow(t *testing.T) {
 		{"nothing committed", 0, 0, false},
 		{"committed head below the window's end", old + 1, 0, false},
 		{"applied state on a branch from below the window", head, 200, false},
+		{"applied state on a branch from inside the window", head, head - 20, true},
 	} {
 		own, sibling := run(c.committed, c.forkAt)
 		if own != c.want || sibling {
