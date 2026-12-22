@@ -6,7 +6,7 @@ package hotstuff
 import (
 	"time"
 
-	"github.com/n42blockchain/N42/internal/metrics/prometheus"
+	prometheus "github.com/n42blockchain/N42/common/metrics"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -16,15 +16,18 @@ import (
 // moves by block gossip, so nothing else tells an operator.
 const (
 	consensusPeersPoll = 5 * time.Second
-	// consensusPeersAlarm: a restart of the whole committee or of the network
-	// link stays below it. Past it the error repeats every interval.
+	// consensusPeersAlarm covers the start of a node and a short break of the
+	// link. When the other members stay away longer, the error is true.
 	consensusPeersAlarm  = time.Minute
 	consensusPeersRepeat = 3 * time.Minute
 )
 
-// metricConsensusPeers is the number of peers subscribed to the consensus
-// topic. A healthy validator has at least one.
-var metricConsensusPeers = prometheus.GetOrCreateCounter("hotstuff_consensus_peers", true)
+// metricConsensusPeers is the number of connected peers subscribed to the
+// consensus topic. Zero is a fault; above zero is no proof of a quorum. Only a
+// validator exports it: it is registered at the first look.
+func metricConsensusPeers() prometheus.Counter {
+	return prometheus.GetOrCreateCounter("hotstuff_consensus_peers", true)
+}
 
 // consensusPeersWatch is the state of checkConsensusPeers, used by one
 // goroutine.
@@ -35,7 +38,7 @@ type consensusPeersWatch struct {
 
 // check records the peer count and reports whether an alarm was raised.
 func (w *consensusPeersWatch) check(peers int, now time.Time) bool {
-	metricConsensusPeers.Set(uint64(max(peers, 0)))
+	metricConsensusPeers().Set(uint64(max(peers, 0)))
 	if peers > 0 {
 		if !w.alarmed.IsZero() {
 			log.Info("hotstuff: consensus peers are back", "peers", peers, "after", now.Sub(w.since).Round(time.Second).String())
@@ -56,12 +59,12 @@ func (w *consensusPeersWatch) check(peers int, now time.Time) bool {
 	return true
 }
 
-// startConsensusPeersWatch watches the consensus topic of a validator that has
-// others to talk to.
-func (s *Service) startConsensusPeersWatch() {
+// startConsensusPeersWatch watches the consensus topic while this node is a
+// validator with others to talk to; on an epoch chain that can change.
+func (s *Service) startConsensusPeersWatch(poll time.Duration) {
 	counter, ok := s.p2p.(TopicPeerCounter)
 	ce := s.engine.Engine()
-	if !ok || ce == nil || ce.CurrentValidatorSet().Len() < 2 {
+	if !ok || ce == nil {
 		return
 	}
 	topic := s.gossipTopic + s.p2p.Encoding().ProtocolSuffix()
@@ -69,13 +72,17 @@ func (s *Service) startConsensusPeersWatch() {
 	go func() {
 		defer s.wg.Done()
 		var w consensusPeersWatch
-		t := time.NewTicker(consensusPeersPoll)
+		t := time.NewTicker(poll)
 		defer t.Stop()
 		for {
 			select {
 			case <-s.ctx.Done():
 				return
 			case now := <-t.C:
+				if ce.MyIndex() == NonMemberIndex || ce.CurrentValidatorSet().Len() < 2 {
+					w = consensusPeersWatch{}
+					continue
+				}
 				w.check(counter.TopicPeerCount(topic), now)
 			}
 		}
