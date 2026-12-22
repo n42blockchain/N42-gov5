@@ -1194,7 +1194,15 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// this, a single dropped push stalls the view to the full timeout and the
 		// chain head never advances. FetchBlockByHash is a no-op if we have it.
 		if s.blockFetcher != nil && !s.availableHere(output.Hash) {
-			s.blockFetcher.FetchBlockByHash(output.Hash)
+			if d := fetchOnMissGrace(); d > 0 {
+				// The leader dispatches the push and the Proposal together
+				// (proposalPushGrace is zero), so a Proposal that lands first
+				// usually has its block a few ms behind: fetch only if it is
+				// still missing after the grace.
+				s.scheduleFetchOnMiss(output.Hash, d)
+			} else {
+				s.blockFetcher.FetchBlockByHash(output.Hash)
+			}
 		}
 	case OutputRebuild:
 		// AM38 item 6: the engine dropped this leader's re-proposal (header
@@ -2641,12 +2649,15 @@ func (s *Service) Rotor() *Rotor {
 // Currently the miner already broadcasts sealed blocks via the sync layer's
 // block gossip topic (SealedBlock → p2p.Broadcast in blockchain.go).
 // This method adds a small delay before sending the Proposal to give the
-// block gossip time to propagate to followers.
+// block gossip time to propagate to followers (proposalPushGrace, 50 ms
+// unless a perf-only switch changes it).
 func (s *Service) broadcastBlockData(_ types.Hash) {
 	// The miner's SealedBlock already gossips the block on the standard
 	// block topic. We just need the Proposal to arrive slightly after,
 	// giving followers time to import. A brief yield is sufficient.
-	time.Sleep(50 * time.Millisecond)
+	if d := proposalPushGrace(); d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // maxPendingCommits bounds the deferred-commit set; a node that far behind
