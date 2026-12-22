@@ -28,7 +28,10 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const lostRecordsSHA256 = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97"
+const (
+	lostRecordsSHA256      = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97"
+	lostRecordsView1SHA256 = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1"
+)
 
 type lostAnswer struct {
 	VM    uint64     `json:"v_m"`
@@ -232,6 +235,79 @@ func (n *lostNet) startOver(view ViewNumber, floor uint64) error {
 		n.t.Fatalf("floor %d refused for another reason: %v", floor, err)
 	}
 	return err
+}
+
+// TestLostRecordOfViewOneVectors: the same loss with the lowest view a member
+// can sign in. A trace of view 1 refuses the floors 0 and 1. Above them the
+// member starts and does not vote in view 1. The control shows the second
+// vote that floor 0 would allow.
+func TestLostRecordOfViewOneVectors(t *testing.T) {
+	raw, err := os.ReadFile("testdata/v14_lost_records_view1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != lostRecordsView1SHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, lostRecordsView1SHA256)
+	}
+	var file struct {
+		Schema  string `json:"schema"`
+		Vectors []struct {
+			Name  string     `json:"name"`
+			Steps []lostStep `json:"steps"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.Schema != "n42-v14-lost-records-view-1" || len(file.Vectors) != 2 {
+		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
+	}
+	// votes offers block name of view 1 on genesis to member i.
+	votes := func(n *lostNet, i int, name string) bool {
+		e, ch, h := n.engines[i], n.outs[i], types.Hash{name[0], 1}
+		drainOutputs(ch)
+		_ = p1Deliver(e, MsgProposal, p1Proposal(n.setup, p1TestIdentity, 1, h, GenesisQC(), 0)) // may be refused
+		e.noteProfile1HeaderView(h, 1)
+		p1Executed(t, e, h, p1TestIdentity.GenesisHash)
+		p1Event(t, e, EventBlockChecked, h, p1TestIdentity.GenesisHash)
+		return p1Votes(ch, MsgVote) == 1
+	}
+	for _, v := range file.Vectors {
+		t.Run(v.Name, func(t *testing.T) {
+			n := newLostNet(t)
+			sign, loss := v.Steps[0], v.Steps[1]
+			i := *sign.Member
+			if sign.Offered != "" {
+				if got := votes(n, i, sign.Offered); got != sign.Votes {
+					t.Fatalf("voted %v, want %v", got, sign.Votes)
+				}
+			} else if err := timeoutNow(n.engines[i]); err != nil || n.engines[i].roundState.HighestTimeoutView() != sign.View {
+				t.Fatalf("Timeout(%d): %v", sign.View, err)
+			}
+			if len(loss.Starts) != 4 || loss.WithoutTheRule == nil {
+				t.Fatalf("%d starts, control %v", len(loss.Starts), loss.WithoutTheRule)
+			}
+			for _, st := range loss.Starts {
+				if err := n.startOver(loss.DiskShows, st.Floor); (err == nil) != st.Accepted {
+					t.Errorf("floor %d: %v, want accepted %v", st.Floor, err, st.Accepted)
+				}
+				if !st.Accepted {
+					continue
+				}
+				n.fresh(i).SetOperatorVoteFloor(ViewNumber(st.Floor))
+				if votes(n, i, "B") {
+					t.Errorf("floor %d: votes in view 1", st.Floor)
+				}
+				if err := timeoutNow(n.engines[i]); err != nil || n.engines[i].roundState.HighestTimeoutView() != 1 {
+					t.Errorf("floor %d: no Timeout in view 1: %v", st.Floor, err)
+				}
+			}
+			n.fresh(i).SetOperatorVoteFloor(loss.WithoutTheRule.Floor)
+			if !votes(n, i, "B") {
+				t.Fatalf("control without the rule: no vote (%s)", loss.WithoutTheRule.Then)
+			}
+		})
+	}
 }
 
 // TestV14LostRecordVectors replays the cases on real engines. It does not
