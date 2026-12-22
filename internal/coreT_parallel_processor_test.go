@@ -159,6 +159,7 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	})
 
 	parRoot, parReceipts, parGas := runOn(func(ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
+		require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 		return proc.ProcessParallel(blk, ibs, reader, writer, blockHashFunc)
 	})
 
@@ -195,6 +196,7 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 			ibs := state.New(reader)
 			var ferr error
 			if parallel {
+				require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 				_, _, _, _, ferr = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
 			} else {
 				_, _, _, _, ferr = proc.Process(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
@@ -213,6 +215,7 @@ func TestCoreTProcessParallelMatchesSequential(t *testing.T) {
 	t.Logf("KNOWN DEFECT: sequential root %s != parallel root %s for a block mixing repeated senders with a shared recipient", seqRoot.Hex(), parRoot.Hex())
 
 	parRoot2, _, parGas2 := runOn(func(ibs *state.IntraBlockState, reader state.StateReader, writer state.WriterWithChangeSets) (block.Receipts, map[types.Address]*uint256.Int, []*block.Log, uint64, error) {
+		require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 		return proc.ProcessParallel(blk, ibs, reader, writer, blockHashFunc)
 	})
 	require.Equal(t, parGas, parGas2)

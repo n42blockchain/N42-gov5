@@ -57,6 +57,7 @@ func TestW2ParallelMatchesSerial(t *testing.T) {
 		HomesteadBlock: big.NewInt(0), TangerineWhistleBlock: big.NewInt(0), SpuriousDragonBlock: big.NewInt(0),
 		ByzantiumBlock: big.NewInt(0), ConstantinopleBlock: big.NewInt(0), PetersburgBlock: big.NewInt(0),
 		IstanbulBlock: big.NewInt(0), BerlinBlock: big.NewInt(0), LondonBlock: big.NewInt(0), ShanghaiBlock: big.NewInt(0),
+		CancunBlock: big.NewInt(0), StorageNetChangeTime: big.NewInt(0),
 	}
 	const nSend = 8
 	keys := make([]*ecdsa.PrivateKey, nSend)
@@ -309,6 +310,7 @@ func w2ParallelCase(t *testing.T, bc *BlockChain, cfg *params.ChainConfig, coinb
 			ibs := state.New(reader)
 			var ferr error
 			if parallel {
+				require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 				o.rc, _, _, o.gas, ferr = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), hf)
 			} else {
 				o.rc, _, _, o.gas, ferr = proc.Process(blk, ibs, reader, state.NewNoopWriter(), hf)

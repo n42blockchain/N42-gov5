@@ -448,8 +448,12 @@ the merge (8ecfce69b):
 - osaka: 4 6 11 13 14 16 19 20 23 24 28 30 31 32 38 (15 of 40);
 - osaka-collector: 2 4 6 19 20 21 29 30 31 32 37 39 (12 of 40);
 - osaka-netchange (both root rules on, what the perf fleet runs): none, no persisted-row difference either.
-`TestParallelDiffRepro` fails in the two "no-op slot write" cases without the net-change rules and passes
-in the two with them. These failures are the defect, not the tests.
+Fixed 2026-12-22 by falling back: `parallelRulesUnsupported` (`internal/parallel_processor.go`) sends
+blocks before Cancun, without the storage net-change rule, or under Glamsterdam to the serial path at all
+five entries (`ProcessParallel`, `ParallelApplicable`, the ahead preparation's scan, `BuildParallel`,
+`BuildParallelFrames`; the last three had no such check for the first two rules). Both tests pass. With
+the net-change rule 12,000 mixed and 9,000 plain-transfer blocks showed no difference in state root or
+stored rows.
 Also: 8 tests compare keccak("") instead of a root on the parallel side (TestExecLeanBuildDifferential,
 the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
 TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare

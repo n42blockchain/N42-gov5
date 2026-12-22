@@ -95,7 +95,7 @@ func newTransferBlockFixture(nTxs, nSenders, nRecipients int, zipf, zipfV float6
 // newTransferBlockFixtureTo is newTransferBlockFixture with tx i sent to
 // to(i) instead when that is not nil (with gas for a call).
 func newTransferBlockFixtureTo(nTxs, nSenders, nRecipients int, zipf, zipfV float64, to func(i int) *types.Address) *transferBlockFixture {
-	cfg := params.MainnetQMDBChainConfig
+	cfg := mainnetQMDBParallelConfig()
 	header := &block.Header{
 		Number:     uint256.NewInt(1),
 		Time:       uint64(time.Now().Unix()),

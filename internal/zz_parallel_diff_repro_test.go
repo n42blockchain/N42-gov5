@@ -37,24 +37,24 @@ func TestParallelDiffRepro(t *testing.T) {
 	cases := map[string]rcase{
 		// EIP-7702 (chain-94 rules): a delegation cleared by a later
 		// transaction of the same block survives in parallel.
-		"7702 set then clear": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 set then clear": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, 0, w.tools[1]), set(w, 1, 0, types.Address{}))
 		}},
-		"7702 set only (match)": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 set only (match)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, 0, w.tools[1]))
 		}},
-		"7702 set then other target (match)": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 set then other target (match)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, 0, w.tools[1]), set(w, 1, 0, w.tools[2]))
 		}},
 		// The same delegation cleared in a later block (it was set at
 		// genesis): the common production shape of a clear.
-		"7702 clear of a delegation from an earlier block": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 clear of a delegation from an earlier block": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, len(w.delegs), types.Address{}))
 		}},
-		"7702 re-point a delegation from an earlier block (match?)": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 re-point a delegation from an earlier block (match?)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, len(w.delegs), w.tools[2]))
 		}},
-		"7702 clear twice (match)": {"osaka", func(w *pdWorld) []pdSpec {
+		"7702 clear twice (match)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w, set(w, 0, 0, types.Address{}), set(w, 1, 0, types.Address{}))
 		}},
 		// Pre-Cancun SELFDESTRUCT: a slot written by an earlier transaction
@@ -83,12 +83,12 @@ func TestParallelDiffRepro(t *testing.T) {
 		}},
 		// Cancun and later (EIP-6780): a child created and destroyed in the
 		// same transaction, then funded by a later one.
-		"create2+selfdestruct in one tx, then refunded, chain-94 rules (match)": {"osaka", func(w *pdWorld) []pdSpec {
+		"create2+selfdestruct in one tx, then refunded, chain-94 rules (match)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w,
 				call(0, w.tools[0], pdWords(pdOpCreate2, 0, 1), "create2 and call"),
 				pdSpec{kind: pdTransfer, sender: 2, to: w.children[0], value: 1000, txType: 2, comment: "refund the destroyed child"})
 		}},
-		"write then selfdestruct then refund, chain-94 rules (match)": {"osaka", func(w *pdWorld) []pdSpec {
+		"write then selfdestruct then refund, chain-94 rules (match)": {"osaka-netchange", func(w *pdWorld) []pdSpec {
 			return pad(w,
 				call(0, w.tools[0], pdWords(pdOpAdd, 0x104, 1), "add"),
 				call(1, w.tools[0], pdWords(pdOpDestruct, w.hot[0]), "selfdestruct"),
@@ -98,7 +98,7 @@ func TestParallelDiffRepro(t *testing.T) {
 		// when a later transaction of the block touches the same account,
 		// serial still hands that slot to the writer and the QMDB root
 		// computer (which re-appends it and so moves the root), parallel does
-		// not. Persisted rows are equal; only the root differs.
+		// not. Blocks without the net-change rule therefore run serial.
 		"no-op slot write of a failed tx": {"osaka", func(w *pdWorld) []pdSpec {
 			return pad(w,
 				call(0, w.tools[2], pdWords(pdOpAddInvalid, 0, 5), "add+invalid"),
@@ -134,11 +134,12 @@ func TestParallelDiffRepro(t *testing.T) {
 			if c.genErr != nil {
 				t.Fatalf("generator: %v", c.genErr)
 			}
-			if rc.cfg == "shanghai" {
-				// Pre-Cancun blocks run serial (docs/OPEN_ISSUES.md): the
-				// fallback was taken and the results are equal.
+			if rc.cfg == "shanghai" || rc.cfg == "osaka" {
+				// Blocks before Cancun or without the net-change rule run
+				// serial (parallelRulesUnsupported): the fallback was taken
+				// and the results are equal.
 				if c.applicable {
-					t.Fatalf("a pre-Cancun block took the parallel path")
+					t.Fatalf("a block under unsupported rules took the parallel path")
 				}
 			} else if !c.applicable {
 				t.Fatalf("block did not take the parallel path")

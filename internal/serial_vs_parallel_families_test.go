@@ -150,10 +150,14 @@ func TestTransferLanesMatchesSerial(t *testing.T) {
 	requireSameWrites(t, ser, par, "serial vs lanes")
 }
 
-// benchCancunConfig is benchTransferConfig with Shanghai and Cancun from
-// block 0: the parallel path refuses pre-Cancun blocks.
-func benchCancunConfig() *params.ChainConfig {
-	c := benchTransferConfig()
-	c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
-	return c
+// benchCancunConfig is benchTransferConfig, whose rules the parallel path
+// supports (parallelRulesUnsupported).
+func benchCancunConfig() *params.ChainConfig { return benchTransferConfig() }
+
+// mainnetQMDBParallelConfig is the mainnet_qmdb preset with the storage
+// net-change rule from genesis, without which its blocks run serial.
+func mainnetQMDBParallelConfig() *params.ChainConfig {
+	c := *params.MainnetQMDBChainConfig
+	c.StorageNetChangeTime = big.NewInt(0)
+	return &c
 }

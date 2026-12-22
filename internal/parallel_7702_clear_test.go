@@ -56,7 +56,7 @@ func parallel7702Case(t *testing.T, clearCase bool) {
 		HomesteadBlock: zero, TangerineWhistleBlock: zero, SpuriousDragonBlock: zero,
 		ByzantiumBlock: zero, ConstantinopleBlock: zero, PetersburgBlock: zero,
 		IstanbulBlock: zero, BerlinBlock: zero, LondonBlock: zero,
-		ShanghaiTime: zero, CancunTime: zero, PragueTime: zero,
+		ShanghaiTime: zero, CancunTime: zero, PragueTime: zero, StorageNetChangeTime: zero,
 	}
 	const nSend = 5
 	keys := make([]*ecdsa.PrivateKey, nSend)
@@ -175,6 +175,7 @@ func parallel7702Case(t *testing.T, clearCase bool) {
 			ibs := state.New(reader)
 			var ferr error
 			if parallel {
+				require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 				_, _, _, o.gas, ferr = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), hf)
 			} else {
 				_, _, _, o.gas, ferr = proc.Process(blk, ibs, reader, state.NewNoopWriter(), hf)

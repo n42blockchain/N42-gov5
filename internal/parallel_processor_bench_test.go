@@ -46,6 +46,10 @@ func benchTransferConfig() *params.ChainConfig {
 		IstanbulBlock:         big.NewInt(0),
 		BerlinBlock:           big.NewInt(0),
 		LondonBlock:           big.NewInt(0),
+		// Without these the block runs serial (parallelRulesUnsupported).
+		ShanghaiBlock:        big.NewInt(0),
+		CancunBlock:          big.NewInt(0),
+		StorageNetChangeTime: big.NewInt(0),
 	}
 }
 

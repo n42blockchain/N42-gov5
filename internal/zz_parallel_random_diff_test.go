@@ -38,7 +38,7 @@ package internal
 //
 //	N42_PDIFF_SEEDS    blocks per configuration (default 40)
 //	N42_PDIFF_SEED0    first seed (default 1)
-//	N42_PDIFF_CONFIG   comma list of shanghai, osaka, osaka-collector, osaka-p1 (default: the first three)
+//	N42_PDIFF_CONFIG   comma list of shanghai, osaka, osaka-collector, osaka-p1, osaka-netchange (default: all but osaka-p1)
 //	N42_PDIFF_MAXTX    upper bound on transactions per block (default 60)
 //	N42_PDIFF_FAIL     categories that fail the test (default consensus,db,botherr)
 //	N42_PDIFF_SHRINK   minimal repros printed per category (default 3, 0 none)
@@ -284,10 +284,10 @@ func pdConfig(t *testing.T, name string) (*params.ChainConfig, uint64) {
 		c.ChainID = big.NewInt(1337)
 		c.Consensus = params.Faker
 		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
-		// The chain spec carries both root rules from genesis. Plain osaka and
-		// osaka-collector are the rule sets without them (what the known
-		// no-op slot write difference needs), so clear them here.
-		if name == "osaka" || name == "osaka-collector" {
+		// The chain spec carries both root rules from genesis. Plain osaka is
+		// the rule set without them, whose blocks run serial
+		// (parallelRulesUnsupported), so clear them here.
+		if name == "osaka" {
 			c.StorageNetChangeTime, c.UnchangedAccountNoOpTime = nil, nil
 			require.False(t, c.IsStorageNetChange(c.OsakaTime.Uint64()+1000))
 		}
@@ -1205,7 +1205,7 @@ func TestParallelRandomDiff(t *testing.T) {
 	}
 	shrinkMax := pdEnvInt("N42_PDIFF_SHRINK", 3) // minimal repros per category
 	verbose := os.Getenv("N42_PDIFF_VERBOSE") == "1"
-	configs := []string{"shanghai", "osaka", "osaka-collector"}
+	configs := []string{"shanghai", "osaka", "osaka-collector", "osaka-netchange"}
 	if c := os.Getenv("N42_PDIFF_CONFIG"); c != "" && c != "all" {
 		configs = strings.Split(c, ",")
 	}

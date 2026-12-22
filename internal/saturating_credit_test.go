@@ -50,7 +50,7 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 		HomesteadBlock: zero, TangerineWhistleBlock: zero, SpuriousDragonBlock: zero,
 		ByzantiumBlock: zero, ConstantinopleBlock: zero, PetersburgBlock: zero,
 		IstanbulBlock: zero, BerlinBlock: zero, LondonBlock: zero,
-		ShanghaiTime: zero, CancunTime: zero, PragueTime: zero,
+		ShanghaiTime: zero, CancunTime: zero, PragueTime: zero, StorageNetChangeTime: zero,
 	}
 	max := new(uint256.Int).SetAllOne()
 	hex := func(v *uint256.Int) string { return v.Hex() }
@@ -161,6 +161,7 @@ func TestSaturatingCreditSerialMatchesParallel(t *testing.T) {
 			ibs := state.New(reader)
 			var err error
 			if parallel {
+				require.True(t, proc.ParallelApplicable(blk), "the block would run serial")
 				_, _, _, _, err = proc.ProcessParallel(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)
 			} else {
 				_, _, _, _, err = proc.Process(blk, ibs, reader, state.NewNoopWriter(), blockHashFunc)

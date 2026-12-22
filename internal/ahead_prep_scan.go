@@ -67,7 +67,7 @@ type prepScan struct {
 func (p *StateProcessor) prepStaticScan(b *block.Block, hdr *block.Header, signer transaction.Signer) *prepScan {
 	txs := b.Transactions()
 	s := &prepScan{txs: txs, signer: signer}
-	if len(txs) <= 4 || p.config.IsGlamsterdam(hdr.Time) {
+	if len(txs) <= 4 || parallelRulesUnsupported(p.config, hdr) {
 		return s
 	}
 	recipients := deferredFeeRecipients(p.config, hdr)

@@ -226,7 +226,7 @@ const (
 
 func newLaneFuzz(t *testing.T, seed int64) *laneFuzz {
 	t.Helper()
-	f := &laneFuzz{cfg: params.MainnetQMDBChainConfig, rnd: rand.New(rand.NewSource(seed))}
+	f := &laneFuzz{cfg: mainnetQMDBParallelConfig(), rnd: rand.New(rand.NewSource(seed))}
 	f.header = &block.Header{
 		Number:     uint256.NewInt(1),
 		Time:       uint64(time.Now().Unix()),

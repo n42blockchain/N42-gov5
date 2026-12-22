@@ -25,7 +25,6 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
-	"github.com/n42blockchain/N42/params"
 )
 
 // TestScanTxsStaticMatches: the preparation's one-pass scan
@@ -83,7 +82,7 @@ func TestScanTxsStaticMatches(t *testing.T) {
 	// Memo-only senders (a frame block's): the deferral check takes them,
 	// touchesAny does not. Complete only while attaching them could not
 	// change touchesAny's answer.
-	cfg := params.MainnetQMDBChainConfig
+	cfg := mainnetQMDBParallelConfig()
 	signer := transaction.MakeSignerWithTimestamp(cfg, big.NewInt(1), 1)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)

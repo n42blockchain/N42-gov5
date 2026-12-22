@@ -282,18 +282,18 @@ func runFastPathBlockMode(t *testing.T, db kv.RwDB, cfg *params.ChainConfig, hea
 // inclusion and coinbase/collector credit.
 func TestTransferFastPathMatchesEVM(t *testing.T) {
 	collector := types.BytesToAddress(crypto.Keccak256([]byte("fee-collector")))
-	london := benchTransferConfig()
-	londonCollector := benchTransferConfig()
-	londonCollector.Eip1559FeeCollector = &collector
-	londonCollector.Eip1559FeeCollectorTransition = big.NewInt(0)
+	cancun := benchTransferConfig()
+	cancunCollector := benchTransferConfig()
+	cancunCollector.Eip1559FeeCollector = &collector
+	cancunCollector.Eip1559FeeCollectorTransition = big.NewInt(0)
 	configs := []struct {
 		name string
 		cfg  *params.ChainConfig
 		time uint64
 	}{
-		{"mainnet_qmdb_prague", params.MainnetQMDBChainConfig, 1_800_000_000},
-		{"london", london, 1_700_000_000},
-		{"london_fee_collector", londonCollector, 1_700_000_000},
+		{"mainnet_qmdb_prague", mainnetQMDBParallelConfig(), 1_800_000_000},
+		{"cancun", cancun, 1_700_000_000},
+		{"cancun_fee_collector", cancunCollector, 1_700_000_000},
 	}
 	for ci, c := range configs {
 		t.Run(c.name, func(t *testing.T) {

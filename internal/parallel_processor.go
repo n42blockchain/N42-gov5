@@ -358,7 +358,7 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 	// the receipts; a Glamsterdam header carries the EIP-8037 block figure,
 	// max(cumulative execution, cumulative state), which only the serial
 	// path keeps.
-	if p.config.IsGlamsterdam(concreteHeader.Time) || parallelPreCancun(p.config, concreteHeader) {
+	if parallelRulesUnsupported(p.config, concreteHeader) {
 		return p.Process(b, ibs, stateReader, stateWriter, blockHashFunc)
 	}
 	if touchesAny(txs, deferredFeeRecipients(p.config, concreteHeader)) {
@@ -374,16 +374,22 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 	return run.Receipts, run.Nopay, run.Logs, run.UsedGas, nil
 }
 
-// parallelPreCancun reports whether h is a pre-Cancun block. The parallel
-// path keeps storage and code a SELFDESTRUCT should have wiped when a later
-// transaction of the block funds the destroyed account again, so such
-// blocks run serial (docs/OPEN_ISSUES.md).
-func parallelPreCancun(cfg *params.ChainConfig, h *block.Header) bool {
+// parallelRulesUnsupported reports whether h runs under rules the parallel
+// path does not reproduce, so the block runs serial (docs/OPEN_ISSUES.md):
+//   - under Glamsterdam the header carries a block gas figure only the serial
+//     path keeps (see ProcessParallel);
+//   - before Cancun it keeps storage and code a SELFDESTRUCT should have
+//     wiped when a later transaction of the block funds the destroyed
+//     account again;
+//   - without the storage net-change rule the state root includes every slot
+//     the block stored to, also one a failed or reverted transaction left
+//     unchanged, and the parallel path does not record those.
+func parallelRulesUnsupported(cfg *params.ChainConfig, h *block.Header) bool {
 	var num uint64
 	if h.Number != nil {
 		num = h.Number.Uint64()
 	}
-	return !cfg.IsCancunAt(num, h.Time)
+	return cfg.IsGlamsterdam(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
 }
 
 // ParallelApplicable reports whether ProcessParallel runs b on Block-STM
@@ -394,8 +400,7 @@ func (p *StateProcessor) ParallelApplicable(b *block.Block) bool {
 		return false
 	}
 	hdr, ok := b.Header().(*block.Header)
-	// Glamsterdam blocks stay serial (see ProcessParallel).
-	return ok && !p.config.IsGlamsterdam(hdr.Time) && !parallelPreCancun(p.config, hdr) && !touchesAny(txs, deferredFeeRecipients(p.config, hdr))
+	return ok && !parallelRulesUnsupported(p.config, hdr) && !touchesAny(txs, deferredFeeRecipients(p.config, hdr))
 }
 
 // ExecuteParallelAhead is the first half of ProcessParallel for the lag
@@ -573,8 +578,8 @@ func (ph *ProcessPhases) noteFinalizeSpan(t0 time.Time, ibs *state.IntraBlockSta
 // does that. ErrParallelNotApplicable when a candidate touches a fee
 // recipient.
 func (p *StateProcessor) BuildParallel(header *block.Header, txs []*transaction.Transaction, ibs *state.IntraBlockState, blockHashFunc func(n uint64) types.Hash) (*parallelRun, error) {
-	if p.config.IsGlamsterdam(header.Time) {
-		return nil, ErrParallelNotApplicable // see ProcessParallel
+	if parallelRulesUnsupported(p.config, header) {
+		return nil, ErrParallelNotApplicable
 	}
 	if touchesAny(txs, deferredFeeRecipients(p.config, header)) {
 		return nil, ErrParallelNotApplicable
@@ -595,8 +600,8 @@ var ErrFrameTxNotSkippable = errors.New("frame build: transaction failure outsid
 // spans (optional) name the frames txs decode from, so their senders are
 // recovered under the frame store's claims (P8a).
 func (p *StateProcessor) BuildParallelFrames(header *block.Header, txs []*transaction.Transaction, spans []FrameSpan, ibs *state.IntraBlockState, blockHashFunc func(n uint64) types.Hash) (*parallelRun, error) {
-	if p.config.IsGlamsterdam(header.Time) {
-		return nil, ErrParallelNotApplicable // see ProcessParallel
+	if parallelRulesUnsupported(p.config, header) {
+		return nil, ErrParallelNotApplicable
 	}
 	if touchesAny(txs, deferredFeeRecipients(p.config, header)) {
 		return nil, ErrParallelNotApplicable
