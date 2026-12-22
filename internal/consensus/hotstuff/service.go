@@ -3237,7 +3237,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
 		if op == 0 && noJournal {
-			log.Warn("hotstuff: vote floor 0 accepted: the operator says that this key never signed on this chain. REMOVE --consensus.vote-floor from the start command now: if the datadir is lost later, the same flag would allow a second vote")
+			log.Warn("hotstuff: vote floor 0 accepted: the operator says that this key never signed anything on this genesis, not even a Timeout. REMOVE --consensus.vote-floor from the start command now: if the datadir is lost later, the same flag would allow a second vote")
 		}
 		before, _ := ce.VoteFloor()
 		ce.SetOperatorVoteFloor(op)
