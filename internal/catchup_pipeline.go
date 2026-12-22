@@ -292,6 +292,15 @@ type catchUpPipe struct {
 	joinWait  time.Duration
 }
 
+// unwrittenHeader returns the header of a block that is executed but not
+// known to be durable, or nil.
+func (p *catchUpPipe) unwrittenHeader(hash types.Hash, number uint64) *block.Header {
+	if j, ok := p.unwritten[hash]; ok && j.number == number {
+		return j.hdr
+	}
+	return nil
+}
+
 // lastUnwritten is the newest block executed but not yet durable.
 func (p *catchUpPipe) lastUnwritten() *pipeJob {
 	if len(p.open) > 0 {
@@ -620,7 +629,7 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 			return true, nil
 		}
 	} else {
-		parent = &importParent{hash: last.hash, hdr: last.hdr, result: last.pw.result}
+		parent = &importParent{hash: last.hash, hdr: last.hdr, result: last.pw.result, unwrittenHeader: p.unwrittenHeader}
 		var unwritten []*pipeJob
 		if p.pending != nil {
 			first := p.pending.jobs[0]

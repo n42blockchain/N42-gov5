@@ -92,9 +92,29 @@ func cupOpen(t *testing.T, dir string, c *cupChain) *p1Node {
 	return startP1Node(t, db, c.genesis, c.cfg, c.hs)
 }
 
+// cupHashDepths are the ancestors the probe contract asks for: the parent, the
+// grandparent, and older ones that are unwritten in a batch or already stored.
+var cupHashDepths = []uint16{1, 2, 3, 4, 5, 9}
+
+// hashProbeInitcode deploys a contract that stores BLOCKHASH(NUMBER-k) in slot
+// k for each depth k.
+func hashProbeInitcode(depths []uint16) []byte {
+	var run []byte
+	for _, k := range depths {
+		hi, lo := byte(k>>8), byte(k)
+		// PUSH2 k NUMBER SUB BLOCKHASH PUSH2 k SSTORE
+		run = append(run, 0x61, hi, lo, 0x43, 0x03, 0x40, 0x61, hi, lo, 0x55)
+	}
+	run = append(run, 0x00)
+	n := byte(len(run))
+	// CODECOPY(0, 12, n) RETURN(0, n)
+	return append([]byte{0x60, n, 0x60, 12, 0x60, 0, 0x39, 0x60, n, 0x60, 0, 0xf3}, run...)
+}
+
 // buildCupChain builds n blocks: contract storage written, overwritten and
 // cleared (a block reading the slot its parent wrote), new accounts, a
-// contract that self-destructs in its creation, empty blocks, and the
+// contract that self-destructs in its creation, a contract that stores the
+// hashes of recent ancestors, empty blocks, and the
 // profile-1 system calls every block makes on empty system accounts.
 func buildCupChain(t *testing.T, n int) *cupChain {
 	t.Helper()
@@ -140,6 +160,7 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 	src := startP1Node(t, srcDB, genesis, cfg, hs)
 
 	contract := crypto.CreateAddress(sender, 0)
+	hashes := crypto.CreateAddress(sender, 1)
 	fresh := func(i int) *types.Address { a := types.Address{0xcc, byte(i), byte(i >> 8)}; return &a }
 	parent := genesis.Header().(*block.Header)
 	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
@@ -148,7 +169,7 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 		slot := uint64(i % 7)
 		switch {
 		case i == 0:
-			txs = append(txs, b.sign(nil, 0, v3StoreInitcode))
+			txs = append(txs, b.sign(nil, 0, v3StoreInitcode), b.sign(nil, 0, hashProbeInitcode(cupHashDepths)))
 		case i%5 == 1:
 			txs = append(txs, b.sign(&contract, 0, storeCall(slot, uint64(i))), b.sign(fresh(i), 7, nil))
 		case i%5 == 2:
@@ -163,6 +184,9 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 		default:
 			txs = append(txs, b.sign(fresh(i), 2, nil), b.sign(&contract, 0, storeCall(slot, 9)))
 		}
+		if i > 0 && i%5 != 4 {
+			txs = append(txs, b.sign(&hashes, 0, nil))
+		}
 		blk := b.child(parent, carried, txs)
 		c.blocks = append(c.blocks, blk)
 		parent = blk.Header().(*block.Header)
@@ -173,8 +197,41 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 				t.Fatalf("source commit %d: %v", i, err)
 			}
 		}
+		if i > 0 && i%5 != 4 {
+			requireAncestorHashes(t, src.db, c.genesis, c.blocks, hashes, i, cupHashDepths)
+		}
 	}
 	return c
+}
+
+// requireAncestorHashes checks what the probe stored in blocks[i], the newest
+// block of db (blocks[0] is block 1).
+func requireAncestorHashes(t *testing.T, db kv.RwDB, genesis *block.Block, blocks []*block.Block, probe types.Address, i int, depths []uint16) {
+	t.Helper()
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		r := state.NewPlainStateReader(tx)
+		for _, k := range depths {
+			var want types.Hash
+			switch a := i - int(k); {
+			case k > 256:
+			case a >= 0:
+				want = blocks[a].Hash()
+			case a == -1:
+				want = genesis.Hash()
+			}
+			slot := types.Hash{30: byte(k >> 8), 31: byte(k)}
+			got, err := r.ReadAccountStorage(probe, &slot)
+			if err != nil {
+				return err
+			}
+			if types.BytesToHash(got) != want {
+				return fmt.Errorf("block %d: BLOCKHASH(N-%d) stored %x, want %x", i+1, k, got, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // cupSerial imports blocks[from:] one at a time through InsertChain and runs

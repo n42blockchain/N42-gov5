@@ -2925,6 +2925,9 @@ type importParent struct {
 	hash   types.Hash
 	hdr    *block.Header
 	result rawdb.ExecutedResult
+	// unwrittenHeader finds the header of any ancestor the store may not
+	// hold yet, the parent included; nil when it is not one of them.
+	unwrittenHeader func(hash types.Hash, number uint64) *block.Header
 }
 
 // executeImportBlock runs an imported block on ibs: the deferred-execution
@@ -2936,12 +2939,15 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 	concreteBlock *block.Block, concreteHeader *block.Header, parent *importParent) (res importExec, _ error) {
 	var blk block.IBlock = concreteBlock
 	getHeader := func(hash types.Hash, number uint64) *block.Header {
-		if parent != nil && parent.hdr != nil && hash == parent.hash && number == parent.hdr.Number.Uint64() {
-			return parent.hdr
+		if parent != nil {
+			if h := parent.unwrittenHeader(hash, number); h != nil {
+				return h
+			}
 		}
 		return rawdb.ReadHeader(tx, hash, number)
 	}
-	blockHashFunc := GetHashFn(concreteHeader, getHeader)
+	blockHashes := NewBlockHashes(concreteHeader, getHeader)
+	blockHashFunc := blockHashes.Get
 
 	// Start state prefetching in background if cache is available.
 	if bc.prefetchEnabled {
@@ -2989,6 +2995,11 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 		}
 	} else {
 		res.receipts, res.nopay, res.logs, res.usedGas, err = bc.process.Process(concreteBlock, ibs, reader, writer, blockHashFunc)
+	}
+	if herr := blockHashes.Err(); herr != nil {
+		// The block ran on a zero where an ancestor's hash belongs. Neither
+		// its result nor its failure says anything about the block.
+		return res, fmt.Errorf("%w: block %d: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), herr)
 	}
 	if err != nil {
 		// Only a deterministic execution / consensus violation is a bad

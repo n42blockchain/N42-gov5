@@ -90,7 +90,8 @@ func SysCallContract(contract types.Address, data []byte, chainConfig params.Cha
 	policy := newExecutionChainPolicy(&chainConfig, params.ConsensusType(""))
 	author, txContext := policy.systemCallContext(header, msg)
 
-	blockContext := NewEVMBlockContext(header, GetHashFn(header, nil), engine, &chainConfig, author)
+	blockHashes := NewBlockHashes(header, nil)
+	blockContext := NewEVMBlockContext(header, blockHashes.Get, engine, &chainConfig, author)
 	if chainConfig.IsGlamsterdam(header.Time) {
 		// Like the start-of-block system calls and geth's system-call
 		// mode, make no value transfer: the system address is then never
@@ -120,6 +121,9 @@ func SysCallContract(contract types.Address, data []byte, chainConfig params.Cha
 		msg.Value(),
 		false,
 	)
+	if herr := blockHashes.Err(); herr != nil {
+		return nil, fmt.Errorf("%w: system call to %x: %w", consensus.ErrInternal, contract[:4], herr)
+	}
 	if policy.shouldIgnoreSystemCallError() && err != nil {
 		return nil, nil
 	}
