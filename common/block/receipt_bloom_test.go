@@ -10,6 +10,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -52,7 +53,7 @@ func inlineOf(r *Receipt) inlineBloomReceipt {
 // equal receipt.
 func TestReceiptBloomJSONUnchanged(t *testing.T) {
 	for i, r := range bloomTestReceipts() {
-		want, err := json.Marshal(inlineOf(r))
+		want, err := hexutil.MarshalJSONHexU256(inlineOf(r)) // quantities stay hex (json_quantity.go)
 		if err != nil {
 			t.Fatal(err)
 		}
