@@ -157,3 +157,41 @@ func exportAtPivot3(t *testing.T, f *p1Fixture, empties []types.Address, withRow
 	}
 	return m
 }
+
+// TestSnapshotJoinDuplicateSlotRefused: a slot listed a second time in another
+// spelling must not hide the missing row of account 0xcc01.
+func TestSnapshotJoinDuplicateSlotRefused(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	lines := readLines(t, filepath.Join(f.bundle, snapshotjoin.FileState))
+	full := "0x" + strings.Repeat("0", 63) + "5"
+	for spelling, want := range map[string]string{
+		"0x05":            "not 0x and 64 hex digits",
+		"0X" + full[2:]:   "not 0x and 64 hex digits",
+		"0x00" + full[2:]: "not 0x and 64 hex digits",
+		full:              "is listed twice",
+	} {
+		var out []string
+		dropped, added := false, false
+		for _, l := range lines {
+			if strings.Contains(l, `"address":"0xcc01`) {
+				dropped = true
+				continue
+			}
+			if i := strings.Index(l, `"`+full+`":"`); i >= 0 && !added {
+				value := l[i+len(full)+4:][:68] // the quoted 32-byte value
+				l = l[:i] + `"` + spelling + `":` + value + "," + l[i:]
+				added = true
+			}
+			out = append(out, l)
+		}
+		if !dropped || !added {
+			t.Fatalf("dropped %v, added %v", dropped, added)
+		}
+		dir := copyBundle(t, f.bundle)
+		rewrite(t, dir, snapshotjoin.FileState, []byte(strings.Join(out, "\n")+"\n"))
+		db := openP1DB(t, filepath.Join(t.TempDir(), "refused"))
+		if _, err := f.importInto(t, db, dir, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: got %v, want an error with %q", spelling, err, want)
+		}
+	}
+}

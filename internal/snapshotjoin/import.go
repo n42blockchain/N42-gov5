@@ -362,11 +362,70 @@ func decodeHeader(data []byte, name string) (*block.Header, error) {
 
 // jsonRow is one JSONL account line as reth's init-state reads it.
 type jsonRow struct {
-	Address types.Address     `json:"address"`
-	Balance json.RawMessage   `json:"balance"`
-	Nonce   json.RawMessage   `json:"nonce"`
-	Code    hexutil.Bytes     `json:"code"`
-	Storage map[string]string `json:"storage"`
+	Address types.Address   `json:"address"`
+	Balance json.RawMessage `json:"balance"`
+	Nonce   json.RawMessage `json:"nonce"`
+	Code    hexutil.Bytes   `json:"code"`
+	Storage rowStorage      `json:"storage"`
+}
+
+// rowStorage is a row's storage by decoded slot. A slot listed twice, also in
+// two spellings or in two "storage" objects, is refused: each copy would count
+// as a matched leaf and pay for a missing row in the coverage rule.
+type rowStorage map[types.Hash]types.Hash
+
+func (s *rowStorage) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	open, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if open == nil {
+		return nil // null: no storage
+	}
+	if open != json.Delim('{') {
+		return errors.New("storage is not an object")
+	}
+	if *s == nil {
+		*s = rowStorage{}
+	}
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key := k.(string) // an object key is always a string
+		slot, err := parseSlotKey(key)
+		if err != nil {
+			return fmt.Errorf("storage key %q: %w", key, err)
+		}
+		v, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		text, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("storage value of slot %s is not a string", slot.Hex())
+		}
+		value, err := parseHash32(text)
+		if err != nil {
+			return fmt.Errorf("storage value %q: %w", text, err)
+		}
+		if _, dup := (*s)[slot]; dup {
+			return fmt.Errorf("storage slot %s is listed twice", slot.Hex())
+		}
+		(*s)[slot] = value
+	}
+	return nil
+}
+
+// parseSlotKey reads a storage key: 0x and exactly 64 hex digits, the form
+// every exporter writes.
+func parseSlotKey(s string) (types.Hash, error) {
+	if len(s) != 2+2*types.HashLength || s[:2] != "0x" {
+		return types.Hash{}, errors.New("not 0x and 64 hex digits")
+	}
+	return parseHash32(s)
 }
 
 // importState streams the JSONL: every row authenticated by tree and written
@@ -448,15 +507,7 @@ func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Ma
 				return 0, 0, err
 			}
 		}
-		for k, v := range row.Storage {
-			slot, err := parseHash32(k)
-			if err != nil {
-				return 0, 0, fmt.Errorf("%s line %d: storage key %q: %w", FileState, line, k, err)
-			}
-			value, err := parseHash32(v)
-			if err != nil {
-				return 0, 0, fmt.Errorf("%s line %d: storage value %q: %w", FileState, line, v, err)
-			}
+		for slot, value := range row.Storage {
 			key := qmdb.Hash(commitment.StorageKeyHash(addr, slot))
 			if value == (types.Hash{}) {
 				// A zero slot is no leaf (D5); reth's dump may still list it.
