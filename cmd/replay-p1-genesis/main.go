@@ -55,6 +55,7 @@ func main() {
 	std := flag.String("std", "internal/testdata/profile1/standard_genesis.json", "standard profile-1 genesis")
 	out := flag.String("out", "p1-genesis.json", "genesis out")
 	keysOut := flag.String("keys", "p1-keys.json", "keys out")
+	chainID := flag.Uint64("chain-id", params.MainnetQMDBStaggeredChainConfig.ChainID.Uint64(), "chain id of the genesis; any other than the default makes a throwaway chain, which needs its own key files")
 	gasLimit := flag.Uint64("gaslimit", 30_000_000, "hotstuff.gasLimit")
 	reward := flag.String("reward", "0", "devBlockReward (wei, decimal string)")
 	seedFile := flag.String("pool-seed-file", "", "file holding the committee-pool seed (32-byte hex); the genesis becomes secret")
@@ -82,6 +83,9 @@ func main() {
 		fmt.Println("prelude funder", addr.Hex())
 		return
 	}
+	must(checkKeyFiles(*chainID, map[string]string{
+		"pool-seed-file": *seedFile, "validator-secrets-file": *secretsFile, "prelude-funder-key": *preludeKey,
+	}))
 	threshold, err := parseThresholdWei(*preludeThreshold)
 	must(err)
 	if threshold.Sign() > 0 {
@@ -117,7 +121,7 @@ func main() {
 	var doc map[string]any
 	must(json.Unmarshal(raw, &doc))
 	cfgm := doc["config"].(map[string]any)
-	cfgm["chainId"] = params.MainnetQMDBStaggeredChainConfig.ChainID.Uint64()
+	cfgm["chainId"] = *chainID
 	hsm := cfgm["hotstuff"].(map[string]any)
 	var keys []string
 	var sks []blsSecret
