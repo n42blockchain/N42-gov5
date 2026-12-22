@@ -355,3 +355,21 @@ func TestProfile1AllowsHarmlessPlainSwitches(t *testing.T) {
 		t.Fatalf("harmless switches refused: %q", got)
 	}
 }
+
+// The experimental QMDB-only state modes are off on Profile 1, "verify"
+// included; the values that leave them off are accepted.
+func TestProfile1RefusesQMDBStateModes(t *testing.T) {
+	for _, name := range []string{"N42_STATE_WRITE_QMDB_ONLY", "N42_STATE_READ_QMDB"} {
+		for _, v := range []string{"1", "true", "on", "yes", "verify", "bogus"} {
+			got := Profile1ForbiddenEnv([]string{name + "=" + v})
+			if len(got) != 1 || !strings.HasPrefix(got[0], name+" (") {
+				t.Fatalf("%s=%q: forbidden = %q", name, v, got)
+			}
+		}
+		for _, v := range []string{"", "0", "false"} {
+			if got := Profile1ForbiddenEnv([]string{name + "=" + v}); len(got) != 0 {
+				t.Fatalf("%s=%q refused: %q", name, v, got)
+			}
+		}
+	}
+}

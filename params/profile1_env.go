@@ -68,17 +68,23 @@ var profile1EnvAllowedValue = map[string]string{
 	"N42_MDBX_SYNC": "durable",
 }
 
-// profile1EnvMustBeOff are boolean debug switches with plain names (no N42_
-// prefix, so a launcher that clears N42_* lets them through) that a Profile-1
-// node may only see switched off: unset, empty, "false" or "0". The value is
-// the reason shown to the operator. Any other value is refused, also one
-// lib/common/dbg would not read as true today.
+// profile1EnvMustBeOff are switches that a Profile-1 node may only see
+// switched off: unset, empty, "false" or "0". The value is the reason shown
+// to the operator. Any other value is refused, also one the code reading the
+// switch would not take as on today. NO_SYNC has no N42_ prefix, so a launcher
+// that clears N42_* lets it through.
 var profile1EnvMustBeOff = map[string]string{
 	// lib/kv/mdbx applyDebugOverrides: SafeNoSync on every environment, the
 	// chaindata and the separate vote store alike. A power cut could then
 	// drop a vote record whose vote is already on the wire, and the
 	// restarted validator could sign a second, different vote in that view.
 	"NO_SYNC": "opens every MDBX database without fsync, so a power loss can drop vote records and blocks",
+	// The plain Account table stops being maintained. A later start without
+	// the pair executes blocks from the stale rows, and the state-sync server
+	// serves them (docs/OPEN_ISSUES.md).
+	"N42_STATE_WRITE_QMDB_ONLY": "stops maintaining the plain Account table, so a later start executes from stale accounts",
+	// "verify" is refused too: Profile 1 has one state source.
+	"N42_STATE_READ_QMDB": "experimental: moves every head-state read to another source",
 }
 
 // Profile1ForbiddenEnv returns, sorted, the names in environ ("KEY=VALUE"
