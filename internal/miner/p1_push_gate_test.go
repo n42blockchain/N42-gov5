@@ -8,6 +8,8 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/params"
 )
 
 // pushGateEngine refuses the push of the listed blocks (profile 1: the
@@ -102,5 +104,40 @@ func TestSoleCandidateIsReservedBeforeItLeaves(t *testing.T) {
 	}
 	if len(eng.proposed) != 0 || w.firstSealedOnParent(fresh.ParentHash()) != nil {
 		t.Fatal("a block without a reservation was released")
+	}
+}
+
+// The gates are found by type assertion: a renamed method would switch one
+// off without a word.
+var (
+	_ sealedBlockGate    = (*hotstuff.HotStuff)(nil)
+	_ sealedPushGate     = (*hotstuff.HotStuff)(nil)
+	_ reproposalPushGate = (*hotstuff.HotStuff)(nil)
+	_ reproposalGate     = (*hotstuff.HotStuff)(nil)
+)
+
+// leaderDrivenGateEngine is pushGateEngine with HotStuff's sealing type.
+type leaderDrivenGateEngine struct{ pushGateEngine }
+
+func (*leaderDrivenGateEngine) Type() params.ConsensusType { return params.HotStuffConsensus }
+
+// A rebuild that equals a block already in the chain is reserved before it is
+// pushed and proposed again, and stays here when the reservation fails.
+func TestHasBlockReproposalIsReserved(t *testing.T) {
+	w, base, _, _ := am38TwoSiblings(t)
+	held := w.chain.CurrentBlock()
+	eng := &leaderDrivenGateEngine{pushGateEngine{am38GateEngine: *base, noPush: true}}
+	w.engine = eng
+	if usesTimerDrivenSealing(eng) || !w.chain.HasBlock(held.Hash(), held.Number64().Uint64()) {
+		t.Fatal("test premise: want a leader-driven engine and a block the chain holds")
+	}
+	w.handleSealed(held)
+	if len(eng.reserved) != 1 || eng.reserved[0] != held.Hash() || len(eng.proposed) != 0 {
+		t.Fatalf("refused: reserved %x, proposed %x", eng.reserved, eng.proposed)
+	}
+	eng.noPush = false
+	w.handleSealed(held)
+	if len(eng.reserved) != 2 || len(eng.proposed) != 1 || eng.proposed[0] != held.Hash() {
+		t.Fatalf("allowed: reserved %x, proposed %x", eng.reserved, eng.proposed)
 	}
 }

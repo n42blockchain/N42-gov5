@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
@@ -104,5 +105,47 @@ func TestP1ReleasedBlockKeepsItsReservation(t *testing.T) {
 	}
 	if r := e2.ReserveSealedBlock(view, fresh.Hash()); r != "" {
 		t.Fatalf("the released block itself is refused after a restart: %q", r)
+	}
+}
+
+// A long stall: the record of the kept block's header is pushed out by the
+// headers of other failed blocks, and the block is still proposed.
+func TestP1KeptBlockProposedAfterManyHeaders(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, out := p1LeaderAt(t, setup, view, 1)
+	f, kept, fresh := keptAndFresh(t, setup, e, view)
+	for i := 0; i < 2*MaxImportedBlocks; i++ {
+		e.noteProfile1Header(types.Hash{0xEE, byte(i), byte(i >> 8)}, view, types.Hash{0x01})
+	}
+	if _, known := e.profile1HeaderView(kept.Hash()); known {
+		t.Fatal("test premise: the kept block's header is still recorded")
+	}
+	if f.hs.ReproposalSuperseded(kept.Header()) || f.hs.ReproposalPushRefused(fresh.Header(), kept.Hash()) {
+		t.Fatal("kept block refused")
+	}
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: kept.Hash()}); err != nil {
+		t.Fatal(err)
+	}
+	if p := am38RecertProposal(drainOutputs(out)); p == nil || p.BlockHash != kept.Hash() {
+		t.Fatalf("kept block not proposed: %+v", p)
+	}
+}
+
+// The reservation judges again: a Timeout sent after the first gate lets
+// neither block out.
+func TestP1ReservationRefusedAfterTimeout(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, _ := p1LeaderAt(t, setup, view, 1)
+	f, kept, fresh := keptAndFresh(t, setup, e, view)
+	if f.hs.SealedBlockRefused(fresh.Header()) {
+		t.Fatal("first gate refused")
+	}
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	if !f.hs.ReproposalPushRefused(fresh.Header(), kept.Hash()) || !f.hs.SealedPushRefused(fresh.Header()) {
+		t.Fatal("a block may leave for a view this member timed out")
 	}
 }

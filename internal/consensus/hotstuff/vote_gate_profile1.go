@@ -112,7 +112,15 @@ func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
 	}
 	// Own proposals only: a block whose header view another member leads
 	// is never re-proposed (onBlockReady drops it).
-	return ce.LockedQC().View >= view || !ce.LeadsView(view) || view > ce.BuildView()
+	if ce.LockedQC().View >= view || !ce.LeadsView(view) || view > ce.BuildView() {
+		return true
+	}
+	// The proposal needs the block's header view and parent. Their record is
+	// bounded: in a long stall at one height other headers push it out while
+	// the miner still holds the block, and the proposal would be dropped in
+	// every view this member leads. Record them again.
+	ce.noteProfile1Header(hdr.Hash(), view, hdr.ParentHash)
+	return false
 }
 
 // OwnViewProposalsOnly implements the miner's profile-1 switch: on profile 1
