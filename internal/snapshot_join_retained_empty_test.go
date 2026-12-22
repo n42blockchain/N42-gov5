@@ -181,7 +181,7 @@ func TestSnapshotJoinDuplicateSlotRefused(t *testing.T) {
 				continue
 			}
 			if i := strings.Index(l, `"`+full+`":"`); i >= 0 && !added {
-				value := l[i+len(full)+4:][:68] // the quoted 32-byte value
+				value := l[i+len(full)+3:][:68] // the quoted 32-byte value
 				l = l[:i] + `"` + spelling + `":` + value + "," + l[i:]
 				added = true
 			}
