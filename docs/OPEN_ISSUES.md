@@ -1681,3 +1681,24 @@ Legacy H2-v4: since main bf374fcf a restored entry JC is verified against
 the current set at restart and kept only if it verifies. Before bf374fcf it
 was kept without verification. A JC journalled in an earlier epoch may now be
 dropped (liveness only).
+
+## Transaction index tail has no upper bound (2026-12-22)
+
+Checked on origin/main 55aeeaeb9. Only affects nodes started with
+N42_TXINDEX_TAIL=1; the tier is off by default.
+- txlookup.Tail keeps every transaction hash of a block in memory until the
+  sealer has written it to a segment (internal/txlookup/tail.go Add,
+  internal/txindexer/indexer.go Add, called from internal/blockchain.go).
+  Nothing limits it: when blocks arrive faster than segments are built, the
+  heap grows for as long as the load lasts. It drains once the load stops.
+- The sealer here is one builder: a 15 s tick, at most 8 segments per tick
+  (txIndexSealInterval, txIndexSealMaxPerTick). An earlier bench note in the
+  code of the perf branch puts one builder at about 250k transactions a second.
+- Seen on the perf branch, which has a faster sealer (3 builders, 2 s tick):
+  at about 11M transfers a second the tail went from 40M to 316M transactions
+  in under two minutes, about 10 GB of heap. More builders move the limit,
+  they do not remove it.
+- Wanted: a cap on the tail (transactions or bytes). When it is reached, block
+  production or admission slows down instead of the tail growing. The cap must
+  not stall import of blocks that are already committed. A metric or log line
+  for the tail size belongs with it.
