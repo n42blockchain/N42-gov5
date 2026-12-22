@@ -32,7 +32,21 @@ func overrideRun(t *testing.T, yaml string, args ...string) (conf.Config, error)
 			&cli.StringFlag{Name: "data.dir", Value: "./n42data", Destination: &cfg.NodeCfg.DataDir},
 			&cli.StringFlag{Name: "chain", Value: "mainnet", Destination: &cfg.NodeCfg.Chain},
 			&cli.StringFlag{Name: "profile", Destination: &cfg.NodeCfg.Profile},
-			&cli.BoolFlag{Name: "dev"},
+			&cli.PathFlag{Name: "keystore", Aliases: []string{"account.keystore"}, Destination: &cfg.NodeCfg.KeyStoreDir},
+			&cli.BoolFlag{Name: "mine", Destination: &cfg.NodeCfg.Miner},
+			&cli.StringFlag{Name: "etherbase", Destination: &cfg.Miner.Etherbase},
+			&cli.BoolFlag{Name: "testnet", Action: func(_ *cli.Context, b bool) error {
+				if b {
+					cfg.NodeCfg.Chain = "testnet"
+				}
+				return nil
+			}},
+			&cli.BoolFlag{Name: "dev", Action: func(_ *cli.Context, b bool) error {
+				if b {
+					cfg.NodeCfg.Chain, cfg.NodeCfg.Profile = "private", "n42"
+				}
+				return nil
+			}},
 		},
 		Action: func(ctx *cli.Context) error { return loadConfigOverFlags(ctx, file, &cfg) },
 	}
@@ -47,21 +61,35 @@ func TestConfigFileMustNotOverrideExplicitFlag(t *testing.T) {
 		want       []string
 	}{
 		{"floor lowered", "node:\n  consensus_vote_floor: 50\n", []string{"--consensus.vote-floor", "100"},
-			[]string{"--consensus.vote-floor gives 100", "node.consensus_vote_floor 50"}},
+			[]string{`--consensus.vote-floor gives "100"`, `node.consensus_vote_floor "50"`}},
 		{"floor dropped", "node:\n  consensus_vote_floor: null\n", []string{"--consensus.vote-floor", "100"},
-			[]string{"--consensus.vote-floor gives 100", "node.consensus_vote_floor unset"}},
+			[]string{`--consensus.vote-floor gives "100"`, `node.consensus_vote_floor "unset"`}},
 		{"floor zero raised", "node:\n  consensus_vote_floor: 5\n", []string{"--consensus.vote-floor", "0"},
-			[]string{"gives 0", "node.consensus_vote_floor 5"}},
+			[]string{`gives "0"`, `node.consensus_vote_floor "5"`}},
 		{"miner off", "node:\n  miner: false\n", []string{"--engine.miner"},
-			[]string{"--engine.miner gives true", "node.miner false"}},
+			[]string{`--engine.miner gives "true"`, `node.miner "false"`}},
 		{"miner on", "node:\n  miner: true\n", []string{"--engine.miner=false"},
-			[]string{"--engine.miner gives false", "node.miner true"}},
+			[]string{`--engine.miner gives "false"`, `node.miner "true"`}},
 		{"etherbase", "miner:\n  etherbase: \"0x02\"\n", []string{"--engine.etherbase", "0x01"},
 			[]string{`"0x01"`, `miner.etherbase "0x02"`}},
 		{"datadir", "node:\n  data_dir: /b\n", []string{"--data.dir", "/a"},
 			[]string{`"/a"`, `node.data_dir "/b"`}},
 		{"chain and profile", "node:\n  chain: testnet\n  profile: eth\n", []string{"--chain", "private", "--profile", "n42"},
 			[]string{`"private"`, `node.chain "testnet"`, `"n42"`, `node.profile "eth"`}},
+		{"mine alias", "node:\n  miner: false\n", []string{"--mine"},
+			[]string{`--mine gives "true"`, `node.miner "false"`}},
+		{"etherbase alias", "miner:\n  etherbase: \"0x02\"\n", []string{"--etherbase", "0x01"},
+			[]string{`--etherbase gives "0x01"`, `miner.etherbase "0x02"`}},
+		{"testnet preset", "node:\n  chain: private\n", []string{"--testnet"},
+			[]string{`--testnet gives "testnet"`, `node.chain "private"`}},
+		{"dev preset", "node:\n  chain: testnet\n  profile: eth\n", []string{"--dev"},
+			[]string{`--dev gives "private"`, `node.chain "testnet"`, `--dev gives "n42"`, `node.profile "eth"`}},
+		{"datadir in memory is not the working directory", "node:\n  data_dir: \"\"\n", []string{"--data.dir", "."},
+			[]string{`--data.dir gives "."`, `node.data_dir ""`}},
+		{"malformed addresses that parse alike", "miner:\n  etherbase: zz\n", []string{"--engine.etherbase", "0x"},
+			[]string{`--engine.etherbase gives "0x"`, `miner.etherbase "zz"`}},
+		{"empty profile depends on the chain", "node:\n  profile: \"\"\n", []string{"--profile", "n42"},
+			[]string{`--profile gives "n42"`, `node.profile ""`}},
 	} {
 		_, err := overrideRun(t, c.yaml, c.args...)
 		if err == nil {
@@ -77,8 +105,8 @@ func TestConfigFileMustNotOverrideExplicitFlag(t *testing.T) {
 }
 
 func TestConfigFileWithoutConflictLoads(t *testing.T) {
-	same := "node:\n  consensus_vote_floor: 100\n  miner: true\n  data_dir: /a/\n  chain: private\nminer:\n  etherbase: \"0xAB\"\n"
-	args := []string{"--consensus.vote-floor", "100", "--engine.miner", "--data.dir", "/a", "--chain", "private", "--engine.etherbase", "0xab"}
+	same := "node:\n  consensus_vote_floor: 100\n  miner: true\n  data_dir: /a/\n  chain: private\nminer:\n  etherbase: \"0x00000000000000000000000000000000000012AB\"\n"
+	args := []string{"--consensus.vote-floor", "100", "--engine.miner", "--data.dir", "/a", "--chain", "private", "--engine.etherbase", "0x00000000000000000000000000000000000012ab"}
 	if _, err := overrideRun(t, same, args...); err != nil {
 		t.Fatalf("equal values refused: %v", err)
 	}
@@ -97,6 +125,28 @@ func TestConfigFileWithoutConflictLoads(t *testing.T) {
 	}
 	if f := cfg.NodeCfg.ConsensusVoteFloor; f == nil || *f != 100 || cfg.NodeCfg.Chain != "private" {
 		t.Fatalf("file values not applied: %+v", cfg.NodeCfg)
+	}
+}
+
+// Another spelling of the same value is not a conflict.
+func TestConfigFileSameValueOtherSpelling(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const addr = "00000000000000000000000000000000000012ab"
+	for _, c := range []struct {
+		name, yaml string
+		args       []string
+	}{
+		{"relative datadir", "node:\n  data_dir: " + filepath.Join(wd, "d") + "\n", []string{"--data.dir", "./d"}},
+		{"address without 0x", "miner:\n  etherbase: \"" + strings.ToUpper(addr) + "\"\n", []string{"--engine.etherbase", "0x" + addr}},
+		{"profile alias", "node:\n  profile: ethereum\n", []string{"--profile", "eth"}},
+		{"chain case", "node:\n  chain: Private\n", []string{"--chain", "private"}},
+	} {
+		if _, err := overrideRun(t, c.yaml, c.args...); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
 }
 

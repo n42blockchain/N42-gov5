@@ -100,7 +100,7 @@ func TestAppRunRefusesConfigOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := runGuardChild(t, dir, nil, "--config", file, "--data.dir", dir, "--consensus.vote-floor", "100")
-	if !strings.Contains(out, "--consensus.vote-floor gives 100 but the file makes node.consensus_vote_floor 50") {
+	if !strings.Contains(out, `--consensus.vote-floor gives "100" but the file makes node.consensus_vote_floor "50"`) {
 		t.Fatalf("appRun did not refuse the override:\n%s", out)
 	}
 }
