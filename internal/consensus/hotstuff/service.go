@@ -3273,6 +3273,25 @@ func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 	return nil
 }
 
+// serveViewReport is srv's handler, silent while a conflicting commit halts
+// this node, also after a restart with the halt file. Two conflicting commits
+// prove that the quorum rules were broken, or that this node's chain is wrong;
+// its certificates are then no base for another member's vote floor. A block
+// that this node's own execution refuses does not halt it and does not
+// silence it.
+func (s *Service) serveViewReport(srv *ViewReportServer) func(types.Hash, peer.ID) ([]byte, bool) {
+	return func(nonce types.Hash, from peer.ID) ([]byte, bool) {
+		if s.safetyHalted.Load() {
+			return nil, false
+		}
+		body, ok := srv.Serve(nonce, from)
+		if !ok || s.safetyHalted.Load() { // halted while the report was built
+			return nil, false
+		}
+		return body, true
+	}
+}
+
 // startViewReports serves V14-1 view reports on a profile-1 member, and,
 // while the engine abstains (AM43), runs the requester rounds until a floor
 // is journalled. A transport without the protocol keeps the v1.3 behaviour.
@@ -3285,7 +3304,7 @@ func (s *Service) startViewReports() {
 	if _, _, _, _, err := ce.ViewReportParams(); err != nil {
 		return
 	}
-	net.ServeViewReports(NewViewReportServer(ce, 0, s.rotor.IsRegisteredPeer).Serve)
+	net.ServeViewReports(s.serveViewReport(NewViewReportServer(ce, 0, s.rotor.IsRegisteredPeer)))
 	if _, pending := ce.VoteFloor(); !pending {
 		return
 	}

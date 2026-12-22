@@ -82,7 +82,8 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   certificate by which it entered the stalled view. A running validator is
   silent only when it abstains, has a floor it has not passed, restarted in a
   view above its certificates and signed there (before or after the restart),
-  or stopped signing after a failed restore check.
+  stopped signing after a failed restore check, or is halted by a conflicting
+  commit (also after a restart with the halt file).
 
 Rules for a validator (`--engine.miner`):
 

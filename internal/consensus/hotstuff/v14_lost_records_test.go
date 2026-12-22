@@ -22,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
@@ -558,5 +559,67 @@ func TestV14StalledMembersStillAnswer(t *testing.T) {
 	}
 	if floor == nil || *floor != 24 {
 		t.Fatalf("floor %s, want VAT(16) = 24", lostFloor(floor))
+	}
+}
+
+// reportNet keeps the handler a service installs.
+type reportNet struct {
+	v14ServiceNet
+	serve func(types.Hash, peer.ID) ([]byte, bool)
+}
+
+func (n *reportNet) ServeViewReports(h func(types.Hash, peer.ID) ([]byte, bool)) { n.serve = h }
+
+// TestV14SafetyHaltSilencesViewReports: a member halted by a conflicting
+// commit answers no view request, neither in that run nor after a restart
+// with the halt file. Without the halt the same member answers.
+func TestV14SafetyHaltSilencesViewReports(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	dir := t.TempDir()
+	start := func() (*Service, *reportNet) {
+		s, e := v14P1Service(t, setup, base, newV14Net("p0"))
+		net := &reportNet{v14ServiceNet: v14ServiceNet{v14Net: newV14Net("p0")}}
+		s.p2p = net
+		s.engine.SetDataDir(dir)
+		if err := s.SetOperatorVoteFloor(0); err != nil {
+			t.Fatal(err)
+		}
+		s.restoreSafetyHalt(dir)
+		if err := s.recoverState(); err != nil {
+			t.Fatal(err)
+		}
+		if e.ViewReportsWithheld() {
+			t.Fatal("the member withholds for another reason")
+		}
+		s.startViewReports()
+		return s, net
+	}
+	s, net := start()
+	if _, ok := net.serve(types.Hash{1}, "a"); !ok {
+		t.Fatal("no answer before the halt")
+	}
+	conflict := &consensus.ConflictingCommitError{Target: types.Hash{0xbb}, TargetNumber: 9, Height: 9,
+		Committed: types.Hash{0xaa}, Incoming: types.Hash{0xbb}, CommittedHead: types.Hash{0xaa}, CommittedHeadNumber: 9}
+	if !s.handleCommitConflict(conflict, 12, types.Hash{0xbb}, "test") {
+		t.Fatal("no halt")
+	}
+	if _, ok := net.serve(types.Hash{2}, "b"); ok {
+		t.Fatal("a halted member answered a view request")
+	}
+	s2, net2 := start()
+	if !s2.SafetyHalted() {
+		t.Fatal("not halted after the restart")
+	}
+	if _, ok := net2.serve(types.Hash{3}, "c"); ok {
+		t.Fatal("a halted member answered a view request after a restart")
+	}
+	if err := os.Remove(SafetyHaltFilePath(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, net3 := start(); true {
+		if _, ok := net3.serve(types.Hash{4}, "d"); !ok {
+			t.Fatal("no answer after the operator ended the halt")
+		}
 	}
 }

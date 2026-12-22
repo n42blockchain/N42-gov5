@@ -11,9 +11,11 @@
 // this node's committed chain is wrong. Following either chain is unsafe, so
 // the service logs both sides, raises hotstuff_conflicting_commit_total and
 // hotstuff_safety_halted, and stops participating on this chain: no block
-// production, and no outbound consensus message (votes, proposals,
-// timeouts). It still answers requests for view reports and certificates:
-// they state what the node holds and commit it to nothing new. Inbound processing continues so the evidence stays observable.
+// production, no outbound consensus message (votes, proposals, timeouts), and
+// no answer to a view report request, since another member would take its
+// vote floor from it (serveViewReport). It still answers requests for
+// certificates: each proves itself and counts toward no floor. Inbound
+// processing continues so the evidence stays observable.
 // The halt is durable (safety_halt_file.go): a restart starts halted until an
 // operator has decided which chain is correct and moved the file away.
 //
