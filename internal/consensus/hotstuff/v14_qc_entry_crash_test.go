@@ -147,9 +147,9 @@ func TestQCEntryCrashVote(t *testing.T) {
 }
 
 // TestQCEntryCrashDecideControl: the ordinary path. View 61 entered by a
-// Decide carrying CommitQC(60): the committed QC is journalled unclamped
-// with the view entry, so Timeout(61) and a crash keep E >= S even with
-// block 60 not imported here.
+// Decide carrying CommitQC(60), block 60 unknown here: the record names the
+// QC as the entry certificate only (undecided_commit.go), so Timeout(61) and
+// a crash keep E >= S.
 func TestQCEntryCrashDecideControl(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	s, e, _ := qcEntryNode(t, setup)

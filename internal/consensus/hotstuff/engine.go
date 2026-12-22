@@ -202,6 +202,11 @@ type ConsensusEngine struct {
 	// nobody can serve. snapshotState writes this instead of the in-memory
 	// lock; the in-memory lock still governs every vote.
 	persistedLock QuorumCertificate
+	// Profile 1 only (undecided_commit.go): the highest committed QC whose
+	// block is proven to be on this node's own chain, which is what the
+	// durable record holds, and the block the service proved last.
+	persistedCommitted QuorumCertificate
+	ownCommitted       types.Hash
 	// checkedBlocks: under deferred execution, blocks the service verified
 	// without executing them (the header carries this node's result of the
 	// parent; the transactions are includable). Such a block is voted for
@@ -492,7 +497,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		View:                e.roundState.CurrentView(),
 		ConsecutiveTimeouts: e.roundState.ConsecutiveTimeouts(),
 		LockedQC:            e.persistableLock(),
-		LastCommittedQC:     e.roundState.LastCommittedQC().Clone(),
+		LastCommittedQC:     e.persistableCommitted(),
 		LastVotedView:       votedView,
 		LastVotedHash:       votedHash,
 		LastCommitVotedView: commitVotedView,
@@ -516,6 +521,12 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 			qc := e.entryQC.Clone()
 			state.EntryQC = &qc
 		}
+		// An undecided committed QC is kept out of LastCommittedQC, but the
+		// view it entered still needs its certificate in the record.
+		if qc := e.roundState.LastCommittedQC(); e.commitUndecided(qc) && (state.EntryQC == nil || qc.View > state.EntryQC.View) {
+			c := qc.Clone()
+			state.EntryQC = &c
+		}
 	}
 	if e.captureVoteEpoch {
 		state.VoteEpoch = e.snapshotVoteEpoch()
@@ -527,7 +538,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 	// verification (the failed QC itself is never installed), even one for
 	// the same block (review N2): the record merge replaces the failed QC
 	// with it (review N1), so the mark is retired here.
-	if e.failedCommit.isSet() && e.roundState.LastCommittedQC().View >= e.failedCommit.view {
+	if e.failedCommit.isSet() && state.LastCommittedQC.View >= e.failedCommit.view {
 		e.failedCommit = restoreMark{}
 	}
 	if e.failedCommit.isSet() {
@@ -541,8 +552,8 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 // is the in-memory lock. On profile 1 (AM35) it is the in-memory lock only
 // when this node holds the locked block durably (imported through a durable
 // notice) or it is the genesis QC; otherwise it is the highest lock that
-// qualified earlier, and never below the last committed QC (a commit QC
-// certifies q durable holders).
+// qualified earlier, and never below the committed QC of the same record (a
+// commit QC certifies q durable holders).
 //
 // Safety does not depend on the lock left out. HotStuff-2's commit safety
 // rests on the members that sent a commit vote for the committed block
@@ -557,9 +568,11 @@ func (e *ConsensusEngine) persistableLock() QuorumCertificate {
 	if !e.profile1() {
 		return lock.Clone()
 	}
-	// The committed QC always qualifies, so the persisted lock never falls
-	// below the committed block.
-	e.raisePersistedLock(e.roundState.LastCommittedQC())
+	// The committed QC qualifies once its block is known to be on this
+	// node's chain, so the persisted lock never falls below the committed QC
+	// written with it. An undecided one does not (undecided_commit.go).
+	committed := e.persistableCommitted()
+	e.raisePersistedLock(&committed)
 	if h := lock.BlockHash; lock.View == 0 || (e.importedBlocks[h] && !e.notDurable[h]) {
 		e.raisePersistedLock(lock)
 	}
@@ -1558,7 +1571,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	defer e.mu.Unlock()
 	prevTimeoutView := e.roundState.HighestTimeoutView()
 	prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash := e.roundState.VoteCommitments()
-	diskLock := lockedQC.Clone()
+	diskLock, diskCommitted := lockedQC.Clone(), committedQC.Clone()
 	if cur := e.roundState.CurrentView(); cur > view {
 		view = cur
 	}
@@ -1575,6 +1588,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.roundState.RestoreVoteCommitments(prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.raisePersistedLock(&diskLock) // it came from disk
+	e.raisePersistedCommitted(&diskCommitted)
 	// AM33: c is restored from the snapshot, but the first view timer after a
 	// restart is base_eff; later arms use timeout(c). AM46a: on profile 1 it
 	// is max(now + base_eff, anchor + m(0)), anchored at the restart time.
