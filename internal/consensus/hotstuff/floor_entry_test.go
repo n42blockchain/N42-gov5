@@ -11,9 +11,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
@@ -393,6 +396,64 @@ func TestFloorEntryNoJournalStart(t *testing.T) {
 	feSeed(t, db, 30)
 	if e, err := start(db); err != nil || e.CurrentView() != 1008 {
 		t.Fatalf("start with a record: view %d err %v", e.CurrentView(), err)
+	}
+}
+
+// TestFloorEntrySeparateVoteStore: a direct entry with a separate vote store
+// that alone holds the last vote, as after a kill. The next start, without the
+// flag, finds E, the floor E and the vote, also when the entry start stopped
+// after its write to the main store and before the vote store was seeded.
+func TestFloorEntrySeparateVoteStore(t *testing.T) {
+	setup := newTestSetup(t, 7)
+	f, voted := uint64(1008), types.Hash{0x40}
+	for _, seeded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seeded %v", seeded), func(t *testing.T) {
+			db, path := memdb.NewTestDB(t), filepath.Join(t.TempDir(), "votes")
+			feSeed(t, db, 30)
+			start := func(floor *uint64, mode FloorEntryMode, seed bool) (*ConsensusEngine, *Service) {
+				e, _, s := feMember(t, setup, 0, db, floor, mode)
+				if err := s.ConfigureVoteStore(path, types.Hash{42}, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.openVoteStore(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.closeVoteStore)
+				if err := s.recoverState(); err != nil {
+					t.Fatal(err)
+				}
+				if seed {
+					if err := s.seedVoteStore(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return e, s
+			}
+			e, s := start(nil, FloorEntryOff, true)
+			e.mu.Lock()
+			st := e.snapshotState()
+			e.mu.Unlock()
+			st.View, st.LastVotedView, st.LastVotedHash = 40, 40, voted
+			if err := s.JournalVote(st); err != nil {
+				t.Fatal(err)
+			}
+			s.closeVoteStore()
+
+			e, s = start(&f, FloorEntryDirect, seeded)
+			if e.CurrentView() != 1008 {
+				t.Fatalf("view %d after the entry, want 1008", e.CurrentView())
+			}
+			s.closeVoteStore()
+
+			e, _ = start(nil, FloorEntryOff, true)
+			e.mu.Lock()
+			view, _, _, _ := e.roundState.VoteCommitments()
+			e.mu.Unlock()
+			if floor, pending := e.VoteFloor(); e.CurrentView() != 1008 || floor != 1008 || pending || view != 40 {
+				t.Fatalf("restart: view %d floor %d pending %v last vote in view %d, want 1008 1008 false 40",
+					e.CurrentView(), floor, pending, view)
+			}
+		})
 	}
 }
 
