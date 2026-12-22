@@ -21,6 +21,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/offlineguard"
 
 	"github.com/n42blockchain/N42/lib/kv"
 	mdbxkv "github.com/n42blockchain/N42/lib/kv/mdbx"
@@ -50,6 +51,11 @@ func main() {
 }
 
 func resetOne(dir string) error {
+	// AM41, as in hotstuff-reset: the table holds the vote record of a
+	// Profile-1 validator, and deleting it risks a double vote.
+	if err := offlineguard.RefuseOnProfile1Validator(dir, "qs-hsreset"); err != nil {
+		return err
+	}
 	db, err := mdbxkv.NewMDBX(log.New()).Path(dir).Label(kv.ChainDB).
 		MapSize(64 * datasize.GB).Accede().Open(context.Background())
 	if err != nil {
