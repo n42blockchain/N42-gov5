@@ -430,14 +430,17 @@ type stoppedVoteJournal struct{}
 
 func (stoppedVoteJournal) JournalVote(*ConsensusState) error { return context.Canceled }
 func (s *Service) closeVoteStore() {
-	if s.voteDB == nil {
+	if s.voteDB == nil && s.journalDB == nil {
 		return
 	}
 	// Serializes with an in-flight vote and keeps late execution notifications
 	// from publishing votes after the durable journal has closed.
 	s.voteStoreClose.Do(func() {
 		s.engine.Engine().SetVoteJournal(stoppedVoteJournal{})
-		s.voteDB.Close()
+		if s.voteDB != nil {
+			s.voteDB.Close()
+		}
+		// journalDB belongs to the node, which closes it after Stop.
 	})
 	// Keep the pointer immutable for event goroutines; stoppedVoteJournal prevents
 	// future calls. Start is not reusable after Stop.

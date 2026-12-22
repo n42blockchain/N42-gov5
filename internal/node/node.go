@@ -223,6 +223,7 @@ type Node struct {
 
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
+	hotstuffJournalDB  kv.RwDB                  // separate vote journal store (nil unless enabled, perf-only)
 	hotstuffService    *hotstuff.Service        // HotStuff BFT consensus service (nil if not using HotStuff)
 	hotstuffFollower   *hotstuff.DecideFollower // commit follower of a profile-1 non-validator (nil otherwise)
 	frameDB            kv.RwDB                  // frame store (nil unless N42_FRAME_DB)
@@ -2182,6 +2183,9 @@ func (n *Node) Start() error {
 			n.p2pGenesisHash, os.Getenv("N42_SEPARATE_VOTE_DB") == "1"); err != nil {
 			return fmt.Errorf("configure hotstuff vote store: %w", err)
 		}
+		if err := n.attachVoteJournal(svc); err != nil {
+			return err
+		}
 		if f := n.config.NodeCfg.ConsensusVoteFloor; f != nil {
 			if err := svc.SetOperatorVoteFloor(*f); err != nil {
 				return fmt.Errorf("configure hotstuff vote floor: %w", err)
@@ -4126,6 +4130,9 @@ func (n *Node) stopServices() []error {
 			if n.hotstuffService != nil {
 				n.hotstuffService.Stop()
 			}
+			if n.hotstuffJournalDB != nil {
+				n.hotstuffJournalDB.Close()
+			}
 			if n.hotstuffFollower != nil {
 				n.hotstuffFollower.Stop()
 			}
@@ -4488,6 +4495,47 @@ func frameMapSize() datasize.ByteSize {
 		return datasize.ByteSize(gb) * datasize.GB
 	}
 	return mdbxMapSizeOr(8 * datasize.TB)
+}
+
+// attachVoteJournal opens the separate vote journal store (perf-only,
+// hotstuff.SeparateVoteJournalEnabled) and hands it to svc. The store is
+// sticky: a datadir that has one keeps using it without the switch, since it
+// may hold votes the chain database does not. A profile-1 datadir must not
+// have one.
+func (n *Node) attachVoteJournal(svc *hotstuff.Service) error {
+	if n.config.NodeCfg.DataDir == "" {
+		return nil
+	}
+	path := filepath.Join(n.config.NodeCfg.DataDir, "hotstuff-journal")
+	_, statErr := os.Stat(path)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return fmt.Errorf("hotstuff vote journal: %w", statErr)
+	}
+	present, enabled := statErr == nil, hotstuff.SeparateVoteJournalEnabled()
+	if !present && !enabled {
+		return nil
+	}
+	if n.config.ChainCfg.IsProfile1() {
+		return fmt.Errorf("hotstuff: %s is a perf-only vote journal; a profile-1 node does not start with one", path)
+	}
+	jdb, err := openVoteJournalDB(n.ctx, path)
+	if err != nil {
+		return fmt.Errorf("open hotstuff vote journal: %w", err)
+	}
+	n.hotstuffJournalDB = jdb
+	svc.SetVoteJournalDB(jdb)
+	log.Info("hotstuff: votes journalled in a separate store", "path", path, "enabled", enabled, "present", present)
+	return nil
+}
+
+// openVoteJournalDB opens the separate HotStuff vote journal store: one
+// table, a few hundred bytes, with the chain database's durability mode.
+func openVoteJournalDB(ctx context.Context, path string) (kv.RwDB, error) {
+	logger := log2.New()
+	opts := mdbx.NewMDBX(logger).Path(path).Label(kv.ConsensusDB).
+		WithTableCfg(hotstuff.VoteJournalTables).
+		MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB)
+	return mdbxSyncModeOr(opts, logger).Open(ctx)
 }
 
 // mdbxSyncModeOr applies a non-default MDBX durability mode when

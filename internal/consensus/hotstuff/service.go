@@ -623,7 +623,10 @@ func (s *Service) retryBlockProduction() {
 //  3. Pacemaker loop — manages view timeout events
 //  4. State persister — periodically saves consensus state to DB
 type Service struct {
-	voteDB             kv.RwDB
+	voteDB kv.RwDB
+	// journalDB, when set, is a small store of its own that takes the vote
+	// journal (vote_journal_db.go, perf-only). voteDB comes first.
+	journalDB          kv.RwDB
 	voteStorePath      string
 	voteStoreBinding   []byte
 	voteStoreRequested bool
@@ -926,6 +929,9 @@ func (s *Service) Start() error {
 	}
 	if err := s.seedVoteStore(); err != nil {
 		return err
+	}
+	if err := s.anchorVoteJournal(); err != nil {
+		return fmt.Errorf("anchor the separate vote journal: %w", err)
 	}
 	// A committed QC recovered above the canonical head: its block may be
 	// applied already (nothing will notify it again).
@@ -1944,6 +1950,9 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 		return nil // no store configured (tests/embedded): journalling is a no-op
 	}
 	db, store := s.db, "main"
+	if s.journalDB != nil {
+		db, store = s.journalDB, "journal"
+	}
 	if s.voteDB != nil {
 		db, store = s.voteDB, "separate"
 	}
@@ -2155,6 +2164,10 @@ func (s *Service) dropUnverifiedEntryCertificates(ce *ConsensusEngine) error {
 // recoverState loads persisted consensus state and reinitializes the engine.
 func (s *Service) recoverState() error {
 	if err := s.recoverEpochState(); err != nil {
+		return err
+	}
+
+	if err := s.mergeVoteJournal(); err != nil {
 		return err
 	}
 
