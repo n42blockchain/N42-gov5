@@ -18,8 +18,8 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
   back-off below the floor. It is not part of this procedure.
 - The binary enforces the scope as well (design note 2.1, step 1). A `direct` start is refused, and the
   start fails, in these cases:
-  - the datadir holds no consensus record and is not a CP1 snapshot start (genesis sync, a wiped or
-    foreign datadir). Prep members never start that way: the launcher's `init` copies the source
+  - the datadir holds no consensus record, or only one marked as abstaining, and is not a CP1 snapshot
+    start (genesis sync, a wiped or foreign datadir, also after one start without a floor). Prep members never start that way: the launcher's `init` copies the source
     datadir's `chaindata/mdbx.dat`, and t-final-nowit carries the record (view 14,741,721, lock and
     committed QC 14,741,720; `nowit/hsinspect-nowit.txt`);
   - E is less than 200 views (`FloorEntryMinGap`) above the member's view, or the member is already at
@@ -41,8 +41,9 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
 - **No journal-less restarts until TC(E).** Until TC(E) has formed and the first commit at VAT(E) is
   seen, every restart of a prep member keeps its vote store and chain data (no `--consensus.vote-store`
   change, no wiped datadir). A member restarted without its journal is refused with the flag, and
-  without it starts floor-pending at its old view and abstains until the view reports set its floor,
-  so it adds nothing to TC(E) and can turn a five-member start into a stall (section 4).
+  without it starts floor-pending at its old view and abstains. It gets **no** floor from view reports
+  before TC(E): every member at E withholds its reports until it holds TC(E). So it adds nothing to
+  TC(E) and can turn a five-member start into a stall (section 4). Do not wait for the reports.
 
 ## 3. What to check at start
 
@@ -61,11 +62,14 @@ Each member logs exactly one WARN line when it enters the floor:
 - "floor entry refused: not a cutover gap": E is less than 200 views above the member's view. Wrong F,
   or this is not a cutover. Stop and check F.
 - "floor entry refused: the member is already at or past E, remove the flag": this member's view is at
-  or above E already (it entered before, or F is below its view). Restart it without the flag.
+  or above E already (it entered before, or F is below its view). Restart it without
+  `--consensus.floor-entry` and **keep `--consensus.vote-floor F`**: a refused start does not write F
+  to the record, and without the floor the member may vote at or below F.
 - "floor entry refused: no consensus record and not a CP1 snapshot start": the datadir is not a copy
   of the source. Stop: it was not initialised by the launcher's `init`.
 - "floor entry refused: one-shot": this member already holds F in its
-  journal (it entered before, or started with F and the flag off). Restart it without the flag.
+  journal (it entered before, or started with F and the flag off). Restart it without
+  `--consensus.floor-entry`; `--consensus.vote-floor F` may stay.
 
 Expected next: after one base timeout (6-12 s), TC(E) forms, the leader of VAT(E) proposes, and the
 first commit is at VAT(E) (E + 8 when E is a multiple of 8).
@@ -78,8 +82,10 @@ first commit is at VAT(E) (E + 8 when E is a multiple of 8).
 with a lower F. Members at E never sign below E, so they cannot help the low members. The low members
 cannot form TCs at their own views without them.
 
-**Check.** Count the members whose WARN line shows the same F and E. Members with a lower floor or no
-line are the low members.
+**Check.** Count the members whose WARN line shows the same F and E and that are not halted
+(`hotstuff_safety_halted` = 0; a halted member logs the line and sends nothing). Members with a lower
+floor or no line are the low members. A halted member is not restarted to repair the count: stop and
+report.
 
 ## 5. Recovery
 
