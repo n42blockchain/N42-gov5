@@ -574,7 +574,7 @@ func (bc *BlockChain) lagWriteUsable(blk block.IBlock, ibs *state.IntraBlockStat
 	if rc := ibs.GetRootComputer(); rc != state.RootComputer(bc.qmdbRootComputer) {
 		return false
 	}
-	return bc.qmdbRootComputer.FlushPersistsAll()
+	return bc.qmdbRootComputer.FlushPersistsAllButLiveHistory()
 }
 
 // lagWriteFastCandidate reports whether chain is a lag import of the
