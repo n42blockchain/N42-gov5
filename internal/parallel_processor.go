@@ -550,6 +550,24 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	waveBusyMs := executor.BusyNanos() / 1e6
 	wkStats := executor.WorkerStats() // S82: per-worker wall/queue/setup/mvs timings for this block's waves
 
+	// The serial path takes every transaction's gas limit out of one block
+	// pool and returns what it did not use, so a transaction whose limit
+	// exceeds the rest fails the block. Found in transaction order together
+	// with the failures below: the first of them is the serial path's error,
+	// and the import retries some errors. (The builder picks its candidates by
+	// declared gas within the block's limit.)
+	if !lenient {
+		left := concreteHeader.GasLimit
+		for i := 0; i < numTxs && results[i].Err == nil; i++ {
+			used := txResults[i].gasUsed
+			if txs[i].Gas() > left || used > left {
+				return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
+					i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
+			}
+			left -= used
+		}
+	}
+
 	// Strict: any transaction failure fails the block. Lenient: a failed
 	// candidate wrote nothing (the failure is a pre-check, before FinalizeTx),
 	// so it is dropped and the survivors are renumbered.
@@ -640,14 +658,6 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			continue
 		}
 		tr := txResults[i]
-		// The serial path takes every transaction's gas limit out of one
-		// block pool and returns what it did not use, so a transaction
-		// whose limit exceeds the rest fails the block. (The builder picks
-		// its candidates by declared gas within the block's limit.)
-		if !lenient && (usedGas > concreteHeader.GasLimit || txs[i].Gas() > concreteHeader.GasLimit-usedGas) {
-			return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
-				i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
-		}
 		usedGas += tr.gasUsed
 		if tr.receipt != nil {
 			tr.receipt.CumulativeGasUsed = usedGas
@@ -726,7 +736,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			u256.SatAdd(t, t, f.amount)
 		}
 	}
-	emptyTouched := false
+	zeroCredit := false
 	for _, r := range order {
 		// A zero total on a recipient that does not exist must not create
 		// it: serial's per-transaction touch of an absent, empty recipient
@@ -736,14 +746,17 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		// and one stored as an empty account is removed (EIP-161), as
 		// serial's FinalizeTx does.
 		if totals[r].IsZero() {
-			if !ibs.Exist(r) {
+			// ExistPure: loading the recipient here would make the credit
+			// below skip marking it, and serial's root includes it as
+			// touched (without the unchanged-account rule).
+			if !ibs.ExistPure(r) {
 				continue
 			}
-			emptyTouched = emptyTouched || ibs.Empty(r)
+			zeroCredit = true
 		}
 		ibs.AddBalance(r, totals[r])
 	}
-	if emptyTouched {
+	if zeroCredit {
 		rules := chainConfig.RulesWithTimestamp(concreteHeader.Number.Uint64(), concreteHeader.Time)
 		if err := ibs.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
 			return nil, fmt.Errorf("ProcessParallel: remove empty fee recipient: %w", err)
