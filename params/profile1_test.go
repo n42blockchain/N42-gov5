@@ -330,3 +330,28 @@ func TestProfile1RefusesMDBXSafeNoSync(t *testing.T) {
 		}
 	}
 }
+
+// NO_SYNC (lib/common/dbg) opens every MDBX environment without fsync, the
+// vote journal included. Only the values that leave it off are accepted.
+func TestProfile1RefusesNoSync(t *testing.T) {
+	for _, v := range []string{"true", "1", "TRUE", "yes"} {
+		got := Profile1ForbiddenEnv([]string{"PATH=/bin", "NO_SYNC=" + v})
+		if len(got) != 1 || !strings.HasPrefix(got[0], "NO_SYNC (") || !strings.Contains(got[0], "without fsync") {
+			t.Fatalf("NO_SYNC=%q: forbidden = %q, want NO_SYNC with its reason", v, got)
+		}
+	}
+	for _, env := range [][]string{nil, {"NO_SYNC="}, {"NO_SYNC=false"}, {"NO_SYNC=0"}, {"NO_SYNC_OTHER=true"}} {
+		if got := Profile1ForbiddenEnv(env); len(got) != 0 {
+			t.Fatalf("%q refused: %q", env, got)
+		}
+	}
+}
+
+// Plain-named switches that only tune MDBX or that no code reads stay usable.
+func TestProfile1AllowsHarmlessPlainSwitches(t *testing.T) {
+	env := []string{"WRITE_MAP=true", "MDBX_READAHEAD=true", "MERGE_THRESHOLD=2", "MDBX_DIRTY_SPACE_MB=512",
+		"DISCARD_HISTORY=true", "SKIP_BLOB_GAS_VALIDATION=true", "STAGES_ONLY_BLOCKS=true", "STOP_AFTER_STAGE=x"}
+	if got := Profile1ForbiddenEnv(env); len(got) != 0 {
+		t.Fatalf("harmless switches refused: %q", got)
+	}
+}

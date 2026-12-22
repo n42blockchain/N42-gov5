@@ -68,8 +68,22 @@ var profile1EnvAllowedValue = map[string]string{
 	"N42_MDBX_SYNC": "durable",
 }
 
+// profile1EnvMustBeOff are boolean debug switches with plain names (no N42_
+// prefix, so a launcher that clears N42_* lets them through) that a Profile-1
+// node may only see switched off: unset, empty, "false" or "0". The value is
+// the reason shown to the operator. Any other value is refused, also one
+// lib/common/dbg would not read as true today.
+var profile1EnvMustBeOff = map[string]string{
+	// lib/kv/mdbx applyDebugOverrides: SafeNoSync on every environment, the
+	// chaindata and the separate vote store alike. A power cut could then
+	// drop a vote record whose vote is already on the wire, and the
+	// restarted validator could sign a second, different vote in that view.
+	"NO_SYNC": "opens every MDBX database without fsync, so a power loss can drop vote records and blocks",
+}
+
 // Profile1ForbiddenEnv returns, sorted, the names in environ ("KEY=VALUE"
-// entries, as os.Environ returns) that a Profile-1 node must refuse.
+// entries, as os.Environ returns) that a Profile-1 node must refuse. A name
+// from profile1EnvMustBeOff is followed by its reason in parentheses.
 func Profile1ForbiddenEnv(environ []string) []string {
 	exact := make(map[string]bool, len(profile1ForbiddenEnv))
 	for _, k := range profile1ForbiddenEnv {
@@ -85,6 +99,12 @@ func Profile1ForbiddenEnv(environ []string) []string {
 		if want, ok := profile1EnvAllowedValue[key]; ok {
 			if value != want {
 				out = append(out, key)
+			}
+			continue
+		}
+		if reason, ok := profile1EnvMustBeOff[key]; ok {
+			if value != "" && value != "false" && value != "0" {
+				out = append(out, key+" ("+reason+")")
 			}
 			continue
 		}
