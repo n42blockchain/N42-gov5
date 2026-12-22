@@ -1094,6 +1094,8 @@ node has (the live tree and the miner's speculative tree).
 `accountFrozenAt`. Every later start of those datadirs needs
 `N42_STATE_READ_QMDB=1`, or the miner, txpool and RPC read stale accounts.
 No repair tool rebuilds the table from the tree yet.
+A Profile-1 start refuses a datadir with the marker, whatever the environment
+(`checkProfile1AccountTable`); other chains start as before.
 
 ## Root divergence on the first block after a restart -- mechanism found (2026-09-10)
 

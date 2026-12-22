@@ -80,11 +80,12 @@ var profile1EnvMustBeOff = map[string]string{
 	// restarted validator could sign a second, different vote in that view.
 	"NO_SYNC": "opens every MDBX database without fsync, so a power loss can drop vote records and blocks",
 	// The plain Account table stops being maintained. A later start without
-	// the pair executes blocks from the stale rows, and the state-sync server
-	// serves them (docs/OPEN_ISSUES.md).
-	"N42_STATE_WRITE_QMDB_ONLY": "stops maintaining the plain Account table, so a later start executes from stale accounts",
+	// the pair would execute blocks from the stale rows, and the state-sync
+	// server would serve them (docs/OPEN_ISSUES.md). The node start refuses a
+	// datadir frozen this way by its accountFrozenAt marker.
+	"N42_STATE_WRITE_QMDB_ONLY": "freezes the plain Account table; a datadir that already ran with it must be rebuilt, unsetting it is not enough",
 	// "verify" is refused too: Profile 1 has one state source.
-	"N42_STATE_READ_QMDB": "experimental: moves every head-state read to another source",
+	"N42_STATE_READ_QMDB": "experimental: moves every head-state read to the QMDB tree; a datadir that needs it has a frozen Account table and must be rebuilt",
 }
 
 // Profile1ForbiddenEnv returns, sorted, the names in environ ("KEY=VALUE"

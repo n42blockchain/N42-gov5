@@ -817,6 +817,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
 			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
 		}
+		// Before the environment check, whose advice to unset the QMDB
+		// variables would be wrong for a datadir this refuses.
+		if err := checkProfile1AccountTable(ctx, chainKv); err != nil {
+			return nil, err
+		}
 		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
 			return nil, err
 		}

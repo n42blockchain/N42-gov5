@@ -362,7 +362,7 @@ func TestProfile1RefusesQMDBStateModes(t *testing.T) {
 	for _, name := range []string{"N42_STATE_WRITE_QMDB_ONLY", "N42_STATE_READ_QMDB"} {
 		for _, v := range []string{"1", "true", "on", "yes", "verify", "bogus"} {
 			got := Profile1ForbiddenEnv([]string{name + "=" + v})
-			if len(got) != 1 || !strings.HasPrefix(got[0], name+" (") {
+			if len(got) != 1 || !strings.HasPrefix(got[0], name+" (") || !strings.Contains(got[0], "must be rebuilt") {
 				t.Fatalf("%s=%q: forbidden = %q", name, v, got)
 			}
 		}
