@@ -686,9 +686,10 @@ func (bc *BlockChain) lagPipeLaunchEarly(by int) {
 	var a, a2 *aheadExec
 	var par, par2 *lagPipeParent
 	if es := p.early; es != nil && p.next == nil && !es.dead.Load() && es.full.Load() == nil {
-		if child := bc.lagQueuedChild(es.hash); child != nil {
+		if child, draft := bc.launchChildLocked(es.hash); child != nil {
 			par = &lagPipeParent{hash: es.hash, number: es.number, header: es.header, post: es.post, hookAt: es.at, launched: true}
 			a = p.newAheadLocked(child, par, by)
+			draft.launchedLocked(a)
 			a.es = es
 			// A rotated snapshot's lower one is complete and was safe:
 			// read through its complete post-state, checked again at take.
@@ -700,9 +701,10 @@ func (bc *BlockChain) lagPipeLaunchEarly(by int) {
 	}
 	if es := p.early2; lagEarlyDepth2On && es != nil && p.next2 == nil && !es.dead.Load() && es.full.Load() == nil &&
 		es.parentEs != nil && es.parentEs == p.early {
-		if child := bc.lagQueuedChild(es.hash); child != nil {
+		if child, draft := bc.launchChildLocked(es.hash); child != nil {
 			par2 = &lagPipeParent{hash: es.hash, number: es.number, header: es.header, post: es.post, hookAt: es.at, launched: true}
 			a2 = p.newAheadLocked(child, par2, by)
+			draft.launchedLocked(a2)
 			// The run reads both snapshots' stores: one reference on each
 			// (the lower one is published, so it holds its publisher's).
 			a2.es, a2.es2, a2.esCheck = es, es.parentEs, es.parentEs

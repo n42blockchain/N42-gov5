@@ -389,6 +389,23 @@ func (bc *BlockChain) markSendersDone(h types.Hash, txs []*transaction.Transacti
 	js.done[h] = sendersDone{first: txs[0], n: len(txs), signer: signer, declared: declared}
 }
 
+// forgetSendersDone drops block h's record.
+func (bc *BlockChain) forgetSendersDone(h types.Hash) {
+	js := &bc.senderJobs
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	if _, ok := js.done[h]; !ok {
+		return
+	}
+	delete(js.done, h)
+	for i, o := range js.doneFIFO {
+		if o == h {
+			js.doneFIFO = append(js.doneFIFO[:i], js.doneFIFO[i+1:]...)
+			break
+		}
+	}
+}
+
 // sendersDoneFor reports whether block h's senders are recorded complete.
 func (bc *BlockChain) sendersDoneFor(h types.Hash) bool {
 	js := &bc.senderJobs

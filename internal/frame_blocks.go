@@ -542,6 +542,13 @@ func (bc *BlockChain) collectFrames(b block.IBlock, hashes []types.Hash) (raws [
 // frame cannot be found the block stays unresolved and the error is
 // ErrFramesUnavailable; nothing is logged twice for one block.
 func (bc *BlockChain) ResolveFrames(b block.IBlock) error {
+	return bc.resolveFrames(b, false)
+}
+
+// resolveFrames is ResolveFrames. A draft (k1_draft.go) is resolved from the
+// frames it holds and takes nothing: its frames are not marked in flight and
+// not claimed from the admission's sender recovery.
+func (bc *BlockChain) resolveFrames(b block.IBlock, draft bool) error {
 	body, ok := b.Body().(*block.Body)
 	if !ok || !body.IsFrameBody() {
 		return nil
@@ -660,6 +667,9 @@ func (bc *BlockChain) ResolveFrames(b block.IBlock) error {
 	body.FrameData = raws
 	if complete {
 		bc.markSendersDone(b.Hash(), txs, signer, declared)
+	}
+	if draft {
+		return nil
 	}
 	bc.MarkFramesInFlight(hashes, b.Number64().Uint64())
 	if fs.store != nil {

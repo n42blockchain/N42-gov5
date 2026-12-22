@@ -1175,6 +1175,7 @@ func (bc *BlockChain) Close() error {
 	// in progress (it holds bc.lock) finishes first -- bounded, so a stuck
 	// import cannot hang the shutdown.
 	bc.StopInsert()
+	bc.stopDrafts()
 	locked := false
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		if locked = bc.lock.TryLock(); locked {
@@ -2501,6 +2502,7 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 		tIter := time.Now()
 		dHdr, dBody := it.lastVerifyWait, it.lastBodyCheck
 		var dAlign, dProcess, dValidate, dWrite time.Duration
+		var tProcessed time.Time
 		var procPhases ProcessPhases
 
 		// S39 (docs/QS_BLOCK_TIME_BUDGET.md 6dr/6ds): tIter above IS the start
@@ -2764,7 +2766,7 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 				return nil, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
 			}
 			ptime := time.Since(pstart)
-			dProcess = ptime
+			dProcess, tProcessed = ptime, pstart.Add(ptime)
 			// Split Process into EVM execution vs state root #3. Both the serial
 			// Process and the strict parallel run publish their breakdown (the
 			// parallel one adds setup and collect).
@@ -2841,6 +2843,7 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 		if lag != nil {
 			earlyRes = bc.lagPublishEarlyResult(concreteBlock, receipts, ibs)
 		}
+		resultFuture := bc.receiptsFuture
 		wstart := time.Now()
 		var status WriteStatus
 		if err = lagPipeInjectedFailure(blk.Hash()); err == nil {
@@ -2917,6 +2920,9 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 		//	      NOT of fillTx. proc is recov+prep+exec+root, i.e. all of Process.
 		//	valid ValidateState: receipt bloom + receipt root.
 		//	write writeBlockWithState in full; "blockwrite phases" breaks it down.
+		if block.K1Pipeline() {
+			bc.logK1Pipeline(concreteBlock, ahead, procPhases, tProcessed, resultFuture, tIter)
+		}
 		if fn := importPhasesHook; fn != nil {
 			var at *AheadTimes
 			if ahead != nil {

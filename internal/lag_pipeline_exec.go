@@ -178,6 +178,12 @@ type lagPipeline struct {
 	// They share the block's transaction objects (the sender cache), so no
 	// other execution of the same block starts until they finish.
 	draining []*aheadExec
+	// draft: the block this node expects to seal next, not sealed yet
+	// (N42_K1_PIPELINE, k1_draft.go).
+	draft      *Draft
+	draftStats draftStats
+	// rootSpan: the state root of the last block imported here.
+	rootSpan k1RootSpan
 
 	seq       uint64 // ahead executions launched (under mu)
 	launched  atomic.Uint64
@@ -188,7 +194,7 @@ type lagPipeline struct {
 	discErr, discNotApplicable, discParent, discHash, discHead atomic.Uint64
 	discFail, discReset, discForget, discSuperseded            atomic.Uint64
 	discFull, discWorkMs                                       atomic.Uint64
-	discEarly                                                  atomic.Uint64
+	discEarly, discDraft                                       atomic.Uint64
 	openTxs                                                    atomic.Int64
 
 	// Parents written without a child executed ahead, by the reason the
@@ -340,7 +346,12 @@ type lagPipeParent struct {
 
 // aheadExec is one block executed ahead of its parent's root and write.
 type aheadExec struct {
+	// blk: the block an import takes this run for (under lagPipeline.mu: a
+	// draft's run is rebound to its sealed block, k1_draft.go); runBlk: the
+	// block the run executes, never changed.
 	blk      *block.Block
+	runBlk   *block.Block
+	draft    *Draft
 	parent   types.Hash
 	parentOK bool // the parent's publishing import wrote it (under lagPipeline.mu)
 	done     chan struct{}
@@ -457,7 +468,7 @@ func (bc *BlockChain) lagPipeLogFields() []interface{} {
 		"aheadSkipBusy", p.skipBusy.Load(), "aheadSkipOff", p.skipOff.Load(),
 		"aheadLate", p.late.Load(), "aheadTakeLaunch", p.takeLaunch.Load(),
 		"launchAtHook", p.launchAtHook.Load(), "launchAtEnqueue", p.launchAtEnqueue.Load(),
-		"aheadDiscEarly", p.discEarly.Load(),
+		"aheadDiscEarly", p.discEarly.Load(), "aheadDiscDraft", p.discDraft.Load(),
 	}
 	if lagEarlySnapOn {
 		f = append(f, bc.lagEarlyLogFields()...)
@@ -534,6 +545,9 @@ func (bc *BlockChain) lagPipePublish(hdr *block.Header, post *state.PostState, w
 	p.mu.Lock()
 	p.dropParentLocked()
 	p.parent = &lagPipeParent{hash: h, number: hdr.Number.Uint64(), header: hdr, post: post, hookAt: time.Now()}
+	if d := p.draft; d != nil && d.parent != h && d.number <= hdr.Number.Uint64() {
+		p.dropDraftLocked(dropSuperseded)
+	}
 	parkedPub := p.earlyPublishLocked(h, post, written)
 	if s := p.spec; s != nil && s.parent == h {
 		// The child already runs ahead, started on the early snapshot.
@@ -633,7 +647,7 @@ func (bc *BlockChain) lagPipeLaunch(by int) {
 		p.mu.Unlock()
 		return
 	}
-	child := bc.lagQueuedChild(par.hash)
+	child, draft := bc.launchChildLocked(par.hash)
 	if child == nil {
 		if bc.lagQueuedAtHeight(par.number + 1) {
 			par.skip = lagSkipParent
@@ -649,6 +663,7 @@ func (bc *BlockChain) lagPipeLaunch(by int) {
 		return
 	}
 	a := p.newAheadLocked(child, par, by)
+	draft.launchedLocked(a)
 	p.spec = a
 	p.mu.Unlock()
 	go bc.runAhead(a, par)
@@ -695,7 +710,7 @@ var aheadPreCutClaims, aheadPreCuts, aheadPreCutEarlyClaims atomic.Uint64
 // newAheadLocked creates the ahead execution of child on par's snapshot
 // (p.mu held); the caller starts runAhead.
 func (p *lagPipeline) newAheadLocked(child *block.Block, par *lagPipeParent, by int) *aheadExec {
-	a := &aheadExec{blk: child, parent: par.hash, parentOK: par.written, done: make(chan struct{}), started: time.Now(), pipe: p,
+	a := &aheadExec{blk: child, runBlk: child, parent: par.hash, parentOK: par.written, done: make(chan struct{}), started: time.Now(), pipe: p,
 		hookAt: par.hookAt, launchBy: by}
 	if !par.hookAt.IsZero() {
 		a.launchLag = a.started.Sub(par.hookAt)
@@ -716,7 +731,7 @@ func (p *lagPipeline) newAheadLocked(child *block.Block, par *lagPipeParent, by 
 	return a
 }
 
-// runAhead executes a.blk on par's post-state.
+// runAhead executes a.runBlk on par's post-state.
 func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	defer func() {
 		if a.pub != nil {
@@ -732,7 +747,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	}
 	defer close(a.done)
 	defer func() { a.took = time.Since(a.started) }()
-	if since, avail := bc.lagQueuedTimes(a.blk.Hash()); !since.IsZero() {
+	if since, avail := bc.lagQueuedTimes(a.runBlk.Hash()); !since.IsZero() {
 		a.queueWait = time.Since(since)
 		a.availCheck = avail
 		if !a.hookAt.IsZero() {
@@ -742,10 +757,10 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	// A discarded run of the same block may still be filling its
 	// transactions' senders.
 	tDrain := time.Now()
-	a.pipe.awaitDrained(a.blk.Hash(), a)
+	a.pipe.awaitDrained(a.runBlk.Hash(), a)
 	tFrames := time.Now()
 	a.preDrain = tFrames.Sub(tDrain)
-	err := bc.ResolveFrames(a.blk)
+	err := bc.ResolveFrames(a.runBlk)
 	a.preFrames = time.Since(tFrames)
 	if err != nil {
 		a.err = err
@@ -796,9 +811,9 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	// base prefill still reading; it keeps what was read.
 	cut := aheadPreEarlyOn && (a.launchBy != lagLaunchHook || a.es != nil)
 	if fn := lagPipeBeforeClaimForTest; fn != nil {
-		fn(bc, a.blk)
+		fn(bc, a.runBlk)
 	}
-	claim.prep, claim.wait = bc.claimAheadPrepCut(a.blk.Hash(), cut)
+	claim.prep, claim.wait = bc.claimAheadPrepCut(a.runBlk.Hash(), cut)
 	a.preClaim = claim.wait
 	if claim.prep != nil {
 		a.prepStart, a.prepEnd = claim.prep.startedAt, claim.prep.computedAt
@@ -855,7 +870,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	}
 	claim.treeTiming = &a.treeTiming
 	if fn := lagPipeAheadClaimedForTest; fn != nil {
-		fn(bc, a.blk)
+		fn(bc, a.runBlk)
 	}
 	tx, err := bc.ChainDB.BeginRo(bc.ctx)
 	if err != nil {
@@ -865,7 +880,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	a.tx = tx
 	a.pipe.openTxs.Add(1)
 	if fn := lagPipeAheadStartedForTest; fn != nil {
-		fn(a.blk)
+		fn(a.runBlk)
 	}
 	var base state.StateReader = state.NewPlainStateReader(tx)
 	if mode := commitment.QMDBStateReadMode(); mode != commitment.QMDBReadOff {
@@ -881,7 +896,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	ibs.SetAccountPrefetch(prefetch)
 	ibs.SetDetachedPendingCredits(true)
 	ibs.SetPostStateLayers(layers)
-	hdr := a.blk.Header().(*block.Header)
+	hdr := a.runBlk.Header().(*block.Header)
 	// The root rules for this block (UnchangedAccountNoOpTime,
 	// StorageNetChangeTime), as the serial import sets them.
 	ibs.ApplyUnchangedAccountRule(bc.chainConfig, hdr.Time)
@@ -892,7 +907,7 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 		return bc.readHeaderOrPending(tx, hash, number)
 	}
 	a.pre = time.Since(a.started)
-	run, err := bc.process.(*StateProcessor).executeParallelAhead(a.blk, ibs, GetHashFn(hdr, getHeader), claim)
+	run, err := bc.process.(*StateProcessor).executeParallelAhead(a.runBlk, ibs, GetHashFn(hdr, getHeader), claim)
 	if err != nil {
 		a.err = err
 		return
@@ -938,6 +953,11 @@ var lagPipeAheadLayersForTest func(p *lagPipeline)
 func (bc *BlockChain) lagPipeTake(blk block.IBlock, number uint64) *aheadExec {
 	p := &bc.lagPipe
 	p.mu.Lock()
+	if d := p.draft; d != nil && d.parent == blk.ParentHash() {
+		// A block that is not the draft's (binding removes the draft) took
+		// its place.
+		p.dropDraftLocked(dropSibling)
+	}
 	a := p.spec
 	if a == nil {
 		// Nothing ran ahead: the child came after its parent's import. On
@@ -1009,6 +1029,10 @@ func (bc *BlockChain) lagPipeTake(blk block.IBlock, number uint64) *aheadExec {
 		// Its early snapshot's child cannot run on it either.
 		p.dropEarlyOfLocked(blk.Hash())
 		p.mu.Unlock()
+		if a.draft != nil {
+			p.draftStats.lost.Add(1)
+			a.draft.lost = reason
+		}
 		log.Debug("lag pipeline: ahead execution discarded", "number", number, "hash", blk.Hash().Hex()[:12], "reason", reason)
 		p.discarded.Add(1)
 		cnt.Add(1)
@@ -1021,6 +1045,10 @@ func (bc *BlockChain) lagPipeTake(blk block.IBlock, number uint64) *aheadExec {
 	p.used.Add(1)
 	if a.es != nil {
 		p.earlyStats.used.Add(1)
+	}
+	if a.draft != nil {
+		p.draftStats.used.Add(1)
+		a.stampBlockHash(blk.Hash())
 	}
 	return a
 }
@@ -1036,6 +1064,7 @@ func (p *lagPipeline) discardLocked(a *aheadExec, reason *atomic.Uint64) {
 		p.dropEarly2Locked()
 	}
 	p.dropParkedOfLocked(a)
+	p.draftRunDiscardedLocked(a, reason)
 	p.discarded.Add(1)
 	reason.Add(1)
 	p.draining = append(p.draining, a)
@@ -1106,6 +1135,9 @@ func (bc *BlockChain) lagPipeSettle(h types.Hash, written bool) {
 	p := &bc.lagPipe
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if d := p.draft; !written && d != nil && d.parent == h {
+		p.dropDraftLocked(dropParentFailed)
+	}
 	// An early snapshot of h still unpublished: h's import did not reach
 	// the hook that switches it.
 	if es := p.early; es != nil && es.hash == h {
@@ -1137,6 +1169,9 @@ func (bc *BlockChain) lagPipeForget(hash types.Hash) {
 	p := &bc.lagPipe
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if d := p.draft; d != nil && d.parent == hash {
+		p.dropDraftLocked(dropParentForgotten)
+	}
 	if p.parent != nil && p.parent.hash == hash {
 		p.dropParentLocked()
 	}
@@ -1159,6 +1194,7 @@ func (bc *BlockChain) lagPipeReset() {
 	p := &bc.lagPipe
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.dropDraftLocked(dropReset)
 	p.dropParentLocked()
 	p.older = nil
 	p.dropEarlyLocked()

@@ -93,6 +93,8 @@ type lagExecutor struct {
 	// resultHook: told when a handed-off block's executed result is known
 	// in memory, before its write is durable (lag_gate_applied.go).
 	resultHook atomic.Pointer[func(hash types.Hash)]
+	// draftHook: told each queued block (SetDraftHook, k1_draft.go).
+	draftHook atomic.Pointer[func(parent *block.Block)]
 	// drainedHook: run once at Close after the last write is durable
 	// (SetLagDrainedHook).
 	drainedHook atomic.Pointer[func()]
@@ -546,6 +548,10 @@ func (bc *BlockChain) enqueueLagImportTimed(b *block.Block, prep bool, avail tim
 	}
 	kick := le.kick
 	le.mu.Unlock()
+	drafted := false
+	if fresh && block.K1Pipeline() {
+		drafted = bc.draftOnEnqueue(b)
+	}
 	if fresh && bc.E1Light() && e1Prefetch && e1Early {
 		// The result fetch starts here, not from the light import loop: a
 		// loop blocked in an import (waiting for its frames) delayed the
@@ -568,7 +574,7 @@ func (bc *BlockChain) enqueueLagImportTimed(b *block.Block, prep bool, avail tim
 			if !bc.heldAheadPrep(b.Hash()) {
 				bc.startAheadPrep(b)
 			}
-		} else if !bc.heldAheadPrep(b.Hash()) {
+		} else if !drafted && !bc.heldAheadPrep(b.Hash()) {
 			// A preparation started at the seal (N42_OWN_BLOCK_PREP) runs the
 			// block's sender job itself.
 			bc.startSenderJob(b, nil)
@@ -585,6 +591,9 @@ func (bc *BlockChain) enqueueLagImportTimed(b *block.Block, prep bool, avail tim
 	bc.lagPipeLaunch(lagLaunchEnqueue)
 	// Or while its parent's early snapshot is published.
 	bc.lagPipeLaunchEarly(lagLaunchEnqueue)
+	if fresh && block.K1Pipeline() {
+		bc.draftNext(b)
+	}
 }
 
 func (bc *BlockChain) lagLoop() {
