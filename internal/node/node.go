@@ -2877,7 +2877,7 @@ func (n *Node) frameAttestPool(st *framestore.Store, bc *internal.BlockChain) *a
 			return nil
 		}
 		if attest.ValidatorsCacheOn() {
-			vs := eng.CurrentValidatorSet()
+			vs := eng.PublishedValidatorSet()
 			if vs == nil || vs.IsEmpty() {
 				return nil
 			}

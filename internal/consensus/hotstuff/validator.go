@@ -345,6 +345,11 @@ type EpochManager struct {
 	// fixedSet pins the genesis validator set (Profile 1, standard AM5): no
 	// next set is ever staged, whatever its source. Set once at engine init.
 	fixedSet bool
+
+	// published mirrors currentSet for lock-free readers outside the
+	// engine (PublishedValidatorSet). It is stored at every point that
+	// assigns currentSet, in the same critical section.
+	published atomic.Pointer[ValidatorSet]
 }
 
 // epochSpan is a closed epoch range in which one validator set was active.
@@ -364,22 +369,22 @@ const maxHistoricalEpochs = 3
 
 // NewEpochManager creates an EpochManager with epochs disabled (single static validator set).
 func NewEpochManager(validatorSet *ValidatorSet) *EpochManager {
-	return &EpochManager{
+	return publishedEM(&EpochManager{
 		epochLength:    0,
 		currentEpoch:   0,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
-	}
+	})
 }
 
 // NewEpochManagerWithLength creates an EpochManager with epoch transitions enabled.
 func NewEpochManagerWithLength(validatorSet *ValidatorSet, epochLength uint64) *EpochManager {
-	return &EpochManager{
+	return publishedEM(&EpochManager{
 		epochLength:    epochLength,
 		currentEpoch:   0,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
-	}
+	})
 }
 
 // EpochLength returns the epoch length (0 = disabled).
@@ -397,16 +402,29 @@ func (em *EpochManager) CurrentValidatorSet() *ValidatorSet {
 	return em.currentSet
 }
 
+// PublishedValidatorSet returns the active validator set without the
+// engine's lock: the same pointer CurrentValidatorSet returns, published in
+// the critical section that changes it, so a reader sees a change no later
+// than a locked reader that starts after it.
+func (em *EpochManager) PublishedValidatorSet() *ValidatorSet {
+	return em.published.Load()
+}
+
+func publishedEM(em *EpochManager) *EpochManager {
+	em.published.Store(em.currentSet)
+	return em
+}
+
 // NewEpochManagerFromEpoch creates an EpochManager starting at a non-genesis epoch.
 // Used for snapshot/checkpoint start (Rust: EpochManager::from_epoch).
 func NewEpochManagerFromEpoch(validatorSet *ValidatorSet, epochLength, startEpoch uint64) *EpochManager {
-	return &EpochManager{
+	return publishedEM(&EpochManager{
 		epochLength:    epochLength,
 		currentEpoch:   startEpoch,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
 		setSinceEpoch:  startEpoch,
-	}
+	})
 }
 
 // NewEpochManagerFromSchedule rebuilds an EpochManager with historical sets
@@ -437,6 +455,7 @@ func NewEpochManagerFromSchedule(schedule *EpochSchedule, currentEpoch, epochLen
 		historicalSets: make(map[uint64]*ValidatorSet),
 		setSinceEpoch:  currentEpoch,
 	}
+	em.published.Store(currentSet)
 
 	// Rebuild historical sets from recovery window
 	startRecovery := uint64(0)
@@ -726,6 +745,7 @@ func (em *EpochManager) RestoreActiveRecord(epoch uint64, validators []Validator
 		em.prevSet = em.currentSet
 	}
 	em.currentSet = newSet
+	em.published.Store(newSet)
 	em.currentEpoch = epoch
 	em.setSinceEpoch = epoch
 	em.setSinceUnsure = !activation
@@ -764,6 +784,7 @@ func (em *EpochManager) AdvanceEpoch(boundaryView uint64) bool {
 	em.setSinceEpoch = em.currentEpoch
 	em.setSinceUnsure = false
 	em.currentSet = em.nextSet
+	em.published.Store(em.currentSet)
 	em.nextSet = nil
 	em.nextSetEpoch = 0
 	return true
