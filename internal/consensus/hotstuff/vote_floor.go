@@ -215,7 +215,7 @@ func (e *ConsensusEngine) RedirectSealReservation(view ViewNumber, from, kept ty
 	}
 	if e.voteJournal != nil && e.isMember() {
 		st := e.snapshotState()
-		st.SealReservedView, st.SealReservedHash = view, kept
+		st.SealReservedView, st.SealReservedHash, st.sealMovedFrom = view, kept, from
 		if err := e.voteJournal.JournalVote(st); err != nil {
 			log.Error("hotstuff: not re-proposing a kept block, could not journal its view reservation",
 				"view", view, "block", kept.Hex()[:12], "err", err)

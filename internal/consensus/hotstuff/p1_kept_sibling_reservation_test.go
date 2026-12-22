@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
 // The miner's kept-sibling path: the push gate reserved the view for a fresh
@@ -113,5 +114,37 @@ func TestP1KeptSiblingReservationMoveRefused(t *testing.T) {
 	}
 	if productionRefusedCount("sealed_view_reserved", "repropose")-before != 1 {
 		t.Fatal("re-proposal refusal not counted")
+	}
+}
+
+// The same move on a real journal: the merge with the record on disk must let
+// the reservation move from the suppressed block to the kept one, and only so.
+// It used to refuse any second hash for a view, so the move always failed and
+// every later view the member led on that parent timed out.
+func TestP1KeptSiblingReservationMoveIsJournalled(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const view ViewNumber = 5
+	e, _ := p1LeaderAt(t, setup, view, 1)
+	j := &dbVoteJournal{db: memdb.NewTestDB(t)}
+	e.voteJournal = j
+	fresh, kept := types.Hash{0x0F}, types.Hash{0x0A}
+	if r := e.ReserveSealedBlock(view, fresh); r != "" {
+		t.Fatalf("reservation refused: %q", r)
+	}
+	if r := e.RedirectSealReservation(view, fresh, kept); r != "" {
+		t.Fatalf("move to the kept block refused: %q", r)
+	}
+	st := j.load(t)
+	if st.SealReservedView != view || st.SealReservedHash != kept {
+		t.Fatalf("on disk: view %d block %x, want view %d block %x", st.SealReservedView, st.SealReservedHash[:4], view, kept[:4])
+	}
+	// A record that does not come from the move still cannot replace it.
+	stale := *st
+	stale.SealReservedHash = fresh
+	if err := j.JournalVote(&stale); err == nil {
+		t.Fatal("a second block for the view was accepted without a move")
+	}
+	if got := j.load(t); got.SealReservedHash != kept {
+		t.Fatalf("on disk after the stale write: %x, want %x", got.SealReservedHash[:4], kept[:4])
 	}
 }

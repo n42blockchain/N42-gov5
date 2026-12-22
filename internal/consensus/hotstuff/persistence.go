@@ -115,6 +115,11 @@ type ConsensusState struct {
 	// certificates: length 0 (none) or 40, view(8) + hash(32).
 	SealReservedView ViewNumber
 	SealReservedHash types.Hash
+	// sealMovedFrom is set only on the write that moves the reservation of
+	// SealReservedView to SealReservedHash (RedirectSealReservation): the
+	// block it was reserved for, which never left the node. It is not
+	// stored; the merge accepts a second hash for the view only with it.
+	sealMovedFrom types.Hash
 
 	// UnverifiedLock* and UnverifiedCommit* are the AM50 "unverified at
 	// restore" marks: the LockedQC (and the LastCommittedQC, AM50 7a) this
@@ -406,13 +411,20 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	}
 	// A released block is never un-reserved either; two different blocks
 	// reserved for one view is the equivocation the reservation prevents.
-	if err := mergeVoteCommitment(
-		&merged.SealReservedView, &merged.SealReservedHash,
-		prev.SealReservedView, prev.SealReservedHash,
-		"seal reservation",
-	); err != nil {
-		return nil, err
+	// Only an explicit move away from exactly the recorded block, which
+	// never left the node, replaces it.
+	moved := state.sealMovedFrom != (types.Hash{}) &&
+		state.SealReservedView == prev.SealReservedView && state.sealMovedFrom == prev.SealReservedHash
+	if !moved {
+		if err := mergeVoteCommitment(
+			&merged.SealReservedView, &merged.SealReservedHash,
+			prev.SealReservedView, prev.SealReservedHash,
+			"seal reservation",
+		); err != nil {
+			return nil, err
+		}
 	}
+	merged.sealMovedFrom = types.Hash{}
 	if prev.View > merged.View {
 		merged.View = prev.View
 		merged.ConsecutiveTimeouts = prev.ConsecutiveTimeouts
