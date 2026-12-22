@@ -69,11 +69,12 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   says that its key never signed anything on this genesis, not even a Timeout.
   **Remove the flag after the first start.** Never give 0 to a key that may
   have signed: after a full wipe of the datadir nothing can detect the mistake.
-- A new chain whose members only waited has signed Timeouts, and its old
+- This is about new datadirs for all members at once, not about one member that
+  lost its datadir. A new chain whose members only waited has signed Timeouts, and its old
   timeout certificates still verify. To start it again with new datadirs, give
   all members one common floor above every view that any of them reached or
   timed out in. **This is safe only if no key ever cast a vote (Round 1 or
-  commit) on this genesis.** If any key voted, or nobody can prove that none
+  commit; a sent proposal is a Round 1 vote) on this genesis.** If any key voted, or nobody can prove that none
   did, make a new genesis: new datadirs throw all locks away, and a floor does
   not replace a lock.
 - With one vote store, a Timeout in view 1 leaves no other trace in the

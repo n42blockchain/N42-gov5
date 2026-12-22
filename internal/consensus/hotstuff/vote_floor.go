@@ -16,7 +16,8 @@
 // waited has signed Timeouts: its old timeout certificates still verify. With
 // new datadirs such a chain needs one common floor on all members, above every
 // view that any of them reached or timed out in. That is safe only if no key
-// ever cast a vote (Round 1 or commit) on this genesis: new datadirs throw all
+// ever cast a vote (Round 1, which a sent proposal is too, or commit) on this
+// genesis: new datadirs throw all
 // locks away, and a floor does not replace a lock. If any key voted, or nobody
 // can prove that none did, only a new genesis is safe.
 
@@ -160,7 +161,7 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
 		"detail", "Timeouts only, no votes, no proposals, no view reports, until 2f+1 other members' signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)",
-		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that signed anything on this genesis, not even a Timeout; new datadirs then need a new genesis, because a floor does not replace the lost locks; only if no key ever cast a vote, Timeouts only, one common floor on all members is enough, above every view that any of them reached or timed out in")
+		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that signed anything on this genesis, not even a Timeout; new datadirs for all members then need a new genesis, because a floor does not replace the lost locks; only if no key ever cast a vote (a sent proposal is one), Timeouts only, one common floor on all members is enough, above every view that any of them reached or timed out in")
 }
 
 // RestoreVoteFloor reinstates a journalled floor (AM43): an established
