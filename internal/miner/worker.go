@@ -1098,6 +1098,9 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 	w.mu.Lock()
 	delete(w.pendingTasks, sealhash)
 	w.mu.Unlock()
+	// First seal wins, so this changes nothing unless an earlier write of the
+	// same block failed and took the record with it.
+	w.recordSealedOnParent(blk.ParentHash(), blk)
 	// The sealed block is stored: build its mobile-verification packet from the
 	// sealed header so it is keyed by, and carries, the hash a verifier knows.
 	task.mobilePacket.launch(blk, w.mobilePacketSink)

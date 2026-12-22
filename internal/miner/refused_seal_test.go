@@ -296,8 +296,28 @@ func TestPushedBlockIsKeptWhenItsWriteFails(t *testing.T) {
 	chain.refuse, chain.err = kept.Hash(), errors.New("disk error")
 	w.noteSealedSent(kept)
 	w.writeAndFinish(&writeJob{blk: kept, hash: kept.Hash(), blockNumber: kept.Number64().Uint64(),
-		sealhash: w.engine.SealHash(kept.Header()), task: &task{block: kept}, pushedEarly: true})
+		sealhash: w.engine.SealHash(kept.Header()), task: &task{block: kept}}) // the push reported an error
 	if got := w.firstSealedOnParent(fresh.ParentHash()); got == nil || got.Hash() != kept.Hash() {
 		t.Fatal("a block that peers have was forgotten")
+	}
+}
+
+// TestStoredBlockIsTheCandidateAgain: the first write of a block fails and
+// drops its record; an identical rebuild is then stored and sent. It must be
+// the parent's candidate again, or a later seal would send a second block.
+func TestStoredBlockIsTheCandidateAgain(t *testing.T) {
+	w, eng, chain, kept, fresh := keptCase(t)
+	w.mu.Lock()
+	delete(w.sealedOnParent, kept.ParentHash())
+	ft := w.pendingTasks[eng.SealHash(fresh.Header())]
+	w.mu.Unlock()
+	w.writeAndFinish(&writeJob{blk: kept, hash: kept.Hash(), parentHash: kept.ParentHash(), blockNumber: kept.Number64().Uint64(),
+		sealhash: eng.SealHash(kept.Header()), receipts: ft.receipts,
+		task: &task{block: kept, receipts: ft.receipts, state: ft.state, createdAt: ft.createdAt, nopay: ft.nopay}})
+	if len(chain.pushed) != 1 || chain.pushed[0] != kept.Hash() {
+		t.Fatalf("pushed %x, want %x", chain.pushed, kept.Hash())
+	}
+	if got := w.firstSealedOnParent(kept.ParentHash()); got == nil || got.Hash() != kept.Hash() {
+		t.Fatal("the stored block is not the parent's candidate")
 	}
 }
