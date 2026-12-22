@@ -1988,13 +1988,22 @@ func (n *Node) Start() error {
 			if realBC.E1Light() {
 				log.Warn("E=1 light node: execution results come from the executor (bench rule)")
 			}
-			if block.LagMode() && internal.FrameBlocksEnabled() {
-				// Deferred depth k > 1 with frame blocks: the leader builds
-				// without executing and may propose height N once it has
-				// executed N-k.
+			if block.LagBuild() && internal.FrameBlocksEnabled() {
+				// Deferred depth k > 1 with frame blocks (or depth 1 with the
+				// pipeline): the leader builds without executing and may
+				// propose height N once it has executed N-k.
 				svc.SetLagGate(realBC.LagReady)
-				log.Warn("Deferred execution depth above 1 (bench rule; every node must run the same N42_DEFERRED_DEPTH, N42_DEFERRED_DEPTH_PREV and N42_DEFERRED_DEPTH_FROM)",
-					"depth", block.DeferredDepth(), "prev", block.DeferredDepthPrev(), "from", block.DeferredDepthFrom(), "voteOnAvailability", block.VoteOnAvailability())
+				if block.K1Pipeline() {
+					log.Warn("Deferred execution depth 1 pipelined (N42_K1_PIPELINE, perf only): the leader executes a block's draft beside its parent's state root",
+						"depth", block.DeferredDepth(), "k1Pipeline", true, "voteOnAvailability", block.VoteOnAvailability())
+				} else {
+					log.Warn("Deferred execution depth above 1 (bench rule; every node must run the same N42_DEFERRED_DEPTH, N42_DEFERRED_DEPTH_PREV and N42_DEFERRED_DEPTH_FROM)",
+						"depth", block.DeferredDepth(), "prev", block.DeferredDepthPrev(), "from", block.DeferredDepthFrom(), "voteOnAvailability", block.VoteOnAvailability())
+				}
+			}
+			if block.K1PipelineRequested() && !block.K1Pipeline() {
+				log.Warn("N42_K1_PIPELINE has no effect: it needs deferred depth 1, frame blocks and the vote on availability",
+					"depth", block.DeferredDepth(), "frameBlocks", internal.FrameBlocksEnabled(), "voteOnAvailability", block.VoteOnAvailability())
 			}
 		}
 	}

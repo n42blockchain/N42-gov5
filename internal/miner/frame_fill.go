@@ -590,7 +590,7 @@ func (w *worker) fillLocalFrames(env *environment, ibs *state.IntraBlockState, s
 	if len(pending) == 0 {
 		return p, s.Address
 	}
-	if block.LagMode() {
+	if block.LagBuild() {
 		// Execution runs behind: the pool still holds what unexecuted
 		// blocks' local frames took.
 		var committed uint64
@@ -625,7 +625,7 @@ func (w *worker) fillLocalFrames(env *environment, ibs *state.IntraBlockState, s
 			w.localFrames.built = make(map[types.Hash]uint64)
 		}
 		w.localFrames.built[f.hash] = number
-		if block.LagMode() {
+		if block.LagBuild() {
 			if w.localFrames.txsOf == nil {
 				w.localFrames.txsOf = make(map[types.Hash][]types.Hash)
 			}

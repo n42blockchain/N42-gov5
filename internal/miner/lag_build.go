@@ -62,10 +62,10 @@ type availabilityNotifier interface {
 }
 
 // lagBuildEnabled reports whether this worker builds without executing:
-// deferred depth above 1, frame blocks on, a frame store attached and an
+// deferred depth above 1 (or the depth-1 pipeline), frame blocks on, a frame store attached and an
 // engine that can assemble a frame block.
 func (w *worker) lagBuildEnabled() bool {
-	if !block.LagMode() || !internal.FrameBlocksEnabled() {
+	if !block.LagBuild() || !internal.FrameBlocksEnabled() {
 		return false
 	}
 	bc, ok := w.chain.(*internal.BlockChain)
@@ -88,9 +88,11 @@ func (w *worker) ownSealedHeader(hash types.Hash) *block.Header {
 // laggedExecutedResult is the executed result a header built on
 // header.ParentHash must carry at the depth that applies to it: the
 // parent's at depth 1 (parentExecutedResult), else the block the lag
-// reports, from this node's own sealed results or the store.
+// reports, from this node's own sealed results or the store. The depth-1
+// pipeline takes the second path too: its parent's result is known in
+// memory before its write is durable, as the gate (LagReady) saw it.
 func (w *worker) laggedExecutedResult(tx kv.Getter, header *block.Header) (rawdb.ExecutedResult, error) {
-	if block.DeferredDepthAt(header.Number.Uint64()) <= 1 {
+	if block.DeferredDepthAt(header.Number.Uint64()) <= 1 && !block.K1Pipeline() {
 		return w.parentExecutedResult(tx, header)
 	}
 	bc, ok := w.chain.(*internal.BlockChain)
