@@ -25,6 +25,9 @@
 //
 // Enabled by N42_TXINDEX_TAIL=1. Off, nothing here runs and the commit path is
 // byte-for-byte what it was.
+//
+// N42_TXINDEX_TAIL_MAX_TX (perf only, default off) limits the tail: see
+// internal/txtailcap. Add never waits on the limit.
 
 package txindexer
 
@@ -42,6 +45,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/txlookup"
+	"github.com/n42blockchain/N42/internal/txtailcap"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
@@ -65,6 +69,7 @@ type Indexer struct {
 	txIndexMu   sync.RWMutex
 	txIndexStop chan struct{}
 	txIndexDone chan struct{}
+	tailCap     *txtailcap.Gate // nil unless N42_TXINDEX_TAIL_MAX_TX is set
 }
 
 // New returns an indexer that is not started. Start reports whether the tier
@@ -257,7 +262,14 @@ func (x *Indexer) Start() bool {
 	if x == nil {
 		return false
 	}
+	maxTailTx, maxErr := txtailcap.MaxTxFromEnv()
+	if maxErr != nil {
+		log.Warn("txindex tail limit off: bad value", "err", maxErr)
+	}
 	if !txIndexEnabled() {
+		if maxTailTx > 0 {
+			log.Warn("txindex tail limit set but N42_TXINDEX_TAIL is off: no limit applies", "env", txtailcap.EnvMaxTx)
+		}
 		x.warnDisabledWithWatermark()
 		return false
 	}
@@ -327,6 +339,10 @@ func (x *Indexer) Start() bool {
 		}
 	}
 
+	if x.tailCap = txtailcap.New(maxTailTx); x.tailCap != nil {
+		log.Info("txindex tail limit on", "maxTx", x.tailCap.Max(), "resumeTx", x.tailCap.Resume())
+		x.observeTail() // the rebuilt tail may already be over the limit
+	}
 	rawdb.SetTxLookupResolver(x)
 	go x.txIndexSealLoop()
 	log.Info("txindex tail enabled",
@@ -421,6 +437,14 @@ func (x *Indexer) blockTxSource(n uint64) ([]types.Hash, error) {
 func (x *Indexer) Add(number uint64, hashes []types.Hash) {
 	if x != nil && x.txTail != nil {
 		x.txTail.AddOwned(number, hashes)
+		x.observeTail()
+	}
+}
+
+// observeTail tells the tail limit the tail's size, once per block or seal.
+func (x *Indexer) observeTail() {
+	if x.tailCap != nil {
+		x.tailCap.Observe(x.txTail.TxCount)
 	}
 }
 
@@ -492,12 +516,19 @@ func (x *Indexer) sealTxIndexOnce() bool {
 	}
 	end := ranges[n-1].End
 	x.txTail.DropBelow(end)
+	x.observeTail()
 	if err := x.reopenTxSegments(); err != nil {
 		log.Error("txindex: sealed but could not reopen segments", "err", err)
 		return false
 	}
-	log.Info("txindex sealed", "from", ranges[0].Start, "to", end-1, "segments", n,
-		"tailBlocks", x.txTail.Len(), "tailTxs", x.txTail.TxCount(), "took", time.Since(t0).Truncate(time.Millisecond))
+	fields := []interface{}{"from", ranges[0].Start, "to", end - 1, "segments", n,
+		"tailBlocks", x.txTail.Len(), "tailTxs", x.txTail.TxCount(), "took", time.Since(t0).Truncate(time.Millisecond)}
+	if x.tailCap != nil {
+		s := x.tailCap.State()
+		fields = append(fields, "limited", s.Limited, "limitedFor", s.Current.Truncate(time.Millisecond),
+			"limitedTotal", s.Total.Truncate(time.Millisecond), "limitedEntries", s.Entries)
+	}
+	log.Info("txindex sealed", fields...)
 	return n == len(ranges)
 }
 
@@ -532,6 +563,7 @@ func (x *Indexer) Stop() {
 		close(x.txIndexStop)
 	}
 	<-x.txIndexDone
+	x.tailCap.Close()
 	rawdb.SetTxLookupResolver(nil)
 	// Release the segment mmaps. Detaching the resolver prevents new calls;
 	// the write lock waits for calls that loaded the resolver just before it
