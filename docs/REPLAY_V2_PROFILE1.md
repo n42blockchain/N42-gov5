@@ -430,7 +430,7 @@ The audit checks every block for:
 
 Each batch writes the consensus state a validator resumes from: view = head + 1, and locked QC = committed QC = the head's CommitQC. It also writes the head's executed result.
 
-To continue, start the genesis validators on copies of the target with `--chain private --profile n42` and their BLS keys in the keystore. They continue at the next 8 s slot, with committee evidence and QCs. `replay-v2-p1-audit --from <head+1>` then checks the new blocks.
+To continue, start the genesis validators on copies of the target with `--chain private --profile n42` and their BLS keys in the keystore and `--consensus.vote-floor` above every view those keys ever signed (see the note on the record's abstention mark below). They continue at the first view from the floor on, with committee evidence and QCs. `replay-v2-p1-audit --from <head+1>` then checks the new blocks.
 
 Continuing requires the hotstuff fix that counts the recovered committed head as imported. Without it, a validator set restarted together from its committed head never votes.
 
@@ -466,7 +466,10 @@ With the marker present, the tool never signs again.
 
 ### The replay's consensus record is not a vote journal
 
-The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` sends Timeouts only: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed.
+The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` sends Timeouts only, until view reports of 2f+1 members give it a floor: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed. Do not rely on the reports instead: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
+
+- An output written before this mark existed does not carry it, and copying it or running `n42-drop-witness` on it does not add it. The operator's floor is then the only protection.
+- Floor 0 means "this key never signed". On such a record it ends the abstention for that run only; a later start without the flag abstains again.
 
 ### Operator rule: keys that signed a tail
 

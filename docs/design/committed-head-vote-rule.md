@@ -224,6 +224,7 @@ verifies (condition 7): that CommitQC is C. Replay output is such a store:
 the replay engine writes canonical rows, the head and the continuation
 record (lock = committed = the head's CommitQC, `internal/replay/
 profile1.go` ContinuationState) but no marker, so on Profile 1 (exact set)
+once it has a vote floor (the record is marked as abstaining until then)
 it votes from the record's CommitQC until its first commit writes the
 marker (`TestCommittedHeadMissingMarkerUsesRestartC`). Without either, if
 every member is such a datadir the chain stops; such a store must be
