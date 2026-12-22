@@ -15,6 +15,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/qmdb"
 )
@@ -24,12 +25,12 @@ func TestQueueMinerRewindNilAndNoComputer(t *testing.T) {
 	bc := fx.Chain
 
 	// nil undo: documented no-op.
-	require.NotPanics(t, func() { bc.queueMinerRewind(nil) })
+	require.NotPanics(t, func() { bc.queueMinerRewind(nil, types.Hash{}, types.Hash{}) })
 
 	// minerRC is nil on a freshly built fixture chain (no speculative build
 	// has run yet): queueMinerRewind must still be a safe no-op rather than
 	// queueing an undo nothing will ever consume.
-	require.NotPanics(t, func() { bc.queueMinerRewind(&qmdb.BlockUndo{}) })
+	require.NotPanics(t, func() { bc.queueMinerRewind(&qmdb.BlockUndo{}, types.Hash{}, types.Hash{}) })
 	require.Empty(t, bc.minerPendingUndo)
 }
 
