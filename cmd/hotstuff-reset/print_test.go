@@ -10,6 +10,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/offlineguard/guardtest"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -18,6 +19,7 @@ import (
 // The -print line names the committed marker, the head pointer and the
 // persisted committed QC; a block without a header has no height.
 func TestReadPrintLine(t *testing.T) {
+	guardtest.UseChaindataTables(t)
 	db := memdb.NewTestDB(t)
 	h := &block.Header{Number: uint256.NewInt(7), Difficulty: uint256.NewInt(0)}
 	qcHash := types.Hash{0x09}
