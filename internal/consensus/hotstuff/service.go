@@ -784,6 +784,7 @@ type Service struct {
 	persistInterval   uint64
 	// commitCh feeds the commit loop (commit_loop.go); nil without the lag gate.
 	commitCh chan commitJob
+	voteLane chan struct{} // gossipVoteLane slots (gossip_vote_lane.go)
 
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
 	// production and no outbound consensus message afterwards.
@@ -967,6 +968,9 @@ func (s *Service) Start() error {
 		s.commitCh = make(chan commitJob, commitQueueLen)
 		s.wg.Add(1)
 		go s.commitLoop()
+	}
+	if gossipVoteLane {
+		s.voteLane = make(chan struct{}, gossipVoteLaneMax)
 	}
 	s.wg.Add(3)
 	go s.processOutputs()
@@ -1705,7 +1709,15 @@ func (s *Service) subscribeMessages() {
 				continue
 			}
 			// Decoded and field-checked by the validator: do not decode again.
+			if gossipVoteLane {
+				s.dispatchConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx)
+				continue
+			}
 			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
+			continue
+		}
+		if gossipVoteLane {
+			s.dispatchGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx)
 			continue
 		}
 		_ = s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
@@ -1738,19 +1750,27 @@ func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding,
 		tArrive = time.Now()
 	}
 
-	// Decompress snappy.
-	raw := &rawSSZMarshaler{}
-	if err := s.decodeConsensusGossip(enc, data, raw); err != nil {
-		s.noteDecodeFailure("gossip", via, err)
-		return nil
-	}
-
-	consensusMsg, err := DecodeConsensusMsg(raw.data)
-	if err != nil {
-		s.noteDecodeFailure("consensus", via, err)
+	consensusMsg, ok := s.decodeConsensusMessage(data, enc, via)
+	if !ok {
 		return nil
 	}
 	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
+}
+
+// decodeConsensusMessage undoes the snappy gossip envelope and decodes the
+// consensus message inside, reporting a failure.
+func (s *Service) decodeConsensusMessage(data []byte, enc encoder.NetworkEncoding, via string) (*ConsensusMsg, bool) {
+	raw := &rawSSZMarshaler{}
+	if err := s.decodeConsensusGossip(enc, data, raw); err != nil {
+		s.noteDecodeFailure("gossip", via, err)
+		return nil, false
+	}
+	consensusMsg, err := DecodeConsensusMsg(raw.data)
+	if err != nil {
+		s.noteDecodeFailure("consensus", via, err)
+		return nil, false
+	}
+	return consensusMsg, true
 }
 
 // processConsensusMsg hands one decoded consensus message to the engine. It
