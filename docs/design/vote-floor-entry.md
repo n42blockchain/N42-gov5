@@ -1,7 +1,7 @@
 # Floor entry: entering the operator vote floor directly (design note, 2026-12-18, PROTOTYPE)
 
-Status: prototype on branch `feat/vote-floor-entry`, behind `--consensus.floor-entry`, default `off`.
-Nothing changes unless the switch is set. The branch is not merged. The coordinator decides.
+Status: prototype behind `--consensus.floor-entry`, default `off`. Nothing changes unless the switch is
+set. The coordinator decides about every use.
 
 Code: `internal/consensus/hotstuff/floor_entry.go` (engine), `service.go` `applyFloorEntry` (start path),
 `cmd/n42/cmd.go` / `conf/node_config.go` / `internal/node/node.go` (switch).
@@ -38,7 +38,8 @@ With F the operator floor of **this** start, and E = FloorEntryView(F):
 
 1. Refuse, failing the start, in any of these cases (S1: `direct` is structurally cutover-only, not
    only by the launcher):
-   - `ErrFloorEntryNoJournal` (service): no consensus record and not a CP1 snapshot start. Such a
+   - `ErrFloorEntryNoJournal` (service): no consensus record, or one marked as abstaining (a start
+     without a record wrote it), and not a CP1 snapshot start. Such a
      member recovers far below the network, where the gap rule below would not catch it. Prep members
      never start this way: the N7 launcher's `init` copies the source `chaindata/mdbx.dat`, and
      t-final-nowit carries the record (view 14,741,721, `nowit/hsinspect-nowit.txt`). A journal-less
@@ -124,11 +125,10 @@ E**.
 
 No gov5 receiver rejects a Timeout or TC at E from a member that holds no certificate for E. The entry
 QC/TC/JC fields (V14-1) are sender-side bookkeeping. The V14-1 invariant is "a QC, TC or JC with
-enter() >= w for every view w this node signed in". It is checked only by the node itself, at start
-(`logV14StartRule`). A floor-entered member breaks it for exactly one view, E, until TC(E) exists.
-After that it holds TC(E), with enter() = VAT(E) > E. The only consequence: a member restarted after
-sending Timeout(E) but before TC(E) withholds V14-1 view reports (E < S mode) until it holds TC(E). Its
-signing is not affected. AM46 anchored timers depend on wall-clock slots and the parent header time,
+enter() >= w for every view w this node may have signed in, the vote floor included". Only the node
+itself checks it, before every view report. A floor-entered member has floor E and no certificate that
+enters E, so **every** floor-entered member, restarted or not, withholds its V14-1 view reports from the
+entry until it holds TC(E). Then enter() = VAT(E) > E. Its signing is not affected. AM46 anchored timers depend on wall-clock slots and the parent header time,
 never on how the view was entered.
 
 ### 3.1 Rules a peer must accept (cross-client)
@@ -165,8 +165,9 @@ Yes, in one place, and it matters:
   Timeouts while it collects reports. Floor entry never applies there: no operator floor, so no entry.
 - `ReadCP1AnchorView` / `CP1MinFloor` / `CheckCP1OperatorFloor`: these bound the operator floor from
   below (F >= VAT(q + 1)). The check runs before the entry and is unchanged. Entering E >= F keeps it.
-- View reports (`BuildViewReport`): they report certificates, not the view. v_m = min(view, enter(cert))
-  is unchanged by the entry; it only reports a lower N0 than the view.
+- View reports (`BuildViewReport`): a floor-entered member sends none until it holds TC(E) (section 3).
+  A member without a consensus record therefore gets no floor from the fleet in that time; it needs an
+  operator floor.
 - The AM42 start announce and `OnCaughtUp` act on the current view. After an entry that view is E, so
   they announce E.
 
