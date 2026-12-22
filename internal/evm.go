@@ -22,14 +22,19 @@
 package internal
 
 import (
+	"errors"
+	"fmt"
+	"math/big"
+	"sync"
+
 	"github.com/holiman/uint256"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
 	"github.com/n42blockchain/N42/params"
-	"math/big"
 )
 
 // NewEVMBlockContext creates a new context for use in the EVM.
@@ -117,49 +122,89 @@ func NewEVMTxContext(msg Message) evmtypes.TxContext {
 	}
 }
 
-// GetHashFn returns a GetHashFunc which retrieves header hashes by number
-func GetHashFn(ref *block.Header, getHeader func(hash types.Hash, number uint64) *block.Header) func(n uint64) types.Hash {
-	// Cache will initially contain [refHash.parent],
-	// Then fill up with [refHash.p, refHash.pp, refHash.ppp, ...]
-	var cache []types.Hash
+// blockHashWindow is how many ancestors BLOCKHASH can name.
+const blockHashWindow = 256
 
-	return func(n uint64) types.Hash {
-		refNumber, err := requireHeaderNumber(ref, "")
-		if err != nil || n >= refNumber.Uint64() {
-			return types.Hash{}
-		}
-		// If there's no hash cache yet, make one
-		if len(cache) == 0 {
-			cache = append(cache, ref.ParentHash)
-		}
-		if idx := refNumber.Uint64() - n - 1; idx < uint64(len(cache)) {
-			return cache[idx]
-		}
-		if getHeader == nil {
-			return types.Hash{}
-		}
-		// No luck in the cache, but we can start iterating from the last element we already know
-		lastKnownHash := cache[len(cache)-1]
-		lastKnownNumber := refNumber.Uint64() - uint64(len(cache))
+// ErrAncestorHashUnknown reports a BLOCKHASH inside the window whose header
+// this node could not find. It is a fault of the node, not of the block: the
+// execution that asked for it has no valid result, whatever it returned.
+var ErrAncestorHashUnknown = errors.New("hash of an ancestor inside the BLOCKHASH window is unknown")
 
-		for {
-			header := getHeader(lastKnownHash, lastKnownNumber)
-			if header == nil {
-				break
-			}
-			headerNumber, err := requireHeaderNumber(header, "")
-			if err != nil || headerNumber.Uint64() == 0 {
-				break
-			}
-			cache = append(cache, header.ParentHash)
-			lastKnownHash = header.ParentHash
-			lastKnownNumber = headerNumber.Uint64() - 1
-			if n == lastKnownNumber {
-				return lastKnownHash
-			}
-		}
+// BlockHashes answers BLOCKHASH for one block by walking the parent hashes
+// back from its header. The EVM's callback has no error result, so a hash that
+// is inside the window and cannot be found reads as zero and is recorded:
+// whoever ran the EVM must check Err before it uses the result. It is safe for
+// concurrent use, and calls getHeader from one goroutine at a time.
+type BlockHashes struct {
+	ref       *block.Header
+	getHeader func(hash types.Hash, number uint64) *block.Header
+
+	mu     sync.Mutex
+	hashes []types.Hash // hashes[i] is the hash of block ref-1-i
+	err    error
+}
+
+// NewBlockHashes returns the BLOCKHASH source of the block ref. getHeader must
+// find every ancestor of ref inside the window, stored or not; nil knows only
+// the parent.
+func NewBlockHashes(ref *block.Header, getHeader func(hash types.Hash, number uint64) *block.Header) *BlockHashes {
+	return &BlockHashes{ref: ref, getHeader: getHeader}
+}
+
+// Err returns the first hash that could not be found, wrapped in
+// ErrAncestorHashUnknown, or nil.
+func (b *BlockHashes) Err() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
+}
+
+// Get returns the hash of block n: zero outside the window, and zero with Err
+// set when it is inside and unknown.
+func (b *BlockHashes) Get(n uint64) types.Hash {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	refNumber, err := requireHeaderNumber(b.ref, "")
+	if err != nil {
+		return b.fail(n, "the executed header has no number")
+	}
+	num := refNumber.Uint64()
+	if n >= num || num-n > blockHashWindow {
 		return types.Hash{}
 	}
+	if len(b.hashes) == 0 {
+		b.hashes = append(b.hashes, b.ref.ParentHash)
+	}
+	idx := num - n - 1
+	for uint64(len(b.hashes)) <= idx {
+		if b.getHeader == nil {
+			return b.fail(n, "no header source")
+		}
+		hash, number := b.hashes[len(b.hashes)-1], num-uint64(len(b.hashes))
+		header := b.getHeader(hash, number)
+		if header == nil {
+			return b.fail(n, fmt.Sprintf("header %d (%x) not found", number, hash[:8]))
+		}
+		if got, err := requireHeaderNumber(header, ""); err != nil || got.Uint64() != number {
+			return b.fail(n, fmt.Sprintf("header found for %d (%x) does not carry that number", number, hash[:8]))
+		}
+		b.hashes = append(b.hashes, header.ParentHash)
+	}
+	return b.hashes[idx]
+}
+
+func (b *BlockHashes) fail(n uint64, why string) types.Hash {
+	if b.err == nil {
+		b.err = fmt.Errorf("%w: BLOCKHASH(%d): %s", ErrAncestorHashUnknown, n, why)
+	}
+	return types.Hash{}
+}
+
+// GetHashFn is NewBlockHashes(ref, getHeader).Get, for callers that cannot act
+// on an unknown hash. An execution whose result is used must take BlockHashes
+// and check Err.
+func GetHashFn(ref *block.Header, getHeader func(hash types.Hash, number uint64) *block.Header) func(n uint64) types.Hash {
+	return NewBlockHashes(ref, getHeader).Get
 }
 
 // CanTransfer checks whether there are enough funds in the address' account to make a transfer.

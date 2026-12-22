@@ -17,7 +17,9 @@
 package internal
 
 import (
+	"errors"
 	"math/big"
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -497,6 +499,109 @@ func TestGetHashFnStopsOnAncestorWithoutNumber(t *testing.T) {
 	}
 	if lookups != 1 {
 		t.Fatalf("GetHashFn lookups = %d, want 1", lookups)
+	}
+}
+
+// hashTestChain returns headers 0..n linked by hash.
+func hashTestChain(n uint64) []*block.Header {
+	out := make([]*block.Header, 0, n+1)
+	var parent types.Hash
+	for i := uint64(0); i <= n; i++ {
+		h := &block.Header{Number: uint256.NewInt(i), ParentHash: parent, Difficulty: uint256.NewInt(0), Extra: []byte{byte(i), byte(i >> 8)}}
+		out = append(out, h)
+		parent = h.Hash()
+	}
+	return out
+}
+
+// TestBlockHashesWindow: every distance inside the window is answered, the
+// first one outside it is zero without an error, in any order of asking.
+func TestBlockHashesWindow(t *testing.T) {
+	chain := hashTestChain(300)
+	byHash := make(map[types.Hash]*block.Header)
+	for _, h := range chain {
+		byHash[h.Hash()] = h
+	}
+	get := func(hash types.Hash, number uint64) *block.Header { return byHash[hash] }
+	for _, order := range [][]uint64{{1, 2, 3, 255, 256, 257}, {257, 256, 255, 3, 2, 1}} {
+		src := NewBlockHashes(chain[300], get)
+		for _, d := range order {
+			want := types.Hash{}
+			if d <= 256 {
+				want = chain[300-d].Hash()
+			}
+			if got := src.Get(300 - d); got != want {
+				t.Fatalf("distance %d: %x, want %x", d, got, want)
+			}
+		}
+		if got := src.Get(300); got != (types.Hash{}) {
+			t.Fatalf("own number: %x, want zero", got)
+		}
+		if err := src.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A short chain: genesis is the last ancestor.
+	src := NewBlockHashes(chain[3], get)
+	if got := src.Get(0); got != chain[0].Hash() || src.Err() != nil {
+		t.Fatalf("genesis: %x, %v", got, src.Err())
+	}
+}
+
+// TestBlockHashesUnknownIsAnError: a header missing at any depth inside the
+// window is recorded, stays recorded, and never hides a hash that is known.
+func TestBlockHashesUnknownIsAnError(t *testing.T) {
+	chain := hashTestChain(300)
+	for _, missing := range []uint64{1, 2, 255} {
+		src := NewBlockHashes(chain[300], func(hash types.Hash, number uint64) *block.Header {
+			if number == 300-missing {
+				return nil
+			}
+			return chain[number]
+		})
+		if got := src.Get(300 - missing); got != chain[300-missing].Hash() || src.Err() != nil {
+			t.Fatalf("missing %d: its own hash is in its child: %x, %v", missing, got, src.Err())
+		}
+		if got := src.Get(300 - missing - 1); got != (types.Hash{}) {
+			t.Fatalf("missing %d: %x, want zero", missing, got)
+		}
+		if err := src.Err(); !errors.Is(err, ErrAncestorHashUnknown) {
+			t.Fatalf("missing %d: err %v", missing, err)
+		}
+		src.Get(299)
+		if src.Err() == nil {
+			t.Fatal("the error did not stay")
+		}
+	}
+	src := NewBlockHashes(chain[300], nil)
+	if src.Get(299); src.Err() != nil {
+		t.Fatalf("the parent needs no header source: %v", src.Err())
+	}
+	if src.Get(298); !errors.Is(src.Err(), ErrAncestorHashUnknown) {
+		t.Fatalf("no header source: err %v", src.Err())
+	}
+}
+
+// TestBlockHashesConcurrent: parallel execution workers share one source.
+func TestBlockHashesConcurrent(t *testing.T) {
+	chain := hashTestChain(300)
+	src := NewBlockHashes(chain[300], func(_ types.Hash, number uint64) *block.Header { return chain[number] })
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for d := uint64(1); d <= 256; d++ {
+				n := 300 - (d*uint64(w*2+1))%256 - 1
+				if got := src.Get(n); got != chain[n].Hash() {
+					t.Errorf("block %d: %x", n, got)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := src.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 
