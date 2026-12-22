@@ -117,21 +117,38 @@ func (w *worker) reproposalSuperseded(blk block.IBlock) bool {
 	return ok && g.ReproposalSuperseded(blk.Header())
 }
 
-// sealedPushGate is implemented by the HotStuff engine: on profile 1 a member
+// sealedBlockGate is implemented by the HotStuff engine: on profile 1 a member
 // that may not vote in the view a sealed block's header names (AM43
 // abstention, E7a own Timeout sent) must not push or propose that block, nor
-// re-push another block in its place.
+// re-push another block in its place. It only judges, it reserves nothing.
+type sealedBlockGate interface {
+	SealedBlockRefused(header block.IHeader) bool
+}
+
+// sealedPushGate is implemented by the HotStuff engine: on profile 1 it
+// reserves the block's view for it in the consensus journal, right before the
+// block leaves the node. true means it must not leave.
 type sealedPushGate interface {
 	SealedPushRefused(header block.IHeader) bool
 }
 
-// reproposalPushGate is implemented by the HotStuff engine: on profile 1 the
-// push gate reserved the view of a freshly sealed block for that block; when
-// the kept-sibling path suppresses it and re-proposes the first block sealed
-// on the same parent instead, the reservation moves to the kept block before
-// it is re-pushed. true means the kept block must not be re-pushed either.
+// reproposalPushGate is the same reservation for the kept-sibling path: the
+// view of the dropped block is reserved for the kept block, the one that is
+// proposed in it. true means the kept block must not be re-pushed.
 type reproposalPushGate interface {
 	ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool
+}
+
+// sealedPushRefused asks the push gate, the last step before blk is written,
+// pushed or proposed; a refusal is logged.
+func (w *worker) sealedPushRefused(blk block.IBlock) bool {
+	g, ok := w.engine.(sealedPushGate)
+	if !ok || !g.SealedPushRefused(blk.Header()) {
+		return false
+	}
+	log.Warn("miner: sealed block not pushed, its view could not be reserved for it",
+		"number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12])
+	return true
 }
 
 // ownViewProposer is implemented by the HotStuff engine: on profile 1 a
@@ -677,7 +694,7 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Error("Ignoring sealed block", "err", err, "hash", blk.Hash())
 		return
 	}
-	if g, ok := w.engine.(sealedPushGate); ok && g.SealedPushRefused(blk.Header()) {
+	if g, ok := w.engine.(sealedBlockGate); ok && g.SealedBlockRefused(blk.Header()) {
 		log.Warn("miner: sealed block not pushed, this member may not vote in its view",
 			"number", blockNumber.Uint64(), "hash", blk.Hash().Hex()[:12])
 		return
@@ -699,6 +716,9 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		// candidate is already in the DB — imported but never committed).
 		// It still must be proposed for THIS view: skip the state
 		// re-write, but re-push and notify so the Proposal goes out.
+		if w.sealedPushRefused(blk) {
+			return
+		}
 		log.Info("miner: re-proposing already-imported block", "number", blockNumber.Uint64(), "hash", blk.Hash().Hex()[:12])
 		if err := w.chain.SealedBlock(blk); err != nil {
 			log.Warn("miner: re-push of existing block failed", "err", err)
@@ -786,12 +806,10 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Info("miner: suppressing divergent same-height sibling; re-proposing first sealed block",
 			"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
 			"kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
-		// Profile 1: the push gate above reserved this view for blk, which is
-		// dropped here before any write or push; move the reservation to the
-		// kept block, or its proposal in this view is refused at propose
-		// time and the view times out.
+		// Profile 1: the kept block is what leaves the node for this view, so
+		// the view is reserved for it. Nothing was reserved for blk.
 		if g, ok := w.engine.(reproposalPushGate); ok && g.ReproposalPushRefused(blk.Header(), kept.Hash()) {
-			log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it",
+			log.Warn("miner: kept sibling not re-proposed, its view could not be reserved for it",
 				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
 			return
 		}
@@ -801,6 +819,11 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		if bsn, ok := w.engine.(blockSealNotifier); ok {
 			bsn.NotifyBlockSealed(kept.Hash(), kept.TxHash())
 		}
+		return
+	}
+
+	// The choice is made: blk is the block that leaves for its view.
+	if w.sealedPushRefused(blk) {
 		return
 	}
 

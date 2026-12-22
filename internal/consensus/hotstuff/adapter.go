@@ -1115,12 +1115,24 @@ func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, rese
 	return view, true
 }
 
-// SealedPushRefused implements the miner's push gate: on profile 1 a sealed
-// block is neither written nor pushed nor proposed once this member may not
-// vote in the view its header names (it timed out in that view, or abstains
-// under AM43, between Seal and the push), or once it committed to or released
-// another block for that view. An allowed block's view and hash are journalled
-// here, before the miner writes or pushes it.
+// SealedBlockRefused implements the miner's first gate on a sealed block: on
+// profile 1 the block is dropped, and nothing is re-proposed in its place,
+// once this member may not vote in the view its header names (it timed out in
+// that view, or abstains under AM43, after Seal), or once it committed to or
+// released another block for that view. It reserves nothing: the miner has
+// not chosen yet which block it releases.
+func (h *HotStuff) SealedBlockRefused(header block.IHeader) bool {
+	if _, ok := header.(*block.Header); !ok {
+		return false
+	}
+	_, refused := h.productionRefusedFor(header, "sealed", false)
+	return refused
+}
+
+// SealedPushRefused implements the miner's push gate, asked right before the
+// sealed block is written, pushed or proposed. It refuses as
+// SealedBlockRefused does; an allowed block's view and hash are journalled
+// here first.
 func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
 	if _, ok := header.(*block.Header); !ok {
 		return false
@@ -1129,12 +1141,11 @@ func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
 	return refused
 }
 
-// ReproposalPushRefused implements the miner's kept-sibling push gate: sealed
-// passed SealedPushRefused (its view is reserved for it) and was then
-// suppressed before it was written or pushed, in favour of kept, the first
-// block sealed on the same parent. On profile 1 the reservation for sealed's
-// view moves to kept (RedirectSealReservation), journalled, before kept is
-// re-pushed and proposed in that view; true means kept must not be.
+// ReproposalPushRefused implements the miner's kept-sibling push gate: the
+// miner dropped sealed, for which nothing was reserved, in favour of kept,
+// the first block sealed on the same parent, and proposes kept in the view
+// sealed names. On profile 1 that view is reserved for kept, journalled,
+// before kept is re-pushed; true means kept must not be.
 func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool {
 	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
 		return false
@@ -1149,7 +1160,7 @@ func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) 
 		noteProductionRefused(0, "view_undecodable", "repropose")
 		return true
 	}
-	if reason := ce.RedirectSealReservation(view, hdr.Hash(), kept); reason != "" {
+	if reason := ce.ReserveSealedBlock(view, kept); reason != "" {
 		noteProductionRefused(view, reason, "repropose")
 		return true
 	}

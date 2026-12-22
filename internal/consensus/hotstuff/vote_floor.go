@@ -153,6 +153,11 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 // block for view even if it crashed before proposing. It returns the refusal
 // reason, or "" when the block may leave the node. Re-reserving the same
 // block writes nothing. Always "" on other chains.
+//
+// The caller reserves the one block it is about to release, after every
+// choice between candidates: a reservation is never moved to another block,
+// neither here nor by the journal merge. It stays when the push then fails,
+// since the block may have reached some peers.
 func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Hash) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -175,54 +180,6 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 		}
 	}
 	e.sealReservedView, e.sealReservedHash = view, blockHash
-	return ""
-}
-
-// RedirectSealReservation is the push gate of the miner's kept-sibling path
-// on profile 1. The push gate reserved (view, from) for a freshly sealed
-// block; the miner then suppressed that block before writing or pushing it
-// and re-proposes kept instead, the first block it sealed on the same parent.
-// The proposal is made in view, so the reservation must name kept: without
-// this, the propose gate refuses kept (sealed_view_reserved) and the view can
-// only time out. The move is journalled before kept is re-pushed, so a
-// restart still releases no other block for view.
-//
-// It moves the reservation only while it is still exactly (view, from): from
-// never left the node, which the miner guarantees by calling this before any
-// write or push of from. Any other reservation means a block for view (or a
-// later view) may already have left, and the move is refused. The other
-// production refusals for view apply as for any push, and a journalled
-// Round-1 commitment in view to a block other than kept refuses it. Returns
-// the refusal reason, or "" when kept may be re-pushed and proposed. Always
-// "" on other chains.
-func (e *ConsensusEngine) RedirectSealReservation(view ViewNumber, from, kept types.Hash) string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.profile1() {
-		return ""
-	}
-	if view == e.sealReservedView && kept == e.sealReservedHash {
-		return ""
-	}
-	if view != e.sealReservedView || from != e.sealReservedHash {
-		return "sealed_view_reserved"
-	}
-	if reason := e.productionRefusedBlockLocked(view, from); reason != "" {
-		return reason
-	}
-	if voted, ok := e.roundState.VotedHashInView(view); ok && voted != kept {
-		return "already_voted_view"
-	}
-	if e.voteJournal != nil && e.isMember() {
-		st := e.snapshotState()
-		st.SealReservedView, st.SealReservedHash = view, kept
-		if err := e.voteJournal.JournalVote(st); err != nil {
-			log.Error("hotstuff: not re-proposing a kept block, could not journal its view reservation",
-				"view", view, "block", kept.Hex()[:12], "err", err)
-			return "seal_reservation_failed"
-		}
-	}
-	e.sealReservedHash = kept
 	return ""
 }
 
