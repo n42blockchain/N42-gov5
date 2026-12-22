@@ -74,9 +74,11 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   floor must be above every view the key may have signed. A follower that
   becomes a validator gives a floor above its head.
 - A validator with a floor sends no view report until it holds a certificate
-  that enters its floor or a later view. While more than f validators are in
-  that state, another validator that lost its record gets no floor from
-  reports. It needs an operator floor.
+  that enters its floor or a later view. A validator that lost its record
+  needs reports from 2f+1 others, so it gets no floor from them while f or
+  more of the others are silent (4 validators: one; 7: two), whether they
+  wait for such a certificate, abstain or are down. It then needs an operator
+  floor.
 
 Rules for a validator (`--engine.miner`):
 

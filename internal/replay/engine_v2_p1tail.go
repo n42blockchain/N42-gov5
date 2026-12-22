@@ -299,10 +299,11 @@ func (e *EngineV2) p1WriteTail(ctx context.Context, marker *p1TailMarker) (uint6
 	}
 	// The validator keys signed view tail (the CommitQC, every key; the
 	// seal, the leader's): a node continuing with these keys must not vote
-	// at or below it.
+	// at or below it. Without a vote record it refuses a floor that is not
+	// above the highest stored view, which is tail.
 	e.log.Info("profile-1 tail block committed", "number", tail, "hash", tailHash,
 		"commitQCView", e.p1LastQC.View, "highestSignedView", tail,
-		"continuationView", tail+1, "minVoteFloor", tail,
+		"continuationView", tail+1, "minVoteFloor", tail+1,
 		"bundleImportMinVoteFloor", hotstuff.CP1MinFloor(tail, hotstuff.EnterRuleForChain(e.cfg.ChainConfig)))
 	return tail, tailHash, nil
 }

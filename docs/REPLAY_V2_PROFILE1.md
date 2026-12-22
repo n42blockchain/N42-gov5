@@ -484,7 +484,7 @@ With the marker present, the tool never signs again.
 The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` sends Timeouts only, until view reports of 2f+1 members give it a floor: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed. Do not rely on the reports instead: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
 
 - An output written before this mark existed does not carry it, and copying it or running `n42-drop-witness` on it does not add it. The operator's floor is then the only protection.
-- Floor 0 means "this key never signed". On such a record it ends the abstention for that run only; a later start without the flag abstains again.
+- Floor 0 means "this key never signed". It is refused on such an output, because its blocks name views. Every floor must be above the highest stored view.
 
 ### Operator rule: keys that signed a tail
 
@@ -492,6 +492,6 @@ The marker protects only the tailed output itself. A key that signed a tail bloc
 
 - by a fresh replay (same genesis and source) past H. That replay would sign a different block H+1;
 - on a copy of the output taken before the tail;
-- live without `--consensus.vote-floor` of at least H+1. A node started from the tail bundle enforces at least VAT(H+2). With its own journal, a node continues from view H+2.
+- live without `--consensus.vote-floor` of at least H+2 (a floor must be above the highest stored view, here H+1). A node started from the tail bundle enforces at least VAT(H+2). With its own journal, a node continues from view H+2.
 
 Never run the flag on a chain-94 output (the cutover freeze). The first real use on a replay output needs the coordinator's go, and it runs on a copy of the output, never the original.
