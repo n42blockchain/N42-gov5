@@ -1494,12 +1494,15 @@ the outside serial-vs-parallel differential (TestParallelDiffRepro, the two
 and `BuildParallelFrames` now refuse a block before Cancun and the serial path
 runs it; the parallel logic itself is not fixed.
 
-## TestOwnBlockPrep/plain fails (pre-existing, 2026-12-14)
+## TestOwnBlockPrep/plain failed (test timing, fixed 2026-12-22)
 
-TestOwnBlockPrep/plain (internal/own_block_prep_test.go:45) fails with "no
-ahead run adopted a preparation". It fails the same way with the
-serial-vs-parallel fixes reverted, so it is not caused by them. Fix the test
-or delete it.
+It failed in 19 of 20 runs, on the old perf base and after the main merge
+alike, with "no ahead run adopted a preparation". With sealed arrivals the
+ahead run is claimed right after the seal, and a claim drops a preparation
+that has not started yet. The test now waits for the start before the claim:
+20 of 20 runs pass and 11 of 12 preparations are adopted. The product code is
+unchanged: on a node, too, a claim still drops a preparation that has not
+started.
 
 ## Unguarded BuildParallel/BuildParallelFrames on pre-Cancun rules (2026-12-14)
 
