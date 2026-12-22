@@ -5,9 +5,25 @@ package internal
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/common/block"
 )
+
+// waitPrepStartedForTest holds an ahead run before its claim while its
+// block's preparation is still waiting to start.
+func waitPrepStartedForTest(bc *BlockChain, child *block.Block) {
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Microsecond) {
+		bc.aheadPreps.mu.Lock()
+		pr := bc.aheadPreps.m[child.Hash()]
+		bc.aheadPreps.mu.Unlock()
+		if pr == nil || pr.state.Load() != prepPending {
+			return
+		}
+	}
+}
 
 // TestOwnBlockPrep (N42_OWN_BLOCK_PREP): the harness queues every block as a
 // leader queues its own sealed blocks. Off, no block is prepared before its
@@ -34,6 +50,11 @@ func TestOwnBlockPrep(t *testing.T) {
 				lagPipeAheadClaimedForTest = waitOwnChildForTest
 				defer func() { lagPipeAheadClaimedForTest = nil }()
 			}
+			// The claim drops a preparation that has not started. With sealed
+			// arrivals the run is claimed right after the seal, so without
+			// this wait the scheduler decides whether one is ever adopted.
+			lagPipeBeforeClaimForTest = waitPrepStartedForTest
+			defer func() { lagPipeBeforeClaimForTest = nil }()
 			run := func(on bool) map[string]string {
 				defer SetOwnBlockPrepForTest(on)()
 				o0, h0 := ownBlockPreps.Load(), aheadPrepHits.Load()
