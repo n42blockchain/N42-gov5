@@ -192,6 +192,11 @@ func reclaimImportScenario(t *testing.T, mode deathBlockMode) {
 	}
 	// Pay every other fresh account again: their slots die, interleaved (by
 	// key hash) across the evicted twigs that hold them.
+	if mode == deathBlockReadErrorThenRetry || mode == deathBlockPanic {
+		// A committed flush notes the blobs it wrote, so the reclaim would
+		// not read any: the failing reader is met by a tree without the notes.
+		tree.ForgetLeafBlobsForTest()
+	}
 	txs := make([]*transaction.Transaction, 0, fresh/2)
 	for i := 0; i < fresh; i += 2 {
 		txs = append(txs, transfer(recipient(i)))

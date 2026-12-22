@@ -138,6 +138,8 @@ func parallel7702Case(t *testing.T, clearCase bool) {
 		ParentHash: parent.Hash(), Number: new(uint256.Int).AddUint64(ph.Number, 1), GasLimit: ph.GasLimit,
 		Time: ph.Time + 10, Coinbase: coinbase, BaseFee: uint256.NewInt(1), Difficulty: uint256.NewInt(1),
 	}
+	requests := ExecutionRequestsHash(nil)
+	header.RequestsHash = &requests
 	hf := func(n uint64) types.Hash { return types.Hash{} }
 	engine := coreTFakerEngine{}
 	proc := NewStateProcessor(cfg, bc, engine)

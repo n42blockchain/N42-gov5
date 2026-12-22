@@ -208,3 +208,11 @@ func ResetSenderCacheStats() {
 	senderCacheHits.Store(0)
 	senderCacheMisses.Store(0)
 }
+
+// ResetSenderCacheForTest empties the process-wide sender cache, for a test
+// whose result must not depend on the transactions earlier tests recovered.
+func ResetSenderCacheForTest() {
+	for i := range senderCache {
+		senderCache[i].Store(nil)
+	}
+}

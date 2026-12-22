@@ -368,3 +368,14 @@ func (t *Tree) ResidentTwigLeaves() int {
 	}
 	return n
 }
+
+// ForgetLeafBlobsForTest drops what the tree knows about which leaf blobs
+// are on disk, as for twigs whose blob it never wrote or read: the next
+// reclaim must look them up through the leaf store.
+func (t *Tree) ForgetLeafBlobsForTest() {
+	for _, tw := range t.twigs {
+		if tw != nil {
+			tw.blobOnDisk = false
+		}
+	}
+}

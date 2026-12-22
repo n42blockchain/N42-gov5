@@ -720,6 +720,11 @@ func TestCatchUpPipelineCrash(t *testing.T) {
 	// no crash child may have left a directory of its own behind.
 	started := time.Now()
 	t.Cleanup(func() { cupRequireNoChildTempDirs(t, started) })
+	// A sender found in the process-wide cache is stored with its
+	// transaction, a recovered one is not. The children start with an empty
+	// cache, so the serial reference must too, or the tables differ by
+	// whatever earlier tests recovered.
+	transaction.ResetSenderCacheForTest()
 	c := buildCupChain(t, cupCrashBlocks)
 	for _, k := range []int{1, 8} {
 		for _, deferHist := range []bool{false, true} {

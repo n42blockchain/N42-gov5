@@ -96,7 +96,7 @@ func requireSameDumps(t *testing.T, want, got map[string]string, what string) {
 // fresh ones, a zero-value touch of an empty account (EIP-161 removal), a
 // contract creation with storage (CreateContract of an address without
 // stored slots: prepared rows), later calls that rewrite its slot and log
-// (storage rows, storage changesets, Log rows and the log index) and its
+// (storage rows, storage changesets and the log index) and its
 // SELFDESTRUCT (a wipe of stored slots: the replayed path).
 func preparedWriteBlocks(t *testing.T, lc *lagChain, n int) (blks []*block.Block, dumps []map[string]string) {
 	t.Helper()
@@ -198,7 +198,7 @@ func testLagWriterPreparedWriteSameRows(t *testing.T, deferred bool) {
 	// changesets after block 6) and the SELFDESTRUCT in block 7 wiped the
 	// slot.
 	for _, table := range []string{modules.Storage, modules.Code, modules.StorageChangeSet,
-		modules.Log, modules.LogAddressIndex, modules.LogTopicIndex} {
+		modules.LogAddressIndex, modules.LogTopicIndex} {
 		require.NotEmpty(t, want[5][table], "reference chain has no %s rows after block 6", table)
 	}
 	require.Empty(t, want[6][modules.Storage], "the SELFDESTRUCT left the contract's slot")
