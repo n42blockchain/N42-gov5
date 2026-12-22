@@ -139,6 +139,8 @@ type task struct {
 	// lag_build.go): no state, no receipts; it is pushed, proposed and
 	// handed to the chain's lag executor instead of written.
 	lagged bool
+	// draft: the draft a lagged block was built from (N42_K1_PIPELINE).
+	draft *internal.Draft
 	// mobilePacket is what the mobile-verification packet is built from once
 	// this block is sealed (nil when no packet sink is wired).
 	mobilePacket *mobilePacketJob
@@ -324,6 +326,7 @@ type worker struct {
 	// Local frames (frame blocks only): the signer the pool's transactions
 	// are framed under, and the frames built so far (see frame_fill.go).
 	localFrames localFrameState
+	drafts      minerDrafts // k1_draft.go
 
 	// Cross-view speculative build state. specTask holds the parked result of
 	// a speculative commitWork (guarded by specMu); specParent is the parent
@@ -461,6 +464,7 @@ func newWorker(ctx context.Context, group *errgroup.Group, chainConfig *params.C
 	if LeaderWriteAsyncOn() {
 		worker.asyncWriter = newAsyncBlockWriter(worker)
 	}
+	worker.attachDrafts()
 	recommit := worker.minerConf.Recommit
 	if recommit < minPeriodInterval {
 		recommit = minPeriodInterval
@@ -624,6 +628,10 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Error("Ignoring sealed block", "err", err, "hash", blk.Hash())
 		return
 	}
+
+	// Whatever happens to this block below, a draft on its parent that was
+	// not bound to it has no use any more (N42_K1_PIPELINE).
+	defer w.dropUnsealedDraft(blk.ParentHash())
 
 	// Short circuit when receiving duplicate result caused by resubmitting.
 	// Under lag mode an identical rebuild may be held but not yet written.
@@ -1439,6 +1447,10 @@ func (w *worker) taskLoop() error {
 				w.mu.Lock()
 				delete(w.pendingTasks, sealHash)
 				w.mu.Unlock()
+				if task.draft != nil {
+					w.releaseLostFrames(task.block, nil)
+					w.dropUnsealedDraft(task.block.ParentHash())
+				}
 				log.Warn("delete task", "sealHash", sealHash, "hash", hash, "stateRoot", stateRoot, "err", err)
 				if errors.Is(err, consensus.ErrNotEnoughSign) {
 					time.Sleep(1 * time.Second)

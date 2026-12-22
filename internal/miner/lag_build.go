@@ -136,28 +136,11 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 	if parent == nil || parent.Number == nil {
 		return fmt.Errorf("lag build: parent %x not known", parentHash[:8])
 	}
-	header := &block.Header{
-		ParentHash: parent.Hash(),
-		Coinbase:   coinbase,
-		Number:     new(uint256.Int).AddUint64(parent.Number, 1),
-		GasLimit:   CalcGasLimit(parent.GasLimit, w.minerConf.GasCeil),
-		Time:       uint64(timestamp),
-		Difficulty: uint256.NewInt(0),
-		BaseFee:    uint256.NewInt(0),
-	}
-	if parent.Time >= header.Time {
-		header.Time = parent.Time + 1
+	header, err := w.laggedHeader(parent, timestamp, coinbase)
+	if err != nil {
+		return err
 	}
 	number := header.Number.Uint64()
-	if w.chainConfig.IsLondon(number) {
-		header.BaseFee, _ = uint256.FromBig(misc.CalcBaseFee(w.chainConfig, parent))
-		if !w.chainConfig.IsLondon(parent.Number.Uint64()) {
-			header.GasLimit = CalcGasLimit(parent.GasLimit*params.ElasticityMultiplier, w.minerConf.GasCeil)
-		}
-	}
-	if err := w.engine.Prepare(w.chain, header); err != nil {
-		return fmt.Errorf("lag build: prepare: %w", err)
-	}
 	if err := w.paceBlock(number); err != nil {
 		return err
 	}
@@ -174,33 +157,43 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 		return fmt.Errorf("lag build: deferred execution: %w", err)
 	}
 	header.Root, header.ReceiptHash, header.Bloom, header.GasUsed = res.Root, res.ReceiptHash, res.Bloom, res.GasUsed
-	if w.mobileAnchorRoot != nil && w.chainConfig.IsMobileRegistryRootInHeader(header.Time) {
-		header.MobileRegistryRoot = w.mobileAnchorRoot()
-	}
+	w.stampMobileRoot(header)
 
-	env := &environment{coinbase: coinbase, header: header}
-	budget := fillGasBudget(header.GasLimit)
 	st := bc.FrameStore()
-	inFlight := bc.FramesInFlight()
-	maxFrames := frameBlockMaxFrames()
-	// Pool transactions against the latest executed state; the ones a local
-	// frame of an unexecuted block holds are left out.
-	ibs := state.New(state.NewPlainStateReader(tx))
-	local, own := w.fillLocalFrames(env, ibs, st, inFlight, budget, maxFrames)
-	gw := w.pickGatewayFrames(bc, tx, parent.Hash(), parent.Number.Uint64(), st, inFlight, own, budget-local.gas, maxFrames-len(local.hashes))
-	hashes := append(local.hashes, gw.hashes...)
-	raws := append(local.raws, gw.raws...)
-	if len(hashes) > 0 {
-		// An empty build is an ordinary empty block (block.NewLaggedBlock).
-		header.SetFrameTxRoot(block.FrameTxRoot(hashes))
+	var (
+		iblock    block.IBlock
+		local, gw framePick
+		hashes    []types.Hash
+	)
+	md := w.takeDraft(parent.Hash())
+	if md != nil {
+		if iblock = w.commitDraft(bc, tx, md, header, parent); iblock == nil {
+			md = nil
+		}
+	}
+	if md != nil {
+		// N42_K1_PIPELINE: the block is the draft that runs already.
+		md.gw.settle(st)
+		st.Claim(md.hashes)
+		local, gw, hashes = md.local, md.gw, md.hashes
+		gw.wait.headSeat = -1
+	} else {
+		env := &environment{coinbase: coinbase, header: header}
+		budget := fillGasBudget(header.GasLimit)
+		inFlight := bc.FramesInFlight()
+		maxFrames := frameBlockMaxFrames()
+		// Pool transactions against the latest executed state; the ones a
+		// local frame of an unexecuted block holds are left out.
+		ibs := state.New(state.NewPlainStateReader(tx))
+		var own types.Address
+		local, own = w.fillLocalFrames(env, ibs, st, inFlight, budget, maxFrames)
+		gw = w.pickGatewayFrames(bc, tx, parent.Hash(), parent.Number.Uint64(), st, inFlight, own, budget-local.gas, maxFrames-len(local.hashes))
+		hashes = append(local.hashes, gw.hashes...)
+		if iblock, err = w.assembleLagged(header, hashes, append(local.raws, gw.raws...)); err != nil {
+			return err
+		}
 	}
 	dFill := time.Since(tFill)
-
-	asm := w.engine.(frameAssembler)
-	iblock, err := asm.AssembleWithoutExecution(w.chain, header, hashes, raws)
-	if err != nil {
-		return err
-	}
 	bc.MarkFramesInFlight(hashes, number)
 	w.markLocalFramesInFlight(local.hashes, number)
 	heldN, heldFilled := countHeldBuild(gw)
@@ -214,14 +207,49 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 		"scanned", gw.scanned, "skipped", gw.skipped,
 		"headAgeUs", gw.wait.headAge.Microseconds(), "headRunning", gw.wait.headRunning, "headClaimed", gw.wait.claimed, "headSeat", gw.wait.headSeat,
 		"heldWaitUs", gw.wait.waited.Microseconds(), "heldRepicks", gw.wait.repicks, "heldLocal", gw.wait.local,
-		"heldGain", gw.wait.gained, "heldExpired", gw.wait.expired, "tMs", time.Now().UnixMilli())
+		"heldGain", gw.wait.gained, "heldExpired", gw.wait.expired, "draft", md != nil, "tMs", time.Now().UnixMilli())
 
 	select {
-	case w.taskCh <- &task{block: iblock, createdAt: time.Now(), lagged: true, buildBeginAt: start, triggerAt: triggerAt}:
+	case w.taskCh <- &task{block: iblock, createdAt: time.Now(), lagged: true, draft: md.draftOf(), buildBeginAt: start, triggerAt: triggerAt}:
 	case <-w.ctx.Done():
 		return w.ctx.Err()
 	}
 	return nil
+}
+
+// laggedHeader is the header of parent's child, without the result fields,
+// the mobile registry root and the transactions root.
+func (w *worker) laggedHeader(parent *block.Header, timestamp int64, coinbase types.Address) (*block.Header, error) {
+	header := &block.Header{
+		ParentHash: parent.Hash(),
+		Coinbase:   coinbase,
+		Number:     new(uint256.Int).AddUint64(parent.Number, 1),
+		GasLimit:   CalcGasLimit(parent.GasLimit, w.minerConf.GasCeil),
+		Time:       uint64(timestamp),
+		Difficulty: uint256.NewInt(0),
+		BaseFee:    uint256.NewInt(0),
+	}
+	if parent.Time >= header.Time {
+		header.Time = parent.Time + 1
+	}
+	if w.chainConfig.IsLondon(header.Number.Uint64()) {
+		header.BaseFee, _ = uint256.FromBig(misc.CalcBaseFee(w.chainConfig, parent))
+		if !w.chainConfig.IsLondon(parent.Number.Uint64()) {
+			header.GasLimit = CalcGasLimit(parent.GasLimit*params.ElasticityMultiplier, w.minerConf.GasCeil)
+		}
+	}
+	if err := w.engine.Prepare(w.chain, header); err != nil {
+		return nil, fmt.Errorf("lag build: prepare: %w", err)
+	}
+	return header, nil
+}
+
+// stampMobileRoot stamps the committed mobile registry root where the fork
+// asks for it.
+func (w *worker) stampMobileRoot(header *block.Header) {
+	if w.mobileAnchorRoot != nil && w.chainConfig.IsMobileRegistryRootInHeader(header.Time) {
+		header.MobileRegistryRoot = w.mobileAnchorRoot()
+	}
 }
 
 // finishLaggedSeal hands a sealed block built without execution to the
@@ -232,10 +260,13 @@ func (w *worker) finishLaggedSeal(blk block.IBlock, sealhash types.Hash, task *t
 	if !ok || !ok2 {
 		return
 	}
+	// N42_K1_PIPELINE: the block's draft runs already; the run is the block's
+	// from here on.
+	bound := bc.BindDraft(task.draft, concrete)
 	bc.RememberAvailable(concrete)
 	// N42_OWN_BLOCK_PREP: the preparation a foreign block gets at its
 	// availability check starts here, before the push and the queueing.
-	ownPrep := bc.PrepareOwnBlock(concrete)
+	ownPrep := !bound && bc.PrepareOwnBlock(concrete)
 	tPush := time.Now()
 	if err := w.chain.SealedBlock(blk); err != nil {
 		log.Warn("miner: lag block push failed", "err", err)
@@ -261,7 +292,7 @@ func (w *worker) finishLaggedSeal(blk block.IBlock, sealhash types.Hash, task *t
 	}
 	log.Info("miner: lag block sealed and proposed", "n", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12],
 		"push", dPush, "total", time.Since(task.createdAt), "handoff", "local", "handoffLag", handoffLag,
-		"sealToEnqueue", tEnq.Sub(task.createdAt), "ownPrep", ownPrep, "tMs", time.Now().UnixMilli())
+		"sealToEnqueue", tEnq.Sub(task.createdAt), "ownPrep", ownPrep, "draft", bound, "tMs", time.Now().UnixMilli())
 }
 
 // markLocalFramesInFlight records the pool transactions of local frames a
