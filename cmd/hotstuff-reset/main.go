@@ -5,6 +5,17 @@
 //
 // The chain data and epoch records are untouched. Applying requires an
 // exclusive, fsynced byte-for-byte backup. Run it with the node STOPPED.
+//
+// -print is read-only and prints one line for a runner's pre-reset check:
+//
+//	datadir=<dir> committed_height=<n> committed_hash=<0x..> canonical_height=<n> canonical_hash=<0x..> hs_committed_qc_view=<v> hs_committed_qc_hash=<0x..>
+//
+// committed_* is the QC-backed HotStuffCommittedHead marker, canonical_* the
+// head block pointer, hs_committed_qc_* the persisted HotStuff
+// LastCommittedQC; an unknown height prints as "-".
+//
+// The separate vote journal of a perf-only node needs no reset of its own:
+// without a record in the chain database it is discarded at the next start.
 package main
 
 import (
@@ -15,12 +26,14 @@ import (
 	"io"
 	"os"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/offlineguard"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 var stateKey = []byte("state")
@@ -67,14 +80,70 @@ func guardApply(datadir string, apply bool) error {
 	return offlineguard.RefuseOnProfile1Validator(datadir, "hotstuff-reset")
 }
 
+// chainPoint is a block height and hash; known is false when the height
+// could not be resolved.
+type chainPoint struct {
+	number uint64
+	hash   types.Hash
+	known  bool
+}
+
+func (p chainPoint) height() string {
+	if !p.known {
+		return "-"
+	}
+	return fmt.Sprintf("%d", p.number)
+}
+
+func readPoint(tx kv.Tx, hash types.Hash) chainPoint {
+	p := chainPoint{hash: hash}
+	if hash == (types.Hash{}) {
+		return p
+	}
+	if n := rawdb.ReadHeaderNumber(tx, hash); n != nil {
+		p.number, p.known = *n, true
+	}
+	return p
+}
+
+// printLine formats the -print output (see the package comment).
+func printLine(dataDir string, committed, canonical chainPoint, state *hotstuff.ConsensusState) string {
+	var qcView uint64
+	var qcHash types.Hash
+	if state != nil {
+		qcView, qcHash = uint64(state.LastCommittedQC.View), state.LastCommittedQC.BlockHash
+	}
+	return fmt.Sprintf("datadir=%s committed_height=%s committed_hash=%s canonical_height=%s canonical_hash=%s hs_committed_qc_view=%d hs_committed_qc_hash=%s",
+		dataDir, committed.height(), committed.hash.Hex(), canonical.height(), canonical.hash.Hex(), qcView, qcHash.Hex())
+}
+
+// readPrintLine reads the -print line in one read transaction.
+func readPrintLine(ctx context.Context, db kv.RoDB, dataDir string) (line string, err error) {
+	err = db.View(ctx, func(tx kv.Tx) error {
+		state, err := hotstuff.LoadConsensusState(tx)
+		if err != nil {
+			return err
+		}
+		line = printLine(dataDir, readPoint(tx, rawdb.ReadHotStuffCommittedHead(tx)),
+			readPoint(tx, rawdb.ReadHeadBlockHash(tx)), state)
+		return nil
+	})
+	return line, err
+}
+
 func main() {
 	dataDir := flag.String("datadir", "", "node data dir (the one holding chaindata)")
 	apply := flag.Bool("apply", false, "delete the journal after all safety checks")
 	force := flag.Bool("force", false, "acknowledge loss of the crash-equivocation guard")
 	backup := flag.String("backup", "", "new file for the exact journal bytes (required with -apply)")
+	printOnly := flag.Bool("print", false, "read-only: print the committed and canonical heads as one line")
 	flag.Parse()
 	if *dataDir == "" {
 		fmt.Fprintln(os.Stderr, "-datadir is required")
+		os.Exit(2)
+	}
+	if *printOnly && *apply {
+		fmt.Fprintln(os.Stderr, "-print is read-only and cannot be combined with -apply")
 		os.Exit(2)
 	}
 	if err := validateApplyFlags(*apply, *force, *backup); err != nil {
@@ -95,6 +164,16 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+
+	if *printOnly {
+		line, err := readPrintLine(ctx, db, *dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read/decode: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(line)
+		return
+	}
 
 	var (
 		raw   []byte
