@@ -48,3 +48,27 @@ func SetK1PipelineForTest(on bool) func() {
 	k1Requested.Store(on)
 	return func() { k1Requested.Store(prev) }
 }
+
+// AdoptResolvedFrames gives b, a frame block not resolved yet, the
+// transactions and frames resolved for from, which names the same frames in
+// the same order. The transactions are shared, not copied: an execution of
+// from is then an execution of b's own transactions. It reports false, and
+// changes nothing, when the bodies differ, b is resolved already or from is
+// not. Neither block may be in use by a resolver.
+func (b *Block) AdoptResolvedFrames(from *Block) bool {
+	if b == nil || from == nil || b.body == nil || from.body == nil {
+		return false
+	}
+	d, s := b.body, from.body
+	if !d.IsFrameBody() || d.Txs != nil || s.Txs == nil || len(d.FrameHashes) != len(s.FrameHashes) {
+		return false
+	}
+	for i := range d.FrameHashes {
+		if d.FrameHashes[i] != s.FrameHashes[i] {
+			return false
+		}
+	}
+	d.Txs, d.FrameData = s.Txs, s.FrameData
+	d.resolvedGas, d.resolvedGasTxs, d.resolvedGasOK = s.resolvedGas, s.resolvedGasTxs, s.resolvedGasOK
+	return true
+}
