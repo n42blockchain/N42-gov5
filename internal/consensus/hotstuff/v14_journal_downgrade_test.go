@@ -150,9 +150,10 @@ func TestJournalForwardCompatTrailingBytes(t *testing.T) {
 	qc := p1QC(t, setup.keys, setup.vs, 10, types.Hash{0x0a}, H2V4VoteSigningMessage(p1TestIdentity, 10, types.Hash{0x0a}), 0, 1, 2)
 	want.EntryTC, want.EntryJC, want.EntryQC = &tc, jc, &qc
 	v14 := journalRaw(t, want)
-	// An empty seal reservation slot and an empty AM50 marks slot (the
-	// last field this version knows), then a later version's bytes.
-	future := append(append([]byte(nil), v14...), 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00, 0x00, 0xfe, 0xed, 0xfa, 0xce, 0x07)
+	// An empty seal reservation slot, an empty AM50 marks slot and an empty
+	// undecided_commit (the last field this version knows), then a later
+	// version's bytes.
+	future := append(append([]byte(nil), v14...), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00, 0x00, 0xfe, 0xed, 0xfa, 0xce, 0x07)
 
 	got := journalDecode(t, future)
 	tcWant, _ := encodeTC(&tc)
