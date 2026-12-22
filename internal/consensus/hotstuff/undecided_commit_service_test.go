@@ -97,3 +97,106 @@ func TestUndecidedCommitThatConflictsHalts(t *testing.T) {
 		t.Fatalf("the conflicting block %x reached the record", got[:2])
 	}
 }
+
+// restartedMember starts a member from a record written by another run.
+func restartedMember(t *testing.T, setup *testSetup, st *ConsensusState, p *lineageProducer) (*Service, *ConsensusEngine) {
+	t.Helper()
+	base, _ := newTestServiceWithDB(t, setup)
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+		t.Fatal(err)
+	}
+	s, e, _ := e7aService(t, setup, base)
+	e.EnableH2V4(p1TestIdentity)
+	e.SetProfile1(setup.vs)
+	s.blockProducer = p
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	return s, e
+}
+
+// A restart does not forget an undecided commit: the record carries it as the
+// entry certificate only, and the member comes back with its lock, waits for
+// its block before any block vote, alarms, and still does not write it as
+// its own.
+func TestUndecidedCommitSurvivesARestart(t *testing.T) {
+	setup, e, _, _, own := p1UndecidedMember(t)
+	unknown := types.Hash{0xF9}
+	qc := p1CommitQC(t, setup, p1TestIdentity, 6, unknown)
+	if err := p1Deliver(e, MsgDecide, &Decide{View: 6, BlockHash: unknown, CommitQC: qc}); err != nil {
+		t.Fatal(err)
+	}
+	st := e.SnapshotState()
+	if st.LastCommittedQC.BlockHash != own.BlockHash || st.EntryQC == nil || st.EntryQC.BlockHash != unknown {
+		t.Fatalf("record: committed %x, entry %v", st.LastCommittedQC.BlockHash[:2], st.EntryQC)
+	}
+
+	p := &lineageProducer{}
+	s, r := restartedMember(t, setup, st, p)
+	lock, committed := r.LockedQC(), r.LastCommittedQC()
+	if lock.BlockHash != unknown || committed.BlockHash != unknown || r.ch.restartCommitted != unknown {
+		t.Fatalf("restarted with lock %x, committed %x, vote floor block %x", lock.BlockHash[:2], committed.BlockHash[:2], r.ch.restartCommitted[:2])
+	}
+	var w undecidedCommitWatch
+	s.checkUndecidedCommit(&w, time.Now())
+	if w.since.IsZero() || s.SafetyHalted() {
+		t.Fatalf("after the restart: reported %v, halted %v", !w.since.IsZero(), s.SafetyHalted())
+	}
+	s.persistState()
+	if got := storedCommitted(t, s); got != own.BlockHash {
+		t.Fatalf("the record names %x while undecided", got[:2])
+	}
+	p.onChain = true
+	s.checkUndecidedCommit(&w, time.Now())
+	if got := storedCommitted(t, s); got != unknown {
+		t.Fatalf("the record names %x after the decision", got[:2])
+	}
+}
+
+// An entry certificate that is a PrepareQC commits nothing.
+func TestRestartTakesNoPrepareQCAsCommitted(t *testing.T) {
+	setup, e, _, _, own := p1UndecidedMember(t)
+	st := e.SnapshotState()
+	pqc := p1VoteQC(t, setup, p1TestIdentity, 6, types.Hash{0xF9})
+	st.View, st.EntryQC = 7, &pqc
+	_, r := restartedMember(t, setup, st, &lineageProducer{})
+	if lock, committed := r.LockedQC(), r.LastCommittedQC(); committed.BlockHash != own.BlockHash || lock.BlockHash != own.BlockHash {
+		t.Fatalf("restarted with lock %x, committed %x, want the own block", lock.BlockHash[:2], committed.BlockHash[:2])
+	}
+}
+
+// A committed QC an older binary wrote may be foreign: it is checked at start
+// like a fresh one.
+func TestRestoredCommittedQCIsCheckedAtStart(t *testing.T) {
+	foreign := types.Hash{0xF9}
+	for _, conflict := range []bool{false, true} {
+		setup := newTestSetup(t, 4)
+		qc := p1CommitQC(t, setup, p1TestIdentity, 6, foreign)
+		p := &lineageProducer{}
+		if conflict {
+			p.err = &consensus.ConflictingCommitError{Target: foreign, TargetNumber: 11, Height: 9, Committed: types.Hash{0xC1}, Incoming: types.Hash{0xC9}}
+		}
+		s, _ := restartedMember(t, setup, &ConsensusState{View: 7, LockedQC: qc, LastCommittedQC: qc}, p)
+		var w undecidedCommitWatch
+		s.checkUndecidedCommit(&w, time.Now())
+		if s.SafetyHalted() != conflict || w.since.IsZero() != conflict {
+			t.Fatalf("conflict %v: halted %v, reported %v", conflict, s.SafetyHalted(), !w.since.IsZero())
+		}
+		metricUndecidedCommit.Set(0)
+	}
+}
+
+// A block whose early executed notice is not durable yet decides nothing.
+func TestUndecidedCommitNeedsADurableBlock(t *testing.T) {
+	_, e, _, own, unknown := undecidedService(t)
+	e.mu.Lock()
+	e.importedBlocks[unknown] = true
+	if e.notDurable == nil {
+		e.notDurable = map[types.Hash]bool{}
+	}
+	e.notDurable[unknown] = true
+	e.mu.Unlock()
+	if st := e.SnapshotState(); st.LastCommittedQC.BlockHash != own.BlockHash {
+		t.Fatalf("the record names %x before its block is durable", st.LastCommittedQC.BlockHash[:2])
+	}
+}

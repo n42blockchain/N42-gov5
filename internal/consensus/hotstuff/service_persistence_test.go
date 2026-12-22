@@ -66,9 +66,9 @@ func TestService_PersistStateAndNewStateHook(t *testing.T) {
 
 	s, h := newTestServiceWithDB(t, setup)
 	s.persistState()
-	if s.lastPersistedView != h.Engine().CurrentView() {
+	if s.lastPersistedView.Load() != h.Engine().CurrentView() {
 		t.Fatalf("expected lastPersistedView to track the engine's current view, got %d want %d",
-			s.lastPersistedView, h.Engine().CurrentView())
+			s.lastPersistedView.Load(), h.Engine().CurrentView())
 	}
 
 	if err := s.db.View(context.Background(), func(tx kv.Tx) error {

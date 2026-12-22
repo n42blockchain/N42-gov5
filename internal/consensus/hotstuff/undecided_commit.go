@@ -16,6 +16,12 @@
 //
 // The lock under an own commit vote is not affected: its block was imported
 // here, and journalCommitVote writes it in full.
+//
+// The undecided certificate itself is written as the entry certificate, so a
+// restart takes it up again (restoreUndecidedCommit): same lock, same refusal
+// to vote until the block is placed, same alarm. A committed QC restored from
+// the record is checked the same way, since an older binary may have written
+// a foreign one.
 
 package hotstuff
 
@@ -63,8 +69,38 @@ func (e *ConsensusEngine) persistableCommitted() QuorumCertificate {
 // commitUndecided reports whether qc's block is not known to be on this
 // node's chain. A QC already in the record is decided. Caller must hold e.mu.
 func (e *ConsensusEngine) commitUndecided(qc *QuorumCertificate) bool {
+	return qc.View > e.persistedCommitted.View && e.commitUnplaced(qc)
+}
+
+// commitUnplaced reports whether nothing here proves that qc's block is on
+// this node's chain. An early executed notice is no proof: its write may
+// still fail. Caller must hold e.mu.
+func (e *ConsensusEngine) commitUnplaced(qc *QuorumCertificate) bool {
 	h := qc.BlockHash
-	return e.profile1() && qc.View > e.persistedCommitted.View && !e.importedBlocks[h] && e.ownCommitted != h
+	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h])
+}
+
+// restoreUndecidedCommit takes up the undecided CommitQC a restart finds as
+// the entry certificate above the record's committed QC: it is the lock and
+// committed QC in memory again, and the floor the vote rule waits on. The
+// record is not raised. A certificate of another kind changes nothing. Must
+// only be called before the engine starts processing events.
+func (e *ConsensusEngine) restoreUndecidedCommit() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	qc := e.entryQC
+	if !e.profile1() || qc == nil || qc.View <= e.roundState.LastCommittedQC().View {
+		return
+	}
+	vs, exact := e.exactSetForViewLocked(qc.View)
+	if !exact || e.verifyRestoreCommittedQCLocked(qc, vs) != nil {
+		return
+	}
+	e.roundState.UpdateLockedQC(qc)
+	e.roundState.setLastCommittedQC(qc)
+	e.noteRestartCommitted(qc)
+	log.Warn("hotstuff: the record's entry certificate is a CommitQC above its committed QC; "+
+		"restored as an undecided commit, block votes wait until its block is placed", "view", qc.View, "block", qc.BlockHash)
 }
 
 func (e *ConsensusEngine) raisePersistedCommitted(qc *QuorumCertificate) {
@@ -73,12 +109,13 @@ func (e *ConsensusEngine) raisePersistedCommitted(qc *QuorumCertificate) {
 	}
 }
 
-// UndecidedCommit returns the last committed QC while it is undecided.
+// UndecidedCommit returns the last committed QC while its block is not placed,
+// whether or not the record already names it.
 func (e *ConsensusEngine) UndecidedCommit() (QuorumCertificate, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	qc := e.roundState.LastCommittedQC()
-	return qc.Clone(), e.commitUndecided(qc)
+	return qc.Clone(), e.commitUnplaced(qc)
 }
 
 // NoteCommittedOnOwnChain records that the committed block hash was found on
@@ -134,17 +171,18 @@ func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 		w.since, w.alarmed = now, now
 		metricUndecidedCommit.Set(1)
 		log.Warn("hotstuff: UNDECIDED COMMIT: a verified CommitQC names a block whose ancestry is not known here; "+
-			"it stays out of the durable lock and committed QC until it is", "view", qc.View, "block", qc.BlockHash)
+			"it stays out of the durable lock and committed QC until it is. Normal for a moment while this member catches up", "view", qc.View, "block", qc.BlockHash)
 	}
 	if now.Sub(w.alarmed) >= undecidedCommitAlarm {
 		w.alarmed = now
-		log.Error("hotstuff: UNDECIDED COMMIT, STILL: this member cannot tell whether the committed blocks of the others extend its own chain. "+
-			"Operator action: compare its committed head with another member before any restart.",
+		log.Error("hotstuff: UNDECIDED COMMIT, STILL: this member cannot tell whether the committed blocks of the others extend its own chain: "+
+			"it is far behind, or the chain has forked. Operator action: compare its committed head with another member before any restart.",
 			"for", now.Sub(w.since).Round(time.Second), "view", qc.View, "block", qc.BlockHash)
 	}
 }
 
 func (s *Service) watchUndecidedCommit(w *undecidedCommitWatch) {
+	defer s.wg.Done()
 	t := time.NewTicker(undecidedCommitPoll)
 	defer t.Stop()
 	for {

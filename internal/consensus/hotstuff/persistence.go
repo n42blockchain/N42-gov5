@@ -98,8 +98,9 @@ type ConsensusState struct {
 	// unclamped. The lock above is clamped to a durably held block on
 	// profile 1 (AM35, persistableLock), so it may sit below the QC the
 	// view was entered by; EntryQC keeps enter(cert) >= w for such views.
-	// It counts for enter() and V14-1 reports only and is never restored
-	// as the lock. Third optional field of the entry section, after
+	// It counts for enter() and V14-1 reports. A PrepareQC here is never restored
+	// as the lock; a CommitQC above LastCommittedQC is an undecided commit and
+	// is (restoreUndecidedCommit). Third optional field of the entry section, after
 	// entry_jc.
 	EntryQC *QuorumCertificate
 

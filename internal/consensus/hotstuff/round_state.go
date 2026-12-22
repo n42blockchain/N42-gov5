@@ -108,6 +108,14 @@ func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 	rs.consecutiveTimeouts = 0
 }
 
+// setLastCommittedQC raises the last committed QC without a phase change
+// (restart).
+func (rs *RoundState) setLastCommittedQC(qc *QuorumCertificate) {
+	if qc.View > rs.lastCommittedQC.View {
+		rs.lastCommittedQC = qc.Clone()
+	}
+}
+
 // DropLastCommittedQC forgets the last committed QC (back to genesis): the
 // AM50 runtime re-check found it FAILS against its exact set (review F3), so
 // it must not stay installed, be persisted as a lock, or keep a valid later

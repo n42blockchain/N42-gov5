@@ -30,7 +30,7 @@ func TestService_Stop_PersistsStateWithDB(t *testing.T) {
 	}
 	s.Stop()
 
-	if s.lastPersistedView == 0 {
+	if s.lastPersistedView.Load() == 0 {
 		t.Fatal("expected Stop's final persist to advance lastPersistedView")
 	}
 }

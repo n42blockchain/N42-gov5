@@ -756,7 +756,7 @@ type Service struct {
 	peerRefreshFn func()
 
 	// Rate-limit state persistence (persist every N views or on commit).
-	lastPersistedView ViewNumber
+	lastPersistedView atomic.Uint64
 	persistInterval   uint64
 
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
@@ -908,6 +908,11 @@ func (s *Service) Start() error {
 		ce.SetVoteJournal(s)
 	}
 
+	// A restored committed QC that conflicts with the own chain halts here,
+	// before anything is sent or signed.
+	watch := new(undecidedCommitWatch)
+	s.checkUndecidedCommit(watch, time.Now())
+
 	// Auto-stop pacemaker timer on service shutdown.
 	if ce := s.engine.Engine(); ce != nil {
 		ce.Pacemaker().WatchContext(s.ctx)
@@ -935,13 +940,8 @@ func (s *Service) Start() error {
 		}
 	}
 
-	// A restored committed QC that conflicts with the own chain halts here,
-	// before anything is signed.
-	watch := new(undecidedCommitWatch)
-	s.checkUndecidedCommit(watch, time.Now())
+	s.wg.Add(4)
 	go s.watchUndecidedCommit(watch)
-
-	s.wg.Add(3)
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
@@ -1168,7 +1168,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// In every other case the state still has to reach disk, so fall back to
 		// its own transaction.
 		if stateHookCommitted(hook, cErr) {
-			s.lastPersistedView = hook.view
+			s.lastPersistedView.Store(hook.view)
 		} else {
 			s.persistState()
 		}
@@ -1225,7 +1225,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 			s.triggerBlockProduction(output.View, lq.BlockHash)
 		}
 		// Rate-limited persistence.
-		if output.View-s.lastPersistedView >= s.persistInterval {
+		if output.View-s.lastPersistedView.Load() >= s.persistInterval {
 			s.persistState()
 		}
 	case OutputEpochStaged:
@@ -1973,7 +1973,7 @@ func (s *Service) persistStateCtx(ctx context.Context) {
 		log.Warn("hotstuff: failed to persist state", "err", err)
 		return
 	}
-	s.lastPersistedView = h.view
+	s.lastPersistedView.Store(h.view)
 }
 
 // recoverEpochState restores the persisted validator-set state after a restart.
@@ -2208,6 +2208,9 @@ func (s *Service) recoverState() error {
 		if err := s.dropUnverifiedEntryCertificates(ce); err != nil {
 			return fmt.Errorf("drop unverified entry certificates: %w", err)
 		}
+	}
+	if !qcDropped {
+		ce.restoreUndecidedCommit()
 	}
 	logV14StartRule(ce, state, noJournal)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
