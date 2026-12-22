@@ -477,6 +477,7 @@ func (e *ConsensusEngine) recheckRestoreMarksLocked() {
 					e.failedCommit.sig = bytes.Clone(committed.AggregateSignature)
 					e.commitMark = restoreMark{}
 					e.roundState.DropLastCommittedQC()
+					e.persistedCommitted = QuorumCertificate{}
 					metricAM48CommitFallback.Inc()
 					log.Error("hotstuff: AM50 7a committed QC marked at restore FAILS its re-check; uninstalled",
 						"committedView", committed.View, "block", committed.BlockHash, "err", err)

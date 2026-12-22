@@ -175,7 +175,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	}
 	log.Info("hotstuff: entering a view on an adopted certificate (AM48 1.2/1.3)", "source", src.name,
 		"currentView", from, "targetView", target, "qcView", qc.View, "tcView", tcView)
-	savedRound, savedEntryQC, savedPersisted := *e.roundState, e.entryQC, e.persistedLock
+	savedRound, savedEntryQC, savedPersisted, savedCommitted := *e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted
 	if src.tc != nil {
 		e.roundState.UpdateHighestTC(src.tc)
 	}
@@ -190,7 +190,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		e.roundState.ResetConsecutiveTimeouts()
 	}
 	if err := e.journalEntryAhead(target); err != nil {
-		*e.roundState, e.entryQC, e.persistedLock = savedRound, savedEntryQC, savedPersisted
+		*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
 		return false, fmt.Errorf("hotstuff: view %d not entered, its entry could not be journalled; staying in %d (AM48 F8): %w",
 			target, from, err)
 	}
@@ -214,7 +214,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	committed := false
 	unwind := func(err error) (bool, error) {
 		if e.roundState.CurrentView() == from {
-			*e.roundState, e.entryQC, e.persistedLock = savedRound, savedEntryQC, savedPersisted
+			*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
 			if committed && qc.View >= e.roundState.lastCommittedQC.View {
 				e.roundState.lastCommittedQC = qc.Clone()
 			}

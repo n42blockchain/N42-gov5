@@ -934,6 +934,12 @@ func (s *Service) Start() error {
 		}
 	}
 
+	// A restored committed QC that conflicts with the own chain halts here,
+	// before anything is signed.
+	watch := new(undecidedCommitWatch)
+	s.checkUndecidedCommit(watch, time.Now())
+	go s.watchUndecidedCommit(watch)
+
 	s.wg.Add(3)
 	go s.processOutputs()
 	go s.pacemakerLoop()
@@ -1148,6 +1154,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 				s.pendingMu.Lock()
 				delete(s.pendingCommits, output.Hash)
 				s.pendingMu.Unlock()
+				s.engine.Engine().NoteCommittedOnOwnChain(output.Hash)
 				s.recheckCommittedHeadWaits()
 			}
 			dCanon = time.Since(tCanon)
