@@ -356,6 +356,19 @@ func TestProfile1AllowsHarmlessPlainSwitches(t *testing.T) {
 	}
 }
 
+// The builder's parallel fill is off on Profile 1, like parallel_evm.
+func TestProfile1RefusesParallelFill(t *testing.T) {
+	const name = "N42_MINER_PARALLEL_FILL"
+	if got := Profile1ForbiddenEnv([]string{name + "=1"}); len(got) != 1 || !strings.HasPrefix(got[0], name+" (") {
+		t.Fatalf("%s=1: forbidden = %q", name, got)
+	}
+	for _, v := range []string{"", "0", "false"} {
+		if got := Profile1ForbiddenEnv([]string{name + "=" + v}); len(got) != 0 {
+			t.Fatalf("%s=%q refused: %q", name, v, got)
+		}
+	}
+}
+
 // The experimental QMDB-only state modes are off on Profile 1, "verify"
 // included; the values that leave them off are accepted.
 func TestProfile1RefusesQMDBStateModes(t *testing.T) {

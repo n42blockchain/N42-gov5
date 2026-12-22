@@ -84,6 +84,9 @@ var profile1EnvMustBeOff = map[string]string{
 	// server would serve them (docs/OPEN_ISSUES.md). The node start refuses a
 	// datadir frozen this way by its accountFrozenAt marker.
 	"N42_STATE_WRITE_QMDB_ONLY": "freezes the plain Account table; a datadir that already ran with it must be rebuilt, unsetting it is not enough",
+	// The builder's Block-STM fill, the same executor parallel_evm switches
+	// on for imports, which the node start refuses on Profile 1.
+	"N42_MINER_PARALLEL_FILL": "experimental: builds blocks with the parallel executor, which Profile 1 does not support",
 	// "verify" is refused too: Profile 1 has one state source.
 	"N42_STATE_READ_QMDB": "experimental: moves every head-state read to the QMDB tree; a datadir that needs it has a frozen Account table and must be rebuilt",
 }
