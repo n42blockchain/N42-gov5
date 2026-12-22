@@ -435,6 +435,11 @@ func (bc *BlockChain) e1PrefetchOne(b *block.Block, n uint64) {
 		}
 		e1LogFetched(b, n, t0, true)
 		bc.e1EarlyPublish(h, r)
+		if bc.e1HasResult(h) {
+			// Stored since the check above: its own Delete may have run
+			// before this publication.
+			bc.e1Early.Delete(h)
+		}
 		return
 	}
 }
