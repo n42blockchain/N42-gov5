@@ -66,12 +66,17 @@ func TestCheckOutFiles(t *testing.T) {
 	if err := os.Symlink(live, filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(filepath.Join(live, "new.json"), filepath.Join(dir, "dangling")); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct {
 		id   uint64
 		path string
 		ok   bool
 	}{
 		{1210, filepath.Join(dir, "g.json"), true},
+		{1210, filepath.Join(dir, "dangling"), false},
+		{1210, dir + "/link/../new.json", false},
 		{1210, "g.json", true},
 		{1210, filepath.Join(live, "g.json"), false},
 		{1210, filepath.Join(dir, "link", "g.json"), false},

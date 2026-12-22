@@ -62,6 +62,9 @@ func checkOutFiles(chainID uint64, files map[string]string) error {
 		}
 		p, err := physicalPath(path)
 		if errors.Is(err, os.ErrNotExist) {
+			if _, lerr := os.Lstat(path); lerr == nil {
+				return fmt.Errorf("--%s: %s is a link to a missing file", name, path)
+			}
 			dir, base := filepath.Split(path)
 			if dir == "" {
 				dir = "."
