@@ -138,6 +138,17 @@ func (s *Service) NotifyLagResultReady(hash types.Hash) {
 // observeCommitted checks that a committed block executes here, notes it as
 // a sync anchor, and asks for a catch-up when it does not execute.
 func (s *Service) observeCommitted(hash types.Hash) {
+	if catchUpSkipAppliedOn && !s.availableHere(hash) && s.blockArriving(hash) {
+		// Still in its availability check here (commit_arriving.go).
+		s.deferCommittedObservation(hash)
+		return
+	}
+	s.observeCommittedNow(hash)
+}
+
+// observeCommittedNow is observeCommitted's check, reporting whether the
+// block is held or applied here.
+func (s *Service) observeCommittedNow(hash types.Hash) bool {
 	available := s.availableHere(hash)
 	applied, number := true, uint64(0)
 	if available {
@@ -156,4 +167,5 @@ func (s *Service) observeCommitted(hash types.Hash) {
 	if !applied {
 		s.requestCommittedCatchUp(hash, number)
 	}
+	return applied
 }
