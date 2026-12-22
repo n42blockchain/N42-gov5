@@ -36,6 +36,7 @@ var profile1RefusalReasons = []struct {
 	{ErrProfile1TimeFuture, "time_future"},
 	{ErrProfile1WithdrawalsRoot, "withdrawals_root"},
 	{ErrProfile1RequestsHash, "requests_hash"},
+	{ErrProfile1ParentBeaconRoot, "parent_beacon_root"},
 	{ErrProfile1BlobGas, "blob_gas"},
 	{ErrProfile1Element22, "element22"},
 	{ErrProfile1GasLimit, "gas_limit"},

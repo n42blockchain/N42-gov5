@@ -77,6 +77,10 @@ var (
 	// deferred field (AM25, A10): the parent's executed EIP-7685 requests
 	// hash, checked against this node's execution of the parent.
 	ErrProfile1RequestsHash = errors.New("profile 1: requestsHash is absent")
+	// ErrProfile1ParentBeaconRoot: parentBeaconRoot is absent (B5: the hash
+	// of the parent's committee evidence, 32 zero bytes for block 1). Its
+	// value is checked in verifyHeaderWithBatch.
+	ErrProfile1ParentBeaconRoot = errors.New("profile 1: ParentBeaconRoot is absent")
 	// ErrProfile1BlobGas: blobGasUsed or excessBlobGas absent or non-zero (B9).
 	ErrProfile1BlobGas = errors.New("profile 1: blob gas fields are not zero")
 	// ErrProfile1Element22: header element 22 (block access list hash) is
@@ -201,6 +205,11 @@ func lookupProfile1Header(chain consensus.ChainHeaderReader, batch map[types.Has
 func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, parent *block.Header, view ViewNumber, qc *QuorumCertificate, batch map[types.Hash]*block.Header) error {
 	if qc == nil {
 		return nil
+	}
+	// The first view is 1: a header without a commit certificate carries no QC
+	// bytes at all (B1), so a certificate for view 0 is never valid.
+	if qc.View == 0 {
+		return fmt.Errorf("%w: a certificate for view 0", ErrProfile1QC)
 	}
 	if qc.View >= view {
 		return fmt.Errorf("%w: QC view %d is not below header view %d", ErrProfile1QC, qc.View, view)
@@ -445,7 +454,7 @@ func checkProfile1Clock(header *block.Header, now time.Time) error {
 	return nil
 }
 
-// checkProfile1Fields applies the fork-field rules B6 (presence), B8
+// checkProfile1Fields applies the fork-field rules B5 and B6 (presence), B8
 // (presence; the value is deferred, AM25), B9 and B12.
 func checkProfile1Fields(header *block.Header) error {
 	switch {
@@ -453,6 +462,8 @@ func checkProfile1Fields(header *block.Header) error {
 		return ErrProfile1WithdrawalsRoot
 	case header.RequestsHash == nil:
 		return ErrProfile1RequestsHash
+	case header.ParentBeaconRoot == nil:
+		return ErrProfile1ParentBeaconRoot
 	case header.BlobGasUsed == nil || header.ExcessBlobGas == nil:
 		return fmt.Errorf("%w: absent", ErrProfile1BlobGas)
 	case *header.BlobGasUsed != 0 || *header.ExcessBlobGas != 0:

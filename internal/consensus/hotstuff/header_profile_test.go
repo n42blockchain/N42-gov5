@@ -309,6 +309,13 @@ func TestProfile1HeaderRefusals(t *testing.T) {
 			h.RequestsHash = nil
 			return f.seal(h)
 		}, ErrProfile1RequestsHash},
+		{"B5 parentBeaconRoot absent", func(h *block.Header) *block.Header {
+			h.ParentBeaconRoot = nil
+			return f.seal(h)
+		}, ErrProfile1ParentBeaconRoot},
+		{"B1 QC for view 0 signed by a quorum", func(h *block.Header) *block.Header {
+			return f.seal(f.child(parent, 3, f.commitQC(0, hs[0].Hash(), []int{0, 1, 2}, true)))
+		}, ErrProfile1QC},
 		{"B9 blobGasUsed 1", func(h *block.Header) *block.Header {
 			one := uint64(1)
 			h.BlobGasUsed = &one
