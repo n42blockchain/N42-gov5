@@ -66,9 +66,17 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
 - A brand-new profile-1 chain does not start by itself. Its validators have no
   vote record, so they abstain, and an abstaining validator sends no view
   report. Start every validator once with `--consensus.vote-floor 0`, which
-  says that its key never signed on this chain. **Remove the flag after the
-  first start.** Never give 0 to a key that may have signed: after a full wipe
-  of the datadir nothing can detect the mistake.
+  says that its key never signed anything on this genesis, not even a Timeout.
+  **Remove the flag after the first start.** Never give 0 to a key that may
+  have signed: after a full wipe of the datadir nothing can detect the mistake.
+- A new chain whose members only waited has signed Timeouts, and its old
+  timeout certificates still verify. To start it again with new datadirs, give
+  all members one common floor above every view that any of them reached or
+  timed out in, or make a new genesis.
+- With one vote store, a Timeout in view 1 leaves no other trace in the
+  datadir, so floor 0 is given once, at the first start, and then removed. For
+  the stronger guarantee on a new chain, set `N42_SEPARATE_VOTE_DB=1` from the
+  first start: then the record has two copies.
 - Without a vote record, a floor is refused when it is not above the highest
   view of the stored blocks. That view is only the least that is known. The
   floor must be above every view the key may have signed. A follower that

@@ -11,7 +11,11 @@
 //
 // A brand-new chain therefore does not start by itself: its members have no
 // record, abstain, and do not answer each other. The operators say that the
-// keys never signed by starting every validator with --consensus.vote-floor 0.
+// keys never signed anything on this genesis, not even a Timeout, by starting
+// every validator with --consensus.vote-floor 0. A chain whose members only
+// waited has signed Timeouts: its old timeout certificates still verify. With
+// new datadirs such a chain needs one common floor on all members, above every
+// view that any of them reached or timed out in, or a new genesis.
 
 package hotstuff
 
@@ -153,7 +157,7 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
 		"detail", "Timeouts only, no votes, no proposals, no view reports, until 2f+1 other members' signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)",
-		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that may have signed on this chain")
+		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that signed anything on this genesis, not even a Timeout; new datadirs then need one common floor on all members, above every view that any of them reached or timed out in, or a new genesis")
 }
 
 // RestoreVoteFloor reinstates a journalled floor (AM43): an established
