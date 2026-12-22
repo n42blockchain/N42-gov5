@@ -206,6 +206,25 @@ func DropEntryCertificates(tx kv.RwTx, tc, jc, qc bool) error {
 	return writeConsensusState(tx, st)
 }
 
+// RaiseJournalledVoteFloor raises the AM43 vote floor of the record on disk
+// to floor, which ends a journalled abstention, and leaves every other field
+// as it is. It never lowers the floor: a record already at or above floor is
+// not written. A missing record is an error, since the caller recovered one.
+func RaiseJournalledVoteFloor(tx kv.RwTx, floor ViewNumber) error {
+	st, err := LoadConsensusState(tx)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return fmt.Errorf("raise vote floor to %d: no hotstuff state record", floor)
+	}
+	if floor <= st.VoteFloor {
+		return nil
+	}
+	st.VoteFloor, st.VoteFloorPending = floor, false
+	return writeConsensusState(tx, st)
+}
+
 // writeConsensusState encodes state and writes it as is, without the merge.
 func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	lockedQCBytes, err := encodeQC(&state.LockedQC)
