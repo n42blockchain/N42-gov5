@@ -22,8 +22,10 @@
 package internal
 
 import (
+	"errors"
 	"fmt"
 
+	"github.com/n42blockchain/N42/common/block"
 	prometheus "github.com/n42blockchain/N42/common/metrics"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
@@ -44,7 +46,7 @@ var metricCommitConflict = prometheus.GetOrCreateCounter("chain_commit_conflict_
 // committed head. skip is true when the commit must not rewrite anything but
 // is not a conflict (a late commit of a committed block whose canonical row is
 // missing). err is a *consensus.ConflictingCommitError on a conflict.
-func commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint64) (skip bool, err error) {
+func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint64) (skip bool, err error) {
 	if synclegacy.CommitRewrite.On() {
 		return false, nil
 	}
@@ -91,7 +93,7 @@ func commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint
 			return false, conflict(number, existing, hash)
 		}
 		// No canonical row: compare against the committed head's ancestor.
-		anc, ok := headerAncestorAt(tx, floorHash, floorNum, number)
+		anc, ok := headerAncestorAt(tx, nil, floorHash, floorNum, number)
 		if !ok {
 			return true, fmt.Errorf("commit-to-canonical: %d/%x is below the committed head %d and its canonical row is missing; refusing to rewrite",
 				number, hash[:8], floorNum)
@@ -107,7 +109,7 @@ func commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint
 		if number-floorNum > maxCommitFloorWalk {
 			return false, nil
 		}
-		anc, ok := headerAncestorAt(tx, parent, number-1, floorNum)
+		anc, ok := headerAncestorAt(tx, bc.strayHeader, parent, number-1, floorNum)
 		if !ok {
 			return false, nil // ancestry not local: undecided, later guards apply
 		}
@@ -118,15 +120,80 @@ func commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint
 	}
 }
 
-// headerAncestorAt walks stored headers from (hash, number) down to height
-// target and returns the hash there.
-func headerAncestorAt(tx kv.Getter, hash types.Hash, number, target uint64) (types.Hash, bool) {
+// maxStrayHeaders bounds the headers kept of blocks this node did not import.
+const maxStrayHeaders = maxCommitFloorWalk
+
+// noteStrayHeaders keeps the headers of blocks that were refused or wait for
+// their parent. They are never stored, so without them the ancestry of a
+// CommitQC on another branch could never be decided. A walk starts at a
+// certified hash and follows parent hashes, so their origin does not matter.
+func (bc *BlockChain) noteStrayHeaders(blocks ...block.IBlock) {
+	if bc.strayHeaders == nil {
+		return
+	}
+	for _, b := range blocks {
+		if h, ok := b.Header().(*block.Header); ok && h.Number != nil {
+			bc.strayHeaders.Add(b.Hash(), h)
+		}
+	}
+}
+
+func (bc *BlockChain) strayHeader(hash types.Hash) *block.Header {
+	if bc.strayHeaders == nil {
+		return nil
+	}
+	h, _ := bc.strayHeaders.Get(hash)
+	return h
+}
+
+// CommitLineage places a block named by a verified CommitQC without changing
+// anything: onChain when it is on the committed chain, a
+// *consensus.ConflictingCommitError when it does not extend it, neither while
+// its ancestry is not known here or it is not committed here yet.
+func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
+	err = bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+		hdr := bc.strayHeader(hash)
+		if n := rawdb.ReadHeaderNumber(tx, hash); n != nil {
+			if h := rawdb.ReadHeader(tx, hash, *n); h != nil {
+				hdr = h
+			}
+		}
+		if hdr == nil {
+			return nil
+		}
+		num := hdr.Number.Uint64()
+		if _, cerr := bc.commitConflictsWithFloor(tx, hash, hdr.ParentHash, num); cerr != nil {
+			var ce *consensus.ConflictingCommitError
+			if errors.As(cerr, &ce) {
+				return cerr
+			}
+			return nil // the canonical row is missing: not known
+		}
+		floor := rawdb.ReadHotStuffCommittedHead(tx)
+		if fn := rawdb.ReadHeaderNumber(tx, floor); fn == nil || num > *fn {
+			return nil
+		}
+		c, rerr := rawdb.ReadCanonicalHash(tx, num)
+		onChain = rerr == nil && c == hash
+		return rerr
+	})
+	return onChain, err
+}
+
+// headerAncestorAt walks stored headers, and those stray returns when it is
+// set, from (hash, number) down to height target and returns the hash there.
+func headerAncestorAt(tx kv.Getter, stray func(types.Hash) *block.Header, hash types.Hash, number, target uint64) (types.Hash, bool) {
 	if target > number || number-target > maxCommitFloorWalk {
 		return types.Hash{}, false
 	}
 	cur := hash
 	for n := number; n > target; n-- {
 		hdr := rawdb.ReadHeader(tx, cur, n)
+		if hdr == nil && stray != nil {
+			if h := stray(cur); h != nil && h.Number.Uint64() == n {
+				hdr = h
+			}
+		}
 		if hdr == nil {
 			return types.Hash{}, false
 		}

@@ -108,7 +108,7 @@ func (bc *BlockChain) InsertChainCatchUp(chain []block.IBlock) (int, error) {
 		bc.futureQueuePassive = true
 		defer func() { bc.futureQueuePassive = false }()
 	}
-	return bc.insertChain(chain, true)
+	return bc.insertChainNoted(chain, true)
 }
 
 // futureInsertGate holds future-queued blocks the sync importer owns. The

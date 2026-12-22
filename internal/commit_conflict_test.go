@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -163,5 +164,81 @@ func TestConflictingCommitLegacyRewrites(t *testing.T) {
 	v := f.view(t)
 	if v.marker != f.b.Hash() || v.rows[9] != f.b.Hash() || v.rows[10] != (types.Hash{}) {
 		t.Fatalf("legacy path did not rewrite and truncate: %+v", v)
+	}
+}
+
+// A CommitQC names a block of another branch that this node refused, so its
+// blocks were never stored. Their headers are kept: the branch is found to
+// leave the committed chain, and the commit halts instead of waiting for ever.
+func TestCommitOnARefusedBranchIsAConflict(t *testing.T) {
+	f := newConflictFixture(t)
+	f.bc.strayHeaders, _ = lru.New[types.Hash, *block.Header](maxStrayHeaders)
+	if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	c9 := conflictBlock(9, f.p.Hash(), 0xc9)
+	c10 := conflictBlock(10, c9.Hash(), 0xca)
+	c11 := conflictBlock(11, c10.Hash(), 0xcb)
+	lineage := func(b *block.Block) (bool, error) {
+		t.Helper()
+		on, err := f.bc.CommitLineage(b.Hash())
+		var ce *consensus.ConflictingCommitError
+		if err != nil && !errors.As(err, &ce) {
+			t.Fatal(err)
+		}
+		return on, err
+	}
+	before := f.view(t)
+
+	// Nothing known, then a gap in the ancestry: undecided.
+	if on, err := lineage(c11); on || err != nil {
+		t.Fatalf("unknown block: on chain %v, err %v", on, err)
+	}
+	f.bc.noteStrayHeaders(c11, c9)
+	if on, err := lineage(c11); on || err != nil {
+		t.Fatalf("block with a gap below it: on chain %v, err %v", on, err)
+	}
+	if err := f.bc.CommitToCanonical(c11.Hash()); err == nil || errors.Is(err, consensus.ErrConflictingCommit) {
+		t.Fatalf("undecided commit err = %v, want a plain refusal", err)
+	}
+
+	f.bc.noteStrayHeaders(c10)
+	_, err := lineage(c11)
+	var ce *consensus.ConflictingCommitError
+	if !errors.As(err, &ce) || ce.Height != 9 || ce.Committed != f.a.Hash() || ce.Incoming != c9.Hash() || ce.TargetNumber != 11 {
+		t.Fatalf("lineage err = %v, want a conflict at height 9", err)
+	}
+	if err := f.bc.CommitToCanonical(c11.Hash()); !errors.Is(err, consensus.ErrConflictingCommit) {
+		t.Fatalf("commit err = %v, want a conflict", err)
+	}
+	requireSameCanon(t, before, f.view(t))
+
+	// The own chain: committed blocks are on it, an uncommitted child is not yet.
+	for _, tc := range []struct {
+		b  *block.Block
+		on bool
+	}{{f.p, true}, {f.a, true}, {f.a1, false}} {
+		if on, err := lineage(tc.b); on != tc.on || err != nil {
+			t.Fatalf("block %d: on chain %v, err %v, want %v", tc.b.Number64().Uint64(), on, err, tc.on)
+		}
+	}
+}
+
+// Both ways a refused or parentless block reaches this node keep its header.
+func TestStrayHeadersAreKeptAndBounded(t *testing.T) {
+	bc := &BlockChain{}
+	bc.noteStrayHeaders(conflictBlock(1, types.Hash{}, 1)) // no cache: no-op
+	bc.strayHeaders, _ = lru.New[types.Hash, *block.Header](2)
+	bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
+	b := conflictBlock(7, types.Hash{0x07}, 7)
+	if err := bc.AddFutureBlock(b); err != nil {
+		t.Fatal(err)
+	}
+	if h := bc.strayHeader(b.Hash()); h == nil || h.ParentHash != b.ParentHash() {
+		t.Fatal("the header of a future block was not kept")
+	}
+	bc.noteStrayHeaders(conflictBlock(8, types.Hash{}, 8), conflictBlock(9, types.Hash{}, 9))
+	if bc.strayHeaders.Len() != 2 || bc.strayHeader(b.Hash()) != nil {
+		t.Fatal("the kept headers are not bounded")
 	}
 }

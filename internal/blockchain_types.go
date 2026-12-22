@@ -298,14 +298,15 @@ type BlockChain struct {
 	futureAuth futureAuthority
 	// futureGate: optional sync-mode hold on future-queue retries
 	// (SetFutureInsertGate, sync S5 Range handover).
-	futureGate         futureInsertGate
+	futureGate futureInsertGate
 	// futureHook (AM42) is told about each block the future queue inserted,
 	// so the sync layer can notify consensus and run the profile-1 check.
-	futureHook atomic.Pointer[func(block.IBlock)]
+	futureHook         atomic.Pointer[func(block.IBlock)]
 	futureQueuePassive bool
 
 	procInterrupt int32
 	futureBlocks  *lru.Cache[types.Hash, *block.Block]
+	strayHeaders  *lru.Cache[types.Hash, *block.Header] // headers of refused or parentless blocks (commit_conflict.go)
 	receiptCache  *receiptsCache
 	blockCache    *blockLRU
 	// executedHints: under deferred execution, the result the leader's build
