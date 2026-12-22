@@ -221,6 +221,9 @@ func printRecord(r record) {
 	fmt.Printf("  highestTimeout=%d  sealReserved=%s\n",
 		s.HighestTimeoutView, voteString(s.SealReservedView, s.SealReservedHash[:6]))
 	fmt.Printf("  voteFloor=%d\n", s.VoteFloor)
+	if s.VoteFloorPending {
+		fmt.Println("  voteFloorPending=true: not a vote journal, the views above do not show what the key signed; start with a vote floor above every view it signed")
+	}
 	// A vote behind the lock is the shape a regressed write leaves behind: the
 	// node would consider itself free to vote again in a view it already
 	// committed to.
