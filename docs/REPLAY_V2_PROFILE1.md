@@ -83,7 +83,8 @@ The stats JSON key `p1Diag` holds the outcome diagnostics:
 `replay-p1-genesis --chain-id <id>` makes a genesis with another chain id, for
 tests that need the real state size but not the live keys. It needs its own
 pool seed, validator and funder key files, and refuses files from the
-`.n42-secrets` directory; chain 94 in turn takes key files from there only.
+`.n42-secrets` directory; chain 94 in turn takes key files from there only. The
+check goes by path: it does not recognise a copy of a live key elsewhere.
 The replay takes the id from the genesis. Source transactions keep their
 chain-94 signatures and execute with the stored sender, so the result starts
 from a datadir or a bundle but cannot be re-imported block by block. Nearly
@@ -406,6 +407,8 @@ Archive tools on a witness-free DB. `n42-ancient` and `n42-ancient-seal` read
 - `n42-ancient ls`, `fetch` and `prune` do not read chaindata.
 
 ## Commands
+
+`<secrets>` is a directory under `.n42-secrets`: chain 94 takes keys from there only.
 
 ```bash
 # genesis (secret inputs, secret output)
