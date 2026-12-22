@@ -633,7 +633,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	// the parent's post-state. Keep it instead of peeling and re-reading
 	// the same entries from disk (persistWait + reload, ~450 ms a block on
 	// the leader at 163k). Anything else falls through to the reload.
-	if minerAdoptAppends && len(bc.minerPendingUndo) == 0 && rc.HasUnwrittenBuild() &&
+	if minerAdoptAppends && len(bc.minerPendingUndo) == 0 && !bc.minerIndexBad.Load() && rc.HasUnwrittenBuild() &&
 		parentRoot != (types.Hash{}) && rc.Root() == parentRoot && bc.qmdbRootComputer != nil {
 		// The tree IS the parent's post-state. Whatever the live tree has
 		// written of it is adopted (dropped from the undo bookkeeping); what
@@ -661,6 +661,10 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 		}
 	}
 	bc.applyMinerRewindsLocked(rc, tx)
+	if bc.minerIndexBad.Swap(false) {
+		log.Warn("miner speculative tree: the last own block was refused for its root; rebuilding the index")
+		rc.VoidIndexTrust()
+	}
 	if err := rc.ReloadForBuild(tx); err != nil {
 		log.Warn("miner QMDB speculative reload failed; build abandoned", "err", err)
 		return nil, err
