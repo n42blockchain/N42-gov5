@@ -1739,3 +1739,10 @@ N42_TXINDEX_TAIL=1; the tier is off by default.
   production or admission slows down instead of the tail growing. The cap must
   not stall import of blocks that are already committed. A metric or log line
   for the tail size belongs with it.
+
+## n42-drop-witness refuses when the datadir path contains "n42" (2026-12-22)
+
+The script looks for running nodes with `grep n42 | grep -F -- <datadir>` over the process list. When the path itself contains "n42"
+(any path under /home/n42), the script's own grep matches and it exits 2. Safe direction (it refuses too much). `TestScriptRequiresMarker`
+fails for the same reason when GOTMPDIR is under such a path; it passes with a neutral one. Fix: match the process's executable, not
+its command line.
