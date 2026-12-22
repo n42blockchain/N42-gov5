@@ -3178,7 +3178,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 			}
 		}
 	}
-	if s.operatorVoteFloor != nil && (noJournal || abstentionOnly(state)) {
+	if s.operatorVoteFloor != nil && (noJournal || state.VoteFloorPending) {
 		if err := s.checkFloorAboveStoredBlocks(*s.operatorVoteFloor); err != nil {
 			log.Error("hotstuff: operator vote floor refused", "err", err)
 			return err

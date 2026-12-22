@@ -27,14 +27,6 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-// abstentionOnly reports whether a record holds an abstention and no vote: the
-// member started without its vote record, or on a replay output. A record with
-// a vote is a vote record, even when an older binary left the abstention mark
-// in it (floor 0 did not clear it on disk).
-func abstentionOnly(st *ConsensusState) bool {
-	return st.VoteFloorPending && st.LastVotedView == 0 && st.LastCommitVotedView == 0
-}
-
 // endJournalledAbstention makes the operator's floor, 0 included, durable
 // before anything is signed under it. Both stores are written without the
 // record merge, which would keep the abstention while the floor is 0. After a
@@ -115,8 +107,10 @@ func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error)
 }
 
 // checkFloorAboveStoredBlocks refuses an operator floor that the chain
-// database contradicts. It is for a member without a vote record (none on
-// disk, or only an abstention): blocks above genesis show that the chain has
+// database contradicts. It is for a member without a complete vote record: none
+// on disk, or one marked as abstaining. Votes in a marked record do not make it
+// complete: an older binary kept the mark when it was given floor 0 and then
+// voted, and what the key signed before is still unknown. Blocks above genesis show that the chain has
 // run, so the key may have signed up to their views at least. A datadir that
 // was wiped completely holds no such evidence and passes.
 func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
@@ -135,10 +129,10 @@ func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 		return nil
 	}
 	if view == 0 {
-		return fmt.Errorf("consensus.vote-floor 0 refused: this datadir has no vote record, but it holds blocks, and they carry no view; " +
+		return fmt.Errorf("consensus.vote-floor 0 refused: this datadir has no complete vote record, but it holds blocks, and they carry no view; " +
 			"give a floor above EVERY view this key may have signed (at least 1)")
 	}
-	return fmt.Errorf("consensus.vote-floor %d refused: this datadir has no vote record, but it holds blocks up to view %d; "+
+	return fmt.Errorf("consensus.vote-floor %d refused: this datadir has no complete vote record, but it holds blocks up to view %d; "+
 		"give a floor above EVERY view this key may have signed (view %d is only the least that is known, the key may have signed later ones)",
 		floor, view, view)
 }

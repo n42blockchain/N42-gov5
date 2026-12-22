@@ -219,17 +219,21 @@ func TestFloorZeroOverBlocksWithoutAView(t *testing.T) {
 }
 
 // TestFloorZeroWithVotesUnderAnOldAbstention: an older binary kept the
-// abstention mark on disk when the operator gave floor 0, and then voted. That
-// is a vote record: 0 is accepted again, and now it clears the mark.
+// abstention mark on disk when the operator gave floor 0, and then voted. What
+// the key signed before that is still unknown, so 0 is refused; a floor above
+// the blocks starts and clears the mark.
 func TestFloorZeroWithVotesUnderAnOldAbstention(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
 	restartSaveJournal(t, base, floorSeed(t, setup, 0, true)) // votes in view 10
 	storeHeader(t, base, 30, 40, 1)
-	if _, err := floorStartErr(t, setup, base, 0); err != nil {
+	if _, err := floorStartErr(t, setup, base, 0); err == nil || !strings.Contains(err.Error(), "no complete vote record") {
+		t.Fatalf("floor 0 over a marked record: %v", err)
+	}
+	if _, err := floorStartErr(t, setup, base, 41); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(floorRaw(t, base.db), journalRaw(t, floorSeed(t, setup, 0, false))) {
-		t.Fatal("more than the abstention mark changed")
+	if !bytes.Equal(floorRaw(t, base.db), journalRaw(t, floorSeed(t, setup, 41, false))) {
+		t.Fatal("more than the floor and the mark changed")
 	}
 }

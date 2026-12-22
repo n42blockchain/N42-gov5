@@ -4,7 +4,7 @@
 // V14-1 with S = max(vote record, vote floor): a member answers no view
 // request while its key may have signed in a view its certificates do not
 // cover. testdata/v14_lost_records.json is the cross-client vector file
-// "n42-v14-lost-records-1" (sha256 2219c0e4dd5cc690f92cb1e04c36f420bbb7f6f5139a505c06ee979d1f28a323).
+// "n42-v14-lost-records-2" (sha256 76c17ad51f12a309fd4e17f765584b3169a2b70e37cc49aa3d06f85c04bc94dc).
 
 package hotstuff
 
@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,13 @@ type lostStep struct {
 	Votes         bool       `json:"votes"`
 	LosesRecord   bool       `json:"loses_record"`
 	OperatorFloor ViewNumber `json:"operator_floor"`
+	RestartsWith  *struct {
+		View  ViewNumber `json:"view"`
+		Voted ViewNumber `json:"voted"`
+		Lock  ViewNumber `json:"lock"`
+	} `json:"restarts_with"`
+	IsAsked bool        `json:"is_asked"`
+	Answer  *lostAnswer `json:"answer"`
 
 	Asks           *int                   `json:"asks"`
 	Answers        map[string]*lostAnswer `json:"answers"`
@@ -127,11 +135,35 @@ func (n *lostNet) offer(i int, name string) bool {
 	return p1Votes(ch, MsgVote) == 1
 }
 
+// answer is member i's verified report to asker, nil for silence.
+func (n *lostNet) answer(i, asker int, serve func(types.Hash) ([]byte, error)) *lostAnswer {
+	n.t.Helper()
+	nonce := types.Hash{0x77}
+	body, err := serve(nonce)
+	if err != nil {
+		if !errors.Is(err, ErrViewReportWithheld) {
+			n.t.Fatalf("member %d: %v", i, err)
+		}
+		return nil
+	}
+	rep, err := VerifyViewReport(body, nonce, ValidatorIndex(asker), p1TestIdentity, n.setup.vs, n.engines[asker].EnterRule())
+	if err != nil {
+		n.t.Fatalf("report of member %d: %v", i, err)
+	}
+	a := &lostAnswer{VM: rep.VM, Cert: "TC", View: rep.CertView, Enter: rep.Enter}
+	switch {
+	case rep.CertView == 0:
+		a.Cert = "genesis QC"
+	case rep.Kind == ViewReportKindQCVote:
+		a.Cert = "PrepareQC"
+	}
+	return a
+}
+
 // ask returns the verified answer of every other member and the floor member
 // asker gets from complete rounds (nil: none completes).
 func (n *lostNet) ask(asker int, forged map[int][]byte) (map[string]*lostAnswer, *ViewNumber) {
 	n.t.Helper()
-	rule, nonce := n.engines[asker].EnterRule(), types.Hash{0x77}
 	got, net := map[string]*lostAnswer{}, newV14Net(fmt.Sprintf("p%d", asker))
 	for i, e := range n.engines {
 		if i == asker {
@@ -142,23 +174,7 @@ func (n *lostNet) ask(asker int, forged map[int][]byte) (map[string]*lostAnswer,
 			serve = func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil }
 		}
 		net.addServer(fmt.Sprintf("p%d", i), serve)
-		got[fmt.Sprint(i)] = nil
-		body, err := serve(nonce)
-		if err != nil {
-			if !errors.Is(err, ErrViewReportWithheld) {
-				n.t.Fatalf("member %d: %v", i, err)
-			}
-			continue
-		}
-		rep, err := VerifyViewReport(body, nonce, ValidatorIndex(asker), p1TestIdentity, n.setup.vs, rule)
-		if err != nil {
-			n.t.Fatalf("report of member %d: %v", i, err)
-		}
-		a := &lostAnswer{VM: rep.VM, Cert: "TC", View: rep.CertView, Enter: rep.Enter}
-		if rep.CertView == 0 {
-			a.Cert = "genesis QC"
-		}
-		got[fmt.Sprint(i)] = a
+		got[fmt.Sprint(i)] = n.answer(i, asker, serve)
 	}
 	v14Collect(n.t, n.engines[asker], net, v14Cfg(), 300*time.Millisecond)
 	if floor, pending := n.engines[asker].VoteFloor(); !pending {
@@ -208,11 +224,15 @@ func TestV14LostRecordVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-1" || len(file.Vectors) != 2 {
+	if file.Schema != "n42-v14-lost-records-2" || len(file.Vectors) != 3 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	for _, withRule := range []bool{true, false} {
 		for _, v := range file.Vectors {
+			control := slices.ContainsFunc(v.Steps, func(s lostStep) bool { return s.WithoutTheRule != nil })
+			if !withRule && !control {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/rule=%v", v.Name, withRule), func(t *testing.T) {
 				n, controls := newLostNet(t), 0
 				for k, s := range v.Steps {
@@ -252,6 +272,17 @@ func TestV14LostRecordVectors(t *testing.T) {
 					}
 					i := *s.Member
 					switch {
+					case s.RestartsWith != nil:
+						if s.RestartsWith.Lock != 8 {
+							t.Fatalf("step %d: lock %d, only QC(8) is known", k, s.RestartsWith.Lock)
+						}
+						e := n.fresh(i)
+						e.RestoreState(s.RestartsWith.View, n.qc8, GenesisQC(), 0)
+						e.RestoreVoteCommitments(s.RestartsWith.Voted, n.blocks["P"], 0, types.Hash{})
+					case s.IsAsked:
+						if got := n.answer(i, (i+1)%4, n.engines[i].BuildViewReport); got.String() != s.Answer.String() {
+							t.Errorf("step %d: member %d answers %v, want %v", k, i, got, s.Answer)
+						}
 					case s.LosesRecord:
 						n.fresh(i).StartNoJournalAbstain()
 					case s.OperatorFloor > 0:
