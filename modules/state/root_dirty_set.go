@@ -11,6 +11,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // The root computation's dirty set on the import path (docs/QS_MULTI_MILLION_DESIGN.md P4b).
@@ -194,7 +195,7 @@ func (s *IntraBlockState) detachedCredit(addr types.Address, seeded *AccountPref
 	if a.CodeHash == (types.Hash{}) {
 		a.CodeHash = emptyCodeHashH
 	}
-	a.Balance.Add(&a.Balance, &bi.increase)
+	u256.SatAdd(&a.Balance, &a.Balance, &bi.increase)
 	return a
 }
 

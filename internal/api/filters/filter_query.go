@@ -150,5 +150,7 @@ func decodeTopic(s string) (avmcommon.Hash, error) {
 	if err == nil && len(b) != avmcommon.HashLength {
 		err = fmt.Errorf("hex has invalid length %d after decoding; expected %d for topic", len(b), avmcommon.HashLength)
 	}
+	// A copy: avmcommon.BytesToHash used to hash its input (sha3-256), which
+	// turned every requested topic into a value no log carries.
 	return avmcommon.BytesToHash(b), err
 }

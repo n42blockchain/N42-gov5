@@ -142,7 +142,7 @@ func TestLagWriterEarlyPrepSameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "early preparation")
+			requireSameDumps(t, want, got, "early preparation")
 		})
 	}
 }

@@ -69,10 +69,19 @@ func (h *chaosHarness) drainAll() [][]EngineOutput {
 // markBlockImported models successful execution-layer propagation independently
 // from consensus-message routing. Import-gated validators may vote only after
 // receiving this evidence.
+// The block is built on the highest LockedQC block in the cluster (the
+// next proposal's JustifyQC block), reported as its parent: the extends
+// rule fails closed without one.
 func (h *chaosHarness) markBlockImported(blockHash types.Hash) {
 	h.t.Helper()
+	var parent QuorumCertificate
+	for _, engine := range h.engines {
+		if lq := engine.LockedQC(); lq.View >= parent.View {
+			parent = lq
+		}
+	}
 	for i, engine := range h.engines {
-		if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash}); err != nil {
+		if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blockHash, ParentHash: parent.BlockHash}); err != nil {
 			h.t.Fatalf("node %d import block %s: %v", i, blockHash, err)
 		}
 	}
@@ -1033,6 +1042,14 @@ func TestChaos7Node_50RoundContinuousBlockProduction(t *testing.T) {
 func TestFPlusOneFutureTimeoutsWithNonGenesisHighQC(t *testing.T) {
 	setup := newTestSetup(t, 7) // f=2, threshold=3
 	engine, _ := newTestEngine(t, setup, 0)
+	// AM48 1.2: a high QC above the view enters qc.view + 1 on its own, so
+	// the receiver sits above the QC for the join to be what moves it.
+	engine.mu.Lock()
+	if err := engine.advanceToView(4); err != nil {
+		engine.mu.Unlock()
+		t.Fatal(err)
+	}
+	engine.mu.Unlock()
 	startView := engine.CurrentView()
 
 	// A genuine QC at view 2 (non-genesis) that all timeouts piggyback.

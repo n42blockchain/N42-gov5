@@ -56,6 +56,11 @@ var (
 	// startup before workers spawn — plain bool, no atomic needed.
 	EVMHotMetricsEnabled = true
 
+	// EVMFusedViewHashMismatch counts contracts whose code hash did not match
+	// keccak256 of their code when the fused execution view was first built.
+	// Any increment is a bug upstream of the interpreter.
+	EVMFusedViewHashMismatch = prometheus.GetOrCreateCounter("n42_evm_fused_view_hash_mismatch_total", true)
+
 	// State metrics
 	StateAccountReads   = prometheus.GetOrCreateCounter("n42_state_account_reads_total", true)
 	StateStorageReads   = prometheus.GetOrCreateCounter("n42_state_storage_reads_total", true)

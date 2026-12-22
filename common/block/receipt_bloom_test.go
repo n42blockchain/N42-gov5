@@ -19,6 +19,7 @@ type inlineBloomReceipt struct {
 	PostState         []byte `json:"root"`
 	Status            uint64 `json:"status"`
 	CumulativeGasUsed uint64 `json:"cumulativeGasUsed" gencodec:"required"`
+	Bloom             Bloom  `json:"logsBloom" gencodec:"required"`
 	Logs              []*Log `json:"logs"              gencodec:"required"`
 
 	TxHash          types.Hash    `json:"transactionHash" gencodec:"required"`
@@ -28,8 +29,6 @@ type inlineBloomReceipt struct {
 	BlockHash        types.Hash   `json:"blockHash,omitempty"`
 	BlockNumber      *uint256.Int `json:"blockNumber,omitempty"`
 	TransactionIndex uint         `json:"transactionIndex"`
-
-	Bloom Bloom `json:"logsBloom" gencodec:"required"`
 }
 
 func bloomTestReceipts() []*Receipt {

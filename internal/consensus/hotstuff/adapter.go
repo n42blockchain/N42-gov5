@@ -14,6 +14,7 @@ package hotstuff
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -107,8 +108,15 @@ type HotStuff struct {
 	signer    types.Address
 	lock      sync.RWMutex
 
+	// dataDir is the node's datadir, where the AM50 failure marker lives
+	// (am50_marker.go). Empty: no marker is checked or written.
+	dataDir string
+
 	// Caches
 	signatures *lru.ARCCache
+	// p1QCs holds profile-1 header CommitQC signatures already verified
+	// (header_prewarm.go); nil disables it.
+	p1QCs *lru.ARCCache
 
 	// Core consensus engine (nil until Start() is called with validator set)
 	engine       *ConsensusEngine
@@ -126,15 +134,29 @@ type HotStuff struct {
 	committeePool CommitteePool
 	ceReader      CEReader
 
-	// committedChain is the node's own committed chain, handed to the
-	// engine's vote floor (committed_floor.go). Kept here so an engine
-	// created after SetCommittedChain still receives it.
+	// committedChain is this node's committed chain for the engine's
+	// committed-head vote rule (committed_head_rule.go); kept here so an
+	// engine built after SetCommittedChain still receives it.
 	committedChain CommittedChainReader
+
+	// Profile 1 (header_profile.go): the fixed genesis validator set and the
+	// chain-bound H2-v4 identity the header QCs are checked against.
+	p1Validators profile1Validators
+	p1Identity   *H2V4ChainIdentity
+	// p1GenesisTime is the genesis timestamp G of the profile-1 slot grid
+	// (A17, AM27), resolved once from the stored genesis.
+	p1GenesisTime    uint64
+	p1GenesisTimeSet bool
+	// p1Stamps keeps the timestamp the leader stamped per (view, parent), so a
+	// rebuild for the same view and parent yields the identical header (F6).
+	p1Stamps profile1Stamps
+	// now is the clock of the profile-1 timestamp stamp (tests override it).
+	now func() time.Time
 }
 
-// SetCommittedChain exposes this node's committed chain to the consensus
-// engine: no vote and no local commit may conflict with the committed block
-// it reports. Call before the service starts. Nil disables the floor.
+// SetCommittedChain hands the engine this node's committed chain: no
+// block-endorsing signature may conflict with its committed head. Call
+// before the service starts. Nil disables the rule.
 func (h *HotStuff) SetCommittedChain(r CommittedChainReader) {
 	h.lock.Lock()
 	defer h.lock.Unlock()
@@ -168,6 +190,7 @@ func New(config *params.HotStuffConfig, chainConfig *params.ChainConfig) *HotStu
 	// NewARC only fails for invalid capacities. This adapter uses a fixed
 	// positive constant, so there is no meaningful runtime recovery path here.
 	signatures, _ := lru.NewARC(inmemorySignatures)
+	p1QCs, _ := lru.NewARC(inmemoryP1QCs)
 
 	conf := config
 	if conf == nil {
@@ -183,6 +206,7 @@ func New(config *params.HotStuffConfig, chainConfig *params.ChainConfig) *HotStu
 		ctx:         ctx,
 		cancel:      cancel,
 		signatures:  signatures,
+		p1QCs:       p1QCs,
 		outputCh:    make(chan EngineOutput, 1024),
 	}
 }
@@ -196,11 +220,26 @@ func (h *HotStuff) Authorize(signer types.Address, secretKey blscommon.SecretKey
 }
 
 // SignerKey returns the authorized validator address and BLS key (zero and
-// nil before Authorize). Frame sender attestations (P8b) are signed with it.
+// nil before Authorize). Frame sender attestations are signed with it.
 func (h *HotStuff) SignerKey() (types.Address, blscommon.SecretKey) {
 	h.lock.RLock()
 	defer h.lock.RUnlock()
 	return h.signer, h.secretKey
+}
+
+// SetDataDir records the node's datadir, where the AM50 failure marker is
+// checked (InitEngine, Service.Start) and written. Call before InitEngine.
+func (h *HotStuff) SetDataDir(dir string) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	h.dataDir = dir
+}
+
+// DataDir returns the datadir set by SetDataDir.
+func (h *HotStuff) DataDir() string {
+	h.lock.RLock()
+	defer h.lock.RUnlock()
+	return h.dataDir
 }
 
 // InitEngine initializes the core consensus engine with the given validator set.
@@ -209,11 +248,21 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	h.lock.Lock()
 	defer h.lock.Unlock()
 
+	// AM50 design lesson 1: a datadir holding the failure marker builds no
+	// engine.
+	if err := CheckRestoreFailureMarker(h.dataDir); err != nil {
+		return err
+	}
 	if h.secretKey == nil {
 		return errors.New("hotstuff: secret key not set, call Authorize first")
 	}
 
 	vs := NewValidatorSet(validators, faultTolerance)
+	if h.chainConfig.IsProfile1() {
+		if err := checkProfile1FaultTolerance(vs); err != nil {
+			return fmt.Errorf("hotstuff: %w", err)
+		}
+	}
 	myIndex := vs.FindByAddress(h.signer)
 	// A signer absent from the genesis set is NOT a fatal error: it starts as a
 	// pending observer that syncs and processes consensus messages (so its view
@@ -248,43 +297,50 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 	} else {
 		h.epochManager = NewEpochManager(vs)
 	}
+	if h.chainConfig.IsProfile1() {
+		// Profile 1 runs on the genesis validator set (standard AM5).
+		h.epochManager.SetFixedSet()
+	}
 	engineIndex := NonMemberIndex
 	if !observer {
 		engineIndex = ValidatorIndex(myIndex)
+	}
+	baseTimeout, maxTimeout := h.config.BaseTimeout, h.config.MaxTimeout
+	if h.chainConfig.IsProfile1() {
+		baseTimeout, maxTimeout = h.chainConfig.HotStuffTimeoutsMs()
+		// The AM45 item 5 start record is logged by Service.Start once the
+		// AM46 anchor is wired (wireProfile1ViewTimer).
 	}
 	h.engine = NewConsensusEngineWithEpochManager(
 		engineIndex,
 		h.secretKey,
 		h.epochManager,
-		h.config.BaseTimeout,
-		h.config.MaxTimeout,
+		baseTimeout,
+		maxTimeout,
 		h.outputCh,
 	)
-	// The chainspec's tenure when it sets one; otherwise the process-wide
-	// N42_HOTSTUFF_LEADER_TENURE (default 1), which the qs fleet's
-	// benchmark runs set on every validator.
-	if h.config.LeaderTenure > 0 {
-		h.engine.leaderTenure = h.config.LeaderTenure
-	} else {
-		h.engine.leaderTenure = LeaderTenure()
+	h.engine.leaderTenure = max(h.config.LeaderTenure, 1)
+	if on, from := rotateOnTimeoutFor(h.chainConfig, h.config); on {
+		h.engine.SetRotateOnTimeout(true, from)
+		log.Info("HotStuff rotate-on-timeout ENABLED", "fromTCView", from, "tenure", h.engine.leaderTenure)
 	}
 	// Record own address so the engine can find itself in a new set at an epoch
 	// boundary even while an observer (myIndex==NonMemberIndex can't index the set).
 	h.engine.SetSelfAddress(h.signer)
+	if h.chainConfig.IsProfile1() {
+		// Profile-1 vote gates and certificate strictness (A13, A14, E13).
+		h.engine.SetProfile1(vs)
+	}
 	if observer {
 		h.engine.removed = true // inactive until reconfig adds it; still processes events
 	}
-
 	if h.committedChain != nil {
 		h.engine.SetCommittedChain(h.committedChain)
 	}
-	if h.config.TwoPhaseVoteGate {
+
+	if h.config.TwoPhaseVoteGate || h.chainConfig.IsProfile1() {
 		h.engine.SetTwoPhaseVote(true)
 		log.Info("HotStuff two-phase vote gate ENABLED (order-then-execute: R1 static, R2 import-gated)")
-	}
-	if block.VoteOnAvailability() {
-		h.engine.SetVoteOnAvailability(true)
-		log.Info("HotStuff vote on availability ENABLED (N42_VOTE_ON_AVAILABILITY=1): frame blocks are voted on once every frame is held, without execution")
 	}
 
 	log.Info("HotStuff consensus engine initialized",
@@ -298,40 +354,9 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 // initializes the consensus engine. This is the production entry point called
 // from node.go after Authorize.
 func (h *HotStuff) InitEngineFromConfig() error {
-	cfg := h.config
-	if cfg == nil || len(cfg.Validators) == 0 {
-		return fmt.Errorf("hotstuff: no validators configured in chain config")
-	}
-
-	validators := make([]ValidatorInfo, 0, len(cfg.Validators))
-	for i, vc := range cfg.Validators {
-		// Validate address format: must be 42-char 0x-prefixed hex.
-		addrStr := strings.TrimSpace(vc.Address)
-		if len(addrStr) != 42 || !strings.HasPrefix(addrStr, "0x") {
-			return fmt.Errorf("hotstuff: validator %d has malformed address: %q", i, vc.Address)
-		}
-		addr := types.HexToAddress(addrStr)
-		if addr == (types.Address{}) {
-			return fmt.Errorf("hotstuff: validator %d has zero address", i)
-		}
-
-		blsHex := strings.TrimPrefix(vc.BLSKey, "0x")
-		pubKeyBytes, err := hex.DecodeString(blsHex)
-		if err != nil {
-			return fmt.Errorf("hotstuff: validator %d has invalid BLS key hex: %w", i, err)
-		}
-		if len(pubKeyBytes) != 48 {
-			return fmt.Errorf("hotstuff: validator %d BLS key wrong length: got %d, want 48", i, len(pubKeyBytes))
-		}
-		pubKey, err := bls.PublicKeyFromBytes(pubKeyBytes)
-		if err != nil {
-			return fmt.Errorf("hotstuff: validator %d has invalid BLS public key: %w", i, err)
-		}
-
-		validators = append(validators, ValidatorInfo{
-			Address:   addr,
-			PublicKey: pubKey,
-		})
+	validators, err := validatorsFromConfig(h.config)
+	if err != nil {
+		return err
 	}
 
 	n := uint32(len(validators))
@@ -341,6 +366,46 @@ func (h *HotStuff) InitEngineFromConfig() error {
 	faultTolerance := (n - 1) / 3
 
 	return h.InitEngine(validators, faultTolerance)
+}
+
+// validatorsFromConfig parses the genesis validator set of the chain config,
+// in list order (= QC bitmap order = leader index).
+func validatorsFromConfig(cfg *params.HotStuffConfig) ([]ValidatorInfo, error) {
+	if cfg == nil || len(cfg.Validators) == 0 {
+		return nil, fmt.Errorf("hotstuff: no validators configured in chain config")
+	}
+
+	validators := make([]ValidatorInfo, 0, len(cfg.Validators))
+	for i, vc := range cfg.Validators {
+		// Validate address format: must be 42-char 0x-prefixed hex.
+		addrStr := strings.TrimSpace(vc.Address)
+		if len(addrStr) != 42 || !strings.HasPrefix(addrStr, "0x") {
+			return nil, fmt.Errorf("hotstuff: validator %d has malformed address: %q", i, vc.Address)
+		}
+		addr := types.HexToAddress(addrStr)
+		if addr == (types.Address{}) {
+			return nil, fmt.Errorf("hotstuff: validator %d has zero address", i)
+		}
+
+		blsHex := strings.TrimPrefix(vc.BLSKey, "0x")
+		pubKeyBytes, err := hex.DecodeString(blsHex)
+		if err != nil {
+			return nil, fmt.Errorf("hotstuff: validator %d has invalid BLS key hex: %w", i, err)
+		}
+		if len(pubKeyBytes) != 48 {
+			return nil, fmt.Errorf("hotstuff: validator %d BLS key wrong length: got %d, want 48", i, len(pubKeyBytes))
+		}
+		pubKey, err := bls.PublicKeyFromBytes(pubKeyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("hotstuff: validator %d has invalid BLS public key: %w", i, err)
+		}
+
+		validators = append(validators, ValidatorInfo{
+			Address:   addr,
+			PublicKey: pubKey,
+		})
+	}
+	return validators, nil
 }
 
 // Engine returns the inner consensus state machine (may be nil if not initialized).
@@ -440,18 +505,15 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		return nil
 	}
 
-	// r97a stamps: the split of this verification (consensus.LastHeaderVerify,
-	// logged on the import's "blockimport phases" line).
-	tAll := time.Now()
-	sp := consensus.HeaderVerifySplit{Number: header.Number.Uint64()}
-	defer func() {
-		sp.All = time.Since(tAll)
-		consensus.NoteHeaderVerify(sp)
-	}()
-
-	headerView, qc, _, err := decodeHeaderExtra(header.Extra)
-	if err != nil {
-		return err
+	profile1 := h.chainConfig.IsProfile1()
+	var headerView ViewNumber
+	var qc *QuorumCertificate
+	if !profile1 {
+		var err error
+		headerView, qc, _, err = decodeHeaderExtra(header.Extra)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Resolve the parent by the header's OWN ParentHash — not by number. A
@@ -462,7 +524,6 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 	// mis-rejects any block built on the non-canonical sibling. Headers are
 	// stored keyed by (number, hash) for non-canonical blocks too, so the true
 	// parent is retrievable regardless of local canonical choice.
-	tParent := time.Now()
 	var parentHeader *block.Header
 	if batch != nil {
 		parentHeader = batch[header.ParentHash] // in-batch parent (range import)
@@ -489,55 +550,34 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		return fmt.Errorf("parent %x has height %v, want %v", header.ParentHash[:8], parentHeader.Number, &wantParentNum)
 	}
 
-	sp.Parent = time.Since(tParent)
-	if header.Time <= parentHeader.Time {
+	if profile1 {
+		if err := h.checkProfile1Header(chain, header, parentHeader, batch); err != nil {
+			return err
+		}
+	} else if header.Time <= parentHeader.Time {
 		return errors.New("timestamp must be after parent")
 	}
 
 	// Execution consumes the header's own GasLimit (block gas pool), so an
 	// unchecked header lets a bad leader mint arbitrarily large blocks.
 	// This invariant holds for every honestly-produced AND replayed block.
-	tGas := time.Now()
 	usedLimit := header.GasLimit
-	checkUsed := true
 	if h.chainConfig != nil && chain != nil && h.chainConfig.IsDeferredExecution(header.Time) {
-		// The header's GasUsed is the execution of the block it reports --
-		// the parent at depth 1, the block DeferredDepthAt-1 levels above
-		// the parent at depth k (P2a) -- bounded by that block's limit (the
-		// limit may step between them). When that block cannot be resolved
-		// here the bound is left to the import, which compares GasUsed with
-		// this node's own execution of it exactly.
-		hash := header.ParentHash
-		for step := 0; step < block.DeferredDepthAt(header.Number.Uint64()); step++ {
-			p, _ := chain.GetHeaderByHash(hash)
-			ph, ok := p.(*block.Header)
-			if p == nil || !ok || ph == nil {
-				checkUsed = step == 0 // depth 1 with an unknown parent keeps today's own-limit bound
-				break
+		// The header's GasUsed is the PARENT's execution, bounded by the
+		// parent's limit (the limit may step between the two).
+		if p, _ := chain.GetHeaderByHash(header.ParentHash); p != nil {
+			if ph, ok := p.(*block.Header); ok && ph != nil {
+				usedLimit = ph.GasLimit
 			}
-			usedLimit = ph.GasLimit
-			if ph.Number == nil || ph.Number.IsZero() {
-				break
-			}
-			hash = ph.ParentHash
 		}
 	}
-	sp.Gas = time.Since(tGas)
-	if checkUsed && header.GasUsed > usedLimit {
+	if header.GasUsed > usedLimit {
 		return fmt.Errorf("gasUsed %d exceeds gasLimit %d", header.GasUsed, usedLimit)
 	}
-	// EIP-1559 BaseFee re-derivation is deliberately NOT enforced here.
-	// A head-adjacency gate was tried and is unsound: the FIRST header of
-	// every catch-up batch extends the local head by definition, so a
-	// laggard importing replay-v2 history (whose BaseFee is copied across
-	// a gap-filled timeline and does not re-derive) would wedge at the
-	// first batch boundary — and which headers got checked was
-	// timing-dependent (CurrentBlock advances concurrently with batch
-	// verification). A public multi-validator deployment needs a
-	// provenance watermark (e.g. replay head recorded in DbInfo at reseed)
-	// below which the check is skipped and above which it is enforced
-	// unconditionally; on the permissioned fleet every producer derives
-	// BaseFee via misc.CalcBaseFee, so the economic risk is nil.
+	// EIP-1559 baseFee (B14) and the fixed gas limit (A23) are checked on
+	// profile-1 chains (checkProfile1Gas). Legacy chains keep the old rule:
+	// no re-derivation, because replay-v2 history copies baseFee across a
+	// gap-filled timeline and does not re-derive.
 
 	// MobileAnchor is a scheduled header fork, not an optional producer hint.
 	// Enforce the RLP shape on both sides of the boundary so a validator started
@@ -564,12 +604,9 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 		}
 
 		if ce := h.Engine(); ce != nil {
-			tQC := time.Now()
 			vs := ce.ResolveQCValidatorSet(qc.View, len(qc.Signers))
 			if vs != nil && !vs.IsEmpty() {
-				how, vErr := ce.verifyHeaderQC(qc, vs) // N42_IMPORT_HEADER_VERIFY_CACHE
-				sp.QC, sp.QCCache = time.Since(tQC), how
-				if vErr != nil {
+				if vErr := ce.verifyQCAnyDomainWithSet(qc, vs); vErr != nil {
 					return fmt.Errorf("QC verification failed: %w", vErr)
 				}
 			}
@@ -580,8 +617,6 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 	// evidence, every header must commit to the parent's evidence through
 	// ParentBeaconRoot = Blake3(parent CE). This transitively validates that the
 	// producer used the same deterministic committee evidence we hold locally.
-	tCE := time.Now()
-	defer func() { sp.CE = time.Since(tCE) }() // runs before the publish above
 	h.lock.RLock()
 	pool := h.committeePool
 	h.lock.RUnlock()
@@ -658,6 +693,18 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 	// Set the coinbase to the signer.
 	header.Coinbase = signer
 
+	profile1 := h.chainConfig.IsProfile1()
+	if profile1 {
+		// A23: every header carries hotstuff.gasLimit, no step toward a
+		// local gas ceiling. B3: the constant fields are zero.
+		if h.chainConfig.HotStuff != nil {
+			header.GasLimit = h.chainConfig.HotStuff.GasLimit
+		}
+		header.UncleHash = types.Hash{}
+		header.MixDigest = types.Hash{}
+		header.Nonce = block.BlockNonce{}
+	}
+
 	// Difficulty is 0: HotStuff orders blocks by view number and chooses the
 	// canonical chain by commit authority (CommitToCanonical), never by total
 	// difficulty. Zero matches the post-merge/PoS convention (EIP-3675: a non-PoW
@@ -672,8 +719,21 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 	// Encode view number in extra-data.
 	var view ViewNumber
 	var committedQC *QuorumCertificate
+	// rememberStamp: the B4 stamp is fixed per (view, parent) only when the
+	// block is built in the view it is proposed in. A speculative build runs
+	// during the previous view, before the A17 wait, so its clock reading is
+	// not the proposal time and must not pin the rebuild after the wait.
+	rememberStamp := true
 	if ce := h.Engine(); ce != nil {
 		view = ce.CurrentView()
+		if profile1 {
+			// The header's view must be the view the block is proposed in
+			// (B2 binds the coinbase to that view's leader), including for a
+			// speculative build that runs during the previous view.
+			cur := view
+			view = ce.BuildView()
+			rememberStamp = view == cur
+		}
 		lastCommittedQC := ce.LastCommittedQC()
 		if !isEmptyHeaderQC(&lastCommittedQC) {
 			committedQC = &lastCommittedQC
@@ -722,7 +782,11 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 				header.ParentHash[:8], header.Number, perr)
 		}
 	}
-	if parentHeader != nil {
+	if parentHeader != nil && profile1 {
+		// A17/B4 (AM27): the start of the proposal's slot on the genesis
+		// grid, fixed per (view, parent).
+		header.Time = h.profile1Stamp(chain, view, parentHeader, header.Time, rememberStamp)
+	} else if parentHeader != nil {
 		period := h.config.Period
 		if period == 0 {
 			period = 3 // default 3 second blocks
@@ -735,11 +799,13 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 		// leader produce exactly one block per height — taskLoop dedups repeat
 		// builds by sealHash, and propose/push/import all reference one block.
 		header.Time = parentHeader.Time + period
-
+	}
+	if parentHeader != nil {
 		// EIP-4788 committee-evidence link: stamp ParentBeaconRoot from the
 		// actual parent header via deterministic CE re-derivation, matching
 		// exactly what VerifyHeader recomputes. No-op until the committee pool
-		// is wired (SetCommitteeEvidence).
+		// is wired (SetCommitteeEvidence). Profile 1 links it too (B5, the
+		// pool is mandatory there under A19).
 		h.lock.RLock()
 		pool := h.committeePool
 		h.lock.RUnlock()
@@ -802,14 +868,14 @@ func (h *HotStuff) Finalize(chain consensus.ChainHeaderReader, iHeader block.IHe
 	// (the txgen faucet loop needs a non-zero source). Consensus-relevant:
 	// runs identically on the build and the verify path, so the state root
 	// carries it and all nodes must share the chainspec. Zero = disabled.
-	if !ethELCompatEnabled(h.chainConfig) && h.chainConfig.HotStuff != nil && h.chainConfig.HotStuff.DevBlockReward > 0 {
-		amount := uint256.NewInt(h.chainConfig.HotStuff.DevBlockReward)
+	if !ethELCompatEnabled(h.chainConfig) && h.chainConfig.HotStuff != nil && h.chainConfig.HotStuff.DevBlockReward.Positive() {
+		amount := h.chainConfig.HotStuff.DevBlockReward.Amount()
 		ibs.AddBalance(header.Coinbase, amount)
 		rewards = append(rewards, &block.Reward{Address: header.Coinbase, Amount: amount})
 		// Chain-level dev faucet: validator addresses on BLS-resealed chains
 		// have no secp keys, so only a dedicated dev account can sign txs.
 		if fa := h.chainConfig.HotStuff.DevFaucetAddress; fa != nil && *fa != (types.Address{}) {
-			famount := uint256.NewInt(h.chainConfig.HotStuff.DevBlockReward)
+			famount := h.chainConfig.HotStuff.DevBlockReward.Amount()
 			ibs.AddBalance(*fa, famount)
 			rewards = append(rewards, &block.Reward{Address: *fa, Amount: famount})
 		}
@@ -832,8 +898,8 @@ func (h *HotStuff) Finalize(chain consensus.ChainHeaderReader, iHeader block.IHe
 		}
 		accts, stor := ibs.DirtySetSizes()
 		log.Warn("finalize trace", "number", header.Number.Uint64(), "verify", header.Root != (types.Hash{}),
-			"coinbase", header.Coinbase, "coinbaseBal", ibs.GetBalance(header.Coinbase).String(),
-			"faucetBal", ibs.GetBalance(fa).String(), "txs", len(txs), "dirtyAccts", accts, "dirtySlots", stor)
+			"coinbase", header.Coinbase, "coinbaseBal", ibs.GetBalance(header.Coinbase).Hex(),
+			"faucetBal", ibs.GetBalance(fa).Hex(), "txs", len(txs), "dirtyAccts", accts, "dirtySlots", stor)
 	}
 	ibs.ApplyUnchangedAccountRule(h.chainConfig, header.Time)
 	localRoot := ibs.IntermediateRoot()
@@ -913,7 +979,11 @@ func (h *HotStuff) FinalizeAndAssemble(chain consensus.ChainHeaderReader, iHeade
 			}
 		}
 		if cfg.IsPrague(header.Time) && header.RequestsHash == nil {
-			rq := hash.EmptyRootHash // keccak256(RLP([])): no EIP-7685 requests
+			// The EIP-7685 hash of no requests, sha256("") = 0xe3b0c442...b855,
+			// as on Ethereum. The miner stamps the hash of the block's own
+			// requests before it gets here (on profile 1 the parent's
+			// executed requests hash, a deferred field: AM25).
+			rq := types.Hash(sha256.Sum256(nil))
 			header.RequestsHash = &rq
 		}
 		if cfg.IsGlamsterdam(header.Time) && header.SlotNumber == nil {
@@ -926,56 +996,6 @@ func (h *HotStuff) FinalizeAndAssemble(chain consensus.ChainHeaderReader, iHeade
 	// Assemble the block with computed TxHash and ReceiptHash.
 	b := block.NewBlockFromReceipt(header, txs, nil, receipts, rewards)
 	return b, rewards, balanceChanges, nil
-}
-
-// AssembleWithoutExecution assembles a frame block a leader proposes
-// without executing it (P2a, deferred depth k > 1): the header already
-// carries its parent link, the lagged execution fields and the frame
-// transactions root; this sets the fork-mandated fields FinalizeAndAssemble
-// sets and builds the frame body. The rewards commitment is the empty one:
-// rewards are applied when the block executes, behind consensus, and the
-// slot is not checked on import.
-func (h *HotStuff) AssembleWithoutExecution(chain consensus.ChainHeaderReader, header *block.Header, frameHashes []types.Hash, frameData [][]byte) (block.IBlock, error) {
-	if header == nil || header.Number == nil {
-		return nil, errors.New("assemble: header without a number")
-	}
-	if cfg := chain.Config(); cfg != nil {
-		num := header.Number.Uint64()
-		if cfg.IsShanghaiAt(num, header.Time) && header.WithdrawalsHash == nil {
-			rh := hash.DeriveSha(block.Rewards(nil))
-			header.WithdrawalsHash = &rh
-		}
-		if cfg.IsCancunAt(num, header.Time) {
-			if header.BlobGasUsed == nil {
-				z := uint64(0)
-				header.BlobGasUsed = &z
-			}
-			if header.ExcessBlobGas == nil {
-				z := uint64(0)
-				header.ExcessBlobGas = &z
-			}
-		}
-		if cfg.IsPrague(header.Time) && header.RequestsHash == nil {
-			rq := hash.EmptyRootHash
-			header.RequestsHash = &rq
-		}
-	}
-	b := block.NewLaggedBlock(header, frameHashes, frameData)
-	if b.TxHash() != block.BodyTxRoot(b.Body().(*block.Body), b.Time()) {
-		return nil, errors.New("assemble: block transactions root does not follow its body")
-	}
-	return b, nil
-}
-
-// NotifyBlockAvailable tells the engine this node holds every frame of a
-// block it sealed without executing (P2a): with vote on availability the
-// leader's own Round-2 gate is then met, as a follower's is by its check.
-func (h *HotStuff) NotifyBlockAvailable(hash, parent types.Hash) {
-	if ce := h.Engine(); ce != nil {
-		if err := ce.ProcessEvent(ConsensusEvent{Type: EventBlockChecked, Hash: hash, ParentHash: parent}); err != nil {
-			log.Debug("hotstuff: own block availability ignored", "err", err)
-		}
-	}
 }
 
 // Seal generates a new sealing request for the given block.
@@ -993,7 +1013,16 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
 	}
-
+	// AM50: once the restore latch is set this node signs nothing, and a
+	// restore mark keeps it from producing.
+	if ce := h.Engine(); ce != nil {
+		if err := ce.RestoreLatched(); err != nil {
+			return fmt.Errorf("hotstuff: not sealing: %w", err)
+		}
+		if reason := ce.RestoreProductionRefused(); reason != "" {
+			return fmt.Errorf("hotstuff: not sealing: %s", reason)
+		}
+	}
 	// Sign the seal hash with BLS.
 	sealDigest := h.SealHash(b.Header())
 	sig := sk.Sign(sealDigest[:])
@@ -1013,6 +1042,14 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}
 	sealedHeader.ResetHashCache()
 
+	// Profile 1: no seal for a view this member may not vote in, nor a
+	// second block for a view it already committed to another block in.
+	// Judged on the sealed hash, so the same block sealed again (a
+	// deterministic rebuild after a restart) is still allowed.
+	if view, refused := h.productionRefusedFor(sealedHeader, "seal", false); refused {
+		return fmt.Errorf("hotstuff: not sealing a block for view %d this member may not produce in", view)
+	}
+
 	// Self-check the extra we are about to sign for: every follower decodes
 	// it, and one malformed QC in the header (round 35zzg: "snap_ssz:
 	// length overflow" on an empty chained block, one in ~50k) is a BAD
@@ -1025,6 +1062,16 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}
 
 	sealed := b.WithSeal(sealedHeader)
+	// AM38 item 6: record the header view of this node's own sealed block,
+	// so onBlockReady can refuse to propose it once the lock reaches it,
+	// and its parent, so onBlockReady's extends check is never blind.
+	if h.chainConfig.IsProfile1() {
+		if ce := h.Engine(); ce != nil {
+			if view, _, _, derr := decodeProfile1Extra(sealedHeader.Extra); derr == nil {
+				ce.noteProfile1Header(sealedHeader.Hash(), view, sealedHeader.ParentHash)
+			}
+		}
+	}
 
 	// Deliver the sealed block to the miner's resultLoop. The Proposal is NOT
 	// started here — it is started from resultLoop via NotifyBlockSealed, AFTER
@@ -1041,6 +1088,80 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 	}()
 
 	return nil
+}
+
+// productionRefusedFor reports whether the engine refuses production of the
+// sealed header for the view its extra-data names (ProductionRefusedForBlock),
+// counting the refusal under stage. With reserve (the push gate) an allowed
+// block's view is also reserved in the journal (ReserveSealedBlock) before
+// it leaves the node. A header whose view does not decode is refused.
+func (h *HotStuff) productionRefusedFor(header block.IHeader, stage string, reserve bool) (ViewNumber, bool) {
+	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+		return 0, false
+	}
+	ce := h.Engine()
+	if ce == nil || header == nil {
+		return 0, false
+	}
+	view, err := ExtractViewFromExtra(header.(*block.Header).Extra)
+	if err != nil {
+		// An own sealed block whose view does not decode cannot be reserved,
+		// so it is refused instead of leaving the node unjournalled.
+		noteProductionRefused(0, "view_undecodable", stage)
+		return 0, true
+	}
+	var reason string
+	if reserve {
+		reason = ce.ReserveSealedBlock(view, header.Hash())
+	} else {
+		reason = ce.ProductionRefusedForBlock(view, header.Hash())
+	}
+	if reason == "" {
+		return view, false
+	}
+	noteProductionRefused(view, reason, stage)
+	return view, true
+}
+
+// SealedPushRefused implements the miner's push gate: on profile 1 a sealed
+// block is neither written nor pushed nor proposed once this member may not
+// vote in the view its header names (it timed out in that view, or abstains
+// under AM43, between Seal and the push), or once it committed to or released
+// another block for that view. An allowed block's view and hash are journalled
+// here, before the miner writes or pushes it.
+func (h *HotStuff) SealedPushRefused(header block.IHeader) bool {
+	if _, ok := header.(*block.Header); !ok {
+		return false
+	}
+	_, refused := h.productionRefusedFor(header, "push", true)
+	return refused
+}
+
+// ReproposalPushRefused implements the miner's kept-sibling push gate: sealed
+// passed SealedPushRefused (its view is reserved for it) and was then
+// suppressed before it was written or pushed, in favour of kept, the first
+// block sealed on the same parent. On profile 1 the reservation for sealed's
+// view moves to kept (RedirectSealReservation), journalled, before kept is
+// re-pushed and proposed in that view; true means kept must not be.
+func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool {
+	if h.chainConfig == nil || !h.chainConfig.IsProfile1() {
+		return false
+	}
+	ce := h.Engine()
+	hdr, ok := sealed.(*block.Header)
+	if ce == nil || !ok {
+		return false
+	}
+	view, err := ExtractViewFromExtra(hdr.Extra)
+	if err != nil {
+		noteProductionRefused(0, "view_undecodable", "repropose")
+		return true
+	}
+	if reason := ce.RedirectSealReservation(view, hdr.Hash(), kept); reason != "" {
+		noteProductionRefused(view, reason, "repropose")
+		return true
+	}
+	return false
 }
 
 // NotifyBlockPersisted records a fresh local block only after WriteBlockWithState
@@ -1274,4 +1395,28 @@ func verifySlotNumber(cfg *params.ChainConfig, header *block.Header) error {
 		return fmt.Errorf("unexpected SlotNumber %d at block %s before Glamsterdam activation", *header.SlotNumber, header.Number)
 	}
 	return nil
+}
+
+// profile1TimerRecord is the AM45 item 5 start record of a profile-1
+// chain: the genesis timers, I, and the effective timers (AM46 values),
+// plus, when I > 0, viewTimerAnchor (AM46 item 3, AM46a item 4):
+// "slot-margin" when the anchor is wired (the AM46a rule, max(entry +
+// timeout(c), anchor + m(c))), "entry" when it could not be (timers then
+// run from entry). A log value only.
+func profile1TimerRecord(c *params.ChainConfig, anchored bool) []interface{} {
+	base, maxT := c.HotStuffTimeoutsMs()
+	rec := []interface{}{
+		"genesisBaseTimeoutMs", c.HotStuff.BaseTimeoutMs,
+		"genesisMaxTimeoutMs", c.HotStuff.MaxTimeoutMs,
+		"blockIntervalMs", c.HotStuff.BlockIntervalMs,
+		"baseTimeoutMs", base, "maxTimeoutMs", maxT,
+	}
+	if c.HotStuff.BlockIntervalMs > 0 {
+		anchor := "entry"
+		if anchored {
+			anchor = "slot-margin"
+		}
+		rec = append(rec, "viewTimerAnchor", anchor)
+	}
+	return rec
 }

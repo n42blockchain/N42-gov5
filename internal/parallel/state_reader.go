@@ -24,6 +24,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -231,7 +232,7 @@ func (r *ParallelStateReader) ReadAccountData(address types.Address) (*account.S
 		} else {
 			acc.Reset()
 		}
-		acc.Balance.Add(&acc.Balance, delta)
+		u256.SatAdd(&acc.Balance, &acc.Balance, delta)
 		r.recordAccountRead(e, key, fullTx, fullInc, false, r.slab.encodeAccount(acc), nil, true, hint)
 		return acc, nil
 	}
@@ -265,7 +266,7 @@ func (r *ParallelStateReader) ReadAccountData(address types.Address) (*account.S
 	} else {
 		acc.Reset()
 	}
-	acc.Balance.Add(&acc.Balance, delta)
+	u256.SatAdd(&acc.Balance, &acc.Balance, delta)
 	r.recordAccountRead(e, key, -1, 0, true, r.slab.encodeAccount(acc), enc, true, hint)
 	return acc, nil
 }

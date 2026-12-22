@@ -21,6 +21,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // PlainStateBufferApplyTarget implements ApplyTarget on top of a
@@ -106,7 +107,7 @@ func (t *PlainStateBufferApplyTarget) AddBalance(addr types.Address, delta *uint
 		// with the credited balance (the tip makes it non-empty).
 		acct = account.NewAccount()
 	}
-	acct.Balance.Add(&acct.Balance, delta)
+	u256.SatAdd(&acct.Balance, &acct.Balance, delta) // credits saturate at 2^256-1
 	return t.writer.UpdateAccountData(addr, cur, &acct)
 }
 

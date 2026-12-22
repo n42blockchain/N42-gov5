@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 
 	"github.com/urfave/cli/v2"
 
@@ -49,42 +50,7 @@ func initGenesis(cliCtx *cli.Context) error {
 		err          error
 		genesisBlock *block.Block
 	)
-
-	// Make sure we have a valid genesis JSON
-	genesisPath := cliCtx.Args().First()
-	if len(genesisPath) == 0 {
-		utils.Fatalf("Must supply path to genesis JSON file")
-	}
-
-	file, err := os.Open(genesisPath)
-	if err != nil {
-		utils.Fatalf("Failed to read genesis file: %v", err)
-	}
-	defer file.Close()
-
-	genesis := new(conf.Genesis)
-	if err := json.NewDecoder(file).Decode(genesis); err != nil {
-		utils.Fatalf("invalid genesis file: %v", err)
-	}
-	conf.ApplyHiveGenesisEnv(genesis, os.LookupEnv)
-	if genesis.Config == nil {
-		utils.Fatalf("invalid genesis file: missing chain config")
-	}
-	genesis.Config = params.NormalizeConsensus(genesis.Config)
-
-	preset, err := resolveInitNetworkPreset(cliCtx, genesis.Config)
-	if err != nil {
-		utils.Fatalf("invalid init network selection: %v", err)
-	}
-	DefaultConfig.NodeCfg.Chain = preset.Chain
-	DefaultConfig.NodeCfg.Profile = preset.Profile.String()
-	DefaultConfig.NodeCfg.JMTCommitment = preset.Commitment == params.StateCommitmentPresetJMT
-	params.ApplyStateCommitmentPreset(genesis.Config, preset.Commitment)
-	DefaultConfig.ChainCfg = genesis.Config
-
-	if err := node.ValidateDataDirNetworkBinding(&DefaultConfig, genesis.Config, nil); err != nil {
-		utils.Fatalf("Failed to validate datadir network binding: %v", err)
-	}
+	genesis, preset := prepareInitGenesis(cliCtx)
 
 	chaindb, err := node.OpenDatabase(cliCtx.Context, &DefaultConfig, nil, kv.ChainDB.String())
 	if err != nil {
@@ -127,6 +93,77 @@ func initGenesis(cliCtx *cli.Context) error {
 	}
 	log.Info("Successfully wrote genesis state", "hash", genesisBlock.Hash())
 	return nil
+}
+
+// prepareInitGenesis reads and validates the genesis file named by the first
+// argument, applies the network preset to DefaultConfig and checks the
+// datadir binding: the common front half of init and init-snapshot.
+func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPreset) {
+	// Make sure we have a valid genesis JSON
+	genesisPath := cliCtx.Args().First()
+	if len(genesisPath) == 0 {
+		utils.Fatalf("Must supply path to genesis JSON file")
+	}
+
+	genesis, err := readInitGenesisFile(genesisPath)
+	if err != nil {
+		utils.Fatalf("%v", err)
+	}
+	if genesis.Config.IsProfile1() {
+		// Profile 1: the genesis file is the only source (P3). Report every
+		// HIVE_* input that would rewrite it instead of applying any.
+		var set []string
+		conf.ApplyHiveGenesisEnv(genesis, func(key string) (string, bool) {
+			if _, ok := os.LookupEnv(key); ok {
+				set = append(set, key)
+			}
+			return "", false
+		})
+		if len(set) > 0 {
+			utils.Fatalf("profile-1 genesis: environment overrides of the genesis are refused (P3); unset: %s", strings.Join(set, ", "))
+		}
+	} else {
+		conf.ApplyHiveGenesisEnv(genesis, os.LookupEnv)
+	}
+	if genesis.Config == nil {
+		utils.Fatalf("invalid genesis file: missing chain config")
+	}
+	genesis.Config = params.NormalizeConsensus(genesis.Config)
+
+	preset, err := resolveInitNetworkPreset(cliCtx, genesis.Config)
+	if err != nil {
+		utils.Fatalf("invalid init network selection: %v", err)
+	}
+	DefaultConfig.NodeCfg.Chain = preset.Chain
+	DefaultConfig.NodeCfg.Profile = preset.Profile.String()
+	DefaultConfig.NodeCfg.JMTCommitment = preset.Commitment == params.StateCommitmentPresetJMT
+	params.ApplyStateCommitmentPreset(genesis.Config, preset.Commitment)
+	DefaultConfig.ChainCfg = genesis.Config
+
+	if err := node.ValidateDataDirNetworkBinding(&DefaultConfig, genesis.Config, nil); err != nil {
+		utils.Fatalf("Failed to validate datadir network binding: %v", err)
+	}
+	return genesis, preset
+}
+
+// readInitGenesisFile reads and parses the genesis file of init. A Profile-1
+// genesis whose extraData is not the configDigest of its config is refused
+// here, before any datadir is opened (AM39).
+func readInitGenesisFile(path string) (*conf.Genesis, error) {
+	file, err := os.Open(path) // #nosec G304 -- operator-supplied genesis path
+	if err != nil {
+		return nil, fmt.Errorf("failed to read genesis file: %w", err)
+	}
+	defer file.Close()
+
+	genesis := new(conf.Genesis)
+	if err := json.NewDecoder(file).Decode(genesis); err != nil {
+		return nil, fmt.Errorf("invalid genesis file: %w", err)
+	}
+	if err := genesis.CheckProfile1ConfigDigest(); err != nil {
+		return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+	}
+	return genesis, nil
 }
 
 func resolveInitNetworkPreset(cliCtx *cli.Context, chainCfg *params.ChainConfig) (params.NetworkPreset, error) {

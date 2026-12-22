@@ -126,7 +126,7 @@ func VerifyStateRoot(tx kv.Tx) (types.Hash, error) {
 				var a account.StateAccount
 				a.DecodeForStorage(v)
 				fmt.Printf("  precompile 0x%02x: nonce=%d bal=%s code=%x\n",
-					i, a.Nonce, a.Balance.String(), a.CodeHash[:4])
+					i, a.Nonce, a.Balance.Hex(), a.CodeHash[:4])
 			}
 		}
 	}

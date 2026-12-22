@@ -67,7 +67,7 @@ func TestReceiptsResultAndRowMatchesSeparateDerivation(t *testing.T) {
 			if !bytes.Equal(row, wantRow) {
 				t.Fatalf("%s/%d: row differs from EncodeReceiptsForStorage", name, len(rs))
 			}
-			if r := ExecutedResultFor(cfg, 1, types.Hash{1}, rs); r.Root != (types.Hash{1}) || r.ReceiptHash != wantRoot || r.Bloom != got.Bloom {
+			if r := ExecutedResultFor(cfg, 1, types.Hash{1}, rs, ReceiptsGasUsed(rs), types.Hash{}); r.Root != (types.Hash{1}) || r.ReceiptHash != wantRoot || r.Bloom != got.Bloom {
 				t.Fatalf("%s/%d: ExecutedResultFor %+v", name, len(rs), r)
 			}
 			if ReceiptsRootFor(cfg, 1, rs) != wantRoot {

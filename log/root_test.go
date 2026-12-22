@@ -394,10 +394,23 @@ func TestRedirectedStdoutIsRotated(t *testing.T) {
 	}
 	Close()
 
+	// lumberjack removes surplus backups on its own mill goroutine, which its
+	// Close neither stops nor waits for, so on a loaded machine backups past
+	// MaxBackups can still be on disk here. Wait for that cleanup to settle
+	// (at most the current file plus MaxBackups) before measuring the bound.
 	logDir := filepath.Join(dir, "log")
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		t.Fatalf("node did not take ownership of a log directory: %v", err)
+	var entries []os.DirEntry
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		entries, err = os.ReadDir(logDir)
+		if err != nil {
+			t.Fatalf("node did not take ownership of a log directory: %v", err)
+		}
+		if len(entries) <= cfg.MaxBackups+1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	var total int64
 	for _, e := range entries {

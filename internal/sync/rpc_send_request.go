@@ -12,6 +12,7 @@ import (
 	types "github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
@@ -25,6 +26,14 @@ type BlockProcessor func(block *types.Block) error
 
 // SendBodiesByRangeRequest sends BeaconBlocksByRange and returns fetched blocks, if any.
 func SendBodiesByRangeRequest(ctx context.Context, chain common.IBlockChain, p2pProvider p2p.SenderEncoder, pid peer.ID, req *sync_pb.BodiesByRangeRequest, blockProcessor BlockProcessor) ([]*types.Block, error) {
+	return sendBodiesByRange(ctx, chain, p2pProvider, pid, req, blockProcessor, false)
+}
+
+// sendBodiesByRange is SendBodiesByRangeRequest; with cutOnCancel the stream
+// is reset as soon as ctx ends, so a timeout also bounds a slow transfer and
+// the blocks received before it are kept (the catch-up pipeline). Without it
+// ctx bounds only opening the stream, as before.
+func sendBodiesByRange(ctx context.Context, chain common.IBlockChain, p2pProvider p2p.SenderEncoder, pid peer.ID, req *sync_pb.BodiesByRangeRequest, blockProcessor BlockProcessor, cutOnCancel bool) ([]*types.Block, error) {
 	if req == nil || req.Step == 0 || req.Step > rangeLimit || req.Count == 0 || req.Count > maxRequestBlocks {
 		return nil, errors.New("invalid range count or step")
 	}
@@ -33,6 +42,27 @@ func SendBodiesByRangeRequest(ctx context.Context, chain common.IBlockChain, p2p
 	blockEnd, overflow := new(uint256.Int).AddOverflow(blockStart, uint256.NewInt(span))
 	if overflow || span > rangeLimit {
 		return nil, errors.New("requested range exceeds bounds")
+	}
+
+	// v1.1: prefer /2 (committed-only, byte budget, END trailer) when the
+	// peer lists it in identify; fall back to /1 when it does not or when
+	// multistream refuses it (the peer is then marked v1-only for an hour).
+	if h := hostOf(p2pProvider); req.Step == 1 && peerSpeaks(h, pid, syncwire.ProtocolBodiesByRangeV2) {
+		blocks, err := rangeV2Blocks(ctx, h, pid, blockStart.Uint64(), req.Count)
+		if err == nil {
+			if blockProcessor != nil {
+				for _, b := range blocks {
+					if perr := blockProcessor(b); perr != nil {
+						return nil, perr
+					}
+				}
+			}
+			return blocks, nil
+		}
+		if !isProtocolNotSupported(err) {
+			return nil, err
+		}
+		log.Debug("bodies-by-range/2 refused by multistream, using /1", "peer", pid.String())
 	}
 
 	topic, err := p2p.TopicFromMessage(p2p.BodiesByRangeMessageName)
@@ -45,9 +75,18 @@ func SendBodiesByRangeRequest(ctx context.Context, chain common.IBlockChain, p2p
 		Step:             req.Step,
 	}, topic, pid)
 	if err != nil {
+		if isProtocolNotSupported(err) {
+			// The peer refuses /1 too (§5.0): catch-up skips it for range
+			// requests while the mark lasts. Not a fault, so no score.
+			v11MarkUnsupported(pid, rangeV1Protocol(p2pProvider))
+		}
 		return nil, err
 	}
 	defer closeStream(stream)
+	if cutOnCancel {
+		stop := context.AfterFunc(ctx, func() { _ = stream.Reset() })
+		defer stop()
+	}
 
 	blocks := make([]*types.Block, 0, req.Count)
 	process := func(blk *types.Block) error {
@@ -68,6 +107,16 @@ func SendBodiesByRangeRequest(ctx context.Context, chain common.IBlockChain, p2p
 			break
 		}
 		if err != nil {
+			// A server that fails after streaming a prefix (gov5 main and
+			// n42-26 append an error chunk; a stream may also be cut) has
+			// still delivered valid blocks. Keep them: the caller imports the
+			// prefix and the next request starts after it. Only a failure
+			// before the first block is a failed range.
+			if len(blocks) > 0 {
+				log.Debug("Range reply failed after a prefix, keeping the blocks received",
+					"blocks", len(blocks), "requested", req.Count, "start", blockStart.Uint64(), "peer", pid.String(), "err", err)
+				break
+			}
 			return nil, err
 		}
 

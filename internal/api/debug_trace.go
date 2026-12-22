@@ -174,6 +174,9 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 		if err := rawdb.CheckHistoricalState(blockNum); err != nil {
 			return err
 		}
+		if err := plainStateGapRefusal(t, blockNum); err != nil {
+			return err
+		}
 		stateReader := state.NewPlainState(t, blockNum)
 		ibs = state.New(stateReader)
 		return nil
@@ -310,7 +313,10 @@ type txTraceResult struct {
 // EVM and returns them as a JSON object.
 func (debug *DebugAPI) TraceBlockByNumber(ctx context.Context, number jsonrpc.BlockNumber, config *TraceConfig) ([]*txTraceResult, error) {
 	var blk block.IBlock
-	var err error
+	number, err := debug.api.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 
 	if number == jsonrpc.LatestBlockNumber || number == jsonrpc.PendingBlockNumber {
 		blk = debug.api.BlockChain().CurrentBlock()
@@ -368,6 +374,9 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	var blk block.IBlock
 	var err error
 
+	if blockNrOrHash, err = debug.api.gateSelectorDB(kindState, blockNrOrHash); err != nil {
+		return nil, err
+	}
 	if blockNr, ok := blockNrOrHash.Number(); ok {
 		if blockNr == jsonrpc.LatestBlockNumber || blockNr == jsonrpc.PendingBlockNumber {
 			blk = debug.api.BlockChain().CurrentBlock()
@@ -416,6 +425,9 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	var ibs *state.IntraBlockState
 	err = debug.api.Database().View(ctx, func(t kv.Tx) error {
 		if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
+			return err
+		}
+		if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
 			return err
 		}
 		stateReader := state.NewPlainState(t, headerNumber.Uint64())
@@ -572,6 +584,9 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 			if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
 				return err
 			}
+			if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
+				return err
+			}
 			stateReader := state.NewPlainState(t, headerNumber.Uint64())
 			ibs = state.New(stateReader)
 			return nil
@@ -648,6 +663,9 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 
 // GetBlockRlp retrieves the RLP encoded for of a single block.
 func (debug *DebugAPI) GetBlockRlp(ctx context.Context, number uint64) (hexutil.Bytes, error) {
+	if _, err := debug.api.gateNumber(kindBlock, jsonrpc.BlockNumber(number)); err != nil {
+		return nil, err
+	}
 	blk, err := debug.api.BlockChain().GetBlockByNumber(uint256.NewInt(number))
 	if err != nil || blk == nil {
 		return nil, fmt.Errorf("block #%d not found", number)
@@ -662,6 +680,9 @@ func (debug *DebugAPI) GetBlockRlp(ctx context.Context, number uint64) (hexutil.
 
 // GetHeaderRlp retrieves the RLP encoded for of a single header.
 func (debug *DebugAPI) GetHeaderRlp(ctx context.Context, number uint64) (hexutil.Bytes, error) {
+	if _, err := debug.api.gateNumber(kindHeader, jsonrpc.BlockNumber(number)); err != nil {
+		return nil, err
+	}
 	header := debug.api.BlockChain().GetHeaderByNumber(uint256.NewInt(number))
 	if header == nil {
 		return nil, fmt.Errorf("header #%d not found", number)

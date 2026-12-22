@@ -346,7 +346,7 @@ func scanMissingCode(tx kv.RwTx, stateAt uint64) {
 		if !ok {
 			missing++
 			fmt.Printf("  MISSING-CODE addrHash=%s codeHash=%s nonce=%d balance=%s (code dropped in 84-87)\n",
-				hex.EncodeToString(k), hex.EncodeToString(acc.CodeHash[:]), acc.Nonce, acc.Balance.String())
+				hex.EncodeToString(k), hex.EncodeToString(acc.CodeHash[:]), acc.Nonce, acc.Balance.Hex())
 		}
 	}
 	fmt.Printf("  === scan done: %d accounts, %d with code, %d MISSING code ===\n", scanned, withCode, missing)

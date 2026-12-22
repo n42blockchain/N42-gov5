@@ -13,6 +13,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/rlp"
 	"github.com/n42blockchain/N42/log"
 )
@@ -105,7 +106,7 @@ func (s *Service) validateBlockPubSub(ctx context.Context, pid peer.ID, msg *pub
 		return pubsub.ValidationReject, err
 	}
 
-	if err := captureArrivalTimeMetric(header.Time); err != nil {
+	if err := captureArrivalTimeMetric(header.Time, time.Now(), s.futureTolerance()); err != nil {
 		log.Debug("Ignored block: could not capture arrival time metric", "err", err)
 		return pubsub.ValidationIgnore, nil
 	}
@@ -150,12 +151,30 @@ func (s *Service) setBadBlock(ctx context.Context, root types.Hash) {
 	s.badBlockCache.Add(root, true)
 }
 
-// captureArrivalTimeMetric records the block propagation latency.
-func captureArrivalTimeMetric(headerTime uint64) error {
-	startTime := time.Unix(int64(headerTime), 0)
-	elapsed := time.Since(startTime)
+// futureTolerance is the number of seconds above floor(now) a gossiped header
+// time may carry. Profile 1 uses B4's vote-time bound so a block a proposer
+// may validly vote on is not dropped by gossip; other chains keep zero.
+func (s *Service) futureTolerance() uint64 {
+	if s.profile1Chain() {
+		return hotstuff.Profile1ClockSkew
+	}
+	return 0
+}
+
+// captureArrivalTimeMetric records the block propagation latency. It errors
+// when headerTime > floor(now) + tolerance; a header inside the tolerance is
+// accepted and its negative elapsed time is clamped to 0 for the metric.
+func captureArrivalTimeMetric(headerTime uint64, now time.Time, tolerance uint64) error {
+	secs := now.Unix()
+	if secs < 0 {
+		secs = 0
+	}
+	if limit := uint64(secs) + tolerance; headerTime > limit {
+		return fmt.Errorf("the block is a future block, time is %s, limit %d", time.Unix(int64(headerTime), 0).Format(time.RFC3339), limit)
+	}
+	elapsed := now.Sub(time.Unix(int64(headerTime), 0))
 	if elapsed < 0 {
-		return fmt.Errorf("the block is a future block, time is %s", startTime.Format(time.RFC3339))
+		elapsed = 0
 	}
 	ms := float64(elapsed / time.Millisecond)
 	arrivalBlockPropagationHistogram.Observe(ms)

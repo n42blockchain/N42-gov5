@@ -32,7 +32,9 @@ func TestAggregator_BuildFilesInBackgroundFullCycle(t *testing.T) {
 
 	agg.BuildFilesInBackground(txs)
 
-	deadline := time.Now().Add(10 * time.Second)
+	// The poll ends as soon as the build finishes; the limit only bounds a hang.
+	// 10 s was too short under a loaded full run (-p 16): the build was still running.
+	deadline := time.Now().Add(2 * time.Minute)
 	for (agg.buildingFiles.Load() || agg.mergeingFiles.Load() || agg.buildingOptionalIndices.Load()) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}

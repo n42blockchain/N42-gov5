@@ -249,7 +249,18 @@ func (t *jsTracer) CaptureStart(env vm.VMInterface, from common.Address, to comm
 	t.ctx["to"] = t.vm.ToValue(to.Bytes())
 	t.ctx["input"] = t.vm.ToValue(input)
 	t.ctx["gas"] = t.vm.ToValue(gas)
-	t.ctx["gasPrice"] = t.vm.ToValue(env.TxContext().GasPrice)
+	// TxContext is built without GasPrice at several call sites; a nil
+	// price reads as zero (Dec on a nil *uint256.Int would panic).
+	gasPrice := env.TxContext().GasPrice
+	if gasPrice == nil {
+		gasPrice = new(uint256.Int)
+	}
+	gasPriceBig, err := t.toBig(t.vm, gasPrice.Dec())
+	if err != nil {
+		t.err = err
+		return
+	}
+	t.ctx["gasPrice"] = gasPriceBig
 	valueBig, err := t.toBig(t.vm, value.ToBig().String())
 	if err != nil {
 		t.err = err
@@ -664,7 +675,7 @@ func (do *dbObj) GetBalance(addrSlice goja.Value) goja.Value {
 	}
 	addr := common.BytesToAddress(a)
 	value := do.db.GetBalance(addr)
-	res, err := do.toBig(do.vm, value.String())
+	res, err := do.toBig(do.vm, value.Dec())
 	if err != nil {
 		do.vm.Interrupt(err)
 		return nil
@@ -771,7 +782,7 @@ func (co *contractObj) GetAddress() goja.Value {
 
 func (co *contractObj) GetValue() goja.Value {
 	value := co.contract.Value()
-	res, err := co.toBig(co.vm, value.String())
+	res, err := co.toBig(co.vm, value.Dec())
 	if err != nil {
 		co.vm.Interrupt(err)
 		return nil

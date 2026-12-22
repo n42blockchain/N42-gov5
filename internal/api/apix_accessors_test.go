@@ -6,6 +6,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -52,6 +54,11 @@ func TestBlockChainAPIGetStorageAtAndValuesAtHead(t *testing.T) {
 	val, err := bcAPI.GetStorageAt(context.Background(), fx.ContractAddr, types.Hash{}.Hex(), latest)
 	require.NoError(t, err)
 	require.NotNil(t, val)
+	// execution-apis: eth_getStorageAt returns 32-byte zero-padded DATA, also for a zero slot.
+	require.Len(t, val, 32)
+	enc, err := json.Marshal(val)
+	require.NoError(t, err)
+	require.Equal(t, `"0x`+strings.Repeat("0", 64)+`"`, string(enc))
 
 	values, err := bcAPI.GetStorageValues(context.Background(), fx.ContractAddr, []string{types.Hash{}.Hex(), types.Hash{0x1}.Hex()}, nil)
 	require.NoError(t, err)

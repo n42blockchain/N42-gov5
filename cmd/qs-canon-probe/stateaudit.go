@@ -112,15 +112,15 @@ func stateAudit(dir string) {
 		switch {
 		case !ok:
 			accMissingInTree++
-			addSample(fmt.Sprintf("acct %x: in PlainState (nonce=%d bal=%s) but NOT in tree", addr, acct.Nonce, acct.Balance.String()))
+			addSample(fmt.Sprintf("acct %x: in PlainState (nonce=%d bal=%s) but NOT in tree", addr, acct.Nonce, acct.Balance.Hex()))
 		case string(got) != string(want):
 			accMismatch++
 			g := new(account.StateAccount)
 			gs := "?"
 			if derr := commitment.DecodeAccountValue(got, g); derr == nil {
-				gs = fmt.Sprintf("nonce=%d bal=%s", g.Nonce, g.Balance.String())
+				gs = fmt.Sprintf("nonce=%d bal=%s", g.Nonce, g.Balance.Hex())
 			}
-			addSample(fmt.Sprintf("acct %x: plain nonce=%d bal=%s != tree %s", addr, acct.Nonce, acct.Balance.String(), gs))
+			addSample(fmt.Sprintf("acct %x: plain nonce=%d bal=%s != tree %s", addr, acct.Nonce, acct.Balance.Hex(), gs))
 		}
 	}
 	ac.Close()

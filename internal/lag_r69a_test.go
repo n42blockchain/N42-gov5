@@ -110,7 +110,7 @@ func TestAheadPreEarlySameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "ahead pre early")
+			requireSameDumps(t, want, got, "ahead pre early")
 		})
 	}
 }
@@ -193,7 +193,7 @@ func TestLagResultEarlySameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "early result")
+			requireSameDumps(t, want, got, "early result")
 		})
 	}
 }
@@ -217,5 +217,5 @@ func TestR69aBothFlagsSameRows(t *testing.T) {
 	}
 	want := run(false)
 	got := run(true)
-	requireSameTables(t, want, got, "both r69a flags")
+	requireSameDumps(t, want, got, "both r69a flags")
 }

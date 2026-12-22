@@ -116,7 +116,7 @@ func main() {
 			fmt.Printf("N42  : decode error %v (raw=%x)\n", err, v)
 		} else {
 			fmt.Printf("N42  : nonce=%d balance=%s codeHash=%x\n",
-				a.Nonce, a.Balance.String(), a.CodeHash[:8])
+				a.Nonce, a.Balance.Hex(), a.CodeHash[:8])
 		}
 	}
 
@@ -130,7 +130,7 @@ func main() {
 			fmt.Printf("reth : decode error rawLen=%d raw=%x\n", len(rv), rv)
 		} else {
 			fmt.Printf("reth : nonce=%d balance=%s codeHash=%x\n",
-				nonce, bal.String(), ch[:8])
+				nonce, bal.Hex(), ch[:8])
 		}
 	}
 }

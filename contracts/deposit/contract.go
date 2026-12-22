@@ -302,7 +302,7 @@ func (d *Deposit) handleDepositEvent(txHash types.Hash, data []byte, depositCont
 		return
 	}
 
-	log.Info("add Deposit info", "address", from, "amount", amount.String())
+	log.Info("add Deposit info", "address", from, "amount", amount.Hex())
 
 	var pub types.PublicKey
 	pub.SetBytes(publicKey.Marshal())

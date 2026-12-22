@@ -25,6 +25,7 @@ func TestSealedBlockDroppedWhenItWouldJustifyItself(t *testing.T) {
 
 	committedBlock := types.Hash{0xA9} // stand-in for a990bc.., already committed
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: committedBlock})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: committedBlock}); err != nil {
 		t.Fatalf("onBlockReady returned an error; it should drop quietly and let the view time out: %v", err)
@@ -52,6 +53,7 @@ func TestFreshSealStillProposedAfterAStaleSelfJustifyAttempt(t *testing.T) {
 	blockY := types.Hash{0xB1} // fresh child of X, the correct next block
 
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: blockX})
+	engine.roundState.AdvanceView(6)        // the lock is below the view, as a leader's always is (AM36 item 5)
 	engine.rememberImported(blockY, blockX) // Y's parent is X, positively known
 
 	// (1) The stale re-proposal attempt arrives first, exactly as it did live.
@@ -93,6 +95,7 @@ func TestSealedBlockProposedWhenNotSelfJustify(t *testing.T) {
 	blockHash := types.Hash{0xAB}
 	justify := types.Hash{0x11}
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: justify})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 	engine.rememberImported(blockHash, justify)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blockHash}); err != nil {

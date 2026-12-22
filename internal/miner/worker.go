@@ -101,6 +101,53 @@ type siblingLookup interface {
 	BadSibling(hash types.Hash) bool
 }
 
+// reproposalGate is implemented by the HotStuff engine (AM38 item 6): a
+// profile-1 vote needs justify.view < header.view <= proposal.view, and a
+// re-proposal keeps its old header, so once the lock (the justify the
+// proposal will carry) reaches the sealed block's header view, re-proposing
+// it can never be voted. The leader then proposes the fresh block instead.
+type reproposalGate interface {
+	ReproposalSuperseded(header block.IHeader) bool
+}
+
+// reproposalSuperseded reports whether re-proposing blk would fail the
+// header-view range rule; false when the engine has no such rule.
+func (w *worker) reproposalSuperseded(blk block.IBlock) bool {
+	g, ok := w.engine.(reproposalGate)
+	return ok && g.ReproposalSuperseded(blk.Header())
+}
+
+// sealedPushGate is implemented by the HotStuff engine: on profile 1 a member
+// that may not vote in the view a sealed block's header names (AM43
+// abstention, E7a own Timeout sent) must not push or propose that block, nor
+// re-push another block in its place.
+type sealedPushGate interface {
+	SealedPushRefused(header block.IHeader) bool
+}
+
+// reproposalPushGate is implemented by the HotStuff engine: on profile 1 the
+// push gate reserved the view of a freshly sealed block for that block; when
+// the kept-sibling path suppresses it and re-proposes the first block sealed
+// on the same parent instead, the reservation moves to the kept block before
+// it is re-pushed. true means the kept block must not be re-pushed either.
+type reproposalPushGate interface {
+	ReproposalPushRefused(sealed block.IHeader, kept types.Hash) bool
+}
+
+// ownViewProposer is implemented by the HotStuff engine: on profile 1 a
+// leader proposes only a block it built and sealed itself (B1, B2, B3, E6),
+// so lowest-hash sibling convergence is off there.
+type ownViewProposer interface {
+	OwnViewProposalsOnly() bool
+}
+
+// siblingConvergenceOff reports whether the engine forbids re-proposing
+// another leader's block.
+func (w *worker) siblingConvergenceOff() bool {
+	p, ok := w.engine.(ownViewProposer)
+	return ok && p.OwnViewProposalsOnly()
+}
+
 // leaderAware is implemented by leader-driven consensus engines (HotStuff) so
 // the miner can gate block production on leadership.
 type leaderAware interface {
@@ -334,6 +381,11 @@ type worker struct {
 	specTask       *task
 	specParent     types.Hash
 	activeSpecWork atomic.Pointer[newWorkReq]
+	// leaderBuildFailed, when set, is told about a leader (non-speculative,
+	// parent-pinned) build abandoned because its parent stopped being the
+	// applied head mid-build, so consensus can re-run its leader gate and
+	// build again within the view. Must not block.
+	leaderBuildFailed atomic.Pointer[func(parent types.Hash, err error)]
 
 	// sealedOnParent records the FIRST block this node sealed on a given parent
 	// (keyed by parentHash). A leader re-elected across several views at the same
@@ -407,6 +459,9 @@ type worker struct {
 	pacingAnchorWall time.Time
 	pacingAnchorNum  uint64
 	pacingAnchorSet  bool
+
+	// parentHeld feeds the Profile-1 pacing rule (pacing_profile1.go).
+	parentHeld parentHeld
 
 	// Pending-block snapshot for RPC readers, built LAZILY: updateSnapshot
 	// stores the raw material and pendingBlockAndReceipts assembles on first
@@ -554,8 +609,24 @@ func (w *worker) runLoop() error {
 			}
 			if err != nil {
 				log.Error("runLoop error", "err", err)
+				w.noteLeaderBuildFailed(req, err)
 			}
 		}
+	}
+}
+
+// noteLeaderBuildFailed hands a leader build lost to a parent that is no
+// longer the applied head to the consensus hook. Other failures, speculative
+// builds and unpinned (local-head) builds are not reported.
+func (w *worker) noteLeaderBuildFailed(req *newWorkReq, err error) {
+	if req == nil || req.speculative || req.parentHash == (types.Hash{}) {
+		return
+	}
+	if !errors.Is(err, internal.ErrMinerParentNotApplied) && !errors.Is(err, internal.ErrDeferredParentNotApplied) {
+		return
+	}
+	if fn := w.leaderBuildFailed.Load(); fn != nil {
+		(*fn)(req.parentHash, err)
 	}
 }
 
@@ -624,6 +695,11 @@ func (w *worker) handleSealed(blk block.IBlock) {
 		log.Error("Ignoring sealed block", "err", err, "hash", blk.Hash())
 		return
 	}
+	if g, ok := w.engine.(sealedPushGate); ok && g.SealedPushRefused(blk.Header()) {
+		log.Warn("miner: sealed block not pushed, this member may not vote in its view",
+			"number", blockNumber.Uint64(), "hash", blk.Hash().Hex()[:12])
+		return
+	}
 
 	// Short circuit when receiving duplicate result caused by resubmitting.
 	// Under lag mode an identical rebuild may be held but not yet written.
@@ -677,11 +753,15 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// conflicting with the committed block (observed live at 13014242:
 	// sibling re-proposal at a committed height seeded a canonical-chain
 	// discontinuity). Let the normal import/duplicate path absorb it.
-	if sl, ok := w.chain.(siblingLookup); ok &&
+	// Off on profile 1: there a leader proposes only a block it sealed
+	// itself; a lower-hash sibling is another member's block (stk1 B1:
+	// peers re-proposed an abstaining node's pushed blocks this way).
+	if sl, ok := w.chain.(siblingLookup); ok && !w.siblingConvergenceOff() &&
 		blockNumber.Uint64() == w.chain.CurrentBlock().Number64().Uint64()+1 {
 		if low, exists := sl.LowestSiblingAtHeight(blockNumber.Uint64(), parentHash); exists &&
 			low.Hash() != blk.Hash() &&
-			bytes.Compare(low.Hash().Bytes(), blk.Hash().Bytes()) < 0 {
+			bytes.Compare(low.Hash().Bytes(), blk.Hash().Bytes()) < 0 &&
+			!w.reproposalSupersededLog(low, blk, "lowest-hash sibling") {
 			log.Info("miner: converging on lowest-hash sibling; re-proposing it",
 				"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
 				"kept", low.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
@@ -703,7 +783,8 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// unwind between the two siblings forever. Re-propose the kept block for
 	// THIS view instead — it is already imported and is what consensus is
 	// building on. Checked BEFORE import so the sibling never touches state.
-	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() {
+	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() &&
+		!w.reproposalSupersededLog(kept, blk, "first sealed block") {
 		// S34 (docs/OPEN_ISSUES.md, the stale-re-proposal item;
 		// docs/QS_BLOCK_TIME_BUDGET.md 6dk): "kept" is only ever the FIRST
 		// block sealed on parentHash -- it says nothing about whether that
@@ -733,6 +814,15 @@ func (w *worker) handleSealed(blk block.IBlock) {
 			"number", blockNumber.Uint64(), "parent", parentHash.Hex()[:12],
 			"kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
 		w.releaseLostFrames(blk, kept)
+		// Profile 1: the push gate above reserved this view for blk, which is
+		// dropped here before any write or push; move the reservation to the
+		// kept block, or its proposal in this view is refused at propose
+		// time and the view times out.
+		if g, ok := w.engine.(reproposalPushGate); ok && g.ReproposalPushRefused(blk.Header(), kept.Hash()) {
+			log.Warn("miner: kept sibling not re-proposed, its view reservation could not move to it",
+				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+			return
+		}
 		if err := w.chain.SealedBlock(kept); err != nil {
 			log.Warn("miner: re-push of kept sibling failed", "err", err)
 		}
@@ -1103,7 +1193,9 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 	}
 	blockSignGauge.Set(uint64(verifierCount))
 
-	if len(logs) > 0 {
+	// On HotStuff a sealed block is a candidate that may never commit; its
+	// logs are announced when it commits (internal/commit_logs.go).
+	if len(logs) > 0 && !internal.LogsEventAtCommit(w.engine) {
 		event.GlobalEvent.Send(common.NewLogsEvent{Logs: logs})
 	}
 
@@ -1167,7 +1259,10 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 	// before push/propose -- see the comment there. Recording it again here
 	// would be a no-op (first write wins) kept only as history.
 	if concrete, ok := blk.(*block.Block); ok {
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *concrete, Inserted: true})
+		// TrySend: this runs on the leader's seal path (resultLoop or the
+		// async writer). A full head subscriber has its oldest queued head
+		// replaced by this one; none is waited for (see Event.TrySend).
+		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *concrete, Inserted: true})
 	}
 	return true
 }
@@ -1185,6 +1280,9 @@ func (w *worker) rememberSealed(blk block.IBlock) {
 		if h, ok := blk.Header().(*block.Header); ok {
 			bc.RememberSealedHeader(h)
 		}
+	}
+	if w.chainConfig.IsProfile1() {
+		w.parentHeld.note(blk.Hash(), time.Now())
 	}
 	sealhash := w.engine.SealHash(blk.Header())
 	// Only the header is ever read back (ownSealed callers), and the full
@@ -1283,6 +1381,26 @@ func (w *worker) ownPendingSpeculation(speculative bool, parent types.Hash, bc *
 	return !bc.AppliedHeadIsExactly(parent, own.Number64().Uint64())
 }
 
+// reproposalSupersededLog is reproposalSuperseded for a sealed sibling the
+// leader would re-propose in place of the fresh block. When the sibling is
+// superseded (AM38 item 6), the fresh block replaces it as the parent's sole
+// candidate: the sibling can never gather a vote again, since every later
+// proposal from this leader justifies with a QC at or above its header view.
+func (w *worker) reproposalSupersededLog(old, fresh block.IBlock, what string) bool {
+	if !w.reproposalSuperseded(old) {
+		return false
+	}
+	log.Info("miner: sealed "+what+" superseded by the lock (AM38: header view <= justify view); proposing the fresh block",
+		"number", fresh.Number64().Uint64(), "parent", fresh.ParentHash().Hex()[:12],
+		"superseded", old.Hash().Hex()[:12], "fresh", fresh.Hash().Hex()[:12])
+	w.mu.Lock()
+	if cur, ok := w.sealedOnParent[fresh.ParentHash()]; ok && cur.Hash() == old.Hash() {
+		delete(w.sealedOnParent, fresh.ParentHash())
+	}
+	w.mu.Unlock()
+	return true
+}
+
 func (w *worker) firstSealedOnParent(parent types.Hash) block.IBlock {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -1328,9 +1446,11 @@ func (w *worker) recordSealedOnParent(parent types.Hash, blk block.IBlock) {
 			w.sealedOnParentSlim[p] = struct{}{}
 		}
 	}
-	if len(w.sealedOnParent) <= 512 {
-		return
-	}
+	// Prune on every seal, not only past a 512-entry slack: each entry is a
+	// full sealed block with its transactions, and with N validators the
+	// slack let 512 own blocks (~2,048 heights at N=4, ~180 MB of 1,200-tx
+	// blocks) accumulate before the first prune. The map holds at most the
+	// node's own seals inside the 256-height window, so the scan is short.
 	number := blk.Number64().Uint64()
 	if number <= 256 {
 		return
@@ -1555,6 +1675,47 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 	wd := newBuildStallWatchdog(buildStallDiagEnabled, log.LogDir())
 	defer wd.Cancel()
 
+	// A real build with no named parent extends the local canonical head.
+	// HotStuff passes the zero hash for the genesis QC, which names no block.
+	// On a QMDB chain the applied head can be ahead of the canonical head: an
+	// imported proposal that was never certified (mixed round 2: block 1,
+	// refused at every vote gate for a future timestamp, applied on import).
+	// The build used to run on the canonical head's header while the
+	// speculative tree reloaded at the applied head, so it failed with
+	// "parent is not the applied head" in every view and the chain never
+	// left height 0. Name the canonical head as the parent so the align
+	// below unwinds the uncertified child first, exactly as it does for a
+	// consensus-named parent.
+	if !speculative && parentHash == (types.Hash{}) {
+		if bc, ok := w.chain.(*internal.BlockChain); ok && bc.QMDBEnabled() {
+			if head := bc.CurrentBlock(); head != nil {
+				parentHash = head.Hash()
+			}
+		}
+	}
+
+	// Profile-1 pacing counts from when the parent was first held; a build
+	// is triggered only once it is (see parentHeld).
+	if w.chainConfig.IsProfile1() {
+		w.parentHeld.note(parentHash, triggerAt)
+	}
+
+	// Profile 1 (A17, AM27): the proposal's slot is fixed when the build for
+	// this view is triggered, s = max(sP+1, ceil((now-G)/I)); the header is
+	// stamped G + s*I and published no earlier than that. A speculative
+	// build stamps the same target through Prepare's clock reading.
+	var p1Target, p1TargetMs uint64
+	p1HasTarget := false
+	if !speculative && w.chainConfig.IsProfile1() {
+		p1Parent := parentHash
+		if p1Parent == (types.Hash{}) {
+			if head := w.chain.CurrentBlock(); head != nil {
+				p1Parent = head.Hash()
+			}
+		}
+		p1Target, p1TargetMs, p1HasTarget = w.profile1Target(p1Parent, time.Now())
+	}
+
 	w.mu.RLock()
 	coinbase := w.coinbase
 	w.mu.RUnlock()
@@ -1588,7 +1749,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 			// not, so a stale seal would be rejected by
 			// checkQMDBLeaderSealParent with nothing left to rebuild — the
 			// view is lost. One marker read keeps the fast path honest.
-			stale := false
+			stale, staleTime, stalePool := false, false, false
 			if bc, ok := w.chain.(*internal.BlockChain); ok && !bc.AppliedHeadIs(parentHash) {
 				stale = true
 			}
@@ -1600,28 +1761,61 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				if contentionDiagEnabled {
 					st.paceEnterAt = time.Now()
 				}
-				if err := w.paceBlock(num); err != nil {
+				if w.chainConfig.IsProfile1() {
+					// Profile 1 (A17, AM27): the parked block was stamped
+					// with the slot it targeted when it was built. It is
+					// handed over at that slot's start only if that is
+					// still this proposal's slot; a late view entry (TC,
+					// late parent) moved the proposal to a later slot, so
+					// rebuild below.
+					staleTime = !p1HasTarget || st.block.Time() != p1Target
+					// A parked block's contents are the pool as it was when
+					// the parent arrived, up to a whole slot before this
+					// slot starts: every transaction that arrived since is
+					// missing, and a leader that follows its own kind built
+					// near-empty blocks (gate 6c: 10 txs over 19 proposals).
+					// Rebuild at the slot start instead.
+					stalePool = !staleTime && profile1SpecPoolStale(st.createdAt, p1TargetMs)
+					if !staleTime && !stalePool {
+						if err := w.waitUntilMs(p1TargetMs); err != nil {
+							return err
+						}
+					}
+				} else if err := w.pace(num, parentHash); err != nil {
 					return err
 				}
-				if contentionDiagEnabled {
-					st.paceDur = time.Since(st.paceEnterAt)
-					st.specHitAt = time.Now()
-					st.triggerAt = triggerAt
+				if !staleTime && !stalePool {
+					if contentionDiagEnabled {
+						st.paceDur = time.Since(st.paceEnterAt)
+						st.specHitAt = time.Now()
+						st.triggerAt = triggerAt
+					}
+					log.Info("miner: speculative build hit", "number", num, "parent", parentHash.Hex()[:12], "tMs", time.Now().UnixMilli())
+					if contentionDiagEnabled {
+						st.taskChSentAt = time.Now()
+					}
+					select {
+					case w.taskCh <- st:
+					case <-w.ctx.Done():
+						return w.ctx.Err()
+					}
+					return nil
 				}
-				log.Info("miner: speculative build hit", "number", num, "parent", parentHash.Hex()[:12], "tMs", time.Now().UnixMilli())
-				if contentionDiagEnabled {
-					st.taskChSentAt = time.Now()
-				}
-				select {
-				case w.taskCh <- st:
-				case <-w.ctx.Done():
-					return w.ctx.Err()
-				}
-				return nil
 			}
 			specStatus = "miss"
-			specReason = "stale-applied-head-moved"
-			log.Info("miner: speculative build discarded, applied head moved", "parent", parentHash.Hex()[:12])
+			if stalePool {
+				specReason = "stale-pool"
+				log.Info("miner: speculative build discarded, pool snapshot predates the slot",
+					"parent", parentHash.Hex()[:12], "txs", len(st.block.Transactions()),
+					"leadMs", int64(p1TargetMs)-st.createdAt.UnixMilli())
+			} else if staleTime {
+				specReason = "stale-timestamp"
+				log.Info("miner: speculative build discarded, stamped for another slot",
+					"parent", parentHash.Hex()[:12], "headerTime", st.block.Time(), "slotTime", p1Target)
+			} else {
+				specReason = "stale-applied-head-moved"
+				log.Info("miner: speculative build discarded, applied head moved", "parent", parentHash.Hex()[:12])
+			}
 		} else {
 			specStatus = "miss"
 			specReason = "not-started"
@@ -1784,6 +1978,14 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 	}
 
 	wd.SetStep("prepareWork")
+	// Profile 1 (A17, AM27): the stamp is the slot start chosen above, known
+	// before the wait; Prepare keeps it (or the stamp already fixed for this
+	// view and parent). The wait until the stamped slot starts follows
+	// prepareWork below.
+	if p1HasTarget {
+		timestamp = int64(p1Target)
+	}
+
 	tPrepareWork := time.Now()
 	current, err := w.prepareWork(&generateParams{timestamp: uint64(timestamp), coinbase: coinbase, parentHash: parentHash})
 	if pf != nil {
@@ -1806,7 +2008,16 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 		if contentionDiagEnabled {
 			tPaceEnter = time.Now()
 		}
-		if err := w.paceBlock(current.header.Number.Uint64()); err != nil {
+		if w.chainConfig.IsProfile1() {
+			// Publish no earlier than the start of the stamped slot.
+			waitMs := current.header.Time * 1000
+			if p1HasTarget && current.header.Time == p1Target {
+				waitMs = p1TargetMs
+			}
+			if err := w.waitUntilMs(waitMs); err != nil {
+				return err
+			}
+		} else if err := w.pace(current.header.Number.Uint64(), current.header.ParentHash); err != nil {
 			return err
 		}
 		if contentionDiagEnabled {
@@ -1975,9 +2186,11 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 	// End-of-block system calls (EIP-7002 withdrawal / EIP-7251 consolidation
 	// requests) — mirror of StateProcessor.Process before Finalize, for the
 	// same build/verify state-root equivalence as the block-start hooks above.
-	if _, err := internal.ProcessExecutionBlockEnd(nil, w.chainConfig, ibs, current.header, w.engine); err != nil {
+	requests, err := internal.ProcessExecutionBlockEnd(current.receipts, w.chainConfig, ibs, current.header, w.engine)
+	if err != nil {
 		return fmt.Errorf("miner block-end system calls: %w", err)
 	}
+	internal.StampRequestsHash(w.chainConfig, current.header, requests)
 
 	// Build-phase breakdown: the dropped-seal hunt found ~6s builds with a
 	// 6ms seal and no visible spender - this line is the missing evidence.
@@ -2003,7 +2216,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 		"align", tAlign, "persistWait", dPersistWait, "reload", tReload-tAlign, "syscalls", tPrep-tReload,
 		"fillTx", fillTxTotal, "total", time.Since(start),
 		"fillScan", fillScan, "fillExec", fillExec,
-		"candidatesScanned", tl.PendingTxCount, "candidatesIncluded", current.tcount,
+		"candidatesScanned", tl.PendingTxCount, "candidatesIncluded", current.tcount, "bundleTxs", tl.BundleTxCount,
 		"poolSnapshotUs", poolSnapshotUs, "fillLoopDoneUs", fillLoopDoneUs,
 		"buildTriggeredUs", triggerAt.UnixMicro(), "parentHash", parentHash.Hex(),
 		// S76 (docs/QS_TIMELINE_35zzzba.md): a real speculative-HIT never
@@ -2066,7 +2279,11 @@ func (w *worker) workLoop(recommit time.Duration) error {
 		timestamp   int64      // timestamp for each round of sealing.
 	)
 
-	newBlockCh := make(chan common.ChainHighestBlock, 10)
+	// The commit path publishes heads with TrySend: when this buffer is full
+	// the oldest queued head is evicted for the newest. Skipping heads is
+	// safe here: clearPending only needs the newest height, and a
+	// timer-driven build starts from the chain's current head.
+	newBlockCh := make(chan common.ChainHighestBlock, 256)
 	defer close(newBlockCh)
 
 	newBlockSub, _ := event.GlobalEvent.Subscribe(newBlockCh)
@@ -2209,6 +2426,9 @@ type fillTimeline struct {
 	FillLoopDoneAt time.Time
 	FillExecDur    time.Duration
 	PendingTxCount int
+	// BundleTxCount is the MEV-bundle transactions packed before the pool
+	// fill; they are in candidatesIncluded but never in PendingTxCount.
+	BundleTxCount int
 }
 
 // minerBlockTimelineJSON is S75's one-JSON-line-per-block leader timeline
@@ -2276,7 +2496,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	// raised gas limit yet encode to >1 MiB, above the p2p bound, and a block no
 	// follower can receive livelocks import-gated HotStuff voting forever. See
 	// block_size.go.
-	sizeLimiter := newBlockSizeLimiter(header)
+	sizeLimiter := newBlockSizeLimiterFor(header, blockByteLimit(w.chainConfig))
 
 	noop := state.NewNoopWriter()
 	vmConfig := vm2.Config{}
@@ -2352,6 +2572,32 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		return nil
 	}
 
+	// Under deferred execution followers vote for a block only if it passes
+	// the includability check (internal.CheckDeferredBlock): declared gas
+	// limits summed against the header's, parent nonces, every transaction's
+	// worst-case cost against the parent post-state balance alone (no credit
+	// received earlier in the block counts). Execution admits by other rules
+	// (EIP-8037 two-dimension gas on USED gas, a balance refunded or credited
+	// mid-block), so a block packed by execution alone can be one no
+	// follower votes for. Admit each transaction through the same check
+	// first; incl is nil (no-op) on other chains. Read the parent post-state
+	// below the recorder, as the stale trim does.
+	var incl *internal.DeferredIncludability
+	if !fillIncludabilityOff {
+		incl = internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
+	}
+	commitChecked := func(txn *transaction.Transaction) error {
+		adm, err := incl.Check(txn)
+		if err != nil {
+			return err
+		}
+		if err := commitTx(txn); err != nil {
+			return err
+		}
+		incl.Take(adm)
+		return nil
+	}
+
 	blockNumber := headerNumber.Uint64()
 
 	// Frame-referenced blocks take whole frames from the frame store instead
@@ -2391,6 +2637,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			startTxCount := len(env.txs)
 			startReceiptCount := len(env.receipts)
 			startTCount := env.tcount
+			inclSnap := incl.Snapshot()
 			balSnap := 0
 			if balCap != nil {
 				balSnap = balCap.Snapshot()
@@ -2398,7 +2645,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			bundleOk := true
 
 			for _, tx := range bundle.Txs {
-				err := commitTx(tx)
+				err := commitChecked(tx)
 				if err != nil {
 					if bundle.IsRevertAllowed(tx.Hash()) {
 						continue // Allowed to fail
@@ -2420,6 +2667,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				env.txs = env.txs[:startTxCount]
 				env.receipts = env.receipts[:startReceiptCount]
 				env.tcount = startTCount
+				incl.RevertToSnapshot(inclSnap)
 				if balCap != nil {
 					balCap.RevertToSnapshot(balSnap)
 				}
@@ -2463,6 +2711,29 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		wd.Cancel()
 		return nil
 	}
+	// Round 27: a block that comes out a fifth full with a pool the harness
+	// reports at 200,000 pending is only diagnosable if the build says what
+	// the POOL handed it. Counted once per build and BEFORE the price heap
+	// is built: NewTxByPriceAndNonce takes each account's head transaction
+	// out of this map's slices, so a count taken after it misses one
+	// transaction per account (a live line read scanned 1, included 3).
+	// Counted ahead of both fill paths so "candidatesScanned" also means the
+	// same on each (it was the parallel pick's admitted count there).
+	pendingTxs := 0
+	for _, list := range pending {
+		pendingTxs += len(list)
+	}
+	if tl != nil {
+		tl.PendingTxCount = pendingTxs // S75: "candidates scanned"
+		tl.BundleTxCount = env.tcount  // MEV-bundle txs packed before the pool fill
+	}
+	// NewTxByPriceAndNonce (and the pick below) advance the per-account
+	// slices stored in the map they are given, so the serial fallback after
+	// ErrParallelNotApplicable needs its own untouched copy.
+	var pristinePending map[types.Address][]*transaction.Transaction
+	if parallelFillEnabled() {
+		pristinePending = clonePendingMap(pending)
+	}
 	txSet := builder.NewTxByPriceAndNonce(pending, header.BaseFee)
 
 	// S11: this is the true "start of the fill" boundary -- everything above
@@ -2486,6 +2757,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			tPickP := time.Now()
 			budget := env.gasPool.Gas()
+			// The executor may drop candidates afterwards; every rule of the
+			// check is monotone (a subset of what it accepts passes too),
+			// provided a dropped nonce fails its sender's later candidates.
+			pincl := internal.NewDeferredIncludability(w.chainConfig, header, staleTrimReader(env, ibs))
 			candidates := make([]*transaction.Transaction, 0, estCap)
 			for {
 				tx := txSet.Peek()
@@ -2499,6 +2774,11 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					}
 					continue
 				}
+				if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
+					internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+					txSet.Pop() // invalid on a Profile-1 chain: never packed
+					continue
+				}
 				txSize, decision, sizeErr := sizeLimiter.admit(tx)
 				if sizeErr != nil || decision != packAccept {
 					if decision == packStop {
@@ -2507,6 +2787,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					txSet.Pop() // packSkipAccount, or unencodable: skip the account
 					continue
 				}
+				adm, ierr := pincl.Check(tx)
+				if ierr != nil {
+					if errors.Is(ierr, internal.ErrNonceTooLow) {
+						txSet.Shift()
+					} else {
+						txSet.Pop()
+					}
+					continue
+				}
+				pincl.Take(adm)
 				sizeLimiter.add(txSize)
 				budget -= tx.Gas()
 				candidates = append(candidates, tx)
@@ -2518,6 +2808,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			markReadLogDiverged(ibs)
 			tRun := time.Now()
 			included, receipts, usedGas, failed, perr := bc.BuildParallel(header, candidates, ibs, internal.GetHashFn(header, getHeader))
+			if perr == nil && failed > 0 && w.chainConfig.IsDeferredExecution(header.Time) {
+				// Diagnostic: the pick admitted every candidate by the vote
+				// check; a dropped one must not have broken it.
+				if cerr := internal.CheckDeferredTxs(w.chainConfig, header, included, staleTrimReader(env, ibs)); cerr != nil {
+					log.Error("miner: parallel fill dropped candidates and the block fails the deferred vote check", "failed", failed, "err", cerr)
+				}
+			}
 			if perr == nil {
 				env.txs = append(env.txs, included...)
 				env.receipts = append(env.receipts, receipts...)
@@ -2538,7 +2835,6 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				if tl != nil {
 					tl.FillLoopDoneAt = time.Now()
 					tl.FillExecDur = dRunP
-					tl.PendingTxCount = len(candidates)
 				}
 				log.Info("miner: parallel fill", "candidates", len(candidates), "included", len(included), "failed", failed,
 					"pick", dPickP, "run", dRunP, "pendingSnapshot", dPending, "trim", dTrim, "staleTrimmed", staleTrimmed)
@@ -2548,29 +2844,18 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				return perr
 			}
 			// Not applicable: rebuild the set and take the serial path.
-			txSet = builder.NewTxByPriceAndNonce(pending, header.BaseFee)
-			sizeLimiter = newBlockSizeLimiter(header)
+			txSet = builder.NewTxByPriceAndNonce(pristinePending, header.BaseFee)
+			sizeLimiter = newBlockSizeLimiterFor(header, blockByteLimit(w.chainConfig))
 		}
 	}
 	log.Tracef("fillTransactions pending accounts:%d", len(pending))
-	// Round 27: a block that comes out a fifth full with a pool the harness
-	// reports at 200,000 pending is only diagnosable if the build says what
-	// the POOL handed it. Counted once per build, reported on the breakdown.
-	pendingTxs := 0
-	for _, list := range pending {
-		pendingTxs += len(list)
-	}
-	if tl != nil {
-		tl.PendingTxCount = pendingTxs // S75: "candidates scanned"
-	}
-
 	// Accounts skipped because their head transaction cannot pay the base fee.
 	// Reported once per build: a block that comes out empty with a full pool is
 	// otherwise indistinguishable from a block that had nothing to include, and
 	// the difference is the whole diagnosis.
 	priceOut := 0
 	// Why accounts left the set (round 28: a 10k pack from a 449k pool).
-	var popGas, popNonceHigh, skipNonceLow, popOther int
+	var popGas, popNonceHigh, skipNonceLow, popOther, popIncl int
 	lookupWait0 := commitment.QMDBLookupWaitNanos()
 	// fillTx phase accumulators — see the breakdown log below the loop.
 	var dPick, dCommit, dHeap time.Duration
@@ -2595,6 +2880,13 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			break
 		}
 
+		if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
+			internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+			// Invalid on a Profile-1 chain (block validity refuses it): skip
+			// the account without executing it, as the parallel fill does.
+			txSet.Pop()
+			continue
+		}
 		txSize, decision, sizeErr := sizeLimiter.admit(tx)
 		if decision == packStop {
 			log.Trace("Block size budget exhausted, stopping tx packing",
@@ -2616,7 +2908,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		tExec := time.Now()
 		dPick += tExec.Sub(tSpan)
 
-		err := commitTx(tx)
+		adm, err := incl.Check(tx)
+		if err != nil {
+			if fillRefusalHook != nil {
+				fillRefusalHook(tx, len(env.txs), err)
+			}
+		} else if err = commitTx(tx); err == nil {
+			incl.Take(adm)
+		} else if fillExecRefusalHook != nil {
+			fillExecRefusalHook(tx, len(env.txs), err)
+		}
 		dCommit += time.Since(tExec)
 		tShift := time.Now()
 		switch {
@@ -2627,6 +2928,12 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		case errors.Is(err, internal.ErrGasLimitReached):
 			popGas++
 			txSet.Pop() // Skip this account entirely
+		case errors.Is(err, internal.ErrDeferredNotIncludable):
+			// A block carrying it fails the deferred vote check (worst-case
+			// cost over the parent balance, sender with code, ...); its
+			// later nonces are gated behind it.
+			popIncl++
+			txSet.Pop()
 		case errors.Is(err, internal.ErrNonceTooHigh):
 			popNonceHigh++
 			txSet.Pop() // Nonce gap, skip account
@@ -2668,9 +2975,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	if env.tcount > 1000 {
 		log.Info("miner: fillTx breakdown", "pendingAccts", len(pending), "pendingRawAccts", pendingRawAccts, "pendingTxs", pendingTxs, "priceOut", priceOut,
 			"pendingSnapshot", dPending, "trim", dTrim,
-			"popGas", popGas, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow, "staleTrimmed", staleTrimmed, "popOther", popOther, "lookupWait", lookupWait,
+			"popGas", popGas, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow, "staleTrimmed", staleTrimmed, "popOther", popOther, "popIncl", popIncl, "lookupWait", lookupWait,
 			"txs", env.tcount, "pick", dPick, "commit", dCommit, "heap", dHeap)
 	}
+
+	// Every build that had pending transactions says why accounts left the
+	// set, so a refused (includability) pop is visible without the >1000-tx
+	// Info line above.
+	log.Debug("miner: fill summary", "pendingTxs", pendingTxs, "pendingAccts", len(pending), "txs", env.tcount,
+		"popIncl", popIncl, "popNonceHigh", popNonceHigh, "skipNonceLow", skipNonceLow,
+		"priceOut", priceOut, "popGas", popGas, "popOther", popOther)
 
 	if priceOut > 0 {
 		log.Info("miner: accounts priced out by the base fee",
@@ -2716,6 +3030,33 @@ func trimStalePending(reader state.StateReader, pending map[types.Address][]*tra
 	return trimmed
 }
 
+// Test hooks of the deferred includability admission (fillTransactions):
+// fillIncludabilityOff skips the check (the unfixed builder), and
+// fillRefusalHook sees every transaction the check refused with the number
+// of transactions packed before it; fillExecRefusalHook sees every
+// transaction the check accepted and execution then refused. Never set
+// outside tests.
+var (
+	fillIncludabilityOff bool
+	fillRefusalHook      func(tx *transaction.Transaction, at int, err error)
+	fillExecRefusalHook  func(tx *transaction.Transaction, at int, err error)
+)
+
+// buildTimestamp is the timestamp prepareWork stamps on a child of a parent
+// at parentTime when the build was triggered at now (unix seconds, floored).
+// Profile 1 has exactly one rule (B4): max(parentTime, now), an equal
+// timestamp allowed; the engine's Prepare applies the same rule. Other
+// chains keep the strictly increasing parentTime+1 bump.
+func buildTimestamp(config *params.ChainConfig, parentTime, now uint64) uint64 {
+	if config != nil && config.IsProfile1() {
+		return max(parentTime, now)
+	}
+	if parentTime >= now {
+		return parentTime + 1
+	}
+	return now
+}
+
 func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -2735,7 +3076,10 @@ func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 		return nil, errors.New("invalid current block header type")
 	}
 	if param.parentHash != (types.Hash{}) {
-		b := w.ownSealed(param.parentHash)
+		// Read the map directly: w.mu is already read-held here, and taking
+		// it again through ownSealed deadlocks behind a queued writer
+		// (sync.RWMutex is not reentrant).
+		b := w.sealedByHash[param.parentHash]
 		if b == nil {
 			b, _ = w.chain.GetBlockByHash(param.parentHash)
 		}
@@ -2748,9 +3092,7 @@ func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 		}
 	}
 
-	if parent.Time >= param.timestamp {
-		timestamp = parent.Time + 1
-	}
+	timestamp = buildTimestamp(w.chainConfig, parent.Time, timestamp)
 
 	parentNumber, err := requireHeaderNumber(parent, "parent block number unavailable")
 	if err != nil {
@@ -2761,7 +3103,7 @@ func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 		ParentHash: parent.Hash(),
 		Coinbase:   param.coinbase,
 		Number:     uint256.NewInt(0).Add(parentNumber, uint256.NewInt(1)),
-		GasLimit:   CalcGasLimit(parent.GasLimit, w.minerConf.GasCeil),
+		GasLimit:   headerGasLimit(w.chainConfig, parent.GasLimit, w.minerConf.GasCeil),
 		Time:       uint64(timestamp),
 		Difficulty: uint256.NewInt(0),
 		BaseFee:    uint256.NewInt(0),
@@ -2776,7 +3118,7 @@ func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 		header.BaseFee, _ = uint256.FromBig(misc.CalcBaseFee(w.chainConfig, parent))
 		if !w.chainConfig.IsLondon(parentNumber.Uint64()) {
 			parentGasLimit := parent.GasLimit * params.ElasticityMultiplier
-			header.GasLimit = CalcGasLimit(parentGasLimit, w.minerConf.GasCeil)
+			header.GasLimit = headerGasLimit(w.chainConfig, parentGasLimit, w.minerConf.GasCeil)
 		}
 	}
 
@@ -2793,7 +3135,7 @@ func (w *worker) makeEnv(parent *block.Header, header *block.Header, coinbase ty
 		family:    mapset.NewSet(),
 		coinbase:  coinbase,
 		header:    header,
-		gasPool:   new(common.GasPool).AddGas(fillGasBudget(header.GasLimit)),
+		gasPool:   new(common.GasPool).AddGas(fillGasBudgetFor(w.chainConfig, header.GasLimit)),
 	}
 
 	for _, ancestor := range w.chain.GetBlocksFromHash(parent.ParentHash, 3) {
@@ -2819,6 +3161,16 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 	envCopy := env.copy()
 	dCopy := time.Since(tCommitStart)
 	deferredExec := block.DeferredAt(envCopy.header.Time)
+	// This block's own header gas figure (fillTransactions stamped
+	// HeaderGasUsed: under Amsterdam the EIP-8037 block figure), before the
+	// header takes the parent's below.
+	ownGasUsed := envCopy.header.GasUsed
+	// Likewise this block's own EIP-7685 requests hash (StampRequestsHash at
+	// the block end); on profile 1 the header carries the parent's (AM25).
+	ownRequestsHash := rawdb.EmptyRequestsHash
+	if envCopy.header.RequestsHash != nil {
+		ownRequestsHash = *envCopy.header.RequestsHash
+	}
 	if deferredExec {
 		// The header carries the parent's executed result; this block's own
 		// is recorded below and appears in the next header.
@@ -2832,6 +3184,10 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 			return fmt.Errorf("miner: deferred execution: %w", perr)
 		}
 		envCopy.header.Root, envCopy.header.ReceiptHash, envCopy.header.Bloom, envCopy.header.GasUsed = pr.Root, pr.ReceiptHash, pr.Bloom, pr.GasUsed
+		if internal.RequestsHashDeferred(w.chainConfig, envCopy.header.Time) {
+			rh := pr.RequestsHash
+			envCopy.header.RequestsHash = &rh
+		}
 	}
 	if len(envCopy.frameHashes) > 0 {
 		envCopy.header.SetFrameTxRoot(block.FrameTxRoot(envCopy.frameHashes))
@@ -2859,7 +3215,7 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 		if !ok {
 			return errors.New("miner: deferred execution: the build computed no root")
 		}
-		r := internal.ExecutedResultFor(w.chainConfig, envCopy.header.Number.Uint64(), root, envCopy.receipts)
+		r := internal.ExecutedResultFor(w.chainConfig, envCopy.header.Number.Uint64(), root, envCopy.receipts, ownGasUsed, ownRequestsHash)
 		exec = &r
 	}
 	dFinalize := time.Since(tCommitStart)
@@ -2963,7 +3319,10 @@ func (w *worker) commit(env *environment, writer state.WriterWithChangeSets, ibs
 		}
 		sort.Sort(hs)
 
-		event.GlobalEvent.Send(common.MinedEntireEvent{
+		// TrySend: this is the leader's build path, and minedBlock RPC
+		// clients pace the subscribers. A full subscriber has its oldest
+		// queued block replaced by this one; none is waited for.
+		event.GlobalEvent.TrySend(common.MinedEntireEvent{
 			Entire: state.EntireCode{
 				Codes:    hs,
 				Headers:  needHeaders,
@@ -3141,4 +3500,15 @@ func (w *worker) parentExecutedResult(tx kv.Getter, header *block.Header) (rawdb
 		return rawdb.ExecutedResult{}, fmt.Errorf("parent %x of block %d unknown", parent[:8], header.Number.Uint64())
 	}
 	return internal.ExecutedResultOfHeader(w.chainConfig, tx, ph)
+}
+
+// clonePendingMap copies the map and its slice headers (not the
+// transactions) so a later NewTxByPriceAndNonce on the copy starts from every
+// account's first transaction even after the original has been consumed.
+func clonePendingMap(pending map[types.Address][]*transaction.Transaction) map[types.Address][]*transaction.Transaction {
+	out := make(map[types.Address][]*transaction.Transaction, len(pending))
+	for from, list := range pending {
+		out[from] = list
+	}
+	return out
 }

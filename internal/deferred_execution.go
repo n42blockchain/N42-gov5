@@ -20,7 +20,8 @@ import (
 
 // Deferred execution (ChainConfig.DeferredExecutionTime; agreed cross-client
 // in n42-rs docs/PHASE_D_DEFERRED_EXECUTION.md): from the fork, a header's
-// Root, ReceiptHash, Bloom and GasUsed are the PARENT's executed values.
+// Root, ReceiptHash, Bloom and GasUsed are the PARENT's executed values, and
+// on profile 1 so is RequestsHash (AM25: the EIP-7685 requests hash).
 // Every node stores its own execution result of each block it applies
 // (rawdb.ExecutedResult); the next header is checked against it, and the
 // builder stamps it into the header it builds on top. The first deferred
@@ -36,7 +37,13 @@ func ExecutedResultOfHeader(config *params.ChainConfig, tx kv.Getter, h *block.H
 		// Before the fork a header carries its own result; so does the
 		// genesis header (nothing executed before it, and nothing stores a
 		// result for it).
-		return rawdb.ExecutedResult{Root: h.Root, ReceiptHash: h.ReceiptHash, Bloom: h.Bloom, GasUsed: h.GasUsed}, nil
+		// The requests hash likewise (sha256("") on a profile-1 genesis,
+		// which block 1 carries).
+		rh := rawdb.EmptyRequestsHash
+		if h.RequestsHash != nil {
+			rh = *h.RequestsHash
+		}
+		return rawdb.ExecutedResult{Root: h.Root, ReceiptHash: h.ReceiptHash, Bloom: h.Bloom, GasUsed: h.GasUsed, RequestsHash: rh}, nil
 	}
 	r, ok, err := rawdb.ReadExecutedResult(tx, h.Hash())
 	if err != nil {
@@ -83,7 +90,11 @@ func seededResult(tx kv.Getter, h *block.Header) (rawdb.ExecutedResult, bool) {
 	if child == nil || child.ParentHash != h.Hash() {
 		return rawdb.ExecutedResult{}, false
 	}
-	return rawdb.ExecutedResult{Root: child.Root, ReceiptHash: child.ReceiptHash, Bloom: child.Bloom, GasUsed: child.GasUsed}, true
+	rh := rawdb.EmptyRequestsHash
+	if child.RequestsHash != nil {
+		rh = *child.RequestsHash
+	}
+	return rawdb.ExecutedResult{Root: child.Root, ReceiptHash: child.ReceiptHash, Bloom: child.Bloom, GasUsed: child.GasUsed, RequestsHash: rh}, true
 }
 
 // ExecutedOrSeededResult is executedOrSeededResult for the block builder.
@@ -130,7 +141,7 @@ func checkDeferredHeader(config *params.ChainConfig, tx kv.Getter, header, paren
 	if err != nil {
 		return err
 	}
-	if err := compareDeferredResult(header, want); err != nil {
+	if err := compareDeferredResult(config, header, target, want); err != nil {
 		if target != parent {
 			reportLaggedEquivocation(header, target, err)
 		}
@@ -139,8 +150,31 @@ func checkDeferredHeader(config *params.ChainConfig, tx kv.Getter, header, paren
 	return nil
 }
 
-// compareDeferredResult compares header's execution fields with want.
-func compareDeferredResult(header *block.Header, want rawdb.ExecutedResult) error {
+// checkDeferredHeaderAgainst is checkDeferredHeader at depth 1 with the
+// parent's stored result supplied by stored (range catch-up pipelining: the
+// parent's write is in flight and its result is the one the hand-off
+// computed). A parent before the fork, or the genesis, still answers with its
+// own header fields.
+func checkDeferredHeaderAgainst(config *params.ChainConfig, header, parent *block.Header, stored func() (rawdb.ExecutedResult, error)) error {
+	var want rawdb.ExecutedResult
+	var err error
+	if config == nil || !config.IsDeferredExecution(parent.Time) || parent.Number.Uint64() == 0 {
+		want, err = ExecutedResultOfHeader(config, nil, parent)
+	} else {
+		want, err = stored()
+	}
+	if err != nil {
+		return err
+	}
+	return compareDeferredResult(config, header, parent, want)
+}
+
+// compareDeferredResult compares header's execution fields with want, this
+// node's result of target (the block header reports).
+func compareDeferredResult(config *params.ChainConfig, header, target *block.Header, want rawdb.ExecutedResult) error {
+	// Cross-client divergence log, one line per differing field; the
+	// verdict below is unchanged.
+	logDeferredMismatches(config, header, target, want)
 	if header.Root != want.Root {
 		return fmt.Errorf("deferred execution: header %d carries state root %x, this node executed %x", header.Number.Uint64(), header.Root[:8], want.Root[:8])
 	}
@@ -153,8 +187,19 @@ func compareDeferredResult(header *block.Header, want rawdb.ExecutedResult) erro
 	if header.GasUsed != want.GasUsed {
 		return fmt.Errorf("deferred execution: header %d carries gas used %d, this node executed %d", header.Number.Uint64(), header.GasUsed, want.GasUsed)
 	}
+	if RequestsHashDeferred(config, header.Time) && (header.RequestsHash == nil || *header.RequestsHash != want.RequestsHash) {
+		got := "absent"
+		if header.RequestsHash != nil {
+			got = header.RequestsHash.Hex()
+		}
+		return fmt.Errorf("%w: header %d carries %s, this node executed %s", ErrDeferredRequestsHash, header.Number.Uint64(), got, want.RequestsHash.Hex())
+	}
 	return nil
 }
+
+// ErrDeferredRequestsHash: on profile 1 (AM25) a header's requestsHash is not
+// the EIP-7685 requests hash of this node's execution of the parent.
+var ErrDeferredRequestsHash = errors.New("deferred execution: requestsHash is not the parent's executed EIP-7685 requests hash")
 
 // ReceiptsRootFor is the receipts root a header carries for receipts, the
 // rule ValidateState checks against: the native concat root, or the
@@ -196,17 +241,23 @@ func receiptsResultAndRow(config *params.ChainConfig, number uint64, receipts []
 }
 
 // ExecutedResultFor assembles the stored result of a block from what
-// executing it produced.
-func ExecutedResultFor(config *params.ChainConfig, number uint64, root types.Hash, receipts []*block.Receipt) rawdb.ExecutedResult {
+// executing it produced. gasUsed is the block's header gas figure
+// (HeaderGasUsed): under Amsterdam the EIP-8037 max(block regular gas, block
+// state gas) without refunds, which is not the receipts' cumulative gas.
+// requestsHash is the block's EIP-7685 requests hash (ExecutionRequestsHash
+// of what ProcessExecutionBlockEnd returned; sha256("") without requests).
+func ExecutedResultFor(config *params.ChainConfig, number uint64, root types.Hash, receipts []*block.Receipt, gasUsed uint64, requestsHash types.Hash) rawdb.ExecutedResult {
 	r, _ := receiptsResultAndRow(config, number, receipts, false)
-	r.Root = root
+	r.Root, r.GasUsed, r.RequestsHash = root, gasUsed, requestsHash
 	return r
 }
 
 // receiptsResultFuture is ExecutedResultFor's receipts part (receipts root,
-// bloom, gas used) of one block, computed on its own goroutine as soon as
-// the receipts are final. At 163k transactions it is ~45 ms of hashing that
-// otherwise ran serially inside the write.
+// bloom) of one block, computed on its own goroutine as soon as the receipts
+// are final. At 163k transactions it is ~45 ms of hashing that otherwise ran
+// serially inside the write. Its GasUsed is the receipts' cumulative gas and
+// its RequestsHash is unset: every user puts the block's own figures in
+// (executedResultFrom, pendingResult).
 //
 // It also encodes the block's Receipts row, which the write appends before
 // anything else, in the same pass over the receipts.
@@ -214,7 +265,7 @@ type receiptsResultFuture struct {
 	hash     types.Hash
 	receipts []*block.Receipt
 	done     chan struct{}
-	result   rawdb.ExecutedResult // Root unset
+	result   rawdb.ExecutedResult // Root and RequestsHash unset
 
 	// encodedDone closes when encoded is set. With the split on it may close
 	// after (or before) done: nothing may assume one implies the other.
@@ -336,6 +387,49 @@ func (f *receiptsResultFuture) resultFor(hash types.Hash, root types.Hash, recei
 	r := f.result
 	r.Root = root
 	return r, true
+}
+
+// ReceiptsGasUsed is the last receipt's cumulative gas: the header gas
+// figure of a block before Amsterdam.
+func ReceiptsGasUsed(receipts []*block.Receipt) uint64 {
+	if n := len(receipts); n > 0 && receipts[n-1] != nil {
+		return receipts[n-1].CumulativeGasUsed
+	}
+	return 0
+}
+
+// executedGasForWrite is the gas figure stored with a block's deferred
+// result when the leader's hint does not apply: the figure execution
+// returned (blockGas), else the hint's (it is the same block's
+// transactions; only the root disagreed), else, before Amsterdam, the
+// receipts' cumulative gas. An Amsterdam block with neither has no figure.
+func executedGasForWrite(config *params.ChainConfig, header *block.Header, receipts []*block.Receipt, blockGas *uint64, hint rawdb.ExecutedResult, hinted bool) (uint64, error) {
+	switch {
+	case blockGas != nil:
+		return *blockGas, nil
+	case hinted:
+		return hint.GasUsed, nil
+	case config == nil || !config.IsGlamsterdam(header.Time):
+		return ReceiptsGasUsed(receipts), nil
+	}
+	return 0, fmt.Errorf("deferred execution: block %d has no EIP-8037 gas figure to store", header.Number.Uint64())
+}
+
+// executedRequestsHashForWrite is the requests hash stored with a block's
+// deferred result when the leader's hint does not apply: what the block's
+// end-of-block processing recorded on its state (own), else the hint's,
+// else, where no header carries it deferred (not profile 1), the value of no
+// requests. A profile-1 block with neither has no figure.
+func executedRequestsHashForWrite(config *params.ChainConfig, header *block.Header, own types.Hash, ownSet bool, hint rawdb.ExecutedResult, hinted bool) (types.Hash, error) {
+	switch {
+	case ownSet:
+		return own, nil
+	case hinted:
+		return hint.RequestsHash, nil
+	case !RequestsHashDeferred(config, header.Time):
+		return rawdb.EmptyRequestsHash, nil
+	}
+	return types.Hash{}, fmt.Errorf("deferred execution: block %d has no EIP-7685 requests hash to store", header.Number.Uint64())
 }
 
 // RememberExecutedResult hands a sealed block's write the execution result

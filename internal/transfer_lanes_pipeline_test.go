@@ -119,8 +119,8 @@ func TestTransferLanesLagPipeline(t *testing.T) {
 			require.Equal(t, on.used, check.checked, "check mode compared other blocks than the lanes took")
 			require.Equal(t, off.results, on.results, "executed results, lanes on")
 			require.Equal(t, off.results, check.results, "executed results, lanes check")
-			requireSameTables(t, off.tables, on.tables, "lanes on")
-			requireSameTables(t, off.tables, check.tables, "lanes check")
+			requireSameDumps(t, off.tables, on.tables, "lanes on")
+			requireSameDumps(t, off.tables, check.tables, "lanes check")
 		})
 	}
 }

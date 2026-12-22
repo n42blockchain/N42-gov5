@@ -63,6 +63,11 @@ type Genesis struct {
 	// SlotNumber is the genesis header's EIP-7843 slot number; it is only
 	// written into the header when Amsterdam is active at genesis.
 	SlotNumber uint64 `json:"slotNumber,omitempty"`
+
+	// rawConfig is the "config" object as written in the genesis file. The
+	// Profile-1 configDigest (AM39) is computed from it, with no client
+	// default applied; it is nil for a genesis built in code.
+	rawConfig json.RawMessage
 }
 
 type GenesisAlloc map[types.Address]GenesisAccount
@@ -108,6 +113,35 @@ type genesisAccountJSON struct {
 // UnmarshalJSON accepts both the repository's native genesis format and
 // Hive/Geth-style genesis files where numeric and byte fields are hex strings.
 func (g *Genesis) UnmarshalJSON(input []byte) error {
+	// A config that names n42Profile is held to the profile's field set
+	// before anything else reads it (standard P4: fail closed at start-up).
+	var rawCfg struct {
+		Config json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(input, &rawCfg); err != nil {
+		return err
+	}
+	profile := params.ConfigJSONDeclaresProfile(rawCfg.Config)
+	// AM39 key and literal rules over the whole file, token by token, before
+	// any struct decoding. A file naming n42Profile anywhere (any case) is
+	// scanned, so a duplicate or case-variant "config" cannot hide it.
+	if profile || bytes.Contains(bytes.ToLower(input), []byte("n42profile")) {
+		if err := params.CheckProfile1GenesisJSON(input); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+	}
+	if profile {
+		if err := params.ValidateProfile1ConfigJSON(rawCfg.Config); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+		// AM39 field rules (every table field present, canonical integers,
+		// widths) on the raw config, before struct decoding can read a
+		// non-canonical value its own way.
+		if _, _, err := params.Profile1ConfigDigestJSON(rawCfg.Config); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+	}
+
 	var dec genesisJSON
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
@@ -184,8 +218,101 @@ func (g *Genesis) UnmarshalJSON(input []byte) error {
 		BlobGasUsed:   blobGasUsed,
 		ExcessBlobGas: excessBlobGas,
 		SlotNumber:    slotNumber,
+		rawConfig:     append(json.RawMessage(nil), rawCfg.Config...),
+	}
+	if profile {
+		if err := g.ValidateProfile1(); err != nil {
+			return fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
 	}
 	return nil
+}
+
+// isZeroGenesisBalance reports whether an alloc balance (decimal or 0x hex,
+// empty = 0) is zero; an unparsable balance is not zero here and fails later
+// where it is decoded.
+func isZeroGenesisBalance(s string) bool {
+	if s == "" {
+		return true
+	}
+	var v *uint256.Int
+	var err error
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		digits := strings.TrimLeft(s[2:], "0")
+		if digits == "" {
+			return true
+		}
+		v, err = uint256.FromHex("0x" + digits)
+	} else {
+		v, err = uint256.FromDecimal(s)
+	}
+	return err == nil && v.IsZero()
+}
+
+// ValidateProfile1 checks a Profile-1 genesis beyond its config: the config
+// values (ChainConfig.ValidateProfile1), a non-empty extraData equal to the
+// configDigest (AM39, replacing A6's empty extraData), a header
+// gasLimit equal to hotstuff.gasLimit (A23) and no zero-valued storage slot
+// and no storage-only entry in the alloc (A7, AM12; the storage-only entry
+// is also refused for every genesis when the block is built).
+func (g *Genesis) ValidateProfile1() error {
+	if g == nil || g.Config == nil {
+		return fmt.Errorf("missing chain config")
+	}
+	if err := g.Config.ValidateProfile1(); err != nil {
+		return err
+	}
+	// AM39: a non-empty extraData must be the configDigest. An empty one is
+	// still parsed so that the pre-AM39 vectors (V1-V11) replay unchanged
+	// until they are regenerated; init and every node start refuse it
+	// (CheckProfile1ConfigDigest).
+	if len(g.ExtraData) != 0 {
+		if err := g.CheckProfile1ConfigDigest(); err != nil {
+			return err
+		}
+	}
+	if g.GasLimit != g.Config.HotStuff.GasLimit {
+		return fmt.Errorf("profile 1: genesis gasLimit %d differs from config.hotstuff.gasLimit %d", g.GasLimit, g.Config.HotStuff.GasLimit)
+	}
+	for addr, account := range g.Alloc {
+		if account.Nonce == 0 && len(account.Code) == 0 && len(account.Storage) > 0 && isZeroGenesisBalance(account.Balance) {
+			return fmt.Errorf("profile 1: alloc %s has storage but nonce 0, zero balance and no code (storage-only entry, A7)", addr.Hex())
+		}
+		for key, value := range account.Storage {
+			if value == (types.Hash{}) {
+				return fmt.Errorf("profile 1: alloc %s storage slot %s has value 0 (A7)", addr.Hex(), key.Hex())
+			}
+		}
+	}
+	return nil
+}
+
+// Profile1ConfigDigest returns the AM39 configDigest of the genesis config
+// and its pre-image: from the config object as written in the file when the
+// genesis was read from JSON, else from the config values.
+func (g *Genesis) Profile1ConfigDigest() (types.Hash, []byte, error) {
+	if g == nil || g.Config == nil {
+		return types.Hash{}, nil, fmt.Errorf("missing chain config")
+	}
+	if g.rawConfig != nil {
+		return params.Profile1ConfigDigestJSON(g.rawConfig)
+	}
+	return g.Config.Profile1ConfigDigest()
+}
+
+// CheckProfile1ConfigDigest refuses a Profile-1 genesis whose extraData is
+// not exactly its 32-byte configDigest (AM39): empty, another length or the
+// digest of another configuration. A config that omits a field of the AM39
+// table is refused before any digest is computed. Other chains pass.
+func (g *Genesis) CheckProfile1ConfigDigest() error {
+	if g == nil || !g.Config.IsProfile1() {
+		return nil
+	}
+	digest, _, err := g.Profile1ConfigDigest()
+	if err != nil {
+		return fmt.Errorf("profile 1: configDigest: %w", err)
+	}
+	return params.CheckProfile1ExtraData(g.ExtraData, digest)
 }
 
 func decodeGenesisAlloc(input json.RawMessage) (GenesisAlloc, error) {

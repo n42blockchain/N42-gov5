@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/cs"
 	"github.com/n42blockchain/N42/internal/ethel"
+	"github.com/n42blockchain/N42/internal/testhooks"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/trie"
@@ -288,6 +289,14 @@ type enginePayloadExecutionResult struct {
 // NewEngineStateAdapter creates a new adapter.
 func NewEngineStateAdapter(db kv.RwDB, f *freezer.Freezer, cfg *params.ChainConfig, engine consensus.Engine) *EngineStateAdapter {
 	return &EngineStateAdapter{db: db, freezer: f, chainCfg: cfg, engine: engine}
+}
+
+// chainID returns the adapter's chain id, or 0 when it has none.
+func (a *EngineStateAdapter) chainID() uint64 {
+	if a.chainCfg == nil || a.chainCfg.ChainID == nil || !a.chainCfg.ChainID.IsUint64() {
+		return 0
+	}
+	return a.chainCfg.ChainID.Uint64()
 }
 
 // WithCSSource overrides Reorg's data source (e.g. cs.TieredSource
@@ -1019,7 +1028,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			ch := ibs.GetCodeHash(a)
 			csz := ibs.GetCodeSize(a)
 			log.Warn("DUMPSTATE", "block", blockNum, "addr", fmt.Sprintf("%x", a),
-				"balance", bal.String(), "nonce", non, "codeHash", ch.Hex(), "codeSize", csz)
+				"balance", bal.Hex(), "nonce", non, "codeHash", ch.Hex(), "codeSize", csz)
 			for _, slotHex := range strings.Split(os.Getenv("N42_DUMP_SLOTS"), ",") {
 				slotHex = strings.TrimSpace(strings.TrimPrefix(slotHex, "0x"))
 				if len(slotHex) == 0 {
@@ -1148,7 +1157,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	accounts, storage := ibs.DirtyAccountData()
 	stateOverlay := mergeEngineStateOverlay(overlayParentState, blockNum-1, accounts, storage, ibs.CodeHashes())
 
-	if persist && os.Getenv("N42_NOCOMMIT") == "1" {
+	// N42_NOCOMMIT=1: report a matching payload invalid and roll it back.
+	// A fault-injection hook: compiled in only with -tags testhooks and never
+	// admitted on chain 1144 (AM41).
+	if persist && testhooks.NoCommit(a.chainID()) {
 		log.Warn("NOCOMMIT: root MATCHED, rolling back (no persist)", "block", blockNum, "root", computedRoot.Hex())
 		return &enginePayloadExecutionResult{stateRoot: computedRoot,
 			validationError: fmt.Errorf("nocommit test")}, nil
@@ -1608,7 +1620,9 @@ func writeEnginePayloadBlock(tx kv.RwTx, blk *block.Block, receipts block.Receip
 		}
 	}
 	rawdb.WriteHeader(tx, header)
-	if err := rawdb.WriteReceipts(tx, header.Number.Uint64(), receipts); err != nil {
+	// No log index rows here: refused inside the index coverage, where
+	// eth_getLogs would read only the index (rawdb.WriteReceiptsUnindexed).
+	if err := rawdb.WriteReceiptsUnindexed(tx, header.Number.Uint64(), receipts); err != nil {
 		return types.Hash{}, err
 	}
 	rawdb.WriteTxLookupEntries(tx, blk)

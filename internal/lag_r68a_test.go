@@ -103,7 +103,7 @@ func TestLagHandoffLeanSameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "lean hand-off")
+			requireSameDumps(t, want, got, "lean hand-off")
 		})
 	}
 }
@@ -164,9 +164,9 @@ func TestLagWriterEarlyPrepDelaySameRows(t *testing.T) {
 				return tables
 			}
 			want := run(false, false, 0)
-			requireSameTables(t, want, run(true, false, 0), "early preparation")
-			requireSameTables(t, want, run(true, true, 0), "delayed early preparation")
-			requireSameTables(t, want, run(true, true, 3), "delayed early preparation at 3 shards")
+			requireSameDumps(t, want, run(true, false, 0), "early preparation")
+			requireSameDumps(t, want, run(true, true, 0), "delayed early preparation")
+			requireSameDumps(t, want, run(true, true, 3), "delayed early preparation at 3 shards")
 		})
 	}
 }
@@ -274,7 +274,7 @@ func TestAheadCollectCutSameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "collect cut")
+			requireSameDumps(t, want, got, "collect cut")
 		})
 	}
 }
@@ -306,5 +306,5 @@ func TestR68aAllFlagsSameRows(t *testing.T) {
 	}
 	want := run(false)
 	got := run(true)
-	requireSameTables(t, want, got, "all r68a flags")
+	requireSameDumps(t, want, got, "all r68a flags")
 }

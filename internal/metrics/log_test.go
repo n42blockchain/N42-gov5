@@ -68,10 +68,20 @@ func TestLogScaled(t *testing.T) {
 	logger := &captureLogger{}
 	go LogScaled(r, 5*time.Millisecond, time.Millisecond, logger)
 
-	deadline := time.Now().Add(100 * time.Millisecond)
+	wants := []string{"counter test.counter", "gauge test.gauge", "gauge test.gaugefloat64", "healthcheck test.healthcheck", "histogram test.histogram", "meter test.meter", "timer test.timer"}
+	// A dump is written line by line, so a snapshot can land mid-dump: wait
+	// until every metric has appeared, not merely the first line.
+	hasAll := func(joined string) bool {
+		for _, want := range wants {
+			if !strings.Contains(joined, want) {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		lines := logger.snapshot()
-		if len(lines) > 0 {
+		if hasAll(strings.Join(logger.snapshot(), "\n")) {
 			break
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -82,7 +92,7 @@ func TestLogScaled(t *testing.T) {
 		t.Fatal("LogScaled produced no output")
 	}
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{"counter test.counter", "gauge test.gauge", "gauge test.gaugefloat64", "healthcheck test.healthcheck", "histogram test.histogram", "meter test.meter", "timer test.timer"} {
+	for _, want := range wants {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected output to contain %q, got:\n%s", want, joined)
 		}

@@ -1,0 +1,28 @@
+{
+ "note": "Public data of the cellpinrestore test chain (fresh test genesis, not chain 94). No key or seed material.",
+ "pinCommit": "3fc75ccb",
+ "pinBinarySha256": "06807419019e857be5ae1d31523ba1503ef2f7a228a3e2e483cda858a91dad82",
+ "chainId": 41419,
+ "n42Profile": 1,
+ "genesisHash": "0x893bdc5d3201f5e064c96af92fa74b3c227aaadc4438915efeaa29ccac4064a8",
+ "leaderTenure": 8,
+ "epochLength": 32,
+ "validators": [
+  {
+   "address": "0xfceba458f747d83fb6b9ccb0596ed910160e81af",
+   "blsKey": "0x98e991bd988906c9ed1bde30ea54f82dfce370510657c5d92e10955e609b386b94539b0afb2c6dba0319413aa9029843"
+  },
+  {
+   "address": "0x44578938885f50f820ea0d77e9febb6cbd94e92d",
+   "blsKey": "0x87268326827fec6542906d91c349c2ba511d68bc9038a12522f7f8cbc1aefd763952d86b177e588a6b73ed838ab4d913"
+  },
+  {
+   "address": "0x3baad4e9d84bc9ec494be7d5a5c5823cc3a56c43",
+   "blsKey": "0x83da7aaa999e8a1a43d5cb4e0a2a310b1abb850a86b5097a26b0861c780dc66abd9a078aaae590e4177c737fcef05020"
+  },
+  {
+   "address": "0xe60c1c4e72226c6c802ee44d419ce5bd7aaeb739",
+   "blsKey": "0x828a73ca43a54a24fc1b8f6bca5144c8953a2dbba77ef27abfe014fd10c80ac9f0531ee0df52d8fab3bbb2cc54d5abca"
+  }
+ ]
+}

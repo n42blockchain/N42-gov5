@@ -60,7 +60,18 @@ type Miner struct {
 	cancel context.CancelFunc
 
 	group *errgroup.Group
+
+	// earlyTrigger holds the parent of a leader build trigger that arrived
+	// before the worker started (a restarted HotStuff leader can be asked to
+	// build within seconds of start). It is handed to the leader-build-failed
+	// hook once the worker starts, so consensus re-runs the build while the
+	// view still allows a proposal; nil when there is none.
+	earlyTrigger atomic.Pointer[types.Hash]
 }
+
+// errWorkerNotStarted is reported through the leader-build-failed hook for a
+// leader trigger that arrived before the worker was running.
+var errWorkerNotStarted = errors.New("miner worker not started when the leader build was triggered")
 
 func NewMiner(ctx context.Context, cfg *conf.Config, bc common.IBlockChain, engine consensus.Engine, txsPool common.ITxsPool, isLocalBlock func(header *block.Header) bool) *Miner {
 	group, errCtx := errgroup.WithContext(ctx)
@@ -121,12 +132,18 @@ func (m *Miner) runLoop() error {
 			if ok {
 				canStart = true
 				if !m.Mining() && shouldStart {
-					time.Sleep(5 * time.Second)
+					// A leader-driven engine (HotStuff) asks for a block per
+					// led view; a fixed delay here only loses the views led
+					// right after a restart (mxv131 view 430).
+					if usesTimerDrivenSealing(m.engine) {
+						time.Sleep(5 * time.Second)
+					}
 					m.mu.RLock()
 					cb := m.coinbase
 					m.mu.RUnlock()
 					m.SetCoinbase(cb)
 					m.worker.start()
+					m.replayEarlyTrigger()
 				}
 			}
 
@@ -145,6 +162,7 @@ func (m *Miner) runLoop() error {
 				m.SetCoinbase(addr)
 				if canStart {
 					m.worker.start()
+					m.replayEarlyTrigger()
 				}
 				shouldStart = true
 			}
@@ -204,9 +222,45 @@ func (m *Miner) PendingBlockAndReceipts() (block.IBlock, block.Receipts) {
 // TriggerBlockProduction triggers an immediate block production attempt.
 // Used by BFT consensus (e.g., HotStuff) to start block building when the
 // node becomes the leader for a new view.
+// SetLeaderBuildFailedHook registers fn to be told when a leader build pinned
+// to a parent is abandoned because that parent is no longer the applied head
+// (a passive import moved it mid-build). fn runs on the worker goroutine and
+// must not block. nil clears it.
+func (m *Miner) SetLeaderBuildFailedHook(fn func(parent types.Hash, err error)) {
+	if fn == nil {
+		m.worker.leaderBuildFailed.Store(nil)
+		return
+	}
+	m.worker.leaderBuildFailed.Store(&fn)
+}
+
+// replayEarlyTrigger hands a leader trigger that arrived before the worker
+// started to the leader-build-failed hook. Consensus decides whether the view
+// still allows a proposal (it re-checks view, leadership and phase); the
+// miner never builds on its own for a stale request.
+func (m *Miner) replayEarlyTrigger() {
+	p := m.earlyTrigger.Swap(nil)
+	if p == nil {
+		return
+	}
+	fn := m.worker.leaderBuildFailed.Load()
+	if fn == nil {
+		log.Warn("miner: early leader trigger dropped, no rebuild hook", "parent", p.Hex()[:12])
+		return
+	}
+	log.Info("miner: worker started, replaying an early leader trigger", "parent", p.Hex()[:12])
+	(*fn)(*p, errWorkerNotStarted)
+}
+
 func (m *Miner) TriggerBlockProduction(parentHash types.Hash) {
 	if !m.worker.isRunning() {
-		log.Warn("miner: build trigger while worker not running")
+		ph := parentHash
+		m.earlyTrigger.Store(&ph)
+		log.Warn("miner: build trigger while worker not running; kept for replay at worker start", "parent", parentHash.Hex()[:12])
+		// The worker may have started between the check and the store.
+		if m.worker.isRunning() {
+			m.replayEarlyTrigger()
+		}
 		return
 	}
 	// Preserve an in-flight build when consensus confirms its parent. The
@@ -299,6 +353,23 @@ func (m *Miner) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) error)
 		return cc.CommitToCanonical(hash)
 	}
 	return nil
+}
+
+// HeldBlock returns the block hash when the chain holds it (header and
+// body), nil otherwise. A restarted HotStuff leader reads the block it is
+// bound to in its start view through it (hotstuff.HeldBlockRepusher).
+func (m *Miner) HeldBlock(hash types.Hash) block.IBlock {
+	b, err := m.worker.chain.GetBlockByHash(hash)
+	if err != nil || b == nil || b.Hash() != hash {
+		return nil
+	}
+	return b
+}
+
+// RepushBlock pushes a held block to the peers again, as the worker does
+// when it re-proposes an already-imported block.
+func (m *Miner) RepushBlock(b block.IBlock) error {
+	return m.worker.chain.SealedBlock(b)
 }
 
 // SetZKProverService sets the ZK prover service on the miner's worker.

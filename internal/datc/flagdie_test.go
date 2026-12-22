@@ -10,6 +10,7 @@ package datc
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -19,12 +20,32 @@ func TestFlagDieHelper(t *testing.T) {
 	case "reframe-noout":
 		runReframe(nil)
 	case "setstart-noforce":
-		runSetStart([]string{"-out", t.TempDir()})
+		runSetStart([]string{"-out", os.Getenv("DATC_TEST_DIR")})
 	case "benchplan-nojson":
-		runBenchPlan([]string{"-out", t.TempDir(), "-contracts", "x"})
+		runBenchPlan([]string{"-out", os.Getenv("DATC_TEST_DIR"), "-contracts", "x"})
 	default:
 		t.Skip("run via the matching TestXxxExits")
 	}
+}
+
+// assertNoTmpLeak snapshots os.TempDir()/<prefix>* now and fails the test at
+// cleanup if a new entry appeared (a dying child must not leave dirs behind).
+func assertNoTmpLeak(t *testing.T, prefix string) {
+	t.Helper()
+	before := map[string]bool{}
+	old, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+	for _, p := range old {
+		before[p] = true
+	}
+	t.Cleanup(func() {
+		now, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+		for _, p := range now {
+			// Registered first, so this runs after the test's own TempDir removal.
+			if !before[p] {
+				t.Errorf("leaked temp entry %s", p)
+			}
+		}
+	})
 }
 
 func TestRunReframeMissingOutExits(t *testing.T) {
@@ -38,7 +59,7 @@ func TestRunReframeMissingOutExits(t *testing.T) {
 }
 
 func TestRunSetStartMissingForceExits(t *testing.T) {
-	code, out := runHelperSubprocess(t, "^TestFlagDieHelper$", "DATC_HELPER=setstart-noforce")
+	code, out := runHelperSubprocess(t, "^TestFlagDieHelper$", "DATC_HELPER=setstart-noforce", "DATC_TEST_DIR="+t.TempDir())
 	if code != 1 {
 		t.Fatalf("expected exit 1, got %d (output: %s)", code, out)
 	}
@@ -48,7 +69,7 @@ func TestRunSetStartMissingForceExits(t *testing.T) {
 }
 
 func TestRunBenchPlanMissingJSONExits(t *testing.T) {
-	code, out := runHelperSubprocess(t, "^TestFlagDieHelper$", "DATC_HELPER=benchplan-nojson")
+	code, out := runHelperSubprocess(t, "^TestFlagDieHelper$", "DATC_HELPER=benchplan-nojson", "DATC_TEST_DIR="+t.TempDir())
 	if code != 1 {
 		t.Fatalf("expected exit 1, got %d (output: %s)", code, out)
 	}

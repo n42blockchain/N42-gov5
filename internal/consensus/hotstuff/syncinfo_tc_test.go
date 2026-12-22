@@ -197,14 +197,15 @@ func TestSyncInfoTCViewJump(t *testing.T) {
 		t.Fatalf("engine should start at view 1, got %d", engine.roundState.CurrentView())
 	}
 
-	// A vote (any view) carrying the piggybacked TC.
+	// A vote (any view, validly signed by a member) carrying the
+	// piggybacked TC: nothing is taken from a rejected carrier.
 	msg := ConsensusMsg{
 		Type: MsgVote,
 		Payload: &Vote{
 			View:      6,
 			BlockHash: types.Hash{0xAB},
 			Voter:     0,
-			Signature: bytes.Repeat([]byte{0x01}, 96),
+			Signature: setup.keys[0].Sign(engine.voteSigningMessage(6, types.Hash{0xAB})).Marshal(),
 			HighTC:    tcert,
 		},
 	}

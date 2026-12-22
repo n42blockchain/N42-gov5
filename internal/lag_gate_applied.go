@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/params"
 )
 
 // The leader gate on the applied result (docs/QS_MULTI_MILLION_DESIGN.md
@@ -97,7 +98,7 @@ func (bc *BlockChain) pendingExecutedResult(hash types.Hash) (rawdb.ExecutedResu
 // N42_LAG_GATE_APPLIED says (the E=1 executor serves it, e1.go).
 func (bc *BlockChain) inflightExecutedResult(hash types.Hash) (rawdb.ExecutedResult, bool) {
 	j := bc.lagWritePending(hash)
-	if j == nil || !j.execRootOK || j.hdr == nil || bc.chainConfig == nil || !bc.chainConfig.IsDeferredExecution(j.hdr.Time) {
+	if j == nil || !j.exec.rootOK || j.hdr == nil || bc.chainConfig == nil || !bc.chainConfig.IsDeferredExecution(j.hdr.Time) {
 		return rawdb.ExecutedResult{}, false
 	}
 	f := j.future
@@ -109,8 +110,19 @@ func (bc *BlockChain) inflightExecutedResult(hash types.Hash) (rawdb.ExecutedRes
 	default:
 		return rawdb.ExecutedResult{}, false
 	}
-	r := f.result
-	r.Root = j.execRoot
+	return pendingResult(bc.chainConfig, j.hdr, f.result, j.exec, j.blockGas)
+}
+
+// pendingResult completes a finished receipts part with what execution
+// answered for the block -- root, header gas figure, requests hash -- exactly
+// as the write stores it (executedResultFrom). false: no requests hash is
+// known where a header must carry it.
+func pendingResult(config *params.ChainConfig, hdr *block.Header, r rawdb.ExecutedResult, own executedState, blockGas uint64) (rawdb.ExecutedResult, bool) {
+	rh, err := executedRequestsHashForWrite(config, hdr, own.requests, own.requestsOK, rawdb.ExecutedResult{}, false)
+	if err != nil || !own.rootOK {
+		return rawdb.ExecutedResult{}, false
+	}
+	r.Root, r.GasUsed, r.RequestsHash = own.root, blockGas, rh
 	return r, true
 }
 
@@ -118,7 +130,7 @@ func (bc *BlockChain) inflightExecutedResult(hash types.Hash) (rawdb.ExecutedRes
 // memory, unless its write is durable first (the imported hook then tells
 // consensus).
 func (bc *BlockChain) lagResultReadySoon(j *lagWriteJob) {
-	if !lagGateApplied || !j.execRootOK || !j.future.matches(j.hash, j.receipts) {
+	if !lagGateApplied || !j.exec.rootOK || !j.future.matches(j.hash, j.receipts) {
 		return
 	}
 	fn := bc.lagExec.resultHook.Load()
@@ -183,7 +195,10 @@ var lagEarlyResultForTest func(bc *BlockChain, hash types.Hash, r rawdb.Executed
 // hand-off.
 type lagEarlyResult struct {
 	hash   types.Hash
-	root   types.Hash
+	hdr    *block.Header
+	config *params.ChainConfig
+	exec   executedState
+	gas    uint64
 	future *receiptsResultFuture
 	// gone closes once the result is withdrawn.
 	gone chan struct{}
@@ -198,9 +213,7 @@ func (e *lagEarlyResult) result() (rawdb.ExecutedResult, bool) {
 	default:
 		return rawdb.ExecutedResult{}, false
 	}
-	r := e.future.result
-	r.Root = e.root
-	return r, true
+	return pendingResult(e.config, e.hdr, e.future.result, e.exec, e.gas)
 }
 
 // lagPublishEarlyResult publishes blk's executed result (the import's
@@ -209,7 +222,7 @@ func (e *lagEarlyResult) result() (rawdb.ExecutedResult, bool) {
 // switch or the applied gate off, a block not under deferred execution, no
 // computed root, or no receipts part for these receipts. The caller
 // withdraws it (lagWithdrawEarlyResult) once the hand-off returned.
-func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.Receipt, ibs *state.IntraBlockState) *lagEarlyResult {
+func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.Receipt, ibs *state.IntraBlockState, blockGas uint64) *lagEarlyResult {
 	if !lagResultEarlyOn || !lagGateApplied || blk == nil || ibs == nil || bc.chainConfig == nil {
 		return nil
 	}
@@ -222,11 +235,11 @@ func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.
 	if !f.matches(hash, receipts) {
 		return nil
 	}
-	root, ok := ibs.LastIntermediateRoot()
-	if !ok {
+	exec := executedStateOf(ibs)
+	if !exec.rootOK {
 		return nil
 	}
-	e := &lagEarlyResult{hash: hash, root: root, future: f, gone: make(chan struct{})}
+	e := &lagEarlyResult{hash: hash, hdr: hdr, config: bc.chainConfig, exec: exec, gas: blockGas, future: f, gone: make(chan struct{})}
 	bc.lagWrite.early.Store(e)
 	lagResultsEarly.Add(1)
 	fn := bc.lagExec.resultHook.Load()

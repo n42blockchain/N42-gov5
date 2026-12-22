@@ -119,7 +119,7 @@ func TestLagWriterFrameStoreSameRows(t *testing.T) {
 		got.bc.lock.Unlock()
 		d := dumpTables(t, got.db)
 		require.Empty(t, d[modules.Frames], "after block %d: frames in the chaindata", i+1)
-		requireSameTables(t, withoutFrames(want[i]), d, "after block "+itoa(i+1))
+		requireSameDumps(t, withoutFrames(want[i]), d, "after block "+itoa(i+1))
 		require.Equal(t, want[i][modules.Frames], dumpTables(t, fdb)[modules.Frames], "after block %d: frame store", i+1)
 		require.Equal(t, ref.result(b.Hash()), got.result(b.Hash()))
 	}

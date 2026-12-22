@@ -274,6 +274,13 @@ fmt:
 	@echo "==> gofmt -w"
 	gofmt -w $$(find . -name '*.go' -not -path './vendor/*')
 
+.PHONY: uint256-sweep uint256-sweep-update
+uint256-sweep:
+	@scripts/uint256-sweep.sh check
+
+uint256-sweep-update:
+	@scripts/uint256-sweep.sh update
+
 vet:
 	@echo "==> go vet ./..."
 	$(GO) vet ./...

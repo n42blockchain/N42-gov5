@@ -342,9 +342,9 @@ func tryDirectTransfer(evm *vm2.EVM, rd *parallel.ParallelStateReader, wr *paral
 	s.from.Balance.Sub(&s.from.Balance, &sc.mgval)
 	s.from.Nonce = nonce + 1
 	s.from.Balance.Sub(&s.from.Balance, sh.val)
-	s.to.Balance.Add(&s.to.Balance, sh.val)
+	u256.SatAdd(&s.to.Balance, &s.to.Balance, sh.val)
 	if s.to.Balance.IsZero() {
-		return fail() // wrapped: leave it to the EVM path's semantics
+		return fail() // an empty recipient: leave it to the EVM path's semantics
 	}
 
 	// FinalizeTx: the dirty accounts in address order.
@@ -513,9 +513,9 @@ func tryDirectTransferPlan(evm *vm2.EVM, rd *parallel.ParallelStateReader, wr *p
 	s.from.Balance.Sub(&s.from.Balance, mgval)
 	s.from.Nonce = nonce + 1
 	s.from.Balance.Sub(&s.from.Balance, value)
-	s.to.Balance.Add(&s.to.Balance, value)
+	u256.SatAdd(&s.to.Balance, &s.to.Balance, value)
 	if s.to.Balance.IsZero() {
-		return fail() // wrapped: leave it to the EVM path's semantics
+		return fail() // an empty recipient: leave it to the EVM path's semantics
 	}
 
 	// FinalizeTx: the dirty accounts in address order.

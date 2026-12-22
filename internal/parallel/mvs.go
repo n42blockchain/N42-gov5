@@ -32,6 +32,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // execLean is N42_EXEC_LEAN=1 (default off): the exec wave's lean lookups.
@@ -488,7 +489,7 @@ func (e *mvEntry) readAccountAt(txIndex int, delta *uint256.Int, hint int) (full
 				delta.Set(&v.delta)
 				hasDelta = true
 			} else {
-				delta.Add(delta, &v.delta)
+				u256.SatAdd(delta, delta, &v.delta)
 			}
 			continue
 		}
@@ -526,7 +527,7 @@ func (m *MVS) Read(key LocationKey, txIndex int) ([]byte, int, uint32, bool) {
 	for i := idx - 1; i >= 0; i-- {
 		w := &e.versions[i]
 		if w.isDelta {
-			delta.Add(&delta, &w.delta)
+			u256.SatAdd(&delta, &delta, &w.delta)
 			continue
 		}
 		return composeAccount(w.value, &delta), w.txIndex, w.incarnation, true
@@ -603,7 +604,7 @@ func (m *MVS) ApplyShards(numTxs, lo, hi int, fn func(key LocationKey, value []b
 					if delta == nil {
 						delta = new(uint256.Int)
 					}
-					delta.Add(delta, &v.delta)
+					u256.SatAdd(delta, delta, &v.delta)
 					continue
 				}
 				// Copy value while holding the lock to avoid data race.

@@ -133,13 +133,13 @@ func TestSaveEquivocationEvidence(t *testing.T) {
 	next := types.Hash{0x02}
 
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveEquivocationEvidence(tx, ViewNumber(3), ValidatorIndex(1), prev, next)
+		return SaveEquivocationEvidence(tx, ViewNumber(3), ValidatorIndex(1), EvidenceKindVote, prev, next)
 	}); err != nil {
 		t.Fatalf("SaveEquivocationEvidence: %v", err)
 	}
 
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
-		val, err := tx.GetOne(modules.HotStuffState, []byte("equivocation/3/1"))
+		val, err := tx.GetOne(modules.HotStuffState, []byte("equivocation/3/1/vote"))
 		if err != nil {
 			return err
 		}

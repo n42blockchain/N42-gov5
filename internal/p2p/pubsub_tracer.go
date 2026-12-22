@@ -1,6 +1,9 @@
 package p2p
 
 import (
+	"sync/atomic"
+	"time"
+
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -18,7 +21,7 @@ type gossipTracer struct {
 }
 
 func (g gossipTracer) AddPeer(_ peer.ID, _ protocol.ID) {}
-func (g gossipTracer) RemovePeer(_ peer.ID)              {}
+func (g gossipTracer) RemovePeer(_ peer.ID)             {}
 
 // OnNewOutboundStream / OnClosedOutboundStream are required by
 // pubsub.RawTracer as of go-libp2p-pubsub v0.16.0. No metric is recorded —
@@ -75,7 +78,18 @@ func (g gossipTracer) UndeliverableMessage(msg *pubsub.Message) {
 		return
 	}
 	pubsubMessageUndeliverable.WithLabelValues(*msg.Topic).Inc()
+	// The library drops the message for a subscriber whose queue is full and
+	// says so only in its own Info log. Surface it: a dropped consensus
+	// message is a missing vote or timeout.
+	if n := undeliverableMessages.Add(1); n <= 5 || n%1000 == 0 {
+		log.Warn("Gossip message dropped: a local subscriber's queue is full",
+			"topic", *msg.Topic, "dropped", n)
+	}
 }
+
+// undeliverableMessages counts UndeliverableMessage events process-wide, to
+// throttle the warning above.
+var undeliverableMessages atomic.Uint64
 
 func (g gossipTracer) ThrottlePeer(p peer.ID) {
 	agent := agentFromPid(p, g.host.Peerstore())
@@ -89,6 +103,9 @@ func (g gossipTracer) RecvRPC(rpc *pubsub.RPC) {
 func (g gossipTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 	recordRPCMetrics(pubsubRPCSubSent, pubsubRPCSent, rpc)
 }
+
+// SendRPCCompleted is a no-op; required by pubsub.RawTracer since go-libp2p-pubsub v0.19.
+func (g gossipTracer) SendRPCCompleted(_ *pubsub.RPC, _ peer.ID, _ time.Duration) {}
 
 func (g gossipTracer) DropRPC(rpc *pubsub.RPC, _ peer.ID) {
 	recordRPCMetrics(pubsubRPCSubDrop, pubsubRPCDrop, rpc)

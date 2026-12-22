@@ -184,3 +184,46 @@ func ReadHeaderByHash(db kv.Getter, hash types.Hash) (*block.Header, error) {
 	}
 	return ReadHeader(db, hash, *number), nil
 }
+
+// DeleteNonCanonicalBlock removes a stored block that is not canonical at
+// its height: header, hash->number mapping, td, body record, its
+// transactions, verifiers, rewards, senders and the withdrawals sidecar.
+// Receipts and logs are keyed by number only and are not touched (a block
+// that never executed has none). It refuses a canonical block.
+//
+// That is its only guard. The caller must establish that the block is not
+// applied and is not an ancestor of the applied head (QMDB applied marker
+// and its lineage): a non-canonical block can still be the applied state,
+// for example a speculative block imported but not yet committed, and
+// deleting it would leave the applied head without its block. It also
+// leaves the bad-header mark (BadHeaderNumber) alone.
+func DeleteNonCanonicalBlock(tx kv.RwTx, hash types.Hash, number uint64) error {
+	canon, err := ReadCanonicalHash(tx, number)
+	if err != nil {
+		return err
+	}
+	if canon == hash {
+		return fmt.Errorf("block %d %x is canonical; refusing to delete it", number, hash)
+	}
+	key := modules.HeaderKey(number, hash)
+	body, err := ReadBodyForStorageByKey(tx, key)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		for i := uint64(0); i < uint64(body.TxAmount); i++ {
+			if err := tx.Delete(modules.BlockTx, modules.EncodeBlockNumber(body.BaseTxId+i)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, table := range []string{modules.BlockBody, modules.BlockVerify, modules.BlockRewards, modules.Senders, modules.HeaderTD, modules.Headers} {
+		if err := tx.Delete(table, key); err != nil {
+			return fmt.Errorf("delete %s of block %d: %w", table, number, err)
+		}
+	}
+	if err := DeleteEngineWithdrawalsRLP(tx, hash, number); err != nil {
+		return err
+	}
+	return tx.Delete(modules.HeaderNumber, hash[:])
+}

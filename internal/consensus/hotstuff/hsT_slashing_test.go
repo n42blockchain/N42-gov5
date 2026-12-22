@@ -27,7 +27,7 @@ func TestProcessPendingSlashing_SlashesPersistedEvidence(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	db := memdb.NewTestDB(t)
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveEquivocationEvidence(tx, 1, 0, setup.validators[0].Address.Hash(), setup.validators[1].Address.Hash())
+		return SaveEquivocationEvidence(tx, 1, 0, EvidenceKindVote, setup.validators[0].Address.Hash(), setup.validators[1].Address.Hash())
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestProcessPendingSlashing_UnknownValidatorIndexSkipped(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	db := memdb.NewTestDB(t)
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveEquivocationEvidence(tx, 1, 99, setup.validators[0].Address.Hash(), setup.validators[1].Address.Hash())
+		return SaveEquivocationEvidence(tx, 1, 99, EvidenceKindVote, setup.validators[0].Address.Hash(), setup.validators[1].Address.Hash())
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -125,18 +125,17 @@ func (f *Filter) Logs(ctx context.Context) ([]*block.Log, error) {
 	if f.end < 0 {
 		end = head
 	}
-	// Try indexed log lookup first; fall back to unindexed if the index is
-	// not available or an error occurs.
-	logs, indexed, err := f.indexedLogs(ctx, end)
+	// The log index covers only blocks >= the coverage marker (see
+	// rawdb.MarkLogIndexedFrom); below it, or everywhere when the marker is
+	// absent (history written by replay-v2 or a snapshot import), the index
+	// is incomplete and an empty bitmap would read as "no logs". Split the
+	// range there: [begin, indexedFrom-1] goes through the bloom-gated
+	// receipt scan, [indexedFrom, end] through the index. Both halves are
+	// bounded the same way: the RPC layer caps the span at
+	// maxFilterBlockRange blocks (api.go) and the result at maxLogResults.
+	logs, err := f.splitLogs(ctx, end)
 	if err != nil {
 		return logs, err
-	}
-	if !indexed {
-		// Index unavailable — fall back to full scan.
-		logs, err = f.unindexedLogs(ctx, end)
-		if err != nil {
-			return logs, err
-		}
 	}
 
 	if pending {
@@ -145,6 +144,65 @@ func (f *Filter) Logs(ctx context.Context) ([]*block.Log, error) {
 			return nil, err
 		}
 		logs = append(logs, pendingLogs...)
+	}
+	return logs, err
+}
+
+// logIndexedFrom reads the log index coverage marker. ok is false when the
+// marker is absent (or there is no database): the index then covers nothing.
+func (f *Filter) logIndexedFrom(ctx context.Context) (from uint64, ok bool, err error) {
+	if f.db == nil {
+		return 0, false, nil
+	}
+	tx, err := f.db.BeginRo(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	return rawdb.ReadLogIndexedFrom(tx)
+}
+
+// splitLogs serves [f.begin, end]: the part below the log index coverage
+// marker by the gated scan (unindexedLogs), the rest by the index
+// (indexedLogs, itself falling back to the scan when the query has no
+// address/topic criteria). Each block is read by exactly one half, in
+// ascending order, and the combined result is capped at maxLogResults. A
+// missing header below the tip is an error on either half, as before.
+func (f *Filter) splitLogs(ctx context.Context, end uint64) ([]*block.Log, error) {
+	if f.begin > int64(end) {
+		return nil, nil
+	}
+	indexedFrom, covered, err := f.logIndexedFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var logs []*block.Log
+	if !covered || uint64(f.begin) < indexedFrom {
+		scanEnd := end
+		if covered && indexedFrom-1 < scanEnd {
+			scanEnd = indexedFrom - 1
+		}
+		logs, err = f.unindexedLogs(ctx, scanEnd)
+		if err != nil || len(logs) >= maxLogResults {
+			return logs, err
+		}
+		if !covered {
+			return logs, nil
+		}
+		// unindexedLogs stops early (without error) past the chain tip;
+		// the indexed half then starts at indexedFrom regardless.
+		f.begin = int64(indexedFrom)
+		if f.begin > int64(end) {
+			return logs, nil
+		}
+	}
+	found, indexed, err := f.indexedLogs(ctx, end)
+	if err == nil && !indexed {
+		found, err = f.unindexedLogs(ctx, end)
+	}
+	logs = append(logs, found...)
+	if len(logs) > maxLogResults {
+		logs = logs[:maxLogResults]
 	}
 	return logs, err
 }
@@ -262,12 +320,13 @@ func (f *Filter) unindexedLogs(ctx context.Context, end uint64) ([]*block.Log, e
 }
 
 // blockLogs returns the logs matching the filter criteria within a single block.
-// It uses the header's on-chain Bloom filter to skip blocks that cannot
-// contain matching logs.  If the header cannot be cast to *block.Header the
-// bloom check is skipped and checkMatches is called unconditionally.
+// It uses the block's logsBloom (see executedBloom) to skip blocks that cannot
+// contain matching logs. If the header cannot be cast to *block.Header, or the
+// block's bloom is not known, the bloom check is skipped and checkMatches is
+// called unconditionally.
 func (f *Filter) blockLogs(ctx context.Context, header block.IHeader) (logs []*block.Log, err error) {
 	if h, ok := header.(*block.Header); ok {
-		if !bloomFilter(h.Bloom, f.addresses, f.topics) {
+		if bloom, known := executedBloom(f.api, h); known && !bloomFilter(bloom, f.addresses, f.topics) {
 			return logs, nil
 		}
 	}
@@ -277,6 +336,31 @@ func (f *Filter) blockLogs(ctx context.Context, header block.IHeader) (logs []*b
 	}
 	logs = append(logs, found...)
 	return logs, nil
+}
+
+// executedBloom returns the logsBloom of the block whose header is h: the
+// bloom over the block's OWN receipts. Before deferred execution that is
+// h.Bloom. With deferred execution (ChainConfig.IsDeferredExecution, always
+// on profile 1) a header carries its parent's executed values, so h.Bloom is
+// block N-1's bloom and must not gate block N: block N's bloom is the Bloom
+// of its canonical child, header N+1. known is false when header N+1 is
+// absent (N is the tip) or is not N's child; the caller must then read the
+// receipts instead of skipping the block. The header field itself is left
+// as the chain defines it.
+func executedBloom(api Api, h *block.Header) (bloom block.Bloom, known bool) {
+	bc := api.BlockChain()
+	if bc == nil || h.Number == nil {
+		return h.Bloom, true
+	}
+	cfg := bc.Config()
+	if cfg == nil || !cfg.IsDeferredExecution(h.Time) || h.Number.IsZero() {
+		return h.Bloom, true
+	}
+	next := new(uint256.Int).AddUint64(h.Number, 1)
+	if child, ok := bc.GetHeaderByNumber(next).(*block.Header); ok && child != nil && child.ParentHash == h.Hash() {
+		return child.Bloom, true
+	}
+	return block.Bloom{}, false
 }
 
 // checkMatches checks if the receipts belonging to the given header contain any log events that

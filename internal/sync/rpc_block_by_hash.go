@@ -58,7 +58,7 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 		// chunk"), indistinguishable from a real transport fault — and since
 		// the fetch fans out to every peer while typically only the leader has
 		// the block, the log drowned in phantom EOF errors.
-		writeErrorResponseToStream(responseCodeServerError, "block not found", stream, s.cfg.p2p)
+		writeErrorResponseToStream(blockByHashMissCode(), "block not found", stream, s.cfg.p2p)
 		return
 	}
 	// Debug, not Info: this fires once PER PEER PER FAN-OUT of a single
@@ -215,12 +215,19 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 		if n := s.cfg.blockImportNotifier; n != nil {
 			n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 		}
+		s.profile1CheckImported(blk)
 		return
 	}
 	cur := blk
 	pending := []block.IBlock{}
 	for depth := 0; depth < 32; depth++ {
 		if s.rejectBadBlock(s.ctx, cur) {
+			return
+		}
+		if s.syncOwnsHeight(cur.Number64().Uint64()) {
+			// S5 Range: the sync importer owns this height and everything
+			// below it; the walk-back would import it a second time.
+			s.noteLiveSkip("fetch_on_miss", cur.Number64().Uint64(), cur.Hash())
 			return
 		}
 		if _, err := s.insertAuthorized([]block.IBlock{cur}); err == nil &&
@@ -263,4 +270,5 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 	if n := s.cfg.blockImportNotifier; n != nil {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
+	s.profile1CheckImported(blk)
 }

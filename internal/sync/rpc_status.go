@@ -101,7 +101,7 @@ func (s *Service) sendRPCStatusRequest(ctx context.Context, id peer.ID) error {
 
 	resp := &sync_pb.Status{
 		GenesisHash:   utils.ConvertHashToH256(s.genesisHashForStatus()),
-		CurrentHeight: utils.ConvertUint256IntToH256(currentBlockNumber(s.cfg.chain)),
+		CurrentHeight: utils.ConvertUint256IntToH256(s.statusHeight()),
 	}
 	topic, err := p2p.TopicFromMessage(p2p.StatusMessageName)
 	if err != nil {
@@ -141,6 +141,8 @@ func (s *Service) sendRPCStatusRequest(ctx context.Context, id peer.ID) error {
 	s.cfg.p2p.Peers().Scorers().PeerStatusScorer().SetPeerStatus(id, msg, err)
 	if s.cfg.p2p.Peers().IsBad(id) {
 		s.disconnectBadPeer(s.ctx, id)
+	} else if err == nil {
+		s.catchUpOnStatus(msg)
 	}
 	return err
 }
@@ -221,13 +223,78 @@ func (s *Service) statusRPCHandler(ctx context.Context, msg interface{}, stream 
 		return err
 	}
 	closeStream(stream)
+	s.catchUpOnStatus(m)
 	return nil
+}
+
+// catchUpOnStatus starts a catch-up as soon as a validated status shows a
+// peer ahead of the local head, instead of leaving it to the next 8 s
+// catchUpTick. A restarted or wiped node otherwise idles for up to one full
+// interval after its peers connect (observed: 8 s of a 25 s from-genesis
+// catch-up). The target and every rule after it are the tick's own: this
+// only moves the moment the tick's check runs.
+//
+// An outbound status completes before the connection handler marks the peer
+// connected, and the tick only asks connected peers, so the check is retried
+// briefly (statusKickTries x statusKickEvery) until a catch-up moves the head
+// or the head reaches the advertised height. One kicker runs at a time.
+func (s *Service) catchUpOnStatus(m *sync_pb.Status) {
+	if s.cfg.blockImportNotifier == nil || m == nil {
+		return
+	}
+	self := currentBlockNumber(s.cfg.chain)
+	advertised := utils.ConvertH256ToUint256Int(m.CurrentHeight)
+	if self == nil || advertised.Cmp(self) <= 0 {
+		return
+	}
+	if !s.statusKick.CompareAndSwap(false, true) {
+		return
+	}
+	target := advertised.Uint64()
+	go func() {
+		defer s.statusKick.Store(false)
+		for i := 0; i < statusKickTries; i++ {
+			before := currentBlockNumberOrZero(s.cfg.chain)
+			if before >= target {
+				return
+			}
+			s.catchUpTick()
+			if currentBlockNumberOrZero(s.cfg.chain) > before {
+				return
+			}
+			select {
+			case <-time.After(statusKickEvery):
+			case <-s.ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// statusKickTries x statusKickEvery bounds how long catchUpOnStatus waits
+// for the peer to become a catch-up candidate.
+const (
+	statusKickTries = 8
+	statusKickEvery = 250 * time.Millisecond
+)
+
+// statusHeight is the height this node advertises in Status. On a Profile-1
+// chain it is the range serve ceiling (the QC-committed head), so a joiner is
+// never told about a block the ranges will not hand out: advertising an
+// applied-only head made peers chase a block that might never be committed.
+// It equals the current head whenever the head moved only through commits.
+// Elsewhere it is the current head, as before.
+func (s *Service) statusHeight() *uint256.Int {
+	if ceiling, capped := s.committedServeCeiling(); capped {
+		return uint256.NewInt(ceiling)
+	}
+	return currentBlockNumber(s.cfg.chain)
 }
 
 func (s *Service) respondWithStatus(_ context.Context, stream network.Stream) error {
 	resp := &sync_pb.Status{
 		GenesisHash:   utils.ConvertHashToH256(s.genesisHashForStatus()),
-		CurrentHeight: utils.ConvertUint256IntToH256(currentBlockNumber(s.cfg.chain)),
+		CurrentHeight: utils.ConvertUint256IntToH256(s.statusHeight()),
 	}
 	if _, err := stream.Write([]byte{responseCodeSuccess}); err != nil {
 		log.Debug("Could not write to stream", "err", err)

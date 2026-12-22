@@ -335,7 +335,7 @@ func (cell *cell) FullString() string {
 
 	if cell.accountAddrLen > 0 {
 		b.WriteString(fmt.Sprintf(" addr=%x", cell.accountAddr[:cell.accountAddrLen]))
-		b.WriteString(fmt.Sprintf(" balance=%s", cell.Balance.String()))
+		b.WriteString(fmt.Sprintf(" balance=%s", cell.Balance.Hex()))
 		b.WriteString(fmt.Sprintf(" nonce=%d", cell.Nonce))
 		if cell.CodeHash != empty.CodeHash {
 			b.WriteString(fmt.Sprintf(" codeHash=%x", cell.CodeHash[:]))

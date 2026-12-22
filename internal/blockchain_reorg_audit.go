@@ -349,7 +349,7 @@ func formatBlockInfo(blk block.IBlock) string {
 	if num == nil {
 		return blk.Hash().Hex()[:10] + "...@?"
 	}
-	return blk.Hash().Hex()[:10] + "..." + "@" + num.String()
+	return blk.Hash().Hex()[:10] + "..." + "@" + num.Hex()
 }
 
 // =============================================================================

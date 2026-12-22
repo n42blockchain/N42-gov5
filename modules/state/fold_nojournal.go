@@ -9,6 +9,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // N42_FOLD_NOJOURNAL=1: the parallel processor's account fold
@@ -115,7 +116,7 @@ func (sdb *IntraBlockState) foldCreditNoJournal(addr types.Address, amount *uint
 		}
 		sdb.balanceInc[addr] = bi
 	}
-	bi.increase.Add(&bi.increase, amount)
+	u256.SatAdd(&bi.increase, &bi.increase, amount)
 	bi.count++
 	sdb.listFoldCredit(addr, bi)
 }

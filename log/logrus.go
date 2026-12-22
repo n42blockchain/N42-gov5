@@ -22,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/go-stack/stack"
+	"github.com/holiman/uint256"
 	"github.com/sirupsen/logrus"
 )
 
@@ -70,6 +71,8 @@ func (l *logger) write(msg string, lvl Lvl, ctx []interface{}, skip int) {
 		}
 		if s, ok := merged[i+1].(TerminalStringer); ok {
 			field[k] = s.TerminalString()
+		} else if u, ok := merged[i+1].(*uint256.Int); ok && u != nil {
+			field[k] = jsonHexU256{u}
 		} else {
 			field[k] = merged[i+1]
 		}
@@ -151,4 +154,18 @@ func (c Ctx) toArray() []interface{} {
 	}
 
 	return arr
+}
+
+// jsonHexU256 keeps a *uint256.Int log field rendering as it did under
+// holiman/uint256 v1.2: the JSON formatter emits the quoted 0x hex string
+// (v1.3 MarshalJSON is decimal). The embedded pointer keeps Format promoted,
+// so the text and pretty formatters (%v) print the decimal value as before.
+type jsonHexU256 struct{ *uint256.Int }
+
+func (v jsonHexU256) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + v.Hex() + `"`), nil
+}
+
+func (v jsonHexU256) MarshalText() ([]byte, error) {
+	return []byte(v.Hex()), nil
 }

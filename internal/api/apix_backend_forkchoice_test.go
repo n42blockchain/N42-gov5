@@ -8,6 +8,7 @@ package api
 
 import (
 	"context"
+	"github.com/n42blockchain/N42/common/transaction"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -119,7 +120,7 @@ func TestGetRawTransactionByBlockNumberAndIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, raw)
 
-	expected, merr := fx.CreateTx.Marshal()
+	expected, merr := transaction.EncodeEthereumTransaction(fx.CreateTx)
 	require.NoError(t, merr)
 	require.Equal(t, []byte(expected), []byte(raw))
 
@@ -133,4 +134,3 @@ func TestGetRawTransactionByBlockNumberAndIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, raw)
 }
-

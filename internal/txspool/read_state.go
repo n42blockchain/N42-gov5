@@ -42,6 +42,9 @@ type StateCli struct {
 	db     kv.RoDB
 	ctx    context.Context
 	budget *semaphore.Weighted
+	// canonical, when set (Profile 1), answers at the canonical head even
+	// while the QMDB applied head is ahead of it; see canonical_view.go.
+	canonical *canonicalView
 }
 
 // ingestReadBudget is the number of concurrent txpool reads: GOMAXPROCS,
@@ -65,21 +68,39 @@ func StateClient(ctx context.Context, db kv.RoDB) ReadState {
 	return &StateCli{db: db, ctx: ctx, budget: semaphore.NewWeighted(ingestReadBudget())}
 }
 
-// view runs f in a read transaction under the ingest read budget.
-func (c *StateCli) view(f func(tx kv.Tx) error) error {
+// CanonicalStateClient is StateClient answering at the canonical head's
+// post-state rather than the applied head's. Profile 1 pools use it.
+func CanonicalStateClient(ctx context.Context, db kv.RoDB) ReadState {
+	return &StateCli{db: db, ctx: ctx, budget: semaphore.NewWeighted(ingestReadBudget()), canonical: &canonicalView{}}
+}
+
+// view runs fn with an account read function inside one read transaction,
+// under the ingest read budget. Without a canonical view it is
+// modules.ReadLatestAccount, unchanged.
+func (c *StateCli) view(fn func(read func(addr []byte) ([]byte, error)) error) error {
 	if c.budget != nil {
 		if err := c.budget.Acquire(c.ctx, 1); err != nil {
 			return err
 		}
 		defer c.budget.Release(1)
 	}
-	return c.db.View(c.ctx, f)
+	return c.db.View(c.ctx, func(tx kv.Tx) error {
+		if c.canonical == nil {
+			return fn(func(addr []byte) ([]byte, error) { return modules.ReadLatestAccount(tx, addr) })
+		}
+		r, err := newAccountReader(tx, c.canonical.blocksToPeel(tx))
+		if err != nil {
+			return err
+		}
+		defer r.close()
+		return fn(r.read)
+	})
 }
 
 func (c *StateCli) GetNonce(addr types.Address) uint64 {
 	var nonce uint64
-	err := c.view(func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -101,8 +122,8 @@ func (c *StateCli) GetNonce(addr types.Address) uint64 {
 
 func (c *StateCli) GetBalance(addr types.Address) *uint256.Int {
 	balance := uint256.NewInt(0)
-	err := c.view(func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -124,8 +145,8 @@ func (c *StateCli) GetBalance(addr types.Address) *uint256.Int {
 
 func (c *StateCli) State(addr types.Address) (*account.StateAccount, error) {
 	s := new(account.StateAccount)
-	err := c.view(func(tx kv.Tx) error {
-		v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
+		v, err := read(addr.Bytes())
 		if err != nil {
 			return err
 		}
@@ -147,9 +168,9 @@ type AccountInfo struct {
 func (c *StateCli) GetAccountsInfo(addrs []types.Address) map[types.Address]*AccountInfo {
 	result := make(map[types.Address]*AccountInfo, len(addrs))
 
-	err := c.view(func(tx kv.Tx) error {
+	err := c.view(func(read func([]byte) ([]byte, error)) error {
 		for _, addr := range addrs {
-			v, err := modules.ReadLatestAccount(tx, addr.Bytes())
+			v, err := read(addr.Bytes())
 			if err != nil {
 				log.Warn("Failed to get account info from database", "address", addr, "err", err)
 				continue

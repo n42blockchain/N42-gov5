@@ -155,7 +155,12 @@ func makeValidDepositLogData(t *testing.T) []byte {
 	// - signature length (32) + data (96)
 	// - index length (32) + data (8) + padding
 
-	data := make([]byte, 832)
+	data := make([]byte, 576)
+	// EIP-6110 head offsets of pubkey, withdrawal_credentials, amount,
+	// signature and index.
+	for i, off := range []uint64{160, 256, 320, 384, 512} {
+		binary.BigEndian.PutUint64(data[i*32+24:i*32+32], off)
+	}
 
 	// Skip offsets (first 160 bytes)
 	offset := 160

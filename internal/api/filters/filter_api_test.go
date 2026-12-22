@@ -35,7 +35,7 @@ func TestFilterAPITimeoutLoopExpiresFilter(t *testing.T) {
 	fa := NewFilterAPI(api, 10*time.Millisecond)
 	defer fa.Close()
 
-	id := fa.NewPendingTransactionFilter()
+	id, _ := fa.NewPendingTransactionFilter()
 
 	// Wait for the timeout loop to expire and uninstall the filter.
 	deadline := time.Now().Add(2 * time.Second)
@@ -56,7 +56,7 @@ func TestNewPendingTransactionFilterAndChanges(t *testing.T) {
 	fa := NewFilterAPI(api, time.Hour)
 	defer fa.Close()
 
-	id := fa.NewPendingTransactionFilter()
+	id, _ := fa.NewPendingTransactionFilter()
 	if id == "" {
 		t.Fatal("expected non-empty filter id")
 	}
@@ -87,7 +87,7 @@ func TestNewBlockFilterLifecycle(t *testing.T) {
 	fa := NewFilterAPI(api, time.Hour)
 	defer fa.Close()
 
-	id := fa.NewBlockFilter()
+	id, _ := fa.NewBlockFilter()
 	if id == "" {
 		t.Fatal("expected non-empty filter id")
 	}

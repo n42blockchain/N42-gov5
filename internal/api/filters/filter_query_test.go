@@ -2,7 +2,11 @@ package filters
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
+
+	avmtypes "github.com/n42blockchain/N42/common/avmtypes"
+	"github.com/n42blockchain/N42/common/types"
 )
 
 // g41FilterQueryCase groups a JSON payload with its expected outcome for
@@ -121,13 +125,31 @@ func TestDecodeAddress(t *testing.T) {
 }
 
 func TestDecodeTopic(t *testing.T) {
-	if _, err := decodeTopic("0x1111111111111111111111111111111111111111111111111111111111111111"); err != nil {
+	got, err := decodeTopic("0x1111111111111111111111111111111111111111111111111111111111111111")
+	if err != nil {
 		t.Fatalf("decodeTopic valid: %v", err)
+	}
+	if avmtypes.ToastHash(got) != types.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111") {
+		t.Fatalf("decodeTopic changed the topic: %x", got)
 	}
 	if _, err := decodeTopic("0x1234"); err == nil {
 		t.Fatal("decodeTopic expected length error")
 	}
 	if _, err := decodeTopic("zz"); err == nil {
 		t.Fatal("decodeTopic expected decode error")
+	}
+}
+
+// A JSON eth_getLogs request must filter on the topics it names, byte for
+// byte: decodeTopic used to hash them, so every topic filter matched nothing.
+func TestFilterCriteriaUnmarshalJSONKeepsTopics(t *testing.T) {
+	const a, b = "0x50316c6f677300000000000000000000000000000000000000000000000000a1", "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+	var c FilterCriteria
+	if err := json.Unmarshal([]byte(`{"topics":["`+a+`",null,["`+a+`","`+b+`"]]}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]types.Hash{{types.HexToHash(a)}, nil, {types.HexToHash(a), types.HexToHash(b)}}
+	if !reflect.DeepEqual(c.Topics, want) {
+		t.Fatalf("topics %x, want %x", c.Topics, want)
 	}
 }

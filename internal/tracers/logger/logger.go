@@ -86,6 +86,7 @@ type structLogMarshaling struct {
 	Gas         math.HexOrDecimal64
 	GasCost     math.HexOrDecimal64
 	Memory      hexutil.Bytes
+	Stack       []hexutil.U256 // hex whatever holiman/uint256 version is linked
 	ReturnData  hexutil.Bytes
 	OpName      string `json:"opName"`          // adds call to OpName() in MarshalJSON
 	ErrorString string `json:"error,omitempty"` // adds call to ErrorString() in MarshalJSON
@@ -386,7 +387,7 @@ func (t *mdLogger) CaptureState(pc uint64, op vm.OpCode, gas, cost uint64, scope
 	if !t.cfg.DisableStack {
 		elems := make([]string, len(scope.Stack.Data))
 		for i, elem := range scope.Stack.Data {
-			elems[i] = elem.String()
+			elems[i] = elem.Hex()
 		}
 		fmt.Fprintf(t.out, "%10v |", "["+strings.Join(elems, ",")+"]")
 	}

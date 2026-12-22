@@ -10,10 +10,13 @@
 package hotstuff
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
+	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
 )
@@ -123,6 +126,7 @@ func (vc *VoteCollector) BuildQCWithMessage(vs *ValidatorSet, message []byte) (*
 		if err != nil {
 			continue
 		}
+		notePairingCheck()
 		if !sig.Verify(pk, message) {
 			continue
 		}
@@ -153,6 +157,7 @@ type TimeoutCollector struct {
 
 type timeoutEntry struct {
 	signature common.Signature
+	sigBytes  []byte // wire bytes, kept for duplicate detection (nil if unknown)
 	highQC    QuorumCertificate
 }
 
@@ -207,6 +212,137 @@ func (tc *TimeoutCollector) AddVerifiedTimeoutFromBytes(validatorIndex Validator
 	return tc.AddVerifiedTimeout(validatorIndex, sig, highQC)
 }
 
+// AddPendingTimeout adds a timeout whose signature is NOT yet verified; it
+// is verified in a batch when the collector reaches the TC threshold
+// (verifyPending). A sender's slot is not first-come: if the slot holds an
+// unverified timeout with other signature bytes, that one is checked now
+// and replaced if it is invalid, so a forged timeout cannot squat on an
+// honest validator's slot. Returns DuplicateVoteError for a repeat.
+func (tc *TimeoutCollector) AddPendingTimeout(validatorIndex ValidatorIndex, signature common.Signature,
+	sigBytes []byte, highQC QuorumCertificate, vs *ValidatorSet, message []byte) error {
+	existing, exists := tc.timeouts[validatorIndex]
+	if exists {
+		if tc.verified[validatorIndex] || bytes.Equal(existing.sigBytes, sigBytes) {
+			return &DuplicateVoteError{View: tc.view, ValidatorIndex: validatorIndex}
+		}
+		pk, err := vs.GetPublicKey(validatorIndex)
+		if err == nil {
+			notePairingCheck()
+			if existing.signature.Verify(pk, message) {
+				tc.verified[validatorIndex] = true
+				return &DuplicateVoteError{View: tc.view, ValidatorIndex: validatorIndex}
+			}
+		}
+		warnRefusal(refuseSignature, "timeout collector: replacing an invalid pending timeout", "view", tc.view, "validator", validatorIndex)
+	}
+	tc.timeouts[validatorIndex] = timeoutEntry{
+		signature: signature,
+		sigBytes:  append([]byte(nil), sigBytes...),
+		highQC:    highQC,
+	}
+	delete(tc.verified, validatorIndex)
+	return nil
+}
+
+// addVerifiedTimeoutBytes adds a verified timeout (this node's own) and
+// keeps its wire bytes for duplicate detection.
+func (tc *TimeoutCollector) addVerifiedTimeoutBytes(validatorIndex ValidatorIndex, signature common.Signature,
+	sigBytes []byte, highQC QuorumCertificate) error {
+	if _, exists := tc.timeouts[validatorIndex]; exists && tc.verified[validatorIndex] {
+		return &DuplicateVoteError{View: tc.view, ValidatorIndex: validatorIndex}
+	}
+	// An unverified entry in our own slot is someone else's forgery.
+	tc.timeouts[validatorIndex] = timeoutEntry{
+		signature: signature,
+		sigBytes:  append([]byte(nil), sigBytes...),
+		highQC:    highQC,
+	}
+	tc.verified[validatorIndex] = true
+	return nil
+}
+
+// HasSignature reports whether the collector already holds exactly these
+// signature bytes from validatorIndex (a repeat that needs no crypto).
+func (tc *TimeoutCollector) HasSignature(validatorIndex ValidatorIndex, sigBytes []byte) bool {
+	entry, ok := tc.timeouts[validatorIndex]
+	return ok && entry.sigBytes != nil && bytes.Equal(entry.sigBytes, sigBytes)
+}
+
+// verifyPending verifies every not-yet-verified timeout with one batched
+// pairing check (all timeouts of a view sign the same preimage, E10). If the
+// batch fails it is bisected until the invalid signatures are isolated;
+// those entries are removed (the slot is free for the sender's genuine
+// timeout) and returned. Valid entries are marked verified.
+func (tc *TimeoutCollector) verifyPending(vs *ValidatorSet, message []byte) []ValidatorIndex {
+	var idxs []ValidatorIndex
+	var sigs []common.Signature
+	var pks []common.PublicKey
+	var bad []ValidatorIndex
+	for idx, entry := range tc.timeouts {
+		if tc.verified[idx] || idx >= tc.setSize {
+			continue
+		}
+		pk, err := vs.GetPublicKey(idx)
+		if err != nil {
+			bad = append(bad, idx)
+			continue
+		}
+		idxs = append(idxs, idx)
+		sigs = append(sigs, entry.signature)
+		pks = append(pks, pk)
+	}
+	var check func(lo, hi int)
+	check = func(lo, hi int) {
+		if lo >= hi {
+			return
+		}
+		var ok bool
+		notePairingCheck()
+		if hi-lo == 1 {
+			ok = sigs[lo].Verify(pks[lo], message)
+		} else {
+			var err error
+			ok, err = blst.VerifySameMessageBatch(sigs[lo:hi], pks[lo:hi], message)
+			if err != nil {
+				ok = false
+			}
+		}
+		if ok {
+			for _, idx := range idxs[lo:hi] {
+				tc.verified[idx] = true
+			}
+			return
+		}
+		if hi-lo == 1 {
+			bad = append(bad, idxs[lo])
+			return
+		}
+		mid := (lo + hi) / 2
+		check(lo, mid)
+		check(mid, hi)
+	}
+	check(0, len(idxs))
+	for _, idx := range bad {
+		warnRefusal(refuseSignature, "timeout collector: dropping timeout with an invalid signature", "view", tc.view, "validator", idx)
+		delete(tc.timeouts, idx)
+		delete(tc.verified, idx)
+	}
+	return bad
+}
+
+// VerifiedTimeoutCount verifies the pending timeouts (verifyPending) and
+// returns how many collected timeouts carry a verified signature.
+func (tc *TimeoutCollector) VerifiedTimeoutCount(vs *ValidatorSet, message []byte) int {
+	tc.verifyPending(vs, message)
+	n := 0
+	for idx := range tc.timeouts {
+		if tc.verified[idx] {
+			n++
+		}
+	}
+	return n
+}
+
 // TimeoutCount returns the number of collected timeouts.
 func (tc *TimeoutCollector) TimeoutCount() int {
 	return len(tc.timeouts)
@@ -231,10 +367,49 @@ func (tc *TimeoutCollector) BuildTCWithMessages(
 	message []byte,
 	verifyHighQC func(*QuorumCertificate) error,
 ) (*TimeoutCertificate, error) {
+	return tc.buildTC(vs, message, verifyHighQC, false)
+}
+
+// BuildTCWithMessagesStrict is the profile-1 TC builder (AM19): the leader
+// entering by TC proposes on the highest QC the certificate carries, so
+// every counted timeout's high QC must verify. A timeout whose high QC does
+// not verify (or a view-0 QC that is not the genesis QC) is refused, not
+// counted toward the TC, and there is no fallback to the genesis QC.
+func (tc *TimeoutCollector) BuildTCWithMessagesStrict(
+	vs *ValidatorSet,
+	message []byte,
+	verifyHighQC func(*QuorumCertificate) error,
+) (*TimeoutCertificate, error) {
+	return tc.buildTC(vs, message, verifyHighQC, true)
+}
+
+// strictHighQCError reports why a timeout's high QC is refused in strict
+// (profile-1) mode, nil when it may be counted.
+func strictHighQCError(qc *QuorumCertificate, verifyHighQC func(*QuorumCertificate) error) error {
+	if qc.View == 0 {
+		if qc.BlockHash != (types.Hash{}) || qc.SignerCount() != 0 {
+			return errors.New("view-0 high QC is not the genesis QC")
+		}
+		return nil
+	}
+	return verifyHighQC(qc)
+}
+
+func (tc *TimeoutCollector) buildTC(
+	vs *ValidatorSet,
+	message []byte,
+	verifyHighQC func(*QuorumCertificate) error,
+	strict bool,
+) (*TimeoutCertificate, error) {
 	quorumSize := vs.QuorumSize()
 	if len(tc.timeouts) < quorumSize {
 		return nil, &InsufficientVotesError{View: tc.view, Have: len(tc.timeouts), Need: quorumSize}
 	}
+
+	// Batch-verify every pending signature first (one pairing check when
+	// all are valid); invalid ones are dropped, so only verified timeouts
+	// are counted toward, and aggregated into, the TC.
+	tc.verifyPending(vs, message)
 
 	var highestQC *QuorumCertificate
 	validSigs := make([]common.Signature, 0, len(tc.timeouts))
@@ -244,22 +419,17 @@ func (tc *TimeoutCollector) BuildTCWithMessages(
 		if idx >= tc.setSize {
 			continue
 		}
-
-		if tc.verified[idx] {
-			validSigs = append(validSigs, entry.signature)
-			signers[idx] = true
-			if highestQC == nil || entry.highQC.View > highestQC.View {
-				qcCopy := entry.highQC.Clone()
-				highestQC = &qcCopy
+		if strict {
+			if err := strictHighQCError(&entry.highQC, verifyHighQC); err != nil {
+				log.Warn("BuildTC: timeout refused, its high QC does not verify",
+					"view", tc.view, "validator", idx, "highQC.view", entry.highQC.View, "err", err)
+				continue
 			}
-			continue
 		}
 
-		pk, err := vs.GetPublicKey(idx)
-		if err != nil {
-			continue
-		}
-		if !entry.signature.Verify(pk, message) {
+		// verifyPending verified or dropped every entry it could check;
+		// an unverified one left here is never counted.
+		if !tc.verified[idx] {
 			continue
 		}
 		validSigs = append(validSigs, entry.signature)
@@ -281,7 +451,8 @@ func (tc *TimeoutCollector) BuildTCWithMessages(
 	// Defensive: verify the selected highQC even though processTimeout should
 	// have already verified each embedded QC individually.
 	// Only verify if QC has signers (skip mock/test QCs with empty bitmap).
-	if highestQC.View > 0 && len(highestQC.Signers) > 0 {
+	// Strict mode verified every counted high QC above: no fallback.
+	if !strict && highestQC.View > 0 && len(highestQC.Signers) > 0 {
 		if vErr := verifyHighQC(highestQC); vErr != nil {
 			log.Warn("BuildTC: highest QC failed verification, using genesis",
 				"view", tc.view, "highQC.view", highestQC.View, "err", vErr)
@@ -298,6 +469,9 @@ func (tc *TimeoutCollector) BuildTCWithMessages(
 		HighQC:             *highestQC,
 	}, nil
 }
+
+// errCertViewOverflow is the AM34 refusal of a certificate for MaxCertView.
+const errCertViewOverflow = "view 2^64-1 is not certifiable (AM34)"
 
 // VerifyQC verifies a QuorumCertificate (Round 1 prepare) against the validator set.
 func VerifyQC(qc *QuorumCertificate, vs *ValidatorSet) error {
@@ -328,10 +502,29 @@ func VerifyTC(tc *TimeoutCertificate, vs *ValidatorSet) error {
 }
 
 func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte) error {
+	_, err := checkTCAggregate(tc, vs, msg)
+	return err
+}
+
+// tcAggregateFailed is the refusal of a TC whose aggregate pairing check
+// returned false (also returned for a failed-aggregate cache hit, V14-3).
+func tcAggregateFailed(view ViewNumber) error {
+	return &InvalidTCError{View: view, Reason: "aggregated signature verification failed"}
+}
+
+// checkTCAggregate is verifyTCAgainstMessage that also reports whether the
+// refusal came from the aggregate pairing check itself (pairingFailed), as
+// opposed to a cheap refusal (view, bitmap width, quorum, signature decode)
+// or a local fault (public-key lookup). Only a pairing failure may enter the
+// failed-aggregate cache (V14-3).
+func checkTCAggregate(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte) (pairingFailed bool, err error) {
+	if !certViewValid(tc.View) {
+		return false, &InvalidTCError{View: tc.View, Reason: errCertViewOverflow}
+	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(tc.Signers) {
-		return &InvalidTCError{
+		return false, &InvalidTCError{
 			View:   tc.View,
 			Reason: fmt.Sprintf("signers bitmap length mismatch: got %d, expected %d", len(tc.Signers), vs.Len()),
 		}
@@ -344,14 +537,14 @@ func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte
 			signerCount++
 			pk, err := vs.GetPublicKey(ValidatorIndex(i))
 			if err != nil {
-				return err
+				return false, err
 			}
 			pubKeys = append(pubKeys, pk)
 		}
 	}
 
 	if signerCount < quorumSize {
-		return &InvalidTCError{
+		return false, &InvalidTCError{
 			View:   tc.View,
 			Reason: fmt.Sprintf("insufficient signers: have %d, need %d", signerCount, quorumSize),
 		}
@@ -359,22 +552,39 @@ func verifyTCAgainstMessage(tc *TimeoutCertificate, vs *ValidatorSet, msg []byte
 
 	sig, err := bls.SignatureFromBytes(tc.AggregateSignature)
 	if err != nil {
-		return &InvalidTCError{View: tc.View, Reason: "failed to deserialize aggregate signature"}
+		return false, &InvalidTCError{View: tc.View, Reason: "failed to deserialize aggregate signature"}
 	}
 
 	aggPK := bls.AggregateMultiplePubkeys(pubKeys)
+	notePairingCheck()
 	if !sig.Verify(aggPK, msg) {
-		return &InvalidTCError{View: tc.View, Reason: "aggregated signature verification failed"}
+		return true, tcAggregateFailed(tc.View)
 	}
-	return nil
+	return false, nil
 }
 
 // verifyAggregateSignature is a shared helper for verifying QC aggregate signatures.
 func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message []byte, certKind string) error {
+	_, err := checkQCAggregate(qc, vs, message, certKind)
+	return err
+}
+
+// qcAggregateFailed is the refusal of a QC whose aggregate pairing check
+// returned false (also returned for a failed-aggregate cache hit, V14-3).
+func qcAggregateFailed(view ViewNumber, certKind string) error {
+	return &InvalidQCError{View: view, Reason: fmt.Sprintf("%s aggregated signature verification failed", certKind)}
+}
+
+// checkQCAggregate is verifyAggregateSignature that also reports whether the
+// refusal came from the aggregate pairing check itself; see checkTCAggregate.
+func checkQCAggregate(qc *QuorumCertificate, vs *ValidatorSet, message []byte, certKind string) (pairingFailed bool, err error) {
+	if !certViewValid(qc.View) {
+		return false, &InvalidQCError{View: qc.View, Reason: errCertViewOverflow}
+	}
 	quorumSize := vs.QuorumSize()
 
 	if int(vs.Len()) != len(qc.Signers) {
-		return &InvalidQCError{
+		return false, &InvalidQCError{
 			View:   qc.View,
 			Reason: fmt.Sprintf("signers bitmap length mismatch: got %d, expected %d", len(qc.Signers), vs.Len()),
 		}
@@ -387,14 +597,14 @@ func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message [
 			signerCount++
 			pk, err := vs.GetPublicKey(ValidatorIndex(i))
 			if err != nil {
-				return err
+				return false, err
 			}
 			pubKeys = append(pubKeys, pk)
 		}
 	}
 
 	if signerCount < quorumSize {
-		return &InvalidQCError{
+		return false, &InvalidQCError{
 			View:   qc.View,
 			Reason: fmt.Sprintf("insufficient signers: have %d, need %d", signerCount, quorumSize),
 		}
@@ -402,13 +612,13 @@ func verifyAggregateSignature(qc *QuorumCertificate, vs *ValidatorSet, message [
 
 	sig, err := bls.SignatureFromBytes(qc.AggregateSignature)
 	if err != nil {
-		return &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("failed to deserialize aggregate signature: %v", err)}
+		return false, &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("failed to deserialize aggregate signature: %v", err)}
 	}
 
 	aggPK := bls.AggregateMultiplePubkeys(pubKeys)
+	notePairingCheck()
 	if !sig.Verify(aggPK, message) {
-		return &InvalidQCError{View: qc.View, Reason: fmt.Sprintf("%s aggregated signature verification failed", certKind)}
+		return true, qcAggregateFailed(qc.View, certKind)
 	}
-	noteVerifiedAggregate(qc, vs, message) // N42_IMPORT_HEADER_VERIFY_CACHE (qc_verify_cache.go)
-	return nil
+	return false, nil
 }

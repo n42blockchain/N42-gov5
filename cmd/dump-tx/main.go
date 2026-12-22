@@ -50,8 +50,8 @@ func main() {
 	fmt.Printf("  type:     %d\n", tx.Type())
 	fmt.Printf("  nonce:    %d\n", tx.Nonce())
 	fmt.Printf("  gas:      %d\n", tx.Gas())
-	fmt.Printf("  gasPrice: %s\n", tx.GasPrice().String())
-	fmt.Printf("  value:    %s wei\n", tx.Value().String())
+	fmt.Printf("  gasPrice: %s\n", tx.GasPrice().Hex())
+	fmt.Printf("  value:    %s wei\n", tx.Value().Hex())
 	if to := tx.To(); to != nil {
 		fmt.Printf("  to:       %s\n", to.Hex())
 	} else {

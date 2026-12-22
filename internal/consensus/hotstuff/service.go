@@ -12,11 +12,12 @@ package hotstuff
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -25,6 +26,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
+	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -63,6 +65,15 @@ type BlockProducer interface {
 	// head, so every node's chain follows the single committed chain rather than
 	// the candidate each node happened to insert locally.
 	CommitToCanonical(hash types.Hash) error
+}
+
+// LeaderBuildFailureSource is the optional extension of BlockProducer that
+// reports a leader build abandoned because its parent stopped being the
+// applied head mid-build (a passive import applied a block on top of it).
+// The service then re-runs the leader gate on the same parent and builds
+// again while the view still allows a proposal.
+type LeaderBuildFailureSource interface {
+	SetLeaderBuildFailedHook(fn func(parent types.Hash, err error))
 }
 
 // CanonicalCommitterWithTx is the optional extension of BlockProducer that
@@ -120,11 +131,49 @@ const committedUnexecutedRetryLimit = 3
 // heightBehind returns how far the local head trails the network, or 0 when no
 // block fetcher is wired (preserving unconditional production for chains without
 // the sync layer).
+//
+// A fetcher that offers HeightBehindQuorum gets f+1 of the current validator
+// set: it then reports only a gap proven by a verified CommitQC or advertised
+// by at least f+1 distinct peers, so a single peer lying in its Status
+// message cannot stop this leader from producing (sync review S0a / C2).
 func (s *Service) heightBehind() uint64 {
 	if s.blockFetcher == nil {
 		return 0
 	}
+	if q, ok := s.blockFetcher.(interface{ HeightBehindQuorum(int) uint64 }); ok {
+		return q.HeightBehindQuorum(s.claimQuorum())
+	}
 	return s.blockFetcher.HeightBehind()
+}
+
+// syncProductionPaused reports whether the sync layer is in Range mode (S5,
+// N42_SYNC_PIPELINE=1): the node is catching up and its sync importer owns
+// the heights below the range end, so a leader must not produce. A fetcher
+// without the probe (or with the pipeline off) never pauses production.
+func (s *Service) syncProductionPaused() bool {
+	if s.blockFetcher == nil {
+		return false
+	}
+	p, ok := s.blockFetcher.(interface{ SyncProductionPaused() bool })
+	return ok && p.SyncProductionPaused()
+}
+
+// claimQuorum is the number of distinct peers whose advertised heights must
+// agree before a claimed gap stops production: f+1, so at least one of them
+// is honest. Without a known validator set it degrades to 1.
+func (s *Service) claimQuorum() int {
+	if s.engine == nil {
+		return 1
+	}
+	ce := s.engine.Engine()
+	if ce == nil {
+		return 1
+	}
+	vs := ce.CurrentValidatorSet()
+	if vs == nil || vs.IsEmpty() {
+		return 1
+	}
+	return int(vs.FaultTolerance()) + 1
 }
 
 // blockExecutionStatus checks the applied-lineage evidence exposed by the sync
@@ -183,7 +232,10 @@ func (s *Service) observeCommittedExecution(hash types.Hash, countMetric bool) (
 	if countMetric {
 		metricCommittedUnexecuted.Inc()
 	}
-	log.Error("hotstuff: committed block not executed locally",
+	// Benign during catch-up: the commit can arrive before the block, which
+	// is then imported. The metric counts every occurrence; a persistent
+	// streak is acted on by the caller's production gate.
+	log.Warn("hotstuff: committed block not executed locally",
 		"hash", hash, "number", number, "failures", failures)
 	return false, failures, number
 }
@@ -259,65 +311,6 @@ func (s *Service) deferProduction(view ViewNumber, parentHash types.Hash) {
 	}
 }
 
-// SetLagGate attaches the leader gate of deferred depth k > 1 (P2a):
-// ready once this node executed the block a child of parent must report;
-// waitFor names that block. It replaces the committed-parent and
-// applied-parent gates, which a leader building without execution does not
-// need.
-func (s *Service) SetLagGate(fn func(parent types.Hash) (ready bool, waitFor types.Hash, err error)) {
-	s.lagGate = fn
-}
-
-// deferProductionUntil parks a leader view until waitFor is imported (or,
-// for a parent this node does not hold yet, checked); the view then re-runs
-// the gate. As deferProduction, a second probe after registering closes the
-// window where the import landed in between.
-func (s *Service) deferProductionUntil(view ViewNumber, parentHash, waitFor types.Hash) {
-	s.pendingMu.Lock()
-	s.deferredProduce.view, s.deferredProduce.parent, s.deferredProduce.waitFor = view, parentHash, waitFor
-	s.deferredProduce.lagParked = true
-	s.pendingMu.Unlock()
-	if s.lagGate == nil {
-		return
-	}
-	if ready, _, err := s.lagGate(parentHash); err == nil && ready {
-		s.pendingMu.Lock()
-		raced := s.deferredProduce.lagParked && s.deferredProduce.parent == parentHash && s.deferredProduce.view == view
-		if raced {
-			s.deferredProduce.parent, s.deferredProduce.waitFor, s.deferredProduce.lagParked = types.Hash{}, types.Hash{}, false
-		}
-		s.pendingMu.Unlock()
-		if raced {
-			go s.triggerBlockProduction(view, parentHash)
-		}
-	}
-}
-
-// resumeDeferredProduction re-runs a parked leader view when hash is what
-// it waits for (its parent, or under the lag gate the block it must have
-// executed).
-func (s *Service) resumeDeferredProduction(hash types.Hash, why string) {
-	if hash == (types.Hash{}) {
-		return
-	}
-	s.pendingMu.Lock()
-	// A lag-parked view may extend the zero parent (no LockedQC block yet:
-	// the canonical head), so it is matched on its own flag.
-	match := s.deferredProduce.parent == hash || (s.deferredProduce.lagParked && s.deferredProduce.waitFor == hash)
-	view, parent := s.deferredProduce.view, s.deferredProduce.parent
-	if match {
-		s.deferredProduce.parent, s.deferredProduce.waitFor, s.deferredProduce.lagParked = types.Hash{}, types.Hash{}, false
-	}
-	s.pendingMu.Unlock()
-	if !match || s.engine == nil {
-		return
-	}
-	if eng := s.engine.Engine(); eng != nil && eng.IsCurrentLeader() && eng.CurrentView() == view {
-		log.Info("hotstuff: deferred production resumed", "view", uint64(view), "parent", parent.Hex()[:12], "after", why, "hash", hash.Hex()[:12])
-		go s.triggerBlockProduction(view, parent)
-	}
-}
-
 // committedParentBlocked rechecks the proposed consensus parent and fails
 // closed after repeated local execution failures. The failure streak is
 // chain-wide rather than keyed by hash because commits keep advancing while a
@@ -374,6 +367,7 @@ func (s *Service) ensureParentApplied(parentHash types.Hash) bool {
 		haveApplied bool
 		parentNum   uint64
 		haveParent  bool
+		minerCan    bool
 	)
 	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		// Read the SAME marker checkQMDBLeaderSealParent rejects against, so
@@ -381,9 +375,28 @@ func (s *Service) ensureParentApplied(parentHash types.Hash) bool {
 		if n, h, ok, rerr := rawdb.ReadQMDBApplied(tx); rerr == nil && ok {
 			appliedNum, appliedHash, haveApplied = n, types.Hash(h), true
 		}
-		if hdr, rerr := rawdb.ReadHeaderByHash(tx, parentHash); rerr == nil && hdr != nil && hdr.Number != nil {
-			parentNum, haveParent = hdr.Number.Uint64(), true
+		hdr, rerr := rawdb.ReadHeaderByHash(tx, parentHash)
+		if rerr != nil || hdr == nil || hdr.Number == nil {
+			return nil
 		}
+		parentNum, haveParent = hdr.Number.Uint64(), true
+		if !haveApplied || appliedNum < parentNum {
+			return nil
+		}
+		// The applied head is not behind the parent. The miner's align
+		// handles it when the parent is on the applied lineage (it unwinds
+		// the descendants) or is a sibling it can import itself: body stored
+		// and the parent's own parent on the applied lineage, so one
+		// authorized import switches the branch. Compared by hash at the
+		// parent's height, never by height alone: a deeper sibling branch,
+		// or a parent whose body is missing, the miner cannot recover — it
+		// neither fetches nor walks back — and needs the re-apply below.
+		if onAppliedLineage(tx, parentHash, parentNum, appliedNum, appliedHash) {
+			minerCan = true
+			return nil
+		}
+		minerCan = parentNum > 0 && len(rawdb.ReadStorageBodyRAW(tx, parentHash, parentNum)) > 0 &&
+			onAppliedLineage(tx, hdr.ParentHash, parentNum-1, appliedNum, appliedHash)
 		return nil
 	}); err != nil {
 		return true // never block production on a failed diagnostic read
@@ -393,11 +406,9 @@ func (s *Service) ensureParentApplied(parentHash types.Hash) bool {
 	if !haveApplied || appliedHash == parentHash {
 		return true
 	}
-	// Only "applied trails the lock" is ours. A higher applied head on a
-	// sibling branch is an ordinary branch switch, which the miner's own align
-	// phase owns — it can unwind, which is what that case needs. Replaying
-	// forward is the thing it cannot do, and the thing this path supplies.
-	if haveParent && appliedNum >= parentNum {
+	// "Applied trails the lock" is always ours (replaying forward is what the
+	// miner cannot do). An ordinary one-deep branch switch is the miner's.
+	if minerCan {
 		return true
 	}
 	log.Warn("hotstuff: consensus parent is not the applied head; re-applying before producing",
@@ -416,6 +427,25 @@ func (s *Service) ensureParentApplied(parentHash types.Hash) bool {
 // which "miner: work queue wait" reports from the other side. Observability
 // only -- no gate is skipped or reordered.
 func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash) {
+	if s.safetyHalted.Load() {
+		log.Warn("hotstuff: not producing, node halted on a conflicting commit", "view", uint64(view))
+		return
+	}
+	// Profile 1: a member that may not vote in view builds nothing for it.
+	// AM50 (every chain): nor does a node whose lock or committed QC is
+	// kept unverified at restore, or whose restore latch is set.
+	if ce := s.consensusEngine(); ce != nil {
+		if reason := ce.ProductionRefused(view); reason != "" {
+			s.pendingProduction = nil
+			noteProductionRefused(view, reason, "trigger")
+			return
+		}
+		if reason := ce.RestoreProductionRefused(); reason != "" {
+			s.pendingProduction = nil
+			noteRestoreProductionRefused(view, reason, "trigger")
+			return
+		}
+	}
 	s.pendingProduction = &productionRequest{view: view, parent: parentHash}
 	tGate := time.Now()
 	var dBehind, dCommitted, dApplied time.Duration
@@ -424,8 +454,13 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 			"behindNs", dBehind.Nanoseconds(), "committedNs", dCommitted.Nanoseconds(),
 			"appliedNs", dApplied.Nanoseconds(), "totalNs", time.Since(tGate).Nanoseconds())
 	}
-	behind := s.heightBehind()
-	if behind > blockProductionSyncGate {
+	if s.syncProductionPaused() {
+		dBehind = time.Since(tGate)
+		logGates("sync-range")
+		log.Warn("hotstuff: sync is in Range mode, skipping block production", "view", view)
+		return
+	}
+	if behind := s.heightBehind(); behind > blockProductionSyncGate {
 		dBehind = time.Since(tGate)
 		logGates("behind")
 		log.Warn("hotstuff: behind peers, skipping block production and catching up",
@@ -433,65 +468,18 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		if s.blockFetcher != nil {
 			go s.blockFetcher.CatchUp()
 		}
+		// AM42: give the view up now rather than sit it out under back-off;
+		// the TC moves the fleet on while this node catches up.
+		if ce := s.engine.Engine(); ce != nil {
+			go func() {
+				if err := ce.TimeoutViewNow(view); err != nil {
+					log.Warn("hotstuff: behind-leader timeout failed", "view", view, "err", err)
+				}
+			}()
+		}
 		return
 	}
 	dBehind = time.Since(tGate)
-	if parentHash == (types.Hash{}) && behind > 0 {
-		// No lock (fresh or reset consensus state): the producer would build
-		// on this node's own committed head. A peer ahead of it may have
-		// committed the block above that head, and a proposal here is then a
-		// sibling of that committed block, which those peers refuse to vote
-		// for -- round S131: nodes 0-3, one block short after a reset,
-		// proposed sibling 88e236 of f343 that nodes 4-6 had committed. Catch
-		// up instead; a validator at the top height leads a later view and
-		// its child of the higher block extends every node's committed head.
-		logGates("behind-unlocked")
-		log.Warn("hotstuff: no consensus lock and behind peers, catching up instead of proposing on the local head",
-			"view", view, "behind", behind)
-		if s.blockFetcher != nil {
-			go s.blockFetcher.CatchUp()
-		}
-		return
-	}
-	if parentHash != (types.Hash{}) && s.engine != nil {
-		if ce := s.engine.Engine(); ce != nil && ce.ConflictsWithCommitted(parentHash) {
-			// The lock names a block off this node's committed chain; the
-			// proposal (which the leader also votes for) would conflict with
-			// it. Peers' timeouts carry a higher QC that replaces the lock.
-			logGates("parent-conflicts-committed")
-			log.Error("hotstuff: consensus parent conflicts with this node's committed block, not producing",
-				"view", view, "parent", parentHash)
-			return
-		}
-	}
-	if s.lagGate != nil {
-		// The lag gate resumes a parked view through deferProductionUntil,
-		// never through the import-driven retry: the retry request set above
-		// stays "current" (same view, same lock) from the seal until the QC,
-		// so the leader's own applied block would rebuild the same parent --
-		// a same-height sibling per proposal (r60a, bench run 21).
-		s.pendingProduction = nil
-		// P2a, deferred depth k > 1: the leader builds without executing,
-		// so the parent need not be applied; it needs this node's result of
-		// the block k-1 above the parent (N-k for height N), which its
-		// header carries. Wait for that block's execution instead.
-		tA := time.Now()
-		ready, waitFor, err := s.lagGate(parentHash)
-		dApplied = time.Since(tA)
-		if err == nil && !ready {
-			logGates("lag-wait")
-			log.Info("hotstuff: leader waits for its lagged execution", "view", uint64(view),
-				"parent", parentHash.Hex()[:12], "waitFor", waitFor.Hex()[:12])
-			if waitFor == parentHash && parentHash != (types.Hash{}) && s.blockFetcher != nil && !s.availableHere(parentHash) {
-				s.blockFetcher.FetchBlockByHash(parentHash)
-			}
-			s.deferProductionUntil(view, parentHash, waitFor)
-			return
-		}
-		logGates("trigger")
-		s.blockProducer.TriggerBlockProduction(parentHash)
-		return
-	}
 	tC := time.Now()
 	if s.committedParentBlocked(parentHash) {
 		dCommitted = time.Since(tC)
@@ -515,12 +503,86 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 	dApplied = time.Since(tA)
 	logGates("trigger")
 	s.pendingProduction = nil
+	if lt := s.lastTrigger; lt == nil || lt.view != view || lt.parent != parentHash {
+		s.lastTrigger = &productionRequest{view: view, parent: parentHash}
+	}
 	s.blockProducer.TriggerBlockProduction(parentHash)
 }
 
+// leaderBuildRetryBackoff spaces the re-runs of a leader build lost to a
+// passive apply, so a burst of late imports cannot spin the worker.
+var leaderBuildRetryBackoff = 200 * time.Millisecond
+
+// noteLeaderBuildFailed is the miner's hook (worker goroutine): a leader build
+// on parent was abandoned because the parent is no longer the applied head.
+// It only schedules a wakeup; the output loop decides.
+func (s *Service) noteLeaderBuildFailed(parent types.Hash, err error) {
+	log.Warn("hotstuff: leader build lost its parent as the applied head; scheduling a rebuild",
+		"parent", parent.Hex()[:12], "err", err, "tMs", time.Now().UnixMilli())
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		t := time.NewTimer(leaderBuildRetryBackoff)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		select {
+		case s.leaderBuildRetry <- parent:
+		default:
+		}
+	}()
+}
+
+// retryLeaderBuild runs only on the output loop. It re-runs the leader gate
+// and the build for the view that triggered the lost build, on exactly the
+// parent that trigger used (the highQC block; AM38 -- never re-chosen here),
+// as long as this member still leads that view, has not proposed in it and
+// may still produce (ProductionRefused: no own Timeout, entry journalled, not
+// abstaining). The view's own timeout is the deadline.
+func (s *Service) retryLeaderBuild(parent types.Hash) {
+	req := s.lastTrigger
+	if req == nil || req.parent != parent || s.blockProducer == nil {
+		return
+	}
+	ce := s.consensusEngine()
+	if ce == nil {
+		return
+	}
+	ce.mu.Lock()
+	ok := !ce.removed && ce.isMember() && ce.roundState.CurrentView() == req.view &&
+		ce.isLeader(ce.myIndex, req.view, ce.validatorSet()) &&
+		ce.roundState.Phase() == PhaseWaitingForProposal && ce.productionRefusedLocked(req.view) == ""
+	ce.mu.Unlock()
+	if !ok || (s.ctx != nil && s.ctx.Err() != nil) {
+		log.Info("hotstuff: lost leader build not rebuilt, the view no longer allows a proposal",
+			"view", uint64(req.view), "parent", parent.Hex()[:12], "retries", req.retries)
+		s.lastTrigger = nil
+		return
+	}
+	req.retries++
+	metricLeaderBuildRetried.Inc()
+	log.Warn("hotstuff: rebuilding a leader block lost to a passive apply",
+		"view", uint64(req.view), "parent", parent.Hex()[:12], "retry", req.retries, "tMs", time.Now().UnixMilli())
+	s.triggerBlockProduction(req.view, req.parent)
+}
+
+// consensusEngine is the engine behind s.engine, nil when either is unset.
+func (s *Service) consensusEngine() *ConsensusEngine {
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.Engine()
+}
+
 type productionRequest struct {
-	view   ViewNumber
-	parent types.Hash
+	view    ViewNumber
+	parent  types.Hash
+	retries int // lost-build rebuilds for this trigger (lastTrigger only)
 }
 
 // retryBlockProduction runs only on the output loop. Import notifications are
@@ -556,18 +618,63 @@ type Service struct {
 	voteStorePath      string
 	voteStoreBinding   []byte
 	voteStoreRequested bool
-	voteStoreClose     sync.Once
-	engine             *HotStuff
-	p2p                P2PPublisher
-	db                 kv.RwDB
-	// journalDB, when set, is a small store of its own that takes the vote
-	// journal off the chain database's single writer (vote_journal_db.go).
-	journalDB kv.RwDB
+	// operatorVoteFloor is the AM43 rule 7 operator floor
+	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
+	// that never signed anything (a fresh key on a fresh datadir).
+	operatorVoteFloor *ViewNumber
+	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
+	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
+	viewReportMinFloor ViewNumber
+	// viewCertArmAtStart: this start sends no AM42 announce (journal-less or
+	// CP1), so R3(a) arms at the start view (view_cert draft 7).
+	viewCertArmAtStart bool
+	// journalStart: the start found a vote journal, so AM42 item 1
+	// announces the stored view once the first peer is up.
+	journalStart bool
+	// restartLockGuardOff skips the restart lock guard (restart_lock_guard.go).
+	// TEST-ONLY: set only by the AM48 vector harness (am48_vote_order_test.go)
+	// for rows that journal vote watermarks with no lock behind them, which no
+	// honest record holds. Never set by an env var, flag, config field or
+	// exported setter; NewService leaves it false.
+	restartLockGuardOff bool
+	// viewCertClient is the R3 asker, nil when this node does not ask.
+	viewCertClient *ViewCertClient
+	// AM42 transport: the network (nil: gossip only), the receiver's rate
+	// limit, and the Timeouts it delivered (checked by the gossip path).
+	consensusMsgNet   ConsensusMsgNetwork
+	consensusMsgLimit *consensusMsgLimiter
+	consensusMsgSeen  consensusMsgSeen
+	// consensusMsgSend is the sender's per-peer back-off state.
+	consensusMsgSend consensusMsgSendState
+	// consensusMsgVerifySlots bounds concurrent transport signature checks.
+	consensusMsgVerifySlots chan struct{}
+	// consensusMsgGossipForwardOnly counts gossip copies forwarded but not
+	// handed to the engine because the AM42 transport delivered them.
+	consensusMsgGossipForwardOnly atomic.Uint64
+	voteStoreClose                sync.Once
+	engine                        *HotStuff
+	p2p                           P2PPublisher
+	db                            kv.RwDB
 
-	gossipTopic  string        // fully qualified gossip topic string
-	rpcTopic     string        // fully qualified RPC topic string
-	voteLane     chan struct{} // gossipVoteLane slots (dispatchGossipMessage)
+	// memberGate is the consensus member gate on the direct streams
+	// (member_gate.go); nil = off. Set before Start (SetMemberGate) and read
+	// without a lock after.
+	memberGate *memberGate
+	// decodeProbe, when set (tests only), is called with the entry name
+	// right before a direct-stream consensus message is decoded.
+	decodeProbe func(entry string)
+	// refusals is the per-peer rate-limited log of refused direct-stream
+	// consensus messages (refusal_log.go).
+	refusals refusalLogger
+	// staleMembers samples refused non-members on the direct streams for
+	// validators missing from the member list (stale_members.go).
+	staleMembers staleMemberDetector
+
+	gossipTopic  string // fully qualified gossip topic string
+	rpcTopic     string // fully qualified RPC topic string
 	h2V4Identity *H2V4ChainIdentity
+
+	decodeFailures atomic.Uint64 // inbound consensus messages that did not decode
 
 	blockProducer    BlockProducer
 	blockFetcher     BlockFetcher
@@ -578,6 +685,11 @@ type Service struct {
 	// early execution notification already populated the vote dedup cache.
 	pendingProduction *productionRequest
 	productionRetry   chan struct{}
+	// lastTrigger is the last leader build handed to the producer (output
+	// loop only); leaderBuildRetry carries the parent of a build the miner
+	// lost to a passive apply (see retryLeaderBuild).
+	lastTrigger      *productionRequest
+	leaderBuildRetry chan types.Hash
 
 	// Rotor single-hop relay for proposal broadcast.
 	rotor *Rotor
@@ -598,6 +710,12 @@ type Service struct {
 	// Protected by pendingMu.
 	notifiedImports map[types.Hash]struct{}
 	notifiedFIFO    []types.Hash
+	// notifiedEarly (AM35, profile 1): hashes in notifiedImports that the
+	// engine learned only from the EARLY executed notice, before the block's
+	// write was durable. The first post-persist NotifyBlockImported for such
+	// a hash still reaches the engine, as the durable notice the commit vote
+	// waits for. Evicted with notifiedFIFO. Protected by pendingMu.
+	notifiedEarly map[types.Hash]struct{}
 
 	// pendingCommits are committed blocks whose CommitToCanonical was deferred
 	// because the block hadn't arrived yet. Retried when that block imports —
@@ -609,10 +727,6 @@ type Service struct {
 	// deferred-execution rule, where the vote no longer waits for the body).
 	// Protected by pendingMu.
 	pendingCommits map[types.Hash]struct{}
-	// recoveredCommit is the persisted committed QC's block when it was
-	// above the canonical head at restart (recovered_commit.go): retried on
-	// its import notification until it is canonical. Protected by pendingMu.
-	recoveredCommit types.Hash
 	// deferredProduce remembers a leader view whose gate found the consensus
 	// parent not yet applied locally, so the import that lands it can re-run
 	// the gate instead of the view waiting out its 6 s timeout. Round 31: at
@@ -622,14 +736,7 @@ type Service struct {
 	deferredProduce struct {
 		view   ViewNumber
 		parent types.Hash
-		// waitFor (P2a lag gate): the block whose execution the view waits
-		// for, N-k for height N; zero outside lag mode.
-		waitFor   types.Hash
-		lagParked bool
 	}
-	// lagGate (P2a): the leader gate under deferred depth k > 1; nil keeps
-	// the committed-parent and applied-parent gates.
-	lagGate func(parent types.Hash) (bool, types.Hash, error)
 
 	// A CommitQC may arrive before this node executes the committed block. Keep
 	// the consecutive failed execution observations so a leader does not extend
@@ -637,35 +744,28 @@ type Service struct {
 	unexecutedCommitHash     types.Hash
 	unexecutedCommitFailures uint8
 
-	// availableProbe (P2a) reports blocks held here but not executed yet.
-	availableProbe func(types.Hash) bool
-
 	// Epoch schedule for pre-staging future validator sets (loaded from file).
 	epochSchedule *EpochSchedule
+
+	// syncQCs caches strict header-QC verdicts for the sync importer
+	// (sync_anchor.go).
+	syncQCs syncQCCache
 
 	// P2P peer refresh callback on epoch transition (injected by node.go).
 	peerRefreshFn func()
 
 	// Rate-limit state persistence (persist every N views or on commit).
 	lastPersistedView ViewNumber
-	persistViewMu     sync.Mutex // lastPersistedView: output loop and commit loop
-	// commitCh feeds the commit loop (commit_loop.go).
-	commitCh        chan commitJob
-	persistInterval uint64
-	// coalesce holds the pending steady-state record under
-	// N42_HS_STATE_COALESCE (state_coalesce.go).
-	coalesce stateCoalescer
-}
+	persistInterval   uint64
 
-// SetAvailabilityProbe attaches the chain's available-block lookup (P2a): a
-// block this node holds but has not executed yet is neither fetched again
-// on a proposal nor reported as committed-but-unexecuted.
-func (s *Service) SetAvailabilityProbe(fn func(types.Hash) bool) {
-	s.availableProbe = fn
-}
-
-func (s *Service) availableHere(hash types.Hash) bool {
-	return s.availableProbe != nil && hash != (types.Hash{}) && s.availableProbe(hash)
+	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
+	// production and no outbound consensus message afterwards.
+	safetyHalted atomic.Bool
+	// restoreHalted is set when a lock kept unverified at restore failed a
+	// later authoritative check (AM50): no outbound consensus message, the
+	// service context is cancelled, and the failure marker refuses the next
+	// start.
+	restoreHalted atomic.Bool
 }
 
 // NewService creates a new HotStuff service.
@@ -677,20 +777,24 @@ func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpc
 		db:                db,
 		gossipTopic:       gossipTopic,
 		rpcTopic:          rpcTopic,
-		voteLane:          make(chan struct{}, gossipVoteLaneMax),
 		rotor:             NewRotor(3),
 		ctx:               ctx,
 		cancel:            cancel,
 		persistInterval:   10,
 		pendingExecutions: make(map[types.Hash]struct{}),
 		notifiedImports:   make(map[types.Hash]struct{}),
+		notifiedEarly:     make(map[types.Hash]struct{}),
 		productionRetry:   make(chan struct{}, 1),
+		leaderBuildRetry:  make(chan types.Hash, 4),
 	}
 }
 
 // SetBlockProducer sets the block producer for leader-driven block production.
 func (s *Service) SetBlockProducer(bp BlockProducer) {
 	s.blockProducer = bp
+	if src, ok := bp.(LeaderBuildFailureSource); ok {
+		src.SetLeaderBuildFailedHook(s.noteLeaderBuildFailed)
+	}
 }
 
 // SetBlockFetcher sets the fetch-on-miss block fetcher (sync layer).
@@ -714,6 +818,50 @@ func (s *Service) SetPeerRefreshFn(fn func()) {
 	s.peerRefreshFn = fn
 }
 
+// SetMemberGate configures the consensus member gate (member_gate.go) on
+// the direct streams. It must be called before Start; an empty member list
+// leaves the gate off.
+func (s *Service) SetMemberGate(cfg MemberGateConfig) {
+	var self peer.ID
+	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
+		self = p.PeerID()
+	}
+	g := newMemberGate(cfg, self)
+	if g != nil {
+		g.disconnect = s.cutPeer
+	}
+	s.memberGate = g
+}
+
+// cutPeer denies (deny > 0) and disconnects pid through the P2P layer, when
+// it offers either.
+func (s *Service) cutPeer(pid peer.ID, deny time.Duration) {
+	if d, ok := s.p2p.(peerDenier); ok && deny > 0 {
+		d.DenyPeerFor(pid, deny)
+	}
+	if d, ok := s.p2p.(peerDisconnector); ok {
+		if err := d.Disconnect(pid); err != nil {
+			log.Debug("hotstuff: disconnect over-budget peer failed", "peer", pid, "err", err)
+		}
+	}
+}
+
+// noteGateRefusal logs a member gate refusal (rate-limited per peer).
+func (s *Service) noteGateRefusal(from peer.ID, v gateVerdict, via string) {
+	reason := refuseNonMember
+	if v == gateOverBudget {
+		reason = refuseOverBudget
+	}
+	s.refusals.note(from, reason, via, nil)
+}
+
+// probeDecode calls the test decode probe, if any.
+func (s *Service) probeDecode(entry string) {
+	if s.decodeProbe != nil {
+		s.decodeProbe(entry)
+	}
+}
+
 // SetH2V4Identity enables publication of chain-bound Decide proofs for
 // cross-client observers. Consensus messages continue on the existing topic.
 func (s *Service) SetH2V4Identity(identity H2V4ChainIdentity) {
@@ -722,9 +870,14 @@ func (s *Service) SetH2V4Identity(identity H2V4ChainIdentity) {
 
 // Start begins the service goroutines.
 func (s *Service) Start() error {
+	// AM50 design lesson 1: the failure marker refuses every start.
+	if err := CheckRestoreFailureMarker(s.engine.DataDir()); err != nil {
+		return err
+	}
 	if s.engine.Engine() == nil {
 		return fmt.Errorf("hotstuff: consensus engine not initialized, call InitEngine first")
 	}
+	s.engine.Engine().SetRestoreFailureSink(s.restoreFailureSink)
 	if err := s.openVoteStore(); err != nil {
 		return err
 	}
@@ -735,6 +888,8 @@ func (s *Service) Start() error {
 		}
 	}()
 
+	// AM46: the anchor inputs are wired before the restart arm.
+	s.wireProfile1ViewTimer()
 	// Try to recover persisted state.
 	if s.db != nil {
 		if err := s.recoverState(); err != nil {
@@ -743,16 +898,6 @@ func (s *Service) Start() error {
 	}
 	if err := s.seedVoteStore(); err != nil {
 		return err
-	}
-
-	// A committed QC recovered above the canonical head: its block may be
-	// applied already (nothing will notify it again).
-	s.retryRecoveredCommit(types.Hash{})
-
-	// A separate vote journal extends the chain database's record: anchor it
-	// with one before the first vote (see mergeVoteJournal).
-	if err := s.anchorVoteJournal(); err != nil {
-		return fmt.Errorf("hotstuff: vote journal: %w", err)
 	}
 
 	// Install the durable vote journal before any event can be processed. From
@@ -769,12 +914,30 @@ func (s *Service) Start() error {
 	// Register Rotor relay stream handler for direct validator messaging.
 	s.setupRotorStreamHandler()
 
-	s.commitCh = make(chan commitJob, commitQueueLen)
-	s.wg.Add(4)
-	go s.commitLoop()
+	// V14-1: serve view reports; request them while abstaining (AM43).
+	s.startViewReports()
+	// TC gap rule: serve view certificates; ask for them (R3).
+	s.startViewCerts()
+	// AM42 transport: Timeouts point to point.
+	s.startConsensusMsgs()
+
+	// Consensus member gate: gauges, and the ungated warning on profile 1.
+	reportMemberGate(s.memberGate, s.engine.chainConfig.IsProfile1())
+	if ce := s.engine.Engine(); ce != nil {
+		vs := ce.p1SetHint.Load()
+		if vs == nil {
+			vs = ce.CurrentValidatorSet()
+		}
+		if vs != nil {
+			reportMemberListSize(s.memberGate, int(vs.Len()), ce.MyIndex())
+		}
+	}
+
+	s.wg.Add(3)
 	go s.processOutputs()
 	go s.pacemakerLoop()
 	go s.subscribeMessages()
+	s.startAnnounceStartView()
 
 	log.Info("HotStuff service started",
 		"view", s.engine.Engine().CurrentView(),
@@ -787,7 +950,6 @@ func (s *Service) Start() error {
 func (s *Service) Stop() {
 	s.cancel()
 	s.wg.Wait()
-	s.stopCoalesce()
 
 	// Final state persist. NOT on s.ctx — that was just cancelled, and MDBX
 	// will not begin a write transaction on a cancelled context.
@@ -801,111 +963,36 @@ func (s *Service) Stop() {
 	log.Info("HotStuff service stopped")
 }
 
-// handleBlockCommitted canonicalizes a committed block and persists the
-// consensus state with it. Runs on the output loop, or on the commit loop
-// under the lag gate (commitAsync).
-func (s *Service) handleBlockCommitted(output EngineOutput) {
-	log.Info("hotstuff: block committed", "view", output.View, "hash", output.Hash)
-	// Post-commit phase timings — OBSERVABILITY ONLY. Both steps run inline
-	// on the serial output loop and each opens its own MDBX write tx (a
-	// second and third fsync for the block), so they belong in the
-	// block-write cost picture alongside "blockwrite phases".
-	tObserve := time.Now()
-	s.observeCommitted(output.Hash)
-	dObserve := time.Since(tObserve)
-	var dCanon, dPersist time.Duration
-	// Make the committed block the canonical head so every node's chain follows
-	// the single committed chain (the miner may have locally inserted a
-	// different same-height candidate via resultLoop). Skipped silently if the
-	// block isn't in the DB yet — it reconciles on a later commit / future-block
-	// import once the block arrives via direct push.
-	// Mark pending reconfigurations as committed now that the block has a
-	// CommitQC. Hoisted ABOVE canonicalization so the state snapshot taken
-	// below observes it: that snapshot must be resolved before any write
-	// transaction opens, and the canonicalization transaction is now where
-	// the state gets written. Safe to move — the CommitQC is what makes the
-	// reconfiguration committed, and it exists here whether or not the local
-	// canonical table has caught up; this ran unconditionally before too.
-	if rm := s.engine.Engine().ReconfigManager(); rm != nil && rm.HasPendingChanges() {
-		rm.MarkCommitted()
+// produceForStartView builds for the view the engine starts in when this
+// node leads it. Production is otherwise triggered only by OutputViewChanged,
+// which the start view never emits, so a leader of its start view (genesis
+// view 1, or the view a whole set restarts in) built nothing and the view
+// timed out (mxb1/mxb2 VIEW 1). Profile 1 only: there the production
+// refusals (floor, timed-out view, Round-1 commitment, sealed-view
+// reservation) keep a restart into a view this node already proposed in from
+// building a second block; other chains have no such guard. Runs on the
+// output goroutine, which owns pendingProduction.
+func (s *Service) produceForStartView() {
+	ce := s.consensusEngine()
+	if ce == nil || s.blockProducer == nil {
+		return
 	}
-	// Persist the consensus state INSIDE the canonicalization transaction
-	// when the producer supports it: one write transaction per committed
-	// block instead of two. It also closes a crash window — canonical head
-	// and consensus state now move together, where a crash between the two
-	// transactions used to leave a node whose persisted view/lock did not
-	// match its applied chain.
-	hook := s.newStateHook()
-	cw, canMerge := s.blockProducer.(CanonicalCommitterWithTx)
-	var cErr error
-	if s.blockProducer != nil {
-		tCanon := time.Now()
-		if canMerge && hook != nil {
-			cErr = cw.CommitToCanonicalWith(output.Hash, hook.run)
-		} else {
-			cErr = s.blockProducer.CommitToCanonical(output.Hash)
-		}
-		if cErr != nil {
-			log.Debug("hotstuff: commit-to-canonical deferred", "hash", output.Hash, "err", cErr)
-			// Remember it — NotifyBlockImported retries when the block lands.
-			s.pendingMu.Lock()
-			if s.pendingCommits == nil || len(s.pendingCommits) >= maxPendingCommits {
-				s.pendingCommits = make(map[types.Hash]struct{})
-			}
-			s.pendingCommits[output.Hash] = struct{}{}
-			s.pendingMu.Unlock()
-		} else {
-			s.pendingMu.Lock()
-			delete(s.pendingCommits, output.Hash)
-			// A committed block extends the recovered one, and the walk
-			// just canonicalized its lineage.
-			s.recoveredCommit = types.Hash{}
-			s.pendingMu.Unlock()
-			// The committed floor just advanced: a vote held on an
-			// unresolved ancestry may now resolve (N42_VOTE_DEFER_RETRY).
-			if ce := s.engine.Engine(); ce != nil {
-				ce.RecheckDeferredVotes()
-			}
-		}
-		dCanon = time.Since(tCanon)
+	ce.mu.Lock()
+	p1 := ce.profile1()
+	ce.mu.Unlock()
+	if !p1 || !ce.IsCurrentLeader() {
+		return
 	}
-	updateMetricsBlockCommitted(output.View)
-	tPersist := time.Now()
-	// The hook must have completed AND the enclosing transaction must have
-	// committed. Update invokes the hook before tx.Commit, so hook.done alone
-	// can be true when the final MDBX commit fails and rolls every write back.
-	// In every other case the state still has to reach disk, so fall back to
-	// its own transaction.
-	if stateHookCommitted(hook, cErr) {
-		s.setLastPersistedView(hook.view)
-	} else {
-		s.persistState()
-	}
-	dPersist = time.Since(tPersist)
-	log.Info("hotstuff: commit phases",
-		"view", output.View, "observe", dObserve, "canon", dCanon, "persist", dPersist,
-		"total", time.Since(tObserve))
-
-	// Process pending equivocation slashing.
-	if s.slashingExecutor != nil {
-		if n, err := s.slashingExecutor.ProcessPendingSlashing(s.ctx); err != nil {
-			log.Error("hotstuff: slashing execution failed", "err", err)
-		} else if n > 0 {
-			log.Warn("hotstuff: validators slashed for equivocation", "count", n)
-		}
-	}
-
-	// Block randomness is NOT fed to the EVM from here anymore: the
-	// 0x0302 beacon reads the header's PrevRanDao (consensus-committed,
-	// identical for leader/followers/replay). A process-local feed keyed
-	// by whatever QC this node last observed diverged between roles and
-	// was unreproducible at replay.
+	view := ce.CurrentView()
+	log.Info("hotstuff: leading the start view, building", "view", uint64(view))
+	s.triggerBlockProduction(view, ce.LockedQC().BlockHash)
 }
 
 // processOutputs reads EngineOutput actions and dispatches them.
 func (s *Service) processOutputs() {
 	defer s.wg.Done()
 
+	s.produceForStartView()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -922,11 +1009,17 @@ func (s *Service) processOutputs() {
 			s.handleOutput(output, tDeq)
 		case <-s.productionRetry:
 			s.retryBlockProduction()
+		case parent := <-s.leaderBuildRetry:
+			s.retryLeaderBuild(parent)
 		}
 	}
 }
 
 func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
+	if s.haltDropsOutput(output) {
+		log.Debug("hotstuff: output dropped, node halted on a conflicting commit", "type", output.Type, "view", output.View)
+		return
+	}
 	switch output.Type {
 	case OutputBroadcast:
 		// Off the serial output loop: handleOutput also runs heavyweight work
@@ -960,30 +1053,135 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// push was dropped), fetch it by hash so we can import and vote. Without
 		// this, a single dropped push stalls the view to the full timeout and the
 		// chain head never advances. FetchBlockByHash is a no-op if we have it.
-		if s.blockFetcher != nil && !s.availableHere(output.Hash) {
-			if d := fetchOnMissGrace(); d > 0 {
-				// The leader dispatches the push and the Proposal together
-				// (proposalPushGrace is zero), so a Proposal that lands first
-				// usually has its block a few ms behind: fetch only if it is
-				// still missing after the grace.
-				s.scheduleFetchOnMiss(output.Hash, d)
-			} else {
-				s.blockFetcher.FetchBlockByHash(output.Hash)
+		if s.blockFetcher != nil {
+			s.blockFetcher.FetchBlockByHash(output.Hash)
+		}
+	case OutputRebuild:
+		// AM38 item 6: the engine dropped this leader's re-proposal (header
+		// view at or below the lock) and wants a fresh block for the same
+		// view. Only while that view is still current and led by this node;
+		// the parent is the lock's block, as at a view change.
+		if s.blockProducer != nil {
+			ce := s.engine.Engine()
+			if ce.CurrentView() == output.View && ce.IsCurrentLeader() {
+				log.Info("hotstuff: re-proposal superseded, building a fresh block for the view (AM38)",
+					"view", uint64(output.View), "parent", output.Hash)
+				s.triggerBlockProduction(output.View, ce.LockedQC().BlockHash)
 			}
 		}
 	case OutputSpeculativeBuild:
 		// Advisory: this node leads the next view; start building on the block
 		// it just voted for so the proposal is ready at the view change. The
 		// producer may drop or abort the guess at any time.
+		if ce := s.consensusEngine(); ce != nil {
+			if reason := ce.ProductionRefused(output.View); reason != "" {
+				noteProductionRefused(output.View, reason, "speculative")
+				break
+			}
+		}
 		if sp, ok := s.blockProducer.(SpeculativeBlockProducer); ok && sp != nil {
 			sp.PrepareSpeculativeBlock(output.Hash)
 		}
 	case OutputBlockCommitted:
-		if s.commitAsync() {
-			s.enqueueCommit(output)
-			return
+		log.Info("hotstuff: block committed", "view", output.View, "hash", output.Hash)
+		// Post-commit phase timings — OBSERVABILITY ONLY. Both steps run inline
+		// on the serial output loop and each opens its own MDBX write tx (a
+		// second and third fsync for the block), so they belong in the
+		// block-write cost picture alongside "blockwrite phases".
+		tObserve := time.Now()
+		applied, _, number := s.observeCommittedExecution(output.Hash, true)
+		updateMetricsCommittedNumber(number)
+		// The committed hash is an anchor for the sync importer (S1): a
+		// held, unexecuted catch-up tail below it may now be executed.
+		if a, ok := s.blockFetcher.(interface{ NoteCommitAnchor(types.Hash, uint64) }); ok {
+			a.NoteCommitAnchor(output.Hash, number)
 		}
-		s.handleBlockCommitted(output)
+		if !applied {
+			s.requestCommittedCatchUp(output.Hash, number)
+		}
+		dObserve := time.Since(tObserve)
+		var dCanon, dPersist time.Duration
+		// Make the committed block the canonical head so every node's chain follows
+		// the single committed chain (the miner may have locally inserted a
+		// different same-height candidate via resultLoop). Skipped silently if the
+		// block isn't in the DB yet — it reconciles on a later commit / future-block
+		// import once the block arrives via direct push.
+		// Mark pending reconfigurations as committed now that the block has a
+		// CommitQC. Hoisted ABOVE canonicalization so the state snapshot taken
+		// below observes it: that snapshot must be resolved before any write
+		// transaction opens, and the canonicalization transaction is now where
+		// the state gets written. Safe to move — the CommitQC is what makes the
+		// reconfiguration committed, and it exists here whether or not the local
+		// canonical table has caught up; this ran unconditionally before too.
+		if rm := s.engine.Engine().ReconfigManager(); rm != nil && rm.HasPendingChanges() {
+			rm.MarkCommitted()
+		}
+		// Persist the consensus state INSIDE the canonicalization transaction
+		// when the producer supports it: one write transaction per committed
+		// block instead of two. It also closes a crash window — canonical head
+		// and consensus state now move together, where a crash between the two
+		// transactions used to leave a node whose persisted view/lock did not
+		// match its applied chain.
+		hook := s.newStateHook()
+		cw, canMerge := s.blockProducer.(CanonicalCommitterWithTx)
+		var cErr error
+		if s.blockProducer != nil {
+			tCanon := time.Now()
+			if canMerge && hook != nil {
+				cErr = cw.CommitToCanonicalWith(output.Hash, hook.run)
+			} else {
+				cErr = s.blockProducer.CommitToCanonical(output.Hash)
+			}
+			if s.handleCommitConflict(cErr, output.View, output.Hash, "decide") {
+				// Refused and halted; never retried as a pending commit.
+			} else if cErr != nil {
+				log.Debug("hotstuff: commit-to-canonical deferred", "hash", output.Hash, "err", cErr)
+				// Remember it — NotifyBlockImported retries when the block lands.
+				s.pendingMu.Lock()
+				if s.pendingCommits == nil || len(s.pendingCommits) >= maxPendingCommits {
+					s.pendingCommits = make(map[types.Hash]struct{})
+				}
+				s.pendingCommits[output.Hash] = struct{}{}
+				s.pendingMu.Unlock()
+			} else {
+				s.pendingMu.Lock()
+				delete(s.pendingCommits, output.Hash)
+				s.pendingMu.Unlock()
+				s.recheckCommittedHeadWaits()
+			}
+			dCanon = time.Since(tCanon)
+		}
+		updateMetricsBlockCommitted(output.View)
+		tPersist := time.Now()
+		// The hook must have completed AND the enclosing transaction must have
+		// committed. Update invokes the hook before tx.Commit, so hook.done alone
+		// can be true when the final MDBX commit fails and rolls every write back.
+		// In every other case the state still has to reach disk, so fall back to
+		// its own transaction.
+		if stateHookCommitted(hook, cErr) {
+			s.lastPersistedView = hook.view
+		} else {
+			s.persistState()
+		}
+		dPersist = time.Since(tPersist)
+		log.Info("hotstuff: commit phases",
+			"view", output.View, "observe", dObserve, "canon", dCanon, "persist", dPersist,
+			"total", time.Since(tObserve))
+
+		// Process pending equivocation slashing.
+		if s.slashingExecutor != nil {
+			if n, err := s.slashingExecutor.ProcessPendingSlashing(s.ctx); err != nil {
+				log.Error("hotstuff: slashing execution failed", "err", err)
+			} else if n > 0 {
+				log.Warn("hotstuff: validators slashed for equivocation", "count", n)
+			}
+		}
+
+		// Block randomness is NOT fed to the EVM from here anymore: the
+		// 0x0302 beacon reads the header's PrevRanDao (consensus-committed,
+		// identical for leader/followers/replay). A process-local feed keyed
+		// by whatever QC this node last observed diverged between roles and
+		// was unreproducible at replay.
 	case OutputViewChanged:
 		s.pendingProduction = nil
 		log.Debug("hotstuff: view changed", "view", output.View)
@@ -1018,7 +1216,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 			s.triggerBlockProduction(output.View, lq.BlockHash)
 		}
 		// Rate-limited persistence.
-		if output.View-s.getLastPersistedView() >= s.persistInterval {
+		if output.View-s.lastPersistedView >= s.persistInterval {
 			s.persistState()
 		}
 	case OutputEpochStaged:
@@ -1049,10 +1247,15 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 			"view", output.View, "validator", output.Validator,
 			"hash1", output.Hash1, "hash2", output.Hash2)
 		updateMetricsEquivocation()
+		if DefaultEquivocationStore.RecordOutput(output) {
+			if werr := DefaultEquivocationStore.LastWriteError(); werr != nil {
+				log.Error("failed to append equivocation evidence log", "err", werr)
+			}
+		}
 		// Persist evidence for future slashing.
 		if s.db != nil {
 			if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
-				return SaveEquivocationEvidence(tx, output.View, output.Validator, output.Hash1, output.Hash2)
+				return SaveEquivocationEvidence(tx, output.View, output.Validator, output.EvidenceKind, output.Hash1, output.Hash2)
 			}); err != nil {
 				log.Error("failed to persist equivocation evidence", "err", err)
 			}
@@ -1067,9 +1270,10 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// Atomically clear the consumed staged record in the same transaction.
 		if s.db != nil {
 			if ce := s.engine.Engine(); ce != nil {
-				if epoch, validators, f, ok := ce.CurrentEpochInfoSafe(); ok {
+				// AM50 F1: the record names the set's activation epoch.
+				if epoch, validators, f, activation, ok := ce.ActiveSetInfoSafe(); ok {
 					if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
-						return ActivatePersistedEpoch(tx, epoch, validators, f)
+						return activatePersistedEpochRecord(tx, epoch, validators, f, activation)
 					}); err != nil {
 						log.Error("failed to atomically persist active epoch transition", "err", err)
 					}
@@ -1128,6 +1332,11 @@ func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
 		log.Error("hotstuff: failed to encode broadcast message", "err", err)
 		return
 	}
+	// AM42 item 2: a re-broadcast (or the item-1 announce) also goes point to
+	// point, since gossip holds back a byte-identical repeat.
+	if output.Direct {
+		s.sendConsensusMsgDirect(output.Message)
+	}
 
 	// Compress with snappy for gossip.
 	var buf bytes.Buffer
@@ -1182,31 +1391,44 @@ func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
 		return
 	}
 
-	publishCtx := s.ctx
-	publishOpts := []pubsub.PubOpt(nil)
-	var cancel context.CancelFunc
 	if output.Message.Type == MsgTimeout {
 		// Timeout messages are deterministic for (view, validator). If the first
-		// copy is published while only a startup fragment of the mesh is ready,
-		// later copies are suppressed by GossipSub's seen cache and the other
-		// validators can remain below TC quorum forever. Wait until this node has
-		// enough subscribed topic peers to make a quorum with itself. Bound the
-		// wait so repeated timeout events cannot leak blocked publishers when the
-		// network genuinely lacks quorum.
+		// copy is published while only a startup fragment of the network has
+		// subscribed, later copies are suppressed by GossipSub's seen cache and
+		// the other validators can remain below TC quorum forever. Wait until
+		// enough peers have subscribed to the topic to make a quorum with this
+		// node. The wait counts subscribers, not the GossipSub mesh:
+		// pubsub.MinTopicSize measures the mesh, which is held near D=8 (pruned
+		// above Dhi=12), so from n >= ~14 a quorum-1 target never became ready,
+		// every timeout was dropped and the chain halted at its first timed-out
+		// view.
+		// Bounded: after timeoutPublishMaxWait the timeout is published anyway.
 		if eng := s.engine.Engine(); eng != nil {
 			peerTarget := timeoutPublishPeerTarget(eng.CurrentValidatorSet().QuorumSize())
-			if peerTarget > 0 {
-				publishOpts = append(publishOpts, pubsub.WithReadiness(pubsub.MinTopicSize(peerTarget)))
-				publishCtx, cancel = context.WithTimeout(s.ctx, 30*time.Second)
-				defer cancel()
+			if sp, ok := s.p2p.(SubscribedPublisher); ok && peerTarget > 0 {
+				if err := sp.PublishToTopicWhenSubscribed(s.ctx, topic, gossipBytes, peerTarget, timeoutPublishMaxWait); err != nil {
+					log.Warn("hotstuff: broadcast failed", "err", err)
+				}
+				return
 			}
 		}
 	}
 
-	if err := s.p2p.PublishToTopic(publishCtx, topic, gossipBytes, publishOpts...); err != nil {
+	if err := s.p2p.PublishToTopic(s.ctx, topic, gossipBytes); err != nil {
 		log.Warn("hotstuff: broadcast failed", "err", err)
 	}
 }
+
+// SubscribedPublisher is implemented by p2p.Service and the node adapter
+// around it: publish once enough peers have subscribed to the topic, or once
+// maxWait has passed.
+type SubscribedPublisher interface {
+	PublishToTopicWhenSubscribed(ctx context.Context, topic string, data []byte, minSubscribers int, maxWait time.Duration) error
+}
+
+// timeoutPublishMaxWait bounds how long a timeout waits for topic subscribers
+// before it is published regardless.
+const timeoutPublishMaxWait = 30 * time.Second
 
 const h2V4GossipTopic = "/n42/h2/4/ssz_snappy"
 
@@ -1274,8 +1496,7 @@ func (s *Service) handleSendToValidator(output EngineOutput, tDeq time.Time) {
 						enc := s.p2p.Encoding()
 						if _, encErr := enc.EncodeGossip(&buf, &rawSSZMarshaler{data: data}); encErr == nil {
 							rotorAttempted = true
-							sendErr := sender.SendRawBytes(s.ctx, buf.Bytes(), s.rpcTopic, pid)
-							if sendErr == nil {
+							if sendErr := sender.SendRawBytes(s.ctx, buf.Bytes(), s.rpcTopic, pid); sendErr == nil {
 								s.rotor.RecordVoteDirect()
 								s.logVoteRouting()
 								directDelivered = true
@@ -1294,17 +1515,10 @@ func (s *Service) handleSendToValidator(output EngineOutput, tDeq time.Time) {
 							// from that validator re-learns the fresh peer.ID
 							// (learnValidatorPeer). Safety is unaffected either
 							// way — this path already falls back to broadcast.
-							//
-							// Without rotorMapFix this also runs after a send that
-							// succeeded, so every direct vote dropped its target's
-							// mapping and the next vote to the same leader went
-							// gossip only.
-							if sendErr != nil || !rotorMapFix {
-								if addr, aerr := vs.GetAddress(output.Target); aerr == nil {
-									s.rotor.UnregisterValidator(addr)
-									log.Debug("hotstuff: dropped stale rotor peer mapping after failed direct send",
-										"validator", addr, "peer", pid)
-								}
+							if addr, aerr := vs.GetAddress(output.Target); aerr == nil {
+								s.rotor.UnregisterValidator(addr)
+								log.Debug("hotstuff: dropped stale rotor peer mapping after failed direct send",
+									"validator", addr, "peer", pid)
 							}
 						}
 					}
@@ -1355,6 +1569,19 @@ func (s *Service) logVoteRouting() {
 	}
 }
 
+// consensusSubscriptionBuffer is the depth of the consensus topic's
+// subscription queue. go-libp2p-pubsub hands a message to a subscription
+// with a non-blocking send and DROPS it when the queue is full (the
+// "subscriber too slow" path, visible only as a pubsub Info log). The
+// library default is 32. A leader of an n-member set receives up to n-1
+// Round 1 votes (and later n-1 commit votes and n timeouts) in one burst,
+// while this loop handles them one at a time under the engine lock with BLS
+// verification; at n = 100 the default queue lost about two thirds of a
+// view's votes and no QC ever formed (gate 5a). The queue holds pointers,
+// so a deep one costs little; this depth covers several views of traffic
+// for a set far larger than any profile-1 set.
+const consensusSubscriptionBuffer = 16384
+
 // subscribeMessages subscribes to the HotStuff gossip topic and processes incoming messages.
 func (s *Service) subscribeMessages() {
 	defer s.wg.Done()
@@ -1367,14 +1594,23 @@ func (s *Service) subscribeMessages() {
 	enc := s.p2p.Encoding()
 	topic := s.gossipTopic + enc.ProtocolSuffix()
 
-	sub, err := s.p2p.SubscribeToTopic(topic)
+	// AM36 (profile 1): validate, then forward. The validator must be in
+	// place before the subscription delivers anything.
+	late, unregister := s.registerConsensusTopicValidator(topic, enc)
+	if unregister != nil {
+		defer unregister()
+		s.wg.Add(1)
+		go s.lateGossipLoop(late)
+	}
+
+	sub, err := s.p2p.SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
 	if err != nil {
 		log.Error("hotstuff: failed to subscribe to gossip topic", "err", err)
 		return
 	}
 	defer sub.Cancel()
 
-	log.Info("hotstuff: subscribed to gossip topic", "topic", topic)
+	log.Info("hotstuff: subscribed to gossip topic", "topic", topic, "buffer", consensusSubscriptionBuffer)
 
 	msgCount := 0
 	for {
@@ -1391,81 +1627,27 @@ func (s *Service) subscribeMessages() {
 		if msgCount <= 5 || msgCount%100 == 0 {
 			log.Info("hotstuff: received gossip message", "count", msgCount, "bytes", len(msg.Data))
 		}
-		// S17: t_rx, the earliest point these bytes are in this process --
-		// right after sub.Next() returns, before processGossipMessage's own
-		// decode. No topic validator is registered for this topic anywhere
-		// in this package (confirmed by grep, matching 6ch), so sub.Next()
-		// returning IS the earliest observable point on the gossip path.
+		// S17: t_rx, taken right after sub.Next() returns. On profile 1 the
+		// topic validator (gossip_validator.go) has already decoded the
+		// message before pubsub delivered it, so t_rx follows that decode
+		// there; elsewhere no validator is registered and sub.Next()
+		// returning is the earliest observable point on the gossip path.
 		var tRx time.Time
 		if contentionDiagEnabled {
 			tRx = time.Now()
 		}
-		if gossipVoteLane {
-			s.dispatchGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx)
+		if dg, ok := msg.ValidatorData.(*decodedGossip); ok && dg != nil && dg.msg != nil {
+			if dg.deliveredByRPC {
+				// Forwarded by gossip; the AM42 transport delivered it.
+				s.consensusMsgGossipForwardOnly.Add(1)
+				continue
+			}
+			// Decoded and field-checked by the validator: do not decode again.
+			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
 			continue
 		}
-		s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
+		_ = s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
 	}
-}
-
-// rotorMapFix keeps a validator's Rotor peer mapping after a direct send
-// succeeds (only a failed send drops it), and does not learn a proposer's
-// peer from a Proposal that a relay forwarded. Without it, 86% of commit
-// votes found no mapping for the leader -- the prepare vote's successful send
-// had just dropped it -- and went gossip only (E1N26 run 7). On by default;
-// N42_ROTOR_MAP_FIX=0 restores the old behaviour.
-var rotorMapFix = os.Getenv("N42_ROTOR_MAP_FIX") != "0"
-
-// SetRotorMapFixForTest switches rotorMapFix and returns the restore.
-func SetRotorMapFixForTest(on bool) func() {
-	prev := rotorMapFix
-	rotorMapFix = on
-	return func() { rotorMapFix = prev }
-}
-
-// gossipVoteLane is N42_GOSSIP_VOTE_LANE=1: hand gossiped votes to their own
-// goroutines instead of processing them on the serial gossip loop.
-//
-// The loop calls ProcessEvent inline, so every message waits for the engine
-// lock behind the one before it, and the next sub.Next() waits for both.
-// On the leader that queue is where its Round 2 went: a follower's commit
-// vote took 6 ms from the follower's publish to the leader's sub.Next()
-// (every leader/follower pair alike), against 0 ms for the same vote over a
-// Rotor stream (one goroutine per stream) and 0.2 ms for the PrepareQC
-// gossiped the other way, to followers whose loops were idle (E1N26 run 7).
-// Votes need no order among themselves -- the Rotor path already delivers
-// them concurrently and out of order with the gossip copies -- so they get
-// a goroutine each; every other message stays on the loop, in order.
-var gossipVoteLane = os.Getenv("N42_GOSSIP_VOTE_LANE") == "1"
-
-// gossipVoteLaneMax bounds the vote goroutines in flight; past it a vote is
-// processed on the loop as before, which is the backpressure.
-const gossipVoteLaneMax = 64
-
-// dispatchGossipMessage is the gossip loop's entry under gossipVoteLane: it
-// decodes the message and runs a Vote or CommitVote on its own goroutine,
-// anything else inline.
-func (s *Service) dispatchGossipMessage(data []byte, enc encoder.NetworkEncoding, from peer.ID, rxAt time.Time) {
-	var tArrive time.Time
-	if contentionDiagEnabled {
-		tArrive = time.Now()
-	}
-	msg, ok := decodeConsensusGossip(data, enc)
-	if !ok {
-		return
-	}
-	if msg.Type == MsgVote || msg.Type == MsgCommitVote {
-		select {
-		case s.voteLane <- struct{}{}:
-			go func() {
-				defer func() { <-s.voteLane }()
-				s.handleConsensusMsg(msg, from, tArrive, rxAt, "gossip")
-			}()
-			return
-		default:
-		}
-	}
-	s.handleConsensusMsg(msg, from, tArrive, rxAt, "gossip")
 }
 
 // processGossipMessage is the single entry point for every inbound consensus
@@ -1484,41 +1666,52 @@ func (s *Service) dispatchGossipMessage(data []byte, enc encoder.NetworkEncoding
 // call overhead (nothing else runs between them: see the "READERS" finding
 // in docs/QS_BLOCK_TIME_BUDGET.md 6cl). via names which transport this
 // specific copy arrived on.
-func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding, from peer.ID, rxAt time.Time, via string) {
+//
+// It returns processConsensusMsg's error (an error wrapping
+// errConsensusField is a stateless-check drop); a message that does not
+// decode is reported (noteDecodeFailure) and returns nil.
+func (s *Service) processGossipMessage(data []byte, enc encoder.NetworkEncoding, from peer.ID, rxAt time.Time, via string) error {
 	var tArrive time.Time
 	if contentionDiagEnabled {
 		tArrive = time.Now()
 	}
 
-	consensusMsg, ok := decodeConsensusGossip(data, enc)
-	if !ok {
-		return
-	}
-	s.handleConsensusMsg(consensusMsg, from, tArrive, rxAt, via)
-}
-
-// decodeConsensusGossip undoes the snappy gossip envelope and decodes the
-// consensus message inside.
-func decodeConsensusGossip(data []byte, enc encoder.NetworkEncoding) (*ConsensusMsg, bool) {
+	// Decompress snappy.
 	raw := &rawSSZMarshaler{}
-	if err := enc.DecodeGossip(data, raw); err != nil {
-		log.Debug("hotstuff: failed to decode gossip message", "err", err)
-		return nil, false
+	if err := s.decodeConsensusGossip(enc, data, raw); err != nil {
+		s.noteDecodeFailure("gossip", via, err)
+		return nil
 	}
+
 	consensusMsg, err := DecodeConsensusMsg(raw.data)
 	if err != nil {
-		log.Debug("hotstuff: failed to decode consensus message", "err", err)
-		return nil, false
+		s.noteDecodeFailure("consensus", via, err)
+		return nil
 	}
-	return consensusMsg, true
+	return s.processConsensusMsg(consensusMsg, from, rxAt, tArrive, via)
 }
 
-// handleConsensusMsg learns the sender's peer and hands a decoded message to
-// the engine.
-func (s *Service) handleConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, tArrive, rxAt time.Time, via string) {
+// processConsensusMsg hands one decoded consensus message to the engine. It
+// is processGossipMessage after the decode, shared with the gossip path whose
+// topic validator decoded the message already (gossip_validator.go).
+// errNoEngine: a message arrived before the engine exists.
+var errNoEngine = errors.New("hotstuff: no engine")
+
+func (s *Service) processConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, rxAt, tArrive time.Time, via string) error {
+	if contentionDiagEnabled && tArrive.IsZero() {
+		tArrive = time.Now()
+	}
+	// AM36 item 5 on every ingress that reaches the engine (gossip with or
+	// without the topic validator, the Rotor stream, the late-gossip loop):
+	// a malformed proposal is dropped here, before any use of it. The
+	// engine checks it again (processMessage, processProposal).
+	if err := checkConsensusMsgJustify(consensusMsg); err != nil {
+		s.noteDecodeFailure("fields", via, err)
+		return err
+	}
 	ce := s.engine.Engine()
 	if ce == nil {
-		return
+		return errNoEngine
 	}
 
 	// Learn the (validator address, peer.ID) mapping regardless of whether the
@@ -1530,12 +1723,9 @@ func (s *Service) handleConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, t
 	// registry and every send stayed on the fallback broadcast path. The
 	// mapping only affects routing, not consensus safety (see learnValidatorPeer),
 	// so learning it from any successfully decoded message is sufficient.
-	//
-	// A Proposal on a Rotor stream comes from the relay that forwarded it, not
-	// from its proposer, so under rotorMapFix it teaches nothing: learning it
-	// pointed the leader's mapping at the relay, and the followers' votes went
-	// to the relay instead of the leader.
-	if !(rotorMapFix && via == "rotor" && consensusMsg.Type == MsgProposal) {
+	// Not from the AM42 transport: any peer may replay an old, validly
+	// signed Timeout there, and the sender is not the author.
+	if via != "consensus_msg" {
 		s.learnValidatorPeer(consensusMsg, from)
 	}
 
@@ -1545,8 +1735,22 @@ func (s *Service) handleConsensusMsg(consensusMsg *ConsensusMsg, from peer.ID, t
 		ReceivedAt: tArrive,
 		RxAt:       rxAt,
 		Via:        via,
+		// The delivering peer (gossip forwarder or direct-stream sender),
+		// not the author; kept with the non-leader equivocation record.
+		From: string(from),
 	}); err != nil {
 		log.Debug("hotstuff: message processing error", "type", consensusMsg.Type, "err", err)
+		return err
+	}
+	return nil
+}
+
+// noteDecodeFailure reports an inbound consensus message that did not
+// decode. Throttled: the first five, then every hundredth.
+func (s *Service) noteDecodeFailure(stage, via string, err error) {
+	n := s.decodeFailures.Add(1)
+	if n <= 5 || n%100 == 0 {
+		log.Warn("hotstuff: inbound consensus message failed to decode", "stage", stage, "via", via, "count", n, "err", err)
 	}
 }
 
@@ -1629,9 +1833,12 @@ func (s *Service) pacemakerLoop() {
 		}
 
 		pm := ce.Pacemaker()
+		rearm := pm.RearmChan()
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-rearm:
+			continue // AM42: the deadline moved; re-arm the timer to it
 		case <-pm.TimeoutChan():
 			if err := ce.OnTimeout(); err != nil {
 				log.Warn("hotstuff: timeout handling error", "err", err)
@@ -1648,43 +1855,15 @@ var journalTrace = os.Getenv("N42_JOURNAL_TRACE") == "1"
 // mutex held, so it must not touch any locked engine accessor — everything it
 // needs is already in state.
 func (s *Service) JournalVote(state *ConsensusState) error {
-	// Store priority: the independent vote store (vote_store.go, opt-in via
-	// N42_SEPARATE_VOTE_DB and sticky through its marker) also carries the
-	// vote epoch; otherwise the separate journal store (vote_journal_db.go);
-	// otherwise the chain database.
-	db, store := s.db, "main"
-	if s.journalDB != nil {
-		db, store = s.journalDB, "journal"
+	if s.db == nil {
+		return nil // no store configured (tests/embedded): journalling is a no-op
 	}
+	db, store := s.db, "main"
 	if s.voteDB != nil {
 		db, store = s.voteDB, "separate"
 	}
-	if db == nil {
-		return nil // no store configured (tests/embedded): journalling is a no-op
-	}
-	// N42_HS_STATE_COALESCE: a pending steady-state record rides this
-	// transaction (state_coalesce.go). The vote's own record is written as
-	// it is: the pending snapshot predates it, so the merge changes nothing
-	// of it.
-	rec := state
-	var pend *ConsensusState
-	var pendView ViewNumber
-	if hsStateCoalesceOn && s.voteDB == nil && db == s.journalDB && s.coalesce.has() {
-		pend, pendView = s.coalesce.take()
-		if pend != nil {
-			if m, err := mergeConsensusStates(state, pend); err == nil {
-				rec = m
-			} else {
-				log.Warn("hotstuff: coalesced state not merged into the vote journal write", "err", err)
-				if s.coalesce.putBack(pend, pendView) {
-					s.armCoalesceFlush()
-				}
-				pend = nil
-			}
-		}
-	}
 	write := func(tx kv.RwTx) error {
-		if err := SaveConsensusState(tx, rec); err != nil {
+		if err := SaveConsensusState(tx, state); err != nil {
 			return err
 		}
 		if s.voteDB != nil {
@@ -1692,36 +1871,18 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 		}
 		return nil
 	}
-	jctx := kv.WithRwTag(s.ctx, "hsVote")
+	if !journalTrace {
+		return db.Update(s.ctx, write)
+	}
 	start := time.Now()
 	var acquire, save time.Duration
-	err := db.Update(jctx, func(tx kv.RwTx) error {
+	err := db.Update(s.ctx, func(tx kv.RwTx) error {
 		acquire = time.Since(start)
 		t := time.Now()
 		err := write(tx)
 		save = time.Since(t)
 		return err
 	})
-	total := time.Since(start)
-	if pend != nil {
-		if err != nil {
-			if s.coalesce.putBack(pend, pendView) {
-				s.armCoalesceFlush()
-			}
-		} else {
-			s.coalesce.piggybacked.Add(1)
-			s.raiseLastPersistedView(pendView)
-		}
-	}
-	// Always on (r90a): the journal transaction's begin wait, its writes and
-	// its commit (sync), per vote.
-	log.Info("hotstuff: vote journal", "store", store, "view", state.View,
-		"waitUs", acquire.Microseconds(), "saveUs", save.Microseconds(), "commitUs", (total - acquire - save).Microseconds(),
-		"piggyback", pend != nil, "coalesced", s.coalesce.coalesced.Load(), "piggybacked", s.coalesce.piggybacked.Load(),
-		"flushed", s.coalesce.flushed.Load(), "err", err)
-	if !journalTrace {
-		return err
-	}
 	log.Info("hotstuff: vote journal phases", "store", store, "view", state.View,
 		"prepareView", state.LastVotedView, "commitView", state.LastCommitVotedView,
 		"prepareHash", state.LastVotedHash.Hex(), "commitHash", state.LastCommitVotedHash.Hex(),
@@ -1729,22 +1890,9 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 	return err
 }
 
-// persistState saves the current consensus state using the service context:
-// the steady-state persist (after a deferred commit-to-canonical, and every
-// persistInterval views), which N42_HS_STATE_JOURNAL routes to the vote
-// journal (state_journal.go).
-func (s *Service) persistState() {
-	h := s.newStateHook()
-	if h == nil {
-		return
-	}
-	db := s.steadyStateDB(h)
-	if hsStateCoalesceOn && db != s.db && db == s.journalDB && !h.staged {
-		s.coalescePersist(h)
-		return
-	}
-	s.persistHookTo(s.ctx, db, h)
-}
+// persistState saves the current consensus state to the database using the
+// service context.
+func (s *Service) persistState() { s.persistStateCtx(s.ctx) }
 
 // persistStateCtx is persistState with an explicit context. Shutdown must pass
 // a live one: MDBX refuses to open a write transaction on a cancelled context,
@@ -1762,11 +1910,6 @@ type stateHook struct {
 	run  func(tx kv.RwTx) error
 	view uint64
 	done bool // set by run on success; read only after the transaction returns
-	// staged: the snapshot carries a staged validator set (written with it).
-	staged bool
-	// state is the snapshot run writes (N42_HS_STATE_COALESCE keeps it
-	// pending instead).
-	state *ConsensusState
 }
 
 // stateHookCommitted reports whether the snapshot reached durable storage in
@@ -1794,7 +1937,7 @@ func (s *Service) newStateHook() *stateHook {
 	// to close.
 	state := ce.SnapshotState()
 	stagedEpoch, stagedVals, stagedF, hasStaged := ce.StagedEpochInfoSafe()
-	h := &stateHook{view: state.View, staged: hasStaged, state: state}
+	h := &stateHook{view: state.View}
 	h.run = func(tx kv.RwTx) error {
 		if err := SaveConsensusState(tx, state); err != nil {
 			return err
@@ -1817,20 +1960,11 @@ func (s *Service) persistStateCtx(ctx context.Context) {
 	if h == nil {
 		return
 	}
-	s.persistHookTo(ctx, s.db, h)
-}
-
-// persistHookTo writes h's snapshot to db in a transaction of its own.
-func (s *Service) persistHookTo(ctx context.Context, db kv.RwDB, h *stateHook) {
-	tag := "hsState"
-	if db != s.db {
-		tag = "hsStateJournal"
-	}
-	if err := db.Update(kv.WithRwTag(ctx, tag), h.run); err != nil {
+	if err := s.db.Update(ctx, h.run); err != nil {
 		log.Warn("hotstuff: failed to persist state", "err", err)
 		return
 	}
-	s.setLastPersistedView(h.view)
+	s.lastPersistedView = h.view
 }
 
 // recoverEpochState restores the persisted validator-set state after a restart.
@@ -1847,30 +1981,88 @@ func (s *Service) recoverEpochState() error {
 	if ce == nil {
 		return nil
 	}
+	// A profile-1 chain must have its genesis set in the engine by now
+	// (InitEngine -> SetProfile1); without it the check below would be a
+	// silent no-op.
+	if s.engine.chainConfig.IsProfile1() && ce.profile1SetSafe() == nil {
+		return ErrProfile1SetMissing
+	}
 	var (
 		aEpoch uint64
 		aVals  []ValidatorInfo
 		aF     uint32
 		aOk    bool
+		aAct   bool
+		sEpoch uint64
 		sVals  []ValidatorInfo
 		sF     uint32
 	)
 	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		var e1 error
-		aEpoch, aVals, aF, aOk, e1 = LoadActiveEpoch(tx)
+		aEpoch, aVals, aF, aAct, aOk, e1 = LoadActiveEpochRecord(tx)
 		if e1 != nil {
 			return e1
 		}
-		_, sVals, sF, e1 = LoadStagedEpoch(tx)
+		sEpoch, sVals, sF, e1 = LoadStagedEpoch(tx)
 		return e1
 	}); err != nil {
 		return fmt.Errorf("load persisted epoch state: %w", err)
 	}
+	// Profile 1 runs on the fixed genesis set (AM5): a persisted record
+	// that is not that set fails start-up before anything is restored. The
+	// record is not deleted or overwritten. No-op on other chains.
+	if aOk {
+		if err := ce.profile1PersistedSetError("active", aEpoch, aVals, aF); err != nil {
+			return err
+		}
+	}
+	if sVals != nil {
+		if err := ce.profile1PersistedSetError("staged", sEpoch, sVals, sF); err != nil {
+			return err
+		}
+	}
+	if ce.profile1SetSafe() != nil {
+		// Profile 1: the records matched the genesis set the engine already
+		// holds, so there is nothing to restore. Their epoch is not taken
+		// over either: it would raise the start view to its boundary
+		// (recoverState) unchecked; the epoch comes only from the recovered
+		// view (RestoreState -> SeedCurrentEpoch).
+		return nil
+	}
 	if aOk && len(aVals) > 0 {
-		ce.RestoreValidatorSet(aEpoch, aVals, aF)
+		if err := ce.RestoreValidatorRecord(aEpoch, aVals, aF, aAct); err != nil {
+			return err
+		}
 	}
 	if len(sVals) > 0 {
-		ce.RestoreStagedSet(sVals, sF)
+		ce.RestoreStagedEpoch(sEpoch, sVals, sF)
+	}
+	return nil
+}
+
+// dropUnverifiedEntryCertificates removes, from the consensus record in
+// chaindata and in the independent vote store (when open), each entry
+// certificate that does not verify in THAT store's record: both are written
+// by monotonic merges that never lower them, and a store whose own
+// certificate verifies keeps it even when the merged record held a higher
+// one that did not.
+func (s *Service) dropUnverifiedEntryCertificates(ce *ConsensusEngine) error {
+	drop := func(tx kv.RwTx) error {
+		st, err := LoadConsensusState(tx)
+		if err != nil || st == nil {
+			return err
+		}
+		tc, jc, qc := ce.EntryCertificateFailures(st)
+		if !tc && !jc && !qc {
+			return nil
+		}
+		return DropEntryCertificates(tx, tc, jc, qc)
+	}
+	if err := s.db.Update(s.ctx, drop); err != nil {
+		return err
+	}
+	if s.voteDB != nil {
+		return s.voteDB.Update(s.ctx, drop)
 	}
 	return nil
 }
@@ -1889,16 +2081,22 @@ func (s *Service) recoverState() error {
 	}); err != nil {
 		return err
 	}
-	state, err := s.mergeVoteJournal(state)
-	if err != nil {
-		return err
-	}
+	// AM43: no record at all is "no journal" (an unreadable or partial one
+	// already failed above or in openVoteStore, rule 5).
+	noJournal := state == nil
+	// Draft 7 R3(a): a start that sends no AM42 announce (journal-less or
+	// CP1) arms the view_cert start asks when the start view is set.
+	s.viewCertArmAtStart = noJournal
+	s.journalStart = !noJournal
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
-	if state.LockedQC.View > state.View || state.LastCommittedQC.View > state.View {
-		return fmt.Errorf("corrupted consensus state: QC view exceeds state view %d", state.View)
-	}
+	// A lock or committed QC above the persisted view is no longer refused
+	// here: the AM48 1.5b repair below re-checks it. Records this binary
+	// writes through its own message flow never hold one (every crash point
+	// keeps L.view <= V and C.view < V, TestRestartE2ERecordInvariant), so
+	// that entry guards records from older binaries (a pin binary writes
+	// L > V) and damaged or edited records only.
 	// The active epoch may have reached disk before its round checkpoint.
 	// Never seed an already-restored validator set back into an earlier epoch.
 	ce := s.engine.Engine()
@@ -1914,21 +2112,61 @@ func (s *Service) recoverState() error {
 		}
 	}
 
+	if err := s.raiseCP1StartView(state); err != nil {
+		return err
+	}
+
 	log.Info("hotstuff: recovering persisted state",
 		"view", state.View, "timeouts", state.ConsecutiveTimeouts,
 		"lockedQCView", state.LockedQC.View, "committedQCView", state.LastCommittedQC.View,
-		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView)
+		"lastVotedView", state.LastVotedView, "lastCommitVotedView", state.LastCommitVotedView,
+		"highestTimeoutView", state.HighestTimeoutView, "sealReservedView", state.SealReservedView)
 
-	// The engine was already created by adapter.New(). We need to reinitialize
-	// with recovered state if the persisted view is ahead.
+	// The lock about to be installed must cover the journalled commit vote
+	// (restart_lock_guard.go); a lowered lock would let the view-only vote
+	// rule accept a sibling of a block this node helped commit.
+	if err := checkRestoredLockCoversCommitVote(state); err != nil && !s.restartLockGuardOff {
+		log.Error("hotstuff: persisted lock does not cover the journalled commit vote; refusing to start",
+			"lockedQCView", state.LockedQC.View, "lockedQCHash", state.LockedQC.BlockHash,
+			"lastCommitVotedView", state.LastCommitVotedView, "lastCommitVotedHash", state.LastCommitVotedHash)
+		return err
+	}
+
+	// The engine was already created by adapter.New(). Reinitialize it with
+	// the recovered state whenever a journal exists, whatever its view: a
+	// fresh engine is at view 1, and a journal at view 1 (a commit vote in
+	// view 1 journals LockedQC = PrepareQC(1)) must still restore the lock,
+	// the last committed QC and c. Without a journal only a raised start
+	// view (epoch boundary, CP1) is applied. RestoreState never moves the
+	// view backwards nor lowers the lock or the committed QC.
 	if ce == nil {
 		return nil
 	}
+	// AM48 1.5b / AM50: the restart view, the re-check of L above the view
+	// and of C (at any view when its set is known exactly, review finding
+	// C), the unverified-at-restore marks. Journalled before anything is
+	// applied, and nothing is signed before the engine runs.
+	plan, err := ce.PlanRestart(state)
+	if err != nil {
+		if errors.Is(err, ErrRestoreLockFailed) &&
+			restoreMarkNames(state.UnverifiedLockView, state.UnverifiedLockHash, &state.LockedQC) {
+			// A lock marked at an earlier restart failed its authoritative
+			// check now: make the failure durable (AM50 item 3).
+			if werr := WriteRestoreFailureMarker(s.engine.DataDir(), err.Error()); werr != nil {
+				log.Error("hotstuff: AM50 failure marker could not be written; the next start will NOT refuse", "err", werr)
+			}
+		}
+		return err
+	}
+	if err := s.journalRestartPlan(state, plan); err != nil {
+		return fmt.Errorf("journal the restart entry (AM48 1.5b): %w", err)
+	}
 	currentView := ce.CurrentView()
-	if state.View > currentView {
-		ce.RestoreState(state.View, state.LockedQC, state.LastCommittedQC, state.ConsecutiveTimeouts)
+	if !noJournal || state.View > currentView {
+		ce.RestoreState(state.View, state.LockedQC, committedQCToInstall(state, plan), state.ConsecutiveTimeouts)
 		log.Info("hotstuff: engine restored to persisted state", "view", state.View)
 	}
+	ce.ApplyRestartPlan(plan)
 
 	// Vote commitments are restored UNCONDITIONALLY — including when the
 	// persisted view was not ahead. They are the double-vote guard: skipping
@@ -1937,18 +2175,208 @@ func (s *Service) recoverState() error {
 	// treats as a slashable offence.
 	ce.RestoreVoteCommitments(state.LastVotedView, state.LastVotedHash,
 		state.LastCommitVotedView, state.LastCommitVotedHash)
+	// Profile 1: the view of the last block released at the push gate; no
+	// other block is sealed or pushed for it.
+	ce.RestoreSealReservation(state.SealReservedView, state.SealReservedHash)
+	// E7a: likewise unconditional -- no vote in a view this node timed out in.
+	ce.RestoreHighestTimeoutView(state.HighestTimeoutView)
+	// V14-1: the TC or JC this node entered its last views by.
+	// A journalled entry certificate that does not verify is dropped: not
+	// held, not counted in E of the start rule, and removed from the
+	// record(s) on disk, which the monotonic merge would otherwise keep.
+	tcDropped, jcDropped := ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
+	qcDropped := ce.RestoreEntryQC(state.EntryQC)
+	if tcDropped || jcDropped || qcDropped {
+		if tcDropped {
+			state.EntryTC = nil
+		}
+		if jcDropped {
+			state.EntryJC = nil
+		}
+		if qcDropped {
+			state.EntryQC = nil
+		}
+		if err := s.dropUnverifiedEntryCertificates(ce); err != nil {
+			return fmt.Errorf("drop unverified entry certificates: %w", err)
+		}
+	}
+	logV14StartRule(ce, state, noJournal)
+	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
+		return err
+	}
 
-	switch s.reportPersistedStateDivergence(state) {
-	case persistedStateAhead, persistedStateBlockUnknown:
-		// A genuine committed QC this node's canonical chain has not reached
-		// (the commit deferred at shutdown or crash): commit it once the
-		// block is applied here, the same as the in-run retry.
-		s.pendingMu.Lock()
-		s.recoveredCommit = state.LastCommittedQC.BlockHash
-		s.pendingMu.Unlock()
+	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
+		// The committed block is canonical here; if it is also applied (on
+		// the applied-marker lineage — canonical alone is not execution: a
+		// commit canonicalizes a block it has not executed) it counts as
+		// imported: a proposal justified by its QC (every proposal after a
+		// cold restart of the whole validator set, when nothing newer is
+		// imported) can be voted on. Without this the deferred vote waits
+		// for an import of the justify block that never comes, and a fleet
+		// restarted together from its committed head never commits again.
+		if parent, ok := s.appliedOnRecovery(state.LastCommittedQC.BlockHash, true); ok {
+			ce.MarkImportedOnRecovery(state.LastCommittedQC.BlockHash, parent)
+		}
+	}
+	// The same holds one step up: a whole set restarted locked on a block
+	// above the committed head (a durable lock, see persistableLock) gets
+	// proposals justified by that lock, and nothing re-imports a block that
+	// is already applied. Matched by hash on the applied lineage, never by
+	// height.
+	if lock := state.LockedQC.BlockHash; lock != (types.Hash{}) && lock != state.LastCommittedQC.BlockHash {
+		if parent, ok := s.appliedOnRecovery(lock, false); ok {
+			ce.MarkImportedOnRecovery(lock, parent)
+		}
 	}
 
 	return nil
+}
+
+// journalRestartPlan applies plan to state and, when it changes the
+// record (a higher restart view, a new or re-checked AM50 mark), journals
+// the restart entry in chaindata and in the independent vote store (when
+// open) before the engine is restored: the entry is journalled first and
+// nothing is signed (AM50 item 2). c resets only when L or C set the view
+// (AM48 1.6); a watermark keeps it.
+func (s *Service) journalRestartPlan(state *ConsensusState, plan restartPlan) error {
+	changed := false
+	if plan.view > state.View {
+		log.Info("hotstuff: AM48 1.5b restart view above the persisted view", "persistedView", state.View,
+			"restartView", plan.view, "source", plan.source, "lockedQCView", state.LockedQC.View,
+			"committedQCView", state.LastCommittedQC.View, "lastVotedView", state.LastVotedView,
+			"lastCommitVotedView", state.LastCommitVotedView, "highestTimeoutView", state.HighestTimeoutView,
+			"resetTimeouts", plan.resetTimeouts)
+		state.View = plan.view
+		if plan.resetTimeouts {
+			state.ConsecutiveTimeouts = 0
+		}
+		changed = true
+	}
+	if plan.lockFromCommitted && !sameQC(&state.LockedQC, &state.LastCommittedQC) {
+		// Review R3 / C+E ruling (b): the lock is set to the verified
+		// committed QC (raised, or replaced at the same view) and
+		// journalled before the engine is restored with it.
+		state.LockedQC = state.LastCommittedQC.Clone()
+		changed = true
+	}
+	if m := plan.lockMark; m.isSet() && (state.UnverifiedLockView != m.view || state.UnverifiedLockHash != m.hash) {
+		state.UnverifiedLockView, state.UnverifiedLockHash = m.view, m.hash
+		changed = true
+	}
+	if m := plan.commitMark; m.isSet() && !m.failed && (state.UnverifiedCommitView != m.view || state.UnverifiedCommitHash != m.hash) {
+		state.UnverifiedCommitView, state.UnverifiedCommitHash = m.view, m.hash
+		changed = true
+	}
+	if m := plan.commitMark; m.failed && (state.FailedCommitView != m.view || state.FailedCommitHash != m.hash) {
+		state.FailedCommitView, state.FailedCommitHash = m.view, m.hash
+		changed = true
+	}
+	if !changed || s.db == nil {
+		return nil
+	}
+	// The merge check lets a lock replaced at the same view (ruling (b))
+	// displace the stored one: mergeLockedQC keeps the lock that is the
+	// verified committed QC.
+	var check committedQCCheck
+	if ce := s.engine.Engine(); ce != nil {
+		check = ce.committedQCMergeCheck
+	}
+	write := func(tx kv.RwTx) error { return saveConsensusStateChecked(tx, state, check) }
+	if s.voteDB != nil {
+		if err := s.voteDB.Update(s.ctx, write); err != nil {
+			return err
+		}
+	}
+	return s.db.Update(s.ctx, write)
+}
+
+// restoreFailureSink is the engine's AM50 failure sink: it halts outbound
+// consensus traffic, writes the durable failure marker and stops the
+// service. Called on the engine goroutine with the engine lock held.
+func (s *Service) restoreFailureSink(reason string) error {
+	s.restoreHalted.Store(true)
+	err := WriteRestoreFailureMarker(s.engine.DataDir(), reason)
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if err != nil {
+		// Review F6: without the marker the next start might re-mark the
+		// lock instead of refusing (the exact set may have been known only
+		// in memory). Keep the process down instead: exit non-zero now.
+		log.Error("hotstuff: AM50 failure marker could not be written; exiting so this node does not restart "+
+			"into the same state unrefused", "datadir", s.engine.DataDir(), "err", err)
+		restoreFatalExit(restoreFatalExitCode)
+	}
+	return err
+}
+
+// restoreFatalExitCode is the process exit status after a runtime AM50
+// latch whose failure marker could not be written (review F6).
+const restoreFatalExitCode = 70
+
+// restoreFatalExit ends the process; a variable so tests can observe it.
+var restoreFatalExit = os.Exit
+
+// appliedOnRecovery reports whether the block hash is executed locally: it
+// lies on the lineage of the QMDB applied marker (compared by hash at every
+// height, like BlockChain.HasAppliedBlock), and returns its parent. Without
+// a marker (non-QMDB chains) a stored header counts. A block deeper than the
+// recent window below the marker is decided by canonicalFallback: the caller
+// passes true only for a block it already found canonical.
+func (s *Service) appliedOnRecovery(hash types.Hash, canonicalFallback bool) (types.Hash, bool) {
+	var (
+		parent  types.Hash
+		applied bool
+	)
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		number := rawdb.ReadHeaderNumber(tx, hash)
+		if number == nil {
+			return nil
+		}
+		hdr := rawdb.ReadHeader(tx, hash, *number)
+		if hdr == nil {
+			return nil
+		}
+		parent = hdr.ParentHash
+		an, ah, ok, err := rawdb.ReadQMDBApplied(tx)
+		if err != nil {
+			return nil
+		}
+		if !ok {
+			applied = true
+			return nil
+		}
+		if *number+appliedLineageWindow <= an {
+			applied = canonicalFallback // deeper than the walk window
+			return nil
+		}
+		applied = onAppliedLineage(tx, hash, *number, an, types.Hash(ah))
+		return nil
+	})
+	return parent, applied
+}
+
+// appliedLineageWindow bounds onAppliedLineage's walk, like the recent undo
+// window BlockChain.HasAppliedBlock walks.
+const appliedLineageWindow = 256
+
+// onAppliedLineage reports whether block hash at number lies on the lineage
+// of the applied marker (appliedNum, appliedHash): the marker's ancestor at
+// that height has that hash. Compared by hash, never by height. False above
+// the marker or deeper than appliedLineageWindow below it.
+func onAppliedLineage(tx kv.Tx, hash types.Hash, number, appliedNum uint64, appliedHash types.Hash) bool {
+	if number > appliedNum {
+		return false
+	}
+	cur, curN := appliedHash, appliedNum
+	for curN > number && appliedNum-curN < appliedLineageWindow {
+		h := rawdb.ReadHeader(tx, cur, curN)
+		if h == nil || h.Number == nil || h.Number.Uint64() != curN || h.Hash() != cur {
+			return false
+		}
+		cur, curN = h.ParentHash, curN-1
+	}
+	return curN == number && cur == hash
 }
 
 // persistedStateStatus classifies the recovered consensus state against the
@@ -1960,7 +2388,7 @@ const (
 	persistedStateConsistent                               // committed QC block is canonical locally
 	persistedStateBlockUnknown                             // committed QC names a block we do not have yet
 	persistedStateDiverged                                 // committed QC names a block that is NOT canonical here
-	persistedStateAhead                                    // committed QC block descends from, and is above, the canonical head
+	persistedStateAhead                                    // committed QC names a stored block above the canonical head
 )
 
 // reportPersistedStateDivergence checks the recovered consensus state against
@@ -1985,7 +2413,6 @@ func (s *Service) reportPersistedStateDivergence(state *ConsensusState) persiste
 
 	var (
 		known       bool
-		ahead       bool
 		number      uint64
 		canonical   types.Hash
 		canonHeight uint64
@@ -2003,13 +2430,6 @@ func (s *Service) reportPersistedStateDivergence(state *ConsensusState) persiste
 				return err
 			}
 			canonical = c
-			if c != hash {
-				a, _, err := CommittedQCAheadOfCanonical(tx, hash)
-				if err != nil {
-					return err
-				}
-				ahead = a
-			}
 		}
 		return nil
 	}); err != nil {
@@ -2023,11 +2443,17 @@ func (s *Service) reportPersistedStateDivergence(state *ConsensusState) persiste
 		log.Warn("hotstuff: persisted committed QC names a block this node does not have",
 			"blockHash", hash, "qcView", state.LastCommittedQC.View, "localHead", canonHeight)
 		return persistedStateBlockUnknown
-	case canonical != hash && ahead:
-		log.Warn("hotstuff: persisted committed QC is ahead of the canonical chain (commit deferred at shutdown); "+
-			"it is canonicalized once its block is applied here",
-			"committedQCBlock", hash, "committedQCView", state.LastCommittedQC.View,
-			"height", number, "localHead", canonHeight)
+	case canonical == (types.Hash{}) && number > canonHeight:
+		// Stored but above the canonical head, so no canonical row exists at
+		// its height to disagree with: the commit ran (or was persisted, see
+		// the OutputBlockCommitted fallback) before this node could
+		// canonicalize it, or startup trimmed canonical back to the applied
+		// marker. Not a divergence — a different block at that height would
+		// be — and the reset advice below would throw away a valid lock. The
+		// commit canonicalizes once the block applies or a later header QC
+		// carries it.
+		log.Warn("hotstuff: persisted committed QC names a block above the canonical head",
+			"blockHash", hash, "height", number, "qcView", state.LastCommittedQC.View, "localHead", canonHeight)
 		return persistedStateAhead
 	case canonical != hash:
 		log.Error("hotstuff: PERSISTED CONSENSUS STATE HAS DIVERGED FROM THE APPLIED CHAIN — "+
@@ -2094,44 +2520,68 @@ func (s *Service) setupRotorStreamHandler() {
 	}
 
 	sender.SetStreamHandler(s.rpcTopic, func(data []byte, from peer.ID) {
-		// S17: t_rx, the earliest point these bytes are in this process on
-		// the Rotor path. The underlying libp2p stream read completed just
-		// before this closure was invoked (internal/node/hotstuff_p2p_adapter.go's
-		// SetStreamHandler wrapper reads the full body, then calls this
-		// handler with it already in memory) -- one goroutine per incoming
-		// stream (libp2p's own SetStreamHandler contract), unlike the
-		// single serial reader loop the gossip path uses.
-		var tRx time.Time
-		if contentionDiagEnabled {
-			tRx = time.Now()
-		}
-		// Process the message as if received via gossip.
-		enc := s.p2p.Encoding()
-		s.processGossipMessage(data, enc, from, tRx, "rotor")
-
-		// If we are a relay for the current view, forward to our assigned targets.
-		if s.rotor == nil || !s.rotor.Enabled() {
-			return
-		}
-
-		ce := s.engine.Engine()
-		if ce == nil {
-			return
-		}
-
-		view := ce.CurrentView()
-		vs := ce.CurrentValidatorSet()
-		leader := ce.LeaderForView(view, vs)
-		myIndex := ce.MyIndex()
-
-		if s.rotor.IsRelay(view, vs, leader, myIndex) {
-			ds := &serviceSender{sender: sender}
-			s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
-				ds, s.rpcTopic, data)
-		}
+		s.handleRotorStream(sender, data, from)
 	})
 
 	log.Info("hotstuff: Rotor relay stream handler registered", "topic", s.rpcTopic)
+}
+
+// handleRotorStream handles one inbound Rotor relay message: it is
+// processed as if received via gossip and, when this node relays for the
+// current view, forwarded to its assigned targets -- unless it failed the
+// stateless AM36 item 5 check (a proposal whose justify QC is not below its
+// view), which no honest receiver would accept either.
+func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from peer.ID) {
+	// S17: t_rx, the earliest point these bytes are in this process on
+	// the Rotor path. The underlying libp2p stream read completed just
+	// before this handler was invoked (internal/node/hotstuff_p2p_adapter.go's
+	// SetStreamHandler wrapper reads the full body, then calls the handler
+	// with it already in memory) -- one goroutine per incoming stream
+	// (libp2p's own SetStreamHandler contract), unlike the single serial
+	// reader loop the gossip path uses.
+	var tRx time.Time
+	if contentionDiagEnabled {
+		tRx = time.Now()
+	}
+	// Member gate, before decode: a non-member or an over-budget peer is
+	// dropped (neither processed nor relayed).
+	if v := s.memberGate.admit(from, time.Now()); v != gateAdmit {
+		s.noteGateRefusal(from, v, "rotor")
+		if v == gateNonMember {
+			s.checkRefusedValidator(from, "rotor", func() (*ConsensusMsg, error) {
+				msg, _, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
+				return msg, err
+			})
+		}
+		return
+	}
+	s.probeDecode("rotor")
+	// Process the message as if received via gossip.
+	enc := s.p2p.Encoding()
+	if err := s.processGossipMessage(data, enc, from, tRx, "rotor"); errors.Is(err, errConsensusField) {
+		return // dropped by the stateless check: not relayed either
+	}
+
+	// If we are a relay for the current view, forward to our assigned targets.
+	if s.rotor == nil || !s.rotor.Enabled() {
+		return
+	}
+
+	ce := s.engine.Engine()
+	if ce == nil {
+		return
+	}
+
+	view := ce.CurrentView()
+	vs := ce.CurrentValidatorSet()
+	leader := ce.LeaderForView(view, vs)
+	myIndex := ce.MyIndex()
+
+	if s.rotor.IsRelay(view, vs, leader, myIndex) {
+		ds := &serviceSender{sender: sender}
+		s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
+			ds, s.rpcTopic, data)
+	}
 }
 
 // Rotor returns the service's Rotor instance for external configuration.
@@ -2143,83 +2593,12 @@ func (s *Service) Rotor() *Rotor {
 // Currently the miner already broadcasts sealed blocks via the sync layer's
 // block gossip topic (SealedBlock → p2p.Broadcast in blockchain.go).
 // This method adds a small delay before sending the Proposal to give the
-// block gossip time to propagate to followers (proposalPushGrace).
+// block gossip time to propagate to followers.
 func (s *Service) broadcastBlockData(_ types.Hash) {
-	if d := proposalPushGrace(); d > 0 {
-		time.Sleep(d)
-	}
-}
-
-// fetchOnMissGrace is how long a follower waits for the direct push of a
-// proposed block it does not hold before fetching it: the push grace's
-// counterpart. Zero (fetch at once) unless the leader sends the Proposal
-// without a push grace.
-func fetchOnMissGrace() time.Duration {
-	if proposalPushGrace() == 0 {
-		return 100 * time.Millisecond
-	}
-	return 0
-}
-
-// scheduleFetchOnMiss fetches hash after d unless, by then, the block has
-// arrived (held available or imported) or the view moved on.
-func (s *Service) scheduleFetchOnMiss(hash types.Hash, d time.Duration) {
-	time.AfterFunc(d, func() {
-		if (s.ctx != nil && s.ctx.Err() != nil) || s.blockFetcher == nil || s.availableHere(hash) {
-			return
-		}
-		s.pendingMu.Lock()
-		_, pending := s.pendingExecutions[hash]
-		s.pendingMu.Unlock()
-		if !pending {
-			return
-		}
-		s.blockFetcher.FetchBlockByHash(hash)
-	})
-}
-
-// legacyProposalPushGrace is the pause the leader takes between handing its
-// sealed block to the direct push and publishing the Proposal, when the vote
-// waits for the block.
-const legacyProposalPushGrace = 50 * time.Millisecond
-
-// proposalPushGrace is how long the leader holds a Proposal after the block's
-// direct push was dispatched. Under vote on availability it is zero: a
-// follower votes on the EventBlockChecked / header-known events whichever of
-// the Proposal and the push lands first (processProposal defers the vote,
-// onBlockChecked casts it), so the pause only added a fixed 50 ms to every
-// view's Round 1 (the r1kth floor of 55 ms measured on empty blocks).
-// N42_PROPOSAL_PUSH_GRACE_MS overrides both modes (0 = no pause).
-func proposalPushGrace() time.Duration {
-	if ms, ok := proposalPushGraceEnv(); ok {
-		return time.Duration(ms) * time.Millisecond
-	}
-	if block.VoteOnAvailability() {
-		return 0
-	}
-	return legacyProposalPushGrace
-}
-
-var (
-	proposalPushGraceOnce sync.Once
-	proposalPushGraceMs   int64
-	proposalPushGraceSet  bool
-)
-
-func proposalPushGraceEnv() (int64, bool) {
-	proposalPushGraceOnce.Do(func() {
-		v := os.Getenv("N42_PROPOSAL_PUSH_GRACE_MS")
-		if v == "" {
-			return
-		}
-		ms, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || ms < 0 {
-			log.Warn("ignoring invalid N42_PROPOSAL_PUSH_GRACE_MS", "value", v)
-			return
-		}
-		proposalPushGraceMs, proposalPushGraceSet = ms, true
-	})
-	return proposalPushGraceMs, proposalPushGraceSet
+	// The miner's SealedBlock already gossips the block on the standard
+	// block topic. We just need the Proposal to arrive slightly after,
+	// giving followers time to import. A brief yield is sufficient.
+	time.Sleep(50 * time.Millisecond)
 }
 
 // maxPendingCommits bounds the deferred-commit set; a node that far behind
@@ -2247,11 +2626,6 @@ func (s *Service) NotifyBlockRejected(hash types.Hash) {
 // are includable), so the engine may vote for it as soon as the parent is
 // imported.
 func (s *Service) NotifyBlockChecked(hash types.Hash, parent types.Hash) {
-	if s.lagGate != nil {
-		// A lag-gated view waiting for its parent's header (not held yet)
-		// can go on once the parent is checked available.
-		s.resumeDeferredProduction(hash, "availability")
-	}
 	if ce := s.engine.Engine(); ce != nil {
 		if err := ce.ProcessEvent(ConsensusEvent{Type: EventBlockChecked, Hash: hash, ParentHash: parent}); err != nil {
 			log.Debug("hotstuff: EventBlockChecked processing failed", "hash", hash, "err", err)
@@ -2274,17 +2648,26 @@ func (s *Service) NotifyBlockHeaderKnown(hash types.Hash, parent types.Hash, num
 	}
 }
 
-// NotifyLagResultReady: hash's executed result is known on this node (its
-// write may still be in flight, P12 N42_LAG_GATE_APPLIED). A leader view the
-// lag gate parked on it re-runs the gate now instead of at durability.
-func (s *Service) NotifyLagResultReady(hash types.Hash) {
-	s.resumeDeferredProduction(hash, "applied")
-}
-
 // NotifyBlockImported implements sync.BlockImportNotifier.
 // Called by the sync layer after a gossip block is successfully imported.
 // Matches against pending execution requests and notifies the engine.
 func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
+	s.notifyBlockImported(hash, txHash, true)
+}
+
+// NotifyBlockImportedLeaveCanonical is NotifyBlockImported without the
+// canonical advance from the block's header-embedded CommitQC: range
+// catch-up (--sync.catchup-coalesce-commit) delivers it for every block of a
+// run of durable notices but the newest, whose notice canonicalizes the run
+// in one transaction (the walk makes its committed ancestors canonical and
+// indexes them). Everything else a notice does -- pending commits and
+// production, the engine's import event, epochs and reconfiguration -- runs
+// for every block, in order.
+func (s *Service) NotifyBlockImportedLeaveCanonical(hash types.Hash, txHash types.Hash) {
+	s.notifyBlockImported(hash, txHash, false)
+}
+
+func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canonicalize bool) {
 	// Import notifications are execution retry opportunities for a committed
 	// block. A successful applied probe clears the production guard; a body-only
 	// or future-queued notification counts as another failed observation.
@@ -2301,13 +2684,22 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 	if retryCommit {
 		delete(s.pendingCommits, hash)
 	}
+	retryProduce := s.deferredProduce.parent == hash && hash != (types.Hash{})
+	deferredView := s.deferredProduce.view
+	if retryProduce {
+		s.deferredProduce.parent = types.Hash{}
+	}
 	s.pendingMu.Unlock()
 
-	// The block a deferred leader view was waiting for (the parent to
-	// extend, or under the lag gate the block it must have executed) has
-	// just been applied locally: re-run the gate, if this node still leads
-	// that view.
-	s.resumeDeferredProduction(hash, "import")
+	// The block a deferred leader view was waiting to extend has just been
+	// applied locally: re-run the gate, if this node still leads that view.
+	if retryProduce && s.engine != nil {
+		eng := s.engine.Engine()
+		if eng != nil && eng.IsCurrentLeader() && eng.CurrentView() == deferredView {
+			log.Info("hotstuff: deferred production resumed after the parent applied", "view", uint64(deferredView), "parent", hash.Hex()[:12])
+			go s.triggerBlockProduction(deferredView, hash)
+		}
+	}
 
 	// A commit that was deferred because this block hadn't arrived: finish it
 	// now, so the canonical marker and head advance on every node, not just the
@@ -2315,14 +2707,15 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 	// already holds a CommitQC — canonicalizing it needs its body, not its
 	// local execution.)
 	if retryCommit && s.blockProducer != nil {
-		if err := s.blockProducer.CommitToCanonical(hash); err != nil {
+		if err := s.blockProducer.CommitToCanonical(hash); s.handleCommitConflict(err, 0, hash, "deferred-commit") {
+			// Refused and halted.
+		} else if err != nil {
 			log.Debug("hotstuff: deferred commit-to-canonical retry failed", "hash", hash, "err", err)
 		} else {
 			log.Info("hotstuff: deferred commit-to-canonical completed", "hash", hash)
+			s.recheckCommittedHeadWaits()
 		}
 	}
-	// The restart's pending commit (recovered_commit.go).
-	s.retryRecoveredCommit(hash)
 
 	// Best-effort parent lookup for the engine's extends-check (vote must only
 	// certify a block that extends its proposal's JustifyQC block). Zero when
@@ -2375,18 +2768,38 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 	// the vote path.
 	s.pendingMu.Lock()
 	alreadyNotified := false
+	durableUpgrade := false
 	if _, ok := s.notifiedImports[hash]; ok {
 		alreadyNotified = true
+		if _, early := s.notifiedEarly[hash]; early {
+			delete(s.notifiedEarly, hash)
+			durableUpgrade = true
+		}
 	} else {
 		s.notifiedImports[hash] = struct{}{}
 		s.notifiedFIFO = append(s.notifiedFIFO, hash)
-		if len(s.notifiedFIFO) > maxNotifiedImports {
-			oldest := s.notifiedFIFO[0]
-			s.notifiedFIFO = s.notifiedFIFO[1:]
-			delete(s.notifiedImports, oldest)
-		}
+		s.evictNotifiedLocked()
 	}
 	s.pendingMu.Unlock()
+
+	// AM35 (profile 1): the early executed notice already told the engine
+	// this block executed; this call, past the applied-state probe on
+	// committed chaindata, is the durable notice. Deliver only that — the
+	// header-QC canonicalization and reconfig steps below already ran on the
+	// early notice.
+	if durableUpgrade {
+		if ce := s.engine.Engine(); ce != nil {
+			if err := ce.ProcessEvent(ConsensusEvent{
+				Type:       EventBlockImported,
+				Hash:       hash,
+				TxRootHash: txHash,
+				ParentHash: parentHash,
+			}); err != nil {
+				log.Debug("hotstuff: EventBlockImported (durable) processing failed", "hash", hash, "err", err)
+			}
+		}
+		return
+	}
 
 	// Notify the engine once per hash (dedup above). Do NOT gate on
 	// pendingExecutions, which advanceToView clears every view. With import-gated
@@ -2405,7 +2818,9 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 	// catch-up, future-queue drain) sees views that are long gone, so this is its
 	// only legitimate way to advance the canonical head — import-time fork choice
 	// is disabled on leader-driven chains (canonical is commit-authority-only).
-	s.maybeCommitFromHeaderQC(headerExtra)
+	if canonicalize {
+		s.maybeCommitFromHeaderQC(headerExtra)
+	}
 	if ce := s.engine.Engine(); ce != nil {
 		// Observer/removed-node reconfig commit MUST run BEFORE processing the
 		// imported block. Such a node produces no commits, so its reconfigMgr never
@@ -2447,19 +2862,51 @@ func (s *Service) NotifyBlockImported(hash types.Hash, txHash types.Hash) {
 // a crash between the vote and the persist costs this node a re-import on
 // restart and nothing else — HotStuff quorum safety never depended on a
 // voter's local durability (it tolerates f arbitrary faults).
+//
+// Profile 1 (AM35): liveness does. A commit QC must name a block that at
+// least q members hold durably, or a whole-set crash can leave a committed
+// block nobody can serve. There this notice is marked PrePersist: it still
+// releases the prepare vote (R1), but the commit vote (R2) waits for the
+// post-persist NotifyBlockImported, which the dedup lets through once more
+// for exactly that purpose (notifiedEarly).
 func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, number uint64, extra []byte) {
+	durableCommitVote := s.durableCommitVote()
 	s.pendingMu.Lock()
 	if _, ok := s.notifiedImports[hash]; ok {
+		// Profile 1 (Round-1 execution gate): this hook runs on its own
+		// goroutine and can lose the race to the post-write import notice.
+		// That notice proves the block applied, not that this node executed
+		// it, so the executed record is still delivered. An already imported
+		// block is not re-marked by PrePersist (rememberImportedAt); one that
+		// is not gets the durable upgrade armed, as on the first notice.
+		if durableCommitVote {
+			if s.notifiedEarly == nil {
+				s.notifiedEarly = make(map[types.Hash]struct{})
+			}
+			s.notifiedEarly[hash] = struct{}{}
+		}
 		s.pendingMu.Unlock()
+		if durableCommitVote {
+			if ce := s.engine.Engine(); ce != nil {
+				if err := ce.ProcessEvent(ConsensusEvent{
+					Type: EventBlockImported, Hash: hash, TxRootHash: txHash, ParentHash: parentHash,
+					PrePersist: true, Executed: true,
+				}); err != nil {
+					log.Debug("hotstuff: EventBlockImported (late executed) processing failed", "hash", hash, "err", err)
+				}
+			}
+		}
 		return
 	}
 	s.notifiedImports[hash] = struct{}{}
 	s.notifiedFIFO = append(s.notifiedFIFO, hash)
-	if len(s.notifiedFIFO) > maxNotifiedImports {
-		oldest := s.notifiedFIFO[0]
-		s.notifiedFIFO = s.notifiedFIFO[1:]
-		delete(s.notifiedImports, oldest)
+	if durableCommitVote {
+		if s.notifiedEarly == nil {
+			s.notifiedEarly = make(map[types.Hash]struct{})
+		}
+		s.notifiedEarly[hash] = struct{}{}
 	}
+	s.evictNotifiedLocked()
 	s.pendingMu.Unlock()
 
 	s.maybeCommitFromHeaderQC(extra)
@@ -2474,9 +2921,40 @@ func (s *Service) NotifyBlockExecuted(hash, txHash, parentHash types.Hash, numbe
 			Hash:       hash,
 			TxRootHash: txHash,
 			ParentHash: parentHash,
+			PrePersist: true,
+			Executed:   true,
 		}); err != nil {
 			log.Debug("hotstuff: EventBlockImported (early) processing failed", "hash", hash, "err", err)
 		}
+	}
+}
+
+// durableCommitVote reports whether this chain runs AM35: on profile 1 a
+// commit vote waits for the block's durable write, so the early executed
+// notice must be followed by the post-persist one.
+func (s *Service) durableCommitVote() bool {
+	return s.engine != nil && s.engine.chainConfig.IsProfile1()
+}
+
+// evictNotifiedLocked bounds the notify dedup set. Caller holds pendingMu.
+func (s *Service) evictNotifiedLocked() {
+	for len(s.notifiedFIFO) > maxNotifiedImports {
+		oldest := s.notifiedFIFO[0]
+		s.notifiedFIFO = s.notifiedFIFO[1:]
+		delete(s.notifiedImports, oldest)
+		delete(s.notifiedEarly, oldest)
+	}
+}
+
+// recheckCommittedHeadWaits re-evaluates the votes the committed-head rule
+// holds once this node's committed head advanced (committed_head_rule.go).
+// Runs on the output goroutine, never under the engine lock.
+func (s *Service) recheckCommittedHeadWaits() {
+	if s.engine == nil {
+		return
+	}
+	if ce := s.engine.Engine(); ce != nil {
+		ce.RecheckCommittedHeadWaits()
 	}
 }
 
@@ -2501,15 +2979,28 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 	}
 	var qcNum *uint64
 	var committedHead uint64
+	var canonicalAtQC types.Hash
 	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
 		qcNum = rawdb.ReadHeaderNumber(tx, qc.BlockHash)
 		if hn := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx)); hn != nil {
 			committedHead = *hn
 		}
+		if qcNum != nil && *qcNum <= committedHead {
+			canonicalAtQC, _ = rawdb.ReadCanonicalHash(tx, *qcNum)
+		}
 		return nil
 	})
-	if qcNum == nil || *qcNum <= committedHead {
-		return // target not imported yet, or not ahead of the committed head
+	if qcNum == nil {
+		return // target not imported yet
+	}
+	if *qcNum <= committedHead {
+		// Not ahead of the committed head: nothing to advance. A QC naming a
+		// DIFFERENT block at a committed height is conflict evidence; it is
+		// verified below and the chain refuses it (halt), never skipped
+		// silently (safety_halt.go).
+		if synclegacy.CommitRewrite.On() || canonicalAtQC == (types.Hash{}) || canonicalAtQC == qc.BlockHash {
+			return
+		}
 	}
 	ce := s.engine.Engine()
 	if ce == nil {
@@ -2527,9 +3018,12 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 			"qcBlock", qc.BlockHash, "qcView", qc.View, "err", verr)
 		return
 	}
-	if cerr := s.blockProducer.CommitToCanonical(qc.BlockHash); cerr != nil {
+	if cerr := s.blockProducer.CommitToCanonical(qc.BlockHash); s.handleCommitConflict(cerr, qc.View, qc.BlockHash, "header-qc") {
+		// Refused and halted.
+	} else if cerr != nil {
 		log.Debug("hotstuff: header-QC commit-to-canonical deferred", "hash", qc.BlockHash, "err", cerr)
 	} else {
+		s.recheckCommittedHeadWaits()
 		log.Info("hotstuff: canonical advanced from header-embedded CommitQC",
 			"number", *qcNum, "hash", qc.BlockHash)
 	}
@@ -2541,3 +3035,464 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 // block is somehow re-proposed after the engine evicted it, the next re-gossip
 // re-notifies and re-populates the engine instead of being deduped into a stall.
 const maxNotifiedImports = 32
+
+// CatchUpPipelineSplit implements the sync layer's barrier rule for
+// pipelined range catch-up: true when b's header must not be verified before
+// a's import notice was delivered. The notice of an imported block advances
+// the engine's epoch and applies a staged reconfiguration (the serial loop
+// verifies the next header only after it), so a and b must not share a
+// pipelined call when their views lie in different epochs, while a
+// reconfiguration is pending, or when either view cannot be read.
+func (s *Service) CatchUpPipelineSplit(a, b block.IHeader) bool {
+	if s == nil || s.engine == nil {
+		return true
+	}
+	ce := s.engine.Engine()
+	if ce == nil {
+		return true
+	}
+	if rm := ce.ReconfigManager(); rm != nil && rm.HasPendingChanges() {
+		return true
+	}
+	em := ce.EpochManager()
+	if em == nil {
+		return true
+	}
+	el := em.EpochLength()
+	if el == 0 {
+		return false
+	}
+	va, okA := catchUpHeaderView(a)
+	vb, okB := catchUpHeaderView(b)
+	if !okA || !okB {
+		return true
+	}
+	return catchUpEpochOf(va, el) != catchUpEpochOf(vb, el)
+}
+
+// catchUpHeaderView is the consensus view a header was produced in (the
+// genesis: view 0).
+func catchUpHeaderView(h block.IHeader) (uint64, bool) {
+	hd, ok := h.(*block.Header)
+	if !ok || hd == nil || hd.Number == nil {
+		return 0, false
+	}
+	if hd.Number.IsZero() {
+		return 0, true
+	}
+	v, err := ExtractViewFromExtra(hd.Extra)
+	if err != nil {
+		return 0, false
+	}
+	return uint64(v), true
+}
+
+// catchUpEpochOf numbers epochs the way EpochManager.IsEpochBoundary places
+// their first views: views 1+k*epochLength (k >= 1) start epoch k.
+func catchUpEpochOf(view, epochLength uint64) uint64 {
+	if view <= 1 {
+		return 0
+	}
+	return (view - 1) / epochLength
+}
+
+// SetOperatorVoteFloor sets the AM43 rule 7 operator floor
+// (--consensus.vote-floor): this key signed nothing above floor. Zero is
+// valid (the key never signed). Call before Start, only when the operator
+// set the knob.
+func (s *Service) SetOperatorVoteFloor(floor uint64) error {
+	if !certViewValid(ViewNumber(floor)) {
+		return fmt.Errorf("consensus.vote-floor %d is not a valid view", floor)
+	}
+	f := ViewNumber(floor)
+	s.operatorVoteFloor = &f
+	return nil
+}
+
+// applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
+// (or abstention), raised by the operator floor, never lowered by it; with
+// no journal and no operator floor the node abstains until V14-1 signed
+// view reports give it VAT(N0) (startViewReports).
+// When no journal existed, the floor state is journalled at once, before
+// this node signs anything (AM43 item 4).
+//
+// CP1 section 6: on a datadir initialised from a snapshot bundle, q (the
+// bundle's highest verified certificate view) bounds the floor from below:
+// an operator floor below VAT(q + 1) refuses the start, and the V14-1 floor
+// is never below it. The start log names the floor, q and its source.
+func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJournal bool) error {
+	var (
+		q     uint64
+		fromQ bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		q, fromQ, err = ReadCP1AnchorView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
+	}
+	if fromQ {
+		rule := ce.EnterRule()
+		s.viewReportMinFloor = CP1MinFloor(q, rule)
+		if s.operatorVoteFloor != nil {
+			if err := CheckCP1OperatorFloor(*s.operatorVoteFloor, q, rule); err != nil {
+				log.Error("hotstuff: vote floor refused (CP1)", "operatorFloor", *s.operatorVoteFloor, "q", q,
+					"minFloor", s.viewReportMinFloor, "source", "operator")
+				return err
+			}
+		}
+	}
+	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
+	if s.operatorVoteFloor != nil {
+		op := *s.operatorVoteFloor
+		before, _ := ce.VoteFloor()
+		ce.SetOperatorVoteFloor(op)
+		after, _ := ce.VoteFloor()
+		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
+			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+	}
+	if fromQ {
+		floor, pending := ce.VoteFloor()
+		source := "journal"
+		switch {
+		case s.operatorVoteFloor != nil:
+			source = "operator"
+		case pending || noJournal:
+			source = "view-report (pending, abstaining)"
+		}
+		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
+			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
+	}
+	if !noJournal {
+		return nil
+	}
+	if s.operatorVoteFloor == nil {
+		ce.StartNoJournalAbstain()
+	}
+	ce.mu.Lock()
+	st := ce.snapshotState()
+	ce.mu.Unlock()
+	// The main store; seedVoteStore copies the same snapshot into a separate
+	// vote store right after recovery, still before any message is signed.
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
+		return fmt.Errorf("journal AM43 vote floor: %w", err)
+	}
+	return nil
+}
+
+// raiseCP1StartView starts the pacemaker of a datadir initialised from a
+// snapshot bundle at q + 1, where q is the bundle's anchor QC view. A wiped
+// key may have signed anything at or below q before the wipe; starting at
+// the engine's default view 1 made it announce that view with a second,
+// possibly different Timeout. The AM43 floor is deliberately not part of
+// the start view: it bars votes and proposals, not Timeouts, and the
+// member's Timeouts for the views between q and its floor are what a
+// quorum with one member down needs to leave the live view (mxb3 Q4:
+// starting at floor 248 while the set sat in 240 stalled the chain).
+// Raising the view before RestoreState keeps every guard restored
+// afterwards intact.
+func (s *Service) raiseCP1StartView(state *ConsensusState) error {
+	var (
+		q     uint64
+		fromQ bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		q, fromQ, err = ReadCP1AnchorView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("read the CP1 snapshot anchor view: %w", err)
+	}
+	if !fromQ || q == math.MaxUint64 {
+		return nil
+	}
+	s.viewCertArmAtStart = true // CP1 start: R3(a) arms at the start view (draft 7)
+	if start := ViewNumber(q + 1); start > state.View {
+		log.Warn("hotstuff: CP1 snapshot start, pacemaker starts above the anchor",
+			"view", start, "persistedView", state.View, "q", q)
+		state.View = start
+	}
+	return nil
+}
+
+// startViewReports serves V14-1 view reports on a profile-1 member, and,
+// while the engine abstains (AM43), runs the requester rounds until a floor
+// is journalled. A transport without the protocol keeps the v1.3 behaviour.
+func (s *Service) startViewReports() {
+	net, ok := s.p2p.(ViewReportNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil {
+		return
+	}
+	if _, _, _, _, err := ce.ViewReportParams(); err != nil {
+		return
+	}
+	net.ServeViewReports(NewViewReportServer(ce, 0, s.rotor.IsRegisteredPeer).Serve)
+	if _, pending := ce.VoteFloor(); !pending {
+		return
+	}
+	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give the vote floor (V14-1)",
+		"minFloor", s.viewReportMinFloor)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor})
+	}()
+}
+
+// startViewCerts serves /rpc/view_cert/1 on a profile-1 engine (members
+// only, one reply per member per second, a limiter of its own) and runs the
+// R3 asker on a profile-1 member until the service stops. A transport
+// without the protocol keeps the v1.3 behaviour.
+func (s *Service) startViewCerts() {
+	net, ok := s.p2p.(ViewCertNetwork)
+	ce := s.consensusEngine()
+	if !ok || ce == nil {
+		return
+	}
+	ce.mu.Lock()
+	ready := ce.viewCertReadyLocked()
+	ce.mu.Unlock()
+	if !ready {
+		return
+	}
+	server := NewViewCertServer(ce, 0)
+	server.SetMemberMap(s.rotor.IsRegisteredPeer)
+	net.ServeViewCerts(server.Serve)
+	client := NewViewCertClient(ce, net)
+	client.SetMemberMap(s.rotor.IsRegisteredPeer)
+	if !client.Start() {
+		return
+	}
+	s.viewCertClient = client
+	if s.viewCertArmAtStart {
+		client.ArmStart()
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		<-s.ctx.Done()
+		client.Stop()
+	}()
+}
+
+// HeldBlockRepusher is the optional extension of BlockProducer that lets a
+// restarted profile-1 leader re-send the block it is bound to in its start
+// view (AM42 item 1, restart_repropose.go).
+type HeldBlockRepusher interface {
+	// HeldBlock returns the block hash when this node holds it (header and
+	// body), nil otherwise.
+	HeldBlock(hash types.Hash) block.IBlock
+	// RepushBlock pushes a held block to the peers again, as a freshly
+	// sealed block is pushed before its proposal.
+	RepushBlock(b block.IBlock) error
+}
+
+// announceStartView runs the engine's start announcement for view. A
+// profile-1 leader bound to a block in view gets that block as this node
+// holds it; when the engine allows the re-proposal, the block is re-pushed
+// and handed to the propose path as a freshly sealed one is (the miner's
+// re-proposal of an already-imported block does the same). sent reports
+// whether a Timeout was sent, acted whether the announcement did anything in
+// view (a Timeout or the re-proposal): a Timeout may itself complete the TC
+// and move the engine on, so a view change after the call does not mean the
+// announcement did nothing. A re-proposal that was decided but then sent
+// nothing (the view moved before the settle step) is not acted.
+func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent, acted bool, err error) {
+	var (
+		blk  block.IBlock
+		held *StartViewBlock
+	)
+	if bound, ok := ce.StartViewBinding(view); ok {
+		blk, held = s.heldStartViewBlock(bound)
+	}
+	sent, repropose, err := ce.AnnounceStartViewWith(view, held)
+	if err != nil || !repropose {
+		return sent, sent, err
+	}
+	return false, s.repushStartViewBlock(ce, view, blk, held), nil
+}
+
+// repushStartViewBlock re-pushes blk, the block a restarted leader is bound
+// to in view (held as the chain holds it), and proposes it. The engine lock
+// was released after the engine allowed the re-proposal, so the decision is
+// taken again before the push and once more, together with the proposal
+// itself, after it (ProposeStartViewBlock): a view that moved on gets
+// nothing (the block is never proposed in a later view through this path),
+// a lock that moved past the block gets Timeout(view), and a member that
+// gave the view up meanwhile (its own Timeout) gets nothing either. It
+// reports whether anything left for view: the proposal (the block handed to
+// onBlockReady) or a Timeout(view) from either re-check.
+func (s *Service) repushStartViewBlock(ce *ConsensusEngine, view ViewNumber, blk block.IBlock, held *StartViewBlock) bool {
+	if ok, timedOut, err := ce.CheckStartViewReproposal(view, held); err != nil || !ok {
+		log.Warn("hotstuff: start view's block not re-pushed", "view", view,
+			"block", blk.Hash().Hex()[:12], "timedOut", timedOut, "err", err)
+		return timedOut
+	}
+	if err := s.blockProducer.(HeldBlockRepusher).RepushBlock(blk); err != nil {
+		log.Warn("hotstuff: re-push of the start view's block failed", "view", view,
+			"block", blk.Hash().Hex()[:12], "err", err)
+	}
+	acted, err := ce.ProposeStartViewBlock(view, held, blk.TxHash())
+	if err != nil {
+		log.Warn("hotstuff: re-proposal of the start view's block failed", "view", view,
+			"block", blk.Hash().Hex()[:12], "err", err)
+	}
+	return acted
+}
+
+// heldStartViewBlock reads hash from the chain through the block producer,
+// nil when the producer cannot, the block is not held, or its header is not
+// a profile-1 header.
+func (s *Service) heldStartViewBlock(hash types.Hash) (block.IBlock, *StartViewBlock) {
+	rp, ok := s.blockProducer.(HeldBlockRepusher)
+	if !ok {
+		return nil, nil
+	}
+	blk := rp.HeldBlock(hash)
+	if blk == nil || blk.Hash() != hash {
+		return nil, nil
+	}
+	hdr, ok := blk.Header().(*block.Header)
+	if !ok {
+		return nil, nil
+	}
+	view, _, _, err := decodeProfile1Extra(hdr.Extra)
+	if err != nil {
+		log.Warn("hotstuff: start view's block header does not decode", "block", hash.Hex()[:12], "err", err)
+		return nil, nil
+	}
+	return blk, &StartViewBlock{Hash: hash, ParentHash: hdr.ParentHash, HeaderView: view}
+}
+
+// TopicPeerCounter is implemented by a transport that can count the peers
+// subscribed to a gossip topic.
+type TopicPeerCounter interface {
+	TopicPeerCount(topic string) int
+}
+
+// startAnnounceStartView runs AM42 item 1 for a profile-1 member that
+// started with a stored view (a journal start, not CP1, which opens R3(a)
+// without an announce): once a peer is subscribed to the consensus topic,
+// so the Timeout is not published into an empty topic (its byte-identical
+// re-sends would then be held back by the duplicate caches), the engine
+// announces the view. If it sends no Timeout, R3(a) opens here instead. A
+// transport that cannot count topic peers gets no early Timeout (signing
+// one before any peer is up would forbid the vote in the view for
+// nothing): the view timer announces the view, and R3(a) opens at once.
+// Nothing is done once the node has left its start view.
+func (s *Service) startAnnounceStartView() {
+	ce := s.consensusEngine()
+	if ce == nil || !s.journalStart || s.viewCertArmAtStart || s.p2p == nil {
+		return
+	}
+	ce.mu.Lock()
+	ok := ce.profile1() && ce.isMember()
+	ce.mu.Unlock()
+	if !ok {
+		return
+	}
+	view := ce.CurrentView()
+	client := s.viewCertClient
+	counter, ok := s.p2p.(TopicPeerCounter)
+	if !ok {
+		log.Warn("hotstuff: transport cannot count consensus-topic peers; no start announcement (AM42)", "view", view)
+		if client != nil {
+			client.ArmStart()
+		}
+		return
+	}
+	topic := s.gossipTopic + s.p2p.Encoding().ProtocolSuffix()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for counter.TopicPeerCount(topic) == 0 {
+			if ce.CurrentView() != view {
+				return
+			}
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(announceStartPoll):
+			}
+		}
+		sent, _, err := s.announceStartView(ce, view)
+		if err != nil {
+			log.Warn("hotstuff: start view announcement failed", "view", view, "err", err)
+			return
+		}
+		if !sent && client != nil {
+			client.ArmStart()
+		}
+	}()
+}
+
+// announceStartPoll is how often the start announcement checks for a
+// consensus-topic peer.
+const announceStartPoll = 100 * time.Millisecond
+
+// NotifyCaughtUp implements the sync layer's CaughtUpNotifier (AM42): this
+// node left catch-up, so consensus re-arms its view timer at the base
+// timeout, votes on a standing proposal if it may, or announces its view.
+//
+// The leader of a start view it was bound to a block in at the start (a
+// restored proposal or seal reservation, profile 1) is handled as by the
+// start announcement, which re-proposes that block or times the view out:
+// OnCaughtUp alone would sit out the timer after a restored proposal, or
+// time out a view whose block could still be re-proposed. Whichever of the
+// two runs first acts; the other does nothing in that view.
+func (s *Service) NotifyCaughtUp() {
+	ce := s.engine.Engine()
+	if ce == nil {
+		return
+	}
+	if view := ce.CurrentView(); ce.LeadsView(view) {
+		if _, bound := ce.StartViewBinding(view); bound {
+			_, acted, err := s.announceStartView(ce, view)
+			if err != nil {
+				log.Warn("hotstuff: caught-up handling failed", "err", err)
+			}
+			// The report is applied once. The announcement's own Timeout
+			// can complete the TC and move the engine on: the report was
+			// then used in view, and OnCaughtUp in the next view would
+			// time that one out at once as well.
+			if acted || ce.CurrentView() == view {
+				return
+			}
+			// A QC or TC moved the engine on while the block was read or
+			// re-pushed (a re-proposal decided but never sent counts as
+			// nothing); the announcement did nothing, and the report now
+			// belongs to the new view.
+		}
+	}
+	if err := ce.OnCaughtUp(); err != nil {
+		log.Warn("hotstuff: caught-up handling failed", "err", err)
+	}
+}
+
+// logV14StartRule applies the V14-1 start rule on a profile-1 member and
+// logs it in one line ("hotstuff: V14-1 start rule E/S"). E is the
+// maximal enter() over the journalled certificates, S the highest view the
+// vote record says was signed. E >= S: consistent, nothing changes. E < S
+// with a journal (first upgrade from v1.3, a v1.3 interlude, a damaged
+// entry section): no abstention, the node signs by its vote record as the
+// pin does, but withholds V14-1 view reports until it holds a certificate
+// with enter() >= S. No journal: the AM43 abstention as before.
+func logV14StartRule(ce *ConsensusEngine, state *ConsensusState, noJournal bool) {
+	if !ce.profile1() {
+		return
+	}
+	rule := ce.EnterRule()
+	if noJournal {
+		log.Warn("hotstuff: V14-1 start rule E/S", "E", 0, "S", 0, "mode", "no-journal")
+		return
+	}
+	enter, signed := JournalEnter(state, rule), JournalSigned(state)
+	if enter >= signed {
+		log.Info("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "consistent")
+		return
+	}
+	ce.WithholdViewReportsBelow(signed)
+	log.Warn("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "withhold-reports")
+}

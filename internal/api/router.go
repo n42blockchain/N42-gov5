@@ -128,6 +128,7 @@ func NewRouter(api *API, config *RouterConfig) *Router {
 // This method returns the same APIs as API.Apis() but through the Router.
 func (r *Router) APIs() []jsonrpc.API {
 	var apis []jsonrpc.API
+	r.api.enableSnapshotTags()
 
 	nonceLock := new(AddrLocker)
 
@@ -148,7 +149,7 @@ func (r *Router) APIs() []jsonrpc.API {
 			},
 			jsonrpc.API{
 				Namespace: "eth",
-				Service:   filters.NewFilterAPI(r.api, 5*time.Minute),
+				Service:   filters.NewFilterAPIWithLimit(r.api, 5*time.Minute, r.api.rpcMaxFilters),
 			},
 		)
 	}

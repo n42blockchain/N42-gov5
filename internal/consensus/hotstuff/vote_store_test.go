@@ -24,6 +24,11 @@ func prepareVoteStore(t *testing.T, setup *testSetup, db kv.RwDB, path string, r
 	if err := s.ConfigureVoteStore(path, types.Hash{42}, requested); err != nil {
 		t.Fatal(err)
 	}
+	// A fresh test key never signed: the AM43 operator floor 0 (a no-op
+	// when a journal exists, since it never lowers a floor).
+	if err := s.SetOperatorVoteFloor(0); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.openVoteStore(); err != nil {
 		t.Fatal(err)
 	}

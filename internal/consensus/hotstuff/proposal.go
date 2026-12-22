@@ -17,9 +17,36 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
+// profile1OwnBlockExtendsLock is the profile-1 extends rule for the
+// leader's own proposal, which is its Round-1 commitment: the block's parent
+// must be positively known (an import notice, or the parent Seal recorded)
+// and equal the LockedQC block, or the genesis block under the genesis QC.
+// Unknown fails closed. Caller must hold e.mu.
+func (e *ConsensusEngine) profile1OwnBlockExtendsLock(view ViewNumber, blockHash types.Hash) bool {
+	parent, known := e.importedParents[blockHash]
+	if !known || parent == (types.Hash{}) {
+		parent, known = e.profile1OwnParent(blockHash)
+	}
+	want := e.roundState.LockedQC().BlockHash
+	if want == (types.Hash{}) && e.h2V4Identity != nil {
+		want = e.h2V4Identity.GenesisHash
+	}
+	if !known || parent == (types.Hash{}) || want == (types.Hash{}) || parent != want {
+		log.Warn("hotstuff: sealed block dropped — parent unknown or not the LockedQC block (profile 1)",
+			"view", view, "block", blockHash.Hex()[:12], "parentKnown", known,
+			"blockParent", parent, "justifyBlock", want)
+		return false
+	}
+	return true
+}
+
 // onBlockReady is called when this node (as leader) has a block ready to propose.
 func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Hash) error {
 	view := e.roundState.CurrentView()
+	if !certViewValid(view) {
+		log.Error("hotstuff: view 2^64-1 reached, not proposing (AM34)", "block", blockHash.Hex()[:12])
+		return nil
+	}
 
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
 		// The build was triggered for an earlier view we led; by seal time the
@@ -27,6 +54,36 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		// never be proposed and the view can only time out.
 		log.Warn("hotstuff: sealed block dropped — not leader for current view",
 			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
+
+	// Profile 1: a member that may not produce in this view (entry not
+	// journalled, own Timeout sent, abstaining, at or below the floor) does
+	// not propose either -- the last gate after trigger, seal and push. The
+	// block is known here, so a journalled Round-1 commitment in view to
+	// this same block does not refuse it; one to another block does.
+	if reason := e.productionRefusedBlockLocked(view, blockHash); reason != "" {
+		noteProductionRefused(view, reason, "propose")
+		return nil
+	}
+	// AM50: a lock kept unverified at restore is never a proposal justify
+	// (the justify below is the lock), and a marked committed QC is never
+	// put in an own header; once latched nothing is signed. Every chain.
+	if reason := e.restoreProductionRefusedLocked(); reason != "" {
+		noteRestoreProductionRefused(view, reason, "propose")
+		return nil
+	}
+
+	// AM36 item 5 on the proposer's side, every mode: the justify is the
+	// lock read now, and a proposal whose justify is not below its view is
+	// one every receiver refuses (refuseMalformedProposal). A lock at or
+	// above the view (raised by a QC that arrived without moving the view)
+	// never leaves this node as a proposal: no prepare vote is journalled,
+	// voting is not entered, the view times out.
+	if lockView := e.roundState.LockedQC().View; lockView >= view {
+		log.Warn("hotstuff: sealed block dropped — lock not below the view, the proposal would be invalid (AM36 item 5)",
+			"view", view, "block", blockHash.Hex()[:12], "lockView", lockView)
+		metricProductionRefused("lock_not_below_view", "propose").Inc()
 		return nil
 	}
 
@@ -59,9 +116,12 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// reading, not by reproducing theirs, and it stands on that.)
 	//
 	// Drop rather than propose, matching the two checks above: a timed-out view
-	// is recoverable, a proposal nobody can vote for is not. Fail-open when
-	// either side is unknown, exactly as extendsJustify does — the rule
-	// tightens as information is available and never blocks the honest path.
+	// is recoverable, a proposal nobody can vote for is not. Off profile 1
+	// this check is skipped when either side is unknown (the leader's own
+	// write path does not always report the parent before the proposal).
+	// Profile 1 fails closed below: the proposal is the leader's Round-1
+	// commitment, and Seal records the parent of every own block (checked
+	// after the header-view rule below).
 	if parent, known := e.importedParents[blockHash]; known && parent != (types.Hash{}) {
 		if justifyBlock := e.roundState.LockedQC().BlockHash; justifyBlock != (types.Hash{}) && parent != justifyBlock {
 			log.Warn("hotstuff: sealed block dropped — parent no longer extends the current LockedQC",
@@ -103,14 +163,82 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		return nil
 	}
 
+	// AM38 item 6 at proposal time: on profile 1 every honest voter needs
+	// justify.view < header.view <= view, and the justify is the lock read
+	// NOW. The miner's re-proposal gate (ReproposalSuperseded) checked the
+	// lock when it chose to re-propose a sealed block, but a QC adopted
+	// since then -- a late Timeout HighQC re-certifying the parent at a
+	// view >= the block's header view -- moves the lock without rotating the
+	// view, and the re-proposal could then never be voted. Drop it, like
+	// the stale-parent check above: the phase stays WaitingForProposal, so a
+	// freshly sealed block for this view can still be proposed, and the
+	// miner's gate now reports the block superseded. The producer is asked
+	// once per view (OutputRebuild) for that fresh block, extending the
+	// lock's block; the phase check above admits only one proposal per view.
+	//
+	// Own proposals only (B1, B2, B3, E6, AM38 item 6 clarification): a
+	// profile-1 proposal for view carries a block this leader built and
+	// sealed itself -- leader(header.view) == leader(view), the header view
+	// in (justify view, view] -- for this view or an earlier view of its own
+	// tenure. A block sealed by another leader (a sibling it pushed) is never
+	// proposed: every honest voter refuses it (profile1HeaderViewInRange).
+	// A block whose header view this node never recorded was not sealed here
+	// (Seal records every own block) and is dropped too.
+	if e.profile1() {
+		headerView, known := e.profile1HeaderView(blockHash)
+		justifyView := e.roundState.LockedQC().View
+		if !known || !(justifyView < headerView && headerView <= view) || !e.profile1SameProposer(headerView, view) {
+			log.Warn("hotstuff: sealed block dropped — not this leader's own block in (justify view, view] (profile 1)",
+				"view", view, "block", blockHash.Hex()[:12], "headerView", headerView, "headerViewKnown", known,
+				"justifyView", justifyView)
+			metricProposalHeaderView.Inc()
+			if e.p1RebuildView != view {
+				e.p1RebuildView = view
+				return e.emit(EngineOutput{Type: OutputRebuild, View: view, Hash: e.roundState.LockedQC().BlockHash})
+			}
+			return nil
+		}
+	}
+
+	// Profile 1: the extends rule on the leader's own block fails closed
+	// (profile1OwnBlockExtendsLock), before any Round-1 commitment.
+	if e.profile1() && !e.profile1OwnBlockExtendsLock(view, blockHash) {
+		metricProposalStaleParent.Inc()
+		return nil
+	}
+
 	// The proposal is signed over the SAME message as a Round 1 vote
 	// (SigningMessage(view, blockHash)) and the leader immediately self-votes
 	// with it, so proposing IS a vote commitment. Journal it before anything is
 	// signed or broadcast; if the journal fails we must not propose at all —
 	// the view times out and another leader takes over, which is recoverable,
 	// whereas an unjournalled commitment is not.
+	if e.voteRefusedAfterTimeout(view, "propose") {
+		log.Warn("hotstuff: sealed block dropped — own timeout sent for this view (E7a) or AM43 vote floor",
+			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
+	// One Round-1 commitment per view: a proposal for view is signed over
+	// the vote message, so a node that already holds a vote in view (its
+	// own earlier proposal, or one restored from the journal after a
+	// restart) never signs a second, different block for it. The same
+	// block falls through (the journal merge accepts the same hash).
+	if voted, ok := e.roundState.VotedHashInView(view); ok && voted != blockHash {
+		log.Warn("hotstuff: sealed block dropped — already committed to another block in this view",
+			"view", view, "block", blockHash.Hex()[:12], "voted", voted.Hex()[:12])
+		metricProductionRefused("voted_other_block", "propose").Inc()
+		return nil
+	}
+	// Committed-head vote rule: the proposal is the leader's Round-1
+	// commitment, so its block must extend this node's committed head. A
+	// refuse or a wait drops it before anything is journalled or signed.
+	if !e.committedHeadAllowsOwn(view, blockHash, e.roundState.LockedQC().BlockHash, "propose") {
+		log.Warn("hotstuff: sealed block dropped — it does not (yet) extend this node's committed head",
+			"view", view, "block", blockHash.Hex()[:12])
+		return nil
+	}
 	if err := e.journalPrepareVote(view, blockHash); err != nil {
-		return err
+		return voteOrderAbstain(err)
 	}
 
 	// S19 (6co): this node is proposing blockHash as leader for view -- record
@@ -124,7 +252,11 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 
 	justifyQC := e.roundState.LockedQC().Clone()
 	message := e.proposalSigningMessage(view, blockHash)
-	signature := e.secretKey.Sign(message)
+	signature, err := e.signLocked(message)
+	if err != nil {
+		log.Error("hotstuff: not proposing, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	piggybacked := e.previousPrepareQC
 	e.previousPrepareQC = nil
 
@@ -144,8 +276,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	e.roundState.EnterVoting()
 
 	// Leader self-votes (GossipSub doesn't deliver back to sender).
-	leaderSig := e.secretKey.Sign(e.voteSigningMessage(view, blockHash))
-	if e.voteCollector != nil {
+	if leaderSig, err := e.signLocked(e.voteSigningMessage(view, blockHash)); err == nil && e.voteCollector != nil {
 		_ = e.voteCollector.AddVote(e.myIndex, leaderSig)
 	}
 
@@ -166,7 +297,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// microsecond timestamp also rides in "hotstuff view timing"'s us=...
 	// JSON (ProposalSent), this line exists for the case a view never
 	// commits (publishCommittedTiming only fires on commit).
-	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "tUs", now.UnixMicro())
+	log.Info("hotstuff: proposal broadcast", "view", view, "blockHash", blockHash.Hex(), "justifyView", proposal.JustifyQC.View, "tUs", now.UnixMicro())
 
 	// Same-leader speculative build: with a leader tenure above one this
 	// node also leads view+1, and the vote-time hint never fires for its
@@ -175,9 +306,6 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	// on its post-state while the followers import it (round 35l: without
 	// this, tenure views proposed in 363-528 ms like rotation views, all
 	// twenty builds "triggered (leader view)", none a speculative hit).
-	// The process-wide tenure (N42_HOTSTUFF_LEADER_TENURE), as before the
-	// chainspec tenure existed: a chainspec-only tenure takes the
-	// persisted-seal hint below (hintNextBuild) instead.
 	if LeaderForView(view+1, vs) == e.myIndex {
 		_ = e.emit(EngineOutput{Type: OutputSpeculativeBuild, View: view + 1, Hash: blockHash})
 	}
@@ -188,6 +316,64 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 
 	// Check if quorum already reached (single-validator scenario).
 	return e.tryFormPrepareQC()
+}
+
+// refuseMalformedProposal is AM36 item 5 for a Proposal, on every chain
+// (profile 1, legacy, legacy two-phase): a proposal whose justify QC is not
+// for an earlier view than the proposal (justify.view >= proposal.view) is
+// malformed whatever this node's state. An honest leader never builds one:
+// its justify is its lock, and a QC for view v exists only after the
+// single proposal of v. It is refused before anything in it is acted on:
+// no vote, no vote journal, no proposal record, no buffering for a later
+// view, no lock-only update. Its justify QC alone then goes to
+// jumpToRejectedProposalQC (rule A). processMessage runs it before the
+// future/stale gating, processProposal again on entry (replayed buffered
+// messages enter there). Block headers are a separate rule: the legacy
+// VerifyHeader still accepts a header QC at the header's own view (the
+// header view is the build view, and stored history must keep verifying).
+// Caller must hold e.mu.
+func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
+	if p == nil {
+		return nil
+	}
+	if err := checkProposalJustifyView(p); err != nil {
+		metricProposalRefused("justify_not_below_view").Inc()
+		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
+			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
+		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC, p.View); jErr != nil {
+			return jErr
+		}
+		return &InvalidQCError{View: p.View, Reason: err.Error()}
+	}
+	return nil
+}
+
+// jumpToRejectedProposalQC is rule A (as amended by AM48, n42-52
+// 2026-12-09) for the justify QC of a proposal refused by
+// refuseMalformedProposal: once the QC verifies against the committee
+// that governs it (verifyJumpQC, either domain, as a Timeout's or
+// NewView's high QC) it goes through adoptQC like a standalone QC. Above
+// the current view it enters qc.view + 1. At or below the view it raises
+// the lock in place when above it, with no view move and c kept: the
+// carrier is for a view <= the QC's, so a QC of the current view is
+// raised in place (AM48 1.2). The equal case matters: the public
+// PrepareQC(v) wrapped by anyone in a proposal for v with justify v must
+// not pull a node in v's commit round to v+1 (resetting the
+// consecutive-timeout count and abandoning the round). A QC that does not
+// verify is ignored. The stateless ingress drops (the consensus topic
+// validator's Reject, processConsensusMsg) discard the whole message, this
+// QC included, before the engine. Caller must hold e.mu.
+func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate, proposalView ViewNumber) error {
+	if qc == nil || qc.View == 0 || !certViewValid(qc.View) ||
+		(qc.View <= e.roundState.CurrentView() && qc.View <= e.roundState.LockedQC().View) {
+		return nil
+	}
+	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
+		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
+		return nil
+	}
+	_, err := e.qcViewJump(qc, adoptSrc{name: "refused-proposal-justify", carrierView: proposalView})
+	return err
 }
 
 // processProposal processes a proposal from the leader. receivedAt is S14's
@@ -206,10 +392,18 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			e.viewTiming.Contention.proposalWorkOK = true
 		}()
 	}
+	// AM36 item 5, every mode: before anything in the proposal is used
+	// (also covers a buffered proposal replayed by advanceToView).
+	if err := e.refuseMalformedProposal(proposal); err != nil {
+		return err
+	}
 	view := e.roundState.CurrentView()
 
 	if proposal.View != view {
 		return &ViewMismatchError{Current: view, Received: proposal.View}
+	}
+	if !certViewValid(view) {
+		return &InvalidQCError{View: view, Reason: errCertViewOverflow}
 	}
 
 	expectedLeader := e.LeaderForView(view, e.validatorSet())
@@ -227,10 +421,17 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		return &InvalidSignatureError{View: view, ValidatorIndex: proposal.Proposer}
 	}
 
+	// Proposal equivocation (M3d): a second, different proposal signed by
+	// this view's leader is evidence and is refused -- no vote, no execution
+	// request, no state change -- whatever order the two arrive in.
+	if e.observeProposal(proposal, pk, msg) {
+		return nil
+	}
+
 	// Verify justify_qc aggregate BLS signature (genesis QC is exempt).
 	if proposal.JustifyQC.View > 0 {
 		if vErr := e.verifyQCAnyDomainWithSet(&proposal.JustifyQC, e.resolveQCValidatorSet(proposal.JustifyQC.View, len(proposal.JustifyQC.Signers))); vErr != nil {
-			log.Warn("rejecting proposal with invalid justify_qc",
+			warnRefusal(refuseInvalid, "rejecting proposal with invalid justify_qc",
 				"view", view, "proposer", proposal.Proposer, "err", vErr)
 			return vErr
 		}
@@ -256,21 +457,36 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 			"proposer", proposal.Proposer)
 	}
 
-	e.roundState.UpdateLockedQC(&proposal.JustifyQC)
+	if _, err := e.adoptQC(&proposal.JustifyQC, adoptSrc{name: "proposal-justify", carrierView: view, quiet: true}); err != nil {
+		return err
+	}
 
 	// Process piggybacked PrepareQC (chained mode).
 	if proposal.PrepareQC != nil {
 		if vErr := e.verifyQCWithSet(proposal.PrepareQC, e.resolveQCValidatorSet(proposal.PrepareQC.View, len(proposal.PrepareQC.Signers))); vErr == nil {
-			e.roundState.UpdateLockedQC(proposal.PrepareQC)
+			// AM48 1.2: a piggybacked PrepareQC above the view enters
+			// qc.view + 1; this proposal is then for a view the node left.
+			if moved, err := e.adoptQC(proposal.PrepareQC, adoptSrc{name: "proposal-prepareqc", carrierView: view, quiet: true}); err != nil || moved {
+				return err
+			}
 		} else {
-			log.Warn("rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
+			warnRefusal(refuseInvalid, "rejected invalid piggybacked PrepareQC", "view", view, "err", vErr)
 		}
 	}
 
 	// Baby Raptr: track data availability commitment for post-import verification.
 	// The TxRootHash is included in the proposal so that validators can verify
 	// transaction data availability after block import.
-	if proposal.TxRootHash != (types.Hash{}) && len(e.pendingTxRoots) < MaxImportedBlocks {
+	// TxRootHash is not covered by the proposer's signature, and a relay
+	// may change it in a copy. Copies of one signed proposal that disagree
+	// on it cancel the expectation (kept as zero, which skips the check):
+	// a bad root then cannot fail the genuine block at import, it can only
+	// turn this optional check off for the block.
+	if prev, seen := e.pendingTxRoots[proposal.BlockHash]; seen {
+		if prev != proposal.TxRootHash {
+			e.pendingTxRoots[proposal.BlockHash] = types.Hash{}
+		}
+	} else if proposal.TxRootHash != (types.Hash{}) && len(e.pendingTxRoots) < MaxImportedBlocks {
 		e.pendingTxRoots[proposal.BlockHash] = proposal.TxRootHash
 	}
 
@@ -289,9 +505,38 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		log.Debug("suppressing duplicate prepare vote", "view", view)
 		return nil
 	}
+	// E7a: no Round-1 vote in a view this node already sent a Timeout for.
+	// The block is still executed (above): it is typically re-proposed.
+	if e.voteRefusedAfterTimeout(view, "prepare") {
+		return nil
+	}
 
-	e.pendingProposals[view] = proposal.BlockHash
-	e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+	// v1.3.1 G3: the FIRST justify accepted for the view is kept. The
+	// proposal signature covers (view, block) only, so a relayed repeat of
+	// the same signed proposal may carry another justify; it must not
+	// overwrite what the extends rule and the AM38 item 6 range check
+	// (pendingJustifyBlocks/Views) were evaluated against. A repeat with
+	// another justify (verified and safe, above) is kept as an alternative:
+	// a copy with a valid stale justify that arrived first would otherwise
+	// fail the extends rule and shut out the genuine one (AM48 step 2,
+	// second review, finding 1). The kept justify is replaced only by the
+	// one whose block is the proposed block's recorded parent
+	// (promoteJustify), which is the only justify the extends rule passes.
+	if _, seen := e.pendingJustifyBlocks[view]; seen && e.pendingProposals[view] == proposal.BlockHash {
+		e.noteJustifyAlt(view, proposal.JustifyQC.View, proposal.JustifyQC.BlockHash)
+		if !e.promoteJustify(view) {
+			log.Debug("repeat proposal: keeping the first justify", "view", view, "blockHash", proposal.BlockHash)
+			return nil
+		}
+	} else {
+		e.pendingProposals[view] = proposal.BlockHash
+		e.pendingJustifyBlocks[view] = proposal.JustifyQC.BlockHash
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = proposal.JustifyQC.View
+		delete(e.pendingJustifyAlts, view)
+	}
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
@@ -314,13 +559,21 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	// from spinning thousands of views ahead of the chain. If the block is already
 	// imported (a direct push arrived before the Proposal), vote now; otherwise
 	// defer until EventBlockImported fires onBlockImported, which casts the vote.
-	if e.importedBlocks[proposal.BlockHash] {
-		if !e.prepareExtends(view, proposal.BlockHash) {
+	// Profile 1 (A13, AM19, AM23): Round 1 only through tryDeferredVote,
+	// which requires the vote-time check; an import alone does not pass the
+	// B4 clock bound.
+	if e.importedBlocks[proposal.BlockHash] && !e.profile1() {
+		if !e.extendsJustify(view, proposal.BlockHash) {
 			return nil // extends-rule violation logged; do not vote
+		}
+		// G4 at cast time: a G3 swap may have put an earlier copy's justify
+		// in place, accepted while the lock was lower.
+		if !e.deferredVoteSafe(view) {
+			return nil
 		}
 		log.Info("import-gated vote: block already imported, voting now", "view", view, "blockHash", proposal.BlockHash)
 		if err := e.journalPrepareVote(view, proposal.BlockHash); err != nil {
-			return err // abstain: the commitment is not durable
+			return voteOrderAbstain(err) // abstain: refused or not durable
 		}
 		return e.sendVote(view, proposal.BlockHash)
 	}
@@ -345,7 +598,8 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 // ("vote only once the block is imported locally") and never takes this
 // path. Returns whether it voted.
 func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
-	if !e.twoPhaseVote {
+	// Profile 1 (AM19, AM23): a header alone never carries Round 1.
+	if !e.twoPhaseVote || e.profile1() {
 		return false, nil
 	}
 	pending, ok := e.pendingProposals[view]
@@ -353,18 +607,23 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 		return false, nil
 	}
 	// The header-known map entry must be a REAL, positively-known parent --
-	// extendsJustify's own "fail open when parent unknown" branch must not
-	// be mistaken for a pass here, or a proposal whose header has not
-	// arrived yet would vote blind on the exact fail-open path extendsJustify
-	// uses for a genuinely untracked block.
+	// extendsJustify still passes a zero (genesis) justify off profile 1, and
+	// that pass must not be mistaken for a checked header here, or a
+	// proposal whose header has not arrived yet would vote blind.
 	if parent, known := e.importedParents[pending]; !known || parent == (types.Hash{}) {
 		return false, nil
 	}
-	if !e.prepareExtends(view, pending) {
+	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+		return false, nil
+	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
-		return false, err // abstain: the commitment is not durable
+		return false, voteOrderAbstain(err) // abstain: refused or not durable
 	}
 	log.Info("header vote: block header known and extends its JustifyQC block, voting",
 		"view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
@@ -374,7 +633,14 @@ func (e *ConsensusEngine) tryHeaderVote(view ViewNumber) (bool, error) {
 // tryDeferredVote casts the prepare vote for view's pending proposal under
 // deferred execution: the block was checked (EventBlockChecked) and its
 // parent -- the JustifyQC block -- is imported. Returns whether it voted.
+//
+// Profile 1 additionally requires this node's own successful execution of
+// the block itself (p1Round1Executed). Every arrival order reaches this
+// function: the proposal (processProposal), the check (onBlockChecked), the
+// import notice (onBlockImportedAt) and the AM42 catch-up (tryStandingVote),
+// so the vote is cast exactly once, by whichever of them completes the gate.
 func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
+	e.promoteJustify(view)
 	pending, ok := e.pendingProposals[view]
 	if !ok || !e.checkedBlocks[pending] || e.roundState.HasVotedInView(view) {
 		return false, nil
@@ -385,17 +651,168 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 	// blocking forever on "genesis imports". Any non-zero justify still must
 	// be imported before this attestation is trusted.
 	justify, ok := e.pendingJustifyBlocks[view]
-	if !ok || (justify != (types.Hash{}) && !e.importedBlocks[justify] && !e.voteOnAvailability) {
+	if !ok || (justify != (types.Hash{}) && !e.importedBlocks[justify]) {
 		return false, nil
 	}
-	if !e.prepareExtends(view, pending) {
+	if e.profile1() {
+		// Profile 1: the parent must be positively known, so the extends
+		// rule below never takes its fail-open branch.
+		if parent, known := e.importedParents[pending]; !known || parent == (types.Hash{}) {
+			return false, nil
+		}
+		// AM38 item 6: justify.view < header.view <= view.
+		if !e.profile1HeaderViewInRange(view, pending) {
+			return false, nil
+		}
+		// P1 backstop: a block that passes the check but fails execution
+		// must never collect a PrepareQC.
+		if !e.p1Round1Executed(pending) {
+			return false, nil
+		}
+	}
+	if !e.extendsJustify(view, pending) {
 		return false, nil // extends-rule violation logged; do not vote
 	}
+	if !e.deferredVoteSafe(view) { // v1.3.1 G4
+		return false, nil
+	}
+	if e.voteRefusedAfterTimeout(view, "prepare") { // E7a: pending vote dropped
+		return false, nil
+	}
 	if err := e.journalPrepareVote(view, pending); err != nil {
-		return false, err // abstain: the commitment is not durable
+		return false, voteOrderAbstain(err) // abstain: refused or not durable
 	}
 	log.Info("deferred vote: block checked and parent imported, voting", "view", view, "blockHash", pending, "tMs", time.Now().UnixMilli())
 	return true, e.sendVote(view, pending)
+}
+
+// p1Round1Executed is the profile-1 Round-1 execution gate (P1 backstop: a
+// block that passes the check but fails execution must never collect a
+// PrepareQC). A member sends its prepare vote only once the includability
+// check passed (checkedBlocks) AND this node has itself executed and
+// imported the block here (executedBlocks). The rule stays until an
+// explicit decision removes it.
+//
+// "Executed here" is the executed notice only: Service.NotifyBlockExecuted,
+// which the blockchain's executed hook calls from insertChain the moment
+// the block's execution and state-root validation succeeded (before the
+// write). It is NOT importedBlocks: an import notice may be derived from an
+// applied marker (the stored-block paths of block push and gossip, or the
+// recovery mark), and a snapshot join writes the applied marker for its
+// pivot without executing it. Neither ever sets executedBlocks.
+//
+// Round 1 needs successful execution only, not durability; durability stays
+// Round 2's requirement (commitVoteAttested, AM35). A block whose import
+// fails never gets the executed notice; onBlockRejected and
+// DropUnwoundImports withdraw a record.
+//
+// The leader's own block never passes through this gate: the leader's
+// Round-1 vote is the self-vote in onBlockReady, which runs on
+// NotifyBlockSealed after the miner executed the block while building it.
+//
+// executedBlocks is in memory: after a restart a block executed before the
+// crash gets no new executed notice, and the member abstains in that view
+// (accepted; it votes normally from the next view).
+func (e *ConsensusEngine) p1Round1Executed(blockHash types.Hash) bool {
+	return e.executedBlocks[blockHash]
+}
+
+// rememberExecuted records the executed notice of a block (profile 1 only;
+// other chains keep no record). Bounded FIFO like importedBlocks. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) rememberExecuted(h types.Hash) {
+	if !e.profile1() || e.executedBlocks[h] {
+		return
+	}
+	if len(e.executedFIFO) >= MaxImportedBlocks {
+		delete(e.executedBlocks, e.executedFIFO[0])
+		e.executedFIFO = e.executedFIFO[1:]
+	}
+	e.executedBlocks[h] = true
+	e.executedFIFO = append(e.executedFIFO, h)
+}
+
+// forgetExecuted drops a block's executed record (a rejection or an
+// unwind). Caller must hold e.mu.
+func (e *ConsensusEngine) forgetExecuted(h types.Hash) bool {
+	if !e.executedBlocks[h] {
+		return false
+	}
+	delete(e.executedBlocks, h)
+	for i, x := range e.executedFIFO {
+		if x == h {
+			e.executedFIFO = append(e.executedFIFO[:i], e.executedFIFO[i+1:]...)
+			break
+		}
+	}
+	return true
+}
+
+// deferredVoteSafe (v1.3.1 G4, AM44 item 3) re-runs the HotStuff-2 voting
+// rule for a Round-1 vote cast after processProposal returned (a held vote:
+// header, check or import gated) against the CURRENT lock. processProposal
+// checked IsSafeToVote at arrival; a QC adopted since may have moved the
+// lock. The rule is HotStuff-2's rank rule (justify.view >= lock.view) plus,
+// at cast time only, the classic safe extends clause: vote if
+// justify.view >= lock.view OR the proposed block extends the lock block.
+// processProposal keeps the rank rule alone, as in the paper; the extends
+// clause matters here because the lock can move onto the voted block itself
+// after the proposal was accepted. "Extends" is decided only
+// from hash links: the lock block is the proposed block itself, its justify
+// block, or an ancestor reached through importedParents (the recorded parent
+// of each block). Heights are never used; with the ancestry unknown only the
+// two equality cases and the view rule remain. Without a recorded justify a
+// profile-1 engine refuses; the legacy engine keeps its old pass. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) deferredVoteSafe(view ViewNumber) bool {
+	lock := e.roundState.LockedQC()
+	jv, ok := e.pendingJustifyViews[view]
+	if !ok {
+		return !e.profile1() // legacy: the extends rule decides
+	}
+	if jv >= lock.View {
+		return true
+	}
+	if e.extendsLockBlock(view, lock.BlockHash) {
+		return true
+	}
+	if e.g4RefusedView != view {
+		e.g4RefusedView = view
+		metricVoteRefused("lock_moved", "prepare").Inc()
+		log.Warn("held prepare vote DROPPED: the lock moved above the proposal's justify to a block it does not extend",
+			"view", view, "justifyView", jv, "lockView", lock.View, "lockBlock", lock.BlockHash)
+	}
+	return false
+}
+
+// extendsLockBlock reports whether view's pending proposal is, or descends
+// by hash links from, lockBlock: equal to the proposed block or its justify
+// block, or found walking importedParents up from the proposed block. The
+// walk is bounded by MaxImportedBlocks and stops at the first unknown
+// parent. Caller must hold e.mu.
+func (e *ConsensusEngine) extendsLockBlock(view ViewNumber, lockBlock types.Hash) bool {
+	if lockBlock == (types.Hash{}) {
+		return false
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok {
+		return false
+	}
+	if lockBlock == pending || lockBlock == e.pendingJustifyBlocks[view] {
+		return true
+	}
+	h := pending
+	for i := 0; i < MaxImportedBlocks; i++ {
+		parent, known := e.importedParents[h]
+		if !known || parent == (types.Hash{}) {
+			return false
+		}
+		if parent == lockBlock {
+			return true
+		}
+		h = parent
+	}
+	return false
 }
 
 // deferredAttested reports whether this node's execution guarantee for a block
@@ -406,17 +823,34 @@ func (e *ConsensusEngine) tryDeferredVote(view ViewNumber) (bool, error) {
 // deferred execution moves one block back. Without this the Round-2 gate waits
 // for the block's own import and the cycle stays import-bound -- 35zzq measured
 // the same 1.33 s block time as the round without deferred execution.
+//
+// Profile 1 (A13, AM19, AM23): never; the CommitVote waits for this node's
+// own execution of the block (importedBlocks), not for its parent's.
 func (e *ConsensusEngine) deferredAttested(blockHash types.Hash) bool {
-	if !e.checkedBlocks[blockHash] {
+	if e.profile1() || !e.checkedBlocks[blockHash] {
 		return false
 	}
 	parent, ok := e.importedParents[blockHash]
-	if e.voteOnAvailability {
-		// P2a: the check attested availability; execution of the parent
-		// runs behind and is not part of the vote.
-		return ok && parent != (types.Hash{})
-	}
 	return ok && parent != (types.Hash{}) && e.importedBlocks[parent]
+}
+
+// commitVoteAttested is the Round-2 gate: whether this node may send its
+// commit vote for blockHash. Outside profile 1 that is the block's import
+// (the early executed notice counts) or the deferred-execution attestation.
+//
+// Profile 1 (AM35): the block must be imported AND its write durable — the
+// early executed notice alone is not enough. Durability of the block covers
+// its ancestors: a block is executed and written only on top of its applied
+// parent (insertChain future-queues an unknown ancestor; the leader seal
+// checks the applied marker), every block's write is one chaindata MDBX
+// transaction holding block, state and applied marker, and profile 1 refuses
+// N42_MDBX_SYNC, so each commit is fsynced in order and a durable child
+// implies durable ancestors.
+func (e *ConsensusEngine) commitVoteAttested(blockHash types.Hash) bool {
+	if e.profile1() {
+		return e.importedBlocks[blockHash] && !e.notDurable[blockHash]
+	}
+	return e.importedBlocks[blockHash] || e.deferredAttested(blockHash)
 }
 
 // castHeldCommitVoteIfAttested fires a parked Round-2 vote once its block is
@@ -425,71 +859,42 @@ func (e *ConsensusEngine) deferredAttested(blockHash types.Hash) bool {
 // "checked" (see contentionStamps.commitVoteGate) -- recorded only when the
 // vote was actually held; ignored otherwise.
 func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gate string) {
-	e.trailingCastHeld(blockHash, gate)
 	if !e.twoPhaseVote || e.pendingCommitQC == nil || e.pendingCommitQC.BlockHash != blockHash {
 		return
 	}
-	if !e.importedBlocks[blockHash] && !e.deferredAttested(blockHash) {
+	if !e.commitVoteAttested(blockHash) {
 		return
 	}
 	held := e.pendingCommitQC
-	journaled := e.pendingCommitJournaled
-	e.pendingCommitQC = nil
-	e.pendingCommitJournaled = false
-	if held.View != e.r2View() {
+	if held.View != e.roundState.CurrentView() {
+		e.dropHeldCommitQC("held-prepareqc-stale")
 		return
 	}
+	e.pendingCommitQC = nil
 	if contentionDiagEnabled {
 		e.viewTiming.Contention.commitVoteGate = gate
 	}
-	log.Info("two-phase vote: casting held commit vote", "view", held.View, "blockHash", blockHash,
-		"deferred", !e.importedBlocks[blockHash], "journaled", journaled, "tMs", time.Now().UnixMilli())
-	var err error
-	if journaled {
-		err = e.releaseJournaledCommitVote(held)
-	} else {
-		err = e.processPrepareQC(held, msgTiming{})
-	}
-	if err != nil {
-		log.Debug("two-phase held commit vote failed", "err", err)
-	}
-}
-
-// journalHeldCommitVote makes a held Round 2 commitment durable while the
-// block's attestation is still pending (commitJournalEarly): the PrepareQC is
-// verified, the lock advances to it and the lock and the commit vote are
-// journalled together, as processPrepareQC would at the release. Journalling a
-// commitment that is never sent is safe -- it only stops this node from commit
-// voting another block in this view, which it may not do anyway -- and locking
-// on a valid PrepareQC is what every node that receives it may do. On a journal
-// error the vote stays held unjournalled and the release journals it.
-func (e *ConsensusEngine) journalHeldCommitVote(pqc *PrepareQCMsg) {
-	if !e.isMember() {
-		return
-	}
-	e.roundState.UpdateLockedQC(&pqc.QC)
-	if err := e.journalCommitVote(pqc.View, pqc.BlockHash); err != nil {
-		return
-	}
-	e.pendingCommitJournaled = true
-}
-
-// releaseJournaledCommitVote casts a held commit vote whose commitment
-// journalHeldCommitVote already made durable: the extends-check that needs
-// the attested parent, then sign and send -- no journal write on the path.
-func (e *ConsensusEngine) releaseJournaledCommitVote(pqc *PrepareQCMsg) error {
-	if v := e.extendsJustifyVerdict(pqc.View, pqc.BlockHash); v != floorAllow {
-		if v == floorWait && e.holdFloorWaitCommit(pqc, true) {
-			return nil // re-evaluated once the ancestry resolves (vote_defer_retry.go)
+	// v1.3.1 G1: the held vote is this leader's own (tryFormPrepareQC).
+	if e.prepareQC != nil && e.prepareQC.View == held.View && e.prepareQC.BlockHash == blockHash &&
+		e.isLeader(e.myIndex, held.View, e.validatorSet()) {
+		if err := e.castLeaderSelfCommitVote(held); err != nil {
+			log.Debug("two-phase held leader commit vote failed", "err", err)
 		}
-		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block or the committed block",
-			"view", pqc.View, "blockHash", pqc.BlockHash)
-		return nil
+		return
 	}
-	if !e.trailingActive {
-		e.roundState.EnterPreCommit()
+	log.Info("two-phase vote: casting held commit vote", "view", held.View, "blockHash", blockHash,
+		"deferred", !e.importedBlocks[blockHash], "tMs", time.Now().UnixMilli())
+	if err := e.processPrepareQC(held, msgTiming{}); err != nil {
+		log.Debug("two-phase held commit vote failed", "err", err)
+		// v1.3.1c: a failure before the vote was recorded (the journal
+		// write) must not lose it: restore the hold so the next import
+		// notice retries. HasCommitVotedInView keeps it at most once, and
+		// a timeout or view change still drops the hold as usual.
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == held.View &&
+			!e.roundState.HasCommitVotedInView(held.View) && !e.roundState.TimedOutInView(held.View) {
+			e.pendingCommitQC = held
+		}
 	}
-	return e.emitCommitVote(pqc.View, pqc.BlockHash)
 }
 
 // onBlockChecked records a block the service verified under deferred
@@ -509,11 +914,11 @@ func (e *ConsensusEngine) onBlockChecked(blockHash types.Hash, parentHash types.
 	}
 	if parentHash != (types.Hash{}) {
 		e.importedParents[blockHash] = parentHash // the extends-check reads it
-		e.recordFloorParent(blockHash, parentHash)
+		e.recordCommittedHeadParent(blockHash, parentHash)
 	}
 	_, err := e.tryDeferredVote(e.roundState.CurrentView())
 	e.castHeldCommitVoteIfAttested(blockHash, "checked")
-	e.retryDeferredVotes("checked")
+	e.retryCommittedHeadWaits("checked")
 	return err
 }
 
@@ -529,7 +934,7 @@ func (e *ConsensusEngine) onBlockChecked(blockHash types.Hash, parentHash types.
 // alone by this FIFO's own eviction, matching checkedFIFO's existing guard.
 func (e *ConsensusEngine) onBlockHeaderKnown(blockHash, parentHash types.Hash, _ uint64) error {
 	if parentHash == (types.Hash{}) {
-		return nil // nothing to record; extendsJustify already fails open for this case
+		return nil // nothing to record; the extends rule waits for a real parent
 	}
 	if _, known := e.importedParents[blockHash]; !known {
 		if len(e.headerKnownFIFO) >= MaxImportedBlocks {
@@ -542,9 +947,9 @@ func (e *ConsensusEngine) onBlockHeaderKnown(blockHash, parentHash types.Hash, _
 		e.headerKnownFIFO = append(e.headerKnownFIFO, blockHash)
 	}
 	e.importedParents[blockHash] = parentHash
-	e.recordFloorParent(blockHash, parentHash)
+	e.recordCommittedHeadParent(blockHash, parentHash)
 	_, err := e.tryHeaderVote(e.roundState.CurrentView())
-	e.retryDeferredVotes("header")
+	e.retryCommittedHeadWaits("header")
 	return err
 }
 
@@ -590,7 +995,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 			}
 		}
 	}
-	view := e.r2View()
+	view := e.roundState.CurrentView()
 
 	if pqc.View != view {
 		return &ViewMismatchError{Current: view, Received: pqc.View}
@@ -609,13 +1014,17 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	if err := e.verifyQCWithSet(&pqc.QC, e.resolveQCValidatorSet(pqc.QC.View, len(pqc.QC.Signers))); err != nil {
 		return err
 	}
-	if pipelinePropose && (pqc.QC.View != view || pqc.QC.BlockHash != pqc.BlockHash) {
-		return &ViewMismatchError{Current: view, Received: pqc.QC.View}
-	}
 
 	// Double-vote prevention: only send one Round 2 commit vote per view.
 	if e.roundState.HasCommitVotedInView(view) {
 		log.Debug("suppressing duplicate commit vote", "view", view)
+		return nil
+	}
+	// E7a: no CommitVote in a view this node already sent a Timeout for,
+	// and the QC is not held for later. It is verified above, so it still
+	// raises the lock (AM38 item 1, v1.3.1 G2(a)); no vote is cast.
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-e7a", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -623,7 +1032,8 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// it until the block is imported locally, so a CommitQC still proves
 	// 2f+1 validators EXECUTED the block. onBlockImported re-enters this
 	// function with the held message once the import lands.
-	if e.twoPhaseVote && !e.importedBlocks[pqc.BlockHash] && !e.deferredAttested(pqc.BlockHash) {
+	// Profile 1 (AM35) also requires the block's write to be durable.
+	if e.twoPhaseVote && !e.commitVoteAttested(pqc.BlockHash) {
 		held := *pqc
 		e.pendingCommitQC = &held
 		if contentionDiagEnabled {
@@ -631,10 +1041,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		}
 		log.Info("two-phase vote: holding commit vote until block imports",
 			"view", view, "blockHash", pqc.BlockHash)
-		if commitJournalEarly {
-			e.journalHeldCommitVote(&held)
-		}
-		return e.pipelineAdvance(view, &held.QC)
+		return nil
 	}
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
@@ -645,12 +1052,27 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// deferredAttested true), so extendsJustify can resolve for real instead
 	// of failing open; refuse the commit vote if it does not extend its own
 	// JustifyQC block (recorded from this view's Proposal).
-	if v := e.extendsJustifyVerdict(view, pqc.BlockHash); v != floorAllow {
-		if v == floorWait && e.holdFloorWaitCommit(pqc, false) {
-			return nil // re-evaluated once the ancestry resolves (vote_defer_retry.go)
+	// Committed-head vote rule (committed_head_rule.go): a block that
+	// conflicts with this node's committed head gets no commit vote; one
+	// whose ancestry is not resolved yet is held and re-checked.
+	if e.isMember() {
+		switch e.committedHeadVerdict(view, pqc.BlockHash, "commit") {
+		case headRefuse:
+			// The PrepareQC was verified above; it still raises the lock
+			// (AM38 item 1). No vote.
+			_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-committed-head-refused", carrierView: pqc.View})
+			return nil
+		case headWait:
+			e.holdCommittedHeadCommit(pqc)
+			return nil
 		}
-		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block or the committed block",
+	}
+	if !e.extendsJustifyRound2(view, pqc.BlockHash) {
+		log.Warn("commit vote REFUSED: proposal does not extend its JustifyQC block",
 			"view", view, "blockHash", pqc.BlockHash)
+		// v1.3.1b G2: the PrepareQC was verified above; it still raises
+		// the lock (AM38 item 1). No vote.
+		_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-extends-refused", carrierView: pqc.View}) // pqc.View == view: in place
 		return nil
 	}
 
@@ -658,37 +1080,29 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		return nil // observer/removed nodes do not cast commit votes
 	}
 
-	e.roundState.UpdateLockedQC(&pqc.QC)
-	if !e.trailingActive {
-		e.roundState.EnterPreCommit()
-	}
+	_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc", carrierView: pqc.View, quiet: true}) // pqc.View == view: in place
+	e.roundState.EnterPreCommit()
 
 	// Journal the Round 2 commitment BEFORE signing/sending it. The snapshot
 	// also carries the lock just advanced above, so the lock and the vote it
 	// justifies become durable together — a restart can never resume with a
 	// commit vote on disk and a staler lock, or vice versa.
 	if err := e.journalCommitVote(view, pqc.BlockHash); err != nil {
-		return err // abstain: the commitment is not durable
+		return voteOrderAbstain(err) // abstain: refused or not durable
 	}
 
-	// The commitment was already recorded (and made durable) by
-	// journalCommitVote above, which also prevents a re-attempt.
-	if err := e.emitCommitVote(view, pqc.BlockHash); err != nil {
-		return err
+	// Send CommitVote (Round 2).
+	commitMsg := e.commitSigningMessage(view, pqc.BlockHash)
+	commitSig, err := e.signLocked(commitMsg)
+	if err != nil {
+		log.Error("hotstuff: not sending CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
 	}
-	return e.pipelineAdvance(view, &pqc.QC)
-}
-
-// emitCommitVote signs and sends this node's Round 2 vote for blockHash to the
-// view's leader. The caller has journalled the commitment.
-func (e *ConsensusEngine) emitCommitVote(view ViewNumber, blockHash types.Hash) error {
-	commitMsg := e.commitSigningMessage(view, blockHash)
-	commitSig := e.secretKey.Sign(commitMsg)
 	leader := e.LeaderForView(view, e.validatorSet())
 
 	commitVote := &CommitVote{
 		View:      view,
-		BlockHash: blockHash,
+		BlockHash: pqc.BlockHash,
 		Voter:     e.myIndex,
 		Signature: commitSig.Marshal(),
 		HighTC:    e.roundState.HighestTC(),
@@ -696,6 +1110,8 @@ func (e *ConsensusEngine) emitCommitVote(view ViewNumber, blockHash types.Hash) 
 
 	now := time.Now()
 	e.viewTiming.CommitVoteSent = &now
+	// The commitment was already recorded (and made durable) by
+	// journalCommitVote above, which also prevents a re-attempt.
 
 	return e.emit(EngineOutput{
 		Type:   OutputSendToValidator,
@@ -712,9 +1128,19 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 	if !e.isMember() {
 		return nil // observer/removed nodes do not cast votes
 	}
+	// E7a: no Round-1 vote leaves after Timeout(view), a re-send included.
+	// A first send is already refused before its journal write; what reaches
+	// here refused is the repeat-timeout re-send.
+	if e.voteRefusedAfterTimeout(view, "resend") {
+		return nil
+	}
 	leader := e.LeaderForView(view, e.validatorSet())
 	voteMsg := e.voteSigningMessage(view, blockHash)
-	voteSig := e.secretKey.Sign(voteMsg)
+	voteSig, err := e.signLocked(voteMsg)
+	if err != nil {
+		log.Error("hotstuff: not sending vote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 
 	vote := &Vote{
 		View:      view,
@@ -761,12 +1187,20 @@ func (e *ConsensusEngine) hintNextBuild(view ViewNumber, blockHash types.Hash) {
 // new import is always recorded (a stuck round re-imports the SAME hash, which
 // occupies one slot, so the recent-block window is never starved).
 func (e *ConsensusEngine) rememberImported(h types.Hash, parent types.Hash) {
-	if parent != (types.Hash{}) {
-		e.recordFloorParent(h, parent)
-	}
+	e.rememberImportedAt(h, parent, false)
+}
+
+// rememberImportedAt is rememberImported with the notice's durability.
+// prePersist marks a block first learned from the early executed notice as
+// not yet durable (AM35); a later durable notice for it clears the mark. A
+// block already imported is never marked again: a durable notice is final.
+func (e *ConsensusEngine) rememberImportedAt(h types.Hash, parent types.Hash, prePersist bool) {
 	if e.importedBlocks[h] {
 		if parent != (types.Hash{}) {
 			e.importedParents[h] = parent // backfill if the first notify lacked it
+		}
+		if !prePersist {
+			delete(e.notDurable, h)
 		}
 		return
 	}
@@ -775,8 +1209,12 @@ func (e *ConsensusEngine) rememberImported(h types.Hash, parent types.Hash) {
 		e.importedFIFO = e.importedFIFO[1:]
 		delete(e.importedBlocks, oldest)
 		delete(e.importedParents, oldest)
+		delete(e.notDurable, oldest)
 	}
 	e.importedBlocks[h] = true
+	if prePersist {
+		e.notDurable[h] = true
+	}
 	if parent != (types.Hash{}) {
 		e.importedParents[h] = parent
 	}
@@ -788,27 +1226,52 @@ func (e *ConsensusEngine) rememberImported(h types.Hash, parent types.Hash) {
 // can pair a high-view JustifyQC with a block on a DIFFERENT branch and voters
 // certify a conflicting chain (observed live: a dead same-height sibling
 // re-proposed at a committed height seeded conflicting commits at 13014242).
-// The JustifyQC comparison fails open when either side is unknown (genesis
-// justify, parent not tracked), but the committed floor below does not: the
-// block must also extend this node's own committed block, and an ancestry
-// that cannot be resolved yet means "do not vote now". A genesis/empty
-// justify is exactly what a reset node sees, so it is no pass on its own
-// (round S131: nodes that had committed f343 voted for its sibling).
+// A non-zero justify whose block's parent is not yet known fails CLOSED: the
+// vote waits until a notice reports the parent. Off profile 1 a missing or
+// zero (genesis) justify still passes.
+// Profile 1 has no fail-open for the genesis justify: the block's parent must
+// be the genesis block (profile1ExtendsGenesis).
+//
+// Every Round-1 path also requires the block to extend this node's
+// committed head (committed_head_rule.go); a wait verdict arms the re-check.
 func (e *ConsensusEngine) extendsJustify(view ViewNumber, blockHash types.Hash) bool {
-	return e.extendsJustifyVerdict(view, blockHash) == floorAllow
+	if !e.committedHeadAllowsPrepare(view, blockHash) {
+		return false
+	}
+	return e.extendsJustifyRule(view, blockHash, true)
 }
 
-// justifyMatches is extendsJustify's JustifyQC half: false only when the
-// block's known parent differs from the view's JustifyQC block (logged).
-// Caller must hold e.mu.
-func (e *ConsensusEngine) justifyMatches(view ViewNumber, blockHash types.Hash) bool {
+// extendsJustifyRound2 is the Round-2 (commit vote) form of the extends
+// rule: an unknown parent does not refuse the commit vote, which is cast once
+// and not re-evaluated later. On profile 1 that branch never runs: Round 2
+// is gated by commitVoteAttested, which needs this node's durable import of
+// the block, and the import notice always records the parent. Off profile 1
+// the behaviour is unchanged from before the Round-1 rule failed closed.
+func (e *ConsensusEngine) extendsJustifyRound2(view ViewNumber, blockHash types.Hash) bool {
+	return e.extendsJustifyRule(view, blockHash, false)
+}
+
+func (e *ConsensusEngine) extendsJustifyRule(view ViewNumber, blockHash types.Hash, unknownRefuses bool) bool {
+	e.promoteJustify(view)
 	justify, ok := e.pendingJustifyBlocks[view]
+	if ok && justify == (types.Hash{}) && e.profile1() {
+		return e.profile1ExtendsGenesis(view, blockHash)
+	}
 	if !ok || justify == (types.Hash{}) {
 		return true
 	}
 	parent, known := e.importedParents[blockHash]
 	if !known || parent == (types.Hash{}) {
-		return true
+		// Fail closed: the justify block is known, the block's parent is
+		// not yet. No vote now; every vote path re-runs this check when a
+		// notice reports the parent (import, check, header known) and on
+		// the standing-vote catch-up.
+		if !unknownRefuses {
+			return true
+		}
+		log.Debug("vote deferred: block parent not yet known for the extends rule",
+			"view", view, "blockHash", blockHash, "justifyBlock", justify)
+		return false
 	}
 	if parent != justify {
 		log.Warn("import-gated vote REFUSED: proposal does not extend its JustifyQC block",
@@ -819,18 +1282,101 @@ func (e *ConsensusEngine) justifyMatches(view ViewNumber, blockHash types.Hash) 
 	return true
 }
 
-// onBlockImported handles the BlockImported event and verifies DA commitment.
+// maxJustifyAlts bounds the alternative justifies kept per view (G3).
+const maxJustifyAlts = 4
+
+// justifyAlt is a verified justify relayed with a repeat of the view's
+// signed proposal (G3).
+type justifyAlt struct {
+	view  ViewNumber
+	block types.Hash
+}
+
+// noteJustifyAlt records another verified justify for view's pending
+// proposal. At most maxJustifyAlts are kept, the highest views: the
+// genuine justify is the leader's high QC, so stale copies lose. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) noteJustifyAlt(view, jView ViewNumber, jBlock types.Hash) {
+	if jBlock == e.pendingJustifyBlocks[view] && jView == e.pendingJustifyViews[view] {
+		return
+	}
+	alts := e.pendingJustifyAlts[view]
+	low := -1
+	for i, a := range alts {
+		if a.block == jBlock && a.view == jView {
+			return
+		}
+		if low < 0 || a.view < alts[low].view {
+			low = i
+		}
+	}
+	if e.pendingJustifyAlts == nil {
+		e.pendingJustifyAlts = make(map[ViewNumber][]justifyAlt)
+	}
+	if len(alts) < maxJustifyAlts {
+		e.pendingJustifyAlts[view] = append(alts, justifyAlt{view: jView, block: jBlock})
+		return
+	}
+	if jView > alts[low].view {
+		alts[low] = justifyAlt{view: jView, block: jBlock}
+	}
+}
+
+// promoteJustify swaps view's kept justify for an alternative when the
+// proposed block's parent is recorded, the kept justify is not that
+// parent and an alternative is, and no Round-1 vote was cast in view.
+// Reports whether it swapped. Caller must hold e.mu.
+func (e *ConsensusEngine) promoteJustify(view ViewNumber) bool {
+	alts := e.pendingJustifyAlts[view]
+	if len(alts) == 0 || e.roundState.HasVotedInView(view) {
+		return false
+	}
+	pending, ok := e.pendingProposals[view]
+	if !ok {
+		return false
+	}
+	parent, known := e.importedParents[pending]
+	if !known || parent == (types.Hash{}) || parent == e.pendingJustifyBlocks[view] {
+		return false
+	}
+	for i, a := range alts {
+		if a.block != parent {
+			continue
+		}
+		alts[i] = justifyAlt{view: e.pendingJustifyViews[view], block: e.pendingJustifyBlocks[view]}
+		e.pendingJustifyBlocks[view] = a.block
+		if e.pendingJustifyViews == nil {
+			e.pendingJustifyViews = make(map[ViewNumber]ViewNumber)
+		}
+		e.pendingJustifyViews[view] = a.view
+		log.Info("repeat proposal: kept justify replaced by the one the block extends (G3)",
+			"view", view, "blockHash", pending, "justifyView", a.view, "justifyBlock", a.block)
+		return true
+	}
+	return false
+}
+
+// onBlockImported handles a durable BlockImported event and verifies the DA
+// commitment.
 func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash) error {
-	e.rememberImported(blockHash, parentHash)
-	// Import progress can resolve a held vote's ancestry (the header is now
-	// stored, or the lag drained); re-check after this event's own work.
-	defer e.retryDeferredVotes("import")
+	return e.onBlockImportedAt(blockHash, actualTxRoot, parentHash, false)
+}
+
+// onBlockImportedAt is onBlockImported with the notice's durability:
+// prePersist is set by the early executed notice, which may release the
+// prepare vote but, on profile 1, never the commit vote (AM35).
+func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash, prePersist bool) error {
+	e.rememberImportedAt(blockHash, parentHash, prePersist)
+	e.recordCommittedHeadParent(blockHash, parentHash)
+	// An import can resolve a waiting vote's ancestry; re-check after this
+	// event's own work (committed_head_rule.go).
+	defer e.retryCommittedHeadWaits("import")
 
 	// Baby Raptr DA verification: compare the proposal's TxRootHash with
 	// the actual transaction root computed during block import.
 	if expectedTxRoot, ok := e.pendingTxRoots[blockHash]; ok {
 		delete(e.pendingTxRoots, blockHash)
-		if actualTxRoot != (types.Hash{}) && expectedTxRoot != actualTxRoot {
+		if expectedTxRoot != (types.Hash{}) && actualTxRoot != (types.Hash{}) && expectedTxRoot != actualTxRoot {
 			log.Warn("DA verification failed: TxRootHash mismatch",
 				"blockHash", blockHash,
 				"expected", expectedTxRoot,
@@ -848,13 +1394,6 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 	// Two-phase mode: a held Round-2 CommitVote fires as soon as its block
 	// imports (processPrepareQC parked it; re-entering is idempotent via
 	// HasCommitVotedInView).
-	if t := e.trailing; e.twoPhaseVote && t != nil && t.held != nil {
-		gate := "parent-import"
-		if blockHash == t.held.BlockHash {
-			gate = "own-import"
-		}
-		e.trailingCastHeld(t.held.BlockHash, gate)
-	}
 	if e.twoPhaseVote && e.pendingCommitQC != nil {
 		// This block, or a checked child of it whose guarantee this import
 		// completes (deferred execution attests the parent, not the block).
@@ -883,12 +1422,18 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 		e.viewTiming.BlockExecuted = &t
 	}
 	if pending, ok := e.pendingProposals[view]; ok && pending == blockHash &&
-		!e.roundState.HasVotedInView(view) {
-		if !e.prepareExtends(view, blockHash) {
+		!e.roundState.HasVotedInView(view) && !e.profile1() {
+		if !e.extendsJustify(view, blockHash) {
 			return nil // extends-rule violation logged; do not vote
 		}
+		if !e.deferredVoteSafe(view) { // v1.3.1 G4
+			return nil
+		}
+		if e.voteRefusedAfterTimeout(view, "prepare") { // E7a
+			return nil
+		}
 		if err := e.journalPrepareVote(view, blockHash); err != nil {
-			return err // abstain: the commitment is not durable
+			return voteOrderAbstain(err) // abstain: refused or not durable
 		}
 		log.Info("import-gated vote: casting deferred vote after import", "view", view, "blockHash", blockHash)
 		return e.sendVote(view, blockHash)
@@ -911,7 +1456,11 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 // block that failed on import (n42-rs found a rejected block keeping it:
 // a re-proposal of the hash was voted for unchecked).
 func (e *ConsensusEngine) onBlockRejected(blockHash types.Hash) {
-	delete(e.floorParents, blockHash) // FIFO slot ages out on its own
+	// Profile 1 (Round-1 execution gate): a block that failed on import
+	// loses its executed record too, so it can never carry a prepare vote.
+	if e.forgetExecuted(blockHash) {
+		log.Warn("profile 1: execution evidence withdrawn: the block failed on import", "blockHash", blockHash)
+	}
 	if !e.checkedBlocks[blockHash] {
 		return
 	}

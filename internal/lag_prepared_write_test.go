@@ -78,8 +78,8 @@ func itoa(n int) string {
 	return string(b)
 }
 
-// requireSameTables fails on the first table whose rows differ.
-func requireSameTables(t *testing.T, want, got map[string]string, what string) {
+// requireSameDumps fails on the first table whose rows differ.
+func requireSameDumps(t *testing.T, want, got map[string]string, what string) {
 	t.Helper()
 	for name, w := range want {
 		require.Equal(t, w, got[name], "%s: table %s", what, name)
@@ -227,7 +227,7 @@ func testLagWriterPreparedWriteSameRows(t *testing.T, deferred bool) {
 		seq.bc.lock.Lock()
 		require.NoError(t, seq.bc.joinLagWrite())
 		seq.bc.lock.Unlock()
-		requireSameTables(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
+		requireSameDumps(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
 	}
 	mu.Lock()
 	require.Equal(t, n, prepared, "writes that took the prepared path")
@@ -249,5 +249,5 @@ func testLagWriterPreparedWriteSameRows(t *testing.T, deferred bool) {
 	pipe.bc.lock.Lock()
 	require.NoError(t, pipe.bc.joinLagWrite())
 	pipe.bc.lock.Unlock()
-	requireSameTables(t, want[n-1], dumpTables(t, pipe.db), "pipelined import")
+	requireSameDumps(t, want[n-1], dumpTables(t, pipe.db), "pipelined import")
 }

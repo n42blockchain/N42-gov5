@@ -70,7 +70,7 @@ func TestLagWriterQFlushReadySameRows(t *testing.T) {
 				seq.bc.lock.Lock()
 				require.NoError(t, seq.bc.joinLagWrite())
 				seq.bc.lock.Unlock()
-				requireSameTables(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
+				requireSameDumps(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
 			}
 			mu.Lock()
 			require.Equal(t, n, early, "writes that took the early transaction")

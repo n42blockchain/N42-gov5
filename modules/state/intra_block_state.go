@@ -34,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/common/rlp"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
@@ -212,6 +213,12 @@ type IntraBlockState struct {
 	// leaves out slots that end the block at their starting value
 	// (SetStorageNetChange).
 	storageNetChange bool
+	// profile1: the chain runs Standard Profile 1, so the system address
+	// 0xff..fe is held to the unchanged-account rule like any other account
+	// (standard D3): it is written only if the block changed it; and under
+	// the storage net-change rule a slot whose pre-block value was never
+	// captured is compared with the value read from the state (D5).
+	profile1 bool
 
 	// balanceReadHook, when non-nil, observes every EXPLICIT balance read
 	// (GetBalance — the entry point of the BALANCE/SELFBALANCE opcodes and
@@ -296,6 +303,12 @@ type IntraBlockState struct {
 	// rootPrep is the most recent computeRootViaComputer's split
 	// (LastRootPrepPhases).
 	rootPrep RootPrepPhases
+
+	// blockRequestsHash is the EIP-7685 requests hash the block's end-of-block
+	// processing produced (SetBlockRequestsHash); the deferred-execution
+	// write stores it with the block's result.
+	blockRequestsHash    types.Hash
+	blockRequestsHashSet bool
 
 	// accountPrefetch: the layer under stateReader that serves accounts
 	// read ahead across the parallel processor's workers (SetAccountPrefetch).
@@ -439,6 +452,7 @@ func (sdb *IntraBlockState) SetSkipUnchangedAccounts(on bool) {
 func (sdb *IntraBlockState) ApplyUnchangedAccountRule(config *params.ChainConfig, blockTime uint64) {
 	sdb.SetSkipUnchangedAccounts(config != nil && config.IsUnchangedAccountNoOp(blockTime))
 	sdb.SetStorageNetChange(config != nil && config.IsStorageNetChange(blockTime))
+	sdb.profile1 = config.IsProfile1()
 }
 
 // SetStorageNetChange sets whether the state root leaves out a slot the block
@@ -1088,10 +1102,6 @@ func (sdb *IntraBlockState) AddBalance(addr types.Address, amount *uint256.Int) 
 	}
 	if !needAccount {
 		sdb.balAccountAccess(addr)
-		sdb.journal.push(balanceIncrease{
-			account:  &addr,
-			increase: *amount,
-		}.record())
 		bi, ok := sdb.balanceInc[addr]
 		if !ok {
 			if len(sdb.biSlab) > 0 {
@@ -1105,7 +1115,16 @@ func (sdb *IntraBlockState) AddBalance(addr types.Address, amount *uint256.Int) 
 				sdb.noteHoistInsert(addr)
 			}
 		}
-		bi.increase.Add(&bi.increase, amount)
+		// Journal the prior accumulated increase, not the amount: the sum
+		// saturates at 2^256-1, so subtracting the amount on revert would
+		// not restore it. Credits are non-negative, so a saturated pending
+		// sum folded with a saturating add equals the credits applied one
+		// by one.
+		sdb.journal.push(balanceIncrease{
+			account: &addr,
+			prev:    bi.increase,
+		}.record())
+		u256.SatAdd(&bi.increase, &bi.increase, amount)
 		bi.count++
 		return
 	}
@@ -1246,13 +1265,16 @@ func (sdb *IntraBlockState) foldBalanceIncrease(addr types.Address, object *stat
 	if !ok || bi.transferred {
 		return
 	}
-	object.data.Balance.Add(&object.data.Balance, &bi.increase)
+	// Journal the balance before the fold: the fold saturates at 2^256-1,
+	// so the revert restores this value instead of subtracting the increase.
+	prev := object.data.Balance
+	u256.SatAdd(&object.data.Balance, &object.data.Balance, &bi.increase)
 	bi.transferred = true
 	if bi.fold {
 		sdb.noteFoldTouched(addr, bi)
 	}
 	a := addr
-	sdb.journal.push(balanceIncreaseTransfer{account: &a, bi: bi}.record())
+	sdb.journal.push(balanceIncreaseTransfer{account: &a, bi: bi, prev: prev}.record())
 }
 
 func (sdb *IntraBlockState) setStateObject(addr types.Address, object *stateObject) {
@@ -1862,6 +1884,17 @@ func (s *IntraBlockState) LastIntermediateRoot() (types.Hash, bool) {
 	return s.lastIntermediateRoot, s.lastIntermediateRootSet
 }
 
+// SetBlockRequestsHash records the EIP-7685 requests hash of the block this
+// state executes, computed at the block's end.
+func (s *IntraBlockState) SetBlockRequestsHash(h types.Hash) {
+	s.blockRequestsHash, s.blockRequestsHashSet = h, true
+}
+
+// BlockRequestsHash returns what SetBlockRequestsHash recorded, if anything.
+func (s *IntraBlockState) BlockRequestsHash() (types.Hash, bool) {
+	return s.blockRequestsHash, s.blockRequestsHashSet
+}
+
 // computeRootViaComputer collects dirty accounts/storage and delegates
 // to the pluggable RootComputer. If the computer supports LtHash
 // (LtHashRootComputer interface), original state is also collected for
@@ -2018,12 +2051,16 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 					slots[key] = new(uint256.Int) // zero = deleted
 				}
 				// captureWipedSlots scanned the reader's storage at
-				// selfdestruct time. On a real-writer-per-tx path
-				// (replay-v2), a slot an earlier tx in THIS block already
+				// selfdestruct time. On a path that writes each transaction
+				// through to the reader's tables (replay-v2 did, before it
+				// finalized with a no-op writer and wrote the block with
+				// CommitBlock), a slot an earlier tx in THIS block already
 				// zeroed was deleted from the reader before the capture ran,
 				// so it is missing here — union dirtyStorage's zeroed keys so
 				// the RootComputer still emits their delete op (over-deleting
-				// an absent key is a no-op).
+				// an absent key is a no-op). Such a path also breaks the
+				// profile-1 pre-block reads (preBlockStorage): every caller
+				// must keep the reader at the start of the block.
 				var unioned []types.Hash
 				if obj != nil {
 					for _, key := range obj.dirtyKeys {
@@ -2083,9 +2120,10 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 		// a zero-value transfer to an account not yet loaded: the balanceInc
 		// path dirties it for any amount), which re-appends an unchanged QMDB
 		// leaf and moves the positional root; the parallel commit already
-		// skips a zero CoinbaseDelta and writes only what changed. The system
-		// address is not subject to it: the Prague system calls write it as a
-		// live empty account on every block, and n42-rs does the same.
+		// skips a zero CoinbaseDelta and writes only what changed. Outside
+		// Standard Profile 1 the system address is not subject to it: the
+		// Prague system calls write it as a live empty account on every
+		// block, and n42-rs does the same. On Profile 1 it is (D3).
 		if s.skipUnchanged && s.unchangedThisBlock(addr, obj) {
 			continue
 		}
@@ -2229,7 +2267,8 @@ func (s *IntraBlockState) SetBeforeRootHook(fn func()) {
 // whose starting value was never captured is kept: it was first stored to in
 // the transaction that created its contract (GetCommittedState answers zero
 // for it without a read), and where it ends at zero its write is the delete
-// of a leaf that is not there.
+// of a leaf that is not there. On Profile 1 such a slot's pre-block value is
+// read instead (standard D5: equal => no write).
 func (s *IntraBlockState) rootStorageKeys(obj *stateObject) []types.Hash {
 	if !s.storageNetChange {
 		return obj.dirtyKeys
@@ -2240,11 +2279,30 @@ func (s *IntraBlockState) rootStorageKeys(obj *stateObject) []types.Hash {
 		// not what the tree holds. A slot set and reset to zero must still be
 		// written as a delete; the wipe capture cannot be relied on to list it
 		// (a reader that cannot enumerate storage captures nothing).
-		return obj.dirtyKeys
+		if !s.profile1 {
+			return obj.dirtyKeys
+		}
+		// Profile 1 (D5): compare each slot with the value the state held
+		// at the start of the block, read from the reader. A slot the wipe
+		// capture seeds as a delete keeps its op, which overwrites the seed.
+		seeded := s.activeWipedSlots(obj.address)
+		return filterKeys(obj.dirtyKeys, func(key types.Hash) bool {
+			if _, ok := seeded[key]; ok {
+				return true
+			}
+			pre, ok := s.preBlockStorage(obj, key)
+			return !ok || obj.dirtyValue(key) != pre
+		})
 	}
 	var keys []types.Hash
 	for i, key := range obj.dirtyKeys {
 		origin, ok := obj.blockOrigin(key)
+		if !ok && s.profile1 {
+			// Standard D5 compares every slot with its pre-block value: one
+			// never captured (first stored in the transaction that created
+			// its contract) is read here rather than kept unconditionally.
+			origin, ok = s.preBlockStorage(obj, key)
+		}
 		if ok && obj.dirtyValue(key) == origin {
 			if keys == nil {
 				keys = append(make([]types.Hash, 0, len(obj.dirtyKeys)), obj.dirtyKeys[:i]...)
@@ -2261,13 +2319,57 @@ func (s *IntraBlockState) rootStorageKeys(obj *stateObject) []types.Hash {
 	return keys
 }
 
+// filterKeys returns the keys keep accepts, reusing keys itself when keep
+// accepts all of them.
+func filterKeys(keys []types.Hash, keep func(types.Hash) bool) []types.Hash {
+	var out []types.Hash
+	for i, key := range keys {
+		if !keep(key) {
+			if out == nil {
+				out = append(make([]types.Hash, 0, len(keys)), keys[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, key)
+		}
+	}
+	if out == nil {
+		return keys
+	}
+	return out
+}
+
+// preBlockStorage reads a slot's value at the start of the block from the
+// state reader, for a slot whose starting value was never captured. ok is
+// false (the slot is then kept) when the read fails; the error is recorded
+// on the object.
+func (s *IntraBlockState) preBlockStorage(obj *stateObject, key types.Hash) (uint256.Int, bool) {
+	var v uint256.Int
+	var (
+		enc []byte
+		err error
+	)
+	if s.snap != nil && !s.snap.CanWrite() {
+		enc, err = s.snap.ReadAccountStorage(obj.address, &key)
+	} else {
+		enc, err = s.stateReader.ReadAccountStorage(obj.address, &key)
+	}
+	if err != nil {
+		obj.setError(err)
+		return v, false
+	}
+	v.SetBytes(enc)
+	return v, true
+}
+
 // unchangedThisBlock reports whether a live object ends the block as it was
 // read at its start: not created or recreated, no code or storage written,
 // no wiped storage, and the same nonce, balance and code hash as its
 // original (a zero code hash read as the empty-code hash, as newObject
 // normalises the live copy).
 func (s *IntraBlockState) unchangedThisBlock(addr types.Address, obj *stateObject) bool {
-	if addr == SystemAddress || obj.created || obj.dirtyCode || len(s.rootStorageKeys(obj)) != 0 || len(s.activeWipedSlots(addr)) != 0 {
+	if (addr == SystemAddress && !s.profile1) || obj.created || obj.dirtyCode || len(s.rootStorageKeys(obj)) != 0 || len(s.activeWipedSlots(addr)) != 0 {
 		return false
 	}
 	if !obj.original.Initialised {

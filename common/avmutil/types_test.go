@@ -536,3 +536,22 @@ func TestHash_Format(t *testing.T) {
 		})
 	}
 }
+
+// BytesToHash and its wrappers copy their input; only Sha3BytesToHash hashes.
+func TestBytesToHashCopies(t *testing.T) {
+	var want Hash
+	want[30], want[31] = 0x30, 0x39
+	for name, got := range map[string]Hash{
+		"BytesToHash":  BytesToHash([]byte{0x30, 0x39}),
+		"HexToHash":    HexToHash("0x3039"),
+		"BigToHash":    BigToHash(big.NewInt(0x3039)),
+		"StringToHash": StringToHash("3039"),
+	} {
+		if got != want {
+			t.Errorf("%s = %x, want %x", name, got, want)
+		}
+	}
+	if Sha3BytesToHash([]byte{0x30, 0x39}) == want {
+		t.Error("Sha3BytesToHash did not hash")
+	}
+}

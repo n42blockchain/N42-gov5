@@ -23,9 +23,11 @@
 package v2
 
 import (
-	"github.com/n42blockchain/N42/log"
 	"reflect"
 	"sync"
+
+	"github.com/n42blockchain/N42/lib/metrics"
+	"github.com/n42blockchain/N42/log"
 )
 
 var GlobalEvent Event
@@ -45,6 +47,12 @@ func (e *Event) init() {
 }
 
 func (e *Event) initKey(key string) {
+	e.feedsLock.RLock()
+	_, ok := e.feeds[key]
+	e.feedsLock.RUnlock()
+	if ok {
+		return
+	}
 	e.feedsLock.Lock()
 	defer e.feedsLock.Unlock()
 	if _, ok := e.feeds[key]; !ok {
@@ -75,18 +83,53 @@ func (e *Event) Send(value interface{}) int {
 	key := reflect.TypeOf(value).String()
 	e.initKey(key)
 
-	nsent := 0
-
+	// The feed delivers outside feedsLock: Feed.Send blocks until every
+	// subscriber has taken the value, and holding the lock meanwhile let one
+	// subscriber that stopped reading stall every other Send and Subscribe
+	// of every event type (initKey's write lock queued behind the read lock,
+	// and every later read lock queued behind it).
 	e.feedsLock.RLock()
-	defer e.feedsLock.RUnlock()
+	feed, scope := e.feeds[key], e.feedsScope[key]
+	e.feedsLock.RUnlock()
 
 	log.Trace("GlobalEvent Send", "key", key)
-	if e.feedsScope[key].Count() == 0 {
-		return nsent
+	if scope == nil || feed == nil || scope.Count() == 0 {
+		return 0
 	}
-	nsent = e.feeds[key].Send(value)
+	return feed.Send(value)
+}
 
-	return nsent
+// TrySend publishes value like Send but never blocks on a subscriber; see
+// Feed.TrySend for the per-subscriber semantics (deliver, else evict the
+// oldest queued value and deliver, else drop). It returns the number of
+// subscribers the value reached and the number it was dropped for. Drops and
+// evictions are counted per event type in event_trysend_dropped_total and
+// event_trysend_evicted_total.
+//
+// Use it on the consensus, commit and build paths only for event types whose
+// subscribers are head-idempotent (they need the newest value, not every
+// value) and subscribe with a buffered channel.
+func (e *Event) TrySend(value interface{}) (nsent, ndropped int) {
+	e.once.Do(e.init)
+
+	key := reflect.TypeOf(value).String()
+	e.initKey(key)
+
+	e.feedsLock.RLock()
+	feed, scope := e.feeds[key], e.feedsScope[key]
+	e.feedsLock.RUnlock()
+
+	if scope == nil || feed == nil || scope.Count() == 0 {
+		return 0, 0
+	}
+	nsent, ndropped, nevicted := feed.TrySend(value)
+	if ndropped > 0 {
+		metrics.GetOrCreateCounter(`event_trysend_dropped_total{type="` + key + `"}`).AddInt(ndropped)
+	}
+	if nevicted > 0 {
+		metrics.GetOrCreateCounter(`event_trysend_evicted_total{type="` + key + `"}`).AddInt(nevicted)
+	}
+	return nsent, ndropped
 }
 
 // HasSubscribers reports whether any channel is currently subscribed for

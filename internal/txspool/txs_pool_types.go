@@ -86,6 +86,18 @@ var (
 	ErrOutOfOrderTxFromDelegated = errors.New("origin account that has gapped nonce cannot be delegated")
 	ErrSetCodeTxCreate           = errors.New("setcode transaction cannot be used to create contract")
 	ErrSetCodeTxNoAuth           = errors.New("setcode transaction with no authorization list")
+	// ErrSelfSponsoredSetCode: on Profile 1 the deferred includability check
+	// (authority_is_sender) refuses any block holding a SetCode tx whose
+	// authority is also a sender in the block, its own sender included, so
+	// such a tx could never be included and would sit pending forever.
+	ErrSelfSponsoredSetCode = errors.New("self-sponsored authorization is not includable on Profile 1")
+
+	// ErrProfile1UnprotectedLegacy is the pool's refusal of a legacy
+	// transaction without a chain id on Profile 1 (round 7 item 7).
+	ErrProfile1UnprotectedLegacy = errors.New("legacy transaction without chain id is not includable on Profile 1")
+	// ErrProfile1SenderCode is the pool's refusal of a sender that has code
+	// or an EIP-7702 delegation in the pool's state on Profile 1 (item 8).
+	ErrProfile1SenderCode = errors.New("sender with code or delegation is not includable on Profile 1")
 
 	pendingGauge = prometheus.GetOrCreateCounter("txpool_pending", true)
 	queuedGauge  = prometheus.GetOrCreateCounter("txpool_queued", true)
@@ -244,13 +256,16 @@ type TxsPool struct {
 	eip2718  bool
 	eip1559  bool
 
-	locals   *accountSet
-	pending  map[types.Address]*txsList
-	queue    map[types.Address]*txsList
-	beats    map[types.Address]time.Time
-	all      *txLookup
-	priced   *txPricedList
-	gasPrice *uint256.Int
+	locals  *accountSet
+	pending map[types.Address]*txsList
+	queue   map[types.Address]*txsList
+	// codeSwept is set once the Profile 1 full sweep for pooled senders
+	// with code has run (first reset); later resets check only authorities.
+	codeSwept bool
+	beats     map[types.Address]time.Time
+	all       *txLookup
+	priced    *txPricedList
+	gasPrice  *uint256.Int
 
 	// Channels for scheduling.
 	reqResetCh     chan *txspoolResetRequest

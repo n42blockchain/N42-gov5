@@ -112,7 +112,7 @@ func (bc *BlockChain) WriteBlockWithState(blk block.IBlock, receipts []*block.Re
 	if !ok {
 		return errors.New("WriteBlockWithState: ibs must be *state.IntraBlockState")
 	}
-	_, err := bc.writeBlockWithState(blk, receipts, stateDB, nopay)
+	_, err := bc.writeBlockWithState(blk, receipts, stateDB, nopay, nil)
 	if err != nil && bc.qmdbEnabled {
 		// The leader path replays the sealed dirty set onto the LIVE tree
 		// inside writeBlockWithState; a failure after that replay (e.g. the
@@ -186,11 +186,50 @@ var blockWritePhasesHook func(number uint64, ph blockWritePhases)
 // decides whether a reorg is needed. Returns the resulting WriteStatus.
 // Callers hold bc.lock; a write the ordered writer has in flight is joined
 // first (lag_writer.go).
-func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int) (status WriteStatus, retErr error) {
+//
+// blockGas, when known, is the header gas figure execution returned
+// (HeaderGasUsed); under deferred execution it is stored with the block's
+// result.
+func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64) (status WriteStatus, retErr error) {
 	if err := bc.joinLagWrite(); err != nil {
 		return NonStatTy, err
 	}
-	return bc.writeBlockWithStateOpt(blk, receipts, ibs, nopay, nil)
+	return bc.writeBlockWithStateOpt(blk, receipts, ibs, nopay, blockGas, nil, nil)
+}
+
+// pipeWrite is what a range catch-up pipeline's hand-off captured for one
+// block's write on the importing goroutine, while the live QMDB tree was
+// exactly at the block: the tree's flush rows, the undo record and the
+// block's executed result. The writer goroutine replays them instead of
+// touching the tree, and leaves CommitFlushed / EvictFlushed / TakeUndo to
+// the join on the importing goroutine (catchup_pipeline.go).
+type pipeWrite struct {
+	flush  qmdbFlushRows
+	undo   *qmdb.BlockUndo
+	result rawdb.ExecutedResult
+	// beforeCommit, when set, runs at the end of the write transaction
+	// (tests: a failed write rolls back every row of the block).
+	beforeCommit func(number uint64) error
+	// tx, when set, is a batch transaction several blocks are written into
+	// (2b); the batch commits it. The block is then neither added to the
+	// block cache nor its total difficulty to the td cache here: both make
+	// a block look stored, so the batch adds them after its commit (td).
+	tx kv.RwTx
+	td *uint256.Int
+}
+
+// qmdbWriteGetterForTest, when set, wraps the getter the live QMDB tree reads
+// through during a non-pipelined block write. Tests only.
+var qmdbWriteGetterForTest func(qmdb.Getter) qmdb.Getter
+
+// writeBlockWithStateMode is writeBlockWithState; with pw set it is a range
+// catch-up pipeline's write (see pipeWrite), whose call joined the ordered
+// writer before it started.
+func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64, pw *pipeWrite) (status WriteStatus, retErr error) {
+	if pw == nil {
+		return bc.writeBlockWithState(blk, receipts, ibs, nopay, blockGas)
+	}
+	return bc.writeBlockWithStateOpt(blk, receipts, ibs, nopay, blockGas, nil, pw)
 }
 
 // writeBlockWithStateJob is the ordered writer's write of j (its own
@@ -198,17 +237,23 @@ func (bc *BlockChain) writeBlockWithState(blk block.IBlock, receipts []*block.Re
 // captured at the hand-off and no tree bookkeeping after the commit (the
 // joiner does it).
 func (bc *BlockChain) writeBlockWithStateJob(j *lagWriteJob) (WriteStatus, error) {
-	return bc.writeBlockWithStateOpt(j.blk, j.receipts, j.ibs, j.nopay, j)
+	return bc.writeBlockWithStateOpt(j.blk, j.receipts, j.ibs, j.nopay, &j.blockGas, j, nil)
 }
 
-func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, job *lagWriteJob) (status WriteStatus, retErr error) {
+// writeBlockWithStateOpt writes one block. job (the ordered writer) and pw
+// (the range catch-up pipeline) are exclusive; both carry what the live QMDB
+// tree would answer, so with either set the tree is not touched.
+func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block.Receipt, ibs *state.IntraBlockState, nopay map[types.Address]*uint256.Int, blockGas *uint64, job *lagWriteJob, pw *pipeWrite) (status WriteStatus, retErr error) {
 	// The receipts future of this block: the import's, or the one the hand-off
 	// took with it.
 	var future *receiptsResultFuture
 	writeCtx := bc.ctx
-	if job == nil {
+	switch {
+	case pw != nil:
+		// The pipeline computed the block's result at its hand-off.
+	case job == nil:
 		future = bc.receiptsFuture
-	} else {
+	default:
 		future = job.future
 		// A handed-off write finishes even when shutdown cancels bc.ctx.
 		writeCtx = bc.headWriteContext()
@@ -230,8 +275,9 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		tracing.Int64Attr("block.tx_count", int64(len(blk.Body().Transactions()))),
 		tracing.Int64Attr("block.receipt_count", int64(len(receipts))),
 	)
+	inBatch := pw != nil && pw.tx != nil
 	defer func() {
-		if retErr == nil && bc.blockCache != nil {
+		if retErr == nil && bc.blockCache != nil && !inBatch {
 			// Commit-to-canonical of this block runs two views later and looks
 			// in the block cache first; nothing added the imported (or sealed)
 			// instance, so every commit decoded 163k transactions from MDBX
@@ -256,7 +302,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 
 	var externTd *uint256.Int
 	isolatedQMDBSeal := false
-	if job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+	if job == nil && pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
 		if rc := ibs.GetRootComputer(); rc != nil && rc != state.RootComputer(bc.qmdbRootComputer) {
 			isolatedQMDBSeal = true
 		}
@@ -294,11 +340,14 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		dChgTruncate time.Duration
 		dChgSets     time.Duration
 		dChgHistory  time.Duration
-		dRoot2       time.Duration
-		dQMDBFlush   time.Duration
-		dQMDBMeta    time.Duration
-		dSnapshot    time.Duration
-		dPost        time.Duration
+		// histStaged: this block's changesets went to ChangeSetStaged
+		// (deferred catch-up history).
+		histStaged bool
+		dRoot2     time.Duration
+		dQMDBFlush time.Duration
+		dQMDBMeta  time.Duration
+		dSnapshot  time.Duration
+		dPost      time.Duration
 		// The prepared state write (P11): its own run, off the transaction,
 		// and the write's wait for it (and the Log rows) before the
 		// transaction opened.
@@ -356,14 +405,6 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		}
 		return nil
 	}
-	waitLogs := func() error {
-		l, err := job.logs.wait()
-		if err != nil {
-			return fmt.Errorf("preparing the logs of block %d: %w", blockNumber.Uint64(), err)
-		}
-		preparedLogs = l
-		return nil
-	}
 	if job != nil {
 		job.mark(lwpPrepWait)
 		tWait := time.Now()
@@ -373,9 +414,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 			}
 		}
 		if job.logs != nil && len(receipts) > 0 && !txnEarly {
-			if err := waitLogs(); err != nil {
-				return NonStatTy, err
-			}
+			preparedLogs = job.logs.wait()
 		}
 		dPrepWait = time.Since(tWait)
 		job.mark(lwpBegin)
@@ -393,22 +432,37 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		writeTag = "blockWriteSync"
 	}
 	// The live QMDB tree's cold reader and leaf store still point at the
-	// import's read tx, which evmRecord rolled back before this write.
-	// FlushTo's dead-row reclaim may read leaf blobs and entry rows through
-	// them (a sealed twig whose blob this tree has not seen), and through a
-	// finished tx every read fails: the twig is taken for blob-less and its
-	// dead rows are kept, with a warning per twig per flush. Point both at
-	// THIS write tx for a write on the import goroutine (main a889f8893).
-	// The ordered writer (job != nil) never touches the tree: its rows were
-	// captured at the hand-off. Not detached afterwards: the tree keeps a
-	// finished tx exactly as it did before this change, and the next import
-	// re-points it.
-	liveQMDBWrite := job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil
-	if err := bc.ChainDB.Update(kv.WithRwTag(writeCtx, writeTag), func(tx kv.RwTx) error {
+	// execution read tx, which evmRecord rolled back (or detached) before this
+	// write. FlushTo's dead-row reclaim reads leaf blobs and entry rows through
+	// them, and through a finished tx every read fails: the reclaim then
+	// mistook each twig for blob-less, rebuilt it from nothing, and logged a
+	// rehydration root mismatch per dead slot (55.8 s of qflush on an 18k-tx
+	// block). Point both at THIS write tx for the whole write, and detach once
+	// it ends so nothing faults through it afterwards. A captured write (the
+	// ordered writer's, the catch-up pipeline's) runs on the writer goroutine
+	// and never touches the tree: its rows were captured at the hand-off,
+	// through the hand-off's own read tx.
+	liveQMDBWrite := job == nil && pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil
+	if liveQMDBWrite {
+		// Panic path: a panic inside the write (or in the post-commit
+		// bookkeeping) skips the explicit detaches below and would leave the
+		// tree reading through a finished tx. The success path still
+		// detaches explicitly, AFTER EvictFlushed, which needs a reader set.
+		defer bc.qmdbRootComputer.SetCold(nil)
+	}
+	update := bc.ChainDB.Update
+	if inBatch {
+		update = func(_ context.Context, f func(kv.RwTx) error) error { return f(pw.tx) }
+	}
+	if err := update(kv.WithRwTag(writeCtx, writeTag), func(tx kv.RwTx) error {
 		tClosureStart = time.Now()
 		job.mark(lwpBody)
 		if liveQMDBWrite {
-			bc.qmdbRootComputer.SetCold(tx)
+			var g qmdb.Getter = tx
+			if qmdbWriteGetterForTest != nil {
+				g = qmdbWriteGetterForTest(g)
+			}
+			bc.qmdbRootComputer.SetCold(g)
 		}
 		if d, ok := tx.(interface {
 			RwBeginBehind() (time.Duration, string)
@@ -464,25 +518,18 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		}
 		log.Trace("writeTd:", "number", blockNumber.Uint64(), "hash", blk.Hash(), "td", externTd.Uint64())
 
-		writeReceipts := func() error {
+		writeReceiptRows := func() error {
 			if len(receipts) == 0 {
 				return nil
 			}
 			if txnEarly && job.logs != nil {
-				if err := waitLogs(); err != nil {
-					return err
-				}
+				preparedLogs = job.logs.wait()
 			}
 			{
 				tPhase = time.Now()
 				encoded := future.encodedFor(blk.Hash(), receipts)
 				logs := preparedLogs
-				if logs != nil {
-					err = rawdb.AppendReceiptsPrepared(tx, blockNumber.Uint64(), receipts, encoded, logs)
-				} else {
-					err = rawdb.AppendReceiptsEncoded(tx, blockNumber.Uint64(), receipts, encoded)
-				}
-				if err != nil {
+				if err := rawdb.AppendReceiptsEncoded(tx, blockNumber.Uint64(), receipts, encoded); err != nil {
 					log.Errorf("rawdb.AppendReceipts failed err= %v", err)
 					return err
 				}
@@ -496,6 +543,19 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 					return err
 				}
 				dReceipts = time.Since(tPhase)
+			}
+			return nil
+		}
+		writeReceipts := func() error {
+			if err := writeReceiptRows(); err != nil {
+				return err
+			}
+			// This path keeps the log index for every block it writes (a block
+			// without receipts has nothing to index), so the first block written
+			// here starts the index coverage: 1 on a genesis-started chain, P+1
+			// on a snapshot-installed node. Set once, see MarkLogIndexedFrom.
+			if err := rawdb.MarkLogIndexedFrom(tx, blockNumber.Uint64()); err != nil {
+				return fmt.Errorf("mark log index coverage at block %d: %w", blockNumber.Uint64(), err)
 			}
 			return nil
 		}
@@ -591,9 +651,23 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 				if err := changeset.Truncate(tx, blockNumber.Uint64()); err != nil {
 					return fmt.Errorf("truncating stale changesets for block %d failed: %w", blockNumber.Uint64(), err)
 				}
+				if err := changeset.TruncateStaged(tx, blockNumber.Uint64()); err != nil {
+					return fmt.Errorf("truncating stale staged changesets for block %d failed: %w", blockNumber.Uint64(), err)
+				}
 				dChgTruncate = time.Since(tSub)
 				tSub = time.Now()
-				if prepared != nil {
+				// Range catch-up with deferred history: one staged row instead of
+				// the DupSort changeset rows and the index update. Node-local; the
+				// background backfill restores both (see changeset.staged.go). A
+				// prepared write (the ordered writer) has its rows encoded
+				// already and is never staged.
+				csw := plainWriter.ChangeSetWriter()
+				histStaged = prepared == nil && csw != nil && bc.catchUpHistoryDeferred()
+				if histStaged {
+					if err := csw.WriteStagedChangeSets(); err != nil {
+						return fmt.Errorf("staging changesets for block %d failed: %w", blockNumber.Uint64(), err)
+					}
+				} else if prepared != nil {
 					err = prepared.WriteChangeSets(tx, stateWriter)
 				} else {
 					err = stateWriter.WriteChangeSets()
@@ -603,7 +677,24 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 				}
 				dChgSets = time.Since(tSub)
 				tSub = time.Now()
-				if prepared != nil {
+				// The index is built in block order: once a block's index update
+				// is deferred, every later one is too until the backfill clears
+				// the lag marker (only when the index is maintained inline here).
+				lagging := false
+				if !state.HistoryIndexDisabled() && !state.HistoryIndexDeferred() {
+					lagging = histStaged
+					if !lagging {
+						_, lagging, err = changeset.ReadHistoryLag(tx)
+						if err != nil {
+							return fmt.Errorf("reading history lag for block %d failed: %w", blockNumber.Uint64(), err)
+						}
+					}
+				}
+				if lagging {
+					if err := changeset.ExtendHistoryLag(tx, blockNumber.Uint64()); err != nil {
+						return fmt.Errorf("recording deferred history for block %d failed: %w", blockNumber.Uint64(), err)
+					}
+				} else if prepared != nil {
 					err = prepared.WriteHistory(stateWriter)
 				} else {
 					err = stateWriter.WriteHistory()
@@ -767,6 +858,12 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 					if err := job.flush.replay(tx); err != nil {
 						return fmt.Errorf("writing QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
 					}
+				} else if pw != nil {
+					// The rows FlushTo produced at the hand-off, when the tree was
+					// exactly at this block.
+					if err := pw.flush.replay(tx); err != nil {
+						return fmt.Errorf("writing captured QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
+					}
 				} else if _, err := bc.qmdbRootComputer.FlushTo(tx); err != nil {
 					return fmt.Errorf("flushing QMDB entries for block %d failed: %w", blockNumber.Uint64(), err)
 				}
@@ -785,6 +882,8 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 				var undo *qmdb.BlockUndo
 				if job != nil {
 					undo = job.undo
+				} else if pw != nil {
+					undo = pw.undo
 				} else if undo = bc.qmdbRootComputer.LastUndo(); undo == nil {
 					undo = &qmdb.BlockUndo{PrevNextSlot: bc.qmdbRootComputer.Tree().NextSlot()}
 				}
@@ -822,27 +921,22 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 					return fmt.Errorf("writing QMDB applied marker for block %d failed: %w", blockNumber.Uint64(), err)
 				}
 				if hdr, ok := blk.Header().(*block.Header); ok && bc.chainConfig != nil && bc.chainConfig.IsDeferredExecution(hdr.Time) {
-					var root types.Hash
-					var ok bool
-					if txnEarly {
-						// The state preparation may still own ibs: the root the
-						// hand-off read from it (the same value, read once).
-						root, ok = job.execRoot, job.execRootOK
-					} else {
-						root, ok = ibs.LastIntermediateRoot()
-					}
-					if !ok {
-						return fmt.Errorf("deferred execution: block %d has no computed root to store", blockNumber.Uint64())
-					}
-					// The leader's build already computed this block's result (the
-					// receipts root and bloom over every receipt): the same state and
-					// the same receipts. Take it when its root agrees; otherwise
-					// derive it here as a follower does.
-					result, hinted := bc.takeExecutedResultHint(blk.Hash())
-					if !hinted || result.Root != root {
-						var ok bool
-						if result, ok = future.resultFor(blk.Hash(), root, receipts); !ok {
-							result = ExecutedResultFor(bc.chainConfig, blockNumber.Uint64(), root, receipts)
+					var result rawdb.ExecutedResult
+					switch {
+					case pw != nil:
+						result = pw.result
+					case job != nil:
+						// The state preparation may still own ibs
+						// (N42_LAG_WRITE_TXN_EARLY): what the hand-off read
+						// from it.
+						var err error
+						if result, err = bc.executedResultFrom(blk, hdr, job.exec, receipts, blockGas, future); err != nil {
+							return err
+						}
+					default:
+						var err error
+						if result, err = bc.executedResultFrom(blk, hdr, executedStateOf(ibs), receipts, blockGas, future); err != nil {
+							return err
 						}
 					}
 					if err := rawdb.WriteExecutedResult(tx, blk.Hash(), result); err != nil {
@@ -1008,6 +1102,11 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 				}
 			}
 		}
+		if pw != nil && pw.beforeCommit != nil {
+			if err := pw.beforeCommit(blockNumber.Uint64()); err != nil {
+				return err
+			}
+		}
 		dInClosure = time.Since(tClosureStart)
 		job.mark(lwpCommit)
 		return nil
@@ -1015,13 +1114,19 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		if lagTx {
 			lagBGGate.exit()
 		}
-		if job == nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		if job == nil && pw == nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+			// A captured write leaves the tree to its join (the importing
+			// goroutine), which reloads it from the store.
+			//
 			// The tx rolled back: discard the staged flush cursor and re-queue
 			// the staged dead-row reclaims. lastUndo is intentionally KEPT —
 			// the peel (revertUncommittedQMDBAppends / the next import's
 			// dangling-candidate peel) needs it to strip this block's appends
 			// off the in-memory tree.
 			bc.qmdbRootComputer.AbortFlushed()
+		}
+		if liveQMDBWrite {
+			bc.qmdbRootComputer.SetCold(nil) // the write tx is gone
 		}
 		// CommitBlock ran through a CachedStateWriter that eagerly populated
 		// the shared read-through cache with this block's post-state. The tx
@@ -1037,7 +1142,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 	// isolates the aggregate commit path from everything the closure did.
 	dUpdate := time.Since(tUpdateStart)
 	job.mark(lwpPost)
-	if commitDupFast && bc.blockCache != nil {
+	if commitDupFast && bc.blockCache != nil && !inBatch {
 		// A commit of this block may already be waiting for the writer just
 		// released: cache the instance now, not after the post-write work
 		// below (the deferred Add stays as the unconditional path).
@@ -1046,15 +1151,17 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 	if lagTx {
 		lagBGGate.exit()
 	}
-	if job == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+	if job == nil && pw == nil && ibs != nil && bc.qmdbEnabled && bc.qmdbRootComputer != nil {
+		// (A captured write's join does this on the importing goroutine.)
 		// The tx is durable: adopt the staged flush cursor, then evict the
 		// flushed window (its rows are now recoverable from cold) and consume
 		// the undo so a LATER failure can't peel this committed block's appends
 		// with a stale record.
 		tPhase = time.Now()
 		bc.qmdbRootComputer.CommitFlushed()
-		bc.qmdbRootComputer.EvictFlushed()
+		bc.qmdbRootComputer.EvictFlushed() // needs a cold reader set; reads nothing through it
 		bc.qmdbRootComputer.TakeUndo()
+		bc.qmdbRootComputer.SetCold(nil) // the write tx committed; the next block re-points
 		dPost = time.Since(tPhase)
 	}
 
@@ -1203,6 +1310,9 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		if nAccts > 0 || nSlots > 0 {
 			fields = append(fields, "accts", nAccts, "slots", nSlots)
 		}
+		if histStaged {
+			fields = append(fields, "histDeferred", true)
+		}
 		if fn := blockWritePhasesHook; fn != nil {
 			fn(blockNumber.Uint64(), blockWritePhases{
 				Begin: dBegin, Receipts: dReceipts, Block: dBlock, Evidence: dEvidence,
@@ -1226,7 +1336,9 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 		bc.jmtStoreRefresh()
 	}
 
-	if externTd != nil {
+	if inBatch {
+		pw.td = externTd
+	} else if externTd != nil {
 		bc.tdCache.Add(blk.Hash(), externTd)
 	}
 
@@ -1355,6 +1467,7 @@ func (bc *BlockChain) writeHeadBlock(tx kv.RwTx, blk block.IBlock) error {
 	}
 	bc.currentBlock.Store(concreteBlock)
 	headBlockGauge.Set(blockNumber.Uint64())
+	n42HeadNumberGauge.Set(blockNumber.Uint64())
 	headGasUsedGauge.Set(concreteBlock.GasUsed())
 	headGasLimitGauge.Set(concreteBlock.GasLimit())
 	headTransactionsGauge.Set(uint64(len(concreteBlock.Transactions())))
@@ -1397,4 +1510,59 @@ func (bc *BlockChain) writeKnownBlock(tx kv.RwTx, blk block.IBlock) error {
 		}
 	}
 	return nil
+}
+
+// executedState is what an executed block's state answers for its deferred
+// result: the computed root and the EIP-7685 requests hash.
+type executedState struct {
+	root       types.Hash
+	rootOK     bool
+	requests   types.Hash
+	requestsOK bool
+}
+
+func executedStateOf(ibs *state.IntraBlockState) executedState {
+	var e executedState
+	e.root, e.rootOK = ibs.LastIntermediateRoot()
+	e.requests, e.requestsOK = ibs.BlockRequestsHash()
+	return e
+}
+
+// executedResultForWrite is the deferred-execution result stored with blk:
+// the root its execution computed on ibs, the receipts root and bloom of
+// receipts, its gas figure and requests hash -- or the leader's build hint
+// for the same block when its root agrees.
+func (bc *BlockChain) executedResultForWrite(blk block.IBlock, hdr *block.Header, ibs *state.IntraBlockState, receipts []*block.Receipt, blockGas *uint64) (rawdb.ExecutedResult, error) {
+	return bc.executedResultFrom(blk, hdr, executedStateOf(ibs), receipts, blockGas, nil)
+}
+
+// executedResultFrom is executedResultForWrite with the state's answers read
+// already, taking the receipts part from future when it is for this block
+// (nil derives it here).
+func (bc *BlockChain) executedResultFrom(blk block.IBlock, hdr *block.Header, own executedState, receipts []*block.Receipt, blockGas *uint64, future *receiptsResultFuture) (rawdb.ExecutedResult, error) {
+	number := hdr.Number.Uint64()
+	if !own.rootOK {
+		return rawdb.ExecutedResult{}, fmt.Errorf("deferred execution: block %d has no computed root to store", number)
+	}
+	// The leader's build already computed this block's result (the
+	// receipts root and bloom over every receipt): the same state and
+	// the same receipts. Take it when its root agrees; otherwise
+	// derive it here as a follower does.
+	result, hinted := bc.takeExecutedResultHint(blk.Hash())
+	if hinted && result.Root == own.root {
+		return result, nil
+	}
+	gasUsed, err := executedGasForWrite(bc.chainConfig, hdr, receipts, blockGas, result, hinted)
+	if err != nil {
+		return rawdb.ExecutedResult{}, err
+	}
+	requestsHash, err := executedRequestsHashForWrite(bc.chainConfig, hdr, own.requests, own.requestsOK, result, hinted)
+	if err != nil {
+		return rawdb.ExecutedResult{}, err
+	}
+	if r, ok := future.resultFor(blk.Hash(), own.root, receipts); ok {
+		r.GasUsed, r.RequestsHash = gasUsed, requestsHash
+		return r, nil
+	}
+	return ExecutedResultFor(bc.chainConfig, number, own.root, receipts, gasUsed, requestsHash), nil
 }

@@ -51,6 +51,21 @@ type P2PConfig struct {
 	DenyListCIDR        []string `json:"deny_list_cidr" yaml:"deny_list_cidr"`
 	MinSyncPeers        int      `json:"min_sync_peers" yaml:"min_sync_peers"`
 
+	// AllowPeers (--p2p.allow-peers) lists the operator's own relay and
+	// follower peer ids a Profile-1 validator may connect with, next to the
+	// consensus members (--consensus.member-peers) and the static peers
+	// (internal/p2p/allowlist.go). Ignored on other nodes.
+	AllowPeers []string `json:"allow_peers,omitempty" yaml:"allow_peers,omitempty"`
+
+	// IdentifyPrivate (default false) makes the node dial peers only at
+	// configured addresses (static peers, bootstrap nodes, relay node,
+	// admin_addPeer) and announce no listen addresses in identify. The libp2p
+	// peerstore keeps no address learned from identify, signed peer records,
+	// gossipsub peer exchange or discovery, so every redial goes to the
+	// configured address (e.g. a netfault proxy). See
+	// internal/p2p/identify_private.go for the full contract.
+	IdentifyPrivate bool `json:"identify_private" yaml:"identify_private"`
+
 	// GenesisHashOverride, when set to a 0x-prefixed 32-byte hex hash, forces the
 	// genesis hash used for the P2P fork digest and status handshake instead of the
 	// chain's configured (hardcoded) genesis hash. Use this to sync a deployed

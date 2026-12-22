@@ -51,7 +51,7 @@ func TestOwnBlockPrep(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "own block prep")
+			requireSameDumps(t, want, got, "own block prep")
 		})
 	}
 }

@@ -88,7 +88,9 @@ var (
 // =============================================================================
 
 var (
-	headBlockGauge        = prometheus.GetOrCreateCounter("chain_head_block", true)
+	headBlockGauge = prometheus.GetOrCreateCounter("chain_head_block", true)
+	// n42_head_number is the profile-1 J2 common metric: the canonical head block number.
+	n42HeadNumberGauge    = prometheus.GetOrCreateCounter("n42_head_number", true)
 	headGasUsedGauge      = prometheus.GetOrCreateCounter("chain_head_gas_used", true)
 	headGasLimitGauge     = prometheus.GetOrCreateCounter("chain_head_gas_limit", true)
 	headTransactionsGauge = prometheus.GetOrCreateCounter("chain_head_transactions", true)
@@ -157,6 +159,26 @@ type BlockChain struct {
 	badSiblingsMu sync.RWMutex
 	badSiblings   map[types.Hash]struct{}
 
+	// catchUpHistDefer counts range catch-up imports in flight that asked
+	// for deferred history (see DeferHistoryForCatchUp).
+	catchUpHistDefer      atomic.Int32
+	catchUpDeferHistoryOn atomic.Bool
+	catchUpHistDeferEnd   atomic.Int64 // unix nanos of the last deferral release
+
+	// commitSeq numbers CommitToCanonicalWith transactions in MDBX commit
+	// order (assigned inside the write transaction, under the writer lock).
+	// commitPublishMu guards commitPublished, the newest sequence whose
+	// block was published as currentBlock, so commits running on different
+	// goroutines publish their head in commit order: a slower, older commit
+	// can no longer overwrite a newer committed head in memory.
+	commitSeq       atomic.Uint64
+	commitPublishMu sync.Mutex
+	commitPublished uint64
+
+	// commitLogsWake wakes the commit-time log announcer (HotStuff only,
+	// see commit_logs.go); nil elsewhere.
+	commitLogsWake chan struct{}
+
 	chainConfig  *params.ChainConfig
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -208,6 +230,13 @@ type BlockChain struct {
 	// the consensus early-vote path so the vote round overlaps persistence.
 	executedHook func(hash, txHash, parentHash types.Hash, number uint64, extra []byte)
 
+	// unwoundHook, when set, receives the hashes of the applied blocks a
+	// branch-switch unwind reverted, after the unwind transaction committed.
+	// Wired to the consensus engine so its per-block import marks are
+	// dropped: a reverted block's state, receipts and applied marker are
+	// gone, and a re-proposal of it must wait for a new durable import.
+	unwoundHook func(hashes []types.Hash)
+
 	insertLock    chan struct{}
 	latestBlockCh chan block.IBlock
 	lock          sync.Mutex
@@ -256,6 +285,14 @@ type BlockChain struct {
 	qmdbHistoryReseed    bool
 	qmdbHistoryActive    atomic.Bool
 
+	// Range catch-up pipelining (catchup_pipeline.go): the switch
+	// (--sync.catchup-pipeline, default off), and the barrier a failed tree
+	// reload after a failed pipelined write leaves until a reload succeeds.
+	catchUpPipe          atomic.Bool
+	catchUpPipeReloadBad atomic.Bool
+	catchUpPipeBatch     atomic.Int32
+	catchUpCoalesce      atomic.Bool
+
 	// S11 diagnostics (N42_BUILD_STALL_DIAG=1 only; see docs/QS_BLOCK_TIME_BUDGET.md
 	// 6by). buildStallLockWaitNs accumulates the time AlignAppliedBranch and
 	// InsertChainAuthorized spend blocked on bc.lock -- the mutex both the
@@ -281,10 +318,22 @@ type BlockChain struct {
 
 	wg sync.WaitGroup
 
+	// futureAuth: future-queued hashes retried WITH branch-switch authority
+	// (future_authority.go). futureQueuePassive is set, under bc.lock, while
+	// a range catch-up import runs so the blocks it queues stay passive.
+	futureAuth futureAuthority
+	// futureGate: optional sync-mode hold on future-queue retries
+	// (SetFutureInsertGate, sync S5 Range handover).
+	futureGate futureInsertGate
+	// futureHook (AM42) is told about each block the future queue inserted,
+	// so the sync layer can notify consensus and run the profile-1 check.
+	futureHook         atomic.Pointer[func(block.IBlock)]
+	futureQueuePassive bool
+
 	procInterrupt int32
 	futureBlocks  *lru.Cache[types.Hash, *block.Block]
-	receiptCache  *lru.Cache[types.Hash, []*block.Receipt]
-	blockCache    *lru.Cache[types.Hash, *block.Block]
+	receiptCache  *receiptsCache
+	blockCache    *blockLRU
 	// executedHints: under deferred execution, the result the leader's build
 	// computed for a block it sealed, taken by that block's write
 	// (RememberExecutedResult / takeExecutedResultHint).

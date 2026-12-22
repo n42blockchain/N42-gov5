@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/proto/sync_pb"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
+	"github.com/n42blockchain/N42/common/secretfile"
 	"github.com/n42blockchain/N42/common/utils"
 )
 
@@ -116,7 +117,7 @@ func privKey(cfg *conf.P2PConfig) (*ecdsa.PrivateKey, error) {
 
 // privKeyFromFile reads a hex-encoded secp256k1 private key from the given path.
 func privKeyFromFile(path string) (*ecdsa.PrivateKey, error) {
-	src, err := os.ReadFile(path) // #nosec G304
+	src, err := secretfile.Read(path)
 	if err != nil {
 		log.Error("Error reading private key from file", "err", err)
 		return nil, err
@@ -127,7 +128,8 @@ func privKeyFromFile(path string) (*ecdsa.PrivateKey, error) {
 	src = bytes.TrimSpace(src)
 	dst := make([]byte, hex.DecodedLen(len(src)))
 	if _, err = hex.Decode(dst, src); err != nil {
-		return nil, errors.Wrap(err, "failed to decode hex string")
+		// Not wrapped: the decode error quotes the offending byte of the key.
+		return nil, errors.New("network key file is not hex")
 	}
 	unmarshalledKey, err := crypto.UnmarshalSecp256k1PrivateKey(dst)
 	if err != nil {

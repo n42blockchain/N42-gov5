@@ -182,7 +182,7 @@ func testLagPipelineHeapBounded(t *testing.T, pipelined bool) {
 		require.LessOrEqual(t, nAvail, 3, "imported blocks stay in the available-block cache")
 		t.Logf("block %2d: HeapInuse %7.1f MiB (%+7.1f MiB) avail %d blockCache %d receipts %d future %d headers %d witness %d store %d/%d MiB",
 			n, float64(inuse[n])/(1<<20), (float64(inuse[n])-float64(inuse[n-1]))/(1<<20), nAvail,
-			lc.bc.blockCache.Len(), lc.bc.receiptCache.Len(), lc.bc.futureBlocks.Len(), lc.bc.headerCache.Len(),
+			lc.bc.blockCache.Len(), lc.bc.receiptCache.lru.Len(), lc.bc.futureBlocks.Len(), lc.bc.headerCache.Len(),
 			lc.bc.witnessCache.Len(), st.Len(), st.Stats().Bytes>>20)
 	}
 	waitLag(blocks)

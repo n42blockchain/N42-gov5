@@ -493,12 +493,28 @@ func getBalanceAt(url string, a types.Address, tag string) (*big.Int, error) {
 	return nil, lastErr
 }
 
+// fundingGasLimit is the gas limit of a funding transfer. Under Profile 1
+// (EIP-8037) a transfer that creates its recipient owes new-account state
+// gas on top of the 21,000 intrinsic: 21,000 + 120 bytes x 1530 = 204,600.
+// A 21,000-gas funding transfer to a fresh sender runs out of gas and
+// delivers nothing. 250,000 covers it with margin; only the gas used is
+// charged, so the limit is harmless before Profile 1.
+const fundingGasLimit = 250_000
+
+// fundingLanded reports whether a sender's head balance cur shows its
+// funding landed: it has risen above pre, the balance before funding.
+func fundingLanded(pre, cur *big.Int) bool {
+	return pre != nil && cur != nil && cur.Cmp(pre) > 0
+}
+
 func fundingAmounts(senders, perTx int, gasPrice uint64) (*uint256.Int, *big.Int) {
 	perTransferGas := new(big.Int).Mul(big.NewInt(int64(txGas)), new(big.Int).SetUint64(gasPrice))
 	fundValBig := new(big.Int).Mul(big.NewInt(int64(perTx+10)), perTransferGas)
 	// Besides the value credited to every derived sender, the faucet pays gas
-	// for the funding transfer itself.
-	perSenderCost := new(big.Int).Add(new(big.Int).Set(fundValBig), perTransferGas)
+	// for the funding transfer itself, at worst its whole gas limit (the
+	// pool and the Profile-1 vote check both charge the limit).
+	fundingGas := new(big.Int).Mul(big.NewInt(fundingGasLimit), new(big.Int).SetUint64(gasPrice))
+	perSenderCost := new(big.Int).Add(new(big.Int).Set(fundValBig), fundingGas)
 	totalCost := new(big.Int).Mul(perSenderCost, big.NewInt(int64(senders)))
 	return new(uint256.Int).SetBytes(fundValBig.Bytes()), totalCost
 }
@@ -678,7 +694,7 @@ func main() {
 	ingestProtocol := flag.String("ingest-protocol", "gov5", "binary ingest wire protocol: gov5 or n42-rs; both send the same signed transfer workload")
 	chainID := flag.Int64("chainid", 94, "chain id")
 	gasPrice := flag.Uint64("gasprice", 1000000008, "gas price (wei)")
-	flag.Uint64Var(&txGas, "gaslimit", 21000, "gas limit of every transfer, funding and refund (21000 = legacy; Profile 1 / Glamsterdam charges more for a transfer that creates an account, W2 rules use 60000)")
+	flag.Uint64Var(&txGas, "gaslimit", 21000, "gas limit of every flood transfer and refund; funding transfers use a fixed 250000 (21000 = legacy; Profile 1 / Glamsterdam charges more for a transfer that creates an account, W2 rules use 60000)")
 	conc := flag.Int("conc", 48, "concurrent HTTP submitters")
 	rate := flag.Int("rate", 0, "submissions per second (0 = as fast as possible)")
 	targetDepth := flag.Int("target-depth", 0, "keep this many txs pending in the pool; each second top up only the shortfall (0 = off, requires the txpool RPC namespace)")
@@ -896,7 +912,7 @@ func main() {
 		fundVal, fundingCost := fundingAmounts(*senders, *perTx, *gasPrice)
 		if fundPrice > *gasPrice {
 			// The transfer itself is paid at the funding price.
-			extra := new(big.Int).Mul(big.NewInt(int64(txGas)), new(big.Int).SetUint64(fundPrice-*gasPrice))
+			extra := new(big.Int).Mul(big.NewInt(fundingGasLimit), new(big.Int).SetUint64(fundPrice-*gasPrice))
 			fundingCost.Add(fundingCost, extra.Mul(extra, big.NewInt(int64(*senders))))
 		}
 		fmt.Printf("funding %d senders (nonce %d..), value=%s wei each...\n", *senders, fn, fundVal.Dec())
@@ -914,6 +930,16 @@ func main() {
 			}
 		}
 		var lastFundHash string
+		// The last sender's balance before its funding: the funding has
+		// landed once the head balance rises above it (a re-run against
+		// already-funded senders must not read the old balance as landed).
+		var lastPre *big.Int
+		if !*skipFunding {
+			if lastPre, err = getBalanceAt(urls[0], addrs[*senders-1], "latest"); err != nil {
+				fmt.Fprintf(os.Stderr, "FATAL: last sender balance read failed: %v\n", err)
+				os.Exit(1)
+			}
+		}
 		// A "nonce too low" on the first funding transaction means the nonce
 		// read above was still stale (or another generator raced this one):
 		// re-read the fleet-wide nonce and start the batch over, up to three
@@ -922,7 +948,7 @@ func main() {
 		for attempt := 0; !*skipFunding && attempt < 3; attempt++ {
 			restart := false
 			for i := 0; i < *senders; i++ {
-				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, txGas, fundPrice, false)
+				raw := signAt(priv, from, addrs[i], fn+uint64(i), fundVal, fundingGasLimit, fundPrice, false)
 				r, err := rpcCall(urls[0], "eth_sendRawTransaction", []interface{}{raw})
 				if err != nil {
 					if i == 0 && strings.Contains(err.Error(), "nonce too low") && attempt < 2 {
@@ -945,7 +971,7 @@ func main() {
 				break
 			}
 		}
-		// Wait until the last sender is funded (balance > 0), and ABORT if it
+		// Wait until the last sender is funded (its balance rose), and ABORT if it
 		// never happens. The old loop timed out silently and fell through to
 		// the flood, which then offered millions of transactions from unfunded
 		// senders -- 8.88M rejections at 36k/s, wearing the shape of a node
@@ -958,12 +984,17 @@ func main() {
 		} else {
 			fmt.Println("waiting for funding to mine...")
 		}
+		// The senders spend only once their funding is in the head block or
+		// before it, so every spend lands in a LATER block than its funding:
+		// the Profile-1 vote check counts no credit from earlier in the same
+		// block. The faucet's nonces are consecutive, so the last funding
+		// landing means all of them have.
 		for w := 0; !funded && w < *fundTimeout/2; w++ {
 			time.Sleep(2 * time.Second)
 			r, _ := rpcCall(urls[0], "eth_getBalance", []interface{}{addrs[*senders-1].Hex(), "latest"})
 			var h string
 			json.Unmarshal(r, &h)
-			if hexToU64(h) > 0 {
+			if cur, err := hexToBig(h); err == nil && fundingLanded(lastPre, cur) {
 				fmt.Printf("funded after %ds (last sender balance=0x%s)\n", (w+1)*2, strings.TrimPrefix(h, "0x"))
 				funded = true
 				break

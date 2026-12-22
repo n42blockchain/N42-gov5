@@ -42,7 +42,7 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 	// failure or a nil notifier is silently ignored; the ordinary decode and
 	// deferredCheck below are completely unaffected either way.
 	blk, _, _, err := ReadChunkedBlockPeekHeader(stream, s.cfg.p2p, func(h *block.Header) {
-		if n := s.cfg.blockImportNotifier; n != nil && h.Number != nil && s.parentHeaderHere(h) {
+		if n := s.cfg.blockImportNotifier; n != nil && h.Number != nil && (!block.LagMode() || s.parentHeaderHere(h)) {
 			n.NotifyBlockHeaderKnown(h.Hash(), h.ParentHash, h.Number.Uint64())
 		}
 	}, lookup)
@@ -64,6 +64,7 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 		if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 			n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 		}
+		s.profile1CheckImported(blk)
 		return
 	}
 	s.handlePushedBlock(blk, DeferredCheckConcurrentOn())
@@ -79,6 +80,11 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 // S32's decodeChunkedBlockReusePool already established (lookup passed in,
 // not read from BlockDecodeReusePoolOn() internally).
 func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
+	if s.syncOwnsHeight(blk.Number64().Uint64()) {
+		// S5 Range: the sync importer owns this height (no check, no vote).
+		s.noteLiveSkip("push", blk.Number64().Uint64(), blk.Hash())
+		return
+	}
 	s.pushInflight.Store(blk.Hash(), struct{}{})
 	defer s.pushInflight.Delete(blk.Hash())
 	log.Info("block push: arrived", "number", blk.Number64().Uint64(), "txs", len(blk.Transactions()), "tMs", time.Now().UnixMilli())
@@ -148,7 +154,7 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 			log.Debug("block push: parent missing, queuing + fetching parent",
 				"number", blk.Number64().Uint64(), "parent", blk.ParentHash().Hex()[:12])
 			_ = s.cfg.chain.AddFutureBlock(blk)
-			s.FetchBlockByHash(blk.ParentHash())
+			s.fetchMissingParent(blk.ParentHash())
 			return
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {
@@ -167,14 +173,16 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
+	s.profile1CheckImported(blk)
 	s.retryDeferredChildren(blk.Hash())
 }
 
 // parentHeaderHere reports whether this node holds h's parent header
-// (stored or available). The header-only prepare vote needs it: a vote for
-// a block whose parent is missing here helps commit a block this node cannot
-// execute (round S132). Without it the vote waits for the deferred check,
-// which requires the parent too. A chain that cannot answer allows the vote.
+// (stored or available). Under a deferred depth above 1 (block.LagMode) the
+// header-only prepare vote needs it: a vote for a block whose parent is
+// missing here helps commit a block this node cannot execute (round S132).
+// Without it the vote waits for the deferred check, which requires the parent
+// too. A chain that cannot answer allows the vote.
 func (s *Service) parentHeaderHere(h *block.Header) bool {
 	hk, ok := s.cfg.chain.(interface {
 		HeaderKnownHere(types.Hash, uint64) bool
@@ -211,6 +219,12 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 	if !ok || s.cfg.blockImportNotifier == nil {
 		return
 	}
+	if s.syncOwnsHeight(blk.Number64().Uint64()) {
+		// S5 Range: a passing check could unlock a vote on a height this
+		// node has not imported; the sync importer owns it.
+		s.noteLiveSkip("deferred_check", blk.Number64().Uint64(), blk.Hash())
+		return
+	}
 	// S39 (docs/QS_BLOCK_TIME_BUDGET.md 6dr/6ds): brackets CheckDeferredBlock's
 	// own call. A block whose parent is not yet applied re-enters this
 	// function via retryDeferredChildren; the LATEST attempt's stamps are
@@ -228,6 +242,9 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 	}
 	if !checked {
 		return
+	}
+	if s.profile1Chain() && (err == nil || !retry) {
+		s.p1Verdicts.put(blk.Hash(), err == nil)
 	}
 	if err == nil {
 		log.Info("deferred check: block passes, vote may proceed before its import", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())

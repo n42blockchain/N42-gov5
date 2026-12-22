@@ -14,6 +14,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // N42_FINALIZE_FAST=1: the root walk's dirty-object loop
@@ -346,6 +347,6 @@ func (s *IntraBlockState) detachedCreditInto(addr types.Address, seeded *Account
 	if a.CodeHash == (types.Hash{}) {
 		a.CodeHash = emptyCodeHashH
 	}
-	a.Balance.Add(&a.Balance, &bi.increase)
+	u256.SatAdd(&a.Balance, &a.Balance, &bi.increase)
 	return bi
 }

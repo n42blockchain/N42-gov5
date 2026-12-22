@@ -103,8 +103,9 @@ type canonFoldReq struct {
 	// Filled by the write that folds it.
 	applied bool // rows written (false: a duplicate)
 	rewrote bool
-	indexed *block.Block
-	dropped bool // not on the write's lineage: forget it
+	indexed []*block.Block
+	seq     uint64 // commitSeq of the commit, taken in the transaction
+	dropped bool   // not on the write's lineage: forget it
 }
 
 // canonFoldState is the fold's coordination with the ordered writer.
@@ -139,7 +140,7 @@ func (bc *BlockChain) commitToCanonicalFold(hash types.Hash, inTx func(kv.RwTx) 
 		}
 	}
 	var dup bool
-	var lineageErr error
+	var lineageErr, conflictErr error
 	if err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
 		if blk == nil {
 			b, err := rawdb.ReadBlockByHash(tx, hash)
@@ -152,6 +153,15 @@ func (bc *BlockChain) commitToCanonicalFold(hash types.Hash, inTx func(kv.RwTx) 
 			return nil
 		}
 		number := blk.Number64().Uint64()
+		// The committed floor first, as in the transaction: a conflict must
+		// surface as one, never as an endless not-applied retry.
+		if skip, cerr := commitConflictsWithFloor(tx, hash, blk.ParentHash(), number); cerr != nil {
+			conflictErr = cerr
+			return nil
+		} else if skip {
+			dup = true
+			return nil
+		}
 		dup = bc.canonPureDuplicate(tx, hash, number)
 		if !dup {
 			lineageErr = requireAppliedCommitLineage(bc.ctx, tx, hash, number)
@@ -159,6 +169,9 @@ func (bc *BlockChain) commitToCanonicalFold(hash types.Hash, inTx func(kv.RwTx) 
 		return nil
 	}); err != nil {
 		return true, err
+	}
+	if conflictErr != nil {
+		return true, conflictErr
 	}
 	if blk == nil {
 		// Not stored. A block held for its lagged execution (available,
@@ -321,6 +334,15 @@ func (bc *BlockChain) canonFoldApply(tx kv.RwTx, r *canonFoldReq, j *lagWriteJob
 	}
 	r.blk = blk
 	number := blk.Number64().Uint64()
+	// The committed floor (commit_conflict.go), before anything else: a
+	// conflicting commit writes nothing here and is reported by its own
+	// transaction or its retry; a skipped one has nothing to write.
+	if skip, err := commitConflictsWithFloor(tx, r.hash, blk.ParentHash(), number); err != nil {
+		r.err, r.dropped = err, true
+		return nil
+	} else if skip {
+		return nil
+	}
 	if err := requireAppliedCommitLineage(bc.ctx, tx, r.hash, number); err != nil {
 		r.err = err
 		// At or below the write's height and not on its lineage: a sibling,
@@ -345,11 +367,9 @@ func (bc *BlockChain) canonFoldApply(tx kv.RwTx, r *canonFoldReq, j *lagWriteJob
 	}
 	// The walk to the canonical chain, read in full before anything is
 	// written (it only ever reads heights below the one it would write).
-	type canonRow struct {
-		n uint64
-		h types.Hash
-	}
-	var rows []canonRow
+	// walked and replaced are CommitToCanonicalWith's: ancestors this commit
+	// makes canonical, and the blocks it displaces.
+	var rows, walked, replaced []numHash
 	curNum, curHash, curParent := number, r.hash, blk.ParentHash()
 	for {
 		existing, rerr := rawdb.ReadCanonicalHash(tx, curNum)
@@ -358,7 +378,13 @@ func (bc *BlockChain) canonFoldApply(tx kv.RwTx, r *canonFoldReq, j *lagWriteJob
 			return nil
 		}
 		if existing != curHash {
-			rows = append(rows, canonRow{curNum, curHash})
+			rows = append(rows, numHash{curNum, curHash})
+			if curHash != r.hash && curNum > 0 {
+				walked = append(walked, numHash{curNum, curHash})
+			}
+			if existing != (types.Hash{}) && curNum > 0 {
+				replaced = append(replaced, numHash{curNum, existing})
+			}
 		}
 		if curNum == 0 {
 			break
@@ -390,7 +416,7 @@ func (bc *BlockChain) canonFoldApply(tx kv.RwTx, r *canonFoldReq, j *lagWriteJob
 		return err
 	}
 	for _, row := range rows {
-		if err := rawdb.WriteCanonicalHash(tx, row.h, row.n); err != nil {
+		if err := rawdb.WriteCanonicalHash(tx, row.hash, row.num); err != nil {
 			return err
 		}
 	}
@@ -408,11 +434,29 @@ func (bc *BlockChain) canonFoldApply(tx kv.RwTx, r *canonFoldReq, j *lagWriteJob
 	if err := rawdb.WriteHotStuffCommittedHead(tx, r.hash); err != nil {
 		return err
 	}
-	if bc.txIndexer == nil {
-		rawdb.WriteTxLookupEntries(tx, blk)
-	} else {
-		r.indexed = blk
+	if err := deleteDisplacedTxLookup(tx, replaced); err != nil {
+		return err
 	}
+	// Every block this commit made canonical is indexed, oldest first.
+	indexed := make([]*block.Block, 0, len(walked)+1)
+	for i := len(walked) - 1; i >= 0; i-- {
+		anc := bc.cachedOrReadBlock(tx, walked[i])
+		if anc == nil {
+			log.Warn("commit-to-canonical: walked ancestor has no local body, its transactions stay unindexed until repaired",
+				"number", walked[i].num, "hash", walked[i].hash)
+			continue
+		}
+		indexed = append(indexed, anc)
+	}
+	indexed = append(indexed, blk)
+	if bc.txIndexer == nil {
+		for _, b := range indexed {
+			rawdb.WriteTxLookupEntries(tx, b)
+		}
+	} else {
+		r.indexed = indexed
+	}
+	r.seq = bc.commitSeq.Add(1)
 	if r.inTx != nil {
 		if herr := r.inTx(tx); herr != nil {
 			log.Warn("commit-to-canonical: in-transaction hook failed", "number", number, "err", herr)
@@ -508,23 +552,25 @@ func (bc *BlockChain) canonFoldEffects(r *canonFoldReq) {
 	}
 	blk := r.blk
 	number := blk.Number64().Uint64()
-	// A newer head may already be published by a commit that ran its own
-	// transaction: never move the head back.
-	stale := false
-	if cur := bc.currentBlock.Load(); cur != nil && cur.Number64().Uint64() > number {
-		stale = true
-	}
+	// Published in commit order (commitPublishMu): a commit that ran its own
+	// transaction later may already have published a newer head.
+	bc.commitPublishMu.Lock()
+	stale := r.seq <= bc.commitPublished
 	if !stale {
+		bc.commitPublished = r.seq
 		bc.currentBlock.Store(blk)
+		n42HeadNumberGauge.Set(number)
 		bc.framesCommitted(blk)
 	}
+	bc.commitPublishMu.Unlock()
+	bc.queueCommitLogs()
 	if r.rewrote {
 		if cache := layered.ExtractCache(bc.ChainDB); cache != nil {
 			cache.Clear()
 		}
 	}
-	if r.indexed != nil {
-		bc.indexCommittedTxs(r.indexed)
+	for _, b := range r.indexed {
+		bc.indexCommittedTxs(b)
 	}
 	var waitedUs int64
 	if !r.queuedAt.IsZero() {
@@ -534,10 +580,12 @@ func (bc *BlockChain) canonFoldEffects(r *canonFoldReq) {
 		"foldWaitUs", waitedUs, "stale", stale,
 		"foldedWaited", cf.foldedWaited.Load(), "foldedDeferred", cf.foldedDeferred.Load(),
 		"refusedNoWriter", cf.refusedNoWriter.Load(), "dupNoWriter", cf.dupNoWriter.Load(), "ownTxn", cf.ownTxn.Load())
-	if !stale {
-		bc.notifyBlockCommitted(number)
-		event.GlobalEvent.Send(common.ChainHighestBlock{Block: *blk, Inserted: true})
+	bc.notifyBlockCommitted(number)
+	bc.commitPublishMu.Lock()
+	if r.seq == bc.commitPublished {
+		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *blk, Inserted: true})
 	}
+	bc.commitPublishMu.Unlock()
 }
 
 // indexCommittedTxs hands a committed block's transaction hashes to the

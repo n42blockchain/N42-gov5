@@ -140,7 +140,9 @@ func (g *GenesisBlock) ToBlock() (*block.Block, *state.IntraBlockState, error) {
 	if g == nil || g.GenesisConfig == nil || g.GenesisConfig.Config == nil {
 		return nil, nil, ErrGenesisNoConfig
 	}
-	_ = g.GenesisConfig.Alloc //nil-check
+	if err := validateGenesisAlloc(g.GenesisConfig.Alloc); err != nil {
+		return nil, nil, err
+	}
 
 	var root types.Hash
 	var statedb *state.IntraBlockState
@@ -302,7 +304,30 @@ func (g *GenesisBlock) ToBlock() (*block.Block, *state.IntraBlockState, error) {
 		}
 	}
 
+	if g.GenesisConfig.Config.IsProfile1() {
+		applyProfile1GenesisHeader(head)
+	}
+
 	return block.NewBlock(head, nil).(*block.Block), statedb, nil
+}
+
+// applyProfile1GenesisHeader stamps the Profile-1 header profile onto the
+// genesis header (mixed production standard v0.2.1): ommersHash exactly zero
+// (B3), requestsHash EIP-7685's hash of no requests, sha256("") (AM24; block 1
+// carries it too, later headers their parent's, AM25), element 22 left as the
+// empty-string gap (B12, O6) and element 24,
+// mobileRegistryRoot, present and zero (A6, B11).
+func applyProfile1GenesisHeader(head *block.Header) {
+	head.UncleHash = types.Hash{}
+	requests := emptyExecutionRequestsHash()
+	head.RequestsHash = &requests
+	head.BlockAccessListHash = nil
+	if head.SlotNumber == nil {
+		// B10: element 23 is the block number, 0 here (uint64Ptr leaves a
+		// zero slot nil; the RLP bytes are the same, the field is explicit).
+		head.SlotNumber = new(uint64)
+	}
+	head.MobileRegistryRoot = new(types.Hash)
 }
 
 func emptyExecutionRequestsHash() types.Hash {
@@ -350,6 +375,26 @@ func decodeGenesisBalance(input string) (*uint256.Int, error) {
 		return uint256.FromHex(normalizeGenesisHexQuantity(input))
 	}
 	return uint256.FromDecimal(input)
+}
+
+// validateGenesisAlloc rejects alloc entries with nonce 0, zero balance, empty
+// code and non-empty storage. Under EIP-161 genesis finalization such an
+// account is empty and gets dropped, while other clients (n42-rs) would still
+// write its storage leaves, so the genesis state roots would diverge.
+func validateGenesisAlloc(alloc conf.GenesisAlloc) error {
+	for address, account := range alloc {
+		if account.Nonce != 0 || len(account.Code) != 0 || len(account.Storage) == 0 {
+			continue
+		}
+		balance, err := decodeGenesisBalance(account.Balance)
+		if err != nil {
+			return fmt.Errorf("invalid balance for address %s: %w", address.Hex(), err)
+		}
+		if balance.IsZero() {
+			return fmt.Errorf("genesis alloc %s has storage but nonce 0, zero balance and empty code: the account is empty under EIP-161 and its storage would be dropped; set a nonce, balance or code", address.Hex())
+		}
+	}
+	return nil
 }
 
 func normalizeGenesisHexQuantity(input string) string {

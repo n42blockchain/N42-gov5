@@ -25,6 +25,7 @@ package conf
 import (
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const datadirDefaultKeyStore = "keystore"
@@ -40,6 +41,11 @@ type NodeConfig struct {
 	RPCMaxGasPrice uint64 `json:"rpc_max_gas_price" yaml:"rpc_max_gas_price"`
 	HTTPApi        string `json:"http_api" yaml:"http_api"`
 	HTTPCors       string `json:"http_cors" yaml:"http_cors"`
+
+	// RPCMaxFilters caps the polling filters (eth_newFilter,
+	// eth_newBlockFilter, eth_newPendingTransactionFilter) installed at
+	// once. Zero keeps the default of 10000.
+	RPCMaxFilters int `json:"rpc_max_filters,omitempty" yaml:"rpc_max_filters,omitempty"`
 
 	WS               bool   `json:"ws" yaml:"ws" `
 	WSHost           string `json:"ws_host" yaml:"ws_host" `
@@ -71,6 +77,11 @@ type NodeConfig struct {
 	// When enabled, blocks with >4 transactions are executed in parallel
 	// using optimistic concurrency with automatic conflict detection.
 	ParallelEVM bool `json:"parallel_evm" yaml:"parallel_evm"`
+
+	// TxLookupRepairOff skips the startup TxLookup repair (internal/node/
+	// txlookup_repair.go), which fills lookup rows canonical blocks are
+	// missing. Zero keeps it on. CLI: --txlookup.repair=false.
+	TxLookupRepairOff bool `json:"txlookup_repair_off" yaml:"txlookup_repair_off"`
 
 	// Prefetch enables state prefetching before block execution.
 	// Pre-loads sender, recipient, and access list state into cache.
@@ -117,6 +128,55 @@ type NodeConfig struct {
 	// are kept (recent-heights proofs, sibling-switch unwinds). 0 = default
 	// 256; values below 256 are raised to 256.
 	QMDBUndoWindow uint64 `json:"qmdb_undo_window,omitempty" yaml:"qmdb_undo_window,omitempty"`
+	// CatchUpPipeline overlaps each block's write with the next block's
+	// execution during anchor-gated range catch-up (QMDB chains; off by
+	// default; inert on every other import path).
+	CatchUpPipeline bool `json:"catchup_pipeline,omitempty" yaml:"catchup_pipeline,omitempty"`
+	// CatchUpPipelineBatch writes that many pipelined catch-up blocks in one
+	// transaction (1, the default, is one block per transaction). Only with
+	// CatchUpPipeline.
+	CatchUpPipelineBatch int `json:"catchup_pipeline_batch,omitempty" yaml:"catchup_pipeline_batch,omitempty"`
+	// CatchUpCoalesceCommit canonicalizes a pipelined catch-up batch with
+	// one commit (the newest block's header QC) instead of one per block.
+	// Only with CatchUpPipeline.
+	CatchUpCoalesceCommit bool `json:"catchup_coalesce_commit,omitempty" yaml:"catchup_coalesce_commit,omitempty"`
+
+	// SyncDeferHistory (--sync.defer-history): during an anchor-enforced range
+	// catch-up, stage each block's changesets in one row and skip the history
+	// index, then backfill both in the background once the node follows the
+	// head. Node-local (no consensus effect); historical state and snapshot
+	// serving are refused until the backfill completes. Default off.
+	SyncDeferHistory bool `json:"sync_defer_history,omitempty" yaml:"sync_defer_history,omitempty"`
+	// SyncHistoryBackfillRate (--sync.history-backfill-rate) caps the
+	// deferred-history backfill at this many blocks per second in each of its
+	// two phases (restore staged changesets, then index them), bounding the
+	// IO it adds to a production node. 0 = unthrottled (default).
+	SyncHistoryBackfillRate uint64 `json:"sync_history_backfill_rate,omitempty" yaml:"sync_history_backfill_rate,omitempty"`
+
+	// ConsensusVoteFloor is the AM43 rule 7 operator vote floor
+	// (--consensus.vote-floor): this validator key signed nothing above this
+	// view. It sets the HotStuff vote floor directly (no W0 collection) and
+	// never lowers a floor taken from an existing journal. nil = unset; zero
+	// is valid (the key never signed anything).
+	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
+
+	// ConsensusMemberPeers (--consensus.member-peers) lists the consensus
+	// member peer ids (bare ids or multiaddrs ending in /p2p/<id>, each
+	// optionally prefixed with the member's validator index, "3=<id>").
+	// Non-empty turns the consensus member gate on: direct-stream consensus
+	// input from any other peer is ignored before decode. On a Profile-1
+	// validator the ids are also on the connection allowlist. Empty
+	// (default) leaves both off.
+	ConsensusMemberPeers []string `json:"consensus_member_peers,omitempty" yaml:"consensus_member_peers,omitempty"`
+	// ConsensusPeerRate / ConsensusPeerBurst (--consensus.peer-rate,
+	// --consensus.peer-burst) are the gate's per-peer /hotstuff_direct
+	// message budget (msg/s, bucket depth); 0 = default (1024, 4096).
+	ConsensusPeerRate  float64 `json:"consensus_peer_rate,omitempty" yaml:"consensus_peer_rate,omitempty"`
+	ConsensusPeerBurst float64 `json:"consensus_peer_burst,omitempty" yaml:"consensus_peer_burst,omitempty"`
+	// ConsensusNonMemberDeny (--consensus.nonmember-deny) is how long a
+	// non-member cut off for flooding a direct stream is refused;
+	// 0 = default (2m).
+	ConsensusNonMemberDeny time.Duration `json:"consensus_nonmember_deny,omitempty" yaml:"consensus_nonmember_deny,omitempty"`
 
 	// ZKProving enables ZK proof generation and/or verification.
 	ZKProving bool `json:"zk_proving" yaml:"zk_proving"`

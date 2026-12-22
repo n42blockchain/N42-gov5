@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"testing"
@@ -121,13 +122,30 @@ func TestH2V4CrossClientFinalityProof(t *testing.T) {
 			View: view, BlockHash: blockHash, CommitQC: qc,
 		}},
 	}
-	if _, err := VerifyH2V4Decide(&envelope, vs); err != nil {
+	// The pinned fixture carries a non-zero changes_hash that a quorum signed.
+	// H2-v4 signs the Commit domain over the zero hash only, so the envelope
+	// is refused before its signature is checked (cross-client rule A); the
+	// wire bytes below stay pinned for the codec.
+	if _, err := VerifyH2V4Decide(&envelope, vs); !errors.Is(err, ErrH2V4ChangesHashNonZero) {
+		t.Fatalf("non-zero changes_hash Decide: err %v, want ErrH2V4ChangesHashNonZero", err)
+	}
+	zeroSigs := make([]blscommon.Signature, 3)
+	for i := range zeroSigs {
+		zeroSigs[i] = keys[i].Sign(H2V4CommitSigningMessage(identity, view, blockHash, types.Hash{}))
+	}
+	zero := H2V4Envelope{Identity: identity, Message: &ConsensusMsg{Type: MsgDecide, Payload: &Decide{
+		View: view, BlockHash: blockHash, CommitQC: QuorumCertificate{
+			View: view, BlockHash: blockHash, Signers: []bool{true, true, true, false},
+			AggregateSignature: bls.AggregateSignatures(zeroSigs).Marshal(),
+		},
+	}}}
+	if _, err := VerifyH2V4Decide(&zero, vs); err != nil {
 		t.Fatalf("valid H2-v4 Decide rejected: %v", err)
 	}
-	wrongDomain := envelope
-	wrongDomain.ChangesHash[0] ^= 1
-	if _, err := VerifyH2V4Decide(&wrongDomain, vs); err == nil {
-		t.Fatal("H2-v4 Decide accepted under wrong changes hash")
+	relayEdit := zero
+	relayEdit.ChangesHash[0] ^= 1
+	if _, err := VerifyH2V4Decide(&relayEdit, vs); !errors.Is(err, ErrH2V4ChangesHashNonZero) {
+		t.Fatalf("relay-edited changes_hash Decide: err %v, want ErrH2V4ChangesHashNonZero", err)
 	}
 
 	wire, err := EncodeH2V4Envelope(envelope)

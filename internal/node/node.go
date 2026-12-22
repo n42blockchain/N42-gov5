@@ -28,11 +28,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"math/big"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"math/big"
 	"net"
 	"os"
 	"path"
@@ -47,6 +47,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/gofrs/flock"
 	"github.com/holiman/uint256"
+	"github.com/libp2p/go-libp2p/core/peer"
 	pkgerrors "github.com/pkg/errors"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/zap"
@@ -112,8 +113,10 @@ import (
 	"github.com/n42blockchain/N42/internal/miner"
 	"github.com/n42blockchain/N42/internal/mobileverify"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/peerdas"
 	"github.com/n42blockchain/N42/internal/snapshot"
+	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/internal/stateless"
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/backfill"
@@ -121,6 +124,7 @@ import (
 	initialsync "github.com/n42blockchain/N42/internal/sync/initialsync"
 	"github.com/n42blockchain/N42/internal/sync/snapsync"
 	"github.com/n42blockchain/N42/internal/sync/torrentsync"
+	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/internal/tracers"
 	"github.com/n42blockchain/N42/internal/tracing"
 	"github.com/n42blockchain/N42/internal/txgen"
@@ -160,6 +164,10 @@ import (
 	"github.com/n42blockchain/N42/params"
 	"google.golang.org/grpc"
 )
+
+// The miner lets a restarted HotStuff leader re-send the block it is bound
+// to in its start view (AM42 item 1).
+var _ hotstuff.HeldBlockRepusher = (*miner.Miner)(nil)
 
 const datadirJWTKey = "jwtsecret" // Path within the datadir to the node's jwt secret
 
@@ -206,16 +214,20 @@ type Node struct {
 	rateLimiter       *jsonrpc.RateLimiter
 	pruner            *Pruner
 	historyBackfiller *internal.HistoryBackfiller
-	historyExpirer    *HistoryExpirer
-	snapshotMgr       *snapshot.Manager
+	// historyGapBackfiller restores deferred catch-up history
+	// (--sync.defer-history). Always started: a gap left by an earlier run
+	// must complete even when the flag is now off.
+	historyGapBackfiller *internal.HistoryGapBackfiller
+	historyExpirer       *HistoryExpirer
+	snapshotMgr          *snapshot.Manager
 
-	p2pGenesisHash     types.Hash                  // genesis hash used for P2P fork digest
-	exexManager        *exex.Manager               // Execution Extensions manager
-	hotstuffService    *hotstuff.Service           // HotStuff BFT consensus service (nil if not using HotStuff)
-	hotstuffJournalDB  kv.RwDB                     // separate vote journal store (nil unless enabled)
-	frameDB            kv.RwDB                     // frame store (nil unless N42_FRAME_DB)
-	bundlerService     *bundler.BundlerService     // ERC-4337 bundler service (nil if disabled)
-	peerdasService     *peerdas.Service            // PeerDAS (EIP-7594) data availability service (nil if disabled)
+	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
+	exexManager        *exex.Manager            // Execution Extensions manager
+	hotstuffService    *hotstuff.Service        // HotStuff BFT consensus service (nil if not using HotStuff)
+	hotstuffFollower   *hotstuff.DecideFollower // commit follower of a profile-1 non-validator (nil otherwise)
+	frameDB            kv.RwDB                  // frame store (nil unless N42_FRAME_DB)
+	bundlerService     *bundler.BundlerService  // ERC-4337 bundler service (nil if disabled)
+	peerdasService     *peerdas.Service         // PeerDAS (EIP-7594) data availability service (nil if disabled)
 	ddnSigner          *ddnreceipt.Signer
 	ddnGateway         *ddngateway.Gateway
 	mcpServer          *mcp.Server                 // MCP (Model Context Protocol) server for AI agents (nil if disabled)
@@ -224,6 +236,7 @@ type Node struct {
 	coprocessorService *dcoprocessor.Service       // ZK coprocessor (nil if disabled)
 	messagingService   *dmessaging.Service         // Decentralized messaging (nil if disabled)
 	txIndexer          *txindexer.Indexer          // Live tx-hash lookup tiers (nil when the MDBX table owns them)
+	txLookupRepair     <-chan struct{}             // Closed when the startup TxLookup repair ends
 	eraStore           *ancientera.Store           // Read-only sealed history (nil when no era dir present)
 	storageBridge      *dstorage.Bridge            // IPFS/Filecoin storage bridge (nil if disabled)
 	storageResolver    *dstorage.UniversalResolver // Multi-protocol content resolver (nil if disabled)
@@ -242,6 +255,7 @@ type Node struct {
 	mobilePacketService *mobileverify.PacketService       // mobile attestation packet distribution (nil if disabled)
 	mobileRegistry      *mobileverify.Registry            // mobile BLS registry (nil if disabled)
 	mobileCohort        *mobileverify.CohortCoordinator   // block-height cross-node cohort cert merge (nil if disabled)
+	mobileCohortHook    *mobileverify.AsyncHeightHook     // runs the cohort's commit-height hook off the commit path (nil if disabled)
 	mobileCohortRelay   *mobileverify.CohortRelay         // gossip wiring for the cohort merge protocol (nil if disabled)
 	mobileCertStore     *mobileverify.CertStore           // attestation certificates (nil if disabled)
 	mobileHTTPServer    *mobileverify.HTTPServer          // phone-facing HTTP surface (nil if disabled)
@@ -283,6 +297,31 @@ type configuredGenesis struct {
 	genesisHash          *types.Hash
 	isPrivate            bool
 	requiresExplicitInit bool
+}
+
+// resolveStoredChainConfig picks the chain config a started datadir runs:
+// the compiled chainspec for a built-in chain, the stored copy otherwise.
+// A stored config that declares an N42 profile is authoritative whatever
+// --chain names: no built-in chain is a Profile-1 source (AM39), so a
+// built-in name on such a datadir is refused instead of swapping in the
+// compiled config, which would skip the Profile-1 start checks. The refusal
+// does not depend on the datadir network manifest, which may be missing.
+func resolveStoredChainConfig(chainName string, stored *params.ChainConfig, configured configuredGenesis) (*params.ChainConfig, error) {
+	if stored == nil {
+		return nil, nil
+	}
+	if stored.N42Profile != 0 && !configured.isPrivate {
+		chainID := "<nil>"
+		if stored.ChainID != nil {
+			chainID = stored.ChainID.String()
+		}
+		return nil, fmt.Errorf("%w: datadir genesis declares n42Profile %d (chain id %s), requested built-in chain %q; a Profile-1 datadir runs only from its stored config, start it with --chain private",
+			ErrDatadirNetworkMismatch, stored.N42Profile, chainID, chainName)
+	}
+	if configured.chainConfig != nil && !configured.isPrivate {
+		return configured.chainConfig, nil
+	}
+	return stored, nil
 }
 
 type auxiliaryRuntimePlan struct {
@@ -337,8 +376,13 @@ func resolveHotStuffEngine(engine consensus.Engine) (*hotstuff.HotStuff, bool) {
 
 func resolveBridgeValidatorSet(engine consensus.Engine) *hotstuff.ValidatorSet {
 	hs, ok := resolveHotStuffEngine(engine)
-	if !ok || hs.Engine() == nil {
+	if !ok {
 		return nil
+	}
+	if hs.Engine() == nil {
+		// A node without a validator key runs no consensus engine; on
+		// profile 1 the set is fixed by the chain config.
+		return hs.Profile1ValidatorSet()
 	}
 	return hs.Engine().CurrentValidatorSet()
 }
@@ -353,21 +397,42 @@ func resolveBridgeValidatorSet(engine consensus.Engine) *hotstuff.ValidatorSet {
 // etherbase or BLS key returns a non-nil error instead of silently disabling
 // authentication: running a cohort participant with verify==nil is fail-OPEN
 // and re-opens the reporter-spoofing/censorship vector Layer 1 closes, so the
-// caller fails closed (fatal on a mining node). The validator set is read fresh
-// on every verification so epoch rotations are honoured.
+// caller fails closed (fatal on a mining node). A non-mining node without a
+// key whose validator set is known without a consensus engine (profile 1)
+// gets a nil signer and a working verifier: verify-only. The validator set is
+// read fresh on every verification so epoch rotations are honoured.
+// cohortPublisher is the gossip layer the cohort relay uses: none when the
+// cohort topics are not gossip topics (Profile 1, G2/AM34), so the relay
+// neither subscribes to nor publishes on them.
+func cohortPublisher(pub p2p.P2P) mobileverify.PacketPublisher {
+	if pub == nil || !p2p.IsGossipTopic(p2p.MobileCohortIndexTopicFormat) {
+		return nil
+	}
+	return pub
+}
+
 func (n *Node) buildCohortAuth() (mobileverify.CohortSigner, mobileverify.CohortVerifier, error) {
 	if _, ok := resolveHotStuffEngine(n.engine); !ok {
 		return nil, nil, nil
 	}
+	var signer mobileverify.CohortSigner
 	etherbase, err := n.Etherbase()
 	if err != nil {
-		return nil, nil, fmt.Errorf("cohort auth: etherbase unavailable: %w", err)
+		err = fmt.Errorf("cohort auth: etherbase unavailable: %w", err)
+	} else if blsKey, kerr := hotstuff.LoadBLSKeyFromDir(n.keyDir, etherbase); kerr != nil {
+		err = fmt.Errorf("cohort auth: BLS key unavailable for %s: %w", etherbase, kerr)
+	} else {
+		signer = func(msg []byte) []byte { return blsKey.Sign(msg).Marshal() }
 	}
-	blsKey, err := hotstuff.LoadBLSKeyFromDir(n.keyDir, etherbase)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cohort auth: BLS key unavailable for %s: %w", etherbase, err)
+		if n.config.NodeCfg.Miner || resolveBridgeValidatorSet(n.engine) == nil {
+			return nil, nil, err
+		}
+		// A node that does not mine has no validator key to sign with, but
+		// verifying needs none: with the validator set known (profile 1) it
+		// still authenticates every reporter instead of running fail-open.
+		log.Info("mobileverify: cohort reporter authentication verify-only (no local validator key)", "reason", err)
 	}
-	signer := func(msg []byte) []byte { return blsKey.Sign(msg).Marshal() }
 	verifier := func(reporter types.Address, msg, sig []byte) bool {
 		vs := resolveBridgeValidatorSet(n.engine)
 		if vs == nil {
@@ -547,6 +612,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	var chainKv kv.RwDB
 	// Attached to the Node once it exists, so shutdown can stop its sealer.
 	var nodeTxIndexer *txindexer.Indexer
+	// Closed when the startup TxLookup repair ends; shutdown waits on it.
+	var nodeTxLookupRepairDone <-chan struct{}
 	// Read-only sealed-history store, attached for shutdown cleanup.
 	var nodeEraStore *ancientera.Store
 	var dirLockNode Node // tracks dirLock for cleanup
@@ -583,6 +650,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
+		return nil, err
+	}
+	if err := params.RefuseBuiltInProfile1(cfg.NodeCfg.Chain, configuredGenesis.chainConfig); err != nil {
 		return nil, err
 	}
 
@@ -666,8 +736,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	// change made after a datadir was seeded — observed live: a hotstuff
 	// parameter added to the spec parsed correctly but never took effect,
 	// because the copy written at seeding time kept winning on every start.
-	if chainConfig != nil && configuredGenesis.chainConfig != nil && !configuredGenesis.isPrivate {
-		chainConfig = configuredGenesis.chainConfig
+	if chainConfig, err = resolveStoredChainConfig(cfg.NodeCfg.Chain, chainConfig, configuredGenesis); err != nil {
+		return nil, err
 	}
 
 	// Acquire the instance directory lock.
@@ -766,6 +836,26 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	cfg.ChainCfg = chainConfig
 
+	// A chain that names an N42 profile is re-checked against it on every
+	// start, from the stored config (standard P4: fail closed).
+	if chainConfig != nil && chainConfig.N42Profile != 0 {
+		if err := chainConfig.ValidateProfile1(); err != nil {
+			return nil, fmt.Errorf("profile-1 chain config refused: %w", err)
+		}
+		if err := checkProfile1GenesisDigest(chainConfig, genesisBlock); err != nil {
+			return nil, fmt.Errorf("profile-1 genesis refused: %w", err)
+		}
+		if err := enforceProfile1Startup(cliCtx, cfg, chainConfig, os.Environ()); err != nil {
+			return nil, err
+		}
+		applyProfile1Limits(chainConfig)
+	}
+	// Fault-injection hooks exist only in a -tags testhooks build and never
+	// on chain 1144; a release Profile-1 start refuses an injector (AM41).
+	if err := checkTestHooksStartup(chainConfig, os.Environ()); err != nil {
+		return nil, err
+	}
+
 	// Use the hardcoded genesis hash for P2P fork digest when a known chain is
 	// configured. The actual genesis block hash may differ due to Header struct
 	// evolution (e.g., added blob gas fields), but the chain data is identical.
@@ -806,6 +896,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	// Enable parallel EVM execution, state prefetching, and ancient DB if configured.
 	if realBC, ok := bc.(*internal.BlockChain); ok {
+		if cfg.NodeCfg.SyncDeferHistory {
+			realBC.SetCatchUpDeferHistory(true)
+			log.Info("deferred catch-up history enabled (--sync.defer-history): anchor-enforced range catch-up " +
+				"stages changesets and backfills history after the head; historical state is refused until then")
+		}
 		if cfg.NodeCfg.ParallelEVM {
 			// EXPERIMENTAL. Off by default; only reachable via the config key,
 			// cmd/n42 exposes no CLI flag for it.
@@ -893,6 +988,10 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		if ix.Start() {
 			realBC.SetTxIndexer(ix)
 			nodeTxIndexer = ix
+		}
+		// After the tail tier is up: blocks it answers for are left alone.
+		if cur := realBC.CurrentBlock(); cur != nil {
+			nodeTxLookupRepairDone = startTxLookupRepair(ctx, chainKv, cur.Number64().Uint64(), cfg.NodeCfg.TxLookupRepairOff)
 		}
 		// Era store (sealed ancient history, read-only). Auto-detected at
 		// <datadir>/ancient-era; produced offline by the seal pipeline —
@@ -1142,6 +1241,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 			}
 			qmdbRC.EnableUndoRecording()
 			realBC.SetQMDBRootComputer(qmdbRC)
+			realBC.SetCatchUpPipeline(cfg.NodeCfg.CatchUpPipeline)
+			realBC.SetCatchUpPipelineBatch(cfg.NodeCfg.CatchUpPipelineBatch)
+			realBC.SetCatchUpCoalesceCommit(cfg.NodeCfg.CatchUpCoalesceCommit)
 			undoWindow := internal.SetQMDBUndoWindow(cfg.NodeCfg.QMDBUndoWindow)
 			proofProvider := internal.NewQMDBStateProofProvider(realBC.Config())
 			if cfg.NodeCfg.QMDBHistory {
@@ -1322,9 +1424,13 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		realBC.SetSenderHintSource(pool)
 	}
 
+	// HotStuff catches up through CommitQC targets and fetch-on-miss; the
+	// round-robin downloader would chase unverified peer Status claims.
+	_, hotStuffChain := resolveHotStuffEngine(engine)
 	is := initialsync.NewService(ctx, &initialsync.Config{
-		Chain: bc,
-		P2P:   p2p,
+		Chain:             bc,
+		P2P:               p2p,
+		ConsensusOwnsSync: hotStuffChain && !synclegacy.InitialSync.On(),
 	})
 
 	snapSyncSvc := snapsync.NewService(ctx, &snapsync.Config{
@@ -1346,6 +1452,8 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	// changes the block hash, so it is only allowed on chains that never carry
 	// one. See sync.AllowLegacyProtoBlocks.
 	n42sync.AllowLegacyProtoBlocks(chainConfig)
+	// Flag a block cap raised above the 64 MiB network standard (Rust peers refuse it).
+	encoder.WarnIfBlockCapNonStandard()
 
 	syncOpts := []n42sync.Option{
 		n42sync.WithP2P(p2p),
@@ -1428,6 +1536,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		genesisBlock:    genesisBlock,
 		blockChain:      bc,
 		txIndexer:       nodeTxIndexer,
+		txLookupRepair:  nodeTxLookupRepairDone,
 		eraStore:        nodeEraStore,
 		db:              chainKv,
 		frameDB:         frameKv,
@@ -1462,6 +1571,16 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	if err = setAccountManagerBackends(&node, &cfg.NodeCfg); err != nil {
 		log.Errorf("Failed to set account manager backends: %v", err)
+	}
+
+	// Wire the live BLS committee-evidence pool on every HotStuff node, not
+	// only on miners: an importing node must check each header's
+	// ParentBeaconRoot link and record the per-block evidence exactly as a
+	// validator does. No-op unless the pool is enabled (always on profile 1).
+	if hs, ok := resolveHotStuffEngine(engine); ok {
+		if err = node.wireCommitteePool(hs); err != nil {
+			return nil, err
+		}
 	}
 
 	gpoParams := cfg.GPO
@@ -1527,6 +1646,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 
 	node.api = api.NewAPI(bc, chainKv, engine, pool, node.AccountManager(), cfg.ChainCfg)
 	node.api.SetRPCMaxGasPrice(cfg.NodeCfg.RPCMaxGasPrice)
+	node.api.SetRPCMaxFilters(cfg.NodeCfg.RPCMaxFilters)
 	node.api.SetGpo(api.NewOracle(bc, miner, cfg.ChainCfg, gpoParams))
 	node.api.SetP2P(&p2pAdminAdapter{svc: p2p, node: &node})
 	node.api.SetMiner(&minerAdminAdapter{m: miner})
@@ -1702,10 +1822,24 @@ func resolveN42ConsensusEngine(cfg *conf.Config, chainKv kv.RwDB) (consensus.Eng
 		apos.SetHardForkAllocDir(cfg.NodeCfg.DataDir)
 		return apos.New(cfg.ChainCfg.Apos, chainKv, cfg.ChainCfg), nil
 	case params.HotStuffConsensus:
-		return hotstuff.New(cfg.ChainCfg.HotStuff, cfg.ChainCfg), nil
+		hs := hotstuff.New(cfg.ChainCfg.HotStuff, cfg.ChainCfg)
+		// AM50: the datadir holds the restore-failure marker, which refuses
+		// the engine build (InitEngine) and the service start.
+		hs.SetDataDir(cfg.NodeCfg.DataDir)
+		// Every node executes blocks, so the reward function (B6) belongs to
+		// the engine from construction, not to the mining path: a node
+		// without a validator key would otherwise refuse every block.
+		hs.SetRewardFunc(hotStuffRewardFunc)
+		return hs, nil
 	default:
 		return nil, fmt.Errorf("invalid engine name %s", cfg.ChainCfg.Consensus)
 	}
+}
+
+// hotStuffRewardFunc is the HotStuff block reward function: it delegates to
+// the APoS reward logic.
+func hotStuffRewardFunc(chainCfg *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, chain consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
+	return apos.DoReward(chainCfg, ibs, header, chain)
 }
 
 func bundlerChainID(chainCfg *params.ChainConfig) (uint64, error) {
@@ -1738,21 +1872,107 @@ func (n *Node) authorizeMiningEngine(etherbase types.Address) error {
 		}
 		hs.Authorize(etherbase, blsKey)
 
-		// Inject reward function (delegates to apos reward logic).
-		hs.SetRewardFunc(func(chainCfg *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, chain consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
-			return apos.DoReward(chainCfg, ibs, header, chain)
-		})
-
+		// The reward function is set at engine construction
+		// (resolveN42ConsensusEngine) so non-mining nodes execute blocks too.
 		if err := hs.InitEngineFromConfig(); err != nil {
 			return fmt.Errorf("hotstuff engine init failed: %w", err)
 		}
+		// The live BLS committee-evidence pool is wired at node construction
+		// (NewNode) for every node, not only for miners.
+	}
+	return nil
+}
 
-		// Wire the live BLS committee-evidence pool (continues the resealed
-		// chain's multi-sig for newly produced blocks). No-op unless enabled.
-		if err := n.wireCommitteePool(hs); err != nil {
-			return err
+// startHotStuffDecideFollower makes a profile-1 node that runs no consensus
+// engine (no validator key) follow the committed chain: without it the node
+// imports and executes every block but its canonical head, moved only by a
+// HotStuff commit, never leaves genesis. No-op on other chains and engines.
+// setValidatorConnectionAllowlist turns on the Profile-1 validator
+// connection allowlist (internal/p2p/allowlist.go): the consensus members,
+// the --p2p.allow-peers relays and followers, and (added by the p2p layer)
+// the static peers and relay node. It runs before the p2p service starts.
+// A non-empty list needs a fixed peer id (--p2p.static-id or
+// --p2p.priv-key): a regenerated id would cut this validator off every
+// other member's list. The node's own peer id is printed for the
+// operator's record.
+func (n *Node) setValidatorConnectionAllowlist(members []peer.ID, indexes map[peer.ID]int) error {
+	extra, err := p2p.ParsePeerIDs(n.config.P2PCfg.AllowPeers)
+	if err != nil {
+		return fmt.Errorf("configure p2p allow-peers: %w", err)
+	}
+	al, ok := n.p2p.(interface {
+		SetConnectionAllowlist(members []peer.ID, labels map[peer.ID]string, extra []peer.ID)
+	})
+	if !ok {
+		return errors.New("p2p layer has no connection allowlist")
+	}
+	fixedBy := p2pIdentityFixedBy(n.config.P2PCfg)
+	if (len(members) > 0 || len(extra) > 0) && fixedBy == "" {
+		return errors.New("connection allowlist configured but the p2p identity is not fixed: " +
+			"set --p2p.static-id (or --p2p.priv-key) so this validator keeps the peer id the other members list")
+	}
+	labels := make(map[peer.ID]string, len(members))
+	for k, id := range members {
+		if i, ok := indexes[id]; ok {
+			labels[id] = fmt.Sprintf("validator %d", i)
+		} else {
+			labels[id] = fmt.Sprintf("member entry %d", k)
 		}
 	}
+	if pid, ok := n.p2p.(interface{ PeerID() peer.ID }); ok {
+		if fixedBy == "" {
+			fixedBy = "none (regenerated at every start)"
+		}
+		log.Info("p2p: this validator's peer id (record it in the other members' lists)",
+			"peerID", pid.PeerID().String(), "fixedBy", fixedBy)
+	}
+	al.SetConnectionAllowlist(members, labels, extra)
+	return nil
+}
+
+// p2pIdentityFixedBy names what keeps this node's p2p identity across
+// restarts, "" when nothing does. --p2p.priv-key wins over --p2p.static-id,
+// as in the key loader (internal/p2p/utils.go privKey).
+func p2pIdentityFixedBy(cfg *conf.P2PConfig) string {
+	switch {
+	case cfg.PrivateKey != "":
+		return "--p2p.priv-key"
+	case cfg.StaticPeerID:
+		return "--p2p.static-id"
+	}
+	return ""
+}
+
+func (n *Node) startHotStuffDecideFollower() error {
+	hs, ok := resolveHotStuffEngine(n.engine)
+	if !ok || hs.Engine() != nil || !n.config.ChainCfg.IsProfile1() || n.p2p == nil {
+		return nil
+	}
+	realBC, ok := n.blockChain.(*internal.BlockChain)
+	if !ok {
+		return errors.New("hotstuff decide follower: concrete blockchain unavailable")
+	}
+	if n.config.ChainCfg.ChainID == nil || !n.config.ChainCfg.ChainID.IsUint64() {
+		return errors.New("hotstuff decide follower requires a uint64 chain ID")
+	}
+	identity := hotstuff.H2V4ChainIdentity{ChainID: n.config.ChainCfg.ChainID.Uint64(), GenesisHash: n.p2pGenesisHash}
+	f, err := hotstuff.NewDecideFollower(hs, realBC, n.p2p, identity)
+	if err != nil {
+		return err
+	}
+	if n.sync != nil {
+		// A follower that is behind (restart, or a join from a snapshot)
+		// range-syncs up to the blocks its verified Decides name.
+		f.SetCatchUp(n.sync.CatchUpToHash)
+		// On a quiet chain no Decide arrives to tell a follower that starts
+		// behind (a snapshot join) where the tip is: poll peers for their
+		// highest commit QC, which the follower verifies before acting.
+		f.SetTipPoll(n.sync.RequestTipCommitQCs, n.sync.CatchUpToCommitted)
+	}
+	if err := f.Start(); err != nil {
+		return err
+	}
+	n.hotstuffFollower = f
 	return nil
 }
 
@@ -1764,7 +1984,7 @@ func (n *Node) authorizeMiningEngine(etherbase types.Address) error {
 // when the pool is not configured/enabled.
 func (n *Node) wireCommitteePool(hs *hotstuff.HotStuff) error {
 	hsCfg := n.config.ChainCfg.HotStuff
-	if hsCfg == nil || hsCfg.CommitteePool == nil || !hsCfg.CommitteePool.Enabled {
+	if !n.config.ChainCfg.HotStuffCommitteePoolEnabled() {
 		return nil
 	}
 	cp := hsCfg.CommitteePool
@@ -1814,6 +2034,21 @@ func (n *Node) wireCommitteePool(hs *hotstuff.HotStuff) error {
 	return nil
 }
 
+// startStoredNextBlock is Node.Start's CP1 next-block step: a node installed
+// from a bundle that carried next-block.rlp holds block P+1 stored but
+// unexecuted. It is executed here, before sync and consensus start, so no
+// peer has to hold P+1; the bundle's anchor QC certified P+1, so the insert
+// is authorized. On failure the stored block is removed and the node goes
+// on: a peer supplies P+1 the normal way. It reports whether P+1 executed.
+func startStoredNextBlock(ctx context.Context, chain any, db kv.RwDB) bool {
+	ins, ok := chain.(snapshotjoin.AuthorizedInserter)
+	if !ok || db == nil {
+		return false
+	}
+	done, _ := snapshotjoin.InsertStoredNextBlock(ctx, ins, db, nil)
+	return done
+}
+
 func (n *Node) Start() error {
 	n.startStopLock.Lock()
 	defer n.startStopLock.Unlock()
@@ -1823,7 +2058,7 @@ func (n *Node) Start() error {
 	// leader but has no registry/root provider; otherwise it would appear healthy
 	// until its turn, then repeatedly propose headers every follower rejects.
 	if n.config.NodeCfg.Miner && n.config.ChainCfg != nil &&
-		n.config.ChainCfg.MobileAnchorTime != nil && !n.config.MobileVerifyCfg.Enabled {
+		n.config.ChainCfg.HasMobileAnchor() && !n.config.MobileVerifyCfg.Enabled {
 		return errors.New("mobileverify must be enabled on a mining node when MobileAnchorTime is configured")
 	}
 
@@ -1849,6 +2084,9 @@ func (n *Node) Start() error {
 	if n.exexManager != nil {
 		n.exexManager.Start(n.ctx)
 	}
+
+	// CP1 next-block: before sync and consensus start.
+	startStoredNextBlock(n.ctx, n.blockChain, n.db)
 
 	// Mobile attestation packet pipeline: wired before the miner starts (the
 	// sink is the worker's read-log capture switch), and on non-miner nodes
@@ -1922,8 +2160,13 @@ func (n *Node) Start() error {
 		forkDigest := utils.ToBytes4(n.p2pGenesisHash[:])
 		gossipTopic := fmt.Sprintf(p2p.HotStuffConsensusTopicFormat, forkDigest)
 		rpcTopic := p2p.RPCHotStuffDirectTopicV1
-		svc := hotstuff.NewService(hs, newHotstuffP2PAdapter(n.p2p), n.db, gossipTopic, rpcTopic)
-		if hs.Config().InteropV4 {
+		// Committed-head vote rule: no block-endorsing signature may
+		// conflict with this node's committed head, read from the chain
+		// database's HotStuffCommittedHead marker.
+		hs.SetCommittedChain(hotstuff.NewDBCommittedChain(context.Background(), n.db))
+		svc := hotstuff.NewService(hs, newHotstuffP2PAdapterFor(n.p2p, n.config.ChainCfg), n.db, gossipTopic, rpcTopic)
+		hotstuff.DefaultEquivocationStore.SetJSONLPath(filepath.Join(n.config.NodeCfg.DataDir, "equivocations.jsonl"))
+		if hs.Config().InteropV4 || n.config.ChainCfg.IsProfile1() {
 			if n.config.ChainCfg == nil || n.config.ChainCfg.ChainID == nil || !n.config.ChainCfg.ChainID.IsUint64() {
 				return errors.New("hotstuff H2-v4 requires a uint64 chain ID")
 			}
@@ -1939,20 +2182,32 @@ func (n *Node) Start() error {
 			n.p2pGenesisHash, os.Getenv("N42_SEPARATE_VOTE_DB") == "1"); err != nil {
 			return fmt.Errorf("configure hotstuff vote store: %w", err)
 		}
+		if f := n.config.NodeCfg.ConsensusVoteFloor; f != nil {
+			if err := svc.SetOperatorVoteFloor(*f); err != nil {
+				return fmt.Errorf("configure hotstuff vote floor: %w", err)
+			}
+		}
+		members, memberIndexes, err := hotstuff.ParseMemberPeerList(n.config.NodeCfg.ConsensusMemberPeers)
+		if err != nil {
+			return fmt.Errorf("configure consensus member gate: %w", err)
+		}
+		svc.SetMemberGate(hotstuff.MemberGateConfig{
+			Members:   members,
+			Indexes:   memberIndexes,
+			PeerRate:  n.config.NodeCfg.ConsensusPeerRate,
+			PeerBurst: n.config.NodeCfg.ConsensusPeerBurst,
+			Deny:      n.config.NodeCfg.ConsensusNonMemberDeny,
+		})
+		if n.config.ChainCfg.IsProfile1() {
+			if err := n.setValidatorConnectionAllowlist(members, memberIndexes); err != nil {
+				return err
+			}
+		}
 		svc.SetBlockProducer(n.miner)
 		// Committed-block vote floor: the engine never votes for, or locally
 		// commits, a block that conflicts with what this node has committed,
 		// whatever its (possibly reset) round state says.
 		hs.SetCommittedChain(hotstuff.NewDBCommittedChain(n.ctx, n.db))
-		if hotstuff.SeparateVoteJournalEnabled() && n.config.NodeCfg.DataDir != "" {
-			jdb, err := openVoteJournalDB(n.ctx, filepath.Join(n.config.NodeCfg.DataDir, "hotstuff-journal"))
-			if err != nil {
-				return fmt.Errorf("open hotstuff vote journal: %w", err)
-			}
-			n.hotstuffJournalDB = jdb
-			svc.SetVoteJournalDB(jdb)
-			log.Info("hotstuff: votes journalled in a separate store (N42_VOTE_JOURNAL_SEPARATE)", "path", filepath.Join(n.config.NodeCfg.DataDir, "hotstuff-journal"))
-		}
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
 			// registration error) leaves the node unable to vote or propose,
@@ -1975,28 +2230,20 @@ func (n *Node) Start() error {
 		// above).
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetExecutedHook(svc.NotifyBlockExecuted)
-			// P2a: blocks held but not executed yet are not refetched or
-			// reported as unexecuted commits; the lag executor's imports
-			// retry deferred commits and resume a waiting leader view.
-			svc.SetAvailabilityProbe(realBC.HasAvailableBlock)
+			// Unwind notice (v1.4 item 1): a branch switch that reverts
+			// applied blocks drops their import marks, so a re-proposal of
+			// one waits for a new durable import (AM35, profile 1).
+			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 			realBC.SetLagImportedHook(svc.NotifyBlockImported)
-			realBC.SetLagResultHook(svc.NotifyLagResultReady)
-			realBC.SetLagDrainedHook(svc.FlushPendingCommits)
 			if err := realBC.StartE1Server(n.ctx); err != nil {
 				log.Error("E=1 result server not started", "err", err)
 			}
 			if realBC.E1Light() {
 				log.Warn("E=1 light node: execution results come from the executor (bench rule)")
 			}
-			if block.LagMode() && internal.FrameBlocksEnabled() {
-				// Deferred depth k > 1 with frame blocks: the leader builds
-				// without executing and may propose height N once it has
-				// executed N-k.
-				svc.SetLagGate(realBC.LagReady)
-				log.Warn("Deferred execution depth above 1 (bench rule; every node must run the same N42_DEFERRED_DEPTH, N42_DEFERRED_DEPTH_PREV and N42_DEFERRED_DEPTH_FROM)",
-					"depth", block.DeferredDepth(), "prev", block.DeferredDepthPrev(), "from", block.DeferredDepthFrom(), "voteOnAvailability", block.VoteOnAvailability())
-			}
 		}
+	} else if err := n.startHotStuffDecideFollower(); err != nil {
+		return err
 	}
 
 	log.PrintStartupProgress(2, 6, "JSON-RPC services")
@@ -2222,6 +2469,12 @@ func (n *Node) Start() error {
 	// pages its scattered rows dirty. Whether moving it off the block's
 	// critical section keeps that saving -- or the backfiller gives it back
 	// competing for the same MDBX write lock -- is what this mode measures.
+	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
+		n.historyGapBackfiller = internal.NewHistoryGapBackfiller(n.db, realBC.CatchUpHistoryDeferralActive)
+		n.historyGapBackfiller.SetRate(float64(n.config.NodeCfg.SyncHistoryBackfillRate))
+		n.historyGapBackfiller.Start()
+	}
+
 	if state.HistoryIndexDeferred() {
 		log.Warn("history index DEFERRED — rebuilt off the commit path from changesets; " +
 			"historical queries are refused until the backfill marker reaches the snapshot head")
@@ -2374,6 +2627,8 @@ func (n *Node) startTxGenerator() {
 	coinbase := n.etherbase
 
 	n.txGenerator = txgen.New(n.ctx, txgenConfig, n.txspool, chainID, coinbase, n.accman)
+	// Test accounts spend only after their funding landed in a block.
+	n.txGenerator.SetBalanceReader(txspool.StateClient(n.ctx, n.db).GetBalance)
 
 	n.txGenerator.FundAccounts()
 	n.txGenerator.Start()
@@ -2598,7 +2853,7 @@ func (n *Node) frameAttestPool(st *framestore.Store, bc *internal.BlockChain) *a
 			return nil
 		}
 		if attest.ValidatorsCacheOn() {
-			vs := eng.PublishedValidatorSet()
+			vs := eng.CurrentValidatorSet()
 			if vs == nil || vs.IsEmpty() {
 				return nil
 			}
@@ -2869,6 +3124,10 @@ func (n *Node) startMobileVerify() error {
 		topic += n.p2p.Encoding().ProtocolSuffix()
 	}
 	svc := mobileverify.NewPacketService(cache, n.p2p, topic)
+	if n.config.ChainCfg.IsProfile1() {
+		// AM36: forward a packet only after it decodes and self-certifies.
+		svc.EnableGossipValidation()
+	}
 	svc.SetHeadNumber(func() uint64 {
 		if head := n.blockChain.CurrentBlock(); head != nil && head.Number64() != nil {
 			return head.Number64().Uint64()
@@ -2902,7 +3161,7 @@ func (n *Node) startMobileVerify() error {
 			// wired, so post-fork the leader would stamp a nil MobileRegistryRoot
 			// that every follower rejects. That is the exact state the pre-start
 			// guard exists to prevent — make it fatal here too, not a log line.
-			if n.config.NodeCfg.Miner && n.config.ChainCfg != nil && n.config.ChainCfg.MobileAnchorTime != nil {
+			if n.config.NodeCfg.Miner && n.config.ChainCfg != nil && n.config.ChainCfg.HasMobileAnchor() {
 				return fmt.Errorf("mobileverify packet service failed to start on a MobileAnchor mining node: %w", err)
 			}
 			log.Error("mobileverify: packet service failed to start", "err", err)
@@ -2969,7 +3228,10 @@ func (n *Node) startMobileVerify() error {
 	// — wired generically through BlockChain so this package stays decoupled
 	// from mobileverify (see SetOnBlockCommitted's doc comment).
 	if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
-		realBC.SetOnBlockCommitted(n.mobileCohort.OnBlockCommitted)
+		// Off the commit path: the hook runs on the HotStuff output loop,
+		// and a cohort cascade does gossip and certificate work.
+		n.mobileCohortHook = mobileverify.NewAsyncHeightHook(n.mobileCohort.OnBlockCommitted)
+		realBC.SetOnBlockCommitted(n.mobileCohortHook.Notify)
 	}
 
 	// Cross-node cohort-merge gossip: index announcements (pre-aggregation
@@ -3018,7 +3280,7 @@ func (n *Node) startMobileVerify() error {
 		}
 		log.Warn("mobileverify: cohort reporter authentication disabled", "err", authErr)
 	}
-	cohortRelay := mobileverify.NewCohortRelayWithAuth(n.mobileCohort, n.p2p, n.mobileRegistry, cohortIndexTopic, cohortRevealTopic, cohortCertTopic, cohortSign, cohortVerify)
+	cohortRelay := mobileverify.NewCohortRelayWithAuth(n.mobileCohort, cohortPublisher(n.p2p), n.mobileRegistry, cohortIndexTopic, cohortRevealTopic, cohortCertTopic, cohortSign, cohortVerify)
 	if n.p2p != nil {
 		if err := cohortRelay.Start(); err != nil {
 			log.Error("mobileverify: cohort relay failed to start", "err", err)
@@ -3033,6 +3295,10 @@ func (n *Node) startMobileVerify() error {
 		regTopic += n.p2p.Encoding().ProtocolSuffix()
 	}
 	regSvc := mobileverify.NewRegistrationService(n.mobileRegistry, n.p2p, regTopic)
+	if n.config.ChainCfg.IsProfile1() {
+		// AM36: forward an announcement only after it decodes.
+		regSvc.EnableGossipValidation()
+	}
 	if n.p2p != nil {
 		if err := regSvc.Start(); err != nil {
 			log.Error("mobileverify: registration replication failed to start", "err", err)
@@ -3139,7 +3405,13 @@ func (n *Node) startDistributedRuntime() {
 		n.messagingService.Start()
 
 		// Wire P2P relay if enabled and P2P layer is available.
-		if n.config.MessagingCfg.P2PRelayEnabled && n.p2p != nil {
+		relayOnProfile1 := n.config.MessagingCfg.P2PRelayEnabled && n.config.ChainCfg.IsProfile1()
+		if relayOnProfile1 {
+			// The /n42/msg/shard topics are not G2 topics: a Profile-1 node
+			// does not subscribe to them (AM34 item 4), so it cannot relay.
+			log.Warn("Messaging P2P relay is not available on a Profile-1 chain; running local-only")
+		}
+		if n.config.MessagingCfg.P2PRelayEnabled && n.p2p != nil && !relayOnProfile1 {
 			relay := dmessaging.NewRelay(&n.config.MessagingCfg, n.messagingService, n.p2p, nil)
 			if err := relay.Start(); err != nil {
 				log.Error("Failed to start messaging relay", "err", err)
@@ -3643,6 +3915,12 @@ func (n *Node) stopServices() []error {
 				n.mobileCommitter.Stop() // final commit drains pending
 				n.mobileCommitter = nil
 			}
+			// The hook first: its callback cascades the cohort, which
+			// gossips through the relay. Stop waits at most 5 s.
+			if n.mobileCohortHook != nil {
+				n.mobileCohortHook.Stop()
+				n.mobileCohortHook = nil
+			}
 			if n.mobileCohortRelay != nil {
 				n.mobileCohortRelay.Stop()
 				n.mobileCohortRelay = nil
@@ -3680,6 +3958,11 @@ func (n *Node) stopServices() []error {
 			}
 			if n.ddnSigner != nil {
 				n.ddnSigner.Close()
+			}
+			// The repair reads through the tail tier's resolver and writes
+			// the table: let it stop (the context is cancelled) first.
+			if n.txLookupRepair != nil {
+				<-n.txLookupRepair
 			}
 			// Before the database closes: the sealer may be mid-write.
 			if n.txIndexer != nil {
@@ -3735,6 +4018,9 @@ func (n *Node) stopServices() []error {
 		{"History backfiller", func() error {
 			if n.historyBackfiller != nil {
 				n.historyBackfiller.Stop()
+			}
+			if n.historyGapBackfiller != nil {
+				n.historyGapBackfiller.Stop()
 			}
 			return nil
 		}},
@@ -3820,8 +4106,8 @@ func (n *Node) stopServices() []error {
 			if n.hotstuffService != nil {
 				n.hotstuffService.Stop()
 			}
-			if n.hotstuffJournalDB != nil {
-				n.hotstuffJournalDB.Close()
+			if n.hotstuffFollower != nil {
+				n.hotstuffFollower.Stop()
 			}
 			return nil
 		}},
@@ -4102,7 +4388,8 @@ func OpenDatabase(ctx context.Context, cfg *conf.Config, logger log2.Logger, nam
 		WriteMergeThreshold(4 * 8192).
 		Path(dbPath).Label(kv.ChainDB).
 		DBVerbosity(kv.DBVerbosityLvl(2)).RoTxsLimiter(roTxsLimiter).
-		MapSize(mdbxMapSizeOr(8 * datasize.TB))
+		MapSize(mdbxMapSizeOr(8 * datasize.TB)).
+		GrowthStep(chaindataGrowthStep(dbPath))
 	if gb := mdbxDirtyGB(); gb > 0 {
 		chainOpts = chainOpts.DirtySpace(gb * uint64(datasize.GB))
 	}
@@ -4183,17 +4470,6 @@ func frameMapSize() datasize.ByteSize {
 	return mdbxMapSizeOr(8 * datasize.TB)
 }
 
-// openVoteJournalDB opens the separate HotStuff vote journal store
-// (hotstuff.SeparateVoteJournalEnabled): one table, a few hundred bytes,
-// with the chain database's durability mode.
-func openVoteJournalDB(ctx context.Context, path string) (kv.RwDB, error) {
-	logger := log2.New()
-	opts := mdbx.NewMDBX(logger).Path(path).Label(kv.ConsensusDB).
-		WithTableCfg(hotstuff.VoteJournalTables).
-		MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB)
-	return mdbxSyncModeOr(opts, logger).Open(ctx)
-}
-
 // mdbxSyncModeOr applies a non-default MDBX durability mode when
 // N42_MDBX_SYNC is set. Unset — the default, and what every deployment gets
 // unless someone opts out on purpose — leaves mdbx.Durable: every block's
@@ -4210,6 +4486,10 @@ func openVoteJournalDB(ctx context.Context, path string) (kv.RwDB, error) {
 //	              or power loss rolls the DB back to the last checkpoint,
 //	              losing recent commits but not integrity. A validator that
 //	              loses blocks this way re-syncs them from its peers.
+//
+// A profile-1 chain refuses the variable unless it reads "durable"
+// (params.Profile1ForbiddenEnv, AM35): its commit votes certify durably
+// written blocks, so the opt-out never reaches this function there.
 func mdbxSyncModeOr(opts mdbx.MdbxOpts, logger log2.Logger) mdbx.MdbxOpts {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("N42_MDBX_SYNC"))); v {
 	case "", "durable":
@@ -4276,6 +4556,38 @@ func mdbxDirtyGB() uint64 {
 		}
 	}
 	return 0
+}
+
+// Chaindata growth step bounds (see chaindataGrowthStep).
+const (
+	minChaindataGrowth = 128 * datasize.MB
+	maxChaindataGrowth = mdbx.DefaultGrowthStep // 2 GiB
+)
+
+// chaindataGrowthStep is the MDBX growth step for the chaindata at dir: an
+// eighth of the existing data file, clamped to [128 MiB, 2 GiB], or
+// N42_MDBX_GROWTH_MB. The fixed 2 GiB step made a fresh or small datadir
+// look up to 2 GiB larger than its data (MDBX allocates the file a step at a
+// time): 2.0 GiB for 470 MiB of data after a 609-block catch-up. The step is
+// geometry only, chosen at every open; the on-disk format is unchanged, and
+// a large database keeps the 2 GiB step.
+func chaindataGrowthStep(dir string) datasize.ByteSize {
+	if v := os.Getenv("N42_MDBX_GROWTH_MB"); v != "" {
+		if mb, err := strconv.ParseUint(v, 10, 64); err == nil && mb > 0 {
+			return datasize.ByteSize(mb) * datasize.MB
+		}
+	}
+	var size datasize.ByteSize
+	if st, err := os.Stat(filepath.Join(dir, "mdbx.dat")); err == nil && st.Size() > 0 {
+		size = datasize.ByteSize(st.Size())
+	}
+	return growthStepFor(size)
+}
+
+func growthStepFor(size datasize.ByteSize) datasize.ByteSize {
+	step := size / 8
+	step -= step % datasize.MB
+	return min(max(step, minChaindataGrowth), maxChaindataGrowth)
 }
 
 // mdbxMapSizeOr returns sz, or an override from N42_MDBX_MAPSIZE_GB when set.

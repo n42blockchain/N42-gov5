@@ -40,6 +40,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/parallel"
@@ -507,7 +508,7 @@ func (p *StateProcessor) FinishParallel(b *block.Block, ibs *state.IntraBlockSta
 	}
 	ph := run.phases
 	t0 := time.Now()
-	nopay, err := p.finishStrictTimed(hdr, ibs, b.Transactions(), run.UsedGas, &ph)
+	nopay, err := p.finishStrictTimed(hdr, ibs, b.Transactions(), run.Receipts, run.UsedGas, &ph)
 	if err != nil {
 		return nil, nil, nil, 0, err
 	}
@@ -518,19 +519,23 @@ func (p *StateProcessor) FinishParallel(b *block.Block, ibs *state.IntraBlockSta
 }
 
 // finishStrict is the strict tail of a parallel run: gas against the
-// header, block end, Finalize.
-func (p *StateProcessor) finishStrict(concreteHeader *block.Header, ibs *state.IntraBlockState, txs []*transaction.Transaction, usedGas uint64) (map[types.Address]*uint256.Int, error) {
-	return p.finishStrictTimed(concreteHeader, ibs, txs, usedGas, nil)
+// header, block end, the requests hash, Finalize.
+func (p *StateProcessor) finishStrict(concreteHeader *block.Header, ibs *state.IntraBlockState, txs []*transaction.Transaction, receipts block.Receipts, usedGas uint64) (map[types.Address]*uint256.Int, error) {
+	return p.finishStrictTimed(concreteHeader, ibs, txs, receipts, usedGas, nil)
 }
 
 // finishStrictTimed is finishStrict recording the block end's duration in
 // ph (nil: not recorded).
-func (p *StateProcessor) finishStrictTimed(concreteHeader *block.Header, ibs *state.IntraBlockState, txs []*transaction.Transaction, usedGas uint64, ph *ProcessPhases) (map[types.Address]*uint256.Int, error) {
+func (p *StateProcessor) finishStrictTimed(concreteHeader *block.Header, ibs *state.IntraBlockState, txs []*transaction.Transaction, receipts block.Receipts, usedGas uint64, ph *ProcessPhases) (map[types.Address]*uint256.Int, error) {
 	if !p.config.IsDeferredExecution(concreteHeader.Time) && usedGas != concreteHeader.GasUsed {
 		return nil, fmt.Errorf("gas used by execution: %d, in header: %d", usedGas, concreteHeader.GasUsed)
 	}
 	t0 := time.Now()
-	if _, err := ProcessExecutionBlockEnd(nil, p.config, ibs, concreteHeader, p.engine); err != nil {
+	requests, err := ProcessExecutionBlockEnd(receipts, p.config, ibs, concreteHeader, p.engine)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyRequestsHash(p.config, concreteHeader, requests); err != nil {
 		return nil, err
 	}
 	tEnd := time.Now()
@@ -682,7 +687,7 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 		if declared {
 			hits, err := verifyBlockSendersHinted(signer, txs, hints)
 			if err != nil {
-				return nil, fmt.Errorf("block %s: %w", concreteHeader.Number.String(), err)
+				return nil, fmt.Errorf("block %s: %w", concreteHeader.Number.Hex(), err)
 			}
 			senderHintHits = hits
 		}
@@ -1505,7 +1510,10 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 				totals[f.recipient] = t
 				order = append(order, f.recipient)
 			}
-			t.Add(t, &f.amount)
+			// Fee credits saturate; their recipients are never touched by
+			// the block's transactions (canDeferParallelFees), so summing
+			// first equals crediting one by one.
+			u256.SatAdd(t, t, &f.amount)
 		}
 	}
 	for _, r := range order {
@@ -1517,7 +1525,7 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 	var nopay map[types.Address]*uint256.Int
 	if !lenient && !ahead {
 		var err error
-		if nopay, err = p.finishStrict(concreteHeader, ibs, txs, usedGas); err != nil {
+		if nopay, err = p.finishStrict(concreteHeader, ibs, txs, receipts, usedGas); err != nil {
 			return nil, err
 		}
 	}
@@ -2217,7 +2225,7 @@ func collectParallelResults(txs []*transaction.Transaction, txResults []parallel
 				if k == len(c.fees) {
 					c.fees = append(c.fees, deferredFee{recipient: f.recipient})
 				}
-				c.fees[k].amount.Add(&c.fees[k].amount, &f.amount)
+				u256.SatAdd(&c.fees[k].amount, &c.fees[k].amount, &f.amount)
 			}
 			if isSkipped(i) {
 				continue
@@ -2268,7 +2276,7 @@ func collectParallelResults(txs []*transaction.Transaction, txResults []parallel
 				out.feeTotals[f.recipient] = t
 				out.feeOrder = append(out.feeOrder, f.recipient)
 			}
-			t.Add(t, &f.amount)
+			u256.SatAdd(t, t, &f.amount)
 		}
 	}
 	return out, true

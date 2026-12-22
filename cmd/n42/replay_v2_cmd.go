@@ -12,8 +12,10 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
@@ -27,6 +29,10 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/crypto/bls"
+	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/node"
 	"github.com/n42blockchain/N42/internal/replay"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -57,7 +63,7 @@ var replayV2Command = &cli.Command{
 		&cli.BoolFlag{Name: "compact-headers", Usage: "Write target headers in the compact storage codec (~4x smaller; read path accepts both formats)", Value: true},
 		&cli.BoolFlag{Name: "compact-txs", Usage: "Write target transactions in the compact storage codec (unsupported types fall back to proto; read path accepts both)", Value: true},
 		&cli.BoolFlag{Name: "compact-receipts", Usage: "Write target receipts in the compact storage codec (consensus fields + logs; Bloom recomputed on read; read path accepts both)", Value: true},
-		&cli.BoolFlag{Name: "compact-logs", Usage: "Write the target transaction-log table in the compact storage codec (address, topics, data; context fields come from the key; read path accepts both)", Value: true},
+		&cli.BoolFlag{Name: "compact-logs", Usage: "Deprecated no-op: the per-transaction log table is no longer written (logs live in the receipt blob)", Value: true},
 		&cli.BoolFlag{Name: "compact-bodies", Usage: "Serialize freezer bodies in the compact storage codec instead of proto (read path accepts both)", Value: true},
 		&cli.BoolFlag{Name: "virtual-td", Usage: "Skip all-zero TD rows (PoS TD=0); ReadTd synthesizes 0 for known headers via a DatabaseInfo marker", Value: true},
 		&cli.BoolFlag{Name: "snapshot-at-end", Usage: "Create snapshot after replay", Value: true},
@@ -77,6 +83,20 @@ var replayV2Command = &cli.Command{
 		&cli.IntFlag{Name: "bls-pool-size", Usage: "Total mobile-voter pool size", Value: 200000},
 		&cli.IntFlag{Name: "bls-committee", Usage: "Per-block committee size (ETH sync-committee reference)", Value: 512},
 		&cli.Uint64Flag{Name: "bls-ramp-blocks", Usage: "Blocks over which the active pool ramps from one committee up to pool-size", Value: 1000000},
+		&cli.StringFlag{Name: "p1-genesis", Usage: "Profile-1 genesis JSON (n42Profile 1): re-derive every replayed block to the mixed production standard, profile 1, on this genesis; implies --tree qmdb and the committee evidence of its committeePool"},
+		&cli.StringFlag{Name: "p1-validator-keys", Usage: "JSON array of hex BLS secret keys of the p1 genesis's hotstuff.validators, in list order (header seals and CommitQCs)"},
+		&cli.BoolFlag{Name: "p1-source-tx-rules", Usage: "profile 1 diagnostic: execute the source transactions under the --chain config's fork rules instead of profile 1's (all forks at 0, Amsterdam)"},
+		&cli.StringFlag{Name: "p1-repair-out", Usage: "profile 1: genesis alloc repair pass; inject a one-wei credit into fresh recipients of transfers that cannot pay the new-account state gas and the shortfall into senders that cannot pay, and write the summed credits (alloc delta JSON) to this file for replay-p1-genesis --extra-alloc"},
+		&cli.StringSliceFlag{Name: "p1-prelude", Usage: "profile 1: alloc delta JSON (replay-v2 --p1-repair-out); prelude blocks after the genesis carry signed transfers from the --p1-prelude-funder-key account that credit every delta address with its summed delta; repeatable; the genesis must come from replay-p1-genesis --prelude-delta with the same files and key"},
+		&cli.StringFlag{Name: "p1-prelude-funder-key", Usage: "profile 1: secret secp256k1 key file (64 hex) of the prelude funder (replay-p1-genesis --prelude-funder-key)"},
+		&cli.BoolFlag{Name: "block-witness", Usage: "Write each block's execution witness (state-read stream) to the BlockWitness table; off by default (about half of a replayed target's size; only the archive tools n42-ancient/n42-ancient-seal read it)", Value: false},
+		&cli.BoolFlag{Name: "p1-extend", Usage: "profile 1: extend a reserve-mode target (replay-p1-genesis --funder-reserve) from its funded source head H to --to H': extension blocks after H pay the source rewards of H+1..H' and the --p1-extend-credits from the prelude funder, then H+1..H' replay; needs the same --p1-prelude flags; writes p1-extension-<H+1>-<H'>.json and p1-extensions.json into the target dir"},
+		&cli.StringSliceFlag{Name: "p1-extend-credits", Usage: "profile 1 with --p1-extend: alloc delta JSON of a probe (--p1-extend --p1-repair-out on a copy of the target) for the same range; repeatable"},
+		&cli.StringFlag{Name: "p1-probe-out", Usage: "profile 1 with --p1-extend and --p1-repair-out (a probe on a copy of the target): write the probe result (credit-set digest, transfer digest, new credits found, head hash after the range) to this file; required for a probe"},
+		&cli.StringFlag{Name: "p1-extend-probe", Usage: "profile 1 with --p1-extend, no --p1-repair-out (the append): the --p1-probe-out file of a probe with the same --p1-extend-credits that found no new credit; required for a new append; the append refuses another credit set and is complete only at the probe's head hash"},
+		&cli.StringFlag{Name: "p1-tail-bundle", Usage: "profile 1: once the range is replayed and committed (head H), append one empty tail block H+1 (a gap block on the next slot, sealed and committed by the replay keys at view H+1) and write the snapshot bundle of pivot H, anchored by QC(H+1), into this directory (must hold no bundle files); the target head becomes H+1 and the tail marker (QMDBMeta p1_tail) makes the target final for this tool: any later run that would append a block (a higher --to, --p1-extend) is refused, and --p1-tail-bundle with an empty directory re-exports the same bundle without signing (also the retry after a failed export); the keys have signed view H+1 (vote floor >= H+1; a node started from the bundle enforces VAT(H+2)); not with --p1-extend"},
+		&cli.BoolFlag{Name: "verify-plain-qmdb", Usage: "qmdb tree: at the end of the run, check plain state against the QMDB tree (every row a live leaf with the same bytes, every leaf covered) and fail on any mismatch; default on with --p1-genesis, off otherwise"},
+		&cli.BoolFlag{Name: "p1-source-rewards", Usage: "profile 1: credit each source block's body rewards (historic APoS rewards) and list them in the replayed body"},
 		&cli.IntFlag{Name: "pprof.port", Usage: "If >0, serve net/http/pprof on this port for profiling", Value: 0},
 	},
 	Action: runReplayV2,
@@ -93,6 +113,8 @@ func runReplayV2(cliCtx *cli.Context) error {
 	cfg := replay.DefaultConfigV2()
 	cfg.SourcePath = cliCtx.String("source")
 	cfg.TargetPath = cliCtx.String("target")
+	cfg.WriteBlockWitness = cliCtx.Bool("block-witness")
+	fmt.Printf("replay-v2: block witness table writes: %v (--block-witness)\n", cfg.WriteBlockWitness)
 
 	// Resolve chain config
 	chainName := cliCtx.String("chain")
@@ -103,13 +125,63 @@ func runReplayV2(cliCtx *cli.Context) error {
 	if cfg.ChainConfig == nil {
 		return fmt.Errorf("unknown replay target chain %q", chainName)
 	}
-	if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
+	if path := cliCtx.String("p1-genesis"); path != "" {
+		g, keys, err := loadReplayProfile1(path, cliCtx.String("p1-validator-keys"))
+		if err != nil {
+			return err
+		}
+		cfg.Profile1Genesis, cfg.Profile1Keys = g, keys
+		cfg.Profile1SourceRewards = cliCtx.Bool("p1-source-rewards")
+		cfg.Profile1RepairOut = cliCtx.String("p1-repair-out")
+		deltas, key, err := loadReplayProfile1Prelude(cliCtx.StringSlice("p1-prelude"), cliCtx.String("p1-prelude-funder-key"))
+		if err != nil {
+			return err
+		}
+		cfg.Profile1PreludeDeltas, cfg.Profile1PreludeKey = deltas, key
+		cfg.Profile1Extend = cliCtx.Bool("p1-extend")
+		for _, p := range cliCtx.StringSlice("p1-extend-credits") {
+			d, err := replay.ReadP1AllocDelta(p)
+			if err != nil {
+				return fmt.Errorf("--p1-extend-credits: %w", err)
+			}
+			cfg.Profile1ExtendCredits = append(cfg.Profile1ExtendCredits, d)
+		}
+		if len(cfg.Profile1ExtendCredits) > 0 && !cfg.Profile1Extend {
+			return errors.New("--p1-extend-credits needs --p1-extend")
+		}
+		cfg.Profile1TailBundle = cliCtx.String("p1-tail-bundle")
+		cfg.Profile1ProbeOut = cliCtx.String("p1-probe-out")
+		if p := cliCtx.String("p1-extend-probe"); p != "" {
+			r, err := replay.ReadP1ProbeResult(p)
+			if err != nil {
+				return fmt.Errorf("--p1-extend-probe: %w", err)
+			}
+			cfg.Profile1ExtendProbe = r
+		}
+		if err := replay.CheckP1ExtendFlags(&cfg); err != nil {
+			return err
+		}
+		if cfg.Profile1Extend && key == nil {
+			return errors.New("--p1-extend needs --p1-prelude and --p1-prelude-funder-key")
+		}
+		if cliCtx.Bool("p1-source-tx-rules") {
+			cfg.Profile1TxRules = cfg.ChainConfig
+		}
+	} else if cliCtx.String("p1-repair-out") != "" || len(cliCtx.StringSlice("p1-prelude")) > 0 || cliCtx.String("p1-prelude-funder-key") != "" ||
+		cliCtx.Bool("p1-extend") || len(cliCtx.StringSlice("p1-extend-credits")) > 0 ||
+		cliCtx.String("p1-probe-out") != "" || cliCtx.String("p1-extend-probe") != "" || cliCtx.String("p1-tail-bundle") != "" {
+		return fmt.Errorf("--p1-repair-out, --p1-prelude, --p1-extend and --p1-tail-bundle need --p1-genesis")
+	} else if err := validateReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); err != nil {
 		return fmt.Errorf("validate replay target network binding: %w", err)
 	}
 
 	cfg.TreeType = cliCtx.String("tree")
 	cfg.QMDBUndoWindow = cliCtx.Int("qmdb-undo-window")
 	cfg.QMDBHistory = cliCtx.Bool("qmdb-history")
+	cfg.VerifyPlainQMDB = cfg.Profile1Genesis != nil
+	if cliCtx.IsSet("verify-plain-qmdb") {
+		cfg.VerifyPlainQMDB = cliCtx.Bool("verify-plain-qmdb")
+	}
 	cfg.EnableJMT = cliCtx.Bool("jmt")
 	cfg.EnableLtHash = cliCtx.Bool("lthash")
 	cfg.DisableGC = cliCtx.Bool("no-gc")
@@ -120,7 +192,7 @@ func runReplayV2(cliCtx *cli.Context) error {
 	rawdb.CompactHeaderWrites = cliCtx.Bool("compact-headers")
 	rawdb.CompactTxWrites = cliCtx.Bool("compact-txs")
 	rawdb.CompactReceiptWrites = cliCtx.Bool("compact-receipts")
-	rawdb.CompactLogWrites = cliCtx.Bool("compact-logs")
+	// --compact-logs is a deprecated no-op kept so existing scripts still parse.
 	rawdb.CompactBodyWrites = cliCtx.Bool("compact-bodies")
 	cfg.VirtualTd = cliCtx.Bool("virtual-td")
 	cfg.SnapshotAtEnd = cliCtx.Bool("snapshot-at-end")
@@ -192,13 +264,24 @@ func runReplayV2(cliCtx *cli.Context) error {
 	if exportErr := engine.RunPostExport(ctx); exportErr != nil {
 		return fmt.Errorf("post-export: %w", exportErr)
 	}
-	if bindErr := persistReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); bindErr != nil {
+	if cfg.Profile1Genesis != nil {
+		// A profile-1 target is a private chain (its genesis is the
+		// --p1-genesis file): bind it as "n42 init --chain private" does, so
+		// a node opens it with --chain private --profile n42.
+		if bindErr := persistReplayProfile1Binding(cfg.TargetPath, cfg.Profile1Genesis); bindErr != nil {
+			return fmt.Errorf("persist replay target network binding: %w", bindErr)
+		}
+	} else if bindErr := persistReplayTargetNetworkBinding(cfg.TargetPath, chainName, cfg.ChainConfig); bindErr != nil {
 		return fmt.Errorf("persist replay target network binding: %w", bindErr)
 	}
 
 	// Write stats
 	if stats != nil {
 		output := cliCtx.String("output")
+		if from, to, ok := engine.P1ExtensionRange(); ok {
+			// Per-range data of an extension run: stats.<H+1>-<H'>.json.
+			output = replay.P1RangePath(output, from, to)
+		}
 		data, _ := json.MarshalIndent(stats, "", "  ")
 		os.WriteFile(output, data, 0644)
 		fmt.Printf("Stats written to %s\n", output)
@@ -243,4 +326,95 @@ func persistReplayTargetNetworkBinding(targetPath, chainName string, chainCfg *p
 		return err
 	}
 	return node.PersistDataDirNetworkBinding(cfg, chainCfg, *genesisHash)
+}
+
+// persistReplayProfile1Binding writes the datadir network binding of a
+// profile-1 replay target: chain private, profile n42, the genesis's chain
+// config and hash.
+func persistReplayProfile1Binding(targetPath string, g *conf.Genesis) error {
+	gb, _, err := (&internalcore.GenesisBlock{GenesisConfig: g}).ToBlock()
+	if err != nil {
+		return err
+	}
+	cfg := DefaultConfig
+	cfg.NodeCfg.DataDir = targetPath
+	cfg.NodeCfg.Chain = "private"
+	cfg.NodeCfg.Profile = string(params.ExecutionProfileN42)
+	cfg.ChainCfg = g.Config
+	return node.PersistDataDirNetworkBinding(&cfg, g.Config, gb.Hash())
+}
+
+// loadReplayProfile1 reads the profile-1 genesis and the validators' BLS
+// secret keys for replay-v2 --p1-genesis.
+func loadReplayProfile1(genesisPath, keysPath string) (*conf.Genesis, []blscommon.SecretKey, error) {
+	g, err := loadReplayProfile1Genesis(genesisPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if keysPath == "" {
+		return nil, nil, errors.New("--p1-genesis needs --p1-validator-keys")
+	}
+	raw, err := os.ReadFile(keysPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--p1-validator-keys: %w", err)
+	}
+	var hexKeys []string
+	if json.Unmarshal(raw, &hexKeys) != nil {
+		return nil, nil, fmt.Errorf("--p1-validator-keys %s: not a JSON list of hex keys", keysPath)
+	}
+	keys := make([]blscommon.SecretKey, 0, len(hexKeys))
+	for i, h := range hexKeys {
+		// Errors never quote key material.
+		b, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(h), "0x"))
+		if err != nil || len(b) != 32 {
+			return nil, nil, fmt.Errorf("--p1-validator-keys: key %d is not 32 bytes of hex", i)
+		}
+		sk, err := bls.SecretKeyFromBytes(b)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--p1-validator-keys: key %d is not a valid BLS secret key", i)
+		}
+		keys = append(keys, sk)
+	}
+	return g, keys, nil
+}
+
+// loadReplayProfile1Genesis reads a profile-1 genesis JSON.
+func loadReplayProfile1Genesis(path string) (*conf.Genesis, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--p1-genesis: %w", err)
+	}
+	g := new(conf.Genesis)
+	if err := json.Unmarshal(raw, g); err != nil {
+		return nil, fmt.Errorf("--p1-genesis %s: %w", path, err)
+	}
+	if g.Config == nil || !g.Config.IsProfile1() {
+		return nil, fmt.Errorf("--p1-genesis %s: not a profile-1 genesis", path)
+	}
+	return g, nil
+}
+
+// loadReplayProfile1Prelude reads the prelude deltas and the funder key of
+// replay-v2 --p1-prelude. Both or neither must be given. Errors never quote
+// key material.
+func loadReplayProfile1Prelude(deltaPaths []string, keyPath string) ([]*replay.P1AllocDelta, *ecdsa.PrivateKey, error) {
+	if len(deltaPaths) == 0 && keyPath == "" {
+		return nil, nil, nil
+	}
+	if len(deltaPaths) == 0 || keyPath == "" {
+		return nil, nil, errors.New("--p1-prelude and --p1-prelude-funder-key go together")
+	}
+	key, err := crypto.LoadECDSA(keyPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("--p1-prelude-funder-key %s: not a 64-hex secp256k1 key", keyPath)
+	}
+	deltas := make([]*replay.P1AllocDelta, 0, len(deltaPaths))
+	for _, p := range deltaPaths {
+		d, err := replay.ReadP1AllocDelta(p)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--p1-prelude: %w", err)
+		}
+		deltas = append(deltas, d)
+	}
+	return deltas, key, nil
 }

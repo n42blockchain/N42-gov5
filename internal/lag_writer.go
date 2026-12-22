@@ -151,12 +151,15 @@ type lagWriteJob struct {
 	// tree then holds exactly this block's post-state); zero unless the
 	// journal is active.
 	hist qmdbHistoryInputs
-	// execRoot: the block's computed state root (ibs.LastIntermediateRoot,
+	// blockGas: the header gas figure execution returned (HeaderGasUsed),
+	// stored with the block's result.
+	blockGas uint64
+	// exec: the block's computed state root (ibs.LastIntermediateRoot,
 	// what the write stores as the executed result's root), read on the
-	// import goroutine at the hand-off; execRootOK false when there is none.
-	execRoot   types.Hash
-	execRootOK bool
-	ahead      *aheadExec // its read transaction is released once written
+	// import goroutine at the hand-off; exec.rootOK false when there is none.
+	// It also holds the EIP-7685 requests hash execution recorded.
+	exec  executedState
+	ahead *aheadExec // its read transaction is released once written
 	// post: the block's published post-state (nil when it published none),
 	// layered under an ahead run whose reads would otherwise reach the store
 	// without this block.
@@ -503,43 +506,20 @@ func (fw *framesWrite) wait() error {
 type logsPrep struct {
 	done chan struct{}
 	p    *rawdb.PreparedLogs
-	err  error
 }
 
 func startLogsPrep(receipts []*block.Receipt) *logsPrep {
 	lp := &logsPrep{done: make(chan struct{})}
 	go func() {
-		lp.p, lp.err = rawdb.PrepareLogs(receipts)
+		lp.p = rawdb.PrepareLogs(receipts)
 		close(lp.done)
 	}()
 	return lp
 }
 
-func (lp *logsPrep) wait() (*rawdb.PreparedLogs, error) {
+func (lp *logsPrep) wait() *rawdb.PreparedLogs {
 	<-lp.done
-	return lp.p, lp.err
-}
-
-// qmdbFlushRows captures a FlushTo for replay into a later transaction. The
-// tree hands every row fresh slices, so they are kept, not copied.
-type qmdbFlushRows struct {
-	rows []qmdbFlushRow
-}
-
-type qmdbFlushRow struct {
-	table      string
-	key, value []byte
-	del        bool
-}
-
-func (f *qmdbFlushRows) Put(table string, key, value []byte) error {
-	f.rows = append(f.rows, qmdbFlushRow{table: table, key: key, value: value})
-	return nil
-}
-
-func (f *qmdbFlushRows) Delete(table string, key []byte) error {
-	f.rows = append(f.rows, qmdbFlushRow{table: table, key: key, del: true})
-	return nil
+	return lp.p
 }
 
 // counts returns the captured rows by kind: entry puts, entry deletes, twig
@@ -561,22 +541,6 @@ func (f *qmdbFlushRows) counts() (ent, del, twig, leaf, other int) {
 		}
 	}
 	return
-}
-
-// replay writes the captured rows into tx, in capture order.
-func (f *qmdbFlushRows) replay(tx kv.RwTx) error {
-	for _, r := range f.rows {
-		var err error
-		if r.del {
-			err = tx.Delete(r.table, r.key)
-		} else {
-			err = tx.Put(r.table, r.key, r.value)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // lagInsert is a lag executor import's mode: whether its write may be
@@ -711,7 +675,7 @@ func (bc *BlockChain) lagAppliedIs(hash types.Hash, number uint64) bool {
 // needs two staged windows in both the computer and the tree, per-window
 // dead-row lists, and an eviction-aware FlushTo; it was not shipped (r95a).
 func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receipt, ibs *state.IntraBlockState,
-	nopay map[types.Address]*uint256.Int, ahead *aheadExec, early *stateWritePrep) error {
+	nopay map[types.Address]*uint256.Int, blockGas uint64, ahead *aheadExec, early *stateWritePrep) error {
 	handAt := time.Now()
 	// The block's CommitBlock needs nothing of the previous write: it starts
 	// now (or started in the root) and overlaps the wait below.
@@ -740,7 +704,7 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 			_ = frames.wait()
 		}
 		if logs != nil {
-			_, _ = logs.wait()
+			logs.wait()
 		}
 		return err
 	}
@@ -752,9 +716,20 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		handBusy = 1
 	}
 	_, _, handQueued := bc.LagStats()
-	doneWait, joined, err := bc.joinLagWriteMode(lean)
+	doneWait, joined, err := bc.joinLagWriteMode(true)
 	if err != nil {
 		return failed(err)
+	}
+	// The execution detached its read source from the tree (evmRecord). The
+	// eviction of the previous window needs one attached, and FlushTo's
+	// dead-row reclaim reads leaf blobs and entry rows through it: point both
+	// at a transaction opened now, after the previous write committed, so it
+	// sees every row that write put (flushQMDBThroughFreshView's rule).
+	capTx, err := bc.ChainDB.BeginRo(bc.headWriteContext())
+	if err != nil {
+		// The previous window is adopted and stays resident; the next
+		// eviction covers it.
+		return failed(fmt.Errorf("opening the capture transaction of block %d: %w", blk.Number64().Uint64(), err))
 	}
 	bc.lagWrite.lastWait.Store(int64(time.Since(tWait)))
 	if prevJob != nil {
@@ -765,7 +740,7 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 	}
 	hdr, _ := blk.Header().(*block.Header)
 	j := &lagWriteJob{blk: blk, hdr: hdr, hash: blk.Hash(), number: blk.Number64().Uint64(),
-		receipts: receipts, ibs: ibs, nopay: nopay, future: bc.receiptsFuture, ahead: ahead,
+		receipts: receipts, ibs: ibs, nopay: nopay, blockGas: blockGas, future: bc.receiptsFuture, ahead: ahead,
 		prep: prep, frames: frames, logs: logs, handAt: handAt, done: make(chan struct{}),
 		handBusy: handBusy, handQueued: handQueued}
 	rc := bc.qmdbRootComputer
@@ -782,10 +757,17 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		// Before StartFlushTo takes the tree's lock.
 		j.hist = bc.captureQMDBHistoryInputs()
 		j.gen = rc.AppliedState().Gen
-		j.capture = rc.StartFlushTo(&j.flush, joined)
+		j.capture = rc.StartFlushToFrom(&j.flush, joined, capTx, capTx.Rollback)
 		lagLeanCaptures.Add(1)
 	} else {
-		if _, err := rc.FlushTo(&j.flush); err != nil {
+		rc.SetCold(capTx)
+		if joined {
+			rc.EvictFlushed()
+		}
+		_, err := rc.FlushTo(&j.flush)
+		rc.SetCold(nil)
+		capTx.Rollback()
+		if err != nil {
 			rc.AbortFlushed()
 			return failed(fmt.Errorf("capturing QMDB rows of block %d: %w", j.number, err))
 		}
@@ -796,7 +778,7 @@ func (bc *BlockChain) lagWriteHandOff(blk *block.Block, receipts []*block.Receip
 		j.root = rc.Root()
 		j.hist = bc.captureQMDBHistoryInputs()
 	}
-	j.execRoot, j.execRootOK = ibs.LastIntermediateRoot()
+	j.exec = executedStateOf(ibs)
 	p := &bc.lagPipe
 	p.mu.Lock()
 	if par := p.parent; par != nil && par.hash == j.hash {
@@ -900,7 +882,8 @@ func (bc *BlockChain) joinLagWrite() error {
 }
 
 // joinLagWriteMode is joinLagWrite; with skipEvict the eviction is left to
-// the caller (the lean hand-off runs it in StartFlushTo). It also returns
+// the caller (the hand-off runs it with its capture transaction attached).
+// It also returns
 // how long it waited for the write to finish and whether it joined one
 // that succeeded.
 func (bc *BlockChain) joinLagWriteMode(skipEvict bool) (time.Duration, bool, error) {
@@ -928,7 +911,18 @@ func (bc *BlockChain) joinLagWriteMode(skipEvict bool) (time.Duration, bool, err
 	bc.lagWrite.inflight = nil
 	rc.CommitFlushed()
 	if !skipEvict {
-		rc.EvictFlushed()
+		// The eviction only runs with a read source attached (what it drops
+		// must be readable back); it reads nothing through it. Detached
+		// again: every reader points the tree at its own transaction.
+		if err := bc.ChainDB.View(bc.headWriteContext(), func(tx kv.Tx) error {
+			rc.SetCold(tx)
+			defer rc.SetCold(nil)
+			rc.EvictFlushed()
+			return nil
+		}); err != nil {
+			// Nothing evicted: the window stays in RAM until the next one.
+			log.Warn("lag writer: eviction after a durable write skipped", "number", j.number, "err", err)
+		}
 	}
 	return wait, true, nil
 }

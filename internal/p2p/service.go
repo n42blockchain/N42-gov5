@@ -57,6 +57,12 @@ type Service struct {
 	handshakeReady chan struct{}
 	handshakeOnce  sync.Once
 	protectedPeers map[peer.ID]struct{}
+	// deniedPeers maps a peer id to the time its local deny ends
+	// (DenyPeerFor); the gater refuses it until then.
+	deniedPeers sync.Map
+	// allowlistState: the Profile-1 validator connection allowlist
+	// (allowlist.go); off until SetConnectionAllowlist.
+	allowlistState
 	// emptyTopicWarned rate-limits the "published to a topic with no
 	// subscribers" warning, keyed by topic.
 	emptyTopicWarned sync.Map
@@ -75,6 +81,7 @@ type Service struct {
 	startupErrMu     sync.RWMutex
 	ctx              context.Context
 	host             host.Host
+	pinnedStore      *pinnedPeerstore // identify-private peerstore; nil when off
 	genesisHash      types.Hash
 	ping             *sync_pb.Ping
 	wg               sync.WaitGroup
@@ -134,6 +141,13 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		return nil, err
 	}
 	s.ipLimiter = leakybucket.NewCollector(ipLimit, ipBurst, 30*time.Second, true /* deleteEmptyBuckets */)
+
+	if cfg.IdentifyPrivate {
+		if err := s.setupPinnedPeerstore(); err != nil {
+			log.Error("Failed to set up identify-private peerstore", "err", err)
+			return nil, err
+		}
+	}
 
 	opts := s.buildOptions(ipAddr, s.privKey)
 	h, err := libp2p.New(opts...)
@@ -212,7 +226,7 @@ func (s *Service) Start() {
 		}
 	}
 
-	if !s.cfg.NoDiscovery {
+	if s.discoveryEnabled() {
 		ipAddr := utils.IPAddr()
 		listener, err := s.startDiscoveryV5(ipAddr, s.privKey)
 		if err != nil {
@@ -227,7 +241,13 @@ func (s *Service) Start() {
 		}
 		s.connectWithAllPeers(bootnodes)
 		s.dv5Listener = listener
-		go s.listenForNewNodes()
+		if s.cfg.IdentifyPrivate {
+			// Identify-private: discovered nodes carry their real
+			// addresses; only configured bootnodes are dialed.
+			log.Info("p2p identify-private: not dialing discv5-discovered nodes")
+		} else {
+			go s.listenForNewNodes()
+		}
 		utils.RunEvery(s.ctx, reconnectBootNode, func() {
 			s.ensureBootPeerConnections(bootnodes)
 		})
@@ -349,8 +369,36 @@ func (s *Service) Disconnect(pid peer.ID) error {
 	return s.host.Network().ClosePeer(pid)
 }
 
+// DenyPeerFor refuses every connection with pid, in either direction, for
+// d. Local only: nothing is sent to the peer. A protected (static) peer is
+// denied too; the caller decides who to deny.
+func (s *Service) DenyPeerFor(pid peer.ID, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.deniedPeers.Store(pid, time.Now().Add(d))
+}
+
+// isDenied reports whether pid is inside a DenyPeerFor period, dropping an
+// expired entry.
+func (s *Service) isDenied(pid peer.ID) bool {
+	v, ok := s.deniedPeers.Load(pid)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(v.(time.Time)) {
+		return true
+	}
+	s.deniedPeers.CompareAndDelete(pid, v)
+	return false
+}
+
 // Connect to a specific peer.
+// In identify-private mode the given addresses become pinned for pi.ID.
 func (s *Service) Connect(pi peer.AddrInfo) error {
+	if s.pinnedStore != nil {
+		s.pinnedStore.Pin(pi.ID, pi.Addrs...)
+	}
 	return s.host.Connect(s.ctx, pi)
 }
 

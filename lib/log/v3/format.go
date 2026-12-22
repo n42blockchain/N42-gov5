@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/holiman/uint256"
 )
 
 const (
@@ -191,6 +193,14 @@ func formatShared(value interface{}) (result interface{}) {
 
 	case error:
 		return v.Error()
+
+	case *uint256.Int:
+		// uint256 v1.3 String() is decimal; v1.2 was 0x hex. Keep the hex
+		// text that log consumers have always seen.
+		if v == nil {
+			return "nil"
+		}
+		return v.Hex()
 
 	case fmt.Stringer:
 		return v.String()

@@ -160,7 +160,7 @@ func (v *Validator) ValidateStateful(op *vm.UserOperation, state StateReader) er
 		balance := state.GetBalance(op.Sender)
 		if balance.Lt(requiredPrefund) {
 			return fmt.Errorf("%w: sender balance %s < required prefund %s",
-				vm.ErrInvalidUserOp, balance.String(), requiredPrefund.String())
+				vm.ErrInvalidUserOp, balance.Hex(), requiredPrefund.Hex())
 		}
 	}
 

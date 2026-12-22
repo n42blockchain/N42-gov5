@@ -9,7 +9,11 @@
 package replay
 
 import (
+	"crypto/ecdsa"
+
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
+	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -39,6 +43,13 @@ type ConfigV2 struct {
 	// ProofAtHeight can serve membership proofs at ANY height. Forces archival
 	// entry-row retention. See lib/qmdb/history.go.
 	QMDBHistory bool
+
+	// VerifyPlainQMDB (qmdb tree only): at the end of the run, check the
+	// target's plain state against the QMDB tree with the snapshot
+	// exporter's authentication (snapshotjoin.VerifyPlainQMDB) and fail the
+	// run on any mismatch. The replay-v2 command turns it on for
+	// --p1-genesis runs unless --verify-plain-qmdb says otherwise.
+	VerifyPlainQMDB bool
 
 	FillGaps     bool
 	GapPeriod    uint64
@@ -79,6 +90,61 @@ type ConfigV2 struct {
 	BLSPoolSize      int
 	BLSCommitteeSize int
 	BLSRampBlocks    uint64
+
+	// Profile1Genesis, when set, re-derives every replayed block to the mixed
+	// production standard, profile 1 (profile1.go): the target genesis and
+	// chain config come from it (n42Profile 1), the committee evidence from
+	// its hotstuff.committeePool, and Profile1Keys are the BLS secret keys of
+	// its hotstuff.validators in list order (header seals and CommitQCs).
+	Profile1Genesis *conf.Genesis
+	Profile1Keys    []blscommon.SecretKey
+	// Profile1SourceRewards credits each source block's body rewards
+	// (historic APoS rewards) in its profile-1 block and lists them in the
+	// body, after the dev block reward. Off: they are dropped.
+	Profile1SourceRewards bool
+	// Profile1TxRules, when set, is the chain config the source
+	// transactions execute under instead of the profile-1 config
+	// (diagnostic: measures which outcome changes the profile-1 fork rules
+	// cause). Headers, system calls and rewards stay profile 1.
+	Profile1TxRules *params.ChainConfig
+	// Profile1RepairOut, when set, runs a genesis alloc repair pass
+	// (engine_v2_p1repair.go): fixable failures are repaired by a state
+	// injection before the transaction and the summed credits are written
+	// to this file as an alloc delta for replay-p1-genesis --extra-alloc.
+	Profile1RepairOut string
+	// Profile1PreludeDeltas and Profile1PreludeKey, when the key is set, put
+	// prelude blocks between the genesis and the first source block
+	// (engine_v2_p1prelude.go): signed transfers from the funder key credit
+	// every delta address with its summed delta. The key is secret.
+	Profile1PreludeDeltas []*P1AllocDelta
+	Profile1PreludeKey    *ecdsa.PrivateKey
+	// Profile1Extend extends a reserve-mode target past its funded source
+	// head (engine_v2_p1extend.go): extension blocks after the head pay the
+	// source rewards of the new range and Profile1ExtendCredits (repair
+	// credits of the range, from a probe run) from the prelude funder
+	// (Profile1PreludeKey), then the range replays unchanged.
+	Profile1Extend        bool
+	Profile1ExtendCredits []*P1AllocDelta
+	// Profile1ProbeOut is where an extension probe (Profile1Extend with
+	// Profile1RepairOut, on a copy of the target) writes its result once
+	// its range is replayed (P1ProbeResult). Profile1ExtendProbe is the
+	// result an append (Profile1Extend without Profile1RepairOut) must
+	// match: same range, source, rules, credit set and transfers, no new
+	// credits; the append's head must reach the probe's head hash.
+	Profile1ProbeOut    string
+	Profile1ExtendProbe *P1ProbeResult
+	// Profile1TailBundle, when set, writes the snapshot bundle of the
+	// replayed head H into this directory once the run has committed its
+	// range (engine_v2_p1tail.go): one empty tail block H+1 is appended and
+	// committed so that header(H+1) and its CommitQC anchor the bundle. The
+	// target's head becomes H+1.
+	Profile1TailBundle string
+
+	// WriteBlockWitness writes each block's execution witness (state-read
+	// stream) to the BlockWitness table. Off by default: the table is about
+	// half of a replayed target and only the archive tools (n42-ancient,
+	// n42-ancient-seal) read it.
+	WriteBlockWitness bool
 }
 
 // DefaultConfigV2 returns a ConfigV2 with sensible defaults.

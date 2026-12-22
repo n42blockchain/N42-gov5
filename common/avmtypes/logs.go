@@ -51,6 +51,9 @@ func (l Log) MarshalJSON() ([]byte, error) {
 	var enc Log
 	enc.Address = l.Address
 	enc.Topics = l.Topics
+	if enc.Topics == nil {
+		enc.Topics = []avmutil.Hash{} // "topics": [] for a LOG0, as Ethereum; never null
+	}
 	enc.Data = l.Data
 	enc.BlockNumber = hexutil.Uint64(l.BlockNumber)
 	enc.TxHash = l.TxHash

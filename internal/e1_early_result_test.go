@@ -21,7 +21,7 @@ func TestE1ResultServesEarlyResult(t *testing.T) {
 	want.Root = root
 
 	bc := &BlockChain{}
-	bc.lagWrite.early.Store(&lagEarlyResult{hash: hash, root: root, future: fut, gone: make(chan struct{})})
+	bc.lagWrite.early.Store(&lagEarlyResult{hash: hash, exec: executedState{root: root, rootOK: true}, future: fut, gone: make(chan struct{})})
 
 	t.Run("on", func(t *testing.T) {
 		defer SetLagResultEarlyForTest(true)()

@@ -59,6 +59,10 @@ type TransactionArgs struct {
 	// Introduced by AccessListTxType transaction.
 	AccessList *avmtypes.AccessList `json:"accessList,omitempty"`
 	ChainID    *hexutil.Big         `json:"chainId,omitempty"`
+
+	// Introduced by SetCodeTxType (EIP-7702) transaction. A non-nil list,
+	// even an empty one, makes the call a set-code call.
+	AuthorizationList []RPCAuthorization `json:"authorizationList,omitempty"`
 }
 
 // RPCAuthorization represents an EIP-7702 authorization for RPC serialization
@@ -70,6 +74,59 @@ type RPCAuthorization struct {
 	R       *hexutil.Big      `json:"r"`
 	S       *hexutil.Big      `json:"s"`
 	YParity *hexutil.Uint64   `json:"yParity,omitempty"`
+}
+
+// toAuthorizationList converts the RPC authorization list into the internal
+// form. yParity is preferred over v when both are present; they must agree.
+func (args *TransactionArgs) toAuthorizationList() (transaction.AuthorizationList, error) {
+	if args.AuthorizationList == nil {
+		return nil, nil
+	}
+	list := make(transaction.AuthorizationList, 0, len(args.AuthorizationList))
+	for i, a := range args.AuthorizationList {
+		if a.ChainID == nil {
+			return nil, fmt.Errorf("authorizationList[%d]: missing chainId", i)
+		}
+		chainID, overflow := uint256.FromBig(a.ChainID.ToInt())
+		if overflow {
+			return nil, fmt.Errorf("authorizationList[%d]: chainId overflows uint256", i)
+		}
+		if a.R == nil || a.S == nil {
+			return nil, fmt.Errorf("authorizationList[%d]: missing r or s", i)
+		}
+		var v *uint256.Int
+		switch {
+		case a.YParity != nil:
+			v = uint256.NewInt(uint64(*a.YParity))
+			if a.V != nil {
+				vv, o := uint256.FromBig(a.V.ToInt())
+				if o || !vv.Eq(v) {
+					return nil, fmt.Errorf("authorizationList[%d]: yParity and v disagree", i)
+				}
+			}
+		case a.V != nil:
+			var o bool
+			if v, o = uint256.FromBig(a.V.ToInt()); o {
+				return nil, fmt.Errorf("authorizationList[%d]: v overflows uint256", i)
+			}
+		default:
+			return nil, fmt.Errorf("authorizationList[%d]: missing yParity", i)
+		}
+		r, o1 := uint256.FromBig(a.R.ToInt())
+		s, o2 := uint256.FromBig(a.S.ToInt())
+		if o1 || o2 {
+			return nil, fmt.Errorf("authorizationList[%d]: r or s overflows uint256", i)
+		}
+		list = append(list, &transaction.Authorization{
+			ChainID: *chainID,
+			Address: *avmtypes.ToastAddress(&a.Address),
+			Nonce:   uint64(a.Nonce),
+			V:       v,
+			R:       r,
+			S:       s,
+		})
+	}
+	return list, nil
 }
 
 // RPCTransaction represents a transaction that will serialize to the RPC representation of a transaction
@@ -151,6 +208,8 @@ func (args *TransactionArgs) setDefaults(ctx context.Context, api *API) error {
 			MaxPriorityFeePerGas: args.MaxPriorityFeePerGas,
 			Value:                args.Value,
 			Data:                 (*hexutil.Bytes)(&data),
+			AccessList:           args.AccessList,
+			AuthorizationList:    args.AuthorizationList,
 		}
 		pendingBlockNr := jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.PendingBlockNumber)
 		estimated, err := DoEstimateGas(ctx, api, callArgs, pendingBlockNr, rpcGasCap)
@@ -239,6 +298,16 @@ func (args *TransactionArgs) ToMessage(globalGasCap uint64, baseFee *big.Int) (t
 		return transaction.Message{}, errors.New("args.Value higher than 2^256-1")
 	}
 	msg := transaction.NewMessage(addr, avmtypes.ToastAddress(args.To), 0, val, gas, gp, gfc, gtc, nil, nil, data, accessList, false, true)
+	if args.AuthorizationList != nil {
+		if args.To == nil {
+			return transaction.Message{}, errors.New(`authorizationList requires a "to" address`)
+		}
+		authList, err := args.toAuthorizationList()
+		if err != nil {
+			return transaction.Message{}, err
+		}
+		msg = msg.WithAuthList(authList)
+	}
 	return msg, nil
 
 }
@@ -247,6 +316,41 @@ func (args *TransactionArgs) ToMessage(globalGasCap uint64, baseFee *big.Int) (t
 func (args *TransactionArgs) toTransaction() (*transaction.Transaction, error) {
 	var data transaction.TxData
 	switch {
+	case args.AuthorizationList != nil:
+		if args.To == nil {
+			return nil, errors.New(`authorizationList requires a "to" address`)
+		}
+		if args.MaxFeePerGas == nil || args.MaxPriorityFeePerGas == nil {
+			return nil, errors.New("set-code transaction requires maxFeePerGas and maxPriorityFeePerGas")
+		}
+		authList, err := args.toAuthorizationList()
+		if err != nil {
+			return nil, err
+		}
+		sc := &transaction.SetCodeTx{
+			To:       avmtypes.ToastAddress(args.To),
+			Nonce:    uint64(*args.Nonce),
+			Gas:      uint64(*args.Gas),
+			Data:     args.data(),
+			AuthList: authList,
+		}
+		if args.AccessList != nil {
+			sc.AccessList = avmtypes.ToastAccessList(*args.AccessList)
+		}
+		var overflow bool
+		if sc.GasFeeCap, overflow = uint256.FromBig((*big.Int)(args.MaxFeePerGas)); overflow {
+			return nil, errors.New("maxFeePerGas overflows uint256")
+		}
+		if sc.GasTipCap, overflow = uint256.FromBig((*big.Int)(args.MaxPriorityFeePerGas)); overflow {
+			return nil, errors.New("maxPriorityFeePerGas overflows uint256")
+		}
+		if sc.ChainID, overflow = uint256.FromBig((*big.Int)(args.ChainID)); overflow {
+			return nil, errors.New("chainID overflows uint256")
+		}
+		if sc.Value, overflow = uint256.FromBig((*big.Int)(args.Value)); overflow {
+			return nil, errors.New("value overflows uint256")
+		}
+		data = sc
 	case args.MaxFeePerGas != nil:
 		al := transaction.AccessList{}
 		if args.AccessList != nil {

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -51,7 +52,7 @@ import (
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
-	event "github.com/n42blockchain/N42/modules/event/v2"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/modules/state"
@@ -108,12 +109,18 @@ type API struct {
 	accountManager *accounts.Manager
 	chainConfig    *params.ChainConfig
 	rpcMaxGasPrice uint64
+	rpcMaxFilters  int // polling filter cap; 0 is filters.DefaultMaxFilters
 
 	gpo   *Oracle
 	p2p   P2PAdmin   // optional; nil until SetP2P is called
 	miner MinerAdmin // optional; nil until SetMiner is called
 
 	engineOverlay *engineOverlay
+
+	// safeHighWater is the highest block number served for "safe" and
+	// "finalized" on a commit-driven chain, so neither tag moves back while
+	// the process runs (committedSafeBlock).
+	safeHighWater atomic.Uint64
 
 	txIndex        *txlookup.Service       // optional cold tx-hash→block index; nil until SetTxIndexService
 	blockHashIndex *blockhashindex.Service // optional cold blockHash→number index; nil until SetBlockHashIndex
@@ -272,6 +279,7 @@ func (api *API) SetMiner(m MinerAdmin) {
 }
 
 func (api *API) Apis() []jsonrpc.API {
+	api.enableSnapshotTags()
 	nonceLock := new(AddrLocker)
 	return []jsonrpc.API{
 		{
@@ -299,7 +307,7 @@ func (api *API) Apis() []jsonrpc.API {
 			Service:   NewTxsPoolAPI(api),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(api, 5*time.Minute),
+			Service:   filters.NewFilterAPIWithLimit(api, 5*time.Minute, api.rpcMaxFilters),
 		}, {
 			Namespace: "n42",
 			Service:   NewConsensusAPI(api),
@@ -319,6 +327,10 @@ func (n *API) TxsPool() common.ITxsPool { return n.txspool }
 // SetRPCMaxGasPrice configures native transaction admission before RPC starts.
 // Zero keeps the historical 1000 gwei ceiling; it never disables fee checking.
 func (n *API) SetRPCMaxGasPrice(wei uint64) { n.rpcMaxGasPrice = wei }
+
+// SetRPCMaxFilters caps the polling filters installed at once; zero keeps
+// filters.DefaultMaxFilters. Call it before Apis.
+func (n *API) SetRPCMaxFilters(max int) { n.rpcMaxFilters = max }
 
 func (n *API) Database() kv.RwDB              { return n.db }
 func (n *API) Engine() consensus.Engine       { return n.engine }
@@ -341,6 +353,10 @@ func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.Int
 }
 
 func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.IntraBlockState {
+	blockNrOrHash, err := n.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return nil // StateUnavailableError reports why
+	}
 	if ibs := n.overlayState(tx, blockNrOrHash); ibs != nil {
 		return ibs
 	}
@@ -385,6 +401,14 @@ func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.
 		return nil
 	}
 
+	// Deferred catch-up history (--sync.defer-history): until the background
+	// backfill completes, changesets or index entries are missing for a range
+	// of blocks, and any as-of lookup below the head may need one of them.
+	if err := historyGapRefusal(tx, *blockNr); err != nil {
+		log.Debug("historical state refused", "block", *blockNr, "err", err)
+		return nil
+	}
+
 	// Same rule, different cause: with N42_NO_HISTORY_INDEX the inverted index
 	// is not being written, so NewPlainState cannot resolve a past height and
 	// would answer from whatever PlainState currently holds — the wrong value,
@@ -423,6 +447,53 @@ func (n *API) State(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) evmtypes.
 
 	stateReader := state.NewPlainState(tx, *blockNr+1)
 	return state.New(stateReader)
+}
+
+// historyGapRefusal returns changeset.ErrHistoryNotYetAvailable for a query
+// below the head while deferred catch-up history is being backfilled. The head
+// is read through tx, the same snapshot as the gap.
+func historyGapRefusal(tx kv.Tx, blockNr uint64) error {
+	gap, err := changeset.ReadHistoryGap(tx)
+	if err != nil {
+		return err
+	}
+	if !gap.Active {
+		return nil
+	}
+	head := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
+	if head != nil && blockNr >= *head {
+		return nil // latest reads PlainState, which is complete
+	}
+	return fmt.Errorf("%w: block %d (deferred catch-up history %d-%d is being backfilled)",
+		changeset.ErrHistoryNotYetAvailable, blockNr, gap.From, gap.To)
+}
+
+// plainStateGapRefusal is historyGapRefusal for a state.NewPlainState(tx, h)
+// reader, which reads the state as of the end of block h-1.
+func plainStateGapRefusal(tx kv.Tx, h uint64) error {
+	if h > 0 {
+		h--
+	}
+	return historyGapRefusal(tx, h)
+}
+
+// StateUnavailableError explains a nil State: it returns the deferred-history
+// refusal for blockNrOrHash, or nil when State was nil for another reason
+// (those keep their existing null result).
+func (n *API) StateUnavailableError(tx kv.Tx, blockNrOrHash jsonrpc.BlockNumberOrHash) error {
+	blockNrOrHash, err := n.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return err
+	}
+	_, blockHash, err := rpchelper.GetCanonicalBlockNumber(blockNrOrHash, tx)
+	if err != nil {
+		return nil
+	}
+	blockNr := rawdb.ReadHeaderNumber(tx, blockHash)
+	if blockNr == nil {
+		return nil
+	}
+	return historyGapRefusal(tx, *blockNr)
 }
 
 // deferredRefusesQuery decides whether the deferred-index gate refuses a query.
@@ -544,7 +615,61 @@ func (n *API) resolveForkchoiceTaggedBlock(number jsonrpc.BlockNumber) block.IBl
 	}); ok {
 		return reader.ForkchoiceTaggedBlock(number)
 	}
-	return nil
+	return n.committedSafeBlock()
+}
+
+// committedSafeBlock answers "safe" and "finalized" on a chain whose
+// canonical head moves only on a consensus commit (n42 native HotStuff; eth-el
+// answers them from the Engine API forkchoice above). It returns the block
+// at committed head - 1 (genesis at head 0): execution is deferred by one
+// block, so header(H+1).Root certifies the post-state of H and H's
+// execution result is certified only once H+1 is committed. The number
+// served never moves back while the process runs (safeHighWater). On a
+// datadir started from a snapshot bundle the floor is the pivot P (committed,
+// QC-anchored, its state in the bundle), never P - 1, whose header is only a
+// placeholder below the snapshot; P is held until the chain passes P + 1.
+// Below a datadir's first body the head itself is served until the next
+// commit. "latest" is the committed head; it can move back once at startup
+// when alignCanonicalToApplied pulls a canonical head that ran ahead of
+// execution back to the applied head. Nil on any other chain.
+func (n *API) committedSafeBlock() block.IBlock {
+	cc, ok := n.bc.(interface{ CanonicalByCommitOnly() bool })
+	if !ok || !cc.CanonicalByCommitOnly() {
+		return nil
+	}
+	current := n.bc.CurrentBlock()
+	if current == nil {
+		return nil
+	}
+	head := current.Number64().Uint64()
+	want := uint64(0)
+	if head > 0 {
+		want = head - 1
+	}
+	if hw := n.safeHighWater.Load(); hw > want {
+		want = hw
+	}
+	if b := n.snapshotBounds(); b.IsSnapshot() && want < b.StateFrom {
+		want = b.StateFrom
+	}
+	if want > head {
+		want = head // defensive: the canonical head was pulled back below the mark
+	}
+	var blk block.IBlock
+	if want == head {
+		blk = current
+	} else if b, err := n.bc.GetBlockByNumber(uint256.NewInt(want)); err == nil && b != nil {
+		blk = b
+	} else {
+		blk, want = current, head
+	}
+	for {
+		hw := n.safeHighWater.Load()
+		if want <= hw || n.safeHighWater.CompareAndSwap(hw, want) {
+			break
+		}
+	}
+	return blk
 }
 
 func (n *API) resolveForkchoiceTaggedHeader(number jsonrpc.BlockNumber) *block.Header {
@@ -671,7 +796,7 @@ func (s *BlockChainAPI) GetBalance(ctx context.Context, address avmcommon.Addres
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	balance := state.GetBalance(*avmtypes.ToastAddress(&address))
 	return (*hexutil.Big)(balance.ToBig()), nil
@@ -717,6 +842,9 @@ func normalizeBlockNumberForHistory(number jsonrpc.BlockNumber, bc common.IBlock
 	if number == jsonrpc.PendingBlockNumber || number == jsonrpc.LatestBlockNumber || number == jsonrpc.SafeBlockNumber || number == jsonrpc.FinalizedBlockNumber {
 		return number, nil
 	}
+	if number == jsonrpc.EarliestTagBlockNumber {
+		number = jsonrpc.EarliestBlockNumber // ungated callers keep the legacy meaning
+	}
 	if number < 0 {
 		return 0, fmt.Errorf("invalid block number: %d", number)
 	}
@@ -738,7 +866,7 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	code := state.GetCode(*avmtypes.ToastAddress(&address))
 	return code, nil
@@ -747,6 +875,8 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 // GetStorageAt returns the storage from the state at the given address, key and
 // block number. The rpc.LatestBlockNumber and rpc.PendingBlockNumber metadata block
 // numbers are also allowed.
+// The value is 32-byte, zero-padded DATA as the execution-apis spec requires
+// (a zero slot is 0x000...000, not "0x").
 func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address, key string, blockNrOrHash jsonrpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	tx, err := s.api.db.BeginRo(ctx)
 	if err != nil {
@@ -756,12 +886,13 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	var va uint256.Int
 	k := types.HexToHash(key)
 	state.GetState(address, &k, &va)
-	return va.Bytes(), nil
+	b32 := va.Bytes32()
+	return b32[:], nil
 }
 
 // GetStorageValues returns multiple storage values for a contract in a single call.
@@ -789,6 +920,9 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 
 	ibs := s.api.State(tx, bnOrHash)
 	if ibs == nil {
+		if err := s.api.StateUnavailableError(tx, bnOrHash); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("state not available")
 	}
 
@@ -956,6 +1090,10 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 	var header block.IHeader
 	var err error
 	if blockNr, ok := blockNrOrHash.Number(); ok {
+		blockNr, resolveErr := api.gateNumber(kindState, blockNr)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
 		resolvedBlockNr, resolveErr := normalizeBlockNumberForHistory(blockNr, api.BlockChain())
 		if resolveErr != nil {
 			return nil, resolveErr
@@ -983,6 +1121,9 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 
 	ibs := api.State(tx, blockNrOrHash)
 	if ibs == nil {
+		if err := api.StateUnavailableError(tx, blockNrOrHash); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("cannot load state")
 	}
 	if concreteState, ok := ibs.(*state.IntraBlockState); ok {
@@ -1091,6 +1232,10 @@ func (s *BlockChainAPI) Call(ctx context.Context, args TransactionArgs, blockNrO
 
 func BlockByNumber(ctx context.Context, number jsonrpc.BlockNumber, n *API) (block.IBlock, error) {
 	// Pending and latest both resolve to the current block
+	number, err := n.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, n.BlockChain())
 	if err != nil {
 		return nil, err
@@ -1165,6 +1310,9 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 		defer tx.Rollback()
 		statedb := n.State(tx, blockNrOrHash)
 		if statedb == nil {
+			if err := n.StateUnavailableError(tx, blockNrOrHash); err != nil {
+				return 0, err
+			}
 			return 0, errors.New("cannot load stateDB")
 		}
 		balance := statedb.GetBalance(*avmtypes.ToastAddress(args.From)) // from
@@ -1202,8 +1350,10 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 		args.Gas = (*hexutil.Uint64)(&gas)
 		result, err := DoCall(ctx, n, args, blockNrOrHash, nil, 0, gasCap)
 		if err != nil {
-			if errors.Is(err, internal.ErrIntrinsicGas) {
-				return true, nil, nil // Special case, raise gas limit
+			// Below the intrinsic cost or the calldata floor (EIP-7623; under
+			// Glamsterdam, EIP-7976 reports ErrFloorDataGas): raise the limit.
+			if errors.Is(err, internal.ErrIntrinsicGas) || errors.Is(err, internal.ErrFloorDataGas) {
+				return true, nil, nil
 			}
 			return true, nil, err // Bail out
 		}
@@ -1284,6 +1434,12 @@ func (s *BlockChainAPI) GetBlockByHash(ctx context.Context, hash avmcommon.Hash,
 	if block != nil {
 		return RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
 	}
+	// CP1 section 7: a hash below headersFrom is unknown, not an error.
+	if err != nil && s.api.snapshotBounds().IsSnapshot() {
+		if h, _ := s.api.BlockChain().GetHeaderByHash(avmtypes.ToastHash(hash)); h == nil {
+			return nil, nil
+		}
+	}
 	return nil, err
 }
 
@@ -1304,45 +1460,9 @@ func (s *BlockChainAPI) MinedBlock(ctx context.Context, address types.Address) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to create subscription: %w", err)
 	}
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Error("panic in MinedEntire subscription, recovered", "panic", r)
-			}
-		}()
-		entire := make(chan common.MinedEntireEvent, 20)
-		blocksSub, err := event.GlobalEvent.Subscribe(entire)
-		if err != nil {
-			log.Error("failed to subscribe to MinedEntireEvent", "err", err)
-			return
-		}
-		for {
-			select {
-			case b := <-entire:
-				// Type assert Entire from interface{} to *state.EntireCode
-				entireCode, ok := b.Entire.(state.EntireCode)
-				if !ok {
-					log.Warn("MinedEntireEvent.Entire is not state.EntireCode")
-					continue
-				}
-				var pushData state.EntireCode
-				pushData.Entire = entireCode.Entire.Clone()
-				pushData.Entire.Header.Root = types.Hash{}
-				pushData.Headers = entireCode.Headers
-				pushData.Codes = entireCode.Codes
-				pushData.Rewards = entireCode.Rewards
-				pushData.CoinBase = entireCode.CoinBase
-				log.Trace("send mining block", "addr", address, "blockNr", entireCode.Entire.Header.Number.Hex(), "blockTime", time.Unix(int64(entireCode.Entire.Header.Time), 0).Format(time.RFC3339))
-				notifier.Notify(rpcSub.ID, pushData)
-			case <-rpcSub.Err():
-				blocksSub.Unsubscribe()
-				return
-			case <-notifier.Closed():
-				blocksSub.Unsubscribe()
-				return
-			}
-		}
-	}()
+	go pumpMinedBlocks(address, rpcSub.Err(), notifier.Closed(), func(data interface{}) error {
+		return notifier.Notify(rpcSub.ID, data)
+	})
 	return rpcSub, nil
 }
 

@@ -81,7 +81,14 @@ func NewTxsPoolWithConfig(ctx context.Context, bc common.IBlockChain, depositCon
 		gasPrice:       uint256.NewInt(config.PriceLimit),
 	}
 
-	pool.currentState = StateClient(ctx, bc.DB())
+	// Profile 1 applies a proposal before it is committed, and a refused one
+	// stays applied: the pool must read the canonical head's state, or an
+	// operator's same-nonce replacement is refused "nonce too low".
+	if bc.Config().IsProfile1() {
+		pool.currentState = CanonicalStateClient(ctx, bc.DB())
+	} else {
+		pool.currentState = StateClient(ctx, bc.DB())
+	}
 	pool.pendingNonces = newTxNoncer(pool.currentState)
 	pool.priced = newTxPricedList(pool.all)
 	pool.reset(nil, bc.CurrentBlock())
@@ -417,7 +424,15 @@ func (pool *TxsPool) addTxs(txs []*transaction.Transaction, local, sync bool) []
 				localTxs = append(localTxs, txs[i])
 			}
 		}
-		event.GlobalEvent.Send(common.NewLocalTxsEvent{Txs: localTxs})
+		// TrySend, not Send: the subscriber is the tx gossip broadcaster
+		// (internal/sync/tx_broadcaster.go, 256-event buffer), whose
+		// publish can wait up to 8 s per batch when the transaction topic
+		// has no peers (p2p PublishToTopic with MinSyncPeers > 0), so peers
+		// leaving the topic could make every local submission wait here,
+		// and the promotion below with it. On a full buffer the oldest
+		// announcement is evicted: its transactions stay in the pool and
+		// are only not gossiped (event_trysend_evicted_total).
+		event.GlobalEvent.TrySend(common.NewLocalTxsEvent{Txs: localTxs})
 	}
 
 	done := pool.requestPromoteExecutables(dirtyAddrs)
@@ -629,6 +644,24 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if !pool.eip1559 && tx.Type() == transaction.DynamicFeeTxType {
 		return internal.ErrTxTypeNotSupported
 	}
+	// Profile 1 holds every fee field in 128 bits (tx_decode); block
+	// validity and the vote check refuse a wider one, so the pool does too.
+	if err := internal.CheckProfile1FeeWidth(pool.chainconfig, tx); err != nil {
+		return err
+	}
+	// Standard Profile 1 admits types 0, 1, 2 and 4 only; block validity
+	// refuses the rest, so the pool (and the ingest, which feeds it) does too.
+	if err := internal.CheckProfile1TxType(pool.chainconfig, tx.Type()); err != nil {
+		return err
+	}
+	// Profile 1 refuses a legacy transaction without a chain id, as the
+	// builder and the vote check do.
+	if err := internal.CheckProfile1Protected(pool.chainconfig, tx); err != nil {
+		if errors.Is(err, internal.ErrProfile1Unprotected) {
+			return ErrProfile1UnprotectedLegacy
+		}
+		return err
+	}
 	gasPrice := tx.GasPrice()
 
 	fromPtr := tx.From()
@@ -689,6 +722,11 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if sc := tx.BlobTxSidecar(); isOsaka && sc != nil && sc.Version == transaction.BlobSidecarVersion0 {
 		return ErrLegacyBlobSidecar
 	}
+	// Profile 1 caps the initcode of a creation from block 0, as execution
+	// does (C6).
+	if err := internal.CheckProfile1InitCode(pool.chainconfig, isGlamsterdam, tx.To() == nil, len(tx.Data())); err != nil {
+		return err
+	}
 	hasValue := tx.Value() != nil && !tx.Value().IsZero()
 	isSelfTransfer := tx.To() != nil && fromPtr != nil && *tx.To() == *fromPtr
 	intrGas, err := internal.IntrinsicGas(tx.Data(), tx.AccessList(), tx.AuthList(), tx.To() == nil, true, pool.istanbul, isShanghai, isPrague, isGlamsterdam, hasValue, isSelfTransfer)
@@ -697,6 +735,14 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	}
 	if tx.Gas() < intrGas {
 		return internal.ErrIntrinsicGas
+	}
+	// Profile 1: the calldata floor and the 2^24 cap on max(intrinsic,
+	// floor) are static includability rules; a transaction breaking them is
+	// never included, so refuse it here with the same computation.
+	if isGlamsterdam && pool.chainconfig.IsProfile1() {
+		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas); err != nil {
+			return err
+		}
 	}
 
 	// SetCode (EIP-7702) transactions are only valid from Prague, must target an
@@ -707,12 +753,22 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if err := validateSetCodeStructure(tx, isPrague); err != nil {
 		return err
 	}
+	// Profile 1: a self-sponsored authorization can never be included (the
+	// vote check's authority_is_sender rule), so keep it out of the pool.
+	if err := validateProfile1SelfSponsored(pool.chainconfig, tx, addr); err != nil {
+		return err
+	}
 
 	// EIP-7702 authorization restrictions (Prague+): at most one in-flight tx
 	// for a delegated account / pending authority, and an authority cannot be
 	// reserved by more than one in-flight transaction. Runs for every tx once
 	// Prague is active (a plain tx from a delegated account is also restricted);
 	// the authority-side check is a no-op for non-SetCode txs.
+	// Profile 1: a sender with code (a delegation included) is refused before
+	// the in-flight rules, which would otherwise answer first.
+	if pool.chainconfig.IsProfile1() && pool.hasCode(addr) {
+		return ErrProfile1SenderCode
+	}
 	if isPrague {
 		if err := pool.validateAuth(tx); err != nil {
 			return err
@@ -926,6 +982,7 @@ func (pool *TxsPool) reset(oldBlock, newBlock block.IBlock) {
 	}
 
 	pool.currentMaxGas = newBlock.GasLimit()
+	authorities, fullSweep := pool.newBlockAuthorities(oldBlock, newBlock)
 
 	if len(reinject) > 0 {
 		log.Debugf("Reinjecting stale transactions count %d", len(reinject))
@@ -934,6 +991,7 @@ func (pool *TxsPool) reset(oldBlock, newBlock block.IBlock) {
 	// are revalidated against the state of the block that just arrived, so they
 	// read it directly rather than through a batch taken before it.
 	pool.addTxsLocked(reinject, false, nil)
+	pool.evictCodeSenders(authorities, fullSweep)
 
 	// Update all fork indicators by next pending block number.
 	next := big.NewInt(1)
@@ -1214,11 +1272,20 @@ func (pool *TxsPool) scheduleLoop() {
 	}
 }
 
+// headEventBuffer sizes the pool's ChainHighestBlock channel. The commit
+// path publishes heads with TrySend, which never waits: when this buffer is
+// full the oldest queued head is evicted for the newest, so the loop always
+// sees the latest head. Skipping intermediate heads is safe here: the loop
+// resets from the last head it handled to the chain's CURRENT head, and reset
+// covers a multi-block gap (a linear extension needs no reinject; a reorg
+// walks both branches back to the common ancestor).
+const headEventBuffer = 16
+
 // blockChangeLoop listens for new block events and triggers pool resets.
 func (pool *TxsPool) blockChangeLoop() {
 	defer pool.wg.Done()
 
-	highestBlockCh := make(chan common.ChainHighestBlock)
+	highestBlockCh := make(chan common.ChainHighestBlock, headEventBuffer)
 	highestSub, _ := event.GlobalEvent.Subscribe(highestBlockCh)
 
 	oldBlock := pool.bc.CurrentBlock()
@@ -1241,12 +1308,22 @@ func (pool *TxsPool) blockChangeLoop() {
 			case <-pool.ctx.Done():
 				return
 			}
-			highestBlockCh = make(chan common.ChainHighestBlock)
+			highestBlockCh = make(chan common.ChainHighestBlock, headEventBuffer)
 			highestSub, _ = event.GlobalEvent.Subscribe(highestBlockCh)
 		case <-pool.ctx.Done():
 			highestSub.Unsubscribe()
 			return
 		case highestBlock, ok := <-highestBlockCh:
+			// Coalesce: the reset targets the chain's current head, so any
+			// heads queued behind this one are already covered by it.
+			for drained := false; ok && !drained; {
+				select {
+				case next := <-highestBlockCh:
+					highestBlock.Inserted = highestBlock.Inserted || next.Inserted
+				default:
+					drained = true
+				}
+			}
 			if ok && highestBlock.Inserted {
 				head := pool.bc.CurrentBlock()
 				// A block write fires this before the block is canonical; for an

@@ -7,11 +7,10 @@
 
 //go:build n42el
 
-// erigon's cltypes uses uint256.Int.ReverseBytes, which only exists in
-// uint256 ≥ v1.3. N42 is pinned to v1.2.3 (go.mod replace directive,
-// required for MainnetGenesisHash determinism). This file provides the
-// in-place 32-byte reversal that the patched call sites in eth1_block.go
-// and eth1_header.go invoke instead.
+// erigon's cltypes uses uint256.Int.ReverseBytes, which exists only in
+// erigon's uint256 fork, not in upstream holiman/uint256 (v1.3.2 included).
+// This file provides the in-place 32-byte reversal that the patched call
+// sites in eth1_block.go and eth1_header.go invoke instead.
 
 
 package cltypes

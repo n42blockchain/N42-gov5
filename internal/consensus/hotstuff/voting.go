@@ -10,9 +10,9 @@
 package hotstuff
 
 import (
+	"errors"
 	"time"
 
-	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
@@ -39,18 +39,25 @@ func (e *ConsensusEngine) processVote(vote *Vote, mt msgTiming) error {
 	receivedAt := mt.arrive
 	tLocked := time.Now()
 	view := e.roundState.CurrentView()
+	st := e.voteIntake(view)
+	st.received++
 
 	if vote.View != view {
+		st.viewMismatch++
 		return &ViewMismatchError{Current: view, Received: vote.View}
 	}
 
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
+		st.notLeader++
+		// Not counted; kept only for equivocation evidence (no BLS here).
+		e.noteSideVote(false, view, vote.Voter, vote.BlockHash, vote.Signature, mt.from)
 		return nil
 	}
 
 	// Validate voter index is within the known validator set.
 	vs := e.validatorSet()
 	if _, err := vs.GetPublicKey(vote.Voter); err != nil {
+		st.badVoter++
 		return err
 	}
 
@@ -79,15 +86,24 @@ func (e *ConsensusEngine) processVote(vote *Vote, mt msgTiming) error {
 			Validator: vote.Voter,
 			Hash1:     prevHash,
 			Hash2:     vote.BlockHash,
+
+			EvidenceKind: EvidenceKindVote,
+			PublicKey:    pk.Marshal(),
+			Msg1:         e.voteSigningMessage(view, prevHash),
+			Msg2:         e.voteSigningMessage(view, vote.BlockHash),
+			Sig1:         e.equivocationSigs[vote.Voter],
+			Sig2:         vote.Signature,
 		})
 		return nil
 	}
 
 	// Check collector exists and block hash matches.
 	if e.voteCollector == nil {
+		st.noCollector++
 		return nil
 	}
 	if vote.BlockHash != e.voteCollector.BlockHash() {
+		st.hashMismatch++
 		// A first-seen vote whose hash differs from the collector's is dropped
 		// here (it never enters the QC), but must still be recorded — once
 		// verified — so a LATER collector-hash vote from the same voter is
@@ -104,6 +120,7 @@ func (e *ConsensusEngine) processVote(vote *Vote, mt msgTiming) error {
 				return &InvalidSignatureError{View: view, ValidatorIndex: vote.Voter}
 			}
 			e.equivocationTracker[vote.Voter] = vote.BlockHash
+			e.equivocationSigs[vote.Voter] = append([]byte(nil), vote.Signature...)
 		}
 		return nil
 	}
@@ -125,6 +142,7 @@ func (e *ConsensusEngine) processVote(vote *Vote, mt msgTiming) error {
 	}
 
 	// Buffer vote for batch verification.
+	st.buffered++
 	e.prepareVoteBuf = append(e.prepareVoteBuf, pendingVote{
 		voter:    vote.Voter,
 		sigBytes: vote.Signature,
@@ -190,6 +208,7 @@ func (e *ConsensusEngine) flushPrepareVotes() error {
 	for _, pv := range valid {
 		if _, exists := e.equivocationTracker[pv.voter]; !exists {
 			e.equivocationTracker[pv.voter] = collectorHash
+			e.equivocationSigs[pv.voter] = append([]byte(nil), pv.sigBytes...)
 		}
 		if err := e.voteCollector.AddVerifiedVoteFromBytes(pv.voter, pv.sigBytes); err != nil {
 			if _, ok := err.(*DuplicateVoteError); ok {
@@ -216,6 +235,16 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	if e.voteCollector == nil || !e.voteCollector.HasQuorum(vs.QuorumSize()) || e.prepareQC != nil {
 		return nil
 	}
+	// E7a, deliberate and conservative: when voteRefusedAfterTimeout refuses
+	// a commit vote in view -- the node sent its own Timeout(view), or its
+	// vote journal is pending (floorPending), or view <= voteFloor -- the
+	// leader neither self-votes nor broadcasts PrepareQC(view). A leader
+	// that has left view (or may not vote in it) forms no certificate there;
+	// the followers' Round-1 votes are simply not turned into a PrepareQC by
+	// this node.
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
 
 	qc, err := e.voteCollector.BuildQCWithMessage(vs, e.voteSigningMessage(view, e.voteCollector.BlockHash()))
 	if err != nil {
@@ -227,13 +256,68 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	e.viewTiming.PrepareVoteCount = uint32(e.voteCollector.VoteCount())
 	e.prepareQC = qc
 	e.roundState.EnterPreCommit()
-	e.roundState.UpdateLockedQC(qc)
+	_, _ = e.adoptQC(qc, adoptSrc{name: "own-prepareqc", carrierView: view, quiet: true}) // qc.View == view: in place
 
 	blockHash := qc.BlockHash
 	prepareQCMsg := &PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}
 
-	if commitJournalEarly {
-		return e.broadcastPrepareQCThenSelfVote(view, blockHash, prepareQCMsg)
+	// v1.3.1 G1 (profile 1): the leader's own CommitVote passes the same
+	// Round-2 gate as a follower's (commitVoteAttested: imported AND
+	// durable). A leader whose sealed block's write failed (ErrStaleSeal
+	// after recordSealedOnParent) may still re-propose it in a later view;
+	// it must not certify a block it does not hold durably. The PrepareQC
+	// is still broadcast so the followers can vote; the self CommitVote is
+	// parked in pendingCommitQC and released by the durable import event
+	// (castHeldCommitVoteIfAttested -> castLeaderSelfCommitVote).
+	if e.twoPhaseVote && e.profile1() && !e.commitVoteAttested(blockHash) {
+		// The parked write (N42_LEADER_WRITE_AFTER_JOURNAL) is what makes the
+		// block durable here; it must not wait on a commit vote that in turn
+		// waits on it.
+		if leaderWriteAfterJournalEnabled {
+			e.fireWriteLatch(blockHash, "held")
+		}
+		if err := e.emit(EngineOutput{
+			Type: OutputBroadcast,
+			Message: &ConsensusMsg{
+				Type:    MsgPrepareQC,
+				Payload: prepareQCMsg,
+			},
+		}); err != nil {
+			// v1.3.1b: like the unheld path, release the formed-QC latch
+			// so the next arriving vote rebuilds and re-broadcasts the
+			// PrepareQC and sets the hold then. Keeping prepareQC set
+			// without a hold would leave the view wedged: no re-broadcast
+			// (the latch blocks it) and no self vote (nothing is held).
+			// The lock raised above stays (it is monotonic and verified).
+			e.prepareQC = nil
+			return err
+		}
+		held := PrepareQCMsg{View: view, BlockHash: blockHash, QC: qc.Clone()}
+		e.pendingCommitQC = &held
+		if contentionDiagEnabled {
+			e.viewTiming.Contention.commitVoteHeld = true
+		}
+		log.Info("two-phase vote: leader holding its own commit vote until the block is durable",
+			"view", view, "blockHash", blockHash)
+		return nil
+	}
+
+	// Committed-head vote rule: the leader's own CommitVote, like every
+	// block-endorsing signature, needs its block to extend this node's
+	// committed head. Otherwise only the PrepareQC (a certificate, not a vote
+	// of this node) is broadcast, as on the AM48 5a refusal below.
+	if !e.committedHeadAllowsOwn(view, blockHash, e.ownJustifyBlock(view, blockHash), "leader-commit") {
+		if leaderWriteAfterJournalEnabled {
+			e.fireWriteLatch(blockHash, "refused")
+		}
+		if err := e.emit(EngineOutput{
+			Type:    OutputBroadcast,
+			Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
+		}); err != nil {
+			e.prepareQC = nil
+			return err
+		}
+		return nil
 	}
 
 	// Journal the lock just advanced above together with the Round 2 commitment
@@ -242,6 +326,27 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	// stalls the view, which the pacemaker recovers from; releasing an
 	// unjournalled commitment is not recoverable.
 	if err := e.journalCommitVote(view, blockHash); err != nil {
+		if errors.Is(err, errVoteOrder) {
+			// AM48 5a refused the leader's own CommitVote: a vote in a higher
+			// view was already cast. The PrepareQC is a certificate, not a
+			// vote of this node: it is still broadcast (the lock was raised
+			// above as usual) and the latch stays set, so later votes do not
+			// rebuild it. Only the self CommitVote is withheld: nothing is
+			// signed or journalled for it.
+			if leaderWriteAfterJournalEnabled {
+				e.fireWriteLatch(blockHash, "refused")
+			}
+			if err := e.emit(EngineOutput{
+				Type:    OutputBroadcast,
+				Message: &ConsensusMsg{Type: MsgPrepareQC, Payload: prepareQCMsg},
+			}); err != nil {
+				// As on the held path: a PrepareQC that never left must be
+				// rebuilt by the next vote, so release the latch.
+				e.prepareQC = nil
+				return err
+			}
+			return nil
+		}
 		// Release the formed-QC latch so the next arriving vote retries this
 		// step instead of leaving the view wedged behind a PrepareQC that was
 		// built but never broadcast.
@@ -266,53 +371,65 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 			Payload: prepareQCMsg,
 		},
 	}); err != nil {
+		// The journal write succeeded but the PrepareQC never left: release
+		// the latch so the next vote rebuilds and re-sends it, instead of
+		// leaving the view to the pacemaker.
+		e.prepareQC = nil
 		return err
 	}
 
 	// Leader self-vote for CommitVote (Round 2).
 	commitMsg := e.commitSigningMessage(view, blockHash)
-	commitSig := e.secretKey.Sign(commitMsg)
+	commitSig, err := e.signLocked(commitMsg)
+	if err != nil {
+		log.Error("hotstuff: not casting the leader's CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
+	}
 	if e.commitCollector != nil {
 		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	}
 
-	if err := e.tryFormCommitQC(); err != nil {
-		return err
-	}
-	return e.pipelineAdvance(view, qc)
+	return e.tryFormCommitQC()
 }
 
-// broadcastPrepareQCThenSelfVote is tryFormPrepareQC's tail under
-// commitJournalEarly: the PrepareQC aggregates the followers' votes and is no
-// commitment of the leader's, so it leaves before the leader journals its own
-// lock and commitment, and the followers' Round 2 runs alongside that write.
-// The self commit vote is counted only once the commitment is durable; if the
-// journal fails the leader abstains in Round 2 and the CommitQC can still form
-// from the followers' votes.
-func (e *ConsensusEngine) broadcastPrepareQCThenSelfVote(view ViewNumber, blockHash types.Hash, prepareQCMsg *PrepareQCMsg) error {
-	if err := e.emit(EngineOutput{
-		Type: OutputBroadcast,
-		Message: &ConsensusMsg{
-			Type:    MsgPrepareQC,
-			Payload: prepareQCMsg,
-		},
-	}); err != nil {
-		return err
+// castLeaderSelfCommitVote releases the leader's own CommitVote held by
+// tryFormPrepareQC (v1.3.1 G1) once its block is imported and durable. It
+// journals the commitment first, exactly like the unheld path, and adds the
+// vote to the local collector at most once per view. If the journal write
+// fails, the hold is restored (v1.3.1b) so the next import notice retries;
+// the caller has already taken it out of pendingCommitQC. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
+	view, blockHash := held.View, held.BlockHash
+	if e.commitCollector == nil || e.commitCollector.BlockHash() != blockHash {
+		return nil
+	}
+	if e.roundState.HasCommitVotedInView(view) {
+		return nil
+	}
+	if e.voteRefusedAfterTimeout(view, "commit") {
+		return nil
+	}
+	if !e.committedHeadAllowsOwn(view, blockHash, e.ownJustifyBlock(view, blockHash), "leader-commit") {
+		return nil // committed-head vote rule: withheld
 	}
 	if err := e.journalCommitVote(view, blockHash); err != nil {
-		return err
+		if errors.Is(err, errVoteOrder) {
+			return nil // AM48 5a: refused for good, nothing to hold
+		}
+		if e.pendingCommitQC == nil && e.roundState.CurrentView() == view {
+			e.pendingCommitQC = held
+		}
+		return err // abstain for now: the commitment is not durable
 	}
-	if leaderWriteAfterJournalEnabled {
-		e.fireWriteLatch(blockHash, "journal")
+	log.Info("two-phase vote: leader casting its held commit vote", "view", view, "blockHash", blockHash)
+	commitSig, err := e.signLocked(e.commitSigningMessage(view, blockHash))
+	if err != nil {
+		log.Error("hotstuff: not casting the held leader CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		return nil
 	}
-	commitSig := e.secretKey.Sign(e.commitSigningMessage(view, blockHash))
-	if e.commitCollector != nil {
-		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
-	}
-	if err := e.tryFormCommitQC(); err != nil {
-		return err
-	}
-	return e.pipelineAdvance(view, &prepareQCMsg.QC)
+	_ = e.commitCollector.AddVote(e.myIndex, commitSig)
+	return e.tryFormCommitQC()
 }
 
 // processCommitVote processes a Round 2 (Commit) vote from a validator. mt
@@ -320,13 +437,15 @@ func (e *ConsensusEngine) broadcastPrepareQCThenSelfVote(view ViewNumber, blockH
 func (e *ConsensusEngine) processCommitVote(cv *CommitVote, mt msgTiming) error {
 	receivedAt := mt.arrive
 	tLocked := time.Now()
-	view := e.r2View()
+	view := e.roundState.CurrentView()
 
 	if cv.View != view {
 		return &ViewMismatchError{Current: view, Received: cv.View}
 	}
 
 	if !e.isLeader(e.myIndex, view, e.validatorSet()) {
+		// Not counted; kept only for equivocation evidence (no BLS here).
+		e.noteSideVote(true, view, cv.Voter, cv.BlockHash, cv.Signature, mt.from)
 		return nil
 	}
 
@@ -357,6 +476,13 @@ func (e *ConsensusEngine) processCommitVote(cv *CommitVote, mt msgTiming) error 
 			Validator: cv.Voter,
 			Hash1:     prevHash,
 			Hash2:     cv.BlockHash,
+
+			EvidenceKind: EvidenceKindCommitVote,
+			PublicKey:    pk.Marshal(),
+			Msg1:         e.commitSigningMessage(view, prevHash),
+			Msg2:         e.commitSigningMessage(view, cv.BlockHash),
+			Sig1:         e.commitEquivocationSigs[cv.Voter],
+			Sig2:         cv.Signature,
 		})
 		return nil // discard conflicting commit vote
 	}
@@ -377,6 +503,7 @@ func (e *ConsensusEngine) processCommitVote(cv *CommitVote, mt msgTiming) error 
 				return &InvalidSignatureError{View: view, ValidatorIndex: cv.Voter}
 			}
 			e.commitEquivocationTracker[cv.Voter] = cv.BlockHash
+			e.commitEquivocationSigs[cv.Voter] = append([]byte(nil), cv.Signature...)
 		}
 		return nil
 	}
@@ -443,6 +570,7 @@ func (e *ConsensusEngine) flushCommitVotes() error {
 	for _, pv := range valid {
 		if _, exists := e.commitEquivocationTracker[pv.voter]; !exists {
 			e.commitEquivocationTracker[pv.voter] = collectorHash
+			e.commitEquivocationSigs[pv.voter] = append([]byte(nil), pv.sigBytes...)
 		}
 		if err := e.commitCollector.AddVerifiedVoteFromBytes(pv.voter, pv.sigBytes); err != nil {
 			if _, ok := err.(*DuplicateVoteError); ok {
@@ -456,7 +584,7 @@ func (e *ConsensusEngine) flushCommitVotes() error {
 
 // tryFormCommitQC attempts to form a Commit QC from collected Round 2 votes.
 func (e *ConsensusEngine) tryFormCommitQC() error {
-	view := e.r2View()
+	view := e.roundState.CurrentView()
 	vs := e.validatorSet()
 
 	// Flush remaining buffered votes before checking quorum.
@@ -471,14 +599,6 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 	}
 
 	blockHash := e.commitCollector.BlockHash()
-	// Committed floor (see processDecide): never commit, or announce, a
-	// block that conflicts with this node's own committed chain.
-	if e.checkCommittedFloor(blockHash) == floorRefuse {
-		log.Error("hotstuff: CommitQC NOT committed locally: block conflicts with this node's committed block",
-			"view", view, "blockHash", blockHash)
-		metricVoteCommittedFloor.Inc()
-		return nil // the view times out; no Decide is broadcast
-	}
 	commitMsg := e.commitSigningMessage(view, blockHash)
 	commitQC, err := e.commitCollector.BuildQCWithMessage(vs, commitMsg)
 	if err != nil {
@@ -492,12 +612,7 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 
 	log.Info("block committed!", "view", view, "blockHash", blockHash)
 
-	if e.trailingActive {
-		// The view already moved on (pipelinePropose): keep its phase.
-		e.roundState.CommitKeepPhase(commitQC.Clone())
-	} else {
-		e.roundState.Commit(commitQC.Clone())
-	}
+	e.roundState.Commit(commitQC.Clone())
 
 	// Broadcast Decide.
 	decide := &Decide{
@@ -524,10 +639,6 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 	}); err != nil {
 		return err
 	}
-	if e.trailingActive {
-		e.trailing.committed = true
-		return nil
-	}
 
 	nextView := view + 1
 	if err := e.advanceToView(nextView); err != nil {
@@ -550,7 +661,7 @@ func batchVerifyVotes(votes []pendingVote) []pendingVote {
 		if VerifyBLSSignature(votes[0].sigBytes, votes[0].pk, votes[0].message) {
 			return votes
 		}
-		log.Warn("BLS vote verification failed (single)", "voter", votes[0].voter)
+		warnRefusal(refuseSignature, "BLS vote verification failed (single)", "voter", votes[0].voter)
 		return nil
 	}
 
@@ -565,6 +676,7 @@ func batchVerifyVotes(votes []pendingVote) []pendingVote {
 	}
 
 	// Batch verify all at once.
+	notePairingCheck()
 	ok, err := blst.VerifyMultipleSignaturesVarMsg(sigs, msgs, pks)
 	if err == nil && ok {
 		return votes // All valid.
@@ -572,16 +684,16 @@ func batchVerifyVotes(votes []pendingVote) []pendingVote {
 
 	// Batch failed: fall back to individual verification to find bad votes.
 	if err != nil {
-		log.Warn("BLS batch verification error, falling back to individual", "err", err, "count", len(votes))
+		warnRefusal(refuseSignature, "BLS batch verification error, falling back to individual", "err", err, "count", len(votes))
 	} else {
-		log.Warn("BLS batch verification failed, isolating invalid signatures", "count", len(votes))
+		warnRefusal(refuseSignature, "BLS batch verification failed, isolating invalid signatures", "count", len(votes))
 	}
 	valid := make([]pendingVote, 0, len(votes))
 	for _, v := range votes {
 		if VerifyBLSSignature(v.sigBytes, v.pk, v.message) {
 			valid = append(valid, v)
 		} else {
-			log.Warn("BLS vote verification failed (individual fallback)", "voter", v.voter)
+			warnRefusal(refuseSignature, "BLS vote verification failed (individual fallback)", "voter", v.voter)
 		}
 	}
 	return valid

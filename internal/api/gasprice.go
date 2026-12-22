@@ -104,7 +104,10 @@ func NewOracle(backend common.IBlockChain, miner common.IMiner, chainConfig *par
 
 	cache, _ := lru.New(2048)
 
-	highestBlockCh := make(chan common.ChainHighestBlock, 10)
+	// The commit path publishes heads with TrySend: when this buffer is full
+	// the oldest queued head is evicted for the newest. Skipping heads is
+	// safe: a head whose parent is not the last one seen purges the cache.
+	highestBlockCh := make(chan common.ChainHighestBlock, 256)
 	highestSub, err := event.GlobalEvent.Subscribe(highestBlockCh)
 	if err != nil {
 		log.Warn("failed to subscribe to ChainHighestBlock events for gas price cache invalidation", "err", err)

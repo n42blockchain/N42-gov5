@@ -127,5 +127,5 @@ func TestWaveOverlapPipeline(t *testing.T) {
 	}
 	want := run(false)
 	got := run(true)
-	requireSameTables(t, want, got, "wave overlap levers")
+	requireSameDumps(t, want, got, "wave overlap levers")
 }

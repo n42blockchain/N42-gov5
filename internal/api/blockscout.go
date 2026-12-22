@@ -116,6 +116,10 @@ func (s *BlockChainAPI) Hashrate() hexutil.Uint64 {
 // PendingBlockNumber and LatestBlockNumber both return the current head block.
 // Negative numbers (other than the two special values above) are rejected.
 func (s *BlockChainAPI) getBlockByNumber(number jsonrpc.BlockNumber) (block.IBlock, error) {
+	number, err := s.api.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, s.api.BlockChain())
 	if err != nil {
 		return nil, err
@@ -200,6 +204,10 @@ func (s *BlockChainAPI) GetUncleByBlockNumberAndIndex(ctx context.Context, block
 
 // getBlockByNumber resolves a block by its jsonrpc.BlockNumber for TransactionAPI.
 func (s *TransactionAPI) getBlockByNumber(number jsonrpc.BlockNumber) (block.IBlock, error) {
+	number, err := s.api.gateNumber(kindBlock, number)
+	if err != nil {
+		return nil, err
+	}
 	resolvedNumber, err := normalizeBlockNumberForHistory(number, s.api.BlockChain())
 	if err != nil {
 		return nil, err
@@ -340,6 +348,7 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 	}
 	baseFee := headerBaseFee.ToBig()
 
+	prewarmRPCSenders(txs)
 	result := make([]*BlockReceipt, len(receipts))
 	for i, receipt := range receipts {
 		tx := txs[i]
@@ -371,7 +380,8 @@ func (s *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash json
 			br.ContractAddress = addr
 		}
 
-		if receipt.Logs != nil {
+		// geth serves "logs": [] for a receipt without logs, never null.
+		if len(receipt.Logs) > 0 {
 			br.Logs = avmtypes.FromastLogs(receipt.Logs)
 		} else {
 			br.Logs = []*avmtypes.Log{}
@@ -418,6 +428,10 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 	}
 	defer tx.Rollback()
 
+	blockNrOrHash, err = s.api.gateSelector(tx, kindState, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
 	if src := s.api.proofSource; src != nil {
 		if n, ok := proofBlockNumber(tx, blockNrOrHash); ok {
 			res, err := src.ProveAt(ctx, tx, address, storageKeys, n)
@@ -889,6 +903,9 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	var ibs *state.IntraBlockState
 	err := s.api.Database().View(ctx, func(t kv.Tx) error {
 		if err := rawdb.CheckHistoricalState(uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
+			return err
+		}
+		if err := plainStateGapRefusal(t, uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
 			return err
 		}
 		stateReader := state.NewPlainState(t, uint256ToUint64OrZero(baseHeader.Number64()))

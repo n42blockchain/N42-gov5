@@ -171,29 +171,42 @@ func (r *Receipt) SetBloom(b Bloom) {
 	r.bloom = &b
 }
 
-// receiptFields is Receipt without its methods, for the JSON codec below.
-type receiptFields Receipt
-
-// receiptJSON is the JSON shape Receipt had with an inline Bloom field:
-// every exported field in order, the bloom last.
+// receiptJSON is the JSON shape Receipt had with an inline Bloom field: every
+// exported field, in the same order (MarshalJSON is in json_quantity.go).
 type receiptJSON struct {
-	*receiptFields
-	Bloom Bloom `json:"logsBloom" gencodec:"required"`
+	Type              uint8  `json:"type,omitempty"`
+	PostState         []byte `json:"root"`
+	Status            uint64 `json:"status"`
+	CumulativeGasUsed uint64 `json:"cumulativeGasUsed" gencodec:"required"`
+	Bloom             Bloom  `json:"logsBloom"         gencodec:"required"`
+	Logs              []*Log `json:"logs"              gencodec:"required"`
+
+	TxHash          types.Hash    `json:"transactionHash" gencodec:"required"`
+	ContractAddress types.Address `json:"contractAddress"`
+	GasUsed         uint64        `json:"gasUsed" gencodec:"required"`
+
+	BlockHash        types.Hash   `json:"blockHash,omitempty"`
+	BlockNumber      *uint256.Int `json:"blockNumber,omitempty"`
+	TransactionIndex uint         `json:"transactionIndex"`
 }
 
-// MarshalJSON encodes r as encoding/json encoded the receipt when its
-// bloom was an exported field.
-func (r Receipt) MarshalJSON() ([]byte, error) {
-	return json.Marshal(receiptJSON{receiptFields: (*receiptFields)(&r), Bloom: r.GetBloom()})
+func (r *Receipt) toJSON() receiptJSON {
+	return receiptJSON{Type: r.Type, PostState: r.PostState, Status: r.Status, CumulativeGasUsed: r.CumulativeGasUsed,
+		Bloom: r.GetBloom(), Logs: r.Logs, TxHash: r.TxHash, ContractAddress: r.ContractAddress, GasUsed: r.GasUsed,
+		BlockHash: r.BlockHash, BlockNumber: r.BlockNumber, TransactionIndex: r.TransactionIndex}
 }
 
 // UnmarshalJSON is MarshalJSON's inverse.
 func (r *Receipt) UnmarshalJSON(data []byte) error {
-	var dec receiptJSON
-	dec.receiptFields = (*receiptFields)(r)
+	// Decoding into the current values keeps a field the input omits, as the
+	// default decoder does.
+	dec := r.toJSON()
 	if err := json.Unmarshal(data, &dec); err != nil {
 		return err
 	}
+	r.Type, r.PostState, r.Status, r.CumulativeGasUsed = dec.Type, dec.PostState, dec.Status, dec.CumulativeGasUsed
+	r.Logs, r.TxHash, r.ContractAddress, r.GasUsed = dec.Logs, dec.TxHash, dec.ContractAddress, dec.GasUsed
+	r.BlockHash, r.BlockNumber, r.TransactionIndex = dec.BlockHash, dec.BlockNumber, dec.TransactionIndex
 	r.SetBloom(dec.Bloom)
 	return nil
 }

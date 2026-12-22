@@ -8,6 +8,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // EarlySource answers the reads of a PostState published before its block
@@ -108,7 +109,7 @@ func (r *PostStateReader) earlyAccountData(src EarlySource, address types.Addres
 		if b != nil {
 			acc.Copy(b)
 		}
-		acc.Balance.Add(&acc.Balance, delta)
+		u256.SatAdd(&acc.Balance, &acc.Balance, delta)
 	}
 	// An empty account is absent, as the complete snapshot answers.
 	if acc == nil || accountIsEmpty(acc) {

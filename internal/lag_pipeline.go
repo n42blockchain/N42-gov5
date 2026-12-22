@@ -387,7 +387,7 @@ func (bc *BlockChain) checkAvailability(blk block.IBlock, hdr *block.Header, bod
 	// mismatch is the equivocation the import reports.
 	if target, terr := deferredTarget(hdr, parent, lookup); terr == nil {
 		if want, rerr := executedOrSeededResult(bc.chainConfig, tx, target); rerr == nil {
-			if err := compareDeferredResult(hdr, want); err != nil {
+			if err := compareDeferredResult(bc.chainConfig, hdr, target, want); err != nil {
 				reportLaggedEquivocation(hdr, target, err)
 				return false, err
 			}

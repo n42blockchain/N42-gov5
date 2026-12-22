@@ -93,6 +93,18 @@ func PlainGenerateCompositeStorageKey(address []byte, key []byte) []byte {
 	return compositeKey
 }
 
+// SplitPlainStorageKey splits a plain storage key addr(20) + slot(32) into its
+// parts. Plain storage keys carry no incarnation: any other length is not a
+// storage key of this database and ok is false.
+func SplitPlainStorageKey(k []byte) (addr types.Address, slot types.Hash, ok bool) {
+	if len(k) != types.AddressLength+types.HashLength {
+		return addr, slot, false
+	}
+	copy(addr[:], k[:types.AddressLength])
+	copy(slot[:], k[types.AddressLength:])
+	return addr, slot, true
+}
+
 // StorageIndexChunkKey is the StorageHistory seek key for a plain storage
 // key: addr(20) + slot(32) + blockNum(8). It must match the chunk keys that
 // writeIndex derives from the same 52-byte changeset key.

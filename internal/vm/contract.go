@@ -26,6 +26,7 @@ package vm
 import (
 	"github.com/holiman/uint256"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 )
 
 // ContractRef is a reference to the contract's backing object
@@ -179,21 +180,15 @@ func (c *Contract) isCode(udest uint64) bool {
 	// If we do have a hash, that means it's a 'regular' contract. For regular
 	// contracts ( not temporary initcode), we store the analysis in a map
 	if c.CodeHash != (types.Hash{}) {
+		if GlobalCodeAnalysisCache != nil {
+			c.analysis = cachedAnalysis(c)
+			return isCodeFromAnalysis(c.analysis, udest)
+		}
 		// Does parent context have the analysis?
 		analysis, exist := c.jumpdests[c.CodeHash]
 		if !exist {
-			// Check cross-block cache first (Aptos AIP-107 inspired).
-			if GlobalCodeAnalysisCache != nil {
-				analysis, exist = GlobalCodeAnalysisCache.Get(c.CodeHash)
-			}
-			if !exist {
-				// Do the analysis and save in parent context
-				analysis = codeBitmap(c.Code)
-				// Store in cross-block cache for future blocks.
-				if GlobalCodeAnalysisCache != nil {
-					GlobalCodeAnalysisCache.Put(c.CodeHash, analysis)
-				}
-			}
+			// Do the analysis and save in parent context
+			analysis = codeBitmap(c.Code)
 			c.jumpdests[c.CodeHash] = analysis
 		}
 		// Also stash it in current contract for faster access
@@ -210,6 +205,32 @@ func (c *Contract) isCode(udest uint64) bool {
 	}
 
 	return isCodeFromAnalysis(c.analysis, udest)
+}
+
+// cachedAnalysis resolves the JUMPDEST bitmap through the process-wide cache
+// (Aptos AIP-107 inspired) with the same guards as execView: a hit must match
+// the contract's code length and edge bytes, and a new entry is stored only
+// after keccak256(Code) == CodeHash (once per hash). On a mismatch the bitmap
+// is computed frame-local and nothing is cached; the cached entry stays.
+//
+// The per-transaction jumpdests map is bypassed here: it is keyed by hash
+// alone and would hand one frame's bitmap to another frame claiming the
+// same hash with different code.
+func cachedAnalysis(c *Contract) []uint64 {
+	if entry := GlobalCodeAnalysisCache.entry(c.CodeHash); entry != nil && entry.hasFP {
+		if entry.matches(c.Code) {
+			return entry.analysis
+		}
+		codeHashMismatch(c, "cached code differs")
+		return codeBitmap(c.Code)
+	}
+	analysis := codeBitmap(c.Code)
+	if computed := crypto.Keccak256Hash(c.Code); computed != c.CodeHash {
+		codeHashMismatch(c, "hash mismatch", "computed", computed)
+		return analysis
+	}
+	GlobalCodeAnalysisCache.putVerified(c.CodeHash, c.Code, analysis, nil)
+	return analysis
 }
 
 // AsDelegate sets the contract to be a delegate call and returns the current

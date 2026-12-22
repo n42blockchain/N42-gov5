@@ -1,0 +1,38 @@
+# Producers behind the allowlists in internal/rpcjsoncheck/iface_test.go
+# (allowedInterfaceResults). The allowlist says "reviewed: no uint256 can reach
+# this interface-typed result". If the body of one of these functions changes,
+# that review is void: re-review, then run `make uint256-sweep-update`.
+# Format: <file> <Func or Recv.Func>
+internal/api/block_args.go RPCMarshalBlock
+internal/api/block_args.go RPCMarshalHeader
+internal/api/api_transaction.go TransactionAPI.GetTransactionReceipt
+internal/api/blockscout.go BlockChainAPI.Syncing
+internal/api/debug_trace.go DebugAPI.GetBadBlocks
+internal/api/debug_trace.go DebugAPI.TraceTransaction
+internal/api/debug_trace.go DebugAPI.TraceBlockByNumber
+internal/api/debug_trace.go DebugAPI.TraceBlockByHash
+internal/api/debug_trace.go DebugAPI.TraceCall
+internal/api/debug_trace.go formatLogs
+internal/api/otterscan_api.go OtterscanAPI.GetBlockDetails
+internal/api/otterscan_api.go OtterscanAPI.GetBlockTransactions
+internal/api/otterscan_api.go OtterscanAPI.SearchTransactionsBefore
+internal/api/otterscan_api.go OtterscanAPI.SearchTransactionsAfter
+internal/api/rpc_extra.go AdminAPI.Peers
+internal/api/rpc_extra.go PersonalAPI.ListWallets
+internal/api/hotstuff_reconfig_api.go HotStuffReconfigAPI.PendingReconfigChanges
+internal/api/filters/api.go FilterAPI.GetFilterChanges
+internal/ethel/engineapi/eth_namespace.go EthAPIMinimal.Syncing
+internal/tracers/api.go API.TraceBlockByNumber
+internal/tracers/api.go API.TraceBlockByHash
+internal/tracers/api.go API.TraceBlock
+internal/tracers/api.go API.TraceTransaction
+internal/tracers/api.go API.TraceCall
+internal/tracers/trace_api.go buildReplay
+internal/tracers/trace_api.go TraceAPI.ReplayTransaction
+internal/tracers/trace_api.go TraceAPI.ReplayBlockTransactions
+internal/tracers/trace_api.go TraceAPI.Call
+internal/tracers/logger/logger.go formatLogs
+internal/distributed/coprocessor/rpcapi.go API.GetTaskStatus
+internal/distributed/coprocessor/rpcapi.go API.Status
+internal/mobileverify/rpcapi.go API.Status
+conf/genesis_json_quantity.go Genesis.MarshalJSON

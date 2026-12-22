@@ -12,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // N42_FINALIZE_HOIST_DETACH=1: the root walk's pending-credit list and the
@@ -338,7 +339,7 @@ func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []typ
 					slab = slab[1:]
 					normaliseCreditBase(a, base)
 				}
-				a.Balance.Add(&a.Balance, &bi.increase)
+				u256.SatAdd(&a.Balance, &a.Balance, &bi.increase)
 				bi.detached = true
 				ch.d.addrs = append(ch.d.addrs, addr)
 				ch.d.accts = append(ch.d.accts, a)

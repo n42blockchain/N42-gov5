@@ -224,21 +224,10 @@ func ReadReceiptByTxHash(db kv.Tx, txHash types.Hash) (*block.Receipt, uint64, u
 }
 
 // WriteReceipts stores all the transaction receipts belonging to a block.
+// Logs live only inside the per-block receipt blob; the legacy per-tx
+// modules.Log table is no longer written (old rows are still deleted on
+// truncate/prune/freeze cleanup).
 func WriteReceipts(tx kv.Putter, number uint64, receipts block.Receipts) error {
-	for txID, receipt := range receipts {
-		if len(receipt.Logs) == 0 {
-			continue
-		}
-		logs := block.Logs(receipt.Logs)
-		data, err := marshalLogsForStorage(logs)
-		if err != nil {
-			return fmt.Errorf("encode block logs for block %d: %w", number, err)
-		}
-		if err = tx.Put(modules.Log, modules.LogKey(number, uint32(txID)), data); err != nil {
-			return fmt.Errorf("writing logs for block %d: %w", number, err)
-		}
-	}
-
 	data, err := marshalReceiptsForStorage(receipts)
 	if err != nil {
 		return fmt.Errorf("encode block receipts for block %d: %w", number, err)
@@ -253,20 +242,6 @@ func WriteReceipts(tx kv.Putter, number uint64, receipts block.Receipts) error {
 // for the receipt serialization, reducing per-call allocations on the hot
 // block-processing path.
 func WriteReceiptsPooled(tx kv.Putter, number uint64, receipts block.Receipts) error {
-	for txID, receipt := range receipts {
-		if len(receipt.Logs) == 0 {
-			continue
-		}
-		logs := block.Logs(receipt.Logs)
-		data, err := marshalLogsForStorage(logs)
-		if err != nil {
-			return fmt.Errorf("encode block logs for block %d: %w", number, err)
-		}
-		if err = tx.Put(modules.Log, modules.LogKey(number, uint32(txID)), data); err != nil {
-			return fmt.Errorf("writing logs for block %d: %w", number, err)
-		}
-	}
-
 	buf := GetBuf()
 	defer PutBuf(buf)
 
@@ -288,25 +263,11 @@ func WriteReceiptsPooled(tx kv.Putter, number uint64, receipts block.Receipts) e
 // 0xFF marker). Set by replay-v2's --compact-receipts.
 var CompactReceiptWrites = true
 
-// CompactLogWrites switches the per-transaction log table to the compact
-// storage codec. The proto form spent most of its bytes on context fields the
-// key already carries (block number, transaction id) or that are derivable from
-// position. Read paths accept both formats — Logs.Unmarshal dispatches on the
-// 0xFF marker — so mixed tables are fine.
-var CompactLogWrites = true
-
 func marshalReceiptsForStorage(receipts block.Receipts) ([]byte, error) {
 	if CompactReceiptWrites {
 		return receipts.MarshalCompact(), nil
 	}
 	return receipts.Marshal()
-}
-
-func marshalLogsForStorage(logs block.Logs) ([]byte, error) {
-	if CompactLogWrites {
-		return logs.MarshalCompact(), nil
-	}
-	return logs.Marshal()
 }
 
 func AppendReceipts(tx kv.StatelessWriteTx, blockNumber uint64, receipts block.Receipts) error {
@@ -322,20 +283,6 @@ func EncodeReceiptsForStorage(receipts block.Receipts) ([]byte, error) {
 // AppendReceiptsEncoded is AppendReceipts with the Receipts row already
 // encoded by EncodeReceiptsForStorage (nil encodes it here).
 func AppendReceiptsEncoded(tx kv.StatelessWriteTx, blockNumber uint64, receipts block.Receipts, encoded []byte) error {
-	for txID, receipt := range receipts {
-		if len(receipt.Logs) == 0 {
-			continue
-		}
-		logs := block.Logs(receipt.Logs)
-		data, err := marshalLogsForStorage(logs)
-		if err != nil {
-			return err
-		}
-		if err = tx.Append(modules.Log, modules.LogKey(blockNumber, uint32(txID)), data); err != nil {
-			return fmt.Errorf("writing logs for block %d: %w", blockNumber, err)
-		}
-	}
-
 	data := encoded
 	if data == nil {
 		var err error
@@ -384,53 +331,19 @@ func ReceiptsAvailableFrom(tx kv.Tx) (uint64, error) {
 	return binary.BigEndian.Uint64(k), nil
 }
 
-// PreparedLogs is a block's Log rows and log-index input, built before the
-// block's write transaction (docs/QS_MULTI_MILLION_DESIGN.md P11): both
-// walks over the block's receipts leave the transaction.
+// PreparedLogs is a block's log-index input, collected before the block's
+// write transaction (docs/QS_MULTI_MILLION_DESIGN.md P11): the walk over the
+// block's receipts leaves the transaction. The logs themselves live in the
+// Receipts row; there are no per-transaction Log rows.
 type PreparedLogs struct {
-	rows []preparedLogRow
 	logs []*block.Log
 }
 
-type preparedLogRow struct {
-	txID uint32
-	data []byte
-}
-
-// PrepareLogs encodes the Log rows of receipts and collects their logs, as
-// AppendReceiptsEncoded and WriteLogIndex would.
-func PrepareLogs(receipts block.Receipts) (*PreparedLogs, error) {
+// PrepareLogs collects the logs of receipts, as WriteLogIndex would.
+func PrepareLogs(receipts block.Receipts) *PreparedLogs {
 	p := &PreparedLogs{}
-	for txID, receipt := range receipts {
-		if len(receipt.Logs) == 0 {
-			continue
-		}
-		data, err := marshalLogsForStorage(block.Logs(receipt.Logs))
-		if err != nil {
-			return nil, err
-		}
-		p.rows = append(p.rows, preparedLogRow{txID: uint32(txID), data: data})
+	for _, receipt := range receipts {
 		p.logs = append(p.logs, receipt.Logs...)
 	}
-	return p, nil
-}
-
-// AppendReceiptsPrepared is AppendReceiptsEncoded with the Log rows from p.
-func AppendReceiptsPrepared(tx kv.StatelessWriteTx, blockNumber uint64, receipts block.Receipts, encoded []byte, p *PreparedLogs) error {
-	for _, r := range p.rows {
-		if err := tx.Append(modules.Log, modules.LogKey(blockNumber, r.txID), r.data); err != nil {
-			return fmt.Errorf("writing logs for block %d: %w", blockNumber, err)
-		}
-	}
-	data := encoded
-	if data == nil {
-		var err error
-		if data, err = marshalReceiptsForStorage(receipts); err != nil {
-			return fmt.Errorf("encode block receipts for block %d: %w", blockNumber, err)
-		}
-	}
-	if err := tx.Append(modules.Receipts, modules.EncodeBlockNumber(blockNumber), data); err != nil {
-		return fmt.Errorf("writing receipts for block %d: %w", blockNumber, err)
-	}
-	return nil
+	return p
 }

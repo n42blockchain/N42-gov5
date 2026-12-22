@@ -89,7 +89,7 @@ func main() {
 		if err := a.DecodeForStorage(enc); err != nil {
 			return "decode-error"
 		}
-		return fmt.Sprintf("nonce=%d bal=%s", a.Nonce, a.Balance.String())
+		return fmt.Sprintf("nonce=%d bal=%s", a.Nonce, a.Balance.Hex())
 	}
 	for _, a := range addrs {
 		plain, _ := tx.GetOne(modules.Account, a[:])

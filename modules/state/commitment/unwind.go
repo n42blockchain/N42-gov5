@@ -25,6 +25,7 @@ package commitment
 
 import (
 	"bytes"
+	"fmt"
 
 	"github.com/holiman/uint256"
 
@@ -187,6 +188,12 @@ func deleteBlockChangeset(tx kv.RwTx, n uint64) error {
 // pre-value = the slot was empty before n → delete. Code stays (hash-keyed,
 // immutable; orphaned entries are harmless).
 func UnwindPlainStateBlock(tx kv.RwTx, n uint64) error {
+	// A block imported with deferred catch-up history keeps its changesets in
+	// the staged table until the backfill reaches it; bring them into the
+	// canonical tables first so the rewind reads the same pre-values.
+	if _, err := changeset.RestoreStaged(tx, n); err != nil {
+		return fmt.Errorf("restoring staged changesets of block %d: %w", n, err)
+	}
 	accounts, storage, err := readBlockChangeset(tx, n)
 	if err != nil {
 		return err

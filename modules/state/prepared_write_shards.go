@@ -24,6 +24,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -229,7 +230,7 @@ func (sdb *IntraBlockState) creditedObject(c creditedLoad) *stateObject {
 	} else {
 		obj = newObject(sdb, c.addr, c.acc, c.acc)
 	}
-	obj.data.Balance.Add(&obj.data.Balance, &c.bi.increase)
+	u256.SatAdd(&obj.data.Balance, &obj.data.Balance, &c.bi.increase)
 	c.bi.transferred = true
 	return obj
 }

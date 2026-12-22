@@ -1151,18 +1151,26 @@ func TestRejectSafetyViolation(t *testing.T) {
 	}
 
 	// Update locked QC to view 5 (higher than justify QC view 3).
+	// The proposal is for view 6, so its justify (view 3) is below its
+	// view (AM36 item 5) and the safety rule is what refuses it.
+	const view = ViewNumber(6)
 	follower.mu.Lock()
 	follower.roundState.UpdateLockedQC(&QuorumCertificate{View: 5})
+	if err := follower.advanceToView(view); err != nil {
+		follower.mu.Unlock()
+		t.Fatal(err)
+	}
 	follower.mu.Unlock()
 
 	blockHash := types.Hash{1}
-	msg := SigningMessage(1, blockHash)
-	sig := setup.keys[1].Sign(msg)
+	leader := follower.LeaderForView(view, setup.vs)
+	msg := SigningMessage(view, blockHash)
+	sig := setup.keys[leader].Sign(msg)
 	proposal := &Proposal{
-		View:      1,
+		View:      view,
 		BlockHash: blockHash,
 		JustifyQC: *justifyQC, // view 3 < locked view 5 → safety violation
-		Proposer:  1,
+		Proposer:  leader,
 		Signature: sig.Marshal(),
 	}
 
@@ -1458,7 +1466,8 @@ func TestFutureMessageBuffering(t *testing.T) {
 	engine, _ := newTestEngine(t, setup, 0)
 
 	// Send a vote for future view 3 (within FutureViewWindow).
-	vote := &Vote{View: 3, BlockHash: types.Hash{1}, Voter: 1, Signature: []byte{}}
+	vote := &Vote{View: 3, BlockHash: types.Hash{1}, Voter: 1,
+		Signature: setup.keys[1].Sign(engine.voteSigningMessage(3, types.Hash{1})).Marshal()}
 	err := engine.ProcessEvent(ConsensusEvent{
 		Type: EventMessage,
 		Msg:  ConsensusMsg{Type: MsgVote, Payload: vote},

@@ -46,7 +46,7 @@ import (
 // What changes: the writer lock is taken before the preparation is done,
 // and held for at most max(0, prepWait - those rows) longer than today.
 // The executed result's root comes from the hand-off's read of the block's
-// root (lagWriteJob.execRoot) instead of ibs, which the preparation may
+// root (lagWriteJob.exec) instead of ibs, which the preparation may
 // still own; it is the same value (the root computed for the block).
 var lagWriteTxnEarly = os.Getenv("N42_LAG_WRITE_TXN_EARLY") == "1"
 

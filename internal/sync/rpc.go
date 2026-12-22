@@ -28,7 +28,9 @@ func (s *Service) registerRPCHandlers() {
 	s.registerRPC(p2p.RPCStatusTopicV1, s.statusRPCHandler)
 	s.registerRPC(p2p.RPCGoodByeTopicV1, s.goodbyeRPCHandler)
 	s.registerRPC(p2p.RPCPingTopicV1, s.pingHandler)
-	s.registerRPC(p2p.RPCBodiesDataTopicV1, s.bodiesByRangeRPCHandler)
+	if s.rangeServingEnabled() {
+		s.registerRPC(p2p.RPCBodiesDataTopicV1, s.bodiesByRangeRPCHandler)
+	}
 
 	// Blob sidecar protocol handlers.
 	s.registerRPC(p2p.RPCBlobSidecarsByRangeTopicV1, s.blobSidecarsByRangeRPCHandler)
@@ -62,6 +64,7 @@ func (s *Service) registerRPCHandlers() {
 		p2p.RPCBlockByHashTopicV1+s.cfg.p2p.Encoding().ProtocolSuffix(),
 		s.blockByHashStreamHandler,
 	)
+	s.registerV11Handlers()
 }
 
 // unregisterHandlers removes all registered RPC stream handlers.
@@ -87,6 +90,9 @@ func (s *Service) unregisterHandlers() {
 	}
 	for _, t := range topics {
 		s.cfg.p2p.Host().RemoveStreamHandler(protocol.ID(t + suffix))
+	}
+	for _, h := range s.v11Handlers() {
+		s.cfg.p2p.Host().RemoveStreamHandler(protocol.ID(h.proto))
 	}
 }
 

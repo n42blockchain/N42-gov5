@@ -67,7 +67,19 @@ func (bc *BlockChain) commitPreRead(hash types.Hash) (dup bool, number uint64, b
 					if rerr != nil {
 						return rerr
 					}
-					if existing == hash {
+					if existing == hash && hash != (types.Hash{}) {
+						// The committed floor decides before the duplicate
+						// guard, as in the write transaction.
+						hdr := rawdb.ReadHeader(tx, hash, *n)
+						if hdr == nil {
+							return nil
+						}
+						if skip, cerr := commitConflictsWithFloor(tx, hash, hdr.ParentHash, *n); cerr != nil {
+							return cerr
+						} else if skip {
+							dup, number = true, *n
+							return nil
+						}
 						if !rawdb.IsOwnUnverifiedMarked(tx, hash) {
 							dup, number = true, *n
 							return nil

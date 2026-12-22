@@ -76,8 +76,21 @@ func (c *FlushCapture) Took() time.Duration {
 // On a flush error the staged flush is aborted (AbortFlushed) before the
 // lock is released.
 func (r *QMDBRootComputer) StartFlushTo(p qmdb.Putter, evictFirst bool) *FlushCapture {
+	return r.StartFlushToFrom(p, evictFirst, nil, nil)
+}
+
+// StartFlushToFrom is StartFlushTo reading through src: the eviction needs a
+// read source attached and the flush's dead-row reclaim reads leaf blobs and
+// entry rows through it. src is attached and detached inside the capture's
+// own exclusive section, so a source the next block parks meanwhile
+// (SetColdLean) is adopted after it and never lost. done, when set, runs once
+// nothing reads src any more. A nil src leaves the attached source alone.
+func (r *QMDBRootComputer) StartFlushToFrom(p qmdb.Putter, evictFirst bool, src qmdb.Getter, done func()) *FlushCapture {
 	c := &FlushCapture{done: make(chan struct{})}
 	unlock := r.lockWriter(holderFlushAsync)
+	if src != nil {
+		r.setColdLocked(src)
+	}
 	go func() {
 		t0 := time.Now()
 		if evictFirst {
@@ -91,6 +104,12 @@ func (r *QMDBRootComputer) StartFlushTo(p qmdb.Putter, evictFirst bool) *FlushCa
 		c.st.Hist = r.lastFlushHist
 		if c.err != nil {
 			r.abortFlushedLocked()
+		}
+		if src != nil {
+			r.setColdLocked(nil)
+		}
+		if done != nil {
+			done()
 		}
 		c.took = time.Since(t0)
 		unlock()

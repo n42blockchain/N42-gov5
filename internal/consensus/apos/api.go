@@ -548,12 +548,18 @@ func (api *API) VerifiedBlock(address avmutil.Address, from jsonrpc.BlockNumberO
 	}, nil
 }
 
-func (api *API) GetAccountRewardUnpaid(address types.Address) (val *uint256.Int, err error) {
+// GetAccountRewardUnpaid returns the unpaid reward as a 0x hex quantity
+// (hexutil.U256, independent of the holiman/uint256 version).
+func (api *API) GetAccountRewardUnpaid(address types.Address) (*hexutil.U256, error) {
 	rewardService := NewReward(api.apos.chainConfig)
 
+	var (
+		val *uint256.Int
+		err error
+	)
 	api.apos.dbView(func(tx kv.Tx) error {
 		val, err = rewardService.getAccountRewardUnpaid(tx, address)
 		return err
 	})
-	return
+	return hexutil.U256Ptr(val), err
 }

@@ -75,7 +75,7 @@ func TestLagWriterTxnEarlySameRows(t *testing.T) {
 					seq.bc.lock.Lock()
 					require.NoError(t, seq.bc.joinLagWrite())
 					seq.bc.lock.Unlock()
-					requireSameTables(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
+					requireSameDumps(t, want[i], dumpTables(t, seq.db), "after block "+itoa(i+1))
 				}
 				mu.Lock()
 				require.Equal(t, n, early, "writes that took the early transaction")
@@ -158,7 +158,7 @@ func TestLagWriterTxnEarlyPipelineSameRows(t *testing.T) {
 			}
 			want := run(false)
 			got := run(true)
-			requireSameTables(t, want, got, "early transaction")
+			requireSameDumps(t, want, got, "early transaction")
 		})
 	}
 }
@@ -232,7 +232,7 @@ func TestLagWriterTxnEarlyCrashMidTransaction(t *testing.T) {
 	require.NoError(t, lc.bc.Close())
 
 	// Nothing of block 4 reached the store.
-	requireSameTables(t, before, dumpTables(t, lc.db), "store after the crash")
+	requireSameDumps(t, before, dumpTables(t, lc.db), "store after the crash")
 	require.NoError(t, lc.db.View(context.Background(), func(tx kv.Tx) error {
 		an, ah, ok, err := rawdb.ReadQMDBApplied(tx)
 		require.NoError(t, err)
@@ -330,7 +330,7 @@ func TestLagWriterTxnEarlyFailedMidTransactionRequeues(t *testing.T) {
 	for _, b := range blks {
 		require.Equal(t, ref.result(b.Hash()).Root, lc.result(b.Hash()).Root, "block %d", b.Number64().Uint64())
 	}
-	requireSameTables(t, want, dumpTables(t, lc.db), "after the recovered failure")
+	requireSameDumps(t, want, dumpTables(t, lc.db), "after the recovered failure")
 }
 
 // waitSplit attributes a wait for a write to the phases the write was in

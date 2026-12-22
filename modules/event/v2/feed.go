@@ -49,6 +49,14 @@ type Feed struct {
 	mu    sync.Mutex
 	inbox caseList
 	etype reflect.Type
+
+	// trySubs mirrors every subscribed channel for TrySend, which must never
+	// wait on sendLock: a blocking Send holds that lock for as long as its
+	// slowest subscriber takes. tryMu is held only for non-blocking channel
+	// operations, and remove deletes from trySubs before Unsubscribe returns,
+	// so TrySend never delivers to a channel after its subscription ended.
+	tryMu   sync.Mutex
+	trySubs []reflect.Value
 }
 
 // This is the index of the first actual subscription channel in sendCases.
@@ -91,6 +99,10 @@ func (f *Feed) Subscribe(channel interface{}) (Subscription, error) {
 		return nil, feedTypeError{op: "Subscribe", got: chantyp, want: reflect.ChanOf(reflect.SendDir, f.etype)}
 	}
 
+	f.tryMu.Lock()
+	f.trySubs = append(f.trySubs, chanval)
+	f.tryMu.Unlock()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// Add the select case to the inbox.
@@ -104,6 +116,15 @@ func (f *Feed) remove(sub *feedSub) {
 	// Delete from inbox first, which covers channels
 	// that have not been added to f.sendCases yet.
 	ch := sub.channel.Interface()
+	f.tryMu.Lock()
+	for i, c := range f.trySubs {
+		if c.Interface() == ch {
+			f.trySubs = append(f.trySubs[:i:i], f.trySubs[i+1:]...)
+			break
+		}
+	}
+	f.tryMu.Unlock()
+
 	f.mu.Lock()
 	index := f.inbox.find(ch)
 	if index != -1 {
@@ -185,6 +206,66 @@ func (f *Feed) Send(value interface{}) (nsent int) {
 	}
 	f.sendLock <- struct{}{}
 	return nsent
+}
+
+// trySendEvictAttempts bounds TrySend's evict-then-send retries on one full
+// channel. Only feed sends write to a subscribed channel, and TrySend calls
+// are serialized, so the first retry succeeds unless a concurrent blocking
+// Send of the same type refilled the freed slot.
+const trySendEvictAttempts = 4
+
+// TrySend delivers value to every subscriber without ever blocking: it does
+// not wait on a subscriber, nor on a blocking Send in progress. It is meant
+// for publishers on the consensus, commit and build paths, which must not
+// stall behind a subscriber that stopped reading.
+//
+// Semantics per subscriber channel:
+//   - free buffer space (or a receiver waiting, for an unbuffered channel):
+//     the value is delivered, as by Send;
+//   - buffered and full: the OLDEST queued value is evicted and value is
+//     enqueued in its place (latest-value coalescing). The subscriber always
+//     receives the newest value; it may miss intermediate ones, so only
+//     subscribers that are idempotent over skipped values (e.g. "the head
+//     moved, re-read it") may rely on TrySend. Evictions are counted in
+//     nevicted;
+//   - unbuffered with no receiver ready, or a send-only channel that is full:
+//     the value is dropped for that subscriber and counted in ndropped.
+//     Subscribers of a TrySend publisher must therefore use a buffered,
+//     bidirectional channel.
+//
+// Values still arrive in publish order between TrySend calls; ordering
+// relative to a concurrent blocking Send of the same type is unspecified.
+func (f *Feed) TrySend(value interface{}) (nsent, ndropped, nevicted int) {
+	rvalue := reflect.ValueOf(value)
+
+	f.once.Do(func() { f.init(rvalue.Type()) })
+	if f.etype != rvalue.Type() {
+		panic(feedTypeError{op: "TrySend", got: rvalue.Type(), want: f.etype})
+	}
+
+	f.tryMu.Lock()
+	defer f.tryMu.Unlock()
+	for _, ch := range f.trySubs {
+		if ch.TrySend(rvalue) {
+			nsent++
+			continue
+		}
+		delivered := false
+		if ch.Cap() > 0 && ch.Type().ChanDir()&reflect.RecvDir != 0 {
+			for i := 0; i < trySendEvictAttempts && !delivered; i++ {
+				if _, ok := ch.TryRecv(); ok {
+					nevicted++
+				}
+				delivered = ch.TrySend(rvalue)
+			}
+		}
+		if delivered {
+			nsent++
+		} else {
+			ndropped++
+		}
+	}
+	return nsent, ndropped, nevicted
 }
 
 type feedSub struct {

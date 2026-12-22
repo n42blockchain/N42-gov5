@@ -22,6 +22,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/sync/v11"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -107,17 +108,38 @@ func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
 // Service is responsible for handling all runtime p2p related operations as the
 // main entry point for network messages.
 type Service struct {
+	// statusKick: a catchUpOnStatus kicker is running (rpc_status.go).
+	statusKick atomic.Bool
+	// catchUpPrefetch: the window fetched ahead of the import (catchup_prefetch.go).
+	catchUpPrefetch catchUpPrefetcher
+	// catchUpWindowCut: the height above the full window below its target
+	// that the current catch-up round's last response imported, 0 if none
+	// (owner goroutine only, rpc_catchup.go).
+	catchUpWindowCut uint64
+
 	// deferredPending: pushed blocks whose deferred-execution check must run
 	// again once their parent is applied (keyed by parent hash).
 	deferredMu       sync.Mutex
 	deferredPending  map[types.Hash][]block.IBlock
 	deferredAttempts map[types.Hash]int
 
+	// catchUpRunner replaces one catch-up pass in tests (nil in production);
+	// it reports whether a pass ran.
+	catchUpRunner func(target uint64) bool
+
+	// p1Verdicts: final deferred-check verdicts on a profile-1 chain
+	// (profile1_vote_check.go).
+	p1Verdicts profile1Verdicts
+
 	// pushInflight: blocks the direct-push handler has decoded and is
 	// importing. The gossip copy of the same block is ignored on its header
 	// before the full decode (every block arrived twice, and the second copy
 	// was decoded, re-validated under validateBlockLock and re-imported).
 	pushInflight sync.Map
+
+	// stateSync serves the QMDB state-sync protocols (rpc_v11.go).
+	stateSync     *v11.Server
+	stateSyncOnce sync.Once
 
 	cfg    *config
 	ctx    context.Context
@@ -163,6 +185,35 @@ type Service struct {
 	committedTargetLock sync.Mutex
 	committedTargets    map[types.Hash]struct{}
 	observedBlockNumber map[types.Hash]uint64
+
+	// verifiedCommitTarget is the highest block number named by a verified
+	// CommitQC that consensus handed to catch-up (CatchUpTo/CatchUpToHash).
+	// It is the proven half of the production gate (catchup_gate.go).
+	verifiedCommitTarget atomic.Uint64
+	// claimQuorum is the f+1 the consensus layer last passed to
+	// HeightBehindQuorum; catch-up peer ordering reuses it (catchup_peers.go).
+	claimQuorum atomic.Int32
+	// anchors is the S1 anchor book: authenticated hashes, the parent-link
+	// skeleton and the held unanchored tail (anchor_book.go).
+	anchors anchorBook
+	// commitQCAnchorOverride replaces the commit_qc/1 network exchange
+	// (request + strict QC verification) in tests; nil in production.
+	commitQCAnchorOverride commitQCAnchorFn
+	// tipCommitQCOverride replaces the commit_qc/1 highest-QC exchange
+	// (RequestTipCommitQCs) in tests; nil in production.
+	tipCommitQCOverride func(ctx context.Context, pid peer.ID) (*v11.CommitQCReply, error)
+	// catchUpBook remembers per-peer catch-up failures, back-off and latency.
+	catchUpBook catchUpPeerBook
+	// syncModes is the S5 Live/Range mode machine and rangeEnd the highest
+	// height the sync importer owns in Range (sync_mode.go). Used only with
+	// N42_SYNC_PIPELINE=1.
+	syncModes syncModeMachine
+	rangeEnd  atomic.Uint64
+	// passiveFetch / passiveImporting: rate limit and in-flight set of the
+	// authority-free parent fetch of pushed and gossiped blocks
+	// (passive_parent_fetch.go).
+	passiveFetch     passiveFetchLimiter
+	passiveImporting sync.Map
 }
 
 // NewService initializes new regular sync service.
@@ -220,6 +271,17 @@ func (s *Service) RegisterHandlers() {
 
 // Start begins periodic sync maintenance tasks. Call AFTER p2p.Start().
 func (s *Service) Start() {
+	// AM42: blocks the chain's future queue inserts reach consensus too.
+	if h, ok := s.cfg.chain.(interface{ SetFutureInsertHook(func(block.IBlock)) }); ok {
+		h.SetFutureInsertHook(s.onFutureInserted)
+	}
+	if PipelineOn() {
+		// S5 handover: the chain's future queue leaves Range-owned heights
+		// to the sync importer.
+		if g, ok := s.cfg.chain.(interface{ SetFutureInsertGate(func(uint64) bool) }); ok {
+			g.SetFutureInsertGate(s.syncOwnsHeight)
+		}
+	}
 	s.maintainPeerStatuses()
 	s.resyncIfBehind()
 	s.broadcastTxs()

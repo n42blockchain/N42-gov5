@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -143,7 +142,7 @@ func TestCommitUsesBlockCachedAfterPreRead(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		cache, _ := lru.New[types.Hash, *block.Block](8)
+		cache := newBlockLRU(8, 1<<20, 1)
 		bc := &BlockChain{ChainDB: db, ctx: context.Background(), blockCache: cache}
 		bc.currentBlock.Store(parent)
 		ran := 0

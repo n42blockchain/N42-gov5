@@ -149,7 +149,7 @@ func TestCanonFoldApplyMatchesCommit(t *testing.T) {
 						require.NoError(t, err, "step %d: own transaction", i)
 						require.NoError(t, r.err, "step %d: fold", i)
 					}
-					requireSameTables(t, dumpTables(t, ownDB), dumpTables(t, foldDB), "after step "+itoa(i))
+					requireSameDumps(t, dumpTables(t, ownDB), dumpTables(t, foldDB), "after step "+itoa(i))
 				}
 			})
 		}
@@ -271,7 +271,7 @@ func TestCanonFoldChainSameTables(t *testing.T) {
 			}()
 			defer SetCanonFoldForTest(true)()
 			got := canonFoldChainRun(t, keys, blks, sib)
-			requireSameTables(t, want, got, "canon fold")
+			requireSameDumps(t, want, got, "canon fold")
 		})
 	}
 }

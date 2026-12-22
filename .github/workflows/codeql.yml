@@ -43,14 +43,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+        # c-cpp and javascript-typescript were removed: both jobs failed on
+        # every run with "CodeQL could not process any code written in ..."
+        # (the C files are cgo/vendored sources autobuild never compiles, and
+        # the few JS files are test fixtures).
         - language: actions
           build-mode: none
-        - language: c-cpp
-          build-mode: autobuild
         - language: go
           build-mode: autobuild
-        - language: javascript-typescript
-          build-mode: none
         - language: python
           build-mode: none
         # CodeQL supports the following values keywords for 'language': 'actions', 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'swift'

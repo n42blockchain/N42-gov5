@@ -78,7 +78,7 @@ func main() {
 				selector = "0x" + hex.EncodeToString(data[:4])
 			}
 			fmt.Printf("  tx[%3d] hash=%s type=%d gas=%d to=%s val=%s sel=%s dataLen=%d\n",
-				i, tx.Hash().Hex(), tx.Type(), tx.Gas(), toStr, tx.Value().String(), selector, len(data))
+				i, tx.Hash().Hex(), tx.Type(), tx.Gas(), toStr, tx.Value().Hex(), selector, len(data))
 		}
 	}
 }

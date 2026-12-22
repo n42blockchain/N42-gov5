@@ -25,7 +25,6 @@ type RoundState struct {
 	lastCommittedQC     QuorumCertificate   // most recently committed
 	highestTC           *TimeoutCertificate // highest known TC (SyncInfo piggyback)
 	consecutiveTimeouts uint32
-	timedOutView        ViewNumber // the last view this node timed out in
 
 	// Double-vote prevention: track which view we've already voted in. These
 	// fields are the node's vote commitment and are journalled to disk BEFORE
@@ -35,6 +34,9 @@ type RoundState struct {
 	commitVotedInView ViewNumber // Round 2 (Commit) vote sent for this view
 	votedHash         types.Hash // block hash voted for in votedInView
 	commitVotedHash   types.Hash // block hash commit-voted for in commitVotedInView
+	// highestTimeoutView is the highest view this node sent a Timeout for
+	// (E7a); journalled before the Timeout is sent and restored on restart.
+	highestTimeoutView ViewNumber
 }
 
 // NewRoundState creates a new round state starting at view 1.
@@ -106,12 +108,12 @@ func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 	rs.consecutiveTimeouts = 0
 }
 
-// CommitKeepPhase is Commit for a view the node already left (a trailing
-// round under pipelinePropose): the current view's phase is not touched.
-func (rs *RoundState) CommitKeepPhase(commitQC QuorumCertificate) {
-	phase := rs.phase
-	rs.Commit(commitQC)
-	rs.phase = phase
+// DropLastCommittedQC forgets the last committed QC (back to genesis): the
+// AM50 runtime re-check found it FAILS against its exact set (review F3), so
+// it must not stay installed, be persisted as a lock, or keep a valid later
+// commit QC from replacing it.
+func (rs *RoundState) DropLastCommittedQC() {
+	rs.lastCommittedQC = GenesisQC()
 }
 
 // AdvanceView advances to a new view, resetting the phase.
@@ -129,8 +131,12 @@ func (rs *RoundState) HasVotedInView(view ViewNumber) bool {
 	return rs.votedInView == view && view > 0
 }
 
-// RecordVote records that a Round 1 vote was sent for this view.
+// RecordVote records that a Round 1 vote was sent for this view. The
+// watermark never moves down (AM48 5a'): a lower view is not recorded.
 func (rs *RoundState) RecordVote(view ViewNumber, hash types.Hash) {
+	if view < rs.votedInView {
+		return
+	}
 	rs.votedInView = view
 	rs.votedHash = hash
 }
@@ -156,7 +162,12 @@ func (rs *RoundState) HasCommitVotedInView(view ViewNumber) bool {
 // (It replaces the former view-only RecordCommitVote: recording a commit vote
 // without its hash cannot be journalled, and every caller now goes through
 // ConsensusEngine.journalCommitVote.)
+//
+// The watermark never moves down (AM48 5a'): a lower view is not recorded.
 func (rs *RoundState) RecordCommitVoteHash(view ViewNumber, hash types.Hash) {
+	if view < rs.commitVotedInView {
+		return
+	}
 	rs.commitVotedInView = view
 	rs.commitVotedHash = hash
 }
@@ -181,19 +192,32 @@ func (rs *RoundState) RestoreVoteCommitments(votedView ViewNumber, votedHash typ
 	}
 }
 
+// TimedOutInView reports whether this node sent a Timeout for view or a later
+// one (E7a): it then casts no Round-1 vote and no CommitVote in view.
+func (rs *RoundState) TimedOutInView(view ViewNumber) bool {
+	return view > 0 && rs.highestTimeoutView >= view
+}
+
+// HighestTimeoutView returns the highest view this node sent a Timeout for.
+func (rs *RoundState) HighestTimeoutView() ViewNumber {
+	return rs.highestTimeoutView
+}
+
+// RecordTimeoutView raises the highest timed-out view; it never moves down,
+// so a stale restore cannot re-open a view this process already timed out.
+func (rs *RoundState) RecordTimeoutView(view ViewNumber) {
+	if view > rs.highestTimeoutView {
+		rs.highestTimeoutView = view
+	}
+}
+
 // Timeout transitions to timed-out phase and increments the backoff counter.
 func (rs *RoundState) Timeout() {
 	rs.phase = PhaseTimedOut
-	rs.timedOutView = rs.currentView
 	rs.consecutiveTimeouts++
 	if rs.consecutiveTimeouts == 0 { // overflow protection
 		rs.consecutiveTimeouts--
 	}
-}
-
-// TimedOutIn reports whether this node timed out in view.
-func (rs *RoundState) TimedOutIn(view ViewNumber) bool {
-	return view > 0 && rs.timedOutView == view
 }
 
 // ResetConsecutiveTimeouts resets the timeout counter.

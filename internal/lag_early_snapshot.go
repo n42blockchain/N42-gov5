@@ -17,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/u256"
 	"github.com/n42blockchain/N42/internal/parallel"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/state"
@@ -394,7 +395,7 @@ func (es *earlySnap) EarlyAccount(addr types.Address) (*account.StateAccount, *u
 		acc = dec
 	}
 	if delta != nil {
-		acc.Balance.Add(&acc.Balance, delta)
+		u256.SatAdd(&acc.Balance, &acc.Balance, delta)
 	}
 	return acc, nil, false, true
 }

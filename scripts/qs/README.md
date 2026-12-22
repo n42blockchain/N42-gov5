@@ -67,8 +67,8 @@ export QS_SOURCE=/data/blockchain/qs-node0
 | Step | Command |
 |---|---|
 | 1. stop + record | `./stop-fleet.sh` |
-| 2. fold the week in | `n42 replay-v2 --source $QS_SOURCE --target $QS_BASE --chain mainnet_qmdb_staggered --tree qmdb` |
-| 2b. seal + hot | `n42-ancient-seal --source $QS_BASE --out $QS_SEED --seal` then `--emit-hot` |
+| 2. fold the week in | `n42 replay-v2 --source $QS_SOURCE --target $QS_BASE --chain mainnet_qmdb_staggered --tree qmdb` (the BlockWitness table is written only with `--block-witness`; add it here if the sealed era must carry witnesses) |
+| 2b. seal + hot | `n42-ancient-seal --source $QS_BASE --out $QS_SEED --seal` then `--emit-hot` (era witnesses are present only if step 2 ran with `--block-witness`) |
 | 2c. tx index | `./build-seed-txindex.sh` |
 | 3. re-seed | `mv $QS_NODE_ROOT{0..6}` aside, then `./deploy-7node.sh` |
 | 4. accept | heights advancing and identical across `20012..20018` |

@@ -48,6 +48,7 @@ func TestSealedBlockDroppedWhenParentNoLongerExtendsLockedQC(t *testing.T) {
 
 	engine.rememberImported(blockHash, builtOnParent)
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: certifiedByQCNow})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blockHash}); err != nil {
 		t.Fatalf("onBlockReady returned an error; it should drop quietly and let the view time out: %v", err)
@@ -67,6 +68,7 @@ func TestSealedBlockProposedWhenParentMatchesLockedQC(t *testing.T) {
 
 	engine.rememberImported(blockHash, parent)
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: parent})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blockHash}); err != nil {
 		t.Fatalf("onBlockReady: %v", err)
@@ -83,6 +85,7 @@ func TestSealedBlockProposedWhenParentUnknown(t *testing.T) {
 
 	blockHash := types.Hash{0xAB}
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: types.Hash{0x22}})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blockHash}); err != nil {
 		t.Fatalf("onBlockReady: %v", err)
@@ -107,6 +110,7 @@ func TestSealedBlockDroppedWhenBuilderReturnedAnotherParent(t *testing.T) {
 
 	// LockedQC is stable throughout: this is not the QC-moved race.
 	engine.roundState.UpdateLockedQC(&QuorumCertificate{View: 5, BlockHash: requestedParent})
+	engine.roundState.AdvanceView(6) // the lock is below the view, as a leader's always is (AM36 item 5)
 	engine.rememberImported(blockHash, builderUsedParent)
 
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: blockHash}); err != nil {

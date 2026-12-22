@@ -62,6 +62,46 @@ func H2V4NewViewSigningMessage(identity H2V4ChainIdentity, view ViewNumber) []by
 	return h2V4Base(identity, h2V4NewView, view, 0)
 }
 
+// VerifyH2V4CommitQC verifies qc as a commit-domain (Round 2) certificate of
+// the chain identified by identity, signed by vs. The signer bitmap must be
+// exactly vs's width; there is no prepare-domain or legacy-domain fallback.
+// On profile 1, vs is the genesis validator set (AM5, E13).
+func VerifyH2V4CommitQC(identity H2V4ChainIdentity, qc *QuorumCertificate, vs *ValidatorSet) error {
+	if qc == nil || vs == nil {
+		return errors.New("h2v4 commit QC: nil certificate or validator set")
+	}
+	msg := H2V4CommitSigningMessage(identity, qc.View, qc.BlockHash, types.Hash{})
+	return verifyAggregateSignature(qc, vs, msg, "CommitQC")
+}
+
+// ErrH2V4ChangesHashNonZero refuses a Commit-domain certificate carried with a
+// non-zero changes_hash. On H2-v4 the Commit domain is signed over the zero
+// changes_hash, so a non-zero value is never formed by honest signers and on a
+// relayed envelope can only be an edit (cross-client rule, option A).
+var ErrH2V4ChangesHashNonZero = errors.New("h2v4: non-zero changes_hash on a commit-domain certificate")
+
+// VerifyH2V4CommitQCCarried is VerifyH2V4CommitQC for a certificate that
+// arrives with a carried changes_hash (Decide envelope, view_report and
+// view_cert kinds 2 and 3). A non-zero carried hash is refused before any
+// signature check; the aggregate is verified over the zero hash.
+func VerifyH2V4CommitQCCarried(identity H2V4ChainIdentity, qc *QuorumCertificate, vs *ValidatorSet, carried types.Hash) error {
+	if err := CheckH2V4CarriedChanges(carried); err != nil {
+		return err
+	}
+	return VerifyH2V4CommitQC(identity, qc, vs)
+}
+
+// CheckH2V4CarriedChanges is the one H2-v4 rule for a changes_hash carried
+// next to a Commit-domain certificate: it must be zero. Every carried-hash
+// path (Decide envelope, view_report, view_cert) applies it before any
+// signature check.
+func CheckH2V4CarriedChanges(carried types.Hash) error {
+	if carried != (types.Hash{}) {
+		return ErrH2V4ChangesHashNonZero
+	}
+	return nil
+}
+
 // EnableH2V4 switches this engine to the chain-bound cross-client signing
 // profile. It must be called before the engine starts processing events.
 func (e *ConsensusEngine) EnableH2V4(identity H2V4ChainIdentity) {
@@ -118,11 +158,17 @@ func (e *ConsensusEngine) verifyCommitQC(qc *QuorumCertificate) error {
 }
 
 func (e *ConsensusEngine) verifyQCWithSet(qc *QuorumCertificate, vs *ValidatorSet) error {
-	return verifyAggregateSignature(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
+	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
+		return err
+	}
+	return e.certCache.verifyQCCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
 }
 
 func (e *ConsensusEngine) verifyCommitQCWithSet(qc *QuorumCertificate, vs *ValidatorSet) error {
-	return verifyAggregateSignature(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
+	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
+		return err
+	}
+	return e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
 }
 
 func (e *ConsensusEngine) verifyQCAnyDomain(qc *QuorumCertificate) error {
@@ -130,6 +176,13 @@ func (e *ConsensusEngine) verifyQCAnyDomain(qc *QuorumCertificate) error {
 }
 
 func (e *ConsensusEngine) verifyQCAnyDomainWithSet(qc *QuorumCertificate, vs *ValidatorSet) error {
+	// A commit-domain QC fails the vote-domain check first; look both
+	// domains up in the cache before paying that failed pairing again.
+	if e.profile1CertError(qc.View, len(qc.Signers)) == nil &&
+		(e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) ||
+			e.certCache.qcCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash))) {
+		return nil
+	}
 	if err := e.verifyQCWithSet(qc, vs); err == nil {
 		return nil
 	}
@@ -137,7 +190,10 @@ func (e *ConsensusEngine) verifyQCAnyDomainWithSet(qc *QuorumCertificate, vs *Va
 }
 
 func (e *ConsensusEngine) verifyTC(tc *TimeoutCertificate) error {
-	return verifyTCAgainstMessage(tc, e.validatorSet(), e.timeoutSigningMessage(tc.View))
+	if err := e.profile1CertError(tc.View, len(tc.Signers)); err != nil {
+		return err
+	}
+	return e.certCache.verifyTCCached(tc, e.validatorSet(), e.timeoutSigningMessage(tc.View))
 }
 
 // verifyTCWithSet is verifyTC against an explicit validator set — the merge
@@ -146,7 +202,10 @@ func (e *ConsensusEngine) verifyTC(tc *TimeoutCertificate) error {
 // verify against the set that actually signed them, under whichever signing
 // domain this chain runs.
 func (e *ConsensusEngine) verifyTCWithSet(tc *TimeoutCertificate, vs *ValidatorSet) error {
-	return verifyTCAgainstMessage(tc, vs, e.timeoutSigningMessage(tc.View))
+	if err := e.profile1CertError(tc.View, len(tc.Signers)); err != nil {
+		return err
+	}
+	return e.certCache.verifyTCCached(tc, vs, e.timeoutSigningMessage(tc.View))
 }
 
 // VerifyCommitQCWithResolvedSet verifies a CommitQC against the validator set
@@ -173,13 +232,7 @@ func VerifyH2V4Decide(envelope *H2V4Envelope, vs *ValidatorSet) (*Decide, error)
 	if decide.View != decide.CommitQC.View || decide.BlockHash != decide.CommitQC.BlockHash {
 		return nil, errors.New("H2-v4 Decide does not match its CommitQC")
 	}
-	message := H2V4CommitSigningMessage(
-		envelope.Identity,
-		decide.View,
-		decide.BlockHash,
-		envelope.ChangesHash,
-	)
-	if err := verifyAggregateSignature(&decide.CommitQC, vs, message, "H2V4CommitQC"); err != nil {
+	if err := VerifyH2V4CommitQCCarried(envelope.Identity, &decide.CommitQC, vs, envelope.ChangesHash); err != nil {
 		return nil, err
 	}
 	return decide, nil

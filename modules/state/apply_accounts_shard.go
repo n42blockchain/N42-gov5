@@ -6,6 +6,8 @@ package state
 import (
 	"slices"
 	"sync"
+
+	"github.com/n42blockchain/N42/common/u256"
 )
 
 // The account fold's serial pass, split (N42_COLLECT_SHARD).
@@ -282,9 +284,9 @@ func (sdb *IntraBlockState) applyShardRun(entries []AccountApply, prep []prepare
 					r[1] = nonceChange{account: &e.Addr, prev: p.prevNonce}.record()
 					continue
 				}
-				r[0] = balanceIncrease{account: &e.Addr, increase: *e.Delta}.record()
 				bi := bis[i]
-				bi.increase.Add(&bi.increase, e.Delta)
+				r[0] = balanceIncrease{account: &e.Addr, prev: bi.increase}.record()
+				u256.SatAdd(&bi.increase, &bi.increase, e.Delta)
 				bi.count++
 			}
 		}(lo, hi)
@@ -374,7 +376,7 @@ func (sdb *IntraBlockState) applyShardRunNoJournal(entries []AccountApply, prep 
 					continue
 				}
 				bi := bis[i]
-				bi.increase.Add(&bi.increase, entries[i].Delta)
+				u256.SatAdd(&bi.increase, &bi.increase, entries[i].Delta)
 				bi.count++
 			}
 		}(lo, hi)

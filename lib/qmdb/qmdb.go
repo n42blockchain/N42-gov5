@@ -18,13 +18,17 @@
 // Structure (three layers):
 //
 //	worldRoot  = binary Merkle over twig roots (the "upper tree", in memory)
-//	twigRoot_i = binary Merkle over 2048 leaf hashes (one twig = an 11-level
-//	             binary subtree; empty/dead slots hash to nullHash)
-//	leaf       = Blake3(0x01 || keyHash || value) for the LIVE entry in a slot
+//	twigRoot_i = hashNode(leafRoot, bitsRoot): leafRoot is the binary Merkle
+//	             over the twig's 2048 leaf hashes (an 11-level subtree; only
+//	             never-written slots hash to nullHash), bitsRoot commits the
+//	             twig's activeBits liveness bitmap
+//	leaf       = Blake3(0x01 || keyHash || value) of the entry in a slot
 //
 // Updates are append-only: setting a key appends a new entry to the next free
-// slot and deactivates the key's previous slot (its leaf becomes nullHash; the
-// entry record is never rewritten). The root therefore commits to exactly the
+// slot and deactivates the key's previous slot by clearing its activeBits bit.
+// The dead slot's leaf keeps its entry hash (the leaf tree is frozen once
+// written); liveness lives only in the bits. The entry record is never
+// rewritten. The root therefore commits to exactly the
 // set of live (key,value) entries AT THEIR SLOTS. Consequently the root is a
 // deterministic function of the update HISTORY (not of the live key set alone):
 // two histories ending in the same key set but inserting in a different order
@@ -581,7 +585,16 @@ func (t *Tree) deactivate(slot uint64) {
 			t.entries[i].active = false
 		}
 	}
-	if slot < t.entriesBase || (slot < max(t.flushedThrough, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
+	onDisk := t.flushedThrough
+	if t.stagedFlushValid && t.stagedFlushThrough > onDisk {
+		// A flush staged by a write still in flight (range catch-up
+		// pipelining executes the next block meanwhile): its rows land with
+		// that write, which commits before this deactivation's own flush
+		// runs, and a failed one reloads the whole tree. A row it carries is
+		// a row on disk, as it is when the blocks run one after another.
+		onDisk = t.stagedFlushThrough
+	}
+	if slot < t.entriesBase || (slot < max(onDisk, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
 		// A committed row can still be resident in a retained hot window.
 		// Disk reclamation must not depend on whether RAM was evicted.
 		t.deadFlushed = append(t.deadFlushed, slot)

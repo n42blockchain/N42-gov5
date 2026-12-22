@@ -282,6 +282,12 @@ func ProcessExecutionBlockStart(parentBeaconRoot *types.Hash, chainConfig *param
 //
 // Must be called BEFORE transaction execution, after ProcessBeaconBlockRoot.
 func ProcessPragueBlockStart(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header) error {
+	return ProcessPragueBlockStartWithWriter(chainConfig, ibs, header, state.NewNoopWriter())
+}
+
+// ProcessPragueBlockStartWithWriter is ProcessPragueBlockStart finalizing the
+// EIP-2935 write through the supplied writer.
+func ProcessPragueBlockStartWithWriter(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, writer state.StateWriter) error {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil
 	}
@@ -302,10 +308,10 @@ func ProcessPragueBlockStart(chainConfig *params.ChainConfig, ibs *state.IntraBl
 	}
 	if rules.IsGlamsterdam {
 		historySystemCall(registry.historyStorage, chainConfig, ibs, header)
-		return ibs.FinalizeTx(rules, state.NewNoopWriter())
+		return ibs.FinalizeTx(rules, writer)
 	}
 	vm.StoreParentBlockHash(ibs, headerNumber.Uint64()-1, header.ParentHash)
-	return ibs.FinalizeTx(rules, state.NewNoopWriter())
+	return ibs.FinalizeTx(rules, writer)
 }
 
 // historySystemCall makes the EIP-2935 system call the way geth's
@@ -349,6 +355,10 @@ func historySystemCall(contract types.Address, chainConfig *params.ChainConfig, 
 // EIP-7002 (withdrawal requests) and EIP-7251 (consolidation requests) system
 // contracts MUST have code deployed at their addresses; otherwise the block is invalid.
 func ProcessPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine) ([]hexutil.Bytes, error) {
+	return processPragueSystemCalls(chainConfig, ibs, header, engine, state.NewNoopWriter())
+}
+
+func processPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine, noop state.StateWriter) ([]hexutil.Bytes, error) {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil, nil
 	}
@@ -362,7 +372,6 @@ func ProcessPragueSystemCalls(chainConfig *params.ChainConfig, ibs *state.IntraB
 	}
 	registry := resolvePragueSystemContractRegistry(chainConfig, rules, header.Time)
 
-	noop := state.NewNoopWriter()
 	requests := make([]hexutil.Bytes, 0, 2)
 	var callNs, finNs int64
 	// N42_SYSCALL_FINALIZE_ONCE on a state that keeps its pending credits
@@ -424,6 +433,12 @@ var lastBlockEndCallNanos, lastBlockEndFinalizeNanos atomic.Int64
 // ProcessExecutionBlockEnd applies shared end-of-block execution hooks and
 // returns any execution requests emitted by the active fork.
 func ProcessExecutionBlockEnd(receipts block.Receipts, chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine) ([]hexutil.Bytes, error) {
+	return ProcessExecutionBlockEndWithWriter(receipts, chainConfig, ibs, header, engine, state.NewNoopWriter())
+}
+
+// ProcessExecutionBlockEndWithWriter is ProcessExecutionBlockEnd finalizing
+// the system calls' writes through writer (replay).
+func ProcessExecutionBlockEndWithWriter(receipts block.Receipts, chainConfig *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine, writer state.StateWriter) ([]hexutil.Bytes, error) {
 	if chainConfig == nil || ibs == nil || header == nil {
 		return nil, nil
 	}
@@ -440,11 +455,49 @@ func ProcessExecutionBlockEnd(receipts block.Receipts, chainConfig *params.Chain
 	if err != nil {
 		return nil, err
 	}
-	pragueRequests, err := ProcessPragueSystemCalls(chainConfig, ibs, header, engine)
+	pragueRequests, err := processPragueSystemCalls(chainConfig, ibs, header, engine, writer)
 	if err != nil {
 		return nil, err
 	}
-	return append(requests, pragueRequests...), nil
+	requests = append(requests, pragueRequests...)
+	// The deferred-execution write stores this hash with the block's result
+	// (on profile 1 the next header carries it, AM25).
+	ibs.SetBlockRequestsHash(ExecutionRequestsHash(requests))
+	return requests, nil
+}
+
+// StampRequestsHash sets a built header's RequestsHash from the requests the
+// block's execution produced, from the chain's Prague time on (EIP-7685);
+// other headers are left as they are. On profile 1 the value is the block's
+// own result, which the builder replaces with the parent's before sealing:
+// requestsHash is a deferred field there (AM25, A10).
+func StampRequestsHash(chainConfig *params.ChainConfig, header *block.Header, requests []hexutil.Bytes) {
+	if !chainConfig.IsPrague(header.Time) {
+		return
+	}
+	rh := ExecutionRequestsHash(requests)
+	header.RequestsHash = &rh
+}
+
+// RequestsHashDeferred reports whether a header at time carries its parent's
+// executed requests hash instead of its own: profile 1 (AM25, A10).
+func RequestsHashDeferred(chainConfig *params.ChainConfig, time uint64) bool {
+	return chainConfig.IsProfile1() && chainConfig.IsPrague(time) && chainConfig.IsDeferredExecution(time)
+}
+
+// VerifyRequestsHash checks a header's RequestsHash against the requests the
+// block's execution produced, from the chain's Prague time on (EIP-7685);
+// other blocks pass. On profile 1 the header carries the parent's value,
+// checked against the stored result of the parent (checkDeferredHeader).
+func VerifyRequestsHash(chainConfig *params.ChainConfig, header *block.Header, requests []hexutil.Bytes) error {
+	if !chainConfig.IsPrague(header.Time) || RequestsHashDeferred(chainConfig, header.Time) {
+		return nil
+	}
+	got := ExecutionRequestsHash(requests)
+	if header.RequestsHash == nil || *header.RequestsHash != got {
+		return fmt.Errorf("requests hash mismatch at block %s: header %v, computed %s", header.Number, header.RequestsHash, got.Hex())
+	}
+	return nil
 }
 
 // ExecutionRequestsHash computes the EIP-7685 requests hash committed in the

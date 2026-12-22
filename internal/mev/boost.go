@@ -238,7 +238,7 @@ func (rc *RelayClient) GetHeader(ctx context.Context, slot uint64, parentHash ty
 
 	rc.logger.Info("received builder bid",
 		zap.Uint64("slot", slot),
-		zap.String("value", bestBid.Value.String()),
+		zap.String("value", bestBid.Value.Hex()),
 		zap.String("relay", bestBid.RelayURL),
 	)
 

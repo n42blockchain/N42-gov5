@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestRunAuthenticatesStoppedDatabaseBeforePublishing(t *testing.T) {
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
 	t.Cleanup(func() { kv.ChaindataTablesCfg = previous })
-	for _, defect := range []string{"healthy", "no-applied-marker", "chain-id", "entry-value", "omitted-plain-account"} {
+	for _, defect := range []string{"healthy", "default-chain-id", "no-applied-marker", "chain-id", "entry-value", "omitted-plain-account"} {
 		t.Run(defect, func(t *testing.T) {
 			dir := t.TempDir()
 			dbPath := filepath.Join(dir, "chaindata")
@@ -87,13 +88,28 @@ func TestRunAuthenticatesStoppedDatabaseBeforePublishing(t *testing.T) {
 			out := filepath.Join(dir, "state.jsonl")
 			headerOut, manifestOut := out+".header.rlp", out+".manifest.json"
 			chainID := uint64(94)
-			if defect == "chain-id" {
+			switch defect {
+			case "chain-id":
 				chainID++
+			case "default-chain-id":
+				chainID = 0 // taken from the source chain config
 			}
 			err = run(dbPath, out, headerOut, manifestOut, chainID, 0)
-			healthy := defect == "healthy" || defect == "no-applied-marker"
+			healthy := defect == "healthy" || defect == "default-chain-id" || defect == "no-applied-marker"
 			if (err == nil) != healthy {
 				t.Fatalf("defect=%s err=%v", defect, err)
+			}
+			if defect == "default-chain-id" {
+				raw, err := os.ReadFile(manifestOut)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m struct {
+					ChainID uint64 `json:"chain_id"`
+				}
+				if err := json.Unmarshal(raw, &m); err != nil || m.ChainID != 94 {
+					t.Fatalf("manifest chain_id = %d (%v), want the source chain's 94", m.ChainID, err)
+				}
 			}
 			partials, err := filepath.Glob(filepath.Join(dir, ".state.jsonl.partial-*"))
 			if err != nil || len(partials) != 0 {

@@ -52,9 +52,15 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 		if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
 			n.NotifyBlockImported(blockHash, blk.TxHash())
 		}
+		s.profile1CheckImported(blk)
 		return nil
 	}
 
+	if s.syncOwnsHeight(blockNumber.Uint64()) {
+		// S5 Range: the sync importer owns this height.
+		s.noteLiveSkip("gossip", blockNumber.Uint64(), blockHash)
+		return nil
+	}
 	s.deferredCheck(blk)
 	// P7: queued for the lag executor by the check -- it imports the block
 	// through the ordered writer; a direct InsertChain would write it here.
@@ -73,7 +79,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 			// same-height sibling from an already-passed view that will never
 			// be gossiped again — waiting passively leaves the queued child
 			// (and the whole chain) stuck forever. No-op if it arrives first.
-			s.FetchBlockByHash(blk.ParentHash())
+			s.fetchMissingParent(blk.ParentHash())
 			return s.cfg.chain.AddFutureBlock(blk)
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {
@@ -89,6 +95,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
 		n.NotifyBlockImported(blockHash, blk.TxHash())
 	}
+	s.profile1CheckImported(blk)
 	s.retryDeferredChildren(blockHash)
 
 	return nil

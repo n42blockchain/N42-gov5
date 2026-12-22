@@ -61,7 +61,7 @@ var networkFlags = []cli.Flag{
 
 	&cli.StringFlag{
 		Name:        "p2p.key",
-		Usage:       "P2P 节点私钥",
+		Usage:       "已废弃且被忽略 (私钥会暴露在进程命令行中); 网络私钥请用 --p2p.priv-key <文件>",
 		Category:    "P2P NETWORK",
 		Value:       "",
 		Destination: &DefaultConfig.NetworkCfg.LocalPeerKey,
@@ -75,7 +75,7 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.StringFlag{
 		Name:        "node.key",
-		Usage:       "节点私钥",
+		Usage:       "已废弃且被忽略 (私钥会暴露在进程命令行中)",
 		Category:    "NODE",
 		Value:       "",
 		Destination: &DefaultConfig.NodeCfg.NodePrivate,
@@ -94,10 +94,39 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.NodeCfg.ParallelEVM,
 	},
 	&cli.BoolFlag{
+		Name:     "txlookup.repair",
+		Usage:    "At startup, fill transaction-lookup rows that canonical blocks are missing (scans only blocks above the last completed repair; long scans run in the background)",
+		Category: "NODE",
+		Value:    true,
+		Action: func(_ *cli.Context, on bool) error {
+			DefaultConfig.NodeCfg.TxLookupRepairOff = !on
+			return nil
+		},
+	},
+	&cli.BoolFlag{
 		Name:        "state.qmdb-history",
 		Usage:       "Keep the QMDB full-history journal so eth_getProof serves verifiable proofs at any height from the journal start (QMDB chains; more disk; see docs/QMDB_HISTORICAL_PROOFS.md)",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.QMDBHistory,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.catchup-pipeline",
+		Usage:       "Range catch-up below a verified CommitQC (anchor gate, enforce): write block N while block N+1 executes (QMDB chains; import notices still follow each durable write in order)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpPipeline,
+	},
+	&cli.IntFlag{
+		Name:        "sync.catchup-pipeline-batch",
+		Usage:       "With --sync.catchup-pipeline: write this many catch-up blocks in one transaction, their import notices after its commit (1 = one block per transaction; max 64)",
+		Value:       1,
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpPipelineBatch,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.catchup-coalesce-commit",
+		Usage:       "With --sync.catchup-pipeline: canonicalize the blocks of one catch-up batch with one commit (the newest block's header QC) instead of one per block",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.CatchUpCoalesceCommit,
 	},
 	&cli.BoolFlag{
 		Name:        "state.qmdb-history.reseed",
@@ -118,10 +147,62 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.PruneCfg.BlockRetention,
 	},
 	&cli.Uint64Flag{
+		Name:     "consensus.vote-floor",
+		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor)",
+		Category: "NODE",
+		Action: func(_ *cli.Context, v uint64) error {
+			DefaultConfig.NodeCfg.ConsensusVoteFloor = &v
+			return nil
+		},
+	},
+	&cli.StringSliceFlag{
+		Name: "consensus.member-peers",
+		Usage: "Consensus member peer ids (bare ids or multiaddrs ending in /p2p/<id>, each optionally prefixed with " +
+			"the member's validator index, e.g. 3=<id>; repeat or comma-separate). Non-empty turns the consensus member " +
+			"gate on: /hotstuff_direct and consensus_msg input from any other peer is ignored before decode, and a " +
+			"flooding peer is disconnected. On a Profile-1 validator the ids are also on the connection allowlist " +
+			"(see --p2p.allow-peers). Default empty (gate off)",
+		Category: "NODE",
+		Action: func(_ *cli.Context, v []string) error {
+			DefaultConfig.NodeCfg.ConsensusMemberPeers = v
+			return nil
+		},
+	},
+	&cli.Float64Flag{
+		Name:        "consensus.peer-rate",
+		Usage:       "Member gate: /hotstuff_direct messages per second accepted from one peer (0 = default 1024)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusPeerRate,
+	},
+	&cli.Float64Flag{
+		Name:        "consensus.peer-burst",
+		Usage:       "Member gate: per-peer /hotstuff_direct message bucket depth (0 = default 4096)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusPeerBurst,
+	},
+	&cli.DurationFlag{
+		Name:        "consensus.nonmember-deny",
+		Usage:       "Member gate: how long a non-member cut off for flooding a direct stream is refused (0 = default 2m)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusNonMemberDeny,
+	},
+	&cli.Uint64Flag{
 		Name:        "state.qmdb-undo-window",
 		Usage:       "Recent blocks whose QMDB undo records are kept (recent-heights eth_getProof and sibling-switch reach); default and minimum 256, maximum 8192",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.QMDBUndoWindow,
+	},
+	&cli.BoolFlag{
+		Name:        "sync.defer-history",
+		Usage:       "During anchor-enforced range catch-up, defer changesets and history index to a background backfill (historical state refused until it completes)",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncDeferHistory,
+	},
+	&cli.Uint64Flag{
+		Name:        "sync.history-backfill-rate",
+		Usage:       "Cap the deferred-history backfill at this many blocks per second per phase (restore, then index), to bound its IO; 0 = unthrottled",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncHistoryBackfillRate,
 	},
 }
 
@@ -166,6 +247,12 @@ var rpcFlags = []cli.Flag{
 		Usage:       "Native transaction RPC gas price ceiling in wei (0 retains the 1000 gwei default)",
 		Category:    "HTTP-RPC",
 		Destination: &DefaultConfig.NodeCfg.RPCMaxGasPrice,
+	},
+	&cli.IntFlag{
+		Name:        "rpc.maxfilters",
+		Usage:       "Maximum polling filters (eth_newFilter, eth_newBlockFilter, eth_newPendingTransactionFilter) installed at once (0 retains the 10000 default)",
+		Category:    "HTTP-RPC",
+		Destination: &DefaultConfig.NodeCfg.RPCMaxFilters,
 	},
 	&cli.StringFlag{
 		Name:        "http.corsdomain",
@@ -470,6 +557,14 @@ var (
 		Usage:       "Enable only local network p2p and do not connect to cloud bootstrap nodes.",
 		Destination: &DefaultConfig.P2PCfg.NoDiscovery,
 	}
+	P2PIdentifyPrivate = &cli.BoolFlag{
+		Name: "p2p.identify-private",
+		Usage: "Announce no listen addresses in identify and dial peers only at configured addresses " +
+			"(--p2p.peer, --p2p.bootstrap-node, --p2p.relay-node, admin_addPeer). Addresses learned from " +
+			"identify, peer exchange or discovery are never stored, so redials always use the configured " +
+			"address (e.g. a netfault proxy). Discovered nodes are not dialed. Default off.",
+		Destination: &DefaultConfig.P2PCfg.IdentifyPrivate,
+	}
 	P2PStaticPeers = &cli.StringSliceFlag{
 		Name:        "p2p.peer",
 		Usage:       "Connect with this peer. This flag may be used multiple times.",
@@ -556,6 +651,20 @@ var (
 			"192.168.0.0/16 would deny connections from peers on your local network only. The " +
 			"default is to accept all connections.",
 		Destination: p2pDenyList,
+	}
+	P2PAllowPeers = &cli.StringSliceFlag{
+		Name: "p2p.allow-peers",
+		Usage: "Profile-1 validators only: peer ids of the operator's own relays and followers (bare ids or " +
+			"multiaddrs ending in /p2p/<id>; repeat or comma-separate). With --consensus.member-peers they form the " +
+			"connection allowlist: the validator accepts and dials connections only with these ids, the consensus " +
+			"members, the --p2p.peer static peers and the --p2p.relay-node, and needs a fixed peer id " +
+			"(--p2p.static-id or --p2p.priv-key). With neither flag set the validator runs without the allowlist " +
+			"and logs an ERROR line every minute (runbook R7 must then keep its consensus ports closed). " +
+			"Ignored on other nodes",
+		Action: func(_ *cli.Context, v []string) error {
+			DefaultConfig.P2PCfg.AllowPeers = v
+			return nil
+		},
 	}
 	P2PMinSyncPeers = &cli.IntFlag{
 		Name:        "p2p.min-sync-peers",
@@ -770,9 +879,11 @@ var (
 	p2pFlags = []cli.Flag{
 		P2PTxGossip,
 		P2PNoDiscovery,
+		P2PIdentifyPrivate,
 		P2PAllowList,
 		P2PBootstrapNode,
 		P2PDenyList,
+		P2PAllowPeers,
 		P2PIP,
 		P2PHost,
 		P2PMaxPeers,
@@ -797,6 +908,7 @@ var (
 		DevTxGenFlag,
 		DevTxGenMaxFlag,
 		DevTxGenKeyFlag,
+		DevTxGenKeyFileFlag,
 		IngestFlag,
 		IngestAddrFlag,
 		IngestHintOnlyFlag,
@@ -850,4 +962,14 @@ var (
 		Value:       "",
 		Destination: &DefaultConfig.DevCfg.TxGenKey,
 	}
+	DevTxGenKeyFileFlag = &cli.StringFlag{
+		Name:        "dev.txgen.key-file",
+		Usage:       "faucet/coinbase 的 secp256k1 私钥文件 (hex; 须为 0600 且属于本进程用户)。优先于 --dev.txgen.key, 后者会把私钥暴露在进程命令行中",
+		Category:    "DEVELOPMENT",
+		Value:       "",
+		Destination: &devTxGenKeyFile,
+	}
 )
+
+// devTxGenKeyFile is the --dev.txgen.key-file path.
+var devTxGenKeyFile string

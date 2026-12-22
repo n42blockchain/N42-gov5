@@ -43,6 +43,11 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 	if blockHashOverride != nil {
 		fields["hash"] = avmtypes.FromastHash(*blockHashOverride)
 	}
+	// "size" is the encoded size of the whole block (header and body), as on
+	// Ethereum; RPCMarshalHeader can only report the header's.
+	if size, ok := rpcBlockSize(block); ok {
+		fields["size"] = hexutil.Uint64(size)
+	}
 
 	if inclTx {
 		num := uint256ToUint64OrZero(block.Number64())
@@ -85,17 +90,30 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 				hash := tx.Hash()
 				return avmtypes.FromastHash(hash), nil
 			}
-			if fullTx {
-				formatTx = func(tx *transaction.Transaction) (interface{}, error) {
-					hash := tx.Hash()
-					return newRPCTransactionFromBlockHash(block, hash, cfg, blockHashOverride), nil
-				}
-			}
 			transactions = make([]interface{}, len(txs))
-			var err error
-			for i, tx := range txs {
-				if transactions[i], err = formatTx(tx); err != nil {
-					return nil, err
+			if fullTx {
+				// One block hash and one base fee for the whole block, and the
+				// position from the loop: per transaction, looking the hash up
+				// again was O(n^2) and recomputed the block hash from a header
+				// copy each time.
+				bh := rpcBlockHash(block, cfg)
+				if blockHashOverride != nil {
+					bh = *blockHashOverride
+				}
+				baseFee := new(big.Int)
+				if bf := block.Header().BaseFee64(); bf != nil {
+					baseFee = bf.ToBig()
+				}
+				prewarmRPCSenders(txs)
+				for i, tx := range txs {
+					transactions[i] = newRPCTransaction(tx, bh, num, uint64(i), baseFee)
+				}
+			} else {
+				var err error
+				for i, tx := range txs {
+					if transactions[i], err = formatTx(tx); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -115,7 +133,7 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 		// reward
 		type RPCReward struct {
 			Address types.Address
-			Amount  *uint256.Int
+			Amount  *hexutil.U256 // hex whatever holiman/uint256 version is linked
 		}
 		var rewards []*RPCReward
 		if body != nil {
@@ -123,7 +141,7 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 			for i, reward := range body.Reward() {
 				rewards[i] = &RPCReward{
 					reward.Address,
-					reward.Amount,
+					hexutil.U256Ptr(reward.Amount),
 				}
 			}
 		}
@@ -163,7 +181,11 @@ func newRPCTransactionFromBlockIndex(b block.IBlock, index uint64, cfg *params.C
 	if blockHashOverride != nil {
 		blockHash = *blockHashOverride
 	}
-	return newRPCTransaction(txs[index], blockHash, uint256ToUint64OrZero(b.Number64()), index, big.NewInt(baseFee))
+	baseFee := new(big.Int)
+	if bf := b.Header().BaseFee64(); bf != nil {
+		baseFee = bf.ToBig()
+	}
+	return newRPCTransaction(txs[index], blockHash, uint256ToUint64OrZero(b.Number64()), index, baseFee)
 }
 
 // RPCMarshalHeader converts the given header to the RPC output .
@@ -237,5 +259,30 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		result["requestsHash"] = avmtypes.FromastHash(requestsHash)
 	}
 
+	// Amsterdam and N42 header elements 22-24, when the header carries them.
+	if header.BlockAccessListHash != nil {
+		result["blockAccessListHash"] = avmtypes.FromastHash(*header.BlockAccessListHash)
+	}
+	if header.SlotNumber != nil {
+		result["slotNumber"] = hexutil.Uint64(*header.SlotNumber)
+	}
+	if header.MobileRegistryRoot != nil {
+		result["mobileRegistryRoot"] = avmtypes.FromastHash(*header.MobileRegistryRoot)
+	}
+
 	return result
+}
+
+// rpcBlockSize returns the length of the block's wire encoding
+// (block.Block.EncodeRLP: header and full body).
+func rpcBlockSize(b block.IBlock) (uint64, bool) {
+	blk, ok := b.(*block.Block)
+	if !ok || blk == nil {
+		return 0, false
+	}
+	size, err := blk.EncodedSize()
+	if err != nil {
+		return 0, false
+	}
+	return size, true
 }

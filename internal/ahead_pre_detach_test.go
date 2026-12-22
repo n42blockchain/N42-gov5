@@ -112,5 +112,5 @@ func TestAheadPreDetach(t *testing.T) {
 	}
 	want := run(t, false)
 	got := run(t, true)
-	requireSameTables(t, want, got, "ahead pre detach")
+	requireSameDumps(t, want, got, "ahead pre detach")
 }

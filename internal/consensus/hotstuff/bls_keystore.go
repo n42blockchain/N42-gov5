@@ -18,6 +18,7 @@ import (
 
 	"github.com/n42blockchain/N42/crypto/bls"
 	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/common/secretfile"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -35,16 +36,21 @@ func LoadBLSKeyFromDir(keyDir string, addr types.Address) (blscommon.SecretKey, 
 		filepath.Join(keyDir, fmt.Sprintf("bls_%s.key", strings.TrimPrefix(addrHex, "0x"))),
 	}
 
+	// The first candidate that exists is the key file. A key file other
+	// users can access is refused, not skipped (secretfile.Read).
 	var data []byte
 	var err error
 	for _, path := range candidates {
-		data, err = os.ReadFile(path)
-		if err == nil {
+		data, err = secretfile.Read(path)
+		if err == nil || !os.IsNotExist(err) {
 			break
 		}
 	}
-	if err != nil {
+	if os.IsNotExist(err) {
 		return nil, fmt.Errorf("hotstuff: BLS key file not found for %s in %s: %w", addrHex, keyDir, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("hotstuff: BLS key file for %s: %w", addrHex, err)
 	}
 
 	// Trim whitespace/newlines.
@@ -52,9 +58,11 @@ func LoadBLSKeyFromDir(keyDir string, addr types.Address) (blscommon.SecretKey, 
 	// Remove optional 0x prefix.
 	hexStr = strings.TrimPrefix(hexStr, "0x")
 
+	// The decode error is not wrapped: it quotes the offending byte of the
+	// secret.
 	keyBytes, err := hex.DecodeString(hexStr)
 	if err != nil {
-		return nil, fmt.Errorf("hotstuff: invalid BLS key hex: %w", err)
+		return nil, fmt.Errorf("hotstuff: BLS key file for %s is not hex", addrHex)
 	}
 
 	secretKey, err := bls.SecretKeyFromBytes(keyBytes)

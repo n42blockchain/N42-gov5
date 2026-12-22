@@ -42,18 +42,37 @@ type FilterAPI struct {
 	events    *EventSystem
 	filtersMu sync.Mutex
 	filters   map[jsonrpc.ID]*filter
+	reserved  int // slots taken by creates that are still subscribing
+	max       int // cap on len(filters)+reserved
 	timeout   time.Duration
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
 
-// NewFilterAPI returns a new FilterAPI instance.
+// DefaultMaxFilters is the default cap on installed polling filters
+// (eth_newFilter, eth_newBlockFilter, eth_newPendingTransactionFilter).
+const DefaultMaxFilters = 10000
+
+// ErrTooManyFilters is returned by a filter create call when the cap is reached.
+var ErrTooManyFilters = errors.New("too many filters installed, uninstall some or wait for them to expire")
+
+// NewFilterAPI returns a new FilterAPI instance with the default filter cap.
 func NewFilterAPI(api Api, timeout time.Duration) *FilterAPI {
+	return NewFilterAPIWithLimit(api, timeout, DefaultMaxFilters)
+}
+
+// NewFilterAPIWithLimit returns a new FilterAPI that holds at most maxFilters
+// polling filters at a time; maxFilters <= 0 means DefaultMaxFilters.
+func NewFilterAPIWithLimit(api Api, timeout time.Duration, maxFilters int) *FilterAPI {
+	if maxFilters <= 0 {
+		maxFilters = DefaultMaxFilters
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	filterAPI := &FilterAPI{
 		api:     api,
 		events:  NewEventSystem(api),
 		filters: make(map[jsonrpc.ID]*filter),
+		max:     maxFilters,
 		timeout: timeout,
 		ctx:     ctx,
 		cancel:  cancel,
@@ -66,6 +85,34 @@ func NewFilterAPI(api Api, timeout time.Duration) *FilterAPI {
 // Close stops the timeout loop and releases resources.
 func (filterApi *FilterAPI) Close() {
 	filterApi.cancel()
+}
+
+// reserveSlot takes a filter slot before a create subscribes, so a create
+// at the cap fails without creating anything. The caller must either
+// installReserved the filter or releaseSlot.
+func (filterApi *FilterAPI) reserveSlot() error {
+	filterApi.filtersMu.Lock()
+	defer filterApi.filtersMu.Unlock()
+	if len(filterApi.filters)+filterApi.reserved >= filterApi.max {
+		return ErrTooManyFilters
+	}
+	filterApi.reserved++
+	return nil
+}
+
+// releaseSlot gives back a slot whose create failed.
+func (filterApi *FilterAPI) releaseSlot() {
+	filterApi.filtersMu.Lock()
+	filterApi.reserved--
+	filterApi.filtersMu.Unlock()
+}
+
+// installReserved turns a reserved slot into the installed filter f.
+func (filterApi *FilterAPI) installReserved(id jsonrpc.ID, f *filter) {
+	filterApi.filtersMu.Lock()
+	filterApi.reserved--
+	filterApi.filters[id] = f
+	filterApi.filtersMu.Unlock()
 }
 
 // timeoutLoop runs at the interval set by 'timeout' and deletes filters
@@ -107,15 +154,16 @@ func (filterApi *FilterAPI) timeoutLoop(timeout time.Duration) {
 //
 // It is part of the filter package because this filter can be used through the
 // `eth_getFilterChanges` polling method that is also used for log filters.
-func (filterApi *FilterAPI) NewPendingTransactionFilter() jsonrpc.ID {
+func (filterApi *FilterAPI) NewPendingTransactionFilter() (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	var (
 		pendingTxs   = make(chan []types.Hash)
 		pendingTxSub = filterApi.events.SubscribePendingTxs(pendingTxs)
 	)
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[pendingTxSub.ID] = &filter{typ: PendingTransactionsSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: pendingTxSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(pendingTxSub.ID, &filter{typ: PendingTransactionsSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: pendingTxSub})
 
 	go func() {
 		defer deferRecover("NewPendingTransactionFilter")
@@ -136,7 +184,7 @@ func (filterApi *FilterAPI) NewPendingTransactionFilter() jsonrpc.ID {
 		}
 	}()
 
-	return pendingTxSub.ID
+	return pendingTxSub.ID, nil
 }
 
 // NewPendingTransactions creates a subscription that is triggered each time a transaction
@@ -180,15 +228,16 @@ func (filterApi *FilterAPI) NewPendingTransactions(ctx context.Context) (*jsonrp
 
 // NewBlockFilter creates a filter that fetches blocks that are imported into the chain.
 // It is part of the filter package since polling goes with eth_getFilterChanges.
-func (filterApi *FilterAPI) NewBlockFilter() jsonrpc.ID {
+func (filterApi *FilterAPI) NewBlockFilter() (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	var (
-		headers   = make(chan block.IHeader)
+		headers   = make(chan block.IHeader, chainEvChanSize)
 		headerSub = filterApi.events.SubscribeNewHeads(headers)
 	)
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[headerSub.ID] = &filter{typ: BlocksSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: headerSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(headerSub.ID, &filter{typ: BlocksSubscription, deadline: time.NewTimer(filterApi.timeout), hashes: make([]types.Hash, 0), s: headerSub})
 
 	go func() {
 		defer deferRecover("NewBlockFilter")
@@ -209,7 +258,7 @@ func (filterApi *FilterAPI) NewBlockFilter() jsonrpc.ID {
 		}
 	}()
 
-	return headerSub.ID
+	return headerSub.ID, nil
 }
 
 // NewHeads send a notification each time a new (header) block is appended to the chain.
@@ -226,7 +275,7 @@ func (filterApi *FilterAPI) NewHeads(ctx context.Context) (*jsonrpc.Subscription
 
 	go func() {
 		defer deferRecover("NewHeads")
-		headers := make(chan block.IHeader)
+		headers := make(chan block.IHeader, chainEvChanSize)
 		headersSub := filterApi.events.SubscribeNewHeads(headers)
 		for {
 			select {
@@ -269,8 +318,7 @@ func (filterApi *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*jso
 			select {
 			case logs := <-matchedLogs:
 				for _, log := range logs {
-					log := log
-					notifier.Notify(rpcSub.ID, &log)
+					notifier.Notify(rpcSub.ID, avmtypes.FromastLog(log))
 				}
 			case <-rpcSub.Err(): // client send an unsubscribe request
 				logsSub.Unsubscribe()
@@ -297,15 +345,17 @@ func (filterApi *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*jso
 //
 // In case "fromBlock" > "toBlock" an error is returned.
 func (filterApi *FilterAPI) NewFilter(crit FilterCriteria) (jsonrpc.ID, error) {
+	if err := filterApi.reserveSlot(); err != nil {
+		return "", err
+	}
 	logs := make(chan []*block.Log)
 	logsSub, err := filterApi.events.SubscribeLogs(crit, logs)
 	if err != nil {
+		filterApi.releaseSlot()
 		return "", err
 	}
 
-	filterApi.filtersMu.Lock()
-	filterApi.filters[logsSub.ID] = &filter{typ: LogsSubscription, crit: crit, deadline: time.NewTimer(filterApi.timeout), logs: make([]*block.Log, 0), s: logsSub}
-	filterApi.filtersMu.Unlock()
+	filterApi.installReserved(logsSub.ID, &filter{typ: LogsSubscription, crit: crit, deadline: time.NewTimer(filterApi.timeout), logs: make([]*block.Log, 0), s: logsSub})
 
 	go func() {
 		defer deferRecover("NewFilter")
@@ -360,10 +410,13 @@ func (filterApi *FilterAPI) checkBlockRange(begin, end int64) error {
 }
 
 // GetLogs returns logs matching the given argument that are stored within the state.
-func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*block.Log, error) {
+func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*avmtypes.Log, error) {
 	var filter *Filter
 	if crit.BlockHash != (types.Hash{}) {
 		// Block filter requested, construct a single-shot filter
+		if err := filterApi.gateBlockHash(crit.BlockHash); err != nil {
+			return nil, err
+		}
 		filter = NewBlockFilter(filterApi.api, crit.BlockHash, crit.Addresses, crit.Topics)
 	} else {
 		// Convert the RPC block numbers into internal representations
@@ -380,6 +433,10 @@ func (filterApi *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([
 		// (latest=-1), so the naive end-begin check never trips for the common
 		// {fromBlock:0, toBlock:latest} filter and it fell through to a full-
 		// chain scan (result count is capped downstream, CPU/IO is not).
+		begin, err := filterApi.gateRangeStart(begin)
+		if err != nil {
+			return nil, err
+		}
 		if err := filterApi.checkBlockRange(begin, end); err != nil {
 			return nil, err
 		}
@@ -412,7 +469,7 @@ func (filterApi *FilterAPI) UninstallFilter(id jsonrpc.ID) bool {
 
 // GetFilterLogs returns the logs for the filter with the given id.
 // If the filter could not be found an empty array of logs is returned.
-func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([]*block.Log, error) {
+func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([]*avmtypes.Log, error) {
 	filterApi.filtersMu.Lock()
 	f, found := filterApi.filters[id]
 	filterApi.filtersMu.Unlock()
@@ -424,6 +481,9 @@ func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([
 	var filter *Filter
 	if f.crit.BlockHash != (types.Hash{}) {
 		// Block filter requested, construct a single-shot filter
+		if err := filterApi.gateBlockHash(f.crit.BlockHash); err != nil {
+			return nil, err
+		}
 		filter = NewBlockFilter(filterApi.api, f.crit.BlockHash, f.crit.Addresses, f.crit.Topics)
 	} else {
 		// Convert the RPC block numbers into internal representations
@@ -438,6 +498,10 @@ func (filterApi *FilterAPI) GetFilterLogs(ctx context.Context, id jsonrpc.ID) ([
 		// Bound the block range like GetLogs (resolving latest/pending
 		// sentinels first): a filter installed with {fromBlock:0,toBlock:latest}
 		// would otherwise force an unbounded full-chain scan here.
+		begin, err := filterApi.gateRangeStart(begin)
+		if err != nil {
+			return nil, err
+		}
 		if err := filterApi.checkBlockRange(begin, end); err != nil {
 			return nil, err
 		}
@@ -493,11 +557,53 @@ func returnHashes(hashes []types.Hash) []types.Hash {
 	return hashes
 }
 
-// returnLogs is a helper that will return an empty log array in case the given logs array is nil,
-// otherwise the given logs array is returned.
-func returnLogs(logs []*block.Log) []*block.Log {
-	if logs == nil {
-		return []*block.Log{}
+// returnLogs converts logs to their JSON-RPC form (hex quantities and data, as the receipt
+// APIs serve them). A nil logs array becomes an empty one.
+func returnLogs(logs []*block.Log) []*avmtypes.Log {
+	out := make([]*avmtypes.Log, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, avmtypes.FromastLog(l))
 	}
-	return logs
+	return out
+}
+
+// logsRangeGate is implemented by backends that hold no history below a
+// snapshot (CP1 section 7): it maps the first block of a range, or refuses it.
+type logsRangeGate interface {
+	LogsRangeGate(begin int64) (int64, error)
+}
+
+func (filterApi *FilterAPI) gateRangeStart(begin int64) (int64, error) {
+	if g, ok := filterApi.api.(logsRangeGate); ok {
+		return g.LogsRangeGate(begin)
+	}
+	return begin, nil
+}
+
+// gateBlockHash applies the range gate to the block a blockHash query names.
+// A snapshot node keeps headers below the pivot but no bodies or receipts, so
+// without this a hash in that window would answer a silent []. The gate sees
+// the header's number exactly as a range query starting there would, so the
+// same -32010 error and data come back; genesis (block 0) is refused too,
+// like a range from block 0. An unknown hash is left to the filter, which
+// reports "unknown block".
+func (filterApi *FilterAPI) gateBlockHash(hash types.Hash) error {
+	g, ok := filterApi.api.(logsRangeGate)
+	if !ok {
+		return nil
+	}
+	bc := filterApi.api.BlockChain()
+	if bc == nil {
+		return nil
+	}
+	header, err := bc.GetHeaderByHash(hash)
+	if err != nil || header == nil {
+		return nil
+	}
+	num := header.Number64()
+	if num == nil {
+		return nil
+	}
+	_, err = g.LogsRangeGate(int64(num.Uint64()))
+	return err
 }

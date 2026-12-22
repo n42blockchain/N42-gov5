@@ -708,11 +708,11 @@ func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
 // computer persists for a block -- no MDBX-backed index written through the
 // block's transaction, no history journal -- so the rows can be captured
 // into a buffer and replayed into the block's transaction later (the lag
-// executor's ordered writer).
+// executor's ordered writer and the range catch-up pipelining).
 func (r *QMDBRootComputer) FlushPersistsAll() bool {
 	r.readers.RLock()
 	defer r.readers.RUnlock()
-	return r.mdbxIdx == nil && r.histStore == nil
+	return r.mdbxIdx == nil && r.histStore == nil && !r.liveHistory
 }
 
 // CommitFlushed adopts the cursor staged by the last FlushTo after its

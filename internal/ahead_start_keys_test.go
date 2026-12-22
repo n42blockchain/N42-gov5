@@ -148,7 +148,7 @@ func aheadStartKeysSameRows(t *testing.T, mods []int, depth2 bool) {
 		t.Run("mod"+string(rune('0'+mod)), func(t *testing.T) {
 			want := run(t, false)
 			got := run(t, true)
-			requireSameTables(t, want, got, "ahead start keys")
+			requireSameDumps(t, want, got, "ahead start keys")
 		})
 	}
 }

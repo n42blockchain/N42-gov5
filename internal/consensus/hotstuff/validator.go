@@ -18,8 +18,10 @@ import (
 	"sync/atomic"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls/common"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/params"
 )
 
 // ValidatorInfo holds the address and BLS public key of a validator.
@@ -33,6 +35,9 @@ type ValidatorInfo struct {
 type ValidatorSet struct {
 	validators     []ValidatorInfo
 	faultTolerance uint32 // f = (n-1)/3
+	// id memoizes SetID; the validators slice is never mutated after
+	// construction, so the digest is computed at most once per set.
+	id atomic.Pointer[types.Hash]
 }
 
 // NewValidatorSet creates a new validator set.
@@ -80,6 +85,25 @@ func (vs *ValidatorSet) QuorumSize() int {
 // FaultTolerance returns f.
 func (vs *ValidatorSet) FaultTolerance() uint32 {
 	return vs.faultTolerance
+}
+
+// SetID is the v1.4 set_id of the set: keccak256 of the 48-byte compressed
+// public keys in index order (V14-3). ok is false when a validator has no
+// public key; such a set has no identity and nothing is keyed on it.
+func (vs *ValidatorSet) SetID() (id types.Hash, ok bool) {
+	if p := vs.id.Load(); p != nil {
+		return *p, true
+	}
+	h := crypto.NewKeccakState()
+	for _, v := range vs.validators {
+		if v.PublicKey == nil {
+			return types.Hash{}, false
+		}
+		h.Write(v.PublicKey.Marshal())
+	}
+	_, _ = h.Read(id[:])
+	vs.id.Store(&id)
+	return id, true
 }
 
 // GetPublicKey returns the BLS public key for a validator by index.
@@ -157,7 +181,7 @@ func (vs *ValidatorSet) Clone() *ValidatorSet {
 // is also the leader of v+1, so its speculative build of v+1 (on its own
 // in-memory post-state of v) overlaps the followers' import of v instead of
 // waiting behind it; a leader that times out keeps the view for the rest of
-// its tenure (a benchmark lever; production wants rotate-on-timeout).
+// its tenure unless rotate-on-timeout is active (see ViewAfterTimeout).
 var leaderTenure = func() uint64 {
 	if v := os.Getenv("N42_HOTSTUFF_LEADER_TENURE"); v != "" {
 		if n, err := strconv.ParseUint(v, 10, 64); err == nil && n >= 1 {
@@ -167,16 +191,52 @@ var leaderTenure = func() uint64 {
 	return 1
 }()
 
+// rotateOnTimeoutEnv is the bench-only override of the chainspec's
+// hotstuff.rotateOnTimeoutView: N42_HOTSTUFF_ROTATE_ON_TIMEOUT=1 (or true)
+// enables rotate-on-timeout from the first view, =0 (or false) disables it,
+// unset defers to the chainspec. Consensus-visible: every member of a
+// network must run the same value, so production sets the chainspec field.
+func rotateOnTimeoutEnv() (set, on bool) {
+	switch os.Getenv("N42_HOTSTUFF_ROTATE_ON_TIMEOUT") {
+	case "1", "true", "TRUE", "on":
+		return true, true
+	case "0", "false", "FALSE", "off":
+		return true, false
+	}
+	return false, false
+}
+
+// rotateOnTimeoutSetting resolves the rotate-on-timeout activation from the
+// env override, then the chainspec field. It returns whether the rule is on
+// and the first TC view it applies to.
+func rotateOnTimeoutSetting(cfg *params.HotStuffConfig) (bool, ViewNumber) {
+	if set, on := rotateOnTimeoutEnv(); set {
+		return on, 0
+	}
+	if cfg != nil && cfg.RotateOnTimeoutView != nil {
+		return true, *cfg.RotateOnTimeoutView
+	}
+	return false, 0
+}
+
+// rotateOnTimeoutFor is rotateOnTimeoutSetting with the chain's profile
+// applied first: under Profile 1 the rule holds from view 0 and no env
+// override is read (one set is refused at start-up, P3).
+func rotateOnTimeoutFor(chainConfig *params.ChainConfig, cfg *params.HotStuffConfig) (bool, ViewNumber) {
+	if chainConfig.IsProfile1() {
+		on, from := chainConfig.HotStuffRotateOnTimeout()
+		return on, from
+	}
+	return rotateOnTimeoutSetting(cfg)
+}
+
 // LeaderTenure reports the configured consecutive-view tenure.
 func LeaderTenure() uint64 { return leaderTenure }
 
 // LeaderForView returns the leader's validator index for the given view:
-// round-robin over the set, each validator holding leaderTenure views (the
-// process-wide N42_HOTSTUFF_LEADER_TENURE). An engine resolves leaders with
-// its own tenure (ConsensusEngine.LeaderForView), which a chainspec's
-// LeaderTenure overrides.
+// round-robin over the set, each validator holding leaderTenure views.
 func LeaderForView(view ViewNumber, vs *ValidatorSet) ValidatorIndex {
-	return LeaderForViewWithTenure(view, vs, leaderTenure)
+	return LeaderForViewWithTenure(view, vs, 1)
 }
 
 // LeaderForViewWithTenure matches n42-rs: (view / max(tenure, 1)) % n.
@@ -186,6 +246,60 @@ func LeaderForViewWithTenure(view ViewNumber, vs *ValidatorSet, tenure uint64) V
 		return 0
 	}
 	return ValidatorIndex((view / max(tenure, 1)) % uint64(vs.Len()))
+}
+
+// MaxCertView is the last view, 2^64-1. Under AM34 a QC or TC for it is
+// invalid: no client signs, accepts or advances past it, and the view after
+// a TC for it is undefined (a wrapped successor would be view 0).
+const MaxCertView ViewNumber = ^ViewNumber(0)
+
+// certViewValid reports whether a QC/TC may be formed for view (AM34).
+func certViewValid(view ViewNumber) bool { return view != MaxCertView }
+
+// ViewAfterTimeout is the view a validator enters once it holds a timeout
+// certificate for tcView (rotate-on-timeout rule, consensus-visible).
+//
+// It is defined only for tcView < MaxCertView (AM34). For MaxCertView it
+// returns MaxCertView instead of wrapping to 0, so it never moves a caller
+// backwards; such a TC is rejected by verification and by every engine
+// caller before this is reached.
+//
+// The leader schedule itself stays the pure grid (view / tenure) % n; the
+// rule moves the view instead. Without rotation (rotate=false), or with a
+// tenure of one, the next view is tcView+1, the classic HotStuff view change.
+// With rotation the next view is the first view of the NEXT tenure window,
+// (tcView/tenure + 1) * tenure, so a timed-out leader loses the rest of its
+// tenure and the next validator in rotation leads a full, fresh tenure.
+// Because the leader stays a function of the view alone, every follower
+// (proposal check, vote routing, NewView check, TC/QC aggregation) agrees
+// with no extra state, and a restart recomputes the same leader from the
+// persisted view.
+//
+// The jump never crosses an epoch boundary: epoch transitions (validator-set
+// changes) fire only on the exact boundary view b (b-1 divisible by
+// epochLength), so when epochs are enabled the target is clamped to the
+// first boundary above tcView. The boundary view is then entered normally;
+// if its grid leader is the one that timed out, one more timeout moves on.
+func ViewAfterTimeout(tcView ViewNumber, tenure, epochLength uint64, rotate bool) ViewNumber {
+	if !certViewValid(tcView) {
+		return MaxCertView
+	}
+	next := tcView + 1
+	if !rotate || tenure <= 1 {
+		return next
+	}
+	window := tcView/tenure + 1
+	target := window * tenure
+	if target/tenure != window || target < next { // overflow: stay classic
+		return next
+	}
+	if epochLength > 0 && tcView >= 1 {
+		boundary := ((tcView-1)/epochLength+1)*epochLength + 1
+		if boundary > tcView && boundary < target {
+			target = boundary
+		}
+	}
+	return target
 }
 
 // IsLeader checks if the given validator is the leader for the given view.
@@ -210,32 +324,62 @@ type EpochManager struct {
 	prevSet      *ValidatorSet
 	setSinceView uint64
 
-	// published mirrors currentSet for lock-free readers outside the
-	// engine (PublishedValidatorSet). It is stored at every point that
-	// assigns currentSet, in the same critical section.
-	published atomic.Pointer[ValidatorSet]
+	// setSinceEpoch is the first epoch in which currentSet is known to have
+	// been active. Every epoch in [setSinceEpoch, currentEpoch] uses
+	// currentSet: AdvanceEpoch carries the set forward across a boundary with
+	// nothing staged, because no reconfiguration was committed for it.
+	setSinceEpoch uint64
+	// setSinceUnsure is set when setSinceEpoch is not known to be the epoch in
+	// which currentSet was ACTIVATED: a restored active record that does not
+	// say so (written before AM50, or merged from one), or a clamp. Then no
+	// epoch of currentSet is exact (AM50-1c (i)). The zero value (genesis, a
+	// set activated here, a tagged record) is exact.
+	setSinceUnsure bool
+	// nextSetEpoch is the epoch nextSet was staged for: currentEpoch+1 when
+	// staged here, the record's own epoch when restored (AM50-1c (i), F2).
+	nextSetEpoch uint64
+	// spans keeps the epoch ranges of the most recent replaced sets, so strict
+	// (sync) verification still resolves carried-forward epochs just before a
+	// set change. Bounded by maxHistoricalEpochs.
+	spans []epochSpan
+	// fixedSet pins the genesis validator set (Profile 1, standard AM5): no
+	// next set is ever staged, whatever its source. Set once at engine init.
+	fixedSet bool
 }
+
+// epochSpan is a closed epoch range in which one validator set was active.
+type epochSpan struct {
+	from, to uint64
+	set      *ValidatorSet
+}
+
+// SetFixedSet pins the current validator set: every later StageNextEpoch is
+// refused. Profile 1 runs on the genesis set (standard AM5).
+func (em *EpochManager) SetFixedSet() { em.fixedSet = true }
+
+// FixedSet reports whether the validator set is pinned.
+func (em *EpochManager) FixedSet() bool { return em.fixedSet }
 
 const maxHistoricalEpochs = 3
 
 // NewEpochManager creates an EpochManager with epochs disabled (single static validator set).
 func NewEpochManager(validatorSet *ValidatorSet) *EpochManager {
-	return publishedEM(&EpochManager{
+	return &EpochManager{
 		epochLength:    0,
 		currentEpoch:   0,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
-	})
+	}
 }
 
 // NewEpochManagerWithLength creates an EpochManager with epoch transitions enabled.
 func NewEpochManagerWithLength(validatorSet *ValidatorSet, epochLength uint64) *EpochManager {
-	return publishedEM(&EpochManager{
+	return &EpochManager{
 		epochLength:    epochLength,
 		currentEpoch:   0,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
-	})
+	}
 }
 
 // EpochLength returns the epoch length (0 = disabled).
@@ -253,28 +397,16 @@ func (em *EpochManager) CurrentValidatorSet() *ValidatorSet {
 	return em.currentSet
 }
 
-// PublishedValidatorSet returns the active validator set without the
-// engine's lock: the same pointer CurrentValidatorSet returns, published in
-// the critical section that changes it, so a reader sees a change no later
-// than a locked reader that starts after it.
-func (em *EpochManager) PublishedValidatorSet() *ValidatorSet {
-	return em.published.Load()
-}
-
-func publishedEM(em *EpochManager) *EpochManager {
-	em.published.Store(em.currentSet)
-	return em
-}
-
 // NewEpochManagerFromEpoch creates an EpochManager starting at a non-genesis epoch.
 // Used for snapshot/checkpoint start (Rust: EpochManager::from_epoch).
 func NewEpochManagerFromEpoch(validatorSet *ValidatorSet, epochLength, startEpoch uint64) *EpochManager {
-	return publishedEM(&EpochManager{
+	return &EpochManager{
 		epochLength:    epochLength,
 		currentEpoch:   startEpoch,
 		currentSet:     validatorSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
-	})
+		setSinceEpoch:  startEpoch,
+	}
 }
 
 // NewEpochManagerFromSchedule rebuilds an EpochManager with historical sets
@@ -303,8 +435,8 @@ func NewEpochManagerFromSchedule(schedule *EpochSchedule, currentEpoch, epochLen
 		currentEpoch:   currentEpoch,
 		currentSet:     currentSet,
 		historicalSets: make(map[uint64]*ValidatorSet),
+		setSinceEpoch:  currentEpoch,
 	}
-	em.published.Store(currentSet)
 
 	// Rebuild historical sets from recovery window
 	startRecovery := uint64(0)
@@ -330,7 +462,7 @@ func (em *EpochManager) StagedEpochInfo() (uint64, []ValidatorInfo, uint32, bool
 	if em.nextSet == nil {
 		return 0, nil, 0, false
 	}
-	nextEpoch := em.currentEpoch + 1
+	nextEpoch := em.nextSetEpoch
 	validators := make([]ValidatorInfo, em.nextSet.Len())
 	for i := uint32(0); i < em.nextSet.Len(); i++ {
 		addr, _ := em.nextSet.GetAddress(ValidatorIndex(i))
@@ -408,13 +540,35 @@ func (em *EpochManager) FindValidatorSetByLen(n uint32) *ValidatorSet {
 // ValidatorSetForView, and every historical resolution would silently fall back
 // to currentSet. Fast-forwarding is safe when no validator-set change happened
 // at or before this view — the case for a chain enabling epochs for the first
-// time, whose set has been static — so no historical set is lost. No-op when
-// epochs are disabled. Must be called under the engine lock.
-func (em *EpochManager) SeedCurrentEpoch(view uint64) {
+// time, whose set has been static — so no historical set is lost. Moving
+// forward carries the current set over the skipped epochs exactly as
+// AdvanceEpoch does with nothing staged; a staged set whose epoch the
+// recovered view has reached is activated at the boundary of ITS epoch (the
+// record's, AM50 F2), one staged for a later epoch stays staged, and one for
+// an epoch the active set already covers is dropped. Returns true when that activation changed the set. No-op
+// when epochs are disabled. Must be called under the engine lock.
+func (em *EpochManager) SeedCurrentEpoch(view uint64) bool {
 	if em.epochLength == 0 {
-		return
+		return false
 	}
-	em.currentEpoch = em.EpochForView(view)
+	target := em.EpochForView(view)
+	changed := false
+	if em.nextSet != nil && em.nextSetEpoch <= em.setSinceEpoch {
+		// A staged record for an epoch the active set already covers is stale.
+		em.nextSet, em.nextSetEpoch = nil, 0
+	}
+	if em.nextSet != nil && em.nextSetEpoch <= target && em.nextSetEpoch > em.currentEpoch {
+		// Activate the staged set at the boundary of ITS epoch; the epochs
+		// before it carried the current set.
+		em.currentEpoch = em.nextSetEpoch - 1
+		changed = em.AdvanceEpoch(em.BoundaryViewForEpoch(em.nextSetEpoch))
+	}
+	em.currentEpoch = target
+	if em.setSinceEpoch > em.currentEpoch {
+		em.setSinceEpoch = em.currentEpoch
+		em.setSinceUnsure = true
+	}
+	return changed
 }
 
 // IsEpochBoundary checks if a given view is the first view of a new epoch.
@@ -450,9 +604,73 @@ func (em *EpochManager) ValidatorSetForView(view uint64) *ValidatorSet {
 	return em.currentSet
 }
 
+// ExactValidatorSetForView returns the validator set of view when this
+// manager knows it exactly (AM50-1c (i)), and ok=false otherwise. Exact
+// means one of:
+//   - fixed membership: a pinned set (SetFixedSet, profile 1) or epochs
+//     disabled (a single static set);
+//   - the epoch in which the current set took effect (setSinceEpoch): the
+//     genesis set for epoch 0, a set activated from a staged (committed)
+//     change, or a persisted active-epoch record, which is only written
+//     when a set changes;
+//   - the next epoch when a set is staged for it.
+//
+// A set carried forward across an epoch boundary on the assumption that
+// nothing changed (an epoch above setSinceEpoch with nothing staged for
+// it), an older epoch, or anything further ahead is not exact: a check
+// against it is not authoritative. Unlike ValidatorSetForView this never
+// falls back to the current set.
+func (em *EpochManager) ExactValidatorSetForView(view uint64) (*ValidatorSet, bool) {
+	if em.fixedSet || em.epochLength == 0 {
+		return em.currentSet, em.currentSet != nil
+	}
+	epoch := em.EpochForView(view)
+	if !em.setSinceUnsure && epoch == em.setSinceEpoch && epoch <= em.currentEpoch && em.currentSet != nil {
+		return em.currentSet, true
+	}
+	// A staged set is exact only for the epoch it was staged for, and only
+	// when that is the next epoch now.
+	if em.nextSet != nil && epoch == em.nextSetEpoch && em.nextSetEpoch == em.currentEpoch+1 {
+		return em.nextSet, true
+	}
+	return nil, false
+}
+
 // StageNextEpoch stages a new validator set for the next epoch.
+// A pinned set (SetFixedSet) refuses it.
 func (em *EpochManager) StageNextEpoch(validators []ValidatorInfo, faultTolerance uint32) {
+	if em.fixedSet {
+		log.Warn("Refused to stage a validator set change: the validator set is fixed (profile 1)", "validators", len(validators))
+		return
+	}
 	em.nextSet = NewValidatorSet(validators, faultTolerance)
+	em.nextSetEpoch = em.currentEpoch + 1
+}
+
+// RestoreStagedEpoch re-stages a persisted staged set for the epoch its
+// record names (not for currentEpoch+1): SeedCurrentEpoch activates it at
+// that epoch's boundary, and it is exact only while that epoch is next.
+// A pinned set refuses it like StageNextEpoch.
+func (em *EpochManager) RestoreStagedEpoch(epoch uint64, validators []ValidatorInfo, faultTolerance uint32) {
+	if em.fixedSet {
+		log.Warn("Refused to stage a validator set change: the validator set is fixed (profile 1)", "validators", len(validators))
+		return
+	}
+	em.nextSet = NewValidatorSet(validators, faultTolerance)
+	em.nextSetEpoch = epoch
+}
+
+// ActiveSetInfo returns the active set with the epoch it was ACTIVATED in
+// (setSinceEpoch) and whether that epoch is known to be the activation
+// epoch, for the persisted active record. Unlike CurrentEpochInfo it never
+// reports a carried epoch, so a restored record cannot make a carried set
+// exact (AM50-1c (i), F1).
+func (em *EpochManager) ActiveSetInfo() (epoch uint64, validators []ValidatorInfo, f uint32, activation, ok bool) {
+	_, vals, f, ok := em.CurrentEpochInfo()
+	if !ok {
+		return 0, nil, 0, false, false
+	}
+	return em.setSinceEpoch, vals, f, !em.setSinceUnsure, true
 }
 
 // HasStagedNext returns whether a next epoch validator set has been staged.
@@ -481,14 +699,37 @@ func (em *EpochManager) CurrentEpochInfo() (uint64, []ValidatorInfo, uint32, boo
 // set (observed as a "signers bitmap length mismatch" that stalls the chain). The
 // outgoing set is retained as prevSet so size-matching still resolves certificates
 // from just before the last change.
-func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInfo, f uint32) {
+//
+// A pinned set (SetFixedSet, profile 1) is never replaced: a record that
+// differs from it is refused with ErrProfile1PersistedSet, and an identical
+// one changes nothing (not even the epoch, which on profile 1 comes only
+// from the recovered view via SeedCurrentEpoch). The caller must handle
+// the error.
+func (em *EpochManager) RestoreActiveSet(epoch uint64, validators []ValidatorInfo, f uint32) error {
+	return em.RestoreActiveRecord(epoch, validators, f, true)
+}
+
+// RestoreActiveRecord is RestoreActiveSet for a persisted record: activation
+// says whether the record's epoch is known to be the epoch the set was
+// activated in (an AM50-tagged record). Without it the set is restored but
+// no epoch of it is exact.
+func (em *EpochManager) RestoreActiveRecord(epoch uint64, validators []ValidatorInfo, f uint32, activation bool) error {
+	if em.fixedSet {
+		if diff := validatorSetDiff(em.currentSet, validators, f); diff != "" {
+			log.Warn("Refused to restore a validator set: the validator set is fixed (profile 1)", "epoch", epoch, "diff", diff)
+			return fmt.Errorf("%w: restore of epoch %d: %s", ErrProfile1PersistedSet, epoch, diff)
+		}
+		return nil
+	}
 	newSet := NewValidatorSet(validators, f)
 	if em.currentSet != nil && em.currentSet.Len() != newSet.Len() {
 		em.prevSet = em.currentSet
 	}
 	em.currentSet = newSet
-	em.published.Store(newSet)
 	em.currentEpoch = epoch
+	em.setSinceEpoch = epoch
+	em.setSinceUnsure = !activation
+	return nil
 }
 
 // PeekNextSet returns the staged next-epoch validator set without activating it
@@ -499,23 +740,42 @@ func (em *EpochManager) PeekNextSet() *ValidatorSet {
 	return em.nextSet
 }
 
-// AdvanceEpoch activates the staged validator set.
-// Returns true if a transition occurred.
+// AdvanceEpoch moves the manager into the next epoch at boundaryView. With a
+// staged set it activates that set and returns true (the set changed). With
+// nothing staged no reconfiguration was committed for this boundary, so the
+// current set stays active: the epoch counter still advances (keeping
+// currentEpoch == EpochForView of the current view) and false is returned.
 func (em *EpochManager) AdvanceEpoch(boundaryView uint64) bool {
-	if em.nextSet == nil {
+	if em.nextSet == nil || em.nextSetEpoch > em.currentEpoch+1 {
+		em.currentEpoch++
 		return false
 	}
 	em.historicalSets[em.currentEpoch] = em.currentSet.Clone()
 	em.trimHistorical()
+	em.spans = append(em.spans, epochSpan{from: em.setSinceEpoch, to: em.currentEpoch, set: em.currentSet})
+	if len(em.spans) > maxHistoricalEpochs {
+		em.spans = em.spans[len(em.spans)-maxHistoricalEpochs:]
+	}
 	// Retain the outgoing set for cross-boundary certificate verification: QCs/TCs
 	// formed at views < boundaryView carry a signer bitmap sized to this set.
 	em.prevSet = em.currentSet
 	em.setSinceView = boundaryView
 	em.currentEpoch++
+	em.setSinceEpoch = em.currentEpoch
+	em.setSinceUnsure = false
 	em.currentSet = em.nextSet
-	em.published.Store(em.currentSet)
 	em.nextSet = nil
+	em.nextSetEpoch = 0
 	return true
+}
+
+// BoundaryViewForEpoch returns the first view of epoch (0 when epochs are
+// disabled or for epoch 0).
+func (em *EpochManager) BoundaryViewForEpoch(epoch uint64) uint64 {
+	if em.epochLength == 0 || epoch == 0 {
+		return 0
+	}
+	return epoch*em.epochLength + 1
 }
 
 func (em *EpochManager) trimHistorical() {

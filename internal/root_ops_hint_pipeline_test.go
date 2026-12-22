@@ -70,7 +70,7 @@ func TestRootOpsHintLagPipeline(t *testing.T) {
 						require.Equal(t, 2*(u1-u0), (h1-h0)+(late1-late0), "%s: unlocked checks", what)
 					}
 					require.Equal(t, ref.results, got.results, "%s: executed results", what)
-					requireSameTables(t, ref.tables, got.tables, what)
+					requireSameDumps(t, ref.tables, got.tables, what)
 				}()
 			}
 		})

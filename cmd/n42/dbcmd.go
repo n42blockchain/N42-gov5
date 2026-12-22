@@ -24,6 +24,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 var dbCommand = &cli.Command{
@@ -102,7 +104,85 @@ The key must be provided as a hex string (with or without 0x prefix).`,
 Shows hex-encoded key-value pairs. Use --limit to control output size.
 Use --start to seek to a specific position.`,
 		},
+		{
+			Name:   "repair-txlookup",
+			Usage:  "Fill TxLookup rows that canonical blocks are missing (run with the node stopped)",
+			Action: dbRepairTxLookup,
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:    "datadir",
+					Aliases: []string{"data.dir"},
+					Usage:   "Data directory containing chaindata/",
+					Value:   "./n42data",
+				},
+				&cli.Uint64Flag{Name: "from", Usage: "First block to scan (default: above the last completed repair)"},
+				&cli.Uint64Flag{Name: "to", Usage: "Last block to scan (default: the head, or below the tail tier's start)"},
+				&cli.BoolFlag{Name: "full", Usage: "Scan from block 1, ignoring the last completed repair"},
+				&cli.BoolFlag{Name: "include-tail", Usage: "Also scan blocks the txindex tail tier owns (they get table rows)"},
+			},
+			Description: `Scans canonical blocks for transactions whose TxLookup row is missing or names
+another block, and writes the rows. One stored transaction is decoded per
+transaction-bearing block; only blocks that miss rows are read in full.
+The node runs the same repair at startup; this is the offline form.
+
+Blocks above the txindex tail tier's start are indexed by that tier (rebuilt
+from bodies on start), so they are skipped unless --include-tail is given.`,
+		},
 	},
+}
+
+// txIndexTailStartKey mirrors internal/txindexer's watermark: the first block
+// whose lookups went to the tail tier instead of the table.
+var txIndexTailStartKey = []byte("txindex-tail-start")
+
+// dbRepairTxLookup is the offline form of the startup TxLookup repair.
+func dbRepairTxLookup(ctx *cli.Context) error {
+	dbPath := ctx.String("datadir") + "/chaindata"
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	db, err := mdbx.NewMDBX(log2.New()).
+		Path(dbPath).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		Accede().
+		Open(ctx.Context)
+	if err != nil {
+		return fmt.Errorf("open DB at %s: %w", dbPath, err)
+	}
+	defer db.Close()
+
+	var from, to, tailStart uint64
+	var hasTail bool
+	if err := db.View(ctx.Context, func(tx kv.Tx) error {
+		if n := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx)); n != nil {
+			to = *n
+		}
+		if n, ok := rawdb.ReadTxLookupRepaired(tx); ok && !ctx.Bool("full") {
+			from = n + 1
+		}
+		if v, _ := tx.GetOne(modules.ChainConfig, txIndexTailStartKey); len(v) == 8 {
+			tailStart, hasTail = binary.BigEndian.Uint64(v), true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if hasTail && !ctx.Bool("include-tail") && tailStart > 0 && tailStart-1 < to {
+		fmt.Printf("txindex tail tier owns blocks from %d; scanning up to %d (use --include-tail to go further)\n", tailStart, tailStart-1)
+		to = tailStart - 1
+	}
+	if ctx.IsSet("from") {
+		from = ctx.Uint64("from")
+	}
+	if ctx.IsSet("to") {
+		to = ctx.Uint64("to")
+	}
+	st, err := rawdb.RepairTxLookup(ctx.Context, db, from, to)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("txlookup repair: scanned %d blocks, filled %d entries in %d blocks (%s)\n",
+		st.Scanned, st.FilledEntries, st.FilledBlocks, st.Took)
+	return nil
 }
 
 // dbStatsLight opens the MDBX database directly (no full node init) and prints
