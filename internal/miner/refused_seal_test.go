@@ -6,6 +6,7 @@ package miner
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -155,8 +156,8 @@ func keptCase(t *testing.T) (*worker, *am38GateEngine, *refusingChain, block.IBl
 }
 
 // TestKeptBlockMustBeHeld: the parent's first sealed block goes out again only
-// if a peer has it, its write is queued, or the chain holds it. Otherwise it is
-// forgotten and the fresh block goes out.
+// if a peer has it or the chain holds it; while its write is queued it waits.
+// Otherwise it is forgotten and the fresh block goes out.
 func TestKeptBlockMustBeHeld(t *testing.T) {
 	for name, hold := range map[string]func(*worker, *refusingChain, block.IBlock){
 		"never written":     nil,
@@ -168,6 +169,14 @@ func TestKeptBlockMustBeHeld(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			w, eng, chain, kept, fresh := keptCase(t)
+			if name == "in the write queue" { // the writer sends it after the write
+				hold(w, chain, kept)
+				w.handleSealed(fresh)
+				if got := w.firstSealedOnParent(fresh.ParentHash()); len(chain.pushed)+len(eng.proposed) != 0 || got == nil || got.Hash() != kept.Hash() {
+					t.Fatalf("pushed %x, proposed %x before the write ended, or the candidate is gone", chain.pushed, eng.proposed)
+				}
+				return
+			}
 			want := fresh.Hash()
 			if hold != nil {
 				hold(w, chain, kept)
@@ -218,5 +227,77 @@ func TestSentBlockIsKeptWhenItsWriteFails(t *testing.T) {
 	w.forgetRefusedSeal(fresh, w.pendingTasks[sealhash])
 	if w.pendingTasks[sealhash] != nil {
 		t.Fatal("the failed task was not dropped")
+	}
+}
+
+// slowWriteChain holds the write of one block until the test lets it go.
+type slowWriteChain struct {
+	*refusingChain
+	slow             types.Hash
+	entered, release chan struct{}
+}
+
+func (c *slowWriteChain) WriteBlockWithState(blk block.IBlock, receipts []*block.Receipt, ibs interface{}, nopay map[types.Address]*uint256.Int) error {
+	if blk.Hash() == c.slow {
+		close(c.entered)
+		<-c.release
+	}
+	return c.refusingChain.WriteBlockWithState(blk, receipts, ibs, nopay)
+}
+
+// TestKeptBlockWaitsForItsAsyncWrite: with the asynchronous writer a second
+// seal on the same parent arrives while the first block is being written.
+// Nothing leaves before the write ends. If it succeeds, the first block goes
+// out once; if it fails, it never does, and the next seal goes out instead.
+func TestKeptBlockWaitsForItsAsyncWrite(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		w, eng, chain, kept, fresh := keptCase(t)
+		w.mu.Lock()
+		delete(w.sealedOnParent, kept.ParentHash())
+		ft := w.pendingTasks[eng.SealHash(fresh.Header())]
+		w.pendingTasks[eng.SealHash(kept.Header())] = &task{block: kept, receipts: ft.receipts, state: ft.state, createdAt: ft.createdAt, nopay: ft.nopay}
+		w.mu.Unlock()
+		if fails {
+			chain.refuse, chain.err = kept.Hash(), errors.New("live QMDB tree root does not reproduce sealed root")
+		}
+		slow := &slowWriteChain{refusingChain: chain, slow: kept.Hash(), entered: make(chan struct{}), release: make(chan struct{})}
+		w.chain = slow
+		w.asyncWriter = newAsyncBlockWriter(w)
+
+		w.handleSealed(kept)
+		<-slow.entered
+		w.handleSealed(fresh)
+		if len(chain.pushed)+len(eng.proposed) != 0 {
+			t.Fatalf("fails=%v: pushed %x, proposed %x before the write ended", fails, chain.pushed, eng.proposed)
+		}
+		close(slow.release)
+		if !w.asyncWriter.Drain(10 * time.Second) {
+			t.Fatal("the writer did not finish")
+		}
+		w.asyncWriter = nil
+		want := kept.Hash()
+		if fails {
+			if len(chain.pushed)+len(eng.proposed) != 0 {
+				t.Fatalf("the refused block left: pushed %x, proposed %x", chain.pushed, eng.proposed)
+			}
+			want = fresh.Hash()
+			w.handleSealed(fresh)
+		}
+		if len(chain.pushed) != 1 || chain.pushed[0] != want || len(eng.proposed) != 1 || eng.proposed[0] != want {
+			t.Fatalf("fails=%v: pushed %x, proposed %x, want only %x", fails, chain.pushed, eng.proposed, want)
+		}
+	}
+}
+
+// TestPushedBlockIsKeptWhenItsWriteFails: a block pushed before its write stays
+// the parent's candidate when the write fails, because peers have it.
+func TestPushedBlockIsKeptWhenItsWriteFails(t *testing.T) {
+	w, _, chain, kept, fresh := keptCase(t)
+	chain.refuse, chain.err = kept.Hash(), errors.New("disk error")
+	w.noteSealedSent(kept)
+	w.writeAndFinish(&writeJob{blk: kept, hash: kept.Hash(), blockNumber: kept.Number64().Uint64(),
+		sealhash: w.engine.SealHash(kept.Header()), task: &task{block: kept}, pushedEarly: true})
+	if got := w.firstSealedOnParent(fresh.ParentHash()); got == nil || got.Hash() != kept.Hash() {
+		t.Fatal("a block that peers have was forgotten")
 	}
 }

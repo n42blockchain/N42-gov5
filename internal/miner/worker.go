@@ -399,9 +399,9 @@ type worker struct {
 	// candidate per parent makes each node produce exactly one block per height.
 	// Guarded by mu; pruned below the branch-switch window as heights advance.
 	sealedOnParent map[types.Hash]block.IBlock
-	// sealedSent names the own blocks pushed to peers before, or without, a
-	// finished write, by hash with their number: such a block stays its
-	// parent's candidate whatever becomes of its write.
+	// sealedSent names the own blocks pushed to peers before their write
+	// (N42_PUSH_BEFORE_WRITE), by hash with their number: such a block stays
+	// its parent's candidate whatever becomes of its write.
 	sealedSent map[types.Hash]uint64
 	// sealedByHash holds this node's recent sealed blocks by hash from the
 	// moment they are sealed, before their write lands: a speculative build
@@ -818,7 +818,14 @@ func (w *worker) handleSealed(blk block.IBlock) {
 				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
 			return
 		}
-		w.noteSealedSent(kept)
+		// Read after the reservation. If the write is not finished here, the
+		// writer pushes and proposes the block itself once it is, and nothing
+		// leaves if it fails.
+		if !w.sealedWasSent(kept.Hash()) && !w.chain.HasBlock(kept.Hash(), kept.Number64().Uint64()) {
+			log.Info("miner: first sealed block goes out when its write is finished",
+				"number", blockNumber.Uint64(), "kept", kept.Hash().Hex()[:12], "dropped", blk.Hash().Hex()[:12])
+			return
+		}
 		if err := w.chain.SealedBlock(kept); err != nil {
 			log.Warn("miner: re-push of kept sibling failed", "err", err)
 		}
@@ -1082,7 +1089,7 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 		if bc, ok := w.chain.(*internal.BlockChain); ok {
 			bc.ForgetSealedHeader(blk.Hash())
 		}
-		if !w.sealedWasSent(hash) {
+		if !w.sealedWasSent(hash) && !w.chain.HasBlock(hash, blk.Number64().Uint64()) {
 			w.forgetRefusedSeal(blk, task)
 		}
 		miningErrorsCounter.Inc()
@@ -1396,8 +1403,8 @@ func (w *worker) sealedWasSent(hash types.Hash) bool {
 	return sent
 }
 
-// keptIsHeld reports whether the parent's kept candidate may be proposed again:
-// it was sent to peers, its write is queued or running, or the chain has it. A
+// keptIsHeld reports whether the parent's kept block stays its candidate: it
+// was sent to peers, its write is queued or running, or the chain has it. A
 // block that was dropped before its write finished (a sibling was applied
 // first, a panic) is none of these. Proposing it would name a block this node
 // does not have, so it is forgotten and the fresh block takes its place.
