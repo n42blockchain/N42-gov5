@@ -833,6 +833,9 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 				return e.restoreHalt
 			}
 		}
+		if t := e.trailing; t != nil && !e.trailingActive && decide.View == t.view {
+			return e.trailingDecide(decide) // pipelinePropose
+		}
 		return e.adoptLateDecideQC(decide)
 	}
 

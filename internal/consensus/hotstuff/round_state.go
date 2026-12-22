@@ -116,6 +116,14 @@ func (rs *RoundState) DropLastCommittedQC() {
 	rs.lastCommittedQC = GenesisQC()
 }
 
+// CommitKeepPhase is Commit for a view the node already left (a trailing
+// round under pipelinePropose): the current view's phase is not touched.
+func (rs *RoundState) CommitKeepPhase(commitQC QuorumCertificate) {
+	phase := rs.phase
+	rs.Commit(commitQC)
+	rs.phase = phase
+}
+
 // AdvanceView advances to a new view, resetting the phase.
 // Enforces monotonicity: the view can only move forward.
 func (rs *RoundState) AdvanceView(newView ViewNumber) {

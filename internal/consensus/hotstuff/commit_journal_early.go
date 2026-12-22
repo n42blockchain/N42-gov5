@@ -101,5 +101,8 @@ func (e *ConsensusEngine) broadcastPrepareQCThenSelfVote(view ViewNumber, blockH
 	if e.commitCollector != nil {
 		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	}
-	return e.tryFormCommitQC()
+	if err := e.tryFormCommitQC(); err != nil {
+		return err
+	}
+	return e.pipelineAdvance(view, &prepareQCMsg.QC)
 }

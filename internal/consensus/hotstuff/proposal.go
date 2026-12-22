@@ -864,6 +864,7 @@ func (e *ConsensusEngine) commitVoteAttested(blockHash types.Hash) bool {
 // "checked" (see contentionStamps.commitVoteGate) -- recorded only when the
 // vote was actually held; ignored otherwise.
 func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gate string) {
+	e.trailingCastHeld(blockHash, gate)
 	if !e.twoPhaseVote || e.pendingCommitQC == nil || e.pendingCommitQC.BlockHash != blockHash {
 		return
 	}
@@ -871,7 +872,7 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 		return
 	}
 	held := e.pendingCommitQC
-	if held.View != e.roundState.CurrentView() {
+	if held.View != e.r2View() {
 		e.dropHeldCommitQC("held-prepareqc-stale")
 		return
 	}
@@ -895,7 +896,7 @@ func (e *ConsensusEngine) castHeldCommitVoteIfAttested(blockHash types.Hash, gat
 		// write) must not lose it: restore the hold so the next import
 		// notice retries. HasCommitVotedInView keeps it at most once, and
 		// a timeout or view change still drops the hold as usual.
-		if e.pendingCommitQC == nil && e.roundState.CurrentView() == held.View &&
+		if e.pendingCommitQC == nil && e.r2View() == held.View &&
 			!e.roundState.HasCommitVotedInView(held.View) && !e.roundState.TimedOutInView(held.View) {
 			e.pendingCommitQC = held
 		}
@@ -1000,7 +1001,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 			}
 		}
 	}
-	view := e.roundState.CurrentView()
+	view := e.r2View()
 
 	if pqc.View != view {
 		return &ViewMismatchError{Current: view, Received: pqc.View}
@@ -1048,10 +1049,10 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		}
 		log.Info("two-phase vote: holding commit vote until block imports",
 			"view", view, "blockHash", pqc.BlockHash)
-		if e.journalEarly() {
+		if e.journalEarly() || e.pipelining() {
 			e.journalHeldCommitVote(&held)
 		}
-		return nil
+		return e.pipelineAdvance(view, &held.QC)
 	}
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
@@ -1073,6 +1074,11 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 			_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc-committed-head-refused", carrierView: pqc.View})
 			return nil
 		case headWait:
+			if e.trailingActive {
+				held := *pqc // held again; retryCommittedHeadWaits re-checks it
+				e.pendingCommitQC = &held
+				return nil
+			}
 			e.holdCommittedHeadCommit(pqc)
 			return nil
 		}
@@ -1091,7 +1097,9 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	}
 
 	_, _ = e.adoptQC(&pqc.QC, adoptSrc{name: "prepareqc", carrierView: pqc.View, quiet: true}) // pqc.View == view: in place
-	e.roundState.EnterPreCommit()
+	if !e.trailingActive {
+		e.roundState.EnterPreCommit()
+	}
 
 	// Journal the Round 2 commitment BEFORE signing/sending it. The snapshot
 	// also carries the lock just advanced above, so the lock and the vote it
@@ -1125,14 +1133,17 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// The commitment was already recorded (and made durable) by
 	// journalCommitVote above, which also prevents a re-attempt.
 
-	return e.emit(EngineOutput{
+	if err := e.emit(EngineOutput{
 		Type:   OutputSendToValidator,
 		Target: leader,
 		Message: &ConsensusMsg{
 			Type:    MsgCommitVote,
 			Payload: commitVote,
 		},
-	})
+	}); err != nil {
+		return err
+	}
+	return e.pipelineAdvance(view, &pqc.QC)
 }
 
 // sendVote sends a Round 1 vote for the given view and block hash.
@@ -1401,6 +1412,14 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot t
 			}
 		}
 		log.Debug("DA verification passed", "blockHash", blockHash, "txRoot", expectedTxRoot)
+	}
+
+	if t := e.trailing; e.twoPhaseVote && t != nil && t.held != nil {
+		gate := "parent-import"
+		if blockHash == t.held.BlockHash {
+			gate = "own-import"
+		}
+		e.trailingCastHeld(t.held.BlockHash, gate) // pipelinePropose
 	}
 
 	// Two-phase mode: a held Round-2 CommitVote fires as soon as its block

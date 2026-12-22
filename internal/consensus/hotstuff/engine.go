@@ -356,6 +356,11 @@ type ConsensusEngine struct {
 	rotateOnTimeoutFrom ViewNumber
 	pendingCommitQC     *PrepareQCMsg // two-phase R2 gate: PrepareQC held until the block imports
 	earlyCommit         earlyCommit   // held commit vote already journalled (commit_journal_early.go)
+	// trailing is the previous view's Round 2 under pipelinePropose
+	// (pipeline_propose.go); trailingActive is set while inTrailing has its
+	// state swapped into the fields above.
+	trailing       *trailingRound
+	trailingActive bool
 	// voteOnAvailability (P2a, N42_VOTE_ON_AVAILABILITY=1, perf-only): a block
 	// checked for availability (static header fields, frame list, every frame
 	// held) is attested without its parent's import; votes attest ordering and
@@ -2386,18 +2391,23 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 			delete(e.pendingProposals, v)
 		}
 	}
+	if t := e.trailing; t != nil && newView > t.view+FutureViewWindow {
+		e.dropTrailing("stale")
+	}
+	// The trailing round's held commit vote still needs its view's justify.
+	keepJustify := func(v ViewNumber) bool { return e.trailing != nil && v == e.trailing.view }
 	for v := range e.pendingJustifyBlocks {
-		if v < newView {
+		if v < newView && !keepJustify(v) {
 			delete(e.pendingJustifyBlocks, v)
 		}
 	}
 	for v := range e.pendingJustifyViews {
-		if v < newView {
+		if v < newView && !keepJustify(v) {
 			delete(e.pendingJustifyViews, v)
 		}
 	}
 	for v := range e.pendingJustifyAlts {
-		if v < newView {
+		if v < newView && !keepJustify(v) {
 			delete(e.pendingJustifyAlts, v)
 		}
 	}
@@ -2588,6 +2598,13 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 			(msg.Type == MsgTimeout && msgView <= currentView+FutureViewWindow)
 
 		if msgView > currentView && !isExempt {
+			// Pipelined proposals: view current+1's proposal carries this
+			// view's PrepareQC as its JustifyQC; take it instead of waiting.
+			if msg.Type == MsgProposal && e.pipelining() {
+				if p, ok := msg.Payload.(*Proposal); ok && p != nil && e.pipelineFromJustify(p) {
+					return e.dispatchMessage(msg, mt)
+				}
+			}
 			if msgView <= currentView+FutureViewWindow {
 				e.bufferFutureMsg(msgView, msg, mt.from)
 				return nil
@@ -2605,6 +2622,15 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 				}
 			}
 			return nil
+		}
+	}
+
+	// The trailing round (pipelinePropose) still takes its commit votes.
+	if msg.Type == MsgCommitVote && e.trailing != nil {
+		if cv, ok := msg.Payload.(*CommitVote); ok && cv != nil {
+			if handled, err := e.trailingCommitVote(cv, mt); handled {
+				return err
+			}
 		}
 	}
 

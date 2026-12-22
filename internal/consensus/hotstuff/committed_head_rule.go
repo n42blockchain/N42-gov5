@@ -489,6 +489,9 @@ func (e *ConsensusEngine) retryCommittedHeadWaits(trigger string) {
 		return
 	}
 	view := e.roundState.CurrentView()
+	if t := e.trailing; t != nil && t.held != nil && !e.trailingActive {
+		e.trailingCastHeld(t.held.BlockHash, trigger) // pipelinePropose
+	}
 	if h := e.ch.heldCommit; h != nil {
 		switch {
 		case h.View != view:

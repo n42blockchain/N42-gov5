@@ -22,6 +22,7 @@ var perfOnlyEnv = []string{
 	"N42_VOTE_ON_AVAILABILITY",   // votes before the parent executed
 	"N42_CANON_FOLD",             // the committed head is written by the block's own transaction
 	"N42_CATCHUP_SKIP_APPLIED",   // when a committed block counts as missing here
+	"N42_PIPELINE_PROPOSE",       // enters a view on the previous one's PrepareQC
 	"N42_PROPOSAL_PUSH_GRACE_MS", // when a Proposal follows its block's push
 	"N42_COMMIT_JOURNAL_EARLY",   // when the Round 2 commitment is journalled
 	"N42_GOSSIP_VOTE_LANE",       // vote delivery order
