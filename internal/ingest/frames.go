@@ -31,6 +31,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/frame"
 	"github.com/n42blockchain/N42/internal/frame/store"
+	"github.com/n42blockchain/N42/internal/txtailcap"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -115,6 +116,7 @@ type frameIngest struct {
 	allow map[types.Address]struct{}
 
 	accepted, duplicate, busy, badSig, unknownGW, malformed, txsAccepted atomic.Uint64
+	tailBusy                                                             atomic.Uint64 // of busy: refused under N42_TXINDEX_TAIL_MAX_TX
 	pullServed, pulled                                                   atomic.Uint64
 	outOfOrder                                                           atomic.Uint64
 
@@ -245,6 +247,16 @@ func (s *Server) readFrame(r io.Reader) (reply [FrameReplySize]byte, err error) 
 		return reply, nil
 	}
 	st := fi.cfg.Store
+	// N42_TXINDEX_TAIL_MAX_TX: with the unsealed transaction index over its
+	// limit no new frame is taken, answered as a full store is. A frame
+	// already held is still a duplicate; pulled frames (admitPulled), which a
+	// block needs for import, do not come this way.
+	if txtailcap.Limited() && !st.Has(hash) {
+		fi.busy.Add(1)
+		fi.tailBusy.Add(1)
+		reply[0] = FrameBusy
+		return reply, nil
+	}
 	if store.AdmitCombineOn() {
 		return fi.admitCombined(st, f, hash, raw, reply), nil
 	}
@@ -377,6 +389,9 @@ func (fi *frameIngest) statsLoop(ctx context.Context) {
 			perSec := 0.0
 			if el > 0 {
 				perSec = float64(a-last) / el
+			}
+			if n := fi.tailBusy.Load(); n > 0 {
+				log.Info("ingest frames refused by the txindex tail limit", "busy", n, "limitedNow", txtailcap.Limited())
 			}
 			log.Info("ingest frames", "accepted", a, "acceptedDelta", a-last, "admitPerSec", int64(perSec),
 				"seqWaitMeanUs", seqMean.Microseconds(), "seqWaitMaxUs", seqMax.Microseconds(),
