@@ -642,6 +642,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	}
 	cfg.NodeCfg.Profile = profile.String()
 
+	// Before any database is opened: a refused start writes nothing.
+	if err := checkVoteFloorNeedsMiner(&cfg.NodeCfg); err != nil {
+		return nil, err
+	}
+
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
 		return nil, err
@@ -798,6 +803,10 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	}
 
 	cfg.ChainCfg = chainConfig
+
+	if err := checkVoteFloorConsensus(&cfg.NodeCfg, chainConfig); err != nil {
+		return nil, err
+	}
 
 	// A chain that names an N42 profile is re-checked against it on every
 	// start, from the stored config (standard P4: fail closed).
@@ -2190,6 +2199,8 @@ func (n *Node) Start() error {
 			// one waits for a new durable import (AM35, profile 1).
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 		}
+	} else if n.config.NodeCfg.ConsensusVoteFloor != nil {
+		return errVoteFloorNoService
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
 	}
