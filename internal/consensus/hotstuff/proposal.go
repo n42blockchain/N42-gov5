@@ -737,8 +737,9 @@ func (e *ConsensusEngine) rememberExecuted(h types.Hash) {
 		return
 	}
 	if len(e.executedFIFO) >= MaxImportedBlocks {
-		delete(e.executedBlocks, e.executedFIFO[0])
-		e.executedFIFO = e.executedFIFO[1:]
+		var oldest types.Hash
+		oldest, e.executedFIFO = e.evictOldest(e.executedFIFO)
+		delete(e.executedBlocks, oldest)
 	}
 	e.executedBlocks[h] = true
 	e.executedFIFO = append(e.executedFIFO, h)
@@ -1193,6 +1194,25 @@ func (e *ConsensusEngine) hintNextBuild(view ViewNumber, blockHash types.Hash) {
 	}
 }
 
+// evictOldest takes the oldest hash out of a non-empty FIFO of block records,
+// passing over the locked and the last committed block. Proposals build on
+// them however long a height stalls, and nothing announces them again: once
+// their record was pushed out by failed siblings, this member could not vote
+// at the height any more. Caller must hold e.mu.
+func (e *ConsensusEngine) evictOldest(fifo []types.Hash) (types.Hash, []types.Hash) {
+	locked, committed := e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash
+	i := 0
+	for j, h := range fifo {
+		if h != locked && h != committed {
+			i = j
+			break
+		}
+	}
+	oldest := fifo[i]
+	copy(fifo[1:i+1], fifo[:i])
+	return oldest, fifo[1:]
+}
+
 // rememberImported records that this block is locally imported, retained across
 // view changes (bounded FIFO). Because importedBlocks now survives view changes,
 // it needs its own eviction: evict the oldest hash once at MaxImportedBlocks so a
@@ -1217,8 +1237,8 @@ func (e *ConsensusEngine) rememberImportedAt(h types.Hash, parent types.Hash, pr
 		return
 	}
 	if len(e.importedFIFO) >= MaxImportedBlocks {
-		oldest := e.importedFIFO[0]
-		e.importedFIFO = e.importedFIFO[1:]
+		var oldest types.Hash
+		oldest, e.importedFIFO = e.evictOldest(e.importedFIFO)
 		delete(e.importedBlocks, oldest)
 		delete(e.importedParents, oldest)
 		delete(e.notDurable, oldest)
