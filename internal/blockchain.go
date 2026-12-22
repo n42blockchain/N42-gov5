@@ -2639,8 +2639,9 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 		} else {
 			ibs, stateReader = bc.importState(ctx, db, tx, blk.Time(), nil)
 			// The root takes the block's prefetched credits without
-			// materialising them; CommitBlock does, in the write.
-			ibs.SetDetachedPendingCredits(bc.qmdbEnabled)
+			// materialising them; CommitBlock does, in the write. Profile 1
+			// keeps the plain per-transaction finalize.
+			ibs.SetDetachedPendingCredits(bc.qmdbEnabled && !bc.chainConfig.IsProfile1())
 		}
 		bc.lagPipeHook(blk, ibs)
 		if bc.qmdbEnabled && bc.qmdbRootComputer != nil {

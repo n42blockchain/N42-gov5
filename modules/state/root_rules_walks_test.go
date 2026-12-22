@@ -102,7 +102,9 @@ func TestRootRulesHoldOnEveryWalk(t *testing.T) {
 // alone, so the detach must not take it.
 func TestRootRulesHoldWithHoist(t *testing.T) {
 	defer SetFinalizeFastForTest(true)()
-	f := newBulkFixture(20000)
+	// Large enough that the non-zero half alone is worth detaching: the zero
+	// credits are loaded at the first finalize (settleZeroCredits).
+	f := newBulkFixture(40000)
 	// Half of the fixture's credits credit zero (its own credits are all
 	// non-zero): an existing account credited zero ends the block unchanged.
 	zero := 0

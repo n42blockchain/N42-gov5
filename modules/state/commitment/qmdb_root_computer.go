@@ -715,6 +715,15 @@ func (r *QMDBRootComputer) FlushPersistsAll() bool {
 	return r.mdbxIdx == nil && r.histStore == nil && !r.liveHistory
 }
 
+// FlushPersistsAllButLiveHistory is FlushPersistsAll for a writer that
+// journals the live history itself, from inputs it took when the tree held
+// the block's post-state (the lag executor's ordered writer).
+func (r *QMDBRootComputer) FlushPersistsAllButLiveHistory() bool {
+	r.readers.RLock()
+	defer r.readers.RUnlock()
+	return r.mdbxIdx == nil && r.histStore == nil
+}
+
 // CommitFlushed adopts the cursor staged by the last FlushTo after its
 // surrounding transaction committed. Call before EvictFlushed — eviction only
 // covers slots below the ADOPTED cursor, so an uncommitted flush never has its

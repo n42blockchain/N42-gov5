@@ -208,6 +208,9 @@ func (sdb *IntraBlockState) applyShardRun(entries []AccountApply, prep []prepare
 			continue
 		}
 		total++
+		if entries[i].Delta.IsZero() {
+			sdb.zeroCredits = append(sdb.zeroCredits, entries[i].Addr)
+		}
 		if bis[i] == nil {
 			if len(sdb.biSlab) > 0 {
 				bis[i] = &sdb.biSlab[0]
@@ -323,6 +326,9 @@ func (sdb *IntraBlockState) applyShardRunNoJournal(entries []AccountApply, prep 
 			}
 			bis[i] = bi
 			fresh[i] = true
+		}
+		if entries[i].Delta.IsZero() {
+			sdb.zeroCredits = append(sdb.zeroCredits, entries[i].Addr)
 		}
 		sdb.listFoldCredit(entries[i].Addr, bi)
 	}

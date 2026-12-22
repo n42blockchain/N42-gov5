@@ -206,6 +206,10 @@ type IntraBlockState struct {
 	// (finalize_hoist.go); nil unless N42_FINALIZE_HOIST_DETACH armed it.
 	hoist *detachHoist
 
+	// zeroCredits: the accounts credited zero without being loaded since the
+	// last FinalizeTx (settleZeroCredits).
+	zeroCredits []types.Address
+
 	// skipUnchanged: the block is past UnchangedAccountNoOpTime, so the root
 	// leaves out touched but unchanged accounts (SetSkipUnchangedAccounts).
 	skipUnchanged bool
@@ -700,6 +704,7 @@ func (sdb *IntraBlockState) Reset() {
 	}
 	sdb.balanceInc = reuseMap(sdb.balanceInc)
 	sdb.biSlab = nil
+	sdb.zeroCredits = sdb.zeroCredits[:0]
 	sdb.foldNoJournal = false
 	sdb.hoist = nil
 	sdb.bal = nil
@@ -1126,6 +1131,9 @@ func (sdb *IntraBlockState) AddBalance(addr types.Address, amount *uint256.Int) 
 		}.record())
 		u256.SatAdd(&bi.increase, &bi.increase, amount)
 		bi.count++
+		if amount.IsZero() {
+			sdb.zeroCredits = append(sdb.zeroCredits, addr)
+		}
 		return
 	}
 
@@ -1500,6 +1508,24 @@ func printAccount(addr types.Address, stateObject *stateObject, isDirty bool) {
 	}
 }
 
+// settleZeroCredits loads the accounts whose pending credit is still zero,
+// for a FinalizeTx that leaves credits pending. A zero credit is a touch (a
+// STATICCALL, or a SELFDESTRUCT without balance): EIP-161 removes an account it
+// leaves empty at the end of the transaction, and only the finalize of a
+// loaded object does that. Left pending, the root would write it as a live
+// empty account. A non-zero credit never leaves an account empty.
+func (sdb *IntraBlockState) settleZeroCredits() {
+	if len(sdb.zeroCredits) == 0 {
+		return
+	}
+	sortAddresses(sdb.zeroCredits)
+	for _, addr := range sdb.zeroCredits {
+		if bi := sdb.balanceInc[addr]; bi != nil && !bi.transferred && bi.increase.IsZero() {
+			sdb.getStateObject(addr)
+		}
+	}
+}
+
 // FinalizeTx should be called after every transaction.
 func (sdb *IntraBlockState) FinalizeTx(chainRules *params.Rules, stateWriter StateWriter) error {
 	if sdb.savedErr != nil {
@@ -1518,7 +1544,9 @@ func (sdb *IntraBlockState) FinalizeTx(chainRules *params.Rules, stateWriter Sta
 	// itself reads every balance right; the root then detaches or
 	// materialises the rest, which yields the same accounts.
 	keepPending := noop && sdb.detachPending
-	if !keepPending {
+	if keepPending {
+		sdb.settleZeroCredits()
+	} else {
 		// The old code below on the journal's dirty set as the journaled
 		// fold leaves it.
 		sdb.spillFoldCredits()
@@ -1531,6 +1559,7 @@ func (sdb *IntraBlockState) FinalizeTx(chainRules *params.Rules, stateWriter Sta
 			sdb.getStateObject(addr)
 		}
 	}
+	sdb.zeroCredits = sdb.zeroCredits[:0]
 	if sdb.savedErr != nil {
 		return sdb.savedErr
 	}
