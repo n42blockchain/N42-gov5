@@ -88,6 +88,11 @@ type stateCoalescer struct {
 	view    ViewNumber // the pending hook's view (lastPersistedView once written)
 	timer   *time.Timer
 	stopped bool
+	// flushing: an idle flush is writing. No second one is armed meanwhile:
+	// each would block a thread on the store's writer lock, and a store
+	// slower than the idle time would collect them without limit. again: a
+	// record arrived during the write, which the flush arms when it ends.
+	flushing, again bool
 
 	coalesced, piggybacked, flushed atomic.Uint64
 }
@@ -110,6 +115,10 @@ func (c *stateCoalescer) put(st *ConsensusState, v ViewNumber) (arm bool) {
 		}
 	}
 	c.pending, c.view = st, v
+	if c.flushing {
+		c.again = true
+		return false
+	}
 	return c.timer == nil && !c.stopped
 }
 
@@ -179,7 +188,7 @@ func (s *Service) armCoalesceFlush() {
 	c := &s.coalesce
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.timer != nil || c.stopped || c.pending == nil {
+	if c.timer != nil || c.flushing || c.stopped || c.pending == nil {
 		return
 	}
 	c.timer = time.AfterFunc(time.Duration(hsStateCoalesceIdle.Load()), s.flushCoalesced)
@@ -191,13 +200,27 @@ func (s *Service) flushCoalesced() {
 	c := &s.coalesce
 	c.mu.Lock()
 	c.timer = nil
+	c.flushing = true
 	c.mu.Unlock()
+	// Ends the flush, then arms the next one for a record that arrived
+	// during the write.
+	end := func() {
+		c.mu.Lock()
+		again := c.again
+		c.flushing, c.again = false, false
+		c.mu.Unlock()
+		if again {
+			s.armCoalesceFlush()
+		}
+	}
 	st, v := c.take()
 	if st == nil || s.journalDB == nil {
+		end()
 		return
 	}
 	if s.ctx.Err() != nil {
 		// Shutting down: the shutdown persist writes the chain database.
+		end()
 		return
 	}
 	if err := s.journalDB.Update(kv.WithRwTag(s.ctx, "hsStateJournal"), func(tx kv.RwTx) error {
@@ -207,6 +230,7 @@ func (s *Service) flushCoalesced() {
 		// flush); not re-armed here, so a store that keeps failing is not
 		// retried in a loop.
 		log.Warn("hotstuff: failed to persist coalesced state", "err", err)
+		end()
 		if s.ctx.Err() == nil {
 			c.putBack(st, v)
 		}
@@ -214,6 +238,7 @@ func (s *Service) flushCoalesced() {
 	}
 	c.flushed.Add(1)
 	s.raiseLastPersistedView(v)
+	end()
 }
 
 // stopCoalesce stops the idle flush (Stop; the shutdown persist covers the
