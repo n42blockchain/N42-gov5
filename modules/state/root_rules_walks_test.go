@@ -103,7 +103,7 @@ func TestRootRulesHoldOnEveryWalk(t *testing.T) {
 func TestRootRulesHoldWithHoist(t *testing.T) {
 	defer SetFinalizeFastForTest(true)()
 	// Large enough that the non-zero half alone is worth detaching: the zero
-	// credits are loaded at the first finalize (settleZeroCredits).
+	// credits are loaded at the first finalize (settlePendingCredits).
 	f := newBulkFixture(40000)
 	// Half of the fixture's credits credit zero (its own credits are all
 	// non-zero): an existing account credited zero ends the block unchanged.

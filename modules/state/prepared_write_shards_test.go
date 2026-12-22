@@ -180,7 +180,7 @@ func testPrepareStateWriteShardsMatchSerialOn(t *testing.T, pending, withPrefetc
 	for _, shards := range []int{2, 8, 13, 256} {
 		got := prepare(shards)
 		// The 4000 non-zero credits are loaded by the prepared write; the 50
-		// zero ones were settled by FinalizeTx (settleZeroCredits).
+		// zero ones were settled by FinalizeTx (settlePendingCredits).
 		if ph := got.Phases(); ph.Commit == 0 || ph.Encode == 0 || pending != (ph.Loaded == 4000) {
 			t.Fatalf("shards %d: phases not recorded: %+v", shards, ph)
 		}

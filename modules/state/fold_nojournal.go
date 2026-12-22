@@ -119,7 +119,7 @@ func (sdb *IntraBlockState) foldCreditNoJournal(addr types.Address, amount *uint
 	u256.SatAdd(&bi.increase, &bi.increase, amount)
 	bi.count++
 	if amount.IsZero() {
-		sdb.zeroCredits = append(sdb.zeroCredits, addr)
+		sdb.unsettledCredits = append(sdb.unsettledCredits, addr)
 	}
 	sdb.listFoldCredit(addr, bi)
 }

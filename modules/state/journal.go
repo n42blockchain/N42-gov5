@@ -339,6 +339,9 @@ func (ch balanceIncreaseTransfer) revert(s *IntraBlockState) {
 	}
 	if obj, live := s.stateObjects[*ch.account]; live && obj != nil {
 		obj.data.Balance = ch.prev
+		// The live object owes the credit again: a FinalizeTx that leaves
+		// credits pending must fold it first (settlePendingCredits).
+		s.unsettledCredits = append(s.unsettledCredits, *ch.account)
 	}
 }
 func (ch nonceChange) revert(s *IntraBlockState) {

@@ -206,9 +206,10 @@ type IntraBlockState struct {
 	// (finalize_hoist.go); nil unless N42_FINALIZE_HOIST_DETACH armed it.
 	hoist *detachHoist
 
-	// zeroCredits: the accounts credited zero without being loaded since the
-	// last FinalizeTx (settleZeroCredits).
-	zeroCredits []types.Address
+	// unsettledCredits: since the last FinalizeTx, the accounts credited zero
+	// without being loaded and the live ones a revert left owing their credit
+	// (settlePendingCredits).
+	unsettledCredits []types.Address
 
 	// skipUnchanged: the block is past UnchangedAccountNoOpTime, so the root
 	// leaves out touched but unchanged accounts (SetSkipUnchangedAccounts).
@@ -704,7 +705,7 @@ func (sdb *IntraBlockState) Reset() {
 	}
 	sdb.balanceInc = reuseMap(sdb.balanceInc)
 	sdb.biSlab = nil
-	sdb.zeroCredits = sdb.zeroCredits[:0]
+	sdb.unsettledCredits = sdb.unsettledCredits[:0]
 	sdb.foldNoJournal = false
 	sdb.hoist = nil
 	sdb.bal = nil
@@ -1132,7 +1133,7 @@ func (sdb *IntraBlockState) AddBalance(addr types.Address, amount *uint256.Int) 
 		u256.SatAdd(&bi.increase, &bi.increase, amount)
 		bi.count++
 		if amount.IsZero() {
-			sdb.zeroCredits = append(sdb.zeroCredits, addr)
+			sdb.unsettledCredits = append(sdb.unsettledCredits, addr)
 		}
 		return
 	}
@@ -1508,19 +1509,25 @@ func printAccount(addr types.Address, stateObject *stateObject, isDirty bool) {
 	}
 }
 
-// settleZeroCredits loads the accounts whose pending credit is still zero,
-// for a FinalizeTx that leaves credits pending. A zero credit is a touch (a
+// settlePendingCredits folds the credits that a FinalizeTx which leaves
+// credits pending must not leave.
+//
+// The accounts whose pending credit is still zero are loaded. A zero credit is a touch (a
 // STATICCALL, or a SELFDESTRUCT without balance): EIP-161 removes an account it
 // leaves empty at the end of the transaction, and only the finalize of a
 // loaded object does that. Left pending, the root would write it as a live
 // empty account. A non-zero credit never leaves an account empty.
-func (sdb *IntraBlockState) settleZeroCredits() {
-	if len(sdb.zeroCredits) == 0 {
+//
+// A live object that owes a credit (it was loaded in a call that reverted)
+// takes it: finalized without it, an account the store holds as empty would
+// be marked deleted although the credit makes it non-empty.
+func (sdb *IntraBlockState) settlePendingCredits() {
+	if len(sdb.unsettledCredits) == 0 {
 		return
 	}
-	sortAddresses(sdb.zeroCredits)
-	for _, addr := range sdb.zeroCredits {
-		if bi := sdb.balanceInc[addr]; bi != nil && !bi.transferred && bi.increase.IsZero() {
+	sortAddresses(sdb.unsettledCredits)
+	for _, addr := range sdb.unsettledCredits {
+		if bi := sdb.balanceInc[addr]; bi != nil && !bi.transferred && (bi.increase.IsZero() || sdb.stateObjects[addr] != nil) {
 			sdb.getStateObject(addr)
 		}
 	}
@@ -1545,7 +1552,7 @@ func (sdb *IntraBlockState) FinalizeTx(chainRules *params.Rules, stateWriter Sta
 	// materialises the rest, which yields the same accounts.
 	keepPending := noop && sdb.detachPending
 	if keepPending {
-		sdb.settleZeroCredits()
+		sdb.settlePendingCredits()
 	} else {
 		// The old code below on the journal's dirty set as the journaled
 		// fold leaves it.
@@ -1559,7 +1566,7 @@ func (sdb *IntraBlockState) FinalizeTx(chainRules *params.Rules, stateWriter Sta
 			sdb.getStateObject(addr)
 		}
 	}
-	sdb.zeroCredits = sdb.zeroCredits[:0]
+	sdb.unsettledCredits = sdb.unsettledCredits[:0]
 	if sdb.savedErr != nil {
 		return sdb.savedErr
 	}
