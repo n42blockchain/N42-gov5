@@ -3178,9 +3178,18 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 			}
 		}
 	}
+	if s.operatorVoteFloor != nil && (noJournal || state.VoteFloorPending) {
+		if err := s.checkFloorAboveStoredBlocks(*s.operatorVoteFloor); err != nil {
+			log.Error("hotstuff: operator vote floor refused", "err", err)
+			return err
+		}
+	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
+		if op == 0 && noJournal {
+			log.Warn("hotstuff: vote floor 0 accepted: the operator says that this key never signed on this chain. REMOVE --consensus.vote-floor from the start command now: if the datadir is lost later, the same flag would allow a second vote")
+		}
 		before, _ := ce.VoteFloor()
 		ce.SetOperatorVoteFloor(op)
 		after, _ := ce.VoteFloor()

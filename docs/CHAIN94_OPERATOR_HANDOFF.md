@@ -66,8 +66,13 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
 - A brand-new profile-1 chain does not start by itself. Its validators have no
   vote record, so they abstain, and an abstaining validator sends no view
   report. Start every validator once with `--consensus.vote-floor 0`, which
-  says that its key never signed on this chain. Then remove the flag. Never
-  give 0 to a key that may have signed.
+  says that its key never signed on this chain. **Remove the flag after the
+  first start.** Never give 0 to a key that may have signed: after a full wipe
+  of the datadir nothing can detect the mistake.
+- Without a vote record, a floor is refused when it is not above the highest
+  view of the stored blocks. That view is only the least that is known. The
+  floor must be above every view the key may have signed. A follower that
+  becomes a validator gives a floor above its head.
 - A validator with a floor sends no view report until it holds a certificate
   that enters its floor or a later view. While more than f validators are in
   that state, another validator that lost its record gets no floor from

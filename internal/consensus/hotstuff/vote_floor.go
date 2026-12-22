@@ -16,9 +16,94 @@
 package hotstuff
 
 import (
+	"encoding/binary"
+	"fmt"
+
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
+
+// storedViewScanHeights bounds the search for the highest stored header view.
+// Views rise along a chain and with time, so the highest one is at the top of
+// the database or in a sibling a few heights below it.
+const storedViewScanHeights = 1024
+
+// highestStoredHeaderView returns the highest view named by a header in the
+// chain database, and whether the database holds a header above genesis. It
+// reads every header of the top storedViewScanHeights heights, canonical or
+// not, and the head. A header without a readable view counts as view 0.
+func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error) {
+	c, err := tx.Cursor(modules.Headers)
+	if err != nil {
+		return 0, false, err
+	}
+	defer c.Close()
+	note := func(hdr *block.Header) {
+		blocks = true
+		if v, err := ExtractViewFromExtra(hdr.Extra); err == nil {
+			view = max(view, v)
+		}
+	}
+	var top uint64
+	k, _, err := c.Last()
+	for ; err == nil && k != nil; k, _, err = c.Prev() {
+		if len(k) != 8+types.HashLength {
+			return 0, false, fmt.Errorf("header key of %d bytes", len(k))
+		}
+		number := binary.BigEndian.Uint64(k)
+		if number == 0 {
+			break
+		}
+		if top == 0 {
+			top = number
+		}
+		if top-number >= storedViewScanHeights {
+			break
+		}
+		hash := types.BytesToHash(k[8:])
+		hdr := rawdb.ReadHeader(tx, hash, number)
+		if hdr == nil {
+			return 0, false, fmt.Errorf("header %d %x is not readable", number, hash[:4])
+		}
+		note(hdr)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if head := rawdb.ReadCurrentHeader(tx); head != nil && head.Number != nil && !head.Number.IsZero() {
+		note(head)
+	}
+	return view, blocks, nil
+}
+
+// checkFloorAboveStoredBlocks refuses an operator floor that the chain
+// database contradicts. It is for a member without a vote record (none on
+// disk, or only an abstention): blocks above genesis show that the chain has
+// run, so the key may have signed up to their views at least. A datadir that
+// was wiped completely holds no such evidence and passes.
+func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
+	var (
+		view   ViewNumber
+		blocks bool
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		view, blocks, err = highestStoredHeaderView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("check the operator vote floor against the stored blocks: %w", err)
+	}
+	if !blocks || floor > view {
+		return nil
+	}
+	return fmt.Errorf("consensus.vote-floor %d refused: this datadir has no vote record, but it holds blocks up to view %d; "+
+		"give a floor above EVERY view this key may have signed (view %d is only the least that is known, the key may have signed later ones)",
+		floor, view, view)
+}
 
 // StartNoJournalAbstain puts the engine in the AM43 "no journal, no operator
 // floor" state: no Round-1 vote, no CommitVote and no proposal, Timeouts
@@ -33,7 +118,7 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
 		"detail", "Timeouts only, no votes, no proposals, no view reports, until 2f+1 other members' signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)",
-		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0; never give 0 to a key that may have signed on this chain")
+		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that may have signed on this chain")
 }
 
 // RestoreVoteFloor reinstates a journalled floor (AM43): an established
