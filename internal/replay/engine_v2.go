@@ -1122,7 +1122,10 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 					}
 				}
 
-				replayedTxs, receipts, usedGas := e.replayBlockTxs(ibs, w, srcBlk, srcHeader, dstTx)
+				replayedTxs, receipts, usedGas, err := e.replayBlockTxs(ibs, w, srcBlk, srcHeader, dstTx)
+				if err != nil {
+					return fmt.Errorf("replay block %d: %w", newBlockNum, err)
+				}
 
 				// Apply block rewards from source block's Body.Rewards.
 				// This replicates what consensus.Finalize() does without needing
@@ -1639,9 +1642,9 @@ func (e *EngineV2) replayBlockTxs(
 	srcBlk *block.Block,
 	srcHeader *block.Header,
 	dstTx kv.Tx,
-) ([]*transaction.Transaction, block.Receipts, uint64) {
-	txs, receipts, usedGas, _ := e.replayTxs(ibs, stateWriter, srcBlk.Transactions(), srcBlk.Hash(), srcHeader, dstTx)
-	return txs, receipts, usedGas
+) ([]*transaction.Transaction, block.Receipts, uint64, error) {
+	txs, receipts, usedGas, _, err := e.replayTxs(ibs, stateWriter, srcBlk.Transactions(), srcBlk.Hash(), srcHeader, dstTx)
+	return txs, receipts, usedGas, err
 }
 
 // txRulesConfig is the chain config transactions execute under: the target
@@ -1664,10 +1667,10 @@ func (e *EngineV2) replayTxs(
 	blockHash types.Hash,
 	srcHeader *block.Header,
 	dstTx kv.Tx,
-) ([]*transaction.Transaction, block.Receipts, uint64, uint64) {
+) ([]*transaction.Transaction, block.Receipts, uint64, uint64, error) {
 	gp := new(common.GasPool).AddGas(srcHeader.GasLimit)
 	if len(txs) == 0 {
-		return nil, nil, 0, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, 0)
+		return nil, nil, 0, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, 0), nil
 	}
 	srcBlkHash := blockHash
 	var (
@@ -1676,9 +1679,19 @@ func (e *EngineV2) replayTxs(
 		receipts block.Receipts
 	)
 
-	// Block hash lookup for BLOCKHASH opcode — read from target chain.
+	// Block hash lookup for BLOCKHASH opcode — read from target chain. The
+	// opcode only asks inside its window, where every block is written: a
+	// failed read or a missing row stops the replay.
+	var hashErr error
 	blockHashFunc := func(n uint64) types.Hash {
-		h, _ := rawdb.ReadCanonicalHash(dstTx, n)
+		h, err := rawdb.ReadCanonicalHash(dstTx, n)
+		if hashErr == nil {
+			if err != nil {
+				hashErr = fmt.Errorf("%w: block %d: BLOCKHASH(%d): %w", internal.ErrAncestorHashUnknown, srcHeader.Number.Uint64(), n, err)
+			} else if h == (types.Hash{}) {
+				hashErr = fmt.Errorf("%w: block %d: BLOCKHASH(%d): no canonical row", internal.ErrAncestorHashUnknown, srcHeader.Number.Uint64(), n)
+			}
+		}
 		return h
 	}
 
@@ -1708,6 +1721,9 @@ func (e *EngineV2) replayTxs(
 			e.txRulesConfig(), blockHashFunc, nil, &srcHeader.Coinbase,
 			gp, ibs, stateWriter, srcHeader, tx, &usedGas, vmCfg,
 		)
+		if hashErr != nil {
+			return nil, nil, 0, 0, hashErr
+		}
 		// AutoTopup diagnostic: if the tx cannot pay (insufficient funds), credit
 		// the sender the exact deficit and retry, so it executes rather than being
 		// skipped (which would desync the nonce and cascade). The cumulative credit
@@ -1789,7 +1805,10 @@ func (e *EngineV2) replayTxs(
 			e.stats.TxReplayed.Add(1)
 		}
 	}
-	return replayed, receipts, usedGas, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, usedGas)
+	if hashErr != nil {
+		return nil, nil, 0, 0, hashErr
+	}
+	return replayed, receipts, usedGas, internal.HeaderGasUsed(e.txRulesConfig(), srcHeader, gp, usedGas), nil
 }
 
 // readParentInfo reads the parent hash and timestamp for the block before `from`.

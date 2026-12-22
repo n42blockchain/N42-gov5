@@ -321,7 +321,10 @@ func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	if err := internal.ProcessPragueBlockStartWithWriter(cfg, ibs, h, noop); err != nil {
 		return p1Exec{}, fmt.Errorf("block %d start (EIP-2935): %w", number, err)
 	}
-	applied, receipts, _, gasFigure := e.replayTxs(ibs, noop, txs, types.Hash{}, h, dstTx)
+	applied, receipts, _, gasFigure, err := e.replayTxs(ibs, noop, txs, types.Hash{}, h, dstTx)
+	if err != nil {
+		return p1Exec{}, err
+	}
 	if prelude {
 		// Every prelude transfer must apply and succeed, or the delta
 		// addresses would not hold their credits.
