@@ -5,7 +5,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // TestE1ResultServesEarlyResult: with N42_LAG_RESULT_EARLY on, the executor's
@@ -18,10 +20,10 @@ func TestE1ResultServesEarlyResult(t *testing.T) {
 	close(done)
 	fut := &receiptsResultFuture{hash: hash, done: done}
 	want := fut.result
-	want.Root = root
+	want.Root, want.RequestsHash = root, rawdb.EmptyRequestsHash
 
 	bc := &BlockChain{}
-	bc.lagWrite.early.Store(&lagEarlyResult{hash: hash, exec: executedState{root: root, rootOK: true}, future: fut, gone: make(chan struct{})})
+	bc.lagWrite.early.Store(&lagEarlyResult{hash: hash, hdr: &block.Header{}, exec: executedState{root: root, rootOK: true}, future: fut, gone: make(chan struct{})})
 
 	t.Run("on", func(t *testing.T) {
 		defer SetLagResultEarlyForTest(true)()
