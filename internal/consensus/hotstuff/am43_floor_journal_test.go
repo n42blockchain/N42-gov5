@@ -102,25 +102,28 @@ func TestAM43OperatorFloorJournalKeepsRecord(t *testing.T) {
 	}
 }
 
-// An abstention in the journal: floor zero ends it for this run only, as
-// before; a real floor ends it on disk at once.
+// An abstention in the journal: without a floor it stays; an operator floor,
+// zero included, ends it on disk at once and changes nothing else.
 func TestAM43OperatorFloorJournalledAbstention(t *testing.T) {
 	setup := newTestSetup(t, 4)
-	base, _ := newTestServiceWithDB(t, setup)
-	restartSaveJournal(t, base, floorSeed(t, setup, 0, true))
-	before := floorRaw(t, base.db)
-	for _, op := range []int64{-1, 0} {
-		e, _ := am43Start(t, setup, base, op)
-		if floor, pending := e.VoteFloor(); floor != 0 || pending != (op < 0) {
-			t.Fatalf("operator floor %d: floor %d pending %v", op, floor, pending)
+	for _, op := range []int64{0, 30} {
+		base, _ := newTestServiceWithDB(t, setup)
+		restartSaveJournal(t, base, floorSeed(t, setup, 0, true))
+		before := floorRaw(t, base.db)
+		if e, _ := am43Start(t, setup, base, -1); !bytes.Equal(floorRaw(t, base.db), before) {
+			t.Fatal("a start without a floor changed the abstaining record")
+		} else if _, pending := e.VoteFloor(); !pending {
+			t.Fatal("a start without a floor does not abstain")
 		}
-		if !bytes.Equal(floorRaw(t, base.db), before) {
-			t.Fatalf("operator floor %d changed the abstaining record", op)
+		am43Start(t, setup, base, op)
+		if want := journalRaw(t, floorSeed(t, setup, ViewNumber(op), false)); !bytes.Equal(floorRaw(t, base.db), want) {
+			t.Fatalf("operator floor %d: the record is not the seed with that floor and no abstention", op)
 		}
-	}
-	am43Start(t, setup, base, 30)
-	if floor, pending := floorOf(t, base.db); floor != 30 || pending {
-		t.Fatalf("journalled floor %d pending %v, want 30", floor, pending)
+		if e, _ := am43Start(t, setup, base, -1); true {
+			if floor, pending := e.VoteFloor(); floor != ViewNumber(op) || pending {
+				t.Fatalf("operator floor %d, restart without the flag: floor %d pending %v", op, floor, pending)
+			}
+		}
 	}
 }
 

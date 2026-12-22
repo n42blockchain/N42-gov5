@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -129,5 +131,105 @@ func TestFloorWithARecordIgnoresStoredBlocks(t *testing.T) {
 	}
 	if floor, _ := e.VoteFloor(); floor != 20 || !bytes.Equal(floorRaw(t, base.db), before) {
 		t.Fatalf("floor %d, want 20 and the record as it was", floor)
+	}
+}
+
+// TestFloorZeroEndsAnAbstentionForGood: a new chain is first started without
+// the flag, then with 0; the member signs, and the flag is removed. It keeps
+// voting rights at the next start, and 0 left in the command line is still
+// accepted, since the record now holds votes. With and without a separate
+// vote store.
+func TestFloorZeroEndsAnAbstentionForGood(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("separate vote store %v", separate), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			db := memdb.NewTestDB(t)
+			path := filepath.Join(t.TempDir(), "votes")
+			start := func(floor int64) (*Service, *ConsensusEngine) {
+				if separate {
+					s, e := floorVoteStoreService(t, setup, db, path, floor)
+					if err := s.seedVoteStore(); err != nil {
+						t.Fatal(err)
+					}
+					return s, e
+				}
+				s, e, _ := e7aService(t, setup, &Service{db: db})
+				if floor >= 0 {
+					if err := s.SetOperatorVoteFloor(uint64(floor)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.recoverState(); err != nil {
+					t.Fatal(err)
+				}
+				return s, e
+			}
+			stop := func(s *Service) {
+				if separate {
+					s.cancel()
+					s.closeVoteStore()
+				}
+			}
+			s, e := start(-1)
+			if _, pending := e.VoteFloor(); !pending {
+				t.Fatal("no abstention at the first start")
+			}
+			stop(s)
+			s, e = start(0)
+			e.mu.Lock()
+			st := e.snapshotState()
+			st.View, st.LastVotedView, st.LastVotedHash = 9, 9, types.Hash{0x09}
+			e.mu.Unlock()
+			if err := s.JournalVote(st); err != nil {
+				t.Fatal(err)
+			}
+			stop(s)
+			storeHeader(t, &Service{db: db}, 5, 9, 1)
+			for _, floor := range []int64{-1, 0} {
+				s, e = start(floor)
+				if f, pending := e.VoteFloor(); f != 0 || pending {
+					t.Fatalf("restart with floor %d: floor %d pending %v, want 0 and no abstention", floor, f, pending)
+				}
+				if v, _, _, _ := e.roundState.VoteCommitments(); v != 9 {
+					t.Fatalf("restart with floor %d: last vote %d, want 9", floor, v)
+				}
+				stop(s)
+			}
+		})
+	}
+}
+
+// TestFloorZeroOverBlocksWithoutAView: imported blocks name no view; they
+// still show that the chain has run.
+func TestFloorZeroOverBlocksWithoutAView(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+		rawdb.WriteHeader(tx, &block.Header{Number: uint256.NewInt(3), Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(0)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := floorStartErr(t, setup, base, 0); err == nil || !strings.Contains(err.Error(), "they carry no view") {
+		t.Fatalf("floor 0 over blocks without a view: %v", err)
+	}
+	if _, err := floorStartErr(t, setup, base, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestFloorZeroWithVotesUnderAnOldAbstention: an older binary kept the
+// abstention mark on disk when the operator gave floor 0, and then voted. That
+// is a vote record: 0 is accepted again, and now it clears the mark.
+func TestFloorZeroWithVotesUnderAnOldAbstention(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	restartSaveJournal(t, base, floorSeed(t, setup, 0, true)) // votes in view 10
+	storeHeader(t, base, 30, 40, 1)
+	if _, err := floorStartErr(t, setup, base, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(floorRaw(t, base.db), journalRaw(t, floorSeed(t, setup, 0, false))) {
+		t.Fatal("more than the abstention mark changed")
 	}
 }

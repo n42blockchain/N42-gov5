@@ -57,8 +57,8 @@ func JournalSigned(st *ConsensusState) ViewNumber {
 
 // WithholdViewReportsBelow makes the responder answer no view request
 // until it holds a certificate with enter() >= s (the V14-1 start rule for
-// a journal with E < S). The vote floor needs no call: every answer is
-// checked against it (viewReportSignedLocked). Must only be called before
+// a journal with E < S). What the engine itself knows needs no call: every
+// answer is checked against it (viewReportSignedLocked). Must only be called before
 // the engine starts processing events.
 func (e *ConsensusEngine) WithholdViewReportsBelow(s ViewNumber) {
 	e.mu.Lock()
@@ -80,12 +80,32 @@ func (e *ConsensusEngine) ViewReportsWithheld() bool {
 }
 
 // viewReportSignedLocked is the view a reported certificate must reach by
-// enter(): the vote floor in force, whatever set it and whenever (operator,
-// journal, signed view reports), and the S the start rule found. The
-// requester takes a report as covering every view the reporter's key may
-// have signed; below the floor that is unknown. Caller must hold e.mu.
+// enter(): the highest view this key may have signed in, as of now. It is
+// the maximum of the votes, the Timeouts and the released block, restored or
+// signed since the start; the vote floor in force, whatever set it and
+// whenever (operator, journal, signed view reports); and the S the start
+// rule found. A running member normally holds a certificate for its current
+// view, so nothing is withheld. The restored view can lie above every
+// certificate held (a v1.3 record, a dropped certificate); then a Timeout in
+// it raises S. Caller must hold e.mu.
 func (e *ConsensusEngine) viewReportSignedLocked() ViewNumber {
-	return max(e.reportsWithheldBelow, e.voteFloor)
+	voted, _, commitVoted, _ := e.roundState.VoteCommitments()
+	return max(e.reportsWithheldBelow, e.voteFloor, voted, commitVoted, e.roundState.HighestTimeoutView(), e.sealReservedView)
+}
+
+// startRule returns E and S of the V14-1 start rule: enter() of the best
+// certificate this engine holds after the restore (one that failed or was
+// not verified is not held), and the highest view the key may have signed.
+func (e *ConsensusEngine) startRule(state *ConsensusState) (enter, signed ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rule := e.enterRuleLocked()
+	signed = max(JournalSigned(state), e.viewReportSignedLocked())
+	if !e.viewReportReadyLocked() {
+		return JournalEnter(state, rule), signed // it sends no reports: the log line only
+	}
+	best := e.bestViewReportCertLocked(rule)
+	return rule.Enter(best.kind, best.view), signed
 }
 
 // bestViewReportCertLocked is the held certificate with the maximal enter().

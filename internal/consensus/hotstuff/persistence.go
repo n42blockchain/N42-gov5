@@ -218,8 +218,9 @@ func DropEntryCertificates(tx kv.RwTx, tc, jc, qc, undecided bool) error {
 
 // RaiseJournalledVoteFloor raises the AM43 vote floor of the record on disk
 // to floor, which ends a journalled abstention, and leaves every other field
-// as it is. It never lowers the floor: a record already at or above floor is
-// not written. A missing record is an error, since the caller recovered one.
+// as it is. Floor 0 ends an abstention too: the operator said that the key
+// never signed. It never lowers the floor: a record already at or above floor
+// that does not abstain is not written. A missing record is an error, since the caller recovered one.
 func RaiseJournalledVoteFloor(tx kv.RwTx, floor ViewNumber) error {
 	st, err := LoadConsensusState(tx)
 	if err != nil {
@@ -228,10 +229,10 @@ func RaiseJournalledVoteFloor(tx kv.RwTx, floor ViewNumber) error {
 	if st == nil {
 		return fmt.Errorf("raise vote floor to %d: no hotstuff state record", floor)
 	}
-	if floor <= st.VoteFloor {
+	if floor <= st.VoteFloor && !st.VoteFloorPending {
 		return nil
 	}
-	st.VoteFloor, st.VoteFloorPending = floor, false
+	st.VoteFloor, st.VoteFloorPending = max(floor, st.VoteFloor), false
 	return writeConsensusState(tx, st)
 }
 

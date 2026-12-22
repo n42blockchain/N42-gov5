@@ -449,3 +449,55 @@ func TestV14FloorZeroRefusedOnASnapshotStart(t *testing.T) {
 		t.Fatal("a refused start changed the record")
 	}
 }
+
+// TestV14ReportCoversWhatIsSignedWhileRunning: the restored view 20 lies above
+// every certificate held (a v1.3 record: entered by a TC, entry not recorded).
+// The start is consistent, since nothing was signed there yet. After its
+// Timeout(20) the member must not report the enter 10 of QC(9).
+func TestV14ReportCoversWhatIsSignedWhileRunning(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	b9 := types.Hash{0x09}
+	qc9 := p1VoteQC(t, setup, p1TestIdentity, 9, b9)
+	restartSaveJournal(t, base, &ConsensusState{View: 20, LockedQC: qc9, LastCommittedQC: GenesisQC(), LastVotedView: 9, LastVotedHash: b9})
+	e := lostStart(t, setup, base, -1)
+	if _, err := e.BuildViewReport(types.Hash{0x06}); err != nil {
+		t.Fatalf("nothing signed above QC(9): %v", err)
+	}
+	if err := timeoutNow(e); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.roundState.HighestTimeoutView(); got != 20 {
+		t.Fatalf("Timeout(%d), want 20", got)
+	}
+	if _, err := e.BuildViewReport(types.Hash{0x07}); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("Timeout(20) signed, best certificate enters 10: answered (%v)", err)
+	}
+	tc := p1TC(t, setup, 20, qc9)
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: 20, TC: &tc}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.BuildViewReport(types.Hash{0x08}); err != nil {
+		t.Fatalf("TC(20) covers Timeout(20): %v", err)
+	}
+}
+
+// TestV14StartRuleCountsHeldCertificatesOnly: a committed QC that fails its
+// check at the start is not installed, so it is no part of E.
+func TestV14StartRuleCountsHeldCertificatesOnly(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	bad := p1CommitQC(t, setup, p1TestIdentity, 9, types.Hash{0x09})
+	bad.BlockHash = types.Hash{0x99} // the signatures are for another block
+	restartSaveJournal(t, base, &ConsensusState{View: 10, LockedQC: GenesisQC(), LastCommittedQC: bad, HighestTimeoutView: 10})
+	e := lostStart(t, setup, base, -1)
+	if got := e.roundState.LastCommittedQC().View; got != 0 {
+		t.Fatalf("the failed committed QC(%d) was installed", got)
+	}
+	if enter, signed := e.startRule(am43Load(t, base)); enter >= signed {
+		t.Fatalf("E %d S %d: the failed QC counts as held", enter, signed)
+	}
+	if _, err := e.BuildViewReport(types.Hash{0x0b}); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("Timeout(10) signed, only genesis held: answered (%v)", err)
+	}
+}

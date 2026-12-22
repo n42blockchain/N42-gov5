@@ -27,6 +27,36 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
+// abstentionOnly reports whether a record holds an abstention and no vote: the
+// member started without its vote record, or on a replay output. A record with
+// a vote is a vote record, even when an older binary left the abstention mark
+// in it (floor 0 did not clear it on disk).
+func abstentionOnly(st *ConsensusState) bool {
+	return st.VoteFloorPending && st.LastVotedView == 0 && st.LastCommitVotedView == 0
+}
+
+// endJournalledAbstention makes the operator's floor, 0 included, durable
+// before anything is signed under it. Both stores are written without the
+// record merge, which would keep the abstention while the floor is 0. After a
+// crash between the two writes the member abstains again, which is safe.
+func (s *Service) endJournalledAbstention(floor ViewNumber) error {
+	for _, db := range []kv.RwDB{s.voteDB, s.db} {
+		if db == nil {
+			continue
+		}
+		if err := db.Update(s.ctx, func(tx kv.RwTx) error {
+			st, err := LoadConsensusState(tx)
+			if err != nil || st == nil {
+				return err // a vote store not seeded yet gets the engine's snapshot
+			}
+			return RaiseJournalledVoteFloor(tx, floor)
+		}); err != nil {
+			return fmt.Errorf("journal the end of the AM43 abstention (floor %d): %w", floor, err)
+		}
+	}
+	return nil
+}
+
 // storedViewScanHeights bounds the search for the highest stored header view.
 // Views rise along a chain and with time, so the highest one is at the top of
 // the database or in a sibling a few heights below it.
@@ -74,7 +104,11 @@ func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error)
 	if err != nil {
 		return 0, false, err
 	}
-	if head := rawdb.ReadCurrentHeader(tx); head != nil && head.Number != nil && !head.Number.IsZero() {
+	head := rawdb.ReadCurrentHeader(tx)
+	if head == nil && rawdb.ReadHeadHeaderHash(tx) != (types.Hash{}) {
+		return 0, false, fmt.Errorf("the head header %x is not readable", rawdb.ReadHeadHeaderHash(tx))
+	}
+	if head != nil && head.Number != nil && !head.Number.IsZero() {
 		note(head)
 	}
 	return view, blocks, nil
@@ -99,6 +133,10 @@ func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 	}
 	if !blocks || floor > view {
 		return nil
+	}
+	if view == 0 {
+		return fmt.Errorf("consensus.vote-floor 0 refused: this datadir has no vote record, but it holds blocks, and they carry no view; " +
+			"give a floor above EVERY view this key may have signed (at least 1)")
 	}
 	return fmt.Errorf("consensus.vote-floor %d refused: this datadir has no vote record, but it holds blocks up to view %d; "+
 		"give a floor above EVERY view this key may have signed (view %d is only the least that is known, the key may have signed later ones)",

@@ -3178,7 +3178,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 			}
 		}
 	}
-	if s.operatorVoteFloor != nil && (noJournal || state.VoteFloorPending) {
+	if s.operatorVoteFloor != nil && (noJournal || abstentionOnly(state)) {
 		if err := s.checkFloorAboveStoredBlocks(*s.operatorVoteFloor); err != nil {
 			log.Error("hotstuff: operator vote floor refused", "err", err)
 			return err
@@ -3210,6 +3210,9 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	}
 	if !noJournal {
 		floor, _ := ce.VoteFloor()
+		if s.operatorVoteFloor != nil && state.VoteFloorPending {
+			return s.endJournalledAbstention(floor)
+		}
 		if floor <= state.VoteFloor {
 			return nil
 		}
@@ -3532,8 +3535,8 @@ func (s *Service) NotifyCaughtUp() {
 
 // logV14StartRule applies the V14-1 start rule on a profile-1 member and
 // logs it in one line ("hotstuff: V14-1 start rule E/S"). E is the
-// maximal enter() over the journalled certificates, S the highest view the
-// key may have signed: the vote record and the vote floor in force (call it
+// maximal enter() over the certificates the engine holds after the restore,
+// S the highest view the key may have signed: the vote record and the vote floor in force (call it
 // after applyVoteFloor). E >= S: consistent, nothing changes. E < S
 // with a journal (first upgrade from v1.3, a v1.3 interlude, a damaged
 // entry section): no abstention, the node signs by its vote record as the
@@ -3544,13 +3547,11 @@ func logV14StartRule(ce *ConsensusEngine, state *ConsensusState, noJournal bool)
 	if !ce.profile1() {
 		return
 	}
-	rule := ce.EnterRule()
-	floor, _ := ce.VoteFloor()
+	enter, signed := ce.startRule(state)
 	if noJournal {
-		log.Warn("hotstuff: V14-1 start rule E/S", "E", 0, "S", floor, "mode", "no-journal")
+		log.Warn("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "no-journal")
 		return
 	}
-	enter, signed := JournalEnter(state, rule), max(JournalSigned(state), floor)
 	if enter >= signed {
 		log.Info("hotstuff: V14-1 start rule E/S", "E", enter, "S", signed, "mode", "consistent")
 		return
