@@ -24,12 +24,13 @@ const (
 
 // metricConsensusPeers is the number of connected peers subscribed to the
 // consensus topic. Zero is a fault; above zero is no proof of a quorum. Only a
-// validator exports it: it is registered at the first look.
+// validator exports it: it is registered at the first look. A validator removed
+// from the set of an epoch chain keeps its last value.
 func metricConsensusPeers() prometheus.Counter {
 	return prometheus.GetOrCreateCounter("hotstuff_consensus_peers", true)
 }
 
-// consensusPeersWatch is the state of checkConsensusPeers, used by one
+// consensusPeersWatch is the state of the watch, used by one
 // goroutine.
 type consensusPeersWatch struct {
 	since   time.Time // zero: a peer was there at the last look
