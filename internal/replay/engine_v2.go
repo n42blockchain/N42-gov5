@@ -1590,6 +1590,21 @@ func parseHaveWant(msg string) (have, want *uint256.Int, ok bool) {
 	return h, w, true
 }
 
+// txSender returns tx's sender, nil when it cannot be recovered. A stored
+// transaction need not declare one: recovery may have kept it in the
+// transaction's memo only, which From does not report.
+func (e *EngineV2) txSender(tx *transaction.Transaction, h *block.Header) *types.Address {
+	if f := tx.From(); f != nil {
+		return f
+	}
+	signer := transaction.MakeSignerWithTimestamp(e.txRulesConfig(), h.Number.ToBig(), h.Time)
+	from, err := transaction.Sender(signer, tx)
+	if err != nil {
+		return nil
+	}
+	return &from
+}
+
 // dumpTopups writes the accumulated per-sender minimum genesis top-ups (the
 // AutoTopup diagnostic result), sorted descending by amount.
 func (e *EngineV2) dumpTopups() {
@@ -1695,7 +1710,7 @@ func (e *EngineV2) replayTxs(
 
 		var pre p1TxState
 		if p1 {
-			pre = e.p1PreTx(ibs, tx)
+			pre = e.p1PreTx(ibs, tx, srcHeader)
 			if e.p1Repair != nil && pre.shortGas {
 				e.p1RepairPrecreate(ibs, *tx.To(), srcHeader.Number.Uint64())
 				pre.shortGas = false
@@ -1721,7 +1736,7 @@ func (e *EngineV2) replayTxs(
 				if !ok || want.Cmp(have) <= 0 {
 					break
 				}
-				from := tx.From()
+				from := e.txSender(tx, srcHeader)
 				if from == nil {
 					break
 				}
@@ -1764,7 +1779,7 @@ func (e *EngineV2) replayTxs(
 			}
 			if e.stats.TxFailed.Load() <= logCap {
 				sender := "unknown"
-				if f := tx.From(); f != nil {
+				if f := e.txSender(tx, srcHeader); f != nil {
 					sender = fmt.Sprintf("0x%x", f[:])
 				}
 				e.log.Warn("tx apply failed",

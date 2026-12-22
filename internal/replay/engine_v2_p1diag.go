@@ -102,9 +102,9 @@ func p1NewAccountShort(ibs *state.IntraBlockState, tx *transaction.Transaction, 
 }
 
 // p1PreTx inspects tx before it runs.
-func (e *EngineV2) p1PreTx(ibs *state.IntraBlockState, tx *transaction.Transaction) p1TxState {
+func (e *EngineV2) p1PreTx(ibs *state.IntraBlockState, tx *transaction.Transaction, h *block.Header) p1TxState {
 	var s p1TxState
-	f := tx.From()
+	f := e.txSender(tx, h)
 	if f == nil {
 		return s
 	}
