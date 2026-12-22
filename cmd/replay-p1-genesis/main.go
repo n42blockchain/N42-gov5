@@ -1,4 +1,5 @@
-// Command replay-p1-genesis writes a profile-1 genesis for a chain-94 replay.
+// Command replay-p1-genesis writes a profile-1 genesis for a replay of chain
+// 94's blocks, on chain 94 or (--chain-id) on a throwaway chain.
 //
 // Without --validator-secrets-file it uses four published TEST validator
 // keys (and writes them to --keys); without --pool-seed-file it keeps the
@@ -85,6 +86,9 @@ func main() {
 	}
 	must(checkKeyFiles(*chainID, map[string]string{
 		"pool-seed-file": *seedFile, "validator-secrets-file": *secretsFile, "prelude-funder-key": *preludeKey,
+	}))
+	must(checkOutFiles(*chainID, map[string]string{
+		"out": *out, "keys": *keysOut, "prefund-out": *prefundOut, "prelude-moved-out": *movedOut, "reward-delta-out": *rewardDeltaOut,
 	}))
 	threshold, err := parseThresholdWei(*preludeThreshold)
 	must(err)

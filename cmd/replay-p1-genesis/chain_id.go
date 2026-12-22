@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/n42blockchain/N42/params"
 )
@@ -21,21 +26,19 @@ func checkKeyFiles(chainID uint64, files map[string]string) error {
 		return fmt.Errorf("--chain-id 0")
 	}
 	live := chainID == params.MainnetQMDBStaggeredChainConfig.ChainID.Uint64()
-	for name, path := range files {
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		path := files[name]
 		if path == "" {
 			if !live {
 				return fmt.Errorf("--chain-id %d needs --%s: the built-in values are public", chainID, name)
 			}
 			continue
 		}
-		p, err := filepath.Abs(path)
-		if err == nil {
-			p, err = filepath.EvalSymlinks(p)
-		}
+		p, err := physicalPath(path)
 		if err != nil {
 			return fmt.Errorf("--%s: %w", name, err)
 		}
-		inLive := strings.Contains(p, "/"+liveSecretsDir+"/")
+		inLive := isLiveSecret(p)
 		if live && !inLive {
 			return fmt.Errorf("--%s: chain %d takes keys from the %s directory only", name, chainID, liveSecretsDir)
 		}
@@ -44,4 +47,49 @@ func checkKeyFiles(chainID uint64, files map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// checkOutFiles keeps a throwaway run from writing into the live chain's
+// secrets, for example over its genesis. files maps a flag to its path.
+func checkOutFiles(chainID uint64, files map[string]string) error {
+	if chainID == params.MainnetQMDBStaggeredChainConfig.ChainID.Uint64() {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		path := files[name]
+		if path == "" {
+			continue
+		}
+		p, err := physicalPath(path)
+		if errors.Is(err, os.ErrNotExist) {
+			dir, base := filepath.Split(path)
+			if dir == "" {
+				dir = "."
+			}
+			if p, err = physicalPath(dir); err == nil {
+				p = filepath.Join(p, base)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("--%s: %w", name, err)
+		}
+		if isLiveSecret(p) {
+			return fmt.Errorf("--%s: chain %d must not write to the live chain's %s directory", name, chainID, liveSecretsDir)
+		}
+	}
+	return nil
+}
+
+func isLiveSecret(p string) bool { return strings.Contains(p, "/"+liveSecretsDir+"/") }
+
+// physicalPath is the file the kernel opens for path. The links are resolved
+// before any "..": cleaning "link/../k" first names another file than the
+// one read, and so does a working directory taken from $PWD.
+func physicalPath(path string) (string, error) {
+	p, err := filepath.EvalSymlinks(path)
+	if err != nil || filepath.IsAbs(p) {
+		return p, err
+	}
+	wd, err := syscall.Getwd()
+	return filepath.Join(wd, p), err
 }
