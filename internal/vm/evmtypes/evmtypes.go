@@ -20,6 +20,10 @@ type BlockContext struct {
 	Transfer TransferFunc
 	// GetHash returns the hash corresponding to n
 	GetHash GetHashFunc
+	// HashErr, when set, reports a GetHash call for an ancestor inside the
+	// window that the node could not find. ApplyMessage fails with it: the
+	// execution read zero where a hash belongs.
+	HashErr func() error
 
 	// Block information
 	Coinbase    libcommon.Address // Provides information for COINBASE
