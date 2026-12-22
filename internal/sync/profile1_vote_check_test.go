@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/params"
 )
@@ -124,5 +125,39 @@ func TestProfile1UncheckedAppliedBlockGetsNoVerdict(t *testing.T) {
 	svc.profile1CheckImported(blk)
 	if chain.callCount() != 2 || notifier.checkedCount() != 0 {
 		t.Fatalf("calls=%d checked=%d, want 2 and 0", chain.callCount(), notifier.checkedCount())
+	}
+}
+
+// passedAgainNotifier also hears of blocks that passed earlier.
+type passedAgainNotifier struct {
+	recordingNotifier
+	again []types.Hash
+}
+
+func (n *passedAgainNotifier) NotifyBlockPassedEarlier(h block.IHeader) {
+	n.again = append(n.again, h.Hash())
+}
+
+// A block that passed and arrives again is not checked again, but the engine,
+// whose record of the check is bounded, is told once per arrival. A refused
+// block is never reported.
+func TestProfile1PassedBlockIsReportedAgain(t *testing.T) {
+	notifier := &passedAgainNotifier{}
+	chain := &p1TestChain{deferredTestChain: &deferredTestChain{results: []deferredResult{
+		{checked: true},
+		{checked: true, err: errors.New("deferred execution: refused")},
+	}}, cfg: p1Config}
+	svc := &Service{cfg: &config{chain: chain, blockImportNotifier: notifier}}
+
+	passed, refused := testBlock(25, types.Hash{0xA6}), testBlock(25, types.Hash{0xA7})
+	svc.profile1CheckImported(passed)
+	svc.profile1CheckImported(refused)
+	if len(notifier.again) != 0 {
+		t.Fatalf("%d reports on the first arrival, want 0", len(notifier.again))
+	}
+	svc.profile1CheckImported(passed)
+	svc.profile1CheckImported(refused)
+	if chain.callCount() != 2 || len(notifier.again) != 1 || notifier.again[0] != passed.Hash() {
+		t.Fatalf("calls=%d reports=%x, want 2 calls and one report of %x", chain.callCount(), notifier.again, passed.Hash())
 	}
 }

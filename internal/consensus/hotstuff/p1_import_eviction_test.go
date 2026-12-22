@@ -6,6 +6,9 @@ package hotstuff
 import (
 	"testing"
 
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -131,5 +134,76 @@ func TestP1EvictionProtectionEnds(t *testing.T) {
 	e.mu.Unlock()
 	if dropped := e.DropUnwoundImports([]types.Hash{l2}); dropped != 1 || e.importedBlocks[l2] {
 		t.Fatalf("unwound locked block kept its import mark (dropped %d)", dropped)
+	}
+}
+
+// A leader keeps one block of its own and proposes it again views later,
+// while the height stalls and more blocks than the bounded records hold are
+// checked in between. This member must vote for it again once the sync layer
+// reports that the block, which passed before, has arrived again.
+func TestP1VotesForAReproposedBlockAfterEviction(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const (
+		v1 ViewNumber = 5
+		v2 ViewNumber = 9 // n = 4, tenure 1: same leader as view 5
+	)
+	leader := int(LeaderForViewWithTenure(v1, setup.vs, 1))
+	h := New(nil, nil)
+	e, out := newP1Engine(t, setup, (leader+1)%int(setup.vs.Len()))
+	e.SetTwoPhaseVote(true)
+	h.engine = e
+	s := &Service{engine: h}
+	parent := types.Hash{0xB0}
+	justify := p1VoteQC(t, setup, p1TestIdentity, v1-1, parent)
+	p1Event(t, e, EventBlockImported, parent, types.Hash{})
+
+	extra, err := BuildHeaderExtra(v1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := &block.Header{
+		ParentHash: parent, Number: uint256.NewInt(7), Difficulty: uint256.NewInt(0),
+		Extra: extra,
+	}
+	if v, _, _, err := decodeProfile1Extra(hdr.Extra); err != nil || v != v1 {
+		t.Fatalf("header view %d, err %v", v, err)
+	}
+	kept := hdr.Hash()
+	propose := func(v ViewNumber) {
+		t.Helper()
+		e.mu.Lock()
+		err := e.advanceToView(v)
+		e.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainOutputs(out)
+		if err := p1Deliver(e, MsgProposal, p1Proposal(setup, p1TestIdentity, v, kept, justify, leader)); err != nil {
+			t.Fatal(err)
+		}
+		p1Executed(t, e, kept, parent)
+	}
+	e.noteProfile1HeaderView(kept, v1)
+	propose(v1)
+	s.NotifyBlockChecked(kept, parent)
+	if n := p1Votes(out, MsgVote); n != 1 {
+		t.Fatalf("view %d: %d Round-1 votes, want 1", v1, n)
+	}
+	for i := 0; i < 2*MaxImportedBlocks; i++ {
+		other := types.Hash{0xEE, byte(i), byte(i >> 8)}
+		e.noteProfile1HeaderView(other, v1+1)
+		s.NotifyBlockChecked(other, parent)
+	}
+	propose(v2)
+	if n := p1Votes(out, MsgVote); n != 0 {
+		t.Fatalf("view %d: %d votes without a record of the check, want 0", v2, n)
+	}
+	s.NotifyBlockPassedEarlier(hdr)
+	if n := p1Votes(out, MsgVote); n != 1 {
+		t.Fatalf("view %d after the repeated notice: %d Round-1 votes, want 1", v2, n)
+	}
+	s.NotifyBlockPassedEarlier(hdr)
+	if n := p1Votes(out, MsgVote); n != 0 {
+		t.Fatalf("view %d: %d more votes after a second notice, want 0", v2, n)
 	}
 }

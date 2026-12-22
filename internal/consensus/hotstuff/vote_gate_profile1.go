@@ -78,6 +78,29 @@ func (h *HotStuff) VoteGateHeaderCheck(chain consensus.ChainHeaderReader, header
 	return err
 }
 
+// NotifyBlockPassedEarlier implements sync.PassedBlockNotifier: an applied
+// block that passed the Round-1 gate before arrived again. The records of
+// header views and checked blocks are bounded, so in a long stall at one
+// height other blocks push them out, and this member would not vote when the
+// leader proposes the block again. Record both again, as VoteGateHeaderCheck
+// and NotifyBlockChecked did; the vote rules then decide as for any block.
+func (s *Service) NotifyBlockPassedEarlier(header block.IHeader) {
+	hdr, ok := header.(*block.Header)
+	if !ok || hdr == nil {
+		return
+	}
+	ce := s.engine.Engine()
+	if ce == nil || !ce.profile1() {
+		return
+	}
+	view, _, _, err := decodeProfile1Extra(hdr.Extra)
+	if err != nil {
+		return
+	}
+	ce.noteProfile1HeaderView(hdr.Hash(), view)
+	s.NotifyBlockChecked(hdr.Hash(), hdr.ParentHash)
+}
+
 // countProfile1HeaderViewRefusal counts a Round-1 vote refused because the
 // block header's view is outside (justify view, proposal view] (AM38 item 6).
 func countProfile1HeaderViewRefusal() {

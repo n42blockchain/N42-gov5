@@ -38,7 +38,13 @@ func (s *Service) profile1CheckImported(blk block.IBlock) {
 	if blk == nil || !s.profile1Chain() || !s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		return
 	}
-	if _, known := s.p1Verdicts.get(blk.Hash()); known {
+	if passed, known := s.p1Verdicts.get(blk.Hash()); known {
+		// A leader proposes one block again in later views while a height
+		// stalls. The engine may have dropped its record of the check since;
+		// the check is not repeated, but the engine is told again.
+		if n, ok := s.cfg.blockImportNotifier.(PassedBlockNotifier); ok && passed {
+			n.NotifyBlockPassedEarlier(blk.Header())
+		}
 		return
 	}
 	s.deferredCheck(blk)

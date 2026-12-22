@@ -69,6 +69,13 @@ type BlockImportNotifier interface {
 	NotifyBlockHeaderKnown(hash types.Hash, parent types.Hash, number uint64)
 }
 
+// PassedBlockNotifier is implemented by a notifier that wants to hear again,
+// with the header, that an applied block passed the check earlier. Its own
+// records of checked blocks are bounded, so it may have dropped this one.
+type PassedBlockNotifier interface {
+	NotifyBlockPassedEarlier(header block.IHeader)
+}
+
 // DeferredBlockChecker is implemented by the chain under deferred
 // execution: checked is false before the fork; retry asks for the check to
 // run again once the block's parent is applied.
