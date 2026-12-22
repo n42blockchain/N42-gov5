@@ -609,7 +609,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	//
 	// Serialization: only the miner worker's single build goroutine calls
 	// this, so the computer needs no lock of its own. The lock exists for
-	// PrewarmMinerRootComputer (startup only); S11 times a wait on it here
+	// PrewarmMinerRootComputer (startup only) and guards minerLoaded; S11 times a wait on it here
 	// in case a slow pre-warm after a restart is what a future stall waits on.
 	if buildStallDiagEnabled {
 		t0 := time.Now()
@@ -623,7 +623,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	if rc == nil {
 		rc = commitment.NewQMDBRootComputer()
 		rc.EnableUndoRecording() // the candidate peel below needs per-build undo
-		bc.minerRC = rc
+		bc.setMinerTree(rc)
 	}
 	rc.SetCold(tx)
 	// Own-block fast path (N42_MINER_ADOPT_APPENDS=1): the block this tree
@@ -633,7 +633,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	// the parent's post-state. Keep it instead of peeling and re-reading
 	// the same entries from disk (persistWait + reload, ~450 ms a block on
 	// the leader at 163k). Anything else falls through to the reload.
-	if minerAdoptAppends && len(bc.minerPendingUndo) == 0 && !bc.minerIndexBad.Load() && rc.HasUnwrittenBuild() &&
+	if minerAdoptAppends && !bc.minerRewindPending() && !bc.minerIndexBad.Load() && rc.HasUnwrittenBuild() &&
 		parentRoot != (types.Hash{}) && rc.Root() == parentRoot && bc.qmdbRootComputer != nil {
 		// The tree IS the parent's post-state. Whatever the live tree has
 		// written of it is adopted (dropped from the undo bookkeeping); what
@@ -661,6 +661,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 		}
 	}
 	bc.applyMinerRewindsLocked(rc, tx)
+	bc.checkMinerLineage(rc, tx)
 	if bc.minerIndexBad.Swap(false) {
 		log.Warn("miner speculative tree: the last own block was refused for its root; rebuilding the index")
 		rc.VoidIndexTrust()
@@ -669,6 +670,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 		log.Warn("miner QMDB speculative reload failed; build abandoned", "err", err)
 		return nil, err
 	}
+	bc.minerLoaded = readMinerHead(tx)
 	// The reload lands on the APPLIED head. A chained build whose parent is
 	// an own unwritten block reaches here only when the tree lost that
 	// block's pending build -- a branch-switch rewind peeled it (round
@@ -687,28 +689,105 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	return rc, nil
 }
 
+// minerRewind is one reverted block: its undo record, its hash and its parent's.
+type minerRewind struct {
+	undo          *qmdb.BlockUndo
+	block, parent types.Hash
+}
+
+// minerHead is an applied head; the zero value is "none".
+type minerHead struct {
+	number uint64
+	hash   types.Hash
+}
+
+func readMinerHead(tx kv.Getter) minerHead {
+	number, hash, ok, err := rawdb.ReadQMDBApplied(tx)
+	if err != nil || !ok {
+		return minerHead{}
+	}
+	return minerHead{number: number, hash: hash}
+}
+
+// maxMinerLineageWalk bounds the header walk of checkMinerLineage. A tree that
+// is further behind lies far outside the window of undo records.
+const maxMinerLineageWalk = 10_000
+
+// checkMinerLineage voids the index unless the applied chain of this build's
+// snapshot still contains the block the tree was last loaded at. A build whose
+// snapshot predates an unwind can consume the unwind's records and then load
+// the reverted blocks again; nothing would peel them a second time, and their
+// slots may since belong to a sibling. Caller holds minerRCMu and has applied
+// the queued rewinds. The own-block path (N42_MINER_ADOPT_APPENDS, off by
+// default) loads nothing and does not move the remembered block.
+func (bc *BlockChain) checkMinerLineage(rc *commitment.QMDBRootComputer, tx kv.Getter) {
+	loaded := bc.minerLoaded
+	if loaded == (minerHead{}) {
+		return // first load, or loaded before any block was applied
+	}
+	cur := readMinerHead(tx)
+	for steps := 0; cur.number > loaded.number && steps < maxMinerLineageWalk; steps++ {
+		hdr := rawdb.ReadHeader(tx, cur.hash, cur.number)
+		if hdr == nil {
+			break
+		}
+		cur = minerHead{number: cur.number - 1, hash: hdr.ParentHash}
+	}
+	if cur != loaded {
+		log.Warn("miner speculative tree: its last block is not on the applied chain; rebuilding the index",
+			"number", loaded.number, "hash", loaded.hash.Hex()[:12])
+		rc.VoidIndexTrust()
+	}
+}
+
+// setMinerTree installs the builder's tree. Caller holds minerRCMu.
+func (bc *BlockChain) setMinerTree(rc *commitment.QMDBRootComputer) {
+	bc.minerRC = rc
+	bc.minerUndoMu.Lock()
+	bc.minerTree = true
+	bc.minerUndoMu.Unlock()
+}
+
+func (bc *BlockChain) minerRewindPending() bool {
+	bc.minerUndoMu.Lock()
+	defer bc.minerUndoMu.Unlock()
+	return len(bc.minerPendingUndo) > 0
+}
+
 // queueMinerRewind records a branch-switch undo for the miner's speculative
-// tree. Called from the live unwind (under bc.lock); consumed by the next
-// build under minerRCMu.
-func (bc *BlockChain) queueMinerRewind(undo *qmdb.BlockUndo) {
+// tree; the next build consumes it. Called from the live unwind under bc.lock,
+// so it must not wait for a build, which holds minerRCMu while it reloads.
+func (bc *BlockChain) queueMinerRewind(undo *qmdb.BlockUndo, block, parent types.Hash) {
 	if undo == nil {
 		return
 	}
-	bc.minerRCMu.Lock()
-	defer bc.minerRCMu.Unlock()
-	if bc.minerRC == nil {
+	bc.minerUndoMu.Lock()
+	defer bc.minerUndoMu.Unlock()
+	if !bc.minerTree {
 		return // no speculative tree yet: its first load sees the store as it is
 	}
-	bc.minerPendingUndo = append(bc.minerPendingUndo, undo)
+	bc.minerPendingUndo = append(bc.minerPendingUndo, minerRewind{undo: undo, block: block, parent: parent})
 }
 
 // applyMinerRewindsLocked peels queued branch-switch undos off the miner's
 // speculative tree, newest-applied first as the live tree did. Caller holds
 // minerRCMu and has already peeled the dangling candidate.
 func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, tx kv.Tx) {
+	bc.minerUndoMu.Lock()
 	pending := bc.minerPendingUndo
 	bc.minerPendingUndo = nil
-	for _, u := range pending {
+	bc.minerUndoMu.Unlock()
+	for _, p := range pending {
+		u := p.undo
+		if bc.minerLoaded.hash == p.block && bc.minerLoaded.number > 0 {
+			bc.minerLoaded = minerHead{number: bc.minerLoaded.number - 1, hash: p.parent}
+			if len(u.AppendedKeys) == 0 && len(u.Entries) > 0 {
+				// The block only deleted keys: the append cursor, by which
+				// RewindForUndo tells what this tree has loaded, did not move.
+				log.Warn("miner speculative tree: a reverted block only deleted keys; rebuilding the index")
+				rc.VoidIndexTrust()
+			}
+		}
 		if err := rc.RewindForUndo(tx, u); err != nil {
 			log.Warn("miner speculative tree: branch-switch rewind failed; next reload rebuilds from the entry log",
 				"firstSlot", u.PrevNextSlot, "err", err)
@@ -741,7 +820,7 @@ func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
 	}
 	rc := commitment.NewQMDBRootComputer()
 	rc.EnableUndoRecording()
-	bc.minerRC = rc
+	bc.setMinerTree(rc)
 	rc.SetCold(tx)
 	if undo := rc.TakeUndo(); undo != nil {
 		if err := rc.ApplyUndo(undo); err != nil {
@@ -754,6 +833,7 @@ func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
 		log.Warn("miner QMDB speculative pre-warm reload failed", "err", err)
 		ok = false
 	}
+	bc.minerLoaded = readMinerHead(tx)
 	rc.SetCold(nil) // detach before the pre-warm tx dies — under the lock
 	return ok
 }
@@ -4111,7 +4191,7 @@ func (bc *BlockChain) unwindForReimportTx(n uint64, parentHash types.Hash, autho
 			// hand it the same undo so its next build peels it too (applied
 			// on the build goroutine, never here -- a build may be reading
 			// that tree right now).
-			bc.queueMinerRewind(undo)
+			bc.queueMinerRewind(undo, lineage[i], lineage[i+1])
 			// The tree is mutated from here on: a failure below this point
 			// (or in a LATER iteration) leaves the in-memory tree ahead of
 			// the rolled-back transaction — the caller must reload it.
