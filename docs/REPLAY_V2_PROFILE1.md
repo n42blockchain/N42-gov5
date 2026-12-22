@@ -78,6 +78,18 @@ The stats JSON key `p1Diag` holds the outcome diagnostics:
   - The prelude funder key (`prelude-funder.key`, 64 hex, mode 0600) is secret the same way. Its address is public; the genesis holds only the address.
   - Never commit, log or copy them into shared directories. A replay target built from them is not to be shared either.
 
+## A throwaway chain of the real size
+
+`replay-p1-genesis --chain-id <id>` makes a genesis with another chain id, for
+tests that need the real state size but not the live keys. It needs its own
+pool seed, validator and funder key files, and refuses files from the
+`.n42-secrets` directory; chain 94 in turn takes key files from there only.
+The replay takes the id from the genesis. Source transactions keep their
+chain-94 signatures and execute with the stored sender, so the result starts
+from a datadir or a bundle but cannot be re-imported block by block. Nearly
+all accounts come from the prelude: a run with a small `--to` already has the
+full account set.
+
 ## Receipt comparison against the source (2026-12-03)
 
 The replay counter `ReceiptMatch` / `ReceiptMismatch` compares the replayed

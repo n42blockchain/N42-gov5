@@ -109,7 +109,11 @@ func runGenesisTool(t *testing.T, args ...string) (string, error) {
 func TestFunderReserveMode(t *testing.T) {
 	src := reserveTestSource(t)
 	dir := t.TempDir()
-	keyPath := filepath.Join(dir, "funder.key")
+	keyDir := filepath.Join(dir, liveSecretsDir) // chain 94 takes keys from there only
+	if err := os.Mkdir(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(keyDir, "funder.key")
 	funder, err := newFunderKey(keyPath)
 	if err != nil {
 		t.Fatal(err)
