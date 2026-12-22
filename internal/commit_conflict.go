@@ -177,6 +177,10 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 			return nil // the canonical row is missing: not known
 		}
 		floor := rawdb.ReadHotStuffCommittedHead(tx)
+		if hash == floor {
+			onChain = true // the committed head itself, whatever its canonical row says
+			return nil
+		}
 		if fn := rawdb.ReadHeaderNumber(tx, floor); fn == nil || num > *fn {
 			return nil
 		}

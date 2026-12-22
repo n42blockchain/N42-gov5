@@ -17,8 +17,8 @@
 // The lock under an own commit vote is not affected: its block was imported
 // here, and journalCommitVote writes it in full.
 //
-// The undecided certificate itself is written as the entry certificate, so a
-// restart takes it up again (restoreUndecidedCommit): same lock, same refusal
+// The undecided certificate itself is written beside that pair, so a restart
+// takes it up again (restoreUndecidedCommit): same lock, same refusal
 // to vote until the block is placed, same alarm. A committed QC restored from
 // the record is checked the same way, since an older binary may have written
 // a foreign one.
@@ -80,27 +80,41 @@ func (e *ConsensusEngine) commitUnplaced(qc *QuorumCertificate) bool {
 	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h])
 }
 
-// restoreUndecidedCommit takes up the undecided CommitQC a restart finds as
-// the entry certificate above the record's committed QC: it is the lock and
-// committed QC in memory again, and the floor the vote rule waits on. The
-// record is not raised. A certificate of another kind changes nothing. Must
+// verifiedCommitQC reports whether qc is a CommitQC of the set of its view.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) verifiedCommitQC(qc *QuorumCertificate) bool {
+	vs, exact := e.exactSetForViewLocked(qc.View)
+	return exact && e.verifyRestoreCommittedQCLocked(qc, vs) == nil
+}
+
+// restoreUndecidedCommit takes up the undecided CommitQC of the record: it is
+// the lock and committed QC in memory again, and the floor the vote rule waits
+// on. The record is not raised. recorded is the record's own slot; a record
+// written before that slot existed holds the certificate as its entry QC, if
+// no higher QC replaced it there. A certificate of another kind changes
+// nothing; a recorded one that does not verify is reported as dropped. Must
 // only be called before the engine starts processing events.
-func (e *ConsensusEngine) restoreUndecidedCommit() {
+func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (dropped bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	qc := e.entryQC
-	if !e.profile1() || qc == nil || qc.View <= e.roundState.LastCommittedQC().View {
-		return
+	if !e.profile1() {
+		return false
 	}
-	vs, exact := e.exactSetForViewLocked(qc.View)
-	if !exact || e.verifyRestoreCommittedQCLocked(qc, vs) != nil {
-		return
+	if recorded != nil && !e.verifiedCommitQC(recorded) {
+		log.Warn("hotstuff: journalled undecided commit dropped, it does not verify", "view", recorded.View)
+		recorded, dropped = nil, true
 	}
-	e.roundState.UpdateLockedQC(qc)
-	e.roundState.setLastCommittedQC(qc)
-	e.noteRestartCommitted(qc)
-	log.Warn("hotstuff: the record's entry certificate is a CommitQC above its committed QC; "+
-		"restored as an undecided commit, block votes wait until its block is placed", "view", qc.View, "block", qc.BlockHash)
+	for _, qc := range []*QuorumCertificate{recorded, e.entryQC} {
+		if qc == nil || qc.View <= e.roundState.LastCommittedQC().View || !e.verifiedCommitQC(qc) {
+			continue
+		}
+		e.roundState.UpdateLockedQC(qc)
+		e.roundState.setLastCommittedQC(qc)
+		e.noteRestartCommitted(qc)
+		log.Warn("hotstuff: the record holds an undecided commit above its committed QC; "+
+			"block votes wait until its block is placed", "view", qc.View, "block", qc.BlockHash)
+	}
+	return dropped
 }
 
 func (e *ConsensusEngine) raisePersistedCommitted(qc *QuorumCertificate) {
@@ -171,7 +185,7 @@ func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 		w.since, w.alarmed = now, now
 		metricUndecidedCommit.Set(1)
 		log.Warn("hotstuff: UNDECIDED COMMIT: a verified CommitQC names a block whose ancestry is not known here; "+
-			"it stays out of the durable lock and committed QC until it is. Normal for a moment while this member catches up", "view", qc.View, "block", qc.BlockHash)
+			"it is not written as the own committed QC until it is. Normal for a moment while this member catches up", "view", qc.View, "block", qc.BlockHash)
 	}
 	if now.Sub(w.alarmed) >= undecidedCommitAlarm {
 		w.alarmed = now

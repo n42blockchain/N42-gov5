@@ -2061,11 +2061,11 @@ func (s *Service) dropUnverifiedEntryCertificates(ce *ConsensusEngine) error {
 		if err != nil || st == nil {
 			return err
 		}
-		tc, jc, qc := ce.EntryCertificateFailures(st)
-		if !tc && !jc && !qc {
+		tc, jc, qc, undecided := ce.EntryCertificateFailures(st)
+		if !tc && !jc && !qc && !undecided {
 			return nil
 		}
-		return DropEntryCertificates(tx, tc, jc, qc)
+		return DropEntryCertificates(tx, tc, jc, qc, undecided)
 	}
 	if err := s.db.Update(s.ctx, drop); err != nil {
 		return err
@@ -2195,7 +2195,8 @@ func (s *Service) recoverState() error {
 	// record(s) on disk, which the monotonic merge would otherwise keep.
 	tcDropped, jcDropped := ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
 	qcDropped := ce.RestoreEntryQC(state.EntryQC)
-	if tcDropped || jcDropped || qcDropped {
+	undecidedDropped := ce.restoreUndecidedCommit(state.UndecidedCommit)
+	if tcDropped || jcDropped || qcDropped || undecidedDropped {
 		if tcDropped {
 			state.EntryTC = nil
 		}
@@ -2205,12 +2206,12 @@ func (s *Service) recoverState() error {
 		if qcDropped {
 			state.EntryQC = nil
 		}
+		if undecidedDropped {
+			state.UndecidedCommit = nil
+		}
 		if err := s.dropUnverifiedEntryCertificates(ce); err != nil {
 			return fmt.Errorf("drop unverified entry certificates: %w", err)
 		}
-	}
-	if !qcDropped {
-		ce.restoreUndecidedCommit()
 	}
 	logV14StartRule(ce, state, noJournal)
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
@@ -2238,6 +2239,14 @@ func (s *Service) recoverState() error {
 	if lock := state.LockedQC.BlockHash; lock != (types.Hash{}) && lock != state.LastCommittedQC.BlockHash {
 		if parent, ok := s.appliedOnRecovery(lock, false); ok {
 			ce.MarkImportedOnRecovery(lock, parent)
+		}
+	}
+	// And for a committed block that is applied but not placed yet: one above
+	// the canonical head, or an undecided commit whose write finished before
+	// the stop. Nothing announces an applied block again.
+	if qc, unplaced := ce.UndecidedCommit(); unplaced {
+		if parent, ok := s.appliedOnRecovery(qc.BlockHash, false); ok {
+			ce.MarkImportedOnRecovery(qc.BlockHash, parent)
 		}
 	}
 

@@ -5,13 +5,18 @@ package hotstuff
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // lineageProducer answers CommitLineage as the chain would.
@@ -198,5 +203,126 @@ func TestUndecidedCommitNeedsADurableBlock(t *testing.T) {
 	e.mu.Unlock()
 	if st := e.SnapshotState(); st.LastCommittedQC.BlockHash != own.BlockHash {
 		t.Fatalf("the record names %x before its block is durable", st.LastCommittedQC.BlockHash[:2])
+	}
+}
+
+// The entry slot of the record is taken by any higher QC; the undecided commit
+// keeps its own slot, so a restart still finds it.
+func TestUndecidedCommitOutlivesAHigherEntryQC(t *testing.T) {
+	setup, e, _, _, own := p1UndecidedMember(t)
+	unknown := types.Hash{0xF9}
+	qc := p1CommitQC(t, setup, p1TestIdentity, 6, unknown)
+	if err := p1Deliver(e, MsgDecide, &Decide{View: 6, BlockHash: unknown, CommitQC: qc}); err != nil {
+		t.Fatal(err)
+	}
+	higher := p1VoteQC(t, setup, p1TestIdentity, 8, types.Hash{0xFA})
+	if err := p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: 8, BlockHash: types.Hash{0xFA}, QC: higher}); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.keepEntryQCLocked(&higher)
+	e.mu.Unlock()
+	st := e.SnapshotState()
+	if st.EntryQC == nil || st.EntryQC.View != 8 || st.UndecidedCommit == nil || st.UndecidedCommit.BlockHash != unknown {
+		t.Fatalf("record: entry %v, undecided %v", st.EntryQC, st.UndecidedCommit)
+	}
+	s, r := restartedMember(t, setup, st, &lineageProducer{})
+	if committed := r.LastCommittedQC(); committed.BlockHash != unknown || r.ch.restartCommitted != unknown {
+		t.Fatalf("restarted with committed %x, vote floor block %x", committed.BlockHash[:2], r.ch.restartCommitted[:2])
+	}
+
+	// A stale record does not remove it; the decision does.
+	load := func() *ConsensusState { return am43Load(t, s) }
+	stale := &ConsensusState{View: 2, LockedQC: own, LastCommittedQC: own}
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, stale) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := load().UndecidedCommit; got == nil || got.BlockHash != unknown {
+		t.Fatalf("a stale write left the undecided commit %v", got)
+	}
+	r.NoteCommittedOnOwnChain(unknown)
+	s.persistState()
+	if got := load(); got.UndecidedCommit != nil || got.LastCommittedQC.BlockHash != unknown {
+		t.Fatalf("decided, but the record holds undecided %v, committed %x", got.UndecidedCommit, got.LastCommittedQC.BlockHash[:2])
+	}
+}
+
+// A recorded undecided commit that is no CommitQC is dropped, on disk too.
+func TestForgedUndecidedCommitIsDropped(t *testing.T) {
+	setup, e, _, _, own := p1UndecidedMember(t)
+	st := e.SnapshotState()
+	prepare := p1VoteQC(t, setup, p1TestIdentity, 6, types.Hash{0xF9})
+	st.View, st.UndecidedCommit = 7, &prepare
+	s, r := restartedMember(t, setup, st, &lineageProducer{})
+	if got := r.LastCommittedQC(); got.BlockHash != own.BlockHash {
+		t.Fatalf("restarted with committed %x", got.BlockHash[:2])
+	}
+	if got := am43Load(t, s).UndecidedCommit; got != nil {
+		t.Fatalf("the record still holds it at view %d", got.View)
+	}
+}
+
+// A block whose write finished before the stop is applied: nothing announces
+// it again, so the restart marks it as imported, and it is placed.
+func TestRestoredCommitOfAnAppliedBlockIsImported(t *testing.T) {
+	setup, e, _, _, own := p1UndecidedMember(t)
+	b := &block.Header{ParentHash: own.BlockHash, Number: uint256.NewInt(2), Difficulty: uint256.NewInt(0)}
+	qc := p1CommitQC(t, setup, p1TestIdentity, 6, b.Hash())
+	if err := p1Deliver(e, MsgDecide, &Decide{View: 6, BlockHash: b.Hash(), CommitQC: qc}); err != nil {
+		t.Fatal(err)
+	}
+	base, _ := newTestServiceWithDB(t, setup)
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+		rawdb.WriteHeader(tx, b)
+		if err := rawdb.WriteQMDBApplied(tx, 2, b.Hash()); err != nil {
+			return err
+		}
+		return SaveConsensusState(tx, e.SnapshotState())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, r, _ := e7aService(t, setup, base)
+	r.EnableH2V4(p1TestIdentity)
+	r.SetProfile1(setup.vs)
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got, unplaced := r.UndecidedCommit(); unplaced || got.BlockHash != b.Hash() {
+		t.Fatalf("committed %x, unplaced %v", got.BlockHash[:2], unplaced)
+	}
+}
+
+// Start checks a restored commit before anything is served or sent: a
+// conflict leaves the member halted, durably.
+func TestStartHaltsOnARestoredConflict(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	h := p1StartHotStuff(t, setup, false)
+	dir := t.TempDir()
+	h.SetDataDir(dir)
+	identity := H2V4ChainIdentity{ChainID: h.chainConfig.ChainID.Uint64(), GenesisHash: p1StartGenesis}
+	if err := h.EnableH2V4(identity); err != nil {
+		t.Fatal(err)
+	}
+	foreign := types.Hash{0xF9}
+	qc := p1CommitQC(t, setup, identity, 6, foreign)
+	db := memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveConsensusState(tx, &ConsensusState{View: 7, LockedQC: qc, LastCommittedQC: qc})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p0, _ := hsTMocknetPair(t)
+	s := NewService(h, p0, db, "/n42/test/hotstuff_consensus", "/n42/test/hotstuff_rpc")
+	s.SetH2V4Identity(identity)
+	s.blockProducer = &lineageProducer{err: &consensus.ConflictingCommitError{Target: foreign, TargetNumber: 11, Height: 9}}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	if !s.SafetyHalted() {
+		t.Fatal("started without the halt")
+	}
+	if _, err := os.Stat(SafetyHaltFilePath(dir)); err != nil {
+		t.Fatal(err)
 	}
 }

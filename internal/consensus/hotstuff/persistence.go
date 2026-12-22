@@ -103,6 +103,12 @@ type ConsensusState struct {
 	// is (restoreUndecidedCommit). Third optional field of the entry section, after
 	// entry_jc.
 	EntryQC *QuorumCertificate
+	// UndecidedCommit is a verified CommitQC above LastCommittedQC whose block
+	// is not known to be on this node's chain (undecided_commit.go). EntryQC
+	// holds it too until a higher QC takes that slot. A record whose
+	// LastCommittedQC reaches its view drops it. Optional trailing slot after
+	// the restore marks, u32-length-prefixed. Older decoders ignore it.
+	UndecidedCommit *QuorumCertificate
 
 	// SealReservedView/SealReservedHash reserve, on profile 1, the view of
 	// the last block this leader sealed and released (pushed or written,
@@ -190,7 +196,7 @@ func saveConsensusStateChecked(tx kv.RwTx, state *ConsensusState, check committe
 // certificate that does not verify (one recorded unverified by an older
 // binary, or a damaged record), so it is neither restored nor written back.
 // Every other field is left as it is. No record: nothing to do.
-func DropEntryCertificates(tx kv.RwTx, tc, jc, qc bool) error {
+func DropEntryCertificates(tx kv.RwTx, tc, jc, qc, undecided bool) error {
 	st, err := LoadConsensusState(tx)
 	if err != nil || st == nil {
 		return err
@@ -203,6 +209,9 @@ func DropEntryCertificates(tx kv.RwTx, tc, jc, qc bool) error {
 	}
 	if qc {
 		st.EntryQC = nil
+	}
+	if undecided {
+		st.UndecidedCommit = nil
 	}
 	return writeConsensusState(tx, st)
 }
@@ -246,7 +255,7 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc + qcLen(4)
 	// + qc. A decoder ignores whatever follows the last field it knows (a
 	// reader that knows only entry_tc and entry_jc skips entry_qc).
-	var tcBytes, jcBytes, qcBytes []byte
+	var tcBytes, jcBytes, qcBytes, undecidedBytes []byte
 	if state.EntryTC != nil {
 		if tcBytes, err = encodeTC(state.EntryTC); err != nil {
 			return fmt.Errorf("encode entry_tc: %w", err)
@@ -262,12 +271,19 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			return fmt.Errorf("encode entry_qc: %w", err)
 		}
 	}
+	if state.UndecidedCommit != nil {
+		if undecidedBytes, err = encodeQC(state.UndecidedCommit); err != nil {
+			return fmt.Errorf("encode undecided_commit: %w", err)
+		}
+	}
 	// The seal reservation follows entry_qc, so a record carrying one
 	// writes the entry section and the entry_qc length (possibly zero) too.
-	// The AM50 marks follow the seal reservation slot (possibly empty).
+	// The AM50 marks follow the seal reservation slot (possibly empty), and
+	// the undecided commit follows the marks slot (possibly empty).
 	reserved := state.SealReservedView != 0
 	marks := encodeRestoreMarks(state)
-	writeSeal := reserved || marks != nil
+	writeMarks := marks != nil || undecidedBytes != nil
+	writeSeal := reserved || writeMarks
 	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil || writeSeal
 	writeQC := qcBytes != nil || writeSeal
 	size := consensusStateHeaderV2 + 4 + len(lockedQCBytes) + 4 + len(committedQCBytes) + 8 + 9
@@ -282,8 +298,11 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 		if reserved {
 			size += sealReservationLen
 		}
-		if marks != nil {
+		if writeMarks {
 			size += 4 + len(marks)
+		}
+		if undecidedBytes != nil {
+			size += 4 + len(undecidedBytes)
 		}
 	}
 	buf := make([]byte, size)
@@ -337,10 +356,15 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			binary.LittleEndian.PutUint32(buf[pos:], 0)
 			pos += 4
 		}
-		if marks != nil {
+		if writeMarks {
 			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(marks)))
 			pos += 4
-			copy(buf[pos:], marks)
+			pos += copy(buf[pos:], marks)
+		}
+		if undecidedBytes != nil {
+			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(undecidedBytes)))
+			pos += 4
+			copy(buf[pos:], undecidedBytes)
 		}
 	}
 
@@ -450,6 +474,12 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	}
 	if err := mergeLockedQC(&merged.LockedQC, &merged.LastCommittedQC, state, prev, check); err != nil {
 		return nil, err
+	}
+	if prev.UndecidedCommit != nil && (merged.UndecidedCommit == nil || prev.UndecidedCommit.View > merged.UndecidedCommit.View) {
+		merged.UndecidedCommit = prev.UndecidedCommit
+	}
+	if merged.UndecidedCommit != nil && merged.UndecidedCommit.View <= merged.LastCommittedQC.View {
+		merged.UndecidedCommit = nil // decided, or passed by a decided one
 	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
 	// record keeps, from either side. A stale write therefore never drops
@@ -868,12 +898,23 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 				// Optional AM50 marks, after the seal reservation; bytes
 				// after them are a later version's fields, ignored as above.
 				if afterSeal < len(val) {
-					marks, _, err := readLenPrefixed(val, afterSeal, "restore_marks")
+					marks, afterMarks, err := readLenPrefixed(val, afterSeal, "restore_marks")
 					if err != nil {
 						return nil, err
 					}
 					if err := decodeRestoreMarks(st, marks); err != nil {
 						return nil, err
+					}
+					if afterMarks < len(val) {
+						b, _, err := readLenPrefixed(val, afterMarks, "undecided_commit")
+						if err != nil {
+							return nil, err
+						}
+						if len(b) > 0 {
+							if st.UndecidedCommit, err = decodeQC(b); err != nil {
+								return nil, fmt.Errorf("decode undecided_commit: %w", err)
+							}
+						}
 					}
 				}
 			}

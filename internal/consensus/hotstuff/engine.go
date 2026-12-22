@@ -523,9 +523,13 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		}
 		// An undecided committed QC is kept out of LastCommittedQC, but the
 		// view it entered still needs its certificate in the record.
-		if qc := e.roundState.LastCommittedQC(); e.commitUndecided(qc) && (state.EntryQC == nil || qc.View > state.EntryQC.View) {
+		if qc := e.roundState.LastCommittedQC(); e.commitUndecided(qc) {
 			c := qc.Clone()
-			state.EntryQC = &c
+			state.UndecidedCommit = &c
+			if state.EntryQC == nil || qc.View > state.EntryQC.View {
+				entry := qc.Clone()
+				state.EntryQC = &entry
+			}
 		}
 	}
 	if e.captureVoteEpoch {
@@ -1665,17 +1669,19 @@ func (e *ConsensusEngine) verifyEntryJCLocked(jc *JoinCertificate) error {
 }
 
 // EntryCertificateFailures reports which entry certificates of st do not
-// verify (the checks of RestoreEntryCertificates and RestoreEntryQC).
-func (e *ConsensusEngine) EntryCertificateFailures(st *ConsensusState) (tc, jc, qc bool) {
+// verify (the checks of RestoreEntryCertificates, RestoreEntryQC and
+// restoreUndecidedCommit).
+func (e *ConsensusEngine) EntryCertificateFailures(st *ConsensusState) (tc, jc, qc, undecided bool) {
 	if st == nil {
-		return false, false, false
+		return false, false, false, false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	tc = st.EntryTC != nil && e.verifyEntryTCLocked(st.EntryTC) != nil
 	jc = st.EntryJC != nil && e.verifyEntryJCLocked(st.EntryJC) != nil
 	qc = st.EntryQC != nil && e.verifyEmbeddedQC(st.EntryQC) != nil
-	return tc, jc, qc
+	undecided = st.UndecidedCommit != nil && !e.verifiedCommitQC(st.UndecidedCommit)
+	return tc, jc, qc, undecided
 }
 
 // RestoreEntryQC reinstates the journalled entry QC (V14-1) as the entry

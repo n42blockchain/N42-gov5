@@ -197,7 +197,7 @@ func TestAM48PinFixtureLoad(t *testing.T) {
 			if err := e.verifyQCAnyDomainWithSet(&st.LockedQC, vs); err != nil {
 				t.Fatalf("LockedQC %d does not verify: %v", st.LockedQC.View, err)
 			}
-			if ftc, fjc, fqc := e.EntryCertificateFailures(st); ftc || fjc || fqc {
+			if ftc, fjc, fqc, fuc := e.EntryCertificateFailures(st); ftc || fjc || fqc || fuc {
 				t.Fatalf("entry certificates fail to verify: tc %v jc %v qc %v", ftc, fjc, fqc)
 			}
 			// Negative control: the same QC bound to another block must not verify.
