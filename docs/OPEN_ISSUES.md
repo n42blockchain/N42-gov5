@@ -1761,3 +1761,22 @@ miner, etherbase, datadir, keystore, chain or profile flag
 Effect of 1 and 2: a validator without its static peers or member gate
 (liveness and exposure, not signing). Until fixed, start validators without
 `--config`, as the chain-94 launchers do.
+
+## A leader's own block is not validated a second time (2026-12-22)
+
+A follower votes in Round 1 only after its own execution of the block and in
+Round 2 only after the durable import. A leader relies on the execution of its
+own build plus the durable write: the write comes before the proposal, and its
+commit vote waits for the write (`commitVoteAttested`). If the builder makes a
+block that its own importer would refuse, the leader still votes for it, and
+the followers refuse it. The effect is a lost view, not a wrong commit, as
+long as fewer than a quorum run the same builder. Accepted for the cutover;
+an import-path check of the own block is the possible fix.
+
+## After a restart, no vote for a kept block that is still applied (2026-12-22)
+
+`executedBlocks` is in memory. A block applied before a crash gets no new
+executed notice, so this member stays silent on it for as long as the leader
+re-proposes it, not for one view only as the comment at `p1Round1Executed`
+says. A stall at one height with several restarted members can last until
+another leader proposes a new block. Liveness only.
