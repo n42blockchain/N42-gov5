@@ -25,6 +25,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -2468,9 +2469,7 @@ func (s *Service) reportPersistedStateDivergence(state *ConsensusState) persiste
 			"the last committed QC names a block that is not canonical locally. Consensus will "+
 			"resume locked on a branch this node never applied, block production will fail with "+
 			"'would revert committed block', and the node will stop producing until this is "+
-			"resolved. Operator action: stop the node and clear the persisted consensus state "+
-			"with `go run ./cmd/hotstuff-reset -datadir <datadir>/chaindata -apply` "+
-			"(chain data is untouched; consensus restarts from the applied head).",
+			"resolved. "+consensus.ForkedMemberAction,
 			"committedQCBlock", hash, "committedQCView", state.LastCommittedQC.View,
 			"heightOfThatBlock", number, "canonicalAtThatHeight", canonical,
 			"localHead", canonHeight, "lockedQCBlock", state.LockedQC.BlockHash,
