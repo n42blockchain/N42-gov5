@@ -378,6 +378,16 @@ func TestFloorEntryNoJournalStart(t *testing.T) {
 	if _, err := start(db); !errors.Is(err, ErrFloorEntryGap) {
 		t.Fatalf("CP1 start near E: %v, want ErrFloorEntryGap", err)
 	}
+	// The record of one start without a floor (abstaining): refused, and the
+	// record keeps its view and its mark.
+	db = memdb.NewTestDB(t)
+	saveState(t, db, &ConsensusState{View: 30, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true})
+	if e, err := start(db); !errors.Is(err, ErrFloorEntryNoJournal) || e.CurrentView() >= 1008 {
+		t.Fatalf("abstaining record: view %d err %v, want ErrFloorEntryNoJournal", e.CurrentView(), err)
+	}
+	if st := am43Load(t, &Service{db: db}); st.View != 30 || !st.VoteFloorPending || st.VoteFloor != 0 {
+		t.Fatalf("record after the refusal: view %d floor %d pending %v", st.View, st.VoteFloor, st.VoteFloorPending)
+	}
 	// With a record (the source copy): enters.
 	db = memdb.NewTestDB(t)
 	feSeed(t, db, 30)
