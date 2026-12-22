@@ -335,7 +335,49 @@ func (n *API) SetRPCMaxFilters(max int) { n.rpcMaxFilters = max }
 func (n *API) Database() kv.RwDB              { return n.db }
 func (n *API) Engine() consensus.Engine       { return n.engine }
 func (n *API) BlockChain() common.IBlockChain { return n.bc }
+
+// overlayHeader finds a header in the engine overlay (blocks not yet stored).
+func (n *API) overlayHeader(hash types.Hash) *block.Header {
+	if n.engineOverlay == nil {
+		return nil
+	}
+	if blk := n.engineOverlay.blockByHash(hash); blk != nil {
+		return blockHeader(blk)
+	}
+	return nil
+}
+
+// ancestorHeader finds a header for BLOCKHASH in the engine overlay or in the
+// chain; nil when it is in neither. It can open a read transaction: a caller
+// that holds one uses ancestorHeaderIn.
+func (n *API) ancestorHeader(hash types.Hash, number uint64) *block.Header {
+	if h := n.overlayHeader(hash); h != nil {
+		return h
+	}
+	if n.bc == nil {
+		return nil
+	}
+	h, _ := n.bc.GetHeader(hash, uint256.NewInt(number)).(*block.Header)
+	return h
+}
+
+// ancestorHeaderIn is ancestorHeader through the caller's own read transaction.
+// Read transactions are limited: calls that each held one while they waited
+// for a second could block each other for good.
+func (n *API) ancestorHeaderIn(tx kv.Tx) func(types.Hash, uint64) *block.Header {
+	return func(hash types.Hash, number uint64) *block.Header {
+		if h := n.overlayHeader(hash); h != nil {
+			return h
+		}
+		return rawdb.ReadHeader(tx, hash, number)
+	}
+}
+
 func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.IntraBlockState, header block.IHeader, vmConfig *vm2.Config) (*vm2.EVM, func() error, error) {
+	return n.newEvm(msg, ibs, header, vmConfig, n.ancestorHeader)
+}
+
+func (n *API) newEvm(msg internal.Message, ibs evmtypes.IntraBlockState, header block.IHeader, vmConfig *vm2.Config, getHeader func(types.Hash, uint64) *block.Header) (*vm2.EVM, func() error, error) {
 	vmError := func() error { return nil }
 	if vmConfig == nil {
 		vmConfig = &vm2.Config{}
@@ -347,7 +389,7 @@ func (n *API) GetEvm(ctx context.Context, msg internal.Message, ibs evmtypes.Int
 	}
 
 	txContext := internal.NewEVMTxContext(msg)
-	context := internal.NewEVMBlockContext(concreteHeader, internal.GetHashFn(concreteHeader, nil), n.engine, n.GetChainConfig(), nil)
+	context := internal.NewCheckedEVMBlockContext(concreteHeader, getHeader, n.engine, n.GetChainConfig())
 
 	return vm2.NewEVM(context, txContext, ibs, n.GetChainConfig(), *vmConfig), vmError, nil
 }
@@ -745,7 +787,7 @@ func (n *API) doWeb3Call(ctx context.Context, tx kv.Tx, to types.Address, callda
 		calldata, nil, false, true)
 
 	vmCfg := vm2.Config{NoBaseFee: true}
-	blockCtx := internal.NewEVMBlockContext(concreteHeader, internal.GetHashFn(concreteHeader, nil), n.engine, n.chainConfig, nil)
+	blockCtx := internal.NewCheckedEVMBlockContext(concreteHeader, n.ancestorHeaderIn(tx), n.engine, n.chainConfig)
 	txCtx := internal.NewEVMTxContext(msg)
 	evm := vm2.NewEVM(blockCtx, txCtx, ibs, n.chainConfig, vmCfg)
 
@@ -1151,7 +1193,7 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 		return nil, err
 	}
 
-	evm, vmError, err := api.GetEvm(ctx, msg, ibs, header, &vm2.Config{NoBaseFee: true})
+	evm, vmError, err := api.newEvm(msg, ibs, header, &vm2.Config{NoBaseFee: true}, api.ancestorHeaderIn(tx))
 	if err != nil {
 		return nil, err
 	}

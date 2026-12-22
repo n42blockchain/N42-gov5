@@ -107,6 +107,16 @@ func NewEVMBlockContext(header *block.Header, blockHashFunc func(n uint64) types
 	}
 }
 
+// NewCheckedEVMBlockContext is NewEVMBlockContext for a caller that executes
+// single messages through ApplyMessage: a message that asks for an unknown
+// ancestor hash fails with ErrAncestorHashUnknown.
+func NewCheckedEVMBlockContext(header *block.Header, getHeader func(hash types.Hash, number uint64) *block.Header, engine consensus.Engine, chainCfg *params.ChainConfig) evmtypes.BlockContext {
+	hashes := NewBlockHashes(header, getHeader)
+	ctx := NewEVMBlockContext(header, hashes.Get, engine, chainCfg, nil)
+	ctx.HashErr = hashes.Err
+	return ctx
+}
+
 // NewEVMTxContext creates a new transaction context for a single transaction.
 func NewEVMTxContext(msg Message) evmtypes.TxContext {
 	var gasPrice *uint256.Int
