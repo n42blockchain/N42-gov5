@@ -878,6 +878,7 @@ func (s *Service) Start() error {
 		return fmt.Errorf("hotstuff: consensus engine not initialized, call InitEngine first")
 	}
 	s.engine.Engine().SetRestoreFailureSink(s.restoreFailureSink)
+	s.restoreSafetyHalt(s.engine.DataDir())
 	if err := s.openVoteStore(); err != nil {
 		return err
 	}
@@ -3397,6 +3398,11 @@ type TopicPeerCounter interface {
 // nothing): the view timer announces the view, and R3(a) opens at once.
 // Nothing is done once the node has left its start view.
 func (s *Service) startAnnounceStartView() {
+	// A halted node announces nothing: the re-push of a held block does not
+	// pass haltDropsOutput.
+	if s.safetyHalted.Load() {
+		return
+	}
 	ce := s.consensusEngine()
 	if ce == nil || !s.journalStart || s.viewCertArmAtStart || s.p2p == nil {
 		return
