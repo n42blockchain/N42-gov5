@@ -249,7 +249,7 @@ func TestProfile1BuildAheadInsideATenureIsVoted(t *testing.T) {
 		e.mu.Unlock()
 	}
 	if f.hs.SealedBlockRefused(ahead) || f.hs.ReproposalSuperseded(ahead) {
-		t.Fatalf("the leader cannot use its own block built ahead (header view %d)", headerView)
+		t.Errorf("the leader cannot use its own block built ahead (header view %d)", headerView)
 	}
 	drainOutputs(ch)
 	if err := p1Deliver(follower, MsgProposal, p1Proposal(setup, p1TestIdentity, v+1, child, qc, 0)); err != nil {

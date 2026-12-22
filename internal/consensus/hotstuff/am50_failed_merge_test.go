@@ -312,3 +312,33 @@ func TestAM50StoreDivergenceOnAFailedCommitIsReported(t *testing.T) {
 		t.Fatal("a higher-view replacement was reported as a same-view divergence")
 	}
 }
+
+// A committed QC that failed its check decides nothing: it must not clear an
+// undecided commit below it, whichever record holds which. A good one does.
+func TestAM50FailedCommitKeepsTheUndecidedOne(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	c := *buildPaperTestCommitQC(t, setup, 10, types.Hash{0xC1})
+	u := buildPaperTestCommitQC(t, setup, 6, types.Hash{0xC2})
+	undecided := &ConsensusState{View: 11, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), UndecidedCommit: u}
+	failed := am50FailedRecord(c)
+	good := &ConsensusState{View: 11, LockedQC: c, LastCommittedQC: c}
+	for _, tc := range []struct {
+		name        string
+		state, prev *ConsensusState
+		kept        bool
+	}{
+		{"failed on disk", undecided, failed, true},
+		{"failed in the snapshot", failed, undecided, true},
+		{"good on disk", undecided, good, false},
+		{"good in the snapshot", good, undecided, false},
+	} {
+		m, err := mergeConsensusStates(tc.state, tc.prev)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if kept := m.UndecidedCommit != nil; kept != tc.kept {
+			t.Errorf("%s: undecided commit kept %v, want %v (committed %d, failed mark %d)",
+				tc.name, kept, tc.kept, m.LastCommittedQC.View, m.FailedCommitView)
+		}
+	}
+}

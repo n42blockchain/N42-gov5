@@ -12,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -217,6 +218,62 @@ func TestProfile1SpecPoolStale(t *testing.T) {
 	} {
 		if got := profile1SpecPoolStale(c.parked, uint64(start.UnixMilli())); got != c.want {
 			t.Errorf("parked %v: stale %v, want %v", c.parked, got, c.want)
+		}
+	}
+}
+
+// refusingEngine answers SealedBlockRefused itself.
+type refusingEngine struct {
+	consensus.Engine
+	refuse bool
+}
+
+func (e refusingEngine) SealedBlockRefused(block.IHeader) bool { return e.refuse }
+
+// A parked block names the view it was built for. When the engine refuses that
+// view the miner builds again; otherwise it hands the parked block over.
+func TestSpeculativeHitProfile1RebuildsRefusedView(t *testing.T) {
+	const iv = uint64(1)
+	for _, refuse := range []bool{false, true} {
+		for attempt := 0; ; attempt++ {
+			f := leadNewQMDBFixture(t)
+			parent := f.Chain.CurrentBlock()
+			g := f.Chain.GetHeaderByNumber(uint256.NewInt(0)).(*block.Header).Time
+			w := leadWorker(t, f, &mnTStubTxsPool{})
+			w.engine = refusingEngine{w.engine, refuse}
+			cfg := *w.chainConfig
+			cfg.N42Profile = params.N42Profile1
+			w.chainConfig = &cfg
+			w.minerConf.BlockIntervalMs = iv * 1000
+
+			now := time.Now()
+			slot := params.Profile1SlotTime(g, iv, parent.Time(), now)
+			if err := w.commitWork(new(atomic.Int32), false, int64(slot), parent.Hash(), true, now); err != nil {
+				t.Fatalf("speculative build: %v", err)
+			}
+			w.specMu.Lock()
+			parked := w.specTask
+			w.specMu.Unlock()
+			if parked == nil {
+				t.Fatal("speculative build was not parked")
+			}
+			parked.createdAt = time.Unix(int64(slot), 0) // fresh for its slot
+			if err := w.commitWork(nil, false, time.Now().Unix(), parent.Hash(), false, time.Now()); err != nil {
+				t.Fatalf("slot-start build: %v", err)
+			}
+			var tk *task
+			select {
+			case tk = <-w.taskCh:
+			default:
+				t.Fatal("commitWork did not send a task")
+			}
+			if tk.block.Time() != slot && attempt < 3 {
+				continue // a second boundary fell in between
+			}
+			if handed := tk.block == parked.block; handed == refuse {
+				t.Fatalf("refused %v: parked block handed over %v", refuse, handed)
+			}
+			break
 		}
 	}
 }
