@@ -2208,6 +2208,20 @@ func (n *Node) Start() error {
 		// commits, a block that conflicts with what this node has committed,
 		// whatever its (possibly reset) round state says.
 		hs.SetCommittedChain(hotstuff.NewDBCommittedChain(n.ctx, n.db))
+		if realBC, ok := n.blockChain.(*internal.BlockChain); ok && block.LagMode() {
+			// Perf-only (params.CheckPerfOnlyEnv refuses N42_DEFERRED_DEPTH and
+			// N42_FRAME_BLOCKS on production chains). Blocks held but not
+			// executed yet are not refetched or reported as unexecuted commits.
+			svc.SetAvailabilityProbe(realBC.HasAvailableBlock)
+			if internal.FrameBlocksEnabled() {
+				// Deferred depth k > 1 with frame blocks: the leader builds
+				// without executing and may propose height N once it has
+				// executed N-k.
+				svc.SetLagGate(realBC.LagReady)
+				log.Warn("Deferred execution depth above 1 (bench rule; every node must run the same N42_DEFERRED_DEPTH, N42_DEFERRED_DEPTH_PREV and N42_DEFERRED_DEPTH_FROM)",
+					"depth", block.DeferredDepth(), "prev", block.DeferredDepthPrev(), "from", block.DeferredDepthFrom(), "voteOnAvailability", block.VoteOnAvailability())
+			}
+		}
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
 			// registration error) leaves the node unable to vote or propose,
@@ -2234,7 +2248,10 @@ func (n *Node) Start() error {
 			// applied blocks drops their import marks, so a re-proposal of
 			// one waits for a new durable import (AM35, profile 1).
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
+			// P2a (perf-only, deferred depth above 1): the lag executor's
+			// results and imports resume a waiting leader view.
 			realBC.SetLagImportedHook(svc.NotifyBlockImported)
+			realBC.SetLagResultHook(svc.NotifyLagResultReady)
 			if err := realBC.StartE1Server(n.ctx); err != nil {
 				log.Error("E=1 result server not started", "err", err)
 			}

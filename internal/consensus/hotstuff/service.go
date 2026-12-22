@@ -480,6 +480,10 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		return
 	}
 	dBehind = time.Since(tGate)
+	if s.lagGate != nil {
+		s.lagGateTrigger(view, parentHash, logGates)
+		return
+	}
 	tC := time.Now()
 	if s.committedParentBlocked(parentHash) {
 		dCommitted = time.Since(tC)
@@ -502,6 +506,11 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 	}
 	dApplied = time.Since(tA)
 	logGates("trigger")
+	s.handToProducer(view, parentHash)
+}
+
+// handToProducer hands a leader build that passed every gate to the producer.
+func (s *Service) handToProducer(view ViewNumber, parentHash types.Hash) {
 	s.pendingProduction = nil
 	if lt := s.lastTrigger; lt == nil || lt.view != view || lt.parent != parentHash {
 		s.lastTrigger = &productionRequest{view: view, parent: parentHash}
@@ -736,7 +745,16 @@ type Service struct {
 	deferredProduce struct {
 		view   ViewNumber
 		parent types.Hash
+		// waitFor, lagParked (P2a lag gate): the block whose execution the
+		// view waits for, N-k for height N; unset without the lag gate.
+		waitFor   types.Hash
+		lagParked bool
 	}
+	// lagGate (P2a, lag_gate.go): the leader gate under deferred depth
+	// k > 1; nil keeps the committed-parent and applied-parent gates.
+	lagGate func(parent types.Hash) (bool, types.Hash, error)
+	// availableProbe (P2a) reports blocks held here but not executed yet.
+	availableProbe func(types.Hash) bool
 
 	// A CommitQC may arrive before this node executes the committed block. Keep
 	// the consecutive failed execution observations so a leader does not extend
@@ -1053,7 +1071,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// push was dropped), fetch it by hash so we can import and vote. Without
 		// this, a single dropped push stalls the view to the full timeout and the
 		// chain head never advances. FetchBlockByHash is a no-op if we have it.
-		if s.blockFetcher != nil {
+		if s.blockFetcher != nil && !s.availableHere(output.Hash) {
 			s.blockFetcher.FetchBlockByHash(output.Hash)
 		}
 	case OutputRebuild:
@@ -1089,16 +1107,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// second and third fsync for the block), so they belong in the
 		// block-write cost picture alongside "blockwrite phases".
 		tObserve := time.Now()
-		applied, _, number := s.observeCommittedExecution(output.Hash, true)
-		updateMetricsCommittedNumber(number)
-		// The committed hash is an anchor for the sync importer (S1): a
-		// held, unexecuted catch-up tail below it may now be executed.
-		if a, ok := s.blockFetcher.(interface{ NoteCommitAnchor(types.Hash, uint64) }); ok {
-			a.NoteCommitAnchor(output.Hash, number)
-		}
-		if !applied {
-			s.requestCommittedCatchUp(output.Hash, number)
-		}
+		s.observeCommitted(output.Hash)
 		dObserve := time.Since(tObserve)
 		var dCanon, dPersist time.Duration
 		// Make the committed block the canonical head so every node's chain follows
@@ -2626,6 +2635,11 @@ func (s *Service) NotifyBlockRejected(hash types.Hash) {
 // are includable), so the engine may vote for it as soon as the parent is
 // imported.
 func (s *Service) NotifyBlockChecked(hash types.Hash, parent types.Hash) {
+	if s.lagGate != nil {
+		// A lag-gated view waiting for its parent's header (not held yet)
+		// can go on once the parent is checked available.
+		s.resumeDeferredProduction(hash, "availability")
+	}
 	if ce := s.engine.Engine(); ce != nil {
 		if err := ce.ProcessEvent(ConsensusEvent{Type: EventBlockChecked, Hash: hash, ParentHash: parent}); err != nil {
 			log.Debug("hotstuff: EventBlockChecked processing failed", "hash", hash, "err", err)
@@ -2684,22 +2698,12 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 	if retryCommit {
 		delete(s.pendingCommits, hash)
 	}
-	retryProduce := s.deferredProduce.parent == hash && hash != (types.Hash{})
-	deferredView := s.deferredProduce.view
-	if retryProduce {
-		s.deferredProduce.parent = types.Hash{}
-	}
 	s.pendingMu.Unlock()
 
-	// The block a deferred leader view was waiting to extend has just been
+	// The block a deferred leader view was waiting for (the parent to extend,
+	// or under the lag gate the block it must have executed) has just been
 	// applied locally: re-run the gate, if this node still leads that view.
-	if retryProduce && s.engine != nil {
-		eng := s.engine.Engine()
-		if eng != nil && eng.IsCurrentLeader() && eng.CurrentView() == deferredView {
-			log.Info("hotstuff: deferred production resumed after the parent applied", "view", uint64(deferredView), "parent", hash.Hex()[:12])
-			go s.triggerBlockProduction(deferredView, hash)
-		}
-	}
+	s.resumeDeferredProduction(hash, "import")
 
 	// A commit that was deferred because this block hadn't arrived: finish it
 	// now, so the canonical marker and head advance on every node, not just the
