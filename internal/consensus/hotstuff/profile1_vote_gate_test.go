@@ -180,6 +180,45 @@ func TestProfile1GenesisJustifyRequiresTheGenesisParent(t *testing.T) {
 	}
 }
 
+// A view-0 justify is exempt from the signature check, so it must be the
+// genesis QC: naming any block, genesis included, or any signer, it is
+// refused before a vote, although the block extends the named one and passed
+// the deferred check. So is one with signature bytes: no client sends them.
+func TestProfile1ViewZeroJustifyMustBeTheGenesisQC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	genesis, other := p1TestIdentity.GenesisHash, types.Hash{0xA7}
+	placeholder := GenesisQC()
+	placeholder.AggregateSignature = setup.keys[0].Sign([]byte("genesis")).Marshal()
+	for i, c := range []struct {
+		name    string
+		justify QuorumCertificate
+		parent  types.Hash
+		votes   int
+	}{
+		{"the genesis QC", GenesisQC(), genesis, 1},
+		{"the genesis QC with signature bytes", placeholder, genesis, 0},
+		{"unsigned, naming the block's parent", QuorumCertificate{BlockHash: other}, other, 0},
+		{"unsigned, naming the genesis block", QuorumCertificate{BlockHash: genesis}, genesis, 0},
+		{"no block, an empty-handed bitmap", QuorumCertificate{Signers: make([]bool, 4)}, genesis, 0},
+		{"no block but signers", QuorumCertificate{Signers: []bool{true, true, true, false}}, genesis, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			block := types.Hash{0xD0, byte(i)}
+			e, ch := newP1Engine(t, setup, 0)
+			p1Event(t, e, EventBlockImported, c.parent, types.Hash{})
+			err := p1Deliver(e, MsgProposal, p1Proposal(setup, p1TestIdentity, 1, block, c.justify, 1))
+			if (err == nil) != (c.votes == 1) {
+				t.Errorf("proposal: %v", err)
+			}
+			p1Executed(t, e, block, c.parent)
+			p1Event(t, e, EventBlockChecked, block, c.parent)
+			if n := p1Votes(ch, MsgVote); n != c.votes {
+				t.Errorf("%d votes, want %d", n, c.votes)
+			}
+		})
+	}
+}
+
 // A block that fails the deferred check never receives a Round-1 vote, even
 // once it and its parent are imported.
 func TestProfile1RefusedBlockGetsNoPrepareVote(t *testing.T) {

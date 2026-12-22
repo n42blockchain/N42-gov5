@@ -345,6 +345,18 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 		}
 		return &InvalidQCError{View: p.View, Reason: err.Error()}
 	}
+	// A view-0 justify is exempt from the signature check, so on profile 1 it
+	// must be exactly the genesis QC (zero hash, no signature bytes, no signer
+	// bitmap), whose block must extend genesis (profile1ExtendsGenesis);
+	// anything else would name a parent that no certificate vouches for. The
+	// Rust clients keep a placeholder signature in memory only and send the
+	// same empty form.
+	if qc := &p.JustifyQC; e.profile1() && qc.View == 0 && !isCanonicalGenesisQC(qc) {
+		metricProposalRefused("justify_view0_not_genesis").Inc()
+		log.Debug("proposal REFUSED, view-0 justify is not the genesis QC",
+			"view", p.View, "justifyBlock", qc.BlockHash, "proposer", p.Proposer, "blockHash", p.BlockHash)
+		return &InvalidQCError{View: p.View, Reason: "view-0 justify is not the genesis QC"}
+	}
 	return nil
 }
 
