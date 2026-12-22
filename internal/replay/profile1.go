@@ -228,11 +228,17 @@ func (s *P1Sealer) Commit(h *block.Header, exec rawdb.ExecutedResult) *hotstuff.
 // ContinuationState is the consensus state a live validator of the target
 // chain resumes from after the replayed head: locked on and committed at the
 // head's CommitQC, next view head+1 (the head's view is its number).
+//
+// It says nothing about what a validator key signed on the live chain, so it
+// must not pass for that key's vote journal: a member rebuilt from replay
+// output abstains until it is given a vote floor (AM43).
 func ContinuationState(headQC *hotstuff.QuorumCertificate) *hotstuff.ConsensusState {
 	return &hotstuff.ConsensusState{
 		View:            headQC.View + 1,
 		LockedQC:        *headQC,
 		LastCommittedQC: *headQC,
+
+		VoteFloorPending: true,
 	}
 }
 

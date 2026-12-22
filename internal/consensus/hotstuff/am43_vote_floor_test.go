@@ -271,3 +271,32 @@ func TestAM43AbstainsWithoutFlag(t *testing.T) {
 		t.Fatalf("after restart without the flag: floor %d pending %v, want 50", floor, pending)
 	}
 }
+
+// The record a replay writes (lock, committed QC, abstention pending) is no
+// vote journal: a member rebuilt from it abstains, also after a restart,
+// until an operator floor ends that for good.
+func TestAM43ReplayRecordAbstainsUntilFloor(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	const h, floor ViewNumber = 100, 103
+	base, _ := newTestServiceWithDB(t, setup)
+	qc := *buildPaperTestCommitQC(t, setup, h, types.Hash{0xAE})
+	restartSaveJournal(t, base, &ConsensusState{View: h + 1, LockedQC: qc, LastCommittedQC: qc, VoteFloorPending: true})
+	for i := 0; i < 2; i++ {
+		e, out := am43Start(t, setup, base, -1)
+		if _, pending := e.VoteFloor(); !pending {
+			t.Fatalf("start %d without a floor does not abstain", i)
+		}
+		if am43VotesAt(t, e, out, setup, h+5, qc, 0xF1) {
+			t.Fatalf("start %d voted without a floor", i)
+		}
+	}
+	for i, op := range []int64{int64(floor), -1} {
+		e, _ := am43Start(t, setup, base, op)
+		if got, pending := e.VoteFloor(); pending || got != floor {
+			t.Fatalf("start %d: floor %d pending %v, want %d", i, got, pending, floor)
+		}
+	}
+	if st := am43Load(t, base); st.LockedQC.View != h || st.LastCommittedQC.View != h {
+		t.Fatalf("lock or committed QC lost: %+v", st)
+	}
+}

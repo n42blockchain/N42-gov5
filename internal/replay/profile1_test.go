@@ -174,6 +174,9 @@ func TestP1SealedChainPassesFollowerChecks(t *testing.T) {
 	if st.View != parent.Number.Uint64()+1 || st.LastCommittedQC.BlockHash != parent.Hash() {
 		t.Fatalf("continuation state %+v", st)
 	}
+	if !st.VoteFloorPending || st.VoteFloor != 0 {
+		t.Fatal("the replay's record passes for a validator's vote journal")
+	}
 }
 
 // A header that breaks a profile-1 rule is refused by the auditor: the

@@ -464,6 +464,10 @@ With the marker present, the tool never signs again.
 - A run with source blocks left to replay is refused.
 - `--p1-extend` is refused.
 
+### The replay's consensus record is not a vote journal
+
+The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` sends Timeouts only: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed.
+
 ### Operator rule: keys that signed a tail
 
 The marker protects only the tailed output itself. A key that signed a tail block at view H+1 must NEVER be used:
