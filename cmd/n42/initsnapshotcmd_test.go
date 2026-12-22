@@ -15,6 +15,12 @@ func TestRefuseProfile1ForbiddenEnv(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "N42_PROPOSE_BEFORE_WRITE") {
 		t.Fatalf("forbidden variable not refused: %v", err)
 	}
+	if err := refuseProfile1ForbiddenEnv([]string{"NO_SYNC=true"}); err == nil || !strings.Contains(err.Error(), "NO_SYNC (") {
+		t.Fatalf("NO_SYNC=true not refused: %v", err)
+	}
+	if err := refuseProfile1ForbiddenEnv([]string{"NO_SYNC=false"}); err != nil {
+		t.Fatalf("NO_SYNC=false refused: %v", err)
+	}
 }
 
 func TestRefuseNonEmptyChaindata(t *testing.T) {

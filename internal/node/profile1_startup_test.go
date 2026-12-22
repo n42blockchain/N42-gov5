@@ -164,3 +164,25 @@ func TestParallelEVMCheckLeavesOtherChainsAlone(t *testing.T) {
 		t.Fatal("Profile 1 with parallel_evm accepted")
 	}
 }
+
+func TestProfile1StartupRefusesNoSync(t *testing.T) {
+	cfg, chain := profile1StartupConfig()
+	err := enforceProfile1Startup(nil, cfg, chain, []string{"NO_SYNC=true"})
+	if err == nil {
+		t.Fatal("Profile 1 started with NO_SYNC=true")
+	}
+	for _, want := range []string{"profile-1 chain", "unset: NO_SYNC (", "without fsync", "vote records"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("message lacks %q: %v", want, err)
+		}
+	}
+	if cfg.Miner.GasCeil != 30000000 {
+		t.Fatal("refused start still rewrote the miner config")
+	}
+	for _, environ := range [][]string{nil, {"NO_SYNC=false"}, {"NO_SYNC="}} {
+		cfg, chain = profile1StartupConfig()
+		if err := enforceProfile1Startup(nil, cfg, chain, environ); err != nil {
+			t.Fatalf("%q refused: %v", environ, err)
+		}
+	}
+}
