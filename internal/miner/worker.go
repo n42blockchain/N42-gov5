@@ -1308,6 +1308,24 @@ func (w *worker) unwrittenOwnPostStates(parent types.Hash, bc *internal.BlockCha
 	return nil
 }
 
+// ancestorHeader returns an ancestor's header from the store or, for a chained
+// speculative build that stands on own blocks whose write has not landed, from
+// the own sealed blocks; nil when it is in neither.
+func (w *worker) ancestorHeader(tx kv.Tx, hash types.Hash, number uint64) *block.Header {
+	if h := rawdb.ReadHeader(tx, hash, number); h != nil {
+		return h
+	}
+	own := w.ownSealed(hash)
+	if own == nil {
+		return nil
+	}
+	h, ok := own.Header().(*block.Header)
+	if !ok || h == nil || h.Number == nil || h.Number.Uint64() != number {
+		return nil
+	}
+	return h
+}
+
 func (w *worker) ownSealed(hash types.Hash) block.IBlock {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -2086,7 +2104,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 
 	var headers []*block.Header
 	getHeader := func(hash types.Hash, number uint64) *block.Header {
-		h := rawdb.ReadHeader(tx, hash, number)
+		h := w.ancestorHeader(tx, hash, number)
 		if h != nil {
 			headers = append(headers, h)
 		}
@@ -2460,7 +2478,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 	noop := state.NewNoopWriter()
 	vmConfig := vm2.Config{}
 	coinbase := env.coinbase
-	blockContext := internal.NewEVMBlockContext(header, internal.GetHashFn(header, getHeader), w.engine, w.chainConfig, &coinbase)
+	blockHashes := internal.NewBlockHashes(header, getHeader)
+	defer func() {
+		// A transaction read zero where an ancestor's hash belongs: its
+		// effects would differ from every importer's. The build stops, the
+		// block is never sealed.
+		if herr := blockHashes.Err(); herr != nil {
+			retErr = herr
+		}
+	}()
+	blockContext := internal.NewEVMBlockContext(header, blockHashes.Get, w.engine, w.chainConfig, &coinbase)
 	vmenv := vm2.NewEVM(blockContext, evmtypes.TxContext{}, ibs, w.chainConfig, vmConfig)
 
 	// EIP-7928: when the BAL fork is active, harvest each committed tx's post-value
@@ -2781,7 +2808,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			// recorder, and drop candidates that fail their pre-check.
 			markReadLogDiverged(ibs)
 			tRun := time.Now()
-			included, receipts, usedGas, failed, perr := bc.BuildParallel(header, candidates, ibs, internal.GetHashFn(header, getHeader))
+			included, receipts, usedGas, failed, perr := bc.BuildParallel(header, candidates, ibs, blockHashes.Get)
 			if perr == nil && failed > 0 && w.chainConfig.IsDeferredExecution(header.Time) {
 				// Diagnostic: the pick admitted every candidate by the vote
 				// check; a dropped one must not have broken it.
