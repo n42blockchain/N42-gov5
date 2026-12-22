@@ -48,7 +48,7 @@ import (
 
 func appRun(ctx *cli.Context) error {
 	if len(cfgFile) > 0 {
-		if err := conf.LoadConfigFromFile(cfgFile, &DefaultConfig); err != nil {
+		if err := loadConfigOverFlags(ctx, cfgFile, &DefaultConfig); err != nil {
 			return err
 		}
 	} else {
