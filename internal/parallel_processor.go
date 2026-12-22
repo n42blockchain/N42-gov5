@@ -378,6 +378,8 @@ func (p *StateProcessor) ProcessParallel(b *block.Block, ibs *state.IntraBlockSt
 // path does not reproduce, so the block runs serial (docs/OPEN_ISSUES.md):
 //   - under Glamsterdam the header carries a block gas figure only the serial
 //     path keeps (see ProcessParallel);
+//   - with block access lists only the serial path builds the list and checks
+//     its hash;
 //   - before Cancun it keeps storage and code a SELFDESTRUCT should have
 //     wiped when a later transaction of the block funds the destroyed
 //     account again;
@@ -389,7 +391,13 @@ func parallelRulesUnsupported(cfg *params.ChainConfig, h *block.Header) bool {
 	if h.Number != nil {
 		num = h.Number.Uint64()
 	}
-	return cfg.IsGlamsterdam(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+	return cfg.IsGlamsterdam(h.Time) || cfg.IsBAL(h.Time) || !cfg.IsCancunAt(num, h.Time) || !cfg.IsStorageNetChange(h.Time)
+}
+
+// ParallelFillSupported reports whether BuildParallel can run a block built on
+// h, so the builder need not pick candidates for a run that will be refused.
+func (bc *BlockChain) ParallelFillSupported(h *block.Header) bool {
+	return !parallelRulesUnsupported(bc.chainConfig, h)
 }
 
 // ParallelApplicable reports whether ProcessParallel runs b on Block-STM
@@ -818,6 +826,9 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 	if postLayers == nil {
 		postLayers, _ = state.PostStateLayers(ibs.GetStateReader())
 	}
+	// workerLayers is what the workers read above the store: postLayers under
+	// this block's start, set once the system calls below have run.
+	var workerLayers []*state.PostState
 	var executor *parallel.Executor
 	// Each transaction's message and hash, built on the executor's parallel
 	// affinity-key pass: walking the transactions in index order there
@@ -883,7 +894,7 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 		if workerID >= 0 && workerID < len(wkTree) {
 			timing = &wkTree[workerID]
 		}
-		base := p.parallelBaseReaderTimed(tx, useQMDB, ahead, mode, postLayers, basePF, timing)
+		base := p.parallelBaseReaderTimed(tx, useQMDB, ahead, mode, workerLayers, basePF, timing)
 		wc := &workerCtx{tx: tx, base: base, observed: make(map[types.Address]struct{}, 8)}
 		wc.reader = parallel.NewParallelStateReader(base, executor.MVS(), nil, 0)
 		// One base-read cache for the whole block, shared by every worker: the
@@ -1098,13 +1109,13 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 			}
 		}
 	}
-	// An early snapshot answers the block-start writes from this capture
-	// (the state holds nothing else yet).
-	var earlyStart *state.PostState
+	// The block-start system calls (EIP-4788, EIP-2935) wrote into ibs only,
+	// and a transaction may read what they stored: the workers read this
+	// capture first. An early snapshot answers the block-start writes from it
+	// too (the state holds nothing else yet).
+	earlyStart := state.CapturePostState(ibs)
+	workerLayers = append([]*state.PostState{earlyStart}, postLayers...)
 	earlyOffer := ahead && !lenient && claim != nil && claim.early != nil
-	if earlyOffer {
-		earlyStart = state.CapturePostState(ibs)
-	}
 	// Run parallel execution with wave-based validation. The tree's reader
 	// lock is held once for the whole run (the workers' lookups skip it);
 	// nothing in the run takes the writer side -- the owner is this
@@ -1345,6 +1356,26 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 	// The final writes are known: the early snapshot may publish them now.
 	earlyOwned = earlyOffer && failed == 0 && claim.early(executor.MVS(), numTxs, earlyStart, executor.Release)
 
+	// The serial path takes every transaction's gas limit out of one block
+	// pool and returns what it did not use, so a transaction whose limit
+	// exceeds the rest fails the block. Under deferred execution the check
+	// before the vote bounds the declared gas of the whole block instead
+	// (CheckDeferredBlock), so there is nothing left to find here.
+	if !lenient && !p.config.IsDeferredExecution(concreteHeader.Time) {
+		left := concreteHeader.GasLimit
+		for i := range txs {
+			if skipped != nil && skipped[i] {
+				continue
+			}
+			if used := txResults[i].gasUsed; txs[i].Gas() > left || used > left {
+				return nil, fmt.Errorf("could not apply tx %d from block %d [%v]: %w",
+					i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), ErrGasLimitReached)
+			} else {
+				left -= used
+			}
+		}
+	}
+
 	// Collect receipts and logs, fixing cumulative gas.
 	usedGas := uint64(0)
 	var receipts block.Receipts
@@ -1521,8 +1552,28 @@ func (p *StateProcessor) runParallelMode(concreteHeader *block.Header, blockHash
 			u256.SatAdd(t, t, &f.amount)
 		}
 	}
+	emptyTouched := false
 	for _, r := range order {
+		// A zero total on a recipient that does not exist must not create
+		// it: serial's per-transaction touch of an absent, empty recipient
+		// is removed by FinalizeTx, but a block-end credit is not (before
+		// Prague no FinalizeTx runs after it), so it would stay a live empty
+		// leaf and change the root. An existing recipient is still touched,
+		// and one stored as an empty account is removed (EIP-161), as
+		// serial's FinalizeTx does.
+		if totals[r].IsZero() {
+			if !ibs.Exist(r) {
+				continue
+			}
+			emptyTouched = emptyTouched || ibs.Empty(r)
+		}
 		ibs.AddBalance(r, totals[r])
+	}
+	if emptyTouched {
+		rules := chainConfig.RulesWithTimestamp(concreteHeader.Number.Uint64(), concreteHeader.Time)
+		if err := ibs.FinalizeTx(rules, state.NewNoopWriter()); err != nil {
+			return nil, fmt.Errorf("ProcessParallel: remove empty fee recipient: %w", err)
+		}
 	}
 
 	// Strict: validate gas against the header, then block end and Finalize

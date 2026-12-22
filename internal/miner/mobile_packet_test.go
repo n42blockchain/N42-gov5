@@ -20,10 +20,12 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/streamverify"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/modules/state"
+	"github.com/n42blockchain/N42/params"
 )
 
 // mpSeal reproduces what the HotStuff seal does to a header: the trailing
@@ -506,10 +508,17 @@ func mpWithGas(t *testing.T, f *mnTChainFixture, senderIdx int, tx *transaction.
 // ships a log a device would consume shifted.
 func TestMobilePacketParallelFillNeverShipsShiftedLog(t *testing.T) {
 	t.Setenv("N42_MINER_PARALLEL_FILL", "1")
-	f := mnTNewChainFixture(t)
+	f := mnTNewChainFixtureWith(t, func(c *params.ChainConfig, _ conf.GenesisAlloc) {
+		// Without these rules the fill falls back to the serial path.
+		c.ShanghaiBlock, c.CancunBlock = big.NewInt(0), big.NewInt(0)
+		c.StorageNetChangeTime = big.NewInt(0)
+	})
 	w := mnTNewIdleWorker(t, f, &mnTStubTxsPool{})
 	w.setCoinbase(f.Coinbase)
 	_, env := mnTPrepareEnvAndState(t, w, f)
+	if bc, ok := w.chain.(*internal.BlockChain); !ok || !bc.ParallelFillSupported(env.header) {
+		t.Fatal("the fill would run serial")
+	}
 	w.txsPool = &mnTStubTxsPool{pending: mpFailingCandidatesPool(t, f)}
 
 	rec, base := mpFillWithRecorder(t, w, f, env)

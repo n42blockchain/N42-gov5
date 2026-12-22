@@ -454,6 +454,12 @@ five entries (`ProcessParallel`, `ParallelApplicable`, the ahead preparation's s
 `BuildParallelFrames`; the last three had no such check for the first two rules). Both tests pass. With
 the net-change rule 12,000 mixed and 9,000 plain-transfer blocks showed no difference in state root or
 stored rows.
+Found by the second review of the main-branch port (2026-12-22, `REVIEW-parallel-serial-parity-fcdf25831-20261222.md`)
+and fixed here too, each with a test in `internal/parallel_block_rules_test.go`: transactions did not see the
+block-start system writes (EIP-4788, EIP-2935); the block's shared gas pool was not enforced (checked now without
+deferred execution; with it, the check before the vote bounds the declared gas of the block); blocks under `balTime`
+did not run serial; a zero fee credit left a stored empty recipient alive before Prague. Plain transfers under the
+fleet's rules reach none of the four.
 Also: 8 tests compare keccak("") instead of a root on the parallel side (TestExecLeanBuildDifferential,
 the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
 TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare
