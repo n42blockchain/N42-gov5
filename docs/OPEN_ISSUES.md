@@ -442,6 +442,14 @@ Pure-transfer blocks showed no difference. Mixed blocks showed three classes; se
    value equals its pre-block value (D5, `IsStorageNetChange` forced by `IsProfile1`,
    `rootStorageKeys` in `modules/state/intra_block_state.go`). It applies only to rule sets
    without `StorageNetChangeTime`.
+Class 3 re-checked 2026-12-22, after main was merged into perf/g5-sync-20261221: still open, unchanged
+by the merge. `TestParallelRandomDiff` (seeds 1..40) has consensus differences at the same seeds as before
+the merge (8ecfce69b):
+- osaka: 4 6 11 13 14 16 19 20 23 24 28 30 31 32 38 (15 of 40);
+- osaka-collector: 2 4 6 19 20 21 29 30 31 32 37 39 (12 of 40);
+- osaka-netchange (both root rules on, what the perf fleet runs): none, no persisted-row difference either.
+`TestParallelDiffRepro` fails in the two "no-op slot write" cases without the net-change rules and passes
+in the two with them. These failures are the defect, not the tests.
 Also: 8 tests compare keccak("") instead of a root on the parallel side (TestExecLeanBuildDifferential,
 the parallel groups of TestFrameBlockMatchesTxBlock and TestFrameBlockSkipRule,
 TestTransferFastPathMatchesEVM, TestTransferFast2Equivalence, TestTransferLanes*). They must compare
