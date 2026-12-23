@@ -245,6 +245,25 @@ func TestOldCommitAtAJoinedMember(t *testing.T) {
 	r.want("no commit yet", wcBlock(0xA0, 1002), headAllow, 1, none)
 	r.want("a fork of the marker", wcBlock(0xB0, 1002), headWait, 1, none)
 
+	// Without its header, before the member's first commit, it is the highest one and
+	// the next block waits until the lock moves or the next commit comes.
+	for _, lockMoves := range []bool{true, false} {
+		r := joinedRig(t)
+		r.commit(old, 700)
+		for range 2 {
+			r.want("no commit yet, header missing", wcBlock(0xA0, 1002), headWait, 0, none)
+		}
+		if lockMoves {
+			r.a.e.mu.Lock()
+			r.a.e.roundState.UpdateLockedQC(&QuorumCertificate{View: 1500, BlockHash: wcBlock(0xA0, 1001)})
+			r.a.e.mu.Unlock()
+			r.want("the lock moved", wcBlock(0xA0, 1002), headAllow, 0, none)
+			continue
+		}
+		r.commit(wcBlock(0xA0, 1002), 1510)
+		r.want("the next commit", wcBlock(0xA0, 1003), headAllow, 1, none)
+	}
+
 	for _, stored := range []bool{true, false} {
 		r := joinedRig(t)
 		r.commit(wcBlock(0xA0, 1001), 1500)
@@ -307,8 +326,7 @@ func TestWaitingCommitAboveTheMarker(t *testing.T) {
 	r.want("linked beside the marker", next, headWait, 0, x)
 }
 
-// The link of the highest commit is not known: nobody waits for ever behind entries
-// without a header, and an unknown link is no alarm.
+// Entries without a header do not keep the others from being compared.
 func TestEntriesWithoutAHeaderDoNotBlockTheOthers(t *testing.T) {
 	r := newWaitingRig(t)
 	r.grow(0xA0, wcBlock(0xA0, 1), 2, 30)
