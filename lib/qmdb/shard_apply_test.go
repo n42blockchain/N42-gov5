@@ -19,6 +19,14 @@ func withShardApplyWorkers(w int, fn func()) {
 	fn()
 }
 
+// withShardDeactWorkers runs fn with ShardDeactWorkers = w.
+func withShardDeactWorkers(w int, fn func()) {
+	prev := ShardDeactWorkers
+	ShardDeactWorkers = w
+	defer func() { ShardDeactWorkers = prev }()
+	fn()
+}
+
 // saNode is one tree of the sharded-apply differential test.
 type saNode struct {
 	tr      *Tree
@@ -153,6 +161,9 @@ func TestShardApplyEquivalence(t *testing.T) {
 				for _, w := range workers {
 					t.Run(fmt.Sprintf("%s/hist=%v/n%d/w%d", idx, hist, size, w), func(t *testing.T) {
 						saEquivalence(t, idx, hist, size, w, blocks)
+						for _, d := range []int{2, 5, 16} {
+							withShardDeactWorkers(d, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+						}
 					})
 				}
 			}
@@ -289,4 +300,38 @@ func TestShardChunksOnShardBoundaries(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestShardDeactUnreadableOldValue: when a cold old value cannot be read, the
+// undo record is poisoned at the same slot and keeps the same other entries.
+func TestShardDeactUnreadableOldValue(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	first := saBlock(rng, 6000, 9000, map[uint64]bool{})
+	next := saBlock(rng, 6000, 9000, map[uint64]bool{})
+	run := func(deact int) (*BlockUndo, Hash) {
+		n := newSANode("sharded", false)
+		n.apply(t, first, 8, true)
+		n.tr.SetCold(everyThirdMissing{n.tr.cold})
+		n.tr.StartUndoRecording()
+		withShardApplyWorkers(8, func() { withShardDeactWorkers(deact, func() { n.tr.ApplyOps(next) }) })
+		return n.tr.StopUndoRecording(), n.tr.Root()
+	}
+	want, wantRoot := run(0)
+	got, gotRoot := run(7)
+	if !want.broken || len(want.Entries) == 0 {
+		t.Fatalf("the serial record is not the case in question: broken %v, %d entries", want.broken, len(want.Entries))
+	}
+	if !reflect.DeepEqual(want, got) || wantRoot != gotRoot {
+		t.Fatalf("records differ: %d entries, broken at %d; want %d, broken at %d", len(got.Entries), got.brokenSlot, len(want.Entries), want.brokenSlot)
+	}
+}
+
+// everyThirdMissing is a cold reader that has lost a third of its rows.
+type everyThirdMissing struct{ ColdReader }
+
+func (c everyThirdMissing) ColdEntry(slot uint64) (Hash, []byte, bool) {
+	if slot%3 == 1 {
+		return Hash{}, nil, false
+	}
+	return c.ColdReader.ColdEntry(slot)
 }

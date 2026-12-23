@@ -290,6 +290,9 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 	end := base + uint64(sets)
 	t1g := time.Now()
 	if sets > 0 {
+		if w := ShardDeactWorkers; w > 1 {
+			t.addTwigs(int((end-1)/TwigSize), w)
+		}
 		t.twigFor(end - 1)
 		// Every element of the new range is written by the commit, so the
 		// window grows by reslicing into its spare capacity.
@@ -330,7 +333,11 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 		}(&chunks[i])
 	}
 	coldDeacts := 0
-	for i := range ops {
+	serial := ops
+	if w := ShardDeactWorkers; w > 1 && t.hist == nil { // death stamps are written in op order
+		coldDeacts, serial = t.deactivateSharded(ops, pre, chunks, w), nil
+	}
+	for i := range serial {
 		p := &pre[i]
 		if !p.hasOld {
 			continue
@@ -462,6 +469,14 @@ func (t *Tree) recordDeactivationCold(slot uint64, keyHash Hash) {
 	if t.rec == nil {
 		return
 	}
+	if v, ok := t.readDeactivationCold(slot, keyHash); ok {
+		t.rec.Entries = append(t.rec.Entries, UndoEntry{Slot: slot, KeyHash: keyHash, Value: v})
+	}
+}
+
+// readDeactivationCold returns a copy of slot's value for the undo record,
+// or poisons the record when the value cannot be read.
+func (t *Tree) readDeactivationCold(slot uint64, keyHash Hash) ([]byte, bool) {
 	var (
 		v  []byte
 		ok bool
@@ -481,9 +496,9 @@ func (t *Tree) recordDeactivationCold(slot uint64, keyHash Hash) {
 			t.rec.brokenKey = keyHash
 		}
 		t.rec.broken = true
-		return
+		return nil, false
 	}
 	cp := make([]byte, len(v))
 	copy(cp, v)
-	t.rec.Entries = append(t.rec.Entries, UndoEntry{Slot: slot, KeyHash: keyHash, Value: cp})
+	return cp, true
 }

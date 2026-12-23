@@ -198,6 +198,8 @@ type twig struct {
 	metaDirty bool
 	// inSet: the twig is in the tree's changed-twig set (twig_set.go).
 	inSet bool
+	// deactMark is the last sharded deactivation that cleared a bit here.
+	deactMark uint64
 	// blobOnDisk: a leaf blob for this twig was observed in the leaf store
 	// (hydrated from it, or found by FlushTo's presence check). FlushTo only
 	// reclaims a sealed twig's dead entry rows once its blob is known to be
@@ -585,6 +587,17 @@ func (t *Tree) deactivate(slot uint64) {
 			t.entries[i].active = false
 		}
 	}
+	if t.rowOnDisk(slot) {
+		// A committed row can still be resident in a retained hot window.
+		// Disk reclamation must not depend on whether RAM was evicted.
+		t.deadFlushed = append(t.deadFlushed, slot)
+	}
+	t.rootDirty = true
+}
+
+// rowOnDisk reports whether slot's entry row is on disk, or lands there
+// before the next flush, and so has to be deleted once the slot dies.
+func (t *Tree) rowOnDisk(slot uint64) bool {
 	onDisk := t.flushedThrough
 	if t.stagedFlushValid && t.stagedFlushThrough > onDisk {
 		// A flush staged by a write still in flight (range catch-up
@@ -594,12 +607,7 @@ func (t *Tree) deactivate(slot uint64) {
 		// a row on disk, as it is when the blocks run one after another.
 		onDisk = t.stagedFlushThrough
 	}
-	if slot < t.entriesBase || (slot < max(onDisk, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows()) {
-		// A committed row can still be resident in a retained hot window.
-		// Disk reclamation must not depend on whether RAM was evicted.
-		t.deadFlushed = append(t.deadFlushed, slot)
-	}
-	t.rootDirty = true
+	return slot < t.entriesBase || (slot < max(onDisk, t.flushedResident) && t.leafStore != nil && !t.retainDeadRows())
 }
 
 // setTwigBit flips a liveness bit and recombines the twig's committed root —
