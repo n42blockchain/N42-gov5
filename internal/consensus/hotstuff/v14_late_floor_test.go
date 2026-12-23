@@ -517,8 +517,8 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 		{rec(16, 0, true), rec(7, 0, false), true},
 		{rec(16, 0, true), rec(3, 0, true), true},
 		{rec(16, 5, false), rec(7, 5, false), false},
-		{withQC(rec(16, 0, true), 16), rec(7, 16, false), true}, // PrepareQC(16) leads to 17
-		{withQC(rec(16, 0, true), 16), rec(7, 17, false), false},
+		{withQC(rec(16, 0, true), 16), rec(16, 16, false), true}, // PrepareQC(16) leads to 17
+		{withQC(rec(16, 0, true), 16), rec(16, 17, false), false},
 	} {
 		for _, pair := range [][2]*ConsensusState{{c.a, c.b}, {c.b, c.a}} {
 			m, err := mergeConsensusStates(pair[0], pair[1])
@@ -630,33 +630,41 @@ func TestOlderVoteStoreKeepsAbstention(t *testing.T) {
 	}
 }
 
-// TestOlderVoteStoreFloorCoversStoredHeaders: as above, and a block of view 20
-// is on the disk. The floor 18 of the older store covers view 16, not the block.
-func TestOlderVoteStoreFloorCoversStoredHeaders(t *testing.T) {
+// TestOlderVoteStoreNeverEndsAbstention: as above with floors that cover view
+// 16, from a store that is behind the chaindata or ahead of it. A block of a later
+// view may be on the disk, so only a floor given after the loss ends the
+// abstention, in both stores.
+func TestOlderVoteStoreNeverEndsAbstention(t *testing.T) {
 	setup := newTestSetup(t, 4)
-	for floor, abstains := range map[int64]bool{18: true, 20: false} {
+	for _, c := range []struct {
+		floor int64
+		view  ViewNumber // of the vote store
+	}{{16, 1}, {18, 1}, {50, 1}, {16, 16}, {25, 30}} {
+		floor := c.floor
 		path := filepath.Join(t.TempDir(), "votes")
-		s, _ := floorVoteStoreService(t, setup, memdb.NewTestDB(t), path, floor)
-		if err := s.seedVoteStore(); err != nil {
-			t.Fatal(err)
-		}
-		s.cancel()
-		s.closeVoteStore()
-
 		db := memdb.NewTestDB(t)
-		base := &Service{db: db, ctx: context.Background()}
-		storeHeader(t, base, 1, 20, 1)
-		restartSaveJournal(t, base, &ConsensusState{View: 16, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true})
-		for range 2 { // and again at the next start
-			s, e := floorVoteStoreService(t, setup, db, path, -1)
-			if got, pending := e.VoteFloor(); pending != abstains {
-				t.Fatalf("floor %d of the older store: floor %d pending %v, want abstaining %v", floor, got, pending, abstains)
-			}
+		start := func(db kv.RwDB, floor int64) (ViewNumber, bool) {
+			s, e := floorVoteStoreService(t, setup, db, path, floor)
 			if err := s.seedVoteStore(); err != nil {
 				t.Fatal(err)
 			}
 			s.cancel()
 			s.closeVoteStore()
+			return e.VoteFloor()
+		}
+		old := memdb.NewTestDB(t)
+		restartSaveJournal(t, &Service{db: old}, &ConsensusState{View: c.view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()})
+		start(old, floor)
+		restartSaveJournal(t, &Service{db: db}, &ConsensusState{View: 16, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true})
+		for range 2 { // and again at the next start
+			if got, pending := start(db, -1); got != 0 || !pending {
+				t.Fatalf("floor %d of the older store: floor %d pending %v, want abstaining", floor, got, pending)
+			}
+		}
+		for _, given := range []int64{40, -1} {
+			if got, pending := start(db, given); got != 40 || pending {
+				t.Fatalf("floor %d pending %v, want 40", got, pending)
+			}
 		}
 	}
 }

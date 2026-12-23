@@ -3388,7 +3388,7 @@ func (s *Service) startViewReports() {
 		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor, StoredView: func() (ViewNumber, error) {
 			view, _, err := s.storedHeaderView()
 			return view, err
-		}})
+		}, OnFloor: s.journalReportFloor})
 	}()
 }
 

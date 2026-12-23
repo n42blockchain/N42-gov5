@@ -60,6 +60,9 @@ type ViewReportConfig struct {
 	// StoredView returns the highest view of a header on this member's disk;
 	// the floor covers it (rule 5e). nil: no disk to look at.
 	StoredView func() (ViewNumber, error)
+	// OnFloor is called once when a floor was set and journalled; the service
+	// writes it to chaindata too when the vote store is a separate one.
+	OnFloor func(ViewNumber)
 	// NonceSource draws a round's nonce; nil = crypto/rand.
 	NonceSource func() (types.Hash, error)
 }
@@ -176,6 +179,9 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 			if err != nil {
 				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue
+			}
+			if set && cfg.OnFloor != nil {
+				cfg.OnFloor(floor)
 			}
 			if set {
 				log.Warn("hotstuff: AM43 abstention ended by signed view reports (V14-1)",

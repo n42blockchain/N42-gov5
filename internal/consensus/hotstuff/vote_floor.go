@@ -59,6 +59,24 @@ func (s *Service) endJournalledAbstention(floor ViewNumber) error {
 	return nil
 }
 
+// journalReportFloor writes a floor from view reports, which the vote journal
+// already holds, to chaindata as well. Until that is done a restart abstains
+// again (openVoteStore): safe, and the reports give a floor again.
+func (s *Service) journalReportFloor(floor ViewNumber) {
+	if s.voteDB == nil {
+		return
+	}
+	if err := s.db.Update(s.ctx, func(tx kv.RwTx) error {
+		st, err := LoadConsensusState(tx)
+		if err != nil || st == nil {
+			return err
+		}
+		return RaiseJournalledVoteFloor(tx, floor)
+	}); err != nil {
+		log.Warn("hotstuff: the vote floor is not in chaindata yet; a restart now abstains again", "floor", floor, "err", err)
+	}
+}
+
 // storedViewScanHeights bounds the search for the highest stored header view.
 // Views rise along a chain and with time, so the highest one is at the top of
 // the database or in a sibling a few heights below it.
@@ -67,7 +85,9 @@ const storedViewScanHeights = 1024
 // highestStoredHeaderView returns the highest view named by a header in the
 // chain database, and whether the database holds a header above genesis. It
 // reads every header of the top storedViewScanHeights heights, canonical or
-// not, and the head. A header without a readable view counts as view 0.
+// not, and the head. A header without a readable view counts as view 0. It is a
+// least view and no proof: a member can vote for a block before the block is on
+// its disk, and the proposer sets the view.
 func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error) {
 	c, err := tx.Cursor(modules.Headers)
 	if err != nil {
