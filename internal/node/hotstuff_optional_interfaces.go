@@ -13,5 +13,6 @@ import (
 // would switch the feature off without a word.
 var (
 	_ n42sync.PassedBlockNotifier   = (*hotstuff.Service)(nil)
+	_ n42sync.BlockNamer            = (*hotstuff.Service)(nil)
 	_ hotstuff.CommitLineageChecker = (*miner.Miner)(nil)
 )

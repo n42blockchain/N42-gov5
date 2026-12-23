@@ -110,6 +110,7 @@ type config struct {
 // service is created after the sync service).
 func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
 	s.cfg.blockImportNotifier = n
+	s.startUnnamedGate(n)
 }
 
 // Service is responsible for handling all runtime p2p related operations as the
@@ -137,6 +138,10 @@ type Service struct {
 	// p1Verdicts: final deferred-check verdicts on a profile-1 chain
 	// (profile1_vote_check.go).
 	p1Verdicts profile1Verdicts
+
+	// unnamed is the gate for blocks without a name (unnamed_gate.go); nil
+	// where the gate is not in use.
+	unnamed atomic.Pointer[unnamedGate]
 
 	// pushInflight: blocks the direct-push handler has decoded and is
 	// importing. The gossip copy of the same block is ignored on its header
@@ -249,6 +254,10 @@ func NewService(ctx context.Context, opts ...Option) (*Service, error) {
 	if err := r.initCaches(); err != nil {
 		cancel()
 		return nil, fmt.Errorf("failed to initialize sync caches: %w", err)
+	}
+
+	if n := r.cfg.blockImportNotifier; n != nil {
+		r.startUnnamedGate(n)
 	}
 
 	r.registerRPCHandlers()

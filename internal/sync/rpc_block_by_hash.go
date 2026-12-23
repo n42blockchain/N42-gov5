@@ -68,6 +68,15 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 		log.Debug("fetch-on-miss: dropping known bad block", "hash", hash.Hex()[:12])
 		return
 	}
+	// The body waits here because the block was not named: no need to fetch.
+	if blk := s.takeWaiting(hash, maxView); blk != nil {
+		go func() {
+			s.importAncestors(blk)
+			s.deferredCheck(blk)
+			s.alignAndImport(blk, maxView)
+		}()
+		return
+	}
 	// Already have the block BODY: don't just return — the caller needs it
 	// APPLIED. On a branch switch the whole ancestor sub-branch may already be
 	// in the DB from earlier rounds but never executed onto the world state.
@@ -156,6 +165,7 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 // a losing applied sibling is legitimate). Falls back to the plain insert if
 // the chain implementation doesn't support authorization.
 func (s *Service) insertAuthorized(blocks []block.IBlock) (int, error) {
+	defer s.enterImport()()
 	if a, ok := s.cfg.chain.(interface {
 		InsertChainAuthorized([]block.IBlock) (int, error)
 	}); ok {
@@ -226,6 +236,10 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 		if s.rejectBadBlock(s.ctx, cur) {
 			return
 		}
+		certified := true
+		if g := s.unnamed.Load(); g != nil {
+			certified = g.nameParent(cur.Hash(), cur.ParentHash())
+		}
 		if s.syncOwnsHeight(cur.Number64().Uint64()) {
 			// S5 Range: the sync importer owns this height and everything
 			// below it; the walk-back would import it a second time.
@@ -240,10 +254,14 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 			return
 		}
 		p, _ := s.cfg.chain.GetBlockByHash(cur.ParentHash())
-		if p == nil {
+		if p == nil || !certified && !s.blockApplied(p.Hash(), p.Number64().Uint64()) {
 			// Genuinely missing ancestor: fetch it remotely; the current
-			// blocks stay future-queued until it arrives and aligns.
-			s.fetchBlockByHash(cur.ParentHash(), s.parentViewLimit(cur, maxView))
+			// blocks stay future-queued until it arrives and aligns. A
+			// stored one that is not applied is walked to only when it is
+			// certified, else it waits for its certificate the same way.
+			// The closure holds no body.
+			parent, limit := cur.ParentHash(), s.parentViewLimit(cur, maxView)
+			s.withParent(cur, func() { s.fetchBlockByHash(parent, limit) })
 			return
 		}
 		pending = append(pending, cur)
@@ -280,4 +298,5 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	s.profile1CheckImported(blk)
+	s.wakeUnnamed()
 }

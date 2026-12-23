@@ -80,14 +80,17 @@ func (s *Service) insertCatchUpAuthorized(blocks []block.IBlock) (int, error) {
 
 // fetchMissingParent fetches the missing parent of a pushed or gossiped
 // block. The parent hash is named by a peer, so it is fetched without
-// branch-switch authority.
+// branch-switch authority, and where the gate for unnamed blocks is on only
+// when a certificate stands behind it.
 func (s *Service) fetchMissingParent(child block.IBlock) {
 	hash, maxView := child.ParentHash(), s.parentViewLimit(child, unaskedView)
-	if synclegacy.FutureAuthority.On() {
-		s.fetchBlockByHash(hash, maxView)
-		return
-	}
-	s.fetchPassive(hash, maxView, 0)
+	s.withParent(child, func() {
+		if synclegacy.FutureAuthority.On() {
+			s.fetchBlockByHash(hash, maxView)
+			return
+		}
+		s.fetchPassive(hash, maxView, 0)
+	})
 }
 
 // maxPassiveFetchDepth bounds the passive walk-back through missing parents.
@@ -146,9 +149,14 @@ func (s *Service) importPassive(blk block.IBlock, maxView uint64, depth int) {
 		s.noteLiveSkip("passive_parent", blk.Number64().Uint64(), blk.Hash())
 		return
 	}
-	if _, err := s.cfg.chain.InsertChain([]block.IBlock{blk}); err != nil {
-		if isAncestorError(err) {
-			s.fetchPassive(blk.ParentHash(), s.parentViewLimit(blk, maxView), depth+1)
+	s.importAncestors(blk)
+	if orphan, err := s.insertOne(blk); err != nil || orphan {
+		if orphan {
+			if s.UnnamedBlocksBounded() {
+				_ = s.cfg.chain.AddFutureBlock(blk) // it runs after its parent
+			}
+			parent, limit := blk.ParentHash(), s.parentViewLimit(blk, maxView)
+			s.withParent(blk, func() { s.fetchPassive(parent, limit, depth+1) }) // holds no body
 			return
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {
@@ -160,6 +168,9 @@ func (s *Service) importPassive(blk block.IBlock, maxView uint64, depth int) {
 	}
 	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
+	}
+	if s.UnnamedBlocksBounded() {
+		s.profile1CheckImported(blk) // it may be the block of a proposal, dropped before
 	}
 	s.retryDeferredChildren(blk.Hash())
 }

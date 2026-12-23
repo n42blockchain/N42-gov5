@@ -88,6 +88,14 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 		s.noteLiveSkip("push", blk.Number64().Uint64(), blk.Hash())
 		return
 	}
+	if s.holdUnnamed(blk) {
+		return
+	}
+	s.importPushed(blk, concurrent)
+}
+
+// importPushed checks and imports a block that may be executed now.
+func (s *Service) importPushed(blk *block.Block, concurrent bool) {
 	s.pushInflight.Store(blk.Hash(), struct{}{})
 	defer s.pushInflight.Delete(blk.Hash())
 	log.Info("block push: arrived", "number", blk.Number64().Uint64(), "txs", len(blk.Transactions()), "tMs", time.Now().UnixMilli())
@@ -133,8 +141,11 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 		blk.SetQueueTMs(now)
 		blk.SetInsDispatchTMs(now)
 	}
-	if _, err := s.cfg.chain.InsertChain([]block.IBlock{blk}); err != nil {
-		if isAncestorError(err) {
+	if orphan, err := s.insertOne(blk); err != nil || orphan {
+		if orphan {
+			if s.leaveUnfinished(blk) {
+				return
+			}
 			// Missing parent (e.g. a committed same-height sibling this node
 			// never received): queue the child and actively fetch the parent
 			// by hash — mirroring the gossip path — instead of dropping it.
@@ -257,6 +268,7 @@ func (s *Service) retryDeferredChildren(parent types.Hash) {
 	for _, c := range children {
 		s.deferredCheck(c)
 	}
+	s.wakeUnnamed()
 }
 
 const (

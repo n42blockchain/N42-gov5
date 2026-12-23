@@ -42,7 +42,13 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	if err != nil {
 		return err
 	}
+	if s.UnnamedBlocksBounded() && !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && s.holdUnnamed(blk) {
+		return nil
+	}
 	if blockNumber.Uint64() > currentHeight.Uint64()+1 {
+		if s.orphaned(blk, nil) {
+			s.fetchMissingParent(blk)
+		}
 		return s.cfg.chain.AddFutureBlock(blk)
 	}
 
@@ -67,12 +73,12 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 		return nil
 	}
 	s.deferredCheck(blk)
-	if _, err := s.cfg.chain.InsertChain([]block.IBlock{blk}); err != nil {
+	if orphan, err := s.insertOne(blk); err != nil || orphan {
 		// If parent is missing, queue as future block instead of marking bad.
 		// The parent may arrive moments later via gossip.
 		// Check by message substring since multiple packages define independent
 		// ErrUnknownAncestor sentinels (internal, consensus, consensus/misc).
-		if isAncestorError(err) {
+		if orphan {
 			log.Debug("Block parent not yet available, queuing as future",
 				"number", blockNumber.Uint64(), "hash", blockHash)
 			// Actively fetch the missing parent by hash: it can be a committed
