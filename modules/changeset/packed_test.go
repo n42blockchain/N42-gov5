@@ -373,6 +373,7 @@ func TestSwitchOffOverPacksIsRefused(t *testing.T) {
 // empty table of packs. A tool whose list lacks the table reads it when it
 // opens the store with Accede.
 func TestEmptyPackTableIsNoPackedStore(t *testing.T) {
+	defer SetPackedForTest(false)() // it is about single rows
 	dir, ctx := t.TempDir(), context.Background()
 	open := func(o mdbx.MdbxOpts) kv.RwDB {
 		t.Helper()

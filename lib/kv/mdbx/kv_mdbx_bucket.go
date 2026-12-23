@@ -152,9 +152,12 @@ func (tx *MdbxTx) ForceRecreateBucket(name string) error {
 	return nil
 }
 
+// ExistsBucket: a table the store lacks keeps handle 0 when the store was
+// opened Readonly or Accede (CreateBucket skips it). Handle 0 is MDBX's own
+// free list and never a table.
 func (tx *MdbxTx) ExistsBucket(bucket string) (bool, error) {
 	if cfg, ok := tx.db.buckets[bucket]; ok {
-		return cfg.DBI != NonExistingDBI, nil
+		return cfg.DBI != NonExistingDBI && cfg.DBI != 0, nil
 	}
 	return false, nil
 }
