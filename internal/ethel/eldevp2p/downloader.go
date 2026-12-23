@@ -1383,26 +1383,10 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 	if err != nil {
 		return
 	}
-	start := local
-
 	// The freezer-direct BLOCKHASH source (hr) is installed on the adapter by the
 	// coordinator and stays there for the peer path too. Old finalized blocks
 	// never reorg — no reverse-diff journal needed.
 	d.adapter.SetJournalActive(false)
-
-	tx, err := d.exec.RwDB().BeginRw(ctx)
-	if err != nil {
-		log.Warn("eldevp2p: local catch-up begin tx", "err", err)
-		return
-	}
-	d.adapter.SetBatchTx(tx)
-	txOpen := true
-	defer func() {
-		d.adapter.SetBatchTx(nil)
-		if txOpen {
-			tx.Rollback()
-		}
-	}()
 
 	// EIP-2935 (ProcessExecutionBlockStart → vm.StoreParentBlockHash) writes
 	// header.ParentHash into STATE, so it's a direct execution input — unlike
@@ -1415,26 +1399,18 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 	if p, perr := hr.ReadHeader(local); perr == nil && p != nil {
 		prevHash = p.Hash()
 	}
-
-	committed := local
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		n := local + 1
+	head := d.executeLocal(ctx, local, func(n uint64) (blk *block.Block, ws []*api.Withdrawal, canonical types.Hash) {
 		hdr, herr := hr.ReadHeader(n)
 		if herr != nil || hdr == nil {
-			break // reached local header head
+			return nil, nil, types.Hash{} // reached local header head
 		}
 		db, berr := br.ReadBody(n)
 		if berr != nil || db == nil {
-			break // reached local body head — hand off to peers
+			return nil, nil, types.Hash{} // reached local body head — hand off to peers
 		}
-		canonical := hdr.Hash()   // headerc stored canonical hash (SetHash)
+		canonical = hdr.Hash()    // headerc stored canonical hash (SetHash)
 		hdr.ParentHash = prevHash // EIP-2935 execution input (see above)
-		ws := make([]*api.Withdrawal, len(db.Withdrawals))
+		ws = make([]*api.Withdrawal, len(db.Withdrawals))
 		for i, w := range db.Withdrawals {
 			ws[i] = &api.Withdrawal{
 				Index:          hexutil.Uint64(w.Index),
@@ -1446,61 +1422,86 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 		blk, ok := block.NewBlock(hdr, db.Txs).(*block.Block)
 		if !ok {
 			log.Warn("eldevp2p: local catch-up assemble failed", "block", n)
+			return nil, nil, types.Hash{}
+		}
+		prevHash = canonical // next block's EIP-2935 ParentHash input
+		return blk, ws, canonical
+	}, d.adapter.ExecutePayloadFromTrustedColumnar)
+	if head > local {
+		log.Info("eldevp2p: local catch-up complete (freezer-direct BLOCKHASH, no peer download)",
+			"from", local+1, "head", head)
+	}
+}
+
+// executeLocal executes the blocks after local that next gives, until it gives
+// none or one fails, and returns the last committed height. A failed block may
+// have written to the open batch already, so that batch is rolled back as a
+// whole: the blocks in it are executed again from the peers.
+func (d *Downloader) executeLocal(ctx context.Context, local uint64,
+	next func(n uint64) (*block.Block, []*api.Withdrawal, types.Hash),
+	execute func(*block.Block, []*api.Withdrawal) (bool, types.Hash, error),
+) (committed uint64) {
+	committed = local
+	tx, err := d.exec.RwDB().BeginRw(ctx)
+	if err != nil {
+		log.Warn("eldevp2p: local catch-up begin tx", "err", err)
+		return committed
+	}
+	d.adapter.SetBatchTx(tx)
+	defer func() {
+		d.adapter.SetBatchTx(nil)
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+
+	for ctx.Err() == nil {
+		n := local + 1
+		blk, ws, canonical := next(n)
+		if blk == nil {
 			break
 		}
-		okRes, root, xerr := d.adapter.ExecutePayloadFromTrustedColumnar(blk, ws)
+		ok, root, xerr := execute(blk, ws)
 		if xerr != nil {
-			log.Warn("eldevp2p: local catch-up exec error — handing to peers", "block", n, "err", xerr)
-			break
+			log.Warn("eldevp2p: local catch-up exec error — handing to peers", "block", n, "committed", committed, "err", xerr)
+			return committed
 		}
-		if !okRes {
-			log.Warn("eldevp2p: local catch-up payload invalid — handing to peers",
-				"block", n, "computedRoot", root.Hex(), "declaredRoot", hdr.Root.Hex())
-			break
+		if !ok {
+			log.Warn("eldevp2p: local catch-up payload invalid — handing to peers", "block", n, "committed", committed,
+				"computedRoot", root.Hex(), "declaredRoot", blk.StateRoot().Hex())
+			return committed
 		}
 		// Write canonical[n] straight from the stored headerc hash — the columnar
 		// header's fields are stripped so a recompute would be wrong; h.Hash() is
 		// the authoritative canonical value. This is what the peer handoff's
 		// parent-link check reads for canonical[localFreezerHead].
 		if werr := rawdb.WriteCanonicalHash(tx, canonical, n); werr != nil {
-			log.Warn("eldevp2p: local catch-up canonical write failed", "block", n, "err", werr)
-			break
+			log.Warn("eldevp2p: local catch-up canonical write failed", "block", n, "committed", committed, "err", werr)
+			return committed
 		}
 		local = n
-		prevHash = canonical // next block's EIP-2935 ParentHash input
 		if local-committed >= uint64(commitInterval) {
 			if err := d.commitBatch(tx, local); err != nil {
 				log.Error("eldevp2p: local catch-up commit failed", "head", local, "err", err)
-				tx.Rollback()
-				txOpen = false
-				return
+				return committed
 			}
 			committed = local
 			if tx, err = d.exec.RwDB().BeginRw(ctx); err != nil {
 				log.Warn("eldevp2p: local catch-up reopen tx", "err", err)
-				txOpen = false
-				return
+				tx = nil
+				return committed
 			}
 			d.adapter.SetBatchTx(tx)
 		}
 	}
-	// Flush the tail (or roll back an empty tx).
-	if local > committed {
+	if ctx.Err() == nil && local > committed { // flush the tail
 		if err := d.commitBatch(tx, local); err != nil {
 			log.Error("eldevp2p: local catch-up tail commit failed", "head", local, "err", err)
-			tx.Rollback()
-			txOpen = false
-			return
+			return committed
 		}
-		txOpen = false
-	} else {
-		tx.Rollback()
-		txOpen = false
+		committed, tx = local, nil
 	}
-	if local > start {
-		log.Info("eldevp2p: local catch-up complete (freezer-direct BLOCKHASH, no peer download)",
-			"from", start+1, "head", local)
-	}
+	return committed
 }
 
 func (d *Downloader) executeRange(ctx context.Context, local uint64, headers []*block.Header, bodies map[uint64]devp2p.BlockBody) (uint64, uint64) {
