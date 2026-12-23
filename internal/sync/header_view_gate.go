@@ -23,7 +23,9 @@ import (
 // HeaderViewGate is implemented by a consensus layer whose headers carry a
 // view that has to be bounded before a block is stored (profile 1).
 type HeaderViewGate interface {
-	// HeaderView is the view of a header; false: there is nothing to bound.
+	// HeaderView is the view of a header; false: there is nothing to bound on
+	// this chain. A header whose view cannot be read, or is 0, has the view
+	// math.MaxUint64: no limit admits it.
 	HeaderView(h block.IHeader) (uint64, bool)
 	// UnaskedViewLimit is the highest header view with which h may be stored
 	// when nobody asked for it.
@@ -32,6 +34,9 @@ type HeaderViewGate interface {
 
 // anyView is the limit of a fetch that a certificate or the operator named.
 const anyView = uint64(math.MaxUint64)
+
+// unaskedView stands for UnaskedViewLimit of the header in question.
+const unaskedView = anyView - 1
 
 var refusedHeaderViews = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "n42_sync_header_view_refused_total",
@@ -45,11 +50,7 @@ func (s *Service) headerViewGate() HeaderViewGate {
 
 // unaskedViewOK reports whether a pushed or gossiped block may be stored.
 func (s *Service) unaskedViewOK(how string, blk block.IBlock) bool {
-	g := s.headerViewGate()
-	if g == nil {
-		return true
-	}
-	return s.headerViewAtMost(how, blk, g.UnaskedViewLimit(blk.Header()))
+	return s.headerViewAtMost(how, blk, unaskedView)
 }
 
 // headerViewAtMost reports whether blk's header view is at most limit.
@@ -57,6 +58,9 @@ func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) b
 	g := s.headerViewGate()
 	if g == nil || limit == anyView {
 		return true
+	}
+	if limit == unaskedView {
+		limit = g.UnaskedViewLimit(blk.Header())
 	}
 	view, ok := g.HeaderView(blk.Header())
 	if !ok || view <= limit {
@@ -68,13 +72,21 @@ func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) b
 	return false
 }
 
-// parentViewLimit is the highest header view of child's parent: views rise
-// along a chain.
-func (s *Service) parentViewLimit(child block.IBlock) uint64 {
-	if g := s.headerViewGate(); g != nil {
-		if view, ok := g.HeaderView(child.Header()); ok && view > 0 {
-			return view - 1
-		}
+// parentViewLimit is the highest header view of the parent of child, which
+// came in under limit: views rise along a chain. A child without a readable
+// view lifts no bound: limit stays in force for the parent, and that of an
+// unasked block if there was none.
+func (s *Service) parentViewLimit(child block.IBlock, limit uint64) uint64 {
+	g := s.headerViewGate()
+	if g == nil {
+		return anyView
 	}
-	return anyView
+	view, ok := g.HeaderView(child.Header())
+	switch {
+	case !ok:
+		return anyView
+	case view == 0 || view == math.MaxUint64:
+		return min(limit, unaskedView)
+	}
+	return min(limit, view-1)
 }
