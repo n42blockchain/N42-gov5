@@ -466,3 +466,9 @@ var errStopWalk = stopWalk{}
 type stopWalk struct{}
 
 func (stopWalk) Error() string { return "stop walk" }
+
+// HistoryFoldSettings are the worker count of a fold and the lag from which one
+// fold may take more blocks (0: never), as in effect.
+func HistoryFoldSettings() (workers, behindMax int) {
+	return int(historyFoldWorkers), int(historyFoldBehindMax)
+}

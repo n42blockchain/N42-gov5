@@ -2227,6 +2227,7 @@ func (n *Node) Start() error {
 				svc.SetLagGate(realBC.LagReady)
 				log.Warn("Deferred execution depth above 1 (bench rule; every node must run the same N42_DEFERRED_DEPTH, N42_DEFERRED_DEPTH_PREV and N42_DEFERRED_DEPTH_FROM)",
 					"depth", block.DeferredDepth(), "prev", block.DeferredDepthPrev(), "from", block.DeferredDepthFrom(), "voteOnAvailability", block.VoteOnAvailability())
+				logPerfSwitches()
 			}
 		}
 		if err := svc.Start(); err != nil {

@@ -174,3 +174,6 @@ func (s *opsBucketScratch) sort(ops []qmdb.Op) {
 		ops[i] = s.tmp[k.i]
 	}
 }
+
+// RootOpsWorkers is the worker count in effect, 0 for off.
+func RootOpsWorkers() int { return rootOpsWorkers }

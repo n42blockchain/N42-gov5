@@ -19,3 +19,6 @@ func SetRotorMapFixForTest(on bool) func() {
 	rotorMapFix = on
 	return func() { rotorMapFix = prev }
 }
+
+// RotorMapFixOn reports whether N42_ROTOR_MAP_FIX is on.
+func RotorMapFixOn() bool { return rotorMapFix }

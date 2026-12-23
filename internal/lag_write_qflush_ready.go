@@ -68,3 +68,6 @@ func chanClosed(ch <-chan struct{}) bool {
 		return false
 	}
 }
+
+// LagWriteQFlushReady reports whether N42_LAG_WRITE_QFLUSH_READY is on.
+func LagWriteQFlushReady() bool { return lagWriteQFlushReady }
