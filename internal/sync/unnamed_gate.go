@@ -154,16 +154,16 @@ func (g *unnamedGate) othersFirstLocked() bool {
 }
 
 // hold takes a block that came in without a request and is not stored. False:
-// the block is named and the caller goes on with it. True: the gate has dealt
-// with it: it was executed, waits, or was dropped.
+// the block is named, its body fits, and the caller goes on with it. True: the
+// gate has dealt with it: it was executed, waits, or was dropped.
 func (g *unnamedGate) hold(blk *block.Block) bool {
 	hdr, ok := blk.Header().(*block.Header)
 	if !ok {
-		return false
+		return !g.fits(blk)
 	}
 	view, ok := g.names.HeaderView(hdr)
 	if !ok {
-		return false
+		return !g.fits(blk)
 	}
 	hash := blk.Hash()
 	first, _ := g.names.NearViews()
@@ -177,20 +177,23 @@ func (g *unnamedGate) hold(blk *block.Block) bool {
 		return true
 	}
 	g.pairs.note(view, hdr, first, g.now())
+	if !g.fits(blk) {
+		// It would keep the true body out, or take its place. That one is
+		// fetched once the block is named.
+		g.mu.Lock()
+		if g.indexLocked(hash) < 0 {
+			g.noteDroppedLocked(hash)
+		}
+		g.mu.Unlock()
+		g.wakeNamed() // it may have been named meanwhile
+		return true
+	}
 	if g.named(hash) {
 		// Its waiting ancestors go first.
 		if chain := g.takeNamed(blk); len(chain) > 0 {
 			g.runNamed(chain)
 		}
 		return false
-	}
-	if !g.fits(blk) {
-		// It would keep the true body out. That one is fetched once the block
-		// is named.
-		g.mu.Lock()
-		g.noteDroppedLocked(hash)
-		g.mu.Unlock()
-		return true
 	}
 	g.park(&waitingBlock{blk: blk, hash: hash, view: view}, first)
 	g.wakeNamed() // it may have been named meanwhile
@@ -589,9 +592,12 @@ func (s *Service) SealedTwice() []SealPair {
 }
 
 // holdUnnamed reports whether the gate has dealt with blk (unnamedGate.hold).
-func (s *Service) holdUnnamed(blk *block.Block) bool {
-	g := s.unnamed.Load()
-	return g != nil && g.hold(blk)
+// Without a gate only a body that does not fit is dropped.
+func (s *Service) holdUnnamed(how string, blk *block.Block) bool {
+	if g := s.unnamed.Load(); g != nil {
+		return g.hold(blk)
+	}
+	return !s.bodyFits(how, blk)
 }
 
 // leaveUnfinished is told that an ancestor of blk is missing. True: the block

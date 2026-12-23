@@ -44,6 +44,22 @@ var roads = map[string]func(x *boundNet, b *block.Block){
 	},
 }
 
+// pushStream sends b as a leader does, over a stream of its own.
+func (x *boundNet) pushStream(b *block.Block) {
+	x.t.Helper()
+	from, to := newFakeStreamPair(x.s.cfg.p2p.PeerID(), "leader")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.s.blockPushStreamHandler(to)
+	}()
+	if err := WriteBlockChunk(from, x.c, b); err != nil {
+		x.t.Fatal(err)
+	}
+	_ = from.Close()
+	<-done
+}
+
 func (x *boundNet) wrongOnes() int {
 	x.c.mu.Lock()
 	defer x.c.mu.Unlock()
@@ -146,4 +162,66 @@ func TestNumberZeroIsRefused(t *testing.T) {
 			t.Fatalf("%d blocks left", len(got))
 		}
 	})
+}
+
+// A range with a wrong body in it stops there and leaves no mark: the same
+// range from another peer goes in whole.
+func TestWrongBodyInARangeLeavesNoMark(t *testing.T) {
+	x := newBoundNet(t)
+	a := family(1)[0]
+	b := sibling(a, 1)
+	ctx := context.Background()
+	if _, n, err := x.s.insertCatchUpBlocks(ctx, []block.IBlock{a, wrongBody(t, b)}, false); err == nil || n != 1 {
+		t.Fatalf("imported %d, err %v", n, err)
+	}
+	if x.has(b) || x.s.hasBadBlock(b.Hash()) {
+		t.Fatalf("stored %v, marked bad %v", x.has(b), x.s.hasBadBlock(b.Hash()))
+	}
+	if _, _, err := x.s.insertCatchUpBlocks(ctx, []block.IBlock{a, b}, false); err != nil || !x.has(b) {
+		t.Fatalf("the true range: stored %v, err %v", x.has(b), err)
+	}
+}
+
+// A wrong copy of a named block does not take the place of the true one that
+// waits.
+func TestWrongBodyDoesNotReplaceTheWaitingOne(t *testing.T) {
+	x := newBoundNet(t)
+	b := family(1)[0]
+	x.view(40, b) // not a near view
+	x.push(b)
+	x.n.quietly(b, false)
+	x.push(wrongBody(t, b))
+	x.wait("the waiting copy", func() bool { return x.has(b) })
+	if x.wrongOnes() != 0 || len(x.asked) != 0 {
+		t.Fatalf("%d wrong copies used, %d fetches", x.wrongOnes(), len(x.asked))
+	}
+}
+
+// A wrong copy of a block that is stored and applied settles no verdict: the
+// true copy after it is checked and passes.
+func TestWrongBodySettlesNoVerdict(t *testing.T) {
+	for name, road := range map[string]func(x *boundNet, b *block.Block){
+		"gossip": func(x *boundNet, b *block.Block) { x.gossip(b) },
+		"push":   func(x *boundNet, b *block.Block) { x.pushStream(b) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newBoundNet(t)
+			b := family(1)[0]
+			x.view(10, b)
+			x.n.name(b)
+			x.c.mu.Lock()
+			x.c.storeLocked(b)
+			x.c.mu.Unlock()
+			road(x, wrongBody(t, b))
+			settle()
+			if _, known := x.s.p1Verdicts.get(b.Hash()); known {
+				t.Fatal("the wrong copy settled the verdict")
+			}
+			road(x, b)
+			x.wait("the verdict of the true copy", func() bool {
+				passed, known := x.s.p1Verdicts.get(b.Hash())
+				return known && passed
+			})
+		})
+	}
 }

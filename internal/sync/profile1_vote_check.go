@@ -47,6 +47,10 @@ func (s *Service) profile1CheckImported(blk block.IBlock) {
 		}
 		return
 	}
+	// The verdict is kept for the hash, and this may be a peer's copy.
+	if !s.bodyFits("stored", blk) {
+		return
+	}
 	s.deferredCheck(blk)
 }
 

@@ -614,8 +614,6 @@ func TestUnnamedNextLeaderStartsAtOnce(t *testing.T) {
 	}
 }
 
-// Two sealed headers of a view: one pair, and the check of the named one
-// is reported, so that its vote leaves.
 // Two copies of a block that arrive together: the one that finds the other in
 // the slot is not counted as waiting. A block of a far view is.
 func TestSecondCopyIsNotCountedAsWaiting(t *testing.T) {
@@ -647,6 +645,8 @@ func TestSecondCopyIsNotCountedAsWaiting(t *testing.T) {
 	}
 }
 
+// Two sealed headers of a view: one pair, and the check of the named one
+// is reported, so that its vote leaves.
 func TestSealPairIsKept(t *testing.T) {
 	x := newBoundNet(t)
 	bs := family(3)

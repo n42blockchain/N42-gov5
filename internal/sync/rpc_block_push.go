@@ -88,7 +88,7 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 		s.noteLiveSkip("push", blk.Number64().Uint64(), blk.Hash())
 		return
 	}
-	if s.holdUnnamed(blk) || !s.bodyFits("push", blk) {
+	if s.holdUnnamed("push", blk) {
 		return
 	}
 	s.importPushed(blk, concurrent)
