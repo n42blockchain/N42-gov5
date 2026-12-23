@@ -224,6 +224,87 @@ func TestMovedLockIsJudgedWhenHandled(t *testing.T) {
 	r.wantBuilds("proposed meanwhile")
 }
 
+// Profile 1: a view is not reserved for a block on the former lock, so the one on the
+// present lock leaves; after it no other.
+func TestViewIsNotReservedForTheFormerLock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out := newP1Engine(t, setup, 0)
+	e.SetVoteJournal(&aaJournal{out: out, early: map[ViewNumber]bool{}})
+	e.mu.Lock()
+	if err := e.advanceToView(4); err != nil {
+		t.Fatal(err)
+	}
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 2, BlockHash: types.Hash{2}})
+	e.mu.Unlock()
+	stale, fresh, other := types.Hash{0xA1}, types.Hash{0xA2}, types.Hash{0xA3}
+	e.noteProfile1Header(stale, 4, types.Hash{2})
+	e.noteProfile1Header(fresh, 4, types.Hash{3})
+	e.noteProfile1Header(other, 4, types.Hash{3})
+	drainOutputs(out)
+	qc := p1VoteQC(t, setup, p1TestIdentity, 3, types.Hash{3})
+	if err := am38Deliver(t, e, am38Timeout(setup, e, 4, 1, qc)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countOutputs(drainOutputs(out), OutputLockMoved, 0); n != 1 {
+		t.Fatalf("%d outputs for one change of the lock", n)
+	}
+	if got := e.ReserveSealedBlock(4, stale); got != "parent_not_locked" {
+		t.Fatalf("block on the former lock: %q", got)
+	}
+	if got := e.ReserveSealedBlock(4, fresh); got != "" {
+		t.Fatalf("block on the lock refused: %q", got)
+	}
+	if got := e.ReserveSealedBlock(4, other); got == "" {
+		t.Fatal("a second block leaves for the view")
+	}
+	// The reserved block may leave again, whatever the lock is then.
+	e.mu.Lock()
+	lock := e.roundState.LockedQC().Clone()
+	e.roundState.lockedQC.BlockHash = types.Hash{9}
+	e.mu.Unlock()
+	if got := e.ReserveSealedBlock(4, fresh); got != "" {
+		t.Fatalf("the reserved block refused: %q", got)
+	}
+	e.mu.Lock()
+	e.roundState.lockedQC = lock
+	e.mu.Unlock()
+	for _, h := range []types.Hash{stale, fresh, other} {
+		if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: h}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgProposal); n != 1 {
+		t.Fatalf("%d proposals in the view, want 1", n)
+	}
+}
+
+// Profile 1: a block sealed ahead for the next view of the tenure has a parent that is
+// not the lock's block yet, and its view is reserved.
+func TestViewIsReservedAheadOfTheLock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, out := newP1Engine(t, setup, 0)
+	e.SetVoteJournal(&aaJournal{out: out, early: map[ViewNumber]bool{}})
+	e.mu.Lock()
+	e.leaderTenure = 4
+	if err := e.advanceToView(16); err != nil {
+		t.Fatal(err)
+	}
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 15, BlockHash: types.Hash{2}})
+	e.mu.Unlock()
+	if !e.LeadsView(16) || !e.LeadsView(17) {
+		t.Fatal("not the leader of both views")
+	}
+	now, next := types.Hash{0xA1}, types.Hash{0xA2}
+	e.noteProfile1Header(now, 16, types.Hash{2})
+	e.noteProfile1Header(next, 17, now)
+	if got := e.ReserveSealedBlock(16, now); got != "" {
+		t.Fatalf("the block for the present view refused: %q", got)
+	}
+	if got := e.ReserveSealedBlock(17, next); got != "" {
+		t.Fatalf("the block for the next view refused: %q", got)
+	}
+}
+
 // Profile 1: at or below the vote floor the lock's move asks for no build.
 func TestMovedLockBelowTheVoteFloor(t *testing.T) {
 	setup := newTestSetup(t, 4)

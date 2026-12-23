@@ -380,6 +380,13 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 	if view == e.sealReservedView && blockHash == e.sealReservedHash {
 		return ""
 	}
+	// The view is reserved for a block that can be proposed: onBlockReady proposes
+	// none for the present view whose parent is not the lock's block.
+	if parent, ok := e.profile1OwnParent(blockHash); ok && view == e.roundState.CurrentView() {
+		if lock := e.roundState.LockedQC().BlockHash; lock != (types.Hash{}) && parent != lock {
+			return "parent_not_locked"
+		}
+	}
 	if e.voteJournal != nil && e.isMember() {
 		st := e.snapshotState()
 		st.SealReservedView, st.SealReservedHash = view, blockHash
