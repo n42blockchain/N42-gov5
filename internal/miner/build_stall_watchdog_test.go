@@ -17,6 +17,7 @@
 package miner
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,24 +68,25 @@ func TestBuildStallWatchdogFiresAfterThreshold(t *testing.T) {
 	wd.SetBlockNumber(13659711)
 	wd.SetStep("alignAppliedBranch")
 
-	deadline := time.After(2 * time.Second)
+	// The file is there before its content is: read it until it is a dump.
+	deadline, last := time.After(2*time.Second), "no file"
 	for {
 		if dumps := countDumps(t, dir); len(dumps) == 1 {
 			data, err := os.ReadFile(filepath.Join(dir, dumps[0]))
 			if err != nil {
 				t.Fatalf("read dump: %v", err)
 			}
-			if !strings.Contains(string(data), "goroutine ") {
-				t.Fatalf("dump does not look like a goroutine stack: %q", string(data))
-			}
 			if !strings.Contains(dumps[0], "build-stall-13659711-") {
 				t.Fatalf("dump name %q does not carry the block number", dumps[0])
 			}
-			return
+			if strings.Contains(string(data), "goroutine ") {
+				return
+			}
+			last = fmt.Sprintf("%q", data)
 		}
 		select {
 		case <-deadline:
-			t.Fatal("watchdog did not write a dump within the deadline")
+			t.Fatalf("watchdog did not write a goroutine dump within the deadline: %s", last)
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
