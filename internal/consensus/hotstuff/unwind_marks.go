@@ -106,7 +106,7 @@ func (s *Service) dropCommittedFromUnwind(hashes []types.Hash) []types.Hash {
 		return hashes
 	}
 	out := make([]types.Hash, 0, len(hashes))
-	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		var committedNum uint64
 		haveCommitted := false
 		if ch := rawdb.ReadHotStuffCommittedHead(tx); ch != (types.Hash{}) {
@@ -126,7 +126,11 @@ func (s *Service) dropCommittedFromUnwind(hashes []types.Hash) []types.Hash {
 			out = append(out, h)
 		}
 		return nil
-	})
+	}); err != nil {
+		// Not known: all of them. The engine keeps its own committed block.
+		log.Warn("hotstuff: unwind notice taken without the committed-block check", "err", err)
+		return hashes
+	}
 	return out
 }
 
