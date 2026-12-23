@@ -97,7 +97,9 @@ const (
 	// walk beyond importedParents' window (gov5 N42_FLOOR_LAG_HEADERS, on
 	// here), so a member behind on import still resolves its ancestry.
 	chParentWindow = 1024
-	// chMaxWalk bounds the ancestry walk; past it the verdict is wait.
+	// chMaxWalk bounds the ancestry walk of one check. Past it the verdict is
+	// wait; on profile 1 the next check goes on where this one stopped
+	// (header_walk.go).
 	chMaxWalk = 4*MaxImportedBlocks + chParentWindow
 )
 
@@ -127,6 +129,8 @@ type committedHeadState struct {
 	waiting waitingCommits
 	// forked: a verified commit found beside the chain of another one.
 	forked types.Hash
+	// walks: long walks already made, by their lower end (header_walk.go).
+	walks map[types.Hash]headerWalk
 	// heldCommit: a commit vote whose verdict was wait.
 	heldCommit *PrepareQCMsg
 	// prepareWait: a Round-1 vote of prepareWaitView saw wait.
@@ -160,7 +164,7 @@ type noteKey struct {
 func (e *ConsensusEngine) SetCommittedChain(r CommittedChainReader) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.ch.chain = r
+	e.ch.chain, e.ch.walks = r, nil
 }
 
 // recordCommittedHeadParent keeps a hash-bound parent link for the walk.
@@ -312,6 +316,16 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 		return headRefuse, cNum, cHash
 	}
 	// Phase 2: heights are known from here; walk down to C's height.
+	if e.profile1() {
+		switch at, known := e.ancestorAt(cur, num, cHash, cNum); {
+		case !known:
+			return headWait, cNum, cHash
+		case at == cHash:
+			return headAllow, cNum, cHash
+		default:
+			return headRefuse, cNum, cHash
+		}
+	}
 	for num > cNum+1 {
 		if steps++; steps > chMaxWalk {
 			return headWait, cNum, cHash
@@ -362,6 +376,19 @@ func (e *ConsensusEngine) ancestorOfCommitted(blockHash types.Hash, n, cNum uint
 			return headAllow
 		}
 		return headRefuse
+	}
+	if e.profile1() {
+		if e.canonicalAt(cHash, cNum) && e.canonicalAt(blockHash, n) {
+			return headAllow
+		}
+		switch at, known := e.ancestorAt(cHash, cNum, blockHash, n); {
+		case !known:
+			return headWait
+		case at == blockHash:
+			return headAllow
+		default:
+			return headRefuse
+		}
 	}
 	cur := cHash
 	for num := cNum; num > n; num-- {
@@ -645,8 +672,13 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 		hi, hiNum, lo, loNum = mHash, mNum, qc.BlockHash, cNum
 	}
 	cur := hi
+	// On profile 1 this walk has no bound: it runs once, before the engine does.
+	p1 := e.profile1()
+	if p1 && e.canonicalAt(hi, hiNum) && e.canonicalAt(lo, loNum) {
+		cur, hiNum = lo, loNum
+	}
 	for n := hiNum; n > loNum; n-- {
-		if hiNum-n > chMaxWalk {
+		if !p1 && hiNum-n > chMaxWalk {
 			return undecided("walk-limit", "committedNumber", cNum, "marker", mHash, "markerNumber", mNum,
 				"maxWalk", chMaxWalk)
 		}
