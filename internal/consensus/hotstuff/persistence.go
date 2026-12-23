@@ -88,6 +88,11 @@ type ConsensusState struct {
 	// after the undecided commit, u32-length-prefixed (8 bytes). Older decoders
 	// ignore it.
 	LeastVoteFloor ViewNumber
+	// endsAbstention marks, in memory only, the one write that ends an
+	// abstention (tryEndAbstentionLocked): the merge then takes the floor
+	// although the abstaining record is in a later view. The member signed
+	// nothing on the way there.
+	endsAbstention bool
 
 	// EntryTC and EntryJC are the V14-1 durability records (JC amendment,
 	// AM38 item 9): the highest TC this node holds ("entered by TC") and the
@@ -483,6 +488,10 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 		return rec.VoteFloorPending && (merged.VoteFloor == 0 || merged.VoteFloor < max(rec.View, JournalEnter(rec, EnterRule{})))
 	}
 	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || open(state) || open(prev)
+	if state.endsAbstention {
+		merged.VoteFloorPending = false
+	}
+	merged.endsAbstention = false
 	merged.LeastVoteFloor = max(merged.LeastVoteFloor, prev.LeastVoteFloor)
 	if merged.VoteFloorPending {
 		merged.VoteFloor = 0

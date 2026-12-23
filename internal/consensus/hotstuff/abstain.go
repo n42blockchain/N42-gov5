@@ -75,36 +75,48 @@ func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) err
 }
 
 // tryEndAbstentionLocked ends the abstention if the condition holds now, against
-// the highest floor collected so far or kept in the record. It runs after every event, not while a
-// certificate is being adopted, because an adoption can still be undone. If the
-// record cannot be written the member goes on abstaining. Caller must hold e.mu.
+// the highest floor collected so far or kept in the record. It runs after every
+// event, not while a certificate is being adopted, because an adoption can still
+// be undone. If the record cannot be written the member goes on abstaining.
+// Caller must hold e.mu.
 func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	if !e.silentLocked() || e.collectedFloor == 0 || e.voteJournal == nil || e.restoreHalt != nil {
 		return
 	}
 	commit := e.persistableCommitted() // the highest one whose block is on the own chain
+	known := max(e.collectedFloor, e.leastFloor)
 	// A CommitQC that came by another road than a Decide of the own view is the
 	// lock only.
-	if lock := e.roundState.LockedQC(); lock.View > commit.View && !e.commitUnplaced(lock) && e.verifiedCommitQC(lock) {
+	if lock := e.roundState.LockedQC(); lock.View > max(commit.View, known) && !e.commitUnplaced(lock) && e.adoptedCommitQC(lock) {
 		commit = lock.Clone()
 	}
-	known := max(e.collectedFloor, e.leastFloor)
 	if commit.View <= known {
 		return
 	}
 	// A higher lock stays: it only makes this member refuse more.
 	e.roundState.UpdateLockedQC(&commit)
+	e.raisePersistedLock(&commit) // its block is placed; it is in the record of the end
 	prevFloor := e.voteFloor
 	// The floor covers every view this member has been in while it abstained, so
 	// it gives no vote in the present one. By that the merge knows it from an
 	// older one: no snapshot taken before the end brings the abstention back.
 	e.voteFloor = max(e.voteFloor, known, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), e.enterRuleLocked()))
 	e.floorPending = false
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	st := e.snapshotState()
+	st.endsAbstention = true // also if the record names a view this member does not know of
+	if err := e.voteJournal.JournalVote(st); err != nil {
 		e.voteFloor, e.floorPending = prevFloor, true
 		log.Error("hotstuff: the end of the abstention is not journalled, still abstaining", "floor", known, "commitView", commit.View, "err", err)
 		return
 	}
 	log.Warn("hotstuff: abstention ended by a commit above the collected floor (ruling 52 h)",
 		"collected", known, "floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
+}
+
+// adoptedCommitQC reports whether the adopted certificate qc is a CommitQC. It
+// is asked after every event, so it pays no pairing for a certificate that was
+// verified before, in either domain. Caller must hold e.mu.
+func (e *ConsensusEngine) adoptedCommitQC(qc *QuorumCertificate) bool {
+	vs, exact := e.exactSetForViewLocked(qc.View)
+	return exact && !e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) && e.verifyCommitQCWithSet(qc, vs) == nil
 }

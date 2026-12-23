@@ -245,3 +245,55 @@ func TestAbstentionEndsByACommitQCInALock(t *testing.T) {
 		}
 	}
 }
+
+// The record can name a view that the engine does not know of, here by a
+// committed QC that does not verify. The end is written all the same.
+func TestEndIsWrittenOverAHigherRecord(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	bad := p1VoteQC(t, setup, p1TestIdentity, 50, types.Hash{0x50}) // no CommitQC
+	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveConsensusState(tx, &ConsensusState{View: 5, LockedQC: GenesisQC(), LastCommittedQC: bad, VoteFloorPending: true})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, e := v14P1Service(t, setup, base, newV14Net("p0"))
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.SetViewReportFloor(21, 0); err != nil {
+		t.Fatal(err)
+	}
+	commitTo(t, setup, e, 23, types.Hash{0x23}, types.Hash{0x20})
+	floor, pending := e.VoteFloor()
+	if pending || floor != 24 {
+		t.Fatalf("floor %d pending %v, want 24", floor, pending)
+	}
+	if st := am43Load(t, base); st.VoteFloorPending || st.VoteFloor != floor {
+		t.Fatalf("record: floor %d pending %v, want %d", st.VoteFloor, st.VoteFloorPending, floor)
+	}
+}
+
+// The CommitQC that ends the abstention is the lock of the same record, also
+// when its block is known only as the committed one.
+func TestEndRecordHoldsItsCommitAsLock(t *testing.T) {
+	setup, block := newTestSetup(t, 4), types.Hash{0x20}
+	e, _, j := v14Requester(t, setup, 3)
+	if err := p1Deliver(e, MsgDecide, &Decide{View: 20, BlockHash: block, CommitQC: p1CommitQC(t, setup, p1TestIdentity, 20, block)}); err != nil {
+		t.Fatal(err)
+	}
+	e.NoteCommittedOnOwnChain(block)
+	if _, _, err := e.SetViewReportFloor(21, 0); err != nil {
+		t.Fatal(err)
+	}
+	qc := p1CommitQC(t, setup, p1TestIdentity, 25, block)
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCCommit, CertView: 25, QC: &qc}); err != nil {
+		t.Fatal(err)
+	}
+	if floor, pending := e.VoteFloor(); pending || floor != 26 {
+		t.Fatalf("floor %d pending %v, want 26", floor, pending)
+	}
+	if st := j.load(t); st.VoteFloorPending || st.LockedQC.View != 25 {
+		t.Fatalf("record: pending %v lock %d, want 25", st.VoteFloorPending, st.LockedQC.View)
+	}
+}
