@@ -633,7 +633,8 @@ func TestOlderVoteStoreKeepsAbstention(t *testing.T) {
 // TestOlderVoteStoreNeverEndsAbstention: as above with floors that cover view
 // 16, from a store that is behind the chaindata or ahead of it. A block of a later
 // view may be on the disk, so only a floor given after the loss ends the
-// abstention, in both stores.
+// abstention, in both stores. That the operator's 40 passes after a dropped 50
+// is a known limit: the log names the 50, the record does not.
 func TestOlderVoteStoreNeverEndsAbstention(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	for _, c := range []struct {
@@ -665,6 +666,41 @@ func TestOlderVoteStoreNeverEndsAbstention(t *testing.T) {
 			if got, pending := start(db, given); got != 40 || pending {
 				t.Fatalf("floor %d pending %v, want 40", got, pending)
 			}
+		}
+	}
+}
+
+// TestReportFloorReachesChaindata: a floor from view reports is in the vote
+// store first. After a crash before the write to chaindata the member abstains
+// again; after it the floor stays, also when a snapshot of the state from before
+// the floor is written later.
+func TestReportFloorReachesChaindata(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for _, written := range []bool{false, true} {
+		path, db := filepath.Join(t.TempDir(), "votes"), memdb.NewTestDB(t)
+		abstaining := func() *ConsensusState {
+			return &ConsensusState{View: 16, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true}
+		}
+		restartSaveJournal(t, &Service{db: db}, abstaining())
+		s, _ := floorVoteStoreService(t, setup, db, path, -1)
+		if err := s.seedVoteStore(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.voteDB.Update(context.Background(), func(tx kv.RwTx) error { return RaiseJournalledVoteFloor(tx, 20) }); err != nil {
+			t.Fatal(err)
+		}
+		if written {
+			s.journalReportFloor(20)
+			restartSaveJournal(t, &Service{db: db}, abstaining())
+		}
+		s.cancel()
+		s.closeVoteStore()
+		s, e := floorVoteStoreService(t, setup, db, path, -1)
+		floor, pending := e.VoteFloor()
+		s.cancel()
+		s.closeVoteStore()
+		if pending == written || (written && floor != 20) {
+			t.Fatalf("written %v: floor %d pending %v", written, floor, pending)
 		}
 	}
 }
