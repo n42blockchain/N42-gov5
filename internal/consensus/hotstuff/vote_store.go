@@ -301,6 +301,9 @@ func (s *Service) openVoteStore() (retErr error) {
 		if epochs.Active == nil {
 			return fmt.Errorf("independent vote store lost its active epoch")
 		}
+		if err = s.reopenAbstentionOfOlderStore(db, journal); err != nil {
+			return err
+		}
 		err = s.db.Update(s.ctx, func(tx kv.RwTx) error {
 			main, e := LoadConsensusState(tx)
 			if e != nil {
@@ -331,6 +334,42 @@ func (s *Service) openVoteStore() (retErr error) {
 		}
 	}
 	s.voteDB = db
+	return nil
+}
+
+// reopenAbstentionOfOlderStore: an older vote store was put back beside the
+// chaindata of a member that abstains. Its floor must also cover the headers on
+// the disk (rule 5e); a lower one is dropped from journal and from the store db,
+// and the member goes on abstaining. The view tells the older store: a member
+// that got its floor later wrote the vote store last.
+func (s *Service) reopenAbstentionOfOlderStore(db kv.RwDB, journal *ConsensusState) error {
+	var (
+		main   *ConsensusState
+		stored ViewNumber
+	)
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		if main, err = LoadConsensusState(tx); err != nil {
+			return err
+		}
+		if main == nil || !main.VoteFloorPending || journal.VoteFloorPending || journal.View >= main.View {
+			main = nil
+			return nil
+		}
+		stored, _, err = highestStoredHeaderView(tx)
+		return err
+	}); err != nil {
+		return fmt.Errorf("check the vote store's floor against the stored blocks: %w", err)
+	}
+	if main == nil || journal.VoteFloor >= stored {
+		return nil
+	}
+	log.Warn("hotstuff: the floor of an older vote store does not cover the stored blocks, still abstaining",
+		"floor", journal.VoteFloor, "storedView", stored)
+	journal.VoteFloor, journal.VoteFloorPending = 0, true
+	if err := db.Update(s.ctx, func(tx kv.RwTx) error { return writeConsensusState(tx, journal) }); err != nil {
+		return fmt.Errorf("drop the floor of an older vote store: %w", err)
+	}
 	return nil
 }
 

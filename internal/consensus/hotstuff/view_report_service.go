@@ -167,7 +167,7 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 			if cfg.StoredView != nil {
 				stored, err := cfg.StoredView()
 				if err != nil {
-					log.Error("hotstuff: no view report floor, the stored headers are not readable, still abstaining", "n0", n0, "err", err)
+					log.Error("hotstuff: no view report floor, the stored headers are not readable, still abstaining; if this goes on, the member needs a new data directory", "n0", n0, "err", err)
 					continue
 				}
 				minFloor = max(minFloor, stored)

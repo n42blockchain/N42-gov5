@@ -137,7 +137,8 @@ func (s *Service) storedHeaderView() (view ViewNumber, blocks bool, err error) {
 func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 	view, blocks, err := s.storedHeaderView()
 	if err != nil {
-		return fmt.Errorf("check the operator vote floor against the stored blocks: %w", err)
+		return fmt.Errorf("check the operator vote floor against the stored blocks: %w (while a stored header cannot be read this member takes no floor; "+
+			"it needs a new data directory)", err)
 	}
 	if !blocks || floor > view {
 		return nil
@@ -157,11 +158,12 @@ func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 // before its record was lost. The certificate can be of the own view (the lock
 // is raised in place), or be carried by a message for a later view that waits
 // in the buffer; without this the record would name neither, since the lock
-// written there is the durable one (AM35). It moves no view. A failed write is
+// written there is the durable one (AM35). A certificate that leads to no view
+// above the own one is not kept: the recorded view covers it. It moves no view. A failed write is
 // logged only: the certificate is then forgotten at a restart (a known limit of
 // rule 5e). Caller must hold e.mu.
 func (e *ConsensusEngine) noteCertWhileAbstaining(qc *QuorumCertificate) {
-	if !e.floorPending || !e.profile1() || qc == nil || qc.View == 0 || (e.entryQC != nil && qc.View <= e.entryQC.View) {
+	if !e.floorPending || !e.profile1() || qc == nil || qc.View < e.roundState.CurrentView() || qc.View == 0 || (e.entryQC != nil && qc.View <= e.entryQC.View) {
 		return
 	}
 	e.keepEntryQCLocked(qc)

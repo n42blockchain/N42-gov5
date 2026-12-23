@@ -465,7 +465,8 @@ type ConsensusEngine struct {
 	// Guarded by e.mu.
 	joinCert *JoinCertificate
 
-	// entryQC is the highest verified QC this node entered a view by (a QC
+	// entryQC is the highest verified QC this node entered a view by, or was
+	// given while it abstained (noteCertWhileAbstaining) (a QC
 	// view jump, a view-report QC): journalled unclamped with the view
 	// entry (V14-1, EntryQC) and counted for enter() and V14-1 reports. It
 	// is never the lock: the lock written to disk stays AM35-clamped.

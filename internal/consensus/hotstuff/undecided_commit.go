@@ -105,6 +105,11 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 		recorded, dropped = nil, true
 	}
 	for _, qc := range []*QuorumCertificate{recorded, e.entryQC} {
+		// An entry QC of the own view or a later one entered no view: it came
+		// while this member abstained and is kept for the floor only.
+		if qc != recorded && qc != nil && qc.View >= e.roundState.CurrentView() {
+			continue
+		}
 		if qc == nil || qc.View <= e.roundState.LastCommittedQC().View || !e.verifiedCommitQC(qc) {
 			continue
 		}
