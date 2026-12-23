@@ -740,6 +740,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	// below, so from here the timer only paces its re-broadcasts, at
 	// now + base_eff, never anchored (ruling on gap 2).
 	e.rearmBase(targetView)
+	e.fetchWithheldBlocksLocked()
 	ownSignature, err := e.signLocked(e.timeoutSigningMessage(targetView))
 	if err != nil {
 		log.Error("hotstuff: not sending Timeout, signing is latched (AM50)", "view", targetView, "err", err)
