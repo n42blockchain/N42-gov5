@@ -454,7 +454,7 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	// the abstaining record ends its abstention, so a stale abstaining snapshot
 	// cannot re-open it. A lower one, from an older vote store, does not: the
 	// key may have signed in the views between. It is dropped then, because
-	// every reader takes a floor above zero as the end of the abstention; the
+	// RestoreVoteFloor takes a floor above zero as the end of the abstention; the
 	// floor that ends it must cover the view and is higher anyway.
 	if prev.VoteFloor > merged.VoteFloor {
 		merged.VoteFloor = prev.VoteFloor
