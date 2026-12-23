@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -480,12 +481,23 @@ func (a *EngineStateAdapter) executePayloadDetailedMode(blk *block.Block, parent
 	return a.executePayloadDetailedModeWithParent(blk, types.Hash{}, parentBeaconRoot, expectedRequests, withdrawals, allowMissingExpectedBloom, persist, parentState, false)
 }
 
-func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Block, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, withdrawals []*Withdrawal, allowMissingExpectedBloom, persist bool, parentState *engineStateOverlay, fastVerify bool) (_ *enginePayloadExecutionResult, retErr error) {
+func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Block, parentHash types.Hash, parentBeaconRoot *types.Hash, expectedRequests []hexutil.Bytes, withdrawals []*Withdrawal, allowMissingExpectedBloom, persist bool, parentState *engineStateOverlay, fastVerify bool) (res *enginePayloadExecutionResult, retErr error) {
+	var ibs *state.IntraBlockState
+	// validationError carries the payload's own faults, retErr everything that
+	// says nothing about the payload.
 	// A failed block leaves the read cache holding values memoized from this
 	// (about to be rolled back) tx — drop them. The batch path additionally
 	// purges on every SetBatchTx.
 	defer func() {
-		if retErr != nil {
+		var fault payloadFault
+		if errors.As(retErr, &fault) {
+			res, retErr = &enginePayloadExecutionResult{stateRoot: blk.StateRoot(), validationError: fault.err}, nil
+		} else if retErr == nil && res.validationError != nil {
+			if err := executionError(ibs, nil); err != nil {
+				res, retErr = nil, err
+			}
+		}
+		if retErr != nil || res.validationError != nil {
 			a.hashedReadCache.PurgeAll()
 		}
 	}()
@@ -648,7 +660,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 			writer = state.NewPlainStateWriterNoHistory(tx)
 		}
 	}
-	ibs := state.New(reader)
+	ibs = state.New(reader)
 	ibs.BeginWriteCodes()
 	trc := ethel.SetupStateRootComputer(tx, ibs)
 	if a.hashedCanonical {
@@ -714,7 +726,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		ibs.EnableBlockAccessList()
 	}
 	if err := internalcore.ProcessExecutionBlockStart(parentBeaconRoot, a.chainCfg, ibs, header, a.engine); err != nil {
-		return nil, err
+		return nil, executionError(ibs, err)
 	}
 	gasDiag := os.Getenv("N42_GAS161") != ""
 	if gasDiag {
@@ -786,7 +798,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 					"to", fmt.Sprintf("%v", txn.To()), "hash", txn.Hash().Hex(), "err", err,
 					"raw", fmt.Sprintf("%x", enc))
 			}
-			return nil, err
+			return nil, executionError(ibs, err)
 		}
 		if gasDiag {
 			st := uint64(99)
@@ -815,7 +827,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		// the out-of-band BAL service can serve it. System-call writes are not yet
 		// harvested; producer and verifier omit them identically.
 		if want := header.BlockAccessListHash; want == nil || *want != got {
-			return nil, fmt.Errorf("block access list hash mismatch: header %v, computed %s", want, got.Hex())
+			return nil, executionError(ibs, fmt.Errorf("block access list hash mismatch: header %v, computed %s", want, got.Hex()))
 		}
 		if raw, eerr := b.EncodeRLP(); eerr == nil {
 			_ = rawdb.WriteBlockAccessList(tx, blk.Hash(), raw)
@@ -922,7 +934,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	applyExecutionWithdrawals(ibs, withdrawals)
 	var actualRequests []hexutil.Bytes
 	if actualRequests, err = internalcore.ProcessExecutionBlockEnd(receipts, a.chainCfg, ibs, header, a.engine); err != nil {
-		return nil, err
+		return nil, executionError(ibs, err)
 	}
 	if specBAL {
 		if err := validateBlockAccessList(ibs.BlockAccessList(), header); err != nil {

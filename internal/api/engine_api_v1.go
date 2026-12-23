@@ -1035,9 +1035,6 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 		if noPayloadVerdict(err) {
 			return nil, err
 		}
-		if err != nil {
-			return e.invalidPayloadStatus(err.Error(), blk, blockHash, &parentHash, body), nil
-		}
 		if result.validationError != nil {
 			return e.invalidPayloadStatus(result.validationError.Error(), blk, blockHash, &parentHash, body), nil
 		}
