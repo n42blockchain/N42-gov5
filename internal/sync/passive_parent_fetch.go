@@ -82,7 +82,7 @@ func (s *Service) insertCatchUpAuthorized(blocks []block.IBlock) (int, error) {
 // block. The parent hash is named by a peer, so it is fetched without
 // branch-switch authority.
 func (s *Service) fetchMissingParent(child block.IBlock) {
-	hash, maxView := child.ParentHash(), s.parentViewLimit(child)
+	hash, maxView := child.ParentHash(), s.parentViewLimit(child, unaskedView)
 	if synclegacy.FutureAuthority.On() {
 		s.fetchBlockByHash(hash, maxView)
 		return
@@ -130,14 +130,14 @@ func (s *Service) fetchPassive(hash types.Hash, maxView uint64, depth int) {
 			}
 			defer s.passiveImporting.Delete(hash)
 			s.observeCatchUpBlock(hash, blk.Number64().Uint64())
-			s.importPassive(blk, depth)
+			s.importPassive(blk, maxView, depth)
 		}(pid)
 	}
 }
 
 // importPassive inserts a passively fetched block without branch-switch
 // authority and notifies the engine only on applied-state evidence.
-func (s *Service) importPassive(blk block.IBlock, depth int) {
+func (s *Service) importPassive(blk block.IBlock, maxView uint64, depth int) {
 	if s.rejectBadBlock(s.ctx, blk) {
 		return
 	}
@@ -148,7 +148,7 @@ func (s *Service) importPassive(blk block.IBlock, depth int) {
 	}
 	if _, err := s.cfg.chain.InsertChain([]block.IBlock{blk}); err != nil {
 		if isAncestorError(err) {
-			s.fetchPassive(blk.ParentHash(), s.parentViewLimit(blk), depth+1)
+			s.fetchPassive(blk.ParentHash(), s.parentViewLimit(blk, maxView), depth+1)
 			return
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {
