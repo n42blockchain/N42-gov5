@@ -1,6 +1,7 @@
 package node
 
 import (
+	"net"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -40,4 +41,37 @@ func TestNodeHoldsDataDirLockUntilClose(t *testing.T) {
 	n, err = NewNode(nodeTNewContext(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, n.Close())
+}
+
+// A Start that fails before the sync services run leaves nothing for Close to
+// wait for.
+func TestCloseAfterFailedStartDoesNotWaitForSync(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer lis.Close()
+
+	dir := t.TempDir()
+	cfg := nodeTAuthRPCConfig(dir)
+	cfg.P2PCfg.LocalIP = "127.0.0.1"
+	cfg.NodeCfg.AuthPort = lis.Addr().(*net.TCPAddr).Port
+	n, err := NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	require.Error(t, n.Start())
+
+	begin := time.Now()
+	require.NoError(t, n.Close())
+	require.Less(t, time.Since(begin), 8*time.Second)
+	require.True(t, nodeTDataDirFree(t, dir))
+}
+
+func TestStartedNodeStopsItsSyncServices(t *testing.T) {
+	cfg := nodeTMinimalConfig(t.TempDir())
+	cfg.P2PCfg.LocalIP = "127.0.0.1"
+	n, err := NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	err = n.Start()
+	launched := n.syncLaunched
+	require.NoError(t, n.Close())
+	require.NoError(t, err)
+	require.True(t, launched)
 }

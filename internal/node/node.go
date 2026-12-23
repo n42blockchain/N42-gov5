@@ -181,6 +181,7 @@ type Node struct {
 	state         int           // Tracks state of node lifecycle
 	shutDown      chan struct{} // Channel to wait for termination notifications
 	dirLock       *flock.Flock  // prevents concurrent use of instance directory
+	syncLaunched  bool          // Start got as far as the snap/initial sync goroutine
 
 	miner           *miner.Miner
 	blockChain      common.IBlockChain
@@ -2407,6 +2408,7 @@ func (n *Node) Start() error {
 	// Start sync pipeline: checkpoint sync (optional) -> snap sync -> initial sync.
 	// Checkpoint sync validates a trusted block and sets it as the snap sync pivot.
 	// Snap sync downloads state at the pivot. Initial sync replays remaining blocks.
+	n.syncLaunched = true
 	utils.SafeGo("node/sync-startup", func() {
 		if n.checkpointSync != nil {
 			pivot, err := n.checkpointSync.Start(n.ctx)
@@ -3788,8 +3790,20 @@ func (n *Node) stopServices() []error {
 			// while the sync-startup goroutine observes it.
 			return nil
 		}},
-		{"Snap sync", func() error { return n.snapSync.Stop() }},
-		{"Initial sync", func() error { return n.is.Stop() }},
+		// Stop waits for the end of Start, which a failed node Start may never
+		// have called; the cancelled node context covers that case.
+		{"Snap sync", func() error {
+			if !n.syncLaunched {
+				return nil
+			}
+			return n.snapSync.Stop()
+		}},
+		{"Initial sync", func() error {
+			if !n.syncLaunched {
+				return nil
+			}
+			return n.is.Stop()
+		}},
 		// 6. Sync service (depends on P2P + blockchain, must stop before blockchain closes)
 		{"Sync service", func() error { return n.sync.Stop() }},
 		// 7. Transaction pool
