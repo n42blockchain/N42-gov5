@@ -36,9 +36,15 @@ import (
 // older than the last unwind notice.
 var errUnwoundSinceProbe = errors.New("hotstuff: applied blocks were unwound since the probe")
 
-// appliedProbe reports whether the block's state is applied, and whether the
-// applied marker names it; checked is false when no probe is available.
-type appliedProbe func(hash types.Hash) (applied, head, checked bool)
+// appliedMark is the block the applied marker names; zero when not known.
+type appliedMark struct {
+	number       uint64
+	hash, parent types.Hash
+}
+
+// appliedProbe reports whether the block's state is applied, and the applied
+// marker; checked is false when no probe is available.
+type appliedProbe func(hash types.Hash) (applied bool, head appliedMark, checked bool)
 
 // UnwindCount is the number of unwind notices this engine has taken
 // (profile 1; 0 elsewhere). Read it before the applied probe whose result
@@ -64,7 +70,10 @@ func (h *HotStuff) deliverDurableImport(ce *ConsensusEngine, probe appliedProbe,
 			log.Info("hotstuff: durable import notice withheld, the block is not applied any more", "hash", ev.Hash)
 			return false, nil
 		}
-		ev.CheckUnwinds, ev.AppliedHead = checked, checked && head
+		ev.CheckUnwinds = checked
+		if ev.applied = head; !checked {
+			ev.applied = appliedMark{}
+		}
 		if err := ce.ProcessEvent(ev); !errors.Is(err, errUnwoundSinceProbe) {
 			return true, err
 		}
@@ -79,11 +88,10 @@ func (h *HotStuff) setAppliedProbe(p appliedProbe) {
 }
 
 // blockApplied is the Service's appliedProbe.
-func (s *Service) blockApplied(hash types.Hash) (applied, head, checked bool) {
+func (s *Service) blockApplied(hash types.Hash) (applied bool, head appliedMark, checked bool) {
 	applied, checked, _ = s.blockExecutionStatus(hash)
 	if applied {
-		marker, _, ok := s.appliedHeadBlock()
-		head = ok && marker == hash
+		head = s.appliedHeadBlock()
 	}
 	return applied, head, checked
 }
@@ -91,7 +99,7 @@ func (s *Service) blockApplied(hash types.Hash) (applied, head, checked bool) {
 // ownBlockApplied is the appliedProbe for the leader's own block, which
 // nothing announces a second time. The probe answers a failed read with "not
 // applied", so that answer is asked for again before the notice is given up.
-func (s *Service) ownBlockApplied(hash types.Hash) (applied, head, checked bool) {
+func (s *Service) ownBlockApplied(hash types.Hash) (applied bool, head appliedMark, checked bool) {
 	for try := 0; ; try++ {
 		if applied, head, checked = s.blockApplied(hash); applied || !checked || try == ownBlockProbes-1 {
 			return applied, head, checked

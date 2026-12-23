@@ -1203,7 +1203,7 @@ func (e *ConsensusEngine) evictOldest(fifo []types.Hash) (types.Hash, []types.Ha
 	locked, committed := e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash
 	i := 0
 	for j, h := range fifo {
-		if h != locked && h != committed && h != e.appliedHead {
+		if h != locked && h != committed && h != e.appliedHead.hash {
 			i = j
 			break
 		}
@@ -1213,17 +1213,20 @@ func (e *ConsensusEngine) evictOldest(fifo []types.Hash) (types.Hash, []types.Ha
 	return oldest, fifo[1:]
 }
 
-// noteAppliedHead takes h, which the applied marker named when the notice was
-// sent, as the applied head. Notices come from several goroutines: one that is
-// overtaken by the notice of a descendant does not move the head back. Caller
-// must hold e.mu.
-func (e *ConsensusEngine) noteAppliedHead(h types.Hash) {
-	for a, i := e.appliedHead, 0; a != (types.Hash{}) && i < MaxImportedBlocks; a, i = e.importedParents[a], i+1 {
-		if a == h {
-			return
-		}
+// noteAppliedHead takes the applied marker a sender read as the applied head.
+// Between two unwinds the marker only rises, and an unwind starts anew
+// (TakeUnwind; older readings are refused before this), so the highest reading
+// wins: notices come from several goroutines in any order. The marked block is
+// durable: a missing mark, evicted or never notified, is set. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) noteAppliedHead(m appliedMark) {
+	if m.hash == (types.Hash{}) || e.appliedHead.hash != (types.Hash{}) && m.number < e.appliedHead.number {
+		return
 	}
-	e.appliedHead = h
+	if !e.importedBlocks[m.hash] {
+		e.rememberImported(m.hash, m.parent)
+	}
+	e.appliedHead = m
 }
 
 // rememberImported records that this block is locally imported, retained across

@@ -2272,9 +2272,7 @@ func (s *Service) recoverState() error {
 	// Last, as the applied head: a block written before the stop whose
 	// certificate this member never saw.
 	if s.durableCommitVote() {
-		if head, parent, ok := s.appliedHeadBlock(); ok {
-			ce.MarkAppliedHeadOnRecovery(head, parent)
-		}
+		ce.MarkAppliedHeadOnRecovery(s.appliedHeadBlock())
 	}
 	// Ruling 52: a restored entry certificate whose block is not applied here
 	// is not sent until it is.
@@ -2409,22 +2407,25 @@ func (s *Service) appliedMarkerPresent() bool {
 	return err == nil && present
 }
 
-// appliedHeadBlock returns the block of the applied marker and its parent.
-func (s *Service) appliedHeadBlock() (head, parent types.Hash, ok bool) {
+// appliedHeadBlock returns the block of the applied marker, zero when it cannot
+// be read.
+func (s *Service) appliedHeadBlock() (head appliedMark) {
 	if s.db == nil {
-		return
+		return head
 	}
-	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		number, hash, present, err := rawdb.ReadQMDBApplied(tx)
 		if err != nil || !present {
 			return err
 		}
 		if hdr := rawdb.ReadHeader(tx, types.Hash(hash), number); hdr != nil {
-			head, parent, ok = types.Hash(hash), hdr.ParentHash, true
+			head = appliedMark{number: number, hash: hash, parent: hdr.ParentHash}
 		}
 		return nil
-	})
-	return head, parent, ok
+	}); err != nil {
+		log.Debug("hotstuff: applied marker not read", "err", err)
+	}
+	return head
 }
 
 // restoreFatalExitCode is the process exit status after a runtime AM50

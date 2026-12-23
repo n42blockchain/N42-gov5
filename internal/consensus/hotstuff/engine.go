@@ -184,9 +184,9 @@ type ConsensusEngine struct {
 	importedFIFO    []types.Hash              // insertion order for bounded eviction; blocks stay known-imported across view changes
 	unwinds         uint64                    // unwind notices taken (import_notice.go)
 	// appliedHead is the block of the applied marker, as far as this engine was
-	// told (AppliedHead notices, the unwind notice, the start); its mark is
+	// told (the durable notices, the unwind notice, the start); its mark is
 	// never evicted (evictOldest). Profile 1 only, zero until the first notice.
-	appliedHead types.Hash
+	appliedHead appliedMark
 	// notDurable (AM35): imported blocks known only through the EARLY
 	// execution notice (EventBlockImported with PrePersist set), whose write
 	// has not been reported durable yet. A profile-1 commit vote waits until
@@ -1768,14 +1768,10 @@ func (e *ConsensusEngine) MarkImportedOnRecovery(blockHash, parentHash types.Has
 
 // MarkAppliedHeadOnRecovery is MarkImportedOnRecovery for the block of the
 // applied marker: its mark is also kept from eviction.
-func (e *ConsensusEngine) MarkAppliedHeadOnRecovery(blockHash, parentHash types.Hash) {
-	if blockHash == (types.Hash{}) {
-		return
-	}
+func (e *ConsensusEngine) MarkAppliedHeadOnRecovery(m appliedMark) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.rememberImported(blockHash, parentHash)
-	e.appliedHead = blockHash
+	e.noteAppliedHead(m)
 }
 
 // RestoreVoteCommitments reinstates the journalled vote commitments after a
@@ -2058,9 +2054,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 		if event.Executed {
 			e.rememberExecuted(event.Hash)
 		}
-		if event.AppliedHead {
-			e.noteAppliedHead(event.Hash)
-		}
+		e.noteAppliedHead(event.applied)
 		return e.onBlockImportedAt(event.Hash, event.TxRootHash, event.ParentHash, event.PrePersist)
 	case EventBlockChecked:
 		return e.onBlockChecked(event.Hash, event.ParentHash)
@@ -2131,9 +2125,9 @@ type ConsensusEvent struct {
 	// (import_notice.go).
 	CheckUnwinds bool
 	Unwinds      uint64
-	// AppliedHead, EventBlockImported only: the applied marker named this
-	// block when the sender probed (import_notice.go).
-	AppliedHead bool
+	// applied, EventBlockImported only: the applied marker when the sender
+	// probed (import_notice.go), whatever block the event is for.
+	applied appliedMark
 	// ReceivedAt is S14's diagnostic arrival stamp for an EventMessage: the
 	// first line of the network handler (processGossipMessage), before
 	// decode. Zero unless N42_CONTENTION_DIAG=1; every downstream contention

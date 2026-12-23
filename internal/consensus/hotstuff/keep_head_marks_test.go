@@ -17,10 +17,11 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
-// p1Applied is a durable notice of the block the applied marker names.
+// p1Applied is a durable notice of the block the applied marker names; its
+// height is the first byte of the hash.
 func p1Applied(t *testing.T, e *ConsensusEngine, h, parent types.Hash) {
 	t.Helper()
-	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: h, ParentHash: parent, AppliedHead: true}); err != nil {
+	if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: h, ParentHash: parent, applied: appliedMark{uint64(h[0]), h, parent}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -94,7 +95,7 @@ func TestAppliedHeadKeepsItsMark(t *testing.T) {
 			p1Applied(t, e, b2, head)
 			p1Applied(t, e, b3, b2)
 			fail(0xC0, b3) // takes the marks of all but b3
-			e.TakeUnwind([]types.Hash{b3, b2}, head, parent)
+			e.TakeUnwind([]types.Hash{b3, b2}, appliedMark{uint64(head[0]), head, parent})
 			if e.importedBlocks[b2] || e.importedBlocks[b3] {
 				t.Fatal("a reverted block kept its mark")
 			}
@@ -150,25 +151,25 @@ func TestAppliedHeadIsMarkedFromTheStore(t *testing.T) {
 	if err := s.recoverState(); err != nil {
 		t.Fatal(err)
 	}
-	if !recImported(e, b11) || e.appliedHead != b11 {
+	if !recImported(e, b11) || e.appliedHead != (appliedMark{11, b11, b10}) {
 		t.Fatal("the applied head is not marked at the start")
 	}
 	for _, order := range [][]types.Hash{{b13, b12}, {b12, b13}} {
-		if base, parent := s.unwoundTo(order); base != b11 || parent != b10 {
-			t.Fatalf("unwound to %x on %x", base, parent)
+		if base := s.unwoundTo(order); base != (appliedMark{11, b11, b10}) {
+			t.Fatalf("unwound to %+v", base)
 		}
 	}
 	// The hook: 12 and 13 were applied and are reverted; the mark of 11 is gone.
 	e.rememberImported(b13, b12)
-	e.appliedHead = b13 // no headers: the head is unknown, and not a reverted block
-	if e.DropUnwoundImports([]types.Hash{b13}); e.appliedHead != (types.Hash{}) {
+	e.appliedHead = appliedMark{13, b13, b12} // no headers: the head is unknown, and not a reverted block
+	if e.DropUnwoundImports([]types.Hash{b13}); e.appliedHead != (appliedMark{}) {
 		t.Fatal("a reverted block stayed the applied head")
 	}
 	e.rememberImported(b13, b12)
-	e.appliedHead = b13
+	e.appliedHead = appliedMark{13, b13, b12}
 	delete(e.importedBlocks, b11)
 	s.NotifyBlocksUnwound([]types.Hash{b13, b12})
-	if !recImported(e, b11) || recImported(e, b13) || e.appliedHead != b11 {
+	if !recImported(e, b11) || recImported(e, b13) || e.appliedHead != (appliedMark{11, b11, b10}) {
 		t.Fatal("the unwind did not give the applied head its mark back")
 	}
 }
@@ -218,12 +219,12 @@ func TestAppliedHeadComesFromTheMarker(t *testing.T) {
 	old := recWriteHeader(t, l.s.db, 1, types.Hash{0x77}, 0x01, true)
 	set(2, l.a)
 	l.s.NotifyBlockImported(l.a, types.Hash{})
-	if l.e.appliedHead != l.a {
+	if l.e.appliedHead.hash != l.a {
 		t.Fatal("the block of the marker is not the applied head")
 	}
 	l.e.importedParents = map[types.Hash]types.Hash{}
 	l.s.NotifyBlockImported(old, types.Hash{})
-	if l.e.appliedHead != l.a || !l.e.importedBlocks[old] {
+	if l.e.appliedHead.hash != l.a || !l.e.importedBlocks[old] {
 		t.Fatal("an old block took the place of the applied head")
 	}
 	// a is reverted to old while its own notice is under way.
@@ -243,8 +244,8 @@ func TestAppliedHeadComesFromTheMarker(t *testing.T) {
 			l.f.then = func() { l.f.then = first }
 			l.s.NotifyBlockImported(b, types.Hash{})
 		}
-		if l.e.appliedHead != old || !l.e.commitVoteAttested(old) || l.e.importedBlocks[b] {
-			t.Fatalf("own %v: head %x, mark of the reverted block %v", own, l.e.appliedHead[:4], l.e.importedBlocks[b])
+		if l.e.appliedHead.hash != old || !l.e.commitVoteAttested(old) || l.e.importedBlocks[b] {
+			t.Fatalf("own %v: head %x, mark of the reverted block %v", own, l.e.appliedHead.hash[:4], l.e.importedBlocks[b])
 		}
 	}
 }
@@ -261,9 +262,48 @@ func TestUnwindBaseBelowTheCommittedHead(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	p1Applied(t, l.e, b10, b9)
+	if err := l.e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: b10, ParentHash: b9, applied: appliedMark{10, b10, b9}}); err != nil {
+		t.Fatal(err)
+	}
 	l.s.NotifyBlocksUnwound([]types.Hash{b11, b10})
-	if l.e.appliedHead != b9 || l.e.importedBlocks[b10] || !l.e.commitVoteAttested(b9) {
-		t.Fatalf("applied head %x, want block 9; mark of 10 %v", l.e.appliedHead[:4], l.e.importedBlocks[b10])
+	if l.e.appliedHead.hash != b9 || l.e.importedBlocks[b10] || !l.e.commitVoteAttested(b9) {
+		t.Fatalf("applied head %x, want block 9; mark of 10 %v", l.e.appliedHead.hash[:4], l.e.importedBlocks[b10])
+	}
+}
+
+// Notices come in any order: the highest marker wins, also when the block
+// between is unknown to the engine, and after an unwind a lower one does.
+func TestAppliedHeadIsTheHighestReading(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _ := newP1Engine(t, setup, 0)
+	b1, b2, b3 := types.Hash{0xB1}, types.Hash{0xB2}, types.Hash{0xB3}
+	p1Applied(t, e, b3, b2) // b2's own notice is still under way
+	p1Applied(t, e, b1, types.Hash{0xB0})
+	p1Event(t, e, EventBlockImported, b2, b1) // its marker could not be read
+	if e.appliedHead.hash != b3 {
+		t.Fatalf("applied head %x, want the highest", e.appliedHead.hash[:4])
+	}
+	e.TakeUnwind([]types.Hash{b3}, appliedMark{uint64(b2[0]), b2, b1})
+	if e.appliedHead.hash != b2 {
+		t.Fatalf("applied head %x after the unwind", e.appliedHead.hash[:4])
+	}
+}
+
+// Whatever block a durable notice is for, it carries the applied marker: a head
+// that was never named, or whose mark is gone, gets it.
+func TestEveryDurableNoticeCarriesTheMarker(t *testing.T) {
+	l := newLateNotice(t, true)
+	b8 := recWriteHeader(t, l.s.db, 8, types.Hash{0x07}, 0x08, true)
+	b9 := recWriteHeader(t, l.s.db, 9, b8, 0x09, true)
+	recSetApplied(t, l.s.db, 9, b9)
+	l.s.NotifyBlockImported(b8, types.Hash{})
+	if l.e.appliedHead != (appliedMark{9, b9, b8}) || !l.e.commitVoteAttested(b9) {
+		t.Fatalf("applied head %+v, marked %v", l.e.appliedHead, l.e.commitVoteAttested(b9))
+	}
+	// A marker without a header tells nothing and takes nothing away.
+	recSetApplied(t, l.s.db, 12, types.Hash{0x12})
+	l.s.NotifyBlockImported(l.a, types.Hash{})
+	if l.e.appliedHead.hash != b9 || !l.attested() {
+		t.Fatalf("applied head %+v, notice taken %v", l.e.appliedHead, l.attested())
 	}
 }
