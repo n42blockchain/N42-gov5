@@ -59,6 +59,10 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		return nil
 	}
 
+	if e.silentLocked() {
+		return e.silentTimeoutLocked(view, cause)
+	}
+
 	// A repeat also when the phase moved on (a proposal arriving after the
 	// timeout re-enters Voting) or the timeout was restored after a restart:
 	// Timeout(view) has been sent, so this is a re-broadcast (E7a).
@@ -701,6 +705,21 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	// (AM33(b), advanceToView); it then counts no second timeout.
 	if e.roundState.TimedOutInView(targetView) {
 		return nil
+	}
+
+	if e.silentLocked() {
+		for _, observed := range targetTimeouts {
+			if e.roundState.CurrentView() != targetView {
+				return nil
+			}
+			if err := e.processTimeout(observed); err != nil {
+				log.Debug("hotstuff: skipping unverifiable retained timeout seed", "targetView", targetView, "sender", observed.Sender, "err", err)
+			}
+		}
+		if e.roundState.CurrentView() != targetView {
+			return nil
+		}
+		return e.silentTimeoutLocked(targetView, timeoutCauseTimer)
 	}
 
 	// This is a timeout-driven catch-up, not a proposal view: enter timed-out

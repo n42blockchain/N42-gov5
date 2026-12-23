@@ -60,7 +60,8 @@ type ViewReportConfig struct {
 	// StoredView returns the highest view of a header on this member's disk;
 	// the floor covers it (rule 5e). nil: no disk to look at.
 	StoredView func() (ViewNumber, error)
-	// OnFloor is called once when a floor was set and journalled; the service
+	// OnFloor is called once when a commit above the collected floor ended the
+	// abstention and the vote journal holds that; the service
 	// writes it to chaindata too when the vote store is a separate one.
 	OnFloor func(ViewNumber)
 	// NonceSource draws a round's nonce; nil = crypto/rand.
@@ -94,6 +95,7 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 		return viewReportRoundResult{}, false
 	}
 	round := NewViewReportRound(nonce, self, id, vs, rule)
+	defer func() { e.noteViewReporters(len(round.Senders())) }()
 	replies := net.RequestViewReports(ctx, nonce, timeout)
 	for reply := range replies {
 		rep, err := round.Add(reply.Body)
@@ -126,8 +128,9 @@ type viewReportRoundResult struct {
 }
 
 // RunViewReportCollection runs V14-1 rounds for an abstaining engine until
-// one completes and its floor is journalled, the engine stops abstaining by
-// another path, or ctx ends. Rounds overlap (a new one every RoundInterval,
+// one completes and its floor is noted. It then starts no more rounds (each
+// would give a higher floor, and no commit would ever be above it) and waits for
+// the end of the abstention (abstain.go), or for ctx. Rounds overlap (a new one every RoundInterval,
 // each waiting up to ReplyTimeout), but each counts only its own replies.
 func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, cfg ViewReportConfig) {
 	cfg.defaults()
@@ -156,15 +159,21 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 	ticker := time.NewTicker(cfg.RoundInterval)
 	defer ticker.Stop()
 	start()
+	collected := false
 	for {
-		if _, pending := e.VoteFloor(); !pending {
+		if floor, pending := e.VoteFloor(); !pending {
+			if collected && cfg.OnFloor != nil {
+				cfg.OnFloor(floor)
+			}
 			return
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			start()
+			if !collected {
+				start()
+			}
 		case res := <-results:
 			n0, minFloor := res.n0, cfg.MinFloor
 			if cfg.StoredView != nil {
@@ -175,19 +184,12 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 				}
 				minFloor = max(minFloor, stored)
 			}
-			floor, set, err := e.SetViewReportFloorFrom(n0, minFloor, res.senders)
+			_, set, err := e.SetViewReportFloorFrom(n0, minFloor, res.senders)
 			if err != nil {
 				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue
 			}
-			if set && cfg.OnFloor != nil {
-				cfg.OnFloor(floor)
-			}
-			if set {
-				log.Warn("hotstuff: AM43 abstention ended by signed view reports (V14-1)",
-					"floor", floor, "n0", n0, "minFloor", minFloor)
-			}
-			return
+			collected = collected || set
 		}
 	}
 }

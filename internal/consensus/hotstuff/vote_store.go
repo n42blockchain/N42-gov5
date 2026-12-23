@@ -304,8 +304,8 @@ func (s *Service) openVoteStore() (retErr error) {
 		// A vote store never ends the abstention that chaindata records: it can
 		// be an older one that was put back, and neither its floor nor its view
 		// says so (rule 5e). A crash before the floor reached chaindata looks the
-		// same, and the member abstains again. The dropped floor is not kept: the
-		// log names it, and an operator floor must not be below it.
+		// same, and the member abstains again. The record keeps the dropped floor
+		// as the least value of an operator floor.
 		reopened := false
 		err = s.db.Update(s.ctx, func(tx kv.RwTx) error {
 			main, e := LoadConsensusState(tx)
@@ -322,8 +322,9 @@ func (s *Service) openVoteStore() (retErr error) {
 				return e
 			}
 			if main != nil && main.VoteFloorPending && !journal.VoteFloorPending {
-				log.Warn("hotstuff: the vote store has a floor, but the member abstains by its chaindata; the floor is dropped, and an operator floor must not be below it",
+				log.Warn("hotstuff: the vote store has a floor, but the member abstains by its chaindata; the floor is kept only as the least value of an operator floor",
 					"floor", journal.VoteFloor, "storeView", journal.View, "view", main.View)
+				journal.LeastVoteFloor = max(journal.LeastVoteFloor, journal.VoteFloor)
 				journal.VoteFloor, journal.VoteFloorPending, reopened = 0, true, true
 			}
 			// Review finding E: of two copies of the same committed QC,

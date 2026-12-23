@@ -66,7 +66,7 @@ func TestProfile1AM46JoinSignsUnanchored(t *testing.T) {
 		}
 		setup := newTestSetup(t, v.Constants.N)
 		svc, _ := newTestServiceWithDB(t, setup)
-		_, e, out, _ := jcJournalLessNode(t, setup, svc)
+		_, e, out, _ := jcNode(t, setup, svc)
 		p := NewPacemaker(v.Constants.EffectiveBaseMs, v.Constants.EffectiveMaxMs)
 		p.SetFixedBase(true)
 		e.mu.Lock()

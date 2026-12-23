@@ -217,9 +217,10 @@ func (e *ConsensusEngine) noteBufferedCertsWhileAbstaining(msg *ConsensusMsg) {
 }
 
 // StartNoJournalAbstain puts the engine in the AM43 "no journal, no operator
-// floor" state: no Round-1 vote, no CommitVote and no proposal, Timeouts
-// only, until the node is restarted with --consensus.vote-floor. Must only
-// be called before the engine starts processing events.
+// floor" state: no Round-1 vote, no CommitVote and no proposal until the node
+// is restarted with --consensus.vote-floor. On profile 1 nothing else is
+// signed either, and a commit above a collected floor ends it too (abstain.go).
+// Must only be called before the engine starts processing events.
 func (e *ConsensusEngine) StartNoJournalAbstain() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -228,7 +229,7 @@ func (e *ConsensusEngine) StartNoJournalAbstain() {
 	}
 	e.floorPending = true
 	log.Warn("journal missing, no floor source, abstaining",
-		"detail", "Timeouts only, no votes, no proposals, no view reports, until 2f+1 other members' signed view reports give the floor (V14-1, profile 1) or a restart with --consensus.vote-floor <view> (AM43)",
+		"detail", "on profile 1 nothing is signed, not even a Timeout, until 2f+1 other members' signed view reports give a floor (V14-1) and a commit above it is held here, or until a restart with --consensus.vote-floor <view> (AM43); on other chains Timeouts only, until that restart",
 		"newChain", "a brand-new chain does not start by itself: start every validator ONCE with --consensus.vote-floor 0 and remove the flag afterwards; never give 0 to a key that signed anything on this genesis, not even a Timeout; new datadirs for all members then need a new genesis, because a floor does not replace the lost locks; only if no key ever cast a vote (a sent proposal is one), Timeouts only, one common floor on all members is enough, above every view that any of them reached or timed out in")
 }
 
@@ -259,8 +260,10 @@ func (e *ConsensusEngine) RestoreVoteFloor(floor ViewNumber, pending bool) {
 func (e *ConsensusEngine) SetOperatorVoteFloor(floor ViewNumber) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if floor > e.voteFloor {
-		e.voteFloor = floor
+	e.voteFloor = max(e.voteFloor, floor)
+	if e.floorPending {
+		// Never below a floor that this member collected before.
+		e.voteFloor = max(e.voteFloor, e.collectedFloor, e.leastFloor)
 	}
 	if floor > e.operatorFloor {
 		e.operatorFloor = floor
