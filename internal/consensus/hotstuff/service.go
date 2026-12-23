@@ -3235,10 +3235,13 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	}
 	// An abstaining member can come back to a view by the certificates of the
 	// others, and its key may have signed there before the record was lost.
-	// View 1 needs no certificate, so it says nothing about the key.
-	if op := s.operatorVoteFloor; op != nil && state.VoteFloorPending && state.View > 1 && *op < state.View {
-		err := fmt.Errorf("consensus.vote-floor %d refused: this member has been abstaining and is in view %d; "+
-			"give a floor above EVERY view this key may have signed (view %d is only the least that is possible)", *op, state.View, state.View)
+	// View 1 needs no certificate, so it says nothing about the key. Off
+	// profile 1 the entry into a view is not journalled at once, so there the
+	// recorded view can be behind the one the member reached.
+	if op := s.operatorVoteFloor; op != nil && (noJournal || state.VoteFloorPending) && state.View > 1 && *op < state.View {
+		err := fmt.Errorf("consensus.vote-floor %d refused: this member has no complete vote record and is in view %d; "+
+			"give a floor above EVERY view this key may have signed (view %d is only the least that is possible), "+
+			"or start without the flag to go on abstaining", *op, state.View, state.View)
 		log.Error("hotstuff: operator vote floor refused", "err", err)
 		return err
 	}
