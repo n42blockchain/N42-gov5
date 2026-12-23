@@ -2,8 +2,8 @@
 // This file is part of the N42 library.
 //
 // A floor that comes after a certificate brought the abstaining member back to
-// a view it may have signed in. testdata/v14_lost_records_late_floor.json is
-// the cross-client vector file "n42-v14-lost-records-late-floor".
+// a view it may have signed in. testdata/v14_lost_records_late_floor_2.json is
+// the cross-client vector file "n42-v14-lost-records-late-floor-2".
 
 package hotstuff
 
@@ -13,18 +13,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const lateFloorSHA256 = "2880ffba027e48c05727f2db22fdd6f0c3704a08c43ccee11360293967eccccc"
+const lateFloorSHA256 = "0f079d709fc9638b0f8d6396c9e111ea4939c5ca0f6249fcde69f9152b02ec1d"
 
 // start starts member i over db as a node start does; floor nil is a start
 // without --consensus.vote-floor.
@@ -59,8 +62,23 @@ func (n *lostNet) votesAt(i int, name string, view ViewNumber, leader int) int {
 	return votes + p1Votes(ch, MsgCommitVote)
 }
 
+// blockingJournal holds the first write of a record in view until release.
+type blockingJournal struct {
+	VoteJournal
+	view             ViewNumber
+	once             sync.Once
+	writing, release chan struct{}
+}
+
+func (j *blockingJournal) JournalVote(st *ConsensusState) error {
+	if st.View == j.view {
+		j.once.Do(func() { close(j.writing); <-j.release })
+	}
+	return j.VoteJournal.JournalVote(st)
+}
+
 func TestV14LateFloorVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +106,8 @@ func TestV14LateFloorVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-late-floor" || len(file.Vectors) != 1 || len(file.Vectors[0].Steps) != 5 {
+	if file.Schema != "n42-v14-lost-records-late-floor-2" || len(file.Vectors) != 2 ||
+		len(file.Vectors[0].Steps) != 5 || len(file.Vectors[1].Steps) != 5 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	last := file.Vectors[0].Steps[4]
@@ -150,6 +169,65 @@ func TestV14LateFloorVectors(t *testing.T) {
 			}
 			if got := n.votesAt(1, "C", 24, 3); got != in24 {
 				t.Fatalf("%d votes in view 24, want %d", got, in24)
+			}
+		})
+	}
+	// The second vector: the floor comes while the entry into view 16 is being
+	// written. In gov5 only the floor from reports can come then; its lower
+	// bound stands for the vector's floor.
+	entering := file.Vectors[1].Steps[4]
+	if len(entering.Floors) != 4 {
+		t.Fatalf("%d floors while entering", len(entering.Floors))
+	}
+	for _, c := range entering.Floors {
+		t.Run(fmt.Sprintf("entering/%d", c.Floor), func(t *testing.T) {
+			n, db := newLostNet(t), memdb.NewTestDB(t)
+			n.blocks["C"] = types.Hash{0x43, 24}
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+			e := n.engines[1]
+			j := &blockingJournal{VoteJournal: e.voteJournal, view: 16, writing: make(chan struct{}), release: make(chan struct{})}
+			e.SetVoteJournal(j)
+			entered, floored := make(chan error, 1), make(chan error, 1)
+			tc := p1TC(t, n.setup, 9, n.qc8)
+			go func() {
+				entered <- e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: 9, TC: &tc})
+			}()
+			<-j.writing // TC(9) is accepted, the entry into view 16 is not on disk
+			go func() {
+				_, set, err := e.SetViewReportFloor(0, ViewNumber(c.Floor))
+				if err == nil && !set {
+					err = errors.New("the floor was not set")
+				}
+				floored <- err
+			}()
+			select {
+			case err := <-floored:
+				t.Fatalf("a floor was set during the entry: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			close(j.release)
+			if err := <-entered; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-floored; err != nil {
+				t.Fatal(err)
+			}
+			if floor, pending := floorOf(t, db); floor != ViewNumber(max(c.Floor, 16)) || pending {
+				t.Fatalf("on disk: floor %d pending %v", floor, pending)
+			}
+			for _, when := range []string{"at once", "after a restart"} {
+				if got := n.votesAt(1, "B", 16, 2); got != c.In16 {
+					t.Fatalf("%s: %d votes in view 16, want %d", when, got, c.In16)
+				}
+				if err := n.start(1, db, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n.receive(1, "TC", 16)
+			if got := n.votesAt(1, "C", 24, 3); got != c.In24Taken {
+				t.Fatalf("%d votes in view 24, want %d", got, c.In24Taken)
 			}
 		})
 	}
