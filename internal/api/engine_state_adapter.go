@@ -13,6 +13,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/trie"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
 	"github.com/n42blockchain/N42/modules/state"
@@ -489,6 +491,10 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	// (about to be rolled back) tx — drop them. The batch path additionally
 	// purges on every SetBatchTx.
 	defer func() {
+		if res == nil && retErr == nil { // a panic is on its way to the caller
+			a.hashedReadCache.PurgeAll()
+			return
+		}
 		var fault payloadFault
 		if errors.As(retErr, &fault) {
 			res, retErr = &enginePayloadExecutionResult{stateRoot: blk.StateRoot(), validationError: fault.err}, nil
@@ -1224,17 +1230,35 @@ func rewindEngineValidationState(tx kv.RwTx, blockNum uint64) (bool, error) {
 		return false, nil
 	}
 	var headNum uint64
-	headHash := rawdb.ReadHeadBlockHash(tx)
-	if headHash != (types.Hash{}) {
-		if number := rawdb.ReadHeaderNumber(tx, headHash); number != nil {
-			headNum = *number
+	// Read here and not through rawdb: its readers turn a failed read into
+	// "no head", and the block would run on the state of another branch.
+	headHash, err := tx.GetOne(modules.HeadBlockKey, []byte(modules.HeadBlockKey))
+	if err != nil {
+		return false, fmt.Errorf("read the head block: %w", err)
+	}
+	if len(headHash) > 0 {
+		number, err := tx.GetOne(modules.HeaderNumber, types.BytesToHash(headHash).Bytes())
+		if err != nil {
+			return false, fmt.Errorf("read the head block's number: %w", err)
+		}
+		if len(number) == 8 {
+			headNum = binary.BigEndian.Uint64(number)
 		}
 	}
 	// Peer catch-up commits state and ethel-last-block atomically, but its
 	// rawdb head pointer can lag until Engine forkchoice adopts that chain.
 	// Validation must unwind from the state that is actually in PlainState,
 	// otherwise a sibling branch is executed on top of the peer branch's state.
-	if progress := ethel.ReadProgress(tx); progress > headNum {
+	progress, err := ethel.ReadProgressErr(tx)
+	if err != nil {
+		if ok, terr := tx.ExistsBucket(kv.SyncStageProgress); terr == nil && !ok {
+			err = nil // only an eth-el database has the table
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the execution progress: %w", err)
+	}
+	if progress > headNum {
 		headNum = progress
 	}
 	parentNum := blockNum - 1

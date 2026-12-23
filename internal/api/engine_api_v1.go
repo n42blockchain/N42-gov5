@@ -845,7 +845,9 @@ func (e *EngineAPIV1) persistForkchoiceHead(headHash types.Hash) error {
 			executionRequests = cloneHexutilBytesList(payload.body.executionRequests)
 		}
 		result, err := e.stateAdapter.executePayloadDetailed(
-			payload.blk,
+			// A copy: execution seals the block, and one that fails later must
+			// leave the staged block as it came.
+			block.NewBlock(header, payload.blk.Transactions()).(*block.Block),
 			parentBeaconRoot,
 			executionRequests,
 			bodyWithdrawals(payload.body),
