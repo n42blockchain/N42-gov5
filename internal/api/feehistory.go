@@ -123,15 +123,22 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 		bf.results.nextBaseFee = new(big.Int)
 	}
 
+	// The ratio is that of the header. Its gas can differ from the sum of the
+	// receipts': under deferred execution it is the parent's, and from Amsterdam it
+	// counts regular and state gas apart and before refunds.
+	if header, ok := bf.header.(*block.Header); ok && header != nil && header.GasLimit > 0 {
+		bf.results.gasUsedRatio = float64(header.GasUsed) / float64(header.GasLimit)
+	}
+	if len(percentiles) == 0 {
+		// rewards were not requested, return null
+		return
+	}
 	if bf.block == nil {
 		bf.err = errors.New("block is nil in processBlock")
 		return
 	}
-	// Gas basis for the ratio and reward-percentile threshold must be the sum of
-	// the transactions' receipt gas, not header.GasUsed. The percentile numerator
-	// accumulates receipt.GasUsed, so a header.GasUsed that exceeds Σ receipt gas
-	// (possible under EIP-8037's per-tx gas floor) would skew both. Falls back to
-	// the header value when there are no receipts (mirrors reth's 6d38c7373).
+	// The gas basis of the reward percentiles is the sum of the receipts' gas,
+	// which their numerator accumulates; the header's when there are none.
 	blockGasUsed := bf.block.GasUsed()
 	if len(bf.receipts) > 0 {
 		var sum uint64
@@ -148,13 +155,8 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 		}
 		blockGasUsed = sum
 	}
-	bf.results.gasUsedRatio = float64(blockGasUsed) / float64(bf.block.GasLimit())
-	if len(percentiles) == 0 {
-		// rewards were not requested, return null
-		return
-	}
-	if bf.block == nil || (bf.receipts == nil && len(bf.block.Transactions()) != 0) {
-		log.Error("Block or receipts are missing while reward percentiles are requested")
+	if bf.receipts == nil && len(bf.block.Transactions()) != 0 {
+		log.Error("Receipts are missing while reward percentiles are requested")
 		return
 	}
 
