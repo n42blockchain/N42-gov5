@@ -810,6 +810,9 @@ func (s *Service) SetBlockProducer(bp BlockProducer) {
 // SetBlockFetcher sets the fetch-on-miss block fetcher (sync layer).
 func (s *Service) SetBlockFetcher(bf BlockFetcher) {
 	s.blockFetcher = bf
+	if s.engine != nil {
+		s.engine.setAppliedProbe(s.blockApplied)
+	}
 }
 
 // SetSlashingExecutor injects the equivocation slashing executor.
@@ -2876,13 +2879,13 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 	// early notice.
 	if durableUpgrade {
 		if ce := s.engine.Engine(); ce != nil {
-			if err := ce.ProcessEvent(ConsensusEvent{
+			if s.deliverDurableImport(ce, ConsensusEvent{
 				Type:       EventBlockImported,
 				Hash:       hash,
 				TxRootHash: txHash,
 				ParentHash: parentHash,
-			}); err != nil {
-				log.Debug("hotstuff: EventBlockImported (durable) processing failed", "hash", hash, "err", err)
+			}) {
+				s.notifyBlockImported(hash, txHash, canonicalize)
 			}
 		}
 		return
@@ -2923,13 +2926,13 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 				rm.MarkCommitted()
 			}
 		}
-		if err := ce.ProcessEvent(ConsensusEvent{
+		if s.deliverDurableImport(ce, ConsensusEvent{
 			Type:       EventBlockImported,
 			Hash:       hash,
 			TxRootHash: txHash,
 			ParentHash: parentHash,
-		}); err != nil {
-			log.Debug("hotstuff: EventBlockImported processing failed", "hash", hash, "err", err)
+		}) {
+			s.notifyBlockImported(hash, txHash, canonicalize)
 		}
 	}
 }

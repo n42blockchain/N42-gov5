@@ -37,6 +37,7 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 	if !e.profile1() || len(hashes) == 0 {
 		return 0
 	}
+	e.unwinds++ // durable notices probed before this are refused (import_notice.go)
 	committed := types.Hash{}
 	if qc := e.roundState.LastCommittedQC(); qc != nil {
 		committed = qc.BlockHash
