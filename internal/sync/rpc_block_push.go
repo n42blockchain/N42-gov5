@@ -193,6 +193,11 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 			b.SetCheckStamps(tChkStart, timeNowMs())
 		}
 	}
+	if !checked || err == nil || !retry { // it does not come back by the timer
+		s.deferredMu.Lock()
+		delete(s.deferredAttempts, blk.Hash())
+		s.deferredMu.Unlock()
+	}
 	if !checked {
 		return
 	}

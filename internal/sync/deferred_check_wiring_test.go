@@ -133,6 +133,28 @@ func TestDeferredCheckRetriesWhenTheParentLands(t *testing.T) {
 	}
 }
 
+// The count of retries of a block goes when its check ends, whatever the result.
+func TestDeferredCheckForgetsItsRetries(t *testing.T) {
+	parent := types.Hash{0xA5}
+	for _, end := range []deferredResult{{checked: true}, {checked: true, err: errors.New("bad nonce")}, {}} {
+		chain := &deferredTestChain{results: []deferredResult{{checked: true, retry: true, err: errors.New("not yet")}, end}}
+		svc := newDeferredWiringService(chain, &recordingNotifier{})
+		attempts := func() int {
+			svc.deferredMu.Lock()
+			defer svc.deferredMu.Unlock()
+			return len(svc.deferredAttempts)
+		}
+		svc.deferredCheck(testBlock(15, parent))
+		if attempts() != 1 {
+			t.Fatal("the retry is not counted")
+		}
+		svc.retryDeferredChildren(parent)
+		if n := attempts(); n != 0 {
+			t.Fatalf("%d counts left after %+v", n, end)
+		}
+	}
+}
+
 // A block that genuinely fails the check is not voted for: no notification,
 // and the import-gated path still governs it.
 func TestDeferredCheckFailureDoesNotNotify(t *testing.T) {
