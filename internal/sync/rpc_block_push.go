@@ -80,6 +80,9 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 // S32's decodeChunkedBlockReusePool already established (lookup passed in,
 // not read from BlockDecodeReusePoolOn() internally).
 func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
+	if !s.unaskedViewOK("push", blk) {
+		return
+	}
 	if s.syncOwnsHeight(blk.Number64().Uint64()) {
 		// S5 Range: the sync importer owns this height (no check, no vote).
 		s.noteLiveSkip("push", blk.Number64().Uint64(), blk.Hash())
@@ -138,7 +141,7 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 			log.Debug("block push: parent missing, queuing + fetching parent",
 				"number", blk.Number64().Uint64(), "parent", blk.ParentHash().Hex()[:12])
 			_ = s.cfg.chain.AddFutureBlock(blk)
-			s.fetchMissingParent(blk.ParentHash())
+			s.fetchMissingParent(blk)
 			return
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {

@@ -81,12 +81,13 @@ func (s *Service) insertCatchUpAuthorized(blocks []block.IBlock) (int, error) {
 // fetchMissingParent fetches the missing parent of a pushed or gossiped
 // block. The parent hash is named by a peer, so it is fetched without
 // branch-switch authority.
-func (s *Service) fetchMissingParent(hash types.Hash) {
+func (s *Service) fetchMissingParent(child block.IBlock) {
+	hash, maxView := child.ParentHash(), s.parentViewLimit(child)
 	if synclegacy.FutureAuthority.On() {
-		s.FetchBlockByHash(hash)
+		s.fetchBlockByHash(hash, maxView)
 		return
 	}
-	s.fetchPassive(hash, 0)
+	s.fetchPassive(hash, maxView, 0)
 }
 
 // maxPassiveFetchDepth bounds the passive walk-back through missing parents.
@@ -94,8 +95,9 @@ const maxPassiveFetchDepth = 32
 
 // fetchPassive fetches hash from every connected peer and imports the first
 // matching copy with plain InsertChain (no branch switch). A missing parent
-// is fetched the same way, up to maxPassiveFetchDepth levels.
-func (s *Service) fetchPassive(hash types.Hash, depth int) {
+// is fetched the same way, up to maxPassiveFetchDepth levels. A copy whose
+// header view is above maxView is dropped.
+func (s *Service) fetchPassive(hash types.Hash, maxView uint64, depth int) {
 	if hash == (types.Hash{}) || depth > maxPassiveFetchDepth || s.hasBadBlock(hash) {
 		return
 	}
@@ -120,7 +122,7 @@ func (s *Service) fetchPassive(hash types.Hash, depth int) {
 				return
 			}
 			blk, err := ReadChunkedBlock(stream, s.cfg.p2p, true)
-			if err != nil || blk.Hash() != hash {
+			if err != nil || blk.Hash() != hash || !s.headerViewAtMost("parent", blk, maxView) {
 				return
 			}
 			if _, busy := s.passiveImporting.LoadOrStore(hash, struct{}{}); busy {
@@ -146,7 +148,7 @@ func (s *Service) importPassive(blk block.IBlock, depth int) {
 	}
 	if _, err := s.cfg.chain.InsertChain([]block.IBlock{blk}); err != nil {
 		if isAncestorError(err) {
-			s.fetchPassive(blk.ParentHash(), depth+1)
+			s.fetchPassive(blk.ParentHash(), s.parentViewLimit(blk), depth+1)
 			return
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {

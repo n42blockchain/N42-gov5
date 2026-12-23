@@ -115,6 +115,12 @@ type BlockFetcher interface {
 	HeightBehind() uint64
 }
 
+// proposedBlockFetcher fetches the block that a proposal of view names; a
+// block with a header view above it is not stored (rule 5e).
+type proposedBlockFetcher interface {
+	FetchProposedBlock(hash types.Hash, view uint64)
+}
+
 // blockProductionSyncGate is the height lag (in blocks) above which a leader
 // pauses block production and catches up first. A small allowance absorbs the
 // transient one-block lag of normal operation (a leader that just committed a
@@ -1067,7 +1073,11 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// this, a single dropped push stalls the view to the full timeout and the
 		// chain head never advances. FetchBlockByHash is a no-op if we have it.
 		if s.blockFetcher != nil {
-			s.blockFetcher.FetchBlockByHash(output.Hash)
+			if f, ok := s.blockFetcher.(proposedBlockFetcher); ok {
+				f.FetchProposedBlock(output.Hash, uint64(output.View))
+			} else {
+				s.blockFetcher.FetchBlockByHash(output.Hash)
+			}
 		}
 	case OutputRebuild:
 		// AM38 item 6: the engine dropped this leader's re-proposal (header
