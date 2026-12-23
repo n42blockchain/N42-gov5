@@ -116,6 +116,16 @@ func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error)
 	return view, blocks, nil
 }
 
+// storedHeaderView is highestStoredHeaderView of this node's chain database.
+func (s *Service) storedHeaderView() (view ViewNumber, blocks bool, err error) {
+	err = s.db.View(s.ctx, func(tx kv.Tx) error {
+		var err error
+		view, blocks, err = highestStoredHeaderView(tx)
+		return err
+	})
+	return view, blocks, err
+}
+
 // checkFloorAboveStoredBlocks refuses an operator floor that the chain
 // database contradicts. It is for a member without a complete vote record:
 // none on disk, or one marked as abstaining. Votes in a marked record do not
@@ -125,15 +135,8 @@ func highestStoredHeaderView(tx kv.Tx) (view ViewNumber, blocks bool, err error)
 // their views at least. A datadir that was wiped completely holds no such
 // evidence and passes.
 func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
-	var (
-		view   ViewNumber
-		blocks bool
-	)
-	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
-		var err error
-		view, blocks, err = highestStoredHeaderView(tx)
-		return err
-	}); err != nil {
+	view, blocks, err := s.storedHeaderView()
+	if err != nil {
 		return fmt.Errorf("check the operator vote floor against the stored blocks: %w", err)
 	}
 	if !blocks || floor > view {
@@ -146,6 +149,49 @@ func (s *Service) checkFloorAboveStoredBlocks(floor ViewNumber) error {
 	return fmt.Errorf("consensus.vote-floor %d refused: this datadir has no complete vote record, but it holds blocks up to view %d; "+
 		"give a floor above EVERY view this key may have signed (view %d is only the least that is known, the key may have signed later ones)",
 		floor, view, view)
+}
+
+// noteCertWhileAbstaining keeps qc, which the caller verified, as the entry QC
+// and writes it to the record while this member abstains. A floor that comes
+// later must cover the view that qc leads to: this key may have signed there
+// before its record was lost. The certificate can be of the own view (the lock
+// is raised in place), or be carried by a message for a later view that waits
+// in the buffer; without this the record would name neither, since the lock
+// written there is the durable one (AM35). It moves no view. A failed write is
+// logged only: the certificate is then forgotten at a restart (a known limit of
+// rule 5e). Caller must hold e.mu.
+func (e *ConsensusEngine) noteCertWhileAbstaining(qc *QuorumCertificate) {
+	if !e.floorPending || !e.profile1() || qc == nil || qc.View == 0 || (e.entryQC != nil && qc.View <= e.entryQC.View) {
+		return
+	}
+	e.keepEntryQCLocked(qc)
+	if e.voteJournal == nil || !e.isMember() {
+		return
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		log.Error("hotstuff: could not journal a certificate that came while abstaining; a floor given after a restart must be above the view it leads to",
+			"qcView", qc.View, "view", e.roundState.CurrentView(), "err", err)
+	}
+}
+
+// noteBufferedCertsWhileAbstaining is noteCertWhileAbstaining for the QCs of a
+// message that waits for a later view. Caller must hold e.mu.
+func (e *ConsensusEngine) noteBufferedCertsWhileAbstaining(msg *ConsensusMsg) {
+	if !e.floorPending {
+		return
+	}
+	note := func(qc *QuorumCertificate, carrier ConsensusMsgType) {
+		if qc != nil && qc.View > 0 && e.verifyJumpQC(qc, carrier) == nil {
+			e.noteCertWhileAbstaining(qc)
+		}
+	}
+	switch p := msg.Payload.(type) {
+	case *Proposal:
+		note(&p.JustifyQC, MsgProposal)
+		note(p.PrepareQC, MsgPrepareQC)
+	case *PrepareQCMsg:
+		note(&p.QC, MsgPrepareQC)
+	}
 }
 
 // StartNoJournalAbstain puts the engine in the AM43 "no journal, no operator

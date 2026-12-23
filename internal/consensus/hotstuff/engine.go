@@ -1020,6 +1020,7 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, fro
 		}
 	}
 	verified := checked && passed
+	e.noteBufferedCertsWhileAbstaining(&msg)
 	entry := futureMsg{view: view, sender: sender, verified: verified, msg: msg, raw: raw, from: from}
 	if verified {
 		if prop, ok := msg.Payload.(*Proposal); ok {

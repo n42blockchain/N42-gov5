@@ -3234,16 +3234,20 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		}
 	}
 	// An abstaining member can come back to a view by the certificates of the
-	// others, and its key may have signed there before the record was lost.
-	// View 1 needs no certificate, so it says nothing about the key. Off
-	// profile 1 the entry into a view is not journalled at once, so there the
-	// recorded view can be behind the one the member reached.
-	if op := s.operatorVoteFloor; op != nil && (noJournal || state.VoteFloorPending) && state.View > 1 && *op < state.View {
-		err := fmt.Errorf("consensus.vote-floor %d refused: this member has no complete vote record and is in view %d; "+
-			"give a floor above EVERY view this key may have signed (view %d is only the least that is possible), "+
-			"or start without the flag to go on abstaining", *op, state.View, state.View)
-		log.Error("hotstuff: operator vote floor refused", "err", err)
-		return err
+	// others, and its key may have signed there before the record was lost. The
+	// same holds for the view that a recorded certificate leads to: a PrepareQC
+	// of the recorded view leads to the next one (rule 5e). View 1 needs no
+	// certificate, so it says nothing about the key. Off profile 1 the entry
+	// into a view is not journalled at once, so there the recorded view can be
+	// behind the one the member reached.
+	if op := s.operatorVoteFloor; op != nil && (noJournal || state.VoteFloorPending) {
+		if least := max(state.View, JournalEnter(state, ce.EnterRule())); least > 1 && *op < least {
+			err := fmt.Errorf("consensus.vote-floor %d refused: this member has no complete vote record, is in view %d, and can enter view %d by the certificates in its record; "+
+				"give a floor above EVERY view this key may have signed (view %d is only the least that is possible), "+
+				"or start without the flag to go on abstaining", *op, state.View, least, least)
+			log.Error("hotstuff: operator vote floor refused", "err", err)
+			return err
+		}
 	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
 	if s.operatorVoteFloor != nil {
@@ -3381,7 +3385,10 @@ func (s *Service) startViewReports() {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor})
+		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor, StoredView: func() (ViewNumber, error) {
+			view, _, err := s.storedHeaderView()
+			return view, err
+		}})
 	}()
 }
 

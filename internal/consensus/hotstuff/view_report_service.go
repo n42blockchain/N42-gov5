@@ -57,6 +57,9 @@ type ViewReportConfig struct {
 	RoundInterval time.Duration // a new round while none completed (default 2 s)
 	ReplyTimeout  time.Duration // how long a round waits for replies (default 5 s)
 	MinFloor      ViewNumber    // CP1: VAT(q + 1) (CP1MinFloor) when the node started from a bundle
+	// StoredView returns the highest view of a header on this member's disk;
+	// the floor covers it (rule 5e). nil: no disk to look at.
+	StoredView func() (ViewNumber, error)
 	// NonceSource draws a round's nonce; nil = crypto/rand.
 	NonceSource func() (types.Hash, error)
 }
@@ -160,15 +163,23 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		case <-ticker.C:
 			start()
 		case res := <-results:
-			n0 := res.n0
-			floor, set, err := e.SetViewReportFloorFrom(n0, cfg.MinFloor, res.senders)
+			n0, minFloor := res.n0, cfg.MinFloor
+			if cfg.StoredView != nil {
+				stored, err := cfg.StoredView()
+				if err != nil {
+					log.Error("hotstuff: no view report floor, the stored headers are not readable, still abstaining", "n0", n0, "err", err)
+					continue
+				}
+				minFloor = max(minFloor, stored)
+			}
+			floor, set, err := e.SetViewReportFloorFrom(n0, minFloor, res.senders)
 			if err != nil {
 				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue
 			}
 			if set {
 				log.Warn("hotstuff: AM43 abstention ended by signed view reports (V14-1)",
-					"floor", floor, "n0", n0, "minFloor", cfg.MinFloor)
+					"floor", floor, "n0", n0, "minFloor", minFloor)
 			}
 			return
 		}

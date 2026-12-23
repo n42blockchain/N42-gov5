@@ -157,6 +157,7 @@ func (e *ConsensusEngine) raiseLockInPlace(qc *QuorumCertificate, src adoptSrc) 
 	logf("hotstuff: lock raised from a verified QC (AM38)", "source", src.name,
 		"oldLockView", e.roundState.LockedQC().View, "newLockView", qc.View, "blockHash", qc.BlockHash)
 	e.roundState.UpdateLockedQC(qc)
+	e.noteCertWhileAbstaining(qc)
 }
 
 // enterAdopted enters target on qc (and src.tc): the lock is raised, the
@@ -190,6 +191,9 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		e.roundState.ResetConsecutiveTimeouts()
 	}
 	if err := e.journalEntryAhead(target); err != nil {
+		// Known limit of rule 5e: an abstaining member forgets qc here. A floor
+		// that comes before qc (or a higher certificate) comes again does not
+		// cover target.
 		*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
 		return false, fmt.Errorf("hotstuff: view %d not entered, its entry could not be journalled; staying in %d (AM48 F8): %w",
 			target, from, err)
