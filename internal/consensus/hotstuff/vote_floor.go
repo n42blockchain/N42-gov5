@@ -175,13 +175,9 @@ func (e *ConsensusEngine) RestoreVoteFloor(floor ViewNumber, pending bool) {
 		e.voteFloor = floor
 	}
 	e.journalFloor = max(e.journalFloor, floor)
-	if e.voteFloor > 0 {
-		e.floorPending = false
-		return
-	}
-	if pending {
-		e.floorPending = true
-	}
+	// Both only when a merge met an older floor below the abstaining member's
+	// view: the floor stays, and so does the abstention.
+	e.floorPending = pending
 }
 
 // SetOperatorVoteFloor applies the operator floor (AM43 rule 7): this key
