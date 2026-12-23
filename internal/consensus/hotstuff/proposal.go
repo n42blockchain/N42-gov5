@@ -508,7 +508,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	e.viewTiming.BlockHash = proposal.BlockHash // S75: correlates with "miner: block timeline"
 
 	// Request block execution.
-	if err := e.emit(EngineOutput{Type: OutputExecuteBlock, Hash: proposal.BlockHash}); err != nil {
+	if err := e.emit(EngineOutput{Type: OutputExecuteBlock, View: view, Hash: proposal.BlockHash}); err != nil {
 		return err
 	}
 

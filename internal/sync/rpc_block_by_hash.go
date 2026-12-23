@@ -57,7 +57,13 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 // the first valid response, then notifies the consensus engine. This is the
 // client side of fetch-on-miss, invoked when the engine asks to execute a
 // proposed block we don't yet have. Implements hotstuff.BlockFetcher.
-func (s *Service) FetchBlockByHash(hash types.Hash) {
+func (s *Service) FetchBlockByHash(hash types.Hash) { s.fetchBlockByHash(hash, anyView) }
+
+// FetchProposedBlock is FetchBlockByHash for the block a proposal of view
+// names: a block with a header view above it is not stored (rule 5e).
+func (s *Service) FetchProposedBlock(hash types.Hash, view uint64) { s.fetchBlockByHash(hash, view) }
+
+func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 	if s.hasBadBlock(hash) {
 		log.Debug("fetch-on-miss: dropping known bad block", "hash", hash.Hex()[:12])
 		return
@@ -121,6 +127,9 @@ func (s *Service) FetchBlockByHash(hash types.Hash) {
 			if blk.Hash() != hash {
 				log.Info("fetch-on-miss: hash mismatch", "want", hash.Hex()[:12], "got", blk.Hash().Hex()[:12])
 				return // peer returned the wrong block
+			}
+			if !s.headerViewAtMost("fetch", blk, maxView) {
+				return
 			}
 			// Every connected peer answers the same request with its own copy;
 			// importing them all decodes the block once per copy, and each
@@ -223,7 +232,7 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 		if p == nil {
 			// Genuinely missing ancestor: fetch it remotely; the current
 			// blocks stay future-queued until it arrives and aligns.
-			s.FetchBlockByHash(cur.ParentHash())
+			s.fetchBlockByHash(cur.ParentHash(), s.parentViewLimit(cur))
 			return
 		}
 		pending = append(pending, cur)
