@@ -74,6 +74,21 @@ func TestLateTimeoutAnswerRestsOnTheRecord(t *testing.T) {
 	}
 }
 
+// An answer that could not be sent does not count as given.
+func TestUnsentLateTimeoutAnswerIsRepeated(t *testing.T) {
+	setup := newTestSetup(t, 7)
+	e, out, _ := whMember(t, setup, 30)
+	for len(out) < cap(out) {
+		out <- EngineOutput{}
+	}
+	if err := am38Deliver(t, e, am38Timeout(setup, e, 27, 1, GenesisQC())); err == nil {
+		t.Fatal("the full channel is not reported")
+	}
+	if got := lateAnswers(t, setup, e, out, 27); len(got) != 1 {
+		t.Fatalf("%d answers after a failed one, want 1", len(got))
+	}
+}
+
 // Only the durable block releases a certificate, not the notice before its write.
 func TestWithheldCertificateNeedsTheDurableBlock(t *testing.T) {
 	e, _, block := whMember(t, newTestSetup(t, 7), 30)
@@ -161,6 +176,12 @@ func TestRestoredCommitQCIsNotWithheld(t *testing.T) {
 			}
 			if first, again := asked(), asked(); first == 0 || again == 0 {
 				t.Fatalf("the block was asked for %d and %d times", first, again)
+			}
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: block, PrePersist: true}); err != nil {
+				t.Fatal(err)
+			}
+			if asked() == 0 {
+				t.Fatal("not asked for any more before the block is durable")
 			}
 			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: block}); err != nil {
 				t.Fatal(err)
