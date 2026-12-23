@@ -2,8 +2,8 @@
 // This file is part of the N42 library.
 //
 // A floor that comes after a certificate brought the abstaining member back to
-// a view it may have signed in. testdata/v14_lost_records_late_floor_2.json is
-// the cross-client vector file "n42-v14-lost-records-late-floor-2".
+// a view it may have signed in. testdata/v14_lost_records_late_floor_3.json is
+// the cross-client vector file "n42-v14-lost-records-late-floor-3".
 
 package hotstuff
 
@@ -27,7 +27,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const lateFloorSHA256 = "0f079d709fc9638b0f8d6396c9e111ea4939c5ca0f6249fcde69f9152b02ec1d"
+const lateFloorSHA256 = "1d9a4d12dcad5c66d4463d5ea07aade9d02283aa169448a42f25abb6837e5144"
 
 // start starts member i over db as a node start does; floor nil is a start
 // without --consensus.vote-floor.
@@ -78,7 +78,7 @@ func (j *blockingJournal) JournalVote(st *ConsensusState) error {
 }
 
 func TestV14LateFloorVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_2.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_3.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestV14LateFloorVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-late-floor-2" || len(file.Vectors) != 2 ||
+	if file.Schema != "n42-v14-lost-records-late-floor-3" || len(file.Vectors) != 5 ||
 		len(file.Vectors[0].Steps) != 5 || len(file.Vectors[1].Steps) != 5 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
@@ -238,6 +238,235 @@ func TestV14LateFloorVectors(t *testing.T) {
 		if !n.offer(1, "B") {
 			t.Fatalf("control, floor %d: no second vote in view 16", floor)
 		}
+	}
+}
+
+// backInView16 is member 1 without its record: it abstains on a new database
+// and is in view 16 again by TC(9).
+func backInView16(t *testing.T) (*lostNet, kv.RwDB) {
+	t.Helper()
+	n, db := newLostNet(t), memdb.NewTestDB(t)
+	if err := n.start(1, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	n.receive(1, "TC", 9)
+	if view := n.engines[1].CurrentView(); view != 16 {
+		t.Fatalf("back in view %d, want 16", view)
+	}
+	return n, db
+}
+
+// votesIn17 brings member i to view 17 by PrepareQC(16) for A, offers it block
+// D of view 17 on A and then its PrepareQC, and returns its votes of both
+// rounds.
+func (n *lostNet) votesIn17(i int) int {
+	n.t.Helper()
+	e, ch, a, d := n.engines[i], n.outs[i], n.blocks["A"], types.Hash{0x44, 17}
+	qc16 := p1VoteQC(n.t, n.setup, p1TestIdentity, 16, a)
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 16, QC: &qc16}); err != nil {
+		n.t.Fatal(err)
+	}
+	if view := e.CurrentView(); view != 17 {
+		n.t.Fatalf("view %d, want 17", view)
+	}
+	drainOutputs(ch)
+	_ = p1Deliver(e, MsgProposal, p1Proposal(n.setup, p1TestIdentity, 17, d, qc16, 2)) // may be refused
+	e.noteProfile1HeaderView(d, 17)
+	p1Event(n.t, e, EventBlockImported, n.blocks["P"], types.Hash{})
+	p1Executed(n.t, e, a, n.blocks["P"])
+	p1Event(n.t, e, EventBlockImported, a, n.blocks["P"])
+	p1Executed(n.t, e, d, a)
+	p1Event(n.t, e, EventBlockChecked, d, a)
+	votes := p1Votes(ch, MsgVote)
+	_ = p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: 17, BlockHash: d, QC: p1VoteQC(n.t, n.setup, p1TestIdentity, 17, d)})
+	return votes + p1Votes(ch, MsgCommitVote)
+}
+
+// TestLateFloorCoversTheCertificateOfTheOwnView is the third vector: the
+// member holds PrepareQC(16) in view 16, handled or in a message for view 17
+// that waits. The floor comes from the operator at a restart or from reports.
+func TestLateFloorCoversTheCertificateOfTheOwnView(t *testing.T) {
+	roads := map[string]func(n *lostNet){
+		"handled": func(n *lostNet) {
+			a := n.blocks["A"]
+			_ = p1Deliver(n.engines[1], MsgPrepareQC, &PrepareQCMsg{View: 16, BlockHash: a, QC: p1VoteQC(t, n.setup, p1TestIdentity, 16, a)})
+		},
+		"waiting": func(n *lostNet) {
+			qc16 := p1VoteQC(t, n.setup, p1TestIdentity, 16, n.blocks["A"])
+			_ = p1Deliver(n.engines[1], MsgProposal, p1Proposal(n.setup, p1TestIdentity, 17, types.Hash{0x44, 17}, qc16, 2))
+			if len(n.engines[1].futureMsgBuffer) != 1 {
+				t.Fatal("the proposal of view 17 does not wait")
+			}
+		},
+	}
+	for road, bring := range roads {
+		for _, floor := range []uint64{0, 15, 16} {
+			t.Run(fmt.Sprintf("%s/operator/%d", road, floor), func(t *testing.T) {
+				n, db := backInView16(t)
+				bring(n)
+				if view := n.engines[1].CurrentView(); view != 16 {
+					t.Fatalf("view %d, want 16", view)
+				}
+				if err := n.start(1, db, &floor); err == nil || !strings.Contains(err.Error(), "can enter view 17") {
+					t.Fatalf("floor %d: %v, want refused for view 17", floor, err)
+				}
+				if err := n.start(1, db, nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := n.votesIn17(1); got != 0 {
+					t.Fatalf("%d votes in view 17", got)
+				}
+			})
+			t.Run(fmt.Sprintf("%s/reports/%d", road, floor), func(t *testing.T) {
+				n, db := backInView16(t)
+				bring(n)
+				if got, set, err := n.engines[1].SetViewReportFloor(0, ViewNumber(floor)); err != nil || !set || got != 17 {
+					t.Fatalf("floor %d set %v err %v, want 17", got, set, err)
+				}
+				for range 2 { // at once, and after a restart
+					if got := n.votesIn17(1); got != 0 {
+						t.Fatalf("%d votes in view 17", got)
+					}
+					if err := n.start(1, db, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+		t.Run(road+"/17 is taken", func(t *testing.T) {
+			n, db := backInView16(t)
+			bring(n)
+			floor := uint64(17)
+			if err := n.start(1, db, &floor); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	// Control: with floor 16 the engine alone votes in view 17.
+	n, _ := backInView16(t)
+	n.engines[1].SetOperatorVoteFloor(16)
+	if got := n.votesIn17(1); got != 2 {
+		t.Fatalf("control: %d votes in view 17, want 2", got)
+	}
+}
+
+// TestLateFloorCoversAStoredHeader is the fourth vector: block A of view 16 is
+// on the disk of a member that lost its vote record only.
+func TestLateFloorCoversAStoredHeader(t *testing.T) {
+	for _, floor := range []uint64{0, 15, 16} {
+		t.Run(fmt.Sprintf("operator/%d", floor), func(t *testing.T) {
+			n, db := newLostNet(t), memdb.NewTestDB(t)
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+			storeHeader(t, &Service{db: db, ctx: context.Background()}, 1, 16, 1) // found after the start
+			if err := n.start(1, db, &floor); err == nil || !strings.Contains(err.Error(), "blocks up to view 16") {
+				t.Fatalf("floor %d: %v, want refused", floor, err)
+			}
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+			n.receive(1, "TC", 9)
+			if got := n.votesAt(1, "B", 16, 2); got != 0 {
+				t.Fatalf("%d votes in view 16", got)
+			}
+		})
+	}
+	// The floor from reports: three members that hold genesis only answer.
+	for _, stored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reports/stored=%v", stored), func(t *testing.T) {
+			n, db := newLostNet(t), memdb.NewTestDB(t)
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+			s := &Service{db: db, ctx: context.Background()}
+			storeHeader(t, s, 1, 16, 1)
+			net := newV14Net("p1")
+			for _, i := range []int{0, 2, 3} {
+				net.addServer(fmt.Sprintf("p%d", i), func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil })
+			}
+			cfg := v14Cfg()
+			if stored {
+				cfg.StoredView = func() (ViewNumber, error) { view, _, err := s.storedHeaderView(); return view, err }
+			}
+			v14Collect(t, n.engines[1], net, cfg, 2*time.Second)
+			floor, pending := n.engines[1].VoteFloor()
+			if pending || (floor >= 16) != stored {
+				t.Fatalf("floor %d pending %v, stored %v", floor, pending, stored)
+			}
+			n.receive(1, "TC", 9)
+			want := 0
+			if !stored { // the control: votes in view 16
+				want = 2
+			}
+			if got := n.votesAt(1, "B", 16, 2); got != want {
+				t.Fatalf("%d votes in view 16, want %d", got, want)
+			}
+		})
+	}
+	t.Run("not readable", func(t *testing.T) {
+		n := newLostNet(t)
+		if err := n.start(1, memdb.NewTestDB(t), nil); err != nil {
+			t.Fatal(err)
+		}
+		net := newV14Net("p1")
+		for _, i := range []int{0, 2, 3} {
+			net.addServer(fmt.Sprintf("p%d", i), func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil })
+		}
+		cfg := v14Cfg()
+		cfg.StoredView = func() (ViewNumber, error) { return 0, errors.New("no read") }
+		v14Collect(t, n.engines[1], net, cfg, 200*time.Millisecond)
+		if _, pending := n.engines[1].VoteFloor(); !pending {
+			t.Fatal("a floor was set without a look at the stored headers")
+		}
+	})
+}
+
+// TestHigherFloorStopsARecordedVote is the fifth vector. In gov5 a vote is
+// recorded and handed out in one step under the engine lock, and an established
+// floor rises only at a restart. So no floor comes in between while the member
+// runs, and after the restart a recorded vote is not sent.
+func TestHigherFloorStopsARecordedVote(t *testing.T) {
+	for _, floor := range []uint64{16, 17} {
+		t.Run(fmt.Sprint(floor), func(t *testing.T) {
+			n, db, zero := newLostNet(t), memdb.NewTestDB(t), uint64(0)
+			if err := n.start(1, db, &zero); err != nil {
+				t.Fatal(err)
+			}
+			n.receive(1, "TC", 9)
+			e := n.engines[1]
+			j := &blockingJournal{VoteJournal: e.voteJournal, view: 16, writing: make(chan struct{}), release: make(chan struct{})}
+			e.SetVoteJournal(j)
+			voted, floored := make(chan int, 1), make(chan bool, 1)
+			go func() { voted <- n.votesAt(1, "B", 16, 2) }()
+			<-j.writing // the vote for B is being recorded
+			go func() {
+				_, set, _ := e.SetViewReportFloor(0, ViewNumber(floor))
+				floored <- set
+			}()
+			select {
+			case <-floored:
+				t.Fatal("a floor was looked at while a vote was being recorded")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(j.release)
+			if got := <-voted; got != 2 {
+				t.Fatalf("%d votes, want 2", got)
+			}
+			if <-floored {
+				t.Fatal("an established floor was raised without a restart")
+			}
+			// The stop came between the record and the sending.
+			if err := n.start(1, db, &floor); err != nil {
+				t.Fatal(err)
+			}
+			if got := n.votesAt(1, "B", 16, 2); got != 0 {
+				t.Fatalf("%d votes in view 16 under floor %d", got, floor)
+			}
+			if e := n.engines[1]; e.ProductionRefused(16) == "" {
+				t.Fatal("a block of view 16 may be produced")
+			}
+		})
 	}
 }
 
