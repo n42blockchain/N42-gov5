@@ -182,6 +182,9 @@ type ConsensusEngine struct {
 	importedBlocks  map[types.Hash]bool
 	importedParents map[types.Hash]types.Hash // imported blockHash → its parent hash (extends-check at vote time)
 	importedFIFO    []types.Hash              // insertion order for bounded eviction; blocks stay known-imported across view changes
+	// appliedHead is the newest block with a durable import notice; its mark is
+	// never evicted (evictOldest). Zero until the first notice.
+	appliedHead types.Hash
 	// notDurable (AM35): imported blocks known only through the EARLY
 	// execution notice (EventBlockImported with PrePersist set), whose write
 	// has not been reported durable yet. A profile-1 commit vote waits until

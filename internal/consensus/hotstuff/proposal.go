@@ -1195,15 +1195,15 @@ func (e *ConsensusEngine) hintNextBuild(view ViewNumber, blockHash types.Hash) {
 }
 
 // evictOldest takes the oldest hash out of a non-empty FIFO of block records,
-// passing over the locked and the last committed block. Proposals build on
-// them however long a height stalls, and nothing announces them again: once
-// their record was pushed out by failed siblings, this member could not vote
-// at the height any more. Caller must hold e.mu.
+// passing over the locked, the last committed and the applied head block.
+// Proposals build on them however long a height stalls, and nothing announces
+// them again: once their record was pushed out by failed siblings, this member
+// could not vote at the height any more. Caller must hold e.mu.
 func (e *ConsensusEngine) evictOldest(fifo []types.Hash) (types.Hash, []types.Hash) {
 	locked, committed := e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash
 	i := 0
 	for j, h := range fifo {
-		if h != locked && h != committed {
+		if h != locked && h != committed && h != e.appliedHead {
 			i = j
 			break
 		}
@@ -1211,6 +1211,18 @@ func (e *ConsensusEngine) evictOldest(fifo []types.Hash) (types.Hash, []types.Ha
 	oldest := fifo[i]
 	copy(fifo[1:i+1], fifo[:i])
 	return oldest, fifo[1:]
+}
+
+// noteAppliedHead takes h, whose write is durable, as the applied head. A
+// repeated notice of one of its ancestors does not move the head back. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) noteAppliedHead(h types.Hash) {
+	for a, i := e.appliedHead, 0; a != (types.Hash{}) && i < MaxImportedBlocks; a, i = e.importedParents[a], i+1 {
+		if a == h {
+			return
+		}
+	}
+	e.appliedHead = h
 }
 
 // rememberImported records that this block is locally imported, retained across
@@ -1399,6 +1411,9 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 // prepare vote but, on profile 1, never the commit vote (AM35).
 func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash, prePersist bool) error {
 	e.rememberImportedAt(blockHash, parentHash, prePersist)
+	if !prePersist {
+		e.noteAppliedHead(blockHash)
+	}
 	e.recordCommittedHeadParent(blockHash, parentHash)
 	// An import can resolve a waiting vote's ancestry; re-check after this
 	// event's own work (committed_head_rule.go).
