@@ -45,16 +45,10 @@ func SetRootOpsWorkersForTest(n int) func() {
 // occurs once, so there is only one sorted list.
 func buildOpsSharded(accounts map[types.Address]*account.StateAccount,
 	storage map[types.Address]map[types.Hash]*uint256.Int, workers int) []qmdb.Op {
-	type entry struct {
-		addr types.Address
-		acct *account.StateAccount
-	}
-	es := make([]entry, 0, len(accounts))
-	for addr, acct := range accounts {
-		es = append(es, entry{addr, acct})
-	}
 	parts := make([][]qmdb.Op, workers+1)
-	parts[workers] = appendStorageOps(nil, storage)
+	// The map can only be walked by one goroutine; the others hash and encode
+	// what it has found while it goes on.
+	found := make(chan []foundAccount, len(accounts)/opsFoundBatch+1)
 	counts := make([][257]int, workers+1)
 	each := func(n int, fn func(i int)) {
 		var wg sync.WaitGroup
@@ -66,12 +60,26 @@ func buildOpsSharded(accounts map[types.Address]*account.StateAccount,
 	}
 	each(workers+1, func(w int) {
 		if w < workers {
-			mine := es[w*len(es)/workers : (w+1)*len(es)/workers]
-			ops := make([]qmdb.Op, len(mine))
-			for i, e := range mine {
-				ops[i] = accountOp(e.addr, e.acct)
+			ops := make([]qmdb.Op, 0, len(accounts)/workers*5/4+opsFoundBatch)
+			var vals opsValueBlock
+			for batch := range found {
+				for _, e := range batch {
+					ops = append(ops, vals.accountOp(e.addr, e.acct))
+				}
 			}
 			parts[w] = ops
+		} else {
+			batch := make([]foundAccount, 0, opsFoundBatch)
+			for addr, acct := range accounts {
+				batch = append(batch, foundAccount{addr, acct})
+				if len(batch) == opsFoundBatch {
+					found <- batch
+					batch = make([]foundAccount, 0, opsFoundBatch)
+				}
+			}
+			found <- batch
+			close(found)
+			parts[w] = appendStorageOps(nil, storage)
 		}
 		for i := range parts[w] {
 			counts[w][parts[w][i].KeyHash[0]]++
@@ -104,6 +112,31 @@ func buildOpsSharded(accounts map[types.Address]*account.StateAccount,
 		}
 	})
 	return out
+}
+
+// foundAccount is one account of the map; opsFoundBatch of them are handed
+// over at a time.
+type foundAccount struct {
+	addr types.Address
+	acct *account.StateAccount
+}
+
+const opsFoundBatch = 1024
+
+// opsValueBlock is accountOp with the values of many ops in one allocation.
+type opsValueBlock struct{ free []byte }
+
+func (b *opsValueBlock) accountOp(addr types.Address, acct *account.StateAccount) qmdb.Op {
+	op := qmdb.Op{KeyHash: qmdb.Hash(AccountKeyHash(addr))}
+	if acct != nil && !isAccountEmpty(acct) {
+		n := acct.EncodingLengthForStorageV2()
+		if len(b.free) < n {
+			b.free = make([]byte, max(n, 64<<10))
+		}
+		op.Value, b.free = b.free[:n:n], b.free[n:]
+		acct.EncodeForStorageV2(op.Value)
+	}
+	return op
 }
 
 // opsBucketScratch sorts one bucket of ops, which share their first byte.
