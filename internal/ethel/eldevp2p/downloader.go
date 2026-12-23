@@ -655,11 +655,11 @@ func (d *Downloader) coordinator(ctx context.Context) {
 	}
 	go d.missingAncestorLoop(ctx)
 
-	// Freezer-direct BLOCKHASH source, installed for the coordinator's whole life
+	// BLOCKHASH source, installed for the coordinator's whole life
 	// (local execution AND the peer transition — the first ~256 peer blocks reach
-	// BLOCKHASH below the local head). The adapter reads ancestor hashes straight
-	// from headerc's stored h.Hash() and falls back to the MDBX canonical index for
-	// blocks imported above the local freezer head. No window seed, no field
+	// BLOCKHASH below the local head). The adapter reads ancestor hashes from
+	// the MDBX canonical index and, where that has no row, straight from headerc's
+	// stored h.Hash(). No window seed, no field
 	// reconstruction, no GetHashFn ParentHash walk.
 	var localHdrReader *ethel.HeaderCompactReader
 	if hr := ethel.OpenBlockHashHeaders(d.freezerDir); hr != nil {
@@ -1355,8 +1355,8 @@ const commitInterval = 256
 // frozen tip. Blocks above the local freezer head (the live tip) are left to the
 // peer loop.
 //
-// BLOCKHASH resolves FREEZER-DIRECT: the adapter's headerHashReader returns each
-// ancestor's stored h.Hash() straight from headerc (the ethexec/witness-block-
+// BLOCKHASH below the first canonical row resolves from the freezer: the adapter's
+// headerHashReader returns each ancestor's stored h.Hash() straight from headerc (the ethexec/witness-block-
 // trace model), so the columnar-stripped ParentHash/UncleHash/Bloom fields are
 // irrelevant to BLOCKHASH and no window seed / recompute is needed. The canonical
 // index is written straight from the headerc header's stored hash (its stripped

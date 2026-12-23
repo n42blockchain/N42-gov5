@@ -49,8 +49,10 @@ func (p payloadAncestors) header(hash types.Hash, number uint64) *block.Header {
 }
 
 // freezerBlockHashes answers BLOCKHASH from the canonical rows, and where the
-// database has none from the stored hashes of the header freezer. A branch that is not canonical
-// is walked by hash down to the block where it leaves the canonical chain.
+// database has none from the stored hashes of the header freezer. A branch that
+// is not canonical is walked by hash down to the first block that one of the two
+// has. After a reorg below the freezer's head they hold different branches: a
+// branch that meets the freezer is answered by the freezer alone from there.
 type freezerBlockHashes struct {
 	ref       *block.Header
 	reader    headerHashReader
@@ -61,6 +63,7 @@ type freezerBlockHashes struct {
 	// joined is set.
 	branch []types.Hash
 	joined bool
+	frozen bool // the branch met the freezer where there is no canonical row
 	err    error
 }
 
@@ -76,25 +79,38 @@ func newFreezerBlockHashes(ref *block.Header, reader headerHashReader, ancestors
 	return &freezerBlockHashes{ref: ref, reader: reader, ancestors: ancestors, branch: []types.Hash{ref.ParentHash}, joined: onCanonical}
 }
 
-func (f *freezerBlockHashes) canonical(n uint64) types.Hash {
-	// The row first: after a reorg below the freezer's head the freezer still
-	// holds the abandoned branch.
-	if hash, err := rawdb.ReadCanonicalHash(f.ancestors.tx, n); err == nil && hash != (types.Hash{}) {
-		return hash
+// canonical returns the hash of block n below the point where the branch joined,
+// and whether it is the freezer's.
+func (f *freezerBlockHashes) canonical(n uint64) (hash types.Hash, frozen bool) {
+	if !f.frozen {
+		// The row first: after a reorg below the freezer's head the freezer
+		// still holds the abandoned branch. A failed read is no answer either.
+		hash, err := rawdb.ReadCanonicalHash(f.ancestors.tx, n)
+		if err != nil || hash != (types.Hash{}) {
+			return hash, false
+		}
 	}
 	if h, err := f.reader.ReadHeader(n); err == nil && h != nil {
-		return h.Hash()
+		return h.Hash(), true
 	}
-	return types.Hash{}
+	return types.Hash{}, false
 }
 
-func (f *freezerBlockHashes) isCanonical(hash types.Hash, n uint64) bool {
-	stored := f.canonical(n)
-	if stored == hash || stored == (types.Hash{}) {
-		return stored == hash
+// join reports whether hash is block n of the canonical rows or of the freezer,
+// and remembers which.
+func (f *freezerBlockHashes) join(hash types.Hash, n uint64) bool {
+	stored, frozen := f.canonical(n)
+	if stored == (types.Hash{}) {
+		return false
 	}
-	h := rawdb.ReadHeader(f.ancestors.tx, stored, n)
-	return h != nil && ethCompatibleHeaderHash(h, f.ancestors.cfg) == hash
+	if stored != hash {
+		h := rawdb.ReadHeader(f.ancestors.tx, stored, n)
+		if h == nil || ethCompatibleHeaderHash(h, f.ancestors.cfg) != hash {
+			return false
+		}
+	}
+	f.joined, f.frozen = true, frozen
+	return true
 }
 
 // Err returns the first hash that could not be found, wrapped in
@@ -118,8 +134,7 @@ func (f *freezerBlockHashes) Get(n uint64) types.Hash {
 	for !f.joined && uint64(len(f.branch)) <= idx {
 		last := uint64(len(f.branch)) - 1
 		hash, number := f.branch[last], num-1-last
-		if f.isCanonical(hash, number) {
-			f.joined = true
+		if f.join(hash, number) {
 			break
 		}
 		h := f.ancestors.header(hash, number)
@@ -131,7 +146,7 @@ func (f *freezerBlockHashes) Get(n uint64) types.Hash {
 	if idx < uint64(len(f.branch)) && f.branch[idx] != (types.Hash{}) {
 		return f.branch[idx]
 	}
-	if hash := f.canonical(n); hash != (types.Hash{}) {
+	if hash, _ := f.canonical(n); hash != (types.Hash{}) {
 		return hash
 	}
 	return f.fail(n, "neither the header freezer nor a canonical row has it")

@@ -88,8 +88,8 @@ type EngineStateAdapter struct {
 	// use only (the CL/NewPayload path leaves it nil → unchanged behavior).
 	batchTx kv.RwTx
 
-	// headerHashReader, when set, is the freezer-direct BLOCKHASH source (see
-	// SetHeaderHashReader). Preferred over internalcore.GetHashFn's ParentHash walk.
+	// headerHashReader, when set, is the header freezer that answers BLOCKHASH where
+	// there is no canonical row (see SetHeaderHashReader). Preferred over internalcore.GetHashFn's ParentHash walk.
 	headerHashReader headerHashReader
 
 	// stagedHeader finds the header of a payload that is staged and not

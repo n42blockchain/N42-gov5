@@ -276,11 +276,27 @@ func TestFreezerBlockHashes(t *testing.T) {
 	require.Equal(t, want(100, false), source(canon[299].Hash(), true).Get(100))
 
 	// After a reorg below the freezer's head the rows decide.
+	for _, h := range canon {
+		freezer[h.Number.Uint64()] = h
+	}
 	for _, h := range branch {
-		freezer[h.Number.Uint64()] = canon[h.Number.Uint64()]
 		require.NoError(t, rawdb.WriteCanonicalHash(tx, h.Hash(), h.Number.Uint64()))
 	}
 	require.Equal(t, branch[1].Hash(), source(branch[3].Hash(), true).Get(297))
+	// A payload on the abandoned branch: it meets the freezer above the
+	// last row and stays on it.
+	require.NoError(t, rawdb.TruncateCanonicalHash(tx, 298, false))
+	old := source(canon[299].Hash(), false)
+	for n := uint64(44); n < 300; n++ {
+		require.Equal(t, canon[n].Hash(), old.Get(n), "block %d of the abandoned branch", n)
+	}
+	require.NoError(t, old.Err())
+	// The branch of the rows is still answered by the rows.
+	cur := source(branch[3].Hash(), false)
+	for n := uint64(44); n < 300; n++ {
+		require.Equal(t, want(n, true), cur.Get(n), "block %d of the new branch", n)
+	}
+	require.NoError(t, cur.Err())
 	for _, h := range canon[296:] {
 		delete(freezer, h.Number.Uint64())
 		require.NoError(t, rawdb.WriteCanonicalHash(tx, h.Hash(), h.Number.Uint64()))
