@@ -379,7 +379,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	mode := commitment.QMDBStateReadMode()
 	useQMDB := mode != commitment.QMDBReadOff && p.bc != nil && p.bc.qmdbEnabled && p.bc.qmdbRootComputer != nil
 	if p.bc == nil || p.bc.ChainDB == nil {
-		return nil, fmt.Errorf("ProcessParallel: no chain database for per-worker readers")
+		return nil, fmt.Errorf("%w: ProcessParallel: no chain database for per-worker readers", consensus.ErrInternal)
 	}
 	// A worker owns one IntraBlockState, one EVM, one reader and one writer
 	// for the whole block and rebinds them per transaction: allocating them
@@ -418,7 +418,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	setup := func(workerID int) (any, func(), error) {
 		tx, err := p.bc.ChainDB.BeginRo(context.Background())
 		if err != nil {
-			return nil, nil, fmt.Errorf("parallel worker %d: open read transaction: %w", workerID, err)
+			return nil, nil, fmt.Errorf("%w: parallel worker %d: open read transaction: %w", consensus.ErrInternal, workerID, err)
 		}
 		var base state.StateReader = state.NewPlainStateReader(tx)
 		if useQMDB {
@@ -448,7 +448,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		tx := txs[txIndex]
 		wc, ok := ctx.(*workerCtx)
 		if !ok || wc == nil || wc.base == nil {
-			return fmt.Errorf("parallel worker has no state reader for tx %d", txIndex)
+			return fmt.Errorf("%w: parallel worker has no state reader for tx %d", consensus.ErrInternal, txIndex)
 		}
 
 		// Rebind the worker's state to this transaction: the reader serves
@@ -477,6 +477,11 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			}
 		}
 		receipt, gasUsed, logs, err := parallelApplyTx(chainConfig, p.engine, gp, txIBS, pWriter, concreteHeader, tx, vmenv, cfg, sink, signer)
+		if serr := txIBS.Error(); serr != nil {
+			// A failed read was served as an empty value: whatever the
+			// transaction returned says nothing about it.
+			err = fmt.Errorf("%w: state access: %w", consensus.ErrInternal, serr)
+		}
 		rw.MarkBalanceInsensitive(func(a types.Address) bool { _, seen := wc.observed[a]; return seen })
 
 		txResults[txIndex] = parallelTxResult{
@@ -686,7 +691,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	// changes. writeBlockWithState later calls ibs.CommitBlock() to flush to DB.
 	tApplyStart := time.Now()
 	if err := applyMVSToIBS(executor.MVS(), numTxs, ibs); err != nil {
-		return nil, fmt.Errorf("ProcessParallel: failed to apply MVS state: %w", err)
+		return nil, fmt.Errorf("%w: ProcessParallel: failed to apply MVS state: %w", consensus.ErrInternal, err)
 	}
 	executor.Release()
 	tApplied := time.Now()
@@ -712,7 +717,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			unlock()
 		}
 		if err != nil {
-			return nil, fmt.Errorf("ProcessParallel: prefetch pending credits: %w", err)
+			return nil, fmt.Errorf("%w: ProcessParallel: prefetch pending credits: %w", consensus.ErrInternal, err)
 		}
 		prefetched = n
 	}

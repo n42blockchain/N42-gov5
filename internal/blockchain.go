@@ -2981,6 +2981,9 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 				// and retry after it lands, like a missing ancestor.
 				return res, fmt.Errorf("%w: %w", ErrPrunedAncestor, derr)
 			}
+			if consensus.IsInternalError(derr) {
+				return res, derr // a failed read of this node, not the block's fault
+			}
 			bc.reportBlock(blk, nil, derr)
 			return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, derr)
 		}
@@ -3032,6 +3035,9 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 
 	vstart := time.Now()
 	if err := bc.validator.ValidateState(blk, ibs, res.receipts, res.usedGas); err != nil {
+		if serr := ibs.Error(); serr != nil {
+			return res, fmt.Errorf("%w: block %d: state access: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), serr)
+		}
 		bc.reportBlock(blk, res.receipts, err)
 		return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
 	}
