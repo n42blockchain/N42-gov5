@@ -139,7 +139,8 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 				log.Info("fetch-on-miss: hash mismatch", "want", hash.Hex()[:12], "got", blk.Hash().Hex()[:12])
 				return // peer returned the wrong block
 			}
-			if !s.headerViewAtMost("fetch", blk, maxView) {
+			// Before this copy keeps those of the other peers out.
+			if !s.headerViewAtMost("fetch", blk, maxView) || !s.bodyFits("fetch", blk) {
 				return
 			}
 			// Every connected peer answers the same request with its own copy;

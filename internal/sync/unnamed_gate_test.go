@@ -114,6 +114,7 @@ type boundChain struct {
 	idle       map[types.Hash]bool // stored, not applied
 	hold       chan struct{}       // when set, an import waits for one receive
 	badHeader  map[types.Hash]bool
+	wrong      int // copies with a wrong body that reached the import or the check
 }
 
 func newBoundChain(root block.IBlock) *boundChain {
@@ -163,9 +164,21 @@ func (c *boundChain) CheckBlockHeader(h block.IHeader) error {
 	}
 	return nil
 }
+
+// CheckBlockBody: the headers here commit to no rewards.
+func (c *boundChain) CheckBlockBody(b block.IBlock) error {
+	if len(b.Body().Reward()) > 0 {
+		return errors.New("wrong body")
+	}
+	return nil
+}
 func (c *boundChain) CheckDeferredBlock(b block.IBlock) (bool, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.CheckBlockBody(b) != nil {
+		c.wrong++
+		return true, false, errors.New("wrong body")
+	}
 	if c.stored[b.ParentHash()] == nil {
 		return true, true, consensus.ErrUnknownAncestor // costs nothing yet
 	}
@@ -190,6 +203,10 @@ func (c *boundChain) InsertChain(bs []block.IBlock) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.standing--
+	if c.CheckBlockBody(b) != nil {
+		c.wrong++
+		return 0, errors.New("wrong body")
+	}
 	switch {
 	case c.appliedLocked(b.Hash()):
 		return 1, nil // known

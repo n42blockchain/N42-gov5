@@ -32,6 +32,9 @@ func (s *Service) rejectBadBlock(ctx context.Context, blk block.IBlock) bool {
 func (s *Service) filterBadBlocks(ctx context.Context, blocks []block.IBlock) []block.IBlock {
 	filtered := make([]block.IBlock, 0, len(blocks))
 	for _, blk := range blocks {
+		if blk != nil && blk.Number64().IsZero() && s.profile1Chain() {
+			continue // as in headerViewAtMost
+		}
 		if !s.rejectBadBlock(ctx, blk) {
 			filtered = append(filtered, blk)
 		}

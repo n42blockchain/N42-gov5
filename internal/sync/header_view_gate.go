@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -53,8 +54,40 @@ func (s *Service) unaskedViewOK(how string, blk block.IBlock) bool {
 	return s.headerViewAtMost(how, blk, unaskedView)
 }
 
-// headerViewAtMost reports whether blk's header view is at most limit.
+// blockBodyChecker is the chain's check of a body against its header.
+type blockBodyChecker interface {
+	CheckBlockBody(blk block.IBlock) error
+}
+
+var _ blockBodyChecker = (*internal.BlockChain)(nil)
+
+var refusedBodies = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "n42_sync_wrong_body_dropped_total",
+	Help: "Copies of a block dropped on profile 1 because the body is not the one the header commits to.",
+})
+
+// bodyFits reports whether the body of blk is the one its header commits to. A
+// copy that fails is dropped and leaves no mark on the hash: the same hash is
+// taken from another peer.
+func (s *Service) bodyFits(how string, blk block.IBlock) bool {
+	c, ok := s.cfg.chain.(blockBodyChecker)
+	if !ok || !s.profile1Chain() {
+		return true
+	}
+	err := c.CheckBlockBody(blk)
+	if err != nil {
+		refusedBodies.Inc()
+		log.Debug("sync: copy of a block dropped, wrong body", "how", how, "number", blk.Number64(), "hash", blk.Hash(), "err", err)
+	}
+	return err == nil
+}
+
+// headerViewAtMost reports whether blk's header view is at most limit. A block
+// of number 0 is taken from no peer on profile 1: every node makes its own.
 func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) bool {
+	if blk.Number64().IsZero() && s.profile1Chain() {
+		return false
+	}
 	g := s.headerViewGate()
 	if g == nil || limit == anyView {
 		return true

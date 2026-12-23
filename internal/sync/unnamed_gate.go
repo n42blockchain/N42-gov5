@@ -94,6 +94,7 @@ type unnamedGate struct {
 	ctx   context.Context // when it is done the gate starts nothing more
 	names BlockNamer
 	check func(block.IHeader) error // against the parent
+	fits  func(*block.Block) bool   // the body is the one of the header
 	// run executes blk; it returns when check and import are done. runNamed is
 	// the same for named blocks, parents first.
 	run      func(blk *block.Block)
@@ -183,6 +184,14 @@ func (g *unnamedGate) hold(blk *block.Block) bool {
 		}
 		return false
 	}
+	if !g.fits(blk) {
+		// It would keep the true body out. That one is fetched once the block
+		// is named.
+		g.mu.Lock()
+		g.noteDroppedLocked(hash)
+		g.mu.Unlock()
+		return true
+	}
 	g.park(&waitingBlock{blk: blk, hash: hash, view: view}, first)
 	g.wakeNamed() // it may have been named meanwhile
 	g.nextRound()
@@ -246,6 +255,7 @@ func (g *unnamedGate) park(w *waitingBlock, current uint64) {
 		g.waiting = slices.Delete(g.waiting, orphan, orphan+1)
 	}
 	g.waiting = append(g.waiting, w)
+	g.dropped = slices.DeleteFunc(g.dropped, func(h types.Hash) bool { return h == w.hash }) // it is here again
 	if len(g.waiting) <= maxWaitingBlocks {
 		return
 	}
@@ -555,7 +565,8 @@ func (s *Service) startUnnamedGate(n BlockImportNotifier) {
 		return
 	}
 	g := &unnamedGate{ctx: s.ctx, names: names, check: chain.CheckBlockHeader, now: time.Now,
-		run: s.importUnnamed, runNamed: s.importNamed,
+		fits: func(blk *block.Block) bool { return s.bodyFits("unnamed", blk) },
+		run:  s.importUnnamed, runNamed: s.importNamed,
 		fetch: func(hash types.Hash) { s.fetchPassive(hash, anyView, 0) },
 	}
 	s.unnamed.Store(g)

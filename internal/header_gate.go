@@ -4,6 +4,8 @@
 package internal
 
 import (
+	"errors"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal/consensus"
 )
@@ -16,4 +18,16 @@ func (bc *BlockChain) CheckBlockHeader(h block.IHeader) error {
 		return consensus.ErrInternal
 	}
 	return bc.engine.VerifyHeader(bc, h, true)
+}
+
+// CheckBlockBody reports whether the body of blk is the one its header commits
+// to. The hash of a block covers the header only, so another body can come with
+// the same hash: a failure here is no verdict on the hash.
+func (bc *BlockChain) CheckBlockBody(blk block.IBlock) error {
+	hdr, ok := blk.Header().(*block.Header)
+	if !ok {
+		return errors.New("not a block header")
+	}
+	_, err := checkDeferredBinding(bc.chainConfig, hdr, blk)
+	return err
 }

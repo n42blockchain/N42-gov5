@@ -125,7 +125,7 @@ func (s *Service) fetchPassive(hash types.Hash, maxView uint64, depth int) {
 				return
 			}
 			blk, err := ReadChunkedBlock(stream, s.cfg.p2p, true)
-			if err != nil || blk.Hash() != hash || !s.headerViewAtMost("parent", blk, maxView) {
+			if err != nil || blk.Hash() != hash || !s.headerViewAtMost("parent", blk, maxView) || !s.bodyFits("parent", blk) {
 				return
 			}
 			if _, busy := s.passiveImporting.LoadOrStore(hash, struct{}{}); busy {

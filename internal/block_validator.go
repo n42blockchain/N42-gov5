@@ -160,6 +160,13 @@ func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error 
 		return fmt.Errorf("transaction root hash mismatch: have %x, want %x", txHash, b.TxHash())
 	}
 	if v.config.IsProfile1() {
+		// Checked again after the execution (checkProfile1Rewards), where a
+		// failure is one of the block. This one is of the copy.
+		if hdr, ok := b.Header().(*block.Header); ok {
+			if err := bindRewardsBody(v.config, hdr, b); err != nil {
+				return fmt.Errorf("block %d: %w", blockNum, err)
+			}
+		}
 		// Standard Profile 1: a block carrying a type outside 0, 1, 2, 4
 		// is invalid (C1-C4), and so is one with a fee field past 128 bits
 		// (tx_decode, checked first).

@@ -42,7 +42,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	if err != nil {
 		return err
 	}
-	if s.UnnamedBlocksBounded() && !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && s.holdUnnamed(blk) {
+	if !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && (s.holdUnnamed(blk) || !s.bodyFits("gossip", blk)) {
 		return nil
 	}
 	if blockNumber.Uint64() > currentHeight.Uint64()+1 {
