@@ -422,8 +422,10 @@ func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, sender
 	}
 	// Never below the own view either: a certificate can bring this member to
 	// a view that the round's reports do not reach yet, and its key may have
-	// signed there before the record was lost.
-	floor := max(ViewReportFloor(n0, minFloor, e.enterRuleLocked()), e.roundState.CurrentView())
+	// signed there before the record was lost. The record can name a later view
+	// still, whose entry was journalled and then failed; a floor below it would
+	// leave the abstention on disk.
+	floor := max(ViewReportFloor(n0, minFloor, e.enterRuleLocked()), e.roundState.CurrentView(), e.journalledEntryView)
 	prevFloor := e.voteFloor
 	e.voteFloor, e.floorPending = max(floor, prevFloor), false
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
