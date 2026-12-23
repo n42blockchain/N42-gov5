@@ -3432,7 +3432,7 @@ func (s *Service) startViewReports() {
 	if _, pending := ce.VoteFloor(); !pending {
 		return
 	}
-	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give the vote floor (V14-1)",
+	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give a vote floor (V14-1) and a commit above it is held",
 		"minFloor", s.viewReportMinFloor)
 	s.wg.Add(1)
 	go func() {

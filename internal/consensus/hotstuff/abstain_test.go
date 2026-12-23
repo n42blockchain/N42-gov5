@@ -4,11 +4,13 @@
 package hotstuff
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 )
 
 // collected is the floor that e collected from view reports, 0 for none.
@@ -29,9 +31,7 @@ func endWithoutCommit(t *testing.T, e *ConsensusEngine) {
 		return
 	}
 	e.voteFloor, e.floorPending = max(e.voteFloor, e.collectedFloor), false
-	st := e.snapshotState()
-	st.endsAbstention = true
-	if err := e.voteJournal.JournalVote(st); err != nil {
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
 		t.Error(err)
 	}
 }
@@ -91,13 +91,13 @@ func TestAbstentionEndIsJournalledFirst(t *testing.T) {
 	if err := timeoutNow(e); err != nil {
 		t.Fatal(err)
 	}
-	if floor, pending := e.VoteFloor(); pending || floor != 12 {
-		t.Fatalf("floor %d pending %v, want 12", floor, pending)
+	if floor, pending := e.VoteFloor(); pending || floor != 14 { // the own view
+		t.Fatalf("floor %d pending %v, want 14", floor, pending)
 	}
 	if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout); n != 1 {
 		t.Fatalf("%d Timeouts after the end, want 1", n)
 	}
-	if st := j.load(t); st.VoteFloorPending || st.VoteFloor != 12 || st.LockedQC.View != 13 || st.LastCommittedQC.View != 13 {
+	if st := j.load(t); st.VoteFloorPending || st.VoteFloor != 14 || st.LockedQC.View != 13 || st.LastCommittedQC.View != 13 {
 		t.Fatalf("record: pending %v floor %d lock %d commit %d", st.VoteFloorPending, st.VoteFloor, st.LockedQC.View, st.LastCommittedQC.View)
 	}
 }
@@ -153,5 +153,95 @@ func TestAbstainingMemberFollowsSilently(t *testing.T) {
 	}
 	if _, err := e.BuildViewReport(types.Hash{1}); !errors.Is(err, ErrViewReportWithheld) {
 		t.Fatalf("answered a view request: %v", err)
+	}
+}
+
+// A snapshot of the state from before the end, written after it, does not bring
+// the abstention back, on disk or after a restart.
+func TestOldSnapshotDoesNotReopenAbstention(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	base, _ := newTestServiceWithDB(t, setup)
+	s, e := v14P1Service(t, setup, base, newV14Net("p0"))
+	if err := s.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if floor, set, err := e.SetViewReportFloor(21, 0); err != nil || !set || floor != 22 {
+		t.Fatalf("floor %d set %v err %v", floor, set, err)
+	}
+	block := types.Hash{0x23}
+	qc := p1CommitQC(t, setup, p1TestIdentity, 23, block)
+	if err := p1Deliver(e, MsgDecide, &Decide{View: 23, BlockHash: block, CommitQC: qc}); err != nil {
+		t.Fatal(err)
+	}
+	hook := s.newStateHook() // the commit's snapshot; its block is not here yet
+	if _, pending := e.VoteFloor(); !pending {
+		t.Fatal("ended without the block")
+	}
+	p1Executed(t, e, block, types.Hash{0x20})
+	floor, pending := e.VoteFloor()
+	if pending || floor != 24 {
+		t.Fatalf("floor %d pending %v, want 24", floor, pending)
+	}
+	if err := s.db.Update(context.Background(), func(tx kv.RwTx) error { return hook.run(tx) }); err != nil {
+		t.Fatal(err)
+	}
+	if st := am43Load(t, base); st.VoteFloorPending || st.VoteFloor != floor {
+		t.Fatalf("after the old snapshot: floor %d pending %v, want %d", st.VoteFloor, st.VoteFloorPending, floor)
+	}
+	s2, e2 := v14P1Service(t, setup, base, newV14Net("p0"))
+	if err := s2.recoverState(); err != nil {
+		t.Fatal(err)
+	}
+	if got, pending := e2.VoteFloor(); pending || got != floor {
+		t.Fatalf("after a restart: floor %d pending %v, want %d", got, pending, floor)
+	}
+}
+
+// A second collection after a restart does not go below the floor of the first.
+func TestLaterCollectionIsNotBelowTheRecord(t *testing.T) {
+	n := newLostNet(t)
+	n.fresh(1)
+	n.restart(1, nil)
+	if _, _, err := n.engines[1].SetViewReportFloor(0, 32); err != nil {
+		t.Fatal(err)
+	}
+	n.restart(1, nil)
+	e := n.engines[1]
+	if _, _, err := e.SetViewReportFloor(0, 20); err != nil {
+		t.Fatal(err)
+	}
+	commitTo(t, n.setup, e, 21, types.Hash{21}, types.Hash{20})
+	if floor, pending := e.VoteFloor(); !pending {
+		t.Fatalf("ended with floor %d by a commit below 32", floor)
+	}
+	commitTo(t, n.setup, e, 33, types.Hash{33}, types.Hash{21})
+	if floor, pending := e.VoteFloor(); pending || floor < 32 {
+		t.Fatalf("floor %d pending %v after a commit above 32", floor, pending)
+	}
+}
+
+// The CommitQC can come by another road than a Decide of the own view; it is
+// the lock only then, and ends the abstention once its block is here.
+func TestAbstentionEndsByACommitQCInALock(t *testing.T) {
+	setup, block := newTestSetup(t, 4), types.Hash{13}
+	for _, commit := range []bool{true, false} {
+		e, _, _ := v14Requester(t, setup, 3)
+		if _, _, err := e.SetViewReportFloor(11, 0); err != nil {
+			t.Fatal(err)
+		}
+		qc, kind := p1CommitQC(t, setup, p1TestIdentity, 13, block), byte(ViewReportKindQCCommit)
+		if !commit { // the control: a PrepareQC ends nothing
+			qc, kind = p1VoteQC(t, setup, p1TestIdentity, 13, block), ViewReportKindQCVote
+		}
+		if err := e.AdoptViewReport(&VerifiedViewReport{Kind: kind, CertView: 13, QC: &qc}); err != nil {
+			t.Fatal(err)
+		}
+		if _, pending := e.VoteFloor(); !pending {
+			t.Fatal("ended without the block")
+		}
+		p1Executed(t, e, block, types.Hash{12})
+		if floor, pending := e.VoteFloor(); pending == commit || commit && floor != 14 {
+			t.Fatalf("commit %v: floor %d pending %v", commit, floor, pending)
+		}
 	}
 }

@@ -1002,6 +1002,9 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 			return nil
 		}
 		nvSig, err := e.signLocked(e.newViewSigningMessage(nextView))
+		if errors.Is(err, errAbstaining) {
+			return nil
+		}
 		if err != nil {
 			log.Error("hotstuff: not sending NewView, signing is latched (AM50)", "view", nextView, "err", err)
 			return nil
