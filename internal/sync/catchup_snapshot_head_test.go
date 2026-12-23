@@ -11,7 +11,8 @@ import (
 )
 
 // snapshotNet is a node whose snapshot was installed at block 100, with peers
-// that started from the same snapshot: and hold only the header of 100: they serve blocks from 101 on.
+// that started from the same snapshot and serve blocks from 101 on: asked for
+// 100 they have nothing. The header-only peer is in the end-to-end test.
 func snapshotNet(t *testing.T, applied ...block.IBlock) (*harnessNet, *harnessChain, []*harnessPeer, []block.IBlock) {
 	t.Helper()
 	all := harnessBase(160)
