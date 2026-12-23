@@ -8,12 +8,15 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/holiman/uint256"
+
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -45,4 +48,108 @@ func TestImportStateReadErrorIsNotTheBlocksFault(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.src.insert(t, blk)
+}
+
+// brokenDB is a database whose read transactions fail to open, or fail to read
+// from one table.
+type brokenDB struct {
+	kv.RwDB
+	table string // "" fails to open
+}
+
+func (d *brokenDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	if d.table == "" {
+		return nil, errDisk
+	}
+	tx, err := d.RwDB.BeginRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &brokenTx{tx, d.table}, nil
+}
+
+type brokenTx struct {
+	kv.Tx
+	table string
+}
+
+func (t *brokenTx) GetOne(table string, k []byte) ([]byte, error) {
+	if table == t.table {
+		return nil, errDisk
+	}
+	return t.Tx.GetOne(table, k)
+}
+
+func requireLocalError(t *testing.T, bc *BlockChain, hash types.Hash, err error) {
+	t.Helper()
+	if !errors.Is(err, errDisk) || !consensus.IsInternalError(err) || errors.Is(err, consensus.ErrExecutionInvalid) {
+		t.Errorf("import on a failed read: %v", err)
+	}
+	if bc.BadSibling(hash) {
+		t.Error("the block is marked bad")
+	}
+}
+
+// The parent's executed result, which a deferred header carries, cannot be read.
+func TestImportExecutedResultReadErrorIsNotTheBlocksFault(t *testing.T) {
+	f, sender := newP1SourceChain(t)
+	parent := f.genesis.Header().(*block.Header)
+	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
+	b1 := f.b.child(parent, carried, []*transaction.Transaction{f.b.sign(&sender, 1, nil)})
+	b2 := f.b.child(b1.Header().(*block.Header), f.src.insert(t, b1), []*transaction.Transaction{f.b.sign(&sender, 1, nil)})
+	bc := f.src.bc
+	if err := f.src.db.View(context.Background(), func(tx kv.Tx) error {
+		ibs, r := bc.importState(context.Background(), f.src.db, tx, b2.Time(), nil)
+		_, err := bc.executeImportBlock(&brokenTx{tx, modules.ExecutedResult}, ibs, r, state.NewNoopWriter(), b2, b2.Header().(*block.Header), nil)
+		requireLocalError(t, bc, b2.Hash(), err)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.src.insert(t, b2)
+}
+
+// The parallel workers read through transactions and states of their own.
+func TestParallelWorkerReadErrorIsNotTheBlocksFault(t *testing.T) {
+	f := coreTGetChainFixture(t)
+	bc := f.Chain
+	parent := bc.CurrentBlock()
+	ph := parent.Header().(*block.Header)
+	nonces := map[types.Address]uint64{}
+	if err := bc.ChainDB.View(context.Background(), func(tx kv.Tx) error {
+		for _, a := range f.Senders {
+			acc, err := state.NewPlainStateReader(tx).ReadAccountData(a)
+			if err != nil {
+				return err
+			}
+			if acc != nil {
+				nonces[a] = acc.Nonce
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	txs := coreTBuildParallelCandidateTxs(t, f, nonces)
+	h := &block.Header{ParentHash: parent.Hash(), Number: uint256.NewInt(0).Add(ph.Number, uint256.NewInt(1)), GasLimit: ph.GasLimit,
+		Time: ph.Time + 10, Coinbase: ph.Coinbase, BaseFee: uint256.NewInt(1), Difficulty: uint256.NewInt(1), GasUsed: 21000 * uint64(len(txs))}
+	blk := block.NewBlockFromReceipt(h, txs, nil, nil, nil).(*block.Block)
+	good, proc, parallel := bc.ChainDB, bc.process, bc.parallelEVM
+	defer func() { bc.ChainDB, bc.process, bc.parallelEVM = good, proc, parallel }()
+	sp := NewStateProcessor(f.Config, bc, coreTFakerEngine{})
+	bc.process, bc.parallelEVM = sp, true
+	if !sp.ParallelApplicable(blk) {
+		t.Fatal("the block does not run in parallel")
+	}
+	for _, table := range []string{"", modules.Account} {
+		if err := good.View(context.Background(), func(tx kv.Tx) error {
+			r := state.NewPlainStateReader(tx)
+			bc.ChainDB = &brokenDB{good, table}
+			_, err := bc.executeImportBlock(tx, state.New(r), r, state.NewNoopWriter(), blk, blk.Header().(*block.Header), nil)
+			requireLocalError(t, bc, blk.Hash(), err)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
