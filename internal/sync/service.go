@@ -192,6 +192,9 @@ type Service struct {
 	committedTargetLock sync.Mutex
 	committedTargets    map[types.Hash]struct{}
 	observedBlockNumber map[types.Hash]uint64
+	// refusedForView holds blocks refused for their header view (rule 5e): a
+	// CommitQC for one of them fetches it by hash, although its number is known.
+	refusedForView map[types.Hash]struct{}
 
 	// verifiedCommitTarget is the highest block number named by a verified
 	// CommitQC that consensus handed to catch-up (CatchUpTo/CatchUpToHash).

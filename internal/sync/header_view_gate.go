@@ -67,6 +67,7 @@ func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) b
 		return true
 	}
 	refusedHeaderViews.Inc()
+	s.noteRefusedForView(blk.Hash())
 	log.Warn("sync: block not stored, its header view is too high for the way it came in (rule 5e)",
 		"how", how, "headerView", view, "limit", limit, "number", blk.Number64(), "hash", blk.Hash())
 	return false

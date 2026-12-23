@@ -153,8 +153,15 @@ func (s *Service) CatchUpToHash(hash types.Hash) {
 	if alreadyObserved {
 		delete(s.committedTargets, hash)
 	}
+	_, refused := s.refusedForView[hash]
+	delete(s.refusedForView, hash)
 	s.committedTargetLock.Unlock()
 	if alreadyObserved {
+		if refused {
+			// Its body was thrown away, and peers serve a range only up to
+			// their committed head, which may not have reached it yet.
+			s.FetchBlockByHash(hash)
+		}
 		s.noteVerifiedCommitTarget(observedNumber)
 		go s.enqueueCatchUp(observedNumber)
 		return
@@ -165,6 +172,23 @@ func (s *Service) CatchUpToHash(hash types.Hash) {
 		return
 	}
 	s.FetchBlockByHash(hash)
+}
+
+// noteRefusedForView remembers that the block hash was refused for its header
+// view.
+func (s *Service) noteRefusedForView(hash types.Hash) {
+	s.committedTargetLock.Lock()
+	defer s.committedTargetLock.Unlock()
+	if s.refusedForView == nil {
+		s.refusedForView = make(map[types.Hash]struct{})
+	}
+	if len(s.refusedForView) >= maxCommittedTargets {
+		for oldest := range s.refusedForView {
+			delete(s.refusedForView, oldest)
+			break
+		}
+	}
+	s.refusedForView[hash] = struct{}{}
 }
 
 // CatchUpToCommitted is CatchUpToHash for a CommitQC-verified hash whose
