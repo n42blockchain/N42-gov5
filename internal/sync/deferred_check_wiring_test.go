@@ -188,14 +188,19 @@ func TestDeferredCheckForgetsARetryLeftToTheSync(t *testing.T) {
 	chain := &deferredTestChain{results: []deferredResult{{checked: true, retry: true, err: errors.New("not yet")}}}
 	svc := newDeferredWiringService(chain, &recordingNotifier{})
 	defer setPipelineForTest(true)()
+	attempts := func() int {
+		svc.deferredMu.Lock()
+		defer svc.deferredMu.Unlock()
+		return len(svc.deferredAttempts)
+	}
 	blk := testBlock(16, parent)
 	svc.deferredCheck(blk)
-	if len(svc.deferredAttempts) != 1 {
+	if attempts() != 1 {
 		t.Fatal("the retry is not counted")
 	}
 	forceRange(svc, 100)
 	svc.deferredCheck(blk)
-	if n := len(svc.deferredAttempts); n != 0 {
+	if n := attempts(); n != 0 {
 		t.Fatalf("%d counts left", n)
 	}
 }
