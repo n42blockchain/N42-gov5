@@ -4,7 +4,6 @@
 package api
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 
@@ -157,14 +156,4 @@ func (f *freezerBlockHashes) fail(n uint64, why string) types.Hash {
 		f.err = fmt.Errorf("%w: BLOCKHASH(%d): %s", internalcore.ErrAncestorHashUnknown, n, why)
 	}
 	return types.Hash{}
-}
-
-// noPayloadVerdict reports, and tells the operator, that err comes from a header
-// this node lacks: it says nothing about the payload.
-func noPayloadVerdict(err error) bool {
-	if !errors.Is(err, internalcore.ErrAncestorHashUnknown) {
-		return false
-	}
-	internalcore.ReportAncestorHashUnknown("newPayload", err)
-	return true
 }
