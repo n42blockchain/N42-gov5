@@ -82,7 +82,6 @@ func TestHistoryGapRefusalBounds(t *testing.T) {
 		require.ErrorIs(t, historyGapRefusal(tx, 0), changeset.ErrHistoryNotYetAvailable)
 		require.ErrorIs(t, historyGapRefusal(tx, head-1), changeset.ErrHistoryNotYetAvailable)
 		require.NoError(t, historyGapRefusal(tx, head))
-		require.ErrorIs(t, plainStateGapRefusal(tx, head), changeset.ErrHistoryNotYetAvailable)
 		return nil
 	}))
 }

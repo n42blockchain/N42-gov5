@@ -44,7 +44,6 @@ import (
 	"github.com/n42blockchain/N42/internal/api/rpchelper"
 	"github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
-	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
@@ -923,21 +922,11 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	}
 
 	// Get state
-	var ibs *state.IntraBlockState
-	err := s.api.Database().View(ctx, func(t kv.Tx) error {
-		if err := rawdb.CheckHistoricalState(uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
-			return err
-		}
-		if err := plainStateGapRefusal(t, uint256ToUint64OrZero(baseHeader.Number64())); err != nil {
-			return err
-		}
-		stateReader := state.NewPlainState(t, uint256ToUint64OrZero(baseHeader.Number64()))
-		ibs = state.New(stateReader)
-		return nil
-	})
+	ibs, release, err := s.api.plainStateAt(ctx, uint256ToUint64OrZero(baseHeader.Number64()))
 	if err != nil {
 		return nil, nil, err
 	}
+	defer release()
 
 	// Apply state overrides
 	if simBlock.StateOverrides != nil {
@@ -953,6 +942,9 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 
 	for _, call := range simBlock.Calls {
 		callResult := s.simulateCall(ctx, call, simHeader, getHeader, ibs, gp)
+		if err := stateReadError(ibs); err != nil {
+			return nil, nil, err
+		}
 		totalGasUsed += uint64(callResult.GasUsed)
 		callResults = append(callResults, callResult)
 	}

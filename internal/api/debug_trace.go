@@ -165,25 +165,15 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 	if err != nil {
 		return nil, err
 	}
-	var ibs *state.IntraBlockState
-	err = debug.api.Database().View(ctx, func(t kv.Tx) error {
-		blockNum := blockNumber.Uint64()
-		if blockNum > 0 {
-			blockNum--
-		}
-		if err := rawdb.CheckHistoricalState(blockNum); err != nil {
-			return err
-		}
-		if err := plainStateGapRefusal(t, blockNum); err != nil {
-			return err
-		}
-		stateReader := state.NewPlainState(t, blockNum)
-		ibs = state.New(stateReader)
-		return nil
-	})
+	blockNum := blockNumber.Uint64()
+	if blockNum > 0 {
+		blockNum--
+	}
+	ibs, release, err := debug.api.plainStateAt(ctx, blockNum)
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	// Get header as concrete type
 	header, ok := blk.Header().(*block.Header)
@@ -211,7 +201,7 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 		evm := vm.NewEVM(blockContext, txContext, ibs, debug.api.GetChainConfig(), vmConfig)
 
 		gp := new(common.GasPool).AddGas(header.GasLimit)
-		if _, err := internal.ApplyMessage(evm, msg, gp, true, false); err != nil {
+		if _, err := applyMessage(evm, msg, gp, ibs); err != nil {
 			return nil, err
 		}
 		if err := ibs.FinalizeTx(debug.api.GetChainConfig().RulesWithTimestamp(headerNumber.Uint64(), header.Time), state.NewNoopWriter()); err != nil {
@@ -240,7 +230,7 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 	}()
 
 	gp := new(common.GasPool).AddGas(header.GasLimit)
-	result, err := internal.ApplyMessage(evm, msg, gp, true, false)
+	result, err := applyMessage(evm, msg, gp, ibs)
 	if err != nil {
 		return nil, err
 	}
@@ -422,21 +412,11 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	}
 
 	// Get state
-	var ibs *state.IntraBlockState
-	err = debug.api.Database().View(ctx, func(t kv.Tx) error {
-		if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
-			return err
-		}
-		if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
-			return err
-		}
-		stateReader := state.NewPlainState(t, headerNumber.Uint64())
-		ibs = state.New(stateReader)
-		return nil
-	})
+	ibs, release, err := debug.api.plainStateAt(ctx, headerNumber.Uint64())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	// Apply state overrides
 	if config != nil && config.StateOverrides != nil {
@@ -474,8 +454,8 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	}()
 
 	// Execute
-	gp := new(common.GasPool).AddGas(header.GasLimit)
-	result, err := internal.ApplyMessage(evm, msg, gp, true, false)
+	gp := new(common.GasPool).AddGas(msg.Gas())
+	result, err := applyMessage(evm, msg, gp, ibs)
 	if err != nil {
 		return nil, err
 	}
@@ -579,18 +559,7 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 
 	for i := 0; i < 10; i++ {
 		// Get fresh state for each iteration
-		var ibs *state.IntraBlockState
-		err = s.api.Database().View(ctx, func(t kv.Tx) error {
-			if err := rawdb.CheckHistoricalState(headerNumber.Uint64()); err != nil {
-				return err
-			}
-			if err := plainStateGapRefusal(t, headerNumber.Uint64()); err != nil {
-				return err
-			}
-			stateReader := state.NewPlainState(t, headerNumber.Uint64())
-			ibs = state.New(stateReader)
-			return nil
-		})
+		ibs, release, err := s.api.plainStateAt(ctx, headerNumber.Uint64())
 		if err != nil {
 			return nil, err
 		}
@@ -610,7 +579,12 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 
 		// Execute transaction
 		gp := new(common.GasPool).AddGas(header.GasLimit)
-		result, execError := internal.ApplyMessage(evm, msg, gp, true, false)
+		result, execError := applyMessage(evm, msg, gp, ibs)
+		if err := stateReadError(ibs); err != nil {
+			release()
+			return nil, err
+		}
+		release()
 		if execError != nil {
 			return &AccessListResult{Error: execError.Error()}, nil
 		}

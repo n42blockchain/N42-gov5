@@ -510,15 +510,6 @@ func historyGapRefusal(tx kv.Tx, blockNr uint64) error {
 		changeset.ErrHistoryNotYetAvailable, blockNr, gap.From, gap.To)
 }
 
-// plainStateGapRefusal is historyGapRefusal for a state.NewPlainState(tx, h)
-// reader, which reads the state as of the end of block h-1.
-func plainStateGapRefusal(tx kv.Tx, h uint64) error {
-	if h > 0 {
-		h--
-	}
-	return historyGapRefusal(tx, h)
-}
-
 // StateUnavailableError explains a nil State: it returns the deferred-history
 // refusal for blockNrOrHash, or nil when State was nil for another reason
 // (those keep their existing null result).
@@ -792,7 +783,7 @@ func (n *API) doWeb3Call(ctx context.Context, tx kv.Tx, to types.Address, callda
 	evm := vm2.NewEVM(blockCtx, txCtx, ibs, n.chainConfig, vmCfg)
 
 	gp := new(common.GasPool).AddGas(50000000)
-	result, err := internal.ApplyMessage(evm, msg, gp, true, false)
+	result, err := applyMessage(evm, msg, gp, ibs)
 	if err != nil {
 		return nil, err
 	}
@@ -835,6 +826,33 @@ func stateReadError(ibs evmtypes.IntraBlockState) error {
 		return e.Error()
 	}
 	return nil
+}
+
+// applyMessage runs msg on ibs. A result, or a refusal, that rests on a failed
+// read of the state is no answer: that read is the error.
+func applyMessage(evm *vm2.EVM, msg internal.Message, gp *common.GasPool, ibs evmtypes.IntraBlockState) (*internal.ExecutionResult, error) {
+	result, err := internal.ApplyMessage(evm, msg, gp, true, false)
+	if rerr := stateReadError(ibs); rerr != nil {
+		return nil, rerr
+	}
+	return result, err
+}
+
+// plainStateAt opens the state after block blockNum. It reads through a
+// transaction of its own, which release ends.
+func (n *API) plainStateAt(ctx context.Context, blockNum uint64) (ibs *state.IntraBlockState, release func(), err error) {
+	if err := rawdb.CheckHistoricalState(blockNum); err != nil {
+		return nil, nil, err
+	}
+	tx, err := n.db.BeginRo(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := historyGapRefusal(tx, blockNum); err != nil {
+		tx.Rollback()
+		return nil, nil, err
+	}
+	return state.New(state.NewPlainState(tx, blockNum+1)), tx.Rollback, nil
 }
 
 // GetBalance returns the amount of wei for the given address at the given block.
@@ -1231,7 +1249,7 @@ func DoCall(ctx context.Context, api *API, args TransactionArgs, blockNrOrHash j
 		gasCap = rpcGasCap
 	}
 	gp := new(common.GasPool).AddGas(gasCap)
-	result, err := internal.ApplyMessage(evm, msg, gp, true, false)
+	result, err := applyMessage(evm, msg, gp, ibs)
 	if err := vmError(); err != nil {
 		return nil, err
 	}

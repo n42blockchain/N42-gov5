@@ -354,7 +354,9 @@ func (eth *API) StateAtTransaction(ctx context.Context, dbTx kv.Tx, blk *block.B
 		if err != nil {
 			return nil, evmtypes.BlockContext{}, nil, err
 		}
-		_ = statedb.FinalizeTx(rules, stateReader)
+		if err := statedb.FinalizeTx(rules, stateReader); err != nil { // a failed read among them
+			return nil, evmtypes.BlockContext{}, nil, err
+		}
 
 		if idx+1 == len(blk.Transactions()) {
 			return nil, blockContext, statedb, nil
