@@ -242,7 +242,9 @@ func ReportAncestorHashUnknown(step string, err error) bool {
 	r.Unlock()
 	log.Error("this node cannot read an ancestor's header and cannot execute the block",
 		"step", step, "err", err,
-		"wayOut", "no verdict on the block; if this repeats after a restart, the header is lost: rebuild the data directory from a bundle or a healthy copy (keep the vote store and the key)")
+		"wayOut", "no verdict on the block. If this repeats after a restart, the header is lost and the data directory must be rebuilt from a bundle or a healthy copy. "+
+			"On a validator ask the coordinator of the network first: the vote record is in this data directory unless a separate vote store is set, and rebuilding loses it. "+
+			"The key then needs a vote floor above every view it signed, and no second member may be rebuilt at the same time")
 	return true
 }
 
