@@ -81,6 +81,13 @@ func (t *brokenTx) GetOne(table string, k []byte) ([]byte, error) {
 	return t.Tx.GetOne(table, k)
 }
 
+func (t *brokenTx) CursorDupSort(table string) (kv.CursorDupSort, error) {
+	if table == t.table {
+		return nil, errDisk
+	}
+	return t.Tx.CursorDupSort(table)
+}
+
 func requireLocalError(t *testing.T, bc *BlockChain, hash types.Hash, err error) {
 	t.Helper()
 	if !errors.Is(err, errDisk) || !consensus.IsInternalError(err) || errors.Is(err, consensus.ErrExecutionInvalid) {
@@ -168,7 +175,7 @@ func TestDeferredCheckReadErrorIsRetried(t *testing.T) {
 	check := func(what string, bad kv.RwDB) {
 		t.Helper()
 		bc.ChainDB = bad
-		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || !retry || !consensus.IsInternalError(err) || errors.Is(err, ErrProfile1DeferredCheck) {
+		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || !retry || !errors.Is(err, consensus.ErrInternal) || errors.Is(err, ErrProfile1DeferredCheck) {
 			t.Errorf("%s: checked %v, retry %v, %v", what, checked, retry, err)
 		}
 		bc.ChainDB = good
@@ -178,25 +185,30 @@ func TestDeferredCheckReadErrorIsRetried(t *testing.T) {
 	}
 	check("failed read of the result", &brokenDB{good, modules.ExecutedResult})
 	check("failed read of the sender", &brokenDB{good, modules.Account})
-	check("no transaction for a worker", &secondBeginFails{RwDB: good})
+	// The headers are cached from here on, so the first one is the check's own.
+	check("no transaction", &beginFails{RwDB: good, at: 1})
+	check("no transaction for a worker", &beginFails{RwDB: good, at: 2})
 	// A sender that the applied block did not change is a fault of the block.
 	_, _, err := deferredSenderAccount(1, types.Address{1}, &preBlockReader{number: 1})
 	if !errors.Is(err, errNotInChangeset) || consensus.IsInternalError(err) {
 		t.Errorf("sender not in the changeset: %v", err)
 	}
 	f.src.insert(t, b2) // and the road of a block that is applied already
-	check("no transaction for a worker, block applied", &secondBeginFails{RwDB: good})
+	check("no transaction, block applied", &beginFails{RwDB: good, at: 1})
+	check("no transaction for a worker, block applied", &beginFails{RwDB: good, at: 2})
+	check("failed read of the changeset", &brokenDB{good, modules.AccountChangeSet})
 }
 
-// secondBeginFails refuses the second read transaction. The first one is that of
-// the header check, the second one that of the worker that reads the senders.
-type secondBeginFails struct {
+// beginFails refuses the read transaction number at. The first one is that of
+// the check itself, the second one that of the worker that reads the senders.
+type beginFails struct {
 	kv.RwDB
+	at    int32
 	calls atomic.Int32
 }
 
-func (d *secondBeginFails) BeginRo(ctx context.Context) (kv.Tx, error) {
-	if d.calls.Add(1) == 2 {
+func (d *beginFails) BeginRo(ctx context.Context) (kv.Tx, error) {
+	if d.calls.Add(1) == d.at {
 		return nil, errDisk
 	}
 	return d.RwDB.BeginRo(ctx)
