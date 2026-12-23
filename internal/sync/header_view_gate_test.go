@@ -102,7 +102,10 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 			t.Fatalf("block %d stored %v, want %v", b.Number64().Uint64(), got, want)
 		}
 	}
-	push := func(s *Service, b block.IBlock) { s.handlePushedBlock(b.(*block.Block), false) }
+	push := func(s *Service, b block.IBlock) { // as the stream handler does
+		s.observeCatchUpBlock(b.Hash(), b.Number64().Uint64())
+		s.handlePushedBlock(b.(*block.Block), false)
+	}
 	gossip := func(s *Service, b block.IBlock) { _ = s.blockSubscriber(context.Background(), b) }
 
 	for name, send := range map[string]func(*Service, block.IBlock){"push": push, "gossip": gossip} {
@@ -120,6 +123,21 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 			has(c, parent, true)
 			s.fetchPassive(child.Hash(), childView, 0)
 			has(c, child, true)
+
+			// A CommitQC names it instead: fetched by hash, although the block
+			// was seen and its number is known. The range catch-up is kept out.
+			s, c = start(parentView - 1)
+			s.catchUpInProgress.Store(true)
+			send(s, parent)
+			has(c, parent, false)
+			s.committedTargetLock.Lock()
+			_, seen := s.observedBlockNumber[parent.Hash()]
+			s.committedTargetLock.Unlock()
+			if !seen {
+				t.Fatal("the number of a refused block was not noted")
+			}
+			s.CatchUpToHash(parent.Hash())
+			has(c, parent, true)
 		})
 	}
 	t.Run("proposal of a lower view", func(t *testing.T) {
