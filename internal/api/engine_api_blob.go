@@ -21,6 +21,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -281,6 +283,9 @@ func (e *EngineAPIBlob) NewPayloadV3(ctx context.Context, payload *ExecutionPayl
 	)
 	if parent != nil && e.v1().stateAdapter == nil {
 		overlayState, receipts, err = e.v1().executePayloadOnParentStateAndValidateWithWithdrawals(blk, payload.ParentHash, parentBeaconBlockRoot, nil, payload.Withdrawals)
+		if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
+			return nil, err // this node lacks a header: no verdict on the payload
+		}
 		if err != nil {
 			return e.v1().invalidPayloadStatus(err.Error(), blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body), nil
 		}

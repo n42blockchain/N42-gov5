@@ -24,7 +24,6 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/layered"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
-	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 
@@ -236,16 +235,7 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 	var executedReceipts block.Receipts
 	err := withParentState(db, parentHeader.Number.Uint64(), parentState, func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error {
 		ibs.BeginWriteCodes()
-		blockHashes := internalcore.NewBlockHashes(header, func(_ types.Hash, number uint64) *block.Header {
-			if parentHeader.Number.Uint64() == number {
-				return parentHeader
-			}
-			canonicalHash, err := rawdb.ReadCanonicalHash(tx, number)
-			if err != nil || canonicalHash == (types.Hash{}) {
-				return nil
-			}
-			return rawdb.ReadHeader(tx, canonicalHash, number)
-		})
+		blockHashes := internalcore.NewBlockHashes(header, e.payloadAncestors(tx, parentHash, parentHeader))
 		gasPool := new(common.GasPool)
 		gasPool.AddGas(concreteBlock.GasLimit())
 		stateWriter := state.NewNoopWriter()
@@ -542,17 +532,7 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 	if len(pending) == 0 {
 		return []*transaction.Transaction{}, block.Receipts{}, nil
 	}
-	getHeader := func(_ types.Hash, number uint64) *block.Header {
-		if parentHeader != nil && parentHeader.Number != nil && parentHeader.Number.Uint64() == number {
-			return parentHeader
-		}
-		canonicalHash, err := rawdb.ReadCanonicalHash(tx, number)
-		if err != nil || canonicalHash == (types.Hash{}) {
-			return nil
-		}
-		return rawdb.ReadHeader(tx, canonicalHash, number)
-	}
-	blockHashes := internalcore.NewBlockHashes(header, getHeader)
+	blockHashes := internalcore.NewBlockHashes(header, e.payloadAncestors(tx, header.ParentHash, parentHeader))
 	gasPool := new(common.GasPool).AddGas(header.GasLimit)
 	stateWriter := state.NewNoopWriter()
 	vmConfig := vm2.Config{}
@@ -630,6 +610,18 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 	// receipts' cumulative gas.
 	header.GasUsed = internalcore.HeaderGasUsed(e.chainConfig(), header, gasPool, header.GasUsed)
 	return txs, receipts, nil
+}
+
+// payloadAncestors returns the header source of a payload on parentHash, whose
+// header the caller already has.
+func (e *EngineAPIV1) payloadAncestors(tx kv.Tx, parentHash types.Hash, parent *block.Header) func(types.Hash, uint64) *block.Header {
+	ancestors := payloadAncestors{tx: tx, cfg: e.chainConfig(), staged: e.stagedHeader}
+	return func(hash types.Hash, number uint64) *block.Header {
+		if parent != nil && hash == parentHash {
+			return parent
+		}
+		return ancestors.header(hash, number)
+	}
 }
 
 func (e *EngineAPIV1) parentStateOverlay(parentHash types.Hash) *engineStateOverlay {

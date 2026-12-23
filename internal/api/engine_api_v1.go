@@ -99,6 +99,15 @@ func NewEngineAPIV1(api *BlockChainAPI) *EngineAPIV1 {
 // SetStateAdapter enables persistent state execution for ETH EL mode.
 func (e *EngineAPIV1) SetStateAdapter(adapter *EngineStateAdapter) {
 	e.stateAdapter = adapter
+	if adapter != nil {
+		adapter.stagedHeader = e.stagedHeader
+	}
+}
+
+// stagedHeader returns the header of a payload in the overlay, nil if it is not
+// there.
+func (e *EngineAPIV1) stagedHeader(hash types.Hash) *block.Header {
+	return blockHeader(e.overlay().blockByHash(hash))
 }
 
 // SetMissingAncestorObserver installs a non-blocking sync trigger for payloads

@@ -92,6 +92,10 @@ type EngineStateAdapter struct {
 	// SetHeaderHashReader). Preferred over internalcore.GetHashFn's ParentHash walk.
 	headerHashReader headerHashReader
 
+	// stagedHeader finds the header of a payload that is staged and not
+	// canonical; nil outside the Engine API.
+	stagedHeader func(hash types.Hash) *block.Header
+
 	// trackHeadMarker keeps the eth-el SyncStageProgress marker aligned with
 	// Engine forkchoice. Generic Engine adapters leave this disabled because
 	// their database schema does not necessarily include that table.
@@ -691,34 +695,16 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	}
 
 	expected := captureExpectedExecutionPayloadOutputs(header)
-	getHeader := func(_ types.Hash, number uint64) *block.Header {
-		canonicalHash, err := rawdb.ReadCanonicalHash(tx, number)
-		if err != nil || canonicalHash == (types.Hash{}) {
-			return nil
-		}
-		return rawdb.ReadHeader(tx, canonicalHash, number)
-	}
-	blockHashes := internalcore.NewBlockHashes(header, getHeader)
+	ancestors := payloadAncestors{tx: tx, cfg: a.chainCfg, staged: a.stagedHeader}
+	blockHashes := internalcore.NewBlockHashes(header, ancestors.header)
 	blockHashFunc, blockHashErr := blockHashes.Get, blockHashes.Err
 	if a.headerHashReader != nil {
-		// Freezer-direct BLOCKHASH (ethexec/witness-block-trace model): return the
-		// stored canonical hash straight from headerc (h.Hash() = SetHash value),
-		// and fall back to the MDBX canonical index for blocks the reader doesn't
-		// hold (imported above the local freezer head). No GetHashFn ParentHash
-		// walk, so a columnar-stripped / seed-less datadir resolves correctly.
-		reader := a.headerHashReader
-		var missing error
-		blockHashErr = func() error { return missing }
-		blockHashFunc = func(m uint64) types.Hash {
-			if h, herr := reader.ReadHeader(m); herr == nil && h != nil {
-				return h.Hash()
-			}
-			ch, cerr := rawdb.ReadCanonicalHash(tx, m)
-			if missing == nil && (cerr != nil || ch == (types.Hash{})) {
-				missing = fmt.Errorf("%w: block %d: BLOCKHASH(%d): neither the freezer nor a canonical row has it (%v)", internalcore.ErrAncestorHashUnknown, blockNum, m, cerr)
-			}
-			return ch
-		}
+		// Freezer-direct BLOCKHASH: the stored canonical hash straight from
+		// headerc, then the MDBX canonical row for blocks above the local
+		// freezer head. The canonical part needs no ParentHash walk, so a
+		// columnar-stripped / seed-less datadir resolves correctly.
+		direct := newFreezerBlockHashes(header, a.headerHashReader, ancestors, persist)
+		blockHashFunc, blockHashErr = direct.Get, direct.Err
 	}
 
 	gasPool := new(common.GasPool)
@@ -795,7 +781,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 		}
 		receipt, retData, err := internalcore.ApplyTransaction(a.chainCfg, blockHashFunc, a.engine, nil, gasPool, ibs, perTxWriter, header, txn, &usedGas, vm2.Config{})
 		if herr := blockHashErr(); herr != nil {
-			return nil, herr
+			return nil, fmt.Errorf("block %d: %w", blockNum, herr)
 		}
 		if err != nil {
 			if os.Getenv("N42_TXERR") != "" {
