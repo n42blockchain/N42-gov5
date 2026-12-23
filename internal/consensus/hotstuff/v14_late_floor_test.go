@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -235,5 +236,78 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	}
 	if floor, pending := n.engines[1].VoteFloor(); floor != 16 || pending {
 		t.Fatalf("floor %d pending %v, want 16", floor, pending)
+	}
+}
+
+// TestReportFloorCoversAJournalledEntry: the entry into view 24 is on disk but
+// the member did not get there. The floor covers it, so the abstention ends on
+// disk too.
+func TestReportFloorCoversAJournalledEntry(t *testing.T) {
+	n, db := newLostNet(t), memdb.NewTestDB(t)
+	if err := n.start(1, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	n.receive(1, "TC", 9)
+	e := n.engines[1]
+	e.mu.Lock()
+	err := e.journalEntryAhead(24)
+	e.mu.Unlock()
+	if err != nil || e.CurrentView() != 16 {
+		t.Fatalf("view %d: %v", e.CurrentView(), err)
+	}
+	if floor, set, err := e.SetViewReportFloor(0, 0); err != nil || !set || floor != 24 {
+		t.Fatalf("floor %d set %v err %v, want 24", floor, set, err)
+	}
+	if floor, pending := floorOf(t, db); floor != 24 || pending {
+		t.Fatalf("on disk: floor %d pending %v, want 24", floor, pending)
+	}
+}
+
+// TestOlderVoteStoreKeepsAbstention: chaindata was lost, the member abstains
+// in view 16 on a new one, and then an older vote store with floor 5 is put
+// back beside it.
+func TestOlderVoteStoreKeepsAbstention(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	path := filepath.Join(t.TempDir(), "votes")
+	s, _ := floorVoteStoreService(t, setup, memdb.NewTestDB(t), path, 5)
+	if err := s.seedVoteStore(); err != nil {
+		t.Fatal(err)
+	}
+	s.cancel()
+	s.closeVoteStore()
+
+	db := memdb.NewTestDB(t)
+	restartSaveJournal(t, &Service{db: db}, &ConsensusState{View: 16, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true})
+	s, e := floorVoteStoreService(t, setup, db, path, -1)
+	if floor, pending := e.VoteFloor(); floor != 0 || !pending {
+		t.Fatalf("floor %d pending %v, want 0 and abstaining", floor, pending)
+	}
+	s.cancel()
+	s.closeVoteStore()
+	_, e = floorVoteStoreService(t, setup, db, path, 16)
+	if floor, pending := e.VoteFloor(); floor != 16 || pending {
+		t.Fatalf("floor %d pending %v, want 16", floor, pending)
+	}
+}
+
+// TestFloorBelowAnEpochBoundaryRefused: the vote record is lost, the epoch
+// record is not, and it raises the start view to the first view of the epoch.
+func TestFloorBelowAnEpochBoundaryRefused(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for floor, refused := range map[uint64]bool{0: true, 200: true, 201: false} {
+		base, _ := newTestServiceWithDB(t, setup)
+		if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
+			return SaveActiveEpoch(tx, 1, setup.validators, setup.f)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s, e, _ := e7aService(t, setup, base)
+		e.epochManager.epochLength = 200
+		if err := s.SetOperatorVoteFloor(floor); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.recoverState(); (err != nil) != refused || (refused && !strings.Contains(err.Error(), "view 201")) {
+			t.Fatalf("floor %d: %v, want refused %v", floor, err, refused)
+		}
 	}
 }
