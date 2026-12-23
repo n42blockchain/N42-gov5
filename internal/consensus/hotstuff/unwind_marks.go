@@ -50,6 +50,9 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 			log.Error("hotstuff: unwind notice names the committed block, import mark kept", "hash", h)
 			continue
 		}
+		if h == e.appliedHead {
+			e.appliedHead = types.Hash{} // MarkUnwoundTo names the new one
+		}
 		if e.importedBlocks[h] {
 			drop[h] = struct{}{}
 		}
@@ -76,6 +79,44 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 	return len(drop)
 }
 
+// MarkUnwoundTo takes block h, on which the reverted blocks stood, as the
+// applied head. It is durable, as every ancestor of a durable block is; its mark
+// may have been evicted while it was not the head.
+func (e *ConsensusEngine) MarkUnwoundTo(h, parent types.Hash) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.profile1() && h != (types.Hash{}) {
+		e.rememberImported(h, parent)
+		e.noteAppliedHead(h)
+	}
+}
+
+// unwoundTo returns the block the reverted ones stood on, and its parent, from
+// the headers in the store; zero when they do not tell.
+func (s *Service) unwoundTo(hashes []types.Hash) (base, parent types.Hash) {
+	if s.db == nil {
+		return
+	}
+	reverted := make(map[types.Hash]bool, len(hashes))
+	for _, h := range hashes {
+		reverted[h] = true
+	}
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		for _, h := range hashes {
+			hdr, err := rawdb.ReadHeaderByHash(tx, h)
+			if err != nil || hdr == nil || reverted[hdr.ParentHash] {
+				continue
+			}
+			if below, err := rawdb.ReadHeaderByHash(tx, hdr.ParentHash); err == nil && below != nil {
+				base, parent = hdr.ParentHash, below.ParentHash
+			}
+			break
+		}
+		return nil
+	})
+	return base, parent
+}
+
 // NotifyBlocksUnwound is the blockchain's unwind hook: hashes are the applied
 // blocks a branch switch reverted, reported after the unwind transaction
 // committed. Profile 1 only (see the file comment). Blocks at or below the
@@ -93,6 +134,7 @@ func (s *Service) NotifyBlocksUnwound(hashes []types.Hash) {
 	}
 	if ce := s.engine.Engine(); ce != nil {
 		ce.DropUnwoundImports(hashes)
+		ce.MarkUnwoundTo(s.unwoundTo(hashes))
 	}
 	s.forgetNotifiedImports(hashes)
 }
