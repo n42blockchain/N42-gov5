@@ -34,3 +34,19 @@ func TestPerfFrameLogSyncRefusesProfile1AndChain94(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestPerfFrameLogGroupRefusesProfile1AndChain94(t *testing.T) {
+	cfg := func(id int64, profile uint64) *params.ChainConfig {
+		return &params.ChainConfig{ChainID: big.NewInt(id), N42Profile: profile}
+	}
+	if err := checkPerfFrameLogGroup(cfg(94, 1)); err != nil {
+		t.Fatalf("switch off must not refuse: %v", err)
+	}
+	defer rawdb.SetFrameLogGroupForTest(true)()
+	if checkPerfFrameLogGroup(cfg(94, 0)) == nil || checkPerfFrameLogGroup(cfg(5, 1)) == nil {
+		t.Error("chain 94 and profile 1 must refuse")
+	}
+	if err := checkPerfFrameLogGroup(cfg(9442, 0)); err != nil {
+		t.Errorf("perf chain: %v", err)
+	}
+}

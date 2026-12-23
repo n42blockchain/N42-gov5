@@ -26,6 +26,18 @@ func checkPerfFrameLogSync(config *params.ChainConfig) error {
 	return nil
 }
 
+// checkPerfFrameLogGroup refuses N42_FRAME_LOG_GROUP in the same places. The
+// switch keeps the log's promises, but no crash of a real node has shown it.
+func checkPerfFrameLogGroup(config *params.ChainConfig) error {
+	if !rawdb.FrameLogGroupOn() || config == nil {
+		return nil
+	}
+	if config.IsProfile1() || config.ChainID != nil && config.ChainID.Uint64() == 94 {
+		return fmt.Errorf("%s is set on a Profile-1 genesis or chain id 94: perf-only switch refused", rawdb.EnvFrameLogGroup)
+	}
+	return nil
+}
+
 // startPerfFrameLogSync logs the warning once at start.
 func startPerfFrameLogSync() {
 	if reduced, mode := rawdb.FrameLogSyncReduced(); reduced {

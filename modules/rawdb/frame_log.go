@@ -105,6 +105,10 @@ type frameLog struct {
 	flat      bool
 	segHashes map[uint32][]types.Hash
 	pruneQ    []frameLogPruneItem
+
+	// line and lineCond (on mu) serve N42_FRAME_LOG_GROUP.
+	line     frameLogLine
+	lineCond *sync.Cond
 }
 
 // frameLogPruneItem is an index row to delete if it still names seg.
@@ -239,6 +243,7 @@ func openFrameLog(dir string, db kv.RwDB, keepSegments int) (*frameLog, error) {
 		return nil, err
 	}
 	l := &frameLog{dir: dir, db: db, keepSegments: keepSegments, readers: make(map[uint32]*os.File)}
+	l.lineCond = sync.NewCond(&l.mu)
 	if frameIndexFlatOn && keepSegments > 0 {
 		l.flat = true
 		l.segHashes = make(map[uint32][]types.Hash)
@@ -403,6 +408,9 @@ func (l *frameLog) startPreallocLocked() {
 // write appends the frames with data and returns once they are durable and
 // indexed; times, when set, receives the write's split.
 func (l *frameLog) write(ctx context.Context, hashes []types.Hash, raws [][]byte, times *FrameWriteTimes) error {
+	if frameLogGroupOn {
+		return l.writeGroup(ctx, hashes, raws, times)
+	}
 	if frameLogLeanLockOn {
 		return l.writeLean(ctx, hashes, raws, times)
 	}
@@ -602,7 +610,7 @@ func (l *frameLog) roll() error {
 		l.seg, l.f = oldSeg, old
 		return err
 	}
-	old.Close()
+	l.retireSegmentLocked(old)
 	if l.keepSegments > 0 && next >= uint32(l.keepSegments) {
 		drop := next - uint32(l.keepSegments)
 		if l.flat {
@@ -703,6 +711,7 @@ func (l *frameLog) read(hashes []types.Hash) ([][]byte, error) {
 
 func (l *frameLog) close() {
 	l.mu.Lock()
+	l.drainLineLocked()
 	if l.f != nil {
 		l.f.Close()
 		l.f = nil

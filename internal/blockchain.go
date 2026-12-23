@@ -107,6 +107,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := checkPerfFrameLogGroup(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	block.TxRootBlake3Time = txRootBlake3Time(config)
 	block.DeferredExecutionTime = deferredExecutionTime(config)
 	if block.DeferredExecutionTime != 0 && !nativeQMDBChain(config) {
