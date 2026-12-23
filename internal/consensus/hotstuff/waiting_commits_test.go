@@ -3,6 +3,7 @@ package hotstuff
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -390,6 +391,14 @@ func staleRows(t *testing.T) *waitingRig {
 	return r
 }
 
+// wantNeed checks the blocks whose headers are asked for.
+func (r *waitingRig) wantNeed(want ...types.Hash) {
+	r.t.Helper()
+	if waits, need, _ := r.a.e.WaitsForCommit(); waits || !slices.Equal(need, want) {
+		r.t.Fatalf("waits %v, needs %x, want %x", waits, need, want)
+	}
+}
+
 func (r *waitingRig) dropHeader(h types.Hash) {
 	r.chain.mu.Lock()
 	defer r.chain.mu.Unlock()
@@ -397,7 +406,7 @@ func (r *waitingRig) dropHeader(h types.Hash) {
 }
 
 // Below the marker the marker's headers say what is committed, whatever the rows
-// name. A row answers only where a header is missing.
+// name. Where a header is missing, a row counts only for the block it names.
 func TestMarkerHeadersBeforeRows(t *testing.T) {
 	committed, beside, next := wcBlock(0xA0, 4), wcBlock(0xB0, 4), wcBlock(0xA0, 7)
 	for _, highest := range []bool{false, true} { // on the list, or as the highest commit
@@ -413,15 +422,23 @@ func TestMarkerHeadersBeforeRows(t *testing.T) {
 						r.want("before", next, headAllow, 0, types.Hash{})
 					}
 					r.commit(late, 40)
-					if onChain := (late == committed) != gap; onChain {
+					switch {
+					case gap && late == committed:
+						// The row names another block and shows nothing: no alarm, the
+						// commit waits for the header, which is fetched.
+						r.want("the header is missing", next, headAllow, 1, types.Hash{})
+						r.wantNeed(wcBlock(0xA0, 5))
+						r.header(wcBlock(0xA0, 5), 5, wcBlock(0xA0, 4))
+						r.want("the header came", next, headAllow, 0, types.Hash{})
+						r.wantNeed()
+					case gap || late == committed: // the row names it, or the headers do
 						r.want("on the marker's chain", next, headAllow, 0, types.Hash{})
-						return
+						r.wantNeed()
+					case highest:
+						r.want("beside the marker's chain", next, headWait, 0, late)
+					default:
+						r.want("beside the marker's chain", next, headWait, 1, late)
 					}
-					waiting := 1
-					if highest {
-						waiting = 0
-					}
-					r.want("beside the marker's chain", next, headWait, waiting, late)
 				})
 			}
 		}
@@ -465,7 +482,9 @@ func TestVoteBelowTheMarker(t *testing.T) {
 	r.want("the committed block", wcBlock(0xA0, 4), headAllow, 0, types.Hash{})
 	r.want("the block beside it", wcBlock(0xB0, 4), headRefuse, 0, types.Hash{})
 	r.dropHeader(wcBlock(0xA0, 5))
-	r.want("a header is missing, the row differs", wcBlock(0xA0, 4), headRefuse, 0, types.Hash{})
+	r.want("a header is missing, the row differs", wcBlock(0xA0, 4), headWait, 0, types.Hash{})
+	r.wantNeed(wcBlock(0xA0, 5))
+	r.want("a header is missing, the row names it", wcBlock(0xB0, 4), headAllow, 0, types.Hash{})
 
 	// Above the marker a row that differs shows nothing.
 	r = staleRows(t)
@@ -618,5 +637,48 @@ func TestFarBelowTheMarkerRowsEndNoWalk(t *testing.T) {
 				r.want("beside it", next, headWait, 1, b)
 			}
 		}
+	}
+}
+
+// The marker rises past the place the highest commit's walk had reached. A commit
+// that waited there for its header, and is the marker now, is compared all the same.
+func TestMarkerAboveThePlaceReached(t *testing.T) {
+	for _, onChain := range []bool{true, false} {
+		r := newWaitingRig(t)
+		r.grow(0xA0, wcBlock(0xA0, 1), 2, 21)
+		branch, top := byte(0xA0), wcBlock(0xA0, 20)
+		if !onChain {
+			branch = 0xB0
+		}
+		x := wcBlock(branch, 10) // beside the chain its header is not here yet
+		r.commit(x, 100)
+		r.commit(top, 200)
+		chVerdict(r.a.e, wcBlock(0xA0, 21))
+		r.header(x, 10, wcBlock(0xA0, 9))
+		r.chain.mu.Lock()
+		r.chain.head = x
+		r.chain.mu.Unlock()
+		if onChain {
+			r.want("the marker is on its chain", wcBlock(0xA0, 21), headAllow, 0, types.Hash{})
+		} else {
+			r.want("the marker is beside it", wcBlock(0xA0, 21), headWait, 1, top)
+		}
+	}
+}
+
+// Rows above the commit name a branch that left below it: they do not end the walk.
+func TestRowsAboveTheCommitOfAnotherBranch(t *testing.T) {
+	r := newWaitingRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, 60)
+	r.grow(0xB0, wcBlock(0xA0, 9), 10, 60)
+	r.chain.commit(wcBlock(0xA0, 10))
+	r.chain.mu.Lock()
+	for n := 11; n <= 60; n++ {
+		r.chain.canonical[uint64(n)] = wcBlock(0xB0, n)
+	}
+	r.chain.mu.Unlock()
+	for _, n := range []int{11, 26, 27, 60} {
+		r.want("beside the commit", wcBlock(0xB0, n), headRefuse, 0, types.Hash{})
+		r.want("on the commit", wcBlock(0xA0, n), headAllow, 0, types.Hash{})
 	}
 }

@@ -9,7 +9,8 @@
 // The same goes for a member that misses the block of its lock or of its entry
 // certificate at the start. A verified commit below that block may be on no record
 // of its own, and votes go by the lock meanwhile. The headers up to that block carry
-// the commit, so the block is fetched, and the peers are asked too.
+// the commit, so the block is fetched, and the peers are asked too. A header missing
+// below the marker is fetched as well (waiting_commits.go).
 
 package hotstuff
 
@@ -75,9 +76,6 @@ func (s *Service) askForCommit() {
 		return
 	}
 	s.commitAsk.missing = slices.DeleteFunc(s.commitAsk.missing, func(h types.Hash) bool { return !ce.lockMissing(h) })
-	if !waits && len(s.commitAsk.missing) == 0 {
-		return
-	}
 	for _, h := range s.commitAsk.missing {
 		if !slices.Contains(need, h) {
 			need = append(need, h)
@@ -87,6 +85,9 @@ func (s *Service) askForCommit() {
 		if s.commitAsk.fetch != nil {
 			s.commitAsk.fetch(h)
 		}
+	}
+	if !waits && len(s.commitAsk.missing) == 0 {
+		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, commitAskTimeout)
 	defer cancel()

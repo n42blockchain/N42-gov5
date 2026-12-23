@@ -1,12 +1,12 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// The walk between two blocks for the committed-head vote rule on profile 1. It
-// always ends. The canonical table answers when it holds both blocks at their
-// heights. Otherwise the stored headers are walked, at most chMaxWalk of them in
-// one call: the place reached is kept, and the next check goes on from there. So
-// the engine mutex is held for a bounded time, and a long gap takes several
-// checks instead of holding the vote for good.
+// The walk between two blocks for the committed-head vote rule on profile 1. The
+// canonical table answers when it holds both blocks at their heights and the block
+// after the lower one is its child. Otherwise the stored headers are walked, at
+// most chMaxWalk of them in one call: the place reached is kept for a few lower
+// ends, and the next check goes on from there. So the engine mutex is held for a
+// bounded time, and a long gap takes several checks.
 //
 // A block below a commit is compared by the headers alone (belowOnChain).
 
@@ -49,16 +49,17 @@ func (e *ConsensusEngine) ancestorAt(h types.Hash, num uint64, low types.Hash, t
 }
 
 // belowOnChain compares block low at height n with the chain of c at height cNum,
-// above n. The headers decide. Canonical rows can be left from another chain, so
-// they answer only where a header is missing, and one that names another block than
-// low only below the marker. other is the block on c's chain, if it is not low.
-// Caller must hold e.mu.
+// above n. The headers decide. Canonical rows can be left from another chain: where a
+// header is missing, one that names low allows it, and one that names another block
+// shows nothing. Below the marker that header is to be fetched then (gap). other is
+// the block on c's chain, if it is not low. Caller must hold e.mu.
 func (e *ConsensusEngine) belowOnChain(low types.Hash, n uint64, c types.Hash, cNum uint64) (v headVerdict, other types.Hash) {
 	at, end := e.walkDown(c, cNum, low, n, false)
 	if end == walkGap {
-		row, ok := e.ch.chain.CanonicalHash(n)
-		if ok && (c == e.canonicalHeadHash() || row == low && e.canonicalAt(c, cNum)) {
-			at, end = row, walkDone
+		if row, ok := e.ch.chain.CanonicalHash(n); ok && row == low && (c == e.canonicalHeadHash() || e.canonicalAt(c, cNum)) {
+			return headAllow, types.Hash{}
+		} else if ok && row != low && c == e.canonicalHeadHash() {
+			e.ch.gap = at
 		}
 	}
 	switch {
@@ -71,7 +72,7 @@ func (e *ConsensusEngine) belowOnChain(low types.Hash, n uint64, c types.Hash, c
 }
 
 // walkDown is the walk of ancestorAt. With rows the canonical table ends it early
-// when it holds both blocks.
+// when it holds both blocks. After a gap at is the block whose header is missing.
 func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, target uint64, rows bool) (at types.Hash, end walkEnd) {
 	w, kept := e.ch.walks[low]
 	var near types.Hash // the block walkNear links below h: later blocks share it
@@ -93,7 +94,7 @@ func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, tar
 			near = h
 		}
 		if rows && (steps == walkNear || steps > 0 && steps%walkCanonicalEvery == 0) {
-			if e.canonicalAt(low, target) && e.canonicalAt(h, num) {
+			if e.canonicalAt(low, target) && e.canonicalAt(h, num) && e.canonicalChild(low, target) {
 				return low, walkDone
 			}
 		}
@@ -104,7 +105,7 @@ func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, tar
 		p, ok := e.headParentOrStored(h)
 		if !ok {
 			keep()
-			return types.Hash{}, walkGap
+			return h, walkGap
 		}
 		h, num = p, num-1
 	}
@@ -126,4 +127,15 @@ func (e *ConsensusEngine) keepHeaderWalk(low types.Hash, w headerWalk) {
 func (e *ConsensusEngine) canonicalAt(h types.Hash, num uint64) bool {
 	c, ok := e.ch.chain.CanonicalHash(num)
 	return ok && c == h
+}
+
+// canonicalChild reports whether the canonical block after height num is a child of
+// h. Rows above a commit that branch off below it are not.
+func (e *ConsensusEngine) canonicalChild(h types.Hash, num uint64) bool {
+	next, ok := e.ch.chain.CanonicalHash(num + 1)
+	if !ok {
+		return false
+	}
+	_, parent, ok := e.ch.chain.HeaderInfo(next)
+	return ok && parent == h
 }

@@ -718,3 +718,30 @@ func laterBlockMissing(t *testing.T, isLock bool) {
 		t.Fatal("no vote on the lock's block")
 	}
 }
+
+// A header missing below the marker is fetched, also by a member that does not wait
+// for a commit, and its peers are not asked for one.
+func TestTheMissingHeaderBelowTheMarkerIsFetched(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	s, e := restartedMember(t, setup, &ConsensusState{View: 90, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}, &lineageProducer{})
+	r := staleRows(t)
+	missing := wcBlock(0xA0, 5)
+	r.dropHeader(missing)
+	e.SetCommittedChain(r.chain)
+	asked, fetched := 0, []types.Hash{}
+	s.SetCommitQCSource(func(context.Context) []TipCommitQC { asked++; return nil }, nil, func(h types.Hash) { fetched = append(fetched, h) })
+	if s.askForCommit(); len(fetched) != 0 {
+		t.Fatalf("fetched %x, nothing needs it yet", fetched)
+	}
+	e.mu.Lock()
+	e.noteCommitted(&QuorumCertificate{View: 60, BlockHash: wcBlock(0xA0, 6)})
+	e.noteCommitted(&QuorumCertificate{View: 40, BlockHash: wcBlock(0xA0, 4)})
+	e.mu.Unlock()
+	if s.askForCommit(); asked != 0 || len(fetched) != 1 || fetched[0] != missing {
+		t.Fatalf("asked %d, fetched %x, want %x", asked, fetched, missing)
+	}
+	r.header(missing, 5, wcBlock(0xA0, 4))
+	if s.askForCommit(); len(fetched) != 1 {
+		t.Fatalf("fetched again: %x", fetched)
+	}
+}

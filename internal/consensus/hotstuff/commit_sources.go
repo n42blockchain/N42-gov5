@@ -137,8 +137,8 @@ func (e *ConsensusEngine) highestLock() *QuorumCertificate {
 	return lock
 }
 
-// WaitsForCommit reports whether the member waits for a CommitQC, the blocks it
-// needs the headers of meanwhile, and a conflict that was found.
+// WaitsForCommit reports whether the member waits for a CommitQC, the blocks whose
+// headers it needs, also while it does not wait, and a conflict that was found.
 func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, conflict error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -155,6 +155,13 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 			if _, _, ok := e.ch.chain.HeaderInfo(h); !ok {
 				need = append(need, h)
 			}
+		}
+	}
+	if e.ch.gap != (types.Hash{}) {
+		if _, _, ok := e.ch.chain.HeaderInfo(e.ch.gap); ok {
+			e.ch.gap = types.Hash{}
+		} else {
+			need = append(need, e.ch.gap)
 		}
 	}
 	return s.waitsForCommit, need, nil

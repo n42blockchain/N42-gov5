@@ -11,8 +11,10 @@
 // only: after a restart both begin anew from the record and the certificates that
 // come.
 //
-// Below the marker the marker's own headers say what is committed. The canonical
-// rows answer only where a header is missing: a row can be left from another chain.
+// Below the marker the marker's own headers say what is committed. Where one is
+// missing, a canonical row that names the commit counts too. A row that names
+// another block shows nothing, as it can be left from another chain: the commit
+// waits and the header is fetched.
 
 package hotstuff
 
@@ -137,6 +139,10 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Hash, present bool) {
 	w := &e.ch.waiting
 	if e.ch.aboveMarker != (types.Hash{}) {
+		if present && e.ch.aboveWalk.lowest < markerNum {
+			// The marker rose past the place reached, so it is compared from the top.
+			e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
+		}
 		for steps := 0; steps <= chMaxWalk; steps++ {
 			at := &e.ch.aboveWalk
 			if c, ok := w.remove(at.next); ok && c.walk.lowest != math.MaxUint64 {
@@ -256,8 +262,16 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 				continue
 			}
 			for n := range open {
-				if row, ok := e.ch.chain.CanonicalHash(n); ok && n < p.num {
-					settle(n, row)
+				if n >= p.num {
+					continue
+				}
+				if row, ok := e.ch.chain.CanonicalHash(n); !ok {
+					continue
+				} else if i := slices.IndexFunc(w.list, func(c waitingCommit) bool { return c.hash == row }); i >= 0 {
+					w.removeAt(i)
+					delete(open, n)
+				} else {
+					e.ch.gap = p.at
 				}
 			}
 		}

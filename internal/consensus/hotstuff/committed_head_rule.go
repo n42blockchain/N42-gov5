@@ -129,6 +129,9 @@ type committedHeadState struct {
 	waiting waitingCommits
 	// forked: a verified commit found beside the chain of another one.
 	forked types.Hash
+	// gap: a block below the marker whose header is missing while a canonical row
+	// names another block than the one asked for.
+	gap types.Hash
 	// src: the sources of the committed head on profile 1 (commit_sources.go).
 	src commitSources
 	// walks: long walks already made, by their lower end (header_walk.go).
