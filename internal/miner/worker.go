@@ -2938,6 +2938,12 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			// later nonces are gated behind it.
 			popIncl++
 			txSet.Pop()
+		case errors.Is(err, consensus.ErrInternal):
+			// A fault of this node, not of the transaction; the later nonces
+			// would need the same reads.
+			popOther++
+			log.Error("miner: local error on a transaction, skipping its sender for this block", "hash", tx.Hash(), "error", err)
+			txSet.Pop()
 		case errors.Is(err, internal.ErrNonceTooHigh):
 			popNonceHigh++
 			txSet.Pop() // Nonce gap, skip account

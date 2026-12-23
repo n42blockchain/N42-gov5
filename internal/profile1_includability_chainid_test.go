@@ -12,6 +12,8 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -53,5 +55,12 @@ func TestP1UnprotectedLegacyTxIsRefused(t *testing.T) {
 		if c.ok != (err == nil) || (!c.ok && !errors.Is(err, ErrDeferredNotIncludable)) {
 			t.Fatalf("%s: builder %v", c.name, err)
 		}
+	}
+
+	// A failed read of the sender is a fault of this node, not of the transaction.
+	bad := state.NewPlainStateReader(&brokenTx{r.tx, modules.Account})
+	_, err := NewDeferredIncludability(r.cfg, isoundHeader(r), bad).Check(protected)
+	if !errors.Is(err, errDisk) || !errors.Is(err, consensus.ErrInternal) || errors.Is(err, ErrDeferredNotIncludable) {
+		t.Fatalf("failed read of the sender: %v", err)
 	}
 }

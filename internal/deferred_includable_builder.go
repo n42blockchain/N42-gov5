@@ -12,6 +12,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 )
@@ -81,7 +82,8 @@ func NewDeferredIncludability(config *params.ChainConfig, hdr *block.Header, rea
 // block includable. The error wraps ErrGasLimitReached (declared gas over the
 // header limit), ErrFeeCapTooLow (fee cap under the base fee),
 // ErrNonceTooLow / ErrNonceTooHigh (nonce against the parent plus the
-// sender's taken transactions) or ErrDeferredNotIncludable.
+// sender's taken transactions) or ErrDeferredNotIncludable; or it is a failed
+// read of this node, consensus.ErrInternal.
 func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmit, error) {
 	if c == nil {
 		return nil, nil
@@ -118,6 +120,9 @@ func (c *DeferredIncludability) Check(t *transaction.Transaction) (*DeferredAdmi
 		a.st = *prev
 	} else {
 		nonce, balance, err := deferredSenderAccount(number, from, c.reader)
+		if errors.Is(err, consensus.ErrInternal) {
+			return nil, err // a failed read says nothing about the transaction
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrDeferredNotIncludable, err)
 		}
