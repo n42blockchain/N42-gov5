@@ -450,12 +450,17 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if prev.HighestTimeoutView > merged.HighestTimeoutView {
 		merged.HighestTimeoutView = prev.HighestTimeoutView
 	}
-	// AM43: the floor only rises; an established floor ends an abstention,
-	// so a stale abstaining snapshot cannot re-open it.
+	// AM43: the floor only rises. An established floor that covers the view of
+	// the abstaining record ends its abstention, so a stale abstaining snapshot
+	// cannot re-open it. A lower one, from an older vote store, does not: the
+	// key may have signed in the views between.
 	if prev.VoteFloor > merged.VoteFloor {
 		merged.VoteFloor = prev.VoteFloor
 	}
-	merged.VoteFloorPending = (merged.VoteFloorPending || prev.VoteFloorPending) && merged.VoteFloor == 0
+	open := func(rec *ConsensusState) bool {
+		return rec.VoteFloorPending && (merged.VoteFloor == 0 || merged.VoteFloor < rec.View)
+	}
+	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || open(state) || open(prev)
 	// V14-1: the entry certificates are never lowered either. Each kind is
 	// kept at its highest view, which is also its highest enter(): a TC of
 	// t enters VAT(t), non-decreasing in t, and a JC min(view_i). So the

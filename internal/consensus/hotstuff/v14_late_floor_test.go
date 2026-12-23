@@ -8,6 +8,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -118,10 +119,13 @@ func TestV14LateFloorVectors(t *testing.T) {
 	for _, c := range last.Floors {
 		t.Run(fmt.Sprint(c.Floor), func(t *testing.T) {
 			n, db := back(t)
-			in24 := c.In24Taken
+			in24, before := c.In24Taken, floorRaw(t, db)
 			if err := n.start(1, db, &c.Floor); err != nil {
 				if !c.MayRefuse || !strings.Contains(err.Error(), "view 16") {
 					t.Fatalf("floor %d: %v", c.Floor, err)
+				}
+				if !bytes.Equal(floorRaw(t, db), before) {
+					t.Fatal("a refused floor changed the record")
 				}
 				in24 = c.In24Refused
 				if err := n.start(1, db, nil); err != nil {
@@ -155,5 +159,70 @@ func TestV14LateFloorVectors(t *testing.T) {
 		if !n.offer(1, "B") {
 			t.Fatalf("control, floor %d: no second vote in view 16", floor)
 		}
+	}
+}
+
+// TestMergeKeepsAbstentionAboveAnOlderFloor: an older vote store is put back
+// beside the record of a member that abstains in view 16. Its floor 5 does not
+// end the abstention; one that covers view 16 does.
+func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
+	rec := func(view, floor ViewNumber, pending bool) *ConsensusState {
+		return &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloor: floor, VoteFloorPending: pending}
+	}
+	for _, c := range []struct {
+		a, b    *ConsensusState
+		pending bool
+	}{
+		{rec(16, 0, true), rec(7, 5, false), true},
+		{rec(16, 0, true), rec(7, 15, false), true},
+		{rec(16, 0, true), rec(7, 16, false), false},
+		{rec(16, 0, true), rec(7, 0, false), true},
+		{rec(16, 5, true), rec(3, 0, true), true},
+		{rec(3, 5, true), rec(3, 5, true), true},
+		{rec(16, 5, false), rec(7, 5, false), false},
+	} {
+		for _, pair := range [][2]*ConsensusState{{c.a, c.b}, {c.b, c.a}} {
+			m, err := mergeConsensusStates(pair[0], pair[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := max(c.a.VoteFloor, c.b.VoteFloor); m.VoteFloor != want || m.VoteFloorPending != c.pending {
+				t.Errorf("floor %d pending %v, want %d %v (a view %d, b floor %d)", m.VoteFloor, m.VoteFloorPending, want, c.pending, c.a.View, c.b.VoteFloor)
+			}
+		}
+	}
+
+	// On disk and in the engine: abstaining over the older floor, until a
+	// floor that covers the view comes.
+	n, db := newLostNet(t), memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		if err := SaveConsensusState(tx, rec(16, 0, true)); err != nil {
+			return err
+		}
+		return SaveConsensusState(tx, rec(7, 5, false))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.start(1, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	if floor, pending := n.engines[1].VoteFloor(); floor != 5 || !pending {
+		t.Fatalf("floor %d pending %v, want 5 and abstaining", floor, pending)
+	}
+	if got := n.votesAt(1, "B", 16, 2); got != 0 {
+		t.Fatalf("%d votes in view 16", got)
+	}
+	low, high := uint64(15), uint64(16)
+	if err := n.start(1, db, &low); err == nil {
+		t.Fatal("floor 15 taken in view 16")
+	}
+	if err := n.start(1, db, &high); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.start(1, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	if floor, pending := n.engines[1].VoteFloor(); floor != 16 || pending {
+		t.Fatalf("floor %d pending %v, want 16", floor, pending)
 	}
 }
