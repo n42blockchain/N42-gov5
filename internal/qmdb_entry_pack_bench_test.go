@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"math/rand"
 	"os"
 	"strconv"
 	"testing"
@@ -22,8 +23,8 @@ import (
 )
 
 // BenchmarkEntryPackFlush times the writer's part of the tree flush, the
-// replay of the captured rows, on a store on disk. Every block changes the
-// same N42_BENCH_ACCOUNTS accounts, as in line G. The commit is not durable:
+// replay of the captured rows, on a store on disk. Every block changes 91% of
+// N42_BENCH_ACCOUNTS accounts, as in line G. The commit is not durable:
 // it is measured beside, not as the disk's figure.
 func BenchmarkEntryPackFlush(b *testing.B) {
 	dir := os.Getenv("N42_BENCH_DIR")
@@ -46,11 +47,16 @@ func BenchmarkEntryPackFlush(b *testing.B) {
 			db := benchDB(b, d)
 			defer db.Close()
 			tr := qmdb.New()
-			tr.SetRetainDeadEntryRows(true) // as with live history
+			// Line G's legs delete the rows of replaced entries, as many as they put.
+			tr.SetRetainDeadEntryRows(os.Getenv("N42_BENCH_RETAIN") == "1")
+			pick := rand.New(rand.NewSource(1))
 			var through uint64
 			var capture, replay, commit time.Duration
 			one := func(round int) {
 				for i := 0; i < n; i++ {
+					if round > 0 && pick.Intn(1000) >= 910 {
+						continue // a block of line G changes 91% of the accounts
+					}
 					var num [8]byte
 					binary.BigEndian.PutUint64(num[:], uint64(i))
 					k := qmdb.Hash(sha256.Sum256(num[:])) // the index needs spread keys
