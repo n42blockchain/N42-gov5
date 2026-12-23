@@ -119,6 +119,12 @@ func ReadHotStuffCommittedHead(db kv.Getter) types.Hash {
 	return types.BytesToHash(data)
 }
 
+// ReadHotStuffCommittedHeadRaw returns the stored bytes of that marker, none when
+// it was never written, and the error of a read that failed.
+func ReadHotStuffCommittedHeadRaw(db kv.Getter) ([]byte, error) {
+	return db.GetOne(modules.HeadBlockKey, []byte(hotStuffCommittedHeadKey))
+}
+
 // WriteForkchoiceSafeHash records the execution-layer safe block selected by
 // the latest valid Engine API forkchoice update.
 func WriteForkchoiceSafeHash(db kv.Putter, hash types.Hash) error {

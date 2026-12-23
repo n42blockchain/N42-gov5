@@ -1,0 +1,359 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+//
+// The sources of the committed head on profile 1: the committed-head marker, the
+// CommitQCs of the vote record, and the CommitQCs in stored headers. Of all
+// verified commits the highest counts (waiting_commits.go keeps the others). A
+// source that cannot be read is reported once and does not make the member wait
+// while another one is here.
+//
+// A member that has no source on a chain with blocks waits for a CommitQC from its
+// peers. That one may be old, so it ends the wait only when the member's lock is
+// not above it, or when the lock's block is its block or a descendant.
+
+package hotstuff
+
+import (
+	"errors"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
+)
+
+// commitSources is guarded by the engine mutex.
+type commitSources struct {
+	// known is the verified commit of the highest view, view 0 when there is none.
+	// It is kept when the marker reaches it: it stands in if the marker is lost.
+	known struct {
+		hash types.Hash
+		view ViewNumber
+	}
+	// stored is the last commit taken from this node's own stores.
+	stored types.Hash
+	// waitsForCommit: the member found no source and may not vote until a CommitQC
+	// passes endsWait.
+	waitsForCommit bool
+	// conflict: a verified commit and the lock are on different chains.
+	conflict *consensus.ConflictingCommitError
+	// reported is the last source error logged.
+	reported string
+}
+
+// readMarker reads the committed-head marker. Off profile 1 an unreadable one
+// counts as the plain reader has it. Caller must hold e.mu.
+func (e *ConsensusEngine) readMarker() (num uint64, hash types.Hash, present bool, err error) {
+	num, hash, present, err = e.ch.chain.CommittedHead()
+	if !e.profile1() && errors.Is(err, errMarkerUnreadable) {
+		err = nil
+	}
+	return num, hash, present, err
+}
+
+// noteSource takes a verified CommitQC into the vote rule. Caller must hold e.mu.
+func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
+	if k := &e.ch.src.known; qc.View > k.view {
+		k.hash, k.view = qc.BlockHash, qc.View
+	}
+	e.noteVerifiedCommit(qc.BlockHash, qc.View)
+}
+
+// sourceOfCommits reports whether the member has a source of the committed head or
+// needs none, being at genesis. present and unreadable say what the marker is.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
+	s := &e.ch.src
+	if s.conflict != nil {
+		return false
+	}
+	if !present && s.known.view == 0 {
+		// Without a marker only a chain at genesis allows a vote, and one that
+		// cannot be read is not the same as none.
+		atGenesis, err := e.ch.chain.AtGenesis()
+		s.waitsForCommit = unreadable || err != nil || !atGenesis
+		return !s.waitsForCommit
+	}
+	if !present && e.ch.aboveMarker != s.known.hash {
+		e.noteVerifiedCommit(s.known.hash, s.known.view) // the marker had reached it
+	}
+	if s.waitsForCommit && (present || e.endsWait(s.known.hash, s.known.view)) {
+		s.waitsForCommit = false
+		log.Info("hotstuff: the committed head is known, the votes go on", "view", s.known.view, "block", s.known.hash)
+	}
+	return !s.waitsForCommit
+}
+
+// endsWait reports whether the CommitQC of view for block c lets a member without
+// another source vote again: its lock is not above it, or the lock's block is c or a
+// descendant. Two chains are kept as a conflict. Caller must hold e.mu.
+func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
+	lock := e.highestLock()
+	if view > lock.View || lock.BlockHash == c {
+		return true
+	}
+	cNum, _, placed := e.ch.chain.HeaderInfo(c)
+	num, _, lockPlaced := e.ch.chain.HeaderInfo(lock.BlockHash)
+	other := view == lock.View
+	if !other {
+		if !placed || !lockPlaced {
+			return false
+		}
+		low, lowNum, high, highNum := c, cNum, lock.BlockHash, num
+		if num < cNum {
+			low, lowNum, high, highNum = high, highNum, low, lowNum
+		}
+		if e.canonicalAt(low, lowNum) && e.canonicalAt(high, highNum) {
+			return num >= cNum
+		}
+		at, known := e.ancestorAt(high, highNum, low, lowNum)
+		if !known {
+			return false
+		}
+		if at == low {
+			return num >= cNum
+		}
+	}
+	e.ch.src.conflict = &consensus.ConflictingCommitError{Target: c, TargetNumber: cNum, Height: min(num, cNum),
+		Committed: lock.BlockHash, Incoming: c, CommittedHead: lock.BlockHash, CommittedHeadNumber: num}
+	log.Error("ALARM hotstuff: a verified commit and the lock are on different chains; no block gets a vote",
+		"committedBlock", c, "committedView", view, "lock", lock.BlockHash, "lockView", lock.View)
+	return false
+}
+
+// highestLock is the lock, or the entry certificate if that is higher and its block
+// is here. Without its block it is no lock: the block may be lost everywhere, and
+// whoever signed for it in the second round has a lock of its own on disk. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) highestLock() *QuorumCertificate {
+	lock := e.roundState.LockedQC()
+	if e.entryQC != nil && e.entryQC.View > lock.View {
+		if _, _, ok := e.ch.chain.HeaderInfo(e.entryQC.BlockHash); ok {
+			return e.entryQC
+		}
+	}
+	return lock
+}
+
+// WaitsForCommit reports whether the member waits for a CommitQC, the blocks it
+// needs the headers of meanwhile, and a conflict that was found.
+func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, conflict error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() || e.ch.chain == nil {
+		return false, nil, nil
+	}
+	e.committedHead()
+	s := &e.ch.src
+	if s.conflict != nil {
+		return true, nil, s.conflict
+	}
+	if s.waitsForCommit && s.known.view != 0 {
+		for _, h := range []types.Hash{s.known.hash, e.highestLock().BlockHash} {
+			if _, _, ok := e.ch.chain.HeaderInfo(h); !ok {
+				need = append(need, h)
+			}
+		}
+	}
+	return s.waitsForCommit, need, nil
+}
+
+// lockMissing reports whether h is the block of the lock, or of the entry
+// certificate above it, and its header is not here.
+func (e *ConsensusEngine) lockMissing(h types.Hash) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	lock := e.roundState.LockedQC()
+	entry := e.entryQC != nil && e.entryQC.View > lock.View && h == e.entryQC.BlockHash
+	if e.ch.chain == nil || !entry && h != lock.BlockHash {
+		return false
+	}
+	_, _, ok := e.ch.chain.HeaderInfo(h)
+	return !ok
+}
+
+// reportSource logs an unusable source, once until another one is reported.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) reportSource(what string, ctx ...interface{}) {
+	s := &e.ch.src
+	if s.reported == what {
+		return
+	}
+	s.reported = what
+	log.Error("hotstuff: a source of the committed head cannot be used; the highest verified commit counts, and without one the votes wait",
+		append(ctx, "knownCommitView", s.known.view, "knownCommit", s.known.hash)...)
+}
+
+// TakeCommitQC takes a CommitQC that came by another road than a consensus
+// message: once verified, it raises the lock, moves the view and commits as any
+// other (adoptQC). Profile 1 only.
+func (e *ConsensusEngine) TakeCommitQC(qc *QuorumCertificate, source string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.takeCommitQCLocked(qc, source)
+}
+
+// CheckCommitQC verifies qc as TakeCommitQC does.
+func (e *ConsensusEngine) CheckCommitQC(qc *QuorumCertificate) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.checkCommitQCLocked(qc)
+}
+
+// takeWhileWaiting takes qc if the member waits for a CommitQC and it verifies.
+func (e *ConsensusEngine) takeWhileWaiting(qc *QuorumCertificate, source string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ch.src.waitsForCommit && e.takeCommitQCLocked(qc, source) == nil
+}
+
+func (e *ConsensusEngine) takeCommitQCLocked(qc *QuorumCertificate, source string) error {
+	if err := e.checkCommitQCLocked(qc); err != nil {
+		return err
+	}
+	e.eventsStarted = true
+	_, err := e.adoptQC(qc, adoptSrc{name: source})
+	if err == nil {
+		e.noteCommitted(qc) // also when it is no news to adoptQC
+	}
+	return err
+}
+
+// takeStoredCommit is TakeCommitQC for one of this node's own stores, a source by
+// itself. Below the current view and with its carrier canonical it only raises the
+// lock and is kept until its link is shown.
+func (e *ConsensusEngine) takeStoredCommit(qc *QuorumCertificate, lockOnly bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.checkCommitQCLocked(qc); err != nil {
+		return err
+	}
+	e.noteRestartCommitted(qc)
+	src := adoptSrc{name: "stored-header"}
+	if lockOnly && qc.View < e.roundState.CurrentView() {
+		e.raiseLockInPlace(qc, src)
+		return nil
+	}
+	_, err := e.adoptQC(qc, src)
+	return err
+}
+
+var errNoCommitQC = errors.New("hotstuff: no CommitQC of this chain")
+
+func (e *ConsensusEngine) checkCommitQCLocked(qc *QuorumCertificate) error {
+	if !e.profile1() || qc == nil || qc.View == 0 || !certViewValid(qc.View) || qc.BlockHash == (types.Hash{}) {
+		return errNoCommitQC
+	}
+	return e.verifyCommitQCWithSet(qc, e.p1Set)
+}
+
+// noteHeaderCommit makes a verified CommitQC of a stored header known to the vote
+// rule before its block becomes canonical, which can take a while. Profile 1 only.
+func (e *ConsensusEngine) noteHeaderCommit(qc *QuorumCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.noteCommitted(qc)
+}
+
+func (e *ConsensusEngine) isProfile1() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.profile1()
+}
+
+// lockBlocks are the blocks of the lock and of the entry certificate.
+func (e *ConsensusEngine) lockBlocks() []types.Hash {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	blocks := []types.Hash{e.roundState.LockedQC().BlockHash}
+	if e.entryQC != nil {
+		blocks = append(blocks, e.entryQC.BlockHash)
+	}
+	return blocks
+}
+
+// takeStoredCommits takes the highest verified CommitQC in the headers of the
+// execution head, the canonical head and the lock's block. It runs at the start,
+// before anything is signed and after the vote journal is in place. Profile 1 only.
+func (s *Service) takeStoredCommits() {
+	ce := s.consensusEngine()
+	if ce == nil || s.db == nil || !ce.isProfile1() {
+		return
+	}
+	type found struct {
+		qc      *QuorumCertificate
+		carrier uint64 // height of the block whose header has it
+	}
+	var (
+		certs     []found
+		markerNum uint64
+		marked    bool
+	)
+	heads := []types.Hash{s.appliedHeadBlock().hash}
+	locks := ce.lockBlocks()
+	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
+		heads = append(heads, rawdb.ReadHeadBlockHash(tx))
+		if raw, err := rawdb.ReadHotStuffCommittedHeadRaw(tx); err == nil && len(raw) == types.HashLength {
+			if n := rawdb.ReadHeaderNumber(tx, types.BytesToHash(raw)); n != nil {
+				markerNum, marked = *n, true
+			}
+		}
+		seen := map[types.Hash]bool{{}: true}
+		for i, h := range append(heads, locks...) {
+			if seen[h] {
+				continue
+			}
+			seen[h] = true
+			var hdr *block.Header
+			n := rawdb.ReadHeaderNumber(tx, h)
+			if n != nil {
+				hdr = rawdb.ReadHeader(tx, h, *n)
+			}
+			if hdr == nil {
+				if i < len(heads) {
+					log.Error("hotstuff: the header of the execution head is missing, its CommitQC is no source", "block", h)
+				} else {
+					log.Info("hotstuff: the header of the lock's block is not here, it is fetched for the commits in the headers up to it", "block", h)
+					s.commitAsk.missing = append(s.commitAsk.missing, h)
+				}
+				continue
+			}
+			if *n == 0 {
+				continue
+			}
+			qc, err := ExtractHeaderQC(hdr.Extra)
+			switch {
+			case err != nil:
+				log.Error("hotstuff: the CommitQC of a stored header cannot be read", "number", *n, "block", h, "err", err)
+			case !isEmptyHeaderQC(qc) && qc.View > 0:
+				certs = append(certs, found{qc, *n})
+			}
+		}
+		return nil
+	}); err != nil {
+		log.Error("hotstuff: the stored headers cannot be read as a source of the committed head", "err", err)
+	}
+	for len(certs) > 0 {
+		best := 0
+		for i := range certs {
+			if certs[i].qc.View > certs[best].qc.View {
+				best = i
+			}
+		}
+		c := certs[best]
+		certs = append(certs[:best], certs[best+1:]...)
+		// The carrier at or below the marker: its commit needs no new output.
+		lockOnly := marked && c.carrier <= markerNum
+		err := ce.takeStoredCommit(c.qc, lockOnly)
+		if lc, ok := s.blockProducer.(CommitLineageChecker); ok && lockOnly && err == nil {
+			_, lerr := lc.CommitLineage(c.qc.BlockHash)
+			s.handleCommitConflict(lerr, c.qc.View, c.qc.BlockHash, "stored header")
+		}
+		if err == nil {
+			return
+		}
+		log.Error("hotstuff: the CommitQC of a stored header is not taken", "carrier", c.carrier, "view", c.qc.View, "err", err)
+	}
+}

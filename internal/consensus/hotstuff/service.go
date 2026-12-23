@@ -770,6 +770,11 @@ type Service struct {
 	// early execution notification already populated the vote dedup cache.
 	pendingProduction *productionRequest
 	productionRetry   chan struct{}
+	// startViewQueued: the start entered its view by a stored CommitQC, so an
+	// OutputViewChanged that starts the production is in the queue. Set in Start.
+	startViewQueued bool
+	// commitAsk asks the peers for a CommitQC (commit_ask.go). Set before Start.
+	commitAsk commitAsk
 	// lastTrigger is the last leader build handed to the producer (output
 	// loop only); leaderBuildRetry carries the parent of a build the miner
 	// lost to a passive apply (see retryLeaderBuild).
@@ -996,6 +1001,13 @@ func (s *Service) Start() error {
 		s.guardAbstentionEnd(ce)
 	}
 
+	// The CommitQCs in stored headers count like those of the record.
+	if ce := s.engine.Engine(); ce != nil {
+		view := ce.CurrentView()
+		s.takeStoredCommits()
+		s.startViewQueued = ce.CurrentView() != view
+	}
+
 	// A restored committed QC that conflicts with the own chain halts here,
 	// before anything is sent or signed.
 	watch := new(undecidedCommitWatch)
@@ -1036,6 +1048,7 @@ func (s *Service) Start() error {
 	go s.subscribeMessages()
 	s.startConsensusPeersWatch(consensusPeersPoll)
 	s.startAnnounceStartView()
+	s.startCommitAsk()
 
 	log.Info("HotStuff service started",
 		"view", s.engine.Engine().CurrentView(),
@@ -1072,7 +1085,7 @@ func (s *Service) Stop() {
 // output goroutine, which owns pendingProduction.
 func (s *Service) produceForStartView() {
 	ce := s.consensusEngine()
-	if ce == nil || s.blockProducer == nil {
+	if ce == nil || s.blockProducer == nil || s.startViewQueued {
 		return
 	}
 	ce.mu.Lock()
@@ -3205,6 +3218,9 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 	if err != nil || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return
 	}
+	if ce := s.engine.Engine(); ce != nil && ce.takeWhileWaiting(qc, "header") {
+		s.recheckCommittedHeadWaits()
+	}
 	var qcNum *uint64
 	var committedHead uint64
 	var canonicalAtQC types.Hash
@@ -3246,6 +3262,7 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 			"qcBlock", qc.BlockHash, "qcView", qc.View, "err", verr)
 		return
 	}
+	ce.noteHeaderCommit(qc)
 	s.keepPendingCommit(qc.BlockHash, qc.View)
 	cerr := s.blockProducer.CommitToCanonical(qc.BlockHash)
 	s.pendingCommitTried(qc.BlockHash, cerr)

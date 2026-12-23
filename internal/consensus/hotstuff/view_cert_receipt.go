@@ -52,9 +52,36 @@ func viewCertCarrier(kind byte) ConsensusMsgType {
 	return MsgPrepareQC
 }
 
+// takeLowViewCert takes the CommitQC of a reply that is too low to move the view,
+// while the member waits for one: an old one may end the wait. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) takeLowViewCert(c *ViewCert, qc *QuorumCertificate, tc *TimeoutCertificate) error {
+	if !e.ch.src.waitsForCommit {
+		return nil
+	}
+	if tc != nil {
+		// Its HighQC may be a Round-1 QC as well, so a failure is no fault.
+		if e.verifiedCommitQC(&tc.HighQC) {
+			return e.takeCommitQCLocked(&tc.HighQC, "view-cert")
+		}
+		return nil
+	}
+	if c.Kind != ViewReportKindQCCommit || qc.View == 0 {
+		return nil
+	}
+	if err := CheckH2V4CarriedChanges(c.Changes); err != nil {
+		return fmt.Errorf("%w: %w: kind %d: %v", ErrViewCertVerify, ErrViewReportChangesHash, c.Kind, err)
+	}
+	if err := e.checkCommitQCLocked(qc); err != nil {
+		return fmt.Errorf("%w: QC %d kind %d: %v", ErrViewCertVerify, qc.View, c.Kind, err)
+	}
+	return e.takeCommitQCLocked(qc, "view-cert")
+}
+
 // AcceptViewCert takes a view_cert reply body received for a request for
 // asked. A reply whose enter(cert) is not above both asked and the current
-// view is ignored (ErrViewCertLow, no penalty, nothing verified or kept).
+// view is ignored (ErrViewCertLow, no penalty, nothing verified or kept) unless
+// the member waits for a CommitQC (takeLowViewCert).
 // Otherwise the certificate is verified and processed as gossip does it;
 // a decode or verification failure is returned for the penalty
 // (ViewCertPenalizes). On success the view has advanced to enter(cert), with
@@ -90,6 +117,9 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	}
 	if r.CertView == 0 || !certViewValid(r.CertView) || r.Enter <= asked || r.Enter <= r.From {
 		r.To = r.From
+		if err := e.takeLowViewCert(c, qc, tc); err != nil {
+			return r, err
+		}
 		return r, fmt.Errorf("%w: kind %d view %d enters %d, asked %d, current %d", ErrViewCertLow, c.Kind, r.CertView, r.Enter, asked, r.From)
 	}
 	// The H2-v4 profile signs the Commit domain over the zero changes_hash,

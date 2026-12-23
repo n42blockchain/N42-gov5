@@ -129,6 +129,8 @@ type committedHeadState struct {
 	waiting waitingCommits
 	// forked: a verified commit found beside the chain of another one.
 	forked types.Hash
+	// src: the sources of the committed head on profile 1 (commit_sources.go).
+	src commitSources
 	// walks: long walks already made, by their lower end (header_walk.go).
 	walks map[types.Hash]headerWalk
 	// heldCommit: a commit vote whose verdict was wait.
@@ -213,12 +215,20 @@ func (e *ConsensusEngine) headParentOrStored(h types.Hash) (types.Hash, bool) {
 // it. On profile 1 the verdict is wait after an alarm. have is false only on a
 // chain at genesis with no marker. Caller must hold e.mu.
 func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have bool, v headVerdict) {
-	num, hash, present, err := e.ch.chain.CommittedHead()
-	if err != nil {
+	num, hash, present, err := e.readMarker()
+	if e.profile1() {
+		if err != nil {
+			e.reportSource(err.Error(), "err", err)
+			num, hash, present = 0, types.Hash{}, false
+		}
+		if !e.sourceOfCommits(present, err != nil) {
+			return 0, types.Hash{}, false, headWait
+		}
+	} else if err != nil {
 		log.Warn("hotstuff: committed head unreadable, the vote waits", "err", err)
 		return 0, types.Hash{}, false, headWait
 	}
-	if !present && e.ch.aboveMarker == (types.Hash{}) {
+	if !e.profile1() && !present && e.ch.aboveMarker == (types.Hash{}) {
 		atGenesis, gerr := e.ch.chain.AtGenesis()
 		if gerr != nil || !atGenesis {
 			// Condition 3: a missing marker on a chain with blocks is no
@@ -262,6 +272,9 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 	}
 	if rc != (types.Hash{}) {
 		if !found {
+			if e.ch.src.stored == rc {
+				e.reportSource("no header "+rc.Hex(), "err", "the header of the verified commit is missing", "block", rc)
+			}
 			return 0, rc, false, headWait
 		}
 		return n, rc, true, headAllow
@@ -410,7 +423,7 @@ func (e *ConsensusEngine) ancestorOfCommitted(blockHash types.Hash, n, cNum uint
 // canonicalHeadHash is the marker's hash (the head of the canonical table),
 // or zero when it cannot be read. Caller must hold e.mu.
 func (e *ConsensusEngine) canonicalHeadHash() types.Hash {
-	_, h, present, err := e.ch.chain.CommittedHead()
+	_, h, present, err := e.readMarker()
 	if err != nil || !present {
 		return types.Hash{}
 	}
@@ -649,7 +662,7 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 			"committedView", qc.View, "committedBlock", qc.BlockHash}, extra...)...)
 		return nil
 	}
-	mNum, mHash, present, err := e.ch.chain.CommittedHead()
+	mNum, mHash, present, err := e.readMarker()
 	if err != nil {
 		return undecided("marker-unreadable", "err", err)
 	}
@@ -711,15 +724,20 @@ func (e *ConsensusEngine) noteRestartCommitted(qc *QuorumCertificate) {
 		e.ch.aboveMarker = qc.BlockHash
 		return
 	}
-	e.noteVerifiedCommit(qc.BlockHash, qc.View)
+	e.ch.src.stored = qc.BlockHash
+	e.noteSource(qc)
 }
 
 // noteCommitted does the same for a commit of the running node. Profile 1 only.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) noteCommitted(qc *QuorumCertificate) {
-	if e.profile1() {
-		e.noteRestartCommitted(qc)
+	if !e.profile1() || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
+		return
 	}
+	if e.ch.chain != nil && e.ch.src.known.view == 0 {
+		e.committedHead() // did the member wait for this one?
+	}
+	e.noteSource(qc)
 }
 
 // DBCommittedChain reads the committed chain from the chain database: the
@@ -736,11 +754,22 @@ func NewDBCommittedChain(ctx context.Context, db kv.RoDB) *DBCommittedChain {
 
 var errCommittedHeadHeaderMissing = errors.New("committed-head marker names a block whose header is not stored")
 
+// errMarkerUnreadable: the read of the marker failed, or it is no hash. Other
+// chains than profile 1 take what the plain reader makes of it (readMarker).
+var errMarkerUnreadable = errors.New("committed-head marker is not readable")
+
 // CommittedHead implements CommittedChainReader.
 func (c *DBCommittedChain) CommittedHead() (number uint64, hash types.Hash, present bool, err error) {
 	err = c.db.View(c.ctx, func(tx kv.Tx) error {
-		h := rawdb.ReadHotStuffCommittedHead(tx)
+		raw, rerr := rawdb.ReadHotStuffCommittedHeadRaw(tx)
+		if rerr != nil {
+			return fmt.Errorf("%w: %v", errMarkerUnreadable, rerr)
+		}
+		h := types.BytesToHash(raw)
 		if h == (types.Hash{}) {
+			if len(raw) != 0 {
+				return fmt.Errorf("%w: %d zero bytes", errMarkerUnreadable, len(raw))
+			}
 			return nil
 		}
 		present, hash = true, h
@@ -749,6 +778,9 @@ func (c *DBCommittedChain) CommittedHead() (number uint64, hash types.Hash, pres
 			return fmt.Errorf("%w: %x", errCommittedHeadHeaderMissing, h)
 		}
 		number = *n
+		if len(raw) != types.HashLength {
+			return fmt.Errorf("%w: %d bytes", errMarkerUnreadable, len(raw))
+		}
 		return nil
 	})
 	return number, hash, present, err
