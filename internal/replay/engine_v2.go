@@ -138,6 +138,9 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 	if cfg.ChainConfig == nil {
 		cfg.ChainConfig = params.MainnetChainConfig
 	}
+	if err := internal.CheckPerfPacks(cfg.ChainConfig); err != nil {
+		return nil, fmt.Errorf("replay-v2: %w", err)
+	}
 	// Select the transaction-root encoding to match the target chain (mainnet_qmdb
 	// uses the Ethereum-standard RLP MPT root; legacy native chains keep proto).
 	// Must be set before replaying any block so block.TxRoot agrees with node.

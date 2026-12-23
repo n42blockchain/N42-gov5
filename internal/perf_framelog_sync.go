@@ -40,9 +40,10 @@ func checkPerfFrameLogGroup(config *params.ChainConfig) error {
 	return nil
 }
 
-// checkPerfEntryPack refuses N42_QMDB_ENTRY_PACK and N42_CHANGESET_PACK in the
-// same places: the snapshot tools do not read the packed forms.
-func checkPerfEntryPack(config *params.ChainConfig) error {
+// CheckPerfPacks refuses N42_QMDB_ENTRY_PACK and N42_CHANGESET_PACK in the
+// same places: the snapshot tools do not read the packed forms. The node, the
+// genesis writer and the replay call it before they write to a store.
+func CheckPerfPacks(config *params.ChainConfig) error {
 	if !qmdb.EntryPackOn() && !changeset.Packed() || config == nil {
 		return nil
 	}

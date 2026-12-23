@@ -406,6 +406,9 @@ func normalizeGenesisHexQuantity(input string) string {
 }
 
 func (g *GenesisBlock) WriteGenesisState(tx kv.RwTx) (*block.Block, *state.IntraBlockState, error) {
+	if err := CheckPerfPacks(g.GenesisConfig.Config); err != nil {
+		return nil, nil, err
+	}
 	block, _, err := g.ToBlock()
 	if err != nil {
 		return nil, nil, err
