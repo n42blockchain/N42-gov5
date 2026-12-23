@@ -60,7 +60,7 @@ func (o *OtterscanAPI) HasCode(ctx context.Context, address types.Address, block
 
 	ibs := o.api.State(tx, blockNrOrHash)
 	if ibs == nil {
-		return false, nil
+		return false, o.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	codeHash := ibs.GetCodeHash(address)
 	if err := stateReadError(ibs); err != nil {

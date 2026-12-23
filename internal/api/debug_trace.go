@@ -332,6 +332,12 @@ func (debug *DebugAPI) TraceBlockByHash(ctx context.Context, hash types.Hash, co
 func (debug *DebugAPI) traceBlock(ctx context.Context, blk block.IBlock, config *TraceConfig) ([]*txTraceResult, error) {
 	txs := blk.Transactions()
 	results := make([]*txTraceResult, len(txs))
+	if len(txs) > 0 { // one refusal for the block, not one text per transaction
+		parent := jsonrpc.BlockNumberOrHashWithHash(blk.ParentHash(), false)
+		if _, err := debug.api.gateSelectorDB(kindState, parent); err != nil {
+			return nil, err
+		}
+	}
 
 	for i, tx := range txs {
 		result, err := debug.traceTx(ctx, tx, blk, i, config)

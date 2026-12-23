@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/api/filters"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
@@ -182,6 +184,41 @@ func TestSnapshotRPCHandlers(t *testing.T) {
 	_, err = bca.GetBalance(ctx, addr, jsonrpc.BlockNumberOrHashWithNumber(0))
 	requireBelow(t, err, "0x0", "0x4", "0x3", "0x1")
 
+	// the same by hash: the headers below the first state are stored
+	byHash := func(i int) jsonrpc.BlockNumberOrHash {
+		return jsonrpc.BlockNumberOrHashWithHash(fx.Blocks[i-1].Hash(), false)
+	}
+	_, err = bca.GetBalance(ctx, addr, byHash(2))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = bca.GetBalance(ctx, addr, byHash(3))
+	require.NoError(t, err)
+	_, err = bca.GetProof(ctx, types.Address(addr), nil, byHash(2))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, _, err = api.stateAfter(ctx, fx.Blocks[1].Hash())
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = dbg.TraceCall(ctx, TransactionArgs{}, byHash(2), nil)
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = dbg.TraceBlockByHash(ctx, fx.Blocks[2].Hash(), nil) // block 3 runs on the state after 2
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	require.NotEmpty(t, fx.Blocks[2].Transactions())
+	_, err = NewOtterscanAPI(api).HasCode(ctx, types.Address(addr), byHash(2))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = bca.BatchGetBalance(ctx, []types.Address{types.Address(addr)}, byHash(2))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+	_, err = bca.BatchGetCode(ctx, []types.Address{types.Address(addr)}, byHash(2))
+	requireBelow(t, err, "0x2", "0x4", "0x3", "0x1")
+
+	// StateAtBlock serves the debug_trace methods of internal/tracers
+	roTx, err := fx.DB.BeginRo(ctx)
+	require.NoError(t, err)
+	_, errGenesis := api.StateAtBlock(ctx, roTx, fx.Genesis)
+	_, errBelow := api.StateAtBlock(ctx, roTx, fx.Blocks[1])
+	_, err = api.StateAtBlock(ctx, roTx, fx.Blocks[2])
+	roTx.Rollback()
+	require.NoError(t, err)
+	requireBelow(t, errGenesis, "0x0", "0x4", "0x3", "0x1")
+	requireBelow(t, errBelow, "0x2", "0x4", "0x3", "0x1")
+
 	// eth_getLogs: fromBlock 0 fails, earliest is P+1
 	fa := filters.NewFilterAPI(api, time.Minute)
 	t.Cleanup(func() { fa.Close() })
@@ -300,4 +337,36 @@ func TestSnapshotGetLogsBlockHash(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, logs)
 	require.True(t, fa.UninstallFilter(id))
+}
+
+// A marker that cannot be read opens no gate.
+func TestUnreadableSnapshotMarkerIsAnError(t *testing.T) {
+	fx := apiXBuildChainFixture(t)
+	t.Cleanup(func() { fx.Chain.Close() })
+	markSnapshot(t, fx.DB, 3, fx.Blocks[3].Hash())
+	require.NoError(t, fx.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		c, err := tx.Cursor(modules.DatabaseInfo)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		for k, v, err := c.First(); k != nil; k, v, err = c.Next() {
+			if err != nil {
+				return err
+			}
+			if len(v) == 40 && bytes.HasSuffix(v, fx.Blocks[3].Hash().Bytes()) {
+				return tx.Put(modules.DatabaseInfo, bytes.Clone(k), v[:39])
+			}
+		}
+		return errors.New("no marker")
+	}))
+	api := apiXNewAPIForFixture(fx)
+	bca := NewBlockChainAPI(api)
+	addr := avmcommon.Address(fx.Senders[0])
+	_, err := bca.GetBalance(context.Background(), addr, jsonrpc.BlockNumberOrHashWithNumber(1))
+	require.Error(t, err)
+	_, err = bca.GetHeaderByNumber(context.Background(), 1)
+	require.Error(t, err)
+	_, err = api.LogsRangeGate(0)
+	require.Error(t, err)
 }

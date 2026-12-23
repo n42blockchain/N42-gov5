@@ -682,7 +682,7 @@ func (n *API) committedSafeBlock() block.IBlock {
 	if hw := n.safeHighWater.Load(); hw > want {
 		want = hw
 	}
-	if b := n.snapshotBounds(); b.IsSnapshot() && want < b.StateFrom {
+	if b, err := n.snapshotBounds(); err == nil && b.IsSnapshot() && want < b.StateFrom {
 		want = b.StateFrom
 	}
 	if want > head {
@@ -1524,7 +1524,10 @@ func (s *BlockChainAPI) GetBlockByHash(ctx context.Context, hash avmcommon.Hash,
 		return RPCMarshalBlock(block, s.api.BlockChain(), s.api.GetChainConfig(), true, fullTx, s.overlayBlockHash(block))
 	}
 	// CP1 section 7: a hash below headersFrom is unknown, not an error.
-	if err != nil && s.api.snapshotBounds().IsSnapshot() {
+	if err == nil {
+		return nil, nil
+	}
+	if b, berr := s.api.snapshotBounds(); berr == nil && b.IsSnapshot() {
 		if h, _ := s.api.BlockChain().GetHeaderByHash(avmtypes.ToastHash(hash)); h == nil {
 			return nil, nil
 		}

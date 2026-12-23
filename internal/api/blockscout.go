@@ -671,7 +671,7 @@ func (s *BlockChainAPI) BatchGetBalance(ctx context.Context, addresses []types.A
 
 	state := s.api.State(tx, blockNrOrHash)
 	if state == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 
 	result := make([]*hexutil.Big, len(addresses))
@@ -698,7 +698,7 @@ func (s *BlockChainAPI) BatchGetCode(ctx context.Context, addresses []types.Addr
 
 	ibs := s.api.State(tx, blockNrOrHash)
 	if ibs == nil {
-		return nil, nil
+		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 
 	result := make([]hexutil.Bytes, len(addresses))

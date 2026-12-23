@@ -375,6 +375,11 @@ func (eth *API) StateAtBlock(ctx context.Context, tx kv.Tx, blk *block.Block) (*
 		return nil, err
 	}
 	origin := blockNumber.Uint64()
+	// StateAt below the first state of a snapshot node would answer with a
+	// later state.
+	if _, err := eth.gateSelector(tx, kindState, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(origin))); err != nil {
+		return nil, err
+	}
 	stateIface := eth.BlockChain().StateAt(tx, origin)
 	statedb, err := requireIntraBlockState(stateIface, "failed to retrieve state for block")
 	if err != nil {

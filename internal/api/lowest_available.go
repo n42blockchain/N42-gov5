@@ -18,6 +18,8 @@ import (
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
@@ -104,7 +106,7 @@ func resolveAvailable(b rawdb.SnapshotBounds, kind availKind, nr jsonrpc.BlockNu
 }
 
 // resolveAvailableOrHash applies resolveAvailable to the number form of a
-// selector. A hash selector is left alone: an unknown hash answers null.
+// selector. A hash selector is left alone; gateSelector looks its number up.
 func resolveAvailableOrHash(b rawdb.SnapshotBounds, kind availKind, sel jsonrpc.BlockNumberOrHash) (jsonrpc.BlockNumberOrHash, error) {
 	nr, ok := sel.Number()
 	if !ok {
@@ -119,44 +121,59 @@ func resolveAvailableOrHash(b rawdb.SnapshotBounds, kind availKind, sel jsonrpc.
 	return out, nil
 }
 
-// snapshotBoundsTx reads the bounds through tx; an unreadable marker counts
-// as a genesis-synced node.
-func snapshotBoundsTx(tx kv.Getter) rawdb.SnapshotBounds {
+// snapshotBoundsTx reads the bounds through tx. A marker that cannot be read is
+// an error: taken for a genesis-synced node, it would open every gate.
+func snapshotBoundsTx(tx kv.Getter) (rawdb.SnapshotBounds, error) {
 	b, _, err := rawdb.ReadSnapshotBounds(tx)
-	if err != nil {
-		return rawdb.SnapshotBounds{}
-	}
-	return b
+	return b, err
 }
 
 // snapshotBounds reads the bounds from the node database.
-func (n *API) snapshotBounds() rawdb.SnapshotBounds {
+func (n *API) snapshotBounds() (b rawdb.SnapshotBounds, err error) {
 	if n == nil || n.db == nil {
-		return rawdb.SnapshotBounds{}
+		return b, nil
 	}
-	var b rawdb.SnapshotBounds
-	_ = n.db.View(context.Background(), func(tx kv.Tx) error {
-		b = snapshotBoundsTx(tx)
-		return nil
+	err = n.db.View(context.Background(), func(tx kv.Tx) error {
+		b, err = snapshotBoundsTx(tx)
+		return err
 	})
-	return b
+	return b, err
 }
 
 // gateNumber resolves nr for a request of the given kind (see resolveAvailable).
 func (n *API) gateNumber(kind availKind, nr jsonrpc.BlockNumber) (jsonrpc.BlockNumber, error) {
-	return resolveAvailable(n.snapshotBounds(), kind, nr)
+	b, err := n.snapshotBounds()
+	if err != nil {
+		return nr, err
+	}
+	return resolveAvailable(b, kind, nr)
 }
 
 // gateSelector is gateNumber for a number-or-hash selector, reading the
-// bounds through tx.
+// bounds through tx. The hash of a stored header is held to the same lowest
+// block as its number: a snapshot leaves headers below the first state. An
+// unknown hash passes.
 func (n *API) gateSelector(tx kv.Getter, kind availKind, sel jsonrpc.BlockNumberOrHash) (jsonrpc.BlockNumberOrHash, error) {
-	return resolveAvailableOrHash(snapshotBoundsTx(tx), kind, sel)
+	b, err := snapshotBoundsTx(tx)
+	if err != nil {
+		return sel, err
+	}
+	if hash, ok := sel.Hash(); ok && b.IsSnapshot() {
+		if _, err := tx.GetOne(modules.HeaderNumber, hash.Bytes()); err != nil {
+			return sel, err // ReadHeaderNumber would call it an unknown hash
+		}
+		if num := rawdb.ReadHeaderNumber(tx, hash); num != nil {
+			_, err = resolveAvailable(b, kind, jsonrpc.BlockNumber(*num))
+		}
+		return sel, err
+	}
+	return resolveAvailableOrHash(b, kind, sel)
 }
 
 // LogsRangeGate maps and checks the first block of an eth_getLogs range
 // (the filters package reaches it through an optional interface).
 func (n *API) LogsRangeGate(begin int64) (int64, error) {
-	got, err := resolveAvailable(n.snapshotBounds(), kindLogs, jsonrpc.BlockNumber(begin))
+	got, err := n.gateNumber(kindLogs, jsonrpc.BlockNumber(begin))
 	return int64(got), err
 }
 
@@ -165,7 +182,10 @@ func (n *API) LogsRangeGate(begin int64) (int64, error) {
 func (c *ConsensusAPI) LowestAvailableBlock(ctx context.Context) (*LowestAvailableResult, error) {
 	res := &LowestAvailableResult{}
 	err := c.api.db.View(ctx, func(tx kv.Tx) error {
-		b := snapshotBoundsTx(tx)
+		b, err := snapshotBoundsTx(tx)
+		if err != nil {
+			return err
+		}
 		if b.IsSnapshot() {
 			res.Number, res.Hash = hexutil.Uint64(b.Number), b.NumberHash
 			res.StateFrom, res.HeadersFrom = hexutil.Uint64(b.StateFrom), hexutil.Uint64(b.HeadersFrom)
@@ -182,8 +202,15 @@ func (c *ConsensusAPI) LowestAvailableBlock(ctx context.Context) (*LowestAvailab
 }
 
 // gateSelectorDB is gateSelector for callers that hold no transaction.
-func (n *API) gateSelectorDB(kind availKind, sel jsonrpc.BlockNumberOrHash) (jsonrpc.BlockNumberOrHash, error) {
-	return resolveAvailableOrHash(n.snapshotBounds(), kind, sel)
+func (n *API) gateSelectorDB(kind availKind, sel jsonrpc.BlockNumberOrHash) (out jsonrpc.BlockNumberOrHash, err error) {
+	if n == nil || n.db == nil {
+		return resolveAvailableOrHash(rawdb.SnapshotBounds{}, kind, sel)
+	}
+	err = n.db.View(context.Background(), func(tx kv.Tx) error {
+		out, err = n.gateSelector(tx, kind, sel)
+		return err
+	})
+	return out, err
 }
 
 // GetHeaderByNumber implements eth_getHeaderByNumber. A number below
@@ -239,7 +266,12 @@ func (debug *DebugAPI) GetRawHeader(ctx context.Context, blockNrOrHash jsonrpc.B
 // enableSnapshotTags makes the "earliest" tag distinguishable from block 0 on
 // a snapshot-installed node. Genesis-synced nodes keep the old meaning.
 func (n *API) enableSnapshotTags() {
-	if n.snapshotBounds().IsSnapshot() {
+	b, err := n.snapshotBounds()
+	if err != nil {
+		log.Error("Snapshot marker cannot be read; the \"earliest\" tag means block 0", "err", err)
+		return
+	}
+	if b.IsSnapshot() {
 		jsonrpc.SetEarliestTagDistinct(true)
 	}
 }
