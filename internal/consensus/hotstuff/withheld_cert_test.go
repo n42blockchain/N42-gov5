@@ -1,8 +1,8 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// testdata/v14_withheld_certificate_3.json is the cross-client vector file
-// "n42-withheld-certificate-3" (ruling 52).
+// testdata/v14_withheld_certificate_4.json is the cross-client vector file
+// "n42-withheld-certificate-4" (ruling 52).
 
 package hotstuff
 
@@ -21,7 +21,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const withheldSHA256 = "f349c9a6fb4cca7d286fe9fe1ff282c1044ff95ebfa46a9f0458996ce37a368d"
+const withheldSHA256 = "3d2fc7c17b4738a0697fbe709a5912355e10386b0b6b76bab74e044305635ed1"
 
 type whBlock struct {
 	View  ViewNumber `json:"view"`
@@ -152,7 +152,7 @@ func (n whNet) sendTimeout(e *ConsensusEngine) {
 }
 
 func TestV14WithheldCertificateVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_withheld_certificate_3.json")
+	raw, err := os.ReadFile("testdata/v14_withheld_certificate_4.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestV14WithheldCertificateVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-withheld-certificate-3" || len(file.Vectors) != 2 || len(file.Without) != 4 {
+	if file.Schema != "n42-withheld-certificate-4" || len(file.Vectors) != 2 || len(file.Without) != 4 {
 		t.Fatalf("schema %q, %d and %d vectors", file.Schema, len(file.Vectors), len(file.Without))
 	}
 
@@ -282,61 +282,108 @@ func TestV14WithheldCertificateVectors(t *testing.T) {
 	}
 }
 
-// The wider ruling 52 (e): seven members, 0, 5 and 6 withhold QC(26) and are in
-// view 27, 1 joined them there by their three Timeouts and withholds nothing.
-// 5 and 6 go away, and 2, 3 and 4 come back in 26. Without the help of member 1
-// four Timeouts are the most that view 26 gets.
+// The vector "who_joined_helps_too": seven members, 0, 5 and 6 withhold QC(26)
+// and are in view 27, 1 joined them there by their three Timeouts and withholds
+// nothing. 5 and 6 go away, and 2, 3 and 4 come back in 26. Without the help of
+// member 1 four Timeouts are the most that view 26 gets.
 func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
-	setup := newTestSetup(t, 7)
-	e, out := newP1Engine(t, setup, 1)
-	db := memdb.NewTestDB(t)
-	e.SetVoteJournal(&dbVoteJournal{db: db})
-	lock := p1QC(t, setup.keys, setup.vs, 25, types.Hash{0x25}, H2V4VoteSigningMessage(p1TestIdentity, 25, types.Hash{0x25}), 0, 1, 2, 3, 4)
-	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 25, QC: &lock}); err != nil {
+	raw, err := os.ReadFile("testdata/v14_withheld_certificate_4.json")
+	if err != nil {
 		t.Fatal(err)
 	}
+	var file struct {
+		Seven []struct {
+			Name   string `json:"name"`
+			Record struct {
+				View   ViewNumber `json:"view"`
+				GaveUp ViewNumber `json:"gave_up"`
+				Lock   whBlock    `json:"lock"`
+			} `json:"member_1_record"`
+			Gets   []whTimeout `json:"member_1_gets"`
+			Sends  whAnswer    `json:"member_1_sends_timeout"`
+			From   []int       `json:"timeouts_for_26_from"`
+			Enters ViewNumber  `json:"enters"`
+		} `json:"with_seven_members"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Seven) != 1 || file.Seven[0].Name != "who_joined_helps_too" || len(file.Seven[0].Gets) != 1 {
+		t.Fatalf("vectors with seven members: %+v", file.Seven)
+	}
+	v := file.Seven[0]
+	setup, block := newTestSetup(t, 7), types.Hash{0x52, v.Record.Lock.Block[0]}
+	lock := p1QC(t, setup.keys, setup.vs, v.Record.Lock.View, block, H2V4VoteSigningMessage(p1TestIdentity, v.Record.Lock.View, block), 0, 1, 2, 3, 4)
+	member := func(i int) (*ConsensusEngine, chan EngineOutput) {
+		e, out := newP1Engine(t, setup, i)
+		e.mu.Lock()
+		e.leaderTenure = 8
+		e.mu.Unlock()
+		e.SetRotateOnTimeout(true, 0)
+		e.SetVoteJournal(&dbVoteJournal{db: memdb.NewTestDB(t)})
+		if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: lock.View, QC: &lock}); err != nil {
+			t.Fatal(err)
+		}
+		return e, out
+	}
+	e, out := member(1)
 	for _, i := range []int{0, 5, 6} {
-		if err := am38Deliver(t, e, am38Timeout(setup, e, 27, i, GenesisQC())); err != nil {
+		if err := am38Deliver(t, e, am38Timeout(setup, e, v.Record.View, i, GenesisQC())); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := e.CurrentView(); got != 27 {
-		t.Fatalf("joined view %d, want 27", got)
+	if got := e.CurrentView(); got != v.Record.View || e.roundState.HighestTimeoutView() != v.Record.GaveUp {
+		t.Fatalf("joined view %d, gave up %d, want %d and %d", got, e.roundState.HighestTimeoutView(), v.Record.View, v.Record.GaveUp)
 	}
-	late := func(view ViewNumber) (n int) {
+	late := func(tm *TimeoutMessage) (sent []*TimeoutMessage) {
 		drainOutputs(out)
-		if err := am38Deliver(t, e, am38Timeout(setup, e, view, 2, GenesisQC())); err != nil {
+		_ = am38Deliver(t, e, tm) // may be refused
+		for _, o := range drainOutputs(out) {
+			if o.Message != nil && o.Message.Type == MsgTimeout {
+				sent = append(sent, o.Message.Payload.(*TimeoutMessage))
+			}
+		}
+		return sent
+	}
+	ask := v.Gets[0]
+	if sent := late(am38Timeout(setup, e, lock.View, ask.Of, GenesisQC())); len(sent) != 0 {
+		t.Fatalf("%d answers for a view that a certificate held here leads past", len(sent))
+	}
+	forged := am38Timeout(setup, e, ask.View, 3, lock)
+	forged.Signature = setup.keys[2].Sign(e.timeoutSigningMessage(ask.View)).Marshal()
+	if sent := late(forged); len(sent) != 0 {
+		t.Fatal("answered a Timeout with a false signature")
+	}
+	sent := late(am38Timeout(setup, e, ask.View, ask.Of, lock))
+	if len(sent) != v.Sends.Times || sent[0].View != v.Sends.View || !slices.Contains(v.Sends.High, sent[0].HighQC.View) {
+		t.Fatalf("answers %+v, want %+v", sent, v.Sends)
+	}
+	if again := late(am38Timeout(setup, e, ask.View, 4, lock)); len(again) != 0 {
+		t.Fatalf("%d answers more within one timeout interval, want none", len(again))
+	}
+
+	// Member 2 in view 26 gets past it only with that answer.
+	e2, _ := member(2)
+	for _, i := range v.From {
+		if got := e2.CurrentView(); got != ask.View {
+			t.Fatalf("member 2 in view %d before the Timeout of %d, want %d", got, i, ask.View)
+		}
+		tm := am38Timeout(setup, e2, ask.View, i, lock)
+		if i == 1 {
+			tm = sent[0]
+		}
+		if i == 2 {
+			e2.mu.Lock()
+			err = e2.sendTimeout(ask.View, "test")
+			e2.mu.Unlock()
+		} else {
+			err = am38Deliver(t, e2, tm)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
-		for _, o := range drainOutputs(out) {
-			if o.Message == nil || o.Message.Type != MsgTimeout {
-				continue
-			}
-			tm := o.Message.Payload.(*TimeoutMessage)
-			if tm.View != view || tm.HighQC.View != 25 {
-				t.Fatalf("answered with view %d, high QC %d", tm.View, tm.HighQC.View)
-			}
-			n++
-		}
-		return n
 	}
-	if n := late(25); n != 0 { // QC(25) leads past it
-		t.Fatalf("%d answers for a view that a certificate held here leads past", n)
-	}
-	if n := late(26); n != 1 {
-		t.Fatalf("%d answers for view 26, want 1", n)
-	}
-	if n := late(26); n != 0 {
-		t.Fatalf("%d answers within one timeout interval, want none", n)
-	}
-	forged := am38Timeout(setup, e, 26, 3, GenesisQC())
-	forged.Signature = setup.keys[2].Sign(e.timeoutSigningMessage(26)).Marshal()
-	e.mu.Lock()
-	e.lateAnswered = nil
-	e.mu.Unlock()
-	drainOutputs(out)
-	_ = am38Deliver(t, e, forged)
-	if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout); n != 0 {
-		t.Fatal("answered a Timeout with a false signature")
+	if got := e2.CurrentView(); got != v.Enters {
+		t.Fatalf("member 2 in view %d, want %d", got, v.Enters)
 	}
 }
