@@ -326,6 +326,17 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 				// as the frozen leaf's only source.
 				continue
 			}
+			if entryPackOn {
+				// Cutting one entry out of a pack reads and writes the pack.
+				// The entry stays until the pack's last live one dies, which
+				// brings its own slot here.
+				if dropped, err := t.dropDeadPack(d, s); err != nil {
+					return flushedThrough, bytesW, err
+				} else if dropped {
+					t.stagedDead = append(t.stagedDead, s)
+				}
+				continue
+			}
 			if err := d.Delete(EntryTable, be8(s)); err != nil {
 				return flushedThrough, bytesW, err
 			}
@@ -336,6 +347,15 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 		}
 		st.DeadRows = len(t.stagedDead) - staged
 		t.deadFlushed = t.deadFlushed[:0]
+	}
+	if d, ok := p.(Deleter); ok && entryPackOn && t.leafStore != nil && !t.retainDeadRows() &&
+		flushedThrough%EntryPackSlots != 0 && t.nextSlot > flushedThrough {
+		// The pack this flush went on with can hold only dead entries when
+		// all it was given now died before the flush: no death of a flushed
+		// slot tells of it.
+		if _, err := t.dropDeadPack(d, flushedThrough); err != nil {
+			return flushedThrough, bytesW, err
+		}
 	}
 	now = time.Now()
 	st.Dead, tPhase = now.Sub(tPhase), now

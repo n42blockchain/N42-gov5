@@ -117,6 +117,19 @@ func packNext(v []byte) (entry, rest []byte, err error) {
 	return v[w : w+int(n) : w+int(n)], v[w+int(n):], nil
 }
 
+// dropDeadPack deletes the pack of slot when none of its slots is live.
+func (t *Tree) dropDeadPack(d Deleter, slot uint64) (bool, error) {
+	id := int(slot / TwigSize)
+	if id >= len(t.twigs) || t.twigs[id] == nil {
+		return false, nil
+	}
+	at := slot % TwigSize / 8 / (EntryPackSlots / 8) * (EntryPackSlots / 8)
+	if binary.LittleEndian.Uint32(t.twigs[id].bits[at:]) != 0 {
+		return false, nil
+	}
+	return true, d.Delete(EntryPackTable, be8(slot/EntryPackSlots))
+}
+
 // EntryPackStore is what a packing sink writes to (kv.RwTx).
 type EntryPackStore interface {
 	Putter

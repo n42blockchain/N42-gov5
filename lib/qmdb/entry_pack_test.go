@@ -179,7 +179,13 @@ func TestEntryPackSameTree(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
-			if !bytes.Equal(got, want) {
+			// A dead entry may stay in the pack of a live one, and only there.
+			inLivePack := false
+			for n := s / EntryPackSlots * EntryPackSlots; n < (s/EntryPackSlots+1)*EntryPackSlots; n++ {
+				id := int(n / TwigSize)
+				inLivePack = inLivePack || id < len(packed.tr.twigs) && packed.tr.twigs[id].bit(n%TwigSize)
+			}
+			if !bytes.Equal(got, want) && (keepDead || want != nil || !inLivePack) {
 				t.Fatalf("slot %d: %x, want %x", s, got, want)
 			}
 			if want != nil {
