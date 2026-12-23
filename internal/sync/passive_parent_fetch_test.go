@@ -23,7 +23,7 @@ func passiveParentFixture(t *testing.T) (*harnessNet, *harnessChain, comtypes.Ha
 	chain.store(sibling)
 	net := newHarnessNet(t, chain)
 	child := harnessBlock(sibling.Hash(), 101, 0xbb)
-	return net, chain, sibling.Hash(), func() { net.svc.fetchMissingParent(child.ParentHash()) }
+	return net, chain, sibling.Hash(), func() { net.svc.fetchMissingParent(child) }
 }
 
 func TestPushedParentFetchHasNoSwitchAuthority(t *testing.T) {

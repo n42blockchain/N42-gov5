@@ -26,6 +26,9 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 
 	header := blk.Header()
 	blockHash := header.Hash()
+	if !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && !s.unaskedViewOK("gossip", blk) {
+		return nil
+	}
 	s.observeCatchUpBlock(blockHash, blockNumber.Uint64())
 	log.Debug("Subscriber received new block",
 		"number", blockNumber.Uint64(),
@@ -74,7 +77,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 			// same-height sibling from an already-passed view that will never
 			// be gossiped again — waiting passively leaves the queued child
 			// (and the whole chain) stuck forever. No-op if it arrives first.
-			s.fetchMissingParent(blk.ParentHash())
+			s.fetchMissingParent(blk)
 			return s.cfg.chain.AddFutureBlock(blk)
 		}
 		if errors.Is(err, consensus.ErrExecutionInvalid) {
