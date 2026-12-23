@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
@@ -79,7 +80,11 @@ type harnessChain struct {
 	canonLag int
 	// refuse is a block that does not execute.
 	refuse comtypes.Hash
+	// db holds the snapshot marker, if any; nil for a chain without one.
+	db kv.RwDB
 }
+
+func (c *harnessChain) DB() kv.RwDB { return c.db }
 
 func newHarnessChain(history ...block.IBlock) *harnessChain {
 	c := &harnessChain{known: map[comtypes.Hash]block.IBlock{}}

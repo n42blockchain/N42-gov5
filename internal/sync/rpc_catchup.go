@@ -21,7 +21,9 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/internal/synclegacy"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
@@ -44,6 +46,26 @@ func headIsConsensusBlock(chain common.IBlockChain) bool {
 		return false
 	}
 	return string(h.Extra[:len(hotStuffExtraMagic)]) == string(hotStuffExtraMagic)
+}
+
+// headIsSnapshotPivot reports whether self, the committed head, is the block
+// whose state was installed from a snapshot. Members of other clients that
+// started from the same snapshot hold only its header and cannot serve it.
+func (s *Service) headIsSnapshotPivot(self uint64) bool {
+	db := s.cfg.chain.DB()
+	if self == 0 || db == nil {
+		return false
+	}
+	var bounds rawdb.SnapshotBounds
+	err := db.View(s.ctx, func(tx kv.Tx) (err error) {
+		bounds, _, err = rawdb.ReadSnapshotBounds(tx)
+		return err
+	})
+	if err != nil {
+		log.Warn("hotstuff catch-up: snapshot marker not read, starting at the own head", "head", self, "err", err)
+		return false
+	}
+	return bounds.IsSnapshot() && bounds.StateFrom == self
 }
 
 // genesisForkRecovery reports whether a catch-up round whose committed head
@@ -443,8 +465,14 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	if from > 0 {
 		start = from
 	} else if self.Uint64() > 0 && headIsConsensusBlock(s.cfg.chain) {
-		start = self.Uint64()
 		authorized = true
+		// The head a snapshot was installed at is committed and has no
+		// sibling to switch to, and most members that started from the same
+		// snapshot may hold no body for it: as at genesis, only the authority
+		// is needed, for a losing block applied above it.
+		if !s.headIsSnapshotPivot(self.Uint64()) {
+			start = self.Uint64()
+		}
 	} else if s.genesisForkRecovery(self.Uint64()) {
 		// The committed head is genesis (no N42H magic, never re-inserted):
 		// the range already starts at height 1, where the winning sibling
@@ -531,7 +559,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 					cur := currentBlockNumberOrZero(s.cfg.chain)
 					if reached := s.appliedAuthedTop(cur); reached < target {
 						start = reached + 1
-						if authorized && reached == cur {
+						if authorized && reached == cur && !s.headIsSnapshotPivot(cur) {
 							start = cur
 						}
 						countCap = catchUpWindowBlocks()
