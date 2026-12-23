@@ -392,7 +392,11 @@ func (api *API) traceTx(ctx context.Context, message *transaction.Message, txctx
 	}()
 	defer cancel()
 	statedb.Prepare(txctx.TxHash, txctx.BlockHash, txctx.TxIndex)
-	if _, err = core.ApplyMessage(vmenv, message, new(common2.GasPool).AddGas(message.Gas()), true, false); err != nil {
+	_, err = core.ApplyMessage(vmenv, message, new(common2.GasPool).AddGas(message.Gas()), true, false)
+	if rerr := statedb.Error(); rerr != nil {
+		err = rerr // the trace rests on a failed read
+	}
+	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}
 	return tracer.GetResult()
