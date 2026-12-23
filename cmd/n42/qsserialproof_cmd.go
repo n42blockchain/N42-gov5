@@ -85,7 +85,11 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	defer func() { src.Close() }()
+	defer func() {
+		if src != nil {
+			src.Close()
+		}
+	}()
 
 	stack, err := node.NewNode(cliCtx, &DefaultConfig)
 	if err != nil {
@@ -393,8 +397,11 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		runErr = fmt.Errorf("the control %s:%d was not caught", inject.kind, inject.n)
 	}
 	verdict := "PASS"
-	if runErr != nil {
+	switch {
+	case runErr != nil:
 		verdict = "NO PASS"
+	case !rowsOn:
+		verdict = "PASS WITHOUT ROWS"
 	}
 	fmt.Printf("RESULT %s k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | %s\n",
 		verdict, k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, time.Since(t0).Round(time.Second))

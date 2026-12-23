@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"syscall"
 
 	"github.com/c2h5oh/datasize"
 
@@ -200,7 +199,7 @@ func removeSourcePage(ctx context.Context, srcDir string, n uint64) error {
 	if err != nil {
 		return err
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.Mode().IsRegular() || !ok || st.Nlink != 1 {
+	if !fi.Mode().IsRegular() || !hasOneName(fi) {
 		return fmt.Errorf("page:%d: %s/mdbx.dat is a link or has more than one name", n, dir)
 	}
 	db, err := mdbx.NewMDBX(log2.New()).Path(dir).Label(kv.ChainDB).
