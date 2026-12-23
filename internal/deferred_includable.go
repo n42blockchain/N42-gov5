@@ -123,7 +123,7 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 	}
 	tx, err := bc.ChainDB.BeginRo(context.Background())
 	if err != nil {
-		return true, true, err
+		return true, true, fmt.Errorf("%w: open a read transaction: %w", consensus.ErrInternal, err)
 	}
 	defer tx.Rollback()
 	parent := rawdb.ReadHeader(tx, hdr.ParentHash, number-1)
@@ -626,7 +626,7 @@ func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (ch
 	number := hdr.Number.Uint64()
 	tx, err := bc.ChainDB.BeginRo(context.Background())
 	if err != nil {
-		return true, true, err
+		return true, true, fmt.Errorf("%w: open a read transaction: %w", consensus.ErrInternal, err)
 	}
 	defer tx.Rollback()
 	senders := make([]types.Address, len(plan))
@@ -636,14 +636,14 @@ func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (ch
 	// Below the prune horizon the rows are gone or half-deleted: the pruner
 	// raises the horizon before it deletes anything.
 	if below, ok, err := rawdb.ReadStatePrunedBelow(tx); err != nil {
-		return true, true, err
+		return true, true, fmt.Errorf("%w: read the prune horizon: %w", consensus.ErrInternal, err)
 	} else if ok && number < below {
 		return appliedBlockUnchecked("applied_pruned", number, blk,
 			fmt.Errorf("%w: block %d is below the prune horizon %d", ErrAppliedBlockUnchecked, number, below))
 	}
 	parent, known, err := preBlockAccounts(tx, number, senders)
 	if err != nil {
-		return true, true, err
+		return true, true, fmt.Errorf("%w: read the accounts before the block: %w", consensus.ErrInternal, err)
 	}
 	if !known {
 		return appliedBlockUnchecked("applied_no_changeset", number, blk,
