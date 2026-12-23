@@ -1395,10 +1395,12 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 	// freezer-direct source: ReadHeader(n-1).Hash()). This is the ONLY field
 	// execution needs: UncleHash isn't an execution input, Bloom is filled by
 	// execution, and canonical[n] is written from h.Hash() (SetHash) below.
-	prevHash := types.Hash{}
-	if p, perr := hr.ReadHeader(local); perr == nil && p != nil {
-		prevHash = p.Hash()
+	p, err := hr.ReadHeader(local)
+	if err != nil || p == nil {
+		log.Info("eldevp2p: local headers do not reach the head, handing to peers", "head", local, "err", err)
+		return
 	}
+	prevHash := p.Hash()
 	head := d.executeLocal(ctx, local, func(n uint64) (blk *block.Block, ws []*api.Withdrawal, canonical types.Hash) {
 		hdr, herr := hr.ReadHeader(n)
 		if herr != nil || hdr == nil {
@@ -1428,7 +1430,7 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 		return blk, ws, canonical
 	}, d.adapter.ExecutePayloadFromTrustedColumnar)
 	if head > local {
-		log.Info("eldevp2p: local catch-up complete (freezer-direct BLOCKHASH, no peer download)",
+		log.Info("eldevp2p: local catch-up ended (freezer-direct BLOCKHASH, no peer download)",
 			"from", local+1, "head", head)
 	}
 }
@@ -1461,6 +1463,7 @@ func (d *Downloader) executeLocal(ctx context.Context, local uint64,
 		if blk == nil {
 			break
 		}
+		declared := blk.StateRoot() // execute sets it to the computed one
 		ok, root, xerr := execute(blk, ws)
 		if xerr != nil {
 			log.Warn("eldevp2p: local catch-up exec error — handing to peers", "block", n, "committed", committed, "err", xerr)
@@ -1468,7 +1471,7 @@ func (d *Downloader) executeLocal(ctx context.Context, local uint64,
 		}
 		if !ok {
 			log.Warn("eldevp2p: local catch-up payload invalid — handing to peers", "block", n, "committed", committed,
-				"computedRoot", root.Hex(), "declaredRoot", blk.StateRoot().Hex())
+				"computedRoot", root.Hex(), "declaredRoot", declared.Hex())
 			return committed
 		}
 		// Write canonical[n] straight from the stored headerc hash — the columnar

@@ -32,9 +32,14 @@ func (e localExec) RwDB() kv.RwDB { return e.db }
 type lastTxDB struct {
 	kv.RwDB
 	tx kv.RwTx
+	// left, when positive, counts the write transactions down to a failing one.
+	left int
 }
 
 func (d *lastTxDB) BeginRw(ctx context.Context) (tx kv.RwTx, err error) {
+	if d.left--; d.left == 0 {
+		return nil, errors.New("disk")
+	}
 	d.tx, err = d.RwDB.BeginRw(ctx)
 	return d.tx, err
 }
@@ -43,11 +48,16 @@ func (d *lastTxDB) BeginRw(ctx context.Context) (tx kv.RwTx, err error) {
 // neither do the good blocks of its batch; earlier batches stay.
 func TestFailedLocalBlockRollsItsBatchBack(t *testing.T) {
 	const bad = commitInterval + 3
-	for _, how := range []string{"error", "invalid", "none"} {
+	for _, how := range []string{"error", "invalid", "none", "cancel", "commit", "reopen"} {
 		db := &lastTxDB{RwDB: memdb.NewTestDB(t)}
 		d := &Downloader{exec: localExec{db: db}, adapter: api.NewEngineStateAdapter(db, nil, &params.ChainConfig{}, nil)}
+		if how == "reopen" {
+			db.left = 2
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		row := func(n uint64) []byte { return binary.BigEndian.AppendUint64([]byte("row"), n) }
-		head := d.executeLocal(context.Background(), 0, func(n uint64) (*block.Block, []*api.Withdrawal, types.Hash) {
+		head := d.executeLocal(ctx, 0, func(n uint64) (*block.Block, []*api.Withdrawal, types.Hash) {
 			if n > bad {
 				return nil, nil, types.Hash{}
 			}
@@ -57,14 +67,23 @@ func TestFailedLocalBlockRollsItsBatchBack(t *testing.T) {
 			if err := db.tx.Put(progressTable, row(n), []byte{1}); err != nil {
 				t.Fatal(err)
 			}
+			if n == bad && how == "cancel" {
+				cancel()
+			}
+			if n == commitInterval && how == "commit" {
+				db.tx.Rollback() // its commit fails
+			}
 			if n == bad && how == "error" {
 				return false, types.Hash{}, errors.New("disk")
 			}
 			return n != bad || how != "invalid", types.Hash{}, nil
 		})
 		want := uint64(commitInterval)
-		if how == "none" {
+		switch how {
+		case "none":
 			want = bad
+		case "commit":
+			want = 0
 		}
 		if head != want {
 			t.Fatalf("%s: head %d, want %d", how, head, want)
@@ -76,7 +95,7 @@ func TestFailedLocalBlockRollsItsBatchBack(t *testing.T) {
 				}
 			}
 			v, err := tx.GetOne(progressTable, progressKey)
-			if err != nil || binary.BigEndian.Uint64(v) != want {
+			if err != nil || (want > 0) != (len(v) > 0) || want > 0 && binary.BigEndian.Uint64(v) != want {
 				t.Errorf("%s: progress %x %v", how, v, err)
 			}
 			return nil
