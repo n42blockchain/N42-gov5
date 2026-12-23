@@ -266,6 +266,10 @@ type newWorkReq struct {
 	// consensus-mandated HighQC block for a leader-driven proposal — instead
 	// of the local chain head.
 	parentHash types.Hash
+	// base is the committed head when the build was asked for. The leader gate has
+	// read its own before: a block committed beside the parent between the two
+	// reads makes this build give the alarm.
+	base rawdb.CommittedBase
 	// speculative marks a cross-view speculative build: this node just voted
 	// for the block at parentHash and expects to lead the NEXT view, whose
 	// proposal will extend that very block on the happy path. The build runs
@@ -605,13 +609,7 @@ func (w *worker) runLoop() error {
 				log.Info("miner: work queue wait", "waitNs", time.Since(req.enqueuedAt).Nanoseconds(),
 					"speculative", req.speculative)
 			}
-			err := w.commitWorkGuarded(req)
-			if err != nil && req.speculative {
-				// An aborted or failed guess costs nothing; do not alarm.
-				log.Debug("speculative build abandoned", "err", err)
-				err = nil
-			}
-			if err != nil {
+			if err := buildFailure(req, w.commitWorkGuarded(req)); err != nil {
 				if errors.Is(err, internal.ErrAncestorHashUnknown) {
 					internal.ReportAncestorHashUnknown("build", err)
 				}
@@ -620,6 +618,23 @@ func (w *worker) runLoop() error {
 			}
 		}
 	}
+}
+
+// buildFailure returns err if the end of the build for req is a failure to
+// report, else nil.
+func buildFailure(req *newWorkReq, err error) error {
+	switch {
+	case err == nil:
+	case req.speculative:
+		// An aborted or failed guess costs nothing; do not alarm.
+		log.Debug("speculative build abandoned", "err", err)
+		return nil
+	case errors.Is(err, internal.ErrBuildPassed):
+		// Reported by the chain. Consensus names the next parent.
+		log.Debug("miner: build passed by a committed block", "err", err)
+		return nil
+	}
+	return err
 }
 
 // noteLeaderBuildFailed hands a leader build lost to a parent that is no
@@ -647,7 +662,7 @@ func (w *worker) commitWorkGuarded(req *newWorkReq) (err error) {
 			err = fmt.Errorf("panic in miner build: %v", r)
 		}
 	}()
-	return w.commitWork(req.interrupt, req.noempty, req.timestamp, req.parentHash, req.speculative, req.enqueuedAt)
+	return w.commitWorkFrom(req.base, req.interrupt, req.noempty, req.timestamp, req.parentHash, req.speculative, req.enqueuedAt)
 }
 
 func (w *worker) resultLoop() error {
@@ -1628,6 +1643,20 @@ func (w *worker) takeSpecTask(parent types.Hash) *task {
 }
 
 func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int64, parentHash types.Hash, speculative bool, triggerAt time.Time) error {
+	return w.commitWorkFrom(w.committedBase(), interrupt, noempty, timestamp, parentHash, speculative, triggerAt)
+}
+
+// committedBase is the committed head as the base of a build asked for now.
+func (w *worker) committedBase() rawdb.CommittedBase {
+	if bc, ok := w.chain.(*internal.BlockChain); ok {
+		return bc.CommittedBase()
+	}
+	return rawdb.CommittedBase{}
+}
+
+// commitWorkFrom builds one block. base is the committed head at the time the
+// build was asked for: a block committed since then may pass the parent.
+func (w *worker) commitWorkFrom(base rawdb.CommittedBase, interrupt *atomic.Int32, noempty bool, timestamp int64, parentHash types.Hash, speculative bool, triggerAt time.Time) error {
 	// S75 (docs/QS_WIN2_RESIDUAL.md): tUs/parentHash let this line double as
 	// both "build triggered" for THIS build and "next build triggered" for
 	// the previous block's "miner: block timeline" (matched by parentHash ==
@@ -1887,11 +1916,14 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				if !alignNeeded {
 					return nil
 				}
-				return bc.AlignAppliedBranch(pblk.Number64().Uint64()+1, parentHash)
+				return bc.AlignForBuild(pblk.Number64().Uint64(), parentHash, base)
 			}(); err != nil {
 				if pf != nil {
 					pf.align += time.Since(tAlignCall)
 					pf.lockWait += bc.TakeBuildStallLockWait()
+				}
+				if errors.Is(err, internal.ErrBuildPassed) {
+					return err
 				}
 				if speculative {
 					// A guess is not worth a forced import: the align fallback
@@ -1905,7 +1937,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				// authority — the QC is the consensus mandate — then re-align.
 				wd.SetStep("insertChainAuthorized")
 				tInsert := time.Now()
-				_, ierr := bc.InsertChainAuthorized([]block.IBlock{pblk})
+				ierr := bc.ImportBuildParent(pblk, base)
 				if pf != nil {
 					pf.insertParent += time.Since(tInsert)
 					pf.lockWait += bc.TakeBuildStallLockWait()
@@ -1915,7 +1947,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				}
 				wd.SetStep("alignAppliedBranch")
 				tAlignCall2 := time.Now()
-				err = bc.AlignAppliedBranch(pblk.Number64().Uint64()+1, parentHash)
+				err = bc.AlignForBuild(pblk.Number64().Uint64(), parentHash, base)
 				if pf != nil {
 					pf.align += time.Since(tAlignCall2)
 					pf.lockWait += bc.TakeBuildStallLockWait()
@@ -1946,7 +1978,7 @@ func (w *worker) commitWork(interrupt *atomic.Int32, noempty bool, timestamp int
 				}
 				wd.SetStep("insertChainAuthorized")
 				tInsert2 := time.Now()
-				_, ierr := bc.InsertChainAuthorized([]block.IBlock{pblk})
+				ierr := bc.ImportBuildParent(pblk, base)
 				if pf != nil {
 					pf.insertParent += time.Since(tInsert2)
 					pf.lockWait += bc.TakeBuildStallLockWait()
