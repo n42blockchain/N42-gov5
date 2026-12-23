@@ -19,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/internal"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -43,6 +44,8 @@ type twoDimFixture struct {
 	voteErr error
 	// tl is the fill timeline of the last fill.
 	tl fillTimeline
+	// untraced, when set, makes the reader the fill checks accounts through.
+	untraced func(state.StateReader) state.StateReader
 }
 
 func newTwoDimFixture(t *testing.T, senders int) *twoDimFixture {
@@ -113,6 +116,9 @@ func (d *twoDimFixture) fill(t *testing.T, pending map[types.Address][]*transact
 	w := mnTNewIdleWorker(t, d.f, &mnTStubTxsPool{})
 	w.setCoinbase(d.f.Coinbase)
 	ibs, env := mnTPrepareEnvAndState(t, w, d.f)
+	if d.untraced != nil {
+		env.untracedReader = d.untraced(ibs.GetStateReader())
+	}
 	// The fixture genesis carries 30M; the block under test carries the
 	// Profile-1 limit, and the pool is sized from it as makeEnv does.
 	env.header.GasLimit = p1BlockGasLimit

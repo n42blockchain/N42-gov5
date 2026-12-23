@@ -2489,6 +2489,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if herr := blockHashes.Err(); herr != nil {
 			retErr = fmt.Errorf("block %d: %w", headerNumber.Uint64(), herr)
 		}
+		// The same for a failed read of the state, which gives a zero too.
+		if serr := ibs.Error(); serr != nil {
+			retErr = fmt.Errorf("block %d: %w: %w", headerNumber.Uint64(), consensus.ErrInternal, serr)
+		}
 	}()
 	blockContext := internal.NewEVMBlockContext(header, blockHashes.Get, w.engine, w.chainConfig, &coinbase)
 	vmenv := vm2.NewEVM(blockContext, evmtypes.TxContext{}, ibs, w.chainConfig, vmConfig)
@@ -2796,6 +2800,9 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					if errors.Is(ierr, internal.ErrNonceTooLow) {
 						txSet.Shift()
 					} else {
+						if errors.Is(ierr, consensus.ErrInternal) {
+							log.Error("miner: local error on a transaction, skipping its sender for this block", "hash", tx.Hash(), "error", ierr)
+						}
 						txSet.Pop()
 					}
 					continue
@@ -2923,6 +2930,9 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			fillExecRefusalHook(tx, len(env.txs), err)
 		}
 		dCommit += time.Since(tExec)
+		if ibs.Error() != nil {
+			return err // every later transaction would fail on it too
+		}
 		tShift := time.Now()
 		switch {
 		case err == nil:
