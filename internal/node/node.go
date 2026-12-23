@@ -1962,8 +1962,13 @@ func (n *Node) startHotStuffDecideFollower() error {
 		// behind (a snapshot join) where the tip is: poll peers for their
 		// highest commit QC, which the follower verifies before acting.
 		f.SetTipPoll(n.sync.RequestTipCommitQCs, n.sync.CatchUpToCommitted)
+		// Blocks are executed once a certificate that f verified names them.
+		n.sync.SetBlockNamer(f)
+		f.SetBodyHere(n.sync.BlockBodyHere)
+		f.SetCertifiedSource(n.sync.CertifiedByPeers)
 	}
 	if err := f.Start(); err != nil {
+		f.Stop()
 		return err
 	}
 	n.hotstuffFollower = f
