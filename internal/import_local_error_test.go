@@ -6,6 +6,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -164,19 +165,39 @@ func TestDeferredCheckReadErrorIsRetried(t *testing.T) {
 	bc := f.src.bc
 	good := bc.ChainDB
 	defer func() { bc.ChainDB = good }()
-	for _, table := range []string{"", modules.ExecutedResult, modules.Account} {
-		bc.ChainDB = &brokenDB{good, table}
+	check := func(what string, bad kv.RwDB) {
+		t.Helper()
+		bc.ChainDB = bad
 		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || !retry || !consensus.IsInternalError(err) || errors.Is(err, ErrProfile1DeferredCheck) {
-			t.Errorf("failed read %q: checked %v, retry %v, %v", table, checked, retry, err)
+			t.Errorf("%s: checked %v, retry %v, %v", what, checked, retry, err)
 		}
 		bc.ChainDB = good
 		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || retry || err != nil {
-			t.Errorf("after the failed read %q: checked %v, retry %v, %v", table, checked, retry, err)
+			t.Errorf("after %s: checked %v, retry %v, %v", what, checked, retry, err)
 		}
 	}
+	check("failed read of the result", &brokenDB{good, modules.ExecutedResult})
+	check("failed read of the sender", &brokenDB{good, modules.Account})
+	check("no transaction for a worker", &secondBeginFails{RwDB: good})
 	// A sender that the applied block did not change is a fault of the block.
 	_, _, err := deferredSenderAccount(1, types.Address{1}, &preBlockReader{number: 1})
 	if !errors.Is(err, errNotInChangeset) || consensus.IsInternalError(err) {
 		t.Errorf("sender not in the changeset: %v", err)
 	}
+	f.src.insert(t, b2) // and the road of a block that is applied already
+	check("no transaction for a worker, block applied", &secondBeginFails{RwDB: good})
+}
+
+// secondBeginFails refuses the second read transaction. The first one is that of
+// the header check, the second one that of the worker that reads the senders.
+type secondBeginFails struct {
+	kv.RwDB
+	calls atomic.Int32
+}
+
+func (d *secondBeginFails) BeginRo(ctx context.Context) (kv.Tx, error) {
+	if d.calls.Add(1) == 2 {
+		return nil, errDisk
+	}
+	return d.RwDB.BeginRo(ctx)
 }
