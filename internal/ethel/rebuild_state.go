@@ -25,6 +25,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	iinternal "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
@@ -860,22 +861,28 @@ func rebuildEVMFallback(ctx context.Context, db kv.RwDB, opts RebuildOptions, bl
 	writer := state.NewPlainStateWriter(rwTx, rwTx, blockNum)
 	ibs := state.New(reader)
 
+	var hashErr error
 	blockHashFunc := func(n uint64) types.Hash {
 		if n >= blockNum {
 			return types.Hash{}
 		}
 		hData, err := opts.GethFreezer.Ancient(freezer.TableHeaders, n)
-		if err != nil {
-			return types.Hash{}
+		if err == nil {
+			var h *block.Header
+			if h, err = DecodeGethHeader(hData); err == nil {
+				return h.Hash()
+			}
 		}
-		h, err := DecodeGethHeader(hData)
-		if err != nil {
-			return types.Hash{}
+		if hashErr == nil {
+			hashErr = fmt.Errorf("%w: block %d: BLOCKHASH(%d): %v", iinternal.ErrAncestorHashUnknown, blockNum, n, err)
 		}
-		return h.Hash()
+		return types.Hash{}
 	}
 
 	result, err := ProcessBlock(opts.ChainConfig, engine, header, body.Transactions, uncles, body.Withdrawals, ibs, blockHashFunc, nil, writer)
+	if hashErr != nil {
+		return hashErr
+	}
 	if err != nil {
 		return fmt.Errorf("execute block: %w", err)
 	}

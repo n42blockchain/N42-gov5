@@ -136,8 +136,12 @@ func (h *HistoricalState) Call(
 	ibs := state.New(reader)
 
 	// Create EVM.
+	var hashErr error
 	blockHashFunc := func(n uint64) types.Hash {
-		h, _ := rawdb.ReadCanonicalHash(tx, n)
+		h, err := rawdb.ReadCanonicalHash(tx, n)
+		if hashErr == nil && (err != nil || h == (types.Hash{})) {
+			hashErr = fmt.Errorf("%w: BLOCKHASH(%d) (%v)", iinternal.ErrAncestorHashUnknown, n, err)
+		}
 		return h
 	}
 	blockContext := iinternal.NewEVMBlockContext(header, blockHashFunc, h.engine, h.chainCfg, nil)
@@ -159,5 +163,8 @@ func (h *HistoricalState) Call(
 		toAddr = *to
 	}
 	result, leftOver, err := evm.Call(vm2.AccountRef(from), toAddr, data, gas, value, false)
+	if hashErr != nil {
+		return nil, 0, hashErr
+	}
 	return result, gas - leftOver, err
 }

@@ -122,11 +122,12 @@ func (e *Executor) executeBlockParallel(ctx context.Context, tx kv.Tx, blockNum 
 		// with lazy disabled, which is always correct, just slower.
 		var outputs []state.TxOutput
 		var mv *state.MVHashMap
+		hashes := e.blockHashes(header)
 		for attempt, lazy := 0, true; ; attempt++ {
 			mvBase := state.NewMVBaseFromStateReader(bufReader)
 			parallelEVM := NewRealParallelEVM(
 				e.chainCfg, e.engine, vm2.Config{},
-				header, e.makeBlockHashFunc(header), nil,
+				header, hashes.Get, nil,
 			)
 			if lazy {
 				parallelEVM.SetSkipCoinbase(header.Coinbase)
@@ -155,6 +156,9 @@ func (e *Executor) executeBlockParallel(ctx context.Context, tx kv.Tx, blockNum 
 					"block", blockNum)
 				lazy = false
 				continue
+			}
+			if herr := hashes.Err(); herr != nil {
+				return herr
 			}
 			if err != nil {
 				return fmt.Errorf("ExecuteBlockParallel: %w", err)

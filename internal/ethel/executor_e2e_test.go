@@ -12,13 +12,16 @@ package ethel
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/golang/snappy"
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	iinternal "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/lib/rlp"
 	_ "github.com/n42blockchain/N42/modules" // register tables
@@ -119,7 +122,7 @@ func TestExecutorRunEmptyChain(t *testing.T) {
 }
 
 // TestExecutorReadHeaderAndBody exercises readHeader/readBody and
-// makeBlockHashFunc directly against the synthetic freezer, including
+// the BLOCKHASH source directly against the synthetic freezer, including
 // the out-of-range BLOCKHASH path (n >= ref returns zero hash) and the
 // cross-block BLOCKHASH lookup (reads block 0's header via the freezer
 // fallback, not the cache).
@@ -145,7 +148,8 @@ func TestExecutorReadHeaderAndBody(t *testing.T) {
 	h1, err := executor.readHeader(1)
 	require.NoError(t, err)
 
-	blockHashFn := executor.makeBlockHashFunc(h1)
+	hashes := executor.blockHashes(h1)
+	blockHashFn := hashes.Get
 	// n >= ref.Number returns the zero hash (no self/future block hash).
 	require.Equal(t, types.Hash{}, blockHashFn(1))
 	require.Equal(t, types.Hash{}, blockHashFn(2))
@@ -153,7 +157,19 @@ func TestExecutorReadHeaderAndBody(t *testing.T) {
 	// caches it.
 	require.Equal(t, h0.Hash(), blockHashFn(0))
 	_, cached := executor.headerCache[0]
-	require.True(t, cached, "makeBlockHashFunc must cache the header it read")
+	require.True(t, cached, "the header read must be cached")
+	require.NoError(t, hashes.Err())
+
+	// A header that the freezer does not have is an error, not a zero hash;
+	// the workers of a parallel block share the source.
+	beyond := executor.blockHashes(&block.Header{Number: uint256.NewInt(5)})
+	var wg sync.WaitGroup
+	for n := uint64(0); n < 8; n++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); beyond.Get(n % 5) }()
+	}
+	wg.Wait()
+	require.ErrorIs(t, beyond.Err(), iinternal.ErrAncestorHashUnknown)
 }
 
 // TestExecutorLoadSendersNoSource confirms loadSenders returns nil (not

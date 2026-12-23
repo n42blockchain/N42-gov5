@@ -28,12 +28,14 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	iinternal "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/rlp"
@@ -909,7 +911,12 @@ func (e *Executor) processBlock(header *block.Header, body *GethBodyResult, ibs 
 	for _, u := range body.Uncles {
 		uncles = append(uncles, u)
 	}
-	return ProcessBlock(e.chainCfg, e.engine, header, body.Transactions, uncles, body.Withdrawals, ibs, e.makeBlockHashFunc(header), senders, writer)
+	hashes := e.blockHashes(header)
+	result, err := ProcessBlock(e.chainCfg, e.engine, header, body.Transactions, uncles, body.Withdrawals, ibs, hashes.Get, senders, writer)
+	if herr := hashes.Err(); herr != nil {
+		return nil, herr // whatever came out was computed with a zero hash
+	}
+	return result, err
 }
 
 // readHeader reads a header from compact reader or Geth freezer.
@@ -954,24 +961,48 @@ func (e *Executor) readBody(blockNum uint64) (*GethBodyResult, error) {
 	return DecodeGethBody(data)
 }
 
-// makeBlockHashFunc creates a BLOCKHASH function using the header cache.
-func (e *Executor) makeBlockHashFunc(ref *block.Header) func(n uint64) types.Hash {
-	return func(n uint64) types.Hash {
-		refNum := ref.Number.Uint64()
-		if n >= refNum {
-			return types.Hash{}
-		}
-		if h, ok := e.headerCache[n]; ok {
-			return h.Hash()
-		}
-		// Read from freezer if not cached.
-		h, err := e.readHeader(n)
-		if err != nil {
-			return types.Hash{}
-		}
-		e.cacheHeader(n, h)
-		return h.Hash()
+// executorHashes answers BLOCKHASH from the header cache and the freezer. The
+// workers of a parallel block share it.
+type executorHashes struct {
+	e   *Executor
+	ref uint64
+
+	mu  sync.Mutex
+	err error
+}
+
+func (e *Executor) blockHashes(ref *block.Header) *executorHashes {
+	return &executorHashes{e: e, ref: ref.Number.Uint64()}
+}
+
+// Err returns the first hash that could not be read, wrapped in
+// ErrAncestorHashUnknown, or nil.
+func (h *executorHashes) Err() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.err
+}
+
+// Get returns the hash of block n: zero for a block that is no ancestor, and
+// zero with Err set when the header cannot be read.
+func (h *executorHashes) Get(n uint64) types.Hash {
+	if n >= h.ref {
+		return types.Hash{}
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if hdr, ok := h.e.headerCache[n]; ok {
+		return hdr.Hash()
+	}
+	hdr, err := h.e.readHeader(n)
+	if err != nil {
+		if h.err == nil {
+			h.err = fmt.Errorf("%w: block %d: BLOCKHASH(%d): %v", iinternal.ErrAncestorHashUnknown, h.ref, n, err)
+		}
+		return types.Hash{}
+	}
+	h.e.cacheHeader(n, hdr)
+	return hdr.Hash()
 }
 
 // padSendersTable pads the senders table for blocks 0..startBlock-1
