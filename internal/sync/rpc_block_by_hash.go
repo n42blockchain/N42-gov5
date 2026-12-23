@@ -188,6 +188,14 @@ func (s *Service) BlockApplied(hash types.Hash, number uint64) bool {
 	return s.blockApplied(hash, number)
 }
 
+// notifyAppliedReplay reports the last block a chain-align replay applied when
+// it stopped short of its target.
+func (s *Service) notifyAppliedReplay(blk block.IBlock) {
+	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
+	}
+}
+
 // alignAndImport imports a consensus-requested block, aligning the applied
 // branch SYNCHRONOUSLY along its parent chain in one pass: walk back through
 // locally stored ancestors until one imports (its parent is applied — the
@@ -243,6 +251,9 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 	}
 	for i := len(pending) - 1; i >= 0; i-- {
 		if _, err := s.insertAuthorized([]block.IBlock{pending[i]}); err != nil {
+			// The replay ends on the block before: the engine must know it
+			// as written, or it votes on no child of it.
+			s.notifyAppliedReplay(cur)
 			if errors.Is(err, consensus.ErrExecutionInvalid) {
 				s.setBadBlock(s.ctx, pending[i].Hash())
 			}
@@ -251,6 +262,9 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 				"hash", pending[i].Hash().Hex()[:12], "err", err)
 			return
 		}
+		if s.blockApplied(pending[i].Hash(), pending[i].Number64().Uint64()) {
+			cur = pending[i]
+		}
 	}
 	// The replay may have future-queued (rather than executed) the target —
 	// e.g. its branch is inexecutable on this node's state. No evidence, no
@@ -258,6 +272,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 	if !s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		log.Debug("fetch-on-miss: chain-align left the block unapplied; not notifying",
 			"number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12])
+		s.notifyAppliedReplay(cur)
 		return
 	}
 	log.Info("fetch-on-miss: aligned and imported", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "walkback", len(pending))

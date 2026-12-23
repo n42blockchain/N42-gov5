@@ -24,6 +24,7 @@ type refusingChain struct {
 	err    error
 	has    types.Hash // the chain claims to hold this block
 	pushed []types.Hash
+	noPush error // the push fails
 }
 
 func (c *refusingChain) HasBlock(hash types.Hash, number uint64) bool {
@@ -38,6 +39,9 @@ func (c *refusingChain) WriteBlockWithState(blk block.IBlock, receipts []*block.
 }
 
 func (c *refusingChain) SealedBlock(blk block.IBlock) error {
+	if c.noPush != nil {
+		return c.noPush
+	}
 	c.pushed = append(c.pushed, blk.Hash())
 	return nil
 }
@@ -319,5 +323,32 @@ func TestStoredBlockIsTheCandidateAgain(t *testing.T) {
 	}
 	if got := w.firstSealedOnParent(kept.ParentHash()); got == nil || got.Hash() != kept.Hash() {
 		t.Fatal("the stored block is not the parent's candidate")
+	}
+}
+
+// persistedEngine records the blocks reported as written.
+type persistedEngine struct {
+	*am38GateEngine
+	persisted []types.Hash
+}
+
+func (e *persistedEngine) NotifyBlockPersisted(hash, _, _ types.Hash) {
+	e.persisted = append(e.persisted, hash)
+}
+
+// TestOwnBlockWhosePushFailsIsReportedAsWritten: the block is not proposed, but
+// it is the applied head here, and the engine has to know it.
+func TestOwnBlockWhosePushFailsIsReportedAsWritten(t *testing.T) {
+	w, gate, kept, fresh := am38TwoSiblings(t)
+	w.mu.Lock()
+	delete(w.sealedOnParent, kept.ParentHash())
+	w.mu.Unlock()
+	eng := &persistedEngine{am38GateEngine: gate}
+	w.engine = eng
+	w.chain = &refusingChain{IBlockChain: w.chain, noPush: errors.New("no peers")}
+
+	w.handleSealed(fresh)
+	if len(eng.persisted) != 1 || eng.persisted[0] != fresh.Hash() || len(gate.proposed) != 0 {
+		t.Fatalf("persisted %x, proposed %x, want only %x written", eng.persisted, gate.proposed, fresh.Hash())
 	}
 }

@@ -77,6 +77,8 @@ type harnessChain struct {
 	// below the applied head, as when the canonical row waits for the
 	// CommitQC carried by a later, still unanchored block.
 	canonLag int
+	// refuse is a block that does not execute.
+	refuse comtypes.Hash
 }
 
 func newHarnessChain(history ...block.IBlock) *harnessChain {
@@ -157,6 +159,9 @@ func (c *harnessChain) insert(blocks []block.IBlock, authorized bool) (int, erro
 	for i, b := range blocks {
 		if c.appliedLocked(b.Hash()) {
 			continue // already applied: a known-block skip
+		}
+		if b.Hash() == c.refuse {
+			return i, fmt.Errorf("does not execute")
 		}
 		if b.ParentHash() == c.head.Hash() {
 			c.known[b.Hash()] = b

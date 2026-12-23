@@ -1188,6 +1188,10 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 		tPush = time.Now()
 		if err = w.chain.SealedBlock(blk); err != nil {
 			log.Error("Failed Broadcast block to p2p network", "err", err)
+			// Not proposed, but written: it is the applied head here.
+			if bpn, ok := w.engine.(blockPersistenceNotifier); ok {
+				bpn.NotifyBlockPersisted(blk.Hash(), blk.TxHash(), blk.ParentHash())
+			}
 			return true
 		}
 		dPush = time.Since(tPush)
