@@ -188,6 +188,16 @@ func newRPCTransactionFromBlockIndex(b block.IBlock, index uint64, cfg *params.C
 	return newRPCTransaction(txs[index], blockHash, uint256ToUint64OrZero(b.Number64()), index, baseFee)
 }
 
+// rpcUncleHash returns the uncles hash RPC shows: on HotStuff chains the header's
+// own, which the block hash is made with, elsewhere that of the empty list. On APoS
+// that can differ from the header's; it is kept because it was always shown.
+func rpcUncleHash(header *block.Header, cfg *params.ChainConfig) types.Hash {
+	if cfg != nil && cfg.Consensus == params.HotStuffConsensus {
+		return header.UncleHash
+	}
+	return hash.EmptyUncleHash
+}
+
 // RPCMarshalHeader converts the given header to the RPC output .
 func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]interface{} {
 	header, ok := head.(*block.Header)
@@ -202,7 +212,7 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 		"parentHash":       avmtypes.FromastHash(header.ParentHash),
 		"nonce":            header.Nonce,
 		"mixHash":          avmtypes.FromastHash(header.MixDigest),
-		"sha3Uncles":       avmtypes.FromastHash(hash.EmptyUncleHash),
+		"sha3Uncles":       avmtypes.FromastHash(rpcUncleHash(header, cfg)),
 		"miner":            avmtypes.FromastAddress(&header.Coinbase),
 		"difficulty":       (*hexutil.Big)(uint256ToBigOrZero(header.Difficulty)),
 		"extraData":        hexutil.Bytes(header.Extra),

@@ -109,6 +109,22 @@ func TestRPCMarshalHeaderUsesAddressableNativeHashForN42Consensus(t *testing.T) 
 	}
 }
 
+// HotStuff chains show the uncles hash as it stands in the header, others that of
+// the empty list.
+func TestRPCMarshalHeaderUncleHash(t *testing.T) {
+	for _, own := range []types.Hash{{}, hash.EmptyUncleHash, typesHashFromByte(0x06)} {
+		header := &block.Header{Difficulty: uint256.NewInt(0), Number: uint256.NewInt(7), UncleHash: own}
+		for _, c := range []struct {
+			cfg  *params.ChainConfig
+			want types.Hash
+		}{{&params.ChainConfig{Consensus: params.HotStuffConsensus}, own}, {&params.ChainConfig{Consensus: params.AposConsensu}, hash.EmptyUncleHash}, {&params.ChainConfig{}, hash.EmptyUncleHash}} {
+			if got := RPCMarshalHeader(header, c.cfg)["sha3Uncles"]; got != avmutil.Hash(c.want) {
+				t.Errorf("consensus %q, header %x: got %v", c.cfg.Consensus, own, got)
+			}
+		}
+	}
+}
+
 func TestRPCMarshalHeaderOmitsPostForkFieldsBeforeShanghai(t *testing.T) {
 	t.Parallel()
 
