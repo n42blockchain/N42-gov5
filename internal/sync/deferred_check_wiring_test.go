@@ -181,3 +181,21 @@ func TestDeferredCheckBeforeTheForkIsSilent(t *testing.T) {
 		t.Fatalf("pre-fork block produced notifications: checked=%d rejected=%d", notifier.checkedCount(), notifier.rejected)
 	}
 }
+
+// The same when the sync importer takes the height over before the retry.
+func TestDeferredCheckForgetsARetryLeftToTheSync(t *testing.T) {
+	parent := types.Hash{0xA6}
+	chain := &deferredTestChain{results: []deferredResult{{checked: true, retry: true, err: errors.New("not yet")}}}
+	svc := newDeferredWiringService(chain, &recordingNotifier{})
+	defer setPipelineForTest(true)()
+	blk := testBlock(16, parent)
+	svc.deferredCheck(blk)
+	if len(svc.deferredAttempts) != 1 {
+		t.Fatal("the retry is not counted")
+	}
+	forceRange(svc, 100)
+	svc.deferredCheck(blk)
+	if n := len(svc.deferredAttempts); n != 0 {
+		t.Fatalf("%d counts left", n)
+	}
+}

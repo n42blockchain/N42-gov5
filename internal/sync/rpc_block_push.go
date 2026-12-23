@@ -164,6 +164,12 @@ func (s *Service) handlePushedBlock(blk *block.Block, concurrent bool) {
 	s.retryDeferredChildren(blk.Hash())
 }
 
+func (s *Service) forgetDeferredAttempts(hash types.Hash) {
+	s.deferredMu.Lock()
+	delete(s.deferredAttempts, hash)
+	s.deferredMu.Unlock()
+}
+
 // deferredCheck runs the deferred-execution vote check on an arrived block
 // and tells the consensus layer when it passes; a block whose parent is not
 // applied yet is kept and checked again when the parent lands.
@@ -176,6 +182,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 		// S5 Range: a passing check could unlock a vote on a height this
 		// node has not imported; the sync importer owns it.
 		s.noteLiveSkip("deferred_check", blk.Number64().Uint64(), blk.Hash())
+		s.forgetDeferredAttempts(blk.Hash())
 		return
 	}
 	// S39 (docs/QS_BLOCK_TIME_BUDGET.md 6dr/6ds): brackets CheckDeferredBlock's
@@ -194,9 +201,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 		}
 	}
 	if !checked || err == nil || !retry { // it does not come back by the timer
-		s.deferredMu.Lock()
-		delete(s.deferredAttempts, blk.Hash())
-		s.deferredMu.Unlock()
+		s.forgetDeferredAttempts(blk.Hash())
 	}
 	if !checked {
 		return
