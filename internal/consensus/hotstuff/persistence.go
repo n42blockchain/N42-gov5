@@ -150,8 +150,8 @@ type ConsensusState struct {
 	UnverifiedCommitView ViewNumber
 	UnverifiedCommitHash types.Hash
 	// FailedCommit* (kind 3) names a LastCommittedQC of this record that was
-	// CHECKED against its exact set and FAILED (AM48 1.5b, gov5 precondition:
-	// no C refusal). The QC stays in the record (the merge never lowers it)
+	// CHECKED against its exact set and FAILED (AM48 1.5b: the
+	// start goes on without it). The QC stays in the record (the merge never lowers it)
 	// but is never installed in the round state again, at any restart and
 	// whatever the view (review F3). Not an AM50 "unverified" mark: the
 	// profile-1 mark guard does not count it.

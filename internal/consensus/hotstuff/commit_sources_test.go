@@ -357,10 +357,9 @@ func TestThreeOfSevenWithoutASourceGoOn(t *testing.T) {
 	}
 }
 
-// Members 2 to 6 committed block 20, 5 and 6 are faulty. Member 2 lost its other
-// sources and gets the old CommitQC of 19. The faulty ones propose a block beside
-// 20. With the lock kept member 2 refuses it, and it has 4 of the 5 votes. With the
-// lock lowered to the old commit it would have all 5: a second commit at a height.
+// An old CommitQC ends the wait of member 2 and does not lower its lock: it goes on
+// refusing a block beside the lock's block. The second case is the check that the
+// lock decides here.
 func TestTheLockStaysAboveAnOldCommitQC(t *testing.T) {
 	for _, lowered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lowered=%v", lowered), func(t *testing.T) {

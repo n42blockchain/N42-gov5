@@ -34,10 +34,9 @@
 //     marker refuses the next start, an ERROR is logged;
 //   - C cannot be checked: AM50 7a. C does not set the view and is marked
 //     like L;
-//   - C checked and FAILS: gov5's precondition for the 1.5b C refusal is
-//     still OPEN (pin fixture TestAM48PinFixtureLoad covers C.view <= V
-//     only), so C does not set the view and the start goes on with an
-//     ERROR; C is kept out of production.
+//   - C checked and FAILS: 1.5b allows a refused start or a start without C.
+//     Here the start goes on with an ERROR: C does not set the view, is not
+//     installed and is kept out of production, and every vote watermark holds.
 //
 // Profile 1 never takes the AM50 path (fixed membership: every lookup is
 // exact). A profile-1 node that restores any mark refuses to start.
@@ -66,7 +65,7 @@ var (
 	// metricAM48Repaired counts restarts whose view a verified L or C set.
 	metricAM48Repaired = prometheus.GetOrCreateCounter("hotstuff_am48_restart_repairs_total", false)
 	// metricAM48CommitFallback counts a C above the view that failed its
-	// check and fell back to the persisted view (precondition open).
+	// check and fell back to the persisted view (1.5b).
 	metricAM48CommitFallback = prometheus.GetOrCreateCounter("hotstuff_am48_committed_qc_fallback_total", false)
 	// metricFailedCommitReplaced counts failed committed QCs replaced in the
 	// record merge by a different certificate at the same view (review R3-2).
@@ -101,8 +100,8 @@ var (
 
 // restoreMark is an AM50 "unverified at restore" mark: the view and block
 // hash of the QC it names. failed (committed QC only) marks a C that was
-// checked against its exact set and failed while gov5's C refusal is off:
-// it is never re-checked and never persisted.
+// checked against its exact set and failed: it is never re-checked and never
+// persisted.
 type restoreMark struct {
 	view   ViewNumber
 	hash   types.Hash
@@ -279,16 +278,14 @@ func (e *ConsensusEngine) planRestartLocked(st *ConsensusState) (restartPlan, er
 				"committedView", committed.View, "block", committed.BlockHash, "persistedView", v,
 				"persistedMark", commitMarked, "reason", "am50-set-not-exact")
 		} else if err := e.verifyRestoreCommittedQCLocked(committed, vs); err != nil {
-			// AM48 1.5b, gov5 precondition: no refusal for C until a
-			// pin-written C.view > V case re-verifies (still OPEN). Fall
-			// back to the persisted view for this term. The failed C is
-			// not installed (recoverState, review F3).
+			// AM48 1.5b: the start goes on without C, on the persisted view
+			// for this term. The failed C is not installed (recoverState,
+			// review F3).
 			plan.commitMark = markOf(committed)
 			plan.commitMark.failed = true
 			metricAM48CommitFallback.Inc()
-			log.Error("hotstuff: AM48 1.5b committed QC above the view FAILS its check; the C refusal is not "+
-				"shipped (precondition open): falling back to the persisted view for this term, C is kept "+
-				"out of production", "committedView", committed.View, "block", committed.BlockHash,
+			log.Error("hotstuff: AM48 1.5b committed QC above the view FAILS its check: starting without it on "+
+				"the persisted view for this term, C is kept out of production", "committedView", committed.View, "block", committed.BlockHash,
 				"persistedView", v, "err", err)
 		} else {
 			verifiedC = true
@@ -468,8 +465,7 @@ func (e *ConsensusEngine) recheckRestoreMarksLocked() {
 		case !e.commitMark.failed:
 			if vs, exact := e.exactSetForViewLocked(committed.View); exact {
 				if err := e.verifyRestoreCommittedQCLocked(committed, vs); err != nil {
-					// No C refusal in gov5 (1.5b precondition open), no
-					// stop: the failed C is uninstalled (review F3), so it
+					// No refusal and no stop for C (1.5b): the failed C is uninstalled (review F3), so it
 					// is never a header QC, a persisted lock, or a floor a
 					// valid later commit QC cannot pass.
 					e.failedCommit = e.commitMark
