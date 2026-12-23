@@ -42,7 +42,7 @@ type jcRecorder struct {
 func (r *jcRecorder) JournalVote(st *ConsensusState) error {
 	enter := r.rule.Enter(ViewReportKindQCVote, max(st.LockedQC.View, st.LastCommittedQC.View))
 	if st.EntryTC != nil {
-		enter = max(enter, r.rule.Enter(ViewReportKindTC, st.EntryTC.View))
+		enter = max(enter, r.rule.EnterTC(st.EntryTC.View, st.EntryTC.HighQC.View))
 	}
 	if st.EntryJC != nil {
 		enter = max(enter, r.rule.Enter(ViewReportKindJC, st.EntryJC.View()))

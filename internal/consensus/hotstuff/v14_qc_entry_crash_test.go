@@ -25,7 +25,7 @@ import (
 func journalEnterAndSigned(st *ConsensusState, rule EnterRule) (e, s ViewNumber) {
 	e = max(rule.Enter(ViewReportKindQCVote, st.LockedQC.View), rule.Enter(ViewReportKindQCVote, st.LastCommittedQC.View))
 	if st.EntryTC != nil {
-		e = max(e, rule.Enter(ViewReportKindTC, st.EntryTC.View))
+		e = max(e, rule.EnterTC(st.EntryTC.View, st.EntryTC.HighQC.View))
 	}
 	if st.EntryJC != nil {
 		e = max(e, rule.Enter(ViewReportKindJC, st.EntryJC.View()))
