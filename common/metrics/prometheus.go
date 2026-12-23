@@ -92,16 +92,31 @@ func Handler(reg Registry) http.Handler {
 
 		metrics2.WritePrometheus(w, false)
 
+		// The metrics that packages register with promauto are in the client
+		// library's default registry, not in this repository's sets.
+		gatherers := []prometheus.Gatherer{prometheus.DefaultGatherer}
 		if defaultSetRegisterErr == nil && defaultSetGatherer != nil {
-			contentType := expfmt.Negotiate(r.Header)
-			enc := expfmt.NewEncoder(w, contentType)
-			mf, err := defaultSetGatherer.Gather()
-			if err == nil {
-				for _, m := range mf {
-					if err := enc.Encode(m); err != nil {
-						log.Warn("Failed to encode Prometheus default metric", "err", err)
-						break
-					}
+			gatherers = append(gatherers, defaultSetGatherer)
+		}
+		enc := expfmt.NewEncoder(w, expfmt.NewFormat(expfmt.TypeTextPlain))
+		// A name that is served twice makes a scraper refuse the whole page: the
+		// first source that has it wins.
+		served := make(map[string]struct{})
+	gather:
+		for _, g := range gatherers {
+			// Gather returns what it could collect beside its error.
+			mf, err := g.Gather()
+			if err != nil {
+				log.Warn("Some Prometheus metrics were not collected", "err", err)
+			}
+			for _, m := range mf {
+				if _, dup := served[m.GetName()]; dup {
+					continue
+				}
+				served[m.GetName()] = struct{}{}
+				if err := enc.Encode(m); err != nil {
+					log.Warn("Failed to encode Prometheus default metric", "err", err)
+					break gather
 				}
 			}
 		}
@@ -117,6 +132,9 @@ func Handler(reg Registry) http.Handler {
 			i := reg.Get(name)
 
 			typeName = stripLabels(name)
+			if _, dup := served[typeName]; dup {
+				continue
+			}
 
 			switch m := i.(type) {
 			case *metrics2.Counter:
