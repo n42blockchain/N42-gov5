@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/vm/evmtypes"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -208,6 +210,40 @@ func (b *BlockHashes) fail(n uint64, why string) types.Hash {
 		b.err = fmt.Errorf("%w: BLOCKHASH(%d): %s", ErrAncestorHashUnknown, n, why)
 	}
 	return types.Hash{}
+}
+
+// ancestorHashReports holds the last report of each step.
+var ancestorHashReports struct {
+	sync.Mutex
+	last map[string]ancestorHashReport
+}
+
+type ancestorHashReport struct {
+	what string
+	at   time.Time
+}
+
+// ReportAncestorHashUnknown logs that step (import, build) stopped on err, an
+// ErrAncestorHashUnknown, which names the block, the missing height and the
+// start of its hash. A block is tried again and again, so the same error is
+// logged once a minute; the result says whether it was logged.
+func ReportAncestorHashUnknown(step string, err error) bool {
+	r, now := &ancestorHashReports, time.Now()
+	r.Lock()
+	last := r.last[step]
+	if last.what == err.Error() && now.Sub(last.at) < time.Minute {
+		r.Unlock()
+		return false
+	}
+	if r.last == nil {
+		r.last = map[string]ancestorHashReport{}
+	}
+	r.last[step] = ancestorHashReport{err.Error(), now}
+	r.Unlock()
+	log.Error("this node cannot read an ancestor's header and cannot execute the block",
+		"step", step, "err", err,
+		"wayOut", "no verdict on the block; if this repeats after a restart, the header is lost: rebuild the data directory from a bundle or a healthy copy (keep the vote store and the key)")
+	return true
 }
 
 // GetHashFn is NewBlockHashes(ref, getHeader).Get, for callers that cannot act

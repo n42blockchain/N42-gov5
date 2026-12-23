@@ -2999,6 +2999,7 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 	if herr := blockHashes.Err(); herr != nil {
 		// The block ran on a zero where an ancestor's hash belongs. Neither
 		// its result nor its failure says anything about the block.
+		ReportAncestorHashUnknown("import", fmt.Errorf("block %d: %w", concreteHeader.Number.Uint64(), herr))
 		return res, fmt.Errorf("%w: block %d: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), herr)
 	}
 	if err != nil {
