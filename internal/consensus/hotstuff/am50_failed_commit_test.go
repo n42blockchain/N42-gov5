@@ -2,7 +2,7 @@
 // This file is part of the N42 library.
 //
 // Review F3: a committed QC C checked against its exact set that FAILS
-// falls back to V (AM48 1.5b, gov5 precondition) and is never installed:
+// falls back to V (AM48 1.5b) and is never installed:
 // not at the first restart, not at a later one once the view has passed
 // it, not as a profile-1 persisted lock, and it never keeps a valid later
 // commit QC from being installed.

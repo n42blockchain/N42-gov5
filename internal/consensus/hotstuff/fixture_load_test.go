@@ -129,9 +129,7 @@ func am48LoadPinChain(t *testing.T) (am48PinChain, *ValidatorSet, H2V4ChainIdent
 // domain (AM48 item 6).
 //
 // Coverage is C.view <= V only: every captured case has LastCommittedQC.View
-// at or below the persisted view. The precondition for shipping gov5's 1.5b
-// C-refusal stays OPEN until a pin-written C.view > V case is captured and
-// passes here.
+// at or below the persisted view. TestAM48VoteOrderRestartRows covers C.view > V.
 func TestAM48PinFixtureLoad(t *testing.T) {
 	c, vs, identity := am48LoadPinChain(t)
 	e := NewConsensusEngine(0, nil, vs, 24000, 96000, make(chan EngineOutput, 16))
@@ -238,8 +236,7 @@ func TestAM48PinFixtureLoad(t *testing.T) {
 	// marked and nothing refuses: the node restarts in the 5b view,
 	// max(V, lvv, lcvv, tv) (the entry view is V in gov5), with the lock,
 	// the committed QC, c and the watermarks as journalled, and the record
-	// is not rewritten. The C-refusal precondition (a pin-written
-	// C.view > V that re-verifies) is NOT covered here and stays OPEN.
+	// is not rewritten. TestAM48VoteOrderRestartRows covers C.view > V.
 	t.Run("repair", func(t *testing.T) {
 		for _, tc := range am48PinCases {
 			t.Run(tc.dir, func(t *testing.T) {

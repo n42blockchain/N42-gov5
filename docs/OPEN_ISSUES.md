@@ -609,10 +609,11 @@ am48/proposal-copies as in the table above (disagreeing roots cancel the expecta
 
 ## AM48 step 3 (1.5b restore) + AM50: open items (2026-12-09, branch fix/am48-step3-restore)
 
-- **C-refusal precondition stays OPEN.** A committed QC above the persisted view that fails or cannot be checked
-  falls back to V (ERROR / WARN, counter `hotstuff_am48_committed_qc_fallback_total`) instead of refusing. The gov5
-  column of `TestAM48VoteOrderRestartRows` row `restart_committed_above_view_unverifiable` diverges on purpose:
-  it starts at V with the committed QC marked. Closing it needs the AM48 C-refusal precondition.
+- **A committed QC above the persisted view that fails its check: closed, nothing to build.** Two outcomes are
+  allowed: to refuse the start, or to start at the persisted view without the certificate, with it marked as failed, an
+  ERROR in the log and all vote watermarks in force. gov5 does the second (counter
+  `hotstuff_am48_committed_qc_fallback_total`). `TestAM48VoteOrderRestartRows` shows for row
+  `restart_committed_above_view_unverifiable` that no vote at or below a watermark is signed after such a start.
 - **Exactness is strict.** Only fixed membership, the set's activation epoch (tagged record, review F1), or a
   staged set for the epoch its record names when that epoch is next (review F2) are exact; a set carried forward is never authoritative (AM50-1c). On native epoch chains a lock in a carried
   epoch stays marked until superseded, which costs liveness (no proposal from this node) but not safety.

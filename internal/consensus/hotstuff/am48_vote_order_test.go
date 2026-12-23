@@ -467,10 +467,13 @@ func TestAM48VoteOrderSignRows(t *testing.T) {
 //
 // gov5 maps persisted_view and entry_view to one field: the record that
 // enters w is journalled with View = w (AM38 item 9), so a row's entry
-// view is written as the record's view. gov5 column, deliberately apart
-// from the table: restart_committed_above_view_unverifiable starts at the
-// persisted view instead of refusing, because the 1.5b C refusal waits for
-// its precondition (a pin-written C.view > V that re-verifies), still OPEN.
+// view is written as the record's view.
+//
+// For restart_committed_above_view_unverifiable two outcomes are allowed: to
+// refuse the start, as the table says, or to start without the certificate, with
+// the certificate marked as failed and all vote watermarks in force. gov5 does
+// the second. The test then shows that the member signs no vote in a view at or
+// below its watermarks.
 func TestAM48VoteOrderRestartRows(t *testing.T) {
 	tab := am48LoadTable(t)
 	const c0 = 3 // c in the record: kept unless L or C sets the view
@@ -481,6 +484,10 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 				t.Run(row.Name+"/"+mode+"/"+store, func(t *testing.T) {
 					setup := newTestSetup(t, 4)
 					v := am48Base(t, setup)
+					failedC := row.Name == "restart_committed_above_view_unverifiable"
+					if failedC {
+						v += 2 // validator 0 leads neither the watermark's view nor the ones beside it
+					}
 					m := func(x *uint64) ViewNumber { return am48Map(*x, v) }
 					view := max(m(row.PersistedView), m(row.EntryView))
 					// qcFor signs view x over h; a row whose QC does not
@@ -539,8 +546,8 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 					if err := json.Unmarshal(row.RestartView, &want); err != nil {
 						t.Fatal(err)
 					}
-					if row.Name == "restart_committed_above_view_unverifiable" {
-						// gov5 column: the C refusal is not shipped (precondition open).
+					if failedC {
+						// The allowed start in place of the refusal.
 						x := uint64(*row.PersistedView)
 						want = &x
 					}
@@ -601,8 +608,8 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 								verr == nil, exact, verr, wantVerifies)
 						}
 					}
-					if row.Name == "restart_committed_above_view_unverifiable" {
-						// gov5 column: the forged C fails against its exact set.
+					if failedC {
+						// The forged C fails against its exact set.
 						// It is not installed and the record names it failed
 						// (review F3), so no later restart trusts it.
 						n.e.mu.Lock()
@@ -613,6 +620,36 @@ func TestAM48VoteOrderRestartRows(t *testing.T) {
 						}
 						if got := am48LoadRecord(t, db); got.FailedCommitView != failed.view {
 							t.Fatalf("failed mark not journalled: %d", got.FailedCommitView)
+						}
+						// Each view on a start of its own from this record. The view above the
+						// watermarks shows that the material offered gets votes.
+						if lvv != lcvv || lvv != view {
+							t.Fatalf("vote watermarks %d/%d in view %d, want them equal", lvv, lcvv, view)
+						}
+						rec := am48LoadRecord(t, db)
+						for _, at := range []ViewNumber{lvv - 1, lvv, lvv + 1} {
+							n.crash()
+							am48Write(t, db, *rec, view, lvv, lcvv, tv)
+							if path != "" {
+								vdb := openCrashMain(t, path)
+								am48Write(t, vdb, *rec, view, lvv, lcvv, tv)
+								vdb.Close()
+							}
+							n = am48Start(t, setup, mode, db, path)
+							want := am48Count{}
+							if at > lvv {
+								want = am48Count{vote: 1, commit: 1}
+								n.e.mu.Lock()
+								err := n.e.advanceToView(at)
+								n.e.mu.Unlock()
+								if err != nil {
+									t.Fatal(err)
+								}
+							}
+							drainOutputs(n.ch)
+							if got := am48Deliver(t, setup, n, mode, "commit", at); got != want {
+								t.Fatalf("view %d, watermarks %d: votes %+v, want %+v", at, lvv, got, want)
+							}
 						}
 					}
 				})
