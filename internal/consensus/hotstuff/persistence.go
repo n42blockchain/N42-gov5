@@ -497,11 +497,12 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 		merged.VoteFloor = 0
 	}
 	// V14-1: the entry certificates are never lowered either. Each kind is
-	// kept at its highest view, which is also its highest enter(): a TC of
-	// t enters VAT(t), non-decreasing in t, and a JC min(view_i). So the
-	// record always holds the maximal-enter() certificate among the lock,
-	// the TC and the JC (tenure amendment), and a later QC of a lower
-	// enter() never displaces a TC entry.
+	// kept at its highest view: VAT(t) is non-decreasing in t, and a JC
+	// enters min(view_i). A TC's HighQC counts for its enter() too (ruling
+	// 57) and can be higher in the TC of the lower view. Where it won the
+	// entry, it is the EntryQC of the record (AM48 1.3). Where it was of the
+	// view the member was in, it was raised in place, and the recorded view
+	// covers it. A later QC of a lower enter() never displaces a TC entry.
 	if prev.EntryTC != nil && (merged.EntryTC == nil || prev.EntryTC.View > merged.EntryTC.View) {
 		merged.EntryTC = prev.EntryTC
 	}

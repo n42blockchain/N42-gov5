@@ -136,7 +136,7 @@ func (e *ConsensusEngine) withheldEnterLocked(rule EnterRule) (enter ViewNumber)
 		enter = rule.Enter(ViewReportKindQCVote, qc.View)
 	}
 	if tc := e.withheldTCLocked(); tc != nil {
-		enter = max(enter, rule.Enter(ViewReportKindTC, tc.View))
+		enter = max(enter, rule.EnterTC(tc.View, tc.HighQC.View))
 	}
 	return enter
 }
@@ -160,6 +160,16 @@ func (e *ConsensusEngine) fetchWithheldBlocksLocked() {
 	}
 }
 
+// leadsPast reports whether a member in view w leaves it on this certificate.
+// enter() > w is not enough for a TC: one with VAT <= w moves no view by
+// itself, and its HighQC of view w is only raised in place (AM48 1.3).
+func (c viewReportCert) leadsPast(rule EnterRule, w ViewNumber) bool {
+	if c.kind == ViewReportKindTC {
+		return rule.VAT(c.view) > w || c.high > w
+	}
+	return c.enter(rule) > w
+}
+
 // answerLateTimeout signs a Timeout for the view w of another member's
 // Timeout, w below this member's own view, while it can show no QC or TC that
 // would bring the other one past w (ruling 52 (e)); a JC does not count, as not
@@ -180,7 +190,12 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 	if last, ok := e.lateAnswered[w]; ok && time.Since(last) < e.pacemaker.baseTimeout {
 		return nil
 	}
-	if _, ok := pickViewCert(e.enterRuleLocked(), e.heldViewReportCertsLocked(false), w); ok || !e.verifyTimeoutSignature(e.p1Set, timeout) {
+	rule := e.enterRuleLocked()
+	c, ok := pickViewCert(rule, e.heldViewReportCertsLocked(false), w)
+	if ok && !c.leadsPast(rule, w) {
+		ok = false
+	}
+	if ok || !e.verifyTimeoutSignature(e.p1Set, timeout) {
 		return nil // it can show one: the other member asks for it (view_cert)
 	}
 	signature, err := e.signLocked(e.timeoutSigningMessage(w))

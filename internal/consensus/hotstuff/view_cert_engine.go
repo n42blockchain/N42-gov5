@@ -8,6 +8,7 @@ package hotstuff
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -55,19 +56,9 @@ func (e *ConsensusEngine) BuildViewCert(view ViewNumber) ([]byte, error) {
 // view: the highest enter(), ties to the QC (betterViewReportCert), and
 // only if it enters above view.
 func pickViewCert(rule EnterRule, held []viewReportCert, view ViewNumber) (viewReportCert, bool) {
-	var (
-		best  viewReportCert
-		found bool
-	)
-	for _, c := range held {
-		if c.kind == ViewReportKindJC {
-			continue
-		}
-		if !found || betterViewReportCert(rule, c, best) {
-			best, found = c, true
-		}
-	}
-	if !found || rule.Enter(best.kind, best.view) <= view {
+	held = slices.DeleteFunc(slices.Clone(held), func(c viewReportCert) bool { return c.kind == ViewReportKindJC })
+	best, ok := maximalViewReportCert(rule, held)
+	if !ok || best.enter(rule) <= view {
 		return viewReportCert{}, false
 	}
 	return best, true

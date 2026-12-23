@@ -34,7 +34,7 @@ func JournalEnter(st *ConsensusState, rule EnterRule) ViewNumber {
 	}
 	e := max(rule.Enter(ViewReportKindQCVote, st.LockedQC.View), rule.Enter(ViewReportKindQCVote, st.LastCommittedQC.View))
 	if st.EntryTC != nil {
-		e = max(e, rule.Enter(ViewReportKindTC, st.EntryTC.View))
+		e = max(e, rule.EnterTC(st.EntryTC.View, st.EntryTC.HighQC.View))
 	}
 	if st.EntryJC != nil {
 		e = max(e, rule.Enter(ViewReportKindJC, st.EntryJC.View()))
@@ -76,7 +76,7 @@ func (e *ConsensusEngine) ViewReportsWithheld() bool {
 	}
 	rule := e.enterRuleLocked()
 	best := e.bestViewReportCertLocked(rule)
-	return rule.Enter(best.kind, best.view) < e.viewReportSignedLocked()
+	return best.enter(rule) < e.viewReportSignedLocked()
 }
 
 // viewReportSignedLocked is the view a reported certificate must reach by
@@ -106,23 +106,34 @@ func (e *ConsensusEngine) startRule(state *ConsensusState) (enter, signed ViewNu
 		return JournalEnter(state, rule), signed // it sends no reports: the log line only
 	}
 	best := e.bestViewReportCertLocked(rule)
-	return rule.Enter(best.kind, best.view), signed
+	return best.enter(rule), signed
 }
 
 // bestViewReportCertLocked is the held certificate with the maximal enter().
 // Every held certificate competes by enter(): a TC that entered a later
 // tenure window beats a QC of a higher view. The held certificates only
-// rise (lock, committed QC, EntryQC, highest TC, JC), so the reported
-// enter() never goes down. A node that holds none reports genesis. Caller
-// must hold e.mu.
+// rise in view (lock, committed QC, EntryQC, highest TC, JC). The HighQC of a
+// TC adopted since the start is behind the lock or the EntryQC as well. That
+// of a restored TC may not be; a later TC can then lower the reported enter(),
+// never below a view this key signed in. A node that holds none reports
+// genesis. Caller must hold e.mu.
 func (e *ConsensusEngine) bestViewReportCertLocked(rule EnterRule) viewReportCert {
-	best, _ := e.viewReportQCLocked(&QuorumCertificate{})
-	for i, c := range e.heldViewReportCertsLocked(true) {
+	best, ok := maximalViewReportCert(rule, e.heldViewReportCertsLocked(true))
+	if !ok {
+		best, _ = e.viewReportQCLocked(&QuorumCertificate{})
+	}
+	return best
+}
+
+// maximalViewReportCert is the best of held (betterViewReportCert), the
+// first one on a full tie, and false when held is empty.
+func maximalViewReportCert(rule EnterRule, held []viewReportCert) (best viewReportCert, ok bool) {
+	for i, c := range held {
 		if i == 0 || betterViewReportCert(rule, c, best) {
 			best = c
 		}
 	}
-	return best
+	return best, len(held) > 0
 }
 
 // viewReportReadyLocked reports whether V14-1 applies to this engine.
@@ -147,7 +158,16 @@ func (e *ConsensusEngine) ViewReportParams() (H2V4ChainIdentity, *ValidatorSet, 
 type viewReportCert struct {
 	kind byte
 	view ViewNumber
+	high ViewNumber // a TC's HighQC view
 	cert []byte
+}
+
+// enter is enter(cert) under rule.
+func (c viewReportCert) enter(rule EnterRule) ViewNumber {
+	if c.kind == ViewReportKindTC {
+		return rule.EnterTC(c.view, c.high)
+	}
+	return rule.Enter(c.kind, c.view)
 }
 
 // viewReportKindRank orders kinds on an enter() and view tie: QC, then TC,
@@ -166,7 +186,7 @@ func viewReportKindRank(kind byte) int {
 // betterViewReportCert reports whether a beats b for the responder: the
 // higher enter(), then the higher view, then QC, TC, JC (tenure amendment).
 func betterViewReportCert(rule EnterRule, a, b viewReportCert) bool {
-	ea, eb := rule.Enter(a.kind, a.view), rule.Enter(b.kind, b.view)
+	ea, eb := a.enter(rule), b.enter(rule)
 	if ea != eb {
 		return ea > eb
 	}
@@ -207,8 +227,9 @@ func (e *ConsensusEngine) viewReportQCLocked(qc *QuorumCertificate) (viewReportC
 }
 
 // viewReportTCLocked is viewReportQCLocked for the highest TC: the TC and
-// its HighQC verify (a genesis HighQC is sent in its canonical form; the TC
-// signature covers only base(4, view)). Caller must hold e.mu.
+// its HighQC, of whatever view (ruling 57), verify (a genesis HighQC is sent
+// in its canonical form; the TC signature covers only base(4, view)). Caller
+// must hold e.mu.
 func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReportCert, bool) {
 	if tc == nil || tc.View == 0 {
 		return viewReportCert{}, false
@@ -217,7 +238,7 @@ func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReport
 	if c.HighQC.View == 0 {
 		c.HighQC = GenesisQC()
 	}
-	if c.HighQC.View >= c.View || e.verifyTCWithSet(&c, e.p1Set) != nil {
+	if e.verifyTCWithSet(&c, e.p1Set) != nil {
 		return viewReportCert{}, false
 	}
 	if c.HighQC.View > 0 && e.verifyQCAnyDomainWithSet(&c.HighQC, e.p1Set) != nil {
@@ -230,7 +251,7 @@ func (e *ConsensusEngine) viewReportTCLocked(tc *TimeoutCertificate) (viewReport
 	if _, err := decodeCanonicalTC(b); err != nil {
 		return viewReportCert{}, false
 	}
-	return viewReportCert{kind: ViewReportKindTC, view: c.View, cert: b}, true
+	return viewReportCert{kind: ViewReportKindTC, view: c.View, high: c.HighQC.View, cert: b}, true
 }
 
 // viewReportJCLocked is the held join certificate as a kind-4 candidate,
@@ -320,7 +341,7 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 	}
 	rule := e.enterRuleLocked()
 	best := e.bestViewReportCertLocked(rule)
-	enter, s := rule.Enter(best.kind, best.view), e.viewReportSignedLocked()
+	enter, s := best.enter(rule), e.viewReportSignedLocked()
 	if enter < s {
 		if enter != e.reportsWithheldLoggedE {
 			e.reportsWithheldLoggedE = enter
@@ -332,7 +353,7 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 		log.Warn("hotstuff: view reports resumed: E>=S", "E", enter, "S", s, "view", e.roundState.CurrentView())
 		e.reportsWithheldBelow, e.reportsWithheldLoggedE = 0, 0
 	}
-	vm := min(e.roundState.CurrentView(), rule.Enter(best.kind, best.view))
+	vm := min(e.roundState.CurrentView(), enter)
 	var zero types.Hash
 	sig, err := e.signLocked(ViewReportPreimage(*e.h2V4Identity, nonce, vm, best.kind, zero, best.cert))
 	if err != nil {
@@ -349,7 +370,8 @@ func (e *ConsensusEngine) BuildViewReport(nonce types.Hash) ([]byte, error) {
 // (verified, AM44 item 2) through the normal certificate paths (AM38 item
 // 1): a QC above the current view is a QC view jump -- lock on it, request
 // sync, move to qc.view + 1; a QC at or below the view only raises the lock;
-// a TC moves the node past tc.view and its HighQC raises the lock; a JC is
+// a TC enters max(VAT(tc.view), high_qc.view + 1) when its VAT is above the
+// current view, else its HighQC is taken as a QC by itself (AM48 1.3); a JC is
 // used for N0 only (v1.4 adds no way to enter a view on a received JC). None of
 // this casts a vote: an abstaining node keeps abstaining until its floor is
 // journalled. Only call with a VerifiedViewReport from VerifyViewReport

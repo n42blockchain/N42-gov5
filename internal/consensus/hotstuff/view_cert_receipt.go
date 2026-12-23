@@ -57,7 +57,10 @@ func viewCertCarrier(kind byte) ConsensusMsgType {
 // view is ignored (ErrViewCertLow, no penalty, nothing verified or kept).
 // Otherwise the certificate is verified and processed as gossip does it;
 // a decode or verification failure is returned for the penalty
-// (ViewCertPenalizes). On success the view has advanced to enter(cert).
+// (ViewCertPenalizes). On success the view has advanced to enter(cert), with
+// one exception: a TC whose VAT is not above the current view moves no view by
+// itself, and its HighQC of just that view is only raised in place (AM48 1.3).
+// Then To == From.
 func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCertReceipt, error) {
 	c, err := DecodeViewCert(body)
 	if err != nil {
@@ -79,7 +82,11 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	} else {
 		r.CertView = qc.View
 	}
-	r.Enter = e.enterRuleLocked().Enter(c.Kind, r.CertView)
+	rule := e.enterRuleLocked()
+	r.Enter = rule.Enter(c.Kind, r.CertView)
+	if tc != nil {
+		r.Enter = rule.EnterTC(tc.View, tc.HighQC.View)
+	}
 	if r.CertView == 0 || !certViewValid(r.CertView) || r.Enter <= asked || r.Enter <= r.From {
 		r.To = r.From
 		return r, fmt.Errorf("%w: kind %d view %d enters %d, asked %d, current %d", ErrViewCertLow, c.Kind, r.CertView, r.Enter, asked, r.From)

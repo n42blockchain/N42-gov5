@@ -415,6 +415,10 @@ func (c *ViewCertClient) send(ctx context.Context, pid peer.ID, view ViewNumber,
 			log.Debug("hotstuff: view_cert reply ignored", "peer", pid, "view", view, "err", err)
 			return
 		}
+		if r.To <= r.From {
+			log.Debug("hotstuff: view_cert reply moved no view", "view", r.From, "peer", pid, "kind", r.Kind, "certView", r.CertView)
+			return
+		}
 		log.Info("hotstuff: view advanced by a view_cert reply", "from", r.From, "to", r.To,
 			"peer", pid, "kind", r.Kind, "certView", r.CertView)
 	})

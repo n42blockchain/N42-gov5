@@ -62,7 +62,8 @@ var viewReportTag = []byte("N42VIEWRPT")
 // EnterRule is the chain's view-entry rule (V14-1 tenure amendment): the
 // view a certificate lets its holder enter. A QC of view c enters c + 1
 // (the genesis QC 1), a TC of view t >= 1 enters VAT(t) =
-// ViewAfterTimeout(t, tenure, epochLength, rotate), a JC enters
+// ViewAfterTimeout(t, tenure, epochLength, rotate) or, when that is higher,
+// the view after its HighQC (ruling 57, EnterTC), a JC enters
 // min(view_i) = JC.view + 1. The zero value is tenure 1 (VAT(t) = t + 1).
 // The engine's rule is the one viewAfterTC uses.
 type EnterRule struct {
@@ -80,7 +81,8 @@ func (r EnterRule) VAT(t ViewNumber) ViewNumber {
 
 // Enter is enter(cert) for a certificate of kind and view (kinds as the
 // view-report cert_kind; for a JC, view is JC.view). It saturates at the
-// last view.
+// last view. For a TC it is the VAT part only: use EnterTC, which counts the
+// HighQC too.
 func (r EnterRule) Enter(kind byte, view ViewNumber) ViewNumber {
 	if kind == ViewReportKindTC {
 		return r.VAT(view)
@@ -89,6 +91,13 @@ func (r EnterRule) Enter(kind byte, view ViewNumber) ViewNumber {
 		return view
 	}
 	return view + 1
+}
+
+// EnterTC is enter() of a TC of view whose HighQC is of view high:
+// max(VAT(view), high + 1) (ruling 57). The two views have no relation: a
+// verified HighQC enters inside a TC what it enters by itself.
+func (r EnterRule) EnterTC(view, high ViewNumber) ViewNumber {
+	return max(r.VAT(view), r.Enter(ViewReportKindQCVote, high))
 }
 
 // The requester's checks. The check also decides peer scoring: a refusal at
@@ -296,9 +305,11 @@ func verifyViewReportQC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 }
 
 // verifyViewReportTC is check 4 for kind 3: the TC aggregate over
-// base(4, tc.view), high_qc.view < tc.view, and the HighQC admissible as an
-// embedded QC (genesis, Vote, or Commit over the zero changes_hash; the
-// carried changes_hash must be zero).
+// base(4, tc.view), tc.view > 0, and the HighQC admissible as an embedded QC
+// (genesis, Vote, or Commit over the zero changes_hash; the carried
+// changes_hash must be zero). The HighQC's view has no relation to tc.view
+// (ruling 57): members that hold the PrepareQC of the view they time out in
+// form a TC whose HighQC is of that view.
 func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, out *VerifiedViewReport) error {
 	tc, err := decodeCanonicalTC(r.Cert)
 	if err != nil {
@@ -311,9 +322,8 @@ func verifyViewReportTC(id H2V4ChainIdentity, vs *ValidatorSet, r *ViewReport, o
 	if err := verifyTCAgainstMessage(tc, vs, H2V4TimeoutSigningMessage(id, tc.View)); err != nil {
 		return fmt.Errorf("%w: %v", ErrViewReportTCAggregate, err)
 	}
-	// A TC of view 0 fails here too: its HighQC cannot be below it.
-	if tc.HighQC.View >= tc.View {
-		return fmt.Errorf("%w: high_qc.view %d >= tc.view %d", ErrViewReportTCHighQC, tc.HighQC.View, tc.View)
+	if tc.View == 0 {
+		return fmt.Errorf("%w: a TC of view 0", ErrViewReportTCHighQC)
 	}
 	if err := verifyViewReportEmbeddedQC(id, vs, &tc.HighQC, r.Changes); err != nil {
 		return fmt.Errorf("%w: %v", ErrViewReportTCHighQC, err)
@@ -375,6 +385,9 @@ func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V
 	// 5. enter(cert) >= v_m (tenure amendment; cert.view + 1 >= v_m at
 	// tenure 1). The reason text follows the n42-rs generator.
 	out.Enter = rule.Enter(r.Kind, out.CertView)
+	if out.TC != nil {
+		out.Enter = rule.EnterTC(out.TC.View, out.TC.HighQC.View)
+	}
 	if out.Enter < r.VM {
 		if out.Enter == out.CertView+1 {
 			return nil, fmt.Errorf("%w: %d + 1 < %d", ErrViewReportBound, out.CertView, r.VM)
