@@ -4,19 +4,10 @@
 package hotstuff
 
 import (
-	"context"
 	"errors"
-	"sync"
 	"testing"
-	"time"
 
-	"github.com/holiman/uint256"
-
-	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/lib/kv"
-	"github.com/n42blockchain/N42/lib/kv/memdb"
-	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // TestEmit_ChannelFullDropsAndReportsError covers emit's full-channel branch,
@@ -155,102 +146,5 @@ func TestJournalCommitVote_NonMemberSkipsJournal(t *testing.T) {
 	e.mu.Unlock()
 	if err != nil {
 		t.Fatalf("non-member journalCommitVote should skip the journal and succeed, got %v", err)
-	}
-}
-
-// hsTDeferExecProducer tracks TriggerBlockProduction calls for
-// deferProduction's immediate-resume branch. TriggerBlockProduction runs on
-// a background goroutine (deferProduction's "go" call), so access is
-// synchronized for -race.
-type hsTDeferExecProducer struct {
-	mu        sync.Mutex
-	triggered []types.Hash
-}
-
-func (p *hsTDeferExecProducer) TriggerBlockProduction(parentHash types.Hash) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.triggered = append(p.triggered, parentHash)
-}
-func (p *hsTDeferExecProducer) CommitToCanonical(types.Hash) error { return nil }
-
-func (p *hsTDeferExecProducer) snapshot() []types.Hash {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]types.Hash(nil), p.triggered...)
-}
-
-type hsTDeferExecFetcher struct{ applied bool }
-
-func (f *hsTDeferExecFetcher) FetchBlockByHash(types.Hash) {}
-func (f *hsTDeferExecFetcher) CatchUp()                    {}
-func (f *hsTDeferExecFetcher) HeightBehind() uint64        { return 0 }
-func (f *hsTDeferExecFetcher) BlockApplied(types.Hash, uint64) bool {
-	return f.applied
-}
-
-// TestDeferProduction_NotAppliedParksOnly covers the park-without-resume
-// branch: the parent is checked but not yet applied.
-func TestDeferProduction_NotAppliedParksOnly(t *testing.T) {
-	db := memdb.NewTestDB(t)
-	header := &block.Header{Number: uint256.NewInt(1), Difficulty: uint256.NewInt(0)}
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		rawdb.WriteHeader(tx, header)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	fetcher := &hsTDeferExecFetcher{applied: false}
-	producer := &hsTDeferExecProducer{}
-	s := &Service{db: db, ctx: context.Background(), blockFetcher: fetcher, blockProducer: producer}
-
-	s.deferProduction(5, header.Hash())
-
-	if len(producer.triggered) != 0 {
-		t.Fatalf("expected no production trigger while the parent is unapplied, got %v", producer.triggered)
-	}
-	s.pendingMu.Lock()
-	parked := s.deferredProduce.parent == header.Hash()
-	s.pendingMu.Unlock()
-	if !parked {
-		t.Fatal("expected the view/parent to remain parked in deferredProduce")
-	}
-}
-
-// TestDeferProduction_AppliedResumesImmediately covers the race-closing
-// immediate-resume branch: the parent is already applied by the time the
-// gate re-checks it.
-func TestDeferProduction_AppliedResumesImmediately(t *testing.T) {
-	db := memdb.NewTestDB(t)
-	header := &block.Header{Number: uint256.NewInt(2), Difficulty: uint256.NewInt(0)}
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		rawdb.WriteHeader(tx, header)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	fetcher := &hsTDeferExecFetcher{applied: true}
-	producer := &hsTDeferExecProducer{}
-	s := &Service{db: db, ctx: context.Background(), blockFetcher: fetcher, blockProducer: producer}
-
-	s.deferProduction(5, header.Hash())
-
-	deadline := time.Now().Add(2 * time.Second)
-	var triggered []types.Hash
-	for time.Now().Before(deadline) {
-		triggered = producer.snapshot()
-		if len(triggered) != 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if len(triggered) != 1 || triggered[0] != header.Hash() {
-		t.Fatalf("expected an immediate resume triggering production on %s, got %v", header.Hash(), triggered)
-	}
-	s.pendingMu.Lock()
-	cleared := s.deferredProduce.parent == (types.Hash{})
-	s.pendingMu.Unlock()
-	if !cleared {
-		t.Fatal("expected deferredProduce.parent to be cleared after the immediate resume")
 	}
 }

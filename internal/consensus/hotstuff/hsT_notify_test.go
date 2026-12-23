@@ -130,10 +130,9 @@ func TestService_NotifyBlockImported_NoHeaderReturnsEarly(t *testing.T) {
 	s.NotifyBlockImported(types.Hash{0xff}, types.Hash{0x01}) // must not panic
 }
 
-// TestService_NotifyBlockImported_DeferredRetries covers the retryProduce and
-// retryCommit branches: a pending deferred production and a pending deferred
-// commit keyed by this hash are both resolved.
-func TestService_NotifyBlockImported_DeferredRetries(t *testing.T) {
+// TestService_NotifyBlockImported_DeferredCommit: a deferred commit of the imported
+// block is resolved.
+func TestService_NotifyBlockImported_DeferredCommit(t *testing.T) {
 	s, _, producer, fetcher := hsTNewNotifyService(t)
 	fetcher.applied = true
 
@@ -145,8 +144,6 @@ func TestService_NotifyBlockImported_DeferredRetries(t *testing.T) {
 
 	s.pendingMu.Lock()
 	s.pendingCommits = map[types.Hash]*pendingCommit{hash: {}}
-	s.deferredProduce.view = s.engine.Engine().CurrentView()
-	s.deferredProduce.parent = hash
 	s.pendingMu.Unlock()
 
 	s.NotifyBlockImported(hash, types.Hash{0x03})

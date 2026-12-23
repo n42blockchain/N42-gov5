@@ -296,28 +296,6 @@ func (s *Service) requestCommittedCatchUp(hash types.Hash, number uint64) {
 	}()
 }
 
-// deferProduction parks a leader view whose parent is not applied yet so
-// NotifyBlockImported re-runs the gate when it lands. The import can complete
-// between the gate's check and this registration; a second, side-effect-free
-// probe after registering closes that window by re-running the gate at once.
-func (s *Service) deferProduction(view ViewNumber, parentHash types.Hash) {
-	s.pendingMu.Lock()
-	s.deferredProduce.view, s.deferredProduce.parent = view, parentHash
-	s.pendingMu.Unlock()
-	if applied, checked, _ := s.blockExecutionStatus(parentHash); checked && applied {
-		s.pendingMu.Lock()
-		raced := s.deferredProduce.parent == parentHash
-		if raced {
-			s.deferredProduce.parent = types.Hash{}
-		}
-		s.pendingMu.Unlock()
-		if raced {
-			log.Info("hotstuff: deferred production resumed at once, the parent applied during the gate", "view", uint64(view), "parent", parentHash.Hex()[:12])
-			go s.triggerBlockProduction(view, parentHash)
-		}
-	}
-}
-
 // committedParentBlocked rechecks the proposed consensus parent and fails
 // closed after repeated local execution failures. The failure streak is
 // chain-wide rather than keyed by hash because commits keep advancing while a
@@ -773,16 +751,6 @@ type Service struct {
 	// pendingLookAll: a commit succeeded since the ticker last looked at those
 	// above the applied head. Protected by pendingMu.
 	pendingLookAll bool
-	// deferredProduce remembers a leader view whose gate found the consensus
-	// parent not yet applied locally, so the import that lands it can re-run
-	// the gate instead of the view waiting out its 6 s timeout. Round 31: at
-	// 140k-transaction blocks the QC forms on five imports, and the next
-	// leader's own import of that block is often still in flight when its
-	// view starts; every such view cost a timeout.
-	deferredProduce struct {
-		view   ViewNumber
-		parent types.Hash
-	}
 
 	// A CommitQC may arrive before this node executes the committed block. Keep
 	// the consecutive failed execution observations so a leader does not extend
@@ -2877,22 +2845,7 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 
 	s.pendingMu.Lock()
 	delete(s.pendingExecutions, hash) // clear if present; no longer used to gate
-	retryProduce := s.deferredProduce.parent == hash && hash != (types.Hash{})
-	deferredView := s.deferredProduce.view
-	if retryProduce {
-		s.deferredProduce.parent = types.Hash{}
-	}
 	s.pendingMu.Unlock()
-
-	// The block a deferred leader view was waiting to extend has just been
-	// applied locally: re-run the gate, if this node still leads that view.
-	if retryProduce && s.engine != nil {
-		eng := s.engine.Engine()
-		if eng != nil && eng.IsCurrentLeader() && eng.CurrentView() == deferredView {
-			log.Info("hotstuff: deferred production resumed after the parent applied", "view", uint64(deferredView), "parent", hash.Hex()[:12])
-			go s.triggerBlockProduction(deferredView, hash)
-		}
-	}
 
 	// A commit that was deferred because this block hadn't arrived: finish it
 	// now, so the canonical marker and head advance on every node, not just the
