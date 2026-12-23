@@ -548,9 +548,10 @@ func (s *Service) noteLeaderBuildFailed(parent types.Hash, err error) {
 // retryLeaderBuild runs only on the output loop. It re-runs the leader gate
 // and the build for the view that triggered the lost build, on exactly the
 // parent that trigger used (the highQC block; AM38 -- never re-chosen here),
-// as long as this member still leads that view, has not proposed in it and
-// may still produce (ProductionRefused: no own Timeout, entry journalled, not
-// abstaining). The view's own timeout is the deadline.
+// as long as that block is still the lock's, and this member still leads that
+// view, has not proposed in it and may still produce (ProductionRefused: no own
+// Timeout, entry journalled, not abstaining). The view's own timeout is the
+// deadline.
 func (s *Service) retryLeaderBuild(parent types.Hash) {
 	req := s.lastTrigger
 	if req == nil || req.parent != parent || s.blockProducer == nil {
@@ -562,11 +563,12 @@ func (s *Service) retryLeaderBuild(parent types.Hash) {
 	}
 	ce.mu.Lock()
 	ok := !ce.removed && ce.isMember() && ce.roundState.CurrentView() == req.view &&
+		ce.roundState.LockedQC().BlockHash == req.parent &&
 		ce.isLeader(ce.myIndex, req.view, ce.validatorSet()) &&
 		ce.roundState.Phase() == PhaseWaitingForProposal && ce.productionRefusedLocked(req.view) == ""
 	ce.mu.Unlock()
 	if !ok || (s.ctx != nil && s.ctx.Err() != nil) {
-		log.Info("hotstuff: lost leader build not rebuilt, the view no longer allows a proposal",
+		log.Info("hotstuff: lost leader build not rebuilt, the view or the lock no longer allows its proposal",
 			"view", uint64(req.view), "parent", parent.Hex()[:12], "retries", req.retries)
 		s.lastTrigger = nil
 		return
@@ -576,6 +578,27 @@ func (s *Service) retryLeaderBuild(parent types.Hash) {
 	log.Warn("hotstuff: rebuilding a leader block lost to a passive apply",
 		"view", uint64(req.view), "parent", parent.Hex()[:12], "retry", req.retries, "tMs", time.Now().UnixMilli())
 	s.triggerBlockProduction(req.view, req.parent)
+}
+
+// buildOnMovedLock runs only on the output loop. The lock moved within view: the build
+// parked or running for the former lock's block is of no use, so the leader gate and the
+// build run again on the present lock, unless they already did. The parked request is
+// replaced. A block already sealed on the former lock is refused by the push gate or by
+// onBlockReady.
+func (s *Service) buildOnMovedLock(view ViewNumber) {
+	ce := s.consensusEngine()
+	if ce == nil || s.blockProducer == nil {
+		return
+	}
+	ce.mu.Lock()
+	ok, parent := ce.mayBuildLocked(view), ce.roundState.LockedQC().BlockHash
+	ce.mu.Unlock()
+	if !ok || s.pendingProduction.is(view, parent) || s.lastTrigger.is(view, parent) {
+		return
+	}
+	metricLeaderBuildLockMoved.Inc()
+	log.Info("hotstuff: the lock moved within the view, building on its block", "view", uint64(view), "parent", parent)
+	s.triggerBlockProduction(view, parent)
 }
 
 // consensusEngine is the engine behind s.engine, nil when either is unset.
@@ -590,6 +613,10 @@ type productionRequest struct {
 	view    ViewNumber
 	parent  types.Hash
 	retries int // lost-build rebuilds for this trigger (lastTrigger only)
+}
+
+func (r *productionRequest) is(view ViewNumber, parent types.Hash) bool {
+	return r != nil && r.view == view && r.parent == parent
 }
 
 // retryBlockProduction runs only on the output loop. Import notifications are
@@ -1104,6 +1131,8 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 				s.triggerBlockProduction(output.View, ce.LockedQC().BlockHash)
 			}
 		}
+	case OutputLockMoved:
+		s.buildOnMovedLock(output.View)
 	case OutputSpeculativeBuild:
 		// Advisory: this node leads the next view; start building on the block
 		// it just voted for so the proposal is ready at the view change. The

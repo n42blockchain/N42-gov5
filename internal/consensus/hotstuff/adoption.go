@@ -258,8 +258,22 @@ func (e *ConsensusEngine) raiseLockInPlace(qc *QuorumCertificate, src adoptSrc) 
 	}
 	logf("hotstuff: lock raised from a verified QC (AM38)", "source", src.name,
 		"oldLockView", e.roundState.LockedQC().View, "newLockView", qc.View, "blockHash", qc.BlockHash)
+	former := e.roundState.LockedQC().BlockHash
 	e.roundState.UpdateLockedQC(qc)
 	e.noteCertWhileAbstaining(qc)
+	if view := e.roundState.CurrentView(); qc.BlockHash != former && qc.View < view && e.mayBuildLocked(view) {
+		_ = e.emit(EngineOutput{Type: OutputLockMoved, View: view, Hash: qc.BlockHash}) // emit logs a drop
+	}
+}
+
+// mayBuildLocked reports whether this member may still build its block for view: it is
+// in view and leads it, has not proposed, and no gate refuses production. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) mayBuildLocked(view ViewNumber) bool {
+	return !e.removed && e.isMember() && e.roundState.CurrentView() == view &&
+		e.isLeader(e.myIndex, view, e.validatorSet()) &&
+		e.roundState.Phase() == PhaseWaitingForProposal &&
+		e.productionRefusedLocked(view) == "" && e.restoreProductionRefusedLocked() == ""
 }
 
 // enterAdopted enters target on qc (and src.tc): the lock is raised, the

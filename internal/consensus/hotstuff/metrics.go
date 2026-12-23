@@ -62,6 +62,8 @@ var (
 	// head off its parent mid-build, rebuilt on the same parent in the same
 	// view (mxc3 J-rs view 70).
 	metricLeaderBuildRetried = prometheus.GetOrCreateCounter("hotstuff_leader_build_retried_total", false)
+	// Leader builds asked for because the lock moved within the view.
+	metricLeaderBuildLockMoved = prometheus.GetOrCreateCounter("hotstuff_leader_build_lock_moved_total", false)
 	// A sealed block dropped because a QC arrived during the build and moved
 	// LockedQC past the parent the block was built on. Proposing it anyway
 	// would be refused by every voter's extends-check and stall the view, so a

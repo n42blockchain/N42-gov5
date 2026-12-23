@@ -118,7 +118,7 @@ func feMember(t *testing.T, setup *testSetup, i int, db kv.RwDB, floor *uint64, 
 // service's build trigger runs the same ProductionRefused gate).
 func (f *feFleet) observe(from int, o EngineOutput) {
 	switch o.Type {
-	case OutputSpeculativeBuild, OutputRebuild:
+	case OutputSpeculativeBuild, OutputRebuild, OutputLockMoved:
 		f.signed[from] = append(f.signed[from], feSig{"production", o.View})
 	case OutputViewChanged:
 		e := f.engines[from]

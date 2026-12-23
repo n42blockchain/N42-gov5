@@ -139,6 +139,10 @@ const (
 	// OutputOlderCommitQC names the block of a verified CommitQC at or below the
 	// last commit: it has to be on the committed chain.
 	OutputOlderCommitQC EngineOutputType = 12
+	// OutputLockMoved says that the lock moved to the block Hash within view View,
+	// which this member leads and has not proposed in: a block on the former lock
+	// cannot be proposed any more. One for each such change of the lock.
+	OutputLockMoved EngineOutputType = 13
 )
 
 // ConsensusEngine is the HotStuff-2 consensus state machine.

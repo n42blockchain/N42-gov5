@@ -40,7 +40,7 @@ func TestConflictingCommitHaltsProductionAndVoting(t *testing.T) {
 	if len(producer.triggered) != 0 {
 		t.Fatal("halted node produced a block")
 	}
-	for _, typ := range []EngineOutputType{OutputBroadcast, OutputSendToValidator, OutputSpeculativeBuild} {
+	for _, typ := range []EngineOutputType{OutputBroadcast, OutputSendToValidator, OutputSpeculativeBuild, OutputLockMoved} {
 		if !s.haltDropsOutput(EngineOutput{Type: typ, Message: &ConsensusMsg{Type: MsgVote}}) {
 			t.Fatalf("output %v not dropped while halted", typ)
 		}
