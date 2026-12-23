@@ -3002,6 +3002,10 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 		ReportAncestorHashUnknown("import", fmt.Errorf("block %d: %w", concreteHeader.Number.Uint64(), herr))
 		return res, fmt.Errorf("%w: block %d: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), herr)
 	}
+	if serr := ibs.Error(); serr != nil {
+		// A state read failed and was served as an empty value: the same.
+		return res, fmt.Errorf("%w: block %d: state access: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), serr)
+	}
 	if err != nil {
 		// Only a deterministic execution / consensus violation is a bad
 		// block. Transient/internal failures — a nonce-too-high ordering
