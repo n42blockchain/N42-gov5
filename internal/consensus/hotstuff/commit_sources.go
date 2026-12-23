@@ -39,8 +39,9 @@ type commitSources struct {
 	waitsForCommit bool
 	// conflict: a verified commit and the lock are on different chains.
 	conflict *consensus.ConflictingCommitError
-	// reported is the last source error logged.
-	reported string
+	// markerErr and storedErr are the errors logged of the marker and of the stored
+	// commit, empty while the source can be used.
+	markerErr, storedErr string
 }
 
 // readMarker reads the committed-head marker. Off profile 1 an unreadable one
@@ -181,14 +182,15 @@ func (e *ConsensusEngine) lockMissing(h types.Hash) bool {
 	return !ok
 }
 
-// reportSource logs an unusable source, once until another one is reported.
+// reportSource logs an unusable source once for each change of reported, its state.
 // Caller must hold e.mu.
-func (e *ConsensusEngine) reportSource(what string, ctx ...interface{}) {
+func (e *ConsensusEngine) reportSource(reported *string, what string, ctx ...interface{}) {
 	s := &e.ch.src
-	if s.reported == what {
+	if *reported == what {
 		return
 	}
-	s.reported = what
+	*reported = what
+	metricCommitSourceUnusable.Inc()
 	log.Error("hotstuff: a source of the committed head cannot be used; the highest verified commit counts, and without one the votes wait",
 		append(ctx, "knownCommitView", s.known.view, "knownCommit", s.known.hash)...)
 }

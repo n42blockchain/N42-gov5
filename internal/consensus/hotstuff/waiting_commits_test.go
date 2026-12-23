@@ -682,3 +682,41 @@ func TestRowsAboveTheCommitOfAnotherBranch(t *testing.T) {
 		r.want("on the commit", wcBlock(0xA0, n), headAllow, 0, types.Hash{})
 	}
 }
+
+// Two sources that cannot be used give one error line each, and one more when a
+// source fails again after it could be used.
+func TestAnErrorLineForEachChangeOfASource(t *testing.T) {
+	r := newWaitingRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, 6)
+	r.chain.commit(wcBlock(0xA0, 4))
+	stored := wcBlock(0xA0, 5)
+	r.dropHeader(stored)
+	fail := func(err error) {
+		r.chain.mu.Lock()
+		r.chain.headErr = err
+		r.chain.mu.Unlock()
+	}
+	fail(errMarkerUnreadable)
+	r.a.e.mu.Lock()
+	r.a.e.noteRestartCommitted(&QuorumCertificate{View: 50, BlockHash: stored})
+	r.a.e.mu.Unlock()
+	lines := func(what string, want uint64) {
+		t.Helper()
+		before := metricCommitSourceUnusable.Get()
+		for range 20 {
+			chVerdict(r.a.e, wcBlock(0xA0, 6))
+		}
+		if n := uint64(metricCommitSourceUnusable.Get() - before); n != want {
+			t.Fatalf("%s: %d lines, want %d", what, n, want)
+		}
+	}
+	lines("both fail", 2)
+	fail(nil)
+	lines("the marker is back", 0)
+	fail(errMarkerUnreadable)
+	lines("the marker fails again", 1)
+	r.header(stored, 5, wcBlock(0xA0, 4))
+	lines("the header came", 0)
+	r.dropHeader(stored)
+	lines("the header is lost again", 1)
+}

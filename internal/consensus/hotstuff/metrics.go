@@ -108,6 +108,7 @@ var (
 	// (internal/leader_build_parent.go) is another alarm: a branch from consensus
 	// that would revert a committed block.
 	metricCommittedHeadForked = prometheus.GetOrCreateCounter("hotstuff_committed_head_forked_total", false)
+	metricCommitSourceUnusable = prometheus.GetOrCreateCounter("hotstuff_commit_source_unusable_total", false)
 
 	// Vote counts of the last committed view (gauges).
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)

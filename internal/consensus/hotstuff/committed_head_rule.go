@@ -221,8 +221,10 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 	num, hash, present, err := e.readMarker()
 	if e.profile1() {
 		if err != nil {
-			e.reportSource(err.Error(), "err", err)
+			e.reportSource(&e.ch.src.markerErr, err.Error(), "err", err)
 			num, hash, present = 0, types.Hash{}, false
+		} else {
+			e.ch.src.markerErr = ""
 		}
 		if !e.sourceOfCommits(present, err != nil) {
 			return 0, types.Hash{}, false, headWait
@@ -277,9 +279,12 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 	if rc != (types.Hash{}) {
 		if !found {
 			if e.ch.src.stored == rc {
-				e.reportSource("no header "+rc.Hex(), "err", "the header of the verified commit is missing", "block", rc)
+				e.reportSource(&e.ch.src.storedErr, rc.Hex(), "err", "the header of the verified commit is missing", "block", rc)
 			}
 			return 0, rc, false, headWait
+		}
+		if e.ch.src.stored == rc {
+			e.ch.src.storedErr = ""
 		}
 		return n, rc, true, headAllow
 	}

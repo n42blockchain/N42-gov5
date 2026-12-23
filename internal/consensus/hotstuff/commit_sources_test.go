@@ -64,8 +64,8 @@ func TestUnreadableMarkerBesideAVerifiedCommit(t *testing.T) {
 		want("on the verified commit", aaHash(20), headAllow)
 		want("beside it", types.Hash{0xB2}, headRefuse)
 	}
-	if e.ch.src.reported == "" || waitsForCommit(t, e) {
-		t.Fatalf("reported %q, waits %v", e.ch.src.reported, waitsForCommit(t, e))
+	if e.ch.src.markerErr == "" || waitsForCommit(t, e) {
+		t.Fatalf("reported %q, waits %v", e.ch.src.markerErr, waitsForCommit(t, e))
 	}
 	c.headErr = nil
 	c.commit(aaHash(18)) // readable, and lower than the verified one
