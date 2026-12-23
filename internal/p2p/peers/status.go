@@ -820,6 +820,8 @@ func (p *Status) addIpToTracker(pid peer.ID) {
 	p.ipTracker[ip.String()]++
 }
 
+// tallyIPTracker counts the known peers per IP again. As in addIpToTracker,
+// loopback does not count: the nodes of one machine share that address.
 func (p *Status) tallyIPTracker() {
 	tracker := make(map[string]uint64)
 	for _, peerData := range p.store.Peers() {
@@ -827,7 +829,7 @@ func (p *Status) tallyIPTracker() {
 			continue
 		}
 		ip, err := manet.ToIP(peerData.Address)
-		if err != nil {
+		if err != nil || ip.IsLoopback() {
 			continue
 		}
 		tracker[ip.String()]++

@@ -81,6 +81,24 @@ func TestStatus_TallyIPTrackerViaPrune(t *testing.T) {
 	}
 }
 
+// A prune counts the peers per IP again: loopback stays exempt, any other
+// address does not.
+func TestStatus_PruneKeepsLoopbackExempt(t *testing.T) {
+	for ip, bad := range map[string]bool{"/ip4/127.0.0.1/tcp/1": false, "/ip6/::1/tcp/1": false, "/ip4/8.8.4.4/tcp/1": true} {
+		st := newTestStatus(t, 1)
+		var last peer.ID
+		for range ColocationLimit + 2 {
+			last = randPeerID(t)
+			st.Add(nil, last, addr(t, ip), network.DirInbound)
+			st.SetConnectionState(last, PeerConnected)
+		}
+		st.Prune()
+		if got := st.isfromBadIP(last); got != bad {
+			t.Fatalf("%s: bad IP %v after a prune, want %v", ip, got, bad)
+		}
+	}
+}
+
 func TestStatus_PruneNoOpUnderLimit(t *testing.T) {
 	st := newTestStatus(t, 10)
 	pid := randPeerID(t)
