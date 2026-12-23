@@ -59,6 +59,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/cs"
@@ -286,6 +287,17 @@ func (d *Downloader) reportInvalidAncestor(rejectedHead, latestValidHash types.H
 		return
 	}
 	d.invalidAncestorObserver(rejectedHead, latestValidHash)
+}
+
+// reportExecutionError rejects the branch of headers[index], whose execution
+// failed with err, unless this node lacks an ancestor's header: that says
+// nothing about the block, which is tried again.
+func (d *Downloader) reportExecutionError(err error, headers []*block.Header, index int) {
+	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
+		internalcore.ReportAncestorHashUnknown("sync", err)
+		return
+	}
+	d.reportInvalidAncestor(rejectedBranchTip(headers, index), headers[index].ParentHash)
 }
 
 func rejectedBranchTip(headers []*block.Header, invalidIndex int) types.Hash {
@@ -1603,7 +1615,7 @@ func (d *Downloader) executeRange(ctx context.Context, local uint64, headers []*
 		ok, root, xerr := d.adapter.ExecutePayloadFromWire(blk, withdrawals)
 		if xerr != nil {
 			log.Warn("eldevp2p: ExecutePayloadFromWire error", "block", n, "err", xerr)
-			d.reportInvalidAncestor(rejectedBranchTip(headers, headerIndex), hdr.ParentHash)
+			d.reportExecutionError(xerr, headers, headerIndex)
 			tx.Rollback()
 			d.adapter.DiscardReorgJournal()
 			return committed - local, committed

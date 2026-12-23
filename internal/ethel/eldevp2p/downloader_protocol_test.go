@@ -3,6 +3,8 @@
 package eldevp2p
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/internal/network/eth69"
 )
@@ -69,6 +72,24 @@ func TestInvalidAncestorObserverReportsRejectedBranchTip(t *testing.T) {
 	if gotRejected != rejectedHead || gotLatest != latestValid {
 		t.Fatalf("observer got rejected=%s latest=%s, want rejected=%s latest=%s",
 			gotRejected, gotLatest, rejectedHead, latestValid)
+	}
+}
+
+// A block that this node cannot execute for want of an ancestor's header is not
+// reported as invalid; any other execution error still is.
+func TestExecutionErrorWithoutAncestorHashIsNoVerdict(t *testing.T) {
+	h9 := &block.Header{Number: uint256.NewInt(9), ParentHash: types.HexToHash("0x08")}
+	h10 := &block.Header{Number: uint256.NewInt(10), ParentHash: h9.Hash()}
+	var rejected []types.Hash
+	d := &Downloader{invalidAncestorObserver: func(head, _ types.Hash) { rejected = append(rejected, head) }}
+
+	d.reportExecutionError(fmt.Errorf("block 9: %w", internalcore.ErrAncestorHashUnknown), []*block.Header{h9, h10}, 0)
+	if len(rejected) != 0 {
+		t.Fatalf("a missing header rejected %x", rejected)
+	}
+	d.reportExecutionError(errors.New("bad block"), []*block.Header{h9, h10}, 0)
+	if len(rejected) != 1 || rejected[0] != h10.Hash() {
+		t.Fatalf("rejected %x, want the tip %x", rejected, h10.Hash())
 	}
 }
 
