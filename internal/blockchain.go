@@ -3739,7 +3739,8 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 }
 
 // appliedAbove returns the blocks of the applied marker's lineage above
-// height target, highest first. A header missing on the way ends the list.
+// height target, highest first. A header missing on the way is an error: a
+// reverted block left out would keep its import marks.
 func appliedAbove(tx kv.Tx, target uint64) (hashes []types.Hash, err error) {
 	num, hash, ok, err := rawdb.ReadQMDBApplied(tx)
 	if err != nil || !ok {
@@ -3747,10 +3748,12 @@ func appliedAbove(tx kv.Tx, target uint64) (hashes []types.Hash, err error) {
 	}
 	for h := types.Hash(hash); num > target && len(hashes) < qmdbRealignMaxDepth; num-- {
 		hashes = append(hashes, h)
+		if num == target+1 {
+			break // the last one; its parent is not needed
+		}
 		hdr := rawdb.ReadHeader(tx, h, num)
 		if hdr == nil {
-			log.Warn("realign: a reverted block has no header, older ones are not reported", "number", num, "hash", h)
-			break
+			return nil, fmt.Errorf("applied block %d/%x has no header, the blocks below it cannot be named", num, h[:8])
 		}
 		h = hdr.ParentHash
 	}

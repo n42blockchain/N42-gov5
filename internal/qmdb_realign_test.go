@@ -15,6 +15,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/account"
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -285,5 +286,40 @@ func TestHighestChangesetBlock_TakesMaxOfBothTables(t *testing.T) {
 
 	if last, err := highestChangesetBlock(tx); err != nil || last != 25 {
 		t.Fatalf("got %d err=%v, want 25 (storage changeset)", last, err)
+	}
+}
+
+// The realign names every block it reverts, or fails: one left out would keep
+// its import marks. The parent of the last one is not needed.
+func TestAppliedAboveNamesAllOrFails(t *testing.T) {
+	db := newRealignTestDB(t)
+	tx, err := db.BeginRw(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var chain []types.Hash // blocks 2..5; block 2's own header is never stored
+	parent := types.Hash{0x02}
+	for n := uint64(3); n <= 5; n++ {
+		h := &block.Header{Number: uint256.NewInt(n), ParentHash: parent, Difficulty: new(uint256.Int), BaseFee: new(uint256.Int)}
+		rawdb.WriteHeader(tx, h)
+		parent = h.Hash()
+		chain = append([]types.Hash{parent}, chain...)
+	}
+	if err := rawdb.WriteQMDBApplied(tx, 5, chain[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, err := appliedAbove(tx, 2)
+	if err != nil || len(got) != 3 || got[0] != chain[0] || got[1] != chain[1] || got[2] != chain[2] {
+		t.Fatalf("got %x, %v, want %x", got, err, chain)
+	}
+	if err := tx.Delete(modules.Headers, modules.HeaderKey(4, chain[1])); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := appliedAbove(tx, 2); err == nil {
+		t.Fatalf("block 4 has no header, still got %x", got)
+	}
+	if got, err := appliedAbove(tx, 3); err != nil || len(got) != 2 {
+		t.Fatalf("blocks 5 and 4 are named by 5 alone: %x, %v", got, err)
 	}
 }
