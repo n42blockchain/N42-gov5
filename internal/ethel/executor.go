@@ -26,6 +26,7 @@ package ethel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -474,7 +475,7 @@ func (e *Executor) Run(ctx context.Context) error {
 			execErr = e.executeBlock(ctx, tx, blockNum)
 		}
 		if execErr != nil {
-			if e.cfg.SkipErrors {
+			if e.cfg.SkipErrors && !errors.Is(execErr, iinternal.ErrAncestorHashUnknown) {
 				log.Warn("Block execution error (skipped)", "block", blockNum, "err", execErr)
 				continue
 			}
