@@ -248,6 +248,26 @@ Metrics to watch (Prometheus, port 6060 by default via `--pprof`):
 
 ## 5. Upgrade procedure
 
+**First, before anything is stopped or replaced:** search ALL logs of every gov5
+member, rotated and archived ones included, for the line
+
+    AM43 abstention ended by signed view reports (V14-1)
+
+The data directory of a member that ever printed it is never started again,
+neither by the old version nor by the new one. Stop, keep the directory as it
+is, and ask the coordinator: that member comes back only by a written ruling
+for it. If a part of a member's logs is missing, say so instead of taking the
+search as clean. For example, for one member:
+
+    find <datadir>/log <archived logs> -type f | wc -l     # must not be 0
+    find <datadir>/log <archived logs> -type f -print0 | xargs -0 zgrep -l 'abstention ended by signed view reports'
+
+By default the node keeps ten old log files, for 30 days. So also compare the
+time of the oldest line with the member's first start on this data directory,
+and look for gaps between the files: if the logs do not cover the whole time,
+the search is not clean. zgrep reads plain and gzip files only; saved console
+output counts as a log too.
+
 **Ruling: all members in ONE maintenance window.** Close the chain to the
 public (RPC and transaction intake) first. Stop every member and the follower,
 upgrade them all to the new pin, then start them all. Reopen only after every
