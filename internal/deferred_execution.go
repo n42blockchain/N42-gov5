@@ -9,6 +9,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
@@ -43,7 +44,7 @@ func ExecutedResultOfHeader(config *params.ChainConfig, tx kv.Getter, h *block.H
 	}
 	r, ok, err := rawdb.ReadExecutedResult(tx, h.Hash())
 	if err != nil {
-		return r, err
+		return r, fmt.Errorf("%w: read the execution result of block %d: %w", consensus.ErrInternal, h.Number.Uint64(), err)
 	}
 	if !ok {
 		return r, fmt.Errorf("%w: execution result of block %d (%x) not stored on this node", ErrDeferredResultUnknown, h.Number.Uint64(), h.Hash().Bytes()[:8])
