@@ -151,3 +151,21 @@ func (j serialProofInject) applyResult(field string, n uint64, r rawdb.ExecutedR
 	}
 	return r
 }
+
+// proofComplete reports a check that ran on fewer blocks than it announces.
+// A check that finds nothing to compare must not look like one that passed.
+func proofComplete(blocks, headerTargets, headers, results, rows uint64, rowsOn bool) error {
+	switch {
+	case blocks == 0:
+		return fmt.Errorf("INCOMPLETE: no block was replayed")
+	case headers != headerTargets:
+		return fmt.Errorf("INCOMPLETE: %d of %d headers with an earlier block's result were checked", headers, headerTargets)
+	case blocks > 64 && headers == 0:
+		return fmt.Errorf("INCOMPLETE: no header of %d blocks names an earlier block's result", blocks)
+	case results != blocks:
+		return fmt.Errorf("INCOMPLETE: the source's stored result was checked for %d of %d blocks", results, blocks)
+	case rowsOn && rows != blocks:
+		return fmt.Errorf("INCOMPLETE: the state rows were checked for %d of %d blocks", rows, blocks)
+	}
+	return nil
+}

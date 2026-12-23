@@ -192,6 +192,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		blocks, txs, minTx, maxTx uint64
 		mism                      int
 		checkedHdr, checkedSrc    uint64
+		headerTargets             uint64 // headers that name an earlier block's result
 		checkedRows, rowsTotal    uint64
 		rowsOn                    = cliCtx.Bool("proof.rows")
 		logEvery                  = cliCtx.Int("proof.log-every")
@@ -287,6 +288,9 @@ func qsSerialProof(cliCtx *cli.Context) error {
 			break
 		}
 		chk.record(n, mine)
+		if t, ok := chk.target(n); ok && t != 0 {
+			headerTargets++
+		}
 		// 1. the header that carries block t's result, t resolved per height.
 		if t, d := chk.checkHeader(n, inject.applyResult("header", n, hdrRes)); d != "" {
 			runErr = fail(n, d)
@@ -295,13 +299,19 @@ func qsSerialProof(cliCtx *cli.Context) error {
 			checkedHdr++
 		}
 		// 2. the source node's own stored result of this block.
-		if haveSrcRes {
-			if d := diffExecuted(fmt.Sprintf("source stored result of block %d", n), inject.applyResult("srcexec", n, srcRes), mine); d != "" {
-				runErr = fail(n, d)
-				break
-			}
-			checkedSrc++
+		if !haveSrcRes {
+			runErr = fail(n, "the source holds no result of this block that this program can read")
+			break
 		}
+		if d := diffExecuted(fmt.Sprintf("source stored result of block %d", n), inject.applyResult("srcexec", n, srcRes), mine); d != "" {
+			runErr = fail(n, d)
+			break
+		}
+		if srcRes.RequestsHash != mine.RequestsHash {
+			runErr = fail(n, fmt.Sprintf("source stored result of block %d: requests hash %x != serial %x", n, srcRes.RequestsHash, mine.RequestsHash))
+			break
+		}
+		checkedSrc++
 		// 3. the rows the block wrote.
 		if rowsOn {
 			if inject.kind == "row" && inject.n == n && len(srcAcc) > 0 {
@@ -344,7 +354,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	if runErr != nil {
 		return runErr
 	}
-	return nil
+	return proofComplete(blocks, headerTargets, checkedHdr, checkedSrc, checkedRows, rowsOn)
 }
 
 // changeSetRows returns every row of a change-set table for block n as
