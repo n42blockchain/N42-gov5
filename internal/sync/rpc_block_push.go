@@ -268,7 +268,7 @@ func (s *Service) retryDeferredChildren(parent types.Hash) {
 	for _, c := range children {
 		s.deferredCheck(c)
 	}
-	s.wakeUnnamed()
+	s.wakeUnnamed(parent)
 }
 
 const (

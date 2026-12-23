@@ -42,6 +42,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	if err != nil {
 		return err
 	}
+	defer s.bodyOnItsWay(blockHash)()
 	if !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && s.holdUnnamed("gossip", blk) {
 		return nil
 	}

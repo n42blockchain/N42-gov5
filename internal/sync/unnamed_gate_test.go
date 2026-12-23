@@ -21,6 +21,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/p2p"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -140,6 +141,7 @@ func (c *boundChain) HasAppliedBlock(h types.Hash, _ uint64) bool {
 	return c.appliedLocked(h)
 }
 func (c *boundChain) appliedLocked(h types.Hash) bool { return c.stored[h] != nil && !c.idle[h] }
+func (c *boundChain) DB() kv.RwDB                     { return nil }
 func (c *boundChain) CurrentBlock() block.IBlock      { return boundRoot }
 func (c *boundChain) GenesisBlock() block.IBlock      { return (&syncTBlockByHashChain{}).GenesisBlock() }
 func (c *boundChain) AddFutureBlock(b block.IBlock) error {

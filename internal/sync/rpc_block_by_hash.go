@@ -299,5 +299,5 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	s.profile1CheckImported(blk)
-	s.wakeUnnamed()
+	s.wakeUnnamed(blk.Hash())
 }

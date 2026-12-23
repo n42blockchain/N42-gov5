@@ -45,6 +45,9 @@ var refusedHeaderViews = promauto.NewCounter(prometheus.CounterOpts{
 })
 
 func (s *Service) headerViewGate() HeaderViewGate {
+	if n := s.cfg.blockNamer; n != nil {
+		return n
+	}
 	g, _ := s.cfg.blockImportNotifier.(HeaderViewGate)
 	return g
 }

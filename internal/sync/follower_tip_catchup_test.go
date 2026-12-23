@@ -73,15 +73,18 @@ type followerTipFixture struct {
 	peers    []*harnessPeer
 }
 
-func newFollowerTipFixture(t *testing.T) *followerTipFixture {
+func newFollowerTipFixture(t *testing.T) *followerTipFixture { return newFollowerTipFixtureAt(t, 130) }
+
+// newFollowerTipFixtureAt has the peers at tip.
+func newFollowerTipFixtureAt(t *testing.T, tip uint64) *followerTipFixture {
 	t.Helper()
-	fx := &followerTipFixture{all: anchorChain(130, allVerified), com: newHSCommittee(t, 4)}
+	fx := &followerTipFixture{all: anchorChain(tip, allVerified), com: newHSCommittee(t, 4)}
 	fx.identity = hotstuff.H2V4ChainIdentity{ChainID: 94, GenesisHash: fx.all[0].Hash()}
 	t.Cleanup(syncanchor.SetForTest(syncanchor.Enforce)) // pinned on profile 1
 	fx.net = newHarnessNet(t, newHarnessChain(fx.all[:101]...))
 	fx.peers = append(fx.peers,
-		fx.net.addPeer(130, harnessHonest, fx.all...),
-		fx.net.addPeer(130, harnessHonest, fx.all...))
+		fx.net.addPeer(tip, harnessHonest, fx.all...),
+		fx.net.addPeer(tip, harnessHonest, fx.all...))
 
 	cfg := &params.ChainConfig{ChainID: big.NewInt(94), N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{}}
 	for _, v := range fx.com.vals {

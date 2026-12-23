@@ -38,13 +38,20 @@ type BlockNamer interface {
 	// CertifiedBlock reports whether a verified certificate named the block.
 	CertifiedBlock(hash types.Hash) bool
 	// NearViews returns this member's view and the last view of the tenure
-	// after its own; first is 0 while the view is not known.
+	// after its own; first is 0 while the view is not known. With last below
+	// first no block runs without a name.
 	NearViews() (first, last uint64)
 	// CheckBlockSeal checks the seal and the leader of a header's view.
 	CheckBlockSeal(h block.IHeader) error
 	// WatchNamedBlocks has changed called, without a lock held, after a block
 	// was named or the view moved; false: it never will be.
 	WatchNamedBlocks(changed func()) bool
+}
+
+// AppliedBlockListener is implemented by a BlockNamer that waits for blocks to
+// be executed. The call must not block.
+type AppliedBlockListener interface {
+	NotifyBlockApplied(hash types.Hash)
 }
 
 // blockHeaderChecker is the chain's check of a header against its parent.
@@ -109,6 +116,7 @@ type unnamedGate struct {
 	places  map[uint64]types.Hash // the unnamed block executed for a near view
 	slot    types.Hash            // the unnamed block being executed, if any
 	dropped []types.Hash
+	taken   map[types.Hash]int // bodies on the way from here to the import
 	parents parentNames
 	wanted  []*wantedParent
 	round   uint64
@@ -190,9 +198,7 @@ func (g *unnamedGate) hold(blk *block.Block) bool {
 	}
 	if g.named(hash) {
 		// Its waiting ancestors go first.
-		if chain := g.takeNamed(blk); len(chain) > 0 {
-			g.runNamed(chain)
-		}
+		g.runTaken(g.takeNamed(blk))
 		return false
 	}
 	g.park(&waitingBlock{blk: blk, hash: hash, view: view}, first)
@@ -332,8 +338,55 @@ func (g *unnamedGate) remove(hash types.Hash) *block.Block {
 	return blk
 }
 
+// claim is remove for a block that runs next: runTaken ends the claim.
+func (g *unnamedGate) claim(hash types.Hash) *block.Block {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	i := g.indexLocked(hash)
+	if i < 0 {
+		return nil
+	}
+	blk := g.waiting[i].blk
+	g.waiting = slices.Delete(g.waiting, i, i+1)
+	g.takeLocked(hash)
+	return blk
+}
+
+func (g *unnamedGate) takeLocked(hash types.Hash) {
+	if g.taken == nil {
+		g.taken = make(map[types.Hash]int)
+	}
+	g.taken[hash]++
+}
+
+func (g *unnamedGate) release(hash types.Hash) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.taken[hash]--; g.taken[hash] <= 0 {
+		delete(g.taken, hash)
+	}
+}
+
+// runTaken runs claimed blocks.
+func (g *unnamedGate) runTaken(blks []*block.Block) {
+	if len(blks) == 0 {
+		return
+	}
+	g.runNamed(blks)
+	for _, blk := range blks {
+		g.release(blk.Hash())
+	}
+}
+
+// here reports whether the body waits or is on its way to the import.
+func (g *unnamedGate) here(hash types.Hash) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.taken[hash] > 0 || g.slot == hash || g.indexLocked(hash) >= 0
+}
+
 // takeNamed passes the name of blk on to its ancestors as far as nameParent
-// allows and takes the named ones that wait out, the oldest first. A waiting
+// allows and claims the named ones that wait, the oldest first. A waiting
 // copy of blk itself goes too.
 func (g *unnamedGate) takeNamed(blk *block.Block) (ancestors []*block.Block) {
 	g.remove(blk.Hash())
@@ -341,7 +394,7 @@ func (g *unnamedGate) takeNamed(blk *block.Block) (ancestors []*block.Block) {
 		if !g.nameParent(cur.Hash(), cur.ParentHash()) && !g.named(cur.ParentHash()) {
 			break
 		}
-		parent := g.remove(cur.ParentHash())
+		parent := g.claim(cur.ParentHash())
 		if parent == nil {
 			break
 		}
@@ -392,10 +445,10 @@ func (g *unnamedGate) wakeNamed() {
 		if !g.named(w.hash) {
 			continue
 		}
-		if g.remove(w.hash) == nil {
+		if g.claim(w.hash) == nil {
 			continue // another call has it
 		}
-		go g.runNamed(append(g.takeNamed(w.blk), w.blk))
+		go g.runTaken(append(g.takeNamed(w.blk), w.blk))
 	}
 	for _, hash := range dropped {
 		if !g.named(hash) {
@@ -555,9 +608,9 @@ func (g *unnamedGate) armLocked() {
 
 // startUnnamedGate sets up the gate on profile 1 when the consensus layer
 // supplies names.
-func (s *Service) startUnnamedGate(n BlockImportNotifier) {
+func (s *Service) startUnnamedGate(n any) {
 	s.unnamed.Store(nil)
-	if n == nil || !s.profile1Chain() {
+	if !s.profile1Chain() {
 		return
 	}
 	names, okN := n.(BlockNamer)
@@ -639,8 +692,34 @@ func (s *Service) importAncestors(blk block.IBlock) {
 	g := s.unnamed.Load()
 	b, ok := blk.(*block.Block)
 	if g != nil && ok {
-		s.importNamed(g.takeNamed(b))
+		g.runTaken(g.takeNamed(b))
 	}
+}
+
+// BlockBodyHere reports whether the body of a block that is not executed yet
+// waits here or is on its way to the import, so that nobody has to send it.
+func (s *Service) BlockBodyHere(hash types.Hash) bool {
+	if g := s.unnamed.Load(); g != nil && g.here(hash) {
+		return true
+	}
+	for _, m := range []*gosync.Map{&s.pushInflight, &s.passiveImporting, &s.fetchAligning} {
+		if _, ok := m.Load(hash); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyOnItsWay marks the body of hash for BlockBodyHere until done is called.
+func (s *Service) bodyOnItsWay(hash types.Hash) (done func()) {
+	g := s.unnamed.Load()
+	if g == nil {
+		return func() {}
+	}
+	g.mu.Lock()
+	g.takeLocked(hash)
+	g.mu.Unlock()
+	return func() { g.release(hash) }
 }
 
 // enterImport brackets a call into the import lock (unnamedGate.enter).
@@ -660,8 +739,11 @@ func (s *Service) insertOne(blk block.IBlock) (orphan bool, err error) {
 }
 
 // wakeUnnamed tells the gate that a block was imported.
-func (s *Service) wakeUnnamed() {
+func (s *Service) wakeUnnamed(hash types.Hash) {
 	if g := s.unnamed.Load(); g != nil {
+		if l, ok := g.names.(AppliedBlockListener); ok {
+			l.NotifyBlockApplied(hash)
+		}
 		g.changed()
 	}
 }

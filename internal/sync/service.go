@@ -104,12 +104,29 @@ type config struct {
 	txPool              TxPool              // transaction pool for gossiped txs (nil disables)
 	txGossipEnabled     bool                // enable GossipSub transaction subscription
 	blockImportNotifier BlockImportNotifier // notified after gossip block import (HotStuff)
+	blockNamer          BlockNamer          // names blocks where there is no notifier
 }
 
 // SetBlockImportNotifier sets the notifier dynamically (used when HotStuff
 // service is created after the sync service).
 func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
-	s.cfg.blockImportNotifier = n
+	s.cfg.blockImportNotifier, s.cfg.blockNamer = n, nil
+	if n == nil {
+		s.unnamed.Store(nil)
+		return
+	}
+	s.startUnnamedGate(n)
+}
+
+// SetBlockNamer has a node without a consensus service order the execution of
+// blocks by the names n gives. It has no effect where a service is set. Unlike
+// that service, n starts no height-based catch-up, and is told of an executed
+// block only as an AppliedBlockListener.
+func (s *Service) SetBlockNamer(n BlockNamer) {
+	if s.cfg.blockImportNotifier != nil {
+		return
+	}
+	s.cfg.blockNamer = n
 	s.startUnnamedGate(n)
 }
 
