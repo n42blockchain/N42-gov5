@@ -58,8 +58,9 @@ func viewCertCarrier(kind byte) ConsensusMsgType {
 // Otherwise the certificate is verified and processed as gossip does it;
 // a decode or verification failure is returned for the penalty
 // (ViewCertPenalizes). On success the view has advanced to enter(cert), with
-// one exception: a TC whose VAT is not above the current view moves no view by
-// itself, and its HighQC of just that view is only raised in place (AM48 1.3).
+// two exceptions: a TC whose VAT is not above the current view moves no view by
+// itself, and its HighQC of just that view is only raised in place (AM48 1.3);
+// a Round-1 QC of a view whose second round is open here (secondRoundOpen).
 // Then To == From.
 func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCertReceipt, error) {
 	c, err := DecodeViewCert(body)

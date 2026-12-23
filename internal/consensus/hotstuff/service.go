@@ -1218,6 +1218,14 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// identical for leader/followers/replay). A process-local feed keyed
 		// by whatever QC this node last observed diverged between roles and
 		// was unreproducible at replay.
+	case OutputOlderCommitQC:
+		if lc, ok := s.blockProducer.(CommitLineageChecker); ok {
+			onChain, err := lc.CommitLineage(output.Hash)
+			if !s.handleCommitConflict(err, output.View, output.Hash, "older commit") && !onChain {
+				log.Info("hotstuff: an older committed block is not placed on the own chain yet", "view", output.View, "block", output.Hash)
+				s.engine.Engine().ForgetOlderCommit(output.Hash)
+			}
+		}
 	case OutputViewChanged:
 		s.pendingProduction = nil
 		log.Debug("hotstuff: view changed", "view", output.View)

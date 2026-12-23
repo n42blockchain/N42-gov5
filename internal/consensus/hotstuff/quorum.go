@@ -83,6 +83,12 @@ func (vc *VoteCollector) BlockHash() types.Hash {
 	return vc.blockHash
 }
 
+// HasVoted reports whether a vote of the validator was collected.
+func (vc *VoteCollector) HasVoted(voter ValidatorIndex) bool {
+	_, ok := vc.votes[voter]
+	return ok
+}
+
 // VoteCount returns the number of collected votes.
 func (vc *VoteCollector) VoteCount() int {
 	return len(vc.votes)

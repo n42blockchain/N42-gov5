@@ -226,7 +226,8 @@ func (c *verifiedCertCache) failedKey(vs *ValidatorSet, msg, aggSig []byte, sign
 }
 
 // dropFailedAtOrBelow drops the remembered failures of certificates at or
-// below the lock view (V14-3): those are never verified for adoption again.
+// below the lock view (V14-3): those are not verified for the lock
+// again (on profile 1 once more, as a possible commit).
 func (c *verifiedCertCache) dropFailedAtOrBelow(lock ViewNumber) {
 	if c == nil {
 		return

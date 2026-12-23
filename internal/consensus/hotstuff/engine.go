@@ -136,6 +136,9 @@ const (
 	// leader's re-proposal because its header view fell outside (justify
 	// view, proposal view] (AM38 item 6). Emitted at most once per view.
 	OutputRebuild EngineOutputType = 11
+	// OutputOlderCommitQC names the block of a verified CommitQC at or below the
+	// last commit: it has to be on the committed chain.
+	OutputOlderCommitQC EngineOutputType = 12
 )
 
 // ConsensusEngine is the HotStuff-2 consensus state machine.
@@ -251,6 +254,8 @@ type ConsensusEngine struct {
 	tcCounted                 bool
 	voteStats                 voteIntakeStats
 	commitEquivocationTracker map[ValidatorIndex]types.Hash
+	olderCommits              map[types.Hash]bool // older CommitQCs already looked up (commitByQC)
+	timerEndedView            ViewNumber          // the last view this node gave up, signed or not (secondRoundOpen)
 	// R1 and commit votes of the last views this node led, for conflicting
 	// votes that arrive after the view closed (late_votes.go).
 	closedLedViews []*closedLedView
@@ -1492,6 +1497,7 @@ func NewConsensusEngineWithEpochManager(
 		commitEquivocationTracker: make(map[ValidatorIndex]types.Hash),
 		equivocationSigs:          make(map[ValidatorIndex][]byte),
 		commitEquivocationSigs:    make(map[ValidatorIndex][]byte),
+		olderCommits:              make(map[types.Hash]bool),
 		futureMsgBuffer:           make([]futureMsg, 0),
 		futureTimeouts:            make(map[ValidatorIndex]*TimeoutMessage),
 		certCache:                 newVerifiedCertCache(verifiedCertCacheSize),
@@ -1561,6 +1567,7 @@ func WithRecoveredState(
 		commitEquivocationTracker: make(map[ValidatorIndex]types.Hash),
 		equivocationSigs:          make(map[ValidatorIndex][]byte),
 		commitEquivocationSigs:    make(map[ValidatorIndex][]byte),
+		olderCommits:              make(map[types.Hash]bool),
 		futureMsgBuffer:           make([]futureMsg, 0),
 		futureTimeouts:            make(map[ValidatorIndex]*TimeoutMessage),
 		certCache:                 newVerifiedCertCache(verifiedCertCacheSize),
@@ -2720,6 +2727,9 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		if msg.Type == MsgCommitVote {
 			if cv, ok := msg.Payload.(*CommitVote); ok && cv != nil {
 				e.checkLateCommitVote(cv, mt.from)
+				if err := e.countLateCommitVote(cv); err != nil && adoptErr == nil {
+					adoptErr = err
+				}
 			}
 		}
 		if msg.Type == MsgVote {
@@ -2917,8 +2927,8 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	targetView := e.viewAfterTC(tc.View)
 	if targetView <= currentView {
 		if held := e.roundState.HighestTC(); held != nil && tc.View <= held.View &&
-			tc.HighQC.View <= e.roundState.LockedQC().View {
-			return nil // not higher, and its HighQC is not above the lock: nothing to adopt
+			e.certAddsNothing(&tc.HighQC) {
+			return nil // not higher, and its HighQC adds nothing
 		}
 	}
 	// The carrier's signature first, then the TC and its high QC: a

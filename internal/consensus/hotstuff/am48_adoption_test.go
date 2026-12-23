@@ -112,6 +112,13 @@ func (a *aaEnv) newView(tc TimeoutCertificate) *NewViewMsg {
 		Signature: a.setup.keys[l].Sign(a.e.newViewSigningMessage(view)).Marshal()}
 }
 
+// timedOut notes the own Timeout of view v, without the message.
+func (a *aaEnv) timedOut(v ViewNumber) {
+	a.e.mu.Lock()
+	defer a.e.mu.Unlock()
+	a.e.timerEndedView = v
+}
+
 // aaState is what an adoption may change.
 type aaState struct {
 	View, Lock, Committed, EntryQC, HighTC ViewNumber
@@ -262,7 +269,7 @@ func aaRel(off int) string {
 }
 
 // aaEqualEnters lists the paths whose prepare-domain QC(V) enters V+1: the
-// quorum-derived carriers (AM48 1.2). The beyond-window jump does not check
+// quorum-derived carriers (AM48 1.2), after the own Timeout(V). The beyond-window jump does not check
 // its carrier, so QC(V) stays in place there (n42-52's ruling).
 var aaEqualEnters = map[string]bool{"view_report_qc": true, "view_cert_qc": true}
 
@@ -281,6 +288,9 @@ func aaRunSourceRows(t *testing.T, offs []int) {
 			t.Run(src.name+"/"+aaRel(off), func(t *testing.T) {
 				a := aaNew(t, 0, v, 1)
 				qv := ViewNumber(int(v) + off)
+				if off == 0 && aaEqualEnters[src.name] {
+					a.timedOut(v)
+				}
 				before := a.state()
 				if err := src.deliver(a, a.prepareQC(qv)); err != nil {
 					t.Logf("deliver: %v", err)
@@ -382,7 +392,7 @@ func TestAM48_CommitDomainQEqualViewEntersNext(t *testing.T) {
 	}
 }
 
-// TestAM48_DecideAboveViewEntersQPlus1 and the late Decide in place.
+// TestAM48_DecideAboveViewEntersQPlus1 and the late Decide, which commits in place.
 func TestAM48_DecideRows(t *testing.T) {
 	const v ViewNumber = 21
 	for _, off := range []int{-1, 3} {
@@ -396,8 +406,8 @@ func TestAM48_DecideRows(t *testing.T) {
 			a.invariant("decide")
 			got := a.state()
 			if off < 0 {
-				if got.View != v || got.Lock != qv || got.Committed != 0 || got.C != 3 {
-					t.Fatalf("late Decide: state %+v, want in place, nothing committed", got)
+				if got.View != v || got.Lock != qv || got.Committed != qv || got.C != 3 {
+					t.Fatalf("late Decide: state %+v, want in place, committed %d", got, qv)
 				}
 				return
 			}

@@ -379,7 +379,7 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 func (e *ConsensusEngine) jumpToRejectedProposalQC(p *Proposal) error {
 	qc := &p.JustifyQC
 	if qc.View == 0 || !certViewValid(qc.View) ||
-		(qc.View <= e.roundState.CurrentView() && qc.View <= e.roundState.LockedQC().View) {
+		(qc.View <= e.roundState.CurrentView() && e.certAddsNothing(qc)) {
 		return nil
 	}
 	if err := e.verifySender(&ConsensusMsg{Type: MsgProposal, Payload: p}); err != nil {
@@ -458,6 +458,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 
 	// HotStuff-2 safety rule.
 	if !e.roundState.IsSafeToVote(&proposal.JustifyQC) {
+		e.commitByQC(&proposal.JustifyQC, "proposal-justify") // below the lock, but may be a commit not known here
 		return &SafetyViolationError{
 			QCView:     proposal.JustifyQC.View,
 			LockedView: e.roundState.LockedQC().View,

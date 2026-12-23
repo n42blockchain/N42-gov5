@@ -7,10 +7,15 @@
 package hotstuff
 
 import (
+	"bytes"
 	"fmt"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 )
+
+// maxOlderCommits bounds the older CommitQCs remembered as looked up.
+const maxOlderCommits = 256
 
 // adoptSrc names where a verified QC handed to adoptQC came from and what
 // its path does when the QC moves the view (AM48 1.2).
@@ -54,7 +59,8 @@ type adoptSrc struct {
 // With V the current view:
 //   - qc.view < V: the lock is raised in place;
 //   - qc.view == V: in place when the carrier is for a view <= V,
-//     otherwise as entersOnEqual says (then V + 1);
+//     otherwise as entersOnEqual says (then V + 1). A Round-1 QC of a view
+//     whose second round is open here is a PrepareQC message (secondRoundOpen);
 //   - qc.view > V: the node enters qc.view + 1.
 //
 // A TC (src.tc, qc its HighQC) is AM48 1.3: with VAT = viewAfterTC(tc.view)
@@ -62,8 +68,79 @@ type adoptSrc struct {
 // a QC entry (entry QC kept, c reset) only when qc.view + 1 > VAT strictly,
 // otherwise the TC is the entry certificate and c is kept. A stale TC
 // (VAT <= V) moves no view by itself: its HighQC is a 1.2 source carried
-// at VAT. It reports whether the view moved. Caller must hold e.mu.
+// at VAT. It reports whether the view moved. A CommitQC also commits, whatever
+// message brought it (commitByQC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	moved, err := e.adoptQCView(qc, src)
+	if err == nil && qc != nil && !src.decide {
+		e.commitByQC(qc, src.name)
+	}
+	return moved, err
+}
+
+// commitByQC commits the block of a verified CommitQC above the last commit. One
+// at or below it changes nothing, but its block is looked up on the committed
+// chain (OutputOlderCommitQC). Whether the block extends that chain is checked
+// where the commit is applied, as for every commit: a conflict halts, a missing
+// block is fetched and the commit waits. The view, its timer and the timeout
+// count stay as they are. Profile 1 only. Caller must hold e.mu.
+func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
+	last := e.roundState.LastCommittedQC()
+	if !e.profile1() || qc.View == 0 || qc.View == last.View && qc.BlockHash == last.BlockHash {
+		return
+	}
+	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
+	// The caller verified qc in one of the domains, so the cache tells which.
+	if e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) || e.verifyCommitQCWithSet(qc, vs) != nil {
+		return
+	}
+	committed := qc.Clone()
+	if qc.View <= last.View {
+		if !e.olderCommits[qc.BlockHash] {
+			if len(e.olderCommits) >= maxOlderCommits {
+				clear(e.olderCommits)
+			}
+			if e.emit(EngineOutput{Type: OutputOlderCommitQC, View: qc.View, Hash: qc.BlockHash, QC: &committed}) == nil {
+				e.olderCommits[qc.BlockHash] = true
+			}
+		}
+		return
+	}
+	// Dropped (emit logs it), the commit is taken from the next copy.
+	if e.emit(EngineOutput{Type: OutputBlockCommitted, View: qc.View, Hash: qc.BlockHash, QC: &committed}) == nil {
+		log.Info("hotstuff: committing on a CommitQC", "source", source, "view", qc.View,
+			"blockHash", qc.BlockHash, "currentView", e.roundState.CurrentView())
+		e.roundState.setLastCommittedQC(qc)
+	}
+}
+
+// certAddsNothing reports whether a certificate a message carries needs no look:
+// it is not above the lock and, on profile 1, cannot be a CommitQC above the
+// last commit. The lock itself is known when it is a Round-1 QC; a CommitQC that
+// is the lock without a commit (its output was dropped) is taken again. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) certAddsNothing(qc *QuorumCertificate) bool {
+	lock := e.roundState.LockedQC()
+	if qc.View > lock.View {
+		return false
+	}
+	if !e.profile1() || qc.View <= e.roundState.LastCommittedQC().View {
+		return true
+	}
+	return qc.View == lock.View && bytes.Equal(qc.AggregateSignature, lock.AggregateSignature) &&
+		e.certCache.qcCached(lock, e.resolveQCValidatorSet(lock.View, len(lock.Signers)), e.voteSigningMessage(lock.View, lock.BlockHash))
+}
+
+// ForgetOlderCommit lets the next copy of an older CommitQC be looked up again:
+// its block could not be placed yet.
+func (e *ConsensusEngine) ForgetOlderCommit(hash types.Hash) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.olderCommits, hash)
+}
+
+// adoptQCView is adoptQC's view and lock part. Caller must hold e.mu.
+func (e *ConsensusEngine) adoptQCView(qc *QuorumCertificate, src adoptSrc) (bool, error) {
 	if qc == nil {
 		return false, nil
 	}
@@ -90,6 +167,8 @@ func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, er
 	switch {
 	case qc.View > v:
 		return e.enterAdopted(qc, qc.View+1, src)
+	case qc.View == v && src.quorum && !src.decide && e.secondRoundOpen(v) && !e.qcInCommitDomain(qc):
+		return false, e.takeCurrentPrepareQC(qc, src)
 	case qc.View == v && e.entersOnEqual(qc, src):
 		return e.enterAdopted(qc, v+1, src)
 	default:
@@ -130,6 +209,26 @@ func (e *ConsensusEngine) entersOnEqual(qc *QuorumCertificate, src adoptSrc) boo
 		// prepare-domain QC(V); until B+ lands the QC stays in place.
 		return false
 	}
+}
+
+// secondRoundOpen reports whether the second round of the current view v is
+// still open here: until the own Timeout(v), or the end of the view timer for a
+// node that signs none. Caller must hold e.mu.
+func (e *ConsensusEngine) secondRoundOpen(v ViewNumber) bool {
+	return e.profile1() && !e.roundState.TimedOutInView(v) && e.timerEndedView < v
+}
+
+// takeCurrentPrepareQC takes a verified Round-1 QC of the current view that came
+// in a view_cert reply or a view report as the leader's PrepareQC message: the
+// lock rises in place, and a member that does not lead casts its CommitVote. The
+// view moves on by the CommitQC, or by a reply after the own Timeout. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) takeCurrentPrepareQC(qc *QuorumCertificate, src adoptSrc) error {
+	e.raiseLockInPlace(qc, src)
+	if e.isLeader(e.myIndex, qc.View, e.validatorSet()) {
+		return nil
+	}
+	return e.processPrepareQC(&PrepareQCMsg{View: qc.View, BlockHash: qc.BlockHash, QC: qc.Clone()}, msgTiming{})
 }
 
 // qcInCommitDomain reports whether qc, already verified in some domain,

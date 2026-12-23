@@ -543,7 +543,7 @@ var ErrRestartCommittedConflictsMarker = errors.New("hotstuff: the verified comm
 // does not lie on the marker's chain: above the marker it must extend it, at
 // the marker's height it must be it, below it must be its ancestor. A side
 // that cannot be decided from the stored headers (missing header, walk past
-// chMaxWalk) passes here; the vote rule then waits on it. Every outcome is
+// chMaxWalk) passes here; the vote rule takes the higher of the two. Every outcome is
 // logged once per start, so an operator can tell a checked pass from one
 // that could not be decided. source names where C came from. Caller must
 // hold e.mu.
@@ -560,7 +560,7 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 		"committedView", qc.View, "committedBlock", qc.BlockHash, "source", source)
 	undecided := func(reason string, extra ...interface{}) error {
 		log.Warn("hotstuff: restart committed QC not checked against the committed-head marker; "+
-			"the vote rule waits on it", append([]interface{}{"reason", reason,
+			"the vote rule takes the higher of the two, and waits while the header of this one is missing", append([]interface{}{"reason", reason,
 			"committedView", qc.View, "committedBlock", qc.BlockHash}, extra...)...)
 		return nil
 	}

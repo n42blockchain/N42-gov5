@@ -264,6 +264,9 @@ func (n *lostNet) votesIn17(i int) int {
 	n.t.Helper()
 	e, ch, a, d := n.engines[i], n.outs[i], n.blocks["A"], types.Hash{0x44, 17}
 	qc16 := p1VoteQC(n.t, n.setup, p1TestIdentity, 16, a)
+	e.mu.Lock()
+	e.timerEndedView = 16 // the own timer of view 16 has ended
+	e.mu.Unlock()
 	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 16, QC: &qc16}); err != nil {
 		n.t.Fatal(err)
 	}

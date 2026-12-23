@@ -12,12 +12,17 @@
 // validator set of that view, and late votes are kept as they arrive,
 // unverified. A signature is checked only when two votes of one voter and
 // round differ, so an honest late vote costs one map lookup and insert.
-// No QC is re-formed and nothing else is done with late votes.
+//
+// On profile 1 the leader also goes on collecting the CommitVotes of the last
+// openLedViews views it led and left without a commit, until a commit at or
+// above them is known. A quorum there gives the CommitQC and the Decide as in
+// the view itself. Nothing is signed for a view that was left.
 
 package hotstuff
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
@@ -26,6 +31,10 @@ import (
 // lateVoteWindow is how many views back a late vote is still checked
 // (AM34 item 6 requires at least 3).
 const lateVoteWindow = 8
+
+// openLedViews is how many views without a commit a leader goes on collecting
+// CommitVotes for. lateVoteWindow bounds them too.
+const openLedViews = 4
 
 // signedVote is one vote: the block hash and its signature bytes.
 type signedVote struct {
@@ -62,6 +71,8 @@ type closedLedView struct {
 	vs      *ValidatorSet
 	prepare *lateVoteBook
 	commit  *lateVoteBook
+	// open collects the CommitVotes of a view left without a commit, else nil.
+	open *VoteCollector
 }
 
 // closeLedView keeps the R1 and commit votes of the view being left when this
@@ -73,7 +84,12 @@ func (e *ConsensusEngine) closeLedView() {
 	if vs == nil || !e.isLeader(e.myIndex, view, vs) {
 		return
 	}
+	var open *VoteCollector
+	if e.profile1() && e.commitCollector != nil && e.roundState.LastCommittedQC().View < view {
+		open = e.commitCollector // holds every vote: processCommitVote leaves none in its buffer
+	}
 	rec := &closedLedView{
+		open:    open,
 		view:    view,
 		vs:      vs,
 		prepare: newLateVoteBook(e.equivocationTracker, e.equivocationSigs),
@@ -86,6 +102,64 @@ func (e *ConsensusEngine) closeLedView() {
 		}
 	}
 	e.closedLedViews = append(kept, rec)
+	for i, n := len(e.closedLedViews)-1, 0; i >= 0; i-- {
+		if c := e.closedLedViews[i]; c.open != nil {
+			if n++; n > openLedViews {
+				c.open = nil
+			}
+		}
+	}
+}
+
+// countLateCommitVote adds a CommitVote for a view this node led and left
+// without a commit, and commits the block when the votes reach the quorum. The
+// vote went through checkLateCommitVote. Caller must hold e.mu.
+func (e *ConsensusEngine) countLateCommitVote(cv *CommitVote) error {
+	i := slices.IndexFunc(e.closedLedViews, func(c *closedLedView) bool { return c.view == cv.View })
+	if i < 0 || e.closedLedViews[i].open == nil {
+		return nil
+	}
+	rec := e.closedLedViews[i]
+	if e.roundState.LastCommittedQC().View >= rec.view {
+		rec.open = nil
+		return nil
+	}
+	// reported: this vote or an earlier one was the second half of a pair.
+	if cv.BlockHash != rec.open.BlockHash() || rec.open.HasVoted(cv.Voter) || rec.commit.reported[cv.Voter] {
+		return nil
+	}
+	pk, err := rec.vs.GetPublicKey(cv.Voter)
+	if err != nil {
+		return err
+	}
+	msg := e.commitSigningMessage(rec.view, cv.BlockHash)
+	if !VerifyBLSSignature(cv.Signature, pk, msg) {
+		return &InvalidSignatureError{View: rec.view, ValidatorIndex: cv.Voter}
+	}
+	if err := rec.open.AddVerifiedVoteFromBytes(cv.Voter, cv.Signature); err != nil {
+		return err
+	}
+	rec.commit.verified[cv.Voter] = signedVote{hash: cv.BlockHash, sig: bytes.Clone(cv.Signature)}
+	delete(rec.commit.late, cv.Voter)
+	if !rec.open.HasQuorum(rec.vs.QuorumSize()) {
+		return nil
+	}
+	qc, err := rec.open.BuildQCWithMessage(rec.vs, msg)
+	if err != nil {
+		return err
+	}
+	log.Info("hotstuff: late commit votes reached the quorum", "view", rec.view,
+		"blockHash", qc.BlockHash, "currentView", e.roundState.CurrentView())
+	if err := e.emit(EngineOutput{Type: OutputBroadcast, Message: &ConsensusMsg{
+		Type: MsgDecide, Payload: &Decide{View: rec.view, BlockHash: qc.BlockHash, CommitQC: qc.Clone()},
+	}}); err != nil {
+		log.Warn("hotstuff: the late Decide was not sent", "view", rec.view, "err", err)
+	}
+	_, err = e.adoptQC(qc, adoptSrc{name: "late-commit-votes", carrierView: rec.view})
+	if e.roundState.LastCommittedQC().View >= rec.view {
+		rec.open = nil // else the next vote commits
+	}
+	return err
 }
 
 // checkLateVote checks an R1 vote for a view this node has left.

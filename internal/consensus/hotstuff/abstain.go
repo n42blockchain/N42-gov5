@@ -85,8 +85,8 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	}
 	commit := e.persistableCommitted() // the highest one whose block is on the own chain
 	known := max(e.collectedFloor, e.leastFloor)
-	// A CommitQC that came by another road than a Decide of the own view is the
-	// lock only.
+	// A CommitQC may be the lock only: one restored from the record, or one whose
+	// commit output was dropped.
 	if lock := e.roundState.LockedQC(); lock.View > max(commit.View, known) && !e.commitUnplaced(lock) && e.adoptedCommitQC(lock) {
 		commit = lock.Clone()
 	}

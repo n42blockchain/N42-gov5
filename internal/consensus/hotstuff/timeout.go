@@ -59,6 +59,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		return nil
 	}
 
+	e.timerEndedView = view
 	if e.silentLocked() {
 		return e.silentTimeoutLocked(view, cause)
 	}
@@ -328,7 +329,7 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 
 	// AM38 item 1: adopt a high QC above our lock, from a signed timeout only;
 	// one left to the batch path pays its individual check here.
-	if !own && timeout.HighQC.View > e.roundState.LockedQC().View {
+	if !own && !e.certAddsNothing(&timeout.HighQC) {
 		if !signed && !e.verifyTimeoutSignature(vs, timeout) {
 			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
 		}
@@ -442,12 +443,16 @@ func (e *ConsensusEngine) joinTimeoutAtFPlusOne(view ViewNumber, vs *ValidatorSe
 // (persistableLock). This matches the TC, NewView and SyncInfo adoptions.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) (bool, error) {
-	if timeout.HighQC.View <= e.roundState.LockedQC().View {
+	if e.certAddsNothing(&timeout.HighQC) {
 		return false, nil
 	}
-	log.Info("hotstuff: timeout's high QC above the lock (AM38)",
+	logf := log.Info
+	if timeout.HighQC.View <= e.roundState.LockedQC().View {
+		logf = log.Debug // the lock stays; a commit logs itself
+	}
+	logf("hotstuff: adopting a timeout's high QC (AM38)",
 		"timeoutView", timeout.View, "sender", timeout.Sender,
-		"oldLockView", e.roundState.LockedQC().View, "newLockView", timeout.HighQC.View,
+		"oldLockView", e.roundState.LockedQC().View, "qcView", timeout.HighQC.View,
 		"tMs", time.Now().UnixMilli())
 	// Every caller verified the sender's signature first.
 	return e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout", carrierView: timeout.View, carrierVerified: true})
@@ -457,10 +462,10 @@ func (e *ConsensusEngine) adoptTimeoutHighQC(timeout *TimeoutMessage) (bool, err
 // node does not otherwise act on (a late or unauthenticated carrier) -- in
 // either signing domain, as every embedded QC, and adopts it into the lock
 // (AM38 item 1, v1.3.1 G2). A QC authenticates itself, so the carrier need
-// not. The BLS check runs only when qc is above the lock. Caller must hold
-// e.mu.
+// not. The BLS check runs only when qc can add something (certAddsNothing).
+// Caller must hold e.mu.
 func (e *ConsensusEngine) adoptEmbeddedQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
-	if qc == nil || qc.View <= e.roundState.LockedQC().View || !certViewValid(qc.View) {
+	if qc == nil || e.certAddsNothing(qc) || !certViewValid(qc.View) {
 		return false, nil
 	}
 	if err := e.verifyEmbeddedQC(qc); err != nil {
@@ -487,7 +492,7 @@ func (e *ConsensusEngine) adoptPrepareDomainQC(qc *QuorumCertificate, src adoptS
 // adoptLateMessageQC (v1.3.1 G2) adopts the certificates a message for a
 // view this node has already left carries: a PrepareQC message's QC
 // (bound to its envelope), a proposal's justify and piggybacked PrepareQC.
-// Each is verified only when above the lock. Caller must hold e.mu.
+// Each is verified only when it can add something (certAddsNothing). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 	switch msg.Type {
 	case MsgPrepareQC:
@@ -506,8 +511,8 @@ func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 		}
 	case MsgProposal:
 		if p, ok := msg.Payload.(*Proposal); ok && p != nil {
-			if lock := e.roundState.LockedQC().View; p.JustifyQC.View <= lock && (p.PrepareQC == nil || p.PrepareQC.View <= lock) {
-				return nil // nothing above the lock: no crypto
+			if e.certAddsNothing(&p.JustifyQC) && (p.PrepareQC == nil || p.PrepareQC.View <= e.roundState.LockedQC().View) {
+				return nil // nothing to learn: no crypto
 			}
 			if err := e.verifySender(msg); err != nil {
 				return err
@@ -585,9 +590,9 @@ func (e *ConsensusEngine) timeoutVerifyInputs(timeout *TimeoutMessage) (bls.Publ
 // adoptLateTimeoutHighQC handles a timeout for a view this node has already
 // left (AM38 item 1): it is not counted anywhere, but its high QC is adopted
 // once the sender's signature (against the set of that view) and the QC
-// verify. Only a QC above the lock costs any crypto. Caller must hold e.mu.
+// verify. Only a QC that can add something costs any crypto. Caller must hold e.mu.
 func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) error {
-	if timeout == nil || timeout.HighQC.View <= e.roundState.LockedQC().View {
+	if timeout == nil || e.certAddsNothing(&timeout.HighQC) {
 		return nil
 	}
 	vs := e.p1Set
@@ -971,14 +976,15 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 }
 
 // adoptLateDecideQC (AM38 item 1, v1.3.1 G2(c)) adopts the CommitQC of a
-// Decide for a view this node has already left when it is above the lock.
+// Decide for a view this node has already left when it is above the lock. On
+// profile 1 it also commits its block (commitByQC).
 // The certificate is checked exactly as processDecide checks a current one
 // (quorum size, view and block binding, commit-domain aggregate) before it
-// touches the lock; nothing is committed and no vote is cast here. Caller
-// must hold e.mu.
+// touches the lock; no vote is cast here. Caller must hold e.mu.
 func (e *ConsensusEngine) adoptLateDecideQC(decide *Decide) error {
 	qc := &decide.CommitQC
-	if qc.View <= e.roundState.LockedQC().View {
+	last := e.roundState.LastCommittedQC()
+	if qc.View <= e.roundState.LockedQC().View && (!e.profile1() || qc.View == last.View && qc.BlockHash == last.BlockHash) {
 		return nil
 	}
 	if qc.View != decide.View || qc.BlockHash != decide.BlockHash ||
@@ -998,7 +1004,7 @@ func (e *ConsensusEngine) adoptLateDecideQC(decide *Decide) error {
 // the lock, once the QC verifies (in either signing domain, as every
 // embedded QC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptLateNewViewQC(nv *NewViewMsg) error {
-	if nv.TimeoutCert.HighQC.View <= e.roundState.LockedQC().View {
+	if e.certAddsNothing(&nv.TimeoutCert.HighQC) {
 		return nil
 	}
 	if err := e.verifySender(&ConsensusMsg{Type: MsgNewView, Payload: nv}); err != nil {
