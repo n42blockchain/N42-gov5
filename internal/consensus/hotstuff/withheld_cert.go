@@ -193,10 +193,6 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 			delete(e.lateAnswered, v)
 		}
 	}
-	if e.lateAnswered == nil {
-		e.lateAnswered = make(map[ViewNumber]time.Time)
-	}
-	e.lateAnswered[w] = time.Now()
 	log.Warn("hotstuff: no certificate to show that leads past a lower view, signing its Timeout too", "timeoutView", w, "view", view, "sender", timeout.Sender)
 	if err := e.emit(EngineOutput{
 		Type: OutputBroadcast,
@@ -211,6 +207,10 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 	}); err != nil {
 		return err
 	}
+	if e.lateAnswered == nil {
+		e.lateAnswered = make(map[ViewNumber]time.Time)
+	}
+	e.lateAnswered[w] = time.Now()
 	metricTimeoutSent("late-answer").Inc()
 	return nil
 }
