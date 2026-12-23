@@ -222,7 +222,6 @@ type ConsensusEngine struct {
 	// populated ONLY by EventBlockHeaderKnown (the block has neither been
 	// checked nor imported yet) -- see onBlockHeaderKnown.
 	headerKnownFIFO  []types.Hash
-	pendingTxRoots   map[types.Hash]types.Hash // blockHash → expected TxRootHash (DA verification)
 	pendingProposals map[ViewNumber]types.Hash // view → proposed blockHash awaiting local import before the prepare vote (import-gated voting)
 	// pendingJustifyBlocks records, per view, the proposal's JustifyQC.BlockHash
 	// so the import-gated vote can enforce the HotStuff extends rule (the
@@ -322,6 +321,9 @@ type ConsensusEngine struct {
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
 	p1SetHint atomic.Pointer[ValidatorSet]
+	// good holds the checks that succeeded, those made before the engine
+	// saw the message included (msg_check.go). It has its own leaf lock.
+	good *goodChecks
 	// p1HeaderViews (AM38 item 6) holds the view that each block header
 	// passing the profile-1 vote-time header check carries in its extraData,
 	// recorded by VoteGateHeaderCheck off the engine goroutine. Guarded by
@@ -346,6 +348,9 @@ type ConsensusEngine struct {
 	// view, never leads it, so a message it calls stale is stale. Zero means
 	// unknown.
 	viewHint atomic.Uint64
+	// lockHint mirrors the view of roundState's lock in the same way; the
+	// round state writes it (RoundState.shareLock).
+	lockHint atomic.Uint64
 	// viewCertObs is the view_cert client (TC gap rule R3), told of every
 	// own Timeout and every view entered. Set once before the engine runs;
 	// called under e.mu, so it must not block or take e.mu.
@@ -1459,6 +1464,7 @@ func NewConsensusEngineWithEpochManager(
 	outputCh chan<- EngineOutput,
 ) *ConsensusEngine {
 	e := &ConsensusEngine{
+		good:                      newGoodChecks(),
 		myIndex:                   myIndex,
 		secretKey:                 secretKey,
 		epochManager:              epochManager,
@@ -1470,7 +1476,6 @@ func NewConsensusEngineWithEpochManager(
 		executedBlocks:            make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
-		pendingTxRoots:            make(map[types.Hash]types.Hash),
 		pendingProposals:          make(map[ViewNumber]types.Hash),
 		pendingJustifyBlocks:      make(map[ViewNumber]types.Hash),
 		equivocationTracker:       make(map[ValidatorIndex]types.Hash),
@@ -1484,6 +1489,7 @@ func NewConsensusEngineWithEpochManager(
 	// Seed the first view's timing from the round state so the very first
 	// committed view is reported under its real view number.
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
+	e.roundState.shareLock(&e.lockHint)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
 	e.syncPacemakerCommittee()
@@ -1526,6 +1532,7 @@ func WithRecoveredState(
 	}
 
 	e := &ConsensusEngine{
+		good:                      newGoodChecks(),
 		myIndex:                   myIndex,
 		secretKey:                 secretKey,
 		epochManager:              epochManager,
@@ -1537,7 +1544,6 @@ func WithRecoveredState(
 		executedBlocks:            make(map[types.Hash]bool),
 		importedParents:           make(map[types.Hash]types.Hash),
 		checkedBlocks:             make(map[types.Hash]bool),
-		pendingTxRoots:            make(map[types.Hash]types.Hash),
 		pendingProposals:          make(map[ViewNumber]types.Hash),
 		pendingJustifyBlocks:      make(map[ViewNumber]types.Hash),
 		equivocationTracker:       make(map[ValidatorIndex]types.Hash),
@@ -1549,6 +1555,7 @@ func WithRecoveredState(
 		certCache:                 newVerifiedCertCache(verifiedCertCacheSize),
 	}
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
+	e.roundState.shareLock(&e.lockHint)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
 	e.syncPacemakerCommittee()
@@ -1623,6 +1630,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 		committedQC = cur.Clone()
 	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
+	e.roundState.shareLock(&e.lockHint)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	// AM48 5a': the vote watermarks held in memory survive the new round
 	// state; RestoreVoteCommitments then only raises them.
@@ -2684,7 +2692,8 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		// v1.3.1 G2: a late PrepareQC or proposal still carries verifiable
 		// certificates; those above the lock raise it.
 		adoptErr := e.adoptLateMessageQC(&msg)
-		if msg.Type == MsgProposal {
+		var forged *InvalidSignatureError
+		if msg.Type == MsgProposal && !errors.As(adoptErr, &forged) {
 			if p, ok := msg.Payload.(*Proposal); ok {
 				e.checkStaleProposal(p)
 			}
@@ -2875,7 +2884,7 @@ func extractHighTCFromMessage(msg *ConsensusMsg) *TimeoutCertificate {
 // views never violates the voting rule.
 //
 // Nothing is taken from a rejected carrier: the TC is used only once the
-// carrier itself passes its own checks (verifyTCCarrier: view bound,
+// carrier itself passes its own checks (verifySender: view bound,
 // member sender, signature). Both checks run only for a TC that would be
 // acted on (it advances the view or is above the held TC), so the common
 // case, a carrier repeating the TC already held, costs no pairing.
@@ -2893,16 +2902,14 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 			return nil // not higher, and its HighQC is not above the lock: nothing to adopt
 		}
 	}
-	// Verify the TC and its embedded high_qc, then the carrier, before
-	// acting on it. The TC goes first: its result is cached (a success, or
-	// a failed aggregate, V14-3), so a re-sent forged TC costs no pairing
-	// on repeats, whatever carries it.
-	if err := e.verifySyncInfoTC(tc); err != nil {
-		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
+	// The carrier's signature first, then the TC and its high QC: a
+	// certificate is looked at only when a member brings it.
+	if err := e.verifySender(msg); err != nil {
+		log.Debug("ignoring piggybacked TC: carrier rejected", "tcView", tc.View, "err", err)
 		return nil
 	}
-	if err := e.verifyTCCarrier(msg); err != nil {
-		log.Debug("ignoring piggybacked TC: carrier rejected", "tcView", tc.View, "err", err)
+	if err := e.verifySyncInfoTC(tc); err != nil {
+		log.Debug("ignoring piggybacked TC", "tcView", tc.View, "err", err)
 		return nil
 	}
 
@@ -2921,53 +2928,22 @@ func (e *ConsensusEngine) processEmbeddedTC(msg *ConsensusMsg) error {
 	return e.syncInfoTCJump(tc)
 }
 
-// verifyTCCarrier runs the carrier's own checks before its piggybacked TC
-// is used: the carrier's view is within the bound (non-zero, not 2^64-1),
-// its sender is a member of the set for that view (the genesis set on
-// profile 1) and its signature verifies over the carrier's signing message
-// in this chain's domain. Caller must hold e.mu.
-func (e *ConsensusEngine) verifyTCCarrier(msg *ConsensusMsg) error {
-	var (
-		view   ViewNumber
-		signer ValidatorIndex
-		sig    []byte
-		signed func() []byte
-	)
-	switch p := msg.Payload.(type) {
-	case *Vote:
-		view, signer, sig = p.View, p.Voter, p.Signature
-		signed = func() []byte { return e.voteSigningMessage(p.View, p.BlockHash) }
-	case *CommitVote:
-		view, signer, sig = p.View, p.Voter, p.Signature
-		signed = func() []byte { return e.commitSigningMessage(p.View, p.BlockHash) }
-	case *TimeoutMessage:
-		view, signer, sig = p.View, p.Sender, p.Signature
-		signed = func() []byte { return e.timeoutSigningMessage(p.View) }
-	default:
-		return errors.New("not a TC carrier")
+// errNoSender: a PrepareQC and a Decide message name no sender and are not
+// signed; their certificate is all there is to check.
+var errNoSender = errors.New("message names no sender")
+
+// verifySender runs a message's own checks before any certificate it carries
+// is looked at: its view is within the bound (non-zero, not 2^64-1), its
+// sender is a member of the set for that view (the genesis set on profile 1)
+// and its signature verifies over the message's signing bytes in this chain's
+// domain. Whether a proposer or a NewView's sender leads the view is not
+// checked here. Caller must hold e.mu.
+func (e *ConsensusEngine) verifySender(msg *ConsensusMsg) error {
+	from, err := e.senderOf(msg)
+	if err != nil {
+		return err
 	}
-	if view == 0 || !certViewValid(view) {
-		return fmt.Errorf("carrier view %d out of bounds", view)
-	}
-	if len(sig) == 0 {
-		return errors.New("carrier unsigned")
-	}
-	member := false
-	msgBytes := signed()
-	for _, vs := range e.carrierKeySets(view) {
-		pk, err := vs.GetPublicKey(signer)
-		if err != nil {
-			continue
-		}
-		member = true
-		if VerifyBLSSignature(sig, pk, msgBytes) {
-			return nil
-		}
-	}
-	if !member {
-		return fmt.Errorf("carrier sender %d is not a member", signer)
-	}
-	return &InvalidSignatureError{View: view, ValidatorIndex: signer}
+	return e.verifySenderIn(from, e.carrierKeySets(from.view))
 }
 
 // carrierKeySets lists the validator sets a carrier's sender key is looked
@@ -3029,6 +3005,9 @@ func (e *ConsensusEngine) tryQCViewJump(msg *ConsensusMsg, msgView ViewNumber) (
 	qc := extractQCFromMessage(msg)
 	if qc == nil || qc.View == 0 {
 		return false, nil
+	}
+	if err := e.verifySender(msg); err != nil && !errors.Is(err, errNoSender) {
+		return false, err
 	}
 	if e.verifyJumpQC(qc, msg.Type) != nil {
 		return false, nil

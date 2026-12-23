@@ -9,7 +9,11 @@
 
 package hotstuff
 
-import "github.com/n42blockchain/N42/common/types"
+import (
+	"sync/atomic"
+
+	"github.com/n42blockchain/N42/common/types"
+)
 
 // RoundState tracks the state of the current consensus round (view).
 //
@@ -37,6 +41,22 @@ type RoundState struct {
 	// highestTimeoutView is the highest view this node sent a Timeout for
 	// (E7a); journalled before the Timeout is sent and restored on restart.
 	highestTimeoutView ViewNumber
+
+	lockHint *atomic.Uint64 // follows lockedQC.View when set (shareLock)
+}
+
+// shareLock makes h follow the view of the lock, for readers without the
+// engine's lock.
+func (rs *RoundState) shareLock(h *atomic.Uint64) {
+	rs.lockHint = h
+	rs.setLock(rs.lockedQC)
+}
+
+func (rs *RoundState) setLock(qc QuorumCertificate) {
+	rs.lockedQC = qc
+	if rs.lockHint != nil {
+		rs.lockHint.Store(qc.View)
+	}
 }
 
 // NewRoundState creates a new round state starting at view 1.
@@ -100,7 +120,7 @@ func (rs *RoundState) EnterPreCommit() {
 func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 	rs.phase = PhaseCommitted
 	if commitQC.View > rs.lockedQC.View {
-		rs.lockedQC = commitQC.Clone()
+		rs.setLock(commitQC.Clone())
 	}
 	if commitQC.View >= rs.lastCommittedQC.View {
 		rs.lastCommittedQC = commitQC.Clone()
@@ -242,7 +262,7 @@ func (rs *RoundState) ResetConsecutiveTimeouts() {
 // UpdateLockedQC updates the locked QC if the given QC has a higher view.
 func (rs *RoundState) UpdateLockedQC(qc *QuorumCertificate) {
 	if qc.View > rs.lockedQC.View {
-		rs.lockedQC = qc.Clone()
+		rs.setLock(qc.Clone())
 	}
 }
 

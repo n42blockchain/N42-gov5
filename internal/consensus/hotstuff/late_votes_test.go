@@ -134,6 +134,31 @@ func TestLateCommitVoteForgedFirstIsReplaced(t *testing.T) {
 	assertVotePair(t, setup, ev[0], outside)
 }
 
+// The evidence pair of a late commit vote is complete in any order, also beside
+// votes with a false signature.
+func TestLateCommitVotePairInAnyOrder(t *testing.T) {
+	for _, order := range []string{"ffrs", "rfs", "frfs"} { // forged, real first, second
+		setup, e, out, outside := lateCommitLeader(t)
+		n := 0
+		for _, step := range order {
+			ev := lateCommitEvent(e, setup, 1, outside, lateHashA)
+			switch step {
+			case 'f':
+				ev.Msg.Payload.(*CommitVote).Signature = setup.keys[n%2].Sign(e.commitSigningMessage(1, lateHashA)).Marshal() // wrong keys
+				n++
+			case 's':
+				ev = lateCommitEvent(e, setup, 1, outside, lateHashB)
+			}
+			_ = e.ProcessEvent(ev)
+		}
+		ev := commitEvidence(t, out)
+		if len(ev) != 1 {
+			t.Fatalf("%s: got %d evidence outputs, want 1", order, len(ev))
+		}
+		assertVotePair(t, setup, ev[0], outside)
+	}
+}
+
 // A badly signed conflicting late vote is not evidence.
 func TestLateCommitVoteBadSecondSignature(t *testing.T) {
 	setup, e, out, _ := lateCommitLeader(t)

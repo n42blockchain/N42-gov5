@@ -653,7 +653,6 @@ type Service struct {
 	// limit, and the Timeouts it delivered (checked by the gossip path).
 	consensusMsgNet   ConsensusMsgNetwork
 	consensusMsgLimit *consensusMsgLimiter
-	consensusMsgSeen  consensusMsgSeen
 	// consensusMsgSend is the sender's per-peer back-off state.
 	consensusMsgSend consensusMsgSendState
 	// consensusMsgVerifySlots bounds concurrent transport signature checks.
@@ -661,6 +660,7 @@ type Service struct {
 	// consensusMsgGossipForwardOnly counts gossip copies forwarded but not
 	// handed to the engine because the AM42 transport delivered them.
 	consensusMsgGossipForwardOnly atomic.Uint64
+	ownTimeout                    ownTimeout // msg_repeat.go
 	voteStoreClose                sync.Once
 	engine                        *HotStuff
 	p2p                           P2PPublisher
@@ -683,6 +683,11 @@ type Service struct {
 	gossipTopic  string // fully qualified gossip topic string
 	rpcTopic     string // fully qualified RPC topic string
 	h2V4Identity *H2V4ChainIdentity
+
+	// passed and checkCost serve judgeMessage (gossip_validator.go).
+	passed    *passedMessages
+	checkCost *checkBudget
+	far       *farMessages
 
 	decodeFailures atomic.Uint64 // inbound consensus messages that did not decode
 
@@ -796,6 +801,9 @@ func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpc
 		notifiedEarly:     make(map[types.Hash]struct{}),
 		productionRetry:   make(chan struct{}, 1),
 		leaderBuildRetry:  make(chan types.Hash, 4),
+		passed:            newPassedMessages(),
+		checkCost:         newCheckBudget(nil, time.Now()),
+		far:               newFarMessages(nil),
 	}
 }
 
@@ -1362,6 +1370,9 @@ func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
 	}
 	// AM42 item 2: a re-broadcast (or the item-1 announce) also goes point to
 	// point, since gossip holds back a byte-identical repeat.
+	if output.Message.Type == MsgTimeout {
+		s.noteOwnTimeout(output.Message, false)
+	}
 	if output.Direct {
 		s.sendConsensusMsgDirect(output.Message)
 	}
@@ -1629,6 +1640,7 @@ func (s *Service) subscribeMessages() {
 		defer unregister()
 		s.wg.Add(1)
 		go s.lateGossipLoop(late)
+		s.startHeldLoops(topic, enc)
 	}
 
 	sub, err := s.p2p.SubscribeToTopic(topic, pubsub.WithBufferSize(consensusSubscriptionBuffer))
@@ -2672,9 +2684,11 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 		return
 	}
 	s.probeDecode("rotor")
-	// Process the message as if received via gossip.
-	enc := s.p2p.Encoding()
-	if err := s.processGossipMessage(data, enc, from, tRx, "rotor"); errors.Is(err, errConsensusField) {
+	if ce := s.consensusEngine(); ce != nil && ce.p1SetHint.Load() != nil {
+		if !s.directStreamMessage(ce, data, from, tRx) {
+			return // false, late or known already: not relayed either
+		}
+	} else if err := s.processGossipMessage(data, s.p2p.Encoding(), from, tRx, "rotor"); errors.Is(err, errConsensusField) {
 		return // dropped by the stateless check: not relayed either
 	}
 
@@ -2698,6 +2712,44 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 		s.rotor.ForwardToTargets(s.ctx, view, vs, leader, myIndex,
 			ds, s.rpcTopic, data)
 	}
+}
+
+// directStreamMessage takes one consensus message of a direct stream through
+// the checks a gossip message passes (profile 1), at the cost of the same
+// budget, and gives it to the engine. It reports whether these bytes were
+// checked, found good and new; only then may they be sent on. A message
+// refused because its peer's line is full can still come by gossip.
+func (s *Service) directStreamMessage(ce *ConsensusEngine, data []byte, from peer.ID, rxAt time.Time) bool {
+	msg, stage, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
+	if err != nil {
+		s.noteDecodeFailure(stage, "rotor", err)
+		return false
+	}
+	if err := checkConsensusMsgFields(msg, ce.p1SetHint.Load()); err != nil {
+		s.noteDecodeFailure("fields", "rotor", err)
+		return false
+	}
+	if err := checkConsensusMsgJustify(msg); err != nil {
+		s.noteDecodeFailure("fields", "rotor", err)
+		return false
+	}
+	if classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) == gossipTooLate || s.checkCost.full(from) {
+		return false
+	}
+	leave, ok := s.checkCost.enter(s.ctx, from)
+	if !ok {
+		return false // the node stops
+	}
+	give, _, err := s.judgeMessage(ce, msg, from, false)
+	leave()
+	if err != nil {
+		s.noteDecodeFailure("signature", "rotor", err)
+		return false
+	}
+	if !give {
+		return false
+	}
+	return !errors.Is(s.processConsensusMsg(msg, from, rxAt, rxAt, "rotor"), errConsensusField)
 }
 
 // Rotor returns the service's Rotor instance for external configuration.

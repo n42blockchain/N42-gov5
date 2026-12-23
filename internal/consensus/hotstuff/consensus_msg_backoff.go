@@ -7,6 +7,7 @@ package hotstuff
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -85,8 +86,8 @@ func (st *consensusMsgSendState) clock() time.Time {
 // admit prunes state of peers no longer listed (a reconnect starts fresh)
 // and returns the sends to make plus the skips by reason. supported may be
 // nil; when it reports true for an unsupported-marked peer the mark is
-// cleared.
-func (st *consensusMsgSendState) admit(listed []peer.ID, supported func(peer.ID) bool) (send []consensusMsgTarget, skips consensusMsgSkips) {
+// cleared. A peer in except keeps its state and gets nothing.
+func (st *consensusMsgSendState) admit(listed []peer.ID, supported func(peer.ID) bool, except ...peer.ID) (send []consensusMsgTarget, skips consensusMsgSkips) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.peers == nil {
@@ -103,6 +104,9 @@ func (st *consensusMsgSendState) admit(listed []peer.ID, supported func(peer.ID)
 		}
 	}
 	for _, pid := range listed {
+		if slices.Contains(except, pid) {
+			continue
+		}
 		ps := st.peers[pid]
 		if ps == nil {
 			ps = &consensusMsgPeerSend{}

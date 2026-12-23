@@ -84,9 +84,9 @@ const lateProposalWindow = lateVoteWindow
 // recorded as equivocation.
 //
 // When the view has no recorded proposal (both proposals of a pair arrived
-// after the view closed), the first stale one is kept unverified for
-// lateProposalWindow views; signatures are checked only when a second one
-// conflicts with it (E15, AM34 item 6).
+// after the view closed), the first one the leader signed is kept for
+// lateProposalWindow views and compared with the ones that follow (E15, AM34
+// item 6).
 func (e *ConsensusEngine) checkStaleProposal(p *Proposal) {
 	if p == nil {
 		return
@@ -125,7 +125,17 @@ func (e *ConsensusEngine) checkLateProposal(p *Proposal) {
 	if err != nil {
 		return
 	}
-	keep := func() {
+	first, seen := e.lateProposals[p.View]
+	if seen && first.BlockHash == p.BlockHash {
+		return
+	}
+	// Only a signed proposal takes the place, so a repeat is judged by the
+	// hash of one the leader did sign.
+	signed := e.proposalSigningMessage(p.View, p.BlockHash)
+	if !VerifyBLSSignature(p.Signature, pk, signed) {
+		return
+	}
+	if !seen {
 		if e.lateProposals == nil {
 			e.lateProposals = make(map[ViewNumber]*Proposal)
 		}
@@ -136,25 +146,9 @@ func (e *ConsensusEngine) checkLateProposal(p *Proposal) {
 		}
 		e.lateProposals[p.View] = &Proposal{View: p.View, BlockHash: p.BlockHash,
 			Proposer: p.Proposer, Signature: append([]byte(nil), p.Signature...)}
-	}
-	first, seen := e.lateProposals[p.View]
-	if !seen {
-		keep()
-		return
-	}
-	if first.BlockHash == p.BlockHash {
-		return
-	}
-	firstSigned := e.proposalSigningMessage(first.View, first.BlockHash)
-	if !VerifyBLSSignature(first.Signature, pk, firstSigned) {
-		keep() // a forged first: the slot goes to this one
-		return
-	}
-	signed := e.proposalSigningMessage(p.View, p.BlockHash)
-	if !VerifyBLSSignature(p.Signature, pk, signed) {
 		return
 	}
 	delete(e.lateProposals, p.View)
-	e.observeProposal(first, pk, firstSigned) // records the first
-	e.observeProposal(p, pk, signed)          // the pair: evidence
+	e.observeProposal(first, pk, e.proposalSigningMessage(first.View, first.BlockHash)) // records the first
+	e.observeProposal(p, pk, signed)                                                    // the pair: evidence
 }

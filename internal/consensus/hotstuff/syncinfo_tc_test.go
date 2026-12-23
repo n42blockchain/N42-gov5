@@ -316,6 +316,16 @@ func TestQCViewJumpBoundToQCView(t *testing.T) {
 			Signature: bytes.Repeat([]byte{0xFF}, 96),
 		},
 	}
+	// Nothing is taken from a message before its sender's signature holds.
+	if err := engine.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: msg}); err == nil {
+		t.Fatal("a proposal with a garbage signature was taken")
+	}
+	if got := engine.roundState.CurrentView(); got != 1 {
+		t.Fatalf("view = %d after a garbage signature, want 1", got)
+	}
+	// A member that signs the absurd view itself gets no farther than its QC.
+	p := msg.Payload.(*Proposal)
+	p.Signature = setup.keys[0].Sign(engine.proposalSigningMessage(p.View, p.BlockHash)).Marshal()
 	if err := engine.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: msg}); err != nil {
 		t.Fatalf("ProcessEvent: %v", err)
 	}

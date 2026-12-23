@@ -9,20 +9,20 @@
 // Receiver order (fixed, n42-52 ruling 2026-12-09): rate limit by
 // transport peer id; decode and AM36 structural checks; receiver not ready
 // (engine missing or service stopped) and, for a Timeout, the committee of
-// its view unknown; a free verify slot; BLS verify; seen-cache fill;
-// engine. Answers: 0 taken or ignored, 1 invalid, 2 busy / not accepted
+// its view unknown; a free verify slot; BLS verify; engine;
+// the record of passed messages (msg_passed.go). Answers: 0 taken or ignored, 1 invalid, 2 busy / not accepted
 // now (rate limit, no verify slot, receiver not ready, unknown committee).
 // A not-ready or unknown-committee request still counts once against its
 // peer's rate budget, adds no penalty, runs no BLS check and never reaches
 // the engine. Only a Timeout reaches the engine; any other kind that
-// passes AM36 is answered 0 and dropped. The rpc path never consults the
-// seen-cache; it fills it, so gossip drops a Timeout rpc already delivered.
+// passes AM36 is answered 0 and dropped. The rpc path never consults that
+// record; it fills it, so a gossip copy of a Timeout rpc already delivered is
+// passed on but not given to the engine again.
 
 package hotstuff
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -58,9 +58,6 @@ const (
 	// transport states no peer limit; above the cap every request is
 	// answered 2.
 	consensusMsgRateCapDefault = 4096
-	// consensusMsgSeenTTL keeps an rpc-delivered Timeout in the seen set the
-	// gossip path checks, as long as the gossip duplicate cache keeps one.
-	consensusMsgSeenTTL = 30 * time.Second
 	// consensusMsgSendTimeout bounds one outbound request.
 	consensusMsgSendTimeout = 2 * time.Second
 )
@@ -77,25 +74,49 @@ type ConsensusMsgNetwork interface {
 	SendConsensusMsg(ctx context.Context, pid peer.ID, envelope []byte, timeout time.Duration) (byte, error)
 }
 
-// consensusMsgKey is the rate-limit key within one peer: kind and view,
-// read from the undecoded bytes (so chosen by the sender).
+// consensusMsgKey is the rate-limit key within one peer: kind, view and, for
+// a Timeout, the signer it names, read from the undecoded bytes (so chosen by
+// the sender). With the signer in it, the Timeouts of others that a peer
+// passes on do not take the place of its own.
 type consensusMsgKey struct {
-	kind byte
-	view uint64
+	kind   byte
+	view   uint64
+	signer ValidatorIndex // 0 for every other kind
 }
 
-// consensusMsgLimiter allows one request per (transport peer, kind, view)
+// consensusMsgMaxQC bounds the encoded high QC in front of the signer: the
+// ssz-max of HotStuffTimeoutMsg.HighQC.
+const consensusMsgMaxQC = 2048
+
+// timeoutSignerAt reads the signer of an undecoded Timeout envelope: the
+// payload is the view, the length of the high QC, the QC and the signer. ok
+// is false when that length is out of bounds or the bytes do not hold it.
+func timeoutSignerAt(envelope []byte) (signer ValidatorIndex, ok bool) {
+	rest := envelope[consensusMsgKeyBytes:]
+	if len(rest) < 4 {
+		return 0, false
+	}
+	qc := binary.LittleEndian.Uint32(rest)
+	if qc > consensusMsgMaxQC || uint64(len(rest)) < 4+uint64(qc)+4 {
+		return 0, false
+	}
+	return ValidatorIndex(binary.LittleEndian.Uint32(rest[4+qc:])), true
+}
+
+// consensusMsgLimiter allows one request per (transport peer, consensusMsgKey)
 // within window(). The view is the sender's choice, so each peer has its
-// own budget of live keys (consensusMsgPeerKeys): a peer that sends at many
+// own budget of live keys (perPeer): a peer that sends at many
 // views is answered 2 itself and cannot crowd out another peer's slots. A
 // global cap backs that up. There is no future-view bound: a restarted
 // joiner must take Timeouts far above its own view.
 type consensusMsgLimiter struct {
-	mu     sync.Mutex
-	peers  map[peer.ID]map[consensusMsgKey]time.Time
-	total  int
-	cap    int
-	window func() time.Duration
+	mu    sync.Mutex
+	peers map[peer.ID]map[consensusMsgKey]time.Time
+	total int
+	cap   int
+	// perPeer is one peer's budget of live keys.
+	perPeer int
+	window  func() time.Duration
 	// connected reports whether a peer is connected now; nil when the
 	// transport cannot tell. With it, a full backstop evicts departed
 	// peers' entries instead of refusing a connected peer.
@@ -106,26 +127,33 @@ const (
 	// consensusMsgVerifyInFlight bounds concurrent signature checks on the
 	// transport.
 	consensusMsgVerifyInFlight = 32
-	// consensusMsgPeerKeys is one peer's budget of live keys per window.
+	// consensusMsgPeerKeys is the least budget of live keys per peer and
+	// window; consensusMsgPeerKeysFor widens it for a larger committee.
 	consensusMsgPeerKeys = 16
 )
 
 func newConsensusMsgLimiter(window func() time.Duration) *consensusMsgLimiter {
-	return &consensusMsgLimiter{peers: make(map[peer.ID]map[consensusMsgKey]time.Time), cap: consensusMsgRateCapDefault, window: window}
+	return &consensusMsgLimiter{peers: make(map[peer.ID]map[consensusMsgKey]time.Time), cap: consensusMsgRateCapDefault, perPeer: consensusMsgPeerKeys, window: window}
 }
 
 // consensusMsgRateCapFor sizes the global backstop from the transport's
 // peer limit, so connected peers can never fill it: each holds at most
-// consensusMsgPeerKeys live keys, and the factor 2 covers peers that
+// perPeer live keys, and the factor 2 covers peers that
 // disconnected inside the window and were replaced by new ones. Peers that
 // cycle fresh ids faster than that are handled by eviction: a full
 // backstop drops departed peers' entries, oldest first, and never a
 // connected peer's (n42-rs re-review, 2026-12-08).
-func consensusMsgRateCapFor(peerLimit int) int {
+func consensusMsgRateCapFor(peerLimit, perPeer int) int {
 	if peerLimit <= 0 {
-		return consensusMsgRateCapDefault
+		return max(consensusMsgRateCapDefault, perPeer)
 	}
-	return consensusMsgPeerKeys * 2 * peerLimit
+	return perPeer * 2 * peerLimit
+}
+
+// consensusMsgPeerKeysFor leaves a peer room for the Timeouts of every member
+// in four views.
+func consensusMsgPeerKeysFor(members int) int {
+	return max(consensusMsgPeerKeys, 4*members)
 }
 
 // ConsensusMsgPeerLimiter is implemented by a transport that states its
@@ -152,7 +180,7 @@ func (l *consensusMsgLimiter) allow(from peer.ID, k consensusMsgKey, now time.Ti
 			l.total--
 		}
 	}
-	if _, ok := keys[k]; !ok && len(keys) >= consensusMsgPeerKeys {
+	if _, ok := keys[k]; !ok && len(keys) >= l.perPeer {
 		return false
 	}
 	if _, ok := keys[k]; !ok && l.total >= l.cap {
@@ -200,7 +228,7 @@ func (l *consensusMsgLimiter) evictDepartedLocked(from peer.ID) {
 		}
 	}
 	sort.Slice(departed, func(i, j int) bool { return departed[i].at.Before(departed[j].at) })
-	target := l.cap - consensusMsgPeerKeys
+	target := l.cap - l.perPeer
 	for _, e := range departed {
 		if l.total <= target {
 			break
@@ -228,47 +256,6 @@ func (l *consensusMsgLimiter) expireAllLocked(now time.Time, w time.Duration) {
 	}
 }
 
-// consensusMsgSeen is the set of Timeouts delivered over rpc, keyed by the
-// sha256 of their native wire bytes, for consensusMsgSeenTTL.
-type consensusMsgSeen struct {
-	mu     sync.Mutex
-	seen   map[[32]byte]time.Time
-	pruned time.Time
-}
-
-// consensusMsgSeenPrune spaces out full scans of the seen set.
-const consensusMsgSeenPrune = time.Second
-
-func (c *consensusMsgSeen) add(wire []byte, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.seen == nil {
-		c.seen = make(map[[32]byte]time.Time)
-	}
-	if now.Sub(c.pruned) >= consensusMsgSeenPrune {
-		c.pruned = now
-		for k, at := range c.seen {
-			if now.Sub(at) >= consensusMsgSeenTTL {
-				delete(c.seen, k)
-			}
-		}
-	}
-	c.seen[sha256.Sum256(wire)] = now
-}
-
-func (c *consensusMsgSeen) has(wire []byte, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	at, ok := c.seen[sha256.Sum256(wire)]
-	return ok && now.Sub(at) < consensusMsgSeenTTL
-}
-
-func (c *consensusMsgSeen) empty() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.seen) == 0
-}
-
 // consensusMsgWindow is the rate-limit window, base_eff/2, read from the
 // live pacemaker on every request.
 func consensusMsgWindow(ce *ConsensusEngine) func() time.Duration {
@@ -292,8 +279,11 @@ func (s *Service) startConsensusMsgs() {
 	s.consensusMsgNet = net
 	s.consensusMsgLimit = newConsensusMsgLimiter(consensusMsgWindow(ce))
 	s.consensusMsgVerifySlots = make(chan struct{}, consensusMsgVerifyInFlight)
+	if set := ce.p1SetHint.Load(); set != nil {
+		s.consensusMsgLimit.perPeer = consensusMsgPeerKeysFor(int(set.Len()))
+	}
 	if pl, ok := net.(ConsensusMsgPeerLimiter); ok {
-		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit())
+		s.consensusMsgLimit.cap = consensusMsgRateCapFor(pl.ConsensusMsgPeerLimit(), s.consensusMsgLimit.perPeer)
 		s.consensusMsgLimit.connected = pl.ConsensusMsgConnected
 	}
 	net.ServeConsensusMsgs(s.handleConsensusMsg)
@@ -334,7 +324,27 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	}
 	kind := envelope[h2V4HeaderSize]
 	view := binary.LittleEndian.Uint64(envelope[h2V4HeaderSize+5:])
-	if !s.consensusMsgLimit.allow(from, consensusMsgKey{kind: kind, view: view}, now) {
+	key := consensusMsgKey{kind: kind, view: view}
+	if ConsensusMsgType(kind) == MsgTimeout {
+		signer, ok := timeoutSignerAt(envelope)
+		if !ok {
+			return consensusMsgInvalid
+		}
+		// Made-up signers must not fill the peer's budget: one outside the
+		// committee leaves no entry. While the view's committee is unknown
+		// there is no telling, and all of those share one.
+		key.signer = signer
+		if ce := s.consensusEngine(); ce != nil {
+			if set := ce.p1SetHint.Load(); set == nil || uint64(signer) >= uint64(set.Len()) {
+				if set != nil && consensusMsgCommitteeKnown(ce, ViewNumber(view)) {
+					s.noteDecodeFailure("fields", "consensus-msg", fmt.Errorf("%w: signer %d", errConsensusField, signer))
+					return consensusMsgInvalid
+				}
+				key.signer = NonMemberIndex
+			}
+		}
+	}
+	if !s.consensusMsgLimit.allow(from, key, now) {
 		return consensusMsgRateLimited
 	}
 	// Decode and AM36, as gossip, except the signer index: structural
@@ -405,21 +415,52 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	// BLS verify before any state change, off the engine lock and bounded:
 	// with no free slot the request is answered 2 (its budget entry stays
 	// recorded), so forged Timeouts from fresh ids cannot pile up pairings.
+	// A peer whose failed checks are above its budget waits as on gossip; the
+	// one that asked gives up after consensusMsgSendTimeout.
+	if s.checkCost.full(from) {
+		return consensusMsgRateLimited
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, consensusMsgSendTimeout/2)
+	leave, entered := s.checkCost.enter(ctx, from)
+	cancel()
+	if !entered {
+		return consensusMsgRateLimited
+	}
+	defer leave()
+	start := time.Now()
+	if set := ce.p1SetHint.Load(); set != nil && isFar(msg, ViewNumber(ce.viewHint.Load())) &&
+		!s.far.take(msg, from, int(set.Len()), start, time.Time{}) {
+		return consensusMsgRateLimited // it waits its turn (msg_far.go)
+	}
 	if !s.verifyConsensusMsgTimeout(ce, timeout, &ok) {
 		return consensusMsgRateLimited
 	}
 	if !ok {
+		end := time.Now()
+		s.checkCost.failed(from, end.Sub(start), end)
 		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
-	// The seen set (which makes a later gossip copy forward-only) is filled
-	// only when the engine keeps the Timeout: a view the engine discards
+	// The record of passed messages (which makes a later gossip copy
+	// forward-only) is filled only when the engine keeps the Timeout: a view the engine discards
 	// (beyond its future window, e.g. while this node catches up) must stay
 	// deliverable by a later copy (n42-rs fifth review).
 	keepable := timeout.View <= ViewNumber(ce.viewHint.Load())+FutureViewWindow
+	// The certificates too are checked before the engine sees the message, as
+	// on gossip; the signature is not checked twice.
+	start = time.Now()
+	known, v := ce.checkMessageEarly(msg)
+	if v.failed() {
+		end := time.Now()
+		s.checkCost.failed(from, end.Sub(start), end)
+	}
+	if v.refuse != nil {
+		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
+		return consensusMsgInvalid
+	}
 	if err := s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg"); err == nil && keepable {
-		if wire, err := EncodeConsensusMsg(msg); err == nil {
-			s.consensusMsgSeen.add(wire, now)
+		if known && s.passed.note(nameOf(msg), ViewNumber(ce.lockHint.Load()), false, now).repeat {
+			s.passOnByRequest(ce, msg, from)
 		}
 	}
 	return consensusMsgTaken
@@ -491,61 +532,68 @@ func (e *ConsensusEngine) consensusMsgCommitteeKnown(view ViewNumber) bool {
 	return epoch >= em.setSinceEpoch && epoch <= em.currentEpoch
 }
 
-// gossipSeenViaConsensusMsg reports whether a gossiped Timeout was already
-// delivered over the AM42 transport (the gossip path then ignores it).
-func (s *Service) gossipSeenViaConsensusMsg(msg *ConsensusMsg) bool {
-	if msg == nil || msg.Type != MsgTimeout || s.consensusMsgSeen.empty() {
-		return false
-	}
-	wire, err := EncodeConsensusMsg(msg)
-	return err == nil && s.consensusMsgSeen.has(wire, time.Now())
-}
-
 // sendConsensusMsgDirect sends this node's Timeout to every connected peer
 // over the AM42 transport, alongside its gossip publish. Failures (a peer
 // without the protocol, a timeout) are ignored: gossip stays the primary
 // path. Peers that lack the protocol, or failed three sends in a row, are
 // skipped (consensus_msg_backoff.go).
 func (s *Service) sendConsensusMsgDirect(msg *ConsensusMsg) {
-	net := s.consensusMsgNet
-	if net == nil || s.h2V4Identity == nil || msg == nil || msg.Type != MsgTimeout {
+	if msg == nil || msg.Type != MsgTimeout {
 		return
 	}
-	envelope, err := EncodeH2V4Envelope(H2V4Envelope{Identity: *s.h2V4Identity, Message: msg})
-	if err != nil {
-		log.Debug("hotstuff: consensus_msg encode failed", "err", err)
+	s.noteOwnTimeout(msg, true)
+	s.sendConsensusMsgs([]*ConsensusMsg{msg}, "")
+}
+
+// sendConsensusMsgs sends msgs in this order to each peer but except.
+func (s *Service) sendConsensusMsgs(msgs []*ConsensusMsg, except peer.ID) {
+	net := s.consensusMsgNet
+	if net == nil || s.h2V4Identity == nil {
 		return
+	}
+	envelopes := make([][]byte, 0, len(msgs))
+	for _, msg := range msgs {
+		envelope, err := EncodeH2V4Envelope(H2V4Envelope{Identity: *s.h2V4Identity, Message: msg})
+		if err != nil {
+			log.Debug("hotstuff: consensus_msg encode failed", "err", err)
+			return
+		}
+		envelopes = append(envelopes, envelope)
 	}
 	var supported func(peer.ID) bool
 	if sc, ok := net.(ConsensusMsgSupportChecker); ok {
 		supported = sc.ConsensusMsgSupported
 	}
-	targets, skips := s.consensusMsgSend.admit(net.ConsensusMsgPeers(), supported)
+	targets, skips := s.consensusMsgSend.admit(net.ConsensusMsgPeers(), supported, except)
 	metricConsensusMsgSkipped("unsupported").Add(skips.unsupported)
 	metricConsensusMsgSkipped("backoff").Add(skips.backoff)
 	metricConsensusMsgSkipped("probing").Add(skips.probing)
 	for _, t := range targets {
-		go func(t consensusMsgTarget) {
-			if done := s.consensusMsgSend.done; done != nil {
-				defer done()
-			}
-			res, err := net.SendConsensusMsg(s.ctx, t.pid, envelope, consensusMsgSendTimeout)
-			if err != nil {
-				log.Debug("hotstuff: consensus_msg send failed", "peer", t.pid, "err", err)
-				if s.ctx.Err() == nil { // shutdown is not the peer's fault
-					if errors.Is(err, ErrConsensusMsgUnsupported) {
-						metricConsensusMsgSendFailed("unsupported").Inc()
-					} else {
-						metricConsensusMsgSendFailed("other").Inc()
-					}
-					s.consensusMsgSend.record(t, err)
-				}
-				return
-			}
-			s.consensusMsgSend.record(t, nil)
-			metricConsensusMsgSent(res).Inc()
-		}(t)
+		go s.sendConsensusMsgsTo(net, t, envelopes)
 	}
+}
+
+func (s *Service) sendConsensusMsgsTo(net ConsensusMsgNetwork, t consensusMsgTarget, envelopes [][]byte) {
+	if done := s.consensusMsgSend.done; done != nil {
+		defer done()
+	}
+	for _, envelope := range envelopes {
+		res, err := net.SendConsensusMsg(s.ctx, t.pid, envelope, consensusMsgSendTimeout)
+		if err != nil {
+			log.Debug("hotstuff: consensus_msg send failed", "peer", t.pid, "err", err)
+			if s.ctx.Err() == nil { // shutdown is not the peer's fault
+				if errors.Is(err, ErrConsensusMsgUnsupported) {
+					metricConsensusMsgSendFailed("unsupported").Inc()
+				} else {
+					metricConsensusMsgSendFailed("other").Inc()
+				}
+				s.consensusMsgSend.record(t, err)
+			}
+			return
+		}
+		metricConsensusMsgSent(res).Inc()
+	}
+	s.consensusMsgSend.record(t, nil)
 }
 
 // verifyConsensusMsgTimeout runs the signature check in one of the bounded

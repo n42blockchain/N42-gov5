@@ -63,11 +63,6 @@ func TestErrors_Error(t *testing.T) {
 	if bhm.Error() == "" {
 		t.Fatalf("BlockHashMismatchError.Error() empty")
 	}
-
-	dav := &DAVerificationError{BlockHash: h1, ExpectedRoot: h1, ActualRoot: h2}
-	if dav.Error() == "" {
-		t.Fatalf("DAVerificationError.Error() empty")
-	}
 }
 
 // TestPacemaker_SimpleAccessors covers Deadline/Stop/TimeoutChan/StopTimer

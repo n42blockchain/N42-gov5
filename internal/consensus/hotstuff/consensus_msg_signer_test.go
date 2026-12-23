@@ -70,7 +70,8 @@ func TestConsensusMsgSignerAfterCommitteeLookup(t *testing.T) {
 		if got := s.handleConsensusMsgAt(env, "A", t0); got != consensusMsgRateLimited {
 			t.Fatalf("answer %d, want 2", got)
 		}
-		if committee.Load() != 1 || verify.Load() != 0 || limiterTotal(s) != 1 || !s.consensusMsgSeen.empty() {
+		// Looked up twice: for the limiter's key and for the answer.
+		if committee.Load() != 2 || verify.Load() != 0 || limiterTotal(s) != 1 || !s.passed.empty() {
 			t.Fatalf("committee %d verify %d entries %d", committee.Load(), verify.Load(), limiterTotal(s))
 		}
 		noOutput(t, out)
@@ -126,7 +127,13 @@ func TestConsensusMsgStatelessBeforeCommittee(t *testing.T) {
 			if got := s.handleConsensusMsgAt(req, "A", t0); got != consensusMsgInvalid {
 				t.Fatalf("%s, committee known %v: answer %d, want 1", name, known, got)
 			}
-			if committee.Load() != 0 || verify.Load() != 0 {
+			// A signer outside the committee needs the lookup before the decode,
+			// for the limiter's key; the answer is the same.
+			lookups := int32(0)
+			if name == "truncated, sender 0xFFFFFFFF" {
+				lookups = 1
+			}
+			if int32(committee.Load()) != lookups || verify.Load() != 0 {
 				t.Fatalf("%s, committee known %v: committee %d verify %d", name, known, committee.Load(), verify.Load())
 			}
 			restoreConsensusMsgHooks()
@@ -208,12 +215,11 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 		}), 1),
 		same("timeout own (this node's)", own, 0),
 		// A HighQC (or a TC's HighQC) not below the view is valid (ruling b).
-		// Answer 0: current behaviour, not a standard rule.
-		same("timeout HighQC view = view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view) }), 0),
+		// The certificate in these two is false, so the message is refused whole.
+		{name: "timeout HighQC view = view, false", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view) }), main: 0, want: 1, ruled: "certificate"},
 		{name: "timeout HighQC width 3", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), main: 0, want: 1, ruled: "width"},
 		{name: "timeout HighQC width 3, not ready", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qcW(view-1, 3) }), notReady: true, main: 2, want: 2},
-		// Answer 0: current behaviour, not a standard rule.
-		same("timeout HighQC view > view", timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view + 5) }), 0),
+		{name: "timeout HighQC view > view, false", env: timeoutWith(func(to *TimeoutMessage) { to.HighQC = qc(view + 5) }), main: 0, want: 1, ruled: "certificate"},
 		same("timeout HighTC with HighQC view = TC view", timeoutWith(func(to *TimeoutMessage) {
 			to.HighTC = &TimeoutCertificate{View: view - 1, AggregateSignature: sig, Signers: make([]bool, 4), HighQC: qc(view - 1)}
 		}), 0),
@@ -342,7 +348,7 @@ func TestConsensusMsgNonTimeoutKinds(t *testing.T) {
 			if committee.Load() != 0 || verify.Load() != 0 {
 				t.Fatalf("committee %d verify %d", committee.Load(), verify.Load())
 			}
-			if len(s.consensusMsgVerifySlots) != consensusMsgVerifyInFlight || !s.consensusMsgSeen.empty() || e.CurrentView() != before {
+			if len(s.consensusMsgVerifySlots) != consensusMsgVerifyInFlight || !s.passed.empty() || e.CurrentView() != before {
 				t.Fatal("a non-Timeout touched a verify slot, the seen set or the engine")
 			}
 			noOutput(t, out)
@@ -409,7 +415,7 @@ func TestConsensusMsgBitmapWidthAfterCommittee(t *testing.T) {
 		if got := s.handleConsensusMsgAt(env, "A", t0); got != want {
 			t.Fatalf("timeout HighQC width 3, committee known %v: answer %d, want %d", known, got, want)
 		}
-		if committee.Load() != 1 || verify.Load() != 0 || len(s.consensusMsgVerifySlots) != 0 || !s.consensusMsgSeen.empty() {
+		if committee.Load() != 1 || verify.Load() != 0 || len(s.consensusMsgVerifySlots) != 0 || !s.passed.empty() {
 			t.Fatalf("committee known %v: committee %d verify %d slots %d", known, committee.Load(), verify.Load(), len(s.consensusMsgVerifySlots))
 		}
 		noOutput(t, out)

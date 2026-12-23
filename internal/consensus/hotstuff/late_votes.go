@@ -11,12 +11,14 @@
 // each voter (the view's R1 and commit trackers) is kept together with the
 // validator set of that view, and late votes are kept as they arrive,
 // unverified. A signature is checked only when two votes of one voter and
-// round conflict, so an honest late vote costs one map lookup and insert.
+// round differ, so an honest late vote costs one map lookup and insert.
 // No QC is re-formed and nothing else is done with late votes.
 
 package hotstuff
 
 import (
+	"bytes"
+
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 )
@@ -140,6 +142,11 @@ func (e *ConsensusEngine) checkLateSigned(commit bool, view ViewNumber, voter Va
 			return
 		}
 		if late.hash == hash {
+			// Another signature for the same hash: one of the two is forged
+			// (BLS signatures are deterministic). The place is for the real one.
+			if !bytes.Equal(late.sig, sig) && !VerifyBLSSignature(late.sig, pk, signing(view, late.hash)) {
+				book.late[voter] = signedVote{hash: hash, sig: append([]byte(nil), sig...)}
+			}
 			return
 		}
 		if !VerifyBLSSignature(late.sig, pk, signing(view, late.hash)) {

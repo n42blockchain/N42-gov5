@@ -161,7 +161,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		return err
 	}
 
-	// Keep importedBlocks/pendingTxRoots across the timeout: a block we imported
+	// Keep importedBlocks across the timeout: a block we imported
 	// we still have, and the new-view leader re-proposes it. Wiping here caused
 	// the same import-gated-vote deadlock as wiping on advance (see advanceToView).
 
@@ -256,6 +256,13 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
 	}
 
+	// On profile 1 the sender's signature comes before anything the message
+	// carries. Elsewhere it is batch-verified at TC time (AM22(b)).
+	signed := own || e.profile1()
+	if !own && signed && !e.verifyTimeoutSignature(vs, timeout) {
+		return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
+	}
+
 	// Verify embedded high_qc.
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		warnRefusal(refuseInvalid, "rejecting timeout with invalid high_qc",
@@ -263,17 +270,10 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 		return err
 	}
 
-	// AM38 item 1: adopt a high QC above our lock. The signature is
-	// batch-verified only at TC time (AM22(b)), so a timeout that would raise
-	// the lock pays one individual check first; any other timeout keeps the
-	// batch path.
+	// AM38 item 1: adopt a high QC above our lock, from a signed timeout only;
+	// one left to the batch path pays its individual check here.
 	if !own && timeout.HighQC.View > e.roundState.LockedQC().View {
-		if !e.verifyTimeoutSignature(vs, timeout) {
-			// v1.3.1 G2: the high QC verified above authenticates itself;
-			// it is adopted, the timeout is not counted.
-			if _, err := e.adoptQC(&timeout.HighQC, adoptSrc{name: "timeout-bad-sender", carrierView: timeout.View}); err != nil {
-				return err
-			}
+		if !signed && !e.verifyTimeoutSignature(vs, timeout) {
 			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
 		}
 		// AM48 1.2: a high QC above the view enters qc.view + 1; this
@@ -292,7 +292,7 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	}
 
 	var addErr error
-	if own && timeout.Sender == e.myIndex {
+	if signed && (!own || timeout.Sender == e.myIndex) {
 		addErr = e.timeoutCollector.addVerifiedTimeoutBytes(timeout.Sender, sig, timeout.Signature, timeout.HighQC.Clone())
 	} else {
 		addErr = e.timeoutCollector.AddPendingTimeout(timeout.Sender, sig, timeout.Signature, timeout.HighQC.Clone(), vs, msg)
@@ -450,6 +450,12 @@ func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 		}
 	case MsgProposal:
 		if p, ok := msg.Payload.(*Proposal); ok && p != nil {
+			if lock := e.roundState.LockedQC().View; p.JustifyQC.View <= lock && (p.PrepareQC == nil || p.PrepareQC.View <= lock) {
+				return nil // nothing above the lock: no crypto
+			}
+			if err := e.verifySender(msg); err != nil {
+				return err
+			}
 			if _, err := e.adoptEmbeddedQC(&p.JustifyQC, adoptSrc{name: "late-proposal-justify", carrierView: p.View}); err != nil {
 				return err
 			}
@@ -496,6 +502,9 @@ func (e *ConsensusEngine) VerifyTimeoutSignature(timeout *TimeoutMessage) bool {
 	if timeout == nil {
 		return false
 	}
+	if known, err := e.verifySenderEarly(&ConsensusMsg{Type: MsgTimeout, Payload: timeout}); known {
+		return err == nil // no e.mu at all, and remembered when good
+	}
 	pk, msg := e.timeoutVerifyInputs(timeout)
 	if pk == nil {
 		return false
@@ -530,9 +539,7 @@ func (e *ConsensusEngine) adoptLateTimeoutHighQC(timeout *TimeoutMessage) error 
 		vs = e.validatorSetForView(timeout.View)
 	}
 	if !e.verifyTimeoutSignature(vs, timeout) {
-		// v1.3.1 G2: the QC authenticates itself; the timeout is ignored.
-		_, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "late-timeout-bad-sender", carrierView: timeout.View})
-		return err
+		return &InvalidSignatureError{View: timeout.View, ValidatorIndex: timeout.Sender}
 	}
 	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
 		log.Debug("hotstuff: late timeout with an invalid high QC, not adopted",
@@ -609,11 +616,6 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	}
 	msg := e.timeoutSigningMessage(timeout.View)
 	if !VerifyBLSSignature(timeout.Signature, pk, msg) {
-		// v1.3.1 G2: the high QC authenticates itself; the timeout is
-		// neither counted nor retained.
-		if _, err := e.adoptEmbeddedQC(&timeout.HighQC, adoptSrc{name: "future-timeout-bad-sender", carrierView: timeout.View}); err != nil {
-			return err
-		}
 		return &InvalidSignatureError{View: timeout.View, ValidatorIndex: timeout.Sender}
 	}
 
@@ -939,6 +941,12 @@ func (e *ConsensusEngine) adoptLateDecideQC(decide *Decide) error {
 // the lock, once the QC verifies (in either signing domain, as every
 // embedded QC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptLateNewViewQC(nv *NewViewMsg) error {
+	if nv.TimeoutCert.HighQC.View <= e.roundState.LockedQC().View {
+		return nil
+	}
+	if err := e.verifySender(&ConsensusMsg{Type: MsgNewView, Payload: nv}); err != nil {
+		return err
+	}
 	_, err := e.adoptEmbeddedQC(&nv.TimeoutCert.HighQC, adoptSrc{name: "late-newview", carrierView: nv.View})
 	return err
 }

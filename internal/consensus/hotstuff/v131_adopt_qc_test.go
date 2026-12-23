@@ -7,6 +7,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -127,6 +128,7 @@ func TestV131G2LateNewViewRaisesLock(t *testing.T) {
 	tc := p1TestTC(t, setup, 3)
 	tc.HighQC = p1VoteQC(t, setup, p1TestIdentity, 3, blk)
 	nv := &NewViewMsg{View: 4, TimeoutCert: *tc, Leader: LeaderForView(4, setup.vs)}
+	nv.Signature = setup.keys[nv.Leader].Sign(e.newViewSigningMessage(nv.View)).Marshal()
 	if nv.View >= v {
 		t.Fatalf("test setup: NewView view %d not late at %d", nv.View, v)
 	}
@@ -211,9 +213,10 @@ func TestV131G2NotProposerBlockJustifyRaisesLock(t *testing.T) {
 	v131WantLock(t, e, v-2, parent)
 }
 
-// (i) A Timeout whose sender signature fails is not counted, but its
-// verified high QC raises the lock: current, late and future views.
-func TestV131G2TimeoutBadSenderHighQCRaisesLock(t *testing.T) {
+// (i) Nothing of a Timeout whose sender signature fails is used, its verified
+// high QC neither: current, late and future views. The same Timeout, signed,
+// raises the lock.
+func TestTimeoutBadSenderHighQCNotUsed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rel  int
@@ -223,11 +226,15 @@ func TestV131G2TimeoutBadSenderHighQCRaisesLock(t *testing.T) {
 			e, _, v := v131FollowerAt(t, setup, 5)
 			tv := ViewNumber(int(v) + tc.rel)
 			blk := types.Hash{0x7E, byte(tc.rel + 1)}
-			qc := p1VoteQC(t, setup, p1TestIdentity, v-2, blk)
-			tm := am38Timeout(setup, e, tv, 2, qc)
+			before := v131Lock(e)
+			tm := am38Timeout(setup, e, tv, 2, p1VoteQC(t, setup, p1TestIdentity, v-2, blk))
+			good := tm.Signature
 			tm.Signature = setup.keys[3].Sign(e.timeoutSigningMessage(tv)).Marshal() // not sender 2's
-			_ = am38Deliver(t, e, tm)
-			v131WantLock(t, e, v-2, blk)
+			var bad *InvalidSignatureError
+			if err := am38Deliver(t, e, tm); !errors.As(err, &bad) {
+				t.Fatalf("forged timeout: %v, want a signature error", err)
+			}
+			v131WantLock(t, e, before.View, before.BlockHash)
 			e.mu.Lock()
 			counted := e.timeoutCollector != nil && e.timeoutCollector.TimeoutCount() > 0
 			retained := e.futureTimeouts[2] != nil
@@ -235,14 +242,80 @@ func TestV131G2TimeoutBadSenderHighQCRaisesLock(t *testing.T) {
 			if counted || retained {
 				t.Fatalf("timeout with a bad sender signature counted=%v retained=%v", counted, retained)
 			}
-			// A forged high QC is not adopted.
-			forged := p1QC(t, setup.keys, setup.vs, v-1, types.Hash{0x7F}, H2V4VoteSigningMessage(p1TestIdentity, v-1, types.Hash{0x70}), 0, 1, 2)
-			tm2 := am38Timeout(setup, e, tv, 1, forged)
-			tm2.Signature = setup.keys[3].Sign(e.timeoutSigningMessage(tv)).Marshal()
-			_ = am38Deliver(t, e, tm2)
+			tm.Signature = good
+			if err := am38Deliver(t, e, tm); err != nil {
+				t.Fatal(err)
+			}
 			v131WantLock(t, e, v-2, blk)
 		})
 	}
+}
+
+// A certificate is looked at only when its bringer signed: late Proposal, late
+// NewView, and a Proposal beyond the window.
+func TestCarriedQCNeedsTheSendersSignature(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for _, road := range []string{"late proposal", "late newview", "far proposal"} {
+		for _, signed := range []bool{false, true} {
+			e, _, v := v131FollowerAt(t, setup, 8)
+			blk := types.Hash{0x91}
+			qc := p1VoteQC(t, setup, p1TestIdentity, v-3, blk)
+			before := v131Lock(e)
+			view, typ := v-2, MsgProposal
+			var payload interface{}
+			var sig *[]byte
+			switch road {
+			case "late newview":
+				tc := p1TestTC(t, setup, view-1)
+				tc.HighQC = qc
+				leader := LeaderForView(view, setup.vs)
+				nv := &NewViewMsg{View: view, TimeoutCert: *tc, Leader: leader,
+					Signature: setup.keys[leader].Sign(e.newViewSigningMessage(view)).Marshal()}
+				typ, payload, sig = MsgNewView, nv, &nv.Signature
+			default:
+				if road == "far proposal" {
+					view = v + FutureViewWindow + 10
+				}
+				p := p1Proposal(setup, p1TestIdentity, view, types.Hash{0x92}, qc, int(LeaderForView(view, setup.vs)))
+				payload, sig = p, &p.Signature
+			}
+			if !signed {
+				*sig = setup.keys[0].Sign([]byte("another message")).Marshal()
+			}
+			hits := pairingChecks.Load()
+			err := p1Deliver(e, typ, payload)
+			if signed {
+				if err != nil {
+					t.Fatalf("%s: %v", road, err)
+				}
+				v131WantLock(t, e, v-3, blk)
+				continue
+			}
+			if err == nil {
+				t.Fatalf("%s: a forged message was taken", road)
+			}
+			v131WantLock(t, e, before.View, before.BlockHash)
+			if n := pairingChecks.Load() - hits; n > 1 {
+				t.Fatalf("%s: %d checks for a forged message, want the signature's only", road, n)
+			}
+		}
+	}
+}
+
+// The evidence pair of a late proposal is complete, also beside a proposal with
+// a false signature.
+func TestLateProposalPairInAnyOrder(t *testing.T) {
+	a, b := types.Hash{0xAA}, types.Hash{0xBB}
+	setup, e, ch := lateProposalEngine(t)
+	forged := eqProposal(e, setup, 1, a)
+	forged.Signature = setup.keys[(forged.Proposer+1)%4].Sign(e.proposalSigningMessage(1, a)).Marshal()
+	deliverProposal(t, e, forged)
+	if len(e.lateProposals) != 0 {
+		t.Fatal("a proposal with a false signature was kept")
+	}
+	deliverProposal(t, e, eqProposal(e, setup, 1, a))
+	deliverProposal(t, e, eqProposal(e, setup, 1, b))
+	checkProposalEvidence(t, setup, drainOutputs(ch), 1, a, b)
 }
 
 // v1.3.1b (2a): a far-future message whose verified QC does not move the

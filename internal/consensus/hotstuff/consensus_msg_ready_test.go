@@ -112,7 +112,7 @@ func TestConsensusMsgNotReadyAnswersBusy(t *testing.T) {
 		if got := s.handleConsensusMsgAt(withView(env, ^uint64(0)), "A", t0); got != consensusMsgInvalid {
 			t.Fatalf("malformed request: answer %d, want 1", got)
 		}
-		if verify.Load() != 0 || !s.consensusMsgSeen.empty() {
+		if verify.Load() != 0 || !s.passed.empty() {
 			t.Fatal("a not-ready request was verified or delivered")
 		}
 		noOutput(t, out)
@@ -127,7 +127,7 @@ func TestConsensusMsgNotReadyAnswersBusy(t *testing.T) {
 		if got := s.handleConsensusMsgAt(env, "A", t0); got != consensusMsgRateLimited {
 			t.Fatalf("answer %d, want 2", got)
 		}
-		if limiterTotal(s) != 1 || committee.Load() != 0 || verify.Load() != 0 || !s.consensusMsgSeen.empty() {
+		if limiterTotal(s) != 1 || committee.Load() != 0 || verify.Load() != 0 || !s.passed.empty() {
 			t.Fatalf("entries %d committee %d verify %d", limiterTotal(s), committee.Load(), verify.Load())
 		}
 		noOutput(t, out)
@@ -174,7 +174,7 @@ func TestConsensusMsgUnknownCommitteeAnswersBusy(t *testing.T) {
 			if committee.Load() != 1 || verify.Load() != 0 || limiterTotal(s) != 1 {
 				t.Fatalf("committee %d verify %d entries %d", committee.Load(), verify.Load(), limiterTotal(s))
 			}
-			if !s.consensusMsgSeen.empty() {
+			if !s.passed.empty() {
 				t.Fatal("an unknown-committee Timeout entered the seen set")
 			}
 			noOutput(t, out)
@@ -275,7 +275,7 @@ func TestConsensusMsgRateLimitBeforeCommitteeCheck(t *testing.T) {
 	if got := s.handleConsensusMsgAt(withView(env, ^uint64(0)), "B", t0); got != consensusMsgInvalid {
 		t.Fatalf("malformed future-epoch request: answer %d, want 1", got)
 	}
-	if verify.Load() != 0 || !s.consensusMsgSeen.empty() {
+	if verify.Load() != 0 || !s.passed.empty() {
 		t.Fatal("an unknown-committee request was verified or delivered")
 	}
 	noOutput(t, out)

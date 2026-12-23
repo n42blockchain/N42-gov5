@@ -340,7 +340,7 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 		metricProposalRefused("justify_not_below_view").Inc()
 		log.Debug("proposal REFUSED, justify QC not below the proposal view (AM36 item 5)",
 			"view", p.View, "justifyView", p.JustifyQC.View, "proposer", p.Proposer, "blockHash", p.BlockHash)
-		if jErr := e.jumpToRejectedProposalQC(&p.JustifyQC, p.View); jErr != nil {
+		if jErr := e.jumpToRejectedProposalQC(p); jErr != nil {
 			return jErr
 		}
 		return &InvalidQCError{View: p.View, Reason: err.Error()}
@@ -368,23 +368,28 @@ func (e *ConsensusEngine) refuseMalformedProposal(p *Proposal) error {
 // the current view it enters qc.view + 1. At or below the view it raises
 // the lock in place when above it, with no view move and c kept: the
 // carrier is for a view <= the QC's, so a QC of the current view is
-// raised in place (AM48 1.2). The equal case matters: the public
-// PrepareQC(v) wrapped by anyone in a proposal for v with justify v must
+// raised in place (AM48 1.2). The proposer's signature must hold first. The
+// equal case matters: the public PrepareQC(v) wrapped in a proposal for v with justify v must
 // not pull a node in v's commit round to v+1 (resetting the
 // consecutive-timeout count and abandoning the round). A QC that does not
 // verify is ignored. The stateless ingress drops (the consensus topic
 // validator's Reject, processConsensusMsg) discard the whole message, this
 // QC included, before the engine. Caller must hold e.mu.
-func (e *ConsensusEngine) jumpToRejectedProposalQC(qc *QuorumCertificate, proposalView ViewNumber) error {
-	if qc == nil || qc.View == 0 || !certViewValid(qc.View) ||
+func (e *ConsensusEngine) jumpToRejectedProposalQC(p *Proposal) error {
+	qc := &p.JustifyQC
+	if qc.View == 0 || !certViewValid(qc.View) ||
 		(qc.View <= e.roundState.CurrentView() && qc.View <= e.roundState.LockedQC().View) {
+		return nil
+	}
+	if err := e.verifySender(&ConsensusMsg{Type: MsgProposal, Payload: p}); err != nil {
+		log.Debug("refused proposal: its signature does not hold, justify QC not looked at", "view", p.View, "proposer", p.Proposer, "err", err)
 		return nil
 	}
 	if err := e.verifyJumpQC(qc, MsgProposal); err != nil {
 		log.Debug("refused proposal: justify QC does not verify, ignored", "qcView", qc.View, "err", err)
 		return nil
 	}
-	_, err := e.qcViewJump(qc, adoptSrc{name: "refused-proposal-justify", carrierView: proposalView})
+	_, err := e.qcViewJump(qc, adoptSrc{name: "refused-proposal-justify", carrierView: p.View})
 	return err
 }
 
@@ -486,21 +491,9 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		}
 	}
 
-	// Baby Raptr: track data availability commitment for post-import verification.
-	// The TxRootHash is included in the proposal so that validators can verify
-	// transaction data availability after block import.
-	// TxRootHash is not covered by the proposer's signature, and a relay
-	// may change it in a copy. Copies of one signed proposal that disagree
-	// on it cancel the expectation (kept as zero, which skips the check):
-	// a bad root then cannot fail the genuine block at import, it can only
-	// turn this optional check off for the block.
-	if prev, seen := e.pendingTxRoots[proposal.BlockHash]; seen {
-		if prev != proposal.TxRootHash {
-			e.pendingTxRoots[proposal.BlockHash] = types.Hash{}
-		}
-	} else if proposal.TxRootHash != (types.Hash{}) && len(e.pendingTxRoots) < MaxImportedBlocks {
-		e.pendingTxRoots[proposal.BlockHash] = proposal.TxRootHash
-	}
+	// proposal.TxRootHash is not read: the proposer's signature does not cover
+	// it. The block hash covers the header's transaction root, which the import
+	// checks against the body.
 
 	e.roundState.EnterVoting()
 	now := time.Now()
@@ -1413,31 +1406,12 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 // onBlockImportedAt is onBlockImported with the notice's durability:
 // prePersist is set by the early executed notice, which may release the
 // prepare vote but, on profile 1, never the commit vote (AM35).
-func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, actualTxRoot types.Hash, parentHash types.Hash, prePersist bool) error {
+func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, _ types.Hash, parentHash types.Hash, prePersist bool) error {
 	e.rememberImportedAt(blockHash, parentHash, prePersist)
 	e.recordCommittedHeadParent(blockHash, parentHash)
 	// An import can resolve a waiting vote's ancestry; re-check after this
 	// event's own work (committed_head_rule.go).
 	defer e.retryCommittedHeadWaits("import")
-
-	// Baby Raptr DA verification: compare the proposal's TxRootHash with
-	// the actual transaction root computed during block import.
-	if expectedTxRoot, ok := e.pendingTxRoots[blockHash]; ok {
-		delete(e.pendingTxRoots, blockHash)
-		if expectedTxRoot != (types.Hash{}) && actualTxRoot != (types.Hash{}) && expectedTxRoot != actualTxRoot {
-			log.Warn("DA verification failed: TxRootHash mismatch",
-				"blockHash", blockHash,
-				"expected", expectedTxRoot,
-				"actual", actualTxRoot,
-			)
-			return &DAVerificationError{
-				BlockHash:    blockHash,
-				ExpectedRoot: expectedTxRoot,
-				ActualRoot:   actualTxRoot,
-			}
-		}
-		log.Debug("DA verification passed", "blockHash", blockHash, "txRoot", expectedTxRoot)
-	}
 
 	// Two-phase mode: a held Round-2 CommitVote fires as soon as its block
 	// imports (processPrepareQC parked it; re-entering is idempotent via

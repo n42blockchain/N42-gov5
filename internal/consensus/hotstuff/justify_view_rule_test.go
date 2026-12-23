@@ -49,6 +49,7 @@ var justifyViewRows = []justifyViewRow{
 type jvOpts struct {
 	startView ViewNumber // receiver's view; the proposal view when 0
 	badQC     bool       // the justify QC's aggregate does not verify
+	badSig    bool       // the proposal is not signed by its proposer
 	ingress   bool       // through the service ingress (Rotor stream) instead of the engine
 	timeouts  uint32     // receiver's consecutive-timeout count before delivery
 	// preCommit puts the receiver in the commit round of startView before
@@ -125,6 +126,9 @@ func runJustifyViewRow(t *testing.T, mode string, row justifyViewRow, o jvOpts) 
 	}
 	prop := &Proposal{View: row.ProposalView, BlockHash: propHash, JustifyQC: qc, Proposer: ValidatorIndex(leader),
 		Signature: setup.keys[leader].Sign(propMsg(row.ProposalView, propHash)).Marshal()}
+	if o.badSig {
+		prop.Signature = setup.keys[0].Sign(propMsg(row.ProposalView, propHash)).Marshal()
+	}
 
 	if o.preCommit {
 		if row.JustifyView != o.startView {
@@ -225,8 +229,8 @@ func TestLegacy2PProposalJustifyBelowViewVectorRows(t *testing.T) {
 // receiver below its view to qc.view + 1 (qcViewJump, which resets the
 // consecutive-timeout count c). A QC at or below the receiver's view
 // raises the lock in place (rule A as amended by AM48: no jump, c kept). A
-// QC that does not verify and a proposal dropped at the stateless ingress
-// change nothing. The equal case includes a receiver in the commit round
+// QC that does not verify, a proposal its proposer did not sign and one
+// dropped at the stateless ingress change nothing. The equal case includes a receiver in the commit round
 // of v handed the public PrepareQC(v) wrapped in a proposal for v: it
 // stays in v, in PreCommit, with its lock and c. This is the only test that asserts view and lock
 // for a refused proposal.
@@ -248,6 +252,9 @@ func TestProposalJustifyViewRejectedQCPolicy(t *testing.T) {
 		{"QC v+2 in v+3: lock in place", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{startView: v + 3}, v + 3, v + 2},
 		{"invalid QC v+2 in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{badQC: true}, v, 0},
 		{"invalid QC v in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{badQC: true}, v, 0},
+		{"forged proposal, QC v+2 in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{badSig: true}, v, 0},
+		{"forged proposal, QC v in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{badSig: true}, v, 0},
+		{"forged proposal, QC v+2 beyond the window: nothing", justifyViewRow{ProposalView: far, JustifyView: far + 2, WantRejected: true}, jvOpts{badSig: true, startView: 1}, 1, 0},
 		{"ingress drop, QC v+2 in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v + 2, WantRejected: true}, jvOpts{ingress: true}, v, 0},
 		{"ingress drop, QC v in v: nothing", justifyViewRow{ProposalView: v, JustifyView: v, WantRejected: true}, jvOpts{ingress: true}, v, 0},
 	}
@@ -316,6 +323,7 @@ func TestConsensusTopicValidatorRejectsJustifyNotBelowView(t *testing.T) {
 		e, _ := newTestEngine(t, setup, 0)
 		if p1 {
 			e.SetProfile1(setup.vs)
+			e.EnableH2V4(p1TestIdentity)
 		}
 		const current = ViewNumber(20)
 		e.mu.Lock()
@@ -328,13 +336,14 @@ func TestConsensusTopicValidatorRejectsJustifyNotBelowView(t *testing.T) {
 		late := make(chan lateGossip, 4)
 		val := s.consensusTopicValidator(&encoder.SszNetworkEncoder{}, late)
 		ctx := context.Background()
-		sig := make([]byte, 96)
 		prop := func(view, justify ViewNumber) *ConsensusMsg {
-			q := vtfFullQC(setup, justify)
+			hash := types.Hash{0x11}
+			q := p1QC(t, setup.keys, setup.vs, justify, hash, e.voteSigningMessage(justify, hash), 0, 1, 2)
 			if justify == 0 {
 				q = GenesisQC()
 			}
-			return &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: view, Proposer: 1, Signature: sig, JustifyQC: q}}
+			return &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: view, Proposer: 1, JustifyQC: q,
+				Signature: setup.keys[1].Sign(e.proposalSigningMessage(view, types.Hash{})).Marshal()}}
 		}
 		for _, c := range []struct {
 			name          string

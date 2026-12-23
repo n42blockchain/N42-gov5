@@ -140,6 +140,7 @@ func v13ServiceAt(t *testing.T, v *v13File, view ViewNumber) (*Service, *Consens
 	setup.vs = NewValidatorSet(setup.validators, setup.f)
 	base, _ := newTestServiceWithDB(t, setup)
 	s, e, out := e7aService(t, setup, base)
+	s.passed = newPassedMessages()
 	var g types.Hash
 	copy(g[:], unhex(t, v.GenesisHash))
 	identity := H2V4ChainIdentity{ChainID: v.ChainID, GenesisHash: g}
@@ -330,17 +331,19 @@ func TestConsensusMsgGossipParityAndSeen(t *testing.T) {
 	if e.VerifyTimeoutSignature(bad.Message.Payload.(*TimeoutMessage)) {
 		t.Fatal("engine accepts the corrupted signature")
 	}
-	if s.gossipSeenViaConsensusMsg(valid.Message) {
-		t.Fatal("seen before delivery")
+	if !s.passed.empty() {
+		t.Fatal("recorded before delivery")
 	}
 	if got := s.handleConsensusMsgAt(unhex(t, v.Messages["timeout"].Envelope), "A", time.Now()); got != consensusMsgTaken {
 		t.Fatalf("answer %d", got)
 	}
-	if !s.gossipSeenViaConsensusMsg(valid.Message) {
-		t.Fatal("the gossip path would deliver the Timeout rpc already delivered")
+	if give, forward, err := s.judgeMessage(e, valid.Message, "B", true); give || !forward || err != nil {
+		t.Fatalf("gossip copy after the rpc: give %v, forward %v, err %v; want it passed on only", give, forward, err)
 	}
-	if s.gossipSeenViaConsensusMsg(bad.Message) {
-		t.Fatal("a refused message entered the seen-set")
+	// The same claim with a false signature brings nothing new: neither used
+	// nor passed on, and no signature check is spent on it.
+	if give, forward, _ := s.judgeMessage(e, bad.Message, "B", true); give || forward {
+		t.Fatalf("a gossip copy with a false signature: give %v, forward %v; want neither", give, forward)
 	}
 }
 
@@ -450,12 +453,12 @@ func TestConsensusMsgSenderMarksRebroadcast(t *testing.T) {
 // peer can hold its full budget and the backstop still has room; junk ids
 // beyond it are refused without touching a connected member's slot.
 func TestConsensusMsgLimiterBackstopFromPeerLimit(t *testing.T) {
-	if got := consensusMsgRateCapFor(0); got != consensusMsgRateCapDefault {
+	if got := consensusMsgRateCapFor(0, consensusMsgPeerKeys); got != consensusMsgRateCapDefault {
 		t.Fatalf("no limit: cap %d", got)
 	}
 	const limit = 4
 	l := newConsensusMsgLimiter(func() time.Duration { return 6 * time.Second })
-	l.cap = consensusMsgRateCapFor(limit)
+	l.cap = consensusMsgRateCapFor(limit, consensusMsgPeerKeys)
 	t0 := time.Unix(1_800_000_000, 0)
 	// 2 * limit peers (the churn margin) fill their whole budgets.
 	for p := 0; p < 2*limit; p++ {
@@ -479,7 +482,7 @@ func TestConsensusMsgLimiterBackstopFromPeerLimit(t *testing.T) {
 func TestConsensusMsgLimiterEvictsDepartedNotConnected(t *testing.T) {
 	const limit = 2
 	l := newConsensusMsgLimiter(func() time.Duration { return 6 * time.Second })
-	l.cap = consensusMsgRateCapFor(limit) // 64
+	l.cap = consensusMsgRateCapFor(limit, consensusMsgPeerKeys) // 64
 	live := map[peer.ID]bool{"member": true}
 	l.connected = func(p peer.ID) bool { return live[p] }
 	t0 := time.Unix(1_800_000_000, 0)
@@ -536,7 +539,7 @@ func TestConsensusMsgBadSignatureLeavesEngineUnchanged(t *testing.T) {
 	e.mu.Lock()
 	sameTC := e.timeoutCollector == tc
 	e.mu.Unlock()
-	if e.CurrentView() != view || !sameTC || !s.consensusMsgSeen.empty() {
+	if e.CurrentView() != view || !sameTC || !s.passed.empty() {
 		t.Fatal("a refused signature changed the engine or the seen set")
 	}
 }
@@ -616,7 +619,7 @@ func TestConsensusMsgGossipForwardedAfterRPCDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.consensusMsgSeen.add(wire, time.Now()) // the transport delivered it
+	s.passed.note(nameOf(msg), 0, false, time.Now()) // the transport delivered it
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -673,7 +676,7 @@ func TestConsensusMsgSeenOnlyWhenKept(t *testing.T) {
 	if got := s.handleConsensusMsgAt(unhex(t, v.Messages["timeout"].Envelope), "A", time.Now()); got != consensusMsgTaken {
 		t.Fatalf("answer %d", got)
 	}
-	if !s.consensusMsgSeen.empty() {
+	if !s.passed.empty() {
 		t.Fatal("a Timeout beyond the future window entered the seen set")
 	}
 	// Inside the window the engine keeps it, and the seen set is filled.
@@ -681,7 +684,7 @@ func TestConsensusMsgSeenOnlyWhenKept(t *testing.T) {
 	if got := s2.handleConsensusMsgAt(unhex(t, v.Messages["timeout"].Envelope), "A", time.Now()); got != consensusMsgTaken {
 		t.Fatalf("answer %d", got)
 	}
-	if s2.consensusMsgSeen.empty() {
+	if s2.passed.empty() {
 		t.Fatal("a kept future Timeout did not enter the seen set")
 	}
 }

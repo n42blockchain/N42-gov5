@@ -192,7 +192,7 @@ var aaSources = []aaSource{
 		s := a.other(-1)
 		tm := a.timeout(v, s, q)
 		tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(v)).Marshal()
-		_ = am38Deliver(a.t, a.e, tm) // refused as a Timeout; its QC is adopted
+		_ = am38Deliver(a.t, a.e, tm) // refused whole: nothing of it is used
 		return nil
 	}},
 	{"timeout_late", always, func(a *aaEnv, q QuorumCertificate) error {
@@ -287,6 +287,13 @@ func aaRunSourceRows(t *testing.T, offs []int) {
 				}
 				a.invariant(src.name)
 				got := a.state()
+				if src.name == "timeout_current_bad_sender" {
+					// Nothing of a message is used before its sender's signature holds.
+					if got != before {
+						t.Fatalf("a Timeout with a false signature changed the state: %+v (before %+v)", got, before)
+					}
+					return
+				}
 				enters := off > 0 || (off == 0 && aaEqualEnters[src.name])
 				if !enters {
 					if got.View != v || got.Lock != qv || got.C != before.C || got.EntryQC != before.EntryQC {
@@ -867,41 +874,40 @@ func TestAM48_LockNotAboveViewAfterPostJournalFailure(t *testing.T) {
 	})
 }
 
-// TestAM48_UnverifiedCarrierQCOfViewStaysInPlace (n42-52's ruling on a QC
-// carried by a message whose own signature fails or does not match): a QC
-// of the current view V moves the view only after its carrier verifies (a
-// PrepareQC message also needs qc.view == its view); otherwise it is
-// raised in place. The three carriers beyond the future window, where
-// tryQCViewJump checks only the QC:
+// TestAM48_UnverifiedCarrierQCOfViewStaysInPlace: a QC carried by a message
+// that does not verify. Beyond the future window:
 // (a) a Proposal(V+60, justify QC(V)) with a garbage signature;
 // (b) a Timeout(V+60, HighQC QC(V)) with a bad signature;
 // (c) a PrepareQC message {view V+60, qc QC(V)} (mismatched view).
-// A QC above V on the same carriers still enters q+1.
+// Of (a) and (b), and of a future Timeout(V+1) with a bad signature, nothing
+// is used, whatever view the QC has. (c) names no sender: its QC of view V
+// raises the lock in place, and one above V enters q+1.
 func TestAM48_UnverifiedCarrierQCOfViewStaysInPlace(t *testing.T) {
 	const v ViewNumber = 21
 	far := v + FutureViewWindow + 10
 	carriers := []struct {
 		name    string
+		forged  bool // a named sender whose signature is false
 		deliver func(a *aaEnv, q QuorumCertificate) error
 	}{
-		{"proposal_garbage_signature", func(a *aaEnv, q QuorumCertificate) error {
+		{"proposal_garbage_signature", true, func(a *aaEnv, q QuorumCertificate) error {
 			p := &Proposal{View: far, BlockHash: types.Hash{0xC1}, JustifyQC: q,
 				Proposer: ValidatorIndex(a.leader(far)), Signature: []byte{0xBA, 0xD0}}
 			return p1Deliver(a.e, MsgProposal, p)
 		}},
-		{"timeout_bad_signature", func(a *aaEnv, q QuorumCertificate) error {
+		{"timeout_bad_signature", true, func(a *aaEnv, q QuorumCertificate) error {
 			s := a.other(-1)
 			tm := a.timeout(far, s, q)
 			tm.Signature = a.setup.keys[a.other(s)].Sign(a.e.timeoutSigningMessage(far)).Marshal()
 			return am38Deliver(a.t, a.e, tm)
 		}},
-		{"prepareqc_mismatched_view", func(a *aaEnv, q QuorumCertificate) error {
+		{"prepareqc_mismatched_view", false, func(a *aaEnv, q QuorumCertificate) error {
 			return p1Deliver(a.e, MsgPrepareQC, &PrepareQCMsg{View: far, BlockHash: q.BlockHash, QC: q})
 		}},
 		// Inside the window: a future Timeout(V+1) with a bad signature
 		// carrying a CommitQC(V), which a verified carrier would follow to
 		// V+1 (TestAM48_CommitDomainQEqualViewEntersNext).
-		{"future_timeout_bad_signature_commit_qc", func(a *aaEnv, q QuorumCertificate) error {
+		{"future_timeout_bad_signature_commit_qc", true, func(a *aaEnv, q QuorumCertificate) error {
 			if q.View == v {
 				q = a.commitQC(v)
 			}
@@ -920,8 +926,11 @@ func TestAM48_UnverifiedCarrierQCOfViewStaysInPlace(t *testing.T) {
 				_ = c.deliver(a, a.prepareQC(qv))
 				a.invariant(c.name)
 				got := a.state()
-				if off == 0 {
-					if got.View != v || got.Lock != v || got.C != before.C || got.EntryQC != before.EntryQC {
+				if c.forged && got != before {
+					t.Fatalf("state %+v after a message with a false signature, want %+v unchanged", got, before)
+				}
+				if c.forged || off == 0 {
+					if !c.forged && (got.View != v || got.Lock != v || got.C != before.C || got.EntryQC != before.EntryQC) {
 						t.Fatalf("state %+v, want in V=%d with the lock raised in place to %d, c kept", got, v, v)
 					}
 					a.e.mu.Lock()

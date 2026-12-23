@@ -18,9 +18,9 @@
 //   - everything else is Accepted and the decoded message rides along in
 //     pubsub's ValidatorData, so the handler does not decode it again.
 //
-// BLS is NOT verified before forwarding (AM36 item 2 makes it optional): the
-// handler keeps its verification, batch paths included. The validators take
-// no engine lock.
+// On profile 1 the sender's signature and the certificates are checked here,
+// before the forward and before the engine (judgeMessage), without the engine
+// lock.
 
 package hotstuff
 
@@ -33,6 +33,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls/blst"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/log"
@@ -57,7 +58,7 @@ func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func()
 	if ps == nil {
 		return nil, nil
 	}
-	if err := ps.RegisterTopicValidator(topic, val); err != nil {
+	if err := ps.RegisterTopicValidator(topic, val, pubsub.WithValidatorConcurrency(consensusValidatorConcurrency)); err != nil {
 		return nil, err
 	}
 	return func() { _ = ps.UnregisterTopicValidator(topic) }, nil
@@ -81,6 +82,18 @@ var errConsensusField = errors.New("consensus message field out of range")
 // sender; the receiver verifies it before any use.
 func checkConsensusMsgFields(msg *ConsensusMsg, p1 *ValidatorSet) error {
 	return checkConsensusMsgFieldsWith(msg, p1, true)
+}
+
+// checkEnvelope compares the view and block hash a PrepareQC message or a
+// Decide states beside its certificate with the certificate's own. Nobody
+// signs the outer pair, and messages are remembered under it, so it must be
+// the certificate's.
+func checkEnvelope(view ViewNumber, hash types.Hash, qc *QuorumCertificate) error {
+	if view != qc.View || hash != qc.BlockHash {
+		return fmt.Errorf("%w: message for view %d, block %x, certificate for view %d, block %x",
+			errConsensusField, view, hash[:4], qc.View, qc.BlockHash[:4])
+	}
+	return nil
 }
 
 // checkConsensusMsgStateless is checkConsensusMsgFields without the
@@ -121,7 +134,15 @@ func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, committee 
 		}
 		return checkSyncInfoTC(p.HighTC)
 	case *PrepareQCMsg:
+		if err := checkEnvelope(p.View, p.BlockHash, &p.QC); err != nil {
+			return err
+		}
 		return checkCert(p1, p.QC.View, len(p.QC.Signers), committee)
+	case *Decide:
+		if err := checkEnvelope(p.View, p.BlockHash, &p.CommitQC); err != nil {
+			return err
+		}
+		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), committee)
 	case *TimeoutMessage:
 		if err := checkSigner(p1, p.Sender, p.Signature, committee); err != nil {
 			return err
@@ -138,8 +159,6 @@ func checkConsensusMsgFieldsWith(msg *ConsensusMsg, p1 *ValidatorSet, committee 
 			return err
 		}
 		return checkCert(p1, p.TimeoutCert.HighQC.View, len(p.TimeoutCert.HighQC.Signers), false)
-	case *Decide:
-		return checkCert(p1, p.CommitQC.View, len(p.CommitQC.Signers), committee)
 	default:
 		return fmt.Errorf("%w: unknown payload %T", errConsensusField, msg.Payload)
 	}
@@ -321,7 +340,8 @@ func (s *Service) decodeConsensusWire(enc encoder.NetworkEncoding, data []byte) 
 // Verdicts:
 //   - Reject: does not decode (snappy, size cap, SSZ, unknown type), or a
 //     field is out of range (checkConsensusMsgFields), or a Proposal's
-//     justify QC is not below its view (checkConsensusMsgJustify);
+//     justify QC is not below its view (checkConsensusMsgJustify), or the
+//     sender's signature or a certificate it stands on is false;
 //   - Ignore: no engine yet (nothing to judge with); a stale message
 //     (classifyGossipAge), after a late one is queued for the engine;
 //   - Accept: everything else, including future views (the engine buffers
@@ -337,10 +357,15 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 	if p, ok := s.p2p.(interface{ PeerID() peer.ID }); ok {
 		self = p.PeerID()
 	}
-	return func(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+	return func(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		var rxAt time.Time
 		if contentionDiagEnabled {
 			rxAt = time.Now()
+		}
+		if d, ok := m.ValidatorData.(*decodedGossip); ok && d != nil {
+			// Only this node can set it: a held message that was checked and
+			// is passed on now (judgeHeld).
+			return pubsub.ValidationAccept
 		}
 		msg, stage, err := s.decodeConsensusWire(enc, m.Data)
 		if err != nil {
@@ -364,30 +389,86 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 			return pubsub.ValidationReject
 		}
 		own := m.Local || (self != "" && m.ReceivedFrom == self)
-		// AM42 (amended, n42-52 review C2): rpc delivery never suppresses
-		// gossip forwarding. A copy the transport already delivered is
-		// validated and accepted like any other, so it is forwarded to
-		// peers the transport did not reach, but not handed to the engine
-		// a second time.
-		delivered := !own && s.gossipSeenViaConsensusMsg(msg)
-		if !own {
-			switch classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) {
-			case gossipLate:
-				if delivered {
-					return pubsub.ValidationIgnore // late anyway; the engine has it
-				}
+		if own {
+			m.ValidatorData = &decodedGossip{msg: msg}
+			return pubsub.ValidationAccept
+		}
+		// The checks that cost a pairing, before the engine and before any
+		// other peer: see msg_check.go and msg_passed.go. Nothing waits here,
+		// the router has noted the message as seen: a peer in debt waits
+		// before that (msg_wait.go).
+		leave := s.checkCost.began(from)
+		give, forward, err := s.judgeAged(ce, msg, from)
+		leave()
+		if err != nil {
+			s.noteDecodeFailure("signature", "gossip-validate", err)
+			return pubsub.ValidationReject
+		}
+		if !forward {
+			if give {
 				select {
 				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
 				default:
+					s.passed.missed(nameOf(msg))
 				}
-				return pubsub.ValidationIgnore
-			case gossipTooLate:
-				return pubsub.ValidationIgnore
 			}
+			return pubsub.ValidationIgnore
 		}
-		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: delivered}
+		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: !give}
 		return pubsub.ValidationAccept
 	}
+}
+
+// judgeAged is judgeMessage for a message from gossip, whose age counts: one
+// that is too late is not looked at, a late one is not passed on.
+func (s *Service) judgeAged(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) (give, forward bool, err error) {
+	age := classifyGossipAge(msg, ViewNumber(ce.viewHint.Load()))
+	if age == gossipTooLate {
+		return false, false, nil
+	}
+	give, forward, err = s.judgeMessage(ce, msg, from, true)
+	return give, forward && age != gossipLate, err
+}
+
+// judgeMessage checks a message from the network completely (profile 1) and
+// tells whether the engine needs it and whether other peers get it. An error
+// means the message is false; the peer that delivered it pays for the check.
+// gossip is false for a message from a direct stream.
+func (s *Service) judgeMessage(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID, gossip bool) (give, forward bool, err error) {
+	name := nameOf(msg)
+	start := time.Now()
+	if s.passed.known(name, ViewNumber(ce.lockHint.Load()), start) {
+		return false, false, nil
+	}
+	if set := ce.p1SetHint.Load(); set != nil && isFar(msg, ViewNumber(ce.viewHint.Load())) {
+		if !s.far.take(msg, from, int(set.Len()), start, time.Time{}) {
+			return false, false, nil // it waits, or gave way to a higher one
+		}
+		// Not passed on: whoever is near enough to use it passes it on.
+		gossip = false
+	}
+	return s.checkAndNote(ce, msg, from, gossip)
+}
+
+// checkAndNote is the costly part of judgeMessage.
+func (s *Service) checkAndNote(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID, gossip bool) (give, forward bool, err error) {
+	start := time.Now()
+	known, v := ce.checkMessageEarly(msg)
+	if !known {
+		return true, gossip, nil // not profile 1: the engine checks, as before
+	}
+	if v.failed() {
+		now := time.Now()
+		s.checkCost.failed(from, now.Sub(start), now)
+	}
+	if v.refuse != nil {
+		return false, false, v.refuse
+	}
+	r := s.passed.note(nameOf(msg), ViewNumber(ce.lockHint.Load()), gossip, start)
+	if r.repeat {
+		s.passOnByRequest(ce, msg, from)
+	}
+	return r.engine, r.forward, nil
 }
 
 // lateGossipLoop feeds stale messages the validator withheld from the
@@ -397,10 +478,24 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 // handler saw every message.
 func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 	defer s.wg.Done()
+	far := time.NewTicker(farEvery / 4)
+	defer far.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
+		case now := <-far.C:
+			ce := s.consensusEngine()
+			if ce == nil {
+				continue
+			}
+			for _, g := range s.far.due(now) {
+				if give, _, err := s.checkAndNote(ce, g.msg, g.from, false); err != nil {
+					s.noteDecodeFailure("signature", "gossip-far", err)
+				} else if give {
+					s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip")
+				}
+			}
 		case g := <-late:
 			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip")
 		}
@@ -422,7 +517,14 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 		return nil, nil
 	}
 	if unregister == nil {
+		log.Error("ALARM hotstuff: the p2p layer has no router to check consensus messages in; they reach the engine unchecked",
+			"topic", topic)
 		return nil, nil
+	}
+	if p, ok := s.p2p.(interface {
+		SetConsensusShed(topic string, take func(from peer.ID, data []byte) bool)
+	}); ok {
+		p.SetConsensusShed(topic, s.takeConsensusMessage)
 	}
 	return late, unregister
 }
@@ -436,9 +538,11 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 //     chain identity, so an honest member of another chain may publish on
 //     it), or it holds another kind of consensus message: other clients
 //     publish all of theirs here, and a peer that passes one on is honest;
-//   - Accept: everything else. The CommitQC is verified by the handler.
+//   - Accept: the CommitQC verified, so nothing false is passed on.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
-	return func(_ context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+	// A flood of false ones may not take every CPU of the follower.
+	turns := make(chan struct{}, 2)
+	return func(ctx context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
 			if errors.Is(err, errH2V4IdentityMismatch) {
@@ -456,7 +560,13 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 		if !ok || d == nil {
 			return pubsub.ValidationReject
 		}
-		if d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
+		select {
+		case turns <- struct{}{}:
+			defer func() { <-turns }()
+		case <-ctx.Done():
+			return pubsub.ValidationIgnore
+		}
+		if _, err := f.verifyDecide(env); err != nil {
 			return pubsub.ValidationReject
 		}
 		m.ValidatorData = env

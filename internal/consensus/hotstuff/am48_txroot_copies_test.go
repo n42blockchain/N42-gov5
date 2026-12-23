@@ -8,7 +8,7 @@ import (
 
 // F2 (review of d5887d374..702c7aff): TxRootHash is not covered by the
 // proposer's signature. Copies with a bad root must neither shut out the
-// genuine copy nor make the genuine block fail DA at import.
+// genuine copy nor change what happens to its block: the engine does not read it.
 
 func f2Imported(t *testing.T, e *ConsensusEngine, blk, parent, root types.Hash) error {
 	t.Helper()
@@ -193,4 +193,45 @@ func TestAM48_FutureProposalCopyNilPrepareNotOutrankedAcrossRoots(t *testing.T) 
 		}
 	}
 	t.Fatal("the genuine copy was evicted for a copy of another root")
+}
+
+// The transaction root beside a proposal is not read: one vote and a good
+// import notice with any roots in any order, also between the executed and the
+// durable notice.
+func TestTxRootBesideProposalNotRead(t *testing.T) {
+	good, bad := types.Hash{0x83}, types.Hash{0x84}
+	for name, roots := range map[string][]types.Hash{
+		"genuine only": {good}, "changed only": {bad}, "changed first": {bad, good},
+		"changed last": {good, bad}, "both sides": {bad, good, bad},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			e, out, v := v131FollowerAt(t, setup, 3)
+			blk, parent := types.Hash{0x81}, types.Hash{0x82}
+			genuine := p1Proposal(setup, p1TestIdentity, v, blk, p1VoteQC(t, setup, p1TestIdentity, v-1, parent), int(LeaderForView(v, setup.vs)))
+			send := func(root types.Hash) {
+				c := *genuine
+				c.TxRootHash = root
+				if err := p1Deliver(e, MsgProposal, &c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p1Event(t, e, EventBlockImported, parent, types.Hash{})
+			for _, root := range roots {
+				send(root)
+			}
+			if err := e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: blk, ParentHash: parent,
+				TxRootHash: good, PrePersist: true, Executed: true}); err != nil {
+				t.Fatalf("executed notice: %v", err)
+			}
+			send(bad)
+			if err := f2Imported(t, e, blk, parent, good); err != nil {
+				t.Fatalf("durable notice: %v", err)
+			}
+			p1Event(t, e, EventBlockChecked, blk, parent)
+			if n := p1Votes(out, MsgVote); n != 1 {
+				t.Fatalf("%d votes, want 1", n)
+			}
+		})
+	}
 }

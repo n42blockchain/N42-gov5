@@ -101,7 +101,9 @@ func TestCheckConsensusMsgFields(t *testing.T) {
 			JustifyQC: maxQC}}, false, false},
 		{"proposal prepare QC narrow", &ConsensusMsg{Type: MsgProposal, Payload: &Proposal{View: 4, Proposer: 0, Signature: sig,
 			JustifyQC: full, PrepareQC: &narrow}}, true, false},
-		{"prepare QC msg", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 3, QC: full}}, true, true},
+		{"prepare QC msg", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 3, BlockHash: full.BlockHash, QC: full}}, true, true},
+		{"prepare QC msg, other block", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 3, QC: full}}, true, false},
+		{"prepare QC msg, other view", &ConsensusMsg{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 4, BlockHash: full.BlockHash, QC: full}}, true, false},
 		{"timeout high QC any width", &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: 4, Sender: 2, Signature: sig,
 			HighQC: narrow}}, true, true},
 		{"timeout high QC 2^64-1", &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{View: 4, Sender: 2, Signature: sig,
@@ -110,7 +112,9 @@ func TestCheckConsensusMsgFields(t *testing.T) {
 			TimeoutCert: TimeoutCertificate{View: 4, Signers: make([]bool, 4), HighQC: full}}}, true, true},
 		{"new view TC narrow", &ConsensusMsg{Type: MsgNewView, Payload: &NewViewMsg{View: 5, Leader: 1, Signature: sig,
 			TimeoutCert: TimeoutCertificate{View: 4, Signers: make([]bool, 2), HighQC: full}}}, true, false},
-		{"decide", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, CommitQC: full}}, true, true},
+		{"decide", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: full.BlockHash, CommitQC: full}}, true, true},
+		{"decide, other block", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, CommitQC: full}}, true, false},
+		{"decide, other view", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 4, BlockHash: full.BlockHash, CommitQC: full}}, true, false},
 		{"decide 2^64-1", &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: MaxCertView, CommitQC: full}}, true, false},
 	}
 	for _, c := range cases {
@@ -163,17 +167,26 @@ func TestConsensusTopicValidatorRejectsAndAccepts(t *testing.T) {
 	if !ok || dg.msg == nil || dg.msg.Type != MsgVote {
 		t.Fatalf("validator data %#v, want the decoded vote", m.ValidatorData)
 	}
-	// A bad signature is not a decode-level failure: the handler verifies it.
+	// A false signature is refused before the engine and any other peer.
 	bad := vtfVote(setup, e, view, 1, types.Hash{0x22})
 	bad.Payload.(*Vote).Signature = setup.keys[2].Sign([]byte("other")).Marshal()
-	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, bad), false)); r != pubsub.ValidationAccept {
-		t.Fatalf("well-formed vote with a wrong signature: %v, want accept (BLS stays in the handler)", r)
+	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, bad), false)); r != pubsub.ValidationReject {
+		t.Fatalf("well-formed vote with a wrong signature: %v, want reject", r)
 	}
-	// Future views are forwarded: the engine buffers or view-jumps on them.
-	future := vtfVote(setup, e, view+FutureViewWindow+5, 1, types.Hash{0x22})
+	// Views the engine keeps are passed on; views beyond its window are not
+	// (msg_far.go), but the engine sees one: it may jump on its certificate.
+	future := vtfVote(setup, e, view+FutureViewWindow, 1, types.Hash{0x22})
 	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, future), false)); r != pubsub.ValidationAccept {
 		t.Fatalf("future vote: %v, want accept", r)
 	}
+	beyond := vtfVote(setup, e, view+FutureViewWindow+5, 1, types.Hash{0x22})
+	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, beyond), false)); r != pubsub.ValidationIgnore {
+		t.Fatalf("vote beyond the window: %v, want ignore", r)
+	}
+	if len(late) != 1 {
+		t.Fatalf("vote beyond the window given to the engine %d times, want 1", len(late))
+	}
+	<-late
 	if len(late) != 0 {
 		t.Fatalf("%d messages queued as late, want 0", len(late))
 	}
@@ -197,6 +210,7 @@ func TestConsensusTopicValidatorIgnoresStale(t *testing.T) {
 
 	e, _ := newTestEngine(t, setup, 0)
 	e.SetProfile1(setup.vs)
+	e.EnableH2V4(p1TestIdentity)
 	const current = ViewNumber(20)
 	e.mu.Lock()
 	if err := e.advanceToView(current); err != nil {
@@ -223,8 +237,9 @@ func TestConsensusTopicValidatorIgnoresStale(t *testing.T) {
 	if len(late) != 0 {
 		t.Fatal("vote beyond the late window queued")
 	}
-	full := vtfFullQC(setup, 3)
-	decide := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: full.BlockHash, CommitQC: full}}
+	h3 := types.Hash{0x11}
+	full := p1QC(t, setup.keys, setup.vs, 3, h3, e.commitSigningMessage(3, h3), 0, 1, 2)
+	decide := &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 3, BlockHash: h3, CommitQC: full}}
 	if r := val(ctx, "p", vtfPubsubMsg(vtfGossip(t, decide), false)); r != pubsub.ValidationAccept {
 		t.Fatalf("stale Decide: %v, want accept", r)
 	}

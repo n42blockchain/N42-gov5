@@ -113,35 +113,6 @@ func TestOnBlockImportedCastsImportGatedVote(t *testing.T) {
 	}
 }
 
-// TestOnBlockImportedDAVerificationFailureReturnsError exercises the Baby
-// Raptr DA verification branch: when the actual tx root computed at import
-// does not match the proposal's recorded TxRootHash, onBlockImported must
-// return a *DAVerificationError and not cast a vote.
-func TestOnBlockImportedDAVerificationFailureReturnsError(t *testing.T) {
-	setup := newTestSetup(t, 4)
-	engine, _ := newTestEngine(t, setup, 1)
-
-	blockHash := hashFromByte(7)
-	expectedRoot := hashFromByte(100)
-	actualRoot := hashFromByte(101)
-	engine.pendingTxRoots[blockHash] = expectedRoot
-
-	err := engine.onBlockImported(blockHash, actualRoot, types.Hash{})
-	if err == nil {
-		t.Fatal("expected a DA verification error")
-	}
-	daErr, ok := err.(*DAVerificationError)
-	if !ok {
-		t.Fatalf("expected *DAVerificationError, got %T", err)
-	}
-	if daErr.ExpectedRoot != expectedRoot || daErr.ActualRoot != actualRoot {
-		t.Fatalf("DAVerificationError = %+v, want expected=%v actual=%v", daErr, expectedRoot, actualRoot)
-	}
-	if _, stillPending := engine.pendingTxRoots[blockHash]; stillPending {
-		t.Fatal("expected pendingTxRoots entry to be consumed even on mismatch")
-	}
-}
-
 // TestOnBlockImportedNoPendingProposalIsNoop exercises the common no-op
 // branch: an import that does not match the current view's pending
 // proposal (and no deferred vote is possible) must return nil without

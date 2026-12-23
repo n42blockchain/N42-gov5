@@ -209,14 +209,23 @@ func (f *DecideFollower) HandleMessage(data []byte) error {
 	return f.handleEnvelope(env)
 }
 
-// handleEnvelope verifies a decoded H2-v4 Decide and commits its block.
-func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
+// verifyDecide verifies the CommitQC of a decoded H2-v4 Decide.
+func (f *DecideFollower) verifyDecide(env *H2V4Envelope) (*Decide, error) {
 	decide, err := VerifyH2V4Decide(env, f.set)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if decide.CommitQC.SignerCount() < f.set.QuorumSize() {
-		return fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", decide.CommitQC.SignerCount(), f.set.QuorumSize())
+	if n := decide.CommitQC.SignerCount(); n < f.set.QuorumSize() {
+		return nil, fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", n, f.set.QuorumSize())
+	}
+	return decide, nil
+}
+
+// handleEnvelope verifies a decoded H2-v4 Decide and commits its block.
+func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
+	decide, err := f.verifyDecide(env)
+	if err != nil {
+		return err
 	}
 	qc := decide.CommitQC.Clone()
 	f.mu.Lock()
