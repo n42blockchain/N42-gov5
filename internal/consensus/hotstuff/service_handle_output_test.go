@@ -72,6 +72,34 @@ func TestHandleOutput_ExecuteBlock(t *testing.T) {
 	}
 }
 
+type fakeProposedFetcher struct {
+	fakeBlockFetcher
+	view uint64
+}
+
+func (f *fakeProposedFetcher) FetchProposedBlock(hash types.Hash, view uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetchedHash, f.view = hash, view
+}
+
+// The block of a proposal is fetched with the view of the proposal as the
+// limit of its header view (rule 5e).
+func TestHandleOutput_ExecuteBlockCarriesTheProposalView(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	h := New(nil, nil)
+	h.Authorize(setup.validators[0].Address, setup.keys[0])
+	if err := h.InitEngine(setup.validators, setup.f); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := &fakeProposedFetcher{}
+	s := &Service{engine: h, blockFetcher: fetcher, pendingExecutions: make(map[types.Hash]struct{})}
+	s.handleOutput(EngineOutput{Type: OutputExecuteBlock, View: 7, Hash: types.Hash{0x11}}, time.Time{})
+	if fetcher.fetched || fetcher.fetchedHash != (types.Hash{0x11}) || fetcher.view != 7 {
+		t.Fatalf("fetched %x with view %d, without a limit %v", fetcher.fetchedHash[:1], fetcher.view, fetcher.fetched)
+	}
+}
+
 // TestHandleOutput_SpeculativeBuild covers the OutputSpeculativeBuild branch
 // when the block producer implements SpeculativeBlockProducer.
 func TestHandleOutput_SpeculativeBuild(t *testing.T) {
