@@ -2266,6 +2266,11 @@ func (s *Service) recoverState() error {
 			ce.MarkImportedOnRecovery(qc.BlockHash, parent)
 		}
 	}
+	// Last, as the applied head: a block written before the stop whose
+	// certificate this member never saw.
+	if head, parent, ok := s.appliedHeadOnRecovery(); ok {
+		ce.MarkImportedOnRecovery(head, parent)
+	}
 	// Ruling 52: a restored entry certificate whose block is not applied here
 	// is not sent until it is.
 	marker := s.appliedMarkerPresent()
@@ -2397,6 +2402,21 @@ func (s *Service) appliedMarkerPresent() bool {
 		return err
 	})
 	return err == nil && present
+}
+
+// appliedHeadOnRecovery returns the block of the applied marker and its parent.
+func (s *Service) appliedHeadOnRecovery() (head, parent types.Hash, ok bool) {
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		number, hash, present, err := rawdb.ReadQMDBApplied(tx)
+		if err != nil || !present {
+			return err
+		}
+		if hdr := rawdb.ReadHeader(tx, types.Hash(hash), number); hdr != nil {
+			head, parent, ok = types.Hash(hash), hdr.ParentHash, true
+		}
+		return nil
+	})
+	return head, parent, ok
 }
 
 // restoreFatalExitCode is the process exit status after a runtime AM50

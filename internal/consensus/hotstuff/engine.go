@@ -1762,6 +1762,7 @@ func (e *ConsensusEngine) MarkImportedOnRecovery(blockHash, parentHash types.Has
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.rememberImported(blockHash, parentHash)
+	e.noteAppliedHead(blockHash)
 }
 
 // RestoreVoteCommitments reinstates the journalled vote commitments after a
