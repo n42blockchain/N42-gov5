@@ -586,6 +586,7 @@ func (t *Tree) resetForLoad() {
 	t.twigs = nil
 	t.invalidateTwigSet() // twigs replaced wholesale: rebuilt by the next walk
 	t.entries = nil
+	t.winBuf = nil
 	t.entriesBase = 0
 	t.flushedThrough = 0
 	t.stagedFlushThrough = 0
@@ -709,6 +710,7 @@ func (t *Tree) loadFrom(g Getter, trustedThrough uint64) error {
 	// Entry records are not retained — start the resident window empty at the
 	// append cursor. Future appends grow it; cold serves everything below.
 	t.entries = nil
+	t.winBuf = nil
 	t.entriesBase = nextSlot
 	t.flushedThrough = nextSlot
 	t.evicted = nextSlot

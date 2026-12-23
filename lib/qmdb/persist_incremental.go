@@ -207,6 +207,7 @@ func (t *Tree) loadIncremental(g Getter, prev uint64) error {
 	// what keeps a rolled-back execution from deleting live rows later (see
 	// resetForLoad).
 	t.entries = nil
+	t.winBuf = nil
 	t.entriesBase = next
 	t.flushedThrough = next
 	t.stagedFlushThrough = 0

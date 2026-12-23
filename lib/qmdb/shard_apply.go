@@ -297,13 +297,17 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 		// Every element of the new range is written by the commit, so the
 		// window grows by reslicing into its spare capacity.
 		if need := int(end - t.entriesBase); len(t.entries) < need {
-			grow := need - len(t.entries)
-			if cap(t.entries) < need {
-				// A reallocation copies the whole resident window; with
-				// headroom the next blocks append into spare capacity.
-				grow += t.applyHeadroom
+			if w := ShardWindowWorkers; w > 1 {
+				t.slideWindow(need, w)
+			} else {
+				grow := need - len(t.entries)
+				if cap(t.entries) < need {
+					// A reallocation copies the whole resident window; with
+					// headroom the next blocks append into spare capacity.
+					grow += t.applyHeadroom
+				}
+				t.entries = slices.Grow(t.entries, grow)[:need]
 			}
-			t.entries = slices.Grow(t.entries, grow)[:need]
 		}
 	}
 	t1v := time.Now()

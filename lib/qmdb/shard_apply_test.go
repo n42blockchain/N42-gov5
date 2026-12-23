@@ -28,11 +28,12 @@ func withShardDeactWorkers(w int, fn func()) {
 	fn()
 }
 
-// withShardFoldWorkers runs fn with ShardFoldWorkers = w.
-func withShardFoldWorkers(w int, fn func()) {
-	prev := ShardFoldWorkers
-	ShardFoldWorkers = w
-	defer func() { ShardFoldWorkers = prev }()
+// withShardFoldWindow runs fn with ShardFoldWorkers = fold,
+// ShardWindowWorkers = window.
+func withShardFoldWindow(fold, window int, fn func()) {
+	pf, pw := ShardFoldWorkers, ShardWindowWorkers
+	ShardFoldWorkers, ShardWindowWorkers = fold, window
+	defer func() { ShardFoldWorkers, ShardWindowWorkers = pf, pw }()
 	fn()
 }
 
@@ -173,9 +174,10 @@ func TestShardApplyEquivalence(t *testing.T) {
 						for _, d := range []int{2, 5, 16} {
 							withShardDeactWorkers(d, func() { saEquivalence(t, idx, hist, size, w, blocks) })
 						}
-						withShardFoldWorkers(5, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+						withShardFoldWindow(5, 0, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+						withShardFoldWindow(0, 5, func() { saEquivalence(t, idx, hist, size, w, blocks) })
 						withShardDeactWorkers(16, func() {
-							withShardFoldWorkers(16, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+							withShardFoldWindow(16, 16, func() { saEquivalence(t, idx, hist, size, w, blocks) })
 						})
 					})
 				}
@@ -352,15 +354,16 @@ func (c everyThirdMissing) ColdEntry(slot uint64) (Hash, []byte, bool) {
 // TestShardSwitchesMixedBatches: chains of batches of any kind (keys that
 // repeat, keys out of order, none at all, a few, many, deletes only), some
 // inside a leaf batch the caller opened, leave the serial path's tree and
-// rows under the fold switch, lagged eviction included.
+// rows under the fold and window switches, lagged eviction included.
 func TestShardSwitchesMixedBatches(t *testing.T) {
 	const space = 12_000
-	for _, set := range [][2]int{{0, 16}, {16, 16}, {3, 2}} {
+	for _, set := range [][3]int{{0, 16, 0}, {0, 0, 16}, {16, 16, 16}, {3, 2, 5}} {
 		t.Run(fmt.Sprint(set), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(17))
 			seq, sh := newSANode("sharded", false), newSANode("sharded", false)
 			lags := []*EvictLag{{K: 2}, {K: 2}}
 			deleted := map[uint64]bool{}
+			moves := 0 // of the window, back to the start of its buffer
 			for b := 0; b < 60; b++ {
 				var ops []Op
 				open := false
@@ -400,9 +403,13 @@ func TestShardSwitchesMixedBatches(t *testing.T) {
 					lag.Evict(n.tr, n.flushed, n.flushed)
 				}
 				run(seq, lags[0], 0)
+				buf, room := sh.tr.winBuf, cap(sh.tr.entries)
 				withShardDeactWorkers(set[0], func() {
-					withShardFoldWorkers(set[1], func() { run(sh, lags[1], 8) })
+					withShardFoldWindow(set[1], set[2], func() { run(sh, lags[1], 8) })
 				})
+				if len(buf) > 0 && &buf[0] == &sh.tr.winBuf[0] && sh.tr.windowInBuf() && cap(sh.tr.entries) > room {
+					moves++
+				}
 				if !bytes.Equal(seq.undos[b].Marshal(), sh.undos[b].Marshal()) {
 					t.Fatalf("batch %d: undo records differ", b)
 				}
@@ -417,6 +424,9 @@ func TestShardSwitchesMixedBatches(t *testing.T) {
 						t.Fatalf("batch %d: key %d reads %x, serial %x", b, k, vb, va)
 					}
 				}
+			}
+			if (moves > 1) != (set[2] > 0) {
+				t.Fatalf("the window moved %d times inside its buffer", moves)
 			}
 			fresh := New()
 			fresh.SetCold(ColdReaderFromGetter(sh.store))

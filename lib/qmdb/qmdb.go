@@ -448,6 +448,10 @@ type Tree struct {
 	// it must reallocate the entry window anyway (SetApplyHeadroom).
 	applyHeadroom int
 
+	// winBuf is the buffer the entry window slides through
+	// (shard_window.go); nil unless N42_QMDB_SHARD_WINDOW is on.
+	winBuf []entry
+
 	// lastFlush / lastEvict: the split of the last FlushTo and
 	// EvictTwigsThrough (flush_stats.go).
 	lastFlush FlushStats

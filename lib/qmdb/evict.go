@@ -121,7 +121,7 @@ func (t *Tree) evictThrough(through uint64, amortized bool) {
 	// prefix (and the old backing array) becomes garbage. A plain reslice would
 	// keep the whole array alive.
 	rem := t.entries[drop:]
-	if amortized && uint64(cap(t.entries)-cap(rem)) <= uint64(len(rem)) {
+	if amortized && (t.windowInBuf() || uint64(cap(t.entries)-cap(rem)) <= uint64(len(rem))) {
 		// Clear the dropped records so their values become garbage now.
 		clear(t.entries[:drop])
 		t.entries = rem
