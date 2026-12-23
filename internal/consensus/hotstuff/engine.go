@@ -225,7 +225,7 @@ type ConsensusEngine struct {
 	// can carry a high-view JustifyQC while extending a DIFFERENT branch, and
 	// voters certify a chain conflicting with the justified one (observed live:
 	// a dead same-height sibling re-proposed at a committed height).
-	pendingJustifyBlocks      map[ViewNumber]types.Hash
+	pendingJustifyBlocks map[ViewNumber]types.Hash
 	// pendingJustifyViews records, per view, the proposal's JustifyQC.View
 	// for the profile-1 header-view range check (AM38 item 6). Allocated on
 	// first use.
@@ -236,15 +236,15 @@ type ConsensusEngine struct {
 	pendingJustifyAlts map[ViewNumber][]justifyAlt
 	// g4RefusedView is the last view whose held prepare vote was dropped
 	// because the lock moved above its justify (log/metric once per view).
-	g4RefusedView ViewNumber
-	equivocationTracker       map[ValidatorIndex]types.Hash
+	g4RefusedView       ViewNumber
+	equivocationTracker map[ValidatorIndex]types.Hash
 	// First verified signature per voter behind the trackers, kept so
 	// equivocation evidence carries both signed messages (RPC n42_equivocations).
-	equivocationSigs          map[ValidatorIndex][]byte
-	commitEquivocationSigs    map[ValidatorIndex][]byte
+	equivocationSigs       map[ValidatorIndex][]byte
+	commitEquivocationSigs map[ValidatorIndex][]byte
 	// Last view whose TC advanced this node (n42_tc_formed_total counts once per view).
-	tcCountedView ViewNumber
-	tcCounted     bool
+	tcCountedView             ViewNumber
+	tcCounted                 bool
 	voteStats                 voteIntakeStats
 	commitEquivocationTracker map[ValidatorIndex]types.Hash
 	// R1 and commit votes of the last views this node led, for conflicting
@@ -307,11 +307,11 @@ type ConsensusEngine struct {
 	// once set, nothing is signed (signLocked). restoreFailSink makes the
 	// failure durable (the service writes the start-refusal marker). All
 	// guarded by e.mu.
-	lockMark        restoreMark
-	commitMark      restoreMark
+	lockMark   restoreMark
+	commitMark restoreMark
 	// failedCommit names a committed QC that FAILED its check (review F3):
 	// never installed, persisted as the kind-3 mark of the record holding it.
-	failedCommit restoreMark
+	failedCommit    restoreMark
 	restoreHalt     error
 	restoreFailSink func(reason string) error
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
@@ -472,6 +472,10 @@ type ConsensusEngine struct {
 	// is never the lock: the lock written to disk stays AM35-clamped.
 	// Guarded by e.mu.
 	entryQC *QuorumCertificate
+
+	// withheld names the restored certificates not to be sent (ruling 52).
+	// Guarded by e.mu.
+	withheld withheldCerts
 
 	// reportsWithheldBelow is S of the V14-1 start rule when the journal
 	// started with E < S (first upgrade from v1.3, a v1.3 interlude, a
@@ -2660,6 +2664,9 @@ func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 		if msg.Type == MsgTimeout {
 			if tm, ok := msg.Payload.(*TimeoutMessage); ok && tm != nil && certViewValid(tm.View) {
 				if err := e.adoptLateTimeoutHighQC(tm); err != nil && adoptErr == nil {
+					adoptErr = err
+				}
+				if err := e.answerLateTimeout(tm); err != nil && adoptErr == nil {
 					adoptErr = err
 				}
 			}

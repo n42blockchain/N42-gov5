@@ -84,13 +84,14 @@ func (e *ConsensusEngine) ViewReportsWithheld() bool {
 // the maximum of the votes, the Timeouts and the released block, restored or
 // signed since the start; the vote floor in force, whatever set it and
 // whenever (operator, journal, signed view reports); and the S the start
-// rule found. A running member normally holds a certificate for its current
+// rule found; and the view a withheld certificate enters (ruling 52 (f)). A running member normally holds a certificate for its current
 // view, so nothing is withheld. The restored view can lie above every
 // certificate held (a v1.3 record, a dropped certificate); then a Timeout in
 // it raises S. Caller must hold e.mu.
 func (e *ConsensusEngine) viewReportSignedLocked() ViewNumber {
 	voted, _, commitVoted, _ := e.roundState.VoteCommitments()
-	return max(e.reportsWithheldBelow, e.voteFloor, voted, commitVoted, e.roundState.HighestTimeoutView(), e.sealReservedView)
+	return max(e.reportsWithheldBelow, e.voteFloor, voted, commitVoted, e.roundState.HighestTimeoutView(), e.sealReservedView,
+		e.withheldEnterLocked(e.enterRuleLocked()))
 }
 
 // startRule returns E and S of the V14-1 start rule: enter() of the best
@@ -255,7 +256,7 @@ func (e *ConsensusEngine) viewReportJCLocked(jc *JoinCertificate) (viewReportCer
 // join certificate. Caller must hold e.mu.
 func (e *ConsensusEngine) viewReportCandidatesLocked(withJC bool) []viewReportCert {
 	var out []viewReportCert
-	if tc, ok := e.viewReportTCLocked(e.roundState.HighestTC()); ok {
+	if tc, ok := e.viewReportTCLocked(e.sendableTC()); ok {
 		out = append(out, tc)
 	}
 	if !withJC {
@@ -283,6 +284,10 @@ func (e *ConsensusEngine) heldViewReportCertsLocked(withJC bool) []viewReportCer
 	for _, qc := range []*QuorumCertificate{first, second, e.entryQC} {
 		// AM50: a QC kept unverified at restore is never offered as held.
 		if e.lockMark.names(qc) || e.commitMark.names(qc) {
+			continue
+		}
+		// Ruling 52: nor is a restored QC whose block is not here.
+		if qc != nil && qc == e.withheldQCLocked() {
 			continue
 		}
 		if c, ok := e.viewReportQCLocked(qc); ok {

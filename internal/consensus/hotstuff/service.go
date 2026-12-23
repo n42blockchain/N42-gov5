@@ -1073,7 +1073,8 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		// this, a single dropped push stalls the view to the full timeout and the
 		// chain head never advances. FetchBlockByHash is a no-op if we have it.
 		if s.blockFetcher != nil {
-			if f, ok := s.blockFetcher.(proposedBlockFetcher); ok {
+			// View 0: a certificate names the block, not a proposal.
+			if f, ok := s.blockFetcher.(proposedBlockFetcher); ok && output.View > 0 {
 				f.FetchProposedBlock(output.Hash, uint64(output.View))
 			} else {
 				s.blockFetcher.FetchBlockByHash(output.Hash)
@@ -2266,6 +2267,15 @@ func (s *Service) recoverState() error {
 			ce.MarkImportedOnRecovery(qc.BlockHash, parent)
 		}
 	}
+	// Ruling 52: a restored entry certificate whose block is not applied here
+	// is not sent until it is.
+	marker := s.appliedMarkerPresent()
+	ce.WithholdRestoredCertificates(func(hash types.Hash) (types.Hash, bool) {
+		if !marker {
+			return types.Hash{}, false
+		}
+		return s.appliedOnRecovery(hash, false)
+	})
 
 	return nil
 }
