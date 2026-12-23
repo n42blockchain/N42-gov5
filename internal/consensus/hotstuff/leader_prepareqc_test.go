@@ -13,9 +13,13 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-type switchJournal struct{ fail bool }
+type switchJournal struct {
+	fail  bool
+	calls int
+}
 
 func (j *switchJournal) JournalVote(*ConsensusState) error {
+	j.calls++
 	if j.fail {
 		return errors.New("journal down")
 	}

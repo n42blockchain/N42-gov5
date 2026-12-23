@@ -12,12 +12,11 @@ import (
 
 // TestRestartResentTimeoutCountsOwnSignatureViaGossip: a member that sent
 // Timeout(v) before a crash restarts with v recorded as timed out, so the
-// engine takes the re-send branch of sendTimeout, which does not add the
-// member's own Timeout to its collector. In production the re-sent Timeout
-// is published on the gossip topic, gossipsub delivers a node's own
-// publish to its local subscription, and the Service's receive path hands
-// it to the engine like any other Timeout. With the Timeouts of two other
-// members, the TC for v forms at the restarted member with its own
+// engine takes the re-send branch of sendTimeout. The re-sent Timeout is
+// counted there (ownEntryMissing), and gossipsub also delivers a node's own
+// publish to its local subscription, from where the Service hands it to the
+// engine like any other Timeout: it is counted once. With the Timeouts of two
+// other members, the TC for v forms at the restarted member with its own
 // signature counted.
 //
 // Real Service (Start: recoverState, processOutputs, subscribeMessages,

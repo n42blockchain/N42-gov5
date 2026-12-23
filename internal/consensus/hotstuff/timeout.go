@@ -122,6 +122,11 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			}
 		}
 
+		if e.ownEntryMissing(timeoutMsg) {
+			return e.processOwnTimeout(timeoutMsg) // it checks the quorum too
+		}
+		e.raiseOwnTimeout(view)
+
 		// Check if quorum was reached while waiting. ANY node holding a
 		// timeout quorum forms the TC and advances — view progression must
 		// not depend on the next leader being alive (see tryFormTCAndAdvance).
@@ -202,6 +207,41 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	e.fetchWithheldBlocksLocked()
 
 	return e.processOwnTimeout(timeoutMsg)
+}
+
+// ownEntryMissing reports whether this node's Timeout, sent just now, has to go
+// into the collector: it has no entry there and its high QC verifies. The
+// signature is the same in every copy, so an entry with it needs no check.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) ownEntryMissing(timeout *TimeoutMessage) bool {
+	if e.timeoutCollector != nil && e.timeoutCollector.HasSignature(e.myIndex, timeout.Signature) {
+		e.timeoutCollector.verified[e.myIndex] = true
+		return false
+	}
+	if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
+		log.Warn("hotstuff: own timeout not counted, the lock does not verify", "view", timeout.View, "lockedQCView", timeout.HighQC.View, "err", err)
+		return false
+	}
+	return true
+}
+
+// raiseOwnTimeout gives this node's collected Timeout for view the high QC of its
+// lock, if that is higher and verifies: the lock may have risen since the Timeout
+// was collected. The signature covers the view only and stays. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) raiseOwnTimeout(view ViewNumber) {
+	tc, lock := e.timeoutCollector, e.roundState.LockedQC()
+	if tc == nil || tc.View() != view || !tc.verified[e.myIndex] ||
+		lock.View <= tc.highQCView(e.myIndex) {
+		return
+	}
+	// The check the certificate's builder makes: a QC that fails it would take
+	// the whole entry out.
+	if err := e.verifyQCAnyDomain(lock); err != nil {
+		log.Warn("hotstuff: own timeout keeps its high QC, the lock does not verify", "view", view, "lockedQCView", lock.View, "err", err)
+		return
+	}
+	tc.raiseHighQC(e.myIndex, lock.Clone())
 }
 
 // processOwnTimeout counts this node's own, freshly signed timeout: its
@@ -974,6 +1014,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 		return nil
 	}
 
+	e.raiseOwnTimeout(currentView)
 	build := e.timeoutCollector.BuildTCWithMessages
 	if e.profile1() {
 		// AM19: every counted timeout's high QC verifies; no genesis fallback.
