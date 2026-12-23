@@ -1118,7 +1118,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		BlockHash: pqc.BlockHash,
 		Voter:     e.myIndex,
 		Signature: commitSig.Marshal(),
-		HighTC:    e.roundState.HighestTC(),
+		HighTC:    e.sendableTC(),
 	}
 
 	now := time.Now()
@@ -1160,7 +1160,7 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 		BlockHash: blockHash,
 		Voter:     e.myIndex,
 		Signature: voteSig.Marshal(),
-		HighTC:    e.roundState.HighestTC(),
+		HighTC:    e.sendableTC(),
 	}
 
 	now := time.Now()

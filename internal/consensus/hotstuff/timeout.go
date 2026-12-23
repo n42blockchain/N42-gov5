@@ -83,7 +83,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			HighQC:    e.roundState.LockedQC().Clone(),
 			Sender:    e.myIndex,
 			Signature: signature.Marshal(),
-			HighTC:    e.roundState.HighestTC(),
+			HighTC:    e.sendableTC(),
 		}
 		if err := e.emit(EngineOutput{
 			Type: OutputBroadcast,
@@ -97,6 +97,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		}
 		metricTimeoutSent(cause).Inc()
 		e.noteOwnTimeout(view, cause)
+		e.fetchWithheldBlocksLocked()
 
 		// E7a: sendVote refuses this re-send, since this node has already
 		// sent Timeout(view); it is kept so the refusal is metered.
@@ -178,7 +179,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		HighQC:    e.roundState.LockedQC().Clone(),
 		Sender:    e.myIndex,
 		Signature: signature.Marshal(),
-		HighTC:    e.roundState.HighestTC(),
+		HighTC:    e.sendableTC(),
 	}
 
 	if err := e.emit(EngineOutput{
@@ -194,6 +195,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	}
 	metricTimeoutSent(cause).Inc()
 	e.noteOwnTimeout(view, cause)
+	e.fetchWithheldBlocksLocked()
 
 	return e.processOwnTimeout(timeoutMsg)
 }
@@ -748,7 +750,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		HighQC:    e.roundState.LockedQC().Clone(),
 		Sender:    e.myIndex,
 		Signature: ownSignature.Marshal(),
-		HighTC:    e.roundState.HighestTC(),
+		HighTC:    e.sendableTC(),
 	}
 	if err := e.emit(EngineOutput{
 		Type: OutputBroadcast,
