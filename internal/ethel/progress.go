@@ -23,11 +23,18 @@ const progressKey = "ethel-last-block"
 // ReadProgress returns the last successfully committed block number.
 // Returns 0 if no progress has been saved.
 func ReadProgress(tx kv.Tx) uint64 {
+	n, _ := ReadProgressErr(tx)
+	return n
+}
+
+// ReadProgressErr is ReadProgress for a caller to whom a failed read is not
+// "no progress".
+func ReadProgressErr(tx kv.Tx) (uint64, error) {
 	v, err := tx.GetOne(kv.SyncStageProgress, []byte(progressKey))
 	if err != nil || len(v) < 8 {
-		return 0
+		return 0, err
 	}
-	return binary.BigEndian.Uint64(v)
+	return binary.BigEndian.Uint64(v), nil
 }
 
 // WriteProgress saves the last successfully committed block number.
