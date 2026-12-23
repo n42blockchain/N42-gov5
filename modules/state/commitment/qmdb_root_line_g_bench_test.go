@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -21,8 +22,12 @@ import (
 // -> {balance}): all of them, and the first tenth. Balance 1 marks a
 // receiver, everything else is a sender and also gets a new nonce. All
 // accounts are in the tree beforehand; the tree is in memory, nothing is
-// flushed. Reported: ms a block from the dirty map to the root, its parts,
-// and ns per account.
+// flushed. Reported: ms a block from the dirty map to the root, its parts
+// (those of the sharded apply included), and ns per account.
+//
+// N42_BENCH_LAG=K keeps only the entries of the last K blocks resident, as
+// the node's lagged eviction does; without it the entry window grows with
+// every block. N42_BENCH_UNDO=1 records undo data, as the node does.
 //
 //	N42_BENCH_ALLOC=/data/n42-build/perf/line-g/alloc-line-g.json \
 //	  go test -tags nosqlite,noboltdb -run NONE -bench BenchmarkRootLineG -benchtime 20x ./modules/state/commitment/
@@ -73,10 +78,21 @@ func BenchmarkRootLineG(b *testing.B) {
 				accts := all[:n]
 				rc := NewQMDBRootComputer()
 				rc.t.SetIndex(qmdb.NewIndexFor(rc.t, 1<<20))
+				var lag *qmdb.EvictLag
+				if k, _ := strconv.Atoi(os.Getenv("N42_BENCH_LAG")); k > 0 {
+					// Every block replaces the last one's entries, which are
+					// resident: nothing is ever read from the cold store.
+					rc.t.SetCold(noColdRows{})
+					lag = &qmdb.EvictLag{K: k}
+				}
+				if os.Getenv("N42_BENCH_UNDO") == "1" {
+					rc.EnableUndoRecording()
+				}
 				if _, err := rc.ComputeRoot(block(accts, 0), nil); err != nil {
 					b.Fatal(err)
 				}
 				var total, pre, apply time.Duration
+				var ph qmdb.ApplyPhases
 				for i := 0; i < b.N; i++ {
 					b.StopTimer()
 					m := block(accts, i+1)
@@ -91,6 +107,20 @@ func BenchmarkRootLineG(b *testing.B) {
 					p := LastComputeRootPhases()
 					pre += p.PreOps + p.Collect
 					apply += p.Apply
+					a := rc.t.LastApplyPhases()
+					ph.Probe += a.Probe
+					ph.SerialGrow += a.SerialGrow
+					ph.SerialVals += a.SerialVals
+					ph.SerialDeact += a.SerialDeact
+					ph.CommitWait += a.CommitWait
+					ph.SerialLive += a.SerialLive
+					ph.SerialIndex += a.SerialIndex
+					ph.Fold += a.Fold
+					if lag != nil {
+						b.StopTimer()
+						lag.Evict(rc.t, rc.t.NextSlot(), rc.t.NextSlot())
+						b.StartTimer()
+					}
 				}
 				b.StopTimer()
 				ms := func(d time.Duration) float64 { return float64(d.Nanoseconds()) / float64(b.N) / 1e6 }
@@ -98,7 +128,20 @@ func BenchmarkRootLineG(b *testing.B) {
 				b.ReportMetric(ms(pre), "ops-ms/block")
 				b.ReportMetric(ms(apply), "apply-ms/block")
 				b.ReportMetric(ms(total)*1e6/float64(n), "ns/account")
+				b.ReportMetric(ms(ph.Probe), "probe-ms")
+				b.ReportMetric(ms(ph.SerialGrow), "grow-ms")
+				b.ReportMetric(ms(ph.SerialVals), "vals-ms")
+				b.ReportMetric(ms(ph.SerialDeact), "deact-ms")
+				b.ReportMetric(ms(ph.CommitWait), "wait-ms")
+				b.ReportMetric(ms(ph.SerialLive), "live-ms")
+				b.ReportMetric(ms(ph.SerialIndex), "index-ms")
+				b.ReportMetric(ms(ph.Fold), "fold-ms")
 			})
 		}
 	}
 }
+
+// noColdRows is a cold reader without rows.
+type noColdRows struct{}
+
+func (noColdRows) ColdEntry(uint64) (qmdb.Hash, []byte, bool) { return qmdb.Hash{}, nil, false }
