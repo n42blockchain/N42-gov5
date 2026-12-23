@@ -215,6 +215,9 @@ func NewEngineV2(cfg ConfigV2) (*EngineV2, error) {
 		if err := applyProfile1Config(&cfg); err != nil {
 			return nil, err
 		}
+		if err := internal.CheckPerfPacks(cfg.ChainConfig); err != nil {
+			return nil, fmt.Errorf("replay-v2: %w", err)
+		}
 		block.DeferredExecutionTime = 1 // deferred from block 0 (A10), as NewBlockChain sets it
 		block.UseEthereumTxRoot = true  // Ethereum transactions trie (A12)
 		block.TxRootBlake3Time = 0

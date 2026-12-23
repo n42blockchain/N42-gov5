@@ -397,6 +397,9 @@ func (b *HistoryBuilder) collectFromChangesets(ctx context.Context, csTable stri
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return nil, err
+	}
 
 	cursor, err := tx.Cursor(csTable)
 	if err != nil {

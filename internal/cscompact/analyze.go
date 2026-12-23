@@ -12,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 )
 
 // Erigon v2 changeset table names.
@@ -57,6 +58,10 @@ func AnalyzeChangesets(tx kv.Tx, sampleBlocks uint64) (*AnalysisResult, error) {
 
 	// List all tables to confirm we have the right DB.
 	log.Info("Scanning Erigon MDBX tables...")
+
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return nil, err
+	}
 
 	// Account changeset analysis.
 	log.Info("Analyzing AccountChangeSet...")
