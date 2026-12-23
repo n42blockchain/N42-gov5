@@ -10,6 +10,9 @@
 // alone never remove a commit from the list. The list and the alarm are in memory
 // only: after a restart both begin anew from the record and the certificates that
 // come.
+//
+// Below the marker the marker's own headers say what is committed. The canonical
+// rows answer only where a header is missing: a row can be left from another chain.
 
 package hotstuff
 
@@ -43,6 +46,16 @@ type waitingCommit struct {
 	hash types.Hash
 	view ViewNumber
 	walk lineWalk
+	// num is its height, once placed (its header was found).
+	num    uint64
+	placed bool
+}
+
+// markerPass goes down the marker's headers once for all commits below the marker:
+// top is the marker it stands for, at the block reached.
+type markerPass struct {
+	top, at     types.Hash
+	topNum, num uint64
 }
 
 // waitingCommits is the list, by rising view.
@@ -51,6 +64,7 @@ type waitingCommits struct {
 	index map[types.Hash]struct{}
 	turn  int  // the entry the next check begins with
 	full  bool // an entry was given up since the list was last below its bound
+	pass  markerPass
 }
 
 func (w *waitingCommits) add(c waitingCommit) {
@@ -110,7 +124,7 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 		return
 	}
 	if e.ch.aboveMarker != (types.Hash{}) {
-		e.ch.waiting.add(waitingCommit{e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveWalk})
+		e.ch.waiting.add(waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveView, walk: e.ch.aboveWalk})
 	}
 	e.ch.waiting.remove(h)
 	e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveWalk = h, view, newLineWalk(h)
@@ -135,9 +149,13 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			}
 			at.lowest = n
 			if present && n <= markerNum {
-				// The canonical chain answers from here on.
-				if row, ok := e.canonicalUpTo(n, markerNum, marker); ok && row != at.next {
-					e.noteForkedCommit(e.ch.aboveMarker, n, row)
+				// The marker's chain answers from here on.
+				if n == markerNum {
+					if at.next != marker {
+						e.noteForkedCommit(e.ch.aboveMarker, n, marker)
+					}
+				} else if v, other := e.belowOnChain(at.next, n, marker, markerNum); v == headRefuse {
+					e.noteForkedCommit(e.ch.aboveMarker, n, other)
 				}
 				break
 			}
@@ -151,39 +169,103 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 		if w.turn >= len(w.list) {
 			w.turn = 0
 		}
-		c := w.list[w.turn]
-		n, _, ok := e.ch.chain.HeaderInfo(c.hash)
-		if !ok {
-			w.turn++
+		c := &w.list[w.turn]
+		if !c.placed {
+			c.num, _, c.placed = e.ch.chain.HeaderInfo(c.hash)
+		}
+		if !c.placed || present && c.num <= markerNum {
+			w.turn++ // below the marker: settleBelowMarker
 			continue
 		}
-		if present && n <= markerNum {
-			row, ok := e.canonicalUpTo(n, markerNum, marker)
-			switch {
-			case ok && row == c.hash:
-				w.removeAt(w.turn)
-				continue
-			case ok:
-				e.noteForkedCommit(c.hash, n, row)
-			}
-		} else if e.ch.aboveMarker == (types.Hash{}) {
+		if e.ch.aboveMarker == (types.Hash{}) {
 			// aboveView stays: it is the highest view seen.
-			w.removeAt(w.turn)
 			e.ch.aboveMarker, e.ch.aboveWalk = c.hash, newLineWalk(c.hash)
+			w.removeAt(w.turn)
 			continue
-		} else if n >= e.ch.aboveWalk.lowest {
-			e.noteForkedCommit(c.hash, n, e.ch.aboveMarker)
+		} else if c.num >= e.ch.aboveWalk.lowest {
+			e.noteForkedCommit(c.hash, c.num, e.ch.aboveMarker)
 		}
 		w.turn++
 	}
+	if present {
+		e.settleBelowMarker(markerNum, marker)
+	}
 }
 
-// canonicalUpTo is the canonical block at height n, at or below the marker.
-func (e *ConsensusEngine) canonicalUpTo(n, markerNum uint64, marker types.Hash) (types.Hash, bool) {
-	if n == markerNum {
-		return marker, true
+// settleBelowMarker looks for the placed commits at or below the marker on its
+// chain: there they are forgotten, another block there is the alarm. One check reads
+// at most chMaxWalk headers and the next goes on from there. A commit above the
+// place reached waits until this pass can show nothing more; then a new one begins.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash) {
+	w := &e.ch.waiting
+	p := &w.pass
+	open := make(map[uint64]bool) // the heights still to compare
+	for _, c := range w.list {
+		if c.placed && c.num <= markerNum {
+			open[c.num] = true
+		}
 	}
-	return e.ch.chain.CanonicalHash(n)
+	if e.ch.forked != (types.Hash{}) || len(open) == 0 {
+		*p = markerPass{}
+		return
+	}
+	steps := 0
+	if p.top != marker {
+		// The pass stands for a marker above the old one when that is its ancestor.
+		at, num := marker, markerNum
+		for ok := p.top != (types.Hash{}); ok && num > p.topNum && steps < chMaxWalk; steps++ {
+			if at, ok = e.headParentOrStored(at); ok {
+				num--
+			}
+		}
+		if at == p.top && num == p.topNum {
+			p.top, p.topNum = marker, markerNum
+		} else {
+			*p = markerPass{marker, marker, markerNum, markerNum}
+		}
+	}
+	// settle compares the commits at height n with the block there.
+	settle := func(n uint64, there types.Hash) {
+		delete(open, n)
+		for i := len(w.list) - 1; i >= 0; i-- {
+			if c := w.list[i]; !c.placed || c.num != n {
+				continue
+			} else if c.hash == there {
+				w.removeAt(i)
+			} else {
+				e.noteForkedCommit(c.hash, n, there)
+			}
+		}
+	}
+	for len(open) > 0 {
+		if open[p.num] {
+			settle(p.num, p.at)
+			continue
+		}
+		above, below := false, false
+		for n := range open {
+			above, below = above || n > p.num, below || n < p.num
+		}
+		if below {
+			if steps++; steps > chMaxWalk {
+				return
+			}
+			if parent, ok := e.headParentOrStored(p.at); ok {
+				p.at, p.num = parent, p.num-1
+				continue
+			}
+			for n := range open {
+				if row, ok := e.ch.chain.CanonicalHash(n); ok && n < p.num {
+					settle(n, row)
+				}
+			}
+		}
+		if !above {
+			return
+		}
+		p.at, p.num = marker, markerNum
+	}
 }
 
 // noteForkedCommit records a verified commit shown beside the chain of another

@@ -256,10 +256,11 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 				return num, hash, present, headWait
 			}
 			if e.profile1() && v == headWait {
-				// Below the first canonical row of a member that joined from a
-				// snapshot nothing shows its link. The marker is a verified commit
+				// Its link takes more headers than one check reads, or, below the
+				// first canonical row of a member that joined from a snapshot,
+				// nothing shows it. The marker is a verified commit
 				// too and the higher one, so the votes are held against it.
-				e.ch.waiting.add(waitingCommit{rc, e.ch.aboveView, e.ch.aboveWalk})
+				e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk})
 			}
 			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
 		}
@@ -377,31 +378,23 @@ func (e *ConsensusEngine) shownToExtend(h, a, b types.Hash) bool {
 }
 
 // ancestorOfCommitted decides a block at height n <= C's height: allow when
-// it is C's ancestor at n. The canonical row answers when present (it is the
-// committed chain below the marker); without it (rows above a lowered marker
-// are truncated) C's own ancestry is walked down to n. Caller must hold e.mu.
+// it is C's ancestor at n. On profile 1 C's own headers decide (belowOnChain).
+// Elsewhere the canonical row answers when present (it is the committed chain
+// below the marker); without it (rows above a lowered marker are truncated) C's
+// own ancestry is walked down to n. Caller must hold e.mu.
 func (e *ConsensusEngine) ancestorOfCommitted(blockHash types.Hash, n, cNum uint64, cHash types.Hash) headVerdict {
 	if n == cNum {
 		return headRefuse // blockHash != C was checked by the caller
+	}
+	if e.profile1() {
+		v, _ := e.belowOnChain(blockHash, n, cHash, cNum)
+		return v
 	}
 	if ch, ok := e.ch.chain.CanonicalHash(n); ok && cHash == e.canonicalHeadHash() {
 		if ch == blockHash {
 			return headAllow
 		}
 		return headRefuse
-	}
-	if e.profile1() {
-		if e.canonicalAt(cHash, cNum) && e.canonicalAt(blockHash, n) {
-			return headAllow
-		}
-		switch at, known := e.ancestorAt(cHash, cNum, blockHash, n); {
-		case !known:
-			return headWait
-		case at == blockHash:
-			return headAllow
-		default:
-			return headRefuse
-		}
 	}
 	cur := cHash
 	for num := cNum; num > n; num-- {

@@ -376,3 +376,247 @@ func TestUnknownLinkOffProfile1(t *testing.T) {
 		t.Fatalf("verdict %v, %d on the list", v, len(e.ch.waiting.list))
 	}
 }
+
+// staleRows is a member with the marker at height 6 of the committed chain, where
+// the rows at 3 and 4 name a chain beside it. The headers of both chains are here.
+func staleRows(t *testing.T) *waitingRig {
+	r := newWaitingRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, 8)
+	r.grow(0xB0, wcBlock(0xA0, 2), 3, 4)
+	r.chain.commit(wcBlock(0xA0, 6))
+	r.chain.mu.Lock()
+	r.chain.canonical[3], r.chain.canonical[4] = wcBlock(0xB0, 3), wcBlock(0xB0, 4)
+	r.chain.mu.Unlock()
+	return r
+}
+
+func (r *waitingRig) dropHeader(h types.Hash) {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+	delete(r.chain.headers, h)
+}
+
+// Below the marker the marker's headers say what is committed, whatever the rows
+// name. A row answers only where a header is missing.
+func TestMarkerHeadersBeforeRows(t *testing.T) {
+	committed, beside, next := wcBlock(0xA0, 4), wcBlock(0xB0, 4), wcBlock(0xA0, 7)
+	for _, highest := range []bool{false, true} { // on the list, or as the highest commit
+		for _, gap := range []bool{false, true} {
+			for _, late := range []types.Hash{committed, beside} {
+				t.Run(fmt.Sprintf("highest=%v/header missing=%v/%x", highest, gap, late[0]), func(t *testing.T) {
+					r := staleRows(t)
+					if gap {
+						r.dropHeader(wcBlock(0xA0, 5))
+					}
+					if !highest {
+						r.commit(wcBlock(0xA0, 6), 60)
+						r.want("before", next, headAllow, 0, types.Hash{})
+					}
+					r.commit(late, 40)
+					if onChain := (late == committed) != gap; onChain {
+						r.want("on the marker's chain", next, headAllow, 0, types.Hash{})
+						return
+					}
+					waiting := 1
+					if highest {
+						waiting = 0
+					}
+					r.want("beside the marker's chain", next, headWait, waiting, late)
+				})
+			}
+		}
+	}
+}
+
+// The chain of the highest commit meets the marker's below the marker: the headers
+// answer there too.
+func TestHighestCommitMeetsBelowTheMarker(t *testing.T) {
+	for _, onChain := range []bool{true, false} {
+		r := staleRows(t)
+		r.chain.mu.Lock()
+		r.chain.head = wcBlock(0xA0, 3)
+		r.chain.mu.Unlock()
+		x, branch := wcBlock(0xA0, 8), byte(0xA0)
+		if !onChain {
+			x, branch = wcBlock(0xB0, 8), 0xB0
+			r.grow(0xB0, wcBlock(0xB0, 4), 5, 8)
+		}
+		r.dropHeader(wcBlock(branch, 4))
+		r.commit(x, 80)
+		child := wcBlock(branch, 9)
+		r.header(child, 9, x)
+		r.want("followed down to 4", child, headAllow, 0, types.Hash{})
+		r.header(wcBlock(0xA0, 4), 4, wcBlock(0xA0, 3))
+		r.header(wcBlock(0xB0, 4), 4, wcBlock(0xB0, 3))
+		r.chain.mu.Lock()
+		r.chain.head = wcBlock(0xA0, 6)
+		r.chain.mu.Unlock()
+		if onChain {
+			r.want("on it", child, headAllow, 0, types.Hash{})
+		} else {
+			r.want("beside it", child, headWait, 0, x)
+		}
+	}
+}
+
+// The vote rule reads the same way for a block below the marker, on profile 1.
+func TestVoteBelowTheMarker(t *testing.T) {
+	r := staleRows(t)
+	r.want("the committed block", wcBlock(0xA0, 4), headAllow, 0, types.Hash{})
+	r.want("the block beside it", wcBlock(0xB0, 4), headRefuse, 0, types.Hash{})
+	r.dropHeader(wcBlock(0xA0, 5))
+	r.want("a header is missing, the row differs", wcBlock(0xA0, 4), headRefuse, 0, types.Hash{})
+
+	// Above the marker a row that differs shows nothing.
+	r = staleRows(t)
+	r.dropHeader(wcBlock(0xA0, 5))
+	r.chain.mu.Lock()
+	r.chain.head = wcBlock(0xA0, 2)
+	r.chain.mu.Unlock()
+	r.commit(wcBlock(0xA0, 6), 60)
+	r.want("below a commit above the marker", wcBlock(0xA0, 4), headWait, 0, types.Hash{})
+
+	e, _ := newTestEngine(t, newTestSetup(t, 4), 0)
+	e.SetCommittedChain(staleRows(t).chain)
+	if a, b := chVerdict(e, wcBlock(0xA0, 4)), chVerdict(e, wcBlock(0xB0, 4)); a != headRefuse || b != headAllow {
+		t.Fatalf("off profile 1 the row answers: %v, %v", a, b)
+	}
+}
+
+// The commits lie far below the marker. A check reads a bounded number of headers,
+// an unfinished pass is neither the alarm nor forgets a commit, the marker moves on
+// meanwhile, and no header is read again and again.
+func TestCommitsFarBelowTheMarker(t *testing.T) {
+	const top = 3*chMaxWalk + 100
+	for _, onChain := range []bool{true, false} {
+		r := newWaitingRig(t)
+		r.grow(0xA0, wcBlock(0xA0, 1), 2, top+40)
+		r.chain.commit(wcBlock(0xA0, top))
+		r.commit(wcBlock(0xA0, top), 9000)
+		r.want("before", wcBlock(0xA0, top+1), headAllow, 0, types.Hash{})
+		low := wcBlock(0xA0, 5)
+		if !onChain {
+			low = wcBlock(0xB0, 5)
+			r.header(low, 5, wcBlock(0xA0, 4))
+		}
+		r.commit(low, 50)
+		for i := range 20 {
+			r.commit(wcBlock(0xA0, 10+i), ViewNumber(100+i))
+		}
+		r.chain.mu.Lock()
+		for i := range 100 { // rows of another chain
+			r.chain.canonical[uint64(2+i)] = wcBlock(0xCC, 2+i)
+		}
+		r.chain.mu.Unlock()
+		start, checks := r.chain.headerReads(), 0
+		for at := top; ; at++ {
+			before := r.chain.headerReads()
+			v := chVerdict(r.a.e, wcBlock(0xA0, at+1))
+			checks++
+			if n := r.chain.headerReads() - before; n > chMaxWalk+2*waitingCommitsPerCheck {
+				t.Fatalf("check %d read %d headers", checks, n)
+			}
+			_, waiting, forked := r.state()
+			if checks < 4 && (v != headAllow || waiting != 21 || forked != (types.Hash{})) {
+				t.Fatalf("check %d: %v, %d wait, forked %x", checks, v, waiting, forked)
+			}
+			if onChain && waiting == 0 && forked == (types.Hash{}) || !onChain && waiting == 1 && forked == low {
+				break
+			}
+			if checks == 6 {
+				t.Fatalf("%d wait, forked %x", waiting, forked)
+			}
+			r.chain.mu.Lock()
+			r.chain.head = wcBlock(0xA0, at+1)
+			r.chain.mu.Unlock()
+		}
+		if n := r.chain.headerReads() - start; n > top+200 {
+			t.Fatalf("%d headers read for %d blocks", n, top)
+		}
+	}
+}
+
+// A commit that comes above the place reached is compared too. With a commit that
+// cannot be linked on the list, the checks that follow read next to nothing.
+func TestCommitAboveThePlaceReached(t *testing.T) {
+	r := joinedRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1000), 1001, 1300)
+	r.chain.mu.Lock()
+	r.chain.head = wcBlock(0xA0, 1299)
+	r.chain.mu.Unlock()
+	next, old, x := wcBlock(0xA0, 1300), types.Hash{0xCC}, wcBlock(0xB0, 1100)
+	r.commit(wcBlock(0xA0, 1299), 9000)
+	r.header(old, 500, types.Hash{0xCD})
+	r.commit(old, 50)
+	r.want("not linked", next, headAllow, 1, types.Hash{})
+	r.commit(wcBlock(0xA0, 1100), 300)
+	r.want("on the chain", next, headAllow, 1, types.Hash{})
+	before := r.chain.headerReads()
+	r.want("again", next, headAllow, 1, types.Hash{})
+	if n := r.chain.headerReads() - before; n > 8 {
+		t.Fatalf("%d headers read", n)
+	}
+	r.header(x, 1100, wcBlock(0xA0, 1099))
+	r.commit(x, 310)
+	r.want("beside it", next, headWait, 2, x)
+}
+
+// The place reached belongs to the marker it began with: when the marker is taken
+// back and another chain is committed, the pass begins again.
+func TestMarkerOnAnotherChain(t *testing.T) {
+	const top = chMaxWalk + 100
+	r := newWaitingRig(t)
+	r.grow(0xB0, wcBlock(0xA0, 1), 2, top)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, top+2)
+	r.commit(wcBlock(0xA0, 1), 9000)
+	r.want("before", wcBlock(0xA0, 2), headAllow, 0, types.Hash{})
+	r.chain.commit(wcBlock(0xB0, top))
+	r.commit(wcBlock(0xA0, 5), 50)
+	chVerdict(r.a.e, wcBlock(0xB0, top))
+	r.chain.commit(wcBlock(0xA0, top+1))
+	for range 2 {
+		chVerdict(r.a.e, wcBlock(0xA0, top+2))
+	}
+	r.want("on the marker's chain", wcBlock(0xA0, top+2), headAllow, 0, types.Hash{})
+}
+
+// The same far below the marker, where the rows change chains on the way: they end
+// no walk early, and an unfinished walk decides nothing.
+func TestFarBelowTheMarkerRowsEndNoWalk(t *testing.T) {
+	const top, low = 2*chMaxWalk + 100, 20
+	for _, asCommit := range []bool{false, true} {
+		for _, branch := range []byte{0xA0, 0xB0} {
+			r := newWaitingRig(t)
+			r.grow(0xA0, wcBlock(0xA0, 1), 2, top+1)
+			r.grow(0xB0, wcBlock(0xA0, 1), 2, low)
+			r.chain.commit(wcBlock(0xA0, top))
+			r.chain.mu.Lock()
+			for i := 2; i <= low; i++ {
+				r.chain.canonical[uint64(i)] = wcBlock(0xB0, i)
+			}
+			r.chain.mu.Unlock()
+			b := wcBlock(branch, low)
+			if !asCommit {
+				want := headAllow
+				if branch == 0xB0 {
+					want = headRefuse
+				}
+				for _, v := range []headVerdict{headWait, headWait, want, want} {
+					r.want("the vote", b, v, 0, types.Hash{})
+				}
+				continue
+			}
+			r.commit(b, 50) // as the highest commit
+			next := wcBlock(0xA0, top+1)
+			r.want("not finished", next, headAllow, 1, types.Hash{})
+			for range 3 {
+				chVerdict(r.a.e, next)
+			}
+			if branch == 0xA0 {
+				r.want("on the chain", next, headAllow, 0, types.Hash{})
+			} else {
+				r.want("beside it", next, headWait, 1, b)
+			}
+		}
+	}
+}
