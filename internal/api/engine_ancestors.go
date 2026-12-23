@@ -48,8 +48,8 @@ func (p payloadAncestors) header(hash types.Hash, number uint64) *block.Header {
 	return nil
 }
 
-// freezerBlockHashes answers BLOCKHASH from the stored hashes of the header
-// freezer, and above it from the canonical rows. A branch that is not canonical
+// freezerBlockHashes answers BLOCKHASH from the canonical rows, and where the
+// database has none from the stored hashes of the header freezer. A branch that is not canonical
 // is walked by hash down to the block where it leaves the canonical chain.
 type freezerBlockHashes struct {
 	ref       *block.Header
@@ -64,6 +64,12 @@ type freezerBlockHashes struct {
 	err    error
 }
 
+// blockHashSource answers BLOCKHASH; Err says whether a hash was missing.
+type blockHashSource interface {
+	Get(n uint64) types.Hash
+	Err() error
+}
+
 // newFreezerBlockHashes returns the source for ref. onCanonical says that ref
 // extends the canonical head, so that no branch has to be walked.
 func newFreezerBlockHashes(ref *block.Header, reader headerHashReader, ancestors payloadAncestors, onCanonical bool) *freezerBlockHashes {
@@ -71,14 +77,15 @@ func newFreezerBlockHashes(ref *block.Header, reader headerHashReader, ancestors
 }
 
 func (f *freezerBlockHashes) canonical(n uint64) types.Hash {
+	// The row first: after a reorg below the freezer's head the freezer still
+	// holds the abandoned branch.
+	if hash, err := rawdb.ReadCanonicalHash(f.ancestors.tx, n); err == nil && hash != (types.Hash{}) {
+		return hash
+	}
 	if h, err := f.reader.ReadHeader(n); err == nil && h != nil {
 		return h.Hash()
 	}
-	hash, err := rawdb.ReadCanonicalHash(f.ancestors.tx, n)
-	if err != nil {
-		return types.Hash{}
-	}
-	return hash
+	return types.Hash{}
 }
 
 func (f *freezerBlockHashes) isCanonical(hash types.Hash, n uint64) bool {

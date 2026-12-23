@@ -542,7 +542,11 @@ func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header 
 	if len(pending) == 0 {
 		return []*transaction.Transaction{}, block.Receipts{}, nil
 	}
-	blockHashes := internalcore.NewBlockHashes(header, e.payloadAncestors(tx, header.ParentHash, parentHeader))
+	var blockHashes blockHashSource = internalcore.NewBlockHashes(header, e.payloadAncestors(tx, header.ParentHash, parentHeader))
+	if a := e.stateAdapter; a != nil && a.headerHashReader != nil {
+		// As newPayload does, or a payload could not be built that it accepts.
+		blockHashes = newFreezerBlockHashes(header, a.headerHashReader, payloadAncestors{tx: tx, cfg: e.chainConfig(), staged: e.stagedHeader}, false)
+	}
 	gasPool := new(common.GasPool).AddGas(header.GasLimit)
 	stateWriter := state.NewNoopWriter()
 	vmConfig := vm2.Config{}

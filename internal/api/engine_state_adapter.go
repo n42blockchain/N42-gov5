@@ -165,14 +165,11 @@ type headerHashReader interface {
 	ReadHeader(blockNum uint64) (*block.Header, error)
 }
 
-// SetHeaderHashReader installs a freezer-direct BLOCKHASH source. When set,
-// BLOCKHASH resolves block n's hash straight from this reader's stored
-// h.Hash() (falling back to the MDBX canonical index for blocks the reader
-// doesn't hold — i.e. blocks imported above the local freezer head). This is the
-// ethexec/witness-block-trace model: it does NOT walk MDBX header.ParentHash
-// fields (internalcore.GetHashFn), so a state-height datadir whose header chain
-// is absent/columnar-stripped resolves BLOCKHASH correctly with zero seeding or
-// field reconstruction. Pass nil to restore the default GetHashFn walk.
+// SetHeaderHashReader installs the header freezer as a BLOCKHASH source for
+// blocks that have no canonical row, as below the start of a snapshot. The
+// hashes are the stored h.Hash(): MDBX header.ParentHash fields are not walked
+// on the canonical chain, so a datadir whose headers are absent or stripped
+// resolves BLOCKHASH without seeding. Pass nil for the walk by parent hash.
 func (a *EngineStateAdapter) SetHeaderHashReader(r headerHashReader) { a.headerHashReader = r }
 
 // PurgeHashedReadCache drops the cross-block read cache. Callers that rewrite
@@ -699,10 +696,9 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	blockHashes := internalcore.NewBlockHashes(header, ancestors.header)
 	blockHashFunc, blockHashErr := blockHashes.Get, blockHashes.Err
 	if a.headerHashReader != nil {
-		// Freezer-direct BLOCKHASH: the stored canonical hash straight from
-		// headerc, then the MDBX canonical row for blocks above the local
-		// freezer head. The canonical part needs no ParentHash walk, so a
-		// columnar-stripped / seed-less datadir resolves correctly.
+		// The MDBX canonical row, then the stored hash of headerc. The
+		// canonical part needs no ParentHash walk, so a columnar-stripped /
+		// seed-less datadir resolves correctly.
 		direct := newFreezerBlockHashes(header, a.headerHashReader, ancestors, persist)
 		blockHashFunc, blockHashErr = direct.Get, direct.Err
 	}

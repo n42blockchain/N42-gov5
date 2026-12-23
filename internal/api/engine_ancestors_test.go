@@ -275,6 +275,17 @@ func TestFreezerBlockHashes(t *testing.T) {
 	}
 	require.Equal(t, want(100, false), source(canon[299].Hash(), true).Get(100))
 
+	// After a reorg below the freezer's head the rows decide.
+	for _, h := range branch {
+		freezer[h.Number.Uint64()] = canon[h.Number.Uint64()]
+		require.NoError(t, rawdb.WriteCanonicalHash(tx, h.Hash(), h.Number.Uint64()))
+	}
+	require.Equal(t, branch[1].Hash(), source(branch[3].Hash(), true).Get(297))
+	for _, h := range canon[296:] {
+		delete(freezer, h.Number.Uint64())
+		require.NoError(t, rawdb.WriteCanonicalHash(tx, h.Hash(), h.Number.Uint64()))
+	}
+
 	delete(staged, branch[1].Hash())
 	lost := source(branch[3].Hash(), false)
 	require.Equal(t, branch[1].Hash(), lost.Get(297)) // named by its child
