@@ -481,7 +481,7 @@ With the marker present, the tool never signs again.
 
 ### The replay's consensus record is not a vote journal
 
-The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` sends Timeouts only, until view reports of 2f+1 members give it a floor: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed. Do not rely on the reports instead: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
+The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` signs nothing until view reports of 2f+1 members give it a floor and it holds a commit of a view above that floor: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed. Do not rely on the reports instead: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
 
 - An output written before this mark existed does not carry it, and copying it or running `n42-drop-witness` on it does not add it. The operator's floor is then the only protection.
 - Floor 0 means "this key never signed". It is refused on such an output, because its blocks name views. Every floor must be above the highest stored view.
