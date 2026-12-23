@@ -111,6 +111,11 @@ func (n *Node) DB() kv.RoDB { return n.db }
 // ChainConfig returns the resolved chain spec.
 func (n *Node) ChainConfig() *params.ChainConfig { return n.chainCfg }
 
+// HeaderFreezerDir is the directory of the local header and body freezer.
+func (n *Node) HeaderFreezerDir() string {
+	return filepath.Join(n.cfg.DataDir, "chain", "freezer")
+}
+
 // Register appends one or more services. Order matters: each service
 // starts after every previously registered one and stops before any
 // previously registered one.

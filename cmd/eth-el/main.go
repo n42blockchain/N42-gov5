@@ -417,6 +417,7 @@ func run(c *cli.Context) error {
 	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
 		engineService = engineapi.New(cfg.EngineAPI, n.ChainConfig(), n.Engine(), n.RwDB(), n.OutFreezer())
 		engineService.SetTxPool(txPool)
+		engineService.SetHeaderFreezer(n.HeaderFreezerDir())
 		return engineService
 	})
 
@@ -480,7 +481,7 @@ func run(c *cli.Context) error {
 		// Local input freezer: lets the downloader fill BLOCKHASH-window headers
 		// from the on-disk headerc (if any) instead of re-downloading them —
 		// needed when the state marker sits below the local headerc head.
-		eldcfg.FreezerDir = filepath.Join(cfg.DataDir, "chain", "freezer")
+		eldcfg.FreezerDir = n.HeaderFreezerDir()
 		// snapshot-direct (minimal/full): overlay the warm MDBX on the
 		// immutable H0 snapshot segment. Open it here so the downloader's
 		// adapter reads via WarmOverlayReader + OverlayStateWriter.

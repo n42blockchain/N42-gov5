@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cl/eladapter"
 	"github.com/n42blockchain/N42/internal/cl/phase1/execution_client"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
@@ -206,6 +207,12 @@ func (b *ethELBackend) initAPIs() error {
 
 		b.apiCore = api.NewAPI(nil, rwdb, engine, nil, nil, chainCfg)
 		b.stateAdpt = api.NewEngineStateAdapter(rwdb, fz, chainCfg, engine)
+		if d, ok := b.exec.(interface{ HeaderFreezerDir() string }); ok {
+			// Open as long as the process runs, like the backend.
+			if headers := ethel.OpenBlockHashHeaders(d.HeaderFreezerDir()); headers != nil {
+				b.stateAdpt.SetHeaderHashReader(headers)
+			}
+		}
 
 		apis := api.EngineAPIs(b.apiCore)
 		for _, a := range apis {

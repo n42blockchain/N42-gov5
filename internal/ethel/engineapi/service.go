@@ -32,6 +32,7 @@ import (
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb/freezer"
@@ -71,7 +72,15 @@ type Service struct {
 	txspool common.ITxsPool
 
 	missingAncestorObserver func(types.Hash)
+
+	headerDir string
+	headers   *ethel.HeaderCompactReader
 }
+
+// SetHeaderFreezer names the directory of the local header freezer. BLOCKHASH
+// reads it for blocks whose headers the database does not have, as below the
+// start of a snapshot. It must be called before Start.
+func (s *Service) SetHeaderFreezer(dir string) { s.headerDir = dir }
 
 // New builds the service. The DB and freezer must be the same handles
 // owned by the eth-el Node so that adapter writes land in the chaindata
@@ -106,6 +115,9 @@ func (s *Service) Start(_ context.Context) error {
 	// EngineStateAdapter wired below.
 	s.apiCore = api.NewAPI(nil, s.db, s.engine, s.txspool, nil, s.chainCfg)
 	s.adapter = api.NewEngineStateAdapter(s.db, s.freezer, s.chainCfg, s.engine).WithHeadMarker(true)
+	if s.headers = ethel.OpenBlockHashHeaders(s.headerDir); s.headers != nil {
+		s.adapter.SetHeaderHashReader(s.headers)
+	}
 
 	apis := api.EngineAPIs(s.apiCore)
 	for _, a := range apis {
@@ -222,6 +234,9 @@ func (s *Service) Stop() error {
 	}
 	s.server = nil
 	s.listener = nil
+	if s.headers != nil {
+		s.headers.Close()
+	}
 	return nil
 }
 

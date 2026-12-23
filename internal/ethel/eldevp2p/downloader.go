@@ -662,12 +662,10 @@ func (d *Downloader) coordinator(ctx context.Context) {
 	// blocks imported above the local freezer head. No window seed, no field
 	// reconstruction, no GetHashFn ParentHash walk.
 	var localHdrReader *ethel.HeaderCompactReader
-	if d.freezerDir != "" {
-		if hr, herr := ethel.OpenHeaderCompact(d.freezerDir); herr == nil {
-			localHdrReader = hr
-			defer hr.Close()
-			d.adapter.SetHeaderHashReader(hr)
-		}
+	if hr := ethel.OpenBlockHashHeaders(d.freezerDir); hr != nil {
+		localHdrReader = hr
+		defer hr.Close()
+		d.adapter.SetHeaderHashReader(hr)
 	}
 
 	// Peer-INDEPENDENT local block execution: drain [stateHead+1, localFreezerHead]

@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -642,6 +643,23 @@ type HeaderCompactReader struct {
 	// frameCache holds decoded sub-segment frames for framed segments; see
 	// header_frames.go. Empty for legacy whole-segment files.
 	frameCache []cachedHeaderFrame
+}
+
+// OpenBlockHashHeaders opens the header freezer in dir as a BLOCKHASH source. A
+// node may have none; nil is returned then, and also when it cannot be opened,
+// which is logged.
+func OpenBlockHashHeaders(dir string) *HeaderCompactReader {
+	if dir == "" {
+		return nil
+	}
+	r, err := OpenHeaderCompact(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Error("BLOCKHASH cannot read the header freezer", "dir", dir, "err", err)
+		}
+		return nil
+	}
+	return r
 }
 
 // OpenHeaderCompact opens a headerc.cidx + headerc.NNNN.cdat set for reading.
