@@ -2,6 +2,7 @@ package commitment
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -9,8 +10,10 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -94,5 +97,46 @@ func TestUnwindPlainStateNewAccountDeletion(t *testing.T) {
 	ck := modules.PlainGenerateCompositeStorageKey(fresh.Bytes(), types.Hash{31: 1}.Bytes())
 	if v, _ := tx.GetOne(modules.Storage, ck); len(v) != 0 {
 		t.Fatal("unwind left ghost storage slot")
+	}
+}
+
+// A process started with N42_CHANGESET_PACK over a store of single rows must
+// refuse to unwind a block, and to write one: read as packs, the block has no
+// changes and the unwind would leave its balances in place.
+func TestUnwindAndWriteRefuseTheOtherChangeForm(t *testing.T) {
+	modules.N42Init()
+	prev := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	defer func() { kv.ChaindataTablesCfg = prev }()
+	for _, packed := range []bool{false, true} {
+		db := memdb.NewTestDB(t)
+		tx, err := db.BeginRw(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := types.Address{19: 0xA1}
+		write := func(block, from, to uint64) error {
+			a, b := &account.StateAccount{Initialised: true}, &account.StateAccount{Initialised: true}
+			a.Balance.SetUint64(from)
+			b.Balance.SetUint64(to)
+			w := state.NewPlainStateWriter(tx, tx, block)
+			if err := w.UpdateAccountData(addr, a, b); err != nil {
+				return err
+			}
+			return w.WriteChangeSets()
+		}
+		restore := changeset.SetPackedForTest(packed)
+		err = write(5, 7, 9)
+		restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore = changeset.SetPackedForTest(!packed)
+		uerr, werr := UnwindPlainStateBlock(tx, 5), write(6, 9, 11)
+		restore()
+		if !errors.Is(uerr, changeset.ErrPackedForm) || !errors.Is(werr, changeset.ErrPackedForm) {
+			t.Fatalf("store packed=%v, switch the other way: unwind %v, write %v", packed, uerr, werr)
+		}
+		tx.Rollback()
 	}
 }

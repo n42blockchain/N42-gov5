@@ -13,8 +13,12 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
+
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
 )
 
@@ -298,6 +302,103 @@ func TestRowReadersRefuseAPackedStore(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A process with the switch on over a store of single rows: no reader, no
+// delete and no writer may take the store for an empty one.
+func TestSwitchOnOverRowsIsRefused(t *testing.T) {
+	n42Tables(t)
+	fix := packedFixture(t)
+	db := memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		restore := SetPackedForTest(false)
+		err := writeAccounts(tx, 3, fix[3])
+		restore()
+		if err != nil {
+			return err
+		}
+		defer SetPackedForTest(true)()
+		none := func(uint64, []byte, []byte) error { return errors.New("a row was read") }
+		addr := fix[3].Changes[0].Key
+		for name, f := range map[string]func() error{
+			"ForRange":      func() error { return ForRange(tx, modules.AccountChangeSet, 0, 100, none) },
+			"ForEach":       func() error { return ForEach(tx, modules.AccountChangeSet, modules.EncodeBlockNumber(0), none) },
+			"ForPrefix":     func() error { return ForPrefix(tx, modules.AccountChangeSet, modules.EncodeBlockNumber(3), none) },
+			"AvailableFrom": func() error { _, err := AvailableFrom(tx); return err },
+			"FindAccount":   func() error { _, _, err := FindAccountPacked(tx, 3, addr); return err },
+			"HasPacked":     func() error { _, err := HasPacked(tx, 3); return err },
+			"DeletePacked":  func() error { return DeletePacked(tx, 3, 3) },
+			"Truncate":      func() error { return Truncate(tx, 3) },
+			"WalkAccountRange": func() error {
+				return WalkAccountRange(tx, 3, make([]byte, 20), nil, func(k, v []byte) error { return errors.New("a row was read") })
+			},
+		} {
+			if err := f(); !errors.Is(err, ErrPackedForm) {
+				return fmt.Errorf("%s: %v", name, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The other direction, for the two readers that only answered "nothing".
+func TestSwitchOffOverPacksIsRefused(t *testing.T) {
+	n42Tables(t)
+	db := memdb.NewTestDB(t)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		restore := SetPackedForTest(true)
+		err := writeAccounts(tx, 3, packedFixture(t)[3])
+		restore()
+		if err != nil {
+			return err
+		}
+		defer SetPackedForTest(false)()
+		if _, err := AvailableFrom(tx); !errors.Is(err, ErrPackedForm) {
+			return fmt.Errorf("AvailableFrom: %v", err)
+		}
+		if err := WalkAccountRange(tx, 3, make([]byte, 20), nil, func(k, v []byte) error { return nil }); !errors.Is(err, ErrPackedForm) {
+			return fmt.Errorf("WalkAccountRange: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A store of single rows that this program has opened for writing has the
+// empty table of packs. A tool whose list lacks the table reads it when it
+// opens the store with Accede.
+func TestEmptyPackTableIsNoPackedStore(t *testing.T) {
+	dir, ctx := t.TempDir(), context.Background()
+	open := func(o mdbx.MdbxOpts) kv.RwDB {
+		t.Helper()
+		db, err := o.Path(dir).Label(kv.ChainDB).PageSize(4096).MapSize(64 * datasize.MB).Open(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	func() {
+		n42Tables(t)
+		db := open(mdbx.NewMDBX(log.New()))
+		defer db.Close()
+		if err := db.Update(ctx, func(tx kv.RwTx) error { return writeAccounts(tx, 3, packedFixture(t)[3]) }); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	small := kv.TableCfg{}
+	for name, item := range kv.ChaindataTablesCfg {
+		if name != modules.AccountChangePacks {
+			small[name] = item
+		}
+	}
+	db := open(mdbx.NewMDBX(log.New()).Readonly().Accede().WithTableCfg(func(kv.TableCfg) kv.TableCfg { return small }))
+	defer db.Close()
+	if err := db.View(ctx, RefusePackedStore); err != nil {
 		t.Fatal(err)
 	}
 }

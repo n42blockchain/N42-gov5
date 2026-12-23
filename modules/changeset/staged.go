@@ -237,6 +237,9 @@ func RestoreStaged(tx kv.RwTx, n uint64) (restored bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("block %d: %w", n, err)
 	}
+	if err := CheckPackedForm(tx); err != nil {
+		return false, err
+	}
 	if packed { // staged rows are in address order
 		err = AppendPacks(n, accounts.Changes, func(k, v []byte) error {
 			return tx.Put(modules.AccountChangePacks, k, v)

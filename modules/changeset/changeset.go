@@ -161,7 +161,13 @@ func availableFrom(tx kv.Tx, bucket string) (uint64, error) {
 		return math.MaxUint64, err
 	}
 	if len(k) == 0 {
-		return math.MaxUint64, nil
+		switch bucket {
+		case modules.AccountChangePacks:
+			err = refuseRows(tx)
+		case modules.AccountChangeSet:
+			err = RefusePackedStore(tx)
+		}
+		return math.MaxUint64, err
 	}
 	return binary.BigEndian.Uint64(k), nil
 }
@@ -312,6 +318,9 @@ func WalkAccountRange(tx kv.Tx, block uint64, lo, hi []byte, walker func(k, v []
 	}
 	defer c.Close()
 	v, err := c.SeekBothRange(bn, lo)
+	if err == nil && v == nil {
+		return RefusePackedStore(tx)
+	}
 	for ; v != nil && err == nil; _, v, err = c.NextDup() {
 		_, a, old, err := DecodeAccounts(bn, v)
 		if err != nil {

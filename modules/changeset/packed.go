@@ -107,6 +107,16 @@ func rowsOrRefuse(tx kv.Tx, bucket string, walk func(saw *bool) error) error {
 	return RefusePackedStore(tx)
 }
 
+// refuseRows is the other direction, for a walk or a lookup over packs: with
+// the switch on, a store of single rows must not pass for an empty one.
+func refuseRows(tx kv.Tx) error {
+	has, err := tableHasRows(tx, modules.AccountChangeSet)
+	if err == nil && has {
+		err = fmt.Errorf("%w: %s has rows and this path reads packs", ErrPackedForm, modules.AccountChangeSet)
+	}
+	return err
+}
+
 func tableHasRows(tx kv.Tx, table string) (bool, error) {
 	if m, ok := tx.(interface{ ExistsBucket(string) (bool, error) }); ok {
 		if exists, err := m.ExistsBucket(table); err == nil && !exists {
@@ -123,6 +133,7 @@ func tableHasRows(tx kv.Tx, table string) (bool, error) {
 }
 
 // CheckPackedForm refuses a store whose account changes have the other form.
+// Every writer of account changes calls it, so that no store ever holds both.
 func CheckPackedForm(tx kv.Tx) error {
 	table := modules.AccountChangePacks
 	if packed {
@@ -206,7 +217,10 @@ func FindAccountPacked(tx kv.Tx, block uint64, addr []byte) (val []byte, ok bool
 		}
 	}
 	if len(k) != packKeyLen || !bytes.Equal(k[:8], want[:8]) {
-		return nil, false, nil
+		return nil, false, refuseRows(tx)
+	}
+	if len(v) == 0 {
+		return nil, false, fmt.Errorf("block %d: %w", block, errPackRow)
 	}
 	for len(v) > 0 {
 		var a, old []byte
@@ -232,7 +246,10 @@ func HasPacked(tx kv.Tx, block uint64) (bool, error) {
 	defer c.Close()
 	bn := modules.EncodeBlockNumber(block)
 	k, _, err := c.Seek(bn)
-	return err == nil && bytes.HasPrefix(k, bn), err
+	if err == nil && !bytes.HasPrefix(k, bn) {
+		return false, refuseRows(tx)
+	}
+	return err == nil, err
 }
 
 // walkPacked calls walker for every change from start (a block number, or
@@ -240,6 +257,9 @@ func HasPacked(tx kv.Tx, block uint64) (bool, error) {
 func walkPacked(tx kv.Tx, start []byte, walker func(block uint64, addr, val []byte) (bool, error)) error {
 	if len(start) > 8 {
 		return fmt.Errorf("%w: walk from inside a block", ErrPackedForm)
+	}
+	if err := refuseRows(tx); err != nil {
+		return err
 	}
 	c, err := tx.Cursor(modules.AccountChangePacks)
 	if err != nil {
@@ -253,7 +273,7 @@ func walkPacked(tx kv.Tx, start []byte, walker func(block uint64, addr, val []by
 		if k == nil {
 			return nil
 		}
-		if len(k) != packKeyLen {
+		if len(k) != packKeyLen || len(v) == 0 {
 			return errPackRow
 		}
 		block := binary.BigEndian.Uint64(k)
@@ -271,6 +291,9 @@ func walkPacked(tx kv.Tx, start []byte, walker func(block uint64, addr, val []by
 
 // DeletePacked removes the packs of blocks [from, to].
 func DeletePacked(tx kv.RwTx, from, to uint64) error {
+	if err := refuseRows(tx); err != nil {
+		return err
+	}
 	c, err := tx.RwCursor(modules.AccountChangePacks)
 	if err != nil {
 		return err
@@ -294,6 +317,9 @@ func DeletePacked(tx kv.RwTx, from, to uint64) error {
 // walkPackedRange is WalkAccountRange over packs. lo may lie inside a pack,
 // so the walk begins with the last pack that starts at or below it.
 func walkPackedRange(tx kv.Tx, bn, lo []byte, in func(addr []byte) bool, walker func(k, v []byte) error) error {
+	if err := refuseRows(tx); err != nil {
+		return err
+	}
 	c, err := tx.Cursor(modules.AccountChangePacks)
 	if err != nil {
 		return err
@@ -326,7 +352,7 @@ func walkPackedRange(tx kv.Tx, bn, lo []byte, in func(addr []byte) bool, walker 
 		if err != nil {
 			return err
 		}
-		if len(k) != packKeyLen {
+		if len(k) != packKeyLen || len(v) == 0 {
 			return errPackRow
 		}
 		for len(v) > 0 {

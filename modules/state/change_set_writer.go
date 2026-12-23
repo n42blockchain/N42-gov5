@@ -253,6 +253,9 @@ func (w *ChangeSetWriter) WriteChangeSets() error {
 		}
 		return AppendChangeSetRows(rwTx, acct, stor)
 	}
+	if err := changeset.CheckPackedForm(rwTx); err != nil {
+		return err
+	}
 	accountChanges, err := w.GetAccountChanges()
 	if err != nil {
 		return err
@@ -380,6 +383,9 @@ func (w *ChangeSetWriter) EncodeChangeSets() (acct, stor []ChangeSetRow, err err
 // AppendChangeSetRows appends rows from EncodeChangeSets, as WriteChangeSets
 // does.
 func AppendChangeSetRows(tx kv.RwTx, acct, stor []ChangeSetRow) error {
+	if err := changeset.CheckPackedForm(tx); err != nil {
+		return err
+	}
 	if changeset.Packed() {
 		for _, r := range acct {
 			if err := tx.Put(modules.AccountChangePacks, r.K, r.V); err != nil {
