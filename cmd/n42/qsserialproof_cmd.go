@@ -420,8 +420,10 @@ func changeSetRows(tx kv.Tx, table string, n uint64) ([]string, error) {
 		})
 		return rows, err
 	}
-	if err := changeset.RefusePackedStore(tx); err != nil {
-		return nil, err
+	if table == modules.AccountChangeSet { // storage changes have one form only
+		if err := changeset.RefusePackedStore(tx); err != nil {
+			return nil, err
+		}
 	}
 	err := tx.ForPrefix(table, modules.EncodeBlockNumber(n), func(k, v []byte) error {
 		rows = append(rows, fmt.Sprintf("%x=%x", k, v))

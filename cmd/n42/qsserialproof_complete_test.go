@@ -73,6 +73,21 @@ func TestProofMissesARemovedPage(t *testing.T) {
 		if err != nil || len(whole) != changeset.PackEntries+10 || missingRows("account", 5, whole, whole) != nil {
 			return fmt.Errorf("%d rows, %v", len(whole), err)
 		}
+		// Storage changes keep their table in a packed store; account changes
+		// are refused by a reader of the other form.
+		key := append(modules.EncodeBlockNumber(5), make([]byte, 20)...)
+		if err := tx.Put(modules.StorageChangeSet, key, make([]byte, 33)); err != nil {
+			return err
+		}
+		if rows, err := changeSetRows(tx, modules.StorageChangeSet, 5); err != nil || len(rows) != 1 {
+			return fmt.Errorf("%d storage rows, %v", len(rows), err)
+		}
+		undo := changeset.SetPackedForTest(false)
+		_, err = changeSetRows(tx, modules.AccountChangeSet, 5)
+		undo()
+		if !errors.Is(err, changeset.ErrPackedForm) {
+			return fmt.Errorf("packed account changes read in the other form: %v", err)
+		}
 		if err := deletePage(tx, 5); err != nil {
 			return err
 		}
