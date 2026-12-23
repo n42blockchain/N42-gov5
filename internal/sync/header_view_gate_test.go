@@ -1,0 +1,141 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package sync
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/p2p/peers"
+)
+
+// gateNotifier is a notifier with a view per block and one limit for blocks
+// nobody asked for.
+type gateNotifier struct {
+	syncUFakeNotifier
+	views map[types.Hash]uint64
+	limit uint64
+}
+
+func (g *gateNotifier) HeaderView(h block.IHeader) (uint64, bool) {
+	v, ok := g.views[h.Hash()]
+	return v, ok
+}
+func (g *gateNotifier) UnaskedViewLimit(block.IHeader) uint64 { return g.limit }
+
+// gateChain adds to harnessChain what the live paths ask.
+type gateChain struct{ *harnessChain }
+
+func (c gateChain) HasBlock(h types.Hash, _ uint64) bool {
+	b, _ := c.GetBlockByHash(h)
+	return b != nil
+}
+func (c gateChain) AddFutureBlock(block.IBlock) error { return nil }
+
+// gateService is a service over chain with a listening host.
+func gateService(t *testing.T, chain gateChain, n BlockImportNotifier) (*Service, *fakeP2P) {
+	t.Helper()
+	fp := newFakeP2P(t)
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	fp.realHost, fp.self = h, h.ID()
+	s := &Service{ctx: context.Background(), cfg: &config{p2p: fp, chain: chain, blockImportNotifier: n}}
+	s.rateLimiter = newRateLimiter(fp)
+	if err := s.initCaches(); err != nil {
+		t.Fatal(err)
+	}
+	return s, fp
+}
+
+// Rule 5e (iii). A block that is refused when pushed is stored when a proposal
+// of a high enough view, a certificate or a child names it, and its child then
+// goes through.
+func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
+	base := harnessBase(99)
+	parent := harnessBlock(base[len(base)-1].Hash(), 100, 0xaa)
+	child := harnessBlock(parent.Hash(), 101, 0xaa)
+	const parentView, childView = 200, 210
+
+	server := newHarnessChain(base...)
+	server.store(parent)
+	server.store(child)
+	remote, rp := gateService(t, gateChain{server}, nil)
+	topic := p2p.RPCBlockByHashTopicV1 + rp.Encoding().ProtocolSuffix()
+	rp.SetStreamHandler(topic, remote.blockByHashStreamHandler)
+
+	start := func(limit uint64) (*Service, gateChain) {
+		n := &gateNotifier{views: map[types.Hash]uint64{parent.Hash(): parentView, child.Hash(): childView}, limit: limit}
+		chain := gateChain{newHarnessChain(base...)}
+		s, fp := gateService(t, chain, n)
+		ai := peer.AddrInfo{ID: rp.realHost.ID(), Addrs: rp.realHost.Addrs()}
+		if err := fp.realHost.Connect(context.Background(), ai); err != nil {
+			t.Fatal(err)
+		}
+		fp.peerStatus.Add(nil, ai.ID, ai.Addrs[0], network.DirOutbound)
+		fp.peerStatus.SetConnectionState(ai.ID, peers.PeerConnected)
+		return s, chain
+	}
+	has := func(c gateChain, b block.IBlock, want bool) {
+		t.Helper()
+		for end := time.Now().Add(3 * time.Second); want && !c.HasBlock(b.Hash(), 0) && time.Now().Before(end); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !want {
+			time.Sleep(300 * time.Millisecond)
+		}
+		if got := c.HasBlock(b.Hash(), 0); got != want {
+			t.Fatalf("block %d stored %v, want %v", b.Number64().Uint64(), got, want)
+		}
+	}
+	push := func(s *Service, b block.IBlock) { s.handlePushedBlock(b.(*block.Block), false) }
+	gossip := func(s *Service, b block.IBlock) { _ = s.blockSubscriber(context.Background(), b) }
+
+	for name, send := range map[string]func(*Service, block.IBlock){"push": push, "gossip": gossip} {
+		t.Run(name, func(t *testing.T) {
+			s, c := start(parentView)
+			send(s, parent)
+			has(c, parent, true)
+			s, c = start(parentView - 1)
+			send(s, parent)
+			has(c, parent, false)
+			if s.hasBadBlock(parent.Hash()) {
+				t.Fatal("a refused block was marked bad")
+			}
+			s.FetchProposedBlock(parent.Hash(), parentView) // a proposal names it
+			has(c, parent, true)
+			s.fetchPassive(child.Hash(), childView, 0)
+			has(c, child, true)
+		})
+	}
+	t.Run("proposal of a lower view", func(t *testing.T) {
+		s, c := start(0)
+		s.FetchProposedBlock(parent.Hash(), parentView-1)
+		has(c, parent, false)
+		s.fetchMissLock.Lock()
+		s.fetchMissCache.Remove(parent.Hash()) // the retry interval has passed
+		s.fetchMissLock.Unlock()
+		s.FetchBlockByHash(parent.Hash()) // a certificate names it
+		has(c, parent, true)
+	})
+	t.Run("a missing parent", func(t *testing.T) {
+		s, c := start(childView)
+		push(s, child)
+		has(c, parent, true) // 200 < 210
+		s, c = start(childView)
+		s.cfg.blockImportNotifier.(*gateNotifier).views[parent.Hash()] = childView
+		push(s, child)
+		has(c, parent, false)
+	})
+}
