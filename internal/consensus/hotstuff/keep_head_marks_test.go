@@ -287,6 +287,12 @@ func TestAppliedHeadIsTheHighestReading(t *testing.T) {
 	if e.appliedHead.hash != b2 {
 		t.Fatalf("applied head %x after the unwind", e.appliedHead.hash[:4])
 	}
+	// The list was cut short and the base is not known: the next reading wins.
+	e.DropUnwoundImports([]types.Hash{b3})
+	p1Applied(t, e, b1, types.Hash{0xB0})
+	if e.appliedHead.hash != b1 {
+		t.Fatalf("applied head %x, want the reading after the unwind", e.appliedHead.hash[:4])
+	}
 }
 
 // Whatever block a durable notice is for, it carries the applied marker: a head

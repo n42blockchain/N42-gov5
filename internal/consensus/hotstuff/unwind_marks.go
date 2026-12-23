@@ -52,6 +52,9 @@ func (e *ConsensusEngine) TakeUnwind(hashes []types.Hash, base appliedMark) int 
 			e.appliedHead = base
 		}()
 	}
+	// Also when hashes does not name it: a list cut short by a missing header
+	// must not leave a head above the real one, which no later reading passes.
+	e.appliedHead = appliedMark{}
 	e.unwinds++ // durable notices probed before this are refused (import_notice.go)
 	committed := types.Hash{}
 	if qc := e.roundState.LastCommittedQC(); qc != nil {
@@ -61,9 +64,6 @@ func (e *ConsensusEngine) TakeUnwind(hashes []types.Hash, base appliedMark) int 
 	for _, h := range hashes {
 		if h == (types.Hash{}) {
 			continue
-		}
-		if h == e.appliedHead.hash {
-			e.appliedHead = appliedMark{}
 		}
 		if h == committed {
 			log.Warn("hotstuff: the committed block was unwound, it counts again once re-imported", "hash", h)
