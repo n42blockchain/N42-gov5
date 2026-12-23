@@ -5,7 +5,9 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -161,4 +163,44 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 		push(s, child)
 		has(c, parent, false)
 	})
+}
+
+// The last vector of "n42-v14-lost-records-late-floor-4": block Q is pulled
+// for a PrepareQC, then its parent R.
+func TestHeaderViewVectors(t *testing.T) {
+	raw, err := os.ReadFile("../consensus/hotstuff/testdata/v14_lost_records_late_floor_4.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Vectors []struct {
+			Name  string `json:"name"`
+			Steps []struct {
+				Pulls []struct {
+					Q      *uint64 `json:"view_of_Q"`
+					R      uint64  `json:"view_of_R"`
+					Stores bool    `json:"stores_R"`
+				} `json:"pulls"`
+			} `json:"steps"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	last := file.Vectors[len(file.Vectors)-1]
+	if last.Name != "a_child_without_a_view_lifts_no_bound" || len(last.Steps) != 4 || len(last.Steps[2].Pulls) != 4 {
+		t.Fatalf("vector %q with %d steps", last.Name, len(last.Steps))
+	}
+	r := harnessBlock(types.Hash{1}, 100, 0xaa)
+	q := harnessBlock(r.Hash(), 101, 0xaa)
+	for i, p := range last.Steps[2].Pulls {
+		n := &gateNotifier{views: map[types.Hash]uint64{r.Hash(): p.R, q.Hash(): math.MaxUint64}, limit: 10 + 50}
+		if p.Q != nil {
+			n.views[q.Hash()] = *p.Q
+		}
+		s := &Service{cfg: &config{blockImportNotifier: n}}
+		if got := s.headerViewAtMost("fetch", r, s.parentViewLimit(q, anyView)); got != p.Stores {
+			t.Errorf("pull %d: R stored %v, want %v", i, got, p.Stores)
+		}
+	}
 }

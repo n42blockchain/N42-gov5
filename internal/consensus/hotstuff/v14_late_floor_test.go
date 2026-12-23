@@ -2,8 +2,8 @@
 // This file is part of the N42 library.
 //
 // A floor that comes after a certificate brought the abstaining member back to
-// a view it may have signed in. testdata/v14_lost_records_late_floor_3.json is
-// the cross-client vector file "n42-v14-lost-records-late-floor-3".
+// a view it may have signed in. testdata/v14_lost_records_late_floor_4.json is
+// the cross-client vector file "n42-v14-lost-records-late-floor-4".
 
 package hotstuff
 
@@ -27,7 +27,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const lateFloorSHA256 = "1d9a4d12dcad5c66d4463d5ea07aade9d02283aa169448a42f25abb6837e5144"
+const lateFloorSHA256 = "96092417cf78e08ccbb125ecd04eef67a5e79b0646877197e5256fc68962e99b"
 
 // start starts member i over db as a node start does; floor nil is a start
 // without --consensus.vote-floor.
@@ -78,7 +78,7 @@ func (j *blockingJournal) JournalVote(st *ConsensusState) error {
 }
 
 func TestV14LateFloorVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_3.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_4.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestV14LateFloorVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-late-floor-3" || len(file.Vectors) != 5 ||
+	if file.Schema != "n42-v14-lost-records-late-floor-4" || len(file.Vectors) != 6 ||
 		len(file.Vectors[0].Steps) != 5 || len(file.Vectors[1].Steps) != 5 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
