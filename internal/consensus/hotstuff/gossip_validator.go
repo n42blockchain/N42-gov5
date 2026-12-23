@@ -446,6 +446,9 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			}
 			return pubsub.ValidationReject
 		}
+		if err := checkConsensusMsgFields(env.Message, f.set); err != nil {
+			return pubsub.ValidationReject
+		}
 		if env.Message.Type != MsgDecide {
 			return pubsub.ValidationIgnore
 		}
@@ -454,9 +457,6 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			return pubsub.ValidationReject
 		}
 		if d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
-			return pubsub.ValidationReject
-		}
-		if err := checkConsensusMsgFields(env.Message, f.set); err != nil {
 			return pubsub.ValidationReject
 		}
 		m.ValidatorData = env

@@ -377,8 +377,8 @@ func TestConsensusTopicValidateThenForward(t *testing.T) {
 	}
 }
 
-// AM36 on the H2-v4 Decide topic: malformed or non-Decide -> Reject; another
-// chain's Decide -> Ignore; a well-formed Decide -> Accept with the decoded
+// AM36 on the H2-v4 Decide topic: malformed or out of range -> Reject; another
+// chain's Decide, or another kind of message -> Ignore; a well-formed Decide -> Accept with the decoded
 // envelope handed over, which the handler verifies and commits once.
 func TestDecideTopicValidator(t *testing.T) {
 	setup := newTestSetup(t, 4)
@@ -424,6 +424,15 @@ func TestDecideTopicValidator(t *testing.T) {
 		if r := val(ctx, "p", vtfPubsubMsg(snappy.Encode(nil, raw[:len(raw)-1]), false)); r != pubsub.ValidationReject {
 			t.Fatalf("damaged message of type %d: %v, want reject", msg.Type, r)
 		}
+	}
+	outOfRange := vtfVote(setup, &ConsensusEngine{}, 4, 1, repeatedHash(0x03))
+	outOfRange.Payload.(*Vote).Voter = 99
+	stray, err := EncodeH2V4Gossip(H2V4Envelope{Identity: identity, Message: outOfRange})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := val(ctx, "p", vtfPubsubMsg(stray, false)); r != pubsub.ValidationReject {
+		t.Fatalf("vote of a signer outside the set: %v, want reject", r)
 	}
 	full := qc
 	mismatch, err := EncodeH2V4Gossip(H2V4Envelope{Identity: identity,
