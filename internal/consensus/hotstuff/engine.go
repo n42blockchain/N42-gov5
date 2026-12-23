@@ -476,6 +476,9 @@ type ConsensusEngine struct {
 	// withheld names the restored certificates not to be sent (ruling 52).
 	// Guarded by e.mu.
 	withheld withheldCerts
+	// lateAnswered is when Timeout(w) was last signed for a view below the own
+	// one, by w (answerLateTimeout). Guarded by e.mu.
+	lateAnswered map[ViewNumber]time.Time
 
 	// reportsWithheldBelow is S of the V14-1 start rule when the journal
 	// started with E < S (first upgrade from v1.3, a v1.3 interlude, a

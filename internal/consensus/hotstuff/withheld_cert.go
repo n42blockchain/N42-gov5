@@ -19,20 +19,18 @@ import (
 // no reply, and the member sends no view report (a lower one would understate
 // the views it has been in). It never was the lock. The view it entered stands.
 //
-// With f members away nobody else may be able to leave the view below, so the
-// member also signs a Timeout for a view w that it has given up already when
-// another member's Timeout(w) reaches it (answerLateTimeout).
+// Members that come back in a view w below can then get past it only by a TC of
+// their own. So every member that can show them no QC or TC leading past w, the
+// withholding ones and those that joined these by f + 1 Timeouts, also signs
+// Timeout(w) when another member's reaches it (answerLateTimeout).
 
-// lateTimeoutWindow is how far below its own view a withholding member still
-// answers a Timeout.
+// lateTimeoutWindow is how far below its own view a member still answers a
+// Timeout with its own.
 const lateTimeoutWindow = 50
 
 // withheldCerts names the restored certificates not to be sent, by view; 0 is
 // none. A certificate received since the start is not one of them.
-type withheldCerts struct {
-	qcView, tcView ViewNumber
-	answered       map[ViewNumber]time.Time // last Timeout(w) signed late, by w
-}
+type withheldCerts struct{ qcView, tcView ViewNumber }
 
 // WithholdRestoredCertificates marks the restored entry QC and TC whose block
 // held does not find. Must only be called before the engine starts processing
@@ -137,13 +135,14 @@ func (e *ConsensusEngine) fetchWithheldBlocksLocked() {
 }
 
 // answerLateTimeout signs a Timeout for the view w of another member's
-// Timeout, w below this member's own view, while it withholds the certificate
-// that would bring the other one here (ruling 52 (e)). A Timeout promises no
-// vote in w any more, which the durable record says already. The lock covers
+// Timeout, w below this member's own view, while it can show no QC or TC that
+// would bring the other one past w (ruling 52 (e)); a JC does not count, as not
+// every client takes one. A Timeout promises no vote in w any more, which the
+// durable record says already. The lock covers
 // the last CommitVote, so its QC hides nothing. An abstaining member does not
 // know what it signed and does not answer. Caller must hold e.mu.
 func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
-	if !e.profile1() || (e.withheld.qcView == 0 && e.withheld.tcView == 0) {
+	if !e.profile1() {
 		return nil
 	}
 	w, view := timeout.View, e.roundState.CurrentView()
@@ -152,29 +151,27 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 		e.journalledTimeoutView < w { // the first own Timeout writes it
 		return nil
 	}
-	if last, ok := e.withheld.answered[w]; ok && time.Since(last) < e.pacemaker.baseTimeout {
+	if last, ok := e.lateAnswered[w]; ok && time.Since(last) < e.pacemaker.baseTimeout {
 		return nil
 	}
-	rule := e.enterRuleLocked()
-	best := e.bestViewReportCertLocked(rule)
-	if rule.Enter(best.kind, best.view) >= e.withheldEnterLocked(rule) || !e.verifyTimeoutSignature(e.p1Set, timeout) {
-		return nil
+	if _, ok := pickViewCert(e.enterRuleLocked(), e.heldViewReportCertsLocked(false), w); ok || !e.verifyTimeoutSignature(e.p1Set, timeout) {
+		return nil // it can show one: the other member asks for it (view_cert)
 	}
 	signature, err := e.signLocked(e.timeoutSigningMessage(w))
 	if err != nil {
 		log.Error("hotstuff: not answering a late Timeout, signing is latched (AM50)", "view", w, "err", err)
 		return nil
 	}
-	for v := range e.withheld.answered {
+	for v := range e.lateAnswered {
 		if view-v > lateTimeoutWindow {
-			delete(e.withheld.answered, v)
+			delete(e.lateAnswered, v)
 		}
 	}
-	if e.withheld.answered == nil {
-		e.withheld.answered = make(map[ViewNumber]time.Time)
+	if e.lateAnswered == nil {
+		e.lateAnswered = make(map[ViewNumber]time.Time)
 	}
-	e.withheld.answered[w] = time.Now()
-	log.Warn("hotstuff: a certificate is withheld, signing a Timeout for the lower view too", "timeoutView", w, "view", view, "sender", timeout.Sender)
+	e.lateAnswered[w] = time.Now()
+	log.Warn("hotstuff: no certificate to show that leads past a lower view, signing its Timeout too", "timeoutView", w, "view", view, "sender", timeout.Sender)
 	if err := e.emit(EngineOutput{
 		Type: OutputBroadcast,
 		Message: &ConsensusMsg{Type: MsgTimeout, Payload: &TimeoutMessage{
@@ -188,6 +185,6 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 	}); err != nil {
 		return err
 	}
-	metricTimeoutSent("withheld").Inc()
+	metricTimeoutSent("late-answer").Inc()
 	return nil
 }
