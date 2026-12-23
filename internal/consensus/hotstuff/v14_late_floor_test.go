@@ -350,6 +350,32 @@ func TestLateFloorCoversTheCertificateOfTheOwnView(t *testing.T) {
 	}
 }
 
+// TestLateFloorCoversAJoinedView: f + 1 Timeouts brought the abstaining member
+// to view 20. No certificate of a quorum leads there.
+func TestLateFloorCoversAJoinedView(t *testing.T) {
+	join := func(t *testing.T) (*lostNet, kv.RwDB) {
+		n, db := backInView16(t)
+		// Of two views: with the member's own, two Timeouts of view 20 are a TC.
+		for sender, view := range map[int]ViewNumber{0: 20, 2: 21} {
+			_ = p1Deliver(n.engines[1], MsgTimeout, p1FutureTimeout(n.setup, sender, view))
+		}
+		if view := n.engines[1].CurrentView(); view != 20 {
+			t.Fatalf("view %d, want 20", view)
+		}
+		return n, db
+	}
+	for floor, refused := range map[uint64]bool{16: true, 19: true, 20: false} {
+		n, db := join(t)
+		if err := n.start(1, db, &floor); (err != nil) != refused {
+			t.Fatalf("floor %d: %v, want refused %v", floor, err, refused)
+		}
+	}
+	n, _ := join(t)
+	if floor, set, err := n.engines[1].SetViewReportFloor(0, 0); err != nil || !set || floor != 20 {
+		t.Fatalf("floor %d set %v err %v, want 20", floor, set, err)
+	}
+}
+
 // TestLateFloorCoversAStoredHeader is the fourth vector: block A of view 16 is
 // on the disk of a member that lost its vote record only.
 func TestLateFloorCoversAStoredHeader(t *testing.T) {
@@ -477,6 +503,10 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	rec := func(view, floor ViewNumber, pending bool) *ConsensusState {
 		return &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloor: floor, VoteFloorPending: pending}
 	}
+	withQC := func(st *ConsensusState, view ViewNumber) *ConsensusState {
+		st.EntryQC = &QuorumCertificate{View: view}
+		return st
+	}
 	for _, c := range []struct {
 		a, b    *ConsensusState
 		pending bool
@@ -487,6 +517,8 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 		{rec(16, 0, true), rec(7, 0, false), true},
 		{rec(16, 0, true), rec(3, 0, true), true},
 		{rec(16, 5, false), rec(7, 5, false), false},
+		{withQC(rec(16, 0, true), 16), rec(7, 16, false), true}, // PrepareQC(16) leads to 17
+		{withQC(rec(16, 0, true), 16), rec(7, 17, false), false},
 	} {
 		for _, pair := range [][2]*ConsensusState{{c.a, c.b}, {c.b, c.a}} {
 			m, err := mergeConsensusStates(pair[0], pair[1])
@@ -531,9 +563,10 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	if got := n.votesAt(1, "B", 16, 2); got != 0 {
 		t.Fatalf("%d votes in view 16", got)
 	}
-	low, high := uint64(15), uint64(16)
+	// PrepareQC(16) came with the offer above: 17 is the least floor now.
+	low, high := uint64(16), uint64(17)
 	if err := n.start(1, db, &low); err == nil {
-		t.Fatal("floor 15 taken in view 16")
+		t.Fatal("floor 16 taken with PrepareQC(16) held")
 	}
 	if err := n.start(1, db, &high); err != nil {
 		t.Fatal(err)
@@ -541,8 +574,8 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	if err := n.start(1, db, nil); err != nil {
 		t.Fatal(err)
 	}
-	if floor, pending := n.engines[1].VoteFloor(); floor != 16 || pending {
-		t.Fatalf("floor %d pending %v, want 16", floor, pending)
+	if floor, pending := n.engines[1].VoteFloor(); floor != 17 || pending {
+		t.Fatalf("floor %d pending %v, want 17", floor, pending)
 	}
 }
 
@@ -594,6 +627,57 @@ func TestOlderVoteStoreKeepsAbstention(t *testing.T) {
 	_, e = floorVoteStoreService(t, setup, db, path, 16)
 	if floor, pending := e.VoteFloor(); floor != 16 || pending {
 		t.Fatalf("floor %d pending %v, want 16", floor, pending)
+	}
+}
+
+// TestOlderVoteStoreFloorCoversStoredHeaders: as above, and a block of view 20
+// is on the disk. The floor 18 of the older store covers view 16, not the block.
+func TestOlderVoteStoreFloorCoversStoredHeaders(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for floor, abstains := range map[int64]bool{18: true, 20: false} {
+		path := filepath.Join(t.TempDir(), "votes")
+		s, _ := floorVoteStoreService(t, setup, memdb.NewTestDB(t), path, floor)
+		if err := s.seedVoteStore(); err != nil {
+			t.Fatal(err)
+		}
+		s.cancel()
+		s.closeVoteStore()
+
+		db := memdb.NewTestDB(t)
+		base := &Service{db: db, ctx: context.Background()}
+		storeHeader(t, base, 1, 20, 1)
+		restartSaveJournal(t, base, &ConsensusState{View: 16, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), VoteFloorPending: true})
+		for range 2 { // and again at the next start
+			s, e := floorVoteStoreService(t, setup, db, path, -1)
+			if got, pending := e.VoteFloor(); pending != abstains {
+				t.Fatalf("floor %d of the older store: floor %d pending %v, want abstaining %v", floor, got, pending, abstains)
+			}
+			if err := s.seedVoteStore(); err != nil {
+				t.Fatal(err)
+			}
+			s.cancel()
+			s.closeVoteStore()
+		}
+	}
+}
+
+// TestCertificateKeptForTheFloorIsNoCommit: a CommitQC in a message for a later
+// view is kept for the floor. A restart in the earlier view does not take it as
+// this member's committed block or lock.
+func TestCertificateKeptForTheFloorIsNoCommit(t *testing.T) {
+	n, db := backInView16(t)
+	a := n.blocks["A"]
+	qc := p1CommitQC(t, n.setup, p1TestIdentity, 16, a)
+	_ = p1Deliver(n.engines[1], MsgProposal, p1Proposal(n.setup, p1TestIdentity, 17, types.Hash{0x44, 17}, qc, 2))
+	if err := n.start(1, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	e := n.engines[1]
+	if e.entryQC == nil || e.entryQC.View != 16 {
+		t.Fatal("the certificate is not in the record")
+	}
+	if lock, committed := e.roundState.LockedQC().View, e.roundState.LastCommittedQC().View; e.CurrentView() != 16 || lock >= 16 || committed >= 16 {
+		t.Fatalf("view %d, lock %d, committed %d", e.CurrentView(), lock, committed)
 	}
 }
 
