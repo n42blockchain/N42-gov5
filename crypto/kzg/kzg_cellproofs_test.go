@@ -31,12 +31,12 @@ func loadCellProofVectors(t *testing.T) []cellProofVector {
 	t.Helper()
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/crate-crypto/go-eth-kzg").Output()
 	if err != nil {
-		t.Skipf("go-eth-kzg module directory unavailable: %v", err)
+		t.Fatalf("go-eth-kzg module directory unavailable: %v", err)
 	}
 	dir := filepath.Join(strings.TrimSpace(string(out)), "tests", "compute_cells_and_kzg_proofs", "kzg-mainnet")
 	files, err := filepath.Glob(filepath.Join(dir, "*", "data.yaml"))
 	if err != nil || len(files) == 0 {
-		t.Skipf("no compute_cells_and_kzg_proofs vectors under %s", dir)
+		t.Fatalf("no compute_cells_and_kzg_proofs vectors under %s", dir)
 	}
 	var vectors []cellProofVector
 	for _, file := range files {

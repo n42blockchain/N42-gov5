@@ -23,6 +23,9 @@ func TestCanonicalVectors(t *testing.T) {
 	if err = json.Unmarshal(b, &vectors); err != nil {
 		t.Fatal(err)
 	}
+	if len(vectors) == 0 {
+		t.Fatal("no vectors")
+	}
 	for _, v := range vectors {
 		t.Run(v.Kind, func(t *testing.T) {
 			var c []byte
