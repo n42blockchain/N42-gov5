@@ -623,10 +623,11 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 	wait("the end is not in chaindata", func() bool { return !am43Load(t, base).VoteFloorPending })
 	s.cancel()
 	s.wg.Wait()
-	if floor, pending := e.VoteFloor(); pending || floor != 22 {
-		t.Fatalf("floor %d pending %v, want 22", floor, pending)
+	// 24 is the view that the commit of 23 entered: no vote in it either.
+	if floor, pending := e.VoteFloor(); pending || floor != 24 {
+		t.Fatalf("floor %d pending %v, want 24", floor, pending)
 	}
-	if st := am43Load(t, base); st.VoteFloor != 22 || st.VoteFloorPending {
+	if st := am43Load(t, base); st.VoteFloor != 24 || st.VoteFloorPending {
 		t.Fatalf("journal floor %d pending %v", st.VoteFloor, st.VoteFloorPending)
 	}
 
@@ -645,8 +646,8 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 	s2.startViewReports()
 	s2.cancel()
 	s2.wg.Wait()
-	if floor, pending := e2.VoteFloor(); pending || floor != 22 {
-		t.Fatalf("after restart: floor %d pending %v, want 22", floor, pending)
+	if floor, pending := e2.VoteFloor(); pending || floor != 24 {
+		t.Fatalf("after restart: floor %d pending %v, want 24", floor, pending)
 	}
 	net.mu.Lock()
 	defer net.mu.Unlock()

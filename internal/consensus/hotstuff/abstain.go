@@ -14,7 +14,7 @@
 // view above that floor. Every lock that the key may have forgotten is then
 // behind a committed block. The CommitQC becomes the lock, and the end is
 // written in the same record. A restart before that begins anew; the record
-// keeps the collected floor only as the least value of an operator floor.
+// keeps the collected floor as the least value of any later one.
 //
 // A floor from the operator ends the abstention at the start, without a commit:
 // if a quorum lost its records, nobody could make one. The lock of such a member
@@ -63,7 +63,7 @@ func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) err
 			"seen", e.reportersSeen, "view", view)
 	} else {
 		log.Warn("abstaining, waiting for a commit above the collected floor; operator floor possible",
-			"floor", e.collectedFloor, "seen", e.reportersSeen, "view", view, "committedQCView", e.roundState.LastCommittedQC().View)
+			"floor", max(e.collectedFloor, e.leastFloor), "seen", e.reportersSeen, "view", view, "committedQCView", e.roundState.LastCommittedQC().View)
 	}
 	e.rearmBase(view)
 	e.noteOwnTimeout(view, cause)
@@ -75,7 +75,7 @@ func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) err
 }
 
 // tryEndAbstentionLocked ends the abstention if the condition holds now, against
-// the highest floor collected so far. It runs after every event, not while a
+// the highest floor collected so far or kept in the record. It runs after every event, not while a
 // certificate is being adopted, because an adoption can still be undone. If the
 // record cannot be written the member goes on abstaining. Caller must hold e.mu.
 func (e *ConsensusEngine) tryEndAbstentionLocked() {
@@ -83,20 +83,28 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 		return
 	}
 	commit := e.persistableCommitted() // the highest one whose block is on the own chain
-	if commit.View <= e.collectedFloor {
+	// A CommitQC that came by another road than a Decide of the own view is the
+	// lock only.
+	if lock := e.roundState.LockedQC(); lock.View > commit.View && !e.commitUnplaced(lock) && e.verifiedCommitQC(lock) {
+		commit = lock.Clone()
+	}
+	known := max(e.collectedFloor, e.leastFloor)
+	if commit.View <= known {
 		return
 	}
 	// A higher lock stays: it only makes this member refuse more.
 	e.roundState.UpdateLockedQC(&commit)
 	prevFloor := e.voteFloor
-	e.voteFloor, e.floorPending = max(e.voteFloor, e.collectedFloor), false
-	st := e.snapshotState()
-	st.endsAbstention = true
-	if err := e.voteJournal.JournalVote(st); err != nil {
+	// The floor covers every view this member has been in while it abstained, so
+	// it gives no vote in the present one. By that the merge knows it from an
+	// older one: no snapshot taken before the end brings the abstention back.
+	e.voteFloor = max(e.voteFloor, known, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), e.enterRuleLocked()))
+	e.floorPending = false
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
 		e.voteFloor, e.floorPending = prevFloor, true
-		log.Error("hotstuff: the end of the abstention is not journalled, still abstaining", "floor", e.collectedFloor, "commitView", commit.View, "err", err)
+		log.Error("hotstuff: the end of the abstention is not journalled, still abstaining", "floor", known, "commitView", commit.View, "err", err)
 		return
 	}
 	log.Warn("hotstuff: abstention ended by a commit above the collected floor (ruling 52 h)",
-		"floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
+		"collected", known, "floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
 }
