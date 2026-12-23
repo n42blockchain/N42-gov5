@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 
 	"github.com/c2h5oh/datasize"
 
@@ -144,7 +145,20 @@ func parseSerialProofInject(s string) (serialProofInject, error) {
 	return serialProofInject{kind: kind, n: n}, nil
 }
 
-// apply tampers r when the injection is aimed at (field, n).
+// covered refuses a control that no comparison of the run would see.
+func (j serialProofInject) covered(from, to uint64, rowsOn bool) error {
+	switch {
+	case j.kind == "":
+		return nil
+	case j.n < from || j.n > to:
+		return fmt.Errorf("inject %s:%d is outside the range %d..%d", j.kind, j.n, from, to)
+	case !rowsOn && (j.kind == "row" || j.kind == "page"):
+		return fmt.Errorf("inject %s needs --proof.rows", j.kind)
+	}
+	return nil
+}
+
+// applyResult tampers r when the injection is aimed at (field, n).
 func (j serialProofInject) applyResult(field string, n uint64, r rawdb.ExecutedResult) rawdb.ExecutedResult {
 	if j.kind == "" || j.n != n {
 		return r
@@ -164,8 +178,6 @@ func (j serialProofInject) applyResult(field string, n uint64, r rawdb.ExecutedR
 	return r
 }
 
-// proofComplete reports a check that ran on fewer blocks than it announces.
-// A check that finds nothing to compare must not look like one that passed.
 // throwawayMark is the file that lets page:N delete a row of the source.
 const throwawayMark = "THROWAWAY-COPY"
 
@@ -176,7 +188,22 @@ func removeSourcePage(ctx context.Context, srcDir string, n uint64) error {
 	if _, err := os.Stat(filepath.Join(srcDir, throwawayMark)); err != nil {
 		return fmt.Errorf("page:%d deletes a row of the source: create %s in %s if it is a throwaway copy", n, throwawayMark, srcDir)
 	}
-	db, err := mdbx.NewMDBX(log2.New()).Path(filepath.Join(srcDir, "chaindata")).Label(kv.ChainDB).
+	// The mark speaks for srcDir only: chaindata must be its own, no link to
+	// another store and no file shared with one.
+	dir := filepath.Join(srcDir, "chaindata")
+	if fi, err := os.Lstat(dir); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("page:%d: %s is no directory of its own", n, dir)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, "mdbx.dat"))
+	if err != nil {
+		return err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.Mode().IsRegular() || !ok || st.Nlink != 1 {
+		return fmt.Errorf("page:%d: %s/mdbx.dat is a link or has more than one name", n, dir)
+	}
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir).Label(kv.ChainDB).
 		PageSize(4096).MapSize(4 * datasize.TB).Accede().Open(ctx)
 	if err != nil {
 		return err
@@ -204,7 +231,7 @@ func deletePage(tx kv.RwTx, n uint64) error {
 
 // txRootKinds counts the replayed blocks with transactions by the kind of
 // transactions root in their header, computed here from their bodies.
-type txRootKinds struct{ frameTree, ethereum, native uint64 }
+type txRootKinds struct{ frameTree, ethereum, native, blake3 uint64 }
 
 func (k *txRootKinds) add(blk *block.Block) error {
 	body, ok := blk.Body().(*block.Body)
@@ -219,8 +246,10 @@ func (k *txRootKinds) add(blk *block.Block) error {
 	switch got {
 	case hash.DeriveShaErigon(transaction.EthTransactions(body.Txs)):
 		k.ethereum++
-	case block.TxRootAt(body.Txs, h.Time):
+	case block.TxRoot(body.Txs):
 		k.native++
+	case block.TxRootAt(body.Txs, h.Time):
+		k.blake3++
 	default:
 		return fmt.Errorf("the header's transactions root %x is no known kind of root of its body", got[:8])
 	}
@@ -232,27 +261,29 @@ func (k *txRootKinds) label() string {
 	for _, c := range []struct {
 		n    uint64
 		name string
-	}{{k.frameTree, "frame tree"}, {k.ethereum, "Ethereum"}, {k.native, "native"}} {
+	}{{k.frameTree, "frame tree"}, {k.ethereum, "Ethereum"}, {k.native, "native"}, {k.blake3, "BLAKE3"}} {
 		switch {
 		case c.n == 0:
-		case c.n == k.frameTree+k.ethereum+k.native:
+		case c.n == k.frameTree+k.ethereum+k.native+k.blake3:
 			kind = c.name
 		default:
 			kind = "MIXED"
 		}
 	}
-	return fmt.Sprintf("TXROOT kind: %s (blocks with transactions: %d frame tree, %d Ethereum, %d native)", kind, k.frameTree, k.ethereum, k.native)
+	return fmt.Sprintf("TXROOT kind: %s (blocks with transactions: %d frame tree, %d Ethereum, %d native, %d BLAKE3)", kind, k.frameTree, k.ethereum, k.native, k.blake3)
 }
 
-// missingRows tells that the source holds fewer account changes of a block
-// than its execution makes: rows are gone, whatever the others say.
-func missingRows(n uint64, src, mine []string) error {
+// missingRows tells that the source holds fewer changes of a block than its
+// execution makes: they are gone or were never recorded.
+func missingRows(what string, n uint64, src, mine []string) error {
 	if len(src) < len(mine) {
-		return fmt.Errorf("INCOMPLETE: the source holds %d of the %d account changes of block %d", len(src), len(mine), n)
+		return fmt.Errorf("INCOMPLETE: the source holds %d of the %d %s changes of block %d, the others are gone or were never recorded", len(src), len(mine), what, n)
 	}
 	return nil
 }
 
+// proofComplete reports a check that ran on fewer blocks than it announces.
+// A check that finds nothing to compare must not look like one that passed.
 func proofComplete(blocks, headerTargets, headers, results, rows uint64, rowsOn bool) error {
 	switch {
 	case blocks == 0:

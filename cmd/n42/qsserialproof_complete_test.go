@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -68,7 +70,7 @@ func TestProofMissesARemovedPage(t *testing.T) {
 			}
 		}
 		whole, err := changeSetRows(tx, modules.AccountChangeSet, 5)
-		if err != nil || len(whole) != changeset.PackEntries+10 || missingRows(5, whole, whole) != nil {
+		if err != nil || len(whole) != changeset.PackEntries+10 || missingRows("account", 5, whole, whole) != nil {
 			return fmt.Errorf("%d rows, %v", len(whole), err)
 		}
 		if err := deletePage(tx, 5); err != nil {
@@ -78,7 +80,7 @@ func TestProofMissesARemovedPage(t *testing.T) {
 		if err != nil || len(left) != 10 {
 			return fmt.Errorf("%d rows left, %v", len(left), err)
 		}
-		if err := missingRows(5, left, whole); err == nil || !strings.HasPrefix(err.Error(), "INCOMPLETE") {
+		if err := missingRows("account", 5, left, whole); err == nil || !strings.HasPrefix(err.Error(), "INCOMPLETE") {
 			return fmt.Errorf("a missing page passed: %v", err)
 		}
 		if err := deletePage(tx, 7); err == nil {
@@ -125,5 +127,48 @@ func TestTxRootKinds(t *testing.T) {
 	}
 	if err := add(&k, types.Hash{9}, frames); err == nil {
 		t.Fatal("a root of nothing passed")
+	}
+}
+
+// The mark in a directory says nothing about a store its chaindata leads to.
+func TestPageControlStaysInItsOwnStore(t *testing.T) {
+	other, marked := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(other, "chaindata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(marked, throwawayMark), filepath.Join(other, "chaindata", "mdbx.dat")} {
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(marked, "chaindata")
+	if err := os.Symlink(filepath.Join(other, "chaindata"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeSourcePage(context.Background(), marked, 5); err == nil || !strings.Contains(err.Error(), "directory of its own") {
+		t.Fatalf("symlinked chaindata: %v", err)
+	}
+	if err := errors.Join(os.Remove(link), os.Mkdir(link, 0o755),
+		os.Link(filepath.Join(other, "chaindata", "mdbx.dat"), filepath.Join(link, "mdbx.dat"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeSourcePage(context.Background(), marked, 5); err == nil || !strings.Contains(err.Error(), "more than one name") {
+		t.Fatalf("shared file: %v", err)
+	}
+}
+
+func TestInjectMustBeCovered(t *testing.T) {
+	for _, c := range []struct {
+		inject string
+		rows   bool
+		ok     bool
+	}{{"", false, true}, {"root:5", false, true}, {"root:4", true, false}, {"root:11", true, false}, {"row:5", true, true}, {"row:5", false, false}, {"page:5", false, false}} {
+		j, err := parseSerialProofInject(c.inject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := j.covered(5, 10, c.rows); (err == nil) != c.ok {
+			t.Errorf("%q rows %v: %v", c.inject, c.rows, err)
+		}
 	}
 }

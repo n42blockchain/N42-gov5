@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -72,17 +73,19 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	}
 	ctx := cliCtx.Context
 	srcDir := cliCtx.String("proof.source")
-	if inject.kind == "page" {
-		if err := removeSourcePage(ctx, srcDir, inject.n); err != nil {
-			return err
+	openSource := func() (kv.RwDB, error) {
+		db, err := mdbx.NewMDBX(log2.New()).Path(srcDir + "/chaindata").Label(kv.ChainDB).
+			PageSize(4096).MapSize(4 * datasize.TB).Readonly().Accede().Open(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("open source chaindata read-only: %w", err)
 		}
+		return db, nil
 	}
-	src, err := mdbx.NewMDBX(log2.New()).Path(srcDir + "/chaindata").Label(kv.ChainDB).
-		PageSize(4096).MapSize(4 * datasize.TB).Readonly().Accede().Open(ctx)
+	src, err := openSource()
 	if err != nil {
-		return fmt.Errorf("open source chaindata read-only: %w", err)
+		return err
 	}
-	defer src.Close()
+	defer func() { src.Close() }()
 
 	stack, err := node.NewNode(cliCtx, &DefaultConfig)
 	if err != nil {
@@ -131,14 +134,29 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		return fmt.Errorf("genesis differs: source %x, fresh datadir %x (init the fresh datadir from the leg's genesis)", genesisSrc[:8], genesisMine[:8])
 	}
 	from, to := cliCtx.Uint64("proof.from"), cliCtx.Uint64("proof.to")
-	if to == 0 || to > srcHead {
+	if to == 0 {
 		to = srcHead
+	}
+	if to > srcHead {
+		return fmt.Errorf("--proof.to %d is above the source's head %d", to, srcHead)
 	}
 	k0, kFrom, kPrev := block.DeferredDepth(), block.DeferredDepthFrom(), block.DeferredDepthPrev()
 	fmt.Printf("qs-serial-proof: genesis %x, source head %d, range %d..%d, deferred depth k=%d (from height %d; below it k=%d), inject=%q\n",
 		genesisSrc[:8], srcHead, from, to, k0, kFrom, kPrev, cliCtx.String("proof.inject"))
 	if from < 1 {
 		from = 1
+	}
+	if err := inject.covered(from, to, cliCtx.Bool("proof.rows")); err != nil {
+		return err
+	}
+	if inject.kind == "page" {
+		src.Close()
+		if err := removeSourcePage(ctx, srcDir, inject.n); err != nil {
+			return err
+		}
+		if src, err = openSource(); err != nil {
+			return err
+		}
 	}
 	// Frame blocks: find every wanted frame in the corpus once.
 	var corpus *corpusIndex
@@ -245,15 +263,21 @@ func qsSerialProof(cliCtx *cli.Context) error {
 				return e
 			}
 			if rowsOn {
-				srcAcc, e = changeSetRows(tx, modules.AccountChangeSet, n)
-				if e != nil {
-					return e
+				if srcAcc, e = changeSetRows(tx, modules.AccountChangeSet, n); e == nil {
+					srcSto, e = changeSetRows(tx, modules.StorageChangeSet, n)
 				}
-				srcSto, e = changeSetRows(tx, modules.StorageChangeSet, n)
+				if e != nil {
+					return fmt.Errorf("INCOMPLETE: the source's state changes of block %d are not readable: %w", n, e)
+				}
 			}
 			return e
 		}); err != nil {
 			runErr = err
+			break
+		}
+		if bc.HasAppliedBlock(blk.Hash(), n) {
+			// The import would pass it without running it.
+			runErr = fmt.Errorf("INCOMPLETE: the fresh datadir already holds block %d: nothing would be executed", n)
 			break
 		}
 		if _, err := bc.InsertChainAuthorized([]block.IBlock{blk}); err != nil {
@@ -327,8 +351,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 			if inject.kind == "row" && inject.n == n && len(srcAcc) > 0 {
 				srcAcc = srcAcc[1:]
 			}
-			if runErr = missingRows(n, srcAcc, myAcc); runErr != nil {
-				mism++
+			if runErr = errors.Join(missingRows("account", n, srcAcc, myAcc), missingRows("storage", n, srcSto, mySto)); runErr != nil {
 				break
 			}
 			if d := diffRows(fmt.Sprintf("block %d AccountChangeSet", n), srcAcc, myAcc); d != "" {
@@ -363,13 +386,20 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	if blocks == 0 {
 		minTx = 0
 	}
-	fmt.Printf("RESULT k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | %s\n",
-		k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, time.Since(t0).Round(time.Second))
-	fmt.Println(roots.label())
-	if runErr != nil {
-		return runErr
+	if runErr == nil {
+		runErr = proofComplete(blocks, headerTargets, checkedHdr, checkedSrc, checkedRows, rowsOn)
 	}
-	return proofComplete(blocks, headerTargets, checkedHdr, checkedSrc, checkedRows, rowsOn)
+	if runErr == nil && inject.kind != "" {
+		runErr = fmt.Errorf("the control %s:%d was not caught", inject.kind, inject.n)
+	}
+	verdict := "PASS"
+	if runErr != nil {
+		verdict = "NO PASS"
+	}
+	fmt.Printf("RESULT %s k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | %s\n",
+		verdict, k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, time.Since(t0).Round(time.Second))
+	fmt.Println(roots.label())
+	return runErr
 }
 
 // changeSetRows returns every row of a change-set table for block n as
