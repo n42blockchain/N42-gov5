@@ -31,9 +31,9 @@ const (
 	// passedHashes: the second block hash of one sender, view and type is
 	// evidence against the sender; a third adds nothing.
 	passedHashes = 2
-	// passedCopies is how often one signed NewView or Timeout is passed on, and
-	// given to the engine, each time with a higher good certificate of its own
-	// (the TC of a NewView, the high QC of a Timeout) than before. The
+	// passedCopies is how often one signed NewView or Timeout is passed on, each
+	// time with a higher good certificate of its own (the TC of a NewView, the
+	// high QC of a Timeout) than before. The engine gets every higher one. The
 	// certificate is outside the signature, so a copy with an older true one
 	// may come first; it must not keep the genuine one out. An unchanged
 	// Timeout is passed on again every passedAgain without counting here
@@ -72,10 +72,9 @@ type passedMessage struct {
 	hash    types.Hash
 	own     ViewNumber // the certificate the message stands on
 	ownSent ViewNumber // the same, of the copies passed on
-	risen   int        // times the engine got a copy because own rose
 	qc, tc  ViewNumber // those that only ride along
 
-	justifies []passedJustify // of a Proposal, instead of own, ownSent and risen
+	justifies []passedJustify // of a Proposal, instead of own and ownSent
 	sent      int             // times passed on to other peers with something new
 	sentAt    time.Time       // last passed on, by any road; at first, when it came
 	at        time.Time       // last given to the engine
@@ -170,7 +169,7 @@ func (m *passedMessage) rises(n messageName, lock ViewNumber) (engine, others bo
 		place := own >= lock && len(m.justifies) < passedJustifies
 		return place || own >= lock && own > m.own, place || m.sent == 0
 	}
-	return own > m.own && own >= lock && m.risen < passedCopies-1,
+	return own > m.own && own >= lock,
 		m.sent == 0 || own > m.ownSent && own >= lock && m.sent < passedCopies
 }
 
@@ -240,9 +239,6 @@ func (p *passedMessages) note(n messageName, lock ViewNumber, gossip bool, now t
 		r.engine = rises || n.qc > m.qc || n.tc > m.tc || now.Sub(m.at) >= passedAgain
 		r.forward = gossip && fresh
 		r.repeat = !r.forward && n.typ == MsgTimeout && now.Sub(m.sentAt) >= passedAgain
-		if rises {
-			m.risen++
-		}
 		m.noteJustify(n, lock, r.forward)
 		m.own, m.qc, m.tc = max(m.own, n.own), max(m.qc, n.qc), max(m.tc, n.tc)
 		if r.forward {

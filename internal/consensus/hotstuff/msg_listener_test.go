@@ -5,6 +5,8 @@ package hotstuff
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
@@ -368,5 +371,229 @@ func TestOlderJustifiesFirstStillVoted(t *testing.T) {
 		if n := p1Votes(out, MsgVote); n != 1 {
 			t.Errorf("%d older copies first: %d votes, want 1", copies, n)
 		}
+	}
+}
+
+// A Timeout for a view this node has left is never passed on, whatever copy of
+// it came first, and the engine is given a copy with a higher certificate too.
+func TestCopiesOfALateTimeout(t *testing.T) {
+	for _, genuineFirst := range []bool{true, false} {
+		setup := newTestSetup(t, 4)
+		n := newLoadNode(t, setup, "member")
+		view := repeatView - 2
+		genuine, other := signedTimeout(n.e, setup, view, 1, 1), signedTimeout(n.e, setup, view, 1, 1)
+		other.HighQC = p1VoteQC(t, setup, p1TestIdentity, view-1, types.Hash{0x44})
+		order := []*TimeoutMessage{other, genuine}
+		if genuineFirst {
+			order = []*TimeoutMessage{genuine, other}
+		}
+		for i, tm := range order {
+			if r, _ := judgeAs(t, n, "member", &ConsensusMsg{Type: MsgTimeout, Payload: tm}); r != pubsub.ValidationIgnore {
+				t.Errorf("genuine first %v, copy %d: verdict %v, want ignore", genuineFirst, i, r)
+			}
+		}
+		var lock ViewNumber
+		for range 200 {
+			if lock = n.e.LockedQC().View; lock == view-1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if lock != view-1 {
+			t.Errorf("genuine first %v: the lock is at %d, want the higher certificate's %d", genuineFirst, lock, view-1)
+		}
+	}
+}
+
+// Several copies of one signed message are checked at the same moment. In
+// whatever order they are noted, the engine is given the one with the highest
+// certificate, and no more than the limit are passed on.
+func TestCopiesCheckedAtOnce(t *testing.T) {
+	for _, typ := range []ConsensusMsgType{MsgProposal, MsgNewView, MsgTimeout} {
+		limit := passedCopies
+		if typ == MsgProposal {
+			limit = passedJustifies
+		}
+		for round := range 200 {
+			const lock, highest = ViewNumber(3), ViewNumber(9)
+			p, now := newPassedMessages(), time.Now()
+			var wg sync.WaitGroup
+			var passed atomic.Int32
+			var got atomic.Bool
+			for own := lock; own <= highest; own++ { // the first is equal to the lock
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					n := passedName(typ, 20, 1, own, 0)
+					n.ownHash = types.Hash{byte(own)}
+					if p.known(n, lock, now) {
+						return
+					}
+					r := p.note(n, lock, true, now)
+					if r.forward {
+						passed.Add(1)
+					}
+					if own == highest && r.engine {
+						got.Store(true)
+					}
+				}()
+			}
+			wg.Wait()
+			if !got.Load() || int(passed.Load()) > limit {
+				t.Fatalf("type %d, round %d: highest given to the engine %v, %d passed on, limit %d", typ, round, got.Load(), passed.Load(), limit)
+			}
+		}
+	}
+}
+
+// The high QC of a second copy of a Timeout raises the lock, also when the
+// first copy had one equal to the lock and the signature is collected already.
+func TestSecondCopyOfATimeoutRaisesTheLock(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	n := newRepeatNode(t, setup, 0, "n")
+	lock := p1VoteQC(t, setup, p1TestIdentity, repeatView-5, types.Hash{0x18})
+	n.e.mu.Lock()
+	n.e.roundState.UpdateLockedQC(&lock)
+	n.e.mu.Unlock()
+	for _, q := range []ViewNumber{repeatView - 5, repeatView - 4, repeatView - 3, repeatView - 2, repeatView - 1} {
+		m := signedTimeout(n.e, setup, repeatView, 1, 1)
+		if m.HighQC = lock; q != lock.View {
+			m.HighQC = p1VoteQC(t, setup, p1TestIdentity, q, types.Hash{byte(q)})
+		}
+		give, _, err := n.s.judgeMessage(n.e, &ConsensusMsg{Type: MsgTimeout, Payload: m}, "x", true)
+		if err != nil || !give {
+			t.Fatalf("high QC %d: given to the engine %v, %v", q, give, err)
+		}
+		if err := p1Deliver(n.e, MsgTimeout, m); err != nil {
+			t.Fatal(err)
+		}
+		if got := n.e.LockedQC().View; got != q {
+			t.Errorf("after the copy with high QC %d the lock is at %d", q, got)
+		}
+	}
+	n.e.mu.Lock()
+	defer n.e.mu.Unlock()
+	if c := n.e.timeoutCollector.TimeoutCount(); c != 1 {
+		t.Errorf("%d Timeouts collected, want 1", c)
+	}
+}
+
+// The same for a Timeout of a later view, which waits until that view is
+// entered: the copy with the higher high QC is the one kept.
+func TestKeptTimeoutTakesTheHigherHighQC(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	n := newRepeatNode(t, setup, 0, "n")
+	n.e.mu.Lock()
+	defer n.e.mu.Unlock()
+	for _, c := range []struct{ q, kept ViewNumber }{{repeatView - 3, repeatView - 3}, {repeatView - 1, repeatView - 1}, {repeatView - 2, repeatView - 1}} {
+		m := signedTimeout(n.e, setup, repeatView+1, 1, 1)
+		m.HighQC = p1VoteQC(t, setup, p1TestIdentity, c.q, types.Hash{byte(c.q)})
+		if err := n.e.processTimeout(m); err != nil {
+			t.Fatal(err)
+		}
+		if k := n.e.futureTimeouts[m.Sender]; k == nil || k.HighQC.View != c.kept {
+			t.Fatalf("after the copy with high QC %d: kept %+v, want high QC %d", c.q, k, c.kept)
+		}
+	}
+}
+
+// A second copy whose high QC is not valid changes nothing, and one whose view
+// entry cannot be written is tried again.
+func TestSecondCopyIsTakenOnlyWhole(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	n := newRepeatNode(t, setup, 0, "n")
+	j := &switchJournal{}
+	n.e.SetVoteJournal(j)
+	n.e.mu.Lock()
+	defer n.e.mu.Unlock()
+	copyWith := func(q ViewNumber) *TimeoutMessage {
+		m := signedTimeout(n.e, setup, repeatView, 1, 1)
+		m.HighQC = p1VoteQC(t, setup, p1TestIdentity, q, types.Hash{byte(q)})
+		return m
+	}
+	if err := n.e.processTimeout(copyWith(repeatView - 3)); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func(what string) {
+		t.Helper()
+		if lock, q := n.e.roundState.LockedQC().View, n.e.timeoutCollector.highQCView(1); lock != repeatView-3 || q != repeatView-3 {
+			t.Fatalf("%s: lock %d, collected high QC %d, want both %d", what, lock, q, repeatView-3)
+		}
+	}
+	bad := copyWith(repeatView - 1)
+	bad.HighQC.BlockHash = types.Hash{0xbd}
+	if err := n.e.processTimeout(bad); err == nil {
+		t.Fatal("a false high QC was taken")
+	}
+	unchanged("false high QC")
+	j.fail = true
+	if err := n.e.processTimeout(copyWith(repeatView + 1)); err == nil {
+		t.Fatal("the view was entered without a record")
+	}
+	unchanged("record not written")
+	j.fail = false
+	if err := n.e.processTimeout(copyWith(repeatView + 1)); err != nil {
+		t.Fatal(err)
+	}
+	if v := n.e.roundState.CurrentView(); v <= repeatView+1 {
+		t.Fatalf("the copy was not tried again: view %d", v)
+	}
+}
+
+// A copy that a direct road brought first does not keep gossip from passing
+// the message on, once per certificate and within the limit.
+func TestDirectCopyFirstThenGossip(t *testing.T) {
+	for _, typ := range []ConsensusMsgType{MsgProposal, MsgNewView, MsgTimeout} {
+		p, now := newPassedMessages(), time.Now()
+		for own := ViewNumber(4); own <= 7; own++ {
+			p.note(passedName(typ, 20, 1, own, 0), 3, false, now)
+		}
+		n := passedName(typ, 20, 1, 7, 0)
+		if p.known(n, 3, now) || !p.note(n, 3, true, now).forward {
+			t.Errorf("type %d: the gossip copy is not passed on", typ)
+		}
+		if !p.known(n, 3, now) {
+			t.Errorf("type %d: the gossip copy is passed on twice", typ)
+		}
+	}
+}
+
+// Five Timeouts of seven members: the TC carries the highest high QC given for
+// any of them.
+func TestTimeoutCertificateCarriesTheHighestCopy(t *testing.T) {
+	setup := newTestSetup(t, 7)
+	n := newRepeatNode(t, setup, 0, "n")
+	timeout := func(signer int, q ViewNumber) *TimeoutMessage {
+		m := signedTimeout(n.e, setup, repeatView, signer, signer)
+		m.HighQC = p1QC(t, setup.keys, setup.vs, q, types.Hash{byte(q)}, H2V4VoteSigningMessage(p1TestIdentity, q, types.Hash{byte(q)}), 0, 1, 2, 3, 4)
+		return m
+	}
+	n.e.mu.Lock()
+	defer n.e.mu.Unlock()
+	collect := func(signer int, q ViewNumber) {
+		if err := n.e.processTimeout(timeout(signer, q)); err != nil {
+			t.Fatalf("signer %d, high QC %d: %v", signer, q, err)
+		}
+	}
+	const old, high = repeatView - 4, repeatView - 1
+	collect(1, old)
+	collect(1, high)
+	collector := n.e.timeoutCollector
+	for _, signer := range []int{2, 3, 4, 5} {
+		m := timeout(signer, old)
+		sig, err := bls.SignatureFromBytes(m.Signature)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := collector.addVerifiedTimeoutBytes(m.Sender, sig, m.Signature, m.HighQC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tc, err := collector.BuildTCWithMessagesStrict(n.e.validatorSet(), n.e.timeoutSigningMessage(repeatView), n.e.verifyQCAnyDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tc.HighQC.View != high {
+		t.Errorf("the TC's high QC is at view %d, want %d", tc.HighQC.View, high)
 	}
 }

@@ -268,6 +268,21 @@ func (tc *TimeoutCollector) HasSignature(validatorIndex ValidatorIndex, sigBytes
 	return ok && entry.sigBytes != nil && bytes.Equal(entry.sigBytes, sigBytes)
 }
 
+// highQCView is the view of the high QC collected with validatorIndex's
+// timeout, 0 if there is none.
+func (tc *TimeoutCollector) highQCView(validatorIndex ValidatorIndex) ViewNumber {
+	return tc.timeouts[validatorIndex].highQC.View
+}
+
+// raiseHighQC replaces the high QC of a collected timeout by a higher one that
+// the caller verified. The timeout is still counted once.
+func (tc *TimeoutCollector) raiseHighQC(validatorIndex ValidatorIndex, highQC QuorumCertificate) {
+	if entry, ok := tc.timeouts[validatorIndex]; ok && highQC.View > entry.highQC.View {
+		entry.highQC = highQC
+		tc.timeouts[validatorIndex] = entry
+	}
+}
+
 // verifyPending verifies every not-yet-verified timeout with one batched
 // pairing check (all timeouts of a view sign the same preimage, E10). If the
 // batch fails it is bisected until the invalid signatures are isolated;

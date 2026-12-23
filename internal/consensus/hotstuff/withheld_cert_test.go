@@ -387,3 +387,53 @@ func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
 		t.Fatalf("member 2 in view %d, want %d", got, v.Enters)
 	}
 }
+
+// The answer to a Timeout for a view this member has left hangs on its view,
+// sender and signature, not on its certificate. With a certificate that leads
+// past the view there is no answer, and then this member can show one.
+func TestLateTimeoutAnswerForAnyCertificate(t *testing.T) {
+	const asked = ViewNumber(26)
+	for _, high := range []ViewNumber{0, 24, 25, asked} {
+		setup := newTestSetup(t, 7)
+		e, out := newP1Engine(t, setup, 1)
+		e.mu.Lock()
+		e.leaderTenure = 8
+		e.mu.Unlock()
+		e.SetRotateOnTimeout(true, 0)
+		e.SetVoteJournal(&dbVoteJournal{db: memdb.NewTestDB(t)})
+		cert := func(view ViewNumber) QuorumCertificate {
+			block := types.Hash{0x52, byte(view)}
+			return p1QC(t, setup.keys, setup.vs, view, block, H2V4VoteSigningMessage(p1TestIdentity, view, block), 0, 1, 2, 3, 4)
+		}
+		lock := cert(asked - 1)
+		if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: lock.View, QC: &lock}); err != nil {
+			t.Fatal(err)
+		}
+		for _, i := range []int{0, 5, 6} {
+			if err := am38Deliver(t, e, am38Timeout(setup, e, asked+1, i, GenesisQC())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := e.CurrentView(); got != asked+1 {
+			t.Fatalf("in view %d, want %d", got, asked+1)
+		}
+		qc := GenesisQC()
+		if high > 0 {
+			qc = cert(high)
+		}
+		drainOutputs(out)
+		_ = am38Deliver(t, e, am38Timeout(setup, e, asked, 2, qc))
+		answers := 0
+		for _, o := range drainOutputs(out) {
+			if o.Message != nil && o.Message.Type == MsgTimeout && o.Message.Payload.(*TimeoutMessage).View == asked {
+				answers++
+			}
+		}
+		e.mu.Lock()
+		_, canShow := pickViewCert(e.enterRuleLocked(), e.heldViewReportCertsLocked(false), asked)
+		e.mu.Unlock()
+		if wantShow := high >= asked; canShow != wantShow || (answers == 1) == wantShow || answers > 1 {
+			t.Errorf("high QC %d: %d answers, a certificate to show: %v", high, answers, canShow)
+		}
+	}
+}

@@ -53,15 +53,15 @@ func TestPassedMessages(t *testing.T) {
 	}
 	note("third hash", third, true, false, false)
 
-	// Each copy on a higher certificate goes to the engine and to the peers,
-	// three in all; a lower one, or one below the lock, is known.
+	// Each copy on a higher certificate goes to the engine, the first three to
+	// the peers too; a lower one, or one below the lock, is known.
 	for _, typ := range []ConsensusMsgType{MsgNewView, MsgTimeout} {
 		for i, first := range []bool{true, true, true, false} {
 			n := passedName(typ, 9, 0, ViewNumber(3+i), 0)
-			if p.known(n, 0, now) == first {
-				t.Errorf("%v: copy %d known %v", typ, i, !first)
+			if p.known(n, 0, now) {
+				t.Errorf("%v: rising copy %d is known", typ, i)
 			}
-			note("rising copy", n, true, first, first)
+			note("rising copy", n, true, true, first)
 		}
 		if !p.known(passedName(typ, 9, 0, 3, 0), 0, now) {
 			t.Errorf("%v: a lower certificate is nothing new", typ)

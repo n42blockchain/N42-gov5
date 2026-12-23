@@ -239,13 +239,29 @@ func (e *ConsensusEngine) processTimeoutWith(timeout *TimeoutMessage, own bool) 
 	}
 
 	// A byte-identical repeat (re-broadcast, or a relayed copy) of a
-	// timeout already collected needs no crypto at all.
+	// timeout already collected needs no crypto at all, unless its high QC is
+	// higher than the collected one: that counts for the TC and the lock.
+	vs := e.validatorSet()
 	if e.timeoutCollector != nil && e.timeoutCollector.HasSignature(timeout.Sender, timeout.Signature) {
+		if own || timeout.HighQC.View <= e.timeoutCollector.highQCView(timeout.Sender) {
+			return nil
+		}
+		if !e.verifyTimeoutSignature(vs, timeout) {
+			return &InvalidSignatureError{View: view, ValidatorIndex: timeout.Sender}
+		}
+		if err := e.verifyEmbeddedQC(&timeout.HighQC); err != nil {
+			return err
+		}
+		// As for a first copy, the QC is adopted before it is collected: if
+		// the view entry cannot be written, the next copy is tried again.
+		if moved, err := e.adoptTimeoutHighQC(timeout); err != nil || moved {
+			return err
+		}
+		e.timeoutCollector.raiseHighQC(timeout.Sender, timeout.HighQC.Clone())
 		return nil
 	}
 
 	// Current-view timeout processing.
-	vs := e.validatorSet()
 	if _, err := vs.GetPublicKey(timeout.Sender); err != nil {
 		return err
 	}
@@ -626,7 +642,8 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	if e.futureTimeouts == nil {
 		e.futureTimeouts = make(map[ValidatorIndex]*TimeoutMessage)
 	}
-	if previous := e.futureTimeouts[timeout.Sender]; previous == nil || timeout.View > previous.View {
+	if previous := e.futureTimeouts[timeout.Sender]; previous == nil || timeout.View > previous.View ||
+		timeout.View == previous.View && timeout.HighQC.View > previous.HighQC.View {
 		e.futureTimeouts[timeout.Sender] = &TimeoutMessage{
 			View:      timeout.View,
 			HighQC:    timeout.HighQC.Clone(),
