@@ -277,8 +277,12 @@ Each member goes through the steps below, inside the window.
    HotStuff state or logs. A plain in-place restart of an intact datadir needs
    no floor; the floor is only for a start from a bundle or a copied datadir. A floor below VAT(q+1) is refused
    (internal/consensus/hotstuff/cp1_floor.go:80-87). A key with no journal and
-   no floor abstains (timeouts only) until given one
-   (hotstuff/vote_floor.go:17-31). Never reuse a key that signed on another
+   no floor abstains. The pin still signs timeouts then. Main signs nothing at
+   all until it is given a floor, or until it has collected one from view
+   reports and holds a commit of a view above it, with the block
+   (hotstuff/abstain.go). While it waits it logs "abstaining, waiting for a
+   commit above the collected floor". If so many members abstain that no commit
+   can be made, only operator floors help. Never reuse a key that signed on another
    copy of the datadir. How to read F and q: see "Reading F and q" below.
 5. **Check the start-up log** shows the "HotStuff Profile-1 view timer" line
    with 12000/60000 (section 4), then check the head advances. `eth_blockNumber` on 127.0.0.1 twice, a few
