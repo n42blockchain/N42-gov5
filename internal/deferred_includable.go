@@ -714,7 +714,9 @@ func preBlockAccounts(tx kv.Tx, number uint64, addrs []types.Address) (state.Sta
 		return nil
 	}
 	key := modules.EncodeBlockNumber(number)
-	if blob, err := tx.GetOne(modules.ChangeSetStaged, key); err == nil && blob != nil {
+	if blob, err := tx.GetOne(modules.ChangeSetStaged, key); err != nil {
+		return nil, false, err // the canonical table may lack a block that is staged
+	} else if blob != nil {
 		accounts, _, err := changeset.DecodeStagedBlock(bytes.Clone(blob))
 		if err != nil {
 			return nil, false, fmt.Errorf("block %d staged changeset: %w", number, err)

@@ -197,6 +197,7 @@ func TestDeferredCheckReadErrorIsRetried(t *testing.T) {
 	check("no transaction, block applied", &beginFails{RwDB: good, at: 1})
 	check("no transaction for a worker, block applied", &beginFails{RwDB: good, at: 2})
 	check("failed read of the changeset", &brokenDB{good, modules.AccountChangeSet})
+	check("failed read of the staged changeset", &brokenDB{good, modules.ChangeSetStaged})
 }
 
 // beginFails refuses the read transaction number at. The first one is that of
