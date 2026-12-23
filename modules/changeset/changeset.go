@@ -181,18 +181,21 @@ func ForRange(db kv.Tx, bucket string, from, to uint64, walker func(blockN uint6
 		return err
 	}
 	defer c.Close()
-	return ethdb.Walk(c, modules.EncodeBlockNumber(from), 0, func(k, v []byte) (bool, error) {
-		blockN, k, v, err := FromDBFormat(k, v)
-		if err != nil {
-			return false, err
-		}
-		if blockN >= to {
-			return false, nil
-		}
-		if err = walker(blockN, k, v); err != nil {
-			return false, err
-		}
-		return true, nil
+	return rowsOrRefuse(db, bucket, func(saw *bool) error {
+		return ethdb.Walk(c, modules.EncodeBlockNumber(from), 0, func(k, v []byte) (bool, error) {
+			*saw = true // a row above the range too: the store has this form
+			blockN, k, v, err := FromDBFormat(k, v)
+			if err != nil {
+				return false, err
+			}
+			if blockN >= to {
+				return false, nil
+			}
+			if err = walker(blockN, k, v); err != nil {
+				return false, err
+			}
+			return true, nil
+		})
 	})
 }
 
@@ -203,12 +206,15 @@ func ForEach(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint64
 			return true, walker(blockN, k, v)
 		})
 	}
-	return db.ForEach(bucket, startkey, func(k, v []byte) error {
-		blockN, k, v, err := FromDBFormat(k, v)
-		if err != nil {
-			return err
-		}
-		return walker(blockN, k, v)
+	return rowsOrRefuse(db, bucket, func(saw *bool) error {
+		return db.ForEach(bucket, startkey, func(k, v []byte) error {
+			*saw = true
+			blockN, k, v, err := FromDBFormat(k, v)
+			if err != nil {
+				return err
+			}
+			return walker(blockN, k, v)
+		})
 	})
 }
 
@@ -222,12 +228,15 @@ func ForPrefix(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint
 			return true, walker(blockN, k, v)
 		})
 	}
-	return db.ForPrefix(bucket, startkey, func(k, v []byte) error {
-		blockN, k, v, err := FromDBFormat(k, v)
-		if err != nil {
-			return err
-		}
-		return walker(blockN, k, v)
+	return rowsOrRefuse(db, bucket, func(saw *bool) error {
+		return db.ForPrefix(bucket, startkey, func(k, v []byte) error {
+			*saw = true
+			blockN, k, v, err := FromDBFormat(k, v)
+			if err != nil {
+				return err
+			}
+			return walker(blockN, k, v)
+		})
 	})
 }
 

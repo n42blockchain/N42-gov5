@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 )
@@ -95,6 +96,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	blockN := *blockFlag
 	if blockN == 0 {

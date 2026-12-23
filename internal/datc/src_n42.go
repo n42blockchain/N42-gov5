@@ -166,6 +166,9 @@ func convertN42Changesets(src kv.Tx, outDB kv.RwDB, endBlock uint64) error {
 		return nil
 	}
 
+	if err := changeset.RefusePackedStore(src); err != nil {
+		return err
+	}
 	if err := sweep(modules.AccountChangeSet, pendingA, latestA, &bufA, changeset.DecodeAccounts); err != nil {
 		return err
 	}

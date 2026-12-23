@@ -23,6 +23,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
@@ -350,6 +351,16 @@ func qsSerialProof(cliCtx *cli.Context) error {
 // "key=value" strings.
 func changeSetRows(tx kv.Tx, table string, n uint64) ([]string, error) {
 	var rows []string
+	if table == modules.AccountChangeSet && changeset.Packed() {
+		err := changeset.ForPrefix(tx, table, modules.EncodeBlockNumber(n), func(_ uint64, k, v []byte) error {
+			rows = append(rows, fmt.Sprintf("%x=%x%x", modules.EncodeBlockNumber(n), k, v))
+			return nil
+		})
+		return rows, err
+	}
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return nil, err
+	}
 	err := tx.ForPrefix(table, modules.EncodeBlockNumber(n), func(k, v []byte) error {
 		rows = append(rows, fmt.Sprintf("%x=%x", k, v))
 		return nil

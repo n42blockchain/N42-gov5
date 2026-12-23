@@ -37,6 +37,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rawdb/ancientera"
 )
@@ -284,6 +285,10 @@ func sealOneEra(ctx context.Context, tx kv.Tx, eraDir string, era, span uint64, 
 		return err
 	}
 	defer storcsCur.Close()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		abort()
+		return err
+	}
 	acctcsCur, err := tx.CursorDupSort(modules.AccountChangeSet)
 	if err != nil {
 		abort()

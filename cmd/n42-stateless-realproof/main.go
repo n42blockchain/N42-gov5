@@ -34,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/trie"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -132,6 +133,10 @@ func main() {
 	}
 	defer tx.Rollback()
 
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if *probeCS != 0 {
 		var bk [8]byte
 		binary.BigEndian.PutUint64(bk[:], *probeCS)

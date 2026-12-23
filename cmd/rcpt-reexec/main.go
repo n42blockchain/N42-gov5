@@ -26,6 +26,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
@@ -207,6 +208,9 @@ func main() {
 	dtx, _ := dst.BeginRo(context.Background())
 	defer stx.Rollback()
 	defer dtx.Rollback()
+	if err := changeset.RefusePackedStore(stx); err != nil {
+		panic(err)
+	}
 	scfg := readConfig(stx, "source")
 	pcfg := readConfig(dtx, "target")
 	sh, _ := rawdb.ReadCanonicalHash(stx, *bn)

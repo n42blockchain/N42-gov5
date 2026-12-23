@@ -30,6 +30,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -163,6 +164,10 @@ func (p *Pruner) prune(pruneTo uint64) error {
 
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
+
+	if err := changeset.RefusePacked(); err != nil {
+		return err
+	}
 
 	// Publish the new horizon BEFORE deleting anything: historical state
 	// queries below it are refused from now on instead of silently reading

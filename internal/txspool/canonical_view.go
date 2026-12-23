@@ -172,6 +172,16 @@ func (r *accountReader) close() {
 // value. An empty result means the account does not exist.
 func (r *accountReader) read(addr []byte) ([]byte, error) {
 	for _, n := range r.blocks {
+		if changeset.Packed() {
+			v, ok, err := changeset.FindAccountPacked(r.tx, n, addr)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return v, nil
+			}
+			continue
+		}
 		v, err := r.cs.SeekBothRange(modules.EncodeBlockNumber(n), addr)
 		if err != nil {
 			return nil, err

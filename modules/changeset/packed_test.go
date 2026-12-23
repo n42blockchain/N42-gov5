@@ -262,3 +262,42 @@ func TestPackedDamageIsAnError(t *testing.T) {
 		}
 	}
 }
+
+// A program that reads single rows must not report a packed store as empty.
+func TestRowReadersRefuseAPackedStore(t *testing.T) {
+	n42Tables(t)
+	db := memdb.NewTestDB(t)
+	restore := SetPackedForTest(true)
+	err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		for n, cs := range packedFixture(t) {
+			if err := writeAccounts(tx, n, cs); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer SetPackedForTest(false)()
+	none := func(uint64, []byte, []byte) error { t.Error("a row"); return nil }
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		for name, err := range map[string]error{
+			"range":  ForRange(tx, modules.AccountChangeSet, 0, 100, none),
+			"each":   ForEach(tx, modules.AccountChangeSet, nil, none),
+			"prefix": ForPrefix(tx, modules.AccountChangeSet, modules.EncodeBlockNumber(1), none),
+			"tool":   RefusePackedStore(tx),
+		} {
+			if !errors.Is(err, ErrPackedForm) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if err := ForEach(tx, modules.StorageChangeSet, nil, none); err != nil {
+			t.Errorf("storage has one form: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

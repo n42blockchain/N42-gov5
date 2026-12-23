@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/n42blockchain/N42/lib/common/length"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -68,6 +69,24 @@ func RefusePacked() error {
 // they did not make: it fails when the store holds packed account changes,
 // whatever the switch says, so they never report a full store as empty.
 func RefusePackedStore(tx kv.Tx) error {
+	if m, ok := tx.(interface{ ExistsBucket(string) (bool, error) }); ok {
+		if exists, err := m.ExistsBucket(modules.AccountChangePacks); err == nil && !exists {
+			// Not in the store, or only not in this program's table list, and
+			// then it cannot look inside.
+			l, ok := tx.(interface{ ListBuckets() ([]string, error) })
+			if !ok {
+				return nil
+			}
+			names, err := l.ListBuckets()
+			if err != nil {
+				return err
+			}
+			if slices.Contains(names, modules.AccountChangePacks) {
+				return fmt.Errorf("%w: %s is in the store but not in this program's table list", ErrPackedForm, modules.AccountChangePacks)
+			}
+			return nil
+		}
+	}
 	has, err := tableHasRows(tx, modules.AccountChangePacks)
 	if err != nil {
 		return err
@@ -76,6 +95,16 @@ func RefusePackedStore(tx kv.Tx) error {
 		return fmt.Errorf("%w: %s has rows and this path reads one row per account", ErrPackedForm, modules.AccountChangePacks)
 	}
 	return nil
+}
+
+// rowsOrRefuse runs a walk over single rows. One that finds nothing fails if
+// the account changes are packed, instead of passing for an empty store.
+func rowsOrRefuse(tx kv.Tx, bucket string, walk func(saw *bool) error) error {
+	saw := bucket != modules.AccountChangeSet
+	if err := walk(&saw); err != nil || saw {
+		return err
+	}
+	return RefusePackedStore(tx)
 }
 
 func tableHasRows(tx kv.Tx, table string) (bool, error) {

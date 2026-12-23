@@ -130,6 +130,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := db.View(c, changeset.CheckPackedForm); err != nil {
+		cancel()
+		return nil, err
+	}
 	var current *block.Block
 
 	if err := db.View(c, func(tx kv.Tx) error {
@@ -4111,7 +4115,11 @@ func realignAppliedToTree(tx kv.RwTx, target uint64, targetHash types.Hash, hist
 // realignAppliedToTree). 0 when both tables are empty.
 func highestChangesetBlock(tx kv.Tx) (uint64, error) {
 	var last uint64
-	for _, table := range []string{modules.AccountChangeSet, modules.StorageChangeSet} {
+	tables := []string{modules.AccountChangeSet, modules.StorageChangeSet}
+	if changeset.Packed() {
+		tables[0] = modules.AccountChangePacks
+	}
+	for _, table := range tables {
 		c, err := tx.Cursor(table)
 		if err != nil {
 			return 0, err

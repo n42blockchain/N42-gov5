@@ -6,6 +6,7 @@ package internal
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -765,6 +766,24 @@ func preBlockAccounts(tx kv.Tx, number uint64, addrs []types.Address) (state.Sta
 			addr := types.BytesToAddress(c.Key)
 			if _, ok := want[addr]; ok {
 				if err := decode(addr, c.Value); err != nil {
+					return nil, false, err
+				}
+			}
+		}
+		return out, true, nil
+	}
+	if changeset.Packed() {
+		n := binary.BigEndian.Uint64(key)
+		if has, err := changeset.HasPacked(tx, n); err != nil || !has {
+			return nil, false, err
+		}
+		for _, addr := range addrs {
+			v, ok, err := changeset.FindAccountPacked(tx, n, addr[:])
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
+				if err := decode(addr, v); err != nil {
 					return nil, false, err
 				}
 			}

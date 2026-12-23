@@ -75,6 +75,11 @@ func main() {
 	}
 	defer tx.Rollback()
 
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1) //nolint:gocritic // read-only transaction
+	}
+
 	// Max committed block (state tip) = last AccountChangeSet key.
 	if cur, e := tx.Cursor(modules.AccountChangeSet); e == nil {
 		if k, _, e2 := cur.Last(); e2 == nil && len(k) >= 8 {

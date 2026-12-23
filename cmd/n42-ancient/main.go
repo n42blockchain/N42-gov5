@@ -34,6 +34,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb/ancientera"
 )
 
@@ -267,6 +268,9 @@ func compareBlock(tx kv.Tx, store *ancientera.Store, n uint64) error {
 		return fmt.Errorf("witness bytes mismatch")
 	}
 	// Account changeset dup values, in order.
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return err
+	}
 	accCur, err := tx.CursorDupSort(modules.AccountChangeSet)
 	if err != nil {
 		return err

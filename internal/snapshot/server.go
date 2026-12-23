@@ -24,6 +24,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
 )
 
@@ -139,6 +140,9 @@ func ReadAccountChangeSets(tx kv.Tx, from, to uint64, limit int) ([]ChangeSetEnt
 		limit = 10000
 	}
 
+	if err := changeset.RefusePacked(); err != nil {
+		return nil, err
+	}
 	c, err := tx.CursorDupSort(modules.AccountChangeSet)
 	if err != nil {
 		return nil, err

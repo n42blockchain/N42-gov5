@@ -82,6 +82,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	// Resolve canonical head: this datadir holds ONLY the head trie, so proofs
 	// can only be generated against the head post-state. Verifying block N

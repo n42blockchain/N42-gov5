@@ -8,6 +8,7 @@ import (
 
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
 )
@@ -39,14 +40,14 @@ func checkPerfFrameLogGroup(config *params.ChainConfig) error {
 	return nil
 }
 
-// checkPerfEntryPack refuses N42_QMDB_ENTRY_PACK in the same places: the
-// snapshot tools do not read the packed form.
+// checkPerfEntryPack refuses N42_QMDB_ENTRY_PACK and N42_CHANGESET_PACK in the
+// same places: the snapshot tools do not read the packed forms.
 func checkPerfEntryPack(config *params.ChainConfig) error {
-	if !qmdb.EntryPackOn() || config == nil {
+	if !qmdb.EntryPackOn() && !changeset.Packed() || config == nil {
 		return nil
 	}
 	if config.IsProfile1() || config.ChainID != nil && config.ChainID.Uint64() == 94 {
-		return fmt.Errorf("%s is set on a Profile-1 genesis or chain id 94: perf-only switch refused", qmdb.EnvEntryPack)
+		return fmt.Errorf("%s or %s is set on a Profile-1 genesis or chain id 94: perf-only switch refused", qmdb.EnvEntryPack, changeset.EnvPack)
 	}
 	return nil
 }
