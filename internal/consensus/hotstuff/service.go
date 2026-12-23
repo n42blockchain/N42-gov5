@@ -431,7 +431,8 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 			return
 		}
 	}
-	s.pendingProduction = &productionRequest{view: view, parent: parentHash}
+	base := s.buildBase(view, parentHash)
+	s.pendingProduction = &productionRequest{view: view, parent: parentHash, base: base}
 	tGate := time.Now()
 	var dBehind, dCommitted, dApplied time.Duration
 	logGates := func(outcome string) {
@@ -465,6 +466,13 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 		return
 	}
 	dBehind = time.Since(tGate)
+	// Behind the gates above: a leader that is behind asks for catch-up and gives
+	// the view up also when its parent is passed.
+	if s.parentPassed(view, parentHash, base) {
+		s.pendingProduction = nil
+		s.lastTrigger = &productionRequest{view: view, parent: parentHash, base: base} // keeps the base
+		return
+	}
 	tC := time.Now()
 	if s.committedParentBlocked(parentHash) {
 		dCommitted = time.Since(tC)
@@ -489,9 +497,64 @@ func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash)
 	logGates("trigger")
 	s.pendingProduction = nil
 	if lt := s.lastTrigger; lt == nil || lt.view != view || lt.parent != parentHash {
-		s.lastTrigger = &productionRequest{view: view, parent: parentHash}
+		s.lastTrigger = &productionRequest{view: view, parent: parentHash, base: base}
 	}
 	s.blockProducer.TriggerBlockProduction(parentHash)
+}
+
+// buildBase is the committed head when a build on parent was first asked for in
+// view.
+func (s *Service) buildBase(view ViewNumber, parent types.Hash) (base rawdb.CommittedBase) {
+	for _, req := range []*productionRequest{s.pendingProduction, s.lastTrigger} {
+		if req.is(view, parent) {
+			return req.base
+		}
+	}
+	if s.db != nil {
+		_ = s.db.View(s.ctx, func(tx kv.Tx) error { base = rawdb.ReadCommittedBase(tx); return nil })
+	}
+	return base
+}
+
+// parentPassed reports whether the committed chain passed parent, so that no
+// build on it is of use, and logs by which block.
+func (s *Service) parentPassed(view ViewNumber, parent types.Hash, base rawdb.CommittedBase) (passed bool) {
+	if parent == (types.Hash{}) || s.db == nil {
+		return false
+	}
+	var by rawdb.PassedBy
+	var byView uint64
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		if by, passed = rawdb.ReadParentPassed(tx, parent, base); passed {
+			if h := rawdb.ReadHeader(tx, by.Hash, by.Number); h != nil {
+				byView, _ = ExtractViewFromExtra(h.Extra)
+			}
+		}
+		return nil
+	})
+	if passed {
+		metricLeaderBuildPassed.Inc()
+		// A parent beside the committed block with parentCertView above
+		// committedView can mean a conflict; below it is the ordinary case.
+		log.Info("hotstuff: no leader build, a committed block passed its parent", "view", uint64(view), "parent", parent,
+			"parentCertView", uint64(s.lockViewOf(parent)),
+			"committedHeight", by.Number, "committedBlock", by.Hash, "committedView", byView)
+	}
+	return passed
+}
+
+// lockViewOf is the view of the lock's certificate if the lock names block, else 0.
+func (s *Service) lockViewOf(block types.Hash) ViewNumber {
+	ce := s.consensusEngine()
+	if ce == nil {
+		return 0
+	}
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	if qc := ce.roundState.LockedQC(); qc.BlockHash == block {
+		return qc.View
+	}
+	return 0
 }
 
 // leaderBuildRetryBackoff spaces the re-runs of a leader build lost to a
@@ -590,6 +653,7 @@ func (s *Service) consensusEngine() *ConsensusEngine {
 type productionRequest struct {
 	view    ViewNumber
 	parent  types.Hash
+	base    rawdb.CommittedBase
 	retries int // lost-build rebuilds for this trigger (lastTrigger only)
 }
 
