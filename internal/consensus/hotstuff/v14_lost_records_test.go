@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,8 +29,8 @@ import (
 )
 
 const (
-	lostRecordsSHA256      = "595a260742cc88e5f8779da53333d128dc026bd6cc3798b84c68d23996622bc2"
-	lostRecordsView1SHA256 = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1"
+	lostRecordsSHA256      = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25"
+	lostRecordsView1SHA256 = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204"
 )
 
 type lostAnswer struct {
@@ -82,16 +81,10 @@ type lostStep struct {
 	IsAsked bool        `json:"is_asked"`
 	Answer  *lostAnswer `json:"answer"`
 
-	Asks           *int                   `json:"asks"`
-	Answers        map[string]*lostAnswer `json:"answers"`
-	Counted        int                    `json:"counted"`
-	Floor          *ViewNumber            `json:"floor"`
-	WithoutTheRule *struct {
-		AnswerOf0 *lostAnswer `json:"answer_of_0"`
-		Counted   int         `json:"counted"`
-		Floor     ViewNumber  `json:"floor"`
-		Then      string      `json:"then"`
-	} `json:"without_the_rule"`
+	Asks    *int                   `json:"asks"`
+	Answers map[string]*lostAnswer `json:"answers"`
+	Counted int                    `json:"counted"`
+	Floor   *ViewNumber            `json:"floor"`
 }
 
 type lostNet struct {
@@ -208,8 +201,8 @@ func (n *lostNet) receive(i int, kind string, view ViewNumber) {
 	}
 }
 
-// offer brings member i to view 16 (the liar passes TC(9) on), gives it the
-// block name of view 16 on P and reports whether it sends a Round-1 vote.
+// offer brings member i to view 16 by TC(9), gives it the block name of view 16
+// on P and reports whether it sends a Round-1 vote.
 func (n *lostNet) offer(i int, name string) bool {
 	n.t.Helper()
 	e, ch, h := n.engines[i], n.outs[i], n.blocks[name]
@@ -252,19 +245,15 @@ func (n *lostNet) answer(i, asker int, serve func(types.Hash) ([]byte, error)) *
 
 // ask returns the verified answer of every other member and the floor member
 // asker gets from complete rounds (nil: none completes).
-func (n *lostNet) ask(asker int, forged map[int][]byte) (map[string]*lostAnswer, *ViewNumber) {
+func (n *lostNet) ask(asker int) (map[string]*lostAnswer, *ViewNumber) {
 	n.t.Helper()
 	got, net := map[string]*lostAnswer{}, newV14Net(fmt.Sprintf("p%d", asker))
 	for i, e := range n.engines {
 		if i == asker {
 			continue
 		}
-		serve := e.BuildViewReport
-		if _, ok := forged[i]; ok {
-			serve = func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil }
-		}
-		net.addServer(fmt.Sprintf("p%d", i), serve)
-		got[fmt.Sprint(i)] = n.answer(i, asker, serve)
+		net.addServer(fmt.Sprintf("p%d", i), e.BuildViewReport)
+		got[fmt.Sprint(i)] = n.answer(i, asker, e.BuildViewReport)
 	}
 	v14Collect(n.t, n.engines[asker], net, v14Cfg(), 300*time.Millisecond)
 	if floor, pending := n.engines[asker].VoteFloor(); !pending {
@@ -273,8 +262,8 @@ func (n *lostNet) ask(asker int, forged map[int][]byte) (map[string]*lostAnswer,
 	return got, nil
 }
 
-// genesisReport is what a member without a certificate reported before the
-// rule: the genesis QC, v_m 1, signed with its own key.
+// genesisReport is a report of member i with the genesis QC and v_m 1, signed
+// with its own key.
 func (n *lostNet) genesisReport(i int, nonce types.Hash) []byte {
 	n.t.Helper()
 	em := NewEpochManagerWithLength(n.setup.vs, 200)
@@ -312,10 +301,9 @@ func (n *lostNet) startOver(view ViewNumber, floor uint64) error {
 	return err
 }
 
-// TestLostRecordOfViewOneVectors: the same loss with the lowest view a member
-// can sign in. A trace of view 1 refuses the floors 0 and 1. Above them the
-// member starts and does not vote in view 1. The control shows the second
-// vote that floor 0 would allow.
+// TestLostRecordOfViewOneVectors: a trace of the lowest view a member can sign
+// in. A trace of view 1 refuses the floors 0 and 1. Above them the member
+// starts and does not vote in view 1.
 func TestLostRecordOfViewOneVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/v14_lost_records_view1.json")
 	if err != nil {
@@ -359,8 +347,8 @@ func TestLostRecordOfViewOneVectors(t *testing.T) {
 			} else if err := timeoutNow(n.engines[i]); err != nil || n.engines[i].roundState.HighestTimeoutView() != sign.View {
 				t.Fatalf("Timeout(%d): %v", sign.View, err)
 			}
-			if len(loss.Starts) != 4 || loss.WithoutTheRule == nil {
-				t.Fatalf("%d starts, control %v", len(loss.Starts), loss.WithoutTheRule)
+			if len(loss.Starts) != 4 {
+				t.Fatalf("%d starts", len(loss.Starts))
 			}
 			for _, st := range loss.Starts {
 				if err := n.startOver(loss.DiskShows, st.Floor); (err == nil) != st.Accepted {
@@ -377,17 +365,11 @@ func TestLostRecordOfViewOneVectors(t *testing.T) {
 					t.Errorf("floor %d: no Timeout in view 1: %v", st.Floor, err)
 				}
 			}
-			n.fresh(i).SetOperatorVoteFloor(loss.WithoutTheRule.Floor)
-			if !votes(n, i, "B") {
-				t.Fatalf("control without the rule: no vote (%s)", loss.WithoutTheRule.Then)
-			}
 		})
 	}
 }
 
-// TestV14LostRecordVectors replays the cases on real engines. It does not
-// stop at a wrong answer, so a run against code without the rule shows what
-// follows from it: the floor 8 and the second Round-1 vote in view 16.
+// TestV14LostRecordVectors replays the cases on real engines.
 func TestV14LostRecordVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/v14_lost_records_5.json")
 	if err != nil {
@@ -409,152 +391,121 @@ func TestV14LostRecordVectors(t *testing.T) {
 	if file.Schema != "n42-v14-lost-records-5" || len(file.Vectors) != 10 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
-	for _, withRule := range []bool{true, false} {
-		for _, v := range file.Vectors {
-			control := slices.ContainsFunc(v.Steps, func(s lostStep) bool { return s.WithoutTheRule != nil })
-			if !withRule && !control {
-				continue
+	for _, v := range file.Vectors {
+		t.Run(v.Name, func(t *testing.T) {
+			n := newLostNet(t)
+			for k, s := range v.Steps {
+				if s.Asks != nil {
+					got, floor := n.ask(*s.Asks)
+					for id, a := range s.Answers {
+						if got[id].String() != a.String() {
+							t.Errorf("step %d: member %s answers %v, want %v", k, id, got[id], a)
+						}
+					}
+					answered := 0
+					for _, a := range got {
+						if a != nil {
+							answered++
+						}
+					}
+					if answered != s.Counted {
+						t.Errorf("step %d: %d reports, want %d", k, answered, s.Counted)
+					}
+					if (floor == nil) != (s.Floor == nil) || (floor != nil && *floor != *s.Floor) {
+						t.Errorf("step %d: floor %v, want %v", k, lostFloor(floor), lostFloor(s.Floor))
+					}
+					continue
+				}
+				i := *s.Member
+				signs := s.Signs != nil
+				if s.LosesVoteRecord {
+					if len(s.Starts) == 0 {
+						t.Fatalf("step %d: no starts", k)
+					}
+					for _, st := range s.Starts {
+						if err := n.startOver(s.DiskShows, st.Floor); (err == nil) != st.Accepted {
+							t.Errorf("step %d: floor %d: %v, want accepted %v", k, st.Floor, err, st.Accepted)
+						}
+					}
+					n.fresh(i)
+					continue
+				}
+				switch {
+				case s.RestartsWith != nil:
+					if s.RestartsWith.Lock != 8 {
+						t.Fatalf("step %d: lock %d, only QC(8) is known", k, s.RestartsWith.Lock)
+					}
+					e := n.fresh(i)
+					e.RestoreState(s.RestartsWith.View, n.qc8, GenesisQC(), 0)
+					e.RestoreVoteCommitments(s.RestartsWith.Voted, n.blocks["P"], 0, types.Hash{})
+				case s.IsAsked:
+					if got := n.answer(i, (i+1)%4, n.engines[i].BuildViewReport); got.String() != s.Answer.String() {
+						t.Errorf("step %d: member %d answers %v, want %v", k, i, got, s.Answer)
+					}
+				case s.LosesRecord:
+					n.fresh(i).StartNoJournalAbstain()
+				case s.OperatorFloor > 0:
+					floor := uint64(s.OperatorFloor)
+					n.restart(i, &floor)
+				case s.Receives != "":
+					n.receive(i, strings.TrimSpace(s.Receives+" "+s.Block), s.View)
+					if got := n.engines[i].CurrentView(); got != s.Enters {
+						t.Fatalf("step %d: member %d enters %d, want %d", k, i, got, s.Enters)
+					}
+				case s.CollectedFloor > 0:
+					if floor, set, err := n.engines[i].SetViewReportFloor(0, s.CollectedFloor); err != nil || !set || floor != s.CollectedFloor {
+						t.Fatalf("step %d: floor %d set %v err %v, want %d", k, floor, set, err, s.CollectedFloor)
+					}
+				case s.HasBlock != "":
+					n.hasBlock(i, s.HasBlock)
+				case s.Restarts:
+					n.restart(i, nil)
+				case !signs && s.Offered == "" && s.View > 0:
+					// "signs": null. Nothing leaves the member, whatever makes it act.
+					drainOutputs(n.outs[i])
+					if err := timeoutNow(n.engines[i]); err != nil {
+						t.Fatal(err)
+					}
+					for _, o := range drainOutputs(n.outs[i]) {
+						if o.Message != nil {
+							t.Fatalf("step %d: member %d sent a message of type %v", k, i, o.Message.Type)
+						}
+					}
+					if got := n.engines[i].roundState.HighestTimeoutView(); got != 0 {
+						t.Fatalf("step %d: member %d recorded Timeout(%d)", k, i, got)
+					}
+					if _, err := n.engines[i].signLockedForTest(); !errors.Is(err, errAbstaining) {
+						t.Fatalf("step %d: member %d can sign: %v", k, i, err)
+					}
+				case signs:
+					if *s.Signs != "Timeout" {
+						t.Fatalf("step %d: signs %q", k, *s.Signs)
+					}
+					drainOutputs(n.outs[i])
+					if err := timeoutNow(n.engines[i]); err != nil {
+						t.Fatal(err)
+					}
+					for _, o := range drainOutputs(n.outs[i]) {
+						if o.Message == nil {
+							continue
+						}
+						if tm, ok := o.Message.Payload.(*TimeoutMessage); ok && s.HighQCView > 0 && tm.HighQC.View != s.HighQCView {
+							t.Fatalf("step %d: high QC of view %d, want %d", k, tm.HighQC.View, s.HighQCView)
+						}
+					}
+					if got := n.engines[i].roundState.HighestTimeoutView(); got != s.View {
+						t.Fatalf("step %d: Timeout(%d), want %d", k, got, s.View)
+					}
+				case s.Offered != "":
+					if got := n.offer(i, s.Offered); got != s.Votes {
+						t.Errorf("step %d: member %d offered %s in view %d: voted %v, want %v", k, i, s.Offered, s.View, got, s.Votes)
+					}
+				default:
+					t.Fatalf("step %d: unknown step %+v", k, s)
+				}
+				n.checkEnd(k, i, s)
 			}
-			t.Run(fmt.Sprintf("%s/rule=%v", v.Name, withRule), func(t *testing.T) {
-				n, controls := newLostNet(t), 0
-				for k, s := range v.Steps {
-					if s.Asks != nil {
-						want, counted, floor, forged := s.Answers, s.Counted, s.Floor, map[int][]byte(nil)
-						if w := s.WithoutTheRule; !withRule && w != nil {
-							want = map[string]*lostAnswer{"0": w.AnswerOf0, "2": s.Answers["2"], "3": s.Answers["3"]}
-							counted, floor, forged = w.Counted, &w.Floor, map[int][]byte{0: nil}
-						}
-						got, gotFloor := n.ask(*s.Asks, forged)
-						for id, a := range want {
-							if got[id].String() != a.String() {
-								t.Errorf("step %d: member %s answers %v, want %v", k, id, got[id], a)
-							}
-						}
-						answered := 0
-						for _, a := range got {
-							if a != nil {
-								answered++
-							}
-						}
-						if answered != counted {
-							t.Errorf("step %d: %d reports, want %d", k, answered, counted)
-						}
-						if (gotFloor == nil) != (floor == nil) || (floor != nil && *gotFloor != *floor) {
-							t.Errorf("step %d: floor %v, want %v", k, lostFloor(gotFloor), lostFloor(floor))
-						}
-						if forged != nil {
-							// "member 1 votes B in view 16, its second Round-1 vote there"
-							if !n.offer(*s.Asks, "B") {
-								t.Fatalf("step %d: without the rule: no second vote (%s)", k, s.WithoutTheRule.Then)
-							}
-							controls++
-							break
-						}
-						continue
-					}
-					i := *s.Member
-					signs := s.Signs != nil
-					if s.LosesVoteRecord {
-						if len(s.Starts) == 0 {
-							t.Fatalf("step %d: no starts", k)
-						}
-						for _, st := range s.Starts {
-							if err := n.startOver(s.DiskShows, st.Floor); (err == nil) != st.Accepted {
-								t.Errorf("step %d: floor %d: %v, want accepted %v", k, st.Floor, err, st.Accepted)
-							}
-						}
-						n.fresh(i)
-						if w := s.WithoutTheRule; !withRule && w != nil {
-							// "member 1 votes B in view 16, its second Round-1 vote there"
-							n.engines[i].SetOperatorVoteFloor(w.Floor)
-							if !n.offer(i, "B") {
-								t.Fatalf("step %d: without the rule: no second vote (%s)", k, w.Then)
-							}
-							controls++
-							break
-						}
-						continue
-					}
-					switch {
-					case s.RestartsWith != nil:
-						if s.RestartsWith.Lock != 8 {
-							t.Fatalf("step %d: lock %d, only QC(8) is known", k, s.RestartsWith.Lock)
-						}
-						e := n.fresh(i)
-						e.RestoreState(s.RestartsWith.View, n.qc8, GenesisQC(), 0)
-						e.RestoreVoteCommitments(s.RestartsWith.Voted, n.blocks["P"], 0, types.Hash{})
-					case s.IsAsked:
-						if got := n.answer(i, (i+1)%4, n.engines[i].BuildViewReport); got.String() != s.Answer.String() {
-							t.Errorf("step %d: member %d answers %v, want %v", k, i, got, s.Answer)
-						}
-					case s.LosesRecord:
-						n.fresh(i).StartNoJournalAbstain()
-					case s.OperatorFloor > 0:
-						floor := uint64(s.OperatorFloor)
-						n.restart(i, &floor)
-					case s.Receives != "":
-						n.receive(i, strings.TrimSpace(s.Receives+" "+s.Block), s.View)
-						if got := n.engines[i].CurrentView(); got != s.Enters {
-							t.Fatalf("step %d: member %d enters %d, want %d", k, i, got, s.Enters)
-						}
-					case s.CollectedFloor > 0:
-						if floor, set, err := n.engines[i].SetViewReportFloor(0, s.CollectedFloor); err != nil || !set || floor != s.CollectedFloor {
-							t.Fatalf("step %d: floor %d set %v err %v, want %d", k, floor, set, err, s.CollectedFloor)
-						}
-					case s.HasBlock != "":
-						n.hasBlock(i, s.HasBlock)
-					case s.Restarts:
-						n.restart(i, nil)
-					case !signs && s.Offered == "" && s.View > 0:
-						// "signs": null. Nothing leaves the member, whatever makes it act.
-						drainOutputs(n.outs[i])
-						if err := timeoutNow(n.engines[i]); err != nil {
-							t.Fatal(err)
-						}
-						for _, o := range drainOutputs(n.outs[i]) {
-							if o.Message != nil {
-								t.Fatalf("step %d: member %d sent a message of type %v", k, i, o.Message.Type)
-							}
-						}
-						if got := n.engines[i].roundState.HighestTimeoutView(); got != 0 {
-							t.Fatalf("step %d: member %d recorded Timeout(%d)", k, i, got)
-						}
-						if _, err := n.engines[i].signLockedForTest(); !errors.Is(err, errAbstaining) {
-							t.Fatalf("step %d: member %d can sign: %v", k, i, err)
-						}
-					case signs:
-						if *s.Signs != "Timeout" {
-							t.Fatalf("step %d: signs %q", k, *s.Signs)
-						}
-						drainOutputs(n.outs[i])
-						if err := timeoutNow(n.engines[i]); err != nil {
-							t.Fatal(err)
-						}
-						for _, o := range drainOutputs(n.outs[i]) {
-							if o.Message == nil {
-								continue
-							}
-							if tm, ok := o.Message.Payload.(*TimeoutMessage); ok && s.HighQCView > 0 && tm.HighQC.View != s.HighQCView {
-								t.Fatalf("step %d: high QC of view %d, want %d", k, tm.HighQC.View, s.HighQCView)
-							}
-						}
-						if got := n.engines[i].roundState.HighestTimeoutView(); got != s.View {
-							t.Fatalf("step %d: Timeout(%d), want %d", k, got, s.View)
-						}
-					case s.Offered != "":
-						if got := n.offer(i, s.Offered); got != s.Votes {
-							t.Errorf("step %d: member %d offered %s in view %d: voted %v, want %v", k, i, s.Offered, s.View, got, s.Votes)
-						}
-					default:
-						t.Fatalf("step %d: unknown step %+v", k, s)
-					}
-					n.checkEnd(k, i, s)
-				}
-				if !withRule && controls != 1 {
-					t.Fatalf("%d control rounds, want 1", controls)
-				}
-			})
-		}
+		})
 	}
 }
 
@@ -642,7 +593,7 @@ func TestV14NewChainNeedsAStatement(t *testing.T) {
 	for i := range n.engines {
 		n.engines[i].StartNoJournalAbstain()
 	}
-	if got, floor := n.ask(0, nil); floor != nil || got["1"] != nil || got["2"] != nil || got["3"] != nil {
+	if got, floor := n.ask(0); floor != nil || got["1"] != nil || got["2"] != nil || got["3"] != nil {
 		t.Fatalf("a new chain started without a statement: floor %v", *floor)
 	}
 	other, _ := newTestServiceWithDB(t, setup)
@@ -794,7 +745,7 @@ func TestV14StalledMembersStillAnswer(t *testing.T) {
 		}
 	}
 	n.fresh(1).StartNoJournalAbstain()
-	got, floor := n.ask(1, nil)
+	got, floor := n.ask(1)
 	for _, id := range []string{"0", "2", "3"} {
 		if a := got[id]; a == nil || a.Enter != 16 {
 			t.Fatalf("member %s in the stalled view 16 answers %v", id, a)

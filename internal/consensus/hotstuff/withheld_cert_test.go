@@ -21,7 +21,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const withheldSHA256 = "3d2fc7c17b4738a0697fbe709a5912355e10386b0b6b76bab74e044305635ed1"
+const withheldSHA256 = "e3546f30fe591b50cb0064b3543e5c9705f0f4bec8de10133c3d6e39d0d30ac1"
 
 type whBlock struct {
 	View  ViewNumber `json:"view"`

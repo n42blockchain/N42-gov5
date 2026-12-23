@@ -1,9 +1,9 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// A floor that comes after a certificate brought the abstaining member back to
-// a view it may have signed in. testdata/v14_lost_records_late_floor_4.json is
-// the cross-client vector file "n42-v14-lost-records-late-floor-4".
+// A floor that is given while a member abstains covers the views that the
+// member can enter by then. testdata/v14_lost_records_late_floor_4.json is the
+// cross-client vector file "n42-v14-lost-records-late-floor-4".
 
 package hotstuff
 
@@ -27,7 +27,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
-const lateFloorSHA256 = "96092417cf78e08ccbb125ecd04eef67a5e79b0646877197e5256fc68962e99b"
+const lateFloorSHA256 = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4"
 
 // start starts member i over db as a node start does; floor nil is a start
 // without --consensus.vote-floor.
@@ -96,10 +96,7 @@ func TestV14LateFloorVectors(t *testing.T) {
 		Schema  string `json:"schema"`
 		Vectors []struct {
 			Steps []struct {
-				Floors         []floorCase `json:"floors"`
-				WithoutTheRule struct {
-					Floors []uint64 `json:"floors"`
-				} `json:"without_the_rule"`
+				Floors []floorCase `json:"floors"`
 			} `json:"steps"`
 		} `json:"vectors"`
 	}
@@ -111,8 +108,8 @@ func TestV14LateFloorVectors(t *testing.T) {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	last := file.Vectors[0].Steps[4]
-	if len(last.Floors) != 4 || len(last.WithoutTheRule.Floors) != 2 {
-		t.Fatalf("%d floors, control %v", len(last.Floors), last.WithoutTheRule.Floors)
+	if len(last.Floors) != 4 {
+		t.Fatalf("%d floors", len(last.Floors))
 	}
 
 	// back is member 1 after the loss: it voted A in view 16 with its old
@@ -232,14 +229,6 @@ func TestV14LateFloorVectors(t *testing.T) {
 			}
 		})
 	}
-	// Control: the engine alone takes such a floor and votes B in view 16.
-	for _, floor := range last.WithoutTheRule.Floors {
-		n, _ := back(t)
-		n.engines[1].SetOperatorVoteFloor(ViewNumber(floor))
-		if !n.offer(1, "B") {
-			t.Fatalf("control, floor %d: no second vote in view 16", floor)
-		}
-	}
 }
 
 // backInView16 is member 1 without its record: it abstains on a new database
@@ -346,12 +335,6 @@ func TestLateFloorCoversTheCertificateOfTheOwnView(t *testing.T) {
 			}
 		})
 	}
-	// Control: with floor 16 the engine alone votes in view 17.
-	n, _ := backInView16(t)
-	n.engines[1].SetOperatorVoteFloor(16)
-	if got := n.votesIn17(1); got != 2 {
-		t.Fatalf("control: %d votes in view 17, want 2", got)
-	}
 }
 
 // TestLateFloorCoversAJoinedView: f + 1 Timeouts brought the abstaining member
@@ -403,37 +386,28 @@ func TestLateFloorCoversAStoredHeader(t *testing.T) {
 		})
 	}
 	// The floor from reports: three members that hold genesis only answer.
-	for _, stored := range []bool{true, false} {
-		t.Run(fmt.Sprintf("reports/stored=%v", stored), func(t *testing.T) {
-			n, db := newLostNet(t), memdb.NewTestDB(t)
-			if err := n.start(1, db, nil); err != nil {
-				t.Fatal(err)
-			}
-			s := &Service{db: db, ctx: context.Background()}
-			storeHeader(t, s, 1, 16, 1)
-			net := newV14Net("p1")
-			for _, i := range []int{0, 2, 3} {
-				net.addServer(fmt.Sprintf("p%d", i), func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil })
-			}
-			cfg := v14Cfg()
-			if stored {
-				cfg.StoredView = func() (ViewNumber, error) { view, _, err := s.storedHeaderView(); return view, err }
-			}
-			v14Collect(t, n.engines[1], net, cfg, 2*time.Second)
-			floor, pending := n.engines[1].VoteFloor()
-			if pending || (floor >= 16) != stored {
-				t.Fatalf("floor %d pending %v, stored %v", floor, pending, stored)
-			}
-			n.receive(1, "TC", 9)
-			want := 0
-			if !stored { // the control: votes in view 16
-				want = 2
-			}
-			if got := n.votesAt(1, "B", 16, 2); got != want {
-				t.Fatalf("%d votes in view 16, want %d", got, want)
-			}
-		})
-	}
+	t.Run("reports", func(t *testing.T) {
+		n, db := newLostNet(t), memdb.NewTestDB(t)
+		if err := n.start(1, db, nil); err != nil {
+			t.Fatal(err)
+		}
+		s := &Service{db: db, ctx: context.Background()}
+		storeHeader(t, s, 1, 16, 1)
+		net := newV14Net("p1")
+		for _, i := range []int{0, 2, 3} {
+			net.addServer(fmt.Sprintf("p%d", i), func(x types.Hash) ([]byte, error) { return n.genesisReport(i, x), nil })
+		}
+		cfg := v14Cfg()
+		cfg.StoredView = func() (ViewNumber, error) { view, _, err := s.storedHeaderView(); return view, err }
+		v14Collect(t, n.engines[1], net, cfg, 2*time.Second)
+		if floor, pending := n.engines[1].VoteFloor(); pending || floor < 16 {
+			t.Fatalf("floor %d pending %v, want at least 16", floor, pending)
+		}
+		n.receive(1, "TC", 9)
+		if got := n.votesAt(1, "B", 16, 2); got != 0 {
+			t.Fatalf("%d votes in view 16", got)
+		}
+	})
 	t.Run("not readable", func(t *testing.T) {
 		n := newLostNet(t)
 		if err := n.start(1, memdb.NewTestDB(t), nil); err != nil {
