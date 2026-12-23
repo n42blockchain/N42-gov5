@@ -20,7 +20,9 @@ package hotstuff
 
 import (
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // DropUnwoundImports forgets the import marks (importedBlocks, notDurable)
@@ -30,10 +32,25 @@ import (
 // older tree can, and then its state is as gone as any other's. Returns how
 // many marks were dropped. A no-op outside profile 1.
 func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
+	return e.TakeUnwind(hashes, types.Hash{}, types.Hash{})
+}
+
+// TakeUnwind is DropUnwoundImports for an unwind that ended on block base:
+// base is the applied head now, whatever the head was before. It is durable, as
+// every ancestor of a durable block is, and gets its mark back, which may have
+// been evicted while it was not the head. Both in one step: a notice in between
+// would take a reverted block for the head. A zero base is not known.
+func (e *ConsensusEngine) TakeUnwind(hashes []types.Hash, base, baseParent types.Hash) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.profile1() || len(hashes) == 0 {
+	if !e.profile1() || len(hashes) == 0 && base == (types.Hash{}) {
 		return 0
+	}
+	if base != (types.Hash{}) {
+		defer func() { // after the reverted marks are gone
+			e.rememberImported(base, baseParent)
+			e.appliedHead = base
+		}()
 	}
 	e.unwinds++ // durable notices probed before this are refused (import_notice.go)
 	committed := types.Hash{}
@@ -44,6 +61,9 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 	for _, h := range hashes {
 		if h == (types.Hash{}) {
 			continue
+		}
+		if h == e.appliedHead {
+			e.appliedHead = types.Hash{}
 		}
 		if h == committed {
 			log.Warn("hotstuff: the committed block was unwound, it counts again once re-imported", "hash", h)
@@ -74,6 +94,32 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 	return len(drop)
 }
 
+// unwoundTo returns the block the reverted ones stood on, and its parent, from
+// the headers in the store; zero when they do not tell.
+func (s *Service) unwoundTo(hashes []types.Hash) (base, parent types.Hash) {
+	if s.db == nil {
+		return
+	}
+	reverted := make(map[types.Hash]bool, len(hashes))
+	for _, h := range hashes {
+		reverted[h] = true
+	}
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		for _, h := range hashes {
+			hdr, err := rawdb.ReadHeaderByHash(tx, h)
+			if err != nil || hdr == nil || reverted[hdr.ParentHash] {
+				continue
+			}
+			if below, err := rawdb.ReadHeaderByHash(tx, hdr.ParentHash); err == nil && below != nil {
+				base, parent = hdr.ParentHash, below.ParentHash
+			}
+			break
+		}
+		return nil
+	})
+	return base, parent
+}
+
 // NotifyBlocksUnwound is the blockchain's unwind hook: hashes are the applied
 // blocks a branch switch or a realign to the tree reverted, reported after the
 // unwind transaction committed. Profile 1 only (see the file comment). All of
@@ -85,8 +131,9 @@ func (s *Service) NotifyBlocksUnwound(hashes []types.Hash) {
 	if !s.durableCommitVote() || len(hashes) == 0 {
 		return
 	}
+	base, parent := s.unwoundTo(hashes)
 	if ce := s.engine.Engine(); ce != nil {
-		ce.DropUnwoundImports(hashes)
+		ce.TakeUnwind(hashes, base, parent)
 	}
 	s.forgetNotifiedImports(hashes)
 }

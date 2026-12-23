@@ -36,9 +36,9 @@ import (
 // older than the last unwind notice.
 var errUnwoundSinceProbe = errors.New("hotstuff: applied blocks were unwound since the probe")
 
-// appliedProbe reports whether the block's state is applied; checked is false
-// when no probe is available.
-type appliedProbe func(hash types.Hash) (applied, checked bool)
+// appliedProbe reports whether the block's state is applied, and whether the
+// applied marker names it; checked is false when no probe is available.
+type appliedProbe func(hash types.Hash) (applied, head, checked bool)
 
 // UnwindCount is the number of unwind notices this engine has taken
 // (profile 1; 0 elsewhere). Read it before the applied probe whose result
@@ -59,12 +59,12 @@ func (h *HotStuff) deliverDurableImport(ce *ConsensusEngine, probe appliedProbe,
 	}
 	for {
 		ev.Unwinds = ce.UnwindCount()
-		applied, checked := probe(ev.Hash)
+		applied, head, checked := probe(ev.Hash)
 		if checked && !applied {
 			log.Info("hotstuff: durable import notice withheld, the block is not applied any more", "hash", ev.Hash)
 			return false, nil
 		}
-		ev.CheckUnwinds = checked
+		ev.CheckUnwinds, ev.AppliedHead = checked, checked && head
 		if err := ce.ProcessEvent(ev); !errors.Is(err, errUnwoundSinceProbe) {
 			return true, err
 		}
@@ -79,18 +79,22 @@ func (h *HotStuff) setAppliedProbe(p appliedProbe) {
 }
 
 // blockApplied is the Service's appliedProbe.
-func (s *Service) blockApplied(hash types.Hash) (applied, checked bool) {
+func (s *Service) blockApplied(hash types.Hash) (applied, head, checked bool) {
 	applied, checked, _ = s.blockExecutionStatus(hash)
-	return applied, checked
+	if applied {
+		marker, _, ok := s.appliedHeadBlock()
+		head = ok && marker == hash
+	}
+	return applied, head, checked
 }
 
 // ownBlockApplied is the appliedProbe for the leader's own block, which
 // nothing announces a second time. The probe answers a failed read with "not
 // applied", so that answer is asked for again before the notice is given up.
-func (s *Service) ownBlockApplied(hash types.Hash) (applied, checked bool) {
+func (s *Service) ownBlockApplied(hash types.Hash) (applied, head, checked bool) {
 	for try := 0; ; try++ {
-		if applied, checked = s.blockApplied(hash); applied || !checked || try == ownBlockProbes-1 {
-			return applied, checked
+		if applied, head, checked = s.blockApplied(hash); applied || !checked || try == ownBlockProbes-1 {
+			return applied, head, checked
 		}
 		time.Sleep(ownBlockProbePause)
 	}
@@ -115,6 +119,6 @@ func (s *Service) deliverDurableImport(ce *ConsensusEngine, ev ConsensusEvent) (
 		return false
 	}
 	s.forgetNotifiedImports([]types.Hash{ev.Hash})
-	applied, checked := s.blockApplied(ev.Hash)
+	applied, _, checked := s.blockApplied(ev.Hash)
 	return checked && applied
 }
