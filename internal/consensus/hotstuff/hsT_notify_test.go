@@ -12,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/rawdb"
@@ -143,7 +144,7 @@ func TestService_NotifyBlockImported_DeferredRetries(t *testing.T) {
 	hash := hsTWriteHeader(t, s, header)
 
 	s.pendingMu.Lock()
-	s.pendingCommits = map[types.Hash]struct{}{hash: {}}
+	s.pendingCommits = map[types.Hash]*pendingCommit{hash: {}}
 	s.deferredProduce.view = s.engine.Engine().CurrentView()
 	s.deferredProduce.parent = hash
 	s.pendingMu.Unlock()
@@ -217,6 +218,28 @@ func TestService_MaybeCommitFromHeaderQC_CanonicalizesOnValidQC(t *testing.T) {
 
 	if len(producer.committed) != 1 || producer.committed[0] != targetHash {
 		t.Fatalf("expected CommitToCanonical(%s), got %v", targetHash, producer.committed)
+	}
+
+	// One that fails is kept, and one that succeeds is not.
+	producer.err = errNotApplied
+	s.maybeCommitFromHeaderQC(extra)
+	if !pcPending(s, targetHash) {
+		t.Fatal("the failed commit is not kept")
+	}
+	if v := s.pendingCommits[targetHash].view; v != view {
+		t.Fatalf("kept with view %d, want %d", v, view)
+	}
+	producer.err = nil
+	s.maybeCommitFromHeaderQC(extra)
+	if pcPending(s, targetHash) {
+		t.Fatal("the commit is still kept after it succeeded")
+	}
+
+	// One that conflicts halts the node and is not kept.
+	producer.err = &consensus.ConflictingCommitError{Target: targetHash}
+	s.maybeCommitFromHeaderQC(extra)
+	if !s.SafetyHalted() || pcPending(s, targetHash) {
+		t.Fatalf("a conflicting commit: halted %v, kept %v", s.SafetyHalted(), pcPending(s, targetHash))
 	}
 }
 

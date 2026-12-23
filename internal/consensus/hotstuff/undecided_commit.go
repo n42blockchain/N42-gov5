@@ -223,6 +223,7 @@ func (s *Service) watchUndecidedCommit(w *undecidedCommitWatch) {
 			return
 		case now := <-t.C:
 			s.checkUndecidedCommit(w, now)
+			s.retryDuePendingCommits(now)
 		}
 	}
 }

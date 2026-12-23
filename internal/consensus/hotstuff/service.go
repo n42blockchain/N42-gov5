@@ -760,7 +760,8 @@ type Service struct {
 	notifiedEarly map[types.Hash]struct{}
 
 	// pendingCommits are committed blocks whose CommitToCanonical was deferred
-	// because the block hadn't arrived yet. Retried when that block imports —
+	// because the block hadn't arrived yet (pending_commits.go). Retried when
+	// that block or its parent imports, and by a ticker —
 	// without the retry, nodes that missed the commit-time import never mark
 	// the height canonical (observed on-disk: canonical rows missing on 6/7
 	// nodes at the first view-changed height). A set, not one slot: a follower
@@ -768,7 +769,10 @@ type Service struct {
 	// not only the last (n42-rs loop149/loop154 hit exactly that with the
 	// deferred-execution rule, where the vote no longer waits for the body).
 	// Protected by pendingMu.
-	pendingCommits map[types.Hash]struct{}
+	pendingCommits map[types.Hash]*pendingCommit
+	// pendingLookAll: a commit succeeded since the ticker last looked at those
+	// above the applied head. Protected by pendingMu.
+	pendingLookAll bool
 	// deferredProduce remembers a leader view whose gate found the consensus
 	// parent not yet applied locally, so the import that lands it can re-run
 	// the gate instead of the view waiting out its 6 s timeout. Round 31: at
@@ -1191,26 +1195,18 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 		var cErr error
 		if s.blockProducer != nil {
 			tCanon := time.Now()
+			// Kept before the try: a notice that comes meanwhile must find it.
+			s.keepPendingCommit(output.Hash, output.View)
 			if canMerge && hook != nil {
 				cErr = cw.CommitToCanonicalWith(output.Hash, hook.run)
 			} else {
 				cErr = s.blockProducer.CommitToCanonical(output.Hash)
 			}
+			s.pendingCommitTried(output.Hash, cErr)
 			if s.handleCommitConflict(cErr, output.View, output.Hash, "decide") {
 				// Refused and halted; never retried as a pending commit.
-			} else if cErr != nil {
-				log.Debug("hotstuff: commit-to-canonical deferred", "hash", output.Hash, "err", cErr)
-				// Remember it — NotifyBlockImported retries when the block lands.
-				s.pendingMu.Lock()
-				if s.pendingCommits == nil || len(s.pendingCommits) >= maxPendingCommits {
-					s.pendingCommits = make(map[types.Hash]struct{})
-				}
-				s.pendingCommits[output.Hash] = struct{}{}
-				s.pendingMu.Unlock()
-			} else {
-				s.pendingMu.Lock()
-				delete(s.pendingCommits, output.Hash)
-				s.pendingMu.Unlock()
+			} else if cErr == nil {
+				s.dropCoveredCommits()
 				s.engine.Engine().NoteCommittedOnOwnChain(output.Hash)
 				s.recheckCommittedHeadWaits()
 			}
@@ -2806,10 +2802,6 @@ func (s *Service) broadcastBlockData(_ types.Hash) {
 	time.Sleep(50 * time.Millisecond)
 }
 
-// maxPendingCommits bounds the deferred-commit set; a node that far behind
-// catches up through the range import, not through retries.
-const maxPendingCommits = 256
-
 // NotifyBlockRejected implements sync.BlockImportNotifier: a block that
 // failed validation on import withdraws any deferred-execution check
 // evidence, so a re-proposal of the same hash is not voted for on the
@@ -2885,10 +2877,6 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 
 	s.pendingMu.Lock()
 	delete(s.pendingExecutions, hash) // clear if present; no longer used to gate
-	_, retryCommit := s.pendingCommits[hash]
-	if retryCommit {
-		delete(s.pendingCommits, hash)
-	}
 	retryProduce := s.deferredProduce.parent == hash && hash != (types.Hash{})
 	deferredView := s.deferredProduce.view
 	if retryProduce {
@@ -2908,19 +2896,8 @@ func (s *Service) notifyBlockImported(hash types.Hash, txHash types.Hash, canoni
 
 	// A commit that was deferred because this block hadn't arrived: finish it
 	// now, so the canonical marker and head advance on every node, not just the
-	// ones that held the block at commit time. (Not applied-gated: the block
-	// already holds a CommitQC — canonicalizing it needs its body, not its
-	// local execution.)
-	if retryCommit && s.blockProducer != nil {
-		if err := s.blockProducer.CommitToCanonical(hash); s.handleCommitConflict(err, 0, hash, "deferred-commit") {
-			// Refused and halted.
-		} else if err != nil {
-			log.Debug("hotstuff: deferred commit-to-canonical retry failed", "hash", hash, "err", err)
-		} else {
-			log.Info("hotstuff: deferred commit-to-canonical completed", "hash", hash)
-			s.recheckCommittedHeadWaits()
-		}
-	}
+	// ones that held the block at commit time.
+	s.retryPendingCommitsAt(hash, time.Now())
 
 	// Best-effort parent lookup for the engine's extends-check (vote must only
 	// certify a block that extends its proposal's JustifyQC block). Zero when
@@ -3223,11 +3200,13 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 			"qcBlock", qc.BlockHash, "qcView", qc.View, "err", verr)
 		return
 	}
-	if cerr := s.blockProducer.CommitToCanonical(qc.BlockHash); s.handleCommitConflict(cerr, qc.View, qc.BlockHash, "header-qc") {
+	s.keepPendingCommit(qc.BlockHash, qc.View)
+	cerr := s.blockProducer.CommitToCanonical(qc.BlockHash)
+	s.pendingCommitTried(qc.BlockHash, cerr)
+	if s.handleCommitConflict(cerr, qc.View, qc.BlockHash, "header-qc") {
 		// Refused and halted.
-	} else if cerr != nil {
-		log.Debug("hotstuff: header-QC commit-to-canonical deferred", "hash", qc.BlockHash, "err", cerr)
-	} else {
+	} else if cerr == nil {
+		s.dropCoveredCommits()
 		s.recheckCommittedHeadWaits()
 		log.Info("hotstuff: canonical advanced from header-embedded CommitQC",
 			"number", *qcNum, "hash", qc.BlockHash)

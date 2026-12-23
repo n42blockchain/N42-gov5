@@ -326,6 +326,13 @@ func (m *Miner) CommitToCanonical(hash types.Hash) error {
 	return m.CommitToCanonicalWith(hash, nil)
 }
 
+// QMDBEnabled reports whether the chain keeps an applied head
+// (BlockChain.QMDBEnabled).
+func (m *Miner) QMDBEnabled() bool {
+	c, ok := m.worker.chain.(interface{ QMDBEnabled() bool })
+	return ok && c.QMDBEnabled()
+}
+
 // CommitLineage places a block named by a verified CommitQC relative to the
 // committed chain (BlockChain.CommitLineage). Without chain support the
 // answer is "not known".

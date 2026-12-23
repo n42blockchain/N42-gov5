@@ -181,3 +181,12 @@ func TestLeaderBuildsOnCommittedHeadOverUncertifiedAppliedChild(t *testing.T) {
 		})
 	}
 }
+
+// Consensus asks the miner whether the chain keeps an applied head.
+func TestMinerTellsTheStateScheme(t *testing.T) {
+	for want, f := range map[bool]*mnTChainFixture{true: leadNewQMDBFixture(t), false: mnTNewChainFixture(t)} {
+		if got := (&Miner{worker: leadWorker(t, f, &mnTStubTxsPool{})}).QMDBEnabled(); got != want {
+			t.Fatalf("QMDBEnabled %v, want %v", got, want)
+		}
+	}
+}

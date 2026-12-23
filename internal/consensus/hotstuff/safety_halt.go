@@ -81,6 +81,12 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 	return true
 }
 
+// isCommitConflict reports whether err is the chain's refusal of a conflicting commit.
+func isCommitConflict(err error) bool {
+	var ce *consensus.ConflictingCommitError
+	return errors.As(err, &ce)
+}
+
 // SafetyHalted reports whether a conflicting commit halted this node.
 func (s *Service) SafetyHalted() bool { return s.safetyHalted.Load() }
 
