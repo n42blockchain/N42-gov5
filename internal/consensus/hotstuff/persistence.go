@@ -82,6 +82,17 @@ type ConsensusState struct {
 	// trailing fields after HighestTimeoutView.
 	VoteFloor        ViewNumber
 	VoteFloorPending bool
+	// LeastVoteFloor is a floor this member held or collected before it
+	// abstained anew: an operator floor is raised to it. It ends no abstention.
+	// Written only while the floor is pending, as an optional trailing slot
+	// after the undecided commit, u32-length-prefixed (8 bytes). Older decoders
+	// ignore it.
+	LeastVoteFloor ViewNumber
+	// endsAbstention marks, in memory only, the one write that ends an
+	// abstention (tryEndAbstentionLocked): the merge then takes the floor
+	// although the abstaining record is in a later view. The member signed
+	// nothing on the way there.
+	endsAbstention bool
 
 	// EntryTC and EntryJC are the V14-1 durability records (JC amendment,
 	// AM38 item 9): the highest TC this node holds ("entered by TC") and the
@@ -285,7 +296,9 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// the undecided commit follows the marks slot (possibly empty).
 	reserved := state.SealReservedView != 0
 	marks := encodeRestoreMarks(state)
-	writeMarks := marks != nil || undecidedBytes != nil
+	writeLeast := state.VoteFloorPending && state.LeastVoteFloor > 0
+	writeUndecided := undecidedBytes != nil || writeLeast
+	writeMarks := marks != nil || writeUndecided
 	writeSeal := reserved || writeMarks
 	entrySection := tcBytes != nil || jcBytes != nil || qcBytes != nil || writeSeal
 	writeQC := qcBytes != nil || writeSeal
@@ -304,8 +317,11 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 		if writeMarks {
 			size += 4 + len(marks)
 		}
-		if undecidedBytes != nil {
+		if writeUndecided {
 			size += 4 + len(undecidedBytes)
+		}
+		if writeLeast {
+			size += 4 + 8
 		}
 	}
 	buf := make([]byte, size)
@@ -364,10 +380,14 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 			pos += 4
 			pos += copy(buf[pos:], marks)
 		}
-		if undecidedBytes != nil {
+		if writeUndecided {
 			binary.LittleEndian.PutUint32(buf[pos:], uint32(len(undecidedBytes)))
 			pos += 4
-			copy(buf[pos:], undecidedBytes)
+			pos += copy(buf[pos:], undecidedBytes)
+		}
+		if writeLeast {
+			binary.LittleEndian.PutUint32(buf[pos:], 8)
+			binary.LittleEndian.PutUint64(buf[pos+4:], state.LeastVoteFloor)
 		}
 	}
 
@@ -468,6 +488,11 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 		return rec.VoteFloorPending && (merged.VoteFloor == 0 || merged.VoteFloor < max(rec.View, JournalEnter(rec, EnterRule{})))
 	}
 	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || open(state) || open(prev)
+	if state.endsAbstention {
+		merged.VoteFloorPending = false
+	}
+	merged.endsAbstention = false
+	merged.LeastVoteFloor = max(merged.LeastVoteFloor, prev.LeastVoteFloor)
 	if merged.VoteFloorPending {
 		merged.VoteFloor = 0
 	}
@@ -926,13 +951,26 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 						return nil, err
 					}
 					if afterMarks < len(val) {
-						b, _, err := readLenPrefixed(val, afterMarks, "undecided_commit")
+						b, afterUndecided, err := readLenPrefixed(val, afterMarks, "undecided_commit")
 						if err != nil {
 							return nil, err
 						}
 						if len(b) > 0 {
 							if st.UndecidedCommit, err = decodeQC(b); err != nil {
 								return nil, fmt.Errorf("decode undecided_commit: %w", err)
+							}
+						}
+						if afterUndecided < len(val) {
+							least, _, err := readLenPrefixed(val, afterUndecided, "least_vote_floor")
+							if err != nil {
+								return nil, err
+							}
+							switch len(least) {
+							case 0:
+							case 8:
+								st.LeastVoteFloor = binary.LittleEndian.Uint64(least)
+							default:
+								return nil, fmt.Errorf("hotstuff state corrupted: least_vote_floor of %d bytes", len(least))
 							}
 						}
 					}
