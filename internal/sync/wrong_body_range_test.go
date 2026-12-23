@@ -4,6 +4,7 @@
 package sync
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/utils"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/proto/sync_pb"
@@ -112,6 +114,42 @@ func TestHeldWrongBodyIsNotTheNextPeers(t *testing.T) {
 		}
 		if n := net.badResponses(second); n != 0 {
 			t.Errorf("parallel %v: the second peer was counted %d times", parallel, n)
+		}
+	}
+}
+
+// wrongBodyPipeChain ends a pipelined insert at the block of number at, whose
+// body is wrong.
+type wrongBodyPipeChain struct {
+	*pipeTestChain
+	at uint64
+}
+
+func (c *wrongBodyPipeChain) InsertChainCatchUpPipelined(chain []block.IBlock, _ bool, onDurable func(int)) (int, error) {
+	for i, b := range chain {
+		if b.Number64().Uint64() == c.at {
+			return i, internal.ErrWrongBody
+		}
+		onDurable(i)
+	}
+	return len(chain), nil
+}
+
+// A pipelined insert split over several calls names the block that it ended at,
+// and no other block of the range.
+func TestPipelinedInsertNamesTheWrongBody(t *testing.T) {
+	n := &pipeTestNotifier{epochLength: 4}
+	c := &wrongBodyPipeChain{&pipeTestChain{enabled: true, n: n, fallbackAt: -1}, 10}
+	s := newPipeTestService(t, c.pipeTestChain, n)
+	s.cfg.chain = c
+	blocks := pipeTestBlocks(14)
+	_, imported, err := s.insertCatchUpBlocksMode(context.Background(), blocks, false, true)
+	if imported != 9 {
+		t.Fatalf("%d imported, want 9: %v", imported, err)
+	}
+	for i, b := range blocks {
+		if got := sentWrongCopy(err, []block.IBlock{b}); got != (i == 9) {
+			t.Fatalf("block %d named %v: %v", b.Number64().Uint64(), got, err)
 		}
 	}
 }
