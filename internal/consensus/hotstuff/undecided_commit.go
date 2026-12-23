@@ -122,7 +122,7 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 		e.roundState.setLastCommittedQC(qc)
 		e.noteRestartCommitted(qc)
 		log.Warn("hotstuff: the record holds an undecided commit above its committed QC; "+
-			"block votes wait until its block is placed", "view", qc.View, "block", qc.BlockHash)
+			"until its header is here, a vote waits unless its block is shown to extend it or the lock's block", "view", qc.View, "block", qc.BlockHash)
 	}
 	return dropped
 }

@@ -27,6 +27,13 @@ type fakeCommittedChain struct {
 	present   bool
 	atGenesis bool
 	headErr   error
+	reads     int // HeaderInfo calls
+}
+
+func (c *fakeCommittedChain) headerReads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
 }
 
 type fcHeader struct {
@@ -109,6 +116,7 @@ func (c *fakeCommittedChain) AtGenesis() (bool, error) {
 func (c *fakeCommittedChain) HeaderInfo(h types.Hash) (uint64, types.Hash, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.reads++
 	hdr, ok := c.headers[h]
 	return hdr.num, hdr.parent, ok
 }
@@ -281,7 +289,7 @@ func TestCommittedHeadVerdict(t *testing.T) {
 			t.Fatalf("A5 after the marker passed C: %v", got)
 		}
 		e.mu.Lock()
-		rc := e.ch.restartCommitted
+		rc := e.ch.aboveMarker
 		e.mu.Unlock()
 		if rc != (types.Hash{}) {
 			t.Fatalf("restart floor kept after the marker passed it: %x", rc)
@@ -550,7 +558,7 @@ func TestCommittedHeadRestartRecordsVerifiedC(t *testing.T) {
 					t.Fatalf("verifies=%v: start refused: %v", verifies, err)
 				}
 				n.e.mu.Lock()
-				got := n.e.ch.restartCommitted
+				got := n.e.ch.aboveMarker
 				n.e.mu.Unlock()
 				want := types.Hash{}
 				if verifies {

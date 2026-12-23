@@ -150,8 +150,8 @@ func TestUndecidedCommitSurvivesARestart(t *testing.T) {
 	p := &lineageProducer{}
 	s, r := restartedMember(t, setup, st, p)
 	lock, committed := r.LockedQC(), r.LastCommittedQC()
-	if lock.BlockHash != unknown || committed.BlockHash != unknown || r.ch.restartCommitted != unknown {
-		t.Fatalf("restarted with lock %x, committed %x, vote floor block %x", lock.BlockHash[:2], committed.BlockHash[:2], r.ch.restartCommitted[:2])
+	if lock.BlockHash != unknown || committed.BlockHash != unknown || r.ch.aboveMarker != unknown {
+		t.Fatalf("restarted with lock %x, committed %x, vote floor block %x", lock.BlockHash[:2], committed.BlockHash[:2], r.ch.aboveMarker[:2])
 	}
 	var w undecidedCommitWatch
 	s.checkUndecidedCommit(&w, time.Now())
@@ -238,8 +238,8 @@ func TestUndecidedCommitOutlivesAHigherEntryQC(t *testing.T) {
 		t.Fatalf("record: entry %v, undecided %v", st.EntryQC, st.UndecidedCommit)
 	}
 	s, r := restartedMember(t, setup, st, &lineageProducer{})
-	if committed := r.LastCommittedQC(); committed.BlockHash != unknown || r.ch.restartCommitted != unknown {
-		t.Fatalf("restarted with committed %x, vote floor block %x", committed.BlockHash[:2], r.ch.restartCommitted[:2])
+	if committed := r.LastCommittedQC(); committed.BlockHash != unknown || r.ch.aboveMarker != unknown {
+		t.Fatalf("restarted with committed %x, vote floor block %x", committed.BlockHash[:2], r.ch.aboveMarker[:2])
 	}
 
 	// A stale record does not remove it; the decision does.

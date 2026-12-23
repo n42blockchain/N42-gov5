@@ -965,12 +965,16 @@ func (e *ConsensusEngine) processDecide(decide *Decide) error {
 		onEntered: func() error {
 			now := time.Now()
 			e.viewTiming.CommitQCFormed = &now
-			return e.emit(EngineOutput{
+			err := e.emit(EngineOutput{
 				Type: OutputBlockCommitted,
 				View: decide.View,
 				Hash: decide.BlockHash,
 				QC:   &decide.CommitQC,
 			})
+			if err == nil {
+				e.noteCommitted(&decide.CommitQC)
+			}
+			return err
 		}})
 	return err
 }

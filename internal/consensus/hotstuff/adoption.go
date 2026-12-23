@@ -111,6 +111,7 @@ func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
 		log.Info("hotstuff: committing on a CommitQC", "source", source, "view", qc.View,
 			"blockHash", qc.BlockHash, "currentView", e.roundState.CurrentView())
 		e.roundState.setLastCommittedQC(qc)
+		e.noteCommitted(qc)
 	}
 }
 

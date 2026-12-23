@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -95,6 +96,12 @@ func TestSecondRoundLeaderStaysForItsVotes(t *testing.T) {
 		committedOnce(t, a.outs(), h)
 		if s := a.state(); s.View != 22 || s.Committed != 21 {
 			t.Fatalf("state %+v, want view 22, committed 21", s)
+		}
+		a.e.mu.Lock()
+		noted := a.e.ch.aboveMarker
+		a.e.mu.Unlock()
+		if noted != h {
+			t.Fatalf("the vote rule knows %x, want the committed %x", noted, h)
 		}
 	}
 }
@@ -491,5 +498,205 @@ func TestSecondRoundRulesAreProfile1Only(t *testing.T) {
 	e.closeLedView()
 	if n := len(e.closedLedViews); n != 1 || e.closedLedViews[0].open != nil {
 		t.Fatalf("%d closed views, or its votes are still collected", n)
+	}
+}
+
+// A running node's commit holds the votes for blocks not shown to extend it or
+// the lock's block while its header is missing, then counts as the committed head.
+func TestCommitWithoutItsHeaderHoldsOtherVotes(t *testing.T) {
+	g, a1, sibling, higher := p1TestIdentity.GenesisHash, types.Hash{0xA1}, types.Hash{0xB1}, aaHash(20)
+	c20, child, onLock := aaHash(19), types.Hash{0xC1}, types.Hash{0xC2}
+	roads := map[string]func(*aaEnv, QuorumCertificate) error{
+		"decide": func(a *aaEnv, q QuorumCertificate) error {
+			return p1Deliver(a.e, MsgDecide, &Decide{View: q.View, BlockHash: q.BlockHash, CommitQC: q})
+		},
+		"timeout": func(a *aaEnv, q QuorumCertificate) error {
+			return am38Deliver(a.t, a.e, a.timeout(a.e.CurrentView(), a.other(-1), q))
+		},
+	}
+	for name, road := range roads {
+		for _, late := range []bool{true, false} { // the commit of a view left or, by the Decide, of the current one
+			if !late && name != "decide" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/late=%v", name, late), func(t *testing.T) {
+				view := ViewNumber(21)
+				if !late {
+					view = 19
+				}
+				a := aaNew(t, 0, view, 1)
+				chain := newFakeCommittedChain(g)
+				tip := g
+				for i := range 20 {
+					h := types.Hash{0xD0, byte(i)}
+					chain.add(h, tip)
+					tip = h
+				}
+				chain.add(a1, tip)
+				chain.add(sibling, a1)
+				chain.commit(a1)
+				a.e.SetCommittedChain(chain)
+				want := func(when string, v headVerdict, blocks ...types.Hash) {
+					t.Helper()
+					for _, b := range blocks {
+						if got := chVerdict(a.e, b); got != v {
+							t.Fatalf("%s: verdict of %x is %v, want %v", when, b[:3], got, v)
+						}
+					}
+				}
+				want("before the commit", headAllow, sibling)
+				if err := road(a, a.commitQC(19)); err != nil {
+					t.Fatal(err)
+				}
+				if s := a.state(); s.Committed != 19 {
+					t.Fatalf("precondition: committed %d", s.Committed)
+				}
+				a.e.mu.Lock()
+				lock := a.prepareQC(20)
+				a.e.roundState.UpdateLockedQC(&lock)
+				a.e.recordCommittedHeadParent(child, c20)
+				a.e.recordCommittedHeadParent(onLock, higher)
+				a.e.mu.Unlock()
+				want("header missing", headAllow, c20, child, higher, onLock)
+				reads := chain.headerReads()
+				want("header missing", headWait, sibling, a1)
+				if n := chain.headerReads() - reads; n > 5 {
+					t.Fatalf("%d header reads for two verdicts: the walk went below the marker", n)
+				}
+				chain.add(c20, a1)
+				want("header here", headAllow, c20, child)
+				want("header here", headRefuse, sibling)
+				chain.commit(c20)
+				want("marker there", headAllow, child)
+				a.e.mu.Lock()
+				defer a.e.mu.Unlock()
+				if a.e.ch.aboveMarker != (types.Hash{}) {
+					t.Fatal("kept after the marker reached it")
+				}
+			})
+		}
+	}
+	setup := newTestSetup(t, 4)
+	e, _ := newTestEngine(t, setup, 0)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.noteCommitted(&QuorumCertificate{View: 1, BlockHash: a1}); e.ch.aboveMarker != (types.Hash{}) {
+		t.Fatal("off profile 1 a running commit is noted")
+	}
+	// Nor does the lock's block help a restarted one.
+	e.ch.chain = chGenesisChain()
+	e.noteRestartCommitted(&QuorumCertificate{View: 9, BlockHash: c20})
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 10, BlockHash: higher})
+	e.recordCommittedHeadParent(onLock, higher)
+	if v, _, _ := e.checkCommittedHead(onLock); v != headWait {
+		t.Fatalf("off profile 1, header missing: %v, want wait", v)
+	}
+}
+
+// A Decide whose commit went out but whose view change was dropped is known to the
+// vote rule.
+func TestDecideWithADroppedViewChangeIsNoted(t *testing.T) {
+	a := aaNew(t, 0, 21, 1)
+	q := a.commitQC(21)
+	a.e.SetVoteJournal(nil) // it would empty the channel
+	for len(a.j.out) < cap(a.j.out)-1 {
+		a.j.out <- EngineOutput{}
+	}
+	_ = p1Deliver(a.e, MsgDecide, &Decide{View: 21, BlockHash: q.BlockHash, CommitQC: q})
+	outs := drainOutputs(a.j.out)
+	if countOutputs(outs, OutputBlockCommitted, 0) != 1 || countOutputs(outs, OutputViewChanged, 0) != 0 {
+		t.Fatal("precondition: the commit goes out, the view change does not")
+	}
+	a.e.mu.Lock()
+	defer a.e.mu.Unlock()
+	if a.e.ch.aboveMarker != q.BlockHash {
+		t.Fatalf("the vote rule knows %x", a.e.ch.aboveMarker)
+	}
+}
+
+// A commit that waits for its link is not dropped when the marker moves below it,
+// and later only when it is shown to be on the marker's chain.
+func TestWaitingCommitIsDroppedOnlyWhenItsLinkIsShown(t *testing.T) {
+	g := p1TestIdentity.GenesisHash
+	block := func(branch byte, height int) types.Hash { return types.Hash{branch, byte(height), 1} }
+	for _, header := range []bool{true, false} {
+		t.Run(fmt.Sprintf("its header known=%v", header), func(t *testing.T) {
+			a := aaNew(t, 0, 300, 1)
+			chain := newFakeCommittedChain(g)
+			grow := func(from, to int) {
+				for i := from; i <= to; i++ {
+					parent := block(0xA0, i-1)
+					if i == 1 {
+						parent = g
+					}
+					chain.add(block(0xA0, i), parent)
+				}
+			}
+			grow(1, 1)
+			chain.commit(block(0xA0, 1))
+			a.e.SetCommittedChain(chain)
+			x := aaHash(250) // the block at height 200
+			if header {
+				chain.mu.Lock()
+				chain.headers[x] = fcHeader{num: 200, parent: block(0xA0, 199)}
+				chain.mu.Unlock()
+			}
+			q := a.commitQC(250)
+			if err := am38Deliver(t, a.e, a.timeout(300, a.other(-1), q)); err != nil {
+				t.Fatal(err)
+			}
+			grow(2, 3) // a pull that stops at 3
+			chain.commit(block(0xA0, 3))
+			fork := block(0xB0, 4)
+			chain.add(fork, block(0xA0, 3))
+			for range 2 {
+				if v := chVerdict(a.e, fork); v == headAllow {
+					t.Fatal("a fork at 4 gets a vote")
+				}
+			}
+			waiting := func() bool { a.e.mu.Lock(); defer a.e.mu.Unlock(); return a.e.ch.aboveMarker == x }
+			if last, undecided := a.e.UndecidedCommit(); !waiting() || !undecided || last.BlockHash != x {
+				t.Fatalf("the commit no longer waits: rule %v, undecided %v", waiting(), undecided)
+			}
+			// Its chain comes.
+			grow(4, 199)
+			chain.mu.Lock()
+			chain.headers[x] = fcHeader{num: 200, parent: block(0xA0, 199)}
+			chain.mu.Unlock()
+			if v := chVerdict(a.e, fork); v != headRefuse {
+				t.Fatalf("the fork below the commit: %v, want refuse", v)
+			}
+			chain.add(block(0xA0, 201), x)
+			chain.commit(block(0xA0, 201))
+			next := block(0xA0, 202)
+			chain.add(next, block(0xA0, 201))
+			if v := chVerdict(a.e, next); v != headAllow || waiting() {
+				t.Fatalf("on the marker's chain: %v, still waiting %v", v, waiting())
+			}
+		})
+	}
+	// The marker passes its height on another branch.
+	a := aaNew(t, 0, 300, 1)
+	chain := newFakeCommittedChain(g)
+	a.e.SetCommittedChain(chain)
+	x, y, next := aaHash(250), types.Hash{0xC1}, types.Hash{0xC2}
+	for _, b := range []struct{ h, parent types.Hash }{{x, g}, {types.Hash{0xC0}, g}, {y, types.Hash{0xC0}}, {next, y}} {
+		chain.add(b.h, b.parent)
+	}
+	if err := am38Deliver(t, a.e, a.timeout(300, a.other(-1), a.commitQC(250))); err != nil {
+		t.Fatal(err)
+	}
+	chain.commit(y)
+	child := types.Hash{0xC3}
+	chain.add(child, x)
+	for _, b := range []types.Hash{next, child} {
+		if v := chVerdict(a.e, b); v != headWait {
+			t.Fatalf("two committed branches: verdict %v, want wait", v)
+		}
+	}
+	a.e.mu.Lock()
+	defer a.e.mu.Unlock()
+	if a.e.ch.aboveMarker != x || a.e.ch.forked != x {
+		t.Fatal("the commit on the other branch was forgotten or not reported")
 	}
 }

@@ -30,9 +30,13 @@
 //
 // Restart (condition 7): alignCanonicalToAppliedOnStartup may lower the
 // marker to the applied head. C is then the higher of the marker and the
-// committed QC the restart verified (restartCommitted), so a lowered
+// committed QC the restart verified (aboveMarker), so a lowered
 // marker is never taken as the committed head; blocks between the two wait
 // until their headers are known.
+//
+// On profile 1 the same holds while running, from a verified CommitQC until the
+// marker reaches its block. While that block's header is missing, a block shown to
+// extend it or the lock's block is allowed, and every other one waits.
 //
 // A nil reader disables the rule (unit tests, embedded harnesses); a node
 // wires it in NewService (internal/node).
@@ -113,10 +117,12 @@ type committedHeadState struct {
 	// checked and imported notices, kept in a window of chParentWindow.
 	parents     map[types.Hash]types.Hash
 	parentsFIFO []types.Hash
-	// restartCommitted: the block of the committed QC the restart verified
-	// (condition 7), a floor under the marker until the marker reaches its
-	// height.
-	restartCommitted types.Hash
+	// aboveMarker: the block of the committed QC the restart verified
+	// (condition 7) or, on profile 1, of a later one; a floor under the marker
+	// until the marker reaches its height.
+	aboveMarker types.Hash
+	// forked: the aboveMarker found on another chain than the marker, logged once.
+	forked types.Hash
 	// heldCommit: a commit vote whose verdict was wait.
 	heldCommit *PrepareQCMsg
 	// prepareWait: a Round-1 vote of prepareWaitView saw wait.
@@ -204,7 +210,7 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 		log.Warn("hotstuff: committed head unreadable, the vote waits", "err", err)
 		return 0, types.Hash{}, false, headWait
 	}
-	if !present && e.ch.restartCommitted == (types.Hash{}) {
+	if !present && e.ch.aboveMarker == (types.Hash{}) {
 		atGenesis, gerr := e.ch.chain.AtGenesis()
 		if gerr != nil || !atGenesis {
 			// Condition 3: a missing marker on a chain with blocks is no
@@ -214,18 +220,28 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 			return 0, types.Hash{}, false, headWait
 		}
 	}
-	if rc := e.ch.restartCommitted; rc != (types.Hash{}) {
+	if rc := e.ch.aboveMarker; rc != (types.Hash{}) {
 		if present && rc == hash {
-			e.ch.restartCommitted = types.Hash{}
+			e.ch.aboveMarker = types.Hash{}
 		} else {
 			n, _, found := e.ch.chain.HeaderInfo(rc)
 			if !found {
-				return 0, types.Hash{}, false, headWait
+				return 0, rc, false, headWait
 			}
 			if !present || n > num {
 				return n, rc, true, headAllow
 			}
-			e.ch.restartCommitted = types.Hash{} // the marker reached it
+			// The marker is at its height or above. It is the marker's ancestor, or
+			// it stays: its height proves nothing.
+			if v := e.ancestorOfCommitted(rc, n, num, hash); e.profile1() && v != headAllow {
+				if v == headRefuse && e.ch.forked != rc {
+					e.ch.forked = rc
+					log.Error("ALARM hotstuff: a verified commit is not on the chain of the committed-head marker; no block gets a vote",
+						"committedBlock", rc, "committedNumber", n, "marker", hash, "markerNumber", num)
+				}
+				return num, hash, present, headWait
+			}
+			e.ch.aboveMarker = types.Hash{}
 		}
 	}
 	return num, hash, present, headAllow
@@ -239,6 +255,10 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 	}
 	cNum, cHash, have, v := e.committedHead()
 	if v != headAllow {
+		if rc := e.ch.aboveMarker; e.profile1() && cHash == rc && rc != (types.Hash{}) &&
+			e.shownToExtend(blockHash, rc, e.roundState.LockedQC().BlockHash) {
+			v = headAllow
+		}
 		return v, cNum, cHash
 	}
 	if !have || blockHash == cHash {
@@ -289,6 +309,26 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 		return headAllow, cNum, cHash
 	}
 	return headRefuse, cNum, cHash
+}
+
+// shownToExtend reports whether the known links lead from h to a or b, both above
+// the marker, where the walk ends. Caller must hold e.mu.
+func (e *ConsensusEngine) shownToExtend(h, a, b types.Hash) bool {
+	marker := e.canonicalHeadHash()
+	for steps := 0; steps <= chMaxWalk; steps++ {
+		if h == a || h == b {
+			return true
+		}
+		if h == marker {
+			return false
+		}
+		p, ok := e.headParentOrStored(h)
+		if !ok {
+			return false
+		}
+		h = p
+	}
+	return false
 }
 
 // ancestorOfCommitted decides a block at height n <= C's height: allow when
@@ -560,7 +600,7 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 		"committedView", qc.View, "committedBlock", qc.BlockHash, "source", source)
 	undecided := func(reason string, extra ...interface{}) error {
 		log.Warn("hotstuff: restart committed QC not checked against the committed-head marker; "+
-			"the vote rule takes the higher of the two, and waits while the header of this one is missing", append([]interface{}{"reason", reason,
+			"the vote rule takes the higher of the two; while the header of this one is missing, a vote waits unless its block is shown to extend it or, on profile 1, the lock's block", append([]interface{}{"reason", reason,
 			"committedView", qc.View, "committedBlock", qc.BlockHash}, extra...)...)
 		return nil
 	}
@@ -617,7 +657,15 @@ func (e *ConsensusEngine) noteRestartCommitted(qc *QuorumCertificate) {
 	if qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return
 	}
-	e.ch.restartCommitted = qc.BlockHash
+	e.ch.aboveMarker = qc.BlockHash
+}
+
+// noteCommitted does the same for a commit of the running node. Profile 1 only.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) noteCommitted(qc *QuorumCertificate) {
+	if e.profile1() {
+		e.noteRestartCommitted(qc)
+	}
 }
 
 // DBCommittedChain reads the committed chain from the chain database: the
