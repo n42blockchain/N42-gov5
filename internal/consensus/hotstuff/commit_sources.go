@@ -138,6 +138,24 @@ func (e *ConsensusEngine) highestLock() *QuorumCertificate {
 	return lock
 }
 
+// commitAgainstLock compares the highest verified commit with the lock, as endsWait
+// does, for a member that need not wait. It returns the conflict of two chains.
+func (e *ConsensusEngine) commitAgainstLock() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := &e.ch.src
+	if !e.profile1() || e.ch.chain == nil || s.known.view == 0 {
+		return nil
+	}
+	if s.conflict == nil {
+		e.endsWait(s.known.hash, s.known.view)
+	}
+	if s.conflict == nil {
+		return nil
+	}
+	return s.conflict
+}
+
 // WaitsForCommit reports whether the member waits for a CommitQC, the blocks whose
 // headers it needs, also while it does not wait, and a conflict that was found.
 func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, conflict error) {

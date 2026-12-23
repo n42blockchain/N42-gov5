@@ -1006,6 +1006,7 @@ func (s *Service) Start() error {
 		view := ce.CurrentView()
 		s.takeStoredCommits()
 		s.startViewQueued = ce.CurrentView() != view
+		s.commitConflictFound(ce.commitAgainstLock())
 	}
 
 	// A restored committed QC that conflicts with the own chain halts here,

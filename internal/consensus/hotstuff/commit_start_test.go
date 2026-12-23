@@ -1,0 +1,183 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package hotstuff
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
+)
+
+var csStartIdentity = H2V4ChainIdentity{ChainID: 1, GenesisHash: p1StartGenesis}
+
+// csStart is a member that lost its committed-head marker and starts as a node
+// does: Service.Start on a vote record and stored headers. Genesis, x (height 1,
+// view 18), y (height 2 on x) and beside (height 2 on x, too) are stored.
+type csStart struct {
+	t               *testing.T
+	setup           *testSetup
+	db              kv.RwDB
+	x, y, beside    types.Hash
+	commit          QuorumCertificate // of view 18 for x
+	s               *Service
+	e               *ConsensusEngine
+	asked           chan struct{}
+	answers         []TipCommitQC
+	built           chan types.Hash
+	recordedView    ViewNumber
+	carriesNoCommit bool
+}
+
+func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
+	c := &csStart{t: t, setup: newTestSetup(t, 4), db: memdb.NewTestDB(t), asked: make(chan struct{}, 64),
+		built: make(chan types.Hash, 8), recordedView: 22}
+	g := csHeader(t, c.db, 0, types.Hash{}, 0, nil)
+	c.x = csHeader(t, c.db, 1, g, 18, nil)
+	c.commit = p1CommitQC(t, c.setup, csStartIdentity, 18, c.x)
+	carried := &c.commit
+	if carriesNoCommit {
+		carried = nil
+	}
+	c.beside = csHeader(t, c.db, 2, c.x, 21, nil)
+	c.y = csHeader(t, c.db, 2, c.x, 19, carried)
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, c.y)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// start starts the member with lock and no commit in its record.
+func (c *csStart) start(lock QuorumCertificate) {
+	c.t.Helper()
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return SaveConsensusState(tx, &ConsensusState{View: c.recordedView, LockedQC: lock, LastCommittedQC: GenesisQC()})
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	h := p1StartHotStuff(c.t, c.setup, false)
+	h.SetDataDir(c.t.TempDir())
+	h.SetCommittedChain(NewDBCommittedChain(context.Background(), c.db))
+	p0, _ := hsTMocknetPair(c.t)
+	c.s, c.e = NewService(h, p0, c.db, "/n42/test/hotstuff_consensus", "/n42/test/hotstuff_rpc"), h.Engine()
+	if err := h.EnableH2V4(csStartIdentity); err != nil {
+		c.t.Fatal(err)
+	}
+	c.s.SetH2V4Identity(csStartIdentity)
+	if err := c.s.ConfigureVoteStore(filepath.Join(c.t.TempDir(), "votes"), p1StartGenesis, false); err != nil {
+		c.t.Fatal(err)
+	}
+	c.s.SetBlockProducer(&retryTestProducer{parents: c.built})
+	c.s.SetCommitQCSource(func(context.Context) []TipCommitQC { c.asked <- struct{}{}; return c.answers }, nil, nil)
+	if err := c.s.Start(); err != nil {
+		c.t.Fatal(err)
+	}
+	c.t.Cleanup(c.s.Stop)
+}
+
+func (c *csStart) vote(view ViewNumber, h types.Hash) QuorumCertificate {
+	return p1VoteQC(c.t, c.setup, csStartIdentity, view, h)
+}
+
+// The CommitQC in a stored header is a source at the start and goes into the lock.
+func TestStartTakesTheStoredCommit(t *testing.T) {
+	c := newCSStart(t, false)
+	c.start(c.vote(17, types.Hash{0x17}))
+	if waitsForCommit(t, c.e) || c.e.LockedQC().View != 18 || chVerdict(c.e, c.y) != headAllow {
+		t.Fatalf("waits %v, lock %d", waitsForCommit(t, c.e), c.e.LockedQC().View)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(c.asked) != 0 {
+		t.Fatal("a member with a source asks its peers")
+	}
+}
+
+// The stored commit is compared with the lock at the start, although the member need
+// not wait for one: two chains halt it.
+func TestStartComparesTheStoredCommitWithTheLock(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		c := newCSStart(t, false)
+		lock := c.vote(20, c.y)
+		if conflict {
+			// The commit is on y, one view below a lock on the block beside it.
+			c.commit = p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
+			z := csHeader(t, c.db, 3, c.y, 20, &c.commit)
+			if err := c.db.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeadBlockHash(tx, z); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			lock = c.vote(21, c.beside)
+		}
+		c.start(lock)
+		if c.s.SafetyHalted() != conflict {
+			t.Fatalf("halted %v, want %v", c.s.SafetyHalted(), conflict)
+		}
+	}
+}
+
+// Without a stored commit the member asks its peers at the start.
+func TestStartAsksForACommit(t *testing.T) {
+	c := newCSStart(t, true)
+	c.answers = []TipCommitQC{{QC: &c.commit, Number: 1}}
+	c.start(c.vote(17, types.Hash{0x17}))
+	for end := time.Now().Add(10 * time.Second); waitsForCommit(t, c.e); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("it still waits, asked %d times", len(c.asked))
+		}
+	}
+}
+
+// While the member waits it takes the CommitQC of an imported header, even one whose
+// block is not here yet.
+func TestStartedMemberTakesAnImportedHeadersCommit(t *testing.T) {
+	c := newCSStart(t, true)
+	c.start(c.vote(17, types.Hash{0x17}))
+	if !waitsForCommit(t, c.e) {
+		t.Fatal("precondition: it waits")
+	}
+	qc := p1CommitQC(t, c.setup, csStartIdentity, 20, types.Hash{0x20})
+	extra, err := BuildHeaderExtra(21, &qc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.s.maybeCommitFromHeaderQC(extra); waitsForCommit(t, c.e) || c.e.LockedQC().View != 20 {
+		t.Fatalf("waits %v, lock %d", waitsForCommit(t, c.e), c.e.LockedQC().View)
+	}
+}
+
+// A stored commit above the recorded view enters the view after it. A leader of that
+// view builds once: for the entry, not for the start too.
+func TestStartByAStoredCommitBuildsOnce(t *testing.T) {
+	c := newCSStart(t, false)
+	c.recordedView = 10
+	c.commit = p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
+	z := csHeader(t, c.db, 3, c.y, 20, &c.commit)
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeadBlockHash(tx, z); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	c.start(c.vote(9, types.Hash{0x09}))
+	if c.e.CurrentView() != 20 || !c.e.IsCurrentLeader() {
+		t.Fatalf("precondition: view %d, leader %v", c.e.CurrentView(), c.e.IsCurrentLeader())
+	}
+	select {
+	case parent := <-c.built:
+		if parent != c.y {
+			t.Fatalf("built on %x", parent)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the leader of the view it entered built nothing")
+	}
+	select {
+	case <-c.built:
+		t.Fatal("built twice")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
