@@ -399,6 +399,46 @@ func TestViewReportFloorJournalledFirst(t *testing.T) {
 	}
 }
 
+// TestViewReportFloorCoversOwnView: a certificate brings an abstaining member
+// to view 16, and only then a round of reports gives its floor. Whatever N0
+// that round had, the member must not vote in view 16, where its key may have
+// signed before the record was lost.
+func TestViewReportFloorCoversOwnView(t *testing.T) {
+	const own ViewNumber = 16
+	for _, tc := range []struct{ n0, reported, want ViewNumber }{
+		{0, 2, own}, {14, 15, own}, {15, 16, own}, {16, 17, 17},
+	} {
+		t.Run(fmt.Sprintf("reports=%d", tc.reported), func(t *testing.T) {
+			setup := newTestSetup(t, 4)
+			e, ch, j := v14Requester(t, setup, 3)
+			if got := ViewReportFloor(tc.n0, 0, e.EnterRule()); got != tc.reported {
+				t.Fatalf("N0 %d gives floor %d, the case expects %d", tc.n0, got, tc.reported)
+			}
+			e7aAdvance(t, e, own)
+			floor, set, err := e.SetViewReportFloor(tc.n0, 0)
+			if err != nil || !set || floor != tc.want {
+				t.Fatalf("floor %d set %v err %v, want %d", floor, set, err, tc.want)
+			}
+			if st := j.load(t); st.VoteFloor != tc.want || st.VoteFloorPending {
+				t.Fatalf("journalled floor %d pending %v, want %d", st.VoteFloor, st.VoteFloorPending, tc.want)
+			}
+			for view := own; view <= tc.want+1; view++ {
+				e7aAdvance(t, e, view)
+				drainOutputs(ch)
+				parent := types.Hash{0xB0, byte(view - 1)}
+				qc := p1VoteQC(t, setup, p1TestIdentity, view-1, parent)
+				want := 0
+				if view > tc.want {
+					want = 1
+				}
+				if n := v14ProposeAndCheck(t, e, ch, setup, view, types.Hash{0xB0, byte(view)}, parent, qc); n != want {
+					t.Fatalf("%d votes in view %d under floor %d, want %d", n, view, tc.want, want)
+				}
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // AM38 item 1: a reported QC above the view jumps and locks
 // ---------------------------------------------------------------------------

@@ -398,7 +398,7 @@ func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error 
 
 // SetViewReportFloor ends the AM43 abstention with the V14-1 floor
 // VAT(N0) under this engine's rule (never below minFloor, CP1's
-// VAT(q + 1)). The floor is journalled
+// VAT(q + 1), nor below the view this member is in). The floor is journalled
 // BEFORE the abstention ends: on a journal failure the node keeps
 // abstaining and the error is returned. It does nothing when the node is
 // not abstaining (a journal or the operator already gave the floor, which
@@ -420,7 +420,10 @@ func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, sender
 	if e.voteJournal == nil {
 		return 0, false, errors.New("view report floor: no vote journal; the floor cannot be persisted")
 	}
-	floor := ViewReportFloor(n0, minFloor, e.enterRuleLocked())
+	// Never below the own view either: a certificate can bring this member to
+	// a view that the round's reports do not reach yet, and its key may have
+	// signed there before the record was lost.
+	floor := max(ViewReportFloor(n0, minFloor, e.enterRuleLocked()), e.roundState.CurrentView())
 	prevFloor := e.voteFloor
 	e.voteFloor, e.floorPending = max(floor, prevFloor), false
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
