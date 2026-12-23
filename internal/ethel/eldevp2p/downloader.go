@@ -1397,7 +1397,7 @@ func (d *Downloader) localCatchUp(ctx context.Context, hr *ethel.HeaderCompactRe
 	// execution, and canonical[n] is written from h.Hash() (SetHash) below.
 	p, err := hr.ReadHeader(local)
 	if err != nil || p == nil {
-		log.Info("eldevp2p: local headers do not reach the head, handing to peers", "head", local, "err", err)
+		log.Warn("eldevp2p: no local header of the head, handing to peers", "head", local, "err", err)
 		return
 	}
 	prevHash := p.Hash()
