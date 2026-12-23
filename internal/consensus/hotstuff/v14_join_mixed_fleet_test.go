@@ -16,7 +16,6 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -60,10 +59,8 @@ type pinTimeoutVectors struct {
 }
 
 func TestJoinLivenessMixedFleetPinTimeouts(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v13_pin_timeout_vectors.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readPinned(t, "testdata/v13_pin_timeout_vectors.json",
+		"91e9bca64e03ba7d6831440b61960beb7f93a358a1196b092fb21c1aaeda6d44")
 	var vec pinTimeoutVectors
 	if err := json.Unmarshal(raw, &vec); err != nil {
 		t.Fatal(err)

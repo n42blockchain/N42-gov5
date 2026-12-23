@@ -6,7 +6,6 @@ package hotstuff
 import (
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"reflect"
 	"testing"
 
@@ -47,14 +46,8 @@ func TestH2V4CrossClientSigningDomains(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	want, err := os.ReadFile("testdata/h2_v4_domains_v1.json")
-	if os.IsNotExist(err) {
-		t.Logf("fixture to pin:\n%s", got)
-		return
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := readPinned(t, "testdata/h2_v4_domains_v1.json",
+		"f3f20d4641455eaf7ea6c96641fc4674134080aefcb300c219ab34a53d4d9510")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("H2-v4 domain fixture drift\nwant:\n%s\ngot:\n%s", want, got)
 	}

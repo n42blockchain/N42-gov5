@@ -6,7 +6,6 @@ package hotstuff
 import (
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"reflect"
 	"testing"
 
@@ -139,14 +138,8 @@ func TestCrossClientH2V1Vectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	want, err := os.ReadFile("testdata/cross_client_h2_v1.json")
-	if os.IsNotExist(err) {
-		t.Logf("fixture to pin:\n%s", got)
-		return
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := readPinned(t, "testdata/cross_client_h2_v1.json",
+		"0c5877432b8d7adb3fc60c5226564ad1d0e099b6c73f39b823703926e82d2aee")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("cross-client H2 fixture drift\nwant:\n%s\ngot:\n%s", want, got)
 	}

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"reflect"
 	"testing"
 
@@ -58,14 +57,8 @@ func TestH2V4CrossClientEnvelope(t *testing.T) {
 	fixture := h2V4EnvelopeFixture{Schema: "n42-h2-v4-envelope-v1", EnvelopeHex: hex.EncodeToString(wire), GossipHex: hex.EncodeToString(gossip)}
 	got, _ := json.MarshalIndent(fixture, "", "  ")
 	got = append(got, '\n')
-	want, err := os.ReadFile("testdata/h2_v4_envelope_v1.json")
-	if os.IsNotExist(err) {
-		t.Logf("fixture to pin:\n%s", got)
-		return
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := readPinned(t, "testdata/h2_v4_envelope_v1.json",
+		"09a98f549fcfa1b4185b78b975fa680608c73e169758cb0c052c72efbff4ff83")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("H2-v4 envelope fixture drift\nwant:\n%s\ngot:\n%s", want, got)
 	}
@@ -163,14 +156,8 @@ func TestH2V4CrossClientFinalityProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	want, err := os.ReadFile("testdata/h2_v4_finality_v1.json")
-	if os.IsNotExist(err) {
-		t.Logf("fixture to pin:\n%s", got)
-		return
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := readPinned(t, "testdata/h2_v4_finality_v1.json",
+		"feacd6d0d2dc3babcbe3440384021ee9291b68103baaf7d47cd0ff1c6b703488")
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("H2-v4 finality fixture drift\nwant:\n%s\ngot:\n%s", want, got)
 	}

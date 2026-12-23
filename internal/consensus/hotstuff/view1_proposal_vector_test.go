@@ -6,7 +6,6 @@ package hotstuff
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/hexutil"
@@ -28,10 +27,8 @@ type view1ProposalVector struct {
 // bitmap), the signature verifies over our signing message, and our encoder
 // returns the same bytes.
 func TestView1ProposalGenesisQCVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/view1_proposal_genesis_qc_v1.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readPinned(t, "testdata/view1_proposal_genesis_qc_v1.json",
+		"70273da4d705eebb1217e28d94d46d7adbf8176c5684fb9185d6cc62b71cfe6b")
 	var f struct {
 		ChainID         uint64                `json:"chainId"`
 		GenesisHash     types.Hash            `json:"genesisHash"`

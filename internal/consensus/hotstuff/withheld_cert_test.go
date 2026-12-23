@@ -287,10 +287,7 @@ func TestV14WithheldCertificateVectors(t *testing.T) {
 // nothing. 5 and 6 go away, and 2, 3 and 4 come back in 26. Without the help of
 // member 1 four Timeouts are the most that view 26 gets.
 func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_withheld_certificate_4.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readPinned(t, "testdata/v14_withheld_certificate_4.json", withheldSHA256)
 	var file struct {
 		Seven []struct {
 			Name   string `json:"name"`
@@ -372,6 +369,7 @@ func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
 		if i == 1 {
 			tm = sent[0]
 		}
+		var err error
 		if i == 2 {
 			e2.mu.Lock()
 			err = e2.sendTimeout(ask.View, "test")
