@@ -598,6 +598,14 @@ const (
 	closedState
 )
 
+// chainPoolConfig is the pool configuration with the chain's defaults for the
+// limits that neither a flag nor the config file gave.
+func chainPoolConfig(cfg *conf.Config) conf.TxPoolConfig {
+	c := cfg.TxPoolCfg
+	c.FillLimits(cfg.ChainCfg.IsProfile1())
+	return c
+}
+
 func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	ctx, cancel := context.WithCancel(cliCtx.Context)
 	success := false
@@ -1382,7 +1390,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	// so its capacity was fixed at roughly 6,000 transactions regardless of
 	// configuration -- smaller than one block above a ~126M gas ceiling, and
 	// therefore an invisible ceiling on throughput.
-	poolCfg := cfg.TxPoolCfg
+	poolCfg := chainPoolConfig(cfg)
 	if fixed := poolCfg.Sanitize(); len(fixed) > 0 {
 		log.Warn("Transaction pool config had unusable values, defaults applied", "fields", fixed)
 	}

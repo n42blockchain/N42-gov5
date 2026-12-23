@@ -95,6 +95,41 @@ func (pool *TxsPool) enqueueTx(hash types.Hash, tx *transaction.Transaction, loc
 	return old != nil, nil
 }
 
+// queueCost is what a transaction takes of the two queue limits: itself, and on
+// Profile 1 its slots, the unit the size of the whole pool is counted in.
+func (pool *TxsPool) queueCost(tx *transaction.Transaction) uint64 {
+	if pool.chainconfig.IsProfile1() {
+		return uint64(numSlots(tx))
+	}
+	return 1
+}
+
+func (pool *TxsPool) queueSize(list *txsList) uint64 {
+	if !pool.chainconfig.IsProfile1() {
+		return uint64(list.Len())
+	}
+	size := uint64(0)
+	for _, tx := range list.FlattenReadOnly() {
+		size += pool.queueCost(tx)
+	}
+	return size
+}
+
+// queueFit is how many transactions of a sender, lowest nonces first, are within
+// its share of the queue.
+func (pool *TxsPool) queueFit(list *txsList) int {
+	if !pool.chainconfig.IsProfile1() {
+		return int(pool.config.AccountQueue)
+	}
+	size := uint64(0)
+	for i, tx := range list.FlattenReadOnly() {
+		if size += pool.queueCost(tx); size > pool.config.AccountQueue {
+			return i
+		}
+	}
+	return list.Len()
+}
+
 // promoteExecutables moves transactions that have become processable from the
 // future queue to the set of pending transactions. During this process, all
 // invalidated transactions (low nonce, low balance) are deleted.
@@ -139,7 +174,7 @@ func (pool *TxsPool) promoteExecutables(accounts []types.Address) []*transaction
 		// Drop all transactions over the allowed limit
 		var caps []*transaction.Transaction
 		if !pool.locals.contains(addr) {
-			caps = list.Cap(int(pool.config.AccountQueue))
+			caps = list.Cap(pool.queueFit(list))
 			for _, tx := range caps {
 				pool.all.Remove(tx.Hash())
 			}
@@ -281,7 +316,7 @@ func (pool *TxsPool) evictStaleQueued() {
 func (pool *TxsPool) truncateQueue() {
 	queued := uint64(0)
 	for _, list := range pool.queue {
-		queued += uint64(list.Len())
+		queued += pool.queueSize(list)
 	}
 	if queued <= pool.config.GlobalQueue {
 		return
@@ -302,7 +337,7 @@ func (pool *TxsPool) truncateQueue() {
 		list := pool.queue[addr.address]
 		addresses = addresses[:len(addresses)-1]
 
-		if size := uint64(list.Len()); size <= drop {
+		if size := pool.queueSize(list); size <= drop {
 			for _, tx := range list.Flatten() {
 				pool.removeTx(tx.Hash(), true)
 			}
@@ -311,8 +346,9 @@ func (pool *TxsPool) truncateQueue() {
 		}
 		txs := list.Flatten()
 		for i := len(txs) - 1; i >= 0 && drop > 0; i-- {
+			size := pool.queueCost(txs[i])
 			pool.removeTx(txs[i].Hash(), true)
-			drop--
+			drop -= min(drop, size)
 		}
 	}
 }

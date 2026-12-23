@@ -134,6 +134,27 @@ func (s guardedSetting) givenFlag(ctx *cli.Context) string {
 	return ""
 }
 
+// txPoolLimitFlags set the pool's limits. What none of them and no config file
+// gives gets the default of the chain when the pool is made (FillLimits).
+var txPoolLimitFlags = map[string]func(*conf.TxPoolConfig) *uint64{
+	"txpool.globalslots":  func(c *conf.TxPoolConfig) *uint64 { return &c.GlobalSlots },
+	"txpool.globalqueue":  func(c *conf.TxPoolConfig) *uint64 { return &c.GlobalQueue },
+	"txpool.accountslots": func(c *conf.TxPoolConfig) *uint64 { return &c.AccountSlots },
+	"txpool.accountqueue": func(c *conf.TxPoolConfig) *uint64 { return &c.AccountQueue },
+}
+
+// keepGivenPoolLimits drops the pool limits that are only the flags' defaults.
+// It runs before the config file is read.
+func keepGivenPoolLimits(ctx *cli.Context, c *conf.TxPoolConfig) {
+	given := *c // the flags write into c
+	c.ClearLimits()
+	for name, limit := range txPoolLimitFlags {
+		if ctx.IsSet(name) {
+			*limit(c) = *limit(&given)
+		}
+	}
+}
+
 // loadConfigOverFlags decodes the config file over cfg, which already holds
 // the command-line values, and refuses when the file changes or drops a
 // guarded setting given explicitly on the command line. The same value in

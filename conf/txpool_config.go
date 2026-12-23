@@ -46,6 +46,7 @@ type TxPoolConfig struct {
 	// account.
 	AccountQueue uint64 `json:"account_queue" yaml:"account_queue"`
 	// GlobalQueue is the total number of non-executable transactions kept.
+	// On Profile 1 chains both queue limits count slots of 32 KiB instead.
 	GlobalQueue uint64 `json:"global_queue" yaml:"global_queue"`
 
 	// Lifetime is how long a queued transaction's account may stay silent
@@ -84,6 +85,34 @@ func DefaultTxPoolConfig() TxPoolConfig {
 		DynamicSizing:  false,
 		MinGlobalSlots: 1024,
 		MemoryLimitMB:  4096,
+	}
+}
+
+// ClearLimits marks the four transaction limits as not given (zero), so that
+// FillLimits can tell a default from a value the operator chose.
+func (c *TxPoolConfig) ClearLimits() {
+	c.AccountSlots, c.GlobalSlots, c.AccountQueue, c.GlobalQueue = 0, 0, 0, 0
+}
+
+// FillLimits gives the limits that nobody set their defaults. Profile 1 chains
+// hold more: a sender may have 1,024 transactions wait for a nonce gap, and the
+// pool holds 8,192 of either kind. There the two queue limits count slots of
+// 32 KiB, one for a small transaction. Zero always means the default.
+func (c *TxPoolConfig) FillLimits(profile1 bool) {
+	d := DefaultTxPoolConfig()
+	if profile1 {
+		d.GlobalSlots, d.AccountQueue, d.GlobalQueue = 8192, 1024, 8192
+	}
+	for _, l := range []struct {
+		v   *uint64
+		def uint64
+	}{
+		{&c.AccountSlots, d.AccountSlots}, {&c.GlobalSlots, d.GlobalSlots},
+		{&c.AccountQueue, d.AccountQueue}, {&c.GlobalQueue, d.GlobalQueue},
+	} {
+		if *l.v == 0 {
+			*l.v = l.def
+		}
 	}
 }
 

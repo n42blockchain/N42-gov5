@@ -403,14 +403,14 @@ var configFlag = []cli.Flag{
 var txpoolFlags = []cli.Flag{
 	&cli.Uint64Flag{
 		Name:        "txpool.globalslots",
-		Usage:       "交易池可执行交易总容量 (默认 5120 装不下一个高 gas 上限的块)",
+		Usage:       "交易池可执行交易总容量 (默认 5120 装不下一个高 gas 上限的块; Profile 1 链默认 8192)",
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().GlobalSlots,
 		Destination: &DefaultConfig.TxPoolCfg.GlobalSlots,
 	},
 	&cli.Uint64Flag{
 		Name:        "txpool.globalqueue",
-		Usage:       "交易池未来 nonce 交易总容量",
+		Usage:       "交易池未来 nonce 交易总容量 (Profile 1 链默认 8192, 按 32 KiB 的 slot 计)",
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().GlobalQueue,
 		Destination: &DefaultConfig.TxPoolCfg.GlobalQueue,
@@ -424,7 +424,7 @@ var txpoolFlags = []cli.Flag{
 	},
 	&cli.Uint64Flag{
 		Name:        "txpool.accountqueue",
-		Usage:       "单账户未来 nonce 交易容量",
+		Usage:       "单账户未来 nonce 交易容量 (Profile 1 链默认 1024, 按 32 KiB 的 slot 计)",
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().AccountQueue,
 		Destination: &DefaultConfig.TxPoolCfg.AccountQueue,

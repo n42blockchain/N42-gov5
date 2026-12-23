@@ -47,6 +47,7 @@ import (
 )
 
 func appRun(ctx *cli.Context) error {
+	keepGivenPoolLimits(ctx, &DefaultConfig.TxPoolCfg)
 	if len(cfgFile) > 0 {
 		if err := loadConfigOverFlags(ctx, cfgFile, &DefaultConfig); err != nil {
 			return err

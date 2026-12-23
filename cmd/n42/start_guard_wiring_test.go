@@ -30,6 +30,8 @@ func TestStartGuardChild(t *testing.T) {
 	app := &cli.App{Name: "n42", Flags: AllFlags(), Commands: []*cli.Command{initCommand, initSnapshotCommand}, Action: appRun}
 	if err := app.Run(args); err != nil {
 		fmt.Println("Error:", err)
+		p := DefaultConfig.TxPoolCfg
+		fmt.Println("Pool limits:", p.AccountSlots, p.GlobalSlots, p.AccountQueue, p.GlobalQueue)
 		os.Exit(1)
 	}
 	os.Exit(0)
