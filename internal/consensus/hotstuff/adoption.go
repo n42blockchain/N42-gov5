@@ -102,6 +102,7 @@ func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
 			}
 			if e.emit(EngineOutput{Type: OutputOlderCommitQC, View: qc.View, Hash: qc.BlockHash, QC: &committed}) == nil {
 				e.olderCommits[qc.BlockHash] = true
+				e.noteCommitted(qc)
 			}
 		}
 		return

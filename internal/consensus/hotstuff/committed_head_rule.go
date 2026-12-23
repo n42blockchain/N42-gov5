@@ -119,9 +119,13 @@ type committedHeadState struct {
 	parentsFIFO []types.Hash
 	// aboveMarker: the block of the committed QC the restart verified
 	// (condition 7) or, on profile 1, of a later one; a floor under the marker
-	// until the marker reaches its height.
+	// until the marker is at its height or above. aboveView stays after that.
 	aboveMarker types.Hash
-	// forked: the aboveMarker found on another chain than the marker, logged once.
+	aboveView   ViewNumber
+	aboveWalk   lineWalk
+	// waiting: the verified commits below aboveMarker whose link is not known yet.
+	waiting waitingCommits
+	// forked: a verified commit found beside the chain of another one.
 	forked types.Hash
 	// heldCommit: a commit vote whose verdict was wait.
 	heldCommit *PrepareQCMsg
@@ -201,8 +205,8 @@ func (e *ConsensusEngine) headParentOrStored(h types.Hash) (types.Hash, bool) {
 	return types.Hash{}, false
 }
 
-// committedHead resolves C: the marker, raised to the committed QC the
-// restart verified while the marker is below it. have is false only on a
+// committedHead resolves C: the marker, or aboveMarker while the marker is below
+// it. On profile 1 the verdict is wait after an alarm. have is false only on a
 // chain at genesis with no marker. Caller must hold e.mu.
 func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have bool, v headVerdict) {
 	num, hash, present, err := e.ch.chain.CommittedHead()
@@ -220,29 +224,43 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 			return 0, types.Hash{}, false, headWait
 		}
 	}
-	if rc := e.ch.aboveMarker; rc != (types.Hash{}) {
-		if present && rc == hash {
-			e.ch.aboveMarker = types.Hash{}
-		} else {
-			n, _, found := e.ch.chain.HeaderInfo(rc)
-			if !found {
-				return 0, rc, false, headWait
+	var (
+		rc    = e.ch.aboveMarker
+		n     uint64
+		found bool
+	)
+	if rc != (types.Hash{}) {
+		if n, _, found = e.ch.chain.HeaderInfo(rc); present && (rc == hash || found && n <= num) {
+			// The marker is at its height or above. It is the marker or its
+			// ancestor, or it stays known: its height proves nothing.
+			v := headAllow
+			if rc != hash {
+				v = e.ancestorOfCommitted(rc, n, num, hash)
 			}
-			if !present || n > num {
-				return n, rc, true, headAllow
-			}
-			// The marker is at its height or above. It is the marker's ancestor, or
-			// it stays: its height proves nothing.
-			if v := e.ancestorOfCommitted(rc, n, num, hash); e.profile1() && v != headAllow {
-				if v == headRefuse && e.ch.forked != rc {
-					e.ch.forked = rc
-					log.Error("ALARM hotstuff: a verified commit is not on the chain of the committed-head marker; no block gets a vote",
-						"committedBlock", rc, "committedNumber", n, "marker", hash, "markerNumber", num)
-				}
+			if e.profile1() && v == headRefuse {
+				e.noteForkedCommit(rc, n, hash)
 				return num, hash, present, headWait
 			}
-			e.ch.aboveMarker = types.Hash{}
+			if e.profile1() && v == headWait {
+				// Below the first canonical row of a member that joined from a
+				// snapshot nothing shows its link. The marker is a verified commit
+				// too and the higher one, so the votes are held against it.
+				e.ch.waiting.add(waitingCommit{rc, e.ch.aboveView, e.ch.aboveWalk})
+			}
+			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
 		}
+	}
+	if e.profile1() {
+		e.settleWaitingCommits(num, hash, present)
+		if e.ch.forked != (types.Hash{}) || e.ch.aboveMarker != rc {
+			return num, hash, present, headWait // the next check begins with the new one
+		}
+	}
+	if rc != (types.Hash{}) {
+		if !found {
+			return 0, rc, false, headWait
+		}
+		return n, rc, true, headAllow
 	}
 	return num, hash, present, headAllow
 }
@@ -657,7 +675,11 @@ func (e *ConsensusEngine) noteRestartCommitted(qc *QuorumCertificate) {
 	if qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return
 	}
-	e.ch.aboveMarker = qc.BlockHash
+	if !e.profile1() {
+		e.ch.aboveMarker = qc.BlockHash
+		return
+	}
+	e.noteVerifiedCommit(qc.BlockHash, qc.View)
 }
 
 // noteCommitted does the same for a commit of the running node. Profile 1 only.
