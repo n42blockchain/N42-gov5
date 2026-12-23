@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 )
 
 const (
@@ -177,6 +178,9 @@ func (c *AccountCSCompactor) readSegment(startBlock, endBlock uint64) (
 		return nil, nil, 0, err
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return nil, nil, 0, err
+	}
 
 	cursor, err := tx.Cursor(c.tableName)
 	if err != nil {

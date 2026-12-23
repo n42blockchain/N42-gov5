@@ -38,7 +38,11 @@ func csGrep(dir string, addrHex string) {
 	defer tx.Rollback()
 
 	an, _, _, _ := rawdb.ReadQMDBApplied(tx)
-	from, _ := changeset.AvailableFrom(tx)
+	from, err := changeset.AvailableFrom(tx)
+	if err != nil {
+		fmt.Printf("account changes: %v\n", err)
+		os.Exit(1)
+	}
 	fmt.Printf("== %s addr=%x marker=%d accountCS from=%d\n", dir, target, an, from)
 
 	hits := 0
@@ -52,6 +56,7 @@ func csGrep(dir string, addrHex string) {
 		return nil
 	}); err != nil {
 		fmt.Printf("account scan: %v\n", err)
+		os.Exit(1)
 	}
 	fmt.Printf("account changeset rows for %x: %d\n", target, hits)
 

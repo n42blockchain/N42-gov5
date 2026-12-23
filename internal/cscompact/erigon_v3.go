@@ -26,6 +26,7 @@ import (
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/seg"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 )
 
 // ErigonV3Compactor compresses changesets using Erigon V3's seg library.
@@ -78,6 +79,10 @@ func (c *ErigonV3Compactor) CompressAccountCS(ctx context.Context, startBlock, e
 		return err
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		comp.Close()
+		return err
+	}
 
 	cursor, err := tx.Cursor(ErigonAccountChangeSet)
 	if err != nil {
@@ -247,8 +252,8 @@ func (c *ErigonV3Compactor) CompressStorageCS(ctx context.Context, startBlock, e
 			// value = storageKey(32) + oldValue
 			// Word = addr(20) + incarnation(8) + value (key prefix from MDBX key)
 			word := make([]byte, 0, len(k)-8+len(v))
-			word = append(word, k[8:]...)  // addr + incarnation
-			word = append(word, v...)       // storageKey + oldValue
+			word = append(word, k[8:]...) // addr + incarnation
+			word = append(word, v...)     // storageKey + oldValue
 
 			if err := comp.AddWord(word); err != nil {
 				comp.Close()
@@ -309,6 +314,9 @@ func VerifyAccountCS(ctx context.Context, db kv.RoDB, segFile string, startBlock
 		return err
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return err
+	}
 
 	cursor, err := tx.Cursor(ErigonAccountChangeSet)
 	if err != nil {

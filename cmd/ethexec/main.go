@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/internal/cscompact"
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/internal/txlookup"
+	"github.com/n42blockchain/N42/modules/changeset"
 	vm2 "github.com/n42blockchain/N42/internal/vm"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
@@ -1112,6 +1113,9 @@ func runCSCompact(c *cli.Context) error {
 
 	// Determine end block from changeset tables (NOT history — history
 	// uses 0xFFFFFFFF shard markers that overflow).
+	if err := db.View(context.Background(), changeset.RefusePackedStore); err != nil {
+		return err
+	}
 	if endBlock == 0 {
 		tx, err := db.BeginRo(context.Background())
 		if err != nil {
@@ -1279,6 +1283,9 @@ func runHistoryBuild(c *cli.Context) error {
 	}
 	defer db.Close()
 	log.Info("Erigon MDBX opened READ-ONLY", "path", erigonDB)
+	if err := db.View(context.Background(), changeset.RefusePackedStore); err != nil {
+		return err
+	}
 
 	if endBlock == 0 {
 		tx, _ := db.BeginRo(context.Background())

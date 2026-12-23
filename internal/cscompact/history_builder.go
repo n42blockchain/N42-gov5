@@ -21,6 +21,7 @@ import (
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
 	"github.com/n42blockchain/N42/lib/recsplit"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/changeset"
 )
 
 type HistoryBuilder struct {
@@ -99,6 +100,9 @@ func (b *HistoryBuilder) collectKeys(ctx context.Context, startBlock, endBlock u
 		return nil, 0, err
 	}
 	defer tx.Rollback()
+	if err := changeset.RefusePackedStore(tx); err != nil {
+		return nil, 0, err
+	}
 
 	cursor, err := tx.Cursor(b.tableName)
 	if err != nil {

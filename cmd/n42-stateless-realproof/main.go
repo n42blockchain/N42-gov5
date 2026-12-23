@@ -116,7 +116,7 @@ func main() {
 
 	logger := log.New()
 	db, err := mdbx.NewMDBX(logger).Path(*dir).Label(kv.ChainDB).
-		PageSize(4096).MapSize(4 * datasize.TB).Readonly().
+		PageSize(4096).MapSize(4 * datasize.TB).Readonly().Accede().
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
 		Open(context.Background())
 	if err != nil {
