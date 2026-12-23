@@ -171,9 +171,14 @@ type NodeConfig struct {
 	// optionally prefixed with the member's validator index, "3=<id>").
 	// Non-empty turns the consensus member gate on: direct-stream consensus
 	// input from any other peer is ignored before decode. On a Profile-1
-	// validator the ids are also on the connection allowlist. Empty
+	// validator the ids are also on the connection allowlist, and an empty
+	// list is refused unless ConsensusNoMemberList is set. Elsewhere empty
 	// (default) leaves both off.
 	ConsensusMemberPeers []string `json:"consensus_member_peers,omitempty" yaml:"consensus_member_peers,omitempty"`
+	// ConsensusNoMemberList (--consensus.no-member-list) lets a Profile-1
+	// validator start without ConsensusMemberPeers. For test networks only:
+	// any peer can then connect and send it consensus messages to check.
+	ConsensusNoMemberList bool `json:"consensus_no_member_list,omitempty" yaml:"consensus_no_member_list,omitempty"`
 	// ConsensusPeerRate / ConsensusPeerBurst (--consensus.peer-rate,
 	// --consensus.peer-burst) are the gate's per-peer /hotstuff_direct
 	// message budget (msg/s, bucket depth); 0 = default (1024, 4096).

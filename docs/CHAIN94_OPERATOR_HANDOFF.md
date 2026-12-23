@@ -61,6 +61,13 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
 
 - Profile-1 datadirs run only from their stored config: `--chain private`
   (source: internal/node/node.go:306).
+- From the version that checks consensus messages before the engine on, a
+  validator also needs `--consensus.member-peers` (the other members' peer ids)
+  and `--p2p.allow-peers` (its own followers and relays); it does not start
+  without the first. See docs/CHAIN94_OPERATOR_RULES.md, R7.
+- While members are upgraded to that version, one at a time, the P2P ports stay
+  closed to everybody but the members, and each member keeps at least two other
+  members connected as direct peers.
 - `--consensus.vote-floor`: cmd/n42/cmd.go:150. Only for a start that has to
   supply a floor (section 5).
 - A brand-new profile-1 chain does not start by itself. Its validators have no

@@ -1871,7 +1871,15 @@ func (n *Node) authorizeMiningEngine(etherbase types.Address) error {
 // --p2p.priv-key): a regenerated id would cut this validator off every
 // other member's list. The node's own peer id is printed for the
 // operator's record.
+//
+// Without a member list the start is refused, unless
+// --consensus.no-member-list says that this is a test network: the budget for
+// failed signature checks tells members from strangers by this list.
 func (n *Node) setValidatorConnectionAllowlist(members []peer.ID, indexes map[peer.ID]int) error {
+	if len(members) == 0 && !n.config.NodeCfg.ConsensusNoMemberList {
+		return errors.New("a Profile-1 validator needs the peer ids of the consensus members (--consensus.member-peers); " +
+			"only a test network may do without them (--consensus.no-member-list)")
+	}
 	extra, err := p2p.ParsePeerIDs(n.config.P2PCfg.AllowPeers)
 	if err != nil {
 		return fmt.Errorf("configure p2p allow-peers: %w", err)
@@ -2180,6 +2188,11 @@ func (n *Node) Start() error {
 			if err := n.setValidatorConnectionAllowlist(members, memberIndexes); err != nil {
 				return err
 			}
+			extra, err := p2p.ParsePeerIDs(n.config.P2PCfg.AllowPeers)
+			if err != nil {
+				return fmt.Errorf("configure p2p allow-peers: %w", err)
+			}
+			svc.SetConfiguredPeers(configuredPeers(members, extra, n.config.P2PCfg.StaticPeers))
 		}
 		svc.SetBlockProducer(n.miner)
 		// Unwind notice (v1.4 item 1): a branch switch that reverts applied

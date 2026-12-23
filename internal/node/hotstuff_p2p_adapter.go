@@ -84,6 +84,28 @@ func (a *hotstuffP2PAdapter) DenyPeerFor(pid peer.ID, d time.Duration) {
 	}
 }
 
+// SetConsensusShed forwards the consensus service's refusal of a peer that is
+// over its share of checking time (p2p.Service has it, the P2P interface does
+// not). It must come before the router notes a message as seen, so that
+// another peer's copy is still delivered.
+func (a *hotstuffP2PAdapter) SetConsensusShed(topic string, take func(from peer.ID, data []byte) bool) {
+	if s, ok := a.P2P.(consensusShedder); ok {
+		s.SetConsensusShed(topic, take)
+		return
+	}
+	log.Error("ALARM hotstuff: the p2p layer cannot refuse consensus messages before they count as seen; "+
+		"their checks have no limit on this node", "p2p", fmt.Sprintf("%T", a.P2P))
+}
+
+type consensusShedder interface {
+	SetConsensusShed(topic string, take func(from peer.ID, data []byte) bool)
+}
+
+var (
+	_ consensusShedder = (*hotstuffP2PAdapter)(nil)
+	_ consensusShedder = (*p2p.Service)(nil)
+)
+
 // TopicPeerCount returns how many peers are subscribed to topic (zero when
 // the topic cannot be joined).
 func (a *hotstuffP2PAdapter) TopicPeerCount(topic string) int {

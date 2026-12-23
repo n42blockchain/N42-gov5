@@ -27,7 +27,7 @@ VRF-style randomness derived from CommitQC BLS aggregate signatures. Since the a
 - **Gas**: 10,000 base + input-dependent
 
 ### Baby Raptr DA Verification
-Data availability commitment in HotStuff proposals. Each proposal includes a `TxRootHash` — the transaction root of the proposed block. When the block is imported after execution, the actual transaction root is compared against the committed value. Mismatches return a `DAVerificationError`. Bounded by `MaxImportedBlocks` (64) to prevent memory growth.
+Each HotStuff proposal carries a `TxRootHash`, the transaction root of the proposed block. It is sent for compatibility and never read: the proposer's signature does not cover it. The header's transaction root, which the block hash covers, is checked against the body at import.
 
 - **Files**: `internal/consensus/hotstuff/proposal.go`
 

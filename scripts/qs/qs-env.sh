@@ -150,6 +150,9 @@ qs_build_args() {
         --data.dir "$d"
         --engine.miner --engine.etherbase "${QS_ADDRS[$i]}"
         --p2p.no-discovery
+        # Throwaway fleet: a Profile-1 validator starts without a member list
+        # only with this flag. Never on a real chain.
+        --consensus.no-member-list
         # Same-host mesh: advertise loopback only. Otherwise the node advertises
         # its PUBLIC ip, peers dial it at both 127.0.0.1 and that address, and
         # the duplicate connections churn libp2p.

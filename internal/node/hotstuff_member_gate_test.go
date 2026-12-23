@@ -37,3 +37,24 @@ func TestHotstuffAdapterForwardsDeny(t *testing.T) {
 	// A transport without a deny list: nothing happens, no panic.
 	newHotstuffP2PAdapter(struct{ p2p.P2P }{}).DenyPeerFor("flooder", time.Minute)
 }
+
+// shedRecorder is a P2P service that takes the consensus service's refusal.
+type shedRecorder struct {
+	p2p.P2P
+	topic string
+	take  func(peer.ID, []byte) bool
+}
+
+func (r *shedRecorder) SetConsensusShed(topic string, take func(peer.ID, []byte) bool) {
+	r.topic, r.take = topic, take
+}
+
+// The refusal must reach the router through the adapter: the consensus service
+// only sees the adapter.
+func TestAdapterForwardsConsensusShed(t *testing.T) {
+	rec := &shedRecorder{}
+	newHotstuffP2PAdapter(rec).SetConsensusShed("topic", func(id peer.ID, _ []byte) bool { return id == "flooder" })
+	if rec.topic != "topic" || rec.take == nil || !rec.take("flooder", nil) || rec.take("member", nil) {
+		t.Fatalf("not forwarded: %q %v", rec.topic, rec.take != nil)
+	}
+}

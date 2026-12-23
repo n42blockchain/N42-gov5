@@ -168,12 +168,20 @@ var nodeFlg = []cli.Flag{
 			"the member's validator index, e.g. 3=<id>; repeat or comma-separate). Non-empty turns the consensus member " +
 			"gate on: /hotstuff_direct and consensus_msg input from any other peer is ignored before decode, and a " +
 			"flooding peer is disconnected. On a Profile-1 validator the ids are also on the connection allowlist " +
-			"(see --p2p.allow-peers). Default empty (gate off)",
+			"(see --p2p.allow-peers), and it does not start without them (see --consensus.no-member-list). " +
+			"Elsewhere default empty (gate off)",
 		Category: "NODE",
 		Action: func(_ *cli.Context, v []string) error {
 			DefaultConfig.NodeCfg.ConsensusMemberPeers = v
 			return nil
 		},
+	},
+	&cli.BoolFlag{
+		Name: "consensus.no-member-list",
+		Usage: "TEST NETWORKS ONLY: let a Profile-1 validator start without --consensus.member-peers. Any peer can then " +
+			"connect to it and send it consensus messages to check",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusNoMemberList,
 	},
 	&cli.Float64Flag{
 		Name:        "consensus.peer-rate",
@@ -665,8 +673,9 @@ var (
 			"multiaddrs ending in /p2p/<id>; repeat or comma-separate). With --consensus.member-peers they form the " +
 			"connection allowlist: the validator accepts and dials connections only with these ids, the consensus " +
 			"members, the --p2p.peer static peers and the --p2p.relay-node, and needs a fixed peer id " +
-			"(--p2p.static-id or --p2p.priv-key). With neither flag set the validator runs without the allowlist " +
-			"and logs an ERROR line every minute (runbook R7 must then keep its consensus ports closed). " +
+			"(--p2p.static-id or --p2p.priv-key). With --consensus.no-member-list and neither flag set the validator " +
+			"runs without the allowlist and logs an ERROR line every minute (runbook R7 must then keep its " +
+			"consensus ports closed). " +
 			"Ignored on other nodes",
 		Action: func(_ *cli.Context, v []string) error {
 			DefaultConfig.P2PCfg.AllowPeers = v
