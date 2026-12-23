@@ -1,7 +1,7 @@
 # QS fleet weekly replay-sync runbook
 
 Weekly cycle that folds the live `mainnet_qmdb_staggered` fleet's new blocks
-into the canonical replay-v2 base (`E:\qs-replay-v4`), then restarts the fleet
+into the canonical replay-v2 base (`E:\qs-replay-hist-20261014`), then restarts the fleet
 on the freshly extended base. Result: the fleet always boots from a clean,
 compact-codec, gap-filled replay target, and the replay base never falls more
 than a week behind the live chain.
@@ -27,7 +27,7 @@ numbers). Companion doc for the eth-el side: `docs/ethel/weekly-update-runbook.m
   binary drives replay-v2 and the fleet (it is the `n42` CLI). Never mix: an old
   wk-style exe may silently ignore newer flags (see the 2026-08-09 codes-export
   trap in the ethel runbook).
-- `E:\qs-replay-v4` = current replay target (chaindata + checkpoint.json).
+- `E:\qs-replay-hist-20261014` = current replay target (chaindata + checkpoint.json).
 - `E:\deploy-7node.ps1` + `E:\qs-validators.md` (BLS keys, seed 0x42…42).
 - `sendbreak.exe` (AttachConsole + CTRL_BREAK broadcaster, source mirrors
   `cmd/n42/stop_windows.go`) — or `n42 stop`.
@@ -115,7 +115,8 @@ base's `sourceHead` (13,497,579 before this week's fold) matched the Windows
 old-mainnet's height exactly — that fingerprint is how the correct source was
 identified.
 
-**Do not use the 14,288,280 lineage as a base.** It is kept for reference only.
+**Do not use the 14,288,280 lineage as a base.** `E:\qs-replay-v4` was deleted
+2026-12-23.
 
 ### A source that is NOT the right one, on the same box
 
@@ -270,10 +271,10 @@ tail /e/qs-node0/log/n42.log   # last "commit-to-canonical phases" number = fina
 ```powershell
 Start-Process C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe -ArgumentList `
   'replay-v2','--source','<OLD-MAINNET DATADIR>','--target','<BASE>', `   # NOT a fleet node -- see Step 0
-  '--chain','mainnet_qmdb_staggered','--tree','qmdb', `
-  '--output','E:/qs-replay-v4/replay_stats.json' `
-  -RedirectStandardOutput E:\qs-replay-v4\replay-inc-<date>.log `
-  -RedirectStandardError E:\qs-replay-v4\replay-inc-<date>.err -WindowStyle Hidden
+  '--chain','mainnet_qmdb_staggered','--tree','qmdb','--qmdb-history','--block-witness', `
+  '--output','E:/qs-replay-hist-20261014/replay_stats-<date>.json' `
+  -RedirectStandardOutput E:\qs-replay-hist-20261014\replay-inc-<date>.log `
+  -RedirectStandardError E:\qs-replay-hist-20261014\replay-inc-<date>.err -WindowStyle Hidden
 ```
 
 - **`--source` MUST be the old-mainnet datadir, never a fleet node.** This
@@ -288,15 +289,17 @@ Start-Process C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe -ArgumentList `
   `resuming from checkpoint lastSourceBlock=<N> startBlock=<N+1>` and `--to 0`
   (default) auto-targets the source head. Verify the logged range matches
   Step 1's H before walking away.
-- All other flags stay default (compact codecs on, gap-fill on, undo-window 64,
-  qmdb-history off) — the same set the v3/v4 base was built with.
+- `--qmdb-history` and `--block-witness` are REQUIRED on this base: it was built
+  with the history layer and the witness table, and a run without either flag
+  leaves the new blocks out of them. All other flags stay default (compact
+  codecs on, gap-fill on, undo-window 64).
 - Detach with `Start-Process`, NOT a background shell — a reclaimed shell kills
   its children mid-write (learned 2026-08-09, ethel snapshot export).
 - Rate depends entirely on tx density: empty/light blocks replay at ~6,000
   blk/s, stress-test-era full blocks at ~150 blk/s. 2026-08-10: 708,139 blocks
   in ~1.2 h (~165 blk/s, ~200-tx blocks).
 
-GATE: exit clean + `replay_stats.json.currentBlock == H` +
+GATE: exit clean + `replay_stats-<date>.json.currentBlock == H` +
 `checkpoint.json.sourceHead == H`; when gap-fill inserted blocks,
 `checkpoint.json.number` is the **target** head (`H + synthetic blocks`), and
 its hash must equal the target canonical hash at that height. Also require
@@ -313,7 +316,8 @@ flag not listed stays at its default; the defaults of `--chain` (`mainnet_v2`) a
 | `--chain` | `mainnet_qmdb_staggered` | required |
 | `--tree` | `qmdb` | required (`jmt`, `bmt`, `mpt`, `trie` also exist) |
 | `--qmdb-undo-window` | 64 (default) | per-block undo records for the last N blocks; 0 disables |
-| `--qmdb-history` | off (default); on for Step 0c | full-history layer for any-height proofs; empty target only |
+| `--qmdb-history` | on (default is off) | full-history layer for any-height proofs; can only be started on an empty target (Step 0c), then every increment needs it |
+| `--block-witness` | on (default is off) | BlockWitness table; keeps it complete on this base |
 | `--fill-gaps` | true | fill timeline gaps with empty blocks |
 | `--gap-period` / `--gap-tolerance` | 8 / 15 s | fill period and the gap that triggers it |
 | `--gap-max` | 10000 | cap on synthetic blocks per gap (`cappedAt=10000` warning when hit) |
@@ -335,19 +339,19 @@ drive). Not used on this chain: `--bls-reseal` (+ `--bls-seed`, `--bls-pool-size
 
 The fleet now boots from the **era layout** (docs/QS_ANCIENT_ERA_DESIGN.md):
 hot MDBX (state + QMDB + navigation + recent window) + read-only
-`ancient-era` files. `E:\qs-replay-v4` stays the full canonical base; the
+`ancient-era` files. `E:\qs-replay-hist-20261014` stays the full canonical base; the
 seed artifact is derived from it each week:
 
 ```powershell
 # Seal (resume-safe: previously sealed eras are skipped — most weeks this
 # seals 0 or 1 new era). Can run concurrently with Step 2's replay: sealed
 # ranges are immutable.
-C:\N42\n42-ancient-seal.exe --source E:/qs-replay-v4 --out E:/qs-era-out --seal
+C:\N42\n42-ancient-seal.exe --source E:/qs-replay-hist-20261014 --out E:/qs-era-out --seal
 # Hot MDBX (AFTER Step 2 completes — cuts at the folded head):
-C:\N42\n42-ancient-seal.exe --source E:/qs-replay-v4 --out E:/qs-era-out --emit-hot
+C:\N42\n42-ancient-seal.exe --source E:/qs-replay-hist-20261014 --out E:/qs-era-out --emit-hot
 # Verify: full payload scrub + per-era sampled byte-compare vs the base
-C:\N42\n42-ancient.exe verify --dir E:/qs-era-out/ancient-era --deep --source E:/qs-replay-v4/chaindata --sample 64
-Copy-Item E:\qs-replay-v4\checkpoint.json E:\qs-era-out\checkpoint.json
+C:\N42\n42-ancient.exe verify --dir E:/qs-era-out/ancient-era --deep --source E:/qs-replay-hist-20261014/chaindata --sample 64
+Copy-Item E:\qs-replay-hist-20261014\checkpoint.json E:\qs-era-out\checkpoint.json
 ```
 
 GATE: verify prints `deep verify OK`; `SEAL_DONE.json` head == Step 2's

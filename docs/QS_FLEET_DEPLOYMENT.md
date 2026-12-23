@@ -9,7 +9,7 @@ procedure lives in `docs/QS_WEEKLY_REPLAY_SYNC.md`; this document is the
 (not committed).
 
 All host-specific paths reference the current single-host layout
-(`E:\qs-node0..6`, `E:\qs-replay-v4`, scripts on `E:\`). Private keys are
+(`E:\qs-node0..6`, `E:\qs-replay-hist-20261014`, scripts on `E:\`). Private keys are
 never reproduced here — they live only in `E:\qs-validators.md` and
 `E:\deploy-7node.ps1` on the operator host.
 
@@ -70,13 +70,16 @@ step (clean base, bounded node-dir growth) and a full re-execution audit.
 
 ```powershell
 Start-Process C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe -ArgumentList `
-  'replay-v2','--source','E:/qs-node0','--target','E:/qs-replay-v4', `
-  '--chain','mainnet_qmdb_staggered','--tree','qmdb', `
-  '--output','E:/qs-replay-v4/replay_stats-<date>.json' `
-  -RedirectStandardOutput E:\qs-replay-v4\replay-inc-<date>.log `
-  -RedirectStandardError E:\qs-replay-v4\replay-inc-<date>.err -WindowStyle Hidden
+  'replay-v2','--source','D:/mainnet/mainnet','--target','E:/qs-replay-hist-20261014', `
+  '--chain','mainnet_qmdb_staggered','--tree','qmdb','--qmdb-history','--block-witness', `
+  '--output','E:/qs-replay-hist-20261014/replay_stats-<date>.json' `
+  -RedirectStandardOutput E:\qs-replay-hist-20261014\replay-inc-<date>.log `
+  -RedirectStandardError E:\qs-replay-hist-20261014\replay-inc-<date>.err -WindowStyle Hidden
 ```
 
+- **`--source` is the old mainnet, never a fleet node**: fleet blocks are test
+  data and fork the base (`QS_WEEKLY_REPLAY_SYNC.md` Step 0). H below is the old
+  mainnet head.
 - `--source` / `--target` take the **datadir root**; the tool appends
   `/chaindata` itself (passing the chaindata path fails with an MDBX
   Accede-mode error).
@@ -102,7 +105,8 @@ Start-Process C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe -ArgumentList `
 | `--compact-headers/txs/receipts/logs/bodies` (on) | compact storage codecs (~4× smaller headers, 9× receipts); read path accepts both old and new encodings |
 | `--virtual-td` (on) | drops all-zero PoS TD rows; ReadTd synthesizes 0 |
 | `--qmdb-undo-window 64` | rolling per-block undo for recent-height proofs |
-| `--qmdb-history` (off) | full-history proof layer — not needed for the fleet base |
+| `--qmdb-history` (off) | full-history proof layer — pass it on every run: the current base carries it |
+| `--block-witness` (off) | BlockWitness table — pass it on every run: the current base carries it |
 | `--batch 100000` | blocks per MDBX commit; each batch logs its `qmdbRoot` |
 | `--snapshot-at-end` (on) | final state snapshot for fast node boot |
 | `--bls-reseal` (off) | only for the mobile-committee re-seal conversion experiments; NOT part of the weekly cycle |
@@ -127,7 +131,7 @@ Throughput reference: empty/light-era ~6,000 blk/s; stress-era ~200-tx blocks
 
 ```powershell
 foreach ($i in 0..6) { Move-Item E:\qs-node$i E:\qs-node$i-pre<date> }   # trigger re-seed
-pwsh -File E:\deploy-7node.ps1 -Data E:\qs-replay-v4 -Bin C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe
+pwsh -File E:\deploy-7node.ps1 -Data E:\qs-era-out-<date> -Bin C:\N42\N42-gov5\build\bin\n42-v5.7.<latest>.exe
 ```
 
 ### 4.1 Seeding semantics
@@ -239,7 +243,7 @@ acceptance.
 
 | Artifact | Policy |
 |---|---|
-| `E:\qs-replay-v4` | living canonical base; grows with each weekly increment (26 → 47 GB on 2026-08-10) |
+| `E:\qs-replay-hist-20261014` | living canonical base; grows with each weekly increment (90 GB on 2026-12-22) |
 | `E:\qs-replay-v3` | frozen 07-27 from-genesis ancestor; rebuild reference — do not extend |
 | `E:\qs-nodeN` | working fleet; ~2× base between reseeds |
 | `E:\qs-nodeN-pre<date>` | single rollback generation; rotate weekly |
