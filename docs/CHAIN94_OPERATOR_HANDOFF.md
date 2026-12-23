@@ -286,16 +286,15 @@ Each member goes through the steps below, inside the window.
    wait weakens it: the pin reads the record, but signs timeouts again and takes
    the floor from reports alone. Never reuse a key that signed on another
    copy of the datadir. How to read F and q: see "Reading F and q" below.
-   After a restart, main can start a little later than the pin in three cases.
-   None of them needs action, and none concerns the pin:
+   Three known limits of main after a restart. They cost a little time or a
+   repeated request, need no action, and do not concern the pin:
    - An abstention does not end with a CommitQC of the view the member is
      already locked on by a PrepareQC, unless the commit comes by a timely
      Decide. The next commit ends it.
    - The block of a CommitQC taken back from the record can still be asked for
      after the own chain has passed it, until its import notice.
-   - A certificate withheld for a missing block stays withheld longer than
-     needed when the committed head lies 256 or more blocks below the applied
-     head.
+   - A certificate can stay withheld although its block is here, when the
+     committed head lies 256 or more blocks below the applied head.
    A CommitQC found only in the timeout certificate of the record becomes the
    lock and the last committed QC. The member votes on blocks once it has that
    header; if the certificate conflicts with its own chain, it halts.
