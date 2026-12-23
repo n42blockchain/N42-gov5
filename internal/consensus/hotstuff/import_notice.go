@@ -15,8 +15,12 @@
 //
 // An unwind that has committed but not yet reported is not seen: a notice (or
 // a PrepareQC) in that moment is taken as if it had come just before the
-// unwind, a held CommitVote included, and the report then drops the mark. The
-// vote's block stays in the store by hash, as after any vote before an unwind.
+// unwind, a held CommitVote included, and the report then drops the mark. Such
+// a vote is worth what any vote before an unwind is: the block has a PrepareQC,
+// the lock on it is raised and written with the vote before the vote is signed
+// (journalCommitVote in processPrepareQC and, for the leader, in
+// tryFormPrepareQC and castLeaderSelfCommitVote), and header, body and
+// transactions stay in the store by hash.
 
 package hotstuff
 
