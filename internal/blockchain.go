@@ -1610,7 +1610,7 @@ func (bc *BlockChain) CommitToCanonicalWith(hash types.Hash, inTx func(kv.RwTx) 
 			// A refused block is not stored, but its kept header may show that
 			// the commit conflicts: that must halt, not wait for the block.
 			if h, ok := bc.strayHeaderOf(hash); ok {
-				if _, cerr := bc.commitConflictsWithFloor(tx, hash, h.parent, h.number); cerr != nil {
+				if _, cerr := bc.commitConflictsWithFloor(tx, hash, h.parent, h.number); errors.Is(cerr, consensus.ErrConflictingCommit) {
 					return cerr
 				}
 			}

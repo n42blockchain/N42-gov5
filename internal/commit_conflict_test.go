@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -12,7 +13,10 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/synclegacy"
+	"github.com/n42blockchain/N42/internal/testlog"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -240,5 +244,155 @@ func TestStrayHeadersAreKeptAndBounded(t *testing.T) {
 	bc.noteStrayHeaders(conflictBlock(8, types.Hash{}, 8), conflictBlock(9, types.Hash{}, 9))
 	if _, ok := bc.strayHeaderOf(b.Hash()); ok || bc.strayHeaders.Len() != 2 {
 		t.Fatal("the kept headers are not bounded")
+	}
+}
+
+// headerRun stores headers from the child of from up to height top, where the whole
+// block is stored, and returns that block and the hashes by height.
+func (f *conflictFixture) headerRun(t *testing.T, from *block.Block, top uint64, tag byte) (*block.Block, map[uint64]types.Hash) {
+	t.Helper()
+	n, parent := from.Number64().Uint64(), from.Hash()
+	hashes := map[uint64]types.Hash{n: parent}
+	var last *block.Block
+	if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+		for n++; n <= top; n++ {
+			last = conflictBlock(n, parent, tag)
+			rawdb.WriteHeader(tx, last.Header().(*block.Header))
+			parent = last.Hash()
+			hashes[n] = parent
+		}
+		return rawdb.WriteBlock(tx, last)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return last, hashes
+}
+
+func (f *conflictFixture) deleteHeader(t *testing.T, h types.Hash, n uint64) (restore func()) {
+	t.Helper()
+	var hdr *block.Header
+	if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+		hdr = rawdb.ReadHeader(tx, h, n)
+		if err := tx.Delete(modules.Headers, modules.HeaderKey(n, h)); err != nil {
+			return err
+		}
+		return tx.Delete(modules.HeaderNumber, h.Bytes())
+	}); err != nil || hdr == nil {
+		t.Fatal("no header to delete", err)
+	}
+	return func() {
+		if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeader(tx, hdr); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A commit far above the committed head is compared with it however many blocks lie
+// between: it goes through on its chain and conflicts beside it. While a header on
+// the way is missing it changes nothing, and it goes through once the header is here.
+func TestCommitFarAboveTheCommittedHead(t *testing.T) {
+	for _, top := range []uint64{40, 4105, 4106, 4110, 10_000} {
+		f := newConflictFixture(t)
+		if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		before := f.view(t)
+		beside, _ := f.headerRun(t, f.b1, top, 0xb0)
+		var ce *consensus.ConflictingCommitError
+		if err := f.bc.CommitToCanonical(beside.Hash()); !errors.As(err, &ce) || ce.Height != 9 || ce.Incoming != f.b.Hash() {
+			t.Fatalf("top %d: a commit beside the chain: %v", top, err)
+		}
+		if _, err := f.bc.CommitLineage(beside.Hash()); !errors.Is(err, consensus.ErrConflictingCommit) {
+			t.Fatalf("top %d: its lineage: %v", top, err)
+		}
+		requireSameCanon(t, before, f.view(t))
+
+		good, hashes := f.headerRun(t, f.a1, top, 0xa0)
+		for _, n := range []uint64{11, 30, top - 1} {
+			restore := f.deleteHeader(t, hashes[n], n)
+			if err := f.bc.CommitToCanonical(good.Hash()); !errors.Is(err, consensus.ErrCommitLinkUnknown) || errors.Is(err, consensus.ErrConflictingCommit) {
+				t.Fatalf("top %d without header %d: %v", top, n, err)
+			}
+			if on, err := f.bc.CommitLineage(good.Hash()); on || err != nil {
+				t.Fatalf("top %d without header %d: lineage %v %v", top, n, on, err)
+			}
+			requireSameCanon(t, before, f.view(t))
+			restore()
+		}
+		if err := f.bc.CommitToCanonical(good.Hash()); err != nil {
+			t.Fatalf("top %d: %v", top, err)
+		}
+		if v := f.view(t); v.marker != good.Hash() || v.head != good.Hash() || v.rows[10] != f.a1.Hash() || v.rows[9] != f.a.Hash() {
+			t.Fatalf("top %d: %+v", top, v)
+		}
+	}
+}
+
+// Without the header of the committed head nothing is compared, so nothing is
+// committed but that head itself.
+func TestCommitWithoutTheHeaderOfTheHead(t *testing.T) {
+	f := newConflictFixture(t)
+	if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	before := f.view(t)
+	restore := f.deleteHeader(t, f.a.Hash(), 9)
+	for _, b := range []*block.Block{f.b, f.b1, f.a1} {
+		if err := f.bc.CommitToCanonical(b.Hash()); !errors.Is(err, consensus.ErrCommitLinkUnknown) {
+			t.Fatalf("block %d: %v", b.Number64().Uint64(), err)
+		}
+	}
+	requireSameCanon(t, before, f.view(t))
+	restore()
+	if err := f.bc.CommitToCanonical(f.a1.Hash()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first refusal of a conflicting commit is an ERROR line, the next ones about the
+// same block are not.
+func TestConflictIsAnErrorLineOnce(t *testing.T) {
+	f := newConflictFixture(t)
+	if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int{1, 0, 0} {
+		lines := testlog.Lines(t, "CONFLICTING COMMIT REFUSED", func() {
+			if err := f.bc.CommitToCanonical(f.b.Hash()); !errors.Is(err, consensus.ErrConflictingCommit) {
+				t.Fatal(err)
+			}
+		})
+		if len(lines) != want || want == 1 && !strings.Contains(strings.ToLower(lines[0]), "level=error") {
+			t.Fatalf("attempt %d: %q", i+1, lines)
+		}
+	}
+	if lines := testlog.Lines(t, "CONFLICTING COMMIT REFUSED", func() { _ = f.bc.CommitToCanonical(f.b1.Hash()) }); len(lines) != 1 {
+		t.Fatalf("another block: %q", lines)
+	}
+}
+
+// BenchmarkCommitLink is the time to compare a commit with a committed head 100,000
+// blocks below it.
+func BenchmarkCommitLink(b *testing.B) {
+	const top = 100_000
+	db := memdb.NewTestDB(b)
+	start := conflictBlock(1, types.Hash{}, 1)
+	last := start.Header().(*block.Header)
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		rawdb.WriteHeader(tx, last)
+		for n := uint64(2); n <= top; n++ {
+			last = conflictBlock(n, last.Hash(), 1).Header().(*block.Header)
+			rawdb.WriteHeader(tx, last)
+		}
+		return rawdb.WriteHotStuffCommittedHead(tx, start.Hash())
+	}); err != nil {
+		b.Fatal(err)
+	}
+	bc := &BlockChain{ChainDB: db, ctx: context.Background()}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := bc.CommitLineage(last.Hash()); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package hotstuff
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -558,5 +559,31 @@ func TestPendingCommitsConcurrently(t *testing.T) {
 	s.retryDuePendingCommits(time.Now().Add(time.Hour))
 	if pcPending(s, h) {
 		t.Fatal("the commit is still pending")
+	}
+}
+
+// A commit whose link is not known yet is neither a conflict nor done: the member goes
+// on and tries it until the link shows which of the two it is.
+func TestCommitWithoutALinkWaits(t *testing.T) {
+	for _, conflicts := range []bool{false, true} {
+		s, c := newPendingRig(t)
+		h := pcHeader(t, s, 5000, types.Hash{1})
+		c.set(h, fmt.Errorf("a header is missing: %w", consensus.ErrCommitLinkUnknown))
+		pcCommit(s, 7, h)
+		now := time.Now()
+		for range 20 {
+			now = now.Add(maxPendingCommitPause)
+			s.retryDuePendingCommits(now)
+		}
+		if c.tries(h) != 21 || !pcPending(s, h) || s.SafetyHalted() {
+			t.Fatalf("%d tries, pending %v, halted %v", c.tries(h), pcPending(s, h), s.SafetyHalted())
+		}
+		if c.set(h, nil); conflicts {
+			c.set(h, &consensus.ConflictingCommitError{Target: h, TargetNumber: 5000})
+		}
+		s.retryDuePendingCommits(now.Add(maxPendingCommitPause))
+		if pcPending(s, h) || s.SafetyHalted() != conflicts {
+			t.Fatalf("conflicts %v: pending %v, halted %v", conflicts, pcPending(s, h), s.SafetyHalted())
+		}
 	}
 }

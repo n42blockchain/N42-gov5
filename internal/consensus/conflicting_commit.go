@@ -18,6 +18,11 @@ import (
 // never rewrite committed history.
 var ErrConflictingCommit = errors.New("commit conflicts with the committed chain")
 
+// ErrCommitLinkUnknown marks a commit that is neither shown to extend this node's
+// committed chain nor to conflict with it: a header between the two is not here.
+// The commit waits and is tried again.
+var ErrCommitLinkUnknown = errors.New("the link of the commit to the committed chain is not known here")
+
 // ForkedMemberAction is what an operator does when consensus names a branch
 // this node never applied. Clearing the consensus state is not it: the member
 // would forget its votes and could sign a second block in a view, and nothing
