@@ -316,6 +316,10 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 	// One value block per batch instead of arena views: the arena's only
 	// contract is stable views, which a block shared by the batch keeps.
 	vals := make([]byte, total)
+	foldW := ShardFoldWorkers
+	if foldW < 2 || !t.canFoldSharded() {
+		foldW = 0
+	}
 	t.BeginLeafBatch()
 	t2 := time.Now()
 
@@ -357,8 +361,8 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 	t4 := time.Now()
 
 	// Owner: the new slots' liveness bits and touched sets, then whatever
-	// must stay in op order.
-	for s := base; s < end; {
+	// must stay in op order. The sharded fold takes the first two over.
+	for s := base; s < end && foldW == 0; {
 		id := int(s / TwigSize)
 		tw := t.twigs[id]
 		stop := min(end, uint64(id+1)*TwigSize)
@@ -409,6 +413,9 @@ func (t *Tree) applyOpsSharded(ops []Op, workers int) {
 		t.rootDirty = true
 	}
 	t5 := time.Now()
+	if foldW > 0 {
+		t.foldSharded(base, end, foldW)
+	}
 	t.EndLeafBatch()
 	t.Root()
 	t.lastApply = ApplyPhases{

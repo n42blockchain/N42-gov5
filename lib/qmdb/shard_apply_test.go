@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -24,6 +25,14 @@ func withShardDeactWorkers(w int, fn func()) {
 	prev := ShardDeactWorkers
 	ShardDeactWorkers = w
 	defer func() { ShardDeactWorkers = prev }()
+	fn()
+}
+
+// withShardFoldWorkers runs fn with ShardFoldWorkers = w.
+func withShardFoldWorkers(w int, fn func()) {
+	prev := ShardFoldWorkers
+	ShardFoldWorkers = w
+	defer func() { ShardFoldWorkers = prev }()
 	fn()
 }
 
@@ -164,6 +173,10 @@ func TestShardApplyEquivalence(t *testing.T) {
 						for _, d := range []int{2, 5, 16} {
 							withShardDeactWorkers(d, func() { saEquivalence(t, idx, hist, size, w, blocks) })
 						}
+						withShardFoldWorkers(5, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+						withShardDeactWorkers(16, func() {
+							withShardFoldWorkers(16, func() { saEquivalence(t, idx, hist, size, w, blocks) })
+						})
 					})
 				}
 			}
@@ -334,4 +347,85 @@ func (c everyThirdMissing) ColdEntry(slot uint64) (Hash, []byte, bool) {
 		return Hash{}, nil, false
 	}
 	return c.ColdReader.ColdEntry(slot)
+}
+
+// TestShardSwitchesMixedBatches: chains of batches of any kind (keys that
+// repeat, keys out of order, none at all, a few, many, deletes only), some
+// inside a leaf batch the caller opened, leave the serial path's tree and
+// rows under the fold switch, lagged eviction included.
+func TestShardSwitchesMixedBatches(t *testing.T) {
+	const space = 12_000
+	for _, set := range [][2]int{{0, 16}, {16, 16}, {3, 2}} {
+		t.Run(fmt.Sprint(set), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(17))
+			seq, sh := newSANode("sharded", false), newSANode("sharded", false)
+			lags := []*EvictLag{{K: 2}, {K: 2}}
+			deleted := map[uint64]bool{}
+			for b := 0; b < 60; b++ {
+				var ops []Op
+				open := false
+				switch b % 10 {
+				case 1: // keys repeat, in and out of order
+					ops = saBlock(rng, 3000, space, deleted)
+					for i := 0; i < 500; i++ {
+						op := ops[rng.Intn(len(ops))]
+						if rng.Intn(3) > 0 {
+							op.Value = []byte{1, byte(i), byte(b)}
+						}
+						ops = append(ops, op)
+					}
+					if b%20 == 1 {
+						slices.SortStableFunc(ops, func(x, y Op) int { return bytes.Compare(x.KeyHash[:], y.KeyHash[:]) })
+					}
+				case 3, 4: // nothing
+				case 5:
+					ops = saBlock(rng, 1+rng.Intn(8), space, deleted)
+				case 7: // deletes only
+					ops = saBlock(rng, 2500, space, deleted)
+					for i := range ops {
+						ops[i].Value = nil
+					}
+				case 8:
+					ops, open = saBlock(rng, 4000, space, deleted), true
+				default:
+					ops = saBlock(rng, 1000+rng.Intn(8000), space, deleted)
+				}
+				run := func(n *saNode, lag *EvictLag, workers int) {
+					if open { // leaves wait to be folded when the batch starts
+						n.tr.BeginLeafBatch()
+						n.tr.Set(abKey(1), []byte{byte(b), 1})
+						n.tr.Set(abKey(space+uint64(b)), []byte{byte(b), 2})
+					}
+					n.apply(t, ops, workers, false)
+					lag.Evict(n.tr, n.flushed, n.flushed)
+				}
+				run(seq, lags[0], 0)
+				withShardDeactWorkers(set[0], func() {
+					withShardFoldWorkers(set[1], func() { run(sh, lags[1], 8) })
+				})
+				if !bytes.Equal(seq.undos[b].Marshal(), sh.undos[b].Marshal()) {
+					t.Fatalf("batch %d: undo records differ", b)
+				}
+				saCompare(t, fmt.Sprintf("batch %d", b), seq, sh, space+100)
+				if seq.tr.ResidentEntries() != sh.tr.ResidentEntries() || seq.tr.EntriesBase() != sh.tr.EntriesBase() {
+					t.Fatalf("batch %d: entry windows differ", b)
+				}
+				for k := uint64(0); k < space+100; k += 7 {
+					va, oka := seq.tr.Get(abKey(k))
+					vb, okb := sh.tr.Get(abKey(k))
+					if oka != okb || !bytes.Equal(va, vb) {
+						t.Fatalf("batch %d: key %d reads %x, serial %x", b, k, vb, va)
+					}
+				}
+			}
+			fresh := New()
+			fresh.SetCold(ColdReaderFromGetter(sh.store))
+			if err := fresh.LoadFrom(sh.store); err != nil {
+				t.Fatal(err)
+			}
+			if fresh.Root() != seq.tr.Root() {
+				t.Fatal("the reloaded tree has another root")
+			}
+		})
+	}
 }
