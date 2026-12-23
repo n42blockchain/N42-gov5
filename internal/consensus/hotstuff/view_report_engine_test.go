@@ -115,7 +115,21 @@ func v14Collect(t *testing.T, e *ConsensusEngine, net ViewReportNetwork, cfg Vie
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
-	RunViewReportCollection(ctx, e, net, cfg)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunViewReportCollection(ctx, e, net, cfg)
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case <-time.After(time.Millisecond):
+			if e.collected() > 0 {
+				endWithoutCommit(t, e)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +399,10 @@ func TestViewReportFloorJournalledFirst(t *testing.T) {
 	if err != nil || !set || floor != 12 {
 		t.Fatalf("floor %d set %v err %v", floor, set, err)
 	}
+	if st := j.load(t); st.VoteFloor != 0 || !st.VoteFloorPending || st.LeastVoteFloor != 12 {
+		t.Fatalf("journal floor %d pending %v least %d before a commit", st.VoteFloor, st.VoteFloorPending, st.LeastVoteFloor)
+	}
+	endWithoutCommit(t, e)
 	if st := j.load(t); st.VoteFloor != 12 || st.VoteFloorPending {
 		t.Fatalf("journal floor %d pending %v", st.VoteFloor, st.VoteFloorPending)
 	}
@@ -419,6 +437,7 @@ func TestViewReportFloorCoversOwnView(t *testing.T) {
 			if err != nil || !set || floor != tc.want {
 				t.Fatalf("floor %d set %v err %v, want %d", floor, set, err, tc.want)
 			}
+			endWithoutCommit(t, e)
 			if st := j.load(t); st.VoteFloor != tc.want || st.VoteFloorPending {
 				t.Fatalf("journalled floor %d pending %v, want %d", st.VoteFloor, st.VoteFloorPending, tc.want)
 			}
@@ -588,13 +607,20 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 		t.Fatal("journal-less start does not abstain")
 	}
 	s.startViewReports()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, pending := e.VoteFloor(); !pending || time.Now().After(deadline) {
-			break
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
+	wait("no floor collected", func() bool { return e.collected() == 22 })
+	if st := am43Load(t, base); st.VoteFloor != 0 || !st.VoteFloorPending {
+		t.Fatalf("the reports alone ended the abstention: floor %d pending %v", st.VoteFloor, st.VoteFloorPending)
+	}
+	commitTo(t, setup, e, 23, types.Hash{0x23}, types.Hash{0x20})
+	wait("the end is not in chaindata", func() bool { return !am43Load(t, base).VoteFloorPending })
 	s.cancel()
 	s.wg.Wait()
 	if floor, pending := e.VoteFloor(); pending || floor != 22 {

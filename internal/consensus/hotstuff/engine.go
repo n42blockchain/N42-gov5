@@ -441,6 +441,11 @@ type ConsensusEngine struct {
 	// Guarded by e.mu.
 	voteFloor    ViewNumber
 	floorPending bool
+	// collectedFloor is the highest floor this member collected from view
+	// reports while it abstains (abstain.go), 0 before that. leastFloor is the
+	// least operator floor of the record. reportersSeen is for the log only.
+	collectedFloor, leastFloor ViewNumber
+	reportersSeen              int
 	// operatorFloor is the floor given by the operator (SetOperatorVoteFloor)
 	// in this run, the only source a direct floor entry may use
 	// (EnterOperatorFloor). Not journalled: the entered view and the raised
@@ -530,6 +535,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		HighestTimeoutView:  e.roundState.HighestTimeoutView(),
 		VoteFloor:           e.voteFloor,
 		VoteFloorPending:    e.floorPending,
+		LeastVoteFloor:      max(e.leastFloor, e.collectedFloor),
 		SealReservedView:    e.sealReservedView,
 		SealReservedHash:    e.sealReservedHash,
 	}
@@ -2014,6 +2020,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	if e.restoreHalt != nil {
 		return e.restoreHalt
 	}
+	defer e.tryEndAbstentionLocked() // after the re-check below
 	defer e.recheckRestoreMarksLocked()
 	// Note: an observer/removed node (myIndex==NonMemberIndex) is NOT blocked here.
 	// It must process messages and imported blocks so its view advances and it can
@@ -2056,6 +2063,7 @@ func (e *ConsensusEngine) OnTimeout() error {
 	if !e.isMember() {
 		return nil // observer/removed nodes do not drive timeouts
 	}
+	e.tryEndAbstentionLocked()
 	return e.onTimeout()
 }
 

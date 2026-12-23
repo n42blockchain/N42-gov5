@@ -62,13 +62,23 @@ func p1FutureTimeout(setup *testSetup, sender int, view ViewNumber) *TimeoutMess
 	}
 }
 
-// jcJournalLessNode is validator 0 started without a journal (AM43
-// abstention) on a kv-backed journal, profile 1, with a recorder.
-func jcJournalLessNode(t *testing.T, setup *testSetup, base *Service) (*Service, *ConsensusEngine, chan EngineOutput, *jcRecorder) {
+// jcNode is validator 0 of a new chain on a kv-backed journal, profile 1, with a
+// recorder.
+func jcNode(t *testing.T, setup *testSetup, base *Service) (*Service, *ConsensusEngine, chan EngineOutput, *jcRecorder) {
 	t.Helper()
 	s, e, out := e7aService(t, setup, base)
 	e.EnableH2V4(p1TestIdentity)
 	e.SetProfile1(setup.vs)
+	// Floor 0, as at the start of a new chain, for the first start only: an
+	// abstaining member would sign no Timeout.
+	if err := base.db.View(context.Background(), func(tx kv.Tx) error {
+		if st, err := LoadConsensusState(tx); err != nil || st != nil {
+			return err
+		}
+		return s.SetOperatorVoteFloor(0)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.recoverState(); err != nil {
 		t.Fatal(err)
 	}
@@ -116,11 +126,7 @@ func checkSignedTimeouts(t *testing.T, outs []EngineOutput, rec *jcRecorder, fir
 func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
-	_, e, out, rec := jcJournalLessNode(t, setup, base)
-	if _, pending := e.VoteFloor(); !pending {
-		t.Fatal("journal-less start does not abstain")
-	}
-
+	_, e, out, rec := jcNode(t, setup, base)
 	for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
 		if err := p1Deliver(e, MsgTimeout, tm); err != nil {
 			t.Fatal(err)
@@ -161,13 +167,8 @@ func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
 		t.Fatalf("journalled JC does not verify: %v", err)
 	}
 
-	// The responder reports it, once the operator has said what the key signed:
-	// an abstaining member answers nobody.
+	// The responder reports it.
 	nonce := types.Hash{0x4a}
-	if _, err := e.BuildViewReport(nonce); !errors.Is(err, ErrViewReportWithheld) {
-		t.Fatalf("an abstaining member answered a view request: %v", err)
-	}
-	e.SetOperatorVoteFloor(5)
 	body, err := e.BuildViewReport(nonce)
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +190,7 @@ func TestJCWeakJoinJournalsJCBeforeTimeout(t *testing.T) {
 func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
-	_, e, _, _ := jcJournalLessNode(t, setup, base)
+	_, e, _, _ := jcNode(t, setup, base)
 	for _, tm := range []*TimeoutMessage{p1FutureTimeout(setup, 1, 5), p1FutureTimeout(setup, 3, 7)} {
 		if err := p1Deliver(e, MsgTimeout, tm); err != nil {
 			t.Fatal(err)
@@ -200,7 +201,7 @@ func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 	}
 
 	// Restart on the same journal.
-	_, e2, out2, rec2 := jcJournalLessNode(t, setup, base)
+	_, e2, out2, rec2 := jcNode(t, setup, base)
 	if e2.CurrentView() != 5 || !e2.roundState.TimedOutInView(5) {
 		t.Fatalf("restart: view %d timed out %v, want view 5 timed out", e2.CurrentView(), e2.roundState.TimedOutInView(5))
 	}
@@ -211,10 +212,6 @@ func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 		t.Fatalf("restart holds JC %+v, want view 4", held)
 	}
 	nonce := types.Hash{0x4b}
-	if _, err := e2.BuildViewReport(nonce); !errors.Is(err, ErrViewReportWithheld) {
-		t.Fatalf("an abstaining member answered a view request after a restart: %v", err)
-	}
-	e2.SetOperatorVoteFloor(5)
 	body, err := e2.BuildViewReport(nonce)
 	if err != nil {
 		t.Fatal(err)
@@ -235,16 +232,16 @@ func TestJCRestartAfterWeakJoinRecoversJC(t *testing.T) {
 	}
 }
 
-// TestJCJournalLessNodeTimesOutOnlyItsView (AM43 rule-3 erratum): a
-// journal-less node in view 1 sees one Timeout for view 9 (f of them): it
+// TestJCNodeTimesOutOnlyItsView (AM43 rule-3 erratum): a
+// node with a new journal in view 1 sees one Timeout for view 9 (f of them): it
 // signs no Timeout for view 9 and times out view 1 only. With f + 1 it
 // (views 9 and 11) it joins view 9 by the weak-sync join and then times
 // out 9, holding the JC of view 8. Every Timeout it sends is for the view it is in and rests on
 // a journalled certificate >= w - 1.
-func TestJCJournalLessNodeTimesOutOnlyItsView(t *testing.T) {
+func TestJCNodeTimesOutOnlyItsView(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	base, _ := newTestServiceWithDB(t, setup)
-	_, e, out, rec := jcJournalLessNode(t, setup, base)
+	_, e, out, rec := jcNode(t, setup, base)
 	start := e.CurrentView()
 	if err := p1Deliver(e, MsgTimeout, p1FutureTimeout(setup, 1, 9)); err != nil {
 		t.Fatal(err)
@@ -257,7 +254,7 @@ func TestJCJournalLessNodeTimesOutOnlyItsView(t *testing.T) {
 	}
 	outs := drainOutputs(out)
 	if views := checkSignedTimeouts(t, outs, rec, 0); fmt.Sprint(views) != fmt.Sprint([]ViewNumber{start}) {
-		t.Fatalf("journal-less node timed out %v, want only its view %d", views, start)
+		t.Fatalf("the node timed out %v, want only its view %d", views, start)
 	}
 	if err := p1Deliver(e, MsgTimeout, p1FutureTimeout(setup, 2, 11)); err != nil {
 		t.Fatal(err)
@@ -267,9 +264,6 @@ func TestJCJournalLessNodeTimesOutOnlyItsView(t *testing.T) {
 	}
 	if views := checkSignedTimeouts(t, drainOutputs(out), rec, len(outs)); fmt.Sprint(views) != "[9]" {
 		t.Fatalf("after the join timed out %v, want [9]", views)
-	}
-	if _, pending := e.VoteFloor(); !pending {
-		t.Fatal("the join ended the abstention")
 	}
 }
 
