@@ -3711,8 +3711,10 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 		if cr, ok := execRootOf(cur); ok && treeRoot == cr {
 			target, targetHash := cur.Number.Uint64(), cur.Hash()
 			var reverted []types.Hash
-			if werr := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
-				reverted = appliedAbove(tx, target)
+			if werr := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) (err error) {
+				if reverted, err = appliedAbove(tx, target); err != nil {
+					return err
+				}
 				return realignAppliedToTree(tx, target, targetHash, bc.qmdbHistoryRequested)
 			}); werr != nil {
 				return fmt.Errorf("tree at %d/%x but three-state realign failed: %w", target, targetHash[:8], werr)
@@ -3737,21 +3739,22 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 }
 
 // appliedAbove returns the blocks of the applied marker's lineage above
-// height target, highest first.
-func appliedAbove(tx kv.Tx, target uint64) (hashes []types.Hash) {
+// height target, highest first. A header missing on the way ends the list.
+func appliedAbove(tx kv.Tx, target uint64) (hashes []types.Hash, err error) {
 	num, hash, ok, err := rawdb.ReadQMDBApplied(tx)
 	if err != nil || !ok {
-		return nil
+		return nil, err
 	}
 	for h := types.Hash(hash); num > target && len(hashes) < qmdbRealignMaxDepth; num-- {
 		hashes = append(hashes, h)
 		hdr := rawdb.ReadHeader(tx, h, num)
 		if hdr == nil {
+			log.Warn("realign: a reverted block has no header, older ones are not reported", "number", num, "hash", h)
 			break
 		}
 		h = hdr.ParentHash
 	}
-	return hashes
+	return hashes, nil
 }
 
 // qmdbRealignMaxDepth caps how many blocks a discontinuity realign may roll
