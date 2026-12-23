@@ -278,11 +278,13 @@ func (m *Miner) TriggerBlockProduction(parentHash types.Hash) {
 	default:
 		// The queue slot is taken. If a SPECULATIVE request is what occupies
 		// it, evict it — a real trigger must never be dropped in favour of a
-		// guess. If a real request occupies it, keep the old semantics: it
-		// will produce for this head.
+		// guess. A real request on the same parent stays: it will produce for
+		// this head. One on another parent is replaced: consensus names the
+		// parent it can propose on now. A build already running is not
+		// touched; the request runs after it.
 		select {
 		case old := <-m.worker.newWorkCh:
-			if !old.speculative {
+			if !old.speculative && old.parentHash == parentHash {
 				// Put the real request back; drop ours as before.
 				select {
 				case m.worker.newWorkCh <- old:
@@ -295,7 +297,7 @@ func (m *Miner) TriggerBlockProduction(parentHash types.Hash) {
 		}
 		select {
 		case m.worker.newWorkCh <- req:
-			log.Info("miner: build triggered (leader view, evicted speculative)", "parent", parentHash.Hex()[:12])
+			log.Info("miner: build triggered (leader view, replaced the waiting request)", "parent", parentHash.Hex()[:12])
 		default:
 			log.Info("miner: build request already pending, trigger skipped")
 		}

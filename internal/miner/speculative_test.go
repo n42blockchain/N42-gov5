@@ -47,10 +47,9 @@ func TestTakeSpecTaskSemantics(t *testing.T) {
 	}
 }
 
-// TestTriggerEvictsSpeculativeOnly pins the queue policy: a real trigger must
-// never be dropped because a speculative request holds the slot, and must
-// never evict another real request.
-func TestTriggerEvictsSpeculativeOnly(t *testing.T) {
+// The queue policy: a real trigger replaces a waiting speculative request and a real one
+// on another parent, and is dropped when one on its own parent already waits.
+func TestTriggerReplacesTheWaitingRequest(t *testing.T) {
 	w := &worker{newWorkCh: make(chan *newWorkReq, 1), running: 1}
 	m := &Miner{worker: w}
 
@@ -69,17 +68,29 @@ func TestTriggerEvictsSpeculativeOnly(t *testing.T) {
 		t.Fatalf("no request queued after eviction")
 	}
 
-	// Slot held by a REAL request: the new trigger is dropped, the old kept.
 	held := &newWorkReq{speculative: false, parentHash: types.Hash{0x02}, interrupt: new(atomic.Int32)}
+	w.newWorkCh <- held
+	m.TriggerBlockProduction(types.Hash{0x02})
+	select {
+	case got := <-w.newWorkCh:
+		if got != held {
+			t.Fatal("a second trigger on the same parent replaced the waiting request")
+		}
+	default:
+		t.Fatalf("queued real request vanished")
+	}
 	w.newWorkCh <- held
 	m.TriggerBlockProduction(types.Hash{0x03})
 	select {
 	case got := <-w.newWorkCh:
-		if got.parentHash != (types.Hash{0x02}) {
-			t.Fatalf("real request was evicted by a later trigger: got parent %x", got.parentHash)
+		if got.speculative || got.parentHash != (types.Hash{0x03}) {
+			t.Fatalf("the later parent does not wait: got parent %x", got.parentHash)
 		}
 	default:
-		t.Fatalf("queued real request vanished")
+		t.Fatalf("no request waits")
+	}
+	if len(w.newWorkCh) != 0 {
+		t.Fatal("two requests")
 	}
 }
 
