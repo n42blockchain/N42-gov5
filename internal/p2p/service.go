@@ -52,6 +52,7 @@ const (
 
 // Service for managing peer to peer (p2p) networking.
 type Service struct {
+	consensusShed  atomic.Pointer[consensusShed] // consensus_shed.go
 	started        atomic.Bool
 	isPreGenesis   atomic.Bool
 	handshakeReady chan struct{}

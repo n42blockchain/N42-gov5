@@ -272,6 +272,7 @@ func (s *Service) pubsubOptions() []pubsub.Option {
 		pubsub.WithSeenMessagesTTL(seenMessagesTTL),
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithRawTracer(gossipTracer{host: s.host}),
+		pubsub.WithAppSpecificRpcInspector(s.inspectRPC),
 	}
 	// Peer scoring defends against peers this node did not choose. With
 	// discovery off the peer set is exactly the explicit --p2p.peer list, so
