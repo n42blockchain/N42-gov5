@@ -14,6 +14,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -173,7 +174,7 @@ func TestQCEntryCrashDecideControl(t *testing.T) {
 // TestQCEntryCrashViewReportAdoption: view 61 entered by a QC(60) adopted
 // from a V14-1 view report (AdoptViewReport), Timeout(61) signed, crash.
 // After the restart the node reports the entry QC (enter 61), not the
-// clamped lock.
+// clamped lock, once the block of that QC is here (ruling 52).
 func TestQCEntryCrashViewReportAdoption(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	s, e, _ := qcEntryNode(t, setup)
@@ -206,6 +207,13 @@ func TestQCEntryCrashViewReportAdoption(t *testing.T) {
 		t.Fatalf("entry QC restored as the lock: lock QC(%d)", lock.View)
 	}
 	nonce := types.Hash{0x61}
+	// Ruling 52: not before block 60 is here.
+	if _, err := e2.BuildViewReport(nonce); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("view report without block 60: %v", err)
+	}
+	if err := e2.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: b60}); err != nil {
+		t.Fatal(err)
+	}
 	body, err := e2.BuildViewReport(nonce)
 	if err != nil {
 		t.Fatal(err)
