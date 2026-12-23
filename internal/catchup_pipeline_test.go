@@ -360,6 +360,41 @@ func sameHistoryRow(t *testing.T, a, b string) bool {
 	return ka == kb && decode(va).Equals(decode(vb))
 }
 
+// Two encodings of the same numbers are equal; a missing number, another number
+// or another key is not.
+func TestSameHistoryRow(t *testing.T) {
+	row := func(key string, runs bool, numbers ...uint64) string {
+		m := roaring64.BitmapOf(numbers...)
+		if runs {
+			m.RunOptimize()
+		}
+		v, err := m.ToBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%s=%x", key, v)
+	}
+	array := row("aa", false, 3, 4, 5, 6, 7, 8, 9)
+	runs := row("aa", true, 3, 4, 5, 6, 7, 8, 9)
+	if array == runs {
+		t.Fatal("the two encodings do not differ")
+	}
+	for _, c := range []struct {
+		name, a, b string
+		same       bool
+	}{
+		{"two encodings", array, runs, true},
+		{"last missing", array, row("aa", true, 3, 4, 5, 6, 7, 8), false},
+		{"middle missing", array, row("aa", true, 3, 4, 5, 7, 8, 9), false},
+		{"another number", array, row("aa", true, 3, 4, 5, 6, 7, 8, 10), false},
+		{"another key", array, row("ab", true, 3, 4, 5, 6, 7, 8, 9), false},
+	} {
+		if sameHistoryRow(t, c.a, c.b) != c.same || sameHistoryRow(t, c.b, c.a) != c.same {
+			t.Errorf("%s: want same %v", c.name, c.same)
+		}
+	}
+}
+
 func cupRequireSameTables(t *testing.T, want, got map[string][]string) {
 	t.Helper()
 	tables := make([]string, 0, len(want))
