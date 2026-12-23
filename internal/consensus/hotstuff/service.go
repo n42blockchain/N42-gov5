@@ -2232,7 +2232,6 @@ func (s *Service) recoverState() error {
 	if err := s.applyVoteFloor(ce, state, noJournal); err != nil {
 		return err
 	}
-	logV14StartRule(ce, state, noJournal)
 
 	if s.reportPersistedStateDivergence(state) == persistedStateConsistent {
 		// The committed block is canonical here; if it is also applied (on
@@ -2274,10 +2273,42 @@ func (s *Service) recoverState() error {
 		if !marker {
 			return types.Hash{}, false
 		}
-		return s.appliedOnRecovery(hash, false)
+		if parent, ok := s.appliedOnRecovery(hash, false); ok {
+			return parent, true
+		}
+		return s.belowCommittedOnRecovery(hash, state.LastCommittedQC.BlockHash)
 	})
+	logV14StartRule(ce, state, noJournal)
 
 	return nil
+}
+
+// belowCommittedOnRecovery reports whether block hash is canonical below the
+// applied committed block: a certificate can be older than the lineage that
+// appliedOnRecovery walks.
+func (s *Service) belowCommittedOnRecovery(hash, committed types.Hash) (parent types.Hash, ok bool) {
+	if _, applied := s.appliedOnRecovery(committed, false); !applied {
+		return types.Hash{}, false
+	}
+	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
+		number, head := rawdb.ReadHeaderNumber(tx, hash), rawdb.ReadHeaderNumber(tx, committed)
+		if number == nil || head == nil || *number >= *head {
+			return nil
+		}
+		for _, x := range []struct {
+			number uint64
+			hash   types.Hash
+		}{{*number, hash}, {*head, committed}} {
+			if canonical, err := rawdb.ReadCanonicalHash(tx, x.number); err != nil || canonical != x.hash {
+				return err
+			}
+		}
+		if hdr := rawdb.ReadHeader(tx, hash, *number); hdr != nil {
+			parent, ok = hdr.ParentHash, true
+		}
+		return nil
+	})
+	return parent, ok
 }
 
 // journalRestartPlan applies plan to state and, when it changes the
