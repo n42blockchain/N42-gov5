@@ -103,7 +103,7 @@ func (s *Service) InterceptAccept(n network.ConnMultiaddrs) (allow bool) {
 // is allowed. Rejects peers off the Profile-1 validator connection allowlist
 // (allowlist.go), bad peers and inbound connections at peer limit. The limit
 // does not hold for a configured peer: strangers that came first must not keep
-// it out. The excess is at most the number of configured peers.
+// it out. The exemption adds at most the number of configured peers.
 func (s *Service) InterceptSecured(dir network.Direction, pid peer.ID, _ network.ConnMultiaddrs) (allow bool) {
 	if !s.allowedByListDir(pid, dir) {
 		return false

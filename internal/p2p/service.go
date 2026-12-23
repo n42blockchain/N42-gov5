@@ -187,6 +187,9 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		ids := make([]peer.ID, 0, len(s.protectedPeers))
 		for id := range s.protectedPeers {
 			ids = append(ids, id)
+			// Nor may the connection manager close them when strangers hold
+			// too many connections: it trims those with the fewest streams.
+			s.host.ConnManager().Protect(id, "static")
 		}
 		s.peers.SetTrusted(ids)
 	}
