@@ -220,7 +220,7 @@ type Node struct {
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
 	hotstuffService    *hotstuff.Service        // HotStuff BFT consensus service (nil if not using HotStuff)
-	hotstuffFollower   *hotstuff.DecideFollower // commit follower of a profile-1 non-validator (nil otherwise)
+	hotstuffFollower   *hotstuff.DecideFollower // commit follower of a profile-1 node without a consensus engine (nil otherwise)
 	bundlerService     *bundler.BundlerService  // ERC-4337 bundler service (nil if disabled)
 	peerdasService     *peerdas.Service         // PeerDAS (EIP-7594) data availability service (nil if disabled)
 	ddnSigner          *ddnreceipt.Signer
@@ -382,6 +382,16 @@ func resolveBridgeValidatorSet(engine consensus.Engine) *hotstuff.ValidatorSet {
 	return hs.Engine().CurrentValidatorSet()
 }
 
+// cohortPublisher is the gossip layer the cohort relay uses: none when the
+// cohort topics are not gossip topics (Profile 1, G2/AM34), so the relay
+// neither subscribes to nor publishes on them.
+func cohortPublisher(pub p2p.P2P) mobileverify.PacketPublisher {
+	if pub == nil || !p2p.IsGossipTopic(p2p.MobileCohortIndexTopicFormat) {
+		return nil
+	}
+	return pub
+}
+
 // buildCohortAuth returns the reporter-authentication hooks for the cohort
 // relay: a signer using this node's validator BLS key and a verifier that
 // accepts an announcement only if its reporter is a current validator and the
@@ -396,16 +406,6 @@ func resolveBridgeValidatorSet(engine consensus.Engine) *hotstuff.ValidatorSet {
 // key whose validator set is known without a consensus engine (profile 1)
 // gets a nil signer and a working verifier: verify-only. The validator set is
 // read fresh on every verification so epoch rotations are honoured.
-// cohortPublisher is the gossip layer the cohort relay uses: none when the
-// cohort topics are not gossip topics (Profile 1, G2/AM34), so the relay
-// neither subscribes to nor publishes on them.
-func cohortPublisher(pub p2p.P2P) mobileverify.PacketPublisher {
-	if pub == nil || !p2p.IsGossipTopic(p2p.MobileCohortIndexTopicFormat) {
-		return nil
-	}
-	return pub
-}
-
 func (n *Node) buildCohortAuth() (mobileverify.CohortSigner, mobileverify.CohortVerifier, error) {
 	if _, ok := resolveHotStuffEngine(n.engine); !ok {
 		return nil, nil, nil
@@ -1869,10 +1869,6 @@ func (n *Node) authorizeMiningEngine(etherbase types.Address) error {
 	return nil
 }
 
-// startHotStuffDecideFollower makes a profile-1 node that runs no consensus
-// engine (no validator key) follow the committed chain: without it the node
-// imports and executes every block but its canonical head, moved only by a
-// HotStuff commit, never leaves genesis. No-op on other chains and engines.
 // setValidatorConnectionAllowlist turns on the Profile-1 validator
 // connection allowlist (internal/p2p/allowlist.go): the consensus members,
 // the --p2p.allow-peers relays and followers, and (added by the p2p layer)
@@ -1937,11 +1933,31 @@ func p2pIdentityFixedBy(cfg *conf.P2PConfig) string {
 	return ""
 }
 
+// warnIdleValidatorKeys names by index the validators of the set whose key file is
+// in place. This process runs no consensus engine, so it doesn't vote with them. Only
+// the names of the files are looked at.
+func (n *Node) warnIdleValidatorKeys(hs *hotstuff.HotStuff) {
+	vs := hs.Profile1ValidatorSet()
+	if vs == nil {
+		return
+	}
+	for i, addr := range vs.Addresses() {
+		if hotstuff.HasBLSKeyFile(n.keyDir, addr) {
+			log.Warn("hotstuff: a key file of a validator is in place but no consensus engine runs; this process doesn't vote", "validator", i)
+		}
+	}
+}
+
+// startHotStuffDecideFollower makes a profile-1 node that runs no consensus
+// engine follow the committed chain: without it the node imports and executes
+// every block but its canonical head, moved only by a HotStuff commit, never
+// leaves genesis. No-op on other chains and engines.
 func (n *Node) startHotStuffDecideFollower() error {
 	hs, ok := resolveHotStuffEngine(n.engine)
 	if !ok || hs.Engine() != nil || !n.config.ChainCfg.IsProfile1() || n.p2p == nil {
 		return nil
 	}
+	n.warnIdleValidatorKeys(hs)
 	realBC, ok := n.blockChain.(*internal.BlockChain)
 	if !ok {
 		return errors.New("hotstuff decide follower: concrete blockchain unavailable")

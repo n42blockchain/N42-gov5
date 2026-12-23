@@ -22,6 +22,29 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
+// blsKeyFiles are the names of the key file of addr in keyDir, with and without 0x.
+func blsKeyFiles(keyDir string, addr types.Address) []string {
+	addrHex := strings.ToLower(addr.Hex())
+	return []string{
+		filepath.Join(keyDir, fmt.Sprintf("bls_%s.key", addrHex)),
+		filepath.Join(keyDir, fmt.Sprintf("bls_%s.key", strings.TrimPrefix(addrHex, "0x"))),
+	}
+}
+
+// HasBLSKeyFile reports whether a key file of addr is in keyDir. The file is not
+// opened.
+func HasBLSKeyFile(keyDir string, addr types.Address) bool {
+	if keyDir == "" {
+		return false
+	}
+	for _, path := range blsKeyFiles(keyDir, addr) {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadBLSKeyFromDir loads a BLS secret key for the given address from the keystore directory.
 // The key file must be named "bls_<address_hex>.key" and contain the hex-encoded 32-byte secret key.
 func LoadBLSKeyFromDir(keyDir string, addr types.Address) (blscommon.SecretKey, error) {
@@ -30,17 +53,11 @@ func LoadBLSKeyFromDir(keyDir string, addr types.Address) (blscommon.SecretKey, 
 	}
 
 	addrHex := strings.ToLower(addr.Hex())
-	// Try both with and without 0x prefix in the filename.
-	candidates := []string{
-		filepath.Join(keyDir, fmt.Sprintf("bls_%s.key", addrHex)),
-		filepath.Join(keyDir, fmt.Sprintf("bls_%s.key", strings.TrimPrefix(addrHex, "0x"))),
-	}
-
 	// The first candidate that exists is the key file. A key file other
 	// users can access is refused, not skipped (secretfile.Read).
 	var data []byte
 	var err error
-	for _, path := range candidates {
+	for _, path := range blsKeyFiles(keyDir, addr) {
 		data, err = secretfile.Read(path)
 		if err == nil || !os.IsNotExist(err) {
 			break
