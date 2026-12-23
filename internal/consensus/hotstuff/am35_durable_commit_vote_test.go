@@ -226,8 +226,8 @@ func TestAM35ServiceLegacyUnchanged(t *testing.T) {
 
 // Service level (v1.4 item 1): the blockchain's unwind notice drops the
 // engine's import mark and the notify dedup entry of a reverted block, so the
-// re-import's notice reaches the engine again. A block on the committed chain
-// is never dropped, and a legacy chain ignores the notice.
+// re-import's notice reaches the engine again. A committed block that was
+// reverted (a realign to an older tree) loses its marks too, and a legacy chain ignores the notice.
 func TestServiceUnwindNoticeDropsImportMarks(t *testing.T) {
 	s, setup, _, _ := hsTNewNotifyService(t)
 	s.engine.chainConfig = &params.ChainConfig{N42Profile: params.N42Profile1}
@@ -263,8 +263,8 @@ func TestServiceUnwindNoticeDropsImportMarks(t *testing.T) {
 	if eng, n := marked(reverted); eng || n {
 		t.Fatalf("reverted block still marked: engine=%v notified=%v", eng, n)
 	}
-	if eng, n := marked(committed); !eng || !n {
-		t.Fatalf("committed block lost its marks: engine=%v notified=%v", eng, n)
+	if eng, n := marked(committed); eng || n {
+		t.Fatalf("reverted committed block still marked: engine=%v notified=%v", eng, n)
 	}
 	for _, h := range s.notifiedFIFO {
 		if h == reverted {
@@ -272,9 +272,11 @@ func TestServiceUnwindNoticeDropsImportMarks(t *testing.T) {
 		}
 	}
 	// The re-import is not deduplicated away.
-	s.NotifyBlockImported(reverted, types.Hash{})
-	if eng, n := marked(reverted); !eng || !n {
-		t.Fatalf("re-import not delivered: engine=%v notified=%v", eng, n)
+	for _, h := range []types.Hash{committed, reverted} {
+		s.NotifyBlockImported(h, types.Hash{})
+		if eng, n := marked(h); !eng || !n {
+			t.Fatalf("re-import not delivered: engine=%v notified=%v", eng, n)
+		}
 	}
 
 	// Legacy chain: the notice is ignored.

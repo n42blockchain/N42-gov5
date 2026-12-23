@@ -20,17 +20,15 @@ package hotstuff
 
 import (
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
-	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // DropUnwoundImports forgets the import marks (importedBlocks, notDurable)
 // of blocks the execution side reverted, so a re-proposal of one waits for
-// a new durable import before this node votes on it. The engine's committed
-// block is never dropped: the unwind cannot revert it, so a notice naming it
-// is a bug upstream and is logged and skipped. Returns how many marks were
-// dropped. A no-op outside profile 1.
+// a new durable import before this node votes on it. That goes for the last
+// committed block too: a branch switch never reverts it, but a realign to an
+// older tree can, and then its state is as gone as any other's. Returns how
+// many marks were dropped. A no-op outside profile 1.
 func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -48,8 +46,7 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 			continue
 		}
 		if h == committed {
-			log.Error("hotstuff: unwind notice names the committed block, import mark kept", "hash", h)
-			continue
+			log.Warn("hotstuff: the committed block was unwound, it counts again once re-imported", "hash", h)
 		}
 		if e.importedBlocks[h] {
 			drop[h] = struct{}{}
@@ -78,60 +75,20 @@ func (e *ConsensusEngine) DropUnwoundImports(hashes []types.Hash) int {
 }
 
 // NotifyBlocksUnwound is the blockchain's unwind hook: hashes are the applied
-// blocks a branch switch reverted, reported after the unwind transaction
-// committed. Profile 1 only (see the file comment). Blocks at or below the
-// committed head on the canonical chain are skipped: the unwind refuses to
-// revert them, so they cannot legitimately appear here. The engine marks go
+// blocks a branch switch or a realign to the tree reverted, reported after the
+// unwind transaction committed. Profile 1 only (see the file comment). All of
+// them are taken, committed ones included: the caller names what it reverted,
+// and a mark that outlives its state would release a vote. The engine marks go
 // first, then the notify dedup, so a stale import notice racing this call is
 // still deduplicated and the re-import's notice reaches the engine.
 func (s *Service) NotifyBlocksUnwound(hashes []types.Hash) {
 	if !s.durableCommitVote() || len(hashes) == 0 {
 		return
 	}
-	hashes = s.dropCommittedFromUnwind(hashes)
-	if len(hashes) == 0 {
-		return
-	}
 	if ce := s.engine.Engine(); ce != nil {
 		ce.DropUnwoundImports(hashes)
 	}
 	s.forgetNotifiedImports(hashes)
-}
-
-// dropCommittedFromUnwind filters out hashes that sit on the committed
-// chain: at or below the HotStuff committed head and canonical at their
-// height (the blockchain's committed-block floor, re-checked here).
-func (s *Service) dropCommittedFromUnwind(hashes []types.Hash) []types.Hash {
-	if s.db == nil {
-		return hashes
-	}
-	out := make([]types.Hash, 0, len(hashes))
-	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
-		var committedNum uint64
-		haveCommitted := false
-		if ch := rawdb.ReadHotStuffCommittedHead(tx); ch != (types.Hash{}) {
-			if hn := rawdb.ReadHeaderNumber(tx, ch); hn != nil {
-				committedNum, haveCommitted = *hn, true
-			}
-		}
-		for _, h := range hashes {
-			if haveCommitted {
-				if n := rawdb.ReadHeaderNumber(tx, h); n != nil && *n <= committedNum {
-					if c, err := rawdb.ReadCanonicalHash(tx, *n); err == nil && c == h {
-						log.Error("hotstuff: unwind notice names a committed block, ignored", "hash", h, "number", *n)
-						continue
-					}
-				}
-			}
-			out = append(out, h)
-		}
-		return nil
-	}); err != nil {
-		// Not known: all of them. The engine keeps its own committed block.
-		log.Warn("hotstuff: unwind notice taken without the committed-block check", "err", err)
-		return hashes
-	}
-	return out
 }
 
 // forgetNotifiedImports removes hashes from the import-notice dedup set

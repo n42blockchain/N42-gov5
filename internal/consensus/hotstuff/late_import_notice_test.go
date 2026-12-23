@@ -221,9 +221,9 @@ func TestLateImportNoticeOwnBlockAfterAFailedRead(t *testing.T) {
 	}
 }
 
-// An unwind notice whose read of the committed head fails still drops the
-// marks and counts.
-func TestUnwindNoticeWithoutTheCommittedCheck(t *testing.T) {
+// An unwind notice needs nothing from the store: it drops the marks and counts
+// even when no read succeeds.
+func TestUnwindNoticeNeedsNoStore(t *testing.T) {
 	l := newLateNotice(t, true)
 	l.s.NotifyBlockImported(l.a, types.Hash{})
 	before := l.e.UnwindCount()

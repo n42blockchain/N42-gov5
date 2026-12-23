@@ -116,8 +116,8 @@ func TestP1RevertedBlockReproposedSameHash(t *testing.T) {
 	}
 }
 
-// The unwind notice is a no-op outside profile 1 and never drops the
-// engine's committed block.
+// The unwind notice is a no-op outside profile 1. On profile 1 it takes
+// the engine's committed block like any other: its state is gone.
 func TestDropUnwoundImportsScope(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	a := types.Hash{0xA1}
@@ -137,15 +137,15 @@ func TestDropUnwoundImportsScope(t *testing.T) {
 	e.rememberImported(committed, types.Hash{})
 	e.roundState.Commit(QuorumCertificate{View: 3, BlockHash: committed})
 	e.mu.Unlock()
-	if n := e.DropUnwoundImports([]types.Hash{committed, a, {0xEE}}); n != 1 {
-		t.Fatalf("dropped %d marks, want 1 (A only)", n)
+	if n := e.DropUnwoundImports([]types.Hash{committed, a, {0xEE}}); n != 2 {
+		t.Fatalf("dropped %d marks, want 2", n)
 	}
-	if e.importedBlocks[a] || !e.importedBlocks[committed] {
+	if e.importedBlocks[a] || e.importedBlocks[committed] {
 		t.Fatalf("after the notice: A imported=%v, committed imported=%v", e.importedBlocks[a], e.importedBlocks[committed])
 	}
 	for _, h := range e.importedFIFO {
-		if h == a {
-			t.Fatal("A left in importedFIFO")
+		if h == a || h == committed {
+			t.Fatal("a reverted block left in importedFIFO")
 		}
 	}
 }
