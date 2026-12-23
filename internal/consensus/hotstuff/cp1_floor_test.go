@@ -90,6 +90,7 @@ func TestCP1ViewReportFloorAtLeastQPlus2(t *testing.T) {
 	if floor, set, err := e.SetViewReportFloor(0, s.viewReportMinFloor); err != nil || !set || floor != q+2 {
 		t.Fatalf("floor %d set %v err %v, want q + 2 = %d", floor, set, err, q+2)
 	}
+	endWithoutCommit(t, e)
 	if st := am43Load(t, base); st.VoteFloor != q+2 || st.VoteFloorPending {
 		t.Fatalf("journal floor %d pending %v", st.VoteFloor, st.VoteFloorPending)
 	}

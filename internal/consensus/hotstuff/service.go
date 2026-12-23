@@ -3270,6 +3270,7 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		}
 	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
+	ce.restoreLeastFloor(state.LeastVoteFloor)
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
 		if op == 0 && noJournal {

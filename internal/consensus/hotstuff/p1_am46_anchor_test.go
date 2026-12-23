@@ -454,7 +454,7 @@ func am46CatchUpArm(t *testing.T, v *am46Vectors, intervalMs uint64, now time.Ti
 	t.Helper()
 	setup := newTestSetup(t, v.Constants.N)
 	base, _ := newTestServiceWithDB(t, setup)
-	_, e, _, _ := jcJournalLessNode(t, setup, base)
+	_, e, _, _ := jcNode(t, setup, base)
 	p := NewPacemaker(v.Constants.EffectiveBaseMs, v.Constants.EffectiveMaxMs)
 	p.SetFixedBase(true)
 	e.mu.Lock()

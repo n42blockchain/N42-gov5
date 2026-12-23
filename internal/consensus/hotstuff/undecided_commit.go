@@ -144,6 +144,7 @@ func (e *ConsensusEngine) NoteCommittedOnOwnChain(hash types.Hash) {
 	defer e.mu.Unlock()
 	e.ownCommitted = hash
 	e.persistableCommitted()
+	e.tryEndAbstentionLocked()
 }
 
 // undecidedCommitWatch is the state of checkUndecidedCommit, used by one

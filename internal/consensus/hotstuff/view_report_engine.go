@@ -364,6 +364,7 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 	if !e.profile1() {
 		return nil
 	}
+	defer e.tryEndAbstentionLocked()
 	switch rep.Kind {
 	case ViewReportKindQCVote, ViewReportKindQCCommit:
 		if rep.QC != nil {
@@ -401,13 +402,13 @@ func (e *ConsensusEngine) adoptViewReportTCLocked(tc *TimeoutCertificate) error 
 	return err
 }
 
-// SetViewReportFloor ends the AM43 abstention with the V14-1 floor
-// VAT(N0) under this engine's rule (never below minFloor, CP1's
-// VAT(q + 1), nor below the view this member is in). The floor is journalled
-// BEFORE the abstention ends: on a journal failure the node keeps
-// abstaining and the error is returned. It does nothing when the node is
-// not abstaining (a journal or the operator already gave the floor, which
-// is final). It returns the floor in force and whether this call set it.
+// SetViewReportFloor notes the V14-1 floor VAT(N0) under this engine's rule
+// (never below minFloor, CP1's VAT(q + 1), nor below the view this member is in)
+// as collected. It ends the abstention only if a commit above it is held already
+// (abstain.go). The record keeps the floor as the least value of an operator
+// floor; if that cannot be written, nothing is noted and the error is returned.
+// It does nothing when the node is not abstaining. It returns the floor in force
+// or collected, and whether this call noted one.
 func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumber, bool, error) {
 	return e.SetViewReportFloorFrom(n0, minFloor, nil)
 }
@@ -428,22 +429,25 @@ func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, sender
 	// Never below the own view either: a certificate can bring this member to
 	// a view that the round's reports do not reach yet, and its key may have
 	// signed there before the record was lost. The record can name a later view
-	// still, whose entry was journalled and then failed; a floor below it would
-	// leave the abstention on disk. Nor below the view that a held certificate
+	// still, whose entry was journalled and then failed. Nor below the view that a held certificate
 	// leads to: the PrepareQC of the own view leads to the next one, where the
 	// key may have voted too (rule 5e). Certificates that came while abstaining
 	// are in the record (noteCertWhileAbstaining).
 	rule := e.enterRuleLocked()
 	floor := max(ViewReportFloor(n0, minFloor, rule), e.roundState.CurrentView(), e.journalledEntryView,
 		JournalEnter(e.snapshotState(), rule))
-	prevFloor := e.voteFloor
-	e.voteFloor, e.floorPending = max(floor, prevFloor), false
+	prev := e.collectedFloor
+	e.collectedFloor = max(floor, prev)
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
-		e.voteFloor, e.floorPending = prevFloor, true
+		e.collectedFloor = prev
 		return 0, false, fmt.Errorf("journal the view-report floor %d: %w", floor, err)
 	}
-	log.Warn("hotstuff: vote floor from signed view reports (V14-1)",
-		"floor", e.voteFloor, "n0", n0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView(),
+	if len(senders) > 0 {
+		e.reportersSeen = len(senders)
+	}
+	log.Warn("hotstuff: vote floor from signed view reports (V14-1); the member abstains until a commit above it",
+		"floor", e.collectedFloor, "n0", n0, "minFloor", minFloor, "source", "view-report", "view", e.roundState.CurrentView(),
 		"reports", len(senders), "senders", fmt.Sprint(senders))
-	return e.voteFloor, true, nil
+	e.tryEndAbstentionLocked()
+	return e.collectedFloor, true, nil
 }

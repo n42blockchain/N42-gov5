@@ -214,6 +214,7 @@ func TestV14LateFloorVectors(t *testing.T) {
 			if err := <-floored; err != nil {
 				t.Fatal(err)
 			}
+			endWithoutCommit(t, e) // the floor alone has to protect
 			if floor, pending := floorOf(t, db); floor != ViewNumber(max(c.Floor, 16)) || pending {
 				t.Fatalf("on disk: floor %d pending %v", floor, pending)
 			}
@@ -598,6 +599,7 @@ func TestReportFloorCoversAJournalledEntry(t *testing.T) {
 	if floor, set, err := e.SetViewReportFloor(0, 0); err != nil || !set || floor != 24 {
 		t.Fatalf("floor %d set %v err %v, want 24", floor, set, err)
 	}
+	endWithoutCommit(t, e)
 	if floor, pending := floorOf(t, db); floor != 24 || pending {
 		t.Fatalf("on disk: floor %d pending %v, want 24", floor, pending)
 	}
@@ -663,8 +665,10 @@ func TestOlderVoteStoreNeverEndsAbstention(t *testing.T) {
 			}
 		}
 		for _, given := range []int64{40, -1} {
-			if got, pending := start(db, given); got != 40 || pending {
-				t.Fatalf("floor %d pending %v, want 40", got, pending)
+			// The floor that was dropped stays the least value of the operator's.
+			want := ViewNumber(max(40, floor))
+			if got, pending := start(db, given); got != want || pending {
+				t.Fatalf("floor %d pending %v, want %d", got, pending, want)
 			}
 		}
 	}

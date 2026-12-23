@@ -3,8 +3,8 @@
 //
 // V14-1 with S = max(vote record, vote floor): a member answers no view
 // request while its key may have signed in a view its certificates do not
-// cover. testdata/v14_lost_records.json is the cross-client vector file
-// "n42-v14-lost-records-3" (sha256: lostRecordsSHA256).
+// cover. testdata/v14_lost_records_5.json is the cross-client vector file
+// "n42-v14-lost-records-5" (sha256: lostRecordsSHA256).
 
 package hotstuff
 
@@ -25,11 +25,12 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 )
 
 const (
-	lostRecordsSHA256      = "25ca59c4bda5d04d2abe97847f309902d3ec282f68bc417b643b8b9328760c97"
+	lostRecordsSHA256      = "595a260742cc88e5f8779da53333d128dc026bd6cc3798b84c68d23996622bc2"
 	lostRecordsView1SHA256 = "35f969e00258f7e2fd55c8c816b8ead4bbdbd6c8832369d4ad6684393e5666c1"
 )
 
@@ -50,14 +51,23 @@ func (a *lostAnswer) String() string {
 type lostStep struct {
 	Member        *int       `json:"member"`
 	Receives      string     `json:"receives"`
-	Signs         string     `json:"signs"`
+	Signs         *string    `json:"signs"` // null: nothing
 	View          ViewNumber `json:"view"`
+	HighQCView    ViewNumber `json:"high_qc_view"`
 	Enters        ViewNumber `json:"enters"`
 	Offered       string     `json:"offered"`
 	Votes         bool       `json:"votes"`
 	LosesRecord   bool       `json:"loses_record"`
 	OperatorFloor ViewNumber `json:"operator_floor"`
-	RestartsWith  *struct {
+	// Ruling 52 (h).
+	CollectedFloor ViewNumber `json:"collected_floor"`
+	HasBlock       string     `json:"has_block"`
+	Block          string     `json:"block"`
+	Restarts       bool       `json:"restarts"`
+	Abstains       *bool      `json:"abstains"`
+	LockAtLeast    ViewNumber `json:"lock_at_least"`
+	FloorAtLeast   ViewNumber `json:"floor_at_least"`
+	RestartsWith   *struct {
 		View  ViewNumber `json:"view"`
 		Voted ViewNumber `json:"voted"`
 		Lock  ViewNumber `json:"lock"`
@@ -91,11 +101,16 @@ type lostNet struct {
 	outs    []chan EngineOutput
 	qc8     QuorumCertificate
 	blocks  map[string]types.Hash
+	dbs     []kv.RwDB          // the vote record of each member
+	waiting [4]map[string]bool // blocks here whose parent is missing
 }
 
+// lostParents are the parents of the blocks that members get by "has_block".
+var lostParents = map[string]string{"P": "", "C": "P", "D": "C", "E": "D"}
+
 func newLostNet(t *testing.T) *lostNet {
-	n := &lostNet{t: t, setup: newTestSetup(t, 4), engines: make([]*ConsensusEngine, 4), outs: make([]chan EngineOutput, 4),
-		blocks: map[string]types.Hash{"P": {0x50, 8}, "A": {0x41, 16}, "B": {0x42, 16}}}
+	n := &lostNet{t: t, setup: newTestSetup(t, 4), engines: make([]*ConsensusEngine, 4), outs: make([]chan EngineOutput, 4), dbs: make([]kv.RwDB, 4),
+		blocks: map[string]types.Hash{"P": {0x50, 8}, "A": {0x41, 16}, "B": {0x42, 16}, "C": {0x43, 32}, "D": {0x44, 33}, "E": {0x45, 41}}}
 	n.qc8 = p1VoteQC(t, n.setup, p1TestIdentity, 8, n.blocks["P"])
 	for i := range n.engines {
 		n.fresh(i)
@@ -106,6 +121,7 @@ func newLostNet(t *testing.T) *lostNet {
 // fresh gives member i a new engine on an empty journal.
 func (n *lostNet) fresh(i int) *ConsensusEngine {
 	n.t.Helper()
+	n.dbs[i], n.waiting[i] = memdb.NewTestDB(n.t), map[string]bool{}
 	em := NewEpochManagerWithLength(n.setup.vs, 200)
 	em.SetFixedSet()
 	ch := make(chan EngineOutput, 256)
@@ -116,14 +132,73 @@ func (n *lostNet) fresh(i int) *ConsensusEngine {
 	e.leaderTenure = 8
 	e.mu.Unlock()
 	e.SetRotateOnTimeout(true, 0)
-	e.SetVoteJournal(&dbVoteJournal{db: memdb.NewTestDB(n.t)})
+	e.SetVoteJournal(&dbVoteJournal{db: n.dbs[i]})
 	n.engines[i], n.outs[i] = e, ch
 	return e
+}
+
+// restart starts member i again on its own record; floor is that of the
+// operator, nil for none.
+func (n *lostNet) restart(i int, floor *uint64) {
+	n.t.Helper()
+	db := n.dbs[i]
+	if err := n.start(i, db, floor); err != nil {
+		n.t.Fatal(err)
+	}
+	n.dbs[i] = db
+}
+
+// hasBlock gives member i the block name. As in the node, a block is imported
+// only on top of its imported parent and waits for it otherwise.
+func (n *lostNet) hasBlock(i int, name string) {
+	n.t.Helper()
+	e := n.engines[i]
+	n.waiting[i][name] = true
+	for again := true; again; {
+		again = false
+		for b := range n.waiting[i] {
+			parent := lostParents[b]
+			e.mu.Lock()
+			ready := parent == "" || e.importedBlocks[n.blocks[parent]]
+			e.mu.Unlock()
+			if ready {
+				delete(n.waiting[i], b)
+				p1Executed(n.t, e, n.blocks[b], n.blocks[parent])
+				again = true
+			}
+		}
+	}
+}
+
+// checkEnd compares what the step says of the abstention of member i.
+func (n *lostNet) checkEnd(k, i int, s lostStep) {
+	n.t.Helper()
+	e := n.engines[i]
+	floor, abstains := e.VoteFloor()
+	if s.Abstains != nil && abstains != *s.Abstains {
+		n.t.Fatalf("step %d: abstains %v, want %v", k, abstains, *s.Abstains)
+	}
+	if lock := e.LockedQC().View; lock < s.LockAtLeast || floor < s.FloorAtLeast {
+		n.t.Fatalf("step %d: lock %d, floor %d, want at least %d and %d", k, lock, floor, s.LockAtLeast, s.FloorAtLeast)
+	}
+	if s.Abstains != nil && !*s.Abstains { // the end is durable
+		st := (&dbVoteJournal{db: n.dbs[i]}).load(n.t)
+		if st.VoteFloorPending || st.VoteFloor < s.FloorAtLeast || st.LockedQC.View < s.LockAtLeast {
+			n.t.Fatalf("step %d: the record has pending %v, floor %d, lock %d", k, st.VoteFloorPending, st.VoteFloor, st.LockedQC.View)
+		}
+	}
 }
 
 func (n *lostNet) receive(i int, kind string, view ViewNumber) {
 	n.t.Helper()
 	rep := &VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 8, QC: &n.qc8}
+	if name, ok := strings.CutPrefix(kind, "CommitQC "); ok {
+		qc := p1CommitQC(n.t, n.setup, p1TestIdentity, view, n.blocks[name])
+		if err := p1Deliver(n.engines[i], MsgDecide, &Decide{View: view, BlockHash: qc.BlockHash, CommitQC: qc}); err != nil {
+			n.t.Fatal(err)
+		}
+		return
+	}
 	if kind == "TC" {
 		tc := p1TC(n.t, n.setup, view, n.qc8)
 		rep = &VerifiedViewReport{Kind: ViewReportKindTC, CertView: view, TC: &tc}
@@ -314,7 +389,7 @@ func TestLostRecordOfViewOneVectors(t *testing.T) {
 // stop at a wrong answer, so a run against code without the rule shows what
 // follows from it: the floor 8 and the second Round-1 vote in view 16.
 func TestV14LostRecordVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_5.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +406,7 @@ func TestV14LostRecordVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-3" || len(file.Vectors) != 4 {
+	if file.Schema != "n42-v14-lost-records-5" || len(file.Vectors) != 10 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	for _, withRule := range []bool{true, false} {
@@ -378,6 +453,7 @@ func TestV14LostRecordVectors(t *testing.T) {
 						continue
 					}
 					i := *s.Member
+					signs := s.Signs != nil
 					if s.LosesVoteRecord {
 						if len(s.Starts) == 0 {
 							t.Fatalf("step %d: no starts", k)
@@ -414,15 +490,53 @@ func TestV14LostRecordVectors(t *testing.T) {
 					case s.LosesRecord:
 						n.fresh(i).StartNoJournalAbstain()
 					case s.OperatorFloor > 0:
-						n.engines[i].SetOperatorVoteFloor(s.OperatorFloor)
+						floor := uint64(s.OperatorFloor)
+						n.restart(i, &floor)
 					case s.Receives != "":
-						n.receive(i, s.Receives, s.View)
+						n.receive(i, strings.TrimSpace(s.Receives+" "+s.Block), s.View)
 						if got := n.engines[i].CurrentView(); got != s.Enters {
 							t.Fatalf("step %d: member %d enters %d, want %d", k, i, got, s.Enters)
 						}
-					case s.Signs == "Timeout":
+					case s.CollectedFloor > 0:
+						if floor, set, err := n.engines[i].SetViewReportFloor(0, s.CollectedFloor); err != nil || !set || floor != s.CollectedFloor {
+							t.Fatalf("step %d: floor %d set %v err %v, want %d", k, floor, set, err, s.CollectedFloor)
+						}
+					case s.HasBlock != "":
+						n.hasBlock(i, s.HasBlock)
+					case s.Restarts:
+						n.restart(i, nil)
+					case !signs && s.Offered == "" && s.View > 0:
+						// "signs": null. Nothing leaves the member, whatever makes it act.
+						drainOutputs(n.outs[i])
 						if err := timeoutNow(n.engines[i]); err != nil {
 							t.Fatal(err)
+						}
+						for _, o := range drainOutputs(n.outs[i]) {
+							if o.Message != nil {
+								t.Fatalf("step %d: member %d sent a message of type %v", k, i, o.Message.Type)
+							}
+						}
+						if got := n.engines[i].roundState.HighestTimeoutView(); got != 0 {
+							t.Fatalf("step %d: member %d recorded Timeout(%d)", k, i, got)
+						}
+						if _, err := n.engines[i].signLockedForTest(); !errors.Is(err, errAbstaining) {
+							t.Fatalf("step %d: member %d can sign: %v", k, i, err)
+						}
+					case signs:
+						if *s.Signs != "Timeout" {
+							t.Fatalf("step %d: signs %q", k, *s.Signs)
+						}
+						drainOutputs(n.outs[i])
+						if err := timeoutNow(n.engines[i]); err != nil {
+							t.Fatal(err)
+						}
+						for _, o := range drainOutputs(n.outs[i]) {
+							if o.Message == nil {
+								continue
+							}
+							if tm, ok := o.Message.Payload.(*TimeoutMessage); ok && s.HighQCView > 0 && tm.HighQC.View != s.HighQCView {
+								t.Fatalf("step %d: high QC of view %d, want %d", k, tm.HighQC.View, s.HighQCView)
+							}
 						}
 						if got := n.engines[i].roundState.HighestTimeoutView(); got != s.View {
 							t.Fatalf("step %d: Timeout(%d), want %d", k, got, s.View)
@@ -434,6 +548,7 @@ func TestV14LostRecordVectors(t *testing.T) {
 					default:
 						t.Fatalf("step %d: unknown step %+v", k, s)
 					}
+					n.checkEnd(k, i, s)
 				}
 				if !withRule && controls != 1 {
 					t.Fatalf("%d control rounds, want 1", controls)
@@ -459,6 +574,7 @@ func TestV14FloorFromReportsWithholds(t *testing.T) {
 	if floor, set, err := e.SetViewReportFloor(24, 0); err != nil || !set || floor != 32 {
 		t.Fatalf("floor %d set %v err %v, want 32", floor, set, err)
 	}
+	endWithoutCommit(t, e)
 	for _, c := range []struct {
 		tc     ViewNumber
 		silent bool
