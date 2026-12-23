@@ -624,11 +624,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	defer func() {
 		if !success {
 			cancel()
-			if dirLockNode.dirLock != nil {
-				dirLockNode.dirLock.Unlock()
-			}
 			if chainKv != nil {
 				chainKv.Close()
+			}
+			if dirLockNode.dirLock != nil {
+				dirLockNode.dirLock.Unlock()
 			}
 		}
 	}()
