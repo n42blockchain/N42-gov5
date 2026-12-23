@@ -330,6 +330,9 @@ type opsHintStats struct {
 // op and storage op, sorted by key hash.
 func buildRootOpsToday(accounts map[types.Address]*account.StateAccount,
 	storage map[types.Address]map[types.Hash]*uint256.Int) []qmdb.Op {
+	if rootOpsWorkers > 1 && len(accounts) >= accountOpsParallelMin {
+		return buildOpsSharded(accounts, storage, rootOpsWorkers)
+	}
 	// An op with a nil Value is a delete (ApplyOps' convention); every
 	// live value here is non-empty (an encoded account or a 32-byte word).
 	ops := buildAccountOps(accounts, len(storage))
