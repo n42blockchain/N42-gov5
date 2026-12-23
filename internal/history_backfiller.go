@@ -252,7 +252,7 @@ func (b *HistoryBackfiller) stepFold() (folded bool, err error) {
 			return false, nil
 		}
 	}
-	to := from + b.batch
+	to := from + b.foldSize(head-from)
 	if to > head {
 		to = head
 	}
@@ -272,35 +272,43 @@ func (b *HistoryBackfiller) stepFold() (folded bool, err error) {
 		return false, nil
 	}
 
-	agg := state.NewHistoryAggregator()
+	tPrep := time.Now()
 	var prepared *state.PreparedHistory
-	if err := b.db.View(b.ctx, func(tx kv.Tx) error {
-		for _, spec := range []struct{ cs, hist string }{
-			{modules.AccountChangeSet, modules.AccountsHistory},
-			{modules.StorageChangeSet, modules.StorageHistory},
-		} {
-			start := modules.EncodeBlockNumber(from + 1)
-			if err := changeset.ForEach(tx, spec.cs, start, func(blockN uint64, k, _ []byte) error {
-				// ForEach walks to the end of the table; stop at the batch edge
-				// rather than folding blocks the marker will not cover.
-				if blockN > to {
-					return errStopWalk
-				}
-				if blockN <= from {
-					return nil
-				}
-				agg.AddKey(spec.hist, k, blockN)
-				return nil
-			}); err != nil && err != errStopWalk {
-				return err
-			}
+	if w := historyFoldWorkers; w > 1 {
+		if prepared, err = state.PrepareHistoryFold(b.ctx, b.db, from, to, w); err != nil {
+			return false, err
 		}
-		var err error
-		prepared, err = agg.Prepare(tx)
-		return err
-	}); err != nil {
-		return false, err
+	} else {
+		agg := state.NewHistoryAggregator()
+		if err := b.db.View(b.ctx, func(tx kv.Tx) error {
+			for _, spec := range []struct{ cs, hist string }{
+				{modules.AccountChangeSet, modules.AccountsHistory},
+				{modules.StorageChangeSet, modules.StorageHistory},
+			} {
+				start := modules.EncodeBlockNumber(from + 1)
+				if err := changeset.ForEach(tx, spec.cs, start, func(blockN uint64, k, _ []byte) error {
+					// ForEach walks to the end of the table; stop at the batch edge
+					// rather than folding blocks the marker will not cover.
+					if blockN > to {
+						return errStopWalk
+					}
+					if blockN <= from {
+						return nil
+					}
+					agg.AddKey(spec.hist, k, blockN)
+					return nil
+				}); err != nil && err != errStopWalk {
+					return err
+				}
+			}
+			var err error
+			prepared, err = agg.Prepare(tx)
+			return err
+		}); err != nil {
+			return false, err
+		}
 	}
+	prepMs := time.Since(tPrep).Milliseconds()
 
 	// The rows go in over write transactions of at most historyFoldTxnBudget
 	// of puts each, with a pause between them so a block write waiting for
@@ -377,13 +385,47 @@ func (b *HistoryBackfiller) stepFold() (folded bool, err error) {
 	if yieldOn {
 		log.Info("history fold", "from", from, "to", to, "rows", ys.rows, "txns", ys.txns, "yields", ys.yields,
 			"heldMaxUs", ys.heldMax.Microseconds(), "heldSumUs", ys.heldSum.Microseconds(),
-			"gateWaitUs", ys.gateWait.Microseconds(), "nosync", ys.nosync, "totalMs", time.Since(tFold).Milliseconds(), "stale", stale)
+			"gateWaitUs", ys.gateWait.Microseconds(), "nosync", ys.nosync, "prepMs", prepMs, "totalMs", time.Since(tFold).Milliseconds(), "stale", stale)
 	}
 	if stale {
 		log.Warn("history backfill: marker moved while the fold was prepared; dropped", "from", from, "to", to)
 		return false, nil
 	}
 	return true, nil
+}
+
+// historyFoldWorkers (N42_HISTORY_FOLD_WORKERS, default 1: off) is how many
+// goroutines prepare a fold's rows, split by address.
+var historyFoldWorkers = envCount("N42_HISTORY_FOLD_WORKERS", 1)
+
+// historyFoldBehindMax (N42_HISTORY_FOLD_BEHIND_MAX, default 0: off) lets one
+// fold cover up to that many blocks while the index is more than a normal
+// batch behind. A fold writes each touched key once whatever its number of
+// blocks, so a larger one catches up with less writing.
+var historyFoldBehindMax = envCount("N42_HISTORY_FOLD_BEHIND_MAX", 0)
+
+func envCount(name string, def int) int {
+	if n, err := strconv.Atoi(os.Getenv(name)); err == nil && n >= 0 {
+		return n
+	}
+	return def
+}
+
+// foldSize is the number of blocks the next fold may cover, behind blocks
+// being unindexed. It is the normal batch again as soon as no more than that
+// is missing, and after a fold that overflowed its transaction.
+func (b *HistoryBackfiller) foldSize(behind uint64) uint64 {
+	if b.batch < b.maxBatch || behind <= b.batch {
+		return b.batch
+	}
+	size := uint64(historyFoldBehindMax)
+	if size > behind {
+		size = behind
+	}
+	if size < b.batch {
+		size = b.batch
+	}
+	return size
 }
 
 // historyFoldTxnBudget bounds the puts of one fold write transaction
