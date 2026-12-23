@@ -324,6 +324,9 @@ type ConsensusEngine struct {
 	// good holds the checks that succeeded, those made before the engine
 	// saw the message included (msg_check.go). It has its own leaf lock.
 	good *goodChecks
+	// named records the blocks that proposals and certificates named
+	// (named_blocks.go). It has its own leaf lock.
+	named *namedBlocks
 	// p1HeaderViews (AM38 item 6) holds the view that each block header
 	// passing the profile-1 vote-time header check carries in its extraData,
 	// recorded by VoteGateHeaderCheck off the engine goroutine. Guarded by
@@ -1068,7 +1071,13 @@ func (e *ConsensusEngine) bufferFutureMsg(view ViewNumber, msg ConsensusMsg, fro
 			}
 		}
 	}
-	e.admitFutureMsg(entry)
+	if !e.admitFutureMsg(entry) {
+		return
+	}
+	// Only now: a proposal that is not kept is not acted on either.
+	if prop, ok := msg.Payload.(*Proposal); ok && verified {
+		e.nameByProposal(prop)
+	}
 }
 
 // admitFutureMsg is the only place an entry enters the future buffer. It
@@ -1465,6 +1474,7 @@ func NewConsensusEngineWithEpochManager(
 ) *ConsensusEngine {
 	e := &ConsensusEngine{
 		good:                      newGoodChecks(),
+		named:                     newNamedBlocks(),
 		myIndex:                   myIndex,
 		secretKey:                 secretKey,
 		epochManager:              epochManager,
@@ -1533,6 +1543,7 @@ func WithRecoveredState(
 
 	e := &ConsensusEngine{
 		good:                      newGoodChecks(),
+		named:                     newNamedBlocks(),
 		myIndex:                   myIndex,
 		secretKey:                 secretKey,
 		epochManager:              epochManager,
@@ -1630,6 +1641,8 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 		committedQC = cur.Clone()
 	}
 	e.roundState = RoundStateFromSnapshot(view, lockedQC, committedQC, consecutiveTimeouts)
+	e.nameByCert(&lockedQC) // this member's own journal
+	e.nameByCert(&committedQC)
 	e.roundState.shareLock(&e.lockHint)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	// AM48 5a': the vote watermarks held in memory survive the new round
@@ -1792,6 +1805,10 @@ func (e *ConsensusEngine) RestoreVoteCommitments(votedView ViewNumber, votedHash
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.roundState.RestoreVoteCommitments(votedView, votedHash, commitVotedView, commitVotedHash)
+	if e.p1Set != nil {
+		e.named.add(votedHash, votedView, false)
+		e.named.add(commitVotedHash, commitVotedView, true) // voted on its PrepareQC
+	}
 	if votedView > e.restoredVotedView {
 		e.restoredVotedView, e.restoredVotedHash = votedView, votedHash
 	}
@@ -2439,6 +2456,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 	e.logVoteIntake()
 	e.roundState.AdvanceView(newView)
 	e.viewHint.Store(e.roundState.CurrentView())
+	e.named.poke()
 	if e.viewCertObs != nil {
 		e.viewCertObs.viewEntered(e.roundState.CurrentView())
 	}
@@ -2535,6 +2553,7 @@ func (e *ConsensusEngine) advanceToView(newView ViewNumber) error {
 		e.futureMsgBuffer[i] = futureMsg{}
 	}
 	e.futureMsgBuffer = kept
+	e.nameHeldProposals()
 
 	for _, fm := range toReplay {
 		// time.Time{}: a replayed future-buffered message's original network

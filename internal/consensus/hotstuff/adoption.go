@@ -67,6 +67,7 @@ func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, er
 	if qc == nil {
 		return false, nil
 	}
+	e.nameByCert(qc)
 	v := e.roundState.CurrentView()
 	if src.tc != nil {
 		vat := e.viewAfterTC(src.tc.View)

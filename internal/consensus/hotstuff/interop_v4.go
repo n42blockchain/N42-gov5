@@ -161,14 +161,22 @@ func (e *ConsensusEngine) verifyQCWithSet(qc *QuorumCertificate, vs *ValidatorSe
 	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
 		return err
 	}
-	return e.certCache.verifyQCCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
+	err := e.certCache.verifyQCCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
+	if err == nil {
+		e.nameByCert(qc)
+	}
+	return err
 }
 
 func (e *ConsensusEngine) verifyCommitQCWithSet(qc *QuorumCertificate, vs *ValidatorSet) error {
 	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
 		return err
 	}
-	return e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
+	err := e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
+	if err == nil {
+		e.nameByCert(qc)
+	}
+	return err
 }
 
 func (e *ConsensusEngine) verifyQCAnyDomain(qc *QuorumCertificate) error {
@@ -181,6 +189,7 @@ func (e *ConsensusEngine) verifyQCAnyDomainWithSet(qc *QuorumCertificate, vs *Va
 	if e.profile1CertError(qc.View, len(qc.Signers)) == nil &&
 		(e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) ||
 			e.certCache.qcCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash))) {
+		e.nameByCert(qc)
 		return nil
 	}
 	if err := e.verifyQCWithSet(qc, vs); err == nil {

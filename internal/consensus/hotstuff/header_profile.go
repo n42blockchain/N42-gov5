@@ -226,6 +226,9 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 	if err := h.verifyProfile1QCSig(qc, vs, msg); err != nil {
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
 	}
+	if ce := h.Engine(); ce != nil {
+		ce.nameByCert(qc)
+	}
 
 	// Ancestry: the QC's block sits below the header on the header's own
 	// branch. Unknown blocks (a QC naming history this node has not

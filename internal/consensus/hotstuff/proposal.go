@@ -269,6 +269,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		PrepareQC:  piggybacked,
 		TxRootHash: txRootHash,
 	}
+	e.nameByProposal(proposal)
 
 	vs := e.validatorSet()
 	e.voteCollector = NewVoteCollector(view, blockHash, vs.Len())
@@ -444,6 +445,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 	if e.observeProposal(proposal, pk, msg) {
 		return nil
 	}
+	e.nameByProposal(proposal)
 
 	// Verify justify_qc aggregate BLS signature (genesis QC is exempt).
 	if proposal.JustifyQC.View > 0 {

@@ -91,6 +91,7 @@ func (e *ConsensusEngine) checkStaleProposal(p *Proposal) {
 	if p == nil {
 		return
 	}
+	e.nameByLateProposal(p)
 	if rec, ok := e.proposalSeen[p.View]; ok {
 		if rec.proposer != p.Proposer || rec.blockHash == p.BlockHash {
 			return
