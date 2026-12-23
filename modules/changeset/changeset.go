@@ -148,6 +148,9 @@ func AvailableStorageFrom(tx kv.Tx) (uint64, error) {
 }
 
 func availableFrom(tx kv.Tx, bucket string) (uint64, error) {
+	if packed && bucket == modules.AccountChangeSet {
+		bucket = modules.AccountChangePacks // its keys begin with the block too
+	}
 	c, err := tx.Cursor(bucket)
 	if err != nil {
 		return math.MaxUint64, err
@@ -165,6 +168,14 @@ func availableFrom(tx kv.Tx, bucket string) (uint64, error) {
 
 // ForRange iterates over changeset entries in the half-open block range [from, to).
 func ForRange(db kv.Tx, bucket string, from, to uint64, walker func(blockN uint64, k, v []byte) error) error {
+	if packed && bucket == modules.AccountChangeSet {
+		return walkPacked(db, modules.EncodeBlockNumber(from), func(blockN uint64, k, v []byte) (bool, error) {
+			if blockN >= to {
+				return false, nil
+			}
+			return true, walker(blockN, k, v)
+		})
+	}
 	c, err := db.Cursor(bucket)
 	if err != nil {
 		return err
@@ -187,6 +198,11 @@ func ForRange(db kv.Tx, bucket string, from, to uint64, walker func(blockN uint6
 
 // ForEach iterates over all changeset entries starting from startkey.
 func ForEach(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint64, k, v []byte) error) error {
+	if packed && bucket == modules.AccountChangeSet {
+		return walkPacked(db, startkey, func(blockN uint64, k, v []byte) (bool, error) {
+			return true, walker(blockN, k, v)
+		})
+	}
 	return db.ForEach(bucket, startkey, func(k, v []byte) error {
 		blockN, k, v, err := FromDBFormat(k, v)
 		if err != nil {
@@ -198,6 +214,14 @@ func ForEach(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint64
 
 // ForPrefix iterates over changeset entries matching a key prefix.
 func ForPrefix(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint64, k, v []byte) error) error {
+	if packed && bucket == modules.AccountChangeSet {
+		return walkPacked(db, startkey, func(blockN uint64, k, v []byte) (bool, error) {
+			if !bytes.HasPrefix(modules.EncodeBlockNumber(blockN), startkey) {
+				return false, nil
+			}
+			return true, walker(blockN, k, v)
+		})
+	}
 	return db.ForPrefix(bucket, startkey, func(k, v []byte) error {
 		blockN, k, v, err := FromDBFormat(k, v)
 		if err != nil {
@@ -210,6 +234,11 @@ func ForPrefix(db kv.Tx, bucket string, startkey []byte, walker func(blockN uint
 // Truncate removes all changeset entries at or after the given block number.
 func Truncate(tx kv.RwTx, from uint64) error {
 	keyStart := modules.EncodeBlockNumber(from)
+	if packed {
+		if err := DeletePacked(tx, from, math.MaxUint64); err != nil {
+			return err
+		}
+	}
 	if err := truncateBucket(tx, modules.AccountChangeSet, keyStart); err != nil {
 		return err
 	}
@@ -257,4 +286,34 @@ var Mapper = map[string]struct {
 		Encode:        EncodeStorage,
 		Decode:        DecodeStorage,
 	},
+}
+
+// WalkAccountRange calls walker, in address order, for every account change
+// of block whose address is in [lo, hi); a nil hi has no upper end. k and v
+// are only valid during the call.
+func WalkAccountRange(tx kv.Tx, block uint64, lo, hi []byte, walker func(k, v []byte) error) error {
+	in := func(a []byte) bool { return hi == nil || bytes.Compare(a, hi) < 0 }
+	bn := modules.EncodeBlockNumber(block)
+	if packed {
+		return walkPackedRange(tx, bn, lo, in, walker)
+	}
+	c, err := tx.CursorDupSort(modules.AccountChangeSet)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	v, err := c.SeekBothRange(bn, lo)
+	for ; v != nil && err == nil; _, v, err = c.NextDup() {
+		_, a, old, err := DecodeAccounts(bn, v)
+		if err != nil {
+			return err
+		}
+		if !in(a) {
+			return nil
+		}
+		if err := walker(a, old); err != nil {
+			return err
+		}
+	}
+	return err
 }

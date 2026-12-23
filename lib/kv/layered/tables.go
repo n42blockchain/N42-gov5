@@ -43,17 +43,18 @@ var hotTables = map[string]struct{}{
 
 // coldTables are stored in the history DB (large, append-heavy).
 var coldTables = map[string]struct{}{
-	"AccountChangeSet": {},
-	"StorageChangeSet": {},
-	"AccountHistory":   {},
-	"StorageHistory":   {},
-	"Receipt":          {},
-	"TransactionLog":   {},
-	"LogTopicIndex":    {},
-	"LogAddressIndex":  {},
-	"CallTraceSet":     {},
-	"CallFromIndex":    {},
-	"CallToIndex":      {},
+	"AccountChangeSet":   {},
+	"AccountChangePacks": {},
+	"StorageChangeSet":   {},
+	"AccountHistory":     {},
+	"StorageHistory":     {},
+	"Receipt":            {},
+	"TransactionLog":     {},
+	"LogTopicIndex":      {},
+	"LogAddressIndex":    {},
+	"CallTraceSet":       {},
+	"CallFromIndex":      {},
+	"CallToIndex":        {},
 }
 
 // cachedTables are hot tables that benefit from the read cache.

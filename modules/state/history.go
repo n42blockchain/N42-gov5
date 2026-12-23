@@ -90,7 +90,15 @@ func FindByHistory(tx kv.Tx, indexC kv.Cursor, changesC kv.CursorDupSort, storag
 
 	var data []byte
 	var err error
-	if ok {
+	if ok && !storage && changeset.Packed() {
+		data, ok, err = changeset.FindAccountPacked(tx, changeSetBlock, key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("the index names block %d for %x, its changes do not", changeSetBlock, key)
+		}
+	} else if ok {
 		data, err = changeset.Mapper[csBucket].Find(changesC, changeSetBlock, key)
 		if err != nil {
 			if !errors.Is(err, changeset.ErrNotFound) {
@@ -296,16 +304,28 @@ func WalkAsOfAccounts(tx kv.Tx, startAddress types.Address, timestamp uint64, wa
 			changeSetBlock := found
 			if ok {
 				// Extract value from the changeSet
-				csKey := modules.EncodeBlockNumber(changeSetBlock)
-				kData := csKey
-				data, err3 := csCursor.SeekBothRange(csKey, hK)
-				if err3 != nil {
-					return err3
+				var data []byte
+				if changeset.Packed() {
+					var found bool
+					if data, found, err = changeset.FindAccountPacked(tx, changeSetBlock, hK); err != nil {
+						return err
+					}
+					if !found {
+						return fmt.Errorf("the index names block %d for %x, its changes do not", changeSetBlock, hK)
+					}
+				} else {
+					csKey := modules.EncodeBlockNumber(changeSetBlock)
+					kData := csKey
+					var err3 error
+					data, err3 = csCursor.SeekBothRange(csKey, hK)
+					if err3 != nil {
+						return err3
+					}
+					if !bytes.Equal(kData, csKey) || !bytes.HasPrefix(data, hK) {
+						return fmt.Errorf("inconsistent account history and changesets, kData %x, csKey %x, data %x, hK %x", kData, csKey, data, hK)
+					}
+					data = data[types.AddressLength:]
 				}
-				if !bytes.Equal(kData, csKey) || !bytes.HasPrefix(data, hK) {
-					return fmt.Errorf("inconsistent account history and changesets, kData %x, csKey %x, data %x, hK %x", kData, csKey, data, hK)
-				}
-				data = data[types.AddressLength:]
 				if len(data) > 0 { // Skip accounts did not exist
 					goOn, err = walker(hK, data)
 				}

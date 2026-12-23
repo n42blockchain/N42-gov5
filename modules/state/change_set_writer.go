@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/holiman/uint256"
 
@@ -245,6 +246,13 @@ func (w *ChangeSetWriter) WriteChangeSets() error {
 	if !ok {
 		return fmt.Errorf("WriteChangeSets requires a kv.RwTx; got %T", w.db)
 	}
+	if changeset.Packed() {
+		acct, stor, err := w.EncodeChangeSets()
+		if err != nil {
+			return err
+		}
+		return AppendChangeSetRows(rwTx, acct, stor)
+	}
 	accountChanges, err := w.GetAccountChanges()
 	if err != nil {
 		return err
@@ -337,10 +345,19 @@ func (w *ChangeSetWriter) EncodeChangeSets() (acct, stor []ChangeSetRow, err err
 		return nil, nil, err
 	}
 	acct = make([]ChangeSetRow, 0, accountChanges.Len())
-	if err = changeset.Mapper[modules.AccountChangeSet].Encode(w.blockNumber, accountChanges, func(k, v []byte) error {
+	if changeset.Packed() {
+		sort.Sort(accountChanges)
+		err = changeset.AppendPacks(w.blockNumber, accountChanges.Changes, func(k, v []byte) error {
+			acct = append(acct, ChangeSetRow{K: k, V: v})
+			return nil
+		})
+	} else if err = changeset.Mapper[modules.AccountChangeSet].Encode(w.blockNumber, accountChanges, func(k, v []byte) error {
 		acct = append(acct, ChangeSetRow{K: k, V: v})
 		return nil
 	}); err != nil {
+		return nil, nil, err
+	}
+	if err != nil {
 		return nil, nil, err
 	}
 	storageChanges, err := w.GetStorageChanges()
@@ -363,7 +380,13 @@ func (w *ChangeSetWriter) EncodeChangeSets() (acct, stor []ChangeSetRow, err err
 // AppendChangeSetRows appends rows from EncodeChangeSets, as WriteChangeSets
 // does.
 func AppendChangeSetRows(tx kv.RwTx, acct, stor []ChangeSetRow) error {
-	if err := appendDupRows(tx, modules.AccountChangeSet, acct); err != nil {
+	if changeset.Packed() {
+		for _, r := range acct {
+			if err := tx.Put(modules.AccountChangePacks, r.K, r.V); err != nil {
+				return err
+			}
+		}
+	} else if err := appendDupRows(tx, modules.AccountChangeSet, acct); err != nil {
 		return err
 	}
 	return appendDupRows(tx, modules.StorageChangeSet, stor)

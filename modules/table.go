@@ -238,6 +238,9 @@ const (
 	// QMDB-twig store (append-only, position-addressed). Keys are sequential.
 	// QMDBEntries: BE8(slot) -> keyHash(32) || value
 	QMDBEntries = "qmdbEntries"
+	// AccountChangePacks: BE8(block) || first address -> packed account
+	// changes (N42_CHANGESET_PACK, modules/changeset/packed.go)
+	AccountChangePacks = "AccountChangePacks"
 	// QMDBEntryPacks: BE8(slot/32) -> 32 packed entries (N42_QMDB_ENTRY_PACK)
 	QMDBEntryPacks = "qmdbEntryPacks"
 	// QMDBTwigs: BE8(twigID) -> twigRoot(32) || activeBits(256)
@@ -432,6 +435,7 @@ var n42Tables = []string{
 	BMTNode,
 	BMTRoot,
 	QMDBEntries,
+	AccountChangePacks,
 	QMDBEntryPacks,
 	QMDBTwigs,
 	QMDBMeta,

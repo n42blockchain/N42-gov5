@@ -60,6 +60,7 @@ func dumpTable(t *testing.T, tx kv.Tx, table string) [][2][]byte {
 
 // RestoreStaged must produce exactly the rows WriteChangeSets' encoders write.
 func TestStagedRestoreMatchesDirectEncode(t *testing.T) {
+	defer SetPackedForTest(false)() // about the row form; packed_test.go has the other
 	n42Tables(t)
 	_, direct := memdb.NewTestTx(t)
 	_, staged := memdb.NewTestTx(t)

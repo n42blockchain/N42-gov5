@@ -148,7 +148,11 @@ func readBlockChangeset(tx kv.Tx, n uint64) (
 // prefix are deleted.
 func deleteBlockChangeset(tx kv.RwTx, n uint64) error {
 	bn := modules.EncodeBlockNumber(n)
-	if err := tx.Delete(modules.AccountChangeSet, bn); err != nil {
+	if changeset.Packed() {
+		if err := changeset.DeletePacked(tx, n, n); err != nil {
+			return err
+		}
+	} else if err := tx.Delete(modules.AccountChangeSet, bn); err != nil {
 		return err
 	}
 	c, err := tx.Cursor(modules.StorageChangeSet)

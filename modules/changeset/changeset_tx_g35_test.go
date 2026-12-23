@@ -15,6 +15,7 @@ import (
 )
 
 func TestG35AvailableFromEmpty(t *testing.T) {
+	defer SetPackedForTest(false)() // about the row form; packed_test.go has the other
 	_, tx := memdb.NewTestTx(t)
 
 	from, err := AvailableFrom(tx)
@@ -50,6 +51,7 @@ func writeAccountChange(t *testing.T, tx interface {
 }
 
 func TestG35ForRangeForEachForPrefix(t *testing.T) {
+	defer SetPackedForTest(false)() // about the row form; packed_test.go has the other
 	_, tx := memdb.NewTestTx(t)
 
 	addr1 := types.Address{1}
@@ -111,6 +113,7 @@ func TestG35ForRangeForEachForPrefix(t *testing.T) {
 }
 
 func TestG35GetModifiedAccountsEmpty(t *testing.T) {
+	defer SetPackedForTest(false)() // about the row form; packed_test.go has the other
 	_, tx := memdb.NewTestTx(t)
 
 	addrs, err := GetModifiedAccounts(tx, 0, 10)
@@ -123,6 +126,7 @@ func TestG35GetModifiedAccountsEmpty(t *testing.T) {
 }
 
 func TestG35Truncate(t *testing.T) {
+	defer SetPackedForTest(false)() // about the row form; packed_test.go has the other
 	_, tx := memdb.NewTestTx(t)
 
 	addr1 := types.Address{3}
