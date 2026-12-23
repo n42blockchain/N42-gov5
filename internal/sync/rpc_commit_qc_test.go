@@ -155,6 +155,27 @@ func TestCommitQCRefusals(t *testing.T) {
 	}
 }
 
+// A server whose committed head has no certificate of its own yet answers for
+// the blocks that a certificate it holds reaches, and for no other.
+func TestCommitQCHeadWithoutItsCertificate(t *testing.T) {
+	f := newQCFixture(t, 30, nil)
+	src := fakeQCSource{f: f, head: 25, last: f.commitQC(t, 12)}
+	for number, want := range map[uint64]uint64{10: 10, 23: 23, 0: 23, 24: 0, 25: 0} {
+		req := syncwire.CommitQCRequest{Number: number}
+		rep, err := v11.ReadCommitQC(bytes.NewReader(commitQCWire(t, src, req)), req)
+		var ce *syncwire.CodeError
+		if want == 0 {
+			if !errors.As(err, &ce) || ce.Code != syncwire.CodeResourceUnavailable {
+				t.Fatalf("%d: %v", number, err)
+			}
+			continue
+		}
+		if err != nil || rep.QC.BlockHash != f.blocks[want].Hash() {
+			t.Fatalf("%d: %v", number, err)
+		}
+	}
+}
+
 // An anchor more than 256 headers above the request comes without headers.
 func TestCommitQCFarAnchorHasNoHeaders(t *testing.T) {
 	bare := map[uint64]bool{}

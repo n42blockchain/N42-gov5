@@ -6,6 +6,8 @@ package consensus
 import (
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 )
@@ -53,3 +55,30 @@ func (e *ConflictingCommitError) Error() string {
 
 // Unwrap lets errors.Is(err, ErrConflictingCommit) match.
 func (e *ConflictingCommitError) Unwrap() error { return ErrConflictingCommit }
+
+// rareLogEvery is the least time between two lines of a RareLog about one hash.
+const rareLogEvery = 10 * time.Minute
+
+// RareLog limits a log line that names a hash and would come at every attempt.
+// Its zero value is ready.
+type RareLog struct {
+	mu   sync.Mutex
+	last map[types.Hash]time.Time
+}
+
+// Due reports whether a line about hash may be written now, and counts it as
+// written.
+func (r *RareLog) Due(hash types.Hash) bool { return r.dueAt(hash, time.Now()) }
+
+func (r *RareLog) dueAt(hash types.Hash, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at, ok := r.last[hash]; ok && now.Sub(at) < rareLogEvery {
+		return false
+	}
+	if r.last == nil || len(r.last) >= 256 {
+		r.last = make(map[types.Hash]time.Time)
+	}
+	r.last[hash] = now
+	return true
+}

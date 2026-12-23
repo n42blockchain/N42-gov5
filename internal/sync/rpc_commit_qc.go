@@ -163,9 +163,8 @@ const tipCommitQCMaxPeers = 3
 // RequestTipCommitQCs asks up to tipCommitQCMaxPeers connected peers that
 // speak commit_qc/1 for their highest commit QC (Number 0, Hash 0) and
 // returns the shape-checked replies that carry the QC's own header. The QC
-// signatures are NOT verified here: the caller (the keyless follower, which
-// has no sync-side verifier) verifies each against its validator set before
-// acting on it. A reply that contradicts itself backs its peer off.
+// signatures are NOT verified here: the caller (the keyless follower) verifies
+// each against its validator set before acting on it. A reply that contradicts itself backs its peer off.
 func (s *Service) RequestTipCommitQCs(ctx context.Context) []hotstuff.TipCommitQC {
 	ask := s.tipCommitQCOverride
 	if ask == nil {

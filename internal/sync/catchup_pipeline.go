@@ -37,7 +37,7 @@ const catchUpPipeMaxRun = 128
 // before the next call verifies its first header -- the order the serial
 // loop keeps. It returns how many blocks are imported and reported; the
 // error is the chain's (internal.ErrCatchUpPipeFallback: continue serially).
-func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBlock, authorized bool) (int, error) {
+func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBlock, authorized bool, commits *rangeCommits) (int, error) {
 	notifier := s.cfg.blockImportNotifier
 	splitter, _ := notifier.(catchUpPipelineSplitter)
 	split := func(a, b block.IHeader) bool {
@@ -60,7 +60,8 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 	total := 0
 	for start := 0; start < len(blocks); {
 		end := start + 1
-		for end < len(blocks) && end-start < catchUpPipeMaxRun {
+		most := commits.room(blocks[start].Number64().Uint64(), catchUpPipeMaxRun)
+		for end < len(blocks) && end-start < most {
 			k := end - 1 // may blocks[k] end the call?
 			prev := below
 			if k > 0 {
@@ -72,10 +73,13 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 			end++
 		}
 		seg := blocks[start:end]
-		q := newCatchUpNotifyQueue(notifier, seg, coalesce)
+		q := newCatchUpNotifyQueue(notifier, seg, coalesce, commits)
 		n, err := pc.InsertChainCatchUpPipelined(seg, authorized, q.push)
 		q.drain()
 		total += n
+		if err == nil {
+			err = commits.failed()
+		}
 		if err != nil {
 			return total, err
 		}
@@ -88,7 +92,8 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 
 // catchUpNotifyQueue delivers a pipelined call's import notices on its own
 // goroutine, in order: the call holds the chain lock and must not wait on
-// anything a notice may take (canonical commits, the engine).
+// anything a notice may take (canonical commits, the engine). commits, where
+// set, is told of each block here for the same reason.
 type catchUpNotifyQueue struct {
 	ch   chan int
 	done chan struct{}
@@ -98,12 +103,13 @@ type catchUpNotifyQueue struct {
 // notices of one batch commit arrive together -- leaves the canonical
 // advance to the newest: one canonical commit per run of queued notices
 // instead of one per block, with the same canonical rows and lookups.
-func newCatchUpNotifyQueue(n BlockImportNotifier, seg []block.IBlock, coalesce bool) *catchUpNotifyQueue {
+func newCatchUpNotifyQueue(n BlockImportNotifier, seg []block.IBlock, coalesce bool, commits *rangeCommits) *catchUpNotifyQueue {
 	q := &catchUpNotifyQueue{ch: make(chan int, len(seg)), done: make(chan struct{})}
 	lc, _ := n.(catchUpLeaveCanonicalNotifier)
 	go func() {
 		defer close(q.done)
 		for i := range q.ch {
+			commits.executed(seg[i])
 			switch {
 			case n == nil:
 			case coalesce && lc != nil && len(q.ch) > 0:

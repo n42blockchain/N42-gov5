@@ -67,7 +67,11 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 			CommittedHead: floorHash, CommittedHeadNumber: floorNum,
 		}
 		metricCommitConflict.Inc()
-		log.Error("CONFLICTING COMMIT REFUSED: a commit does not extend the committed chain; "+
+		line := log.Error
+		if !bc.conflictLog.Due(hash) {
+			line = log.Debug // the same commit is tried again and again
+		}
+		line("CONFLICTING COMMIT REFUSED: a commit does not extend the committed chain; "+
 			"canonical rows are left untouched. This is evidence of a consensus safety failure.",
 			"target", hash, "targetNumber", number, "height", height,
 			"committed", committed, "incoming", incoming,

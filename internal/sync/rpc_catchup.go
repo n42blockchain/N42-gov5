@@ -348,6 +348,7 @@ func (s *Service) enqueueCatchUpNow(target uint64) {
 	startHead := currentBlockNumberOrZero(s.cfg.chain)
 	for {
 		nextTarget := s.catchUpTarget.Swap(0)
+		s.commitsRefused = false
 		if nextTarget > 0 && s.catchUpEntered(nextTarget) {
 			entered = true
 		}
@@ -503,7 +504,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	askedCommitQC := false
 	peers = s.orderCatchUpPeers(peers, start)
 	for attempt := 0; attempt <= maxForkBacktrack; {
-		if start > target {
+		if start > target || s.commitsRefused {
 			return
 		}
 		count := target - start + 1
@@ -680,6 +681,9 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			s.startCatchUpPrefetch(pid, cutNext, target)
 		}
 		blocks, imported, ierr := s.insertCatchUpBlocksMode(s.ctx, blocks, authorized, anchored)
+		if s.commitsRefused {
+			return true, false
+		}
 		if ierr == nil && imported == len(blocks) {
 			s.catchUpWindowCut = cutNext
 		}

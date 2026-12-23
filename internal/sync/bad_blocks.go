@@ -59,6 +59,20 @@ func (s *Service) insertCatchUpBlocksAnchored(ctx context.Context, blocks []bloc
 }
 
 func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IBlock, authorized, anchored bool) ([]block.IBlock, int, error) {
+	commits, n, err := s.newRangeCommits(anchored), 0, error(nil)
+	if commits.below(blocks); commits.failed() == nil {
+		blocks, n, err = s.insertCatchUpBlocksThen(ctx, blocks, authorized, anchored, commits)
+		commits.commit() // the last ones, also of an insert that failed
+	}
+	if cerr := commits.failed(); cerr != nil {
+		s.commitsRefused = true
+		return blocks, n, cerr
+	}
+	return blocks, n, err
+}
+
+// insertCatchUpBlocksThen inserts blocks and tells commits of each one executed.
+func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IBlock, authorized, anchored bool, commits *rangeCommits) ([]block.IBlock, int, error) {
 	blocks = s.filterBadBlocks(ctx, blocks)
 	if len(blocks) == 0 {
 		return blocks, 0, nil
@@ -83,7 +97,7 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 	total, start := 0, 0
 	if anchored {
 		if pc, ok := s.cfg.chain.(catchUpPipeliner); ok && pc.CatchUpPipelineEnabled() {
-			n, err := s.insertCatchUpPipelined(pc, blocks, authorized)
+			n, err := s.insertCatchUpPipelined(pc, blocks, authorized, commits)
 			total, start = n, n
 			if err != nil && !errors.Is(err, internal.ErrCatchUpPipeFallback) {
 				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
@@ -109,6 +123,7 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 		}
 		if imported > 0 {
 			total++
+			commits.executed(blocks[i])
 			if notifier != nil {
 				// Applies any epoch-boundary reconfig this block crosses, so the
 				// NEXT block's header verifies against the correct set.
@@ -120,6 +135,9 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 				s.setBadBlock(ctx, blocks[i].Hash())
 			}
 			return blocks, total, noteWrongCopy(blocks[i], err)
+		}
+		if err := commits.failed(); err != nil {
+			return blocks, total, err
 		}
 	}
 	return blocks, total, nil

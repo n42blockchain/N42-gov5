@@ -58,6 +58,9 @@ type DecideFollower struct {
 	tipSource    TipCommitQCSource
 	tipCatchUpTo func(hash types.Hash, number uint64)
 
+	// rare limits the lines that every attempt would repeat.
+	rare consensus.RareLog
+
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending
 	// lastDecide is when the last verified Decide arrived; tipCommitted the
@@ -294,8 +297,7 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 		log.Info("hotstuff: block committed (follower)", "view", view, "hash", hash)
 	case errors.As(err, &ce):
 		delete(f.pending, hash)
-		log.Error("hotstuff: CONFLICTING COMMIT on a follower -- verified CommitQC names a block that does not extend the committed chain; canonical rows were NOT rewritten",
-			"view", view, "hash", hash, "height", ce.Height, "committed", ce.Committed)
+		f.logConflict(ce, hash, "view", view)
 	default:
 		now := time.Now()
 		p, ok := f.pending[hash]
@@ -315,6 +317,32 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 		}
 		f.pending[hash] = p
 	}
+}
+
+// logConflict reports a refused commit. The first line about a block matters;
+// the retries repeat it rarely.
+func (f *DecideFollower) logConflict(ce *consensus.ConflictingCommitError, hash types.Hash, ctx ...interface{}) {
+	if !f.rare.Due(hash) {
+		return
+	}
+	log.Error("hotstuff: CONFLICTING COMMIT on a follower -- verified CommitQC names a block that does not extend the committed chain; canonical rows were NOT rewritten",
+		append(ctx, "hash", hash, "height", ce.Height, "committed", ce.Committed)...)
+}
+
+// CommitExecuted implements sync.ExecutedBlockCommitter. No CommitQC is
+// recorded: hash may be an ancestor of the certified block. A failure that is
+// no conflict is made up for by the next commit, which takes the ancestors in.
+func (f *DecideFollower) CommitExecuted(hash types.Hash) error {
+	err := f.chain.CommitToCanonical(hash)
+	var ce *consensus.ConflictingCommitError
+	if errors.As(err, &ce) {
+		f.logConflict(ce, hash)
+		return err
+	}
+	if err != nil {
+		log.Warn("hotstuff: follower could not commit an executed block", "hash", hash, "err", err)
+	}
+	return nil
 }
 
 func (f *DecideFollower) dropOldestLocked() {

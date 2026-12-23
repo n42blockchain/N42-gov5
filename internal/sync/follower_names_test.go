@@ -4,7 +4,6 @@
 package sync
 
 import (
-	"context"
 	"encoding/hex"
 	"errors"
 	"math/big"
@@ -297,48 +296,6 @@ type tellingNamer struct {
 }
 
 func (n tellingNamer) NotifyBlockApplied(h types.Hash) { n.told <- h }
-
-// p1HarnessChain is a harnessChain of profile 1.
-type p1HarnessChain struct{ *harnessChain }
-
-func (p1HarnessChain) Config() *params.ChainConfig {
-	return &params.ChainConfig{N42Profile: params.N42Profile1}
-}
-func (p1HarnessChain) CheckBlockHeader(block.IHeader) error { return nil }
-
-// A node that starts behind the tip, whose peers serve blocks by range only,
-// and that hears no Decide reaches the tip by the tip poll. A block in between
-// that is stored and not executed does not stop it.
-func TestFollowerWithGateCatchesUpByTipPoll(t *testing.T) {
-	for _, tip := range []uint64{130, 1500} {
-		for _, stored := range []bool{false, true} {
-			fx := newFollowerTipFixtureAt(t, tip)
-			if stored {
-				fx.net.chain.store(fx.all[101])
-			}
-			fx.net.svc.cfg.chain = p1HarnessChain{fx.net.chain}
-			fx.net.svc.SetBlockNamer(fx.follower)
-			fx.follower.SetBodyHere(fx.net.svc.BlockBodyHere)
-			if !fx.net.svc.UnnamedBlocksBounded() {
-				t.Fatal("no gate")
-			}
-			t.Cleanup(fx.follower.Stop)
-			fx.serveTip(fx.tipQC(t, fx.com, tip), tip)
-			if !fx.follower.PollTipNow(context.Background()) {
-				t.Fatal("no verified tip")
-			}
-			for end := time.Now().Add(20 * time.Second); fx.net.chain.appliedNumber() != tip; time.Sleep(5 * time.Millisecond) {
-				if time.Now().After(end) {
-					t.Fatalf("applied %d, want %d (stored %v)", fx.net.chain.appliedNumber(), tip, stored)
-				}
-			}
-			fx.follower.PollTipNow(context.Background())
-			if fx.commits.last() != fx.all[tip].Hash() || fx.follower.PendingCount() != 0 {
-				t.Fatalf("committed %x, %d pending", fx.commits.last(), fx.follower.PendingCount())
-			}
-		}
-	}
-}
 
 // A parent that is stored and not applied is executed when its child is
 // certified, not before.

@@ -119,15 +119,21 @@ func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
 }
 
 // SetBlockNamer has a node without a consensus service order the execution of
-// blocks by the names n gives. It has no effect where a service is set. Unlike
-// that service, n starts no height-based catch-up, and is told of an executed
-// block only as an AppliedBlockListener.
+// blocks by the names n gives. As a syncanchor.Verifier n checks a range against
+// its certificates, and as an ExecutedBlockCommitter it commits what a catch-up
+// executed of it. It has no effect where a service is set. Unlike that service,
+// n starts no height-based catch-up, and is told of an executed block only as an
+// AppliedBlockListener.
 func (s *Service) SetBlockNamer(n BlockNamer) {
 	if s.cfg.blockImportNotifier != nil {
 		return
 	}
 	s.cfg.blockNamer = n
 	s.startUnnamedGate(n)
+	if _, commits := n.(ExecutedBlockCommitter); s.profile1Chain() && (s.anchorVerifier() == nil || !commits) {
+		log.Error("ALARM sync: ranges are not checked against their certificates, or not committed: a needed connection is missing",
+			"checked", s.anchorVerifier() != nil, "committed", commits)
+	}
 }
 
 // Service is responsible for handling all runtime p2p related operations as the
@@ -141,6 +147,10 @@ type Service struct {
 	// that the current catch-up round's last response imported, 0 if none
 	// (owner goroutine only, rpc_catchup.go).
 	catchUpWindowCut uint64
+	// commitsRefused: the current catch-up ends since a commit conflicts with
+	// the committed chain, or commits fail for too many blocks
+	// (range_commit.go; owner goroutine only).
+	commitsRefused bool
 
 	// deferredPending: pushed blocks whose deferred-execution check must run
 	// again once their parent is applied (keyed by parent hash).

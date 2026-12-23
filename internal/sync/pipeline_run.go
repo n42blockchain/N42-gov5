@@ -144,6 +144,12 @@ func (s *Service) pipelineCatchUp(target uint64) (string, uint64) {
 	r.cond = gosync.NewCond(&r.mu)
 	r.progressHead = head.Number64().Uint64()
 	r.resetCursor()
+	if s.cfg.blockNamer != nil && r.cursor > target && s.anchors.tailLen() > 0 {
+		// The held tail reaches a certified target and is not anchored by it: it
+		// is of another branch. Fetch the heights again.
+		s.anchors.dropTail()
+		r.resetCursor()
+	}
 	start, from := time.Now(), r.cursor
 	log.Info("sync pipeline: run started", "from", from, "target", target, "anchor", mode.String(),
 		"mode", s.syncModes.current().String())
@@ -229,7 +235,7 @@ func (r *pipeRun) resetCursor() {
 
 // loop is the importer.
 func (r *pipeRun) loop() string {
-	for {
+	for !r.s.commitsRefused {
 		run, done := r.next()
 		if done {
 			return ""
@@ -252,6 +258,7 @@ func (r *pipeRun) loop() string {
 			return reason
 		}
 	}
+	return ""
 }
 
 // next waits until the run at the cursor is buffered and takes it. done
@@ -564,7 +571,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 		r.dropSegLocked(seg, pid)
 	}
 	r.mu.Unlock()
-	if err == nil {
+	if err == nil || r.s.commitsRefused {
 		return ""
 	}
 	if errors.Is(err, internal.ErrWrongBody) {

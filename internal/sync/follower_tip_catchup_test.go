@@ -19,6 +19,7 @@ import (
 	comtypes "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/internal/sync/v11"
@@ -32,14 +33,24 @@ type followerCommitChain struct {
 	c         *harnessChain
 	mu        gosync.Mutex
 	committed []comtypes.Hash
+	// Commits above conflictAbove, if set, are refused as conflicting.
+	conflictAbove uint64
+	failing       bool // every commit fails
 }
 
 func (a *followerCommitChain) CommitToCanonical(h comtypes.Hash) error {
 	if !a.c.HasAppliedBlock(h, 0) {
 		return errors.New("committed block not applied")
 	}
+	b, _ := a.c.GetBlockByHash(h)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.failing {
+		return errors.New("no space left")
+	}
+	if n := b.Number64().Uint64(); a.conflictAbove != 0 && n > a.conflictAbove {
+		return &consensus.ConflictingCommitError{Target: h, TargetNumber: n, Height: a.conflictAbove}
+	}
 	a.committed = append(a.committed, h)
 	return nil
 }
@@ -59,9 +70,9 @@ func (noSubscribeP2P) SubscribeToTopic(string, ...pubsub.SubOpt) (*pubsub.Subscr
 	return nil, errors.New("no gossip in this test")
 }
 
-// followerTipFixture is a bundle-joined keyless follower at 100 (no
-// consensus service, so no block import notifier and no sync-side QC
-// verifier) and two peers at 130 on a quiet chain.
+// followerTipFixture is a bundle-joined keyless follower at 100 (no consensus
+// service, so no block import notifier) and two peers at 130 on a quiet chain.
+// The follower checks ranges once connect has set it as the source of names.
 type followerTipFixture struct {
 	net      *harnessNet
 	all      []block.IBlock
@@ -78,14 +89,17 @@ func newFollowerTipFixture(t *testing.T) *followerTipFixture { return newFollowe
 // newFollowerTipFixtureAt has the peers at tip.
 func newFollowerTipFixtureAt(t *testing.T, tip uint64) *followerTipFixture {
 	t.Helper()
-	fx := &followerTipFixture{all: anchorChain(tip, allVerified), com: newHSCommittee(t, 4)}
+	return newFollowerRangeFixture(t, tip, nil)
+}
+
+// newFollowerRangeFixture has the peers at tip. Block n has the certificate of
+// kind kindFor(n) for block n-2 in its header.
+func newFollowerRangeFixture(t *testing.T, tip uint64, kindFor func(uint64) byte) *followerTipFixture {
+	t.Helper()
+	fx := &followerTipFixture{com: newHSCommittee(t, 4)}
+	fx.all = []block.IBlock{anchorBlock(comtypes.Hash{}, 0, 0, headerExtra(t, 0, nil))}
 	fx.identity = hotstuff.H2V4ChainIdentity{ChainID: 94, GenesisHash: fx.all[0].Hash()}
 	t.Cleanup(syncanchor.SetForTest(syncanchor.Enforce)) // pinned on profile 1
-	fx.net = newHarnessNet(t, newHarnessChain(fx.all[:101]...))
-	fx.peers = append(fx.peers,
-		fx.net.addPeer(tip, harnessHonest, fx.all...),
-		fx.net.addPeer(tip, harnessHonest, fx.all...))
-
 	cfg := &params.ChainConfig{ChainID: big.NewInt(94), N42Profile: params.N42Profile1, HotStuff: &params.HotStuffConfig{}}
 	for _, v := range fx.com.vals {
 		cfg.HotStuff.Validators = append(cfg.HotStuff.Validators, params.HotStuffValidatorConfig{
@@ -94,6 +108,11 @@ func newFollowerTipFixtureAt(t *testing.T, tip uint64) *followerTipFixture {
 	}
 	h := hotstuff.New(cfg.HotStuff, cfg)
 	fx.vs = h.Profile1ValidatorSet()
+	fx.all = append(fx.all, fx.extend(t, fx.all, tip, 0, kindFor)...)
+	fx.net = newHarnessNet(t, newHarnessChain(fx.all[:101]...))
+	fx.peers = append(fx.peers,
+		fx.net.addPeer(tip, harnessHonest, fx.all...),
+		fx.net.addPeer(tip, harnessHonest, fx.all...))
 	fx.commits = &followerCommitChain{c: fx.net.chain}
 	f, err := hotstuff.NewDecideFollower(h, fx.commits, noSubscribeP2P{}, fx.identity)
 	if err != nil {
@@ -237,8 +256,8 @@ func TestRequestTipCommitQCsBoundsPeers(t *testing.T) {
 	}
 }
 
-// Contrast: a member (consensus service running, so the tick is on and a
-// sync-side verifier exists) at the same bundle head catches up on the tick
+// Contrast: a member (consensus service running, so the tick is on) at the
+// same bundle head catches up on the tick
 // alone: the peers' Status claims are current on a quiet chain and
 // commit_qc/1 anchors the tail the embedded QCs leave held.
 func TestMemberTickCatchesUpQuietChainFromBundleHead(t *testing.T) {

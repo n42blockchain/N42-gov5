@@ -97,10 +97,14 @@ func shouldWarnUnknownEpoch(epoch uint64, now time.Time) bool {
 	return true
 }
 
-// anchorVerifier returns the consensus-side header-QC verifier, or nil when
-// this is not a HotStuff chain (the gate then stays inactive).
+// anchorVerifier returns the header-QC verifier: the consensus service, or the
+// source of the block names on a node without one. It is nil when there is
+// neither (the gate then stays inactive).
 func (s *Service) anchorVerifier() syncanchor.Verifier {
 	if v, ok := s.cfg.blockImportNotifier.(syncanchor.Verifier); ok {
+		return v
+	}
+	if v, ok := s.cfg.blockNamer.(syncanchor.Verifier); ok {
 		return v
 	}
 	return nil
@@ -341,7 +345,7 @@ func shortPeer(pid peer.ID) string {
 // releaseAnchoredTail executes the authenticated prefix of the held tail
 // (enforce). It runs on the catch-up worker, before any new fetch.
 func (s *Service) releaseAnchoredTail(authorized bool) int {
-	if syncanchor.Current() != syncanchor.Enforce {
+	if syncanchor.Current() != syncanchor.Enforce || s.commitsRefused {
 		return 0
 	}
 	released := s.anchors.releaseAuthenticatedTail()
