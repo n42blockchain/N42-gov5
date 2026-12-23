@@ -217,7 +217,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 			// block imports; nothing is lost but the pipeline's head start.
 			delete(s.deferredAttempts, blk.Hash())
 			s.deferredMu.Unlock()
-			if consensus.IsInternalError(err) { // this node cannot read its own data
+			if errors.Is(err, consensus.ErrInternal) { // this node cannot read its own data
 				log.Warn("deferred check: a local error kept this node from checking the block, no vote before its import", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "err", err)
 			} else {
 				log.Debug("deferred check: giving up the pre-import vote for this block", "number", blk.Number64().Uint64(), "err", err)
