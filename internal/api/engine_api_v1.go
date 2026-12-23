@@ -19,7 +19,6 @@ import (
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
-	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 	"github.com/n42blockchain/N42/params"
@@ -1033,8 +1032,8 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 			bodyWithdrawals(body),
 			e.parentStateOverlay(parentHash),
 		)
-		if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
-			return nil, err // this node lacks a header: no verdict on the payload
+		if noPayloadVerdict(err) {
+			return nil, err
 		}
 		if err != nil {
 			return e.invalidPayloadStatus(err.Error(), blk, blockHash, &parentHash, body), nil
@@ -1050,7 +1049,7 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 
 	// N42 mode: validate only.
 	overlayState, receipts, err := e.executePayloadOnParentStateAndValidateWithWithdrawals(blk, parentHash, parentBeaconRoot, expectedRequests, bodyWithdrawals(body))
-	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
+	if noPayloadVerdict(err) {
 		return nil, err
 	}
 	if err != nil {

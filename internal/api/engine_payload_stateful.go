@@ -344,7 +344,8 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		return nil
 	}
 	var result *statefulPayloadBuildResult
-	err := withParentState(db, parentHeader.Number.Uint64(), e.parentStateOverlay(parentHash), func(tx kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
+	pending := e.api.api.txspool.Pending(false)
+	build := func(tx kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
 		header := buildStatefulPayloadHeader(parentHeader, parentHash, attrs, e.chainConfig())
 		prepareStatefulPayloadHeader(e.chainConfig(), parentHeader, header, withdrawals, parentBeaconRoot)
 		specBAL := e.chainConfig().UsesEIP7928AccessList(header.Time)
@@ -362,7 +363,7 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		if err := internalcore.ProcessExecutionBlockStart(parentBeaconRoot, e.chainConfig(), ibs, header, e.api.api.engine); err != nil {
 			return err
 		}
-		txs, receipts, err := e.executePayloadTransactions(tx, parentHeader, header, ibs)
+		txs, receipts, err := e.executePayloadTransactions(tx, parentHeader, header, ibs, pending)
 		if err != nil {
 			return err
 		}
@@ -412,7 +413,17 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 			blockAccessList:   accessList,
 		}
 		return nil
-	})
+	}
+	parentState := e.parentStateOverlay(parentHash)
+	err := withParentState(db, parentHeader.Number.Uint64(), parentState, build)
+	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
+		// A pool transaction reads the hash of a block whose header this node
+		// lacks. That is no fault of the head, and a payload without pool
+		// transactions is still valid.
+		internalcore.ReportAncestorHashUnknown("build payload", err)
+		pending = nil
+		err = withParentState(db, parentHeader.Number.Uint64(), parentState, build)
+	}
 	if err != nil {
 		log.Warn("stateful engine payload build failed", "err", err)
 		return nil
@@ -527,8 +538,7 @@ func buildStatefulPayloadHeader(parentHeader *block.Header, parentHash types.Has
 	return header
 }
 
-func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header *block.Header, ibs *state.IntraBlockState) ([]*transaction.Transaction, block.Receipts, error) {
-	pending := e.api.api.txspool.Pending(false)
+func (e *EngineAPIV1) executePayloadTransactions(tx kv.Tx, parentHeader, header *block.Header, ibs *state.IntraBlockState, pending map[types.Address][]*transaction.Transaction) ([]*transaction.Transaction, block.Receipts, error) {
 	if len(pending) == 0 {
 		return []*transaction.Transaction{}, block.Receipts{}, nil
 	}

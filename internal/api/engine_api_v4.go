@@ -23,7 +23,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/big"
 
@@ -33,7 +32,6 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
-	internalcore "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/vm"
 )
 
@@ -349,8 +347,8 @@ func (e *EngineAPIv4) newPayloadV4(
 	)
 	if parent != nil && e.v1.stateAdapter == nil {
 		overlayState, receipts, err = e.v1.executePayloadOnParentStateAndValidateWithWithdrawals(blk, payload.ParentHash, parentBeaconBlockRoot, executionRequests, payload.Withdrawals)
-		if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
-			return nil, err // this node lacks a header: no verdict on the payload
+		if noPayloadVerdict(err) {
+			return nil, err
 		}
 		if err != nil {
 			return e.v1.invalidPayloadStatus(err.Error(), blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body), nil

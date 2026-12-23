@@ -170,6 +170,13 @@ func TestNewPayloadBlockHashFollowsItsOwnBranch(t *testing.T) {
 				status, err := a.engine.NewPayloadV1(context.Background(), b4)
 				require.ErrorIs(t, err, internalcore.ErrAncestorHashUnknown)
 				require.Nil(t, status)
+				// Nor does a pool transaction that needs it stop the build on
+				// a valid head: the payload goes out without it.
+				a.pool.pending = call(1, 3)
+				built := a.engine.buildExecutionPayloadStateful(ov.blockByHash(b3.BlockHash), b3.BlockHash,
+					&PayloadAttributesV1{Timestamp: 40, PrevRandao: types.Hash{0xb4}}, nil, nil)
+				require.NotNil(t, built)
+				require.Empty(t, built.block.Transactions())
 				ov.mu.Lock()
 				ov.blocksByHash[b2.BlockHash] = kept
 				ov.mu.Unlock()
@@ -177,6 +184,42 @@ func TestNewPayloadBlockHashFollowsItsOwnBranch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNewPayloadBlockHashAboveASnapshot: a node that starts at a snapshot has
+// the canonical row of its start block and no header there. The Engine API
+// answers BLOCKHASH below it with the header freezer, and with an error, not
+// with INVALID, without one.
+func TestNewPayloadBlockHashAboveASnapshot(t *testing.T) {
+	modules.N42Init()
+	tx := memdb.BeginRw(t, memdb.NewTestDB(t))
+	defer tx.Rollback()
+	freezer, parent := headerMap{}, types.Hash{}
+	for n := uint64(0); n <= 100; n++ {
+		h := &block.Header{Number: uint256.NewInt(n), ParentHash: parent, Difficulty: uint256.NewInt(0)}
+		parent = h.Hash()
+		freezer[n] = h
+	}
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, parent, 100))
+	staged := &block.Header{Number: uint256.NewInt(101), ParentHash: parent, Difficulty: uint256.NewInt(0)}
+	ref := &block.Header{Number: uint256.NewInt(102), ParentHash: staged.Hash()}
+	ancestors := payloadAncestors{tx: tx, cfg: params.TestChainConfig, staged: func(h types.Hash) *block.Header {
+		if h == staged.Hash() {
+			return staged
+		}
+		return nil
+	}}
+
+	with := newFreezerBlockHashes(ref, freezer, ancestors, false)
+	require.Equal(t, freezer[97].Hash(), with.Get(97))
+	require.Equal(t, parent, with.Get(100))
+	require.NoError(t, with.Err())
+
+	without := internalcore.NewBlockHashes(ref, ancestors.header)
+	require.Equal(t, parent, without.Get(100))
+	require.NoError(t, without.Err())
+	require.Zero(t, without.Get(97))
+	require.ErrorIs(t, without.Err(), internalcore.ErrAncestorHashUnknown)
 }
 
 // TestFreezerBlockHashes: every distance of a branch and of the canonical chain,
