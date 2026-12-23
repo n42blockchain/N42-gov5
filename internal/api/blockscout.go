@@ -460,6 +460,9 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 	balance := ibs.GetBalance(address)
 	nonce := ibs.GetNonce(address)
 	codeHash := ibs.GetCodeHash(address)
+	if err := stateReadError(ibs); err != nil {
+		return nil, err
+	}
 
 	proofProvider, _ := s.stateProofProvider()
 
@@ -517,6 +520,9 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address types.Address, sto
 			Value: (*hexutil.Big)(value.ToBig()),
 			Proof: proofStrings,
 		}
+	}
+	if err := stateReadError(ibs); err != nil {
+		return nil, err
 	}
 
 	storageHash := computeQueryTupleStorageHash(slots, values)
@@ -674,6 +680,9 @@ func (s *BlockChainAPI) BatchGetBalance(ctx context.Context, addresses []types.A
 		balance := state.GetBalance(address)
 		result[i] = (*hexutil.Big)(balance.ToBig())
 	}
+	if err := stateReadError(state); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -697,6 +706,9 @@ func (s *BlockChainAPI) BatchGetCode(ctx context.Context, addresses []types.Addr
 	for i, address := range addresses {
 		code := ibs.GetCode(address)
 		result[i] = code
+	}
+	if err := stateReadError(ibs); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

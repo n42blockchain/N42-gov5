@@ -63,6 +63,9 @@ func (o *OtterscanAPI) HasCode(ctx context.Context, address types.Address, block
 		return false, nil
 	}
 	codeHash := ibs.GetCodeHash(address)
+	if err := stateReadError(ibs); err != nil {
+		return false, err
+	}
 	emptyHash := types.Hash{}
 	return codeHash != emptyHash && codeHash != types.HexToHash("0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"), nil
 }
@@ -244,7 +247,11 @@ func (o *OtterscanAPI) GetTransactionBySenderAndNonce(ctx context.Context, sende
 	// recoveries — and returned nil anyway.
 	latest := jsonrpc.BlockNumberOrHashWithNumber(jsonrpc.LatestBlockNumber)
 	if ibs := o.api.State(tx, latest); ibs != nil {
-		if nonce >= ibs.GetNonce(sender) {
+		next := ibs.GetNonce(sender)
+		if err := stateReadError(ibs); err != nil {
+			return nil, err
+		}
+		if nonce >= next {
 			return nil, nil
 		}
 	}

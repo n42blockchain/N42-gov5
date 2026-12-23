@@ -828,6 +828,15 @@ func (api *BlockChainAPI) ChainId() *hexutil.Big {
 	return (*hexutil.Big)(cfg.ChainID)
 }
 
+// stateReadError returns the first failed read of a state. Its getters answer a
+// failed read with a zero, which must not go out as the value.
+func stateReadError(ibs evmtypes.IntraBlockState) error {
+	if e, ok := ibs.(interface{ Error() error }); ok {
+		return e.Error()
+	}
+	return nil
+}
+
 // GetBalance returns the amount of wei for the given address at the given block.
 func (s *BlockChainAPI) GetBalance(ctx context.Context, address avmcommon.Address, blockNrOrHash jsonrpc.BlockNumberOrHash) (*hexutil.Big, error) {
 	tx, err := s.api.db.BeginRo(ctx)
@@ -841,6 +850,9 @@ func (s *BlockChainAPI) GetBalance(ctx context.Context, address avmcommon.Addres
 		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	balance := state.GetBalance(*avmtypes.ToastAddress(&address))
+	if err := stateReadError(state); err != nil {
+		return nil, err
+	}
 	return (*hexutil.Big)(balance.ToBig()), nil
 }
 
@@ -911,6 +923,9 @@ func (s *BlockChainAPI) GetCode(ctx context.Context, address avmcommon.Address, 
 		return nil, s.api.StateUnavailableError(tx, blockNrOrHash)
 	}
 	code := state.GetCode(*avmtypes.ToastAddress(&address))
+	if err := stateReadError(state); err != nil {
+		return nil, err
+	}
 	return code, nil
 }
 
@@ -933,6 +948,9 @@ func (s *BlockChainAPI) GetStorageAt(ctx context.Context, address types.Address,
 	var va uint256.Int
 	k := types.HexToHash(key)
 	state.GetState(address, &k, &va)
+	if err := stateReadError(state); err != nil {
+		return nil, err
+	}
 	b32 := va.Bytes32()
 	return b32[:], nil
 }
@@ -975,6 +993,9 @@ func (s *BlockChainAPI) GetStorageValues(ctx context.Context, address types.Addr
 		ibs.GetState(address, &k, &va)
 		b32 := va.Bytes32()
 		results[i] = hexutil.Encode(b32[:])
+	}
+	if err := stateReadError(ibs); err != nil {
+		return nil, err
 	}
 	return results, nil
 }
@@ -1358,6 +1379,9 @@ func DoEstimateGas(ctx context.Context, n *API, args TransactionArgs, blockNrOrH
 			return 0, errors.New("cannot load stateDB")
 		}
 		balance := statedb.GetBalance(*avmtypes.ToastAddress(args.From)) // from
+		if err := stateReadError(statedb); err != nil {
+			return 0, err
+		}
 
 		// can't be nil
 		available := new(big.Int).Set(balance.ToBig())

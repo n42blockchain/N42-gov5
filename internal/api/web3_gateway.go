@@ -175,6 +175,9 @@ func (gw *Web3Gateway) executeCall(ctx context.Context, to types.Address, callda
 
 	// Verify contract exists
 	code := ibs.GetCode(to)
+	if err := stateReadError(ibs); err != nil {
+		return nil, err
+	}
 	if len(code) == 0 {
 		return nil, fmt.Errorf("no code at address %s", to.Hex())
 	}
