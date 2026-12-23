@@ -1076,6 +1076,9 @@ func TestFollowerReceivesProposal(t *testing.T) {
 	var hasExecuteBlock bool
 	for _, o := range outputs {
 		if o.Type == OutputExecuteBlock && o.Hash == blockHash {
+			if o.View != 1 { // the limit of the header view the block may have
+				t.Fatalf("execution requested for view %d, want 1", o.View)
+			}
 			hasExecuteBlock = true
 		}
 		if o.Type == OutputSendToValidator && o.Message != nil && o.Message.Type == MsgVote {

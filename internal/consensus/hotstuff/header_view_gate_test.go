@@ -51,16 +51,29 @@ func TestUnaskedViewLimit(t *testing.T) {
 	if highest != own+unaskedViewWindow {
 		t.Fatalf("own view %d: blocks up to view %d admitted, want %d", own, highest, own+unaskedViewWindow)
 	}
-	good := p1VoteQC(t, n.setup, p1TestIdentity, 300, n.blocks["A"])
+	good := p1CommitQC(t, n.setup, p1TestIdentity, 300, n.blocks["A"])
+	prepare := p1VoteQC(t, n.setup, p1TestIdentity, 300, n.blocks["A"]) // no header carries one
+	later := p1CommitQC(t, n.setup, p1TestIdentity, 301, n.blocks["A"])
 	bad := good
 	bad.BlockHash = types.Hash{0x66}
 	for _, c := range []struct {
 		view ViewNumber
 		qc   *QuorumCertificate
 		want bool
-	}{{301, &good, true}, {351, &good, true}, {352, &good, false}, {301, &bad, false}} {
+	}{{301, &good, true}, {351, &good, true}, {352, &good, false}, {301, &bad, false}, {301, &prepare, false}, {301, &later, false}, {302, &later, true}} {
 		if got := admitted(gateHeader(t, c.view, c.qc)); got != c.want {
 			t.Fatalf("view %d, QC of block %x: admitted %v, want %v", c.view, c.qc.BlockHash[:2], got, c.want)
+		}
+	}
+	// A header without a readable view, or with view 0, is never admitted.
+	short := gateHeader(t, 10, nil)
+	short.Extra = short.Extra[:len(short.Extra)-1]
+	for name, h := range map[string]*block.Header{
+		"view 0": gateHeader(t, 0, nil), "no extra": {Number: uint256.NewInt(7)}, "short": short,
+		"number 0": {Number: uint256.NewInt(0)}, "no number": {},
+	} {
+		if admitted(h) {
+			t.Errorf("%s: admitted", name)
 		}
 	}
 	if e.CurrentView() != ViewNumber(own) {

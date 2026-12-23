@@ -5,6 +5,7 @@ package sync
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -123,12 +124,34 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 		s, c := start(0)
 		s.FetchProposedBlock(parent.Hash(), parentView-1)
 		has(c, parent, false)
-		s.fetchMissLock.Lock()
-		s.fetchMissCache.Remove(parent.Hash()) // the retry interval has passed
-		s.fetchMissLock.Unlock()
-		s.FetchBlockByHash(parent.Hash()) // a certificate names it
+		s.FetchProposedBlock(parent.Hash(), parentView-1) // held back: the retry interval
+		s.FetchBlockByHash(parent.Hash())                 // a certificate names it, at once
 		has(c, parent, true)
 	})
+	// The parent of a fetched block: below the child's view, and a child
+	// without a readable view lifts no bound.
+	for _, x := range []struct {
+		name                  string
+		parentView, childView uint64
+		limit                 uint64 // for blocks nobody asked for
+		fetch                 func(*Service)
+		want                  bool
+	}{
+		{"proposal, parent below", parentView, childView, 0, func(s *Service) { s.FetchProposedBlock(child.Hash(), childView) }, true},
+		{"proposal, parent as high", childView, childView, 0, func(s *Service) { s.FetchProposedBlock(child.Hash(), childView) }, false},
+		{"proposal, child unreadable", 1 << 60, math.MaxUint64, 0, func(s *Service) { s.FetchProposedBlock(child.Hash(), childView) }, false},
+		{"proposal, child of view 0", 1 << 60, 0, childView, func(s *Service) { s.FetchProposedBlock(child.Hash(), childView) }, false},
+		{"certificate, child unreadable", childView + 1, math.MaxUint64, childView, func(s *Service) { s.FetchBlockByHash(child.Hash()) }, false},
+		{"certificate, child unreadable, parent in the window", childView, math.MaxUint64, childView, func(s *Service) { s.FetchBlockByHash(child.Hash()) }, true},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			s, c := start(x.limit)
+			v := s.cfg.blockImportNotifier.(*gateNotifier).views
+			v[parent.Hash()], v[child.Hash()] = x.parentView, x.childView
+			x.fetch(s)
+			has(c, parent, x.want)
+		})
+	}
 	t.Run("a missing parent", func(t *testing.T) {
 		s, c := start(childView)
 		push(s, child)

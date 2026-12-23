@@ -88,15 +88,17 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 	// in a tight loop for hours. One attempt per fetchMissInterval per hash
 	// keeps liveness (retries still land every interval) and caps both.
 	s.fetchMissLock.Lock()
-	if last, ok := s.fetchMissCache.Get(hash); ok && time.Since(last) < fetchMissInterval {
+	// A higher limit goes through: the copy may just have been refused for its
+	// header view, and now a certificate or a later proposal names the block.
+	if last, ok := s.fetchMissCache.Get(hash); ok && time.Since(last.at) < fetchMissInterval && maxView <= last.maxView {
 		s.fetchMissLock.Unlock()
 		return
 	}
-	s.fetchMissCache.Add(hash, time.Now())
+	s.fetchMissCache.Add(hash, fetchMiss{at: time.Now(), maxView: maxView})
 	s.fetchMissLock.Unlock()
 	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
 		s.observeCatchUpBlock(hash, blk.Number64().Uint64())
-		go s.alignAndImport(blk)
+		go s.alignAndImport(blk, maxView)
 		return
 	}
 	protoID := protocol.ID(p2p.RPCBlockByHashTopicV1 + s.cfg.p2p.Encoding().ProtocolSuffix())
@@ -144,7 +146,7 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 			// A one-shot insert is not enough: the proposal block's parent may
 			// be a QC branch this node never applied. Chain-align exactly like
 			// the local-hit path (walk back, switch with authority, replay).
-			s.alignAndImport(blk)
+			s.alignAndImport(blk, maxView)
 		}(pid)
 	}
 }
@@ -193,8 +195,9 @@ func (s *Service) BlockApplied(hash types.Hash, number uint64) bool {
 // descendants oldest-first, and finally notify the engine so the deferred
 // import-gated vote fires. One pass, no async tug-of-war between candidates.
 // Every "imported" decision below is judged by applied-state evidence, never
-// by a nil insert error alone (future-queued blocks return nil too).
-func (s *Service) alignAndImport(blk block.IBlock) {
+// by a nil insert error alone (future-queued blocks return nil too). maxView
+// is the limit of the header view blk was fetched with.
+func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 	if blk == nil || s.rejectBadBlock(s.ctx, blk) {
 		return
 	}
@@ -232,7 +235,7 @@ func (s *Service) alignAndImport(blk block.IBlock) {
 		if p == nil {
 			// Genuinely missing ancestor: fetch it remotely; the current
 			// blocks stay future-queued until it arrives and aligns.
-			s.fetchBlockByHash(cur.ParentHash(), s.parentViewLimit(cur))
+			s.fetchBlockByHash(cur.ParentHash(), s.parentViewLimit(cur, maxView))
 			return
 		}
 		pending = append(pending, cur)

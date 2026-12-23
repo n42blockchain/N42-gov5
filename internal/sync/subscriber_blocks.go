@@ -26,10 +26,12 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 
 	header := blk.Header()
 	blockHash := header.Hash()
+	// First: it hands a block that a CommitQC named to the range catch-up, which
+	// the bound below does not concern.
+	s.observeCatchUpBlock(blockHash, blockNumber.Uint64())
 	if !s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) && !s.unaskedViewOK("gossip", blk) {
 		return nil
 	}
-	s.observeCatchUpBlock(blockHash, blockNumber.Uint64())
 	log.Debug("Subscriber received new block",
 		"number", blockNumber.Uint64(),
 		"hash", blockHash,
