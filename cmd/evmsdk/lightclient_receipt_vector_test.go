@@ -2,6 +2,7 @@ package evmsdk_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/internal/mobileverify"
 )
+
+const phoneVectorsSHA256 = "fdf8ca69e8d3a5a186a5701617e7808528eb62d725c740ef3af1363a7fa22871"
 
 type receiptVector struct {
 	ID           string `json:"id"`
@@ -41,6 +44,9 @@ func TestReceiptVectorV1(t *testing.T) {
 	raw, err := os.ReadFile("../../internal/lcproof/testdata/light_client_phone_v1.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != phoneVectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, phoneVectorsSHA256)
 	}
 	var f struct {
 		ReceiptVectors []receiptVector `json:"receipt_vectors"`

@@ -4,6 +4,7 @@
 package lcproof
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,11 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+)
+
+const (
+	proofVectorsSHA256 = "a63436195cc69dab03cb8efb0aa7ec7fa19b76f718695a9656bdc0f0a1865ae7"
+	phoneVectorsSHA256 = "fdf8ca69e8d3a5a186a5701617e7808528eb62d725c740ef3af1363a7fa22871"
 )
 
 func unhex(t *testing.T, s string) []byte {
@@ -86,6 +92,9 @@ func TestProofVectors(t *testing.T) {
 	data, err := os.ReadFile("testdata/light_client_proof_v1.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != proofVectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, proofVectorsSHA256)
 	}
 	var f proofFile
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -184,6 +193,9 @@ func TestPhoneVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != phoneVectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, phoneVectorsSHA256)
+	}
 	var f phoneFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		t.Fatal(err)
@@ -249,6 +261,9 @@ func okPhoneCase(t *testing.T) (*Pins, Packet, types.Hash) {
 	data, err := os.ReadFile("testdata/light_client_phone_v1.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != phoneVectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, phoneVectorsSHA256)
 	}
 	var f phoneFile
 	if err := json.Unmarshal(data, &f); err != nil {
