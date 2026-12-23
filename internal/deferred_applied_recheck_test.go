@@ -75,9 +75,16 @@ func appliedRecheckPruned(t *testing.T, preBalance int64, otherRowOnly bool, pru
 		if err := cs.Add(addr[:], acc.MarshalV2()); err != nil {
 			t.Fatal(err)
 		}
-		if err := changeset.EncodeAccounts(11, cs, func(k, v []byte) error {
-			return rw.Put(modules.AccountChangeSet, k, v)
-		}); err != nil {
+		if changeset.Packed() {
+			err = changeset.AppendPacks(11, cs.Changes, func(k, v []byte) error {
+				return rw.Put(modules.AccountChangePacks, k, v)
+			})
+		} else {
+			err = changeset.EncodeAccounts(11, cs, func(k, v []byte) error {
+				return rw.Put(modules.AccountChangeSet, k, v)
+			})
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}

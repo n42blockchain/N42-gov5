@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/n42blockchain/N42/internal/frame/frametest"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 )
@@ -39,6 +42,21 @@ func dumpTables(t *testing.T, db kv.RoDB) map[string]string {
 		for _, name := range names {
 			h := sha256.New()
 			n := 0
+			if name == modules.AccountChangePacks && changeset.Packed() {
+				// Where a pack ends depends on the number of shards that
+				// encoded the block: the changes have to match, not the cuts.
+				if err := changeset.ForRange(tx, modules.AccountChangeSet, 0, math.MaxUint64, func(bn uint64, k, v []byte) error {
+					fmt.Fprintf(h, "%d %x %x\n", bn, k, v)
+					n++
+					return nil
+				}); err != nil {
+					return err
+				}
+				if n > 0 {
+					out[name] = hex.EncodeToString(h.Sum(nil)[:8]) + "/" + itoa(n)
+				}
+				continue
+			}
 			c, err := tx.Cursor(name)
 			if err != nil {
 				continue // not created in this database

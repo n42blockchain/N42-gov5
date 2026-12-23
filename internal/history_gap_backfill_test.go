@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"os/exec"
@@ -203,6 +204,12 @@ func gapTableDump(tb testing.TB, db kv.RoDB, table string) [][2][]byte {
 	tb.Helper()
 	var rows [][2][]byte
 	require.NoError(tb, db.View(context.Background(), func(tx kv.Tx) error {
+		if table == modules.AccountChangeSet && changeset.Packed() {
+			return changeset.ForRange(tx, table, 0, math.MaxUint64, func(bn uint64, k, v []byte) error {
+				rows = append(rows, [2][]byte{modules.EncodeBlockNumber(bn), append(bytes.Clone(k), v...)})
+				return nil
+			})
+		}
 		return tx.ForEach(table, nil, func(k, v []byte) error {
 			rows = append(rows, [2][]byte{bytes.Clone(k), bytes.Clone(v)})
 			return nil

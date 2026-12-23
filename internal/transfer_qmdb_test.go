@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 	"github.com/n42blockchain/N42/params"
@@ -125,13 +126,20 @@ func TestTransferProcessorQMDBPersistence(t *testing.T) {
 				return err
 			}
 			for _, name := range []string{modules.Account, modules.Storage, modules.AccountChangeSet, modules.StorageChangeSet, modules.AccountsHistory, modules.StorageHistory} {
+				if name == modules.AccountChangeSet && changeset.Packed() {
+					name = modules.AccountChangePacks
+				}
 				tables[name] = transferReadTable(t, tx, name)
 			}
 			return nil
 		}))
 		require.Equal(t, engine.root, fresh.Root())
 		require.Len(t, tables[modules.Storage], 2, "beacon-root prefix was not persisted")
-		require.NotEmpty(t, tables[modules.AccountChangeSet])
+		if changeset.Packed() {
+			require.NotEmpty(t, tables[modules.AccountChangePacks])
+		} else {
+			require.NotEmpty(t, tables[modules.AccountChangeSet])
+		}
 		require.NotEmpty(t, tables[modules.StorageChangeSet])
 		require.NotEmpty(t, tables[modules.AccountsHistory])
 		require.NotEmpty(t, tables[modules.StorageHistory])

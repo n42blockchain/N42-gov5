@@ -43,7 +43,11 @@ func sealedTwigZeroRows(t *testing.T, db kv.RwDB) int {
 // the reload marks hydrated twigs blobOnDisk and e83120224 trusts blobs the
 // tree committed, so this passes with or without the write-tx re-point: it
 // pins the end-to-end behaviour rather than reproducing the main-line fault.
+//
+// It counts single entry rows, so it always runs on that form; the pack form's
+// reclaim has its own tests in lib/qmdb.
 func TestImportFlushReclaimsSealedGenesisTwigRows(t *testing.T) {
+	defer qmdb.SetEntryPackForTest(false)()
 	keys := make([]*ecdsa.PrivateKey, qmdb.TwigSize+60)
 	for i := range keys {
 		k, err := crypto.GenerateKey()
