@@ -22,7 +22,7 @@ func TestCheckBudget(t *testing.T) {
 	b.failed(m0, checkBurst, now)
 	want("the burst is spent, not exceeded", m0, 0)
 	b.failed(m0, time.Millisecond, now)
-	want("1 ms above it, at a twentieth", m0, checkShareConfigured*time.Millisecond)
+	want("1 ms above it, at its share", m0, checkShareConfigured*time.Millisecond)
 	want("another member", m1, 0)
 	want("strangers", s0, 0)
 	now = now.Add(checkShareConfigured * time.Millisecond)

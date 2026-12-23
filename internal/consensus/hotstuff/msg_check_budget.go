@@ -34,15 +34,15 @@ type checkBudget struct {
 }
 
 const (
-	// A configured peer may cost a twentieth of one CPU, all strangers
-	// together a fifth, after a burst of the time below.
-	checkShareConfigured = 20
+	// A configured peer may cost a quarter of one CPU, all strangers together a
+	// fifth, after a burst of the time below.
+	checkShareConfigured = 4
 	checkShareStrangers  = 5
 	checkBurst           = 100 * time.Millisecond
 	// checkDebt bounds what a peer can owe. Many checks that began within the
 	// budget may fail together, and each is charged the time it took beside the
 	// others: without a bound one burst would keep out all messages of a relay
-	// for seconds. At this one it is 2 s for a configured peer.
+	// for seconds. At this one it is 0.4 s for a configured peer.
 	checkDebt = 100 * time.Millisecond
 )
 

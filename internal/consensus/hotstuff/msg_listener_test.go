@@ -260,14 +260,14 @@ func TestLineHoldsWhatOneRPCBringsTooMuch(t *testing.T) {
 	}
 }
 
-// However many checks fail together, a relay is heard again after 2 s.
+// However many checks fail together, a relay is heard again after 0.4 s.
 func TestDebtIsBounded(t *testing.T) {
 	now := time.Now()
 	b := newCheckBudget([]peer.ID{"relay"}, now)
 	for range 128 {
 		b.failed("relay", 30*time.Millisecond, now)
 	}
-	if d := b.due("relay", now); d != 2*time.Second {
+	if d := b.due("relay", now); d != 400*time.Millisecond {
 		t.Errorf("the relay waits %v", d)
 	}
 }
