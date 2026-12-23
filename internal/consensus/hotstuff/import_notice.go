@@ -11,13 +11,18 @@
 //
 // The engine therefore counts unwind notices. The sender reads the count
 // before its probe and sends it along; the engine refuses the event when the
-// count has moved, and the sender probes again. An unwind that has committed
-// but not yet reported needs no refusal: its report drops the mark.
+// count has moved, and the sender probes again.
+//
+// An unwind that has committed but not yet reported is not seen: a notice (or
+// a PrepareQC) in that moment is taken as if it had come just before the
+// unwind, a held CommitVote included, and the report then drops the mark. The
+// vote's block stays in the store by hash, as after any vote before an unwind.
 
 package hotstuff
 
 import (
 	"errors"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
@@ -74,6 +79,23 @@ func (s *Service) blockApplied(hash types.Hash) (applied, checked bool) {
 	applied, checked, _ = s.blockExecutionStatus(hash)
 	return applied, checked
 }
+
+// ownBlockApplied is the appliedProbe for the leader's own block, which
+// nothing announces a second time. The probe answers a failed read with "not
+// applied", so that answer is asked for again before the notice is given up.
+func (s *Service) ownBlockApplied(hash types.Hash) (applied, checked bool) {
+	for try := 0; ; try++ {
+		if applied, checked = s.blockApplied(hash); applied || !checked || try == ownBlockProbes-1 {
+			return applied, checked
+		}
+		time.Sleep(ownBlockProbePause)
+	}
+}
+
+const (
+	ownBlockProbes     = 3
+	ownBlockProbePause = 5 * time.Millisecond
+)
 
 // deliverDurableImport delivers ev and, when the block was reverted
 // meanwhile, forgets that it was notified, so the notice of its re-import

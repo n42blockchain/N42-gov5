@@ -198,6 +198,42 @@ func TestLateImportNoticeDoesNotSwallowTheReimport(t *testing.T) {
 	}
 }
 
+// The probe answers a failed read with "not applied": the leader's own block is
+// asked for again, because nothing announces it a second time.
+func TestLateImportNoticeOwnBlockAfterAFailedRead(t *testing.T) {
+	for failed := 1; failed <= ownBlockProbes; failed++ {
+		l := newLateNotice(t, true)
+		l.f.applied = false
+		left := failed
+		var next func()
+		next = func() {
+			if left--; left == 0 {
+				l.f.applied = true
+				return
+			}
+			l.f.then = next
+		}
+		l.f.then = next
+		l.s.engine.NotifyBlockPersisted(l.a, types.Hash{}, l.parent)
+		if want := failed < ownBlockProbes; l.attested() != want {
+			t.Fatalf("%d failed reads: marked %v", failed, !want)
+		}
+	}
+}
+
+// An unwind notice whose read of the committed head fails still drops the
+// marks and counts.
+func TestUnwindNoticeWithoutTheCommittedCheck(t *testing.T) {
+	l := newLateNotice(t, true)
+	l.s.NotifyBlockImported(l.a, types.Hash{})
+	before := l.e.UnwindCount()
+	l.s.db.Close()
+	l.s.NotifyBlocksUnwound([]types.Hash{l.a})
+	if l.attested() || l.e.UnwindCount() != before+1 {
+		t.Fatalf("attested %v, count %d -> %d", l.attested(), before, l.e.UnwindCount())
+	}
+}
+
 // Outside profile 1 the notices go in as before, with the gate's probe only.
 func TestLateImportNoticeOutsideProfile1(t *testing.T) {
 	l := newLateNotice(t, false)

@@ -811,7 +811,7 @@ func (s *Service) SetBlockProducer(bp BlockProducer) {
 func (s *Service) SetBlockFetcher(bf BlockFetcher) {
 	s.blockFetcher = bf
 	if s.engine != nil {
-		s.engine.setAppliedProbe(s.blockApplied)
+		s.engine.setAppliedProbe(s.ownBlockApplied)
 	}
 }
 
