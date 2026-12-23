@@ -229,10 +229,13 @@ func (s *PlainState) ReadAccountCode(address types.Address, codeHash types.Hash)
 	if s.trace {
 		fmt.Printf("ReadAccountCode [%x %x] => [%x]\n", address, codeHash, code)
 	}
+	if err != nil {
+		return nil, err
+	}
 	if len(code) == 0 {
 		return nil, nil
 	}
-	return code, err
+	return code, nil
 }
 
 func (s *PlainState) ReadAccountCodeSize(address types.Address, codeHash types.Hash) (int, error) {
