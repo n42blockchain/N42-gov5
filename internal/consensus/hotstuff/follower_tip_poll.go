@@ -149,6 +149,7 @@ func (f *DecideFollower) tipPollLoop() {
 			return
 		case <-t.C:
 		}
+		f.resumeAgain(time.Now())
 		f.mu.Lock()
 		quiet := time.Since(f.lastDecide) >= interval
 		f.mu.Unlock()

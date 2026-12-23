@@ -118,9 +118,16 @@ type commitQCAnchorFn func(pid peer.ID, req syncwire.CommitQCRequest) (headers [
 
 // commitQCAnchorer returns the commit_qc/1 exchange, or nil when this node
 // has no QC verifier or no libp2p host.
-func (s *Service) commitQCAnchorer() commitQCAnchorFn {
-	if s.commitQCAnchorOverride != nil {
-		return s.commitQCAnchorOverride
+func (s *Service) commitQCAnchorer() commitQCAnchorFn { return s.commitQCAnchorerIn(s.ctx, new(int)) }
+
+// commitQCAnchorerIn is commitQCAnchorer whose requests end with within. It counts
+// in answers the peers that sent a certificate or said that they have none.
+func (s *Service) commitQCAnchorerIn(within context.Context, answers *int) commitQCAnchorFn {
+	if override := s.commitQCAnchorOverride; override != nil {
+		return func(pid peer.ID, req syncwire.CommitQCRequest) ([]*block.Header, types.Hash, bool) {
+			*answers++
+			return override(pid, req)
+		}
 	}
 	v := s.anchorVerifier()
 	h := hostOf(s.cfg.p2p)
@@ -131,17 +138,21 @@ func (s *Service) commitQCAnchorer() commitQCAnchorFn {
 		if !peerSpeaks(h, pid, syncwire.ProtocolCommitQC) {
 			return nil, types.Hash{}, false
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, ttfbTimeout)
+		ctx, cancel := context.WithTimeout(within, ttfbTimeout)
 		rep, err := RequestCommitQC(ctx, h, pid, req)
 		cancel()
 		if err != nil {
 			if errors.Is(err, v11.ErrCommitQCFault) {
 				s.noteCatchUpInvalid(pid)
 			}
+			if ce := (*syncwire.CodeError)(nil); errors.As(err, &ce) && ce.Code == syncwire.CodeResourceUnavailable {
+				*answers++
+			}
 			log.Debug("commit_qc: request failed", "peer", shortPeer(pid), "number", req.Number, "err", err)
 			return nil, types.Hash{}, false
 		}
 		if len(rep.Headers) == 0 {
+			*answers++
 			return nil, types.Hash{}, false // the anchor is further than 256 headers away
 		}
 		switch VerifyCommitQCWith(v, rep.QC).Verdict {
@@ -152,6 +163,7 @@ func (s *Service) commitQCAnchorer() commitQCAnchorFn {
 		default:
 			return nil, types.Hash{}, false
 		}
+		*answers++
 		log.Debug("commit_qc: verified", "peer", shortPeer(pid), "number", req.Number, "qcView", rep.QC.View)
 		return rep.Headers, rep.QC.BlockHash, true
 	}
@@ -210,6 +222,29 @@ func (s *Service) RequestTipCommitQCs(ctx context.Context) []hotstuff.TipCommitQ
 		out = append(out, hotstuff.TipCommitQC{QC: rep.QC, Number: rep.Headers[0].Number.Uint64(), Peer: shortPeer(pid)})
 	}
 	return out
+}
+
+// CertifiedByPeers asks up to tipCommitQCMaxPeers connected peers for a commit
+// QC of the block or of a descendant and reports how many answered and whether one
+// verified.
+func (s *Service) CertifiedByPeers(ctx context.Context, number uint64, hash types.Hash) (answers int, certified bool) {
+	ask := s.commitQCAnchorerIn(ctx, &answers)
+	if ask == nil {
+		return 0, false
+	}
+	h, asked := hostOf(s.cfg.p2p), 0
+	for _, pid := range s.catchUpPeerSet() {
+		if s.commitQCAnchorOverride == nil && !peerSpeaks(h, pid, syncwire.ProtocolCommitQC) {
+			continue // does not count against the bound
+		}
+		if asked++; asked > tipCommitQCMaxPeers || ctx.Err() != nil {
+			return answers, false
+		}
+		if _, _, ok := ask(pid, syncwire.CommitQCRequest{Number: number, Hash: hash}); ok {
+			return answers, true
+		}
+	}
+	return answers, false
 }
 
 var errTipCommitQCUnsupported = errors.New("commit_qc/1 not supported by peer")

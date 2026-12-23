@@ -5,12 +5,18 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/block"
 	comtypes "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/internal/sync/v11"
 	"github.com/n42blockchain/N42/internal/syncanchor"
@@ -173,6 +179,88 @@ func TestCommitQCHeadWithoutItsCertificate(t *testing.T) {
 		if err != nil || rep.QC.BlockHash != f.blocks[want].Hash() {
 			t.Fatalf("%d: %v", number, err)
 		}
+	}
+}
+
+// Peers are asked for a certificate until one verifies, at most three of them.
+func TestCertifiedByPeers(t *testing.T) {
+	net := newHarnessNet(t, newHarnessChain(anchorBlock(comtypes.Hash{}, 0, 0, nil)))
+	for range 5 {
+		net.addPeer(10, harnessHonest)
+	}
+	asked, good := 0, 2
+	net.svc.commitQCAnchorOverride = func(_ peer.ID, req syncwire.CommitQCRequest) ([]*block.Header, comtypes.Hash, bool) {
+		if asked++; req.Number != 7 || req.Hash != (comtypes.Hash{7}) {
+			t.Fatalf("asked for %d %x", req.Number, req.Hash)
+		}
+		return nil, comtypes.Hash{}, asked == good
+	}
+	if n, ok := net.svc.CertifiedByPeers(context.Background(), 7, comtypes.Hash{7}); !ok || asked != 2 || n != 2 {
+		t.Fatalf("%d asked, %d answers", asked, n)
+	}
+	asked, good = 0, 0
+	if n, ok := net.svc.CertifiedByPeers(context.Background(), 7, comtypes.Hash{7}); ok || asked != 3 || n != 3 {
+		t.Fatalf("%d asked, %d answers", asked, n)
+	}
+}
+
+// commitQCPeer is a service connected to one peer whose commit_qc/1 handler is serve.
+func commitQCPeer(t *testing.T, f *qcFixture, serve network.StreamHandler) *Service {
+	t.Helper()
+	remote, _ := gateService(t, gateChain{}, nil)
+	rh := hostOf(remote.cfg.p2p)
+	rh.SetStreamHandler(syncwire.ProtocolCommitQC, serve)
+	s, fp := gateService(t, gateChain{newHarnessChain(harnessBase(3)...)}, nil)
+	s.cfg.blockImportNotifier = f.verify.(BlockImportNotifier)
+	if err := fp.realHost.Connect(context.Background(), peer.AddrInfo{ID: rh.ID(), Addrs: rh.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	fp.peerStatus.Add(nil, rh.ID(), rh.Addrs()[0], network.DirOutbound)
+	fp.peerStatus.SetConnectionState(rh.ID(), peers.PeerConnected)
+	if err := fp.realHost.Peerstore().AddProtocols(rh.ID(), syncwire.ProtocolCommitQC); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// A peer that has no certificate has answered; one that has no time for the question
+// has not.
+func TestCertifiedByPeersCountsAnswers(t *testing.T) {
+	f := newQCFixture(t, 3, nil)
+	for code, want := range map[byte]int{syncwire.CodeResourceUnavailable: 1, syncwire.CodeRateLimited: 0} {
+		s := commitQCPeer(t, f, func(st network.Stream) {
+			_, _ = st.Write(syncwire.AppendError(nil, code, "no"))
+			_ = st.Close()
+		})
+		if n, ok := s.CertifiedByPeers(context.Background(), 2, f.blocks[2].Hash()); ok || n != want {
+			t.Fatalf("code %d: certified %v, %d answers, want %d", code, ok, n, want)
+		}
+	}
+}
+
+// A request to a peer that does not answer ends with the time of the caller.
+func TestCertifiedByPeersEndsWithItsContext(t *testing.T) {
+	f := newQCFixture(t, 3, nil)
+	asked, end := make(chan struct{}, 1), make(chan struct{})
+	t.Cleanup(func() { close(end) })
+	s := commitQCPeer(t, f, func(st network.Stream) {
+		asked <- struct{}{}
+		<-end
+		_ = st.Reset()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if n, ok := s.CertifiedByPeers(ctx, 2, f.blocks[2].Hash()); ok || n != 0 {
+		t.Fatalf("certified %v, %d answers", ok, n)
+	}
+	if d := time.Since(start); d > ttfbTimeout/2 {
+		t.Fatalf("took %v", d)
+	}
+	select {
+	case <-asked:
+	default:
+		t.Fatal("the peer was not asked")
 	}
 }
 

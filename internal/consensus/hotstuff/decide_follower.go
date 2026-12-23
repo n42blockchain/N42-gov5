@@ -20,8 +20,9 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-// DecideFollower makes a node that runs no consensus engine (a profile-1
-// non-validator: no BLS key, no --engine.miner) follow the committed chain.
+// DecideFollower makes a profile-1 node that runs no consensus engine (mining is
+// off, whether or not the key of a validator is in place) follow the committed
+// chain.
 // Under HotStuff the canonical head moves only by a commit
 // (CommitToCanonical), which a validator takes from its engine's Decide; a
 // follower has no engine, so its head never left genesis although it imported
@@ -57,9 +58,26 @@ type DecideFollower struct {
 	// tipSource and tipCatchUpTo drive the tip poll (follower_tip_poll.go).
 	tipSource    TipCommitQCSource
 	tipCatchUpTo func(hash types.Hash, number uint64)
+	// certifiedBy finds certificates for executed blocks (follower_resume.go);
+	// resumed is false while such blocks wait for one (set by Start, then used
+	// by the tip poll loop only).
+	certifiedBy CertifiedBlockSource
+	resumed     bool
+	// The rounds of asking: how many found nothing, the place the next one
+	// begins at, and its time. Used by the tip poll loop only.
+	askedInVain, askNext int
+	answersInVain        int // the peers' answers in those rounds
+	resumeWait           time.Duration
+	resumeDue            time.Time
 
-	// rare limits the lines that every attempt would repeat.
-	rare consensus.RareLog
+	// runMu is held while a run is committed (follower_resume.go); runDue is the
+	// earliest time of the next one after a failure.
+	runMu  sync.Mutex
+	runDue time.Time
+
+	// rare limits the lines that every attempt would repeat, noPeerLog the one
+	// that no peer answers.
+	rare, noPeerLog consensus.RareLog
 
 	mu      sync.Mutex
 	pending map[types.Hash]decidePending
@@ -158,8 +176,10 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 	return f, nil
 }
 
-// Start subscribes to the H2-v4 Decide topic and runs the commit loop.
+// Start commits what an earlier run executed far above its last commit, then
+// subscribes to the H2-v4 Decide topic and runs the commit loop.
 func (f *DecideFollower) Start() error {
+	f.resumed = f.resume(f.ctx, false)
 	// AM36: validate, then forward. Registered before the subscription so
 	// nothing is relayed undecoded.
 	unregister, err := registerTopicValidator(f.p2p, h2V4GossipTopic, f.decideTopicValidator())
@@ -216,7 +236,7 @@ func (f *DecideFollower) Start() error {
 		f.wg.Add(1)
 		go f.tipPollLoop()
 	}
-	log.Info("hotstuff: following committed blocks through H2-v4 Decides (non-validator)",
+	log.Info("hotstuff: following committed blocks through H2-v4 Decides (no consensus engine)",
 		"topic", h2V4GossipTopic, "validators", f.set.Len())
 	return nil
 }
@@ -269,9 +289,12 @@ func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
 // and dropped: the canonical rows were not rewritten. When the chain commits
 // with a hook, the verified CommitQC is recorded in the same transaction
 // (SaveFollowerCommitQC), so the follower can serve commit_qc/1 for its tip.
+// A block far above the last commit takes its ancestors in by steps first.
 func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCertificate) {
-	var err error
-	if cw, ok := f.chain.(CanonicalCommitterWithTx); ok && qc != nil {
+	err := f.commitFar(hash)
+	if err != nil {
+		// Kept or dropped below.
+	} else if cw, ok := f.chain.(CanonicalCommitterWithTx); ok && qc != nil {
 		recorded := false
 		err = cw.CommitToCanonicalWith(hash, func(tx kv.RwTx) error {
 			recorded = true
@@ -320,7 +343,8 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 }
 
 // logConflict reports a refused commit. The first line about a block matters;
-// the retries repeat it rarely.
+// the retries repeat it rarely. There is no halt file as for a validator: a
+// follower signs nothing, and its commits stay refused.
 func (f *DecideFollower) logConflict(ce *consensus.ConflictingCommitError, hash types.Hash, ctx ...interface{}) {
 	if !f.rare.Due(hash) {
 		return
@@ -333,7 +357,10 @@ func (f *DecideFollower) logConflict(ce *consensus.ConflictingCommitError, hash 
 // recorded: hash may be an ancestor of the certified block. A failure that is
 // no conflict is made up for by the next commit, which takes the ancestors in.
 func (f *DecideFollower) CommitExecuted(hash types.Hash) error {
-	err := f.chain.CommitToCanonical(hash)
+	err := f.commitFar(hash)
+	if err == nil {
+		err = f.chain.CommitToCanonical(hash)
+	}
 	var ce *consensus.ConflictingCommitError
 	if errors.As(err, &ce) {
 		f.logConflict(ce, hash)
