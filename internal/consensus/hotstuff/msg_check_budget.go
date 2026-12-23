@@ -28,6 +28,9 @@ type checkBudget struct {
 	strangerLine *checkLine
 
 	lies *goodChecks // held messages that were false, by their bytes
+
+	charged map[peer.ID]checkCharges                // since the last log line, nil without a charge
+	after   func(time.Duration, func()) *time.Timer // time.AfterFunc, but for tests
 }
 
 const (
@@ -61,6 +64,7 @@ func newCheckBudget(configured []peer.ID, now time.Time) *checkBudget {
 		lines:        make(map[peer.ID]*checkLine, len(configured)),
 		strangerLine: newCheckLine(),
 		lies:         &goodChecks{have: make(map[[32]byte]struct{}), limit: falseBytesMax},
+		after:        time.AfterFunc,
 	}
 	for _, id := range configured {
 		b.peers[id] = &checkBucket{share: checkShareConfigured, left: checkBurst, at: now}
@@ -94,6 +98,7 @@ func (b *checkBudget) failed(from peer.ID, cost time.Duration, now time.Time) {
 	k := b.bucketLocked(from)
 	k.refill(now)
 	k.left = max(k.left-cost, -checkDebt)
+	b.noteChargeLocked(from, cost)
 }
 
 // due returns how long the messages of a peer have to wait before the next

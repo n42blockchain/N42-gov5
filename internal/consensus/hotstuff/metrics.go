@@ -24,6 +24,8 @@ var (
 	metricCurrentView         = prometheus.GetOrCreateCounter("hotstuff_current_view", true)
 	metricBlocksCommitted     = prometheus.GetOrCreateCounter("hotstuff_blocks_committed", false)
 	metricViewChanges         = prometheus.GetOrCreateCounter("hotstuff_view_changes", false)
+	metricCheckCharges        = prometheus.GetOrCreateCounter("n42_consensus_check_charges_total", false)
+	metricCheckChargedMicros  = prometheus.GetOrCreateCounter("n42_consensus_check_charged_microseconds_total", false)
 	metricTimeouts            = prometheus.GetOrCreateCounter("hotstuff_timeouts", false)
 	metricEquivocations       = prometheus.GetOrCreateCounter("hotstuff_equivocations", false)
 	metricCommittedUnexecuted = prometheus.GetOrCreateCounter("hotstuff_committed_unexecuted_total", false)
