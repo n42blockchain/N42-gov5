@@ -125,6 +125,10 @@ type HotStuff struct {
 	// Output channel for consensus actions
 	outputCh chan EngineOutput
 
+	// probeApplied, set by the Service, tells whether a block's state is
+	// applied (import_notice.go). Guarded by lock.
+	probeApplied appliedProbe
+
 	// Block reward function, injected to avoid import cycles.
 	rewardFn RewardFunc
 
@@ -1170,10 +1174,15 @@ func (h *HotStuff) ReproposalPushRefused(sealed block.IHeader, kept types.Hash) 
 // NotifyBlockPersisted records a fresh local block only after WriteBlockWithState
 // succeeds. The miner does not invoke it for body-only or sibling re-proposals.
 // Besides enabling build-ahead, the parent evidence lets onBlockReady reject a
-// seal whose requested parent became stale while it was being built.
+// seal whose requested parent became stale while it was being built. On
+// profile 1 a block that an unwind has reverted since its write is not
+// recorded (import_notice.go).
 func (h *HotStuff) NotifyBlockPersisted(hash, txHash, parentHash types.Hash) {
 	if ce := h.Engine(); ce != nil {
-		if err := ce.ProcessEvent(ConsensusEvent{
+		h.lock.RLock()
+		probe := h.probeApplied
+		h.lock.RUnlock()
+		if _, err := h.deliverDurableImport(ce, probe, ConsensusEvent{
 			Type: EventBlockImported, Hash: hash, TxRootHash: txHash, ParentHash: parentHash,
 		}); err != nil {
 			log.Debug("hotstuff: persisted block event ignored", "err", err)

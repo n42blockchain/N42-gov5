@@ -182,6 +182,7 @@ type ConsensusEngine struct {
 	importedBlocks  map[types.Hash]bool
 	importedParents map[types.Hash]types.Hash // imported blockHash → its parent hash (extends-check at vote time)
 	importedFIFO    []types.Hash              // insertion order for bounded eviction; blocks stay known-imported across view changes
+	unwinds         uint64                    // unwind notices taken (import_notice.go)
 	// notDurable (AM35): imported blocks known only through the EARLY
 	// execution notice (EventBlockImported with PrePersist set), whose write
 	// has not been reported durable yet. A profile-1 commit vote waits until
@@ -2035,6 +2036,9 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	case EventBlockReady:
 		return e.onBlockReady(event.Hash, event.TxRootHash)
 	case EventBlockImported:
+		if event.CheckUnwinds && event.Unwinds != e.unwinds {
+			return errUnwoundSinceProbe
+		}
 		if event.Executed {
 			e.rememberExecuted(event.Hash)
 		}
@@ -2101,6 +2105,13 @@ type ConsensusEvent struct {
 	// Never set for a notice derived from an applied marker or a stored
 	// block. Profile 1 records it for the Round-1 execution gate.
 	Executed bool
+	// CheckUnwinds, EventBlockImported only: Unwinds is UnwindCount as read
+	// before the sender's applied probe. An unwind since then may have
+	// reverted the block after the probe, so the engine refuses the event
+	// with errUnwoundSinceProbe and the sender probes again
+	// (import_notice.go).
+	CheckUnwinds bool
+	Unwinds      uint64
 	// ReceivedAt is S14's diagnostic arrival stamp for an EventMessage: the
 	// first line of the network handler (processGossipMessage), before
 	// decode. Zero unless N42_CONTENTION_DIAG=1; every downstream contention
