@@ -13,6 +13,9 @@ import (
 
 	"github.com/c2h5oh/datasize"
 
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -197,6 +200,48 @@ func deletePage(tx kv.RwTx, n uint64) error {
 		return fmt.Errorf("the source has no page of account changes for block %d", n)
 	}
 	return c.DeleteCurrent()
+}
+
+// txRootKinds counts the replayed blocks with transactions by the kind of
+// transactions root in their header, computed here from their bodies.
+type txRootKinds struct{ frameTree, ethereum, native uint64 }
+
+func (k *txRootKinds) add(blk *block.Block) error {
+	body, ok := blk.Body().(*block.Body)
+	if !ok || len(body.Txs) == 0 {
+		return nil
+	}
+	h, got := blk.Header().(*block.Header), blk.TxHash()
+	if len(body.FrameHashes) > 0 && got == block.FrameTxRoot(body.FrameHashes) {
+		k.frameTree++
+		return nil
+	}
+	switch got {
+	case hash.DeriveShaErigon(transaction.EthTransactions(body.Txs)):
+		k.ethereum++
+	case block.TxRootAt(body.Txs, h.Time):
+		k.native++
+	default:
+		return fmt.Errorf("the header's transactions root %x is no known kind of root of its body", got[:8])
+	}
+	return nil
+}
+
+func (k *txRootKinds) label() string {
+	kind := "no block with transactions"
+	for _, c := range []struct {
+		n    uint64
+		name string
+	}{{k.frameTree, "frame tree"}, {k.ethereum, "Ethereum"}, {k.native, "native"}} {
+		switch {
+		case c.n == 0:
+		case c.n == k.frameTree+k.ethereum+k.native:
+			kind = c.name
+		default:
+			kind = "MIXED"
+		}
+	}
+	return fmt.Sprintf("TXROOT kind: %s (blocks with transactions: %d frame tree, %d Ethereum, %d native)", kind, k.frameTree, k.ethereum, k.native)
 }
 
 // missingRows tells that the source holds fewer account changes of a block

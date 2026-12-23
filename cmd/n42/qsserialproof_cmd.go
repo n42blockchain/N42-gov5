@@ -210,6 +210,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		return fmt.Errorf("first mismatch at block %d", n)
 	}
 	var runErr error
+	var roots txRootKinds
 	for n := from; n <= to; n++ {
 		var blk *block.Block
 		var hdrRes, srcRes rawdb.ExecutedResult
@@ -292,6 +293,10 @@ func qsSerialProof(cliCtx *cli.Context) error {
 			runErr = err
 			break
 		}
+		if err := roots.add(blk); err != nil {
+			runErr = fail(n, err.Error())
+			break
+		}
 		chk.record(n, mine)
 		if t, ok := chk.target(n); ok && t != 0 {
 			headerTargets++
@@ -360,6 +365,7 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	}
 	fmt.Printf("RESULT k=%d (from %d, prev %d): blocks=%d txs=%d txs/block min=%d mean=%.1f max=%d | header-checks=%d source-result-checks=%d row-checks=%d (%d rows) | mismatches=%d | %s\n",
 		k0, kFrom, kPrev, blocks, txs, minTx, mean, maxTx, checkedHdr, checkedSrc, checkedRows, rowsTotal, mism, time.Since(t0).Round(time.Second))
+	fmt.Println(roots.label())
 	if runErr != nil {
 		return runErr
 	}

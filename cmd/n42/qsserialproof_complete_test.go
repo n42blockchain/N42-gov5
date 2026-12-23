@@ -11,6 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hash"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
@@ -91,5 +97,33 @@ func TestProofMissesARemovedPage(t *testing.T) {
 	}
 	if err := removeSourcePage(context.Background(), t.TempDir(), 5); err == nil || !strings.Contains(err.Error(), throwawayMark) {
 		t.Fatalf("a source without the mark: %v", err)
+	}
+}
+
+func TestTxRootKinds(t *testing.T) {
+	to := types.Address{1}
+	txs := []*transaction.Transaction{
+		transaction.NewTx(&transaction.LegacyTx{Nonce: 1, To: &to, Gas: 21000, GasPrice: uint256.NewInt(1), Value: uint256.NewInt(2)}),
+	}
+	add := func(k *txRootKinds, root types.Hash, frames []types.Hash) error {
+		h := &block.Header{Number: uint256.NewInt(1), Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(0), TxHash: root}
+		b := block.NewBlockFromStorage(types.Hash{}, h, &block.Body{Txs: txs, FrameHashes: frames})
+		return k.add(b)
+	}
+	frames := []types.Hash{{7}}
+	eth := hash.DeriveShaErigon(transaction.EthTransactions(txs))
+	var k txRootKinds
+	if err := add(&k, block.FrameTxRoot(frames), frames); err != nil || !strings.HasPrefix(k.label(), "TXROOT kind: frame tree (") {
+		t.Fatalf("%s, %v", k.label(), err)
+	}
+	if err := add(&k, eth, nil); err != nil || !strings.HasPrefix(k.label(), "TXROOT kind: MIXED (") {
+		t.Fatalf("%s, %v", k.label(), err)
+	}
+	k = txRootKinds{}
+	if err := add(&k, eth, frames); err != nil || !strings.HasPrefix(k.label(), "TXROOT kind: Ethereum (") {
+		t.Fatalf("%s, %v", k.label(), err)
+	}
+	if err := add(&k, types.Hash{9}, frames); err == nil {
+		t.Fatal("a root of nothing passed")
 	}
 }
