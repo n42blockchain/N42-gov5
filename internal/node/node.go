@@ -1525,6 +1525,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		eraStore:        nodeEraStore,
 		db:              chainKv,
 		shutDown:        make(chan struct{}),
+		dirLock:         dirLockNode.dirLock,
 		txspool:         pool,
 		engine:          engine,
 		depositContract: depositContract,
