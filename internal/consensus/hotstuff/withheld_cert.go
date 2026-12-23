@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"slices"
 	"time"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -19,18 +20,29 @@ import (
 // no reply, and the member sends no view report (a lower one would understate
 // the views it has been in). It never was the lock. The view it entered stands.
 //
+// A CommitQC is no such certificate (ruling 49 (b)): f + 1 honest members had
+// the block durable before they signed for it. It is never withheld, a restored
+// one becomes the lock again (restoreUndecidedCommit), and its block is asked
+// for.
+//
 // Members that come back in a view w below can then get past it only by a TC of
 // their own. So every member that can show them no QC or TC leading past w, the
 // withholding ones and those that joined these by f + 1 Timeouts, also signs
 // Timeout(w) when another member's reaches it (answerLateTimeout).
 
 // lateTimeoutWindow is how far below its own view a member still answers a
-// Timeout with its own.
+// Timeout with its own. Gossip drops a Timeout more than lateVoteWindow views
+// below (classifyGossipAge), so one from further down is answered only when the
+// other member repeats it, which goes to every peer directly.
 const lateTimeoutWindow = 50
 
 // withheldCerts names the restored certificates not to be sent, by view; 0 is
 // none. A certificate received since the start is not one of them.
-type withheldCerts struct{ qcView, tcView ViewNumber }
+type withheldCerts struct {
+	qcView, tcView ViewNumber
+	// wanted are the blocks of restored CommitQCs that are not durable here.
+	wanted []types.Hash
+}
 
 // WithholdRestoredCertificates marks the restored entry QC and TC whose block
 // held does not find. Must only be called before the engine starts processing
@@ -49,7 +61,14 @@ func (e *ConsensusEngine) WithholdRestoredCertificates(held func(hash types.Hash
 			e.rememberImported(qc.BlockHash, parent)
 			return false
 		}
+		if e.verifiedCommitQC(qc) {
+			e.withheld.wanted = append(e.withheld.wanted, qc.BlockHash)
+			return false
+		}
 		return true
+	}
+	if qc := e.roundState.LastCommittedQC(); e.commitUnplaced(qc) {
+		e.withheld.wanted = append(e.withheld.wanted, qc.BlockHash)
 	}
 	if qc := e.entryQC; missing(qc) {
 		e.withheld.qcView = qc.View
@@ -122,7 +141,8 @@ func (e *ConsensusEngine) withheldEnterLocked(rule EnterRule) (enter ViewNumber)
 	return enter
 }
 
-// fetchWithheldBlocksLocked asks for the blocks of the withheld certificates.
+// fetchWithheldBlocksLocked asks for the blocks of the withheld certificates
+// and of restored CommitQCs.
 // It runs with every own Timeout, so a lost request is repeated. Caller must
 // hold e.mu.
 func (e *ConsensusEngine) fetchWithheldBlocksLocked() {
@@ -131,6 +151,12 @@ func (e *ConsensusEngine) fetchWithheldBlocksLocked() {
 	}
 	if tc := e.withheldTCLocked(); tc != nil && (e.withheldQCLocked() == nil || tc.HighQC.BlockHash != e.entryQC.BlockHash) {
 		_ = e.emit(EngineOutput{Type: OutputExecuteBlock, Hash: tc.HighQC.BlockHash})
+	}
+	e.withheld.wanted = slices.DeleteFunc(e.withheld.wanted, func(hash types.Hash) bool {
+		return hash == e.ownCommitted || e.importedBlocks[hash] && !e.notDurable[hash]
+	})
+	for _, hash := range e.withheld.wanted {
+		_ = e.emit(EngineOutput{Type: OutputExecuteBlock, Hash: hash})
 	}
 }
 

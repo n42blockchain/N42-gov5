@@ -91,7 +91,8 @@ func (e *ConsensusEngine) verifiedCommitQC(qc *QuorumCertificate) bool {
 // the lock and committed QC in memory again, and the floor the vote rule waits
 // on. The record is not raised. recorded is the record's own slot; a record
 // written before that slot existed holds the certificate as its entry QC, if
-// no higher QC replaced it there. A certificate of another kind changes
+// no higher QC replaced it there. The high QC of the entry TC is taken too when
+// it is a CommitQC (ruling 49 (b)). A certificate of another kind changes
 // nothing; a recorded one that does not verify is reported as dropped. Must
 // only be called before the engine starts processing events.
 func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (dropped bool) {
@@ -104,7 +105,11 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 		log.Warn("hotstuff: journalled undecided commit dropped, it does not verify", "view", recorded.View)
 		recorded, dropped = nil, true
 	}
-	for _, qc := range []*QuorumCertificate{recorded, e.entryQC} {
+	candidates := []*QuorumCertificate{recorded, e.entryQC}
+	if tc := e.roundState.HighestTC(); tc != nil {
+		candidates = append(candidates, &tc.HighQC)
+	}
+	for _, qc := range candidates {
 		// An entry QC of the own view or a later one entered no view: it came
 		// while this member abstained and is kept for the floor only.
 		if qc != recorded && qc != nil && qc.View >= e.roundState.CurrentView() {
