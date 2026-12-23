@@ -190,6 +190,42 @@ func TestAM43PartialStoreRefused(t *testing.T) {
 	}
 }
 
+// The directory of the vote store is there, its database file is gone. The
+// first refused start leaves an empty database behind; that must not make a
+// later start go through, whether the store is asked for or not.
+func TestAM43VoteStoreFileGoneRefusedAtEveryStart(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		setup := newTestSetup(t, 4)
+		db := memdb.NewTestDB(t)
+		path := filepath.Join(t.TempDir(), "votes")
+		s, _, _ := prepareVoteStore(t, setup, db, path, true)
+		s.cancel()
+		s.closeVoteStore()
+		files, err := os.ReadDir(path)
+		if err != nil || len(files) == 0 {
+			t.Fatalf("no vote store files: %v", err)
+		}
+		for _, f := range files {
+			if err := os.Remove(filepath.Join(path, f.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for start := 1; start <= 3; start++ {
+			e, _ := newTestEngine(t, setup, 0)
+			next := NewService(&HotStuff{engine: e}, nil, db, "test", "test")
+			if err := next.ConfigureVoteStore(path, types.Hash{42}, requested); err != nil {
+				t.Fatal(err)
+			}
+			err := next.openVoteStore()
+			next.closeVoteStore()
+			next.cancel()
+			if err == nil {
+				t.Fatalf("requested %v: start %d accepted without the vote record", requested, start)
+			}
+		}
+	}
+}
+
 // A fresh key with operator floor 0 (it never signed) votes from view 1.
 func TestAM43OperatorFloorZero(t *testing.T) {
 	setup := newTestSetup(t, 4)
