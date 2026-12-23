@@ -5,6 +5,7 @@ package internal
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -22,15 +23,22 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
+const deferredVectorsSHA256 = "12dbf85d91e81e9c22cc8e55b395ee10bd78f902b6469cd98b1fb8afb365dc1a"
+
 // The cross-client vector produced by the n42-rs side
 // (crates/n42/n42-testing/testdata/deferred_execution_vectors.json): a
 // chain across the fork, per block the header as carried and `executed` =
 // the block's own result. gov5's checker must accept every header: before
-// the fork a header carries its own result, from the fork its parent's.
+// the fork a header carries its own result, from the fork its parent's. The
+// test checks this rule for headers only: it executes no block and computes no
+// state, so it does not show that the roots of the vector are right.
 func TestDeferredExecutionCrossClientVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/deferred_execution_vectors.json")
 	if err != nil {
-		t.Skip("vector file not present")
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != deferredVectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, deferredVectorsSHA256)
 	}
 	var v struct {
 		DeferredExecutionTime uint64 `json:"deferredExecutionTime"`
@@ -47,6 +55,9 @@ func TestDeferredExecutionCrossClientVectors(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
+	}
+	if len(v.Blocks) != 6 {
+		t.Fatalf("%d blocks, want 6", len(v.Blocks))
 	}
 	cfg := &params.ChainConfig{DeferredExecutionTime: new(big.Int).SetUint64(v.DeferredExecutionTime)}
 	db := memdb.NewTestDB(t)
