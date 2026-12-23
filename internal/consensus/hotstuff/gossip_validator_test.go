@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -397,15 +398,34 @@ func TestDecideTopicValidator(t *testing.T) {
 	if r := val(ctx, "p", vtfPubsubMsg(followerDecideGossip(t, setup, foreign, 4, repeatedHash(0x03), []int{0, 1, 2}), false)); r != pubsub.ValidationIgnore {
 		t.Fatalf("another chain's Decide: %v, want ignore", r)
 	}
-	vote := vtfVote(setup, &ConsensusEngine{}, 4, 1, repeatedHash(0x03))
-	notDecide, err := EncodeH2V4Gossip(H2V4Envelope{Identity: identity, Message: vote})
-	if err != nil {
-		t.Fatal(err)
+	qc := vtfFullQC(setup, 4)
+	sig := make([]byte, 96)
+	for _, msg := range []*ConsensusMsg{
+		{Type: MsgProposal, Payload: &Proposal{View: 5, BlockHash: qc.BlockHash, JustifyQC: qc, Signature: sig}},
+		vtfVote(setup, &ConsensusEngine{}, 4, 1, repeatedHash(0x03)),
+		{Type: MsgCommitVote, Payload: &CommitVote{View: 4, BlockHash: qc.BlockHash, Voter: 1, Signature: sig}},
+		{Type: MsgPrepareQC, Payload: &PrepareQCMsg{View: 4, BlockHash: qc.BlockHash, QC: qc}},
+		{Type: MsgTimeout, Payload: &TimeoutMessage{View: 5, HighQC: qc, Sender: 1, Signature: sig}},
+		{Type: MsgNewView, Payload: &NewViewMsg{View: 5, TimeoutCert: TimeoutCertificate{View: 4, AggregateSignature: sig,
+			Signers: qc.Signers, HighQC: qc}, Leader: 1, Signature: sig}},
+	} {
+		other, err := EncodeH2V4Gossip(H2V4Envelope{Identity: identity, Message: msg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := val(ctx, "p", vtfPubsubMsg(other, false)); r != pubsub.ValidationIgnore {
+			t.Fatalf("message of type %d on the Decide topic: %v, want ignore", msg.Type, r)
+		}
+		// The same bytes cut short decode to nothing: still a reject.
+		raw, err := snappy.Decode(nil, other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := val(ctx, "p", vtfPubsubMsg(snappy.Encode(nil, raw[:len(raw)-1]), false)); r != pubsub.ValidationReject {
+			t.Fatalf("damaged message of type %d: %v, want reject", msg.Type, r)
+		}
 	}
-	if r := val(ctx, "p", vtfPubsubMsg(notDecide, false)); r != pubsub.ValidationReject {
-		t.Fatalf("vote on the Decide topic: %v, want reject", r)
-	}
-	full := vtfFullQC(setup, 4)
+	full := qc
 	mismatch, err := EncodeH2V4Gossip(H2V4Envelope{Identity: identity,
 		Message: &ConsensusMsg{Type: MsgDecide, Payload: &Decide{View: 5, BlockHash: full.BlockHash, CommitQC: full}}})
 	if err != nil {

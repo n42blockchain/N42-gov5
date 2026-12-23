@@ -430,11 +430,12 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 // decideTopicValidator returns the H2-v4 Decide topic's pubsub validator.
 //
 // Verdicts:
-//   - Reject: the envelope or its payload does not decode, the payload is not
-//     a Decide, the Decide does not match its CommitQC, or a field is out of
-//     range;
+//   - Reject: the envelope or its payload does not decode, the Decide does
+//     not match its CommitQC, or a field is out of range;
 //   - Ignore: the envelope names another chain (the topic name carries no
-//     chain identity, so an honest member of another chain may publish on it);
+//     chain identity, so an honest member of another chain may publish on
+//     it), or it holds another kind of consensus message: other clients
+//     publish all of theirs here, and a peer that passes one on is honest;
 //   - Accept: everything else. The CommitQC is verified by the handler.
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 	return func(_ context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
@@ -445,8 +446,11 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			}
 			return pubsub.ValidationReject
 		}
+		if env.Message.Type != MsgDecide {
+			return pubsub.ValidationIgnore
+		}
 		d, ok := env.Message.Payload.(*Decide)
-		if env.Message.Type != MsgDecide || !ok || d == nil {
+		if !ok || d == nil {
 			return pubsub.ValidationReject
 		}
 		if d.View != d.CommitQC.View || d.BlockHash != d.CommitQC.BlockHash {
