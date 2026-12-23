@@ -746,6 +746,7 @@ func main() {
 	framesMode := flag.Bool("frames", false, "pack the pre-signed transactions 500 to a gateway-signed frame and send them over the binary ingest port (-frame-peers) instead of JSON-RPC; one frame in flight per -conc connection, paced by acks. The node must list -gateway-key's address in N42_FRAME_GATEWAYS. Funding and nonces still use -rpc")
 	framePeers := flag.String("frame-peers", "127.0.0.1:9100", "with -frames: comma-separated host:port ingest endpoints; connection w goes to peer w % len")
 	gatewayKey := flag.String("gateway-key", "", "with -frames: gateway private key (hex) that signs every frame")
+	gatewayKeyFile := flag.String("gateway-key-file", "", "file that holds the gateway private key (hex), instead of -gateway-key: a flag shows in the process list")
 	frameBroadcast := flag.Bool("frame-broadcast", false, "with -frames: send every frame to every -frame-peers endpoint (each connection worker holds one connection per peer); needed with N42_FRAME_BLOCKS=1 so every rotating leader holds every frame")
 	signWorkers := flag.Int("sign-workers", 1, "with -frames: goroutines that sign and encode frames ahead of the in-order per-peer senders (frame content depends only on its index, so this keeps delivery order). One worker is the historical single producer, which caps a generator near 37k tx/s")
 	frameSenders := flag.Bool("frame-senders", false, "with -frames (perf/g5-s2, RULE-BREAKING): every frame carries its transactions' senders (20 bytes each, tx type bit 0x80) inside the gateway-signed payload, taken from the pre-signed corpus. Only nodes with N42_PERF_S2_TRUST_SENDERS=1 read them; others ignore the list. Part of the -presign-reuse fingerprint")
@@ -758,6 +759,18 @@ func main() {
 	replayFile := flag.String("replay", "", "with -frames: stream a corpus written by -presign (same -senders/-pertx/-frame-peers/-frame-broadcast/-sender-offset, nonces unchanged) and sign nothing; combine with -skip-funding. Depth-by-nonce pacing needs the same process to have probed nonces, so prefer -presign for that")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the whole run to this file")
 	flag.Parse()
+	if *gatewayKeyFile != "" {
+		if *gatewayKey != "" {
+			fmt.Fprintln(os.Stderr, "FATAL: -gateway-key and -gateway-key-file exclude each other")
+			os.Exit(2)
+		}
+		raw, err := os.ReadFile(*gatewayKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FATAL: gateway key file: %v\n", err)
+			os.Exit(2)
+		}
+		*gatewayKey = strings.TrimSpace(string(raw))
+	}
 	if *cpuProfile != "" {
 		pf, perr := os.Create(*cpuProfile)
 		if perr != nil {
