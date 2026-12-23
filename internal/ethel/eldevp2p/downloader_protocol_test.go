@@ -75,21 +75,14 @@ func TestInvalidAncestorObserverReportsRejectedBranchTip(t *testing.T) {
 	}
 }
 
-// A block that this node cannot execute for want of an ancestor's header is not
-// reported as invalid; any other execution error still is.
-func TestExecutionErrorWithoutAncestorHashIsNoVerdict(t *testing.T) {
-	h9 := &block.Header{Number: uint256.NewInt(9), ParentHash: types.HexToHash("0x08")}
-	h10 := &block.Header{Number: uint256.NewInt(10), ParentHash: h9.Hash()}
+// A block that this node cannot execute is not reported as invalid.
+func TestExecutionErrorIsNoVerdict(t *testing.T) {
 	var rejected []types.Hash
 	d := &Downloader{invalidAncestorObserver: func(head, _ types.Hash) { rejected = append(rejected, head) }}
-
-	d.reportExecutionError(fmt.Errorf("block 9: %w", internalcore.ErrAncestorHashUnknown), []*block.Header{h9, h10}, 0)
+	d.reportExecutionError(fmt.Errorf("block 9: %w", internalcore.ErrAncestorHashUnknown), 9)
+	d.reportExecutionError(errors.New("MDBX_MAP_FULL"), 9)
 	if len(rejected) != 0 {
-		t.Fatalf("a missing header rejected %x", rejected)
-	}
-	d.reportExecutionError(errors.New("bad block"), []*block.Header{h9, h10}, 0)
-	if len(rejected) != 1 || rejected[0] != h10.Hash() {
-		t.Fatalf("rejected %x, want the tip %x", rejected, h10.Hash())
+		t.Fatalf("a local error rejected %x", rejected)
 	}
 }
 
