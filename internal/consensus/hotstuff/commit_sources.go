@@ -277,10 +277,18 @@ func (e *ConsensusEngine) checkCommitQCLocked(qc *QuorumCertificate) error {
 }
 
 // noteHeaderCommit makes a verified CommitQC of a stored header known to the vote
-// rule before its block becomes canonical, which can take a while. Profile 1 only.
+// rule before its block becomes canonical, which can take a while, and raises the
+// lock to it. One of the current view or above raises no lock: that needs the entry
+// of its next view, and headers of a catch-up move no view. Profile 1 only.
 func (e *ConsensusEngine) noteHeaderCommit(qc *QuorumCertificate) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !e.profile1() {
+		return
+	}
+	if qc.View < e.roundState.CurrentView() {
+		e.raiseLockInPlace(qc, adoptSrc{name: "imported-header", quiet: true})
+	}
 	e.noteCommitted(qc)
 }
 

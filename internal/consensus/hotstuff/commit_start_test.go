@@ -181,3 +181,25 @@ func TestStartByAStoredCommitBuildsOnce(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// The CommitQC of an imported header raises the lock of a member that does not wait.
+// One of the current view or above moves neither lock nor view.
+func TestImportedHeadersCommitRaisesTheLock(t *testing.T) {
+	c := newCSStart(t, false)
+	z := csHeader(t, c.db, 3, c.y, 20, nil) // above the head
+	c.start(c.vote(17, types.Hash{0x17}))
+	for _, tc := range []struct{ commit, lock ViewNumber }{{20, 20}, {22, 20}, {30, 20}} {
+		qc := p1CommitQC(t, c.setup, csStartIdentity, tc.commit, z)
+		extra, err := BuildHeaderExtra(tc.commit+1, &qc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.s.maybeCommitFromHeaderQC(extra)
+		c.e.mu.Lock()
+		known := c.e.ch.src.known.view
+		c.e.mu.Unlock()
+		if lock := c.e.LockedQC(); lock.View != tc.lock || known != tc.commit || c.e.CurrentView() != c.recordedView {
+			t.Fatalf("commit %d: lock %d, want %d; known %d; view %d", tc.commit, lock.View, tc.lock, known, c.e.CurrentView())
+		}
+	}
+}
