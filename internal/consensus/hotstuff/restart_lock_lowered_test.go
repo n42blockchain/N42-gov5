@@ -343,3 +343,65 @@ func TestRestartLockLoweredOneCopyMergesHigher(t *testing.T) {
 		}
 	}
 }
+
+// A Timeout, a view entry and a vote floor do not raise the commit-vote view the
+// guard compares: a node that commit-voted at v and then timed out in several
+// views starts again, and votes in both rounds of a later view.
+func TestRestartLockAfterSeveralTimeoutsStartsAndVotes(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	v := am48Base(t, setup)
+	for _, mode := range lgModes {
+		for _, floor := range []ViewNumber{0, v + 2} {
+			t.Run(fmt.Sprintf("%s/floor=%d", mode, floor), func(t *testing.T) {
+				db := memdb.NewTestDB(t)
+				n := am48Start(t, setup, mode, db, "")
+				enter := func(e *ConsensusEngine, view ViewNumber) {
+					t.Helper()
+					e.mu.Lock()
+					defer e.mu.Unlock()
+					if err := e.advanceToView(view); err != nil {
+						t.Fatal(err)
+					}
+				}
+				enter(n.e, v)
+				drainOutputs(n.ch)
+				if got := am48Deliver(t, setup, n, mode, "commit", v); got.commit != 1 {
+					t.Fatalf("precondition: %d commit votes at %d", got.commit, v)
+				}
+				for view := v; view <= v+3; view++ {
+					if view > v {
+						enter(n.e, view)
+					}
+					n.e.mu.Lock()
+					err := n.e.sendTimeout(view, timeoutCauseTimer) // as the timer does
+					n.e.mu.Unlock()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				n.e.mu.Lock()
+				n.e.voteFloor = floor
+				n.e.mu.Unlock()
+				n.s.persistState()
+				n.crash()
+				st := am48LoadRecord(t, db)
+				if st.HighestTimeoutView != v+3 || st.VoteFloor != floor || st.LastCommitVotedView != v || st.LockedQC.View != v {
+					t.Fatalf("record: timeout %d, floor %d, commit vote %d, lock %d; want %d, %d, %d, %d",
+						st.HighestTimeoutView, st.VoteFloor, st.LastCommitVotedView, st.LockedQC.View, v+3, floor, v, v)
+				}
+				r, err := am48TryStart(t, setup, mode, db, "")
+				if err != nil {
+					t.Fatalf("restart refused: %v", err)
+				}
+				next := v + 4 // led by the member that led v
+				if r.e.CurrentView() < next {
+					enter(r.e, next)
+				}
+				drainOutputs(r.ch)
+				if got := am48Deliver(t, setup, r, mode, "commit", next); got.vote != 1 || got.commit != 1 {
+					t.Fatalf("view %d after the restart: %d votes and %d commit votes, want 1 and 1", next, got.vote, got.commit)
+				}
+			})
+		}
+	}
+}
