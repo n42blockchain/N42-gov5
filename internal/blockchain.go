@@ -3710,12 +3710,19 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 	for depth := 0; depth < 256 && cur != nil; depth++ {
 		if cr, ok := execRootOf(cur); ok && treeRoot == cr {
 			target, targetHash := cur.Number.Uint64(), cur.Hash()
+			var reverted []types.Hash
 			if werr := bc.ChainDB.Update(bc.ctx, func(tx kv.RwTx) error {
+				reverted = appliedAbove(tx, target)
 				return realignAppliedToTree(tx, target, targetHash, bc.qmdbHistoryRequested)
 			}); werr != nil {
 				return fmt.Errorf("tree at %d/%x but three-state realign failed: %w", target, targetHash[:8], werr)
 			}
 			bc.clearReadThroughCache()
+			// As after any unwind: their import marks no longer stand for an
+			// applied block (AM35).
+			if len(reverted) > 0 && bc.unwoundHook != nil {
+				bc.unwoundHook(reverted)
+			}
 			return fmt.Errorf("tree root %x matches header %d, not the incoming parent %d — PlainState and marker realigned to the tree",
 				treeRoot[:8], target, pHdr.Number.Uint64())
 		}
@@ -3727,6 +3734,24 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 	}
 	return fmt.Errorf("tree root %x matches no header within the undo window below parent %d/%x",
 		treeRoot[:8], pHdr.Number.Uint64(), pHdr.Root[:8])
+}
+
+// appliedAbove returns the blocks of the applied marker's lineage above
+// height target, highest first.
+func appliedAbove(tx kv.Tx, target uint64) (hashes []types.Hash) {
+	num, hash, ok, err := rawdb.ReadQMDBApplied(tx)
+	if err != nil || !ok {
+		return nil
+	}
+	for h := types.Hash(hash); num > target && len(hashes) < qmdbRealignMaxDepth; num-- {
+		hashes = append(hashes, h)
+		hdr := rawdb.ReadHeader(tx, h, num)
+		if hdr == nil {
+			break
+		}
+		h = hdr.ParentHash
+	}
+	return hashes
 }
 
 // qmdbRealignMaxDepth caps how many blocks a discontinuity realign may roll
