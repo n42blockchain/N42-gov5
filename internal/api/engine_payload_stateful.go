@@ -90,7 +90,7 @@ func (e *EngineAPIV1) executePayloadOnParentStateAndValidateWithWithdrawals(blk 
 		return nil, nil, err
 	}
 	if err := validateExecutedPayloadOutputs(expected, blockHeader(blk)); err != nil {
-		return nil, nil, err
+		return nil, nil, payloadFault{err}
 	}
 	return overlayState, receipts, nil
 }
@@ -233,7 +233,8 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 	parentState := e.parentStateOverlay(parentHash)
 	var nextState *engineStateOverlay
 	var executedReceipts block.Receipts
-	err := withParentState(db, parentHeader.Number.Uint64(), parentState, func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) error {
+	err := withParentState(db, parentHeader.Number.Uint64(), parentState, func(tx kv.Tx, stateReader state.StateReader, ibs *state.IntraBlockState) (retErr error) {
+		defer func() { retErr = executionError(ibs, retErr) }()
 		ibs.BeginWriteCodes()
 		blockHashes := internalcore.NewBlockHashes(header, e.payloadAncestors(tx, parentHash, parentHeader))
 		gasPool := new(common.GasPool)
