@@ -483,5 +483,11 @@ func TestTenure8TCSlotSurvivesHigherViewQC(t *testing.T) {
 		t.Fatalf("restart: highest TC %+v, want TC(40)", tc)
 	}
 	journalTC("after restart")
+	// Ruling 52: block 39 is not here, so the TC is neither sent nor reported
+	// before it is.
+	if _, err := e2.BuildViewReport(types.Hash{1}); !errors.Is(err, ErrViewReportWithheld) {
+		t.Fatalf("view report without block 39: %v", err)
+	}
+	e2.MarkImportedOnRecovery(qc39.BlockHash, types.Hash{})
 	report(e2, "after restart")
 }
