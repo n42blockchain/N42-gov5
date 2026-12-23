@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -32,8 +33,20 @@ import (
 type DecideFollower struct {
 	chain    DecideFollowerChain
 	p2p      DecideFollowerP2P
+	hs       *HotStuff // checks the seal of a header
 	set      *ValidatorSet
 	identity H2V4ChainIdentity
+
+	// named holds the blocks of verified certificates and high the highest
+	// view of one. applied hands blocks just executed to the commit loop
+	// (follower_names.go).
+	named   *namedBlocks
+	high    atomic.Uint64
+	applied chan types.Hash
+	// checked holds the verdicts on the certificates of headers.
+	checked syncQCCache
+	// bodyHere, when set, reports whether a block is here and about to run.
+	bodyHere func(types.Hash) bool
 
 	// catchUp, when set, asks the sync layer to range-fetch up to a
 	// committed block the follower does not hold (a node that joined or
@@ -107,11 +120,18 @@ const (
 	decideFollowerPendingTTL = 2 * time.Minute
 	decideFollowerMaxPending = 256
 	decideFollowerAskEvery   = 5 * time.Second
+	// decideFollowerFirstAsk is how long the first request waits for a block
+	// whose body is here.
+	decideFollowerFirstAsk = time.Second
 )
 
 // SetCatchUp installs the sync layer's catch-up for committed blocks the
 // follower does not hold (sync.Service.CatchUpToHash). Call before Start.
 func (f *DecideFollower) SetCatchUp(catchUp func(types.Hash)) { f.catchUp = catchUp }
+
+// SetBodyHere installs the sync layer's report whether a block that is not
+// executed yet is here (sync.Service.BlockBodyHere). Call before Start.
+func (f *DecideFollower) SetBodyHere(here func(types.Hash) bool) { f.bodyHere = here }
 
 // NewDecideFollower builds the follower for a profile-1 chain; it fails when
 // the chain is not profile 1 (the only chain with a fixed, engine-free
@@ -125,11 +145,14 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 		return nil, errors.New("hotstuff decide follower: profile-1 validator set unavailable")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &DecideFollower{
-		chain: chain, p2p: p2p, set: set, identity: identity,
+	f := &DecideFollower{
+		chain: chain, p2p: p2p, hs: h, set: set, identity: identity,
+		named: newNamedBlocks(), applied: make(chan types.Hash, 64),
 		pending: make(map[types.Hash]decidePending),
 		ctx:     ctx, cancel: cancel,
-	}, nil
+	}
+	f.noteRecorded()
+	return f, nil
 }
 
 // Start subscribes to the H2-v4 Decide topic and runs the commit loop.
@@ -181,6 +204,8 @@ func (f *DecideFollower) Start() error {
 				return
 			case <-t.C:
 				f.retryPending()
+			case hash := <-f.applied:
+				f.commitApplied(hash)
 			}
 		}
 	}()
@@ -228,6 +253,7 @@ func (f *DecideFollower) handleEnvelope(env *H2V4Envelope) error {
 		return err
 	}
 	qc := decide.CommitQC.Clone()
+	f.note(&qc)
 	f.mu.Lock()
 	f.lastDecide = time.Now()
 	f.mu.Unlock()
@@ -258,6 +284,7 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 	} else {
 		err = f.chain.CommitToCanonical(hash)
 	}
+	here := err != nil && f.bodyHere != nil && f.bodyHere(hash)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var ce *consensus.ConflictingCommitError
@@ -277,6 +304,9 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 				f.dropOldestLocked()
 			}
 			p = decidePending{view: view, qc: qc, since: now}
+			if here {
+				p.asked = now.Add(decideFollowerFirstAsk - decideFollowerAskEvery)
+			}
 			log.Debug("hotstuff: follower commit deferred", "view", view, "hash", hash, "err", err)
 		}
 		if f.catchUp != nil && now.Sub(p.asked) >= decideFollowerAskEvery {

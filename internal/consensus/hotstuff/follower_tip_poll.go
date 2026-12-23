@@ -112,6 +112,7 @@ func (f *DecideFollower) pollTip(ctx context.Context) tipPollResult {
 		return tipPollUpToDate
 	}
 	qc := best.QC.Clone()
+	f.note(&qc) // before the catch-up brings its block
 	log.Info("hotstuff decide follower: verified peer tip commit QC, catching up",
 		"peer", best.Peer, "view", qc.View, "number", best.Number, "hash", qc.BlockHash)
 	// Bind the number first, so the catch-up commit() asks for is a numeric
