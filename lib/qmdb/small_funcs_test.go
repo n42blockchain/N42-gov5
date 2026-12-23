@@ -203,6 +203,7 @@ func TestSlotActive(t *testing.T) {
 // TestAbortFlushAndOnDiskBytes covers the rollback-requeue path and the
 // footprint accessor used for apples-to-apples sizing against other trees.
 func TestAbortFlushAndOnDiskBytes(t *testing.T) {
+	oneRowPerEntry(t)
 	tr := New()
 	store := newMapStore()
 	tr.SetCold(ColdReaderFromGetter(store))

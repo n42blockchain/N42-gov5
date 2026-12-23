@@ -9,9 +9,39 @@ import (
 // map, so a FlushTo can be reloaded by LoadFrom in the same test.
 type mapStore map[string]map[string][]byte
 
-func newMapStore() mapStore { return mapStore{} }
+// rawMapStore writes rows as they come. A mapStore stores the entry log in
+// the form N42_QMDB_ENTRY_PACK asks for, as the node's flush sink does.
+type rawMapStore map[string]map[string][]byte
+
+func (m rawMapStore) GetOne(table string, key []byte) ([]byte, error) {
+	return mapStore(m).GetOne(table, key)
+}
 
 func (m mapStore) Put(table string, key, value []byte) error {
+	if !entryPackOn {
+		return rawMapStore(m).Put(table, key, value)
+	}
+	return NewEntryPacker(rawMapStore(m), true).Put(table, key, append([]byte(nil), value...))
+}
+
+func (m mapStore) Delete(table string, key []byte) error {
+	if !entryPackOn {
+		return rawMapStore(m).Delete(table, key)
+	}
+	return NewEntryPacker(rawMapStore(m), true).Delete(table, key)
+}
+
+func newMapStore() mapStore { return mapStore{} }
+
+// oneRowPerEntry is for a test that damages or counts single entry rows. In a
+// packed log a dead entry stays until its whole pack is dead (dropDeadPack),
+// which TestEntryPackSameTree checks slot by slot.
+func oneRowPerEntry(t *testing.T) {
+	t.Helper()
+	t.Cleanup(SetEntryPackForTest(false))
+}
+
+func (m rawMapStore) Put(table string, key, value []byte) error {
 	t := m[table]
 	if t == nil {
 		t = map[string][]byte{}
@@ -30,7 +60,7 @@ func (m mapStore) GetOne(table string, key []byte) ([]byte, error) {
 	return nil, nil
 }
 
-func (m mapStore) Delete(table string, key []byte) error {
+func (m rawMapStore) Delete(table string, key []byte) error {
 	if t := m[table]; t != nil {
 		delete(t, string(key))
 	}

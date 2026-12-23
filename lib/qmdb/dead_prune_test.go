@@ -1,9 +1,22 @@
 package qmdb
 
-import "testing"
+import (
+	"math/bits"
+	"testing"
+)
 
-// entryRows counts physical rows in the store's entry table.
-func entryRows(store mapStore) int { return len(store[EntryTable]) }
+// entryRows counts the slots present in the entry log, in either form.
+func entryRows(store mapStore) int {
+	n := len(store[EntryTable])
+	for _, v := range store[EntryPackTable] {
+		mask, _, err := packMask(v)
+		if err != nil {
+			panic(err)
+		}
+		n += bits.OnesCount32(mask)
+	}
+	return n
+}
 
 // TestDeadEntryPruning: the on-disk entry log must track the LIVE set, not the
 // full append history. Dead-at-flush slots are never written; slots that die
@@ -11,6 +24,7 @@ func entryRows(store mapStore) int { return len(store[EntryTable]) }
 // rebuild and persistent-index fast path) must still reproduce the exact root
 // and values.
 func TestDeadEntryPruning(t *testing.T) {
+	oneRowPerEntry(t)
 	store := newMapStore()
 	shared := persistMap{}
 	tr := New()

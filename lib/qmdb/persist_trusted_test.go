@@ -202,7 +202,7 @@ func TestLoadFromClearsDeadFlushed(t *testing.T) {
 		t.Fatalf("post-recovery flush: %v", err)
 	}
 
-	row, err := store.GetOne(EntryTable, be8(slot))
+	row, err := EntryRow(store, slot)
 	if err != nil {
 		t.Fatal(err)
 	}

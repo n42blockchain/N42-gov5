@@ -23,6 +23,7 @@ func cloneRetentionStore(source mapStore) mapStore {
 	return result
 }
 func TestRetainedCommittedRowsAreReclaimedAfterAbort(t *testing.T) {
+	oneRowPerEntry(t)
 	for _, failedFlush := range []bool{false, true} {
 		store := newMapStore()
 		tr := New()

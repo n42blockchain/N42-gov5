@@ -278,6 +278,7 @@ func TestRecordBlockHistoryRejectsIncompleteUndo(t *testing.T) {
 // Without the retention switch a leaf-store tree reclaims dead rows (today's
 // behaviour); with it, they stay.
 func TestRetainDeadEntryRows(t *testing.T) {
+	oneRowPerEntry(t)
 	for _, retain := range []bool{false, true} {
 		tr := New()
 		disk := newMapStore()
@@ -296,7 +297,7 @@ func TestRetainDeadEntryRows(t *testing.T) {
 			t.Fatal(err)
 		}
 		tr.CommitFlush()
-		row, _ := disk.GetOne(EntryTable, be8(0))
+		row, _ := EntryRow(disk, 0)
 		if (row != nil) != retain {
 			t.Fatalf("retain=%v: dead row present=%v", retain, row != nil)
 		}

@@ -18,6 +18,7 @@ func (deadGetter) GetOne(string, []byte) ([]byte, error) { return nil, errors.Ne
 // tx, took the twig for blob-less, failed to rebuild it and kept every dead
 // row (with a warning per twig per flush).
 func TestReclaimTrustsCommittedBlobs(t *testing.T) {
+	oneRowPerEntry(t)
 	s := newMapStore()
 	node := New()
 	attachStore(node, s)
@@ -57,7 +58,7 @@ func TestReclaimTrustsCommittedBlobs(t *testing.T) {
 	// Slot of key k is k (every key was appended once, in order): the rows
 	// of the killed slots must be gone.
 	for _, k := range kills {
-		if v, _ := s.GetOne(EntryTable, be8(k)); v != nil {
+		if v, _ := EntryRow(s, k); v != nil {
 			t.Errorf("dead row of slot %d kept: reclaim distrusted a blob this tree committed", k)
 		}
 	}

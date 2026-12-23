@@ -82,6 +82,7 @@ func interleavedDeathsTree(t *testing.T) (*Tree, mapStore, uint64, []uint64) {
 // (no "no blob" claim), no row is deleted, the reclaim stays queued, and a
 // flush through a live reader then reclaims every dead row.
 func TestReclaimReaderErrorIsBoundedAndNotAbsent(t *testing.T) {
+	oneRowPerEntry(t)
 	tr, s, flushed, dead := interleavedDeathsTree(t)
 	g := &failingGetter{s: s, err: errTxEnded}
 	tr.SetCold(ColdReaderFromGetter(g))
@@ -102,7 +103,7 @@ func TestReclaimReaderErrorIsBoundedAndNotAbsent(t *testing.T) {
 		t.Fatalf("deadFlushed has %d slots after the failed flush, want all %d still queued", len(tr.deadFlushed), len(dead))
 	}
 	for _, slot := range dead {
-		if v, _ := s.GetOne(EntryTable, be8(slot)); len(v) == 0 {
+		if v, _ := EntryRow(s, slot); len(v) == 0 {
 			t.Fatalf("dead slot %d row deleted by a flush whose reader failed", slot)
 		}
 	}
@@ -126,7 +127,7 @@ func TestReclaimReaderErrorIsBoundedAndNotAbsent(t *testing.T) {
 		t.Fatalf("live flush made %d reads, want 2 presence reads", live.reads)
 	}
 	for _, slot := range dead {
-		if v, _ := s.GetOne(EntryTable, be8(slot)); len(v) != 0 {
+		if v, _ := EntryRow(s, slot); len(v) != 0 {
 			t.Fatalf("dead slot %d row not reclaimed by the live flush", slot)
 		}
 	}
@@ -155,7 +156,7 @@ func TestReclaimUnrebuildableTwigTriedOncePerFlush(t *testing.T) {
 		t.Fatalf("flush made %d reads for 2 unrebuildable twigs, want at most %d", g.reads, max)
 	}
 	for _, slot := range dead {
-		if v, _ := s.GetOne(EntryTable, be8(slot)); len(v) == 0 {
+		if v, _ := EntryRow(s, slot); len(v) == 0 {
 			t.Fatalf("dead slot %d of an unrebuildable twig was deleted", slot)
 		}
 	}

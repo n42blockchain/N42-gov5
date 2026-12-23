@@ -294,6 +294,7 @@ func TestIncrementalReloadRejectsInWindowDelete(t *testing.T) {
 // difference is unchanged and reconciliation passes; only the persisted world
 // root disagrees.
 func TestIncrementalReloadRejectsReclaimedPredecessor(t *testing.T) {
+	oneRowPerEntry(t)
 	c := newIncChain(t, 10, 900)
 	miner, cursor, delta := c.newMiner(t)
 
@@ -307,7 +308,7 @@ func TestIncrementalReloadRejectsReclaimedPredecessor(t *testing.T) {
 
 	// Precondition of the scenario: the overwrite's row really is gone.
 	newSlot := cursor
-	if row, err := c.store.GetOne(EntryTable, be8(newSlot)); err != nil || len(row) != 0 {
+	if row, err := EntryRow(c.store, newSlot); err != nil || len(row) != 0 {
 		t.Fatalf("scenario setup: slot %d's row was not reclaimed (len=%d err=%v)", newSlot, len(row), err)
 	}
 

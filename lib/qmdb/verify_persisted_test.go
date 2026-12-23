@@ -10,6 +10,7 @@ type verifyFailedGetter struct{ err error }
 func (g verifyFailedGetter) GetOne(string, []byte) ([]byte, error) { return nil, g.err }
 
 func TestVerifyPersistedValuesDetectsCorruptionHiddenByLeafBlobs(t *testing.T) {
+	oneRowPerEntry(t)
 	for _, defect := range []string{"healthy", "value", "missing", "short", "index", "io"} {
 		t.Run(defect, func(t *testing.T) {
 			tr, store := New(), newMapStore()

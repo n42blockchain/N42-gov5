@@ -48,6 +48,7 @@ func TestCheckedReadsMatchLiveValuesAcrossEvictionAndChurn(t *testing.T) {
 }
 
 func TestCheckedReadRejectsUnusableIndexedEntries(t *testing.T) {
+	oneRowPerEntry(t)
 	for _, defect := range []string{"absent", "short", "wrong-key", "io", "no-reader", "index-io", "out-of-range", "inactive", "resident-key"} {
 		t.Run(defect, func(t *testing.T) {
 			tr, store := New(), newMapStore()

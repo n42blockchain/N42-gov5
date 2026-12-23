@@ -10,6 +10,7 @@ import (
 // A candidate may be peeled after earlier (unrelated) dead rows were queued
 // for reclamation. Only its revivals must be removed from that queue.
 func TestApplyUndoPreservesUnrelatedReclamation(t *testing.T) {
+	oneRowPerEntry(t)
 	store := newMapStore()
 	tr := New()
 	tr.SetCold(ColdReaderFromGetter(store))
@@ -55,7 +56,7 @@ func TestApplyUndoPreservesUnrelatedReclamation(t *testing.T) {
 			if ok {
 				t.Fatalf("earlier deletion %d was revived", i)
 			}
-			if row, err := store.GetOne(EntryTable, be8(i)); err != nil || len(row) != 0 {
+			if row, err := EntryRow(store, i); err != nil || len(row) != 0 {
 				t.Fatalf("earlier dead row %d was not reclaimed: %v", i, err)
 			}
 		} else if !ok || !bytes.Equal(value, rvVal("base", i)) {
