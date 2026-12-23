@@ -17,6 +17,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	iinternal "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/ethel/stateless"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -270,17 +271,41 @@ func verifyExecutionAncestor(ancestor func(uint64) types.Hash, chainCfg *params.
 	if body == nil {
 		body = &GethBodyResult{}
 	}
+	hashes := &trustedHashes{block: in.Header.Number.Uint64(), ancestor: ancestor}
 	job := WitnessJob{
 		BlockNum:    in.Header.Number.Uint64(),
 		Header:      in.Header,
 		Body:        body,
 		Witness:     in.Witness,
 		Senders:     in.Senders,
-		BlockHashFn: ancestor,
+		BlockHashFn: hashes.Get,
 	}
 	res := replayWitnessBlock(job, codeTx, chainCfg, engine, ReplayMode{NoOutput: true, Capture: capture}, ibs, reader)
+	if hashes.err != nil {
+		return nil, hashes.err
+	}
 	if res.Err != nil {
 		return nil, res.Err
 	}
 	return res.Writer, nil
+}
+
+// trustedHashes answers BLOCKHASH from the headers a light client trusts. The
+// EVM asks only inside the window, so a zero hash means that they do not reach
+// back that far: the block then has no verdict.
+type trustedHashes struct {
+	block    uint64
+	ancestor func(uint64) types.Hash
+	err      error
+}
+
+func (t *trustedHashes) Get(n uint64) types.Hash {
+	var h types.Hash
+	if t.ancestor != nil {
+		h = t.ancestor(n)
+	}
+	if h == (types.Hash{}) && t.err == nil {
+		t.err = fmt.Errorf("%w: block %d: BLOCKHASH(%d) is before the trusted headers", iinternal.ErrAncestorHashUnknown, t.block, n)
+	}
+	return h
 }

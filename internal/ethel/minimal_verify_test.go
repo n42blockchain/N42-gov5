@@ -1,12 +1,14 @@
 package ethel
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	iinternal "github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/ethel/stateless"
 	"github.com/n42blockchain/N42/params"
 )
@@ -199,5 +201,19 @@ func TestVerifyBlockFull_RejectBadStateProof(t *testing.T) {
 	in.Proof.Changes = []stateless.AccountChange{e}
 	if err := VerifyBlockFull(hc, cfg, engine, in); err == nil {
 		t.Fatal("expected layer③ rejection of inconsistent changeset")
+	}
+}
+
+// A hash before the client's anchor is an error of its own, not a zero that
+// makes a good block fail on its gas or receipts.
+func TestTrustedHashesBeforeTheAnchor(t *testing.T) {
+	hc, _, in := setup(t)
+	num := in.Header.Number.Uint64()
+	hashes := &trustedHashes{block: num, ancestor: func(n uint64) types.Hash { h, _ := hc.TrustedHash(n); return h }}
+	if got := hashes.Get(num - 1); got != in.Header.ParentHash || hashes.err != nil {
+		t.Fatalf("parent: %x, %v", got, hashes.err)
+	}
+	if got := hashes.Get(num - 2); got != (types.Hash{}) || !errors.Is(hashes.err, iinternal.ErrAncestorHashUnknown) {
+		t.Fatalf("before the anchor: %x, %v", got, hashes.err)
 	}
 }
