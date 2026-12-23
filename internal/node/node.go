@@ -2182,6 +2182,13 @@ func (n *Node) Start() error {
 			}
 		}
 		svc.SetBlockProducer(n.miner)
+		// Unwind notice (v1.4 item 1): a branch switch that reverts applied
+		// blocks drops their import marks, so a re-proposal of one waits for a
+		// new durable import (AM35, profile 1). Before Start, after which the
+		// member may build at once.
+		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
+			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
+		}
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
 			// registration error) leaves the node unable to vote or propose,
@@ -2204,10 +2211,6 @@ func (n *Node) Start() error {
 		// above).
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetExecutedHook(svc.NotifyBlockExecuted)
-			// Unwind notice (v1.4 item 1): a branch switch that reverts
-			// applied blocks drops their import marks, so a re-proposal of
-			// one waits for a new durable import (AM35, profile 1).
-			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 		}
 	} else if n.config.NodeCfg.ConsensusVoteFloor != nil {
 		return errVoteFloorNoService
