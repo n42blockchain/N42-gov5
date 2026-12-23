@@ -175,6 +175,11 @@ func TestChainContextGetHeaderFallsBackToHash(t *testing.T) {
 	if h := cc.GetHeader(common.HexToHash("0x01"), 1); h != nil {
 		t.Fatalf("expected nil header when both lookups fail")
 	}
+	// A backend can answer an unknown number with no header and no error.
+	cc = &chainContext{api: NewAPI(&fakeBackend{}), ctx: context.Background()}
+	if h := cc.GetHeader(common.HexToHash("0x01"), 1); h != nil {
+		t.Fatalf("expected nil header for an unknown block")
+	}
 }
 
 func TestAPIsRegistersBothNamespaces(t *testing.T) {

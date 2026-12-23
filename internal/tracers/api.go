@@ -93,10 +93,7 @@ func (context *chainContext) Engine() consensus.Engine {
 
 func (context *chainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
 	header, err := context.api.backend.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
-	if err != nil {
-		return nil
-	}
-	if header.Hash() == hash {
+	if err == nil && header != nil && header.Hash() == hash {
 		return header
 	}
 	header, err = context.api.backend.HeaderByHash(context.ctx, hash)
