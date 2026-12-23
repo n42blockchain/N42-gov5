@@ -100,7 +100,10 @@ var (
 	metricCommittedHeadHeld     = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_held_total", false)
 	metricCommittedHeadReleased = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_released_total", false)
 	metricCommittedHeadExpired  = prometheus.GetOrCreateCounter("hotstuff_vote_committed_head_wait_expired_total", false)
-	metricCommittedHeadForked   = prometheus.GetOrCreateCounter("hotstuff_committed_head_forked_total", false)
+	// Verified commits on different chains. chain_forked_from_applied_total
+	// (internal/leader_build_parent.go) is another alarm: a branch from consensus
+	// that would revert a committed block.
+	metricCommittedHeadForked = prometheus.GetOrCreateCounter("hotstuff_committed_head_forked_total", false)
 
 	// Vote counts of the last committed view (gauges).
 	metricPrepareVotes = prometheus.GetOrCreateCounter("hotstuff_prepare_votes", true)

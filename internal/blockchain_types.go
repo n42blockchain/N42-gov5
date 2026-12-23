@@ -212,7 +212,10 @@ type BlockChain struct {
 
 	insertLock    chan struct{}
 	latestBlockCh chan block.IBlock
-	lock          sync.Mutex
+	// leaderBuild is the build that holds lock now, nil for an import
+	// (leader_build_parent.go). Guarded by lock.
+	leaderBuild *leaderBuild
+	lock        sync.Mutex
 
 	peers map[peer.ID]bool
 
