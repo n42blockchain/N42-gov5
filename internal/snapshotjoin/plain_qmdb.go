@@ -129,6 +129,9 @@ func VerifyPlainQMDB(tx kv.Tx, tree *qmdb.Tree, maxSamples int) (*PlainQMDBRepor
 
 	// Coverage, as VerifyExportCoverage counts it: the live keys less the
 	// empty accounts QMDB retains, plus the empty-account rows that matched.
+	if err = qmdb.RefusePackedEntries(); err != nil {
+		return r, err
+	}
 	err = tx.ForEach(qmdb.EntryTable, nil, func(k, v []byte) error {
 		if len(k) != 8 {
 			return fmt.Errorf("malformed QMDB entry key length %d", len(k))

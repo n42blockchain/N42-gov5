@@ -107,6 +107,10 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		cancel()
 		return nil, err
 	}
+	if err := checkPerfEntryPack(config); err != nil {
+		cancel()
+		return nil, err
+	}
 	if err := checkPerfFrameLogGroup(config); err != nil {
 		cancel()
 		return nil, err

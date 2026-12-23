@@ -621,6 +621,9 @@ func (t *Tree) loadFrom(g Getter, trustedThrough uint64) error {
 	if len(nsRaw) != 8 {
 		return fmt.Errorf("qmdb: invalid nextSlot metadata length %d", len(nsRaw))
 	}
+	if err := checkEntryForm(g); err != nil {
+		return err
+	}
 	nextSlot := binary.BigEndian.Uint64(nsRaw)
 	if nextSlot == 0 {
 		t.Root()
@@ -807,7 +810,7 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 		if hydrated && !needKey && !report {
 			continue
 		}
-		v, e := g.GetOne(EntryTable, be8(slot))
+		v, e := EntryRow(g, slot)
 		if e != nil {
 			return e
 		}

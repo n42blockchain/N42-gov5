@@ -19,7 +19,7 @@ type retentionReads struct {
 }
 
 func (r *retentionReads) GetOne(table string, key []byte) ([]byte, error) {
-	if table == qmdb.EntryTable {
+	if table == qmdb.EntryTable || table == qmdb.EntryPackTable {
 		r.entries++
 	}
 	return r.Getter.GetOne(table, key)
@@ -127,7 +127,7 @@ func TestQMDBRetentionPersistenceUndoAndReload(t *testing.T) {
 		}
 		roots = append(roots, cr)
 		undos = append(undos, hu)
-		for _, table := range []string{qmdb.EntryTable, qmdb.TwigTable, qmdb.MetaTable, qmdb.LeavesTable} {
+		for _, table := range []string{qmdb.EntryTable, qmdb.EntryPackTable, qmdb.TwigTable, qmdb.MetaTable, qmdb.LeavesTable} {
 			if !reflect.DeepEqual(dumpTbl(t, coldDB, table), dumpTbl(t, hotDB, table)) {
 				t.Fatalf("persisted %s differs at %d", table, height)
 			}

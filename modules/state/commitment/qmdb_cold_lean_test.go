@@ -197,16 +197,20 @@ func (p *clPipe) handoff() (*qmdb.BlockUndo, bool) {
 			return
 		}
 		w.err = p.db.Update(context.Background(), func(tx kv.RwTx) error {
+			to, finish := qmdb.ReplaySink(tx)
 			for _, r := range rows.rows {
 				var err error
 				if r.del {
-					err = tx.Delete(r.table, r.key)
+					err = to.Delete(r.table, r.key)
 				} else {
-					err = tx.Put(r.table, r.key, r.value)
+					err = to.Put(r.table, r.key, r.value)
 				}
 				if err != nil {
 					return err
 				}
+			}
+			if err := finish(); err != nil {
+				return err
 			}
 			if fail {
 				return errCLWriteFailed

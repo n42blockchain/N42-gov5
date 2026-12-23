@@ -358,7 +358,7 @@ func revertLadder(dir string, depth uint64) {
 		}
 		for i, key := range undo.AppendedKeys {
 			slot := undo.PrevNextSlot + uint64(i)
-			row, rowErr := tx.GetOne(qmdb.EntryTable, be8p(slot))
+			row, rowErr := qmdb.EntryRow(tx, slot)
 			value := row
 			if len(row) >= len(key) {
 				value = row[len(key):]
@@ -442,7 +442,7 @@ func opsQMDB(dir string) {
 		lo = next - 5000
 	}
 	for s := lo; s < next && len(keys) < 600; s++ {
-		v, e := tx.GetOne(qmdb.EntryTable, be8p(s))
+		v, e := qmdb.EntryRow(tx, s)
 		if e != nil || len(v) < 32 {
 			continue
 		}

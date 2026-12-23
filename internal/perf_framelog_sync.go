@@ -6,6 +6,7 @@ package internal
 import (
 	"fmt"
 
+	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
@@ -34,6 +35,18 @@ func checkPerfFrameLogGroup(config *params.ChainConfig) error {
 	}
 	if config.IsProfile1() || config.ChainID != nil && config.ChainID.Uint64() == 94 {
 		return fmt.Errorf("%s is set on a Profile-1 genesis or chain id 94: perf-only switch refused", rawdb.EnvFrameLogGroup)
+	}
+	return nil
+}
+
+// checkPerfEntryPack refuses N42_QMDB_ENTRY_PACK in the same places: the
+// snapshot tools do not read the packed form.
+func checkPerfEntryPack(config *params.ChainConfig) error {
+	if !qmdb.EntryPackOn() || config == nil {
+		return nil
+	}
+	if config.IsProfile1() || config.ChainID != nil && config.ChainID.Uint64() == 94 {
+		return fmt.Errorf("%s is set on a Profile-1 genesis or chain id 94: perf-only switch refused", qmdb.EnvEntryPack)
 	}
 	return nil
 }

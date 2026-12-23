@@ -40,7 +40,7 @@ func (t *Tree) verifyPersistedTwig(g Getter, id int) error {
 		if slot >= t.nextSlot {
 			return fmt.Errorf("qmdb: live bit beyond entry log at slot %d", slot)
 		}
-		encoded, err := g.GetOne(EntryTable, be8(slot))
+		encoded, err := EntryRow(g, slot)
 		if err != nil {
 			return fmt.Errorf("qmdb: read live slot %d: %w", slot, err)
 		}

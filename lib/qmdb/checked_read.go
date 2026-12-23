@@ -1,7 +1,6 @@
 package qmdb
 
 import (
-	"encoding/binary"
 	"fmt"
 )
 
@@ -64,9 +63,7 @@ func (t *Tree) GetChecked(key Hash) ([]byte, bool, error) {
 }
 
 func (c getterCold) ColdEntryChecked(slot uint64) (Hash, []byte, bool, error) {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], slot)
-	v, err := c.g.GetOne(EntryTable, b[:])
+	v, err := EntryRow(c.g, slot)
 	if err != nil {
 		return Hash{}, nil, false, err
 	}

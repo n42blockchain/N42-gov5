@@ -351,7 +351,11 @@ func (r *QMDBRootComputer) RevertBlock(tx kv.RwTx, undo *qmdb.BlockUndo) error {
 	// that abandoned position is equally stale.
 	r.lastUndo = nil
 	r.abortFlushedLocked()
-	ft, err := r.t.ApplyUndoWithStorage(tx, undo, r.flushedThrough)
+	var pd qmdb.PutDeleter = tx
+	if qmdb.EntryPackOn() {
+		pd = qmdb.NewEntryPacker(tx, true) // eager: nothing to finish
+	}
+	ft, err := r.t.ApplyUndoWithStorage(pd, undo, r.flushedThrough)
 	if err != nil {
 		return err
 	}
@@ -692,8 +696,12 @@ func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	next, n, err := r.t.FlushTo(p, r.flushedThrough)
+	sink, finish := qmdb.FlushSink(p, false)
+	next, n, err := r.t.FlushTo(sink, r.flushedThrough)
 	if err != nil {
+		return n, err
+	}
+	if err := finish(); err != nil {
 		return n, err
 	}
 	r.stagedFlushed = next

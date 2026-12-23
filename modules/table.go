@@ -238,6 +238,8 @@ const (
 	// QMDB-twig store (append-only, position-addressed). Keys are sequential.
 	// QMDBEntries: BE8(slot) -> keyHash(32) || value
 	QMDBEntries = "qmdbEntries"
+	// QMDBEntryPacks: BE8(slot/32) -> 32 packed entries (N42_QMDB_ENTRY_PACK)
+	QMDBEntryPacks = "qmdbEntryPacks"
 	// QMDBTwigs: BE8(twigID) -> twigRoot(32) || activeBits(256)
 	QMDBTwigs = "qmdbTwigs"
 	// QMDBMeta: "root"|"version"|"nextSlot"|"liveCount"|"replay_chain_head"|"replay_src_height"
@@ -430,6 +432,7 @@ var n42Tables = []string{
 	BMTNode,
 	BMTRoot,
 	QMDBEntries,
+	QMDBEntryPacks,
 	QMDBTwigs,
 	QMDBMeta,
 	QMDBIndex,

@@ -62,7 +62,7 @@ func DiagnoseTwig(g Getter, id int, nextSlot uint64) (TwigDiag, error) {
 		if slot >= nextSlot {
 			break
 		}
-		v, err := g.GetOne(EntryTable, be8(slot))
+		v, err := EntryRow(g, slot)
 		if err != nil {
 			return d, err
 		}

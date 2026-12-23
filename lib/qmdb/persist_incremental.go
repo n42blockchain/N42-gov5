@@ -119,6 +119,9 @@ func (t *Tree) loadIncremental(g Getter, prev uint64) error {
 	if len(nsRaw) != 8 {
 		return incrUnavailable("store has no usable nextSlot metadata")
 	}
+	if err := checkEntryForm(g); err != nil {
+		return err
+	}
 	next := binary.BigEndian.Uint64(nsRaw)
 	if next < prev {
 		// The store was rewound (revert): slots below the loaded cursor were

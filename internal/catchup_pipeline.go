@@ -128,12 +128,20 @@ func (f *qmdbFlushRows) Delete(table string, key []byte) error {
 
 // replay writes the captured rows into tx, in capture order.
 func (f *qmdbFlushRows) replay(tx kv.RwTx) error {
+	to, finish := qmdb.ReplaySink(tx)
+	if err := f.replayInto(to); err != nil {
+		return err
+	}
+	return finish()
+}
+
+func (f *qmdbFlushRows) replayInto(to qmdb.PutDeleter) error {
 	for _, r := range f.rows {
 		var err error
 		if r.del {
-			err = tx.Delete(r.table, r.key)
+			err = to.Delete(r.table, r.key)
 		} else {
-			err = tx.Put(r.table, r.key, r.value)
+			err = to.Put(r.table, r.key, r.value)
 		}
 		if err != nil {
 			return err

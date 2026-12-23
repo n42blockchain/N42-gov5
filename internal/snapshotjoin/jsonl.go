@@ -201,6 +201,9 @@ func VerifyExportCoverage(tx kv.Tx, tree *qmdb.Tree, exported, exportedEmpty uin
 // of retained empty accounts it counted.
 func verifyExportCoverage(tx kv.Tx, tree *qmdb.Tree, exported, exportedEmpty uint64) (uint64, error) {
 	var retainedEmpty uint64
+	if err := qmdb.RefusePackedEntries(); err != nil {
+		return 0, err
+	}
 	err := tx.ForEach(qmdb.EntryTable, nil, func(k, v []byte) error {
 		if len(k) != 8 {
 			return fmt.Errorf("malformed QMDB entry key length %d", len(k))

@@ -208,6 +208,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 
 	// The forest, persisted as the node reloads it.
+	if err := qmdb.RefusePackedEntries(); err != nil {
+		return nil, err
+	}
 	tree.SetLeafStore(qmdb.LeafStoreFromGetter(tx))
 	if _, _, err := tree.FlushTo(tx, 0); err != nil {
 		return nil, fmt.Errorf("persist the QMDB forest: %w", err)

@@ -118,6 +118,9 @@ func main() {
 		Root:        root,
 		NextSlot:    computer.Tree().NextSlot(),
 	}
+	if err := qmdb.RefusePackedEntries(); err != nil {
+		fatalf("%v", err)
+	}
 	cursor, err := tx.Cursor(qmdb.EntryTable)
 	if err != nil {
 		fatalf("open QMDB entry cursor: %v", err)
