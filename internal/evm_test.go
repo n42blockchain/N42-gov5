@@ -18,6 +18,7 @@ package internal
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -583,6 +584,21 @@ func TestBlockHashesUnknownIsAnError(t *testing.T) {
 }
 
 // TestBlockHashesConcurrent: parallel execution workers share one source.
+// The same block is tried again and again: one line a minute per step.
+func TestReportAncestorHashUnknownOnce(t *testing.T) {
+	first := fmt.Errorf("block 7: %w", ErrAncestorHashUnknown)
+	other := fmt.Errorf("block 8: %w", ErrAncestorHashUnknown)
+	for i, c := range []struct {
+		step string
+		err  error
+		want bool
+	}{{"test-a", first, true}, {"test-a", first, false}, {"test-b", first, true}, {"test-a", other, true}} {
+		if got := ReportAncestorHashUnknown(c.step, c.err); got != c.want {
+			t.Errorf("report %d: logged %v, want %v", i, got, c.want)
+		}
+	}
+}
+
 func TestBlockHashesConcurrent(t *testing.T) {
 	chain := hashTestChain(300)
 	src := NewBlockHashes(chain[300], func(_ types.Hash, number uint64) *block.Header { return chain[number] })

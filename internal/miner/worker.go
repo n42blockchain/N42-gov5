@@ -612,6 +612,9 @@ func (w *worker) runLoop() error {
 				err = nil
 			}
 			if err != nil {
+				if errors.Is(err, internal.ErrAncestorHashUnknown) {
+					internal.ReportAncestorHashUnknown("build", err)
+				}
 				log.Error("runLoop error", "err", err)
 				w.noteLeaderBuildFailed(req, err)
 			}
@@ -2484,7 +2487,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		// effects would differ from every importer's. The build stops, the
 		// block is never sealed.
 		if herr := blockHashes.Err(); herr != nil {
-			retErr = herr
+			retErr = fmt.Errorf("block %d: %w", headerNumber.Uint64(), herr)
 		}
 	}()
 	blockContext := internal.NewEVMBlockContext(header, blockHashes.Get, w.engine, w.chainConfig, &coinbase)
