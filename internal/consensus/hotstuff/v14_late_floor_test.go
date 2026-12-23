@@ -10,7 +10,6 @@ package hotstuff
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,9 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 const lateFloorSHA256 = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4"
@@ -78,13 +81,7 @@ func (j *blockingJournal) JournalVote(st *ConsensusState) error {
 }
 
 func TestV14LateFloorVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_late_floor_4.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != lateFloorSHA256 {
-		t.Fatalf("vector file sha256 %x, want %s", sum, lateFloorSHA256)
-	}
+	raw := readPinned(t, "testdata/v14_lost_records_late_floor_4.json", lateFloorSHA256)
 	type floorCase struct {
 		Floor       uint64 `json:"operator_floor"`
 		In16        int    `json:"votes_in_view_16"`
@@ -424,6 +421,81 @@ func TestLateFloorCoversAStoredHeader(t *testing.T) {
 			t.Fatal("a floor was set without a look at the stored headers")
 		}
 	})
+}
+
+// TestLateFloorAfterAPulledChild is the last step of the sixth vector: the
+// member restarts with an operator floor after it pulled Q and, where the vector
+// says so, stored its parent R. The floor is taken and stays far below the view of
+// an R that was not stored. Which R is stored: TestHeaderViewVectors in internal/sync.
+func TestLateFloorAfterAPulledChild(t *testing.T) {
+	raw := readPinned(t, "testdata/v14_lost_records_late_floor_4.json", lateFloorSHA256)
+	var file struct {
+		Vectors []struct {
+			Name  string `json:"name"`
+			Steps []struct {
+				View   uint64 `json:"view"`
+				Enters uint64 `json:"enters"`
+				Floor  uint64 `json:"operator_floor"`
+				Below  uint64 `json:"floor_below"`
+				Pulls  []struct {
+					Q      *uint64 `json:"view_of_Q"`
+					R      uint64  `json:"view_of_R"`
+					Stores bool    `json:"stores_R"`
+				} `json:"pulls"`
+			} `json:"steps"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	last := file.Vectors[len(file.Vectors)-1]
+	if last.Name != "a_child_without_a_view_lifts_no_bound" || len(last.Steps) != 4 || len(last.Steps[2].Pulls) != 4 {
+		t.Fatalf("vector %q with %d steps", last.Name, len(last.Steps))
+	}
+	cert, floor, below := last.Steps[1], last.Steps[3].Floor, ViewNumber(last.Steps[3].Below)
+	if floor == 0 || below <= ViewNumber(floor) {
+		t.Fatalf("floor %d below %d", floor, below)
+	}
+	for i, p := range last.Steps[2].Pulls {
+		for _, storesR := range []bool{p.Stores, true} {
+			n, db := newLostNet(t), memdb.NewTestDB(t)
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+			qc := p1VoteQC(t, n.setup, p1TestIdentity, cert.View, types.Hash{0x51, 9})
+			if err := n.engines[1].AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: cert.View, QC: &qc}); err != nil {
+				t.Fatal(err)
+			}
+			if view := n.engines[1].CurrentView(); view != cert.Enters {
+				t.Fatalf("view %d, want %d", view, cert.Enters)
+			}
+			s := &Service{db: db, ctx: context.Background()}
+			if storesR {
+				storeHeader(t, s, 1, p.R, 1)
+			}
+			if p.Q != nil {
+				storeHeader(t, s, 2, *p.Q, 2)
+			} else if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				rawdb.WriteHeader(tx, &block.Header{Number: uint256.NewInt(2), Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(0)})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := n.start(1, db, &floor)
+			if storesR && p.R >= floor { // not the vector's: R here would stop the floor
+				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("blocks up to view %d", p.R)) {
+					t.Fatalf("pull %d with R stored: %v, want refused", i, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("pull %d: %v", i, err)
+			}
+			if got, pending := n.engines[1].VoteFloor(); pending || got != ViewNumber(floor) || got >= below {
+				t.Fatalf("pull %d: floor %d pending %v, want %d", i, got, pending, floor)
+			}
+		}
+	}
 }
 
 // TestHigherFloorStopsARecordedVote is the fifth vector. In gov5 a vote is

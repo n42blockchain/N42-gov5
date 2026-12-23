@@ -5,6 +5,8 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"math"
 	"os"
@@ -184,11 +186,16 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 }
 
 // The last vector of "n42-v14-lost-records-late-floor-4": block Q is pulled
-// for a PrepareQC, then its parent R.
+// for a PrepareQC, then its parent R. Its last step, a start with a floor, is
+// TestLateFloorAfterAPulledChild in internal/consensus/hotstuff.
 func TestHeaderViewVectors(t *testing.T) {
 	raw, err := os.ReadFile("../consensus/hotstuff/testdata/v14_lost_records_late_floor_4.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	const want = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4"
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != want {
+		t.Fatalf("vector file sha256 %x, want %s", sum, want)
 	}
 	var file struct {
 		Vectors []struct {
