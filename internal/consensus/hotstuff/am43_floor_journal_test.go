@@ -102,13 +102,21 @@ func TestAM43OperatorFloorJournalKeepsRecord(t *testing.T) {
 	}
 }
 
-// An abstention in the journal: without a floor it stays; an operator floor,
-// zero included, ends it on disk at once and changes nothing else.
+// An abstention in the journal: without a floor it stays; an operator floor
+// ends it on disk at once and changes nothing else. Zero is for a member that
+// still waits in view 1.
 func TestAM43OperatorFloorJournalledAbstention(t *testing.T) {
 	setup := newTestSetup(t, 4)
 	for _, op := range []int64{0, 30} {
+		seed := func(floor ViewNumber, pending bool) *ConsensusState {
+			if op != 0 {
+				return floorSeed(t, setup, floor, pending)
+			}
+			return &ConsensusState{View: 1, ConsecutiveTimeouts: 1, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(),
+				HighestTimeoutView: 1, VoteFloor: floor, VoteFloorPending: pending}
+		}
 		base, _ := newTestServiceWithDB(t, setup)
-		restartSaveJournal(t, base, floorSeed(t, setup, 0, true))
+		restartSaveJournal(t, base, seed(0, true))
 		before := floorRaw(t, base.db)
 		if e, _ := am43Start(t, setup, base, -1); !bytes.Equal(floorRaw(t, base.db), before) {
 			t.Fatal("a start without a floor changed the abstaining record")
@@ -116,7 +124,7 @@ func TestAM43OperatorFloorJournalledAbstention(t *testing.T) {
 			t.Fatal("a start without a floor does not abstain")
 		}
 		am43Start(t, setup, base, op)
-		if want := journalRaw(t, floorSeed(t, setup, ViewNumber(op), false)); !bytes.Equal(floorRaw(t, base.db), want) {
+		if want := journalRaw(t, seed(ViewNumber(op), false)); !bytes.Equal(floorRaw(t, base.db), want) {
 			t.Fatalf("operator floor %d: the record is not the seed with that floor and no abstention", op)
 		}
 		if e, _ := am43Start(t, setup, base, -1); true {
