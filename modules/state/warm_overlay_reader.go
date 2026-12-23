@@ -134,7 +134,11 @@ func (r *WarmOverlayReader) ReadAccountCode(addr types.Address, codeHash types.H
 	if account.IsEmptyCodeHash(codeHash) {
 		return nil, nil
 	}
-	if v, err := r.tx.GetOne(modules.Code, codeHash[:]); err == nil && len(v) > 0 {
+	v, err := r.tx.GetOne(modules.Code, codeHash[:])
+	if err != nil {
+		return nil, err
+	}
+	if len(v) > 0 {
 		return v, nil // warm: catch-up-deployed contract
 	}
 	return r.cold.ReadAccountCode(addr, codeHash) // cold: H0 code via codes freezer

@@ -157,9 +157,11 @@ func (r *HashedStateReader) ReadAccountCode(address types.Address, codeHash type
 	if raw, ok := r.cache.GetCode(codeHash); ok {
 		return raw, nil
 	}
+	var srcErr error
 	if r.codeSrc != nil {
-		code, err := CodeFromSource(r.codeSrc, address, codeHash)
-		if err == nil && len(code) > 0 && crypto.Keccak256Hash(code) == codeHash {
+		var code []byte
+		code, srcErr = CodeFromSource(r.codeSrc, address, codeHash)
+		if srcErr == nil && len(code) > 0 && crypto.Keccak256Hash(code) == codeHash {
 			r.cache.PutCode(codeHash, code)
 			return code, nil
 		}
@@ -169,6 +171,9 @@ func (r *HashedStateReader) ReadAccountCode(address types.Address, codeHash type
 		return nil, err
 	}
 	if len(code) == 0 {
+		if srcErr != nil {
+			return nil, srcErr // the code may be there: not an empty account
+		}
 		if codeTrace {
 			log.Warn("CODETRACE MISSING code", "addr", address.Hex(), "codeHash", codeHash.Hex())
 		}
