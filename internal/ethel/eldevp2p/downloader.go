@@ -289,15 +289,16 @@ func (d *Downloader) reportInvalidAncestor(rejectedHead, latestValidHash types.H
 	d.invalidAncestorObserver(rejectedHead, latestValidHash)
 }
 
-// reportExecutionError rejects the branch of headers[index], whose execution
-// failed with err, unless this node lacks an ancestor's header: that says
-// nothing about the block, which is tried again.
-func (d *Downloader) reportExecutionError(err error, headers []*block.Header, index int) {
+// reportExecutionError tells the operator that a block could not be executed
+// here. ExecutePayloadFromWire reports a block's own fault as "not valid"; an
+// error is this node's (no transaction, a failed read or write, a header it
+// lacks), so the branch is not rejected and the block is tried again.
+func (d *Downloader) reportExecutionError(err error, number uint64) {
 	if errors.Is(err, internalcore.ErrAncestorHashUnknown) {
 		internalcore.ReportAncestorHashUnknown("sync", err)
 		return
 	}
-	d.reportInvalidAncestor(rejectedBranchTip(headers, index), headers[index].ParentHash)
+	log.Error("eldevp2p: block not judged: local error", "block", number, "err", err)
 }
 
 func rejectedBranchTip(headers []*block.Header, invalidIndex int) types.Hash {
@@ -1612,8 +1613,7 @@ func (d *Downloader) executeRange(ctx context.Context, local uint64, headers []*
 		// commits into the shared batch tx with NO per-block commit.
 		ok, root, xerr := d.adapter.ExecutePayloadFromWire(blk, withdrawals)
 		if xerr != nil {
-			log.Warn("eldevp2p: ExecutePayloadFromWire error", "block", n, "err", xerr)
-			d.reportExecutionError(xerr, headers, headerIndex)
+			d.reportExecutionError(xerr, n)
 			tx.Rollback()
 			d.adapter.DiscardReorgJournal()
 			return committed - local, committed
