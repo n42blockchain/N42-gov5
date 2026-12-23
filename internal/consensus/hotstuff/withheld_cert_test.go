@@ -281,3 +281,62 @@ func TestV14WithheldCertificateVectors(t *testing.T) {
 		})
 	}
 }
+
+// The wider ruling 52 (e): seven members, 0, 5 and 6 withhold QC(26) and are in
+// view 27, 1 joined them there by their three Timeouts and withholds nothing.
+// 5 and 6 go away, and 2, 3 and 4 come back in 26. Without the help of member 1
+// four Timeouts are the most that view 26 gets.
+func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
+	setup := newTestSetup(t, 7)
+	e, out := newP1Engine(t, setup, 1)
+	db := memdb.NewTestDB(t)
+	e.SetVoteJournal(&dbVoteJournal{db: db})
+	lock := p1QC(t, setup.keys, setup.vs, 25, types.Hash{0x25}, H2V4VoteSigningMessage(p1TestIdentity, 25, types.Hash{0x25}), 0, 1, 2, 3, 4)
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 25, QC: &lock}); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{0, 5, 6} {
+		if err := am38Deliver(t, e, am38Timeout(setup, e, 27, i, GenesisQC())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.CurrentView(); got != 27 {
+		t.Fatalf("joined view %d, want 27", got)
+	}
+	late := func(view ViewNumber) (n int) {
+		drainOutputs(out)
+		if err := am38Deliver(t, e, am38Timeout(setup, e, view, 2, GenesisQC())); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range drainOutputs(out) {
+			if o.Message == nil || o.Message.Type != MsgTimeout {
+				continue
+			}
+			tm := o.Message.Payload.(*TimeoutMessage)
+			if tm.View != view || tm.HighQC.View != 25 {
+				t.Fatalf("answered with view %d, high QC %d", tm.View, tm.HighQC.View)
+			}
+			n++
+		}
+		return n
+	}
+	if n := late(25); n != 0 { // QC(25) leads past it
+		t.Fatalf("%d answers for a view that a certificate held here leads past", n)
+	}
+	if n := late(26); n != 1 {
+		t.Fatalf("%d answers for view 26, want 1", n)
+	}
+	if n := late(26); n != 0 {
+		t.Fatalf("%d answers within one timeout interval, want none", n)
+	}
+	forged := am38Timeout(setup, e, 26, 3, GenesisQC())
+	forged.Signature = setup.keys[2].Sign(e.timeoutSigningMessage(26)).Marshal()
+	e.mu.Lock()
+	e.lateAnswered = nil
+	e.mu.Unlock()
+	drainOutputs(out)
+	_ = am38Deliver(t, e, forged)
+	if n := countOutputs(drainOutputs(out), OutputBroadcast, MsgTimeout); n != 0 {
+		t.Fatal("answered a Timeout with a false signature")
+	}
+}
