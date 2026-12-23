@@ -653,6 +653,20 @@ func senderNonceAt(i int64, senders, perTx int, interleave bool) (int, int) {
 	return int(i / int64(perTx)), int(i % int64(perTx))
 }
 
+// recipientIndex picks the recipient of sender s's j-th transfer. With a base
+// it follows the run index (the inverse of senderNonceAt), otherwise the
+// historical stride by sender.
+func recipientIndex(s, j, senders, perTx, recipients, base int, interleave bool) int {
+	switch {
+	case base < 0:
+		return (s*perTx + j) % recipients
+	case interleave:
+		return base + (j*senders+s)%recipients
+	default:
+		return base + (s*perTx+j)%recipients
+	}
+}
+
 func senderIndexAt(i int64, senders, perTx int, interleave bool) int {
 	s, _ := senderNonceAt(i, senders, perTx, interleave)
 	return s
@@ -723,6 +737,7 @@ func main() {
 	// and it made every cross-client per-transaction comparison in
 	// docs/QS_TPS_BENCHMARK.md incomparable. Default 0 keeps the old behaviour
 	// so recorded rounds stay reproducible; set it to make the state work real.
+	recipientBase := flag.Int("recipient-base", -1, "with -recipients N: go round recipients base..base+N-1 in the order of sending, so any N consecutive transactions of this generator touch all N; give every generator its own range (-1 = the historical per-sender stride, where generators share recipients)")
 	recipients := flag.Int("recipients", 0, "spread transfers over N derived recipients (0 = the single 0x..dEaD sink, the historical behaviour)")
 	skipFunding := flag.Bool("skip-funding", false, "assume the derived senders are already funded (re-run after a funding round that mined but aborted)")
 	fundTimeout := flag.Int("fund-timeout", 300, "seconds to wait for the funding batch to mine before aborting (35zc warm-up: the eighth generator's batch took >80 s behind seven flooding generators)")
@@ -735,6 +750,9 @@ func main() {
 	signWorkers := flag.Int("sign-workers", 1, "with -frames: goroutines that sign and encode frames ahead of the in-order per-peer senders (frame content depends only on its index, so this keeps delivery order). One worker is the historical single producer, which caps a generator near 37k tx/s")
 	frameSenders := flag.Bool("frame-senders", false, "with -frames (perf/g5-s2, RULE-BREAKING): every frame carries its transactions' senders (20 bytes each, tx type bit 0x80) inside the gateway-signed payload, taken from the pre-signed corpus. Only nodes with N42_PERF_S2_TRUST_SENDERS=1 read them; others ignore the list. Part of the -presign-reuse fingerprint")
 	presignFile := flag.String("presign", "", "with -frames: after funding and the nonce probe, sign and encode every frame into this corpus file (-sign-workers goroutines), then stream the run from it. Opt-in; takes the signing off the flood's critical path")
+	presignOnly := flag.Bool("presign-only", false, "with -frames -presign -senders: sign the corpus for senders whose nonces start at 0 (a genesis that funds them), then exit; no node is asked for anything")
+	allocOut := flag.String("alloc-out", "", "with -presign-only: also write the genesis allocation of this generator's senders (100 ETH) and recipients (1 wei) as JSON")
+	checkCorpusFile := flag.String("check-corpus", "", "read a corpus made with -presign-only and the same flags, recover every sender and compare every transaction with its place, print the counts and exit")
 	presignReuse := flag.Bool("presign-reuse", false, "with -presign: if the file already holds a complete corpus for this exact run (same frame shape, gateway, start nonces and sampled signed transactions: see corpusFingerprint), stream it instead of signing again. Legs that reseed the same chain state and flood the same senders produce byte-identical corpora, so a harness that keeps the file across legs signs once per round")
 	corpusNoCache := flag.Bool("corpus-nocache", false, "with -presign/-replay: keep the corpus out of the page cache -- sync and drop it after -presign writes it, and drop what has been streamed every 64 MB (posix_fadvise DONTNEED). A corpus kept across legs (-presign-reuse) otherwise holds tens of GB of page cache through the measured windows")
 	replayFile := flag.String("replay", "", "with -frames: stream a corpus written by -presign (same -senders/-pertx/-frame-peers/-frame-broadcast/-sender-offset, nonces unchanged) and sign nothing; combine with -skip-funding. Depth-by-nonce pacing needs the same process to have probed nonces, so prefer -presign for that")
@@ -904,7 +922,29 @@ func main() {
 		// at the 80 s funding deadline (3 generators, 33 full blocks, no
 		// window). A node that is behind cannot know; the max across the
 		// fleet can.
-		fn, err := faucetNonce(urls, from)
+		if *checkCorpusFile != "" {
+			os.Exit(runCorpusCheck(*checkCorpusFile, corpusShape{
+				signer: signer, senders: addrs, perTx: *perTx, recipients: *recipients, base: *recipientBase,
+				gas: txGas, gasPrice: *gasPrice, workers: *signWorkers,
+			}))
+		}
+		if *presignOnly {
+			if !*framesMode || *presignFile == "" || !*stream || !*interleave || *recipients <= 0 || *recipientBase < 0 {
+				fmt.Fprintln(os.Stderr, "-presign-only needs -frames, -presign, -lazy-sign, -interleave, -recipients and -recipient-base")
+				os.Exit(2)
+			}
+			if *allocOut != "" {
+				if err := writeAlloc(*allocOut, addrs, *recipientBase, *recipients); err != nil {
+					fmt.Fprintf(os.Stderr, "alloc: %v\n", err)
+					os.Exit(1)
+				}
+			}
+			*skipFunding = true
+		}
+		var fn uint64
+		if !*presignOnly {
+			fn, err = faucetNonce(urls, from)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "faucet nonce: %v\n", err)
 			os.Exit(1)
@@ -1041,7 +1081,7 @@ func main() {
 		signAtSender := func(s, j int) string {
 			to := dead
 			if *recipients > 0 {
-				to = deriveRecipient((s**perTx + j) % *recipients)
+				to = deriveRecipient(recipientIndex(s, j, *senders, *perTx, *recipients, *recipientBase, *interleave))
 			}
 			return signOne(keys[s], addrs[s], to, baseNonces[s]+uint64(j), uint256.NewInt(1), txGas, nativeEncoding)
 		}
@@ -1062,7 +1102,11 @@ func main() {
 				defer func() { <-sc }()
 				// Start from the sender's CURRENT nonce so re-runs against already-used
 				// accounts don't sign a batch of stale (already-mined) nonces.
-				base, err := getNonce(urls[s%len(urls)], addrs[s])
+				var base uint64
+				var err error
+				if !*presignOnly {
+					base, err = getNonce(urls[s%len(urls)], addrs[s])
+				}
 				if err != nil {
 					atomic.AddInt64(&nonceFailures, 1)
 					return // leave this sender's slots empty rather than sign from a guessed nonce
@@ -1137,6 +1181,9 @@ func main() {
 			}
 			fmt.Printf("presigned %d txs into %s in %s (fingerprint %x)\n", pre.presigned.Load(), *presignFile, time.Since(t0).Round(time.Millisecond), pre.fingerprint[:6])
 		}
+	}
+	if *presignOnly {
+		return
 	}
 	// Funding barrier (S49, docs/QS_BLOCK_TIME_BUDGET.md 6f1/6f2): funding is
 	// done and this generator is about to start flooding. If -wait-for-file is
