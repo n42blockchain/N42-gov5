@@ -19,10 +19,14 @@
 // engine's live state; -allow-running overrides that. The database is always
 // opened read-only.
 //
+// With -block it prints instead whether each datadir holds the block with that
+// full hash, and where; the exit status is 0 only when one holds it whole.
+//
 // Usage:
 //
 //	hotstuff-inspect E:\qs-node0 E:\qs-node1 ...
 //	hotstuff-inspect -datadir E:\qs-node0
+//	hotstuff-inspect -block 0x<64 hex digits> E:\qs-node0
 //
 // A path may point either at the data dir or at the chaindata dir inside it.
 package main
@@ -114,6 +118,7 @@ func main() {
 	dataDir := flag.String("datadir", "", "node data dir (or its chaindata dir); may also be given positionally")
 	requireState := flag.Bool("require-state", false, "exit with status 1 when a datadir has no persisted consensus state")
 	allowRunning := flag.Bool("allow-running", false, "inspect a datadir even if a node process using it is alive")
+	blockHash := flag.String("block", "", "look for the block with this full hash instead of printing the consensus record")
 	flag.Parse()
 
 	dirs := flag.Args()
@@ -123,6 +128,14 @@ func main() {
 	if len(dirs) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: hotstuff-inspect <datadir> [datadir...]")
 		os.Exit(2)
+	}
+
+	if *blockHash != "" {
+		if *allowRunning {
+			fmt.Fprintln(os.Stderr, "-block works on stopped nodes only")
+			os.Exit(2)
+		}
+		os.Exit(lookForBlock(os.Stdout, os.Stderr, "/proc", *blockHash, dirs))
 	}
 
 	records := make([]record, 0, len(dirs))
