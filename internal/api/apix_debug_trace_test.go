@@ -26,6 +26,7 @@ import (
 
 	avmtypes "github.com/n42blockchain/N42/common/avmtypes"
 	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
@@ -45,6 +46,31 @@ func apiXNewAPIForFixture(fx *apiXChainFixture) *API {
 		// unconditionally for the nonce default; an empty pool is enough.
 		txspool: &mockEngineTxPool{},
 	}
+}
+
+func TestDebugTraceTransactionNamedTracerRejected(t *testing.T) {
+	// internal/tracers/native (callTracer, prestateTracer) cannot be imported
+	// from internal/api tests: it pulls in internal/tracers, which imports
+	// internal/api itself (import cycle). debug_trace.go's own traceTx does
+	// not go through the registry at all — any non-nil config.Tracer value
+	// is rejected outright — so this covers that branch exactly as it
+	// behaves in production, independent of which tracers are registered.
+	fx := apiXGetChainFixture(t)
+	api := apiXNewAPIForFixture(fx)
+	debug := NewDebugAPI(api)
+
+	tracer := "callTracer"
+	_, err := debug.TraceTransaction(context.Background(), fx.CallTx.Hash(), &TraceConfig{Tracer: &tracer})
+	require.EqualError(t, err, "custom tracers not yet supported")
+}
+
+func TestDebugTraceTransactionNotFound(t *testing.T) {
+	fx := apiXGetChainFixture(t)
+	api := apiXNewAPIForFixture(fx)
+	debug := NewDebugAPI(api)
+
+	_, err := debug.TraceTransaction(context.Background(), types.Hash{0xde, 0xad}, nil)
+	require.Error(t, err)
 }
 
 // Every transaction of the fixture chain is traced on the state it ran on: the

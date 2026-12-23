@@ -160,20 +160,16 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 		return nil, errors.New("custom tracers not yet supported")
 	}
 
+	if _, err := requireUint256(blk.Number64(), "block number unavailable"); err != nil {
+		return nil, err
+	}
+
 	// Get state at the beginning of the block
-	blockNumber, err := requireUint256(blk.Number64(), "block number unavailable")
+	ibs, dbTx, err := debug.api.stateAfter(ctx, blk.ParentHash())
 	if err != nil {
 		return nil, err
 	}
-	blockNum := blockNumber.Uint64()
-	if blockNum > 0 {
-		blockNum--
-	}
-	ibs, release, err := debug.api.plainStateAt(ctx, blockNum)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
+	defer dbTx.Rollback()
 
 	// Get header as concrete type
 	header, ok := blk.Header().(*block.Header)
@@ -197,7 +193,7 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 		internal.NormalizeExecutionMessage(&msg, true, false)
 		vmConfig := vm.Config{}
 		txContext := internal.NewEVMTxContext(msg)
-		blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeader, debug.api.engine, debug.api.GetChainConfig())
+		blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeaderIn(dbTx), debug.api.engine, debug.api.GetChainConfig())
 		evm := vm.NewEVM(blockContext, txContext, ibs, debug.api.GetChainConfig(), vmConfig)
 
 		gp := new(common.GasPool).AddGas(header.GasLimit)
@@ -218,7 +214,7 @@ func (debug *DebugAPI) traceTx(ctx context.Context, tx *transaction.Transaction,
 
 	vmConfig := vm.Config{Tracer: tracer, NoBaseFee: true}
 	txContext := internal.NewEVMTxContext(msg)
-	blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeader, debug.api.engine, debug.api.GetChainConfig())
+	blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeaderIn(dbTx), debug.api.engine, debug.api.GetChainConfig())
 	evm := vm.NewEVM(blockContext, txContext, ibs, debug.api.GetChainConfig(), vmConfig)
 
 	// Set timeout
@@ -385,8 +381,7 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	if !ok {
 		return nil, errors.New("invalid header type")
 	}
-	headerNumber, err := requireUint256(header.Number64(), "header number unavailable")
-	if err != nil {
+	if _, err := requireUint256(header.Number64(), "header number unavailable"); err != nil {
 		return nil, err
 	}
 
@@ -412,11 +407,11 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	}
 
 	// Get state
-	ibs, release, err := debug.api.plainStateAt(ctx, headerNumber.Uint64())
+	ibs, dbTx, err := debug.api.stateAfter(ctx, blk.Hash())
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer dbTx.Rollback()
 
 	// Apply state overrides
 	if config != nil && config.StateOverrides != nil {
@@ -434,7 +429,7 @@ func (debug *DebugAPI) TraceCall(ctx context.Context, args TransactionArgs, bloc
 	// Set up EVM
 	vmConfig := vm.Config{Tracer: tracer, NoBaseFee: true}
 	txContext := internal.NewEVMTxContext(msg)
-	blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeader, debug.api.engine, debug.api.GetChainConfig())
+	blockContext := internal.NewCheckedEVMBlockContext(header, debug.api.ancestorHeaderIn(dbTx), debug.api.engine, debug.api.GetChainConfig())
 
 	// Apply block overrides
 	if config != nil && config.BlockOverrides != nil {
@@ -557,34 +552,30 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 		resultList transaction.AccessList
 	)
 
-	for i := 0; i < 10; i++ {
-		// Get fresh state for each iteration
-		ibs, release, err := s.api.plainStateAt(ctx, headerNumber.Uint64())
+	// run executes the call once on a fresh state.
+	run := func(tracer *logger.AccessListTracer) (result *internal.ExecutionResult, execError, err error) {
+		ibs, dbTx, err := s.api.stateAfter(ctx, blk.Hash())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-
-		// Create tracer with current access list
-		tracer := logger.NewAccessListTracer(prevAccessList, from, to, precompiles)
-
-		// Set up EVM with tracer
+		defer dbTx.Rollback()
 		vmConfig := vm.Config{
 			Debug:     true,
 			Tracer:    tracer,
 			NoBaseFee: true,
 		}
-		txContext := internal.NewEVMTxContext(msg)
-		blockContext := internal.NewCheckedEVMBlockContext(header, s.api.ancestorHeader, s.api.engine, s.api.GetChainConfig())
-		evm := vm.NewEVM(blockContext, txContext, ibs, chainConfig, vmConfig)
+		blockContext := internal.NewCheckedEVMBlockContext(header, s.api.ancestorHeaderIn(dbTx), s.api.engine, s.api.GetChainConfig())
+		evm := vm.NewEVM(blockContext, internal.NewEVMTxContext(msg), ibs, chainConfig, vmConfig)
+		result, execError = applyMessage(evm, msg, new(common.GasPool).AddGas(msg.Gas()), ibs)
+		return result, execError, stateReadError(ibs)
+	}
 
-		// Execute transaction
-		gp := new(common.GasPool).AddGas(header.GasLimit)
-		result, execError := applyMessage(evm, msg, gp, ibs)
-		if err := stateReadError(ibs); err != nil {
-			release()
+	for i := 0; i < 10; i++ {
+		tracer := logger.NewAccessListTracer(prevAccessList, from, to, precompiles)
+		result, execError, err := run(tracer)
+		if err != nil {
 			return nil, err
 		}
-		release()
 		if execError != nil {
 			return &AccessListResult{Error: execError.Error()}, nil
 		}

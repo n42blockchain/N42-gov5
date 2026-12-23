@@ -854,14 +854,8 @@ func (s *BlockChainAPI) SimulateV1(ctx context.Context, blocks []SimulateV1Block
 	// Each simulated block is the parent of the next, and none is stored.
 	parentHash := baseHeader.Hash()
 	simulated := make(map[types.Hash]*block.Header, len(blocks))
-	getHeader := func(hash types.Hash, number uint64) *block.Header {
-		if h := simulated[hash]; h != nil {
-			return h
-		}
-		return s.api.ancestorHeader(hash, number)
-	}
 	for blockIdx, simBlock := range blocks {
-		blockResult, simHeader, err := s.simulateBlock(ctx, simBlock, baseHeader, parentHash, getHeader, uint64(blockIdx))
+		blockResult, simHeader, err := s.simulateBlock(ctx, simBlock, baseHeader, parentHash, simulated, uint64(blockIdx))
 		if err != nil {
 			return nil, err
 		}
@@ -874,7 +868,7 @@ func (s *BlockChainAPI) SimulateV1(ctx context.Context, blocks []SimulateV1Block
 }
 
 // simulateBlock simulates a single block with calls
-func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1BlockStateCalls, baseHeader *block.Header, parentHash types.Hash, getHeader func(types.Hash, uint64) *block.Header, blockOffset uint64) (*SimulateV1BlockResult, *block.Header, error) {
+func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1BlockStateCalls, baseHeader *block.Header, parentHash types.Hash, simulated map[types.Hash]*block.Header, blockOffset uint64) (*SimulateV1BlockResult, *block.Header, error) {
 	// Set up block parameters
 	blockNumber := uint256ToUint64OrZero(baseHeader.Number64()) + blockOffset + 1
 	blockTime := baseHeader.Time + (blockOffset+1)*12 // Assume 12s block time
@@ -922,11 +916,34 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	}
 
 	// Get state
-	ibs, release, err := s.api.plainStateAt(ctx, uint256ToUint64OrZero(baseHeader.Number64()))
+	// The defaults come first: the fee oracle and the pool read the database
+	// themselves, which nothing may do while the state's transaction is held.
+	type preparedCall struct {
+		args     TransactionArgs
+		allGas   bool // no gas limit given
+		argError error
+	}
+	calls := make([]preparedCall, len(simBlock.Calls))
+	for i, args := range simBlock.Calls {
+		c := preparedCall{args: args, allGas: args.Gas == nil}
+		if c.allGas {
+			c.args.Gas = new(hexutil.Uint64) // simulateCall sets it; no estimate
+		}
+		c.argError = c.args.setDefaults(ctx, s.api)
+		calls[i] = c
+	}
+	ibs, dbTx, err := s.api.stateAfter(ctx, baseHeader.Hash())
 	if err != nil {
 		return nil, nil, err
 	}
-	defer release()
+	defer dbTx.Rollback()
+	stored := s.api.ancestorHeaderIn(dbTx)
+	getHeader := func(hash types.Hash, number uint64) *block.Header {
+		if h := simulated[hash]; h != nil {
+			return h
+		}
+		return stored(hash, number)
+	}
 
 	// Apply state overrides
 	if simBlock.StateOverrides != nil {
@@ -940,8 +957,18 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	totalGasUsed := uint64(0)
 	gp := new(common.GasPool).AddGas(gasLimit)
 
-	for _, call := range simBlock.Calls {
-		callResult := s.simulateCall(ctx, call, simHeader, getHeader, ibs, gp)
+	for _, call := range calls {
+		if call.argError != nil {
+			callResults = append(callResults, SimulateV1CallResult{Error: &SimulateError{Code: -32000, Message: call.argError.Error()}})
+			continue
+		}
+		// A call without a gas limit has the block's REMAINING gas (gp drains
+		// across the calls), not an estimate, as the simulate spec executes calls
+		// as given. ToMessage still caps at RPCGasCap. Mirrors reth #24387.
+		if call.allGas {
+			*call.args.Gas = hexutil.Uint64(gp.Gas())
+		}
+		callResult := s.simulateCall(ctx, call.args, simHeader, getHeader, ibs, gp)
 		if err := stateReadError(ibs); err != nil {
 			return nil, nil, err
 		}
@@ -962,29 +989,8 @@ func (s *BlockChainAPI) simulateBlock(ctx context.Context, simBlock SimulateV1Bl
 	}, simHeader, nil
 }
 
-// simulateCall simulates a single call
+// simulateCall simulates a single call whose defaults are set.
 func (s *BlockChainAPI) simulateCall(ctx context.Context, args TransactionArgs, header *block.Header, getHeader func(types.Hash, uint64) *block.Header, ibs *state.IntraBlockState, gp *common.GasPool) SimulateV1CallResult {
-	// eth_simulateV1: a call without an explicit gas limit defaults to the
-	// block's REMAINING gas (gp drains across the block's calls). Pin it here so
-	// setDefaults does not fall back to DoEstimateGas — running a binary-search
-	// gas estimation per call is expensive (an extra EVM loop each) and deviates
-	// from the simulate spec, which executes calls as given. ToMessage still caps
-	// at RPCGasCap below. Mirrors reth #24387.
-	if args.Gas == nil {
-		remaining := hexutil.Uint64(gp.Gas())
-		args.Gas = &remaining
-	}
-	// Set defaults
-	if err := args.setDefaults(ctx, s.api); err != nil {
-		return SimulateV1CallResult{
-			Status: hexutil.Uint64(0),
-			Error: &SimulateError{
-				Code:    -32000,
-				Message: err.Error(),
-			},
-		}
-	}
-
 	// Create message
 	msg, err := args.ToMessage(s.api.RPCGasCap(), headerBaseFeeBig(header))
 	if err != nil {

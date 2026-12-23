@@ -838,21 +838,26 @@ func applyMessage(evm *vm2.EVM, msg internal.Message, gp *common.GasPool, ibs ev
 	return result, err
 }
 
-// plainStateAt opens the state after block blockNum. It reads through a
-// transaction of its own, which release ends.
-func (n *API) plainStateAt(ctx context.Context, blockNum uint64) (ibs *state.IntraBlockState, release func(), err error) {
-	if err := rawdb.CheckHistoricalState(blockNum); err != nil {
-		return nil, nil, err
-	}
+// stateAfter opens the state after the block with that hash, under the same
+// rules as State, and the transaction it reads through. The caller rolls tx
+// back when it is done, and reads everything else through tx as well
+// (ancestorHeaderIn): read transactions are limited, and one that waits for a
+// second can block the node.
+func (n *API) stateAfter(ctx context.Context, hash types.Hash) (*state.IntraBlockState, kv.Tx, error) {
 	tx, err := n.db.BeginRo(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := historyGapRefusal(tx, blockNum); err != nil {
-		tx.Rollback()
-		return nil, nil, err
+	at := jsonrpc.BlockNumberOrHashWithHash(hash, false)
+	if ibs, ok := n.State(tx, at).(*state.IntraBlockState); ok && ibs != nil {
+		return ibs, tx, nil
 	}
-	return state.New(state.NewPlainState(tx, blockNum+1)), tx.Rollback, nil
+	err = n.StateUnavailableError(tx, at)
+	tx.Rollback()
+	if err == nil {
+		err = fmt.Errorf("state after block %x is not available", hash)
+	}
+	return nil, nil, err
 }
 
 // GetBalance returns the amount of wei for the given address at the given block.

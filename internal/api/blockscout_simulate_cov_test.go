@@ -11,6 +11,7 @@ import (
 	"github.com/holiman/uint256"
 
 	avmcommon "github.com/n42blockchain/N42/common/avmutil"
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
 	internalcore "github.com/n42blockchain/N42/internal"
@@ -67,20 +68,20 @@ func apiTNewSimulateAPI(t *testing.T) (*BlockChainAPI, *TransactionAPI) {
 		},
 	}
 
-	err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		_, _, werr := genesis.Write(tx)
+	var stored *block.Block // the chain's head is the block in the store
+	err := db.Update(context.Background(), func(tx kv.RwTx) (werr error) {
+		stored, _, werr = genesis.Write(tx)
 		return werr
 	})
 	if err != nil {
 		t.Fatalf("write genesis: %v", err)
 	}
 
-	stubBlock := makeTestBlock(types.Hash{}, 0, 1)
 	a := &API{
 		db:          db,
 		engine:      &apiTestEngine{},
 		chainConfig: cfg,
-		bc:          newPreciseChainStub(cfg, db, stubBlock),
+		bc:          newPreciseChainStub(cfg, db, stored),
 	}
 	return NewBlockChainAPI(a), NewTransactionAPI(a, new(AddrLocker))
 }
