@@ -2,6 +2,7 @@ package qmdb
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -13,6 +14,8 @@ import (
 // The CP1 FMT_03 (N42QMDB\x03) vectors published by n42-rs. Keys and values
 // follow the generator the files themselves show: key(i) = BE64(i) || 0xcd*24,
 // value(gen, i) = [gen, i mod 251] (gen 1 first write, 2 rewrite).
+
+const cp1VectorsSHA256 = "e4b6f801601cca486fe5ff077714d6ea13899e2d9980eadb724eb442b9d8fc3b"
 
 type cp1Vector struct {
 	File        string `json:"file"`
@@ -43,6 +46,9 @@ func cp1Vectors(t *testing.T) []cp1Vector {
 	raw, err := os.ReadFile("testdata/cp1/cp1_fmt03_vectors.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != cp1VectorsSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, cp1VectorsSHA256)
 	}
 	var doc struct {
 		Vectors []cp1Vector `json:"vectors"`

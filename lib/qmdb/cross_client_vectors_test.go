@@ -4,12 +4,15 @@
 package qmdb
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"testing"
 )
+
+const crossClientSHA256 = "74b1c578c230747fb59896e382aa4f3ee9e4eb45976d36a4fa26fb78bbf74158"
 
 type crossClientQMDBVector struct {
 	Version  string `json:"version"`
@@ -54,6 +57,9 @@ func TestCrossClientQMDBV1Vectors(t *testing.T) {
 	encoded, err := os.ReadFile("testdata/cross_client_v1.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(encoded); hex.EncodeToString(sum[:]) != crossClientSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, crossClientSHA256)
 	}
 	var vector crossClientQMDBVector
 	if err := json.Unmarshal(encoded, &vector); err != nil {
@@ -116,6 +122,9 @@ func TestCrossClientPortableV1Fixture(t *testing.T) {
 	encodedVector, err := os.ReadFile("testdata/cross_client_v1.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(encodedVector); hex.EncodeToString(sum[:]) != crossClientSHA256 {
+		t.Fatalf("vector file sha256 %x, want %s", sum, crossClientSHA256)
 	}
 	var vector crossClientQMDBVector
 	if err := json.Unmarshal(encodedVector, &vector); err != nil {
