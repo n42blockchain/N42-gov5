@@ -6,6 +6,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal"
@@ -88,6 +89,9 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
 					s.setBadBlock(ctx, blocks[n].Hash())
 				}
+				if n < len(blocks) {
+					err = noteWrongCopy(blocks[n], err)
+				}
 				return blocks, total, err
 			}
 		}
@@ -115,10 +119,33 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 			if errors.Is(err, consensus.ErrExecutionInvalid) {
 				s.setBadBlock(ctx, blocks[i].Hash())
 			}
-			return blocks, total, err
+			return blocks, total, noteWrongCopy(blocks[i], err)
 		}
 	}
 	return blocks, total, nil
+}
+
+// wrongCopy is the error of an import that ended at a copy with a wrong body. It
+// keeps the copy, since a range may begin with blocks held from another peer.
+type wrongCopy struct {
+	error
+	blk block.IBlock
+}
+
+func (w *wrongCopy) Unwrap() error { return w.error }
+
+func noteWrongCopy(blk block.IBlock, err error) error {
+	if errors.Is(err, internal.ErrWrongBody) {
+		return &wrongCopy{err, blk}
+	}
+	return err
+}
+
+// sentWrongCopy reports whether err is about a wrong copy among the blocks that
+// a peer sent.
+func sentWrongCopy[B block.IBlock](err error, sent []B) bool {
+	var w *wrongCopy
+	return errors.As(err, &w) && slices.ContainsFunc(sent, func(b B) bool { return block.IBlock(b) == w.blk })
 }
 
 // headerPrewarmer is implemented by a chain whose consensus engine can run

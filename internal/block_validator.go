@@ -68,14 +68,23 @@ func (v *BlockValidator) ValidateBody(b block.IBlock) error {
 		return err
 	}
 
-	// Check whether the block's known, and if not, that it's linkable
-	if v.bc.HasBlockAndState(b.Hash(), blockNumber.Uint64()) {
+	// Check whether the block's known, and if not, that it's linkable. On
+	// profile 1 the body comes first: a known block may be executed again, and
+	// from this copy. Genesis carries no rewards and is never executed.
+	blockNum := blockNumber.Uint64()
+	bodyFirst := v.config.IsProfile1() && blockNum > 0
+	if bodyFirst {
+		if err := v.validateBodyTxs(b, blockNum); err != nil {
+			return err
+		}
+	}
+	if v.bc.HasBlockAndState(b.Hash(), blockNum) {
 		return ErrKnownBlock
 	}
-
-	blockNum := blockNumber.Uint64()
-	if err := v.validateBodyTxs(b, blockNum); err != nil {
-		return err
+	if !bodyFirst {
+		if err := v.validateBodyTxs(b, blockNum); err != nil {
+			return err
+		}
 	}
 	if blockNum == 0 {
 		return nil
@@ -122,10 +131,10 @@ func (v *BlockValidator) validateBodySignatures(b block.IBlock, blockNum uint64)
 	// commits to neither); the vote check's binding stage applies the same
 	// rules.
 	if err := checkProfile1BodyVerifiers(v.config, b); err != nil {
-		return fmt.Errorf("block %d: %w", blockNum, err)
+		return fmt.Errorf("%w: block %d: %w", ErrWrongBody, blockNum, err)
 	}
 	if err := checkProfile1BodyZkProof(v.config, b); err != nil {
-		return fmt.Errorf("block %d: %w", blockNum, err)
+		return fmt.Errorf("%w: block %d: %w", ErrWrongBody, blockNum, err)
 	}
 	// Check Signature valid
 	vfs := b.Body().Verifier()
@@ -154,17 +163,21 @@ func (v *BlockValidator) validateBodySignatures(b block.IBlock, blockNum uint64)
 	return nil
 }
 
+// ErrWrongBody: the body is not the one the header commits to. The block of that
+// hash may be good; this copy of it is not.
+var ErrWrongBody = errors.New("body does not belong to the header")
+
 func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error {
 	txHash := block.TxRootAt(b.Transactions(), b.Time())
 	if txHash != b.TxHash() {
-		return fmt.Errorf("transaction root hash mismatch: have %x, want %x", txHash, b.TxHash())
+		return fmt.Errorf("%w: transaction root hash mismatch: have %x, want %x", ErrWrongBody, txHash, b.TxHash())
 	}
 	if v.config.IsProfile1() {
 		// Checked again after the execution (checkProfile1Rewards), where a
 		// failure is one of the block. This one is of the copy.
 		if hdr, ok := b.Header().(*block.Header); ok {
 			if err := bindRewardsBody(v.config, hdr, b); err != nil {
-				return fmt.Errorf("block %d: %w", blockNum, err)
+				return fmt.Errorf("%w: block %d: %w", ErrWrongBody, blockNum, err)
 			}
 		}
 		// Standard Profile 1: a block carrying a type outside 0, 1, 2, 4

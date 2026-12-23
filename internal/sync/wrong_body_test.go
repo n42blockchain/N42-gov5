@@ -225,3 +225,40 @@ func TestWrongBodySettlesNoVerdict(t *testing.T) {
 		})
 	}
 }
+
+// Without a gate a copy that does not fit is dropped just the same.
+func TestWrongBodyWithoutAGate(t *testing.T) {
+	for _, name := range []string{"push", "gossip"} {
+		x := newBoundNet(t)
+		x.s.unnamed.Store(nil)
+		b := family(1)[0]
+		x.view(10, b)
+		roads[name](x, wrongBody(t, b))
+		if x.wrongOnes() != 0 {
+			t.Errorf("%s: the wrong copy got to the chain", name)
+		}
+		roads[name](x, b)
+		if !x.has(b) {
+			t.Errorf("%s: the true copy was not taken", name)
+		}
+	}
+}
+
+// The notice of a block that ran from the queue settles a verdict only by a
+// body that fits.
+func TestWrongBodyFromTheQueueSettlesNoVerdict(t *testing.T) {
+	x := newBoundNet(t)
+	b := family(1)[0]
+	x.view(10, b)
+	x.c.mu.Lock()
+	x.c.storeLocked(b)
+	x.c.mu.Unlock()
+	x.s.onFutureInserted(wrongBody(t, b))
+	if _, known := x.s.p1Verdicts.get(b.Hash()); known {
+		t.Fatal("the wrong copy settled the verdict")
+	}
+	x.s.onFutureInserted(b)
+	if passed, known := x.s.p1Verdicts.get(b.Hash()); !known || !passed {
+		t.Fatal("the true copy was not checked")
+	}
+}

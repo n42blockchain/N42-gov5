@@ -2312,6 +2312,12 @@ func (bc *BlockChain) AddFutureBlock(blk block.IBlock) error {
 	if err != nil {
 		return err
 	}
+	if bc.chainConfig.IsProfile1() {
+		// The queue holds one body per hash.
+		if err := bc.CheckBlockBody(concreteBlock); err != nil {
+			return fmt.Errorf("%w: block %d: %w", ErrWrongBody, blockNumber.Uint64(), err)
+		}
+	}
 	log.Info("add future block", "hash", blk.Hash(), "number", blockNumber.Uint64(), "stateRoot", blk.StateRoot(), "txs", len(blk.Body().Transactions()))
 	bc.futureBlocks.Add(blk.Hash(), concreteBlock)
 	bc.noteStrayHeaders(blk)
@@ -2520,8 +2526,14 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		return it.index, err
 
 	case err != nil && !errors.Is(err, ErrKnownBlock):
-		bc.futureBlocks.Remove(blk.Hash())
+		if q, ok := bc.futureBlocks.Get(blk.Hash()); ok && block.IBlock(q) == blk {
+			bc.futureBlocks.Remove(blk.Hash()) // this copy, not another one of the hash
+		}
 		stats.ignored += len(it.chain)
+		if errors.Is(err, ErrWrongBody) {
+			log.Warn("Import stopped at a copy of a block with a wrong body", "number", blk.Number64(), "hash", blk.Hash(), "err", err)
+			return it.index, err // no fault of the block
+		}
 		bc.reportBlock(blk, nil, err)
 		return it.index, err
 	}

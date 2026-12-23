@@ -37,6 +37,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/utils"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/log"
@@ -564,6 +565,19 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 	}
 	r.mu.Unlock()
 	if err == nil {
+		return ""
+	}
+	if errors.Is(err, internal.ErrWrongBody) {
+		// Not executed. The heights are asked for again, of another peer if this
+		// one sent the copy.
+		own := sentWrongCopy(err, blocks)
+		log.Warn("sync pipeline: import stopped at a wrong copy of a block", "peer", shortPeer(pid), "sentByPeer", own, "err", err)
+		if own {
+			r.s.noteCatchUpInvalid(pid)
+			r.mu.Lock()
+			r.dropSegLocked(seg, pid)
+			r.mu.Unlock()
+		}
 		return ""
 	}
 	if errors.Is(err, consensus.ErrExecutionInvalid) {

@@ -698,7 +698,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 				strings.Contains(ierr.Error(), "unknown ancestor") {
 				sawUnknownAncestor = true
 			}
-			if errors.Is(ierr, consensus.ErrExecutionInvalid) {
+			if errors.Is(ierr, consensus.ErrExecutionInvalid) || sentWrongCopy(ierr, fetched) {
 				s.noteCatchUpInvalid(pid)
 			}
 			log.Warn("hotstuff catch-up: insert failed", "err", ierr, "authorized", authorized,

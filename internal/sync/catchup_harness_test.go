@@ -17,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	comtypes "github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/utils"
+	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -167,6 +168,9 @@ func (c *harnessChain) insert(blocks []block.IBlock, authorized bool) (int, erro
 		}
 		if b.Hash() == c.refuse {
 			return i, fmt.Errorf("does not execute")
+		}
+		if body := b.Body(); body != nil && len(body.Reward()) > 0 { // no header here commits to rewards
+			return i, internal.ErrWrongBody
 		}
 		if b.ParentHash() == c.head.Hash() {
 			c.known[b.Hash()] = b
