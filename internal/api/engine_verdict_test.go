@@ -214,6 +214,14 @@ func TestNewPayloadFailedCodeAndHeadReads(t *testing.T) {
 			db.fail = nil
 			n.requireValid(t, b2)
 		})
+		t.Run(name+"/code on genesis", func(t *testing.T) { // no staged parent: read from the tables
+			first := newBranchNode(t, cfg, alloc, ethEL).build(t, other.genesis, 10, 1, map[types.Address][]*transaction.Transaction{from: {sign(0, contract)}})
+			n := newBranchNode(t, cfg, alloc, ethEL)
+			db := brokenNode(n, cfg, ethEL, failGet(modules.Code))
+			n.requireNoVerdict(t, first, errLocal)
+			db.fail = nil
+			n.requireValid(t, first)
+		})
 		for _, table := range []string{modules.HeadBlockKey, modules.HeaderNumber} {
 			t.Run(name+"/sibling/"+table, func(t *testing.T) {
 				n := newBranchNode(t, cfg, alloc, ethEL)
@@ -287,4 +295,67 @@ func TestForkchoicePersistRetriesAfterLocalError(t *testing.T) {
 			require.Equal(t, PayloadStatusValid, status)
 		})
 	}
+}
+
+// keyDB is a database whose write transactions fail to read one account.
+type keyDB struct {
+	kv.RwDB
+	fail *types.Address
+}
+
+func (d *keyDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	tx, err := d.RwDB.BeginRw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &keyTx{tx, d}, nil
+}
+
+type keyTx struct {
+	kv.RwTx
+	db *keyDB
+}
+
+func (tx *keyTx) GetOne(table string, key []byte) ([]byte, error) {
+	if a := tx.db.fail; a != nil && table == modules.Account && types.BytesToAddress(key) == *a {
+		return nil, errors.New("input/output error")
+	}
+	return tx.RwTx.GetOne(table, key)
+}
+
+// The account of a withdrawal is read first when the root is computed. If that
+// read fails while forkchoice persists the block, a wrong root is sealed into
+// the header before the error comes out; it must not be that of the staged
+// block, or no later forkchoice could persist it.
+func TestForkchoicePersistFailedReadLeavesTheStagedBlock(t *testing.T) {
+	cfg, alloc, _, _ := verdictSetup(t)
+	cfg.ShanghaiBlock = big.NewInt(0)
+	to, ctx := types.Address{0x99, 1}, context.Background()
+	alloc[to] = conf.GenesisAccount{Balance: "0x64"}
+	other := newBranchNode(t, cfg, alloc, true)
+	built, err := other.engine.ForkchoiceUpdatedV2(ctx, &ForkchoiceStateV1{HeadBlockHash: other.genesis}, &PayloadAttributesV2{
+		PayloadAttributesV1: PayloadAttributesV1{Timestamp: 10, PrevRandao: types.Hash{1}, SuggestedFeeRecipient: types.Address{0xfe}},
+		Withdrawals:         []*Withdrawal{{Index: 1, ValidatorIndex: 1, Address: to, Amount: 5}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, built.PayloadID)
+	got, err := other.engine.GetPayloadV2(ctx, *built.PayloadID)
+	require.NoError(t, err)
+	p := got.ExecutionPayload
+
+	n := newBranchNode(t, cfg, alloc, true)
+	db := &keyDB{RwDB: n.db}
+	n.engine.SetStateAdapter(NewEngineStateAdapter(db, nil, cfg, &apiTestEngine{}))
+	status, err := n.engine.NewPayloadV2(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, status.Status)
+	db.fail = &to
+	r, err := n.engine.ForkchoiceUpdatedV2(ctx, &ForkchoiceStateV1{HeadBlockHash: p.BlockHash}, nil)
+	if err == nil {
+		require.NotContains(t, []string{PayloadStatusValid, PayloadStatusInvalid}, r.PayloadStatus.Status)
+	}
+	db.fail = nil
+	r, err = n.engine.ForkchoiceUpdatedV2(ctx, &ForkchoiceStateV1{HeadBlockHash: p.BlockHash}, nil)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, r.PayloadStatus.Status)
 }

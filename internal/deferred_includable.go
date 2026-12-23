@@ -18,6 +18,7 @@ import (
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
@@ -130,7 +131,7 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 		return true, true, fmt.Errorf("%w: parent %x of block %d not stored", ErrDeferredResultUnknown, hdr.ParentHash[:8], number)
 	}
 	if err := checkDeferredHeader(bc.chainConfig, tx, hdr, parent); err != nil {
-		retry := errors.Is(err, ErrDeferredResultUnknown)
+		retry := errors.Is(err, ErrDeferredResultUnknown) || consensus.IsInternalError(err)
 		if profile1 && !retry {
 			err = profile1DeferredRefusal("deferred_result", err)
 		}
@@ -171,6 +172,9 @@ func (bc *BlockChain) CheckDeferredBlock(blk block.IBlock) (checked, retry bool,
 		}
 	}
 	if err := bc.checkSenderStates(number, plan); err != nil {
+		if consensus.IsInternalError(err) {
+			return true, true, err
+		}
 		if profile1 {
 			err = profile1DeferredRefusal("includability", err)
 		}
@@ -451,7 +455,8 @@ func (bc *BlockChain) checkSenderStates(number uint64, plan []*deferredSender) e
 }
 
 // checkSenderStatesWith is checkSenderStates reading the senders through
-// parent when it is set (a reader safe for concurrent use).
+// parent when it is set (a reader safe for concurrent use). A read that failed
+// here is consensus.ErrInternal: it says nothing about the block.
 func (bc *BlockChain) checkSenderStatesWith(number uint64, plan []*deferredSender, parent state.StateReader) error {
 	if len(plan) == 0 {
 		return nil
@@ -478,7 +483,7 @@ func (bc *BlockChain) checkSenderStatesWith(number uint64, plan []*deferredSende
 			defer wg.Done()
 			rtx, err := bc.ChainDB.BeginRo(context.Background())
 			if err != nil {
-				errs[w] = err
+				errs[w] = fmt.Errorf("%w: open a read transaction: %w", consensus.ErrInternal, err)
 				return
 			}
 			defer rtx.Rollback()
@@ -529,8 +534,11 @@ func checkDeferredSender(number uint64, st *deferredSender, reader state.StateRe
 // post-state and refuses a sender with code (EIP-3607).
 func deferredSenderAccount(number uint64, from types.Address, reader state.StateReader) (uint64, *uint256.Int, error) {
 	acc, err := reader.ReadAccountData(from)
+	if errors.Is(err, errNotInChangeset) {
+		return 0, nil, err // about the block, not about this node
+	}
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, fmt.Errorf("%w: read sender %x: %w", consensus.ErrInternal, from[:4], err)
 	}
 	var nonce uint64
 	balance := new(uint256.Int)
@@ -642,6 +650,9 @@ func (bc *BlockChain) checkAppliedBlock(hdr *block.Header, blk block.IBlock) (ch
 			fmt.Errorf("%w: no changeset kept for block %d", ErrAppliedBlockUnchecked, number))
 	}
 	if err := bc.checkSenderStatesWith(number, plan, parent); err != nil {
+		if consensus.IsInternalError(err) {
+			return true, true, err
+		}
 		return refuse(err)
 	}
 	return true, false, nil
@@ -662,6 +673,10 @@ func appliedBlockUnchecked(reason string, number uint64, blk block.IBlock, err e
 	return false, false, err
 }
 
+// errNotInChangeset: an applied block did not change the account of one of its
+// senders, which every valid block does.
+var errNotInChangeset = errors.New("not in the block's changeset")
+
 // preBlockReader serves the accounts as they were before a block, read from
 // the block's changeset; safe for concurrent use. Only ReadAccountData is
 // served.
@@ -674,7 +689,7 @@ type preBlockReader struct {
 func (r *preBlockReader) ReadAccountData(addr types.Address) (*account.StateAccount, error) {
 	acc, ok := r.accounts[addr]
 	if !ok {
-		return nil, fmt.Errorf("deferred execution: block %d sender %x is not in the block's changeset", r.number, addr[:4])
+		return nil, fmt.Errorf("deferred execution: block %d sender %x: %w", r.number, addr[:4], errNotInChangeset)
 	}
 	return acc, nil
 }

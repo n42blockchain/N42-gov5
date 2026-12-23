@@ -153,3 +153,30 @@ func TestParallelWorkerReadErrorIsNotTheBlocksFault(t *testing.T) {
 		}
 	}
 }
+
+// The vote check on a failed read: no verdict, checked again later.
+func TestDeferredCheckReadErrorIsRetried(t *testing.T) {
+	f, sender := newP1SourceChain(t)
+	parent := f.genesis.Header().(*block.Header)
+	carried := rawdb.ExecutedResult{Root: parent.Root, ReceiptHash: parent.ReceiptHash, Bloom: parent.Bloom, GasUsed: parent.GasUsed, RequestsHash: *parent.RequestsHash}
+	b1 := f.b.child(parent, carried, []*transaction.Transaction{f.b.sign(&sender, 1, nil)})
+	b2 := f.b.child(b1.Header().(*block.Header), f.src.insert(t, b1), []*transaction.Transaction{f.b.sign(&sender, 1, nil)})
+	bc := f.src.bc
+	good := bc.ChainDB
+	defer func() { bc.ChainDB = good }()
+	for _, table := range []string{"", modules.ExecutedResult, modules.Account} {
+		bc.ChainDB = &brokenDB{good, table}
+		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || !retry || !consensus.IsInternalError(err) || errors.Is(err, ErrProfile1DeferredCheck) {
+			t.Errorf("failed read %q: checked %v, retry %v, %v", table, checked, retry, err)
+		}
+		bc.ChainDB = good
+		if checked, retry, err := bc.CheckDeferredBlock(b2); !checked || retry || err != nil {
+			t.Errorf("after the failed read %q: checked %v, retry %v, %v", table, checked, retry, err)
+		}
+	}
+	// A sender that the applied block did not change is a fault of the block.
+	_, _, err := deferredSenderAccount(1, types.Address{1}, &preBlockReader{number: 1})
+	if !errors.Is(err, errNotInChangeset) || consensus.IsInternalError(err) {
+		t.Errorf("sender not in the changeset: %v", err)
+	}
+}
