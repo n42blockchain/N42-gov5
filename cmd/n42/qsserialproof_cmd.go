@@ -58,7 +58,7 @@ var qsSerialProofCommand = &cli.Command{
 		&cli.Uint64Flag{Name: "proof.to", Value: 0, Usage: "last block (0 = source head)"},
 		&cli.StringFlag{Name: "proof.corpus", Usage: "txflood corpus dir (corpus-*.bin) that holds the leg's frames; needed when the source blocks are frame blocks (bodies are hash lists, the frame store was pruned)"},
 		&cli.BoolFlag{Name: "proof.rows", Value: true, Usage: "also compare AccountChangeSet/StorageChangeSet rows per block"},
-		&cli.StringFlag{Name: "proof.inject", Usage: "negative control kind:block, kind in root|receipts|gas|bloom|srcexec|row"},
+		&cli.StringFlag{Name: "proof.inject", Usage: "negative control kind:block, kind in root|receipts|gas|bloom|srcexec|row|page (page deletes a row of a throwaway source)"},
 		&cli.IntFlag{Name: "proof.log-every", Value: 100, Usage: "progress line every N blocks"},
 		&cli.IntFlag{Name: "pprof.maxcpu", Value: 0, Usage: "GOMAXPROCS (0 = all)", Destination: &DefaultConfig.PprofCfg.MaxCpu},
 	},
@@ -72,6 +72,11 @@ func qsSerialProof(cliCtx *cli.Context) error {
 	}
 	ctx := cliCtx.Context
 	srcDir := cliCtx.String("proof.source")
+	if inject.kind == "page" {
+		if err := removeSourcePage(ctx, srcDir, inject.n); err != nil {
+			return err
+		}
+	}
 	src, err := mdbx.NewMDBX(log2.New()).Path(srcDir + "/chaindata").Label(kv.ChainDB).
 		PageSize(4096).MapSize(4 * datasize.TB).Readonly().Accede().Open(ctx)
 	if err != nil {
@@ -316,6 +321,10 @@ func qsSerialProof(cliCtx *cli.Context) error {
 		if rowsOn {
 			if inject.kind == "row" && inject.n == n && len(srcAcc) > 0 {
 				srcAcc = srcAcc[1:]
+			}
+			if runErr = missingRows(n, srcAcc, myAcc); runErr != nil {
+				mism++
+				break
 			}
 			if d := diffRows(fmt.Sprintf("block %d AccountChangeSet", n), srcAcc, myAcc); d != "" {
 				runErr = fail(n, d)

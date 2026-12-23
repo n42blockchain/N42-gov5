@@ -5,9 +5,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 
+	"github.com/c2h5oh/datasize"
+
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
+	log2 "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -125,7 +134,7 @@ func parseSerialProofInject(s string) (serialProofInject, error) {
 		return serialProofInject{}, fmt.Errorf("inject %q: %w", s, err)
 	}
 	switch kind {
-	case "root", "receipts", "gas", "bloom", "srcexec", "row":
+	case "root", "receipts", "gas", "bloom", "srcexec", "row", "page":
 	default:
 		return serialProofInject{}, fmt.Errorf("inject kind %q unknown", kind)
 	}
@@ -154,6 +163,51 @@ func (j serialProofInject) applyResult(field string, n uint64, r rawdb.ExecutedR
 
 // proofComplete reports a check that ran on fewer blocks than it announces.
 // A check that finds nothing to compare must not look like one that passed.
+// throwawayMark is the file that lets page:N delete a row of the source.
+const throwawayMark = "THROWAWAY-COPY"
+
+// removeSourcePage is the control page:N: it really deletes the first page of
+// packed account changes of block n from the source, which must be a copy
+// that carries throwawayMark.
+func removeSourcePage(ctx context.Context, srcDir string, n uint64) error {
+	if _, err := os.Stat(filepath.Join(srcDir, throwawayMark)); err != nil {
+		return fmt.Errorf("page:%d deletes a row of the source: create %s in %s if it is a throwaway copy", n, throwawayMark, srcDir)
+	}
+	db, err := mdbx.NewMDBX(log2.New()).Path(filepath.Join(srcDir, "chaindata")).Label(kv.ChainDB).
+		PageSize(4096).MapSize(4 * datasize.TB).Accede().Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return db.Update(ctx, func(tx kv.RwTx) error { return deletePage(tx, n) })
+}
+
+func deletePage(tx kv.RwTx, n uint64) error {
+	c, err := tx.RwCursor(modules.AccountChangePacks)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	bn := modules.EncodeBlockNumber(n)
+	k, _, err := c.Seek(bn)
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(k, bn) {
+		return fmt.Errorf("the source has no page of account changes for block %d", n)
+	}
+	return c.DeleteCurrent()
+}
+
+// missingRows tells that the source holds fewer account changes of a block
+// than its execution makes: rows are gone, whatever the others say.
+func missingRows(n uint64, src, mine []string) error {
+	if len(src) < len(mine) {
+		return fmt.Errorf("INCOMPLETE: the source holds %d of the %d account changes of block %d", len(src), len(mine), n)
+	}
+	return nil
+}
+
 func proofComplete(blocks, headerTargets, headers, results, rows uint64, rowsOn bool) error {
 	switch {
 	case blocks == 0:
