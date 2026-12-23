@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/roaring64"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
@@ -341,6 +343,23 @@ func cupDump(t *testing.T, db kv.RwDB) map[string][]string {
 	return out
 }
 
+// sameHistoryRow reports whether two history index rows ("key=value" in hex)
+// have the same key and the same block numbers. The writer of one block and the
+// backfill can encode one bitmap as an array and as runs.
+func sameHistoryRow(t *testing.T, a, b string) bool {
+	t.Helper()
+	ka, va, _ := strings.Cut(a, "=")
+	kb, vb, _ := strings.Cut(b, "=")
+	decode := func(v string) *roaring64.Bitmap {
+		m := roaring64.New()
+		if _, err := m.FromUnsafeBytes(types.Hex2Bytes(v)); err != nil {
+			t.Fatalf("history row %s: %v", a, err)
+		}
+		return m
+	}
+	return ka == kb && decode(va).Equals(decode(vb))
+}
+
 func cupRequireSameTables(t *testing.T, want, got map[string][]string) {
 	t.Helper()
 	tables := make([]string, 0, len(want))
@@ -360,6 +379,9 @@ func cupRequireSameTables(t *testing.T, want, got map[string][]string) {
 		}
 		for i := range w {
 			if w[i] != g[i] {
+				if (table == modules.AccountsHistory || table == modules.StorageHistory) && sameHistoryRow(t, w[i], g[i]) {
+					continue
+				}
 				t.Fatalf("table %s row %d differs:\n serial    %s\n pipelined %s", table, i, w[i], g[i])
 			}
 		}
