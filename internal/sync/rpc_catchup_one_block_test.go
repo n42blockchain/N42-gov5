@@ -131,3 +131,70 @@ func TestCatchUpOwnHeadAnswerIsNoFailure(t *testing.T) {
 		t.Fatalf("%d requests, %d failures, back-off %v", p.askedCount(), st.failures, st.until)
 	}
 }
+
+// The smaller ranges tried after a refusal are not booked as further failures,
+// and a peer that shows it stands at our head causes no smaller ranges.
+func TestCatchUpRefusedRoundIsOneFailure(t *testing.T) {
+	all := anchorChain(140, allVerified)
+	net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+	net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+	a := net.addPeer(136, harnessHonest, all[:101]...)
+	b := net.addPeer(136, harnessRefuse, all[:137]...)
+	net.svc.enqueueCatchUp(136)
+	if st := net.svc.catchUpBook.snapshot(b.id); st.failures != 1 || b.askedCount() < 4 {
+		t.Fatalf("%d failures after %d refused requests of one round", st.failures, b.askedCount())
+	}
+
+	net, _ = newAnchorNet(t, syncanchor.Enforce, all[:101])
+	net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+	a = net.addPeer(136, harnessHonest, all[:101]...)
+	refuseAbove(net, a, 100, 0)
+	net.svc.enqueueCatchUp(136)
+	if n := a.askedCount(); n != 2 {
+		t.Fatalf("%d requests to a peer at our head, want 2", n)
+	}
+}
+
+// A peer that stopped answering is not asked for every range of a long round.
+func TestCatchUpLongRoundLeavesOutADeadPeer(t *testing.T) {
+	for name, verified := range map[string]func(uint64) byte{"QC in the headers": allVerified, "no QC in the headers": nil} {
+		all := anchorChain(140, verified)
+		net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+		good := net.addPeer(136, harnessHonest, all[:137]...)
+		good.maxServe = 1
+		dead := net.addPeer(136, harnessRefuse, all[:137]...)
+		net.svc.commitQCAnchorOverride = func(_ peer.ID, r syncwire.CommitQCRequest) ([]*block.Header, types.Hash, bool) {
+			h := all[r.Number].Header().(*block.Header)
+			return []*block.Header{h}, h.Hash(), true
+		}
+		net.svc.enqueueCatchUp(136)
+		if got := net.chain.appliedNumber(); got < 134 {
+			t.Fatalf("%s: applied %d", name, got)
+		}
+		if n := dead.askedCount(); n > 12 {
+			t.Fatalf("%s: the dead peer was asked %d times, the good one %d", name, n, good.askedCount())
+		}
+	}
+}
+
+// With a tail held from before and nothing served above the own head, the
+// round asks for the tail's certificate and does not halve the empty range.
+func TestCatchUpHeldTailAndNothingAbove(t *testing.T) {
+	all := anchorChain(140, allVerified)
+	net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+	net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+	net.svc.anchorScreen("x", anchorExtend(all[:101], 105, 0x22, nil), syncanchor.Enforce)
+	if net.svc.anchors.tailLen() == 0 {
+		t.Fatal("no tail is held: the test exercises nothing")
+	}
+	p := net.addPeer(136, harnessHonest, all[:101]...)
+	asked := 0
+	net.svc.commitQCAnchorOverride = func(peer.ID, syncwire.CommitQCRequest) ([]*block.Header, types.Hash, bool) {
+		asked++
+		return nil, types.Hash{}, false
+	}
+	net.svc.enqueueCatchUp(136)
+	if n := p.askedCount(); asked != 1 || n > 4 {
+		t.Fatalf("%d range requests, %d certificate requests; want at most 4 and 1", n, asked)
+	}
+}

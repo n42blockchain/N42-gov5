@@ -154,8 +154,9 @@ type Service struct {
 	// (owner goroutine only, rpc_catchup.go).
 	catchUpWindowCut uint64
 	// catchUpOwnHead: a peer answered the last range request with the own head
-	// alone; catchUpRefused: one refused it. catchUpHeadPeers holds the peers
-	// that sent the own head in this round. All guarded by catchingUp.
+	// alone; catchUpRefused: one refused it that has not
+	// shown that it stands at our head. catchUpHeadPeers holds the peers
+	// that sent the own head in this round. Owner goroutine only.
 	catchUpOwnHead   bool
 	catchUpRefused   bool
 	catchUpHeadPeers map[peer.ID]struct{}

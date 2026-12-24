@@ -520,7 +520,8 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	askedCommitQC, askedAbove := false, false
 	var anchoredTo uint64
 	s.catchUpHeadPeers = nil
-	peers = s.orderCatchUpPeers(peers, start)
+	ordered := s.orderCatchUpPeers(peers, start)
+	peers = ordered
 	for attempt := 0; attempt <= maxForkBacktrack; {
 		if start > target || s.commitsRefused {
 			return
@@ -538,10 +539,13 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 		log.Info("hotstuff catch-up: requesting range",
 			"from", start, "to", end, "target", target, "self", self.Uint64(), "peers", len(peers), "attempt", attempt)
 		done, allRejected := s.catchUpRangeTo(req, peers, authorized, start, end, target)
-		if allRejected && askedAbove && !s.catchUpRefused && lookahead == 0 {
-			return // every peer answered: nothing above the own head
+		// Above the own head: every peer answered, and none has a block at start.
+		// A smaller range brings nothing either.
+		nothingAbove := allRejected && askedAbove && !s.catchUpRefused
+		if nothingAbove && s.anchors.tailLen() == 0 {
+			return
 		}
-		if allRejected && count > 1 {
+		if allRejected && !nothingAbove && count > 1 {
 			countCap = count / 2
 			log.Info("hotstuff catch-up: every peer rejected the range, shrinking",
 				"from", start, "count", count, "next", countCap)
@@ -570,6 +574,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 			// one look-ahead per window).
 			if head := currentBlockNumberOrZero(s.cfg.chain); head > lookaheadHead {
 				lookahead, lookaheadHead = 0, head
+				peers = s.catchUpWithoutBackedOff(ordered)
 			}
 			if next, ok := s.anchorNextStart(target, authorized); ok && lookahead < maxAnchorLookahead && next != lastLookahead {
 				lookahead++
@@ -593,6 +598,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 						if reached > anchoredTo {
 							anchoredTo, lookahead = reached, 0
 							askedCommitQC, askedAbove = false, false
+							peers = s.catchUpWithoutBackedOff(ordered)
 						}
 						start = reached + 1
 						if authorized && reached == cur && !s.headIsSnapshotPivot(cur) {
@@ -654,8 +660,13 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		cancel()
 		if err != nil {
 			rejected++
-			s.catchUpRefused = true
-			s.noteCatchUpRequestFailed(pid, err, withinClaim)
+			if _, atHead := s.catchUpHeadPeers[pid]; !atHead {
+				s.catchUpRefused = true
+			}
+			// The smaller ranges of one refusal are not further failures.
+			if errors.Is(err, ErrInvalidFetchedData) || !s.catchUpBook.backedOff(pid) {
+				s.noteCatchUpRequestFailed(pid, err, withinClaim)
+			}
 			log.Warn("hotstuff catch-up: range request failed",
 				"peer", pid.String()[:12], "from", start, "to", highest, "err", err)
 			continue

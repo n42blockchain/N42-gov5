@@ -97,6 +97,27 @@ func (b *catchUpPeerBook) snapshot(pid peer.ID) catchUpPeerState {
 	return catchUpPeerState{}
 }
 
+// backedOff reports whether pid is in its back-off now.
+func (b *catchUpPeerBook) backedOff(pid peer.ID) bool {
+	return time.Now().Before(b.snapshot(pid).until)
+}
+
+// catchUpWithoutBackedOff is a round's peers without those in back-off, or all
+// of them when no other is left. A round goes on as long as the head rises, so
+// it does not ask a peer that stopped answering for every range.
+func (s *Service) catchUpWithoutBackedOff(peers []peer.ID) []peer.ID {
+	out := make([]peer.ID, 0, len(peers))
+	for _, pid := range peers {
+		if !s.catchUpBook.backedOff(pid) {
+			out = append(out, pid)
+		}
+	}
+	if len(out) == 0 {
+		return peers
+	}
+	return out
+}
+
 func (b *catchUpPeerBook) fail(pid peer.ID, now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
