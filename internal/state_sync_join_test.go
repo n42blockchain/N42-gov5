@@ -371,15 +371,16 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 		gone   bool // after the first of them
 		asked  int  // code requests in all
 		later  int  // manifest requests after the first of them
-		other  bool // the peer names another pivot by then
+		other  uint64 // the peer names this pivot by then
 		enough int  // JoinOptions.Progress; -1 takes every round for progress
 		ok     bool
 	}{
-		{"busy twice", 2, false, 3, 2, true, 0, true},
-		{"gone", 1, true, 1, 1, true, 0, false},
-		{"always busy", 100, false, 5, 4, true, 0, false},
-		{"always busy, with progress", 100, false, 8, 7, false, -1, false}, // all rounds
-		{"always busy, with progress and another pivot", 100, false, 5, 4, true, -1, false},
+		{"busy twice", 2, false, 3, 2, 5000, 0, true},
+		{"gone", 1, true, 1, 1, 5000, 0, false},
+		{"always busy", 100, false, 5, 4, 5000, 0, false},
+		{"always busy, with progress", 100, false, 8, 7, 0, -1, false}, // all rounds
+		{"always busy, with progress and another pivot", 100, false, 5, 4, 5000, -1, false},
+		{"always busy, with progress and a pivot that has to wait", 100, false, 5, 4, 1, -1, false},
 	} {
 		asked, later := 0, 0
 		peer := v11.LoopbackPeer(tc.name, resp, func(proto string, _, reply []byte) []byte {
@@ -392,20 +393,20 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 				if later++; tc.gone {
 					return syncwire.AppendError(nil, syncwire.CodeResourceUnavailable, "pivot not servable")
 				}
-			case proto == syncwire.ProtocolQMDBStatus && asked > 0 && tc.other:
+			case proto == syncwire.ProtocolQMDBStatus && asked > 0 && tc.other != 0:
 				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
 					st, err := syncwire.DecodeQMDBStatus(p)
 					if err != nil {
 						t.Fatal(err)
 					}
-					st.PivotLo, st.PivotHi, st.PivotHiHash = 5000, 5000, syncwire.Hash{5}
+					st.PivotLo, st.PivotHi, st.PivotHiHash = tc.other, tc.other, syncwire.Hash{5}
 					return st.Encode()
 				})
 			}
 			return reply
 		})
 		m, err := v11.FetchBundle(context.Background(), []*v11.Peer{peer}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
-			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8, Progress: tc.enough})
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8, Progress: tc.enough, Far: 4})
 		if (err == nil) != tc.ok || asked != tc.asked || later != tc.later || tc.ok && m.PivotNumber != 8 {
 			t.Errorf("%s: %d code requests, want %d; %d manifests later, want %d: %v", tc.name, asked, tc.asked, later, tc.later, err)
 		}

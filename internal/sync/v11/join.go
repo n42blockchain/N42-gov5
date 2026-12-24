@@ -49,6 +49,9 @@ type JoinOptions struct {
 	RequestTimeout time.Duration
 	// Progress is how many new twigs make a round count as progress (default 64).
 	Progress int
+	// Far is how many blocks below the newest pivot on offer another one is far
+	// (default 1024).
+	Far uint64
 	// SlowAnswer is the time from which an answer is slow (default 20 s).
 	SlowAnswer time.Duration
 	// Pause is the first pause between two rounds over the peers (default 15 s); it
@@ -280,12 +283,9 @@ func codeSize(codes [][]byte) (n uint64) {
 // while another one is on offer (JoinOptions.Progress).
 const heldRounds = 5
 
-// A pivot more than farBlocks below the newest on offer is far. It is tried only
-// after farRounds rounds in which the newest one was given up.
-const (
-	farBlocks = 1024
-	farRounds = 3
-)
+// A far pivot (JoinOptions.Far) is tried only after farRounds rounds in which the
+// newest one was given up.
+const farRounds = 3
 
 // progress reports whether a round with this many new twigs counts as one.
 func (o JoinOptions) progress(got int) bool {
@@ -495,6 +495,9 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if opts.SlowAnswer == 0 {
 		opts.SlowAnswer = 20 * time.Second
 	}
+	if opts.Far == 0 {
+		opts.Far = 1024
+	}
 	if opts.Pause == 0 {
 		opts.Pause = 15 * time.Second
 	}
@@ -543,7 +546,8 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 		for _, o := range offers {
 			newest = max(newest, o.number)
 		}
-		far := func(o *offer) bool { return newest-o.number > farBlocks }
+		far := func(o *offer) bool { return newest-o.number > opts.Far }
+		other := len(offers) > 1 // also one that has to wait
 		if failed < farRounds {
 			offers = slices.DeleteFunc(offers, func(o *offer) bool {
 				wait := far(o) && (held == nil || o.pivotID != held.pivotID)
@@ -567,7 +571,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 				return nil, ctx.Err()
 			}
 			last = err
-			if rounds.on(opts.progress(verified.got-got), len(offers) > 1) && !settled(err) && verified.pivot == o.hash && verified.n > 0 {
+			if rounds.on(opts.progress(verified.got-got), other) && !settled(err) && verified.pivot == o.hash && verified.n > 0 {
 				held = o
 				break
 			}
