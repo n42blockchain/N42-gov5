@@ -155,13 +155,16 @@ func BenchmarkCommitPlace(b *testing.B) {
 			e.SetCommittedChain(NewDBCommittedChain(context.Background(), db))
 			top := view + ViewNumber(bc.behind)
 			for i := range bc.waiting {
-				h := chain[len(chain)-2-i%max(bc.behind-1, 1)]
+				at := len(chain) - 2 - i%max(bc.behind-1, 1)
+				h, v := chain[at], view+ViewNumber(at)
 				if i%2 == 1 {
-					h = types.Hash{0xEE, byte(i >> 8), byte(i)} // its header is missing
+					// Its header is missing. It is later than the chain, which would show that it is not on it.
+					h, v = types.Hash{0xEE, byte(i >> 8), byte(i)}, top+ViewNumber(1+i)
 				}
-				e.ch.waiting.add(waitingCommit{hash: h, view: top - 1})
+				e.ch.waiting.add(waitingCommit{hash: h, view: v, walk: newLineWalk(h)})
 			}
 			e.ch.aboveMarker, e.ch.aboveView = chain[len(chain)-1], top
+			e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 			b.ResetTimer()
 			for range b.N {
 				if err := e.commitPlace(chain[len(chain)-1]); err != nil {
