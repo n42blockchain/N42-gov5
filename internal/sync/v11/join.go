@@ -47,10 +47,12 @@ type JoinOptions struct {
 	StatusWait time.Duration
 	// RequestTimeout bounds one request (default 60 s).
 	RequestTimeout time.Duration
+	// Progress is how many new twigs make a round count as progress (default 64).
+	Progress int
 	// SlowAnswer is the time from which an answer is slow (default 20 s).
 	SlowAnswer time.Duration
 	// Pause is the first pause between two rounds over the peers (default 15 s); it
-	// doubles up to 5 minutes while no round brings a new twig.
+	// doubles up to 5 minutes while no round makes progress.
 	// Rounds is how often the peers are asked for their pivots before the fetch
 	// ends with an error; 0 goes on until the context ends.
 	Pause  time.Duration
@@ -225,14 +227,28 @@ func chunkSize(c syncwire.TwigChunk) (n uint64) {
 	return n
 }
 
-// heldRounds is how many rounds without a new twig a pivot is held for.
+// A pivot is held for heldRounds rounds without progress, and for as many in all
+// while another one is on offer (JoinOptions.Progress).
 const heldRounds = 5
+
+// hold counts the rounds of one pivot.
+type hold struct{ rounds, idle int }
+
+// on counts a round, with progress or without, and reports whether the pivot may be
+// held for another one.
+func (h *hold) on(more, other bool) bool {
+	h.rounds++
+	if h.idle++; more {
+		h.idle = 0
+	}
+	return h.idle < heldRounds && (!other || h.rounds < heldRounds)
+}
 
 // maxPause bounds the pause between two rounds.
 const maxPause = 5 * time.Minute
 
-// nextPause doubles the pause after a round that brought no new twig, and begins
-// again with the first one after a round that did.
+// nextPause doubles the pause after a round without progress, and begins again with
+// the first one after a round with it.
 func nextPause(pause, first time.Duration, more bool) time.Duration {
 	if more {
 		return first
@@ -386,14 +402,15 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 // and each twig against header(P+1).Root, the plain-state rows against the
 // twig records (LIVE_P preimages) and each bytecode against its hash.
 //
-// The highest pivot comes first. One that can't be fetched is given up for the
+// The highest pivot comes first, or the one with the better sources when both were
+// given up equally often. One that can't be fetched is given up for the
 // next that is on offer; after all of them the peers are asked for their pivots
 // again, after a pause that grows. What was verified is kept for the next round.
 //
 // A pivot with verified twigs is held: when a request fails, but not because the
 // answer was refused or the pivot is gone, the next round begins with the same pivot
-// and the same peers. The status names only the newest pivot of a peer, which may
-// serve the one before it too.
+// and the same peers, within the bounds of hold. The status names only the newest
+// pivot of a peer, which may serve the one before it too.
 func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapshotjoin.Manifest, error) {
 	lg := opts.Logger
 	if lg == nil {
@@ -407,6 +424,9 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	}
 	if opts.RequestTimeout == 0 {
 		opts.RequestTimeout = time.Minute
+	}
+	if opts.Progress == 0 {
+		opts.Progress = 64
 	}
 	if opts.SlowAnswer == 0 {
 		opts.SlowAnswer = 20 * time.Second
@@ -428,7 +448,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	faults, givenUp := map[*Peer]int{}, map[pivotID]int{}
 	verified, pause, seen := &kept{codes: map[types.Hash][]byte{}}, opts.Pause, false
 	var held *offer
-	idle := 0 // rounds of the held pivot without a new twig
+	var rounds hold // of the held pivot
 	for round := 1; ; round++ {
 		offers := askPivots(ctx, peers, opts, lg)
 		for len(offers) == 0 && !seen && ctx.Err() == nil && time.Now().Before(deadline) {
@@ -442,9 +462,12 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 		}
 		seen = true
 		sort.SliceStable(offers, func(i, j int) bool {
-			a, b := offers[i].pivotID, offers[j].pivotID
-			if givenUp[a] != givenUp[b] {
-				return givenUp[a] < givenUp[b]
+			a, b := offers[i], offers[j]
+			if x, y := givenUp[a.pivotID], givenUp[b.pivotID]; x != y {
+				return x < y
+			}
+			if x, y := a.leastFaults(faults), b.leastFaults(faults); x != y {
+				return x < y
 			}
 			return a.number > b.number
 		})
@@ -465,22 +488,19 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 				return nil, ctx.Err()
 			}
 			last = err
-			if idle++; verified.got > got {
-				idle = 0
-			}
-			if !settled(err) && verified.pivot == o.hash && verified.n > 0 && idle < heldRounds {
+			if rounds.on(verified.got-got >= opts.Progress, len(offers) > 1) && !settled(err) && verified.pivot == o.hash && verified.n > 0 {
 				held = o
 				break
 			}
-			held, idle = nil, 0
+			held, rounds = nil, hold{}
 			givenUp[o.pivotID]++
 			lg.Warn("state sync: pivot given up", "pivot", o.number, "hash", o.hash, "err", err)
 		}
 		if opts.Rounds > 0 && round >= opts.Rounds {
 			return nil, fmt.Errorf("state sync: no pivot fetched in %d rounds: %w", round, last)
 		}
-		if round > 1 || verified.got > before {
-			pause = nextPause(pause, opts.Pause, verified.got > before)
+		if more := verified.got-before >= opts.Progress; round > 1 || more {
+			pause = nextPause(pause, opts.Pause, more)
 		}
 		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", pause, "keptTwigs", verified.n, "err", last)
 		if err := sleep(ctx, pause); err != nil {
@@ -498,6 +518,15 @@ type pivotID struct {
 type offer struct {
 	pivotID
 	peers []*Peer
+}
+
+// leastFaults is the number of faults of the best source of o.
+func (o *offer) leastFaults(faults map[*Peer]int) int {
+	least := faults[o.peers[0]]
+	for _, p := range o.peers[1:] {
+		least = min(least, faults[p])
+	}
+	return least
 }
 
 // first puts o before the other offers, with the peers that offer it now.

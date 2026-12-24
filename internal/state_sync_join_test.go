@@ -355,16 +355,20 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 	f := buildSnapshotJoinFixture(t)
 	resp, _ := stateSyncServerNode(t, f)
 	for _, tc := range []struct {
-		name  string
-		fails int  // failed code requests
-		gone  bool // after the first of them
-		asked int  // code requests in all
-		later int  // manifest requests after the first of them
-		ok    bool
+		name   string
+		fails  int  // failed code requests
+		gone   bool // after the first of them
+		asked  int  // code requests in all
+		later  int  // manifest requests after the first of them
+		other  bool // the peer names another pivot by then
+		enough int  // JoinOptions.Progress; -1 takes every round for progress
+		ok     bool
 	}{
-		{"busy twice", 2, false, 3, 2, true},
-		{"gone", 1, true, 1, 1, false},
-		{"always busy", 100, false, 6, 5, false}, // five rounds without a new twig
+		{"busy twice", 2, false, 3, 2, true, 0, true},
+		{"gone", 1, true, 1, 1, true, 0, false},
+		{"always busy", 100, false, 5, 4, true, 0, false},
+		{"always busy, with progress", 100, false, 8, 7, false, -1, false}, // all rounds
+		{"always busy, with progress and another pivot", 100, false, 5, 4, true, -1, false},
 	} {
 		asked, later := 0, 0
 		peer := v11.LoopbackPeer(tc.name, resp, func(proto string, _, reply []byte) []byte {
@@ -377,7 +381,7 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 				if later++; tc.gone {
 					return syncwire.AppendError(nil, syncwire.CodeResourceUnavailable, "pivot not servable")
 				}
-			case proto == syncwire.ProtocolQMDBStatus && asked > 0:
+			case proto == syncwire.ProtocolQMDBStatus && asked > 0 && tc.other:
 				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
 					st, err := syncwire.DecodeQMDBStatus(p)
 					if err != nil {
@@ -390,10 +394,47 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 			return reply
 		})
 		m, err := v11.FetchBundle(context.Background(), []*v11.Peer{peer}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
-			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8})
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8, Progress: tc.enough})
 		if (err == nil) != tc.ok || asked != tc.asked || later != tc.later || tc.ok && m.PivotNumber != 8 {
 			t.Errorf("%s: %d code requests, want %d; %d manifests later, want %d: %v", tc.name, asked, tc.asked, later, tc.later, err)
 		}
+	}
+}
+
+// Of two pivots that were given up equally often, the one whose source has fewer
+// faults comes first, not the higher one.
+func TestStateSyncJoinPrefersBetterSources(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	var order []string
+	named := func(name string, number uint64, from byte) *v11.Peer {
+		round := byte(0)
+		return v11.LoopbackPeer(name, resp, func(proto string, _, reply []byte) []byte {
+			switch proto {
+			case syncwire.ProtocolQMDBStatus:
+				round++
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					st, err := syncwire.DecodeQMDBStatus(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if round < from {
+						return syncwire.QMDBStatus{}.Encode()
+					}
+					// Another pivot each round, which nobody can prove.
+					st.PivotLo, st.PivotHi, st.PivotHiHash = number, number, syncwire.Hash{byte(number), round}
+					return st.Encode()
+				})
+			case syncwire.ProtocolCommitQC:
+				order = append(order, name)
+			}
+			return reply
+		})
+	}
+	_, err := v11.FetchBundle(context.Background(), []*v11.Peer{named("failed before", 200, 1), named("new", 100, 2)},
+		v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(), Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 2})
+	if want := []string{"failed before", "new", "failed before"}; err == nil || !slices.Equal(order, want) {
+		t.Errorf("asked in the order %q, want %q: %v", order, want, err)
 	}
 }
 

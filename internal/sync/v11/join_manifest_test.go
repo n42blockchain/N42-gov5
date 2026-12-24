@@ -359,3 +359,25 @@ func testSlowSources(t *testing.T) {
 		t.Errorf("slow pages: asked %d and %d times, %d roots, %v", a, b, len(got), err)
 	}
 }
+
+func TestHoldIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		more  bool
+		other bool
+		want  int // rounds
+	}{
+		{"no progress", false, false, heldRounds},
+		{"progress, no other pivot", true, false, 100},
+		{"progress, another pivot", true, true, heldRounds},
+	} {
+		var h hold
+		n := 1
+		for n < 100 && h.on(tc.more, tc.other) {
+			n++
+		}
+		if n != tc.want {
+			t.Errorf("%s: %d rounds, want %d", tc.name, n, tc.want)
+		}
+	}
+}
