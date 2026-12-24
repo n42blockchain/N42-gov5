@@ -251,10 +251,11 @@ type BlockChain struct {
 
 	qmdbRootComputer *commitment.QMDBRootComputer
 	minerRC          *commitment.QMDBRootComputer // persistent speculative-build computer (guarded by minerRCMu; see NewMinerRootComputer)
-	minerRCMu        sync.Mutex                   // serializes the startup pre-warm against the first leader build; guards minerLoaded
+	minerRCMu        sync.Mutex                   // serializes the startup pre-warm against the first leader build; guards minerLoaded, minerLoadedSlot
 	minerPendingUndo []minerRewind                // reverted blocks the miner tree has not peeled yet (guarded by minerUndoMu; newest last)
 	minerTree        bool                         // minerRC exists, so branch switches are queued for it (guarded by minerUndoMu)
 	minerLoaded      minerHead                    // the applied head minerRC was last loaded at (guarded by minerRCMu)
+	minerLoadedSlot  uint64                       // minerRC's append cursor at minerLoaded (guarded by minerRCMu)
 	minerIndexBad    atomic.Bool                  // an own block was refused for its root: the next build rebuilds the index
 	// Lock order: bc.lock or minerRCMu first, then minerUndoMu, which is held
 	// only to touch the fields it guards, never while taking another lock.

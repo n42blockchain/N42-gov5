@@ -670,7 +670,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 		log.Warn("miner QMDB speculative reload failed; build abandoned", "err", err)
 		return nil, err
 	}
-	bc.minerLoaded = readMinerHead(tx)
+	bc.minerLoaded, bc.minerLoadedSlot = readMinerHead(tx), rc.NextSlot()
 	// The reload lands on the APPLIED head. A chained build whose parent is
 	// an own unwritten block reaches here only when the tree lost that
 	// block's pending build -- a branch-switch rewind peeled it (round
@@ -772,6 +772,10 @@ func (bc *BlockChain) queueMinerRewind(undo *qmdb.BlockUndo, block, parent types
 // applyMinerRewindsLocked peels queued branch-switch undos off the miner's
 // speculative tree, newest-applied first as the live tree did. Caller holds
 // minerRCMu and has already peeled the dangling candidate.
+//
+// A record is peeled only if it belongs to the block the tree stands at.
+// Otherwise it is dropped, and checkMinerLineage decides if the index is
+// rebuilt.
 func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, tx kv.Tx) {
 	bc.minerUndoMu.Lock()
 	pending := bc.minerPendingUndo
@@ -781,13 +785,19 @@ func (bc *BlockChain) applyMinerRewindsLocked(rc *commitment.QMDBRootComputer, t
 		u := p.undo
 		if bc.minerLoaded.hash == p.block && bc.minerLoaded.number > 0 {
 			bc.minerLoaded = minerHead{number: bc.minerLoaded.number - 1, hash: p.parent}
+			bc.minerLoadedSlot = u.PrevNextSlot
 			if len(u.AppendedKeys) == 0 && len(u.Entries) > 0 {
 				// The block only deleted keys: the append cursor, by which
 				// RewindForUndo tells what this tree has loaded, did not move.
 				log.Warn("miner speculative tree: a reverted block only deleted keys; rebuilding the index")
 				rc.VoidIndexTrust()
 			}
+		} else if bc.minerLoaded != (minerHead{}) && rc.NextSlot() <= bc.minerLoadedSlot {
+			continue
 		}
+		// Otherwise the tree was loaded without an applied marker, or holds own
+		// blocks adopted since the load (N42_MINER_ADOPT_APPENDS). Their hashes
+		// are not known here; RewindForUndo goes by the slots.
 		if err := rc.RewindForUndo(tx, u); err != nil {
 			log.Warn("miner speculative tree: branch-switch rewind failed; next reload rebuilds from the entry log",
 				"firstSlot", u.PrevNextSlot, "err", err)
@@ -833,7 +843,7 @@ func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
 		log.Warn("miner QMDB speculative pre-warm reload failed", "err", err)
 		ok = false
 	}
-	bc.minerLoaded = readMinerHead(tx)
+	bc.minerLoaded, bc.minerLoadedSlot = readMinerHead(tx), rc.NextSlot()
 	rc.SetCold(nil) // detach before the pre-warm tx dies — under the lock
 	return ok
 }
