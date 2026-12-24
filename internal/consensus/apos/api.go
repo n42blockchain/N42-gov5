@@ -326,9 +326,9 @@ func (api *API) GetDepositInfo(address avmutil.Address) (*deposit.Info, error) {
 	addr := *avmtypes.ToastAddress(&address)
 	var info *deposit.Info
 
-	err := api.apos.dbView(func(tx kv.Tx) error {
-		info = deposit.GetDepositInfo(tx, addr)
-		return nil
+	err := api.apos.dbView(func(tx kv.Tx) (err error) {
+		info, err = deposit.GetDepositInfo(tx, addr)
+		return err
 	})
 
 	return info, err
@@ -389,10 +389,12 @@ func (api *API) GetMinedBlock(address avmutil.Address, from jsonrpc.BlockNumberO
 	addr := *avmtypes.ToastAddress(&address)
 
 	var depositInfo *deposit.Info
-	api.apos.dbView(func(tx kv.Tx) error {
-		depositInfo = deposit.GetDepositInfo(tx, addr)
-		return nil
-	})
+	if err := api.apos.dbView(func(tx kv.Tx) (err error) {
+		depositInfo, err = deposit.GetDepositInfo(tx, addr)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	if depositInfo == nil {
 		return nil, errors.New("address does not have deposit info")
 	}
@@ -470,10 +472,12 @@ func (api *API) VerifiedBlock(address avmutil.Address, from jsonrpc.BlockNumberO
 	}
 
 	var depositInfo *deposit.Info
-	api.apos.dbView(func(tx kv.Tx) error {
-		depositInfo = deposit.GetDepositInfo(tx, addr)
-		return nil
-	})
+	if err := api.apos.dbView(func(tx kv.Tx) (err error) {
+		depositInfo, err = deposit.GetDepositInfo(tx, addr)
+		return err
+	}); err != nil {
+		return nil, err
+	}
 	if depositInfo == nil {
 		return nil, errors.New("address does not have deposit info")
 	}

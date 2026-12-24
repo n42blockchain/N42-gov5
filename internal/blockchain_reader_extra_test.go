@@ -60,7 +60,10 @@ func TestGetDepositInfoAndRewardUnpaidOnEmptyStore(t *testing.T) {
 	bc := &BlockChain{ChainDB: db, ctx: context.Background()}
 
 	addr := types.HexToAddress("0x1")
-	rewardPerBlock, maxRewardPerEpoch := bc.GetDepositInfo(addr)
+	rewardPerBlock, maxRewardPerEpoch, err := bc.GetDepositInfo(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rewardPerBlock != nil || maxRewardPerEpoch != nil {
 		t.Fatalf("GetDepositInfo(unknown) = (%v, %v), want (nil, nil)", rewardPerBlock, maxRewardPerEpoch)
 	}

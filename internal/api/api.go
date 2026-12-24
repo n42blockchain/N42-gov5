@@ -1559,7 +1559,10 @@ func (s *BlockChainAPI) MinedBlock(ctx context.Context, address types.Address) (
 }
 
 func (s *BlockChainAPI) SubmitSign(sign AggSign) error {
-	info := DepositInfo(s.api.db, sign.Address)
+	info, err := DepositInfo(s.api.db, sign.Address)
+	if err != nil {
+		return err
+	}
 	if nil == info {
 		return fmt.Errorf("unauthed address: %s", sign.Address)
 	}

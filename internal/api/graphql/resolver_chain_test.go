@@ -78,8 +78,8 @@ func (m *resolverChainStub) GetBlockByNumber(n *uint256.Int) (block.IBlock, erro
 	}
 	return b, nil
 }
-func (m *resolverChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *resolverChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 func (m *resolverChainStub) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil

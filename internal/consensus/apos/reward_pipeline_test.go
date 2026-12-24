@@ -21,6 +21,7 @@
 package apos
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
@@ -198,5 +200,41 @@ func TestDoRewardSkipsOffEpochBoundary(t *testing.T) {
 	}
 	if len(rewards) != 0 || unpaid != nil {
 		t.Fatalf("expected no reward off the epoch boundary, got %v, %v", rewards, unpaid)
+	}
+}
+
+// A reward that cannot be computed from this node's own data is an internal
+// error; a failed deposit read is not an address without a deposit.
+func TestDoRewardFailedReadsAreInternal(t *testing.T) {
+	errDisk := errors.New("input/output error")
+	addr := types.HexToAddress("0x04")
+	conf := &params.ChainConfig{
+		BeijingBlock: big.NewInt(0),
+		Apos:         &params.APosConfig{RewardEpoch: 2, RewardLimit: big.NewInt(100)},
+	}
+	for _, c := range []struct {
+		name   string
+		damage func(*aposTChain)
+		cause  error
+	}{
+		{"deposit", func(c *aposTChain) { c.depositErr = errDisk }, errDisk},
+		{"unpaid reward", func(c *aposTChain) { c.unpaidErr = errDisk }, errDisk},
+		{"older block missing", func(c *aposTChain) { delete(c.byNumber, 2); delete(c.blockByNumber, 2) }, nil},
+	} {
+		chain := newAposTChain()
+		for n := uint64(1); n <= 4; n++ {
+			chain.add(&block.Header{Number: uint256.NewInt(n)})
+			blk, err := chain.GetBlockByNumber(uint256.NewInt(n))
+			if err != nil {
+				t.Fatal(err)
+			}
+			aposTSetVerifiers(t, blk, []*block.Verify{{Address: addr}})
+		}
+		chain.depositLow[addr], chain.depositMax[addr] = uint256.NewInt(1), uint256.NewInt(10)
+		c.damage(chain)
+		_, _, err := DoReward(conf, nil, &block.Header{Number: uint256.NewInt(4)}, chain)
+		if !consensus.IsInternalError(err) || c.cause != nil && !errors.Is(err, c.cause) {
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
 }

@@ -6,6 +6,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -213,4 +214,72 @@ func (d *beginFails) BeginRo(ctx context.Context) (kv.Tx, error) {
 		return nil, errDisk
 	}
 	return d.RwDB.BeginRo(ctx)
+}
+
+// rewardEngine fails in Finalize, where the rewards are computed.
+type rewardEngine struct {
+	coreTFakerEngine
+	err error
+}
+
+func (e rewardEngine) Finalize(consensus.ChainHeaderReader, block.IHeader, *state.IntraBlockState, []*transaction.Transaction, []block.IHeader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
+	return nil, nil, e.err
+}
+
+// What the reward function could not read is not the block's fault; any other
+// error of it is.
+func TestImportRewardReadErrorIsNotTheBlocksFault(t *testing.T) {
+	f := coreTGetChainFixture(t)
+	bc := f.Chain
+	parent := bc.CurrentBlock()
+	ph := parent.Header().(*block.Header)
+	good := bc.process
+	defer func() { bc.process = good }()
+	run := func(after uint64, err error) (types.Hash, error) {
+		h := &block.Header{ParentHash: parent.Hash(), Number: uint256.NewInt(0).Add(ph.Number, uint256.NewInt(1)), GasLimit: ph.GasLimit,
+			Time: ph.Time + after, Coinbase: ph.Coinbase, BaseFee: uint256.NewInt(1), Difficulty: uint256.NewInt(1)}
+		blk := block.NewBlockFromReceipt(h, nil, nil, nil, nil).(*block.Block)
+		bc.process = NewStateProcessor(f.Config, bc, rewardEngine{err: err})
+		var got error
+		if verr := bc.ChainDB.View(context.Background(), func(tx kv.Tx) error {
+			r := state.NewPlainStateReader(tx)
+			_, got = bc.executeImportBlock(tx, state.New(r), r, state.NewNoopWriter(), blk, blk.Header().(*block.Header), nil)
+			return nil
+		}); verr != nil {
+			t.Fatal(verr)
+		}
+		return blk.Hash(), got
+	}
+	hash, err := run(11, fmt.Errorf("%w: rewards: %w", consensus.ErrInternal, errDisk))
+	requireLocalError(t, bc, hash, err)
+	if _, err := run(12, errors.New("wrong reward")); !errors.Is(err, consensus.ErrExecutionInvalid) {
+		t.Errorf("import on a wrong reward: %v", err)
+	}
+}
+
+// brokenViewDB is a brokenDB whose View reads through the broken transaction.
+type brokenViewDB struct{ brokenDB }
+
+func (d *brokenViewDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	tx, err := d.BeginRo(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return f(tx)
+}
+
+// The reads behind the rewards return a failed read, never "no deposit" or
+// "nothing unpaid".
+func TestRewardReadsReturnTheirErrors(t *testing.T) {
+	db := newRealignTestDB(t)
+	for _, table := range []string{"", modules.Deposit, modules.Reward} {
+		bc := &BlockChain{ChainDB: &brokenViewDB{brokenDB{db, table}}, ctx: context.Background()}
+		if _, _, err := bc.GetDepositInfo(types.Address{1}); errors.Is(err, errDisk) != (table != modules.Reward) {
+			t.Errorf("table %q, deposit: %v", table, err)
+		}
+		if _, err := bc.GetAccountRewardUnpaid(types.Address{1}); errors.Is(err, errDisk) != (table != modules.Deposit) {
+			t.Errorf("table %q, unpaid reward: %v", table, err)
+		}
+	}
 }

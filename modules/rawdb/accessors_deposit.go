@@ -23,6 +23,7 @@
 package rawdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/holiman/uint256"
@@ -32,6 +33,11 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
 )
+
+// ErrNoDeposit marks an address without a usable deposit record: none is
+// stored, or the stored one does not decode. An error of GetDeposit that does
+// not wrap it is a failed read and says nothing about the address.
+var ErrNoDeposit = errors.New("no usable deposit record")
 
 // PutDeposit stores a deposit record (public key + amount) for an address.
 func PutDeposit(db kv.Putter, addr types.Address, pub types.PublicKey, amount uint256.Int) error {
@@ -46,7 +52,8 @@ func PutDeposit(db kv.Putter, addr types.Address, pub types.PublicKey, amount ui
 	return nil
 }
 
-// GetDeposit retrieves the public key and amount for a deposit address.
+// GetDeposit retrieves the public key and amount for a deposit address. An
+// address without a usable record gives ErrNoDeposit.
 func GetDeposit(db kv.Getter, addr types.Address) (types.PublicKey, *uint256.Int, error) {
 	const amountLen = 32
 	const expectedLen = types.PublicKeyLength + amountLen
@@ -55,14 +62,14 @@ func GetDeposit(db kv.Getter, addr types.Address) (types.PublicKey, *uint256.Int
 		return types.PublicKey{}, nil, err
 	}
 	if len(valBytes) < expectedLen {
-		return types.PublicKey{}, nil, fmt.Errorf("invalid deposit data length: expected %d, got %d", expectedLen, len(valBytes))
+		return types.PublicKey{}, nil, fmt.Errorf("%w: invalid deposit data length: expected %d, got %d", ErrNoDeposit, expectedLen, len(valBytes))
 	}
 	if _, err = bls.PublicKeyFromBytes(valBytes[:types.PublicKeyLength]); err != nil {
-		return types.PublicKey{}, nil, fmt.Errorf("invalid BLS public key: %w", err)
+		return types.PublicKey{}, nil, fmt.Errorf("%w: invalid BLS public key: %w", ErrNoDeposit, err)
 	}
 	var pubkey types.PublicKey
 	if err = pubkey.SetBytes(valBytes[:types.PublicKeyLength]); err != nil {
-		return types.PublicKey{}, nil, fmt.Errorf("failed to set public key bytes: %w", err)
+		return types.PublicKey{}, nil, fmt.Errorf("%w: failed to set public key bytes: %w", ErrNoDeposit, err)
 	}
 	amount := new(uint256.Int).SetBytes(valBytes[types.PublicKeyLength:expectedLen])
 	return pubkey, amount, nil

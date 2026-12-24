@@ -72,13 +72,14 @@ func (s *AggSign) Check(root types.Hash) bool {
 	return sig.Verify(pub, s.StateRoot[:])
 }
 
-func DepositInfo(db kv.RwDB, key types.Address) *deposit.Info {
+// DepositInfo returns the deposit of an address, nil without one.
+func DepositInfo(db kv.RwDB, key types.Address) (*deposit.Info, error) {
 	var info *deposit.Info
-	_ = db.View(context.Background(), func(tx kv.Tx) error {
-		info = deposit.GetDepositInfo(tx, key)
-		return nil
+	err := db.View(context.Background(), func(tx kv.Tx) (err error) {
+		info, err = deposit.GetDepositInfo(tx, key)
+		return err
 	})
-	return info
+	return info, err
 }
 
 func IsDeposit(db kv.RwDB, addr types.Address) (bool, error) {

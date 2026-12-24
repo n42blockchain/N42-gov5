@@ -130,8 +130,10 @@ type p1RewardChain struct {
 	cfg *params.ChainConfig
 }
 
-func (c p1RewardChain) Config() *params.ChainConfig                             { return c.cfg }
-func (p1RewardChain) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) { return nil, nil }
+func (c p1RewardChain) Config() *params.ChainConfig { return c.cfg }
+func (p1RewardChain) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
+}
 func (p1RewardChain) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil
 }

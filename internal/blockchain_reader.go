@@ -523,28 +523,33 @@ func (bc *BlockChain) hasStoredBlock(hash types.Hash, number uint64) bool {
 // Deposit and Reward Access
 // =============================================================================
 
-// GetDepositInfo retrieves deposit information for an address.
-func (bc *BlockChain) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int) {
+// GetDepositInfo retrieves the reward per block and the most per epoch of an
+// address, both nil without a deposit. An error is a failed local read.
+func (bc *BlockChain) GetDepositInfo(address types.Address) (perBlock, perEpoch *uint256.Int, err error) {
 	var info *deposit.Info
-	bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
-		info = deposit.GetDepositInfo(tx, address)
-		return nil
-	})
-	if nil == info {
-		return nil, nil
+	if err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) (err error) {
+		info, err = deposit.GetDepositInfo(tx, address)
+		return err
+	}); err != nil {
+		return nil, nil, err
 	}
-	return info.RewardPerBlock, info.MaxRewardPerEpoch
+	if info == nil {
+		return nil, nil, nil
+	}
+	return info.RewardPerBlock, info.MaxRewardPerEpoch, nil
 }
 
-// GetAccountRewardUnpaid retrieves unpaid rewards for an account.
+// GetAccountRewardUnpaid retrieves unpaid rewards for an account. An error is a
+// failed local read, a transaction that did not open included.
 func (bc *BlockChain) GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error) {
 	var value *uint256.Int
-	var err error
-	bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
+	if err := bc.ChainDB.View(bc.ctx, func(tx kv.Tx) (err error) {
 		value, err = rawdb.GetAccountReward(tx, account)
-		return nil
-	})
-	return value, err
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 // =============================================================================

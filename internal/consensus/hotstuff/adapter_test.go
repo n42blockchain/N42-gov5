@@ -71,8 +71,8 @@ func (m *mockChainHeaderReader) GetBlockByNumber(_ *uint256.Int) (block.IBlock, 
 	return nil, nil
 }
 
-func (m *mockChainHeaderReader) GetDepositInfo(_ types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *mockChainHeaderReader) GetDepositInfo(_ types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 
 func (m *mockChainHeaderReader) GetAccountRewardUnpaid(_ types.Address) (*uint256.Int, error) {

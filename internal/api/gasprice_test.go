@@ -85,8 +85,8 @@ func (m *gasPriceChainStub) GetTd(types.Hash, *uint256.Int) *uint256.Int { retur
 func (m *gasPriceChainStub) GetBlockByNumber(number *uint256.Int) (block.IBlock, error) {
 	return nil, nil
 }
-func (m *gasPriceChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *gasPriceChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 func (m *gasPriceChainStub) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil

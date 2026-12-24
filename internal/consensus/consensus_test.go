@@ -188,8 +188,8 @@ type testN42ChainHeaderReader struct {
 	testChainHeaderReader
 }
 
-func (t *testN42ChainHeaderReader) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (t *testN42ChainHeaderReader) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 
 func (t *testN42ChainHeaderReader) GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error) {

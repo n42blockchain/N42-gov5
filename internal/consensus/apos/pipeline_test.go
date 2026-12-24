@@ -51,6 +51,8 @@ type aposTChain struct {
 
 	depositLow, depositMax map[types.Address]*uint256.Int
 	unpaid                 map[types.Address]*uint256.Int
+
+	depositErr, unpaidErr error // answered in place of the maps when set
 }
 
 func newAposTChain() *aposTChain {
@@ -106,10 +108,16 @@ func (c *aposTChain) GetBlockByNumber(number *uint256.Int) (block.IBlock, error)
 	c.blockByNumber[n] = blk
 	return blk, nil
 }
-func (c *aposTChain) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int) {
-	return c.depositLow[address], c.depositMax[address]
+func (c *aposTChain) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int, error) {
+	if c.depositErr != nil {
+		return nil, nil, c.depositErr
+	}
+	return c.depositLow[address], c.depositMax[address], nil
 }
 func (c *aposTChain) GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error) {
+	if c.unpaidErr != nil {
+		return nil, c.unpaidErr
+	}
 	return c.unpaid[account], nil
 }
 

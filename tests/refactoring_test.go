@@ -159,7 +159,7 @@ func TestConsensusChainReaderMethodSignatures(t *testing.T) {
 	t.Log("✓ GetBlockByNumber() returns (block.IBlock, error)")
 
 	// GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int)
-	_, _ = mock.GetDepositInfo(types.Address{})
+	_, _, _ = mock.GetDepositInfo(types.Address{})
 	t.Log("✓ GetDepositInfo() returns (*uint256.Int, *uint256.Int)")
 
 	// GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error)
@@ -202,8 +202,8 @@ func (m *mockChainHeaderReader) GetBlockByNumber(number *uint256.Int) (block.IBl
 	return nil, nil
 }
 
-func (m *mockChainHeaderReader) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *mockChainHeaderReader) GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 
 func (m *mockChainHeaderReader) GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error) {

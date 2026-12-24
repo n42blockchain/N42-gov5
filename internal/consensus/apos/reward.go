@@ -221,7 +221,10 @@ func (r *Reward) buildRewards(tx kv.RwTx, number *uint256.Int, setRewards bool) 
 		for _, verifier := range verifiers {
 			depositInfo, ok := depositeMap[verifier.Address]
 			if !ok {
-				depositInfo = deposit.GetDepositInfo(tx, verifier.Address)
+				depositInfo, err = deposit.GetDepositInfo(tx, verifier.Address)
+				if err != nil {
+					return nil, err
+				}
 				if depositInfo == nil {
 					continue
 				}

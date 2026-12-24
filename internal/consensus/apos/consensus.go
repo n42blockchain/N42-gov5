@@ -51,7 +51,10 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 		for _, verifier := range verifiers {
 			_, ok := depositeMap[verifier.Address]
 			if !ok {
-				low, max := chain.GetDepositInfo(verifier.Address)
+				low, max, err := chain.GetDepositInfo(verifier.Address)
+				if err != nil {
+					return nil, nil, err
+				}
 				if low == nil || max == nil {
 					continue
 				}
@@ -130,7 +133,9 @@ func DoReward(chainConf *params.ChainConfig, state *state.IntraBlockState, heade
 		)
 		payMap, upayMap, err = AccumulateRewards(r, number, chain)
 		if err != nil {
-			return nil, nil, err
+			// It reads older blocks, deposits and unpaid rewards of this node
+			// only: a failure says nothing about the block being executed.
+			return nil, nil, fmt.Errorf("%w: rewards of block %d: %w", consensus.ErrInternal, number.Uint64(), err)
 		}
 		for addr, value := range payMap {
 			if value.Cmp(uint256.NewInt(0)) > 0 {

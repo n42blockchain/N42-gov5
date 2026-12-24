@@ -35,7 +35,9 @@ type followerTestChain struct {
 	consensus.ChainHeaderReader
 }
 
-func (followerTestChain) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) { return nil, nil }
+func (followerTestChain) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
+}
 func (followerTestChain) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil
 }

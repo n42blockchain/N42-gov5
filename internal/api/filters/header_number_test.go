@@ -77,8 +77,8 @@ func (m *filterChainStub) GetHeaderByHash(types.Hash) (block.IHeader, error) {
 }
 func (m *filterChainStub) GetTd(types.Hash, *uint256.Int) *uint256.Int         { return nil }
 func (m *filterChainStub) GetBlockByNumber(*uint256.Int) (block.IBlock, error) { return nil, nil }
-func (m *filterChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *filterChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 func (m *filterChainStub) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil

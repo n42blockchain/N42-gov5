@@ -116,8 +116,8 @@ func (m *canonicalCheckChainStub) GetBlockByNumber(number *uint256.Int) (block.I
 	}
 	return m.blk, nil
 }
-func (m *canonicalCheckChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int) {
-	return nil, nil
+func (m *canonicalCheckChainStub) GetDepositInfo(types.Address) (*uint256.Int, *uint256.Int, error) {
+	return nil, nil, nil
 }
 func (m *canonicalCheckChainStub) GetAccountRewardUnpaid(types.Address) (*uint256.Int, error) {
 	return nil, nil

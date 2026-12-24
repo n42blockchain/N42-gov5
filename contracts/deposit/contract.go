@@ -18,6 +18,8 @@ package deposit
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/holiman/uint256"
@@ -74,10 +76,16 @@ type DepositContract interface {
 	IsDepositAction(sig [4]byte) bool
 }
 
-func GetDepositInfo(tx kv.Tx, addr types.Address) *Info {
+// GetDepositInfo returns the deposit of an address with its reward rates, or nil
+// when the address has no deposit that earns rewards. An error is a failed read
+// of this node's database, never a missing deposit.
+func GetDepositInfo(tx kv.Tx, addr types.Address) (*Info, error) {
 	pubkey, depositAmount, err := rawdb.GetDeposit(tx, addr)
+	if errors.Is(err, rawdb.ErrNoDeposit) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read the deposit of %x: %w", addr, err)
 	}
 
 	var (
@@ -115,11 +123,11 @@ func GetDepositInfo(tx kv.Tx, addr types.Address) *Info {
 
 	case 10:
 		// 10 deposit is reserved for testing purposes only
-		return nil
+		return nil, nil
 
 	default:
 		log.Warn("unknown deposit amount, skipping", "depositEther", depositEther, "addr", addr)
-		return nil
+		return nil, nil
 	}
 
 	return &Info{
@@ -127,7 +135,7 @@ func GetDepositInfo(tx kv.Tx, addr types.Address) *Info {
 		DepositAmount:     depositAmount,
 		RewardPerBlock:    rewardPerBlock,
 		MaxRewardPerEpoch: maxRewardPerEpoch,
-	}
+	}, nil
 }
 
 type Info struct {

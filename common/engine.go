@@ -63,8 +63,9 @@ type ChainHeaderReader interface {
 type N42ChainHeaderReader interface {
 	ChainHeaderReader
 
-	// GetDepositInfo retrieves deposit information for an address.
-	GetDepositInfo(address types.Address) (*uint256.Int, *uint256.Int)
+	// GetDepositInfo retrieves the reward per block and the most per epoch of
+	// an address, both nil without a deposit. An error is a failed local read.
+	GetDepositInfo(address types.Address) (perBlock, perEpoch *uint256.Int, err error)
 
 	// GetAccountRewardUnpaid retrieves unpaid reward for an account.
 	GetAccountRewardUnpaid(account types.Address) (*uint256.Int, error)

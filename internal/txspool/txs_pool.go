@@ -796,9 +796,9 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 
 	if pool.deposit != nil {
 		var depositInfo *deposit.Info
-		if err := pool.bc.DB().View(pool.ctx, func(tx kv.Tx) error {
-			depositInfo = deposit.GetDepositInfo(tx, addr)
-			return nil
+		if err := pool.bc.DB().View(pool.ctx, func(tx kv.Tx) (err error) {
+			depositInfo, err = deposit.GetDepositInfo(tx, addr)
+			return err
 		}); err != nil {
 			log.Warn("Failed to query deposit info from database", "addr", addr, "err", err)
 		}

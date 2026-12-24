@@ -25,7 +25,10 @@ func TestAggSignCheckInvalidSignatureBytes(t *testing.T) {
 func TestDepositInfoNoRecord(t *testing.T) {
 	db := memdb.NewTestDB(t)
 	addr := types.HexToAddress("0x1000000000000000000000000000000000000001")
-	info := DepositInfo(db, addr)
+	info, err := DepositInfo(db, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if info != nil {
 		t.Errorf("expected nil deposit info for unknown address, got %+v", info)
 	}
