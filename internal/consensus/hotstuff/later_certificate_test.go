@@ -70,8 +70,11 @@ func TestLaterCertificateNotAboveACommit(t *testing.T) {
 			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 3), 3, wcBlock(0xB0, 2))}, true},
 		{"d: b is at the same height", a(5), wcBlock(0xB0, 5),
 			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 5), 5, wcBlock(0xB0, 4))}, true},
-		{"nothing: b is one higher", a(5), wcBlock(0xB0, 6),
-			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 6), 6, wcBlock(0xB0, 5))}, false},
+		{"b: b is one higher and names another parent, whose header is missing", a(5), wcBlock(0xB0, 6),
+			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 6), 6, wcBlock(0xB0, 5))}, true},
+		{"above: b is one higher and names k", a(2), a(3), []laterStep{{h: m, view: 5}, hdr(a(3), 3, a(2))}, false},
+		{"nothing: b is two higher and the header between is missing", a(5), wcBlock(0xB0, 7),
+			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 7), 7, wcBlock(0xB0, 6))}, false},
 		{"d: and the headers show another block at b's height", a(5), wcBlock(0xB0, 3),
 			[]laterStep{hdr(a(5), 5, a(4)), hdr(a(4), 4, a(3)), hdr(a(3), 3, a(2)), hdr(wcBlock(0xB0, 3), 3, wcBlock(0xB0, 2))}, true},
 		{"nothing: a header is missing", none, a(4), []laterStep{{h: m, view: 5}, hdr(a(4), 4, a(3)), hdr(a(2), 2, m)}, false},
@@ -313,7 +316,7 @@ func TestLaterCertificateAfterARestart(t *testing.T) {
 				halted := func(when string) {
 					t.Helper()
 					body := m.haltFile()
-					for _, want := range []string{k.Hex(), b.Hex(), haltStays, `"state"`, `"kept_commits"`} {
+					for _, want := range []string{k.Hex(), b.Hex(), haltStays, `"fork_evidence"`} {
 						if !m.s.SafetyHalted() || !strings.Contains(body, want) {
 							t.Fatalf("%s: halted %v, no %q in %q", when, m.s.SafetyHalted(), want, body)
 						}

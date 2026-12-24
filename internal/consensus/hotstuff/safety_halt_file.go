@@ -4,7 +4,8 @@
 // The durable side of the safety halt (safety_halt.go). A restart does not
 // reliably meet the conflicting commit again, so without a record it would
 // bring a halted node back into the vote. The file is the halt: a node that
-// finds it starts halted, until an operator moves it out of the datadir.
+// finds it starts halted. For a found fork on profile 1 the evidence in the
+// stores is one too (fork_evidence.go), and it is written first.
 
 package hotstuff
 
@@ -13,8 +14,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -28,6 +32,10 @@ var errNoHaltDataDir = errors.New("no datadir configured for the safety halt fil
 
 // haltFileRetry is the pause between attempts to write the halt file.
 var haltFileRetry = 10 * time.Second
+
+// haltFileWait is how long the halt file waits for the evidence, whose write may have to wait
+// for another one.
+var haltFileWait = 5 * time.Second
 
 // SafetyHaltFilePath is the halt file's path in dataDir.
 func SafetyHaltFilePath(dataDir string) string {
@@ -76,40 +84,61 @@ func syncHaltDir(dataDir string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-// haltRecord is a halt still to be written.
-type haltRecord struct{ dataDir, evidence, links string }
+// haltRecord is a halt still to be written: the evidence in the stores, if raw has one, and
+// the file.
+type haltRecord struct {
+	dataDir, evidence, links string
 
-// recordSafetyHalt writes the halt file. A failed write is tried again until
-// it succeeds, for the last time when the service stops: until then only this
-// process knows that the node must stay halted.
-func (s *Service) recordSafetyHalt(evidence string) {
-	links := ""
-	if ce := s.consensusEngine(); ce != nil {
-		ce.mu.Lock()
-		links = ce.haltLinks()
-		ce.mu.Unlock()
-	}
-	s.recordSafetyHaltIn(s.engine.DataDir(), evidence, links)
+	raw    []byte
+	stores []kv.RwDB
+	kept   bool // the evidence is in all stores, or there is none; guarded by haltMu
+	tried  atomic.Bool
+
+	mu     sync.Mutex
+	filed  bool
+	failed bool // the file, once
 }
 
-func (s *Service) recordSafetyHaltIn(dataDir, evidence, links string) {
-	err := writeSafetyHaltFile(dataDir, evidence, links)
-	if err == nil {
+// file writes the halt file.
+func (r *haltRecord) file() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.filed {
+		return nil
+	}
+	err := writeSafetyHaltFile(r.dataDir, r.evidence, r.links)
+	r.filed = err == nil || errors.Is(err, errNoHaltDataDir) // no use in trying again
+	if err == nil && r.failed {
+		log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(r.dataDir))
+	}
+	r.failed = err != nil
+	return err
+}
+
+// writeHalt writes the evidence, then the halt file: before it returns with now, otherwise in
+// a goroutine. What fails is tried again until it succeeds, for the last time when the service
+// stops: until then only this process knows that the node must stay halted.
+func (s *Service) writeHalt(r *haltRecord, now bool) {
+	if r == nil {
 		return
 	}
-	log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
-		"do not restart it", "err", err)
-	if errors.Is(err, errNoHaltDataDir) {
+	if r.raw != nil {
+		s.haltUnwritten.Store(r)
+	} else if !s.haltUnwritten.CompareAndSwap(nil, r) {
+		return // the one with the evidence writes the file too
+	}
+	if now && s.writeHaltAgain() {
 		return
 	}
-	s.haltUnwritten.Store(&haltRecord{dataDir, evidence, links})
 	every := haltFileRetry
 	go func() {
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-time.After(every):
+		for wait := now; ; wait = true {
+			if wait {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-time.After(every):
+				}
 			}
 			if s.writeHaltAgain() {
 				return
@@ -118,20 +147,33 @@ func (s *Service) recordSafetyHaltIn(dataDir, evidence, links string) {
 	}()
 }
 
-// writeHaltAgain writes a halt that is not on disk yet, and reports whether none is
-// left to write.
+// writeHaltAgain writes what is not on disk yet of a halt, and reports whether nothing is left
+// to write. The file is written also when the evidence cannot be, or takes too long.
 func (s *Service) writeHaltAgain() bool {
+	s.haltMu.Lock()
+	defer s.haltMu.Unlock()
 	r := s.haltUnwritten.Load()
 	if r == nil {
 		return true
 	}
-	if err := writeSafetyHaltFile(r.dataDir, r.evidence, r.links); err != nil {
-		log.Error("hotstuff: safety halt still NOT recorded on disk", "err", err)
-		return false
+	if !r.kept {
+		late := time.AfterFunc(haltFileWait, func() { _ = r.file() })
+		err := r.keep()
+		late.Stop()
+		if r.kept = err == nil; err != nil {
+			log.Error("hotstuff: the evidence of the found fork is NOT in the stores, it is tried again", "err", err)
+		} else if ce := s.consensusEngine(); ce != nil && r.raw != nil {
+			ce.forkKept.Store(true)
+		}
 	}
-	s.haltUnwritten.Store(nil)
-	log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(r.dataDir))
-	return true
+	err := r.file()
+	if err != nil {
+		log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
+			"do not restart it", "err", err)
+	}
+	s.cleanRecordSoon() // the engine has let go of the other chain by then
+	r.tried.Store(true)
+	return r.kept && (err == nil || errors.Is(err, errNoHaltDataDir)) && s.haltUnwritten.CompareAndSwap(r, nil)
 }
 
 // restoreSafetyHalt halts the node when dataDir holds the halt file, or when

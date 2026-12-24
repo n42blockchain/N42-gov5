@@ -16,8 +16,9 @@
 // vote floor from it (serveViewReport). It still answers requests for
 // certificates: each proves itself and counts toward no floor. Inbound
 // processing continues so the evidence stays observable.
-// The halt is durable (safety_halt_file.go): a restart starts halted until an
-// operator has decided which chain is correct and moved the file away.
+// The halt is durable (safety_halt_file.go): a restart starts halted while the
+// file is there, and on profile 1 while the evidence is in a store
+// (fork_evidence.go). The owner decides which chain is correct.
 //
 // This complements the committed-floor vote rule on the performance line
 // (committed_floor.go there), which refuses to VOTE for a block that does
@@ -61,16 +62,14 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 		e.refuseCommit(qcHash)
 	}
 	metricConflictingCommit.Inc()
-	first := s.safetyHalted.CompareAndSwap(false, true)
+	first := s.haltInMemory()
 	if first {
-		metricSafetyHalted.Set(1)
 		evidence := fmt.Sprintf("source: %s\nincoming QC: view %d block %s\nincoming target number: %d\n"+
 			"conflict height: %d\ncommitted hash at height: %s\nincoming hash at height: %s\n"+
 			"local committed QC: view %d block %s\ncommitted head: %d %s",
 			source, uint64(qcView), qcHash.Hex(), ce.TargetNumber, ce.Height, ce.Committed.Hex(), ce.Incoming.Hex(),
 			uint64(lastView), lastHash.Hex(), ce.CommittedHeadNumber, ce.CommittedHead.Hex())
-		s.recordSafetyHalt(evidence)
-		s.cleanRecordSoon()
+		s.haltOnConflict(ce, evidence, namedCert{qcHash, qcView})
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT -- halting block production and voting on this chain. "+
 		"A verified CommitQC names a block that does not extend this node's committed chain; "+
@@ -83,6 +82,26 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 		"committedHead", ce.CommittedHead, "committedHeadNumber", ce.CommittedHeadNumber,
 		"firstHalt", first)
 	return true
+}
+
+// haltOnConflict writes the halt for an incoming certificate that the chain refused. The other
+// one is that of the committed head, or of the block at the height of the conflict. A caller may
+// be inside a write transaction, so a halt with evidence for the stores is written later.
+func (s *Service) haltOnConflict(ce *consensus.ConflictingCommitError, evidence string, incoming namedCert) {
+	links := ""
+	var certs []QuorumCertificate
+	if e := s.consensusEngine(); e != nil {
+		e.mu.Lock()
+		links = e.haltLinks()
+		for _, own := range []types.Hash{ce.CommittedHead, ce.Committed} {
+			if c := e.forkCertificates([]namedCert{incoming, {hash: own}}, nil); len(c) > len(certs) {
+				certs = c
+			}
+		}
+		e.mu.Unlock()
+	}
+	r := s.newHalt(true, s.engine.DataDir(), evidence, links, certs, s.forkStores())
+	s.writeHalt(r, r.raw == nil)
 }
 
 // isCommitConflict reports whether err is the chain's refusal of a conflicting commit.

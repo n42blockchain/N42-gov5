@@ -290,7 +290,10 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 					return put(tx, crash != "vote store left", 40, 31)
 				})
 				votes(func(tx kv.RwTx) error { return put(tx, crash != "chaindata left", 30, 41) })
-				if !file {
+				if !file { // a stop before the evidence was written
+					none := func(tx kv.RwTx) error { return tx.Delete(modules.HotStuffState, forkEvidenceKey) }
+					m.update(none)
+					votes(none)
 					if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
 						t.Fatal(err)
 					}
@@ -311,14 +314,14 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 					}
 				}
 				// The records are clean, the evidence is beside them: without the file the member
-				// halts again where k's header is stored, and gives no vote where it is not.
+				// halts again.
 				if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
 					t.Fatal(err)
 				}
 				m.start()
 				defer m.stop(false)
-				if !file && !m.s.SafetyHalted() || chVerdict(m.e, m.chain[5].Hash()) == headAllow {
-					t.Fatalf("halted %v", m.s.SafetyHalted())
+				if !m.s.SafetyHalted() || !strings.Contains(m.haltFile(), k.Hex()) {
+					t.Fatalf("halted %v, file %q", m.s.SafetyHalted(), m.haltFile())
 				}
 			})
 		}

@@ -253,6 +253,7 @@ func (e *ConsensusEngine) judgeLater(k types.Hash, v commitViews, b laterCert, l
 		return laterHeld
 	}
 	num, _, _ := e.boundHeader(k)
+	e.ch.fork.pair = [2]namedCert{{k, view}, {b.hash, b.view}}
 	if e.compareByHeaders(k, b.hash).beside() {
 		e.ch.fork.also = evidence // proveFork shows both chains
 	} else {
@@ -286,6 +287,7 @@ func (e *ConsensusEngine) laterOfTwo(a, b types.Hash) string {
 		}
 		left := laterSteps
 		if proof := e.notAbove(p[0], view, p[1], &left); proof != "" {
+			e.ch.fork.pair = [2]namedCert{{p[0], view}, {p[1], later.view}}
 			return laterEvidence(p[0], view, later, true, proof)
 		}
 	}

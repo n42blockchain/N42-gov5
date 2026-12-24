@@ -547,6 +547,8 @@ type ConsensusEngine struct {
 	others atomic.Pointer[[]types.Hash]
 	// kept are the CommitQCs still to be compared, by view (kept_commits.go).
 	kept atomic.Pointer[[]QuorumCertificate]
+	// forkKept: the evidence of a found fork is on disk (fork_evidence.go).
+	forkKept atomic.Bool
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the
@@ -586,6 +588,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		LeastVoteFloor:      max(e.leastFloor, e.collectedFloor),
 		others:              &e.others,
 		kept:                &e.kept,
+		forkKept:            &e.forkKept,
 		seen:                e.others.Load(),
 		SealReservedView:    e.sealReservedView,
 		SealReservedHash:    e.sealReservedHash,

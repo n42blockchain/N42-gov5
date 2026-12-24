@@ -302,7 +302,10 @@ func (m *ffMember) asked(h types.Hash) bool {
 	}
 }
 
+// haltFile is the halt file, after the writes of a halt were tried.
 func (m *ffMember) haltFile() string {
+	m.t.Helper()
+	m.wait("the halt is written", func() bool { r := m.s.haltUnwritten.Load(); return r == nil || r.tried.Load() })
 	body, err := os.ReadFile(SafetyHaltFilePath(m.haltDir))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		m.t.Fatal(err)
@@ -661,7 +664,7 @@ func (m *ffMember) report() bool {
 }
 
 // A certificate that shows two chains is looked at before the view it leads to is
-// entered: when the call returns the halt is on disk, a proposal kept for that view got no
+// entered: when the call returns the member is halted, a proposal kept for that view got no
 // vote, nothing is sent and no view report is answered, after a restart either. On one
 // chain the same certificate moves the view and the proposal gets its vote at once.
 func TestCommitIsComparedBeforeTheViewMoves(t *testing.T) {

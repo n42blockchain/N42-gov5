@@ -859,8 +859,12 @@ type Service struct {
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
 	// production and no outbound consensus message afterwards.
 	safetyHalted atomic.Bool
-	// haltUnwritten: the evidence of a halt whose file could not be written yet.
+	// haltUnwritten: a halt that is not wholly on disk yet.
 	haltUnwritten atomic.Pointer[haltRecord]
+	// haltMu is held while one is written. Nobody waits for it with the engine mutex held.
+	haltMu sync.Mutex
+	// forkNoted: the evidence of a found fork is on disk, or on its way there.
+	forkNoted atomic.Bool
 	// recordDirty asks watchRecord to clean the record (other_chain.go).
 	recordDirty chan struct{}
 	// restoreHalted is set when a lock kept unverified at restore failed a

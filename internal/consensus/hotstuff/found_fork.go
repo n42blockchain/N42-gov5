@@ -4,9 +4,9 @@
 // Two verified commits on different chains, or a commit and the lock (commitBesideLock),
 // profile 1 only. The vote rule that finds
 // them (waiting_commits.go) holds all votes from then on, in memory. Here the finding
-// is made to last: the service writes the safety halt (safety_halt_file.go), and the
-// next start is halted before anything is signed, whatever headers or certificates it
-// still has. An operator lifts it.
+// is made to last: the service writes the evidence (fork_evidence.go) and the safety halt
+// (safety_halt_file.go), and the next start is halted before anything is signed, whatever
+// headers or certificates it still has.
 //
 // The halt is written on proof only. The two certificates were verified before the rule
 // took their blocks. The marker counts as one: it is written for a verified commit and
@@ -15,8 +15,9 @@
 // another block. Canonical rows and the engine's other parent links have no part in it.
 // Without proof the alarm stays in memory; a header missing on the way is fetched.
 //
-// The engine mutex is held from the finding until the write has returned, so nothing is
-// signed in between.
+// The engine mutex is held from the finding until the member is halted in memory, so nothing
+// leaves in between. The writes come after that, in a goroutine: one to a store may have to
+// wait for a block's, whose owner may want the engine mutex.
 
 package hotstuff
 
@@ -43,6 +44,8 @@ type foundFork struct {
 	said string
 	// also names the two certificates where the headers show two chains.
 	also string
+	// pair names the two certificates if they are not just any of a and b.
+	pair [2]namedCert
 }
 
 // boundHeaderReader is a CommittedChainReader that checks a stored header against its
@@ -222,6 +225,7 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 		return false
 	}
 	if e.ch.fork.halt != nil {
+		e.ch.fork.pair = [2]namedCert{{c, view}, {lock.BlockHash, lock.View}}
 		e.ch.fork.halt(fmt.Sprintf("source: commit against the lock\ncommit: block %s view %d\nlock: block %s view %d\ntwo certificates of one view",
 			c.Hex(), uint64(view), lock.BlockHash.Hex(), uint64(lock.View)))
 	}
@@ -229,25 +233,31 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 }
 
 // haltOnFoundFork returns the halt for the engine: at once in memory, so that nothing
-// signed before and not sent yet leaves, then on disk in dataDir. It is called with the
-// engine mutex held and takes no lock.
+// signed before and not sent yet leaves, then on disk: the evidence in the stores and the
+// file in dataDir. It is called with the engine mutex held and waits for nothing.
 func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 	return func(evidence string) {
-		if !s.safetyHalted.CompareAndSwap(false, true) {
+		first := s.haltInMemory()
+		if !first && s.forkNoted.Load() {
 			s.cleanRecordSoon()
-			return // halted before: the first evidence stays
+			return // the first evidence stays
 		}
-		metricSafetyHalted.Set(1)
 		links := ""
+		var certs []QuorumCertificate
 		if ce := s.consensusEngine(); ce != nil {
 			evidence += "\n" + ce.moved() + ce.ch.pulled.String()
 			if applied := s.appliedHeadBlock(); applied.hash != (types.Hash{}) {
 				evidence += fmt.Sprintf("\napplied head: %s", applied.hash.Hex())
 			}
 			links = ce.haltLinks()
+			certs = ce.forkCertificates(ce.ch.fork.certificates(), nil)
 		}
-		s.recordSafetyHaltIn(dataDir, evidence, links)
-		s.cleanRecordSoon() // the engine has let go of the other chain by then
+		r := s.newHalt(first, dataDir, evidence, links, certs, s.forkStores())
+		if r == nil {
+			s.cleanRecordSoon()
+			return
+		}
+		s.writeHalt(r, false) // then the record is cleaned
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+
 			"also after a restart, and moving the file alone does not free it. The owner decides which chain is correct and what happens to the record.",
 			"file", SafetyHaltFilePath(dataDir), "evidence", evidence)

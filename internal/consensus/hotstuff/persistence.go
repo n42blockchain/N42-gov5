@@ -131,6 +131,8 @@ type ConsensusState struct {
 	// kept is the engine's list of commits written beside the record, no part of it
 	// (kept_commits.go).
 	kept *atomic.Pointer[[]QuorumCertificate]
+	// forkKept is the engine's: the list may let go of the other chain.
+	forkKept *atomic.Bool
 
 	// SealReservedView/SealReservedHash reserve, on profile 1, the view of
 	// the last block this leader sealed and released (pushed or written,

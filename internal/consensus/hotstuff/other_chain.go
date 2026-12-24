@@ -15,7 +15,7 @@
 // taken back.
 //
 // A certificate can have been adopted before its chain was found to be another one. Then
-// the last commit goes back to the highest one on the own chain and, after the halt file,
+// the last commit goes back to the highest one on the own chain and, after the evidence,
 // the record on disk too: its slot for an undecided commit and its entry certificate. The
 // lock and what was voted are never lowered. A start does the same again, before anything
 // is signed.
@@ -32,6 +32,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
 )
 
 var errCommitOtherChain = errors.New("hotstuff: the commit is on another chain than one known here")
@@ -256,41 +257,55 @@ func (s *Service) recordStores(voteDB kv.RwDB) []kv.RwDB {
 
 // cleanRecordsAtStart takes certificates of another chain out of the records before these
 // are merged and anything is taken up from them; voteDB is nil without a separate vote
-// store. One found here halts the member, and the file is written before the records. Only
-// the slot of an undecided commit and the entry change, lock and votes stay.
+// store. One found here halts the member, and the evidence and the file are written before the
+// records. Only the slot of an undecided commit and the entry change, lock and votes stay. The
+// evidence of a fork found before halts the member first of all.
 func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
+	stores := s.recordStores(voteDB)
+	s.restoreForkEvidence(stores)
 	ce := s.consensusEngine()
 	if ce == nil || !ce.isProfile1() || ce.ch.chain == nil {
 		return nil
 	}
-	stores := s.recordStores(voteDB)
 	var records []*ConsensusState
+	var certs []QuorumCertificate // all that the stores have
 	for _, db := range stores {
 		if err := db.View(s.ctx, func(tx kv.Tx) error {
 			st, err := LoadConsensusState(tx)
+			if err != nil {
+				return err
+			}
 			if st != nil {
 				records = append(records, st)
+				certs = append(certs, st.LastCommittedQC, st.LockedQC)
+				for _, qc := range []*QuorumCertificate{st.UndecidedCommit, st.EntryQC} {
+					if qc != nil {
+						certs = append(certs, *qc)
+					}
+				}
+			}
+			v, err := tx.GetOne(modules.HotStuffState, keptCommitsKey)
+			if kept, bad := decodeKeptCommits(v); bad == nil { // loadKeptCommits says if not
+				certs = append(certs, kept...)
 			}
 			return err
 		}); err != nil {
 			return err
 		}
 	}
-	if a, b := ce.twoOfOneView(records); a != nil && s.safetyHalted.CompareAndSwap(false, true) {
-		metricSafetyHalted.Set(1)
+	if a, b := ce.twoOfOneView(records); a != nil {
 		log.Error("hotstuff: the consensus record holds verified certificates of one view for two blocks", "view", a.View, "block", a.BlockHash, "other", b.BlockHash)
-		s.recordSafetyHalt(fmt.Sprintf("source: the consensus record at a start\ntwo certificates of view %d: block %s and block %s",
-			uint64(a.View), a.BlockHash.Hex(), b.BlockHash.Hex()))
+		s.haltAtStart(ce, stores, fmt.Sprintf("source: the consensus record at a start\ntwo certificates of view %d: block %s and block %s",
+			uint64(a.View), a.BlockHash.Hex(), b.BlockHash.Hex()), []namedCert{{a.BlockHash, a.View}, {b.BlockHash, b.View}}, certs)
 	}
 	others := ce.othersInRecords(records)
 	if len(others) == 0 {
 		return nil
 	}
 	log.Error("hotstuff: the consensus record holds a certificate of another chain than the committed one", "blocks", others)
-	if s.safetyHalted.CompareAndSwap(false, true) {
-		metricSafetyHalted.Set(1)
-		s.recordSafetyHalt(fmt.Sprintf("source: the consensus record at a start\ncommit of another chain: block %s", others[0].Hex()))
-	}
+	marker := ce.committedMarker()
+	s.haltAtStart(ce, stores, fmt.Sprintf("source: the consensus record at a start\ncommit of another chain: block %s\ncommitted head: block %s",
+		others[0].Hex(), marker.Hex()), []namedCert{{hash: others[0]}, {hash: marker}}, certs)
 	for _, db := range stores {
 		if err := db.Update(s.ctx, func(tx kv.RwTx) error {
 			st, err := LoadConsensusState(tx)
@@ -303,6 +318,21 @@ func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
 		}
 	}
 	return nil
+}
+
+// haltAtStart halts the member for two named certificates and writes that before it returns.
+func (s *Service) haltAtStart(ce *ConsensusEngine, stores []kv.RwDB, evidence string, named []namedCert, from []QuorumCertificate) {
+	first := s.haltInMemory()
+	ce.mu.Lock()
+	links, certs := ce.haltLinks(), ce.forkCertificates(named, from)
+	ce.mu.Unlock()
+	s.writeHalt(s.newHalt(first, s.engine.DataDir(), evidence, links, certs, stores), true)
+}
+
+func (e *ConsensusEngine) committedMarker() types.Hash {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.canonicalHeadHash()
 }
 
 // twoOfOneView returns two certificates of the records that are of one view, name two blocks
@@ -389,24 +419,16 @@ func (s *Service) watchRecord() {
 	}
 }
 
-// foundFork reports whether two commits on two chains were found.
-func (e *ConsensusEngine) foundFork() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.ch.forked != (types.Hash{})
-}
-
 // tryCleanRecord writes the record of a halted member again and reports whether that is
-// done: a write leaves out what lies on the other chain (offOtherChain), and has the commits
-// that the halt rests on beside it (kept_commits.go).
+// done: a write leaves out what lies on the other chain (offOtherChain).
 func (s *Service) tryCleanRecord() bool {
 	ce := s.consensusEngine()
 	if s.db == nil || ce == nil {
 		return true
 	}
 	state := ce.SnapshotState() // waits until the engine has let go of the other chain
-	if state.seen == nil && !ce.foundFork() {
-		return true
+	if state.seen == nil {
+		return true // no fork was found
 	}
 	for _, db := range s.recordStores(s.voteDB) {
 		if err := db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }); err != nil {

@@ -20,8 +20,7 @@ import (
 // A commit of block 7 is known, and its headers down to block 6. A pulled range is compared
 // with it block by block. On its chain everything goes on, also above it. On another chain
 // block 5 goes on, since nothing shows its place yet, and block 6 does not. If the range is
-// certified the member halts, and holds its votes at each later start, also without the
-// halt file.
+// certified the member halts, also at each later start, with the halt file and without it.
 func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -98,7 +97,7 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 						}
 					}
 					m.start()
-					if m.s.SafetyHalted() != file {
+					if !m.s.SafetyHalted() || m.haltFile() == "" {
 						t.Fatalf("halt file %v: halted %v", file, m.s.SafetyHalted())
 					}
 					m.update(func(tx kv.RwTx) error { rawdb.WriteHeader(tx, pulled[1]); return nil })
