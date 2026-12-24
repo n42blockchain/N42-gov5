@@ -139,9 +139,13 @@ func (sdb *IntraBlockState) commitBlockShardsLoaded(chainRules *params.Rules, sh
 	for addr := range sdb.journal.dirties {
 		sdb.stateObjectsDirty[addr] = struct{}{}
 	}
-	sdb.forEachFoldPending(func(addr types.Address, _ *BalanceIncrease) {
-		sdb.stateObjectsDirty[addr] = struct{}{}
-	})
+	if prepMarkLive && deferred != nil {
+		sdb.markLiveFoldPending(shards)
+	} else {
+		sdb.forEachFoldPending(func(addr types.Address, _ *BalanceIncrease) {
+			sdb.stateObjectsDirty[addr] = struct{}{}
+		})
+	}
 	buckets := make([][]types.Address, shards)
 	per := len(sdb.stateObjects)/shards + 1
 	for k := range buckets {
@@ -207,6 +211,56 @@ func (sdb *IntraBlockState) commitBlockShardsLoaded(chainRules *params.Rules, sh
 	sdb.clearJournalAndRefund()
 	ph.Reset = time.Since(t3)
 	return logs, nil
+}
+
+// prepMarkLive is N42_PREP_MARK_LIVE (default off). The dirty set is read here
+// for live objects only: a credit loaded for its shard has no object and is
+// written as changed without a look at it. With the switch on, the fold's marked
+// credits go into the dirty set only when they are live: in a full transfer
+// block a few of ~278k, whose map inserts took ~42 ms on one goroutine.
+var prepMarkLive = os.Getenv("N42_PREP_MARK_LIVE") == "1"
+
+// PrepMarkLiveOn reports N42_PREP_MARK_LIVE.
+func PrepMarkLiveOn() bool { return prepMarkLive }
+
+// SetPrepMarkLiveForTest switches N42_PREP_MARK_LIVE and returns the restore.
+func SetPrepMarkLiveForTest(on bool) func() {
+	prev := prepMarkLive
+	prepMarkLive = on
+	return func() { prepMarkLive = prev }
+}
+
+// markLiveFoldPending puts the marked credits that have a live object into the
+// dirty set. The look-ups only read and are split over workers goroutines.
+func (sdb *IntraBlockState) markLiveFoldPending(workers int) {
+	n := len(sdb.foldBIs)
+	if n == 0 {
+		return
+	}
+	per := (n + workers - 1) / workers
+	live := make([][]types.Address, (n+per-1)/per)
+	var wg sync.WaitGroup
+	for c := range live {
+		wg.Add(1)
+		go func(c int) {
+			defer wg.Done()
+			for i := c * per; i < min((c+1)*per, n); i++ {
+				if !sdb.foldBIs[i].fold {
+					continue
+				}
+				addr := sdb.foldCredits[i]
+				if _, ok := sdb.stateObjects[addr]; ok {
+					live[c] = append(live[c], addr)
+				}
+			}
+		}(c)
+	}
+	wg.Wait()
+	for _, l := range live {
+		for _, addr := range l {
+			sdb.stateObjectsDirty[addr] = struct{}{}
+		}
+	}
 }
 
 // creditedLoad is a pending balance increase's account read for the

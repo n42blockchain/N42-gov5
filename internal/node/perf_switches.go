@@ -9,6 +9,7 @@ import (
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/changeset"
+	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/modules/state/commitment"
 )
 
@@ -22,6 +23,7 @@ func logPerfSwitches() {
 		"entryPack", qmdb.EntryPackOn(),
 		"changesetPack", changeset.Packed(),
 		"historyFoldWorkers", foldWorkers, "historyFoldBehindMax", foldBehind,
+		"prepMarkLive", state.PrepMarkLiveOn(),
 		"qflushReady", internal.LagWriteQFlushReady(),
 		"shardDeact", qmdb.ShardDeactWorkers, "shardFold", qmdb.ShardFoldWorkers,
 		"shardWindow", qmdb.ShardWindowWorkers, "captureWorkers", qmdb.CaptureWorkers, "packDelOnce", qmdb.PackDelOnceOn(), "rootOpsWorkers", commitment.RootOpsWorkers())
