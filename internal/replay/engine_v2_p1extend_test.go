@@ -271,6 +271,8 @@ type p1xRun struct {
 	autoTopup  bool
 	tailBundle string // --p1-tail-bundle
 	witness    bool   // --block-witness
+
+	sourceRewards bool // --p1-source-rewards
 }
 
 func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
@@ -301,6 +303,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.AutoTopup = r.autoTopup
 	cfg.Profile1TailBundle = r.tailBundle
 	cfg.WriteBlockWitness = r.witness
+	cfg.Profile1SourceRewards = r.sourceRewards
 	cfg.StatsFile = filepath.Join(r.dst, "stats.json")
 	cfg.LogFile = filepath.Join(r.dst, "replay.log")
 	cfg.ProgressFn = r.progress

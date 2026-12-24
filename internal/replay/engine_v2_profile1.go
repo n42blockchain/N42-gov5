@@ -353,6 +353,9 @@ func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	rewards := p1Rewards(cfg, ibs, h.Coinbase)
 	if e.cfg.Profile1SourceRewards && src != nil {
 		if bd, ok := src.Body().(*block.Body); ok && bd != nil {
+			if _, err := bd.Unread(); err != nil {
+				return p1Exec{}, fmt.Errorf("rewards of source block %d: %w", src.Number64().Uint64(), err)
+			}
 			for _, r := range bd.Rewards {
 				if r.Amount != nil && !r.Amount.IsZero() {
 					ibs.AddBalance(r.Address, r.Amount)

@@ -71,3 +71,14 @@ func TestP1SourceRewardsRefusesUnreadRewards(t *testing.T) {
 	require.ErrorIs(t, err, rawdb.ErrRecordLength)
 	require.ErrorContains(t, err, "rewards of source block 2")
 }
+
+// The same with the rewards credited in the Profile 1 blocks.
+func TestP1ReplayStopsAtUnreadSourceRewards(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1_000_000))
+	_, err := env.run(t, p1xRun{dst: t.TempDir(), to: 6, sourceRewards: true})
+	require.NoError(t, err)
+	damageRewards(t, env.src.dir, 2)
+	_, err = env.run(t, p1xRun{dst: t.TempDir(), to: 6, sourceRewards: true})
+	require.ErrorIs(t, err, rawdb.ErrRecordLength)
+	require.ErrorContains(t, err, "rewards of source block 2")
+}
