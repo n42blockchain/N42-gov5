@@ -184,7 +184,7 @@ func TestWaitingCommitsCost(t *testing.T) {
 	chVerdict(r.a.e, child)
 	before := r.chain.headerReads()
 	chVerdict(r.a.e, child)
-	if n := r.chain.headerReads() - before; n > waitingCommitsPerCheck+8 {
+	if n := r.chain.headerReads() - before; n > waitingCommitsPerCheck+maxLaterMissing+8 {
 		t.Fatalf("%d header reads in one check", n)
 	}
 	r.commit(child, 5010) // its walk goes on where the last one stopped
@@ -547,14 +547,23 @@ func TestCommitsFarBelowTheMarker(t *testing.T) {
 			before := r.chain.headerReads()
 			v := chVerdict(r.a.e, wcBlock(0xA0, at+1))
 			checks++
-			if n := r.chain.headerReads() - before; n > chMaxWalk+2*waitingCommitsPerCheck {
+			if n := r.chain.headerReads() - before; n > chMaxWalk+laterSteps+3*waitingCommitsPerCheck {
+				// 1280 below the marker, 256 for the later certificates, 16 looks for a header, and
+				// up to 32 for the sides of the 21 commits and the block that is asked about
 				t.Fatalf("check %d read %d headers", checks, n)
 			}
 			_, waiting, forked := r.state()
-			if checks < 4 && (v != headAllow || waiting != 21 || forked != (types.Hash{})) {
+			if !onChain && checks > 1 && forked == low {
+				break // the later commits just above it show it before the pass is there
+			}
+			want := headAllow
+			if checks == 1 { // the headers of 16 of the 21 commits are looked for, the others hold the votes
+				want = headWait
+			}
+			if checks < 4 && (v != want || waiting != 21 || forked != (types.Hash{})) {
 				t.Fatalf("check %d: %v, %d wait, forked %x", checks, v, waiting, forked)
 			}
-			if onChain && waiting == 0 && forked == (types.Hash{}) || !onChain && waiting == 1 && forked == low {
+			if onChain && waiting == 0 && forked == (types.Hash{}) {
 				break
 			}
 			if checks == 6 {
@@ -564,7 +573,7 @@ func TestCommitsFarBelowTheMarker(t *testing.T) {
 			r.chain.head = wcBlock(0xA0, at+1)
 			r.chain.mu.Unlock()
 		}
-		if n := r.chain.headerReads() - start; n > top+200 {
+		if n := r.chain.headerReads() - start; n > top+laterSteps+200 {
 			t.Fatalf("%d headers read for %d blocks", n, top)
 		}
 	}

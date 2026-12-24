@@ -27,7 +27,8 @@ type fakeCommittedChain struct {
 	present   bool
 	atGenesis bool
 	headErr   error
-	reads     int // HeaderInfo calls
+	reads     int                // HeaderInfo calls
+	readOf    map[types.Hash]int // the same by block, counted if set
 }
 
 func (c *fakeCommittedChain) headerReads() int {
@@ -117,6 +118,9 @@ func (c *fakeCommittedChain) HeaderInfo(h types.Hash) (uint64, types.Hash, bool)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.reads++
+	if c.readOf != nil {
+		c.readOf[h]++
+	}
 	hdr, ok := c.headers[h]
 	return hdr.num, hdr.parent, ok
 }

@@ -560,9 +560,13 @@ func TestCommitWithoutItsHeaderHoldsOtherVotes(t *testing.T) {
 				want("header missing", headWait, c20, child)
 				want("header missing", headWait, higher, onLock) // the lock does not show where it stands
 				reads := chain.headerReads()
+				chain.readOf = map[types.Hash]int{}
 				want("header missing", headWait, sibling, a1)
-				if n := chain.headerReads() - reads; n > 5 {
-					t.Fatalf("%d header reads for two verdicts: the walk went below the marker", n)
+				if chain.readOf[tip] != 0 {
+					t.Fatal("the walk went below the marker")
+				}
+				if n := chain.headerReads() - reads; n > 12 { // only the commit, the lock and the two blocks
+					t.Fatalf("%d header reads for two verdicts: %x", n, chain.readOf)
 				}
 				chain.add(c20, a1)
 				want("header here", headAllow, c20, child)
