@@ -162,6 +162,11 @@ Consensus and execution:
   the single `state` key and has no table scan. The rule in section 1 still
   holds.
 
+- **Memory.** A chain with a gas limit of 480M needs 8 GB of memory a member and
+  `GOMEMLIMIT` set; at 30M nothing changes. The bodies that one member holds are
+  bounded by 8 times the longest block its gas limit allows
+  (params/profile1_block_bytes.go).
+
 Start-up refusals (the process exits with an error; nothing is written):
 
 - `parallel_evm` (Block-STM) on Profile 1 (profile1_startup.go:64, 134-146).
