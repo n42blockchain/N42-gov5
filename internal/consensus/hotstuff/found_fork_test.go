@@ -524,7 +524,15 @@ func TestFoundForkNeedsProof(t *testing.T) {
 			return nil
 		}},
 		{name: "the marker's block at another height", commit: ffCommitA2, linked: 4, damage: func(m *ffMember, tx kv.RwTx) error {
-			return rawdb.WriteHeaderNumber(tx, m.chain[4].Hash(), 5)
+			h := m.chain[4].Hash()
+			raw, err := tx.GetOne(modules.Headers, modules.HeaderKey(4, h))
+			if err != nil {
+				return err
+			}
+			if err := tx.Put(modules.Headers, modules.HeaderKey(5, h), slices.Clone(raw)); err != nil {
+				return err
+			}
+			return rawdb.WriteHeaderNumber(tx, h, 5)
 		}},
 		{name: "a header is missing", commit: ffCommitK, linked: 4, fetch: 4, damage: func(m *ffMember, tx kv.RwTx) error {
 			return tx.Delete(modules.Headers, modules.HeaderKey(4, m.chain[4].Hash()))
@@ -575,6 +583,50 @@ func TestFoundForkNeedsProof(t *testing.T) {
 				t.Fatalf("%d halts, want %d", halts, want)
 			}
 		})
+	}
+}
+
+// A commit and a later lock are proof of two chains only by headers of their own hash.
+// Until then the votes wait and nothing is written; a repaired header ends the wait.
+func TestCommitBesideTheLockNeedsProof(t *testing.T) {
+	for _, beside := range []bool{true, false} {
+		m := newFFMember(t, false, 19)
+		m.store(m.k)
+		commit := m.commits[2] // of block 2, below the lock on block 4
+		if beside {
+			commit = m.kQC
+		} else {
+			wrong := ffHeader(t, 3, types.Hash{0xEE}, 20, nil)
+			wrong.SetHash(m.chain[3].Hash())
+			m.store(wrong)
+			m.update(func(tx kv.RwTx) error { return rawdb.WriteCanonicalHash(tx, types.Hash{0xEE}, 2) })
+		}
+		h := p1StartHotStuff(t, m.setup, false)
+		h.SetCommittedChain(NewDBCommittedChain(context.Background(), m.db))
+		e := h.Engine()
+		if err := h.EnableH2V4(csStartIdentity); err != nil {
+			t.Fatal(err)
+		}
+		halts := 0
+		e.setForkHalt(func(string) { halts++ })
+		lock := p1VoteQC(t, m.setup, csStartIdentity, 27, m.chain[4].Hash())
+		e.mu.Lock()
+		e.roundState.UpdateLockedQC(&lock)
+		e.ch.src.known.hash, e.ch.src.known.view = commit.BlockHash, commit.View
+		e.mu.Unlock()
+		if err := e.commitAgainstLock(); (err != nil) != beside || halts != map[bool]int{true: 1}[beside] {
+			t.Fatalf("beside %v: %v, %d halts", beside, err, halts)
+		}
+		m.store(m.chain[5])
+		if v := chVerdict(e, m.chain[5].Hash()); v != headWait {
+			t.Fatalf("beside %v: %v, want wait", beside, v)
+		}
+		if !beside {
+			m.store(m.chain[3])
+			if waits, _, err := e.WaitsForCommit(); waits || err != nil || halts != 0 || chVerdict(e, m.chain[5].Hash()) != headAllow {
+				t.Fatalf("repaired: waits %v, %v, %d halts", waits, err, halts)
+			}
+		}
 	}
 }
 
@@ -656,6 +708,12 @@ func TestCommitIsComparedBeforeTheViewMoves(t *testing.T) {
 					committed = m.k.Hash()
 				}
 				bring(m, view, p1CommitQC(t, m.setup, csStartIdentity, view-1, committed))
+				m.e.mu.Lock()
+				voted, _, _, _ := m.e.roundState.VoteCommitments()
+				m.e.mu.Unlock()
+				if fork && voted != 0 {
+					t.Fatalf("a vote of view %d was signed", voted)
+				}
 				written, answered := m.haltFile() != "", m.report()
 				if written != fork || answered == fork {
 					t.Fatalf("halt written %v, view report answered %v", written, answered)
@@ -723,6 +781,27 @@ func TestOlderCommitOfAnyMessageIsCompared(t *testing.T) {
 			}
 			m.stop(false)
 		}
+	}
+}
+
+// A message that was signed before the halt and waits for its sender does not leave after it.
+func TestSignedMessageDoesNotLeaveAfterTheHalt(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.start()
+	defer m.stop(false)
+	vote := &ConsensusMsg{Type: MsgVote, Payload: &Vote{View: 26, BlockHash: m.chain[5].Hash(), Signature: m.commits[4].AggregateSignature}}
+	send := func() {
+		m.s.handleBroadcast(EngineOutput{Type: OutputBroadcast, Message: vote}, time.Now())
+		m.s.handleSendToValidator(EngineOutput{Type: OutputSendToValidator, Message: vote, Target: 1}, time.Now())
+	}
+	send()
+	m.wait("both leave", func() bool { return m.net.count() == 2 })
+	m.s.haltOnFoundFork(m.haltDir)("test")
+	send()
+	time.Sleep(200 * time.Millisecond)
+	if n := m.net.count(); n != 2 {
+		t.Fatalf("%d messages left", n)
 	}
 }
 
