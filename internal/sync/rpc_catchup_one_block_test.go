@@ -3,7 +3,15 @@ package sync
 import (
 	"testing"
 
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/common/utils"
+	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/internal/syncanchor"
+	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
 // A range answer may hold one block. The first range of a round starts at the
@@ -58,5 +66,68 @@ func TestCatchUpOwnHeadAloneEndsTheRound(t *testing.T) {
 	}
 	if got := net.chain.appliedNumber(); got != 100 {
 		t.Fatalf("applied %d, want 100", got)
+	}
+}
+
+// refuseAbove makes p refuse requests of more than most blocks that start
+// above height from.
+func refuseAbove(net *harnessNet, p *harnessPeer, from, most uint64) {
+	net.fp.sendFn = func(msg interface{}, pid peer.ID) (network.Stream, error) {
+		if r, ok := msg.(*sync_pb.BodiesByRangeRequest); ok && pid == p.id {
+			p.mode = harnessHonest
+			if r.Count > most && utils.ConvertH256ToUint256Int(r.StartBlockNumber).Uint64() > from {
+				p.mode = harnessRefuse
+			}
+		}
+		return net.send(msg, pid)
+	}
+}
+
+// A peer that has only the own head does not keep the round from halving a
+// range that the other peer refuses. The peer order varies from try to try.
+func TestCatchUpHalvesBesideAnOwnHeadAnswer(t *testing.T) {
+	for name, from := range map[string]uint64{"every long range": 0, "long ranges above the head": 101} {
+		for try := 0; try < 12; try++ {
+			all := anchorChain(140, allVerified)
+			net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+			net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+			net.addPeer(136, harnessHonest, all[:101]...)
+			b := net.addPeer(136, harnessHonest, all[:137]...)
+			b.maxServe = 8
+			refuseAbove(net, b, from, 16)
+			net.svc.enqueueCatchUp(136)
+			if got := net.chain.appliedNumber(); got != 134 {
+				t.Fatalf("%s: applied %d, want 134; asked %v", name, got, b.askedRanges())
+			}
+		}
+	}
+}
+
+// Without a QC in the headers every stretch is anchored through commit_qc/1,
+// again after each one that moved the head.
+func TestCatchUpWithOneBlockAnswersAndNoHeaderQC(t *testing.T) {
+	all := anchorChain(140, nil)
+	net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+	p := net.addPeer(136, harnessHonest, all[:137]...)
+	p.maxServe = 1
+	net.svc.commitQCAnchorOverride = func(_ peer.ID, r syncwire.CommitQCRequest) ([]*block.Header, types.Hash, bool) {
+		h := all[r.Number].Header().(*block.Header)
+		return []*block.Header{h}, h.Hash(), true
+	}
+	net.svc.CatchUp()
+	if got := net.chain.appliedNumber(); got != 136 {
+		t.Fatalf("applied %d after one round, want 136; %d requests", got, p.askedCount())
+	}
+}
+
+// A peer that sent the own head is not backed off for having nothing above it.
+func TestCatchUpOwnHeadAnswerIsNoFailure(t *testing.T) {
+	all := anchorChain(140, allVerified)
+	net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+	net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+	p := net.addPeer(103, harnessHonest, all[:101]...)
+	net.svc.CatchUpTo(103)
+	if st := net.svc.catchUpBook.snapshot(p.id); p.askedCount() != 2 || st.failures != 0 || !st.until.IsZero() {
+		t.Fatalf("%d requests, %d failures, back-off %v", p.askedCount(), st.failures, st.until)
 	}
 }

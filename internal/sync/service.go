@@ -153,9 +153,12 @@ type Service struct {
 	// that the current catch-up round's last response imported, 0 if none
 	// (owner goroutine only, rpc_catchup.go).
 	catchUpWindowCut uint64
-	// catchUpOwnHead: a peer answered the current catch-up round with the own
-	// head alone (owner goroutine only, rpc_catchup.go).
-	catchUpOwnHead bool
+	// catchUpOwnHead: a peer answered the last range request with the own head
+	// alone; catchUpRefused: one refused it. catchUpHeadPeers holds the peers
+	// that sent the own head in this round. All guarded by catchingUp.
+	catchUpOwnHead   bool
+	catchUpRefused   bool
+	catchUpHeadPeers map[peer.ID]struct{}
 	// commitsRefused: the current catch-up ends since a commit conflicts with
 	// the committed chain, or commits fail for too many blocks
 	// (range_commit.go; owner goroutine only).

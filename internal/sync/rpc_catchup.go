@@ -518,7 +518,8 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	lookaheadHead := currentBlockNumberOrZero(s.cfg.chain)
 	var lastLookahead uint64
 	askedCommitQC, askedAbove := false, false
-	s.catchUpOwnHead = false
+	var anchoredTo uint64
+	s.catchUpHeadPeers = nil
 	peers = s.orderCatchUpPeers(peers, start)
 	for attempt := 0; attempt <= maxForkBacktrack; {
 		if start > target || s.commitsRefused {
@@ -537,8 +538,8 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 		log.Info("hotstuff catch-up: requesting range",
 			"from", start, "to", end, "target", target, "self", self.Uint64(), "peers", len(peers), "attempt", attempt)
 		done, allRejected := s.catchUpRangeTo(req, peers, authorized, start, end, target)
-		if allRejected && askedAbove && lookahead == 0 {
-			return // nothing above the own head is served
+		if allRejected && askedAbove && !s.catchUpRefused && lookahead == 0 {
+			return // every peer answered: nothing above the own head
 		}
 		if allRejected && count > 1 {
 			countCap = count / 2
@@ -551,11 +552,10 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 			// answer sends the block we have. It is on our branch: go on above it.
 			if s.catchUpOwnHead && !askedAbove {
 				askedAbove = true
-				if cur := currentBlockNumberOrZero(s.cfg.chain); cur == self.Uint64() {
-					if next := s.appliedAuthedTop(cur) + 1; next <= target {
-						start = next
-						continue
-					}
+				if next := s.appliedAuthedTop(currentBlockNumberOrZero(s.cfg.chain)) + 1; next > start && next <= target {
+					start = next
+					countCap = catchUpWindowBlocks()
+					continue
 				}
 			}
 			// S1 enforce: a stretch without an embedded QC (n42-26 leaders do
@@ -581,7 +581,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 				continue
 			}
 			// v1.1: a tail no fetched header anchors is anchored by
-			// commit_qc/1 (sync standard §5.2), once per round.
+			// commit_qc/1 (sync standard §5.2), once per stretch that it anchored.
 			if !askedCommitQC && syncanchor.Current() == syncanchor.Enforce && s.anchors.tailLen() > 0 {
 				askedCommitQC = true
 				if s.anchorTailViaCommitQC(peers, authorized) > 0 {
@@ -590,6 +590,10 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 					// have reached them yet.
 					cur := currentBlockNumberOrZero(s.cfg.chain)
 					if reached := s.appliedAuthedTop(cur); reached < target {
+						if reached > anchoredTo {
+							anchoredTo, lookahead = reached, 0
+							askedCommitQC, askedAbove = false, false
+						}
 						start = reached + 1
 						if authorized && reached == cur && !s.headIsSnapshotPivot(cur) {
 							start = cur
@@ -628,6 +632,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 	heldOnly := false // S1 enforce: a range arrived but nothing in it was anchored yet
 	var reached uint64
 	rejected := 0
+	s.catchUpOwnHead, s.catchUpRefused = false, false
 	h := hostOf(s.cfg.p2p)
 	for i, pid := range peers {
 		if progressed && !s.catchUpCanExtend([]peer.ID{pid}, reached, highest) {
@@ -640,12 +645,16 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			continue
 		}
 		timeout, withinClaim := s.catchUpPeerRequest(pid, req, highest)
+		if _, ok := s.catchUpHeadPeers[pid]; ok {
+			withinClaim = false // it has shown where it stands, whatever it claims
+		}
 		ctx, cancel := context.WithTimeout(s.ctx, timeout)
 		tReq := time.Now()
 		fetched, err := s.catchUpFetch(ctx, pid, req)
 		cancel()
 		if err != nil {
 			rejected++
+			s.catchUpRefused = true
 			s.noteCatchUpRequestFailed(pid, err, withinClaim)
 			log.Warn("hotstuff catch-up: range request failed",
 				"peer", pid.String()[:12], "from", start, "to", highest, "err", err)
@@ -660,6 +669,10 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		s.noteCatchUpServed(pid, len(fetched), time.Since(tReq))
 		if len(fetched) == 1 && start < highest && s.isOwnHead(fetched[0]) {
 			s.catchUpOwnHead = true
+			if s.catchUpHeadPeers == nil {
+				s.catchUpHeadPeers = make(map[peer.ID]struct{})
+			}
+			s.catchUpHeadPeers[pid] = struct{}{}
 			continue // nothing new: another peer may send more
 		}
 		// Drop nil entries defensively — a partially decoded chunk stream can
