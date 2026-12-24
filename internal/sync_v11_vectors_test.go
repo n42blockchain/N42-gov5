@@ -159,6 +159,10 @@ func TestSyncV11Vectors(t *testing.T) {
 		return spec{name, note, resp, p, fl}
 	}
 	badRange, badRangeFields := rangeReq(1, 0, 0, 0)
+	tightServer := *resp
+	tightServer.OwnBytes = blockLen(6) + 1
+	tight := &tightServer
+	ownReq, ownFields := rangeReq(7, 3, 0, 0)
 	qcReq := func(number uint64, h types.Hash) ([]byte, map[string]interface{}) {
 		return syncwire.CommitQCRequest{Number: number, Hash: h}.Encode(), map[string]interface{}{"number": number, "hash": h.Hex()}
 	}
@@ -198,6 +202,7 @@ func TestSyncV11Vectors(t *testing.T) {
 			rng("complete", "bodies of 7..9: three blocks and END reason 0 (COMPLETE)", 7, 3, 0, 0),
 			rng("headers_only", "HEADERS_ONLY over 6..9: four RLP headers", 6, 4, 0, syncwire.FlagHeadersOnly),
 			rng("byte_budget", fmt.Sprintf("max_bytes = len(block 7) + 1 = %d: the first block is always sent, block 8 would overflow, END reason 1 (BYTE_BUDGET)", blockLen(6)+1), 7, 3, blockLen(6)+1, 0),
+			{"own_limit", fmt.Sprintf("the server's own limit is len(block 7) + 1 = %d, below max_bytes: the first two blocks are sent all the same, END reason 1 (BYTE_BUDGET) with next 9", blockLen(6)+1), tight, ownReq, ownFields},
 			rng("canonical_end", fmt.Sprintf("8..12 with the committed head at %d: END reason 3 (CANONICAL_END) after block %d", committed, committed), 8, 5, 0, 0),
 			rng("empty_range", fmt.Sprintf("start above the committed head %d: zero chunks, END next = start, reason 3", committed), committed+1, 4, 0, 0),
 			rng("not_available", "bodies below the earliest held body (the server joined at pivot 6): zero chunks, END reason 4 (NOT_AVAILABLE)", 2, 2, 0, 0),

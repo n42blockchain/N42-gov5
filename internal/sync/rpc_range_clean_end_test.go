@@ -95,7 +95,7 @@ func TestRangeServerEndsCleanlyAtMissingBlockAfterPrefix(t *testing.T) {
 }
 
 // The per-reply byte cap ends the reply cleanly with the blocks sent so far,
-// and always sends at least the first block.
+// and always sends the first two blocks.
 func TestRangeServerByteCapEndsReplyCleanly(t *testing.T) {
 	data, err := encodeBlockChunkPayload(syncTSmallBlock(1))
 	if err != nil {
@@ -112,7 +112,9 @@ func TestRangeServerByteCapEndsReplyCleanly(t *testing.T) {
 	}{
 		{"two fit", size*2 + size/2, 2},
 		{"exactly two", size * 2, 2},
-		{"cap below one block still sends one", size / 2, 1},
+		{"cap below one block still sends two", size / 2, 2},
+		{"cap below two blocks still sends two", size + size/2, 2},
+		{"three fit", size*3 + size/2, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rangeReplyByteCap = tc.cap

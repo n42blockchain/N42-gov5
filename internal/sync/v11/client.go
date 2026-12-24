@@ -198,6 +198,7 @@ func ReadCode(r io.Reader, n int) ([][]byte, error) {
 // loopback peers (tests, vectors) with exactly the bytes a stream carries.
 type Responder struct {
 	Range    RangeSource
+	OwnBytes uint64 // the server's own limit on a range reply, 0 = the default
 	CommitQC func() CommitQCSource
 	State    *Server
 	Earliest uint64
@@ -223,7 +224,11 @@ func (s *Responder) Respond(proto string, req []byte) []byte {
 		if err != nil {
 			return invalid(err)
 		}
-		ServeRangeV2(s.Range, r, write)
+		own := s.OwnBytes
+		if own == 0 {
+			own = syncwire.MaxRangeReplyBytes
+		}
+		ServeRangeV2Within(s.Range, r, own, write)
 	case syncwire.ProtocolCommitQC:
 		r, err := syncwire.DecodeCommitQCRequest(req)
 		if err != nil {

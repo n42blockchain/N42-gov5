@@ -111,6 +111,34 @@ func TestRangeV2ServeAndRead(t *testing.T) {
 	}
 }
 
+// The server's own limit never ends a reply before its second block; the
+// requester's max_bytes still does.
+func TestRangeV2OwnLimitSendsTwoBlocks(t *testing.T) {
+	src := &fakeRangeSource{blocks: v11Chain(20), head: 15}
+	one := blockLen(t, src.blocks[1])
+	for _, tc := range []struct {
+		name     string
+		own, max uint64
+		served   uint64
+	}{
+		{"own limit below one block", 1, 0, 2},
+		{"own limit for one block", one + 1, 0, 2},
+		{"own limit for three blocks", 3*one + one/2, 0, 3},
+		{"max_bytes for one block", one + 1, one + 1, 1},
+		{"max_bytes for one block, own limit larger", 10 * one, one + 1, 1},
+	} {
+		req := syncwire.RangeRequest{Start: 1, Count: 10, MaxBytes: tc.max}
+		var buf bytes.Buffer
+		end := ServeRangeV2Within(src, req, tc.own, func(b []byte) bool { buf.Write(b); return true })
+		if end.Next != 1+tc.served || end.Reason != syncwire.ReasonByteBudget {
+			t.Fatalf("%s: END %+v, want %d served", tc.name, end, tc.served)
+		}
+		if res, err := ReadRangeV2(&buf, req, nil); err != nil || uint64(len(res.Blocks)) != tc.served {
+			t.Fatalf("%s: read back: %v", tc.name, err)
+		}
+	}
+}
+
 func TestRangeV2BelowEarliestIsNotAvailable(t *testing.T) {
 	src := &fakeRangeSource{blocks: v11Chain(20), head: 20, earliest: 10}
 	wire, end := serveV2(src, syncwire.RangeRequest{Start: 5, Count: 3})

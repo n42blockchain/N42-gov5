@@ -104,17 +104,13 @@ func (r RangeRequest) Encode() []byte {
 // HeadersOnly reports the HEADERS_ONLY flag.
 func (r RangeRequest) HeadersOnly() bool { return r.Flags&FlagHeadersOnly != 0 }
 
-// Budget is the decoded-byte budget a server applies: min(max_bytes or
-// 64 MiB, 128 MiB).
-func (r RangeRequest) Budget() uint64 {
-	b := r.MaxBytes
-	if b == 0 {
-		b = DefaultRangeBytes
+// MaxBytesOrDefault is the byte budget the requester gives: max_bytes, or
+// 64 MiB for 0.
+func (r RangeRequest) MaxBytesOrDefault() uint64 {
+	if r.MaxBytes == 0 {
+		return DefaultRangeBytes
 	}
-	if b > MaxRangeReplyBytes {
-		b = MaxRangeReplyBytes
-	}
-	return b
+	return r.MaxBytes
 }
 
 // DecodeRangeRequest decodes and validates a bodies_by_range/2 request.

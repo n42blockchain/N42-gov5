@@ -49,8 +49,16 @@ func EncodeBlockPayload(b block.IBlock) ([]byte, error) {
 // the committed head (CANONICAL_END) or at a missing or unlinked block or a
 // body below the earliest held (NOT_AVAILABLE).
 func ServeRangeV2(src RangeSource, req syncwire.RangeRequest, write func([]byte) bool) syncwire.RangeEnd {
+	return ServeRangeV2Within(src, req, syncwire.MaxRangeReplyBytes, write)
+}
+
+// ServeRangeV2Within is ServeRangeV2 with the server's own limit on the bytes
+// of a reply. The requester's max_bytes admits one block whatever its size; the
+// own limit never ends a reply before its second one, since a requester starts
+// at a block it has and one block may bring it nothing.
+func ServeRangeV2Within(src RangeSource, req syncwire.RangeRequest, own uint64, write func([]byte) bool) syncwire.RangeEnd {
 	end := syncwire.RangeEnd{Next: req.Start}
-	budget := req.Budget()
+	budget := req.MaxBytesOrDefault()
 	head := src.CommittedHead()
 	digest := src.Digest()
 	last := req.Start + req.Count - 1
@@ -95,7 +103,8 @@ func ServeRangeV2(src RangeSource, req syncwire.RangeRequest, write func([]byte)
 			end.Reason = syncwire.ReasonNotAvailable // a canonical hole
 			break
 		}
-		if n > req.Start && end.ServedBytes+uint64(len(payload)) > budget {
+		total := end.ServedBytes + uint64(len(payload))
+		if n > req.Start && total > budget || n > req.Start+1 && total > own {
 			end.Reason = syncwire.ReasonByteBudget
 			break
 		}

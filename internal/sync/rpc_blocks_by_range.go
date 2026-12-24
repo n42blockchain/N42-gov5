@@ -176,7 +176,7 @@ var errRangeTruncated = errors.New("bodies-by-range: response truncated")
 // rangeReplyByteCap bounds the decoded block bytes of one bodies_by_range
 // reply. The common sync standard allows servers at most 128 MiB (and
 // recommends 64); every client reads 128 MiB, so this is the largest value
-// that is safe for all peers. At least one block is always served, however
+// that is safe for all peers. The first two blocks are always served, however
 // large. Before this cap a reply was bounded only by the block count.
 var rangeReplyByteCap = uint64(128 << 20)
 
@@ -279,8 +279,8 @@ func (s *Service) writeBodiesRange(ctx context.Context, startSlot, endSlot *uint
 			return encErr
 		}
 		// Per-reply byte cap: end the reply cleanly rather than send more. The
-		// first block is always sent.
-		if reply.blocks > 0 && reply.bytes+uint64(len(data)) > rangeReplyByteCap {
+		// first two blocks are always sent: a requester starts at a block it has.
+		if reply.blocks > 1 && reply.bytes+uint64(len(data)) > rangeReplyByteCap {
 			rangeReplyCapLogOnce.Do(func() {
 				log.Info("bodies-by-range: reply byte cap reached, ending the reply cleanly (peers re-request from the next block)",
 					"capMiB", rangeReplyByteCap>>20, "blocks", reply.blocks, "bytes", reply.bytes, "next", b.Number64().Uint64())
