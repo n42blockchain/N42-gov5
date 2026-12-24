@@ -74,15 +74,54 @@ func (e *ConsensusEngine) earlierCommitNotMet(h types.Hash, view ViewNumber) boo
 	if err != nil || !present || h == marker {
 		return false
 	}
-	open := slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool {
-		if c.view >= view || e.foundBeside(c.hash) && e.onOtherChain(c.hash) {
-			return true
-		}
-		left, _ := e.followDown(c.hash, []waitingCommit{{hash: h}}, num)
-		return len(left) == 0 // it stands on h
+	w := e.metWalkFor(h, marker, view)
+	if len(w.rest) > 0 && !w.reached {
+		w.rest, w.at, w.reached = e.followOn(w.at, w.rest, num)
+	}
+	if len(w.rest) == 0 || !w.reached {
+		return false
+	}
+	above := e.standOn(h, w.rest, num)
+	w.rest = slices.DeleteFunc(w.rest, func(c waitingCommit) bool {
+		return above[c.hash] || e.foundBeside(c.hash) && e.onOtherChain(c.hash)
 	})
-	rest, reached := e.followDown(h, open, num)
-	return reached && len(rest) > 0
+	return len(w.rest) > 0
+}
+
+// metWalk is a walk already made: known links lead from h, committed in view, down to at
+// without meeting the commits of rest. It holds for the marker and the commits of its time.
+type metWalk struct {
+	h, marker, top types.Hash
+	view, topView  ViewNumber
+	base           ViewNumber // of the marker
+	changes        uint64
+	at             types.Hash
+	rest           []waitingCommit
+	reached        bool
+}
+
+// maxMetWalks bounds the walks kept: the last commit, the lock and a retried commit or two.
+const maxMetWalks = 4
+
+// metWalkFor is the walk kept for h, or a new one. Caller must hold e.mu.
+func (e *ConsensusEngine) metWalkFor(h, marker types.Hash, view ViewNumber) *metWalk {
+	c := &e.ch
+	k := metWalk{h: h, marker: marker, view: view, top: c.aboveMarker, topView: c.aboveView, base: e.markerView(marker), changes: c.waiting.changes}
+	c.met = slices.DeleteFunc(c.met, func(w metWalk) bool {
+		return w.marker != marker || w.top != k.top || w.topView != k.topView || w.base != k.base || w.changes != k.changes
+	})
+	for i := range c.met {
+		if w := &c.met[i]; w.h == h && w.view == view {
+			return w
+		}
+	}
+	k.at = h
+	k.rest = slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool { return c.view >= view })
+	if len(c.met) >= maxMetWalks {
+		c.met = slices.Delete(c.met, 0, 1)
+	}
+	c.met = append(c.met, k)
+	return &c.met[len(c.met)-1]
 }
 
 // commitPlace says whether the commit of h in view may be carried out here: nil, or one of the two
@@ -132,14 +171,14 @@ func (e *ConsensusEngine) standsOn(h, low types.Hash) bool {
 // onOtherChain reports whether the headers show h beside the marker or beside the commit
 // of the slot, which was known before it. Caller must hold e.mu.
 func (e *ConsensusEngine) onOtherChain(h types.Hash) bool {
-	if h == (types.Hash{}) || h == e.ch.refused {
+	if h == (types.Hash{}) || slices.Contains(e.ch.refused, h) {
 		return h != (types.Hash{})
 	}
 	if _, marker, present, err := e.readMarker(); err == nil && present && e.compareByHeaders(h, marker).beside() {
 		return true
 	}
 	s := e.ch.slot
-	return s.View != 0 && s.BlockHash != e.ch.refused && s.BlockHash != h && e.compareByHeaders(h, s.BlockHash).beside()
+	return s.View != 0 && !slices.Contains(e.ch.refused, s.BlockHash) && s.BlockHash != h && e.compareByHeaders(h, s.BlockHash).beside()
 }
 
 // leaveOtherChain takes the last commit back to the highest one on the own chain after two
@@ -161,6 +200,10 @@ func (e *ConsensusEngine) leaveOtherChain() {
 	}
 }
 
+// maxRefusedCommits bounds the list. The member is halted since the first one, and from then
+// on every commit is refused that is not shown to stand on the marker (foundBeside).
+const maxRefusedCommits = 64
+
 // refuseCommit records that the chain refused h as a commit of another chain.
 func (e *ConsensusEngine) refuseCommit(h types.Hash) {
 	e.mu.Lock()
@@ -168,7 +211,9 @@ func (e *ConsensusEngine) refuseCommit(h types.Hash) {
 	if !e.profile1() || e.ch.chain == nil || h == e.canonicalHeadHash() {
 		return
 	}
-	e.ch.refused = h
+	if len(e.ch.refused) < maxRefusedCommits && !slices.Contains(e.ch.refused, h) {
+		e.ch.refused = append(e.ch.refused, h)
+	}
 	e.leaveOtherChain()
 }
 

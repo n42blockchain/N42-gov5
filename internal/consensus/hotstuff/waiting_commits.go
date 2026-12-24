@@ -70,6 +70,8 @@ type waitingCommits struct {
 	asked int  // the entry the next request for a header begins with
 	full  bool // an entry was given up since the list was last below its bound
 	pass  markerPass
+	// changes counts the entries added and removed (other_chain.go).
+	changes uint64
 }
 
 func (w *waitingCommits) add(c waitingCommit) {
@@ -90,6 +92,7 @@ func (w *waitingCommits) add(c waitingCommit) {
 		w.index = make(map[types.Hash]struct{})
 	}
 	w.index[c.hash] = struct{}{}
+	w.changes++
 	at := len(w.list)
 	for at > 0 && w.list[at-1].view > c.view {
 		at--
@@ -98,6 +101,7 @@ func (w *waitingCommits) add(c waitingCommit) {
 }
 
 func (w *waitingCommits) removeAt(i int) {
+	w.changes++
 	delete(w.index, w.list[i].hash)
 	w.list = slices.Delete(w.list, i, i+1)
 }

@@ -4,9 +4,13 @@
 package hotstuff
 
 import (
+	"context"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // The leader forms the CommitQC of its view. On the chain of the commit known here it
@@ -49,5 +53,130 @@ func TestOwnCommitQCOfAnotherChain(t *testing.T) {
 		if s.Committed != 19 || s.Lock != before.Lock || halts != 1 {
 			t.Fatalf("state %+v, before %+v, %d halts", s, before, halts)
 		}
+	}
+}
+
+// A commit vote has the lock in memory on disk before it leaves, also while the record
+// leaves that lock out because an earlier commit without a header is not met below it.
+func TestCommitVoteWritesALockThatWaits(t *testing.T) {
+	const v ViewNumber = 21
+	a := aaNew(t, 0, v, 1)
+	c := csChain()
+	c.add(aaHash(v), aaHash(20))
+	c.commit(aaHash(18))
+	a.e.SetCommittedChain(c)
+	missing := p1CommitQC(t, a.setup, p1TestIdentity, 19, types.Hash{0xC9})
+	if err := a.e.TakeCommitQC(&missing, "test"); err != nil {
+		t.Fatal(err)
+	}
+	_ = p1Deliver(a.e, MsgProposal, p1Proposal(a.setup, p1TestIdentity, v, aaHash(v), a.prepareQC(20), a.leader(v)))
+	a.e.noteProfile1HeaderView(aaHash(v), v)
+	p1Event(t, a.e, EventBlockChecked, aaHash(v), aaHash(20))
+	p1Event(t, a.e, EventBlockImported, aaHash(20), aaHash(19))
+	p1Executed(t, a.e, aaHash(v), aaHash(20))
+	a.outs()
+	a.j.records = nil
+	a.report(a.prepareQC(v))
+	votes := 0
+	for _, o := range a.outs() {
+		if o.Message != nil && o.Message.Type == MsgCommitVote {
+			votes++
+		}
+	}
+	if votes != 1 {
+		t.Fatalf("%d commit votes, want 1", votes)
+	}
+	written := false
+	for _, r := range a.j.records {
+		written = written || r.LastCommitVotedView == v && r.LockedQC.View == v
+	}
+	a.e.mu.Lock()
+	waits := a.e.earlierCommitNotMet(aaHash(v), v)
+	a.e.mu.Unlock()
+	if !written || !waits {
+		t.Fatalf("lock written with the vote: %v, the lock waits: %v", written, waits)
+	}
+}
+
+// The chain refuses two commits of the other chain one after the other. Neither is taken
+// up again, nor any other that is not shown to stand on the marker; one that does is.
+func TestTwoRefusedCommits(t *testing.T) {
+	a := aaNew(t, 0, 25, 1)
+	c := csChain()
+	c.commit(aaHash(18))
+	a.e.SetCommittedChain(c)
+	first, second := types.Hash{0xD1}, types.Hash{0xD2} // no header here
+	a.e.refuseCommit(first)
+	a.e.refuseCommit(second)
+	for i, h := range []types.Hash{first, second, {0xD3}, first} {
+		qc := p1CommitQC(t, a.setup, p1TestIdentity, ViewNumber(21+i), h)
+		if err := a.e.TakeCommitQC(&qc, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if s := a.state(); s.Committed != 0 || s.Lock != 0 {
+			t.Fatalf("commit %x: state %+v", h[:1], s)
+		}
+	}
+	own := a.commitQC(20)
+	if err := a.e.TakeCommitQC(&own, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.state(); s.Committed != 20 {
+		t.Fatalf("own commit: state %+v", s)
+	}
+}
+
+// The cost with the engine mutex held: a member far behind with many waiting commits, and
+// the usual commit on the marker.
+func BenchmarkEarlierCommitNotMet(b *testing.B) {
+	for _, bc := range []struct {
+		name            string
+		behind, waiting int
+		again           bool
+	}{
+		{"usual", 1, 0, false},
+		{"one waits", 2, 1, false},
+		{"behind 1000, 64 wait, first", 1000, 64, false},
+		{"behind 1000, 64 wait, again", 1000, 64, true},
+		{"behind 1000, 1000 wait, first", 1000, 1000, false},
+		{"behind 1000, 1000 wait, again", 1000, 1000, true},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			t := &testing.T{}
+			db := memdb.NewTestDB(b)
+			parent, view := types.Hash{0x01}, ViewNumber(100)
+			var chain []types.Hash
+			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+				for i := range bc.behind + 1 {
+					h := ffHeader(t, uint64(i+1), parent, view+ViewNumber(i), nil)
+					rawdb.WriteHeader(tx, h)
+					parent = h.Hash()
+					chain = append(chain, parent)
+				}
+				return rawdb.WriteHotStuffCommittedHead(tx, chain[0])
+			}); err != nil {
+				b.Fatal(err)
+			}
+			e, _ := newP1Engine(t, newTestSetup(t, 4), 0)
+			e.SetCommittedChain(NewDBCommittedChain(context.Background(), db))
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			top := view + ViewNumber(bc.behind)
+			for i := range bc.waiting {
+				h := chain[len(chain)-2-i%max(bc.behind-1, 1)]
+				if i%2 == 1 {
+					h = types.Hash{0xEE, byte(i >> 8), byte(i)} // its header is missing
+				}
+				e.ch.waiting.add(waitingCommit{hash: h, view: top - 1})
+			}
+			e.ch.aboveMarker, e.ch.aboveView = chain[len(chain)-1], top
+			b.ResetTimer()
+			for range b.N {
+				if !bc.again {
+					e.ch.met = nil
+				}
+				e.earlierCommitNotMet(chain[len(chain)-1], top)
+			}
+		})
 	}
 }

@@ -89,21 +89,57 @@ func (e *ConsensusEngine) openCommits(h, marker types.Hash) (open []waitingCommi
 // and returns the commits of open that were not met. reached: the marker's height was
 // reached, so the rest is not on this chain. Caller must hold e.mu.
 func (e *ConsensusEngine) followDown(h types.Hash, open []waitingCommit, markerNum uint64) (rest []waitingCommit, reached bool) {
-	rest = slices.Clone(open)
-	for steps := 0; len(rest) > 0 && steps <= chMaxWalk; steps++ {
-		rest = slices.DeleteFunc(rest, func(c waitingCommit) bool { return c.hash == h })
+	rest, _, reached = e.followOn(h, slices.Clone(open), markerNum)
+	return rest, reached
+}
+
+// followOn is followDown that changes open and also returns the place reached. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) followOn(h types.Hash, open []waitingCommit, markerNum uint64) (rest []waitingCommit, at types.Hash, reached bool) {
+	for steps := 0; len(open) > 0 && steps <= chMaxWalk; steps++ {
+		open = slices.DeleteFunc(open, func(c waitingCommit) bool { return c.hash == h })
 		n, parent, ok := e.headerOrLink(h)
 		if ok && n <= markerNum {
-			return rest, true
+			return open, h, true
 		}
 		if !ok {
 			if parent, ok = e.headParent(h); !ok {
-				return rest, false
+				break
 			}
 		}
 		h = parent
 	}
-	return rest, false
+	return open, h, false
+}
+
+// standOn returns the commits of open whose known links lead to h above the marker. A block
+// is read once, however many of them have it in their chain. Caller must hold e.mu.
+func (e *ConsensusEngine) standOn(h types.Hash, open []waitingCommit, markerNum uint64) map[types.Hash]bool {
+	seen := map[types.Hash]bool{h: true} // whether it stands on h
+	steps := 0
+	for _, c := range open {
+		var way []types.Hash
+		at := c.hash
+		met, known := seen[at]
+		for ; !known && steps <= chMaxWalk; steps++ {
+			way = append(way, at)
+			n, parent, ok := e.headerOrLink(at)
+			if ok && n <= markerNum {
+				break
+			}
+			if !ok {
+				if parent, ok = e.headParent(at); !ok {
+					break
+				}
+			}
+			at = parent
+			met, known = seen[at]
+		}
+		for _, b := range way {
+			seen[b] = met
+		}
+	}
+	return seen
 }
 
 // executedHere reports whether h was executed here and its write is finished. Caller must
@@ -124,10 +160,12 @@ func (e *ConsensusEngine) foundBeside(h types.Hash) bool {
 	switch {
 	case h == e.canonicalHeadHash():
 		return false
-	case h == c.refused || slices.Contains(pair, h):
+	case slices.Contains(c.refused, h) || slices.Contains(pair, h):
 		return true
 	case c.src.conflict != nil:
 		pair = append(pair, c.src.known.hash, e.highestLock().BlockHash)
+	case len(c.refused) != 0:
+		pair = append(pair, c.refused...)
 	case !c.fork.beside:
 		return false
 	}
@@ -159,9 +197,9 @@ func (e *ConsensusEngine) HoldCommittedBlock(hdr *block.Header) (hold, follow bo
 	if at, view, late := e.heldCommit(h); at && !late {
 		first = view
 	}
+	above := e.standOn(h, open, num)
 	open = slices.DeleteFunc(open, func(c waitingCommit) bool {
-		left, _ := e.followDown(c.hash, []waitingCommit{{hash: h}}, num)
-		if len(left) != 0 {
+		if !above[c.hash] {
 			return false
 		}
 		if _, _, late := e.heldCommit(c.hash); !late {
