@@ -262,7 +262,9 @@ func (s *Service) recordStores(voteDB kv.RwDB) []kv.RwDB {
 // evidence of a fork found before halts the member first of all.
 func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
 	stores := s.recordStores(voteDB)
-	s.restoreForkEvidence(stores)
+	if err := s.restoreForkEvidence(stores); err != nil {
+		return err
+	}
 	ce := s.consensusEngine()
 	if ce == nil || !ce.isProfile1() || ce.ch.chain == nil {
 		return nil

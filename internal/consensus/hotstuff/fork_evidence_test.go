@@ -28,6 +28,23 @@ type evidenceDB struct {
 	fails atomic.Int32
 	hang  chan struct{}
 	hangs atomic.Bool
+	reads atomic.Int32 // so many reads of the key fail
+}
+
+type evidenceReadTx struct {
+	kv.Tx
+	db *evidenceDB
+}
+
+func (d *evidenceDB) View(ctx context.Context, f func(tx kv.Tx) error) error {
+	return d.RwDB.View(ctx, func(tx kv.Tx) error { return f(evidenceReadTx{tx, d}) })
+}
+
+func (tx evidenceReadTx) Has(table string, k []byte) (bool, error) {
+	if bytes.Equal(k, forkEvidenceKey) && tx.db.reads.Add(-1) >= 0 {
+		return false, errors.New("no reader left")
+	}
+	return tx.Tx.Has(table, k)
 }
 
 var errHangs = errors.New("cut off")
@@ -305,6 +322,37 @@ func TestUnreadableForkEvidenceIsAHalt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A read of the key that fails is no evidence: the start ends with an error and writes no halt
+// file, whether there is a key or not. The next start finds what is there.
+func TestFailedReadOfTheEvidenceRefusesTheStart(t *testing.T) {
+	for _, forked := range []bool{false, true} {
+		m := newFFMember(t, false, 26)
+		db := &evidenceDB{RwDB: m.db}
+		m.db = db
+		m.record(26, m.commits[4])
+		if forked {
+			raw, err := encodeForkEvidence([]QuorumCertificate{m.kQC, m.commits[4]}, "text\n"+haltStays)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.update(func(tx kv.RwTx) error { return tx.Put(modules.HotStuffState, forkEvidenceKey, raw) })
+		}
+		db.reads.Store(1)
+		if err := m.tryStart(); err == nil || !strings.Contains(err.Error(), "no reader left") {
+			t.Fatalf("Start: %v", err)
+		}
+		m.s.cancel()
+		if _, err := os.Stat(SafetyHaltFilePath(m.haltDir)); !errors.Is(err, os.ErrNotExist) || m.s.SafetyHalted() {
+			t.Fatalf("halt file: %v, halted %v", err, m.s.SafetyHalted())
+		}
+		m.start()
+		if m.s.SafetyHalted() != forked || (m.haltFile() != "") != forked {
+			t.Fatalf("evidence %v: halted %v, file %q", forked, m.s.SafetyHalted(), m.haltFile())
+		}
+		m.stop(false)
 	}
 }
 

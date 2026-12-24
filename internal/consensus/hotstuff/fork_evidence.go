@@ -12,7 +12,7 @@
 // (writeHaltAgain). A stop before the evidence leaves the record and the kept commits, which
 // keep the commits of the other chain until the evidence is on disk, and the start compares
 // them again. A stop after it leaves the key: a start that finds the key in one of the stores,
-// or cannot read it, is halted, writes the file if that is missing and the key where it is
+// or cannot decode it, is halted, writes the file if that is missing and the key where it is
 // missing. The file alone halts too.
 
 package hotstuff
@@ -264,8 +264,10 @@ func (r *haltRecord) keep() (err error) {
 }
 
 // restoreForkEvidence halts the member if one of the stores holds the evidence of a found
-// fork, or if that cannot be read. It is asked before anything is taken up from the records.
-func (s *Service) restoreForkEvidence(stores []kv.RwDB) {
+// fork, also if that cannot be decoded. It is asked before anything is taken up from the
+// records. A read that fails says nothing about a fork: the start ends with the error, and
+// nothing is written.
+func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 	var raw []byte
 	var text string
 	var bad error
@@ -280,19 +282,20 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) {
 			v = slices.Clone(b)
 			return err
 		})
-		if err == nil && !found {
+		if err != nil {
+			return fmt.Errorf("read the evidence of a found fork: %w", err)
+		}
+		if !found {
 			continue
 		}
-		if err == nil {
-			var t string
-			if _, t, err = decodeForkEvidence(v); err == nil && raw == nil {
-				raw, text = v, t
-			}
+		_, t, err := decodeForkEvidence(v)
+		if err == nil && raw == nil {
+			raw, text = v, t
 		}
 		bad = errors.Join(bad, err)
 	}
 	if raw == nil && bad == nil {
-		return
+		return nil
 	}
 	s.haltInMemory()
 	s.forkNoted.Store(true)
@@ -307,4 +310,5 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) {
 		"and it answers no view report request. The owner decides which chain is correct and what happens to the evidence.",
 		"key", string(forkEvidenceKey), "err", bad, "evidence", text[:min(len(text), maxHaltFileLogged)])
 	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, raw: raw, stores: stores, stands: true}, true)
+	return nil
 }
