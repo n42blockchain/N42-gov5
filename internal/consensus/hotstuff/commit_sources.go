@@ -278,6 +278,10 @@ func (e *ConsensusEngine) sayHold(missing types.Hash, leftOut string) {
 			return
 		}
 	}
+	if rc := e.ch.aboveMarker; rc != (types.Hash{}) && e.gapBelowHighest() {
+		e.ch.holdSaid = time.Now()
+		log.Warn("hotstuff: the votes wait for a header between the committed head and a verified commit, it is asked for", "view", e.ch.aboveView, "block", rc, "missing", e.missingLink(rc))
+	}
 }
 
 // lockMissing reports whether h is the block of the lock, or of the entry

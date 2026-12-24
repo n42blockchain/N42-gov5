@@ -308,10 +308,10 @@ func TestCommitBesideTheMarker(t *testing.T) {
 		r.commit(x, 200)
 		child := wcBlock(0xB0, 21)
 		r.header(child, 21, x)
-		r.want("not linked", child, headAllow, 0, types.Hash{})
+		r.want("not linked", child, headWait, 0, types.Hash{})
 		if markerAt > 5 {
 			r.grow(0xB0, wcBlock(0xB0, 6), 7, 19)
-			r.want("followed down to 7", child, headAllow, 0, types.Hash{})
+			r.want("followed down to 7", child, headWait, 0, types.Hash{})
 			r.chain.commit(wcBlock(0xA0, markerAt))
 		}
 		r.grow(0xB0, wcBlock(0xA0, 4), 5, 19)
@@ -477,7 +477,7 @@ func TestHighestCommitMeetsBelowTheMarker(t *testing.T) {
 		r.commit(x, 80)
 		child := wcBlock(branch, 9)
 		r.header(child, 9, x)
-		r.want("followed down to 4", child, headAllow, 0, types.Hash{})
+		r.want("followed down to 4", child, headWait, 0, types.Hash{})
 		r.header(wcBlock(0xA0, 4), 4, wcBlock(0xA0, 3))
 		r.header(wcBlock(0xB0, 4), 4, wcBlock(0xB0, 3))
 		r.chain.mu.Lock()

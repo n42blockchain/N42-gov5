@@ -349,6 +349,11 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 		if c, held := e.heldByLower(blockHash); held {
 			return headWait, 0, c
 		}
+		// Asked anew in each check, against the marker of now: that a lower commit was
+		// carried out does not close the gap above it.
+		if e.gapBelowHighest() {
+			return headWait, 0, e.ch.aboveMarker
+		}
 	}
 	return v, num, hash
 }

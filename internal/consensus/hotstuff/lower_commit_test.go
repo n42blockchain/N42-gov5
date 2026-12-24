@@ -62,6 +62,8 @@ func TestLockAboveACommitWithoutAHeader(t *testing.T) {
 				}
 				return
 			}
+			r.want("the lock stands on the commit, whose own header is missing", child, headWait, 0, types.Hash{})
+			r.header(k, 200, wcBlock(0xA0, 199))
 			r.want("the lock stands on the commit", child, headAllow, 0, types.Hash{})
 			r.want("another block", wcBlock(0xB0, 205), headWait, 0, types.Hash{})
 		})
@@ -97,6 +99,8 @@ func TestLowerCommitAtGenesis(t *testing.T) {
 				r.header(wcBlock(0xA0, 5), 5, wcBlock(0xA0, 4))
 				r.header(below, 1, genesis)
 				if tc.onChain {
+					r.want("met, its own header is missing", wcBlock(0xA0, 5), headWait, 0, types.Hash{})
+					r.header(k, 2, below)
 					r.want("met", wcBlock(0xA0, 5), headAllow, 0, types.Hash{})
 					return
 				}

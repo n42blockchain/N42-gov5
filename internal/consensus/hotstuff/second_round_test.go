@@ -501,7 +501,7 @@ func TestSecondRoundRulesAreProfile1Only(t *testing.T) {
 	}
 }
 
-// A running node's commit holds the votes for blocks not shown to extend it while its header is missing, then counts as the committed head.
+// A running node's commit holds the votes while its header is missing, then counts as the committed head.
 func TestCommitWithoutItsHeaderHoldsOtherVotes(t *testing.T) {
 	g, a1, sibling, higher := p1TestIdentity.GenesisHash, types.Hash{0xA1}, types.Hash{0xB1}, aaHash(20)
 	c20, child, onLock := aaHash(19), types.Hash{0xC1}, types.Hash{0xC2}
@@ -556,7 +556,8 @@ func TestCommitWithoutItsHeaderHoldsOtherVotes(t *testing.T) {
 				a.e.recordCommittedHeadParent(child, c20)
 				a.e.recordCommittedHeadParent(onLock, higher)
 				a.e.mu.Unlock()
-				want("header missing", headAllow, c20, child)
+				// Where the commit itself stands is not known, so not even its child gets a vote.
+				want("header missing", headWait, c20, child)
 				want("header missing", headWait, higher, onLock) // the lock does not show where it stands
 				reads := chain.headerReads()
 				want("header missing", headWait, sibling, a1)

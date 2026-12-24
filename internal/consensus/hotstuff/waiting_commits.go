@@ -225,7 +225,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 		e.setLate(e.markerView())
 	}
 	if e.ch.aboveMarker != (types.Hash{}) {
-		if present && e.ch.aboveWalk.lowest < markerNum {
+		if at := &e.ch.aboveWalk; present && at.lowest <= markerNum && at.next != marker {
 			// The marker rose past the place reached, so it is compared from the top.
 			e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 		}
@@ -428,6 +428,29 @@ func (e *ConsensusEngine) heldByLower(h types.Hash) (types.Hash, bool) {
 		return types.Hash{}, false
 	}
 	return open[0].hash, true
+}
+
+// gapBelowHighest reports whether the known links do not lead from the highest commit down
+// to the marker, or to genesis on a chain without one: the block missing there may be
+// another commit's or show two chains. Where neither is known there is nothing to lead to.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) gapBelowHighest() bool {
+	if !e.profile1() || e.ch.aboveMarker == (types.Hash{}) {
+		return false
+	}
+	num, base, present, err := e.readMarker()
+	if err != nil {
+		return false
+	}
+	if !present {
+		var ok bool
+		if num, base, _, ok = e.commitBase(); !ok {
+			return false
+		}
+	}
+	// aboveWalk went down to next already. An own link counts too: a block is executed
+	// before its header is written.
+	return len(e.followDown(e.ch.aboveWalk.next, []waitingCommit{{hash: base}}, num)) != 0
 }
 
 // settleBelowMarker looks for the placed commits at or below the marker on its
