@@ -83,6 +83,7 @@ type hoistWrite struct {
 	pendingAtPrep int
 	taken         int
 	others        [2]int // pending ones of the hoist's others: of zero, not of zero
+	olds          [3]int // taken entries: no old value, one without code, one of a contract
 }
 
 type hoistWriteOpts struct {
@@ -128,6 +129,19 @@ func runHoistWrite(t *testing.T, f *bulkFixture, o hoistWriteOpts) (w hoistWrite
 		}
 		w.pendingAtPrep = len(s.pendingIncreaseAddrs())
 		if h := s.hoistOld; h != nil {
+			for i, bi := range h.old.taken {
+				if bi == nil || bi.transferred {
+					continue
+				}
+				switch n := len(h.old.entry(i)); {
+				case n <= length.Addr+1:
+					w.olds[0]++
+				case n <= length.Addr+length.Hash:
+					w.olds[1]++
+				default:
+					w.olds[2]++
+				}
+			}
 			for _, a := range h.old.others {
 				if bi := s.balanceInc[a]; !bi.transferred && bi.increase.IsZero() {
 					w.others[0]++
@@ -182,7 +196,7 @@ func runHoistWrite(t *testing.T, f *bulkFixture, o hoistWriteOpts) (w hoistWrite
 
 func sameHoistWrite(a, b hoistWrite) bool {
 	for _, w := range []*hoistWrite{&a, &b} {
-		w.usedHoist, w.pendingAtPrep, w.taken, w.others = false, 0, 0, [2]int{}
+		w.usedHoist, w.pendingAtPrep, w.taken, w.others, w.olds = false, 0, 0, [2]int{}, [3]int{}
 	}
 	return reflect.DeepEqual(a, b)
 }
@@ -211,6 +225,11 @@ func TestShortPrepMatches(t *testing.T) {
 				}
 				if o.fromHoist && (got.others[0] < 2 || got.others[1] < 3 || got.taken < detachMinPending) {
 					t.Fatalf("%s/%d: %d taken, left over and pending: %d of zero, %d others", name, shards, got.taken, got.others[0], got.others[1])
+				}
+				t.Logf("%s/%d %+v: taken without an old value %d, with one %d, of contracts %d", name, shards, o, got.olds[0], got.olds[1], got.olds[2])
+				// Empty old values are the same on both ways, so most must not be empty.
+				if o.fromHoist && (got.olds[1] < detachMinPending || got.olds[0] == 0 || (name == "bulk" && got.olds[2] == 0)) {
+					t.Fatalf("%s/%d: the fixture's old values: %v", name, shards, got.olds)
 				}
 				if !sameHoistWrite(want, got) {
 					t.Fatalf("%s/%d mark %v hoist %v: the write differs: packs %d/%d accounts %d/%d refused %d/%d", name, shards,
