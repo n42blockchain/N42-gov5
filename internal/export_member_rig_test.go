@@ -28,6 +28,7 @@ type MemberChain struct {
 	Blocks   []*block.Block // block i+1
 	Next     *block.Block   // carries no commit certificate
 	Identity hotstuff.H2V4ChainIdentity
+	later    uint64 // how many views Next comes later (Later)
 	c        *cupChain
 	b        *p1Builder
 	// keys is the pool of every engine of the chain: to derive it takes seconds. It has a lock
@@ -48,12 +49,27 @@ func NewMemberChain(t *testing.T, n int) *MemberChain {
 
 // childAViewLater is a block on block n, two views above it: views are heights in the
 // chain, and child reads the parent's view from its extra.
-func (m *MemberChain) childAViewLater(n int) *block.Block {
+func (m *MemberChain) childAViewLater(n int) *block.Block { return m.childInView(n, n+2) }
+
+func (m *MemberChain) childInView(n, view int) *block.Block {
 	last := m.Blocks[n-1].Header().(*block.Header)
 	parent := block.CopyHeader(last)
-	parent.Extra[4], parent.Extra[5] = byte(n+1), byte((n+1)>>8)
+	parent.Extra[4], parent.Extra[5] = byte(view-1), byte((view-1)>>8)
 	parent.SetHash(last.Hash())
 	return m.b.child(parent, m.c.results[n-1], nil)
+}
+
+// LaterViews is how many views Next of Later comes later, with the same leader.
+const LaterViews = 4
+
+// Later is the chain with Next of a later view. The certificate that Next is proposed on is
+// then not of the view after the last block's, which is free for the commit of another
+// block: one view has one certified block.
+func (m *MemberChain) Later() *MemberChain {
+	c := *m
+	c.later = LaterViews
+	c.Next = m.childInView(len(m.Blocks), len(m.Blocks)+2+LaterViews)
+	return &c
 }
 
 // Beside is another block at height n, on the same parent as the committed one.
@@ -166,10 +182,10 @@ func (m *MemberChain) PrepareQC(view uint64, h types.Hash) hotstuff.QuorumCertif
 		AggregateSignature: bls.AggregateSignatures(sigs).Marshal(), Signers: []bool{false, true, true, true}}
 }
 
-// Propose is the proposal of Next in its view n+2, on a certificate of its parent of the
+// Propose is the proposal of Next in its view, n+2 or that of Later, on a certificate of its parent of the
 // view before.
 func (m *MemberChain) Propose() *hotstuff.Proposal {
-	return m.ProposeBlock(uint64(len(m.Blocks))+2, m.Next)
+	return m.ProposeBlock(uint64(len(m.Blocks))+2+m.later, m.Next)
 }
 
 // ProposeBlock is the proposal of b in view, on a certificate of its parent of the view

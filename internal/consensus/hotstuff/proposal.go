@@ -458,6 +458,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 
 	// HotStuff-2 safety rule.
 	if !e.roundState.IsSafeToVote(&proposal.JustifyQC) {
+		e.compareOneView(&proposal.JustifyQC)
 		e.commitByQC(&proposal.JustifyQC, "proposal-justify") // below the lock, but may be a commit not known here
 		return &SafetyViolationError{
 			QCView:     proposal.JustifyQC.View,
@@ -1023,6 +1024,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	if err := e.verifyQCWithSet(&pqc.QC, e.resolveQCValidatorSet(pqc.QC.View, len(pqc.QC.Signers))); err != nil {
 		return err
 	}
+	e.compareOneView(&pqc.QC) // before the vote rule is asked
 
 	// Double-vote prevention: only send one Round 2 commit vote per view.
 	if e.roundState.HasCommitVotedInView(view) {

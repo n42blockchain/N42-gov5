@@ -71,6 +71,12 @@ func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 		e.keepCommit(qc)
 		e.completeEvidence()
 	}
+	e.compareOneView(qc)
+	for _, cert := range []*QuorumCertificate{e.roundState.LockedQC(), e.entryQC} {
+		if cert != nil && cert.View == qc.View {
+			e.commitAgainstCert(qc.BlockHash, qc.View, cert, qc)
+		}
+	}
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
 	}
@@ -88,6 +94,56 @@ func (e *ConsensusEngine) noteViews(qc *QuorumCertificate) {
 	if l := &e.ch.later; len(l.fresh) < maxLaterFresh {
 		l.fresh = append(l.fresh, qc.BlockHash)
 	}
+}
+
+// compareOneView compares a verified certificate with the verified commits of its view.
+// One view has one certified block, so another block is proof of two chains, and no
+// header is needed to see it. Caller must hold e.mu.
+func (e *ConsensusEngine) compareOneView(qc *QuorumCertificate) {
+	if !e.profile1() || qc.View == 0 {
+		return
+	}
+	if e.besideKnownCommit(qc) {
+		e.commitAgainstCert(e.ch.src.known.hash, qc.View, qc)
+	}
+	w := e.ch.waiting.list // by rising view
+	for i := len(w) - 1; i >= 0 && w[i].view >= qc.View; i-- {
+		if w[i].view == qc.View {
+			e.commitAgainstCert(w[i].hash, qc.View, qc)
+		}
+	}
+}
+
+// besideKnownCommit reports whether qc is of the view of the highest verified commit and
+// for another block. Its signatures need not be checked yet. Caller must hold e.mu.
+func (e *ConsensusEngine) besideKnownCommit(qc *QuorumCertificate) bool {
+	k := &e.ch.src.known
+	return e.profile1() && e.ch.src.conflict == nil && k.view != 0 && qc.View == k.view && qc.BlockHash != k.hash
+}
+
+// commitAgainstCert keeps the verified commit of view for c and cert, of that view for another
+// block, as a conflict: they are proof of two chains (commitBesideLock). cert and more may be
+// held nowhere else, so they are given to the evidence. Caller must hold e.mu.
+func (e *ConsensusEngine) commitAgainstCert(c types.Hash, view ViewNumber, cert *QuorumCertificate, more ...*QuorumCertificate) bool {
+	f := &e.ch.fork
+	if e.ch.chain == nil || e.ch.src.conflict != nil || f.named != nil || cert.BlockHash == c || cert.View != view {
+		return false
+	}
+	before := f.certs
+	for _, qc := range append(more, cert) {
+		f.certs = append(slices.Clip(f.certs), qc.Clone())
+	}
+	if !e.commitBesideLock(c, view, cert) {
+		f.certs = before
+		return false
+	}
+	cNum, _, _ := e.headerOrLink(c)
+	num, _, _ := e.headerOrLink(cert.BlockHash)
+	e.ch.src.conflict = &consensus.ConflictingCommitError{Target: c, TargetNumber: cNum, Height: min(num, cNum),
+		Committed: cert.BlockHash, Incoming: c, CommittedHead: cert.BlockHash, CommittedHeadNumber: num}
+	log.Error("ALARM hotstuff: a verified commit and another certificate of its view are for two blocks; no block gets a vote",
+		"committedBlock", c, "view", view, "certified", cert.BlockHash)
+	return true
 }
 
 // sourceOfCommits reports whether the member has a source of the committed head or
@@ -150,12 +206,13 @@ func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
 			return num >= cNum
 		}
 	}
+	if other && (e.ch.src.conflict != nil || e.commitAgainstCert(c, view, lock)) {
+		return false
+	}
 	found := laterNothing
-	if view != lock.View {
+	if !other {
 		left := chMaxWalk
 		found = e.judgeLater(c, commitViews{view, view}, laterCert{hash: lock.BlockHash, view: lock.View, qc: lock}, &left)
-	} else if e.commitBesideLock(c, view, lock) {
-		found = laterHalted
 	}
 	switch found {
 	case laterHeld:
@@ -180,12 +237,7 @@ func (e *ConsensusEngine) lockBesideCommit() {
 	if s.conflict != nil || e.ch.forked != (types.Hash{}) || last.View == 0 || lock.View != last.View || lock.BlockHash == last.BlockHash {
 		return
 	}
-	if e.commitBesideLock(last.BlockHash, last.View, lock) {
-		num, _, _ := e.headerOrLink(last.BlockHash)
-		lockNum, _, _ := e.headerOrLink(lock.BlockHash)
-		s.conflict = &consensus.ConflictingCommitError{Target: last.BlockHash, TargetNumber: num, Height: min(num, lockNum),
-			Committed: lock.BlockHash, Incoming: last.BlockHash, CommittedHead: lock.BlockHash, CommittedHeadNumber: lockNum}
-	}
+	e.commitAgainstCert(last.BlockHash, last.View, lock)
 }
 
 // highestLock is the lock, or the entry certificate if that is higher and its block

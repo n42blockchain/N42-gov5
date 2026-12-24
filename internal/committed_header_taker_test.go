@@ -97,14 +97,14 @@ func TestMemberAsksBeforeItsHeadersAreTaken(t *testing.T) {
 			m.t.Errorf("heads %+v, before %+v", h, before)
 		}
 	}
-	c := internal.NewMemberChain(t, memberTop)
+	c := internal.NewMemberChain(t, memberTop).Later()
 	for name, indexOnly := range map[string]bool{"header record gone": false, "hash -> number gone": true} {
 		t.Run(name, func(t *testing.T) {
 			m := startMemberOn(t, c, internal.MissingHeaders{Gaps: []uint64{memberMissing}, NoRow: true, IndexOnly: indexOnly, Committed: memberTop},
 				c.Blocks[memberMissing-1], false, early)
-			m.commitLost()
+			m.commitLostIn(memberMissing)
 			waitUntil(t, "nothing is missing any more", func() bool { return !m.needs() })
-			m.deliver(hotstuff.MsgProposal, c.Propose())
+			m.propose(c.Next, c.Propose())
 			m.voteLeaves()
 			if m.svc.SafetyHalted() {
 				t.Error("halted")

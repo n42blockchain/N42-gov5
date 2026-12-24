@@ -71,6 +71,9 @@ type adoptSrc struct {
 // at VAT. It reports whether the view moved. A CommitQC also commits, whatever
 // message brought it (commitByQC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	if qc != nil {
+		e.compareOneView(qc)
+	}
 	if qc != nil && qc.View > e.roundState.LastCommittedQC().View && e.profile1() && (src.decide || e.isCommitQC(qc)) && !e.takesCommit(qc) {
 		return false, nil
 	}
@@ -150,12 +153,12 @@ func (e *ConsensusEngine) offerOlderCommits(msg *ConsensusMsg) {
 
 // certAddsNothing reports whether a certificate a message carries needs no look:
 // it is not above the lock and, on profile 1, cannot be a CommitQC above the
-// last commit. The lock itself is known when it is a Round-1 QC; a CommitQC that
+// last commit nor stand beside the highest one in its view. The lock itself is known when it is a Round-1 QC; a CommitQC that
 // is the lock without a commit (its output was dropped) is taken again. Caller
 // must hold e.mu.
 func (e *ConsensusEngine) certAddsNothing(qc *QuorumCertificate) bool {
 	lock := e.roundState.LockedQC()
-	if qc.View > lock.View {
+	if qc.View > lock.View || e.besideKnownCommit(qc) {
 		return false
 	}
 	if !e.profile1() || qc.View <= e.roundState.LastCommittedQC().View {

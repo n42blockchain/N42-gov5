@@ -479,7 +479,7 @@ func (e *ConsensusEngine) adoptEmbeddedQC(qc *QuorumCertificate, src adoptSrc) (
 // be a PrepareQC (a PrepareQC message, a proposal's piggybacked PrepareQC):
 // it verifies in the vote domain only. Caller must hold e.mu.
 func (e *ConsensusEngine) adoptPrepareDomainQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
-	if qc == nil || qc.View <= e.roundState.LockedQC().View || !certViewValid(qc.View) {
+	if qc == nil || qc.View <= e.roundState.LockedQC().View && !e.besideKnownCommit(qc) || !certViewValid(qc.View) {
 		return false, nil
 	}
 	if err := e.verifyQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers))); err != nil {
@@ -511,7 +511,8 @@ func (e *ConsensusEngine) adoptLateMessageQC(msg *ConsensusMsg) error {
 		}
 	case MsgProposal:
 		if p, ok := msg.Payload.(*Proposal); ok && p != nil {
-			if e.certAddsNothing(&p.JustifyQC) && (p.PrepareQC == nil || p.PrepareQC.View <= e.roundState.LockedQC().View) {
+			if e.certAddsNothing(&p.JustifyQC) && (p.PrepareQC == nil ||
+				p.PrepareQC.View <= e.roundState.LockedQC().View && !e.besideKnownCommit(p.PrepareQC)) {
 				return nil // nothing to learn: no crypto
 			}
 			if err := e.verifySender(msg); err != nil {

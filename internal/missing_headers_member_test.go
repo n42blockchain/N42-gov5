@@ -122,11 +122,20 @@ func (m *member) deliver(typ hotstuff.ConsensusMsgType, msg any) {
 	}
 }
 
+// propose delivers p to the member, which enters its view by the Timeout of the view before.
+func (m *member) propose(b *block.Block, p *hotstuff.Proposal) {
+	m.t.Helper()
+	m.deliver(hotstuff.MsgTimeout, m.c.TimeoutOn(uint64(p.View)-1, b))
+	m.deliver(hotstuff.MsgProposal, p)
+}
+
 // commitLost names the lost block in the highest commit of all, so the votes wait until it
 // has a place.
-func (m *member) commitLost() {
+func (m *member) commitLost() { m.commitLostIn(memberTop + 1) }
+
+func (m *member) commitLostIn(view uint64) {
 	m.t.Helper()
-	m.deliver(hotstuff.MsgDecide, &hotstuff.Decide{View: memberTop + 1, BlockHash: m.lost, CommitQC: *m.c.CommitQC(memberTop+1, m.lost)})
+	m.deliver(hotstuff.MsgDecide, &hotstuff.Decide{View: view, BlockHash: m.lost, CommitQC: *m.c.CommitQC(view, m.lost)})
 }
 
 func (m *member) needs() bool {
@@ -173,15 +182,19 @@ func eachDamage(t *testing.T, f func(t *testing.T, c *internal.MemberChain, inde
 	t.Run("hash -> number gone", func(t *testing.T) { f(t, c, true) })
 }
 
-// A verified commit is the lost block. Its header comes from the peer, the wait ends and the
-// member votes. The fetch stops, the applied head stays, and there is no fork alarm.
-func TestMemberWithAMissingHeaderVotesAgain(t *testing.T) {
+// A verified commit is the lost block. Without its header no vote leaves. The header comes from
+// the peer, the wait ends and the fetch stops, the applied head stays, and there is no fork
+// alarm. No block can get a vote then: the views of this commit and of the blocks above it do
+// not fit. The vote after a wait is in TestMemberAsksBeforeItsHeadersAreTaken and
+// TestHighestCommitHoldsVotesOverStarts.
+func TestMemberWithAMissingHeaderWaitsForIt(t *testing.T) {
 	eachDamage(t, func(t *testing.T, c *internal.MemberChain, indexOnly bool) {
+		c = c.Later()
 		m := startMember(t, c, indexOnly, true)
 		alarms := internal.ForkAlarmsForTest()
 		m.commitLost()
 		waitUntil(t, "the header is asked for", func() bool { return m.needs() && m.peer.requests(m.lost) > 0 })
-		m.deliver(hotstuff.MsgProposal, c.Propose())
+		m.propose(c.Next, c.Propose())
 		waitUntil(t, "the proposed block is executed", func() bool { return m.bc.HasAppliedBlock(c.Next.Hash(), memberTop+1) })
 		select {
 		case h := <-m.net.votes:
@@ -190,7 +203,6 @@ func TestMemberWithAMissingHeaderVotesAgain(t *testing.T) {
 		}
 		m.peer.hold(m.lost, false)
 		waitUntil(t, "nothing is missing any more", func() bool { return !m.needs() })
-		m.voteLeaves()
 		asked := m.peer.requests(m.lost)
 		time.Sleep(4500 * time.Millisecond) // two more rounds
 		if n := m.peer.requests(m.lost) - asked; n != 0 {
@@ -212,6 +224,7 @@ func TestMemberWithAMissingHeaderVotesAgain(t *testing.T) {
 // raises no fork alarm.
 func TestCommitWithAMissingHeaderRaisesNoAlarm(t *testing.T) {
 	eachDamage(t, func(t *testing.T, c *internal.MemberChain, indexOnly bool) {
+		c = c.Later()
 		m := startMember(t, c, indexOnly, false)
 		alarms, before := internal.ForkAlarmsForTest(), m.heads()
 		m.commitLost()
@@ -223,7 +236,7 @@ func TestCommitWithAMissingHeaderRaisesNoAlarm(t *testing.T) {
 		if h := m.heads(); h != before {
 			t.Errorf("heads %+v, before %+v", h, before)
 		}
-		m.deliver(hotstuff.MsgProposal, c.Propose())
+		m.propose(c.Next, c.Propose())
 		m.voteLeaves()
 		if n := internal.ForkAlarmsForTest() - alarms; n != 0 {
 			t.Errorf("%d fork alarms", n)

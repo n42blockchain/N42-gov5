@@ -301,8 +301,8 @@ func (e *ConsensusEngine) sayDisproved() {
 		"lower", f.one.low, "lowerNumber", f.one.lowNum, "higher", f.one.high, "higherNumber", f.one.highNum)
 }
 
-// commitBesideLock reports whether the verified commit of view for c and the lock, of the same
-// view for another block, halt the member: more than f members signed twice, whatever the
+// commitBesideLock reports whether the verified commit of view for c and the lock, or any other
+// certificate, of the same view for another block, halt the member: more than f members signed twice, whatever the
 // kinds of the two. That holds for a lock whose signatures were checked here, a restored one is
 // checked now, and needs no header. If so, the halt is written. Caller must hold e.mu.
 func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *QuorumCertificate) bool {
@@ -312,7 +312,7 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 	}
 	if e.ch.fork.halt != nil {
 		e.ch.fork.pair = [2]namedCert{{c, view}, {lock.BlockHash, lock.View}}
-		e.ch.fork.halt(fmt.Sprintf("source: commit against the lock\ncommit: block %s view %d\nlock: block %s view %d\ntwo certificates of one view",
+		e.ch.fork.halt(fmt.Sprintf("source: commit against the lock\ncommit: block %s view %d\nother certificate: block %s view %d\ntwo certificates of one view",
 			c.Hex(), uint64(view), lock.BlockHash.Hex(), uint64(lock.View)))
 	}
 	return true

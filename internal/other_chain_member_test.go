@@ -41,10 +41,17 @@ func (c ocChain) withVoteStore(on bool) *ocChain {
 	return &c
 }
 
-func newOCChain(t *testing.T) *ocChain {
-	c := &ocChain{MemberChain: internal.NewMemberChain(t, ocTop), byHash: map[types.Hash]*block.Block{}}
+func newOCChain(t *testing.T) *ocChain { return ocChainOn(t, internal.NewMemberChain(t, ocTop), 1) }
+
+// newLaterOCChain has Next and s4 in the view of MemberChain.Later.
+func newLaterOCChain(t *testing.T) *ocChain {
+	return ocChainOn(t, internal.NewMemberChain(t, ocTop).Later(), 1+internal.LaterViews)
+}
+
+func ocChainOn(t *testing.T, mc *internal.MemberChain, s4Views byte) *ocChain {
+	c := &ocChain{MemberChain: mc, byHash: map[types.Hash]*block.Block{}}
 	c.s2, _ = c.Fork(t, ocTop-1)
-	c.s3, c.s4 = c.Fork(t, ocTop)
+	c.s3, c.s4 = c.ForkLater(t, ocTop, s4Views)
 	for _, b := range append([]*block.Block{c.s2, c.s3, c.s4, c.Next}, c.Blocks...) {
 		c.byHash[b.Hash()] = b
 	}
@@ -543,7 +550,7 @@ func TestLaterCommitBesideOneWithoutAHeader(t *testing.T) {
 // for a block on the older one, before and after two starts, whichever way the highest one
 // came. When its header comes the member halts, or, if it stands on the older one, votes on.
 func TestHighestCommitHoldsVotesOverStarts(t *testing.T) {
-	chain := newOCChain(t)
+	chain := newLaterOCChain(t)
 	last := chain.at(ocTop)
 	for _, way := range []string{"decide", "from a peer"} {
 		for _, voteStore := range []bool{false, true} {
@@ -571,7 +578,7 @@ func TestHighestCommitHoldsVotesOverStarts(t *testing.T) {
 						}
 						waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(last) > 1 })
 						if !fits { // Next stands on the last block
-							m.deliver(hotstuff.MsgProposal, c.ProposeBlock(ocTop+2, next))
+							m.propose(next, c.ProposeBlock(ocTop+2+internal.LaterViews, next))
 						}
 						time.Sleep(3 * time.Second)
 						m.noVote("without the header")
@@ -587,7 +594,7 @@ func TestHighestCommitHoldsVotesOverStarts(t *testing.T) {
 						return
 					}
 					waitUntil(t, "the last one is executed", func() bool { return m.heads().appliedHash == last }) // the next commit carries it out
-					m.deliver(hotstuff.MsgProposal, c.Propose())
+					m.propose(c.Next, c.Propose())
 					select {
 					case h := <-m.net.votes:
 						if h != next.Hash() {
@@ -810,8 +817,8 @@ func TestStartPutsTheRecordRight(t *testing.T) {
 // nothing, and halts when the header comes. A certificate of a later view that raises its
 // lock changes nothing of that; a member without that commit votes then.
 func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
-	const view = ocTop + 2
-	chain := newOCChain(t)
+	const view = ocTop + 2 + internal.LaterViews // the view of the other commit has no other certificate
+	chain := newLaterOCChain(t)
 	next := chain.Next.Hash()
 	prepared := &hotstuff.PrepareQCMsg{View: view, BlockHash: next, QC: chain.PrepareQC(view, next)}
 	for _, voteStore := range []bool{false, true} {
@@ -822,7 +829,7 @@ func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
 				other := c.s3.Hash()
 				control := c.ocStart(t, ocStates[0], ocTop)
 				control.decide(ocTop+1, c.at(ocTop))
-				control.deliver(hotstuff.MsgProposal, c.Propose())
+				control.propose(c.Next, c.Propose())
 				for _, round := range []string{"vote", "commit vote"} {
 					select {
 					case h := <-control.net.votes:
@@ -839,7 +846,7 @@ func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
 				m.decide(ocTop+1, other)
 				for range 3 {
 					waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(other) > 1 })
-					m.deliver(hotstuff.MsgProposal, c.ProposeBlock(view, b))
+					m.propose(b, c.ProposeBlock(view, b))
 					time.Sleep(3 * time.Second)
 					m.noVote("without the header")
 					if got := m.carried(); got.committedHash != before.committedHash || got.rows != before.rows || got.latest != before.latest || m.svc.SafetyHalted() {
@@ -848,7 +855,7 @@ func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
 					m.stop()
 					m = c.start(t, m.datadir, m.dir, other)
 				}
-				m.deliver(hotstuff.MsgProposal, c.Propose())
+				m.propose(c.Next, c.Propose())
 				m.deliver(hotstuff.MsgPrepareQC, prepared)
 				waitUntil(t, "the lock is raised", func() bool { return m.e.LockedQC().View == view })
 				time.Sleep(3 * time.Second)
