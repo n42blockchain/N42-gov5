@@ -2687,6 +2687,7 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 
 func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
 	e.noteOwnMessageLocked(&msg)
+	e.offerOlderCommits(&msg)
 	// AM36 item 5 (every mode): a malformed proposal is refused before the
 	// future buffer, the QC view jump and the stale QC adoption below.
 	if msg.Type == MsgProposal {

@@ -49,6 +49,13 @@ func (r *waitingRig) commit(h types.Hash, view ViewNumber) {
 	r.a.e.noteCommitted(&QuorumCertificate{View: view, BlockHash: h})
 }
 
+// commitOnly notes a commit and leaves the comparison to the checks that follow.
+func (r *waitingRig) commitOnly(h types.Hash, view ViewNumber) {
+	r.a.e.mu.Lock()
+	defer r.a.e.mu.Unlock()
+	r.a.e.noteSource(&QuorumCertificate{View: view, BlockHash: h})
+}
+
 func (r *waitingRig) state() (above types.Hash, waiting int, forked types.Hash) {
 	r.a.e.mu.Lock()
 	defer r.a.e.mu.Unlock()
@@ -519,9 +526,9 @@ func TestCommitsFarBelowTheMarker(t *testing.T) {
 			low = wcBlock(0xB0, 5)
 			r.header(low, 5, wcBlock(0xA0, 4))
 		}
-		r.commit(low, 50)
+		r.commitOnly(low, 50)
 		for i := range 20 {
-			r.commit(wcBlock(0xA0, 10+i), ViewNumber(100+i))
+			r.commitOnly(wcBlock(0xA0, 10+i), ViewNumber(100+i))
 		}
 		r.chain.mu.Lock()
 		for i := range 100 { // rows of another chain
@@ -591,7 +598,7 @@ func TestMarkerOnAnotherChain(t *testing.T) {
 	r.commit(wcBlock(0xA0, 1), 9000)
 	r.want("before", wcBlock(0xA0, 2), headAllow, 0, types.Hash{})
 	r.chain.commit(wcBlock(0xB0, top))
-	r.commit(wcBlock(0xA0, 5), 50)
+	r.commitOnly(wcBlock(0xA0, 5), 50)
 	chVerdict(r.a.e, wcBlock(0xB0, top))
 	r.chain.commit(wcBlock(0xA0, top+1))
 	for range 2 {

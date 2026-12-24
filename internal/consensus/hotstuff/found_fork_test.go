@@ -580,9 +580,150 @@ func TestFoundForkNeedsProof(t *testing.T) {
 func ffCommitK(m *ffMember) (types.Hash, ViewNumber)  { return m.k.Hash(), 26 }
 func ffCommitA2(m *ffMember) (types.Hash, ViewNumber) { return m.chain[2].Hash(), 26 }
 
+// ffLeads is a view from from on that the member does not lead, nor the one before it.
+func (m *ffMember) ffLeads(from ViewNumber) ViewNumber {
+	for m.leads(from) || m.leads(from-1) {
+		from++
+	}
+	return from
+}
+
 func (m *ffMember) report() bool {
 	_, ok := m.s.serveViewReport(NewViewReportServer(m.e, time.Nanosecond, nil))(types.Hash{0x77}, peer.ID("asker"))
 	return ok
+}
+
+// A certificate that shows two chains is looked at before the view it leads to is
+// entered: when the call returns the halt is on disk, a proposal kept for that view got no
+// vote, nothing is sent and no view report is answered, after a restart either. On one
+// chain the same certificate moves the view and the proposal gets its vote at once.
+func TestCommitIsComparedBeforeTheViewMoves(t *testing.T) {
+	roads := map[string]func(m *ffMember, view ViewNumber, qc QuorumCertificate){
+		"decide": func(m *ffMember, _ ViewNumber, qc QuorumCertificate) { m.decide(qc.View, qc.BlockHash, qc) },
+		"new view": func(m *ffMember, _ ViewNumber, qc QuorumCertificate) {
+			q := p1QC(m.t, m.setup.keys, m.setup.vs, qc.View, types.Hash{}, H2V4TimeoutSigningMessage(csStartIdentity, qc.View), 1, 2, 3)
+			tc := TimeoutCertificate{View: qc.View, AggregateSignature: q.AggregateSignature, Signers: q.Signers, HighQC: qc}
+			m.e.mu.Lock()
+			view := m.e.viewAfterTC(tc.View)
+			msg := m.e.newViewSigningMessage(view)
+			m.e.mu.Unlock()
+			l := m.e.LeaderForView(view, m.e.CurrentValidatorSet())
+			m.deliver(MsgNewView, &NewViewMsg{View: view, TimeoutCert: tc, Leader: l, Signature: m.setup.keys[l].Sign(msg).Marshal()})
+		},
+		"timeout": func(m *ffMember, view ViewNumber, qc QuorumCertificate) {
+			m.deliver(MsgTimeout, &TimeoutMessage{View: view, HighQC: qc, Sender: 2,
+				Signature: m.setup.keys[2].Sign(H2V4TimeoutSigningMessage(csStartIdentity, view)).Marshal()})
+		},
+		"timeout with a TC": func(m *ffMember, view ViewNumber, qc QuorumCertificate) {
+			q := p1QC(m.t, m.setup.keys, m.setup.vs, qc.View, types.Hash{}, H2V4TimeoutSigningMessage(csStartIdentity, qc.View), 1, 2, 3)
+			m.deliver(MsgTimeout, &TimeoutMessage{View: view, HighQC: m.commits[4], Sender: 2,
+				Signature: m.setup.keys[2].Sign(H2V4TimeoutSigningMessage(csStartIdentity, view)).Marshal(),
+				HighTC:    &TimeoutCertificate{View: qc.View, AggregateSignature: q.AggregateSignature, Signers: q.Signers, HighQC: qc}})
+		},
+		"peer": func(m *ffMember, _ ViewNumber, qc QuorumCertificate) {
+			if err := m.e.TakeCommitQC(&qc, "test"); err != nil {
+				m.t.Fatal(err)
+			}
+		},
+	}
+	for road, bring := range roads {
+		for _, fork := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/fork=%v", road, fork), func(t *testing.T) {
+				t.Parallel()
+				m := newFFMember(t, true, 26)
+				m.store(m.k)
+				m.record(26, m.commits[4])
+				m.start()
+				marker, view := m.chain[4].Hash(), m.ffLeads(29)
+				next := ffHeader(t, 5, marker, view, nil)
+				m.adopt(view-2, marker)
+				m.store(next)
+				justify := p1VoteQC(t, m.setup, csStartIdentity, view-1, marker)
+				m.deliver(MsgProposal, p1Proposal(m.setup, csStartIdentity, view, next.Hash(), justify, int(m.e.LeaderForView(view, m.e.CurrentValidatorSet()))))
+				m.e.noteProfile1Header(next.Hash(), view, marker)
+				_ = m.e.ProcessEvent(ConsensusEvent{Type: EventBlockChecked, Hash: next.Hash(), ParentHash: marker})
+				for _, h := range []*block.Header{m.chain[4], next} {
+					if err := m.e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: h.Hash(), ParentHash: h.ParentHash, Executed: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !m.report() {
+					t.Fatal("no view report before")
+				}
+				sent := m.net.count()
+				committed := marker
+				if fork {
+					committed = m.k.Hash()
+				}
+				bring(m, view, p1CommitQC(t, m.setup, csStartIdentity, view-1, committed))
+				written, answered := m.haltFile() != "", m.report()
+				if written != fork || answered == fork {
+					t.Fatalf("halt written %v, view report answered %v", written, answered)
+				}
+				moves := !fork && road != "peer" // an answer of a peer for the present view only raises the lock
+				if v := m.e.CurrentView(); moves && v != view {
+					t.Fatalf("view %d, want %d", v, view)
+				}
+				if moves {
+					m.wait("the vote", func() bool { return m.net.has(MsgVote) })
+				} else if time.Sleep(200 * time.Millisecond); fork && m.net.count() != sent {
+					t.Fatalf("sent %v", m.net.sent[sent:])
+				}
+				m.stop(true)
+				if fork {
+					// The record's commit has its header here: the start itself refuses.
+					err := m.tryStart()
+					if !errors.Is(err, ErrRestartCommittedConflictsMarker) || m.net.count() != 0 {
+						t.Fatalf("Start: %v, sent %v", err, m.net.sent)
+					}
+					return
+				}
+				m.start()
+				defer m.stop(false)
+				if m.s.SafetyHalted() || !m.report() {
+					t.Fatal("halted after the start")
+				}
+			})
+		}
+	}
+}
+
+// A CommitQC at or below the last commit raises no lock and moves no view. Whatever
+// message shows it, its block is compared.
+func TestOlderCommitOfAnyMessageIsCompared(t *testing.T) {
+	roads := map[string]func(m *ffMember, view ViewNumber, qc QuorumCertificate) (ConsensusMsgType, any){
+		"timeout of the view": func(m *ffMember, view ViewNumber, qc QuorumCertificate) (ConsensusMsgType, any) {
+			return MsgTimeout, &TimeoutMessage{View: view, HighQC: qc, Sender: 2, Signature: m.setup.keys[2].Sign(H2V4TimeoutSigningMessage(csStartIdentity, view)).Marshal()}
+		},
+		"late timeout": func(m *ffMember, view ViewNumber, qc QuorumCertificate) (ConsensusMsgType, any) {
+			return MsgTimeout, &TimeoutMessage{View: view - 1, HighQC: qc, Sender: 2, Signature: m.setup.keys[2].Sign(H2V4TimeoutSigningMessage(csStartIdentity, view-1)).Marshal()}
+		},
+		"late decide": func(_ *ffMember, _ ViewNumber, qc QuorumCertificate) (ConsensusMsgType, any) {
+			return MsgDecide, &Decide{View: qc.View, BlockHash: qc.BlockHash, CommitQC: qc}
+		},
+	}
+	for road, message := range roads {
+		for _, fork := range []bool{true, false} {
+			m := newFFMember(t, true, 19) // an older view than the marker's
+			m.store(m.k)
+			m.record(26, m.commits[4])
+			m.start()
+			qc := m.commits[3]
+			if fork {
+				qc = m.kQC
+			}
+			typ, payload := message(m, 26, qc)
+			msg := ConsensusMsg{Type: typ, Payload: payload}
+			if _, v := m.e.checkMessageEarly(&msg); v.failed() { // as the service does
+				t.Fatalf("%s: %v %v", road, v.refuse, v.loose)
+			}
+			_ = m.e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: msg})
+			if (m.haltFile() != "") != fork {
+				t.Errorf("%s: fork %v, halted %v", road, fork, m.s.SafetyHalted())
+			}
+			m.stop(false)
+		}
+	}
 }
 
 // Whatever a stop left of the halt file, the next start is halted: there is no other

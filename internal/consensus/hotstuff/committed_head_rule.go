@@ -768,6 +768,9 @@ func (e *ConsensusEngine) noteCommitted(qc *QuorumCertificate) {
 		e.committedHead() // did the member wait for this one?
 	}
 	e.noteSource(qc)
+	if e.ch.chain != nil {
+		e.committedHead() // compares it now, not at the next vote
+	}
 }
 
 // DBCommittedChain reads the committed chain from the chain database: the

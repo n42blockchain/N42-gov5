@@ -71,6 +71,11 @@ type adoptSrc struct {
 // at VAT. It reports whether the view moved. A CommitQC also commits, whatever
 // message brought it (commitByQC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	if qc != nil && src.onEntered == nil {
+		// Before the view is entered: what the commit shows comes before
+		// anything that is sent or replayed there.
+		src.onEntered = func() error { e.commitByQC(qc, src.name); return nil }
+	}
 	moved, err := e.adoptQCView(qc, src)
 	if err == nil && qc != nil && !src.decide {
 		e.commitByQC(qc, src.name)
@@ -113,6 +118,29 @@ func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
 			"blockHash", qc.BlockHash, "currentView", e.roundState.CurrentView())
 		e.roundState.setLastCommittedQC(qc)
 		e.noteCommitted(qc)
+	}
+}
+
+// offerOlderCommits gives the certificates of a message that are CommitQCs at or below
+// the last commit to the vote rule, if they were verified: nothing else takes one that
+// raises no lock. A certificate that nobody verified is not looked at. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) offerOlderCommits(msg *ConsensusMsg) {
+	if !e.profile1() {
+		return
+	}
+	offer := func(qc *QuorumCertificate) {
+		if qc == nil || qc.View == 0 || qc.View > e.roundState.LastCommittedQC().View || e.olderCommits[qc.BlockHash] {
+			return
+		}
+		vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
+		if e.certCache.qcCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash)) {
+			e.commitByQC(qc, "older-commit")
+		}
+	}
+	offer(extractQCFromMessage(msg))
+	if tc := extractHighTCFromMessage(msg); tc != nil {
+		offer(&tc.HighQC)
 	}
 }
 
@@ -347,7 +375,8 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		if err := src.onEntered(); err != nil {
 			return unwind(err)
 		}
-		committed = src.decide
+		last := &e.roundState.lastCommittedQC
+		committed = src.decide || last.View == qc.View && last.BlockHash == qc.BlockHash
 	}
 	if src.syncRequired {
 		// A hint to the sync layer: a dropped one is logged by emit and is
