@@ -21,6 +21,7 @@ import (
 	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/internal/p2p/peers/scorers"
 	"github.com/n42blockchain/N42/internal/sync"
+	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
@@ -64,6 +65,7 @@ func TestPulledRangeBesideAKnownCommit(t *testing.T) {
 	c := newOCChain(t)
 	_, child := c.Fork(t, from+2)
 	served := c.Dir(t, ocTop, ocTop)
+	t.Cleanup(syncanchor.SetForTest(syncanchor.Enforce)) // as a node of profile 1 has it
 	for _, pipelined := range []bool{false, true} {
 		for _, voteStore := range []bool{false, true} {
 			for _, same := range []bool{true, false} {
@@ -72,9 +74,9 @@ func TestPulledRangeBesideAKnownCommit(t *testing.T) {
 					oc.byHash = nil // the other peer has no block: all of them come by ranges
 					m := oc.start(t, c.Dir(t, from, from), t.TempDir())
 					server := oc.rangeServer(t, served)
-					known := child
-					if same {
-						known = c.Blocks[from+2]
+					known, knownView := child, uint64(view)
+					if same { // the headers above it name commits of the views of their heights
+						known, knownView = c.Blocks[from+2], from+3
 					}
 					if err := m.db.Update(context.Background(), func(tx kv.RwTx) error {
 						rawdb.WriteHeader(tx, known.Header().(*block.Header))
@@ -83,9 +85,10 @@ func TestPulledRangeBesideAKnownCommit(t *testing.T) {
 						t.Fatal(err)
 					}
 					m.decide(from, c.at(from))
-					m.decide(view, known.Hash())
+					m.decide(knownView, known.Hash())
 					pull := func() {
 						m.bc.SetCatchUpPipeline(pipelined)
+						m.sync.NoteCommitAnchor(c.at(ocTop), ocTop)
 						m.sync.CatchUpToCommitted(c.at(ocTop), ocTop)
 					}
 					m.connect(server)
