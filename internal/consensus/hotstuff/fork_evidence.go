@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -45,6 +46,10 @@ var errForkEvidence = errors.New("hotstuff: the evidence of a found fork is not 
 var haltStays = fmt.Sprintf("Moving this file away alone does not free the member: the evidence is also in its store "+
 	"(table %s, key %q), a start that finds it there is halted again, and the owner decides what happens to it.\n",
 	modules.HotStuffState, forkEvidenceKey)
+
+// haltPending stands in its place until the evidence is there.
+var haltPending = fmt.Sprintf("Evidence not yet on disk: the stores (table %s, key %q) do not all have it, this file halts a start. "+
+	"Leave it where it is; the owner decides what happens to it.\n", modules.HotStuffState, forkEvidenceKey)
 
 func encodeForkEvidence(certs []QuorumCertificate, text string) ([]byte, error) {
 	if len(certs) == 0 || len(certs) > maxForkCertificates {
@@ -175,6 +180,33 @@ func (e *ConsensusEngine) forkCertificates(named []namedCert, more []QuorumCerti
 	return certs
 }
 
+// certificateLines name the certificates of the two blocks for the halt file, each on a line of
+// its own with its block, view and kind: those in certs, which are verified, and of a block
+// without one that it is not here. Caller must hold e.mu.
+func (e *ConsensusEngine) certificateLines(named []namedCert, certs []QuorumCertificate) string {
+	if !e.profile1() || e.ch.chain == nil {
+		return ""
+	}
+	var lines strings.Builder
+	for _, c := range named {
+		if c.hash == (types.Hash{}) {
+			continue
+		}
+		i := slices.IndexFunc(certs, func(qc QuorumCertificate) bool { return qc.BlockHash == c.hash })
+		switch {
+		case i >= 0 && e.verifiedCommitQC(&certs[i]):
+			fmt.Fprintf(&lines, "certificate: block %s view %d, a CommitQC\n", c.hash.Hex(), uint64(certs[i].View))
+		case i >= 0:
+			fmt.Fprintf(&lines, "certificate: block %s view %d, of the first round\n", c.hash.Hex(), uint64(certs[i].View))
+		case c.view != 0:
+			fmt.Fprintf(&lines, "certificate: block %s view %d, not at hand\n", c.hash.Hex(), uint64(c.view))
+		default:
+			fmt.Fprintf(&lines, "certificate: block %s, not at hand, its view is not known\n", c.hash.Hex())
+		}
+	}
+	return lines.String()
+}
+
 // forkStores are the stores for the evidence once the service runs.
 func (s *Service) forkStores() []kv.RwDB {
 	if s.db == nil {
@@ -194,7 +226,7 @@ func (s *Service) haltInMemory() bool {
 
 // newHalt is what is still to be written for a halt: the file for the first one, and the
 // evidence in the stores with the first one that has a certificate. It is nil if there is
-// nothing to write.
+// nothing to write. links begin with the lines of the certificates.
 func (s *Service) newHalt(first bool, dataDir, evidence, links string, certs []QuorumCertificate, stores []kv.RwDB) *haltRecord {
 	keyed := len(certs) > 0 && len(stores) > 0 && s.forkNoted.CompareAndSwap(false, true)
 	if !first && !keyed {
@@ -210,7 +242,7 @@ func (s *Service) newHalt(first bool, dataDir, evidence, links string, certs []Q
 		s.forkNoted.Store(false)
 		return r
 	}
-	r.links, r.raw, r.stores = haltStays+links, raw, stores
+	r.raw, r.stores, r.keyed = raw, stores, true
 	return r
 }
 
@@ -274,5 +306,5 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) {
 	log.Error("hotstuff: STARTING HALTED -- the evidence of a found fork is on disk. This node neither votes nor produces, "+
 		"and it answers no view report request. The owner decides which chain is correct and what happens to the evidence.",
 		"key", string(forkEvidenceKey), "err", bad, "evidence", text[:min(len(text), maxHaltFileLogged)])
-	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, raw: raw, stores: stores}, true)
+	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, raw: raw, stores: stores, stands: true}, true)
 }

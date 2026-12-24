@@ -324,7 +324,8 @@ func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
 func (s *Service) haltAtStart(ce *ConsensusEngine, stores []kv.RwDB, evidence string, named []namedCert, from []QuorumCertificate) {
 	first := s.haltInMemory()
 	ce.mu.Lock()
-	links, certs := ce.haltLinks(), ce.forkCertificates(named, from)
+	certs := ce.forkCertificates(named, from)
+	links := ce.certificateLines(named, certs) + ce.haltLinks()
 	ce.mu.Unlock()
 	s.writeHalt(s.newHalt(first, s.engine.DataDir(), evidence, links, certs, stores), true)
 }

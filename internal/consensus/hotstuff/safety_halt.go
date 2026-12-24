@@ -69,7 +69,11 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 			"local committed QC: view %d block %s\ncommitted head: %d %s",
 			source, uint64(qcView), qcHash.Hex(), ce.TargetNumber, ce.Height, ce.Committed.Hex(), ce.Incoming.Hex(),
 			uint64(lastView), lastHash.Hex(), ce.CommittedHeadNumber, ce.CommittedHead.Hex())
-		s.haltOnConflict(ce, evidence, namedCert{qcHash, qcView})
+		in := namedCert{qcHash, qcView}
+		if e := s.consensusEngine(); e != nil && source == commitAgainstLockSource {
+			in.view = e.LockedQC().View // qcView is the present one there
+		}
+		s.haltOnConflict(ce, evidence, in)
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT -- halting block production and voting on this chain. "+
 		"A verified CommitQC names a block that does not extend this node's committed chain; "+
@@ -92,12 +96,14 @@ func (s *Service) haltOnConflict(ce *consensus.ConflictingCommitError, evidence 
 	var certs []QuorumCertificate
 	if e := s.consensusEngine(); e != nil {
 		e.mu.Lock()
-		links = e.haltLinks()
+		named := []namedCert{incoming, {hash: ce.CommittedHead}}
 		for _, own := range []types.Hash{ce.CommittedHead, ce.Committed} {
-			if c := e.forkCertificates([]namedCert{incoming, {hash: own}}, nil); len(c) > len(certs) {
-				certs = c
+			n := []namedCert{incoming, {hash: own}}
+			if c := e.forkCertificates(n, nil); len(c) > len(certs) {
+				certs, named = c, n
 			}
 		}
+		links = e.certificateLines(named, certs) + e.haltLinks()
 		e.mu.Unlock()
 	}
 	r := s.newHalt(true, s.engine.DataDir(), evidence, links, certs, s.forkStores())

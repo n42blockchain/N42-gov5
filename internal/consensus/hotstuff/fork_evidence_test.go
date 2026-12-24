@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -21,11 +22,15 @@ import (
 	"github.com/n42blockchain/N42/modules"
 )
 
-// evidenceDB refuses the next writes of the evidence.
+// evidenceDB refuses the next writes of the evidence, or lets them hang until hang is closed.
 type evidenceDB struct {
 	kv.RwDB
 	fails atomic.Int32
+	hang  chan struct{}
+	hangs atomic.Bool
 }
+
+var errHangs = errors.New("cut off")
 
 type evidenceTx struct {
 	kv.RwTx
@@ -33,12 +38,19 @@ type evidenceTx struct {
 }
 
 func (d *evidenceDB) Update(ctx context.Context, f func(tx kv.RwTx) error) error {
-	return d.RwDB.Update(ctx, func(tx kv.RwTx) error { return f(evidenceTx{tx, d}) })
+	err := d.RwDB.Update(ctx, func(tx kv.RwTx) error { return f(evidenceTx{tx, d}) })
+	if errors.Is(err, errHangs) {
+		<-d.hang // the transaction is given back, so that others can write
+	}
+	return err
 }
 
 func (tx evidenceTx) Put(table string, k, v []byte) error {
 	if bytes.Equal(k, forkEvidenceKey) && tx.db.fails.Add(-1) >= 0 {
 		return errors.New("no space")
+	}
+	if bytes.Equal(k, forkEvidenceKey) && tx.db.hangs.Load() {
+		return errHangs
 	}
 	return tx.RwTx.Put(table, k, v)
 }
@@ -61,6 +73,7 @@ func (m *ffMember) evidence() (v []byte) {
 func (m *ffMember) haltedBy(a, b types.Hash) {
 	m.t.Helper()
 	file := m.haltFile()
+	m.fileNames(file, a, b)
 	certs, text, err := decodeForkEvidence(m.evidence())
 	if err != nil || !m.s.SafetyHalted() || m.report() || m.net.count() != 0 {
 		m.t.Fatalf("halted %v, sent %v, evidence: %v", m.s.SafetyHalted(), m.net.sent, err)
@@ -75,6 +88,16 @@ func (m *ffMember) haltedBy(a, b types.Hash) {
 		}
 		if err := m.e.verifyQCAnyDomainWithSet(&certs[i], m.setup.vs); err != nil {
 			m.t.Fatalf("the certificate for %s: %v", h.Hex(), err)
+		}
+	}
+}
+
+// fileNames checks that the file has a line for the certificate of each of the two blocks.
+func (m *ffMember) fileNames(file string, a, b types.Hash) {
+	m.t.Helper()
+	for _, h := range []types.Hash{a, b} {
+		if !regexp.MustCompile(`(?m)^certificate: block ` + h.Hex() + ` view [1-9][0-9]*, (a CommitQC|of the first round)$`).MatchString(file) {
+			m.t.Fatalf("no line for the certificate of %s in %q", h.Hex(), file)
 		}
 	}
 }
@@ -169,13 +192,88 @@ func TestForkEvidenceIsWrittenAgain(t *testing.T) {
 		}
 		if retry < time.Hour {
 			m.wait("the evidence", func() bool { return m.evidence() != nil })
-		} else if m.evidence() != nil {
-			t.Fatal("the write did not fail")
+			m.wait("the text of the file", func() bool { return strings.Contains(m.haltFile(), haltStays) })
+		} else if m.evidence() != nil || !strings.Contains(m.haltFile(), haltPending) {
+			t.Fatalf("the write did not fail, or the file does not say so: %q", m.haltFile())
 		}
 		m.stop(false)
+		if body := m.haltFile(); !strings.Contains(body, haltStays) || strings.Contains(body, haltPending) {
+			t.Fatalf("the text was not put right: %q", body)
+		}
+		m.fileNames(m.haltFile(), m.k.Hash(), m.chain[4].Hash())
 		m.moveHaltFile()
 		m.start() // k's header is not stored
 		m.haltedBy(m.k.Hash(), m.chain[4].Hash())
+		m.stop(false)
+	}
+}
+
+// The write of the evidence hangs: the file is written before it, and says so. After a kill the
+// start is halted by the file alone, which names both certificates.
+func TestHaltFileWhileTheEvidenceHangs(t *testing.T) {
+	defer func(d time.Duration) { haltFileWait = d }(haltFileWait)
+	haltFileWait = 20 * time.Millisecond
+	m := newFFMember(t, false, 26)
+	inner := m.db
+	db := &evidenceDB{RwDB: inner, hang: make(chan struct{})}
+	defer close(db.hang)
+	db.hangs.Store(true)
+	m.db = db
+	m.record(26, m.commits[4])
+	m.start()
+	k, own := m.k.Hash(), m.chain[4].Hash()
+	m.decide(26, k, m.kQC)
+	m.wait("the header is asked for", func() bool { return m.asked(k) })
+	m.s.NotifyCommittedHeader(m.k)
+	read := func() string {
+		body, _ := os.ReadFile(SafetyHaltFilePath(m.haltDir))
+		return string(body)
+	}
+	m.wait("the file", func() bool { return strings.HasSuffix(read(), "\n") && strings.Contains(read(), haltPending) })
+	m.fileNames(read(), k, own)
+	if m.evidence() != nil || !m.s.SafetyHalted() {
+		t.Fatalf("evidence %x, halted %v", m.evidence(), m.s.SafetyHalted())
+	}
+	m.stop(true)
+
+	m.db = inner
+	m.start()
+	defer m.stop(false)
+	file := m.haltFile()
+	m.fileNames(file, k, own)
+	if !m.s.SafetyHalted() || m.report() || m.net.count() != 0 {
+		t.Fatalf("halted %v, sent %v", m.s.SafetyHalted(), m.net.sent)
+	}
+	if strings.Contains(file, haltPending) != (m.evidence() == nil) {
+		t.Fatalf("evidence %x, file %q", m.evidence(), file)
+	}
+}
+
+// A kill between the evidence and the text of the file: the start puts the text right and leaves
+// the rest of the file. A text without the sentence is not touched, and any text halts.
+func TestHaltFileTextIsPutRightByAStart(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	raw, err := encodeForkEvidence([]QuorumCertificate{m.kQC, m.commits[4]}, "text\n"+haltStays)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.update(func(tx kv.RwTx) error { return tx.Put(modules.HotStuffState, forkEvidenceKey, raw) })
+	path := SafetyHaltFilePath(m.haltDir)
+	for body, want := range map[string]string{
+		"first\n" + haltPending + "last\n": "first\n" + haltStays + "last\n",
+		"another text\n":                   "another text\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path+".new", []byte("cut off"), 0o600); err != nil { // by a kill
+			t.Fatal(err)
+		}
+		m.start()
+		if got := m.haltFile(); got != want || !m.s.SafetyHalted() {
+			t.Fatalf("halted %v, file %q, want %q", m.s.SafetyHalted(), got, want)
+		}
 		m.stop(false)
 	}
 }

@@ -299,8 +299,9 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 			if applied := s.appliedHeadBlock(); applied.hash != (types.Hash{}) {
 				evidence += fmt.Sprintf("\napplied head: %s", applied.hash.Hex())
 			}
-			links = ce.haltLinks()
-			certs = ce.forkCertificates(ce.ch.fork.certificates(), nil)
+			named := ce.ch.fork.certificates()
+			certs = ce.forkCertificates(named, nil)
+			links = ce.certificateLines(named, certs) + ce.haltLinks()
 		}
 		r := s.newHalt(first, dataDir, evidence, links, certs, s.forkStores())
 		if r == nil {
