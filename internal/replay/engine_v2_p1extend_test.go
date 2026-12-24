@@ -1370,6 +1370,15 @@ func TestP1FeeBound(t *testing.T) {
 	}
 	require.Positive(t, n)
 	require.Less(t, blocks, 20)
+
+	// A very long run of full blocks saturates the bound: no error, and no
+	// room.
+	for i := 0; i < 2000; i++ {
+		require.NoError(t, b.add(p1xGasLimit), "block %d", i)
+	}
+	n, err = b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Zero(t, n)
 }
 
 func TestP1PlaceTransfers(t *testing.T) {
