@@ -72,9 +72,11 @@ type DecideFollower struct {
 	resumeDue            time.Time
 
 	// runMu is held while a run is committed (follower_resume.go); runDue is the
-	// earliest time of the next one after a failure.
+	// earliest time of the next one after a failure, placed the last look at the
+	// place of a block that is not executed. Both guarded by runMu.
 	runMu  sync.Mutex
 	runDue time.Time
+	placed map[types.Hash]time.Time
 
 	links linkWaits
 

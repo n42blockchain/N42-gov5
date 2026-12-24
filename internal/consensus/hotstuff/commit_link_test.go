@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -12,6 +13,8 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/testlog"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 func (w *linkWaits) shift(d time.Duration) {
@@ -73,6 +76,52 @@ func TestMissingHeaderIsAnError(t *testing.T) {
 			if l := lines(b); len(l) != 0 {
 				t.Fatalf("%s, again: %q", name, l)
 			}
+		}
+	}
+}
+
+type lineageChain struct {
+	*followerChainWithTx
+	err   error
+	looks int
+}
+
+func (c *lineageChain) CommitLineage(types.Hash) (bool, error) {
+	c.looks++
+	return false, c.err
+}
+
+// A certified block that isn't executed and lies far above the last commit is compared
+// with the committed chain: a conflict is reported and ends the wait, else it is looked
+// at again after a pause.
+func TestFarUnexecutedBlockIsCompared(t *testing.T) {
+	for _, conflicts := range []bool{false, true} {
+		f, with, hs := resumeFixture(t, 20, 700, certAt(0, 0, nil, false))
+		chain := &lineageChain{followerChainWithTx: with}
+		f.chain = chain
+		h := hs[700].Hash()
+		if err := with.db.Update(context.Background(), func(tx kv.RwTx) error {
+			return rawdb.WriteQMDBApplied(tx, 100, hs[100].Hash())
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if conflicts {
+			chain.err = &consensus.ConflictingCommitError{Target: h, TargetNumber: 700}
+		}
+		lines := testlog.Lines(t, "CONFLICTING COMMIT on a follower", func() { f.commit(700, h, nil) })
+		want := map[bool]int{false: 0, true: 1}[conflicts]
+		if len(lines) != want || f.PendingCount() != 1-want || chain.looks != 1 {
+			t.Fatalf("conflicts %v: lines %q, %d wait, %d looks", conflicts, lines, f.PendingCount(), chain.looks)
+		}
+		for range 5 {
+			f.commit(700, h, nil)
+		}
+		if chain.looks != 1 {
+			t.Fatalf("%d looks within the pause", chain.looks)
+		}
+		f.placed[h] = f.placed[h].Add(-runRetryEvery)
+		if f.commit(700, h, nil); chain.looks != 2 || len(with.committed) != 0 {
+			t.Fatalf("%d looks after the pause, %d commits", chain.looks, len(with.committed))
 		}
 	}
 }

@@ -206,7 +206,8 @@ func resumeStepFor(run uint64) uint64 {
 
 // commitFar commits the certified block hash if it is executed and more than the
 // window above the last commit, else it does nothing. One run goes at a time, and
-// after a failed one the next waits; the error is errRunWaits then.
+// after a failed one the next waits; the error is errRunWaits then. A block that is
+// not executed is only compared with the committed chain.
 func (f *DecideFollower) commitFar(hash types.Hash) error {
 	d, ok := f.chain.(followerChainDB)
 	if !ok || d.DB() == nil {
@@ -216,7 +217,10 @@ func (f *DecideFollower) commitFar(hash types.Hash) error {
 		return errRunWaits
 	}
 	defer f.runMu.Unlock()
-	var r *executedRun
+	var (
+		r          *executedRun
+		unexecuted error
+	)
 	if err := d.DB().View(f.ctx, func(tx kv.Tx) error {
 		n := rawdb.ReadHeaderNumber(tx, hash)
 		last, head := lastCommit(tx)
@@ -228,12 +232,22 @@ func (f *DecideFollower) commitFar(hash types.Hash) error {
 			return err
 		}
 		if ok && applied < *n {
-			return fmt.Errorf("block %d is not executed yet, the executed head is %d", *n, applied)
+			unexecuted = fmt.Errorf("block %d is not executed yet, the executed head is %d", *n, applied)
+			return nil
 		}
 		r = &executedRun{committed: *head, committedHash: last, applied: *n, top: []types.Hash{hash}}
 		return nil
-	}); err != nil || r == nil {
+	}); err != nil {
 		return err
+	}
+	if unexecuted != nil {
+		if err := f.placeFar(hash, time.Now()); err != nil {
+			return err
+		}
+		return unexecuted
+	}
+	if r == nil {
+		return nil
 	}
 	if time.Now().Before(f.runDue) {
 		return errRunWaits
@@ -243,6 +257,24 @@ func (f *DecideFollower) commitFar(hash types.Hash) error {
 		f.runDue = time.Now().Add(runRetryEvery)
 	}
 	return err
+}
+
+// placeFar returns the conflict of hash with the committed chain, if the chain shows
+// one. It looks at one block at intervals of runRetryEvery at least, as it reads the
+// headers of the whole distance. Caller must hold f.runMu.
+func (f *DecideFollower) placeFar(hash types.Hash, now time.Time) error {
+	lc, ok := f.chain.(CommitLineageChecker)
+	if !ok || now.Sub(f.placed[hash]) < runRetryEvery {
+		return nil
+	}
+	if f.placed == nil || len(f.placed) >= 2*decideFollowerMaxPending {
+		f.placed = make(map[types.Hash]time.Time)
+	}
+	f.placed[hash] = now
+	if _, err := lc.CommitLineage(hash); isCommitConflict(err) {
+		return err
+	}
+	return nil
 }
 
 // commitRun commits the certified block r.top[at] and, in steps before it, its
