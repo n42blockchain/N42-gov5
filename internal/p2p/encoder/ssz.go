@@ -1,6 +1,8 @@
 package encoder
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -195,17 +197,97 @@ func (SszNetworkEncoder) DecodeGossip(b []byte, dst fastssz.Unmarshaler) error {
 	return dst.UnmarshalSSZ(decoded)
 }
 
+// maxSnappyRatio is above what one byte of a snappy block can decode to: the
+// densest element is a copy of 64 bytes in 3.
+const maxSnappyRatio = 22
+
 // DecodeSnappy decompresses a snappy message, returning an error if the
-// decoded size exceeds maxSize.
+// decoded size exceeds maxSize. The announced size is reserved only when the
+// message is long enough to decode to it.
 func DecodeSnappy(msg []byte, maxSize uint64) ([]byte, error) {
-	size, err := snappy.DecodedLen(msg)
-	if err != nil {
+	if _, err := snappySize(msg, maxSize); err != nil {
 		return nil, err
 	}
-	if uint64(size) > maxSize {
-		return nil, fmt.Errorf("snappy message exceeds max size: %d bytes > %d bytes", size, maxSize)
-	}
 	return snappy.Decode(nil, msg)
+}
+
+// snappySize is the size a snappy message announces, when it is at most maxSize
+// and the message is long enough for it.
+func snappySize(msg []byte, maxSize uint64) (uint64, error) {
+	size, err := snappy.DecodedLen(msg)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(size) > maxSize {
+		return 0, fmt.Errorf("snappy message exceeds max size: %d bytes > %d bytes", size, maxSize)
+	}
+	if uint64(size) > uint64(len(msg))*maxSnappyRatio {
+		return 0, fmt.Errorf("snappy message of %d bytes announces %d: %w", len(msg), size, snappy.ErrCorrupt)
+	}
+	return uint64(size), nil
+}
+
+// DecodeSnappyHead decodes the first n bytes of a snappy message, all of them
+// when it has fewer, and returns the size the message announces. It works on no
+// more of the message than these bytes need and doesn't check the rest.
+func DecodeSnappyHead(msg []byte, maxSize uint64, n int) (head []byte, total uint64, err error) {
+	if total, err = snappySize(msg, maxSize); err != nil {
+		return nil, 0, err
+	}
+	_, k := binary.Uvarint(msg)
+	src, want := msg[k:], int(min(total, uint64(n)))
+	head = make([]byte, 0, want)
+	for len(head) < want {
+		if len(src) == 0 {
+			return nil, 0, snappy.ErrCorrupt
+		}
+		tag := src[0]
+		length, offset, used := 1+int(tag>>2), 0, 1
+		switch tag & 3 {
+		case 0: // literal; above 60 the length follows in 1 to 4 bytes
+			if ext := length - 60; ext > 0 {
+				if used += ext; len(src) < used {
+					return nil, 0, snappy.ErrCorrupt
+				}
+				length = 0
+				for i := ext; i > 0; i-- {
+					length = length<<8 | int(src[i])
+				}
+				length++
+			}
+			if src = src[used:]; length > len(src) {
+				return nil, 0, snappy.ErrCorrupt
+			}
+			head = append(head, src[:min(length, want-len(head))]...)
+			src = src[length:]
+			continue
+		case 1:
+			used = 2
+		case 2:
+			used = 3
+		case 3:
+			used = 5
+		}
+		if len(src) < used {
+			return nil, 0, snappy.ErrCorrupt
+		}
+		switch used {
+		case 2:
+			length, offset = 4+int(tag>>2&7), int(tag&0xe0)<<3|int(src[1])
+		case 3:
+			offset = int(binary.LittleEndian.Uint16(src[1:]))
+		case 5:
+			offset = int(binary.LittleEndian.Uint32(src[1:]))
+		}
+		src = src[used:]
+		if offset == 0 || offset > len(head) {
+			return nil, 0, snappy.ErrCorrupt
+		}
+		for ; length > 0 && len(head) < want; length-- {
+			head = append(head, head[len(head)-offset])
+		}
+	}
+	return head, total, nil
 }
 
 // DecodeWithMaxLength reads a varint length prefix from r, then reads and
@@ -215,9 +297,55 @@ func (e SszNetworkEncoder) DecodeWithMaxLength(r io.Reader, dst fastssz.Unmarsha
 	return DecodeWithMaxLengthLimit(r, dst, MaxChunkSize)
 }
 
+const (
+	// readFirstStep is the first buffer of ReadInSteps, and readStep how many
+	// times longer the next one is.
+	readFirstStep = 64 << 10
+	readStep      = 8
+)
+
+// ReadInSteps reads n bytes from r. n is only announced, so the buffer grows with
+// what has come: it is never longer than readFirstStep or readStep times that.
+func ReadInSteps(r io.Reader, n uint64) ([]byte, error) { return readInSteps(r, n, nil) }
+
+// headError is an error of the callback of DecodeWithHead.
+type headError struct{ error }
+
+func readInSteps(r io.Reader, n uint64, onHead func(head []byte, total uint64) error) ([]byte, error) {
+	buf := make([]byte, min(n, readFirstStep))
+	for got := 0; ; {
+		if _, err := io.ReadFull(r, buf[got:]); err != nil {
+			if got > 0 && err == io.EOF { // it ended with a step
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		if got == 0 && onHead != nil {
+			if err := onHead(buf, n); err != nil {
+				return nil, headError{err}
+			}
+		}
+		got = len(buf)
+		if uint64(got) == n {
+			return buf, nil
+		}
+		next := make([]byte, min(n, uint64(got)*readStep))
+		copy(next, buf)
+		buf = next
+	}
+}
+
 // DecodeWithMaxLengthLimit decodes the standard varint + framed-Snappy wire
 // format with a protocol-specific uncompressed-size cap.
 func DecodeWithMaxLengthLimit(r io.Reader, dst fastssz.Unmarshaler, maxChunkSize uint64) error {
+	return DecodeWithHead(r, dst, maxChunkSize, nil)
+}
+
+// DecodeWithHead is DecodeWithMaxLengthLimit that calls onHead, when it is not
+// nil, with the first bytes of the payload (up to 64 KiB) and its announced
+// length, before it reads or reserves the rest. An error of onHead ends the read
+// and is returned as it is.
+func DecodeWithHead(r io.Reader, dst fastssz.Unmarshaler, maxChunkSize uint64, onHead func(head []byte, total uint64) error) error {
 	msgLen, err := readVarint(r)
 	if err != nil {
 		return fmt.Errorf("failed to read varint: %w", err)
@@ -237,8 +365,12 @@ func DecodeWithMaxLengthLimit(r io.Reader, dst fastssz.Unmarshaler, maxChunkSize
 	snappyReader := newBufferedReader(io.LimitReader(r, int64(msgMax)))
 	defer bufReaderPool.Put(snappyReader)
 
-	buf := make([]byte, int(msgLen))
-	if _, err = io.ReadFull(snappyReader, buf); err != nil {
+	buf, err := readInSteps(snappyReader, msgLen, onHead)
+	if err != nil {
+		var refused headError
+		if errors.As(err, &refused) {
+			return refused.error
+		}
 		return fmt.Errorf("failed to read snappy data (expected %d bytes, msgMax=%d): %w", msgLen, msgMax, err)
 	}
 	if err := dst.UnmarshalSSZ(buf); err != nil {
