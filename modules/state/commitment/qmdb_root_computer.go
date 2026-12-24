@@ -914,6 +914,10 @@ func (r *QMDBRootComputer) ComputeRoot(
 	if r.undoRecording {
 		r.t.StartUndoRecording()
 	}
+	// Untrusted while the ops are applied: a panic in between leaves a tree that
+	// no undo record can peel.
+	trusted := r.indexTrusted
+	r.indexTrusted = 0
 	// ApplyOps runs the sets under the tree's leaf batch: leaf hashes in
 	// 16-wide SIMD groups, each touched twig's paths folded once per level
 	// and its liveness bitmap hashed once, instead of Set hashing an 11-level
@@ -926,6 +930,7 @@ func (r *QMDBRootComputer) ComputeRoot(
 	if r.undoRecording {
 		r.lastUndo = r.t.StopUndoRecording()
 	}
+	r.indexTrusted = trusted
 	dApply := time.Since(tApply)
 	tFold := time.Now()
 	root := types.Hash(r.t.Root())

@@ -253,3 +253,54 @@ func TestReloadForBuildFailedRebuildIsNotTrusted(t *testing.T) {
 		t.Fatal("wrong index after the next reload")
 	}
 }
+
+// panickingGetter panics at the left-th read.
+type panickingGetter struct {
+	kv.Tx
+	left int
+}
+
+func (g *panickingGetter) GetOne(table string, key []byte) ([]byte, error) {
+	if g.left--; g.left == 0 {
+		panic(errTestRead)
+	}
+	return g.Tx.GetOne(table, key)
+}
+
+// TestReloadForBuildAfterAPanic: a panic in ComputeRoot leaves the builder's
+// tree half changed, without an undo record. The next reload does not trust its
+// index.
+func TestReloadForBuildAfterAPanic(t *testing.T) {
+	changes := delAccts{}
+	for i := range 20 {
+		changes[rlAddr(i)] = qmAcct(7, 7)
+	}
+	panicked := 0
+	for left := 1; left <= 25; left += 3 {
+		c := newDelChain(t)
+		c.view(func(tx kv.Tx) {
+			c.builder.SetCold(&panickingGetter{Tx: tx, left: left})
+			defer func() {
+				if recover() != nil {
+					panicked++
+				}
+			}()
+			if _, err := c.builder.ComputeRoot(changes, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err := c.builder.PeelAll(); err != nil {
+			t.Fatal(err)
+		}
+		c.reload()
+		if !c.matches() {
+			t.Errorf("read %d: wrong index after the next reload", left)
+		}
+		if b, l := c.buildBoth(changes); b != l {
+			t.Errorf("read %d: the next build has root %x, the live tree %x", left, b[:6], l[:6])
+		}
+	}
+	if panicked == 0 {
+		t.Fatal("nothing panicked")
+	}
+}
