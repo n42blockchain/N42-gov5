@@ -10,7 +10,8 @@
 // certificate at the start. A verified commit below that block may be on no record
 // of its own, and votes go by the lock meanwhile. The headers up to that block carry
 // the commit, so the block is fetched, and the peers are asked too. A header missing
-// below the marker is fetched as well (waiting_commits.go).
+// below the marker is fetched as well (waiting_commits.go), and so is the block of the
+// highest verified commit.
 
 package hotstuff
 

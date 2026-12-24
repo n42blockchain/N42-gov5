@@ -15,6 +15,7 @@ package hotstuff
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -174,6 +175,12 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 			if _, _, ok := e.ch.chain.HeaderInfo(h); !ok {
 				need = append(need, h)
 			}
+		}
+	}
+	// The highest commit is above the marker as far as known: votes are held for it.
+	if rc := e.ch.aboveMarker; rc != (types.Hash{}) && !slices.Contains(need, rc) {
+		if _, _, ok := e.ch.chain.HeaderInfo(rc); !ok {
+			need = append(need, rc)
 		}
 	}
 	if e.ch.gap != (types.Hash{}) {

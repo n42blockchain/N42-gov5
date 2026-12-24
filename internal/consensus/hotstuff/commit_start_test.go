@@ -231,3 +231,36 @@ func TestStartTakesTheHighestStoredCommit(t *testing.T) {
 		}
 	}
 }
+
+// The marker is readable and the header of a stored commit above it is missing: its
+// block is fetched, and no longer once it is here.
+func TestStartFetchesTheBlockOfTheStoredCommit(t *testing.T) {
+	c := newCSStart(t, false)
+	high := p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
+	z := csHeader(t, c.db, 3, c.y, 20, &high)
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, z)
+		rawdb.DeleteHeaderNumber(tx, c.y)
+		return rawdb.WriteHotStuffCommittedHead(tx, c.x)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.start(c.commit) // the lock's block is x, which is here
+	select {
+	case h := <-c.fetched:
+		if h != c.y {
+			t.Fatalf("fetched %x, want the commit's block", h)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the commit's block is not fetched")
+	}
+	if v := chVerdict(c.e, c.beside); v != headWait {
+		t.Fatalf("a block beside the commit: %v, want wait", v)
+	}
+	if h := csHeader(t, c.db, 2, c.x, 19, &c.commit); h != c.y {
+		t.Fatal("precondition: the same block")
+	}
+	if _, need, _ := c.e.WaitsForCommit(); len(need) != 0 || chVerdict(c.e, c.beside) != headRefuse {
+		t.Fatalf("still needs %x, beside: %v", need, chVerdict(c.e, c.beside))
+	}
+}
