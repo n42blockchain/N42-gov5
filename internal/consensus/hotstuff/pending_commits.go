@@ -25,7 +25,9 @@ import (
 const (
 	// maxPendingCommits bounds the deferred-commit set; a node that far behind
 	// catches up through the range import, not through retries. Past it the
-	// commit of the lowest view is forgotten.
+	// commit of the lowest view is forgotten here. On profile 1 the vote rule still
+	// knows it (waiting_commits.go): once its header is here, a conflict is found and
+	// holds all votes, without the durable halt.
 	maxPendingCommits = 256
 	// pendingCommitPause is the pause after the second failure in a row; the first
 	// has none, as it is the ordinary commit that comes before its block.
