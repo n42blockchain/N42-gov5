@@ -106,3 +106,12 @@ func WithTxPool(pool TxPool) Option {
 		return nil
 	}
 }
+
+// WithStateServing lets the node give the state of a committed block to
+// joining nodes (rpc_statesync.go). Without it those protocols aren't registered.
+func WithStateServing() Option {
+	return func(s *Service) error {
+		s.cfg.serveState = true
+		return nil
+	}
+}

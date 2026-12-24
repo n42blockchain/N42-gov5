@@ -232,16 +232,22 @@ type v11Entry struct {
 	h      v11Handler
 }
 
-// v11Handlers lists the v1.1 servers (registered next to the v1 ones).
+// v11Handlers lists the v1.1 servers (registered next to the v1 ones). Those of
+// the state are among them only where the node serves it (WithStateServing).
 func (s *Service) v11Handlers() []v11Entry {
-	return []v11Entry{
+	entries := []v11Entry{
 		{syncwire.ProtocolBodiesByRangeV2, syncwire.RangeRequestLen, v11RangeQuota, s.bodiesByRangeV2Handler},
 		{syncwire.ProtocolCommitQC, syncwire.CommitQCRequestLen, v11SmallQuota, s.commitQCHandler},
+	}
+	if s.stateSyncServer() == nil {
+		return entries
+	}
+	return append(entries, []v11Entry{
 		{syncwire.ProtocolQMDBStatus, 0, v11SmallQuota, s.qmdbStatusHandler},
 		{syncwire.ProtocolQMDBManifest, syncwire.ManifestRequestLen, v11StateQuota, s.qmdbManifestHandler},
 		{syncwire.ProtocolQMDBTwigs, syncwire.TwigsRequestLen, v11StateQuota, s.qmdbTwigsHandler},
 		{syncwire.ProtocolCodeByHash, syncwire.MaxCodeRequest, v11StateQuota, s.codeByHashHandler},
-	}
+	}...)
 }
 
 // rangeServingEnabled reports whether this node serves range sync

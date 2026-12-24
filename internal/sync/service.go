@@ -109,6 +109,7 @@ type config struct {
 	overrideGenesisHash *types.Hash         // if set, use this for fork digest instead of actual genesis hash
 	txPool              TxPool              // transaction pool for gossiped txs (nil disables)
 	txGossipEnabled     bool                // enable GossipSub transaction subscription
+	serveState          bool                // WithStateServing
 	blockImportNotifier BlockImportNotifier // notified after gossip block import (HotStuff)
 	blockNamer          BlockNamer          // names blocks where there is no notifier
 }
@@ -208,9 +209,9 @@ type Service struct {
 	// fetchAligning holds the hashes a fetch-on-miss response is importing
 	// (FetchBlockByHash): other peers' copies of the same block are dropped.
 	fetchAligning sync.Map
-	seenBlockLock  sync.RWMutex
-	badBlockLock   sync.RWMutex
-	badBlockCache  *lru.Cache[types.Hash, bool]
+	seenBlockLock sync.RWMutex
+	badBlockLock  sync.RWMutex
+	badBlockCache *lru.Cache[types.Hash, bool]
 
 	// fetch-on-miss per-hash rate limit (see fetchMissInterval).
 	fetchMissLock  sync.Mutex

@@ -1456,6 +1456,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if cfg.P2PCfg.TxGossipEnabled && pool != nil {
 		syncOpts = append(syncOpts, n42sync.WithTxPool(pool))
 	}
+	if cfg.NodeCfg.SyncServeState {
+		syncOpts = append(syncOpts, n42sync.WithStateServing())
+	}
 	syncServer, err := n42sync.NewService(ctx, syncOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sync service: %w", err)

@@ -141,6 +141,11 @@ type NodeConfig struct {
 	// Only with CatchUpPipeline.
 	CatchUpCoalesceCommit bool `json:"catchup_coalesce_commit,omitempty" yaml:"catchup_coalesce_commit,omitempty"`
 
+	// SyncServeState (--sync.serve-state) gives the state of a committed block
+	// to joining nodes. Profile 1 on QMDB only, not on a node with a validator
+	// key. Default off.
+	SyncServeState bool `json:"sync_serve_state,omitempty" yaml:"sync_serve_state,omitempty"`
+
 	// SyncDeferHistory (--sync.defer-history): during an anchor-enforced range
 	// catch-up, stage each block's changesets in one row and skip the history
 	// index, then backfill both in the background once the node follows the

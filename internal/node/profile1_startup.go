@@ -61,6 +61,9 @@ func enforceProfile1Startup(cliCtx *cli.Context, cfg *conf.Config, chainConfig *
 	if err := checkProfile1PersistentValidator(&cfg.NodeCfg); err != nil {
 		return err
 	}
+	if cfg.NodeCfg.SyncServeState && cfg.NodeCfg.Miner {
+		return errors.New("--sync.serve-state is refused on a profile-1 validator (--engine.miner): serve the state from a node without a validator key")
+	}
 	// The freezer deletes hot headers/bodies/receipts after freezing and the
 	// node read path never falls back to it, so frozen blocks would become
 	// unreadable.

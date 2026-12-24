@@ -5,10 +5,12 @@ package v11
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
@@ -200,5 +202,46 @@ func TestCodeServe(t *testing.T) {
 	c, err = syncwire.ReadChunk(&buf, false, syncwire.MaxCodeBytes)
 	if err != nil || c.Code != syncwire.CodeResourceUnavailable {
 		t.Fatalf("miss: %v %d", err, c.Code)
+	}
+}
+
+// A build that failed counts for the least time between two builds, and the older
+// snapshot is let go before a build starts.
+func TestRefreshKeepsItsDistance(t *testing.T) {
+	s := &Server{RefreshBlocks: 10, BuildGap: time.Hour, builds: func(context.Context) error { return errors.New("no state") }}
+	older, newer := &Snapshot{Pivot: 1, PivotHash: types.Hash{1}}, &Snapshot{Pivot: 5, PivotHash: types.Hash{5}}
+	s.Publish(older)
+	s.Publish(newer)
+	idle := func() bool { s.mu.Lock(); defer s.mu.Unlock(); return !s.building && !s.builtAt.IsZero() }
+
+	s.MaybeRefresh(context.Background(), 14) // not far enough
+	if s.Lookup(syncwire.Hash{1}) == nil || idle() {
+		t.Fatal("a build started below the refresh distance")
+	}
+	s.MaybeRefresh(context.Background(), 15)
+	if s.Lookup(syncwire.Hash{1}) != nil || s.Lookup(syncwire.Hash{5}) == nil {
+		t.Fatal("a build must let go of the older snapshot and keep the current one")
+	}
+	for !idle() {
+		time.Sleep(time.Millisecond)
+	}
+	s.mu.Lock()
+	first := s.builtAt
+	s.mu.Unlock()
+	again := func() bool {
+		s.MaybeRefresh(context.Background(), 1000)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.building || !s.builtAt.Equal(first)
+	}
+	if again() {
+		t.Fatal("a second build right after the failed one")
+	}
+	s.mu.Lock()
+	s.builtAt = first.Add(-2 * time.Hour)
+	first = s.builtAt
+	s.mu.Unlock()
+	if !again() {
+		t.Fatal("no build after the least time")
 	}
 }

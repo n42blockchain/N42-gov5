@@ -186,3 +186,20 @@ func TestProfile1StartupRefusesNoSync(t *testing.T) {
 		}
 	}
 }
+
+func TestProfile1ValidatorDoesNotServeState(t *testing.T) {
+	for _, tc := range []struct{ miner, serve, refused bool }{
+		{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true},
+	} {
+		cfg, chain := profile1StartupConfig()
+		cfg.NodeCfg.Miner, cfg.NodeCfg.SyncServeState = tc.miner, tc.serve
+		cfg.NodeCfg.DataDir, cfg.NodeCfg.KeyStoreDir = t.TempDir(), ""
+		err := enforceProfile1Startup(nil, cfg, chain, nil)
+		if (err != nil) != tc.refused {
+			t.Errorf("miner %v, serve state %v: %v", tc.miner, tc.serve, err)
+		}
+		if tc.refused && err != nil && !strings.Contains(err.Error(), "--sync.serve-state") {
+			t.Errorf("the refusal does not name the flag: %v", err)
+		}
+	}
+}

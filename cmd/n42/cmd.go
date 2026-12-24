@@ -208,6 +208,12 @@ var nodeFlg = []cli.Flag{
 		Destination: &DefaultConfig.NodeCfg.QMDBUndoWindow,
 	},
 	&cli.BoolFlag{
+		Name:        "sync.serve-state",
+		Usage:       "Give the state of a committed block to joining nodes (Profile 1 on QMDB). The node keeps copies of the state in memory for it. Refused with --engine.miner",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.SyncServeState,
+	},
+	&cli.BoolFlag{
 		Name:        "sync.defer-history",
 		Usage:       "During anchor-enforced range catch-up, defer changesets and history index to a background backfill (historical state refused until it completes)",
 		Category:    "NODE",

@@ -20,15 +20,18 @@ import (
 	"github.com/n42blockchain/N42/modules"
 )
 
-// stateSyncServer returns the node's state-sync server (nil off profile 1
-// or off QMDB).
+// stateSyncServer returns the node's state-sync server (nil without
+// WithStateServing, off profile 1 or off QMDB).
 func (s *Service) stateSyncServer() *v11.Server {
 	s.stateSyncOnce.Do(func() {
 		chain := s.cfg.chain
-		if chain == nil || chain.DB() == nil {
+		if !s.cfg.serveState || chain == nil || chain.DB() == nil {
 			return
 		}
 		s.stateSync = v11.NewServer(chain.DB(), chain.Config(), chain.GenesisBlock().Hash())
+		if s.stateSync == nil {
+			log.Warn("state sync: --sync.serve-state has no effect, only a profile-1 chain on QMDB can serve its state")
+		}
 	})
 	return s.stateSync
 }

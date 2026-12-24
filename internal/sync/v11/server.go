@@ -17,7 +17,8 @@
 // live key (LIVE_P, owner decision Q-S3). It is published only once header
 // P+1 is committed, its Root equals the forest root (deferred depth 1, §5.3.1)
 // and a commit QC reaching P+1 is stored. The previous snapshot stays
-// servable so a client mid-transfer is not cut off by a refresh.
+// servable until the next build begins, so that a refresh doesn't cut off a
+// client in the middle of a transfer.
 package v11
 
 import (
@@ -186,12 +187,17 @@ type Server struct {
 	// current pivot. PublishWait bounds the wait for P+1 and its anchor.
 	RefreshBlocks uint64
 	PublishWait   time.Duration
+	// BuildGap is the least time from the end of one build, a failed one too,
+	// to the start of the next.
+	BuildGap time.Duration
+
+	builds func(ctx context.Context) error // build; a test sets its own
 
 	mu       sync.Mutex
 	cur      *Snapshot
 	prev     *Snapshot
 	building bool
-	failedAt time.Time
+	builtAt  time.Time // end of the last build
 }
 
 // NewServer returns a server for a profile-1 QMDB chain, or nil when the
@@ -200,7 +206,9 @@ func NewServer(db kv.RoDB, cfg *params.ChainConfig, genesis types.Hash) *Server 
 	if db == nil || cfg == nil || !cfg.IsProfile1() || cfg.StateScheme != string(params.StateCommitmentPresetQMDB) {
 		return nil
 	}
-	return &Server{db: db, cfg: cfg, genesis: genesis, RefreshBlocks: 512, PublishWait: 2 * time.Minute}
+	s := &Server{db: db, cfg: cfg, genesis: genesis, RefreshBlocks: 512, PublishWait: 2 * time.Minute, BuildGap: 10 * time.Minute}
+	s.builds = s.build
+	return s
 }
 
 // Current returns the newest published snapshot (nil while none is).
@@ -233,25 +241,23 @@ func (s *Server) Publish(snap *Snapshot) {
 }
 
 // MaybeRefresh starts a background build when there is no snapshot or the
-// committed head moved RefreshBlocks past it.
+// committed head moved RefreshBlocks past it: one at a time, BuildGap apart. The
+// previous snapshot is let go first, so that never more than two are in memory.
 func (s *Server) MaybeRefresh(ctx context.Context, head uint64) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.building || (s.cur != nil && head < s.cur.Pivot+s.RefreshBlocks) || time.Since(s.failedAt) < 30*time.Second {
+	if s.building || (s.cur != nil && head < s.cur.Pivot+s.RefreshBlocks) || !s.builtAt.IsZero() && time.Since(s.builtAt) < s.BuildGap {
 		s.mu.Unlock()
 		return
 	}
-	s.building = true
+	s.building, s.prev = true, nil
 	s.mu.Unlock()
 	go func() {
-		err := s.build(ctx)
+		err := s.builds(ctx)
 		s.mu.Lock()
-		s.building = false
-		if err != nil {
-			s.failedAt = time.Now()
-		}
+		s.building, s.builtAt = false, time.Now()
 		s.mu.Unlock()
 		if err != nil {
 			log.Warn("state sync: snapshot build failed", "err", err)
