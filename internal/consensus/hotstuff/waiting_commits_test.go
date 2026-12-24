@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/testlog"
 )
 
 // waitingRig is a member at the head of a chain of numbered blocks, with the
@@ -719,4 +720,110 @@ func TestAnErrorLineForEachChangeOfASource(t *testing.T) {
 	lines("the header came", 0)
 	r.dropHeader(stored)
 	lines("the header is lost again", 1)
+}
+
+// belowRig is a member with the marker at height top. The header of the block at height
+// low is missing, and that block is a commit of view 5000: from the member's own stores,
+// or from a peer.
+func belowRig(t *testing.T, top, low int, own bool) (r *waitingRig, child, commit types.Hash) {
+	r = newWaitingRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, top+1)
+	r.chain.commit(wcBlock(0xA0, top))
+	child, commit = wcBlock(0xA0, top+1), wcBlock(0xA0, low)
+	r.dropHeader(commit)
+	if own {
+		r.a.e.mu.Lock()
+		r.a.e.noteRestartCommitted(&QuorumCertificate{View: 5000, BlockHash: commit})
+		r.a.e.mu.Unlock()
+	} else {
+		r.commit(commit, 5000)
+	}
+	return r, child, commit
+}
+
+// A commit without its header is dropped only when it is from the member's own stores
+// and at most maxLeadsTo parents below the marker. Otherwise its block is fetched.
+func TestWhichCommitBelowTheMarkerIsDropped(t *testing.T) {
+	const top = 400
+	for _, tc := range []struct {
+		name    string
+		parents int
+		own     bool
+		want    headVerdict
+	}{
+		{"own, at the limit", maxLeadsTo, true, headAllow},
+		{"own, past the limit", maxLeadsTo + 1, true, headWait},
+		{"from a peer", 1, false, headWait},
+	} {
+		r, child, commit := belowRig(t, top, top-tc.parents, tc.own)
+		r.want(tc.name, child, tc.want, 0, types.Hash{})
+		if tc.want == headAllow {
+			r.wantNeed()
+		} else {
+			r.wantNeed(commit)
+		}
+	}
+}
+
+// While another commit waits for its link, the one without its header still holds the
+// votes. The other one on a chain of its own is the alarm once that header is here; on
+// the marker's chain it leaves the list, and the votes go on.
+func TestTheDropCoversNoOtherCommit(t *testing.T) {
+	for _, conflict := range []bool{true, false} {
+		r, child, commit := belowRig(t, 40, 39, true)
+		other := wcBlock(0xA0, 30)
+		if conflict {
+			other = wcBlock(0xB0, 30)
+			r.header(other, 30, wcBlock(0xA0, 29))
+		}
+		r.commit(other, 4000)
+		if !conflict {
+			chVerdict(r.a.e, child) // finds the other one on the marker's chain
+			r.want("the other one settled", child, headAllow, 0, types.Hash{})
+			continue
+		}
+		for range 5 {
+			r.want("the header is missing", child, headWait, 1, types.Hash{})
+		}
+		if _, need, _ := r.a.e.WaitsForCommit(); !slices.Contains(need, commit) {
+			t.Fatalf("needs %x, want %x", need, commit)
+		}
+		r.header(commit, 39, wcBlock(0xA0, 38))
+		chVerdict(r.a.e, child)
+		if v := chVerdict(r.a.e, child); v != headWait {
+			t.Fatalf("after the alarm: %v", v)
+		}
+		if _, _, forked := r.state(); forked != other {
+			t.Fatalf("alarm for %x, want %x", forked, other)
+		}
+	}
+}
+
+// A commit reported for its missing header and dropped later is said to be settled,
+// once.
+func TestTheDropOfAReportedCommitIsLogged(t *testing.T) {
+	r, child, _ := belowRig(t, 40, 39, true)
+	r.chain.mu.Lock()
+	r.chain.headErr = errMarkerUnreadable
+	r.chain.mu.Unlock()
+	chVerdict(r.a.e, child)
+	r.a.e.mu.Lock()
+	reported := r.a.e.ch.src.storedErr
+	r.a.e.mu.Unlock()
+	if reported == "" {
+		t.Fatal("precondition: the missing header is reported")
+	}
+	r.chain.mu.Lock()
+	r.chain.headErr = nil
+	r.chain.mu.Unlock()
+	lines := testlog.Lines(t, "below the committed head", func() {
+		for range 5 {
+			r.want("the marker is back", child, headAllow, 0, types.Hash{})
+		}
+	})
+	r.a.e.mu.Lock()
+	defer r.a.e.mu.Unlock()
+	if len(lines) != 1 || r.a.e.ch.src.storedErr != "" {
+		t.Fatalf("%d lines, still reported %q", len(lines), r.a.e.ch.src.storedErr)
+	}
 }

@@ -264,3 +264,35 @@ func TestStartFetchesTheBlockOfTheStoredCommit(t *testing.T) {
 		t.Fatalf("still needs %x, beside: %v", need, chVerdict(c.e, c.beside))
 	}
 }
+
+// The marker's own headers lead to the stored commit: it is below the marker and holds
+// no vote, although its header is missing.
+func TestStoredCommitBelowTheMarkerWithoutItsHeader(t *testing.T) {
+	for _, far := range []bool{false, true} {
+		c := newCSStart(t, false)
+		marker, view := c.y, ViewNumber(19)
+		if far {
+			view = 20
+			marker = csHeader(t, c.db, 3, c.y, view, &c.commit)
+		}
+		child := csHeader(t, c.db, uint64(view)-16, marker, 25, nil)
+		if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+			rawdb.WriteHeadBlockHash(tx, marker)
+			rawdb.DeleteHeaderNumber(tx, c.x)
+			return rawdb.WriteHotStuffCommittedHead(tx, marker)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.start(c.vote(17, types.Hash{0x17}))
+		if v := chVerdict(c.e, child); v != headAllow {
+			t.Fatalf("far %v: the block on the marker: %v, want allow", far, v)
+		}
+		beside := csHeader(t, c.db, uint64(view)-17, types.Hash{0x55}, 26, nil)
+		if v := chVerdict(c.e, beside); v != headRefuse {
+			t.Fatalf("far %v: a block beside the marker: %v, want refuse", far, v)
+		}
+		if _, need, _ := c.e.WaitsForCommit(); len(need) != 0 {
+			t.Fatalf("far %v: still needs %x", far, need)
+		}
+	}
+}

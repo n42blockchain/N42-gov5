@@ -101,6 +101,9 @@ const (
 	// wait; on profile 1 the next check goes on where this one stopped
 	// (header_walk.go).
 	chMaxWalk = 4*MaxImportedBlocks + chParentWindow
+	// maxLeadsTo bounds the parents read below the marker for a stored commit whose
+	// header is missing. The header that carries a commit is close above it.
+	maxLeadsTo = 256
 )
 
 var (
@@ -268,6 +271,14 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 				e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk})
 			}
 			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
+		} else if !found && present && e.profile1() && e.ch.src.stored == rc && len(e.ch.waiting.list) == 0 && e.leadsTo(hash, rc) {
+			// Committed below the marker. While other commits wait for their link, this
+			// one holds the votes for them too.
+			if e.ch.src.storedErr != "" {
+				e.ch.src.storedErr = ""
+				log.Info("hotstuff: the verified commit without its header is below the committed head, it holds no vote", "block", rc, "marker", hash)
+			}
+			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
 		}
 	}
 	if e.profile1() {
@@ -289,6 +300,19 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 		return n, rc, true, headAllow
 	}
 	return num, hash, present, headAllow
+}
+
+// leadsTo reports whether one of the first maxLeadsTo parents of h is anc, whose
+// own header need not be here. Caller must hold e.mu.
+func (e *ConsensusEngine) leadsTo(h, anc types.Hash) bool {
+	for range maxLeadsTo {
+		p, ok := e.headParentOrStored(h)
+		if !ok || p == anc {
+			return ok
+		}
+		h = p
+	}
+	return false
 }
 
 // checkCommittedHead is the verdict for blockHash against C, with C's
