@@ -32,7 +32,7 @@ func TestFarMessagesOneCheckASecond(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	checked := 0
 	take := func(sender ValidatorIndex, view ViewNumber, from peer.ID) bool {
-		ok := f.take(farTimeout(sender, view), from, 7, now, now)
+		ok := f.take(farTimeout(sender, view), from, viaGossip, 7, now, now)
 		if ok {
 			checked++
 		}

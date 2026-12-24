@@ -16,6 +16,15 @@
 // written in the same record. A restart before that begins anew; the record
 // keeps the collected floor as the least value of any later one.
 //
+// The end takes two steps in a running node. The commit asks for it; the service
+// gives the engine every message that has arrived by then (arrived.go); then the
+// engine ends it, if the commit is still above the floor. Nothing is signed or
+// written as ended in between. The floor at the end covers every view shown while
+// the member abstained, by two things only: a verified certificate, whose lock
+// counts by the usual rules, and a message this member signed itself, which is
+// from before the loss. A Vote or CommitVote of its own also has to lie below the
+// commit. The view that another member claims shows nothing.
+//
 // A floor from the operator ends the abstention at the start, without a commit:
 // if a quorum lost its records, nobody could make one. The lock of such a member
 // comes from its record, which names only locks whose block is held here
@@ -93,6 +102,13 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	if commit.View <= known {
 		return
 	}
+	if e.endGate != nil && !e.arrivedTaken {
+		if !e.endAsked {
+			e.endAsked = true
+			e.endGate()
+		}
+		return
+	}
 	// A higher lock stays: it only makes this member refuse more.
 	e.roundState.UpdateLockedQC(&commit)
 	e.raisePersistedLock(&commit) // its block is placed; it is in the record of the end
@@ -100,7 +116,7 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	// The floor covers every view this member has been in while it abstained, so
 	// it gives no vote in the present one. By that the merge knows it from an
 	// older one: no snapshot taken before the end brings the abstention back.
-	e.voteFloor = max(e.voteFloor, known, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), e.enterRuleLocked()))
+	e.voteFloor = max(e.voteFloor, known, e.shownFloor, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), e.enterRuleLocked()))
 	e.floorPending = false
 	st := e.snapshotState()
 	st.endsAbstention = true // also if the record names a view this member does not know of
@@ -111,6 +127,107 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	}
 	log.Warn("hotstuff: abstention ended by a commit above the collected floor (ruling 52 h)",
 		"collected", known, "floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
+}
+
+// setAbstentionGate makes every end of an abstention wait for the answer of the
+// service (answerAbstentionGate). ask is called with e.mu held and must not
+// block. Without a gate nothing waits outside the engine. Must only be called
+// before the engine starts processing events.
+func (e *ConsensusEngine) setAbstentionGate(ask func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.endGate = ask
+}
+
+// answerAbstentionGate tries the end again after the service gave this engine all
+// that had arrived; shown is the highest view the certificates in it show. With
+// ok false the member goes on abstaining, and the next event asks again.
+func (e *ConsensusEngine) answerAbstentionGate(ok bool, shown ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.endAsked = false
+	e.shownFloor = max(e.shownFloor, shown)
+	e.writeLeastFloorLocked()
+	if !ok {
+		return
+	}
+	e.arrivedTaken = true
+	defer func() { e.arrivedTaken = false }()
+	e.tryEndAbstentionLocked()
+}
+
+// knownToAbstention returns the highest view that this member is in or can enter
+// by what it holds, and the view of its lock.
+func (e *ConsensusEngine) knownToAbstention() (view, lock ViewNumber, rule EnterRule) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rule = e.enterRuleLocked()
+	view = max(e.shownFloor, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), rule))
+	return view, e.roundState.LockedQC().View, rule
+}
+
+// noteShown raises the floor of the end to a view that a verified certificate is
+// of or leads to.
+func (e *ConsensusEngine) noteShown(view ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.noteShownLocked(view)
+}
+
+// noteShownLocked is noteShown. Caller must hold e.mu.
+func (e *ConsensusEngine) noteShownLocked(view ViewNumber) {
+	if e.silentLocked() {
+		e.shownFloor = max(e.shownFloor, view)
+	}
+}
+
+// noteOwnSigned takes in a message with this member's own signature, which the
+// caller verified.
+func (e *ConsensusEngine) noteOwnSigned(msg *ConsensusMsg) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.noteOwnSignedLocked(msg)
+}
+
+// noteOwnMessageLocked is noteOwnSignedLocked for a message that nobody has
+// checked yet. Caller must hold e.mu.
+func (e *ConsensusEngine) noteOwnMessageLocked(msg *ConsensusMsg) {
+	if !e.silentLocked() || !e.isMember() {
+		return
+	}
+	if i, ok := messageSenderIndex(msg); ok && i == e.myIndex && e.verifySender(msg) == nil {
+		e.noteOwnSignedLocked(msg)
+	}
+}
+
+// noteOwnSignedLocked raises the floor to the view of a message that this member
+// signed before its record was lost. A Vote or CommitVote raises the view that the
+// commit must be above as well; the record keeps that. Caller must hold e.mu.
+func (e *ConsensusEngine) noteOwnSignedLocked(msg *ConsensusMsg) {
+	view := messageView(*msg)
+	if !e.silentLocked() {
+		return
+	}
+	e.shownFloor = max(e.shownFloor, view)
+	voted := msg.Type == MsgVote || msg.Type == MsgCommitVote
+	if voted && view > max(e.collectedFloor, e.leastFloor) {
+		e.leastFloor, e.leastUnwritten = view, true
+		log.Warn("hotstuff: an own vote from before this record; the abstention ends with a commit above it", "view", view, "type", msg.Type)
+	}
+	e.writeLeastFloorLocked()
+}
+
+// writeLeastFloorLocked puts the view of an own vote into the record. After a
+// failure the next own message or the next mark tries again. Caller must hold e.mu.
+func (e *ConsensusEngine) writeLeastFloorLocked() {
+	if !e.leastUnwritten || e.voteJournal == nil || !e.silentLocked() {
+		return
+	}
+	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+		log.Error("hotstuff: the view of an own vote is not in the record yet", "view", e.leastFloor, "err", err)
+		return
+	}
+	e.leastUnwritten = false
 }
 
 // adoptedCommitQC reports whether the adopted certificate qc is a CommitQC. It

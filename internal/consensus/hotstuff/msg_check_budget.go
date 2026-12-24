@@ -157,6 +157,14 @@ func (g *goodChecks) add(key [32]byte) {
 	g.have[key] = struct{}{}
 }
 
+// forget empties the store.
+func (g *goodChecks) forget() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	clear(g.have)
+	g.ring, g.next = nil, 0
+}
+
 func (g *goodChecks) has(key [32]byte) bool {
 	if g == nil {
 		return false

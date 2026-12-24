@@ -387,6 +387,7 @@ func (e *ConsensusEngine) AdoptViewReport(rep *VerifiedViewReport) error {
 		return nil
 	}
 	defer e.tryEndAbstentionLocked()
+	e.noteShownLocked(max(rep.CertView, rep.Enter)) // also if the adoption fails
 	switch rep.Kind {
 	case ViewReportKindQCVote, ViewReportKindQCCommit:
 		if rep.QC != nil {

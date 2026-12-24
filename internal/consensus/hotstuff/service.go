@@ -757,6 +757,7 @@ type Service struct {
 	passed    *passedMessages
 	checkCost *checkBudget
 	far       *farMessages
+	arrived   *arrivals // arrived.go
 
 	decodeFailures atomic.Uint64 // inbound consensus messages that did not decode
 
@@ -849,7 +850,7 @@ type Service struct {
 // NewService creates a new HotStuff service.
 func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpcTopic string) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{
+	s := &Service{
 		engine:            engine,
 		p2p:               p2p,
 		db:                db,
@@ -868,6 +869,8 @@ func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpc
 		checkCost:         newCheckBudget(nil, time.Now()),
 		far:               newFarMessages(nil),
 	}
+	s.arrived = newArrivals(s.checkCost)
+	return s
 }
 
 // SetBlockProducer sets the block producer for leader-driven block production.
@@ -989,6 +992,7 @@ func (s *Service) Start() error {
 	// here on every vote this node casts is on disk before it goes on the wire.
 	if ce := s.engine.Engine(); ce != nil {
 		ce.SetVoteJournal(s)
+		s.guardAbstentionEnd(ce)
 	}
 
 	// A restored committed QC that conflicts with the own chain halts here,
@@ -1749,6 +1753,9 @@ func (s *Service) subscribeMessages() {
 			}
 			// Decoded and field-checked by the validator: do not decode again.
 			s.processConsensusMsg(dg.msg, msg.ReceivedFrom, tRx, tRx, "gossip")
+			if dg.done != nil {
+				dg.done()
+			}
 			continue
 		}
 		_ = s.processGossipMessage(msg.Data, enc, msg.ReceivedFrom, tRx, "gossip")
@@ -2785,6 +2792,14 @@ func (s *Service) handleRotorStream(sender P2PDirectSender, data []byte, from pe
 // checked, found good and new; only then may they be sent on. A message
 // refused because its peer's line is full can still come by gossip.
 func (s *Service) directStreamMessage(ce *ConsensusEngine, data []byte, from peer.ID, rxAt time.Time) bool {
+	judged, on := true, s.arrived.add(arrival{from: from, via: viaDirect, data: data})
+	defer func() {
+		if judged {
+			on.done()
+		} else {
+			on.stays()
+		}
+	}()
 	msg, stage, err := s.decodeConsensusWire(s.p2p.Encoding(), data)
 	if err != nil {
 		s.noteDecodeFailure(stage, "rotor", err)
@@ -2798,15 +2813,28 @@ func (s *Service) directStreamMessage(ce *ConsensusEngine, data []byte, from pee
 		s.noteDecodeFailure("fields", "rotor", err)
 		return false
 	}
-	if classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) == gossipTooLate || s.checkCost.full(from) {
+	tooLate := classifyGossipAge(msg, ViewNumber(ce.viewHint.Load())) == gossipTooLate && !s.showsMore(ce, msg)
+	if tooLate && !s.namesSelf(msg) {
+		return false
+	}
+	if s.checkCost.full(from) {
+		judged = false
 		return false
 	}
 	leave, ok := s.checkCost.enter(s.ctx, from)
 	if !ok {
+		judged = false
 		return false // the node stops
 	}
-	give, _, err := s.judgeMessage(ce, msg, from, false)
+	give, err := false, s.noteOwnSigned(ce, msg, from)
+	if err == nil && !tooLate {
+		give, _, err = s.judgeMessage(ce, msg, from, false)
+	}
 	leave()
+	if errors.Is(err, errNotJudged) {
+		judged = false
+		return false
+	}
 	if err != nil {
 		s.noteDecodeFailure("signature", "rotor", err)
 		return false
@@ -3554,7 +3582,7 @@ func (s *Service) startViewReports() {
 		RunViewReportCollection(s.ctx, ce, net, ViewReportConfig{MinFloor: s.viewReportMinFloor, StoredView: func() (ViewNumber, error) {
 			view, _, err := s.storedHeaderView()
 			return view, err
-		}, OnFloor: s.journalReportFloor})
+		}, OnFloor: s.journalReportFloor, Listed: s.arrived.addAnswer})
 	}()
 }
 
@@ -3579,6 +3607,7 @@ func (s *Service) startViewCerts() {
 	net.ServeViewCerts(server.Serve)
 	client := NewViewCertClient(ce, net)
 	client.SetMemberMap(s.rotor.IsRegisteredPeer)
+	client.listed = s.arrived.addAnswer
 	if !client.Start() {
 		return
 	}

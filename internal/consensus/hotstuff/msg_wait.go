@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -60,12 +61,30 @@ type checkLine struct {
 	more     chan struct{} // something is held
 	window   time.Time
 	inWindow int64
+
+	arrived *arrivals
+	// routed are the last messages given to the router, kept while this member
+	// abstains: one may still be in the router's queue. Oldest first. It holds
+	// routedWindows windows full, and no more bytes than held. What it has no room
+	// for is listed if the router has not handed it on (arrivals.pushedOut).
+	routed      []heldMessage
+	routedBytes int
 }
 
 // heldMessage is a gossip message the router does not know of.
 type heldMessage struct {
 	from peer.ID
 	data []byte
+}
+
+// routedWindows is how many windows of messages may be in the router's queue.
+const routedWindows = 4
+
+// takenMessage is a held message whose turn has come. It is listed as arrived
+// until it is judged.
+type takenMessage struct {
+	heldMessage
+	on *listing
 }
 
 func newCheckLine() *checkLine {
@@ -104,17 +123,58 @@ func (l *checkLine) hold(m heldMessage, limit int64) (dropped uint64) {
 	return dropped
 }
 
-func (l *checkLine) newest() (m heldMessage, ok bool) {
+func (l *checkLine) newest() (m takenMessage, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	n := len(l.held) - 1
 	if n < 0 {
 		return m, false
 	}
-	m, l.held[n] = l.held[n], heldMessage{}
+	m.heldMessage, l.held[n] = l.held[n], heldMessage{}
 	l.held = l.held[:n]
 	l.bytes -= len(m.data)
+	m.on = l.arrived.add(arrival{from: m.from, data: m.data, held: true})
 	return m, true
+}
+
+// noteRouted remembers a message that goes to the router. One that is too long to
+// be decoded is not kept.
+func (l *checkLine) noteRouted(m heldMessage, limit int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.arrived.watching() {
+		l.routed, l.routedBytes = nil, 0
+		return
+	}
+	if len(m.data) > MaxConsensusWireMsg {
+		return
+	}
+	l.routed = append(l.routed, m)
+	l.routedBytes += len(m.data)
+	for int64(len(l.routed)) > routedWindows*limit || l.routedBytes > heldBytes && len(l.routed) > 1 {
+		l.arrived.pushedOut(l.routed[0])
+		l.routedBytes -= len(l.routed[0].data)
+		l.routed = slices.Delete(l.routed, 0, 1)
+	}
+}
+
+func (l *checkLine) forgetRouted() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.routed, l.routedBytes = nil, 0
+}
+
+// waiting adds the messages of the line to out.
+func (l *checkLine) waiting(out []arrival) []arrival {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range l.held {
+		out = append(out, arrival{from: m.from, data: m.data, held: true})
+	}
+	for _, m := range l.routed {
+		out = append(out, arrival{from: m.from, data: m.data})
+	}
+	return out
 }
 
 // line returns from's line and its limit. The map does not change after the
@@ -215,9 +275,12 @@ func (s *Service) takeConsensusMessage(from peer.ID, data []byte) bool {
 	l, limit, configured := b.line(from)
 	now := time.Now()
 	if b.due(from, now) == 0 && l.mayPass(limit, now) {
+		if s.arrived.watching() {
+			l.noteRouted(heldMessage{from: from, data: data}, limit)
+		}
 		return false
 	}
-	if dropped := l.hold(heldMessage{from, data}, limit); dropped > 0 {
+	if dropped := l.hold(heldMessage{from: from, data: data}, limit); dropped > 0 {
 		l.noteShed(dropped, from, limit, configured)
 	}
 	return true
@@ -255,7 +318,11 @@ func (s *Service) heldLoop(l *checkLine, bucket peer.ID, topic string, enc encod
 			}
 			m, ok := l.newest()
 			if ok {
-				s.judgeHeld(m, topic, enc)
+				if s.judgeHeld(m.heldMessage, topic, enc) {
+					m.on.done()
+				} else {
+					m.on.stays()
+				}
 			}
 			leave()
 			if !ok {
@@ -267,17 +334,18 @@ func (s *Service) heldLoop(l *checkLine, bucket peer.ID, topic string, enc encod
 
 // judgeHeld does for a held message what the topic validator does for others.
 // A good one is given to the router as a message of this node with the same
-// bytes, so with the same id: a copy that comes later is a repeat to it.
-func (s *Service) judgeHeld(m heldMessage, topic string, enc encoder.NetworkEncoding) {
+// bytes, so with the same id: a copy that comes later is a repeat to it. It reports
+// whether the message was judged.
+func (s *Service) judgeHeld(m heldMessage, topic string, enc encoder.NetworkEncoding) (judged bool) {
 	ce := s.consensusEngine()
 	if ce == nil {
-		return
+		return false
 	}
 	// The router remembers no held message, so the same false bytes come again
 	// from every relay in debt.
 	name := goodKey(falseBytes, m.data)
 	if s.checkCost.lies.has(name) {
-		return
+		return true
 	}
 	msg, stage, err := s.decodeConsensusWire(enc, m.data)
 	if err == nil {
@@ -288,13 +356,16 @@ func (s *Service) judgeHeld(m heldMessage, topic string, enc encoder.NetworkEnco
 	}
 	if err != nil {
 		s.noteDecodeFailure(stage, "gossip-held", err)
-		return
+		return true
 	}
 	give, forward, err := s.judgeAged(ce, msg, m.from)
+	if errors.Is(err, errNotJudged) {
+		return false
+	}
 	if err != nil {
 		s.checkCost.lies.add(name)
 		s.noteDecodeFailure("signature", "gossip-held", err)
-		return
+		return true
 	}
 	if give {
 		_ = s.processConsensusMsg(msg, m.from, time.Time{}, time.Time{}, "gossip")
@@ -310,4 +381,5 @@ func (s *Service) judgeHeld(m heldMessage, topic string, enc encoder.NetworkEnco
 			}
 		}()
 	}
+	return true
 }

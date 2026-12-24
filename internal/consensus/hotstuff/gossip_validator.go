@@ -25,6 +25,7 @@
 package hotstuff
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -63,6 +64,13 @@ func registerTopicValidator(p any, topic string, val pubsub.ValidatorEx) (func()
 	}
 	return func() { _ = ps.UnregisterTopicValidator(topic) }, nil
 }
+
+// The roads of a message, as processConsensusMsg takes them.
+const (
+	viaGossip  = "gossip"
+	viaDirect  = "rotor"
+	viaRequest = "consensus_msg"
+)
 
 // errConsensusField is the cause of every field-range refusal.
 var errConsensusField = errors.New("consensus message field out of range")
@@ -305,6 +313,7 @@ type decodedGossip struct {
 	// the engine. The copy is accepted (so gossip forwards it) but not
 	// handed to the engine again.
 	deliveredByRPC bool
+	done           func() // called once the engine has it (listing.done), may be nil
 }
 
 // lateGossip is a stale consensus message handed from the validator to the
@@ -312,7 +321,9 @@ type decodedGossip struct {
 type lateGossip struct {
 	msg  *ConsensusMsg
 	from peer.ID
+	via  string // its road, as processConsensusMsg takes it; empty: gossip
 	rxAt time.Time
+	done func() // as in decodedGossip
 }
 
 // lateGossipQueue bounds the validator -> late-loop hand-off. A full queue
@@ -397,52 +408,79 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		// other peer: see msg_check.go and msg_passed.go. Nothing waits here,
 		// the router has noted the message as seen: a peer in debt waits
 		// before that (msg_wait.go).
+		on := s.arrived.add(arrival{from: from, data: m.Data})
 		leave := s.checkCost.began(from)
 		give, forward, err := s.judgeAged(ce, msg, from)
 		leave()
+		if errors.Is(err, errNotJudged) {
+			on.stays()
+			return pubsub.ValidationIgnore
+		}
 		if err != nil {
+			on.done()
 			s.noteDecodeFailure("signature", "gossip-validate", err)
 			return pubsub.ValidationReject
 		}
 		if !forward {
 			if give {
 				select {
-				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt}:
+				case late <- lateGossip{msg: msg, from: from, rxAt: rxAt, done: on.done}:
+					return pubsub.ValidationIgnore
 				default:
+					// It stays listed for a member that abstains.
 					s.passed.missed(nameOf(msg))
+					return pubsub.ValidationIgnore
 				}
 			}
+			on.done()
 			return pubsub.ValidationIgnore
 		}
-		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: !give}
+		if !give {
+			on.done()
+		}
+		m.ValidatorData = &decodedGossip{msg: msg, deliveredByRPC: !give, done: on.done}
 		return pubsub.ValidationAccept
 	}
 }
 
+// errNotJudged: the message waits, or was dropped, and nothing is known about it.
+var errNotJudged = errors.New("hotstuff: message not judged")
+
 // judgeAged is judgeMessage for a message from gossip, whose age counts: one
 // that is too late is not looked at, a late one is not passed on.
 func (s *Service) judgeAged(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) (give, forward bool, err error) {
+	if err := s.noteOwnSigned(ce, msg, from); err != nil {
+		return false, false, err
+	}
 	age := classifyGossipAge(msg, ViewNumber(ce.viewHint.Load()))
-	if age == gossipTooLate {
+	if age == gossipTooLate && !s.showsMore(ce, msg) {
 		return false, false, nil
 	}
 	give, forward, err = s.judgeMessage(ce, msg, from, true)
-	return give, forward && age != gossipLate, err
+	return give, forward && age != gossipLate && age != gossipTooLate, err
 }
 
 // judgeMessage checks a message from the network completely (profile 1) and
 // tells whether the engine needs it and whether other peers get it. An error
-// means the message is false; the peer that delivered it pays for the check.
+// means the message is false; the peer that delivered it pays for the check. With
+// errNotJudged it was not checked, and stays in the list of a member that abstains.
 // gossip is false for a message from a direct stream.
 func (s *Service) judgeMessage(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID, gossip bool) (give, forward bool, err error) {
 	name := nameOf(msg)
+	via := viaGossip
+	if !gossip {
+		via = viaDirect
+	}
 	start := time.Now()
 	if s.passed.known(name, ViewNumber(ce.lockHint.Load()), start) {
+		if s.showsMore(ce, msg) {
+			return false, false, errNotJudged // a certificate that only rides along
+		}
 		return false, false, nil
 	}
 	if set := ce.p1SetHint.Load(); set != nil && isFar(msg, ViewNumber(ce.viewHint.Load())) {
-		if !s.far.take(msg, from, int(set.Len()), start, time.Time{}) {
-			return false, false, nil // it waits, or gave way to a higher one
+		if !s.far.take(msg, from, via, int(set.Len()), start, time.Time{}) {
+			return false, false, errNotJudged // it waits, or gave way to a higher one
 		}
 		// Not passed on: whoever is near enough to use it passes it on.
 		gossip = false
@@ -464,6 +502,7 @@ func (s *Service) checkAndNote(ce *ConsensusEngine, msg *ConsensusMsg, from peer
 	if v.refuse != nil {
 		return false, false, v.refuse
 	}
+	s.noteShown(ce, msg)
 	r := s.passed.note(nameOf(msg), ViewNumber(ce.lockHint.Load()), gossip, start)
 	if r.repeat {
 		s.passOnByRequest(ce, msg, from)
@@ -493,11 +532,12 @@ func (s *Service) lateGossipLoop(late <-chan lateGossip) {
 				if give, _, err := s.checkAndNote(ce, g.msg, g.from, false); err != nil {
 					s.noteDecodeFailure("signature", "gossip-far", err)
 				} else if give {
-					s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip")
+					s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, cmp.Or(g.via, viaGossip))
 				}
 			}
 		case g := <-late:
-			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, "gossip")
+			s.processConsensusMsg(g.msg, g.from, g.rxAt, time.Time{}, cmp.Or(g.via, viaGossip))
+			g.done()
 		}
 	}
 }

@@ -665,7 +665,10 @@ func TestViewReportRoundNamesItsSenders(t *testing.T) {
 	for _, i := range []int{2, 0, 1} {
 		net.addEngine(fmt.Sprintf("p%d", i), v14Responder(t, setup, i, 0, GenesisQC()))
 	}
-	res, ok := runViewReportRound(context.Background(), e, net, types.Hash{0x5e}, time.Second)
+	var res viewReportRoundResult
+	ok, cfg := false, ViewReportConfig{ReplyTimeout: time.Second}
+	cfg.defaults()
+	runViewReportRound(context.Background(), e, net, types.Hash{0x5e}, cfg, func(r viewReportRoundResult) { res, ok = r, true })
 	if !ok || fmt.Sprint(res.senders) != "[0 1 2]" {
 		t.Fatalf("round ok %v senders %v, want [0 1 2]", ok, res.senders)
 	}

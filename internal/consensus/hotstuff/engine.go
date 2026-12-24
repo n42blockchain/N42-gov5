@@ -467,7 +467,16 @@ type ConsensusEngine struct {
 	// reports while it abstains (abstain.go), 0 before that. leastFloor is the
 	// least operator floor of the record. reportersSeen is for the log only.
 	collectedFloor, leastFloor ViewNumber
-	reportersSeen              int
+	// leastUnwritten: leastFloor is not in the record yet, a write failed.
+	leastUnwritten bool
+	reportersSeen  int
+	// shownFloor is the highest view shown while this member abstains, by its own
+	// old messages or by certificates that waited outside the engine; the floor at
+	// the end covers it. endGate asks the service for the latter, endAsked: it has
+	// not answered yet, arrivedTaken: it has (abstain.go).
+	shownFloor             ViewNumber
+	endGate                func()
+	endAsked, arrivedTaken bool
 	// operatorFloor is the floor given by the operator (SetOperatorVoteFloor)
 	// in this run, the only source a direct floor entry may use
 	// (EnterOperatorFloor). Not journalled: the entered view and the raised
@@ -2671,6 +2680,7 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 // Message processing
 
 func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
+	e.noteOwnMessageLocked(&msg)
 	// AM36 item 5 (every mode): a malformed proposal is refused before the
 	// future buffer, the QC view jump and the stale QC adoption below.
 	if msg.Type == MsgProposal {

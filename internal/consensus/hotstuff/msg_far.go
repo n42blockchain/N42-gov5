@@ -21,6 +21,10 @@ import (
 // that delivered the message together with the sender it names, and all peers
 // that are not configured share one. The number of slots is therefore fixed
 // by the configuration.
+//
+// The view is only claimed, and one sender's copies of a message can carry
+// different certificates. While this member abstains every message that has to wait
+// here, or gives way, therefore stays in the list of its peer as well (arrived.go).
 type farMessages struct {
 	mu    sync.Mutex
 	peers map[peer.ID]struct{}
@@ -40,6 +44,7 @@ type farSlot struct {
 	waiting *ConsensusMsg
 	view    ViewNumber
 	from    peer.ID
+	via     string // its road, as processConsensusMsg takes it
 	rxAt    time.Time
 }
 
@@ -63,7 +68,7 @@ func isFar(msg *ConsensusMsg, current ViewNumber) bool {
 // dropped for one with a view at least as high. members is the size of the
 // validator set: a sender outside it gets no slot, and its message is refused
 // by the check, which costs no pairing.
-func (f *farMessages) take(msg *ConsensusMsg, from peer.ID, members int, now, rxAt time.Time) bool {
+func (f *farMessages) take(msg *ConsensusMsg, from peer.ID, via string, members int, now, rxAt time.Time) bool {
 	if f == nil {
 		return true
 	}
@@ -90,7 +95,7 @@ func (f *farMessages) take(msg *ConsensusMsg, from peer.ID, members int, now, rx
 		return true
 	}
 	if view := messageView(*msg); s.waiting == nil || view > s.view {
-		s.waiting, s.view, s.from, s.rxAt = msg, view, from, rxAt
+		s.waiting, s.view, s.from, s.via, s.rxAt = msg, view, from, via, rxAt
 	}
 	return false
 }
@@ -105,7 +110,7 @@ func (f *farMessages) due(now time.Time) []lateGossip {
 	var out []lateGossip
 	for _, s := range f.slots {
 		if s.waiting != nil && now.Sub(s.last) >= farEvery {
-			out = append(out, lateGossip{msg: s.waiting, from: s.from, rxAt: s.rxAt})
+			out = append(out, lateGossip{msg: s.waiting, from: s.from, via: s.via, rxAt: s.rxAt})
 			s.waiting, s.last = nil, now
 		}
 	}
@@ -118,4 +123,5 @@ func (f *farMessages) due(now time.Time) []lateGossip {
 func (s *Service) SetConfiguredPeers(ids []peer.ID) {
 	s.checkCost = newCheckBudget(ids, time.Now())
 	s.far = newFarMessages(ids)
+	s.arrived.watch(s.checkCost)
 }

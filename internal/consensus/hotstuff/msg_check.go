@@ -10,8 +10,9 @@ import (
 
 // Kinds of checks in the store of good ones (goodKey).
 const (
-	goodSender byte = 1
-	falseBytes byte = 0xff // the whole bytes of a false message (checkBudget.lies)
+	goodSender   byte = 1
+	falseBytes   byte = 0xff // the whole bytes of a false message (checkBudget.lies)
+	falseRequest byte = 0xfe // the same for the envelope of a request (arrival.name)
 )
 
 // signedBy is what a consensus message says about its sender.

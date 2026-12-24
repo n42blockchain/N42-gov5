@@ -64,6 +64,9 @@ type ViewReportConfig struct {
 	// abstention and the vote journal holds that; the service
 	// writes it to chaindata too when the vote store is a separate one.
 	OnFloor func(ViewNumber)
+	// Listed lists an answer as arrived until done is called; take does with it
+	// what the round does (arrivals.addAnswer). nil: nobody asks for the list.
+	Listed func(from peer.ID, take func()) (done func())
 	// NonceSource draws a round's nonce; nil = crypto/rand.
 	NonceSource func() (types.Hash, error)
 }
@@ -75,6 +78,9 @@ func (c *ViewReportConfig) defaults() {
 	if c.ReplyTimeout <= 0 {
 		c.ReplyTimeout = ViewReportReplyTimeout
 	}
+	if c.Listed == nil {
+		c.Listed = func(peer.ID, func()) func() { return func() {} }
+	}
 	if c.NonceSource == nil {
 		c.NonceSource = func() (types.Hash, error) {
 			var n types.Hash
@@ -85,20 +91,51 @@ func (c *ViewReportConfig) defaults() {
 }
 
 // runViewReportRound sends one nonce and counts the replies of this round
-// only. It returns N0 (the highest enter(cert)) and true when 2f+1
-// distinct other members counted.
+// only. done gets N0 (the highest enter(cert)) and the members counted as soon as
+// 2f+1 distinct other members counted. The round goes on after that until every
+// peer answered or its time is up: a certificate counts by itself, also in a round
+// that never completes and after one that did.
 // Every reply that passes checks 1-5 has its certificate adopted (AM38 item
 // 1); a reply refused at check 1, 3 or 4 is penalised.
-func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, nonce types.Hash, timeout time.Duration) (viewReportRoundResult, bool) {
+func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, nonce types.Hash, cfg ViewReportConfig, done func(viewReportRoundResult)) {
 	id, vs, self, rule, err := e.ViewReportParams()
 	if err != nil {
-		return viewReportRoundResult{}, false
+		return
 	}
 	round := NewViewReportRound(nonce, self, id, vs, rule)
 	defer func() { e.noteViewReporters(len(round.Senders())) }()
-	replies := net.RequestViewReports(ctx, nonce, timeout)
+	adopt := func(rep *VerifiedViewReport) {
+		if err := e.AdoptViewReport(rep); err != nil {
+			log.Warn("hotstuff: adopting a view report certificate failed", "certView", rep.CertView, "err", err)
+		}
+	}
+	complete := false
+	// An answer is listed at once, not only when the ones before it are done.
+	type listedReply struct {
+		ViewReportReply
+		taken func()
+	}
+	replies := make(chan listedReply, viewReportAnswers)
+	go func() {
+		defer close(replies)
+		for reply := range net.RequestViewReports(ctx, nonce, cfg.ReplyTimeout) {
+			replies <- listedReply{reply, cfg.Listed(reply.From, func() {
+				if rep, err := VerifyViewReport(reply.Body, nonce, self, id, vs, rule); err == nil {
+					adopt(rep)
+				}
+			})}
+		}
+	}()
 	for reply := range replies {
+		if ctx.Err() != nil {
+			reply.taken()
+			continue // the member stops, or does not abstain any more
+		}
 		rep, err := round.Add(reply.Body)
+		if err == nil {
+			adopt(rep)
+		}
+		reply.taken()
 		if err != nil {
 			if ViewReportPenalizes(err) {
 				net.PenalizeViewReportPeer(reply.From, err)
@@ -106,20 +143,15 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 			log.Debug("hotstuff: view report refused", "peer", reply.From, "err", err)
 			continue
 		}
-		if err := e.AdoptViewReport(rep); err != nil {
-			log.Warn("hotstuff: adopting a view report certificate failed", "certView", rep.CertView, "err", err)
-		}
-		if n0, done := round.N0(); done {
-			// Drain the rest in the background so the transport never blocks.
-			go func() {
-				for range replies {
-				}
-			}()
-			return viewReportRoundResult{n0: n0, senders: round.Senders()}, true
+		if n0, ok := round.N0(); ok && !complete {
+			complete = true
+			done(viewReportRoundResult{n0: n0, senders: round.Senders()})
 		}
 	}
-	return viewReportRoundResult{}, false
 }
+
+// viewReportAnswers is how many answers of a round are listed ahead.
+const viewReportAnswers = 1024
 
 // viewReportRoundResult is a completed round: N0 and the members counted.
 type viewReportRoundResult struct {
@@ -148,12 +180,12 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if res, ok := runViewReportRound(ctx, e, net, nonce, cfg.ReplyTimeout); ok {
+			runViewReportRound(ctx, e, net, nonce, cfg, func(res viewReportRoundResult) {
 				select {
 				case results <- res:
 				case <-ctx.Done():
 				}
-			}
+			})
 		}()
 	}
 	ticker := time.NewTicker(cfg.RoundInterval)

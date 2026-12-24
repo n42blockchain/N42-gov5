@@ -103,11 +103,13 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 		if err := e.verifySyncInfoTC(tc); err != nil {
 			return r, fmt.Errorf("%w: TC %d: %v", ErrViewCertVerify, tc.View, err)
 		}
+		e.noteShownLocked(max(r.Enter, tc.View))
 		err = e.syncInfoTCJump(tc)
 	} else {
 		if err := e.verifyJumpQC(qc, viewCertCarrier(c.Kind)); err != nil {
 			return r, fmt.Errorf("%w: QC %d kind %d: %v", ErrViewCertVerify, qc.View, c.Kind, err)
 		}
+		e.noteShownLocked(r.Enter)
 		_, err = e.qcViewJump(qc, adoptSrc{name: "view-cert", quorum: true})
 	}
 	r.To = e.roundState.CurrentView()

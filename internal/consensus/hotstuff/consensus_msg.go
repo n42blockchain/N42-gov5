@@ -344,9 +344,23 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 			}
 		}
 	}
+	on := s.arrived.add(arrival{from: from, via: viaRequest, data: envelope})
 	if !s.consensusMsgLimit.allow(from, key, now) {
+		on.stays()
 		return consensusMsgRateLimited
 	}
+	answer := s.judgeRequest(envelope, from, now)
+	if answer == consensusMsgRateLimited {
+		on.stays()
+	} else {
+		on.done()
+	}
+	return answer
+}
+
+// judgeRequest decodes and checks a request within its peer's budget. An answer of
+// consensusMsgRateLimited says that the message was not judged.
+func (s *Service) judgeRequest(envelope []byte, from peer.ID, now time.Time) byte {
 	// Decode and AM36, as gossip, except the signer index: structural
 	// failures are 1 whatever the view. The signer index is judged only
 	// against the committee of the message's view, once it is known.
@@ -429,7 +443,7 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 	defer leave()
 	start := time.Now()
 	if set := ce.p1SetHint.Load(); set != nil && isFar(msg, ViewNumber(ce.viewHint.Load())) &&
-		!s.far.take(msg, from, int(set.Len()), start, time.Time{}) {
+		!s.far.take(msg, from, viaRequest, int(set.Len()), start, time.Time{}) {
 		return consensusMsgRateLimited // it waits its turn (msg_far.go)
 	}
 	if !s.verifyConsensusMsgTimeout(ce, timeout, &ok) {
@@ -458,7 +472,8 @@ func (s *Service) handleConsensusMsgAt(envelope []byte, from peer.ID, now time.T
 		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
-	if err := s.processConsensusMsg(msg, from, time.Time{}, now, "consensus_msg"); err == nil && keepable {
+	s.noteShown(ce, msg)
+	if err := s.processConsensusMsg(msg, from, time.Time{}, now, viaRequest); err == nil && keepable {
 		if known && s.passed.note(nameOf(msg), ViewNumber(ce.lockHint.Load()), false, now).repeat {
 			s.passOnByRequest(ce, msg, from)
 		}

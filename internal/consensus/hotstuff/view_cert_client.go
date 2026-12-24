@@ -98,7 +98,8 @@ type ViewCertClient struct {
 	engine *ConsensusEngine
 	net    ViewCertNetwork
 	clock  viewCertClock
-	spawn  func(func()) // runs one request; tests run it inline
+	spawn  func(func())                                  // runs one request; tests run it inline
+	listed func(from peer.ID, take func()) (done func()) // arrivals.addAnswer
 	reply  time.Duration
 	poll   time.Duration
 
@@ -129,6 +130,7 @@ func NewViewCertClient(e *ConsensusEngine, net ViewCertNetwork) *ViewCertClient 
 		timers:     make(map[uint64]func() bool),
 	}
 	c.spawn = func(f func()) { go f() }
+	c.listed = func(peer.ID, func()) func() { return func() {} }
 	return c
 }
 
@@ -407,7 +409,9 @@ func (c *ViewCertClient) send(ctx context.Context, pid peer.ID, view ViewNumber,
 			log.Debug("hotstuff: view_cert unavailable", "peer", pid, "view", view)
 			return
 		}
+		done := c.listed(pid, func() { _, _ = c.engine.AcceptViewCert(body, view) })
 		r, err := c.engine.AcceptViewCert(body, view)
+		done()
 		if err != nil {
 			if ViewCertPenalizes(err) {
 				c.net.PenalizeViewCertPeer(pid, err)
