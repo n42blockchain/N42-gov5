@@ -206,6 +206,10 @@ type BlockChain struct {
 	avail   availableState
 	lagExec lagExecutor
 	lagPipe lagPipeline
+	// lagGate stamps the leader's gate for its diagnostic line.
+	lagGate lagGateStamps
+	// creditReads is what the last import line said of the credit index's reads.
+	creditReads creditIndexReadLog
 	// lagWrite: the lag executor's ordered writer (lag_writer.go).
 	lagWrite lagWriter
 	// canonFold: canonical commits folded into the ordered writer's

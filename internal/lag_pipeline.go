@@ -266,6 +266,8 @@ func (bc *BlockChain) LagReady(parent types.Hash) (ready bool, waitFor types.Has
 		}
 		parent = cur.Hash()
 	}
+	var reported types.Hash // the block the child reports, once known
+	defer func() { bc.lagGate.noteAsk(parent, reported, ready) }()
 	err = bc.ChainDB.View(bc.ctx, func(tx kv.Tx) error {
 		var ph *block.Header
 		if n := rawdb.ReadHeaderNumber(tx, parent); n != nil {
@@ -291,6 +293,7 @@ func (bc *BlockChain) LagReady(parent types.Hash) (ready bool, waitFor types.Has
 			waitFor = parent
 			return nil
 		}
+		reported = target.Hash()
 		if _, rerr := executedOrSeededResult(bc.chainConfig, tx, target); rerr != nil {
 			if _, ok := bc.pendingExecutedResult(target.Hash()); ok {
 				// Applied in memory, its write in flight: the result is

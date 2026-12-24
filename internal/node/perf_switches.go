@@ -24,6 +24,7 @@ func logPerfSwitches() {
 		"changesetPack", changeset.Packed(),
 		"historyFoldWorkers", foldWorkers, "historyFoldBehindMax", foldBehind,
 		"prepMarkLive", state.PrepMarkLiveOn(), "prepFromHoist", state.PrepFromHoistOn(),
+		"prehookCreditIndex", state.PrehookCreditIndexOn(),
 		"qflushReady", internal.LagWriteQFlushReady(),
 		"shardDeact", qmdb.ShardDeactWorkers, "shardFold", qmdb.ShardFoldWorkers,
 		"shardWindow", qmdb.ShardWindowWorkers, "captureWorkers", qmdb.CaptureWorkers, "packDelOnce", qmdb.PackDelOnceOn(), "rootOpsWorkers", commitment.RootOpsWorkers())

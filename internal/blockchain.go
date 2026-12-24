@@ -3122,6 +3122,9 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 				if rp.Cut {
 					fields = append(fields, "fCredIns", rp.CredIns, "fCredJoin", rp.CredJoin)
 				}
+				if state.PrehookCreditIndexOn() {
+					fields = append(fields, bc.creditIndexLogFields(rp)...)
+				}
 			}
 			if det, mat := state.LastRootCredits(); det+mat > 0 {
 				fields = append(fields, "creditsDetached", det, "creditsMaterialised", mat)

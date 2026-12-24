@@ -156,10 +156,18 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 	if err := w.engine.Prepare(w.chain, header); err != nil {
 		return fmt.Errorf("lag build: prepare: %w", err)
 	}
+	var tPace time.Time
+	if internal.GateStampsOn() {
+		tPace = time.Now()
+	}
 	if err := w.paceBlock(number); err != nil {
 		return err
 	}
 	tFill := time.Now()
+	var paced time.Duration
+	if !tPace.IsZero() {
+		paced = tFill.Sub(tPace)
+	}
 	tx, err := w.chain.DB().BeginRo(w.ctx)
 	if err != nil {
 		return err
@@ -215,7 +223,7 @@ func (w *worker) commitWorkLagged(parentHash types.Hash, timestamp int64, trigge
 		"heldGain", gw.wait.gained, "heldExpired", gw.wait.expired, "tMs", time.Now().UnixMilli())
 
 	select {
-	case w.taskCh <- &task{block: iblock, createdAt: time.Now(), lagged: true, buildBeginAt: start, triggerAt: triggerAt}:
+	case w.taskCh <- &task{block: iblock, createdAt: time.Now(), lagged: true, buildBeginAt: start, triggerAt: triggerAt, paced: paced}:
 	case <-w.ctx.Done():
 		return w.ctx.Err()
 	}
@@ -260,6 +268,7 @@ func (w *worker) finishLaggedSeal(blk block.IBlock, sealhash types.Hash, task *t
 	log.Info("miner: lag block sealed and proposed", "n", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12],
 		"push", dPush, "total", time.Since(task.createdAt), "handoff", "local", "handoffLag", handoffLag,
 		"sealToEnqueue", tEnq.Sub(task.createdAt), "ownPrep", ownPrep, "tMs", time.Now().UnixMilli())
+	bc.LogGateStamps(concrete, task.buildBeginAt, task.createdAt, tPush, tEnq, task.paced)
 }
 
 // markLocalFramesInFlight records the pool transactions of local frames a

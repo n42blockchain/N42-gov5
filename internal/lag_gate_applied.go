@@ -143,6 +143,7 @@ func (bc *BlockChain) lagResultReadySoon(j *lagWriteJob) {
 		case <-j.done:
 			return
 		}
+		bc.lagGate.noteResult(j.hash)
 		if bc.lagWritePending(j.hash) == j {
 			(*fn)(j.hash)
 		}
@@ -253,6 +254,7 @@ func (bc *BlockChain) lagPublishEarlyResult(blk *block.Block, receipts []*block.
 		case <-e.gone:
 			return
 		}
+		bc.lagGate.noteResult(hash)
 		if test != nil {
 			if r, ok := e.result(); ok {
 				test(bc, hash, r)

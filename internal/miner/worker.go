@@ -224,6 +224,9 @@ type task struct {
 	// speculative-hit task this is the trigger that CONFIRMED it, not the
 	// earlier speculative request that built it.
 	triggerAt time.Time
+	// paced: the lag build's wait for the block interval, measured only when
+	// internal.GateStampsOn.
+	paced time.Duration
 	// buildBeginAt is commitWork's own entry (its local `start`) for
 	// whichever commitWork call actually produced this task's block -- the
 	// original speculative call for a hit, this same call for a fresh build.
