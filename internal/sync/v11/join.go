@@ -47,7 +47,10 @@ type JoinOptions struct {
 	// RequestTimeout bounds one request (default 60 s).
 	RequestTimeout time.Duration
 	// Pause is the least time between two rounds over the peers (default 15 s).
+	// Rounds is how often the peers are asked for their pivots before the fetch
+	// ends with an error; 0 goes on until the context ends.
 	Pause  time.Duration
+	Rounds int
 	Logger log.Logger
 }
 
@@ -60,7 +63,7 @@ func refused(format string, a ...interface{}) error {
 }
 
 // stepRounds is how often the sources of an anchored pivot are asked for one
-// piece before the fetch, with all that is there already, is given up.
+// piece before the pivot, with all that was fetched for it, is given up.
 const stepRounds = 10
 
 // sources are the peers serving one pivot, in the order in which they are asked.
@@ -69,6 +72,7 @@ type sources struct {
 	timeout time.Duration // one request
 	pause   time.Duration // between two rounds
 	peers   []*Peer
+	faults  map[*Peer]int // failed answers, over all pivots
 	log     log.Logger
 }
 
@@ -80,7 +84,9 @@ func (s *sources) call(f func(ctx context.Context) error) error {
 
 // askLast moves the first peer behind the others.
 func (s *sources) askLast() {
-	s.peers = append(s.peers[1:len(s.peers):len(s.peers)], s.peers[0])
+	p := s.peers[0]
+	s.peers = append(s.peers[1:len(s.peers):len(s.peers)], p)
+	s.faults[p]++
 }
 
 // settled reports whether asking the same peer for the same bytes again is of no
@@ -133,9 +139,10 @@ func sleep(ctx context.Context, d time.Duration) error {
 // manifest fetches every twig root and next_slot. The state root settles neither
 // alone: the page that ends at the last twig settles the twig count, and the
 // records of the last twig settle next_slot. So one peer gives all pages and the
-// last twig before the values are used, and the next one begins again.
+// last twig before the values are used, and the next one begins again. One round:
+// little is lost with the pivot so far, and another one may be on offer.
 func (s *sources) manifest(pivot uint64, pivotHash types.Hash, root types.Hash, opts JoinOptions) (nextSlot uint64, roots []syncwire.TwigRoots, err error) {
-	err = s.try("manifest", stepRounds, func(p *Peer) (err error) {
+	err = s.try("manifest", 1, func(p *Peer) (err error) {
 		nextSlot, roots, err = manifestFrom(p, s.call, pivot, pivotHash, root, opts)
 		return err
 	})
@@ -245,6 +252,10 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 // chain from the QC's block down to P-255, each manifest page's range proof
 // and each twig against header(P+1).Root, the plain-state rows against the
 // twig records (LIVE_P preimages) and each bytecode against its hash.
+//
+// The highest pivot comes first. One that can't be fetched is given up for the
+// next that is on offer; after all of them the peers are asked for their pivots
+// again, opts.Pause later.
 func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapshotjoin.Manifest, error) {
 	lg := opts.Logger
 	if lg == nil {
@@ -269,61 +280,114 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if err := emptyDir(opts.Dir); err != nil {
 		return nil, err
 	}
-	call := func(f func(ctx context.Context) error) error {
-		c, cancel := context.WithTimeout(ctx, opts.RequestTimeout)
-		defer cancel()
-		return f(c)
-	}
 	started := time.Now()
 
-	// 1. The pivot: the highest advertised; the peers advertising it serve.
-	type adv struct {
-		p  *Peer
-		st syncwire.QMDBStatus
-	}
-	var advs []adv
-	deadline := time.Now().Add(opts.StatusWait)
-	for {
-		for _, p := range peers {
-			var st syncwire.QMDBStatus
-			err := call(func(c context.Context) (err error) { st, err = p.Status(c); return })
-			if err != nil {
-				lg.Warn("state sync: status failed", "peer", p, "err", err)
-				continue
+	// 1. The pivots on offer; the peers advertising one serve it.
+	deadline := started.Add(opts.StatusWait)
+	faults, givenUp := map[*Peer]int{}, map[pivotID]int{}
+	seen := false
+	for round := 1; ; round++ {
+		offers := askPivots(ctx, peers, opts, lg)
+		for len(offers) == 0 && !seen && ctx.Err() == nil && time.Now().Before(deadline) {
+			if err := sleep(ctx, 2*time.Second); err != nil {
+				return nil, err
 			}
-			if st.Flags&syncwire.StatusFlagTwigs == 0 || st.PivotHi == 0 {
-				lg.Info("state sync: peer has no servable pivot yet", "peer", p)
-				continue
+			offers = askPivots(ctx, peers, opts, lg)
+		}
+		if len(offers) == 0 && !seen {
+			return nil, errors.New("state sync: no peer serves a pivot")
+		}
+		seen = true
+		sort.SliceStable(offers, func(i, j int) bool {
+			a, b := offers[i].pivotID, offers[j].pivotID
+			if givenUp[a] != givenUp[b] {
+				return givenUp[a] < givenUp[b]
 			}
-			advs = append(advs, adv{p, st})
+			return a.number > b.number
+		})
+		last := errors.New("no peer serves a pivot")
+		for _, o := range offers {
+			sort.SliceStable(o.peers, func(i, j int) bool { return faults[o.peers[i]] < faults[o.peers[j]] })
+			src := &sources{ctx: ctx, timeout: opts.RequestTimeout, pause: opts.Pause, peers: o.peers, faults: faults, log: lg}
+			lg.Info("state sync: pivot chosen", "pivot", o.number, "hash", o.hash, "sources", len(o.peers))
+			st, err := fetchPivot(src, id, o.pivotID, opts)
+			if err == nil {
+				return st.bundle(opts, id.ChainID, started, lg)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			givenUp[o.pivotID]++
+			last = err
+			lg.Warn("state sync: pivot given up", "pivot", o.number, "hash", o.hash, "err", err)
 		}
-		if len(advs) > 0 || !time.Now().Before(deadline) {
-			break
+		if opts.Rounds > 0 && round >= opts.Rounds {
+			return nil, fmt.Errorf("state sync: no pivot fetched in %d rounds: %w", round, last)
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(2 * time.Second):
+		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", opts.Pause, "err", last)
+		if err := sleep(ctx, opts.Pause); err != nil {
+			return nil, err
 		}
 	}
-	if len(advs) == 0 {
-		return nil, errors.New("state sync: no peer serves a pivot")
-	}
-	sort.SliceStable(advs, func(i, j int) bool { return advs[i].st.PivotHi > advs[j].st.PivotHi })
-	pivot, pivotHash := advs[0].st.PivotHi, types.Hash(advs[0].st.PivotHiHash)
-	src := &sources{ctx: ctx, timeout: opts.RequestTimeout, pause: opts.Pause, log: lg}
-	for _, a := range advs {
-		if a.st.PivotHi == pivot && types.Hash(a.st.PivotHiHash) == pivotHash {
-			src.peers = append(src.peers, a.p)
+}
+
+type pivotID struct {
+	number uint64
+	hash   types.Hash
+}
+
+// offer is a pivot with the peers that advertise it.
+type offer struct {
+	pivotID
+	peers []*Peer
+}
+
+func askPivots(ctx context.Context, peers []*Peer, opts JoinOptions, lg log.Logger) (offers []*offer) {
+	at := map[pivotID]*offer{}
+	for _, p := range peers {
+		c, cancel := context.WithTimeout(ctx, opts.RequestTimeout)
+		st, err := p.Status(c)
+		cancel()
+		if err != nil {
+			lg.Warn("state sync: status failed", "peer", p, "err", err)
+			continue
 		}
+		if st.Flags&syncwire.StatusFlagTwigs == 0 || st.PivotHi == 0 {
+			lg.Info("state sync: peer has no servable pivot yet", "peer", p)
+			continue
+		}
+		id := pivotID{st.PivotHi, types.Hash(st.PivotHiHash)}
+		if at[id] == nil {
+			at[id] = &offer{pivotID: id}
+			offers = append(offers, at[id])
+		}
+		at[id].peers = append(at[id].peers, p)
 	}
-	lg.Info("state sync: pivot chosen", "pivot", pivot, "hash", pivotHash, "sources", len(src.peers))
+	return offers
+}
+
+// pivotState is the verified state of one pivot.
+type pivotState struct {
+	pivotID
+	anchor            *snapshotjoin.Anchor
+	pivotHdr, postHdr *block.Header
+	blk               *block.Block
+	nextSlot          uint64
+	twigs             []syncwire.ServedTwig
+	rows              []*plainRow
+	slots, live       uint64
+	codes             map[types.Hash][]byte
+}
+
+// fetchPivot fetches and verifies the state of one pivot. It writes nothing.
+func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOptions) (*pivotState, error) {
+	pivot, pivotHash, call, lg := at.number, at.hash, src.call, src.log
 
 	// 2. The anchor: a commit QC reaching P+1 with its headers, then the
 	// headers P..max(P-255, 1) over bodies_by_range/2.
 	var anchor *snapshotjoin.Anchor
 	var pivotHdr, postHdr *block.Header
-	if err := src.try("anchor", stepRounds, func(p *Peer) error {
+	if err := src.try("anchor", 1, func(p *Peer) error {
 		var rep *CommitQCReply
 		if err := call(func(c context.Context) (err error) {
 			rep, err = p.CommitQC(c, syncwire.CommitQCRequest{Number: pivot + 1})
@@ -417,16 +481,11 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if err != nil {
 		return nil, err
 	}
-	qmdbBin, err := syncwire.AssemblePortable(syncwire.PortableHeader{
-		ChainID: id.ChainID, GenesisHash: opts.Genesis, BlockNumber: pivot, BlockHash: pivotHash, Root: root, NextSlot: nextSlot,
-	}, twigs)
-	if err != nil {
-		return nil, err
-	}
 
 	// 6. Plain state from the LIVE_P records, code by hash.
 	rows, slots, live, err := plainRows(twigs)
 	if err != nil {
+		src.askLast()
 		return nil, err
 	}
 	need := map[types.Hash]bool{}
@@ -468,17 +527,29 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 		want = want[n:]
 	}
 
-	// 7. The bundle.
-	m, err := writeBundle(opts, id.ChainID, anchor, pivotHdr, postHdr, blk, qmdbBin, rows, codes, root)
+	return &pivotState{pivotID: at, anchor: anchor, pivotHdr: pivotHdr, postHdr: postHdr, blk: blk, nextSlot: nextSlot,
+		twigs: twigs, rows: rows, slots: slots, live: live, codes: codes}, nil
+}
+
+// bundle writes the state to opts.Dir.
+func (st *pivotState) bundle(opts JoinOptions, chainID uint64, started time.Time, lg log.Logger) (*snapshotjoin.Manifest, error) {
+	root := st.postHdr.Root
+	qmdbBin, err := syncwire.AssemblePortable(syncwire.PortableHeader{
+		ChainID: chainID, GenesisHash: opts.Genesis, BlockNumber: st.number, BlockHash: st.hash, Root: root, NextSlot: st.nextSlot,
+	}, st.twigs)
 	if err != nil {
 		return nil, err
 	}
-	m.StorageSlots, m.LiveLeaves, m.NextSlot = slots, live, nextSlot
+	m, err := writeBundle(opts, chainID, st.anchor, st.pivotHdr, st.postHdr, st.blk, qmdbBin, st.rows, st.codes, root)
+	if err != nil {
+		return nil, err
+	}
+	m.StorageSlots, m.LiveLeaves, m.NextSlot = st.slots, st.live, st.nextSlot
 	if err := writeManifest(opts.Dir, m); err != nil {
 		return nil, err
 	}
-	lg.Info("state sync: bundle fetched", "pivot", pivot, "root", root, "twigs", len(twigs), "accounts", len(rows),
-		"storageSlots", slots, "codes", len(codes), "elapsed", time.Since(started).Round(time.Millisecond))
+	lg.Info("state sync: bundle fetched", "pivot", st.number, "root", root, "twigs", len(st.twigs), "accounts", len(st.rows),
+		"storageSlots", st.slots, "codes", len(st.codes), "elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
 }
 

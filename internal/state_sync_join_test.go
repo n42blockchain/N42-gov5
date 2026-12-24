@@ -109,7 +109,7 @@ func TestStateSyncJoinFromPeers(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "fetched")
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_, err := v11.FetchBundle(ctx, peers, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(), Dir: dir, TwigBatch: 1, ManifestPage: 1})
+		_, err := v11.FetchBundle(ctx, peers, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(), Dir: dir, TwigBatch: 1, ManifestPage: 1, Pause: time.Millisecond, Rounds: 1})
 		return dir, err
 	}
 	honest := v11.LoopbackPeer("honest", resp, nil)
@@ -243,6 +243,74 @@ func TestStateSyncJoinFromPeers(t *testing.T) {
 		}
 		if _, err := fetch(liar, v11.LoopbackPeer("honest", resp, nil)); err != nil {
 			t.Fatalf("%s: fetch with an honest fallback failed: %v", name, err)
+		}
+	}
+}
+
+// A pivot that can't be fetched is not the end of the join: the next one on offer
+// is taken, and after all of them the peers are asked again.
+func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	fetch := func(rounds int, peers ...*v11.Peer) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		m, err := v11.FetchBundle(ctx, peers, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: rounds})
+		if err == nil && m.PivotNumber != 8 {
+			t.Errorf("pivot %d", m.PivotNumber)
+		}
+		return err
+	}
+	honest := v11.LoopbackPeer("honest", resp, nil)
+
+	// A higher pivot that only one peer names.
+	higher := v11.LoopbackPeer("higher", resp, func(proto string, _, reply []byte) []byte {
+		if proto != syncwire.ProtocolQMDBStatus {
+			return reply
+		}
+		return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+			st, err := syncwire.DecodeQMDBStatus(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.PivotLo, st.PivotHi, st.PivotHiHash = 5000, 5000, syncwire.Hash{5}
+			return st.Encode()
+		})
+	})
+	if err := fetch(1, higher); err == nil {
+		t.Error("a pivot without an anchor was taken")
+	}
+	if err := fetch(1, higher, honest); err != nil {
+		t.Errorf("the next pivot was not taken: %v", err)
+	}
+
+	// The only peer has no usable answer in the first two rounds.
+	for name, bad := range map[string]func(proto string, reply []byte) []byte{
+		"rate limited": func(proto string, reply []byte) []byte {
+			if proto == syncwire.ProtocolQMDBManifest {
+				return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+			}
+			return reply
+		},
+	} {
+		peer := func() *v11.Peer {
+			round := 0
+			return v11.LoopbackPeer(name, resp, func(proto string, _, reply []byte) []byte {
+				if proto == syncwire.ProtocolQMDBStatus {
+					round++
+				}
+				if round > 2 {
+					return reply
+				}
+				return bad(proto, reply)
+			})
+		}
+		if err := fetch(2, peer()); err == nil {
+			t.Errorf("%s: fetched in two rounds", name)
+		}
+		if err := fetch(0, peer()); err != nil {
+			t.Errorf("%s: the join ended after two rounds: %v", name, err)
 		}
 	}
 }

@@ -45,7 +45,7 @@ func snapPeer(name string, snap *Snapshot) *Peer {
 }
 
 func testSources(peers ...*Peer) *sources {
-	return &sources{ctx: context.Background(), timeout: time.Minute, pause: time.Millisecond, peers: peers, log: log.New()}
+	return &sources{ctx: context.Background(), timeout: time.Minute, pause: time.Millisecond, peers: peers, faults: map[*Peer]int{}, log: log.New()}
 }
 
 // A first giver with a wrong next_slot costs only its turn: the next one gives the
@@ -162,8 +162,8 @@ func TestFurtherRoundsOverTheSources(t *testing.T) {
 	src := testSources(failing(snapPeer("a", snap), &a, timeout, down), failing(snapPeer("b", snap), &b, timeout, down))
 	src.pause = 20 * time.Millisecond
 	begin := time.Now()
-	if _, roots, err := src.manifest(snap.Pivot, snap.PivotHash, snap.Root, JoinOptions{ManifestPage: 9}); err != nil || len(roots) != 2 {
-		t.Fatalf("%d twigs: %v", len(roots), err)
+	if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, []syncwire.TwigRoots{snap.Twigs[0].Roots, snap.Twigs[1].Roots}, JoinOptions{TwigBatch: 2}); err != nil || len(twigs) != 2 {
+		t.Fatalf("%d twigs: %v", len(twigs), err)
 	}
 	if took := time.Since(begin); took < 3*src.pause {
 		t.Errorf("three rounds without an answer took %s", took)
