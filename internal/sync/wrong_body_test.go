@@ -33,7 +33,7 @@ var roads = map[string]func(x *boundNet, b *block.Block){
 	"fetch": func(x *boundNet, b *block.Block) {
 		x.serve(b)
 		x.s.fetchMissCache.Purge()
-		x.s.fetchBlockByHash(b.Hash(), 10)
+		x.s.fetchBlockByHash(b.Hash(), 10, nil)
 	},
 	"parent": func(x *boundNet, b *block.Block) {
 		x.serve(b)

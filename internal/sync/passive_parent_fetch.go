@@ -86,7 +86,7 @@ func (s *Service) fetchMissingParent(child block.IBlock) {
 	hash, maxView := child.ParentHash(), s.parentViewLimit(child, unaskedView)
 	s.withParent(child, func() {
 		if synclegacy.FutureAuthority.On() {
-			s.fetchBlockByHash(hash, maxView)
+			s.fetchBlockByHash(hash, maxView, nil)
 			return
 		}
 		s.fetchPassive(hash, maxView, 0)

@@ -57,19 +57,44 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 // the first valid response, then notifies the consensus engine. This is the
 // client side of fetch-on-miss, invoked when the engine asks to execute a
 // proposed block we don't yet have. Implements hotstuff.BlockFetcher.
-func (s *Service) FetchBlockByHash(hash types.Hash) { s.fetchBlockByHash(hash, anyView) }
+func (s *Service) FetchBlockByHash(hash types.Hash) { s.fetchBlockByHash(hash, anyView, nil) }
+
+// FetchForCommittedHead is FetchBlockByHash for a block whose header the committed
+// head rule misses. At or below the committed head it is not imported: such a block
+// is on the chain already, or beside a committed one.
+func (s *Service) FetchForCommittedHead(hash types.Hash) {
+	s.fetchBlockByHash(hash, anyView, s.underCommittedHead)
+}
+
+// underCommittedHead reports whether blk is at or below the committed head.
+func (s *Service) underCommittedHead(blk block.IBlock) bool {
+	src, ok := s.cfg.chain.(committedHeadSource)
+	if !ok {
+		return false
+	}
+	committed, _, marked, err := src.HotStuffCommittedHead()
+	return err == nil && marked && blk.Number64().Uint64() <= committed
+}
 
 // FetchProposedBlock is FetchBlockByHash for the block a proposal of view
 // names: a block with a header view above it is not stored (rule 5e).
-func (s *Service) FetchProposedBlock(hash types.Hash, view uint64) { s.fetchBlockByHash(hash, view) }
+func (s *Service) FetchProposedBlock(hash types.Hash, view uint64) {
+	s.fetchBlockByHash(hash, view, nil)
+}
 
-func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
+// fetchBlockByHash fetches a block and imports it. A block that take reports as taken
+// is not imported; take may be nil.
+func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64, take func(block.IBlock) bool) {
+	taken := func(blk block.IBlock) bool { return take != nil && take(blk) }
 	if s.hasBadBlock(hash) {
 		log.Debug("fetch-on-miss: dropping known bad block", "hash", hash.Hex()[:12])
 		return
 	}
 	// The body waits here because the block was not named: no need to fetch.
 	if blk := s.takeWaiting(hash, maxView); blk != nil {
+		if taken(blk) {
+			return
+		}
 		go func() {
 			s.importAncestors(blk)
 			s.deferredCheck(blk)
@@ -106,12 +131,19 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 	s.fetchMissCache.Add(hash, fetchMiss{at: time.Now(), maxView: maxView})
 	s.fetchMissLock.Unlock()
 	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
+		if taken(blk) {
+			return
+		}
 		s.observeCatchUpBlock(hash, blk.Number64().Uint64())
 		go s.alignAndImport(blk, maxView)
 		return
 	}
 	protoID := protocol.ID(p2p.RPCBlockByHashTopicV1 + s.cfg.p2p.Encoding().ProtocolSuffix())
-	log.Info("fetch-on-miss: requesting block", "hash", hash.Hex()[:12], "peers", len(s.cfg.p2p.Peers().Connected()))
+	say := log.Info
+	if take != nil {
+		say = log.Debug // asked every few seconds; the committed head rule says it once
+	}
+	say("fetch-on-miss: requesting block", "hash", hash.Hex()[:12], "peers", len(s.cfg.p2p.Peers().Connected()))
 	for _, pid := range s.cfg.p2p.Peers().Connected() {
 		go func(pid peer.ID) {
 			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
@@ -138,6 +170,9 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64) {
 			if blk.Hash() != hash {
 				log.Info("fetch-on-miss: hash mismatch", "want", hash.Hex()[:12], "got", blk.Hash().Hex()[:12])
 				return // peer returned the wrong block
+			}
+			if taken(blk) {
+				return
 			}
 			// Before this copy keeps those of the other peers out.
 			if !s.headerViewAtMost("fetch", blk, maxView) || !s.bodyFits("fetch", blk) {
@@ -262,7 +297,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 			// certified, else it waits for its certificate the same way.
 			// The closure holds no body.
 			parent, limit := cur.ParentHash(), s.parentViewLimit(cur, maxView)
-			s.withParent(cur, func() { s.fetchBlockByHash(parent, limit) })
+			s.withParent(cur, func() { s.fetchBlockByHash(parent, limit, nil) })
 			return
 		}
 		pending = append(pending, cur)

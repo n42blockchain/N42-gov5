@@ -2227,7 +2227,7 @@ func (n *Node) Start() error {
 		}
 		svc.SetBlockProducer(n.miner)
 		// A member without a source of the committed head asks its peers.
-		svc.SetCommitQCSource(n.sync.RequestTipCommitQCs, n.sync.CatchUpToCommitted, n.sync.FetchBlockByHash)
+		svc.SetCommitQCSource(n.sync.RequestTipCommitQCs, n.sync.CatchUpToCommitted, n.sync.FetchForCommittedHead)
 		// Unwind notice (v1.4 item 1): a branch switch that reverts applied
 		// blocks drops their import marks, so a re-proposal of one waits for a
 		// new durable import (AM35, profile 1). Before Start, after which the
