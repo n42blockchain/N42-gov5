@@ -403,7 +403,7 @@ var configFlag = []cli.Flag{
 var txpoolFlags = []cli.Flag{
 	&cli.Uint64Flag{
 		Name:        "txpool.globalslots",
-		Usage:       "交易池可执行交易总容量 (默认 5120 装不下一个高 gas 上限的块; Profile 1 链默认 8192)",
+		Usage:       "交易池可执行交易总容量 (默认 5120 装不下一个高 gas 上限的块; Profile 1 链默认 16384, 按 32 KiB 的 slot 计)",
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().GlobalSlots,
 		Destination: &DefaultConfig.TxPoolCfg.GlobalSlots,
@@ -417,7 +417,7 @@ var txpoolFlags = []cli.Flag{
 	},
 	&cli.Uint64Flag{
 		Name:        "txpool.accountslots",
-		Usage:       "单账户可执行交易容量",
+		Usage:       "单账户可执行交易容量 (Profile 1 链按 32 KiB 的 slot 计)",
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().AccountSlots,
 		Destination: &DefaultConfig.TxPoolCfg.AccountSlots,
@@ -428,6 +428,20 @@ var txpoolFlags = []cli.Flag{
 		Category:    "TXPOOL",
 		Value:       conf.DefaultTxPoolConfig().AccountQueue,
 		Destination: &DefaultConfig.TxPoolCfg.AccountQueue,
+	},
+	&cli.Uint64Flag{
+		Name:        "txpool.pendingbytes",
+		Usage:       "可执行交易的总字节上限, 按编码后大小计 (0=链的默认: Profile 1 链 64 MiB, 其他链不限; 一个满块本身可达 64 MiB)",
+		Category:    "TXPOOL",
+		Value:       conf.DefaultTxPoolConfig().PendingBytes,
+		Destination: &DefaultConfig.TxPoolCfg.PendingBytes,
+	},
+	&cli.Uint64Flag{
+		Name:        "txpool.queuebytes",
+		Usage:       "未来 nonce 交易的总字节上限, 按编码后大小计, 单账户最多占 1/16 (0=链的默认: Profile 1 链 64 MiB, 其他链不限)",
+		Category:    "TXPOOL",
+		Value:       conf.DefaultTxPoolConfig().QueueBytes,
+		Destination: &DefaultConfig.TxPoolCfg.QueueBytes,
 	},
 	&cli.DurationFlag{
 		Name:        "txpool.lifetime",

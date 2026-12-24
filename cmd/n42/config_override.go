@@ -141,6 +141,8 @@ var txPoolLimitFlags = map[string]func(*conf.TxPoolConfig) *uint64{
 	"txpool.globalqueue":  func(c *conf.TxPoolConfig) *uint64 { return &c.GlobalQueue },
 	"txpool.accountslots": func(c *conf.TxPoolConfig) *uint64 { return &c.AccountSlots },
 	"txpool.accountqueue": func(c *conf.TxPoolConfig) *uint64 { return &c.AccountQueue },
+	"txpool.pendingbytes": func(c *conf.TxPoolConfig) *uint64 { return &c.PendingBytes },
+	"txpool.queuebytes":   func(c *conf.TxPoolConfig) *uint64 { return &c.QueueBytes },
 }
 
 // keepGivenPoolLimits drops the pool limits that are only the flags' defaults.

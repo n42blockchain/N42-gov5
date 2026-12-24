@@ -17,18 +17,19 @@ import (
 // A limit counts as given when a flag or the config file names it, also with the
 // number that is the flag's default. The file is read over the flags, as before.
 func TestGivenPoolLimitsAreKept(t *testing.T) {
+	const mib64 = 64 << 20
 	saved := DefaultConfig.TxPoolCfg
 	defer func() { DefaultConfig.TxPoolCfg = saved }()
 	for _, c := range []struct {
 		name, yaml string
 		args       []string
-		want       [4]uint64 // account slots, global slots, account queue, global queue on Profile 1
+		want       [6]uint64 // account slots, global slots, account queue, global queue, bytes of either on Profile 1
 	}{
-		{"nothing given", "", nil, [4]uint64{16, 8192, 1024, 8192}},
-		{"flags", "", []string{"--txpool.accountqueue=64", "--txpool.globalslots=7"}, [4]uint64{16, 7, 64, 8192}},
-		{"file", "txpool:\n  global_queue: 1024\n  account_slots: 5\n", nil, [4]uint64{5, 8192, 1024, 1024}},
-		{"file without the pool", "node:\n  miner: false\n", nil, [4]uint64{16, 8192, 1024, 8192}},
-		{"file over flag", "txpool:\n  global_queue: 9\n", []string{"--txpool.globalqueue=8", "--txpool.accountslots=3"}, [4]uint64{3, 8192, 1024, 9}},
+		{"nothing given", "", nil, [6]uint64{16, 16384, 1024, 8192, mib64, mib64}},
+		{"flags", "", []string{"--txpool.accountqueue=64", "--txpool.globalslots=7", "--txpool.pendingbytes=1000"}, [6]uint64{16, 7, 64, 8192, 1000, mib64}},
+		{"file", "txpool:\n  global_queue: 1024\n  account_slots: 5\n  queue_bytes: 2000\n", nil, [6]uint64{5, 16384, 1024, 1024, mib64, 2000}},
+		{"file without the pool", "node:\n  miner: false\n", nil, [6]uint64{16, 16384, 1024, 8192, mib64, mib64}},
+		{"file over flag", "txpool:\n  global_queue: 9\n", []string{"--txpool.globalqueue=8", "--txpool.accountslots=3"}, [6]uint64{3, 16384, 1024, 9, mib64, mib64}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			DefaultConfig.TxPoolCfg = conf.DefaultTxPoolConfig()
@@ -51,7 +52,7 @@ func TestGivenPoolLimitsAreKept(t *testing.T) {
 			}
 			got := DefaultConfig.TxPoolCfg
 			got.FillLimits(true)
-			if l := [4]uint64{got.AccountSlots, got.GlobalSlots, got.AccountQueue, got.GlobalQueue}; l != c.want {
+			if l := [6]uint64{got.AccountSlots, got.GlobalSlots, got.AccountQueue, got.GlobalQueue, got.PendingBytes, got.QueueBytes}; l != c.want {
 				t.Fatalf("limits %v, want %v", l, c.want)
 			}
 			if got.Lifetime != conf.DefaultTxPoolConfig().Lifetime {

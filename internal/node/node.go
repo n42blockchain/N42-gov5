@@ -1403,6 +1403,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	log.Info("Transaction pool configured",
 		"globalSlots", poolCfg.GlobalSlots, "globalQueue", poolCfg.GlobalQueue,
 		"accountSlots", poolCfg.AccountSlots, "accountQueue", poolCfg.AccountQueue,
+		"pendingBytes", poolCfg.PendingBytes, "queueBytes", poolCfg.QueueBytes,
 		"lifetime", poolCfg.Lifetime)
 
 	// Block import reuses the pool's already-recovered senders instead of

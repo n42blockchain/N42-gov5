@@ -18,7 +18,7 @@ func TestChainPoolConfig(t *testing.T) {
 	}
 	cfg.ChainCfg.N42Profile = params.N42Profile1
 	cfg.TxPoolCfg.GlobalSlots = 7
-	if c := chainPoolConfig(cfg); c.GlobalSlots != 7 || c.GlobalQueue != 8192 || c.AccountQueue != 1024 {
+	if c := chainPoolConfig(cfg); c.GlobalSlots != 7 || c.GlobalQueue != 8192 || c.AccountQueue != 1024 || c.PendingBytes != 64<<20 || c.QueueBytes != 64<<20 {
 		t.Fatalf("profile 1: %+v", c)
 	}
 }

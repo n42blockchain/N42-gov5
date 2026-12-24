@@ -51,7 +51,8 @@ type TxPoolConfig struct {
 	GlobalQueue uint64 `json:"global_queue" yaml:"global_queue"`
 	// PendingBytes and QueueBytes bound the encoded size of all executable and
 	// of all non-executable transactions. A sender's share of QueueBytes is a
-	// sixteenth. The encoding has no blob sidecars. Zero is no limit.
+	// sixteenth. The encoding has no blob sidecars. Zero is no limit, on
+	// Profile 1 the default.
 	PendingBytes uint64 `json:"pending_bytes" yaml:"pending_bytes"`
 	QueueBytes   uint64 `json:"queue_bytes" yaml:"queue_bytes"`
 
@@ -103,13 +104,14 @@ func (c *TxPoolConfig) ClearLimits() {
 
 // FillLimits gives the limits that nobody set their defaults. Profile 1 chains
 // hold more: a sender may have 1,024 transactions wait for a nonce gap, and the
-// pool holds 8,192 of either kind. There all limits
+// pool holds 16,384 executable and 8,192 others, 64 MiB of each. There all limits
 // but the two in bytes count slots of 32 KiB, one for a small transaction. Zero
 // always means the default.
 func (c *TxPoolConfig) FillLimits(profile1 bool) {
 	d := DefaultTxPoolConfig()
 	if profile1 {
-		d.GlobalSlots, d.AccountQueue, d.GlobalQueue = 8192, 1024, 8192
+		d.GlobalSlots, d.AccountQueue, d.GlobalQueue = 16384, 1024, 8192
+		d.PendingBytes, d.QueueBytes = 64<<20, 64<<20
 	}
 	for _, l := range []struct {
 		v   *uint64
