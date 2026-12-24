@@ -306,7 +306,7 @@ func lastTwigVectors(t *testing.T) ltFile {
 	if !ok || !e.active {
 		t.Fatal("slot 2 is not live")
 	}
-	add(small, ltCase{Name: "kind-1-with-another-value", Verdict: refused, RefusedBy: "record kind 1",
+	add(small, ltCase{Name: "kind-1-with-another-value", Verdict: refused, RefusedBy: "last twig",
 		Reason:  "Slot 2 is sent as kind 1 with the value 0103. The leaf is the right one and everything folds, but kind 1 is allowed only with the value 00.",
 		Control: "kind-1-with-value-00", PutRight: "the record of slot 2, as kind 4 with its preimage",
 		Pages: []ltPage{pageSmall}, LastTwig: small.chunk([][]byte{recs[0], recs[1], ltLive(e.keyHash, e.value), recs[3]})})
@@ -324,7 +324,7 @@ func lastTwigVectors(t *testing.T) ltFile {
 			"payload is a ManifestPage and last_twig a TwigChunk of the last twig from its first slot, both as in the spec, in hex, before the framing (result code, length, snappy).",
 			"pages are all that the giver sends, in the order in which they are asked for; the verdict of a page is for that page alone, against root.",
 			"root is the state root from the certified header. slots_written is the true next_slot and is not known to a receiver.",
-			"refused_by names the first step that refuses: 'page', 'no page that ends at twig_count', 'last twig' (bits, records, leaf root), 'record kind 1'.",
+			"refused_by names the first step that refuses: 'page', 'no page that ends at twig_count', 'last twig' (bits, records with their kinds, leaf root).",
 			"control names the case of the same state that is taken, and put_right what differs in it.",
 			"joins: givers are cases, asked from the first on. asked and order_after count givers from 0: who is asked for the manifest, and the order for what comes next.",
 		},

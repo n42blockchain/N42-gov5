@@ -22,7 +22,13 @@ import (
 func testSnapshot(t testing.TB, n int, hollow bool) *Snapshot {
 	t.Helper()
 	tree := qmdb.New()
-	key := func(i int) qmdb.Hash { return qmdb.Hash(syncwire.KeyHash([]byte(fmt.Sprintf("k%d", i)))) }
+	preimages := map[syncwire.Hash][]byte{}
+	key := func(i int) qmdb.Hash {
+		pre := []byte(fmt.Sprintf("account %012d", i))
+		h := syncwire.KeyHash(pre)
+		preimages[h] = pre
+		return qmdb.Hash(h)
+	}
 	for i := 0; i < n; i++ {
 		tree.Set(key(i), []byte(fmt.Sprintf("v%d", i)))
 	}
@@ -42,6 +48,13 @@ func testSnapshot(t testing.TB, n int, hollow bool) *Snapshot {
 	h, twigs, err := syncwire.TwigsFromPortable(buf.Bytes())
 	if err != nil {
 		t.Fatal(err)
+	}
+	for i := range twigs {
+		for j := range twigs[i].Records {
+			if r := &twigs[i].Records[j]; r.Kind == syncwire.KindLive {
+				r.Kind, r.Preimage = syncwire.KindLiveP, preimages[r.KeyHash]
+			}
+		}
 	}
 	return NewSnapshot(h.BlockNumber, types.Hash(h.BlockHash), types.Hash(h.Root), h.NextSlot, twigs)
 }
@@ -159,7 +172,7 @@ func TestTwigTampering(t *testing.T) {
 	c := chunks[0]
 	var live, dead int = -1, -1
 	for i, r := range c.Records {
-		if r.Kind == syncwire.KindLive && live < 0 {
+		if r.Kind == syncwire.KindLiveP && live < 0 {
 			live = i
 		}
 		if r.Kind == syncwire.KindDead && dead < 0 {

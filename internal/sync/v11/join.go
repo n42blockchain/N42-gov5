@@ -54,7 +54,7 @@ type JoinOptions struct {
 var ErrJoinRefused = errors.New("state sync: refused")
 
 func refused(format string, a ...interface{}) error {
-	return fmt.Errorf("%w: %s", ErrJoinRefused, fmt.Sprintf(format, a...))
+	return fmt.Errorf("%w: %w", ErrJoinRefused, fmt.Errorf(format, a...))
 }
 
 // sources rotates through the peers serving one pivot, dropping a peer that
@@ -140,10 +140,24 @@ func manifestFrom(p *Peer, call func(func(context.Context) error) error, pivot u
 	if len(chunks) != 1 {
 		return 0, nil, refused("%d chunks for the last twig", len(chunks))
 	}
-	if err := syncwire.VerifyTwig(chunks[0], roots[last], nextSlot); err != nil {
-		return 0, nil, refused("last twig %d: %v", last, err)
+	if err := checkTwig(chunks[0], roots[last], nextSlot); err != nil {
+		return 0, nil, err
 	}
 	return nextSlot, roots, nil
+}
+
+// checkTwig is VerifyTwig and the rule for the wire that a live record without its
+// preimage is an empty account, with the single byte 00 as its value.
+func checkTwig(c syncwire.TwigChunk, want syncwire.TwigRoots, nextSlot uint64) error {
+	if err := syncwire.VerifyTwig(c, want, nextSlot); err != nil {
+		return refused("twig %d: %w", c.TwigID, err)
+	}
+	for i, r := range c.Records {
+		if r.Kind == syncwire.KindLive && !bytes.Equal(r.Value, []byte{0}) {
+			return refused("twig %d: live record %d without preimage is not an empty account", c.TwigID, i)
+		}
+	}
+	return nil
 }
 
 // twigs fetches every twig. The twigs of an answer are taken over only when all
@@ -165,8 +179,8 @@ func (s *sources) twigs(call func(func(context.Context) error) error, pivotHash 
 			}
 			got := make([]syncwire.ServedTwig, 0, len(chunks))
 			for _, c := range chunks {
-				if err := syncwire.VerifyTwig(c, roots[c.TwigID], nextSlot); err != nil {
-					return refused("twig %d: %v", c.TwigID, err)
+				if err := checkTwig(c, roots[c.TwigID], nextSlot); err != nil {
+					return err
 				}
 				got = append(got, syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
 			}
@@ -430,8 +444,8 @@ type plainRow struct {
 }
 
 // plainRows turns the live records into accounts with storage. A LIVE
-// record without a preimage is only allowed for a retained empty account
-// (value 0x00), which the plain state does not list.
+// record without a preimage is a retained empty account (checkTwig), which the
+// plain state does not list.
 func plainRows(twigs []syncwire.ServedTwig) ([]*plainRow, uint64, uint64, error) {
 	byAddr := map[types.Address]*plainRow{}
 	type slot struct {
@@ -445,9 +459,6 @@ func plainRows(twigs []syncwire.ServedTwig) ([]*plainRow, uint64, uint64, error)
 			switch r.Kind {
 			case syncwire.KindLive:
 				live++
-				if !bytes.Equal(r.Value, []byte{0}) {
-					return nil, 0, 0, refused("twig %d: a live leaf without preimage that is not an empty account", twigs[i].ID)
-				}
 			case syncwire.KindLiveP:
 				live++
 				switch len(r.Preimage) {

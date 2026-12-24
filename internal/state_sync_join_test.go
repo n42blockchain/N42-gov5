@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,25 @@ func TestStateSyncJoinFromPeers(t *testing.T) {
 				})
 			}
 			return reply
+		},
+		// Everything folds, but the record of a live slot has lost its preimage.
+		"kind 1 with another value": func(proto string, _, reply []byte) []byte {
+			if proto != syncwire.ProtocolQMDBTwigs {
+				return reply
+			}
+			return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+				c, err := syncwire.DecodeTwigChunk(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				i := slices.IndexFunc(c.Records, func(r syncwire.Record) bool { return r.Kind == syncwire.KindLiveP })
+				c.Records[i].Kind = syncwire.KindLive
+				out, err := c.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			})
 		},
 		"wrong pivot block": func(proto string, req, reply []byte) []byte {
 			if proto != syncwire.ProtocolBodiesByRangeV2 {

@@ -24,7 +24,7 @@ import (
 // (TestLastTwigVectorsAreTheTrees) from a tree.
 const (
 	lastTwigVectorsFile   = "../testdata/qmdb_last_twig_1.json"
-	lastTwigVectorsSHA256 = "416d9a02c2d56e8588c487f8adc25c423b2af769f7ee5766b30b670f178fd919"
+	lastTwigVectorsSHA256 = "6c9601df3df08fad94a5cdbb76bcd3862243e23aa9cda62f99a5dc3e973712b8"
 )
 
 type lastTwigCase struct {
@@ -185,10 +185,7 @@ func (c *lastTwigCase) refusedBy(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if _, _, _, err := plainRows([]syncwire.ServedTwig{{ID: chunk.TwigID, Bits: chunk.Bits, Records: chunk.Records}}); err != nil {
-		if !errors.Is(err, ErrJoinRefused) {
-			t.Fatal(err)
-		}
-		return "record kind 1"
+		t.Errorf("the plain state of the last twig: %v", err)
 	}
 	return ""
 }
