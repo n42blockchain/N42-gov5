@@ -113,7 +113,9 @@ const (
 )
 
 // pace looks at an answer that was taken, with this many bytes. The source of a short
-// or a slow one is asked last from now on, without a fault. The step ends with an
+// or a slow one is asked last from now on, without a fault. With little in the answer
+// it is asked after all others, and otherwise only after those that have no more
+// faults: a slow line does more than a source that never answers. The step ends with an
 // error after several slow ones in a row with little in them, when every source had
 // its turn, and when the sources stay below the least rate. What was fetched is kept,
 // so little is lost with another pivot.
@@ -121,6 +123,9 @@ func (s *sources) pace(took time.Duration, size uint64, short, little bool) erro
 	slow, now := took >= s.slow, time.Now()
 	if short || slow {
 		s.toEnd()
+		if !little {
+			sort.SliceStable(s.peers, func(i, j int) bool { return s.faults[s.peers[i]] < s.faults[s.peers[j]] })
+		}
 	}
 	if s.from.IsZero() {
 		s.from = now.Add(-took)

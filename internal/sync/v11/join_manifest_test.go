@@ -389,6 +389,37 @@ func testSlowSources(t *testing.T) {
 	}
 }
 
+// A slow source with enough in its answers isn't asked after those that failed. One
+// with little in them is, or it would keep its place before a source that failed once.
+func TestSlowSourceComesBeforeOnesThatFail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		snap := testSnapshot(t, 39*syncwire.TwigSize+9, false)
+		roots := make([]syncwire.TwigRoots, len(snap.Twigs))
+		for i := range roots {
+			roots[i] = snap.Twigs[i].Roots
+		}
+		var honest int
+		var hung [3]int
+		peers := []*Peer{slowLine(snapPeer("slow", snap), 25*time.Second, &honest)}
+		for i := range hung {
+			peers = append(peers, slowLine(snapPeer("hangs", snap), time.Hour, &hung[i]))
+		}
+		src := testSources(peers...)
+		src.slow = 20 * time.Second
+		twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 4})
+		if err != nil || len(twigs) != 40 || honest != 10 || hung != [3]int{1, 1, 1} {
+			t.Errorf("%d twigs, the slow source asked %d times, the others %v: %v", len(twigs), honest, hung, err)
+		}
+
+		little, once := 0, 0
+		src = testSources(slowPeer(snapPeer("little", snap), time.Second, &little), failing(snapPeer("once", snap), &once, nil, func(int) bool { return false }))
+		src.faults[src.peers[1]] = 1
+		if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 4}); err != nil || little != 1 || once != 10 {
+			t.Errorf("little in the answers: asked %d times, the other one %d: %v", little, once, err)
+		}
+	})
+}
+
 // A step ends when all its sources together stay below the least rate, though no
 // single answer is slow. A line of 1 Mbit/s goes on to the end.
 func TestStepHasALeastRate(t *testing.T) {
