@@ -365,6 +365,13 @@ func testSlowSources(t *testing.T) {
 	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || a != 1 {
 		t.Errorf("a slow source and another one: asked %d times, %v", a, err)
 	}
+	// Also when its answers are complete.
+	a = 0
+	src = testSources(slowLine(snapPeer("slow", snap), 30*time.Second, &a), snapPeer("next", snap))
+	src.slow = 20 * time.Second
+	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || a != 1 || len(src.faults) != 0 {
+		t.Errorf("a slow source with complete answers and another one: asked %d times, %v", a, err)
+	}
 	// Just below the time of a slow one, with one twig and an END for the byte budget.
 	a = 0
 	src = testSources(slowPeer(snapPeer("nearly slow", snap), 19*time.Second, &a), snapPeer("next", snap))
