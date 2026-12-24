@@ -171,7 +171,7 @@ func (r *PostStateReader) earlyForEachStorage(src EarlySource, addr types.Addres
 // AccountOf returns a copy of the account the snapshot holds for addr
 // (nil: absent after the block); ok false when the block did not touch it.
 func (ps *PostState) AccountOf(addr types.Address) (acc *account.StateAccount, ok bool) {
-	a, ok := ps.accounts[addr]
+	a, ok := ps.accts.get(addr)
 	if !ok || a == nil {
 		return nil, ok
 	}

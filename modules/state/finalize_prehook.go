@@ -107,7 +107,7 @@ func startCreditInserts(d *pendingCredits, n int, storage map[types.Address]map[
 		accounts := make(map[types.Address]*account.StateAccount, n)
 		var post *PostState
 		if withPost {
-			post = &PostState{accounts: accounts, storage: storage,
+			post = &PostState{accts: &RootAccounts{live: accounts}, storage: storage,
 				wiped: make(map[types.Address]struct{}), code: make(map[types.Hash][]byte)}
 		}
 		ci.accounts, ci.post = accounts, post

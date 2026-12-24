@@ -2043,7 +2043,7 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 	} else {
 		accounts = make(map[types.Address]*account.StateAccount, len(s.stateObjectsDirty)+len(detached.addrs))
 		if s.rootPostHook != nil {
-			post = &PostState{accounts: accounts, storage: storage,
+			post = &PostState{accts: &RootAccounts{live: accounts}, storage: storage,
 				wiped: make(map[types.Address]struct{}), code: make(map[types.Hash][]byte)}
 		}
 	}

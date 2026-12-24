@@ -76,7 +76,7 @@ func TestEarlySnapshotCreditNotDoubledAcrossHook(t *testing.T) {
 	src.delta.SetUint64(4)
 	post := &account.StateAccount{Initialised: true}
 	post.Balance.SetUint64(0x2af0 + 4)
-	full := &PostState{accounts: map[types.Address]*account.StateAccount{addr: post}}
+	full := &PostState{accts: &RootAccounts{live: map[types.Address]*account.StateAccount{addr: post}}}
 	base := &advancingBase{src: src, full: full, pre: 0x2af0}
 	r := NewPostStateReader(NewEarlyPostState(src), base)
 	acc, err := r.ReadAccountData(addr)

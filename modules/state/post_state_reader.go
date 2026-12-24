@@ -25,10 +25,10 @@ import (
 // an empty block credited the coinbase on the balance from before the
 // parent's reward and every follower rejected it on the state root.
 type PostState struct {
-	accounts map[types.Address]*account.StateAccount       // nil or empty: absent after the block
-	storage  map[types.Address]map[types.Hash]*uint256.Int // nil or zero value: slot is zero
-	wiped    map[types.Address]struct{}                    // slots not listed read zero
-	code     map[types.Hash][]byte
+	accts   *RootAccounts                                 // nil or empty account: absent after the block
+	storage map[types.Address]map[types.Hash]*uint256.Int // nil or zero value: slot is zero
+	wiped   map[types.Address]struct{}                    // slots not listed read zero
+	code    map[types.Hash][]byte
 	// early, when set, answers every read instead of the maps (an early
 	// snapshot, NewEarlyPostState).
 	early EarlySource
@@ -39,11 +39,12 @@ type PostState struct {
 // whose transaction has been rolled back. Call it after IntermediateRoot and
 // before the state is handed to the block write, which mutates object flags.
 func CapturePostState(sdb *IntraBlockState) *PostState {
+	accounts := make(map[types.Address]*account.StateAccount, len(sdb.stateObjectsDirty))
 	ps := &PostState{
-		accounts: make(map[types.Address]*account.StateAccount, len(sdb.stateObjectsDirty)),
-		storage:  make(map[types.Address]map[types.Hash]*uint256.Int),
-		wiped:    make(map[types.Address]struct{}),
-		code:     make(map[types.Hash][]byte),
+		accts:   &RootAccounts{live: accounts},
+		storage: make(map[types.Address]map[types.Hash]*uint256.Int),
+		wiped:   make(map[types.Address]struct{}),
+		code:    make(map[types.Hash][]byte),
 	}
 	for addr := range sdb.balanceInc {
 		if bi := sdb.balanceInc[addr]; bi != nil && !bi.transferred {
@@ -67,13 +68,13 @@ func CapturePostState(sdb *IntraBlockState) *PostState {
 		// existing; a snapshot that showed it would make the next block's
 		// SubBalance(0) find it, skip the create, and drop a leaf (35zt).
 		if obj == nil || obj.deleted || obj.selfdestructed || obj.empty() {
-			ps.accounts[addr] = nil
+			accounts[addr] = nil
 			ps.wiped[addr] = struct{}{}
 			continue
 		}
 		acct := new(account.StateAccount)
 		acct.Copy(&obj.data)
-		ps.accounts[addr] = acct
+		accounts[addr] = acct
 		if obj.code != nil && obj.dirtyCode {
 			ps.code[obj.data.CodeHash] = obj.code
 		}
@@ -115,7 +116,7 @@ func storageBytes(v *uint256.Int) []byte {
 // removed reports whether the block left addr absent (removed or empty):
 // all of its storage reads zero.
 func (ps *PostState) removed(addr types.Address) bool {
-	a, ok := ps.accounts[addr]
+	a, ok := ps.accts.get(addr)
 	return ok && (a == nil || accountIsEmpty(a))
 }
 
@@ -124,10 +125,10 @@ func (ps *PostState) removed(addr types.Address) bool {
 // merely an equal one (commitment.QMDBRootComputer.LabelNextRoot binds a
 // label to the root of exactly this dirty set).
 func (ps *PostState) HoldsAccounts(m map[types.Address]*account.StateAccount) bool {
-	if ps == nil || ps.accounts == nil || m == nil {
+	if ps == nil || ps.accts.Map() == nil || m == nil {
 		return false
 	}
-	return reflect.ValueOf(ps.accounts).UnsafePointer() == reflect.ValueOf(m).UnsafePointer()
+	return reflect.ValueOf(ps.accts.Map()).UnsafePointer() == reflect.ValueOf(m).UnsafePointer()
 }
 
 // Accounts reports how many accounts the snapshot holds (diagnostics).
@@ -135,7 +136,7 @@ func (ps *PostState) Accounts() int {
 	if ps == nil {
 		return 0
 	}
-	return len(ps.accounts)
+	return ps.accts.Len()
 }
 
 // PostStateReader answers reads from a PostState first and falls through to
@@ -155,7 +156,7 @@ func (r *PostStateReader) ReadAccountData(address types.Address) (*account.State
 	if src := r.post.early; src != nil {
 		return r.earlyAccountData(src, address)
 	}
-	if a, ok := r.post.accounts[address]; ok {
+	if a, ok := r.post.accts.get(address); ok {
 		// An empty account is absent, as the store readers answer
 		// (emptyByPlainPolicy) and the root walk deletes its key.
 		if a == nil || accountIsEmpty(a) {

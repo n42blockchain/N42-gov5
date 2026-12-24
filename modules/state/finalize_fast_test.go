@@ -211,8 +211,8 @@ func requireSameFFBlock(t *testing.T, tag string, want, got *ffBlock) {
 	}
 	requireSameStorage(t, tag+" storage", want.stor, got.stor)
 	requireSameStorage(t, tag+" post storage", want.post.storage, got.post.storage)
-	if len(want.post.accounts) != len(got.post.accounts) {
-		t.Fatalf("%s: post accounts %d, want %d", tag, len(got.post.accounts), len(want.post.accounts))
+	if len(want.post.accts.Map()) != len(got.post.accts.Map()) {
+		t.Fatalf("%s: post accounts %d, want %d", tag, len(got.post.accts.Map()), len(want.post.accts.Map()))
 	}
 	if fmt.Sprint(sortedAddresses(want.post.wiped)) != fmt.Sprint(sortedAddresses(got.post.wiped)) {
 		t.Fatalf("%s: post wiped differ", tag)
