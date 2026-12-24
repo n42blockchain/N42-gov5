@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/n42blockchain/N42/common/block"
 )
 
 // A long gap is fetched in consecutive windows, each block requested and
@@ -44,31 +46,34 @@ func TestCatchUpWindowsCoverGapOnce(t *testing.T) {
 	}
 }
 
-// While a window executes the next one is already in transfer: with a slow
-// peer and slow execution the total is close to the larger of the two, not
-// their sum.
+// While a window executes the next one is already in transfer: the import of
+// each window but the last waits here for the request of the next. Without the
+// overlap that request comes only after the import.
 func TestCatchUpPrefetchOverlapsFetchWithImport(t *testing.T) {
-	t.Cleanup(setCatchUpWindowForTest(50))
-	all := harnessBase(200)
+	const window, target, limit = 50, 200, 10 * time.Second
+	t.Cleanup(setCatchUpWindowForTest(window))
+	all := harnessBase(target)
 	chain := newHarnessChain(all[:1]...)
-	chain.insertDelay = 2 * time.Millisecond // 100 ms a window
 	net := newHarnessNet(t, chain)
-	p := net.addPeer(200, harnessHonest, all...)
-	p.perBlock = 2 * time.Millisecond // 100 ms a window
-
-	t0 := time.Now()
-	net.svc.catchUpTo(200, []peer.ID{p.id})
-	took := time.Since(t0)
-
-	if got := chain.headNumber(); got != 200 {
-		t.Fatalf("head = %d, want 200", got)
+	p := net.addPeer(target, harnessHonest, all...)
+	late := false
+	chain.beforeInsert = func(blocks []block.IBlock) {
+		w := int(blocks[0].Number64().Uint64()-1) / window // 0 is the first window
+		for t0 := time.Now(); !late && w < target/window-1 && p.askedCount() < w+2; time.Sleep(time.Millisecond) {
+			late = time.Since(t0) > limit
+		}
 	}
-	// Serial: 4 x (100 + 100) ms = 800 ms. Overlapped: ~500 ms.
-	if took > 700*time.Millisecond {
-		t.Fatalf("catch-up took %v, want the fetch of a window to overlap the previous import (< 700ms)", took)
+
+	net.svc.catchUpTo(target, []peer.ID{p.id})
+
+	if late {
+		t.Fatalf("a window was imported for %v without a request of the next one", limit)
 	}
-	if n := p.askedCount(); n != 4 {
-		t.Fatalf("peer asked %d times, want 4 (each window once)", n)
+	if got := chain.headNumber(); got != target {
+		t.Fatalf("head = %d, want %d", got, target)
+	}
+	if n := p.askedCount(); n != target/window {
+		t.Fatalf("peer asked %d times, want %d (each window once)", n, target/window)
 	}
 }
 

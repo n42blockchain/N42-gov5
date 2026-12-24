@@ -75,6 +75,8 @@ type harnessChain struct {
 	// counts executions per block hash (double-import detection).
 	insertDelay time.Duration
 	perHash     map[comtypes.Hash]int
+	// beforeInsert, if set, runs before blocks are imported.
+	beforeInsert func(blocks []block.IBlock)
 	// canonLag keeps CurrentBlock (the canonical head) that many blocks
 	// below the applied head, as when the canonical row waits for the
 	// CommitQC carried by a later, still unanchored block.
@@ -157,6 +159,9 @@ func (c *harnessChain) store(b block.IBlock) {
 }
 
 func (c *harnessChain) insert(blocks []block.IBlock, authorized bool) (int, error) {
+	if c.beforeInsert != nil {
+		c.beforeInsert(blocks)
+	}
 	if c.insertDelay > 0 {
 		time.Sleep(c.insertDelay * time.Duration(len(blocks)))
 	}
