@@ -268,6 +268,49 @@ func TestHaltFileWhileTheEvidenceHangs(t *testing.T) {
 	}
 }
 
+// The evidence hangs and the file cannot be written either at first: it is tried again while the
+// evidence still hangs. An orderly stop has the file before it returns, and waits for the
+// evidence.
+func TestHaltFileIsTriedAgainWhileTheEvidenceHangs(t *testing.T) {
+	defer func(wait, retry time.Duration) { haltFileWait, haltFileRetry = wait, retry }(haltFileWait, haltFileRetry)
+	haltFileWait, haltFileRetry = 20*time.Millisecond, 20*time.Millisecond
+	m := newFFMember(t, false, 26)
+	db := &evidenceDB{RwDB: m.db, hang: make(chan struct{})}
+	db.hangs.Store(true)
+	m.db = db
+	m.haltDir = filepath.Join(m.haltDir, "later")
+	m.record(26, m.commits[4])
+	m.start()
+	m.decide(26, m.k.Hash(), m.kQC)
+	m.wait("the header is asked for", func() bool { return m.asked(m.k.Hash()) })
+	m.s.NotifyCommittedHeader(m.k)
+	time.Sleep(100 * time.Millisecond) // more than one try
+	if err := os.Mkdir(m.haltDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m.wait("the file", func() bool { _, err := os.Stat(SafetyHaltFilePath(m.haltDir)); return err == nil })
+	if m.evidence() != nil {
+		t.Fatal("the evidence does not hang")
+	}
+	stopped := make(chan struct{})
+	go func() { m.s.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("the stop did not wait for the evidence")
+	case <-time.After(200 * time.Millisecond):
+	}
+	db.hangs.Store(false)
+	close(db.hang)
+	select {
+	case <-stopped:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stop hangs")
+	}
+	if body := m.haltFile(); m.evidence() == nil || !strings.Contains(body, haltStays) || strings.Contains(body, haltPending) {
+		t.Fatalf("evidence %x, file %q", m.evidence(), body)
+	}
+}
+
 // A kill between the evidence and the text of the file: the start puts the text right and leaves
 // the rest of the file. A text without the sentence is not touched, and any text halts.
 func TestHaltFileTextIsPutRightByAStart(t *testing.T) {

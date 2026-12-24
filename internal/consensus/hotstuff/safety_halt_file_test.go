@@ -71,13 +71,59 @@ func TestSafetyHaltSurvivesRestart(t *testing.T) {
 func TestSafetyHaltFileKeepsTheFirstEvidence(t *testing.T) {
 	dir := t.TempDir()
 	for _, e := range []string{"first", "second"} {
-		if err := writeSafetyHaltFile(dir, e, ""); err != nil {
+		if err := writeSafetyHaltFile(dir, haltFileText(e, "")); err != nil {
 			t.Fatal(err)
 		}
 	}
 	body, err := os.ReadFile(SafetyHaltFilePath(dir))
 	if err != nil || !strings.Contains(string(body), "first") || strings.Contains(string(body), "second") {
 		t.Fatalf("err %v, body %q", err, body)
+	}
+}
+
+// A write of the file that failed half way is done again, but only over a beginning of its own
+// text. What somebody put there since stays, and a file moved away is written anew.
+func TestSafetyHaltFileCutOffIsReplaced(t *testing.T) {
+	text := haltFileText("the evidence", "")
+	for name, tc := range map[string]struct {
+		body string
+		kept bool
+	}{
+		"nothing written":  {"", false},
+		"cut off":          {text[:len(text)/2], false},
+		"all of it":        {text, false},
+		"edited since":     {text[:len(text)/2] + "\na note", true},
+		"another text":     {"another halt", true},
+		"moved away since": {"-", false},
+	} {
+		dir := t.TempDir()
+		if tc.body != "-" {
+			if err := os.WriteFile(SafetyHaltFilePath(dir), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := &haltRecord{dataDir: dir, evidence: "the evidence", cut: text}
+		if err := r.file(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body, err := os.ReadFile(SafetyHaltFilePath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.kept && string(body) != tc.body || !tc.kept && !strings.HasSuffix(string(body), "the wrong side.\n") {
+			t.Fatalf("%s: file %q", name, body)
+		}
+	}
+	// Without a failed write of its own the file is never replaced.
+	dir := t.TempDir()
+	if err := os.WriteFile(SafetyHaltFilePath(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&haltRecord{dataDir: dir, evidence: "the evidence"}).file(); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(SafetyHaltFilePath(dir)); err != nil || len(body) != 0 {
+		t.Fatalf("file %q, %v", body, err)
 	}
 }
 

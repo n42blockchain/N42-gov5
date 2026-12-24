@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,8 +55,8 @@ func SafetyHaltFilePath(dataDir string) string {
 // file is synced, then the directory entry. An existing file is kept, the
 // first conflict is the evidence; its mere presence is the halt. It is
 // synced again all the same, since the write that made it may have failed
-// half way. links are the lines for the next start (halt_links.go).
-func writeSafetyHaltFile(dataDir, evidence, links string) error {
+// half way.
+func writeSafetyHaltFile(dataDir, text string) error {
 	if dataDir == "" {
 		return errNoHaltDataDir
 	}
@@ -70,13 +71,15 @@ func writeSafetyHaltFile(dataDir, evidence, links string) error {
 	if err != nil {
 		return err
 	}
-	_, werr := f.WriteString(haltFileText(evidence, links))
+	_, werr := f.WriteString(text)
 	if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
 		return fmt.Errorf("%w: %w", errHaltFileCut, err)
 	}
 	return syncHaltDir(dataDir)
 }
 
+// haltFileText is the text of the halt file. links are the lines for the next start
+// (halt_links.go, fork_evidence.go).
 func haltFileText(evidence, links string) string {
 	return fmt.Sprintf("time: %s\n%s\n"+
 		"A verified CommitQC named a block that does not extend this node's committed chain.\n"+
@@ -164,9 +167,19 @@ type haltRecord struct {
 	keyed  bool // the file says whether the evidence is in the stores
 	stands bool // it is
 	filed  bool
-	right  bool // and the file does not say otherwise
-	failed bool // the file, once
-	cut    bool // the text of the file, by a write of this halt that failed
+	right  bool   // and the file does not say otherwise
+	failed bool   // the file, once
+	cut    string // the text of a write of this halt that failed
+}
+
+// ownCut reports whether the file is what a failed write of this halt left: a beginning of its
+// text. Another content was put there since, and stays.
+func (r *haltRecord) ownCut() bool {
+	if r.cut == "" {
+		return false
+	}
+	body, err := os.ReadFile(SafetyHaltFilePath(r.dataDir))
+	return err == nil && strings.HasPrefix(r.cut, string(body))
 }
 
 // stand notes that the evidence is in the stores.
@@ -193,11 +206,10 @@ func (r *haltRecord) file() error {
 		links += evidenceFileLine(r.raw)
 	}
 	var err error
-	if r.cut {
-		err = replaceHaltFile(r.dataDir, []byte(haltFileText(r.evidence, links)))
-	} else {
-		err = writeSafetyHaltFile(r.dataDir, r.evidence, links)
-		r.cut = errors.Is(err, errHaltFileCut)
+	if text := haltFileText(r.evidence, links); r.ownCut() {
+		err = replaceHaltFile(r.dataDir, []byte(text))
+	} else if err = writeSafetyHaltFile(r.dataDir, text); errors.Is(err, errHaltFileCut) {
+		r.cut = text
 	}
 	r.filed = err == nil || errors.Is(err, errNoHaltDataDir) // no use in trying again
 	if err == nil && r.failed {
@@ -253,6 +265,23 @@ func (s *Service) writeHalt(r *haltRecord, now bool) {
 	}()
 }
 
+// fileMeanwhile writes the halt file if the write of the evidence is not done after wait, and
+// again after each every until it succeeds.
+func (r *haltRecord) fileMeanwhile(done <-chan struct{}, wait, every time.Duration) {
+	for ; ; wait = every {
+		select {
+		case <-done:
+			return
+		case <-time.After(wait):
+		}
+		err := r.file()
+		log.Error("hotstuff: the write of the evidence of the found fork takes long, the halt file is written before it", "err", err)
+		if err == nil || errors.Is(err, errNoHaltDataDir) {
+			return
+		}
+	}
+}
+
 // writeHaltAgain writes what is not on disk yet of a halt, and reports whether nothing is left
 // to write. The file is written also when the evidence cannot be, or takes too long.
 func (s *Service) writeHaltAgain() bool {
@@ -263,12 +292,10 @@ func (s *Service) writeHaltAgain() bool {
 		return true
 	}
 	if !r.kept {
-		late := time.AfterFunc(haltFileWait, func() {
-			err := r.file()
-			log.Error("hotstuff: the write of the evidence of the found fork takes long, the halt file is written before it", "err", err)
-		})
+		done := make(chan struct{})
+		go r.fileMeanwhile(done, haltFileWait, haltFileRetry)
 		whole, err := r.keep()
-		late.Stop()
+		close(done)
 		if r.kept = err == nil; err != nil {
 			log.Error("hotstuff: the evidence of the found fork is NOT in the stores, it is tried again", "err", err)
 		} else if r.raw != nil {
