@@ -1,9 +1,15 @@
 package node
 
 import (
+	"bufio"
+	"fmt"
+	"io"
 	"net"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,4 +80,54 @@ func TestStartedNodeStopsItsSyncServices(t *testing.T) {
 	require.NoError(t, n.Close())
 	require.NoError(t, err)
 	require.True(t, launched)
+}
+
+const (
+	nodeTLockChildDir   = "N42_TEST_LOCK_CHILD_DIR"
+	nodeTLockChildReady = "lock child is ready"
+)
+
+// TestLockChild is the process that TestKilledNodeLeavesTheDataDirFree kills.
+func TestLockChild(t *testing.T) {
+	dir := os.Getenv(nodeTLockChildDir)
+	if dir == "" {
+		t.Skip("started by TestKilledNodeLeavesTheDataDirFree")
+	}
+	cfg := nodeTMinimalConfig(dir)
+	cfg.P2PCfg.LocalIP = "127.0.0.1"
+	n, err := NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	fmt.Println("\n" + nodeTLockChildReady)
+	_, _ = io.Copy(io.Discard, os.Stdin) // until killed, or the parent is gone
+	require.NoError(t, n.Close())
+}
+
+// The lock of a killed process is free for the next start.
+func TestKilledNodeLeavesTheDataDirFree(t *testing.T) {
+	dir := t.TempDir()
+	child := exec.Command(os.Args[0], "-test.run=^TestLockChild$")
+	child.Env = append(os.Environ(), nodeTLockChildDir+"="+dir)
+	stdin, err := child.StdinPipe()
+	require.NoError(t, err)
+	defer stdin.Close()
+	stdout, err := child.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, child.Start())
+	defer func() { _ = child.Process.Kill() }()
+
+	ready := false
+	for out := bufio.NewScanner(stdout); !ready && out.Scan(); {
+		ready = strings.Contains(out.Text(), nodeTLockChildReady)
+	}
+	require.True(t, ready, "the child did not open its node")
+	cfg := nodeTMinimalConfig(dir)
+	cfg.P2PCfg.LocalIP = "127.0.0.1"
+	_, err = NewNode(nodeTNewContext(), cfg)
+	require.ErrorIs(t, err, ErrDatadirUsed)
+
+	require.NoError(t, child.Process.Kill())
+	require.Error(t, child.Wait())
+	n, err := NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, n.Close())
 }
