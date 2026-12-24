@@ -274,6 +274,9 @@ type TxsPool struct {
 	reorgDoneCh    chan chan struct{}
 
 	changesSinceReorg int
+	// unpromoted holds the senders that addTxsLocked queued transactions of since
+	// the last run of runReorg. Guarded by mu.
+	unpromoted *accountSet
 
 	deposit *deposit.Deposit
 

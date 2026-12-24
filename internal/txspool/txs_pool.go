@@ -25,6 +25,7 @@ package txspool
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"math/big"
 	"os"
@@ -463,7 +464,19 @@ func (pool *TxsPool) addTxsLocked(txs []*transaction.Transaction, local bool, ac
 			}
 		}
 	}
+	pool.noteUnpromoted(dirty)
 	return errs, dirty
+}
+
+// noteUnpromoted adds senders to those that the next run promotes. The pool lock
+// must be held.
+func (pool *TxsPool) noteUnpromoted(senders *accountSet) {
+	if pool.unpromoted == nil {
+		// A copy: scheduleLoop merges into the caller's set without the lock.
+		pool.unpromoted = &accountSet{accounts: maps.Clone(senders.accounts)}
+		return
+	}
+	pool.unpromoted.merge(senders)
 }
 
 // add validates a transaction and inserts it into the non-executable queue for later
@@ -1062,9 +1075,6 @@ func (pool *TxsPool) runReorg(done chan struct{}, reset *txspoolResetRequest, di
 	defer close(done)
 
 	var promoteAddrs []types.Address
-	if dirtyAccounts != nil && reset == nil {
-		promoteAddrs = dirtyAccounts.flatten()
-	}
 
 	// Phase timings for the reorg the pool runs on every new head. Under load
 	// this is the path that decides how many transactions become eligible
@@ -1096,7 +1106,18 @@ func (pool *TxsPool) runReorg(done chan struct{}, reset *txspoolResetRequest, di
 		for addr := range pool.queue {
 			promoteAddrs = append(promoteAddrs, addr)
 		}
+	} else {
+		// A batch may have come in between the start of this run and the lock. Its
+		// senders are promoted here too: truncateQueue below counts what is still
+		// queued, executable or not.
+		if dirtyAccounts != nil {
+			pool.noteUnpromoted(dirtyAccounts)
+		}
+		if pool.unpromoted != nil {
+			promoteAddrs = pool.unpromoted.flatten()
+		}
 	}
+	pool.unpromoted = nil
 
 	tP := time.Now()
 	promoted := pool.promoteExecutables(promoteAddrs)
