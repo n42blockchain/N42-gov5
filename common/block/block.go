@@ -25,6 +25,7 @@ package block
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -49,8 +50,9 @@ type Block struct {
 	header *Header
 	body   *Body
 
-	hash atomic.Value
-	size atomic.Value
+	hash   atomic.Value
+	size   atomic.Value
+	txRoot atomic.Value // *txRootMemo, see TxRootOf
 
 	ReceiveAt    time.Time
 	ReceivedFrom interface{}
@@ -168,12 +170,13 @@ func (b *Block) Unmarshal(data []byte) error {
 // transaction as EIP-2718 raw bytes (legacy RLP or typed envelope), and N42's
 // verifiers/rewards/zkproof. This replaces the proto transport encoding. The
 // block hash is unaffected — it is keccak(rlp(header)) and the header
-// round-trips byte-identically (see header RLP optional tags).
+// round-trips byte-identically (see header RLP optional tags). The decoder's
+// errors name this type and its fields.
 type blockRLP struct {
 	Header    *Header
-	TxData    [][]byte
-	Verifiers []*Verify
-	Rewards   []*Reward
+	TxData    cappedTxData
+	Verifiers cappedList[*Verify]
+	Rewards   cappedList[*Reward]
 	ZkProof   []byte `rlp:"optional"`
 }
 
@@ -421,6 +424,19 @@ func (b *Block) Uncles() []*Header {
 // transactions are decoded across goroutines.
 const parallelTxDecodeMin = 2048
 
+var errTxWithSidecar = errors.New("a transaction in a block carries its blobs")
+
+// decodeBlockTx decodes one transaction of a block. A block holds the bare
+// transactions, which its transactions root is computed from: one with its blobs
+// attached is refused on every chain, whatever its profile.
+func decodeBlockTx(data []byte) (*transaction.Transaction, error) {
+	tx, err := transaction.DecodeEthereumTransaction(data)
+	if err == nil && tx.BlobTxSidecar() != nil {
+		return nil, errTxWithSidecar
+	}
+	return tx, err
+}
+
 // decodeBlockTxs decodes a block's transaction encodings, across goroutines
 // for a large block (a follower decoded 163k transactions on the stream
 // goroutine before its import could start: ~110 ms a block). The error, if
@@ -433,7 +449,7 @@ func decodeBlockTxs(data [][]byte) ([]*transaction.Transaction, error) {
 	}
 	if len(data) < parallelTxDecodeMin || workers < 2 {
 		for i, enc := range data {
-			tx, err := transaction.DecodeEthereumTransaction(enc)
+			tx, err := decodeBlockTx(enc)
 			if err != nil {
 				return nil, err
 			}
@@ -460,7 +476,7 @@ func decodeBlockTxs(data [][]byte) ([]*transaction.Transaction, error) {
 		go func(lo, hi int) {
 			defer wg.Done()
 			for i := lo; i < hi; i++ {
-				tx, err := transaction.DecodeEthereumTransaction(data[i])
+				tx, err := decodeBlockTx(data[i])
 				if err != nil {
 					mu.Lock()
 					if errAt < 0 || i < errAt {

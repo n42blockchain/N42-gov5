@@ -168,7 +168,7 @@ func (v *BlockValidator) validateBodySignatures(b block.IBlock, blockNum uint64)
 var ErrWrongBody = errors.New("body does not belong to the header")
 
 func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error {
-	txHash := block.TxRootAt(b.Transactions(), b.Time())
+	txHash := block.TxRootOf(b, b.Time())
 	if txHash != b.TxHash() {
 		return fmt.Errorf("%w: transaction root hash mismatch: have %x, want %x", ErrWrongBody, txHash, b.TxHash())
 	}

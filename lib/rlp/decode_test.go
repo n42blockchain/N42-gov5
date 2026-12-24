@@ -1142,3 +1142,26 @@ func unhex(str string) []byte {
 	}
 	return b
 }
+
+// DecodeListMax takes a list up to the bound and stops at the element after it,
+// which may be of any size or cut off.
+func TestDecodeListMax(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		max  uint64
+		want int
+		err  error
+	}{
+		{"C0", 1, 0, nil}, {"C3010203", 3, 3, nil}, {"C3010203", 0, 3, nil},
+		{"C3010203", 2, 0, ErrListLimit}, {"C401028401", 2, 0, ErrListLimit},
+	} {
+		var got []uint64
+		err := NewStream(bytes.NewReader(unhex(c.in)), 0).DecodeListMax(&got, c.max)
+		if !errors.Is(err, c.err) || err == nil && len(got) != c.want {
+			t.Errorf("%s, max %d: %v, error %v", c.in, c.max, got, err)
+		}
+	}
+	if err := NewStream(bytes.NewReader(unhex("C0")), 0).DecodeListMax([]uint64{}, 1); !errors.Is(err, errNoPointer) {
+		t.Errorf("not a pointer: %v", err)
+	}
+}

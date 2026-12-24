@@ -93,7 +93,7 @@ func decodeBlockTxsReuse(data [][]byte, lookup TxLookup) (txs []*transaction.Tra
 			wasReused[i] = true
 			return nil
 		}
-		tx, derr := transaction.DecodeEthereumTransaction(data[i])
+		tx, derr := decodeBlockTx(data[i])
 		if derr != nil {
 			return derr
 		}

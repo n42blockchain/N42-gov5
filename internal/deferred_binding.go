@@ -79,7 +79,7 @@ func bindBodyZkProof(cfg *params.ChainConfig, _ *block.Header, blk block.IBlock)
 // transactions root commits to, by the derivation ValidateBody uses
 // (block_validator.go validateBodyTxs).
 func bindTxRoot(_ *params.ChainConfig, hdr *block.Header, blk block.IBlock) error {
-	if got := block.TxRootAt(blk.Transactions(), hdr.Time); got != hdr.TxHash {
+	if got := block.TxRootOf(blk, hdr.Time); got != hdr.TxHash {
 		return fmt.Errorf("transactions root %x, header %x", got, hdr.TxHash)
 	}
 	return nil

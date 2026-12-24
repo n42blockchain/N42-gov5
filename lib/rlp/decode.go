@@ -324,17 +324,17 @@ func makeListDecoder(typ reflect.Type, tag tags) (decoder, error) {
 		// list elements. The struct decoder already called s.List,
 		// proceed directly to decoding the elements.
 		dec = func(s *Stream, val reflect.Value) error {
-			return decodeSliceElems(s, val, etypeinfo.decoder)
+			return decodeSliceElems(s, val, etypeinfo.decoder, 0)
 		}
 	default:
 		dec = func(s *Stream, val reflect.Value) error {
-			return decodeListSlice(s, val, etypeinfo.decoder)
+			return decodeListSlice(s, val, etypeinfo.decoder, 0)
 		}
 	}
 	return dec, nil
 }
 
-func decodeListSlice(s *Stream, val reflect.Value, elemdec decoder) error {
+func decodeListSlice(s *Stream, val reflect.Value, elemdec decoder, max uint64) error {
 	size, err := s.List()
 	if err != nil {
 		return wrapStreamError(err, val.Type())
@@ -343,15 +343,23 @@ func decodeListSlice(s *Stream, val reflect.Value, elemdec decoder) error {
 		val.Set(reflect.MakeSlice(val.Type(), 0, 0))
 		return s.ListEnd()
 	}
-	if err := decodeSliceElems(s, val, elemdec); err != nil {
+	if err := decodeSliceElems(s, val, elemdec, max); err != nil {
 		return err
 	}
 	return s.ListEnd()
 }
 
-func decodeSliceElems(s *Stream, val reflect.Value, elemdec decoder) error {
+// decodeSliceElems stops with ErrListLimit at an element after the first max; 0
+// is no bound.
+func decodeSliceElems(s *Stream, val reflect.Value, elemdec decoder, max uint64) error {
 	i := 0
 	for ; ; i++ {
+		if max != 0 && uint64(i) >= max {
+			if _, _, err := s.Kind(); !errors.Is(err, EOL) {
+				return ErrListLimit
+			}
+			break
+		}
 		// grow slice if necessary
 		if i >= val.Cap() {
 			newcap := val.Cap() + val.Cap()/2
@@ -376,6 +384,26 @@ func decodeSliceElems(s *Stream, val reflect.Value, elemdec decoder) error {
 		val.SetLen(i)
 	}
 	return nil
+}
+
+// ErrListLimit is the error of DecodeListMax for a list with too many elements.
+var ErrListLimit = errors.New("rlp: list has more elements than allowed")
+
+// DecodeListMax decodes a list into the slice that val points to, as Decode does,
+// and stops with ErrListLimit at an element after the first max; 0 is no bound. A
+// Decoder of a list type calls it for its own list: its errors name what a list
+// without a Decoder names.
+func (s *Stream) DecodeListMax(val interface{}, max uint64) error {
+	rval := reflect.ValueOf(val)
+	if rval.Kind() != reflect.Ptr || rval.IsNil() || rval.Elem().Kind() != reflect.Slice {
+		return errNoPointer
+	}
+	list := rval.Elem()
+	elemdec, err := cachedDecoder(list.Type().Elem())
+	if err != nil {
+		return err
+	}
+	return decodeListSlice(s, list, elemdec, max)
 }
 
 func decodeListArray(s *Stream, val reflect.Value, elemdec decoder) error {
@@ -562,7 +590,7 @@ func decodeInterface(s *Stream, val reflect.Value) error {
 	}
 	if kind == List {
 		slice := reflect.New(ifsliceType).Elem()
-		if err := decodeListSlice(s, slice, decodeInterface); err != nil {
+		if err := decodeListSlice(s, slice, decodeInterface, 0); err != nil {
 			return err
 		}
 		val.Set(slice)
