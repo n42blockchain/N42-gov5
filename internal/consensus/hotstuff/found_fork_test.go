@@ -1029,3 +1029,30 @@ func TestFoundForkIsProvenByAnotherPairOnALongWay(t *testing.T) {
 		t.Fatalf("evidence %q", evidence)
 	}
 }
+
+// The evidence on disk names the pair that proved the fork, with a certificate of each, and not
+// the block of the alarm whose header nobody has.
+func TestEvidenceOnDiskNamesTheOtherPair(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.start()
+	defer func() { m.stop(false) }()
+	m.store(m.k)
+	marker, k, missing := m.chain[4].Hash(), m.k.Hash(), types.Hash{0xEE}
+	m.e.mu.Lock()
+	e, f := m.e, &m.e.ch.fork
+	e.noteViews(&m.kQC)
+	e.keepCommit(&m.kQC)
+	e.ch.waiting.add(waitingCommit{hash: k, view: 26, walk: newLineWalk(k)})
+	e.ch.forked, f.a, f.b, f.missing = missing, marker, missing, missing
+	for range 3 {
+		e.proveFork()
+	}
+	m.e.mu.Unlock()
+	m.wait("the evidence", func() bool { return m.s.SafetyHalted() && len(m.evidence()) != 0 && m.haltFile() != "" })
+	m.haltedBy(k, marker)
+	certs, text, err := decodeForkEvidence(m.evidence())
+	if err != nil || len(certs) != 2 || strings.Contains(text, missing.Hex()) {
+		t.Fatalf("%d certificates, %v, evidence %q", len(certs), err, text)
+	}
+}
