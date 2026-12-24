@@ -187,14 +187,14 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
 	}
 	md := verification.Metadata
-	if err := checkNextSlot(m, verification); err != nil {
-		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
-	}
 	if md.BlockNumber != pivot || md.BlockHash != qmdb.Hash(pivotHash) {
 		return nil, fmt.Errorf("%s is labelled block %d %x, the pivot is %d %x", FileQMDB, md.BlockNumber, md.BlockHash, pivot, pivotHash)
 	}
 	if tree.Root() != qmdb.Hash(root) {
 		return nil, fmt.Errorf("%s rebuilds to root %x, header(%d).Root is %x (state after block %d)", FileQMDB, tree.Root(), pivot+1, root, pivot)
+	}
+	if err := checkNextSlot(m, verification); err != nil {
+		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
 	}
 
 	// Replace the genesis state.
