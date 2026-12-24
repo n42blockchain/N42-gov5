@@ -256,9 +256,8 @@ type BlockChain struct {
 	minerTree        bool                         // minerRC exists, so branch switches are queued for it (guarded by minerUndoMu)
 	minerLoaded      minerHead                    // the applied head minerRC was last loaded at (guarded by minerRCMu)
 	minerLoadedSlot  uint64                       // minerRC's append cursor at minerLoaded (guarded by minerRCMu)
-	minerRebuiltAt   types.Hash                   // the applied head of minerRC's last load if that rebuilt the index, else zero (guarded by minerRCMu)
-	minerRefusedOn   atomic.Pointer[types.Hash]   // the parent of an own block refused for its root, until the next build has seen it
-	minerRebuildVain atomic.Bool                  // an own block was refused right after a rebuild; cleared when one is written
+	minerIndexBad    atomic.Bool                  // an own block was refused for its root and no build has seen it yet
+	minerRebuiltFor  atomic.Pointer[time.Time]    // end of the last index rebuild, from the first one for a refused own block on; nil once an own block is written
 	// Lock order: bc.lock or minerRCMu first, then minerUndoMu, which is held
 	// only to touch the fields it guards, never while taking another lock.
 	// minerRCMu is held for a whole reload, seconds in the worst case, so it is

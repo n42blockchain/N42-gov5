@@ -237,56 +237,118 @@ func (c *builderChain) write(addr types.Address, nonce uint64) (rebuilt bool, er
 	return rebuilt, c.bc.WriteBlockWithState(blk, nil, ibs, nil)
 }
 
-// TestRefusedOwnBlockAfterARebuild: the live tree is wrong, not the builder's.
-// The first refused block costs one full rebuild. The next one was built right
-// after it, so the rebuild did not help and none follows, on later heads
-// neither. Once an own block is written, a refused block has its rebuild again.
-func TestRefusedOwnBlockAfterARebuild(t *testing.T) {
-	const n = 10
-	c := newBuilderChain(t, n, 8)
-	swap := func(tree *qmdb.Tree, a, b types.Address) {
-		c.view(func(tx kv.Tx) {
-			wrong := qmdb.NewMapIndex()
-			c.reference(tx).IndexRange(func(k qmdb.Hash, slot uint64) bool { wrong.Put(k, slot); return true })
-			if a != b {
-				slot, ok := wrong.Get(qmdb.Hash(commitment.AccountKeyHash(b)))
-				if !ok {
-					t.Fatal("no such account")
-				}
-				wrong.Put(qmdb.Hash(commitment.AccountKeyHash(a)), slot)
-			}
-			tree.SetIndex(wrong)
-		})
+// swapEntry gives tree the index of the store, with a's entry at b's slot.
+func (c *builderChain) swapEntry(tree *qmdb.Tree, a, b types.Address) {
+	c.t.Helper()
+	c.view(func(tx kv.Tx) {
+		index := qmdb.NewMapIndex()
+		c.reference(tx).IndexRange(func(k qmdb.Hash, slot uint64) bool { index.Put(k, slot); return true })
+		slot, ok := index.Get(qmdb.Hash(commitment.AccountKeyHash(b)))
+		if !ok {
+			c.t.Fatal("no such account")
+		}
+		index.Put(qmdb.Hash(commitment.AccountKeyHash(a)), slot)
+		tree.SetIndex(index)
+	})
+}
+
+// writes is write with the expected outcome.
+func (c *builderChain) writes(name string, addr types.Address, nonce uint64, wantRebuilt, wantRefused bool) {
+	c.t.Helper()
+	rebuilt, err := c.write(addr, nonce)
+	if refused := err != nil && strings.Contains(err.Error(), "does not reproduce sealed root"); refused != wantRefused || (!refused && err != nil) {
+		c.t.Fatalf("%s: %v", name, err)
 	}
-	parent, err := c.apply(n+1, c.hashAt(n), 0, 200, 99) // every key is live
+	if rebuilt != wantRebuilt {
+		c.t.Fatalf("%s: index rebuilt %v, want %v", name, rebuilt, wantRebuilt)
+	}
+}
+
+// TestRefusedOwnBlockAfterARebuild: the live tree is wrong, not the builder's.
+// The first refused block costs one full rebuild, the following ones none, on
+// later heads neither. Once an own block is written, a refused block has its
+// rebuild again.
+func TestRefusedOwnBlockAfterARebuild(t *testing.T) {
+	c := newBuilderChain(t, 10, 8)
+	parent, err := c.apply(11, c.hashAt(10), 0, 200, 99) // every key is live
 	if err != nil {
 		t.Fatal(err)
 	}
 	bad, other, good := histAddr(1), histAddr(2), histAddr(3)
-	swap(c.rc.Tree(), bad, other)
-	step := func(name string, addr types.Address, nonce uint64, wantRebuilt, wantRefused bool) {
-		t.Helper()
-		rebuilt, err := c.write(addr, nonce)
-		if refused := err != nil && strings.Contains(err.Error(), "does not reproduce sealed root"); refused != wantRefused || (!refused && err != nil) {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if rebuilt != wantRebuilt {
-			t.Fatalf("%s: index rebuilt %v, want %v", name, rebuilt, wantRebuilt)
-		}
-	}
-	step("first refused block", bad, 500, false, true)
-	step("after one refusal", bad, 501, true, true)
-	step("after the rebuild", bad, 502, false, true)
-	step("and once more", bad, 503, false, true)
-	if _, err := c.apply(n+2, parent, 50, 5, 100); err != nil {
+	c.swapEntry(c.rc.Tree(), bad, other)
+	c.writes("first refused block", bad, 500, false, true)
+	c.writes("after one refusal", bad, 501, true, true)
+	c.writes("after the rebuild", bad, 502, false, true)
+	c.writes("and once more", bad, 503, false, true)
+	if _, err := c.apply(12, parent, 50, 5, 100); err != nil {
 		t.Fatal(err)
 	}
-	step("on the next head", bad, 504, false, true)
-	step("on the next head again", bad, 505, false, true)
+	c.writes("on the next head", bad, 504, false, true)
+	c.writes("on the next head again", bad, 505, false, true)
 
-	step("another account", good, 600, false, false)
-	swap(c.rc.Tree(), bad, bad) // the live tree is right again
-	swap(c.bc.minerRC.Tree(), bad, other)
-	step("a wrong builder index", bad, 700, false, true)
-	step("rebuilt", bad, 701, true, false)
+	c.writes("another account", good, 600, false, false)
+	c.swapEntry(c.rc.Tree(), bad, bad) // the live tree is right again
+	c.swapEntry(c.bc.minerRC.Tree(), bad, other)
+	c.writes("a wrong builder index", bad, 700, false, true)
+	c.writes("rebuilt", bad, 701, true, false)
+}
+
+// TestRefusedOwnBlockWhenTheRebuildTakesTooLong: the live tree is wrong, and
+// each rebuild outlasts its view. Its block is not written, the head moves on,
+// and the next own block comes from an incremental load. One rebuild in all.
+func TestRefusedOwnBlockWhenTheRebuildTakesTooLong(t *testing.T) {
+	c := newBuilderChain(t, 10, 8)
+	head, err := c.apply(11, c.hashAt(10), 0, 200, 99) // every key is live
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := histAddr(1)
+	c.swapEntry(c.rc.Tree(), bad, histAddr(2))
+	rebuilds := 0
+	for i := range uint64(6) {
+		c.writes("refused block", bad, 500+i, false, true)
+		c.view(func(tx kv.Tx) {
+			if err := c.build(tx); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if c.bc.minerRC.IndexRebuilt() {
+			rebuilds++
+		}
+		if head, err = c.apply(12+i, head, 50, 5, 1000+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rebuilds != 1 {
+		t.Fatalf("%d full rebuilds for 6 refused blocks, want 1", rebuilds)
+	}
+}
+
+// TestRefusedOwnBlocksHaveARebuildAfterAPause: a rebuild did not help because the
+// live tree was wrong. That tree is right again, but now the builder's index is
+// wrong on a key that every own block writes. The next rebuild comes after the
+// pause, and own blocks are written again.
+func TestRefusedOwnBlocksHaveARebuildAfterAPause(t *testing.T) {
+	c := newBuilderChain(t, 10, 8)
+	if _, err := c.apply(11, c.hashAt(10), 0, 200, 99); err != nil { // every key is live
+		t.Fatal(err)
+	}
+	bad, other := histAddr(1), histAddr(2)
+	c.swapEntry(c.rc.Tree(), bad, other)
+	c.writes("first refused block", bad, 500, false, true)
+	c.writes("after one refusal", bad, 501, true, true)
+	c.swapEntry(c.rc.Tree(), bad, bad)
+	if err := c.bc.minerRC.PeelAll(); err != nil { // else the next build's peel mends the entry
+		t.Fatal(err)
+	}
+	c.swapEntry(c.bc.minerRC.Tree(), bad, other)
+	for i := range uint64(4) {
+		c.writes("within the pause", bad, 600+i, false, true)
+	}
+	past := c.bc.minerRebuiltFor.Load().Add(-minerRebuildPause)
+	c.bc.minerRebuiltFor.Store(&past)
+	c.writes("after the pause", bad, 700, true, false)
+	if c.bc.minerRebuiltFor.Load() != nil {
+		t.Fatal("a written own block did not end the pause")
+	}
 }
