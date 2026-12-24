@@ -90,7 +90,7 @@ func (s *Service) NotifyCommittedHeader(header block.IHeader) {
 }
 
 // takeHeaderLink takes the header of a block at or below the marker that the walk
-// asked for: the one at the gap, at its height, or a verified commit. The
+// asked for: the one at a gap, at its height, or a verified commit. The
 // hash is computed here, so whoever sent the header chose neither height nor parent.
 func (e *ConsensusEngine) takeHeaderLink(hdr *block.Header) { e.takeHeader(hdr, false) }
 
@@ -108,6 +108,9 @@ func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Has
 		return h, false
 	}
 	atGap := h == e.ch.gap && num == e.ch.gapNum
+	if late, lateNum := e.lateGap(); h == late && num == lateNum {
+		atGap = true
+	}
 	l := &e.ch.links
 	_, waits := e.ch.waiting.index[h]
 	_, asked := l.asked[h]

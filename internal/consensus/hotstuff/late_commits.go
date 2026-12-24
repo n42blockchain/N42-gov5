@@ -185,10 +185,7 @@ func (e *ConsensusEngine) lookAtLate() {
 		}
 		n, parent, ok := e.boundHeader(p.at)
 		if !ok || n != p.num {
-			p.stopped = true
-			if !ok && unknown && e.ch.gap == (types.Hash{}) {
-				e.ch.gap, e.ch.gapNum = p.at, p.num // it is fetched, and the way goes on
-			}
+			p.stopped = true // lateGap: it is fetched, and the way goes on
 			if p.said != p.at && !unknown {
 				p.said = p.at
 				log.Warn("hotstuff: a verified commit of an earlier view than the committed head's has no header here, and the headers of the own chain do not reach it; it is kept and holds no vote",
@@ -219,6 +216,20 @@ func (e *ConsensusEngine) lookAtLate() {
 	if len(open) == 0 {
 		*p = latePass{said: p.said}
 	}
+}
+
+// lateGap is the block whose header the pass waits for while the view of the marker is not
+// known, zero if there is none. It is asked for in each round, also while another walk waits
+// at a gap of its own. Caller must hold e.mu.
+func (e *ConsensusEngine) lateGap() (h types.Hash, num uint64) {
+	p := &e.ch.waiting.latePass
+	if !p.stopped || p.at == (types.Hash{}) || e.ch.forked != (types.Hash{}) || e.markerCommitView() != 0 {
+		return types.Hash{}, 0
+	}
+	if _, _, here := e.boundHeader(p.at); here {
+		return types.Hash{}, 0
+	}
+	return p.at, p.num
 }
 
 // headerCommit is the certificate in the stored header of h, nil if there is none. It is not

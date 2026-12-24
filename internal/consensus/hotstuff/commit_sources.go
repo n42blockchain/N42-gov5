@@ -272,6 +272,9 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 			need = e.askForHeader(need, e.ch.gap, e.ch.gapNum)
 		}
 	}
+	if h, num := e.lateGap(); h != (types.Hash{}) && !slices.Contains(need, h) {
+		need = e.askForHeader(need, h, num)
+	}
 	return s.waitsForCommit || s.unproven || s.noBase != "", need, nil
 }
 

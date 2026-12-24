@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -228,4 +229,34 @@ func TestCommitsOfEarlierViewsAreBounded(t *testing.T) {
 	if !asked[holds[0]] || len(asked) != 3 {
 		t.Fatalf("asked for %v", asked) // the one that holds votes every second time, two others between
 	}
+}
+
+// The view of the marker is not known and the way down to the commit that holds the votes ends
+// at a missing header, while another walk waits at a gap of its own. The header is asked for in
+// each round, its link is taken, and the way goes on.
+func TestHeaderOfTheLateWayIsAskedForBesideAnotherGap(t *testing.T) {
+	r, _ := lateRig(t, 2)
+	r.forgetMarker()
+	hdr := ffHeader(t, 19, wcBlock(0xA0, 18), 190, nil)
+	gap, k, next, other := hdr.Hash(), wcBlock(0xA0, 18), wcBlock(0xA0, 41), types.Hash{0xDD}
+	r.header(wcBlock(0xA0, 20), 20, gap)
+	r.dropHeader(k)
+	e := r.a.e
+	r.commit(k, 200)
+	e.compareLateCommits()
+	for range 3 {
+		e.mu.Lock()
+		e.ch.gap, e.ch.gapNum = other, 7
+		e.mu.Unlock()
+		if need := r.needs(); !slices.Contains(need, gap) || !slices.Contains(need, other) {
+			t.Fatalf("asked for %x", need)
+		}
+		e.compareLateCommits()
+	}
+	if v := chVerdict(e, next); v != headWait {
+		t.Fatalf("verdict %v", v)
+	}
+	e.takeHeaderLink(hdr)
+	e.compareLateCommits()
+	r.want("the link came", next, headAllow, 0, types.Hash{})
 }
