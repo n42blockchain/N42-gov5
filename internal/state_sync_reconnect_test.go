@@ -5,7 +5,11 @@ package internal_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"path/filepath"
+	"slices"
+	"strings"
 	gosync "sync"
 	"testing"
 	"time"
@@ -18,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/p2p"
@@ -25,6 +30,7 @@ import (
 	n42sync "github.com/n42blockchain/N42/internal/sync"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	v11 "github.com/n42blockchain/N42/internal/sync/v11"
+	"github.com/n42blockchain/N42/params"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
@@ -220,5 +226,75 @@ func TestStateSyncJoinConnectsAgain(t *testing.T) {
 	}
 	if _, _, err := n42sync.DialStateSyncPeers(context.Background(), genesis, []string{"/ip4/127.0.0.1/tcp/1/p2p/" + h.ID().String()}); err == nil {
 		t.Error("no peer is reachable, and yet no error")
+	}
+}
+
+// The same against a full node, with its own handshake and its own snapshot. The
+// second connection of a known peer needs a new status, or the node cuts it. It
+// looks after 500 ms, so on a loaded machine it may do so all the same, and the join
+// connects once more.
+func TestStateSyncJoinConnectsAgainToANode(t *testing.T) {
+	f := internal.NewSnapshotJoinForTest(t)
+	n42sync.ConfigureProfile1(f.Config)
+	t.Cleanup(func() { n42sync.ConfigureProfile1(&params.ChainConfig{}) })
+	head := f.Pivot + 1
+	bc := f.Joiner(t, head)
+	genesis := bc.GenesisBlock().Hash()
+	_, node := startSyncForTest(t, bc, genesis, n42sync.WithStateServing())
+	id := node.Host().ID()
+	listen, err := node.Host().Network().InterfaceListenAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Host().Addrs() may begin with an address from outside.
+	i := slices.IndexFunc(listen, func(a ma.Multiaddr) bool { return strings.HasPrefix(a.String(), "/ip4/127.0.0.1/tcp/") })
+	if i < 0 {
+		t.Fatalf("no loopback address among %v", listen)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	h, peers, err := n42sync.DialStateSyncPeers(ctx, genesis, []string{listen[i].String() + "/p2p/" + id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// The first status lets the node build a snapshot of its head. It can serve it
+	// when the next block is committed.
+	if st, err := peers[0].Status(ctx); err != nil || st.PivotHi != 0 {
+		t.Fatalf("pivot %d before the next block, %v", st.PivotHi, err)
+	}
+	time.Sleep(time.Second)
+	for n := head + 1; n <= uint64(len(f.Blocks)); n++ {
+		f.Advance(t, bc, n)
+	}
+
+	twigs := 0
+	var cut time.Time
+	open := peers[0].Open
+	peers[0].Open = func(ctx context.Context, proto string, req []byte) (io.ReadCloser, error) {
+		if proto == syncwire.ProtocolQMDBTwigs {
+			if twigs++; twigs == 2 { // the first request is for the last twig
+				cut = time.Now()
+				_ = node.Host().Network().ClosePeer(h.ID())
+				for len(h.Network().ConnsToPeer(id)) > 0 && ctx.Err() == nil {
+					time.Sleep(time.Millisecond)
+				}
+				return nil, errors.New("the node closed the connection")
+			}
+		}
+		return open(ctx, proto, req)
+	}
+	m, err := v11.FetchBundle(ctx, peers, v11.JoinOptions{Config: f.Config, Genesis: genesis, Dir: filepath.Join(t.TempDir(), "fetched"),
+		StatusWait: 30 * time.Second, Pause: 200 * time.Millisecond, RequestTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PivotNumber != head || twigs < 3 {
+		t.Errorf("pivot %d, want %d; %d requests for twigs", m.PivotNumber, head, twigs)
+	}
+	if at, err := node.Peers().ChainStateLastUpdated(h.ID()); err != nil || !at.After(cut) {
+		t.Errorf("the node has no new status since it closed the connection: last %s, closed %s, %v", at, cut, err)
 	}
 }

@@ -39,12 +39,18 @@ func (s *SnapshotJoinForTest) Joiner(t *testing.T, top uint64) *BlockChain {
 	}
 	node := startP1Node(t, db, s.f.genesis, s.f.cfg, s.f.b.hs)
 	for n := s.Pivot + 1; n <= top; n++ {
-		node.insert(t, s.Blocks[n-1])
-		if err := node.bc.CommitToCanonical(s.Blocks[n-2].Hash()); err != nil {
-			t.Fatalf("commit block %d: %v", n-1, err)
-		}
+		s.Advance(t, node.bc, n)
 	}
 	return node.bc
+}
+
+// Advance brings bc from block n-1 to block n and commits block n-1.
+func (s *SnapshotJoinForTest) Advance(t *testing.T, bc *BlockChain, n uint64) {
+	t.Helper()
+	(&p1Node{db: bc.ChainDB, bc: bc}).insert(t, s.Blocks[n-1])
+	if err := bc.CommitToCanonical(s.Blocks[n-2].Hash()); err != nil {
+		t.Fatalf("commit block %d: %v", n-1, err)
+	}
 }
 
 // DropPivotBody leaves bc with only the header of the bundle's block, as the

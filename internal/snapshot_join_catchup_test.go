@@ -19,7 +19,7 @@ import (
 )
 
 // startSyncForTest runs the block sync service of bc on a loopback host.
-func startSyncForTest(t *testing.T, bc *internal.BlockChain, genesis types.Hash) (*n42sync.Service, *p2p.Service) {
+func startSyncForTest(t *testing.T, bc *internal.BlockChain, genesis types.Hash, opts ...n42sync.Option) (*n42sync.Service, *p2p.Service) {
 	t.Helper()
 	dir := t.TempDir()
 	net, err := p2p.NewService(context.Background(), genesis,
@@ -27,7 +27,7 @@ func startSyncForTest(t *testing.T, bc *internal.BlockChain, genesis types.Hash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := n42sync.NewService(context.Background(), n42sync.WithP2P(net), n42sync.WithChainService(bc))
+	svc, err := n42sync.NewService(context.Background(), append(opts, n42sync.WithP2P(net), n42sync.WithChainService(bc))...)
 	if err != nil {
 		t.Fatal(err)
 	}
