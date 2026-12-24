@@ -5,6 +5,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 )
@@ -111,6 +113,73 @@ func TestBuilderWithAnOldSnapshotMissesAnUnwind(t *testing.T) {
 			t.Fatal("the builder kept the reverted blocks in its index")
 		}
 	})
+}
+
+// unreadableMarker fails the reads of the applied marker from the first-th on.
+type unreadableMarker struct {
+	kv.Tx
+	first, reads int
+}
+
+func (m *unreadableMarker) GetOne(table string, key []byte) ([]byte, error) {
+	if table == modules.DatabaseInfo {
+		if m.reads++; m.reads >= m.first {
+			return nil, errors.New("test: marker unreadable")
+		}
+	}
+	return m.Tx.GetOne(table, key)
+}
+
+// TestBuilderWithAnUnreadableMarker: a build that cannot read which block its
+// tree was loaded at does not leave a trusted index. The next build, on a store
+// where a sibling took that block's place, has an exact one.
+func TestBuilderWithAnUnreadableMarker(t *testing.T) {
+	for first := 1; ; first++ {
+		c := newBuilderChain(t, 8, 8)
+		parent, err := c.apply(9, c.hashAt(8), 0, 200, 99) // every key is live
+		if err != nil {
+			t.Fatal(err)
+		}
+		h10, err := c.apply(10, parent, 0, 20, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, err := c.db.BeginRo(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer old.Rollback()
+		if err := c.build(old); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.bc.unwindForReimport(10, parent, true); err != nil {
+			t.Fatal(err)
+		}
+		marker := &unreadableMarker{Tx: old, first: first}
+		if _, err := c.bc.NewMinerRootComputer(marker, rawdb.ReadHeader(old, h10, 10).Root); err != nil {
+			t.Fatal(err)
+		}
+		if marker.reads < first {
+			if first == 1 {
+				t.Fatal("the marker was not read")
+			}
+			return // every read has failed once
+		}
+		if h10, err = c.apply(10, parent, 40, 20, 200); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = c.apply(11, h10, 80, 5, 201); err != nil {
+			t.Fatal(err)
+		}
+		c.view(func(tx kv.Tx) {
+			if err := c.build(tx); err != nil {
+				t.Fatal(err)
+			}
+			if !c.indexExact(tx) {
+				t.Errorf("read %d failed: the index differs from an independent one", first)
+			}
+		})
+	}
 }
 
 // TestBuilderDropsRecordsOfAnotherBranch: a record of a block the builder's

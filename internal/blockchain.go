@@ -670,7 +670,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 		log.Warn("miner QMDB speculative reload failed; build abandoned", "err", err)
 		return nil, err
 	}
-	bc.minerLoaded, bc.minerLoadedSlot = readMinerHead(tx), rc.NextSlot()
+	bc.noteMinerLoaded(rc, tx)
 	// The reload lands on the APPLIED head. A chained build whose parent is
 	// an own unwritten block reaches here only when the tree lost that
 	// block's pending build -- a branch-switch rewind peeled it (round
@@ -701,12 +701,26 @@ type minerHead struct {
 	hash   types.Hash
 }
 
-func readMinerHead(tx kv.Getter) minerHead {
+// readMinerHead returns "none" only if the store has no applied marker, or with
+// an error.
+func readMinerHead(tx kv.Getter) (minerHead, error) {
 	number, hash, ok, err := rawdb.ReadQMDBApplied(tx)
 	if err != nil || !ok {
-		return minerHead{}
+		return minerHead{}, err
 	}
-	return minerHead{number: number, hash: hash}
+	return minerHead{number: number, hash: hash}, nil
+}
+
+// noteMinerLoaded remembers the applied head the builder's tree has just been
+// loaded at. If it cannot be read, the next build rebuilds the index: the
+// lineage check has nothing to go by. Caller holds minerRCMu.
+func (bc *BlockChain) noteMinerLoaded(rc *commitment.QMDBRootComputer, tx kv.Getter) {
+	head, err := readMinerHead(tx)
+	if err != nil {
+		log.Warn("miner speculative tree: applied marker unreadable; next build rebuilds the index", "err", err)
+		rc.VoidIndexTrust()
+	}
+	bc.minerLoaded, bc.minerLoadedSlot = head, rc.NextSlot()
 }
 
 // maxMinerLineageWalk bounds the header walk of checkMinerLineage. A tree that
@@ -725,7 +739,7 @@ func (bc *BlockChain) checkMinerLineage(rc *commitment.QMDBRootComputer, tx kv.G
 	if loaded == (minerHead{}) {
 		return // first load, or loaded before any block was applied
 	}
-	cur := readMinerHead(tx)
+	cur, err := readMinerHead(tx) // an error leaves no head, which voids the index below
 	for steps := 0; cur.number > loaded.number && steps < maxMinerLineageWalk; steps++ {
 		hdr := rawdb.ReadHeader(tx, cur.hash, cur.number)
 		if hdr == nil {
@@ -735,7 +749,7 @@ func (bc *BlockChain) checkMinerLineage(rc *commitment.QMDBRootComputer, tx kv.G
 	}
 	if cur != loaded {
 		log.Warn("miner speculative tree: its last block is not on the applied chain; rebuilding the index",
-			"number", loaded.number, "hash", loaded.hash.Hex()[:12])
+			"number", loaded.number, "hash", loaded.hash.Hex()[:12], "err", err)
 		rc.VoidIndexTrust()
 	}
 }
@@ -843,7 +857,7 @@ func (bc *BlockChain) PrewarmMinerRootComputer(tx kv.Tx) bool {
 		log.Warn("miner QMDB speculative pre-warm reload failed", "err", err)
 		ok = false
 	}
-	bc.minerLoaded, bc.minerLoadedSlot = readMinerHead(tx), rc.NextSlot()
+	bc.noteMinerLoaded(rc, tx)
 	rc.SetCold(nil) // detach before the pre-warm tx dies — under the lock
 	return ok
 }
