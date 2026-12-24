@@ -226,8 +226,8 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 			if err := s.call(func(c context.Context) (err error) { chunks, _, err = p.Twigs(c, req); return }); err != nil {
 				return err
 			}
-			if len(chunks) == 0 {
-				return refused("no twig from %d", next)
+			if len(chunks) == 0 { // an END alone says nothing wrong
+				return fmt.Errorf("no twig from %d", next)
 			}
 			got := make([]syncwire.ServedTwig, 0, len(chunks))
 			for _, c := range chunks {

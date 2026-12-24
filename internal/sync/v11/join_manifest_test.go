@@ -185,3 +185,26 @@ func TestFurtherRoundsOverTheSources(t *testing.T) {
 		t.Errorf("after the end of the context: %v", err)
 	}
 }
+
+// An answer without a chunk is a transfer that failed, not a refused one, whether
+// the stream ends or an END comes alone.
+func TestAnswerWithoutATwigIsAFailedTransfer(t *testing.T) {
+	if _, _, err := ReadTwigs(bytes.NewReader(nil), syncwire.TwigsRequest{TwigCount: 1}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("an empty stream: %v", err)
+	}
+	snap := testSnapshot(t, 9, false)
+	roots := []syncwire.TwigRoots{snap.Twigs[0].Roots}
+	end := syncwire.AppendChunk(nil, syncwire.CodeEnd, nil, syncwire.TwigsEnd{Reason: syncwire.ReasonByteBudget}.Encode())
+	for name, reply := range map[string][]byte{"nothing": nil, "only END": end} {
+		empty := &Peer{Name: name, Open: func(context.Context, string, []byte) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(reply)), nil
+		}}
+		if _, err := testSources(empty).twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 1}); err == nil || errors.Is(err, ErrJoinRefused) || errors.Is(err, ErrTwigsFault) {
+			t.Errorf("%s: %v", name, err)
+		}
+		src := testSources(empty, snapPeer("next", snap))
+		if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 1}); err != nil || len(twigs) != 1 || src.peers[1] != empty {
+			t.Errorf("%s, then the next source: %d twigs, %v", name, len(twigs), err)
+		}
+	}
+}

@@ -109,16 +109,24 @@ func (p *Peer) Twigs(ctx context.Context, req syncwire.TwigsRequest) (chunks []s
 	return chunks, end, err
 }
 
+// noEOF: an answer that ends before its first chunk is a transfer that failed.
+func noEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 // ReadTwigs reads one qmdb_twigs/1 reply.
 func ReadTwigs(r io.Reader, req syncwire.TwigsRequest) ([]syncwire.TwigChunk, *syncwire.TwigsEnd, error) {
 	var chunks []syncwire.TwigChunk
 	for {
 		c, err := syncwire.ReadChunk(r, false, syncwire.MaxTwigChunkPayload)
 		if err != nil {
-			if len(chunks) > 0 || errors.Is(err, io.EOF) {
+			if len(chunks) > 0 {
 				return chunks, nil, nil
 			}
-			return nil, nil, err
+			return nil, nil, noEOF(err)
 		}
 		switch c.Code {
 		case syncwire.CodeSuccess:
