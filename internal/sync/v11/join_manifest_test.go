@@ -89,3 +89,34 @@ func TestManifestFromAnotherGiver(t *testing.T) {
 		}
 	}
 }
+
+// An answer with one wrong twig is refused as a whole: the next giver sends the
+// same twigs again, and none is there twice.
+func TestTwigsOfARefusedAnswerAreNotKept(t *testing.T) {
+	right := testSnapshot(t, 5*syncwire.TwigSize+9, false)
+	wrong := *right
+	wrong.Twigs = slices.Clone(right.Twigs)
+	for _, id := range []int{1, 5} { // the second twig of an answer of three, and the third
+		recs := slices.Clone(right.Twigs[id].Records)
+		recs[0] = syncwire.Record{Kind: syncwire.KindDead, LeafHash: syncwire.Hash{1}}
+		wrong.Twigs[id].Records = recs
+	}
+	roots := make([]syncwire.TwigRoots, len(right.Twigs))
+	for i := range roots {
+		roots[i] = right.Twigs[i].Roots
+	}
+	src := &sources{peers: []*Peer{snapPeer("first", &wrong), snapPeer("second", right)}, log: log.New()}
+	call := func(f func(context.Context) error) error { return f(context.Background()) }
+	twigs, err := src.twigs(call, right.PivotHash, right.NextSlot, roots, JoinOptions{TwigBatch: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(twigs) != len(roots) {
+		t.Fatalf("%d twigs of %d", len(twigs), len(roots))
+	}
+	for i, tw := range twigs {
+		if tw.ID != uint64(i) {
+			t.Errorf("twig %d at position %d", tw.ID, i)
+		}
+	}
+}

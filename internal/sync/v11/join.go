@@ -146,6 +146,42 @@ func manifestFrom(p *Peer, call func(func(context.Context) error) error, pivot u
 	return nextSlot, roots, nil
 }
 
+// twigs fetches every twig. The twigs of an answer are taken over only when all
+// of them are verified.
+func (s *sources) twigs(call func(func(context.Context) error) error, pivotHash types.Hash, nextSlot uint64, roots []syncwire.TwigRoots, opts JoinOptions) ([]syncwire.ServedTwig, error) {
+	twigCount := uint64(len(roots))
+	twigs := make([]syncwire.ServedTwig, 0, twigCount)
+	for uint64(len(twigs)) < twigCount {
+		next := uint64(len(twigs))
+		count := min(uint64(opts.TwigBatch), twigCount-next)
+		if err := s.try("twigs", func(p *Peer) error {
+			var chunks []syncwire.TwigChunk
+			req := syncwire.TwigsRequest{PivotHash: pivotHash, FirstTwig: next, TwigCount: uint32(count), FromSlot: next * syncwire.TwigSize, MaxBytes: opts.TwigBytes}
+			if err := call(func(c context.Context) (err error) { chunks, _, err = p.Twigs(c, req); return }); err != nil {
+				return err
+			}
+			if len(chunks) == 0 {
+				return refused("no twig from %d", next)
+			}
+			got := make([]syncwire.ServedTwig, 0, len(chunks))
+			for _, c := range chunks {
+				if err := syncwire.VerifyTwig(c, roots[c.TwigID], nextSlot); err != nil {
+					return refused("twig %d: %v", c.TwigID, err)
+				}
+				got = append(got, syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
+			}
+			twigs = append(twigs, got...)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if len(twigs)%4096 < int(opts.TwigBatch) {
+			s.log.Info("state sync: twigs", "fetched", len(twigs), "of", twigCount)
+		}
+	}
+	return twigs, nil
+}
+
 // FetchBundle downloads the state of a committed pivot from peers and writes
 // it to opts.Dir as a profile-1 snapshot bundle (snapshotjoin layout), which
 // snapshotjoin.Import then verifies and installs. Every piece is verified as
@@ -316,38 +352,11 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if err != nil {
 		return nil, err
 	}
-	twigCount := uint64(len(roots))
 
 	// 5. The twigs, each verified against its proven roots.
-	twigs := make([]syncwire.ServedTwig, 0, twigCount)
-	for uint64(len(twigs)) < twigCount {
-		next := uint64(len(twigs))
-		count := uint64(opts.TwigBatch)
-		if count > twigCount-next {
-			count = twigCount - next
-		}
-		if err := src.try("twigs", func(p *Peer) error {
-			var chunks []syncwire.TwigChunk
-			req := syncwire.TwigsRequest{PivotHash: pivotHash, FirstTwig: next, TwigCount: uint32(count), FromSlot: next * syncwire.TwigSize, MaxBytes: opts.TwigBytes}
-			if err := call(func(c context.Context) (err error) { chunks, _, err = p.Twigs(c, req); return }); err != nil {
-				return err
-			}
-			if len(chunks) == 0 {
-				return refused("no twig from %d", next)
-			}
-			for _, c := range chunks {
-				if err := syncwire.VerifyTwig(c, roots[c.TwigID], nextSlot); err != nil {
-					return refused("twig %d: %v", c.TwigID, err)
-				}
-				twigs = append(twigs, syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if len(twigs)%4096 < int(opts.TwigBatch) {
-			lg.Info("state sync: twigs", "fetched", len(twigs), "of", twigCount)
-		}
+	twigs, err := src.twigs(call, pivotHash, nextSlot, roots, opts)
+	if err != nil {
+		return nil, err
 	}
 	qmdbBin, err := syncwire.AssemblePortable(syncwire.PortableHeader{
 		ChainID: id.ChainID, GenesisHash: opts.Genesis, BlockNumber: pivot, BlockHash: pivotHash, Root: root, NextSlot: nextSlot,
@@ -409,7 +418,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if err := writeManifest(opts.Dir, m); err != nil {
 		return nil, err
 	}
-	lg.Info("state sync: bundle fetched", "pivot", pivot, "root", root, "twigs", twigCount, "accounts", len(rows),
+	lg.Info("state sync: bundle fetched", "pivot", pivot, "root", root, "twigs", len(twigs), "accounts", len(rows),
 		"storageSlots", slots, "codes", len(codes), "elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
 }
