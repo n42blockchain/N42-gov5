@@ -1780,7 +1780,8 @@ an import-path check of the own block is the possible fix.
 executed notice, so this member stays silent on it for as long as the leader
 re-proposes it, not for one view only as the comment at `p1Round1Executed`
 says. A stall at one height with several restarted members can last until
-another leader proposes a new block. Liveness only.
+another leader proposes a new block, or the same leader does: it drops a kept
+block 60 s after its slot start (`HotStuff.ReproposalExpired`). Liveness only.
 
 ## A restored undecided commit: three narrow gaps (2026-12-22)
 

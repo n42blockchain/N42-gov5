@@ -181,8 +181,8 @@ func newClockNet(t *testing.T) *clockNet {
 	return x
 }
 
-// block is member 0's block of view v on genesis.
-func (x *clockNet) block(v uint64) *block.Block {
+// block is member 0's block of view v on genesis, slots slots after the first.
+func (x *clockNet) block(v uint64, slots ...uint64) *block.Block {
 	x.t.Helper()
 	extra, err := hotstuff.BuildHeaderExtra(v, nil)
 	if err != nil {
@@ -197,6 +197,9 @@ func (x *clockNet) block(v uint64) *block.Block {
 		Difficulty: uint256.NewInt(0), Number: uint256.NewInt(1), GasLimit: p.GasLimit, Time: p.Time + 100*clockSlot,
 		Extra: extra, BaseFee: baseFee, WithdrawalsHash: &rewards, BlobGasUsed: &zero, ExcessBlobGas: &zero,
 		ParentBeaconRoot: new(types.Hash), RequestsHash: &requests, SlotNumber: &slot, MobileRegistryRoot: new(types.Hash),
+	}
+	for _, n := range slots {
+		h.Time += n * clockSlot
 	}
 	digest := x.hs.SealHash(h)
 	copy(h.Extra[len(h.Extra)-96:], x.com.keys[0].Sign(digest[:]).Marshal())
@@ -349,6 +352,33 @@ func TestProfile1TooEarlyBlockIsVotedWhenDue(t *testing.T) {
 	}
 	if n := x.c.checks(); n != 2 {
 		t.Fatalf("%d checks, want 2", n)
+	}
+}
+
+// A member that executed the leader's first block on a parent and voted for it
+// votes minutes later for the leader's new block on the same parent, by
+// whatever road that one comes.
+func TestProfile1NewSiblingOfAVotedBlockIsVoted(t *testing.T) {
+	for _, road := range []string{"push", "gossip", "fetch"} {
+		t.Run(road, func(t *testing.T) {
+			x := newClockNet(t)
+			first := x.block(1)
+			x.c.setClock(time.Unix(int64(first.Time()), 0))
+			x.propose(1, first)
+			x.pushStream(first)
+			if v := x.votes(time.Second, true); len(v) != 1 || v[0].BlockHash != first.Hash() {
+				t.Fatalf("votes %+v for the first block", v)
+			}
+			view := x.turn()
+			second := x.block(view, 40)
+			x.c.setClock(time.Unix(int64(second.Time()), 0))
+			x.unwind(first) // what the import of the second one does
+			x.propose(view, second)
+			x.arrive(road, second)
+			if v := x.votes(time.Second, true); len(v) != 1 || v[0].View != view || v[0].BlockHash != second.Hash() {
+				t.Fatalf("votes %+v, want one for the new block in view %d", v, view)
+			}
+		})
 	}
 }
 

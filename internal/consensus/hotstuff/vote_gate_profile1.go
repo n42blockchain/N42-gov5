@@ -14,6 +14,7 @@ import (
 	prometheus "github.com/n42blockchain/N42/common/metrics"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/log"
 )
@@ -147,6 +148,52 @@ func (h *HotStuff) ReproposalSuperseded(header block.IHeader) bool {
 	// every view this member leads. Record them again.
 	ce.noteProfile1Header(hdr.Hash(), view, hdr.ParentHash)
 	return false
+}
+
+// maxKeptBlockAge is how long after its slot start a leader still proposes a
+// kept block again.
+const maxKeptBlockAge = 60 * time.Second
+
+// ReproposalExpired implements the miner's age gate on profile 1: kept, the
+// first block this leader sealed on the parent, gives way to fresh, just sealed
+// on the same parent, once kept's slot start is more than maxKeptBlockAge
+// before the own clock. A re-proposal keeps its header, so its time would fall
+// behind without a limit while a height stands still.
+//
+// Only in a later view than any that kept was sealed for or proposed in: fresh
+// names the present view, and this member is not bound there, neither by a vote
+// (its proposal) nor by a seal reservation, both also as the journal restored
+// them. So the view still gets one proposal and one signature. The lock must
+// still stand on the common parent: a certificate for kept makes kept the next
+// parent, and then neither block is proposed. False on other chains.
+func (h *HotStuff) ReproposalExpired(kept, fresh block.IHeader) bool {
+	k, ok1 := kept.(*block.Header)
+	f, ok2 := fresh.(*block.Header)
+	ce := h.Engine()
+	if !ok1 || !ok2 || ce == nil || !h.chainConfig.IsProfile1() || k.ParentHash != f.ParentHash {
+		return false
+	}
+	now := time.Now
+	if h.now != nil {
+		now = h.now
+	}
+	if now().Sub(time.Unix(int64(k.Time), 0)) <= maxKeptBlockAge {
+		return false
+	}
+	keptView, _, _, err := decodeProfile1Extra(k.Extra)
+	if err != nil {
+		return false
+	}
+	view, _, _, err := decodeProfile1Extra(f.Extra)
+	if err != nil {
+		return false
+	}
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	lock := ce.roundState.LockedQC().BlockHash
+	return keptView < view && view == ce.roundState.CurrentView() &&
+		ce.productionRefusedBlockLocked(view, f.Hash()) == "" &&
+		(lock == types.Hash{} || lock == f.ParentHash)
 }
 
 // OwnViewProposalsOnly implements the miner's profile-1 switch: on profile 1

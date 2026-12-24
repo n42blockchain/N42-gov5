@@ -117,6 +117,13 @@ func (w *worker) reproposalSuperseded(blk block.IBlock) bool {
 	return ok && g.ReproposalSuperseded(blk.Header())
 }
 
+// reproposalAgeGate is implemented by the HotStuff engine: on profile 1 a kept
+// block that is too old gives way to the block just sealed on the same parent,
+// if the view that one names is not bound to any block yet.
+type reproposalAgeGate interface {
+	ReproposalExpired(kept, fresh block.IHeader) bool
+}
+
 // sealedBlockGate is implemented by the HotStuff engine: on profile 1 a member
 // that may not vote in the view a sealed block's header names (AM43
 // abstention, E7a own Timeout sent) must not push or propose that block, nor
@@ -401,6 +408,8 @@ type worker struct {
 	// NotifyBlockSealed, each reverting the other's applied state — observed live
 	// at 13013248: 0cd6e42a vs 0976bead, 1219 switches). Keeping only the first
 	// candidate per parent makes each node produce exactly one block per height.
+	// On profile 1 a candidate that is too old is replaced for good by the block
+	// of a later view (keptExpired).
 	// Guarded by mu; pruned below the branch-switch window as heights advance.
 	sealedOnParent map[types.Hash]block.IBlock
 	// sealedSent names the own blocks pushed to peers before their write
@@ -800,8 +809,10 @@ func (w *worker) handleSealed(blk block.IBlock) {
 	// unwind between the two siblings forever. Re-propose the kept block for
 	// THIS view instead — it is already imported and is what consensus is
 	// building on. Checked BEFORE import so the sibling never touches state.
+	// On profile 1 a kept block that is too old gives way for good (keptExpired).
+	// It is never proposed again, so the two do not alternate.
 	if kept := w.firstSealedOnParent(parentHash); kept != nil && kept.Hash() != blk.Hash() &&
-		!w.reproposalSupersededLog(kept, blk, "first sealed block") && w.keptIsHeld(kept) {
+		!w.reproposalSupersededLog(kept, blk, "first sealed block") && w.keptIsHeld(kept) && !w.keptExpired(kept, blk) {
 		// S34 (docs/OPEN_ISSUES.md, the stale-re-proposal item;
 		// docs/QS_BLOCK_TIME_BUDGET.md 6dk): "kept" is only ever the FIRST
 		// block sealed on parentHash -- it says nothing about whether that
@@ -1461,6 +1472,28 @@ func (w *worker) keptIsHeld(kept block.IBlock) bool {
 		"number", number, "parent", kept.ParentHash().Hex()[:12], "forgotten", hash.Hex()[:12])
 	w.forgetRefusedSeal(kept, nil)
 	return false
+}
+
+// keptExpired reports whether the parent's kept block is too old to be proposed
+// again and fresh takes its place (reproposalAgeGate). Not while kept's write is
+// queued or running, since the writer then pushes and proposes it itself, and
+// not at a height that is decided already.
+func (w *worker) keptExpired(kept, fresh block.IBlock) bool {
+	g, ok := w.engine.(reproposalAgeGate)
+	number := fresh.Number64().Uint64()
+	if !ok || w.asyncWriter != nil && w.asyncWriter.Owns(kept.Hash()) ||
+		w.chain.CurrentBlock().Number64().Uint64() >= number || !g.ReproposalExpired(kept.Header(), fresh.Header()) {
+		return false
+	}
+	log.Info("miner: first sealed block is too old to be proposed again; proposing the fresh block",
+		"number", number, "parent", fresh.ParentHash().Hex()[:12], "dropped", kept.Hash().Hex()[:12], "droppedTime", kept.Time(),
+		"fresh", fresh.Hash().Hex()[:12], "freshTime", fresh.Time())
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.sealedOnParent[fresh.ParentHash()]; ok && cur.Hash() == kept.Hash() {
+		delete(w.sealedOnParent, fresh.ParentHash())
+	}
+	return true
 }
 
 // recordSealedOnParent records blk as the sole candidate for its parent (first
