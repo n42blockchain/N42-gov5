@@ -2,8 +2,10 @@ package node
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/n42blockchain/N42/conf"
 )
 
 func nodeTDataDirFree(t *testing.T, dir string) bool {
@@ -149,4 +153,88 @@ func TestFailedNewNodeFreesTheDataDir(t *testing.T) {
 	n, err = NewNode(nodeTNewContext(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, n.Close())
+}
+
+// nodeTTree describes every file below dir but the lock: size, time, content.
+func nodeTTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	tree := map[string]string{}
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == dir || path == filepath.Join(dir, "LOCK") {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		sum := sha256.New()
+		if !d.IsDir() {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if _, err := io.Copy(sum, f); err != nil {
+				return err
+			}
+		}
+		tree[path] = fmt.Sprintf("%d %s %x", info.Size(), info.ModTime(), sum.Sum(nil))
+		return nil
+	}))
+	return tree
+}
+
+// A NewNode refused for the lock has not opened the chain database, nor made
+// the directories of the storage tiers.
+func TestRefusedNewNodeLeavesTheDataDirAlone(t *testing.T) {
+	refused := func(t *testing.T, dir string, cfg *conf.Config) {
+		l := flock.New(filepath.Join(dir, "LOCK"))
+		locked, err := l.TryLock()
+		require.NoError(t, err)
+		require.True(t, locked)
+		before := nodeTTree(t, dir)
+		_, err = NewNode(nodeTNewContext(), cfg)
+		require.ErrorIs(t, err, ErrDatadirUsed)
+		require.Equal(t, before, nodeTTree(t, dir))
+		require.False(t, nodeTDataDirFree(t, dir), "the owner lost its lock")
+		require.NoError(t, l.Unlock())
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		dir := t.TempDir()
+		refused(t, dir, nodeTMinimalConfig(dir))
+	})
+	t.Run("with a chain", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := nodeTMinimalConfig(dir)
+		n, err := NewNode(nodeTNewContext(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, n.Close())
+		refused(t, dir, cfg)
+	})
+	t.Run("storage tiers", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := nodeTMinimalConfig(dir)
+		cfg.StorageTierCfg.Enabled = true
+		cfg.StorageTierCfg.HotPath = filepath.Join(dir, "hot")
+		refused(t, dir, cfg)
+	})
+}
+
+// A NewNode that fails before the chain database is open gives the directory
+// back too.
+func TestNewNodeWithoutDatabaseFreesTheDataDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := nodeTMinimalConfig(dir)
+	cfg.StorageTierCfg.Enabled = true // without a path
+	_, err := NewNode(nodeTNewContext(), cfg)
+	require.ErrorContains(t, err, "no tier paths configured")
+	require.True(t, nodeTDataDirFree(t, dir))
+
+	dir = t.TempDir()
+	cfg = nodeTMinimalConfig(dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "chaindata"), nil, 0o600)) // not a directory
+	_, err = NewNode(nodeTNewContext(), cfg)
+	require.Error(t, err)
+	require.True(t, nodeTDataDirFree(t, dir))
 }

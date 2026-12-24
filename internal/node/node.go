@@ -664,6 +664,13 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 		return nil, err
 	}
 
+	// Acquire the instance directory lock before anything in the directory is
+	// opened: a refused second start leaves the chain database alone.
+	if err := node.openDataDir(cfg); err != nil {
+		return nil, err
+	}
+	dirLockNode.dirLock = node.dirLock // track for cleanup on error
+
 	// Apply storage tier configuration before opening any databases.
 	if cfg.StorageTierCfg.Enabled {
 		dirs := datadir.New(cfg.NodeCfg.DataDir)
@@ -716,12 +723,6 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if chainConfig, err = resolveStoredChainConfig(cfg.NodeCfg.Chain, chainConfig, configuredGenesis); err != nil {
 		return nil, err
 	}
-
-	// Acquire the instance directory lock.
-	if err := node.openDataDir(cfg); err != nil {
-		return nil, err
-	}
-	dirLockNode.dirLock = node.dirLock // track for cleanup on error
 
 	if genesisHash == (types.Hash{}) {
 		if err := ValidateDataDirNetworkBinding(cfg, configuredGenesis.chainConfig, configuredGenesis.genesisHash); err != nil {
