@@ -467,12 +467,55 @@ func (e *ConsensusEngine) checkCommitQCLocked(qc *QuorumCertificate) error {
 func (e *ConsensusEngine) noteHeaderCommit(qc *QuorumCertificate) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.noteHeaderCommitLocked(qc)
+}
+
+func (e *ConsensusEngine) noteHeaderCommitLocked(qc *QuorumCertificate) {
 	if !e.profile1() {
 		return
 	}
 	if e.takesCommit(qc) && qc.View < e.roundState.CurrentView() {
 		e.raiseLockInPlace(qc, adoptSrc{name: "imported-header", quiet: true})
 	}
+}
+
+// offerHeaderCommit is noteHeaderCommit for a CommitQC in the header of an imported block
+// that commits nothing here: its block is missing, or a canonical row is at its height. It
+// is verified first, which the header's own check did before. One that the rule holds, or
+// that is placed close below the marker, as the usual import has it, is passed over, unless
+// its view is news for a commit that is known.
+func (e *ConsensusEngine) offerHeaderCommit(qc *QuorumCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() || e.ch.chain == nil {
+		return
+	}
+	_, known := e.ch.commits.views[qc.BlockHash]
+	news := known && e.ch.commits.widens(qc.BlockHash, qc.View)
+	if !news && (e.holdsCommit(qc.BlockHash) || e.placedNearMarker(qc.BlockHash)) ||
+		e.verifyCommitQCWithSet(qc, e.resolveQCValidatorSet(qc.View, len(qc.Signers))) != nil {
+		return
+	}
+	e.noteHeaderCommitLocked(qc)
+}
+
+// holdsCommit reports whether h is a commit the vote rule holds. Caller must hold e.mu.
+func (e *ConsensusEngine) holdsCommit(h types.Hash) bool {
+	_, waits := e.ch.waiting.index[h]
+	return waits || h == e.ch.aboveMarker || h == e.ch.src.known.hash
+}
+
+// placedNearMarker reports whether h is the marker or one of the walkNear blocks below it,
+// by their headers. Caller must hold e.mu.
+func (e *ConsensusEngine) placedNearMarker(h types.Hash) bool {
+	at := e.canonicalHeadHash()
+	for range walkNear {
+		if at == h || at == (types.Hash{}) {
+			break
+		}
+		at, _ = e.headParentOrStored(at)
+	}
+	return at == h
 }
 
 func (e *ConsensusEngine) isProfile1() bool {

@@ -3280,7 +3280,11 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 		return nil
 	})
 	if qcNum == nil {
-		return // target not imported yet
+		// Its block is not here: nothing to advance yet, but the vote rule learns of it.
+		if ce := s.engine.Engine(); ce != nil {
+			ce.offerHeaderCommit(qc)
+		}
+		return
 	}
 	if *qcNum <= committedHead {
 		// Not ahead of the committed head: nothing to advance. A QC naming a
@@ -3288,6 +3292,10 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 		// verified below and the chain refuses it (halt), never skipped
 		// silently (safety_halt.go).
 		if synclegacy.CommitRewrite.On() || canonicalAtQC == (types.Hash{}) || canonicalAtQC == qc.BlockHash {
+			// The row can be left from another chain: the vote rule compares the headers.
+			if ce := s.engine.Engine(); ce != nil {
+				ce.offerHeaderCommit(qc)
+			}
 			return
 		}
 	}
