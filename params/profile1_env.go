@@ -46,6 +46,9 @@ var profile1ForbiddenEnv = []string{
 	// The block would leave before the leader's own write has checked its
 	// root and stored it: peers could hold a block its leader refused.
 	"N42_PUSH_BEFORE_WRITE",
+	// The builder would go on from its own unwritten block without reloading
+	// its tree from the store; not qualified for the profile.
+	"N42_MINER_ADOPT_APPENDS",
 	// AM44: the block-push path would hand a block to InsertChain before,
 	// or concurrently with, its vote-time check (CheckDeferredBlock, which
 	// also records the header view AM38 item 6 reads). Profile 1 pins the

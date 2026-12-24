@@ -306,6 +306,14 @@ func TestProfile1RefusesSendBeforeWrite(t *testing.T) {
 	}
 }
 
+// The builder reloads its tree from the store before every block.
+func TestProfile1RefusesAdoptAppends(t *testing.T) {
+	got := Profile1ForbiddenEnv([]string{"N42_MINER_ADOPT_APPENDS=1"})
+	if want := []string{"N42_MINER_ADOPT_APPENDS"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("forbidden = %v, want %v", got, want)
+	}
+}
+
 // AM44: no switch that reorders or skips the vote-time check, or relaxes
 // the sync anchor, is accepted on profile 1, whatever its value.
 func TestProfile1RefusesAM44Relaxations(t *testing.T) {
