@@ -4,8 +4,10 @@
 package sync
 
 import (
+	"sync/atomic"
 	"testing"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -19,22 +21,68 @@ func (c markedChain) HotStuffCommittedHead() (uint64, types.Hash, bool, error) {
 	return c.committed, types.Hash{1}, true, nil
 }
 
+// headerCount counts the headers handed to the rule.
+type headerCount struct{ atomic.Int32 }
+
+func (c *headerCount) NotifyCommittedHeader(block.IHeader) { c.Add(1) }
+
+// Within the interval of one hash the ordinary fetch and the rule's each do their work,
+// in either order, and each is limited by itself.
+func TestTheTwoFetchesDoNotStopEachOther(t *testing.T) {
+	for _, ordinaryFirst := range []bool{true, false} {
+		x := newBoundNet(t)
+		b := sibling(boundRoot, 0)
+		x.serve(b)
+		c := &headerCount{}
+		x.s.cfg.chain = markedChain{x.c, b.Number64().Uint64()}
+		x.s.SetBlockImportNotifier(struct {
+			*boundNamer
+			CommittedHeaderNotifier
+		}{x.n, c})
+		for range 3 {
+			if ordinaryFirst {
+				x.s.FetchBlockByHash(b.Hash())
+			}
+			x.s.FetchForCommittedHead(b.Hash())
+			if !ordinaryFirst {
+				x.s.FetchBlockByHash(b.Hash())
+			}
+		}
+		x.wait("the import", func() bool { return x.c.HasAppliedBlock(b.Hash(), 0) })
+		x.wait("the header", func() bool { return c.Load() > 0 })
+		settle()
+		x.c.mu.Lock()
+		inserts := x.c.inserts[b.Hash()]
+		x.c.mu.Unlock()
+		if inserts != 1 || c.Load() != 1 || len(x.asked) != 2 {
+			t.Fatalf("ordinary first %v: %d inserts, the header handed on %d times, %d requests",
+				ordinaryFirst, inserts, c.Load(), len(x.asked))
+		}
+	}
+}
+
 // A block fetched for the committed head rule is imported only above the committed
 // head, wherever it comes from. An ordinary fetch imports as before.
 func TestFetchForCommittedHead(t *testing.T) {
 	for _, from := range []string{"peer", "stored", "waiting"} {
 		for _, tc := range []struct {
-			name     string
-			below    bool
-			ordinary bool
-			want     int
+			name   string
+			below  bool
+			fetch  func(*Service, types.Hash)
+			want   int
+			ranged bool // a block whose height is known here is caught up to by a range
 		}{
-			{"at the committed head", true, false, 0},
-			{"above it", false, false, 1},
-			{"an ordinary fetch at it", true, true, 1},
+			{"at the committed head", true, (*Service).FetchForCommittedHead, 0, false},
+			{"above it", false, (*Service).FetchForCommittedHead, 1, false},
+			{"an ordinary fetch at it", true, (*Service).FetchBlockByHash, 1, false},
+			{"a commit at it", true, (*Service).CatchUpToHash, 0, true},
+			{"a commit above it", false, (*Service).CatchUpToHash, 1, true},
+			{"a parent to build on at it", true, (*Service).CatchUpToParent, 1, true},
 		} {
 			t.Run(from+"/"+tc.name, func(t *testing.T) {
 				x := newBoundNet(t)
+				var ranged atomic.Uint64
+				x.s.catchUpRunner = func(n uint64) bool { ranged.Store(n); return false } // the peer serves by hash only
 				b := sibling(boundRoot, 0)
 				n := b.Number64().Uint64()
 				if !tc.below {
@@ -54,10 +102,10 @@ func TestFetchForCommittedHead(t *testing.T) {
 						t.Fatal("the body does not wait")
 					}
 				}
-				if tc.ordinary {
-					x.s.FetchBlockByHash(b.Hash())
-				} else {
-					x.s.FetchForCommittedHead(b.Hash())
+				tc.fetch(x.s, b.Hash())
+				if tc.ranged && from != "peer" {
+					x.wait("the range", func() bool { return ranged.Load() == b.Number64().Uint64() })
+					return
 				}
 				if tc.want > 0 {
 					x.wait("the import", func() bool { return x.c.HasAppliedBlock(b.Hash(), 0) })

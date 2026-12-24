@@ -151,8 +151,24 @@ func (s *Service) CatchUpTo(target uint64) {
 
 // CatchUpToHash records a CommitQC-authenticated hash whose block number is not
 // locally available yet. Whichever block ingress path sees the body first will
-// promote it to a numeric, coalesced range target.
+// promote it to a numeric, coalesced range target. On profile 1 a block at or below the
+// committed head is not imported: it was executed before the head moved past it, or it
+// is beside the committed chain. Its header is handed on (FetchForCommittedHead).
 func (s *Service) CatchUpToHash(hash types.Hash) {
+	s.catchUpToHash(hash, func(h types.Hash) {
+		if s.profile1Chain() {
+			s.FetchForCommittedHead(h)
+		} else {
+			s.FetchBlockByHash(h)
+		}
+	})
+}
+
+// CatchUpToParent is CatchUpToHash for the block a leader builds on. No commit names it
+// for certain, so it is always fetched for an import.
+func (s *Service) CatchUpToParent(hash types.Hash) { s.catchUpToHash(hash, s.FetchBlockByHash) }
+
+func (s *Service) catchUpToHash(hash types.Hash, fetch func(types.Hash)) {
 	if hash == (types.Hash{}) {
 		return
 	}
@@ -182,7 +198,7 @@ func (s *Service) CatchUpToHash(hash types.Hash) {
 		if refused {
 			// Its body was thrown away, and peers serve a range only up to
 			// their committed head, which may not have reached it yet.
-			s.FetchBlockByHash(hash)
+			fetch(hash)
 		}
 		s.noteVerifiedCommitTarget(observedNumber)
 		go s.enqueueCatchUp(observedNumber)
@@ -193,7 +209,7 @@ func (s *Service) CatchUpToHash(hash types.Hash) {
 		s.observeCatchUpBlock(hash, blk.Number64().Uint64())
 		return
 	}
-	s.FetchBlockByHash(hash)
+	fetch(hash)
 }
 
 // noteRefusedForView remembers that the block hash was refused for its header

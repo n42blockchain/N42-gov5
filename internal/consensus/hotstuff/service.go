@@ -252,6 +252,12 @@ func (s *Service) observeCommittedExecution(hash types.Hash, countMetric bool) (
 // HotStuff commits, so relying only on advertised height can leave a restarted
 // validator permanently chasing a stale target.
 func (s *Service) requestCommittedCatchUp(hash types.Hash, number uint64) {
+	s.requestCatchUp(hash, number, true)
+}
+
+// requestCatchUp takes committed false for the block a leader builds on: a quorum
+// certificate names it, not always a CommitQC.
+func (s *Service) requestCatchUp(hash types.Hash, number uint64, committed bool) {
 	if s.blockFetcher == nil {
 		return
 	}
@@ -260,8 +266,12 @@ func (s *Service) requestCommittedCatchUp(hash types.Hash, number uint64) {
 		go targeted.CatchUpTo(number)
 		return
 	}
-	if byHash, ok := s.blockFetcher.(interface{ CatchUpToHash(types.Hash) }); ok {
+	if byHash, ok := s.blockFetcher.(interface{ CatchUpToHash(types.Hash) }); ok && committed {
 		byHash.CatchUpToHash(hash)
+		return
+	}
+	if toParent, ok := s.blockFetcher.(interface{ CatchUpToParent(types.Hash) }); ok && !committed {
+		toParent.CatchUpToParent(hash)
 		return
 	}
 	s.blockFetcher.FetchBlockByHash(hash)
@@ -311,7 +321,7 @@ func (s *Service) committedParentBlocked(parentHash types.Hash) bool {
 	if applied || failures < committedUnexecutedRetryLimit {
 		return false
 	}
-	s.requestCommittedCatchUp(parentHash, number)
+	s.requestCatchUp(parentHash, number, false)
 	log.Error("hotstuff: refusing block production on unexecuted committed parent",
 		"hash", parentHash, "number", number, "failures", failures)
 	return true

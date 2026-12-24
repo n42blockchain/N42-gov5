@@ -26,7 +26,12 @@ type executionTestFetcher struct {
 
 type executionHashTargetFetcher struct {
 	*executionTestFetcher
-	hashCh chan types.Hash
+	hashCh   chan types.Hash
+	parentCh chan types.Hash
+}
+
+func (f *executionHashTargetFetcher) CatchUpToParent(hash types.Hash) {
+	f.parentCh <- hash
 }
 
 func (f *executionHashTargetFetcher) CatchUpToHash(hash types.Hash) {
@@ -169,6 +174,21 @@ func TestCommittedExecutionRecoveryDelegatesMissingBodyHash(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("CatchUpToHash was not requested")
+	}
+}
+
+// The parent a leader builds on is not asked for as a committed block.
+func TestParentToBuildOnIsNoCommit(t *testing.T) {
+	svc, fetcher, _ := newExecutionTestService(t, false)
+	f := &executionHashTargetFetcher{fetcher, make(chan types.Hash, 1), make(chan types.Hash, 1)}
+	svc.blockFetcher = f
+	svc.unexecutedCommitFailures = committedUnexecutedRetryLimit
+	parent := types.Hash{0xAB} // no header here
+	if !svc.committedParentBlocked(parent) {
+		t.Fatal("not blocked")
+	}
+	if len(f.hashCh) != 0 || len(f.parentCh) != 1 || <-f.parentCh != parent {
+		t.Fatalf("%d requests as a commit", len(f.hashCh))
 	}
 }
 

@@ -54,10 +54,16 @@ var (
 	newSeenBlockCache = func() (*lru.Cache[types.Hash, *block.Block], error) {
 		return lru.New[types.Hash, *block.Block](seenBlockSize)
 	}
-	newFetchMissCache = func() (*lru.Cache[types.Hash, fetchMiss], error) {
-		return lru.New[types.Hash, fetchMiss](fetchMissLimitSize)
+	newFetchMissCache = func() (*lru.Cache[fetchMissKey, fetchMiss], error) {
+		return lru.New[fetchMissKey, fetchMiss](fetchMissLimitSize)
 	}
 )
+
+// fetchMissKey is a hash and whether the fetch may take the block without an import.
+type fetchMissKey struct {
+	hash types.Hash
+	take bool
+}
 
 // fetchMiss is the last fetch-on-miss of a hash and its limit of the header
 // view.
@@ -198,7 +204,7 @@ type Service struct {
 
 	// fetch-on-miss per-hash rate limit (see fetchMissInterval).
 	fetchMissLock  sync.Mutex
-	fetchMissCache *lru.Cache[types.Hash, fetchMiss]
+	fetchMissCache *lru.Cache[fetchMissKey, fetchMiss]
 
 	validateBlockLock sync.RWMutex
 

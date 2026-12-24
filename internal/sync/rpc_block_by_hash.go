@@ -129,14 +129,17 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64, take func(bl
 	// re-ran the discontinuity realign (an MDBX-write + log line each time)
 	// in a tight loop for hours. One attempt per fetchMissInterval per hash
 	// keeps liveness (retries still land every interval) and caps both.
+	// A fetch that may take the block without an import has its own limit: neither
+	// kind does the other's work.
+	key := fetchMissKey{hash, take != nil}
 	s.fetchMissLock.Lock()
 	// A higher limit goes through: the copy may just have been refused for its
 	// header view, and now a certificate or a later proposal names the block.
-	if last, ok := s.fetchMissCache.Get(hash); ok && time.Since(last.at) < fetchMissInterval && maxView <= last.maxView {
+	if last, ok := s.fetchMissCache.Get(key); ok && time.Since(last.at) < fetchMissInterval && maxView <= last.maxView {
 		s.fetchMissLock.Unlock()
 		return
 	}
-	s.fetchMissCache.Add(hash, fetchMiss{at: time.Now(), maxView: maxView})
+	s.fetchMissCache.Add(key, fetchMiss{at: time.Now(), maxView: maxView})
 	s.fetchMissLock.Unlock()
 	if blk, _ := s.cfg.chain.GetBlockByHash(hash); blk != nil {
 		if taken(blk) {

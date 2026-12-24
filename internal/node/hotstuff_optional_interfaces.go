@@ -4,6 +4,7 @@
 package node
 
 import (
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/miner"
 	n42sync "github.com/n42blockchain/N42/internal/sync"
@@ -21,4 +22,9 @@ var (
 	_ n42sync.ExecutedBlockCommitter  = (*hotstuff.DecideFollower)(nil)
 	_ syncanchor.Verifier             = (*hotstuff.DecideFollower)(nil)
 	_ hotstuff.CommitLineageChecker   = (*miner.Miner)(nil)
+
+	_ interface {
+		CatchUpToHash(types.Hash)
+		CatchUpToParent(types.Hash)
+	} = (*n42sync.Service)(nil)
 )
