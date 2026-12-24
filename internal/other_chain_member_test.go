@@ -32,6 +32,8 @@ type ocChain struct {
 	voteStore  bool   // members have a vote store of their own
 	lastOther  bool   // the last block is the one on the other chain, s3 and s4 were carried out
 	floor      uint64 // the vote floor given at a start, at least ocTop+1
+	// givenFloor stands for floor where it is set: the floor given at the next start, if any.
+	givenFloor func() (floor uint64, given bool)
 }
 
 func (c ocChain) withVoteStore(on bool) *ocChain {
@@ -84,8 +86,14 @@ func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) 
 	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, c.voteStore); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.svc.SetOperatorVoteFloor(max(ocTop+1, c.floor)); err != nil {
-		t.Fatal(err)
+	floor, given := max(ocTop+1, c.floor), true
+	if c.givenFloor != nil {
+		floor, given = c.givenFloor()
+	}
+	if given {
+		if err := m.svc.SetOperatorVoteFloor(floor); err != nil {
+			t.Fatal(err)
+		}
 	}
 	m.svc.SetBlockProducer(chainCommitter{bc})
 	m.svc.SetCommitQCSource(s.RequestTipCommitQCs, s.CatchUpToCommitted, fetchForCommittedHead(s))

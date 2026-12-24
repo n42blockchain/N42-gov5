@@ -114,6 +114,11 @@ func (m *MemberChain) OpenDir(t *testing.T, dir string) (*BlockChain, kv.RwDB, *
 
 // Fork is another block at height n and a child of it.
 func (m *MemberChain) Fork(t *testing.T, n int) (beside, child *block.Block) {
+	return m.ForkLater(t, n, 1)
+}
+
+// ForkLater is Fork with the child that many views after the block.
+func (m *MemberChain) ForkLater(t *testing.T, n int, views byte) (beside, child *block.Block) {
 	node := cupOpen(t, cupScratch(t, "f"), m.c)
 	for _, b := range m.Blocks[:n-1] {
 		node.insert(t, b)
@@ -123,7 +128,11 @@ func (m *MemberChain) Fork(t *testing.T, n int) (beside, child *block.Block) {
 	m.b.omitQC = map[uint64]bool{uint64(n): true, uint64(n) + 1: true}
 	beside = m.Beside(n)
 	res := node.insert(t, beside)
-	child = m.b.child(beside.Header().(*block.Header), res, nil)
+	parent := block.CopyHeader(beside.Header().(*block.Header))
+	parent.Extra = slices.Clone(parent.Extra)
+	parent.Extra[4] += views - 1 // child reads its parent's view there
+	parent.SetHash(beside.Hash())
+	child = m.b.child(parent, res, nil)
 	node.bc.Close()
 	node.db.Close()
 	return beside, child

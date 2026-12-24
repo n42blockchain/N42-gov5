@@ -50,6 +50,8 @@ type commitSources struct {
 	// noBase says why no block can be taken for the missing marker (missing_marker.go). No
 	// vote is given and no commit carried out until an operator has decided.
 	noBase string
+	// genesisErr says why it is not known whether genesis is the last commit.
+	genesisErr error
 	// markerErr and storedErr are the errors logged of the marker and of the stored
 	// commit, empty while the source can be used.
 	markerErr, storedErr string
@@ -84,9 +86,13 @@ func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
 	if !present && s.known.view == 0 {
 		// Without a marker only a chain at genesis allows a vote, and one that
 		// cannot be read is not the same as none.
-		atGenesis, err := e.ch.chain.AtGenesis()
-		s.waitsForCommit = unreadable || err != nil || !atGenesis
-		return !s.waitsForCommit
+		isCommit, err := false, error(nil)
+		if !unreadable {
+			isCommit, err = e.genesisIsLastCommit()
+		}
+		s.genesisErr = err
+		s.waitsForCommit = !isCommit
+		return isCommit
 	}
 	if !present && e.ch.aboveMarker != s.known.hash {
 		e.noteVerifiedCommit(s.known.hash, s.known.view) // the marker had reached it
@@ -263,7 +269,8 @@ func (e *ConsensusEngine) sayHold(missing types.Hash, leftOut string) {
 		return
 	} else if s.waitsForCommit {
 		e.ch.holdSaid = time.Now()
-		log.Error("hotstuff: no committed head is known here: no marker that can be read, not at genesis, and no commit in the record or the stored headers can be used; no vote is given until a verified commit comes, the peers are asked")
+		log.Error("hotstuff: no committed head is known here: no marker that can be read, not at genesis, and no commit in the record or the stored headers can be used; no vote is given until a verified commit comes, the peers are asked",
+			"voteFloor", e.voteFloor, "err", s.genesisErr)
 		return
 	}
 	if leftOut != "" {

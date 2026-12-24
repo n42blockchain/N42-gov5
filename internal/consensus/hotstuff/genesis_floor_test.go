@@ -14,24 +14,28 @@ import (
 
 // A chain at genesis needs no committed head for a vote. That ends no abstention: a
 // member with a collected floor signs nothing for a block on genesis above the
-// floor, also after a restart. With floor 0 from the operator it signs all of it.
+// floor, also after a restart. Nor does one with a floor above 0 from the operator, whose
+// record was lost. With floor 0 from the operator it signs all of it.
 func TestGenesisEndsNoAbstention(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		abstains, restarts bool
 		again              bool // collects a floor after the restart too
+		floor              uint64
 	}{
 		{name: "floor 0"},
 		{name: "floor 0, restarted", restarts: true},
+		{name: "floor above 0", floor: 5},
+		{name: "floor above 0, restarted", floor: 5, restarts: true},
 		{name: "collected", abstains: true},
 		{name: "collected, restarted", abstains: true, restarts: true},
 		{name: "collected, restarted, collected again", abstains: true, restarts: true, again: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) { genesisEndsNoAbstention(t, tc.abstains, tc.restarts, tc.again) })
+		t.Run(tc.name, func(t *testing.T) { genesisEndsNoAbstention(t, tc.abstains, tc.restarts, tc.again, tc.floor) })
 	}
 }
 
-func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool) {
+func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool, floor uint64) {
 	const self, view = 3, ViewNumber(11) // it leads the view, and member 0 the next
 	setup, genesis := newTestSetup(t, 4), p1TestIdentity.GenesisHash
 	base, _ := newTestServiceWithDB(t, setup)
@@ -56,7 +60,7 @@ func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool) {
 		e.myIndex, e.secretKey, e.outputCh = self, setup.keys[self], out
 		e.mu.Unlock()
 		if first && !abstains {
-			if err := s.SetOperatorVoteFloor(0); err != nil {
+			if err := s.SetOperatorVoteFloor(floor); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -92,7 +96,7 @@ func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool) {
 	signed := func(kind ConsensusMsgType) {
 		t.Helper()
 		want, outs := 1, drainOutputs(out)
-		if abstains {
+		if abstains || floor > 0 {
 			want = 0
 		}
 		if n := countOutputs(outs, OutputSendToValidator, kind) + countOutputs(outs, OutputBroadcast, kind); n != want {

@@ -312,8 +312,13 @@ func (e *ConsensusEngine) commitBase() (num uint64, h types.Hash, view ViewNumbe
 		view = e.markerView()
 		return num, h, view, view != 0
 	}
-	if at, err := e.ch.chain.AtGenesis(); err != nil || !at || e.persistedCommitted.View != 0 {
+	if e.persistedCommitted.View != 0 {
 		return 0, h, 0, false
+	}
+	if at, err := e.ch.chain.AtGenesis(); err != nil || !at {
+		if at, err = e.onlyGenesisCommitted(); err != nil || !at {
+			return 0, h, 0, false
+		}
 	}
 	h, ok = e.ch.chain.CanonicalHash(0)
 	return 0, h, 0, ok
