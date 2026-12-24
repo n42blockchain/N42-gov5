@@ -850,3 +850,23 @@ func TestTheDropOfAReportedCommitIsLogged(t *testing.T) {
 		t.Fatalf("%d lines, still reported %q", len(lines), r.a.e.ch.src.storedErr)
 	}
 }
+
+// A waiting commit that takes the place above the marker keeps its own view, although a commit
+// of a higher one was seen: its view is compared with those of other certificates.
+func TestPromotedCommitKeepsItsView(t *testing.T) {
+	r := newWaitingRig(t)
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, 3)
+	e, c, next := r.a.e, wcBlock(0xA0, 3), types.Hash{0xCC}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ch.aboveView = 20 // of a commit that the marker passed
+	e.ch.waiting.add(waitingCommit{hash: c, view: 10, walk: newLineWalk(c)})
+	e.settleWaitingCommits(1, wcBlock(0xA0, 1), true)
+	if e.ch.aboveMarker != c || e.commitView(c) != 10 || e.ch.aboveView != 20 {
+		t.Fatalf("above %x, its view %d, the highest %d", e.ch.aboveMarker, e.commitView(c), e.ch.aboveView)
+	}
+	e.noteVerifiedCommit(next, 30)
+	if e.ch.aboveMarker != next || e.commitView(next) != 30 || e.commitView(c) != 10 {
+		t.Fatalf("above %x, view %d; the former one has view %d", e.ch.aboveMarker, e.commitView(next), e.commitView(c))
+	}
+}

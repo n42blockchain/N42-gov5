@@ -129,6 +129,7 @@ type committedHeadState struct {
 	// until the marker is at its height or above. aboveView stays after that.
 	aboveMarker types.Hash
 	aboveView   ViewNumber
+	aboveOwn    ViewNumber // of the commit aboveMarker itself; aboveView is the highest one seen
 	aboveWalk   lineWalk
 	// waiting: the verified commits below aboveMarker whose link is not known yet.
 	waiting waitingCommits
@@ -305,11 +306,11 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 				// first canonical row of a member that joined from a snapshot,
 				// nothing shows it. The marker is a verified commit
 				// too and the higher one, so the votes are held against it.
-				e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk})
+				e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveOwn, walk: e.ch.aboveWalk})
 			}
 			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
-		} else if present && e.profile1() && e.passedByMarker(rc, e.ch.aboveView) {
-			e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk, late: true})
+		} else if present && e.profile1() && e.passedByMarker(rc, e.ch.aboveOwn) {
+			e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveOwn, walk: e.ch.aboveWalk, late: true})
 			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
 		} else if !found && present && e.profile1() && e.ch.src.stored == rc && len(e.ch.waiting.list) == 0 && e.leadsTo(hash, rc) {
 			// Committed below the marker. While other commits wait for their link, this

@@ -163,7 +163,7 @@ func BenchmarkCommitPlace(b *testing.B) {
 				}
 				e.ch.waiting.add(waitingCommit{hash: h, view: v, walk: newLineWalk(h)})
 			}
-			e.ch.aboveMarker, e.ch.aboveView = chain[len(chain)-1], top
+			e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveOwn = chain[len(chain)-1], top, top
 			e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 			b.ResetTimer()
 			for range b.N {

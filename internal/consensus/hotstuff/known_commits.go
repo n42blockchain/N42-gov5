@@ -25,7 +25,7 @@ import (
 // openCommits are the commits the vote rule holds, without h and the marker. Caller must
 // hold e.mu.
 func (e *ConsensusEngine) openCommits(h, marker types.Hash) (open []waitingCommit) {
-	for _, c := range append(slices.Clone(e.ch.waiting.list), waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveView}) {
+	for _, c := range append(slices.Clone(e.ch.waiting.list), waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveOwn}) {
 		if c.hash != (types.Hash{}) && c.hash != h && c.hash != marker {
 			open = append(open, c)
 		}

@@ -114,7 +114,7 @@ func (e *ConsensusEngine) noteForkedCommit(h types.Hash, num uint64, other, top 
 // commitView is the view of a commit the vote rule still holds. Caller must hold e.mu.
 func (e *ConsensusEngine) commitView(h types.Hash) ViewNumber {
 	if h == e.ch.aboveMarker {
-		return e.ch.aboveView
+		return e.ch.aboveOwn
 	}
 	for _, c := range e.ch.waiting.list {
 		if c.hash == h {

@@ -136,7 +136,7 @@ func (e *ConsensusEngine) lookAtLate() {
 	if rc := e.ch.aboveMarker; unknown && rc != (types.Hash{}) && rc != marker {
 		if _, _, here := e.headerOrLink(rc); !here {
 			above = rc
-			open = append(open, waitingCommit{hash: rc, view: e.ch.aboveView, looked: rc == p.above})
+			open = append(open, waitingCommit{hash: rc, view: e.ch.aboveOwn, looked: rc == p.above})
 			fresh = fresh || rc != p.above
 		}
 	}

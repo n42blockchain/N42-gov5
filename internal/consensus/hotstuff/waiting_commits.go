@@ -197,10 +197,10 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 		return
 	}
 	if e.ch.aboveMarker != (types.Hash{}) {
-		e.ch.waiting.add(waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveView, walk: e.ch.aboveWalk})
+		e.ch.waiting.add(waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveOwn, walk: e.ch.aboveWalk})
 	}
 	e.ch.waiting.remove(h)
-	e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveWalk = h, view, newLineWalk(h)
+	e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveOwn, e.ch.aboveWalk = h, view, view, newLineWalk(h)
 }
 
 // passedByMarker reports whether h, not the marker, has no header here and view is not above
@@ -286,7 +286,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 		}
 		if e.ch.aboveMarker == (types.Hash{}) {
 			// aboveView stays: it is the highest view seen.
-			e.ch.aboveMarker, e.ch.aboveWalk = c.hash, newLineWalk(c.hash)
+			e.ch.aboveMarker, e.ch.aboveOwn, e.ch.aboveWalk = c.hash, c.view, newLineWalk(c.hash)
 			w.removeAt(w.turn)
 			continue
 		} else if c.num >= e.ch.aboveWalk.lowest {
