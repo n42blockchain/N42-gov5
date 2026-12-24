@@ -200,7 +200,8 @@ type Server struct {
 	cur      *Snapshot
 	prev     *Snapshot
 	building bool
-	builtAt  time.Time // end of the last build
+	builtAt  time.Time         // end of the last build
+	readers  map[*Snapshot]int // requests that are being answered from a snapshot
 }
 
 // NewServer returns a server for a profile-1 QMDB chain, or nil when the
@@ -221,10 +222,51 @@ func (s *Server) Current() *Snapshot {
 	return s.cur
 }
 
+// Acquire is Lookup for a reader: until release is called, which has to happen
+// once, the snapshot counts as a copy in memory even if it was let go.
+func (s *Server) Acquire(h syncwire.Hash) (snap *Snapshot, release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap = s.lookup(h); snap == nil {
+		return nil, func() {}
+	}
+	if s.readers == nil {
+		s.readers = map[*Snapshot]int{}
+	}
+	s.readers[snap]++
+	return snap, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.readers[snap]--; s.readers[snap] <= 0 {
+			delete(s.readers, snap)
+		}
+	}
+}
+
+// Copies counts the snapshots in memory, without one that is being built.
+func (s *Server) Copies() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.copies()
+}
+
+func (s *Server) copies() (n int) {
+	for _, sn := range []*Snapshot{s.cur, s.prev} {
+		if sn != nil && s.readers[sn] == 0 {
+			n++
+		}
+	}
+	return n + len(s.readers)
+}
+
 // Lookup returns a published snapshot with pivot hash h.
 func (s *Server) Lookup(h syncwire.Hash) *Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.lookup(h)
+}
+
+func (s *Server) lookup(h syncwire.Hash) *Snapshot {
 	for _, sn := range []*Snapshot{s.cur, s.prev} {
 		if sn != nil && sn.PivotHash == types.Hash(h) {
 			return sn
@@ -245,7 +287,8 @@ func (s *Server) Publish(snap *Snapshot) {
 
 // MaybeRefresh starts a background build when there is no snapshot or the
 // committed head moved RefreshBlocks past it: one at a time, BuildGap apart. The
-// previous snapshot is let go first, so that never more than two are in memory.
+// previous snapshot is let go first, and the build waits until nobody reads from
+// it any more, so that never more than two are in memory with the one it builds.
 func (s *Server) MaybeRefresh(ctx context.Context, head uint64) {
 	if s == nil {
 		return
@@ -255,7 +298,12 @@ func (s *Server) MaybeRefresh(ctx context.Context, head uint64) {
 		s.mu.Unlock()
 		return
 	}
-	s.building, s.prev = true, nil
+	s.prev = nil
+	if s.copies() > 1 { // the next request for the status tries again
+		s.mu.Unlock()
+		return
+	}
+	s.building = true
 	s.mu.Unlock()
 	go func() {
 		err := s.builds(ctx)

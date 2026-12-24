@@ -118,6 +118,21 @@ func writeV11(stream network.Stream, b []byte) bool {
 	return err == nil
 }
 
+// writeV11Until is writeV11 that ends with ctx, for answers of many chunks: the
+// deadline of a chunk alone would let a slow reader hold what it is answered from.
+func writeV11Until(ctx context.Context, stream network.Stream, b []byte) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline := time.Now().Add(v11ChunkTimeout(len(b)))
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = stream.SetWriteDeadline(deadline)
+	_, err := stream.Write(b)
+	return err == nil
+}
+
 // v11Unsupported remembers peers whose multistream refused a v1.1 protocol
 // (marked v1-only for an hour, §5.0).
 var v11Unsupported struct {

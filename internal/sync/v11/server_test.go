@@ -246,6 +246,55 @@ func TestRefreshKeepsItsDistance(t *testing.T) {
 	}
 }
 
+// A build waits for the readers of the snapshot it lets go, so that at most two
+// copies exist with its own; readers of the current one don't hold it up.
+func TestBuildWaitsForReaders(t *testing.T) {
+	var most int
+	built := make(chan struct{}, 9)
+	s := &Server{RefreshBlocks: 10}
+	s.builds = func(context.Context) error {
+		most = max(most, s.Copies()+1)
+		s.Publish(&Snapshot{Pivot: 1000, PivotHash: types.Hash{9}})
+		built <- struct{}{}
+		return nil
+	}
+	s.Publish(&Snapshot{Pivot: 1, PivotHash: types.Hash{1}})
+	s.Publish(&Snapshot{Pivot: 5, PivotHash: types.Hash{5}})
+	_, releaseCur := s.Acquire(syncwire.Hash{5})
+	old, release1 := s.Acquire(syncwire.Hash{1})
+	_, release2 := s.Acquire(syncwire.Hash{1})
+	if old == nil || s.Copies() != 2 {
+		t.Fatalf("%d copies", s.Copies())
+	}
+	building := func() bool {
+		s.MaybeRefresh(context.Background(), 100)
+		select {
+		case <-built:
+			return true
+		case <-time.After(50 * time.Millisecond):
+			return false
+		}
+	}
+	if building() {
+		t.Error("a build started with two readers on the older snapshot")
+	}
+	if snap, _ := s.Acquire(syncwire.Hash{1}); snap != nil {
+		t.Error("a new reader got the snapshot that was let go")
+	}
+	release1()
+	if building() {
+		t.Error("a build started with one reader on the older snapshot")
+	}
+	release2()
+	if !building() {
+		t.Error("no build after the last reader")
+	}
+	releaseCur()
+	if most > 2 || s.Copies() != 2 {
+		t.Errorf("up to %d copies during a build, %d after it", most, s.Copies())
+	}
+}
+
 // What the padding check leaves open, the records of the last twig settle: a slot
 // that was never appended has a zero leaf, and a hollow record shows no slots.
 func TestLastTwigSettlesNextSlot(t *testing.T) {

@@ -59,7 +59,9 @@ func (s *Service) qmdbManifestHandler(_ context.Context, pid peer.ID, raw []byte
 	}
 	var snap *v11.Snapshot
 	if srv := s.stateSyncServer(); srv != nil {
-		snap = srv.Lookup(req.PivotHash)
+		var release func()
+		snap, release = srv.Acquire(req.PivotHash)
+		defer release()
 	}
 	payload, code, msg := v11.ServeManifest(snap, req)
 	if code != syncwire.CodeSuccess {
@@ -70,7 +72,7 @@ func (s *Service) qmdbManifestHandler(_ context.Context, pid peer.ID, raw []byte
 	log.Info("qmdb_manifest: served", "peer", shortPeer(pid), "first", req.FirstTwig, "count", req.Count)
 }
 
-func (s *Service) qmdbTwigsHandler(_ context.Context, pid peer.ID, raw []byte, stream network.Stream) {
+func (s *Service) qmdbTwigsHandler(ctx context.Context, pid peer.ID, raw []byte, stream network.Stream) {
 	req, err := syncwire.DecodeTwigsRequest(raw)
 	if err != nil {
 		writeV11(stream, syncwire.AppendError(nil, syncwire.CodeInvalidRequest, err.Error()))
@@ -78,9 +80,11 @@ func (s *Service) qmdbTwigsHandler(_ context.Context, pid peer.ID, raw []byte, s
 	}
 	var snap *v11.Snapshot
 	if srv := s.stateSyncServer(); srv != nil {
-		snap = srv.Lookup(req.PivotHash)
+		var release func()
+		snap, release = srv.Acquire(req.PivotHash)
+		defer release()
 	}
-	v11.ServeTwigs(snap, req, func(b []byte) bool { return writeV11(stream, b) })
+	v11.ServeTwigs(snap, req, func(b []byte) bool { return writeV11Until(ctx, stream, b) })
 	log.Info("qmdb_twigs: served", "peer", shortPeer(pid), "first", req.FirstTwig, "count", req.TwigCount)
 }
 
@@ -102,6 +106,6 @@ func (s *Service) codeByHashHandler(ctx context.Context, pid peer.ID, raw []byte
 		})
 		return code
 	}
-	v11.ServeCode(get, hashes, func(b []byte) bool { return writeV11(stream, b) })
+	v11.ServeCode(get, hashes, func(b []byte) bool { return writeV11Until(ctx, stream, b) })
 	log.Info("code_by_hash: served", "peer", shortPeer(pid), "hashes", len(hashes))
 }

@@ -216,7 +216,7 @@ func (s *Responder) Respond(proto string, req []byte) []byte {
 		if s.State == nil {
 			return nil
 		}
-		return s.State.Lookup(h)
+		return s.State.Lookup(h) // a loopback answer is complete before the next request
 	}
 	switch proto {
 	case syncwire.ProtocolBodiesByRangeV2:
