@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -46,7 +47,8 @@ type JoinOptions struct {
 	StatusWait time.Duration
 	// RequestTimeout bounds one request (default 60 s).
 	RequestTimeout time.Duration
-	// Pause is the least time between two rounds over the peers (default 15 s).
+	// Pause is the first pause between two rounds over the peers (default 15 s); it
+	// doubles up to 5 minutes while no round brings a new twig.
 	// Rounds is how often the peers are asked for their pivots before the fetch
 	// ends with an error; 0 goes on until the context ends.
 	Pause  time.Duration
@@ -62,17 +64,13 @@ func refused(format string, a ...interface{}) error {
 	return fmt.Errorf("%w: %w", ErrJoinRefused, fmt.Errorf(format, a...))
 }
 
-// stepRounds is how often the sources of an anchored pivot are asked for one
-// piece before the pivot, with all that was fetched for it, is given up.
-const stepRounds = 10
-
 // sources are the peers serving one pivot, in the order in which they are asked.
 type sources struct {
 	ctx     context.Context
 	timeout time.Duration // one request
-	pause   time.Duration // between two rounds
 	peers   []*Peer
 	faults  map[*Peer]int // failed answers, over all pivots
+	kept    *kept
 	log     log.Logger
 }
 
@@ -92,42 +90,88 @@ func (s *sources) askLast(err error) {
 	}
 }
 
-// settled reports whether asking the same peer for the same bytes again is of no
-// use: they were refused, or the peer doesn't have them.
-func settled(err error) bool {
-	var code *syncwire.CodeError
-	return errors.Is(err, ErrJoinRefused) || errors.Is(err, ErrTwigsFault) ||
-		errors.As(err, &code) && code.Code == syncwire.CodeResourceUnavailable
+// try asks the sources in turn, each once, until f takes an answer. One that fails
+// is asked last.
+func (s *sources) try(what string, f func(p *Peer) error) error {
+	last := errors.New("no peers")
+	for n := len(s.peers); n > 0; n-- {
+		p := s.peers[0]
+		err := f(p)
+		if err == nil {
+			return nil
+		}
+		if s.ctx.Err() != nil {
+			return s.ctx.Err()
+		}
+		s.log.Warn("state sync: source failed, it is asked last", "peer", p, "step", what, "err", err)
+		s.askLast(err)
+		last = err
+	}
+	return fmt.Errorf("state sync: %s: no source left: %w", what, last)
 }
 
-// try asks the sources in turn until f takes an answer. One that fails is asked
-// last. After a full round it begins again, for at most this many rounds with a
-// pause between them, unless no other answer is to be expected.
-func (s *sources) try(what string, rounds int, f func(p *Peer) error) error {
-	last := errors.New("no peers")
-	for round := 1; ; round++ {
-		again := false
-		for n := len(s.peers); n > 0; n-- {
-			p := s.peers[0]
-			err := f(p)
-			if err == nil {
-				return nil
-			}
-			if s.ctx.Err() != nil {
-				return s.ctx.Err()
-			}
-			s.log.Warn("state sync: source failed, it is asked last", "peer", p, "step", what, "err", err)
-			s.askLast(err)
-			last, again = err, again || !settled(err)
-		}
-		if !again || round >= rounds {
-			return fmt.Errorf("state sync: %s: no source left: %w", what, last)
-		}
-		s.log.Warn("state sync: every source failed, asking them again", "step", what, "round", round, "of", rounds, "in", s.pause)
-		if err := sleep(s.ctx, s.pause); err != nil {
-			return err
+// kept holds the verified twigs and codes between two rounds, for the same pivot or
+// for another one. A twig is bound to its two roots, not to a pivot, so it is used
+// again where the manifest in force has the same roots for it.
+type kept struct {
+	twigs []syncwire.ServedTwig
+	have  []bool
+	n     int // twigs that are there
+	codes map[types.Hash][]byte
+}
+
+// refit goes over to another manifest. Every twig is verified against it again, and
+// the others are let go, so that no more than one state is in memory.
+func (k *kept) refit(roots []syncwire.TwigRoots, nextSlot uint64) {
+	old := *k
+	k.twigs, k.have, k.n = make([]syncwire.ServedTwig, len(roots)), make([]bool, len(roots)), 0
+	for i := range min(len(old.twigs), len(roots)) {
+		tw := old.twigs[i]
+		if old.have[i] && tw.Roots == roots[i] && checkTwig(syncwire.TwigChunk{TwigID: tw.ID, Bits: tw.Bits, Records: tw.Records}, roots[i], nextSlot) == nil {
+			k.put(tw)
 		}
 	}
+}
+
+func (k *kept) put(tw syncwire.ServedTwig) {
+	if !k.have[tw.ID] {
+		k.have[tw.ID] = true
+		k.n++
+	}
+	k.twigs[tw.ID] = tw
+}
+
+// missing returns the first run of twigs that are not there, up to most.
+func (k *kept) missing(from, most uint64) (first, count uint64) {
+	for first = from; first < uint64(len(k.have)) && k.have[first]; first++ {
+	}
+	for count < most && first+count < uint64(len(k.have)) && !k.have[first+count] {
+		count++
+	}
+	return first, count
+}
+
+// forgetUnnamed lets go of the twigs with a live record that has no preimage. Those
+// are the only ones that can differ between two sources and yet verify.
+func (k *kept) forgetUnnamed() {
+	for i := range k.twigs {
+		if k.have[i] && slices.ContainsFunc(k.twigs[i].Records, func(r syncwire.Record) bool { return r.Kind == syncwire.KindLive }) {
+			k.twigs[i], k.have[i] = syncwire.ServedTwig{}, false
+			k.n--
+		}
+	}
+}
+
+// maxPause bounds the pause between two rounds.
+const maxPause = 5 * time.Minute
+
+// nextPause doubles the pause after a round that brought no new twig, and begins
+// again with the first one after a round that did.
+func nextPause(pause, first time.Duration, more bool) time.Duration {
+	if more {
+		return first
+	}
+	return max(first, min(2*pause, maxPause))
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -142,10 +186,9 @@ func sleep(ctx context.Context, d time.Duration) error {
 // manifest fetches every twig root and next_slot. The state root settles neither
 // alone: the page that ends at the last twig settles the twig count, and the
 // records of the last twig settle next_slot. So one peer gives all pages and the
-// last twig before the values are used, and the next one begins again. One round:
-// little is lost with the pivot so far, and another one may be on offer.
+// last twig before the values are used, and the next one begins again.
 func (s *sources) manifest(pivot uint64, pivotHash types.Hash, root types.Hash, opts JoinOptions) (nextSlot uint64, roots []syncwire.TwigRoots, err error) {
-	err = s.try("manifest", 1, func(p *Peer) (err error) {
+	err = s.try("manifest", func(p *Peer) (err error) {
 		nextSlot, roots, err = manifestFrom(p, s.call, pivot, pivotHash, root, opts)
 		return err
 	})
@@ -212,40 +255,46 @@ func checkTwig(c syncwire.TwigChunk, want syncwire.TwigRoots, nextSlot uint64) e
 	return nil
 }
 
-// twigs fetches every twig. The twigs of an answer are taken over only when all
-// of them are verified.
+// twigs fetches every twig that isn't there yet. The twigs of an answer are taken
+// over only when all of them are verified.
 func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.TwigRoots, opts JoinOptions) ([]syncwire.ServedTwig, error) {
-	twigCount := uint64(len(roots))
-	twigs := make([]syncwire.ServedTwig, 0, twigCount)
-	for uint64(len(twigs)) < twigCount {
-		next := uint64(len(twigs))
-		count := min(uint64(opts.TwigBatch), twigCount-next)
-		if err := s.try("twigs", stepRounds, func(p *Peer) error {
+	k := s.kept
+	k.refit(roots, nextSlot)
+	if k.n > 0 {
+		s.log.Info("state sync: twigs of an earlier round are used again", "twigs", k.n, "of", len(roots))
+	}
+	next := uint64(0)
+	for {
+		first, count := k.missing(next, uint64(opts.TwigBatch))
+		if count == 0 {
+			return k.twigs, nil
+		}
+		next = first
+		if err := s.try("twigs", func(p *Peer) error {
 			var chunks []syncwire.TwigChunk
-			req := syncwire.TwigsRequest{PivotHash: pivotHash, FirstTwig: next, TwigCount: uint32(count), FromSlot: next * syncwire.TwigSize, MaxBytes: opts.TwigBytes}
+			req := syncwire.TwigsRequest{PivotHash: pivotHash, FirstTwig: first, TwigCount: uint32(count), FromSlot: first * syncwire.TwigSize, MaxBytes: opts.TwigBytes}
 			if err := s.call(func(c context.Context) (err error) { chunks, _, err = p.Twigs(c, req); return }); err != nil {
 				return err
 			}
 			if len(chunks) == 0 { // an END alone says nothing wrong
-				return fmt.Errorf("no twig from %d", next)
+				return fmt.Errorf("no twig from %d", first)
 			}
-			got := make([]syncwire.ServedTwig, 0, len(chunks))
 			for _, c := range chunks {
 				if err := checkTwig(c, roots[c.TwigID], nextSlot); err != nil {
 					return err
 				}
-				got = append(got, syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
 			}
-			twigs = append(twigs, got...)
+			for _, c := range chunks {
+				k.put(syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
+			}
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		if len(twigs)%4096 < int(opts.TwigBatch) {
-			s.log.Info("state sync: twigs", "fetched", len(twigs), "of", twigCount)
+		if k.n%4096 < int(opts.TwigBatch) {
+			s.log.Info("state sync: twigs", "fetched", k.n, "of", len(roots))
 		}
 	}
-	return twigs, nil
 }
 
 // FetchBundle downloads the state of a committed pivot from peers and writes
@@ -258,7 +307,7 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 //
 // The highest pivot comes first. One that can't be fetched is given up for the
 // next that is on offer; after all of them the peers are asked for their pivots
-// again, opts.Pause later.
+// again, after a pause that grows. What was verified is kept for the next round.
 func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapshotjoin.Manifest, error) {
 	lg := opts.Logger
 	if lg == nil {
@@ -288,7 +337,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	// 1. The pivots on offer; the peers advertising one serve it.
 	deadline := started.Add(opts.StatusWait)
 	faults, givenUp := map[*Peer]int{}, map[pivotID]int{}
-	seen := false
+	verified, pause, seen := &kept{codes: map[types.Hash][]byte{}}, opts.Pause, false
 	for round := 1; ; round++ {
 		offers := askPivots(ctx, peers, opts, lg)
 		for len(offers) == 0 && !seen && ctx.Err() == nil && time.Now().Before(deadline) {
@@ -308,10 +357,10 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 			}
 			return a.number > b.number
 		})
-		last := errors.New("no peer serves a pivot")
+		last, before := errors.New("no peer serves a pivot"), verified.n
 		for _, o := range offers {
 			sort.SliceStable(o.peers, func(i, j int) bool { return faults[o.peers[i]] < faults[o.peers[j]] })
-			src := &sources{ctx: ctx, timeout: opts.RequestTimeout, pause: opts.Pause, peers: o.peers, faults: faults, log: lg}
+			src := &sources{ctx: ctx, timeout: opts.RequestTimeout, peers: o.peers, faults: faults, kept: verified, log: lg}
 			lg.Info("state sync: pivot chosen", "pivot", o.number, "hash", o.hash, "sources", len(o.peers))
 			st, err := fetchPivot(src, id, o.pivotID, opts)
 			if err == nil {
@@ -327,8 +376,11 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 		if opts.Rounds > 0 && round >= opts.Rounds {
 			return nil, fmt.Errorf("state sync: no pivot fetched in %d rounds: %w", round, last)
 		}
-		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", opts.Pause, "err", last)
-		if err := sleep(ctx, opts.Pause); err != nil {
+		if round > 1 || verified.n > before {
+			pause = nextPause(pause, opts.Pause, verified.n > before)
+		}
+		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", pause, "keptTwigs", verified.n, "err", last)
+		if err := sleep(ctx, pause); err != nil {
 			return nil, err
 		}
 	}
@@ -379,7 +431,8 @@ type pivotState struct {
 	twigs             []syncwire.ServedTwig
 	rows              []*plainRow
 	slots, live       uint64
-	codes             map[types.Hash][]byte
+	codes             map[types.Hash][]byte // may hold more than this state needs
+	codeCount         int
 }
 
 // fetchPivot fetches and verifies the state of one pivot. It writes nothing.
@@ -390,7 +443,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 	// headers P..max(P-255, 1) over bodies_by_range/2.
 	var anchor *snapshotjoin.Anchor
 	var pivotHdr, postHdr *block.Header
-	if err := src.try("anchor", 1, func(p *Peer) error {
+	if err := src.try("anchor", func(p *Peer) error {
 		var rep *CommitQCReply
 		if err := call(func(c context.Context) (err error) {
 			rep, err = p.CommitQC(c, syncwire.CommitQCRequest{Number: pivot + 1})
@@ -452,7 +505,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 
 	// 3. Block P.
 	var blk *block.Block
-	if err := src.try("pivot block", stepRounds, func(p *Peer) error {
+	if err := src.try("pivot block", func(p *Peer) error {
 		var res *RangeV2Result
 		if err := call(func(c context.Context) (err error) {
 			res, err = p.Range(c, syncwire.RangeRequest{Start: pivot, Count: 1})
@@ -489,6 +542,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 	rows, slots, live, err := plainRows(twigs)
 	if err != nil {
 		src.askLast(err)
+		src.kept.forgetUnnamed()
 		return nil, err
 	}
 	need := map[types.Hash]bool{}
@@ -497,10 +551,12 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 			need[r.acct.CodeHash] = true
 		}
 	}
-	codes := map[types.Hash][]byte{}
+	codes := src.kept.codes
 	var want []syncwire.Hash
 	for h := range need {
-		want = append(want, syncwire.Hash(h))
+		if codes[h] == nil {
+			want = append(want, syncwire.Hash(h))
+		}
 	}
 	sort.Slice(want, func(i, j int) bool { return bytes.Compare(want[i][:], want[j][:]) < 0 })
 	for len(want) > 0 {
@@ -509,7 +565,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 			n = syncwire.MaxCodeHashes
 		}
 		batch := want[:n]
-		if err := src.try("code", stepRounds, func(p *Peer) error {
+		if err := src.try("code", func(p *Peer) error {
 			var got [][]byte
 			if err := call(func(c context.Context) (err error) { got, err = p.Code(c, batch); return }); err != nil {
 				return err
@@ -531,7 +587,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 	}
 
 	return &pivotState{pivotID: at, anchor: anchor, pivotHdr: pivotHdr, postHdr: postHdr, blk: blk, nextSlot: nextSlot,
-		twigs: twigs, rows: rows, slots: slots, live: live, codes: codes}, nil
+		twigs: twigs, rows: rows, slots: slots, live: live, codes: codes, codeCount: len(need)}, nil
 }
 
 // bundle writes the state to opts.Dir.
@@ -552,7 +608,7 @@ func (st *pivotState) bundle(opts JoinOptions, chainID uint64, started time.Time
 		return nil, err
 	}
 	lg.Info("state sync: bundle fetched", "pivot", st.number, "root", root, "twigs", len(st.twigs), "accounts", len(st.rows),
-		"storageSlots", st.slots, "codes", len(st.codes), "elapsed", time.Since(started).Round(time.Millisecond))
+		"storageSlots", st.slots, "codes", st.codeCount, "elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
 }
 

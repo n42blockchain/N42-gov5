@@ -340,6 +340,41 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 	}
 }
 
+// The pause between two rounds grows, and the end of the context ends the join.
+func TestStateSyncJoinPausesGrow(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	var at []time.Time
+	busy := v11.LoopbackPeer("busy", resp, func(proto string, _, reply []byte) []byte {
+		switch proto {
+		case syncwire.ProtocolQMDBStatus:
+			at = append(at, time.Now())
+		case syncwire.ProtocolQMDBManifest:
+			return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+		}
+		return reply
+	})
+	fetch := func(ctx context.Context, pause time.Duration, rounds int) error {
+		_, err := v11.FetchBundle(ctx, []*v11.Peer{busy}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: pause, Rounds: rounds})
+		return err
+	}
+	const pause = 20 * time.Millisecond
+	if err := fetch(context.Background(), pause, 4); err == nil || len(at) != 4 {
+		t.Fatalf("%d rounds: %v", len(at), err)
+	}
+	for i, want := 1, pause; i < len(at); i, want = i+1, 2*want {
+		if got := at[i].Sub(at[i-1]); got < want {
+			t.Errorf("round %d came %s after the one before, want at least %s", i+1, got, want)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := fetch(ctx, time.Hour, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("after the end of the context: %v", err)
+	}
+}
+
 func mustEncode(t *testing.T, b *block.Block) []byte {
 	t.Helper()
 	enc, err := v11.EncodeBlockPayload(b)

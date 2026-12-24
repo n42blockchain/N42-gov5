@@ -45,7 +45,7 @@ func snapPeer(name string, snap *Snapshot) *Peer {
 }
 
 func testSources(peers ...*Peer) *sources {
-	return &sources{ctx: context.Background(), timeout: time.Minute, pause: time.Millisecond, peers: peers, faults: map[*Peer]int{}, log: log.New()}
+	return &sources{ctx: context.Background(), timeout: time.Minute, peers: peers, faults: map[*Peer]int{}, kept: &kept{}, log: log.New()}
 }
 
 // A first giver with a wrong next_slot costs only its turn: the next one gives the
@@ -109,7 +109,11 @@ func TestTwigsOfARefusedAnswerAreNotKept(t *testing.T) {
 	for i := range roots {
 		roots[i] = right.Twigs[i].Roots
 	}
-	src := testSources([]*Peer{snapPeer("first", &wrong), snapPeer("second", right)}...)
+	alone := testSources(snapPeer("first", &wrong))
+	if _, err := alone.twigs(right.PivotHash, right.NextSlot, roots, JoinOptions{TwigBatch: 3}); err == nil || alone.kept.n != 0 {
+		t.Fatalf("%d twigs kept of a refused answer: %v", alone.kept.n, err)
+	}
+	src := testSources(snapPeer("first", &wrong), snapPeer("second", right))
 	twigs, err := src.twigs(right.PivotHash, right.NextSlot, roots, JoinOptions{TwigBatch: 3})
 	if err != nil {
 		t.Fatal(err)
@@ -152,37 +156,66 @@ func TestSourceThatFailedIsAskedLast(t *testing.T) {
 	}
 }
 
-// After a full round the sources are asked again, with a pause between two rounds
-// and a limit on their number. A refused answer is not asked for again.
-func TestFurtherRoundsOverTheSources(t *testing.T) {
-	snap := testSnapshot(t, syncwire.TwigSize+9, false)
-	var a, b int
-	down := func(n int) bool { return n <= 3 }
-	timeout := errors.New("timeout")
-	src := testSources(failing(snapPeer("a", snap), &a, timeout, down), failing(snapPeer("b", snap), &b, timeout, down))
-	src.pause = 20 * time.Millisecond
-	begin := time.Now()
-	if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, []syncwire.TwigRoots{snap.Twigs[0].Roots, snap.Twigs[1].Roots}, JoinOptions{TwigBatch: 2}); err != nil || len(twigs) != 2 {
-		t.Fatalf("%d twigs: %v", len(twigs), err)
+// What was verified before a step failed is there in the next round, for the same
+// pivot and for another one with the same twigs.
+func TestVerifiedTwigsAreKept(t *testing.T) {
+	rootsOf := func(snap *Snapshot) (roots []syncwire.TwigRoots) {
+		for i := range snap.Twigs {
+			roots = append(roots, snap.Twigs[i].Roots)
+		}
+		return roots
 	}
-	if took := time.Since(begin); took < 3*src.pause {
-		t.Errorf("three rounds without an answer took %s", took)
-	}
-	for _, tc := range []struct {
-		err   error
-		asked int
-	}{{timeout, 4}, {refused("no"), 1}, {&syncwire.CodeError{Code: syncwire.CodeResourceUnavailable}, 1}, {&syncwire.CodeError{Code: syncwire.CodeRateLimited}, 4}} {
-		asked := 0
-		src := testSources(snapPeer("a", snap))
-		if err := src.try("x", 4, func(*Peer) error { asked++; return tc.err }); !errors.Is(err, tc.err) || asked != tc.asked {
-			t.Errorf("%v: asked %d times, want %d: %v", tc.err, asked, tc.asked, err)
+	snap, later := testSnapshot(t, 5*syncwire.TwigSize+9, false), testSnapshot(t, 6*syncwire.TwigSize+6, false)
+	same := 0
+	for i := range snap.Twigs {
+		if snap.Twigs[i].Roots == later.Twigs[i].Roots {
+			same++
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	src = testSources(snapPeer("a", snap))
-	src.ctx = ctx
-	if err := src.try("x", 4, func(*Peer) error { cancel(); return timeout }); !errors.Is(err, context.Canceled) {
-		t.Errorf("after the end of the context: %v", err)
+	if same != 5 {
+		t.Fatalf("%d twigs are the same in both states", same)
+	}
+	timeout := errors.New("timeout")
+	var asked int
+	src := testSources(failing(snapPeer("a", snap), &asked, timeout, func(n int) bool { return n == 5 }))
+	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, rootsOf(snap), JoinOptions{TwigBatch: 1}); !errors.Is(err, timeout) || src.kept.n != 4 {
+		t.Fatalf("%d twigs kept: %v", src.kept.n, err)
+	}
+	// The next round, for the same pivot: only twigs 4 and 5.
+	if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, rootsOf(snap), JoinOptions{TwigBatch: 1}); err != nil || len(twigs) != 6 || asked != 7 {
+		t.Fatalf("%d twigs after %d requests: %v", len(twigs), asked, err)
+	}
+	// Another pivot: only its last two twigs.
+	asked = 0
+	src.peers = []*Peer{failing(snapPeer("b", later), &asked, timeout, func(int) bool { return false })}
+	twigs, err := src.twigs(later.PivotHash, later.NextSlot, rootsOf(later), JoinOptions{TwigBatch: 1})
+	if err != nil || len(twigs) != 7 || asked != 2 {
+		t.Fatalf("%d twigs of the later state after %d requests: %v", len(twigs), asked, err)
+	}
+	for i, tw := range twigs {
+		if err := checkTwig(syncwire.TwigChunk{TwigID: tw.ID, Bits: tw.Bits, Records: tw.Records}, later.Twigs[i].Roots, later.NextSlot); err != nil || tw.ID != uint64(i) {
+			t.Errorf("twig %d at position %d: %v", tw.ID, i, err)
+		}
+	}
+	// One without a preimage is asked for again after the plain state was refused.
+	src.kept.twigs[3].Records = slices.Clone(src.kept.twigs[3].Records)
+	src.kept.twigs[3].Records[1] = syncwire.Record{Kind: syncwire.KindLive, Value: []byte{0}}
+	src.kept.forgetUnnamed()
+	if first, count := src.kept.missing(0, 9); first != 3 || count != 1 || src.kept.n != 6 {
+		t.Errorf("missing from %d: %d, %d kept", first, count, src.kept.n)
+	}
+}
+
+func TestPauseGrows(t *testing.T) {
+	first := 15 * time.Second
+	pause := first
+	for _, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		if pause = nextPause(pause, first, false); pause != want {
+			t.Errorf("pause %s, want %s", pause, want)
+		}
+	}
+	if pause = nextPause(pause, first, true); pause != first {
+		t.Errorf("pause %s after a round with new twigs", pause)
 	}
 }
 
