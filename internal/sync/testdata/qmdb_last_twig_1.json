@@ -5,7 +5,8 @@
   "A page is refused if a proof node whose whole span lies at or beyond twig_count is not the root of padding leaves (32 zero bytes) of that height.",
   "Only a page that ends at twig_count settles the count. The records of the last twig settle next_slot.",
   "All of it holds before anything is written.",
-  "The giver of what was refused is asked last, and the next one begins again from the first page."
+  "The giver of what was refused is asked last, and the next one begins again from the first page. Nobody is dropped for a difference alone.",
+  "A hollow last twig is the exception: an honest server can send it. It is not taken, nobody is charged, and another pivot is asked for."
  ],
  "format": [
   "payload is a ManifestPage and last_twig a TwigChunk of the last twig from its first slot, both as in the spec, in hex, before the framing (result code, length, snappy).",
@@ -13,7 +14,8 @@
   "root is the state root from the certified header. slots_written is the true next_slot and is not known to a receiver.",
   "refused_by names the first step that refuses: 'page', 'no page that ends at twig_count', 'last twig' (bits, records with their kinds, leaf root).",
   "control names the case of the same state that is taken, and put_right what differs in it.",
-  "joins: givers are cases, asked from the first on. asked and order_after count givers from 0: who is asked for the manifest, and the order for what comes next."
+  "joins: givers are cases, the first is asked first; givers are counted from 0. Binding: the verdict, next_slot, and asked_last, the giver that is asked after all the others.",
+  "gov5 is not binding: whom this client asks for the manifest (asked), and its order for what comes next (order_after). The spec leaves the order of the others open."
  ],
  "cases": [
   {
@@ -265,7 +267,7 @@
   {
    "name": "hollow-last-twig-of-40-slots",
    "verdict": "refused",
-   "reason": "HOLLOW for the last twig is refused: one record shows no slots. Here 2048 slots are claimed and 40 were written.",
+   "reason": "HOLLOW for the last twig is not taken: one record shows no slots. An honest server can send it, so another pivot is asked for and nobody is charged. Here 2048 slots are claimed and 40 were written, which a receiver cannot see.",
    "refused_by": "last twig",
    "control": "dead-last-twig-of-40-slots",
    "put_right": "next_slot, and a record for each slot",
@@ -296,7 +298,7 @@
   {
    "name": "hollow-last-twig-of-2048-slots",
    "verdict": "refused",
-   "reason": "HOLLOW for the last twig is refused: one record shows no slots. next_slot is right here and the giver may be honest: another pivot is asked for and nobody is charged.",
+   "reason": "HOLLOW for the last twig is not taken: one record shows no slots. An honest server can send it, so another pivot is asked for and nobody is charged. Here next_slot is right.",
    "refused_by": "last twig",
    "control": "dead-last-twig-of-2048-slots",
    "put_right": "a record for each slot",
@@ -354,15 +356,18 @@
     "six-twigs"
    ],
    "next_slot": 10249,
-   "asked": [
-    0,
-    1
-   ],
-   "order_after": [
-    1,
-    2,
-    0
-   ]
+   "asked_last": 0,
+   "gov5": {
+    "asked": [
+     0,
+     1
+    ],
+    "order_after": [
+     1,
+     2,
+     0
+    ]
+   }
   },
   {
    "name": "first-giver-one-slot-too-low",
@@ -375,15 +380,18 @@
     "six-twigs"
    ],
    "next_slot": 10249,
-   "asked": [
-    0,
-    1
-   ],
-   "order_after": [
-    1,
-    2,
-    0
-   ]
+   "asked_last": 0,
+   "gov5": {
+    "asked": [
+     0,
+     1
+    ],
+    "order_after": [
+     1,
+     2,
+     0
+    ]
+   }
   },
   {
    "name": "first-giver-right",
@@ -395,14 +403,16 @@
     "six-twigs"
    ],
    "next_slot": 10249,
-   "asked": [
-    0
-   ],
-   "order_after": [
-    0,
-    1,
-    2
-   ]
+   "gov5": {
+    "asked": [
+     0
+    ],
+    "order_after": [
+     0,
+     1,
+     2
+    ]
+   }
   }
  ]
 }

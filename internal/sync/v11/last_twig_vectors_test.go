@@ -23,7 +23,7 @@ import (
 // (TestLastTwigVectorsAreTheTrees) from a tree.
 const (
 	lastTwigVectorsFile   = "../testdata/qmdb_last_twig_1.json"
-	lastTwigVectorsSHA256 = "6c9601df3df08fad94a5cdbb76bcd3862243e23aa9cda62f99a5dc3e973712b8"
+	lastTwigVectorsSHA256 = "d81776f3332c0e1d3f927a288cab50563d7753279621e44820abacfbfa17b9b3"
 )
 
 type lastTwigCase struct {
@@ -44,13 +44,16 @@ type lastTwigCase struct {
 }
 
 type lastTwigJoin struct {
-	Name       string   `json:"name"`
-	Verdict    string   `json:"verdict"`
-	Control    string   `json:"control"`
-	Givers     []string `json:"givers"`
-	NextSlot   uint64   `json:"next_slot"`
-	Asked      []int    `json:"asked"`
-	OrderAfter []int    `json:"order_after"`
+	Name      string   `json:"name"`
+	Verdict   string   `json:"verdict"`
+	Control   string   `json:"control"`
+	Givers    []string `json:"givers"`
+	NextSlot  uint64   `json:"next_slot"`
+	AskedLast *int     `json:"asked_last"`
+	Gov5      struct { // not binding for another client
+		Asked      []int `json:"asked"`
+		OrderAfter []int `json:"order_after"`
+	} `json:"gov5"`
 }
 
 func unhex(t *testing.T, s string) []byte {
@@ -230,15 +233,18 @@ func TestLastTwigVectors(t *testing.T) {
 			if nextSlot != j.NextSlot || uint64(len(roots)) != (j.NextSlot+syncwire.TwigSize-1)/syncwire.TwigSize {
 				t.Errorf("next_slot %d with %d twigs, want %d", nextSlot, len(roots), j.NextSlot)
 			}
-			if !slices.Equal(asked, j.Asked) {
-				t.Errorf("asked %v, want %v", asked, j.Asked)
+			if !slices.Equal(asked, j.Gov5.Asked) {
+				t.Errorf("asked %v, want %v", asked, j.Gov5.Asked)
 			}
 			var order []int
 			for _, p := range src.peers {
 				order = append(order, slices.Index(peers, p))
 			}
-			if !slices.Equal(order, j.OrderAfter) {
-				t.Errorf("the order afterwards is %v, want %v", order, j.OrderAfter)
+			if (j.AskedLast == nil) != (cases[j.Givers[0]].Verdict == "taken") || j.AskedLast != nil && order[len(order)-1] != *j.AskedLast {
+				t.Errorf("the order afterwards is %v, asked last must be %v", order, j.AskedLast)
+			}
+			if !slices.Equal(order, j.Gov5.OrderAfter) {
+				t.Errorf("the order afterwards is %v, want %v", order, j.Gov5.OrderAfter)
 			}
 		})
 	}

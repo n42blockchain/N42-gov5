@@ -45,14 +45,20 @@ type ltCase struct {
 }
 
 type ltJoin struct {
-	Name       string   `json:"name"`
-	Verdict    string   `json:"verdict"`
-	Reason     string   `json:"reason"`
-	Control    string   `json:"control,omitempty"`
-	Givers     []string `json:"givers"`
-	NextSlot   uint64   `json:"next_slot"`
-	Asked      []int    `json:"asked"`
-	OrderAfter []int    `json:"order_after"`
+	Name     string   `json:"name"`
+	Verdict  string   `json:"verdict"`
+	Reason   string   `json:"reason"`
+	Control  string   `json:"control,omitempty"`
+	Givers   []string `json:"givers"`
+	NextSlot uint64   `json:"next_slot"`
+	Last     *int     `json:"asked_last,omitempty"`
+	Gov5     ltOrder  `json:"gov5"`
+}
+
+// ltOrder is what this client does and the spec leaves open.
+type ltOrder struct {
+	Asked      []int `json:"asked"`
+	OrderAfter []int `json:"order_after"`
 }
 
 type ltFile struct {
@@ -273,13 +279,13 @@ func lastTwigVectors(t *testing.T) ltFile {
 		Pages: []ltPage{page(refused, four.page(4*TwigSize+1, 0, 4, []Hash{nullLevel[2]}))}})
 
 	// A last twig without a live slot, partly and wholly written.
-	const deadHollow = "HOLLOW for the last twig is refused: one record shows no slots."
+	const deadHollow = "HOLLOW for the last twig is not taken: one record shows no slots. An honest server can send it, so another pivot is asked for and nobody is charged."
 	some := newLTState(2, TwigSize+40, func(i int) bool { return i >= TwigSize || i%5 == 0 })
 	add(some, ltCase{Name: "dead-last-twig-of-40-slots", Verdict: taken,
 		Reason: "40 DEAD records fold to the leaf root with zero leaves behind them.",
 		Pages:  []ltPage{page(taken, some.page(some.t.NextSlot(), 0, 2, some.proof(0, 2)))}, LastTwig: some.chunk(some.records(t))})
 	add(some, ltCase{Name: "hollow-last-twig-of-40-slots", Verdict: refused, RefusedBy: "last twig",
-		Reason:  deadHollow + " Here 2048 slots are claimed and 40 were written.",
+		Reason:  deadHollow + " Here 2048 slots are claimed and 40 were written, which a receiver cannot see.",
 		Control: "dead-last-twig-of-40-slots", PutRight: "next_slot, and a record for each slot",
 		Pages:    []ltPage{page(taken, some.page(2*TwigSize, 0, 2, some.proof(0, 2)))},
 		LastTwig: some.chunk([][]byte{ltHollow(some.t.twigs[1].leafRoot)})})
@@ -289,7 +295,7 @@ func lastTwigVectors(t *testing.T) ltFile {
 		Reason: "A full and wholly dead last twig, sent record by record.",
 		Pages:  []ltPage{pageFull}, LastTwig: full.chunk(full.records(t))})
 	add(full, ltCase{Name: "hollow-last-twig-of-2048-slots", Verdict: refused, RefusedBy: "last twig",
-		Reason:  deadHollow + " next_slot is right here and the giver may be honest: another pivot is asked for and nobody is charged.",
+		Reason:  deadHollow + " Here next_slot is right.",
 		Control: "dead-last-twig-of-2048-slots", PutRight: "a record for each slot",
 		Pages: []ltPage{pageFull}, LastTwig: full.chunk([][]byte{ltHollow(full.t.twigs[1].leafRoot)})})
 
@@ -318,7 +324,8 @@ func lastTwigVectors(t *testing.T) ltFile {
 			"A page is refused if a proof node whose whole span lies at or beyond twig_count is not the root of padding leaves (32 zero bytes) of that height.",
 			"Only a page that ends at twig_count settles the count. The records of the last twig settle next_slot.",
 			"All of it holds before anything is written.",
-			"The giver of what was refused is asked last, and the next one begins again from the first page.",
+			"The giver of what was refused is asked last, and the next one begins again from the first page. Nobody is dropped for a difference alone.",
+			"A hollow last twig is the exception: an honest server can send it. It is not taken, nobody is charged, and another pivot is asked for.",
 		},
 		Format: []string{
 			"payload is a ManifestPage and last_twig a TwigChunk of the last twig from its first slot, both as in the spec, in hex, before the framing (result code, length, snappy).",
@@ -326,19 +333,20 @@ func lastTwigVectors(t *testing.T) ltFile {
 			"root is the state root from the certified header. slots_written is the true next_slot and is not known to a receiver.",
 			"refused_by names the first step that refuses: 'page', 'no page that ends at twig_count', 'last twig' (bits, records with their kinds, leaf root).",
 			"control names the case of the same state that is taken, and put_right what differs in it.",
-			"joins: givers are cases, asked from the first on. asked and order_after count givers from 0: who is asked for the manifest, and the order for what comes next.",
+			"joins: givers are cases, the first is asked first; givers are counted from 0. Binding: the verdict, next_slot, and asked_last, the giver that is asked after all the others.",
+			"gov5 is not binding: whom this client asks for the manifest (asked), and its order for what comes next (order_after). The spec leaves the order of the others open.",
 		},
 		Cases: cases,
 		Joins: []ltJoin{
 			{Name: "first-giver-one-slot-too-high", Verdict: taken, Control: "first-giver-right",
 				Reason: "The first giver is refused at the last twig, the second gives everything from the first page on, the first is asked last.",
-				Givers: []string{"next-slot-one-too-high", "six-twigs", "six-twigs"}, NextSlot: n6, Asked: []int{0, 1}, OrderAfter: []int{1, 2, 0}},
+				Givers: []string{"next-slot-one-too-high", "six-twigs", "six-twigs"}, NextSlot: n6, Last: new(int), Gov5: ltOrder{Asked: []int{0, 1}, OrderAfter: []int{1, 2, 0}}},
 			{Name: "first-giver-one-slot-too-low", Verdict: taken, Control: "first-giver-right",
 				Reason: "As above, with one slot too few.",
-				Givers: []string{"next-slot-one-too-low", "six-twigs", "six-twigs"}, NextSlot: n6, Asked: []int{0, 1}, OrderAfter: []int{1, 2, 0}},
+				Givers: []string{"next-slot-one-too-low", "six-twigs", "six-twigs"}, NextSlot: n6, Last: new(int), Gov5: ltOrder{Asked: []int{0, 1}, OrderAfter: []int{1, 2, 0}}},
 			{Name: "first-giver-right", Verdict: taken,
 				Reason: "Nobody else is asked and the order stays.",
-				Givers: []string{"six-twigs", "six-twigs", "six-twigs"}, NextSlot: n6, Asked: []int{0}, OrderAfter: []int{0, 1, 2}},
+				Givers: []string{"six-twigs", "six-twigs", "six-twigs"}, NextSlot: n6, Gov5: ltOrder{Asked: []int{0}, OrderAfter: []int{0, 1, 2}}},
 		},
 	}
 }
