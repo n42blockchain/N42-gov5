@@ -24,9 +24,11 @@ import (
 
 // The leader forms the CommitQC of its view. On the chain of the commit known here it
 // commits and sends the Decide. On another chain the halt comes first: no Decide leaves,
-// nothing is committed, and lock and last commit stay.
+// nothing is committed, and lock and last commit stay. The same with commit votes that come
+// after the view.
 func TestOwnCommitQCOfAnotherChain(t *testing.T) {
-	for _, other := range []bool{false, true} {
+	for i := range 4 {
+		other, late := i%2 == 1, i > 1
 		a, h := ledView(t, 21)
 		c := csChain()
 		parent := aaHash(20)
@@ -42,6 +44,14 @@ func TestOwnCommitQCOfAnotherChain(t *testing.T) {
 		if err := a.e.TakeCommitQC(&known, "test"); err != nil {
 			t.Fatal(err)
 		}
+		if late {
+			a.e.mu.Lock()
+			err := a.e.advanceToView(22)
+			a.e.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		a.outs()
 		before := a.state()
 		for _, i := range a.others()[:2] {
@@ -49,7 +59,13 @@ func TestOwnCommitQCOfAnotherChain(t *testing.T) {
 		}
 		outs, s := a.outs(), a.state()
 		if !other {
-			if committedOnce(t, outs, h); s.Committed != 21 || halts != 0 {
+			decides := 0
+			for _, o := range outs {
+				if o.Message != nil && o.Message.Type == MsgDecide {
+					decides++
+				}
+			}
+			if committedOnce(t, outs, h); decides != 1 || s.Committed != 21 || halts != 0 {
 				t.Fatalf("state %+v, %d halts", s, halts)
 			}
 			continue

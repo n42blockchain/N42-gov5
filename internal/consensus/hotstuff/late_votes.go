@@ -150,6 +150,10 @@ func (e *ConsensusEngine) countLateCommitVote(cv *CommitVote) error {
 	}
 	log.Info("hotstuff: late commit votes reached the quorum", "view", rec.view,
 		"blockHash", qc.BlockHash, "currentView", e.roundState.CurrentView())
+	if !e.takesCommit(qc) {
+		rec.open = nil // on another chain than a commit known here: no Decide for it
+		return nil
+	}
 	if err := e.emit(EngineOutput{Type: OutputBroadcast, Message: &ConsensusMsg{
 		Type: MsgDecide, Payload: &Decide{View: rec.view, BlockHash: qc.BlockHash, CommitQC: qc.Clone()},
 	}}); err != nil {
