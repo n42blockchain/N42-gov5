@@ -154,16 +154,16 @@ func (s *Service) fetchBlockByHash(hash types.Hash, maxView uint64, take func(bl
 		go s.alignAndImport(blk, maxView)
 		return
 	}
-	f := s.fetchOf()
-	defer f.release()
-	s.requestByHash(hash, maxView, take, f)
-}
-
-// requestByHash asks the connected peers for the block and imports the first right
-// copy. f is nil on a chain without profile 1; else that copy ends the transfers of
-// the others, and a peer that is still sending for f is not asked again.
-func (s *Service) requestByHash(hash types.Hash, maxView uint64, take func(block.IBlock) bool, f *bodyFetch) {
-	taken := func(blk block.IBlock) bool { return take != nil && take(blk) }
+	if s.profile1Chain() {
+		road := roadEngine
+		if take != nil {
+			road = roadHeader
+		}
+		f := s.joinFetch(hash, road, fetchWant{maxView: maxView, take: take})
+		defer f.release()
+		s.askPeers(f)
+		return
+	}
 	protoID := protocol.ID(p2p.RPCBlockByHashTopicV1 + s.cfg.p2p.Encoding().ProtocolSuffix())
 	say := log.Info
 	if take != nil {
@@ -171,15 +171,8 @@ func (s *Service) requestByHash(hash types.Hash, maxView uint64, take func(block
 	}
 	say("fetch-on-miss: requesting block", "hash", hash.Hex()[:12], "peers", len(s.cfg.p2p.Peers().Connected()))
 	for _, pid := range s.cfg.p2p.Peers().Connected() {
-		if !f.ask(pid) {
-			continue
-		}
 		go func(pid peer.ID) {
-			defer f.answered(pid)
-			if !f.turn(pid) {
-				return
-			}
-			ctx, cancel := context.WithTimeout(f.context(s.ctx), 5*time.Second)
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 			defer cancel()
 			stream, err := s.cfg.p2p.Host().NewStream(ctx, pid, protoID)
 			if err != nil {
@@ -193,8 +186,7 @@ func (s *Service) requestByHash(hash types.Hash, maxView uint64, take func(block
 			// then writes the block back on the same stream. Closing the write half
 			// here tears the stream down before the response can be read (observed
 			// as "read status code: EOF").
-			blk, done, err := s.readFetched(stream, pid, hash, f)
-			defer done()
+			blk, err := ReadChunkedBlock(stream, s.cfg.p2p, true)
 			if err != nil {
 				// Debug: with the fan-out, most peers legitimately answer
 				// "block not found" — only aggregate failure is interesting.
@@ -206,14 +198,12 @@ func (s *Service) requestByHash(hash types.Hash, maxView uint64, take func(block
 				return // peer returned the wrong block
 			}
 			if taken(blk) {
-				f.found()
 				return
 			}
 			// Before this copy keeps those of the other peers out.
 			if !s.headerViewAtMost("fetch", blk, maxView) || !s.bodyFits("fetch", blk) {
 				return
 			}
-			f.found()
 			// Every connected peer answers the same request with its own copy;
 			// importing them all decodes the block once per copy, and each
 			// copy waits on the chain lock holding its decoded transactions

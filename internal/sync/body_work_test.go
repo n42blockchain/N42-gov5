@@ -123,3 +123,30 @@ func TestFetchedBodyWork(t *testing.T) {
 	release[0]()
 	x.wait("the block", func() bool { return x.has(b) })
 }
+
+// brokenBodyChain fails in the check of a body.
+type brokenBodyChain struct{ *boundChain }
+
+func (brokenBodyChain) CheckBlockBody(block.IBlock) error { panic("the check of the body") }
+
+// However the work on a body ends, its decoding place is free then.
+func TestBodyWorkPlaceIsFreed(t *testing.T) {
+	x := newBoundNet(t)
+	x.s.cfg.chain = brokenBodyChain{x.c}
+	b := family(1)[0]
+	x.view(10, b)
+	serve := func() *fakeStream {
+		from, to := newFakeStreamPair("a peer", "me")
+		go func() { _ = WriteBlockChunk(from, x.c, b); _ = from.Close() }()
+		return to
+	}
+	var charge *bodyCharge
+	require.Panics(t, func() {
+		_, _ = x.s.readPushedBlock(serve(), "a peer", &charge, func(*block.Header) {}, nil)
+	})
+	require.Empty(t, x.s.bodyWork.runs, "a push")
+	f := x.s.joinFetch(b.Hash(), roadEngine, fetchWant{maxView: anyView})
+	defer f.release()
+	require.Panics(t, func() { _, _, _ = x.s.readFetchedFrom(f, serve(), "a peer", func() {}) })
+	require.Empty(t, x.s.bodyWork.runs, "a fetched body")
+}

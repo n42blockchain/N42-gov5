@@ -24,16 +24,19 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
 	"github.com/n42blockchain/N42/lib/rlp"
+	"github.com/n42blockchain/N42/params"
 )
 
-// TestBodyMemory measures what the bound of all pots costs in memory. It fills every
-// pot with decoded blocks, then decodes as many more at one time as may be (maxBodyWork),
-// and prints the live heap, the heap in use and the peak of the process (VmHWM). It
-// runs only with N42_BODY_MEMORY=1; the sizes are
+// TestBodyMemory measures what the bounds on bodies cost in memory. It fills the pots
+// with decoded blocks up to the bound of all of them, takes the places beyond it, holds
+// answers by hash, then decodes maxBodyWork more at one time and drops them, ten times,
+// and prints the live heap, the heap in use and the peak of the process (VmHWM). The data
+// of the transactions doesn't compress. It runs only with N42_BODY_MEMORY=1; the rest are
 //
-//	N42_BODY_MEMORY_BLOCK_MB  a full block (4)
-//	N42_BODY_MEMORY_TOTAL_MB  the bound of all pots (maxBodyBytes)
-//	N42_BODY_MEMORY_TX_DATA   bytes of data in each transaction (0: plain transfers)
+//	N42_BODY_MEMORY_GAS_M    the gas limit of the chain in millions, of which a full block follows (30)
+//	N42_BODY_MEMORY_BEYOND   blocks in places beyond the bound of all pots (5)
+//	N42_BODY_MEMORY_ANSWERS  full blocks in answers by hash, encoded (8)
+//	N42_BODY_MEMORY_TX_DATA  bytes of data in each transaction (200; 0: plain transfers)
 //
 // The peak counts from the end of the preparation.
 func TestBodyMemory(t *testing.T) {
@@ -49,11 +52,11 @@ func TestBodyMemory(t *testing.T) {
 		require.NoError(t, err, name)
 		return n
 	}
-	full := env("BLOCK_MB", 4) << 20
-	total := env("TOTAL_MB", maxBodyBytes>>20) << 20
 	savedGossip, savedChunk := encoder.MaxGossipSize, encoder.MaxBlockChunkSize
 	defer func() { encoder.MaxGossipSize, encoder.MaxBlockChunkSize = savedGossip, savedChunk }()
-	encoder.MaxGossipSize, encoder.MaxBlockChunkSize = max(full, savedGossip), full
+	encoder.SetMaxBlockBytes(params.Profile1MaxBlockBytes)
+	gas := env("GAS_M", 30) * 1_000_000
+	full := params.Profile1LongestBlock(gas, params.Profile1MaxBlockBytes)
 
 	report := func(when string) {
 		var m runtime.MemStats
@@ -73,10 +76,10 @@ func TestBodyMemory(t *testing.T) {
 	}
 
 	x := newBoundNet(t)
-	x.s.bodies.total = total
-	wire, txs := fullBlockWire(t, x, int(full), int(env("TX_DATA", 0)))
-	fmt.Printf("block %d MiB with %d transactions, %d MiB on the wire; bound of all pots %d MiB; GOGC %q, GOMEMLIMIT %q\n",
-		full>>20, txs, len(wire)>>20, total>>20, os.Getenv("GOGC"), os.Getenv("GOMEMLIMIT"))
+	x.s.bodies.size = full
+	wire, enc, txs := fullBlockWire(t, x, int(full), int(env("TX_DATA", 200)))
+	fmt.Printf("%d M gas: a full block has %d bytes, this one %d with %d transactions, %d on the wire; GOGC %q, GOMEMLIMIT %q\n",
+		gas/1_000_000, full, len(enc), txs, len(wire), os.Getenv("GOGC"), os.Getenv("GOMEMLIMIT"))
 	debug.FreeOSMemory()
 	_ = os.WriteFile("/proc/self/clear_refs", []byte("5"), 0) // the peak counts from here
 	report("one block, encoded:")
@@ -104,29 +107,40 @@ func TestBodyMemory(t *testing.T) {
 		}
 		report(fmt.Sprintf("pot %d, %d blocks:", pot, n))
 	}
-	require.LessOrEqual(t, counted, total)
-
-	const atOnce = maxBodyWork
-	var wg gosync.WaitGroup
-	more, msgs := make([]*block.Block, atOnce), make([][]byte, atOnce)
-	for i := range atOnce {
-		wg.Go(func() { more[i], msgs[i] = decode() })
+	require.Equal(t, x.s.bodies.most(), counted)
+	for range env("BEYOND", 5) {
+		b, _ := decode()
+		held = append(held, b)
 	}
-	wg.Wait()
-	report(fmt.Sprintf("and %d decoded at one time:", atOnce))
+	report(fmt.Sprintf("%d blocks with those beyond:", len(held)))
+	var answers [][]byte
+	for range env("ANSWERS", 8) {
+		answers = append(answers, slices.Clone(enc))
+	}
+	report(fmt.Sprintf("and %d answers:", len(answers)))
+	for range 10 {
+		var wg gosync.WaitGroup
+		more, msgs := make([]*block.Block, maxBodyWork), make([][]byte, maxBodyWork)
+		for i := range maxBodyWork {
+			wg.Go(func() { more[i], msgs[i] = decode() })
+		}
+		wg.Wait()
+		runtime.KeepAlive(more)
+		runtime.KeepAlive(msgs)
+	}
+	report(fmt.Sprintf("and %d decoded at a time, 10 times:", maxBodyWork))
 	runtime.KeepAlive(held)
-	runtime.KeepAlive(more)
-	runtime.KeepAlive(msgs)
+	runtime.KeepAlive(answers)
 }
 
-// fullBlockWire is a block of about size bytes, as the topic carries it, and the
-// number of its transactions.
-func fullBlockWire(t *testing.T, x *boundNet, size, data int) ([]byte, int) {
+// fullBlockWire is a block of about size bytes, as the topic carries it and encoded,
+// and the number of its transactions.
+func fullBlockWire(t *testing.T, x *boundNet, size, data int) (wire, enc []byte, txs int) {
 	t.Helper()
 	to, rnd := types.Address{1}, rand.New(rand.NewSource(1))
-	payload := make([]byte, data)
-	_, _ = rnd.Read(payload)
 	tx := func(i int) *transaction.Transaction {
+		payload := make([]byte, data)
+		_, _ = rnd.Read(payload)
 		r := make([]byte, 32) // doesn't compress, as a signature
 		_, _ = rnd.Read(r)
 		r[0] |= 0x80
@@ -145,8 +159,8 @@ func fullBlockWire(t *testing.T, x *boundNet, size, data int) ([]byte, int) {
 	}
 	some, _ := encode(300)
 	more, _ := encode(310)
-	enc, txs := encode((size - 4096) / ((len(more)-len(some))/10 + 4))
+	enc, txs = encode((size - 4096) / ((len(more)-len(some))/10 + 4))
 	require.LessOrEqual(t, len(enc), size)
 	require.Greater(t, len(enc), size*8/10)
-	return (&gossipGate{t: t, s: x.s}).wire(enc), txs
+	return (&gossipGate{t: t, s: x.s}).wire(enc), enc, txs
 }

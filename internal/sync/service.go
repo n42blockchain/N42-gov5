@@ -197,7 +197,8 @@ type Service struct {
 	// (gossip_block_gate.go).
 	gossipMembers gossipMembers
 	gossipSeals   gossipSeals
-	bodyWork      bodyWork // body_work.go
+	bodyWork      bodyWork    // body_work.go
+	fetches       bodyFetches // body_fetch.go
 	pushReads     pushReads
 	gaveWay       gaveWay      // gave_way.go
 	passedBlocks  passedBlocks // passed_blocks.go
@@ -310,6 +311,9 @@ func NewService(ctx context.Context, opts ...Option) (*Service, error) {
 		return nil, fmt.Errorf("failed to initialize sync caches: %w", err)
 	}
 
+	if r.profile1Chain() {
+		r.bodies.size = r.longestBody()
+	}
 	if n := r.cfg.blockImportNotifier; n != nil {
 		r.startUnnamedGate(n)
 	}

@@ -213,12 +213,15 @@ func (s *Service) judgeGossipBlock(ctx context.Context, pid peer.ID, msg *pubsub
 		return x, nil, passed.refusal(st, x)
 	}
 
+	wire := uint64(len(msg.Data))
+	if s.bodies.tooLong(total) || s.bodies.tooLongWire(wire) {
+		return x, nil, givesWay("too long", errBodyTooLong)
+	}
 	place, ok := s.gossipSeals.enter(laneKey{pid, laneTopic})
 	if !ok {
 		return x, nil, givesWay("no place", errors.New("too many blocks of this peer wait for their check"))
 	}
 	defer place.leave()
-	wire := uint64(len(msg.Data))
 	charge := s.chargeBody(pid, laneTopic, x.hash, wire)
 	if charge == nil {
 		charge = s.chargeOver(pid, x.hash, max(wire, total), x.view)
@@ -301,6 +304,9 @@ var errHeaderNotTaken = errors.New("header not taken")
 // size bytes are charged for the body.
 func (s *Service) pushedHeaderCheck(ctx context.Context, pid peer.ID, h *block.Header, size uint64) (*sealPlace, *bodyCharge, error) {
 	x, r := s.cheapHeaderCheck(h, false)
+	if r == nil && s.bodies.tooLong(size) {
+		r = givesWay("too long", errBodyTooLong)
+	}
 	var place *sealPlace
 	if r == nil {
 		place, r = s.checkPushedSeal(ctx, pid, x)

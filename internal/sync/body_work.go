@@ -46,8 +46,9 @@ type bodyWaiter struct {
 	start chan struct{}
 }
 
-// bodyWork gives out the places in which bodies are decoded. Whoever has one waits
-// for nothing else.
+// bodyWork gives out the places in which bodies are decoded. Whoever has one decodes,
+// computes the roots and looks up the pool and the database, and waits for no peer
+// and no other bound.
 type bodyWork struct {
 	mu      gosync.Mutex
 	runs    []bodyTurn

@@ -110,17 +110,17 @@ func (s *Service) fetchPassive(hash types.Hash, maxView uint64, depth int) {
 	if !s.passiveFetch.allow(hash, time.Now()) {
 		return
 	}
+	if s.profile1Chain() {
+		f := s.joinFetch(hash, roadPassive, fetchWant{maxView: maxView, depth: depth})
+		defer f.release()
+		s.askPeers(f)
+		return
+	}
 	protoID := protocol.ID(p2p.RPCBlockByHashTopicV1 + s.cfg.p2p.Encoding().ProtocolSuffix())
 	log.Debug("passive parent fetch: requesting block", "hash", hash.Hex()[:12], "depth", depth)
-	f := s.fetchOf()
-	defer f.release()
 	for _, pid := range s.cfg.p2p.Peers().Connected() {
-		if !f.ask(pid) {
-			continue
-		}
 		go func(pid peer.ID) {
-			defer f.answered(pid)
-			ctx, cancel := context.WithTimeout(f.context(s.ctx), 5*time.Second)
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 			defer cancel()
 			stream, err := s.cfg.p2p.Host().NewStream(ctx, pid, protoID)
 			if err != nil {
@@ -130,12 +130,10 @@ func (s *Service) fetchPassive(hash types.Hash, maxView uint64, depth int) {
 			if _, err := stream.Write(hash[:]); err != nil {
 				return
 			}
-			blk, done, err := s.readFetched(stream, pid, hash, f)
-			defer done()
+			blk, err := ReadChunkedBlock(stream, s.cfg.p2p, true)
 			if err != nil || blk.Hash() != hash || !s.headerViewAtMost("parent", blk, maxView) || !s.bodyFits("parent", blk) {
 				return
 			}
-			f.found()
 			if _, busy := s.passiveImporting.LoadOrStore(hash, struct{}{}); busy {
 				return
 			}

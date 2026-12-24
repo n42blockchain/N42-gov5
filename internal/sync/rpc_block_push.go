@@ -108,6 +108,7 @@ func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, charge **b
 		lane    blockLane
 		release = func() {}
 	)
+	defer func() { release() }()
 	blk, _, _, err := readFirstChunkedBlock(stream, s.cfg.p2p, chunkHooks{head: func(head []byte, total uint64) error {
 		h, err := peekHeadOfBlock(head, total)
 		if err != nil {

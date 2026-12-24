@@ -26,7 +26,7 @@ import (
 // Each pot has its bounds, and what is in one takes no room in another.
 func TestBodyAccountBounds(t *testing.T) {
 	const full = 1000
-	a := bodyAccount{size: full}
+	a := bodyAccount{size: full, total: 100 * full}
 	held, certified := map[types.Hash]bool{}, map[types.Hash]bool{}
 	facts := bodyFacts{held: func(h types.Hash) bool { return held[h] },
 		exempt: func(c *bodyCharge) bool { return c.fits && certified[c.hash] }}
@@ -117,7 +117,7 @@ func TestBodyHandover(t *testing.T) {
 func TestLeaderFullBlockFits(t *testing.T) {
 	const full = 300_000
 	g := newGossipGate(t) // view 5, led by validator 1
-	g.s.bodies.size = full
+	g.s.bodies.size, g.s.bodies.total = full, 100*full
 	leader, member := peer.ID("the leader"), peer.ID("a member")
 	g.s.SetMemberPeers([]peer.ID{leader, member}, map[peer.ID]int{leader: 1, member: 2})
 	for i, pid := range []peer.ID{leader, leader, member, member, "a", "a", "b", "b", "c", "c"} {
@@ -248,7 +248,7 @@ func TestWaitingBodyStaysCharged(t *testing.T) {
 func fullNet(t *testing.T, first uint64) (x *boundNet, send func(peer.ID, *block.Block) pubsub.ValidationResult, waiting []*block.Block) {
 	const full = 300_000
 	x = newBoundNet(t)
-	x.s.bodies.size = full
+	x.s.bodies.size, x.s.bodies.total = full, 100*full // the bounds of the pots
 	x.s.cfg.initialSync = syncUFakeChecker{}
 	x.n.enter(23, 22)
 	g := &gossipGate{t: t, s: x.s, names: x.n}
@@ -354,7 +354,7 @@ func TestCertifiedBodyDoesNotCount(t *testing.T) {
 // enough to make its room.
 func TestBlockBeyondTheBound(t *testing.T) {
 	const full = 1000
-	a := bodyAccount{size: full}
+	a := bodyAccount{size: full, total: 100 * full}
 	facts := bodyFacts{held: func(types.Hash) bool { return true }, exempt: func(*bodyCharge) bool { return false }}
 	yields := map[types.Hash]uint64{}
 	for i := range byte(6) {
@@ -448,6 +448,7 @@ func TestBodyBoundOfAllPots(t *testing.T) {
 	require.True(t, a.take(cs[4], full, facts), "the right body of a certified block doesn't count")
 	copyOf := &bodyCharge{pid: "b", hash: cs[0].hash, pot: potMembers, fits: true}
 	require.False(t, a.take(copyOf, full+1, facts))
+	require.Equal(t, uint64(8*full), (&bodyAccount{size: full}).most())
 	require.Equal(t, uint64(512<<20), new(bodyAccount).most())
 }
 
@@ -495,7 +496,7 @@ func TestMembersShare(t *testing.T) {
 	require.True(t, take("a", potOthers))
 	require.True(t, take("a", potOthers))
 	require.False(t, take("b", potOthers))
-	f := newBodyFetch(context.Background())
+	f := newBodyFetch(context.Background(), types.Hash{1})
 	fetch := func(pid peer.ID) bool {
 		c := charge(pid, potFetched)
 		c.fetch, c.until = f, time.Now().Add(time.Hour)

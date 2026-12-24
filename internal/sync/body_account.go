@@ -4,6 +4,7 @@
 package sync
 
 import (
+	"errors"
 	gosync "sync"
 	"time"
 
@@ -11,18 +12,30 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/p2p/encoder"
+	"github.com/n42blockchain/N42/params"
 )
 
 // On profile 1 the bodies that came in unasked are counted in bytes, from the
 // first byte that is kept until the block was dropped or imported. A body that a
 // certificate names doesn't count once it is known to be the right one. What this
-// node asks for by hash is counted too, under the bound of all pots only; what it
-// asks for by range isn't counted here.
+// node asks for by hash is counted too, until its import ends, certified or not, under
+// the bound of all pots only; what it asks for by range isn't counted here.
 
-// maxBodyBytes bounds what all pots hold together: eight blocks of 64 MiB. Half of
-// it is for the listed members (membersShare). The places of the current view
-// (bodyAccount.keep) and one transfer of a fetch don't depend on it.
-const maxBodyBytes uint64 = 512 << 20
+// maxBodies bounds what all pots hold together, in full blocks. Half of it is for the
+// listed members (membersShare). The places of the current view (bodyAccount.keep) and
+// the two of a fetch (fetchTurn) don't depend on it.
+const maxBodies = 8
+
+// longestBody is the length of a full block on this profile 1 chain, which no valid
+// block exceeds; 0 is the bound of all chains. The gas limit is the chain's, never that
+// of a header that came with a body.
+func (s *Service) longestBody() uint64 {
+	hs := s.cfg.chain.(interface{ Config() *params.ChainConfig }).Config().HotStuff
+	if hs == nil || hs.GasLimit == 0 {
+		return 0
+	}
+	return params.Profile1LongestBlock(hs.GasLimit, encoder.MaxBlockChunkSize)
+}
 
 // bodyPot is an account with bounds of its own.
 type bodyPot uint8
@@ -35,7 +48,7 @@ const (
 	potFetched                // asked for by hash
 )
 
-// limits are the bounds of a pot in full blocks (maxBlockBytes): what one peer
+// limits are the bounds of a pot in full blocks (longestBody): what one peer
 // may have in it, and all peers together; 0 is no such bound.
 //
 // Every peer has room for the full block of a view beside the one before it, so
@@ -47,7 +60,7 @@ const (
 // most two views are near enough for it, so it needs no bound together. One block
 // from the topic goes beyond the bound of its pot (bodyAccount.over).
 //
-// At 64 MiB a block these add up to more than maxBodyBytes, which holds for all.
+// These add up to more than maxBodies, which holds for all.
 func (p bodyPot) limits() (peer, together uint64) {
 	switch p {
 	case potLeader:
@@ -85,7 +98,10 @@ type bodyCharge struct {
 	view   uint64
 	fetch  *bodyFetch // in potFetched
 	until  time.Time  // it has the place that another copy waits for
+	member bool       // from a listed member
+	late   bool       // its peer was late
 	stop   func()     // ends the transfer
+	ceded  bool       // it ended for one that goes first, before its time
 	timer  *time.Timer
 }
 
@@ -94,8 +110,8 @@ type bodyCharge struct {
 // there.
 type bodyAccount struct {
 	mu      gosync.Mutex
-	size    uint64 // of a full block; 0 is the chain's bound
-	total   uint64 // of all pots; 0 is maxBodyBytes
+	size    uint64 // of a full block (longestBody); 0 is the bound of all chains
+	total   uint64 // of all pots; 0 is maxBodies full blocks
 	charges map[*bodyCharge]struct{}
 	handed  map[types.Hash]*bodyCharge
 	// over has the blocks from the topic that found no room and are judged beyond the
@@ -121,7 +137,21 @@ func (a *bodyAccount) most() uint64 {
 	if a.total != 0 {
 		return a.total
 	}
-	return maxBodyBytes
+	return maxBodies * a.full()
+}
+
+var errBodyTooLong = errors.New("the body is longer than any valid block of the chain")
+
+// tooLong reports whether a block of size bytes is longer than a full one. It gives
+// way at its header; that says nothing about its hash or its peer, and another peer
+// may send the block with this header at its right length.
+func (a *bodyAccount) tooLong(size uint64) bool { return size > a.full() }
+
+// tooLongWire is tooLong for the encoding on the wire, which may be a little longer
+// than the block.
+func (a *bodyAccount) tooLongWire(size uint64) bool {
+	full := a.full()
+	return size > 32+full+full/6 // snappy.MaxEncodedLen
 }
 
 // membersShare is the part of most that only the pots of the members fill.
@@ -195,6 +225,8 @@ func (a *bodyAccount) setLocked(c *bodyCharge, size uint64) {
 // whatever the bounds say. One such place is for the leader's push. Of what comes from
 // the topic two blocks of a view have one, as many as are passed on, each with a
 // second copy as long as no copy is known to be right.
+// The view is the header's: a block proposed again has an older one and no place, but
+// it is named by then, gives way to none and is fetched.
 func (a *bodyAccount) keep(c *bodyCharge, size, view uint64, f bodyFacts) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -217,9 +249,12 @@ func (a *bodyAccount) keep(c *bodyCharge, size, view uint64, f bodyFacts) bool {
 	return true
 }
 
-// takeFetched is take for a body that was asked for by hash. A fetch has one place
-// whatever the bounds say. When its other transfers hold the room, the one
-// whose time is over first (until) ends then, and the caller tries again.
+func (c *bodyCharge) turn() fetchTurn { return fetchTurn{c.member, c.late} }
+
+// takeFetched is take for a body that was asked for by hash. Each side of a fetch
+// (fetchTurn) has one place whatever the bounds say. When other transfers of the side
+// hold it, a late one ends at once for one that wasn't late, or else the one whose time
+// is over first (until), and the caller tries again.
 func (a *bodyAccount) takeFetched(c *bodyCharge, size uint64, now time.Time, f bodyFacts) bool {
 	if a.take(c, size, f) {
 		return true
@@ -228,20 +263,31 @@ func (a *bodyAccount) takeFetched(c *bodyCharge, size uint64, now time.Time, f b
 	defer func() { stop() }() // after the lock
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var first *bodyCharge
+	var last *bodyCharge
 	for o := range a.charges {
-		if o.fetch == c.fetch && o != c && (first == nil || o.until.Before(first.until)) {
-			first = o
+		if o.fetch != c.fetch || o == c || o.member != c.member {
+			continue
+		}
+		if last == nil || o.late && !last.late || o.late == last.late && o.until.Before(last.until) {
+			last = o
 		}
 	}
-	if first == nil {
+	if last == nil {
 		a.setLocked(c, min(size, a.full()))
 		return true
 	}
-	if first.stop != nil && now.After(first.until) {
-		stop, first.stop = first.stop, nil
+	if before := last.late && !c.late; last.stop != nil && (before || now.After(last.until)) {
+		last.ceded = before && !now.After(last.until)
+		stop, last.stop = last.stop, nil
 	}
 	return false
+}
+
+// hasCeded reports whether the transfer of c ended for another one before its time.
+func (a *bodyAccount) hasCeded(c *bodyCharge) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return c.ceded
 }
 
 // keptBefore returns the waiting bodies that have a place of another view than view.

@@ -149,6 +149,12 @@ func newBoundChain(root block.IBlock) *boundChain {
 func (c *boundChain) Config() *params.ChainConfig {
 	return &params.ChainConfig{N42Profile: params.N42Profile1}
 }
+func (c *boundChain) GetHeaderByHash(h types.Hash) (block.IHeader, error) {
+	if b, _ := c.GetBlockByHash(h); b != nil {
+		return b.Header(), nil
+	}
+	return nil, nil
+}
 func (c *boundChain) GetBlockByHash(h types.Hash) (block.IBlock, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

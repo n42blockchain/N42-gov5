@@ -6,10 +6,12 @@ package sync
 import (
 	"math"
 
+	"github.com/holiman/uint256"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/log"
 )
@@ -91,22 +93,32 @@ func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) b
 	if blk.Number64().IsZero() && s.profile1Chain() {
 		return false
 	}
+	view, limit, ok := s.headerViewWithin(blk.Header(), limit)
+	if !ok {
+		s.refuseHeaderView(how, blk.Number64(), blk.Hash(), view, limit)
+	}
+	return ok
+}
+
+// headerViewWithin compares the view of h with limit and returns both, the limit as
+// a number.
+func (s *Service) headerViewWithin(h block.IHeader, limit uint64) (view, most uint64, ok bool) {
 	g := s.headerViewGate()
 	if g == nil || limit == anyView {
-		return true
+		return 0, limit, true
 	}
 	if limit == unaskedView {
-		limit = g.UnaskedViewLimit(blk.Header())
+		limit = g.UnaskedViewLimit(h)
 	}
-	view, ok := g.HeaderView(blk.Header())
-	if !ok || view <= limit {
-		return true
-	}
+	view, ok = g.HeaderView(h)
+	return view, limit, !ok || view <= limit
+}
+
+func (s *Service) refuseHeaderView(how string, number *uint256.Int, hash types.Hash, view, limit uint64) {
 	refusedHeaderViews.Inc()
-	s.noteRefusedForView(blk.Hash())
+	s.noteRefusedForView(hash)
 	log.Warn("sync: block not stored, its header view is too high for the way it came in (rule 5e)",
-		"how", how, "headerView", view, "limit", limit, "number", blk.Number64(), "hash", blk.Hash())
-	return false
+		"how", how, "headerView", view, "limit", limit, "number", number, "hash", hash)
 }
 
 // parentViewLimit is the highest header view of the parent of child, which

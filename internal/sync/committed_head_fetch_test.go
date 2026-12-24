@@ -27,7 +27,7 @@ type headerCount struct{ atomic.Int32 }
 func (c *headerCount) NotifyCommittedHeader(block.IHeader) { c.Add(1) }
 
 // Within the interval of one hash the ordinary fetch and the rule's each do their work,
-// in either order, and each is limited by itself.
+// in either order, and each is limited by itself. They share a request that is running.
 func TestTheTwoFetchesDoNotStopEachOther(t *testing.T) {
 	for _, ordinaryFirst := range []bool{true, false} {
 		x := newBoundNet(t)
@@ -54,7 +54,7 @@ func TestTheTwoFetchesDoNotStopEachOther(t *testing.T) {
 		x.c.mu.Lock()
 		inserts := x.c.inserts[b.Hash()]
 		x.c.mu.Unlock()
-		if inserts != 1 || c.Load() != 1 || len(x.asked) != 2 {
+		if inserts != 1 || c.Load() != 1 || len(x.asked) < 1 || len(x.asked) > 2 {
 			t.Fatalf("ordinary first %v: %d inserts, the header handed on %d times, %d requests",
 				ordinaryFirst, inserts, c.Load(), len(x.asked))
 		}
