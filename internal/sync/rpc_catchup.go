@@ -517,7 +517,8 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	lookahead := 0
 	lookaheadHead := currentBlockNumberOrZero(s.cfg.chain)
 	var lastLookahead uint64
-	askedCommitQC := false
+	askedCommitQC, askedAbove := false, false
+	s.catchUpOwnHead = false
 	peers = s.orderCatchUpPeers(peers, start)
 	for attempt := 0; attempt <= maxForkBacktrack; {
 		if start > target || s.commitsRefused {
@@ -536,6 +537,9 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 		log.Info("hotstuff catch-up: requesting range",
 			"from", start, "to", end, "target", target, "self", self.Uint64(), "peers", len(peers), "attempt", attempt)
 		done, allRejected := s.catchUpRangeTo(req, peers, authorized, start, end, target)
+		if allRejected && askedAbove && lookahead == 0 {
+			return // nothing above the own head is served
+		}
 		if allRejected && count > 1 {
 			countCap = count / 2
 			log.Info("hotstuff catch-up: every peer rejected the range, shrinking",
@@ -543,6 +547,17 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 			continue
 		}
 		if done {
+			// The range starts at the own head, so a peer that sends one block an
+			// answer sends the block we have. It is on our branch: go on above it.
+			if s.catchUpOwnHead && !askedAbove {
+				askedAbove = true
+				if cur := currentBlockNumberOrZero(s.cfg.chain); cur == self.Uint64() {
+					if next := s.appliedAuthedTop(cur) + 1; next <= target {
+						start = next
+						continue
+					}
+				}
+			}
 			// S1 enforce: a stretch without an embedded QC (n42-26 leaders do
 			// not embed one) leaves the range unanchored. Fetch above it for
 			// the next QC, or re-fetch bodies the tail bound evicted once
@@ -643,6 +658,10 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			continue
 		}
 		s.noteCatchUpServed(pid, len(fetched), time.Since(tReq))
+		if len(fetched) == 1 && start < highest && s.isOwnHead(fetched[0]) {
+			s.catchUpOwnHead = true
+			continue // nothing new: another peer may send more
+		}
 		// Drop nil entries defensively — a partially decoded chunk stream can
 		// leave holes, and a nil block panics every downstream .Hash()/.Number64()
 		// (observed live: the catch-up tick panic-recover looping every 8s).
@@ -768,13 +787,19 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		}
 		return true, false
 	}
-	if progressed || heldOnly {
+	if progressed || heldOnly || s.catchUpOwnHead && !sawUnknownAncestor {
 		return true, false
 	}
 	// Every peer failed. Only a consistent unknown-ancestor is fixable by
 	// reaching one block deeper; anything else ends the round (the next tick
 	// retries from scratch).
 	return !sawUnknownAncestor, len(peers) > 0 && rejected == len(peers)
+}
+
+// isOwnHead reports whether b is the current committed head.
+func (s *Service) isOwnHead(b block.IBlock) bool {
+	head := s.cfg.chain.CurrentBlock()
+	return b != nil && head != nil && b.Hash() == head.Hash()
 }
 
 // HeightBehind reports how many blocks the local head trails the best peer,
