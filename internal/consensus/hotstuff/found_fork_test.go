@@ -486,8 +486,9 @@ func TestFoundForkHaltIsWrittenAgain(t *testing.T) {
 	}
 }
 
-// An operator lifts the halt by moving the file away: the member takes part again.
-func TestFoundForkHaltIsLifted(t *testing.T) {
+// Moving the halt file away alone does not free the member: the evidence is on disk, and the
+// start halts again and names the commit of the other chain. Nothing is signed.
+func TestFoundForkHaltsAgainWithoutTheFile(t *testing.T) {
 	m := newFFMember(t, true, 26)
 	m.record(26, m.commits[4])
 	m.start()
@@ -502,11 +503,14 @@ func TestFoundForkHaltIsLifted(t *testing.T) {
 	}
 	m.start()
 	defer m.stop(false)
-	if m.s.SafetyHalted() {
-		t.Fatal("still halted")
+	if body := m.haltFile(); !m.s.SafetyHalted() || !strings.Contains(body, m.k.Hash().Hex()) {
+		t.Fatalf("halted %v, file %q", m.s.SafetyHalted(), body)
 	}
 	m.goOn(m.chain[6], true)
-	m.wait("all kinds of messages", func() bool { return m.net.has(MsgVote, MsgCommitVote, MsgProposal, MsgTimeout) })
+	time.Sleep(300 * time.Millisecond)
+	if n := m.net.count(); n != 0 {
+		t.Fatalf("%d messages sent: %v", n, m.net.sent)
+	}
 }
 
 // The halt rests on headers that are bound to their hash and height. Damaged data may

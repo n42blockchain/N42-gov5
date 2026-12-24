@@ -21,6 +21,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules"
 )
 
 const (
@@ -28,13 +29,21 @@ const (
 	haltLinkLine  = "header not stored: number %d block %s parent %s"
 )
 
+// haltStays is the sentence of the halt file about what stays on disk without it.
+var haltStays = fmt.Sprintf("Moving this file away alone does not free the member: the evidence stays in the consensus record "+
+	"(table %s, keys %q and %q), and the owner decides what happens to that.\n", modules.HotStuffState, hotstuffStateKey, keptCommitsKey)
+
 // haltLinks are the lines for the halt file, each with its end. Caller must hold e.mu.
 func (e *ConsensusEngine) haltLinks() string {
-	if !e.profile1() || e.ch.chain == nil {
+	if !e.profile1() {
 		return ""
+	}
+	if e.ch.chain == nil {
+		return haltStays
 	}
 	c := &e.ch
 	var lines strings.Builder
+	lines.WriteString(haltStays)
 	others := e.otherBlocks()
 	for _, h := range others {
 		fmt.Fprintf(&lines, haltOtherLine+"\n", h.Hex())

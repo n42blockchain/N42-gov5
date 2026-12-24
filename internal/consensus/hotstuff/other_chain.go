@@ -389,16 +389,24 @@ func (s *Service) watchRecord() {
 	}
 }
 
+// foundFork reports whether two commits on two chains were found.
+func (e *ConsensusEngine) foundFork() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ch.forked != (types.Hash{})
+}
+
 // tryCleanRecord writes the record of a halted member again and reports whether that is
-// done: a write leaves out what lies on the other chain (offOtherChain).
+// done: a write leaves out what lies on the other chain (offOtherChain), and has the commits
+// that the halt rests on beside it (kept_commits.go).
 func (s *Service) tryCleanRecord() bool {
 	ce := s.consensusEngine()
 	if s.db == nil || ce == nil {
 		return true
 	}
 	state := ce.SnapshotState() // waits until the engine has let go of the other chain
-	if state.seen == nil {
-		return true // no fork was found
+	if state.seen == nil && !ce.foundFork() {
+		return true
 	}
 	for _, db := range s.recordStores(s.voteDB) {
 		if err := db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }); err != nil {

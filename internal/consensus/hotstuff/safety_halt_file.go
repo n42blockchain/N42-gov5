@@ -152,6 +152,6 @@ func (s *Service) restoreSafetyHalt(dataDir string) {
 		ce.takeHaltLinks(string(body))
 	}
 	log.Error("hotstuff: STARTING HALTED -- an earlier run met a conflicting commit. This node neither votes nor "+
-		"produces, and it answers no view report request. Operator action required: decide which chain is correct, then move the file out of the datadir and restart.",
+		"produces, and it answers no view report request. Operator action required: decide which chain is correct before the file is moved; it says what else is on disk.",
 		"file", path, "err", errors.Join(err, rerr), "evidence", string(body[:min(len(body), maxHaltFileLogged)]))
 }

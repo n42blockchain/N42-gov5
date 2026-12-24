@@ -14,8 +14,9 @@
 //	(c) the headers of B lead down to a block, or B is one, with a verified CommitQC of an
 //	    earlier view than K's, and K is none of them. K's header is not needed. Genesis is
 //	    such a block, of view 0.
-//	(d) the headers of K lead down to the height of B, and the block there is not B. It is
-//	    (b) with K as the higher one.
+//	(d) the headers of both are here, and B is at the height of K or below it. A certified
+//	    block had honest voters, who checked its height against its parent, so no headers
+//	    between the two are needed.
 //
 // With none of them nothing is concluded and the headers that are missing are asked for.
 // Every certificate counts with its own view. One that only covers the marker (coverView) is
@@ -245,39 +246,75 @@ func (e *ConsensusEngine) judgeLater(k types.Hash, v commitViews, b laterCert, l
 		}
 		commit = e.verifiedCommitQC(b.qc)
 	}
-	kind := "of the first round"
-	if commit {
-		kind = "a CommitQC"
-	}
-	evidence := fmt.Sprintf("source: a later certificate is not above a verified commit\ncommit: block %s view %d\nlater certificate: block %s view %d, %s\n%s",
-		k.Hex(), uint64(view), b.hash.Hex(), uint64(b.view), kind, proof)
+	evidence := laterEvidence(k, view, b, commit, proof)
 	if !commit {
 		l.holds = slices.DeleteFunc(l.holds, func(h laterHold) bool { return h.commit == k })
 		l.holds = append(l.holds, laterHold{commit: k, b: b.hash, bView: b.view, evidence: evidence})
 		return laterHeld
 	}
 	num, _, _ := e.boundHeader(k)
-	if !e.compareByHeaders(k, b.hash).beside() { // else proveFork shows both chains
+	if e.compareByHeaders(k, b.hash).beside() {
+		e.ch.fork.also = evidence // proveFork shows both chains
+	} else {
 		e.ch.fork.said = evidence
 	}
 	e.noteForkedCommit(k, num, b.hash, b.hash)
 	return laterHalted
 }
 
+func laterEvidence(k types.Hash, view ViewNumber, b laterCert, commit bool, proof string) string {
+	kind := "of the first round"
+	if commit {
+		kind = "a CommitQC"
+	}
+	return fmt.Sprintf("source: a later certificate is not above a verified commit\ncommit: block %s view %d\nlater certificate: block %s view %d, %s\n%s",
+		k.Hex(), uint64(view), b.hash.Hex(), uint64(b.view), kind, proof)
+}
+
+// laterOfTwo asks the question for two verified commits that were found on two chains while
+// the headers between them are not whole, and returns the evidence, empty if there is none.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) laterOfTwo(a, b types.Hash) string {
+	for _, p := range [][2]types.Hash{{a, b}, {b, a}} {
+		v, later := e.ownViews(p[0]), laterCert{hash: p[1], view: e.ownViews(p[1]).high}
+		view := v.high
+		if later.view <= view {
+			view = v.low
+		}
+		if view == 0 || later.view <= view || p[0] == p[1] {
+			continue
+		}
+		left := laterSteps
+		if proof := e.notAbove(p[0], view, p[1], &left); proof != "" {
+			return laterEvidence(p[0], view, later, true, proof)
+		}
+	}
+	return ""
+}
+
 // notAbove returns the proof that b, with a certificate of a later view, is not above the
 // commit k of view, empty if there is none. Every header on the way is checked against its
-// hash. left is the number of headers that may still be read. Caller must hold e.mu.
+// hash. left is the number of headers that may still be read. The heights of the two are
+// compared first and are a proof by themselves; the way down from k then only says more.
+// Caller must hold e.mu.
 func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, left *int) (proof string) {
 	l := &e.ch.later
 	kNum, _, kHere := e.boundHeader(k)
 	if !kHere {
 		l.miss(k)
 	}
+	bNum, _, bHere := e.boundHeader(b)
+	if kHere && bHere && bNum <= kNum {
+		proof = fmt.Sprintf("by their own headers the later certificate's block is at number %d and the commit at number %d", bNum, kNum)
+		if more := e.downFrom(k, kNum, b, bNum, true, left); more != "" {
+			proof += "\n" + more
+		}
+		return proof
+	}
 	old := l.lines[k]
 	if !old.above && (old.view != view || old.changes != e.ch.commits.changes) {
 		old = laterLine{} // another commit on the way may show something now
 	}
-	bNum, _, bHere := e.boundHeader(b)
 	line := laterLine{top: b, at: b, view: view, changes: e.ch.commits.changes}
 	for known := false; ; { // known: line.num is the height of line.at
 		if line.at == k || old.above && line.at == old.top {
@@ -311,18 +348,21 @@ func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, 
 		line.named.note(e.headerCommit(line.at))
 		line.at, line.num = parent, n-1 // n is not 0: genesis is a proof
 	}
-	if !kHere || bHere && bNum > kNum {
+	if !kHere || bHere { // with both here b is the higher one
 		return ""
 	}
-	low := bNum
-	if !bHere {
-		// Only the missing header at which the way down from k ends can be b's.
-		num, marker, _, err := e.readMarker()
-		if err != nil || k == marker {
-			return ""
-		}
-		low = num
+	// Only the missing header at which the way down from k ends can be b's.
+	num, marker, _, err := e.readMarker()
+	if err != nil || k == marker {
+		return ""
 	}
+	return e.downFrom(k, kNum, b, num, false, left)
+}
+
+// downFrom follows the headers of the commit k at kNum down to the height low and says whether
+// they meet b, or, if low is the height of b, which block is there instead. It is empty if they
+// show neither. Caller must hold e.mu.
+func (e *ConsensusEngine) downFrom(k types.Hash, kNum uint64, b types.Hash, low uint64, bHere bool, left *int) string {
 	for at, num := k, kNum; ; num-- {
 		if at == b {
 			return fmt.Sprintf("the headers of the commit lead down from number %d to the later certificate's block at number %d", kNum, num)
@@ -335,7 +375,7 @@ func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, 
 		}
 		n, parent, here := e.boundHeader(at)
 		if !here || n != num {
-			l.miss(at)
+			e.ch.later.miss(at)
 			return ""
 		}
 		if *left--; *left <= 0 {

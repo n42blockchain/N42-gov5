@@ -41,6 +41,8 @@ type foundFork struct {
 	halt    func(evidence string)
 	// said is the evidence of a fork found without comparing the two by their headers.
 	said string
+	// also names the two certificates where the headers show two chains.
+	also string
 }
 
 // boundHeaderReader is a CommittedChainReader that checks a stored header against its
@@ -166,7 +168,11 @@ func (e *ConsensusEngine) proveFork() {
 	if e.ch.forked == (types.Hash{}) || f.proven || f.halt == nil {
 		return
 	}
-	if f.missing != (types.Hash{}) {
+	if f.said == "" && e.compareByHeaders(f.a, f.b).missing != (types.Hash{}) {
+		// The headers between them are not whole. The rule can show it without.
+		f.said = e.laterOfTwo(f.a, f.b)
+	}
+	if f.missing != (types.Hash{}) && f.said == "" {
 		if _, _, ok := e.boundHeader(f.missing); !ok {
 			return
 		}
@@ -197,8 +203,12 @@ func (e *ConsensusEngine) proveFork() {
 		return
 	}
 	f.beside = true
-	f.halt(fmt.Sprintf("source: two verified commits on different chains\ncommit: block %s view %d\nother commit: block %s\n%s",
-		f.a.Hex(), uint64(f.view), f.b.Hex(), t))
+	evidence := fmt.Sprintf("source: two verified commits on different chains\ncommit: block %s view %d\nother commit: block %s\n%s",
+		f.a.Hex(), uint64(f.view), f.b.Hex(), t)
+	if f.also != "" {
+		evidence += "\n" + f.also
+	}
+	f.halt(evidence)
 	e.leaveOtherChain()
 }
 
@@ -239,7 +249,7 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 		s.recordSafetyHaltIn(dataDir, evidence, links)
 		s.cleanRecordSoon() // the engine has let go of the other chain by then
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+
-			"also after a restart. Operator action required: decide which chain is correct, then move the file out of the datadir and restart.",
+			"also after a restart, and moving the file alone does not free it. The owner decides which chain is correct and what happens to the record.",
 			"file", SafetyHaltFilePath(dataDir), "evidence", evidence)
 	}
 }

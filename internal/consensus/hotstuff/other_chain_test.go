@@ -310,14 +310,15 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 						}
 					}
 				}
-				// The records are clean: without the file the member takes part again.
+				// The records are clean, the evidence is beside them: without the file the member
+				// halts again where k's header is stored, and gives no vote where it is not.
 				if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
 					t.Fatal(err)
 				}
 				m.start()
 				defer m.stop(false)
-				if m.s.SafetyHalted() {
-					t.Fatal("halted on clean records")
+				if !file && !m.s.SafetyHalted() || chVerdict(m.e, m.chain[5].Hash()) == headAllow {
+					t.Fatalf("halted %v", m.s.SafetyHalted())
 				}
 			})
 		}

@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -65,7 +66,13 @@ func TestLaterCertificateNotAboveACommit(t *testing.T) {
 			[]laterStep{{h: m, view: 5}, hdr(a(4), 4, a(3)), hdr(a(3), 3, a(2)), hdr(a(2), 2, m)}, true},
 		{"c: b itself was committed before k", none, m, []laterStep{{h: m, view: 5}}, true},
 		{"c: the same, k is its child", a(2), m, []laterStep{{h: m, view: 5}, hdr(a(2), 2, m)}, true},
-		{"d: another block at b's height", a(5), wcBlock(0xB0, 3),
+		{"d: b is lower, nothing between is here", a(5), wcBlock(0xB0, 3),
+			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 3), 3, wcBlock(0xB0, 2))}, true},
+		{"d: b is at the same height", a(5), wcBlock(0xB0, 5),
+			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 5), 5, wcBlock(0xB0, 4))}, true},
+		{"nothing: b is one higher", a(5), wcBlock(0xB0, 6),
+			[]laterStep{hdr(a(5), 5, a(4)), hdr(wcBlock(0xB0, 6), 6, wcBlock(0xB0, 5))}, false},
+		{"d: and the headers show another block at b's height", a(5), wcBlock(0xB0, 3),
 			[]laterStep{hdr(a(5), 5, a(4)), hdr(a(4), 4, a(3)), hdr(a(3), 3, a(2)), hdr(wcBlock(0xB0, 3), 3, wcBlock(0xB0, 2))}, true},
 		{"nothing: a header is missing", none, a(4), []laterStep{{h: m, view: 5}, hdr(a(4), 4, a(3)), hdr(a(2), 2, m)}, false},
 		{"nothing: no header at all", none, a(4), []laterStep{{h: m, view: 5}}, false},
@@ -99,6 +106,9 @@ func TestLaterCertificateNotAboveACommit(t *testing.T) {
 						t.Fatal("a block beside the commit gets a vote")
 					}
 					for _, s := range halts {
+						if strings.HasPrefix(tc.name, "d: b is") && !strings.Contains(s, "by their own headers") {
+							t.Fatalf("the heights are not named: %q", s)
+						}
 						if !strings.Contains(s, tc.k.Hex()) || !strings.Contains(s, tc.b.Hex()) {
 							t.Fatalf("evidence %q", s)
 						}
@@ -251,7 +261,7 @@ func TestVotesUnderALaterCertificateOfTheFirstRound(t *testing.T) {
 // Both certificates come before a stop, the headers that show it after the start.
 func TestLaterCertificateAfterARestart(t *testing.T) {
 	for _, crash := range []bool{true, false} {
-		for _, proof := range []string{"a", "b", "c", "c, the block itself"} {
+		for _, proof := range []string{"a", "b", "c", "d", "d, the same height", "c, the block itself"} {
 			t.Run(fmt.Sprintf("%s/crash=%v", proof, crash), func(t *testing.T) {
 				m := newFFMember(t, false, 19)
 				m.record(26, m.commits[4])
@@ -267,6 +277,13 @@ func TestLaterCertificateAfterARestart(t *testing.T) {
 					k, headers = other.Hash(), []*block.Header{other, m.chain[6], m.chain[5]}
 				case "c":
 					headers = []*block.Header{m.chain[6], m.chain[5]}
+				case "d", "d, the same height": // no header between; b's comes last
+					num := uint64(8)
+					if proof != "d" {
+						num = 6
+					}
+					other := ffHeader(t, num, types.Hash{0xCD}, 28, nil)
+					k, headers = other.Hash(), []*block.Header{other, m.chain[6]}
 				default:
 					b = m.chain[4].Hash()
 				}
@@ -289,11 +306,28 @@ func TestLaterCertificateAfterARestart(t *testing.T) {
 				if len(headers) == 0 {
 					take(40, b)
 				}
-				m.headers(headers...)
-				_, _, _ = m.e.WaitsForCommit()
-				if body := m.haltFile(); !m.s.SafetyHalted() || !strings.Contains(body, k.Hex()) || !strings.Contains(body, b.Hex()) {
-					t.Fatalf("halted %v, file %q", m.s.SafetyHalted(), body)
+				for _, h := range headers {
+					m.headers(h)
+					_, _, _ = m.e.WaitsForCommit()
 				}
+				halted := func(when string) {
+					t.Helper()
+					body := m.haltFile()
+					for _, want := range []string{k.Hex(), b.Hex(), haltStays, `"state"`, `"kept_commits"`} {
+						if !m.s.SafetyHalted() || !strings.Contains(body, want) {
+							t.Fatalf("%s: halted %v, no %q in %q", when, m.s.SafetyHalted(), want, body)
+						}
+					}
+				}
+				halted("the evidence is whole")
+				m.stop(false)
+				path := SafetyHaltFilePath(m.haltDir)
+				if err := os.Rename(path, path+".moved"); err != nil {
+					t.Fatal(err)
+				}
+				m.start()
+				_, _, _ = m.e.WaitsForCommit()
+				halted("the file was moved away")
 			})
 		}
 	}

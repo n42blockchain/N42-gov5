@@ -13,8 +13,9 @@
 // The list is written in the transaction of the record, by whoever writes that, and always
 // as it is then. So a stop between a record and the key cannot be, and a record written late
 // brings no older list back. Of each block the certificates of the lowest and the highest
-// view are kept. They go when the marker has passed the block, and those of blocks on another
-// chain once that is found, as in the record.
+// view are kept. They go when the marker has passed the block. Once a fork is found the list
+// stays as it is: it is the evidence, and a start without the halt file finds the same. The
+// record itself lets go of the other chain.
 
 package hotstuff
 
@@ -84,13 +85,7 @@ func (s *ConsensusState) saveKeptCommits(tx kv.RwTx) error {
 	if s == nil || s.kept == nil || s.kept.Load() == nil {
 		return nil
 	}
-	certs := *s.kept.Load()
-	if s.others != nil {
-		if others := s.others.Load(); others != nil {
-			certs = slices.DeleteFunc(slices.Clone(certs), func(qc QuorumCertificate) bool { return slices.Contains(*others, qc.BlockHash) })
-		}
-	}
-	b, err := encodeKeptCommits(certs)
+	b, err := encodeKeptCommits(*s.kept.Load())
 	if err != nil {
 		// They are evidence only: the record is written all the same.
 		log.Error("hotstuff: the commits still to be compared are not written", "err", err)
@@ -106,7 +101,7 @@ func (s *ConsensusState) saveKeptCommits(tx kv.RwTx) error {
 // keepCommit puts a CommitQC on the list if it verifies. Those the marker has passed by now go,
 // and of this block those between its lowest and highest view. Caller must hold e.mu.
 func (e *ConsensusEngine) keepCommit(qc *QuorumCertificate) {
-	if !e.profile1() || e.ch.chain == nil || e.checkCommitQCLocked(qc) != nil {
+	if !e.profile1() || e.ch.chain == nil || e.ch.forked != (types.Hash{}) || e.checkCommitQCLocked(qc) != nil {
 		return
 	}
 	var certs []QuorumCertificate
@@ -192,7 +187,8 @@ func (e *ConsensusEngine) setKeptCommits(certs []QuorumCertificate) {
 
 // noteKeptCommits gives the list to the comparison once the record is taken up. A commit
 // without a place holds the votes as it did before the stop. A member that knows no committed
-// head has none by this list either: the commits are only compared.
+// head has none by this list either: the commits are only compared. Those that the halt file
+// names as blocks of the other chain are left out: the member is halted by it.
 func (e *ConsensusEngine) noteKeptCommits() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -203,6 +199,9 @@ func (e *ConsensusEngine) noteKeptCommits() {
 	_, marker, present, err := e.readMarker()
 	for i := range *kept {
 		qc := &(*kept)[i]
+		if slices.Contains(e.ch.refused, qc.BlockHash) {
+			continue
+		}
 		e.noteViews(qc)
 		if err == nil && present && qc.BlockHash != marker {
 			e.noteVerifiedCommit(qc.BlockHash, qc.View)
