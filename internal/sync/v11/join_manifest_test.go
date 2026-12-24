@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
@@ -49,7 +50,14 @@ func TestManifestFromAnotherGiver(t *testing.T) {
 	right := testSnapshot(t, 5*syncwire.TwigSize+9, false)
 	claim := func(nextSlot uint64, twigs int) *Snapshot {
 		wrong := *right
-		wrong.NextSlot, wrong.Twigs = nextSlot, right.Twigs[:twigs]
+		wrong.NextSlot, wrong.Twigs = nextSlot, slices.Clone(right.Twigs[:twigs])
+		last := &wrong.Twigs[twigs-1]
+		n := int(min(nextSlot-last.ID*syncwire.TwigSize, syncwire.TwigSize))
+		last.Records = slices.Clone(last.Records)
+		for len(last.Records) < n { // the leaf of a slot that was never written
+			last.Records = append(last.Records, syncwire.Record{Kind: syncwire.KindDead})
+		}
+		last.Records = last.Records[:n]
 		return &wrong // it keeps the roots of all twigs, so its proofs fold
 	}
 	opts := JoinOptions{ManifestPage: 2}
