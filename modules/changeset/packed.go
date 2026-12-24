@@ -166,6 +166,48 @@ func AppendPacks(block uint64, changes []Change, emit func(k, v []byte) error) e
 	return nil
 }
 
+// AppendEntry appends one account change to b in the form of a pack's entry.
+func AppendEntry(b, addr, value []byte) []byte {
+	b = append(b, addr...)
+	b = binary.AppendUvarint(b, uint64(len(value)))
+	return append(b, value...)
+}
+
+// Packer makes the rows AppendPacks makes, from entries given in address order.
+type Packer struct {
+	Block uint64
+	Emit  func(k, v []byte) error
+
+	k, v []byte
+	n    int
+}
+
+// Entry adds the encoded entry e (AppendEntry).
+func (p *Packer) Entry(e []byte) error {
+	if p.n == 0 {
+		p.k = binary.BigEndian.AppendUint64(make([]byte, 0, packKeyLen), p.Block)
+		p.k = append(p.k, e[:length.Addr]...)
+		p.v = make([]byte, 0, PackEntries*48) // a transfer's entry has up to ~35 bytes
+	}
+	p.v = append(p.v, e...)
+	if p.n++; p.n == PackEntries {
+		return p.Flush()
+	}
+	return nil
+}
+
+// Flush gives out the last row.
+func (p *Packer) Flush() error {
+	if p.n == 0 {
+		return nil
+	}
+	p.n = 0
+	return p.Emit(p.k, p.v)
+}
+
+// SplitEntry gives the parts of the first entry of v and what follows it.
+func SplitEntry(v []byte) (addr, value, rest []byte, err error) { return packEntry(v) }
+
 func packEntry(v []byte) (addr, val, rest []byte, err error) {
 	if len(v) < length.Addr+1 {
 		return nil, nil, nil, errPackRow

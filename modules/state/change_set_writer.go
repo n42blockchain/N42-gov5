@@ -360,21 +360,29 @@ func (w *ChangeSetWriter) EncodeChangeSets() (acct, stor []ChangeSetRow, err err
 	if err != nil {
 		return nil, nil, err
 	}
-	storageChanges, err := w.GetStorageChanges()
-	if err != nil {
+	if stor, err = w.encodeStorageChanges(); err != nil {
 		return nil, nil, err
 	}
-	if storageChanges.Len() == 0 {
-		return acct, nil, nil
+	return acct, stor, nil
+}
+
+// encodeStorageChanges is EncodeChangeSets' storage part; nil without changes.
+func (w *ChangeSetWriter) encodeStorageChanges() ([]ChangeSetRow, error) {
+	storageChanges, err := w.GetStorageChanges()
+	if err != nil {
+		return nil, err
 	}
-	stor = make([]ChangeSetRow, 0, storageChanges.Len())
+	if storageChanges.Len() == 0 {
+		return nil, nil
+	}
+	stor := make([]ChangeSetRow, 0, storageChanges.Len())
 	if err = changeset.Mapper[modules.StorageChangeSet].Encode(w.blockNumber, storageChanges, func(k, v []byte) error {
 		stor = append(stor, ChangeSetRow{K: k, V: v})
 		return nil
 	}); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return acct, stor, nil
+	return stor, nil
 }
 
 // AppendChangeSetRows appends rows from EncodeChangeSets, as WriteChangeSets

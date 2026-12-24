@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/u256"
+	"github.com/n42blockchain/N42/modules/changeset"
 )
 
 // N42_FINALIZE_HOIST_DETACH=1: the root walk's pending-credit list and the
@@ -87,6 +88,10 @@ type detachHoist struct {
 	addrs []types.Address        // the fold's credits, sorted and distinct
 	base  []account.StateAccount // the normalised base account where has
 	has   []bool
+	// keep: the goroutine also keeps each hit's old value as a pack entry, and the
+	// root which credits it took (N42_PREP_FROM_HOIST, prepared_write_hoist.go).
+	keep bool
+	old  hoistOldValues
 }
 
 // PrepareDetachHoist starts recording the balance increases a hoist must
@@ -123,6 +128,7 @@ func (s *IntraBlockState) ArmDetachHoist() {
 	h.pfGen = pf.gen
 	h.done = make(chan struct{})
 	h.armAt = time.Now()
+	h.keep = prepFromHoist && changeset.Packed()
 	addrs := append([]types.Address(nil), s.foldCredits...)
 	go h.run(addrs, pf.accts, pf.known)
 }
@@ -145,6 +151,9 @@ func (h *detachHoist) run(addrs []types.Address, accts map[types.Address]*accoun
 	h.has = make([]bool, n)
 	workers := hoistWorkers(n)
 	per := (n + workers - 1) / workers
+	if h.keep {
+		h.old.init(n, per)
+	}
 	var wg sync.WaitGroup
 	for lo := 0; lo < n; lo += per {
 		hi := min(lo+per, n)
@@ -153,6 +162,9 @@ func (h *detachHoist) run(addrs []types.Address, accts map[types.Address]*accoun
 			defer wg.Done()
 			for i := lo; i < hi; i++ {
 				b, ok := lookupSeededIn(accts, known, addrs[i])
+				if h.keep {
+					h.old.add(i, addrs[i], b, ok)
+				}
 				if !ok {
 					continue
 				}
@@ -225,7 +237,7 @@ func dedupeSortedAddresses(addrs []types.Address) []types.Address {
 // return them, and true; false when the caller must take the serial path.
 func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []types.Address, bool) {
 	h := s.hoist
-	s.hoist = nil
+	s.hoist, s.hoistOld = nil, nil
 	if h == nil || !h.armed {
 		return pendingCredits{}, nil, false
 	}
@@ -277,6 +289,7 @@ func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []typ
 		present, pending int
 		d                pendingCredits
 		rest             []types.Address
+		other            []types.Address // detached, and not in h.old.taken
 	}
 	chunks := make([]chunk, (n+per-1)/per)
 	var wg sync.WaitGroup
@@ -339,8 +352,17 @@ func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []typ
 					slab = slab[1:]
 					normaliseCreditBase(a, base)
 				}
+				before := a.Balance
 				u256.SatAdd(&a.Balance, &a.Balance, &bi.increase)
 				bi.detached = true
+				if h.keep {
+					// A credit that leaves the balance as it was makes no row.
+					if src >= 0 && h.has[src] && a.Balance != before {
+						h.old.taken[src] = bi
+					} else {
+						ch.other = append(ch.other, addr)
+					}
+				}
 				ch.d.addrs = append(ch.d.addrs, addr)
 				ch.d.accts = append(ch.d.accts, a)
 				ch.d.bis = append(ch.d.bis, bi)
@@ -378,6 +400,14 @@ func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []typ
 		d.accts = append(d.accts, ch.d.accts...)
 		d.bis = append(d.bis, ch.d.bis...)
 		rest = append(rest, ch.rest...)
+	}
+	if h.keep {
+		h.old.others = append([]types.Address(nil), rest...)
+		for c := range chunks {
+			h.old.others = append(h.old.others, chunks[c].other...)
+		}
+		h.old.credits = present
+		s.hoistOld = h
 	}
 	finalizeHoistUsed.Add(1)
 	return d, rest, true

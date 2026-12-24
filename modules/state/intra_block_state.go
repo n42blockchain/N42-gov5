@@ -205,6 +205,9 @@ type IntraBlockState struct {
 	// hoist: the block's hoisted pending/detach preparation
 	// (finalize_hoist.go); nil unless N42_FINALIZE_HOIST_DETACH armed it.
 	hoist *detachHoist
+	// hoistOld: the hoist the last root took its credits from, with their old
+	// values (N42_PREP_FROM_HOIST); the prepared write uses it once.
+	hoistOld *detachHoist
 
 	// unsettledCredits: since the last FinalizeTx, the accounts credited zero
 	// without being loaded and the live ones a revert left owing their credit
@@ -708,6 +711,7 @@ func (sdb *IntraBlockState) Reset() {
 	sdb.unsettledCredits = sdb.unsettledCredits[:0]
 	sdb.foldNoJournal = false
 	sdb.hoist = nil
+	sdb.hoistOld = nil
 	sdb.bal = nil
 }
 

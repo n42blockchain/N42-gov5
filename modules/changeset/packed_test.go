@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"testing"
 
+	"github.com/n42blockchain/N42/lib/common/length"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
@@ -299,5 +301,34 @@ func TestRowReadersRefuseAPackedStore(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestPackerMakesAppendPacks: entries given one by one make the same rows.
+func TestPackerMakesAppendPacks(t *testing.T) {
+	type row struct{ k, v string }
+	for _, n := range []int{0, 1, PackEntries - 1, PackEntries, PackEntries + 1, 3*PackEntries + 7} {
+		var changes []Change
+		for i := range n {
+			addr := make([]byte, length.Addr)
+			binary.BigEndian.PutUint32(addr, uint32(i))
+			changes = append(changes, Change{Key: addr, Value: bytes.Repeat([]byte{byte(i)}, i%200)})
+		}
+		var want, got []row
+		if err := AppendPacks(7, changes, func(k, v []byte) error { want = append(want, row{string(k), string(v)}); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		p := Packer{Block: 7, Emit: func(k, v []byte) error { got = append(got, row{string(k), string(v)}); return nil }}
+		for _, c := range changes {
+			if err := p.Entry(AppendEntry(nil, c.Key, c.Value)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(want, got) {
+			t.Fatalf("%d entries: %d rows, want %d", n, len(got), len(want))
+		}
 	}
 }

@@ -139,7 +139,7 @@ func (sdb *IntraBlockState) commitBlockShardsLoaded(chainRules *params.Rules, sh
 	for addr := range sdb.journal.dirties {
 		sdb.stateObjectsDirty[addr] = struct{}{}
 	}
-	if prepMarkLive && deferred != nil {
+	if (prepMarkLive || prepFromHoist) && deferred != nil {
 		sdb.markLiveFoldPending(shards)
 	} else {
 		sdb.forEachFoldPending(func(addr types.Address, _ *BalanceIncrease) {
@@ -338,6 +338,9 @@ type preparedShard struct {
 func prepareStateWriteShards(ibs *IntraBlockState, rules *params.Rules, number uint64, shards int) (p *PreparedStateWrite, ok bool, err error) {
 	if shards < 2 || len(ibs.stateObjects)+len(ibs.balanceInc) < prepShardMinObjects {
 		return nil, false, nil
+	}
+	if p, ok, err := prepareFromHoist(ibs, rules, number, shards); ok {
+		return p, true, err
 	}
 	var ph PrepPhases
 	logs, err := ibs.commitBlockShards(rules, shards, &ph)

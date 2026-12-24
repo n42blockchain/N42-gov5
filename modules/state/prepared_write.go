@@ -242,6 +242,8 @@ type PreparedStateWrite struct {
 	// path is refused and the calls must be replayed.
 	shardLogs []*StateWriteLog
 	creates   []types.Address
+	// hoisted: the credits whose calls shardLogs lacks (N42_PREP_FROM_HOIST).
+	hoisted *detachHoist
 	// fast: the rows below are the block's whole state write.
 	fast       bool
 	rows       stateRows
@@ -359,6 +361,11 @@ func (p *PreparedStateWrite) WriteState(tx kv.RwTx, w StateWriter) error {
 	}
 	if p.log == nil && p.shardLogs != nil {
 		p.log = mergeShardLogs(p.shardLogs)
+		if p.hoisted != nil {
+			if err := p.hoisted.appendCalls(p.log); err != nil {
+				return err
+			}
+		}
 	}
 	return p.log.Replay(w)
 }
