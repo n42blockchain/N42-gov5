@@ -15,9 +15,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,6 +36,7 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls"
 	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/internal/consensus/misc"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -45,6 +48,8 @@ import (
 const (
 	p1xGasLimit = 1_000_000 // two funder transfers per block
 	p1xChainID  = 1144      // the standard profile-1 genesis
+
+	p1xLateRewards = 20 // more than blocks 7..12 have room for
 )
 
 var p1xEther = uint256.NewInt(1e18)
@@ -116,7 +121,10 @@ type p1xSource struct {
 	hashes               []types.Hash
 }
 
-func p1xBuildSource(t *testing.T, genesisTime uint64) *p1xSource {
+// With full > 0 the chain goes on: full blocks whose transaction burns the
+// whole block gas limit, two empty blocks, and one that pays p1xLateRewards
+// rewards.
+func p1xBuildSource(t *testing.T, genesisTime uint64, full int) *p1xSource {
 	t.Helper()
 	modules.N42Init()
 	kv.ChaindataTablesCfg = modules.N42TableCfg
@@ -145,7 +153,11 @@ func p1xBuildSource(t *testing.T, genesisTime uint64) *p1xSource {
 		txs     []*transaction.Transaction
 		rewards []*block.Reward
 	}
-	blocks := make([]spec, 13)
+	last := 12
+	if full > 0 {
+		last += full + 3
+	}
+	blocks := make([]spec, last+1)
 	for n := 1; n <= 6; n++ {
 		if n%2 == 1 {
 			blocks[n].txs = []*transaction.Transaction{send(s.a, s.addrB, milli, 100_000)}
@@ -164,6 +176,22 @@ func p1xBuildSource(t *testing.T, genesisTime uint64) *p1xSource {
 	blocks[10].txs = []*transaction.Transaction{send(s.r3, s.addrB, milli, 100_000)}
 	blocks[11].txs = []*transaction.Transaction{send(s.b, s.addrA, milli, 100_000)}
 	blocks[12].txs = []*transaction.Transaction{send(s.a, s.addrB, milli, 100_000)}
+	for n := 13; n < 13+full; n++ {
+		// A creation whose init code is INVALID uses its whole gas limit.
+		from := s.addrA
+		tx, err := transaction.SignTx(transaction.NewTx(&transaction.DynamicFeeTx{
+			ChainID: uint256.NewInt(p1xChainID), Nonce: nonces[s.a], GasTipCap: uint256.NewInt(1),
+			GasFeeCap: uint256.NewInt(100e9), Gas: p1xGasLimit, Value: new(uint256.Int), Data: []byte{0xfe}, From: &from,
+		}), signer, s.a)
+		require.NoError(t, err)
+		nonces[s.a]++
+		blocks[n].txs = []*transaction.Transaction{tx}
+	}
+	if full > 0 {
+		for i := 0; i < p1xLateRewards; i++ {
+			blocks[last].rewards = append(blocks[last].rewards, &block.Reward{Address: types.Address{0xe3, byte(i)}, Amount: p1xEth(1)})
+		}
+	}
 
 	db, err := mdbx.NewMDBX(log2.New()).Path(s.dir + "/chaindata").Label(kv.ChainDB).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
@@ -172,7 +200,7 @@ func p1xBuildSource(t *testing.T, genesisTime uint64) *p1xSource {
 	defer db.Close()
 	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
 		parent := types.Hash{}
-		for n := uint64(0); n <= 12; n++ {
+		for n := uint64(0); n <= uint64(last); n++ {
 			h := &block.Header{ParentHash: parent, Number: uint256.NewInt(n), GasLimit: 30_000_000,
 				Time: genesisTime + 10*n, Difficulty: uint256.NewInt(0), BaseFee: uint256.NewInt(1)}
 			b := block.NewBlockFromReceipt(h, blocks[n].txs, nil, nil, blocks[n].rewards).(*block.Block)
@@ -201,6 +229,12 @@ type p1xEnv struct {
 
 func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
 	t.Helper()
+	return p1xNewEnvFull(t, reserve, 0)
+}
+
+// p1xNewEnvFull is p1xNewEnv with full blocks after the source's block 12.
+func p1xNewEnvFull(t *testing.T, reserve *uint256.Int, full int) *p1xEnv {
+	t.Helper()
 	prevDeferred, prevEthRoot, prevBlake3 := block.DeferredExecutionTime, block.UseEthereumTxRoot, block.TxRootBlake3Time
 	t.Cleanup(func() {
 		block.DeferredExecutionTime, block.UseEthereumTxRoot, block.TxRootBlake3Time = prevDeferred, prevEthRoot, prevBlake3
@@ -209,7 +243,7 @@ func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
 	require.NoError(t, err)
 	sks := p1xKeys(t, "n42-replay-p1x-validator")
 	// The genesis time of the standard genesis.
-	src := p1xBuildSource(t, 0x6b062500)
+	src := p1xBuildSource(t, 0x6b062500, full)
 	g := p1xGenesis(t, sks, crypto.PubkeyToAddress(funder.PublicKey), reserve,
 		map[types.Address]*uint256.Int{src.addrA: p1xEth(100), src.addrB: p1xEth(100)})
 	rw := NewP1AllocDelta()
@@ -221,6 +255,7 @@ func p1xNewEnv(t *testing.T, reserve *uint256.Int) *p1xEnv {
 
 type p1xRun struct {
 	dst        string
+	from       uint64 // --from, 1 when zero
 	g          *conf.Genesis
 	to         uint64
 	extend     bool
@@ -246,7 +281,7 @@ func (env *p1xEnv) run(t *testing.T, r p1xRun) (*Stats, error) {
 	cfg.TreeType = "qmdb"
 	cfg.SnapshotAtEnd = false
 	cfg.VerifyPlainQMDB = true
-	cfg.FromBlock, cfg.ToBlock = 1, r.to
+	cfg.FromBlock, cfg.ToBlock = max(r.from, 1), r.to
 	cfg.BatchSize = 100
 	if r.batch > 0 {
 		cfg.BatchSize = r.batch
@@ -425,11 +460,14 @@ func TestP1RangePathAndFundedTo(t *testing.T) {
 
 	tr := []P1PreludeTransfer{{To: types.Address{1}, Wei: *uint256.NewInt(5)}}
 	fee := uint256.NewInt(14)
-	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr)
-	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil))
+	in := []P1InlineBlock{{Source: 7, Transfers: 1}}
+	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in)
+	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, nil))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, []P1InlineBlock{{Source: 8, Transfers: 1}}))
 }
 
 // TestP1ExtensionProbeAndAppend is the extension procedure end to end:
@@ -524,8 +562,12 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.Zero(t, st.P1Diag.Get("tx_status0"))
 	require.Zero(t, st.P1Diag.Get("tx_dropped"))
 	require.EqualValues(t, 5, st.P1Diag.Get("tx_ok"))
-	require.EqualValues(t, 2, st.P1Diag.Get("extension_blocks"))
+	// Every transfer fits a source block before its first use: no extra
+	// block, and the funder transfers are not counted as source ones.
+	require.Zero(t, st.P1Diag.Get("extension_blocks"))
 	require.EqualValues(t, 3, st.P1Diag.Get("extension_txs"))
+	require.EqualValues(t, 5, st.TxTotal.Load())
+	require.EqualValues(t, 5, st.TxReplayed.Load())
 
 	// Every block, the extension blocks included, passes the follower audit.
 	p1xAudit(t, target, env.g)
@@ -539,7 +581,10 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.EqualValues(t, 12, m.To)
 	require.Equal(t, env.src.hashes[12], m.SourceHeadHash)
 	require.Equal(t, h0.chainHead, m.ReplayHeadBefore)
-	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
+	require.Empty(t, m.ExtensionBlocks)
+	// Block 7 holds a 100,000-gas source transaction: one transfer fits
+	// below the gas target. The empty block 8 takes two.
+	require.Equal(t, []P1InlineBlock{{Source: 7, Transfers: 1}, {Source: 8, Transfers: 2}}, m.InlineBlocks)
 	require.Equal(t, h1.chainHead, m.ReplayHeadAfter)
 	// Tool identity, head hashes and state roots before and after.
 	require.Equal(t, P1ExtensionManifestVersion, m.Version)
@@ -1031,4 +1076,335 @@ func TestP1ExtensionNextWritesPreviousManifest(t *testing.T) {
 	require.Len(t, list, 2)
 	require.Equal(t, rec10, list[0])
 	require.EqualValues(t, 10, list[1].From)
+}
+
+// p1xTimes reads the target's block times by height, and the heights of
+// the blocks holding each transaction.
+func p1xTimes(t *testing.T, dir string) (times []uint64, txs [][]types.Hash) {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		for n := uint64(0); n <= p1xU64(tx, []byte("replay_chain_head")); n++ {
+			b, err := rawdb.ReadBlockByNumber(tx, n)
+			require.NoError(t, err)
+			times = append(times, b.Time())
+			var hs []types.Hash
+			for _, x := range b.Transactions() {
+				hs = append(hs, x.Hash())
+			}
+			txs = append(txs, hs)
+		}
+		return nil
+	}))
+	return times, txs
+}
+
+// TestP1ExtensionAddsNoSlot: the credits of an extension do not move the
+// target's clock. One source block becomes one target block, and the head
+// is at the first free slot at or after its source time.
+func TestP1ExtensionAddsNoSlot(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+	_, found := env.probe(t, target, 12, nil)
+	require.EqualValues(t, 9, found.Entries[env.src.fresh].SourceBlock)
+	cr := []*P1AllocDelta{found}
+	pr, again := env.probe(t, target, 12, cr)
+	require.Empty(t, again.Entries)
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr})
+	require.NoError(t, err)
+	p1xAudit(t, target, env.g)
+
+	h1 := p1xReadHead(t, target)
+	require.Equal(t, h0.chainHead+6, h1.chainHead)
+	times, txs := p1xTimes(t, target)
+	srcTime := uint64(0x6b062500) + 10*12
+	require.GreaterOrEqual(t, times[h1.chainHead], srcTime)
+	require.Less(t, times[h1.chainHead], srcTime+8, "the head runs ahead of its source time")
+	// Transfers come first, the source transaction after them.
+	require.Len(t, txs[h0.chainHead+1], 2)
+	require.Len(t, txs[h0.chainHead+2], 2)
+	require.Len(t, txs[h0.chainHead+3], 1)
+}
+
+// TestP1ExtensionSpillsBeforeRange: credits that do not fit the source
+// blocks up to their first use are paid in extension blocks before the
+// range, as few as needed, and the append still completes.
+func TestP1ExtensionSpillsBeforeRange(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+	// Five credits without a source block: due at block 7, which takes one.
+	d := NewP1AllocDelta()
+	d.AddPrecreate(env.src.fresh, 9)
+	for i := byte(1); i <= 4; i++ {
+		d.AddPrecreate(types.Address{0xf0, i}, 9)
+	}
+	cr := []*P1AllocDelta{d}
+	pr, again := env.probe(t, target, 12, cr)
+	require.Empty(t, again.Entries)
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr})
+	require.NoError(t, err)
+	p1xAudit(t, target, env.g)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, target).ext, &m))
+	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
+	require.Equal(t, []P1InlineBlock{{Source: 7, Transfers: 1}, {Source: 8, Transfers: 2}}, m.InlineBlocks)
+	require.Equal(t, 7, m.Transfers)
+}
+
+// TestP1ExtensionResumeWithPendingTransfers: an append interrupted before
+// its transfers are all paid needs the extension command to go on; it then
+// reaches the head of an uninterrupted append.
+func TestP1ExtensionResumeWithPendingTransfers(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	_, found := env.probe(t, target, 12, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, target, 12, cr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr, batch: 1, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	mid := p1xReadHead(t, target)
+	require.EqualValues(t, 7, mid.srcHeight)
+	_, err = env.run(t, p1xRun{dst: target, to: 12})
+	require.ErrorContains(t, err, "resume with the --p1-extend command")
+	require.Equal(t, mid, p1xReadHead(t, target))
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, batch: 1})
+	require.NoError(t, err)
+	require.Equal(t, pr.HeadHash, p1xReadHead(t, target).hash)
+	p1xAudit(t, target, env.g)
+}
+
+// TestP1ExtensionResumesVersion2: an extension that an older tool began, with
+// every transfer in extension blocks, resumes with the extension command and
+// without it, and reaches the head its probe expects.
+func TestP1ExtensionResumesVersion2(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	p1ExtendVersion2 = true
+	defer func() { p1ExtendVersion2 = false }()
+	_, found := env.probe(t, base, 12, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, base, 12, cr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: base, to: 12, extend: true, credits: cr, probe: pr, batch: 1, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	p1ExtendVersion2 = false
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, base).ext, &m))
+	require.Equal(t, 2, m.Version)
+	require.Empty(t, m.InlineBlocks)
+	require.NotEmpty(t, m.ExtensionBlocks)
+	for _, r := range []p1xRun{{to: 12, extend: true, credits: cr}, {to: 12}} {
+		r.dst = p1xCopy(t, base)
+		_, err = env.run(t, r)
+		require.NoError(t, err)
+		h := p1xReadHead(t, r.dst)
+		require.Equal(t, pr.HeadHash, h.hash)
+		var done P1ExtensionManifest
+		require.NoError(t, json.Unmarshal(h.ext, &done))
+		require.True(t, done.Complete)
+		require.Equal(t, 2, done.Version)
+		p1xAudit(t, r.dst, env.g)
+	}
+	// A format this tool doesn't know is refused.
+	p1xEditRecord(t, base, func(m *P1ExtensionManifest) { m.Version = P1ExtensionManifestVersion + 1 })
+	_, err = env.run(t, p1xRun{dst: base, to: 12})
+	require.ErrorContains(t, err, "this tool reads 2 to 3")
+}
+
+// TestP1ExtensionKeepsTransfersBelowFeeCap: a run of full source blocks takes
+// the base fee above the transfers' fee cap. The empty blocks after it have
+// room but take no transfer, and the extension completes.
+func TestP1ExtensionKeepsTransfersBelowFeeCap(t *testing.T) {
+	const full = 14
+	env := p1xNewEnvFull(t, p1xEth(1000), full)
+	to := uint64(12 + full + 3)
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	before := p1xReadHead(t, target)
+	_, found := env.probe(t, target, to, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, target, to, cr)
+	_, err = env.run(t, p1xRun{dst: target, to: to, extend: true, credits: cr, probe: pr})
+	require.NoError(t, err)
+	h := p1xReadHead(t, target)
+	require.Equal(t, pr.HeadHash, h.hash)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(h.ext, &m))
+	require.True(t, m.Complete)
+	require.NotEmpty(t, m.InlineBlocks)
+	require.NotEmpty(t, m.ExtensionBlocks)
+	for _, b := range m.InlineBlocks {
+		require.Less(t, b.Source, uint64(13), "a transfer in or after the full blocks")
+	}
+	// The fee cap was really passed by an empty block at the end.
+	maxFee, err := uint256.FromDecimal(m.MaxFee)
+	require.NoError(t, err)
+	db, err := mdbx.NewMDBX(log2.New()).Path(target + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	above := 0
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		for n := h.chainHead - 2; n <= h.chainHead; n++ {
+			hdr := rawdb.ReadHeaderByNumber(tx, n)
+			require.NotNil(t, hdr)
+			if hdr.BaseFee.Gt(maxFee) {
+				above++
+			}
+		}
+		return nil
+	}))
+	db.Close()
+	require.Positive(t, above, "the source range doesn't raise the base fee enough for this test")
+	require.Greater(t, h.chainHead, before.chainHead)
+	p1xAudit(t, target, env.g)
+}
+
+// TestP1ExtensionPaysEveryTransfer: a run that would skip source blocks is
+// refused, and an extension whose transfers are not all paid isn't complete.
+func TestP1ExtensionPaysEveryTransfer(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	_, found := env.probe(t, target, 12, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, target, 12, cr)
+	before := p1xReadHead(t, target)
+	_, err = env.run(t, p1xRun{dst: target, from: 9, to: 12, extend: true, credits: cr, probe: pr})
+	require.ErrorContains(t, err, "skips source blocks")
+	require.Equal(t, before, p1xReadHead(t, target))
+
+	stop := errors.New("stop before the record is complete")
+	p1ExtendBeforeComplete = func() error { return stop }
+	defer func() { p1ExtendBeforeComplete = nil }()
+	_, err = env.run(t, p1xRun{dst: target, from: 7, to: 12, extend: true, credits: cr, probe: pr})
+	require.ErrorIs(t, err, stop)
+	p1ExtendBeforeComplete = nil
+	p1xEditRecord(t, target, func(m *P1ExtensionManifest) { m.Transfers++ })
+	_, err = env.run(t, p1xRun{dst: target, to: 12})
+	require.ErrorContains(t, err, "transfers are unpaid")
+	p1xEditRecord(t, target, func(m *P1ExtensionManifest) { m.Transfers-- })
+	_, err = env.run(t, p1xRun{dst: target, to: 12})
+	require.NoError(t, err)
+	p1xAudit(t, target, env.g)
+}
+
+// TestP1FeeBound: the bound is never below the base fee of a source block,
+// whatever the blocks before it and the gap blocks between used, and a block
+// whose base fee might exceed the fee cap takes no transfer.
+func TestP1FeeBound(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	cfg := env.g.Config
+	next := func(fee *uint256.Int, used uint64) *uint256.Int {
+		f, _ := uint256.FromBig(misc.CalcBaseFee(cfg, &block.Header{Number: uint256.NewInt(1), GasLimit: p1xGasLimit, GasUsed: used, BaseFee: fee}))
+		return f
+	}
+	rnd := rand.New(rand.NewSource(1))
+	for run := 0; run < 500; run++ {
+		start := uint256.NewInt(uint64(1 + rnd.Intn(2_000_000)))
+		b, err := newP1FeeBound(cfg, start)
+		require.NoError(t, err)
+		// fee is the base fee of the block to come; carried is the gas of
+		// its parent, which only the block after it sees.
+		fee, carried := start, uint64(rnd.Intn(p1xGasLimit+1))
+		for i := 0; i < 60; i++ {
+			for g := rnd.Intn(3); g > 0; g-- {
+				fee, carried = next(fee, carried), 0
+			}
+			require.False(t, fee.Gt(b.max()), "run %d block %d: base fee %s above the bound %s", run, i, fee, b.max())
+			limit := uint64(rnd.Intn(p1xGasLimit + 1))
+			if rnd.Intn(2) == 0 {
+				limit = p1xGasLimit
+			}
+			require.NoError(t, b.add(limit))
+			used := limit
+			if rnd.Intn(3) == 0 {
+				used = uint64(rnd.Int63n(int64(limit) + 1))
+			}
+			fee, carried = next(fee, carried), used
+		}
+	}
+
+	start := uint256.NewInt(1_000_000_000)
+	maxFee := P1PreludeMaxFee(start)
+	full := []*transaction.Transaction{transaction.NewTx(&transaction.LegacyTx{Gas: p1xGasLimit})}
+	b, err := newP1FeeBound(cfg, start)
+	require.NoError(t, err)
+	n, err := b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Equal(t, P1PreludeTxsPerBlock(p1xGasLimit, P1PreludeGasPerTx()), n)
+	for i := 0; i < 8; i++ {
+		n, err = b.room(full, maxFee)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	}
+	// Empty blocks: no room at first, and room again once the fee is down.
+	n, err = b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	blocks := 0
+	for ; n == 0 && blocks < 20; blocks++ {
+		n, err = b.room(nil, maxFee)
+		require.NoError(t, err)
+	}
+	require.Positive(t, n)
+	require.Less(t, blocks, 20)
+
+	// A very long run of full blocks saturates the bound: no error, and no
+	// room.
+	for i := 0; i < 2000; i++ {
+		require.NoError(t, b.add(p1xGasLimit), "block %d", i)
+	}
+	n, err = b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Zero(t, n)
+}
+
+func TestP1PlaceTransfers(t *testing.T) {
+	caps := map[uint64]int{11: 0, 12: 2, 13: 1, 14: 73}
+	reads := 0
+	capOf := func(n uint64) (int, error) { reads++; return caps[n], nil }
+	place := func(due ...uint64) (int, []P1InlineBlock) {
+		reads = 0
+		lead, in, err := p1PlaceTransfers(due, 10, 14, capOf)
+		require.NoError(t, err)
+		return lead, in
+	}
+	lead, in := place()
+	require.Zero(t, lead)
+	require.Empty(t, in)
+	// Everything fits, as early as possible; later blocks are not read.
+	lead, in = place(12, 13, 14)
+	require.Zero(t, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
+	require.Equal(t, 3, reads)
+	// Block 11 has no room: what is due there spills.
+	lead, in = place(11, 12, 12, 14)
+	require.Equal(t, 1, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
+	// Four due by 12 with room for two: two spill, the rest is on time.
+	lead, in = place(12, 12, 12, 12, 13)
+	require.Equal(t, 2, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
 }

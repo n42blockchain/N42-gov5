@@ -49,6 +49,9 @@ type P1DeltaEntry struct {
 	Precreate  bool   // credited one wei as a fresh transfer recipient
 	Topups     uint64 // shortfall top-ups as a sender
 	FirstBlock uint64 // target block of the first injection
+	// SourceBlock is the source block that first needs the credit (0 when
+	// unknown); an extension pays it no later than the start of that block.
+	SourceBlock uint64
 }
 
 // P1AllocDelta is the accumulated alloc delta of a repair pass.
@@ -59,6 +62,9 @@ type P1AllocDelta struct {
 	// --funder-reserve, or an extension). A prelude carrying it records
 	// SourceTo as the target's funded source head.
 	SourceTo uint64
+	// source is the source block being replayed or read; new entries take
+	// it as their SourceBlock.
+	source uint64
 }
 
 // NewP1AllocDelta returns an empty delta.
@@ -69,7 +75,7 @@ func NewP1AllocDelta() *P1AllocDelta {
 func (d *P1AllocDelta) entry(addr types.Address, number uint64) *P1DeltaEntry {
 	e := d.Entries[addr]
 	if e == nil {
-		e = &P1DeltaEntry{Address: addr, FirstBlock: number}
+		e = &P1DeltaEntry{Address: addr, FirstBlock: number, SourceBlock: d.source}
 		d.Entries[addr] = e
 	}
 	return e
@@ -104,6 +110,8 @@ type p1DeltaEntryJSON struct {
 	Precreate  bool          `json:"precreate,omitempty"`
 	Topups     uint64        `json:"topups,omitempty"`
 	FirstBlock uint64        `json:"firstBlock"`
+	// SourceBlock: see P1DeltaEntry.
+	SourceBlock uint64 `json:"sourceBlock,omitempty"`
 }
 
 type p1DeltaFileJSON struct {
@@ -123,7 +131,7 @@ func (d *P1AllocDelta) MarshalJSON() ([]byte, error) {
 		if e.Precreate {
 			f.Precreates++
 		}
-		f.Entries = append(f.Entries, p1DeltaEntryJSON{Address: e.Address, Wei: e.Wei.Dec(), Precreate: e.Precreate, Topups: e.Topups, FirstBlock: e.FirstBlock})
+		f.Entries = append(f.Entries, p1DeltaEntryJSON{Address: e.Address, Wei: e.Wei.Dec(), Precreate: e.Precreate, Topups: e.Topups, FirstBlock: e.FirstBlock, SourceBlock: e.SourceBlock})
 	}
 	sort.Slice(f.Entries, func(i, j int) bool {
 		return string(f.Entries[i].Address[:]) < string(f.Entries[j].Address[:])
@@ -146,7 +154,7 @@ func (d *P1AllocDelta) UnmarshalJSON(b []byte) error {
 		if _, dup := d.Entries[je.Address]; dup {
 			return fmt.Errorf("alloc delta: duplicate address %s", je.Address.Hex())
 		}
-		e := &P1DeltaEntry{Address: je.Address, Precreate: je.Precreate, Topups: je.Topups, FirstBlock: je.FirstBlock}
+		e := &P1DeltaEntry{Address: je.Address, Precreate: je.Precreate, Topups: je.Topups, FirstBlock: je.FirstBlock, SourceBlock: je.SourceBlock}
 		if err := e.Wei.SetFromDecimal(je.Wei); err != nil {
 			return fmt.Errorf("alloc delta %s: wei %q: %w", je.Address.Hex(), je.Wei, err)
 		}

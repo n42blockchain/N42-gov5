@@ -203,18 +203,36 @@ mode appends instead.
   Any later run past the funded head is refused without `--p1-extend`.
 - **Extension to H'.** Every extension run passes the same `--p1-prelude`
   files and funder key as the first run, plus `--p1-extend --to H'`. It
-  writes extension blocks right after the replayed block of H: signed
-  funder transfers (prelude format, nonces continue from the funder's
-  nonce, fee cap twice the first extension block's base fee, packed to the
-  gas target, so one block unless the transfer count exceeds its capacity)
-  that pay (i) the source body rewards of H+1..H' summed per address and
-  (ii) the `--p1-extend-credits` files. Then H+1..H' replay unchanged. The
-  validator set and rules do not change.
+  adds signed funder transfers (prelude format, nonces continue from the
+  funder's nonce, fee cap twice the base fee after H) that pay (i) the
+  source body rewards of H+1..H' summed per address and (ii) the
+  `--p1-extend-credits` files. The source transactions of H+1..H' replay
+  unchanged. The validator set and rules do not change.
+- **Where the transfers go.** At the start of the replayed source blocks,
+  before the source transactions, as early as there is room and no later
+  than the source block that first needs the credit (`sourceBlock` in the
+  credit file; an entry without it is due at H+1). A reward is due at the
+  source block that first pays it. The gas limits of a block's source
+  transactions plus its transfers stay within the gas target, so every
+  source transaction still fits and the transfers never raise the base fee
+  above the previous block's. Source transactions of earlier blocks can
+  raise it: a block whose base fee might exceed the transfers' fee cap (an
+  upper bound from the gas limits of the blocks before it) takes no
+  transfer. A separate block would take a slot, and every extension would
+  move the head further ahead of the source clock. Only transfers that do
+  not fit in time go to extension blocks right after the replayed block of
+  H.
 - **Checks before anything is written:** the target genesis must be the
   `--p1-genesis`, which also fixes the validator set. The checkpoint must
   be the funded head. The funder balance must cover every transfer value
   plus n * gas * fee cap * 1.1. A shortfall stops the run with "nothing
-  written". The extension blocks must apply and succeed, as in the prelude.
+  written". `--from` must not skip source blocks.
+- **Checks during the run:** every funder transfer must apply and succeed,
+  as in the prelude. One that fails stops the run, and earlier batches are
+  already in the target then. The probe finds such a transfer first: it
+  runs the same blocks on a copy and writes its result only when it
+  completes. An extension is complete only when the funder's nonce shows
+  that every transfer was paid.
 - **Record.** The target stores the extension (`replay_p1_ext_last`, a
   manifest with `complete: false`) and moves the funded head to H' in the
   first batch of the run. That batch is one MDBX transaction: the
@@ -226,7 +244,13 @@ mode appends instead.
 - **Resume.** An interrupted extension run resumes with the same command
   (`--p1-extend-probe` is optional on a resume). Credits other than the
   recorded ones are refused. A run without `--p1-extend` resumes and
-  completes an append too.
+  completes an append too, once no funder transfer is left to pay. The
+  record has format 3. An extension that a tool began in format 2, with all
+  transfers in extension blocks, resumes as it was planned. One whose
+  transfers would now be placed otherwise is refused, and must be finished
+  with the tool that began it. Tools that write
+  format 2 refuse a format 3 record: they would leave its inline transfers
+  unpaid.
 - **Completion.** When H' is replayed, the run marks the record complete,
   in one transaction with the head after the extension (number, hash,
   executed state root). Then it writes `p1-extension-<H+1>-<H'>.json` and
@@ -237,12 +261,13 @@ mode appends instead.
   differs from the record fails the run. A new extension first completes
   the previous one. A run never reports success with H' replayed and no
   consistent manifest.
-- **Manifest** (format 2): H, H', source hashes of H and H', genesis
+- **Manifest** (format 3): H, H', source hashes of H and H', genesis
   hash, rules, tool version and commit (params version, VCS revision),
   mode (`append`), credit-set digest, transfer digest, the replay height,
   hash and state root of the head before and after, the extension block
-  numbers, the transfer, credit and reward counts and totals, the funder
-  nonce and balance before and after, the probe's expected head
+  numbers (`extensionBlocks`, usually empty), the source blocks that start
+  with funder transfers and how many (`inlineBlocks`), the transfer,
+  credit and reward counts and totals, the funder nonce and balance before and after, the probe's expected head
   (`expectedHeadNumber`, `expectedHeadHash`), `postAppendNewCredits` and
   `complete`. With it, the source-to-replay height offset can always be
   recovered.
@@ -266,7 +291,7 @@ mode appends instead.
     is written:
     - a probe that found new credits;
     - a probe with another credit set (`--p1-extend-credits`) or other
-      transfers (funder, nonce, fee cap, amounts);
+      transfers (funder, nonce, fee cap, amounts, placement);
     - a probe with another range, source, genesis, rules or head before.
   - While the append runs, it counts what a repair pass would credit in
     the range (the post-append probe). It does not change any state, and
@@ -304,7 +329,7 @@ address and sorted: address, 32-byte wei, precreate byte),
    plus `--p1-extend-probe probe-<H+1>-<H'>-check.json`. The run fails
    unless it reaches the probe's head hash with a post-append probe of 0.
    On success, the manifest records `complete: true`.
-4. Verify: run `replay-v2-p1-audit --from <first extension block>` on the
+4. Verify: run `replay-v2-p1-audit --from <replayHeadBefore+1>` on the
    target, and keep the manifest, credit and probe files with the target.
 
 `internal/replay/engine_v2_p1extend_test.go` runs this procedure on a
