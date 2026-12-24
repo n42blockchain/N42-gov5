@@ -83,7 +83,8 @@ type QMDBRootComputer struct {
 
 	// lastFlushHist: the last flushToLocked's FlushHistory time (stamps;
 	// under readers held exclusively).
-	lastFlushHist time.Duration
+	lastFlushHist   time.Duration
+	lastFlushFinish time.Duration // the same for its sink's finish
 
 	// applied is what the tree's values are (P15, AppliedState): the count
 	// of value mutations so far and, when the last one was a ComputeRoot
@@ -701,7 +702,10 @@ func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	if err := finish(); err != nil {
+	tFinish := time.Now()
+	err = finish()
+	r.lastFlushFinish = time.Since(tFinish)
+	if err != nil {
 		return n, err
 	}
 	r.stagedFlushed = next

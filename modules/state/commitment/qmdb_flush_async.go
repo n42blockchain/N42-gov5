@@ -39,7 +39,8 @@ type FlushCaptureStats struct {
 	EvictTwig qmdb.EvictStats
 	Hist      time.Duration // FlushHistory
 	Flush     qmdb.FlushStats
-	Evicted   bool // the capture evicted first
+	Finish    time.Duration // the sink's finish: N42_QMDB_ENTRY_PACK's pack rows
+	Evicted   bool          // the capture evicted first
 }
 
 // Stats returns the capture's split; valid after Wait.
@@ -101,7 +102,7 @@ func (r *QMDBRootComputer) StartFlushToFrom(p qmdb.Putter, evictFirst bool, src 
 		c.st.Evict = time.Since(t0)
 		c.n, c.err = r.flushToLocked(p)
 		c.st.Flush = r.t.LastFlushStats()
-		c.st.Hist = r.lastFlushHist
+		c.st.Hist, c.st.Finish = r.lastFlushHist, r.lastFlushFinish
 		if c.err != nil {
 			r.abortFlushedLocked()
 		}

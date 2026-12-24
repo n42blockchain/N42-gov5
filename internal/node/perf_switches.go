@@ -24,5 +24,5 @@ func logPerfSwitches() {
 		"historyFoldWorkers", foldWorkers, "historyFoldBehindMax", foldBehind,
 		"qflushReady", internal.LagWriteQFlushReady(),
 		"shardDeact", qmdb.ShardDeactWorkers, "shardFold", qmdb.ShardFoldWorkers,
-		"shardWindow", qmdb.ShardWindowWorkers, "rootOpsWorkers", commitment.RootOpsWorkers())
+		"shardWindow", qmdb.ShardWindowWorkers, "captureWorkers", qmdb.CaptureWorkers, "rootOpsWorkers", commitment.RootOpsWorkers())
 }

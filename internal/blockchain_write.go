@@ -1277,7 +1277,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 					"qcRootUs", fs.Root.Microseconds(), "qcEntUs", fs.Entries.Microseconds(),
 					"qcDeadUs", fs.Dead.Microseconds(), "qcWalkUs", fs.TwigWalk.Microseconds(),
 					"qcTwigUs", fs.TwigRows.Microseconds(), "qcLeafUs", fs.Leaf.Microseconds(),
-					"qcMetaUs", fs.Meta.Microseconds(), "qcTwigs", fs.TwigsForest,
+					"qcMetaUs", fs.Meta.Microseconds(), "qcPackUs", cs.Finish.Microseconds(), "qcTwigs", fs.TwigsForest,
 					"qcVisit", fs.TwigsVisited, "qcTwigRows", fs.TwigRowsN, "qcLeafRows", fs.LeafRowsN,
 					"qcWalkMode", fs.SetMode)
 			}
