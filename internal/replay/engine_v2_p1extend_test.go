@@ -425,11 +425,14 @@ func TestP1RangePathAndFundedTo(t *testing.T) {
 
 	tr := []P1PreludeTransfer{{To: types.Address{1}, Wei: *uint256.NewInt(5)}}
 	fee := uint256.NewInt(14)
-	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr)
-	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr))
-	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil))
+	in := []P1InlineBlock{{Source: 7, Transfers: 1}}
+	d := P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in)
+	require.Equal(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 4, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 13, 3, types.Address{9}, 100, fee, tr, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, nil, in))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, nil))
+	require.NotEqual(t, d, P1ExtensionDigest(6, 12, 3, types.Address{9}, 100, fee, tr, []P1InlineBlock{{Source: 8, Transfers: 1}}))
 }
 
 // TestP1ExtensionProbeAndAppend is the extension procedure end to end:
@@ -524,8 +527,12 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.Zero(t, st.P1Diag.Get("tx_status0"))
 	require.Zero(t, st.P1Diag.Get("tx_dropped"))
 	require.EqualValues(t, 5, st.P1Diag.Get("tx_ok"))
-	require.EqualValues(t, 2, st.P1Diag.Get("extension_blocks"))
+	// Every transfer fits a source block before its first use: no extra
+	// block, and the funder transfers are not counted as source ones.
+	require.Zero(t, st.P1Diag.Get("extension_blocks"))
 	require.EqualValues(t, 3, st.P1Diag.Get("extension_txs"))
+	require.EqualValues(t, 5, st.TxTotal.Load())
+	require.EqualValues(t, 5, st.TxReplayed.Load())
 
 	// Every block, the extension blocks included, passes the follower audit.
 	p1xAudit(t, target, env.g)
@@ -539,7 +546,10 @@ func TestP1ExtensionProbeAndAppend(t *testing.T) {
 	require.EqualValues(t, 12, m.To)
 	require.Equal(t, env.src.hashes[12], m.SourceHeadHash)
 	require.Equal(t, h0.chainHead, m.ReplayHeadBefore)
-	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
+	require.Empty(t, m.ExtensionBlocks)
+	// Block 7 holds a 100,000-gas source transaction: one transfer fits
+	// below the gas target. The empty block 8 takes two.
+	require.Equal(t, []P1InlineBlock{{Source: 7, Transfers: 1}, {Source: 8, Transfers: 2}}, m.InlineBlocks)
 	require.Equal(t, h1.chainHead, m.ReplayHeadAfter)
 	// Tool identity, head hashes and state roots before and after.
 	require.Equal(t, P1ExtensionManifestVersion, m.Version)
@@ -1031,4 +1041,142 @@ func TestP1ExtensionNextWritesPreviousManifest(t *testing.T) {
 	require.Len(t, list, 2)
 	require.Equal(t, rec10, list[0])
 	require.EqualValues(t, 10, list[1].From)
+}
+
+// p1xTimes reads the target's block times by height, and the heights of
+// the blocks holding each transaction.
+func p1xTimes(t *testing.T, dir string) (times []uint64, txs [][]types.Hash) {
+	t.Helper()
+	db, err := mdbx.NewMDBX(log2.New()).Path(dir + "/chaindata").
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).
+		MapSize(2 * datasize.TB).Open(context.Background())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(context.Background(), func(tx kv.Tx) error {
+		for n := uint64(0); n <= p1xU64(tx, []byte("replay_chain_head")); n++ {
+			b, err := rawdb.ReadBlockByNumber(tx, n)
+			require.NoError(t, err)
+			times = append(times, b.Time())
+			var hs []types.Hash
+			for _, x := range b.Transactions() {
+				hs = append(hs, x.Hash())
+			}
+			txs = append(txs, hs)
+		}
+		return nil
+	}))
+	return times, txs
+}
+
+// TestP1ExtensionAddsNoSlot: the credits of an extension do not move the
+// target's clock. One source block becomes one target block, and the head
+// is at the first free slot at or after its source time.
+func TestP1ExtensionAddsNoSlot(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+	_, found := env.probe(t, target, 12, nil)
+	require.EqualValues(t, 9, found.Entries[env.src.fresh].SourceBlock)
+	cr := []*P1AllocDelta{found}
+	pr, again := env.probe(t, target, 12, cr)
+	require.Empty(t, again.Entries)
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr})
+	require.NoError(t, err)
+	p1xAudit(t, target, env.g)
+
+	h1 := p1xReadHead(t, target)
+	require.Equal(t, h0.chainHead+6, h1.chainHead)
+	times, txs := p1xTimes(t, target)
+	srcTime := uint64(0x6b062500) + 10*12
+	require.GreaterOrEqual(t, times[h1.chainHead], srcTime)
+	require.Less(t, times[h1.chainHead], srcTime+8, "the head runs ahead of its source time")
+	// Transfers come first, the source transaction after them.
+	require.Len(t, txs[h0.chainHead+1], 2)
+	require.Len(t, txs[h0.chainHead+2], 2)
+	require.Len(t, txs[h0.chainHead+3], 1)
+}
+
+// TestP1ExtensionSpillsBeforeRange: credits that do not fit the source
+// blocks up to their first use are paid in extension blocks before the
+// range, as few as needed, and the append still completes.
+func TestP1ExtensionSpillsBeforeRange(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	h0 := p1xReadHead(t, target)
+	// Five credits without a source block: due at block 7, which takes one.
+	d := NewP1AllocDelta()
+	d.AddPrecreate(env.src.fresh, 9)
+	for i := byte(1); i <= 4; i++ {
+		d.AddPrecreate(types.Address{0xf0, i}, 9)
+	}
+	cr := []*P1AllocDelta{d}
+	pr, again := env.probe(t, target, 12, cr)
+	require.Empty(t, again.Entries)
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr})
+	require.NoError(t, err)
+	p1xAudit(t, target, env.g)
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, target).ext, &m))
+	require.Equal(t, []uint64{h0.chainHead + 1, h0.chainHead + 2}, m.ExtensionBlocks)
+	require.Equal(t, []P1InlineBlock{{Source: 7, Transfers: 1}, {Source: 8, Transfers: 2}}, m.InlineBlocks)
+	require.Equal(t, 7, m.Transfers)
+}
+
+// TestP1ExtensionResumeWithPendingTransfers: an append interrupted before
+// its transfers are all paid needs the extension command to go on; it then
+// reaches the head of an uninterrupted append.
+func TestP1ExtensionResumeWithPendingTransfers(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	target := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: target, to: 6})
+	require.NoError(t, err)
+	_, found := env.probe(t, target, 12, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, target, 12, cr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, probe: pr, batch: 1, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	mid := p1xReadHead(t, target)
+	require.EqualValues(t, 7, mid.srcHeight)
+	_, err = env.run(t, p1xRun{dst: target, to: 12})
+	require.ErrorContains(t, err, "resume with the --p1-extend command")
+	require.Equal(t, mid, p1xReadHead(t, target))
+	_, err = env.run(t, p1xRun{dst: target, to: 12, extend: true, credits: cr, batch: 1})
+	require.NoError(t, err)
+	require.Equal(t, pr.HeadHash, p1xReadHead(t, target).hash)
+	p1xAudit(t, target, env.g)
+}
+
+func TestP1PlaceTransfers(t *testing.T) {
+	caps := map[uint64]int{11: 0, 12: 2, 13: 1, 14: 73}
+	reads := 0
+	capOf := func(n uint64) (int, error) { reads++; return caps[n], nil }
+	place := func(due ...uint64) (int, []P1InlineBlock) {
+		reads = 0
+		lead, in, err := p1PlaceTransfers(due, 10, 14, capOf)
+		require.NoError(t, err)
+		return lead, in
+	}
+	lead, in := place()
+	require.Zero(t, lead)
+	require.Empty(t, in)
+	// Everything fits, as early as possible; later blocks are not read.
+	lead, in = place(12, 13, 14)
+	require.Zero(t, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
+	require.Equal(t, 3, reads)
+	// Block 11 has no room: what is due there spills.
+	lead, in = place(11, 12, 12, 14)
+	require.Equal(t, 1, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
+	// Four due by 12 with room for two: two spill, the rest is on time.
+	lead, in = place(12, 12, 12, 12, 13)
+	require.Equal(t, 2, lead)
+	require.Equal(t, []P1InlineBlock{{12, 2}, {13, 1}}, in)
 }

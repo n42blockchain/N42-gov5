@@ -130,13 +130,21 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	}
 	var srcHeader *block.Header
 	var txs []*transaction.Transaction
-	prelude := src == nil && e.p1PreludeBlock != nil
-	if prelude {
+	funder := 0 // leading funder transfers
+	if src == nil && e.p1PreludeBlock != nil {
 		txs = e.p1PreludeBlock
+		funder = len(txs)
 	}
 	if src != nil {
 		srcHeader = src.Header().(*block.Header)
 		txs = src.Transactions()
+		if in := e.p1Inline[src.Number64().Uint64()]; len(in) > 0 {
+			txs = append(in[:len(in):len(in)], txs...)
+			funder = len(in)
+		}
+		if e.p1Repair != nil {
+			e.p1Repair.source = src.Number64().Uint64()
+		}
 		if srcHeader.MobileRegistryRoot != nil {
 			root := *srcHeader.MobileRegistryRoot
 			e.lastRegistryRoot = &root
@@ -156,7 +164,7 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	pbr := rawdb.ParentBeaconRoot(dstTx, number)
 	h.ParentBeaconRoot = &pbr
 
-	x, err := e.p1Execute(dstTx, histAgg, qmdbRC, number, h, pbr, src, txs, prelude)
+	x, err := e.p1Execute(dstTx, histAgg, qmdbRC, number, h, pbr, src, txs, funder)
 	if err != nil {
 		return nil, err
 	}
@@ -234,13 +242,13 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	// full-chain result is in docs/REPLAY_V2_PROFILE1.md ("Receipt
 	// comparison against the source").
 	if srcHeader != nil {
-		if hash.DeriveSha(block.Receipts(receipts)) == srcHeader.ReceiptHash && len(applied) == len(txs) {
+		if hash.DeriveSha(block.Receipts(receipts[funder:])) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
 		} else {
 			e.stats.ReceiptMismatch.Add(1)
 		}
 		e.stats.BlocksProcessed.Add(1)
-		if len(applied) == 0 {
+		if len(applied) == funder {
 			e.stats.BlocksEmpty.Add(1)
 		}
 	}
@@ -287,7 +295,7 @@ type p1Exec struct {
 // that read return the block's own write, so constructor-only slots were
 // left out of the QMDB tree.
 func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdbRC *commitment.QMDBRootComputer,
-	number uint64, h *block.Header, pbr types.Hash, src *block.Block, txs []*transaction.Transaction, prelude bool) (p1Exec, error) {
+	number uint64, h *block.Header, pbr types.Hash, src *block.Block, txs []*transaction.Transaction, funder int) (p1Exec, error) {
 
 	cfg := e.cfg.ChainConfig
 	// State plumbing as in the legacy path: PlainState -> cache -> witness.
@@ -321,20 +329,20 @@ func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	if err := internal.ProcessPragueBlockStartWithWriter(cfg, ibs, h, noop); err != nil {
 		return p1Exec{}, fmt.Errorf("block %d start (EIP-2935): %w", number, err)
 	}
+	e.p1Funder = funder
+	defer func() { e.p1Funder = 0 }()
 	applied, receipts, _, gasFigure, err := e.replayTxs(ibs, noop, txs, types.Hash{}, h, dstTx)
 	if err != nil {
 		return p1Exec{}, err
 	}
-	if prelude {
-		// Every prelude transfer must apply and succeed, or the delta
-		// addresses would not hold their credits.
-		if len(applied) != len(txs) {
-			return p1Exec{}, fmt.Errorf("replay profile 1: prelude block %d: %d of %d transfers applied", number, len(applied), len(txs))
+	// Every funder transfer must apply and succeed, or the delta addresses
+	// would not hold their credits.
+	for i, tx := range txs[:funder] {
+		if i >= len(applied) || applied[i] != tx {
+			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d of %d (nonce %d) not applied", number, i, funder, tx.Nonce())
 		}
-		for i, r := range receipts {
-			if r.Status != block.ReceiptStatusSuccessful {
-				return p1Exec{}, fmt.Errorf("replay profile 1: prelude block %d: transfer %d (nonce %d) failed", number, i, txs[i].Nonce())
-			}
+		if receipts[i].Status != block.ReceiptStatusSuccessful {
+			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d (nonce %d) failed", number, i, tx.Nonce())
 		}
 	}
 	requests, err := internal.ProcessExecutionBlockEndWithWriter(receipts, cfg, ibs, h, nil, noop)

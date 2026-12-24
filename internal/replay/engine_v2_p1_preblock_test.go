@@ -202,7 +202,7 @@ func (f *p1pbFixture) replayRoot(t *testing.T, txs []*transaction.Transaction) (
 	var tree *qmdb.Tree
 	require.NoError(t, f.db.Update(context.Background(), func(tx kv.RwTx) error {
 		rc := p1pbSeededQMDB(t, tx)
-		x, err := e.p1Execute(tx, nil, rc, 1, h, *h.ParentBeaconRoot, nil, txs, false)
+		x, err := e.p1Execute(tx, nil, rc, 1, h, *h.ParentBeaconRoot, nil, txs, 0)
 		if err != nil {
 			return err
 		}

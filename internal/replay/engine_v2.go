@@ -104,7 +104,13 @@ type EngineV2 struct {
 	p1Repair *P1AllocDelta
 	// p1PreludeBlock holds the funder transfers of the prelude block being
 	// built (engine_v2_p1prelude.go); nil outside the prelude.
-	p1PreludeBlock   []*transaction.Transaction
+	p1PreludeBlock []*transaction.Transaction
+	// p1Inline holds the funder transfers an extension pays at the start of
+	// the replayed source blocks (source block -> transfers); p1Funder is
+	// how many leading transactions of the block being written are funder
+	// transfers (all of a prelude block).
+	p1Inline         map[uint64][]*transaction.Transaction
+	p1Funder         int
 	p1PreludeChecked bool
 	// p1Ext is the extension the first batch writes (engine_v2_p1extend.go);
 	// p1ExtManifest describes this run's extension, new or resumed.
@@ -1697,11 +1703,11 @@ func (e *EngineV2) replayTxs(
 
 	vmCfg := vm2.Config{}
 
-	// Prelude transfers are not source transactions: no outcome
-	// diagnostics, no repair, no source counters.
-	prelude := e.p1PreludeBlock != nil
-	p1 := e.profile1() && !prelude
 	for i, tx := range txs {
+		// Funder transfers are not source transactions: no outcome
+		// diagnostics, no repair, no source counters.
+		prelude := i < e.p1Funder
+		p1 := e.profile1() && !prelude
 		if !prelude {
 			e.stats.TxTotal.Add(1)
 		}
@@ -1792,12 +1798,12 @@ func (e *EngineV2) replayTxs(
 				)
 			}
 			if p1 {
-				e.p1PostTx(i, tx, pre, nil, err)
+				e.p1PostTx(i-e.p1Funder, tx, pre, nil, err)
 			}
 			continue
 		}
 		if p1 {
-			e.p1PostTx(i, tx, pre, receipt, nil)
+			e.p1PostTx(i-e.p1Funder, tx, pre, receipt, nil)
 		}
 		replayed = append(replayed, tx)
 		receipts = append(receipts, receipt)
