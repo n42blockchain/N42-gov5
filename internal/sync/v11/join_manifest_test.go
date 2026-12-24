@@ -208,3 +208,39 @@ func TestAnswerWithoutATwigIsAFailedTransfer(t *testing.T) {
 		}
 	}
 }
+
+// An answer may go over the byte budget of its request with its last twig only. The
+// twig after that is refused by its length, before its bytes are read.
+func TestTwigsAnswerKeepsToTheBudget(t *testing.T) {
+	snap := testSnapshot(t, 3*syncwire.TwigSize, false)
+	size := func(id int) uint32 {
+		b, err := syncwire.TwigChunk{Bits: snap.Twigs[id].Bits, Records: snap.Twigs[id].Records}.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uint32(len(b))
+	}
+	var all bytes.Buffer
+	req := syncwire.TwigsRequest{PivotHash: syncwire.Hash(snap.PivotHash), TwigCount: 3}
+	ServeTwigs(snap, req, func(b []byte) bool { all.Write(b); return true })
+	for _, tc := range []struct {
+		budget uint32
+		ok     bool
+	}{{0, true}, {size(0) + size(1), true}, {size(0) + size(1) - 1, false}, {1, false}} {
+		req.MaxBytes = tc.budget
+		r := bytes.NewReader(all.Bytes())
+		chunks, end, err := ReadTwigs(r, req)
+		if tc.ok && (err != nil || len(chunks) != 3 || end == nil) || !tc.ok && (!errors.Is(err, ErrTwigsFault) || len(chunks) != 0) {
+			t.Errorf("budget %d: %d twigs, %v", tc.budget, len(chunks), err)
+		}
+		if !tc.ok && r.Len() < 1000 {
+			t.Errorf("budget %d: the twig over it was read", tc.budget)
+		}
+		// What a server sends for that budget is taken.
+		var own bytes.Buffer
+		ServeTwigs(snap, req, func(b []byte) bool { own.Write(b); return true })
+		if chunks, end, err := ReadTwigs(&own, req); err != nil || len(chunks) == 0 || end == nil {
+			t.Errorf("budget %d, a server's answer: %d twigs, %v", tc.budget, len(chunks), err)
+		}
+	}
+}

@@ -117,12 +117,24 @@ func noEOF(err error) error {
 	return err
 }
 
-// ReadTwigs reads one qmdb_twigs/1 reply.
+// ReadTwigs reads one qmdb_twigs/1 reply. Nothing in it is verified yet, so it is
+// bounded by the byte budget of the request: a server may go over it with its last
+// chunk only. That is at most Budget + MaxTwigChunkPayload, 16 + 80 MiB for a
+// request without a budget of its own.
 func ReadTwigs(r io.Reader, req syncwire.TwigsRequest) ([]syncwire.TwigChunk, *syncwire.TwigsEnd, error) {
 	var chunks []syncwire.TwigChunk
+	var size uint64
 	for {
-		c, err := syncwire.ReadChunk(r, false, syncwire.MaxTwigChunkPayload)
+		// Over the budget only the END may follow.
+		limit := uint64(syncwire.MaxTwigChunkPayload)
+		if size > req.Budget() {
+			limit = 0
+		}
+		c, err := syncwire.ReadChunk(r, false, limit)
 		if err != nil {
+			if errors.Is(err, syncwire.ErrTooLarge) {
+				return nil, nil, fmt.Errorf("%w: %d bytes in %d twigs, budget %d: %v", ErrTwigsFault, size, len(chunks), req.Budget(), err)
+			}
 			if len(chunks) > 0 {
 				return chunks, nil, nil
 			}
@@ -130,6 +142,7 @@ func ReadTwigs(r io.Reader, req syncwire.TwigsRequest) ([]syncwire.TwigChunk, *s
 		}
 		switch c.Code {
 		case syncwire.CodeSuccess:
+			size += uint64(len(c.Payload))
 			tc, err := syncwire.DecodeTwigChunk(c.Payload)
 			if err != nil {
 				return chunks, nil, fmt.Errorf("%w: %v", ErrTwigsFault, err)
