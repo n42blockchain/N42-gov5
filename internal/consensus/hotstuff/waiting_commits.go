@@ -65,6 +65,7 @@ type waitingCommits struct {
 	list  []waitingCommit
 	index map[types.Hash]struct{}
 	turn  int  // the entry the next check begins with
+	asked int  // the entry the next request for a header begins with
 	full  bool // an entry was given up since the list was last below its bound
 	pass  markerPass
 }
@@ -107,6 +108,30 @@ func (w *waitingCommits) remove(h types.Hash) (c waitingCommit, ok bool) {
 	c = w.list[i]
 	w.removeAt(i)
 	return c, true
+}
+
+// nextUnplacedCommit is one waiting commit whose header is not here, a different one with
+// each call, so that one nobody serves does not keep the others back. Where the header
+// is at or below the marker its link is taken, above it the block is imported. After a
+// restart the list is empty and nothing is asked for.
+func (e *ConsensusEngine) nextUnplacedCommit() (h types.Hash, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() || e.ch.chain == nil || e.ch.forked != (types.Hash{}) {
+		return types.Hash{}, false
+	}
+	w := &e.ch.waiting
+	for i := range w.list {
+		at := (w.asked + i) % len(w.list)
+		if c := &w.list[at]; !c.placed {
+			if _, _, known := e.headerOrLink(c.hash); !known {
+				w.asked = at + 1
+				e.askForHeader(nil, c.hash, 0)
+				return c.hash, true
+			}
+		}
+	}
+	return types.Hash{}, false
 }
 
 // noteVerifiedCommit takes a verified commit into the vote rule: the highest

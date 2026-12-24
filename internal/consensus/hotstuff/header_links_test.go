@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -235,4 +236,43 @@ func TestHeaderLinksAreBounded(t *testing.T) {
 		t.Fatalf("%d lines, %d links, needs %x", len(lines), r.links(), need)
 	}
 	r.want("waits on", r.child, headAllow, 1, types.Hash{})
+}
+
+// Each round asks for the header of one waiting commit, in turn: one that nobody serves
+// does not keep the other back. A link taken that way settles the commit, or is the alarm.
+func TestWaitingCommitsAreAskedForInTurn(t *testing.T) {
+	for _, beside := range []bool{false, true} {
+		r := newLinkRig(t, linkLow)
+		low := r.hdrs[linkLow]
+		if beside {
+			low = r.beside
+		}
+		lost := []types.Hash{{0xE1}, {0xE2}}
+		r.commit(r.hash(linkTop), 60)
+		r.commit(lost[0], 30)
+		r.commit(low.Hash(), 40)
+		r.commit(lost[1], 50)
+		var got []types.Hash
+		r.s.commitAsk = commitAsk{source: func(context.Context) []TipCommitQC { return nil }, fetch: func(h types.Hash) { got = append(got, h) }}
+		r.s.ctx = context.Background()
+		for range 6 {
+			r.s.askForCommit()
+		}
+		if want := []types.Hash{lost[0], low.Hash(), lost[1], lost[0], low.Hash(), lost[1]}; !slices.Equal(got, want) {
+			t.Fatalf("asked for %x, want %x", got, want)
+		}
+		r.s.NotifyCommittedHeader(low)
+		if !beside {
+			r.want("settled", r.child, headAllow, 2, types.Hash{})
+		} else {
+			r.want("beside", r.child, headWait, 3, low.Hash())
+		}
+		got = nil
+		for range 2 {
+			r.s.askForCommit()
+		}
+		if both := len(got) == 2 && slices.Contains(got, lost[0]) && slices.Contains(got, lost[1]); both == beside || beside && len(got) != 0 {
+			t.Fatalf("then asked for %x", got)
+		}
+	}
 }

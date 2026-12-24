@@ -83,6 +83,9 @@ func (s *Service) askForCommit() {
 			need = append(need, h)
 		}
 	}
+	if h, ok := ce.nextUnplacedCommit(); ok && !slices.Contains(need, h) {
+		need = append(need, h) // one in each round
+	}
 	for _, h := range need {
 		if s.commitAsk.fetch != nil {
 			s.commitAsk.fetch(h)
