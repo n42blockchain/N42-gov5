@@ -300,3 +300,32 @@ func TestCommitLearnedBeforeAViewReportOutlivesAKill(t *testing.T) {
 		t.Fatalf("the commit is held %v, verdicts %v", held, v)
 	}
 }
+
+// A certificate that was noted and written when it raised no lock raises one later: the lock is
+// on disk before the next signature too. A lock of a block without a known commit writes nothing.
+func TestLockRaisedByANotedCommitIsWritten(t *testing.T) {
+	for _, noted := range []bool{true, false} {
+		r, j := newWaitingRig(t), &ulJournal{}
+		e := r.a.e
+		e.SetVoteJournal(j)
+		k := r.a.commitQC(4990)
+		e.mu.Lock()
+		if noted {
+			e.noteCommitted(&k)
+		}
+		err := e.writeRecord(e.snapshotState())
+		e.raiseLockInPlace(&k, adoptSrc{name: "test"})
+		lock := e.roundState.LockedQC().View
+		e.mu.Unlock()
+		if err != nil || lock != k.View {
+			t.Fatalf("%v, lock of view %d", err, lock)
+		}
+		n := len(j.records)
+		if _, err := e.signLockedForTest(); err != nil {
+			t.Fatal(err)
+		}
+		if got := len(j.records) - n; got != map[bool]int{true: 1}[noted] {
+			t.Fatalf("noted %v: %d records before the signature", noted, got)
+		}
+	}
+}

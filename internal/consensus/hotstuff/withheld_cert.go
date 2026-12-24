@@ -200,7 +200,7 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 	}
 	signature, err := e.signLocked(e.timeoutSigningMessage(w))
 	if err != nil {
-		log.Error("hotstuff: not answering a late Timeout, signing is latched (AM50)", "view", w, "err", err)
+		log.Error("hotstuff: not answering a late Timeout, the signature was refused", "view", w, "err", err)
 		return nil
 	}
 	for v := range e.lateAnswered {

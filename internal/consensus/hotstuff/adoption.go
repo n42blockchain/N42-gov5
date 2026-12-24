@@ -292,6 +292,10 @@ func (e *ConsensusEngine) raiseLockInPlace(qc *QuorumCertificate, src adoptSrc) 
 		"oldLockView", e.roundState.LockedQC().View, "newLockView", qc.View, "blockHash", qc.BlockHash)
 	former := e.roundState.LockedQC().BlockHash
 	e.roundState.UpdateLockedQC(qc)
+	if _, known := e.ch.commits.views[qc.BlockHash]; known {
+		// The block's commit can be on disk without this lock, noted when it raised none.
+		e.unwritten.commit = true
+	}
 	e.noteCertWhileAbstaining(qc)
 	if view := e.roundState.CurrentView(); qc.BlockHash != former && qc.View < view && e.mayBuildLocked(view) {
 		_ = e.emit(EngineOutput{Type: OutputLockMoved, View: view, Hash: qc.BlockHash}) // emit logs a drop

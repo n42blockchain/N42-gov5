@@ -382,7 +382,7 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 	commitMsg := e.commitSigningMessage(view, blockHash)
 	commitSig, err := e.signLocked(commitMsg)
 	if err != nil {
-		log.Error("hotstuff: not casting the leader's CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not casting the leader's CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 	if e.commitCollector != nil {
@@ -425,7 +425,7 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 	log.Info("two-phase vote: leader casting its held commit vote", "view", view, "blockHash", blockHash)
 	commitSig, err := e.signLocked(e.commitSigningMessage(view, blockHash))
 	if err != nil {
-		log.Error("hotstuff: not casting the held leader CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not casting the held leader CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 	_ = e.commitCollector.AddVote(e.myIndex, commitSig)

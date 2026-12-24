@@ -254,7 +254,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 	message := e.proposalSigningMessage(view, blockHash)
 	signature, err := e.signLocked(message)
 	if err != nil {
-		log.Error("hotstuff: not proposing, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not proposing, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 	piggybacked := e.previousPrepareQC
@@ -1106,7 +1106,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	commitMsg := e.commitSigningMessage(view, pqc.BlockHash)
 	commitSig, err := e.signLocked(commitMsg)
 	if err != nil {
-		log.Error("hotstuff: not sending CommitVote, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not sending CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 	leader := e.LeaderForView(view, e.validatorSet())
@@ -1149,7 +1149,7 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 	voteMsg := e.voteSigningMessage(view, blockHash)
 	voteSig, err := e.signLocked(voteMsg)
 	if err != nil {
-		log.Error("hotstuff: not sending vote, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not sending vote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 

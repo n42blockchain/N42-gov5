@@ -80,7 +80,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		message := e.timeoutSigningMessage(view)
 		signature, err := e.signLocked(message)
 		if err != nil {
-			log.Error("hotstuff: not re-sending Timeout, signing is latched (AM50)", "view", view, "err", err)
+			log.Error("hotstuff: not re-sending Timeout, the signature was refused", "view", view, "err", err)
 			return nil
 		}
 		timeoutMsg := &TimeoutMessage{
@@ -180,7 +180,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	message := e.timeoutSigningMessage(view)
 	signature, err := e.signLocked(message)
 	if err != nil {
-		log.Error("hotstuff: not sending Timeout, signing is latched (AM50)", "view", view, "err", err)
+		log.Error("hotstuff: not sending Timeout, the signature was refused", "view", view, "err", err)
 		return nil
 	}
 
@@ -826,7 +826,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 	e.fetchWithheldBlocksLocked()
 	ownSignature, err := e.signLocked(e.timeoutSigningMessage(targetView))
 	if err != nil {
-		log.Error("hotstuff: not sending Timeout, signing is latched (AM50)", "view", targetView, "err", err)
+		log.Error("hotstuff: not sending Timeout, the signature was refused", "view", targetView, "err", err)
 		return nil
 	}
 	ownTimeout := &TimeoutMessage{
@@ -1082,7 +1082,7 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 			return nil
 		}
 		if err != nil {
-			log.Error("hotstuff: not sending NewView, signing is latched (AM50)", "view", nextView, "err", err)
+			log.Error("hotstuff: not sending NewView, the signature was refused", "view", nextView, "err", err)
 			return nil
 		}
 		newView := &NewViewMsg{
