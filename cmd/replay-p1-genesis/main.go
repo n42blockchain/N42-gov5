@@ -14,7 +14,7 @@
 // --funder-reserve (reserve mode) instead gives the prelude funder one fixed
 // balance and keeps the rewards out of the alloc: they are written as a
 // reward delta (--reward-delta-out, carrying --source-to) that the prelude
-// pays, and later ranges are paid by replay-v2 --p1-extend blocks, so the
+// pays, and later ranges are paid by replay-v2 --p1-extend, so the
 // genesis does not change when the source head moves.
 package main
 
