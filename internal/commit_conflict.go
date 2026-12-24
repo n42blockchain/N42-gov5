@@ -40,8 +40,8 @@ var metricCommitConflict = prometheus.GetOrCreateCounter("chain_commit_conflict_
 
 // commitConflictsWithFloor decides a commit of hash at number against the
 // committed head. skip is true when the commit must not rewrite anything but
-// is not a conflict (a late commit of a committed block whose canonical row is
-// missing). err is a *consensus.ConflictingCommitError on a conflict and wraps
+// is not a conflict (a late commit of a committed block whose canonical row does not
+// name it). err is a *consensus.ConflictingCommitError on a conflict and wraps
 // consensus.ErrCommitLinkUnknown while a header between the two is not here. The
 // headers are read however many there are, about 3 us each.
 func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.Hash, number uint64) (skip bool, err error) {
@@ -79,44 +79,100 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 		return e
 	}
 
+	bound := func(h types.Hash, from, to uint64) error { return boundHeaders(tx, bc.strayHeaderOf, h, from, to) }
+
 	switch {
 	case number == floorNum:
+		if herr := errors.Join(bound(hash, number, number), bound(floorHash, floorNum, number)); herr != nil {
+			return false, herr
+		}
 		return false, conflict(number, floorHash, hash)
 
 	case number < floorNum:
-		existing, rerr := rawdb.ReadCanonicalHash(tx, number)
+		// The headers from the committed head down decide. A canonical row can be left
+		// from another chain: it may show that the block is committed, never that it
+		// is not.
+		row, rerr := rawdb.ReadCanonicalHash(tx, number)
 		if rerr != nil {
 			return false, rerr
 		}
-		if existing == hash {
-			return false, nil // late duplicate: the monotonicity guard handles it
+		var rowsTo types.Hash
+		if row == hash {
+			rowsTo = hash
 		}
-		if existing != (types.Hash{}) {
-			return false, conflict(number, existing, hash)
-		}
-		// No canonical row: compare against the committed head's ancestor.
-		anc, aerr := headerAncestorAt(bc.ctx, tx, nil, floorHash, floorNum, number)
+		anc, aerr := headerAncestorAt(bc.ctx, tx, nil, rowsTo, floorHash, floorNum, number)
 		if aerr != nil {
-			return true, fmt.Errorf("commit-to-canonical: %d/%x is below the committed head %d and its canonical row is missing; refusing to rewrite: %w",
+			if row == hash && errors.Is(aerr, consensus.ErrCommitLinkUnknown) {
+				return false, nil // late duplicate: the monotonicity guard handles it
+			}
+			return true, fmt.Errorf("commit-to-canonical: %d/%x is below the committed head %d and not compared with it; refusing to rewrite: %w",
 				number, hash[:8], floorNum, aerr)
 		}
 		if anc != hash {
+			if herr := errors.Join(bound(hash, number, number), bound(floorHash, floorNum, number)); herr != nil {
+				return true, herr
+			}
 			return false, conflict(number, anc, hash)
 		}
-		log.Warn("commit-to-canonical: late commit of a committed block with a missing canonical row; not rewriting",
-			"number", number, "hash", hash, "committedHead", floorNum)
+		if row == hash {
+			return false, nil // late duplicate
+		}
+		log.Warn("commit-to-canonical: late commit of a committed block whose canonical row does not name it; not rewriting",
+			"number", number, "hash", hash, "row", row, "committedHead", floorNum)
 		return true, nil
 
 	default: // number > floorNum: the target must descend from the committed head
-		anc, aerr := headerAncestorAt(bc.ctx, tx, bc.strayHeaderOf, parent, number-1, floorNum)
+		anc, aerr := headerAncestorAt(bc.ctx, tx, bc.strayHeaderOf, types.Hash{}, parent, number-1, floorNum)
 		if aerr != nil {
 			return false, fmt.Errorf("commit-to-canonical: block %d/%x is not compared with the committed head %d: %w",
 				number, hash[:8], floorNum, aerr)
 		}
 		if anc != floorHash {
+			if herr := errors.Join(bound(hash, number, floorNum), bound(floorHash, floorNum, floorNum)); herr != nil {
+				return false, herr
+			}
 			return false, conflict(floorNum, floorHash, anc)
 		}
 		return false, nil
+	}
+}
+
+// rowsLeadTo reports whether the canonical rows name block at at height n and low at
+// height num, and the row after low is its child.
+func rowsLeadTo(tx kv.Getter, at types.Hash, n uint64, low types.Hash, num uint64) bool {
+	if row, err := rawdb.ReadCanonicalHash(tx, n); err != nil || row != at {
+		return false
+	}
+	next, err := rawdb.ReadCanonicalHash(tx, num+1)
+	if err != nil || next == (types.Hash{}) {
+		return false
+	}
+	hdr := rawdb.ReadHeader(tx, next, num+1)
+	return hdr != nil && hdr.ParentHash == low
+}
+
+// boundHeaders checks the headers of a walk that ended at another block, before that is
+// called a conflict: each has the hash and the height it is stored under. The first
+// one is checked also when the walk has no step. A header kept in memory had its hash
+// computed when it was kept.
+func boundHeaders(tx kv.Getter, stray func(types.Hash) (strayHeader, bool), hash types.Hash, number, target uint64) error {
+	for n := number; ; n-- {
+		hdr := rawdb.ReadHeader(tx, hash, n)
+		switch {
+		case hdr != nil && hdr.Number != nil && hdr.Number.IsUint64() && hdr.Number.Uint64() == n && block.CopyHeader(hdr).Hash() == hash:
+			hash = hdr.ParentHash
+		case hdr == nil:
+			h, ok := stray(hash)
+			if !ok || h.number != n {
+				return &consensus.MissingLinkError{Number: n, Hash: hash}
+			}
+			hash = h.parent
+		default:
+			return &consensus.MissingLinkError{Number: n, Hash: hash}
+		}
+		if n <= target+1 {
+			return nil
+		}
 	}
 }
 
@@ -169,7 +225,8 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 			return nil
 		}
 		num := hdr.number
-		if _, cerr := bc.commitConflictsWithFloor(tx, hash, hdr.parent, num); cerr != nil {
+		shown, cerr := bc.commitConflictsWithFloor(tx, hash, hdr.parent, num)
+		if cerr != nil {
 			var ce *consensus.ConflictingCommitError
 			if errors.As(cerr, &ce) {
 				return cerr
@@ -177,8 +234,8 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 			return nil // a header or the canonical row is missing: not known
 		}
 		floor := rawdb.ReadHotStuffCommittedHead(tx)
-		if hash == floor {
-			onChain = true // the committed head itself, whatever its canonical row says
+		if hash == floor || shown {
+			onChain = true // the committed head itself or, by the headers, below it, whatever the canonical row says
 			return nil
 		}
 		if fn := rawdb.ReadHeaderNumber(tx, floor); fn == nil || num > *fn {
@@ -193,13 +250,17 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 
 // headerAncestorAt walks stored headers, and those stray returns when it is
 // set, from (hash, number) down to height target and returns the hash there. The
-// error is a *consensus.MissingLinkError, or the context's.
-func headerAncestorAt(ctx context.Context, tx kv.Getter, stray func(types.Hash) (strayHeader, bool), hash types.Hash, number, target uint64) (types.Hash, error) {
+// error is a *consensus.MissingLinkError, or the context's. With rowsTo the canonical rows may
+// end a long walk early at that block (rowsLeadTo).
+func headerAncestorAt(ctx context.Context, tx kv.Getter, stray func(types.Hash) (strayHeader, bool), rowsTo, hash types.Hash, number, target uint64) (types.Hash, error) {
 	if target > number {
 		return types.Hash{}, fmt.Errorf("height %d is above %d", target, number)
 	}
 	cur := hash
 	for n := number; n > target; n-- {
+		if rowsTo != (types.Hash{}) && (number-n)%256 == 16 && rowsLeadTo(tx, cur, n, rowsTo, target) {
+			return rowsTo, nil
+		}
 		if n%1024 == 0 && ctx.Err() != nil {
 			return types.Hash{}, ctx.Err()
 		}

@@ -398,3 +398,76 @@ func BenchmarkCommitLink(b *testing.B) {
 		}
 	}
 }
+
+// Below the committed head the headers decide which commit is on its chain, whatever the
+// canonical row names. Without a header on the way a row can show that the commit is on
+// the chain; one that names another block shows nothing, and the commit waits.
+func TestLateCommitIsPlacedByTheHeaders(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		for _, row := range []string{"own", "none", "other", "unknown"} {
+			f := newConflictFixture(t)
+			if err := f.bc.CommitToCanonical(f.a1.Hash()); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+				switch row {
+				case "none":
+					return tx.Delete(modules.HeaderCanonical, modules.EncodeBlockNumber(9))
+				case "other":
+					return rawdb.WriteCanonicalHash(tx, f.b.Hash(), 9)
+				case "unknown":
+					return rawdb.WriteCanonicalHash(tx, types.Hash{0xee}, 9)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if missing {
+				if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+					return tx.Delete(modules.Headers, modules.HeaderKey(10, f.a1.Hash()))
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.view(t)
+			for _, c := range []struct {
+				name          string
+				hash          types.Hash
+				on, conflicts bool
+			}{
+				{"a", f.a.Hash(), !missing || row == "own", false},
+				{"b", f.b.Hash(), missing && row == "other", !missing},
+			} {
+				on, err := f.bc.CommitLineage(c.hash)
+				if on != c.on || errors.Is(err, consensus.ErrConflictingCommit) != c.conflicts {
+					t.Errorf("missing %v, row %s: lineage of %s: %v %v", missing, row, c.name, on, err)
+				}
+				err = f.bc.CommitToCanonical(c.hash)
+				if errors.Is(err, consensus.ErrConflictingCommit) != c.conflicts || errors.Is(err, consensus.ErrCommitLinkUnknown) != (missing && !c.on) {
+					t.Errorf("missing %v, row %s: commit of %s: %v", missing, row, c.name, err)
+				}
+			}
+			requireSameCanon(t, before, f.view(t))
+		}
+	}
+}
+
+// A stored header that is not the one of its hash is no link: it shows no conflict.
+func TestConflictNeedsHeadersOfTheirHash(t *testing.T) {
+	f := newConflictFixture(t)
+	if err := f.bc.CommitToCanonical(f.a1.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	wrong := block.CopyHeader(f.a1.Header().(*block.Header))
+	wrong.ParentHash = f.b.Hash()
+	wrong.SetHash(f.a1.Hash())
+	if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeader(tx, wrong); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := f.bc.CommitLineage(f.a.Hash()); on || err != nil {
+		t.Fatalf("lineage: %v %v", on, err)
+	}
+	if err := f.bc.CommitToCanonical(f.a.Hash()); !errors.Is(err, consensus.ErrCommitLinkUnknown) || errors.Is(err, consensus.ErrConflictingCommit) {
+		t.Fatalf("commit: %v", err)
+	}
+}
