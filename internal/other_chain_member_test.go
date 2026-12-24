@@ -158,9 +158,10 @@ func (m *ocMember) carried() (c carried) {
 	return c
 }
 
+// halted: the halt file has its text too, which is written just after the file is there.
 func (m *ocMember) halted() bool {
-	_, err := os.Stat(hotstuff.SafetyHaltFilePath(m.dir))
-	return m.svc.SafetyHalted() && err == nil
+	info, err := os.Stat(hotstuff.SafetyHaltFilePath(m.dir))
+	return m.svc.SafetyHalted() && err == nil && info.Size() > 0
 }
 
 // record is the consensus record on disk.
