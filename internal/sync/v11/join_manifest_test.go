@@ -442,6 +442,19 @@ func TestStepHasALeastRate(t *testing.T) {
 			}
 		}
 
+		// The answer that ends the time is the last one: everything is there.
+		done := testSnapshot(t, 31*syncwire.TwigSize+9, false)
+		roots = roots[:0]
+		for i := range done.Twigs {
+			roots = append(roots, done.Twigs[i].Roots)
+		}
+		asked := 0
+		one := testSources(slowPeer(snapPeer("a", done), 19*time.Second, &asked))
+		one.slow = 20 * time.Second
+		if twigs, err := one.twigs(done.PivotHash, done.NextSlot, roots, JoinOptions{TwigBatch: 4}); err != nil || len(twigs) != 32 || asked != 32 {
+			t.Errorf("the last answer: asked %d times, %d twigs, %v", asked, len(twigs), err)
+		}
+
 		// 2.1 GB of twigs, 64 an answer, then 100000 codes.
 		src := testSources(snapPeer("a", snap))
 		src.slow = 20 * time.Second

@@ -132,10 +132,11 @@ func (s *sources) pace(took time.Duration, size uint64, short, little bool) erro
 	}
 	s.rated += size
 	if d := now.Sub(s.from); d >= rateTime {
-		if s.rated < rateBytes {
-			return fmt.Errorf("state sync: only %d bytes in %s", s.rated, d.Round(time.Second))
-		}
+		rated := s.rated
 		s.from, s.rated = now, 0
+		if rated < rateBytes {
+			return fmt.Errorf("state sync: only %d bytes in %s", rated, d.Round(time.Second))
+		}
 	}
 	if !slow || !little {
 		s.poor = 0
@@ -458,7 +459,9 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 			return nil, err
 		}
 		if err := s.pace(took, size, short, little); err != nil {
-			return nil, err
+			if _, left := k.missing(next, 1); left > 0 { // a step that has everything is done
+				return nil, err
+			}
 		}
 		if k.n%4096 < int(opts.TwigBatch) {
 			s.log.Info("state sync: twigs", "fetched", k.n, "of", len(roots))
@@ -831,7 +834,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 		}); err != nil {
 			return nil, err
 		}
-		if err := src.pace(took, size, false, false); err != nil {
+		if err := src.pace(took, size, false, false); err != nil && n < len(want) {
 			return nil, err
 		}
 		want = want[n:]
