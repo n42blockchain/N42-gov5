@@ -4,6 +4,7 @@
 package hotstuff
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -50,4 +51,60 @@ func TestCommitStaysKnownWhenItsEntryWriteFails(t *testing.T) {
 		t.Fatalf("the shared view of the lock is %d", hint)
 	}
 	r.want("taken", next, headWait, 0, types.Hash{})
+}
+
+// Both places that roll a view entry back take back the views shared with the message filter,
+// of the lock and of the last commit.
+func TestRolledBackEntryTakesTheSharedViewsBack(t *testing.T) {
+	const v ViewNumber = 5000
+	for _, fails := range []string{"the entry write", "a step after it"} {
+		t.Run(fails, func(t *testing.T) {
+			a := aaNew(t, 0, v, 1)
+			q := a.commitQC(v + 2)
+			e := a.e
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			shared := func() [2]uint64 { return [2]uint64{e.lockHint.Load(), e.committedHint.Load()} }
+			before := shared()
+			src := adoptSrc{name: "test", decide: true}
+			raised := false
+			if fails == "the entry write" {
+				a.j.failAbove = v
+			} else {
+				src.onEntered = func() error {
+					raised = shared() == [2]uint64{uint64(q.View), uint64(q.View)}
+					return errors.New("test")
+				}
+			}
+			if ok, err := e.enterAdopted(&q, v+3, src); ok || err == nil {
+				t.Fatalf("entered: %v, %v", ok, err)
+			}
+			if src.onEntered != nil && !raised {
+				t.Fatal("precondition: the shared views were not raised")
+			}
+			if got := shared(); got != before {
+				t.Fatalf("shared views of lock and commit %v, want %v", got, before)
+			}
+		})
+	}
+}
+
+// A last commit that is taken back to the one on the own chain takes the shared view back too.
+func TestTakenBackCommitTakesTheSharedViewBack(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.start()
+	defer func() { m.stop(false) }()
+	m.e.mu.Lock()
+	defer m.e.mu.Unlock()
+	m.e.roundState.Commit(m.kQC)
+	m.e.ch.refused = append(m.e.ch.refused, m.k.Hash())
+	if m.e.committedHint.Load() != 26 {
+		t.Fatalf("precondition: shared view %d", m.e.committedHint.Load())
+	}
+	m.e.leaveOtherChain()
+	last := m.e.roundState.LastCommittedQC()
+	if last.BlockHash == m.k.Hash() || m.e.committedHint.Load() != last.View {
+		t.Fatalf("last commit %x of view %d, shared view %d", last.BlockHash, last.View, m.e.committedHint.Load())
+	}
 }
