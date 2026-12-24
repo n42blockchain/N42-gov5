@@ -160,10 +160,10 @@ func (e *ConsensusEngine) besideOwn(h types.Hash, s *QuorumCertificate) bool {
 	if h == (types.Hash{}) || slices.Contains(e.ch.refused, h) {
 		return h != (types.Hash{})
 	}
-	if _, marker, present, err := e.readMarker(); err == nil && present && e.compareByHeaders(h, marker).beside() {
+	if _, marker, present, err := e.readMarker(); err == nil && present && e.compareWhole(h, marker).beside() {
 		return true
 	}
-	return s.View != 0 && !slices.Contains(e.ch.refused, s.BlockHash) && s.BlockHash != h && e.compareByHeaders(h, s.BlockHash).beside()
+	return s.View != 0 && !slices.Contains(e.ch.refused, s.BlockHash) && s.BlockHash != h && e.compareWhole(h, s.BlockHash).beside()
 }
 
 // leaveOtherChain takes the last commit back to the highest one on the own chain after two

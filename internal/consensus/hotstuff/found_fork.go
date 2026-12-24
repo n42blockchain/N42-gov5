@@ -129,17 +129,28 @@ type twoBlocks struct {
 	lowNum, highNum uint64
 	missing         types.Hash
 	missingNum      uint64
+	paused          bool // the way is not at its end yet, nothing is shown
 }
 
-func (t twoBlocks) beside() bool { return t.missing == (types.Hash{}) && t.at != t.low }
+func (t twoBlocks) beside() bool { return t.missing == (types.Hash{}) && !t.paused && t.at != t.low }
 
 func (t twoBlocks) String() string {
 	return fmt.Sprintf("higher of the two: %s number %d\nits block at number %d: %s\nlower of the two: %s number %d",
 		t.high.Hex(), t.highNum, t.lowNum, t.at.Hex(), t.low.Hex(), t.lowNum)
 }
 
+// downPlace is how far the way down from top was followed: to at, at height num.
+type downPlace struct {
+	top, at types.Hash
+	num     uint64
+}
+
+// maxDownPlaces bounds the places kept, by the lower one of the two blocks.
+const maxDownPlaces = 64
+
 // compareByHeaders follows the headers of the higher one of a and b down to the height
-// of the other. Caller must hold e.mu.
+// of the other, chMaxWalk of them at most. A longer way is paused, and the next call goes on
+// where it stopped, also from a block above the former one. Caller must hold e.mu.
 func (e *ConsensusEngine) compareByHeaders(a, b types.Hash) twoBlocks {
 	aNum, _, ok := e.boundHeader(a)
 	if !ok {
@@ -154,15 +165,51 @@ func (e *ConsensusEngine) compareByHeaders(a, b types.Hash) twoBlocks {
 		t = twoBlocks{low: b, lowNum: bNum, high: a, highNum: aNum}
 	}
 	t.at = t.high
-	for n := t.highNum; n > t.lowNum; n-- {
+	n, steps := t.highNum, 0
+	old, kept := e.ch.places[t.low]
+	keep := func() {
+		if steps <= walkNear {
+			return // the way is short, or the place is near enough
+		}
+		if _, ok := e.ch.places[t.low]; !ok && len(e.ch.places) >= maxDownPlaces {
+			clear(e.ch.places)
+		}
+		if e.ch.places == nil {
+			e.ch.places = make(map[types.Hash]downPlace)
+		}
+		e.ch.places[t.low] = downPlace{top: t.high, at: t.at, num: n}
+	}
+	for n > t.lowNum {
+		if kept && t.at == old.top && old.num < n {
+			t.at, n, kept = old.at, old.num, false
+			continue
+		}
+		if steps == chMaxWalk {
+			keep()
+			t.paused = true
+			return t
+		}
 		num, parent, ok := e.boundHeader(t.at)
 		if !ok || num != n {
+			keep()
 			t.missing, t.missingNum = t.at, n
 			return t
 		}
-		t.at = parent
+		t.at, n = parent, n-1
+		steps++
 	}
+	keep()
 	return t
+}
+
+// compareWhole is compareByHeaders to the end of the way, for what is asked once: at the start
+// and when a halt is written. Caller must hold e.mu.
+func (e *ConsensusEngine) compareWhole(a, b types.Hash) twoBlocks {
+	for {
+		if t := e.compareByHeaders(a, b); !t.paused {
+			return t
+		}
+	}
 }
 
 // proveFork calls the halt once the fork found is proven. Caller must hold e.mu.
@@ -188,6 +235,9 @@ func (e *ConsensusEngine) proveFork() {
 		return
 	}
 	t := e.compareByHeaders(f.a, f.b)
+	if t.paused {
+		return // the next round goes on; the votes are held
+	}
 	if f.missing = t.missing; f.missing != (types.Hash{}) {
 		num := t.missingNum
 		if n, marker, present, err := e.readMarker(); num == 0 && err == nil && present && f.missing == marker {

@@ -848,3 +848,48 @@ func TestHaltFileCutShortIsAHalt(t *testing.T) {
 		m.stop(false)
 	}
 }
+
+// Two blocks far apart are compared in steps of at most chMaxWalk headers. Each call goes on
+// where the last one stopped, also when the higher one has moved on, up to a missing header and
+// past it once that is here. Then no way is gone again.
+func TestLongComparisonGoesOnWhereItStopped(t *testing.T) {
+	const top = 2*chMaxWalk + 500
+	for _, beside := range []bool{false, true} {
+		r := newWaitingRig(t)
+		r.grow(0xA0, wcBlock(0xA0, 1), 2, top+10)
+		low, missing := wcBlock(0xA0, 3), wcBlock(0xA0, 40)
+		if beside {
+			low = wcBlock(0xB0, 3)
+			r.header(low, 3, wcBlock(0xB0, 2))
+		}
+		r.dropHeader(missing)
+		calls := 0
+		compare := func(high int) twoBlocks {
+			t.Helper()
+			before := r.chain.headerReads()
+			r.a.e.mu.Lock()
+			got := r.a.e.compareByHeaders(low, wcBlock(0xA0, high))
+			r.a.e.mu.Unlock()
+			if calls++; r.chain.headerReads()-before > chMaxWalk+10 {
+				t.Fatalf("call %d reads %d headers", calls, r.chain.headerReads()-before)
+			}
+			return got
+		}
+		for i := range 2 {
+			if got := compare(top + i); !got.paused || got.beside() {
+				t.Fatalf("call %d: %+v", calls, got)
+			}
+		}
+		if got := compare(top + 2); got.missing != missing || got.missingNum != 40 || got.beside() {
+			t.Fatalf("the missing header: %+v", got)
+		}
+		r.header(missing, 40, wcBlock(0xA0, 39))
+		if got := compare(top + 3); got.missing != (types.Hash{}) || got.beside() != beside || got.at != wcBlock(0xA0, 3) {
+			t.Fatalf("at the end: %+v", got)
+		}
+		before := r.chain.headerReads()
+		if got := compare(top + 4); got.beside() != beside || r.chain.headerReads()-before > 20 {
+			t.Fatalf("again: %+v, %d headers read", got, r.chain.headerReads()-before)
+		}
+	}
+}

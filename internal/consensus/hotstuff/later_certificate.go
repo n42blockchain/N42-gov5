@@ -440,7 +440,7 @@ func (e *ConsensusEngine) heldByLater(h types.Hash) (types.Hash, bool) {
 		if num, marker, present, err := e.readMarker(); err == nil && present {
 			if n, _, here := e.boundHeader(low); !c.passed && here && n <= num {
 				t := e.compareByHeaders(marker, low)
-				c.passed = marker == low || t.missing == (types.Hash{}) && t.low == low && t.at == low
+				c.passed = marker == low || t.missing == (types.Hash{}) && !t.paused && t.low == low && t.at == low
 			}
 			if c.passed {
 				low = marker

@@ -170,6 +170,8 @@ type committedHeadState struct {
 	fromStart bool
 	// src: the sources of the committed head on profile 1 (commit_sources.go).
 	src commitSources
+	// places: how far long ways between two blocks were followed (compareByHeaders).
+	places map[types.Hash]downPlace
 	// walks: long walks already made, by their lower end (header_walk.go).
 	walks map[types.Hash]headerWalk
 	// heldCommit: a commit vote whose verdict was wait.

@@ -53,7 +53,7 @@ func (e *ConsensusEngine) haltLinks() string {
 		pairs = append(pairs, [2]types.Hash{h, e.canonicalHeadHash()}, [2]types.Hash{h, c.slot.BlockHash})
 	}
 	for _, p := range pairs {
-		t := e.compareByHeaders(p[0], p[1])
+		t := e.compareWhole(p[0], p[1])
 		link(t.low)
 		at := t.high
 		for n := t.highNum; n > t.lowNum; n-- {

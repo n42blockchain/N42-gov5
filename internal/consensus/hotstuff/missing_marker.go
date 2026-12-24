@@ -98,7 +98,7 @@ func (e *ConsensusEngine) baseOf(joined types.Hash) (block types.Hash, source st
 	if joined == (types.Hash{}) {
 		return last, byRecord
 	}
-	t := e.compareByHeaders(last, joined)
+	t := e.compareWhole(last, joined)
 	switch {
 	case t.beside():
 		e.ch.src.noBase = "the last commit of the record is not on the chain of the block joined at\n" + t.String()
