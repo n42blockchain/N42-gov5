@@ -14,6 +14,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/syncanchor"
+	"github.com/n42blockchain/N42/internal/testlog"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
@@ -180,6 +181,30 @@ func TestPulledBlockAndTheReadOfTheMarker(t *testing.T) {
 		err := r.a.e.takePulled(ffHeader(t, 2, wcBlock(0xA0, 1), 40, nil))
 		if (err != nil) != tc.refused || tc.refused && !consensus.IsInternalError(err) {
 			t.Fatalf("marker %v: %v", tc.err, err)
+		}
+	}
+}
+
+// The log says once what a marker without a header means, not for each block, and says nothing
+// of the kind for one of zero bytes.
+func TestMarkerWithoutAHeaderIsSaid(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		r := newWaitingRig(t)
+		r.chain.mu.Lock()
+		r.chain.headErr = errMarkerUnreadable
+		if missing {
+			r.chain.headErr = fmt.Errorf("%w: %x", errCommittedHeadHeaderMissing, 1)
+		}
+		r.chain.mu.Unlock()
+		lines := testlog.Lines(t, "no commit is carried out until that header comes", func() {
+			for i := range 3 {
+				if err := r.a.e.takePulled(ffHeader(t, 2, wcBlock(0xA0, 1), ViewNumber(40+i), nil)); err != nil {
+					t.Errorf("block %d: %v", i, err)
+				}
+			}
+		})
+		if want := map[bool]int{true: 1}[missing]; len(lines) != want {
+			t.Fatalf("header missing %v: the log says %q", missing, lines)
 		}
 	}
 }

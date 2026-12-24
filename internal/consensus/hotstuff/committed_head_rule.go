@@ -153,6 +153,8 @@ type committedHeadState struct {
 	heard QuorumCertificate
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
+	// markerSaid is when the log last said that the marker's header is missing.
+	markerSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row
 	// names another block than the one asked for.
 	gap    types.Hash

@@ -26,9 +26,11 @@
 package hotstuff
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -195,8 +197,12 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 	}
 	markerNum, marker, _, err := e.readMarker()
 	if markerIsDamaged(err) {
-		// The block is compared with the known commits as without a marker, and so its commit can
-		// write a new one. The vote rule says that the marker is damaged.
+		// The block is compared with the known commits as without a marker. The next commit writes
+		// a marker of zero bytes anew. One that names a block without a header here stays the floor
+		// of the chain: no commit is carried out until that header comes (commit_conflict.go).
+		if errors.Is(err, errCommittedHeadHeaderMissing) {
+			e.sayMarkerWithoutHeader(marker)
+		}
 		markerNum, marker = 0, types.Hash{}
 	} else if err != nil {
 		return fmt.Errorf("%w: compare with the committed head: %w", consensus.ErrInternal, err)
@@ -219,6 +225,18 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 	}
 	e.ch.pulled.add(h, hdr.ParentHash, num)
 	return nil
+}
+
+// sayMarkerWithoutHeader says what a marker without a header means, at most once in
+// holdLogEvery. Caller must hold e.mu.
+func (e *ConsensusEngine) sayMarkerWithoutHeader(marker types.Hash) {
+	if time.Since(e.ch.markerSaid) < holdLogEvery {
+		return
+	}
+	e.ch.markerSaid = time.Now()
+	log.Error("hotstuff: the committed-head marker names a block without a header here: blocks are executed, but no commit is carried out until that header comes. "+
+		"If it does not come, the marker is damaged and the chain data has to be made anew by a snapshot join. Do not change or delete the marker or the consensus record by hand.",
+		"marker", marker)
 }
 
 // pulledBeside records that the pulled chain has the block got at a height where the known
