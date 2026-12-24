@@ -274,24 +274,35 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 	honest := v11.LoopbackPeer("honest", resp, nil)
 
 	// A higher pivot that only one peer names.
-	higher := v11.LoopbackPeer("higher", resp, func(proto string, _, reply []byte) []byte {
-		if proto != syncwire.ProtocolQMDBStatus {
-			return reply
-		}
-		return rewriteChunk(t, reply, 0, func(p []byte) []byte {
-			st, err := syncwire.DecodeQMDBStatus(p)
-			if err != nil {
-				t.Fatal(err)
+	named := func(number uint64) *v11.Peer {
+		return v11.LoopbackPeer("higher", resp, func(proto string, _, reply []byte) []byte {
+			if proto != syncwire.ProtocolQMDBStatus {
+				return reply
 			}
-			st.PivotLo, st.PivotHi, st.PivotHiHash = 5000, 5000, syncwire.Hash{5}
-			return st.Encode()
+			return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+				st, err := syncwire.DecodeQMDBStatus(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st.PivotLo, st.PivotHi, st.PivotHiHash = number, number, syncwire.Hash{5}
+				return st.Encode()
+			})
 		})
-	})
+	}
+	higher := named(5000)
 	if err := fetch(1, higher); err == nil {
 		t.Error("a pivot without an anchor was taken")
 	}
-	if err := fetch(1, higher, honest); err != nil {
+	// It is far above the other one, which has to wait for three rounds.
+	if err := fetch(3, higher, honest); err == nil {
+		t.Error("a pivot far below the newest on offer was taken in three rounds")
+	}
+	if err := fetch(4, higher, honest); err != nil {
 		t.Errorf("the next pivot was not taken: %v", err)
+	}
+	higher = named(1032)
+	if err := fetch(1, higher, honest); err != nil {
+		t.Errorf("a pivot that isn't far had to wait: %v", err)
 	}
 
 	// The only peer has no usable answer in the first two rounds.

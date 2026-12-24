@@ -381,3 +381,37 @@ func TestHoldIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// A pivot far below the newest on offer costs nothing of what was fetched before it.
+func TestFarPivotKeepsTheTwigs(t *testing.T) {
+	old, now := testSnapshot(t, 5*syncwire.TwigSize+9, false), testSnapshot(t, 6*syncwire.TwigSize+6, false)
+	var asked int
+	src := testSources()
+	fetch := func(snap *Snapshot, far bool, want int) {
+		t.Helper()
+		asked, src.far = 0, far
+		src.peers = []*Peer{failing(snapPeer("a", snap), &asked, nil, func(int) bool { return false })}
+		roots := make([]syncwire.TwigRoots, len(snap.Twigs))
+		for i := range roots {
+			roots[i] = snap.Twigs[i].Roots
+		}
+		twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 1})
+		if err != nil || len(twigs) != len(roots) || asked != want {
+			t.Fatalf("%d twigs of %d after %d requests, want %d: %v", len(twigs), len(roots), asked, want, err)
+		}
+		for i, tw := range twigs {
+			if tw.Roots != roots[i] {
+				t.Errorf("twig %d has other roots", i)
+			}
+		}
+	}
+	fetch(now, false, 7)
+	fetch(old, true, 1) // five twigs are the same in both
+	fetch(old, true, 0)
+	fetch(now, false, 0)
+	if src.kept.aside != nil {
+		t.Error("twigs are still aside")
+	}
+	fetch(old, false, 1)
+	fetch(now, false, 2) // not far: only one state is kept
+}
