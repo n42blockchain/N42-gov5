@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	v11 "github.com/n42blockchain/N42/internal/sync/v11"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/params"
 )
 
 // stateSyncServerNode joins a node from the fixture's bundle (pivot 6),
@@ -79,6 +81,13 @@ func stateSyncServerNode(t *testing.T, f *p1Fixture) (*v11.Responder, *p1Node) {
 			return v
 		},
 	}, n
+}
+
+// StateSyncGiver is stateSyncServerNode for the tests outside of this package.
+func StateSyncGiver(t *testing.T) (*v11.Responder, *params.ChainConfig, types.Hash) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	return resp, f.cfg, f.genesis.Hash()
 }
 
 // rewriteChunk applies edit to the payload of the index-th chunk of a reply
