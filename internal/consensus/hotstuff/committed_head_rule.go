@@ -147,6 +147,8 @@ type committedHeadState struct {
 	commits notedCommits
 	// later: the commits against the certificates of later views (later_certificate.go).
 	later laterCertificates
+	// heard is the highest CommitQC verified while running (lastForRecord).
+	heard QuorumCertificate
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row

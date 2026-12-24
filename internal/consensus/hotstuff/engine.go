@@ -606,7 +606,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 			// The slot can have an earlier one. The votes wait for the last, so that one is
 			// always in the record: as the entry, or in the slot if the entry is higher.
 			c := qc.Clone()
-			if last := e.roundState.LastCommittedQC(); e.commitUndecided(last) {
+			if last := e.lastForRecord(); e.commitUndecided(last) {
 				if qc = last; state.EntryQC != nil && state.EntryQC.View > last.View {
 					c = last.Clone()
 				}

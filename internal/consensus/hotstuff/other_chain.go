@@ -48,6 +48,9 @@ func (e *ConsensusEngine) takesCommit(qc *QuorumCertificate) bool {
 		return true
 	}
 	if !e.foundBeside(qc.BlockHash) {
+		if qc.View > e.ch.heard.View {
+			e.ch.heard = qc.Clone()
+		}
 		return true
 	}
 	log.Error("hotstuff: a verified commit is on another chain than one known here, it is not carried out", "view", qc.View, "block", qc.BlockHash)
@@ -102,12 +105,24 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	return nil
 }
 
+// lastForRecord is the last commit for the record's slot: an undecided one of a view before the
+// current one counts also when the service was not told of it (its queue was full) or when it
+// came in the header of an imported block. A certificate of the current view or a later one
+// needs the entry first. Caller must hold e.mu.
+func (e *ConsensusEngine) lastForRecord() *QuorumCertificate {
+	last, h := e.roundState.LastCommittedQC(), &e.ch.heard
+	if e.profile1() && e.ch.chain != nil && h.View > last.View && h.View < e.roundState.CurrentView() && e.commitUndecided(h) {
+		return h
+	}
+	return last
+}
+
 // undecidedSlot is the certificate for the record's slot of an undecided commit, nil for
 // none: the last commit, but an earlier one stays while the vote rule holds it, also when a
 // later commit was carried out. The rule lets go of it once a later one is shown to stand
 // on it. Caller must hold e.mu.
 func (e *ConsensusEngine) undecidedSlot() *QuorumCertificate {
-	last, slot := e.roundState.LastCommittedQC(), &e.ch.slot
+	last, slot := e.lastForRecord(), &e.ch.slot
 	if slot.View != 0 && slot.View < last.View && e.heldCommit(slot.BlockHash) {
 		return slot
 	}
@@ -154,6 +169,9 @@ func (e *ConsensusEngine) besideOwn(h types.Hash, s *QuorumCertificate) bool {
 // chains were found, and gives up an entry certificate of the other one. Caller must hold e.mu.
 func (e *ConsensusEngine) leaveOtherChain() {
 	e.noteOthers(e.otherBlocks())
+	if e.onOtherChain(e.ch.heard.BlockHash) {
+		e.ch.heard = QuorumCertificate{}
+	}
 	if last := e.roundState.LastCommittedQC(); e.onOtherChain(last.BlockHash) {
 		own := e.persistedCommitted
 		if s := e.ch.slot; s.View > own.View && !e.onOtherChain(s.BlockHash) {
