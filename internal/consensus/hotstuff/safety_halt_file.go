@@ -85,9 +85,8 @@ func haltFileText(evidence, links string) string {
 		"A verified CommitQC named a block that does not extend this node's committed chain.\n"+
 		"The node starts halted while this file exists: it neither votes nor produces,\n"+
 		"and it answers no view report request, so a member that lost its record gets no vote floor from it.\n"+
-		"Decide which chain is correct before moving the file out of the datadir. The consensus record of this node\n"+
-		"may hold the conflicting QC as its lock or its last commit: examine it, and rebuild the node if it was on\n"+
-		"the wrong side.\n%s",
+		"Report this. Leave this file and the data directory as they are, and start nothing else with this key:\n"+
+		"the owner of the chain decides which chain is correct and what happens to this node and its record.\n%s",
 		time.Now().UTC().Format(time.RFC3339), evidence, links)
 }
 
@@ -336,6 +335,6 @@ func (s *Service) restoreSafetyHalt(dataDir string) {
 		ce.takeHaltLinks(string(body))
 	}
 	log.Error("hotstuff: STARTING HALTED -- an earlier run met a conflicting commit. This node neither votes nor "+
-		"produces, and it answers no view report request. Operator action required: decide which chain is correct before the file is moved; it says what else is on disk.",
+		"produces, and it answers no view report request. Report this; leave the file and the data directory as they are, and start nothing else with this key. The file says what is on disk.",
 		"file", path, "err", errors.Join(err, rerr), "evidence", string(body[:min(len(body), maxHaltFileLogged)]))
 }
