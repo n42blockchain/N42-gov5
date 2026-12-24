@@ -6,6 +6,7 @@ package qmdb
 import (
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,17 +206,60 @@ func TestShardPoolRepeatedDispatchDoesNotLoseWakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var rounds atomic.Int64
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for i := 0; i < 5_000; i++ {
 			tr.ApplyBatch(nil)
+			rounds.Add(1)
 		}
 	}()
+	if at, ok := waitWhileMoving(done, &rounds, 30*time.Second); !ok {
+		t.Fatalf("shard pool lost a worker wakeup: nothing moved for 30 s after round %d", at)
+	}
+}
 
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("shard pool lost a worker wakeup")
+// waitWhileMoving waits for done, however long it takes, as long as count changes
+// at least once in every still. It returns the last count, and false when it didn't.
+func waitWhileMoving(done <-chan struct{}, count *atomic.Int64, still time.Duration) (int64, bool) {
+	tick := time.NewTicker(still / 20)
+	defer tick.Stop()
+	last, since := count.Load(), time.Now()
+	for {
+		select {
+		case <-done:
+			return count.Load(), true
+		case <-tick.C:
+			if n := count.Load(); n != last {
+				last, since = n, time.Now()
+			} else if time.Since(since) >= still {
+				return last, false
+			}
+		}
+	}
+}
+
+func TestWaitWhileMoving(t *testing.T) {
+	const still = 500 * time.Millisecond
+	run := func(rounds int, stop bool) (int64, bool) {
+		var count atomic.Int64
+		done := make(chan struct{})
+		go func() {
+			for i := 0; i < rounds; i++ {
+				time.Sleep(still / 10)
+				count.Add(1)
+			}
+			if !stop {
+				close(done)
+			}
+		}()
+		return waitWhileMoving(done, &count, still)
+	}
+	if n, ok := run(20, false); !ok || n != 20 { // two seconds in all
+		t.Errorf("slow, but moving: %d rounds, %v", n, ok)
+	}
+	if n, ok := run(3, true); ok || n != 3 {
+		t.Errorf("stopped after three rounds: %d rounds, %v", n, ok)
 	}
 }
