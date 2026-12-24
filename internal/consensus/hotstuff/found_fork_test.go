@@ -893,3 +893,38 @@ func TestLongComparisonGoesOnWhereItStopped(t *testing.T) {
 		}
 	}
 }
+
+// Two commits far apart whose headers are here. The later certificate names the lower one: that
+// is proof by itself, and the halt comes before the way between them is gone. With the views the
+// other way round the headers have to show it, and the halt comes in a later round.
+func TestLongForkIsProvenByTheHeights(t *testing.T) {
+	const top = 3*chMaxWalk + 100
+	for _, lowerIsLater := range []bool{true, false} {
+		r := newWaitingRig(t)
+		r.grow(0xA0, wcBlock(0xA0, 1), 2, top)
+		low, high := wcBlock(0xB0, 3), wcBlock(0xA0, top)
+		r.header(low, 3, wcBlock(0xB0, 2))
+		var halts []string
+		e := r.a.e
+		e.setForkHalt(func(evidence string) { halts = append(halts, evidence) })
+		lowView, highView := ViewNumber(30), ViewNumber(20)
+		if !lowerIsLater {
+			lowView, highView = 20, 30
+		}
+		e.mu.Lock()
+		e.ch.commits.note(low, lowView, func(types.Hash) bool { return true })
+		e.ch.commits.note(high, highView, func(types.Hash) bool { return true })
+		e.noteForkedCommit(high, top, low, low)
+		first := len(halts)
+		for range 6 {
+			e.proveFork()
+		}
+		e.mu.Unlock()
+		if want := map[bool]int{true: 1}[lowerIsLater]; first != want || len(halts) != 1 {
+			t.Fatalf("the lower one is later %v: %d halts at once, %d in the end", lowerIsLater, first, len(halts))
+		}
+		if !strings.Contains(halts[0], low.Hex()) || !strings.Contains(halts[0], high.Hex()) {
+			t.Fatalf("evidence %q", halts[0])
+		}
+	}
+}

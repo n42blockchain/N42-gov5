@@ -139,7 +139,10 @@ func (t twoBlocks) String() string {
 		t.high.Hex(), t.highNum, t.lowNum, t.at.Hex(), t.low.Hex(), t.lowNum)
 }
 
-// downPlace is how far the way down from top was followed: to at, at height num.
+// downPlace is how far the way down from top was followed: to at, at height num. There is one
+// for each lower block, so it serves callers that ask with the same higher block or with one
+// that moves up. Two higher blocks asked in turn on two chains would take it from each other;
+// no caller does that.
 type downPlace struct {
 	top, at types.Hash
 	num     uint64
@@ -218,9 +221,11 @@ func (e *ConsensusEngine) proveFork() {
 	if e.ch.forked == (types.Hash{}) || f.proven || f.halt == nil {
 		return
 	}
-	if f.said == "" && e.compareByHeaders(f.a, f.b).missing != (types.Hash{}) {
-		// The headers between them are not whole. The rule can show it without.
-		f.said = e.laterOfTwo(f.a, f.b)
+	if f.said == "" {
+		// The headers between them are not whole, or the way is long. The rule can show it without.
+		if t := e.compareByHeaders(f.a, f.b); t.missing != (types.Hash{}) || t.paused {
+			f.said = e.laterOfTwo(f.a, f.b)
+		}
 	}
 	if f.missing != (types.Hash{}) && f.said == "" {
 		if _, _, ok := e.boundHeader(f.missing); !ok {
