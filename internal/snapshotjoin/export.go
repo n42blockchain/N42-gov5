@@ -172,6 +172,9 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		if blk.Hash() != hash {
 			return fmt.Errorf("applied block hash mismatch: marker %x, block %x", hash, blk.Hash())
 		}
+		if err := checkBodyRead(blk); err != nil {
+			return fmt.Errorf("applied block %d: %w", number, err)
+		}
 		if pivotBlock, err = rlp.EncodeToBytes(blk); err != nil {
 			return fmt.Errorf("encode block %d: %w", number, err)
 		}
@@ -408,6 +411,9 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		blk := rawdb.ReadBlock(tx, post.Hash(), pivotNumber+1)
 		if blk == nil {
 			return nil
+		}
+		if err := checkBodyRead(blk); err != nil {
+			return fmt.Errorf("stored block %d: %w", pivotNumber+1, err)
 		}
 		if err := CheckNextBlock(cfg, blk, post); err != nil {
 			return fmt.Errorf("stored block %d does not match its header: %w", pivotNumber+1, err)
@@ -686,4 +692,14 @@ func (st *StagedState) setEmptyCounts(c EmptyCounts) {
 func (m *Manifest) setEmptyCounts(st *StagedState) {
 	m.EmptyCountsComplete = st.EmptyCountsComplete
 	m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty = st.EmptyAccounts, st.EmptyWithStorage, st.RetainedEmpty
+}
+
+// checkBodyRead refuses a stored block whose verifiers or rewards could not be
+// read: its encoding would say that it has none.
+func checkBodyRead(blk *block.Block) error {
+	body, ok := blk.Body().(*block.Body)
+	if !ok || body == nil {
+		return nil
+	}
+	return errors.Join(body.Unread())
 }
