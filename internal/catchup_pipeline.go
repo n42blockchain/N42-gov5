@@ -19,6 +19,7 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -107,23 +108,27 @@ func (bc *BlockChain) CatchUpPipelineEnabled() bool { return bc.catchUpPipe.Load
 // tree hands every row fresh slices, so they are kept, not copied. (Ported
 // verbatim from qs/5m-int internal/lag_writer.go.)
 type qmdbFlushRows struct {
-	rows []qmdbFlushRow
-}
-
-type qmdbFlushRow struct {
-	table      string
-	key, value []byte
-	del        bool
+	rows []qmdb.FlushRow
 }
 
 func (f *qmdbFlushRows) Put(table string, key, value []byte) error {
-	f.rows = append(f.rows, qmdbFlushRow{table: table, key: key, value: value})
+	f.rows = append(f.rows, qmdb.FlushRow{Table: table, Key: key, Value: value})
 	return nil
 }
 
 func (f *qmdbFlushRows) Delete(table string, key []byte) error {
-	f.rows = append(f.rows, qmdbFlushRow{table: table, key: key, del: true})
+	f.rows = append(f.rows, qmdb.FlushRow{Table: table, Key: key, Del: true})
 	return nil
+}
+
+// GrowRows implements qmdb.BulkSink.
+func (f *qmdbFlushRows) GrowRows(n, spare int) ([]qmdb.FlushRow, error) {
+	at := len(f.rows)
+	if cap(f.rows)-at < n {
+		f.rows = slices.Grow(f.rows, n+spare)
+	}
+	f.rows = f.rows[:at+n]
+	return f.rows[at:], nil
 }
 
 // replay writes the captured rows into tx, in capture order.
@@ -138,10 +143,10 @@ func (f *qmdbFlushRows) replay(tx kv.RwTx) error {
 func (f *qmdbFlushRows) replayInto(to qmdb.PutDeleter) error {
 	for _, r := range f.rows {
 		var err error
-		if r.del {
-			err = to.Delete(r.table, r.key)
+		if r.Del {
+			err = to.Delete(r.Table, r.Key)
 		} else {
-			err = to.Put(r.table, r.key, r.value)
+			err = to.Put(r.Table, r.Key, r.Value)
 		}
 		if err != nil {
 			return err
@@ -150,7 +155,7 @@ func (f *qmdbFlushRows) replayInto(to qmdb.PutDeleter) error {
 	return nil
 }
 
-var _ qmdb.Putter = (*qmdbFlushRows)(nil)
+var _ qmdb.BulkSink = (*qmdbFlushRows)(nil)
 
 // catchUpPipeUsable reports whether this chain's block write can be split
 // into a captured QMDB flush and a transaction on another goroutine: a native

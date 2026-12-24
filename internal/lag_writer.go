@@ -528,13 +528,13 @@ func (f *qmdbFlushRows) counts() (ent, del, twig, leaf, other int) {
 	for i := range f.rows {
 		r := &f.rows[i]
 		switch {
-		case r.table == qmdb.EntryTable && r.del:
+		case r.Table == qmdb.EntryTable && r.Del:
 			del++
-		case r.table == qmdb.EntryTable:
+		case r.Table == qmdb.EntryTable:
 			ent++
-		case r.table == qmdb.TwigTable:
+		case r.Table == qmdb.TwigTable:
 			twig++
-		case r.table == qmdb.LeavesTable:
+		case r.Table == qmdb.LeavesTable:
 			leaf++
 		default:
 			other++
