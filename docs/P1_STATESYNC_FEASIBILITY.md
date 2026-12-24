@@ -86,7 +86,14 @@ build ~3 min, then cur -> prev. A pivot chosen just before a refresh stays serva
 ~4.2 Mbit/s (8 s slot) or ~11 Mbit/s (3 s slot): probability ~0 on any normal link. The real risk
 is not expiry but **no resume**: join.go:92 holds everything in memory and any failure after the
 last source drops restarts from zero. Since then the verified twigs stay in memory between two
-rounds over the peers; a command that is started again still begins from zero.
+rounds over the peers; a command that is started again still begins from zero. A pivot more than
+1024 blocks below the newest on offer is tried only after three rounds in which the newest was given
+up, and then up to two states are in the memory of the joining node.
+
+A join over a slow line may be cut when it connects again: a node looks at the status of a peer it
+knows from an earlier connection once, 500 ms after the new connection, and closes it if there is no
+new status by then (`internal/p2p/handshake.go`). The first connection has 10 s. The command has a new
+identity each time it is started, so that helps.
 
 ## 5. What state sync needs at this scale, and cost
 
