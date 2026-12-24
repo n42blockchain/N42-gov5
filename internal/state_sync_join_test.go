@@ -360,6 +360,31 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 	}
 }
 
+// An answer with twigs is no longer than a line of 1 Mbit/s carries in the time for
+// one request.
+func TestStateSyncJoinAsksForShortAnswers(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	asked := 0
+	peer := v11.LoopbackPeer("a", resp, func(proto string, raw, reply []byte) []byte {
+		if proto == syncwire.ProtocolQMDBTwigs {
+			asked++
+			req, err := syncwire.DecodeTwigsRequest(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if took := time.Duration(req.Budget()) * time.Second / 125000; took > 50*time.Second {
+				t.Errorf("an answer of %d bytes takes %s", req.Budget(), took)
+			}
+		}
+		return reply
+	})
+	if _, err := v11.FetchBundle(context.Background(), []*v11.Peer{peer}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
+		Dir: filepath.Join(t.TempDir(), "fetched"), Rounds: 1}); err != nil || asked == 0 {
+		t.Errorf("%d requests for twigs: %v", asked, err)
+	}
+}
+
 // A pivot with verified twigs is held after a failed request, though the peer names
 // another one by then; not when the peer no longer has it, and not for ever.
 func TestStateSyncJoinHoldsItsPivot(t *testing.T) {

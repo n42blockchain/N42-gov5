@@ -38,7 +38,8 @@ type JoinOptions struct {
 	// Dir receives the bundle; it must be empty or absent.
 	Dir string
 	// ManifestPage and TwigBatch size the requests (defaults 4096 and 64);
-	// TwigBytes is the per-reply budget (0 = server default).
+	// TwigBytes is the per-reply budget (default 5 MiB, which a line of 1 Mbit/s
+	// carries within RequestTimeout).
 	ManifestPage uint32
 	TwigBatch    uint32
 	TwigBytes    uint32
@@ -488,6 +489,9 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	}
 	if opts.TwigBatch == 0 || opts.TwigBatch > syncwire.MaxTwigsPerRequest {
 		opts.TwigBatch = 64
+	}
+	if opts.TwigBytes == 0 {
+		opts.TwigBytes = 5 << 20
 	}
 	if opts.RequestTimeout == 0 {
 		opts.RequestTimeout = time.Minute
