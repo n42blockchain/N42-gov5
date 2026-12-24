@@ -14,16 +14,21 @@
 // for; with it the commit is carried out, or the two chains are found.
 //
 // A certificate can have been adopted before its chain was found to be another one. Then
-// the last commit goes back to the highest one on the own chain. The lock and what was
-// voted are never lowered.
+// the last commit goes back to the highest one on the own chain and, after the halt file,
+// the record on disk too: its slot for an undecided commit and its entry certificate. The
+// lock and what was voted are never lowered. A start does the same again, before anything
+// is signed.
 
 package hotstuff
 
 import (
+	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -165,4 +170,111 @@ func (e *ConsensusEngine) refuseCommit(h types.Hash) {
 	}
 	e.ch.refused = h
 	e.leaveOtherChain()
+}
+
+// recordOnOwnChain returns st without certificates of another chain in its slot for an
+// undecided commit and its entry, and whether that changed it.
+func (e *ConsensusEngine) recordOnOwnChain(st *ConsensusState) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.profile1() || e.ch.chain == nil {
+		return false
+	}
+	changed := false
+	if u := st.UndecidedCommit; u != nil && e.onOtherChain(u.BlockHash) {
+		st.UndecidedCommit, changed = nil, true
+		if s := e.ch.slot; s.View > st.LastCommittedQC.View && !e.onOtherChain(s.BlockHash) {
+			own := s.Clone()
+			st.UndecidedCommit = &own
+		}
+	}
+	if q := st.EntryQC; q != nil && e.onOtherChain(q.BlockHash) {
+		st.EntryQC, changed = nil, true
+	}
+	return changed
+}
+
+// cleanRecord puts the record on disk right after two chains were found. The halt file is
+// written before.
+func (s *Service) cleanRecord() error {
+	ce := s.consensusEngine()
+	if ce == nil || s.db == nil {
+		return nil
+	}
+	// The engine is asked outside of the write transaction (newStateHook).
+	for {
+		var before, after *ConsensusState
+		if err := s.db.View(context.Background(), func(tx kv.Tx) (err error) {
+			if before, err = LoadConsensusState(tx); err == nil {
+				after, err = LoadConsensusState(tx)
+			}
+			return err
+		}); err != nil || after == nil || !ce.recordOnOwnChain(after) {
+			return err
+		}
+		done := false
+		if err := s.db.Update(context.Background(), func(tx kv.RwTx) error {
+			now, err := LoadConsensusState(tx)
+			if err != nil || now == nil || !sameSlots(now, before) {
+				return err
+			}
+			now.UndecidedCommit, now.EntryQC, done = after.UndecidedCommit, after.EntryQC, true
+			return writeConsensusState(tx, now)
+		}); err != nil {
+			return err
+		}
+		if done {
+			log.Warn("hotstuff: the consensus record holds no certificate of the other chain any more")
+			return nil
+		}
+	}
+}
+
+// sameSlots reports whether the slots that cleanRecord changes are equal.
+func sameSlots(a, b *ConsensusState) bool {
+	same := func(x, y *QuorumCertificate) bool {
+		return x == nil && y == nil || x != nil && y != nil && sameQC(x, y)
+	}
+	return same(a.UndecidedCommit, b.UndecidedCommit) && same(a.EntryQC, b.EntryQC)
+}
+
+// cleanRecordSoon has watchRecord clean the record: the fork is found with the engine mutex
+// held.
+func (s *Service) cleanRecordSoon() {
+	select {
+	case s.recordDirty <- struct{}{}:
+	default:
+	}
+}
+
+// watchRecord cleans the record when asked, and again until it succeeds. Start and Stop
+// do it too.
+func (s *Service) watchRecord() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.recordDirty:
+		}
+		for !s.tryCleanRecord() {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(haltFileRetry):
+			}
+		}
+	}
+}
+
+// tryCleanRecord cleans the record of a halted member and reports whether that is done.
+func (s *Service) tryCleanRecord() bool {
+	if !s.safetyHalted.Load() {
+		return true
+	}
+	err := s.cleanRecord()
+	if err != nil {
+		log.Error("hotstuff: the consensus record still holds a certificate of the other chain, it is tried again", "err", err)
+	}
+	return err == nil
 }

@@ -4,6 +4,7 @@
 package internal
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -67,9 +68,8 @@ func (m *MemberChain) pool(t *testing.T) *blspool.Pool {
 	return pool
 }
 
-// Open returns the chain on disk that executed and committed the blocks and then lost
-// what miss says, and the engine of validator 0.
-func (m *MemberChain) Open(t *testing.T, miss MissingHeaders) (*BlockChain, kv.RwDB, *hotstuff.HotStuff) {
+// engine is the engine of validator 0.
+func (m *MemberChain) engine(t *testing.T) *hotstuff.HotStuff {
 	cfg := m.c.cfg
 	hs := hotstuff.New(cfg.HotStuff, cfg)
 	hs.SetCommitteeEvidence(m.pool(t), nil)
@@ -83,10 +83,59 @@ func (m *MemberChain) Open(t *testing.T, miss MissingHeaders) (*BlockChain, kv.R
 	if err := hs.EnableH2V4(m.Identity); err != nil {
 		t.Fatal(err)
 	}
+	return hs
+}
+
+// Dir is the directory of a chain that executed the first n blocks and committed those at
+// the heights commits.
+func (m *MemberChain) Dir(t *testing.T, n int, commits ...int) string {
+	dir := cupScratch(t, "n")
+	node := cupOpen(t, dir, m.c)
+	for i, b := range m.Blocks[:n] {
+		node.insert(t, b)
+		if slices.Contains(commits, i+1) {
+			if err := node.bc.CommitToCanonical(b.Hash()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	node.bc.Close()
+	node.db.Close()
+	return dir
+}
+
+// OpenDir opens a directory of Dir. The caller closes chain and database.
+func (m *MemberChain) OpenDir(t *testing.T, dir string) (*BlockChain, kv.RwDB, *hotstuff.HotStuff) {
 	c := *m.c
-	c.hs = hs
+	c.hs = m.engine(t)
+	n := cupOpen(t, dir, &c)
+	return n.bc, n.db, c.hs
+}
+
+// Fork is another block at height n and a child of it.
+func (m *MemberChain) Fork(t *testing.T, n int) (beside, child *block.Block) {
+	node := cupOpen(t, cupScratch(t, "f"), m.c)
+	for _, b := range m.Blocks[:n-1] {
+		node.insert(t, b)
+	}
+	saved := m.b.omitQC
+	defer func() { m.b.omitQC = saved }()
+	m.b.omitQC = map[uint64]bool{uint64(n): true, uint64(n) + 1: true}
+	beside = m.Beside(n)
+	res := node.insert(t, beside)
+	child = m.b.child(beside.Header().(*block.Header), res, nil)
+	node.bc.Close()
+	node.db.Close()
+	return beside, child
+}
+
+// Open returns the chain on disk that executed and committed the blocks and then lost
+// what miss says, and the engine of validator 0.
+func (m *MemberChain) Open(t *testing.T, miss MissingHeaders) (*BlockChain, kv.RwDB, *hotstuff.HotStuff) {
+	c := *m.c
+	c.hs = m.engine(t)
 	bc := openMissingHeaders(t, &c, miss)
-	return bc, bc.ChainDB, hs
+	return bc, bc.ChainDB, c.hs
 }
 
 // CommitQC and PrepareQC are certificates of three validators.

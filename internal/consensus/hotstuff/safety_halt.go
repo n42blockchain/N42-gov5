@@ -70,6 +70,7 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 			source, uint64(qcView), qcHash.Hex(), ce.TargetNumber, ce.Height, ce.Committed.Hex(), ce.Incoming.Hex(),
 			uint64(lastView), lastHash.Hex(), ce.CommittedHeadNumber, ce.CommittedHead.Hex())
 		s.recordSafetyHalt(evidence)
+		s.cleanRecordSoon()
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT -- halting block production and voting on this chain. "+
 		"A verified CommitQC names a block that does not extend this node's committed chain; "+

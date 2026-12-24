@@ -229,6 +229,7 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 		}
 		metricSafetyHalted.Set(1)
 		s.recordSafetyHaltIn(dataDir, evidence)
+		s.cleanRecordSoon() // the engine has let go of the other chain by then
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+
 			"also after a restart. Operator action required: decide which chain is correct, then move the file out of the datadir and restart.",
 			"file", SafetyHaltFilePath(dataDir), "evidence", evidence)

@@ -729,10 +729,11 @@ func TestCommitIsComparedBeforeTheViewMoves(t *testing.T) {
 				}
 				m.stop(true)
 				if fork {
-					// The record's commit has its header here: the start itself refuses.
-					err := m.tryStart()
-					if !errors.Is(err, ErrRestartCommittedConflictsMarker) || m.net.count() != 0 {
-						t.Fatalf("Start: %v, sent %v", err, m.net.sent)
+					// Nothing of the other chain is in the record: the member starts and is halted.
+					m.start()
+					defer m.stop(false)
+					if last := m.e.LastCommittedQC(); !m.s.SafetyHalted() || m.net.count() != 0 || last.BlockHash == committed {
+						t.Fatalf("halted %v, last commit %d, sent %v", m.s.SafetyHalted(), last.View, m.net.sent)
 					}
 					return
 				}

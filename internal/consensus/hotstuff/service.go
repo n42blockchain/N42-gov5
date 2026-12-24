@@ -858,6 +858,8 @@ type Service struct {
 	safetyHalted atomic.Bool
 	// haltUnwritten: the evidence of a halt whose file could not be written yet.
 	haltUnwritten atomic.Pointer[haltRecord]
+	// recordDirty asks watchRecord to clean the record (other_chain.go).
+	recordDirty chan struct{}
 	// restoreHalted is set when a lock kept unverified at restore failed a
 	// later authoritative check (AM50): no outbound consensus message, the
 	// service context is cancelled, and the failure marker refuses the next
@@ -883,6 +885,7 @@ func NewService(engine *HotStuff, p2p P2PPublisher, db kv.RwDB, gossipTopic, rpc
 		notifiedEarly:     make(map[types.Hash]struct{}),
 		productionRetry:   make(chan struct{}, 1),
 		leaderBuildRetry:  make(chan types.Hash, 4),
+		recordDirty:       make(chan struct{}, 1),
 		passed:            newPassedMessages(),
 		checkCost:         newCheckBudget(nil, time.Now()),
 		far:               newFarMessages(nil),
@@ -1026,6 +1029,7 @@ func (s *Service) Start() error {
 	// before anything is sent or signed.
 	watch := new(undecidedCommitWatch)
 	s.checkUndecidedCommit(watch, time.Now())
+	s.tryCleanRecord()
 
 	// Auto-stop pacemaker timer on service shutdown.
 	if ce := s.engine.Engine(); ce != nil {
@@ -1055,7 +1059,8 @@ func (s *Service) Start() error {
 		}
 	}
 
-	s.wg.Add(4)
+	s.wg.Add(5)
+	go s.watchRecord()
 	go s.watchUndecidedCommit(watch)
 	go s.processOutputs()
 	go s.pacemakerLoop()
@@ -1083,6 +1088,7 @@ func (s *Service) Stop() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		s.persistStateCtx(ctx)
 		cancel()
+		s.tryCleanRecord()
 	}
 	s.closeVoteStore()
 

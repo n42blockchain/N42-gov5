@@ -1,0 +1,516 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package internal_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
+)
+
+const ocTop = 12
+
+// ocChain is a chain of ocTop blocks and blocks beside it: s2 at the height before the
+// last, s3 at the last, s4 on s3.
+type ocChain struct {
+	*internal.MemberChain
+	s2, s3, s4 *block.Block
+	byHash     map[types.Hash]*block.Block
+}
+
+func newOCChain(t *testing.T) *ocChain {
+	c := &ocChain{MemberChain: internal.NewMemberChain(t, ocTop), byHash: map[types.Hash]*block.Block{}}
+	c.s2, _ = c.Fork(t, ocTop-1)
+	c.s3, c.s4 = c.Fork(t, ocTop)
+	for _, b := range append([]*block.Block{c.s2, c.s3, c.s4, c.Next}, c.Blocks...) {
+		c.byHash[b.Hash()] = b
+	}
+	return c
+}
+
+func (c *ocChain) at(n int) types.Hash { return c.Blocks[n-1].Hash() }
+
+// other reports whether h is on the other chain.
+func (c *ocChain) other(h types.Hash) bool {
+	return h == c.s2.Hash() || h == c.s3.Hash() || h == c.s4.Hash()
+}
+
+// ocMember is a member on a directory that outlives it.
+type ocMember struct {
+	*member
+	ch       *ocChain
+	db       kv.RwDB
+	datadir  string
+	stopped  bool
+	needsOwn bool
+}
+
+func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) *ocMember {
+	t.Helper()
+	bc, db, hs := c.OpenDir(t, datadir)
+	s, peer := fetchService(t, bc, c.byHash)
+	for _, h := range hold {
+		peer.hold(h, true)
+	}
+	m := &ocMember{member: &member{t: t, c: c.MemberChain, bc: bc, sync: s, peer: peer, dir: halt}, ch: c, db: db, datadir: datadir}
+	hs.SetDataDir(halt)
+	hs.SetCommittedChain(hotstuff.NewDBCommittedChain(context.Background(), db))
+	m.net = voteNet{peer.net, make(chan types.Hash, 64)}
+	m.svc = hotstuff.NewService(hs, m.net, db, "/consensus", "/direct")
+	m.svc.SetH2V4Identity(c.Identity)
+	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.svc.SetOperatorVoteFloor(ocTop + 1); err != nil {
+		t.Fatal(err)
+	}
+	m.svc.SetBlockProducer(chainCommitter{bc})
+	m.svc.SetCommitQCSource(s.RequestTipCommitQCs, s.CatchUpToCommitted, fetchForCommittedHead(s))
+	bc.SetUnwoundHook(m.svc.NotifyBlocksUnwound)
+	m.svc.SetBlockFetcher(s)
+	m.e = hs.Engine()
+	if err := m.svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.SetBlockImportNotifier(m.svc)
+	bc.SetExecutedHook(m.svc.NotifyBlockExecuted)
+	t.Cleanup(m.stop)
+	return m
+}
+
+func (m *ocMember) stop() {
+	if !m.stopped {
+		m.stopped = true
+		m.svc.Stop()
+		m.bc.Close()
+		m.db.Close()
+	}
+}
+
+func (m *ocMember) decide(view uint64, h types.Hash) {
+	m.t.Helper()
+	m.deliver(hotstuff.MsgDecide, &hotstuff.Decide{View: view, BlockHash: h, CommitQC: *m.c.CommitQC(view, h)})
+}
+
+// carried is what a commit moves.
+type carried struct {
+	heads
+	latest types.Hash
+	rows   [2]types.Hash // at the two highest heights of the chain
+}
+
+func (m *ocMember) carried() (c carried) {
+	m.t.Helper()
+	c.heads, c.latest = m.heads(), m.bc.CurrentBlock().Hash()
+	if err := m.db.View(context.Background(), func(tx kv.Tx) (err error) {
+		for i := range c.rows {
+			if c.rows[i], err = rawdb.ReadCanonicalHash(tx, uint64(ocTop-1+i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		m.t.Fatal(err)
+	}
+	return c
+}
+
+func (m *ocMember) halted() bool {
+	_, err := os.Stat(hotstuff.SafetyHaltFilePath(m.dir))
+	return m.svc.SafetyHalted() && err == nil
+}
+
+// record is the consensus record on disk.
+func (m *ocMember) record() (st *hotstuff.ConsensusState) {
+	m.t.Helper()
+	if err := m.db.View(context.Background(), func(tx kv.Tx) (err error) {
+		st, err = hotstuff.LoadConsensusState(tx)
+		return err
+	}); err != nil || st == nil {
+		m.t.Fatalf("record %v, %v", st, err)
+	}
+	return st
+}
+
+// recordIsOwn reports whether no slot of the record names a block of the other chain.
+func (m *ocMember) recordIsOwn() bool {
+	st := m.record()
+	for _, qc := range []*hotstuff.QuorumCertificate{&st.LockedQC, &st.LastCommittedQC, st.UndecidedCommit, st.EntryQC} {
+		if qc != nil && m.ch.other(qc.BlockHash) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *ocMember) wantOwn(when string, lockToo bool) {
+	m.t.Helper()
+	if c := m.e.LastCommittedQC(); m.ch.other(c.BlockHash) {
+		m.t.Fatalf("%s: the last commit is the other chain's, view %d", when, c.View)
+	}
+	if l := m.e.LockedQC(); lockToo && m.ch.other(l.BlockHash) {
+		m.t.Fatalf("%s: the lock is the other chain's, view %d", when, l.View)
+	}
+	waitUntil(m.t, when+": the record names the own chain only", m.recordIsOwn)
+}
+
+func (m *ocMember) noVote(when string) {
+	m.t.Helper()
+	select {
+	case h := <-m.net.votes:
+		m.t.Fatalf("%s: a vote for %x", when, h)
+	default:
+	}
+}
+
+type ocState struct {
+	name string
+	// marker is the height of the committed head. The commit of the last block is known.
+	marker int
+	// header: that of the last block is here.
+	header bool
+	// executed: s3 was executed before.
+	executed bool
+}
+
+// ocStart brings a member into the state, with the last block's commit at view.
+func (c *ocChain) ocStart(t *testing.T, st ocState, view uint64, hold ...types.Hash) *ocMember {
+	t.Helper()
+	n, own := st.marker, c.at(ocTop)
+	if n < ocTop {
+		hold = append(hold, own)
+	}
+	m := c.start(t, c.Dir(t, n, n-2, n), t.TempDir(), hold...)
+	if n < ocTop {
+		m.decide(uint64(ocTop-1), c.at(ocTop-1))
+	}
+	if st.executed {
+		if _, err := m.bc.InsertChain([]block.IBlock{c.s3}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n < ocTop && st.header {
+		if err := m.db.Update(context.Background(), func(tx kv.RwTx) error {
+			rawdb.WriteHeader(tx, c.Blocks[ocTop-1].Header().(*block.Header))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.decide(view, own)
+	waitUntil(t, "the commit is known", func() bool { return m.e.LastCommittedQC().BlockHash == own })
+	time.Sleep(300 * time.Millisecond)
+	return m
+}
+
+var ocStates = []ocState{
+	{"the last block is committed", ocTop, true, false},
+	{"the last block is not executed", ocTop - 1, true, false},
+	{"the header of the last block is missing", ocTop - 1, false, false},
+	{"the other block was executed first", ocTop - 1, true, true},
+	{"the other block was executed first, no header", ocTop - 1, false, true},
+}
+
+// A verified commit beside a commit that is known here moves nothing of what a commit
+// moves, whichever road brings it. Once the headers show the two chains the member halts,
+// and after each start, with the halt file and without it, the other chain's certificate is
+// neither lock nor last commit.
+func TestCommitOfAnotherChainMovesNothing(t *testing.T) {
+	c := newOCChain(t)
+	header := func(m *ocMember, b *block.Block) {
+		qc, err := hotstuff.EncodeQC(c.CommitQC(20, b.Hash()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		extra := append(append(append([]byte("N42H"), make([]byte, 8)...), qc...), make([]byte, 96)...)
+		m.svc.NotifyBlockExecuted(types.Hash{9}, types.Hash{}, b.Hash(), b.Number64().Uint64()+1, extra)
+	}
+	for _, road := range []struct {
+		name string
+		own  uint64 // the view of the last block's commit
+		take func(m *ocMember, b *block.Block)
+		late bool // the other block is served later
+	}{
+		{"decide", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false},
+		{"decide, the header late", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, true},
+		{"a certificate from a peer", 13, func(m *ocMember, b *block.Block) {
+			if err := m.e.TakeCommitQC(c.CommitQC(20, b.Hash()), "peer"); err != nil {
+				m.t.Error(err)
+			}
+		}, false},
+		{"an older commit", 25, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false},
+		{"in a header", 13, header, false},
+		{"only its hash", 13, func(m *ocMember, b *block.Block) { m.sync.CatchUpToHash(b.Hash()) }, false},
+	} {
+		for _, st := range ocStates {
+			targets := map[string]*block.Block{"beside the last block": c.s3}
+			if st.marker == ocTop {
+				targets["beside the one before"] = c.s2
+			}
+			if !st.executed {
+				targets["above, leaves below"] = c.s4
+			}
+			for what, b := range targets {
+				t.Run(road.name+"/"+st.name+"/"+what, func(t *testing.T) {
+					t.Parallel()
+					var hold []types.Hash
+					if road.late {
+						hold = append(hold, b.Hash())
+					}
+					m := c.ocStart(t, st, road.own, hold...)
+					before := m.carried()
+					same := func(when string, got carried) {
+						t.Helper()
+						// Its own missing commit may be executed and carried out once it comes.
+						want, own := before, c.at(ocTop)
+						if !st.header && got.appliedHash == own {
+							want.applied, want.appliedHash = ocTop, own
+						}
+						if !st.header && got.committedHash == own {
+							want.committed, want.committedHash, want.latest, want.rows[1] = ocTop, own, own, own
+						}
+						if got != want {
+							t.Fatalf("%s: moved %+v, before %+v", when, got, before)
+						}
+					}
+					road.take(m, b)
+					if road.late {
+						time.Sleep(time.Second)
+						m.peer.hold(b.Hash(), false)
+					}
+					named := road.name != "only its hash"
+					// Without its block nothing but the certificate is known.
+					shown := named && st.header && (road.name != "in a header" || st.executed)
+					if named && road.name != "in a header" || shown {
+						if shown {
+							waitUntil(t, "the halt", m.halted)
+						} else {
+							time.Sleep(3 * time.Second)
+							if m.svc.SafetyHalted() {
+								t.Fatal("halted, although a header is missing")
+							}
+							if got := m.carried(); got != before {
+								t.Fatalf("moved %+v, before %+v", got, before)
+							}
+							m.peer.hold(c.at(ocTop), false) // the missing header comes
+							waitUntil(t, "the halt", m.halted)
+						}
+						// Adopted while its header was missing, the lock stays.
+						m.wantOwn("halted", st.executed && st.header)
+					}
+					time.Sleep(1500 * time.Millisecond)
+					same("after", m.carried())
+					m.noVote("after")
+					halted := m.svc.SafetyHalted()
+					m.stop()
+					for _, file := range []bool{true, true, false, false} {
+						if !file {
+							_ = os.Remove(hotstuff.SafetyHaltFilePath(m.dir))
+						}
+						r := c.start(t, m.datadir, m.dir, c.at(ocTop))
+						if halted && file && !r.svc.SafetyHalted() {
+							t.Fatal("not halted after a start")
+						}
+						time.Sleep(500 * time.Millisecond)
+						if halted {
+							r.wantOwn("restarted", true)
+						}
+						same("after a start", r.carried())
+						r.stop()
+					}
+				})
+			}
+		}
+	}
+}
+
+// Commits of one chain are carried out as before: two heights at once, before or after the
+// commit below them, and also when an earlier one has no header at first.
+func TestCommitsOfOneChainAreCarriedOut(t *testing.T) {
+	c := newOCChain(t)
+	last := c.at(ocTop)
+	done := func(m *ocMember, h types.Hash) func() bool {
+		return func() bool {
+			got := m.heads()
+			return got.committedHash == h && m.e.LastCommittedQC().BlockHash == h && m.bc.CurrentBlock().Hash() == h
+		}
+	}
+	for name, f := range map[string]func(t *testing.T) *ocMember{
+		"a jump of two heights": func(t *testing.T) *ocMember {
+			m := c.start(t, c.Dir(t, ocTop, ocTop-2), t.TempDir())
+			m.decide(20, last)
+			return m
+		},
+		"a jump to blocks that are not here": func(t *testing.T) *ocMember {
+			m := c.start(t, c.Dir(t, ocTop-3, ocTop-3), t.TempDir())
+			m.decide(20, last)
+			return m
+		},
+		"far behind, with a commit in between": func(t *testing.T) *ocMember {
+			m := c.start(t, c.Dir(t, 3, 3), t.TempDir())
+			m.decide(8, c.at(7))
+			m.decide(20, last)
+			return m
+		},
+		"the older commit comes later": func(t *testing.T) *ocMember {
+			m := c.start(t, c.Dir(t, ocTop-3, ocTop-3), t.TempDir())
+			m.decide(20, last)
+			m.decide(12, c.at(ocTop-1))
+			return m
+		},
+		// The marker and the rows wait for the header, and catch up without a restart.
+		"an earlier one without its header": func(t *testing.T) *ocMember {
+			held := c.at(ocTop - 1)
+			m := c.start(t, c.Dir(t, ocTop-2, ocTop-2), t.TempDir(), held)
+			m.decide(12, held)
+			m.decide(20, last)
+			waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(held) > 1 })
+			if got := m.heads(); got.committed != ocTop-2 {
+				t.Fatalf("committed %d", got.committed)
+			}
+			m.peer.hold(held, false)
+			return m
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := f(t)
+			for end := time.Now().Add(90 * time.Second); !done(m, last)(); time.Sleep(50 * time.Millisecond) {
+				if time.Now().After(end) { // no ranges are served here: one block in each round
+					t.Fatalf("the last block is not committed: %+v", m.carried())
+				}
+			}
+			if m.svc.SafetyHalted() {
+				t.Fatal("halted")
+			}
+			m.stop()
+			r := c.start(t, m.datadir, m.dir)
+			if waitUntil(t, "the same after a start", done(r, last)); r.svc.SafetyHalted() {
+				t.Fatal("halted after a start")
+			}
+		})
+	}
+}
+
+// A stop between the halt file and the record: the next start puts the record right before
+// anything is taken up, also when the file is gone.
+func TestStartPutsTheRecordRight(t *testing.T) {
+	c := newOCChain(t)
+	for _, st := range ocStates[:2] {
+		for _, file := range []bool{true, false} {
+			for _, slot := range []string{"undecided", "entry", "lock"} {
+				if slot == "undecided" && st.marker != ocTop {
+					continue // the slot keeps the commit that was known first
+				}
+				t.Run(st.name+"/"+slot+map[bool]string{true: ", with the file", false: ", without"}[file], func(t *testing.T) {
+					t.Parallel()
+					m := c.ocStart(t, st, 13)
+					before := m.carried()
+					m.decide(20, c.s3.Hash())
+					waitUntil(t, "the halt", m.halted)
+					m.stop()
+					// As a stop right after the file leaves it.
+					_, db, _ := c.OpenDir(t, m.datadir)
+					if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+						rawdb.WriteHeader(tx, c.s3.Header().(*block.Header))
+						rec, err := hotstuff.LoadConsensusState(tx)
+						if err != nil {
+							return err
+						}
+						switch qc := c.CommitQC(20, c.s3.Hash()); slot {
+						case "undecided":
+							rec.UndecidedCommit = qc
+						case "entry":
+							rec.EntryQC = qc
+						case "lock":
+							rec.LockedQC = *qc
+						}
+						return hotstuff.SaveConsensusState(tx, rec)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					db.Close()
+					if !file {
+						if err := os.Remove(hotstuff.SafetyHaltFilePath(m.dir)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for range 2 {
+						r := c.start(t, m.datadir, m.dir, c.at(ocTop))
+						if !r.halted() {
+							t.Fatal("not halted")
+						}
+						if l := r.record().LockedQC; slot == "lock" && l.BlockHash != c.s3.Hash() {
+							t.Fatalf("the lock was lowered to view %d", l.View)
+						} else if slot != "lock" {
+							r.wantOwn("restarted", true)
+						}
+						if got := r.carried(); got != before {
+							t.Fatalf("moved %+v, before %+v", got, before)
+						}
+						r.stop()
+					}
+					if slot == "lock" {
+						return // it still names the other chain
+					}
+					// The record is clean: without the file the member takes part again.
+					if err := os.Remove(hotstuff.SafetyHaltFilePath(m.dir)); err != nil {
+						t.Fatal(err)
+					}
+					if r := c.start(t, m.datadir, m.dir, c.at(ocTop)); r.svc.SafetyHalted() {
+						t.Fatal("halted on a clean record")
+					}
+				})
+			}
+		}
+	}
+}
+
+// A block of an older commit is fetched and its import finds no parent: its header goes to
+// the rule all the same, the parent is asked for, and no vote leaves after the two chains
+// are found. Without that commit the same proposal gets the vote.
+func TestNoVoteAfterABlockWithoutParent(t *testing.T) {
+	c := newOCChain(t)
+	for _, other := range []bool{false, true} {
+		t.Run(map[bool]string{false: "one chain", true: "two chains"}[other], func(t *testing.T) {
+			t.Parallel()
+			m := c.start(t, c.Dir(t, ocTop, ocTop-2), t.TempDir())
+			m.decide(13, c.at(ocTop))
+			waitUntil(t, "the last block is committed", func() bool { return m.carried().latest == c.at(ocTop) })
+			before := m.carried()
+			if other {
+				m.decide(12, c.s4.Hash())
+				waitUntil(t, "the halt", m.halted)
+			}
+			m.deliver(hotstuff.MsgProposal, c.Propose())
+			if other {
+				time.Sleep(3 * time.Second)
+				m.noVote("after the proposal")
+				// The proposed block stands on the own chain and may be executed.
+				got := m.carried()
+				if got.applied, got.appliedHash = before.applied, before.appliedHash; got != before {
+					t.Fatalf("moved %+v, before %+v", got, before)
+				}
+				return
+			}
+			select {
+			case h := <-m.net.votes:
+				if h != c.Next.Hash() {
+					t.Fatalf("a vote for %x", h)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("no vote")
+			}
+		})
+	}
+}
