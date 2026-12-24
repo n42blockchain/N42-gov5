@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	gosync "sync"
 	"testing"
 	"time"
 
@@ -62,6 +63,64 @@ func (f *fetchNet) SubscribeToTopic(topic string, opts ...pubsub.SubOpt) (*pubsu
 	return th.Subscribe(opts...)
 }
 
+// fetchService is the sync service of bc with one connected peer that serves blocks by
+// hash.
+func fetchService(t *testing.T, bc *internal.BlockChain, blocks map[types.Hash]*block.Block) (*sync.Service, *servingPeer) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h := newFetchHost(t)
+	ps, err := pubsub.NewGossipSub(ctx, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	net := &fetchNet{h: h, ps: ps, st: peers.NewStatus(ctx, &peers.StatusConfig{PeerLimit: 8, ScorerParams: &scorers.Config{}})}
+	s, err := sync.NewService(ctx, sync.WithP2P(net), sync.WithChainService(bc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, p := newFetchHost(t), &servingPeer{net: net, asked: map[types.Hash]int{}, holds: map[types.Hash]bool{}}
+	remote.SetStreamHandler(protocol.ID(p2p.RPCBlockByHashTopicV1+net.Encoding().ProtocolSuffix()), func(st network.Stream) {
+		defer func() { _ = st.Close() }()
+		var hash types.Hash
+		if _, err := io.ReadFull(st, hash[:]); err == nil && p.serves(hash) && blocks[hash] != nil {
+			_ = sync.WriteBlockChunk(st, bc, blocks[hash])
+		}
+	})
+	if err := h.Connect(ctx, peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	net.st.Add(nil, remote.ID(), remote.Addrs()[0], network.DirOutbound)
+	net.st.SetConnectionState(remote.ID(), peers.PeerConnected)
+	return s, p
+}
+
+// servingPeer counts the requests of a block and does not answer those it holds.
+type servingPeer struct {
+	net   *fetchNet
+	mu    gosync.Mutex
+	asked map[types.Hash]int
+	holds map[types.Hash]bool
+}
+
+func (p *servingPeer) serves(h types.Hash) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked[h]++
+	return !p.holds[h]
+}
+
+func (p *servingPeer) requests(h types.Hash) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.asked[h]
+}
+
+func (p *servingPeer) hold(h types.Hash, on bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.holds[h] = on
+}
+
 // headerTaker is the consensus side: it gets the headers fetched for it.
 type headerTaker struct{ got chan block.IHeader }
 
@@ -102,32 +161,9 @@ func TestMissingHeadersFetchedForTheCommittedHead(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%+v", m), func(t *testing.T) {
 			bc := open(t, m)
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			h := newFetchHost(t)
-			ps, err := pubsub.NewGossipSub(ctx, h)
-			if err != nil {
-				t.Fatal(err)
-			}
-			net := &fetchNet{h: h, ps: ps, st: peers.NewStatus(ctx, &peers.StatusConfig{PeerLimit: 8, ScorerParams: &scorers.Config{}})}
 			got := make(chan block.IHeader, 8)
-			s, err := sync.NewService(ctx, sync.WithP2P(net), sync.WithChainService(bc), sync.WithBlockImportNotifier(headerTaker{got}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			remote := newFetchHost(t)
-			remote.SetStreamHandler(protocol.ID(p2p.RPCBlockByHashTopicV1+net.Encoding().ProtocolSuffix()), func(st network.Stream) {
-				defer func() { _ = st.Close() }()
-				var hash types.Hash
-				if _, err := io.ReadFull(st, hash[:]); err == nil && byHash[hash] != nil {
-					_ = sync.WriteBlockChunk(st, bc, byHash[hash])
-				}
-			})
-			if err := h.Connect(ctx, peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}); err != nil {
-				t.Fatal(err)
-			}
-			net.st.Add(nil, remote.ID(), remote.Addrs()[0], network.DirOutbound)
-			net.st.SetConnectionState(remote.ID(), peers.PeerConnected)
+			s, _ := fetchService(t, bc, byHash)
+			s.SetBlockImportNotifier(headerTaker{got})
 
 			alarms := internal.ForkAlarmsForTest()
 			for round := range 2 {

@@ -26,40 +26,42 @@ type MissingHeaders struct {
 // chain that executed them all and then lost what m says.
 func MissingHeadersSource(t *testing.T, n int) ([]*block.Block, func(*testing.T, MissingHeaders) *BlockChain) {
 	c := buildCupChain(t, n)
-	return c.blocks, func(t *testing.T, m MissingHeaders) *BlockChain {
-		dir := cupScratch(t, "n")
-		node := cupOpen(t, dir, c)
-		for i, b := range c.blocks {
-			node.insert(t, b)
-			if i < m.Committed {
-				if err := node.bc.CommitToCanonical(b.Hash()); err != nil {
-					t.Fatal(err)
-				}
+	return c.blocks, func(t *testing.T, m MissingHeaders) *BlockChain { return openMissingHeaders(t, c, m) }
+}
+
+func openMissingHeaders(t *testing.T, c *cupChain, m MissingHeaders) *BlockChain {
+	dir := cupScratch(t, "n")
+	node := cupOpen(t, dir, c)
+	for i, b := range c.blocks {
+		node.insert(t, b)
+		if i < m.Committed {
+			if err := node.bc.CommitToCanonical(b.Hash()); err != nil {
+				t.Fatal(err)
 			}
 		}
-		if err := node.db.Update(context.Background(), func(tx kv.RwTx) error {
-			for _, g := range m.Gaps {
-				h := c.blocks[g-1].Hash()
-				rawdb.DeleteHeaderNumber(tx, h)
-				if !m.IndexOnly {
-					if err := tx.Delete(modules.Headers, modules.HeaderKey(g, h)); err != nil {
-						return err
-					}
-				}
-				if m.NoRow {
-					if err := tx.Delete(modules.HeaderCanonical, modules.EncodeBlockNumber(g)); err != nil {
-						return err
-					}
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		node.bc.Close()
-		node.db.Close()
-		return cupOpen(t, dir, c).bc // without the caches
 	}
+	if err := node.db.Update(context.Background(), func(tx kv.RwTx) error {
+		for _, g := range m.Gaps {
+			h := c.blocks[g-1].Hash()
+			rawdb.DeleteHeaderNumber(tx, h)
+			if !m.IndexOnly {
+				if err := tx.Delete(modules.Headers, modules.HeaderKey(g, h)); err != nil {
+					return err
+				}
+			}
+			if m.NoRow {
+				if err := tx.Delete(modules.HeaderCanonical, modules.EncodeBlockNumber(g)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	node.bc.Close()
+	node.db.Close()
+	return cupOpen(t, dir, c).bc // without the caches
 }
 
 // AppliedHeadForTest is the applied marker.

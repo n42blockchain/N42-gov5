@@ -1,0 +1,108 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package internal
+
+import (
+	"testing"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/transaction"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/crypto/bls"
+	"github.com/n42blockchain/N42/internal/blspool"
+	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/modules/state"
+
+	"github.com/holiman/uint256"
+	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/params"
+)
+
+// MemberChain is a chain of n committed blocks and the block after them, with the keys
+// of its four validators.
+type MemberChain struct {
+	Blocks   []*block.Block // block i+1
+	Next     *block.Block   // carries no commit certificate
+	Identity hotstuff.H2V4ChainIdentity
+	c        *cupChain
+	b        *p1Builder
+}
+
+func NewMemberChain(t *testing.T, n int) *MemberChain {
+	c := buildCupChain(t, n)
+	m := &MemberChain{Blocks: c.blocks, c: c,
+		Identity: hotstuff.H2V4ChainIdentity{ChainID: c.cfg.ChainID.Uint64(), GenesisHash: c.genesis.Hash()}}
+	m.b = &p1Builder{t: t, cfg: c.cfg, hs: c.hs, pool: m.pool(t), sks: v1SecretKeys(t), identity: m.Identity,
+		signer: transaction.LatestSignerForChainID(c.cfg.ChainID), omitQC: map[uint64]bool{uint64(n) + 1: true}}
+	// Views are heights up to block n. Next is two views above it: child reads the
+	// parent's view from its extra.
+	last := c.blocks[n-1].Header().(*block.Header)
+	parent := block.CopyHeader(last)
+	parent.Extra[4], parent.Extra[5] = byte(n+1), byte((n+1)>>8)
+	parent.SetHash(last.Hash())
+	m.Next = m.b.child(parent, c.results[n-1], nil)
+	return m
+}
+
+func (m *MemberChain) pool(t *testing.T) *blspool.Pool {
+	cp := m.c.cfg.HotStuff.CommitteePool
+	seed, err := hexutil.Decode(cp.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := blspool.NewSimulatedPool(blspool.PoolConfig{Seed: [32]byte(seed), PoolSize: cp.PoolSize, CommitteeSize: cp.CommitteeSize, RampBlocks: cp.RampBlocks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pool
+}
+
+// Open returns the chain on disk that executed and committed the blocks and then lost
+// what miss says, and the engine of validator 0.
+func (m *MemberChain) Open(t *testing.T, miss MissingHeaders) (*BlockChain, kv.RwDB, *hotstuff.HotStuff) {
+	cfg := m.c.cfg
+	hs := hotstuff.New(cfg.HotStuff, cfg)
+	hs.SetCommitteeEvidence(m.pool(t), nil)
+	hs.SetRewardFunc(func(*params.ChainConfig, *state.IntraBlockState, *block.Header, consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
+		return nil, nil, nil
+	})
+	hs.Authorize(types.HexToAddress(cfg.HotStuff.Validators[0].Address), m.b.sks[0])
+	if err := hs.InitEngineFromConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.EnableH2V4(m.Identity); err != nil {
+		t.Fatal(err)
+	}
+	c := *m.c
+	c.hs = hs
+	bc := openMissingHeaders(t, &c, miss)
+	return bc, bc.ChainDB, hs
+}
+
+// CommitQC and PrepareQC are certificates of three validators.
+func (m *MemberChain) CommitQC(view uint64, h types.Hash) *hotstuff.QuorumCertificate {
+	return m.b.commitQC(view, h, 1, 2, 3)
+}
+
+func (m *MemberChain) PrepareQC(view uint64, h types.Hash) hotstuff.QuorumCertificate {
+	msg := hotstuff.H2V4VoteSigningMessage(m.Identity, view, h)
+	var sigs []bls.Signature
+	for _, i := range []int{1, 2, 3} {
+		sigs = append(sigs, m.b.sks[i].Sign(msg))
+	}
+	return hotstuff.QuorumCertificate{View: view, BlockHash: h,
+		AggregateSignature: bls.AggregateSignatures(sigs).Marshal(), Signers: []bool{false, true, true, true}}
+}
+
+// Propose is the proposal of Next in its view n+2, on a certificate of its parent of the
+// view before.
+func (m *MemberChain) Propose() *hotstuff.Proposal {
+	view, h := uint64(len(m.Blocks))+2, m.Next.Hash()
+	leader := view % 4
+	return &hotstuff.Proposal{View: view, BlockHash: h, Proposer: hotstuff.ValidatorIndex(leader),
+		JustifyQC: m.PrepareQC(view-1, m.Next.ParentHash()),
+		Signature: m.b.sks[leader].Sign(hotstuff.H2V4ProposalSigningMessage(m.Identity, view, h, types.Hash{})).Marshal()}
+}
