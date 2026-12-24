@@ -145,6 +145,8 @@ type committedHeadState struct {
 	unknown  unknownMarker
 	// commits: the views of the verified commits noted last.
 	commits notedCommits
+	// later: the commits against the certificates of later views (later_certificate.go).
+	later laterCertificates
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row
@@ -313,6 +315,7 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 	}
 	if e.profile1() {
 		e.settleWaitingCommits(num, hash, present)
+		e.askLater(false)
 		if e.ch.forked != (types.Hash{}) || e.ch.aboveMarker != rc {
 			return num, hash, present, headWait // the next check begins with the new one
 		}
@@ -360,6 +363,9 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 		// carried out does not close the gap above it.
 		if e.gapBelowHighest() {
 			return headWait, 0, e.ch.aboveMarker
+		}
+		if c, held := e.heldByLater(blockHash); held {
+			return headWait, 0, c
 		}
 	}
 	return v, num, hash

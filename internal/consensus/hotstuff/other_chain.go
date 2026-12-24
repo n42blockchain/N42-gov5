@@ -70,15 +70,14 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	if !e.profile1() || e.ch.chain == nil {
 		return nil
 	}
+	said := e.ch.fork.said
 	e.committedHead() // the headers that came since
+	e.askLater(false) // also while the member waits for a source
 	e.proveFork()
-	if e.foundBeside(h) || e.ch.src.noBase != "" {
-		return errCommitOtherChain
-	}
-	// The headers of h lead to the marker without an earlier commit that has no header here.
-	if c, evidence := e.passedOver(h, e.commitView(h), e.ch.waiting.list); evidence != "" {
-		e.ch.fork.said = evidence
-		e.noteForkedCommit(c.hash, 0, h, h)
+	// A fork found without comparing the two by their headers does not show which chain is the
+	// own one: neither of the two is carried out.
+	f := &e.ch.fork
+	if e.foundBeside(h) || e.ch.src.noBase != "" || f.said != said || f.said != "" && (h == f.a || h == f.b) {
 		return errCommitOtherChain
 	}
 	num, marker, present, err := e.readMarker()

@@ -46,9 +46,7 @@ type latePass struct {
 	num     uint64     // the height of at
 	stopped bool       // the header of at is not here
 	said    types.Hash // the block of the last line about that
-	// named are the CommitQCs in the headers read, by the block still below, the one of the
-	// earliest view for each. They are verified when one is used.
-	named map[types.Hash]*QuorumCertificate
+	named   namedCommits
 	// above is the highest commit when the pass began, if it was looked for too.
 	above types.Hash
 }
@@ -154,7 +152,17 @@ func (e *ConsensusEngine) lookAtLate() {
 		if !fresh {
 			return
 		}
-		*p = latePass{top: marker, at: marker, num: num, said: p.said, above: above}
+		top := marker
+		if c := e.ch.cover; !unknown && c.own == 0 {
+			// The commits are of an earlier view than the certificate that covers the marker, not
+			// than one of the marker's own. So the way begins at the block of that one.
+			n, _, here := e.boundHeader(c.later.by)
+			if !here {
+				return
+			}
+			top, num = c.later.by, n
+		}
+		*p = latePass{top: top, at: top, num: num, said: p.said, above: above}
 		for i := range w.list {
 			c := &w.list[i]
 			c.looked = c.looked || c.late || unknown
@@ -192,10 +200,10 @@ func (e *ConsensusEngine) lookAtLate() {
 			if !c.late {
 				continue
 			}
-			if view, ok := e.lateBase(p.at, n, c.view); ok {
+			if proof := e.apartAt(c.hash, 0, false, c.view, p.at, n, true, p.named); proof != "" {
 				e.ch.fork.said = fmt.Sprintf("source: a verified commit is not on the chain of the committed head\ncommit: block %s view %d, its header is not here\n"+
-					"committed head: block %s\nits headers lead down to number %d, block %s, committed in view %d, without the commit",
-					c.hash.Hex(), uint64(c.view), p.top.Hex(), n, p.at.Hex(), uint64(view))
+					"later commit, of the committed head or above it: block %s\nits headers lead down to number %d, %s",
+					c.hash.Hex(), uint64(c.view), p.top.Hex(), n, proof)
 				e.noteForkedCommit(c.hash, n, p.at, p.top)
 				return
 			}
@@ -205,45 +213,12 @@ func (e *ConsensusEngine) lookAtLate() {
 			return
 		}
 		delete(p.named, p.at)
-		p.note(e.headerCommit(p.at))
+		p.named.note(e.headerCommit(p.at))
 		p.at, p.num = parent, n-1
 	}
 	if len(open) == 0 {
 		*p = latePass{said: p.said}
 	}
-}
-
-func (p *latePass) note(qc *QuorumCertificate) {
-	if qc == nil {
-		return
-	}
-	old, ok := p.named[qc.BlockHash]
-	if ok && old.View <= qc.View || !ok && len(p.named) >= maxNamedBlocks {
-		return
-	}
-	if p.named == nil {
-		p.named = make(map[types.Hash]*QuorumCertificate)
-	}
-	p.named[qc.BlockHash] = qc
-}
-
-// lateBase reports whether the block h at height n of the marker's chain is committed with a
-// certificate of an earlier view than view, and of which: a commit of view is not below h
-// then. Genesis is, in view 0. Caller must hold e.mu.
-func (e *ConsensusEngine) lateBase(h types.Hash, n uint64, view ViewNumber) (ViewNumber, bool) {
-	if n == 0 {
-		return 0, true
-	}
-	named := e.ch.waiting.latePass.named
-	qc := named[h]
-	if qc == nil || qc.View >= view {
-		return 0, false
-	}
-	if err := e.checkCommitQCLocked(qc); err != nil {
-		delete(named, h)
-		return 0, false
-	}
-	return qc.View, true
 }
 
 // headerCommit is the certificate in the stored header of h, nil if there is none. It is not

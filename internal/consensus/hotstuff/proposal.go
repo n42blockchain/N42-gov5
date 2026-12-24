@@ -1065,6 +1065,8 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 	// conflicts with this node's committed head gets no commit vote; one
 	// whose ancestry is not resolved yet is held and re-checked.
 	if e.isMember() {
+		shown := pqc.QC.Clone()
+		e.ch.later.shown = &shown // it is compared with the known commits first
 		switch e.committedHeadVerdict(view, pqc.BlockHash, "commit") {
 		case headRefuse:
 			// The PrepareQC was verified above; it still raises the lock

@@ -55,10 +55,10 @@ func TestLockAboveACommitWithoutAHeader(t *testing.T) {
 			if !onChain {
 				r.want("the lock's chain leaves the commit out", child, headWait, 0, types.Hash{})
 				r.a.e.mu.Lock()
-				_, leftOut := r.a.e.belowTheLock()
+				holds := slices.Clone(r.a.e.ch.later.holds)
 				r.a.e.mu.Unlock()
-				if leftOut == "" {
-					t.Fatal("not said")
+				if len(holds) != 1 || holds[0].commit != k || holds[0].b != lock || holds[0].bView != 300 {
+					t.Fatalf("holds %+v", holds)
 				}
 				return
 			}

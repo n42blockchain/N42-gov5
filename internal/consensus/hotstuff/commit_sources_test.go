@@ -194,8 +194,8 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 				}
 				return
 			}
-			if tc.held != (a.e.ch.src.leftOut != "") {
-				t.Fatalf("held by %q", a.e.ch.src.leftOut)
+			if tc.held != (len(a.e.ch.later.holds) != 0) {
+				t.Fatalf("holds %+v", a.e.ch.later.holds)
 			}
 			if tc.unsigned || tc.held {
 				if len(need) != 0 {

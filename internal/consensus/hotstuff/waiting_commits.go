@@ -19,7 +19,6 @@
 package hotstuff
 
 import (
-	"fmt"
 	"math"
 	"slices"
 
@@ -264,12 +263,6 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 				e.noteForkedCommit(e.ch.aboveMarker, 0, genesis, genesis)
 			}
 		}
-		if len(w.list) > 0 && (!present && e.ch.aboveWalk.lowest <= 1 || present && e.ch.aboveWalk.next == marker) {
-			if c, evidence := e.passedOver(e.ch.aboveMarker, e.ch.aboveView, w.list); evidence != "" {
-				e.ch.fork.said = evidence
-				e.noteForkedCommit(c.hash, 0, e.ch.aboveMarker, e.ch.aboveMarker)
-			}
-		}
 	}
 	if present {
 		e.noteCover(marker)
@@ -330,57 +323,19 @@ func (e *ConsensusEngine) commitBase() (num uint64, h types.Hash, view ViewNumbe
 	return 0, h, 0, ok
 }
 
-// passedOver returns a known commit without a header that is not on the chain of top, a
-// block with a verified certificate of view whose headers lead down to the base. Members
-// locked on a commit are in every later certificate, so a commit of a view between those of
-// the base and of top is on that chain, or these are two chains. A certificate of an earlier
-// view than the commit shows nothing. Without the view of the base the member goes on
-// waiting for the header. Caller must hold e.mu.
-func (e *ConsensusEngine) passedOver(top types.Hash, view ViewNumber, open []waitingCommit) (c waitingCommit, evidence string) {
-	num, base, baseView, ok := e.commitBase()
-	if !ok || e.ch.forked != (types.Hash{}) {
-		return c, ""
-	}
-	open = slices.DeleteFunc(slices.Clone(open), func(c waitingCommit) bool {
-		if c.view <= baseView || c.view >= view {
-			return true
-		}
-		_, _, here := e.headerOrLink(c.hash)
-		return here
-	})
-	if len(open) == 0 {
-		return c, ""
-	}
-	// The base is looked for with them: only a chain that leads to it shows anything.
-	rest := e.followDown(top, append(open, waitingCommit{hash: base}), num)
-	if len(rest) == 0 || slices.ContainsFunc(rest, func(c waitingCommit) bool { return c.hash == base }) {
-		return c, ""
-	}
-	c = rest[0]
-	return c, fmt.Sprintf("source: a verified commit is not on the chain of a later certificate\ncommit: block %s view %d, its header is not here\n"+
-		"later certificate: block %s view %d\nthe headers of the later one lead to the committed head %s number %d view %d without the first one",
-		c.hash.Hex(), uint64(c.view), top.Hex(), uint64(view), base.Hex(), num, uint64(baseView))
-}
-
-// belowTheLock looks at the lock while a commit has no header here. missing is the first
-// block without a header below the lock's. leftOut: the lock is of a later view and its
-// headers lead down without the commit. The lock is mostly a certificate of the first round,
-// so the votes are held and it is said, and the halt waits for the commit's header. Caller
-// must hold e.mu.
-func (e *ConsensusEngine) belowTheLock() (missing types.Hash, leftOut string) {
+// belowTheLock is the first block without a header below the lock's while a commit has no
+// header here: that header can show whether the lock is above the commit. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) belowTheLock() types.Hash {
 	open := slices.DeleteFunc(e.openCommits(types.Hash{}, e.canonicalHeadHash()), func(c waitingCommit) bool {
 		_, _, here := e.headerOrLink(c.hash)
 		return here || c.late
 	})
 	lock := e.highestLock()
 	if len(open) == 0 || lock.View == 0 || e.heldCommit(lock.BlockHash) {
-		return types.Hash{}, ""
+		return types.Hash{}
 	}
-	if missing = e.missingLink(lock.BlockHash); missing != (types.Hash{}) {
-		return missing, ""
-	}
-	_, leftOut = e.passedOver(lock.BlockHash, lock.View, open)
-	return types.Hash{}, leftOut
+	return e.missingLink(lock.BlockHash)
 }
 
 // heldByLower returns a waiting commit that a vote for h waits for: its header is not here

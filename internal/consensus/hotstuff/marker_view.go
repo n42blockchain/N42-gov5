@@ -18,6 +18,7 @@
 package hotstuff
 
 import (
+	"slices"
 	"time"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -29,13 +30,21 @@ import (
 type markerCover struct {
 	marker types.Hash
 	own    ViewNumber // the lowest one of a certificate of its block
-	later  ViewNumber // the highest one of a later block on it, never taken for a certificate of its own
+	later  coverView
+}
+
+// coverView is the highest certificate of a later block on the marker: its block and view. It
+// stands in for the marker's own view where commits without a place are sorted, and is never
+// a certificate of the marker.
+type coverView struct {
+	by   types.Hash
+	view ViewNumber
 }
 
 // snapshotCommit is the certificate that a member joined with. on are the blocks it covers:
 // its own block and those below it down to the block of the join.
 type snapshotCommit struct {
-	view ViewNumber
+	cert coverView
 	on   map[types.Hash]struct{}
 }
 
@@ -52,25 +61,19 @@ func (e *ConsensusEngine) coverOf(marker types.Hash) *markerCover {
 	if c.marker != marker {
 		*c = markerCover{marker: marker}
 		if _, ok := e.ch.snapshot.on[marker]; ok {
-			c.later = e.ch.snapshot.view
+			c.later = e.ch.snapshot.cert
 		}
 	}
-	take := func(h types.Hash, view ViewNumber) {
-		if h == marker && view != 0 && (c.own == 0 || view < c.own) {
-			c.own = view
-		}
+	if v := e.ownViews(marker).low; v != 0 && (c.own == 0 || v < c.own) {
+		c.own = v
 	}
-	take(marker, e.ch.commits.views[marker].low)
-	take(e.persistedCommitted.BlockHash, e.persistedCommitted.View)
-	last := e.roundState.LastCommittedQC()
-	take(last.BlockHash, last.View)
 	return c
 }
 
 // markerCommitView is the view the marker counts with, 0 if it is not known. The own
 // certificate comes first: a commit of a view between that and a later certificate is above
 // the marker, and the headers of the later one show whether it is on that chain
-// (passedOver). Caller must hold e.mu.
+// (later_certificate.go). Caller must hold e.mu.
 func (e *ConsensusEngine) markerCommitView() ViewNumber {
 	if e.ch.chain == nil {
 		return 0
@@ -83,15 +86,16 @@ func (e *ConsensusEngine) markerCommitView() ViewNumber {
 	if c.own != 0 {
 		return c.own
 	}
-	return c.later
+	return c.later.view
 }
 
 // noteCover takes the highest commit for the marker when its headers were followed down to
 // it. Caller must hold e.mu.
 func (e *ConsensusEngine) noteCover(marker types.Hash) {
 	if k := e.ch.src.known; k.hash == e.ch.aboveMarker && e.ch.aboveWalk.next == marker {
-		c := e.coverOf(marker)
-		c.later = max(c.later, k.view)
+		if c := e.coverOf(marker); k.view > c.later.view {
+			c.later = coverView{k.hash, k.view}
+		}
 	}
 }
 
@@ -185,7 +189,7 @@ func (e *ConsensusEngine) takeSnapshotCommit(qc *QuorumCertificate, headers []*b
 	for _, l := range links {
 		on[l.parent] = struct{}{}
 	}
-	e.ch.snapshot, e.ch.cover = snapshotCommit{view: qc.View, on: on}, markerCover{}
+	e.ch.snapshot, e.ch.cover = snapshotCommit{cert: coverView{qc.BlockHash, qc.View}, on: on}, markerCover{}
 	n, _, placed := e.ch.chain.HeaderInfo(qc.BlockHash)
 	if top, linked := links[qc.BlockHash]; !placed && linked {
 		n, placed = top.num, true
@@ -243,7 +247,8 @@ func (n *notedCommits) widens(h types.Hash, view ViewNumber) bool {
 	return !ok || view < v.low || view > v.high
 }
 
-func (n *notedCommits) note(h types.Hash, view ViewNumber) {
+// note keeps view for h. Past the bound the oldest block goes that held does not name.
+func (n *notedCommits) note(h types.Hash, view ViewNumber, held func(types.Hash) bool) {
 	if !n.widens(h, view) {
 		return
 	}
@@ -254,8 +259,9 @@ func (n *notedCommits) note(h types.Hash, view ViewNumber) {
 			n.views = make(map[types.Hash]commitViews)
 		}
 		if len(n.order) >= maxNotedCommits {
-			delete(n.views, n.order[0])
-			n.order = n.order[1:]
+			i := max(0, slices.IndexFunc(n.order, func(o types.Hash) bool { return !held(o) }))
+			delete(n.views, n.order[i])
+			n.order = slices.Delete(n.order, i, i+1)
 		}
 		n.order = append(n.order, h)
 		v = commitViews{view, view}

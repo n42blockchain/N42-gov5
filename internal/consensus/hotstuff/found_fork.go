@@ -202,34 +202,18 @@ func (e *ConsensusEngine) proveFork() {
 	e.leaveOtherChain()
 }
 
-// commitBesideLock reports whether the verified commit of view for c and the lock, of
-// that view or a later one, halt the member: 2f+1 members were locked on c, and
-// any later certificate needs one of them. That holds for a lock whose signatures were
-// checked here, a restored one is checked now, and for headers that show the two chains.
-// Two certificates of one view for two blocks need no header, whatever their kinds. A lock
-// of a later view halts only if it is a CommitQC; one of the first round is named in
-// leftOut and the votes are held. If it is proof, the halt is written. Caller must hold e.mu.
+// commitBesideLock reports whether the verified commit of view for c and the lock, of the same
+// view for another block, halt the member: more than f members signed twice, whatever the
+// kinds of the two. That holds for a lock whose signatures were checked here, a restored one is
+// checked now, and needs no header. If so, the halt is written. Caller must hold e.mu.
 func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *QuorumCertificate) bool {
 	vs, exact := e.exactSetForViewLocked(lock.View)
-	if !exact || lock.View < view || e.verifyQCAnyDomainWithSet(lock, vs) != nil {
+	if !exact || lock.View != view || e.verifyQCAnyDomainWithSet(lock, vs) != nil {
 		return false
 	}
-	what := "two certificates of one view"
-	if lock.View != view {
-		t := e.compareByHeaders(c, lock.BlockHash)
-		if !t.beside() {
-			return false
-		}
-		what = t.String()
-		if !e.verifiedCommitQC(lock) {
-			e.ch.src.leftOut = fmt.Sprintf("commit: block %s view %d\nlater certificate: block %s view %d\n%s",
-				c.Hex(), uint64(view), lock.BlockHash.Hex(), uint64(lock.View), what)
-			return false
-		}
-	}
 	if e.ch.fork.halt != nil {
-		e.ch.fork.halt(fmt.Sprintf("source: commit against the lock\ncommit: block %s view %d\nlock: block %s view %d\n%s",
-			c.Hex(), uint64(view), lock.BlockHash.Hex(), uint64(lock.View), what))
+		e.ch.fork.halt(fmt.Sprintf("source: commit against the lock\ncommit: block %s view %d\nlock: block %s view %d\ntwo certificates of one view",
+			c.Hex(), uint64(view), lock.BlockHash.Hex(), uint64(lock.View)))
 	}
 	return true
 }
