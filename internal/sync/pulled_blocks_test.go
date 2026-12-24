@@ -11,51 +11,56 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 )
 
-var errPulledTest = errors.New("beside a commit")
-
-// takingNotifier refuses the block at height at.
-type takingNotifier struct {
+// rangeNotifier keeps the certified range it was told.
+type rangeNotifier struct {
 	*pipeTestNotifier
-	at     uint64
-	halted bool
-	taken  []uint64
-	top    types.Hash
+	told []types.Hash
 }
 
-func (n *takingNotifier) TakePulledBlock(h block.IHeader, top types.Hash) (bool, error) {
-	num := h.Number64().Uint64()
-	if n.top = top; num == n.at {
-		return n.halted, errPulledTest
-	}
-	n.taken = append(n.taken, num)
-	return false, nil
-}
+func (n *rangeNotifier) NoteCertifiedRange(hashes []types.Hash) { n.told = hashes }
 
-// Each block of a pulled range is asked about before it is executed. After a refusal
-// neither that block nor a later one is executed, and a halt ends the whole catch-up.
+// The blocks of an anchored range are announced before the first one is imported. After the
+// chain's gate refused one neither that block nor a later one is executed, it is not kept as
+// a bad block, and a halt ends the whole catch-up.
 func TestPulledBlocksAreAskedAbout(t *testing.T) {
 	for _, road := range []struct {
 		name                string
 		pipelined, anchored bool
 	}{{"one by one", false, true}, {"one by one, no anchor", false, false}, {"pipelined", true, true}} {
-		for _, halted := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, halted %v", road.name, halted), func(t *testing.T) {
-				n := &takingNotifier{pipeTestNotifier: &pipeTestNotifier{}, at: 5, halted: halted}
-				chain := &pipeTestChain{enabled: road.pipelined, n: n.pipeTestNotifier, fallbackAt: -1}
+		for _, refusal := range []error{consensus.ErrMemberHalted, consensus.ErrBesideCommit} {
+			t.Run(fmt.Sprintf("%s, %v", road.name, refusal), func(t *testing.T) {
+				n := &rangeNotifier{pipeTestNotifier: &pipeTestNotifier{}}
+				var asked []uint64
+				blocks := pipeTestBlocks(8)
+				gate := func(h block.IHeader) error {
+					if told := len(n.told); told != map[bool]int{true: 8, false: 0}[road.anchored] {
+						t.Fatalf("%d blocks announced", told)
+					}
+					num := h.Number64().Uint64()
+					if num == 5 {
+						return fmt.Errorf("block 5: %w", refusal)
+					}
+					asked = append(asked, num)
+					return nil
+				}
+				chain := &pipeTestChain{enabled: road.pipelined, n: n.pipeTestNotifier, fallbackAt: -1, gate: gate}
 				s := newPipeTestService(t, chain, n.pipeTestNotifier)
 				s.cfg.blockImportNotifier = n
-				blocks := pipeTestBlocks(8)
 				_, total, err := s.insertCatchUpBlocksMode(context.Background(), blocks, false, road.anchored)
-				if !errors.Is(err, errPulledTest) || total != 4 || len(n.taken) != 4 {
-					t.Fatalf("imported %d, asked about %v, %v", total, n.taken, err)
+				if !errors.Is(err, refusal) || total != 4 || len(asked) != 4 {
+					t.Fatalf("imported %d, asked about %v, %v", total, asked, err)
 				}
-				if s.commitsRefused != halted {
+				if halted := refusal == consensus.ErrMemberHalted; s.commitsRefused != halted {
 					t.Fatalf("the catch-up ends: %v, want %v", s.commitsRefused, halted)
 				}
-				if last := blocks[7].Hash(); (n.top == last) != road.anchored || !road.anchored && n.top != (types.Hash{}) {
-					t.Fatalf("the certified block is %x", n.top)
+				if s.hasBadBlock(blocks[4].Hash()) {
+					t.Fatal("the refused block is kept as a bad one")
+				}
+				if road.anchored && n.told[7] != blocks[7].Hash() {
+					t.Fatalf("the last one announced is %x", n.told[7])
 				}
 				requireNotices(t, n.pipeTestNotifier, blocks[:4])
 			})

@@ -2264,6 +2264,7 @@ func (n *Node) Start() error {
 		// member may build at once.
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
+			realBC.SetExecuteGate(svc.MayExecuteBlock)
 		}
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip

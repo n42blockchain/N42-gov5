@@ -107,6 +107,9 @@ func (bc *BlockChain) WriteBlockWithState(blk block.IBlock, receipts []*block.Re
 	if !ok {
 		return errors.New("WriteBlockWithState: ibs must be *state.IntraBlockState")
 	}
+	if err := bc.mayExecute(blk); err != nil {
+		return err
+	}
 	_, err := bc.writeBlockWithState(blk, receipts, stateDB, nopay, nil)
 	if err != nil && bc.qmdbEnabled {
 		// The leader path replays the sealed dirty set onto the LIVE tree

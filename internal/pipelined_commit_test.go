@@ -36,7 +36,7 @@ func TestCommitsBesideAPipelinedInsert(t *testing.T) {
 				}
 			}
 		}()
-		_, err := n.bc.InsertChainCatchUpPipelined(seg, false, nil, func(i int) { durable <- i })
+		_, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) { durable <- i })
 		close(durable)
 		<-done
 		if err != nil {

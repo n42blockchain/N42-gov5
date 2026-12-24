@@ -154,7 +154,7 @@ type wrongBodyPipeChain struct {
 	at uint64
 }
 
-func (c *wrongBodyPipeChain) InsertChainCatchUpPipelined(chain []block.IBlock, _ bool, _ func(int) error, onDurable func(int)) (int, error) {
+func (c *wrongBodyPipeChain) InsertChainCatchUpPipelined(chain []block.IBlock, _ bool, onDurable func(int)) (int, error) {
 	for i, b := range chain {
 		if b.Number64().Uint64() == c.at {
 			return i, internal.ErrWrongBody

@@ -1,7 +1,8 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// The blocks of a pulled range, each compared just before it is executed, profile 1 only.
+// Each block compared just before it is executed, whatever road it came by, profile 1 only.
+// The chain's execute gate asks (internal/execute_gate.go).
 //
 // The committed head follows a pull at its next commit, so the commit's own comparison
 // comes after the blocks were executed. Here a block is compared before that with the
@@ -11,31 +12,31 @@
 // blocks below that height go on, since the commit may be on their chain. So blocks of
 // another chain can have been executed below it: the halt names the lowest and the highest.
 //
-// The pull waits for the engine mutex with the chain lock held. Nothing that holds the
+// A pulled range whose last block is at or below a certified one is announced first: for its
+// blocks a difference is two commits on two chains, and the member halts. A block that came
+// otherwise is the word of a peer, or a block of a view that ended, and is refused only. A
+// halted member executes nothing.
+//
+// The import waits for the engine mutex with the chain lock held. Nothing that holds the
 // engine mutex waits for the chain lock.
 
 package hotstuff
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/log"
 )
 
-var (
-	errPullHalted = errors.New("hotstuff: this member is halted, no pulled block is executed")
-	errPullBeside = errors.New("hotstuff: the pulled chain is not shown to be the one of a known commit")
-)
-
-// maxPulledHashes is how many of the last pulled blocks are kept by hash. The older ones
+// maxPulledHashes is how many of the last blocks are kept by hash. The older ones
 // are stored.
 const maxPulledHashes = 1024
 
-// pulledBlocks are blocks that a pull may execute, each the child of the one before, and
+// pulledBlocks are the last blocks let through, each the child of the one before, and
 // what is known of the chain they are compared with. Guarded by the engine mutex.
 type pulledBlocks struct {
 	from, to uint64
@@ -45,9 +46,13 @@ type pulledBlocks struct {
 	chain  map[uint64]types.Hash // its chain, as far down as its headers are here
 	next   types.Hash            // the block to go on at, below chain
 	nextAt uint64
+
+	certified map[types.Hash]struct{} // the blocks of the range announced last
+	top       types.Hash              // its last one
+	said      [2]types.Hash           // the commit and the block named in the last line
 }
 
-func (p *pulledBlocks) top() (h types.Hash) {
+func (p *pulledBlocks) highest() (h types.Hash) {
 	if n := len(p.last); n > 0 {
 		h = p.last[n-1]
 	}
@@ -63,7 +68,10 @@ func (p *pulledBlocks) at(n uint64) (types.Hash, bool) {
 }
 
 func (p *pulledBlocks) add(h, parent types.Hash, num uint64) {
-	if len(p.last) == 0 || p.top() != parent {
+	if len(p.last) > 0 && p.last[len(p.last)-1] == h {
+		return // asked about twice
+	}
+	if len(p.last) == 0 || p.highest() != parent {
 		p.from, p.last = num, nil
 	}
 	if len(p.last) >= 2*maxPulledHashes {
@@ -72,13 +80,13 @@ func (p *pulledBlocks) add(h, parent types.Hash, num uint64) {
 	p.last, p.to = append(p.last, h), num
 }
 
-// String is the line of a halt about them, empty before the first pull.
+// String is the line of a halt about them, empty before the first one.
 func (p *pulledBlocks) String() string {
 	if len(p.last) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("\nexecuted in the last pull: number %d to %d, last block %s; they may not belong to the chain of this member",
-		p.from, p.to, p.top().Hex())
+	return fmt.Sprintf("\nlet through for execution one after the other: number %d to %d, last block %s; they may not belong to the chain of this member",
+		p.from, p.to, p.highest().Hex())
 }
 
 // commitAt is the block at height n of the chain of the commit c, which is at height num.
@@ -104,7 +112,7 @@ func (e *ConsensusEngine) commitAt(c types.Hash, num, n uint64) (types.Hash, boo
 // Caller must hold e.mu.
 func (e *ConsensusEngine) pulledAt(parent types.Hash, num, n uint64) (types.Hash, bool) {
 	h, at := parent, num-1
-	if p := &e.ch.pulled; len(p.last) > 0 && p.top() == parent {
+	if p := &e.ch.pulled; len(p.last) > 0 && p.highest() == parent {
 		if got, ok := p.at(n); ok {
 			return got, true
 		}
@@ -120,10 +128,8 @@ func (e *ConsensusEngine) pulledAt(parent types.Hash, num, n uint64) (types.Hash
 	return h, at == n
 }
 
-// takePulled reports, with a nil error, that the block may be executed. top is a block of
-// the pulled chain at or below one that a verified CommitQC names, zero if none is known:
-// with it a difference is two commits on two chains, and the member halts.
-func (e *ConsensusEngine) takePulled(hdr *block.Header, top types.Hash) error {
+// takePulled reports, with a nil error, that the block may be executed.
+func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 	if hdr.Number == nil || !hdr.Number.IsUint64() || hdr.Number.IsZero() {
 		return nil // refused by the import
 	}
@@ -136,6 +142,10 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header, top types.Hash) error {
 	markerNum, marker, _, err := e.readMarker()
 	if err != nil {
 		return err
+	}
+	var top types.Hash // at or below a block that a verified CommitQC names
+	if _, ok := e.ch.pulled.certified[h]; ok {
+		top = e.ch.pulled.top
 	}
 	var known waitingCommit
 	for _, c := range e.openCommits(types.Hash{}, marker) {
@@ -153,10 +163,10 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header, top types.Hash) error {
 		}
 		switch {
 		case !ok:
-			return fmt.Errorf("%w: the header at %d below the pulled block %d is missing", errPullBeside, at, num)
+			return fmt.Errorf("%w: the header at %d below the block %d is missing", consensus.ErrBesideCommit, at, num)
 		case shown && got != want:
 			e.pulledBeside(known, at, got, top)
-			return fmt.Errorf("%w: commit %s at %d, pulled block %s at %d", errPullBeside, known.hash.Hex(), known.num, got.Hex(), at)
+			return fmt.Errorf("%w: commit %s at %d, block %s at %d", consensus.ErrBesideCommit, known.hash.Hex(), known.num, got.Hex(), at)
 		}
 	}
 	e.ch.pulled.add(h, hdr.ParentHash, num)
@@ -170,30 +180,51 @@ func (e *ConsensusEngine) pulledBeside(c waitingCommit, at uint64, got, top type
 	if e.ch.forked != (types.Hash{}) {
 		return
 	}
-	log.Error("hotstuff: a pulled chain is beside a known commit, the pull ends",
-		"committedBlock", c.hash, "committedNumber", c.num, "number", at, "pulledBlock", got, "certified", top != types.Hash{},
-		"executedFrom", e.ch.pulled.from, "executedTo", e.ch.pulled.to)
-	if top == (types.Hash{}) {
-		return // the word of a peer
+	if p := &e.ch.pulled; top == (types.Hash{}) {
+		if pair := [2]types.Hash{c.hash, got}; p.said != pair {
+			p.said = pair
+			log.Warn("hotstuff: a block's chain is beside a known commit, it is not executed",
+				"committedBlock", c.hash, "committedNumber", c.num, "number", at, "block", got)
+		}
+		return
 	}
+	log.Error("hotstuff: a pulled chain is beside a known commit, the pull ends",
+		"committedBlock", c.hash, "committedNumber", c.num, "number", at, "pulledBlock", got,
+		"executedFrom", e.ch.pulled.from, "executedTo", e.ch.pulled.to)
 	e.ch.fork.said = fmt.Sprintf("source: a pulled chain beside a known commit\ncommit: block %s view %d number %d\n"+
 		"pulled chain: block %s at number %d, on the way to block %s, which a verified CommitQC names or stands on",
 		c.hash.Hex(), uint64(c.view), c.num, got.Hex(), at, top.Hex())
 	e.noteForkedCommit(c.hash, at, got, top)
 }
 
-// TakePulledBlock implements sync.PulledBlockTaker.
-func (s *Service) TakePulledBlock(header block.IHeader, top types.Hash) (halted bool, err error) {
+// NoteCertifiedRange implements sync.CertifiedRangeTaker.
+func (s *Service) NoteCertifiedRange(hashes []types.Hash) {
+	ce := s.consensusEngine()
+	if ce == nil || len(hashes) == 0 || !ce.isProfile1() {
+		return
+	}
+	certified := make(map[types.Hash]struct{}, len(hashes))
+	for _, h := range hashes {
+		certified[h] = struct{}{}
+	}
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	ce.ch.pulled.certified, ce.ch.pulled.top = certified, hashes[len(hashes)-1]
+}
+
+// MayExecuteBlock is the chain's execute gate: nil lets the block through.
+func (s *Service) MayExecuteBlock(header block.IHeader) error {
 	hdr, ok := header.(*block.Header)
 	ce := s.consensusEngine()
 	if !ok || hdr == nil || ce == nil || !ce.isProfile1() {
-		return false, nil
+		return nil
 	}
+	var err error
 	if !s.safetyHalted.Load() {
-		err = ce.takePulled(hdr, top)
+		err = ce.takePulled(hdr)
 	}
 	if s.safetyHalted.Load() { // also since the block was compared
-		return true, errPullHalted
+		return consensus.ErrMemberHalted
 	}
-	return false, err
+	return err
 }

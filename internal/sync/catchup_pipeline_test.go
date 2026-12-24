@@ -33,11 +33,19 @@ type pipeTestChain struct {
 	serial     []uint64
 	callsMu    gosync.Mutex
 	authorized []bool
+	gate       func(block.IHeader) error // the execute gate of the chain
+}
+
+func (c *pipeTestChain) mayExecute(b block.IBlock) error {
+	if c.gate == nil {
+		return nil
+	}
+	return c.gate(b.Header())
 }
 
 func (c *pipeTestChain) CatchUpPipelineEnabled() bool { return c.enabled }
 
-func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, before func(int) error, onDurable func(int)) (int, error) {
+func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(int)) (int, error) {
 	c.callsMu.Lock()
 	nums := make([]uint64, len(chain))
 	for i, b := range chain {
@@ -53,7 +61,7 @@ func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, author
 		if fb >= 0 && i == fb {
 			return i, internal.ErrCatchUpPipeFallback
 		}
-		if err := before(i); err != nil {
+		if err := c.mayExecute(chain[i]); err != nil {
 			return i, err
 		}
 		onDurable(i)
@@ -62,7 +70,10 @@ func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, author
 }
 
 func (c *pipeTestChain) InsertChain(chain []block.IBlock) (int, error) {
-	for _, b := range chain {
+	for i, b := range chain {
+		if err := c.mayExecute(b); err != nil {
+			return i, err
+		}
 		c.serial = append(c.serial, b.Number64().Uint64())
 	}
 	return len(chain), nil
@@ -265,7 +276,7 @@ type pipeFailChain struct {
 	failAt int
 }
 
-func (c *pipeFailChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, _ func(int) error, onDurable func(int)) (int, error) {
+func (c *pipeFailChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(int)) (int, error) {
 	for i := range chain {
 		if i == c.failAt {
 			return i, errPipeTestWrite

@@ -89,13 +89,12 @@ type CommittedBlockHolder interface {
 	HoldCommittedBlock(header block.IHeader) (hold, follow bool)
 }
 
-// PulledBlockTaker is implemented by a notifier that compares each block of a pulled range
-// with the commits it knows, just before the block is executed. The block is not executed
-// on an error, and halted ends the whole pull. top is a block of the range at or below one
-// that a verified commit certificate names, zero if none is known. It is called with the
-// chain lock held or not.
-type PulledBlockTaker interface {
-	TakePulledBlock(header block.IHeader, top types.Hash) (halted bool, err error)
+// CertifiedRangeTaker is implemented by a notifier that is told the blocks of a range, by
+// rising height, whose last one is at or below a block that a verified commit certificate
+// names. It is told before any of them is imported. The chain's execute gate compares each
+// block with the commits known; for these a difference is two commits on two chains.
+type CertifiedRangeTaker interface {
+	NoteCertifiedRange(hashes []types.Hash)
 }
 
 // DeferredBlockChecker is implemented by the chain under deferred

@@ -291,7 +291,7 @@ func cupPipe(t *testing.T, n *p1Node, c *cupChain, from, to, chunk int, notices 
 				}
 			}
 		}()
-		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, nil, func(i int) {
+		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
 			g := start + i
 			var applied uint64
 			_ = n.db.View(context.Background(), func(tx kv.Tx) error {
@@ -602,7 +602,7 @@ func cupExecFailure(t *testing.T, c *cupChain, bad *block.Block, goodIdx, k int)
 	}
 	chain = append(chain, bad)
 	var notified []int
-	done, err := n.bc.InsertChainCatchUpPipelined(chain, false, nil, func(i int) { notified = append(notified, i) })
+	done, err := n.bc.InsertChainCatchUpPipelined(chain, false, func(i int) { notified = append(notified, i) })
 	if !errors.Is(err, ErrCatchUpPipeFallback) || done != goodIdx+1 {
 		t.Fatalf("pipelined call returned %d, %v; want %d and a hand-over to the serial path", done, err, goodIdx+1)
 	}
@@ -710,7 +710,7 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 			seg = append(seg, b)
 		}
 		s0 := start
-		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, nil, func(i int) {
+		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
 			g := s0 + i
 			if g > 0 {
 				_ = n.bc.CommitToCanonical(c.blocks[g-1].Hash())
@@ -1070,7 +1070,7 @@ func TestCatchUpPipelineBatchInvisibleUntilCommit(t *testing.T) {
 	for _, b := range c.blocks {
 		seg = append(seg, b)
 	}
-	done, err := n.bc.InsertChainCatchUpPipelined(seg, false, nil, func(i int) {
+	done, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
 		var applied uint64
 		_ = n.db.View(context.Background(), func(tx kv.Tx) error {
 			applied, _, _, _ = rawdb.ReadQMDBApplied(tx)

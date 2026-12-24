@@ -98,6 +98,7 @@ func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) 
 	m.svc.SetBlockProducer(chainCommitter{bc})
 	m.svc.SetCommitQCSource(s.RequestTipCommitQCs, s.CatchUpToCommitted, fetchForCommittedHead(s))
 	bc.SetUnwoundHook(m.svc.NotifyBlocksUnwound)
+	bc.SetExecuteGate(m.svc.MayExecuteBlock)
 	m.svc.SetBlockFetcher(s)
 	m.e = hs.Engine()
 	if err := m.svc.Start(); err != nil {

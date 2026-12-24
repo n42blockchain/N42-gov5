@@ -12,6 +12,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
@@ -45,17 +46,23 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 						pulled, parent = append(pulled, h), h.Hash()
 					}
 				}
-				var top types.Hash
 				if tc.certified {
-					top = pulled[3].Hash()
+					var hashes []types.Hash
+					for _, h := range pulled {
+						hashes = append(hashes, h.Hash())
+					}
+					m.s.NoteCertifiedRange(hashes)
 				}
 				executed := 0
 				for _, h := range pulled {
-					halted, err := m.s.TakePulledBlock(h, top)
-					if halted != (err != nil && tc.certified) {
-						t.Fatalf("block %d: halted %v, %v", h.Number.Uint64(), halted, err)
-					}
-					if err != nil {
+					if err := m.s.MayExecuteBlock(h); err != nil {
+						want := consensus.ErrBesideCommit
+						if tc.certified {
+							want = consensus.ErrMemberHalted
+						}
+						if !errors.Is(err, want) {
+							t.Fatalf("block %d: %v, want %v", h.Number.Uint64(), err, want)
+						}
 						break
 					}
 					m.store(h)
@@ -78,8 +85,10 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 				if body := m.haltFile(); !strings.Contains(body, m.chain[7].Hash().Hex()) || !strings.Contains(body, "number 5 to 5") {
 					t.Fatalf("halt file %q", body)
 				}
-				if halted, err := m.s.TakePulledBlock(pulled[1], types.Hash{}); !halted || !errors.Is(err, errPullHalted) {
-					t.Fatalf("after the halt: %v, %v", halted, err)
+				for _, h := range []*block.Header{pulled[1], m.chain[8]} { // nothing at all any more
+					if err := m.s.MayExecuteBlock(h); !errors.Is(err, consensus.ErrMemberHalted) {
+						t.Fatalf("after the halt: %v", err)
+					}
 				}
 				for _, file := range []bool{true, false} {
 					m.stop(false)
@@ -113,8 +122,8 @@ func TestPulledBlocksWithoutAKnownCommit(t *testing.T) {
 	m.start()
 	defer m.stop(false)
 	for _, h := range []*block.Header{m.chain[5], m.chain[6], m.k, {}} {
-		if halted, err := m.s.TakePulledBlock(h, types.Hash{}); halted || err != nil {
-			t.Fatalf("%v, %v", halted, err)
+		if err := m.s.MayExecuteBlock(h); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

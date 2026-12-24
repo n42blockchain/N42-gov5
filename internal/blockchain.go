@@ -2551,6 +2551,9 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		// sibling branch so the parent's state is restored, then process this
 		// block on the normal path.
 		if authorizedSwitch {
+			if gerr := bc.mayExecute(blk); gerr != nil {
+				return it.index, gerr // before anything is reverted for it
+			}
 			if bn, nerr := requireBlockNumber(blk, "block number unavailable"); nerr == nil {
 				if uerr := bc.unwindForReimport(bn.Uint64(), blk.ParentHash(), true); uerr == nil {
 					log.Info("authorized sibling switch: applied branch unwound for pruned-ancestor import",
@@ -2664,6 +2667,10 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 			}
 			stats.queued++
 			continue
+		}
+
+		if gerr := bc.mayExecute(blk); gerr != nil {
+			return it.index, gerr
 		}
 
 		// ZK fast path: if the block has a valid ZK proof and ZK verification

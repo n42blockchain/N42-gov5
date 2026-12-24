@@ -61,56 +61,37 @@ func (s *Service) insertCatchUpBlocksAnchored(ctx context.Context, blocks []bloc
 
 func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IBlock, authorized, anchored bool) ([]block.IBlock, int, error) {
 	commits, n, err := s.newRangeCommits(anchored), 0, error(nil)
-	take := s.newPulledBlocks(blocks, anchored)
+	s.noteCertifiedRange(blocks, anchored)
 	if commits.below(blocks); commits.failed() == nil {
-		blocks, n, err = s.insertCatchUpBlocksThen(ctx, blocks, authorized, anchored, commits, take)
+		blocks, n, err = s.insertCatchUpBlocksThen(ctx, blocks, authorized, anchored, commits)
 		commits.commit() // the last ones, also of an insert that failed
 	}
 	if cerr := commits.failed(); cerr != nil {
 		s.commitsRefused = true
 		return blocks, n, cerr
 	}
-	if take.ended() {
+	if errors.Is(err, consensus.ErrMemberHalted) {
 		s.commitsRefused = true
 	}
 	return blocks, n, err
 }
 
-// pulledBlocks asks the consensus service about each block of a range before the block is
-// executed. It is nil, and allows every block, without a service that wants to be asked.
-type pulledBlocks struct {
-	to     PulledBlockTaker
-	top    types.Hash
-	halted bool
-}
-
-// newPulledBlocks: every block of an anchored range is at or below a certified one.
-func (s *Service) newPulledBlocks(blocks []block.IBlock, anchored bool) *pulledBlocks {
-	to, ok := s.cfg.blockImportNotifier.(PulledBlockTaker)
-	if !ok || len(blocks) == 0 {
-		return nil
+// noteCertifiedRange tells the consensus service that every block of an anchored range is at
+// or below a certified one.
+func (s *Service) noteCertifiedRange(blocks []block.IBlock, anchored bool) {
+	to, ok := s.cfg.blockImportNotifier.(CertifiedRangeTaker)
+	if !ok || !anchored || len(blocks) == 0 {
+		return
 	}
-	p := &pulledBlocks{to: to}
-	if anchored {
-		p.top = blocks[len(blocks)-1].Hash()
+	hashes := make([]types.Hash, len(blocks))
+	for i, b := range blocks {
+		hashes[i] = b.Hash()
 	}
-	return p
+	to.NoteCertifiedRange(hashes)
 }
-
-func (p *pulledBlocks) block(b block.IBlock) error {
-	if p == nil {
-		return nil
-	}
-	halted, err := p.to.TakePulledBlock(b.Header(), p.top)
-	p.halted = p.halted || halted
-	return err
-}
-
-// ended reports whether the member is halted, which ends the catch-up.
-func (p *pulledBlocks) ended() bool { return p != nil && p.halted }
 
 // insertCatchUpBlocksThen inserts blocks and tells commits of each one executed.
-func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IBlock, authorized, anchored bool, commits *rangeCommits, take *pulledBlocks) ([]block.IBlock, int, error) {
+func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IBlock, authorized, anchored bool, commits *rangeCommits) ([]block.IBlock, int, error) {
 	blocks = s.filterBadBlocks(ctx, blocks)
 	if len(blocks) == 0 {
 		return blocks, 0, nil
@@ -135,7 +116,7 @@ func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IB
 	total, start := 0, 0
 	if anchored {
 		if pc, ok := s.cfg.chain.(catchUpPipeliner); ok && pc.CatchUpPipelineEnabled() {
-			n, err := s.insertCatchUpPipelined(pc, blocks, authorized, commits, take)
+			n, err := s.insertCatchUpPipelined(pc, blocks, authorized, commits)
 			total, start = n, n
 			if err != nil && !errors.Is(err, internal.ErrCatchUpPipeFallback) {
 				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
@@ -154,9 +135,6 @@ func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IB
 			err      error
 		)
 		one := blocks[i : i+1]
-		if err := take.block(blocks[i]); err != nil {
-			return blocks, total, err
-		}
 		if authorized {
 			imported, err = s.insertCatchUpAuthorized(one)
 		} else {

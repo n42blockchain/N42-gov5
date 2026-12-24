@@ -315,14 +315,14 @@ func (p *catchUpPipe) lastUnwritten() *pipeJob {
 // InsertChainCatchUpPipelined imports a contiguous range of anchor-gated
 // catch-up blocks with each write overlapping the next blocks' execution
 // (one block per transaction, or --sync.catchup-pipeline-batch blocks).
-// before(i), if set, is called just before block i is executed, with bc.lock held: on an
-// error neither block i nor a later one is, and those executed before it are written.
+// When the execute gate refuses a block, neither it nor a later one is executed, and those
+// executed before it are written.
 // onDurable(i) is called, in order, once block i is durable; it runs on the
 // importing goroutine with bc.lock held and must not block on the chain
 // (the sync layer queues the engine notice). It returns how many blocks are
 // durable. ErrCatchUpPipeFallback means the caller continues serially at that
 // index; any other error is the serial path's (or a failed write's).
-func (bc *BlockChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, before func(i int) error, onDurable func(i int)) (int, error) {
+func (bc *BlockChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(i int)) (int, error) {
 	if len(chain) == 0 {
 		return 0, nil
 	}
@@ -343,16 +343,7 @@ func (bc *BlockChain) InsertChainCatchUpPipelined(chain []block.IBlock, authoriz
 	p := &catchUpPipe{bc: bc, onDurable: onDurable, k: bc.catchUpPipeBatchSize(),
 		unwritten: make(map[types.Hash]*pipeJob)}
 	for i := range chain {
-		var (
-			fallback bool
-			err      error
-		)
-		if before != nil {
-			err = before(i)
-		}
-		if err == nil {
-			fallback, err = p.importOne(i, chain[i], authorized)
-		}
+		fallback, err := p.importOne(i, chain[i], authorized)
 		if err != nil || fallback {
 			if derr := p.drain(); derr != nil {
 				return p.durable, derr
@@ -600,6 +591,9 @@ func (p *catchUpPipe) importOne(i int, iblk block.IBlock, authorized bool) (fall
 	}
 	if bc.HasAppliedBlock(hash, n) {
 		return true, nil
+	}
+	if err := bc.mayExecute(blk); err != nil {
+		return false, err
 	}
 
 	// Alignment: nothing unwritten -> the serial path's checks; otherwise

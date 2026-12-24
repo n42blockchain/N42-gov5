@@ -66,6 +66,14 @@ var (
 	// transient condition clears. Wrap internal errors with this before they reach
 	// the bad-block gate so they are never cached as bad.
 	ErrInternal = errors.New("internal block import error")
+
+	// ErrMemberHalted: this member found two chains and is halted, it executes no
+	// block any more.
+	ErrMemberHalted = errors.New("this member is halted, no block is executed")
+
+	// ErrBesideCommit: the block is not executed, as its chain is not shown to be
+	// the one of a verified commit known here.
+	ErrBesideCommit = errors.New("the block's chain is not shown to be the one of a known commit")
 )
 
 // IsInternalError reports whether err is a transient/internal import failure
@@ -80,6 +88,8 @@ func IsInternalError(err error) bool {
 	}
 	switch {
 	case errors.Is(err, ErrInternal),
+		errors.Is(err, ErrMemberHalted),
+		errors.Is(err, ErrBesideCommit),
 		errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, ErrUnknownAncestor),
