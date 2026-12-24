@@ -595,14 +595,14 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 					var matched bool
 					liveRoot, matched, cerr = bc.qmdbRootComputer.ComputeRootShared(accts, stor, sealedRoot)
 					if cerr == nil && !matched {
-						bc.minerIndexBad.Store(true)
+						bc.noteOwnBlockRefused(blk.ParentHash())
 						return fmt.Errorf("live QMDB tree root %x does not reproduce sealed root %x at block %d",
 							liveRoot[:8], sealedRoot.Bytes()[:8], blockNumber.Uint64())
 					}
 				} else {
 					liveRoot, cerr = bc.qmdbRootComputer.ComputeRoot(accts, stor)
 					if cerr == nil && liveRoot != sealedRoot {
-						bc.minerIndexBad.Store(true)
+						bc.noteOwnBlockRefused(blk.ParentHash())
 						return fmt.Errorf("live QMDB tree root %x does not reproduce sealed root %x at block %d",
 							liveRoot[:8], sealedRoot.Bytes()[:8], blockNumber.Uint64())
 					}
@@ -610,6 +610,7 @@ func (bc *BlockChain) writeBlockWithStateMode(blk block.IBlock, receipts []*bloc
 				if cerr != nil {
 					return fmt.Errorf("replaying sealed block %d onto the live QMDB tree: %w", blockNumber.Uint64(), cerr)
 				}
+				bc.minerRebuildVain.Store(false)
 				dRoot2 = time.Since(tPhase)
 			}
 			tPhase = time.Now()

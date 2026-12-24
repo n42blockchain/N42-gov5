@@ -47,6 +47,7 @@ type QMDBRootComputer struct {
 	stagedValid     bool           // stagedFlushed holds a not-yet-committed FlushTo
 	mdbxIdx         *qmdbMDBXIndex // non-nil when the live-key index is MDBX-backed
 	indexTrusted    uint64         // slot cursor below which the in-RAM index matches the store (ReloadForBuild fast path); 0 = never fully loaded
+	indexRebuilt    bool           // the last reload rebuilt the whole in-RAM index from the entry log
 	indexDelta      int            // live-bits minus index-size baseline after the last full rebuild (fossil slots; see LoadFromTrustedIndex)
 
 	undoRecording bool            // capture per-block undo data in ComputeRoot
@@ -466,8 +467,11 @@ var reloadVerify = os.Getenv("N42_QMDB_RELOAD_VERIFY") == "1"
 func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 	r.readers.Lock()
 	defer r.readers.Unlock()
+	r.indexRebuilt = false
 	if r.mdbxIdx != nil || r.indexTrusted == 0 {
-		return r.loadFromLocked(g) // persistent index / first load: already right
+		err := r.loadFromLocked(g) // persistent index / first load: already right
+		r.indexRebuilt = err == nil && r.mdbxIdx == nil
+		return err
 	}
 	prev := r.indexTrusted
 	// Tier 1: advance the forest incrementally — cost proportional to what
@@ -508,10 +512,19 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 		}
 		log.Warn("qmdb speculative full rebuild done", "elapsed", time.Since(t2))
 		r.afterReload(g, "full-rebuild", t1)
+		r.indexRebuilt = true
 		return nil
 	}
 	r.afterReload(g, "meta-scan", t1)
 	return nil
+}
+
+// IndexRebuilt reports whether the last ReloadForBuild read the whole index from
+// the entry log, so that nothing in it is older than that reload.
+func (r *QMDBRootComputer) IndexRebuilt() bool {
+	r.readers.RLock()
+	defer r.readers.RUnlock()
+	return r.indexRebuilt
 }
 
 // undosSince returns the undo records of the applied blocks that moved the

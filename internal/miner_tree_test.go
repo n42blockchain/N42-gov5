@@ -193,23 +193,8 @@ func TestRefusedOwnBlockRebuildsTheIndex(t *testing.T) {
 		c.bc.minerRC.Tree().SetIndex(wrong)
 	})
 	write := func(nonce uint64) error {
-		tx, err := c.db.BeginRo(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		builder, err := c.bc.NewMinerRootComputer(tx, c.rc.Root())
-		if err != nil {
-			t.Fatal(err)
-		}
-		ibs := state.New(state.NewPlainStateReader(tx))
-		ibs.SetRootComputer(builder)
-		ibs.BeginWriteSnapshot()
-		ibs.BeginWriteCodes()
-		ibs.SetNonce(addr, nonce)
-		blk := block.NewBlock(&block.Header{Number: uint256.NewInt(n + 1), ParentHash: parent, Difficulty: uint256.NewInt(1),
-			Root: ibs.IntermediateRoot(), BaseFee: uint256.NewInt(0)}, nil)
-		return c.bc.WriteBlockWithState(blk, nil, ibs, nil)
+		_, err := c.write(addr, nonce)
+		return err
 	}
 	if err := write(500); err == nil || !strings.Contains(err.Error(), "does not reproduce sealed root") {
 		t.Fatalf("first block: %v", err)
@@ -220,4 +205,88 @@ func TestRefusedOwnBlockRebuildsTheIndex(t *testing.T) {
 	if n, _, _ := c.applied(); n != 11 {
 		t.Fatalf("applied head %d", n)
 	}
+}
+
+// write builds a block on the applied head that sets addr's nonce, and writes it
+// as the leader does. It reports whether the build rebuilt the index.
+func (c *builderChain) write(addr types.Address, nonce uint64) (rebuilt bool, err error) {
+	c.t.Helper()
+	n, parent, _ := c.applied()
+	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteTd(tx, parent, n, uint256.NewInt(1))
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	tx, err := c.db.BeginRo(context.Background())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer tx.Rollback()
+	builder, err := c.bc.NewMinerRootComputer(tx, c.rc.Root())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	rebuilt = c.bc.minerRC.IndexRebuilt()
+	ibs := state.New(state.NewPlainStateReader(tx))
+	ibs.SetRootComputer(builder)
+	ibs.BeginWriteSnapshot()
+	ibs.BeginWriteCodes()
+	ibs.SetNonce(addr, nonce)
+	blk := block.NewBlock(&block.Header{Number: uint256.NewInt(n + 1), ParentHash: parent, Difficulty: uint256.NewInt(1),
+		Root: ibs.IntermediateRoot(), BaseFee: uint256.NewInt(0)}, nil)
+	return rebuilt, c.bc.WriteBlockWithState(blk, nil, ibs, nil)
+}
+
+// TestRefusedOwnBlockAfterARebuild: the live tree is wrong, not the builder's.
+// The first refused block costs one full rebuild. The next one was built right
+// after it, so the rebuild did not help and none follows, on later heads
+// neither. Once an own block is written, a refused block has its rebuild again.
+func TestRefusedOwnBlockAfterARebuild(t *testing.T) {
+	const n = 10
+	c := newBuilderChain(t, n, 8)
+	swap := func(tree *qmdb.Tree, a, b types.Address) {
+		c.view(func(tx kv.Tx) {
+			wrong := qmdb.NewMapIndex()
+			c.reference(tx).IndexRange(func(k qmdb.Hash, slot uint64) bool { wrong.Put(k, slot); return true })
+			if a != b {
+				slot, ok := wrong.Get(qmdb.Hash(commitment.AccountKeyHash(b)))
+				if !ok {
+					t.Fatal("no such account")
+				}
+				wrong.Put(qmdb.Hash(commitment.AccountKeyHash(a)), slot)
+			}
+			tree.SetIndex(wrong)
+		})
+	}
+	parent, err := c.apply(n+1, c.hashAt(n), 0, 200, 99) // every key is live
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, other, good := histAddr(1), histAddr(2), histAddr(3)
+	swap(c.rc.Tree(), bad, other)
+	step := func(name string, addr types.Address, nonce uint64, wantRebuilt, wantRefused bool) {
+		t.Helper()
+		rebuilt, err := c.write(addr, nonce)
+		if refused := err != nil && strings.Contains(err.Error(), "does not reproduce sealed root"); refused != wantRefused || (!refused && err != nil) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if rebuilt != wantRebuilt {
+			t.Fatalf("%s: index rebuilt %v, want %v", name, rebuilt, wantRebuilt)
+		}
+	}
+	step("first refused block", bad, 500, false, true)
+	step("after one refusal", bad, 501, true, true)
+	step("after the rebuild", bad, 502, false, true)
+	step("and once more", bad, 503, false, true)
+	if _, err := c.apply(n+2, parent, 50, 5, 100); err != nil {
+		t.Fatal(err)
+	}
+	step("on the next head", bad, 504, false, true)
+	step("on the next head again", bad, 505, false, true)
+
+	step("another account", good, 600, false, false)
+	swap(c.rc.Tree(), bad, bad) // the live tree is right again
+	swap(c.bc.minerRC.Tree(), bad, other)
+	step("a wrong builder index", bad, 700, false, true)
+	step("rebuilt", bad, 701, true, false)
 }

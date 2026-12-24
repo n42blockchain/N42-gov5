@@ -633,7 +633,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	// the parent's post-state. Keep it instead of peeling and re-reading
 	// the same entries from disk (persistWait + reload, ~450 ms a block on
 	// the leader at 163k). Anything else falls through to the reload.
-	if minerAdoptAppends && !bc.minerRewindPending() && !bc.minerIndexBad.Load() && rc.HasUnwrittenBuild() &&
+	if minerAdoptAppends && !bc.minerRewindPending() && bc.minerRefusedOn.Load() == nil && rc.HasUnwrittenBuild() &&
 		parentRoot != (types.Hash{}) && rc.Root() == parentRoot && bc.qmdbRootComputer != nil {
 		// The tree IS the parent's post-state. Whatever the live tree has
 		// written of it is adopted (dropped from the undo bookkeeping); what
@@ -662,10 +662,7 @@ func (bc *BlockChain) NewMinerRootComputer(tx kv.Tx, parentRoot types.Hash) (sta
 	}
 	bc.applyMinerRewindsLocked(rc, tx)
 	bc.checkMinerLineage(rc, tx)
-	if bc.minerIndexBad.Swap(false) {
-		log.Warn("miner speculative tree: the last own block was refused for its root; rebuilding the index")
-		rc.VoidIndexTrust()
-	}
+	bc.checkOwnBlockRefused(rc)
 	if err := rc.ReloadForBuild(tx); err != nil {
 		log.Warn("miner QMDB speculative reload failed; build abandoned", "err", err)
 		return nil, err
@@ -721,6 +718,37 @@ func (bc *BlockChain) noteMinerLoaded(rc *commitment.QMDBRootComputer, tx kv.Get
 		rc.VoidIndexTrust()
 	}
 	bc.minerLoaded, bc.minerLoadedSlot = head, rc.NextSlot()
+	bc.minerRebuiltAt = types.Hash{}
+	if rc.IndexRebuilt() {
+		bc.minerRebuiltAt = head.hash
+	}
+}
+
+// noteOwnBlockRefused tells the next build that the live tree did not reproduce
+// the root of an own block on parent. Called under bc.lock, so without
+// minerRCMu.
+func (bc *BlockChain) noteOwnBlockRefused(parent types.Hash) { bc.minerRefusedOn.Store(&parent) }
+
+// checkOwnBlockRefused has the index rebuilt after an own block was refused for
+// its root. A block that was itself built on a fresh index shows that the index
+// is not the cause: from then on refused blocks cost no rebuild, until an own
+// block is written. The builder goes on in either case. Caller holds minerRCMu.
+func (bc *BlockChain) checkOwnBlockRefused(rc *commitment.QMDBRootComputer) {
+	parent := bc.minerRefusedOn.Swap(nil)
+	if parent == nil {
+		return
+	}
+	if *parent != (types.Hash{}) && *parent == bc.minerRebuiltAt {
+		bc.minerRebuildVain.Store(true)
+	}
+	if bc.minerRebuildVain.Load() {
+		log.Error("miner: own block refused for its root although the builder's index had been rebuilt; "+
+			"the index is not the cause, check the live QMDB tree and the store. No further rebuild until an own block is written",
+			"parent", *parent)
+		return
+	}
+	log.Warn("miner speculative tree: the last own block was refused for its root; rebuilding the index", "parent", *parent)
+	rc.VoidIndexTrust()
 }
 
 // maxMinerLineageWalk bounds the header walk of checkMinerLineage. A tree that
