@@ -178,6 +178,7 @@ func comparePrehook(t *testing.T, tag string, want, got prehookOutcome) {
 // balance-credit edge cases, at the parallel walk's default threshold and
 // lowered to every block.
 func TestPrehookCutMatchesOff(t *testing.T) {
+	defer SetPrehookCreditIndexForTest(false)() // it takes the credits before the cut does
 	defer SetFinalizeFastForTest(true)()
 	shapes := []struct{ senders, recipients, txs int }{{2500, 6000, 8000}, {300, 4000, 3000}}
 	for _, sh := range shapes {
