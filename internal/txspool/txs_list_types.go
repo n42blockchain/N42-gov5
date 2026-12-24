@@ -104,6 +104,7 @@ func (as *accountSet) merge(other *accountSet) {
 // lookup without mutex contention.
 type txLookup struct {
 	slots   int
+	bytes   uint64 // encoded, see txWireSize
 	lock    sync.RWMutex
 	locals  map[types.Hash]*transaction.Transaction
 	remotes map[types.Hash]*transaction.Transaction
@@ -204,11 +205,18 @@ func (t *txLookup) Slots() int {
 	return t.slots
 }
 
+func (t *txLookup) Bytes() uint64 {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	return t.bytes
+}
+
 func (t *txLookup) Add(tx *transaction.Transaction, local bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	t.slots += numSlots(tx)
+	t.bytes += uint64(txWireSize(tx))
 	hash := tx.Hash()
 	if local {
 		t.locals[hash] = tx
@@ -230,6 +238,7 @@ func (t *txLookup) Remove(hash types.Hash) {
 		return
 	}
 	t.slots -= numSlots(tx)
+	t.bytes -= uint64(txWireSize(tx))
 	delete(t.locals, hash)
 	delete(t.remotes, hash)
 	t.removeAuthorities(tx)
@@ -368,6 +377,18 @@ type txsSortedMap struct {
 	// Keep that order across repeated fairness evictions instead of sorting
 	// and rebuilding the whole account queue for every single removed tx.
 	indexSorted bool
+	// slots and bytes are the sums over items.
+	slots, bytes uint64
+}
+
+func (m *txsSortedMap) count(tx *transaction.Transaction) {
+	m.slots += uint64(numSlots(tx))
+	m.bytes += uint64(txWireSize(tx))
+}
+
+func (m *txsSortedMap) uncount(tx *transaction.Transaction) {
+	m.slots -= uint64(numSlots(tx))
+	m.bytes -= uint64(txWireSize(tx))
 }
 
 func newTxSortedMap() *txsSortedMap {
@@ -383,11 +404,15 @@ func (m *txsSortedMap) Get(nonce uint64) *transaction.Transaction {
 
 func (m *txsSortedMap) Put(tx *transaction.Transaction) {
 	nonce := tx.Nonce()
-	fresh := m.items[nonce] == nil
+	old := m.items[nonce]
+	fresh := old == nil
 	if fresh {
 		heap.Push(m.index, nonce)
 		m.indexSorted = false
+	} else {
+		m.uncount(old)
 	}
+	m.count(tx)
 	m.items[nonce] = tx
 	// Keep the flattened cache when the new transaction extends the tail --
 	// the common shape (a sender's nonces arrive in order) -- so a reorg's
@@ -410,6 +435,7 @@ func (m *txsSortedMap) Forward(threshold uint64) []*transaction.Transaction {
 		nonce := heap.Pop(m.index).(uint64)
 		m.indexSorted = false
 		removed = append(removed, m.items[nonce])
+		m.uncount(m.items[nonce])
 		delete(m.items, nonce)
 	}
 	if m.cache != nil {
@@ -441,6 +467,7 @@ func (m *txsSortedMap) filter(filter func(*transaction.Transaction) bool) []*tra
 	for nonce, tx := range m.items {
 		if filter(tx) {
 			removed = append(removed, tx)
+			m.uncount(tx)
 			delete(m.items, nonce)
 		}
 	}
@@ -462,21 +489,27 @@ func (m *txsSortedMap) Cap(threshold int) []*transaction.Transaction {
 	}
 	for size := len(m.items); size > threshold; size-- {
 		drops = append(drops, m.items[(*m.index)[size-1]])
+		m.uncount(drops[len(drops)-1])
 		delete(m.items, (*m.index)[size-1])
 	}
 	*m.index = (*m.index)[:threshold]
 
 	if m.cache != nil {
-		m.cache = m.cache[:len(m.cache)-len(drops)]
+		// Without its spare room: a published pending snapshot shares the
+		// array, and a later Put would write over what the snapshot shows.
+		n := len(m.cache) - len(drops)
+		m.cache = m.cache[:n:n]
 	}
 	return drops
 }
 
 // Remove deletes a transaction with the given nonce from the map.
 func (m *txsSortedMap) Remove(nonce uint64) bool {
-	if _, ok := m.items[nonce]; !ok {
+	tx, ok := m.items[nonce]
+	if !ok {
 		return false
 	}
+	m.uncount(tx)
 	delete(m.items, nonce)
 	m.cache = nil
 	m.indexSorted = false
@@ -506,6 +539,7 @@ func (m *txsSortedMap) Ready(start uint64) []*transaction.Transaction {
 	m.indexSorted = false
 	for next := (*m.index)[0]; m.index.Len() > 0 && (*m.index)[0] == next; next++ {
 		ready = append(ready, m.items[next])
+		m.uncount(m.items[next])
 		delete(m.items, next)
 		heap.Pop(m.index)
 	}

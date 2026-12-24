@@ -141,6 +141,7 @@ func (t *txLookup) replace(old, tx *transaction.Transaction) bool {
 	}
 	set[hash] = tx
 	t.slots += numSlots(tx) - numSlots(old)
+	t.bytes += uint64(txWireSize(tx)) - uint64(txWireSize(old))
 	return true
 }
 
@@ -151,5 +152,7 @@ func (m *txsSortedMap) replace(old, tx *transaction.Transaction) {
 		return
 	}
 	m.items[old.Nonce()] = tx
+	m.uncount(old)
+	m.count(tx)
 	m.cache = nil
 }
