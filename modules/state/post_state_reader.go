@@ -120,15 +120,17 @@ func (ps *PostState) removed(addr types.Address) bool {
 	return ok && (a == nil || accountIsEmpty(a))
 }
 
-// HoldsAccounts reports whether m is this snapshot's own account map -- the
-// very map a root walk that published it handed its root computer -- and not
-// merely an equal one (commitment.QMDBRootComputer.LabelNextRoot binds a
-// label to the root of exactly this dirty set).
-func (ps *PostState) HoldsAccounts(m map[types.Address]*account.StateAccount) bool {
-	if ps == nil || ps.accts.Map() == nil || m == nil {
+// HoldsAccounts reports whether m and credits (nil: none) are this snapshot's
+// own parts (RootAccounts.Parts) -- the very ones a root walk that published it
+// handed its root computer -- and not merely equal ones
+// (commitment.QMDBRootComputer.LabelNextRoot binds a label to the root of
+// exactly this dirty set). A part of the set alone is not the set.
+func (ps *PostState) HoldsAccounts(m map[types.Address]*account.StateAccount, credits *CreditIndex) bool {
+	if ps == nil || m == nil {
 		return false
 	}
-	return reflect.ValueOf(ps.accts.Map()).UnsafePointer() == reflect.ValueOf(m).UnsafePointer()
+	live, own := ps.accts.Parts()
+	return live != nil && own == credits && reflect.ValueOf(live).UnsafePointer() == reflect.ValueOf(m).UnsafePointer()
 }
 
 // Accounts reports how many accounts the snapshot holds (diagnostics).
@@ -156,7 +158,9 @@ func (r *PostStateReader) ReadAccountData(address types.Address) (*account.State
 	if src := r.post.early; src != nil {
 		return r.earlyAccountData(src, address)
 	}
-	if a, ok := r.post.accts.get(address); ok {
+	a, ok := r.post.accts.get(address)
+	r.post.accts.noteRead(address, ok)
+	if ok {
 		// An empty account is absent, as the store readers answer
 		// (emptyByPlainPolicy) and the root walk deletes its key.
 		if a == nil || accountIsEmpty(a) {

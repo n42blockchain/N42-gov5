@@ -971,7 +971,7 @@ func (r *QMDBRootComputer) computeRoot(
 	tHeld := time.Now()
 	dLock := tHeld.Sub(tLock)
 	var label *rootLabel
-	if l := r.nextLabel.Swap(nil); l != nil && l.post.HoldsAccounts(accounts) {
+	if l := r.nextLabel.Swap(nil); l != nil && l.post.HoldsAccounts(accounts, nil) {
 		label = l
 	}
 	r.noteMutationLocked(label)
