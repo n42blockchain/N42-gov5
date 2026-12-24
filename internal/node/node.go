@@ -40,6 +40,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -220,6 +221,8 @@ type Node struct {
 	p2pGenesisHash     types.Hash               // genesis hash used for P2P fork digest
 	exexManager        *exex.Manager            // Execution Extensions manager
 	hotstuffService    *hotstuff.Service        // HotStuff BFT consensus service (nil if not using HotStuff)
+	// guardedService is hotstuffService for the disk guard's goroutine.
+	guardedService atomic.Pointer[hotstuff.Service]
 	hotstuffFollower   *hotstuff.DecideFollower // commit follower of a profile-1 node without a consensus engine (nil otherwise)
 	bundlerService     *bundler.BundlerService  // ERC-4337 bundler service (nil if disabled)
 	peerdasService     *peerdas.Service         // PeerDAS (EIP-7594) data availability service (nil if disabled)
@@ -417,6 +420,8 @@ func (n *Node) buildCohortAuth() (mobileverify.CohortSigner, mobileverify.Cohort
 	} else if blsKey, kerr := hotstuff.LoadBLSKeyFromDir(n.keyDir, etherbase); kerr != nil {
 		err = fmt.Errorf("cohort auth: BLS key unavailable for %s: %w", etherbase, kerr)
 	} else {
+		// Not a consensus vote: the disk guard's signing latch
+		// (LatchSigningForDisk) does not cover this signer.
 		signer = func(msg []byte) []byte { return blsKey.Sign(msg).Marshal() }
 	}
 	if err != nil {
@@ -2286,6 +2291,7 @@ func (n *Node) Start() error {
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 			realBC.SetExecuteGate(svc.MayExecuteBlock)
 		}
+		n.guardedService.Store(svc)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
 			// registration error) leaves the node unable to vote or propose,
