@@ -30,13 +30,17 @@ type MemberChain struct {
 	Identity hotstuff.H2V4ChainIdentity
 	c        *cupChain
 	b        *p1Builder
+	// keys is the pool of every engine of the chain: to derive it takes seconds. It has a lock
+	// of its own, and no test changes it.
+	keys *blspool.Pool
 }
 
 func NewMemberChain(t *testing.T, n int) *MemberChain {
 	c := buildCupChain(t, n)
 	m := &MemberChain{Blocks: c.blocks, c: c,
 		Identity: hotstuff.H2V4ChainIdentity{ChainID: c.cfg.ChainID.Uint64(), GenesisHash: c.genesis.Hash()}}
-	m.b = &p1Builder{t: t, cfg: c.cfg, hs: c.hs, pool: m.pool(t), sks: v1SecretKeys(t), identity: m.Identity,
+	m.keys = m.pool(t)
+	m.b = &p1Builder{t: t, cfg: c.cfg, hs: c.hs, pool: m.keys, sks: v1SecretKeys(t), identity: m.Identity,
 		signer: transaction.LatestSignerForChainID(c.cfg.ChainID), omitQC: map[uint64]bool{uint64(n) + 1: true}}
 	m.Next = m.childAViewLater(n)
 	return m
@@ -72,7 +76,7 @@ func (m *MemberChain) pool(t *testing.T) *blspool.Pool {
 func (m *MemberChain) engine(t *testing.T) *hotstuff.HotStuff {
 	cfg := m.c.cfg
 	hs := hotstuff.New(cfg.HotStuff, cfg)
-	hs.SetCommitteeEvidence(m.pool(t), nil)
+	hs.SetCommitteeEvidence(m.keys, nil)
 	hs.SetRewardFunc(func(*params.ChainConfig, *state.IntraBlockState, *block.Header, consensus.N42ChainHeaderReader) ([]*block.Reward, map[types.Address]*uint256.Int, error) {
 		return nil, nil, nil
 	})
