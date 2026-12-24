@@ -235,7 +235,7 @@ func (e *ConsensusEngine) sayMarkerWithoutHeader(marker types.Hash) {
 	}
 	e.ch.markerSaid = time.Now()
 	log.Error("hotstuff: the committed-head marker names a block without a header here: blocks are executed, but no commit is carried out until that header comes. "+
-		"If it does not come, the marker is damaged and the chain data has to be made anew by a snapshot join. Do not change or delete the marker or the consensus record by hand.",
+		"If it does not come, the marker is damaged: report it, and leave the data directory as it is. Do not change or delete the marker or the consensus record, and start nothing else with this key.",
 		"marker", marker)
 }
 
