@@ -37,7 +37,7 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 	for currentNr.Cmp(endNumber) >= 0 {
 		blk, err := chain.GetBlockByNumber(currentNr)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("block %d: %w", currentNr.Uint64(), err)
 		}
 		if blk == nil {
 			return nil, nil, fmt.Errorf("block %d not found", currentNr.Uint64())
@@ -56,7 +56,7 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 			if !ok {
 				low, max, err := chain.GetDepositInfo(verifier.Address)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, fmt.Errorf("deposit of %s: %w", verifier.Address.Hex(), err)
 				}
 				if low == nil || max == nil {
 					continue
@@ -87,8 +87,7 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 
 		lastSedi, err := chain.GetAccountRewardUnpaid(addr)
 		if err != nil {
-			log.Debug("build reward Big map get account reward error,err=", err)
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("unpaid reward of %s: %w", addr.Hex(), err)
 		}
 		if lastSedi != nil {
 			amount.Add(amount, lastSedi)
@@ -138,6 +137,7 @@ func DoReward(chainConf *params.ChainConfig, state *state.IntraBlockState, heade
 		if err != nil {
 			// It reads older blocks, deposits and unpaid rewards of this node
 			// only: a failure says nothing about the block being executed.
+			reportRewardStop(number.Uint64(), err)
 			return nil, nil, fmt.Errorf("%w: rewards of block %d: %w", consensus.ErrInternal, number.Uint64(), err)
 		}
 		for addr, value := range payMap {
