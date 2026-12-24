@@ -17,6 +17,9 @@
 // otherwise is the word of a peer, or a block of a view that ended, and is refused only. A
 // halted member executes nothing.
 //
+// A marker that was read and names no block with a header here counts as none. If the read of
+// the database fails the import fails as internal, and the block is tried again.
+//
 // The import waits for the engine mutex with the chain lock held. Nothing that holds the
 // engine mutex waits for the chain lock.
 
@@ -186,8 +189,12 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 		return nil
 	}
 	markerNum, marker, _, err := e.readMarker()
-	if err != nil {
-		return err
+	if markerIsDamaged(err) {
+		// The block is compared with the known commits as without a marker, and so its commit can
+		// write a new one. The vote rule says that the marker is damaged.
+		markerNum, marker = 0, types.Hash{}
+	} else if err != nil {
+		return fmt.Errorf("%w: compare with the committed head: %w", consensus.ErrInternal, err)
 	}
 	var known waitingCommit
 	for _, c := range e.openCommits(types.Hash{}, marker) {

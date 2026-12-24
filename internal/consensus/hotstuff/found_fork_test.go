@@ -40,6 +40,10 @@ func (p ffProducer) place(tx kv.Tx, h types.Hash) (known, on bool, num uint64, e
 		return false, false, 0, nil
 	}
 	marker := rawdb.ReadHotStuffCommittedHead(tx)
+	if marker == (types.Hash{}) { // no floor
+		own, err := rawdb.ReadCanonicalHash(tx, *n)
+		return true, own == h, *n, err
+	}
 	markerNum := *rawdb.ReadHeaderNumber(tx, marker)
 	high, highNum, low, lowNum := h, *n, marker, markerNum
 	if *n <= markerNum {

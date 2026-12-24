@@ -126,3 +126,51 @@ func TestPulledBlocksWithoutAKnownCommit(t *testing.T) {
 		}
 	}
 }
+
+// A marker of zero bytes is no reason to execute nothing: the next blocks are compared with the
+// commit of the record, executed and committed, and the first commit writes the marker again.
+func TestPulledBlocksWithADamagedMarker(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.update(func(tx kv.RwTx) error { return rawdb.WriteHotStuffCommittedHead(tx, types.Hash{}) })
+	m.start()
+	defer m.stop(false)
+	for i, h := range m.chain[5:8] {
+		if err := m.s.MayExecuteBlock(h); err != nil {
+			t.Fatalf("block %d: %v", h.Number.Uint64(), err)
+		}
+		m.store(h)
+		m.s.NotifyBlockImported(h.Hash(), types.Hash{})
+		m.decide(ViewNumber(27+i), h.Hash(), m.commits[5+i])
+		m.wait("the marker is written", func() bool {
+			num, hash, present, err := m.e.ch.chain.CommittedHead()
+			return err == nil && present && num == h.Number.Uint64() && hash == h.Hash()
+		})
+	}
+	if m.s.SafetyHalted() {
+		t.Fatal("halted")
+	}
+}
+
+// A marker that names no block here counts as none. A failed read refuses the block, as an
+// internal error: the block is tried again and is not a bad one.
+func TestPulledBlockAndTheReadOfTheMarker(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		refused bool
+	}{
+		{errMarkerUnreadable, false},
+		{fmt.Errorf("%w: %x", errCommittedHeadHeaderMissing, 1), false},
+		{fmt.Errorf("%w: %w", errMarkerUnreadable, errMarkerNotRead), true},
+		{errors.New("no reader left"), true},
+	} {
+		r := newWaitingRig(t)
+		r.chain.mu.Lock()
+		r.chain.headErr = tc.err
+		r.chain.mu.Unlock()
+		err := r.a.e.takePulled(ffHeader(t, 2, wcBlock(0xA0, 1), 40, nil))
+		if (err != nil) != tc.refused || tc.refused && !consensus.IsInternalError(err) {
+			t.Fatalf("marker %v: %v", tc.err, err)
+		}
+	}
+}

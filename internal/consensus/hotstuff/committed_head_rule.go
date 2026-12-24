@@ -846,12 +846,21 @@ var errCommittedHeadHeaderMissing = errors.New("committed-head marker names a bl
 // chains than profile 1 take what the plain reader makes of it (readMarker).
 var errMarkerUnreadable = errors.New("committed-head marker is not readable")
 
+// errMarkerNotRead comes with errMarkerUnreadable where the database failed: what the marker
+// holds is not known then.
+var errMarkerNotRead = errors.New("the read failed")
+
+// markerIsDamaged reports whether the marker was read and names no block with a header here.
+func markerIsDamaged(err error) bool {
+	return errors.Is(err, errCommittedHeadHeaderMissing) || errors.Is(err, errMarkerUnreadable) && !errors.Is(err, errMarkerNotRead)
+}
+
 // CommittedHead implements CommittedChainReader.
 func (c *DBCommittedChain) CommittedHead() (number uint64, hash types.Hash, present bool, err error) {
 	err = c.db.View(c.ctx, func(tx kv.Tx) error {
 		raw, rerr := rawdb.ReadHotStuffCommittedHeadRaw(tx)
 		if rerr != nil {
-			return fmt.Errorf("%w: %v", errMarkerUnreadable, rerr)
+			return fmt.Errorf("%w: %w: %v", errMarkerUnreadable, errMarkerNotRead, rerr)
 		}
 		h := types.BytesToHash(raw)
 		if h == (types.Hash{}) {
