@@ -245,13 +245,17 @@ func (k *kept) missing(from, most uint64) (first, count uint64) {
 }
 
 // forgetUnnamed lets go of the twigs with a live record that has no preimage. Those
-// are the only ones that can differ between two sources and yet verify.
+// are the only ones that can differ between two sources and yet verify. Those put
+// aside are looked at too, or they would come back with the next pivot.
 func (k *kept) forgetUnnamed() {
 	for i := range k.twigs {
 		if k.have[i] && slices.ContainsFunc(k.twigs[i].Records, func(r syncwire.Record) bool { return r.Kind == syncwire.KindLive }) {
 			k.twigs[i], k.have[i] = syncwire.ServedTwig{}, false
 			k.n--
 		}
+	}
+	if k.aside != nil {
+		k.aside.forgetUnnamed()
 	}
 }
 

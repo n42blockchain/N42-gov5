@@ -486,4 +486,14 @@ func TestFarPivotKeepsTheTwigs(t *testing.T) {
 	}
 	fetch(old, false, 1)
 	fetch(now, false, 2) // not far: only one state is kept
+
+	// One without a preimage is let go among the twigs put aside too.
+	fetch(old, true, 1)
+	aside := src.kept.aside
+	aside.twigs[3].Records = slices.Clone(aside.twigs[3].Records)
+	aside.twigs[3].Records[1] = syncwire.Record{Kind: syncwire.KindLive, Value: []byte{0}}
+	src.kept.forgetUnnamed()
+	if first, count := aside.missing(0, 9); first != 3 || count != 1 || aside.n != 6 || src.kept.n != 6 {
+		t.Errorf("missing aside from %d: %d, %d kept there, %d for the pivot", first, count, aside.n, src.kept.n)
+	}
 }
