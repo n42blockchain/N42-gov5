@@ -77,6 +77,7 @@ type laterLine struct {
 	changes uint64
 	named   namedCommits
 	above   bool
+	kHere   bool // the height of the commit was known, so the way was compared with it
 }
 
 // laterKey is what the last look was made with.
@@ -314,10 +315,10 @@ func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, 
 		return proof
 	}
 	old := l.lines[k]
-	if !old.above && (old.view != view || old.changes != e.ch.commits.changes) {
-		old = laterLine{} // another commit on the way may show something now
+	if !old.above && (old.view != view || old.changes != e.ch.commits.changes || old.kHere != kHere) {
+		old = laterLine{} // another commit on the way, or the height of k, may show something now
 	}
-	line := laterLine{top: b, at: b, view: view, changes: e.ch.commits.changes}
+	line := laterLine{top: b, at: b, view: view, changes: e.ch.commits.changes, kHere: kHere}
 	for known := false; ; { // known: line.num is the height of line.at
 		if line.at == k || old.above && line.at == old.top {
 			l.keep(k, laterLine{top: b, above: true})

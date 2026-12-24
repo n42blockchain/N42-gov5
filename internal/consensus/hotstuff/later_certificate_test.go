@@ -131,6 +131,32 @@ func TestLaterCertificateNotAboveACommit(t *testing.T) {
 	}
 }
 
+// The way down from the later certificate's block has passed the height of k when the header
+// of k comes, and stops at a missing one below. The block at that height is compared all the
+// same.
+func TestHeaderOfTheCommitComesLast(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		t.Run(fmt.Sprintf("first round=%v", first), func(t *testing.T) {
+			r, halts := newWaitingRig(t), 0
+			r.a.e.setForkHalt(func(string) { halts++ })
+			k, b := wcBlock(0xB0, 10), wcBlock(0xA0, 15)
+			r.commit(k, 10)
+			r.header(wcBlock(0xA0, 8), 8, wcBlock(0xA0, 7))
+			r.grow(0xA0, wcBlock(0xA0, 8), 9, 15)
+			r.step(laterStep{h: b, view: 12, first: first})
+			r.needs()
+			if n := r.laterHolds(); halts != 0 || n != 0 {
+				t.Fatalf("without the header: %d halts, %d holds", halts, n)
+			}
+			r.header(k, 10, wcBlock(0xB0, 9))
+			r.needs()
+			if n := r.laterHolds(); first && (halts != 0 || n != 1) || !first && halts != 1 {
+				t.Fatalf("%d halts, %d holds", halts, n)
+			}
+		})
+	}
+}
+
 // The marker's block has certificates of views 5 and 12, and k one of view 10. In whatever
 // order they come the member halts, and the halt names the views of both. Without k, or with
 // k of a view above both, there is nothing.
