@@ -162,8 +162,10 @@ func (pool *TxsPool) promoteExecutables(accounts []types.Address) []*transaction
 			pool.all.Remove(tx.Hash())
 		}
 
-		// Gather all executable transactions and promote them
-		readies := list.Ready(pool.pendingNonces.get(addr))
+		// Gather all executable transactions and promote them. The state is ahead of
+		// the pool's own next nonce when blocks brought transactions that were never
+		// here; what is pending below it leaves with the next head.
+		readies := list.Ready(max(nonce, pool.pendingNonces.get(addr)))
 		for _, tx := range readies {
 			if pool.promoteTx(addr, tx.Hash(), tx) {
 				promoted = append(promoted, tx)
@@ -395,11 +397,20 @@ func (pool *TxsPool) demoteUnexecutables() {
 		if pool.locals.contains(addr) {
 			localGauge.Add(-(len(olds) + len(drops) + len(invalids)))
 		}
-		// If there's a gap in front, alert and postpone all transactions
-		if list.Len() > 0 && list.txs.Get(nonce) == nil {
-			gapped := list.Cap(0)
+		// Postpone what is above the first gap; a gap in front postpones all
+		if last := list.LastElement(); last != nil && last.Nonce()-nonce+1 != uint64(list.Len()) {
+			keep := 0
+			for list.txs.Get(nonce+uint64(keep)) != nil {
+				keep++
+			}
+			gapped := list.Cap(keep)
+			line := log.Debug // a gap further up comes with a state that fell back
+			if keep == 0 {
+				line = log.Error
+			}
+			line("txpool: executable transactions wait behind a nonce gap", "sender", addr,
+				"missingNonce", nonce+uint64(keep), "transactions", len(gapped))
 			for _, tx := range gapped {
-				log.Error("Demoting invalidated transaction", "hash", tx.Hash())
 				pool.enqueueTx(tx.Hash(), tx, false, false)
 			}
 			pendingGauge.Add(-len(gapped))

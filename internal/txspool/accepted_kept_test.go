@@ -5,6 +5,7 @@ package txspool
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/testlog"
 )
 
 // fullQueuePool is a pool that validates and whose queue is at its limit with
@@ -155,5 +157,99 @@ func TestRunPromotesItsOwnSenders(t *testing.T) {
 	pool.runReorg(make(chan struct{}), nil, newAccountSet(from), map[types.Address]*txsSortedMap{})
 	if l := pool.pending[from]; l == nil || l.Len() != 1 {
 		t.Fatal("not promoted")
+	}
+}
+
+// The state falls back behind a part of the pending transactions: at the next head only
+// those that follow the state nonce stay pending, the ones above the gap wait. A gap in
+// front is one ERROR for the sender, one further up is none.
+func TestDemotionEndsAtTheFirstGap(t *testing.T) {
+	pool, state := newTestQueuesPool(t)
+	from := queueAddr(0)
+	state.balances[from] = uint256.NewInt(1e18)
+	add := func(first, end uint64) {
+		for n := first; n < end; n++ {
+			tx := sizedTx(from, n, 10, 0)
+			if _, err := pool.enqueueTx(tx.Hash(), tx, false, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pool.promoteExecutables([]types.Address{from})
+	}
+	nonces := func(l *txsList) (n []uint64) {
+		if l != nil {
+			for _, tx := range l.FlattenReadOnly() {
+				n = append(n, tx.Nonce())
+			}
+		}
+		return n
+	}
+	add(0, 5)
+	state.nonces[from] = 7
+	add(7, 10)
+	for _, c := range []struct {
+		state           uint64
+		pending, queued []uint64
+		errors          int
+	}{{3, []uint64{3, 4}, []uint64{7, 8, 9}, 0}, {2, nil, []uint64{3, 4, 7, 8, 9}, 1}} {
+		state.nonces[from] = c.state
+		if l := testlog.Lines(t, "level=error", pool.demoteUnexecutables); len(l) != c.errors {
+			t.Fatalf("state %d: %q, want %d lines", c.state, l, c.errors)
+		}
+		if p, q := nonces(pool.pending[from]), nonces(pool.queue[from]); !slices.Equal(p, c.pending) || !slices.Equal(q, c.queued) {
+			t.Fatalf("state %d: pending %v, queued %v; want %v and %v", c.state, p, q, c.pending, c.queued)
+		}
+	}
+}
+
+// Blocks brought nonces 5 and 6 of a sender that has 0 to 4 pending here. Its 7 to 9 are
+// executable although the queue is full, whichever run comes first. Until the run with
+// the new head both parts are pending, in order, and the next nonce is 10; then the rest
+// below the state is gone.
+func TestTransactionsAtTheStateNonceAreKept(t *testing.T) {
+	type events = map[types.Address]*txsSortedMap
+	for _, order := range []string{"head first", "own run first", "one run"} {
+		t.Run(order, func(t *testing.T) {
+			pool, state := fullQueuePool(t)
+			txs := pool.newSenderTxs(t, state, 0, 10)
+			from := *txs[0].From()
+			run := func(reset *txspoolResetRequest, own *accountSet) events {
+				e := events{}
+				pool.runReorg(make(chan struct{}), reset, own, e)
+				return e
+			}
+			nonces := func() (n []uint64) {
+				for _, tx := range pool.Pending(false)[from] {
+					n = append(n, tx.Nonce())
+				}
+				return n
+			}
+			want := func(at string, next uint64, list ...uint64) {
+				t.Helper()
+				if got := nonces(); !slices.Equal(got, list) || pool.Nonce(from) != next || pool.queue[from] != nil {
+					t.Fatalf("%s: pending %v, next nonce %d; want %v and %d", at, got, pool.Nonce(from), list, next)
+				}
+			}
+			run(nil, pool.lockedAdd(t, txs[:3]...))
+			run(nil, pool.lockedAdd(t, txs[3:5]...))
+			want("before", 5, 0, 1, 2, 3, 4)
+			state.nonces[from] = 7
+			own := pool.lockedAdd(t, txs[7:]...)
+			switch order {
+			case "one run":
+				run(&txspoolResetRequest{}, own)
+			case "head first":
+				run(&txspoolResetRequest{}, nil)
+				want("head", 10, 7, 8, 9)
+				run(nil, own)
+			case "own run first":
+				if e := run(nil, own)[from]; e == nil || e.Len() != 3 {
+					t.Fatal("not three transactions are announced")
+				}
+				want("own run", 10, 0, 1, 2, 3, 4, 7, 8, 9)
+				run(&txspoolResetRequest{}, nil)
+			}
+			want("after", 10, 7, 8, 9)
+		})
 	}
 }
