@@ -187,6 +187,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
 	}
 	md := verification.Metadata
+	if err := checkNextSlot(m, verification); err != nil {
+		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
+	}
 	if md.BlockNumber != pivot || md.BlockHash != qmdb.Hash(pivotHash) {
 		return nil, fmt.Errorf("%s is labelled block %d %x, the pivot is %d %x", FileQMDB, md.BlockNumber, md.BlockHash, pivot, pivotHash)
 	}
@@ -604,6 +607,22 @@ func checkPortableFormat(cfg *params.ChainConfig, encoded []byte) error {
 	}
 	if f != qmdb.PortableFormatTombstone {
 		return fmt.Errorf("portable snapshot format is %s (version byte %d); profile 1 requires the tombstone layout (version byte %d)", f, byte(f), byte(qmdb.PortableFormatTombstone))
+	}
+	return nil
+}
+
+// errLastTwigDead: the root binds next_slot only up to the padding of the last
+// twig, whose records settle the rest. One record for the whole twig has none.
+var errLastTwigDead = errors.New("the last twig is full without a live slot, so its records do not show next_slot; take the state of another block")
+
+// checkNextSlot checks that the records settle next_slot and that the manifest
+// names the same one. A manifest without it reads as 0.
+func checkNextSlot(m *Manifest, v *qmdb.PortableVerification) error {
+	if v.LastTwigHollow {
+		return errLastTwigDead
+	}
+	if m.NextSlot != 0 && m.NextSlot != v.Metadata.NextSlot {
+		return fmt.Errorf("next_slot is %d, the manifest names %d", v.Metadata.NextSlot, m.NextSlot)
 	}
 	return nil
 }

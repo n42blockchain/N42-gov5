@@ -228,6 +228,10 @@ func VerifyTwig(c TwigChunk, want TwigRoots, nextSlot uint64) error {
 		if end-start != TwigSize {
 			return fmt.Errorf("syncwire: hollow record for the partial twig %d", c.TwigID)
 		}
+		// Only the records of the last twig say how many slots it has.
+		if end == nextSlot {
+			return fmt.Errorf("syncwire: hollow record for the last twig %d", c.TwigID)
+		}
 		for _, b := range c.Bits {
 			if b != 0 {
 				return fmt.Errorf("syncwire: hollow record for twig %d with live bits", c.TwigID)
@@ -254,6 +258,9 @@ func VerifyTwig(c TwigChunk, want TwigRoots, nextSlot uint64) error {
 		case KindDead:
 			if live {
 				return fmt.Errorf("syncwire: twig %d slot %d DEAD with a set bit", c.TwigID, local)
+			}
+			if r.LeafHash == (Hash{}) { // the leaf of a slot that was never appended
+				return fmt.Errorf("syncwire: twig %d slot %d DEAD with a zero leaf hash", c.TwigID, local)
 			}
 			leaves[i] = r.LeafHash
 		default:

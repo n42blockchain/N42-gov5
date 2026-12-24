@@ -87,6 +87,9 @@ func BuildSnapshot(ctx context.Context, db kv.RoDB, chainID uint64, genesis type
 		if err := tree.VerifyPersistedValues(tx); err != nil {
 			return fmt.Errorf("v11: authenticate QMDB live entries: %w", err)
 		}
+		if tree.LastTwigDead() { // its one record would not settle next_slot
+			return errors.New("v11: the last twig is full without a live slot; a later block is served")
+		}
 		md := qmdb.PortableSnapshotMetadata{
 			ChainID: chainID, GenesisHash: qmdb.Hash(genesis), BlockNumber: number, BlockHash: qmdb.Hash(hash),
 			Root: tree.Root(), NextSlot: tree.NextSlot(),

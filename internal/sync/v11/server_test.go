@@ -245,3 +245,69 @@ func TestRefreshKeepsItsDistance(t *testing.T) {
 		t.Fatal("no build after the least time")
 	}
 }
+
+// What the padding check leaves open, the records of the last twig settle: a slot
+// that was never appended has a zero leaf, and a hollow record shows no slots.
+func TestLastTwigSettlesNextSlot(t *testing.T) {
+	last := func(snap *Snapshot) syncwire.TwigChunk {
+		id := snap.TwigCount() - 1
+		chunks, _, err := readTwigs(t, snap, syncwire.TwigsRequest{PivotHash: snap.PivotHash, FirstTwig: id, TwigCount: 1, FromSlot: id * syncwire.TwigSize})
+		if err != nil || len(chunks) != 1 {
+			t.Fatalf("last twig: %d chunks, %v", len(chunks), err)
+		}
+		return chunks[0]
+	}
+	snap := testSnapshot(t, syncwire.TwigSize+40, false)
+	want, c := snap.Twigs[1].Roots, last(snap)
+	if err := syncwire.VerifyTwig(c, want, snap.NextSlot); err != nil {
+		t.Fatal(err)
+	}
+	more := c
+	more.Records = append(append([]syncwire.Record(nil), c.Records...), syncwire.Record{Kind: syncwire.KindDead})
+	if syncwire.VerifyTwig(more, want, snap.NextSlot+1) == nil {
+		t.Error("next_slot one too high taken with a DEAD zero leaf")
+	}
+	fewer := c
+	fewer.Records = c.Records[:len(c.Records)-1]
+	if syncwire.VerifyTwig(fewer, want, snap.NextSlot-1) == nil {
+		t.Error("next_slot one too low taken")
+	}
+
+	// 40 slots, all dead: claimed as a full twig with one hollow record.
+	tree := qmdb.New()
+	for i := range 40 {
+		tree.Set(qmdb.Hash{byte(i + 1)}, []byte{1})
+	}
+	for i := range 40 {
+		tree.Delete(qmdb.Hash{byte(i + 1)})
+	}
+	dead := deadSnapshot(t, tree)
+	leafRoot := dead.Twigs[0].Roots.LeafRoot
+	hollow := syncwire.TwigChunk{Records: []syncwire.Record{{Kind: syncwire.KindHollow, LeafRoot: leafRoot}}}
+	if err := syncwire.VerifyTwig(last(dead), dead.Twigs[0].Roots, 40); err != nil {
+		t.Fatal(err)
+	}
+	if syncwire.VerifyTwig(hollow, dead.Twigs[0].Roots, syncwire.TwigSize) == nil {
+		t.Error("a hollow last twig taken as proof of a full one")
+	}
+	if err := syncwire.VerifyTwig(hollow, dead.Twigs[0].Roots, syncwire.TwigSize+1); err != nil {
+		t.Errorf("a hollow twig below the last one refused: %v", err)
+	}
+	if tree.LastTwigDead() {
+		t.Error("40 slots are not a full twig")
+	}
+}
+
+func deadSnapshot(t *testing.T, tree *qmdb.Tree) *Snapshot {
+	t.Helper()
+	var buf bytes.Buffer
+	md := qmdb.PortableSnapshotMetadata{ChainID: 1144, BlockNumber: 7, BlockHash: qmdb.Hash{7}, Root: tree.Root(), NextSlot: tree.NextSlot()}
+	if _, err := qmdb.WritePortableSnapshotTombstone(&buf, md, tree, nil); err != nil {
+		t.Fatal(err)
+	}
+	h, twigs, err := syncwire.TwigsFromPortable(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewSnapshot(h.BlockNumber, types.Hash(h.BlockHash), types.Hash(h.Root), h.NextSlot, twigs)
+}
