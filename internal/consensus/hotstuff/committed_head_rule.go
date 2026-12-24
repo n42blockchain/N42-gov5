@@ -291,6 +291,9 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 				e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk})
 			}
 			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
+		} else if present && e.profile1() && e.passedByMarker(rc, e.ch.aboveView) {
+			e.ch.waiting.add(waitingCommit{hash: rc, view: e.ch.aboveView, walk: e.ch.aboveWalk, late: true})
+			rc, e.ch.aboveMarker = types.Hash{}, types.Hash{}
 		} else if !found && present && e.profile1() && e.ch.src.stored == rc && len(e.ch.waiting.list) == 0 && e.leadsTo(hash, rc) {
 			// Committed below the marker. While other commits wait for their link, this
 			// one holds the votes for them too.

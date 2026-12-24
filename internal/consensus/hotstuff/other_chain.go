@@ -85,7 +85,9 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	if err != nil || !present || h == marker {
 		return nil
 	}
-	other, noPlace, whole := e.notOnOneChain(h, marker, num, e.openCommits(h, marker))
+	// A late one without a header holds nothing (late_commits.go).
+	open := slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool { return c.late && !c.placed })
+	other, noPlace, whole := e.notOnOneChain(h, marker, num, open)
 	if whole && len(other) > 0 {
 		n, _, _ := e.headerOrLink(other[0].hash)
 		e.noteForkedCommit(other[0].hash, n, h, h)

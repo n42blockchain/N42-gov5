@@ -170,11 +170,6 @@ func (e *ConsensusEngine) takeLowerCommits(certs []*QuorumCertificate) {
 		}
 		log.Warn("hotstuff: the record holds a commit without its header, the votes wait for it", "view", qc.View, "block", qc.BlockHash)
 		e.noteCommitted(qc)
-		for i := range e.ch.waiting.list {
-			if c := &e.ch.waiting.list[i]; c.hash == qc.BlockHash {
-				c.late = false // it held the votes before the stop
-			}
-		}
 	}
 }
 

@@ -52,9 +52,9 @@ type waitingCommit struct {
 	// num is its height, once placed (its header was found).
 	num    uint64
 	placed bool
-	// late: it came after the marker's commit of a later view. It holds no vote then: it is
-	// below the marker, or the marker was past it before it was known.
-	late bool
+	// late: its header is not here and its view is not above the one of the marker's commit.
+	// It holds no vote and is only compared (late_commits.go); looked: in a pass already.
+	late, looked bool
 }
 
 // markerPass goes down the marker's headers once for all commits below the marker:
@@ -72,19 +72,27 @@ type waitingCommits struct {
 	asked int  // the entry the next request for a header begins with
 	full  bool // an entry was given up since the list was last below its bound
 	pass  markerPass
+
+	// Of the late ones.
+	lateFull  bool
+	lateAsked int // as asked
+	lateTurn  bool
+	latePass  latePass
 }
 
 func (w *waitingCommits) add(c waitingCommit) {
 	if _, ok := w.index[c.hash]; ok {
 		return
 	}
-	if len(w.list) >= maxWaitingCommits {
+	if c.late {
+		w.roomForLate()
+	} else if middle := w.middle(); middle >= 0 {
 		if !w.full {
 			w.full = true
 			log.Warn("hotstuff: too many commits wait for their link, one of them is no longer compared",
-				"block", w.list[len(w.list)/2].hash, "view", w.list[len(w.list)/2].view, "limit", maxWaitingCommits)
+				"block", w.list[middle].hash, "view", w.list[middle].view, "limit", maxWaitingCommits)
 		}
-		w.removeAt(len(w.list) / 2)
+		w.removeAt(middle)
 	} else {
 		w.full = false
 	}
@@ -97,6 +105,24 @@ func (w *waitingCommits) add(c waitingCommit) {
 		at--
 	}
 	w.list = slices.Insert(w.list, at, c)
+}
+
+// middle is the entry to give up when the list is full, -1 while there is room. The late
+// ones do not count: they have a bound of their own.
+func (w *waitingCommits) middle() int {
+	if len(w.list) < maxWaitingCommits {
+		return -1
+	}
+	var others []int
+	for i, c := range w.list {
+		if !c.late {
+			others = append(others, i)
+		}
+	}
+	if len(others) < maxWaitingCommits {
+		return -1
+	}
+	return others[len(others)/2]
 }
 
 func (w *waitingCommits) removeAt(i int) {
@@ -117,8 +143,9 @@ func (w *waitingCommits) remove(h types.Hash) (c waitingCommit, ok bool) {
 // nextUnplacedCommit is one waiting commit whose header is not here, a different one with
 // each call, so that one nobody serves does not keep the others back. Where the header
 // is at or below the marker its link is taken, above it the block is imported, and asked
-// for until it is, or held back (known_commits.go). After a
-// restart the list is empty and nothing is asked for.
+// for until it is, or held back (known_commits.go). The late ones hold nothing and get
+// every second call while others wait. After a restart the list is empty and nothing is
+// asked for.
 func (e *ConsensusEngine) nextUnplacedCommit() (h types.Hash, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -126,16 +153,25 @@ func (e *ConsensusEngine) nextUnplacedCommit() (h types.Hash, ok bool) {
 		return types.Hash{}, false
 	}
 	w := &e.ch.waiting
-	for i := range w.list {
-		at := (w.asked + i) % len(w.list)
-		h = w.list[at].hash
-		if _, _, known := e.headerOrLink(h); !known || e.onlyLinked(h) {
-			w.asked = at + 1
-			if m := e.missingLink(h); m != (types.Hash{}) {
-				h = m
+	w.lateTurn = !w.lateTurn
+	for _, late := range []bool{!w.lateTurn, w.lateTurn} {
+		asked := &w.asked
+		if late {
+			asked = &w.lateAsked
+		}
+		for i := range w.list {
+			at := (*asked + i) % len(w.list)
+			if h = w.list[at].hash; w.list[at].late != late {
+				continue
 			}
-			e.askForHeader(nil, h, 0)
-			return h, true
+			if _, _, known := e.headerOrLink(h); !known || e.onlyLinked(h) {
+				*asked = at + 1
+				if m := e.missingLink(h); m != (types.Hash{}) {
+					h = m
+				}
+				e.askForHeader(nil, h, 0)
+				return h, true
+			}
 		}
 	}
 	return types.Hash{}, false
@@ -147,10 +183,14 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 	if h == e.ch.aboveMarker {
 		return
 	}
+	if e.passedByMarker(h, view) {
+		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h), late: true})
+		return
+	}
 	if view < e.ch.aboveView {
 		// It comes late, so the walks may have passed its height: begin again. The
 		// marker may have passed the higher one since; this one waits all the same.
-		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h), late: view <= e.markerView()})
+		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h)})
 		e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 		for i := range e.ch.waiting.list {
 			e.ch.waiting.list[i].walk = newLineWalk(e.ch.waiting.list[i].hash)
@@ -164,12 +204,26 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 	e.ch.aboveMarker, e.ch.aboveView, e.ch.aboveWalk = h, view, newLineWalk(h)
 }
 
+// passedByMarker reports whether h, not the marker, has no header here and view is not above
+// the one of the marker's commit. Without the view of that nothing is passed. Caller must
+// hold e.mu.
+func (e *ConsensusEngine) passedByMarker(h types.Hash, view ViewNumber) bool {
+	if e.ch.chain == nil || view > e.markerView() || h == e.canonicalHeadHash() {
+		return false
+	}
+	_, _, here := e.headerOrLink(h)
+	return !here
+}
+
 // settleWaitingCommits follows the chain of aboveMarker down to the canonical one,
 // which it must meet, and looks for the waiting commits on both. A header of the
 // first is read once, unless a commit comes late. A waiting commit above the marker
 // becomes aboveMarker when there is none. Caller must hold e.mu.
 func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Hash, present bool) {
 	w := &e.ch.waiting
+	if present && len(w.list) > 0 {
+		e.setLate(e.markerView())
+	}
 	if e.ch.aboveMarker != (types.Hash{}) {
 		if present && e.ch.aboveWalk.lowest < markerNum {
 			// The marker rose past the place reached, so it is compared from the top.
@@ -305,7 +359,7 @@ func (e *ConsensusEngine) passedOver(top types.Hash, view ViewNumber, open []wai
 func (e *ConsensusEngine) belowTheLock() (missing types.Hash, leftOut string) {
 	open := slices.DeleteFunc(e.openCommits(types.Hash{}, e.canonicalHeadHash()), func(c waitingCommit) bool {
 		_, _, here := e.headerOrLink(c.hash)
-		return here
+		return here || c.late
 	})
 	lock := e.highestLock()
 	if len(open) == 0 || lock.View == 0 || e.heldCommit(lock.BlockHash) {

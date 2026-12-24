@@ -1024,6 +1024,7 @@ func (s *Service) Start() error {
 			return fmt.Errorf("write the missing committed-head marker: %w", err)
 		}
 		s.takeStoredCommits()
+		ce.compareLateCommits()
 		s.startViewQueued = ce.CurrentView() != view
 		s.commitConflictFound(ce.commitAgainstLock())
 	}
