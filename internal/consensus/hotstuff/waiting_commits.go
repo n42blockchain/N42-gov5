@@ -7,9 +7,9 @@
 // A commit below it is not forgotten: it stays on a list until headers or the
 // canonical chain show it on the chain of a later commit. Shown beside that
 // chain, it is an alarm and no block gets a vote any more. Views and heights
-// alone never remove a commit from the list. The list and the alarm are in memory
-// only: after a restart both begin anew from the record and the certificates that
-// come.
+// alone never remove a commit from the list. The list is in memory only: after a
+// restart it begins anew from the record and the certificates that come. The alarm
+// becomes the durable halt (found_fork.go).
 //
 // Below the marker the marker's own headers say what is committed. Where one is
 // missing, a canonical row that names the commit counts too. A row that names
@@ -158,10 +158,10 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 				// The marker's chain answers from here on.
 				if n == markerNum {
 					if at.next != marker {
-						e.noteForkedCommit(e.ch.aboveMarker, n, marker)
+						e.noteForkedCommit(e.ch.aboveMarker, n, marker, marker)
 					}
 				} else if v, other := e.belowOnChain(at.next, n, marker, markerNum); v == headRefuse {
-					e.noteForkedCommit(e.ch.aboveMarker, n, other)
+					e.noteForkedCommit(e.ch.aboveMarker, n, other, marker)
 				}
 				break
 			}
@@ -189,7 +189,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			w.removeAt(w.turn)
 			continue
 		} else if c.num >= e.ch.aboveWalk.lowest {
-			e.noteForkedCommit(c.hash, c.num, e.ch.aboveMarker)
+			e.noteForkedCommit(c.hash, c.num, e.ch.aboveMarker, e.ch.aboveMarker)
 		}
 		w.turn++
 	}
@@ -240,7 +240,7 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 			} else if c.hash == there {
 				w.removeAt(i)
 			} else {
-				e.noteForkedCommit(c.hash, n, there)
+				e.noteForkedCommit(c.hash, n, there, marker)
 			}
 		}
 	}
@@ -280,16 +280,4 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 		}
 		p.at, p.num = marker, markerNum
 	}
-}
-
-// noteForkedCommit records a verified commit shown beside the chain of another
-// one. It lasts until a restart: which of the two is right is not decided here.
-func (e *ConsensusEngine) noteForkedCommit(h types.Hash, num uint64, other types.Hash) {
-	if e.ch.forked != (types.Hash{}) {
-		return
-	}
-	e.ch.forked = h
-	metricCommittedHeadForked.Inc()
-	log.Error("ALARM hotstuff: two verified commits are on different chains; no block gets a vote",
-		"committedBlock", h, "committedNumber", num, "other", other)
 }

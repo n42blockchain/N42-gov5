@@ -124,6 +124,7 @@ func (e *ConsensusEngine) takeHeaderLink(hdr *block.Header) {
 		e.ch.gap = types.Hash{}
 	}
 	e.committedHead() // goes on with the walk, up to the next gap
+	e.proveFork()
 	e.retryCommittedHeadWaits("header link")
 	log.Info("hotstuff: took the height and parent of a missing header from its fetched block", "block", h, "number", num,
 		"waitEnded", e.ch.gap == (types.Hash{}) && e.ch.aboveMarker == (types.Hash{}) && len(e.ch.waiting.list) == 0 && e.ch.forked == (types.Hash{}))

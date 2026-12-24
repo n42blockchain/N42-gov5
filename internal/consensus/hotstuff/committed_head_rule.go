@@ -132,6 +132,8 @@ type committedHeadState struct {
 	waiting waitingCommits
 	// forked: a verified commit found beside the chain of another one.
 	forked types.Hash
+	// fork: the two commits of forked, and the halt they lead to (found_fork.go).
+	fork foundFork
 	// gap: a block below the marker whose header is missing while a canonical row
 	// names another block than the one asked for.
 	gap    types.Hash
@@ -263,7 +265,7 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 				v = e.ancestorOfCommitted(rc, n, num, hash)
 			}
 			if e.profile1() && v == headRefuse {
-				e.noteForkedCommit(rc, n, hash)
+				e.noteForkedCommit(rc, n, hash, hash)
 				return num, hash, present, headWait
 			}
 			if e.profile1() && v == headWait {

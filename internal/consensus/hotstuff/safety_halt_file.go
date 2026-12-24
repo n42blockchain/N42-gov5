@@ -73,11 +73,17 @@ func syncHaltDir(dataDir string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// haltRecord is a halt still to be written.
+type haltRecord struct{ dataDir, evidence string }
+
 // recordSafetyHalt writes the halt file. A failed write is tried again until
-// it succeeds or the service stops: until then only this process knows that
-// the node must stay halted.
+// it succeeds, for the last time when the service stops: until then only this
+// process knows that the node must stay halted.
 func (s *Service) recordSafetyHalt(evidence string) {
-	dataDir := s.engine.DataDir()
+	s.recordSafetyHaltIn(s.engine.DataDir(), evidence)
+}
+
+func (s *Service) recordSafetyHaltIn(dataDir, evidence string) {
 	err := writeSafetyHaltFile(dataDir, evidence)
 	if err == nil {
 		return
@@ -87,6 +93,7 @@ func (s *Service) recordSafetyHalt(evidence string) {
 	if errors.Is(err, errNoHaltDataDir) {
 		return
 	}
+	s.haltUnwritten.Store(&haltRecord{dataDir, evidence})
 	every := haltFileRetry
 	go func() {
 		for {
@@ -95,12 +102,27 @@ func (s *Service) recordSafetyHalt(evidence string) {
 				return
 			case <-time.After(every):
 			}
-			if err := writeSafetyHaltFile(dataDir, evidence); err == nil {
-				log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(dataDir))
+			if s.writeHaltAgain() {
 				return
 			}
 		}
 	}()
+}
+
+// writeHaltAgain writes a halt that is not on disk yet, and reports whether none is
+// left to write.
+func (s *Service) writeHaltAgain() bool {
+	r := s.haltUnwritten.Load()
+	if r == nil {
+		return true
+	}
+	if err := writeSafetyHaltFile(r.dataDir, r.evidence); err != nil {
+		log.Error("hotstuff: safety halt still NOT recorded on disk", "err", err)
+		return false
+	}
+	s.haltUnwritten.Store(nil)
+	log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(r.dataDir))
+	return true
 }
 
 // restoreSafetyHalt halts the node when dataDir holds the halt file, or when

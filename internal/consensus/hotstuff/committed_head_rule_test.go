@@ -121,6 +121,10 @@ func (c *fakeCommittedChain) HeaderInfo(h types.Hash) (uint64, types.Hash, bool)
 	return hdr.num, hdr.parent, ok
 }
 
+func (c *fakeCommittedChain) BoundHeader(h types.Hash) (uint64, types.Hash, bool) {
+	return c.HeaderInfo(h)
+}
+
 func (c *fakeCommittedChain) CanonicalHash(n uint64) (types.Hash, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

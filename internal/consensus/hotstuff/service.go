@@ -846,6 +846,8 @@ type Service struct {
 	// safetyHalted is set by a conflicting commit (safety_halt.go): no block
 	// production and no outbound consensus message afterwards.
 	safetyHalted atomic.Bool
+	// haltUnwritten: the evidence of a halt whose file could not be written yet.
+	haltUnwritten atomic.Pointer[haltRecord]
 	// restoreHalted is set when a lock kept unverified at restore failed a
 	// later authoritative check (AM50): no outbound consensus message, the
 	// service context is cancelled, and the failure marker refuses the next
@@ -972,6 +974,7 @@ func (s *Service) Start() error {
 	}
 	s.engine.Engine().SetRestoreFailureSink(s.restoreFailureSink)
 	s.restoreSafetyHalt(s.engine.DataDir())
+	s.engine.Engine().setForkHalt(s.haltOnFoundFork(s.engine.DataDir()))
 	if err := s.openVoteStore(); err != nil {
 		return err
 	}
@@ -1062,6 +1065,7 @@ func (s *Service) Start() error {
 func (s *Service) Stop() {
 	s.cancel()
 	s.wg.Wait()
+	s.writeHaltAgain()
 
 	// Final state persist. NOT on s.ctx — that was just cancelled, and MDBX
 	// will not begin a write transaction on a cancelled context.
@@ -1426,7 +1430,8 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 // MsgCommitVote, so this function's tracking -- gated to Proposal/PrepareQC,
 // which never arrive via that path -- never double-counts).
 func (s *Service) handleBroadcast(output EngineOutput, tDeq time.Time) {
-	if output.Message == nil || s.p2p == nil {
+	// Halted since handleOutput let it pass.
+	if output.Message == nil || s.p2p == nil || s.haltDropsOutput(output) {
 		return
 	}
 	msgType := output.Message.Type
@@ -1591,7 +1596,8 @@ func timeoutPublishPeerTarget(quorumSize int) int {
 // MsgCommitVote only -- Proposal/PrepareQC are tracked in handleBroadcast
 // instead, since they arrive here only via OutputBroadcast, not this path).
 func (s *Service) handleSendToValidator(output EngineOutput, tDeq time.Time) {
-	if output.Message == nil || s.p2p == nil {
+	// Halted since handleOutput let it pass.
+	if output.Message == nil || s.p2p == nil || s.haltDropsOutput(output) {
 		return
 	}
 

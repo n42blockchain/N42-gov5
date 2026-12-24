@@ -40,6 +40,9 @@ type commitSources struct {
 	waitsForCommit bool
 	// conflict: a verified commit and the lock are on different chains.
 	conflict *consensus.ConflictingCommitError
+	// unproven: they seem to be, but it is not proven. The votes wait, and each round
+	// of commit_ask.go looks again.
+	unproven bool
 	// markerErr and storedErr are the errors logged of the marker and of the stored
 	// commit, empty while the source can be used.
 	markerErr, storedErr string
@@ -68,7 +71,7 @@ func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 // Caller must hold e.mu.
 func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
 	s := &e.ch.src
-	if s.conflict != nil {
+	if s.conflict != nil || s.unproven {
 		return false
 	}
 	if !present && s.known.view == 0 {
@@ -92,6 +95,7 @@ func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
 // another source vote again: its lock is not above it, or the lock's block is c or a
 // descendant. Two chains are kept as a conflict. Caller must hold e.mu.
 func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
+	e.ch.src.unproven = false
 	lock := e.highestLock()
 	if view > lock.View || lock.BlockHash == c {
 		return true
@@ -117,6 +121,12 @@ func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
 		if at == low {
 			return num >= cNum
 		}
+	}
+	if !e.commitBesideLock(c, view, lock) {
+		e.ch.src.unproven = true
+		log.Warn("hotstuff: a verified commit and the lock are not shown to be on one chain, a signature or a header is missing; the votes wait",
+			"committedBlock", c, "committedView", view, "lock", lock.BlockHash, "lockView", lock.View)
+		return false
 	}
 	e.ch.src.conflict = &consensus.ConflictingCommitError{Target: c, TargetNumber: cNum, Height: min(num, cNum),
 		Committed: lock.BlockHash, Incoming: c, CommittedHead: lock.BlockHash, CommittedHeadNumber: num}
@@ -165,12 +175,16 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 	if !e.profile1() || e.ch.chain == nil {
 		return false, nil, nil
 	}
-	e.committedHead()
 	s := &e.ch.src
+	if s.unproven {
+		e.endsWait(s.known.hash, s.known.view)
+	}
+	e.committedHead()
+	e.proveFork()
 	if s.conflict != nil {
 		return true, nil, s.conflict
 	}
-	if s.waitsForCommit && s.known.view != 0 {
+	if (s.waitsForCommit || s.unproven) && s.known.view != 0 {
 		for _, h := range []types.Hash{s.known.hash, e.highestLock().BlockHash} {
 			if _, _, ok := e.ch.chain.HeaderInfo(h); !ok {
 				need = append(need, h)
@@ -190,7 +204,7 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 			need = e.askForHeader(need, e.ch.gap, e.ch.gapNum)
 		}
 	}
-	return s.waitsForCommit, need, nil
+	return s.waitsForCommit || s.unproven, need, nil
 }
 
 // lockMissing reports whether h is the block of the lock, or of the entry

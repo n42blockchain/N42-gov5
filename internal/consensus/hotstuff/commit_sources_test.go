@@ -122,6 +122,7 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 		ends     bool
 		conflict bool
 		wantLock ViewNumber
+		unsigned bool // the signatures of the lock are not good
 	}{
 		{name: "a: above the lock", lock: 18, lockOn: aaHash(18), commit: 19, ends: true, wantLock: 19},
 		{name: "a: above a genesis lock, header missing", commit: 19, missing: aaHash(19), ends: true, wantLock: 19},
@@ -130,6 +131,8 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 		{name: "b: the lock on the same block", lock: 20, lockOn: aaHash(19), commit: 19, ends: true, wantLock: 20},
 		{name: "neither: another chain", lock: 20, lockOn: types.Hash{0xB2}, commit: 19, conflict: true, wantLock: 20},
 		{name: "neither: the same view, another block", lock: 19, lockOn: types.Hash{0xB1}, commit: 19, conflict: true, wantLock: 19},
+		{name: "neither: another chain, by a lock that does not verify", lock: 20, lockOn: types.Hash{0xB2}, commit: 19, wantLock: 20, unsigned: true},
+		{name: "neither: the same view, by a lock that does not verify", lock: 19, lockOn: types.Hash{0xB1}, commit: 19, wantLock: 19, unsigned: true},
 		{name: "neither: the lock's header is missing", lock: 20, lockOn: aaHash(20), commit: 19, missing: aaHash(20), wantLock: 20},
 		{name: "a: an entry certificate without its block is no lock", entry: aaHash(20), commit: 19, missing: aaHash(20), ends: true, wantLock: 19},
 		{name: "b: the entry certificate's block descends", entry: aaHash(20), commit: 19, ends: true, wantLock: 19},
@@ -143,10 +146,15 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 			a.e.SetCommittedChain(c)
 			a.e.mu.Lock()
 			if tc.lock != 0 {
-				a.e.roundState.UpdateLockedQC(&QuorumCertificate{View: tc.lock, BlockHash: tc.lockOn})
+				lock := p1VoteQC(t, a.setup, p1TestIdentity, tc.lock, tc.lockOn)
+				if tc.unsigned {
+					lock.AggregateSignature = p1VoteQC(t, a.setup, p1TestIdentity, 7, tc.lockOn).AggregateSignature
+				}
+				a.e.roundState.UpdateLockedQC(&lock)
 			}
 			if tc.entry != (types.Hash{}) {
-				a.e.entryQC = &QuorumCertificate{View: 20, BlockHash: tc.entry}
+				entry := p1VoteQC(t, a.setup, p1TestIdentity, 20, tc.entry)
+				a.e.entryQC = &entry
 			}
 			a.e.mu.Unlock()
 			if v := chVerdict(a.e, aaHash(20)); v != headWait || !waitsForCommit(t, a.e) {
@@ -182,6 +190,12 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 				var ce *consensus.ConflictingCommitError
 				if !errors.As(conflict, &ce) || ce.Target != q.BlockHash {
 					t.Fatalf("conflict %v", conflict)
+				}
+				return
+			}
+			if tc.unsigned {
+				if len(need) != 0 {
+					t.Fatalf("needs %x", need)
 				}
 				return
 			}
