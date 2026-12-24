@@ -95,7 +95,10 @@ func TestSignMergeDiscardsWrongNumberAndDuplicateAndBadCheck(t *testing.T) {
 		dup.Number = 5
 		sigChannel <- dup
 
-		time.Sleep(20 * time.Millisecond)
+		// The duplicate is last: once it is taken, the three before it are checked.
+		for len(sigChannel) > 0 {
+			time.Sleep(time.Millisecond)
+		}
 		cancel()
 	}()
 
