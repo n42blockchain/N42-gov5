@@ -71,7 +71,7 @@ func checkUnread(t *testing.T, tx kv.RwTx, hash types.Hash, n uint64) {
 			t.Fatal(err)
 		}
 	}
-	if body, verr, rerr := read(tx); !errors.Is(verr, errRecordLength) || !errors.Is(rerr, errRecordLength) || len(body.Verifiers) != 0 || len(body.Rewards) != 0 {
+	if body, verr, rerr := read(tx); !errors.Is(verr, ErrRecordLength) || !errors.Is(rerr, ErrRecordLength) || len(body.Verifiers) != 0 || len(body.Rewards) != 0 {
 		t.Errorf("records of another length: %+v, %v, %v", body, verr, rerr)
 	}
 }
