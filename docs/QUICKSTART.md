@@ -370,3 +370,18 @@ curl -X POST -H "Content-Type: application/json" \
   --data '{"jsonrpc":"2.0","method":"eth_syncing","params":[],"id":1}' \
   http://localhost:8545
 ```
+
+### Q: 日志出现 "Block rewards not computed"（damaged record / 记录损坏）？
+
+A: 节点读不出自己数据库里的一条记录（某个旧区块的 verifiers，或某个地址的 deposit），
+因此算不出该奖励区块的奖励。节点会停在这个区块之下并不断重试：区块本身没有错，
+也不会被标记为坏块。错误信息里有对应的区块号或地址。
+
+1. 先看磁盘和内存（`dmesg`、SMART）。如果只是临时读取失败，恢复后节点会自动继续。
+2. 如果错误一直重复，说明记录已损坏，重试不会修复它。停止节点，保留旧目录，然后：
+   - 用自己在损坏之前做的备份恢复**整个**数据目录，再启动，让节点同步到最新；
+   - 没有这样的备份时，用一个新的空目录重新同步。
+   - Profile 1 链还可以用 state bundle（`init-snapshot`）初始化新的空目录。
+     其他链没有 state bundle。
+3. 不要手工修改数据库里的表，也不要只恢复其中一部分。
+4. HotStuff 验证者不能从备份恢复：按 `docs/CHAIN94_OPERATOR_RULES.md` 的 R1 和 R5 重建。
