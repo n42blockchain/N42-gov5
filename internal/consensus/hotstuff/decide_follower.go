@@ -66,7 +66,8 @@ type DecideFollower struct {
 	// The rounds of asking: how many found nothing, the place the next one
 	// begins at, and its time. Used by the tip poll loop only.
 	askedInVain, askNext int
-	answersInVain        int // the peers' answers in those rounds
+	answersInVain        int       // the peers' answers in those rounds
+	answeredSince        time.Time // the first of them
 	resumeWait           time.Duration
 	resumeDue            time.Time
 

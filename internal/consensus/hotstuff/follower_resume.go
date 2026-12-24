@@ -33,9 +33,9 @@ const (
 	maxResumeStep = 4096
 	// maxResumeWalk bounds the headers read from the executed head down.
 	maxResumeWalk = 1 << 22
-	// resumeAlarmAfter rounds that peers answered without a certificate are an
-	// ERROR.
-	resumeAlarmAfter = 3
+	// Peers that answer without a certificate for resumeAlarmAfter, in several
+	// rounds, are an ERROR. Before that they may be behind themselves.
+	resumeAlarmAfter = 10 * time.Minute
 	// runRetryEvery is the least time from a run that failed to the next one that
 	// a commit asks for: each reads the headers of the whole run.
 	runRetryEvery = 10 * time.Second
@@ -144,11 +144,14 @@ func (f *DecideFollower) resume(ctx context.Context, ask bool) bool {
 					"committed", r.committed, "applied", r.applied)
 			}
 		} else {
+			if f.askedInVain == 0 {
+				f.answeredSince = time.Now()
+			}
 			f.askedInVain++
 			f.answersInVain += answers
-			if f.askedInVain >= resumeAlarmAfter && f.rare.Due(types.Hash{}) {
-				log.Error("hotstuff: peers have no certificate for the blocks this follower executed above its last commit and it cannot go on; "+
-					"this data directory must be synced again",
+			if time.Since(f.answeredSince) >= resumeAlarmAfter && f.rare.Due(types.Hash{}) {
+				log.Error("hotstuff: peers have no certificate for the blocks this follower executed above its last commit; it keeps asking, "+
+					"but if the peers are up to date, this data directory must be synced again",
 					"committed", r.committed, "applied", r.applied, "rounds", f.askedInVain, "answers", f.answersInVain)
 			}
 		}

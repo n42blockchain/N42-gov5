@@ -208,8 +208,7 @@ func TestFollowerCommitsVeryLongRun(t *testing.T) {
 	}
 }
 
-// Rounds of asking that find nothing are reported from the third one on, at
-// most every ten minutes, and come at intervals up to 64 seconds.
+// Rounds of asking that find nothing come at intervals up to 64 seconds.
 func TestFollowerAsksAgainEverMoreRarely(t *testing.T) {
 	f, _, _ := resumeFixture(t, 20, 400, certAt(0, 0, nil, false))
 	rounds := 0
@@ -225,14 +224,6 @@ func TestFollowerAsksAgainEverMoreRarely(t *testing.T) {
 		f.resumeAgain(f.resumeDue.Add(-time.Second)) // too early
 		if rounds != i+1 || f.resumed || f.resumeWait != wait*time.Second {
 			t.Fatalf("round %d: %d rounds, wait %v", i+1, rounds, f.resumeWait)
-		}
-		if i+1 < resumeAlarmAfter {
-			if !f.rare.Due(types.Hash{}) {
-				t.Fatalf("reported after %d rounds", i+1)
-			}
-			f.rare = consensus.RareLog{}
-		} else if f.rare.Due(types.Hash{}) {
-			t.Fatalf("not reported after %d rounds", i+1)
 		}
 		now = f.resumeDue
 	}
@@ -269,7 +260,7 @@ func TestFollowerRoundOfAskingEnds(t *testing.T) {
 }
 
 // Rounds that no peer answers do not count: the line then says that there is no peer
-// to ask. The ERROR gives the number of answers.
+// to ask. The ERROR comes after ten minutes of answers and gives their number.
 func TestFollowerCountsAnsweredRounds(t *testing.T) {
 	f, _, _ := resumeFixture(t, 20, 400, certAt(0, 0, nil, false))
 	answers := 0
@@ -286,13 +277,20 @@ func TestFollowerCountsAnsweredRounds(t *testing.T) {
 		}
 	}
 	answers = 2
-	for i, want := range []int{0, 0, 1, 0} {
-		if n := round("must be synced again"); n != want {
+	for i := range 4 { // peers that are behind themselves answer so too
+		if n := round("must be synced again"); n != 0 {
 			t.Fatalf("round %d with answers: %d lines", i+1, n)
 		}
 	}
+	f.answeredSince = f.answeredSince.Add(-resumeAlarmAfter)
+	if n := round("must be synced again"); n != 1 {
+		t.Fatalf("%d lines after %v of answers", n, resumeAlarmAfter)
+	}
+	if n := round("must be synced again"); n != 0 {
+		t.Fatalf("%d lines in the next round", n)
+	}
 	f.rare = consensus.RareLog{}
-	if n := round("answers=90 "); n != 1 { // 5 rounds of 9 blocks, 2 answers each
+	if n := round("answers=126 "); n != 1 { // 7 rounds of 9 blocks, 2 answers each
 		t.Fatalf("the number of answers is not in the line, have %d", f.answersInVain)
 	}
 }
