@@ -109,7 +109,8 @@ func TestLaterCertificateNotAboveACommit(t *testing.T) {
 						t.Fatal("a block beside the commit gets a vote")
 					}
 					for _, s := range halts {
-						if strings.HasPrefix(tc.name, "d: b is") && !strings.Contains(s, "by their own headers") {
+						// Two commits at one height are shown by the ordinary comparison as well.
+						if strings.HasPrefix(tc.name, "d: b is") && !strings.Contains(s, "by their own headers") && !strings.Contains(s, "higher of the two: "+tc.b.Hex()+" number 5") {
 							t.Fatalf("the heights are not named: %q", s)
 						}
 						if !strings.Contains(s, tc.k.Hex()) || !strings.Contains(s, tc.b.Hex()) {

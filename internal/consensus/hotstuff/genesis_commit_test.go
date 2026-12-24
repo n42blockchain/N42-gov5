@@ -19,20 +19,15 @@ import (
 // A marker, a block joined at, a CommitQC on the way or another genesis say that it is not;
 // what is missing or unreadable says nothing, which is an error and not a yes.
 func TestOnlyGenesisCommitted(t *testing.T) {
-	sealed := func(num uint64, parent types.Hash, view ViewNumber, qc *QuorumCertificate) *block.Header {
-		h := ffHeader(t, num, parent, view, qc)
-		h.Extra = append(h.Extra, make([]byte, extraSealLen)...)
-		return h
-	}
-	genesis := sealed(0, types.Hash{0xEE}, 0, nil)
-	b1 := sealed(1, genesis.Hash(), 1, nil)
-	b2 := sealed(2, b1.Hash(), 3, nil)
+	genesis := ffHeader(t, 0, types.Hash{0xEE}, 0, nil)
+	b1 := ffHeader(t, 1, genesis.Hash(), 1, nil)
+	b2 := ffHeader(t, 2, b1.Hash(), 3, nil)
 	qc := p1CommitQC(t, newTestSetup(t, 4), p1TestIdentity, 1, b1.Hash())
-	onCommit := sealed(2, b1.Hash(), 4, &qc)
-	aboveCommit := sealed(3, onCommit.Hash(), 5, nil)
-	b2OfOther := sealed(2, sealed(1, types.Hash{0xBB}, 1, nil).Hash(), 3, nil)
-	otherGenesis := sealed(0, types.Hash{0xEF}, 0, nil)
-	b1OfOther := sealed(1, otherGenesis.Hash(), 1, nil)
+	onCommit := ffHeader(t, 2, b1.Hash(), 4, &qc)
+	aboveCommit := ffHeader(t, 3, onCommit.Hash(), 5, nil)
+	b2OfOther := ffHeader(t, 2, ffHeader(t, 1, types.Hash{0xBB}, 1, nil).Hash(), 3, nil)
+	otherGenesis := ffHeader(t, 0, types.Hash{0xEF}, 0, nil)
+	b1OfOther := ffHeader(t, 1, otherGenesis.Hash(), 1, nil)
 
 	marker := func(raw []byte) func(tx kv.RwTx) error {
 		return func(tx kv.RwTx) error {

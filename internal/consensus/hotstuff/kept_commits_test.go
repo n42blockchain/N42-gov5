@@ -41,7 +41,7 @@ func TestHeadCommittedTwiceAcrossARestart(t *testing.T) {
 				}
 				m.stop(false)
 				if list != "kept" {
-					m.update(func(tx kv.RwTx) error {
+					change := func(tx kv.RwTx) error {
 						switch list {
 						case "missing":
 							return tx.Delete(modules.HotStuffState, keptCommitsKey)
@@ -49,7 +49,11 @@ func TestHeadCommittedTwiceAcrossARestart(t *testing.T) {
 							return tx.Put(modules.HotStuffState, keptCommitsKey, []byte{keptCommitsVersion})
 						}
 						return tx.Put(modules.HotStuffState, keptCommitsKey, []byte{9, 9, 9})
-					})
+					}
+					m.update(change)
+					if separate {
+						m.updateVotes(change)
+					}
 				}
 				m.start()
 				if m.s.SafetyHalted() {
@@ -57,7 +61,7 @@ func TestHeadCommittedTwiceAcrossARestart(t *testing.T) {
 				}
 				m.take(27, k)
 				_, _, _ = m.e.WaitsForCommit()
-				if list == "kept" != strings.Contains(m.haltFile(), "view 30,") {
+				if list == "kept" != strings.Contains(m.haltFile(), "a later certificate is not above") { // the other proof may have come already
 					t.Fatalf("file %q", m.haltFile())
 				}
 				m.e.compareLateCommits()

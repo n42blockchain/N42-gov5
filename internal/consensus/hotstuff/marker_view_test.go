@@ -150,6 +150,7 @@ func TestCommitAtAMemberFromASnapshot(t *testing.T) {
 // place by the headers stored with that: it is no commit of another chain.
 func TestCommitBetweenTheMarkerAndTheSnapshotsCertificate(t *testing.T) {
 	m := newFFMember(t, false, 19)
+	m.floor = 2000
 	m.prepare = func(s *Service) {
 		s.commitAsk = commitAsk{}
 		qc := p1CommitQC(t, m.setup, csStartIdentity, 40, m.chain[7].Hash())

@@ -50,7 +50,11 @@ func (p ffProducer) place(tx kv.Tx, h types.Hash) (known, on bool, num uint64, e
 		high, highNum, low, lowNum = marker, markerNum, h, *n
 	}
 	for ; highNum > lowNum; highNum-- {
-		high = rawdb.ReadHeader(tx, high, highNum).ParentHash
+		hdr := rawdb.ReadHeader(tx, high, highNum)
+		if hdr == nil {
+			return true, false, *n, &consensus.MissingLinkError{Hash: high}
+		}
+		high = hdr.ParentHash
 	}
 	if high != low {
 		return true, false, *n, &consensus.ConflictingCommitError{Target: h, TargetNumber: *n, Height: lowNum, Committed: high, Incoming: h,

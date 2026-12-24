@@ -22,6 +22,20 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
+// updateVotes changes the separate vote store of a stopped member.
+func (m *ffMember) updateVotes(f func(tx kv.RwTx) error) {
+	m.t.Helper()
+	db, err := mdbx.NewMDBX(logv3.New()).Path(m.votes).MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{modules.HotStuffState: {}} }).Open(context.Background())
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(context.Background(), f); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
 // The leader forms the CommitQC of its view. On the chain of the commit known here it
 // commits and sends the Decide. On another chain the halt comes first: no Decide leaves,
 // nothing is committed, and lock and last commit stay. The same with commit votes that come
@@ -211,18 +225,6 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/file %v", crash, file), func(t *testing.T) {
 				m := newFFMember(t, true, 26)
 				k := m.k.Hash()
-				votes := func(f func(tx kv.RwTx) error) {
-					t.Helper()
-					db, err := mdbx.NewMDBX(logv3.New()).Path(m.votes).MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB).
-						WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{modules.HotStuffState: kv.TableCfgItem{}} }).Open(context.Background())
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer db.Close()
-					if err := db.Update(context.Background(), f); err != nil {
-						t.Fatal(err)
-					}
-				}
 				// records returns both records of the stopped member.
 				records := func() (r [2]*ConsensusState) {
 					t.Helper()
@@ -230,7 +232,7 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 						return func(tx kv.RwTx) (err error) { r[i], err = LoadConsensusState(tx); return err }
 					}
 					m.update(load(0))
-					votes(load(1))
+					m.updateVotes(load(1))
 					return r
 				}
 				names := func(st *ConsensusState) bool {
@@ -289,11 +291,11 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 					}
 					return put(tx, crash != "vote store left", 40, 31)
 				})
-				votes(func(tx kv.RwTx) error { return put(tx, crash != "chaindata left", 30, 41) })
+				m.updateVotes(func(tx kv.RwTx) error { return put(tx, crash != "chaindata left", 30, 41) })
 				if !file { // a stop before the evidence was written
 					none := func(tx kv.RwTx) error { return tx.Delete(modules.HotStuffState, forkEvidenceKey) }
 					m.update(none)
-					votes(none)
+					m.updateVotes(none)
 					if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
 						t.Fatal(err)
 					}

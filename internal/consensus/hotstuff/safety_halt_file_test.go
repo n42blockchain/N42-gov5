@@ -110,7 +110,7 @@ func TestSafetyHaltFileCutOffIsReplaced(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tc.kept && string(body) != tc.body || !tc.kept && !strings.HasSuffix(string(body), "the wrong side.\n") {
+		if tc.kept && string(body) != tc.body || !tc.kept && !strings.HasSuffix(string(body), text[len(text)-60:]) {
 			t.Fatalf("%s: file %q", name, body)
 		}
 	}

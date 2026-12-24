@@ -18,6 +18,7 @@ import (
 // headers at heights, highest first.
 func anchored(t *testing.T, heights []int) *ffMember {
 	m := newFFMember(t, false, 19)
+	m.floor = 2000 // headers of later views are stored before the first start
 	m.prepare = func(s *Service) {
 		s.commitAsk = commitAsk{} // no round compares meanwhile
 		qc := p1CommitQC(t, m.setup, csStartIdentity, 40, m.chain[7].Hash())

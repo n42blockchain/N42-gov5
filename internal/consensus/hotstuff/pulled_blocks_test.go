@@ -19,7 +19,7 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-// A commit of block 7 is known, and its headers down to block 6. A pulled range is compared
+// A commit of block 7 is known, and its header, which names block 6. A pulled range is compared
 // with it block by block. On its chain everything goes on, also above it. On another chain
 // block 5 goes on, since nothing shows its place yet, and block 6 does not. If the range is
 // certified the member halts, also at each later start, with the halt file and without it.
@@ -32,11 +32,7 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, own vote store %v", tc.name, separate), func(t *testing.T) {
 				m := newFFMember(t, separate, 26)
 				m.record(26, m.commits[4])
-				m.update(func(tx kv.RwTx) error {
-					rawdb.WriteHeader(tx, m.chain[7])
-					rawdb.WriteHeader(tx, m.chain[6])
-					return nil
-				})
+				m.headers(m.chain[7])
 				m.start()
 				m.decide(29, m.chain[7].Hash(), m.commits[7])
 				pulled := m.chain[5:9]
@@ -134,7 +130,7 @@ func TestPulledRangeWhoseEvidenceIsOnlyInTheFile(t *testing.T) {
 		db.fails.Store(1 << 20)
 		m.db = db
 		m.record(26, m.commits[4])
-		m.headers(m.chain[7], m.chain[6])
+		m.headers(m.chain[7])
 		m.start()
 		m.decide(29, m.chain[7].Hash(), m.commits[7])
 		var pulled []*block.Header
