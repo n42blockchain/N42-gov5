@@ -1,0 +1,238 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package hotstuff
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/holiman/uint256"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/testlog"
+)
+
+// linkRig is a member with the marker at height linkTop of a chain of real headers.
+// hdrs[n] is the one at height n; beside is another block at height linkLow.
+type linkRig struct {
+	*waitingRig
+	s      *Service
+	hdrs   []*block.Header
+	beside *block.Header
+	child  types.Hash // of the marker's block
+}
+
+const linkTop, linkLow = 12, 4
+
+func linkHeader(parent types.Hash, num uint64, salt byte) *block.Header {
+	return &block.Header{ParentHash: parent, Number: uint256.NewInt(num), Difficulty: uint256.NewInt(0), Extra: []byte{salt}}
+}
+
+// newLinkRig leaves out the headers at the heights missing.
+func newLinkRig(t *testing.T, missing ...int) *linkRig {
+	r := &linkRig{waitingRig: &waitingRig{t, aaNew(t, 0, 5000, 1), newFakeCommittedChain(p1TestIdentity.GenesisHash)}}
+	r.hdrs = []*block.Header{nil}
+	parent := p1TestIdentity.GenesisHash
+	for n := uint64(1); n <= linkTop; n++ {
+		h := linkHeader(parent, n, 0)
+		r.hdrs = append(r.hdrs, h)
+		r.header(h.Hash(), n, parent)
+		parent = h.Hash()
+	}
+	r.beside = linkHeader(r.hdrs[linkLow-1].Hash(), linkLow, 1)
+	r.chain.commit(parent)
+	r.child = types.Hash{0xCC}
+	r.header(r.child, linkTop+1, parent)
+	for _, n := range missing {
+		r.dropHeader(r.hdrs[n].Hash())
+	}
+	r.a.e.SetCommittedChain(r.chain)
+	h := &HotStuff{engine: r.a.e}
+	r.s = &Service{engine: h}
+	return r
+}
+
+// besideRow puts the row at linkLow on the other block.
+func (r *linkRig) besideRow() {
+	r.chain.mu.Lock()
+	defer r.chain.mu.Unlock()
+	r.chain.canonical[linkLow] = r.beside.Hash()
+}
+
+func (r *linkRig) hash(n int) types.Hash { return r.hdrs[n].Hash() }
+
+func (r *linkRig) links() int {
+	r.a.e.mu.Lock()
+	defer r.a.e.mu.Unlock()
+	return len(r.a.e.ch.links.known)
+}
+
+// waitBelow makes the block at linkLow a late commit, compared through the gaps.
+func (r *linkRig) waitBelow() {
+	r.besideRow()
+	r.commit(r.hash(linkTop), 60)
+	r.commit(r.hash(linkLow), 40)
+	r.want("a commit waits on the list", r.child, headAllow, 1, types.Hash{})
+}
+
+// Each missing header is asked for, its link ends the wait at the last one, and nothing
+// is asked for any more. After a restart it is asked for again.
+func TestHeaderLinksEndTheWait(t *testing.T) {
+	for _, missing := range [][]int{{8}, {8, 6}, {8, 7}} {
+		for range 2 { // the second round is the restarted member
+			r := newLinkRig(t, missing...)
+			lines := testlog.Lines(t, "a header the committed head rule needs is missing", func() {
+				r.waitBelow()
+				for i, n := range missing {
+					for range 3 {
+						r.wantNeed(r.hash(n))
+					}
+					ended := testlog.Lines(t, "waitEnded=true", func() { r.s.NotifyCommittedHeader(r.hdrs[n]) })
+					if last := i == len(missing)-1; len(ended) == 1 != last {
+						t.Fatalf("missing %v, link %d: %d lines of an ended wait", missing, n, len(ended))
+					}
+				}
+			})
+			if len(lines) != len(missing) {
+				t.Fatalf("missing %v: %d lines for the first requests", missing, len(lines))
+			}
+			r.wantNeed()
+			r.want("settled", r.child, headAllow, 0, types.Hash{})
+		}
+	}
+}
+
+// The vote rule for a block below the marker: held at the gap, then allowed for good.
+func TestHeaderLinkEndsAHeldVote(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.besideRow()
+	r.want("at the gap", r.hash(linkLow), headWait, 0, types.Hash{})
+	r.wantNeed(r.hash(8))
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	for range 3 {
+		r.want("with the link", r.hash(linkLow), headAllow, 0, types.Hash{})
+		r.wantNeed()
+	}
+	r.header(r.beside.Hash(), linkLow, r.beside.ParentHash)
+	r.want("the block beside it", r.beside.Hash(), headRefuse, 0, types.Hash{})
+}
+
+// A commit beside the marker's chain is the alarm, whether the link is on the way to it
+// or is the commit's own.
+func TestConflictThroughAHeaderLink(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.header(r.beside.Hash(), linkLow, r.beside.ParentHash)
+	r.besideRow()
+	r.chain.mu.Lock()
+	r.chain.canonical[linkLow] = types.Hash{0xDD} // names neither
+	r.chain.mu.Unlock()
+	r.commit(r.hash(linkTop), 60)
+	r.commit(r.beside.Hash(), 40)
+	r.want("at the gap", r.child, headAllow, 1, types.Hash{})
+	r.wantNeed(r.hash(8))
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	r.want("the other block is there", r.child, headWait, 1, r.beside.Hash())
+
+	r = newLinkRig(t)
+	r.commit(r.beside.Hash(), 5000)
+	r.want("no header of the commit", r.child, headWait, 0, types.Hash{})
+	r.wantNeed(r.beside.Hash())
+	r.s.NotifyCommittedHeader(r.beside)
+	r.want("the commit is beside the chain", r.child, headWait, 0, r.beside.Hash())
+}
+
+// The highest verified commit without its header: on the marker's chain its link ends
+// the wait. Above the marker no link is taken, the block is imported.
+func TestHeaderLinkOfTheHighestCommit(t *testing.T) {
+	r := newLinkRig(t, linkLow)
+	r.commit(r.hash(linkLow), 5000)
+	r.want("no header of it", r.child, headWait, 0, types.Hash{})
+	r.wantNeed(r.hash(linkLow))
+	r.s.NotifyCommittedHeader(r.hdrs[linkLow])
+	r.want("on the chain", r.child, headAllow, 0, types.Hash{})
+	r.wantNeed()
+
+	r = newLinkRig(t)
+	above := linkHeader(r.hash(linkTop), linkTop+1, 2)
+	r.commit(above.Hash(), 5000)
+	r.want("above the marker", r.child, headWait, 0, types.Hash{})
+	r.s.NotifyCommittedHeader(above)
+	r.want("still", r.child, headWait, 0, types.Hash{})
+	r.wantNeed(above.Hash())
+}
+
+// A header that was not asked for changes nothing, nor does one that carries the hash
+// asked for without being its header, or one at another height than the walk's.
+func TestOtherHeadersGiveNoLink(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.waitBelow()
+	r.wantNeed(r.hash(8))
+	forged := linkHeader(r.beside.Hash(), 8, 3)
+	forged.SetHash(r.hash(8))
+	noNumber := block.CopyHeader(r.hdrs[8])
+	noNumber.Number = nil
+	for name, h := range map[string]*block.Header{"beside": r.beside, "forged": forged, "another of the chain": r.hdrs[7], "no number": noNumber, "none": nil} {
+		r.s.NotifyCommittedHeader(h)
+		if r.links() != 0 {
+			t.Fatalf("%s: a link was taken", name)
+		}
+	}
+	r.a.e.mu.Lock()
+	r.a.e.ch.gapNum++
+	r.a.e.mu.Unlock()
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	if r.links() != 0 {
+		t.Fatal("a link was taken at another height")
+	}
+	r.want("still waiting", r.child, headAllow, 1, types.Hash{})
+	r.wantNeed(r.hash(8))
+}
+
+// A link answers only the walk: the block counts neither as here nor as imported or
+// checked, and its parent is not known to the votes' own conditions.
+func TestHeaderLinkIsNoBlock(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.waitBelow()
+	r.wantNeed(r.hash(8))
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	e, h := r.a.e, r.hash(8)
+	e.mu.Lock()
+	_, _, linked := e.headerOrLink(h)
+	_, parent := e.headParentOrStored(h)
+	_, _, stored := e.ch.chain.HeaderInfo(h)
+	known := e.importedBlocks[h] || e.checkedBlocks[h]
+	e.roundState.UpdateLockedQC(&QuorumCertificate{View: 4000, BlockHash: h})
+	e.mu.Unlock()
+	if !linked || parent || stored || known {
+		t.Fatalf("linked %v; parent %v, stored %v, imported or checked %v", linked, parent, stored, known)
+	}
+	if !e.lockMissing(h) {
+		t.Fatal("the lock's block counts as here")
+	}
+}
+
+// Past the bound no link is given up and none is asked for: the wait stays.
+func TestHeaderLinksAreBounded(t *testing.T) {
+	r := newLinkRig(t, 8, 6)
+	r.waitBelow()
+	r.wantNeed(r.hash(8))
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	r.wantNeed(r.hash(6))
+	r.a.e.mu.Lock()
+	for i := len(r.a.e.ch.links.known); i < maxHeaderLinks; i++ {
+		r.a.e.ch.links.known[types.Hash{0xEE, byte(i >> 8), byte(i)}] = headerLink{num: 1}
+	}
+	r.a.e.mu.Unlock()
+	lines := testlog.Lines(t, "too many headers are missing", func() {
+		for range 3 {
+			r.wantNeed()
+		}
+	})
+	r.s.NotifyCommittedHeader(r.hdrs[6])
+	if _, need, _ := r.a.e.WaitsForCommit(); len(lines) != 1 || r.links() != maxHeaderLinks || slices.Contains(need, r.hash(8)) {
+		t.Fatalf("%d lines, %d links, needs %x", len(lines), r.links(), need)
+	}
+	r.want("waits on", r.child, headAllow, 1, types.Hash{})
+}

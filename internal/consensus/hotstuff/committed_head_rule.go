@@ -134,7 +134,10 @@ type committedHeadState struct {
 	forked types.Hash
 	// gap: a block below the marker whose header is missing while a canonical row
 	// names another block than the one asked for.
-	gap types.Hash
+	gap    types.Hash
+	gapNum uint64 // its height
+	// links: headers fetched for the walk below the marker (header_links.go).
+	links headerLinks
 	// src: the sources of the committed head on profile 1 (commit_sources.go).
 	src commitSources
 	// walks: long walks already made, by their lower end (header_walk.go).
@@ -252,7 +255,7 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 		found bool
 	)
 	if rc != (types.Hash{}) {
-		if n, _, found = e.ch.chain.HeaderInfo(rc); present && (rc == hash || found && n <= num) {
+		if n, _, found = e.headerOrLink(rc); present && (rc == hash || found && n <= num) {
 			// The marker is at its height or above. It is the marker or its
 			// ancestor, or it stays known: its height proves nothing.
 			v := headAllow
@@ -306,7 +309,7 @@ func (e *ConsensusEngine) committedHead() (num uint64, hash types.Hash, have boo
 // own header need not be here. Caller must hold e.mu.
 func (e *ConsensusEngine) leadsTo(h, anc types.Hash) bool {
 	for range maxLeadsTo {
-		p, ok := e.headParentOrStored(h)
+		p, ok := e.parentForWalk(h)
 		if !ok || p == anc {
 			return ok
 		}

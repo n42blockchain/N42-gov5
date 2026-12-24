@@ -179,15 +179,15 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 	}
 	// The highest commit is above the marker as far as known: votes are held for it.
 	if rc := e.ch.aboveMarker; rc != (types.Hash{}) && !slices.Contains(need, rc) {
-		if _, _, ok := e.ch.chain.HeaderInfo(rc); !ok {
-			need = append(need, rc)
+		if _, _, ok := e.headerOrLink(rc); !ok {
+			need = e.askForHeader(need, rc, 0)
 		}
 	}
 	if e.ch.gap != (types.Hash{}) {
-		if _, _, ok := e.ch.chain.HeaderInfo(e.ch.gap); ok {
+		if _, _, ok := e.headerOrLink(e.ch.gap); ok {
 			e.ch.gap = types.Hash{}
 		} else {
-			need = append(need, e.ch.gap)
+			need = e.askForHeader(need, e.ch.gap, e.ch.gapNum)
 		}
 	}
 	return s.waitsForCommit, need, nil

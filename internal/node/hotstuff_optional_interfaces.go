@@ -13,11 +13,12 @@ import (
 // These interfaces are found by type assertion at run time: a renamed method
 // would switch the feature off without a word.
 var (
-	_ n42sync.PassedBlockNotifier    = (*hotstuff.Service)(nil)
-	_ n42sync.BlockNamer             = (*hotstuff.Service)(nil)
-	_ n42sync.BlockNamer             = (*hotstuff.DecideFollower)(nil)
-	_ n42sync.AppliedBlockListener   = (*hotstuff.DecideFollower)(nil)
-	_ n42sync.ExecutedBlockCommitter = (*hotstuff.DecideFollower)(nil)
-	_ syncanchor.Verifier            = (*hotstuff.DecideFollower)(nil)
-	_ hotstuff.CommitLineageChecker  = (*miner.Miner)(nil)
+	_ n42sync.PassedBlockNotifier     = (*hotstuff.Service)(nil)
+	_ n42sync.CommittedHeaderNotifier = (*hotstuff.Service)(nil)
+	_ n42sync.BlockNamer              = (*hotstuff.Service)(nil)
+	_ n42sync.BlockNamer              = (*hotstuff.DecideFollower)(nil)
+	_ n42sync.AppliedBlockListener    = (*hotstuff.DecideFollower)(nil)
+	_ n42sync.ExecutedBlockCommitter  = (*hotstuff.DecideFollower)(nil)
+	_ syncanchor.Verifier             = (*hotstuff.DecideFollower)(nil)
+	_ hotstuff.CommitLineageChecker   = (*miner.Miner)(nil)
 )

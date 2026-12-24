@@ -149,7 +149,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 				*at = c.walk // from here it was followed before
 				continue
 			}
-			n, parent, ok := e.ch.chain.HeaderInfo(at.next)
+			n, parent, ok := e.headerOrLink(at.next)
 			if !ok {
 				break
 			}
@@ -177,7 +177,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 		}
 		c := &w.list[w.turn]
 		if !c.placed {
-			c.num, _, c.placed = e.ch.chain.HeaderInfo(c.hash)
+			c.num, _, c.placed = e.headerOrLink(c.hash)
 		}
 		if !c.placed || present && c.num <= markerNum {
 			w.turn++ // below the marker: settleBelowMarker
@@ -221,7 +221,7 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 		// The pass stands for a marker above the old one when that is its ancestor.
 		at, num := marker, markerNum
 		for ok := p.top != (types.Hash{}); ok && num > p.topNum && steps < chMaxWalk; steps++ {
-			if at, ok = e.headParentOrStored(at); ok {
+			if at, ok = e.parentForWalk(at); ok {
 				num--
 			}
 		}
@@ -257,7 +257,7 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 			if steps++; steps > chMaxWalk {
 				return
 			}
-			if parent, ok := e.headParentOrStored(p.at); ok {
+			if parent, ok := e.parentForWalk(p.at); ok {
 				p.at, p.num = parent, p.num-1
 				continue
 			}
@@ -271,7 +271,7 @@ func (e *ConsensusEngine) settleBelowMarker(markerNum uint64, marker types.Hash)
 					w.removeAt(i)
 					delete(open, n)
 				} else {
-					e.ch.gap = p.at
+					e.ch.gap, e.ch.gapNum = p.at, p.num
 				}
 			}
 		}

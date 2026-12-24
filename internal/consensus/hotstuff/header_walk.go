@@ -44,7 +44,7 @@ const (
 // the caller expects low. known is false while a header is missing or more steps
 // are needed than one call makes. Caller must hold e.mu.
 func (e *ConsensusEngine) ancestorAt(h types.Hash, num uint64, low types.Hash, target uint64) (at types.Hash, known bool) {
-	at, end := e.walkDown(h, num, low, target, true)
+	at, _, end := e.walkDown(h, num, low, target, true)
 	return at, end == walkDone
 }
 
@@ -54,12 +54,12 @@ func (e *ConsensusEngine) ancestorAt(h types.Hash, num uint64, low types.Hash, t
 // shows nothing. Below the marker that header is to be fetched then (gap). other is
 // the block on c's chain, if it is not low. Caller must hold e.mu.
 func (e *ConsensusEngine) belowOnChain(low types.Hash, n uint64, c types.Hash, cNum uint64) (v headVerdict, other types.Hash) {
-	at, end := e.walkDown(c, cNum, low, n, false)
+	at, atNum, end := e.walkDown(c, cNum, low, n, false)
 	if end == walkGap {
 		if row, ok := e.ch.chain.CanonicalHash(n); ok && row == low && (c == e.canonicalHeadHash() || e.canonicalAt(c, cNum)) {
 			return headAllow, types.Hash{}
 		} else if ok && row != low && c == e.canonicalHeadHash() {
-			e.ch.gap = at
+			e.ch.gap, e.ch.gapNum = at, atNum
 		}
 	}
 	switch {
@@ -72,8 +72,9 @@ func (e *ConsensusEngine) belowOnChain(low types.Hash, n uint64, c types.Hash, c
 }
 
 // walkDown is the walk of ancestorAt. With rows the canonical table ends it early
-// when it holds both blocks. After a gap at is the block whose header is missing.
-func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, target uint64, rows bool) (at types.Hash, end walkEnd) {
+// when it holds both blocks. After a gap at is the block whose header is missing,
+// at height atNum.
+func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, target uint64, rows bool) (at types.Hash, atNum uint64, end walkEnd) {
 	w, kept := e.ch.walks[low]
 	var near types.Hash // the block walkNear links below h: later blocks share it
 	joined := false
@@ -95,22 +96,22 @@ func (e *ConsensusEngine) walkDown(h types.Hash, num uint64, low types.Hash, tar
 		}
 		if rows && (steps == walkNear || steps > 0 && steps%walkCanonicalEvery == 0) {
 			if e.canonicalAt(low, target) && e.canonicalAt(h, num) && e.canonicalChild(low, target) {
-				return low, walkDone
+				return low, target, walkDone
 			}
 		}
 		if steps >= chMaxWalk {
 			keep()
-			return types.Hash{}, walkPaused
+			return types.Hash{}, num, walkPaused
 		}
-		p, ok := e.headParentOrStored(h)
+		p, ok := e.parentForWalk(h)
 		if !ok {
 			keep()
-			return h, walkGap
+			return h, num, walkGap
 		}
 		h, num = p, num-1
 	}
 	keep()
-	return h, walkDone
+	return h, num, walkDone
 }
 
 func (e *ConsensusEngine) keepHeaderWalk(low types.Hash, w headerWalk) {

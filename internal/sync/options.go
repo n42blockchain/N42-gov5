@@ -76,6 +76,12 @@ type PassedBlockNotifier interface {
 	NotifyBlockPassedEarlier(header block.IHeader)
 }
 
+// CommittedHeaderNotifier is implemented by a notifier that takes the header of a
+// block at or below the committed head which it asked for by hash.
+type CommittedHeaderNotifier interface {
+	NotifyCommittedHeader(header block.IHeader)
+}
+
 // DeferredBlockChecker is implemented by the chain under deferred
 // execution: checked is false before the fork; retry asks for the check to
 // run again once the block's parent is applied.
