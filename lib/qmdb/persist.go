@@ -749,10 +749,11 @@ func (t *Tree) loadTwigFrom(g Getter, id int, nextSlot, trustedThrough uint64, a
 			t.idx.Put(kh, slot)
 		}
 	}
-	if !hydrated && rows == 0 && live == 0 && haveMeta && id < activeTwig {
-		// A hollow twig: sealed, wholly dead, and with neither a leaf blob nor
+	if !hydrated && rows == 0 && live == 0 && haveMeta && twigEnd <= nextSlot {
+		// A hollow twig: full, wholly dead, and with neither a leaf blob nor
 		// a single entry row -- a twig imported from a portable whole-dead-twig
-		// record (kind 3), which never had leaves on this node. Its meta is
+		// record (kind 3), which never had leaves on this node. It may be the
+		// last twig: the next append then opens a new one. Its meta is
 		// the only record of it, so it is adopted as pruned, checked the same
 		// way the fast path checks a sealed twig's meta.
 		tw.nodes = nil
