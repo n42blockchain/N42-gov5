@@ -106,7 +106,7 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	}
 	if e.endGate != nil && !e.arrivedTaken {
 		if !e.endAsked {
-			e.endAsked = true
+			e.endAsked, e.askedFrom = true, e.reportsFrom
 			e.endGate()
 		}
 		return
@@ -143,19 +143,50 @@ func (e *ConsensusEngine) setAbstentionGate(ask func()) {
 
 // answerAbstentionGate tries the end again after the service gave this engine all
 // that had arrived; shown is the highest view the certificates in it show. With
-// ok false the member goes on abstaining, and the next event asks again.
+// ok false, or if a message was lost since the question, the member goes on
+// abstaining, and the next event asks again.
 func (e *ConsensusEngine) answerAbstentionGate(ok bool, shown ViewNumber) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.endAsked = false
 	e.shownFloor = max(e.shownFloor, shown)
 	e.writeLeastFloorLocked()
-	if !ok {
+	if !ok || e.askedFrom != e.reportsFrom {
 		return
 	}
 	e.arrivedTaken = true
 	defer func() { e.arrivedTaken = false }()
 	e.tryEndAbstentionLocked()
+}
+
+// dropCollectedFloor is called when a message was lost unchecked while this member
+// abstains. A round of view reports begun before that gives no floor any more. The
+// floor dropped stays a least value of the next one, in the record too, and what was
+// shown stays covered. It reports whether this costs a round: a second loss before
+// the next round begins does not.
+func (e *ConsensusEngine) dropCollectedFloor() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.silentLocked() || !e.roundBegun && e.collectedFloor == 0 {
+		return false
+	}
+	e.leastFloor = max(e.leastFloor, e.collectedFloor)
+	e.collectedFloor, e.roundBegun = 0, false
+	e.reportsFrom++
+	return true
+}
+
+// beginReportRound is called before a round of view reports draws its nonce; from
+// goes with the floor it gives. needed is false when a floor is collected already,
+// or the member does not abstain.
+func (e *ConsensusEngine) beginReportRound() (from uint64, needed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.floorPending || e.collectedFloor != 0 {
+		return 0, false
+	}
+	e.roundBegun = true
+	return e.reportsFrom, true
 }
 
 // knownToAbstention returns the highest view that this member is in or can enter

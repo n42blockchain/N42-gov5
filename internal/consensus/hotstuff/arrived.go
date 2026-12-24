@@ -63,6 +63,10 @@ type arrivals struct {
 	off  atomic.Bool
 	self ValidatorIndex // set before the first message can come, as rule is
 	rule EnterRule
+	// losses counts the new rounds of view reports that each sender's lost messages
+	// have cost (lostUnchecked).
+	lossMu sync.Mutex
+	losses map[peer.ID]int
 
 	budget *checkBudget // whose peers have a list of their own
 	falses *goodChecks  // the bytes a mark found false, wholly or in a certificate
@@ -146,7 +150,8 @@ func (x *listing) stays() {
 
 // newArrivals makes the list for the lines of b.
 func newArrivals(b *checkBudget) *arrivals {
-	a := &arrivals{on: make(map[peer.ID]*arrivedFrom), self: NonMemberIndex, falses: newGoodChecks(), looked: newGoodChecks()}
+	a := &arrivals{on: make(map[peer.ID]*arrivedFrom), self: NonMemberIndex, falses: newGoodChecks(), looked: newGoodChecks(),
+		losses: make(map[peer.ID]int)}
 	a.falses.limit, a.looked.limit = arrivedNames, arrivedNames
 	a.watch(b)
 	return a
@@ -410,6 +415,7 @@ func (s *Service) takeInOne(ce *ConsensusEngine, m arrival, msg *ConsensusMsg) (
 		s.checkCost.failed(m.from, now.Sub(start), now)
 	}
 	if !known {
+		s.lostUnchecked(ce, m.from) // not on profile 1
 		return false
 	}
 	if own != nil || v.failed() {
@@ -510,6 +516,32 @@ func (s *Service) namesSelf(msg *ConsensusMsg) bool {
 	}
 	i, ok := messageSenderIndex(msg)
 	return ok && i == s.arrived.self
+}
+
+// lossRounds is how many new rounds the lost messages of one sender may cost.
+const lossRounds = 3
+
+// lostUnchecked is for a place that has to drop a message within its sender's budget
+// without a check while this member abstains. The list takes every message, so no
+// road needs it now; the mark calls it for a message it cannot check, which does not
+// happen on profile 1. What the message shows is not known: the member drops the
+// floor it collected and goes on abstaining until a new round of view reports, begun
+// after the loss, gives one. One sender can cause lossRounds of them, all strangers
+// together as many.
+func (s *Service) lostUnchecked(ce *ConsensusEngine, from peer.ID) {
+	a := s.arrived
+	if !a.watching() || s.ctx.Err() != nil {
+		return
+	}
+	a.lossMu.Lock()
+	defer a.lossMu.Unlock()
+	sender := a.sender(from)
+	if a.losses[sender] >= lossRounds || !ce.dropCollectedFloor() {
+		return
+	}
+	a.losses[sender]++
+	log.Error("ALARM hotstuff: a consensus message was dropped without a check while this member abstains; it collects a new vote floor",
+		"from", from, "times", a.losses[sender], "limit", lossRounds)
 }
 
 // guardAbstentionEnd makes the end of an abstention wait for the messages that

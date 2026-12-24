@@ -477,6 +477,12 @@ type ConsensusEngine struct {
 	shownFloor             ViewNumber
 	endGate                func()
 	endAsked, arrivedTaken bool
+	// reportsFrom numbers the losses of an unchecked message while this member
+	// abstains (dropCollectedFloor). Only a round of view reports begun after the
+	// last one gives a floor; roundBegun: there is one. askedFrom is reportsFrom
+	// when endGate was asked.
+	reportsFrom, askedFrom uint64
+	roundBegun             bool
 	// operatorFloor is the floor given by the operator (SetOperatorVoteFloor)
 	// in this run, the only source a direct floor entry may use
 	// (EnterOperatorFloor). Not journalled: the entered view and the raised

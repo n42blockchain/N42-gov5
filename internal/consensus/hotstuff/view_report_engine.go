@@ -442,6 +442,21 @@ func (e *ConsensusEngine) SetViewReportFloor(n0, minFloor ViewNumber) (ViewNumbe
 func (e *ConsensusEngine) SetViewReportFloorFrom(n0, minFloor ViewNumber, senders []uint32) (ViewNumber, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.setViewReportFloorLocked(n0, minFloor, senders)
+}
+
+// setRoundFloor is SetViewReportFloorFrom for a round begun at from
+// (beginReportRound). It notes nothing if a message was lost since.
+func (e *ConsensusEngine) setRoundFloor(from uint64, n0, minFloor ViewNumber, senders []uint32) (ViewNumber, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.floorPending && from != e.reportsFrom {
+		return 0, false, nil
+	}
+	return e.setViewReportFloorLocked(n0, minFloor, senders)
+}
+
+func (e *ConsensusEngine) setViewReportFloorLocked(n0, minFloor ViewNumber, senders []uint32) (ViewNumber, bool, error) {
 	e.eventsStarted = true
 	if !e.floorPending {
 		return e.voteFloor, false, nil

@@ -256,6 +256,173 @@ func TestListKeepsNothingJudged(t *testing.T) {
 	}
 }
 
+// losesOne loses a message of from, at a place that is not the sender's.
+func (r *arrivedRig) losesOne(from peer.ID) { r.n.s.lostUnchecked(r.e, from) }
+
+// collects plays a whole round of view reports; false when none is needed.
+func (r *arrivedRig) collects(n0 ViewNumber) bool {
+	r.t.Helper()
+	from, needed := r.e.beginReportRound()
+	if !needed {
+		return false
+	}
+	_, set, err := r.e.setRoundFloor(from, n0, 0, nil)
+	if err != nil || !set {
+		r.t.Fatalf("set %v err %v", set, err)
+	}
+	return true
+}
+
+// After a loss the member abstains until a round begun later gives a floor. The
+// views shown before, and the floor dropped, stay covered.
+func TestLossNeedsANewRound(t *testing.T) {
+	r := newArrivedRig(t)
+	r.e.noteShown(300)
+	from := r.e.reportsFrom // of a round under way
+	r.losesOne("b")
+	if st := r.j.load(t); !st.VoteFloorPending || st.LeastVoteFloor != r.floor {
+		t.Fatalf("record: least floor %d pending %v", st.LeastVoteFloor, st.VoteFloorPending)
+	}
+	r.commit(r.floor + 1)
+	r.staysSilent("no floor")
+	if _, set, err := r.e.setRoundFloor(from, 1, 0, nil); set || err != nil {
+		t.Fatalf("a round from before the loss: set %v err %v", set, err)
+	}
+	r.staysSilent("a round from before the loss")
+	if !r.collects(r.floor + 20) {
+		t.Fatal("no new round")
+	}
+	r.staysSilent("a commit below the new floor")
+	r.commit(r.floor + 40)
+	if floor := r.ends(); floor != 300 {
+		t.Fatalf("floor %d, want the view shown before the loss", floor)
+	}
+	r.e.mu.Lock()
+	before := r.e.reportsFrom
+	r.e.mu.Unlock()
+	r.n.s.lostUnchecked(r.e, "b")
+	if r.e.dropCollectedFloor() || r.e.reportsFrom != before {
+		t.Error("a loss off abstention counts")
+	}
+}
+
+// A new floor below the dropped one does not lower what the commit must be above.
+func TestLossLowersNoFloor(t *testing.T) {
+	r := newArrivedRig(t)
+	r.losesOne("b")
+	r.e.mu.Lock()
+	r.e.collectedFloor = 1 // whatever a round gives
+	least := r.e.leastFloor
+	r.e.mu.Unlock()
+	if least != r.floor {
+		t.Fatalf("least floor %d, want %d", least, r.floor)
+	}
+	r.commit(r.floor)
+	r.staysSilent("a commit in the floor that was dropped")
+	r.commit(r.floor + 1)
+	r.ends()
+}
+
+// A mark asked for before a loss ends nothing, though a new floor and a commit above it came
+// meanwhile.
+func TestMarkFromBeforeALoss(t *testing.T) {
+	r := newArrivedRig(t)
+	r.e.setAbstentionGate(func() {})
+	r.commit(r.floor + 1)
+	r.losesOne("b")
+	r.collects(r.floor)
+	r.commit(r.floor + 50)
+	r.e.answerAbstentionGate(true, 0)
+	r.staysSilent("the old mark")
+	_ = timeoutNow(r.e)
+	r.e.answerAbstentionGate(true, 0)
+	r.ends()
+}
+
+// One sender costs lossRounds rounds, however much of it is lost and however many
+// strangers there are; losses before the next round begins cost one together.
+func TestOneSenderCostsFewRounds(t *testing.T) {
+	r := newArrivedRig(t)
+	r.configure("p", "x")
+	lose := func(ids ...peer.ID) (rounds int) {
+		for range 10 {
+			before := r.e.reportsFrom
+			for range 5 {
+				for _, id := range ids {
+					r.losesOne(id)
+				}
+			}
+			if r.e.reportsFrom-before > 1 {
+				t.Fatal("losses before the next round cost more than one")
+			}
+			if r.collects(r.floor) {
+				rounds++
+			}
+		}
+		return rounds
+	}
+	for _, ids := range [][]peer.ID{{"x"}, {"s1", "s2", "s3"}, {"p"}} {
+		if n := lose(ids...); n != lossRounds {
+			t.Errorf("%v: %d rounds, want %d", ids, n, lossRounds)
+		}
+	}
+	r.commit(r.floor + 50)
+	r.ends()
+}
+
+// The service begins a new round after a loss, and the member ends by it.
+func TestCollectionGoesOnAfterALoss(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	e, _, _ := v14Requester(t, setup, 3)
+	net := newV14Net("me")
+	for i := range 3 {
+		net.addEngine(string(rune('a'+i)), v14Responder(t, setup, i, 0, GenesisQC()))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		RunViewReportCollection(ctx, e, net, ViewReportConfig{RoundInterval: 5 * time.Millisecond, ReplyTimeout: time.Second})
+	}()
+	defer func() { cancel(); <-stopped }()
+	collected := func() {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+			if _, needed := e.beginReportRound(); !needed {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal("no floor")
+			}
+		}
+	}
+	collected()
+	if !e.dropCollectedFloor() {
+		t.Fatal("not dropped")
+	}
+	collected()
+}
+
+// A message that a mark cannot check is a loss: the floor collected goes. A stop is
+// none.
+func TestMarkThatCannotCheckIsALoss(t *testing.T) {
+	r := newArrivedRig(t)
+	list := []arrival{{from: "b", data: vtfGossip(t, r.timeout(repeatView+1))}}
+	r.e.p1SetHint.Store(nil)
+	r.n.s.takeInArrived(context.Background(), r.e, list)
+	if r.e.reportsFrom != 1 || r.e.collectedFloor != 0 {
+		t.Fatalf("losses %d, floor %d", r.e.reportsFrom, r.e.collectedFloor)
+	}
+	if !r.collects(1) {
+		t.Fatal("no new round")
+	}
+	r.n.s.cancel()
+	r.losesOne("b")
+	if r.e.reportsFrom != 1 {
+		t.Fatal("a loss at the stop counts")
+	}
+}
+
 // This member's own Timeout by request: it counts when its slot is taken, and with a
 // certificate that is false.
 func TestOwnTimeoutByRequest(t *testing.T) {

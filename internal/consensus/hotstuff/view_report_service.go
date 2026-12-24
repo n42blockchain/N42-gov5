@@ -155,13 +155,15 @@ const viewReportAnswers = 1024
 
 // viewReportRoundResult is a completed round: N0 and the members counted.
 type viewReportRoundResult struct {
+	from    uint64 // beginReportRound
 	n0      ViewNumber
 	senders []uint32
 }
 
 // RunViewReportCollection runs V14-1 rounds for an abstaining engine until
 // one completes and its floor is noted. It then starts no more rounds (each
-// would give a higher floor, and no commit would ever be above it) and waits for
+// would give a higher floor, and no commit would ever be above it), unless a message
+// is lost unchecked and the floor with it (dropCollectedFloor), and waits for
 // the end of the abstention (abstain.go), or for ctx. Rounds overlap (a new one every RoundInterval,
 // each waiting up to ReplyTimeout), but each counts only its own replies.
 func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, cfg ViewReportConfig) {
@@ -172,6 +174,10 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 	defer cancel()
 	results := make(chan viewReportRoundResult, 1)
 	start := func() {
+		from, needed := e.beginReportRound()
+		if !needed {
+			return
+		}
 		nonce, err := cfg.NonceSource()
 		if err != nil {
 			log.Error("hotstuff: view report nonce", "err", err)
@@ -181,6 +187,7 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		go func() {
 			defer wg.Done()
 			runViewReportRound(ctx, e, net, nonce, cfg, func(res viewReportRoundResult) {
+				res.from = from
 				select {
 				case results <- res:
 				case <-ctx.Done():
@@ -203,9 +210,7 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !collected {
-				start()
-			}
+			start()
 		case res := <-results:
 			n0, minFloor := res.n0, cfg.MinFloor
 			if cfg.StoredView != nil {
@@ -216,7 +221,7 @@ func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewRe
 				}
 				minFloor = max(minFloor, stored)
 			}
-			_, set, err := e.SetViewReportFloorFrom(n0, minFloor, res.senders)
+			_, set, err := e.setRoundFloor(res.from, n0, minFloor, res.senders)
 			if err != nil {
 				log.Error("hotstuff: view report floor not journalled, still abstaining", "n0", n0, "err", err)
 				continue

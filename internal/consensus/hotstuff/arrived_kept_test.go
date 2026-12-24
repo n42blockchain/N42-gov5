@@ -343,7 +343,7 @@ type answersP2P struct {
 // The answers to own requests are listed while they are handled, and taken off.
 func TestAnswersAreListedWhileHandled(t *testing.T) {
 	for name, ask := range map[string]func(*arrivedRig){
-		"view report": func(r *arrivedRig) { r.n.s.startViewReports() },
+		"view report": func(r *arrivedRig) { r.e.dropCollectedFloor(); r.n.s.startViewReports() },
 		"view_cert": func(r *arrivedRig) {
 			r.n.s.startViewCerts()
 			r.n.s.viewCertClient.request(r.n.s.ctx, "p1", repeatView)
