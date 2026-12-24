@@ -478,3 +478,70 @@ func TestTooOldMessageIsNotPassedOn(t *testing.T) {
 		t.Fatalf("forward %v err %v", forward, err)
 	}
 }
+
+// A later round without the reporter of the highest view does not lower the floor.
+func TestLaterRoundLowersNoFloor(t *testing.T) {
+	r := newArrivedRig(t)
+	r.losesOne("b")
+	r.collects(r.floor + 40)
+	r.e.mu.Lock()
+	high := r.e.collectedFloor
+	r.e.mu.Unlock()
+	r.losesOne("b")
+	if !r.collects(1) {
+		t.Fatal("no new round")
+	}
+	r.commit(high)
+	r.staysSilent("a commit in the higher floor")
+	if st := r.j.load(t); st.LeastVoteFloor != high {
+		t.Errorf("record: least floor %d, want %d", st.LeastVoteFloor, high)
+	}
+	r.commit(high + 1)
+	if floor := r.ends(); floor <= high {
+		t.Errorf("floor %d, want more than %d", floor, high)
+	}
+}
+
+// A certificate shows the view it enters at the chain's tenure, not the one after its own.
+func TestShownByAsksForTheViewEntered(t *testing.T) {
+	r := newArrivedRig(t)
+	rule := EnterRule{Tenure: 16, Rotate: true}
+	want := rule.VAT(arrivedTC)
+	if want <= arrivedTC+1 {
+		t.Fatalf("TC %d enters %d: the case shows nothing", arrivedTC, want)
+	}
+	if enter, _ := shownBy(r.timeout(repeatView+1), rule); enter != want {
+		t.Errorf("shown %d, want %d", enter, want)
+	}
+}
+
+// The write of the end is durable though it reports an error. The member goes on
+// abstaining, and an own old vote that comes then reopens the record: a restart does not
+// end the abstention below that vote.
+func TestOwnVoteAfterAnEndReportedAsFailed(t *testing.T) {
+	r := newArrivedRig(t)
+	failed := make(chan struct{})
+	reported := false
+	r.e.SetVoteJournal(journalFunc(func(st *ConsensusState) error {
+		err := r.j.JournalVote(st)
+		if st.endsAbstention && !reported {
+			reported = true
+			close(failed)
+			return errors.New("reported as failed")
+		}
+		return err
+	}))
+	r.commit(r.floor + 1)
+	<-failed
+	const w = repeatView + 30
+	r.e.noteOwnSigned(r.ownVote(MsgCommitVote, w))
+	r.staysSilent("the end is not journalled")
+	if st := r.j.load(t); !st.VoteFloorPending || st.LeastVoteFloor != w {
+		t.Fatalf("record: floor %d, pending %v, least floor %d; want abstaining with least floor %d",
+			st.VoteFloor, st.VoteFloorPending, st.LeastVoteFloor, w)
+	}
+	r.commit(w + 1)
+	if floor := r.ends(); floor <= w {
+		t.Errorf("floor %d, want more than %d", floor, w)
+	}
+}

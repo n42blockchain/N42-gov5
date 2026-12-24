@@ -472,8 +472,8 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 		merged.HighestTimeoutView = prev.HighestTimeoutView
 	}
 	// AM43: the floor only rises. An established floor that covers the view of
-	// the abstaining record, and the view its certificates lead to (rule 5e),
-	// ends its abstention, so a stale abstaining snapshot
+	// the abstaining record, its least floor, and the view its certificates lead
+	// to (rule 5e), ends its abstention, so a stale abstaining snapshot
 	// cannot re-open it. A lower one, from an older vote store, does not: the
 	// key may have signed in the views between. It is dropped then, because
 	// RestoreVoteFloor takes a floor above zero as the end of the abstention; the
@@ -485,7 +485,8 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 		// The rule of a chain without tenures enters no view later than the real
 		// one, so a floor set under the real rule always passes. The view that a
 		// TC leads to at a longer tenure is rec.View already.
-		return rec.VoteFloorPending && (merged.VoteFloor == 0 || merged.VoteFloor < max(rec.View, JournalEnter(rec, EnterRule{})))
+		return rec.VoteFloorPending && (merged.VoteFloor == 0 ||
+			merged.VoteFloor < max(rec.View, rec.LeastVoteFloor, JournalEnter(rec, EnterRule{})))
 	}
 	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || open(state) || open(prev)
 	if state.endsAbstention {
