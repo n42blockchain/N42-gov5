@@ -246,6 +246,46 @@ func TestRefreshKeepsItsDistance(t *testing.T) {
 	}
 }
 
+// While there is nothing to serve, a failed build is followed by the next one after
+// FailGap.
+func TestFailedBuildIsTriedAgainSoon(t *testing.T) {
+	built := make(chan struct{}, 9)
+	s := &Server{RefreshBlocks: 10, BuildGap: time.Hour, FailGap: time.Minute,
+		builds: func(context.Context) error { built <- struct{}{}; return errors.New("no state") }}
+	startsAfter := func(past time.Duration) bool {
+		t.Helper()
+		s.mu.Lock()
+		s.builtAt = time.Now().Add(-past)
+		s.mu.Unlock()
+		s.MaybeRefresh(context.Background(), 1000)
+		s.mu.Lock()
+		started := s.building || time.Since(s.builtAt) < past/2
+		s.mu.Unlock()
+		if started {
+			<-built
+			for busy := true; busy; time.Sleep(time.Millisecond) {
+				s.mu.Lock()
+				busy = s.building
+				s.mu.Unlock()
+			}
+		}
+		return started
+	}
+	if !startsAfter(2 * time.Hour) {
+		t.Fatal("no first build")
+	}
+	if startsAfter(30 * time.Second) {
+		t.Error("a build within FailGap of the failed one")
+	}
+	if !startsAfter(2 * time.Minute) {
+		t.Error("no build after FailGap while there is nothing to serve")
+	}
+	s.Publish(&Snapshot{Pivot: 1})
+	if startsAfter(2 * time.Minute) {
+		t.Error("a build within BuildGap although a snapshot is served")
+	}
+}
+
 // A build waits for the readers of the snapshot it lets go, so that at most two
 // copies exist with its own; readers of the current one don't hold it up.
 func TestBuildWaitsForReaders(t *testing.T) {

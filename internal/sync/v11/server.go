@@ -190,9 +190,11 @@ type Server struct {
 	// current pivot. PublishWait bounds the wait for P+1 and its anchor.
 	RefreshBlocks uint64
 	PublishWait   time.Duration
-	// BuildGap is the least time from the end of one build, a failed one too,
-	// to the start of the next.
+	// BuildGap is the least time from the end of one build to the start of the
+	// next. FailGap takes its place after a failed build while there is no
+	// snapshot to serve, since peers wait for one.
 	BuildGap time.Duration
+	FailGap  time.Duration
 
 	builds func(ctx context.Context) error // build; a test sets its own
 
@@ -200,6 +202,7 @@ type Server struct {
 	cur      *Snapshot
 	prev     *Snapshot
 	building bool
+	failed   bool              // the last build
 	builtAt  time.Time         // end of the last build
 	readers  map[*Snapshot]int // requests that are being answered from a snapshot
 }
@@ -210,7 +213,7 @@ func NewServer(db kv.RoDB, cfg *params.ChainConfig, genesis types.Hash) *Server 
 	if db == nil || cfg == nil || !cfg.IsProfile1() || cfg.StateScheme != string(params.StateCommitmentPresetQMDB) {
 		return nil
 	}
-	s := &Server{db: db, cfg: cfg, genesis: genesis, RefreshBlocks: 512, PublishWait: 2 * time.Minute, BuildGap: 10 * time.Minute}
+	s := &Server{db: db, cfg: cfg, genesis: genesis, RefreshBlocks: 512, PublishWait: 2 * time.Minute, BuildGap: 10 * time.Minute, FailGap: 30 * time.Second}
 	s.builds = s.build
 	return s
 }
@@ -294,7 +297,11 @@ func (s *Server) MaybeRefresh(ctx context.Context, head uint64) {
 		return
 	}
 	s.mu.Lock()
-	if s.building || (s.cur != nil && head < s.cur.Pivot+s.RefreshBlocks) || !s.builtAt.IsZero() && time.Since(s.builtAt) < s.BuildGap {
+	gap := s.BuildGap
+	if s.failed && s.cur == nil {
+		gap = s.FailGap
+	}
+	if s.building || (s.cur != nil && head < s.cur.Pivot+s.RefreshBlocks) || !s.builtAt.IsZero() && time.Since(s.builtAt) < gap {
 		s.mu.Unlock()
 		return
 	}
@@ -308,7 +315,7 @@ func (s *Server) MaybeRefresh(ctx context.Context, head uint64) {
 	go func() {
 		err := s.builds(ctx)
 		s.mu.Lock()
-		s.building, s.builtAt = false, time.Now()
+		s.building, s.failed, s.builtAt = false, err != nil, time.Now()
 		s.mu.Unlock()
 		if err != nil {
 			log.Warn("state sync: snapshot build failed", "err", err)
