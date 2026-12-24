@@ -90,6 +90,7 @@ func (s *Service) keepPendingCommit(hash types.Hash, view ViewNumber) {
 
 // pendingCommitTried ends a try. Only a commit that failed, and does not conflict, stays.
 func (s *Service) pendingCommitTried(hash types.Hash, err error) {
+	s.linkWaits.note(hash, err, time.Now())
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	s.pendingLookAll = s.pendingLookAll || err == nil

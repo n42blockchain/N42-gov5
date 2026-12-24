@@ -25,6 +25,20 @@ var ErrConflictingCommit = errors.New("commit conflicts with the committed chain
 // The commit waits and is tried again.
 var ErrCommitLinkUnknown = errors.New("the link of the commit to the committed chain is not known here")
 
+// MissingLinkError is ErrCommitLinkUnknown with the header that is missing. Number
+// is zero when the height of that header is not known.
+type MissingLinkError struct {
+	Number uint64
+	Hash   types.Hash
+}
+
+func (e *MissingLinkError) Error() string {
+	return fmt.Sprintf("%v: header %d %x is missing", ErrCommitLinkUnknown, e.Number, e.Hash)
+}
+
+// Unwrap lets errors.Is(err, ErrCommitLinkUnknown) match.
+func (e *MissingLinkError) Unwrap() error { return ErrCommitLinkUnknown }
+
 // ForkedMemberAction is what an operator does when consensus names a branch
 // this node never applied. Clearing the consensus state is not it: the member
 // would forget its votes and could sign a second block in a view, and nothing

@@ -312,6 +312,8 @@ func TestCommitFarAboveTheCommittedHead(t *testing.T) {
 			restore := f.deleteHeader(t, hashes[n], n)
 			if err := f.bc.CommitToCanonical(good.Hash()); !errors.Is(err, consensus.ErrCommitLinkUnknown) || errors.Is(err, consensus.ErrConflictingCommit) {
 				t.Fatalf("top %d without header %d: %v", top, n, err)
+			} else if m := (*consensus.MissingLinkError)(nil); !errors.As(err, &m) || m.Number != n || m.Hash != hashes[n] {
+				t.Fatalf("top %d without header %d: the error names %+v", top, n, m)
 			}
 			if on, err := f.bc.CommitLineage(good.Hash()); on || err != nil {
 				t.Fatalf("top %d without header %d: lineage %v %v", top, n, on, err)

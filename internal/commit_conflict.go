@@ -57,7 +57,7 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 	}
 	fn := rawdb.ReadHeaderNumber(tx, floorHash)
 	if fn == nil {
-		return false, fmt.Errorf("commit-to-canonical: the header of the committed head %x is missing: %w", floorHash[:8], consensus.ErrCommitLinkUnknown)
+		return false, fmt.Errorf("commit-to-canonical: no height of the committed head: %w", &consensus.MissingLinkError{Hash: floorHash})
 	}
 	floorNum := *fn
 	conflict := func(height uint64, committed, incoming types.Hash) error {
@@ -95,10 +95,10 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 			return false, conflict(number, existing, hash)
 		}
 		// No canonical row: compare against the committed head's ancestor.
-		anc, ok := headerAncestorAt(bc.ctx, tx, nil, floorHash, floorNum, number)
-		if !ok {
+		anc, aerr := headerAncestorAt(bc.ctx, tx, nil, floorHash, floorNum, number)
+		if aerr != nil {
 			return true, fmt.Errorf("commit-to-canonical: %d/%x is below the committed head %d and its canonical row is missing; refusing to rewrite: %w",
-				number, hash[:8], floorNum, consensus.ErrCommitLinkUnknown)
+				number, hash[:8], floorNum, aerr)
 		}
 		if anc != hash {
 			return false, conflict(number, anc, hash)
@@ -108,10 +108,10 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 		return true, nil
 
 	default: // number > floorNum: the target must descend from the committed head
-		anc, ok := headerAncestorAt(bc.ctx, tx, bc.strayHeaderOf, parent, number-1, floorNum)
-		if !ok {
-			return false, fmt.Errorf("commit-to-canonical: a header between block %d/%x and the committed head %d is missing: %w",
-				number, hash[:8], floorNum, consensus.ErrCommitLinkUnknown)
+		anc, aerr := headerAncestorAt(bc.ctx, tx, bc.strayHeaderOf, parent, number-1, floorNum)
+		if aerr != nil {
+			return false, fmt.Errorf("commit-to-canonical: block %d/%x is not compared with the committed head %d: %w",
+				number, hash[:8], floorNum, aerr)
 		}
 		if anc != floorHash {
 			return false, conflict(floorNum, floorHash, anc)
@@ -192,28 +192,29 @@ func (bc *BlockChain) CommitLineage(hash types.Hash) (onChain bool, err error) {
 }
 
 // headerAncestorAt walks stored headers, and those stray returns when it is
-// set, from (hash, number) down to height target and returns the hash there.
-func headerAncestorAt(ctx context.Context, tx kv.Getter, stray func(types.Hash) (strayHeader, bool), hash types.Hash, number, target uint64) (types.Hash, bool) {
+// set, from (hash, number) down to height target and returns the hash there. The
+// error is a *consensus.MissingLinkError, or the context's.
+func headerAncestorAt(ctx context.Context, tx kv.Getter, stray func(types.Hash) (strayHeader, bool), hash types.Hash, number, target uint64) (types.Hash, error) {
 	if target > number {
-		return types.Hash{}, false
+		return types.Hash{}, fmt.Errorf("height %d is above %d", target, number)
 	}
 	cur := hash
 	for n := number; n > target; n-- {
 		if n%1024 == 0 && ctx.Err() != nil {
-			return types.Hash{}, false
+			return types.Hash{}, ctx.Err()
 		}
 		if hdr := rawdb.ReadHeader(tx, cur, n); hdr != nil {
 			cur = hdr.ParentHash
 			continue
 		}
 		if stray == nil {
-			return types.Hash{}, false
+			return types.Hash{}, &consensus.MissingLinkError{Number: n, Hash: cur}
 		}
 		h, ok := stray(cur)
 		if !ok || h.number != n {
-			return types.Hash{}, false
+			return types.Hash{}, &consensus.MissingLinkError{Number: n, Hash: cur}
 		}
 		cur = h.parent
 	}
-	return cur, true
+	return cur, nil
 }

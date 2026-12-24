@@ -816,6 +816,7 @@ type Service struct {
 	// pendingLookAll: a commit succeeded since the ticker last looked at those
 	// above the applied head. Protected by pendingMu.
 	pendingLookAll bool
+	linkWaits      linkWaits // commit_link.go
 
 	// A CommitQC may arrive before this node executes the committed block. Keep
 	// the consecutive failed execution observations so a leader does not extend

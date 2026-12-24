@@ -76,6 +76,8 @@ type DecideFollower struct {
 	runMu  sync.Mutex
 	runDue time.Time
 
+	links linkWaits
+
 	// rare limits the lines that every attempt would repeat, noPeerLog the one
 	// that no peer answers.
 	rare, noPeerLog consensus.RareLog
@@ -311,6 +313,7 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 	} else {
 		err = f.chain.CommitToCanonical(hash)
 	}
+	f.links.note(hash, err, time.Now())
 	here := err != nil && f.bodyHere != nil && f.bodyHere(hash)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -362,6 +365,7 @@ func (f *DecideFollower) CommitExecuted(hash types.Hash) error {
 	if err == nil {
 		err = f.chain.CommitToCanonical(hash)
 	}
+	f.links.note(hash, err, time.Now())
 	var ce *consensus.ConflictingCommitError
 	if errors.As(err, &ce) {
 		f.logConflict(ce, hash)
