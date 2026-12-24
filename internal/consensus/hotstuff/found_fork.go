@@ -232,6 +232,9 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 		links := ""
 		if ce := s.consensusEngine(); ce != nil {
 			evidence += "\n" + ce.moved()
+			if applied := s.appliedHeadBlock(); applied.hash != (types.Hash{}) {
+				evidence += fmt.Sprintf("\napplied head: %s", applied.hash.Hex())
+			}
 			links = ce.haltLinks()
 		}
 		s.recordSafetyHaltIn(dataDir, evidence, links)

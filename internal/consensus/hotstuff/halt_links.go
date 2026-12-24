@@ -71,13 +71,22 @@ func (e *ConsensusEngine) haltLinks() string {
 // moved says what this member had carried out when the fork was found. Caller must hold e.mu.
 func (e *ConsensusEngine) moved() string {
 	last, lock := e.roundState.LastCommittedQC(), e.roundState.LockedQC()
-	num, marker, present, err := e.readMarker()
+	var num uint64
+	var marker types.Hash
+	present, err := false, error(nil)
+	if e.ch.chain != nil {
+		num, marker, present, err = e.readMarker()
+	}
 	if err != nil || !present {
 		return fmt.Sprintf("no committed head is known here\nlast commit: block %s view %d\nlock: block %s view %d",
 			last.BlockHash.Hex(), uint64(last.View), lock.BlockHash.Hex(), uint64(lock.View))
 	}
-	return fmt.Sprintf("carried out here, committed head: %s number %d\nlast commit: block %s view %d\nlock: block %s view %d",
-		marker.Hex(), num, last.BlockHash.Hex(), uint64(last.View), lock.BlockHash.Hex(), uint64(lock.View))
+	from := ""
+	if c := &e.ch; c.from != (types.Hash{}) && c.from != marker {
+		from = fmt.Sprintf("committed head before that: %s number %d\n", c.from.Hex(), c.fromNum)
+	}
+	return fmt.Sprintf("carried out here, committed head: %s number %d\n%slast commit: block %s view %d\nlock: block %s view %d",
+		marker.Hex(), num, from, last.BlockHash.Hex(), uint64(last.View), lock.BlockHash.Hex(), uint64(lock.View))
 }
 
 // takeHaltLinks takes the lines of haltLinks from a halt file.

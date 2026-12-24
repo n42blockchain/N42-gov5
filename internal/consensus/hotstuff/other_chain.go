@@ -79,10 +79,16 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	if err != nil || !present || h == marker {
 		return nil
 	}
-	if other := e.notOnOneChain(h, marker, num, e.openCommits(h, marker)); len(other) > 0 && e.standsOn(h, marker) {
+	other, noPlace, whole := e.notOnOneChain(h, marker, num, e.openCommits(h, marker))
+	if whole && len(other) > 0 {
 		n, _, _ := e.headerOrLink(other[0].hash)
 		e.noteForkedCommit(other[0].hash, n, h, h)
 		return errCommitOtherChain
+	}
+	if c := &e.ch; !noPlace {
+		c.from, c.fromNum = types.Hash{}, 0
+	} else if c.from == (types.Hash{}) {
+		c.from, c.fromNum = marker, num
 	}
 	return nil
 }

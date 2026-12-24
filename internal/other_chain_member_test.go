@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -349,15 +350,19 @@ func TestCommitOfAnotherChainMovesNothing(t *testing.T) {
 	}
 }
 
-// haltNames waits for the halt and checks that its file names carried, the committed head,
-// and the other block.
-func (m *ocMember) haltNames(carried, other types.Hash) {
+// haltNames waits for the halt and checks that its file names carried, the committed and
+// the applied head, the other block, and before, the committed head before that, if this
+// process moved it.
+func (m *ocMember) haltNames(carried, other, before types.Hash) {
 	m.t.Helper()
-	waitUntil(m.t, "the halt", m.halted)
-	text, err := os.ReadFile(hotstuff.SafetyHaltFilePath(m.dir))
-	if err != nil || !strings.Contains(string(text), "carried out here, committed head: "+carried.Hex()) || !strings.Contains(string(text), other.Hex()) {
-		m.t.Fatalf("%v, the file does not name the two blocks: %s", err, text)
+	names := []string{"carried out here, committed head: " + carried.Hex(), "applied head: ", other.Hex()}
+	if before != (types.Hash{}) {
+		names = append(names, "committed head before that: "+before.Hex())
 	}
+	waitUntil(m.t, "the halt, with both blocks in the file", func() bool {
+		text, _ := os.ReadFile(hotstuff.SafetyHaltFilePath(m.dir))
+		return m.svc.SafetyHalted() && !slices.ContainsFunc(names, func(n string) bool { return !strings.Contains(string(text), n) })
+	})
 }
 
 // restart stops the member and starts it on the same directory.
@@ -401,6 +406,10 @@ func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 					t.Parallel()
 					own := c.at(ocTop)
 					m := c.ocStart(t, st, v.own, own)
+					from := m.carried().committedHash
+					if v.restart {
+						from = types.Hash{}
+					}
 					v.take(m, b)
 					out := func() bool { got := m.carried(); return got.committedHash == b.Hash() && got.latest == b.Hash() }
 					waitUntil(t, "the commit is carried out", out)
@@ -415,7 +424,7 @@ func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 						t.Fatalf("halted %v, carried out %+v", m.svc.SafetyHalted(), before)
 					}
 					m.peer.hold(own, false)
-					m.haltNames(b.Hash(), own)
+					m.haltNames(b.Hash(), own, from)
 					m.wantOwn("halted", false)
 					m.noVote("halted")
 					for _, file := range []bool{true, true, false, false} {
@@ -481,7 +490,7 @@ func TestHighestCommitHoldsVotesOverStarts(t *testing.T) {
 					m.peer.hold(last, false)
 					served := time.Now()
 					if !fits {
-						m.haltNames(older.Hash(), last)
+						m.haltNames(older.Hash(), last, types.Hash{}) // started again since
 						m.noVote("halted")
 						return
 					}

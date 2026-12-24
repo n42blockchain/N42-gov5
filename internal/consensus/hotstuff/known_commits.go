@@ -34,15 +34,68 @@ func (e *ConsensusEngine) openCommits(h, marker types.Hash) (open []waitingCommi
 }
 
 // notOnOneChain returns the commits of open that are shown to stand on the marker, while h
-// is neither shown to stand on them nor to be below them. If h stands on the marker too,
-// these are two chains. Caller must hold e.mu.
-func (e *ConsensusEngine) notOnOneChain(h, marker types.Hash, markerNum uint64, open []waitingCommit) []waitingCommit {
+// is neither shown to stand on them nor to be below them. noPlace: one of open is not shown to
+// stand on the marker. whole: h stands on the marker too, and then the commits returned are on
+// another chain than h. Only a whole way shows that a block is not on it, and headers are stored
+// meanwhile: so h is followed once, and that one way says both whether it is whole and which
+// commits it met. Caller must hold e.mu.
+func (e *ConsensusEngine) notOnOneChain(h, marker types.Hash, markerNum uint64, open []waitingCommit) (rest []waitingCommit, noPlace, whole bool) {
 	if len(open) == 0 {
-		return nil
+		return nil, false, false
 	}
-	placed, above := e.standOn(marker, open, markerNum), e.standOn(h, open, markerNum)
-	open = slices.DeleteFunc(open, func(c waitingCommit) bool { return !placed[c.hash] || above[c.hash] })
-	return e.followDown(h, open, markerNum)
+	below := make(map[types.Hash]bool) // the way from h down, with h
+	at := h
+	for steps := 0; at != marker && steps <= chMaxWalk; steps++ {
+		below[at] = true
+		parent, ok := e.parentAbove(at, markerNum)
+		if !ok {
+			break
+		}
+		at = parent
+	}
+	whole = at == marker
+
+	type place struct{ placed, above bool } // it stands on the marker, and on h
+	seen := map[types.Hash]place{marker: {placed: true}}
+	if whole {
+		for b := range below {
+			seen[b] = place{placed: true, above: b == h}
+		}
+	}
+	steps := 0 // a block is read once, however many commits have it in their chain
+	for _, c := range open {
+		var way []types.Hash
+		at := c.hash
+		p, known := seen[at]
+		for ; !known && steps <= chMaxWalk; steps++ {
+			way = append(way, at)
+			parent, ok := e.parentAbove(at, markerNum)
+			if !ok {
+				break
+			}
+			at = parent
+			p, known = seen[at]
+		}
+		for _, b := range slices.Backward(way) {
+			p.above = p.above || b == h
+			seen[b] = p
+		}
+		noPlace = noPlace || !p.placed
+		if p.placed && !p.above && !below[c.hash] {
+			rest = append(rest, c)
+		}
+	}
+	return rest, noPlace, whole
+}
+
+// parentAbove is the parent of h by the known links, false if none is known or h is not above
+// the marker. Caller must hold e.mu.
+func (e *ConsensusEngine) parentAbove(h types.Hash, markerNum uint64) (types.Hash, bool) {
+	n, parent, ok := e.headerOrLink(h)
+	if ok {
+		return parent, n > markerNum
+	}
+	return e.headParent(h)
 }
 
 // followDown follows the known links from h down to the marker, at most chMaxWalk of them,
@@ -51,48 +104,13 @@ func (e *ConsensusEngine) followDown(h types.Hash, open []waitingCommit, markerN
 	rest = slices.Clone(open)
 	for steps := 0; len(rest) > 0 && steps <= chMaxWalk; steps++ {
 		rest = slices.DeleteFunc(rest, func(c waitingCommit) bool { return c.hash == h })
-		n, parent, ok := e.headerOrLink(h)
-		if ok && n <= markerNum {
-			break
-		}
+		parent, ok := e.parentAbove(h, markerNum)
 		if !ok {
-			if parent, ok = e.headParent(h); !ok {
-				break
-			}
+			break
 		}
 		h = parent
 	}
 	return rest
-}
-
-// standOn returns the commits of open whose known links lead to h above the marker. A block
-// is read once, however many of them have it in their chain. Caller must hold e.mu.
-func (e *ConsensusEngine) standOn(h types.Hash, open []waitingCommit, markerNum uint64) map[types.Hash]bool {
-	seen := map[types.Hash]bool{h: true} // whether it stands on h
-	steps := 0
-	for _, c := range open {
-		var way []types.Hash
-		at := c.hash
-		met, known := seen[at]
-		for ; !known && steps <= chMaxWalk; steps++ {
-			way = append(way, at)
-			n, parent, ok := e.headerOrLink(at)
-			if ok && n <= markerNum {
-				break
-			}
-			if !ok {
-				if parent, ok = e.headParent(at); !ok {
-					break
-				}
-			}
-			at = parent
-			met, known = seen[at]
-		}
-		for _, b := range way {
-			seen[b] = met
-		}
-	}
-	return seen
 }
 
 // executedHere reports whether h was executed here and its write is finished. Caller must
@@ -144,13 +162,13 @@ func (e *ConsensusEngine) HoldCommittedBlock(hdr *block.Header) (hold, follow bo
 		return false, false
 	}
 	open := slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool { return e.executedHere(c.hash) })
-	rest := e.notOnOneChain(h, marker, num, open)
+	rest, _, whole := e.notOnOneChain(h, marker, num, open)
 	if len(rest) == 0 {
 		return false, false
 	}
 	log.Info("hotstuff: a fetched block is not shown to be on the chain of a known commit, it is not imported yet",
 		"block", h, "number", hdr.Number, "commit", rest[0].hash, "commitView", rest[0].view)
-	return true, !e.standsOn(h, marker)
+	return true, !whole
 }
 
 // onlyLinked reports whether of h, above the marker, nothing but the header is here, as a
