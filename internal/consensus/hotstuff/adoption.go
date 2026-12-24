@@ -325,6 +325,12 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	log.Info("hotstuff: entering a view on an adopted certificate (AM48 1.2/1.3)", "source", src.name,
 		"currentView", from, "targetView", target, "qcView", qc.View, "tcView", tcView)
 	savedRound, savedEntryQC, savedPersisted, savedCommitted := *e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted
+	// The commits known to the vote rule (e.ch) are not taken back: a hold needs no disk.
+	takeBack := func() {
+		*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
+		e.roundState.shareLock(&e.lockHint) // the shared views too, or a copy counts as known
+		e.roundState.shareCommitted(&e.committedHint)
+	}
 	if src.tc != nil {
 		e.roundState.UpdateHighestTC(src.tc)
 	}
@@ -342,8 +348,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		// Known limit of rule 5e: an abstaining member forgets qc here. A floor
 		// that comes before qc (or a higher certificate) comes again does not
 		// cover target.
-		*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
-		e.roundState.shareCommitted(&e.committedHint)
+		takeBack()
 		return false, fmt.Errorf("hotstuff: view %d not entered, its entry could not be journalled; staying in %d (AM48 F8): %w",
 			target, from, err)
 	}
@@ -367,8 +372,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	committed := false
 	unwind := func(err error) (bool, error) {
 		if e.roundState.CurrentView() == from {
-			*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
-			e.roundState.shareCommitted(&e.committedHint)
+			takeBack()
 			if committed && qc.View >= e.roundState.lastCommittedQC.View {
 				e.roundState.setCommitted(qc.Clone())
 			}
