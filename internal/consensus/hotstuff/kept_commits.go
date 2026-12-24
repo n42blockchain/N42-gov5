@@ -38,7 +38,7 @@ var keptCommitsKey = []byte("kept_commits")
 
 const (
 	keptCommitsVersion = 1
-	// maxKeptCommits bounds the list. Past it one in the middle goes.
+	// maxKeptCommits bounds the list (trimKept).
 	maxKeptCommits = 64
 )
 
@@ -132,10 +132,54 @@ func (e *ConsensusEngine) keepCommit(qc *QuorumCertificate) {
 	})
 	at, _ := slices.BinarySearchFunc(certs, qc.View, func(c QuorumCertificate, v ViewNumber) int { return cmp.Compare(c.View, v) })
 	certs = slices.Insert(certs, at, qc.Clone())
-	if len(certs) > maxKeptCommits {
-		certs = slices.Delete(certs, len(certs)/2, len(certs)/2+1)
-	}
+	certs = e.trimKept(certs, e.markerCommitView())
 	e.kept.Store(&certs)
+}
+
+// trimKept makes certs, which are in the order of their views, no longer than the bound. First
+// those go that hold no vote, the lowest view first: no header is here and the view is not
+// above the marker's. Then one in the middle goes. The marker's own ones stay. view is the
+// marker's, 0 if it is not known; it is then taken from the marker's own certificates. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) trimKept(certs []QuorumCertificate, view ViewNumber) []QuorumCertificate {
+	if len(certs) <= maxKeptCommits {
+		e.ch.keptFull = false
+		return certs
+	}
+	marker := types.Hash{}
+	if e.ch.chain != nil {
+		if _, h, present, err := e.readMarker(); err == nil && present {
+			marker = h
+		}
+	}
+	own := func(qc QuorumCertificate) bool { return marker != (types.Hash{}) && qc.BlockHash == marker }
+	if i := slices.IndexFunc(certs, own); view == 0 && i >= 0 {
+		view = certs[i].View
+	}
+	if !e.ch.keptFull {
+		e.ch.keptFull = true
+		log.Warn("hotstuff: too many commits are still to be compared, not all of them are kept on disk; those that hold no vote go first",
+			"commits", len(certs), "limit", maxKeptCommits)
+	}
+	left := len(certs) - maxKeptCommits
+	certs = slices.DeleteFunc(certs, func(qc QuorumCertificate) bool {
+		if left == 0 || own(qc) || qc.View > view || e.ch.chain == nil {
+			return false
+		}
+		if _, _, here := e.headerOrLink(qc.BlockHash); here {
+			return false
+		}
+		left--
+		return true
+	})
+	for len(certs) > maxKeptCommits {
+		i := len(certs) / 2
+		for own(certs[i]) { // two at most
+			i++
+		}
+		certs = slices.Delete(certs, i, i+1)
+	}
+	return certs
 }
 
 // loadKeptCommits reads the lists of the stores before anything is written at a start. One
@@ -185,9 +229,7 @@ func (e *ConsensusEngine) setKeptCommits(certs []QuorumCertificate) {
 		seen[k] = true
 		return false
 	})
-	for len(certs) > maxKeptCommits {
-		certs = slices.Delete(certs, len(certs)/2, len(certs)/2+1)
-	}
+	certs = e.trimKept(certs, 0) // what the marker counts with is not known yet
 	e.kept.Store(&certs)
 }
 

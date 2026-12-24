@@ -143,6 +143,8 @@ type committedHeadState struct {
 	cover    markerCover
 	snapshot snapshotCommit
 	unknown  unknownMarker
+	// keptFull: the log has said that the list on disk is full (kept_commits.go).
+	keptFull bool
 	// commits: the views of the verified commits noted last.
 	commits notedCommits
 	// later: the commits against the certificates of later views (later_certificate.go).

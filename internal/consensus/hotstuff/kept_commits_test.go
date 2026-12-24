@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -158,5 +159,59 @@ func TestKeptCommits(t *testing.T) {
 	again.mu.Unlock()
 	if again.LockedQC().View != before || last != 0 {
 		t.Fatalf("lock of view %d, last commit of view %d", again.LockedQC().View, last)
+	}
+}
+
+// The list is full of commits of earlier views than the marker's, which hold no vote, and of
+// later ones. The one between them that holds the votes stays, and so does the marker's: a
+// member that starts with the list holds the votes for it, also when two stores together have
+// more than the bound.
+func TestCommitThatHoldsVotesStaysOnTheList(t *testing.T) {
+	r, _ := lateRig(t, 30) // the marker is at height 40, nothing below 30 can be compared
+	e, marker, k := r.a.e, wcBlock(0xA0, 40), types.Hash{0xCC}
+	note := func(view ViewNumber, h types.Hash) QuorumCertificate {
+		qc := p1CommitQC(t, r.a.setup, p1TestIdentity, view, h)
+		e.mu.Lock()
+		e.noteCommitted(&qc)
+		e.mu.Unlock()
+		return qc
+	}
+	all := []QuorumCertificate{note(405, marker)}
+	for i := range 40 {
+		all = append(all, note(200+ViewNumber(i), types.Hash{0xE0, byte(i)}))
+	}
+	all = append(all, note(500, k))
+	for i := range 40 {
+		all = append(all, note(600+ViewNumber(i), types.Hash{0xE1, byte(i)}))
+	}
+	check := func(what string, e *ConsensusEngine) {
+		t.Helper()
+		list, late := *e.kept.Load(), 0
+		has := func(h types.Hash) bool {
+			return slices.ContainsFunc(list, func(qc QuorumCertificate) bool { return qc.BlockHash == h })
+		}
+		for _, qc := range list {
+			if qc.View < 400 {
+				late++
+			}
+		}
+		if len(list) != maxKeptCommits || !has(k) || !has(marker) || late != maxKeptCommits-42 {
+			t.Fatalf("%s: %d kept, the commit %v, the marker's %v, %d of earlier views", what, len(list), has(k), has(marker), late)
+		}
+	}
+	check("running", e)
+
+	for what, certs := range map[string][]QuorumCertificate{"started": *e.kept.Load(), "started with two stores": all} {
+		again, _ := newP1Engine(t, r.a.setup, 0)
+		again.SetCommittedChain(r.chain)
+		again.setKeptCommits(slices.Clone(certs))
+		check(what, again)
+		again.noteKeptCommits()
+		again.mu.Lock()
+		held := again.heldCommit(k)
+		again.mu.Unlock()
+		if v := chVerdict(again, wcBlock(0xA0, 41)); v != headWait || !held {
+			t.Fatalf("%s: verdict %v, the commit is held %v", what, v, held)
+		}
 	}
 }
