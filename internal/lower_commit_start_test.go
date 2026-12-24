@@ -23,7 +23,7 @@ import (
 // it, these are two chains, and the member halts without that header.
 func TestStartHoldsForTheLowerCommit(t *testing.T) {
 	const view = ocTop + 2
-	chain := newOCChain(t)
+	chain := newOCChain(t).lastWithoutQC()
 	last, before := chain.at(ocTop), chain.at(ocTop-1)
 	other := chain.s3.Hash()
 	put := map[string]func(rec *hotstuff.ConsensusState, qc *hotstuff.QuorumCertificate){
@@ -75,9 +75,9 @@ func TestStartHoldsForTheLowerCommit(t *testing.T) {
 								m = m.restart(tc.lower, before)
 							}
 							m.deliver(hotstuff.MsgProposal, c.ProposeBlock(view, c.Next))
-							// Where the record's last commit is the lower one, it has no view of the
-							// committed head: only the missing header shows the two chains then.
-							if tc.name == "beside it" && place != "last commit" {
+							// The view of the committed head is kept on disk, also where the record's
+							// last commit is the lower one.
+							if tc.name == "beside it" {
 								waitUntil(t, "the halt", m.halted)
 							} else {
 								waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(tc.lower) > 1 })
@@ -88,7 +88,7 @@ func TestStartHoldsForTheLowerCommit(t *testing.T) {
 								t.Fatalf("the committed head moved to %x", h)
 							}
 						}
-						if tc.name == "beside it" && place != "last commit" {
+						if tc.name == "beside it" {
 							return
 						}
 						if m.svc.SafetyHalted() {
@@ -138,7 +138,7 @@ func TestStartHoldsForTheLowerCommit(t *testing.T) {
 // both, and whichever comes first decides. The later commit doesn't set the first one aside.
 func TestLaterCommitDoesNotSetTheLowerAside(t *testing.T) {
 	const view = ocTop + 2
-	chain := newOCChain(t)
+	chain := newOCChain(t).lastWithoutQC()
 	last, before := chain.at(ocTop), chain.at(ocTop-1)
 	for _, voteStore := range []bool{false, true} {
 		c := chain.withVoteStore(voteStore)
@@ -227,7 +227,7 @@ func TestLaterCommitDoesNotSetTheLowerAside(t *testing.T) {
 // asked for although the later commit's own header is stored.
 func TestLowerCommitMovesTheHeadWhileOthersHaveNoPlace(t *testing.T) {
 	const from = ocTop - 4
-	c := newOCChain(t)
+	c := newOCChain(t).lastWithoutQC()
 	other, last := c.s3.Hash(), c.at(ocTop)
 	m := c.start(t, c.Dir(t, from, from), t.TempDir(), other, last, c.at(ocTop-1), c.at(ocTop-2))
 	if err := m.db.Update(context.Background(), func(tx kv.RwTx) error {
@@ -263,7 +263,7 @@ func TestLowerCommitMovesTheHeadWhileOthersHaveNoPlace(t *testing.T) {
 // stands on another block at the lower one's height.
 func TestLowerCommitIsCarriedOutBelowAGap(t *testing.T) {
 	const from, view = ocTop - 3, ocTop + 2
-	c := newOCChain(t)
+	c := newOCChain(t).lastWithoutQC()
 	beside, _ := c.Fork(t, from+1)
 	c.byHash[beside.Hash()] = beside
 	last, gap := c.at(ocTop), c.at(ocTop-1)

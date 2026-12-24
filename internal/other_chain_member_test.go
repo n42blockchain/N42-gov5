@@ -51,6 +51,17 @@ func newOCChain(t *testing.T) *ocChain {
 	return c
 }
 
+// lastWithoutQC is the chain with s3 and s4 as its last blocks, whose headers name no commit,
+// and the former last block beside them. A header that names the commit below it shows at once
+// that a commit without a header is not between the two.
+func (c ocChain) lastWithoutQC() *ocChain {
+	mc := *c.MemberChain
+	mc.Blocks = append(slices.Clone(mc.Blocks[:ocTop-1]), c.s3)
+	c.s3, mc.Next, c.s4 = c.Blocks[ocTop-1], c.s4, nil
+	c.MemberChain = &mc
+	return &c
+}
+
 func (c *ocChain) at(n int) types.Hash { return c.Blocks[n-1].Hash() }
 
 // other reports whether h is on the other chain.
