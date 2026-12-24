@@ -22,6 +22,7 @@
 package hotstuff
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"time"
@@ -45,6 +46,10 @@ type foundFork struct {
 	// missing: the block whose header the proof stopped at.
 	missing types.Hash
 	halt    func(evidence string)
+	// turn is the pair of other commits compared next, places where its way stopped. The
+	// places are not those of ch: there a and b would take them from it (compareOtherPair).
+	turn   int
+	places map[types.Hash]downPlace
 	// said is the evidence of a fork found without comparing the two by their headers.
 	said string
 	// also names the two certificates where the headers show two chains.
@@ -245,6 +250,7 @@ func (e *ConsensusEngine) proveFork() {
 	}
 	if f.missing != (types.Hash{}) && f.said == "" {
 		if _, _, ok := e.boundHeader(f.missing); !ok {
+			e.compareOtherPair()
 			return
 		}
 	}
@@ -285,6 +291,48 @@ func (e *ConsensusEngine) proveFork() {
 	}
 	f.halt(evidence)
 	e.leaveOtherChain()
+}
+
+// compareOtherPair compares two of the commits held, another pair with each call, while a
+// header is missing for the two that raised the alarm: nobody may have it, and another two
+// can be the proof. A pair whose way is long is gone on with in the next call. A commit whose
+// header is not here is left out. Caller must hold e.mu.
+func (e *ConsensusEngine) compareOtherPair() {
+	f := &e.ch.fork
+	held := []types.Hash{f.a, f.b, e.ch.src.known.hash, e.ch.aboveMarker}
+	if _, marker, present, err := e.readMarker(); err == nil && present {
+		held = append(held, marker)
+	}
+	for _, c := range e.ch.waiting.list {
+		held = append(held, c.hash)
+	}
+	slices.SortFunc(held, func(a, b types.Hash) int { return bytes.Compare(a[:], b[:]) })
+	held = slices.DeleteFunc(slices.Compact(held), func(h types.Hash) bool {
+		_, _, ok := e.boundHeader(h)
+		return !ok
+	})
+	n := len(held)
+	if n < 2 {
+		return
+	}
+	// Pairs of a round are one step apart, then two, up to half way round.
+	i := f.turn % (n * (n / 2))
+	a, b := held[i%n], held[(i%n+i/n+1)%n]
+	e.ch.places, f.places = f.places, e.ch.places
+	t := e.compareByHeaders(a, b)
+	e.ch.places, f.places = f.places, e.ch.places
+	if t.paused {
+		f.turn = i
+		return
+	}
+	f.turn = i + 1
+	if !t.beside() {
+		return
+	}
+	f.proven, f.beside = true, true
+	f.pair = [2]namedCert{{a, e.ownViews(a).high}, {b, e.ownViews(b).high}}
+	f.halt(fmt.Sprintf("source: two verified commits on different chains\ncommit: block %s view %d\nother commit: block %s view %d\n%s",
+		a.Hex(), uint64(f.pair[0].view), b.Hex(), uint64(f.pair[1].view), t))
 }
 
 // sayDisproved says that the headers show one chain for the two commits that were noted as being

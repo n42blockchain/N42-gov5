@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -930,5 +931,101 @@ func TestLongForkIsProvenByTheHeights(t *testing.T) {
 		if !strings.Contains(halts[0], low.Hex()) || !strings.Contains(halts[0], high.Hex()) {
 			t.Fatalf("evidence %q", halts[0])
 		}
+	}
+}
+
+// While nobody has the header that is missing for the two commits of the alarm, the other
+// commits held are compared. Two of them on two chains are the proof, on one chain not.
+func TestFoundForkIsProvenByOtherCommits(t *testing.T) {
+	for _, beside := range []bool{true, false} {
+		m := newFFMember(t, false, 26)
+		m.store(m.k)
+		m.update(func(tx kv.RwTx) error {
+			return tx.Delete(modules.Headers, modules.HeaderKey(4, m.chain[4].Hash()))
+		})
+		h := p1StartHotStuff(t, m.setup, false)
+		h.SetCommittedChain(NewDBCommittedChain(context.Background(), m.db))
+		e := h.Engine()
+		if err := h.EnableH2V4(csStartIdentity); err != nil {
+			t.Fatal(err)
+		}
+		var evidence []string
+		e.setForkHalt(func(s string) { evidence = append(evidence, s) })
+		k, other := m.k.Hash(), m.k.ParentHash
+		if beside {
+			other = m.chain[3].Hash()
+		}
+		e.mu.Lock()
+		e.importedParents[m.chain[4].Hash()] = m.chain[4].ParentHash
+		e.noteCommitted(&QuorumCertificate{View: 26, BlockHash: k})
+		e.mu.Unlock()
+		for range 5 {
+			e.WaitsForCommit()
+		}
+		e.mu.Lock()
+		if e.ch.forked != k || len(evidence) != 0 {
+			t.Fatalf("precondition: alarm for %x, %d halts", e.ch.forked, len(evidence))
+		}
+		e.ch.waiting.add(waitingCommit{hash: types.Hash{0xEE}, view: 11}) // without a header
+		e.ch.waiting.add(waitingCommit{hash: other, view: 12, walk: newLineWalk(other)})
+		e.mu.Unlock()
+		for range 20 {
+			e.WaitsForCommit()
+		}
+		if want := map[bool]int{true: 1}[beside]; len(evidence) != want {
+			t.Fatalf("beside %v: %d halts, want %d", beside, len(evidence), want)
+		}
+		if beside && (!strings.Contains(evidence[0], k.Hex()) || !strings.Contains(evidence[0], other.Hex())) {
+			t.Fatalf("evidence %q", evidence[0])
+		}
+	}
+}
+
+// countedChain has, beside the headers in the database, a chain of blocks up to top with one
+// header missing.
+type countedChain struct {
+	*DBCommittedChain
+	top, hole uint64
+}
+
+func (c countedChain) hash(n uint64) (h types.Hash) {
+	h[0] = 0xA5
+	binary.BigEndian.PutUint64(h[24:], n)
+	return h
+}
+
+func (c countedChain) BoundHeader(h types.Hash) (uint64, types.Hash, bool) {
+	n := binary.BigEndian.Uint64(h[24:])
+	if h != c.hash(n) {
+		return c.DBCommittedChain.BoundHeader(h)
+	}
+	return n, c.hash(n - 1), n <= c.top && n != c.hole
+}
+
+// The way of another pair can be longer than one call goes, and the pair of the alarm asks for
+// a way to the same block in every call. The way is still gone to its end.
+func TestFoundForkIsProvenByAnotherPairOnALongWay(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	h := p1StartHotStuff(t, m.setup, false)
+	other := uint64(3 * chMaxWalk)
+	c := countedChain{NewDBCommittedChain(context.Background(), m.db), other + 4*walkNear, other + 2*walkNear}
+	h.SetCommittedChain(c)
+	e := h.Engine()
+	if err := h.EnableH2V4(csStartIdentity); err != nil {
+		t.Fatal(err)
+	}
+	var evidence []string
+	e.setForkHalt(func(s string) { evidence = append(evidence, s) })
+	marker := m.chain[4].Hash()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	f := &e.ch.fork
+	e.ch.forked, f.a, f.b, f.missing = c.hash(c.top), marker, c.hash(c.top), c.hash(c.hole)
+	e.ch.waiting.add(waitingCommit{hash: c.hash(other), view: 12, walk: newLineWalk(c.hash(other))})
+	for range 12 {
+		e.proveFork()
+	}
+	if len(evidence) != 1 || !strings.Contains(evidence[0], marker.Hex()) || !strings.Contains(evidence[0], c.hash(other).Hex()) {
+		t.Fatalf("evidence %q", evidence)
 	}
 }
