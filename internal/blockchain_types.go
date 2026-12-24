@@ -341,6 +341,8 @@ type BlockChain struct {
 	// reseal) and persists it alongside each block. Optional — nil leaves the
 	// chain's write path unchanged.
 	committeePool CommitteeEvidenceBuilder
+
+	pushFailures directPushFailures // pushes that peers didn't take
 }
 
 // CommitteeEvidenceBuilder builds the consensus evidence for a freshly persisted

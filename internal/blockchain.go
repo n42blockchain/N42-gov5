@@ -2269,8 +2269,7 @@ func (bc *BlockChain) directPushBlock(b block.IBlock, data []byte) int {
 				// Surfacing this matters: a silent failure here (e.g. an
 				// oversized block) leaves the follower with an opaque
 				// "failed to read varint: EOF" and no local explanation.
-				log.Error("direct-push encode failed", "peer", pid.String()[:12],
-					"number", b.Number64().Uint64(), "size", len(data), "err", err)
+				bc.pushFailures.failed(bc.chainConfig.IsProfile1(), pid, b.Number64().Uint64(), len(data), err)
 				return
 			}
 		}(pid)
