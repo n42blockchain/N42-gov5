@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -301,5 +302,52 @@ func TestBlockAtTheMarkersHeightNeedsNoHeader(t *testing.T) {
 	r.commit(r.child, 5000)
 	if _, _, forked := r.state(); forked != (types.Hash{}) {
 		t.Fatal("the marker itself is the alarm")
+	}
+}
+
+// While the marker cannot be read, no link is taken: whether the block is at or below it
+// is not known. It is taken once the marker is here.
+func TestNoHeaderLinkWithoutTheMarker(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.waitBelow()
+	r.wantNeed(r.hash(8))
+	for _, err := range []error{errMarkerUnreadable, errors.New("read failed"), nil} {
+		r.chain.mu.Lock()
+		r.chain.headErr = err
+		r.chain.mu.Unlock()
+		r.s.NotifyCommittedHeader(r.hdrs[8])
+		if n := r.links(); (n == 1) != (err == nil) {
+			t.Fatalf("marker error %v: %d links", err, n)
+		}
+	}
+	r.want("settled", r.child, headAllow, 0, types.Hash{})
+}
+
+// The votes that are held are looked at in the step that takes a link, not at the next
+// tick of a timer.
+func TestHeaderLinkLooksAtTheHeldVotes(t *testing.T) {
+	r := newLinkRig(t, 8)
+	r.waitBelow()
+	r.wantNeed(r.hash(8))
+	e := r.a.e
+	hold := func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.ch.heldCommit = &PrepareQCMsg{View: 99} // of another view: a look drops both
+		e.ch.prepareWait, e.ch.prepareWaitView = true, 99
+	}
+	held := func() (commit, prepare bool) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.ch.heldCommit != nil, e.ch.prepareWait
+	}
+	hold()
+	r.s.NotifyCommittedHeader(r.beside)
+	if commit, prepare := held(); !commit || !prepare {
+		t.Fatal("a header that gives no link had the votes looked at")
+	}
+	r.s.NotifyCommittedHeader(r.hdrs[8])
+	if commit, prepare := held(); commit || prepare {
+		t.Fatalf("not looked at: second vote %v, first vote %v", commit, prepare)
 	}
 }
