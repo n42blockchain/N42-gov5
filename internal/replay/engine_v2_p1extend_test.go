@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/crypto"
 	"github.com/n42blockchain/N42/crypto/bls"
 	blscommon "github.com/n42blockchain/N42/crypto/bls/common"
+	"github.com/n42blockchain/N42/internal/consensus/misc"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	log2 "github.com/n42blockchain/N42/lib/log/v3"
@@ -1151,6 +1153,110 @@ func TestP1ExtensionResumeWithPendingTransfers(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pr.HeadHash, p1xReadHead(t, target).hash)
 	p1xAudit(t, target, env.g)
+}
+
+// TestP1ExtensionResumesVersion2: an extension that an older tool began, with
+// every transfer in extension blocks, resumes with the extension command and
+// without it, and reaches the head its probe expects.
+func TestP1ExtensionResumesVersion2(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	base := t.TempDir()
+	_, err := env.run(t, p1xRun{dst: base, to: 6})
+	require.NoError(t, err)
+	p1ExtendVersion2 = true
+	defer func() { p1ExtendVersion2 = false }()
+	_, found := env.probe(t, base, 12, nil)
+	cr := []*P1AllocDelta{found}
+	pr, _ := env.probe(t, base, 12, cr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = env.run(t, p1xRun{dst: base, to: 12, extend: true, credits: cr, probe: pr, batch: 1, ctx: ctx,
+		progress: func(uint64, uint64, float64) { cancel() }})
+	require.ErrorIs(t, err, context.Canceled)
+	p1ExtendVersion2 = false
+	var m P1ExtensionManifest
+	require.NoError(t, json.Unmarshal(p1xReadHead(t, base).ext, &m))
+	require.Equal(t, 2, m.Version)
+	require.Empty(t, m.InlineBlocks)
+	require.NotEmpty(t, m.ExtensionBlocks)
+	for _, r := range []p1xRun{{to: 12, extend: true, credits: cr}, {to: 12}} {
+		r.dst = p1xCopy(t, base)
+		_, err = env.run(t, r)
+		require.NoError(t, err)
+		h := p1xReadHead(t, r.dst)
+		require.Equal(t, pr.HeadHash, h.hash)
+		var done P1ExtensionManifest
+		require.NoError(t, json.Unmarshal(h.ext, &done))
+		require.True(t, done.Complete)
+		require.Equal(t, 2, done.Version)
+		p1xAudit(t, r.dst, env.g)
+	}
+	// A format this tool doesn't know is refused.
+	p1xEditRecord(t, base, func(m *P1ExtensionManifest) { m.Version = P1ExtensionManifestVersion + 1 })
+	_, err = env.run(t, p1xRun{dst: base, to: 12})
+	require.ErrorContains(t, err, "this tool reads 2 to 3")
+}
+
+// TestP1FeeBound: the bound is never below the base fee of a source block,
+// whatever the blocks before it and the gap blocks between used, and a block
+// whose base fee might exceed the fee cap takes no transfer.
+func TestP1FeeBound(t *testing.T) {
+	env := p1xNewEnv(t, p1xEth(1000))
+	cfg := env.g.Config
+	next := func(fee *uint256.Int, used uint64) *uint256.Int {
+		f, _ := uint256.FromBig(misc.CalcBaseFee(cfg, &block.Header{Number: uint256.NewInt(1), GasLimit: p1xGasLimit, GasUsed: used, BaseFee: fee}))
+		return f
+	}
+	rnd := rand.New(rand.NewSource(1))
+	for run := 0; run < 500; run++ {
+		start := uint256.NewInt(uint64(1 + rnd.Intn(2_000_000)))
+		b, err := newP1FeeBound(cfg, start)
+		require.NoError(t, err)
+		// fee is the base fee of the block to come; carried is the gas of
+		// the block before its parent, which only the next one sees.
+		fee, carried := start, uint64(rnd.Intn(p1xGasLimit+1))
+		for i := 0; i < 60; i++ {
+			for g := rnd.Intn(3); g > 0; g-- {
+				fee, carried = next(fee, carried), 0
+			}
+			require.False(t, fee.Gt(b.max()), "run %d block %d: base fee %s above the bound %s", run, i, fee, b.max())
+			limit := uint64(rnd.Intn(p1xGasLimit + 1))
+			if rnd.Intn(2) == 0 {
+				limit = p1xGasLimit
+			}
+			require.NoError(t, b.add(limit))
+			used := limit
+			if rnd.Intn(3) == 0 {
+				used = uint64(rnd.Int63n(int64(limit) + 1))
+			}
+			fee, carried = next(fee, carried), used
+		}
+	}
+
+	start := uint256.NewInt(1_000_000_000)
+	maxFee := P1PreludeMaxFee(start)
+	full := []*transaction.Transaction{transaction.NewTx(&transaction.LegacyTx{Gas: p1xGasLimit})}
+	b, err := newP1FeeBound(cfg, start)
+	require.NoError(t, err)
+	n, err := b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Equal(t, P1PreludeTxsPerBlock(p1xGasLimit, P1PreludeGasPerTx()), n)
+	for i := 0; i < 8; i++ {
+		n, err = b.room(full, maxFee)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	}
+	// Empty blocks: no room at first, and room again once the fee is down.
+	n, err = b.room(nil, maxFee)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	blocks := 0
+	for ; n == 0 && blocks < 20; blocks++ {
+		n, err = b.room(nil, maxFee)
+		require.NoError(t, err)
+	}
+	require.Positive(t, n)
+	require.Less(t, blocks, 20)
 }
 
 func TestP1PlaceTransfers(t *testing.T) {

@@ -197,7 +197,7 @@ func p1CheckProbe(r *P1ProbeResult, m *P1ExtensionManifest) error {
 	case r.CreditsDigest != m.CreditsDigest:
 		return fmt.Errorf("%s: the probe ran with another credit set (pass the same --p1-extend-credits files)", what)
 	case r.ExtensionDigest != m.Digest:
-		return fmt.Errorf("%s: the probe's extension transfers differ from this run's (funder, nonce, fee cap or amounts)", what)
+		return fmt.Errorf("%s: the probe's extension transfers differ from this run's (funder, nonce, fee cap, amounts or placement)", what)
 	}
 	return nil
 }
@@ -351,8 +351,15 @@ func (e *EngineV2) p1CheckRecord(ctx context.Context, m *P1ExtensionManifest, ch
 
 // P1ExtensionManifestVersion is the format version of the manifest.
 // Version 2 adds the tool version and commit and the head hashes and state
-// roots before and after the extension.
-const P1ExtensionManifestVersion = 2
+// roots before and after the extension. Version 3 pays transfers inside the
+// replayed source blocks (inlineBlocks): a tool that doesn't know them must
+// not resume such an extension, it would leave them unpaid.
+const P1ExtensionManifestVersion = 3
+
+// p1ExtensionManifestOldest is the oldest format this tool still reads: a
+// version 2 record is an extension whose transfers are, unless it lists
+// inlineBlocks, all in extension blocks.
+const p1ExtensionManifestOldest = 2
 
 // P1ExtensionsListFile is the cumulative manifest list in the target dir.
 const P1ExtensionsListFile = "p1-extensions.json"
@@ -514,6 +521,60 @@ func p1PlaceTransfers(due []uint64, from, to uint64, capacity func(n uint64) (in
 		inline = append(inline, r)
 	}
 	return lead, inline, nil
+}
+
+// p1FeeBound is an upper bound of the base fee along the replayed source
+// blocks. A block's base fee follows from the gas used before its parent
+// (deferred execution), or before the block itself when a gap block lies
+// between; gap blocks only lower it. So the bound keeps both cases.
+type p1FeeBound struct {
+	cfg       *params.ChainConfig
+	prev, cur *uint256.Int
+}
+
+// newP1FeeBound starts at the base fee of the block after the head. The gas
+// the head itself used isn't in that fee yet: it counts as a full block.
+func newP1FeeBound(cfg *params.ChainConfig, baseFee *uint256.Int) (*p1FeeBound, error) {
+	b := &p1FeeBound{cfg: cfg, prev: baseFee, cur: baseFee}
+	return b, b.add(cfg.HotStuff.GasLimit)
+}
+
+// max is the bound for the next source block.
+func (b *p1FeeBound) max() *uint256.Int {
+	if b.prev.Gt(b.cur) {
+		return b.prev
+	}
+	return b.cur
+}
+
+// add takes the next source block, which uses at most gasUsed.
+func (b *p1FeeBound) add(gasUsed uint64) error {
+	limit := b.cfg.HotStuff.GasLimit
+	next, overflow := uint256.FromBig(misc.CalcBaseFee(b.cfg, &block.Header{Number: uint256.NewInt(1),
+		GasLimit: limit, GasUsed: min(gasUsed, limit), BaseFee: b.cur}))
+	if overflow {
+		return errors.New("base fee bound overflow")
+	}
+	b.prev, b.cur = b.cur, next
+	return nil
+}
+
+// room is how many funder transfers fit at the start of the next source
+// block, which holds txs, and moves the bound past that block.
+func (b *p1FeeBound) room(txs []*transaction.Transaction, maxFee *uint256.Int) (n int, err error) {
+	limit := b.cfg.HotStuff.GasLimit
+	target := limit / params.ElasticityMultiplier
+	used := uint64(0)
+	for _, tx := range txs {
+		used += min(tx.Gas(), limit-used)
+	}
+	if used < target && !b.max().Gt(maxFee) {
+		n = int((target - used) / P1PreludeGasPerTx())
+	}
+	if n > 0 {
+		used = target // the transfers may fill the block to the target
+	}
+	return n, b.add(used)
 }
 
 // p1SplitTransfers splits the signed transfers of an extension into its
@@ -687,7 +748,7 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		if err != nil {
 			return false, fmt.Errorf("extension record: maxFeePerGas %q: %w", last.MaxFee, err)
 		}
-		t, err := e.p1ExtendTransfers(ctx, last.From, last.To)
+		t, err := e.p1ExtendTransfers(ctx, last.From, last.To, maxFee, last.Version > 2 || len(last.InlineBlocks) > 0)
 		if err != nil {
 			return false, err
 		}
@@ -821,8 +882,10 @@ type p1ExtTransfers struct {
 }
 
 // p1ExtendTransfers sums the source rewards of from+1..to and the
-// configured credits into the transfer list and places the transfers.
-func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64) (*p1ExtTransfers, error) {
+// configured credits into the transfer list and, with inline, places the
+// transfers into the source blocks. maxFee is their fee cap, P1PreludeMaxFee
+// of the base fee after the head: twice that fee.
+func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64, maxFee *uint256.Int, inline bool) (*p1ExtTransfers, error) {
 	if e.cfg.Profile1PreludeKey == nil {
 		return nil, errors.New("--p1-extend needs --p1-prelude-funder-key")
 	}
@@ -838,6 +901,14 @@ func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64) (*p1E
 		deltas := append([]*P1AllocDelta{x.rewards}, e.cfg.Profile1ExtendCredits...)
 		x.transfers = P1PreludeTransfers(deltas...)
 		funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
+		for _, t := range x.transfers {
+			if t.To == funder {
+				return fmt.Errorf("the funder %s is a reward or credit address", funder.Hex())
+			}
+		}
+		if !inline {
+			return nil
+		}
 		dueOf := make(map[types.Address]uint64, len(x.transfers))
 		for _, d := range deltas {
 			for a, en := range d.Entries {
@@ -851,27 +922,23 @@ func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64) (*p1E
 		sort.SliceStable(x.transfers, func(i, j int) bool { return dueOf[x.transfers[i].To] < dueOf[x.transfers[j].To] })
 		due := make([]uint64, len(x.transfers))
 		for i, t := range x.transfers {
-			if t.To == funder {
-				return fmt.Errorf("the funder %s is a reward or credit address", funder.Hex())
-			}
 			due[i] = dueOf[t.To]
 		}
 		// The gas limits of a block's source transactions plus its transfers
 		// stay within the gas target: every source transaction still fits,
-		// and the transfers never raise the base fee.
+		// and the transfers never raise the base fee. The source
+		// transactions of earlier blocks can: a block whose base fee might
+		// exceed the fee cap takes no transfer.
+		fee, err := newP1FeeBound(e.cfg.ChainConfig, new(uint256.Int).Rsh(maxFee, 1))
+		if err != nil {
+			return err
+		}
 		_, x.inline, err = p1PlaceTransfers(due, from, to, func(n uint64) (int, error) {
 			blk, err := rawdb.ReadBlockByNumber(srcTx, n)
 			if err != nil || blk == nil {
 				return 0, fmt.Errorf("source block %d missing: %v", n, err)
 			}
-			room := e.cfg.ChainConfig.HotStuff.GasLimit / params.ElasticityMultiplier
-			for _, tx := range blk.Transactions() {
-				if tx.Gas() >= room {
-					return 0, nil
-				}
-				room -= tx.Gas()
-			}
-			return int(room / P1PreludeGasPerTx()), nil
+			return fee.room(blk.Transactions(), maxFee)
 		})
 		return err
 	}); err != nil {
@@ -884,11 +951,9 @@ func (e *EngineV2) p1ExtendTransfers(ctx context.Context, from, to uint64) (*p1E
 // head: genesis check, transfers, fee cap, funder nonce and balance check,
 // signed and packed transactions. It writes nothing.
 func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPlan, error) {
-	t, err := e.p1ExtendTransfers(ctx, from, to)
-	if err != nil {
-		return nil, err
+	if e.cfg.Profile1PreludeKey == nil {
+		return nil, errors.New("--p1-extend needs --p1-prelude-funder-key")
 	}
-	transfers, rewards := t.transfers, t.rewards
 	rules, err := e.p1Rules()
 	if err != nil {
 		return nil, err
@@ -903,8 +968,8 @@ func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPla
 	key := e.cfg.Profile1PreludeKey
 	funder := crypto.PubkeyToAddress(key.PublicKey)
 	gas := P1PreludeGasPerTx()
-	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to, SourceHeadHash: t.srcHash,
-		ExtensionBlocks: []uint64{}, InlineBlocks: t.inline, Transfers: len(transfers), Funder: funder,
+	m := &P1ExtensionManifest{Version: P1ExtensionManifestVersion, From: from, To: to,
+		ExtensionBlocks: []uint64{}, Funder: funder,
 		ToolVersion: params.VersionWithMeta, ToolCommit: p1ToolCommit(), SourceFromHash: srcFromHash, Rules: rules,
 		Mode: e.p1RunMode(), CreditsDigest: P1CreditsDigest(e.cfg.Profile1ExtendCredits...)}
 	var maxFee *uint256.Int
@@ -937,6 +1002,15 @@ func (e *EngineV2) p1ExtendPlan(ctx context.Context, from, to uint64) (*p1ExtPla
 	}); err != nil {
 		return nil, fmt.Errorf("--p1-extend: %w", err)
 	}
+	if p1ExtendVersion2 {
+		m.Version = 2
+	}
+	t, err := e.p1ExtendTransfers(ctx, from, to, maxFee, m.Version > 2)
+	if err != nil {
+		return nil, err
+	}
+	transfers, rewards := t.transfers, t.rewards
+	m.SourceHeadHash, m.InlineBlocks, m.Transfers = t.srcHash, t.inline, len(transfers)
 	required := P1PreludeFunderBalance(transfers, gas, maxFee)
 	m.FunderBefore, m.FunderRequired, m.MaxFee = balance.Dec(), required.Dec(), maxFee.Dec()
 	if balance.Lt(required) {
@@ -1062,6 +1136,10 @@ func putU64(tx kv.RwTx, key []byte, v uint64) error {
 	binary.BigEndian.PutUint64(b[:], v)
 	return tx.Put(modules.QMDBMeta, key, b[:])
 }
+
+// p1ExtendVersion2, when set (tests), plans extensions as version 2 did: all
+// transfers in extension blocks.
+var p1ExtendVersion2 bool
 
 // p1ExtendBeforeComplete, when set (tests), runs before an extension is
 // marked complete; an error stands for a crash between the last batch and
@@ -1237,8 +1315,8 @@ func p1ReadExtRecord(tx kv.Getter) (*P1ExtensionManifest, error) {
 	if err := json.Unmarshal(v, m); err != nil {
 		return nil, fmt.Errorf("read extension record: %w", err)
 	}
-	if m.Version != P1ExtensionManifestVersion {
-		return nil, fmt.Errorf("extension record %d..%d has format %d, this tool writes %d", m.From+1, m.To, m.Version, P1ExtensionManifestVersion)
+	if m.Version < p1ExtensionManifestOldest || m.Version > P1ExtensionManifestVersion {
+		return nil, fmt.Errorf("extension record %d..%d has format %d, this tool reads %d to %d", m.From+1, m.To, m.Version, p1ExtensionManifestOldest, P1ExtensionManifestVersion)
 	}
 	return m, nil
 }

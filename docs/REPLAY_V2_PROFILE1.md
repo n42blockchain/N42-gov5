@@ -215,7 +215,9 @@ mode appends instead.
   source block that first pays it. The gas limits of a block's source
   transactions plus its transfers stay within the gas target, so every
   source transaction still fits and the transfers never raise the base
-  fee. A separate block would take a slot, and every extension would move
+  fee. Source transactions of earlier blocks can raise it: a block whose
+  base fee might exceed the transfers' fee cap (an upper bound from the gas
+  limits of the blocks before it) takes no transfer. A separate block would take a slot, and every extension would move
   the head further ahead of the source clock. Only transfers that do not
   fit in time go to extension blocks right after the replayed block of H.
 - **Checks before anything is written:** the target genesis must be the
@@ -234,7 +236,11 @@ mode appends instead.
 - **Resume.** An interrupted extension run resumes with the same command
   (`--p1-extend-probe` is optional on a resume). Credits other than the
   recorded ones are refused. A run without `--p1-extend` resumes and
-  completes an append too, once no funder transfer is left to pay.
+  completes an append too, once no funder transfer is left to pay. The
+  record has format 3. An extension begun by a tool that wrote format 2 (all
+  transfers in extension blocks) resumes as it was planned. Tools that write
+  format 2 refuse a format 3 record: they would leave its inline transfers
+  unpaid.
 - **Completion.** When H' is replayed, the run marks the record complete,
   in one transaction with the head after the extension (number, hash,
   executed state root). Then it writes `p1-extension-<H+1>-<H'>.json` and
