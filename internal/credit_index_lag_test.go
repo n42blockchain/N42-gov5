@@ -59,9 +59,7 @@ func TestLagCreditIndexSameRows(t *testing.T) {
 				return nil
 			}
 			defer func() { lagWriteBeforeCommitForTest = nil }()
-			arrival := arrivalBeforeSnapshot
 			if es {
-				arrival = arrivalAny
 				defer SetLagEarlySnapshotForTest(true)()
 				defer SetLagEarlyRetryForTest(true)()
 				lagPipeDeferDepthForTest = 3
@@ -79,7 +77,7 @@ func TestLagCreditIndexSameRows(t *testing.T) {
 				defer func() { lagPipeEngineDoneForTest = nil }()
 				taken0, refused0 := state.CreditIndexStats()
 				_, idx0, _ := state.CreditIndexReads()
-				testLagPipelineAheadEngine(t, false, arrival, true)
+				testLagPipelineAheadEngine(t, false, arrivalAny, true)
 				taken, refused := state.CreditIndexStats()
 				live, idx, base := state.CreditIndexReads()
 				t.Logf("index=%v: %d roots on the index, %d reads answered by it (since start: map %d, neither %d), %d children began early",

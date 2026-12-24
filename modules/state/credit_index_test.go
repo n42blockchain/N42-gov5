@@ -220,3 +220,53 @@ func TestRootAccountsParts(t *testing.T) {
 		t.Fatal("the credits' addresses were reordered")
 	}
 }
+
+// BenchmarkRootAccountsGet reads the 304,992 credited and 7,968 live accounts
+// of a line G block in random order on one goroutine, from the one map and from
+// the map and the index, copying each account as a reader does.
+func BenchmarkRootAccountsGet(b *testing.B) {
+	const credited, live = 304992, 7968
+	rng := rand.New(rand.NewSource(5))
+	seen := make(map[types.Address]struct{}, credited+live)
+	for len(seen) < credited+live {
+		var a types.Address
+		rng.Read(a[:])
+		seen[a] = struct{}{}
+	}
+	addrs := sortedAddresses(seen)
+	slab := make([]account.StateAccount, len(addrs))
+	all := make(map[types.Address]*account.StateAccount, len(addrs))
+	objs := make(map[types.Address]*account.StateAccount, live)
+	var ca []types.Address
+	var cc []*account.StateAccount
+	for i, a := range addrs {
+		slab[i].Balance.SetUint64(uint64(i + 1))
+		all[a] = &slab[i]
+		if i%39 == 0 && len(objs) < live {
+			objs[a] = &slab[i]
+		} else {
+			ca, cc = append(ca, a), append(cc, &slab[i])
+		}
+	}
+	x, _ := newCreditIndex(ca, cc)
+	order := rng.Perm(len(addrs))
+	for _, c := range []struct {
+		name string
+		set  *RootAccounts
+	}{{"map", &RootAccounts{live: all}}, {"index", &RootAccounts{live: objs, credits: x}}} {
+		b.Run(c.name, func(b *testing.B) {
+			var sum uint64
+			for i := 0; i < b.N; i++ {
+				acc, ok := c.set.get(addrs[order[i%len(order)]])
+				if !ok {
+					b.Fatal("absent")
+				}
+				cp := *acc
+				sum += cp.Balance.Uint64()
+			}
+			if sum == 0 {
+				b.Fatal("nothing read")
+			}
+		})
+	}
+}
