@@ -558,8 +558,9 @@ func TestFarBehindWithoutTheNewestHeader(t *testing.T) {
 			}
 			reach(uint64(top - behind + step*((behind-1)/step) - 1))
 			t.Logf("%d blocks in %v", behind, time.Since(began).Round(time.Second))
-			if m.peer.requests(newest) < 2 || m.svc.SafetyHalted() {
-				t.Fatalf("asked %d times, halted %v", m.peer.requests(newest), m.svc.SafetyHalted())
+			waitUntil(t, "the newest header is asked for again", func() bool { return m.peer.requests(newest) > 1 })
+			if m.svc.SafetyHalted() {
+				t.Fatal("halted")
 			}
 			m.noVote("without the newest header")
 		})
