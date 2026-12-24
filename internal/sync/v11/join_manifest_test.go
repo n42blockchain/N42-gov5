@@ -365,6 +365,13 @@ func testSlowSources(t *testing.T) {
 	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || a != 1 {
 		t.Errorf("a slow source and another one: asked %d times, %v", a, err)
 	}
+	// Just below the time of a slow one, with one twig and an END for the byte budget.
+	a = 0
+	src = testSources(slowPeer(snapPeer("nearly slow", snap), 19*time.Second, &a), snapPeer("next", snap))
+	src.slow = 20 * time.Second
+	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || a != 1 || len(src.faults) != 0 {
+		t.Errorf("a nearly slow source and another one: asked %d times, %v", a, err)
+	}
 
 	// One source has a bounded time for all pages of the manifest.
 	a, b = 0, 0
@@ -373,6 +380,53 @@ func testSlowSources(t *testing.T) {
 	if _, got, err := src.manifest(snap.Pivot, snap.PivotHash, snap.Root, opts); err != nil || len(got) != 20 || a != 14 || b == 0 {
 		t.Errorf("slow pages: asked %d and %d times, %d roots, %v", a, b, len(got), err)
 	}
+}
+
+// A step ends when all its sources together stay below the least rate, though no
+// single answer is slow. A line of 1 Mbit/s goes on to the end.
+func TestStepHasALeastRate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		snap := testSnapshot(t, 39*syncwire.TwigSize+9, false)
+		roots := make([]syncwire.TwigRoots, len(snap.Twigs))
+		for i := range roots {
+			roots[i] = snap.Twigs[i].Roots
+		}
+		for name, tc := range map[string]struct {
+			batch uint32
+			asked int
+		}{"one twig of four": {4, 32}, "one of one": {1, 32}} { // 32 answers take 608 s
+			asked := 0
+			src := testSources(slowPeer(snapPeer("a", snap), 19*time.Second, &asked))
+			src.slow = 20 * time.Second
+			_, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: tc.batch})
+			if err == nil || settled(err) || asked != tc.asked || src.kept.n != asked {
+				t.Errorf("%s: asked %d times, %d twigs kept, %v", name, asked, src.kept.n, err)
+			}
+		}
+
+		// 2.1 GB of twigs, 64 an answer, then 100000 codes.
+		src := testSources(snapPeer("a", snap))
+		src.slow = 20 * time.Second
+		answer := func(size uint64, short bool) {
+			t.Helper()
+			took := time.Duration(size) * time.Second / 125000 // 1 Mbit/s
+			took += time.Second
+			time.Sleep(took)
+			if err := src.pace(took, size, short, short); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 504 {
+			answer(4_250_000, false)
+			answer(70_000, true) // a single one that was missing
+		}
+		for range 1500 {
+			time.Sleep(time.Second)
+			if err := src.pace(time.Second, codeSize(make([][]byte, 256)), false, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestHoldIsBounded(t *testing.T) {

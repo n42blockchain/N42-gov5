@@ -75,6 +75,8 @@ type sources struct {
 	slow    time.Duration // JoinOptions.SlowAnswer
 	until   time.Time     // end of the turn of the source that is asked
 	poor    int           // slow answers with little in them, one after the other
+	from    time.Time     // when the bytes of rated began to count
+	rated   uint64        // bytes in answers since then
 	peers   []*Peer
 	faults  map[*Peer]int // failed answers, over all pivots
 	kept    *kept
@@ -99,14 +101,32 @@ func (s *sources) call(f func(ctx context.Context) error) error {
 // poorAnswers is how many slow answers with little in them end a step.
 const poorAnswers = 5
 
-// pace looks at an answer that was taken. The source of a short or a slow one is
-// asked last from now on, without a fault. After several slow ones in a row with
-// little in them, when every source had its turn, the step ends with an error. What
-// was fetched is kept, so little is lost with another pivot.
-func (s *sources) pace(took time.Duration, short, little bool) error {
-	slow := took >= s.slow
+// All sources together have to give rateBytes in every rateTime, which is 0.22 Mbit/s.
+// A line of 1 Mbit/s gives four times as much.
+const (
+	rateTime  = 10 * time.Minute
+	rateBytes = 16 << 20
+)
+
+// pace looks at an answer that was taken, with this many bytes. The source of a short
+// or a slow one is asked last from now on, without a fault. The step ends with an
+// error after several slow ones in a row with little in them, when every source had
+// its turn, and when the sources stay below the least rate. What was fetched is kept,
+// so little is lost with another pivot.
+func (s *sources) pace(took time.Duration, size uint64, short, little bool) error {
+	slow, now := took >= s.slow, time.Now()
 	if short || slow {
 		s.toEnd()
+	}
+	if s.from.IsZero() {
+		s.from = now.Add(-took)
+	}
+	s.rated += size
+	if d := now.Sub(s.from); d >= rateTime {
+		if s.rated < rateBytes {
+			return fmt.Errorf("state sync: only %d bytes in %s", s.rated, d.Round(time.Second))
+		}
+		s.from, s.rated = now, 0
 	}
 	if !slow || !little {
 		s.poor = 0
@@ -239,6 +259,15 @@ func (k *kept) forgetUnnamed() {
 func chunkSize(c syncwire.TwigChunk) (n uint64) {
 	for _, r := range c.Records {
 		n += 33 + uint64(len(r.Preimage)+len(r.Value))
+	}
+	return n
+}
+
+// codeSize is about the length of codes on the wire. A small one counts as 2 KiB:
+// with many of those the time goes into the requests, not into the bytes.
+func codeSize(codes [][]byte) (n uint64) {
+	for _, c := range codes {
+		n += max(2048, uint64(len(c)))
 	}
 	return n
 }
@@ -384,6 +413,7 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 		}
 		next = first
 		var took time.Duration
+		var size uint64
 		var short, little bool
 		if err := s.try("twigs", func(p *Peer) error {
 			var chunks []syncwire.TwigChunk
@@ -406,17 +436,18 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 				k.put(syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
 			}
 			k.got += len(chunks)
-			var size uint64
+			size = 0
 			for _, c := range chunks {
 				size += chunkSize(c)
 			}
-			short = len(chunks) < int(count) && (end == nil || end.Reason != syncwire.ReasonByteBudget)
-			little = len(chunks) < int(count) && size < req.Budget()/2 // never a complete answer
+			part := len(chunks) < int(count) // a complete answer is neither short nor has it little in it
+			little = part && size < req.Budget()/2
+			short = little || part && (end == nil || end.Reason != syncwire.ReasonByteBudget)
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		if err := s.pace(took, short, little); err != nil {
+		if err := s.pace(took, size, short, little); err != nil {
 			return nil, err
 		}
 		if k.n%4096 < int(opts.TwigBatch) {
@@ -762,6 +793,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 		}
 		batch := want[:n]
 		var took time.Duration
+		var size uint64
 		if err := src.try("code", func(p *Peer) error {
 			var got [][]byte
 			began := time.Now()
@@ -777,12 +809,12 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 				}
 				codes[types.Hash(h)] = got[i]
 			}
-			took = time.Since(began)
+			took, size = time.Since(began), codeSize(got)
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		if err := src.pace(took, false, false); err != nil {
+		if err := src.pace(took, size, false, false); err != nil {
 			return nil, err
 		}
 		want = want[n:]
