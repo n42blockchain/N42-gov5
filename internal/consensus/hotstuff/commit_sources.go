@@ -47,6 +47,9 @@ type commitSources struct {
 	// leftOut says that the lock, a certificate of the first round, is of a later view than
 	// a verified commit and not on its chain. unproven is set with it.
 	leftOut string
+	// noBase says why no block can be taken for the missing marker (missing_marker.go). No
+	// vote is given and no commit carried out until an operator has decided.
+	noBase string
 	// markerErr and storedErr are the errors logged of the marker and of the stored
 	// commit, empty while the source can be used.
 	markerErr, storedErr string
@@ -75,7 +78,7 @@ func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 // Caller must hold e.mu.
 func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
 	s := &e.ch.src
-	if s.conflict != nil || s.unproven {
+	if s.conflict != nil || s.unproven || s.noBase != "" {
 		return false
 	}
 	if !present && s.known.view == 0 {
@@ -241,7 +244,7 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 			need = e.askForHeader(need, e.ch.gap, e.ch.gapNum)
 		}
 	}
-	return s.waitsForCommit || s.unproven, need, nil
+	return s.waitsForCommit || s.unproven || s.noBase != "", need, nil
 }
 
 // holdLogEvery is the time between two lines about a commit that the votes wait for.
@@ -254,7 +257,11 @@ func (e *ConsensusEngine) sayHold(missing types.Hash, leftOut string) {
 	if time.Since(e.ch.holdSaid) < holdLogEvery {
 		return
 	}
-	if e.ch.src.waitsForCommit {
+	if s := &e.ch.src; s.noBase != "" {
+		e.ch.holdSaid = time.Now()
+		log.Error("hotstuff: the committed-head marker is missing and the sources for it are on two chains; no vote is given and no commit carried out, an operator has to decide", "evidence", s.noBase)
+		return
+	} else if s.waitsForCommit {
 		e.ch.holdSaid = time.Now()
 		log.Error("hotstuff: no committed head is known here: no marker that can be read, not at genesis, and no commit in the record or the stored headers can be used; no vote is given until a verified commit comes, the peers are asked")
 		return

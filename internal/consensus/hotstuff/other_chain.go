@@ -72,7 +72,7 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	}
 	e.committedHead() // the headers that came since
 	e.proveFork()
-	if e.foundBeside(h) {
+	if e.foundBeside(h) || e.ch.src.noBase != "" {
 		return errCommitOtherChain
 	}
 	// The headers of h lead to the marker without an earlier commit that has no header here.
