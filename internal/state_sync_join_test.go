@@ -392,12 +392,12 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 	resp, _ := stateSyncServerNode(t, f)
 	for _, tc := range []struct {
 		name   string
-		fails  int  // failed code requests
-		gone   bool // after the first of them
-		asked  int  // code requests in all
-		later  int  // manifest requests after the first of them
+		fails  int    // failed code requests
+		gone   bool   // after the first of them
+		asked  int    // code requests in all
+		later  int    // manifest requests after the first of them
 		other  uint64 // the peer names this pivot by then
-		enough int  // JoinOptions.Progress; -1 takes every round for progress
+		enough int    // JoinOptions.Progress; -1 takes every round for progress
 		ok     bool
 	}{
 		{"busy twice", 2, false, 3, 2, 5000, 0, true},
