@@ -312,6 +312,7 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	}
 	now := time.Now()
 	st.Entries, tPhase = now.Sub(tPhase), now
+	t.packsGone.reset()
 	// Reclaim rows of slots that were flushed earlier but have since died —
 	// ONLY when a leaf store is wired: the persisted leaf blob then carries the
 	// dead slots' frozen hashes, so their rows are never needed again. Without

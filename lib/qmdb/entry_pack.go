@@ -122,6 +122,9 @@ func (t *Tree) dropDeadPack(d Deleter, slot uint64) (bool, error) {
 	if !t.packDead(slot) {
 		return false, nil
 	}
+	if packDelOnce && !t.packsGone.add(slot) {
+		return true, nil
+	}
 	return true, d.Delete(EntryPackTable, be8(slot/EntryPackSlots))
 }
 

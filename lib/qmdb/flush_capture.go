@@ -270,12 +270,24 @@ func (c *flushCapture) dead() (ok bool, err error) {
 		}
 		slots[i] = drop
 	})
-	at, total := make([]int, n), 0
-	for i := range slots {
-		at[i] = total
-		total += len(slots[i])
+	gone := slots // the slots that get a row
+	if entryPackOn && packDelOnce {
+		var first []uint64
+		for i := range slots {
+			for _, s := range slots[i] {
+				if t.packsGone.add(s) {
+					first = append(first, s)
+				}
+			}
+		}
+		gone = [][]uint64{first}
 	}
-	if total == 0 {
+	at, total := make([]int, len(gone)), 0
+	for i := range gone {
+		at[i] = total
+		total += len(gone[i])
+	}
+	if total == 0 { // no slot to stage either
 		return true, nil
 	}
 	spare := captureSpare
@@ -288,9 +300,9 @@ func (c *flushCapture) dead() (ok bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	c.each(n, func(i int) {
-		keys := make([]byte, 8*len(slots[i]))
-		for j, s := range slots[i] {
+	c.each(len(gone), func(i int) {
+		keys := make([]byte, 8*len(gone[i]))
+		for j, s := range gone[i] {
 			k := keys[8*j : 8*j+8 : 8*j+8]
 			if entryPackOn {
 				binary.BigEndian.PutUint64(k, s/EntryPackSlots)

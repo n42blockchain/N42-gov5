@@ -67,6 +67,7 @@ func setCaptureWorkers(n int) func() {
 // captureSide is one tree over its own store, flushed with its own setting.
 type captureSide struct {
 	workers int
+	once    bool // N42_QMDB_PACK_DEL_ONCE
 	tr      *Tree
 	store   mapStore
 	lag     EvictLag
@@ -81,6 +82,7 @@ func (s *captureSide) wire() {
 
 func (s *captureSide) flush(failAt int) (*bulkRows, uint64, int, error) {
 	defer setCaptureWorkers(s.workers)()
+	defer SetPackDelOnceForTest(s.once)()
 	buf := &bulkRows{failAt: failAt}
 	sink, finish := FlushSink(buf, false)
 	next, n, err := s.tr.FlushTo(sink, s.through)
@@ -113,6 +115,26 @@ func (s *captureSide) commit(t *testing.T, buf *bulkRows, next uint64) {
 	s.lag.Evict(s.tr, next, next)
 }
 
+// expect is what the side's buffer must hold when the serial flush without
+// switches left rows.
+func (s *captureSide) expect(rows []FlushRow) []FlushRow {
+	if !s.once {
+		return rows
+	}
+	var out []FlushRow
+	seen := map[string]bool{}
+	for _, r := range rows {
+		if r.Del && r.Table == EntryPackTable {
+			if seen[string(r.Key)] {
+				continue
+			}
+			seen[string(r.Key)] = true
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func sameRows(a, b []FlushRow) error {
 	if len(a) != len(b) {
 		return fmt.Errorf("%d rows and %d", len(a), len(b))
@@ -143,8 +165,15 @@ func TestCaptureWorkersSameRows(t *testing.T) {
 	}
 }
 
+func first0(first, buf *bulkRows) *bulkRows {
+	if first == nil {
+		return buf
+	}
+	return first
+}
+
 func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
-	sides := []*captureSide{{workers: 0}, {workers: 2}, {workers: 16}}
+	sides := []*captureSide{{workers: 0}, {workers: 2}, {workers: 16}, {workers: 0, once: true}, {workers: 16, once: true}}
 	for _, s := range sides {
 		s.tr, s.store, s.lag = New(), newMapStore(), EvictLag{K: lag}
 		s.wire()
@@ -155,7 +184,7 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 		want := fmt.Sprint(get(sides[0]))
 		for _, s := range sides[1:] {
 			if got := fmt.Sprint(get(s)); got != want {
-				t.Fatalf("round %d, %d workers: %s differs from the serial flush", round, s.workers, what)
+				t.Fatalf("round %d, %d workers, once=%v: %s differs from the serial flush", round, s.workers, s.once, what)
 			}
 		}
 	}
@@ -168,7 +197,7 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 		}
 	}
 	rng := rand.New(rand.NewSource(11))
-	failures, deletes := 0, 0
+	failures, deletes, repeats := 0, 0, 0
 	rounds := 25
 	if testing.Short() {
 		rounds = 15
@@ -226,14 +255,16 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 		}
 		var first *bulkRows
 		var next uint64
+		bufs := make([]*bulkRows, len(sides))
 		for i, s := range sides {
 			buf, nx, size, err := s.flush(0)
 			if err != nil {
 				t.Fatal(err)
 			}
+			bufs[i], repeats = buf, repeats+len(first0(first, buf).rows)-len(buf.rows)
 			if i == 0 {
 				first, next = buf, nx
-			} else if err := sameRows(first.rows, buf.rows); err != nil || nx != next {
+			} else if err := sameRows(s.expect(first.rows), buf.rows); err != nil || nx != next {
 				t.Fatalf("round %d, %d workers: %v; cursor %d, want %d", round, s.workers, err, nx, next)
 			}
 			st := s.tr.LastFlushStats()
@@ -258,17 +289,19 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				bufs[i] = buf
 				if i == 0 {
 					first, next = buf, nx
-				} else if err := sameRows(first.rows, buf.rows); err != nil {
+				} else if err := sameRows(s.expect(first.rows), buf.rows); err != nil {
 					t.Fatalf("round %d, %d workers, retry: %v", round, s.workers, err)
 				}
 			}
 			_ = next
 		}
-		for _, s := range sides {
-			s.commit(t, first, next) // equal to its own, compared above
+		for i, s := range sides {
+			s.commit(t, bufs[i], next)
 		}
+		sameStore(round)
 		same(round, "the window", func(s *captureSide) any { return []uint64{s.tr.entriesBase, uint64(len(s.tr.entries))} })
 		if rng.Intn(6) == 0 {
 			for i, s := range sides {
@@ -276,7 +309,9 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 				if entryPackOn {
 					pd = NewEntryPacker(s.store, true)
 				}
+				restore := SetPackDelOnceForTest(s.once)
 				ft, err := s.tr.ApplyUndoWithStorage(pd, undo[i], s.through)
+				restore()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -300,9 +335,12 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 	}
 	sameStore(rounds)
 	for _, s := range sides[1:] {
-		if s.grown == 0 {
+		if s.workers > 0 && s.grown == 0 {
 			t.Fatalf("%d workers: no row was captured in bulk", s.workers)
 		}
+	}
+	if entryPackOn && !keepDead != (repeats > 0) {
+		t.Fatalf("%d repeated pack deletes left out", repeats)
 	}
 	if sides[0].grown != 0 || failures == 0 || deletes == 0 && !keepDead {
 		t.Fatalf("serial side captured in bulk %d times, %d failures, %d deletes", sides[0].grown, failures, deletes)

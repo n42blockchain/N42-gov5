@@ -463,6 +463,9 @@ type Tree struct {
 	twigSel  []int
 	evictSel []int
 
+	// packsGone are the packs this flush has deleted (pack_del_once.go).
+	packsGone packMarks
+
 	// tset is the changed-twig set (twig_set.go, N42_QMDB_FLUSH_TWIG_SET).
 	tset twigSet
 }
