@@ -279,9 +279,8 @@ func TestTwigsAnswerKeepsToTheBudget(t *testing.T) {
 	}
 }
 
-// slowPeer lets every answer of p take this long, with one entry only. A twig comes
-// with an END for the byte budget.
-func slowPeer(p *Peer, after time.Duration, asked *int) *Peer {
+// slowLine lets every answer of p take this long.
+func slowLine(p *Peer, after time.Duration, asked *int) *Peer {
 	return &Peer{Name: p.Name, Open: func(ctx context.Context, proto string, raw []byte) (io.ReadCloser, error) {
 		*asked++
 		select {
@@ -289,6 +288,15 @@ func slowPeer(p *Peer, after time.Duration, asked *int) *Peer {
 			return nil, ctx.Err()
 		case <-time.After(after):
 		}
+		return p.Open(ctx, proto, raw)
+	}}
+}
+
+// slowPeer lets every answer of p take this long, with one entry only. A twig comes
+// with an END for the byte budget.
+func slowPeer(p *Peer, after time.Duration, asked *int) *Peer {
+	line := slowLine(p, after, asked)
+	return &Peer{Name: p.Name, Open: func(ctx context.Context, proto string, raw []byte) (io.ReadCloser, error) {
 		switch proto {
 		case syncwire.ProtocolQMDBTwigs:
 			req, err := syncwire.DecodeTwigsRequest(raw)
@@ -305,7 +313,7 @@ func slowPeer(p *Peer, after time.Duration, asked *int) *Peer {
 			req.Count = 1
 			raw = req.Encode()
 		}
-		return p.Open(ctx, proto, raw)
+		return line.Open(ctx, proto, raw)
 	}}
 }
 
@@ -342,6 +350,13 @@ func testSlowSources(t *testing.T) {
 	src.slow = 20 * time.Second
 	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err == nil || settled(err) || a != poorAnswers || src.kept.n != poorAnswers {
 		t.Errorf("one slow source: asked %d times, %d twigs kept, %v", a, src.kept.n, err)
+	}
+	// Complete answers are not poor ones, however slow they are.
+	a = 0
+	src = testSources(slowLine(snapPeer("slow", snap), 25*time.Second, &a))
+	src.slow = 20 * time.Second
+	if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 2}); err != nil || len(twigs) != 20 || a != 10 {
+		t.Errorf("complete slow answers: asked %d times, %d twigs, %v", a, len(twigs), err)
 	}
 	// Another one takes over before that.
 	a = 0

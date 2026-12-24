@@ -411,7 +411,7 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 				size += chunkSize(c)
 			}
 			short = len(chunks) < int(count) && (end == nil || end.Reason != syncwire.ReasonByteBudget)
-			little = size < req.Budget()/2
+			little = len(chunks) < int(count) && size < req.Budget()/2 // never a complete answer
 			return nil
 		}); err != nil {
 			return nil, err
@@ -782,7 +782,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 		}); err != nil {
 			return nil, err
 		}
-		if err := src.pace(took, false, true); err != nil {
+		if err := src.pace(took, false, false); err != nil {
 			return nil, err
 		}
 		want = want[n:]
