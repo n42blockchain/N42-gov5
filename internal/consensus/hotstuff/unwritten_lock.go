@@ -14,7 +14,7 @@
 // disk before the next signature of any kind leaves. Votes, proposals and first Timeouts
 // write a record of their own before. For the others, as a view report, the answer to a late
 // Timeout, a repeated Timeout or a NewView, signLocked writes one. If that fails nothing is
-// signed, and the next signature tries again.
+// signed. The next signature tries again, and so does the timer.
 
 package hotstuff
 
@@ -44,6 +44,9 @@ type unwrittenLock struct {
 	said  time.Time
 	// commit: a verified commit was learned since the last record.
 	commit bool
+	// silent: a signature was refused, as that commit could not be written.
+	silent     bool
+	silentSaid time.Time
 }
 
 // writeRecord writes st to the vote journal. Every record of the engine goes through it.
@@ -53,6 +56,10 @@ func (e *ConsensusEngine) writeRecord(st *ConsensusState) error {
 		return err
 	}
 	e.unwritten.commit = false
+	if e.unwritten.silent {
+		e.unwritten.silent, e.unwritten.silentSaid = false, time.Time{}
+		log.Warn("hotstuff: the commit learned is written, signing again")
+	}
 	u, lock := e.unwritten.qc, &st.LockedQC
 	if u != nil && (lock.View > u.View || lock.View == u.View && lock.BlockHash == u.BlockHash) {
 		e.unwritten.qc = nil
@@ -68,10 +75,19 @@ func (e *ConsensusEngine) writeLearned() error {
 		return nil
 	}
 	if err := e.writeRecord(e.snapshotState()); err != nil {
-		log.Error("hotstuff: not signing, a commit learned could not be written first", "err", err)
+		e.unwritten.silent = true
+		e.saySilent(err)
+		e.armLockRetry()
 		return fmt.Errorf("%w: %w", errCommitUnwritten, err)
 	}
 	return nil
+}
+
+func (e *ConsensusEngine) saySilent(err error) {
+	if now := time.Now(); now.Sub(e.unwritten.silentSaid) >= lockRetrySay {
+		e.unwritten.silentSaid = now
+		log.Error("hotstuff: SIGNING NOTHING, a commit learned could not be written; trying again", "every", lockRetryEvery, "err", err)
+	}
 }
 
 // noteUnwrittenLock is called when the record of the own commit vote on lock could not be
@@ -109,10 +125,11 @@ func (e *ConsensusEngine) armLockRetry() {
 	})
 }
 
-// retryLockWrite writes the present record, which has the lock (raisePersistedLock).
+// retryLockWrite writes the present record, which has the lock (raisePersistedLock) and the
+// commits learned.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) retryLockWrite() {
-	if e.unwritten.qc == nil || e.voteJournal == nil {
+	if e.unwritten.qc == nil && !e.unwritten.silent || e.voteJournal == nil {
 		return
 	}
 	err := e.writeRecord(e.snapshotState())
@@ -121,6 +138,10 @@ func (e *ConsensusEngine) retryLockWrite() {
 	}
 	if e.unwritten.qc != nil {
 		e.sayUnwrittenLock(err)
+		e.armLockRetry()
+	}
+	if e.unwritten.silent {
+		e.saySilent(err)
 		e.armLockRetry()
 	}
 }

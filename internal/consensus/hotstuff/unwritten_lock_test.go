@@ -5,10 +5,12 @@ package hotstuff
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/testlog"
 )
 
 // ulJournal fails while fail is set and keeps the records written.
@@ -199,6 +201,8 @@ func TestRestartWithoutTheUnwrittenLock(t *testing.T) {
 // A commit learned since the last record is written before the next signature of any kind, once.
 // While the write fails nothing is signed.
 func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
+	defer func(d time.Duration) { lockRetryEvery = d }(lockRetryEvery)
+	lockRetryEvery = time.Hour
 	r, j := newWaitingRig(t), &ulJournal{}
 	e := r.a.e
 	e.SetVoteJournal(j)
@@ -221,6 +225,53 @@ func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
 	}
 	if u := j.records[0].UndecidedCommit; u == nil || u.BlockHash != k.BlockHash {
 		t.Fatalf("the record has the undecided commit %+v", u)
+	}
+}
+
+// The write of a learned commit fails while a signature is asked for: the log says once in
+// lockRetrySay why the member is silent, however often it is asked. Once the write succeeds, by
+// the timer and without any event, the log says that too, and the member signs.
+func TestMemberSaysWhyItIsSilentAndGoesOn(t *testing.T) {
+	defer func(d time.Duration) { lockRetryEvery = d }(lockRetryEvery)
+	lockRetryEvery = 5 * time.Millisecond
+	r, j := newWaitingRig(t), &ulJournal{fail: true}
+	e := r.a.e
+	e.SetVoteJournal(j)
+	k := r.a.commitQC(4990)
+	e.noteHeaderCommit(&k)
+	lines := testlog.Lines(t, "a commit learned could not be written", func() {
+		for range 5 {
+			if _, err := e.signLockedForTest(); !errors.Is(err, errCommitUnwritten) {
+				t.Errorf("the write fails: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	if len(lines) != 1 || !strings.Contains(lines[0], "SIGNING NOTHING") {
+		t.Fatalf("the log says %q", lines)
+	}
+	lines = testlog.Lines(t, "the commit learned is written", func() {
+		e.mu.Lock()
+		j.fail = false
+		e.mu.Unlock()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			e.mu.Lock()
+			silent, n := e.unwritten.silent, len(j.records)
+			e.mu.Unlock()
+			if !silent && n == 1 {
+				return
+			}
+			if time.Now().After(end) {
+				t.Errorf("not written: silent %v, %d records", silent, n)
+				return
+			}
+		}
+	})
+	if len(lines) != 1 {
+		t.Fatalf("the log says %q", lines)
+	}
+	if _, err := e.signLockedForTest(); err != nil || len(j.records) != 1 {
+		t.Fatalf("%v, %d records", err, len(j.records))
 	}
 }
 
