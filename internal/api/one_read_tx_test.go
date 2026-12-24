@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common"
 	avmcommon "github.com/n42blockchain/N42/common/avmutil"
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -98,6 +99,9 @@ func TestTracesHoldOneReadTransaction(t *testing.T) {
 	from := avmcommon.Address(fx.Senders[0]) // pays the default gas price
 	args := TransactionArgs{From: &from, To: &to}
 	hash := hashReturnCode(2)
+	// An init code that reads the hash and deploys nothing. The hash itself as the
+	// code to deploy is refused when it begins with 0xEF (EIP-3541).
+	hashInit := hexutil.Bytes{0x60, 0x02, 0x43, 0x03, 0x40, 0x50, 0x00}
 	probe := avmcommon.Address{0xee}
 	for _, c := range []struct {
 		name string
@@ -118,7 +122,7 @@ func TestTracesHoldOneReadTransaction(t *testing.T) {
 			}
 			require.Empty(t, res.Error)
 			// BLOCKHASH in an init code.
-			_, err = bca.CreateAccessList(ctx, TransactionArgs{From: &from, Data: &hash}, &at)
+			_, err = bca.CreateAccessList(ctx, TransactionArgs{From: &from, Data: &hashInit}, &at)
 			return uint64(res.GasUsed), err
 		}},
 		{"eth_simulateV1", func(at jsonrpc.BlockNumberOrHash) (uint64, error) {
@@ -160,7 +164,7 @@ func TestTracesHoldOneReadTransaction(t *testing.T) {
 	txs := make([]*transaction.Transaction, 2)
 	for i := range txs {
 		txs[i], err = transaction.SignTx(transaction.NewTx(&transaction.LegacyTx{Nonce: 1, Gas: 100_000, GasPrice: uint256.NewInt(2_000_000_000),
-			Value: uint256.NewInt(0), Data: hashReturnCode(2)}), signer, fx.SenderKeys[i])
+			Value: uint256.NewInt(0), Data: hashInit}), signer, fx.SenderKeys[i])
 		require.NoError(t, err)
 	}
 	blk := block.NewBlock(&header, txs)
