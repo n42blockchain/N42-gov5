@@ -46,8 +46,8 @@ type anchorBook struct {
 	mu gosync.Mutex
 
 	// auth holds every hash known to lie on the parent chain at or below a
-	// verified CommitQC anchor.
-	auth      map[types.Hash]struct{}
+	// verified CommitQC anchor, with the block that anchor names.
+	auth      map[types.Hash]types.Hash
 	authOrder []types.Hash
 
 	// links is the parent-hash skeleton of fetched blocks (bodies may be gone).
@@ -67,12 +67,12 @@ type anchorBook struct {
 
 func (b *anchorBook) initLocked() {
 	if b.auth == nil {
-		b.auth = make(map[types.Hash]struct{})
+		b.auth = make(map[types.Hash]types.Hash)
 		b.links = make(map[types.Hash]anchorLink)
 	}
 }
 
-func (b *anchorBook) addAuthLocked(h types.Hash) bool {
+func (b *anchorBook) addAuthLocked(h, anchor types.Hash) bool {
 	if _, ok := b.auth[h]; ok {
 		return false
 	}
@@ -80,7 +80,7 @@ func (b *anchorBook) addAuthLocked(h types.Hash) bool {
 		delete(b.auth, b.authOrder[0])
 		b.authOrder = b.authOrder[1:]
 	}
-	b.auth[h] = struct{}{}
+	b.auth[h] = anchor
 	b.authOrder = append(b.authOrder, h)
 	return true
 }
@@ -90,8 +90,12 @@ func (b *anchorBook) addAuthLocked(h types.Hash) bool {
 // already-authenticated hash.
 func (b *anchorBook) markAuthLocked(h types.Hash) {
 	b.initLocked()
+	anchor, ok := b.auth[h]
+	if !ok {
+		anchor = h
+	}
 	for cur, steps := h, 0; steps <= maxAnchorLinks; steps++ {
-		if !b.addAuthLocked(cur) && steps > 0 {
+		if !b.addAuthLocked(cur, anchor) && steps > 0 {
 			return
 		}
 		l, ok := b.links[cur]
@@ -110,6 +114,13 @@ func (b *anchorBook) noteAnchor(h types.Hash) {
 	b.mu.Lock()
 	b.markAuthLocked(h)
 	b.mu.Unlock()
+}
+
+// anchorOf is the block named by the CommitQC that authenticated h, zero if none did.
+func (b *anchorBook) anchorOf(h types.Hash) types.Hash {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.auth[h]
 }
 
 func (b *anchorBook) isAuth(h types.Hash) bool {

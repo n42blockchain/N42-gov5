@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
@@ -50,7 +51,17 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 					for _, h := range pulled {
 						hashes = append(hashes, h.Hash())
 					}
-					m.s.NoteCertifiedRange(hashes)
+					// The certificate names the last block, as the header above it does.
+					top := pulled[len(pulled)-1].Hash()
+					qc := p1CommitQC(t, m.setup, csStartIdentity, 60, top)
+					extra, err := BuildHeaderExtra(61, &qc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if r := m.s.VerifyHeaderQC(extra); r.Verdict != syncanchor.Verified {
+						t.Fatalf("the certificate of the range: %v", r)
+					}
+					m.s.NoteCertifiedRange(hashes, top)
 				}
 				executed := 0
 				for _, h := range pulled {
@@ -97,9 +108,7 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 						}
 					}
 					m.start()
-					if !m.s.SafetyHalted() || m.haltFile() == "" {
-						t.Fatalf("halt file %v: halted %v", file, m.s.SafetyHalted())
-					}
+					m.haltedBy(m.chain[7].Hash(), pulled[3].Hash())
 					m.update(func(tx kv.RwTx) error { rawdb.WriteHeader(tx, pulled[1]); return nil })
 					for _, h := range []*block.Header{pulled[0], pulled[1]} {
 						if v := chVerdict(m.e, h.Hash()); v == headAllow {

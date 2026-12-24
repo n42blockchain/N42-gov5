@@ -191,7 +191,9 @@ func (s *Service) VerifyHeaderQC(extra []byte) syncanchor.Result {
 	}
 	key := qcCacheKey(wire)
 	if cached, ok := s.syncQCs.get(key); ok {
-		cached.Cached = true
+		if cached.Cached = true; cached.Verdict == syncanchor.Verified {
+			s.anchorCerts.note(qc)
+		}
 		return cached
 	}
 	vs, epoch, carried, ok := ce.syncCommitSetForView(qc.View)
@@ -205,6 +207,9 @@ func (s *Service) VerifyHeaderQC(extra []byte) syncanchor.Result {
 		return r
 	}
 	r.Verdict, r.Err = ce.VerifySyncCommitQC(qc, vs)
+	if r.Verdict == syncanchor.Verified {
+		s.anchorCerts.note(qc)
+	}
 	// A negative verdict against a carried-forward set is not final: the set
 	// may yet turn out to have changed (a reconfiguration this node has not
 	// executed), so only cache it when the set is established for the epoch.

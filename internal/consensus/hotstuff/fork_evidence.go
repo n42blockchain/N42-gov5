@@ -128,7 +128,7 @@ func (e *ConsensusEngine) forkCertificates(named []namedCert, more []QuorumCerti
 		from = append(from, *kept...)
 	}
 	for _, qc := range []*QuorumCertificate{e.roundState.LastCommittedQC(), e.roundState.LockedQC(), &e.persistedCommitted,
-		&e.ch.slot, &e.ch.heard, e.entryQC, e.ch.later.shown} {
+		&e.ch.slot, &e.ch.heard, e.entryQC, e.ch.later.shown, e.ch.pulled.cert} {
 		add(qc)
 	}
 	if tc := e.roundState.HighestTC(); tc != nil {

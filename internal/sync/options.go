@@ -92,9 +92,10 @@ type CommittedBlockHolder interface {
 // CertifiedRangeTaker is implemented by a notifier that is told the blocks of a range, by
 // rising height, whose last one is at or below a block that a verified commit certificate
 // names. It is told before any of them is imported. The chain's execute gate compares each
-// block with the commits known; for these a difference is two commits on two chains.
+// block with the commits known; for these a difference is two commits on two chains. anchor
+// is the block that the certificate names, zero if that is not known.
 type CertifiedRangeTaker interface {
-	NoteCertifiedRange(hashes []types.Hash)
+	NoteCertifiedRange(hashes []types.Hash, anchor types.Hash)
 }
 
 // DeferredBlockChecker is implemented by the chain under deferred

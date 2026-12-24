@@ -189,10 +189,10 @@ func (f *DecideFollower) noteExecuted() {
 }
 
 // NoteCertifiedRange implements sync.CertifiedRangeTaker.
-func (f *DecideFollower) NoteCertifiedRange(hashes []types.Hash) {
+func (f *DecideFollower) NoteCertifiedRange(hashes []types.Hash, _ types.Hash) {
 	f.gate.mu.Lock()
 	defer f.gate.mu.Unlock()
-	f.gate.blocks.noteCertified(hashes)
+	f.gate.blocks.noteCertified(hashes, namedCert{}, nil)
 }
 
 // MayExecuteBlock is the chain's execute gate: nil lets the block through.

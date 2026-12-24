@@ -28,6 +28,7 @@ package hotstuff
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -52,6 +53,8 @@ type pulledBlocks struct {
 
 	certified map[types.Hash]struct{} // the blocks of the range announced last
 	top       types.Hash              // its last one
+	anchor    namedCert               // the certificate that anchors it
+	cert      *QuorumCertificate      // that one, if it is here
 	said      [2]types.Hash           // the commit and the block named in the last line
 }
 
@@ -150,12 +153,14 @@ func (p *pulledBlocks) compare(link linkOf, c types.Hash, cNum uint64, h, parent
 	return at, want, got, nil
 }
 
-// noteCertified takes the blocks of a range whose last one is at or below a certified one.
-func (p *pulledBlocks) noteCertified(hashes []types.Hash) {
+// noteCertified takes the blocks of a range whose last one is at or below a certified one, and
+// that certificate.
+func (p *pulledBlocks) noteCertified(hashes []types.Hash, anchor namedCert, cert *QuorumCertificate) {
 	if len(hashes) == 0 {
 		return
 	}
 	p.certified, p.top = make(map[types.Hash]struct{}, len(hashes)), hashes[len(hashes)-1]
+	p.anchor, p.cert = anchor, cert
 	for _, h := range hashes {
 		p.certified[h] = struct{}{}
 	}
@@ -218,7 +223,7 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 
 // pulledBeside records that the pulled chain has the block got at a height where the known
 // commit c has another one. Which chain is the own one is not decided, so the record keeps
-// c, and a start without the halt file holds the votes for it. Caller must hold e.mu.
+// c. The evidence has both certificates, that of the range too. Caller must hold e.mu.
 func (e *ConsensusEngine) pulledBeside(c waitingCommit, at uint64, got, top types.Hash) {
 	if e.ch.forked != (types.Hash{}) {
 		return
@@ -236,18 +241,28 @@ func (e *ConsensusEngine) pulledBeside(c waitingCommit, at uint64, got, top type
 	e.ch.fork.said = fmt.Sprintf("source: a pulled chain beside a known commit\ncommit: block %s view %d number %d\n"+
 		"pulled chain: block %s at number %d, on the way to block %s, which a verified CommitQC names or stands on",
 		c.hash.Hex(), uint64(c.view), c.num, got.Hex(), at, top.Hex())
+	other := namedCert{hash: top}
+	if p := &e.ch.pulled; p.anchor.hash != (types.Hash{}) {
+		other = p.anchor
+		e.ch.fork.said += fmt.Sprintf("\ncertificate of the pulled chain: block %s view %d", other.hash.Hex(), uint64(other.view))
+	}
+	e.ch.fork.pair = [2]namedCert{{c.hash, c.view}, other}
 	e.noteForkedCommit(c.hash, at, got, top)
 }
 
 // NoteCertifiedRange implements sync.CertifiedRangeTaker.
-func (s *Service) NoteCertifiedRange(hashes []types.Hash) {
+func (s *Service) NoteCertifiedRange(hashes []types.Hash, anchor types.Hash) {
 	ce := s.consensusEngine()
 	if ce == nil || len(hashes) == 0 || !ce.isProfile1() {
 		return
 	}
+	by, cert := namedCert{hash: anchor}, s.anchorCerts.get(anchor)
+	if cert != nil {
+		by.view = cert.View
+	}
 	ce.mu.Lock()
 	defer ce.mu.Unlock()
-	ce.ch.pulled.noteCertified(hashes)
+	ce.ch.pulled.noteCertified(hashes, by, cert)
 }
 
 // MayExecuteBlock is the chain's execute gate: nil lets the block through.
@@ -265,4 +280,35 @@ func (s *Service) MayExecuteBlock(header block.IHeader) error {
 		return consensus.ErrMemberHalted
 	}
 	return err
+}
+
+// maxAnchorCerts bounds the certificates kept for the ranges to come.
+const maxAnchorCerts = 64
+
+// anchorCerts are the last verified CommitQCs that the sync importer had checked, by block. The
+// one of a range that is beside a known commit is evidence.
+type anchorCerts struct {
+	mu    sync.Mutex
+	certs []QuorumCertificate
+}
+
+func (a *anchorCerts) note(qc *QuorumCertificate) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.certs = slices.DeleteFunc(a.certs, func(c QuorumCertificate) bool { return c.BlockHash == qc.BlockHash })
+	if len(a.certs) >= maxAnchorCerts {
+		a.certs = slices.Delete(a.certs, 0, 1)
+	}
+	a.certs = append(a.certs, qc.Clone())
+}
+
+func (a *anchorCerts) get(h types.Hash) *QuorumCertificate {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	i := slices.IndexFunc(a.certs, func(c QuorumCertificate) bool { return c.BlockHash == h })
+	if i < 0 {
+		return nil
+	}
+	c := a.certs[i].Clone()
+	return &c
 }

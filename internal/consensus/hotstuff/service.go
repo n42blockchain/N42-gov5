@@ -848,6 +848,8 @@ type Service struct {
 	// syncQCs caches strict header-QC verdicts for the sync importer
 	// (sync_anchor.go).
 	syncQCs syncQCCache
+	// anchorCerts are the certificates of the ranges to come (pulled_blocks.go).
+	anchorCerts anchorCerts
 
 	// P2P peer refresh callback on epoch transition (injected by node.go).
 	peerRefreshFn func()

@@ -121,8 +121,8 @@ func TestPulledRangeBesideAKnownCommit(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
-						if m = m.restart(); file && !m.svc.SafetyHalted() {
-							t.Fatal("not halted with the file")
+						if m = m.restart(); !m.svc.SafetyHalted() {
+							t.Fatalf("with the file %v: not halted", file)
 						}
 						ended("started again")
 						m.connect(server)

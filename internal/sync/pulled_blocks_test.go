@@ -20,7 +20,7 @@ type rangeNotifier struct {
 	told []types.Hash
 }
 
-func (n *rangeNotifier) NoteCertifiedRange(hashes []types.Hash) { n.told = hashes }
+func (n *rangeNotifier) NoteCertifiedRange(hashes []types.Hash, _ types.Hash) { n.told = hashes }
 
 // The blocks of an anchored range are announced before the first one is imported. After the
 // chain's gate refused one neither that block nor a later one is executed, it is not kept as
@@ -72,13 +72,16 @@ func TestPulledBlocksAreAskedAbout(t *testing.T) {
 // consensus service has one.
 type namedRange struct {
 	BlockNamer
-	told []types.Hash
+	told   []types.Hash
+	anchor types.Hash
 }
 
-func (n *namedRange) NoteCertifiedRange(hashes []types.Hash) { n.told = hashes }
+func (n *namedRange) NoteCertifiedRange(hashes []types.Hash, anchor types.Hash) {
+	n.told, n.anchor = hashes, anchor
+}
 
 // Without a consensus service the source of the block names is told, and only of a range
-// that is anchored.
+// that is anchored. It is told the block whose certificate anchors it, also one above the range.
 func TestCertifiedRangeIsToldToAFollower(t *testing.T) {
 	n, blocks := &namedRange{}, pipeTestBlocks(3)
 	s := &Service{cfg: &config{blockNamer: n}}
@@ -89,5 +92,14 @@ func TestCertifiedRangeIsToldToAFollower(t *testing.T) {
 	s.noteCertifiedRange(blocks, true)
 	if len(n.told) != 3 || n.told[2] != blocks[2].Hash() {
 		t.Fatalf("told of %x", n.told)
+	}
+	s.anchors.mu.Lock()
+	s.anchors.recordLinksLocked(blocks)
+	s.anchors.mu.Unlock()
+	s.anchors.noteAnchor(blocks[2].Hash())
+	for _, last := range []int{2, 3} {
+		if s.noteCertifiedRange(blocks[:last], true); len(n.told) != last || n.anchor != blocks[2].Hash() {
+			t.Fatalf("told of %x, anchor %x", n.told, n.anchor)
+		}
 	}
 }

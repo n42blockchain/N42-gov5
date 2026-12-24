@@ -343,8 +343,8 @@ func TestCommitOfAnotherChainMovesNothing(t *testing.T) {
 							_ = os.Remove(hotstuff.SafetyHaltFilePath(m.dir))
 						}
 						r := c.start(t, m.datadir, m.dir, c.at(ocTop))
-						if halted && file && !r.svc.SafetyHalted() {
-							t.Fatal("not halted after a start")
+						if halted && !r.svc.SafetyHalted() {
+							t.Fatalf("with the file %v: not halted after a start", file)
 						}
 						time.Sleep(500 * time.Millisecond)
 						if halted {
@@ -433,7 +433,7 @@ func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 						if !file {
 							_ = os.Remove(hotstuff.SafetyHaltFilePath(m.dir))
 						}
-						if m = m.restart(own); m.svc.SafetyHalted() != file {
+						if m = m.restart(own); !m.svc.SafetyHalted() {
 							t.Fatalf("with the file %v: halted %v", file, m.svc.SafetyHalted())
 						}
 						time.Sleep(500 * time.Millisecond)
@@ -516,8 +516,8 @@ func TestLaterCommitBesideOneWithoutAHeader(t *testing.T) {
 						if !file {
 							_ = os.Remove(hotstuff.SafetyHaltFilePath(m.dir))
 						}
-						if m = m.restart(own); file && !m.svc.SafetyHalted() {
-							t.Fatal("not halted with the file")
+						if m = m.restart(own); !m.svc.SafetyHalted() {
+							t.Fatalf("with the file %v: not halted", file)
 						}
 						quiet("started again")
 					}
@@ -779,12 +779,12 @@ func TestStartPutsTheRecordRight(t *testing.T) {
 					if slot == "lock" {
 						return // it still names the other chain
 					}
-					// The record is clean: without the file the member takes part again.
+					// The record is clean, the evidence stays: without the file the member halts again.
 					if err := os.Remove(hotstuff.SafetyHaltFilePath(m.dir)); err != nil {
 						t.Fatal(err)
 					}
-					if r := c.start(t, m.datadir, m.dir, c.at(ocTop)); r.svc.SafetyHalted() {
-						t.Fatal("halted on a clean record")
+					if r := c.start(t, m.datadir, m.dir, c.at(ocTop)); !r.halted() {
+						t.Fatal("not halted without the file")
 					}
 				})
 			}

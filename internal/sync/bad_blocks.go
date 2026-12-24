@@ -90,7 +90,7 @@ func (s *Service) noteCertifiedRange(blocks []block.IBlock, anchored bool) {
 	for i, b := range blocks {
 		hashes[i] = b.Hash()
 	}
-	to.NoteCertifiedRange(hashes)
+	to.NoteCertifiedRange(hashes, s.anchors.anchorOf(hashes[len(hashes)-1]))
 }
 
 // insertCatchUpBlocksThen inserts blocks and tells commits of each one executed.

@@ -114,7 +114,7 @@ func TestFollowerComparesBeforeABlockIsExecuted(t *testing.T) {
 				for _, h := range pulled {
 					hashes = append(hashes, h.Hash())
 				}
-				r.f.NoteCertifiedRange(hashes)
+				r.f.NoteCertifiedRange(hashes, hashes[len(hashes)-1])
 			}
 			executed, refused := 0, error(nil)
 			lines := testlog.Lines(t, "level=error", func() {
