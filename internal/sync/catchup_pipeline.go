@@ -14,7 +14,7 @@ import (
 // (internal.BlockChain.InsertChainCatchUpPipelined).
 type catchUpPipeliner interface {
 	CatchUpPipelineEnabled() bool
-	InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(i int)) (int, error)
+	InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, before func(i int) error, onDurable func(i int)) (int, error)
 }
 
 // catchUpPipelineSplitter is the consensus side's barrier rule: Split(a, b)
@@ -37,7 +37,7 @@ const catchUpPipeMaxRun = 128
 // before the next call verifies its first header -- the order the serial
 // loop keeps. It returns how many blocks are imported and reported; the
 // error is the chain's (internal.ErrCatchUpPipeFallback: continue serially).
-func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBlock, authorized bool, commits *rangeCommits) (int, error) {
+func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBlock, authorized bool, commits *rangeCommits, take *pulledBlocks) (int, error) {
 	notifier := s.cfg.blockImportNotifier
 	splitter, _ := notifier.(catchUpPipelineSplitter)
 	split := func(a, b block.IHeader) bool {
@@ -74,7 +74,7 @@ func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBl
 		}
 		seg := blocks[start:end]
 		q := newCatchUpNotifyQueue(notifier, seg, coalesce, commits)
-		n, err := pc.InsertChainCatchUpPipelined(seg, authorized, q.push)
+		n, err := pc.InsertChainCatchUpPipelined(seg, authorized, func(i int) error { return take.block(seg[i]) }, q.push)
 		q.drain()
 		total += n
 		if err == nil {

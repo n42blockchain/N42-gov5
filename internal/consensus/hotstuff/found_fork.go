@@ -246,7 +246,7 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 		metricSafetyHalted.Set(1)
 		links := ""
 		if ce := s.consensusEngine(); ce != nil {
-			evidence += "\n" + ce.moved()
+			evidence += "\n" + ce.moved() + ce.ch.pulled.String()
 			if applied := s.appliedHeadBlock(); applied.hash != (types.Hash{}) {
 				evidence += fmt.Sprintf("\napplied head: %s", applied.hash.Hex())
 			}

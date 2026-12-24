@@ -17,6 +17,7 @@ var (
 	_ n42sync.PassedBlockNotifier     = (*hotstuff.Service)(nil)
 	_ n42sync.CommittedHeaderNotifier = (*hotstuff.Service)(nil)
 	_ n42sync.CommittedBlockHolder    = (*hotstuff.Service)(nil)
+	_ n42sync.PulledBlockTaker        = (*hotstuff.Service)(nil)
 	_ n42sync.BlockNamer              = (*hotstuff.Service)(nil)
 	_ n42sync.BlockNamer              = (*hotstuff.DecideFollower)(nil)
 	_ n42sync.AppliedBlockListener    = (*hotstuff.DecideFollower)(nil)

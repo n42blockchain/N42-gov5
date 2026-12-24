@@ -37,7 +37,7 @@ type pipeTestChain struct {
 
 func (c *pipeTestChain) CatchUpPipelineEnabled() bool { return c.enabled }
 
-func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(int)) (int, error) {
+func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, before func(int) error, onDurable func(int)) (int, error) {
 	c.callsMu.Lock()
 	nums := make([]uint64, len(chain))
 	for i, b := range chain {
@@ -52,6 +52,9 @@ func (c *pipeTestChain) InsertChainCatchUpPipelined(chain []block.IBlock, author
 	for i := range chain {
 		if fb >= 0 && i == fb {
 			return i, internal.ErrCatchUpPipeFallback
+		}
+		if err := before(i); err != nil {
+			return i, err
 		}
 		onDurable(i)
 	}
@@ -262,7 +265,7 @@ type pipeFailChain struct {
 	failAt int
 }
 
-func (c *pipeFailChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, onDurable func(int)) (int, error) {
+func (c *pipeFailChain) InsertChainCatchUpPipelined(chain []block.IBlock, authorized bool, _ func(int) error, onDurable func(int)) (int, error) {
 	for i := range chain {
 		if i == c.failAt {
 			return i, errPipeTestWrite

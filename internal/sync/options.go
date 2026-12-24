@@ -89,6 +89,15 @@ type CommittedBlockHolder interface {
 	HoldCommittedBlock(header block.IHeader) (hold, follow bool)
 }
 
+// PulledBlockTaker is implemented by a notifier that compares each block of a pulled range
+// with the commits it knows, just before the block is executed. The block is not executed
+// on an error, and halted ends the whole pull. top is a block of the range at or below one
+// that a verified commit certificate names, zero if none is known. It is called with the
+// chain lock held or not.
+type PulledBlockTaker interface {
+	TakePulledBlock(header block.IHeader, top types.Hash) (halted bool, err error)
+}
+
 // DeferredBlockChecker is implemented by the chain under deferred
 // execution: checked is false before the fork; retry asks for the check to
 // run again once the block's parent is applied.

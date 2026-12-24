@@ -25,10 +25,15 @@ func (p1PipelinedChain) GetHeaderByHash(comtypes.Hash) (block.IHeader, error) {
 	return nil, errors.New("not used here")
 }
 
-func (c p1PipelinedChain) InsertChainCatchUpPipelined(blocks []block.IBlock, authorized bool, onDurable func(int)) (int, error) {
+func (c p1PipelinedChain) InsertChainCatchUpPipelined(blocks []block.IBlock, authorized bool, before func(int) error, onDurable func(int)) (int, error) {
 	c.commits.mu.Lock()
 	defer c.commits.mu.Unlock()
 	for i := range blocks {
+		if before != nil {
+			if err := before(i); err != nil {
+				return i, err
+			}
+		}
 		if _, err := c.harnessChain.insert(blocks[i:i+1], authorized); err != nil {
 			return i, err
 		}

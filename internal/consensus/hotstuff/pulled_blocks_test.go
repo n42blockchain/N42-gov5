@@ -1,0 +1,120 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package hotstuff
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules/rawdb"
+)
+
+// A commit of block 7 is known, and its headers down to block 6. A pulled range is compared
+// with it block by block. On its chain everything goes on, also above it. On another chain
+// block 5 goes on, since nothing shows its place yet, and block 6 does not. If the range is
+// certified the member halts, and holds its votes at each later start, also without the
+// halt file.
+func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		same, certified bool
+	}{{"the commit's chain", true, true}, {"another chain", false, true}, {"another chain, not certified", false, false}} {
+		for _, separate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, own vote store %v", tc.name, separate), func(t *testing.T) {
+				m := newFFMember(t, separate, 26)
+				m.record(26, m.commits[4])
+				m.update(func(tx kv.RwTx) error {
+					rawdb.WriteHeader(tx, m.chain[7])
+					rawdb.WriteHeader(tx, m.chain[6])
+					return nil
+				})
+				m.start()
+				m.decide(29, m.chain[7].Hash(), m.commits[7])
+				pulled := m.chain[5:9]
+				if !tc.same {
+					pulled = nil
+					for i, parent := uint64(5), m.chain[4].Hash(); i <= 8; i++ {
+						h := ffHeader(t, i, parent, ViewNumber(30+i), nil)
+						pulled, parent = append(pulled, h), h.Hash()
+					}
+				}
+				var top types.Hash
+				if tc.certified {
+					top = pulled[3].Hash()
+				}
+				executed := 0
+				for _, h := range pulled {
+					halted, err := m.s.TakePulledBlock(h, top)
+					if halted != (err != nil && tc.certified) {
+						t.Fatalf("block %d: halted %v, %v", h.Number.Uint64(), halted, err)
+					}
+					if err != nil {
+						break
+					}
+					m.store(h)
+					executed++
+				}
+				if tc.same {
+					if executed != 4 || m.s.SafetyHalted() {
+						t.Fatalf("%d blocks executed, halted %v", executed, m.s.SafetyHalted())
+					}
+					m.stop(false)
+					return
+				}
+				if executed != 1 || m.s.SafetyHalted() != tc.certified {
+					t.Fatalf("%d blocks executed, halted %v", executed, m.s.SafetyHalted())
+				}
+				if !tc.certified {
+					m.stop(false)
+					return
+				}
+				if body := m.haltFile(); !strings.Contains(body, m.chain[7].Hash().Hex()) || !strings.Contains(body, "number 5 to 5") {
+					t.Fatalf("halt file %q", body)
+				}
+				if halted, err := m.s.TakePulledBlock(pulled[1], types.Hash{}); !halted || !errors.Is(err, errPullHalted) {
+					t.Fatalf("after the halt: %v, %v", halted, err)
+				}
+				for _, file := range []bool{true, false} {
+					m.stop(false)
+					if !file {
+						if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					m.start()
+					if m.s.SafetyHalted() != file {
+						t.Fatalf("halt file %v: halted %v", file, m.s.SafetyHalted())
+					}
+					m.update(func(tx kv.RwTx) error { rawdb.WriteHeader(tx, pulled[1]); return nil })
+					for _, h := range []*block.Header{pulled[0], pulled[1]} {
+						if v := chVerdict(m.e, h.Hash()); v == headAllow {
+							t.Fatalf("halt file %v: a vote for block %d is allowed", file, h.Number.Uint64())
+						}
+					}
+				}
+				m.stop(false)
+			})
+		}
+	}
+}
+
+// Without a known commit above the committed head nothing is compared, and a block without
+// a usable number is left to the import.
+func TestPulledBlocksWithoutAKnownCommit(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.start()
+	defer m.stop(false)
+	for _, h := range []*block.Header{m.chain[5], m.chain[6], m.k, {}} {
+		if halted, err := m.s.TakePulledBlock(h, types.Hash{}); halted || err != nil {
+			t.Fatalf("%v, %v", halted, err)
+		}
+	}
+}

@@ -136,6 +136,8 @@ type committedHeadState struct {
 	forked types.Hash
 	// fork: the two commits of forked, and the halt they lead to (found_fork.go).
 	fork foundFork
+	// pulled: the blocks of the last pull (pulled_blocks.go).
+	pulled pulledBlocks
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row
