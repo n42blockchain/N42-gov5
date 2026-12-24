@@ -198,3 +198,41 @@ func TestCatchUpHeldTailAndNothingAbove(t *testing.T) {
 		t.Fatalf("%d range requests, %d certificate requests; want at most 4 and 1", n, asked)
 	}
 }
+
+// The full peer refuses through one whole halving while another peer stands at
+// our head: the round goes on with the full peer, and so it does when the full
+// peer is in back-off as the round starts.
+func TestCatchUpKeepsTheFullPeerBesideAnOwnHeadPeer(t *testing.T) {
+	for name, verified := range map[string]func(uint64) byte{"QC in the headers": allVerified, "no QC in the headers": nil} {
+		for try := 0; try < 6; try++ {
+			all := anchorChain(140, verified)
+			net, _ := newAnchorNet(t, syncanchor.Enforce, all[:101])
+			net.svc.NoteCommitAnchor(all[100].Hash(), 100)
+			net.addPeer(136, harnessHonest, all[:101]...)
+			full := net.addPeer(136, harnessHonest, all[:137]...)
+			full.maxServe = 4
+			refusals := 0
+			net.fp.sendFn = func(msg interface{}, pid peer.ID) (network.Stream, error) {
+				if r, ok := msg.(*sync_pb.BodiesByRangeRequest); ok && pid == full.id {
+					full.mode = harnessHonest
+					if utils.ConvertH256ToUint256Int(r.StartBlockNumber).Uint64() > 108 && refusals < 7 {
+						refusals++
+						full.mode = harnessRefuse
+					}
+				}
+				return net.send(msg, pid)
+			}
+			net.svc.commitQCAnchorOverride = func(_ peer.ID, r syncwire.CommitQCRequest) ([]*block.Header, types.Hash, bool) {
+				h := all[r.Number].Header().(*block.Header)
+				return []*block.Header{h}, h.Hash(), true
+			}
+			net.svc.enqueueCatchUp(136)
+			if got := net.chain.appliedNumber(); got < 134 {
+				t.Fatalf("%s: applied %d after %d refusals", name, got, refusals)
+			}
+			if st := net.svc.catchUpBook.snapshot(full.id); st.failures > 1 {
+				t.Fatalf("%s: %d failures booked", name, st.failures)
+			}
+		}
+	}
+}

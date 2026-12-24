@@ -160,6 +160,9 @@ type Service struct {
 	catchUpOwnHead   bool
 	catchUpRefused   bool
 	catchUpHeadPeers map[peer.ID]struct{}
+	// catchUpFailedAt: the start height at which a peer's failure was last
+	// booked in this round.
+	catchUpFailedAt map[peer.ID]uint64
 	// commitsRefused: the current catch-up ends since a commit conflicts with
 	// the committed chain, or commits fail for too many blocks
 	// (range_commit.go; owner goroutine only).

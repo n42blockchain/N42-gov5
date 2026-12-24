@@ -519,8 +519,8 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 	var lastLookahead uint64
 	askedCommitQC, askedAbove := false, false
 	var anchoredTo uint64
-	s.catchUpHeadPeers = nil
-	ordered := s.orderCatchUpPeers(peers, start)
+	s.catchUpHeadPeers, s.catchUpFailedAt = nil, nil
+	all, ordered := peers, s.orderCatchUpPeers(peers, start)
 	peers = ordered
 	for attempt := 0; attempt <= maxForkBacktrack; {
 		if start > target || s.commitsRefused {
@@ -574,7 +574,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 			// one look-ahead per window).
 			if head := currentBlockNumberOrZero(s.cfg.chain); head > lookaheadHead {
 				lookahead, lookaheadHead = 0, head
-				peers = s.catchUpWithoutBackedOff(ordered)
+				peers = s.catchUpPeersNow(ordered, all)
 			}
 			if next, ok := s.anchorNextStart(target, authorized); ok && lookahead < maxAnchorLookahead && next != lastLookahead {
 				lookahead++
@@ -598,7 +598,7 @@ func (s *Service) catchUpRound(target uint64, peers []peer.ID, from uint64) {
 						if reached > anchoredTo {
 							anchoredTo, lookahead = reached, 0
 							askedCommitQC, askedAbove = false, false
-							peers = s.catchUpWithoutBackedOff(ordered)
+							peers = s.catchUpPeersNow(ordered, all)
 						}
 						start = reached + 1
 						if authorized && reached == cur && !s.headIsSnapshotPivot(cur) {
@@ -664,7 +664,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 				s.catchUpRefused = true
 			}
 			// The smaller ranges of one refusal are not further failures.
-			if errors.Is(err, ErrInvalidFetchedData) || !s.catchUpBook.backedOff(pid) {
+			if errors.Is(err, ErrInvalidFetchedData) || s.catchUpFirstFailure(pid, start) {
 				s.noteCatchUpRequestFailed(pid, err, withinClaim)
 			}
 			log.Warn("hotstuff catch-up: range request failed",
@@ -673,7 +673,9 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		}
 		if len(fetched) == 0 {
 			rejected++
-			s.noteCatchUpEmpty(pid, withinClaim)
+			if s.catchUpFirstFailure(pid, start) {
+				s.noteCatchUpEmpty(pid, withinClaim)
+			}
 			log.Warn("hotstuff catch-up: range returned 0 blocks", "peer", pid.String()[:12])
 			continue
 		}
@@ -686,6 +688,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			s.catchUpHeadPeers[pid] = struct{}{}
 			continue // nothing new: another peer may send more
 		}
+		delete(s.catchUpHeadPeers, pid)
 		// Drop nil entries defensively — a partially decoded chunk stream can
 		// leave holes, and a nil block panics every downstream .Hash()/.Number64()
 		// (observed live: the catch-up tick panic-recover looping every 8s).

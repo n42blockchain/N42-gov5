@@ -102,20 +102,47 @@ func (b *catchUpPeerBook) backedOff(pid peer.ID) bool {
 	return time.Now().Before(b.snapshot(pid).until)
 }
 
-// catchUpWithoutBackedOff is a round's peers without those in back-off, or all
-// of them when no other is left. A round goes on as long as the head rises, so
-// it does not ask a peer that stopped answering for every range.
-func (s *Service) catchUpWithoutBackedOff(peers []peer.ID) []peer.ID {
-	out := make([]peer.ID, 0, len(peers))
-	for _, pid := range peers {
-		if !s.catchUpBook.backedOff(pid) {
+// catchUpPeersNow is the peer list for the next stretch of a round: ordered,
+// then the rest of all, without the peers in back-off. A round goes on as long
+// as the head rises, so it neither asks a peer that stopped answering for every
+// range nor leaves one out whose back-off is over. When only peers at our own
+// head remain, the list is ordered as it was.
+func (s *Service) catchUpPeersNow(ordered, all []peer.ID) []peer.ID {
+	out := make([]peer.ID, 0, len(all))
+	seen := make(map[peer.ID]struct{}, len(all))
+	useful := false
+	for _, list := range [][]peer.ID{ordered, all} {
+		for _, pid := range list {
+			if _, dup := seen[pid]; dup || len(out) == catchUpMaxPeersPerRound {
+				continue
+			}
+			seen[pid] = struct{}{}
+			if s.catchUpBook.backedOff(pid) {
+				continue
+			}
 			out = append(out, pid)
+			if _, atHead := s.catchUpHeadPeers[pid]; !atHead {
+				useful = true
+			}
 		}
 	}
-	if len(out) == 0 {
-		return peers
+	if !useful {
+		return ordered
 	}
 	return out
+}
+
+// catchUpFirstFailure reports whether a failure of pid for a range from start
+// is to be booked: the smaller ranges tried after it are the same failure.
+func (s *Service) catchUpFirstFailure(pid peer.ID, start uint64) bool {
+	if at, ok := s.catchUpFailedAt[pid]; ok && at == start || s.catchUpBook.backedOff(pid) {
+		return false
+	}
+	if s.catchUpFailedAt == nil {
+		s.catchUpFailedAt = make(map[peer.ID]uint64)
+	}
+	s.catchUpFailedAt[pid] = start
+	return true
 }
 
 func (b *catchUpPeerBook) fail(pid peer.ID, now time.Time) {
