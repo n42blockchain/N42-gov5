@@ -82,6 +82,70 @@ func (s *sources) try(what string, f func(p *Peer) error) error {
 	return fmt.Errorf("state sync: %s: no source left: %w", what, last)
 }
 
+// manifest fetches every twig root and next_slot. The state root settles neither
+// alone: the page that ends at the last twig settles the twig count, and the
+// records of the last twig settle next_slot. So one peer gives all pages and the
+// last twig before the values are used. A peer that fails is asked last, and the
+// next one begins again.
+func (s *sources) manifest(call func(func(context.Context) error) error, pivot uint64, pivotHash types.Hash, root types.Hash, opts JoinOptions) (nextSlot uint64, roots []syncwire.TwigRoots, err error) {
+	err = errors.New("no peers")
+	for n := len(s.peers); n > 0; n-- {
+		p := s.peers[0]
+		if nextSlot, roots, err = manifestFrom(p, call, pivot, pivotHash, root, opts); err == nil {
+			return nextSlot, roots, nil
+		}
+		s.log.Warn("state sync: manifest not taken, asking another source", "peer", p, "err", err)
+		s.peers = append(s.peers[1:len(s.peers):len(s.peers)], p)
+	}
+	return 0, nil, fmt.Errorf("state sync: manifest: no source left: %w", err)
+}
+
+func manifestFrom(p *Peer, call func(func(context.Context) error) error, pivot uint64, pivotHash types.Hash, root types.Hash, opts JoinOptions) (nextSlot uint64, roots []syncwire.TwigRoots, err error) {
+	var twigCount uint64
+	for {
+		first := uint64(len(roots))
+		var page syncwire.ManifestPage
+		req := syncwire.ManifestRequest{PivotHash: pivotHash, FirstTwig: first, Count: opts.ManifestPage}
+		if err := call(func(c context.Context) (err error) { page, err = p.Manifest(c, req); return }); err != nil {
+			return 0, nil, err
+		}
+		if page.PivotNumber != pivot || types.Hash(page.PivotHash) != pivotHash || page.FirstTwig != first {
+			return 0, nil, refused("manifest page for %d %x from %d", page.PivotNumber, page.PivotHash, page.FirstTwig)
+		}
+		if err := syncwire.VerifyManifestPage(page, root); err != nil {
+			return 0, nil, refused("manifest page from twig %d: %v", first, err)
+		}
+		if first == 0 {
+			nextSlot, twigCount = page.NextSlot, page.TwigCount
+		} else if page.NextSlot != nextSlot || page.TwigCount != twigCount {
+			return 0, nil, refused("manifest pages disagree on next_slot")
+		}
+		if twigCount == 0 {
+			return nextSlot, nil, nil
+		}
+		if len(page.Twigs) == 0 {
+			return 0, nil, refused("empty manifest page")
+		}
+		roots = append(roots, page.Twigs...)
+		if uint64(len(roots)) >= twigCount {
+			break
+		}
+	}
+	last := twigCount - 1
+	var chunks []syncwire.TwigChunk
+	req := syncwire.TwigsRequest{PivotHash: pivotHash, FirstTwig: last, TwigCount: 1, FromSlot: last * syncwire.TwigSize, MaxBytes: opts.TwigBytes}
+	if err := call(func(c context.Context) (err error) { chunks, _, err = p.Twigs(c, req); return }); err != nil {
+		return 0, nil, err
+	}
+	if len(chunks) != 1 {
+		return 0, nil, refused("%d chunks for the last twig", len(chunks))
+	}
+	if err := syncwire.VerifyTwig(chunks[0], roots[last], nextSlot); err != nil {
+		return 0, nil, refused("last twig %d: %v", last, err)
+	}
+	return nextSlot, roots, nil
+}
+
 // FetchBundle downloads the state of a committed pivot from peers and writes
 // it to opts.Dir as a profile-1 snapshot bundle (snapshotjoin layout), which
 // snapshotjoin.Import then verifies and installs. Every piece is verified as
@@ -248,41 +312,11 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	}
 
 	// 4. The manifest: every twig root, proven against header(P+1).Root.
-	var (
-		nextSlot, twigCount uint64
-		roots               []syncwire.TwigRoots
-	)
-	for first := uint64(0); first == 0 || first < twigCount; {
-		if err := src.try("manifest", func(p *Peer) error {
-			var page syncwire.ManifestPage
-			req := syncwire.ManifestRequest{PivotHash: pivotHash, FirstTwig: first, Count: opts.ManifestPage}
-			if err := call(func(c context.Context) (err error) { page, err = p.Manifest(c, req); return }); err != nil {
-				return err
-			}
-			if page.PivotNumber != pivot || types.Hash(page.PivotHash) != pivotHash || page.FirstTwig != first {
-				return refused("manifest page for %d %x from %d", page.PivotNumber, page.PivotHash, page.FirstTwig)
-			}
-			if err := syncwire.VerifyManifestPage(page, root); err != nil {
-				return refused("manifest page from twig %d: %v", first, err)
-			}
-			if first == 0 {
-				nextSlot, twigCount = page.NextSlot, page.TwigCount
-			} else if page.NextSlot != nextSlot || page.TwigCount != twigCount {
-				return refused("manifest pages disagree on next_slot")
-			}
-			if len(page.Twigs) == 0 && twigCount > 0 {
-				return refused("empty manifest page")
-			}
-			roots = append(roots, page.Twigs...)
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		first = uint64(len(roots))
-		if twigCount == 0 {
-			break
-		}
+	nextSlot, roots, err := src.manifest(call, pivot, pivotHash, root, opts)
+	if err != nil {
+		return nil, err
 	}
+	twigCount := uint64(len(roots))
 
 	// 5. The twigs, each verified against its proven roots.
 	twigs := make([]syncwire.ServedTwig, 0, twigCount)

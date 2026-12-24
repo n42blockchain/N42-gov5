@@ -1,0 +1,83 @@
+// Copyright 2022-2026 The N42 Authors
+// This file is part of the N42 library.
+
+package v11
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"testing"
+
+	"github.com/n42blockchain/N42/internal/sync/syncwire"
+	"github.com/n42blockchain/N42/log"
+)
+
+// snapPeer serves the manifest and the twigs of snap.
+func snapPeer(name string, snap *Snapshot) *Peer {
+	return &Peer{Name: name, Open: func(_ context.Context, proto string, req []byte) (io.ReadCloser, error) {
+		var buf bytes.Buffer
+		switch proto {
+		case syncwire.ProtocolQMDBManifest:
+			r, err := syncwire.DecodeManifestRequest(req)
+			if err != nil {
+				return nil, err
+			}
+			payload, code, msg := ServeManifest(snap, r)
+			if code != syncwire.CodeSuccess {
+				return nil, &syncwire.CodeError{Code: code, Msg: msg}
+			}
+			buf.Write(syncwire.AppendChunk(nil, syncwire.CodeSuccess, nil, payload))
+		case syncwire.ProtocolQMDBTwigs:
+			r, err := syncwire.DecodeTwigsRequest(req)
+			if err != nil {
+				return nil, err
+			}
+			ServeTwigs(snap, r, func(b []byte) bool { buf.Write(b); return true })
+		default:
+			return nil, errors.New("not served: " + proto)
+		}
+		return io.NopCloser(&buf), nil
+	}}
+}
+
+// A first giver with a wrong next_slot costs only its turn: the next one gives the
+// manifest from the beginning, and the first is asked last.
+func TestManifestFromAnotherGiver(t *testing.T) {
+	// 6 twigs, the last with 9 slots; pages of 2 twigs.
+	right := testSnapshot(t, 5*syncwire.TwigSize+9, false)
+	claim := func(nextSlot uint64, twigs int) *Snapshot {
+		wrong := *right
+		wrong.NextSlot, wrong.Twigs = nextSlot, right.Twigs[:twigs]
+		return &wrong // it keeps the roots of all twigs, so its proofs fold
+	}
+	opts := JoinOptions{ManifestPage: 2}
+	call := func(f func(context.Context) error) error { return f(context.Background()) }
+	for name, wrong := range map[string]*Snapshot{
+		"more slots in the last twig":  claim(right.NextSlot+1, 6),
+		"fewer slots in the last twig": claim(right.NextSlot-1, 6),
+		"a full last twig":             claim(6*syncwire.TwigSize, 6),
+		"fewer twigs":                  claim(5*syncwire.TwigSize, 5),
+		"a count that does not fit":    claim(6*syncwire.TwigSize+1, 6),
+	} {
+		first, second, third := snapPeer("first", wrong), snapPeer("second", right), snapPeer("third", right)
+		src := &sources{peers: []*Peer{first, second, third}, log: log.New()}
+		nextSlot, roots, err := src.manifest(call, right.Pivot, right.PivotHash, right.Root, opts)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if nextSlot != right.NextSlot || uint64(len(roots)) != right.TwigCount() {
+			t.Errorf("%s: next_slot %d, %d twigs", name, nextSlot, len(roots))
+		}
+		if len(src.peers) != 3 || src.peers[0] != second || src.peers[2] != first {
+			t.Errorf("%s: asked in the order %v", name, src.peers)
+		}
+		// Alone it ends with an error, after one turn.
+		src = &sources{peers: []*Peer{first}, log: log.New()}
+		if _, _, err := src.manifest(call, right.Pivot, right.PivotHash, right.Root, opts); err == nil {
+			t.Errorf("%s: taken from its giver alone", name)
+		}
+	}
+}
