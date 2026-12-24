@@ -380,6 +380,9 @@ func TestHoldIsBounded(t *testing.T) {
 			t.Errorf("%s: %d rounds, want %d", tc.name, n, tc.want)
 		}
 	}
+	if (JoinOptions{}).progress(63) || !(JoinOptions{}).progress(64) || (JoinOptions{Progress: 2}).progress(1) {
+		t.Error("a round counts as progress from another number of twigs")
+	}
 }
 
 // A pivot far below the newest on offer costs nothing of what was fetched before it.

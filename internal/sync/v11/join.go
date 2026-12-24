@@ -254,6 +254,14 @@ const (
 	farRounds = 3
 )
 
+// progress reports whether a round with this many new twigs counts as one.
+func (o JoinOptions) progress(got int) bool {
+	if o.Progress == 0 {
+		return got >= 64
+	}
+	return got >= o.Progress
+}
+
 // hold counts the rounds of one pivot.
 type hold struct{ rounds, idle int }
 
@@ -449,9 +457,6 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	if opts.RequestTimeout == 0 {
 		opts.RequestTimeout = time.Minute
 	}
-	if opts.Progress == 0 {
-		opts.Progress = 64
-	}
 	if opts.SlowAnswer == 0 {
 		opts.SlowAnswer = 20 * time.Second
 	}
@@ -527,7 +532,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 				return nil, ctx.Err()
 			}
 			last = err
-			if rounds.on(verified.got-got >= opts.Progress, len(offers) > 1) && !settled(err) && verified.pivot == o.hash && verified.n > 0 {
+			if rounds.on(opts.progress(verified.got-got), len(offers) > 1) && !settled(err) && verified.pivot == o.hash && verified.n > 0 {
 				held = o
 				break
 			}
@@ -541,7 +546,7 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 		if opts.Rounds > 0 && round >= opts.Rounds {
 			return nil, fmt.Errorf("state sync: no pivot fetched in %d rounds: %w", round, last)
 		}
-		if more := verified.got-before >= opts.Progress; round > 1 || more {
+		if more := opts.progress(verified.got - before); round > 1 || more {
 			pause = nextPause(pause, opts.Pause, more)
 		}
 		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", pause, "keptTwigs", verified.n, "err", last)
