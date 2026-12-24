@@ -216,7 +216,7 @@ func (s *Service) openVoteStore() (retErr error) {
 			return fmt.Errorf("independent vote store %s exists but chaindata does not reference it: "+
 				"refusing to start without the journal (set N42_SEPARATE_VOTE_DB=1 to reconcile it, AM43 rule 5)", s.voteStorePath)
 		}
-		return nil
+		return s.cleanRecordsAtStart(nil)
 	}
 	if s.voteStorePath == "" || len(s.voteStoreBinding) == 0 {
 		return fmt.Errorf("independent vote store is required but not configured")
@@ -297,9 +297,16 @@ func (s *Service) openVoteStore() (retErr error) {
 	if marked && journal == nil {
 		return fmt.Errorf("independent vote store lost its consensus record")
 	}
+	// Before the merge: it would take a certificate of another chain over into chaindata.
+	if err = s.cleanRecordsAtStart(db); err != nil {
+		return fmt.Errorf("put the consensus records right: %w", err)
+	}
 	if journal != nil {
 		if epochs.Active == nil {
 			return fmt.Errorf("independent vote store lost its active epoch")
+		}
+		if err = db.View(s.ctx, func(tx kv.Tx) (e error) { journal, e = LoadConsensusState(tx); return e }); err != nil {
+			return fmt.Errorf("read independent vote store: %w", err)
 		}
 		// A vote store never ends the abstention that chaindata records: it can
 		// be an older one that was put back, and neither its floor nor its view

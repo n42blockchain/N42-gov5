@@ -5,11 +5,19 @@ package hotstuff
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"testing"
+	"time"
+
+	"github.com/c2h5oh/datasize"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/lib/kv/mdbx"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	logv3 "github.com/n42blockchain/N42/lib/log/v3"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -178,5 +186,124 @@ func BenchmarkEarlierCommitNotMet(b *testing.B) {
 				e.earlierCommitNotMet(chain[len(chain)-1], top)
 			}
 		})
+	}
+}
+
+// The certificate of the other chain was adopted while its header was missing, and is in
+// the record of chaindata and in that of the separate vote store. The halt puts both right.
+// So does a start after a stop that left it in both or in one of them, with the halt file
+// and without it: the member is halted, and no record names the other chain. The newer vote
+// of the two stores and the higher lock stay.
+func TestBothRecordsAreCleaned(t *testing.T) {
+	defer func(d time.Duration) { commitAskInterval = d }(commitAskInterval)
+	commitAskInterval = 100 * time.Millisecond
+	for _, crash := range []string{"both left", "vote store left", "chaindata left"} {
+		for _, file := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/file %v", crash, file), func(t *testing.T) {
+				m := newFFMember(t, true, 26)
+				k := m.k.Hash()
+				votes := func(f func(tx kv.RwTx) error) {
+					t.Helper()
+					db, err := mdbx.NewMDBX(logv3.New()).Path(m.votes).MapSize(64 * datasize.MB).GrowthStep(4 * datasize.MB).
+						WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{modules.HotStuffState: kv.TableCfgItem{}} }).Open(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					if err := db.Update(context.Background(), f); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// records returns both records of the stopped member.
+				records := func() (r [2]*ConsensusState) {
+					t.Helper()
+					load := func(i int) func(tx kv.RwTx) error {
+						return func(tx kv.RwTx) (err error) { r[i], err = LoadConsensusState(tx); return err }
+					}
+					m.update(load(0))
+					votes(load(1))
+					return r
+				}
+				names := func(st *ConsensusState) bool {
+					return st.UndecidedCommit != nil && st.UndecidedCommit.BlockHash == k || st.EntryQC != nil && st.EntryQC.BlockHash == k ||
+						st.LastCommittedQC.BlockHash == k
+				}
+
+				m.record(26, m.commits[4])
+				m.start()
+				m.decide(26, k, m.kQC)
+				m.wait("the header is asked for", func() bool { return m.asked(k) })
+				m.stop(false)
+				m.start() // writes the merged record into the vote store
+				m.stop(false)
+				for i, st := range records() {
+					if !names(st) {
+						t.Fatalf("record %d does not have the certificate", i)
+					}
+				}
+				m.start()
+				m.wait("the header is asked for again", func() bool { return m.asked(k) })
+				m.s.NotifyCommittedHeader(m.k)
+				if !m.s.SafetyHalted() {
+					t.Fatal("not halted")
+				}
+				m.stop(false)
+				for i, st := range records() {
+					if names(st) {
+						t.Fatalf("record %d still has the certificate", i)
+					}
+				}
+
+				// What a stop before the records were put right leaves, with a vote in each
+				// store that the other one does not have.
+				put := func(tx kv.RwTx, left bool, vote, commitVote ViewNumber) error {
+					st, err := LoadConsensusState(tx)
+					if err != nil {
+						return err
+					}
+					if left {
+						st.UndecidedCommit, st.EntryQC = &m.kQC, &m.kQC
+					}
+					st.LastVotedView, st.LastVotedHash = vote, types.Hash{byte(vote)}
+					st.LastCommitVotedView, st.LastCommitVotedHash = commitVote, m.chain[4].Hash()
+					st.LockedQC = p1VoteQC(t, m.setup, csStartIdentity, commitVote, m.chain[4].Hash()) // it rests on
+					return writeConsensusState(tx, st)
+				}
+				m.update(func(tx kv.RwTx) error {
+					rawdb.WriteHeader(tx, m.k)
+					return put(tx, crash != "vote store left", 40, 31)
+				})
+				votes(func(tx kv.RwTx) error { return put(tx, crash != "chaindata left", 30, 41) })
+				if !file {
+					if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 2 {
+					m.start()
+					if last := m.e.LastCommittedQC(); !m.s.SafetyHalted() || m.haltFile() == "" || last.BlockHash == k {
+						t.Fatalf("halted %v, file %q, last commit %d", m.s.SafetyHalted(), m.haltFile(), last.View)
+					}
+					m.stop(false)
+					for i, st := range records() {
+						if names(st) {
+							t.Fatalf("record %d has the certificate after a start", i)
+						}
+						if st.LastVotedView != 40 || st.LastCommitVotedView != 41 || st.LockedQC.View != 41 {
+							t.Fatalf("record %d: votes %d and %d, lock %d", i, st.LastVotedView, st.LastCommitVotedView, st.LockedQC.View)
+						}
+					}
+				}
+				// The records are clean: without the file the member takes part again.
+				if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
+					t.Fatal(err)
+				}
+				m.start()
+				defer m.stop(false)
+				if m.s.SafetyHalted() {
+					t.Fatal("halted on clean records")
+				}
+			})
+		}
 	}
 }

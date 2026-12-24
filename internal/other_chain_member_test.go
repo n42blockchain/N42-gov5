@@ -5,6 +5,7 @@ package internal_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +27,12 @@ type ocChain struct {
 	*internal.MemberChain
 	s2, s3, s4 *block.Block
 	byHash     map[types.Hash]*block.Block
+	voteStore  bool // members have a vote store of their own
+}
+
+func (c ocChain) withVoteStore(on bool) *ocChain {
+	c.voteStore = on
+	return &c
 }
 
 func newOCChain(t *testing.T) *ocChain {
@@ -48,11 +55,10 @@ func (c *ocChain) other(h types.Hash) bool {
 // ocMember is a member on a directory that outlives it.
 type ocMember struct {
 	*member
-	ch       *ocChain
-	db       kv.RwDB
-	datadir  string
-	stopped  bool
-	needsOwn bool
+	ch      *ocChain
+	db      kv.RwDB
+	datadir string
+	stopped bool
 }
 
 func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) *ocMember {
@@ -68,7 +74,7 @@ func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) 
 	m.net = voteNet{peer.net, make(chan types.Hash, 64)}
 	m.svc = hotstuff.NewService(hs, m.net, db, "/consensus", "/direct")
 	m.svc.SetH2V4Identity(c.Identity)
-	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, false); err != nil {
+	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, c.voteStore); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.svc.SetOperatorVoteFloor(ocTop + 1); err != nil {
@@ -240,18 +246,22 @@ func TestCommitOfAnotherChainMovesNothing(t *testing.T) {
 		own  uint64 // the view of the last block's commit
 		take func(m *ocMember, b *block.Block)
 		late bool // the other block is served later
+		// voteStore: with a vote store of its own.
+		voteStore bool
 	}{
-		{"decide", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false},
-		{"decide, the header late", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, true},
+		{"decide", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false, false},
+		{"decide, the header late", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, true, false},
+		{"decide, the header late, own vote store", 13, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, true, true},
 		{"a certificate from a peer", 13, func(m *ocMember, b *block.Block) {
 			if err := m.e.TakeCommitQC(c.CommitQC(20, b.Hash()), "peer"); err != nil {
 				m.t.Error(err)
 			}
-		}, false},
-		{"an older commit", 25, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false},
-		{"in a header", 13, header, false},
-		{"only its hash", 13, func(m *ocMember, b *block.Block) { m.sync.CatchUpToHash(b.Hash()) }, false},
+		}, false, false},
+		{"an older commit", 25, func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }, false, false},
+		{"in a header", 13, header, false, false},
+		{"only its hash", 13, func(m *ocMember, b *block.Block) { m.sync.CatchUpToHash(b.Hash()) }, false, false},
 	} {
+		c := c.withVoteStore(road.voteStore)
 		for _, st := range ocStates {
 			targets := map[string]*block.Block{"beside the last block": c.s3}
 			if st.marker == ocTop {
@@ -405,14 +415,15 @@ func TestCommitsOfOneChainAreCarriedOut(t *testing.T) {
 // A stop between the halt file and the record: the next start puts the record right before
 // anything is taken up, also when the file is gone.
 func TestStartPutsTheRecordRight(t *testing.T) {
-	c := newOCChain(t)
-	for _, st := range ocStates[:2] {
-		for _, file := range []bool{true, false} {
+	chain := newOCChain(t)
+	for _, v := range []struct{ file, voteStore bool }{{true, false}, {false, false}, {true, true}, {false, true}} {
+		c, file := chain.withVoteStore(v.voteStore), v.file
+		for _, st := range ocStates[:2] {
 			for _, slot := range []string{"undecided", "entry", "lock"} {
 				if slot == "undecided" && st.marker != ocTop {
 					continue // the slot keeps the commit that was known first
 				}
-				t.Run(st.name+"/"+slot+map[bool]string{true: ", with the file", false: ", without"}[file], func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/%s, file %v, own vote store %v", st.name, slot, file, v.voteStore), func(t *testing.T) {
 					t.Parallel()
 					m := c.ocStart(t, st, 13)
 					before := m.carried()
