@@ -130,7 +130,8 @@ func (m *ffMember) moveHaltFile() {
 
 // A kill after each step of a halt: in memory, the evidence in the stores, the halt file. The
 // next start is halted, and so is the one after it without the file. Only where nothing had
-// been written does it need the header of the other block for that.
+// been written does it need the header of the other block for that: a file without the evidence
+// in the stores brings it there at the start.
 func TestKillAfterEachStepOfAHalt(t *testing.T) {
 	for _, step := range []string{"memory", "one store", "evidence", "file", "file without the evidence"} {
 		t.Run(step, func(t *testing.T) {
@@ -175,10 +176,10 @@ func TestKillAfterEachStepOfAHalt(t *testing.T) {
 			if body := m.haltFile(); !m.s.SafetyHalted() || !strings.Contains(body, k.Hex()) || !strings.Contains(body, own.Hex()) {
 				t.Fatalf("halted %v, file %q", m.s.SafetyHalted(), body)
 			}
-			m.stop(false)
-			if step == "file without the evidence" {
-				m.headers(m.k)
+			if m.evidence() == nil {
+				t.Fatal("the start wrote no evidence")
 			}
+			m.stop(false)
 			m.moveHaltFile()
 			m.start()
 			defer m.stop(false)
@@ -262,7 +263,7 @@ func TestHaltFileWhileTheEvidenceHangs(t *testing.T) {
 	if !m.s.SafetyHalted() || m.report() || m.net.count() != 0 {
 		t.Fatalf("halted %v, sent %v", m.s.SafetyHalted(), m.net.sent)
 	}
-	if strings.Contains(file, haltPending) != (m.evidence() == nil) {
+	if m.evidence() == nil || strings.Contains(file, haltPending) || !strings.Contains(file, haltStays) {
 		t.Fatalf("evidence %x, file %q", m.evidence(), file)
 	}
 }
@@ -323,6 +324,86 @@ func TestUnreadableForkEvidenceIsAHalt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The evidence cannot be written, the file has it on a line, and the process is killed. A start
+// with the whole line writes the key, so the member stays halted without the file. A line that
+// is damaged, cut off, there twice, missing, or whose certificate does not verify is an error in
+// the log: the file halts, it is not changed, and nothing is written.
+func TestEvidenceFromTheHaltFile(t *testing.T) {
+	for _, name := range []string{"whole", "one digit", "cut off", "no line end", "twice", "missing", "not verified"} {
+		t.Run(name, func(t *testing.T) {
+			m := newFFMember(t, false, 26)
+			m.record(26, m.commits[4])
+			certs := []QuorumCertificate{m.kQC.Clone(), m.commits[4]}
+			if name == "not verified" {
+				certs[0].View++
+			}
+			raw, err := encodeForkEvidence(certs, "text\n"+haltStays)
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := evidenceFileLine(raw)
+			half := len(line) / 2
+			switch name {
+			case "one digit":
+				line = line[:half] + map[bool]string{true: "1", false: "0"}[line[half] == '0'] + line[half+1:]
+			case "cut off":
+				line = line[:half]
+			case "no line end":
+				line = strings.TrimSuffix(line, "\n")
+			case "twice":
+				line += line
+			case "missing":
+				line = ""
+			}
+			body := "first\n" + haltPending + "last\n" + line
+			if err := os.WriteFile(SafetyHaltFilePath(m.haltDir), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			said := testlog.Lines(t, "the evidence in the halt file cannot be used", m.start)
+			if !m.s.SafetyHalted() || m.report() {
+				t.Fatal("not halted")
+			}
+			whole := name == "whole"
+			want, lines := body, 1
+			if whole {
+				want, lines = strings.Replace(body, haltPending, haltStays, 1), 0
+			}
+			if got := m.haltFile(); got != want || len(said) != lines {
+				t.Fatalf("file %q, the log says %q", got, said)
+			}
+			if got := m.evidence(); whole && !bytes.Equal(got, raw) || !whole && got != nil {
+				t.Fatalf("evidence %x", got)
+			}
+			m.stop(false)
+			m.moveHaltFile()
+			m.start()
+			defer m.stop(false)
+			if m.s.SafetyHalted() != whole {
+				t.Fatalf("without the file: halted %v", m.s.SafetyHalted())
+			}
+		})
+	}
+}
+
+// A certificate in a store that does not verify halts like one that cannot be decoded. It is
+// left as it is and not taken for the evidence of a fork.
+func TestUnverifiedEvidenceIsAHalt(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	wrong := m.kQC.Clone()
+	wrong.View++
+	raw, err := encodeForkEvidence([]QuorumCertificate{wrong, m.commits[4]}, "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.update(func(tx kv.RwTx) error { return tx.Put(modules.HotStuffState, forkEvidenceKey, raw) })
+	m.start()
+	defer m.stop(false)
+	if !m.s.SafetyHalted() || m.e.forkKept.Load() || !strings.Contains(m.haltFile(), "does not verify") || !bytes.Equal(m.evidence(), raw) {
+		t.Fatalf("halted %v, kept commits may go %v, file %q", m.s.SafetyHalted(), m.e.forkKept.Load(), m.haltFile())
 	}
 }
 

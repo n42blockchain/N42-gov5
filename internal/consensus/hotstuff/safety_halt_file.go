@@ -6,8 +6,8 @@
 // bring a halted node back into the vote. The file is the halt: a node that
 // finds it starts halted. For a found fork on profile 1 the evidence in the
 // stores is one too (fork_evidence.go), and it is written first. The file names both
-// certificates itself and says as long as the evidence is not in the stores. Whatever its text
-// is, the file halts.
+// certificates itself, has the whole evidence on one line, and says as long as that is not in
+// the stores. Whatever its text is, the file halts.
 
 package hotstuff
 
@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,7 +35,7 @@ const maxHaltFileLogged = 4096
 var (
 	errNoHaltDataDir = errors.New("no datadir configured for the safety halt file")
 	errHaltFileCut   = errors.New("the text of the halt file may be cut off")
-	errHaltFileText  = errors.New("the halt file still says that the evidence is not on disk")
+	errHaltFileText  = errors.New("the text of the halt file is not put right")
 )
 
 // haltFileRetry is the pause between attempts to write the halt file.
@@ -87,10 +88,13 @@ func haltFileText(evidence, links string) string {
 		time.Now().UTC().Format(time.RFC3339), evidence, links)
 }
 
-// putHaltFileRight takes haltPending out of the halt file once the evidence is in the stores.
-// A file without that sentence stays as it is.
-func putHaltFileRight(dataDir string) error {
-	if dataDir == "" {
+// putHaltFileRight brings the halt file in line with the stores. Once they have the evidence
+// haltPending goes out of it; before that, a file without the line of the evidence gets it. A
+// line with one certificate gives way to one that has both. All the rest stays as it is, a
+// damaged line too.
+func (r *haltRecord) putHaltFileRight() error {
+	dataDir := r.dataDir
+	if dataDir == "" || r.raw == nil && !r.stands {
 		return nil
 	}
 	path := SafetyHaltFilePath(dataDir)
@@ -98,10 +102,24 @@ func putHaltFileRight(dataDir string) error {
 		return nil // no text to put right
 	}
 	body, err := os.ReadFile(path)
-	if err != nil || !bytes.Contains(body, []byte(haltPending)) {
+	if err != nil {
 		return err
 	}
-	return replaceHaltFile(dataDir, bytes.ReplaceAll(body, []byte(haltPending), []byte(haltStays)))
+	text := body
+	if old, bad := evidenceOfFile(body); r.raw != nil && old != nil {
+		if have, _, err := decodeForkEvidence(old); err == nil && completes(r.certs, have) {
+			text = bytes.Replace(text, []byte(evidenceFileLine(old)), []byte(evidenceFileLine(r.raw)), 1)
+		}
+	} else if r.raw != nil && bad == nil && !r.stands {
+		text = slices.Concat(bytes.TrimSuffix(text, []byte("\n")), []byte("\n"+haltPending+evidenceFileLine(r.raw)))
+	}
+	if r.stands {
+		text = bytes.ReplaceAll(text, []byte(haltPending), []byte(haltStays))
+	}
+	if bytes.Equal(text, body) {
+		return nil
+	}
+	return replaceHaltFile(dataDir, text)
 }
 
 // replaceHaltFile gives the halt file another text. That is written beside the file, synced and
@@ -171,6 +189,9 @@ func (r *haltRecord) file() error {
 	} else if r.keyed {
 		links = haltPending + links
 	}
+	if r.raw != nil {
+		links += evidenceFileLine(r.raw)
+	}
 	var err error
 	if r.cut {
 		err = replaceHaltFile(r.dataDir, []byte(haltFileText(r.evidence, links)))
@@ -188,15 +209,15 @@ func (r *haltRecord) file() error {
 	return r.putRight() // the file can be an earlier one
 }
 
-// putRight is putHaltFileRight, once. Caller must hold r.mu.
+// putRight is putHaltFileRight until the evidence is in the stores. Caller must hold r.mu.
 func (r *haltRecord) putRight() error {
-	if !r.stands || r.right {
+	if r.right {
 		return nil
 	}
-	if err := putHaltFileRight(r.dataDir); err != nil {
+	if err := r.putHaltFileRight(); err != nil {
 		return fmt.Errorf("%w: %w", errHaltFileText, err)
 	}
-	r.right = true
+	r.right = r.stands
 	return nil
 }
 
@@ -259,7 +280,7 @@ func (s *Service) writeHaltAgain() bool {
 	}
 	err := r.file()
 	if errors.Is(err, errHaltFileText) {
-		log.Error("hotstuff: the evidence of the found fork is in the stores, but the text of the halt file could not be put right; it halts all the same", "err", err)
+		log.Error("hotstuff: the halt file is there, but what it says of the evidence could not be put right; it halts all the same", "inTheStores", r.kept, "err", err)
 	} else if err != nil {
 		log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
 			"do not restart it", "err", err)
@@ -281,6 +302,7 @@ func (s *Service) restoreSafetyHalt(dataDir string) {
 		return
 	}
 	body, rerr := os.ReadFile(path)
+	s.haltBody = body
 	s.safetyHalted.Store(true)
 	metricSafetyHalted.Set(1)
 	if ce := s.consensusEngine(); ce != nil {

@@ -123,6 +123,76 @@ func TestPulledBlocksBesideAKnownCommit(t *testing.T) {
 	}
 }
 
+// A certified range beside the known commit halts the member while the stores cannot take the
+// evidence. Its certificate is in no record, only in the halt file. After a kill the start
+// writes the evidence from there, and the member stays halted when the file is moved away. With
+// the line taken out of the file it does not: that is what the line is for.
+func TestPulledRangeWhoseEvidenceIsOnlyInTheFile(t *testing.T) {
+	for _, line := range []bool{true, false} {
+		m := newFFMember(t, false, 26)
+		db := &evidenceDB{RwDB: m.db}
+		db.fails.Store(1 << 20)
+		m.db = db
+		m.record(26, m.commits[4])
+		m.headers(m.chain[7], m.chain[6])
+		m.start()
+		m.decide(29, m.chain[7].Hash(), m.commits[7])
+		var pulled []*block.Header
+		var hashes []types.Hash
+		for i, parent := uint64(5), m.chain[4].Hash(); i <= 8; i++ {
+			h := ffHeader(t, i, parent, ViewNumber(30+i), nil)
+			pulled, hashes, parent = append(pulled, h), append(hashes, h.Hash()), h.Hash()
+		}
+		top := hashes[len(hashes)-1]
+		qc := p1CommitQC(t, m.setup, csStartIdentity, 60, top)
+		extra, err := BuildHeaderExtra(61, &qc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := m.s.VerifyHeaderQC(extra); r.Verdict != syncanchor.Verified {
+			t.Fatalf("the certificate of the range: %v", r)
+		}
+		m.s.NoteCertifiedRange(hashes, top)
+		if err := m.s.MayExecuteBlock(pulled[0]); err != nil {
+			t.Fatal(err)
+		}
+		m.store(pulled[0])
+		if err := m.s.MayExecuteBlock(pulled[1]); !errors.Is(err, consensus.ErrMemberHalted) {
+			t.Fatalf("block 6: %v", err)
+		}
+		file := m.haltFile()
+		if m.evidence() != nil || !strings.Contains(file, haltPending) {
+			t.Fatalf("evidence %x, file %q", m.evidence(), file)
+		}
+		m.stop(true)
+		if !line {
+			at := strings.Index(file, evidenceLine)
+			if at < 0 {
+				t.Fatalf("no line in %q", file)
+			}
+			if err := os.WriteFile(SafetyHaltFilePath(m.haltDir), []byte(file[:at]), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		db.fails.Store(0)
+		m.start()
+		if !m.s.SafetyHalted() {
+			t.Fatal("the file does not halt")
+		}
+		m.stop(false)
+		m.moveHaltFile()
+		m.start()
+		if m.s.SafetyHalted() != line {
+			t.Fatalf("line %v, without the file: halted %v", line, m.s.SafetyHalted())
+		}
+		if line {
+			m.haltedBy(m.chain[7].Hash(), top)
+		}
+		m.stop(false)
+	}
+}
+
 // Without a known commit above the committed head nothing is compared, and a block without
 // a usable number is left to the import.
 func TestPulledBlocksWithoutAKnownCommit(t *testing.T) {

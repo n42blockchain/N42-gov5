@@ -14,13 +14,17 @@
 // keep the commits of the other chain until the evidence is on disk, and the start compares
 // them again. A stop after it leaves the key: a start that finds the key in one of the stores,
 // or cannot decode it, is halted, writes the file if that is missing and the key where it is
-// missing. The file alone halts too.
+// missing. The file alone halts too, and it has the evidence on a line of its own: a start that
+// finds that line and no key writes the key before anything is taken up from the records.
 
 package hotstuff
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -101,6 +105,66 @@ func decodeForkEvidence(v []byte) (certs []QuorumCertificate, text string, err e
 		return nil, "", errForkEvidence
 	}
 	return certs, string(b), nil
+}
+
+// evidenceLine begins the line of the halt file with the encoded evidence, in hex, and the first
+// bytes of its SHA-256.
+const (
+	evidenceLine    = "evidence record: "
+	evidenceSumSize = 8
+)
+
+func evidenceFileLine(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return evidenceLine + hex.EncodeToString(raw) + " " + hex.EncodeToString(sum[:evidenceSumSize]) + "\n"
+}
+
+// evidenceOfFile returns the evidence on the line of a halt file, nil if it has no such line.
+// It is an error if the line is damaged, cut off or there twice, or if the file says that the
+// stores do not have the evidence and there is no line.
+func evidenceOfFile(body []byte) (raw []byte, err error) {
+	lines := bytes.Split(body, []byte("\n"))
+	for i, line := range lines {
+		rest, ok := bytes.CutPrefix(line, []byte(evidenceLine))
+		if !ok {
+			continue
+		}
+		text, sum, _ := bytes.Cut(rest, []byte(" "))
+		got, err := hex.DecodeString(string(text))
+		want := sha256.Sum256(got)
+		if raw != nil || err != nil || i == len(lines)-1 || string(sum) != hex.EncodeToString(want[:evidenceSumSize]) {
+			return nil, fmt.Errorf("%w: its line in the halt file is damaged, cut off or there twice", errForkEvidence)
+		}
+		raw = got
+	}
+	if raw == nil && bytes.Contains(body, []byte(haltPending)) {
+		return nil, fmt.Errorf("%w: the halt file has no line with it", errForkEvidence)
+	}
+	return raw, nil
+}
+
+// checkEvidence decodes evidence read from a store or a halt file, and verifies its certificates.
+func (s *Service) checkEvidence(raw []byte) ([]QuorumCertificate, string, error) {
+	certs, text, err := decodeForkEvidence(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	ce := s.consensusEngine()
+	if ce == nil {
+		return nil, "", fmt.Errorf("%w: no engine to verify it", errForkEvidence)
+	}
+	ce.mu.Lock()
+	defer ce.mu.Unlock()
+	for i := range certs {
+		vs, exact := ce.exactSetForViewLocked(certs[i].View)
+		if !exact {
+			return nil, "", fmt.Errorf("%w: the validator set of view %d is not known", errForkEvidence, uint64(certs[i].View))
+		}
+		if err := ce.verifyRestoreQCLocked(&certs[i], vs); err != nil {
+			return nil, "", fmt.Errorf("%w: the certificate of view %d does not verify: %w", errForkEvidence, uint64(certs[i].View), err)
+		}
+	}
+	return certs, text, nil
 }
 
 // namedCert names a certificate by its block and its view, 0 if that is not known.
@@ -335,14 +399,16 @@ func (r *haltRecord) keep() (whole bool, err error) {
 }
 
 // restoreForkEvidence halts the member if one of the stores holds the evidence of a found
-// fork, also if that cannot be decoded. It is asked before anything is taken up from the
-// records. A read that fails says nothing about a fork: the start ends with the error, and
-// nothing is written.
+// fork, also if that cannot be decoded or does not verify. The evidence in the halt file is
+// written to the stores without one. It is asked before anything is taken up from the records.
+// A read that fails says nothing about a fork: the start ends with the error, and nothing is
+// written.
 func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 	var raw []byte
 	var certs []QuorumCertificate
 	var text string
 	var bad error
+	stands := false // a store has the key
 	for _, db := range stores {
 		var v []byte
 		found := false
@@ -360,11 +426,25 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 		if !found {
 			continue
 		}
-		c, t, err := decodeForkEvidence(v)
+		stands = true
+		c, t, err := s.checkEvidence(v)
 		if err == nil && (raw == nil || completes(c, certs)) {
 			raw, certs, text = v, c, t
 		}
 		bad = errors.Join(bad, err)
+	}
+	v, err := evidenceOfFile(s.haltBody)
+	if err == nil && v != nil {
+		var c []QuorumCertificate
+		var t string
+		if c, t, err = s.checkEvidence(v); err == nil && (raw == nil || completes(c, certs)) {
+			raw, certs, text = v, c, t
+			log.Warn("hotstuff: the evidence of a found fork is taken from the halt file and written to the stores", "certificates", len(c))
+		}
+	}
+	if err != nil {
+		log.Error("hotstuff: the evidence in the halt file cannot be used, it is written nowhere. The file halts this node all the same: leave it where it is, the owner decides",
+			"inTheStores", stands, "err", err)
 	}
 	if raw == nil && bad == nil {
 		return nil
@@ -381,6 +461,6 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 	log.Error("hotstuff: STARTING HALTED -- the evidence of a found fork is on disk. This node neither votes nor produces, "+
 		"and it answers no view report request. The owner decides which chain is correct and what happens to the evidence.",
 		"key", string(forkEvidenceKey), "err", bad, "evidence", text[:min(len(text), maxHaltFileLogged)])
-	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, certs: certs, raw: raw, stores: stores, stands: true}, true)
+	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, certs: certs, raw: raw, stores: stores, stands: stands}, true)
 	return nil
 }

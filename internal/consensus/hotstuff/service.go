@@ -863,6 +863,8 @@ type Service struct {
 	safetyHalted atomic.Bool
 	// haltUnwritten: a halt that is not wholly on disk yet.
 	haltUnwritten atomic.Pointer[haltRecord]
+	// haltBody is the halt file as the start found it.
+	haltBody []byte
 	// haltMu is held while one is written. Nobody waits for it with the engine mutex held.
 	haltMu sync.Mutex
 	// forkNoted are the certificates of the evidence of a found fork that is on disk or on its
