@@ -18,6 +18,7 @@ import (
 // headers. A datadir without the record has none, also when it has CP1's q.
 func TestStoredAnchor(t *testing.T) {
 	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
 	db := memdb.NewTestDB(t)
 	read := func() (a *Anchor) {
 		t.Helper()
