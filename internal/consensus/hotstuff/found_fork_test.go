@@ -355,6 +355,8 @@ func (m *ffMember) goOn(child *block.Header, stored bool) {
 // more, whatever commit came later, for both forms of the vote store and also when it
 // did not stop in order.
 func TestFoundForkOutlivesARestart(t *testing.T) {
+	defer func(d time.Duration) { commitAskInterval = d }(commitAskInterval)
+	commitAskInterval = 100 * time.Millisecond
 	type tc struct {
 		order           string
 		peer            bool // k's certificate is a peer's answer, not a Decide
@@ -373,7 +375,6 @@ func TestFoundForkOutlivesARestart(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(fmt.Sprintf("%s/peer=%v/separate=%v/crash=%v/followK=%v", c.order, c.peer, c.separate, c.crash, c.followK), func(t *testing.T) {
-			t.Parallel()
 			m := newFFMember(t, c.separate, 26)
 			k := m.k.Hash()
 			view, lock := ViewNumber(26), m.commits[4]
@@ -629,7 +630,6 @@ func TestCommitIsComparedBeforeTheViewMoves(t *testing.T) {
 	for road, bring := range roads {
 		for _, fork := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/fork=%v", road, fork), func(t *testing.T) {
-				t.Parallel()
 				m := newFFMember(t, true, 26)
 				m.store(m.k)
 				m.record(26, m.commits[4])
