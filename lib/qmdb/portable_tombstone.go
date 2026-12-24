@@ -156,9 +156,6 @@ type PortableVerification struct {
 	Metadata   PortableSnapshotMetadata
 	LiveCount  uint64
 	Tombstones uint64 // kind-2 and kind-3 records (0 for v1)
-	// LastTwigHollow: the last twig came as one kind-3 record, so nothing in the
-	// snapshot shows that all its slots were appended.
-	LastTwigHollow bool
 }
 
 // LastTwigDead reports whether the last twig is full and has no live slot. The
@@ -333,7 +330,6 @@ func ImportPortableSnapshot(encoded []byte, chainID uint64, genesisHash Hash) (*
 				t.entries[s] = entry{hashOnly: true}
 			}
 			verification.Tombstones++
-			verification.LastTwigHollow = slot+TwigSize == entryCount
 			expected += TwigSize
 			continue
 		case format == PortableFormatV1:

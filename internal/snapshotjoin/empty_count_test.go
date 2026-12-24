@@ -114,6 +114,8 @@ func TestManifestEmptyFields(t *testing.T) {
 	require.Equal(t, true, fields["empty_counts_complete"])
 	var back Manifest
 	require.NoError(t, json.Unmarshal(raw, &back))
+	require.True(t, back.has("retained_empty"))
+	back.present = nil // known of a manifest that was read only
 	require.Equal(t, m, back)
 
 	// Not counted: the counters are omitted, not written as zero, and a

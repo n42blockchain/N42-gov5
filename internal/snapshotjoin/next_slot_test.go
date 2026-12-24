@@ -6,16 +6,18 @@ package snapshotjoin
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/n42blockchain/N42/lib/qmdb"
 )
 
-// The importer takes next_slot only where the records settle it, and only the one
-// the manifest names.
+// The importer wants qmdb_next_slot, and the one its tree has; a last twig that
+// is full without a live slot is like any other.
 func TestImportSettlesNextSlot(t *testing.T) {
-	importOf := func(slots, live int) (*qmdb.Tree, *qmdb.PortableVerification) {
+	importOf := func(slots, live int) *qmdb.Tree {
 		tree := qmdb.New()
 		key := func(i int) (k qmdb.Hash) { binary.BigEndian.PutUint32(k[:], uint32(i+1)); return k }
 		for i := range slots {
@@ -29,31 +31,36 @@ func TestImportSettlesNextSlot(t *testing.T) {
 		if _, err := qmdb.WritePortableSnapshotTombstone(&buf, md, tree, nil); err != nil {
 			t.Fatal(err)
 		}
-		_, v, err := qmdb.ImportPortableSnapshot(buf.Bytes(), 7, qmdb.Hash{})
+		tree, _, err := qmdb.ImportPortableSnapshot(buf.Bytes(), 7, qmdb.Hash{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return tree, v
+		return tree
 	}
-	for _, tc := range []struct {
-		slots, live int
-		dead        bool
-	}{
-		{40, 0, false}, {40, 1, false}, {qmdb.TwigSize, 1, false}, {qmdb.TwigSize, 0, true},
-		{qmdb.TwigSize + 1, 1, false}, {2 * qmdb.TwigSize, qmdb.TwigSize, false}, {2 * qmdb.TwigSize, 0, true},
+	manifest := func(text string) *Manifest {
+		m := new(Manifest)
+		if err := json.Unmarshal([]byte(text), m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	for _, tc := range []struct{ slots, live int }{
+		{40, 0}, {40, 1}, {qmdb.TwigSize, 1}, {qmdb.TwigSize, 0},
+		{qmdb.TwigSize + 1, 1}, {2 * qmdb.TwigSize, qmdb.TwigSize}, {2 * qmdb.TwigSize, 0},
 	} {
-		tree, v := importOf(tc.slots, tc.live)
-		if tree.LastTwigDead() != tc.dead {
-			t.Errorf("%d slots, %d live: LastTwigDead is %v", tc.slots, tc.live, !tc.dead)
-		}
-		if err := checkNextSlot(&Manifest{NextSlot: uint64(tc.slots)}, v); errors.Is(err, errLastTwigDead) != tc.dead || !tc.dead && err != nil {
-			t.Errorf("%d slots, %d live: %v", tc.slots, tc.live, err)
-		}
-	}
-	_, v := importOf(40, 1)
-	for named, ok := range map[uint64]bool{0: true, 39: false, 40: true, 41: false} {
-		if err := checkNextSlot(&Manifest{NextSlot: named}, v); (err == nil) != ok {
-			t.Errorf("a manifest that names %d: %v", named, err)
+		tree := importOf(tc.slots, tc.live)
+		for named, want := range map[string]string{
+			fmt.Sprintf(`{"qmdb_next_slot":%d}`, tc.slots):   "",
+			fmt.Sprintf(`{"qmdb_next_slot":%d}`, tc.slots-1): fmt.Sprintf("qmdb_next_slot is %d, the bundle has %d", tc.slots-1, tc.slots),
+			fmt.Sprintf(`{"qmdb_next_slot":%d}`, tc.slots+1): fmt.Sprintf("qmdb_next_slot is %d, the bundle has %d", tc.slots+1, tc.slots),
+			`{"qmdb_next_slot":0}`:                           "qmdb_next_slot is 0, ",
+			`{"qmdb_next_slot":null}`:                        "qmdb_next_slot is missing",
+			`{}`:                                             "qmdb_next_slot is missing",
+		} {
+			err := checkNextSlot(manifest(named), tree)
+			if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+				t.Errorf("%d slots, %d live, %s: %v", tc.slots, tc.live, named, err)
+			}
 		}
 	}
 }

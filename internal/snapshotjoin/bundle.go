@@ -17,6 +17,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/n42blockchain/N42/common/types"
 )
 
 // Bundle file names, all in one directory.
@@ -56,9 +59,10 @@ const ManifestFormat = "n42-cp1-bundle/1"
 // non-profile-1 tooling reads it; a profile-1 import refuses it.
 const LegacyManifestFormat = "n42-profile1-snapshot-bundle/1"
 
-// Manifest is bundle.json. It is descriptive: an importer authenticates the
-// bundle from the anchor, not from the manifest, and checks the file digests
-// only to catch a damaged copy early.
+// Manifest is bundle.json. An importer authenticates the bundle from the
+// anchor, not from the manifest; it checks the file digests to catch a damaged
+// copy early, and refuses a manifest that states something else than the files
+// hold.
 type Manifest struct {
 	Format        string `json:"format"`
 	ChainID       uint64 `json:"chain_id"`
@@ -87,6 +91,28 @@ type Manifest struct {
 	LiveLeaves          uint64            `json:"qmdb_live_leaves"`
 	NextSlot            uint64            `json:"qmdb_next_slot"`
 	Files               map[string]string `json:"files_sha256"`
+
+	// present holds the names a read manifest gave a value (not null).
+	present map[string]bool
+}
+
+// has reports whether the manifest that was read names field.
+func (m *Manifest) has(field string) bool { return m.present[field] }
+
+// compare refuses a named field whose value is not the one the bundle holds.
+func (m *Manifest) compare(field string, given, found uint64) error {
+	if m.has(field) && given != found {
+		return fmt.Errorf("%s: %s is %d, the bundle has %d", FileManifest, field, given, found)
+	}
+	return nil
+}
+
+// compareHash is compare for a hash.
+func (m *Manifest) compareHash(field, given string, found types.Hash) error {
+	if m.has(field) && !strings.EqualFold(given, found.Hex()) {
+		return fmt.Errorf("%s: %s is %q, the bundle has %s", FileManifest, field, given, found.Hex())
+	}
+	return nil
 }
 
 // plainManifest has the fields of Manifest without its JSON methods.
@@ -122,7 +148,15 @@ func (m *Manifest) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return err
 	}
+	var names map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &names); err != nil {
+		return err
+	}
 	*m = Manifest(p)
+	m.present = make(map[string]bool, len(names))
+	for name, value := range names {
+		m.present[name] = string(value) != "null"
+	}
 	if m.EmptyCountsComplete {
 		if c.EmptyAccounts == nil || c.EmptyWithStorage == nil || c.RetainedEmpty == nil {
 			return errors.New("manifest: empty_counts_complete without all three counters")

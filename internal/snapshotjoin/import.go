@@ -79,7 +79,9 @@ var stateTables = []string{
 //     (P, hash(P)), and rebuilds to header(P+1).Root (k = 1);
 //   - the JSONL's root line is header(P+1).Root, every row is a live leaf
 //     with the same bytes, rows ascend by address, no slot is listed twice,
-//     and every live leaf, an empty account's included, is a row.
+//     and every live leaf, an empty account's included, is a row;
+//   - what the manifest says of the root, the anchor, the tree and the row
+//     counts is what the files hold, and qmdb_next_slot is there.
 //
 // It then writes the plain state and code from the JSONL, the QMDB forest,
 // headers max(P-255,1)..P as canonical, block P as the head (head, header,
@@ -153,6 +155,10 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		}
 	}
 
+	if err := checkManifestHeaders(m, anchor, root); err != nil {
+		return nil, err
+	}
+
 	// Block P.
 	blk := new(block.Block)
 	if err := rlp.DecodeBytes(b.Block, blk); err != nil {
@@ -194,8 +200,11 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if tree.Root() != qmdb.Hash(root) {
 		return nil, fmt.Errorf("%s rebuilds to root %x, header(%d).Root is %x (state after block %d)", FileQMDB, tree.Root(), pivot+1, root, pivot)
 	}
-	if err := checkNextSlot(m, verification); err != nil {
-		return nil, fmt.Errorf("%s: %w", FileQMDB, err)
+	if err := checkNextSlot(m, tree); err != nil {
+		return nil, err
+	}
+	if err := m.compare("qmdb_live_leaves", m.LiveLeaves, uint64(tree.LiveCount())); err != nil {
+		return nil, err
 	}
 
 	// Replace the genesis state.
@@ -208,6 +217,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	// The JSONL: checked row by row against the forest and written.
 	accounts, slots, err := importState(tx, tree, root, dir, m)
 	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(m.compare("accounts", m.Accounts, accounts), m.compare("storage_slots", m.StorageSlots, slots)); err != nil {
 		return nil, err
 	}
 
@@ -224,6 +236,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 	if got := reload.Root(); got != root {
 		return nil, fmt.Errorf("the persisted QMDB forest reloads to %x, want %x", got, root)
+	}
+	if got := reload.Tree().NextSlot(); got != md.NextSlot {
+		return nil, fmt.Errorf("the persisted QMDB forest reloads with append position %d, want %d", got, md.NextSlot)
 	}
 	if err := reload.Tree().VerifyPersistedValues(tx); err != nil {
 		return nil, fmt.Errorf("the persisted QMDB forest: %w", err)
@@ -347,6 +362,19 @@ func requireFreshDatabase(tx kv.Getter, genesisHash types.Hash) error {
 		return fmt.Errorf("the datadir is not empty: QMDB is applied at block %d", n)
 	}
 	return nil
+}
+
+// checkManifestHeaders compares the manifest's statements about the root and the
+// anchor with the verified headers and certificate.
+func checkManifestHeaders(m *Manifest, a *Anchor, root types.Hash) error {
+	return errors.Join(
+		m.compareHash("post_state_root", m.PostStateRoot, root),
+		m.compare("deferred_depth", m.DeferredDepth, 1),
+		m.compare("anchor_qc_view", m.AnchorQCView, a.QC.View),
+		m.compare("anchor_block_number", m.AnchorNumber, a.Headers[0].Number.Uint64()),
+		m.compareHash("anchor_block_hash", m.AnchorHash, a.QC.BlockHash),
+		m.compare("anchor_lowest_header", m.AnchorLow, a.Headers[len(a.Headers)-1].Number.Uint64()),
+	)
 }
 
 func decodeHeader(data []byte, name string) (*block.Header, error) {
@@ -615,18 +643,13 @@ func checkPortableFormat(cfg *params.ChainConfig, encoded []byte) error {
 	return nil
 }
 
-// errLastTwigDead: the root binds next_slot only up to the padding of the last
-// twig, whose records settle the rest. One record for the whole twig has none.
-var errLastTwigDead = errors.New("the last twig is full without a live slot, so its records do not show next_slot; take the state of another block")
-
-// checkNextSlot checks that the records settle next_slot and that the manifest
-// names the same one. A manifest without it reads as 0.
-func checkNextSlot(m *Manifest, v *qmdb.PortableVerification) error {
-	if v.LastTwigHollow {
-		return errLastTwigDead
+// checkNextSlot requires the manifest's append position and compares it with
+// the one of the tree the records build. The root binds it only up to the
+// padding of the last twig.
+func checkNextSlot(m *Manifest, tree *qmdb.Tree) error {
+	const field = "qmdb_next_slot"
+	if !m.has(field) {
+		return fmt.Errorf("%s: %s is missing; %s has %d", FileManifest, field, FileQMDB, tree.NextSlot())
 	}
-	if m.NextSlot != 0 && m.NextSlot != v.Metadata.NextSlot {
-		return fmt.Errorf("next_slot is %d, the manifest names %d", v.Metadata.NextSlot, m.NextSlot)
-	}
-	return nil
+	return m.compare(field, m.NextSlot, tree.NextSlot())
 }

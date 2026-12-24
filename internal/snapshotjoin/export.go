@@ -189,9 +189,6 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		if err := tree.VerifyPersistedValues(tx); err != nil {
 			return fmt.Errorf("authenticate QMDB live entries: %w", err)
 		}
-		if tree.LastTwigDead() {
-			return errLastTwigDead
-		}
 		root := tree.Root()
 		st.Root, st.NextSlot, st.LiveLeaves = types.Hash(root), tree.NextSlot(), uint64(tree.LiveCount())
 
