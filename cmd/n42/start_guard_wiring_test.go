@@ -62,6 +62,23 @@ func runGuardChild(t *testing.T, dataDir string, env []string, args ...string) s
 // Every case has a second, later error to fall into, so a missing call shows
 // as the wrong message and never starts anything.
 
+// TestInitRefusesForbiddenEnv: init writes the genesis of a Profile-1 datadir. It
+// refuses what the node's start refuses, before the datadir is touched.
+func TestInitRefusesForbiddenEnv(t *testing.T) {
+	genesis, err := filepath.Abs("../../internal/testdata/profile1/am39/genesis-mxa1-am39.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "d")
+	for _, env := range []string{"NO_SYNC=true", "N42_MINER_ADOPT_APPENDS=1"} {
+		name, _, _ := strings.Cut(env, "=")
+		out := runGuardChild(t, dir, []string{env}, "init", "--chain", "private", "--profile", "n42", "--data.dir", dir, genesis)
+		if !strings.Contains(out, "unset: "+name) {
+			t.Fatalf("%s: %s", env, out)
+		}
+	}
+}
+
 func TestInitSnapshotRefusesForbiddenEnv(t *testing.T) {
 	genesis, err := filepath.Abs("../../internal/testdata/profile1/am39/genesis-mxa1-am39.json")
 	if err != nil {
