@@ -131,3 +131,22 @@ func TestKilledNodeLeavesTheDataDirFree(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, n.Close())
 }
+
+// A NewNode that fails after it took the lock gives the directory back.
+func TestFailedNewNodeFreesTheDataDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := nodeTMCPConfig(dir, 0)
+	cfg.MCPCfg.Enabled = false
+	n, err := NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, n.Close())
+
+	// The directory is bound to the n42 profile.
+	_, err = NewNode(nodeTNewContext(), nodeTMinimalConfig(dir))
+	require.ErrorContains(t, err, "datadir network binding mismatch")
+	require.True(t, nodeTDataDirFree(t, dir), "lock kept after a failed NewNode")
+
+	n, err = NewNode(nodeTNewContext(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, n.Close())
+}
