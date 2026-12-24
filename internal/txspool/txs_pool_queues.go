@@ -108,22 +108,21 @@ func (pool *TxsPool) queueSize(list *txsList) uint64 {
 	if !pool.chainconfig.IsProfile1() {
 		return uint64(list.Len())
 	}
-	size := uint64(0)
-	for _, tx := range list.FlattenReadOnly() {
-		size += pool.queueCost(tx)
-	}
-	return size
+	return list.txs.slots
 }
 
 // queueFit is how many transactions of a sender, lowest nonces first, are within
 // its share of the queue.
 func (pool *TxsPool) queueFit(list *txsList) int {
-	if !pool.chainconfig.IsProfile1() {
-		return int(pool.config.AccountQueue)
+	maxBytes := pool.queueBytesPerSender()
+	if pool.queueSize(list) <= pool.config.AccountQueue && list.txs.bytes <= maxBytes {
+		return list.Len()
 	}
-	size := uint64(0)
+	size, bytes := uint64(0), uint64(0)
 	for i, tx := range list.FlattenReadOnly() {
-		if size += pool.queueCost(tx); size > pool.config.AccountQueue {
+		size += pool.queueCost(tx)
+		bytes += uint64(txWireSize(tx))
+		if size > pool.config.AccountQueue || bytes > maxBytes {
 			return i
 		}
 	}
@@ -201,6 +200,10 @@ func (pool *TxsPool) promoteExecutables(accounts []types.Address) []*transaction
 // pending limit. The algorithm tries to reduce transaction counts by an approximately
 // equal number for all accounts with many pending transactions.
 func (pool *TxsPool) truncatePending() {
+	if pool.boundedBySize() {
+		pool.truncatePendingBySize()
+		return
+	}
 	pending := uint64(0)
 	for _, list := range pool.pending {
 		pending += uint64(list.Len())
@@ -313,44 +316,46 @@ func (pool *TxsPool) evictStaleQueued() {
 	}
 }
 
-// truncateQueue drops the oldest transactions in the queue if the pool is above the
-// global queue limit.
+// truncateQueue brings the queue under its limits: the sender with the latest
+// heartbeat first, from its highest nonce down. Local senders come after all
+// others where the pool is bounded by size, else they are left alone.
 func (pool *TxsPool) truncateQueue() {
-	queued := uint64(0)
+	queued, bytes := uint64(0), uint64(0)
 	for _, list := range pool.queue {
 		queued += pool.queueSize(list)
+		bytes += list.txs.bytes
 	}
-	if queued <= pool.config.GlobalQueue {
+	over := func() bool {
+		return queued > pool.config.GlobalQueue || pool.config.QueueBytes > 0 && bytes > pool.config.QueueBytes
+	}
+	if !over() {
 		return
 	}
 
-	// Sort all accounts with queued transactions by heartbeat
-	addresses := make(addressesByHeartbeat, 0, len(pool.queue))
+	var remotes, locals addressesByHeartbeat
 	for addr := range pool.queue {
 		if !pool.locals.contains(addr) {
-			addresses = append(addresses, addressByHeartbeat{addr, pool.beats[addr]})
+			remotes = append(remotes, addressByHeartbeat{addr, pool.beats[addr]})
+		} else if pool.boundedBySize() {
+			locals = append(locals, addressByHeartbeat{addr, pool.beats[addr]})
 		}
 	}
-	sort.Sort(addresses)
-
-	// Drop transactions until the total is below the limit or only locals remain
-	for drop := queued - pool.config.GlobalQueue; drop > 0 && len(addresses) > 0; {
-		addr := addresses[len(addresses)-1]
-		list := pool.queue[addr.address]
-		addresses = addresses[:len(addresses)-1]
-
-		if size := pool.queueSize(list); size <= drop {
-			for _, tx := range list.Flatten() {
-				pool.removeTx(tx.Hash(), true)
+	for _, addresses := range []addressesByHeartbeat{remotes, locals} {
+		sort.Sort(addresses)
+		for i := len(addresses) - 1; i >= 0 && over(); i-- {
+			addr := addresses[i].address
+			list := pool.queue[addr]
+			txs := list.FlattenReadOnly()
+			keep := len(txs)
+			for ; keep > 0 && over(); keep-- {
+				queued -= pool.queueCost(txs[keep-1])
+				bytes -= uint64(txWireSize(txs[keep-1]))
 			}
-			drop -= size
-			continue
-		}
-		txs := list.Flatten()
-		for i := len(txs) - 1; i >= 0 && drop > 0; i-- {
-			size := pool.queueCost(txs[i])
-			pool.removeTx(txs[i].Hash(), true)
-			drop -= min(drop, size)
+			queuedGauge.Add(-pool.dropTail(addr, list, keep))
+			if list.Empty() {
+				delete(pool.queue, addr)
+				delete(pool.beats, addr)
+			}
 		}
 	}
 }

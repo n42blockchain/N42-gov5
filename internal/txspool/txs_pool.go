@@ -93,6 +93,7 @@ func NewTxsPoolWithConfig(ctx context.Context, bc common.IBlockChain, depositCon
 	pool.pendingNonces = newTxNoncer(pool.currentState)
 	pool.priced = newTxPricedList(pool.all)
 	pool.reset(nil, bc.CurrentBlock())
+	pool.setNextBaseFee(bc.CurrentBlock())
 
 	// Initialize effective slots to configured maximum.
 	pool.effectiveGlobalSlots.Store(pool.config.GlobalSlots)
@@ -499,7 +500,12 @@ func (pool *TxsPool) add(tx *transaction.Transaction, local bool, accounts map[t
 	// If the transaction pool is full, discard underpriced transactions.
 	// Use effective slots (may be reduced under memory pressure).
 	effectiveSlots := pool.EffectiveGlobalSlots()
-	if uint64(pool.all.Slots()+numSlots(tx)) > effectiveSlots+pool.config.GlobalQueue {
+	if pool.boundedBySize() {
+		if !pool.hasRoom(tx) {
+			log.Debug("Refusing transaction, the pool is full", "hash", hash)
+			return false, ErrTxPoolOverflow
+		}
+	} else if uint64(pool.all.Slots()+numSlots(tx)) > effectiveSlots+pool.config.GlobalQueue {
 		if !isLocal && pool.priced.Underpriced(tx) {
 			log.Debug("Discarding underpriced transaction", "hash", hash, "gasTipCap", gasPrice, "gasFeeCap", gasPrice)
 			return false, ErrUnderpriced
@@ -1050,6 +1056,21 @@ func (pool *TxsPool) linearExtension(oldHash types.Hash, oldNum uint64, newBlock
 	return h == oldHash
 }
 
+// setNextBaseFee sets the base fee of the block after head, where it has one.
+func (pool *TxsPool) setNextBaseFee(head block.IBlock) {
+	if head == nil {
+		return
+	}
+	number := head.Number64()
+	if number == nil || !pool.chainconfig.IsLondon(number.Uint64()+1) {
+		return
+	}
+	if header, ok := head.Header().(*block.Header); ok && header != nil {
+		baseFee, _ := uint256.FromBig(misc.CalcBaseFee(pool.chainconfig, header))
+		pool.priced.SetBaseFee(baseFee)
+	}
+}
+
 // pendingSnapshotEnabled gates Pending(false) on the reorg-published
 // snapshot (N42_POOL_PENDING_SNAPSHOT=0 restores the locked walk).
 func pendingSnapshotEnabled() bool {
@@ -1128,16 +1149,9 @@ func (pool *TxsPool) runReorg(done chan struct{}, reset *txspoolResetRequest, di
 		pool.demoteUnexecutables()
 		dDemote = time.Since(tD)
 
-		if reset.newBlock != nil {
-			if blockNumber := reset.newBlock.Number64(); blockNumber != nil && pool.chainconfig.IsLondon(blockNumber.Uint64()+1) {
-				if header, ok := reset.newBlock.Header().(*block.Header); ok && header != nil {
-					tF := time.Now()
-					pendingBaseFee, _ := uint256.FromBig(misc.CalcBaseFee(pool.chainconfig, header))
-					pool.priced.SetBaseFee(pendingBaseFee)
-					dBaseFee = time.Since(tF)
-				}
-			}
-		}
+		tF := time.Now()
+		pool.setNextBaseFee(reset.newBlock)
+		dBaseFee = time.Since(tF)
 		tN := time.Now()
 		nonces := make(map[types.Address]uint64, len(pool.pending))
 		for addr, list := range pool.pending {

@@ -40,7 +40,8 @@ type TxPoolConfig struct {
 
 	// AccountSlots is the number of executable transactions kept per account.
 	AccountSlots uint64 `json:"account_slots" yaml:"account_slots"`
-	// GlobalSlots is the total number of executable transactions kept.
+	// GlobalSlots is the total number of executable transactions kept. On
+	// Profile 1 chains it and AccountSlots count slots of 32 KiB instead.
 	GlobalSlots uint64 `json:"global_slots" yaml:"global_slots"`
 	// AccountQueue is the number of non-executable transactions kept per
 	// account.
@@ -48,6 +49,11 @@ type TxPoolConfig struct {
 	// GlobalQueue is the total number of non-executable transactions kept.
 	// On Profile 1 chains both queue limits count slots of 32 KiB instead.
 	GlobalQueue uint64 `json:"global_queue" yaml:"global_queue"`
+	// PendingBytes and QueueBytes bound the encoded size of all executable and
+	// of all non-executable transactions. A sender's share of QueueBytes is a
+	// sixteenth. The encoding has no blob sidecars. Zero is no limit.
+	PendingBytes uint64 `json:"pending_bytes" yaml:"pending_bytes"`
+	QueueBytes   uint64 `json:"queue_bytes" yaml:"queue_bytes"`
 
 	// Lifetime is how long a queued transaction's account may stay silent
 	// before its queued transactions are dropped.
@@ -88,16 +94,18 @@ func DefaultTxPoolConfig() TxPoolConfig {
 	}
 }
 
-// ClearLimits marks the four transaction limits as not given (zero), so that
+// ClearLimits marks the transaction limits as not given (zero), so that
 // FillLimits can tell a default from a value the operator chose.
 func (c *TxPoolConfig) ClearLimits() {
 	c.AccountSlots, c.GlobalSlots, c.AccountQueue, c.GlobalQueue = 0, 0, 0, 0
+	c.PendingBytes, c.QueueBytes = 0, 0
 }
 
 // FillLimits gives the limits that nobody set their defaults. Profile 1 chains
 // hold more: a sender may have 1,024 transactions wait for a nonce gap, and the
-// pool holds 8,192 of either kind. There the two queue limits count slots of
-// 32 KiB, one for a small transaction. Zero always means the default.
+// pool holds 8,192 of either kind. There all limits
+// but the two in bytes count slots of 32 KiB, one for a small transaction. Zero
+// always means the default.
 func (c *TxPoolConfig) FillLimits(profile1 bool) {
 	d := DefaultTxPoolConfig()
 	if profile1 {
@@ -109,6 +117,7 @@ func (c *TxPoolConfig) FillLimits(profile1 bool) {
 	}{
 		{&c.AccountSlots, d.AccountSlots}, {&c.GlobalSlots, d.GlobalSlots},
 		{&c.AccountQueue, d.AccountQueue}, {&c.GlobalQueue, d.GlobalQueue},
+		{&c.PendingBytes, d.PendingBytes}, {&c.QueueBytes, d.QueueBytes},
 	} {
 		if *l.v == 0 {
 			*l.v = l.def

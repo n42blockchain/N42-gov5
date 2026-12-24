@@ -28,10 +28,15 @@ func queueAddr(i int) (a types.Address) {
 	return a
 }
 
+// senderR is a signature value of the sender's own: a hash doesn't cover the sender.
+func senderR(from types.Address) *uint256.Int {
+	return uint256.NewInt(uint64(binary.BigEndian.Uint32(from[:])))
+}
+
 func sizedTx(from types.Address, nonce, price uint64, data int) *transaction.Transaction {
 	to := types.Address{9}
 	return transaction.NewTx(&transaction.LegacyTx{Nonce: nonce, GasPrice: uint256.NewInt(price), Gas: 21000,
-		From: &from, To: &to, Value: uint256.NewInt(1), Data: make([]byte, data), V: uint256.NewInt(27), R: uint256.NewInt(1), S: uint256.NewInt(1)})
+		From: &from, To: &to, Value: uint256.NewInt(1), Data: make([]byte, data), V: uint256.NewInt(27), R: senderR(from), S: uint256.NewInt(1)})
 }
 
 // limitsPool is a Profile 1 pool that takes transactions of senders 0 to n - 1.
@@ -74,7 +79,7 @@ func queuedSlots(pool *TxsPool) (n uint64) {
 // Senders with a nonce gap cannot take the room of executable transactions,
 // however large theirs are: each keeps its share, all together half the pool.
 func TestGappedSendersDoNotTakeThePool(t *testing.T) {
-	const honest, gapped = 200, 12
+	const honest, gapped = 200, 20
 	for _, data := range []int{0, 40_000, txMaxSize - 512} {
 		pool, add := limitsPool(t, honest+gapped)
 		for i := range honest {
@@ -97,8 +102,14 @@ func TestGappedSendersDoNotTakeThePool(t *testing.T) {
 				t.Fatalf("data %d: %d slots wait, limit %d", data, s, pool.config.GlobalQueue)
 			}
 		}
-		if s := queuedSlots(pool); s < pool.config.GlobalQueue-uint64(txMaxSize/txSlotSize) {
-			t.Fatalf("data %d: %d slots wait, the limit was not reached", data, s)
+		bytes := uint64(0)
+		for _, l := range pool.queue {
+			bytes += l.txs.bytes
+		}
+		// Large ones reach the limit in bytes, small ones that in slots.
+		if s := queuedSlots(pool); s < pool.config.GlobalQueue-uint64(txMaxSize/txSlotSize) &&
+			bytes < pool.config.QueueBytes-2*txMaxSize {
+			t.Fatalf("data %d: %d slots and %d bytes wait, no limit was reached", data, s, bytes)
 		}
 		for i := range honest {
 			if l := pool.pending[queueAddr(i)]; l == nil || l.Len() != 5 {

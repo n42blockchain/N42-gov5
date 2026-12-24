@@ -126,6 +126,8 @@ type TxsPoolConfig struct {
 	GlobalSlots  uint64
 	AccountQueue uint64
 	GlobalQueue  uint64
+	PendingBytes uint64 // 0: no limit
+	QueueBytes   uint64 // 0: no limit
 
 	Lifetime time.Duration
 
@@ -176,6 +178,8 @@ func FromConf(c conf.TxPoolConfig) TxsPoolConfig {
 		GlobalSlots:    c.GlobalSlots,
 		AccountQueue:   c.AccountQueue,
 		GlobalQueue:    c.GlobalQueue,
+		PendingBytes:   c.PendingBytes,
+		QueueBytes:     c.QueueBytes,
 		Lifetime:       c.Lifetime,
 		DynamicSizing:  c.DynamicSizing,
 		MinGlobalSlots: c.MinGlobalSlots,
@@ -202,6 +206,8 @@ func applyTxPoolEnvOverrides(c TxsPoolConfig) TxsPoolConfig {
 	set(&c.GlobalQueue, "N42_TXPOOL_GLOBAL_QUEUE")
 	set(&c.AccountSlots, "N42_TXPOOL_ACCOUNT_SLOTS")
 	set(&c.AccountQueue, "N42_TXPOOL_ACCOUNT_QUEUE")
+	set(&c.PendingBytes, "N42_TXPOOL_PENDING_BYTES")
+	set(&c.QueueBytes, "N42_TXPOOL_QUEUE_BYTES")
 	// N42_TXPOOL_NOLOCALS=1: treat RPC-submitted transactions as remote --
 	// no locals set, no journal, and no RemoteToLocals sweep of the whole
 	// pool every time a sender is seen for the first time. Round 35z3's
