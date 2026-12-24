@@ -433,7 +433,9 @@ func TestStartPutsTheRecordRight(t *testing.T) {
 					// As a stop right after the file leaves it.
 					_, db, _ := c.OpenDir(t, m.datadir)
 					if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-						rawdb.WriteHeader(tx, c.s3.Header().(*block.Header))
+						if !file { // with the file its links are enough
+							rawdb.WriteHeader(tx, c.s3.Header().(*block.Header))
+						}
 						rec, err := hotstuff.LoadConsensusState(tx)
 						if err != nil {
 							return err
@@ -483,6 +485,41 @@ func TestStartPutsTheRecordRight(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The member stopped between the halt file and the record, the file was taken away before
+// any start, and nobody serves the other chain's block: nothing here shows that it is on
+// another chain. The member asks for the header, votes for no block of either chain, moves
+// nothing, and halts when the header comes.
+func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
+	chain := newOCChain(t)
+	for _, voteStore := range []bool{false, true} {
+		for name, b := range map[string]*block.Block{"on the own chain": chain.Next, "on the other chain": chain.s4} {
+			c := chain.withVoteStore(voteStore)
+			t.Run(fmt.Sprintf("a proposal %s, own vote store %v", name, voteStore), func(t *testing.T) {
+				t.Parallel()
+				other := c.s3.Hash()
+				m := c.ocStart(t, ocStates[0], ocTop, other)
+				before := m.carried()
+				m.decide(ocTop+1, other)
+				for range 3 {
+					waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(other) > 1 })
+					m.deliver(hotstuff.MsgProposal, c.ProposeBlock(ocTop+2, b))
+					time.Sleep(3 * time.Second)
+					m.noVote("without the header")
+					if got := m.carried(); got.committedHash != before.committedHash || got.rows != before.rows || got.latest != before.latest || m.svc.SafetyHalted() {
+						t.Fatalf("halted %v, moved %+v, before %+v", m.svc.SafetyHalted(), got, before)
+					}
+					m.stop()
+					m = c.start(t, m.datadir, m.dir, other)
+				}
+				m.peer.hold(other, false)
+				waitUntil(t, "the halt", m.halted)
+				m.noVote("halted")
+				m.wantOwn("halted", false)
+			})
 		}
 	}
 }

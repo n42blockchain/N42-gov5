@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,6 +255,11 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 					}
 				}
 
+				if text := m.haltFile(); !strings.Contains(text, "block of the other chain: "+k.Hex()+"\n") ||
+					!strings.Contains(text, "block "+k.Hex()+" parent "+m.k.ParentHash.Hex()+"\n") || !strings.Contains(text, "carried out here, committed head: ") {
+					t.Fatalf("the file names neither the block nor its link: %s", text)
+				}
+
 				// What a stop before the records were put right leaves, with a vote in each
 				// store that the other one does not have.
 				put := func(tx kv.RwTx, left bool, vote, commitVote ViewNumber) error {
@@ -270,7 +276,9 @@ func TestBothRecordsAreCleaned(t *testing.T) {
 					return writeConsensusState(tx, st)
 				}
 				m.update(func(tx kv.RwTx) error {
-					rawdb.WriteHeader(tx, m.k)
+					if !file { // with the file its links are enough
+						rawdb.WriteHeader(tx, m.k)
+					}
 					return put(tx, crash != "vote store left", 40, 31)
 				})
 				votes(func(tx kv.RwTx) error { return put(tx, crash != "chaindata left", 30, 41) })

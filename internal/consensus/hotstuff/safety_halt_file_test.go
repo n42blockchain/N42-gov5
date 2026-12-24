@@ -71,7 +71,7 @@ func TestSafetyHaltSurvivesRestart(t *testing.T) {
 func TestSafetyHaltFileKeepsTheFirstEvidence(t *testing.T) {
 	dir := t.TempDir()
 	for _, e := range []string{"first", "second"} {
-		if err := writeSafetyHaltFile(dir, e); err != nil {
+		if err := writeSafetyHaltFile(dir, e, ""); err != nil {
 			t.Fatal(err)
 		}
 	}

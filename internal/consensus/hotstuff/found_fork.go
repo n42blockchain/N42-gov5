@@ -225,10 +225,16 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 	return func(evidence string) {
 		if !s.safetyHalted.CompareAndSwap(false, true) {
+			s.cleanRecordSoon()
 			return // halted before: the first evidence stays
 		}
 		metricSafetyHalted.Set(1)
-		s.recordSafetyHaltIn(dataDir, evidence)
+		links := ""
+		if ce := s.consensusEngine(); ce != nil {
+			evidence += "\n" + ce.moved()
+			links = ce.haltLinks()
+		}
+		s.recordSafetyHaltIn(dataDir, evidence, links)
 		s.cleanRecordSoon() // the engine has let go of the other chain by then
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+
 			"also after a restart. Operator action required: decide which chain is correct, then move the file out of the datadir and restart.",

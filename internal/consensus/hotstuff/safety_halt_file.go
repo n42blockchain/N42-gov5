@@ -21,6 +21,9 @@ import (
 // SafetyHaltFileName is the halt file's name in the node's datadir.
 const SafetyHaltFileName = "hotstuff-safety-halt"
 
+// maxHaltFileLogged bounds what a start logs of the file: it can have many links.
+const maxHaltFileLogged = 4096
+
 var errNoHaltDataDir = errors.New("no datadir configured for the safety halt file")
 
 // haltFileRetry is the pause between attempts to write the halt file.
@@ -35,8 +38,8 @@ func SafetyHaltFilePath(dataDir string) string {
 // file is synced, then the directory entry. An existing file is kept, the
 // first conflict is the evidence; its mere presence is the halt. It is
 // synced again all the same, since the write that made it may have failed
-// half way.
-func writeSafetyHaltFile(dataDir, evidence string) error {
+// half way. links are the lines for the next start (halt_links.go).
+func writeSafetyHaltFile(dataDir, evidence, links string) error {
 	if dataDir == "" {
 		return errNoHaltDataDir
 	}
@@ -57,8 +60,8 @@ func writeSafetyHaltFile(dataDir, evidence string) error {
 		"and it answers no view report request, so a member that lost its record gets no vote floor from it.\n"+
 		"Decide which chain is correct before moving the file out of the datadir. The consensus record of this node\n"+
 		"may hold the conflicting QC as its lock or its last commit: examine it, and rebuild the node if it was on\n"+
-		"the wrong side.\n",
-		time.Now().UTC().Format(time.RFC3339), evidence)
+		"the wrong side.\n%s",
+		time.Now().UTC().Format(time.RFC3339), evidence, links)
 	if err := errors.Join(werr, f.Sync(), f.Close()); err != nil {
 		return err
 	}
@@ -74,17 +77,23 @@ func syncHaltDir(dataDir string) error {
 }
 
 // haltRecord is a halt still to be written.
-type haltRecord struct{ dataDir, evidence string }
+type haltRecord struct{ dataDir, evidence, links string }
 
 // recordSafetyHalt writes the halt file. A failed write is tried again until
 // it succeeds, for the last time when the service stops: until then only this
 // process knows that the node must stay halted.
 func (s *Service) recordSafetyHalt(evidence string) {
-	s.recordSafetyHaltIn(s.engine.DataDir(), evidence)
+	links := ""
+	if ce := s.consensusEngine(); ce != nil {
+		ce.mu.Lock()
+		links = ce.haltLinks()
+		ce.mu.Unlock()
+	}
+	s.recordSafetyHaltIn(s.engine.DataDir(), evidence, links)
 }
 
-func (s *Service) recordSafetyHaltIn(dataDir, evidence string) {
-	err := writeSafetyHaltFile(dataDir, evidence)
+func (s *Service) recordSafetyHaltIn(dataDir, evidence, links string) {
+	err := writeSafetyHaltFile(dataDir, evidence, links)
 	if err == nil {
 		return
 	}
@@ -93,7 +102,7 @@ func (s *Service) recordSafetyHaltIn(dataDir, evidence string) {
 	if errors.Is(err, errNoHaltDataDir) {
 		return
 	}
-	s.haltUnwritten.Store(&haltRecord{dataDir, evidence})
+	s.haltUnwritten.Store(&haltRecord{dataDir, evidence, links})
 	every := haltFileRetry
 	go func() {
 		for {
@@ -116,7 +125,7 @@ func (s *Service) writeHaltAgain() bool {
 	if r == nil {
 		return true
 	}
-	if err := writeSafetyHaltFile(r.dataDir, r.evidence); err != nil {
+	if err := writeSafetyHaltFile(r.dataDir, r.evidence, r.links); err != nil {
 		log.Error("hotstuff: safety halt still NOT recorded on disk", "err", err)
 		return false
 	}
@@ -139,7 +148,10 @@ func (s *Service) restoreSafetyHalt(dataDir string) {
 	body, rerr := os.ReadFile(path)
 	s.safetyHalted.Store(true)
 	metricSafetyHalted.Set(1)
+	if ce := s.consensusEngine(); ce != nil {
+		ce.takeHaltLinks(string(body))
+	}
 	log.Error("hotstuff: STARTING HALTED -- an earlier run met a conflicting commit. This node neither votes nor "+
 		"produces, and it answers no view report request. Operator action required: decide which chain is correct, then move the file out of the datadir and restart.",
-		"file", path, "err", errors.Join(err, rerr), "evidence", string(body))
+		"file", path, "err", errors.Join(err, rerr), "evidence", string(body[:min(len(body), maxHaltFileLogged)]))
 }

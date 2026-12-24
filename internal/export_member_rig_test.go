@@ -156,10 +156,15 @@ func (m *MemberChain) PrepareQC(view uint64, h types.Hash) hotstuff.QuorumCertif
 // Propose is the proposal of Next in its view n+2, on a certificate of its parent of the
 // view before.
 func (m *MemberChain) Propose() *hotstuff.Proposal {
-	view, h := uint64(len(m.Blocks))+2, m.Next.Hash()
-	leader := view % 4
+	return m.ProposeBlock(uint64(len(m.Blocks))+2, m.Next)
+}
+
+// ProposeBlock is the proposal of b in view, on a certificate of its parent of the view
+// before.
+func (m *MemberChain) ProposeBlock(view uint64, b *block.Block) *hotstuff.Proposal {
+	h, leader := b.Hash(), view%4
 	return &hotstuff.Proposal{View: view, BlockHash: h, Proposer: hotstuff.ValidatorIndex(leader),
-		JustifyQC: m.PrepareQC(view-1, m.Next.ParentHash()),
+		JustifyQC: m.PrepareQC(view-1, b.ParentHash()),
 		Signature: m.b.sks[leader].Sign(hotstuff.H2V4ProposalSigningMessage(m.Identity, view, h, types.Hash{})).Marshal()}
 }
 
