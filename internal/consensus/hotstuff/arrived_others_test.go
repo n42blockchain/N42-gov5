@@ -248,11 +248,11 @@ func TestListKeepsNothingJudged(t *testing.T) {
 	for _, data := range [][]byte{{1}, w, w} {
 		r.n.s.arrived.add(arrival{from: "x", data: data})
 	}
-	for range 2 { // the second copy goes with the second mark
+	for _, want := range []int{1, 0} { // the second copy goes with the second mark
 		r.n.s.takeInArrived(context.Background(), r.e, r.n.s.arrivedByNow())
-	}
-	if n := len(r.n.s.arrived.listed()); n != 0 {
-		t.Errorf("%d still listed", n)
+		if n := len(r.n.s.arrived.listed()); n != want {
+			t.Errorf("%d still listed, want %d", n, want)
+		}
 	}
 }
 

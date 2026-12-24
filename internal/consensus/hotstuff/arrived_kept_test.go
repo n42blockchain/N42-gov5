@@ -252,6 +252,9 @@ func TestRequestTeachesNoAddress(t *testing.T) {
 			if out := r.n.s.arrived.listed(); len(out) != 1 || out[0].via != viaRequest {
 				t.Fatalf("listed %+v", out)
 			}
+			if out := r.n.s.far.due(time.Now().Add(time.Hour)); len(out) != 1 || out[0].via != viaRequest {
+				t.Fatalf("from the slot: %+v", out)
+			}
 		},
 		"far slot, its turn has come": func(r *arrivedRig) {
 			first := r.timeout(repeatView + 499)
