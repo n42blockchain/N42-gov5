@@ -9,12 +9,19 @@
 // signature and does not. The write is tried again on a timer, so that no event is needed.
 // A restart starts from the record on disk, which has the former lock, and nothing was
 // signed that this lock was needed for.
+//
+// A commit learned since the last record is another matter: it stops nothing, but it is on
+// disk before the next signature of any kind leaves. Votes, proposals and first Timeouts
+// write a record of their own before. For the others, as a view report, the answer to a late
+// Timeout, a repeated Timeout or a NewView, signLocked writes one. If that fails nothing is
+// signed, and the next signature tries again.
 
 package hotstuff
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/n42blockchain/N42/log"
@@ -28,11 +35,15 @@ var (
 
 var errLockUnwritten = errors.New("hotstuff: nothing is signed, the lock of the own commit vote is not on disk")
 
+var errCommitUnwritten = errors.New("hotstuff: nothing is signed, a commit learned is not on disk")
+
 // unwrittenLock is guarded by the engine mutex.
 type unwrittenLock struct {
 	qc    *QuorumCertificate // nil: none
 	armed bool
 	said  time.Time
+	// commit: a verified commit was learned since the last record.
+	commit bool
 }
 
 // writeRecord writes st to the vote journal. Every record of the engine goes through it.
@@ -41,10 +52,24 @@ func (e *ConsensusEngine) writeRecord(st *ConsensusState) error {
 	if err := e.voteJournal.JournalVote(st); err != nil {
 		return err
 	}
+	e.unwritten.commit = false
 	u, lock := e.unwritten.qc, &st.LockedQC
 	if u != nil && (lock.View > u.View || lock.View == u.View && lock.BlockHash == u.BlockHash) {
 		e.unwritten.qc = nil
 		log.Warn("hotstuff: the lock of the own commit vote is written, signing again", "lockView", lock.View, "blockHash", lock.BlockHash)
+	}
+	return nil
+}
+
+// writeLearned writes the present record if a commit was learned since the last one. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) writeLearned() error {
+	if !e.unwritten.commit || !e.profile1() || e.voteJournal == nil || !e.isMember() {
+		return nil
+	}
+	if err := e.writeRecord(e.snapshotState()); err != nil {
+		log.Error("hotstuff: not signing, a commit learned could not be written first", "err", err)
+		return fmt.Errorf("%w: %w", errCommitUnwritten, err)
 	}
 	return nil
 }

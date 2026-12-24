@@ -110,6 +110,7 @@ func (e *ConsensusEngine) keepCommit(qc *QuorumCertificate) {
 	if !e.profile1() || e.ch.chain == nil || e.checkCommitQCLocked(qc) != nil {
 		return
 	}
+	e.unwritten.commit = true
 	var certs []QuorumCertificate
 	if old := e.kept.Load(); old != nil {
 		certs = slices.Clone(*old) // a writer can have the old one

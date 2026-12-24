@@ -195,3 +195,57 @@ func TestRestartWithoutTheUnwrittenLock(t *testing.T) {
 	}
 	t.Fatal("no Timeout")
 }
+
+// A commit learned since the last record is written before the next signature of any kind, once.
+// While the write fails nothing is signed.
+func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
+	r, j := newWaitingRig(t), &ulJournal{}
+	e := r.a.e
+	e.SetVoteJournal(j)
+	if _, err := e.signLockedForTest(); err != nil || len(j.records) != 0 {
+		t.Fatalf("no commit: %v, %d records", err, len(j.records))
+	}
+	k := r.a.commitQC(4990)
+	e.noteHeaderCommit(&k)
+	j.fail = true
+	for range 2 {
+		if _, err := e.signLockedForTest(); !errors.Is(err, errCommitUnwritten) {
+			t.Fatalf("the write fails: %v", err)
+		}
+	}
+	j.fail = false
+	for range 2 {
+		if _, err := e.signLockedForTest(); err != nil || len(j.records) != 1 {
+			t.Fatalf("%v, %d records", err, len(j.records))
+		}
+	}
+	if u := j.records[0].UndecidedCommit; u == nil || u.BlockHash != k.BlockHash {
+		t.Fatalf("the record has the undecided commit %+v", u)
+	}
+}
+
+// The Timeout of the view is on disk, a commit is learned from a header, a view report is
+// signed and the process is killed. The start knows the commit.
+func TestCommitLearnedBeforeAViewReportOutlivesAKill(t *testing.T) {
+	m := newFFMember(t, false, 19)
+	m.record(28, m.commits[4])
+	m.start()
+	defer func() { m.stop(false) }()
+	if err := timeoutNow(m.e); err != nil {
+		t.Fatal(err)
+	}
+	m.wait("the Timeout", func() bool { return m.net.has(MsgTimeout) })
+	k, qc := m.chain[5].Hash(), m.commits[5] // of view 27
+	m.e.noteHeaderCommit(&qc)
+	if _, err := m.e.BuildViewReport(types.Hash{1}); err != nil {
+		t.Fatal(err)
+	}
+	m.stop(true)
+	m.start()
+	m.e.mu.Lock()
+	held := m.e.heldCommit(k)
+	m.e.mu.Unlock()
+	if v := m.verdicts(ffHeader(t, 5, m.chain[4].Hash(), 62, nil).Hash()); !held || v != ([3]headVerdict{headWait, headWait, headWait}) {
+		t.Fatalf("the commit is held %v, verdicts %v", held, v)
+	}
+}
