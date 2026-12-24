@@ -80,9 +80,18 @@ func TestOnlyGenesisCommitted(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			got, err := NewDBCommittedChain(context.Background(), db).OnlyGenesisCommitted()
+			chain := NewDBCommittedChain(context.Background(), db)
+			got, err := chain.OnlyGenesisCommitted()
 			if got != tc.want || (err != nil) != tc.unknown {
 				t.Fatalf("%v, err %v; want %v, an error %v", got, err, tc.want, tc.unknown)
+			}
+			// The start rule of a member with a whole record says the same.
+			e, _ := newP1Engine(t, newTestSetup(t, 4), 0)
+			e.SetCommittedChain(chain)
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if got, err := e.genesisIsLastCommit(); got != tc.want || (err != nil) != tc.unknown {
+				t.Fatalf("the member: %v, err %v; want %v, an error %v", got, err, tc.want, tc.unknown)
 			}
 		})
 	}
