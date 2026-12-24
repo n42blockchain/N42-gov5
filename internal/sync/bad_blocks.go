@@ -76,10 +76,13 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 	return blocks, n, err
 }
 
-// noteCertifiedRange tells the consensus service that every block of an anchored range is at
-// or below a certified one.
+// noteCertifiedRange tells the consensus service, or the source of the block names on a node
+// without one, that every block of an anchored range is at or below a certified one.
 func (s *Service) noteCertifiedRange(blocks []block.IBlock, anchored bool) {
 	to, ok := s.cfg.blockImportNotifier.(CertifiedRangeTaker)
+	if !ok {
+		to, ok = s.cfg.blockNamer.(CertifiedRangeTaker)
+	}
 	if !ok || !anchored || len(blocks) == 0 {
 		return
 	}

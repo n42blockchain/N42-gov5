@@ -85,20 +85,21 @@ func (p *pulledBlocks) String() string {
 	if len(p.last) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("\nlet through for execution one after the other: number %d to %d, last block %s; they may not belong to the chain of this member",
+	return fmt.Sprintf("\nlet through for execution one after the other: number %d to %d, last block %s; they may not belong to the own chain",
 		p.from, p.to, p.highest().Hex())
 }
 
+// linkOf gives the height and the parent of a block whose header is known.
+type linkOf func(h types.Hash) (num uint64, parent types.Hash, ok bool)
+
 // commitAt is the block at height n of the chain of the commit c, which is at height num.
-// Caller must hold e.mu.
-func (e *ConsensusEngine) commitAt(c types.Hash, num, n uint64) (types.Hash, bool) {
-	p := &e.ch.pulled
+func (p *pulledBlocks) commitAt(link linkOf, c types.Hash, num, n uint64) (types.Hash, bool) {
 	if p.commit != c {
 		p.commit, p.chain, p.next, p.nextAt = c, make(map[uint64]types.Hash), c, num
 	}
 	for steps := 0; p.nextAt >= n && steps <= chMaxWalk; steps++ {
 		p.chain[p.nextAt] = p.next // its child names it, its own header need not be here
-		got, parent, ok := e.headerOrLink(p.next)
+		got, parent, ok := link(p.next)
 		if !ok || got != p.nextAt || got == 0 {
 			break
 		}
@@ -109,23 +110,68 @@ func (e *ConsensusEngine) commitAt(c types.Hash, num, n uint64) (types.Hash, boo
 }
 
 // pulledAt is the block at height n on the chain of parent, whose child is at height num.
-// Caller must hold e.mu.
-func (e *ConsensusEngine) pulledAt(parent types.Hash, num, n uint64) (types.Hash, bool) {
+func (p *pulledBlocks) pulledAt(link linkOf, parent types.Hash, num, n uint64) (types.Hash, bool) {
 	h, at := parent, num-1
-	if p := &e.ch.pulled; len(p.last) > 0 && p.highest() == parent {
+	if len(p.last) > 0 && p.highest() == parent {
 		if got, ok := p.at(n); ok {
 			return got, true
 		}
 		h, at = p.last[0], p.to+1-uint64(len(p.last))
 	}
 	for steps := 0; at > n && steps <= chMaxWalk; steps++ {
-		_, up, ok := e.headerOrLink(h)
+		_, up, ok := link(h)
 		if !ok {
 			return types.Hash{}, false
 		}
 		h, at = up, at-1
 	}
 	return h, at == n
+}
+
+// compare compares the block h at height num with the commit c at height cNum, at the lower
+// of the two heights. On a difference the blocks there are want and got; got is zero if a
+// header is missing between.
+func (p *pulledBlocks) compare(link linkOf, c types.Hash, cNum uint64, h, parent types.Hash, num uint64) (at uint64, want, got types.Hash, err error) {
+	at = min(num, cNum)
+	want, shown := p.commitAt(link, c, cNum, at)
+	got, ok := h, true
+	if num > cNum {
+		got, ok = p.pulledAt(link, parent, num, at)
+	}
+	switch {
+	case !ok:
+		return at, want, types.Hash{}, fmt.Errorf("%w: the header at %d below the block %d is missing", consensus.ErrBesideCommit, at, num)
+	case shown && got != want:
+		return at, want, got, fmt.Errorf("%w: commit %s at %d, block %s at %d", consensus.ErrBesideCommit, c.Hex(), cNum, got.Hex(), at)
+	}
+	return at, want, got, nil
+}
+
+// noteCertified takes the blocks of a range whose last one is at or below a certified one.
+func (p *pulledBlocks) noteCertified(hashes []types.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+	p.certified, p.top = make(map[types.Hash]struct{}, len(hashes)), hashes[len(hashes)-1]
+	for _, h := range hashes {
+		p.certified[h] = struct{}{}
+	}
+}
+
+// certifiedTop is the last block of the certified range that h is in, else zero.
+func (p *pulledBlocks) certifiedTop(h types.Hash) (top types.Hash) {
+	if _, ok := p.certified[h]; ok {
+		top = p.top
+	}
+	return top
+}
+
+// sayOnce reports whether the difference is another one than the last one said.
+func (p *pulledBlocks) sayOnce(commit, got types.Hash) bool {
+	pair := [2]types.Hash{commit, got}
+	fresh := p.said != pair
+	p.said = pair
+	return fresh
 }
 
 // takePulled reports, with a nil error, that the block may be executed.
@@ -143,10 +189,6 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 	if err != nil {
 		return err
 	}
-	var top types.Hash // at or below a block that a verified CommitQC names
-	if _, ok := e.ch.pulled.certified[h]; ok {
-		top = e.ch.pulled.top
-	}
 	var known waitingCommit
 	for _, c := range e.openCommits(types.Hash{}, marker) {
 		if n, _, ok := e.headerOrLink(c.hash); ok && n > max(markerNum, known.num) {
@@ -155,18 +197,12 @@ func (e *ConsensusEngine) takePulled(hdr *block.Header) error {
 		}
 	}
 	if known.num != 0 {
-		at := min(num, known.num)
-		want, shown := e.commitAt(known.hash, known.num, at)
-		got, ok := h, true
-		if num > known.num {
-			got, ok = e.pulledAt(hdr.ParentHash, num, at)
-		}
-		switch {
-		case !ok:
-			return fmt.Errorf("%w: the header at %d below the block %d is missing", consensus.ErrBesideCommit, at, num)
-		case shown && got != want:
-			e.pulledBeside(known, at, got, top)
-			return fmt.Errorf("%w: commit %s at %d, block %s at %d", consensus.ErrBesideCommit, known.hash.Hex(), known.num, got.Hex(), at)
+		at, _, got, err := e.ch.pulled.compare(e.headerOrLink, known.hash, known.num, h, hdr.ParentHash, num)
+		if err != nil {
+			if got != (types.Hash{}) {
+				e.pulledBeside(known, at, got, e.ch.pulled.certifiedTop(h))
+			}
+			return err
 		}
 	}
 	e.ch.pulled.add(h, hdr.ParentHash, num)
@@ -180,9 +216,8 @@ func (e *ConsensusEngine) pulledBeside(c waitingCommit, at uint64, got, top type
 	if e.ch.forked != (types.Hash{}) {
 		return
 	}
-	if p := &e.ch.pulled; top == (types.Hash{}) {
-		if pair := [2]types.Hash{c.hash, got}; p.said != pair {
-			p.said = pair
+	if top == (types.Hash{}) {
+		if e.ch.pulled.sayOnce(c.hash, got) {
 			log.Warn("hotstuff: a block's chain is beside a known commit, it is not executed",
 				"committedBlock", c.hash, "committedNumber", c.num, "number", at, "block", got)
 		}
@@ -203,13 +238,9 @@ func (s *Service) NoteCertifiedRange(hashes []types.Hash) {
 	if ce == nil || len(hashes) == 0 || !ce.isProfile1() {
 		return
 	}
-	certified := make(map[types.Hash]struct{}, len(hashes))
-	for _, h := range hashes {
-		certified[h] = struct{}{}
-	}
 	ce.mu.Lock()
 	defer ce.mu.Unlock()
-	ce.ch.pulled.certified, ce.ch.pulled.top = certified, hashes[len(hashes)-1]
+	ce.ch.pulled.noteCertified(hashes)
 }
 
 // MayExecuteBlock is the chain's execute gate: nil lets the block through.

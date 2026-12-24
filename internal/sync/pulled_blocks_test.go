@@ -67,3 +67,27 @@ func TestPulledBlocksAreAskedAbout(t *testing.T) {
 		}
 	}
 }
+
+// namedRange is a source of block names that takes certified ranges, as a node without a
+// consensus service has one.
+type namedRange struct {
+	BlockNamer
+	told []types.Hash
+}
+
+func (n *namedRange) NoteCertifiedRange(hashes []types.Hash) { n.told = hashes }
+
+// Without a consensus service the source of the block names is told, and only of a range
+// that is anchored.
+func TestCertifiedRangeIsToldToAFollower(t *testing.T) {
+	n, blocks := &namedRange{}, pipeTestBlocks(3)
+	s := &Service{cfg: &config{blockNamer: n}}
+	s.noteCertifiedRange(blocks, false)
+	if n.told != nil {
+		t.Fatal("told of a range without an anchor")
+	}
+	s.noteCertifiedRange(blocks, true)
+	if len(n.told) != 3 || n.told[2] != blocks[2].Hash() {
+		t.Fatalf("told of %x", n.told)
+	}
+}

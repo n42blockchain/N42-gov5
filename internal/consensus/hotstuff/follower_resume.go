@@ -157,6 +157,9 @@ func (f *DecideFollower) resume(ctx context.Context, ask bool) bool {
 		}
 		return false
 	}
+	if f.certifiedSplit() != nil {
+		return false
+	}
 	f.runMu.Lock()
 	defer f.runMu.Unlock()
 	return f.commitRun(ctx, d.DB(), r, at) == nil
@@ -207,11 +210,15 @@ func resumeStepFor(run uint64) uint64 {
 // commitFar commits the certified block hash if it is executed and more than the
 // window above the last commit, else it does nothing. One run goes at a time, and
 // after a failed one the next waits; the error is errRunWaits then. A block that is
-// not executed is only compared with the committed chain.
+// not executed is only compared with the committed chain. Every commit comes by here, and
+// once certificates name two chains none is made.
 func (f *DecideFollower) commitFar(hash types.Hash) error {
 	d, ok := f.chain.(followerChainDB)
 	if !ok || d.DB() == nil {
 		return nil
+	}
+	if err := f.certifiedSplit(); err != nil {
+		return err
 	}
 	if !f.runMu.TryLock() {
 		return errRunWaits

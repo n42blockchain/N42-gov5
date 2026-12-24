@@ -44,6 +44,8 @@ type DecideFollower struct {
 	named   *namedBlocks
 	high    atomic.Uint64
 	applied chan types.Hash
+	// gate compares blocks before they are executed (follower_gate.go).
+	gate followerGate
 	// checked holds the verdicts on the certificates of headers.
 	checked syncQCCache
 	// bodyHere, when set, reports whether a block is here and about to run.
@@ -178,6 +180,7 @@ func NewDecideFollower(h *HotStuff, chain DecideFollowerChain, p2p DecideFollowe
 		ctx:     ctx, cancel: cancel,
 	}
 	f.noteRecorded()
+	f.noteExecuted()
 	return f, nil
 }
 
@@ -350,9 +353,16 @@ func (f *DecideFollower) commit(view ViewNumber, hash types.Hash, qc *QuorumCert
 
 // logConflict reports a refused commit. The first line about a block matters;
 // the retries repeat it rarely. There is no halt file as for a validator: a
-// follower signs nothing, and its commits stay refused.
+// follower signs nothing, and its commits stay refused. Two certified chains are one
+// matter, whatever block comes next.
 func (f *DecideFollower) logConflict(ce *consensus.ConflictingCommitError, hash types.Hash, ctx ...interface{}) {
-	if !f.rare.Due(hash) {
+	f.gate.mu.Lock()
+	about := hash
+	if ce == f.gate.split {
+		about = ce.Target
+	}
+	f.gate.mu.Unlock()
+	if !f.rare.Due(about) {
 		return
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT on a follower -- verified CommitQC names a block that does not extend the committed chain; canonical rows were NOT rewritten",

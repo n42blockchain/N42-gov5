@@ -1997,6 +1997,7 @@ func (n *Node) startHotStuffDecideFollower() error {
 	if err != nil {
 		return err
 	}
+	realBC.SetExecuteGate(f.MayExecuteBlock)
 	if n.sync != nil {
 		// A follower that is behind (restart, or a join from a snapshot)
 		// range-syncs up to the blocks its verified Decides name.
