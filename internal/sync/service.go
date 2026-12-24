@@ -179,7 +179,7 @@ type Service struct {
 	// it reports whether a pass ran.
 	catchUpRunner func(target uint64) bool
 
-	// p1Verdicts: final deferred-check verdicts on a profile-1 chain
+	// p1Verdicts: results of the deferred check on a profile-1 chain
 	// (profile1_vote_check.go).
 	p1Verdicts profile1Verdicts
 

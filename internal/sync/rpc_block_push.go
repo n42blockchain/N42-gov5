@@ -14,6 +14,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/log"
 )
 
@@ -331,7 +332,11 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 		return
 	}
 	if s.profile1Chain() && (err == nil || !retry) {
-		s.p1Verdicts.put(blk.Hash(), err == nil)
+		if errors.Is(err, hotstuff.ErrProfile1TimeFuture) {
+			s.profile1TooEarly(blk)
+		} else {
+			s.p1Verdicts.put(blk.Hash(), err == nil)
+		}
 	}
 	if err == nil {
 		log.Info("deferred check: block passes, vote may proceed before its import", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())

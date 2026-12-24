@@ -4,10 +4,13 @@
 package sync
 
 import (
+	"math"
 	gosync "sync"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/params"
 )
 
@@ -47,6 +50,9 @@ func (s *Service) profile1CheckImported(blk block.IBlock) {
 		}
 		return
 	}
+	if s.p1Verdicts.tooEarly(blk.Hash()) {
+		return // the check would refuse it again
+	}
 	// The verdict is kept for the hash, and this may be a peer's copy.
 	if !s.bodyFits("stored", blk) {
 		return
@@ -54,33 +60,101 @@ func (s *Service) profile1CheckImported(blk block.IBlock) {
 	s.deferredCheck(blk)
 }
 
-// maxProfile1Verdicts bounds the remembered final verdicts of the deferred
-// proposal check.
+// earlyRecheckMargin keeps the timer of a block that came too early from firing
+// just before the wall clock reaches the block's time.
+const earlyRecheckMargin = 20 * time.Millisecond
+
+// profile1TooEarly takes the refusal of a block whose slot lies ahead of this
+// node's clock (B4). It says nothing about the block, so it is no verdict: the
+// block is checked again when it is proposed or delivered once its time has
+// come, and once by itself at that time if that is within one base view timeout.
+func (s *Service) profile1TooEarly(blk block.IBlock) {
+	due := time.Unix(int64(min(blk.Time(), math.MaxInt64/2)), 0).Add(-hotstuff.Profile1ClockSkew * time.Second)
+	if !s.p1Verdicts.putEarly(blk.Hash(), due) {
+		return
+	}
+	wait := due.Sub(s.p1Verdicts.now())
+	base, _ := s.cfg.chain.(interface{ Config() *params.ChainConfig }).Config().HotStuffTimeoutsMs()
+	if wait > time.Duration(base)*time.Millisecond {
+		return
+	}
+	// Only the hash is held: a block that is refused a vote is still imported.
+	// One that is not here by then is checked after its import.
+	hash := blk.Hash()
+	time.AfterFunc(max(wait, 0)+earlyRecheckMargin, func() {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return
+		}
+		if b, _ := s.cfg.chain.GetBlockByHash(hash); b != nil {
+			s.profile1CheckImported(b)
+		}
+	})
+}
+
+// maxProfile1Verdicts bounds the remembered results of the deferred proposal
+// check.
 const maxProfile1Verdicts = 256
 
 // profile1Verdicts remembers the final verdict (passed or refused) of the
 // deferred proposal check per block hash, so an import path does not run it
-// a second time: a refused block stays refused (a timestamp refused by the
-// clock bound must not pass a later re-check once the clock has moved on),
-// and a passed block is not verified twice.
+// a second time: a refused block stays refused, and a passed block is not
+// verified twice. A block that was only too early for this node's clock has no
+// verdict; the time from which it can pass is kept instead.
 type profile1Verdicts struct {
 	mu    gosync.Mutex
-	m     map[types.Hash]bool
+	m     map[types.Hash]profile1Verdict
 	order []types.Hash
+	clock func() time.Time // nil: time.Now
+}
+
+type profile1Verdict struct {
+	passed bool
+	due    time.Time // not zero: no verdict, too early before this time
+}
+
+func (v *profile1Verdicts) now() time.Time {
+	if v.clock != nil {
+		return v.clock()
+	}
+	return time.Now()
 }
 
 func (v *profile1Verdicts) get(h types.Hash) (passed, known bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	passed, known = v.m[h]
-	return passed, known
+	r, known := v.m[h]
+	return r.passed, known && r.due.IsZero()
+}
+
+// tooEarly reports whether the check of the block failed on the clock alone and
+// the clock has not reached its time yet.
+func (v *profile1Verdicts) tooEarly(h types.Hash) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	r := v.m[h]
+	return !r.due.IsZero() && v.now().Before(r.due)
 }
 
 func (v *profile1Verdicts) put(h types.Hash, passed bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.putLocked(h, profile1Verdict{passed: passed})
+}
+
+// putEarly keeps due for a block without a record and reports whether it did.
+func (v *profile1Verdicts) putEarly(h types.Hash, due time.Time) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, ok := v.m[h]; ok {
+		return false
+	}
+	v.putLocked(h, profile1Verdict{due: due})
+	return true
+}
+
+func (v *profile1Verdicts) putLocked(h types.Hash, r profile1Verdict) {
 	if v.m == nil {
-		v.m = make(map[types.Hash]bool)
+		v.m = make(map[types.Hash]profile1Verdict)
 	}
 	if _, ok := v.m[h]; !ok {
 		if len(v.order) >= maxProfile1Verdicts {
@@ -89,5 +163,5 @@ func (v *profile1Verdicts) put(h types.Hash, passed bool) {
 		}
 		v.order = append(v.order, h)
 	}
-	v.m[h] = passed
+	v.m[h] = r
 }

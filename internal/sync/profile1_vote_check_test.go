@@ -22,6 +22,9 @@ type p1TestChain struct {
 func (c *p1TestChain) Config() *params.ChainConfig             { return c.cfg }
 func (c *p1TestChain) HasAppliedBlock(types.Hash, uint64) bool { return true }
 
+// GetBlockByHash is asked by the timer of a block that came too early.
+func (c *p1TestChain) GetBlockByHash(types.Hash) (block.IBlock, error) { return nil, nil }
+
 func newP1CheckService(cfg *params.ChainConfig, results []deferredResult, notifier *recordingNotifier) (*Service, *p1TestChain) {
 	chain := &p1TestChain{deferredTestChain: &deferredTestChain{results: results}, cfg: cfg}
 	return &Service{cfg: &config{chain: chain, blockImportNotifier: notifier}}, chain
@@ -47,13 +50,12 @@ func TestProfile1ImportedBlockIsChecked(t *testing.T) {
 	}
 }
 
-// A block refused by the check stays refused: a later import path does not
-// re-run the check (a timestamp refused by the clock bound must not pass once
-// the clock has moved on).
+// A block refused by the check for what it is stays refused: a later import
+// path does not re-run the check.
 func TestProfile1RefusedBlockStaysRefused(t *testing.T) {
 	notifier := &recordingNotifier{}
 	svc, chain := newP1CheckService(p1Config, []deferredResult{
-		{checked: true, err: errors.New("profile 1: timestamp too far ahead of the local clock")},
+		{checked: true, err: errors.New("deferred execution: block 22 exceeds its gas limit at tx 2")},
 		{checked: true},
 	}, notifier)
 	blk := testBlock(22, types.Hash{0xA2})
