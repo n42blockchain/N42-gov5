@@ -381,29 +381,21 @@ func (m *ocMember) restart(hold ...types.Hash) *ocMember {
 	return m.ch.start(m.t, m.datadir, m.dir, hold...)
 }
 
-// The commit of the last block has no place, as its header is missing, and another commit
-// comes that stands on the committed head: it is carried out, whichever view is higher.
-// The first one is kept and asked for, also after a start. When its header comes and shows
+// The commit of the last block has no place, as its header is missing, and one of an earlier
+// view comes that stands on the committed head: it is carried out. The first one is kept and asked for, also after a start. When its header comes and shows
 // another chain the member halts, and the file says what was carried out here. That is not
 // taken back, and the record names no certificate of the first one after that.
 func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 	chain := newOCChain(t)
 	chain.lastOther = true
-	decide := func(m *ocMember, b *block.Block) { m.decide(20, b.Hash()) }
-	older := func(m *ocMember, b *block.Block) { chain.olderCommit(m, 20, b) }
+	const own = 25 // the view of the last block's commit
 	for _, v := range []struct {
 		name               string
-		own                uint64
-		take               func(m *ocMember, b *block.Block)
 		restart, voteStore bool
 	}{
-		{"the later commit", 13, decide, false, false},
-		{"the later commit, from a peer", 13, func(m *ocMember, b *block.Block) { chain.peerCert(m, 20, b.Hash()) }, false, false},
-		{"the later commit, starts before the header", 13, decide, true, false},
-		{"the later commit, starts before the header, own vote store", 13, decide, true, true},
-		{"the older commit", 25, older, false, false},
-		{"the older commit, starts before the header", 25, older, true, false},
-		{"the older commit, starts before the header, own vote store", 25, older, true, true},
+		{"the older commit", false, false},
+		{"the older commit, starts before the header", true, false},
+		{"the older commit, starts before the header, own vote store", true, true},
 	} {
 		c := chain.withVoteStore(v.voteStore)
 		for _, st := range ocStatesNoPlace {
@@ -413,13 +405,13 @@ func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 				}
 				t.Run(v.name+"/"+st.name+"/"+what, func(t *testing.T) {
 					t.Parallel()
-					own := c.at(ocTop)
-					m := c.ocStart(t, st, v.own, own)
+					view, own := uint64(own), c.at(ocTop)
+					m := c.ocStart(t, st, view, own)
 					from := m.carried().committedHash
 					if v.restart {
 						from = types.Hash{}
 					}
-					v.take(m, b)
+					c.olderCommit(m, 20, b)
 					out := func() bool { got := m.carried(); return got.committedHash == b.Hash() && got.latest == b.Hash() }
 					waitUntil(t, "the commit is carried out", out)
 					if v.restart {
@@ -449,6 +441,85 @@ func TestCommitGoesOnWhileAnotherHasNoPlace(t *testing.T) {
 						if got := m.carried(); got != before {
 							t.Fatalf("moved %+v, before %+v", got, before)
 						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// The commit of the last block has no header here, and one of a later view comes that is
+// beside it. The later one is not carried out and no vote leaves. Once its headers lead down
+// to the committed head without the first commit these are two chains: the member halts,
+// though the header of the first one never came. A start before that goes on waiting, and
+// after it no vote leaves either, with the halt file and without it.
+func TestLaterCommitBesideOneWithoutAHeader(t *testing.T) {
+	chain := newOCChain(t)
+	chain.lastOther = true
+	for _, v := range []struct {
+		name                     string
+		peer, restart, voteStore bool
+	}{
+		{"a decide", false, false, false},
+		{"from a peer", true, false, false},
+		{"starts before the headers", false, true, false},
+		{"starts before the headers, own vote store", false, true, true},
+	} {
+		c := chain.withVoteStore(v.voteStore)
+		for _, st := range ocStatesNoPlace {
+			for what, b := range map[string]*block.Block{"beside it": c.s3, "above, leaves below": c.s4} {
+				if st.executed && (b == c.s4 || v.restart) {
+					continue // its headers are here at once
+				}
+				t.Run(v.name+"/"+st.name+"/"+what, func(t *testing.T) {
+					t.Parallel()
+					own, later := c.at(ocTop), b.Hash()
+					m := c.ocStart(t, st, 13, own, later)
+					before := m.carried()
+					quiet := func(when string) {
+						t.Helper()
+						m.deliver(hotstuff.MsgProposal, c.ProposeBlock(30, c.s4))
+						time.Sleep(time.Second)
+						m.noVote(when)
+						if got := m.carried(); got.committedHash != before.committedHash || got.latest != before.latest || got.rows != before.rows {
+							t.Fatalf("%s: moved %+v, before %+v", when, got, before)
+						}
+					}
+					if v.peer {
+						c.peerCert(m, 20, later)
+					} else {
+						m.decide(20, later)
+					}
+					if !st.executed {
+						for i := range 3 {
+							if i > 0 && !v.restart {
+								break
+							} else if i > 0 {
+								m = m.restart(own, later)
+							}
+							asked := m.peer.requests(later)
+							waitUntil(t, "the later one is asked for", func() bool { return m.peer.requests(later) > asked })
+							quiet("without the headers")
+							if m.svc.SafetyHalted() {
+								t.Fatal("halted without the headers")
+							}
+						}
+						m.peer.hold(later, false)
+					}
+					waitUntil(t, "the halt, with both blocks in the file", func() bool {
+						text, _ := os.ReadFile(hotstuff.SafetyHaltFilePath(m.dir))
+						return m.svc.SafetyHalted() && strings.Contains(string(text), own.Hex()) && strings.Contains(string(text), later.Hex())
+					})
+					quiet("halted")
+					for _, file := range []bool{true, false, false} {
+						m.stop()
+						if !file {
+							_ = os.Remove(hotstuff.SafetyHaltFilePath(m.dir))
+						}
+						if m = m.restart(own); file && !m.svc.SafetyHalted() {
+							t.Fatal("not halted with the file")
+						}
+						quiet("started again")
 					}
 				})
 			}
