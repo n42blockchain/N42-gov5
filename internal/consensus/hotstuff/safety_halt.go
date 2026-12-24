@@ -77,8 +77,7 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 	}
 	log.Error("hotstuff: CONFLICTING COMMIT -- halting block production and voting on this chain. "+
 		"A verified CommitQC names a block that does not extend this node's committed chain; "+
-		"canonical rows were NOT rewritten. Operator action required: determine which chain is "+
-		"correct before restarting.",
+		"canonical rows were NOT rewritten. "+SafetyHaltAction,
 		"source", source,
 		"incomingQCView", uint64(qcView), "incomingQCBlock", qcHash, "incomingTargetNumber", ce.TargetNumber,
 		"conflictHeight", ce.Height, "committedHashAtHeight", ce.Committed, "incomingHashAtHeight", ce.Incoming,

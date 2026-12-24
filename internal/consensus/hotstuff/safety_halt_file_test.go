@@ -13,6 +13,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/consensus"
+	"github.com/n42blockchain/N42/internal/testlog"
 )
 
 func haltByConflict(s *Service, producer *hsTOutputProducer, incoming types.Hash) {
@@ -64,6 +65,42 @@ func TestSafetyHaltSurvivesRestart(t *testing.T) {
 	}
 	if s3, _ := restart(); s3.SafetyHalted() {
 		t.Fatal("node halted although the file was moved away")
+	}
+}
+
+// The file and the log lines of a halt say what is done, in this order: report and leave
+// everything as it is, start nothing else with the key; the owner of the chain decides. None
+// of them asks the operator to choose a chain or to take the file away.
+func TestSafetyHaltTextsSayTheOrder(t *testing.T) {
+	dir := t.TempDir()
+	s, _, producer := hsTNewOutputService(t)
+	s.engine.SetDataDir(dir)
+	texts := map[string][]string{}
+	line := func(what, begin string, f func()) { texts[what] = testlog.Lines(t, begin, f) }
+	line("a conflicting commit", "CONFLICTING COMMIT", func() { haltByConflict(s, producer, types.HexToHash("0xbb")) })
+	line("the start", "STARTING HALTED", func() { s.restoreSafetyHalt(dir) })
+	s2, _, _ := hsTNewOutputService(t)
+	line("a found fork", "HALTED", func() { s2.haltOnFoundFork(t.TempDir())("two certificates") })
+	texts["the file"] = []string{haltFileText("two certificates", "")}
+	for what, lines := range texts {
+		if len(lines) != 1 {
+			t.Fatalf("%s: %d texts", what, len(lines))
+		}
+		text := strings.ToLower(strings.Join(strings.Fields(lines[0]), " "))
+		at := 0
+		for _, step := range []string{"report this halt", "leave the halt file and the data directory as they are", "start nothing else with this key",
+			"the owner of the chain decides which chain is correct"} {
+			i := strings.Index(text[at:], step)
+			if i < 0 {
+				t.Fatalf("%s does not say %q in its place: %s", what, step, text)
+			}
+			at += i
+		}
+		for _, no := range []string{"determine which", "before restarting", "rebuild", "delete", "move the", "then restart"} {
+			if strings.Contains(text, no) {
+				t.Fatalf("%s says %q: %s", what, no, text)
+			}
+		}
 	}
 }
 

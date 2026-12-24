@@ -459,7 +459,7 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 		ce.completeLater(text, certs)
 	}
 	log.Error("hotstuff: STARTING HALTED -- the evidence of a found fork is on disk. This node neither votes nor produces, "+
-		"and it answers no view report request. The owner decides which chain is correct and what happens to the evidence.",
+		"and it answers no view report request. "+SafetyHaltAction,
 		"key", string(forkEvidenceKey), "err", bad, "evidence", text[:min(len(text), maxHaltFileLogged)])
 	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, certs: certs, raw: raw, stores: stores, stands: stands}, true)
 	return nil

@@ -354,7 +354,7 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 		}
 		s.writeHalt(r, false) // then the record is cleaned
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+
-			"also after a restart, and moving the file alone does not free it. The owner decides which chain is correct and what happens to the record.",
+			"also after a restart, and moving the file alone does not free it. "+SafetyHaltAction,
 			"file", SafetyHaltFilePath(dataDir), "evidence", evidence)
 	}
 }
