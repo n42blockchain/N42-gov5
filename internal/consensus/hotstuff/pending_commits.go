@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"time"
 
@@ -101,7 +102,7 @@ func (s *Service) pendingCommitTried(hash types.Hash, err error) {
 		return
 	}
 	p.trying = max(p.trying-1, 0) // the entry may be younger than this try
-	if err == nil || isCommitConflict(err) {
+	if err == nil || isCommitConflict(err) || errors.Is(err, errCommitOtherChain) {
 		delete(s.pendingCommits, hash)
 		return
 	}
@@ -221,6 +222,10 @@ func (s *Service) tryPendingCommit(hash types.Hash, applied uint64, bounded bool
 	p.trying++
 	s.pendingMu.Unlock()
 
+	if place := s.commitPlace(hash, view); place != nil {
+		s.pendingCommitTried(hash, place)
+		return
+	}
 	err := s.blockProducer.CommitToCanonical(hash)
 	s.pendingCommitTried(hash, err)
 	if s.handleCommitConflict(err, view, hash, "deferred-commit") || err != nil {
@@ -229,6 +234,28 @@ func (s *Service) tryPendingCommit(hash types.Hash, applied uint64, bounded bool
 	log.Info("hotstuff: deferred commit-to-canonical completed", "hash", hash)
 	s.dropCoveredCommits()
 	s.recheckCommittedHeadWaits()
+}
+
+func (s *Service) commitPlace(hash types.Hash, view ViewNumber) error {
+	if ce := s.consensusEngine(); ce != nil {
+		return ce.commitPlace(hash, view)
+	}
+	return nil
+}
+
+// commitWaits reports whether the commit of hash is not carried out now. One that waits
+// for the place of an earlier one is kept and tried again.
+func (s *Service) commitWaits(hash types.Hash, view ViewNumber) bool {
+	err := s.commitPlace(hash, view)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errCommitWaits) {
+		s.keepPendingCommit(hash, view)
+		s.pendingCommitTried(hash, err)
+		log.Info("hotstuff: a commit waits, an earlier one whose header is missing is not met on its chain", "view", view, "block", hash)
+	}
+	return true
 }
 
 // learnPendingParents reads the headers that came since the commits were kept.

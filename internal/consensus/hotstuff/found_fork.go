@@ -190,6 +190,7 @@ func (e *ConsensusEngine) proveFork() {
 	f.beside = true
 	f.halt(fmt.Sprintf("source: two verified commits on different chains\ncommit: block %s view %d\nother commit: block %s\n%s",
 		f.a.Hex(), uint64(f.view), f.b.Hex(), t))
+	e.leaveOtherChain()
 }
 
 // commitBesideLock reports whether the verified commit of view for c and the lock, of

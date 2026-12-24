@@ -612,8 +612,10 @@ func (e *ConsensusEngine) tryFormCommitQC() error {
 
 	log.Info("block committed!", "view", view, "blockHash", blockHash)
 
+	if !e.takesCommit(commitQC) {
+		return nil // halted, or it waits for the proof; no Decide leaves
+	}
 	e.roundState.Commit(commitQC.Clone())
-	e.noteCommitted(commitQC)
 
 	// Broadcast Decide.
 	decide := &Decide{

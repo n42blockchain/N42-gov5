@@ -57,6 +57,9 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 			lastView, lastHash = last.View, last.BlockHash
 		}
 	}
+	if e := s.consensusEngine(); e != nil && source != commitAgainstLockSource {
+		e.refuseCommit(qcHash)
+	}
 	metricConflictingCommit.Inc()
 	first := s.safetyHalted.CompareAndSwap(false, true)
 	if first {

@@ -74,10 +74,11 @@ func (e *ConsensusEngine) commitUndecided(qc *QuorumCertificate) bool {
 
 // commitUnplaced reports whether nothing here proves that qc's block is on
 // this node's chain. An early executed notice is no proof: its write may
-// still fail. Caller must hold e.mu.
+// still fail, and one is none while an earlier commit is not met below it
+// (other_chain.go). Caller must hold e.mu.
 func (e *ConsensusEngine) commitUnplaced(qc *QuorumCertificate) bool {
 	h := qc.BlockHash
-	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h])
+	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h] || e.earlierCommitNotMet(h, qc.View))
 }
 
 // verifiedCommitQC reports whether qc is a CommitQC of the set of its view.
@@ -118,9 +119,16 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 		if qc == nil || qc.View <= e.roundState.LastCommittedQC().View || !e.verifiedCommitQC(qc) {
 			continue
 		}
+		e.undecidedSlot()
+		e.noteRestartCommitted(qc)
+		if e.ch.chain != nil {
+			if e.committedHead(); e.foundBeside(qc.BlockHash) {
+				log.Error("hotstuff: the record holds a commit of another chain than one known here, it is not taken up", "view", qc.View, "block", qc.BlockHash)
+				continue // the record is put right before the engine starts (cleanRecord)
+			}
+		}
 		e.roundState.UpdateLockedQC(qc)
 		e.roundState.setLastCommittedQC(qc)
-		e.noteRestartCommitted(qc)
 		log.Warn("hotstuff: the record holds an undecided commit above its committed QC; "+
 			"until its header is here, a vote waits unless its block is shown to extend it or the lock's block", "view", qc.View, "block", qc.BlockHash)
 	}

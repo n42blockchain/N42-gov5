@@ -1216,6 +1216,9 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 			sp.PrepareSpeculativeBlock(output.Hash)
 		}
 	case OutputBlockCommitted:
+		if s.commitWaits(output.Hash, output.View) {
+			break
+		}
 		log.Info("hotstuff: block committed", "view", output.View, "hash", output.Hash)
 		// Post-commit phase timings — OBSERVABILITY ONLY. Both steps run inline
 		// on the serial output loop and each opens its own MDBX write tx (a
@@ -3280,6 +3283,9 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 		return
 	}
 	ce.noteHeaderCommit(qc)
+	if s.commitWaits(qc.BlockHash, qc.View) {
+		return
+	}
 	s.keepPendingCommit(qc.BlockHash, qc.View)
 	cerr := s.blockProducer.CommitToCanonical(qc.BlockHash)
 	s.pendingCommitTried(qc.BlockHash, cerr)

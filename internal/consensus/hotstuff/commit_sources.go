@@ -282,6 +282,9 @@ func (e *ConsensusEngine) takeStoredCommit(qc *QuorumCertificate, lockOnly bool)
 		return err
 	}
 	e.noteRestartCommitted(qc)
+	if e.committedHead(); e.foundBeside(qc.BlockHash) {
+		return errCommitOtherChain
+	}
 	src := adoptSrc{name: "stored-header"}
 	if lockOnly && qc.View < e.roundState.CurrentView() {
 		e.raiseLockInPlace(qc, src)
@@ -310,10 +313,9 @@ func (e *ConsensusEngine) noteHeaderCommit(qc *QuorumCertificate) {
 	if !e.profile1() {
 		return
 	}
-	if qc.View < e.roundState.CurrentView() {
+	if e.takesCommit(qc) && qc.View < e.roundState.CurrentView() {
 		e.raiseLockInPlace(qc, adoptSrc{name: "imported-header", quiet: true})
 	}
-	e.noteCommitted(qc)
 }
 
 func (e *ConsensusEngine) isProfile1() bool {

@@ -71,6 +71,9 @@ type adoptSrc struct {
 // at VAT. It reports whether the view moved. A CommitQC also commits, whatever
 // message brought it (commitByQC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	if qc != nil && qc.View > e.roundState.LastCommittedQC().View && e.profile1() && (src.decide || e.isCommitQC(qc)) && !e.takesCommit(qc) {
+		return false, nil
+	}
 	if qc != nil && src.onEntered == nil {
 		// Before the view is entered: what the commit shows comes before
 		// anything that is sent or replayed there.
@@ -94,9 +97,7 @@ func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
 	if !e.profile1() || qc.View == 0 || qc.View == last.View && qc.BlockHash == last.BlockHash {
 		return
 	}
-	vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))
-	// The caller verified qc in one of the domains, so the cache tells which.
-	if e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) || e.verifyCommitQCWithSet(qc, vs) != nil {
+	if !e.isCommitQC(qc) {
 		return
 	}
 	committed := qc.Clone()

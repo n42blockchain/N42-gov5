@@ -136,7 +136,7 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 		{name: "neither: the lock's header is missing", lock: 20, lockOn: aaHash(20), commit: 19, missing: aaHash(20), wantLock: 20},
 		{name: "a: an entry certificate without its block is no lock", entry: aaHash(20), commit: 19, missing: aaHash(20), ends: true, wantLock: 19},
 		{name: "b: the entry certificate's block descends", entry: aaHash(20), commit: 19, ends: true, wantLock: 19},
-		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, conflict: true, wantLock: 19},
+		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, conflict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := aaNew(t, 0, 21, 1)

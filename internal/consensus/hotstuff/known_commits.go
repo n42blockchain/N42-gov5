@@ -112,12 +112,27 @@ func (e *ConsensusEngine) executedHere(h types.Hash) bool {
 	return e.ownCommitted == h || e.importedBlocks[h] && !e.notDurable[h]
 }
 
-// foundBeside reports whether h is one of two verified commits found on different chains
-// and not the marker. Caller must hold e.mu.
+// foundBeside reports whether h, not the marker, is refused as a commit since two chains
+// were found: one of the two verified commits, or any commit that is not shown to stand on
+// the marker while the marker shows which chain is the other one. Caller must hold e.mu.
 func (e *ConsensusEngine) foundBeside(h types.Hash) bool {
 	c := &e.ch
-	return (c.forked != (types.Hash{}) && (h == c.forked || h == c.fork.b) || c.fork.beside || c.src.conflict != nil) &&
-		h != e.canonicalHeadHash()
+	var pair []types.Hash
+	if c.forked != (types.Hash{}) {
+		pair = append(pair, c.forked, c.fork.b)
+	}
+	switch {
+	case h == e.canonicalHeadHash():
+		return false
+	case h == c.refused || slices.Contains(pair, h):
+		return true
+	case c.src.conflict != nil:
+		pair = append(pair, c.src.known.hash, e.highestLock().BlockHash)
+	case !c.fork.beside:
+		return false
+	}
+	_, marker, present, err := e.readMarker()
+	return err != nil || !present || !slices.ContainsFunc(pair, e.onOtherChain) || e.onOtherChain(h) || !e.standsOn(h, marker)
 }
 
 // HoldCommittedBlock takes the header of a block that was fetched for a verified commit and

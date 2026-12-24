@@ -115,10 +115,12 @@ func (s *Service) askForCommit() {
 	}
 }
 
+const commitAgainstLockSource = "commit against the lock"
+
 func (s *Service) commitConflictFound(err error) bool {
 	if err == nil {
 		return false
 	}
 	ce := s.consensusEngine()
-	return s.handleCommitConflict(err, ce.CurrentView(), ce.LockedQC().BlockHash, "commit against the lock")
+	return s.handleCommitConflict(err, ce.CurrentView(), ce.LockedQC().BlockHash, commitAgainstLockSource)
 }
