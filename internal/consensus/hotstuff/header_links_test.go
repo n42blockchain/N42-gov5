@@ -215,28 +215,97 @@ func TestHeaderLinkIsNoBlock(t *testing.T) {
 	}
 }
 
-// Past the bound no link is given up and none is asked for: the wait stays.
-func TestHeaderLinksAreBounded(t *testing.T) {
-	r := newLinkRig(t, 8, 6)
-	r.waitBelow()
-	r.wantNeed(r.hash(8))
-	r.s.NotifyCommittedHeader(r.hdrs[8])
-	r.wantNeed(r.hash(6))
-	r.a.e.mu.Lock()
-	for i := len(r.a.e.ch.links.known); i < maxHeaderLinks; i++ {
-		r.a.e.ch.links.known[types.Hash{0xEE, byte(i >> 8), byte(i)}] = headerLink{num: 1}
+// Commits that are all known before their blocks: the links go once the headers are stored,
+// and thousands of commits later two that come in the wrong order still get their places.
+func TestLinksOfOrdinaryCommitsGo(t *testing.T) {
+	r := newLinkRig(t)
+	e, parent, num := r.a.e, r.hash(linkTop), uint64(linkTop)
+	next := func() *block.Header {
+		num++
+		h := linkHeader(parent, num, 0)
+		parent = h.Hash()
+		return h
 	}
-	r.a.e.mu.Unlock()
-	lines := testlog.Lines(t, "too many headers are missing", func() {
-		for range 3 {
-			r.wantNeed()
+	here := func(h *block.Header) {
+		r.header(h.Hash(), h.Number.Uint64(), h.ParentHash)
+		e.mu.Lock()
+		e.importedBlocks[h.Hash()] = true
+		e.mu.Unlock()
+	}
+	for range 5 * maxHeaderLinks {
+		h := next()
+		r.commit(h.Hash(), ViewNumber(100+num))
+		if hold, _ := e.HoldCommittedBlock(h); hold {
+			t.Fatalf("held at %d", num)
 		}
-	})
-	r.s.NotifyCommittedHeader(r.hdrs[6])
-	if _, need, _ := r.a.e.WaitsForCommit(); len(lines) != 1 || r.links() != maxHeaderLinks || slices.Contains(need, r.hash(8)) {
-		t.Fatalf("%d lines, %d links, needs %x", len(lines), r.links(), need)
+		here(h)
+		if err := e.commitPlace(h.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		r.chain.commit(h.Hash())
+		if n := r.links(); n > maxHeaderLinks {
+			t.Fatalf("%d links at %d", n, num)
+		}
 	}
-	r.want("waits on", r.child, headAllow, 1, types.Hash{})
+	low, _, high := next(), next(), next()
+	r.commit(high.Hash(), ViewNumber(100+num))
+	r.commit(low.Hash(), ViewNumber(98+num))
+	for _, h := range []*block.Header{high, low} {
+		if hold, _ := e.HoldCommittedBlock(h); hold {
+			t.Fatalf("%d is held", h.Number.Uint64())
+		}
+		if e.mu.Lock(); !e.onlyLinked(h.Hash()) {
+			t.Fatalf("%d has no link", h.Number.Uint64())
+		}
+		e.mu.Unlock()
+	}
+}
+
+// More links than the bound, all needed: a commit far below the marker with no header in
+// between. Each is asked for and taken, and the wait ends. The next links make those go
+// that the marker has passed.
+func TestNeededLinksAlwaysGetIn(t *testing.T) {
+	const missing = 3 * maxHeaderLinks
+	r := newLinkRig(t)
+	low := linkHeader(r.hash(linkTop), linkTop+1, 0)
+	r.header(low.Hash(), linkTop+1, low.ParentHash)
+	hdrs := []*block.Header{low}
+	for i := uint64(1); i <= missing+1; i++ {
+		hdrs = append(hdrs, linkHeader(hdrs[i-1].Hash(), linkTop+1+i, 0))
+	}
+	marker := hdrs[missing+1]
+	r.header(marker.Hash(), marker.Number.Uint64(), marker.ParentHash)
+	child := types.Hash{0xCD}
+	r.header(child, marker.Number.Uint64()+1, marker.Hash())
+	r.chain.mu.Lock()
+	r.chain.canonical[marker.Number.Uint64()], r.chain.head = marker.Hash(), marker.Hash()
+	r.chain.canonical[linkTop+1] = types.Hash{0xDD} // names another block, so the headers decide
+	r.chain.mu.Unlock()
+	r.commit(marker.Hash(), 9000)
+	r.commit(low.Hash(), 40)
+	for i := missing; i > 0; i-- {
+		var need []types.Hash
+		for range missing/chMaxWalk + 2 { // a check reads a bounded number of headers
+			if _, need, _ = r.a.e.WaitsForCommit(); len(need) > 0 {
+				break
+			}
+		}
+		if !slices.Equal(need, []types.Hash{hdrs[i].Hash()}) {
+			t.Fatalf("header %d: asked for %x with %d links", i, need, r.links())
+		}
+		r.s.NotifyCommittedHeader(hdrs[i])
+	}
+	r.want("the wait ended", child, headAllow, 0, types.Hash{})
+	if n := r.links(); n != missing {
+		t.Fatalf("%d links, want %d", n, missing)
+	}
+	r.a.e.mu.Lock()
+	r.a.e.dropLinks()
+	r.a.e.mu.Unlock()
+	if n := r.links(); n != 0 {
+		t.Fatalf("%d links kept that nothing needs", n)
+	}
+	r.want("without them", child, headAllow, 0, types.Hash{})
 }
 
 // Each round asks for the header of one waiting commit, in turn: one that nobody serves

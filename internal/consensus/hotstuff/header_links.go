@@ -12,10 +12,11 @@
 // own conditions and the build do not read it. A conflict found through a link is
 // the same alarm as one found through a stored header.
 //
-// Links are never given up while the process runs, so a wait that ended does not
-// come back for a forgotten one. Past the bound no further one is taken or asked
-// for, and the votes wait as they do without the header. After a restart they are
-// asked for again.
+// A link that is needed is always taken: no wait can depend on room for it. When there
+// are many, those go whose header is stored by now, and those the marker has passed and no
+// open question reaches. The rest are blocks between the marker and verified commits that
+// are not here, so their number is bounded by how far this member is behind. After a
+// restart they are asked for again.
 
 package hotstuff
 
@@ -25,7 +26,8 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-// maxHeaderLinks bounds the links kept.
+// maxHeaderLinks is the number of links from which on those of no use are given up, and of
+// first requests remembered.
 const maxHeaderLinks = 1024
 
 type headerLink struct {
@@ -38,7 +40,8 @@ type headerLinks struct {
 	known map[types.Hash]headerLink
 	// asked: the blocks whose first request was logged.
 	asked map[types.Hash]struct{}
-	full  bool // logged that the bound is reached
+	// kept: how many were left when some were given up last.
+	kept int
 }
 
 // headerOrLink is the stored header's height and parent, or else the link's. Caller
@@ -65,16 +68,10 @@ func (e *ConsensusEngine) parentForWalk(h types.Hash) (types.Hash, bool) {
 // num is its height, 0 if not known. Caller must hold e.mu.
 func (e *ConsensusEngine) askForHeader(need []types.Hash, h types.Hash, num uint64) []types.Hash {
 	l := &e.ch.links
-	if len(l.known) >= maxHeaderLinks {
-		if !l.full {
-			l.full = true
-			log.Warn("hotstuff: too many headers are missing at or below the committed head, no more are fetched", "limit", maxHeaderLinks)
+	if _, ok := l.asked[h]; !ok {
+		if len(l.asked) >= maxHeaderLinks {
+			clear(l.asked) // those still missing are asked for again
 		}
-		if num != 0 {
-			return need
-		}
-	}
-	if _, ok := l.asked[h]; !ok && len(l.asked) < 2*maxHeaderLinks {
 		if l.asked == nil {
 			l.asked = make(map[types.Hash]struct{})
 		}
@@ -117,7 +114,7 @@ func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Has
 	if !atGap && !waits && h != e.ch.aboveMarker && !(above && asked) {
 		return h, true
 	}
-	if _, _, known := e.headerOrLink(h); known || len(l.known) >= maxHeaderLinks {
+	if _, _, known := e.headerOrLink(h); known {
 		return h, true
 	}
 	if markerNum, _, present, err := e.readMarker(); err != nil || !present || num > markerNum && !above {
@@ -126,6 +123,10 @@ func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Has
 	if l.known == nil {
 		l.known = make(map[types.Hash]headerLink)
 	}
+	if len(l.known) >= max(maxHeaderLinks, 2*l.kept) {
+		e.dropLinks()
+	}
+	delete(l.asked, h)
 	l.known[h] = headerLink{num: num, parent: hdr.ParentHash}
 	if h == e.ch.gap {
 		e.ch.gap = types.Hash{}
@@ -136,4 +137,38 @@ func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Has
 	log.Info("hotstuff: took the height and parent of a missing header from its fetched block", "block", h, "number", num,
 		"waitEnded", e.ch.gap == (types.Hash{}) && e.ch.aboveMarker == (types.Hash{}) && len(e.ch.waiting.list) == 0 && e.ch.forked == (types.Hash{}))
 	return h, true
+}
+
+// dropLinks gives up the links that are of no use any more. Caller must hold e.mu.
+func (e *ConsensusEngine) dropLinks() {
+	c := &e.ch
+	markerNum, _, present, err := e.readMarker()
+	if err != nil || !present {
+		return
+	}
+	// Below the marker the walks go down to the lowest commit, or certificate held, that is
+	// compared there. Two chains found: everything stays for the evidence.
+	lowest := markerNum
+	if c.gap != (types.Hash{}) {
+		lowest = min(lowest, c.gapNum)
+	}
+	open := []types.Hash{c.aboveMarker, c.src.known.hash, c.slot.BlockHash, e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash}
+	for _, w := range c.waiting.list {
+		open = append(open, w.hash)
+	}
+	for _, h := range open {
+		if n, _, ok := e.headerOrLink(h); ok && h != (types.Hash{}) {
+			lowest = min(lowest, n)
+		}
+	}
+	if c.forked != (types.Hash{}) || c.src.conflict != nil || e.others.Load() != nil {
+		lowest = 0
+	}
+	for h, l := range c.links.known {
+		if _, _, stored := c.chain.HeaderInfo(h); stored || l.num < lowest {
+			delete(c.links.known, h)
+		}
+	}
+	c.links.kept = len(c.links.known)
+	log.Info("hotstuff: header links of no use any more were given up", "kept", c.links.kept)
 }
