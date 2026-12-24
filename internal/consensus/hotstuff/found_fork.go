@@ -24,6 +24,7 @@ package hotstuff
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -38,6 +39,9 @@ type foundFork struct {
 	view   ViewNumber // of a, 0 if not known any more
 	proven bool
 	beside bool // proven, on two chains
+	// one: proven, but the headers show one chain. disprovedSaid is when that was logged last.
+	one           twoBlocks
+	disprovedSaid time.Time
 	// missing: the block whose header the proof stopped at.
 	missing types.Hash
 	halt    func(evidence string)
@@ -224,7 +228,13 @@ func (e *ConsensusEngine) compareWhole(a, b types.Hash) twoBlocks {
 // proveFork calls the halt once the fork found is proven. Caller must hold e.mu.
 func (e *ConsensusEngine) proveFork() {
 	f := &e.ch.fork
-	if e.ch.forked == (types.Hash{}) || f.proven || f.halt == nil {
+	if e.ch.forked == (types.Hash{}) || f.halt == nil {
+		return
+	}
+	if f.proven {
+		if !f.beside {
+			e.sayDisproved()
+		}
 		return
 	}
 	if f.said == "" {
@@ -263,7 +273,8 @@ func (e *ConsensusEngine) proveFork() {
 	}
 	f.proven = true // decided: the headers do not change
 	if !t.beside() {
-		log.Error("hotstuff: the headers show the two commits on one chain, the votes are held in memory only", "lower", t.low, "higher", t.high)
+		f.one = t
+		e.sayDisproved()
 		return
 	}
 	f.beside = true
@@ -274,6 +285,20 @@ func (e *ConsensusEngine) proveFork() {
 	}
 	f.halt(evidence)
 	e.leaveOtherChain()
+}
+
+// sayDisproved says that the headers show one chain for the two commits that were noted as being
+// on two, at most once in holdLogEvery. The note stays: what is held for it is not let go of
+// in this process. It is in memory only. Caller must hold e.mu.
+func (e *ConsensusEngine) sayDisproved() {
+	f := &e.ch.fork
+	if time.Since(f.disprovedSaid) < holdLogEvery {
+		return
+	}
+	f.disprovedSaid = time.Now()
+	log.Error("hotstuff: two verified commits were noted as being on two chains, but the headers show them on one. Until this member is started again it gives no vote, "+
+		"commit vote or proposal, and neither of the two is carried out. No halt was written. Keep the log and report it, then restart this member; leave its data directory as it is.",
+		"lower", f.one.low, "lowerNumber", f.one.lowNum, "higher", f.one.high, "higherNumber", f.one.highNum)
 }
 
 // commitBesideLock reports whether the verified commit of view for c and the lock, of the same
