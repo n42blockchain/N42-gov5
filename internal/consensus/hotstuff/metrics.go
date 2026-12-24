@@ -107,7 +107,7 @@ var (
 	// Verified commits on different chains. chain_forked_from_applied_total
 	// (internal/leader_build_parent.go) is another alarm: a branch from consensus
 	// that would revert a committed block.
-	metricCommittedHeadForked = prometheus.GetOrCreateCounter("hotstuff_committed_head_forked_total", false)
+	metricCommittedHeadForked  = prometheus.GetOrCreateCounter("hotstuff_committed_head_forked_total", false)
 	metricCommitSourceUnusable = prometheus.GetOrCreateCounter("hotstuff_commit_source_unusable_total", false)
 
 	// Vote counts of the last committed view (gauges).
