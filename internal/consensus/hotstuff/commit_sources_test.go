@@ -137,7 +137,7 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 		{name: "neither: the lock's header is missing", lock: 20, lockOn: aaHash(20), commit: 19, missing: aaHash(20), wantLock: 20},
 		{name: "a: an entry certificate without its block is no lock", entry: aaHash(20), commit: 19, missing: aaHash(20), ends: true, wantLock: 19},
 		{name: "b: the entry certificate's block descends", entry: aaHash(20), commit: 19, ends: true, wantLock: 19},
-		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, held: true},
+		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, held: true, wantLock: 19},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := aaNew(t, 0, 21, 1)
@@ -574,12 +574,18 @@ func TestTheWaitingMemberAsksItsPeers(t *testing.T) {
 		t.Fatalf("asked %d, waits %v, halted %v", asked, waitsForCommit(t, e), s.SafetyHalted())
 	}
 
-	s, e = restartedMember(t, setup, &ConsensusState{View: 21, LockedQC: p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0xB2}),
-		LastCommittedQC: GenesisQC()}, &lineageProducer{})
-	e.SetCommittedChain(csChain())
-	s.SetCommitQCSource(func(context.Context) []TipCommitQC { return answers }, nil, nil)
-	if s.askForCommit(); !s.SafetyHalted() {
-		t.Fatal("a commit and the lock on two chains, and the member goes on")
+	// Two chains: a lock that is a commit too halts it, one of the first round holds its votes.
+	for _, commit := range []bool{true, false} {
+		lock := p1VoteQC(t, setup, p1TestIdentity, 20, types.Hash{0xB2})
+		if commit {
+			lock = p1CommitQC(t, setup, p1TestIdentity, 20, types.Hash{0xB2})
+		}
+		s, e = restartedMember(t, setup, &ConsensusState{View: 21, LockedQC: lock, LastCommittedQC: GenesisQC()}, &lineageProducer{})
+		e.SetCommittedChain(csChain())
+		s.SetCommitQCSource(func(context.Context) []TipCommitQC { return answers }, nil, nil)
+		if s.askForCommit(); s.SafetyHalted() != commit || chVerdict(e, aaHash(20)) != headWait {
+			t.Fatalf("the lock is a commit %v: halted %v, verdict %v", commit, s.SafetyHalted(), chVerdict(e, aaHash(20)))
+		}
 	}
 }
 

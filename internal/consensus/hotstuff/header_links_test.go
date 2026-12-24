@@ -328,7 +328,11 @@ func TestWaitingCommitsAreAskedForInTurn(t *testing.T) {
 		for range 6 {
 			r.s.askForCommit()
 		}
-		if want := []types.Hash{lost[0], low.Hash(), lost[1], lost[0], low.Hash(), lost[1]}; !slices.Equal(got, want) {
+		want := []types.Hash{lost[0], low.Hash(), lost[1], lost[0], low.Hash(), lost[1]}
+		if !beside { // its hash is met among the headers below the marker, so it is settled
+			want = []types.Hash{lost[0], lost[1], lost[0], lost[1], lost[0], lost[1]}
+		}
+		if !slices.Equal(got, want) {
 			t.Fatalf("asked for %x, want %x", got, want)
 		}
 		r.s.NotifyCommittedHeader(low)

@@ -34,6 +34,7 @@ type csStart struct {
 	built           chan types.Hash
 	recordedView    ViewNumber
 	carriesNoCommit bool
+	floor           ViewNumber
 }
 
 func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
@@ -44,6 +45,7 @@ func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
 	c.commit = p1CommitQC(t, c.setup, csStartIdentity, 18, c.x)
 	carried := &c.commit
 	if carriesNoCommit {
+		c.floor = 2 // or genesis would be its last commit (genesis_commit.go)
 		carried = nil
 	}
 	c.beside = csHeader(t, c.db, 2, c.x, 21, nil)
@@ -61,7 +63,7 @@ func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
 func (c *csStart) start(lock QuorumCertificate) {
 	c.t.Helper()
 	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveConsensusState(tx, &ConsensusState{View: c.recordedView, LockedQC: lock, LastCommittedQC: GenesisQC()})
+		return SaveConsensusState(tx, &ConsensusState{View: c.recordedView, LockedQC: lock, LastCommittedQC: GenesisQC(), VoteFloor: c.floor})
 	}); err != nil {
 		c.t.Fatal(err)
 	}
@@ -104,8 +106,8 @@ func TestStartTakesTheStoredCommit(t *testing.T) {
 }
 
 // The stored commit is compared with the lock at the start, although the member need
-// not wait for one. A lock of a later view on another chain holds the votes, and halts the
-// member if it is a CommitQC too.
+// not wait for one. With a lock of a later view on another chain only the block of the commit
+// and those above it get a vote, and the member halts if the lock is a CommitQC too.
 func TestStartComparesTheStoredCommitWithTheLock(t *testing.T) {
 	for _, kind := range []string{"one chain", "two chains", "two commits"} {
 		c := newCSStart(t, false)
@@ -125,8 +127,14 @@ func TestStartComparesTheStoredCommitWithTheLock(t *testing.T) {
 		if c.s.SafetyHalted() != (kind == "two commits") {
 			t.Fatalf("%s: halted %v", kind, c.s.SafetyHalted())
 		}
-		if v := chVerdict(c.e, c.y); kind == "two chains" && v != headWait {
-			t.Fatalf("%s: %v, want wait", kind, v)
+		if kind != "two chains" {
+			continue
+		}
+		child := csHeader(t, c.db, 3, c.beside, 22, nil)
+		for b, want := range map[types.Hash]bool{c.beside: false, child: false, c.y: true} {
+			if v := chVerdict(c.e, b); (v == headAllow) != want {
+				t.Fatalf("%s: %x %v, want a vote %v", kind, b[:4], v, want)
+			}
 		}
 	}
 }
