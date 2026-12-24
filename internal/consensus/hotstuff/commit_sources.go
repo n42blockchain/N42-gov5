@@ -69,6 +69,7 @@ func (e *ConsensusEngine) readMarker() (num uint64, hash types.Hash, present boo
 
 // noteSource takes a verified CommitQC into the vote rule. Caller must hold e.mu.
 func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
+	e.markerCommitView() // the certificate known until now may be the marker's
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
 	}
@@ -222,6 +223,7 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 	if missing != (types.Hash{}) {
 		need = e.askForHeader(need, missing, 0)
 	}
+	e.notesUnknownMarker()
 	e.sayHold(missing, leftOut)
 	e.proveFork()
 	if s.conflict != nil {
@@ -276,6 +278,10 @@ func (e *ConsensusEngine) sayHold(missing types.Hash, leftOut string) {
 	if leftOut != "" {
 		e.ch.holdSaid = time.Now()
 		log.Error("hotstuff: a later certificate is not on the chain of a verified commit; no vote is given", "evidence", leftOut)
+		return
+	}
+	if e.sayUnknownMarker() {
+		e.ch.holdSaid = time.Now()
 		return
 	}
 	for _, c := range e.openCommits(types.Hash{}, e.canonicalHeadHash()) {

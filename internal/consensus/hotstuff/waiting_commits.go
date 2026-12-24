@@ -208,11 +208,13 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 // the one of the marker's commit. As long as nothing is known of that, nothing is passed.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) passedByMarker(h types.Hash, view ViewNumber) bool {
-	if e.ch.chain == nil || view > e.markerViewAtLeast() || h == e.canonicalHeadHash() {
+	if e.ch.chain == nil || h == e.canonicalHeadHash() {
 		return false
 	}
-	_, _, here := e.headerOrLink(h)
-	return !here
+	if _, _, here := e.headerOrLink(h); here {
+		return false
+	}
+	return view <= e.markerCommitView()
 }
 
 // settleWaitingCommits follows the chain of aboveMarker down to the canonical one,
@@ -221,9 +223,6 @@ func (e *ConsensusEngine) passedByMarker(h types.Hash, view ViewNumber) bool {
 // becomes aboveMarker when there is none. Caller must hold e.mu.
 func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Hash, present bool) {
 	w := &e.ch.waiting
-	if present && len(w.list) > 0 {
-		e.setLate(e.markerViewAtLeast())
-	}
 	if e.ch.aboveMarker != (types.Hash{}) {
 		if at := &e.ch.aboveWalk; present && at.lowest <= markerNum && at.next != marker {
 			// The marker rose past the place reached, so it is compared from the top.
@@ -272,6 +271,12 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			}
 		}
 	}
+	if present {
+		e.noteCover(marker)
+		if len(w.list) > 0 {
+			e.setLate(e.markerCommitView())
+		}
+	}
 	for range min(waitingCommitsPerCheck, len(w.list)) {
 		if w.turn >= len(w.list) {
 			w.turn = 0
@@ -301,8 +306,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 
 // commitBase is the block that the known commits are placed on, with the view of its
 // commit: the marker, or genesis on a chain without one while nothing was committed here. A
-// marker without a certificate at hand is no base: the view in its header can be an earlier
-// one, and a commit of a view between the two is below the marker. A
+// marker that no certificate at hand covers is no base (marker_view.go). A
 // member that did commit gets its marker at the start (writeMissingMarker). Caller must hold
 // e.mu.
 func (e *ConsensusEngine) commitBase() (num uint64, h types.Hash, view ViewNumber, ok bool) {
@@ -377,43 +381,6 @@ func (e *ConsensusEngine) belowTheLock() (missing types.Hash, leftOut string) {
 	}
 	_, leftOut = e.passedOver(lock.BlockHash, lock.View, open)
 	return types.Hash{}, leftOut
-}
-
-// markerCommitView is the view of a verified commit of the marker's block, 0 if none is at
-// hand. Caller must hold e.mu.
-func (e *ConsensusEngine) markerCommitView() ViewNumber {
-	if e.ch.chain == nil {
-		return 0
-	}
-	_, marker, present, err := e.readMarker()
-	if err != nil || !present {
-		return 0
-	}
-	for _, qc := range []*QuorumCertificate{&e.persistedCommitted, e.roundState.LastCommittedQC()} {
-		if qc.BlockHash == marker {
-			return qc.View
-		}
-	}
-	if k := e.ch.src.known; k.hash == marker {
-		return k.view
-	}
-	return 0
-}
-
-// markerViewAtLeast is a view that the marker's commit is not below: its own, or without a
-// certificate at hand the one its header was sealed for. A commit of a view up to that is
-// passed by the marker. One of a view above it may be passed too, and holds the votes until
-// its header or the certificate is here. It is no view of a commit and shows no fork. Caller
-// must hold e.mu.
-func (e *ConsensusEngine) markerViewAtLeast() ViewNumber {
-	if view := e.markerCommitView(); view != 0 || e.ch.chain == nil {
-		return view
-	}
-	_, marker, present, err := e.readMarker()
-	if c, ok := e.ch.chain.(headerExtraReader); ok && err == nil && present {
-		return c.HeaderView(marker)
-	}
-	return 0
 }
 
 // heldByLower returns a waiting commit that a vote for h waits for: its header is not here

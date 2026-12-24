@@ -123,6 +123,8 @@ type ffMember struct {
 	haltDir  string
 	separate bool
 	started  bool
+	floor    uint64         // the operator's, at the first start
+	prepare  func(*Service) // before a start
 	s        *Service
 	e        *ConsensusEngine
 	net      *ffNet
@@ -235,9 +237,12 @@ func (m *ffMember) tryStart() error {
 	})
 	if !m.started {
 		m.started = true
-		if err := m.s.SetOperatorVoteFloor(0); err != nil {
+		if err := m.s.SetOperatorVoteFloor(m.floor); err != nil {
 			m.t.Fatal(err)
 		}
+	}
+	if m.prepare != nil {
+		m.prepare(m.s)
 	}
 	return m.s.Start()
 }

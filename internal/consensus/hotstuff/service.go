@@ -785,6 +785,9 @@ type Service struct {
 	startViewQueued bool
 	// commitAsk asks the peers for a CommitQC (commit_ask.go). Set before Start.
 	commitAsk commitAsk
+	// The certificate of the snapshot the member joined from (marker_view.go).
+	snapshotQC      *QuorumCertificate
+	snapshotHeaders []*block.Header
 	// lastTrigger is the last leader build handed to the producer (output
 	// loop only); leaderBuildRetry carries the parent of a build the miner
 	// lost to a passive apply (see retryLeaderBuild).
@@ -1020,6 +1023,7 @@ func (s *Service) Start() error {
 	// The CommitQCs in stored headers count like those of the record.
 	if ce := s.engine.Engine(); ce != nil {
 		view := ce.CurrentView()
+		s.takeSnapshotCommit(ce)
 		if err := s.writeMissingMarker(); err != nil {
 			return fmt.Errorf("write the missing committed-head marker: %w", err)
 		}

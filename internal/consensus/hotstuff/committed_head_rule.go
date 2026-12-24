@@ -138,6 +138,11 @@ type committedHeadState struct {
 	fork foundFork
 	// pulled: the blocks of the last pull (pulled_blocks.go).
 	pulled pulledBlocks
+	// cover: the view the marker counts with; snapshot: the certificate a member joined
+	// with; unknown: a commit that waits for such a view (marker_view.go).
+	cover    markerCover
+	snapshot snapshotCommit
+	unknown  unknownMarker
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row
@@ -898,18 +903,10 @@ func (c *DBCommittedChain) HeaderInfo(hash types.Hash) (number uint64, parent ty
 	return number, parent, ok
 }
 
-// headerExtraReader is a CommittedChainReader that knows what a profile 1 header carries: the
-// view it was sealed for, which is not the view of its block's commit, and the CommitQC of an
-// ancestor.
+// headerExtraReader is a CommittedChainReader that knows the CommitQC of an ancestor in a
+// profile 1 header.
 type headerExtraReader interface {
-	HeaderView(hash types.Hash) ViewNumber
 	HeaderCommit(hash types.Hash) *QuorumCertificate
-}
-
-// HeaderView is the view in the profile 1 header of hash, 0 if it cannot be read.
-func (c *DBCommittedChain) HeaderView(hash types.Hash) ViewNumber {
-	view, _ := c.headerExtra(hash)
-	return view
 }
 
 // HeaderCommit is the certificate in the profile 1 header of hash, not verified, nil if

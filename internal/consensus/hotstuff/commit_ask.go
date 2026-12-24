@@ -12,7 +12,8 @@
 // the commit, so the block is fetched, and the peers are asked too. A header missing
 // below the marker is fetched as well (waiting_commits.go), and so is the block of the
 // highest verified commit. At or below the marker only the header is taken
-// (header_links.go).
+// (header_links.go). A member that no certificate tells the view of its marker asks for one
+// too while a commit waits for that (marker_view.go).
 
 package hotstuff
 
@@ -77,6 +78,8 @@ func (s *Service) askForCommit() {
 	if s.commitConflictFound(conflict) {
 		return
 	}
+	held := ce.holdsWithoutView()
+	ce.compareLateCommits()
 	s.commitAsk.missing = slices.DeleteFunc(s.commitAsk.missing, func(h types.Hash) bool { return !ce.lockMissing(h) })
 	for _, h := range s.commitAsk.missing {
 		if !slices.Contains(need, h) {
@@ -91,7 +94,10 @@ func (s *Service) askForCommit() {
 			s.commitAsk.fetch(h)
 		}
 	}
-	if !waits && len(s.commitAsk.missing) == 0 {
+	if !waits && len(s.commitAsk.missing) == 0 && !ce.asksForMarkerView() {
+		if held && !ce.holdsWithoutView() {
+			s.recheckCommittedHeadWaits()
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, commitAskTimeout)

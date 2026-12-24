@@ -155,7 +155,7 @@ func startOnMemberDirectory(t *testing.T, db kv.RwDB, halt string) {
 		if !ok || num == 0 {
 			continue
 		}
-		if qc.View > chain.HeaderView(qc.BlockHash) {
+		if sealed, _ := chain.headerExtra(qc.BlockHash); qc.View > sealed {
 			again++
 		}
 		key := modules.HeaderKey(num, qc.BlockHash)

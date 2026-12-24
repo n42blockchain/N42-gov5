@@ -10,26 +10,13 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-// viewedChain is a fakeCommittedChain whose headers were sealed for view 10*height, or for
-// the one in views, and carry the certificates in certs.
+// viewedChain is a fakeCommittedChain whose headers carry the certificates in certs.
 type viewedChain struct {
 	*fakeCommittedChain
-	views map[types.Hash]ViewNumber
 	certs map[types.Hash]*QuorumCertificate
 }
 
 func (c viewedChain) HeaderCommit(h types.Hash) *QuorumCertificate { return c.certs[h] }
-
-func (c viewedChain) HeaderView(h types.Hash) ViewNumber {
-	num, _, ok := c.HeaderInfo(h)
-	if !ok {
-		return 0
-	}
-	if v, ok := c.views[h]; ok {
-		return v
-	}
-	return ViewNumber(10 * num)
-}
 
 // lateRig is a member whose marker is at height 40, committed in view 405, and what the
 // halt was told. Its headers begin at from. The header at 13 carries the CommitQC of the
@@ -43,13 +30,20 @@ func lateRig(t *testing.T, from int) (r *waitingRig, halts *[]string) {
 	r.grow(0xA0, wcBlock(0xA0, from-1), from, 41)
 	r.chain.setHead(wcBlock(0xA0, 40))
 	qc := p1CommitQC(t, r.a.setup, p1TestIdentity, 122, wcBlock(0xA0, 12))
-	r.a.e.SetCommittedChain(viewedChain{r.chain, map[types.Hash]ViewNumber{},
-		map[types.Hash]*QuorumCertificate{wcBlock(0xA0, 13): &qc}})
+	r.a.e.SetCommittedChain(viewedChain{r.chain, map[types.Hash]*QuorumCertificate{wcBlock(0xA0, 13): &qc}})
 	r.a.e.mu.Lock()
 	r.a.e.raisePersistedCommitted(&QuorumCertificate{View: 405, BlockHash: wcBlock(0xA0, 40)})
 	r.a.e.mu.Unlock()
 	r.a.e.setForkHalt(func(evidence string) { *halts = append(*halts, evidence) })
 	return r, halts
+}
+
+// forgetMarker takes away the certificate of the marker.
+func (r *waitingRig) forgetMarker() {
+	r.a.e.mu.Lock()
+	defer r.a.e.mu.Unlock()
+	r.a.e.persistedCommitted = QuorumCertificate{}
+	r.a.e.ch.cover = markerCover{}
 }
 
 func (r *waitingRig) entry(h types.Hash) (c waitingCommit, ok bool) {
@@ -148,20 +142,20 @@ func TestCommitOfAnEarlierViewThanTheMarkers(t *testing.T) {
 
 // A block proposed again is committed in a later view than its header names. It is found by
 // its hash when its header comes late, also when the header of its child names a view below
-// that commit, and whether or not the certificate of the marker is at hand.
+// that commit. Without a certificate of the marker it holds the votes until then.
 func TestLateCommitOfABlockProposedAgain(t *testing.T) {
 	k, child, next := wcBlock(0xA0, 20), wcBlock(0xA0, 21), wcBlock(0xA0, 41)
 	for _, view := range []ViewNumber{205, 215, 395} { // the headers of k and its child name 200 and 210
 		for _, marker := range []bool{true, false} {
 			r, halts := lateRig(t, 2)
+			before, waits := headAllow, 1
 			if !marker {
-				r.a.e.mu.Lock()
-				r.a.e.persistedCommitted = QuorumCertificate{}
-				r.a.e.mu.Unlock()
+				r.forgetMarker()
+				before, waits = headWait, 0 // it is the highest commit
 			}
 			r.dropHeader(k)
 			r.commit(k, view)
-			r.want("it came", next, headAllow, 1, types.Hash{})
+			r.want("it came", next, before, waits, types.Hash{})
 			r.a.e.compareLateCommits()
 			r.want("met by its hash", next, headAllow, 0, types.Hash{})
 
@@ -169,7 +163,7 @@ func TestLateCommitOfABlockProposedAgain(t *testing.T) {
 			r.dropHeader(child)
 			r.commit(k, view)
 			r.a.e.compareLateCommits()
-			r.want("the child is missing", next, headAllow, 1, types.Hash{})
+			r.want("the child is missing", next, before, waits, types.Hash{})
 			r.header(child, 21, k)
 			r.a.e.compareLateCommits()
 			r.want("the child came", next, headAllow, 0, types.Hash{})
@@ -180,16 +174,13 @@ func TestLateCommitOfABlockProposedAgain(t *testing.T) {
 	}
 }
 
-// The view in the marker's header is no view of its commit. The marker's block was proposed
-// again: its header names 400, its commit is of view 405. A commit of view 402 without a
+// The marker's block was proposed again: its header names view 400, its commit is of 405. A commit of view 402 without a
 // header, and a later certificate whose headers lead down to the marker without it, are no
 // fork as long as the marker's certificate is not at hand: the commit may be below the marker.
-func TestMarkerHeaderViewShowsNoFork(t *testing.T) {
+func TestCommitOfAViewBetweenHeaderAndCertificate(t *testing.T) {
 	k, x := types.Hash{0xCC}, wcBlock(0xA0, 43)
 	r, halts := lateRig(t, 2)
-	r.a.e.mu.Lock()
-	r.a.e.persistedCommitted = QuorumCertificate{}
-	r.a.e.mu.Unlock()
+	r.forgetMarker()
 	r.commit(k, 402)
 	r.commit(x, 450)
 	r.grow(0xA0, wcBlock(0xA0, 41), 42, 43)

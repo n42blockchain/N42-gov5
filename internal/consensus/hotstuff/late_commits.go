@@ -18,6 +18,10 @@
 // headers above that block. Where a header is not here, as below the block of a join, the
 // commit is kept and nothing is decided until that header comes.
 //
+// While the view of the marker is not known (marker_view.go), a commit without a header that
+// holds the votes is looked for on the same way. Met there it is below the marker and holds
+// them no more. Not met it shows nothing, as it may be above the marker.
+//
 // The comparison runs at the start and in each round of commit_ask.go, never in a vote
 // check, and reads at most chMaxWalk headers each time.
 
@@ -45,6 +49,8 @@ type latePass struct {
 	// named are the CommitQCs in the headers read, by the block still below, the one of the
 	// earliest view for each. They are verified when one is used.
 	named map[types.Hash]*QuorumCertificate
+	// above is the highest commit when the pass began, if it was looked for too.
+	above types.Hash
 }
 
 // roomForLate makes room for a late commit: past the bound the one of the lowest view goes that
@@ -84,7 +90,7 @@ func (e *ConsensusEngine) setLate(view ViewNumber) {
 			continue
 		}
 		w.removeAt(i)
-		c.late = true
+		c.late, c.looked = true, false
 		w.add(c)
 		i = -1 // the list changed
 	}
@@ -110,14 +116,22 @@ func (e *ConsensusEngine) lookAtLate() {
 	}
 	// One whose header came has its height: settleBelowMarker compares it.
 	var open []waitingCommit
-	fresh := false
+	fresh, unknown := false, e.markerCommitView() == 0
 	for _, c := range w.list {
-		if !c.late {
+		if !c.late && !unknown {
 			continue
 		}
 		if _, _, here := e.headerOrLink(c.hash); !here {
 			open = append(open, c)
 			fresh = fresh || !c.looked
+		}
+	}
+	above := types.Hash{}
+	if rc := e.ch.aboveMarker; unknown && rc != (types.Hash{}) && rc != marker {
+		if _, _, here := e.headerOrLink(rc); !here {
+			above = rc
+			open = append(open, waitingCommit{hash: rc, view: e.ch.aboveView, looked: rc == p.above})
+			fresh = fresh || rc != p.above
 		}
 	}
 	if len(open) == 0 {
@@ -132,10 +146,10 @@ func (e *ConsensusEngine) lookAtLate() {
 		if !fresh {
 			return
 		}
-		*p = latePass{top: marker, at: marker, num: num, said: p.said}
+		*p = latePass{top: marker, at: marker, num: num, said: p.said, above: above}
 		for i := range w.list {
 			c := &w.list[i]
-			c.looked = c.looked || c.late
+			c.looked = c.looked || c.late || unknown
 		}
 		for i := range open {
 			open[i].looked = true
@@ -145,6 +159,9 @@ func (e *ConsensusEngine) lookAtLate() {
 	for steps := 0; len(open) > 0 && steps <= chMaxWalk; steps++ {
 		if i := slices.IndexFunc(open, func(c waitingCommit) bool { return c.hash == p.at }); i >= 0 {
 			w.remove(p.at)
+			if p.at == e.ch.aboveMarker {
+				e.ch.aboveMarker, e.ch.aboveWalk = types.Hash{}, lineWalk{}
+			}
 			open = slices.Delete(open, i, i+1)
 			if len(open) == 0 {
 				break
@@ -153,7 +170,10 @@ func (e *ConsensusEngine) lookAtLate() {
 		n, parent, ok := e.boundHeader(p.at)
 		if !ok || n != p.num {
 			p.stopped = true
-			if p.said != p.at {
+			if !ok && unknown && e.ch.gap == (types.Hash{}) {
+				e.ch.gap, e.ch.gapNum = p.at, p.num // it is fetched, and the way goes on
+			}
+			if p.said != p.at && !unknown {
 				p.said = p.at
 				log.Warn("hotstuff: a verified commit of an earlier view than the committed head's has no header here, and the headers of the own chain do not reach it; it is kept and holds no vote",
 					"view", open[len(open)-1].view, "block", open[len(open)-1].hash, "firstMissing", p.at, "number", p.num)
@@ -161,6 +181,9 @@ func (e *ConsensusEngine) lookAtLate() {
 			return
 		}
 		for _, c := range open {
+			if !c.late {
+				continue
+			}
 			if view, ok := e.lateBase(p.at, n, c.view); ok {
 				e.ch.fork.said = fmt.Sprintf("source: a verified commit is not on the chain of the committed head\ncommit: block %s view %d, its header is not here\n"+
 					"committed head: block %s\nits headers lead down to number %d, block %s, committed in view %d, without the commit",
@@ -168,6 +191,10 @@ func (e *ConsensusEngine) lookAtLate() {
 				e.noteForkedCommit(c.hash, n, p.at, p.top)
 				return
 			}
+		}
+		if n == 0 {
+			*p = latePass{said: p.said, above: p.above} // the others are not below the marker
+			return
 		}
 		delete(p.named, p.at)
 		p.note(e.headerCommit(p.at))

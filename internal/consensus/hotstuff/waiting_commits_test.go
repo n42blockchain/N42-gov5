@@ -107,7 +107,7 @@ func TestTwoWaitingCommits(t *testing.T) {
 					return
 				}
 				if !xHeader {
-					r.want("X has no height", child, headWait, 1, none)
+					r.want("X has no height, Y covers the marker", child, headAllow, 1, none)
 					r.header(x, 200, wcBlock(0xA0, 199))
 				}
 				for _, b := range []types.Hash{child, y, x} {
@@ -275,7 +275,7 @@ func TestOldCommitAtAJoinedMember(t *testing.T) {
 			continue
 		}
 		r.commit(wcBlock(0xA0, 1002), 1510)
-		r.want("the next commit", wcBlock(0xA0, 1003), headWait, 1, none)
+		r.want("the next commit covers the marker", wcBlock(0xA0, 1003), headAllow, 1, none)
 		r.header(old, 500, types.Hash{0xCD})
 		r.want("the next commit, the header came", wcBlock(0xA0, 1003), headAllow, 1, none)
 	}
@@ -321,8 +321,8 @@ func TestCommitBesideTheMarker(t *testing.T) {
 	}
 }
 
-// A commit without a header is found above the marker after the marker took the
-// highest one: the votes are held against it at once.
+// A commit of an earlier view than the marker's is found above the marker when its header
+// comes: the votes are held against it at once.
 func TestWaitingCommitAboveTheMarker(t *testing.T) {
 	r := newWaitingRig(t)
 	r.grow(0xA0, wcBlock(0xA0, 1), 2, 6)
@@ -331,7 +331,7 @@ func TestWaitingCommitAboveTheMarker(t *testing.T) {
 	r.commit(wcBlock(0xA0, 5), 50)
 	r.chain.commit(wcBlock(0xA0, 5))
 	next := wcBlock(0xA0, 6)
-	r.want("x has no header", next, headWait, 1, types.Hash{})
+	r.want("x has no header, the marker's commit is a later one", next, headAllow, 1, types.Hash{})
 	r.header(x, 9, wcBlock(0xB0, 8))
 	for range 2 {
 		if v := chVerdict(r.a.e, next); v == headAllow {
