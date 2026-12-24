@@ -252,6 +252,7 @@ func (e *ConsensusEngine) noteKeptCommits() {
 			continue
 		}
 		e.noteViews(qc)
+		e.compareOneView(qc) // the list can have two of one view
 		if err == nil && present && qc.BlockHash != marker {
 			e.noteVerifiedCommit(qc.BlockHash, qc.View)
 		}

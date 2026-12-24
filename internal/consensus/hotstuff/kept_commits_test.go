@@ -219,3 +219,39 @@ func TestCommitThatHoldsVotesStaysOnTheList(t *testing.T) {
 		}
 	}
 }
+
+// Two kept commits of one view for two blocks halt the member at the start, with no header of
+// either block and no evidence on disk. Two of two views do not.
+func TestTwoKeptCommitsOfOneViewHaltAStart(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		for _, views := range [][2]ViewNumber{{30, 30}, {30, 31}} {
+			t.Run(fmt.Sprintf("separate=%v/views=%v", separate, views), func(t *testing.T) {
+				m := newFFMember(t, separate, 19)
+				m.record(26, m.commits[4])
+				m.start()
+				defer func() { m.stop(false) }()
+				m.stop(false)
+				a, b := types.Hash{0xCC}, types.Hash{0xCD}
+				list, err := encodeKeptCommits([]QuorumCertificate{
+					p1CommitQC(t, m.setup, csStartIdentity, views[0], a), p1CommitQC(t, m.setup, csStartIdentity, views[1], b)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				write := func(tx kv.RwTx) error { return tx.Put(modules.HotStuffState, keptCommitsKey, list) }
+				m.update(write)
+				if separate {
+					m.updateVotes(write)
+				}
+				m.start()
+				if views[0] != views[1] {
+					if m.s.SafetyHalted() {
+						t.Fatal("halted by commits of two views")
+					}
+					return
+				}
+				m.wait("the halt with its evidence", func() bool { return m.s.SafetyHalted() && len(m.evidence()) != 0 && m.haltFile() != "" })
+				m.haltedBy(a, b)
+			})
+		}
+	}
+}

@@ -106,6 +106,9 @@ func (e *ConsensusEngine) compareOneView(qc *QuorumCertificate) {
 	if e.besideKnownCommit(qc) {
 		e.commitAgainstCert(e.ch.src.known.hash, qc.View, qc)
 	}
+	if e.ch.aboveMarker != (types.Hash{}) && e.ch.aboveOwn == qc.View {
+		e.commitAgainstCert(e.ch.aboveMarker, qc.View, qc)
+	}
 	w := e.ch.waiting.list // by rising view
 	for i := len(w) - 1; i >= 0 && w[i].view >= qc.View; i-- {
 		if w[i].view == qc.View {
