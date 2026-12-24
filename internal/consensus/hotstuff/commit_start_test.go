@@ -29,6 +29,7 @@ type csStart struct {
 	s               *Service
 	e               *ConsensusEngine
 	asked           chan struct{}
+	fetched         chan types.Hash
 	answers         []TipCommitQC
 	built           chan types.Hash
 	recordedView    ViewNumber
@@ -36,7 +37,7 @@ type csStart struct {
 }
 
 func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
-	c := &csStart{t: t, setup: newTestSetup(t, 4), db: memdb.NewTestDB(t), asked: make(chan struct{}, 64),
+	c := &csStart{t: t, setup: newTestSetup(t, 4), db: memdb.NewTestDB(t), asked: make(chan struct{}, 64), fetched: make(chan types.Hash, 64),
 		built: make(chan types.Hash, 8), recordedView: 22}
 	g := csHeader(t, c.db, 0, types.Hash{}, 0, nil)
 	c.x = csHeader(t, c.db, 1, g, 18, nil)
@@ -77,7 +78,8 @@ func (c *csStart) start(lock QuorumCertificate) {
 		c.t.Fatal(err)
 	}
 	c.s.SetBlockProducer(&retryTestProducer{parents: c.built})
-	c.s.SetCommitQCSource(func(context.Context) []TipCommitQC { c.asked <- struct{}{}; return c.answers }, nil, nil)
+	c.s.SetCommitQCSource(func(context.Context) []TipCommitQC { c.asked <- struct{}{}; return c.answers }, nil,
+		func(h types.Hash) { c.fetched <- h })
 	if err := c.s.Start(); err != nil {
 		c.t.Fatal(err)
 	}
@@ -200,6 +202,32 @@ func TestImportedHeadersCommitRaisesTheLock(t *testing.T) {
 		c.e.mu.Unlock()
 		if lock := c.e.LockedQC(); lock.View != tc.lock || known != tc.commit || c.e.CurrentView() != c.recordedView {
 			t.Fatalf("commit %d: lock %d, want %d; known %d; view %d", tc.commit, lock.View, tc.lock, known, c.e.CurrentView())
+		}
+	}
+}
+
+// Of the commits in two stored headers, of the applied and of the canonical head, the
+// higher one counts, whichever head carries it.
+func TestStartTakesTheHighestStoredCommit(t *testing.T) {
+	for _, appliedIsHigher := range []bool{true, false} {
+		c := newCSStart(t, false) // y carries the commit of view 18
+		high := p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
+		z := csHeader(t, c.db, 3, c.y, 20, &high)
+		if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+			if appliedIsHigher {
+				return rawdb.WriteQMDBApplied(tx, 3, z)
+			}
+			rawdb.WriteHeadBlockHash(tx, z)
+			return rawdb.WriteQMDBApplied(tx, 2, c.y)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c.start(c.vote(17, types.Hash{0x17}))
+		c.e.mu.Lock()
+		known := c.e.ch.src.known
+		c.e.mu.Unlock()
+		if known.view != 19 || known.hash != c.y || c.e.LockedQC().View != 19 {
+			t.Fatalf("applied head higher %v: known commit %d, lock %d, want 19", appliedIsHigher, known.view, c.e.LockedQC().View)
 		}
 	}
 }
