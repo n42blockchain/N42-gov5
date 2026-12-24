@@ -96,8 +96,12 @@ func (r *arrivedRig) timeout(view ViewNumber) *ConsensusMsg {
 
 func (r *arrivedRig) ownVote(typ ConsensusMsgType, view ViewNumber) *ConsensusMsg {
 	h := types.Hash{0x77}
-	if typ == MsgVote {
+	switch typ {
+	case MsgVote:
 		return vtfVote(r.setup, r.e, view, arrivedSelf, h)
+	case MsgProposal:
+		justify := p1VoteQC(r.t, r.setup, p1TestIdentity, repeatView-1, types.Hash{0x76})
+		return &ConsensusMsg{Type: MsgProposal, Payload: p1Proposal(r.setup, p1TestIdentity, view, h, justify, arrivedSelf)}
 	}
 	return &ConsensusMsg{Type: MsgCommitVote, Payload: &CommitVote{View: view, BlockHash: h, Voter: arrivedSelf,
 		Signature: r.setup.keys[arrivedSelf].Sign(r.e.commitSigningMessage(view, h)).Marshal()}}
@@ -222,8 +226,8 @@ func TestOwnVoteThatHasArrived(t *testing.T) {
 }
 
 // Every road looks at an own message before its age or its distance drops it. A
-// Vote or CommitVote raises the view the commit must be above; a Timeout raises
-// the floor alone, however often it comes.
+// Vote, CommitVote or Proposal raises the view the commit must be above; a Timeout
+// raises the floor alone, however often it comes. Member 3 leads both views.
 func TestOwnMessagesOnEveryRoad(t *testing.T) {
 	roads := map[string]func(*arrivedRig, *ConsensusMsg){
 		"engine": func(r *arrivedRig, m *ConsensusMsg) {
@@ -243,8 +247,8 @@ func TestOwnMessagesOnEveryRoad(t *testing.T) {
 	}
 	for name, send := range map[string]func(*arrivedRig, *ConsensusMsg){"engine": roads["engine"], "gossip": roads["gossip"],
 		"direct stream": roads["direct stream"], "request": request} {
-		for _, view := range []ViewNumber{repeatView + 40, repeatView + 5000} {
-			for _, typ := range []ConsensusMsgType{MsgVote, MsgCommitVote, MsgTimeout} {
+		for _, view := range []ViewNumber{repeatView + 43, repeatView + 5003} {
+			for _, typ := range []ConsensusMsgType{MsgVote, MsgCommitVote, MsgProposal, MsgTimeout} {
 				if name == "request" && typ != MsgTimeout {
 					continue // carries Timeouts only
 				}

@@ -22,8 +22,10 @@
 // written as ended in between. The floor at the end covers every view shown while
 // the member abstained, by two things only: a verified certificate, whose lock
 // counts by the usual rules, and a message this member signed itself, which is
-// from before the loss. A Vote or CommitVote of its own also has to lie below the
-// commit. The view that another member claims shows nothing.
+// from before the loss. A Vote, CommitVote or Proposal of its own also has to lie
+// below the commit: the proposer's own votes stay in its collectors, so that the
+// Proposal is the only trace of them. The view that another member claims shows
+// nothing.
 //
 // A floor from the operator ends the abstention at the start, without a commit:
 // if a quorum lost its records, nobody could make one. The lock of such a member
@@ -201,15 +203,15 @@ func (e *ConsensusEngine) noteOwnMessageLocked(msg *ConsensusMsg) {
 }
 
 // noteOwnSignedLocked raises the floor to the view of a message that this member
-// signed before its record was lost. A Vote or CommitVote raises the view that the
-// commit must be above as well; the record keeps that. Caller must hold e.mu.
+// signed before its record was lost. A Vote, CommitVote or Proposal raises the view
+// that the commit must be above as well; the record keeps that. Caller must hold e.mu.
 func (e *ConsensusEngine) noteOwnSignedLocked(msg *ConsensusMsg) {
 	view := messageView(*msg)
 	if !e.silentLocked() {
 		return
 	}
 	e.shownFloor = max(e.shownFloor, view)
-	voted := msg.Type == MsgVote || msg.Type == MsgCommitVote
+	voted := msg.Type == MsgVote || msg.Type == MsgCommitVote || msg.Type == MsgProposal
 	if voted && view > max(e.collectedFloor, e.leastFloor) {
 		e.leastFloor, e.leastUnwritten = view, true
 		log.Warn("hotstuff: an own vote from before this record; the abstention ends with a commit above it", "view", view, "type", msg.Type)
