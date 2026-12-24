@@ -251,6 +251,10 @@ mode appends instead.
   with the tool that began it. Tools that write
   format 2 refuse a format 3 record: they would leave its inline transfers
   unpaid.
+  In short: an extension begun with one tool is finished with a tool that
+  knows its format.
+- **Only an unused output.** An output that a member has already started on is
+  neither extended nor replayed again. The one chain 94 uses is such an output.
 - **Completion.** When H' is replayed, the run marks the record complete,
   in one transaction with the head after the extension (number, hash,
   executed state root). Then it writes `p1-extension-<H+1>-<H'>.json` and
