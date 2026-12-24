@@ -5,7 +5,9 @@ package hotstuff
 
 import (
 	"context"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -78,5 +80,74 @@ func TestUnaskedViewLimit(t *testing.T) {
 	}
 	if e.CurrentView() != ViewNumber(own) {
 		t.Fatal("a header moved the view")
+	}
+}
+
+// TestStaleViewLimit: a block is passed on down to 16 views below the last commit.
+func TestStaleViewLimit(t *testing.T) {
+	for committed, want := range map[ViewNumber]uint64{0: 0, 16: 0, 17: 1, 100: 84, math.MaxUint64: math.MaxUint64 - 16} {
+		if got := staleViewLimit(committed); got != want {
+			t.Fatalf("commit of view %d: limit %d, want %d", committed, got, want)
+		}
+	}
+}
+
+// The window of the block topic follows the view and the commit of the engine
+// and is read while the engine works.
+func TestGossipViewWindowTakesNoLock(t *testing.T) {
+	n := newRepeatNode(t, newTestSetup(t, 4), 0, "n")
+	h := gateHeader(t, 7, nil)
+	n.e.mu.Lock()
+	defer n.e.mu.Unlock()
+	if err := n.e.advanceToView(200); err != nil {
+		t.Fatal(err)
+	}
+	n.e.roundState.Commit(QuorumCertificate{View: 198, BlockHash: types.Hash{1}})
+	got := make(chan [4]uint64, 1)
+	go func() {
+		low, sure, high := n.s.GossipViewWindow(h)
+		got <- [4]uint64{low, sure, high, n.s.UnaskedViewLimit(h)}
+	}()
+	select {
+	case w := <-got:
+		if w != [4]uint64{198 - staleViewWindow, 200 + unaskedViewWindow, 200 + unaskedViewWindow, 200 + unaskedViewWindow} {
+			t.Fatalf("window %v", w)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the window waits for the engine")
+	}
+}
+
+// Without its certificate a header has the window above this member's view, with
+// one, right or not, the window above that.
+func TestGossipViewWindowByCertificate(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	n := newRepeatNode(t, setup, 0, "n")
+	view := uint64(n.e.CurrentView())
+	qc := p1CommitQC(t, setup, p1TestIdentity, ViewNumber(view)+100, types.Hash{1})
+	qc.BlockHash = types.Hash{2}
+	h := gateHeader(t, ViewNumber(view)+101, &qc)
+	if _, sure, high := n.s.GossipViewWindow(h); sure != view+unaskedViewWindow || high != view+101+unaskedViewWindow {
+		t.Fatalf("window up to %d, %d by the certificate", sure, high)
+	}
+	if l := n.s.UnaskedViewLimit(h); l != view+unaskedViewWindow {
+		t.Fatalf("limit %d by a wrong certificate", l)
+	}
+}
+
+func TestLeaderIndex(t *testing.T) {
+	p, f := namesFixture(t, &followerChain{})
+	p.hs.config.LeaderTenure = 8
+	s := &Service{engine: p.hs}
+	for view, want := range map[uint64]int{1: 0, 7: 0, 8: 1, 15: 1, 16: 2, 8 * uint64(len(p.sks)): 0} {
+		for _, c := range []interface{ LeaderIndex(uint64) (int, bool) }{s, f} {
+			if i, ok := c.LeaderIndex(view); !ok || i != want {
+				t.Errorf("%T, view %d: %d, %v", c, view, i, ok)
+			}
+		}
+	}
+	p.cfg.N42Profile = 0
+	if _, ok := s.LeaderIndex(1); ok {
+		t.Error("a leader outside profile 1")
 	}
 }

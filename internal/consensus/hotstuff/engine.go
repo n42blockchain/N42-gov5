@@ -363,6 +363,9 @@ type ConsensusEngine struct {
 	// lockHint mirrors the view of roundState's lock in the same way; the
 	// round state writes it (RoundState.shareLock).
 	lockHint atomic.Uint64
+	// committedHint mirrors the view of roundState's last committed QC in the same
+	// way (RoundState.shareCommitted).
+	committedHint atomic.Uint64
 	// viewCertObs is the view_cert client (TC gap rule R3), told of every
 	// own Timeout and every view entered. Set once before the engine runs;
 	// called under e.mu, so it must not block or take e.mu.
@@ -1525,6 +1528,7 @@ func NewConsensusEngineWithEpochManager(
 	// committed view is reported under its real view number.
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
 	e.roundState.shareLock(&e.lockHint)
+	e.roundState.shareCommitted(&e.committedHint)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
 	e.syncPacemakerCommittee()
@@ -1593,6 +1597,7 @@ func WithRecoveredState(
 	}
 	e.viewTiming = newViewTiming(e.roundState.CurrentView())
 	e.roundState.shareLock(&e.lockHint)
+	e.roundState.shareCommitted(&e.committedHint)
 	e.viewHint.Store(e.roundState.CurrentView())
 	e.reconfigMgr = NewReconfigurationManager(epochManager)
 	e.syncPacemakerCommittee()
@@ -1670,6 +1675,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	e.nameByCert(&lockedQC) // this member's own journal
 	e.nameByCert(&committedQC)
 	e.roundState.shareLock(&e.lockHint)
+	e.roundState.shareCommitted(&e.committedHint)
 	e.roundState.RecordTimeoutView(prevTimeoutView) // E7a: never lowered
 	// AM48 5a': the vote watermarks held in memory survive the new round
 	// state; RestoreVoteCommitments then only raises them.

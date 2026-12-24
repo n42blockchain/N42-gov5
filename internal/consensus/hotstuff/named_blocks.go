@@ -207,6 +207,19 @@ func (s *Service) NamedBlock(hash types.Hash) bool {
 	return named
 }
 
+// ProposedIn returns the last view whose signed proposal, or this member's journal,
+// named the block; false: none did.
+func (s *Service) ProposedIn(hash types.Hash) (view uint64, ok bool) {
+	ce := s.consensusEngine()
+	if ce == nil || ce.named == nil {
+		return 0, false
+	}
+	ce.named.mu.Lock()
+	defer ce.named.mu.Unlock()
+	v, ok := ce.named.proposed[hash]
+	return uint64(v), ok
+}
+
 // CertifiedBlock reports whether a verified certificate named the block.
 func (s *Service) CertifiedBlock(hash types.Hash) bool {
 	ce := s.consensusEngine()
@@ -226,6 +239,14 @@ func (s *Service) NearViews() (first, last uint64) {
 	}
 	return ce.nearViews()
 }
+
+// CheckBlockProposer checks, without a signature, that the header names the
+// leader of its view.
+func (s *Service) CheckBlockProposer(h block.IHeader) error { return s.engine.checkBlockProposer(h) }
+
+// LeaderIndex is the index in the fixed set of the validator that leads view;
+// false on a chain without such a set.
+func (s *Service) LeaderIndex(view uint64) (int, bool) { return s.engine.profile1Leader(view) }
 
 // CheckBlockSeal checks that the header is sealed by the leader of its view.
 // It needs no parent.

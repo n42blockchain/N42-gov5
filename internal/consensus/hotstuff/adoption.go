@@ -339,6 +339,7 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 		// that comes before qc (or a higher certificate) comes again does not
 		// cover target.
 		*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
+		e.roundState.shareCommitted(&e.committedHint)
 		return false, fmt.Errorf("hotstuff: view %d not entered, its entry could not be journalled; staying in %d (AM48 F8): %w",
 			target, from, err)
 	}
@@ -363,8 +364,9 @@ func (e *ConsensusEngine) enterAdopted(qc *QuorumCertificate, target ViewNumber,
 	unwind := func(err error) (bool, error) {
 		if e.roundState.CurrentView() == from {
 			*e.roundState, e.entryQC, e.persistedLock, e.persistedCommitted = savedRound, savedEntryQC, savedPersisted, savedCommitted
+			e.roundState.shareCommitted(&e.committedHint)
 			if committed && qc.View >= e.roundState.lastCommittedQC.View {
-				e.roundState.lastCommittedQC = qc.Clone()
+				e.roundState.setCommitted(qc.Clone())
 			}
 			log.Error("hotstuff: adopted entry not completed, in-memory adoption rolled back (AM48 1.1)",
 				"source", src.name, "view", from, "target", target, "err", err)

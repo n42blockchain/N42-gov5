@@ -193,7 +193,7 @@ func TestAppliedHeadAndLastCommitAreKeptApart(t *testing.T) {
 		binary.BigEndian.PutUint64(h[8:], uint64(i))
 		p1Event(t, e, EventBlockImported, h, last)
 		e.mu.Lock()
-		e.roundState.lastCommittedQC = QuorumCertificate{View: ViewNumber(i), BlockHash: h}
+		e.roundState.setCommitted(QuorumCertificate{View: ViewNumber(i), BlockHash: h})
 		e.mu.Unlock()
 		last = h
 		if !e.commitVoteAttested(head) || !e.commitVoteAttested(last) || !e.commitVoteAttested(lock) {

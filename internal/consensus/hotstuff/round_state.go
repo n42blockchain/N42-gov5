@@ -42,7 +42,8 @@ type RoundState struct {
 	// (E7a); journalled before the Timeout is sent and restored on restart.
 	highestTimeoutView ViewNumber
 
-	lockHint *atomic.Uint64 // follows lockedQC.View when set (shareLock)
+	lockHint      *atomic.Uint64 // follows lockedQC.View when set (shareLock)
+	committedHint *atomic.Uint64 // follows lastCommittedQC.View when set (shareCommitted)
 }
 
 // shareLock makes h follow the view of the lock, for readers without the
@@ -56,6 +57,20 @@ func (rs *RoundState) setLock(qc QuorumCertificate) {
 	rs.lockedQC = qc
 	if rs.lockHint != nil {
 		rs.lockHint.Store(qc.View)
+	}
+}
+
+// shareCommitted makes h follow the view of the last committed QC, for readers
+// without the engine's lock.
+func (rs *RoundState) shareCommitted(h *atomic.Uint64) {
+	rs.committedHint = h
+	rs.setCommitted(rs.lastCommittedQC)
+}
+
+func (rs *RoundState) setCommitted(qc QuorumCertificate) {
+	rs.lastCommittedQC = qc
+	if rs.committedHint != nil {
+		rs.committedHint.Store(qc.View)
 	}
 }
 
@@ -123,7 +138,7 @@ func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 		rs.setLock(commitQC.Clone())
 	}
 	if commitQC.View >= rs.lastCommittedQC.View {
-		rs.lastCommittedQC = commitQC.Clone()
+		rs.setCommitted(commitQC.Clone())
 	}
 	rs.consecutiveTimeouts = 0
 }
@@ -132,7 +147,7 @@ func (rs *RoundState) Commit(commitQC QuorumCertificate) {
 // (restart).
 func (rs *RoundState) setLastCommittedQC(qc *QuorumCertificate) {
 	if qc.View > rs.lastCommittedQC.View {
-		rs.lastCommittedQC = qc.Clone()
+		rs.setCommitted(qc.Clone())
 	}
 }
 
@@ -141,7 +156,7 @@ func (rs *RoundState) setLastCommittedQC(qc *QuorumCertificate) {
 // it must not stay installed, be persisted as a lock, or keep a valid later
 // commit QC from replacing it.
 func (rs *RoundState) DropLastCommittedQC() {
-	rs.lastCommittedQC = GenesisQC()
+	rs.setCommitted(GenesisQC())
 }
 
 // AdvanceView advances to a new view, resetting the phase.

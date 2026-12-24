@@ -29,6 +29,9 @@ import (
 // maxProfile1ExtraLen bounds a profile-1 header's extraData (B1).
 const maxProfile1ExtraLen = 4096
 
+// MaxProfile1ExtraLen exports B1's bound for the gossip gate.
+const MaxProfile1ExtraLen = maxProfile1ExtraLen
+
 // maxProfile1AncestorWalk bounds the walk that proves a header QC names an
 // ancestor. A QC further back than this is not walked (see checkProfile1QC).
 const maxProfile1AncestorWalk = 4096
@@ -366,27 +369,67 @@ func (h *HotStuff) checkProfile1Time(chain consensus.ChainHeaderReader, header, 
 	return nil
 }
 
+// profile1Tenure is the number of views in a row that one validator leads.
+func (h *HotStuff) profile1Tenure() uint64 {
+	if h.config == nil {
+		return 1
+	}
+	return max(h.config.LeaderTenure, 1)
+}
+
+// profile1Leader is the index of the validator that leads view.
+func (h *HotStuff) profile1Leader(view ViewNumber) (int, bool) {
+	if !h.chainConfig.IsProfile1() {
+		return 0, false
+	}
+	vs, err := h.profile1Set()
+	if err != nil || vs.IsEmpty() {
+		return 0, false
+	}
+	return int(LeaderForViewWithTenure(view, vs, h.profile1Tenure())), true
+}
+
+// checkProfile1Proposer is the part of verifyProfile1Seal that needs no
+// signature: the coinbase is the address of the leader of view.
+func (h *HotStuff) checkProfile1Proposer(header *block.Header, view ViewNumber) (*ValidatorSet, ValidatorIndex, types.Address, error) {
+	vs, err := h.profile1Set()
+	if err != nil {
+		return nil, 0, types.Address{}, fmt.Errorf("%w: %v", ErrProfile1Seal, err)
+	}
+	leader := LeaderForViewWithTenure(view, vs, h.profile1Tenure())
+	addr, err := vs.GetAddress(leader)
+	if err != nil {
+		return nil, 0, types.Address{}, fmt.Errorf("%w: %v", ErrProfile1Proposer, err)
+	}
+	if header.Coinbase != addr {
+		return nil, 0, types.Address{}, fmt.Errorf("%w: coinbase %s, leader of view %d is %s", ErrProfile1Proposer, header.Coinbase.Hex(), view, addr.Hex())
+	}
+	return vs, leader, addr, nil
+}
+
+// checkBlockProposer is checkProfile1Proposer for a header of another node.
+func (h *HotStuff) checkBlockProposer(ih block.IHeader) error {
+	hdr, ok := ih.(*block.Header)
+	if !ok || hdr == nil {
+		return errors.New("hotstuff: not a block header")
+	}
+	view, _, _, err := decodeProfile1Extra(hdr.Extra)
+	if err != nil {
+		return err
+	}
+	_, _, _, err = h.checkProfile1Proposer(hdr, view)
+	return err
+}
+
 // verifyProfile1Seal checks B2 (AM4): the proposer is the leader of the
 // header's view under the chain's tenure, the coinbase is its address, and
 // seal is its BLS signature over sealHash (keccak256 of the header RLP with
 // the last 96 extraData bytes removed). A verified header hash is cached:
 // the hash commits to the coinbase and the seal.
 func (h *HotStuff) verifyProfile1Seal(header *block.Header, view ViewNumber, seal []byte) error {
-	vs, err := h.profile1Set()
+	vs, leader, addr, err := h.checkProfile1Proposer(header, view)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrProfile1Seal, err)
-	}
-	var tenure uint64 = 1
-	if h.config != nil {
-		tenure = max(h.config.LeaderTenure, 1)
-	}
-	leader := LeaderForViewWithTenure(view, vs, tenure)
-	addr, err := vs.GetAddress(leader)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrProfile1Proposer, err)
-	}
-	if header.Coinbase != addr {
-		return fmt.Errorf("%w: coinbase %s, leader of view %d is %s", ErrProfile1Proposer, header.Coinbase.Hex(), view, addr.Hex())
+		return err
 	}
 	key := header.Hash()
 	if h.signatures != nil {

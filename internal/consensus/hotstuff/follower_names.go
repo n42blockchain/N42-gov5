@@ -60,6 +60,9 @@ func (f *DecideFollower) noteRecorded() {
 // NamedBlock reports whether a verified certificate named the block.
 func (f *DecideFollower) NamedBlock(hash types.Hash) bool { return f.CertifiedBlock(hash) }
 
+// ProposedIn is false: this node gets no proposals.
+func (f *DecideFollower) ProposedIn(types.Hash) (view uint64, ok bool) { return 0, false }
+
 // CertifiedBlock reports whether a verified certificate named the block.
 func (f *DecideFollower) CertifiedBlock(hash types.Hash) bool {
 	_, certified := f.named.has(hash)
@@ -76,6 +79,9 @@ func (f *DecideFollower) NearViews() (first, last uint64) {
 	}
 	return high + 1, high
 }
+
+// CheckBlockProposer is Service.CheckBlockProposer.
+func (f *DecideFollower) CheckBlockProposer(h block.IHeader) error { return f.hs.checkBlockProposer(h) }
 
 // CheckBlockSeal checks that the header is sealed by the leader of its view.
 // The certificate in a sealed header names its block when it verifies; the
@@ -159,6 +165,16 @@ func (f *DecideFollower) UnaskedViewLimit(h block.IHeader) uint64 {
 		return true
 	})
 }
+
+// GossipViewWindow is Service.GossipViewWindow with the view of the highest
+// verified certificate for both ends.
+func (f *DecideFollower) GossipViewWindow(h block.IHeader) (low, sure, high uint64) {
+	top := f.high.Load()
+	return staleViewLimit(top), satAdd(top, unaskedViewWindow), unaskedViewLimit(top, h, anyQC)
+}
+
+// LeaderIndex is Service.LeaderIndex.
+func (f *DecideFollower) LeaderIndex(view uint64) (int, bool) { return f.hs.profile1Leader(view) }
 
 // WatchNamedBlocks calls changed after a certificate named a block or raised
 // the view, until Stop. No lock is held. One call may stand for several
