@@ -48,9 +48,14 @@ func (bc *BlockChain) commitConflictsWithFloor(tx kv.Getter, hash, parent types.
 	if synclegacy.CommitRewrite.On() {
 		return false, nil
 	}
-	floorHash := rawdb.ReadHotStuffCommittedHead(tx)
+	raw, merr := rawdb.ReadHotStuffCommittedHeadRaw(tx)
+	if merr != nil {
+		// Not the same as no marker: the commit is not compared, so it waits and is tried again.
+		return false, fmt.Errorf("%w: commit-to-canonical: read the committed head: %w", consensus.ErrInternal, merr)
+	}
+	floorHash := types.BytesToHash(raw)
 	if floorHash == (types.Hash{}) {
-		return false, nil // nothing committed by consensus yet
+		return false, nil // nothing committed by consensus yet, or a marker of zero bytes
 	}
 	if hash == floorHash {
 		return false, nil

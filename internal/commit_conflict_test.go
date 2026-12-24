@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -469,5 +470,89 @@ func TestConflictNeedsHeadersOfTheirHash(t *testing.T) {
 	}
 	if err := f.bc.CommitToCanonical(f.a.Hash()); !errors.Is(err, consensus.ErrCommitLinkUnknown) || errors.Is(err, consensus.ErrConflictingCommit) {
 		t.Fatalf("commit: %v", err)
+	}
+}
+
+// markerReadDB fails the reads of the committed-head marker while fails is set.
+type markerReadDB struct {
+	kv.RwDB
+	fails bool
+}
+
+type markerReadTx struct {
+	kv.RwTx
+	db *markerReadDB
+}
+
+func (d *markerReadDB) Update(ctx context.Context, f func(tx kv.RwTx) error) error {
+	return d.RwDB.Update(ctx, func(tx kv.RwTx) error { return f(markerReadTx{tx, d}) })
+}
+
+func (tx markerReadTx) GetOne(table string, key []byte) ([]byte, error) {
+	if tx.db.fails && table == modules.HeadBlockKey && string(key) == "HotStuffCommittedHead" {
+		return nil, errors.New("read failed")
+	}
+	return tx.RwTx.GetOne(table, key)
+}
+
+// A read of the marker that fails is not a missing marker: no commit is carried out, neither
+// one beside the committed head nor one above it, and the error is an internal one. Without a
+// marker, and when the read works again, commits go on.
+func TestCommitWhileTheMarkerCannotBeRead(t *testing.T) {
+	f := newConflictFixture(t)
+	db := &markerReadDB{RwDB: f.bc.ChainDB}
+	f.bc.ChainDB = db
+	refused := func(when string, blocks ...*block.Block) {
+		t.Helper()
+		db.fails = true
+		before := f.view(t)
+		for _, b := range blocks {
+			if err := f.bc.CommitToCanonical(b.Hash()); !consensus.IsInternalError(err) || errors.Is(err, consensus.ErrConflictingCommit) {
+				t.Fatalf("%s, block %x: %v", when, b.Hash(), err)
+			}
+		}
+		requireSameCanon(t, before, f.view(t))
+		db.fails = false
+	}
+	refused("no marker yet", f.a)
+	if err := f.bc.CommitToCanonical(f.a.Hash()); err != nil { // the first commit of a chain
+		t.Fatal(err)
+	}
+	refused("with a marker", f.b, f.b1, f.a1)
+	if err := f.bc.CommitToCanonical(f.b1.Hash()); !errors.Is(err, consensus.ErrConflictingCommit) {
+		t.Fatalf("beside the committed head: %v", err)
+	}
+	if err := f.bc.CommitToCanonical(f.a1.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.view(t).marker; got != f.a1.Hash() {
+		t.Fatalf("marker %x", got)
+	}
+}
+
+// A marker that names no block here stays the floor: no commit is carried out until the header
+// of that block is here. One of zero bytes counts as none, and the next commit writes it.
+func TestCommitWithADamagedMarker(t *testing.T) {
+	for name, marker := range map[string][]byte{"an unknown block": bytes.Repeat([]byte{0xEE}, 32), "five bytes": {1, 2, 3, 4, 5}, "zero bytes": make([]byte, 32)} {
+		t.Run(name, func(t *testing.T) {
+			f := newConflictFixture(t)
+			if err := f.bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+				return tx.Put(modules.HeadBlockKey, []byte("HotStuffCommittedHead"), marker)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := f.view(t)
+			err := f.bc.CommitToCanonical(f.a.Hash())
+			if name == "zero bytes" {
+				if err != nil || f.view(t).marker != f.a.Hash() {
+					t.Fatalf("%v, marker %x", err, f.view(t).marker)
+				}
+				return
+			}
+			if !errors.Is(err, consensus.ErrCommitLinkUnknown) {
+				t.Fatal(err)
+			}
+			requireSameCanon(t, before, f.view(t))
+		})
 	}
 }
