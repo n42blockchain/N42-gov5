@@ -553,7 +553,7 @@ func (b *p1FeeBound) add(gasUsed uint64) error {
 	next, overflow := uint256.FromBig(misc.CalcBaseFee(b.cfg, &block.Header{Number: uint256.NewInt(1),
 		GasLimit: limit, GasUsed: min(gasUsed, limit), BaseFee: b.cur}))
 	if overflow {
-		return errors.New("base fee bound overflow")
+		next = new(uint256.Int).SetAllOne() // above every fee cap
 	}
 	b.prev, b.cur = b.cur, next
 	return nil
@@ -716,6 +716,11 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 	if err := e.dstDB.View(ctx, func(tx kv.Tx) error { return e.p1CheckTargetRules(tx) }); err != nil {
 		return false, err
 	}
+	// Skipped source blocks would leave their transactions out, and the
+	// funder transfers placed in them unpaid.
+	if from := e.cfg.FromBlock; from > resumeBlock+1 {
+		return false, fmt.Errorf("--from %d skips source blocks: the target has replayed through block %d", from, resumeBlock)
+	}
 	if !e.cfg.Profile1Extend {
 		if to > fundedTo {
 			return false, fmt.Errorf("the target pays source rewards through block %d; --to %d needs --p1-extend", fundedTo, to)
@@ -754,7 +759,7 @@ func (e *EngineV2) p1ExtendPrepare(ctx context.Context, resumeBlock uint64) (new
 		}
 		funder := crypto.PubkeyToAddress(e.cfg.Profile1PreludeKey.PublicKey)
 		if P1ExtensionDigest(last.From, last.To, last.FunderNonce, funder, P1PreludeGasPerTx(), maxFee, t.transfers, t.inline) != last.Digest {
-			return false, fmt.Errorf("--p1-extend: the credits or funder differ from the extension %d..%d the target recorded", last.From+1, last.To)
+			return false, fmt.Errorf("--p1-extend: the credits, the funder or the placement of the transfers differ from the extension %d..%d the target recorded (begun by tool %s, commit %s); finish it with the same credits and that tool", last.From+1, last.To, last.ToolVersion, last.ToolCommit)
 		}
 		if err := e.p1CheckRecord(ctx, last, true); err != nil {
 			return false, fmt.Errorf("--p1-extend: %w", err)
@@ -1215,9 +1220,14 @@ func (e *EngineV2) p1ExtendComplete(ctx context.Context, m *P1ExtensionManifest)
 			if err != nil {
 				return err
 			}
-			after := new(uint256.Int)
+			after, nonce := new(uint256.Int), uint64(0)
 			if acc != nil {
-				after = &acc.Balance
+				after, nonce = &acc.Balance, acc.Nonce
+			}
+			// Each transfer takes one nonce of the funder.
+			if want := m.FunderNonce + uint64(m.Transfers); nonce < want {
+				return fmt.Errorf("extension %d..%d: the funder's nonce is %d, %d transfers from nonce %d need %d: transfers are unpaid; the extension is not complete (restore the target from its copy before the extension)",
+					m.From+1, m.To, nonce, m.Transfers, m.FunderNonce, want)
 			}
 			c.FunderAfter = after.Dec()
 			if c.Mode == P1ExtensionModeAppend {

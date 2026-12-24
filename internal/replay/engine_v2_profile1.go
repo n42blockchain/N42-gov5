@@ -240,7 +240,8 @@ func (e *EngineV2) p1Block(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qmdb
 	// run out of gas, and later calls to that missing contract then change
 	// status or logs. cmd/replay-receipt-diff separates these classes; the
 	// full-chain result is in docs/REPLAY_V2_PROFILE1.md ("Receipt
-	// comparison against the source").
+	// comparison against the source"). A block that starts with funder
+	// transfers counts as a mismatch: its cumulative gas holds theirs.
 	if srcHeader != nil {
 		if hash.DeriveSha(block.Receipts(receipts[funder:])) == srcHeader.ReceiptHash && len(applied) == len(txs) {
 			e.stats.ReceiptMatch.Add(1)
@@ -339,10 +340,10 @@ func (e *EngineV2) p1Execute(dstTx kv.RwTx, histAgg *state.HistoryAggregator, qm
 	// would not hold their credits.
 	for i, tx := range txs[:funder] {
 		if i >= len(applied) || applied[i] != tx {
-			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d of %d (nonce %d) not applied", number, i, funder, tx.Nonce())
+			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d of %d (nonce %d, to %s) not applied", number, i, funder, tx.Nonce(), tx.To().Hex())
 		}
 		if receipts[i].Status != block.ReceiptStatusSuccessful {
-			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d (nonce %d) failed", number, i, tx.Nonce())
+			return p1Exec{}, fmt.Errorf("replay profile 1: block %d: funder transfer %d (nonce %d, to %s) failed", number, i, tx.Nonce(), tx.To().Hex())
 		}
 	}
 	requests, err := internal.ProcessExecutionBlockEndWithWriter(receipts, cfg, ibs, h, nil, noop)
