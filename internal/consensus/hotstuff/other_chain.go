@@ -75,6 +75,12 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	if e.foundBeside(h) {
 		return errCommitOtherChain
 	}
+	// The headers of h lead to the marker without an earlier commit that has no header here.
+	if c, evidence := e.passedOver(h, e.commitView(h), e.ch.waiting.list); evidence != "" {
+		e.ch.fork.said = evidence
+		e.noteForkedCommit(c.hash, 0, h, h)
+		return errCommitOtherChain
+	}
 	num, marker, present, err := e.readMarker()
 	if err != nil || !present || h == marker {
 		return nil
@@ -89,6 +95,8 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 		c.from, c.fromNum = types.Hash{}, 0
 	} else if c.from == (types.Hash{}) {
 		c.from, c.fromNum = marker, num
+		log.Warn("hotstuff: the committed head moves while a verified commit of a later view has no place, that one is compared once its header is here",
+			"block", h, "from", marker, "fromNumber", num)
 	}
 	return nil
 }

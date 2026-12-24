@@ -26,6 +26,8 @@
 package hotstuff
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
 	prometheus "github.com/n42blockchain/N42/common/metrics"
@@ -114,6 +116,7 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 	if tc := e.roundState.HighestTC(); tc != nil {
 		candidates = append(candidates, &tc.HighQC)
 	}
+	e.takeLowerCommits(append(slices.Clone(candidates), e.roundState.LockedQC()))
 	for _, qc := range candidates {
 		// An entry QC of the own view or a later one entered no view: it came
 		// while this member abstained and is kept for the floor only.
@@ -137,6 +140,39 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 			"until its header is here, a vote waits unless its block is shown to extend it", "view", qc.View, "block", qc.BlockHash)
 	}
 	return dropped
+}
+
+// takeLowerCommits gives the vote rule the CommitQCs of the record whose block has no header
+// here, by rising view: a higher commit in another place does not set a lower one aside. The
+// lowest goes to the slot, so that the record goes on naming it. Caller must hold e.mu.
+func (e *ConsensusEngine) takeLowerCommits(certs []*QuorumCertificate) {
+	if e.ch.chain == nil {
+		return
+	}
+	certs = append(certs, e.roundState.LastCommittedQC())
+	certs = slices.DeleteFunc(certs, func(qc *QuorumCertificate) bool {
+		if qc == nil || qc.View == 0 {
+			return true
+		}
+		_, _, here := e.headerOrLink(qc.BlockHash)
+		return here
+	})
+	slices.SortStableFunc(certs, func(a, b *QuorumCertificate) int { return cmp.Compare(a.View, b.View) })
+	for _, qc := range certs {
+		if e.heldCommit(qc.BlockHash) && e.ch.slot.View != 0 || !e.verifiedCommitQC(qc) {
+			continue
+		}
+		if e.ch.slot.View == 0 {
+			e.ch.slot = qc.Clone()
+		}
+		log.Warn("hotstuff: the record holds a commit without its header, the votes wait for it", "view", qc.View, "block", qc.BlockHash)
+		e.noteCommitted(qc)
+		for i := range e.ch.waiting.list {
+			if c := &e.ch.waiting.list[i]; c.hash == qc.BlockHash {
+				c.late = false // it held the votes before the stop
+			}
+		}
+	}
 }
 
 func (e *ConsensusEngine) raisePersistedCommitted(qc *QuorumCertificate) {

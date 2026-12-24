@@ -586,10 +586,12 @@ func TestFoundForkNeedsProof(t *testing.T) {
 	}
 }
 
-// A commit and a later lock are proof of two chains only by headers of their own hash.
-// Until then the votes wait and nothing is written; a repaired header ends the wait.
+// A commit and a later lock are proof of two chains only by headers of their own hash, and
+// halt the member only if the lock is a CommitQC too. Until then the votes wait and nothing
+// is written; a repaired header ends the wait.
 func TestCommitBesideTheLockNeedsProof(t *testing.T) {
-	for _, beside := range []bool{true, false} {
+	for _, kind := range []string{"two commits", "a lock of the first round", "a wrong header"} {
+		beside, halt := kind != "a wrong header", kind == "two commits"
 		m := newFFMember(t, false, 19)
 		m.store(m.k)
 		commit := m.commits[2] // of block 2, below the lock on block 4
@@ -610,12 +612,15 @@ func TestCommitBesideTheLockNeedsProof(t *testing.T) {
 		halts := 0
 		e.setForkHalt(func(string) { halts++ })
 		lock := p1VoteQC(t, m.setup, csStartIdentity, 27, m.chain[4].Hash())
+		if halt {
+			lock = p1CommitQC(t, m.setup, csStartIdentity, 27, m.chain[4].Hash())
+		}
 		e.mu.Lock()
 		e.roundState.UpdateLockedQC(&lock)
 		e.ch.src.known.hash, e.ch.src.known.view = commit.BlockHash, commit.View
 		e.mu.Unlock()
-		if err := e.commitAgainstLock(); (err != nil) != beside || halts != map[bool]int{true: 1}[beside] {
-			t.Fatalf("beside %v: %v, %d halts", beside, err, halts)
+		if err := e.commitAgainstLock(); (err != nil) != halt || halts != map[bool]int{true: 1}[halt] {
+			t.Fatalf("%s: %v, %d halts", kind, err, halts)
 		}
 		m.store(m.chain[5])
 		if v := chVerdict(e, m.chain[5].Hash()); v != headWait {

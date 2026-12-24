@@ -104,23 +104,29 @@ func TestStartTakesTheStoredCommit(t *testing.T) {
 }
 
 // The stored commit is compared with the lock at the start, although the member need
-// not wait for one: two chains halt it.
+// not wait for one. A lock of a later view on another chain holds the votes, and halts the
+// member if it is a CommitQC too.
 func TestStartComparesTheStoredCommitWithTheLock(t *testing.T) {
-	for _, conflict := range []bool{false, true} {
+	for _, kind := range []string{"one chain", "two chains", "two commits"} {
 		c := newCSStart(t, false)
 		lock := c.vote(20, c.y)
-		if conflict {
+		if kind != "one chain" {
 			// The commit is on y, one view below a lock on the block beside it.
 			c.commit = p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
 			z := csHeader(t, c.db, 3, c.y, 20, &c.commit)
 			if err := c.db.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeadBlockHash(tx, z); return nil }); err != nil {
 				t.Fatal(err)
 			}
-			lock = c.vote(21, c.beside)
+			if lock = c.vote(21, c.beside); kind == "two commits" {
+				lock = p1CommitQC(t, c.setup, csStartIdentity, 21, c.beside)
+			}
 		}
 		c.start(lock)
-		if c.s.SafetyHalted() != conflict {
-			t.Fatalf("halted %v, want %v", c.s.SafetyHalted(), conflict)
+		if c.s.SafetyHalted() != (kind == "two commits") {
+			t.Fatalf("%s: halted %v", kind, c.s.SafetyHalted())
+		}
+		if v := chVerdict(c.e, c.y); kind == "two chains" && v != headWait {
+			t.Fatalf("%s: %v, want wait", kind, v)
 		}
 	}
 }

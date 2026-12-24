@@ -136,6 +136,8 @@ type committedHeadState struct {
 	forked types.Hash
 	// fork: the two commits of forked, and the halt they lead to (found_fork.go).
 	fork foundFork
+	// holdSaid is when the log last named the commit that the votes wait for.
+	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row
 	// names another block than the one asked for.
 	gap    types.Hash
@@ -335,6 +337,18 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 	if e.ch.chain == nil {
 		return headAllow, 0, types.Hash{}
 	}
+	v, num, hash := e.checkHighestCommit(blockHash)
+	if v == headAllow {
+		if c, held := e.heldByLower(blockHash); held {
+			return headWait, 0, c
+		}
+	}
+	return v, num, hash
+}
+
+// checkHighestCommit is checkCommittedHead for the highest commit alone. Caller must hold
+// e.mu.
+func (e *ConsensusEngine) checkHighestCommit(blockHash types.Hash) (headVerdict, uint64, types.Hash) {
 	cNum, cHash, have, v := e.committedHead()
 	if v != headAllow {
 		if rc := e.ch.aboveMarker; e.profile1() && cHash == rc && rc != (types.Hash{}) &&
@@ -870,6 +884,26 @@ func (c *DBCommittedChain) HeaderInfo(hash types.Hash) (number uint64, parent ty
 		return nil
 	})
 	return number, parent, ok
+}
+
+// headerViewReader is a CommittedChainReader that knows the view a header was sealed for.
+type headerViewReader interface {
+	HeaderView(hash types.Hash) ViewNumber
+}
+
+// HeaderView is the view in the profile 1 header of hash, 0 if it cannot be read.
+func (c *DBCommittedChain) HeaderView(hash types.Hash) (view ViewNumber) {
+	_ = c.db.View(c.ctx, func(tx kv.Tx) error {
+		if n := rawdb.ReadHeaderNumber(tx, hash); n != nil {
+			if hdr := rawdb.ReadHeader(tx, hash, *n); hdr != nil {
+				if v, _, _, err := decodeProfile1Extra(hdr.Extra); err == nil {
+					view = v
+				}
+			}
+		}
+		return nil
+	})
+	return view
 }
 
 // CanonicalHash implements CommittedChainReader.

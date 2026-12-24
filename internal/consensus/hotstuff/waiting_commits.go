@@ -19,6 +19,7 @@
 package hotstuff
 
 import (
+	"fmt"
 	"math"
 	"slices"
 
@@ -51,6 +52,9 @@ type waitingCommit struct {
 	// num is its height, once placed (its header was found).
 	num    uint64
 	placed bool
+	// late: it came after the marker's commit of a later view. It holds no vote then: it is
+	// below the marker, or the marker was past it before it was known.
+	late bool
 }
 
 // markerPass goes down the marker's headers once for all commits below the marker:
@@ -146,7 +150,7 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 	if view < e.ch.aboveView {
 		// It comes late, so the walks may have passed its height: begin again. The
 		// marker may have passed the higher one since; this one waits all the same.
-		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h)})
+		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h), late: view <= e.markerView()})
 		e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 		for i := range e.ch.waiting.list {
 			e.ch.waiting.list[i].walk = newLineWalk(e.ch.waiting.list[i].hash)
@@ -202,6 +206,17 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			}
 			at.next = parent
 		}
+		if at := &e.ch.aboveWalk; !present && at.lowest <= 1 {
+			if _, genesis, _, ok := e.commitBase(); ok && at.next != genesis {
+				e.noteForkedCommit(e.ch.aboveMarker, 0, genesis, genesis)
+			}
+		}
+		if len(w.list) > 0 && (!present && e.ch.aboveWalk.lowest <= 1 || present && e.ch.aboveWalk.next == marker) {
+			if c, evidence := e.passedOver(e.ch.aboveMarker, e.ch.aboveView, w.list); evidence != "" {
+				e.ch.fork.said = evidence
+				e.noteForkedCommit(c.hash, 0, e.ch.aboveMarker, e.ch.aboveMarker)
+			}
+		}
 	}
 	for range min(waitingCommitsPerCheck, len(w.list)) {
 		if w.turn >= len(w.list) {
@@ -228,6 +243,137 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 	if present {
 		e.settleBelowMarker(markerNum, marker)
 	}
+}
+
+// commitBase is the block that the known commits are placed on, with the view of its
+// commit: the marker, or genesis on a chain without one while nothing was committed here. A
+// member that did commit gets its marker at the start (writeMissingMarker). Caller must hold
+// e.mu.
+func (e *ConsensusEngine) commitBase() (num uint64, h types.Hash, view ViewNumber, ok bool) {
+	num, h, present, err := e.readMarker()
+	if err != nil {
+		return 0, h, 0, false
+	}
+	if present {
+		view = e.markerView()
+		return num, h, view, view != 0
+	}
+	if at, err := e.ch.chain.AtGenesis(); err != nil || !at || e.persistedCommitted.View != 0 {
+		return 0, h, 0, false
+	}
+	h, ok = e.ch.chain.CanonicalHash(0)
+	return 0, h, 0, ok
+}
+
+// passedOver returns a known commit without a header that is not on the chain of top, a
+// block with a verified certificate of view whose headers lead down to the base. Members
+// locked on a commit are in every later certificate, so a commit of a view between those of
+// the base and of top is on that chain, or these are two chains. A certificate of an earlier
+// view than the commit shows nothing. Without the view of the base the member goes on
+// waiting for the header. Caller must hold e.mu.
+func (e *ConsensusEngine) passedOver(top types.Hash, view ViewNumber, open []waitingCommit) (c waitingCommit, evidence string) {
+	num, base, baseView, ok := e.commitBase()
+	if !ok || e.ch.forked != (types.Hash{}) {
+		return c, ""
+	}
+	open = slices.DeleteFunc(slices.Clone(open), func(c waitingCommit) bool {
+		if c.view <= baseView || c.view >= view {
+			return true
+		}
+		_, _, here := e.headerOrLink(c.hash)
+		return here
+	})
+	if len(open) == 0 {
+		return c, ""
+	}
+	// The base is looked for with them: only a chain that leads to it shows anything.
+	rest := e.followDown(top, append(open, waitingCommit{hash: base}), num)
+	if len(rest) == 0 || slices.ContainsFunc(rest, func(c waitingCommit) bool { return c.hash == base }) {
+		return c, ""
+	}
+	c = rest[0]
+	return c, fmt.Sprintf("source: a verified commit is not on the chain of a later certificate\ncommit: block %s view %d, its header is not here\n"+
+		"later certificate: block %s view %d\nthe headers of the later one lead to the committed head %s number %d view %d without the first one",
+		c.hash.Hex(), uint64(c.view), top.Hex(), uint64(view), base.Hex(), num, uint64(baseView))
+}
+
+// belowTheLock looks at the lock while a commit has no header here. missing is the first
+// block without a header below the lock's. leftOut: the lock is of a later view and its
+// headers lead down without the commit. The lock is mostly a certificate of the first round,
+// so the votes are held and it is said, and the halt waits for the commit's header. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) belowTheLock() (missing types.Hash, leftOut string) {
+	open := slices.DeleteFunc(e.openCommits(types.Hash{}, e.canonicalHeadHash()), func(c waitingCommit) bool {
+		_, _, here := e.headerOrLink(c.hash)
+		return here
+	})
+	lock := e.highestLock()
+	if len(open) == 0 || lock.View == 0 || e.heldCommit(lock.BlockHash) {
+		return types.Hash{}, ""
+	}
+	if missing = e.missingLink(lock.BlockHash); missing != (types.Hash{}) {
+		return missing, ""
+	}
+	_, leftOut = e.passedOver(lock.BlockHash, lock.View, open)
+	return types.Hash{}, leftOut
+}
+
+// markerView is the view of a verified commit of the marker's block, or of its header, 0 if
+// neither is known. Caller must hold e.mu.
+func (e *ConsensusEngine) markerView() ViewNumber {
+	if e.ch.chain == nil {
+		return 0
+	}
+	_, marker, present, err := e.readMarker()
+	if err != nil || !present {
+		return 0
+	}
+	for _, qc := range []*QuorumCertificate{&e.persistedCommitted, e.roundState.LastCommittedQC()} {
+		if qc.BlockHash == marker {
+			return qc.View
+		}
+	}
+	if k := e.ch.src.known; k.hash == marker {
+		return k.view
+	}
+	// Without a certificate at hand, the view its header was sealed for: no commit of the
+	// block is of an earlier one, and none of its ancestors' is of that view or a later one.
+	if c, ok := e.ch.chain.(headerViewReader); ok {
+		return c.HeaderView(marker)
+	}
+	return 0
+}
+
+// heldByLower returns a waiting commit that a vote for h waits for: its header is not here
+// or it is above the marker, and h is not shown to stand on it. A higher commit does not
+// set it aside. Caller must hold e.mu.
+func (e *ConsensusEngine) heldByLower(h types.Hash) (types.Hash, bool) {
+	if !e.profile1() || len(e.ch.waiting.list) == 0 {
+		return types.Hash{}, false
+	}
+	num, _, _, err := e.readMarker()
+	if err != nil {
+		return types.Hash{}, true
+	}
+	open := slices.DeleteFunc(slices.Clone(e.ch.waiting.list), func(c waitingCommit) bool {
+		return c.late || c.placed && c.num <= num // settleWaitingCommits looks for the headers, some in each check
+	})
+	for steps := 0; len(open) > 0 && steps <= chMaxWalk; steps++ {
+		if h == e.ch.aboveMarker {
+			h = e.ch.aboveWalk.next // no waiting commit is between the two
+		}
+		open = slices.DeleteFunc(open, func(c waitingCommit) bool { return c.hash == h })
+		n, _, here := e.headerOrLink(h)
+		parent, ok := e.parentForWalk(h)
+		if !ok || here && n <= num {
+			break
+		}
+		h = parent
+	}
+	if len(open) == 0 {
+		return types.Hash{}, false
+	}
+	return open[0].hash, true
 }
 
 // settleBelowMarker looks for the placed commits at or below the marker on its

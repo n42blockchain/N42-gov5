@@ -98,7 +98,7 @@ func TestTwoWaitingCommits(t *testing.T) {
 				r.want("nothing linked", wcBlock(0xB0, 2), headWait, 1, none)
 				r.header(y, 210, wcBlock(0xA0, 209))
 				r.header(child, 211, y)
-				r.want("Y's header is here", child, headAllow, 1, none)
+				r.want("Y's header is here", child, headWait, 1, none)
 				r.grow(0xA0, wcBlock(0xA0, 1), 2, 209)
 				if onChain {
 					r.want("X is on Y's chain", child, headAllow, 0, none)
@@ -107,7 +107,7 @@ func TestTwoWaitingCommits(t *testing.T) {
 					return
 				}
 				if !xHeader {
-					r.want("X has no height", child, headAllow, 1, none)
+					r.want("X has no height", child, headWait, 1, none)
 					r.header(x, 200, wcBlock(0xA0, 199))
 				}
 				for _, b := range []types.Hash{child, y, x} {
@@ -245,7 +245,8 @@ func joinedRig(t *testing.T) *waitingRig {
 }
 
 // An old commit below the first canonical row can never be linked. It waits on the
-// list and holds no vote, before the member's first commit and after it.
+// list and holds no vote, unless its header is missing and nothing says that the marker was
+// past it when it came.
 func TestOldCommitAtAJoinedMember(t *testing.T) {
 	none, old := types.Hash{}, types.Hash{0xCC}
 	r := joinedRig(t)
@@ -255,7 +256,7 @@ func TestOldCommitAtAJoinedMember(t *testing.T) {
 	r.want("a fork of the marker", wcBlock(0xB0, 1002), headWait, 1, none)
 
 	// Without its header, before the member's first commit, it is the highest one and
-	// the next block waits until that header or the next commit comes. A higher lock does not
+	// the next block waits until that header comes. A higher lock or commit does not
 	// show where the old one stands.
 	for _, headerComes := range []bool{true, false} {
 		r := joinedRig(t)
@@ -274,7 +275,9 @@ func TestOldCommitAtAJoinedMember(t *testing.T) {
 			continue
 		}
 		r.commit(wcBlock(0xA0, 1002), 1510)
-		r.want("the next commit", wcBlock(0xA0, 1003), headAllow, 1, none)
+		r.want("the next commit", wcBlock(0xA0, 1003), headWait, 1, none)
+		r.header(old, 500, types.Hash{0xCD})
+		r.want("the next commit, the header came", wcBlock(0xA0, 1003), headAllow, 1, none)
 	}
 
 	for _, stored := range []bool{true, false} {
@@ -328,7 +331,7 @@ func TestWaitingCommitAboveTheMarker(t *testing.T) {
 	r.commit(wcBlock(0xA0, 5), 50)
 	r.chain.commit(wcBlock(0xA0, 5))
 	next := wcBlock(0xA0, 6)
-	r.want("x has no header", next, headAllow, 1, types.Hash{})
+	r.want("x has no header", next, headWait, 1, types.Hash{})
 	r.header(x, 9, wcBlock(0xB0, 8))
 	for range 2 {
 		if v := chVerdict(r.a.e, next); v == headAllow {

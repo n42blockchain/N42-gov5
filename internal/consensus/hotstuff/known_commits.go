@@ -181,14 +181,14 @@ func (e *ConsensusEngine) onlyLinked(h types.Hash) bool {
 	if _, _, stored := e.ch.chain.HeaderInfo(h); stored {
 		return false
 	}
-	num, _, present, err := e.readMarker()
-	return err == nil && present && l.num > num
+	num, _, _, err := e.readMarker()
+	return err == nil && l.num > num
 }
 
 // missingLink is the first block below h, above the marker, whose header is not here, if h
-// is held back (onlyLinked). Its header may show where h stands. Caller must hold e.mu.
+// has a header here. That header may show where h stands. Caller must hold e.mu.
 func (e *ConsensusEngine) missingLink(h types.Hash) types.Hash {
-	if !e.onlyLinked(h) {
+	if _, _, here := e.headerOrLink(h); !here {
 		return types.Hash{}
 	}
 	num, _, _, err := e.readMarker()

@@ -117,7 +117,7 @@ func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Has
 	if _, _, known := e.headerOrLink(h); known {
 		return h, true
 	}
-	if markerNum, _, present, err := e.readMarker(); err != nil || !present || num > markerNum && !above {
+	if markerNum, _, _, err := e.readMarker(); err != nil || num > markerNum && !above {
 		return h, true
 	}
 	if l.known == nil {

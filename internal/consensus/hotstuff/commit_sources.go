@@ -16,6 +16,7 @@ package hotstuff
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -43,6 +44,9 @@ type commitSources struct {
 	// unproven: they seem to be, but it is not proven. The votes wait, and each round
 	// of commit_ask.go looks again.
 	unproven bool
+	// leftOut says that the lock, a certificate of the first round, is of a later view than
+	// a verified commit and not on its chain. unproven is set with it.
+	leftOut string
 	// markerErr and storedErr are the errors logged of the marker and of the stored
 	// commit, empty while the source can be used.
 	markerErr, storedErr string
@@ -95,7 +99,7 @@ func (e *ConsensusEngine) sourceOfCommits(present, unreadable bool) bool {
 // another source vote again: its lock is not above it, or the lock's block is c or a
 // descendant. Two chains are kept as a conflict. Caller must hold e.mu.
 func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
-	e.ch.src.unproven = false
+	e.ch.src.unproven, e.ch.src.leftOut = false, ""
 	lock := e.highestLock()
 	if view > lock.View || lock.BlockHash == c {
 		return true
@@ -123,7 +127,9 @@ func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
 		}
 	}
 	if !e.commitBesideLock(c, view, lock) {
-		e.ch.src.unproven = true
+		if e.ch.src.unproven = true; e.ch.src.leftOut != "" {
+			return false // sayHold names it
+		}
 		log.Warn("hotstuff: a verified commit and the lock are not shown to be on one chain, a signature or a header is missing; the votes wait",
 			"committedBlock", c, "committedView", view, "lock", lock.BlockHash, "lockView", lock.View)
 		return false
@@ -133,6 +139,25 @@ func (e *ConsensusEngine) endsWait(c types.Hash, view ViewNumber) bool {
 	log.Error("ALARM hotstuff: a verified commit and the lock are on different chains; no block gets a vote",
 		"committedBlock", c, "committedView", view, "lock", lock.BlockHash, "lockView", lock.View)
 	return false
+}
+
+// lockBesideCommit compares the last commit with a lock that came since, or was there first
+// while the commit's header was missing. Headers that show the two on two chains hold the
+// votes, and halt the member where commitBesideLock says so. Caller must hold e.mu.
+func (e *ConsensusEngine) lockBesideCommit() {
+	s, last, lock := &e.ch.src, e.roundState.LastCommittedQC(), e.highestLock()
+	if s.conflict != nil || e.ch.forked != (types.Hash{}) || last.View == 0 || lock.View < last.View || lock.BlockHash == last.BlockHash ||
+		lock.View > last.View && !e.compareByHeaders(last.BlockHash, lock.BlockHash).beside() {
+		return
+	}
+	if e.commitBesideLock(last.BlockHash, last.View, lock) {
+		num, _, _ := e.headerOrLink(last.BlockHash)
+		lockNum, _, _ := e.headerOrLink(lock.BlockHash)
+		s.conflict = &consensus.ConflictingCommitError{Target: last.BlockHash, TargetNumber: num, Height: min(num, lockNum),
+			Committed: lock.BlockHash, Incoming: last.BlockHash, CommittedHead: lock.BlockHash, CommittedHeadNumber: lockNum}
+	} else if s.leftOut != "" {
+		s.unproven = true
+	}
 }
 
 // highestLock is the lock, or the entry certificate if that is higher and its block
@@ -180,6 +205,15 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 		e.endsWait(s.known.hash, s.known.view)
 	}
 	e.committedHead()
+	e.lockBesideCommit()
+	missing, leftOut := e.belowTheLock()
+	if s.leftOut != "" {
+		leftOut = s.leftOut
+	}
+	if missing != (types.Hash{}) {
+		need = e.askForHeader(need, missing, 0)
+	}
+	e.sayHold(missing, leftOut)
 	e.proveFork()
 	if s.conflict != nil {
 		return true, nil, s.conflict
@@ -208,6 +242,35 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 		}
 	}
 	return s.waitsForCommit || s.unproven, need, nil
+}
+
+// holdLogEvery is the time between two lines about a commit that the votes wait for.
+const holdLogEvery = time.Minute
+
+// sayHold names the lowest known commit without a header, as long as there is one. missing
+// is the block that is not here below the lock, if any, leftOut what belowTheLock found.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) sayHold(missing types.Hash, leftOut string) {
+	if time.Since(e.ch.holdSaid) < holdLogEvery {
+		return
+	}
+	if e.ch.src.waitsForCommit {
+		e.ch.holdSaid = time.Now()
+		log.Error("hotstuff: no committed head is known here: no marker that can be read, not at genesis, and no commit in the record or the stored headers can be used; no vote is given until a verified commit comes, the peers are asked")
+		return
+	}
+	if leftOut != "" {
+		e.ch.holdSaid = time.Now()
+		log.Error("hotstuff: a later certificate is not on the chain of a verified commit; no vote is given", "evidence", leftOut)
+		return
+	}
+	for _, c := range e.openCommits(types.Hash{}, e.canonicalHeadHash()) {
+		if _, _, here := e.headerOrLink(c.hash); !here && !c.late {
+			e.ch.holdSaid = time.Now()
+			log.Warn("hotstuff: the votes wait for the header of a verified commit, it is asked for", "view", c.view, "block", c.hash, "missingBelowTheLock", missing)
+			return
+		}
+	}
 }
 
 // lockMissing reports whether h is the block of the lock, or of the entry

@@ -123,20 +123,21 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 		conflict bool
 		wantLock ViewNumber
 		unsigned bool // the signatures of the lock are not good
+		held     bool // two chains, by a certificate of the first round: the votes wait
 	}{
 		{name: "a: above the lock", lock: 18, lockOn: aaHash(18), commit: 19, ends: true, wantLock: 19},
 		{name: "a: above a genesis lock, header missing", commit: 19, missing: aaHash(19), ends: true, wantLock: 19},
 		{name: "a: the lock itself", lock: 19, lockOn: aaHash(19), commit: 19, ends: true, wantLock: 19},
 		{name: "b: the lock's block descends", lock: 20, lockOn: aaHash(20), commit: 18, ends: true, wantLock: 20},
 		{name: "b: the lock on the same block", lock: 20, lockOn: aaHash(19), commit: 19, ends: true, wantLock: 20},
-		{name: "neither: another chain", lock: 20, lockOn: types.Hash{0xB2}, commit: 19, conflict: true, wantLock: 20},
+		{name: "neither: another chain", lock: 20, lockOn: types.Hash{0xB2}, commit: 19, held: true, wantLock: 20},
 		{name: "neither: the same view, another block", lock: 19, lockOn: types.Hash{0xB1}, commit: 19, conflict: true, wantLock: 19},
 		{name: "neither: another chain, by a lock that does not verify", lock: 20, lockOn: types.Hash{0xB2}, commit: 19, wantLock: 20, unsigned: true},
 		{name: "neither: the same view, by a lock that does not verify", lock: 19, lockOn: types.Hash{0xB1}, commit: 19, wantLock: 19, unsigned: true},
 		{name: "neither: the lock's header is missing", lock: 20, lockOn: aaHash(20), commit: 19, missing: aaHash(20), wantLock: 20},
 		{name: "a: an entry certificate without its block is no lock", entry: aaHash(20), commit: 19, missing: aaHash(20), ends: true, wantLock: 19},
 		{name: "b: the entry certificate's block descends", entry: aaHash(20), commit: 19, ends: true, wantLock: 19},
-		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, conflict: true},
+		{name: "neither: the entry certificate is on another chain", entry: types.Hash{0xB2}, commit: 19, held: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := aaNew(t, 0, 21, 1)
@@ -193,7 +194,10 @@ func TestAnOldCommitQCEndsTheWait(t *testing.T) {
 				}
 				return
 			}
-			if tc.unsigned {
+			if tc.held != (a.e.ch.src.leftOut != "") {
+				t.Fatalf("held by %q", a.e.ch.src.leftOut)
+			}
+			if tc.unsigned || tc.held {
 				if len(need) != 0 {
 					t.Fatalf("needs %x", need)
 				}
