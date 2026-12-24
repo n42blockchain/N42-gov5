@@ -898,24 +898,39 @@ func (c *DBCommittedChain) HeaderInfo(hash types.Hash) (number uint64, parent ty
 	return number, parent, ok
 }
 
-// headerViewReader is a CommittedChainReader that knows the view a header was sealed for.
-type headerViewReader interface {
+// headerExtraReader is a CommittedChainReader that knows what a profile 1 header carries: the
+// view it was sealed for, which is not the view of its block's commit, and the CommitQC of an
+// ancestor.
+type headerExtraReader interface {
 	HeaderView(hash types.Hash) ViewNumber
+	HeaderCommit(hash types.Hash) *QuorumCertificate
 }
 
 // HeaderView is the view in the profile 1 header of hash, 0 if it cannot be read.
-func (c *DBCommittedChain) HeaderView(hash types.Hash) (view ViewNumber) {
+func (c *DBCommittedChain) HeaderView(hash types.Hash) ViewNumber {
+	view, _ := c.headerExtra(hash)
+	return view
+}
+
+// HeaderCommit is the certificate in the profile 1 header of hash, not verified, nil if
+// there is none.
+func (c *DBCommittedChain) HeaderCommit(hash types.Hash) *QuorumCertificate {
+	_, qc := c.headerExtra(hash)
+	return qc
+}
+
+func (c *DBCommittedChain) headerExtra(hash types.Hash) (view ViewNumber, qc *QuorumCertificate) {
 	_ = c.db.View(c.ctx, func(tx kv.Tx) error {
 		if n := rawdb.ReadHeaderNumber(tx, hash); n != nil {
 			if hdr := rawdb.ReadHeader(tx, hash, *n); hdr != nil {
-				if v, _, _, err := decodeProfile1Extra(hdr.Extra); err == nil {
-					view = v
+				if v, q, _, err := decodeProfile1Extra(hdr.Extra); err == nil {
+					view, qc = v, q
 				}
 			}
 		}
 		return nil
 	})
-	return view
+	return view, qc
 }
 
 // CanonicalHash implements CommittedChainReader.

@@ -4,13 +4,19 @@
 // Verified commits without a header here, of a view not above the one of the marker's
 // commit, profile 1 only.
 //
-// Views rise along a chain, so such a commit is an ancestor of the marker's block, or the
-// two chains part below the marker already. It holds no vote. It is kept, its header is
-// asked for, and it is compared. Its own header is not needed for that: the headers of the
-// marker's chain are followed down, each checked against its hash, to the first one that
-// was sealed for a view not above the commit's. That block is the commit, or these are two
-// chains and the member halts. Where a header is not here, as below the block of a join,
-// the commit is kept and nothing is decided until that header comes.
+// The view of a commit is the one of its certificate. The view in a header says nothing
+// about it: a block can be proposed again in a later view, so its certificate can be of a
+// later view than its header, and of a later one than the header of its child.
+//
+// Of two verified commits the one of the later view extends the other, or these are two
+// chains. So such a commit is an ancestor of the marker's block, or the chains part below
+// the marker already. It holds no vote. It is kept, its header is asked for, and it is
+// compared, by hash only. Its own header is not needed for that: the headers of the
+// marker's chain are followed down, each checked against its hash. The commit is met, or
+// they lead to a committed block with a certificate of an earlier view, or to genesis,
+// without it: then these are two chains and the member halts. Such certificates are in the
+// headers above that block. Where a header is not here, as below the block of a join, the
+// commit is kept and nothing is decided until that header comes.
 //
 // The comparison runs at the start and in each round of commit_ask.go, never in a vote
 // check, and reads at most chMaxWalk headers each time.
@@ -36,6 +42,9 @@ type latePass struct {
 	num     uint64     // the height of at
 	stopped bool       // the header of at is not here
 	said    types.Hash // the block of the last line about that
+	// named are the CommitQCs in the headers read, by the block still below, the one of the
+	// earliest view for each. They are verified when one is used.
+	named map[types.Hash]*QuorumCertificate
 }
 
 // roomForLate makes room for a late commit: past the bound the one of the lowest view goes that
@@ -92,8 +101,7 @@ func (e *ConsensusEngine) compareLateCommits() {
 func (e *ConsensusEngine) lookAtLate() {
 	w := &e.ch.waiting
 	p := &w.latePass
-	views, ok := e.ch.chain.(headerViewReader)
-	if !ok || !e.profile1() || e.ch.forked != (types.Hash{}) {
+	if e.ch.chain == nil || !e.profile1() || e.ch.forked != (types.Hash{}) {
 		return
 	}
 	num, marker, present, err := e.readMarker()
@@ -152,19 +160,62 @@ func (e *ConsensusEngine) lookAtLate() {
 			}
 			return
 		}
-		view := views.HeaderView(p.at)
 		for _, c := range open {
-			if n == 0 || view != 0 && view <= c.view {
+			if view, ok := e.lateBase(p.at, n, c.view); ok {
 				e.ch.fork.said = fmt.Sprintf("source: a verified commit is not on the chain of the committed head\ncommit: block %s view %d, its header is not here\n"+
-					"committed head: block %s\nits chain has no block between that and number %d, block %s of view %d, that is the commit",
+					"committed head: block %s\nits headers lead down to number %d, block %s, committed in view %d, without the commit",
 					c.hash.Hex(), uint64(c.view), p.top.Hex(), n, p.at.Hex(), uint64(view))
 				e.noteForkedCommit(c.hash, n, p.at, p.top)
 				return
 			}
 		}
+		delete(p.named, p.at)
+		p.note(e.headerCommit(p.at))
 		p.at, p.num = parent, n-1
 	}
 	if len(open) == 0 {
 		*p = latePass{said: p.said}
 	}
+}
+
+func (p *latePass) note(qc *QuorumCertificate) {
+	if qc == nil {
+		return
+	}
+	old, ok := p.named[qc.BlockHash]
+	if ok && old.View <= qc.View || !ok && len(p.named) >= maxNamedBlocks {
+		return
+	}
+	if p.named == nil {
+		p.named = make(map[types.Hash]*QuorumCertificate)
+	}
+	p.named[qc.BlockHash] = qc
+}
+
+// lateBase reports whether the block h at height n of the marker's chain is committed with a
+// certificate of an earlier view than view, and of which: a commit of view is not below h
+// then. Genesis is, in view 0. Caller must hold e.mu.
+func (e *ConsensusEngine) lateBase(h types.Hash, n uint64, view ViewNumber) (ViewNumber, bool) {
+	if n == 0 {
+		return 0, true
+	}
+	named := e.ch.waiting.latePass.named
+	qc := named[h]
+	if qc == nil || qc.View >= view {
+		return 0, false
+	}
+	if err := e.checkCommitQCLocked(qc); err != nil {
+		delete(named, h)
+		return 0, false
+	}
+	return qc.View, true
+}
+
+// headerCommit is the certificate in the stored header of h, nil if there is none. It is not
+// verified. Caller must hold e.mu.
+func (e *ConsensusEngine) headerCommit(h types.Hash) *QuorumCertificate {
+	if c, ok := e.ch.chain.(headerExtraReader); ok {
+		return c.HeaderCommit(h)
+	}
+	return nil
 }
