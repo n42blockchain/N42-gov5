@@ -136,6 +136,7 @@ func syncHaltDir(dataDir string) error {
 type haltRecord struct {
 	dataDir, evidence, links string
 
+	certs  []QuorumCertificate // those in raw
 	raw    []byte
 	stores []kv.RwDB
 	kept   bool // the evidence is in all stores, or there is none; guarded by haltMu
@@ -245,13 +246,13 @@ func (s *Service) writeHaltAgain() bool {
 			err := r.file()
 			log.Error("hotstuff: the write of the evidence of the found fork takes long, the halt file is written before it", "err", err)
 		})
-		err := r.keep()
+		whole, err := r.keep()
 		late.Stop()
 		if r.kept = err == nil; err != nil {
 			log.Error("hotstuff: the evidence of the found fork is NOT in the stores, it is tried again", "err", err)
 		} else if r.raw != nil {
 			r.stand()
-			if ce := s.consensusEngine(); ce != nil {
+			if ce := s.consensusEngine(); ce != nil && whole {
 				ce.forkKept.Store(true)
 			}
 		}

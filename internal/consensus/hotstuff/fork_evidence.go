@@ -5,8 +5,9 @@
 //
 // It has a key of its own in the HotStuffState table of each store with a consensus record,
 // written once, when a fork is found: the certificates in full, whatever their kind, and the
-// text of the halt file. The first one stays. Nothing here removes it: what happens to it is
-// for the owner to decide.
+// text of the halt file. The first one stays, but one with a single certificate gives way to
+// one that has that and the other. Nothing here removes it: what happens to it is for the owner
+// to decide.
 //
 // The member is halted in memory first, then the evidence is written, then the halt file
 // (writeHaltAgain). A stop before the evidence leaves the record and the kept commits, which
@@ -187,6 +188,9 @@ func (e *ConsensusEngine) certificateLines(named []namedCert, certs []QuorumCert
 	if !e.profile1() || e.ch.chain == nil {
 		return ""
 	}
+	if !wholeEvidence(certs) {
+		log.Error("hotstuff: not both certificates of the found fork are at hand, the evidence is not whole; the kept commits stay, and the other one is added if it comes", "named", len(named), "found", len(certs))
+	}
 	var lines strings.Builder
 	for _, c := range named {
 		if c.hash == (types.Hash{}) {
@@ -207,6 +211,55 @@ func (e *ConsensusEngine) certificateLines(named []namedCert, certs []QuorumCert
 	return lines.String()
 }
 
+// wholeEvidence reports whether certs name two blocks.
+func wholeEvidence(certs []QuorumCertificate) bool {
+	return slices.ContainsFunc(certs, func(qc QuorumCertificate) bool { return qc.BlockHash != certs[0].BlockHash })
+}
+
+// completes reports whether certs are whole evidence that contains the single one of old.
+func completes(certs, old []QuorumCertificate) bool {
+	return wholeEvidence(certs) && len(old) == 1 &&
+		slices.ContainsFunc(certs, func(qc QuorumCertificate) bool { return qc.View == old[0].View && qc.BlockHash == old[0].BlockHash })
+}
+
+// completeEvidence is asked when a commit is noted after a fork was found: it writes the
+// evidence again if it was not whole and is now. Caller must hold e.mu.
+func (e *ConsensusEngine) completeEvidence() {
+	f := &e.ch.fork
+	if f.halt == nil || f.named == nil || wholeEvidence(f.certs) {
+		return
+	}
+	now := e.forkCertificates(f.named, f.certs)
+	if len(f.certs) == 0 && len(now) > 0 || completes(now, f.certs) {
+		f.halt(f.evidence)
+	}
+}
+
+// completeLater has completeEvidence look for the second certificate of evidence that a start
+// found with a single one; text names both. It is called before anything is taken up.
+func (e *ConsensusEngine) completeLater(text string, certs []QuorumCertificate) {
+	if len(certs) != 1 {
+		return
+	}
+	var named []namedCert
+	for _, line := range strings.Split(text, "\n") {
+		if rest, ok := strings.CutPrefix(line, "certificate: block "); ok {
+			block, _, _ := strings.Cut(rest, " ")
+			block = strings.TrimSuffix(block, ",")
+			if h := types.HexToHash(block); h != (types.Hash{}) && h.Hex() == block {
+				named = append(named, namedCert{hash: h})
+			}
+		}
+	}
+	if len(named) != 2 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ch.fork.evidence, _, _ = strings.Cut(text, "\n"+haltStays)
+	e.ch.fork.named, e.ch.fork.certs = named, certs
+}
+
 // forkStores are the stores for the evidence once the service runs.
 func (s *Service) forkStores() []kv.RwDB {
 	if s.db == nil {
@@ -225,10 +278,16 @@ func (s *Service) haltInMemory() bool {
 }
 
 // newHalt is what is still to be written for a halt: the file for the first one, and the
-// evidence in the stores with the first one that has a certificate. It is nil if there is
-// nothing to write. links begin with the lines of the certificates.
+// evidence in the stores with the first one that has a certificate, and again with the first
+// that has both. It is nil if there is nothing to write. links begin with the lines of the
+// certificates.
 func (s *Service) newHalt(first bool, dataDir, evidence, links string, certs []QuorumCertificate, stores []kv.RwDB) *haltRecord {
-	keyed := len(certs) > 0 && len(stores) > 0 && s.forkNoted.CompareAndSwap(false, true)
+	keyed, before := false, s.forkNoted.Load()
+	for !keyed && len(stores) > 0 && (before == nil && len(certs) > 0 || before != nil && completes(certs, *before)) {
+		if keyed = s.forkNoted.CompareAndSwap(before, &certs); !keyed {
+			before = s.forkNoted.Load()
+		}
+	}
 	if !first && !keyed {
 		return nil
 	}
@@ -239,28 +298,40 @@ func (s *Service) newHalt(first bool, dataDir, evidence, links string, certs []Q
 	raw, err := encodeForkEvidence(certs, evidence+"\n"+haltStays+links)
 	if err != nil {
 		log.Error("hotstuff: the evidence of the found fork cannot be encoded, only the halt file is written", "err", err)
-		s.forkNoted.Store(false)
+		s.forkNoted.Store(before)
 		return r
 	}
-	r.raw, r.stores, r.keyed = raw, stores, true
+	r.certs, r.raw, r.stores, r.keyed = certs, raw, stores, true
 	return r
 }
 
-// keep writes the evidence to the stores that have none.
-func (r *haltRecord) keep() (err error) {
+// keep writes the evidence to the stores that have none, and reports whether each of them has
+// both certificates then.
+func (r *haltRecord) keep() (whole bool, err error) {
 	if r.raw == nil {
-		return nil
+		return false, nil
 	}
+	whole = wholeEvidence(r.certs)
 	for _, db := range r.stores {
 		err = errors.Join(err, db.Update(context.Background(), func(tx kv.RwTx) error {
 			has, err := tx.Has(modules.HotStuffState, forkEvidenceKey)
-			if err != nil || has {
-				return err // the first one stays
+			if err != nil {
+				return err
+			}
+			if has {
+				old, err := tx.GetOne(modules.HotStuffState, forkEvidenceKey)
+				if err != nil {
+					return err
+				}
+				if have, _, bad := decodeForkEvidence(old); bad != nil || !completes(r.certs, have) {
+					whole = whole && bad == nil && wholeEvidence(have)
+					return nil // the first one stays
+				}
 			}
 			return tx.Put(modules.HotStuffState, forkEvidenceKey, r.raw)
 		}))
 	}
-	return err
+	return whole && err == nil, err
 }
 
 // restoreForkEvidence halts the member if one of the stores holds the evidence of a found
@@ -269,6 +340,7 @@ func (r *haltRecord) keep() (err error) {
 // nothing is written.
 func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 	var raw []byte
+	var certs []QuorumCertificate
 	var text string
 	var bad error
 	for _, db := range stores {
@@ -288,9 +360,9 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 		if !found {
 			continue
 		}
-		_, t, err := decodeForkEvidence(v)
-		if err == nil && raw == nil {
-			raw, text = v, t
+		c, t, err := decodeForkEvidence(v)
+		if err == nil && (raw == nil || completes(c, certs)) {
+			raw, certs, text = v, c, t
 		}
 		bad = errors.Join(bad, err)
 	}
@@ -298,17 +370,17 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 		return nil
 	}
 	s.haltInMemory()
-	s.forkNoted.Store(true)
+	s.forkNoted.Store(&certs)
 	if raw == nil {
 		text = fmt.Sprintf("source: the evidence of a found fork at a start\nit cannot be read: %v\n%s", bad, haltStays)
 	}
 	if ce := s.consensusEngine(); ce != nil {
 		ce.takeHaltLinks(text)
-		ce.forkKept.Store(raw != nil)
+		ce.completeLater(text, certs)
 	}
 	log.Error("hotstuff: STARTING HALTED -- the evidence of a found fork is on disk. This node neither votes nor produces, "+
 		"and it answers no view report request. The owner decides which chain is correct and what happens to the evidence.",
 		"key", string(forkEvidenceKey), "err", bad, "evidence", text[:min(len(text), maxHaltFileLogged)])
-	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, raw: raw, stores: stores, stands: true}, true)
+	s.writeHalt(&haltRecord{dataDir: s.engine.DataDir(), evidence: text, certs: certs, raw: raw, stores: stores, stands: true}, true)
 	return nil
 }

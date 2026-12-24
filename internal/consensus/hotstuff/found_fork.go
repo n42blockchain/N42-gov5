@@ -23,6 +23,7 @@ package hotstuff
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -46,6 +47,11 @@ type foundFork struct {
 	also string
 	// pair names the two certificates if they are not just any of a and b.
 	pair [2]namedCert
+	// evidence, named and certs are those of the last halt that was written: its text, the two
+	// certificates it rests on and those found of them (completeEvidence).
+	evidence string
+	named    []namedCert
+	certs    []QuorumCertificate
 }
 
 // boundHeaderReader is a CommittedChainReader that checks a stored header against its
@@ -293,25 +299,33 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 	return func(evidence string) {
 		first := s.haltInMemory()
-		if !first && s.forkNoted.Load() {
+		if on := s.forkNoted.Load(); !first && on != nil && wholeEvidence(*on) {
 			s.cleanRecordSoon()
 			return // the first evidence stays
 		}
 		links := ""
+		var named []namedCert
 		var certs []QuorumCertificate
-		if ce := s.consensusEngine(); ce != nil {
+		ce, text := s.consensusEngine(), evidence
+		if ce != nil {
+			f := &ce.ch.fork
+			if named = f.named; first || named == nil || evidence != f.evidence {
+				named = slices.Clone(f.certificates())
+			}
+			certs = ce.forkCertificates(named, f.certs)
 			evidence += "\n" + ce.moved() + ce.ch.pulled.String()
 			if applied := s.appliedHeadBlock(); applied.hash != (types.Hash{}) {
 				evidence += fmt.Sprintf("\napplied head: %s", applied.hash.Hex())
 			}
-			named := ce.ch.fork.certificates()
-			certs = ce.forkCertificates(named, nil)
 			links = ce.certificateLines(named, certs) + ce.haltLinks()
 		}
 		r := s.newHalt(first, dataDir, evidence, links, certs, s.forkStores())
 		if r == nil {
 			s.cleanRecordSoon()
 			return
+		}
+		if ce != nil {
+			ce.ch.fork.evidence, ce.ch.fork.named, ce.ch.fork.certs = text, named, certs
 		}
 		s.writeHalt(r, false) // then the record is cleaned
 		log.Error("hotstuff: HALTED -- two certificates name blocks on different chains. This node neither votes nor produces, "+

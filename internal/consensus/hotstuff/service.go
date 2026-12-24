@@ -865,8 +865,9 @@ type Service struct {
 	haltUnwritten atomic.Pointer[haltRecord]
 	// haltMu is held while one is written. Nobody waits for it with the engine mutex held.
 	haltMu sync.Mutex
-	// forkNoted: the evidence of a found fork is on disk, or on its way there.
-	forkNoted atomic.Bool
+	// forkNoted are the certificates of the evidence of a found fork that is on disk or on its
+	// way there, nil without one. There are none for evidence that cannot be read.
+	forkNoted atomic.Pointer[[]QuorumCertificate]
 	// recordDirty asks watchRecord to clean the record (other_chain.go).
 	recordDirty chan struct{}
 	// restoreHalted is set when a lock kept unverified at restore failed a

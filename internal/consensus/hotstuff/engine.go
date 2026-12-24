@@ -547,7 +547,7 @@ type ConsensusEngine struct {
 	others atomic.Pointer[[]types.Hash]
 	// kept are the CommitQCs still to be compared, by view (kept_commits.go).
 	kept atomic.Pointer[[]QuorumCertificate]
-	// forkKept: the evidence of a found fork is on disk (fork_evidence.go).
+	// forkKept: the evidence of a found fork, with both certificates, is on disk (fork_evidence.go).
 	forkKept atomic.Bool
 }
 

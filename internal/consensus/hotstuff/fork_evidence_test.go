@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/internal/testlog"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
 )
@@ -353,6 +354,73 @@ func TestFailedReadOfTheEvidenceRefusesTheStart(t *testing.T) {
 			t.Fatalf("evidence %v: halted %v, file %q", forked, m.s.SafetyHalted(), m.haltFile())
 		}
 		m.stop(false)
+	}
+}
+
+// Only one certificate is at hand when a fork is found: the evidence has that one, the log says
+// so and the kept commits stay. When the other one comes, evidence with both takes its place, and
+// nothing after that does. Evidence with one is not replaced by one that lacks it.
+func TestEvidenceWithOneCertificateIsCompleted(t *testing.T) {
+	m := newFFMember(t, false, 26)
+	m.record(26, m.commits[4])
+	m.start()
+	other := types.Hash{0xD7}
+	lines := testlog.Lines(t, "not both certificates of the found fork are at hand", func() {
+		m.e.mu.Lock()
+		m.e.ch.fork.pair = [2]namedCert{{m.chain[4].Hash(), m.commits[4].View}, {hash: other}}
+		m.e.ch.fork.said = "source: a test"
+		m.e.noteForkedCommit(m.chain[4].Hash(), 4, other, other)
+		m.e.mu.Unlock()
+		_ = m.haltFile()
+	})
+	certs, _, err := decodeForkEvidence(m.evidence())
+	if err != nil || len(certs) != 1 || len(lines) != 1 || m.e.forkKept.Load() {
+		t.Fatalf("%d certificates, %v; the log says %q; the kept commits may go %v", len(certs), err, lines, m.e.forkKept.Load())
+	}
+	if !strings.Contains(m.haltFile(), "certificate: block "+other.Hex()+", not at hand") {
+		t.Fatalf("file %q", m.haltFile())
+	}
+	m.take(33, types.Hash{0xD8}) // of neither block
+	time.Sleep(100 * time.Millisecond)
+	if certs, _, _ = decodeForkEvidence(m.evidence()); len(certs) != 1 {
+		t.Fatalf("%d certificates", len(certs))
+	}
+	m.stop(false)
+	m.start() // the other one can come after a restart as well
+	if certs, _, _ = decodeForkEvidence(m.evidence()); len(certs) != 1 || !m.s.SafetyHalted() || m.e.forkKept.Load() {
+		t.Fatalf("after a restart: %d certificates, halted %v", len(certs), m.s.SafetyHalted())
+	}
+	m.take(34, other)
+	m.wait("the evidence is whole", func() bool { c, _, err := decodeForkEvidence(m.evidence()); return err == nil && wholeEvidence(c) })
+	m.wait("the kept commits may go", m.e.forkKept.Load)
+	whole := m.evidence()
+	m.take(35, types.Hash{0xD9})
+	time.Sleep(100 * time.Millisecond)
+	m.stop(false)
+	if !bytes.Equal(whole, m.evidence()) {
+		t.Fatal("the whole evidence was replaced")
+	}
+
+	put := func(certs ...QuorumCertificate) []byte {
+		raw, err := encodeForkEvidence(certs, "text")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	one, a, b := m.kQC, m.commits[4], m.commits[5]
+	for _, tc := range []struct {
+		certs    []QuorumCertificate
+		replaces bool
+	}{{[]QuorumCertificate{a, b}, false}, {[]QuorumCertificate{one}, false}, {[]QuorumCertificate{one, a}, true}} {
+		old, raw := put(one), put(tc.certs...)
+		m.update(func(tx kv.RwTx) error { return tx.Put(modules.HotStuffState, forkEvidenceKey, old) })
+		if whole, err := (&haltRecord{certs: tc.certs, raw: raw, stores: []kv.RwDB{m.db}}).keep(); err != nil || whole != tc.replaces {
+			t.Fatalf("whole %v, %v", whole, err)
+		}
+		if want := map[bool][]byte{true: raw, false: old}[tc.replaces]; !bytes.Equal(m.evidence(), want) {
+			t.Fatalf("%d certificates: replaced %v", len(tc.certs), !tc.replaces)
+		}
 	}
 }
 

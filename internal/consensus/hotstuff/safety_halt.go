@@ -103,6 +103,7 @@ func (s *Service) haltOnConflict(ce *consensus.ConflictingCommitError, evidence 
 				certs, named = c, n
 			}
 		}
+		e.ch.fork.evidence, e.ch.fork.named, e.ch.fork.certs = evidence, named, certs
 		links = e.certificateLines(named, certs) + e.haltLinks()
 		e.mu.Unlock()
 	}

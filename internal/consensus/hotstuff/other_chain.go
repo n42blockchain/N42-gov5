@@ -327,9 +327,12 @@ func (s *Service) haltAtStart(ce *ConsensusEngine, stores []kv.RwDB, evidence st
 	first := s.haltInMemory()
 	ce.mu.Lock()
 	certs := ce.forkCertificates(named, from)
-	links := ce.certificateLines(named, certs) + ce.haltLinks()
+	r := s.newHalt(first, s.engine.DataDir(), evidence, ce.certificateLines(named, certs)+ce.haltLinks(), certs, stores)
+	if r != nil {
+		ce.ch.fork.evidence, ce.ch.fork.named, ce.ch.fork.certs = evidence, named, certs
+	}
 	ce.mu.Unlock()
-	s.writeHalt(s.newHalt(first, s.engine.DataDir(), evidence, links, certs, stores), true)
+	s.writeHalt(r, true)
 }
 
 func (e *ConsensusEngine) committedMarker() types.Hash {

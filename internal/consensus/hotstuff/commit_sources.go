@@ -69,6 +69,7 @@ func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 	if e.ch.commits.widens(qc.BlockHash, qc.View) {
 		e.noteViews(qc)
 		e.keepCommit(qc)
+		e.completeEvidence()
 	}
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
