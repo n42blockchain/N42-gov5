@@ -210,12 +210,15 @@ func TwigSlots(id, nextSlot, fromSlot uint64) (start, end uint64) {
 	return start, end
 }
 
+// ErrHollowLastTwig marks a last twig without its records. An honest server can
+// send it, if the twig is full and dead; the state of another block is needed.
+var ErrHollowLastTwig = errors.New("syncwire: hollow record for the last twig")
+
 // VerifyTwig checks one full twig chunk (records from the twig's first
-// slot) against its manifest entry and returns the slot leaves: the records
+// slot) against its manifest entry: the records
 // fold to leaf_root with null padding to the twig's end, bits hash to
 // bits_root, and the tag rule holds (LIVE/LIVE_P iff the slot's bit is set;
-// HOLLOW only as the sole record of a full all-dead twig). It also returns
-// the decoded records in slot order for the caller (nil for HOLLOW).
+// HOLLOW only as the sole record of a full all-dead twig below the last one).
 func VerifyTwig(c TwigChunk, want TwigRoots, nextSlot uint64) error {
 	if BitsRoot(&c.Bits) != want.BitsRoot {
 		return fmt.Errorf("syncwire: twig %d bits do not hash to bits_root", c.TwigID)
@@ -230,7 +233,7 @@ func VerifyTwig(c TwigChunk, want TwigRoots, nextSlot uint64) error {
 		}
 		// Only the records of the last twig say how many slots it has.
 		if end == nextSlot {
-			return fmt.Errorf("syncwire: hollow record for the last twig %d", c.TwigID)
+			return fmt.Errorf("%w %d", ErrHollowLastTwig, c.TwigID)
 		}
 		for _, b := range c.Bits {
 			if b != 0 {

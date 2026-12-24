@@ -293,6 +293,29 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 			}
 			return reply
 		},
+		"hollow last twig": func(proto string, reply []byte) []byte {
+			switch proto {
+			case syncwire.ProtocolQMDBManifest:
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					binary.LittleEndian.PutUint64(p[72:], syncwire.TwigSize)
+					return p
+				})
+			case syncwire.ProtocolQMDBTwigs:
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					c, err := syncwire.DecodeTwigChunk(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.Records = []syncwire.Record{{Kind: syncwire.KindHollow}}
+					out, err := c.Encode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return out
+				})
+			}
+			return reply
+		},
 	} {
 		peer := func() *v11.Peer {
 			round := 0
@@ -308,6 +331,8 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 		}
 		if err := fetch(2, peer()); err == nil {
 			t.Errorf("%s: fetched in two rounds", name)
+		} else if name == "hollow last twig" && !errors.Is(err, syncwire.ErrHollowLastTwig) {
+			t.Errorf("%s: %v", name, err)
 		}
 		if err := fetch(0, peer()); err != nil {
 			t.Errorf("%s: the join ended after two rounds: %v", name, err)

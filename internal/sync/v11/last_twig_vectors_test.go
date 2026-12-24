@@ -243,3 +243,19 @@ func TestLastTwigVectors(t *testing.T) {
 		})
 	}
 }
+
+// A hollow last twig counts against nobody; another record that is refused does.
+func TestHollowLastTwigIsNobodysFault(t *testing.T) {
+	cases, _ := readLastTwigVectors(t)
+	for name, faults := range map[string]int{"hollow-last-twig-of-2048-slots": 0, "next-slot-one-too-high": 1} {
+		c := cases[name]
+		src := testSources(c.peer(func() {}))
+		_, _, err := src.manifest(c.pages[0].PivotNumber, types.Hash(c.pages[0].PivotHash), c.root, JoinOptions{ManifestPage: 4096})
+		if errors.Is(err, syncwire.ErrHollowLastTwig) != (faults == 0) || !errors.Is(err, ErrJoinRefused) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := src.faults[src.peers[0]]; got != faults {
+			t.Errorf("%s: %d faults, want %d", name, got, faults)
+		}
+	}
+}

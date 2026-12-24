@@ -82,11 +82,14 @@ func (s *sources) call(f func(ctx context.Context) error) error {
 	return f(c)
 }
 
-// askLast moves the first peer behind the others.
-func (s *sources) askLast() {
+// askLast moves the first peer behind the others. A hollow last twig counts
+// against nobody: an honest server can have no records for it.
+func (s *sources) askLast(err error) {
 	p := s.peers[0]
 	s.peers = append(s.peers[1:len(s.peers):len(s.peers)], p)
-	s.faults[p]++
+	if !errors.Is(err, syncwire.ErrHollowLastTwig) {
+		s.faults[p]++
+	}
 }
 
 // settled reports whether asking the same peer for the same bytes again is of no
@@ -114,7 +117,7 @@ func (s *sources) try(what string, rounds int, f func(p *Peer) error) error {
 				return s.ctx.Err()
 			}
 			s.log.Warn("state sync: source failed, it is asked last", "peer", p, "step", what, "err", err)
-			s.askLast()
+			s.askLast(err)
 			last, again = err, again || !settled(err)
 		}
 		if !again || round >= rounds {
@@ -485,7 +488,7 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 	// 6. Plain state from the LIVE_P records, code by hash.
 	rows, slots, live, err := plainRows(twigs)
 	if err != nil {
-		src.askLast()
+		src.askLast(err)
 		return nil, err
 	}
 	need := map[types.Hash]bool{}
