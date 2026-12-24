@@ -98,6 +98,27 @@ type laterCertificates struct {
 	lines   map[types.Hash]laterLine // by commit
 	holds   []laterHold
 	said    time.Time
+	heads   map[types.Hash]laterHead // the headers of the blocks compared, during one look
+}
+
+type laterHead struct {
+	num    uint64
+	parent types.Hash
+	here   bool
+}
+
+// laterHead is boundHeader of a block that is compared with many others: one look reads it
+// once. Caller must hold e.mu.
+func (e *ConsensusEngine) laterHead(h types.Hash) (num uint64, parent types.Hash, here bool) {
+	heads := e.ch.later.heads
+	if c, ok := heads[h]; ok {
+		return c.num, c.parent, c.here
+	}
+	num, parent, here = e.boundHeader(h)
+	if heads != nil {
+		heads[h] = laterHead{num, parent, here}
+	}
+	return num, parent, here
 }
 
 type laterFinding int
@@ -202,6 +223,8 @@ func (e *ConsensusEngine) askLater(force bool) {
 		left = chMaxWalk
 	}
 	l.key, l.missing = key, nil
+	l.heads = make(map[types.Hash]laterHead)
+	defer func() { l.heads = nil }()
 	for i := range commits {
 		at := (l.turn + i) % len(commits)
 		k := commits[at]
@@ -302,11 +325,11 @@ func (e *ConsensusEngine) laterOfTwo(a, b types.Hash) string {
 // Caller must hold e.mu.
 func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, left *int) (proof string) {
 	l := &e.ch.later
-	kNum, _, kHere := e.boundHeader(k)
+	kNum, _, kHere := e.laterHead(k)
 	if !kHere {
 		l.miss(k)
 	}
-	bNum, _, bHere := e.boundHeader(b)
+	bNum, bParent, bHere := e.laterHead(b)
 	if kHere && bHere && bNum <= kNum {
 		proof = fmt.Sprintf("by their own headers the later certificate's block is at number %d and the commit at number %d", bNum, kNum)
 		if more := e.downFrom(k, kNum, b, bNum, true, left); more != "" {
@@ -329,7 +352,10 @@ func (e *ConsensusEngine) notAbove(k types.Hash, view ViewNumber, b types.Hash, 
 			old = laterLine{}
 			continue
 		}
-		n, parent, here := e.boundHeader(line.at)
+		n, parent, here := bNum, bParent, bHere
+		if line.at != b {
+			n, parent, here = e.boundHeader(line.at)
+		}
 		if here && known && n != line.num {
 			return ""
 		}
