@@ -581,6 +581,11 @@ func (e *ConsensusEngine) holdCommittedHeadCommit(pqc *PrepareQCMsg) {
 	held := *pqc
 	e.ch.heldCommit = &held
 	metricCommittedHeadHeld.Inc()
+	if e.profile1() {
+		// Only the vote waits. The PrepareQC is verified and counts for the lock, and for what a
+		// Timeout carries, at once.
+		_, _ = e.adoptQC(&held.QC, adoptSrc{name: "prepareqc-committed-head-held", carrierView: held.View, quiet: true})
+	}
 	log.Info("hotstuff commit vote held: ancestry to the committed head not known yet, re-checking",
 		"view", pqc.View, "blockHash", pqc.BlockHash)
 	e.armCommittedHeadRetry(pqc.View)
