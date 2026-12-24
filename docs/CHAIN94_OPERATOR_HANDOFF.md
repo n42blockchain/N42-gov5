@@ -103,6 +103,9 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   view above its certificates and signed there (before or after the restart),
   stopped signing after a failed restore check, or is halted by a conflicting
   commit (also after a restart with the halt file).
+- After a halt by a conflicting commit: The member stays halted; keep the
+  directory and the evidence file as they are and wait for the owner's written
+  word.
 
 Rules for a validator (`--engine.miner`):
 

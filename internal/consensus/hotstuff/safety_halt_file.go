@@ -35,7 +35,8 @@ const maxHaltFileLogged = 4096
 
 // SafetyHaltAction is what is done on a safety halt.
 const SafetyHaltAction = "Report this halt. Leave the halt file and the data directory as they are, and start nothing else with this key: " +
-	"the owner of the chain decides which chain is correct and what happens to this node and its record."
+	"the owner of the chain decides which chain is correct and what happens to this node and its record. " +
+	"The member stays halted; keep the directory and the evidence file as they are and wait for the owner's written word."
 
 var (
 	errNoHaltDataDir = errors.New("no datadir configured for the safety halt file")

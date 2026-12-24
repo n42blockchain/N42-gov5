@@ -89,7 +89,8 @@ func TestSafetyHaltTextsSayTheOrder(t *testing.T) {
 		text := strings.ToLower(strings.Join(strings.Fields(lines[0]), " "))
 		at := 0
 		for _, step := range []string{"report this halt", "leave the halt file and the data directory as they are", "start nothing else with this key",
-			"the owner of the chain decides which chain is correct"} {
+			"the owner of the chain decides which chain is correct",
+			"the member stays halted; keep the directory and the evidence file as they are and wait for the owner's written word"} {
 			i := strings.Index(text[at:], step)
 			if i < 0 {
 				t.Fatalf("%s does not say %q in its place: %s", what, step, text)
