@@ -176,6 +176,10 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			}
 			n, parent, ok := e.headerOrLink(at.next)
 			if !ok {
+				if present && at.lowest == markerNum+1 && at.next != marker {
+					// Its child is here, so its height is known: the marker's.
+					e.noteForkedCommit(e.ch.aboveMarker, markerNum, marker, marker)
+				}
 				break
 			}
 			at.lowest = n

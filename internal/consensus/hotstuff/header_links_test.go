@@ -276,3 +276,30 @@ func TestWaitingCommitsAreAskedForInTurn(t *testing.T) {
 		}
 	}
 }
+
+// The highest commit is followed down to the marker's height. The block there has no
+// header here, but its child names it: another one than the marker is the alarm.
+func TestBlockAtTheMarkersHeightNeedsNoHeader(t *testing.T) {
+	r := newLinkRig(t)
+	halts := 0
+	r.a.e.setForkHalt(func(string) { halts++ })
+	other := linkHeader(r.hash(linkTop-1), linkTop, 7)
+	child := linkHeader(other.Hash(), linkTop+1, 7)
+	top := linkHeader(child.Hash(), linkTop+2, 7)
+	for _, h := range []*block.Header{child, top} {
+		r.header(h.Hash(), h.Number.Uint64(), h.ParentHash)
+	}
+	r.commit(top.Hash(), 5000)
+	r.want("another block", types.Hash{0xCD}, headWait, 0, top.Hash())
+	if halts != 1 {
+		t.Fatalf("%d halts", halts)
+	}
+
+	r = newLinkRig(t, linkTop) // the marker's own header is missing
+	r.a.e.setForkHalt(func(string) { t.Error("halted") })
+	r.header(r.child, linkTop+1, r.hash(linkTop))
+	r.commit(r.child, 5000)
+	if _, _, forked := r.state(); forked != (types.Hash{}) {
+		t.Fatal("the marker itself is the alarm")
+	}
+}
