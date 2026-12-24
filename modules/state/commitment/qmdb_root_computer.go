@@ -693,7 +693,7 @@ func (r *QMDBRootComputer) flushToLocked(p qmdb.Putter) (int, error) {
 	// read-modify-write per touched twig per batch), same tx as the flush.
 	tHist := time.Now()
 	err := r.t.FlushHistory()
-	r.lastFlushHist = time.Since(tHist)
+	r.lastFlushHist, r.lastFlushFinish = time.Since(tHist), 0
 	if err != nil {
 		return 0, err
 	}

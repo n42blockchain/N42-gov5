@@ -318,7 +318,9 @@ func (e *entryPack) encode(mask uint32) []byte {
 // store holds, so their entries go on one by one, for the replay to pack.
 func (p *EntryPacker) finishRows() error {
 	if len(p.ready) != 0 {
-		// The capture made every entry row, so p.packs is empty.
+		if len(p.order) != 0 {
+			return errors.New("qmdb: an entry packer took more than one flush before Finish")
+		}
 		c := flushCapture{sink: p.rows.(BulkSink), workers: 1}
 		err := c.add(p.ready)
 		p.ready = nil

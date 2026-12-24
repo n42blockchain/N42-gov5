@@ -54,7 +54,11 @@ func (n *switchNode) applyCaptured(t *testing.T, workers int, once bool, accts m
 			t.Fatal(err)
 		}
 		n.last = n.rc.TakeUndo()
-		_, err = n.rc.StartFlushToFrom(sink, true, tx, tx.Rollback).Wait()
+		c := n.rc.StartFlushToFrom(sink, true, tx, tx.Rollback)
+		_, err = c.Wait()
+		if err != nil && c.Stats().Finish != 0 {
+			t.Fatal("a failed capture reports the finish of the one before")
+		}
 		return root, err
 	}
 	if fail {

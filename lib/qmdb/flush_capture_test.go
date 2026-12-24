@@ -351,6 +351,32 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 	}
 }
 
+// TestCaptureTwoFlushesOnePacker: a packer that took a second flush before
+// Finish says so instead of losing entries.
+func TestCaptureTwoFlushesOnePacker(t *testing.T) {
+	defer SetEntryPackForTest(true)()
+	defer setCaptureWorkers(4)()
+	tr := New()
+	set := func(lo, hi uint64) {
+		for i := lo; i < hi; i++ {
+			tr.Set(key(i), val(i))
+		}
+	}
+	sink, finish := FlushSink(&bulkRows{}, false)
+	set(0, 3000)
+	next, _, err := tr.FlushTo(sink, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set(3000, 3010)
+	if _, _, err := tr.FlushTo(sink, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(); err == nil {
+		t.Fatal("Finish took two flushes")
+	}
+}
+
 // TestCaptureMemory: a capture opens no more chunks than its rows are worth,
 // and its blocks hold little more than the rows.
 func TestCaptureMemory(t *testing.T) {
