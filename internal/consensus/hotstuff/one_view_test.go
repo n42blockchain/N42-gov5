@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -129,4 +130,67 @@ func TestTwoCertificatesOfOneViewHalt(t *testing.T) {
 		}
 		check(t, m, sent, true)
 	})
+}
+
+// A member that votes compares a verified commit with a later lock of the first round, in the
+// round after the header came that shows them on two chains. Then nothing on the lock's
+// chain gets a vote and no halt is written; the CommitQC of the lock's block halts. On one
+// chain nothing is held for it.
+func TestCommitBesideALaterLockInAMemberThatVotes(t *testing.T) {
+	defer func(d time.Duration) { commitAskInterval = d }(commitAskInterval)
+	commitAskInterval = 50 * time.Millisecond
+	for _, beside := range []bool{true, false} {
+		for _, last := range []string{"commit", "lock", "between"} {
+			t.Run(fmt.Sprintf("beside=%v/last header=%s", beside, last), func(t *testing.T) {
+				m := newFFMember(t, true, 26)
+				m.record(26, m.commits[4])
+				c := m.chain[5]
+				if beside {
+					c = ffHeader(t, 5, m.chain[4].Hash(), 30, nil)
+				}
+				between := ffHeader(t, 6, m.chain[5].Hash(), 31, nil)
+				lock := ffHeader(t, 7, between.Hash(), 32, nil)
+				headers := map[string]*block.Header{"commit": c, "between": between, "lock": lock}
+				if beside || last != "commit" {
+					m.store(m.chain[5])
+				}
+				for what, h := range headers {
+					if what != last {
+						m.store(h)
+					}
+				}
+				m.start()
+				defer m.stop(false)
+				holds := func() int {
+					m.e.mu.Lock()
+					defer m.e.mu.Unlock()
+					return len(m.e.ch.later.holds)
+				}
+				m.decide(30, c.Hash(), p1CommitQC(t, m.setup, csStartIdentity, 30, c.Hash()))
+				m.adopt(34, lock.Hash())
+				time.Sleep(4 * commitAskInterval)
+				// The lock's headers down to the committed head are enough, without the commit's own.
+				if shown := beside && last == "commit"; (holds() != 0) != shown || m.s.SafetyHalted() {
+					t.Fatalf("before the last header: %d holds, halted %v", holds(), m.s.SafetyHalted())
+				}
+				m.store(headers[last])
+				if !beside {
+					if time.Sleep(4 * commitAskInterval); holds() != 0 || m.s.SafetyHalted() || m.haltFile() != "" {
+						t.Fatal("held or halted on one chain")
+					}
+					return
+				}
+				m.wait("the hold", func() bool { return holds() == 1 })
+				m.e.mu.Lock()
+				v, _, _ := m.e.checkCommittedHead(lock.Hash())
+				m.e.mu.Unlock()
+				if v == headAllow || m.s.SafetyHalted() || m.haltFile() != "" {
+					t.Fatalf("verdict %v for the lock's block, halted %v", v, m.s.SafetyHalted())
+				}
+				qc := p1CommitQC(t, m.setup, csStartIdentity, 34, lock.Hash())
+				_ = m.e.TakeCommitQC(&qc, "test")
+				m.wait("the halt", func() bool { return m.s.SafetyHalted() && m.haltFile() != "" })
+			})
+		}
+	}
 }
