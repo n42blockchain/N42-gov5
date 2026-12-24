@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/common/types"
 )
@@ -43,5 +44,37 @@ func TestHeldCommitVoteRaisesTheLock(t *testing.T) {
 	}
 	if !sent {
 		t.Fatal("no Timeout")
+	}
+}
+
+// Nothing else changes for the held vote: it is not cast while it waits, and is cast once when
+// the headers show the block on the commit.
+func TestHeldCommitVoteIsCastOnceItsPlaceIsKnown(t *testing.T) {
+	was := chRetryInterval
+	chRetryInterval = time.Hour
+	t.Cleanup(func() { chRetryInterval = was })
+	const v ViewNumber = 5000
+	idx := (aaNew(t, 0, v, 1).leader(v) + 1) % 4
+	r := &waitingRig{t, aaNew(t, idx, v, 1), newFakeCommittedChain(p1TestIdentity.GenesisHash)}
+	r.grow(0xA0, p1TestIdentity.GenesisHash, 1, 1)
+	r.chain.commit(wcBlock(0xA0, 1))
+	r.a.e.SetCommittedChain(r.chain)
+	r.commit(wcBlock(0xA0, 2), 4000)
+	q, parent := r.a.prepareQC(v), wcBlock(0xA0, 3) // the header of parent is missing
+	p1Event(t, r.a.e, EventBlockHeaderKnown, q.BlockHash, parent)
+	p1Event(t, r.a.e, EventBlockChecked, q.BlockHash, parent)
+	_ = r.a.e.ProcessEvent(ConsensusEvent{Type: EventBlockImported, Hash: q.BlockHash, ParentHash: parent, Executed: true})
+	if err := p1Deliver(r.a.e, MsgPrepareQC, &PrepareQCMsg{View: v, BlockHash: q.BlockHash, QC: q}); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.a.signed(MsgCommitVote); n != 0 || r.a.state().Lock != v {
+		t.Fatalf("while it waits: %d commit votes, lock %d", n, r.a.state().Lock)
+	}
+	r.grow(0xA0, wcBlock(0xA0, 1), 2, 3)
+	for range 2 {
+		r.a.e.RecheckCommittedHeadWaits()
+	}
+	if n := r.a.signed(MsgCommitVote); n != 1 {
+		t.Fatalf("its place is known: %d commit votes", n)
 	}
 }
