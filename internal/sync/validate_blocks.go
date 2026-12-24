@@ -40,6 +40,14 @@ func (s *Service) validateBlockPubSub(ctx context.Context, pid peer.ID, msg *pub
 	ctx, span := trace.StartSpan(ctx, "sync.validateBlockPubSub")
 	defer span.End()
 
+	if s.profile1Chain() {
+		res, err := s.validateBlockProfile1(ctx, pid, msg)
+		if res == pubsub.ValidationAccept {
+			blockVerificationGossipSummary.Observe(float64(time.Since(receivedTime).Milliseconds()))
+		}
+		return res, err
+	}
+
 	m, err := s.decodePubsubMessage(msg)
 	if err != nil {
 		return pubsub.ValidationReject, errors.Wrap(err, "Could not decode message")
@@ -180,6 +188,30 @@ func captureArrivalTimeMetric(headerTime uint64, now time.Time, tolerance uint64
 	arrivalBlockPropagationHistogram.Observe(ms)
 	arrivalBlockPropagationGauge.Set(ms)
 	return nil
+}
+
+// maxHeaderBytes is above the encoding of any header a chain here takes.
+const maxHeaderBytes = 16 << 10
+
+// peekHeadOfBlock is peekBlockHeader for the first bytes of an encoded block of
+// total bytes. It reads up to maxHeaderBytes of a header.
+func peekHeadOfBlock(head []byte, total uint64) (*block.Header, error) {
+	st := rlp.NewStream(bytes.NewReader(head), total)
+	if _, err := st.List(); err != nil {
+		return nil, err
+	}
+	kind, size, err := st.Kind()
+	if err != nil {
+		return nil, err
+	}
+	if kind != rlp.List || size > maxHeaderBytes {
+		return nil, fmt.Errorf("no header in the block (%v of %d bytes)", kind, size)
+	}
+	h := new(block.Header)
+	if err := st.Decode(h); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 // peekBlockHeader decodes only the header of an RLP-encoded block (the first

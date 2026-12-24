@@ -17,16 +17,7 @@ var (
 )
 
 func (s *Service) decodePubsubMessage(msg *pubsub.Message) (ssz.Unmarshaler, error) {
-	if msg == nil || msg.Topic == nil || *msg.Topic == "" {
-		return nil, errNilPubsubMessage
-	}
-	topic := *msg.Topic
-	if _, err := p2p.ExtractGossipDigest(topic); err != nil {
-		return nil, errors.Wrapf(err, "extraction failed for topic: %s", topic)
-	}
-
-	topic = strings.TrimSuffix(topic, s.cfg.p2p.Encoding().ProtocolSuffix())
-	topic, err := s.replaceForkDigest(topic)
+	topic, err := s.pubsubTopicFormat(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +40,18 @@ func (s *Service) decodePubsubMessage(msg *pubsub.Message) (ssz.Unmarshaler, err
 		return raw, nil
 	}
 	return nil, errors.Wrapf(errUnhandledTopic, "topic %s", topic)
+}
+
+// pubsubTopicFormat is the topic of msg without its encoding and fork digest.
+func (s *Service) pubsubTopicFormat(msg *pubsub.Message) (string, error) {
+	if msg == nil || msg.Topic == nil || *msg.Topic == "" {
+		return "", errNilPubsubMessage
+	}
+	topic := *msg.Topic
+	if _, err := p2p.ExtractGossipDigest(topic); err != nil {
+		return "", errors.Wrapf(err, "extraction failed for topic: %s", topic)
+	}
+	return s.replaceForkDigest(strings.TrimSuffix(topic, s.cfg.p2p.Encoding().ProtocolSuffix()))
 }
 
 // replaceForkDigest replaces the fork digest in a topic path with a format placeholder.

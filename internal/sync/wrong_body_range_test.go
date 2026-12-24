@@ -19,9 +19,9 @@ import (
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
-// A peer whose range holds a wrong body is counted against, and the range is
-// taken from another one.
-func TestRangeWithAWrongBodyCountsAgainstThePeer(t *testing.T) {
+// A peer whose range holds a wrong body is asked last for a while, which is no
+// score, and the range is taken from another one.
+func TestRangeWithAWrongBodyIsTakenFromAnotherPeer(t *testing.T) {
 	stall := pipeStallTimeout
 	pipeStallTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { pipeStallTimeout = stall })
@@ -55,10 +55,15 @@ func TestRangeWithAWrongBodyCountsAgainstThePeer(t *testing.T) {
 			if metricValue(syncPipelineFallbacks.WithLabelValues(pipeFallbackInsert)) != before {
 				t.Fatal("the parallel catch-up gave up over one copy")
 			}
-			if net.badResponses(bad) == 0 || net.chain.headNumber() != 119 {
-				t.Fatalf("counted %d times, head %d", net.badResponses(bad), net.chain.headNumber())
+			if n := net.badResponses(bad); n != 0 || net.chain.headNumber() != 119 {
+				t.Fatalf("counted %d times, head %d", n, net.chain.headNumber())
 			}
 			good := net.addPeer(160, harnessHonest, all...)
+			// The answers of bad end its back-off, so record one more wrong one.
+			net.svc.noteCatchUpWrongCopy(bad.id)
+			if order := net.svc.orderCatchUpPeers([]peer.ID{bad.id, good.id}, 120); len(order) != 1 || order[0] != good.id {
+				t.Fatalf("asked in the order %v, want only %v", order, good.id)
+			}
 			run.drain(net)
 			if got := net.chain.headNumber(); got != 160 {
 				t.Fatalf("head = %d, want 160", got)
@@ -70,6 +75,27 @@ func TestRangeWithAWrongBodyCountsAgainstThePeer(t *testing.T) {
 				t.Fatal("the hash was marked bad")
 			}
 		})
+	}
+}
+
+// One round asks the next peer at once for the range that ended at a wrong body.
+func TestRangeGoesOnWithTheNextPeerInOneRound(t *testing.T) {
+	t.Cleanup(setPipelineForTest(false))
+	all := harnessBase(160)
+	net := newHarnessNet(t, newHarnessChain(all[:101]...))
+	wrong := append([]block.IBlock(nil), all...)
+	wrong[120] = wrongBody(t, all[120].(*block.Block))
+	bad := net.addPeer(160, harnessHonest, wrong...)
+	good := net.addPeer(160, harnessHonest, all...)
+	req := &sync_pb.BodiesByRangeRequest{
+		StartBlockNumber: utils.ConvertUint256IntToH256(uint256.NewInt(101)), Count: 60, Step: 1,
+	}
+	done, _ := net.svc.catchUpRangeTo(req, []peer.ID{bad.id, good.id}, false, 101, 160, 160)
+	if got := net.chain.headNumber(); !done || got != 160 {
+		t.Fatalf("done %v, head %d, want 160", done, got)
+	}
+	if n := net.badResponses(bad); n != 0 {
+		t.Fatalf("the first peer was counted %d times", n)
 	}
 }
 

@@ -5,9 +5,11 @@ package sync
 
 import (
 	"errors"
+	gosync "sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
@@ -41,13 +43,27 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 	// directly instead of waiting for the full deferred check. A peek
 	// failure or a nil notifier is silently ignored; the ordinary decode and
 	// deferredCheck below are completely unaffected either way.
-	blk, _, _, err := ReadChunkedBlockPeekHeader(stream, s.cfg.p2p, func(h *block.Header) {
+	pid := stream.Conn().RemotePeer()
+	notify := func(h *block.Header) {
 		if n := s.cfg.blockImportNotifier; n != nil && h.Number != nil {
 			n.NotifyBlockHeaderKnown(h.Hash(), h.ParentHash, h.Number.Uint64())
 		}
-	}, lookup)
+	}
+	var (
+		blk *block.Block
+		err error
+	)
+	if s.profile1Chain() {
+		blk, err = s.readPushedBlock(stream, pid, notify, lookup)
+	} else {
+		blk, _, _, err = ReadChunkedBlockPeekHeader(stream, s.cfg.p2p, notify, lookup)
+	}
 	if err != nil {
-		log.Info("block push: read failed", "peer", stream.Conn().RemotePeer().String()[:12], "err", err)
+		if errors.Is(err, errHeaderNotTaken) {
+			log.Debug("block push: not taken", "peer", pid, "err", err)
+		} else {
+			log.Info("block push: read failed", "peer", pid, "err", err)
+		}
 		return
 	}
 	if s.rejectBadBlock(s.ctx, blk) {
@@ -68,6 +84,73 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 		return
 	}
 	s.handlePushedBlock(blk, DeferredCheckConcurrentOn())
+}
+
+// readPushedBlock reads a pushed block on profile 1. The header is judged before
+// more than the start of the body is read; a block that isn't taken resets the
+// stream, so that its sender doesn't go on.
+func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, notify func(*block.Header), lookup block.TxLookup) (*block.Block, error) {
+	leave, ok := s.pushReads.enter(pid)
+	if !ok {
+		_ = stream.Reset()
+		return nil, errors.Join(errHeaderNotTaken, errors.New("too many blocks of this peer are being read"))
+	}
+	defer func() { leave() }() // the import doesn't count
+	var x *unaskedHeader
+	blk, _, _, err := readFirstChunkedBlock(stream, s.cfg.p2p, func(head []byte, total uint64) error {
+		h, err := peekHeadOfBlock(head, total)
+		if err != nil {
+			return s.pushRefused(pid, rejected(err))
+		}
+		taken, place, err := s.pushedHeaderCheck(s.ctx, pid, h)
+		if err != nil {
+			return err
+		}
+		x = taken
+		leaveRead := leave
+		leave = func() { place.leave(); leaveRead() }
+		notify(h)
+		SetStreamReadDeadline(stream, respTimeout) // the check may have waited
+		return nil
+	}, nil, lookup)
+	if err != nil {
+		_ = stream.Reset()
+		if x != nil {
+			s.noteGaveWay(pid, x.hash)
+		}
+		return nil, err
+	}
+	return blk, nil
+}
+
+// maxPushReads is how many pushed blocks of one peer are read at one time on
+// profile 1, those above the places of a lane up to their header, so that their
+// hash is known.
+const maxPushReads = 8
+
+// pushReads counts the pushed blocks being read, by peer.
+type pushReads struct {
+	mu gosync.Mutex
+	by map[peer.ID]int
+}
+
+func (p *pushReads) enter(pid peer.ID) (done func(), ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.by[pid] >= maxPushReads {
+		return nil, false
+	}
+	if p.by == nil {
+		p.by = make(map[peer.ID]int)
+	}
+	p.by[pid]++
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.by[pid]--; p.by[pid] <= 0 {
+			delete(p.by, pid)
+		}
+	}, true
 }
 
 // handlePushedBlock runs the deferred-execution check and InsertChain on a

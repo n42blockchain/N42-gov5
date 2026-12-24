@@ -27,7 +27,8 @@ import (
 )
 
 // v11StreamQuota bounds concurrent serving streams of one class, per peer
-// and in total (§6.3: ranges 2/8, state 2/16).
+// and in total (§6.3: ranges 2/8, state 2/16). The listed consensus members are
+// bounded per peer only, so that the streams of others can't take their places.
 type v11StreamQuota struct {
 	mu      gosync.Mutex
 	perPeer int
@@ -41,18 +42,22 @@ func newV11StreamQuota(perPeer, global int) *v11StreamQuota {
 }
 
 // acquire takes a slot for pid; ok false means over quota.
-func (q *v11StreamQuota) acquire(pid peer.ID) (release func(), ok bool) {
+func (q *v11StreamQuota) acquire(pid peer.ID, member bool) (release func(), ok bool) {
+	counts := 1
+	if member {
+		counts = 0
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.total >= q.global || q.byPeer[pid] >= q.perPeer {
+	if !member && q.total >= q.global || q.byPeer[pid] >= q.perPeer {
 		return nil, false
 	}
-	q.total++
+	q.total += counts
 	q.byPeer[pid]++
 	return func() {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		q.total--
+		q.total -= counts
 		if q.byPeer[pid]--; q.byPeer[pid] <= 0 {
 			delete(q.byPeer, pid)
 		}
@@ -97,7 +102,7 @@ func (s *Service) registerV11(proto string, maxReq uint64, quota *v11StreamQuota
 			writeV11(stream, syncwire.AppendError(nil, syncwire.CodeInvalidRequest, err.Error()))
 			return
 		}
-		release, ok := quota.acquire(pid)
+		release, ok := quota.acquire(pid, s.ListedMember(pid))
 		if !ok {
 			writeV11(stream, syncwire.AppendError(nil, syncwire.CodeRateLimited, v11RetryAfterMs))
 			_ = stream.Close()

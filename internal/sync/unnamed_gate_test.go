@@ -33,6 +33,7 @@ type boundNamer struct {
 	names       map[types.Hash]bool // true: by a certificate
 	badSeal     map[types.Hash]bool
 	first, last uint64
+	low         uint64              // the lowest header view passed on from the topic
 	checked     map[types.Hash]bool // votes may leave for these
 	changed     func()
 	onSeal      func() // called by CheckBlockSeal
@@ -48,6 +49,14 @@ func (n *boundNamer) UnaskedViewLimit(block.IHeader) uint64 {
 	defer n.mu.Unlock()
 	return n.first + 50
 }
+func (n *boundNamer) GossipViewWindow(block.IHeader) (low, sure, high uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.low, n.first + 50, n.first + 50
+}
+
+// LeaderIndex: validator view%4 leads view.
+func (n *boundNamer) LeaderIndex(view uint64) (int, bool) { return int(view % 4), true }
 func (n *boundNamer) NamedBlock(h types.Hash) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -64,6 +73,7 @@ func (n *boundNamer) NearViews() (uint64, uint64) {
 	defer n.mu.Unlock()
 	return n.first, n.last
 }
+func (n *boundNamer) CheckBlockProposer(block.IHeader) error { return nil }
 func (n *boundNamer) CheckBlockSeal(h block.IHeader) error {
 	if n.onSeal != nil {
 		n.onSeal()

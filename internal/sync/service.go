@@ -193,6 +193,14 @@ type Service struct {
 	// was decoded, re-validated under validateBlockLock and re-imported).
 	pushInflight sync.Map
 
+	// gossipMembers are the members a refused block doesn't charge
+	// (gossip_block_gate.go).
+	gossipMembers gossipMembers
+	gossipSeals   gossipSeals
+	pushReads     pushReads
+	gaveWay       gaveWay      // gave_way.go
+	passedBlocks  passedBlocks // passed_blocks.go
+
 	// stateSync serves the QMDB state-sync protocols (rpc_v11.go).
 	stateSync     *v11.Server
 	stateSyncOnce sync.Once

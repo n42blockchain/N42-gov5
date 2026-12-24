@@ -109,6 +109,8 @@ type unnamedGate struct {
 	fetch    func(hash types.Hash)
 	now      func() time.Time
 
+	away *gaveWay // blocks that never got here, by hash; nil: none are noted
+
 	pairs sealPairs
 
 	mu      gosync.Mutex
@@ -414,7 +416,7 @@ func (g *unnamedGate) changed() {
 	g.mu.Lock()
 	idle := len(g.waiting) == 0 && len(g.dropped) == 0 && len(g.wanted) == 0
 	g.mu.Unlock()
-	if idle {
+	if idle && g.away.empty() {
 		return
 	}
 	g.wakeNamed()
@@ -430,7 +432,8 @@ func (g *unnamedGate) nextRound() {
 }
 
 // wakeNamed starts the waiting blocks that are named by now, each after its
-// waiting ancestors, and fetches the dropped ones and the wanted parents.
+// waiting ancestors, and fetches the dropped ones and the wanted parents. Of the
+// blocks that gave way before they got here it fetches the certified ones.
 func (g *unnamedGate) wakeNamed() {
 	g.wakeWanted()
 	g.mu.Lock()
@@ -463,6 +466,9 @@ func (g *unnamedGate) wakeNamed() {
 		if i >= 0 {
 			g.fetch(hash)
 		}
+	}
+	for _, hash := range g.away.take(func(h types.Hash) bool { return g.names.CertifiedBlock(h) && !g.here(h) }) {
+		g.fetch(hash)
 	}
 }
 
@@ -613,6 +619,9 @@ func (s *Service) startUnnamedGate(n any) {
 	if !s.profile1Chain() {
 		return
 	}
+	if _, ok := n.(blockSealChecker); !ok {
+		log.Error("ALARM sync: no block is taken from the topic or a push, only by hash and range: a needed connection is missing", "consensus", ok)
+	}
 	names, okN := n.(BlockNamer)
 	chain, okC := s.cfg.chain.(blockHeaderChecker)
 	if !okN || !okC {
@@ -624,6 +633,7 @@ func (s *Service) startUnnamedGate(n any) {
 		fits: func(blk *block.Block) bool { return s.bodyFits("unnamed", blk) },
 		run:  s.importUnnamed, runNamed: s.importNamed,
 		fetch: func(hash types.Hash) { s.fetchPassive(hash, anyView, 0) },
+		away:  &s.gaveWay,
 	}
 	s.unnamed.Store(g)
 	if !names.WatchNamedBlocks(g.changed) {

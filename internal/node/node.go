@@ -1953,6 +1953,28 @@ func (n *Node) warnIdleValidatorKeys(hs *hotstuff.HotStuff) {
 	}
 }
 
+// setSyncMembers gives the sync service of a profile-1 node, validator or not,
+// the peer ids of the consensus members before a block can come in. Without the
+// list a member is treated like any other peer.
+func (n *Node) setSyncMembers() error {
+	if !n.config.ChainCfg.IsProfile1() || n.sync == nil {
+		return nil
+	}
+	members, indexes, err := hotstuff.ParseMemberPeerList(n.config.NodeCfg.ConsensusMemberPeers)
+	if err != nil {
+		return fmt.Errorf("configure consensus members for sync: %w", err)
+	}
+	n.sync.SetMemberPeers(members, indexes)
+	switch {
+	case len(members) == 0:
+		log.Warn("sync: no list of consensus members (--consensus.member-peers); a member is bounded and scored like any other peer")
+	case len(indexes) < len(members):
+		log.Warn("sync: consensus members without a validator index in the list of --consensus.member-peers (<index>=<peer id>); the push of such a leader has no places of its own",
+			"members", len(members), "with index", len(indexes))
+	}
+	return nil
+}
+
 // startHotStuffDecideFollower makes a profile-1 node that runs no consensus
 // engine follow the committed chain: without it the node imports and executes
 // every block but its canonical head, moved only by a HotStuff commit, never
@@ -2162,6 +2184,9 @@ func (n *Node) Start() error {
 	}
 
 	consensusPlan := resolveConsensusRuntimePlan(n.engine)
+	if err := n.setSyncMembers(); err != nil {
+		return err
+	}
 
 	if consensusPlan.bindAPOSBlockChain {
 		pos := n.engine.(*apos.APos)

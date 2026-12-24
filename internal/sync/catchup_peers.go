@@ -378,6 +378,16 @@ func (s *Service) noteCatchUpInvalid(pid peer.ID) {
 	s.catchUpPenalise(pid)
 }
 
+// noteCatchUpWrongCopy records a response with a body that is not the one its
+// header commits to. The peer is asked last for a while; that is an order of
+// asking, not a score, so it is neither dropped nor limited for it.
+func (s *Service) noteCatchUpWrongCopy(pid peer.ID) {
+	if synclegacy.PeerSelect.On() {
+		return
+	}
+	s.catchUpBook.fail(pid, time.Now())
+}
+
 // noteCatchUpServed records a response of blocks blocks that took took.
 func (s *Service) noteCatchUpServed(pid peer.ID, blocks int, took time.Duration) {
 	if synclegacy.PeerSelect.On() {

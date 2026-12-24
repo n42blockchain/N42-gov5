@@ -580,7 +580,7 @@ func (r *pipeRun) importRun(run []pipeBlock) string {
 		own := sentWrongCopy(err, blocks)
 		log.Warn("sync pipeline: import stopped at a wrong copy of a block", "peer", shortPeer(pid), "sentByPeer", own, "err", err)
 		if own {
-			r.s.noteCatchUpInvalid(pid)
+			r.s.noteCatchUpWrongCopy(pid)
 			r.mu.Lock()
 			r.dropSegLocked(seg, pid)
 			r.mu.Unlock()

@@ -11,6 +11,8 @@ import (
 	"io"
 
 	"github.com/golang/snappy"
+
+	"github.com/n42blockchain/N42/internal/p2p/encoder"
 )
 
 // MaxErrorMessage bounds the UTF-8 message of an error chunk.
@@ -36,7 +38,7 @@ func WriteFramed(w io.Writer, payload []byte) error {
 var ErrTooLarge = errors.New("syncwire: declared length above the cap")
 
 // ReadFramed reads uvarint(len) ‖ snappy-framed(payload) and refuses a
-// declared length above max before allocating.
+// declared length above max before allocating. The buffer grows with the data.
 func ReadFramed(r io.Reader, max uint64) ([]byte, error) {
 	n, err := readUvarint(r)
 	if err != nil {
@@ -47,8 +49,8 @@ func ReadFramed(r io.Reader, max uint64) ([]byte, error) {
 	}
 	limit := int64(snappy.MaxEncodedLen(int(n))) + 64
 	sr := snappy.NewReader(io.LimitReader(r, limit))
-	out := make([]byte, n)
-	if _, err := io.ReadFull(sr, out); err != nil {
+	out, err := encoder.ReadInSteps(sr, n)
+	if err != nil {
 		return nil, fmt.Errorf("syncwire: framed payload: %w", err)
 	}
 	return out, nil
