@@ -59,6 +59,7 @@ func p1StartHotStuff(t *testing.T, setup *testSetup, observer bool) *HotStuff {
 		t.Fatalf("InitEngineFromConfig: %v", err)
 	}
 	t.Cleanup(h.cancel)
+	endRetriesAfter(t, h.Engine())
 	return h
 }
 

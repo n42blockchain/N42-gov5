@@ -492,9 +492,9 @@ func TestCommittedHeadWaitBudget(t *testing.T) {
 		}
 	})
 	t.Run("budget of another engine ended", func(t *testing.T) {
-		other := start(t, 30*time.Millisecond, 1)
+		n := start(t, time.Hour, 1) // first: the timer of the other one reads the values later
 		count := metricCommittedHeadExpired.Get()
-		n := start(t, time.Hour, 1)
+		other := start(t, 30*time.Millisecond, 1)
 		ended(t, other)
 		if metricCommittedHeadExpired.Get() == count {
 			t.Fatal("the other engine's budget is not counted")
@@ -596,4 +596,15 @@ func TestCommittedHeadRestartRecordsVerifiedC(t *testing.T) {
 			}
 		})
 	}
+}
+
+// endRetriesAfter ends the waits of e with the test. A timer that is still set finds none then
+// and reads neither chRetryInterval nor chRetryMaxAttempts, which later tests change; the
+// engine's lock orders what it read before.
+func endRetriesAfter(t testing.TB, e *ConsensusEngine) {
+	t.Cleanup(func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.ch.heldCommit, e.ch.prepareWait = nil, false
+	})
 }

@@ -52,6 +52,7 @@ func newTestEngine(t *testing.T, setup *testSetup, myIndex int) (*ConsensusEngin
 		1000, 10000,
 		outputCh,
 	)
+	endRetriesAfter(t, engine)
 	return engine, outputCh
 }
 
