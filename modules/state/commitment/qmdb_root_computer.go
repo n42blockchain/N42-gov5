@@ -501,6 +501,7 @@ func (r *QMDBRootComputer) ReloadForBuild(g qmdb.Getter) error {
 		log.Warn("qmdb speculative reload fell back to a full index rebuild",
 			"reason", err, "fastAttempt", time.Since(t1))
 		t2 := time.Now()
+		r.indexTrusted = 0 // until afterReload: a load that fails leaves a partial index
 		r.t.SetIndex(qmdb.NewIndexFor(r.t, 0))
 		if err2 := r.t.LoadFrom(g); err2 != nil {
 			return err2

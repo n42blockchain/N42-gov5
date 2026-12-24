@@ -4,6 +4,7 @@
 package commitment
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -216,4 +217,39 @@ func TestReloadForBuildWrongIndex(t *testing.T) {
 			t.Fatal("the wrong slot does not show in the root")
 		}
 	})
+}
+
+// failingGetter fails every read of one table.
+type failingGetter struct {
+	kv.Tx
+	table string
+}
+
+var errTestRead = errors.New("test: read failed")
+
+func (g failingGetter) GetOne(table string, key []byte) ([]byte, error) {
+	if table == g.table {
+		return nil, errTestRead
+	}
+	return g.Tx.GetOne(table, key)
+}
+
+// TestReloadForBuildFailedRebuildIsNotTrusted: when the last fallback fails as
+// well, the index is empty or half filled. The next reload starts from an
+// untrusted index and is exact.
+func TestReloadForBuildFailedRebuildIsNotTrusted(t *testing.T) {
+	c := newDelChain(t)
+	c.block(delAccts{rlAddr(3): nil, rlAddr(9000): qmAcct(1, 5)})
+	c.view(func(tx kv.Tx) {
+		if err := c.builder.ReloadForBuild(failingGetter{Tx: tx, table: qmdb.TwigTable}); !errors.Is(err, errTestRead) {
+			t.Fatalf("reload over a failing store: %v", err)
+		}
+	})
+	if c.builder.indexTrusted != 0 {
+		t.Fatalf("the index is trusted below slot %d after a failed rebuild", c.builder.indexTrusted)
+	}
+	c.reload()
+	if !c.matches() {
+		t.Fatal("wrong index after the next reload")
+	}
 }
