@@ -4,6 +4,7 @@
 package rawdb
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -43,13 +44,18 @@ func CollectFreezeData(tx kv.Tx, start, count uint64) (*freezer.FreezeData, erro
 		}
 		data.Headers[i] = headerRaw
 
-		// Body (raw protobuf — using ReadBodyRAW which returns the full serialized body).
-		bodyRaw := ReadBodyRAW(tx, hash, number)
-		if bodyRaw == nil {
+		// Body (raw protobuf — in the encoding of ReadBodyRAW, which returns the full serialized body).
+		body := ReadCanonicalBodyWithTransactions(tx, hash, number)
+		if body == nil {
 			// Some blocks may have empty bodies, store empty bytes.
 			data.Bodies[i] = []byte{}
 		} else {
-			data.Bodies[i] = bodyRaw
+			// A failed read is tried again, not frozen as a body without them.
+			verr, rerr := body.Unread()
+			if isFailedRead(verr) || isFailedRead(rerr) {
+				return nil, fmt.Errorf("freeze: read verifiers and rewards %d: %w", number, errors.Join(verr, rerr))
+			}
+			data.Bodies[i] = encodeBodyRAW(body, hash, number)
 		}
 
 		// Receipts (raw protobuf).

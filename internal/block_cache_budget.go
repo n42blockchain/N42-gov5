@@ -60,8 +60,16 @@ func blockTxCount(b *block.Block) int {
 
 // Add inserts (or replaces) blk under hash, then evicts the least recently
 // used blocks while the transaction budget is exceeded, keeping at least
-// minBlocks entries.
+// minBlocks entries. A block whose stored verifiers or rewards could not be read
+// is not kept, so that the next reader tries the database again.
 func (c *blockLRU) Add(hash types.Hash, blk *block.Block) {
+	if blk != nil {
+		if body, ok := blk.Body().(*block.Body); ok && body != nil {
+			if verr, rerr := body.Unread(); verr != nil || rerr != nil {
+				return
+			}
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.cache.Peek(hash); ok {

@@ -111,16 +111,7 @@ func ancientCanonicalBody(db kv.Getter, hash types.Hash, number uint64) *block.B
 	// MDBX; the body must carry them — rewards are committed in the
 	// header (WithdrawalsHash), so dropping them here would serve bodies
 	// that no longer match their header commitment.
-	if verifies, err := ReadVerifies(db, hash, number); err == nil {
-		body.Verifiers = verifies
-	} else {
-		log.Trace("ancient body: skipping verifiers", "block", number, "err", err)
-	}
-	if rewards, err := ReadRewards(db, hash, number); err == nil {
-		body.Rewards = rewards
-	} else {
-		log.Trace("ancient body: skipping rewards", "block", number, "err", err)
-	}
+	readVerifiesAndRewards(db, hash, number, body)
 	return body
 }
 

@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -253,7 +254,10 @@ func ReadBodyRAW(db kv.Tx, hash types.Hash, number uint64) []byte {
 	if body == nil {
 		return nil
 	}
+	return encodeBodyRAW(body, hash, number)
+}
 
+func encodeBodyRAW(body *block.Body, hash types.Hash, number uint64) []byte {
 	if CompactBodyWrites {
 		bodyRaw, err := body.MarshalCompact()
 		if err != nil {
@@ -520,23 +524,42 @@ func ReadCanonicalBodyWithTransactions(db kv.Getter, hash types.Hash, number uin
 		return nil
 	}
 
-	verifies, err := ReadVerifies(db, hash, number)
-	if err != nil {
-		// Non-fatal: verifier data may be in an incompatible format (old DB version).
-		// Continue with nil verifiers — this allows reading blocks from older databases
-		// where the Verifiers table has a different record size.
-		log.Trace("Skipping verifiers (incompatible format)", "block", number, "err", err)
-	} else {
+	readVerifiesAndRewards(db, hash, number, body)
+	return body
+}
+
+// errRecordLength marks a verifiers or rewards record whose length is not a
+// whole number of entries: an older database version with another entry size,
+// or damage. Any other error of ReadVerifies and ReadRewards is a failed read.
+var errRecordLength = errors.New("invalid record length")
+
+// readVerifiesAndRewards fills in the verifiers and the rewards of a stored
+// body. What it cannot read does not make the block unreadable, so that blocks
+// of older databases stay available; the body records it (block.Body.Unread)
+// for the readers that need to tell it from a block that has none.
+func readVerifiesAndRewards(db kv.Getter, hash types.Hash, number uint64, body *block.Body) {
+	verifies, verr := ReadVerifies(db, hash, number)
+	if verr == nil {
 		body.Verifiers = verifies
 	}
-
-	rewards, err := ReadRewards(db, hash, number)
-	if err != nil {
-		log.Trace("Skipping rewards (incompatible format)", "block", number, "err", err)
-	} else {
+	rewards, rerr := ReadRewards(db, hash, number)
+	if rerr == nil {
 		body.Rewards = rewards
 	}
-	return body
+	body.SetUnread(verr, rerr)
+	for _, err := range []error{verr, rerr} {
+		if isFailedRead(err) {
+			log.Error("Failed to read block verifiers or rewards", "block", number, "hash", hash, "err", err)
+		} else if err != nil {
+			log.Trace("Skipping verifiers or rewards (incompatible format)", "block", number, "err", err)
+		}
+	}
+}
+
+// isFailedRead reports an error of ReadVerifies or ReadRewards that is not
+// about the record itself.
+func isFailedRead(err error) bool {
+	return err != nil && !errors.Is(err, errRecordLength)
 }
 
 func RawTransactionsRange(db kv.Getter, from, to uint64) (res [][]byte, err error) {
@@ -731,7 +754,7 @@ func ReadVerifies(db kv.Getter, hash types.Hash, number uint64) ([]*block.Verify
 	}
 	const recordSize = types.PublicKeyLength + types.AddressLength
 	if len(data) > 0 && len(data)%recordSize != 0 {
-		return nil, fmt.Errorf("ReadVerifies: invalid data length %d, not a multiple of %d", len(data), recordSize)
+		return nil, fmt.Errorf("ReadVerifies: %w: %d is not a multiple of %d", errRecordLength, len(data), recordSize)
 	}
 	verifies := make([]*block.Verify, len(data)/recordSize)
 	for i := range verifies {
@@ -765,7 +788,7 @@ func ReadRewards(db kv.Getter, hash types.Hash, number uint64) ([]*block.Reward,
 	}
 	const recordSize = types.AddressLength + 32
 	if len(data) > 0 && len(data)%recordSize != 0 {
-		return nil, fmt.Errorf("ReadRewards: invalid data length %d, not a multiple of %d", len(data), recordSize)
+		return nil, fmt.Errorf("ReadRewards: %w: %d is not a multiple of %d", errRecordLength, len(data), recordSize)
 	}
 	rewards := make([]*block.Reward, len(data)/recordSize)
 	for i := range rewards {

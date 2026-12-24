@@ -35,18 +35,21 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 		maxReward *uint256.Int
 	}{}
 	for currentNr.Cmp(endNumber) >= 0 {
-		block, err := chain.GetBlockByNumber(currentNr)
+		blk, err := chain.GetBlockByNumber(currentNr)
 		if err != nil {
 			return nil, nil, err
 		}
-		if block == nil {
+		if blk == nil {
 			return nil, nil, fmt.Errorf("block %d not found", currentNr.Uint64())
 		}
-		body := block.Body()
+		body := blk.Body()
 		if body == nil {
 			return nil, nil, fmt.Errorf("block %d body is nil", currentNr.Uint64())
 		}
 
+		if err := block.UnreadVerifiers(body); err != nil {
+			return nil, nil, fmt.Errorf("verifiers of block %d: %w", currentNr.Uint64(), err)
+		}
 		verifiers := body.Verifier()
 		for _, verifier := range verifiers {
 			_, ok := depositeMap[verifier.Address]

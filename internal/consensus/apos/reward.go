@@ -24,6 +24,7 @@ package apos
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"sort"
 	"strings"
@@ -207,15 +208,18 @@ func (r *Reward) buildRewards(tx kv.RwTx, number *uint256.Int, setRewards bool) 
 			return nil, errors.New("buildreward header type assert error")
 		}
 
-		block := rawdb.ReadBlock(tx, header.Hash(), currentNr.Uint64())
-		if block == nil {
+		blk := rawdb.ReadBlock(tx, header.Hash(), currentNr.Uint64())
+		if blk == nil {
 			return nil, errors.New("buildreward block type assert error")
 		}
 
-		body := block.Body()
+		body := blk.Body()
 		if body == nil {
 			currentNr.SubUint64(currentNr, 1)
 			continue
+		}
+		if err := block.UnreadVerifiers(body); err != nil {
+			return nil, fmt.Errorf("verifiers of block %d: %w", currentNr.Uint64(), err)
 		}
 		verifiers := body.Verifier()
 		for _, verifier := range verifiers {

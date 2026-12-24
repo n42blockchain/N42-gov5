@@ -31,6 +31,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/params"
 )
@@ -108,5 +109,27 @@ func TestRewardSetAccountRewardUnpaidRoundTrip(t *testing.T) {
 	}
 	if got == nil || got.Cmp(uint256.NewInt(77)) != 0 {
 		t.Fatalf("expected 77, got %v", got)
+	}
+}
+
+// Rewards are not computed over a block whose stored verifiers do not read.
+func TestRewardSetRewardsRefusesUnreadVerifiers(t *testing.T) {
+	tx := memdb.BeginRw(t, aposTNewSnapshotDB(t))
+	blk := block.NewBlock(&block.Header{Number: uint256.NewInt(1)}, nil).(*block.Block)
+	if err := rawdb.WriteCanonicalHash(tx, blk.Hash(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawdb.WriteBlock(tx, blk); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReward(&params.ChainConfig{Apos: &params.APosConfig{RewardEpoch: 1, RewardLimit: big.NewInt(1)}})
+	if rewards, err := r.SetRewards(tx, uint256.NewInt(2), true); err != nil || len(rewards) != 0 {
+		t.Errorf("no verifiers stored: %v, %v", rewards, err)
+	}
+	if err := tx.Put(modules.BlockVerify, modules.BlockBodyKey(1, blk.Hash()), make([]byte, 41)); err != nil {
+		t.Fatal(err)
+	}
+	if rewards, err := r.SetRewards(tx, uint256.NewInt(2), true); err == nil {
+		t.Errorf("record of another length: rewards %v", rewards)
 	}
 }

@@ -40,6 +40,31 @@ type Body struct {
 	// ZkProof holds the optional ZK proof for fast-path verification.
 	// Field is named ZkProof (not ZKProof) to avoid conflict with the ZKProof() getter method.
 	ZkProof []byte
+
+	// Why a body read from the database lacks its stored verifiers or rewards;
+	// see SetUnread. Not part of any encoding.
+	unreadVerifiers, unreadRewards error
+}
+
+// SetUnread records that the stored verifiers or rewards of this body could not
+// be read (nil: they were read, or none are stored). Such a body still serves
+// its transactions, but its empty Verifiers or Rewards do not mean "none".
+func (b *Body) SetUnread(verifiers, rewards error) {
+	b.unreadVerifiers, b.unreadRewards = verifiers, rewards
+}
+
+// Unread returns what SetUnread recorded.
+func (b *Body) Unread() (verifiers, rewards error) {
+	return b.unreadVerifiers, b.unreadRewards
+}
+
+// UnreadVerifiers returns why the verifiers of a body are not known, nil when
+// they are.
+func UnreadVerifiers(body IBody) error {
+	if b, ok := body.(*Body); ok && b != nil {
+		return b.unreadVerifiers
+	}
+	return nil
 }
 
 func (b *Body) ToProtoMessage() proto.Message {
