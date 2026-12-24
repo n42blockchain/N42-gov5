@@ -5,6 +5,7 @@ package internal_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -56,20 +57,27 @@ type member struct {
 	e    *hotstuff.ConsensusEngine
 	peer *servingPeer
 	net  voteNet
-	lost types.Hash
+	lost types.Hash // the block named by the commit
+	dir  string     // of the durable halt
 }
 
 func startMember(t *testing.T, c *internal.MemberChain, indexOnly, hold bool) *member {
 	t.Helper()
-	byHash := map[types.Hash]*block.Block{c.Next.Hash(): c.Next}
+	return startMemberOn(t, c, internal.MissingHeaders{
+		Gaps: []uint64{memberMissing}, NoRow: true, IndexOnly: indexOnly, Committed: memberTop,
+	}, c.Blocks[memberMissing-1], hold)
+}
+
+func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingHeaders, named *block.Block, hold bool) *member {
+	t.Helper()
+	byHash := map[types.Hash]*block.Block{c.Next.Hash(): c.Next, named.Hash(): named}
 	for _, b := range c.Blocks {
 		byHash[b.Hash()] = b
 	}
-	bc, db, hs := c.Open(t, internal.MissingHeaders{
-		Gaps: []uint64{memberMissing}, NoRow: true, IndexOnly: indexOnly, Committed: memberTop,
-	})
+	bc, db, hs := c.Open(t, miss)
 	s, peer := fetchService(t, bc, byHash)
-	m := &member{t: t, c: c, bc: bc, sync: s, peer: peer, lost: c.Blocks[memberMissing-1].Hash()}
+	m := &member{t: t, c: c, bc: bc, sync: s, peer: peer, lost: named.Hash(), dir: t.TempDir()}
+	hs.SetDataDir(m.dir)
 	m.net = voteNet{peer.net, make(chan types.Hash, 64)}
 	peer.hold(m.lost, hold)
 
@@ -187,6 +195,83 @@ func TestMemberWithAMissingHeaderVotesAgain(t *testing.T) {
 			t.Error("halted")
 		}
 	})
+}
+
+// The same with a peer that answers every fetch at once: also the catch-up to the commit
+// raises no fork alarm.
+func TestCommitWithAMissingHeaderRaisesNoAlarm(t *testing.T) {
+	eachDamage(t, func(t *testing.T, c *internal.MemberChain, indexOnly bool) {
+		m := startMember(t, c, indexOnly, false)
+		alarms, before := internal.ForkAlarmsForTest(), m.heads()
+		m.commitLost()
+		waitUntil(t, "the header is taken", func() bool { return m.peer.requests(m.lost) > 0 && !m.needs() })
+		m.sync.CatchUpToHash(m.lost)
+		time.Sleep(2500 * time.Millisecond) // past the interval of one hash
+		m.sync.CatchUpToHash(m.lost)
+		time.Sleep(500 * time.Millisecond)
+		if h := m.heads(); h != before {
+			t.Errorf("heads %+v, before %+v", h, before)
+		}
+		m.deliver(hotstuff.MsgProposal, c.Propose())
+		m.voteLeaves()
+		if n := internal.ForkAlarmsForTest() - alarms; n != 0 {
+			t.Errorf("%d fork alarms", n)
+		}
+		if m.svc.SafetyHalted() {
+			t.Error("halted")
+		}
+	})
+}
+
+// A verified commit names a block beside the committed chain, below its head. Whichever
+// fetch of it comes first, and also when the header comes late, the member halts for good:
+// the halt is on disk, no vote leaves, and the committed chain stays.
+func TestCommitBesideTheChainHalts(t *testing.T) {
+	c := internal.NewMemberChain(t, memberTop)
+	beside := c.Beside(memberMissing)
+	for name, f := range map[string]func(m *member){
+		"the ordinary fetch first": func(m *member) {
+			m.sync.FetchBlockByHash(m.lost)
+			m.sync.FetchForCommittedHead(m.lost)
+			m.commitLost()
+		},
+		"the rule's fetch first": func(m *member) {
+			m.sync.FetchForCommittedHead(m.lost)
+			m.sync.FetchBlockByHash(m.lost)
+			m.commitLost()
+		},
+		"the commit first": func(m *member) { m.commitLost() },
+		"the header late": func(m *member) {
+			m.peer.hold(m.lost, true)
+			m.commitLost()
+			waitUntil(m.t, "a round without an answer", func() bool { return m.peer.requests(m.lost) > 1 })
+			if m.svc.SafetyHalted() {
+				m.t.Fatal("halted without the header")
+			}
+			m.peer.hold(m.lost, false)
+			m.sync.FetchForCommittedHead(m.lost)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := startMemberOn(t, c, internal.MissingHeaders{Committed: memberTop}, beside, false)
+			before := m.heads()
+			f(m)
+			waitUntil(t, "the halt", m.svc.SafetyHalted)
+			waitUntil(t, "the halt on disk", func() bool {
+				_, err := os.Stat(hotstuff.SafetyHaltFilePath(m.dir))
+				return err == nil
+			})
+			m.deliver(hotstuff.MsgProposal, c.Propose())
+			select {
+			case h := <-m.net.votes:
+				t.Fatalf("a vote for %x", h)
+			case <-time.After(2500 * time.Millisecond):
+			}
+			if h := m.heads(); h.committed != before.committed || h.committedHash != before.committedHash {
+				t.Errorf("committed head %d %x", h.committed, h.committedHash)
+			}
+		})
+	}
 }
 
 // fetchForCommittedHead is what Node.Start gives the consensus service.

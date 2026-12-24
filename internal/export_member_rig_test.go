@@ -37,15 +37,22 @@ func NewMemberChain(t *testing.T, n int) *MemberChain {
 		Identity: hotstuff.H2V4ChainIdentity{ChainID: c.cfg.ChainID.Uint64(), GenesisHash: c.genesis.Hash()}}
 	m.b = &p1Builder{t: t, cfg: c.cfg, hs: c.hs, pool: m.pool(t), sks: v1SecretKeys(t), identity: m.Identity,
 		signer: transaction.LatestSignerForChainID(c.cfg.ChainID), omitQC: map[uint64]bool{uint64(n) + 1: true}}
-	// Views are heights up to block n. Next is two views above it: child reads the
-	// parent's view from its extra.
-	last := c.blocks[n-1].Header().(*block.Header)
+	m.Next = m.childAViewLater(n)
+	return m
+}
+
+// childAViewLater is a block on block n, two views above it: views are heights in the
+// chain, and child reads the parent's view from its extra.
+func (m *MemberChain) childAViewLater(n int) *block.Block {
+	last := m.Blocks[n-1].Header().(*block.Header)
 	parent := block.CopyHeader(last)
 	parent.Extra[4], parent.Extra[5] = byte(n+1), byte((n+1)>>8)
 	parent.SetHash(last.Hash())
-	m.Next = m.b.child(parent, c.results[n-1], nil)
-	return m
+	return m.b.child(parent, m.c.results[n-1], nil)
 }
+
+// Beside is another block at height n, on the same parent as the committed one.
+func (m *MemberChain) Beside(n int) *block.Block { return m.childAViewLater(n - 1) }
 
 func (m *MemberChain) pool(t *testing.T) *blspool.Pool {
 	cp := m.c.cfg.HotStuff.CommitteePool
