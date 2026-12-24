@@ -534,6 +534,9 @@ func (e *ConsensusEngine) RestoreLatched() error {
 // (unwritten_lock.go). A commit learned since the last record is written first.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
+	if e.diskLatched() {
+		return nil, ErrDiskSpaceLatched
+	}
 	e.recheckRestoreMarksLocked()
 	if e.restoreHalt != nil {
 		metricRestoreSignRefused.Inc()

@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru"
@@ -111,6 +112,9 @@ type HotStuff struct {
 	// dataDir is the node's datadir, where the AM50 failure marker lives
 	// (am50_marker.go). Empty: no marker is checked or written.
 	dataDir string
+
+	// diskLow is the signing latch of the disk guard (disk_latch.go).
+	diskLow atomic.Bool
 
 	// Caches
 	signatures *lru.ARCCache
@@ -315,6 +319,7 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 		maxTimeout,
 		h.outputCh,
 	)
+	h.engine.diskLow = &h.diskLow
 	h.engine.leaderTenure = max(h.config.LeaderTenure, 1)
 	if on, from := rotateOnTimeoutFor(h.chainConfig, h.config); on {
 		h.engine.SetRotateOnTimeout(true, from)
@@ -1010,6 +1015,9 @@ func (h *HotStuff) Seal(chain consensus.ChainHeaderReader, b block.IBlock, resul
 
 	if sk == nil {
 		return errors.New("hotstuff: secret key not set")
+	}
+	if h.DiskSpaceLatched() {
+		return fmt.Errorf("hotstuff: not sealing: %w", ErrDiskSpaceLatched)
 	}
 	// AM50: once the restore latch is set this node signs nothing, and a
 	// restore mark keeps it from producing.

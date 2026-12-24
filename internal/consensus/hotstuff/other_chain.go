@@ -325,6 +325,8 @@ func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
 
 // haltAtStart halts the member for two named certificates and writes that before it returns.
 func (s *Service) haltAtStart(ce *ConsensusEngine, stores []kv.RwDB, evidence string, named []namedCert, from []QuorumCertificate) {
+	s.haltRecording.Add(1)
+	defer s.haltRecording.Add(-1)
 	first := s.haltInMemory()
 	ce.mu.Lock()
 	certs := ce.forkCertificates(named, from)

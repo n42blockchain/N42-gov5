@@ -371,6 +371,8 @@ func (e *ConsensusEngine) commitBesideLock(c types.Hash, view ViewNumber, lock *
 // file in dataDir. It is called with the engine mutex held and waits for nothing.
 func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 	return func(evidence string) {
+		s.haltRecording.Add(1)
+		defer s.haltRecording.Add(-1)
 		first := s.haltInMemory()
 		if on := s.forkNoted.Load(); !first && on != nil && wholeEvidence(*on) {
 			s.cleanRecordSoon()

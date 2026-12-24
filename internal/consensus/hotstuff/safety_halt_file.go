@@ -310,6 +310,9 @@ func (s *Service) writeHaltAgain() bool {
 	}
 	err := r.file()
 	if errors.Is(err, errHaltFileText) {
+		if r.kept {
+			s.haltOnDisk.Store(r)
+		}
 		log.Error("hotstuff: the halt file is there, but what it says of the evidence could not be put right; it halts all the same", "inTheStores", r.kept, "err", err)
 	} else if err != nil {
 		log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+

@@ -50,6 +50,8 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 	if err == nil || !errors.As(err, &ce) {
 		return false
 	}
+	s.haltRecording.Add(1)
+	defer s.haltRecording.Add(-1)
 	var lastView ViewNumber
 	var lastHash types.Hash
 	if s.engine != nil {
@@ -122,6 +124,13 @@ func (s *Service) SafetyHalted() bool { return s.safetyHalted.Load() }
 // haltDropsOutput reports whether output must be dropped because the node is
 // halted: every outbound consensus message, and speculative builds.
 func (s *Service) haltDropsOutput(output EngineOutput) bool {
+	// What was signed before the disk ran low and still waits is not sent.
+	if s.engine != nil && s.engine.DiskSpaceLatched() {
+		switch output.Type {
+		case OutputBroadcast, OutputSendToValidator, OutputSpeculativeBuild, OutputRebuild:
+			return true
+		}
+	}
 	if !s.safetyHalted.Load() && !s.restoreHalted.Load() {
 		return false
 	}

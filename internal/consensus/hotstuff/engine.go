@@ -326,6 +326,8 @@ type ConsensusEngine struct {
 	// never installed, persisted as the kind-3 mark of the record holding it.
 	failedCommit    restoreMark
 	restoreHalt     error
+	// diskLow points at the disk guard's signing latch; nil without one.
+	diskLow *atomic.Bool
 	restoreFailSink func(reason string) error
 	// p1SetHint mirrors p1Set for readers that do not hold e.mu (the gossip
 	// topic validator, gossip_validator.go).
