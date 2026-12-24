@@ -62,25 +62,36 @@ func TestTheTwoFetchesDoNotStopEachOther(t *testing.T) {
 }
 
 // A block fetched for the committed head rule is imported only above the committed
-// head, wherever it comes from. An ordinary fetch imports as before.
+// head, wherever it comes from. An ordinary fetch imports as before, and so does every
+// fetch where nobody takes headers.
 func TestFetchForCommittedHead(t *testing.T) {
 	for _, from := range []string{"peer", "stored", "waiting"} {
 		for _, tc := range []struct {
-			name   string
-			below  bool
-			fetch  func(*Service, types.Hash)
-			want   int
-			ranged bool // a block whose height is known here is caught up to by a range
+			name    string
+			below   bool
+			fetch   func(*Service, types.Hash)
+			want    int
+			ranged  bool // a block whose height is known here is caught up to by a range
+			noTaker bool
 		}{
-			{"at the committed head", true, (*Service).FetchForCommittedHead, 0, false},
-			{"above it", false, (*Service).FetchForCommittedHead, 1, false},
-			{"an ordinary fetch at it", true, (*Service).FetchBlockByHash, 1, false},
-			{"a commit at it", true, (*Service).CatchUpToHash, 0, true},
-			{"a commit above it", false, (*Service).CatchUpToHash, 1, true},
-			{"a parent to build on at it", true, (*Service).CatchUpToParent, 1, true},
+			{"at the committed head", true, (*Service).FetchForCommittedHead, 0, false, false},
+			{"at it, nobody takes the header", true, (*Service).FetchForCommittedHead, 1, false, true},
+			{"above it", false, (*Service).FetchForCommittedHead, 1, false, false},
+			{"an ordinary fetch at it", true, (*Service).FetchBlockByHash, 1, false, false},
+			{"a commit at it", true, (*Service).CatchUpToHash, 0, true, false},
+			{"a commit at it, nobody takes the header", true, (*Service).CatchUpToHash, 1, true, true},
+			{"a commit above it", false, (*Service).CatchUpToHash, 1, true, false},
+			{"a parent to build on at it", true, (*Service).CatchUpToParent, 1, true, false},
 		} {
 			t.Run(from+"/"+tc.name, func(t *testing.T) {
 				x := newBoundNet(t)
+				headers := &headerCount{}
+				if !tc.noTaker {
+					x.s.SetBlockImportNotifier(struct {
+						*boundNamer
+						CommittedHeaderNotifier
+					}{x.n, headers})
+				}
 				var ranged atomic.Uint64
 				x.s.catchUpRunner = func(n uint64) bool { ranged.Store(n); return false } // the peer serves by hash only
 				b := sibling(boundRoot, 0)
@@ -115,6 +126,9 @@ func TestFetchForCommittedHead(t *testing.T) {
 				defer x.c.mu.Unlock()
 				if got := x.c.inserts[b.Hash()]; got != tc.want {
 					t.Fatalf("%d inserts, want %d", got, tc.want)
+				}
+				if got := headers.Load(); (got > 0) != (tc.want == 0) {
+					t.Fatalf("the header was handed on %d times", got)
 				}
 			})
 		}

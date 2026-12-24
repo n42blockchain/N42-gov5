@@ -113,3 +113,6 @@ func (m *MemberChain) Propose() *hotstuff.Proposal {
 		JustifyQC: m.PrepareQC(view-1, m.Next.ParentHash()),
 		Signature: m.b.sks[leader].Sign(hotstuff.H2V4ProposalSigningMessage(m.Identity, view, h, types.Hash{})).Marshal()}
 }
+
+// RaceEnabledForTest is raceEnabled.
+func RaceEnabledForTest() bool { return raceEnabled }

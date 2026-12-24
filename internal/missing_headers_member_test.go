@@ -68,7 +68,9 @@ func startMember(t *testing.T, c *internal.MemberChain, indexOnly, hold bool) *m
 	}, c.Blocks[memberMissing-1], hold)
 }
 
-func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingHeaders, named *block.Block, hold bool) *member {
+// startMemberOn runs early after the start, before the sync service knows the consensus
+// service: Node.Start connects them in this order.
+func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingHeaders, named *block.Block, hold bool, early ...func(m *member)) *member {
 	t.Helper()
 	byHash := map[types.Hash]*block.Block{c.Next.Hash(): c.Next, named.Hash(): named}
 	for _, b := range c.Blocks {
@@ -98,6 +100,9 @@ func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingH
 		t.Fatal(err)
 	}
 	t.Cleanup(m.svc.Stop)
+	for _, f := range early {
+		f(m)
+	}
 	s.SetBlockImportNotifier(m.svc)
 	bc.SetExecutedHook(m.svc.NotifyBlockExecuted)
 	m.e = hs.Engine()
