@@ -10,12 +10,14 @@ import (
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
 // The certificate and the headers above the pivot come back as they were, in no table of
 // headers. A datadir without the record has none, also when it has CP1's q.
 func TestStoredAnchor(t *testing.T) {
+	modules.N42Init()
 	db := memdb.NewTestDB(t)
 	read := func() (a *Anchor) {
 		t.Helper()

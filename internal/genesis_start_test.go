@@ -54,6 +54,7 @@ func TestRestartBeforeTheFirstCommit(t *testing.T) {
 			}
 			vote := func(m *ocMember, view uint64, b *block.Block, want bool) {
 				t.Helper()
+				m.deliver(hotstuff.MsgTimeout, c.TimeoutOn(view-1, b)) // it enters the view
 				m.deliver(hotstuff.MsgProposal, c.ProposeBlock(view, b))
 				if !want {
 					time.Sleep(3 * time.Second)

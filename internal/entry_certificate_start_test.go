@@ -12,6 +12,7 @@ import (
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
@@ -51,6 +52,10 @@ func TestStartWithAnEntryBesideTheCommittedBlock(t *testing.T) {
 						rec.EntryQC = &qc
 					} else {
 						rec.LockedQC = qc
+					}
+					// The record as it is: a merge with the one on disk keeps the higher lock.
+					if err := tx.Delete(modules.HotStuffState, []byte("state")); err != nil {
+						return err
 					}
 					return hotstuff.SaveConsensusState(tx, rec)
 				}); err != nil {
