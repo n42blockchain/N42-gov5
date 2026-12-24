@@ -6,6 +6,7 @@ package internal
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -174,6 +175,24 @@ func TestStateSyncJoinFromPeers(t *testing.T) {
 				return reply
 			}
 			return rewriteChunk(t, reply, 0, flip(-1))
+		},
+		// The manifest names one slot more, and its record is DEAD with a zero leaf:
+		// the root and the leaf root stay the same.
+		"next_slot one too high": func(proto string, _, reply []byte) []byte {
+			switch proto {
+			case syncwire.ProtocolQMDBManifest:
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					binary.LittleEndian.PutUint64(p[72:], binary.LittleEndian.Uint64(p[72:])+1)
+					return p
+				})
+			case syncwire.ProtocolQMDBTwigs:
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					const count = 8 + syncwire.TwigBitsLen
+					binary.LittleEndian.PutUint32(p[count:], binary.LittleEndian.Uint32(p[count:])+1)
+					return append(append(p, syncwire.KindDead), make([]byte, 32)...)
+				})
+			}
+			return reply
 		},
 		"wrong pivot block": func(proto string, req, reply []byte) []byte {
 			if proto != syncwire.ProtocolBodiesByRangeV2 {
