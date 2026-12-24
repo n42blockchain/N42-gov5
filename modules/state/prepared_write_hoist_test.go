@@ -15,6 +15,8 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/common/length"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/changeset"
@@ -35,6 +37,15 @@ var (
 
 // newHoistFixture adds to f the accounts whose credits the hoist leaves over.
 func newHoistFixture(f *bulkFixture) *bulkFixture {
+	// Accounts read from a store are initialised, and only those have an old
+	// value; a few stay as they are, to keep the other case in.
+	for _, m := range []map[types.Address]*account.StateAccount{f.store, f.known, f.seed} {
+		for a, acc := range m {
+			if acc != nil && a[len(a)-1]%11 != 0 {
+				acc.Initialised = true
+			}
+		}
+	}
 	for _, a := range []types.Address{lateHeld, lateHeldZero, fullAccount} {
 		acc := account.NewAccount()
 		acc.Initialised = true
@@ -84,6 +95,10 @@ type hoistWriteOpts struct {
 // runHoistWrite runs the fixture's block to its root and prepares its write.
 func runHoistWrite(t *testing.T, f *bulkFixture, o hoistWriteOpts) (w hoistWrite) {
 	t.Helper()
+	modules.N42Init()
+	prevTables := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	defer func() { kv.ChaindataTablesCfg = prevTables }()
 	for _, restore := range []func(){
 		SetFinalizeFastForTest(true), SetFinalizeHoistForTest(true), SetPrepDeferLoadsForTest(true),
 		SetHistoryIndexDeferredForTest(true), changeset.SetPackedForTest(true),
@@ -259,7 +274,7 @@ func TestShortPrepControls(t *testing.T) {
 		"a late credit of an absent account forgotten": {atPrep: func(t *testing.T, s *IntraBlockState) { forgetOther(t, s, lateAbsent) }},
 		"another old value": {atPrep: func(t *testing.T, s *IntraBlockState) {
 			h := s.hoistOld
-			i := firstHoist(t, h, "nonce", func(i int) bool { return taken(h, i) && h.base[i].Nonce > 0 })
+			i := firstHoist(t, h, "old value", func(i int) bool { return taken(h, i) && len(h.old.entry(i)) > length.Addr+1 })
 			e := h.old.entry(i)
 			e[len(e)-1] ^= 1
 		}},
