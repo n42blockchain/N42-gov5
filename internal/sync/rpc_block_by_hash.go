@@ -27,11 +27,19 @@ import (
 func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 	defer func() { _ = stream.Close() }()
 
+	profile1 := s.profile1Chain()
+	if profile1 {
+		SetStreamReadDeadline(stream, ttfbTimeout)
+	}
 	var hb [32]byte
 	if _, err := io.ReadFull(stream, hb[:]); err != nil {
 		return
 	}
 	hash := types.BytesToHash(hb[:])
+	if profile1 {
+		s.serveBlockByHash(stream, hash)
+		return
+	}
 	blk, err := s.cfg.chain.GetBlockByHash(hash)
 	if err != nil || blk == nil {
 		log.Debug("block by hash: not found locally", "hash", hash.Hex()[:12])
@@ -50,6 +58,49 @@ func (s *Service) blockByHashStreamHandler(stream network.Stream) {
 	log.Debug("block by hash: serving", "reqHash", hash.Hex()[:12], "blkHash", blk.Hash().Hex()[:12], "number", blk.Number64().Uint64())
 	if err := WriteBlockChunk(stream, s.cfg.chain, blk); err != nil {
 		log.Debug("block by hash: write failed", "hash", hash.Hex()[:12], "err", err)
+	}
+}
+
+// serveBlockByHash is blockByHashStreamHandler on profile 1: the answers have places
+// (hashAnswers), taken before the block is read, and a time by their length. Whether
+// the block is here is looked up first, so to say no takes no place.
+func (s *Service) serveBlockByHash(stream network.Stream, hash types.Hash) {
+	SetStreamWriteDeadline(stream, defaultWriteDuration)
+	missing := func() {
+		log.Debug("block by hash: not found locally", "hash", hash.Hex()[:12])
+		writeErrorResponseToStream(blockByHashMissCode(), "block not found", stream, s.cfg.p2p)
+	}
+	if h, err := s.cfg.chain.GetHeaderByHash(hash); err != nil || h == nil {
+		missing()
+		return
+	}
+	pid := stream.Conn().RemotePeer()
+	member, full := s.ListedMember(pid), s.bodies.full()
+	place := s.hashAnswers.enter(pid, member, full)
+	for end := time.Now().Add(hashAnswerWait); place == nil; {
+		if time.Now().After(end) || s.ctx.Err() != nil {
+			log.Debug("block by hash: no place for the answer", "hash", hash.Hex()[:12], "peer", pid)
+			writeErrorResponseToStream(blockByHashMissCode(), "too many answers are being sent", stream, s.cfg.p2p)
+			return
+		}
+		time.Sleep(fetchRoomRetry)
+		place = s.hashAnswers.enter(pid, member, full)
+	}
+	defer s.hashAnswers.leave(place)
+	blk, err := s.cfg.chain.GetBlockByHash(hash)
+	if err != nil || blk == nil {
+		missing()
+		return
+	}
+	data, err := encodeBlockChunkPayload(blk)
+	if err == nil {
+		s.hashAnswers.set(place, uint64(len(data)))
+		to := readOnWriter{stream, time.Now().Add(v11ChunkTimeout(len(data)))}
+		err = writeEncodedBlockChunk(to, s.cfg.chain.GenesisBlock().Hash(), blk, data)
+	}
+	if err != nil {
+		log.Debug("block by hash: write failed", "hash", hash.Hex()[:12], "err", err)
+		_ = stream.Reset()
 	}
 }
 

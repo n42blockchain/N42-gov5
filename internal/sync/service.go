@@ -199,6 +199,7 @@ type Service struct {
 	gossipSeals   gossipSeals
 	bodyWork      bodyWork    // body_work.go
 	fetches       bodyFetches // body_fetch.go
+	hashAnswers   hashAnswers // hash_answers.go
 	pushReads     pushReads
 	gaveWay       gaveWay      // gave_way.go
 	passedBlocks  passedBlocks // passed_blocks.go
