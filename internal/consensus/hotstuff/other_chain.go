@@ -138,6 +138,7 @@ func (e *ConsensusEngine) besideOwn(h types.Hash, s *QuorumCertificate) bool {
 // leaveOtherChain takes the last commit back to the highest one on the own chain after two
 // chains were found, and gives up an entry certificate of the other one. Caller must hold e.mu.
 func (e *ConsensusEngine) leaveOtherChain() {
+	e.noteOthers(e.otherBlocks())
 	if last := e.roundState.LastCommittedQC(); e.onOtherChain(last.BlockHash) {
 		own := e.persistedCommitted
 		if s := e.ch.slot; s.View > own.View && !e.onOtherChain(s.BlockHash) {
@@ -171,112 +172,48 @@ func (e *ConsensusEngine) refuseCommit(h types.Hash) {
 	e.leaveOtherChain()
 }
 
-// ownSlot is the certificate that stands for the own chain above the marker: the engine's
-// slot, or before it has one, the first known of the undecided commits in the records, which
-// is the one of the lowest view. Caller must hold e.mu.
-func (e *ConsensusEngine) ownSlot(records []*ConsensusState) *QuorumCertificate {
-	own := e.ch.slot
-	if own.View != 0 {
-		return &own
+// otherBlocks are the blocks held or named here as commits, or by the lock or the entry
+// certificate, that the headers show on the other chain. Caller must hold e.mu.
+func (e *ConsensusEngine) otherBlocks() (others []types.Hash) {
+	c := &e.ch
+	named := append([]types.Hash{c.forked, c.fork.b, c.aboveMarker, c.src.known.hash, c.slot.BlockHash,
+		e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash}, c.refused...)
+	if e.entryQC != nil {
+		named = append(named, e.entryQC.BlockHash)
 	}
-	for _, st := range records {
-		if st == nil || st.UndecidedCommit == nil {
-			continue
-		}
-		if u := st.UndecidedCommit; (own.View == 0 || u.View < own.View) && !e.besideOwn(u.BlockHash, &QuorumCertificate{}) {
-			own = u.Clone()
+	for _, w := range c.waiting.list {
+		named = append(named, w.hash)
+	}
+	for _, h := range named {
+		if !slices.Contains(others, h) && e.onOtherChain(h) {
+			others = append(others, h)
 		}
 	}
-	return &own
+	return others
 }
 
-// onOwnChain changes st so that it has no certificate of another chain than own's in its
-// slot for an undecided commit and its entry. It returns the first one found, nil for none.
-// Caller must hold e.mu.
-func (e *ConsensusEngine) onOwnChain(st *ConsensusState, own *QuorumCertificate) (other *QuorumCertificate) {
-	if u := st.UndecidedCommit; u != nil && e.besideOwn(u.BlockHash, own) {
-		other, st.UndecidedCommit = u, nil
-		if own.View > st.LastCommittedQC.View && !e.besideOwn(own.BlockHash, &QuorumCertificate{}) {
-			c := own.Clone()
-			st.UndecidedCommit = &c
+// noteOthers tells the writers of the consensus record the blocks of the other chain, in
+// addition to those they know. Caller must hold e.mu.
+func (e *ConsensusEngine) noteOthers(others []types.Hash) {
+	var all []types.Hash
+	if known := e.others.Load(); known != nil {
+		all = slices.Clone(*known)
+	}
+	n := len(all)
+	for _, h := range others {
+		if !slices.Contains(all, h) {
+			all = append(all, h)
 		}
 	}
-	if q := st.EntryQC; q != nil && e.besideOwn(q.BlockHash, own) {
-		other, st.EntryQC = q, nil
+	if len(all) > n || e.others.Load() == nil {
+		e.others.Store(&all)
 	}
-	return other
 }
 
-// cleanRecords puts the consensus records right after two chains were found: the one in
-// chaindata and the one in the separate vote store, which is first in stores. At a start the
-// vote store is authoritative: it is merged into chaindata and never the other way round, so
-// after a stop between the two only chaindata still has the certificate. Neither is taken up
-// before both were compared again (openVoteStore), so it does not come back from there.
-// Only the two slots are written, on the record as it is then, so the lock and the votes of
-// both stay. found is called before the first write with a certificate of the other chain.
-func (s *Service) cleanRecords(stores []kv.RwDB, found func(other *QuorumCertificate)) error {
-	ce := s.consensusEngine()
-	if ce == nil || !ce.isProfile1() || ce.ch.chain == nil {
-		return nil
-	}
-	for again := true; again; {
-		again = false
-		before, after := make([]*ConsensusState, len(stores)), make([]*ConsensusState, len(stores))
-		for i, db := range stores {
-			if err := db.View(context.Background(), func(tx kv.Tx) (err error) {
-				if before[i], err = LoadConsensusState(tx); err == nil {
-					after[i], err = LoadConsensusState(tx)
-				}
-				return err
-			}); err != nil {
-				return err
-			}
-		}
-		// The engine is asked outside of a write transaction (newStateHook).
-		change := make([]bool, len(stores))
-		ce.mu.Lock()
-		var first *QuorumCertificate
-		own := ce.ownSlot(after)
-		for i, st := range after {
-			if st == nil {
-				continue
-			}
-			if other := ce.onOwnChain(st, own); other != nil {
-				change[i] = true
-				if first == nil {
-					first = other
-				}
-			}
-		}
-		ce.mu.Unlock()
-		if first != nil && found != nil {
-			found(first)
-		}
-		for i, db := range stores {
-			if !change[i] {
-				continue
-			}
-			done := false
-			if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-				now, err := LoadConsensusState(tx)
-				if err != nil || now == nil || !sameSlots(now, before[i]) {
-					return err
-				}
-				now.UndecidedCommit, now.EntryQC, done = after[i].UndecidedCommit, after[i].EntryQC, true
-				return writeConsensusState(tx, now)
-			}); err != nil {
-				return err
-			}
-			if done {
-				log.Warn("hotstuff: a consensus record holds no certificate of the other chain any more", "voteStore", db != s.db)
-			}
-			again = again || !done
-		}
-	}
-	return nil
-}
-
-// recordStores are the stores with a consensus record, in the order cleanRecords changes them.
+// recordStores are the stores with a consensus record. At a start the vote store is
+// authoritative: it is merged into chaindata and never the other way round. So it is put
+// right first, and after a stop between the two only chaindata still names the other chain.
+// It is not taken up from there: a start puts both right before the merge.
 func (s *Service) recordStores(voteDB kv.RwDB) []kv.RwDB {
 	if voteDB == nil {
 		return []kv.RwDB{s.db}
@@ -284,25 +221,110 @@ func (s *Service) recordStores(voteDB kv.RwDB) []kv.RwDB {
 	return []kv.RwDB{voteDB, s.db}
 }
 
-// cleanRecordsAtStart does it before the records are merged and anything is taken up from
-// them; voteDB is nil without a separate vote store. A certificate of another chain found
-// here halts the member, and the file is written before the records.
+// cleanRecordsAtStart takes certificates of another chain out of the records before these
+// are merged and anything is taken up from them; voteDB is nil without a separate vote
+// store. One found here halts the member, and the file is written before the records. Only
+// the slot of an undecided commit and the entry change, lock and votes stay.
 func (s *Service) cleanRecordsAtStart(voteDB kv.RwDB) error {
-	return s.cleanRecords(s.recordStores(voteDB), func(other *QuorumCertificate) {
-		log.Error("hotstuff: the consensus record holds a certificate of another chain than the committed one", "view", other.View, "block", other.BlockHash)
-		if s.safetyHalted.CompareAndSwap(false, true) {
-			metricSafetyHalted.Set(1)
-			s.recordSafetyHalt(fmt.Sprintf("source: the consensus record at a start\ncommit of another chain: block %s view %d", other.BlockHash.Hex(), uint64(other.View)))
+	ce := s.consensusEngine()
+	if ce == nil || !ce.isProfile1() || ce.ch.chain == nil {
+		return nil
+	}
+	stores := s.recordStores(voteDB)
+	var records []*ConsensusState
+	for _, db := range stores {
+		if err := db.View(s.ctx, func(tx kv.Tx) error {
+			st, err := LoadConsensusState(tx)
+			if st != nil {
+				records = append(records, st)
+			}
+			return err
+		}); err != nil {
+			return err
 		}
-	})
+	}
+	if a, b := ce.twoOfOneView(records); a != nil && s.safetyHalted.CompareAndSwap(false, true) {
+		metricSafetyHalted.Set(1)
+		log.Error("hotstuff: the consensus record holds verified certificates of one view for two blocks", "view", a.View, "block", a.BlockHash, "other", b.BlockHash)
+		s.recordSafetyHalt(fmt.Sprintf("source: the consensus record at a start\ntwo certificates of view %d: block %s and block %s",
+			uint64(a.View), a.BlockHash.Hex(), b.BlockHash.Hex()))
+	}
+	others := ce.othersInRecords(records)
+	if len(others) == 0 {
+		return nil
+	}
+	log.Error("hotstuff: the consensus record holds a certificate of another chain than the committed one", "blocks", others)
+	if s.safetyHalted.CompareAndSwap(false, true) {
+		metricSafetyHalted.Set(1)
+		s.recordSafetyHalt(fmt.Sprintf("source: the consensus record at a start\ncommit of another chain: block %s", others[0].Hex()))
+	}
+	for _, db := range stores {
+		if err := db.Update(s.ctx, func(tx kv.RwTx) error {
+			st, err := LoadConsensusState(tx)
+			if err != nil || st == nil || !st.dropSlots(others) {
+				return err
+			}
+			return writeConsensusState(tx, st)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// sameSlots reports whether the slots that cleanRecords changes are equal.
-func sameSlots(a, b *ConsensusState) bool {
-	same := func(x, y *QuorumCertificate) bool {
-		return x == nil && y == nil || x != nil && y != nil && sameQC(x, y)
+// twoOfOneView returns two certificates of the records that are of one view, name two blocks
+// and both verify, whatever their kinds: more than f members signed twice.
+func (e *ConsensusEngine) twoOfOneView(records []*ConsensusState) (a, b *QuorumCertificate) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	first := make(map[ViewNumber]*QuorumCertificate)
+	verified := func(qc *QuorumCertificate) bool {
+		vs, exact := e.exactSetForViewLocked(qc.View)
+		return exact && e.verifyRestoreQCLocked(qc, vs) == nil
 	}
-	return same(a.UndecidedCommit, b.UndecidedCommit) && same(a.EntryQC, b.EntryQC)
+	for _, st := range records {
+		for _, qc := range []*QuorumCertificate{&st.LastCommittedQC, st.UndecidedCommit, &st.LockedQC, st.EntryQC} {
+			if qc == nil || qc.View == 0 {
+				continue
+			}
+			if o := first[qc.View]; o == nil {
+				first[qc.View] = qc
+			} else if o.BlockHash != qc.BlockHash && verified(qc) {
+				if verified(o) {
+					return o, qc
+				}
+				first[qc.View] = qc
+			}
+		}
+	}
+	return nil, nil
+}
+
+// othersInRecords are the blocks of verified CommitQCs in the records' two slots, or their
+// lock, that the headers show beside the marker, or beside the own chain above it: the first known of the
+// undecided commits stands for that, which is the one of the lowest view.
+func (e *ConsensusEngine) othersInRecords(records []*ConsensusState) (others []types.Hash) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var own QuorumCertificate
+	for _, st := range records {
+		if u := st.UndecidedCommit; u != nil && (own.View == 0 || u.View < own.View) && !e.onOtherChain(u.BlockHash) && e.verifiedCommitQC(u) {
+			own = *u
+		}
+	}
+	for _, st := range records {
+		for _, qc := range []*QuorumCertificate{st.UndecidedCommit, st.EntryQC, &st.LockedQC} {
+			// Entry certificate and lock are mostly of the first round. Their block beside a
+			// committed one is an ordinary end of a view, no second chain.
+			if qc != nil && !slices.Contains(others, qc.BlockHash) && e.besideOwn(qc.BlockHash, &own) && e.verifiedCommitQC(qc) {
+				others = append(others, qc.BlockHash)
+			}
+		}
+	}
+	if len(others) > 0 {
+		e.noteOthers(others)
+	}
+	return others
 }
 
 // cleanRecordSoon has watchRecord clean the record: the fork is found with the engine mutex
@@ -334,17 +356,22 @@ func (s *Service) watchRecord() {
 	}
 }
 
-// tryCleanRecord cleans the record of a halted member and reports whether that is done.
+// tryCleanRecord writes the record of a halted member again and reports whether that is
+// done: a write leaves out what lies on the other chain (offOtherChain).
 func (s *Service) tryCleanRecord() bool {
-	if !s.safetyHalted.Load() {
+	ce := s.consensusEngine()
+	if s.db == nil || ce == nil {
 		return true
 	}
-	if s.db == nil {
-		return true
+	state := ce.SnapshotState() // waits until the engine has let go of the other chain
+	if state.seen == nil {
+		return true // no fork was found
 	}
-	err := s.cleanRecords(s.recordStores(s.voteDB), nil)
-	if err != nil {
-		log.Error("hotstuff: the consensus record still holds a certificate of the other chain, it is tried again", "err", err)
+	for _, db := range s.recordStores(s.voteDB) {
+		if err := db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }); err != nil {
+			log.Error("hotstuff: the consensus record still holds a certificate of the other chain, it is tried again", "err", err)
+			return false
+		}
 	}
-	return err == nil
+	return true
 }

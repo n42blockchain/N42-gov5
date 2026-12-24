@@ -13,7 +13,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
@@ -122,6 +124,10 @@ type ConsensusState struct {
 	// it (undecidedSlot). Optional trailing slot after
 	// the restore marks, u32-length-prefixed. Older decoders ignore it.
 	UndecidedCommit *QuorumCertificate
+	// others are the engine's blocks of the other chain once a fork was found, and seen
+	// what they were when this state was taken, in memory only: see offOtherChain.
+	others *atomic.Pointer[[]types.Hash]
+	seen   *[]types.Hash
 
 	// SealReservedView/SealReservedHash reserve, on profile 1, the view of
 	// the last block this leader sealed and released (pushed or written,
@@ -201,6 +207,39 @@ func saveConsensusStateChecked(tx kv.RwTx, state *ConsensusState, check committe
 		return err
 	}
 	return writeConsensusState(tx, state)
+}
+
+// offOtherChain leaves out of a write what lies on the other chain once a fork was found:
+// from a state taken before that both certificate slots, whatever they hold, and from the
+// record on disk the slots that name a block of it. Lock and votes stay. It is asked in the
+// write transaction, so a write after the record was put right cannot bring a certificate
+// back.
+func (s *ConsensusState) offOtherChain(prev *ConsensusState) (state, disk *ConsensusState) {
+	if s == nil || s.others == nil || s.others.Load() == nil {
+		return s, prev
+	}
+	others := s.others.Load()
+	c := *s
+	if s.seen != others {
+		c.UndecidedCommit, c.EntryQC = nil, nil
+	}
+	if prev != nil {
+		p := *prev
+		p.dropSlots(*others)
+		prev = &p
+	}
+	return &c, prev
+}
+
+// dropSlots empties the slot of an undecided commit and the entry certificate if they name
+// one of the blocks, and reports whether one did.
+func (s *ConsensusState) dropSlots(blocks []types.Hash) (dropped bool) {
+	for _, slot := range []**QuorumCertificate{&s.UndecidedCommit, &s.EntryQC} {
+		if qc := *slot; qc != nil && slices.Contains(blocks, qc.BlockHash) {
+			dropped, *slot = true, nil
+		}
+	}
+	return dropped
 }
 
 // DropEntryCertificates removes the selected entry certificates (V14-1)
@@ -420,6 +459,7 @@ func mergeMonotonic(tx kv.RwTx, state *ConsensusState, check committedQCCheck) (
 		// the write keeps whatever is on disk, which is the safe direction.
 		return nil, fmt.Errorf("read previous hotstuff state: %w", err)
 	}
+	state, prev = state.offOtherChain(prev)
 	if prev == nil {
 		return state, nil
 	}

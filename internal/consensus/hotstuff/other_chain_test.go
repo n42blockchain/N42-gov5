@@ -142,6 +142,46 @@ func BenchmarkCommitPlace(b *testing.B) {
 	}
 }
 
+// A state taken before the two chains were found is written after the record was put right:
+// it brings no certificate of the other chain back, and its votes are kept.
+func TestLateWriteOfAnEarlierState(t *testing.T) {
+	defer func(d time.Duration) { commitAskInterval = d }(commitAskInterval)
+	commitAskInterval = 100 * time.Millisecond
+	m := newFFMember(t, true, 26)
+	k := m.k.Hash()
+	m.record(26, m.commits[4])
+	m.start()
+	defer m.stop(false)
+	m.decide(26, k, m.kQC)
+	m.wait("the header is asked for", func() bool { return m.asked(k) })
+	earlier := m.e.SnapshotState()
+	earlier.LastVotedView, earlier.LastVotedHash = 40, types.Hash{40}
+	if u := earlier.UndecidedCommit; u == nil || u.BlockHash != k {
+		t.Fatalf("the state has %v", u)
+	}
+	load := func(db kv.RwDB) (st *ConsensusState) {
+		t.Helper()
+		if err := db.View(context.Background(), func(tx kv.Tx) (err error) { st, err = LoadConsensusState(tx); return err }); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	names := func(st *ConsensusState) bool {
+		return st.UndecidedCommit != nil && st.UndecidedCommit.BlockHash == k || st.EntryQC != nil && st.EntryQC.BlockHash == k
+	}
+	m.s.NotifyCommittedHeader(m.k)
+	for _, db := range []kv.RwDB{m.s.db, m.s.voteDB} {
+		m.wait("the halt", m.s.SafetyHalted)
+		m.wait("the record is put right", func() bool { return m.s.SafetyHalted() && !names(load(db)) })
+		if err := db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, earlier) }); err != nil {
+			t.Fatal(err)
+		}
+		if st := load(db); names(st) || st.LastVotedView != 40 {
+			t.Fatalf("undecided %v, entry %v, vote in view %d", st.UndecidedCommit, st.EntryQC, st.LastVotedView)
+		}
+	}
+}
+
 // The certificate of the other chain was adopted while its header was missing, and is in
 // the record of chaindata and in that of the separate vote store. The halt puts both right.
 // So does a start after a stop that left it in both or in one of them, with the halt file

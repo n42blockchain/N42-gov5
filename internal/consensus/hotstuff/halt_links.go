@@ -35,17 +35,9 @@ func (e *ConsensusEngine) haltLinks() string {
 	}
 	c := &e.ch
 	var lines strings.Builder
-	var others []types.Hash
-	named := append([]types.Hash{c.forked, c.fork.b, c.aboveMarker, c.src.known.hash, c.slot.BlockHash,
-		e.roundState.LockedQC().BlockHash, e.roundState.LastCommittedQC().BlockHash}, c.refused...)
-	if e.entryQC != nil {
-		named = append(named, e.entryQC.BlockHash)
-	}
-	for _, h := range named {
-		if !slices.Contains(others, h) && e.onOtherChain(h) {
-			others = append(others, h)
-			fmt.Fprintf(&lines, haltOtherLine+"\n", h.Hex())
-		}
+	others := e.otherBlocks()
+	for _, h := range others {
+		fmt.Fprintf(&lines, haltOtherLine+"\n", h.Hex())
 	}
 	written := map[types.Hash]bool{}
 	link := func(h types.Hash) {
@@ -119,6 +111,9 @@ func (e *ConsensusEngine) takeHaltLinks(file string) {
 				others++
 			}
 		}
+	}
+	if others > 0 {
+		e.noteOthers(e.ch.refused)
 	}
 	if links+others > 0 {
 		log.Info("hotstuff: the halt file names blocks of the other chain, no certificate for them is taken up from the record", "blocks", others, "links", links)

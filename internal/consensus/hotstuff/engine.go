@@ -539,6 +539,11 @@ type ConsensusEngine struct {
 	// caughtUpView is the view OnCaughtUp last acted in (AM42), so a second
 	// report of the same catch-up exit does nothing. Guarded by e.mu.
 	caughtUpView ViewNumber
+
+	// others are the blocks of the other chain once a fork was found, nil before. A new
+	// list is stored with the engine mutex held; the writers of the consensus record read
+	// it without (offOtherChain).
+	others atomic.Pointer[[]types.Hash]
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the
@@ -576,6 +581,8 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		VoteFloor:           e.voteFloor,
 		VoteFloorPending:    e.floorPending,
 		LeastVoteFloor:      max(e.leastFloor, e.collectedFloor),
+		others:              &e.others,
+		seen:                e.others.Load(),
 		SealReservedView:    e.sealReservedView,
 		SealReservedHash:    e.sealReservedHash,
 	}
