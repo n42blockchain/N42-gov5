@@ -4,6 +4,8 @@
 package rawdb
 
 import (
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -64,8 +66,8 @@ func TestDepositRoundTrip(t *testing.T) {
 	if IsDeposit(tx, addr) {
 		t.Fatal("IsDeposit = true after delete")
 	}
-	if _, _, err := GetDeposit(tx, addr); err == nil {
-		t.Fatal("GetDeposit after delete: expected error")
+	if _, _, err := GetDeposit(tx, addr); !errors.Is(err, ErrNoDeposit) {
+		t.Fatalf("GetDeposit after delete: %v", err)
 	}
 }
 
@@ -76,8 +78,59 @@ func TestGetDepositMalformedData(t *testing.T) {
 	if err := tx.Put("Deposit", addr[:], []byte("too-short")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := GetDeposit(tx, addr); err == nil {
-		t.Fatal("expected error for too-short deposit data")
+	if _, _, err := GetDeposit(tx, addr); err == nil || errors.Is(err, ErrNoDeposit) {
+		t.Fatalf("too-short deposit data: %v", err)
+	}
+}
+
+// Each address with a record in the older form is named once, up to a bound; no
+// other record is named.
+func TestGetDepositNamesAnOlderRecordOnce(t *testing.T) {
+	type warning struct {
+		addr   types.Address
+		length int
+	}
+	var got []warning
+	previousWarn := warnOlderDeposit
+	warnOlderDeposit = func(addr types.Address, length int) { got = append(got, warning{addr, length}) }
+	reset := func(limit int) {
+		olderDeposits.mu.Lock()
+		defer olderDeposits.mu.Unlock()
+		olderDeposits.max, olderDeposits.seen = limit, nil
+	}
+	reset(2)
+	t.Cleanup(func() { warnOlderDeposit = previousWarn; reset(maxNamedDeposits) })
+
+	_, tx := memdb.NewTestTx(t)
+	sk, err := bls.RandKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sk.PublicKey().Marshal()
+	put := func(addr types.Address, value []byte) {
+		t.Helper()
+		if err := tx.Put("Deposit", addr[:], value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	older := append(append([]byte{}, key...), make([]byte, 9)...)
+	for i := byte(1); i <= 3; i++ {
+		put(types.Address{i}, older)
+	}
+	put(types.Address{4}, append(append([]byte{}, key...), make([]byte, 32)...))
+	put(types.Address{5}, key[:20])
+	put(types.Address{6}, make([]byte, 57))
+	for round := 0; round < 2; round++ {
+		for _, i := range []byte{4, 5, 6, 7, 1, 2, 3} { // 7 has no record
+			_, _, err := GetDeposit(tx, types.Address{i})
+			if i <= 3 && !errors.Is(err, ErrNoDeposit) {
+				t.Errorf("older record %d: %v", i, err)
+			}
+		}
+	}
+	want := []warning{{types.Address{1}, 57}, {types.Address{2}, 57}}
+	if !slices.Equal(got, want) {
+		t.Errorf("warnings %v, want %v", got, want)
 	}
 }
 

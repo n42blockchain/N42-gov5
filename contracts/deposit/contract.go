@@ -78,14 +78,14 @@ type DepositContract interface {
 
 // GetDepositInfo returns the deposit of an address with its reward rates, or nil
 // when the address has no deposit that earns rewards. An error is a failed read
-// of this node's database, never a missing deposit.
+// or a damaged record of this node's database, never a missing deposit.
 func GetDepositInfo(tx kv.Tx, addr types.Address) (*Info, error) {
 	pubkey, depositAmount, err := rawdb.GetDeposit(tx, addr)
 	if errors.Is(err, rawdb.ErrNoDeposit) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read the deposit of %x: %w", addr, err)
+		return nil, fmt.Errorf("read the deposit of %s: %w", addr.Hex(), err)
 	}
 
 	var (

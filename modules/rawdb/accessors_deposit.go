@@ -25,19 +25,54 @@ package rawdb
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/kv"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 )
 
 // ErrNoDeposit marks an address without a usable deposit record: none is
-// stored, or the stored one does not decode. An error of GetDeposit that does
-// not wrap it is a failed read and says nothing about the address.
+// stored, or the stored one has the form of an older version (see GetDeposit).
+// An error of GetDeposit that does not wrap it is a failed read or a damaged
+// record of this node and says nothing about the address.
 var ErrNoDeposit = errors.New("no usable deposit record")
+
+// maxNamedDeposits bounds the addresses olderDeposits remembers. An address
+// beyond it is not named.
+const maxNamedDeposits = 1024
+
+// olderDeposits holds the addresses already named in a warning since the start.
+var olderDeposits = addressSet{max: maxNamedDeposits}
+
+type addressSet struct {
+	mu   sync.Mutex
+	max  int
+	seen map[types.Address]struct{}
+}
+
+// first reports whether addr is new to the set and still fits in it.
+func (s *addressSet) first(addr types.Address) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seen[addr]; ok || len(s.seen) >= s.max {
+		return false
+	}
+	if s.seen == nil {
+		s.seen = make(map[types.Address]struct{})
+	}
+	s.seen[addr] = struct{}{}
+	return true
+}
+
+// warnOlderDeposit is a variable for the tests.
+var warnOlderDeposit = func(addr types.Address, length int) {
+	log.Warn("deposit record in the form before 2026-01-30: counted as no deposit", "address", addr.Hex(), "length", length)
+}
 
 // PutDeposit stores a deposit record (public key + amount) for an address.
 func PutDeposit(db kv.Putter, addr types.Address, pub types.PublicKey, amount uint256.Int) error {
@@ -54,6 +89,10 @@ func PutDeposit(db kv.Putter, addr types.Address, pub types.PublicKey, amount ui
 
 // GetDeposit retrieves the public key and amount for a deposit address. An
 // address without a usable record gives ErrNoDeposit.
+//
+// Versions before cea824c67 stored the amount without its leading zeros, so an
+// intact record of theirs is shorter than expectedLen (57 bytes for 50 N). It
+// counts as no deposit, with one warning per address; only a record that no version wrote is damaged.
 func GetDeposit(db kv.Getter, addr types.Address) (types.PublicKey, *uint256.Int, error) {
 	const amountLen = 32
 	const expectedLen = types.PublicKeyLength + amountLen
@@ -61,15 +100,24 @@ func GetDeposit(db kv.Getter, addr types.Address) (types.PublicKey, *uint256.Int
 	if err != nil {
 		return types.PublicKey{}, nil, err
 	}
-	if len(valBytes) < expectedLen {
-		return types.PublicKey{}, nil, fmt.Errorf("%w: invalid deposit data length: expected %d, got %d", ErrNoDeposit, expectedLen, len(valBytes))
+	if len(valBytes) == 0 {
+		return types.PublicKey{}, nil, ErrNoDeposit
+	}
+	if len(valBytes) < types.PublicKeyLength {
+		return types.PublicKey{}, nil, fmt.Errorf("damaged deposit record: expected %d bytes, got %d", expectedLen, len(valBytes))
 	}
 	if _, err = bls.PublicKeyFromBytes(valBytes[:types.PublicKeyLength]); err != nil {
-		return types.PublicKey{}, nil, fmt.Errorf("%w: invalid BLS public key: %w", ErrNoDeposit, err)
+		return types.PublicKey{}, nil, fmt.Errorf("damaged deposit record: invalid BLS public key: %w", err)
+	}
+	if len(valBytes) < expectedLen {
+		if olderDeposits.first(addr) {
+			warnOlderDeposit(addr, len(valBytes))
+		}
+		return types.PublicKey{}, nil, fmt.Errorf("%w: record of an older version: expected %d bytes, got %d", ErrNoDeposit, expectedLen, len(valBytes))
 	}
 	var pubkey types.PublicKey
 	if err = pubkey.SetBytes(valBytes[:types.PublicKeyLength]); err != nil {
-		return types.PublicKey{}, nil, fmt.Errorf("%w: failed to set public key bytes: %w", ErrNoDeposit, err)
+		return types.PublicKey{}, nil, fmt.Errorf("failed to set public key bytes: %w", err)
 	}
 	amount := new(uint256.Int).SetBytes(valBytes[types.PublicKeyLength:expectedLen])
 	return pubkey, amount, nil
