@@ -27,11 +27,12 @@ const (
 // gaveWay keeps the hashes of the blocks that came in unasked and were not taken
 // for a reason that says nothing against the block: no room, no turn, a view too
 // far ahead, a body that isn't the header's. The gate for blocks without a name
-// fetches such a block as soon as a certificate names it. The engine asks by
-// itself for the block of a proposal.
+// fetches such a block as soon as a certificate or the proposal of a view that
+// isn't over names it.
 type gaveWay struct {
 	mu              gosync.Mutex
 	members, others *lru.Cache[peer.ID, []types.Hash]
+	proposed        *lru.Cache[types.Hash, *proposedFetch]
 }
 
 func (g *gaveWay) add(pid peer.ID, member bool, hash types.Hash) {
@@ -111,10 +112,17 @@ func (g *gaveWay) empty() bool {
 }
 
 // noteGaveWay notes the hash of a block of pid that gave way. It is fetched when
-// a certificate names it, at once if one did already.
-func (s *Service) noteGaveWay(pid peer.ID, hash types.Hash) {
+// a certificate names it, at once if one did already. If its view was judged and
+// stands, a proposal does for the latter too (fetchProposed): the engine has asked
+// for the block by then.
+func (s *Service) noteGaveWay(pid peer.ID, hash types.Hash, viewStands bool) {
 	s.gaveWay.add(pid, s.ListedMember(pid), hash)
-	if g := s.unnamed.Load(); g != nil && g.names.CertifiedBlock(hash) {
+	g := s.unnamed.Load()
+	switch {
+	case g == nil:
+	case g.names.CertifiedBlock(hash):
 		go g.wakeNamed()
+	case viewStands && g.names.NamedBlock(hash):
+		s.fetchProposed(hash)
 	}
 }

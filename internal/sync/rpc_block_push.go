@@ -54,7 +54,13 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 		err error
 	)
 	if s.profile1Chain() {
-		blk, err = s.readPushedBlock(stream, pid, notify, lookup)
+		var charge *bodyCharge
+		defer func() {
+			if charge != nil {
+				s.bodyDone(charge)
+			}
+		}()
+		blk, err = s.readPushedBlock(stream, pid, &charge, notify, lookup)
 	} else {
 		blk, _, _, err = ReadChunkedBlockPeekHeader(stream, s.cfg.p2p, notify, lookup)
 	}
@@ -88,38 +94,61 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 
 // readPushedBlock reads a pushed block on profile 1. The header is judged before
 // more than the start of the body is read; a block that isn't taken resets the
-// stream, so that its sender doesn't go on.
-func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, notify func(*block.Header), lookup block.TxLookup) (*block.Block, error) {
+// stream, so that its sender doesn't go on. The
+// charge for the body is set before the body is read; the caller ends it.
+func (s *Service) readPushedBlock(stream network.Stream, pid peer.ID, charge **bodyCharge, notify func(*block.Header), lookup block.TxLookup) (*block.Block, error) {
 	leave, ok := s.pushReads.enter(pid)
 	if !ok {
 		_ = stream.Reset()
 		return nil, errors.Join(errHeaderNotTaken, errors.New("too many blocks of this peer are being read"))
 	}
 	defer func() { leave() }() // the import doesn't count
-	var x *unaskedHeader
-	blk, _, _, err := readFirstChunkedBlock(stream, s.cfg.p2p, func(head []byte, total uint64) error {
+	var (
+		header  *block.Header
+		lane    blockLane
+		release = func() {}
+	)
+	blk, _, _, err := readFirstChunkedBlock(stream, s.cfg.p2p, chunkHooks{head: func(head []byte, total uint64) error {
 		h, err := peekHeadOfBlock(head, total)
 		if err != nil {
 			return s.pushRefused(pid, rejected(err))
 		}
-		taken, place, err := s.pushedHeaderCheck(s.ctx, pid, h)
+		place, taken, err := s.pushedHeaderCheck(s.ctx, pid, h, total)
 		if err != nil {
 			return err
 		}
-		x = taken
+		*charge = taken
 		leaveRead := leave
 		leave = func() { place.leave(); leaveRead() }
-		notify(h)
+		header, lane = h, place.key.lane
 		SetStreamReadDeadline(stream, respTimeout) // the check may have waited
 		return nil
-	}, nil, lookup)
+	}, body: func() error {
+		done, ok := s.bodyWork.enter(s.ctx, bodyTurn{current: s.currentBody(header), leader: lane == laneLeader, member: s.ListedMember(pid)})
+		if !ok {
+			return s.ctx.Err()
+		}
+		release = done
+		return nil
+	}}, lookup)
+	if c, ok := s.cfg.chain.(blockBodyChecker); ok && err == nil && !s.cfg.chain.HasBlock(blk.Hash(), blk.Number64().Uint64()) {
+		_ = c.CheckBlockBody(blk) // the root stays with blk; the body is judged later
+	}
+	release()
 	if err != nil {
 		_ = stream.Reset()
-		if x != nil {
-			s.noteGaveWay(pid, x.hash)
+		if c := *charge; c != nil {
+			*charge = nil
+			s.bodyDone(c)
+			s.noteGaveWay(pid, c.hash, true)
 		}
 		return nil, err
 	}
+	// The engine may be busy: it is told when the stream has been read, and the
+	// place of the peer is free.
+	leave()
+	leave = func() {}
+	notify(header)
 	return blk, nil
 }
 

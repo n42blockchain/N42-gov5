@@ -26,6 +26,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 
 	header := blk.Header()
 	blockHash := header.Hash()
+	defer s.claimBody(blockHash)()
 	// First: it hands a block that a CommitQC named to the range catch-up, which
 	// the bound below does not concern.
 	s.observeCatchUpBlock(blockHash, blockNumber.Uint64())

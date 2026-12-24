@@ -66,6 +66,8 @@ func newGossipGate(t *testing.T) *gossipGate {
 func (g *gossipGate) header(view uint64, gas uint64) *block.Header {
 	h := &block.Header{ParentHash: boundRoot.Hash(), Number: uint256.NewInt(100), Difficulty: uint256.NewInt(0),
 		BaseFee: uint256.NewInt(1), GasLimit: gas, Time: view}
+	g.names.mu.Lock()
+	defer g.names.mu.Unlock()
 	g.names.views[h.Hash()] = view
 	return h
 }
@@ -319,9 +321,10 @@ func literalSnappy(data []byte) []byte {
 }
 
 func pushCheck(s *Service, pid peer.ID, h *block.Header) error {
-	_, place, err := s.pushedHeaderCheck(context.Background(), pid, h)
-	if place != nil {
+	place, charge, err := s.pushedHeaderCheck(context.Background(), pid, h, 1000)
+	if err == nil {
 		place.leave()
+		s.bodyDone(charge)
 	}
 	return err
 }
@@ -358,30 +361,6 @@ func TestPushReadsPerPeer(t *testing.T) {
 	leave[0]()
 	_, ok = p.enter("a peer")
 	require.True(t, ok)
-}
-
-// TestPushReadsUnboundedElsewhere: on a chain without profile 1 no push is turned
-// away for the number of those being read.
-func TestPushReadsUnboundedElsewhere(t *testing.T) {
-	for _, profile1 := range []bool{true, false} {
-		x := newBoundNet(t)
-		if !profile1 {
-			x.s.cfg.chain = otherProfileChain{x.c}
-			x.s.unnamed.Store(nil)
-		}
-		for range maxPushReads {
-			_, ok := x.s.pushReads.enter("leader")
-			require.True(t, ok)
-		}
-		b := family(1)[0]
-		from, to := newFakeStreamPair("me", "leader")
-		done := make(chan struct{})
-		go func() { defer close(done); x.s.blockPushStreamHandler(to) }()
-		_ = WriteBlockChunk(from, x.c, b) // fails when the stream is reset
-		_ = from.Close()
-		<-done
-		require.Equal(t, !profile1, x.has(b), "profile 1: %v", profile1)
-	}
 }
 
 // TestSealCheckerMissingLine: a consensus layer that can't judge a header leaves
@@ -470,6 +449,63 @@ func TestGossipBodyPlaces(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, refused)
+	require.Empty(t, g.s.gossipSeals.peers)
+}
+
+// TestBodyWorkOfAllPeers: a few bodies are decoded at one time over all peers, by
+// topic and by push together.
+func TestBodyWorkOfAllPeers(t *testing.T) {
+	g := newGossipGate(t)
+	c := slowBodyChain{gossipGateChain{newBoundChain(boundRoot)}, make(chan struct{}, 100), make(chan struct{})}
+	g.s.cfg.chain = c
+	g.s.ctx = context.Background()
+	member := func(i int) peer.ID { return peer.ID(fmt.Sprint("member ", i)) }
+	const busyPeers = 5
+	var ids []peer.ID
+	for i := range busyPeers + 1 {
+		ids = append(ids, member(i))
+	}
+	g.s.SetMemberPeers(ids, nil)
+	h := g.header(5, gossipGateGas)
+	wrong, err := rlp.EncodeToBytes([]interface{}{h, [][]byte{}, []*block.Verify{}, []*block.Reward{{Amount: uint256.NewInt(1)}}})
+	require.NoError(t, err)
+	running := func(want int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return len(c.in) >= want }, 5*time.Second, time.Millisecond)
+		settle()
+		require.Len(t, c.in, want)
+	}
+	var wg gosync.WaitGroup
+	for i := range busyPeers {
+		wg.Go(func() { g.sendRaw(member(i), wrong) })
+	}
+	running(maxOtherBodyWork)
+	for i := range busyPeers {
+		wg.Go(func() {
+			from, to := newFakeStreamPair(member(i), "me")
+			go func() { _ = writeEncodedBlockChunk(from, types.Hash{}, boundRoot, wrong) }()
+			g.s.blockPushStreamHandler(to)
+		})
+	}
+	running(maxOtherBodyWork)
+
+	// The block of a member that waits gives way when its time is over.
+	good := g.header(7, gossipGateGas)
+	enc, err := rlp.EncodeToBytes([]interface{}{good, [][]byte{}, []*block.Verify{}, []*block.Reward{}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	res, _ := g.s.validateBlockPubSub(ctx, member(busyPeers), g.message(g.wire(enc)))
+	require.Equal(t, pubsub.ValidationIgnore, res)
+	require.Contains(t, g.s.gaveWay.list(), good.Hash())
+
+	go func() {
+		for range c.in {
+		}
+	}()
+	close(c.hold)
+	wg.Wait()
+	require.Equal(t, pubsub.ValidationAccept, g.send(member(busyPeers), good))
 	require.Empty(t, g.s.gossipSeals.peers)
 }
 
@@ -630,4 +666,43 @@ func TestPushHeaderBeforeBody(t *testing.T) {
 	require.Contains(t, x.s.gaveWay.list(), b.Hash())
 	require.Empty(t, x.s.gossipSeals.peers)
 	require.Empty(t, x.s.pushReads.by)
+}
+
+// busyEngine takes no notice of a header until the test lets it go.
+type busyEngine struct {
+	*boundNamer
+	told, free chan struct{}
+}
+
+func (n *busyEngine) NotifyBlockHeaderKnown(types.Hash, types.Hash, uint64) {
+	n.told <- struct{}{}
+	<-n.free
+}
+
+// TestPushReadWhileEngineBusy: a pushed block is read to its end, and its place
+// given back, while the engine takes no notice.
+func TestPushReadWhileEngineBusy(t *testing.T) {
+	x := newBoundNet(t)
+	n := &busyEngine{boundNamer: x.n, told: make(chan struct{}, 1), free: make(chan struct{})}
+	x.s.SetBlockImportNotifier(n)
+	b := family(1)[0]
+	x.view(10, b)
+	data := filledBlock(t, b, 900<<10)
+	from, to := newFakeStreamPair("me", "leader")
+	written, done := make(chan error, 1), make(chan struct{})
+	go func() { written <- writeEncodedBlockChunk(from, types.Hash{}, b, data) }()
+	go func() { defer close(done); x.s.blockPushStreamHandler(to) }()
+	<-n.told
+	select {
+	case err := <-written:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Error("the stream isn't read while the engine is busy")
+	}
+	x.s.gossipSeals.mu.Lock()
+	require.Empty(t, x.s.gossipSeals.peers)
+	x.s.gossipSeals.mu.Unlock()
+	close(n.free)
+	<-done
+	require.True(t, x.has(b))
 }

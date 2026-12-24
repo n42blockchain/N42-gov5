@@ -32,6 +32,7 @@ type boundNamer struct {
 	views       map[types.Hash]uint64
 	names       map[types.Hash]bool // true: by a certificate
 	badSeal     map[types.Hash]bool
+	proposed    map[types.Hash]uint64 // the view of a proposal; none: the current one
 	first, last uint64
 	low         uint64              // the lowest header view passed on from the topic
 	checked     map[types.Hash]bool // votes may leave for these
@@ -62,6 +63,18 @@ func (n *boundNamer) NamedBlock(h types.Hash) bool {
 	defer n.mu.Unlock()
 	_, ok := n.names[h]
 	return ok
+}
+
+// ProposedIn: what is named by a proposal is named in the current view, unless the
+// test sets another one.
+func (n *boundNamer) ProposedIn(h types.Hash) (uint64, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if v, ok := n.proposed[h]; ok {
+		return v, true
+	}
+	certified, ok := n.names[h]
+	return n.first, ok && !certified
 }
 func (n *boundNamer) CertifiedBlock(h types.Hash) bool {
 	n.mu.Lock()

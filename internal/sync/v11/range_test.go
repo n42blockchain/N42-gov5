@@ -198,6 +198,14 @@ func TestRangeV2ClientFaults(t *testing.T) {
 	if _, err := ReadRangeV2(bytes.NewReader(swapped), req, nil); !isFault(err) {
 		t.Fatalf("non-contiguous: %v", err)
 	}
+	// A block that doesn't decode is named apart from the other faults.
+	junk := syncwire.AppendChunk(nil, syncwire.CodeSuccess, &digest, []byte{0xc1, 0xc0})
+	if _, err := ReadRangeV2(bytes.NewReader(append(chunk(1), junk...)), req, nil); !isFault(err) || !errors.Is(err, ErrRangeBlock) {
+		t.Fatalf("undecodable block: %v", err)
+	}
+	if _, err := ReadRangeV2(bytes.NewReader(swapped), req, nil); errors.Is(err, ErrRangeBlock) {
+		t.Fatalf("non-contiguous blocks count as undecodable: %v", err)
+	}
 	// Missing END after two blocks: kept, no error.
 	res, err := ReadRangeV2(bytes.NewReader(append(chunk(1), chunk(2)...)), req, nil)
 	if err != nil || len(res.Blocks) != 2 || res.End != nil {

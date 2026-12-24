@@ -22,6 +22,8 @@ func (g *gossipGate) ofView(view uint64, i int) *block.Header {
 	h := block.CopyHeader(g.header(view, gossipGateGas))
 	h.GasUsed = uint64(i)
 	h = block.CopyHeader(h)
+	g.names.mu.Lock()
+	defer g.names.mu.Unlock()
 	g.names.views[h.Hash()] = view
 	return h
 }

@@ -132,6 +132,10 @@ type RangeV2Result struct {
 // ErrRangeFault marks a provable fault of a bodies_by_range/2 server (§3.5).
 var ErrRangeFault = errors.New("bodies-by-range/2: provable fault")
 
+// ErrRangeBlock marks, beside ErrRangeFault, a block that doesn't decode here,
+// one with too many entries among them.
+var ErrRangeBlock = errors.New("block doesn't decode")
+
 // DecodeBlock decodes a block chunk payload. internal/sync replaces it
 // with its decoder (legacy protobuf fallback on old chains).
 var DecodeBlock = func(payload []byte) (*block.Block, error) {
@@ -188,7 +192,7 @@ func ReadRangeV2(r io.Reader, req syncwire.RangeRequest, beforeChunk func()) (*R
 			} else {
 				blk, err := DecodeBlock(c.Payload)
 				if err != nil {
-					return fault("block %d: %v", want, err)
+					return res, fmt.Errorf("%w: %w: block %d: %v", ErrRangeFault, ErrRangeBlock, want, err)
 				}
 				number, hash, parent = blk.Number64().Uint64(), blk.Hash(), blk.ParentHash()
 				res.Blocks = append(res.Blocks, blk)

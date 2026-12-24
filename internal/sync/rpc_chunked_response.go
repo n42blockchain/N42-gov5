@@ -209,7 +209,7 @@ func decodeChunkedBlockReusePool(data []byte, lookup types.TxLookup) (blk *types
 // converts it into a block. The first chunk has different deadline handling.
 func ReadChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, isFirstChunk bool) (*types.Block, error) {
 	if isFirstChunk {
-		blk, _, _, err := readFirstChunkedBlock(stream, p2p, nil, nil, nil)
+		blk, _, _, err := readFirstChunkedBlock(stream, p2p, chunkHooks{}, nil)
 		return blk, err
 	}
 	return readResponseChunk(stream, p2p)
@@ -227,16 +227,25 @@ func ReadChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, isFirs
 // decoded count each outcome (both 0 if lookup is nil, or if the RLP
 // reuse-decode itself fails and this falls back to an ordinary decode).
 func ReadChunkedBlockPeekHeader(stream libp2pcore.Stream, p2p p2p.EncodingProvider, onHeader func(*types.Header), lookup types.TxLookup) (blk *types.Block, reused, decoded int, err error) {
-	return readFirstChunkedBlock(stream, p2p, nil, onHeader, lookup)
+	return readFirstChunkedBlock(stream, p2p, chunkHooks{header: onHeader}, lookup)
+}
+
+// chunkHooks are called while a block is read; each may be nil.
+type chunkHooks struct {
+	// head gets the first bytes of the encoded block and its length before the rest
+	// is read; its error ends the read and is returned as it is.
+	head func(head []byte, total uint64) error
+	// body is called when all bytes are here, before the decode; its error ends the
+	// read.
+	body func() error
+	// header gets the peeked header before the full decode.
+	header func(*types.Header)
 }
 
 // readFirstChunkedBlock reads the first chunked block with appropriate
-// deadlines. onHead, when non-nil, gets the first bytes of the encoded block and
-// its length before the rest is read; its error ends the read and is returned as
-// it is. onHeader, when non-nil, is invoked with the peeked header
-// before the full decode; lookup, when non-nil, enables reuse decoding
-// (see ReadChunkedBlockPeekHeader).
-func readFirstChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, onHead func(head []byte, total uint64) error, onHeader func(*types.Header), lookup types.TxLookup) (*types.Block, int, int, error) {
+// deadlines. lookup, when non-nil, enables reuse decoding (see
+// ReadChunkedBlockPeekHeader).
+func readFirstChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, on chunkHooks, lookup types.TxLookup) (*types.Block, int, int, error) {
 	code, errMsg, err := ReadStatusCode(stream, p2p.Encoding())
 	if err != nil {
 		return nil, 0, 0, errors.Wrap(err, "failed to read status code from first chunk")
@@ -252,7 +261,7 @@ func readFirstChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, o
 	log.Debug("First chunk context", "forkDigest", fmt.Sprintf("%x", ctx), "peer", stream.Conn().RemotePeer().String())
 
 	raw := &rawSSZBytes{}
-	if err = encoder.DecodeWithHead(stream, raw, encoder.MaxBlockChunkSize, onHead); err != nil {
+	if err = encoder.DecodeWithHead(stream, raw, encoder.MaxBlockChunkSize, on.head); err != nil {
 		if errors.Is(err, errHeaderNotTaken) {
 			return nil, 0, 0, err
 		}
@@ -266,9 +275,14 @@ func readFirstChunkedBlock(stream libp2pcore.Stream, p2p p2p.EncodingProvider, o
 	if contentionDiagEnabled {
 		tRxEnd = timeNowMs()
 	}
-	if onHeader != nil {
+	if on.header != nil {
 		if h, perr := peekBlockHeader(raw.data); perr == nil {
-			onHeader(h)
+			on.header(h)
+		}
+	}
+	if on.body != nil {
+		if err := on.body(); err != nil {
+			return nil, 0, 0, err
 		}
 	}
 	if contentionDiagEnabled {

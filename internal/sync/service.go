@@ -197,9 +197,11 @@ type Service struct {
 	// (gossip_block_gate.go).
 	gossipMembers gossipMembers
 	gossipSeals   gossipSeals
+	bodyWork      bodyWork // body_work.go
 	pushReads     pushReads
 	gaveWay       gaveWay      // gave_way.go
 	passedBlocks  passedBlocks // passed_blocks.go
+	bodies        bodyAccount  // body_account.go
 
 	// stateSync serves the QMDB state-sync protocols (rpc_v11.go).
 	stateSync     *v11.Server

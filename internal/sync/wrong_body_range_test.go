@@ -5,16 +5,19 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/p2p/peers"
+	v11 "github.com/n42blockchain/N42/internal/sync/v11"
 	"github.com/n42blockchain/N42/internal/syncanchor"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
@@ -177,5 +180,44 @@ func TestPipelinedInsertNamesTheWrongBody(t *testing.T) {
 		if got := sentWrongCopy(err, []block.IBlock{b}); got != (i == 9) {
 			t.Fatalf("block %d named %v: %v", b.Number64().Uint64(), got, err)
 		}
+	}
+}
+
+// A block in a range answer that doesn't decode here puts a listed member at the
+// end of the row and leaves its score alone. Any other peer, any other fault and
+// any other chain are scored as before.
+func TestRangeBlockOfAMemberNotScored(t *testing.T) {
+	x := newBoundNet(t)
+	member, other := peer.ID("a member"), peer.ID("another peer")
+	x.s.SetMemberPeers([]peer.ID{member}, nil)
+	undecodable := fmt.Errorf("%w: %w: %w", ErrInvalidFetchedData, v11.ErrRangeFault, v11.ErrRangeBlock)
+	unlinked := fmt.Errorf("%w: %w", ErrInvalidFetchedData, v11.ErrRangeFault)
+	addr := x.s.cfg.p2p.(*fakeP2P).realHost.Addrs()[0]
+	for _, pid := range []peer.ID{member, other} {
+		x.s.cfg.p2p.Peers().Add(nil, pid, addr, network.DirOutbound)
+	}
+	score := func(pid peer.ID) int {
+		n, err := x.s.cfg.p2p.Peers().Scorers().BadResponsesScorer().Count(pid)
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	x.s.noteCatchUpRequestFailed(member, undecodable, true)
+	x.s.noteCatchUpRequestFailed(other, undecodable, true)
+	if score(member) != 0 || score(other) != 1 {
+		t.Fatalf("scores %d and %d, want 0 and 1", score(member), score(other))
+	}
+	if x.s.catchUpBook.snapshot(member).failures != 1 {
+		t.Fatal("the member keeps its place in the row")
+	}
+	x.s.noteCatchUpRequestFailed(member, unlinked, true)
+	if score(member) != 1 {
+		t.Fatalf("score %d after an unlinked range, want 1", score(member))
+	}
+	x.s.cfg.chain = otherProfileChain{x.c}
+	x.s.noteCatchUpRequestFailed(member, undecodable, true)
+	if score(member) != 2 {
+		t.Fatalf("score %d on another chain, want 2", score(member))
 	}
 }

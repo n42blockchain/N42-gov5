@@ -42,6 +42,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	v11 "github.com/n42blockchain/N42/internal/sync/v11"
 	"github.com/n42blockchain/N42/internal/synclegacy"
 	"github.com/n42blockchain/N42/proto/sync_pb"
 )
@@ -336,7 +337,8 @@ func (s *Service) catchUpPenalise(pid peer.ID) {
 // status yet), a timeout or an unsupported protocol is legitimate behaviour
 // for the n42-26 and n42-rs clients on this wire, and a scorer strike there
 // feeds IsBad, which the connection gater uses to drop the peer. Those
-// failures only back the peer off for catch-up.
+// failures only back the peer off for catch-up. So does a block of a listed member
+// that doesn't decode here, on profile 1.
 func (s *Service) noteCatchUpRequestFailed(pid peer.ID, err error, withinClaim bool) {
 	if synclegacy.PeerSelect.On() {
 		return
@@ -344,6 +346,11 @@ func (s *Service) noteCatchUpRequestFailed(pid peer.ID, err error, withinClaim b
 	if isProtocolNotSupported(err) {
 		// Not speaking the protocol is legitimate (§3.5): no back-off and no
 		// score; sendBodiesByRange marked the peer, and catch-up skips it.
+		return
+	}
+	if errors.Is(err, v11.ErrRangeBlock) && s.profile1Chain() && s.ListedMember(pid) {
+		// As for a wrong body: an older version may pass on what this one refuses.
+		s.noteCatchUpWrongCopy(pid)
 		return
 	}
 	timedOut := errors.Is(err, context.DeadlineExceeded)

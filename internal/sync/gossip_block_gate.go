@@ -167,7 +167,7 @@ func (s *Service) validateBlockProfile1(ctx context.Context, pid peer.ID, msg *p
 		gossipBlocksNotTaken.WithLabelValues(r.why).Inc()
 	}
 	if r.note {
-		s.noteGaveWay(pid, x.hash)
+		s.noteGaveWay(pid, x.hash, !r.reject && x.view <= x.sure)
 	}
 	if r.reject {
 		return s.refuseGossipBlock(pid, fmt.Errorf("gossip block: %w", r.err))
@@ -218,6 +218,20 @@ func (s *Service) judgeGossipBlock(ctx context.Context, pid peer.ID, msg *pubsub
 		return x, nil, givesWay("no place", errors.New("too many blocks of this peer wait for their check"))
 	}
 	defer place.leave()
+	wire := uint64(len(msg.Data))
+	charge := s.chargeBody(pid, laneTopic, x.hash, wire)
+	if charge == nil {
+		charge = s.chargeOver(pid, x.hash, max(wire, total), x.view)
+	}
+	if charge == nil {
+		return x, nil, givesWay("no room", errNoRoom)
+	}
+	handed := false
+	defer func() {
+		if !handed {
+			s.bodyDone(charge)
+		}
+	}()
 	if !place.wait(ctx) {
 		return x, nil, givesWay("no turn", ctx.Err())
 	}
@@ -242,6 +256,14 @@ func (s *Service) judgeGossipBlock(ctx context.Context, pid peer.ID, msg *pubsub
 
 	// A body that doesn't decode or isn't the one the header commits to leaves no
 	// mark on the hash, which belongs to the right body too.
+	if size := max(wire, total); !s.growBody(charge, size, x.view) && !s.keepBody(charge, size, x.view) {
+		return x, nil, givesWay("no room", errNoRoom)
+	}
+	release, ok := s.bodyWork.enter(ctx, bodyTurn{current: s.currentBody(h), member: s.ListedMember(pid)})
+	if !ok {
+		return x, nil, givesWay("no turn", ctx.Err())
+	}
+	defer release()
 	raw := &rawSSZBytes{}
 	if err := s.cfg.p2p.Encoding().DecodeGossip(msg.Data, raw); err != nil {
 		return x, nil, &refusal{reject: true, note: true, err: err}
@@ -262,8 +284,12 @@ func (s *Service) judgeGossipBlock(ctx context.Context, pid peer.ID, msg *pubsub
 	if r := passed.refusal(passed.pass(x), x); r != nil {
 		return x, nil, r
 	}
+	handed = true
+	s.bodies.hand(charge, bodyHandover, func() { s.noteGaveWay(pid, x.hash, true) })
 	return x, blk, nil
 }
+
+var errNoRoom = errors.New("no room for the body among those that came in unasked")
 
 // errHeaderNotTaken marks the error of a pushed block that was dropped for its
 // header.
@@ -272,17 +298,22 @@ var errHeaderNotTaken = errors.New("header not taken")
 // pushedHeaderCheck is the check of a pushed block's header on profile 1, before
 // its body is read. A block it doesn't take leaves no mark on its hash: the node
 // fetches it by hash if it is named. The place is kept until the body is read.
-func (s *Service) pushedHeaderCheck(ctx context.Context, pid peer.ID, h *block.Header) (*unaskedHeader, *sealPlace, error) {
+// size bytes are charged for the body.
+func (s *Service) pushedHeaderCheck(ctx context.Context, pid peer.ID, h *block.Header, size uint64) (*sealPlace, *bodyCharge, error) {
 	x, r := s.cheapHeaderCheck(h, false)
 	var place *sealPlace
 	if r == nil {
 		place, r = s.checkPushedSeal(ctx, pid, x)
 	}
 	if r == nil {
-		return x, place, nil
+		if charge := s.chargeSealed(pid, place.key.lane, x.hash, size, x.view); charge != nil {
+			return place, charge, nil
+		}
+		place.leave()
+		r = givesWay("no room", errNoRoom)
 	}
 	if r.note {
-		s.noteGaveWay(pid, x.hash)
+		s.noteGaveWay(pid, x.hash, x.view <= x.sure)
 	}
 	return nil, nil, s.pushRefused(pid, r)
 }
@@ -290,6 +321,9 @@ func (s *Service) pushedHeaderCheck(ctx context.Context, pid peer.ID, h *block.H
 // pushRefused is the error for a pushed block that r refuses, counted and named
 // for a member. A push charges nobody.
 func (s *Service) pushRefused(pid peer.ID, r *refusal) error {
+	if r.why != "" {
+		pushedBlocksNotTaken.WithLabelValues(r.why).Inc()
+	}
 	if r.reject {
 		_, _ = s.refuseGossipBlock(pid, r.err)
 	}
@@ -376,6 +410,11 @@ const (
 var gossipBlocksNotTaken = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "n42_sync_gossip_block_not_taken_total",
 	Help: "Blocks from the topic on profile 1 that were ignored at no charge to the sender, by reason.",
+}, []string{"why"})
+
+var pushedBlocksNotTaken = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "n42_sync_pushed_block_not_taken_total",
+	Help: "Pushed blocks on profile 1 that were dropped by their header without breaking a rule, by reason.",
 }, []string{"why"})
 
 // gossipSeals bounds the work on blocks that nobody asked for.

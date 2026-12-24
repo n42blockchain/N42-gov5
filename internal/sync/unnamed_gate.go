@@ -6,6 +6,8 @@ package sync
 import (
 	"context"
 	"errors"
+	"maps"
+	"math"
 	"slices"
 	gosync "sync"
 	"time"
@@ -37,6 +39,9 @@ type BlockNamer interface {
 	NamedBlock(hash types.Hash) bool
 	// CertifiedBlock reports whether a verified certificate named the block.
 	CertifiedBlock(hash types.Hash) bool
+	// ProposedIn returns the last view in which a signed proposal, or this
+	// member's journal, named the block; false: none did.
+	ProposedIn(hash types.Hash) (view uint64, ok bool)
 	// NearViews returns this member's view and the last view of the tenure
 	// after its own; first is 0 while the view is not known. With last below
 	// first no block runs without a name.
@@ -293,6 +298,55 @@ func (g *unnamedGate) dropLocked(w *waitingBlock) {
 	g.noteDroppedLocked(w.hash)
 }
 
+// wayRank orders the bodies by who gives way: a higher rank to a lower one. The
+// view this node is in comes last, then the next view, then the views behind it, the
+// nearest last. What is above the next view goes before all of them, the farthest
+// first.
+func wayRank(view, current uint64) uint64 {
+	switch {
+	case view <= current:
+		if view == current {
+			return 0
+		}
+		return current - view + 1
+	case view == current+1:
+		return 1
+	}
+	return math.MaxUint64/2 + min(view-current, math.MaxUint64/2)
+}
+
+// yields returns the ranks of the bodies that wait without a name and give way to a
+// block of view. The one whose turn it is isn't among them.
+func (g *unnamedGate) yields(view uint64) map[types.Hash]uint64 {
+	current, _ := g.names.NearViews()
+	mine := wayRank(view, current)
+	g.mu.Lock()
+	ranks := make(map[types.Hash]uint64)
+	for _, w := range g.waiting {
+		if r := wayRank(w.view, current); r > mine && w.hash != g.slot {
+			ranks[w.hash] = r
+		}
+	}
+	g.mu.Unlock()
+	maps.DeleteFunc(ranks, func(h types.Hash, _ uint64) bool { return g.named(h) })
+	return ranks
+}
+
+func (g *unnamedGate) current(view uint64) bool {
+	first, _ := g.names.NearViews()
+	return first != 0 && first == view
+}
+
+// giveWay drops a waiting body for one that goes before it and keeps its hash.
+func (g *unnamedGate) giveWay(hash types.Hash) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if i := g.indexLocked(hash); i >= 0 && g.slot != hash {
+		g.dropLocked(g.waiting[i])
+		g.waiting = slices.Delete(g.waiting, i, i+1)
+	}
+}
+
 func (g *unnamedGate) noteDroppedLocked(hash types.Hash) {
 	if slices.Contains(g.dropped, hash) {
 		return
@@ -433,7 +487,8 @@ func (g *unnamedGate) nextRound() {
 
 // wakeNamed starts the waiting blocks that are named by now, each after its
 // waiting ancestors, and fetches the dropped ones and the wanted parents. Of the
-// blocks that gave way before they got here it fetches the certified ones.
+// blocks that gave way before they got here it fetches the certified ones and those
+// that a proposal names whose view isn't over.
 func (g *unnamedGate) wakeNamed() {
 	g.wakeWanted()
 	g.mu.Lock()
@@ -467,7 +522,14 @@ func (g *unnamedGate) wakeNamed() {
 			g.fetch(hash)
 		}
 	}
-	for _, hash := range g.away.take(func(h types.Hash) bool { return g.names.CertifiedBlock(h) && !g.here(h) }) {
+	if g.away.empty() {
+		return
+	}
+	first, _ := g.names.NearViews()
+	for _, hash := range g.away.take(func(h types.Hash) bool {
+		view, proposed := g.names.ProposedIn(h)
+		return (g.names.CertifiedBlock(h) || proposed && view >= first) && !g.here(h)
+	}) {
 		g.fetch(hash)
 	}
 }
@@ -632,7 +694,7 @@ func (s *Service) startUnnamedGate(n any) {
 	g := &unnamedGate{ctx: s.ctx, names: names, check: chain.CheckBlockHeader, now: time.Now,
 		fits: func(blk *block.Block) bool { return s.bodyFits("unnamed", blk) },
 		run:  s.importUnnamed, runNamed: s.importNamed,
-		fetch: func(hash types.Hash) { s.fetchPassive(hash, anyView, 0) },
+		fetch: s.fetchNamed,
 		away:  &s.gaveWay,
 	}
 	s.unnamed.Store(g)
