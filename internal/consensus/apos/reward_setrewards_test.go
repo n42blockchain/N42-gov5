@@ -22,6 +22,7 @@
 package apos
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -129,7 +130,7 @@ func TestRewardSetRewardsRefusesUnreadVerifiers(t *testing.T) {
 	if err := tx.Put(modules.BlockVerify, modules.BlockBodyKey(1, blk.Hash()), make([]byte, 41)); err != nil {
 		t.Fatal(err)
 	}
-	if rewards, err := r.SetRewards(tx, uint256.NewInt(2), true); err == nil {
-		t.Errorf("record of another length: rewards %v", rewards)
+	if rewards, err := r.SetRewards(tx, uint256.NewInt(2), true); !errors.Is(err, rawdb.ErrRecordLength) {
+		t.Errorf("record of a wrong length: %v, %v", rewards, err)
 	}
 }
