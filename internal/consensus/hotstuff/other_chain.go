@@ -108,11 +108,12 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 
 // lastForRecord is the last commit for the record's slot: an undecided one of a view before the
 // current one counts also when the service was not told of it (its queue was full) or when it
-// came in the header of an imported block. A certificate of the current view or a later one
-// needs the entry first. Caller must hold e.mu.
+// came in the header of an imported block. One of the current view counts once it is the lock,
+// which the next signature may rest on. Any other needs the entry first. Caller must hold e.mu.
 func (e *ConsensusEngine) lastForRecord() *QuorumCertificate {
-	last, h := e.roundState.LastCommittedQC(), &e.ch.heard
-	if e.profile1() && e.ch.chain != nil && h.View > last.View && h.View < e.roundState.CurrentView() && e.commitUndecided(h) {
+	last, h, view := e.roundState.LastCommittedQC(), &e.ch.heard, e.roundState.CurrentView()
+	taken := h.View < view || h.View == view && e.roundState.LockedQC().BlockHash == h.BlockHash
+	if e.profile1() && e.ch.chain != nil && h.View > last.View && taken && e.commitUndecided(h) {
 		return h
 	}
 	return last
