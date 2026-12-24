@@ -259,7 +259,9 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 			at.next = parent
 		}
 		if at := &e.ch.aboveWalk; !present && at.lowest <= 1 {
-			if _, genesis, _, ok := e.commitBase(); ok && at.next != genesis {
+			// The first commit may have been carried out since the marker was read: its marker is
+			// not the end of this way, and the next check begins with it.
+			if n, genesis, _, ok := e.commitBase(); ok && n == 0 && at.next != genesis {
 				e.noteForkedCommit(e.ch.aboveMarker, 0, genesis, genesis)
 			}
 		}

@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -84,5 +85,49 @@ func TestOnlyGenesisCommitted(t *testing.T) {
 				t.Fatalf("%v, err %v; want %v, an error %v", got, err, tc.want, tc.unknown)
 			}
 		})
+	}
+}
+
+// risingMarker is a chain on which a commit is carried out while a check runs: the marker is
+// head from the nth read on.
+type risingMarker struct {
+	*fakeCommittedChain
+	reads, from int
+	head        types.Hash
+}
+
+func (c *risingMarker) CommittedHead() (uint64, types.Hash, bool, error) {
+	if c.reads++; c.reads == c.from {
+		c.commit(c.head)
+	}
+	return c.fakeCommittedChain.CommittedHead()
+}
+
+// A commit, the first one too, is carried out while a check compares the known commits with
+// the marker, between any two of its reads. On one chain that shows no second one.
+func TestCommitIsCarriedOutDuringACheck(t *testing.T) {
+	for from := 1; from <= 60; from++ {
+		for _, start := range []int{0, 1} { // the marker before it, 0: none
+			for _, known := range [][]int{{5}, {3, 5}, {5, 3}} {
+				for _, committed := range []int{2, 3, 5} {
+					r := newWaitingRig(t)
+					r.chain = newFakeCommittedChain(p1TestIdentity.GenesisHash)
+					r.grow(0xA0, p1TestIdentity.GenesisHash, 1, 6)
+					if start != 0 {
+						r.chain.commit(wcBlock(0xA0, start))
+					}
+					rising := &risingMarker{fakeCommittedChain: r.chain, head: wcBlock(0xA0, committed)}
+					r.a.e.SetCommittedChain(rising)
+					rising.reads, rising.from = 0, from
+					for _, n := range known {
+						r.commit(wcBlock(0xA0, n), ViewNumber(10*n))
+					}
+					for rising.reads < from {
+						chVerdict(r.a.e, wcBlock(0xA0, 6))
+					}
+					r.want(fmt.Sprintf("read %d, marker %d, then %d, known %v", from, start, committed, known), wcBlock(0xA0, 6), headAllow, 0, types.Hash{})
+				}
+			}
+		}
 	}
 }
