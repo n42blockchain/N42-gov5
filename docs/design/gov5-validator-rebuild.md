@@ -45,7 +45,8 @@ member whose state is lost or doubtful stays down (R1), and the fleet runs witho
    - Seal the old datadir: the key file is removed and SEALED is written. The datadir stays as evidence.
    - Copy its `network-keys` aside, path only, mode 600. It is the p2p identity, not a validator key.
 3. **Bundle.**
-   - **Preferred:** `init-snapshot --from-peers`. It fetches the bundle from running members and verifies
+   - **Preferred:** `init-snapshot --from-peers`. It fetches the bundle from running nodes that
+     serve their state (`--sync.serve-state`, which a validator refuses, so not the members) and verifies
      each piece: the QC against the genesis set, the header chain, header(P+1).Root against the rebuilt
      QMDB forest, and the JSONL against live leaves.
    - **Alternative:** a G4-style export from a running gov5 member. The launcher's `export` reads node0

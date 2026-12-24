@@ -73,6 +73,10 @@ an unknown factor.
 
 ## 4. Pivot lifetime vs download time (current code)
 
+A node serves its state only with `--sync.serve-state` (off by default, refused on a validator). Since then
+`prev` is let go when the next build begins, not when it ends, and two builds are at least 10 minutes
+apart. So a pivot chosen just before a refresh lives for at least 512 blocks, one build less than below.
+
 `Server` keeps `cur` and `prev` (server.go:191-192); refresh when head >= cur.Pivot + 512 (:242),
 build ~3 min, then cur -> prev. A pivot chosen just before a refresh stays servable for at least
 512 blocks + one build: **~68 min at an 8 s slot, ~26 min at 3 s**. Download + verify of 2.15 GB:

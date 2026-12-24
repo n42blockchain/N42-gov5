@@ -32,7 +32,7 @@ var (
 	}
 	snapshotFromPeersFlag = &cli.StringSliceFlag{
 		Name:  "from-peers",
-		Usage: "fetch the snapshot from these peers over the v1.1 state-sync protocols (multiaddrs ending in /p2p/<id>) instead of --bundle",
+		Usage: "fetch the snapshot from these peers over the v1.1 state-sync protocols (multiaddrs ending in /p2p/<id>) instead of --bundle; a gov5 peer has to run with --sync.serve-state",
 	}
 	snapshotPeerWaitFlag = &cli.DurationFlag{
 		Name:  "from-peers.wait",
