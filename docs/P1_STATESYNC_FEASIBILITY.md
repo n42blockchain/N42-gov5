@@ -88,7 +88,12 @@ is not expiry but **no resume**: join.go:92 holds everything in memory and any f
 last source drops restarts from zero. Since then the verified twigs stay in memory between two
 rounds over the peers; a command that is started again still begins from zero. A pivot more than
 1024 blocks below the newest on offer is tried only after three rounds in which the newest was given
-up, and then up to two states are in the memory of the joining node.
+up, and then up to two states are in the memory of the joining node. The one put aside stays there
+until the bundle is written.
+
+The sources of a pivot together have to give 16 MiB in every 10 minutes (0.22 Mbit/s), or the round ends
+and keeps what was fetched. An answer with twigs is asked for with a budget of 5 MiB, which takes 42 s at 1 Mbit/s;
+one request has 60 s.
 
 A join over a slow line may be cut when it connects again: a node looks at the status of a peer it
 knows from an earlier connection once, 500 ms after the new connection, and closes it if there is no
