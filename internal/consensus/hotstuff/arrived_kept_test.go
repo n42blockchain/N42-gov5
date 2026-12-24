@@ -495,6 +495,56 @@ type lookingP2P struct {
 
 func (p lookingP2P) Encoding() encoder.NetworkEncoding { p.look(); return p.P2PPublisher.Encoding() }
 
+// A signer's third block hash for one view and type is not looked at any more, but
+// an own message always is, on every road and at the mark. The third one alone
+// raises the least floor as well as the first.
+func TestThirdOwnMessageCounts(t *testing.T) {
+	const w = repeatView + 30
+	for name, send := range map[string]func(*arrivedRig, *ConsensusMsg){
+		"engine": func(r *arrivedRig, m *ConsensusMsg) {
+			_ = r.e.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: *m})
+		},
+		"gossip": func(r *arrivedRig, m *ConsensusMsg) { r.validate(m, "b") },
+		"held": func(r *arrivedRig, m *ConsensusMsg) {
+			p := r.n.s.p2p
+			r.n.s.p2p = nil // it is not passed on
+			r.n.s.judgeHeld(heldMessage{from: "b", data: vtfGossip(r.t, m)}, "topic", &encoder.SszNetworkEncoder{})
+			r.n.s.p2p = p
+		},
+		"direct stream": func(r *arrivedRig, m *ConsensusMsg) {
+			r.n.s.directStreamMessage(r.e, vtfGossip(r.t, m), "b", time.Time{})
+		},
+		"mark": func(r *arrivedRig, m *ConsensusMsg) {
+			r.n.s.takeInArrived(context.Background(), r.e, []arrival{{from: "b", data: vtfGossip(r.t, m)}})
+		},
+	} {
+		r := newArrivedRig(t)
+		for i := range byte(3) {
+			h := types.Hash{0x70 + i}
+			// Nothing of the ones before counts, but the record of passed messages knows them.
+			r.e.mu.Lock()
+			r.e.shownFloor, r.e.leastFloor = 0, 0
+			r.e.mu.Unlock()
+			vote := vtfVote(r.setup, r.e, w, arrivedSelf, h)
+			if known := r.n.s.passed.known(nameOf(vote), 0, time.Now()); known != (i == 2) {
+				t.Fatalf("%s: vote %d is known: %v", name, i+1, known)
+			}
+			send(r, vote)
+			r.n.s.passed.note(nameOf(vote), 0, false, time.Now())
+			r.e.mu.Lock()
+			shown, least := r.e.shownFloor, r.e.leastFloor
+			r.e.mu.Unlock()
+			if shown != w || least != w {
+				t.Errorf("%s: vote %d: shown %d, least floor %d, want %d", name, i+1, shown, least, w)
+			}
+		}
+		r.commit(r.floor + 1)
+		r.staysSilent(name)
+		r.commit(w + 1)
+		r.ends()
+	}
+}
+
 // Requests refused because the entries of all peers together are too many are not
 // the sender's doing: the message stays listed.
 func TestRequestRefusedForTheOthersStaysListed(t *testing.T) {

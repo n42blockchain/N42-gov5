@@ -455,6 +455,7 @@ func (s *Service) judgeRequest(envelope []byte, from peer.ID, now time.Time) byt
 		s.refusals.note(from, refuseSignature, "consensus-msg", nil)
 		return consensusMsgInvalid
 	}
+	_ = s.noteOwnSigned(ce, msg, "") // as on gossip, before a certificate is looked at
 	// The record of passed messages (which makes a later gossip copy
 	// forward-only) is filled only when the engine keeps the Timeout: a view the engine discards
 	// (beyond its future window, e.g. while this node catches up) must stay

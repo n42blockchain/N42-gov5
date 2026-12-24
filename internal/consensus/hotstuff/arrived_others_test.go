@@ -256,6 +256,39 @@ func TestListKeepsNothingJudged(t *testing.T) {
 	}
 }
 
+// This member's own Timeout by request: it counts when its slot is taken, and with a
+// certificate that is false.
+func TestOwnTimeoutByRequest(t *testing.T) {
+	const w = repeatView + 300
+	r := newArrivedRig(t)
+	r.configure("p")
+	own := func(view ViewNumber) *TimeoutMessage {
+		return signedTimeout(r.e, r.setup, view, arrivedSelf, arrivedSelf)
+	}
+	for _, v := range []ViewNumber{w + 100, w + 101} { // in the slot only
+		r.n.s.far.take(&ConsensusMsg{Type: MsgTimeout, Payload: own(v)}, "p", viaRequest, 4, time.Now(), time.Time{})
+	}
+	if a := r.request(&ConsensusMsg{Type: MsgTimeout, Payload: own(w)}, "p"); a != consensusMsgRateLimited {
+		t.Fatalf("answer %d", a)
+	}
+	r.commit(r.floor + 1)
+	if floor := r.ends(); floor != w {
+		t.Errorf("slot taken: floor %d, want %d", floor, w)
+	}
+
+	r = newArrivedRig(t)
+	m := own(repeatView + 40)
+	m.HighQC = p1VoteQC(t, r.setup, p1TestIdentity, 10, types.Hash{0x16})
+	m.HighQC.View++
+	if a := r.request(&ConsensusMsg{Type: MsgTimeout, Payload: m}, "p"); a != consensusMsgInvalid {
+		t.Fatalf("answer %d", a)
+	}
+	r.commit(r.floor + 1)
+	if floor := r.ends(); floor != repeatView+40 {
+		t.Errorf("false certificate: floor %d, want %d", floor, repeatView+40)
+	}
+}
+
 // A QC from view_cert counts when it was verified, also if the engine cannot enter.
 func TestVerifiedQCFromViewCertCounts(t *testing.T) {
 	r := newArrivedRig(t)
