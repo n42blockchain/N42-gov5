@@ -38,7 +38,6 @@ import (
 	"github.com/n42blockchain/N42/accounts"
 	"github.com/n42blockchain/N42/accounts/keystore"
 	"github.com/n42blockchain/N42/cmd/utils"
-	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/node"
 	"github.com/n42blockchain/N42/lib/kv/mdbx"
@@ -74,6 +73,11 @@ func appRun(ctx *cli.Context) error {
 
 	if err := conf.ValidateAndApplyDefaults(&DefaultConfig); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	// Before anything in the data directory is created or changed.
+	if err := refuseLowDisk(DefaultConfig.NodeCfg.DataDir, minFreeDiskBytes(ctx), getFreeDiskSpace, os.Stderr); err != nil {
+		return err
 	}
 
 	log.Init(DefaultConfig.NodeCfg, DefaultConfig.LoggerCfg)
@@ -293,6 +297,9 @@ func MakePasswordList(ctx *cli.Context) []string {
 }
 
 func StartNode(ctx *cli.Context, stack *node.Node, isConsole bool) {
+	// The guard runs from before the services start; a stop it decides on
+	// during the start is carried out once the start has returned.
+	diskStop := startDiskGuard(ctx, stack)
 	if err := stack.Start(); err != nil {
 		log.Critf("Error starting protocol stack: %v", err)
 	}
@@ -310,15 +317,6 @@ func StartNode(ctx *cli.Context, stack *node.Node, isConsole bool) {
 		sigc := make(chan os.Signal, 1)
 		signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
 		defer signal.Stop(sigc)
-
-		if ctx.IsSet(MinFreeDiskSpaceFlag.Name) {
-			minFreeDiskSpace := ctx.Int(MinFreeDiskSpaceFlag.Name)
-			if minFreeDiskSpace <= 0 {
-				log.Warn("Invalid MinFreeDiskSpace value, ignoring", "value", minFreeDiskSpace)
-			} else {
-				go monitorFreeDiskSpace(sigc, stack.InstanceDir(), uint64(minFreeDiskSpace)*1024*1024*1024)
-			}
-		}
 
 		shutdown := func(sig os.Signal) {
 			// Print beautiful shutdown banner
@@ -372,41 +370,55 @@ func StartNode(ctx *cli.Context, stack *node.Node, isConsole bool) {
 			}
 		}
 
-		if isConsole {
-			// In JS console mode, SIGINT is ignored because it's handled by the console.
-			// However, SIGTERM still shuts down the node.
-			for {
-				sig := <-sigc
-				if sig == syscall.SIGTERM {
-					shutdown(sig)
-					return
-				}
-			}
-		} else {
-			sig := <-sigc
-			shutdown(sig)
-		}
+		shutdown(awaitStop(sigc, diskStop, isConsole))
 	}()
 }
 
-func monitorFreeDiskSpace(sigc chan os.Signal, path string, freeDiskSpaceCritical uint64) {
-	if path == "" {
-		return
-	}
+// awaitStop waits for what ends the node: a signal of the operator, or the disk
+// guard. An operator's signal ends it also while the guard holds the node up.
+func awaitStop(sigc <-chan os.Signal, diskStop <-chan struct{}, isConsole bool) os.Signal {
 	for {
-		freeSpace, err := getFreeDiskSpace(path)
-		if err != nil {
-			log.Warn("Failed to get free disk space", "path", path, "err", err)
-			time.Sleep(30 * time.Second)
-			continue
+		select {
+		case sig := <-sigc:
+			// In JS console mode SIGINT is the console's; SIGTERM still stops.
+			if !isConsole || sig == syscall.SIGTERM {
+				return sig
+			}
+		case <-diskStop:
+			return syscall.SIGTERM
 		}
-		if freeSpace < freeDiskSpaceCritical {
-			log.Error("Low disk space. Gracefully shutting down N42 to prevent database corruption.", "available", types.StorageSize(freeSpace), "path", path)
-			sigc <- syscall.SIGTERM
-			break
-		} else if freeSpace < 2*freeDiskSpaceCritical {
-			log.Warn("Disk space is running low. N42 will shutdown if disk space runs below critical level.", "available", types.StorageSize(freeSpace), "critical_level", types.StorageSize(freeDiskSpaceCritical), "path", path)
-		}
-		time.Sleep(30 * time.Second)
 	}
+}
+
+// minFreeDiskBytes is the disk limit of --data.minfreedisk, 0 when off.
+func minFreeDiskBytes(ctx *cli.Context) uint64 {
+	if gb := ctx.Int(MinFreeDiskSpaceFlag.Name); ctx.IsSet(MinFreeDiskSpaceFlag.Name) && gb > 0 {
+		return uint64(min(gb, 1<<30)) << 30
+	}
+	return 0
+}
+
+// startDiskGuard starts the disk guard, if it is on, and returns the channel it
+// closes when the node has to stop; nil when off.
+func startDiskGuard(ctx *cli.Context, stack *node.Node) <-chan struct{} {
+	limit := minFreeDiskBytes(ctx)
+	if limit == 0 {
+		if stack.SigningValidator() {
+			log.Warn("The disk guard is off: this validator does not stop when its disk runs low (--data.minfreedisk)")
+		}
+		return nil
+	}
+	g := newDiskGuard(stack.InstanceDir(), limit)
+	if g.dir == "" {
+		return nil
+	}
+	stopped := make(chan struct{})
+	g.latch, g.evidenceUnwritten = stack.LatchSigningForDisk, stack.ForkEvidenceUnwritten
+	g.height, g.view = stack.ConsensusHeight, stack.ConsensusView
+	g.teardown = func() { close(stopped) }
+	if err := g.prepare(os.Getpid()); err != nil {
+		log.Error("Failed to prepare the stop reason file, a stop will not write it", "err", err)
+	}
+	go g.run(nil)
+	return stopped
 }

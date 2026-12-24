@@ -747,9 +747,9 @@ var (
 	MinFreeDiskSpaceFlag = &cli.IntFlag{
 		Name:        "data.minfreedisk",
 		Aliases:     []string{"data.dir.minfreedisk"},
-		Usage:       "最小剩余磁盘空间 (GB)，低于此值自动关闭节点",
+		Usage:       "Disk guard, off unless given (0 = off): when the file system of the data directory has less than this many GB free in two readings 5 s apart, stop signing, write stop_reason.txt and stop the node; a start needs 1 GB more",
 		Category:    "DATA",
-		Value:       10,
+		Value:       0,
 		Destination: &DefaultConfig.NodeCfg.MinFreeDiskSpace,
 	}
 
