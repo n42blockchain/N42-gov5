@@ -17,6 +17,7 @@ package qmdb
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"os"
 	"strconv"
 	"sync"
@@ -52,10 +53,13 @@ type BulkSink interface {
 
 const (
 	captureMinRows = 1024      // fewer are built serially
-	captureBlock   = 256 << 10 // one allocation of keys and values
-	captureChunks  = 4         // chunks per worker, for uneven cores
-	captureSpare   = 4096      // room for the twig, leaf and meta rows
+	captureBlock   = 256 << 10 // the largest allocation of keys and values
+	captureChunks  = 4         // chunks per worker at most, for uneven cores
+	captureSpare   = 4096      // room for the twig, leaf and meta rows at most
 )
+
+// captureChunk is the fewest slots worth a chunk of their own; tests lower it.
+var captureChunk = 2048
 
 // flushCapture is one FlushTo's way to its BulkSink.
 type flushCapture struct {
@@ -106,6 +110,15 @@ func (c *flushCapture) each(n int, f func(i int)) {
 	wg.Wait()
 }
 
+// chunks is the number of chunks for n slots: a small flush is not worth the
+// goroutines, nor the memory every chunk opens.
+func (c *flushCapture) chunks(n int) int {
+	return max(1, min(c.workers*captureChunks, n/captureChunk))
+}
+
+// spareRows is the room GrowRows is asked to leave behind n rows.
+func spareRows(n int) int { return min(captureSpare, 256+n/4) }
+
 // add hands the chunks' rows to the sink, in chunk order.
 func (c *flushCapture) add(chunks [][]FlushRow) error {
 	at, n := make([]int, len(chunks)), 0
@@ -116,7 +129,7 @@ func (c *flushCapture) add(chunks [][]FlushRow) error {
 	if n == 0 {
 		return nil
 	}
-	rows, err := c.sink.GrowRows(n, captureSpare)
+	rows, err := c.sink.GrowRows(n, spareRows(n))
 	if err != nil {
 		return err
 	}
@@ -125,12 +138,16 @@ func (c *flushCapture) add(chunks [][]FlushRow) error {
 }
 
 // rowBytes cuts keys and values from shared blocks. A full block is left to
-// the rows that point into it.
-type rowBytes struct{ b []byte }
+// the rows that point into it. The next one is made for what is left to do:
+// slots more slots of about perSlot bytes.
+type rowBytes struct {
+	b              []byte
+	slots, perSlot int
+}
 
 func (r *rowBytes) take(n int) []byte {
 	if cap(r.b)-len(r.b) < n {
-		r.b = make([]byte, 0, max(captureBlock, n))
+		r.b = make([]byte, 0, max(n, min(captureBlock, r.slots*r.perSlot)))
 	}
 	at := len(r.b)
 	r.b = r.b[:at+n]
@@ -154,7 +171,7 @@ func (c *flushCapture) entries(from uint64) (rows, size int, ok bool, err error)
 	skipDead := t.leafStore != nil && !t.retainDeadRows()
 	// A pack belongs to one chunk.
 	first, last := from/EntryPackSlots, (to-1)/EntryPackSlots+1
-	n := min(uint64(c.workers*captureChunks), last-first)
+	n := min(uint64(c.chunks(int(to-from))), last-first)
 	type result struct {
 		rows    []FlushRow
 		n, size int
@@ -190,7 +207,10 @@ func (c *flushCapture) entries(from uint64) (rows, size int, ok bool, err error)
 				r.n, r.size = r.n+1, r.size+8+l
 				packed += uvarintLen(uint64(l)) + l
 			}
+			// A new block is sized by this group; rows of one entry have a key each.
+			mem.slots, mem.perSlot = int(hi-s), (packed+8*bits.OnesCount32(mask))/len(group)+1
 			if c.pack != nil && mask == 1<<EntryPackSlots-1 {
+				mem.perSlot = (packed+8)/EntryPackSlots + 1
 				row := mem.take(packed)
 				binary.LittleEndian.PutUint32(row, mask)
 				w := 4
@@ -238,7 +258,7 @@ func (c *flushCapture) dead() (ok bool, err error) {
 	if len(t.deadFlushed) < captureMinRows {
 		return false, nil
 	}
-	n := c.workers * captureChunks
+	n := c.chunks(len(t.deadFlushed))
 	part := func(i int) []uint64 {
 		return t.deadFlushed[i*len(t.deadFlushed)/n : (i+1)*len(t.deadFlushed)/n]
 	}
@@ -290,7 +310,7 @@ func (c *flushCapture) dead() (ok bool, err error) {
 	if total == 0 { // no slot to stage either
 		return true, nil
 	}
-	spare := captureSpare
+	spare := spareRows(total)
 	if c.pack != nil {
 		for _, r := range c.pack.ready {
 			spare += len(r)

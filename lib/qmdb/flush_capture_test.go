@@ -83,6 +83,10 @@ func (s *captureSide) wire() {
 func (s *captureSide) flush(failAt int) (*bulkRows, uint64, int, error) {
 	defer setCaptureWorkers(s.workers)()
 	defer SetPackDelOnceForTest(s.once)()
+	if s.workers == 16 { // many small chunks
+		defer func(prev int) { captureChunk = prev }(captureChunk)
+		captureChunk = 64
+	}
 	buf := &bulkRows{failAt: failAt}
 	sink, finish := FlushSink(buf, false)
 	next, n, err := s.tr.FlushTo(sink, s.through)
@@ -344,6 +348,31 @@ func testCaptureWorkers(t *testing.T, lag int, keepDead bool) {
 	}
 	if sides[0].grown != 0 || failures == 0 || deletes == 0 && !keepDead {
 		t.Fatalf("serial side captured in bulk %d times, %d failures, %d deletes", sides[0].grown, failures, deletes)
+	}
+}
+
+// TestCaptureMemory: a capture opens no more chunks than its rows are worth,
+// and its blocks hold little more than the rows.
+func TestCaptureMemory(t *testing.T) {
+	c := &flushCapture{workers: 8}
+	for n, want := range map[int]int{0: 1, 1100: 1, 4096: 2, 60_000: 29, 313_000: 32} {
+		if got := c.chunks(n); got != want {
+			t.Errorf("%d slots: %d chunks, want %d", n, got, want)
+		}
+	}
+	for _, slots := range []int{10, 1000, 100_000} {
+		m, sum := rowBytes{}, 0
+		var last *byte
+		for left := slots; left > 0; left-- {
+			m.slots, m.perSlot = left, 50
+			m.take(50)
+			if p := &m.b[:1][0]; p != last {
+				last, sum = p, sum+cap(m.b)
+			}
+		}
+		if rows := 50 * slots; sum < rows || sum > rows+rows/50 {
+			t.Errorf("%d bytes of blocks for %d bytes of rows", sum, rows)
+		}
 	}
 }
 
