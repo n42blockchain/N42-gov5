@@ -90,10 +90,18 @@ func (s *sources) askLast(err error) {
 	}
 }
 
+// settled reports whether asking the same peer for the same bytes again is of no
+// use: they were refused, or the peer doesn't have them.
+func settled(err error) bool {
+	var code *syncwire.CodeError
+	return errors.Is(err, ErrJoinRefused) || errors.Is(err, ErrTwigsFault) ||
+		errors.As(err, &code) && code.Code == syncwire.CodeResourceUnavailable
+}
+
 // try asks the sources in turn, each once, until f takes an answer. One that fails
-// is asked last.
+// is asked last. The error is one that isn't settled, if there is any.
 func (s *sources) try(what string, f func(p *Peer) error) error {
-	last := errors.New("no peers")
+	var last error
 	for n := len(s.peers); n > 0; n-- {
 		p := s.peers[0]
 		err := f(p)
@@ -105,7 +113,9 @@ func (s *sources) try(what string, f func(p *Peer) error) error {
 		}
 		s.log.Warn("state sync: source failed, it is asked last", "peer", p, "step", what, "err", err)
 		s.askLast(err)
-		last = err
+		if last == nil || !settled(err) {
+			last = err
+		}
 	}
 	return fmt.Errorf("state sync: %s: no source left: %w", what, last)
 }
@@ -114,16 +124,19 @@ func (s *sources) try(what string, f func(p *Peer) error) error {
 // for another one. A twig is bound to its two roots, not to a pivot, so it is used
 // again where the manifest in force has the same roots for it.
 type kept struct {
+	pivot types.Hash // whose manifest is in force
 	twigs []syncwire.ServedTwig
 	have  []bool
 	n     int // twigs that are there
+	got   int // twigs taken from answers so far
 	codes map[types.Hash][]byte
 }
 
 // refit goes over to another manifest. Every twig is verified against it again, and
 // the others are let go, so that no more than one state is in memory.
-func (k *kept) refit(roots []syncwire.TwigRoots, nextSlot uint64) {
+func (k *kept) refit(pivot types.Hash, roots []syncwire.TwigRoots, nextSlot uint64) {
 	old := *k
+	k.pivot = pivot
 	k.twigs, k.have, k.n = make([]syncwire.ServedTwig, len(roots)), make([]bool, len(roots)), 0
 	for i := range min(len(old.twigs), len(roots)) {
 		tw := old.twigs[i]
@@ -161,6 +174,9 @@ func (k *kept) forgetUnnamed() {
 		}
 	}
 }
+
+// heldRounds is how many rounds without a new twig a pivot is held for.
+const heldRounds = 5
 
 // maxPause bounds the pause between two rounds.
 const maxPause = 5 * time.Minute
@@ -259,7 +275,7 @@ func checkTwig(c syncwire.TwigChunk, want syncwire.TwigRoots, nextSlot uint64) e
 // over only when all of them are verified.
 func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.TwigRoots, opts JoinOptions) ([]syncwire.ServedTwig, error) {
 	k := s.kept
-	k.refit(roots, nextSlot)
+	k.refit(pivotHash, roots, nextSlot)
 	if k.n > 0 {
 		s.log.Info("state sync: twigs of an earlier round are used again", "twigs", k.n, "of", len(roots))
 	}
@@ -287,6 +303,7 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 			for _, c := range chunks {
 				k.put(syncwire.ServedTwig{ID: c.TwigID, Bits: c.Bits, Records: c.Records, Roots: roots[c.TwigID]})
 			}
+			k.got += len(chunks)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -308,6 +325,11 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 // The highest pivot comes first. One that can't be fetched is given up for the
 // next that is on offer; after all of them the peers are asked for their pivots
 // again, after a pause that grows. What was verified is kept for the next round.
+//
+// A pivot with verified twigs is held: when a request fails, but not because the
+// answer was refused or the pivot is gone, the next round begins with the same pivot
+// and the same peers. The status names only the newest pivot of a peer, which may
+// serve the one before it too.
 func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapshotjoin.Manifest, error) {
 	lg := opts.Logger
 	if lg == nil {
@@ -338,6 +360,8 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 	deadline := started.Add(opts.StatusWait)
 	faults, givenUp := map[*Peer]int{}, map[pivotID]int{}
 	verified, pause, seen := &kept{codes: map[types.Hash][]byte{}}, opts.Pause, false
+	var held *offer
+	idle := 0 // rounds of the held pivot without a new twig
 	for round := 1; ; round++ {
 		offers := askPivots(ctx, peers, opts, lg)
 		for len(offers) == 0 && !seen && ctx.Err() == nil && time.Now().Before(deadline) {
@@ -357,11 +381,15 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 			}
 			return a.number > b.number
 		})
-		last, before := errors.New("no peer serves a pivot"), verified.n
+		if held != nil {
+			offers = held.first(offers)
+		}
+		last, before := errors.New("no peer serves a pivot"), verified.got
 		for _, o := range offers {
 			sort.SliceStable(o.peers, func(i, j int) bool { return faults[o.peers[i]] < faults[o.peers[j]] })
 			src := &sources{ctx: ctx, timeout: opts.RequestTimeout, peers: o.peers, faults: faults, kept: verified, log: lg}
 			lg.Info("state sync: pivot chosen", "pivot", o.number, "hash", o.hash, "sources", len(o.peers))
+			got := verified.got
 			st, err := fetchPivot(src, id, o.pivotID, opts)
 			if err == nil {
 				return st.bundle(opts, id.ChainID, started, lg)
@@ -369,15 +397,23 @@ func FetchBundle(ctx context.Context, peers []*Peer, opts JoinOptions) (*snapsho
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			givenUp[o.pivotID]++
 			last = err
+			if idle++; verified.got > got {
+				idle = 0
+			}
+			if !settled(err) && verified.pivot == o.hash && verified.n > 0 && idle < heldRounds {
+				held = o
+				break
+			}
+			held, idle = nil, 0
+			givenUp[o.pivotID]++
 			lg.Warn("state sync: pivot given up", "pivot", o.number, "hash", o.hash, "err", err)
 		}
 		if opts.Rounds > 0 && round >= opts.Rounds {
 			return nil, fmt.Errorf("state sync: no pivot fetched in %d rounds: %w", round, last)
 		}
-		if round > 1 || verified.n > before {
-			pause = nextPause(pause, opts.Pause, verified.n > before)
+		if round > 1 || verified.got > before {
+			pause = nextPause(pause, opts.Pause, verified.got > before)
 		}
 		lg.Warn("state sync: no pivot could be fetched, asking every peer again", "round", round, "in", pause, "keptTwigs", verified.n, "err", last)
 		if err := sleep(ctx, pause); err != nil {
@@ -395,6 +431,23 @@ type pivotID struct {
 type offer struct {
 	pivotID
 	peers []*Peer
+}
+
+// first puts o before the other offers, with the peers that offer it now.
+func (o *offer) first(offers []*offer) []*offer {
+	out := []*offer{{pivotID: o.pivotID, peers: slices.Clone(o.peers)}}
+	for _, other := range offers {
+		if other.pivotID != o.pivotID {
+			out = append(out, other)
+			continue
+		}
+		for _, p := range other.peers {
+			if !slices.Contains(out[0].peers, p) {
+				out[0].peers = append(out[0].peers, p)
+			}
+		}
+	}
+	return out
 }
 
 func askPivots(ctx context.Context, peers []*Peer, opts JoinOptions, lg log.Logger) (offers []*offer) {

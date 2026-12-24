@@ -85,7 +85,8 @@ build ~3 min, then cur -> prev. A pivot chosen just before a refresh stays serva
 ~3-6 min at 100 Mbit/s, < 1-2 min at 1 Gbit/s. A transfer only outlives its pivot below
 ~4.2 Mbit/s (8 s slot) or ~11 Mbit/s (3 s slot): probability ~0 on any normal link. The real risk
 is not expiry but **no resume**: join.go:92 holds everything in memory and any failure after the
-last source drops restarts from zero.
+last source drops restarts from zero. Since then the verified twigs stay in memory between two
+rounds over the peers; a command that is started again still begins from zero.
 
 ## 5. What state sync needs at this scale, and cost
 

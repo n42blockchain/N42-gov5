@@ -349,6 +349,54 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 	}
 }
 
+// A pivot with verified twigs is held after a failed request, though the peer names
+// another one by then; not when the peer no longer has it, and not for ever.
+func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
+	f := buildSnapshotJoinFixture(t)
+	resp, _ := stateSyncServerNode(t, f)
+	for _, tc := range []struct {
+		name  string
+		fails int  // failed code requests
+		gone  bool // after the first of them
+		asked int  // code requests in all
+		later int  // manifest requests after the first of them
+		ok    bool
+	}{
+		{"busy twice", 2, false, 3, 2, true},
+		{"gone", 1, true, 1, 1, false},
+		{"always busy", 100, false, 6, 5, false}, // five rounds without a new twig
+	} {
+		asked, later := 0, 0
+		peer := v11.LoopbackPeer(tc.name, resp, func(proto string, _, reply []byte) []byte {
+			switch {
+			case proto == syncwire.ProtocolCodeByHash:
+				if asked++; asked <= tc.fails {
+					return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+				}
+			case proto == syncwire.ProtocolQMDBManifest && asked > 0:
+				if later++; tc.gone {
+					return syncwire.AppendError(nil, syncwire.CodeResourceUnavailable, "pivot not servable")
+				}
+			case proto == syncwire.ProtocolQMDBStatus && asked > 0:
+				return rewriteChunk(t, reply, 0, func(p []byte) []byte {
+					st, err := syncwire.DecodeQMDBStatus(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					st.PivotLo, st.PivotHi, st.PivotHiHash = 5000, 5000, syncwire.Hash{5}
+					return st.Encode()
+				})
+			}
+			return reply
+		})
+		m, err := v11.FetchBundle(context.Background(), []*v11.Peer{peer}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8})
+		if (err == nil) != tc.ok || asked != tc.asked || later != tc.later || tc.ok && m.PivotNumber != 8 {
+			t.Errorf("%s: %d code requests, want %d; %d manifests later, want %d: %v", tc.name, asked, tc.asked, later, tc.later, err)
+		}
+	}
+}
+
 // The pause between two rounds grows, and the end of the context ends the join.
 func TestStateSyncJoinPausesGrow(t *testing.T) {
 	f := buildSnapshotJoinFixture(t)
