@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/log"
@@ -43,6 +44,10 @@ func snapPeer(name string, snap *Snapshot) *Peer {
 	}}
 }
 
+func testSources(peers ...*Peer) *sources {
+	return &sources{ctx: context.Background(), timeout: time.Minute, pause: time.Millisecond, peers: peers, log: log.New()}
+}
+
 // A first giver with a wrong next_slot costs only its turn: the next one gives the
 // manifest from the beginning, and the first is asked last.
 func TestManifestFromAnotherGiver(t *testing.T) {
@@ -61,7 +66,6 @@ func TestManifestFromAnotherGiver(t *testing.T) {
 		return &wrong // it keeps the roots of all twigs, so its proofs fold
 	}
 	opts := JoinOptions{ManifestPage: 2}
-	call := func(f func(context.Context) error) error { return f(context.Background()) }
 	for name, wrong := range map[string]*Snapshot{
 		"more slots in the last twig":  claim(right.NextSlot+1, 6),
 		"fewer slots in the last twig": claim(right.NextSlot-1, 6),
@@ -70,8 +74,8 @@ func TestManifestFromAnotherGiver(t *testing.T) {
 		"a count that does not fit":    claim(6*syncwire.TwigSize+1, 6),
 	} {
 		first, second, third := snapPeer("first", wrong), snapPeer("second", right), snapPeer("third", right)
-		src := &sources{peers: []*Peer{first, second, third}, log: log.New()}
-		nextSlot, roots, err := src.manifest(call, right.Pivot, right.PivotHash, right.Root, opts)
+		src := testSources([]*Peer{first, second, third}...)
+		nextSlot, roots, err := src.manifest(right.Pivot, right.PivotHash, right.Root, opts)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
@@ -83,8 +87,8 @@ func TestManifestFromAnotherGiver(t *testing.T) {
 			t.Errorf("%s: asked in the order %v", name, src.peers)
 		}
 		// Alone it ends with an error, after one turn.
-		src = &sources{peers: []*Peer{first}, log: log.New()}
-		if _, _, err := src.manifest(call, right.Pivot, right.PivotHash, right.Root, opts); err == nil {
+		src = testSources([]*Peer{first}...)
+		if _, _, err := src.manifest(right.Pivot, right.PivotHash, right.Root, opts); err == nil {
 			t.Errorf("%s: taken from its giver alone", name)
 		}
 	}
@@ -105,9 +109,8 @@ func TestTwigsOfARefusedAnswerAreNotKept(t *testing.T) {
 	for i := range roots {
 		roots[i] = right.Twigs[i].Roots
 	}
-	src := &sources{peers: []*Peer{snapPeer("first", &wrong), snapPeer("second", right)}, log: log.New()}
-	call := func(f func(context.Context) error) error { return f(context.Background()) }
-	twigs, err := src.twigs(call, right.PivotHash, right.NextSlot, roots, JoinOptions{TwigBatch: 3})
+	src := testSources([]*Peer{snapPeer("first", &wrong), snapPeer("second", right)}...)
+	twigs, err := src.twigs(right.PivotHash, right.NextSlot, roots, JoinOptions{TwigBatch: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +121,67 @@ func TestTwigsOfARefusedAnswerAreNotKept(t *testing.T) {
 		if tw.ID != uint64(i) {
 			t.Errorf("twig %d at position %d", tw.ID, i)
 		}
+	}
+}
+
+// failing lets the requests of p fail that bad names by their number, from 1 on.
+func failing(p *Peer, asked *int, err error, bad func(n int) bool) *Peer {
+	return &Peer{Name: p.Name, Open: func(ctx context.Context, proto string, req []byte) (io.ReadCloser, error) {
+		if *asked++; bad(*asked) {
+			return nil, err
+		}
+		return p.Open(ctx, proto, req)
+	}}
+}
+
+// A source that failed once is asked again, after the others.
+func TestSourceThatFailedIsAskedLast(t *testing.T) {
+	snap := testSnapshot(t, 5*syncwire.TwigSize+9, false)
+	roots := make([]syncwire.TwigRoots, len(snap.Twigs))
+	for i := range roots {
+		roots[i] = snap.Twigs[i].Roots
+	}
+	var a, b int
+	timeout := errors.New("timeout")
+	// a: twig 0, then no answer for twig 1; b: twig 1, then none for twig 2; a again.
+	src := testSources(failing(snapPeer("a", snap), &a, timeout, func(n int) bool { return n == 2 }),
+		failing(snapPeer("b", snap), &b, timeout, func(n int) bool { return n == 2 }))
+	twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, JoinOptions{TwigBatch: 1})
+	if err != nil || len(twigs) != 6 || a != 6 || b != 2 {
+		t.Fatalf("%d twigs, a asked %d times, b %d: %v", len(twigs), a, b, err)
+	}
+}
+
+// After a full round the sources are asked again, with a pause between two rounds
+// and a limit on their number. A refused answer is not asked for again.
+func TestFurtherRoundsOverTheSources(t *testing.T) {
+	snap := testSnapshot(t, syncwire.TwigSize+9, false)
+	var a, b int
+	down := func(n int) bool { return n <= 3 }
+	timeout := errors.New("timeout")
+	src := testSources(failing(snapPeer("a", snap), &a, timeout, down), failing(snapPeer("b", snap), &b, timeout, down))
+	src.pause = 20 * time.Millisecond
+	begin := time.Now()
+	if _, roots, err := src.manifest(snap.Pivot, snap.PivotHash, snap.Root, JoinOptions{ManifestPage: 9}); err != nil || len(roots) != 2 {
+		t.Fatalf("%d twigs: %v", len(roots), err)
+	}
+	if took := time.Since(begin); took < 3*src.pause {
+		t.Errorf("three rounds without an answer took %s", took)
+	}
+	for _, tc := range []struct {
+		err   error
+		asked int
+	}{{timeout, 4}, {refused("no"), 1}, {&syncwire.CodeError{Code: syncwire.CodeResourceUnavailable}, 1}, {&syncwire.CodeError{Code: syncwire.CodeRateLimited}, 4}} {
+		asked := 0
+		src := testSources(snapPeer("a", snap))
+		if err := src.try("x", 4, func(*Peer) error { asked++; return tc.err }); !errors.Is(err, tc.err) || asked != tc.asked {
+			t.Errorf("%v: asked %d times, want %d: %v", tc.err, asked, tc.asked, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	src = testSources(snapPeer("a", snap))
+	src.ctx = ctx
+	if err := src.try("x", 4, func(*Peer) error { cancel(); return timeout }); !errors.Is(err, context.Canceled) {
+		t.Errorf("after the end of the context: %v", err)
 	}
 }

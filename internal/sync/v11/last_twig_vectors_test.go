@@ -17,7 +17,6 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
-	"github.com/n42blockchain/N42/log"
 )
 
 // The shared vectors on the last twig, written by lib/qmdb
@@ -222,9 +221,9 @@ func TestLastTwigVectors(t *testing.T) {
 				}
 				peers = append(peers, cases[name].peer(func() { asked = append(asked, i) }))
 			}
-			src := &sources{peers: slices.Clone(peers), log: log.New()}
+			src := testSources(slices.Clone(peers)...)
 			c := cases[j.Givers[0]]
-			nextSlot, roots, err := src.manifest(callNow, c.pages[0].PivotNumber, types.Hash(c.pages[0].PivotHash), c.root, JoinOptions{ManifestPage: 4096})
+			nextSlot, roots, err := src.manifest(c.pages[0].PivotNumber, types.Hash(c.pages[0].PivotHash), c.root, JoinOptions{ManifestPage: 4096})
 			if j.Verdict != "taken" || err != nil {
 				t.Fatalf("verdict %q, got %v", j.Verdict, err)
 			}
