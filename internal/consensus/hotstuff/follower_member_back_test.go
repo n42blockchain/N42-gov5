@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math/big"
 	"path/filepath"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
+	"github.com/n42blockchain/N42/params"
 )
 
 // markerChain is a chain whose commits set the canonical rows, the head and the
@@ -68,6 +70,8 @@ type memberDir struct {
 	votes  string
 	chain  *markerChain
 	blocks []types.Hash // block n is of view n
+	// carried is the CommitQC in the headers stored from here on, if set.
+	carried *QuorumCertificate
 }
 
 func newMemberDir(t *testing.T, separate bool) *memberDir {
@@ -95,7 +99,7 @@ func newMemberDir(t *testing.T, separate bool) *memberDir {
 // differ by their view.
 func (d *memberDir) store(n uint64, parent types.Hash, view ViewNumber) types.Hash {
 	d.t.Helper()
-	extra, err := buildHeaderExtra(view, nil)
+	extra, err := buildHeaderExtra(view, d.carried)
 	if err != nil {
 		d.t.Fatal(err)
 	}
@@ -131,7 +135,9 @@ func (d *memberDir) start(floor *uint64, rule bool) *memberRun {
 	if rule {
 		e.SetCommittedChain(NewDBCommittedChain(context.Background(), d.db))
 	}
-	s := NewService(&HotStuff{engine: e}, nil, d.db, "test", "test")
+	// The chain ID is part of the vote store's identity.
+	cfg := &params.ChainConfig{ChainID: new(big.Int).SetUint64(p1TestIdentity.ChainID), N42Profile: params.N42Profile1}
+	s := NewService(&HotStuff{engine: e, chainConfig: cfg}, nil, d.db, "test", "test")
 	d.t.Cleanup(func() { s.cancel(); s.closeVoteStore() })
 	if d.votes != "" {
 		if err := s.ConfigureVoteStore(d.votes, types.Hash{42}, true); err != nil {
@@ -396,6 +402,74 @@ func TestAbstentionOutlastsARunAsFollower(t *testing.T) {
 		}
 		if !voted {
 			t.Fatal("no vote after the end")
+		}
+	})
+}
+
+// The same through Service.Start: the marker that the run moved and the CommitQC in
+// the header of the head are both here. The member starts with its lock on that commit,
+// asks nobody, and votes above the committed head only.
+func TestServiceStartAfterARunAsFollower(t *testing.T) {
+	inBothStores(t, func(t *testing.T, separate bool) {
+		d, zero := newMemberDir(t, separate), uint64(0)
+		r := d.start(&zero, true)
+		d.next()
+		r.decided(1)
+		if votes := r.offer(2, d.next(), d.blocks[1], r.prepared(1)); votes != 2 {
+			t.Fatalf("%d votes in view 2", votes)
+		}
+		r.stop()
+		d.follow(40)
+		top := len(d.blocks) - 1
+		commit := p1CommitQC(t, d.setup, p1TestIdentity, ViewNumber(top), d.blocks[top])
+		d.carried = &commit
+		d.follow(1) // its header carries the commit of top
+		head := d.blocks[top+1]
+
+		h := p1StartHotStuff(t, d.setup, false)
+		h.chainConfig.ChainID = new(big.Int).SetUint64(p1TestIdentity.ChainID)
+		h.SetDataDir(t.TempDir())
+		h.SetCommittedChain(NewDBCommittedChain(context.Background(), d.db))
+		p0, _ := hsTMocknetPair(t)
+		s, e := NewService(h, p0, d.db, "/n42/test/hotstuff_consensus", "/n42/test/hotstuff_rpc"), h.Engine()
+		if err := h.EnableH2V4(p1TestIdentity); err != nil {
+			t.Fatal(err)
+		}
+		s.SetH2V4Identity(p1TestIdentity)
+		votes := d.votes
+		if !separate {
+			votes = filepath.Join(t.TempDir(), "votes")
+		}
+		if err := s.ConfigureVoteStore(votes, types.Hash{42}, separate); err != nil {
+			t.Fatal(err)
+		}
+		s.SetBlockProducer(&retryTestProducer{parents: make(chan types.Hash, 8)})
+		asked := make(chan struct{}, 64)
+		s.SetCommitQCSource(func(context.Context) []TipCommitQC { asked <- struct{}{}; return nil }, nil, nil)
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Stop)
+
+		if _, silent := e.VoteFloor(); silent || s.SafetyHalted() || waitsForCommit(t, e) || len(asked) != 0 {
+			t.Fatalf("abstains %v, halted %v, waits %v, asked %d", silent, s.SafetyHalted(), waitsForCommit(t, e), len(asked))
+		}
+		if lock := e.LockedQC(); lock.View != commit.View || lock.BlockHash != commit.BlockHash {
+			t.Fatalf("the lock is of view %d, want the stored commit of view %d", lock.View, commit.View)
+		}
+		out := make(chan EngineOutput, 256)
+		e.mu.Lock()
+		e.outputCh = out
+		e.mu.Unlock()
+		views := followerViews(t, d.setup, ViewNumber(top+10), 2)
+		beside := d.store(uint64(top+1), d.blocks[top], views[0])
+		if memberVotes(t, d.setup, e, out, views[0], beside, d.blocks[top], commit) != 0 {
+			t.Fatal("a vote beside the committed head")
+		}
+		child := d.store(uint64(top+2), head, views[1])
+		justify := p1VoteQC(t, d.setup, p1TestIdentity, ViewNumber(top+1), head)
+		if n := memberVotes(t, d.setup, e, out, views[1], child, head, justify); n != 1 {
+			t.Fatalf("%d votes on the committed head", n)
 		}
 	})
 }
