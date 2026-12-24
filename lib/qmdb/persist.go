@@ -276,7 +276,18 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	// commitment forever, so their rows may be elided ONLY when a leaf store
 	// persists the blobs (the alternate leaf-recovery source); a blob-less
 	// tree writes every row so a reload can rebuild the frozen leaves.
-	for s := flushedThrough; s < t.nextSlot; s++ {
+	c := t.captureTo(p) // nil: row by row
+	from := flushedThrough
+	if c != nil {
+		n, size, ok, err := c.entries(from)
+		if err != nil {
+			return flushedThrough, bytesW, err
+		}
+		if ok {
+			bytesW, entryRows, entryBytes, from = size, n, size, t.nextSlot
+		}
+	}
+	for s := from; s < t.nextSlot; s++ {
 		e, ok := t.entryAt(s)
 		if !ok {
 			continue
@@ -306,21 +317,34 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	// dead slots' frozen hashes, so their rows are never needed again. Without
 	// a leaf store the rows are the only leaf-recovery source — keep them.
 	if d, ok := p.(Deleter); ok && t.leafStore != nil && !t.retainDeadRows() && len(t.deadFlushed) > 0 {
+		staged, dead := len(t.stagedDead), t.deadFlushed
+		if c != nil {
+			done, err := c.dead()
+			if err != nil {
+				return flushedThrough, bytesW, err
+			}
+			if done {
+				dead = nil
+			}
+		}
 		// A sealed, evicted twig may have NO persisted blob: the genesis seed
 		// flushes without a leaf store, so a genesis alloc larger than one twig
 		// leaves twig 0 with entry rows only. Deleting its dead rows then
 		// destroys the frozen leaves for good and the next reload fails with
 		// errTwigMetaInconsistent. Make sure the blob exists first (rebuilding
 		// it from the still-present rows), and keep the rows when it cannot.
-		keep, err := t.ensureBlobsForReclaim()
+		var keep map[int]struct{}
+		var err error
+		if len(dead) > 0 {
+			keep, err = t.ensureBlobsForReclaim()
+		}
 		if err != nil {
 			// The leaf source could not be read: nothing is known about the
 			// blobs, so neither delete nor hold. deadFlushed stays queued and
 			// the caller's transaction rolls back.
 			return flushedThrough, bytesW, err
 		}
-		staged := len(t.stagedDead)
-		for _, s := range t.deadFlushed {
+		for _, s := range dead {
 			if _, hold := keep[int(s/TwigSize)]; hold {
 				// No blob and none could be rebuilt: the row stays on disk
 				// as the frozen leaf's only source.
@@ -374,7 +398,12 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 	now = time.Now()
 	st.TwigWalk, tPhase = now.Sub(tPhase), now
 	var leafTime time.Duration
-	for _, id := range sel {
+	var blobs [][]byte
+	if c != nil && t.leafStore != nil {
+		blobs = c.leafBlobs(sel)
+		leafTime = time.Since(now)
+	}
+	for i, id := range sel {
 		tw := t.twigs[id]
 		meta := make([]byte, 32+32+TwigSize/8)
 		copy(meta[:32], tw.root[:])
@@ -394,7 +423,12 @@ func (t *Tree) FlushTo(p Putter, flushedThrough uint64) (uint64, int, error) {
 		// Skipped for evicted twigs (nodes==nil): their frozen blob is current.
 		if t.leafStore != nil && tw.nodes != nil {
 			tLeaf := time.Now()
-			blob := encodeSparseLeaves(tw.nodes)
+			var blob []byte
+			if blobs != nil {
+				blob = blobs[i]
+			} else {
+				blob = encodeSparseLeaves(tw.nodes)
+			}
 			err := p.Put(LeavesTable, be8(uint64(id)), blob)
 			leafTime += time.Since(tLeaf)
 			if err != nil {

@@ -119,15 +119,20 @@ func packNext(v []byte) (entry, rest []byte, err error) {
 
 // dropDeadPack deletes the pack of slot when none of its slots is live.
 func (t *Tree) dropDeadPack(d Deleter, slot uint64) (bool, error) {
-	id := int(slot / TwigSize)
-	if id >= len(t.twigs) || t.twigs[id] == nil {
-		return false, nil
-	}
-	at := slot % TwigSize / 8 / (EntryPackSlots / 8) * (EntryPackSlots / 8)
-	if binary.LittleEndian.Uint32(t.twigs[id].bits[at:]) != 0 {
+	if !t.packDead(slot) {
 		return false, nil
 	}
 	return true, d.Delete(EntryPackTable, be8(slot/EntryPackSlots))
+}
+
+// packDead reports whether none of the slots of slot's pack is live.
+func (t *Tree) packDead(slot uint64) bool {
+	id := int(slot / TwigSize)
+	if id >= len(t.twigs) || t.twigs[id] == nil {
+		return false
+	}
+	at := slot % TwigSize / 8 / (EntryPackSlots / 8) * (EntryPackSlots / 8)
+	return binary.LittleEndian.Uint32(t.twigs[id].bits[at:]) == 0
 }
 
 // EntryPackStore is what a packing sink writes to (kv.RwTx).
@@ -149,6 +154,7 @@ type EntryPacker struct {
 	order []string
 	last  *entryPack // the pack of the entry before, for consecutive slots
 	lastK []byte
+	ready [][]FlushRow // rows a parallel capture made already (flush_capture.go)
 }
 
 type entryPack struct {
@@ -308,6 +314,13 @@ func (e *entryPack) encode(mask uint32) []byte {
 // finishRows hands on whole packs as pack rows. The others need what the
 // store holds, so their entries go on one by one, for the replay to pack.
 func (p *EntryPacker) finishRows() error {
+	if len(p.ready) != 0 {
+		// The capture made every entry row, so p.packs is empty.
+		c := flushCapture{sink: p.rows.(BulkSink), workers: 1}
+		err := c.add(p.ready)
+		p.ready = nil
+		return err
+	}
 	for _, k := range p.order {
 		e := p.packs[k]
 		if e.put == 1<<EntryPackSlots-1 {

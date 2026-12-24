@@ -238,9 +238,7 @@ func (t *Tree) ensureBlobsForReclaim() (map[int]struct{}, error) {
 		}
 		seen[id] = struct{}{}
 		tw := t.twigs[id]
-		// Resident twigs get their blob written by this flush; pruned twigs
-		// carry no leaves to protect.
-		if tw == nil || tw.nodes != nil || tw.pruned || tw.blobOnDisk {
+		if !tw.needsBlobCheck() {
 			continue
 		}
 		has, err := t.hasLeafBlob(id)
@@ -267,6 +265,12 @@ func (t *Tree) ensureBlobsForReclaim() (map[int]struct{}, error) {
 		tw.metaDirty = true // resident now: the twig loop below writes meta + blob
 	}
 	return hold, nil
+}
+
+// needsBlobCheck: resident twigs get their blob written by this flush; pruned
+// twigs carry no leaves to protect.
+func (tw *twig) needsBlobCheck() bool {
+	return tw != nil && tw.nodes == nil && !tw.pruned && !tw.blobOnDisk
 }
 
 func popcount8(b byte) int {
