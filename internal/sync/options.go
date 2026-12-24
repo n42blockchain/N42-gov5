@@ -82,6 +82,13 @@ type CommittedHeaderNotifier interface {
 	NotifyCommittedHeader(header block.IHeader)
 }
 
+// CommittedBlockHolder is implemented by a notifier that takes the header of a block above
+// the committed head that was fetched for a verified commit. hold: the block is not
+// imported now. follow: the blocks up to it are asked for as a range.
+type CommittedBlockHolder interface {
+	HoldCommittedBlock(header block.IHeader) (hold, follow bool)
+}
+
 // DeferredBlockChecker is implemented by the chain under deferred
 // execution: checked is false before the fork; retry asks for the check to
 // run again once the block's parent is applied.

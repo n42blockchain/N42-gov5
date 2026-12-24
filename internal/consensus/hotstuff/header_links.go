@@ -95,26 +95,33 @@ func (s *Service) NotifyCommittedHeader(header block.IHeader) {
 // takeHeaderLink takes the header of a block at or below the marker that the walk
 // asked for: the one at the gap, at its height, or a verified commit. The
 // hash is computed here, so whoever sent the header chose neither height nor parent.
-func (e *ConsensusEngine) takeHeaderLink(hdr *block.Header) {
+func (e *ConsensusEngine) takeHeaderLink(hdr *block.Header) { e.takeHeader(hdr, false) }
+
+// takeHeader is takeHeaderLink that with above also takes a header above the marker:
+// of a verified commit, or one that was asked for below it. It returns the block's hash, ok if the header can be used.
+func (e *ConsensusEngine) takeHeader(hdr *block.Header, above bool) (h types.Hash, ok bool) {
 	if hdr.Number == nil || !hdr.Number.IsUint64() || hdr.ParentHash == (types.Hash{}) {
-		return
+		return h, false
 	}
-	h, num := block.CopyHeader(hdr).Hash(), hdr.Number.Uint64()
+	h = block.CopyHeader(hdr).Hash()
+	num := hdr.Number.Uint64()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.profile1() || e.ch.chain == nil || h == (types.Hash{}) {
-		return
+		return h, false
 	}
 	atGap := h == e.ch.gap && num == e.ch.gapNum
-	if _, waits := e.ch.waiting.index[h]; !atGap && !waits && h != e.ch.aboveMarker {
-		return
-	}
 	l := &e.ch.links
-	if _, _, known := e.headerOrLink(h); known || len(l.known) >= maxHeaderLinks {
-		return
+	_, waits := e.ch.waiting.index[h]
+	_, asked := l.asked[h]
+	if !atGap && !waits && h != e.ch.aboveMarker && !(above && asked) {
+		return h, true
 	}
-	if markerNum, _, present, err := e.readMarker(); err != nil || !present || num > markerNum {
-		return
+	if _, _, known := e.headerOrLink(h); known || len(l.known) >= maxHeaderLinks {
+		return h, true
+	}
+	if markerNum, _, present, err := e.readMarker(); err != nil || !present || num > markerNum && !above {
+		return h, true
 	}
 	if l.known == nil {
 		l.known = make(map[types.Hash]headerLink)
@@ -128,4 +135,5 @@ func (e *ConsensusEngine) takeHeaderLink(hdr *block.Header) {
 	e.retryCommittedHeadWaits("header link")
 	log.Info("hotstuff: took the height and parent of a missing header from its fetched block", "block", h, "number", num,
 		"waitEnded", e.ch.gap == (types.Hash{}) && e.ch.aboveMarker == (types.Hash{}) && len(e.ch.waiting.list) == 0 && e.ch.forked == (types.Hash{}))
+	return h, true
 }

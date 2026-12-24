@@ -51,6 +51,8 @@ type waitingCommit struct {
 	// num is its height, once placed (its header was found).
 	num    uint64
 	placed bool
+	// late: a commit of a later view was known before it.
+	late bool
 }
 
 // markerPass goes down the marker's headers once for all commits below the marker:
@@ -112,7 +114,8 @@ func (w *waitingCommits) remove(h types.Hash) (c waitingCommit, ok bool) {
 
 // nextUnplacedCommit is one waiting commit whose header is not here, a different one with
 // each call, so that one nobody serves does not keep the others back. Where the header
-// is at or below the marker its link is taken, above it the block is imported. After a
+// is at or below the marker its link is taken, above it the block is imported, and asked
+// for until it is, or held back (known_commits.go). After a
 // restart the list is empty and nothing is asked for.
 func (e *ConsensusEngine) nextUnplacedCommit() (h types.Hash, ok bool) {
 	e.mu.Lock()
@@ -123,11 +126,15 @@ func (e *ConsensusEngine) nextUnplacedCommit() (h types.Hash, ok bool) {
 	w := &e.ch.waiting
 	for i := range w.list {
 		at := (w.asked + i) % len(w.list)
-		if c := &w.list[at]; !c.placed {
-			if _, _, known := e.headerOrLink(c.hash); !known {
+		if c := &w.list[at]; !c.placed || !c.late {
+			if _, _, known := e.headerOrLink(c.hash); !known || !c.late && e.onlyLinked(c.hash) {
 				w.asked = at + 1
-				e.askForHeader(nil, c.hash, 0)
-				return c.hash, true
+				h = c.hash
+				if m := e.missingLink(h); m != (types.Hash{}) {
+					h = m
+				}
+				e.askForHeader(nil, h, 0)
+				return h, true
 			}
 		}
 	}
@@ -143,7 +150,7 @@ func (e *ConsensusEngine) noteVerifiedCommit(h types.Hash, view ViewNumber) {
 	if view < e.ch.aboveView {
 		// It comes late, so the walks may have passed its height: begin again. The
 		// marker may have passed the higher one since; this one waits all the same.
-		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h)})
+		e.ch.waiting.add(waitingCommit{hash: h, view: view, walk: newLineWalk(h), late: true})
 		e.ch.aboveWalk = newLineWalk(e.ch.aboveMarker)
 		for i := range e.ch.waiting.list {
 			e.ch.waiting.list[i].walk = newLineWalk(e.ch.waiting.list[i].hash)

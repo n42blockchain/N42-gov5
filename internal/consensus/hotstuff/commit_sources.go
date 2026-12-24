@@ -193,8 +193,11 @@ func (e *ConsensusEngine) WaitsForCommit() (waits bool, need []types.Hash, confl
 	}
 	// The highest commit is above the marker as far as known: votes are held for it.
 	if rc := e.ch.aboveMarker; rc != (types.Hash{}) && !slices.Contains(need, rc) {
-		if _, _, ok := e.headerOrLink(rc); !ok {
+		if _, _, ok := e.headerOrLink(rc); !ok || e.onlyLinked(rc) {
 			need = e.askForHeader(need, rc, 0)
+		}
+		if m := e.missingLink(rc); m != (types.Hash{}) && !slices.Contains(need, m) {
+			need = e.askForHeader(need, m, 0)
 		}
 	}
 	if e.ch.gap != (types.Hash{}) {

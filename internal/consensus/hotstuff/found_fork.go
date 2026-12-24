@@ -35,6 +35,7 @@ type foundFork struct {
 	a, b   types.Hash // two verified commits, a the one of ch.forked
 	view   ViewNumber // of a, 0 if not known any more
 	proven bool
+	beside bool // proven, on two chains
 	// missing: the block whose header the proof stopped at.
 	missing types.Hash
 	halt    func(evidence string)
@@ -186,6 +187,7 @@ func (e *ConsensusEngine) proveFork() {
 		log.Error("hotstuff: the headers show the two commits on one chain, the votes are held in memory only", "lower", t.low, "higher", t.high)
 		return
 	}
+	f.beside = true
 	f.halt(fmt.Sprintf("source: two verified commits on different chains\ncommit: block %s view %d\nother commit: block %s\n%s",
 		f.a.Hex(), uint64(f.view), f.b.Hex(), t))
 }

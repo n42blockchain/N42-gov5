@@ -140,6 +140,8 @@ type committedHeadState struct {
 	gapNum uint64 // its height
 	// links: headers fetched for the walk below the marker (header_links.go).
 	links headerLinks
+	// markerCert: the highest view a lock on the marker had (known_commits.go).
+	markerCert markerCert
 	// src: the sources of the committed head on profile 1 (commit_sources.go).
 	src commitSources
 	// walks: long walks already made, by their lower end (header_walk.go).

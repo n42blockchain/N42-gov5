@@ -112,7 +112,8 @@ func (s *Service) FetchBlockByHash(hash types.Hash) { s.fetchBlockByHash(hash, a
 
 // FetchForCommittedHead is FetchBlockByHash for a block whose header the committed
 // head rule misses. At or below the committed head it is not imported: such a block
-// is on the chain already, or beside a committed one. The rule gets its header. Where
+// is on the chain already, or beside a committed one. The rule gets its header. Above it
+// the rule gets the header first and says whether the block may be imported. Where
 // nobody takes headers, on a node without a consensus service or before it is set, it is
 // FetchBlockByHash: the import finds a block beside the committed chain.
 func (s *Service) FetchForCommittedHead(hash types.Hash) {
@@ -123,7 +124,15 @@ func (s *Service) FetchForCommittedHead(hash types.Hash) {
 	}
 	s.fetchBlockByHash(hash, anyView, func(blk block.IBlock) bool {
 		if !s.underCommittedHead(blk) {
-			return false
+			holder, ok := n.(CommittedBlockHolder)
+			if !ok {
+				return false
+			}
+			hold, follow := holder.HoldCommittedBlock(blk.Header())
+			if follow {
+				s.observeCatchUpBlock(hash, blk.Number64().Uint64())
+			}
+			return hold
 		}
 		n.NotifyCommittedHeader(blk.Header())
 		return true
