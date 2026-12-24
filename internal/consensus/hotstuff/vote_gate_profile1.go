@@ -75,6 +75,9 @@ func (h *HotStuff) VoteGateHeaderCheck(chain consensus.ChainHeaderReader, header
 	reason := Profile1RefusalReason(err)
 	prometheus.GetOrCreateCounter(fmt.Sprintf(`n42_blocks_refused_total{reason=%q}`, reason)).Inc()
 	log.Warn("profile 1: block refused at the vote gate, not voting", "number", header.Number, "hash", header.Hash(), "reason", reason, "err", err)
+	if ce := h.Engine(); ce != nil && errors.Is(err, ErrProfile1TimeFuture) {
+		ce.noteBlockAhead(header.Hash(), header.Time, now)
+	}
 	return err
 }
 

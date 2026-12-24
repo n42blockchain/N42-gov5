@@ -353,6 +353,9 @@ type ConsensusEngine struct {
 	// p1HeaderViewRefused is the last view whose proposal was refused for a
 	// header-view mismatch, so the refusal is logged and counted once.
 	p1HeaderViewRefused ViewNumber
+	// ahead serves the warning about proposals ahead of this node's clock
+	// (clock_ahead.go). Guarded by e.mu.
+	ahead clockAhead
 	// p1RebuildView is the last view for which onBlockReady asked the
 	// producer for a fresh block (OutputRebuild), so it asks at most once
 	// per view. Guarded by e.mu.

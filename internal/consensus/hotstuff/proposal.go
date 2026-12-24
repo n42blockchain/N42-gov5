@@ -548,6 +548,7 @@ func (e *ConsensusEngine) processProposal(proposal *Proposal, mt msgTiming) erro
 		e.pendingJustifyViews[view] = proposal.JustifyQC.View
 		delete(e.pendingJustifyAlts, view)
 	}
+	e.warnProposalAhead()
 
 	// S26 (docs/OPEN_ISSUES.md "A quorum-committed block that no node
 	// stored", round 35zzzg): two-phase mode used to vote here immediately,
