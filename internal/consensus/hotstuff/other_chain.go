@@ -92,7 +92,7 @@ func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 		return errCommitOtherChain
 	}
 	if c := &e.ch; !noPlace {
-		c.from, c.fromNum = types.Hash{}, 0
+		c.from, c.fromNum, c.fromStart = types.Hash{}, 0, false
 	} else if c.from == (types.Hash{}) {
 		c.from, c.fromNum = marker, num
 		log.Warn("hotstuff: the committed head moves while a verified commit of a later view has no place, that one is compared once its header is here",

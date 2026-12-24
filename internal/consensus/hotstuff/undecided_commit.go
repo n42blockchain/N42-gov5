@@ -165,6 +165,9 @@ func (e *ConsensusEngine) takeLowerCommits(certs []*QuorumCertificate) {
 		if e.ch.slot.View == 0 {
 			e.ch.slot = qc.Clone()
 		}
+		if num, marker, present, err := e.readMarker(); err == nil && present && e.ch.from == (types.Hash{}) {
+			e.ch.from, e.ch.fromNum, e.ch.fromStart = marker, num, true
+		}
 		log.Warn("hotstuff: the record holds a commit without its header, the votes wait for it", "view", qc.View, "block", qc.BlockHash)
 		e.noteCommitted(qc)
 		for i := range e.ch.waiting.list {

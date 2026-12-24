@@ -82,7 +82,9 @@ func (e *ConsensusEngine) moved() string {
 			last.BlockHash.Hex(), uint64(last.View), lock.BlockHash.Hex(), uint64(lock.View))
 	}
 	from := ""
-	if c := &e.ch; c.from != (types.Hash{}) && c.from != marker {
+	if c := &e.ch; c.fromStart {
+		from = fmt.Sprintf("committed head at the last start, when a commit had no place already: %s number %d; the log of the run before says whether it had moved by then\n", c.from.Hex(), c.fromNum)
+	} else if c.from != (types.Hash{}) && c.from != marker {
 		from = fmt.Sprintf("committed head before that: %s number %d\n", c.from.Hex(), c.fromNum)
 	}
 	return fmt.Sprintf("carried out here, committed head: %s number %d\n%slast commit: block %s view %d\nlock: block %s view %d",

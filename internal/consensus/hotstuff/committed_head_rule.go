@@ -151,6 +151,8 @@ type committedHeadState struct {
 	// from: the marker before commits were carried out while another one had no place.
 	from    types.Hash
 	fromNum uint64
+	// fromStart: from is the marker of the last start, when a commit had no place already.
+	fromStart bool
 	// src: the sources of the committed head on profile 1 (commit_sources.go).
 	src commitSources
 	// walks: long walks already made, by their lower end (header_walk.go).
