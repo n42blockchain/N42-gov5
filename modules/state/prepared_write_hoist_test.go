@@ -6,6 +6,8 @@ package state
 import (
 	"fmt"
 	"reflect"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/changeset"
 	"github.com/n42blockchain/N42/params"
@@ -20,26 +23,62 @@ import (
 
 const hoistTestBlock = 1000
 
-// hoistWrite is what one prepared write of the fixture's block puts, by its rows
-// and by its calls replayed.
+// Accounts of newHoistFixture that the block credits after its last finalize
+// (lateCredits), and one whose credit changes nothing.
+var (
+	lateHeld       = types.Address{0x11, 0xab} // cached, a credit of 6
+	lateHeldZero   = types.Address{0x92, 0xab} // cached, a credit of zero
+	lateAbsent     = types.Address{0x53, 0xab} // cached as absent, a credit of 7
+	lateAbsentZero = types.Address{0xd4, 0xab} // cached as absent, a credit of zero
+	fullAccount    = types.Address{0x75, 0xab} // the largest balance, credited in the fold
+)
+
+// newHoistFixture adds to f the accounts whose credits the hoist leaves over.
+func newHoistFixture(f *bulkFixture) *bulkFixture {
+	for _, a := range []types.Address{lateHeld, lateHeldZero, fullAccount} {
+		acc := account.NewAccount()
+		acc.Initialised = true
+		acc.Nonce = 3
+		acc.Balance.SetUint64(1000)
+		if a == fullAccount {
+			acc.Balance.SetAllOne()
+		}
+		f.store[a], f.known[a] = &acc, &acc
+	}
+	f.known[lateAbsent], f.known[lateAbsentZero] = nil, nil
+	f.entries = append(f.entries, AccountApply{Addr: fullAccount, Delta: uint256.NewInt(5)})
+	return f
+}
+
+// lateCredits is what a block credits without a finalize after it.
+func lateCredits(s *IntraBlockState) {
+	s.AddBalance(lateHeld, uint256.NewInt(6))
+	s.AddBalance(lateHeldZero, new(uint256.Int))
+	s.AddBalance(lateAbsent, uint256.NewInt(7))
+	s.AddBalance(lateAbsentZero, new(uint256.Int))
+}
+
+// hoistWrite is what one prepared write of the fixture's block puts: by its rows,
+// and by its calls when the store refuses the rows.
 type hoistWrite struct {
 	Fast          bool
 	Rows          []stateRow
 	Acct, Stor    []ChangeSetRow
 	Accts, Slots  int
 	Creates       int
-	LogAcct       []ChangeSetRow
-	LogStor       []ChangeSetRow
-	LogAccts      int
+	Slow          map[string]string // the tables after a store refused the rows
+	SlowAccts     int
 	usedHoist     bool
 	pendingAtPrep int
+	taken         int
+	others        [2]int // pending ones of the hoist's others: of zero, not of zero
 }
 
 type hoistWriteOpts struct {
 	markLive, fromHoist bool
 	shards              int
-	hoisted             func(h *detachHoist)     // after the hoist is done, before the root
-	atPrep              func(s *IntraBlockState) // before the prepared write
+	hoisted             func(h *detachHoist)                   // after the hoist is done, before the root
+	atPrep              func(t *testing.T, s *IntraBlockState) // before the prepared write
 }
 
 // runHoistWrite runs the fixture's block to its root and prepares its write.
@@ -64,14 +103,24 @@ func runHoistWrite(t *testing.T, f *bulkFixture, o hoistWriteOpts) (w hoistWrite
 			o.hoisted(h)
 		}
 	}
+	njHooks.beforeRoot = lateCredits
 	njHooks.afterRoot = func(s *IntraBlockState) {
 		if !s.LastRootPrepPhases().Hoisted {
 			t.Fatal("the root didn't use the hoist")
 		}
 		if o.atPrep != nil {
-			o.atPrep(s)
+			o.atPrep(t, s)
 		}
 		w.pendingAtPrep = len(s.pendingIncreaseAddrs())
+		if h := s.hoistOld; h != nil {
+			for _, a := range h.old.others {
+				if bi := s.balanceInc[a]; !bi.transferred && bi.increase.IsZero() {
+					w.others[0]++
+				} else if !bi.transferred {
+					w.others[1]++
+				}
+			}
+		}
 		used, _ := PrepFromHoistStats()
 		p, err := PrepareStateWriteShards(s, &params.Rules{IsSpuriousDragon: true}, hoistTestBlock, o.shards)
 		if err != nil {
@@ -82,47 +131,56 @@ func runHoistWrite(t *testing.T, f *bulkFixture, o hoistWriteOpts) (w hoistWrite
 		w.Fast, w.Rows, w.Acct, w.Stor = p.fast, p.rows.rows, p.acct, p.stor
 		w.Accts, w.Slots = p.nAccts, p.nSlots
 
-		// The calls, as WriteState replays them when it refuses the rows.
-		log := p.log
-		if log == nil {
-			if p.shardLogs == nil {
-				t.Fatal("the block creates no address: its calls aren't kept")
-			}
-			log = mergeShardLogs(p.shardLogs)
-			if p.hoisted != nil {
-				if err := p.hoisted.appendCalls(log); err != nil {
-					t.Fatal(err)
-				}
-			}
+		w.taken = p.phases.Taken
+
+		// The same write where the store holds a slot of a created address.
+		creates := p.creates
+		if p.log != nil {
+			creates = p.log.creates
 		}
-		w.Creates = len(log.creates)
-		var rows stateRows
-		pw := &PlainStateWriter{db: &rows, csw: NewChangeSetWriterPlain(nil, hoistTestBlock)}
-		if err := log.Replay(pw); err != nil {
+		if w.Creates = len(creates); w.Creates == 0 {
+			t.Fatal("the block creates no address")
+		}
+		_, tx := memdb.NewTestTx(t)
+		if err := tx.Put(modules.Storage, append(creates[0].Bytes(), make([]byte, 32)...), []byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		if w.LogAcct, w.LogStor, err = pw.csw.EncodeChangeSets(); err != nil {
+		pw := NewPlainStateWriter(tx, tx, hoistTestBlock)
+		if err := p.WriteState(tx, pw); err != nil {
 			t.Fatal(err)
 		}
-		w.LogAccts, _ = pw.csw.ChangedCounts()
+		if p.Fast() {
+			t.Fatal("the store holds a slot of a created address, and the rows were used")
+		}
+		if err := p.WriteChangeSets(tx, pw); err != nil {
+			t.Fatal(err)
+		}
+		w.SlowAccts, _ = p.ChangedCounts(pw)
+		w.Slow = lazyLogTables(t, tx)
 	}
-	defer func() { njHooks.beforeFold, njHooks.afterFold, njHooks.afterRoot = nil, nil, nil }()
+	defer func() {
+		njHooks.beforeFold, njHooks.afterFold, njHooks.beforeRoot, njHooks.afterRoot = nil, nil, nil, nil
+	}()
 	runNJBlock(t, f, true, true, 16)
 	return w
 }
 
 func sameHoistWrite(a, b hoistWrite) bool {
-	a.usedHoist, b.usedHoist, a.pendingAtPrep, b.pendingAtPrep = false, false, 0, 0
+	for _, w := range []*hoistWrite{&a, &b} {
+		w.usedHoist, w.pendingAtPrep, w.taken, w.others = false, 0, 0, [2]int{}
+	}
 	return reflect.DeepEqual(a, b)
 }
 
 // TestShortPrepMatches: with either switch the prepared write has the rows, the
-// pack borders, the counts and the replayed calls it has without. The fixture has
-// credits of absent accounts, of accounts no cache holds, of zero, late ones,
-// ones loaded and created over after the fold, and removed accounts.
+// pack borders and the counts it has without, and the same tables when the store
+// refuses the rows. The fixture has credits of absent accounts, of accounts no
+// cache holds, of zero, one that changes nothing, late ones that are still
+// pending at the write, ones loaded and created over after the fold, and removed
+// accounts.
 func TestShortPrepMatches(t *testing.T) {
 	for name, f := range map[string]*bulkFixture{
-		"bulk": newBulkFixture(20000), "random": newRandomShardFixture(8, 20000, 0),
+		"bulk": newHoistFixture(newBulkFixture(20000)), "random": newHoistFixture(newRandomShardFixture(8, 20000, 0)),
 	} {
 		for _, shards := range []int{2, 8, 13, 16} {
 			want := runHoistWrite(t, f, hoistWriteOpts{shards: shards})
@@ -136,9 +194,12 @@ func TestShortPrepMatches(t *testing.T) {
 				if got.usedHoist != o.fromHoist {
 					t.Fatalf("%s/%d %+v: used the hoist: %v", name, shards, o, got.usedHoist)
 				}
+				if o.fromHoist && (got.others[0] < 2 || got.others[1] < 3 || got.taken < detachMinPending) {
+					t.Fatalf("%s/%d: %d taken, left over and pending: %d of zero, %d others", name, shards, got.taken, got.others[0], got.others[1])
+				}
 				if !sameHoistWrite(want, got) {
-					t.Fatalf("%s/%d mark %v hoist %v: the write differs: packs %d/%d accounts %d/%d replayed %d/%d", name, shards,
-						o.markLive, o.fromHoist, len(want.Acct), len(got.Acct), want.Accts, got.Accts, want.LogAccts, got.LogAccts)
+					t.Fatalf("%s/%d mark %v hoist %v: the write differs: packs %d/%d accounts %d/%d refused %d/%d", name, shards,
+						o.markLive, o.fromHoist, len(want.Acct), len(got.Acct), want.Accts, got.Accts, want.SlowAccts, got.SlowAccts)
 				}
 			}
 		}
@@ -157,9 +218,20 @@ func firstHoist(t *testing.T, h *detachHoist, what string, ok func(i int) bool) 
 	return 0
 }
 
+// forgetOther takes a out of what the hoist left over.
+func forgetOther(t *testing.T, s *IntraBlockState, a types.Address) {
+	t.Helper()
+	o := &s.hoistOld.old
+	i := slices.Index(o.others, a)
+	if i < 0 || s.balanceInc[a].transferred {
+		t.Fatalf("%x isn't a pending credit that the hoist left over", a)
+	}
+	o.others = slices.Delete(o.others, i, i+1)
+}
+
 // TestShortPrepControls: each fault put in on purpose changes the write.
 func TestShortPrepControls(t *testing.T) {
-	f := newBulkFixture(20000)
+	f := newHoistFixture(newBulkFixture(20000))
 	want := runHoistWrite(t, f, hoistWriteOpts{shards: 8})
 	taken := func(h *detachHoist, i int) bool { return h.old.taken[i] != nil && !h.old.taken[i].transferred }
 	for name, o := range map[string]hoistWriteOpts{
@@ -170,29 +242,22 @@ func TestShortPrepControls(t *testing.T) {
 				h.old.add(i, a, &h.base[i], h.has[i])
 			}
 		}},
-		"a credit left out": {atPrep: func(s *IntraBlockState) {
+		"a credit left out": {atPrep: func(t *testing.T, s *IntraBlockState) {
 			h := s.hoistOld
 			h.old.taken[firstHoist(t, h, "taken", func(i int) bool { return taken(h, i) })] = nil
 		}},
-		"a zero credit written": {atPrep: func(s *IntraBlockState) {
+		"a credit that changes nothing written": {atPrep: func(t *testing.T, s *IntraBlockState) {
 			h := s.hoistOld
-			i := firstHoist(t, h, "zero", func(i int) bool {
-				bi := s.balanceInc[h.addrs[i]]
-				return h.has[i] && h.old.taken[i] == nil && bi != nil && !bi.transferred && bi.increase.IsZero()
-			})
-			h.old.taken[i] = s.balanceInc[h.addrs[i]]
-		}},
-		"a late credit forgotten": {atPrep: func(s *IntraBlockState) {
-			o := &s.hoistOld.old
-			for i, a := range o.others {
-				if bi := s.balanceInc[a]; !bi.transferred && !bi.increase.IsZero() {
-					o.others = append(o.others[:i:i], o.others[i+1:]...)
-					return
-				}
+			i := firstHoist(t, h, "full account", func(i int) bool { return h.addrs[i] == fullAccount })
+			if !h.has[i] || h.old.taken[i] != nil {
+				t.Fatal("the full account's credit was taken, or its account not found")
 			}
-			t.Fatal("no late credit in the fixture")
+			forgetOther(t, s, fullAccount)
+			h.old.taken[i] = s.balanceInc[fullAccount]
 		}},
-		"the old value of another account": {atPrep: func(s *IntraBlockState) {
+		"a late credit forgotten":                      {atPrep: func(t *testing.T, s *IntraBlockState) { forgetOther(t, s, lateHeld) }},
+		"a late credit of an absent account forgotten": {atPrep: func(t *testing.T, s *IntraBlockState) { forgetOther(t, s, lateAbsent) }},
+		"another old value": {atPrep: func(t *testing.T, s *IntraBlockState) {
 			h := s.hoistOld
 			i := firstHoist(t, h, "nonce", func(i int) bool { return taken(h, i) && h.base[i].Nonce > 0 })
 			e := h.old.entry(i)
@@ -215,7 +280,7 @@ func TestShortPrepControls(t *testing.T) {
 // TestShortPrepMarkControl: a live account that is missing in the dirty set loses
 // its row, and markLiveFoldPending puts exactly the live marked credits in.
 func TestShortPrepMarkControl(t *testing.T) {
-	f := newBulkFixture(20000)
+	f := newHoistFixture(newBulkFixture(20000))
 	want := runHoistWrite(t, f, hoistWriteOpts{shards: 8, markLive: true})
 	drop := func(s *IntraBlockState) (types.Address, bool) {
 		for i, bi := range s.foldBIs {
@@ -227,7 +292,7 @@ func TestShortPrepMarkControl(t *testing.T) {
 		return types.Address{}, false
 	}
 	seen := false
-	remark := hoistWriteOpts{shards: 8, markLive: true, atPrep: func(s *IntraBlockState) {
+	remark := hoistWriteOpts{shards: 8, markLive: true, atPrep: func(_ *testing.T, s *IntraBlockState) {
 		a, ok := drop(s)
 		if seen = ok; !ok {
 			return
@@ -239,7 +304,7 @@ func TestShortPrepMarkControl(t *testing.T) {
 		t.Fatalf("live marked credit found %v; it wasn't put back into the dirty set", seen)
 	}
 	unmark := remark
-	unmark.atPrep = func(s *IntraBlockState) {
+	unmark.atPrep = func(_ *testing.T, s *IntraBlockState) {
 		a, _ := drop(s)
 		delete(s.stateObjectsDirty, a)
 		delete(s.journal.dirties, a)
@@ -252,8 +317,8 @@ func TestShortPrepMarkControl(t *testing.T) {
 
 // TestShortPrepOldWay: a credit the root hasn't seen sends the block the old way.
 func TestShortPrepOldWay(t *testing.T) {
-	f := newBulkFixture(20000)
-	late := func(s *IntraBlockState) {
+	f := newHoistFixture(newBulkFixture(20000))
+	late := func(_ *testing.T, s *IntraBlockState) {
 		bi := &BalanceIncrease{count: 1}
 		bi.increase.SetUint64(9)
 		s.balanceInc[untrackedCredit] = bi
@@ -275,7 +340,9 @@ func BenchmarkShortPrep(b *testing.B) {
 }
 
 // benchmarkShortPrep: a line G block, 8,000 senders and 278,000 credited accounts
-// that a cache holds. The state is built and its root taken outside the timer.
+// that a cache holds, and the removal of the system address. The state is built
+// and its root taken outside the timer; hoist-ms is the hoist's own time there,
+// into which the switch moves the encoding of the old values.
 func benchmarkShortPrep(b *testing.B, o hoistWriteOpts) {
 	const senders, credits = 8000, 278000
 	known := bulkKnown{}
@@ -312,6 +379,7 @@ func benchmarkShortPrep(b *testing.B, o hoistWriteOpts) {
 	defer modules.SetPlainAccountWriteSkipped(skipped)
 	rules := &params.Rules{IsSpuriousDragon: true}
 	var ph PrepPhases
+	var hoist time.Duration
 	for range b.N {
 		b.StopTimer()
 		pf := NewAccountPrefetch(noStore{})
@@ -324,6 +392,8 @@ func benchmarkShortPrep(b *testing.B, o hoistWriteOpts) {
 		s.ApplyAccountsSharded(entries, 16)
 		s.SetFoldNoJournal(false)
 		s.ArmDetachHoist()
+		s.AddBalance(SystemAddress, new(uint256.Int))
+		s.GetBalance(SystemAddress)
 		if err := s.FinalizeTx(rules, NewNoopWriter()); err != nil {
 			b.Fatal(err)
 		}
@@ -332,25 +402,30 @@ func benchmarkShortPrep(b *testing.B, o hoistWriteOpts) {
 		if !s.LastRootPrepPhases().Hoisted {
 			b.Fatal("the root didn't use the hoist")
 		}
+		hoist += s.LastRootPrepPhases().HoistRun
+		runtime.GC() // not in the timed part
 		b.StartTimer()
 		p, err := PrepareStateWriteShards(s, rules, hoistTestBlock, 8)
 		if err != nil {
 			b.Fatal(err)
 		}
-		if !p.fast || p.nAccts != senders+credits {
-			b.Fatalf("fast %v, %d accounts", p.fast, p.nAccts)
-		}
 		q := p.Phases()
+		if !p.fast || p.nAccts != senders+credits || q.Taken != map[bool]int{true: credits}[o.fromHoist] {
+			b.Fatalf("fast %v, %d accounts, %d taken from the hoist", p.fast, p.nAccts, q.Taken)
+		}
 		ph.Load += q.Load
 		ph.Mark += q.Mark
 		ph.Commit += q.Commit
 		ph.Encode += q.Encode
+		ph.Tail += q.Tail
 	}
 	ms := func(d time.Duration) float64 { return d.Seconds() * 1e3 / float64(b.N) }
 	b.ReportMetric(ms(ph.Load), "load-ms")
 	b.ReportMetric(ms(ph.Mark), "mark-ms")
 	b.ReportMetric(ms(ph.Commit), "commit-ms")
 	b.ReportMetric(ms(ph.Encode), "encode-ms")
+	b.ReportMetric(ms(ph.Tail), "tail-ms")
+	b.ReportMetric(ms(hoist), "hoist-ms")
 }
 
 // noStore is a store without accounts: the benchmark's are all in the cache.

@@ -49,7 +49,8 @@ func SetPrepFromHoistForTest(on bool) func() {
 var prepHoistUsed, prepHoistOld atomic.Uint64
 
 // PrepFromHoistStats returns how many prepared writes used the hoist's entries,
-// and how many with the switch on took the old way (since start).
+// and how many with the switch on took the old way, blocks without a hoist
+// included (since start).
 func PrepFromHoistStats() (used, old uint64) { return prepHoistUsed.Load(), prepHoistOld.Load() }
 
 // hoistOldValues are the pack entries of the hoist's credits.
@@ -114,11 +115,11 @@ func (o *hoistOldValues) entry(i int) []byte {
 func prepareFromHoist(ibs *IntraBlockState, rules *params.Rules, number uint64, shards int) (p *PreparedStateWrite, ok bool, err error) {
 	h := ibs.hoistOld
 	ibs.hoistOld = nil
-	if !prepFromHoist || h == nil {
+	if !prepFromHoist {
 		return nil, false, nil
 	}
 	t0 := time.Now()
-	if !ibs.hoistOldUsable(h, number) {
+	if h == nil || !ibs.hoistOldUsable(h, number) {
 		prepHoistOld.Add(1)
 		return nil, false, nil
 	}
@@ -158,6 +159,7 @@ func prepareFromHoist(ibs *IntraBlockState, rules *params.Rules, number uint64, 
 			sh.stor, sh.err = pw.csw.encodeStorageChanges()
 			sh.nAccts, sh.nSlots = pw.csw.ChangedCounts()
 			sh.nAccts += credited
+			sh.taken = credited
 		}(k)
 	}
 	wg.Wait()
@@ -193,7 +195,9 @@ func prepareFromHoist(ibs *IntraBlockState, rules *params.Rules, number uint64, 
 		p.stor = append(p.stor, parts[k].stor...)
 		p.nAccts += parts[k].nAccts
 		p.nSlots += parts[k].nSlots
+		ph.Taken += parts[k].taken
 	}
+	ph.Pending += ph.Taken
 	ph.Merge = time.Since(tMerge)
 	p.phases = ph
 	prepHoistUsed.Add(1)
@@ -301,7 +305,8 @@ func (h *detachHoist) mergePacks(number uint64, k, shards int, live []changeset.
 			return nil, 0, err
 		}
 	}
-	return rows, credited, pk.Flush()
+	err = pk.Flush() // adds to rows
+	return rows, credited, err
 }
 
 // appendCalls appends the credits' account writes, as the shards' logs would hold

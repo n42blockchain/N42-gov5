@@ -1222,7 +1222,7 @@ func (bc *BlockChain) writeBlockWithStateOpt(blk block.IBlock, receipts []*block
 			if ph := prepared.Phases(); ph.Commit > 0 {
 				fields = append(fields, "prepLoad", ph.Load, "prepMark", ph.Mark,
 					"prepCommit", ph.Commit, "prepReset", ph.Reset, "prepEncode", ph.Encode,
-					"prepMerge", ph.Merge, "prepTail", ph.Tail, "prepPending", ph.Pending, "prepLoaded", ph.Loaded)
+					"prepMerge", ph.Merge, "prepTail", ph.Tail, "prepPending", ph.Pending, "prepLoaded", ph.Loaded, "prepTaken", ph.Taken)
 			}
 		}
 		if future.matches(blk.Hash(), receipts) {

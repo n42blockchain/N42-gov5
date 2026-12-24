@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/common/u256"
+	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/changeset"
 )
 
@@ -128,7 +129,8 @@ func (s *IntraBlockState) ArmDetachHoist() {
 	h.pfGen = pf.gen
 	h.done = make(chan struct{})
 	h.armAt = time.Now()
-	h.keep = prepFromHoist && changeset.Packed()
+	h.keep = prepFromHoist && changeset.Packed() && modules.PlainAccountWriteSkipped() &&
+		(HistoryIndexDisabled() || HistoryIndexDeferred())
 	addrs := append([]types.Address(nil), s.foldCredits...)
 	go h.run(addrs, pf.accts, pf.known)
 }
@@ -237,7 +239,7 @@ func dedupeSortedAddresses(addrs []types.Address) []types.Address {
 // return them, and true; false when the caller must take the serial path.
 func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []types.Address, bool) {
 	h := s.hoist
-	s.hoist, s.hoistOld = nil, nil
+	s.hoist = nil
 	if h == nil || !h.armed {
 		return pendingCredits{}, nil, false
 	}

@@ -360,12 +360,13 @@ func (p *PreparedStateWrite) WriteState(tx kv.RwTx, w StateWriter) error {
 		return p.rows.replay(tx)
 	}
 	if p.log == nil && p.shardLogs != nil {
-		p.log = mergeShardLogs(p.shardLogs)
+		l := mergeShardLogs(p.shardLogs)
 		if p.hoisted != nil {
-			if err := p.hoisted.appendCalls(p.log); err != nil {
+			if err := p.hoisted.appendCalls(l); err != nil {
 				return err
 			}
 		}
+		p.log = l
 	}
 	return p.log.Replay(w)
 }

@@ -1952,6 +1952,7 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 
 	rp := &s.rootPrep
 	*rp = RootPrepPhases{Enter: time.Now()}
+	s.hoistOld = nil // an earlier root's
 	var pending []types.Address
 	var detached pendingCredits
 	var tStep time.Time

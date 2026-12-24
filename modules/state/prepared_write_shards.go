@@ -220,8 +220,9 @@ func (sdb *IntraBlockState) commitBlockShardsLoaded(chainRules *params.Rules, sh
 // block a few of ~278k, whose map inserts took ~42 ms on one goroutine.
 var prepMarkLive = os.Getenv("N42_PREP_MARK_LIVE") == "1"
 
-// PrepMarkLiveOn reports N42_PREP_MARK_LIVE.
-func PrepMarkLiveOn() bool { return prepMarkLive }
+// PrepMarkLiveOn reports whether the marking is in effect: by
+// N42_PREP_MARK_LIVE, or by N42_PREP_FROM_HOIST, which brings it along.
+func PrepMarkLiveOn() bool { return prepMarkLive || prepFromHoist }
 
 // SetPrepMarkLiveForTest switches N42_PREP_MARK_LIVE and returns the restore.
 func SetPrepMarkLiveForTest(on bool) func() {
@@ -300,6 +301,8 @@ type PrepPhases struct {
 	// addresses' check (the merged log, or only the addresses).
 	Tail            time.Duration
 	Pending, Loaded int
+	// Taken of Pending came from the hoist's entries (N42_PREP_FROM_HOIST).
+	Taken int
 }
 
 // appendLog appends o's calls after l's.
@@ -326,6 +329,7 @@ func (l *StateWriteLog) appendLog(o *StateWriteLog) {
 
 // preparedShard is one shard's part of a prepared write.
 type preparedShard struct {
+	taken          int // credits written from the hoist's entries
 	rows           stateRows
 	acct, stor     []ChangeSetRow
 	nAccts, nSlots int
