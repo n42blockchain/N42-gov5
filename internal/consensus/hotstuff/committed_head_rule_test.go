@@ -436,12 +436,9 @@ func TestCommittedHeadWaitBudget(t *testing.T) {
 	t.Cleanup(func() { chRetryInterval, chRetryMaxAttempts = prevInterval, prevAttempts })
 	gap := chHash('g', 1) // the missing link between B9 and the proposal
 
-	run := func(t *testing.T, expire bool) int {
-		if expire {
-			chRetryInterval, chRetryMaxAttempts = time.Millisecond, 3
-		} else {
-			chRetryInterval, chRetryMaxAttempts = time.Hour, 3
-		}
+	// start brings an engine to the wait, with the given time between two checks.
+	start := func(t *testing.T, interval time.Duration, attempts int) *am48Node {
+		chRetryInterval, chRetryMaxAttempts = interval, attempts
 		n, err := zzStart(t, setup, "legacy", memdbFor(t), int64(v-2))
 		if err != nil {
 			t.Fatalf("start refused: %v", err)
@@ -451,20 +448,27 @@ func TestCommittedHeadWaitBudget(t *testing.T) {
 		chain.commit(lgB9)
 		n.e.SetCommittedChain(chain)
 		qc := am48QC(t, setup, "legacy", v-1, gap)
-		expired := metricCommittedHeadExpired.Get()
 		// lgBx on gap; gap's parent (B9) is not known yet: wait.
 		if votes := chVotesForChild(t, setup, n, "legacy", v, lgBx, gap, qc); votes != 0 {
 			t.Fatalf("voted %d times on an unresolved ancestry", votes)
 		}
-		if expire {
-			deadline := time.Now().Add(5 * time.Second)
-			for metricCommittedHeadExpired.Get() == expired {
-				if time.Now().After(deadline) {
-					t.Fatal("wait budget never ended")
-				}
-				time.Sleep(5 * time.Millisecond)
+		return n
+	}
+	// ended waits until the budget of this engine ended: the metric counts those of all.
+	ended := func(t *testing.T, n *am48Node) {
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			n.e.mu.Lock()
+			done := n.e.ch.abstainView == v
+			n.e.mu.Unlock()
+			if done {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("wait budget never ended")
 			}
 		}
+	}
+	resolve := func(t *testing.T, n *am48Node) int {
 		// The ancestry resolves: gap is a child of B9.
 		if err := n.e.ProcessEvent(ConsensusEvent{Type: EventBlockHeaderKnown, Hash: gap, ParentHash: lgB9}); err != nil {
 			t.Fatal(err)
@@ -472,13 +476,27 @@ func TestCommittedHeadWaitBudget(t *testing.T) {
 		return am48Outs(n.ch, v).vote
 	}
 	t.Run("resolved in time", func(t *testing.T) {
-		if votes := run(t, false); votes != 1 {
+		if votes := resolve(t, start(t, time.Hour, 3)); votes != 1 {
 			t.Fatalf("resolved ancestry cast %d votes, want 1", votes)
 		}
 	})
 	t.Run("budget ended", func(t *testing.T) {
-		if votes := run(t, true); votes != 0 {
+		n := start(t, time.Millisecond, 3)
+		ended(t, n)
+		if votes := resolve(t, n); votes != 0 {
 			t.Fatalf("a wait whose budget ended was cast later: %d votes", votes)
+		}
+	})
+	t.Run("budget of another engine ended", func(t *testing.T) {
+		other := start(t, 30*time.Millisecond, 1)
+		count := metricCommittedHeadExpired.Get()
+		n := start(t, time.Hour, 1)
+		ended(t, other)
+		if metricCommittedHeadExpired.Get() == count {
+			t.Fatal("the other engine's budget is not counted")
+		}
+		if votes := resolve(t, n); votes != 1 {
+			t.Fatalf("%d votes, want 1: only the other engine's budget ended", votes)
 		}
 	})
 }
