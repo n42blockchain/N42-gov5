@@ -1222,7 +1222,7 @@ func (s *Service) handleOutput(output EngineOutput, tDeq time.Time) {
 			sp.PrepareSpeculativeBlock(output.Hash)
 		}
 	case OutputBlockCommitted:
-		if s.commitWaits(output.Hash, output.View) {
+		if s.commitPlace(output.Hash) != nil {
 			break
 		}
 		log.Info("hotstuff: block committed", "view", output.View, "hash", output.Hash)
@@ -3289,7 +3289,7 @@ func (s *Service) maybeCommitFromHeaderQC(extra []byte) {
 		return
 	}
 	ce.noteHeaderCommit(qc)
-	if s.commitWaits(qc.BlockHash, qc.View) {
+	if s.commitPlace(qc.BlockHash) != nil {
 		return
 	}
 	s.keepPendingCommit(qc.BlockHash, qc.View)

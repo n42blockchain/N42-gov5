@@ -118,7 +118,8 @@ type ConsensusState struct {
 	// UndecidedCommit is a verified CommitQC above LastCommittedQC whose block
 	// is not known to be on this node's chain (undecided_commit.go). EntryQC
 	// holds it too until a higher QC takes that slot. A record whose
-	// LastCommittedQC reaches its view drops it. Optional trailing slot after
+	// LastCommittedQC reaches its view drops it, unless the vote rule still holds
+	// it (undecidedSlot). Optional trailing slot after
 	// the restore marks, u32-length-prefixed. Older decoders ignore it.
 	UndecidedCommit *QuorumCertificate
 
@@ -481,14 +482,14 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if prev.VoteFloor > merged.VoteFloor {
 		merged.VoteFloor = prev.VoteFloor
 	}
-	open := func(rec *ConsensusState) bool {
+	abstains := func(rec *ConsensusState) bool {
 		// The rule of a chain without tenures enters no view later than the real
 		// one, so a floor set under the real rule always passes. The view that a
 		// TC leads to at a longer tenure is rec.View already.
 		return rec.VoteFloorPending && (merged.VoteFloor == 0 ||
 			merged.VoteFloor < max(rec.View, rec.LeastVoteFloor, JournalEnter(rec, EnterRule{})))
 	}
-	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || open(state) || open(prev)
+	merged.VoteFloorPending = state.VoteFloorPending && prev.VoteFloorPending || abstains(state) || abstains(prev)
 	if state.endsAbstention {
 		merged.VoteFloorPending = false
 	}
@@ -519,9 +520,6 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if err := mergeLockedQC(&merged.LockedQC, &merged.LastCommittedQC, state, prev, check); err != nil {
 		return nil, err
 	}
-	if prev.UndecidedCommit != nil && (merged.UndecidedCommit == nil || prev.UndecidedCommit.View > merged.UndecidedCommit.View) {
-		merged.UndecidedCommit = prev.UndecidedCommit
-	}
 	// AM50: a mark survives the merge whenever it names the QC the merged
 	// record keeps, from either side. A stale write therefore never drops
 	// the mark of the lock it keeps (the safe direction: at worst a verified
@@ -531,11 +529,19 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	merged.UnverifiedCommitView, merged.UnverifiedCommitHash = mergeRestoreMark(&merged.LastCommittedQC,
 		state.UnverifiedCommitView, state.UnverifiedCommitHash, prev.UnverifiedCommitView, prev.UnverifiedCommitHash)
 	merged.FailedCommitView, merged.FailedCommitHash = mergeFailedCommitMark(&merged.LastCommittedQC, state, prev)
-	// Decided, or passed by a decided one. A committed QC that failed its
-	// check decides nothing.
-	if merged.UndecidedCommit != nil && merged.FailedCommitView == 0 &&
-		merged.UndecidedCommit.View <= merged.LastCommittedQC.View {
+	// One stays until it is decided, or passed by a decided one. A committed QC that failed
+	// its check decides nothing, and between two stores (check) nothing says that one of an
+	// earlier view has a place. The engine names such a one beside its later commit as long
+	// as it has none (undecidedSlot).
+	passed := func(u *QuorumCertificate) bool {
+		return u.View <= merged.LastCommittedQC.View && merged.FailedCommitView == 0 && check == nil
+	}
+	if u := merged.UndecidedCommit; u != nil && u.View > state.LastCommittedQC.View && passed(u) {
 		merged.UndecidedCommit = nil
+	}
+	// An older state that is written late has not decided it: its own last commit counts.
+	if u := prev.UndecidedCommit; u != nil && !(passed(u) && u.View <= state.LastCommittedQC.View) && (merged.UndecidedCommit == nil || u.View > merged.UndecidedCommit.View) {
+		merged.UndecidedCommit = u
 	}
 	return &merged, nil
 }

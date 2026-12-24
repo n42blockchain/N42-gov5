@@ -9,9 +9,10 @@
 //
 // Where its place is not known yet, the certificate is adopted and its block is fetched,
 // and the question is asked again before the marker moves (commitPlace) and whenever a
-// header comes. The marker also waits while the links from the block down to the marker do
-// not meet a commit of an earlier view whose own header is missing. That header is asked
-// for; with it the commit is carried out, or the two chains are found.
+// header comes. A commit that stands on the marker does not wait for another one whose
+// place is not known: that one is kept and asked for, and compared once it has a place. If
+// it is on another chain then, the halt says what was carried out here; the marker is not
+// taken back.
 //
 // A certificate can have been adopted before its chain was found to be another one. Then
 // the last commit goes back to the highest one on the own chain and, after the halt file,
@@ -33,10 +34,7 @@ import (
 	"github.com/n42blockchain/N42/log"
 )
 
-var (
-	errCommitOtherChain = errors.New("hotstuff: the commit is on another chain than one known here")
-	errCommitWaits      = errors.New("hotstuff: a commit of an earlier view is not placed yet")
-)
+var errCommitOtherChain = errors.New("hotstuff: the commit is on another chain than one known here")
 
 // takesCommit gives a verified CommitQC to the vote rule and reports whether it may be
 // adopted. Caller must hold e.mu.
@@ -64,70 +62,9 @@ func (e *ConsensusEngine) isCommitQC(qc *QuorumCertificate) bool {
 	return !e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) && e.verifyCommitQCWithSet(qc, vs) == nil
 }
 
-// earlierCommitNotMet reports whether the known links lead from h, committed in view, down
-// to the marker without meeting a commit of an earlier view that is not placed. Caller must
-// hold e.mu.
-func (e *ConsensusEngine) earlierCommitNotMet(h types.Hash, view ViewNumber) bool {
-	if !e.profile1() || e.ch.chain == nil || e.ch.aboveMarker == (types.Hash{}) || len(e.ch.waiting.list) == 0 && e.ch.aboveMarker == h {
-		return false
-	}
-	num, marker, present, err := e.readMarker()
-	if err != nil || !present || h == marker {
-		return false
-	}
-	w := e.metWalkFor(h, marker, view)
-	if len(w.rest) > 0 && !w.reached {
-		w.rest, w.at, w.reached = e.followOn(w.at, w.rest, num)
-	}
-	if len(w.rest) == 0 || !w.reached {
-		return false
-	}
-	above := e.standOn(h, w.rest, num)
-	w.rest = slices.DeleteFunc(w.rest, func(c waitingCommit) bool {
-		return above[c.hash] || e.foundBeside(c.hash) && e.onOtherChain(c.hash)
-	})
-	return len(w.rest) > 0
-}
-
-// metWalk is a walk already made: known links lead from h, committed in view, down to at
-// without meeting the commits of rest. It holds for the marker and the commits of its time.
-type metWalk struct {
-	h, marker, top types.Hash
-	view, topView  ViewNumber
-	base           ViewNumber // of the marker
-	changes        uint64
-	at             types.Hash
-	rest           []waitingCommit
-	reached        bool
-}
-
-// maxMetWalks bounds the walks kept: the last commit, the lock and a retried commit or two.
-const maxMetWalks = 4
-
-// metWalkFor is the walk kept for h, or a new one. Caller must hold e.mu.
-func (e *ConsensusEngine) metWalkFor(h, marker types.Hash, view ViewNumber) *metWalk {
-	c := &e.ch
-	k := metWalk{h: h, marker: marker, view: view, top: c.aboveMarker, topView: c.aboveView, base: e.markerView(marker), changes: c.waiting.changes}
-	c.met = slices.DeleteFunc(c.met, func(w metWalk) bool {
-		return w.marker != marker || w.top != k.top || w.topView != k.topView || w.base != k.base || w.changes != k.changes
-	})
-	for i := range c.met {
-		if w := &c.met[i]; w.h == h && w.view == view {
-			return w
-		}
-	}
-	k.at = h
-	k.rest = slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool { return c.view >= view })
-	if len(c.met) >= maxMetWalks {
-		c.met = slices.Delete(c.met, 0, 1)
-	}
-	c.met = append(c.met, k)
-	return &c.met[len(c.met)-1]
-}
-
-// commitPlace says whether the commit of h in view may be carried out here: nil, or one of the two
-// errors above.
-func (e *ConsensusEngine) commitPlace(h types.Hash, view ViewNumber) error {
+// commitPlace compares the commit of h with the known ones before it is carried out here:
+// nil, or errCommitOtherChain.
+func (e *ConsensusEngine) commitPlace(h types.Hash) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.profile1() || e.ch.chain == nil {
@@ -135,27 +72,42 @@ func (e *ConsensusEngine) commitPlace(h types.Hash, view ViewNumber) error {
 	}
 	e.committedHead() // the headers that came since
 	e.proveFork()
-	switch {
-	case e.foundBeside(h):
+	if e.foundBeside(h) {
 		return errCommitOtherChain
-	case e.earlierCommitNotMet(h, view):
-		return errCommitWaits
+	}
+	num, marker, present, err := e.readMarker()
+	if err != nil || !present || h == marker {
+		return nil
+	}
+	if other := e.notOnOneChain(h, marker, num, e.openCommits(h, marker)); len(other) > 0 && e.standsOn(h, marker) {
+		n, _, _ := e.headerOrLink(other[0].hash)
+		e.noteForkedCommit(other[0].hash, n, h, h)
+		return errCommitOtherChain
 	}
 	return nil
 }
 
 // undecidedSlot is the certificate for the record's slot of an undecided commit, nil for
-// none: the last commit, but an earlier one stays until it is placed or the last commit is
-// shown to stand on it. Caller must hold e.mu.
+// none: the last commit, but an earlier one stays while the vote rule holds it, also when a
+// later commit was carried out. The rule lets go of it once a later one is shown to stand
+// on it. Caller must hold e.mu.
 func (e *ConsensusEngine) undecidedSlot() *QuorumCertificate {
 	last, slot := e.roundState.LastCommittedQC(), &e.ch.slot
+	if slot.View != 0 && slot.View < last.View && e.heldCommit(slot.BlockHash) {
+		return slot
+	}
 	if !e.commitUndecided(last) {
 		return nil
 	}
-	if slot.View == 0 || slot.View >= last.View || !e.commitUndecided(slot) || e.standsOn(last.BlockHash, slot.BlockHash) {
-		*slot = last.Clone()
-	}
+	*slot = last.Clone()
 	return slot
+}
+
+// heldCommit reports whether the vote rule holds h as a commit without a place on the own
+// chain. Caller must hold e.mu.
+func (e *ConsensusEngine) heldCommit(h types.Hash) bool {
+	_, waits := e.ch.waiting.index[h]
+	return e.profile1() && e.ch.chain != nil && (waits || h == e.ch.aboveMarker)
 }
 
 // standsOn reports whether the known links lead from h down to low above the marker. Caller
@@ -165,8 +117,7 @@ func (e *ConsensusEngine) standsOn(h, low types.Hash) bool {
 		return h == low
 	}
 	num, _, _, err := e.readMarker()
-	rest, _ := e.followDown(h, []waitingCommit{{hash: low}}, num)
-	return err == nil && len(rest) == 0
+	return err == nil && len(e.followDown(h, []waitingCommit{{hash: low}}, num)) == 0
 }
 
 // onOtherChain reports whether the headers show h beside the marker or beside the commit

@@ -74,11 +74,10 @@ func (e *ConsensusEngine) commitUndecided(qc *QuorumCertificate) bool {
 
 // commitUnplaced reports whether nothing here proves that qc's block is on
 // this node's chain. An early executed notice is no proof: its write may
-// still fail, and one is none while an earlier commit is not met below it
-// (other_chain.go). Caller must hold e.mu.
+// still fail. Caller must hold e.mu.
 func (e *ConsensusEngine) commitUnplaced(qc *QuorumCertificate) bool {
 	h := qc.BlockHash
-	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h] || e.earlierCommitNotMet(h, qc.View))
+	return e.profile1() && qc.View > 0 && e.ownCommitted != h && (!e.importedBlocks[h] || e.notDurable[h])
 }
 
 // verifiedCommitQC reports whether qc is a CommitQC of the set of its view.
@@ -105,6 +104,11 @@ func (e *ConsensusEngine) restoreUndecidedCommit(recorded *QuorumCertificate) (d
 	if recorded != nil && !e.verifiedCommitQC(recorded) {
 		log.Warn("hotstuff: journalled undecided commit dropped, it does not verify", "view", recorded.View)
 		recorded, dropped = nil, true
+	}
+	if recorded != nil && e.ch.chain != nil && recorded.View <= e.roundState.LastCommittedQC().View {
+		// A later commit was carried out before this one had a place: it is only compared.
+		e.ch.slot = recorded.Clone()
+		e.noteCommitted(recorded)
 	}
 	candidates := []*QuorumCertificate{recorded, e.entryQC}
 	if tc := e.roundState.HighestTC(); tc != nil {

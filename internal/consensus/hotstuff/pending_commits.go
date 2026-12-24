@@ -222,7 +222,7 @@ func (s *Service) tryPendingCommit(hash types.Hash, applied uint64, bounded bool
 	p.trying++
 	s.pendingMu.Unlock()
 
-	if place := s.commitPlace(hash, view); place != nil {
+	if place := s.commitPlace(hash); place != nil {
 		s.pendingCommitTried(hash, place)
 		return
 	}
@@ -236,26 +236,12 @@ func (s *Service) tryPendingCommit(hash types.Hash, applied uint64, bounded bool
 	s.recheckCommittedHeadWaits()
 }
 
-func (s *Service) commitPlace(hash types.Hash, view ViewNumber) error {
+// commitPlace reports whether the commit of hash is to be carried out here, nil if so.
+func (s *Service) commitPlace(hash types.Hash) error {
 	if ce := s.consensusEngine(); ce != nil {
-		return ce.commitPlace(hash, view)
+		return ce.commitPlace(hash)
 	}
 	return nil
-}
-
-// commitWaits reports whether the commit of hash is not carried out now. One that waits
-// for the place of an earlier one is kept and tried again.
-func (s *Service) commitWaits(hash types.Hash, view ViewNumber) bool {
-	err := s.commitPlace(hash, view)
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, errCommitWaits) {
-		s.keepPendingCommit(hash, view)
-		s.pendingCommitTried(hash, err)
-		log.Info("hotstuff: a commit waits, an earlier one whose header is missing is not met on its chain", "view", view, "block", hash)
-	}
-	return true
 }
 
 // learnPendingParents reads the headers that came since the commits were kept.

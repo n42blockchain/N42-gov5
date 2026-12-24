@@ -595,7 +595,14 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		// An undecided committed QC is kept out of LastCommittedQC, but the
 		// view it entered still needs its certificate in the record.
 		if qc := e.undecidedSlot(); qc != nil {
+			// The slot can have an earlier one. The votes wait for the last, so that one is
+			// always in the record: as the entry, or in the slot if the entry is higher.
 			c := qc.Clone()
+			if last := e.roundState.LastCommittedQC(); e.commitUndecided(last) {
+				if qc = last; state.EntryQC != nil && state.EntryQC.View > last.View {
+					c = last.Clone()
+				}
+			}
 			state.UndecidedCommit = &c
 			if state.EntryQC == nil || qc.View > state.EntryQC.View {
 				entry := qc.Clone()
@@ -648,7 +655,7 @@ func (e *ConsensusEngine) persistableLock() QuorumCertificate {
 	// written with it. An undecided one does not (undecided_commit.go).
 	committed := e.persistableCommitted()
 	e.raisePersistedLock(&committed)
-	if h := lock.BlockHash; lock.View == 0 || (e.importedBlocks[h] && !e.notDurable[h] && !e.earlierCommitNotMet(h, lock.View)) {
+	if h := lock.BlockHash; lock.View == 0 || (e.importedBlocks[h] && !e.notDurable[h]) {
 		e.raisePersistedLock(lock)
 	}
 	return e.persistedLock.Clone()

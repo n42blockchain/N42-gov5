@@ -1,106 +1,59 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// The commits known here and not executed yet, and a block that another verified
-// certificate names, profile 1 only.
+// The commits known here, and a block that another verified certificate names, profile 1
+// only.
 //
 // Such a block is fetched to find its place. The vote rule gets its header first, whatever
-// its height: two chains are found by it, and the block is not imported. It is imported if
-// it is shown to stand on every commit that was known before it, or is an ancestor of one,
-// or if those are executed already. Until then the member asks again every few seconds: for
-// the header of the other commit, and for this block.
-//
-// Without that order nothing would be imported where two commits come before their blocks.
-// So a commit does not wait for one that became known after it with a later view.
+// its height: two chains are found by it, and the block is not imported. A commit whose
+// place is not known holds nothing: it may be on the same chain, and a member that catches
+// up has to go on. It is kept and its header is asked for, and the two are compared once it
+// has its place. A block that has no place itself is held while a commit has one and is not
+// executed: its import would execute the blocks up to it. Its missing headers are asked
+// for, so it gets its place.
 
 package hotstuff
 
 import (
-	"math"
 	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/log"
-	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-// headerViewReader is a CommittedChainReader that reads the view in a stored header.
-type headerViewReader interface {
-	HeaderView(hash types.Hash) (view ViewNumber, ok bool)
-}
-
-// HeaderView implements headerViewReader.
-func (c *DBCommittedChain) HeaderView(hash types.Hash) (view ViewNumber, ok bool) {
-	_ = c.db.View(c.ctx, func(tx kv.Tx) error {
-		n := rawdb.ReadHeaderNumber(tx, hash)
-		if n == nil {
-			return nil
-		}
-		if hdr := rawdb.ReadHeader(tx, hash, *n); hdr != nil {
-			v, _, _, err := decodeProfile1Extra(hdr.Extra)
-			view, ok = v, err == nil
-		}
-		return nil
-	})
-	return view, ok
-}
-
-// markerCert is the highest view a lock on the marker had.
-type markerCert struct {
-	marker types.Hash
-	view   ViewNumber
-}
-
-// markerView is a view not above the one the marker's block was committed in, 0 if
-// nothing tells. Caller must hold e.mu.
-func (e *ConsensusEngine) markerView(marker types.Hash) (view ViewNumber) {
-	if c, ok := e.ch.chain.(headerViewReader); ok {
-		view, _ = c.HeaderView(marker)
-	}
-	m := &e.ch.markerCert
-	if m.marker != marker {
-		*m = markerCert{marker: marker}
-	}
-	if lock := e.roundState.LockedQC(); lock.BlockHash == marker {
-		m.view = max(m.view, lock.View) // kept when the lock moves on
-	}
-	return max(view, m.view)
-}
-
-// openCommits are the commits the vote rule holds that are of a later view than the
-// marker's and not h. Caller must hold e.mu.
+// openCommits are the commits the vote rule holds, without h and the marker. Caller must
+// hold e.mu.
 func (e *ConsensusEngine) openCommits(h, marker types.Hash) (open []waitingCommit) {
-	base := e.markerView(marker)
-	add := func(c waitingCommit) {
-		if c.hash != (types.Hash{}) && c.hash != h && c.hash != marker && c.view > base {
+	for _, c := range append(slices.Clone(e.ch.waiting.list), waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveView}) {
+		if c.hash != (types.Hash{}) && c.hash != h && c.hash != marker {
 			open = append(open, c)
 		}
 	}
-	for _, c := range e.ch.waiting.list {
-		add(c)
-	}
-	add(waitingCommit{hash: e.ch.aboveMarker, view: e.ch.aboveView})
 	return open
 }
 
-// followDown follows the known links from h down to the marker, at most chMaxWalk of them,
-// and returns the commits of open that were not met. reached: the marker's height was
-// reached, so the rest is not on this chain. Caller must hold e.mu.
-func (e *ConsensusEngine) followDown(h types.Hash, open []waitingCommit, markerNum uint64) (rest []waitingCommit, reached bool) {
-	rest, _, reached = e.followOn(h, slices.Clone(open), markerNum)
-	return rest, reached
+// notOnOneChain returns the commits of open that are shown to stand on the marker, while h
+// is neither shown to stand on them nor to be below them. If h stands on the marker too,
+// these are two chains. Caller must hold e.mu.
+func (e *ConsensusEngine) notOnOneChain(h, marker types.Hash, markerNum uint64, open []waitingCommit) []waitingCommit {
+	if len(open) == 0 {
+		return nil
+	}
+	placed, above := e.standOn(marker, open, markerNum), e.standOn(h, open, markerNum)
+	open = slices.DeleteFunc(open, func(c waitingCommit) bool { return !placed[c.hash] || above[c.hash] })
+	return e.followDown(h, open, markerNum)
 }
 
-// followOn is followDown that changes open and also returns the place reached. Caller must
-// hold e.mu.
-func (e *ConsensusEngine) followOn(h types.Hash, open []waitingCommit, markerNum uint64) (rest []waitingCommit, at types.Hash, reached bool) {
-	for steps := 0; len(open) > 0 && steps <= chMaxWalk; steps++ {
-		open = slices.DeleteFunc(open, func(c waitingCommit) bool { return c.hash == h })
+// followDown follows the known links from h down to the marker, at most chMaxWalk of them,
+// and returns the commits of open that were not met. Caller must hold e.mu.
+func (e *ConsensusEngine) followDown(h types.Hash, open []waitingCommit, markerNum uint64) (rest []waitingCommit) {
+	rest = slices.Clone(open)
+	for steps := 0; len(rest) > 0 && steps <= chMaxWalk; steps++ {
+		rest = slices.DeleteFunc(rest, func(c waitingCommit) bool { return c.hash == h })
 		n, parent, ok := e.headerOrLink(h)
 		if ok && n <= markerNum {
-			return open, h, true
+			break
 		}
 		if !ok {
 			if parent, ok = e.headParent(h); !ok {
@@ -109,7 +62,7 @@ func (e *ConsensusEngine) followOn(h types.Hash, open []waitingCommit, markerNum
 		}
 		h = parent
 	}
-	return open, h, false
+	return rest
 }
 
 // standOn returns the commits of open whose known links lead to h above the marker. A block
@@ -191,45 +144,13 @@ func (e *ConsensusEngine) HoldCommittedBlock(hdr *block.Header) (hold, follow bo
 		return false, false
 	}
 	open := slices.DeleteFunc(e.openCommits(h, marker), func(c waitingCommit) bool { return e.executedHere(c.hash) })
-	// The first commit that needs the block, itself or one above it, does not wait for a
-	// commit that became known later with a later view.
-	first := ViewNumber(math.MaxUint64)
-	if at, view, late := e.heldCommit(h); at && !late {
-		first = view
-	}
-	above := e.standOn(h, open, num)
-	open = slices.DeleteFunc(open, func(c waitingCommit) bool {
-		if !above[c.hash] {
-			return false
-		}
-		if _, _, late := e.heldCommit(c.hash); !late {
-			first = min(first, c.view)
-		}
-		return true // h is its ancestor
-	})
-	open = slices.DeleteFunc(open, func(c waitingCommit) bool { return c.view > first })
-	rest, reached := e.followDown(hdr.ParentHash, open, num)
-	reached = reached || hdr.Number.Uint64() <= num+1 // the parent is at the marker's height
+	rest := e.notOnOneChain(h, marker, num, open)
 	if len(rest) == 0 {
 		return false, false
 	}
-	log.Info("hotstuff: a fetched block is not shown to stand on a commit known before it, it is not imported yet",
+	log.Info("hotstuff: a fetched block is not shown to be on the chain of a known commit, it is not imported yet",
 		"block", h, "number", hdr.Number, "commit", rest[0].hash, "commitView", rest[0].view)
-	return true, !reached
-}
-
-// heldCommit reports whether the vote rule holds h as a commit, its view, and whether a
-// commit of a later view was known before it. Caller must hold e.mu.
-func (e *ConsensusEngine) heldCommit(h types.Hash) (held bool, view ViewNumber, late bool) {
-	if h != (types.Hash{}) && h == e.ch.aboveMarker {
-		return true, e.ch.aboveView, false
-	}
-	for _, c := range e.ch.waiting.list {
-		if c.hash == h {
-			return true, c.view, c.late
-		}
-	}
-	return false, 0, false
+	return true, !e.standsOn(h, marker)
 }
 
 // onlyLinked reports whether of h, above the marker, nothing but the header is here, as a
