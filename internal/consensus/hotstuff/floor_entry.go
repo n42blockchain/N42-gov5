@@ -242,7 +242,7 @@ func (e *ConsensusEngine) EnterOperatorFloor() (from, to ViewNumber, err error) 
 	if e.voteJournal != nil && e.isMember() && e.journalledEntryView < target {
 		st := e.snapshotState()
 		st.View = target
-		if err := e.voteJournal.JournalVote(st); err != nil {
+		if err := e.writeRecord(st); err != nil {
 			e.voteFloor = prevFloor
 			e.roundState.SetConsecutiveTimeouts(prevC)
 			return from, from, fmt.Errorf("floor entry to view %d not journalled: %w", target, err)

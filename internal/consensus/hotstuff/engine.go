@@ -430,6 +430,7 @@ type ConsensusEngine struct {
 	// and restores the pre-journal behaviour.
 	voteJournal      VoteJournal
 	captureVoteEpoch bool
+	unwritten        unwrittenLock // of the own commit vote
 
 	// S19 (docs/QS_BLOCK_TIME_BUDGET.md 6co, write_latch.go): selfProposalHash
 	// is the block THIS node most recently proposed as leader, tracked so
@@ -823,7 +824,7 @@ func (e *ConsensusEngine) journalViewEntry(view ViewNumber) {
 	if !e.profile1() || e.voteJournal == nil || !e.isMember() || e.journalledEntryView >= view {
 		return
 	}
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	if err := e.writeRecord(e.snapshotState()); err != nil {
 		metricViewEntryJournalFailed.Inc()
 		e.entryJournalFailedView = view
 		log.Error("hotstuff: could not journal the entered view (AM38 item 9)", "view", view, "err", err)
@@ -853,7 +854,7 @@ func (e *ConsensusEngine) journalTimeout(view ViewNumber) error {
 	if e.voteJournal == nil || !e.isMember() || e.journalledTimeoutView >= view {
 		return nil
 	}
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	if err := e.writeRecord(e.snapshotState()); err != nil {
 		log.Error("hotstuff: NOT SENDING TIMEOUT — could not journal it first",
 			"view", view, "err", err)
 		return err
@@ -893,7 +894,7 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 	if contentionDiagEnabled {
 		tJournal = time.Now()
 	}
-	err := e.voteJournal.JournalVote(st)
+	err := e.writeRecord(st)
 	if contentionDiagEnabled {
 		e.viewTiming.Contention.journalPrepareVoteMs += time.Since(tJournal)
 		e.viewTiming.Contention.journalPrepareVoteOK = true
@@ -937,7 +938,7 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	if contentionDiagEnabled {
 		tJournal = time.Now()
 	}
-	err := e.voteJournal.JournalVote(st)
+	err := e.writeRecord(st)
 	if contentionDiagEnabled {
 		d := time.Since(tJournal)
 		e.viewTiming.Contention.journalCommitVoteMs += d
@@ -947,6 +948,7 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	if err != nil {
 		log.Error("hotstuff: ABSTAINING — could not journal commit vote before sending",
 			"view", view, "blockHash", hash, "err", err)
+		e.noteUnwrittenLock(&st.LockedQC, err)
 		return err
 	}
 	e.roundState.RecordCommitVoteHash(view, hash)

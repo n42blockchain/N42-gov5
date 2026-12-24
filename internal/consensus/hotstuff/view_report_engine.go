@@ -476,7 +476,7 @@ func (e *ConsensusEngine) setViewReportFloorLocked(n0, minFloor ViewNumber, send
 		JournalEnter(e.snapshotState(), rule))
 	prev := e.collectedFloor
 	e.collectedFloor = max(floor, prev)
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	if err := e.writeRecord(e.snapshotState()); err != nil {
 		e.collectedFloor = prev
 		return 0, false, fmt.Errorf("journal the view-report floor %d: %w", floor, err)
 	}

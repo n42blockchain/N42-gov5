@@ -419,7 +419,7 @@ func (e *ConsensusEngine) journalEntryAhead(target ViewNumber) error {
 	}
 	st := e.snapshotState()
 	st.View = target
-	if err := e.voteJournal.JournalVote(st); err != nil {
+	if err := e.writeRecord(st); err != nil {
 		metricViewEntryJournalFailed.Inc()
 		log.Error("hotstuff: could not journal the view entry, not entering it (AM38 item 9, AM48 F8)",
 			"view", e.roundState.CurrentView(), "target", target, "err", err)

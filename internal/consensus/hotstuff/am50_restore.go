@@ -530,7 +530,8 @@ func (e *ConsensusEngine) RestoreLatched() error {
 // (proposal, Round-1 vote, CommitVote, Timeout, NewView, view report): it
 // re-checks the restore marks first and refuses once the AM50 latch is set
 // (design lesson 5: the latch gates every signing path, not only the event
-// loop). Caller must hold e.mu.
+// loop), and while the lock of an own commit vote is not on disk
+// (unwritten_lock.go). Caller must hold e.mu.
 func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
 	e.recheckRestoreMarksLocked()
 	if e.restoreHalt != nil {
@@ -539,6 +540,9 @@ func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
 	}
 	if e.silentLocked() {
 		return nil, errAbstaining
+	}
+	if e.unwritten.qc != nil {
+		return nil, errLockUnwritten
 	}
 	return e.secretKey.Sign(msg), nil
 }

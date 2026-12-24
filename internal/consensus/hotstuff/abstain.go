@@ -122,7 +122,7 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	e.floorPending = false
 	st := e.snapshotState()
 	st.endsAbstention = true // also if the record names a view this member does not know of
-	if err := e.voteJournal.JournalVote(st); err != nil {
+	if err := e.writeRecord(st); err != nil {
 		e.voteFloor, e.floorPending = prevFloor, true
 		log.Error("hotstuff: the end of the abstention is not journalled, still abstaining", "floor", known, "commitView", commit.View, "err", err)
 		return
@@ -256,7 +256,7 @@ func (e *ConsensusEngine) writeLeastFloorLocked() {
 	if !e.leastUnwritten || e.voteJournal == nil || !e.silentLocked() {
 		return
 	}
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	if err := e.writeRecord(e.snapshotState()); err != nil {
 		log.Error("hotstuff: the view of an own vote is not in the record yet", "view", e.leastFloor, "err", err)
 		return
 	}

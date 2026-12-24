@@ -190,7 +190,7 @@ func (e *ConsensusEngine) noteCertWhileAbstaining(qc *QuorumCertificate) {
 	if e.voteJournal == nil || !e.isMember() {
 		return
 	}
-	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
+	if err := e.writeRecord(e.snapshotState()); err != nil {
 		log.Error("hotstuff: could not journal a certificate that came while abstaining; a floor given after a restart must be above the view it leads to",
 			"qcView", qc.View, "view", e.roundState.CurrentView(), "err", err)
 	}
@@ -377,7 +377,7 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 	if reason := e.productionRefusedBlockLocked(view, blockHash); reason != "" {
 		return reason
 	}
-	if view == e.sealReservedView && blockHash == e.sealReservedHash {
+	if view == e.sealReservedView && blockHash == e.sealReservedHash && e.unwritten.qc == nil {
 		return ""
 	}
 	// The view is reserved for a block that can be proposed: onBlockReady proposes
@@ -390,7 +390,7 @@ func (e *ConsensusEngine) ReserveSealedBlock(view ViewNumber, blockHash types.Ha
 	if e.voteJournal != nil && e.isMember() {
 		st := e.snapshotState()
 		st.SealReservedView, st.SealReservedHash = view, blockHash
-		if err := e.voteJournal.JournalVote(st); err != nil {
+		if err := e.writeRecord(st); err != nil {
 			log.Error("hotstuff: not releasing a sealed block, could not journal its view reservation",
 				"view", view, "block", blockHash.Hex()[:12], "err", err)
 			return "seal_reservation_failed"
