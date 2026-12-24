@@ -366,6 +366,9 @@ func sourceRewards(dir string, to uint64) (map[types.Address]*big.Int, uint64, e
 			if !ok || bd == nil {
 				continue
 			}
+			if _, err := bd.Unread(); err != nil {
+				return fmt.Errorf("rewards of source block %d: %w", n, err)
+			}
 			for _, r := range bd.Rewards {
 				if r.Amount == nil || r.Amount.IsZero() {
 					continue

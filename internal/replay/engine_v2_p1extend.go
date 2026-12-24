@@ -659,6 +659,9 @@ func P1SourceRewards(srcTx kv.Tx, from, to uint64) (*P1AllocDelta, error) {
 		if !ok || bd == nil {
 			continue
 		}
+		if _, err := bd.Unread(); err != nil {
+			return nil, fmt.Errorf("rewards of source block %d: %w", n, err)
+		}
 		d.source = n
 		for _, r := range bd.Rewards {
 			if r.Amount == nil || r.Amount.IsZero() {

@@ -1138,6 +1138,9 @@ func (e *EngineV2) processBatchV2(ctx context.Context, from, to uint64) error {
 				// the full consensus engine or deposit contract queries.
 				srcBody, _ := srcBlk.Body().(*block.Body)
 				if srcBody != nil {
+					if _, err := srcBody.Unread(); err != nil {
+						return fmt.Errorf("rewards of source block %d: %w", num, err)
+					}
 					for _, reward := range srcBody.Rewards {
 						if reward.Amount != nil && !reward.Amount.IsZero() {
 							ibs.AddBalance(reward.Address, reward.Amount)
