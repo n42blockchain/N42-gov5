@@ -133,6 +133,57 @@ func TestRangeProofAllRanges(t *testing.T) {
 	}
 }
 
+// The root does not change with a twig count of the same width, so a proof node
+// behind the last twig must be padding.
+func TestRangeProofRefusesAnotherTwigCount(t *testing.T) {
+	twigs := func(n int) []Hash {
+		roots := make([]Hash, n)
+		for i := range roots {
+			roots[i] = KeyHash([]byte{byte(i)})
+		}
+		return roots
+	}
+	six := twigs(6)
+	root := UpperRoot(six)
+	// The proof of twigs [0, 5) of six holds the root of twig 5.
+	proof, err := RangeProof(six, 0, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRange(root, 6, 0, six[:5], proof); err != nil {
+		t.Fatalf("as five of six: %v", err)
+	}
+	if VerifyRange(root, 5, 0, six[:5], proof) == nil {
+		t.Fatal("six twigs were taken for five")
+	}
+	// A page that ends before the count does not settle it.
+	if proof, err = RangeProof(six, 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRange(root, 5, 0, six[:4], proof); err != nil {
+		t.Fatalf("the first four: %v", err)
+	}
+	// Seven: the seventh root would have to be padding, which is no twig root.
+	if VerifyRange(root, 7, 0, append(twigs(6), KeyHash([]byte{6})), []Hash{{}}) == nil {
+		t.Fatal("six twigs were taken for seven")
+	}
+	// Every shorter count of the same width, from the end and from the middle.
+	for total := 2; total <= 17; total++ {
+		roots := twigs(total)
+		for claim := total - 1; claim > 0 && UpperWidth(uint64(claim)) == UpperWidth(uint64(total)); claim-- {
+			for first := 0; first < claim; first++ {
+				proof, err := RangeProof(roots, uint64(first), uint64(claim-first))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if VerifyRange(UpperRoot(roots), uint64(claim), uint64(first), roots[first:claim], proof) == nil {
+					t.Fatalf("%d twigs were taken for %d, from %d", total, claim, first)
+				}
+			}
+		}
+	}
+}
+
 func TestFixedRequestsRefuseBadInput(t *testing.T) {
 	ok := RangeRequest{Start: 5, Count: 3}.Encode()
 	if _, err := DecodeRangeRequest(ok); err != nil {

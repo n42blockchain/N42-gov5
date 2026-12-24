@@ -120,7 +120,10 @@ func RangeProof(twigRoots []Hash, first, n uint64) ([]Hash, error) {
 var ErrProof = errors.New("syncwire: manifest range proof does not verify")
 
 // VerifyRange folds the twig roots of [first, first+len(roots)) with proof
-// (RangeProof's order) and compares with root. Every proof node must be used.
+// (RangeProof's order) and compares with root. Every proof node must be used,
+// and one that spans no twig below twigCount must be padding: the width of the
+// tree is a power of two, so root alone does not fix twigCount. Only a range
+// that ends at twigCount shows that no twig follows.
 func VerifyRange(root Hash, twigCount, first uint64, roots []Hash, proof []Hash) error {
 	n := uint64(len(roots))
 	if n == 0 || first >= twigCount || n > twigCount-first {
@@ -130,6 +133,7 @@ func VerifyRange(root Hash, twigCount, first uint64, roots []Hash, proof []Hash)
 	lo, hi := first, first+n-1
 	cur := append([]Hash(nil), roots...) // cur[i] is node lo+i of this level
 	used := 0
+	span, pad := uint64(1), Hash{} // twigs under a node of this level, a node of padding
 	take := func() (Hash, bool) {
 		if used >= len(proof) {
 			return Hash{}, false
@@ -151,14 +155,18 @@ func VerifyRange(root Hash, twigCount, first uint64, roots []Hash, proof []Hash)
 			if !ok {
 				return ErrProof
 			}
-			cur = append(cur, s)
 			hi++
+			if hi*span >= twigCount && s != pad {
+				return ErrProof
+			}
+			cur = append(cur, s)
 		}
 		next := make([]Hash, len(cur)/2)
 		for i := range next {
 			next[i] = NodeHash(cur[2*i], cur[2*i+1])
 		}
 		cur, lo, hi = next, lo/2, hi/2
+		span, pad = 2*span, NodeHash(pad, pad)
 	}
 	if used != len(proof) || len(cur) != 1 || cur[0] != root {
 		return ErrProof
