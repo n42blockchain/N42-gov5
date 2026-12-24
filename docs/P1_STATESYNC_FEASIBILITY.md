@@ -73,7 +73,9 @@ an unknown factor.
 
 ## 4. Pivot lifetime vs download time (current code)
 
-A node serves its state only with `--sync.serve-state` (off by default, refused on a validator). Since then
+A node serves its state over `qmdb_status`, `qmdb_manifest`, `qmdb_twigs` and `code_by_hash` only with `--sync.serve-state`
+(off by default, refused on a validator). The older ranges `get_account_range`, `get_storage_range`, `get_code`, `get_snapshot_info`,
+`get_snapshot_account_range`, `get_snapshot_storage_range` and `get_changeset_range` are served without it. Since then
 `prev` is let go when the next build begins, not when it ends, and two builds are at least 10 minutes
 apart (30 seconds after a failed one while nothing is served). A build waits for the readers of `prev`. So a pivot chosen just before a refresh lives for at least 512 blocks, one build less than below.
 

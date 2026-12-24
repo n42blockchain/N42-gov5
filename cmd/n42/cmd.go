@@ -209,7 +209,7 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.BoolFlag{
 		Name:        "sync.serve-state",
-		Usage:       "Give the state of a committed block to joining nodes (Profile 1 on QMDB). From the first request on it keeps up to two copies of the whole state in memory, and needs more while it builds one. Refused with --engine.miner",
+		Usage:       "Give the state of a committed block to joining nodes (Profile 1 on QMDB). From the first request on it keeps up to two copies of the whole state in memory, and needs more while it builds one. Refused with --engine.miner. Not covered, and served without it: the older ranges get_account_range, get_storage_range, get_code, get_snapshot_info, get_snapshot_account_range, get_snapshot_storage_range and get_changeset_range",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.SyncServeState,
 	},
