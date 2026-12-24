@@ -4,6 +4,7 @@
 package apos
 
 import (
+	"context"
 	"errors"
 	"math/big"
 	"strings"
@@ -77,5 +78,33 @@ func TestDoRewardReportsAStopOncePerInterval(t *testing.T) {
 		if len(lines) != 2 {
 			t.Errorf("%s: %d reports after the interval", c.name, len(lines))
 		}
+	}
+}
+
+// A shutdown is not reported, and an older block that is not there yet is not
+// called a damaged record.
+func TestDoRewardStopThatIsNoDamage(t *testing.T) {
+	var got []error
+	previous := logRewardStop
+	logRewardStop = func(_ uint64, err error) { got = append(got, err) }
+	reset := func() {
+		rewardStopLog.mu.Lock()
+		defer rewardStopLog.mu.Unlock()
+		rewardStopLog.last = time.Time{}
+	}
+	reset()
+	t.Cleanup(func() { logRewardStop = previous; reset() })
+
+	reportRewardStop(4, context.Canceled)
+	if len(got) != 0 {
+		t.Fatalf("a shutdown is reported: %v", got)
+	}
+	conf := &params.ChainConfig{BeijingBlock: big.NewInt(0), Apos: &params.APosConfig{RewardEpoch: 2, RewardLimit: big.NewInt(100)}}
+	_, _, err := DoReward(conf, nil, &block.Header{Number: uint256.NewInt(4)}, newAposTChain())
+	if err == nil || !strings.Contains(err.Error(), "block 3: not found") {
+		t.Fatalf("no block 3: %v", err)
+	}
+	if len(got) != 1 || !errors.Is(got[0], errRewardBlockAbsent) {
+		t.Fatalf("reports %v", got)
 	}
 }

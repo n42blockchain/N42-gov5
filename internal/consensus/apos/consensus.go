@@ -40,7 +40,7 @@ func AccumulateRewards(r *Reward, number *uint256.Int, chain consensus.N42ChainH
 			return nil, nil, fmt.Errorf("block %d: %w", currentNr.Uint64(), err)
 		}
 		if blk == nil {
-			return nil, nil, fmt.Errorf("block %d not found", currentNr.Uint64())
+			return nil, nil, fmt.Errorf("block %d: %w", currentNr.Uint64(), errRewardBlockAbsent)
 		}
 		body := blk.Body()
 		if body == nil {
