@@ -444,6 +444,20 @@ func TestSnapshotJoinRoundTrip(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The anchor is stored for the committed-head rule, no header above P+1 in the tables.
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		a, err := snapshotjoin.ReadStoredAnchor(tx)
+		next := f.blocks[f.pivot].Hash()
+		if err != nil || a == nil || a.QC.BlockHash != next || a.QC.View != res.AnchorView || len(a.Headers) != 1 || a.Headers[0].Hash() != next {
+			t.Fatalf("stored anchor %+v, err %v", a, err)
+		}
+		if got := rawdb.HasHeader(tx, next, f.pivot+1); got != res.NextBlockStored {
+			t.Fatalf("header of block P+1 stored: %v, its block: %v", got, res.NextBlockStored)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// CP1 section 7: the pivot marker names block P+1 and its hash.
 	if err := db.View(context.Background(), func(tx kv.Tx) error {
 		b, ok, err := rawdb.ReadSnapshotBounds(tx)

@@ -87,7 +87,8 @@ var stateTables = []string{
 // header(P+1) so the deferred check of P+1 passes. When the bundle carries
 // next-block.rlp, block P+1 is checked against header(P+1) before any write
 // and stored (not canonical, not executed); the node executes it at start
-// (InsertStoredNextBlock). Other blocks above P come by range sync.
+// (InsertStoredNextBlock). Other blocks above P come by range sync. The anchor's
+// certificate and its headers above P are kept in one record (storeAnchor).
 func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir string, logger log.Logger) (*Result, error) {
 	if logger == nil {
 		logger = log.New()
@@ -285,6 +286,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	q := BundleFloorView(id, anchor, pivot)
 	if err := hotstuff.WriteCP1AnchorView(tx, q); err != nil {
 		return nil, fmt.Errorf("record the CP1 anchor view: %w", err)
+	}
+	if err := storeAnchor(tx, anchor, pivot); err != nil {
+		return nil, fmt.Errorf("store the anchor certificate: %w", err)
 	}
 	res := &Result{
 		FloorQ: q,
