@@ -255,18 +255,22 @@ func TestOldCommitAtAJoinedMember(t *testing.T) {
 	r.want("a fork of the marker", wcBlock(0xB0, 1002), headWait, 1, none)
 
 	// Without its header, before the member's first commit, it is the highest one and
-	// the next block waits until the lock moves or the next commit comes.
-	for _, lockMoves := range []bool{true, false} {
+	// the next block waits until that header or the next commit comes. A higher lock does not
+	// show where the old one stands.
+	for _, headerComes := range []bool{true, false} {
 		r := joinedRig(t)
 		r.commit(old, 700)
 		for range 2 {
 			r.want("no commit yet, header missing", wcBlock(0xA0, 1002), headWait, 0, none)
 		}
-		if lockMoves {
+		if headerComes {
 			r.a.e.mu.Lock()
 			r.a.e.roundState.UpdateLockedQC(&QuorumCertificate{View: 1500, BlockHash: wcBlock(0xA0, 1001)})
 			r.a.e.mu.Unlock()
-			r.want("the lock moved", wcBlock(0xA0, 1002), headAllow, 0, none)
+			r.want("the lock moved", wcBlock(0xA0, 1002), headWait, 0, none)
+			r.wantNeed(old)
+			r.header(old, 500, types.Hash{0xCD})
+			r.want("the header came", wcBlock(0xA0, 1002), headAllow, 1, none)
 			continue
 		}
 		r.commit(wcBlock(0xA0, 1002), 1510)
@@ -355,8 +359,8 @@ func TestEntriesWithoutAHeaderDoNotBlockTheOthers(t *testing.T) {
 	}
 }
 
-// The lock's block may be the marker itself: a block on it is allowed while the
-// header of the highest commit is missing.
+// While the header of the highest commit is missing a block on the lock waits, here on the
+// marker itself, as one beside it does.
 func TestLockOnTheMarkerWhileACommitHasNoHeader(t *testing.T) {
 	r := newWaitingRig(t)
 	r.grow(0xA0, wcBlock(0xA0, 1), 2, 6)
@@ -365,7 +369,7 @@ func TestLockOnTheMarkerWhileACommitHasNoHeader(t *testing.T) {
 	r.a.e.roundState.lockedQC = QuorumCertificate{View: 50, BlockHash: wcBlock(0xA0, 5)}
 	r.a.e.mu.Unlock()
 	r.commit(types.Hash{0xEE}, 90)
-	r.want("on the lock", wcBlock(0xA0, 6), headAllow, 0, types.Hash{})
+	r.want("on the lock", wcBlock(0xA0, 6), headWait, 0, types.Hash{})
 	r.want("beside it", wcBlock(0xB0, 6), headWait, 0, types.Hash{})
 }
 

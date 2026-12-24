@@ -705,21 +705,39 @@ func TestStartPutsTheRecordRight(t *testing.T) {
 // The member stopped between the halt file and the record, the file was taken away before
 // any start, and nobody serves the other chain's block: nothing here shows that it is on
 // another chain. The member asks for the header, votes for no block of either chain, moves
-// nothing, and halts when the header comes.
+// nothing, and halts when the header comes. A certificate of a later view that raises its
+// lock changes nothing of that; a member without that commit votes then.
 func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
+	const view = ocTop + 2
 	chain := newOCChain(t)
+	next := chain.Next.Hash()
+	prepared := &hotstuff.PrepareQCMsg{View: view, BlockHash: next, QC: chain.PrepareQC(view, next)}
 	for _, voteStore := range []bool{false, true} {
 		for name, b := range map[string]*block.Block{"on the own chain": chain.Next, "on the other chain": chain.s4} {
 			c := chain.withVoteStore(voteStore)
 			t.Run(fmt.Sprintf("a proposal %s, own vote store %v", name, voteStore), func(t *testing.T) {
 				t.Parallel()
 				other := c.s3.Hash()
+				control := c.ocStart(t, ocStates[0], ocTop)
+				control.decide(ocTop+1, c.at(ocTop))
+				control.deliver(hotstuff.MsgProposal, c.Propose())
+				for _, round := range []string{"vote", "commit vote"} {
+					select {
+					case h := <-control.net.votes:
+						if h != next {
+							t.Fatalf("a %s for %x", round, h)
+						}
+					case <-time.After(30 * time.Second):
+						t.Fatalf("no %s of a member without the other commit", round)
+					}
+					control.deliver(hotstuff.MsgPrepareQC, prepared)
+				}
 				m := c.ocStart(t, ocStates[0], ocTop, other)
 				before := m.carried()
 				m.decide(ocTop+1, other)
 				for range 3 {
 					waitUntil(t, "the header is asked for", func() bool { return m.peer.requests(other) > 1 })
-					m.deliver(hotstuff.MsgProposal, c.ProposeBlock(ocTop+2, b))
+					m.deliver(hotstuff.MsgProposal, c.ProposeBlock(view, b))
 					time.Sleep(3 * time.Second)
 					m.noVote("without the header")
 					if got := m.carried(); got.committedHash != before.committedHash || got.rows != before.rows || got.latest != before.latest || m.svc.SafetyHalted() {
@@ -728,6 +746,11 @@ func TestNoVoteWhileTheOtherHeaderIsMissing(t *testing.T) {
 					m.stop()
 					m = c.start(t, m.datadir, m.dir, other)
 				}
+				m.deliver(hotstuff.MsgProposal, c.Propose())
+				m.deliver(hotstuff.MsgPrepareQC, prepared)
+				waitUntil(t, "the lock is raised", func() bool { return m.e.LockedQC().View == view })
+				time.Sleep(3 * time.Second)
+				m.noVote("with a higher lock on the own chain")
 				m.peer.hold(other, false)
 				waitUntil(t, "the halt", m.halted)
 				m.noVote("halted")

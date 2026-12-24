@@ -36,7 +36,9 @@
 //
 // On profile 1 the same holds while running, from a verified CommitQC until the
 // marker reaches its block. While that block's header is missing, a block shown to
-// extend it or the lock's block is allowed, and every other one waits.
+// extend it is allowed, and every other one waits, also one on the lock's block: a
+// later certificate for that lock does not show where the commit stands. Where the
+// commit is on the chain voted on, its header is there before a block on it is executed.
 //
 // A nil reader disables the rule (unit tests, embedded harnesses); a node
 // wires it in NewService (internal/node).
@@ -333,7 +335,7 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 	cNum, cHash, have, v := e.committedHead()
 	if v != headAllow {
 		if rc := e.ch.aboveMarker; e.profile1() && cHash == rc && rc != (types.Hash{}) &&
-			e.shownToExtend(blockHash, rc, e.roundState.LockedQC().BlockHash) {
+			e.shownToExtend(blockHash, rc) {
 			v = headAllow
 		}
 		return v, cNum, cHash
@@ -398,12 +400,12 @@ func (e *ConsensusEngine) checkCommittedHead(blockHash types.Hash) (headVerdict,
 	return headRefuse, cNum, cHash
 }
 
-// shownToExtend reports whether the known links lead from h to a or b, both above
-// the marker, where the walk ends. Caller must hold e.mu.
-func (e *ConsensusEngine) shownToExtend(h, a, b types.Hash) bool {
+// shownToExtend reports whether the known links lead from h to a above the marker, where
+// the walk ends. Caller must hold e.mu.
+func (e *ConsensusEngine) shownToExtend(h, a types.Hash) bool {
 	marker := e.canonicalHeadHash()
 	for steps := 0; steps <= chMaxWalk; steps++ {
-		if h == a || h == b {
+		if h == a {
 			return true
 		}
 		if h == marker {
@@ -692,7 +694,7 @@ func (e *ConsensusEngine) checkRestartCommittedAgainstMarkerLocked(qc *QuorumCer
 		"committedView", qc.View, "committedBlock", qc.BlockHash, "source", source)
 	undecided := func(reason string, extra ...interface{}) error {
 		log.Warn("hotstuff: restart committed QC not checked against the committed-head marker; "+
-			"the vote rule takes the higher of the two; while the header of this one is missing, a vote waits unless its block is shown to extend it or, on profile 1, the lock's block", append([]interface{}{"reason", reason,
+			"the vote rule takes the higher of the two; while the header of this one is missing, a vote waits unless its block is shown to extend it", append([]interface{}{"reason", reason,
 			"committedView", qc.View, "committedBlock", qc.BlockHash}, extra...)...)
 		return nil
 	}

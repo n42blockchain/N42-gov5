@@ -21,7 +21,7 @@ import (
 )
 
 // voteNet is the consensus side of the network. It keeps the blocks this member's
-// first-round votes name.
+// votes of both rounds name.
 type voteNet struct {
 	*fetchNet
 	votes chan types.Hash
@@ -32,8 +32,13 @@ func (n voteNet) PublishToTopic(_ context.Context, _ string, data []byte, _ ...p
 	if err != nil {
 		return err
 	}
-	if msg, err := hotstuff.DecodeConsensusMsg(wire); err == nil && msg.Type == hotstuff.MsgVote {
-		n.votes <- msg.Payload.(*hotstuff.Vote).BlockHash
+	if msg, err := hotstuff.DecodeConsensusMsg(wire); err == nil {
+		switch vote := msg.Payload.(type) {
+		case *hotstuff.Vote:
+			n.votes <- vote.BlockHash
+		case *hotstuff.CommitVote:
+			n.votes <- vote.BlockHash
+		}
 	}
 	return nil
 }
