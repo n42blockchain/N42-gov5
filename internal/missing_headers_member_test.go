@@ -93,12 +93,12 @@ func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingH
 	m.svc.SetBlockProducer(chainCommitter{bc})
 	m.svc.SetCommitQCSource(s.RequestTipCommitQCs, s.CatchUpToCommitted, fetchForCommittedHead(s))
 	bc.SetUnwoundHook(m.svc.NotifyBlocksUnwound)
+	m.svc.SetBlockFetcher(s)
 	if err := m.svc.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.svc.Stop)
 	s.SetBlockImportNotifier(m.svc)
-	m.svc.SetBlockFetcher(s)
 	bc.SetExecutedHook(m.svc.NotifyBlockExecuted)
 	m.e = hs.Engine()
 	return m
