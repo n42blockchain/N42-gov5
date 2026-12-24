@@ -166,3 +166,56 @@ func TestCommitBetweenTheMarkerAndTheSnapshotsCertificate(t *testing.T) {
 		t.Fatalf("a block on the commit: %v, halted %v", v, m.s.SafetyHalted())
 	}
 }
+
+// The marker's own certificate is of view 5, X of view 20 stands on it by its headers, and K
+// of view 10 has no header here and is not among them: two chains, in whatever order the
+// three come. With X alone the marker counts with view 20, and K is kept without a hold.
+// When the marker's own certificate comes last, K is compared at once.
+func TestOwnCertificateOfTheMarkerCountsBeforeALaterOne(t *testing.T) {
+	m, x, next, k := wcBlock(0xA0, 1), wcBlock(0xA0, 3), wcBlock(0xA0, 4), types.Hash{0xCC}
+	for _, order := range []string{"mxk", "mkx", "xmk", "kmx", "xkm", "kxm"} {
+		t.Run(order, func(t *testing.T) {
+			r, halts := newWaitingRig(t), 0
+			r.a.e.setForkHalt(func(string) { halts++ })
+			r.grow(0xA0, m, 2, 4)
+			for i, c := range order {
+				if i == 2 && c == 'm' {
+					r.want("only a later certificate covers the marker", next, headAllow, 1, types.Hash{})
+					if c, ok := r.entry(k); !ok || !c.late || halts != 0 {
+						t.Fatalf("kept %v: %+v, %d halts", ok, c, halts)
+					}
+				}
+				switch c {
+				case 'm':
+					r.commit(m, 5)
+				case 'x':
+					r.commit(x, 20)
+				case 'k':
+					r.commit(k, 10)
+				}
+			}
+			if halts != 1 { // before any vote is asked about
+				t.Fatalf("%d halts", halts)
+			}
+			r.want("two chains", next, headWait, 1, k)
+		})
+	}
+}
+
+// Of several certificates of the marker's block the lowest view counts, whichever comes
+// first.
+func TestLowestViewOfTheMarkersCertificates(t *testing.T) {
+	m := wcBlock(0xA0, 1)
+	for _, views := range [][]ViewNumber{{5, 12}, {12, 5}, {12, 5, 9}} {
+		r := newWaitingRig(t)
+		for _, v := range views {
+			r.commit(m, v)
+		}
+		r.a.e.mu.Lock()
+		got, both := r.a.e.markerCommitView(), r.a.e.ch.commits.views[m]
+		r.a.e.mu.Unlock()
+		if got != 5 || both != (commitViews{5, 12}) {
+			t.Fatalf("%v: the marker counts with %d, kept %+v", views, got, both)
+		}
+	}
+}

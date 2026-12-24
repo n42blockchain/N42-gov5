@@ -3,10 +3,11 @@
 //
 // The view that the committed-head marker counts with, profile 1 only.
 //
-// It is the view of a verified CommitQC: of the marker's own block, or, where none of that
-// is at hand, of a later block whose headers lead down to the marker. A member that joined
-// from a snapshot has the certificate of the snapshot for that. The view in the marker's
-// header is never taken for it: the block can have been committed in a later one.
+// It is the view of a verified CommitQC of the marker's own block, the lowest one if there
+// are several. Only while none of these is at hand, the highest one of a later block whose
+// headers lead down to the marker stands in for it. A member that joined from a snapshot has
+// the certificate of the snapshot for that, which is a known commit besides. The view in the
+// marker's header is never taken for it: the block can have been committed in a later one.
 //
 // Where no such certificate is here the view is not known. A verified commit without a
 // header may then be below the marker or above it, so it holds the votes. One of three
@@ -17,8 +18,6 @@
 package hotstuff
 
 import (
-	"errors"
-	"fmt"
 	"time"
 
 	"github.com/n42blockchain/N42/common/block"
@@ -29,13 +28,12 @@ import (
 // markerCover is what is known of the commit of one marker.
 type markerCover struct {
 	marker types.Hash
-	own    ViewNumber // of a certificate of its block
-	later  ViewNumber // the highest one of a later block on it
+	own    ViewNumber // the lowest one of a certificate of its block
+	later  ViewNumber // the highest one of a later block on it, never taken for a certificate of its own
 }
 
 // snapshotCommit is the certificate that a member joined with. on are the blocks it covers:
-// its own block and those below it down to the block of the join. The headers between are
-// links (header_links.go), so that a commit of one of these blocks has its place.
+// its own block and those below it down to the block of the join.
 type snapshotCommit struct {
 	view ViewNumber
 	on   map[types.Hash]struct{}
@@ -57,20 +55,16 @@ func (e *ConsensusEngine) coverOf(marker types.Hash) *markerCover {
 			c.later = e.ch.snapshot.view
 		}
 	}
-	certs := []waitingCommit{{hash: e.persistedCommitted.BlockHash, view: e.persistedCommitted.View}, e.ch.src.knownCommit()}
-	if qc := e.roundState.LastCommittedQC(); qc != nil {
-		certs = append(certs, waitingCommit{hash: qc.BlockHash, view: qc.View})
-	}
-	for _, q := range certs {
-		if q.hash == marker {
-			c.own = max(c.own, q.view)
+	take := func(h types.Hash, view ViewNumber) {
+		if h == marker && view != 0 && (c.own == 0 || view < c.own) {
+			c.own = view
 		}
 	}
+	take(marker, e.ch.commits.views[marker].low)
+	take(e.persistedCommitted.BlockHash, e.persistedCommitted.View)
+	last := e.roundState.LastCommittedQC()
+	take(last.BlockHash, last.View)
 	return c
-}
-
-func (s *commitSources) knownCommit() waitingCommit {
-	return waitingCommit{hash: s.known.hash, view: s.known.view}
 }
 
 // markerCommitView is the view the marker counts with, 0 if it is not known. The own
@@ -160,8 +154,7 @@ func (e *ConsensusEngine) sayUnknownMarker() bool {
 }
 
 // SetSnapshotCommit gives the CommitQC that a member joined with and the headers from its
-// block down to the child of the block of the join, highest first. They are only used for
-// the view of the marker. Call before Start.
+// block down to the child of the block of the join, highest first. Call before Start.
 func (s *Service) SetSnapshotCommit(qc *QuorumCertificate, headers []*block.Header) {
 	s.snapshotQC, s.snapshotHeaders = qc, headers
 }
@@ -175,43 +168,97 @@ func (s *Service) takeSnapshotCommit(ce *ConsensusEngine) {
 	}
 }
 
+// takeSnapshotCommit makes the certificate a known commit like any other until the marker is
+// above its block, at each start. With its headers whole down to the marker it has its place
+// and no vote waits for it. With a header missing it is a commit with a gap below it.
 func (e *ConsensusEngine) takeSnapshotCommit(qc *QuorumCertificate, headers []*block.Header) error {
+	links := boundLinks(qc.BlockHash, headers)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.checkCommitQCLocked(qc); err != nil {
 		return err
 	}
-	if len(headers) == 0 {
-		return errors.New("no header")
+	if e.ch.chain == nil {
+		return nil
 	}
-	on, next := make(map[types.Hash]struct{}, len(headers)+1), qc.BlockHash
-	for i, h := range headers {
-		if got := block.CopyHeader(h).Hash(); got != next {
-			return fmt.Errorf("header %d is %x, want %x", i, got, next)
-		}
-		if h.Number == nil || !h.Number.IsUint64() {
-			return fmt.Errorf("header %d has no number", i)
-		}
-		on[next], next = struct{}{}, h.ParentHash
+	on := map[types.Hash]struct{}{qc.BlockHash: {}}
+	for _, l := range links {
+		on[l.parent] = struct{}{}
 	}
-	on[next] = struct{}{}
-	if e.ch.chain != nil && e.canonicalHeadIn(on) {
-		if e.ch.links.known == nil {
-			e.ch.links.known = make(map[types.Hash]headerLink)
-		}
-		at := qc.BlockHash
-		for _, h := range headers {
-			e.ch.links.known[at] = headerLink{num: h.Number.Uint64(), parent: h.ParentHash}
-			at = h.ParentHash
-		}
+	e.ch.snapshot, e.ch.cover = snapshotCommit{view: qc.View, on: on}, markerCover{}
+	n, _, placed := e.ch.chain.HeaderInfo(qc.BlockHash)
+	if top, linked := links[qc.BlockHash]; !placed && linked {
+		n, placed = top.num, true
 	}
-	e.ch.snapshot = snapshotCommit{view: qc.View, on: on}
-	e.ch.cover = markerCover{}
+	if num, _, present, err := e.readMarker(); err == nil && present && placed && num > n {
+		return nil // passed
+	}
+	if e.ch.links.known == nil {
+		e.ch.links.known = make(map[types.Hash]headerLink)
+	}
+	for h, l := range links {
+		e.ch.links.known[h] = l
+	}
+	e.noteCommitted(qc)
 	return nil
 }
 
-// canonicalHeadIn reports whether the marker is one of blocks. Caller must hold e.mu.
-func (e *ConsensusEngine) canonicalHeadIn(blocks map[types.Hash]struct{}) bool {
-	_, ok := blocks[e.canonicalHeadHash()]
-	return ok
+// boundLinks are the links of the headers from top down, as far as each one is the parent
+// of the one before by its hash and height.
+func boundLinks(top types.Hash, headers []*block.Header) map[types.Hash]headerLink {
+	links := make(map[types.Hash]headerLink, len(headers))
+	next, num := top, uint64(0)
+	for i, h := range headers {
+		if h == nil || h.Number == nil || !h.Number.IsUint64() || block.CopyHeader(h).Hash() != next || i > 0 && h.Number.Uint64()+1 != num {
+			break
+		}
+		num = h.Number.Uint64()
+		links[next] = headerLink{num: num, parent: h.ParentHash}
+		next = h.ParentHash
+	}
+	return links
+}
+
+// maxNotedCommits bounds the commits whose views are kept.
+const maxNotedCommits = 1024
+
+// commitViews are the lowest and the highest view of the verified CommitQCs of one block,
+// each its own certificate's, never one that stands in for it (markerCover.later).
+type commitViews struct {
+	low, high ViewNumber
+}
+
+// notedCommits are the views of the commits noted last, by block. A later certificate never
+// replaces the lowest view. The marker can come to a block long after its certificate, and
+// the vote rule has let go of the commit then.
+type notedCommits struct {
+	views   map[types.Hash]commitViews
+	order   []types.Hash
+	changes uint64
+}
+
+// widens reports whether view is outside the views known of h.
+func (n *notedCommits) widens(h types.Hash, view ViewNumber) bool {
+	v, ok := n.views[h]
+	return !ok || view < v.low || view > v.high
+}
+
+func (n *notedCommits) note(h types.Hash, view ViewNumber) {
+	if !n.widens(h, view) {
+		return
+	}
+	n.changes++
+	v, ok := n.views[h]
+	if !ok {
+		if n.views == nil {
+			n.views = make(map[types.Hash]commitViews)
+		}
+		if len(n.order) >= maxNotedCommits {
+			delete(n.views, n.order[0])
+			n.order = n.order[1:]
+		}
+		n.order = append(n.order, h)
+		v = commitViews{view, view}
+	}
+	n.views[h] = commitViews{min(v.low, view), max(v.high, view)}
 }

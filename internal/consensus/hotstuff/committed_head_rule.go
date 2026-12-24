@@ -143,6 +143,8 @@ type committedHeadState struct {
 	cover    markerCover
 	snapshot snapshotCommit
 	unknown  unknownMarker
+	// commits: the views of the verified commits noted last.
+	commits notedCommits
 	// holdSaid is when the log last named the commit that the votes wait for.
 	holdSaid time.Time
 	// gap: a block below the marker whose header is missing while a canonical row

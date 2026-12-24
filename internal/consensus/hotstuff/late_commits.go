@@ -77,22 +77,30 @@ func (w *waitingCommits) roomForLate() {
 	w.removeAt(out)
 }
 
-// setLate marks the commits without a header here that the marker's commit, of view, has
-// passed since they came. Caller must hold e.mu.
-func (e *ConsensusEngine) setLate(view ViewNumber) {
-	w := &e.ch.waiting
-	for i := 0; i < len(w.list); i++ {
-		c := w.list[i]
-		if c.late || c.placed || c.view > view {
+// setLate marks the commits without a header here that the marker's commit has passed since
+// they came. Where only a later certificate covered the marker, its own one can come after
+// that and be of an earlier view than such a commit. The commit is above the marker then and
+// holds the votes again. Caller must hold e.mu.
+func (e *ConsensusEngine) setLate() {
+	w, view := &e.ch.waiting, e.markerCommitView()
+	if view == 0 {
+		return
+	}
+	own := e.ch.cover.own != 0
+	var moved []waitingCommit
+	for _, c := range w.list {
+		if c.placed || c.late == (c.view <= view) || c.late && !own {
 			continue
 		}
-		if _, _, here := e.headerOrLink(c.hash); here {
-			continue
+		if _, _, here := e.headerOrLink(c.hash); !here {
+			moved = append(moved, c)
 		}
-		w.removeAt(i)
-		c.late, c.looked = true, false
-		w.add(c)
-		i = -1 // the list changed
+	}
+	for _, c := range moved {
+		if _, ok := w.remove(c.hash); ok { // else it made room for one before it
+			c.late, c.looked = !c.late, false // it is compared anew
+			w.add(c)
+		}
 	}
 }
 

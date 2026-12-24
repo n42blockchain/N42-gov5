@@ -274,7 +274,7 @@ func (e *ConsensusEngine) settleWaitingCommits(markerNum uint64, marker types.Ha
 	if present {
 		e.noteCover(marker)
 		if len(w.list) > 0 {
-			e.setLate(e.markerCommitView())
+			e.setLate()
 		}
 	}
 	for range min(waitingCommitsPerCheck, len(w.list)) {

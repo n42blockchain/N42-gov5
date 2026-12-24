@@ -102,7 +102,9 @@ func (e *ConsensusEngine) commitByQC(qc *QuorumCertificate, source string) {
 	}
 	committed := qc.Clone()
 	if qc.View <= last.View {
-		if !e.olderCommits[qc.BlockHash] {
+		if e.olderCommits[qc.BlockHash] && e.ch.commits.widens(qc.BlockHash, qc.View) {
+			e.noteCommitted(qc) // its block was looked up before, its view is news
+		} else if !e.olderCommits[qc.BlockHash] {
 			if len(e.olderCommits) >= maxOlderCommits {
 				clear(e.olderCommits)
 			}
@@ -131,7 +133,8 @@ func (e *ConsensusEngine) offerOlderCommits(msg *ConsensusMsg) {
 		return
 	}
 	offer := func(qc *QuorumCertificate) {
-		if qc == nil || qc.View == 0 || qc.View > e.roundState.LastCommittedQC().View || e.olderCommits[qc.BlockHash] {
+		if qc == nil || qc.View == 0 || qc.View > e.roundState.LastCommittedQC().View ||
+			e.olderCommits[qc.BlockHash] && !e.ch.commits.widens(qc.BlockHash, qc.View) {
 			return
 		}
 		vs := e.resolveQCValidatorSet(qc.View, len(qc.Signers))

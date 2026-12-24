@@ -69,7 +69,7 @@ func (e *ConsensusEngine) readMarker() (num uint64, hash types.Hash, present boo
 
 // noteSource takes a verified CommitQC into the vote rule. Caller must hold e.mu.
 func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
-	e.markerCommitView() // the certificate known until now may be the marker's
+	e.ch.commits.note(qc.BlockHash, qc.View)
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
 	}
