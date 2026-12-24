@@ -39,7 +39,10 @@ func p1StartHotStuff(t *testing.T, setup *testSetup, observer bool) *HotStuff {
 			BLSKey:  "0x" + hex.EncodeToString(v.PublicKey.Marshal()),
 		})
 	}
-	chain := &params.ChainConfig{ChainID: big.NewInt(1), N42Profile: params.N42Profile1}
+	// Profile 1 takes its timeouts from here. Without them every view is over at
+	// its start, and a test in a started service races with its timeout loop.
+	chain := &params.ChainConfig{ChainID: big.NewInt(1), N42Profile: params.N42Profile1,
+		HotStuff: &params.HotStuffConfig{BaseTimeoutMs: 600000, MaxTimeoutMs: 1200000}}
 	h := New(cfg, chain)
 	signer := setup.validators[0].Address
 	key := setup.keys[0]
