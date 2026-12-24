@@ -22,6 +22,10 @@ func (t failingTx) GetOne(string, []byte) ([]byte, error) { return nil, t.err }
 
 // An address without a usable record has no deposit; a failed read is an error.
 func TestGetDepositInfoTellsAFailedReadFromNoDeposit(t *testing.T) {
+	modules.N42Init()
+	previousCfg := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = previousCfg })
 	_, tx := memdb.NewTestTx(t)
 	addr := types.Address{1}
 	if info, err := GetDepositInfo(tx, addr); info != nil || err != nil {

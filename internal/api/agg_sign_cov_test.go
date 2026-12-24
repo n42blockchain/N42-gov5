@@ -4,8 +4,20 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
+	"github.com/n42blockchain/N42/modules"
 )
+
+// newDepositTestDB opens a test database that has the N42 tables, Deposit among them.
+func newDepositTestDB(t *testing.T) kv.RwDB {
+	t.Helper()
+	modules.N42Init()
+	previousCfg := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = previousCfg })
+	return memdb.NewTestDB(t)
+}
 
 func TestAggSignCheckMismatchedRoot(t *testing.T) {
 	s := &AggSign{StateRoot: types.Hash{1}}
@@ -23,7 +35,7 @@ func TestAggSignCheckInvalidSignatureBytes(t *testing.T) {
 }
 
 func TestDepositInfoNoRecord(t *testing.T) {
-	db := memdb.NewTestDB(t)
+	db := newDepositTestDB(t)
 	addr := types.HexToAddress("0x1000000000000000000000000000000000000001")
 	info, err := DepositInfo(db, addr)
 	if err != nil {
@@ -35,7 +47,7 @@ func TestDepositInfoNoRecord(t *testing.T) {
 }
 
 func TestIsDepositNoRecord(t *testing.T) {
-	db := memdb.NewTestDB(t)
+	db := newDepositTestDB(t)
 	addr := types.HexToAddress("0x1000000000000000000000000000000000000002")
 	ok, err := IsDeposit(db, addr)
 	if err != nil {
