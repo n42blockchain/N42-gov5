@@ -50,6 +50,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/qmdb"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/modules/state"
 )
 
 // EnvRootOpsFromRun and EnvRootOpsUnlocked name the two switches.
@@ -328,14 +329,14 @@ type opsHintStats struct {
 
 // buildRootOpsToday is the root's op build without a hint: every account
 // op and storage op, sorted by key hash.
-func buildRootOpsToday(accounts map[types.Address]*account.StateAccount,
+func buildRootOpsToday(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex,
 	storage map[types.Address]map[types.Hash]*uint256.Int) []qmdb.Op {
-	if rootOpsWorkers > 1 && len(accounts) >= accountOpsParallelMin {
-		return buildOpsSharded(accounts, storage, rootOpsWorkers)
+	if rootOpsWorkers > 1 && len(accounts)+credits.Len() >= accountOpsParallelMin {
+		return buildOpsSharded(accounts, credits, storage, rootOpsWorkers)
 	}
 	// An op with a nil Value is a delete (ApplyOps' convention); every
 	// live value here is non-empty (an encoded account or a 32-byte word).
-	ops := buildAccountOps(accounts, len(storage))
+	ops := buildAccountOps(accounts, credits, len(storage))
 	ops = appendStorageOps(ops, storage)
 	sortOpsByKey(ops)
 	return ops
@@ -363,30 +364,30 @@ func appendStorageOps(ops []qmdb.Op, storage map[types.Address]map[types.Hash]*u
 // buildRootOps is the root's op build for a block with hint h (nil: today's
 // build): under N42_ROOT_OPS_FROM_RUN the hint's ops where the dirty set
 // agrees with it, today's for the rest, merged in key order.
-func buildRootOps(accounts map[types.Address]*account.StateAccount,
+func buildRootOps(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex,
 	storage map[types.Address]map[types.Hash]*uint256.Int, h *AccountOpsHint) ([]qmdb.Op, opsHintStats) {
 	var st opsHintStats
 	mode := rootOpsFromRunMode
 	switch {
 	case h == nil:
-		return buildRootOpsToday(accounts, storage), st
+		return buildRootOpsToday(accounts, credits, storage), st
 	case !h.cache || mode == rootOpsOff:
 		st.why = "off"
-		return buildRootOpsToday(accounts, storage), st
+		return buildRootOpsToday(accounts, credits, storage), st
 	case !h.ready():
 		st.why = "late"
 		rootOpsStats.late.Add(1)
-		return buildRootOpsToday(accounts, storage), st
+		return buildRootOpsToday(accounts, credits, storage), st
 	case h.bad != "":
 		st.why = h.bad
 		rootOpsStats.unusable.Add(1)
-		return buildRootOpsToday(accounts, storage), st
+		return buildRootOpsToday(accounts, credits, storage), st
 	}
-	ops := hintedRootOps(accounts, storage, h, &st)
+	ops := hintedRootOps(accounts, credits, storage, h, &st)
 	st.used = true
 	rootOpsStats.hinted.Add(1)
 	if mode == rootOpsCheck {
-		ref := buildRootOpsToday(accounts, storage)
+		ref := buildRootOpsToday(accounts, credits, storage)
 		st.check = "same"
 		if d := diffOps(ref, ops); d != "" {
 			st.check = "diff"
@@ -400,22 +401,15 @@ func buildRootOps(accounts map[types.Address]*account.StateAccount,
 
 // hintedRootOps builds the ops from the dirty set with h's ops taken where
 // h holds the same account.
-func hintedRootOps(accounts map[types.Address]*account.StateAccount,
+func hintedRootOps(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex,
 	storage map[types.Address]map[types.Hash]*uint256.Int, h *AccountOpsHint, st *opsHintStats) []qmdb.Op {
-	type entry struct {
-		addr types.Address
-		acct *account.StateAccount
-	}
-	es := make([]entry, 0, len(accounts))
-	for addr, acct := range accounts {
-		es = append(es, entry{addr, acct})
-	}
+	es := listAccounts(accounts, credits)
 	used := make([]bool, len(h.ops))
 	type part struct {
 		miss []qmdb.Op
 		hits int
 	}
-	match := func(es []entry, p *part) {
+	match := func(es []foundAccount, p *part) {
 		for i := range es {
 			e := &es[i]
 			if e.acct != nil {

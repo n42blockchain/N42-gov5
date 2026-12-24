@@ -131,7 +131,7 @@ func runNJBlock(t *testing.T, f *bulkFixture, nj, detach bool, fold int) njOutco
 		njHooks.beforeRoot(ibs)
 	}
 	rc := &capturingRootComputer{}
-	ibs.SetRootComputer(rc)
+	ibs.SetRootComputer(testRootComputer(rc))
 	ibs.SetRootPostStateHook(func(ps *PostState) { out.post = ps })
 	ibs.IntermediateRoot()
 	if njHooks.afterRoot != nil {
@@ -172,7 +172,7 @@ func compareNJ(t *testing.T, tag string, want, got njOutcome) {
 	check("second finalize", want.fin2, got.fin2)
 	check("rewards", want.rewards, got.rewards)
 	check("root rows", want.rootRows, got.rootRows)
-	check("post-state", want.post, got.post)
+	check("post-state", onePart(want.post), onePart(got.post))
 	check("captured post-state", want.captured, got.captured)
 	check("commit rows", want.rows, got.rows)
 }

@@ -192,6 +192,15 @@ type RootOpsHintedComputer interface {
 		storage map[types.Address]map[types.Hash]*uint256.Int, hint any) (types.Hash, error)
 }
 
+// RootAccountsComputer is a RootComputer that takes the dirty accounts as they
+// are kept (RootAccounts.Parts), without the map of all of them that ComputeRoot
+// needs. The root and every output are ComputeRoot's over that map; hint is
+// ComputeRootHinted's, or nil.
+type RootAccountsComputer interface {
+	ComputeRootAccounts(accounts *RootAccounts,
+		storage map[types.Address]map[types.Hash]*uint256.Int, hint any) (types.Hash, error)
+}
+
 // LtHashRootComputer extends RootComputer with original-data awareness
 // for LtHash incremental digest computation.
 type LtHashRootComputer interface {

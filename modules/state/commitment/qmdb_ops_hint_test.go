@@ -123,8 +123,8 @@ func TestRootOpsHintOpsEqual(t *testing.T) {
 		}
 		c := laneShapedCase(seed, senders, recips)
 		h := c.hint()
-		got, st := buildRootOps(c.accounts, c.storage, h)
-		want := buildRootOpsToday(c.accounts, c.storage)
+		got, st := buildRootOps(c.accounts, nil, c.storage, h)
+		want := buildRootOpsToday(c.accounts, nil, c.storage)
 		if d := diffOps(want, got); d != "" {
 			t.Fatalf("seed %d: %s", seed, d)
 		}
@@ -151,8 +151,8 @@ func TestRootOpsHintNoExtras(t *testing.T) {
 	}
 	h := NewAccountOpsHint()
 	h.Build(finals)
-	got, st := buildRootOps(accounts, nil, h)
-	if d := diffOps(buildRootOpsToday(accounts, nil), got); d != "" {
+	got, st := buildRootOps(accounts, nil, nil, h)
+	if d := diffOps(buildRootOpsToday(accounts, nil, nil), got); d != "" {
 		t.Fatal(d)
 	}
 	if st.hits != 5000 || st.misses != 0 || st.unused != 0 {
@@ -164,17 +164,17 @@ func TestRootOpsHintNoExtras(t *testing.T) {
 // or was made with the switch off is ignored; the ops are today's.
 func TestRootOpsHintFallbacks(t *testing.T) {
 	c := laneShapedCase(3, 100, 400)
-	want := buildRootOpsToday(c.accounts, c.storage)
+	want := buildRootOpsToday(c.accounts, nil, c.storage)
 	func() {
 		defer SetRootOpsFromRunForTest("on")()
 		h := NewAccountOpsHint() // never built
-		got, st := buildRootOps(c.accounts, c.storage, h)
+		got, st := buildRootOps(c.accounts, nil, c.storage, h)
 		if st.used || st.why != "late" || diffOps(want, got) != "" {
 			t.Fatalf("late: %+v", st)
 		}
 		h2 := NewAccountOpsHint()
 		h2.Build(append(append([]HintAccount(nil), c.finals...), c.finals[0]))
-		got, st = buildRootOps(c.accounts, c.storage, h2)
+		got, st = buildRootOps(c.accounts, nil, c.storage, h2)
 		if st.used || st.why == "" || diffOps(want, got) != "" {
 			t.Fatalf("dup: %+v", st)
 		}
@@ -182,7 +182,7 @@ func TestRootOpsHintFallbacks(t *testing.T) {
 	h := NewAccountOpsHint() // switch off: no cache
 	h.MarkBuilt()
 	defer SetRootOpsFromRunForTest("on")()
-	got, st := buildRootOps(c.accounts, c.storage, h)
+	got, st := buildRootOps(c.accounts, nil, c.storage, h)
 	if st.used || st.why != "off" || diffOps(want, got) != "" {
 		t.Fatalf("off: %+v", st)
 	}
@@ -210,7 +210,7 @@ func TestRootOpsHintCheckCatches(t *testing.T) {
 			t.Fatalf("mismatches %d -> %d", m0, m1)
 		}
 	}()
-	buildRootOps(c.accounts, c.storage, h)
+	buildRootOps(c.accounts, nil, c.storage, h)
 }
 
 // TestRootOpsHintedRootsEqual: over a chain of lane-shaped blocks on a tree

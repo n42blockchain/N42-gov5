@@ -935,7 +935,7 @@ func (r *QMDBRootComputer) ComputeRoot(
 	accounts map[types.Address]*account.StateAccount,
 	storage map[types.Address]map[types.Hash]*uint256.Int,
 ) (types.Hash, error) {
-	return r.computeRoot(accounts, storage, nil)
+	return r.computeRoot(accounts, nil, storage, nil)
 }
 
 // ComputeRootHinted is ComputeRoot for a block whose run handed a hint
@@ -946,12 +946,26 @@ func (r *QMDBRootComputer) ComputeRootHinted(
 	hint any,
 ) (types.Hash, error) {
 	h, _ := hint.(*AccountOpsHint)
-	return r.computeRoot(accounts, storage, h)
+	return r.computeRoot(accounts, nil, storage, h)
 }
 
-// computeRoot is ComputeRoot with an optional hint (nil: today's path).
+// ComputeRootAccounts is ComputeRootHinted for accounts kept in two parts
+// (N42_PREHOOK_CREDIT_INDEX): the same ops, so the same root.
+func (r *QMDBRootComputer) ComputeRootAccounts(
+	accounts *state.RootAccounts,
+	storage map[types.Address]map[types.Hash]*uint256.Int,
+	hint any,
+) (types.Hash, error) {
+	h, _ := hint.(*AccountOpsHint)
+	live, credits := accounts.Parts()
+	return r.computeRoot(live, credits, storage, h)
+}
+
+// computeRoot is ComputeRoot with an optional hint (nil: today's path) and
+// the accounts of credits (nil: none) beside those of the map.
 func (r *QMDBRootComputer) computeRoot(
 	accounts map[types.Address]*account.StateAccount,
+	credits *state.CreditIndex,
 	storage map[types.Address]map[types.Hash]*uint256.Int,
 	hint *AccountOpsHint,
 ) (types.Hash, error) {
@@ -963,7 +977,7 @@ func (r *QMDBRootComputer) computeRoot(
 	unlocked := hint != nil && rootOpsUnlockedMode != rootOpsOff
 	if unlocked {
 		t := time.Now()
-		pre, preSt = buildRootOps(accounts, storage, hint)
+		pre, preSt = buildRootOps(accounts, credits, storage, hint)
 		dPre = time.Since(t)
 	}
 	tLock := time.Now()
@@ -971,7 +985,7 @@ func (r *QMDBRootComputer) computeRoot(
 	tHeld := time.Now()
 	dLock := tHeld.Sub(tLock)
 	var label *rootLabel
-	if l := r.nextLabel.Swap(nil); l != nil && l.post.HoldsAccounts(accounts, nil) {
+	if l := r.nextLabel.Swap(nil); l != nil && l.post.HoldsAccounts(accounts, credits) {
 		label = l
 	}
 	r.noteMutationLocked(label)
@@ -982,7 +996,7 @@ func (r *QMDBRootComputer) computeRoot(
 		ops, hst = pre, preSt
 	} else {
 		// hint == nil: buildRootOpsToday, today's build.
-		ops, hst = buildRootOps(accounts, storage, hint)
+		ops, hst = buildRootOps(accounts, credits, storage, hint)
 		if unlocked {
 			// Check mode: the ops built before the lock must be these.
 			if d := diffOps(ops, pre); d != "" {

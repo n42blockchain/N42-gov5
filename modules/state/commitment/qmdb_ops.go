@@ -13,6 +13,7 @@ import (
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/modules/state"
 )
 
 // accountOpsParallelMin is the dirty-account count from which the account
@@ -24,23 +25,17 @@ const accountOpsParallelMin = 4096
 // hash and the encoding of each account are independent of every other, so
 // a block-sized set (~31k accounts at 163k transfers) is split over up to
 // GOMAXPROCS workers; the ops are the same either way and are sorted after.
-func buildAccountOps(accounts map[types.Address]*account.StateAccount, extra int) []qmdb.Op {
-	type entry struct {
-		addr types.Address
-		acct *account.StateAccount
-	}
-	ops := make([]qmdb.Op, len(accounts), len(accounts)+extra)
-	fill := func(es []entry, out []qmdb.Op) {
+// credits (nil: none) are accounts the map doesn't hold.
+func buildAccountOps(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex, extra int) []qmdb.Op {
+	es := listAccounts(accounts, credits)
+	ops := make([]qmdb.Op, len(es), len(es)+extra)
+	fill := func(es []foundAccount, out []qmdb.Op) {
 		for i, e := range es {
 			out[i].KeyHash = qmdb.Hash(AccountKeyHash(e.addr))
 			if e.acct != nil && !isAccountEmpty(e.acct) {
 				out[i].Value = EncodeAccountValue(e.acct)
 			}
 		}
-	}
-	es := make([]entry, 0, len(accounts))
-	for addr, acct := range accounts {
-		es = append(es, entry{addr, acct})
 	}
 	workers := min(runtime.GOMAXPROCS(0), 8, len(es)/(accountOpsParallelMin/4))
 	if len(es) < accountOpsParallelMin || workers < 2 {
@@ -59,6 +54,19 @@ func buildAccountOps(accounts map[types.Address]*account.StateAccount, extra int
 	}
 	wg.Wait()
 	return ops
+}
+
+// listAccounts lists the accounts of the map and of credits.
+func listAccounts(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex) []foundAccount {
+	es := make([]foundAccount, 0, len(accounts)+credits.Len())
+	for addr, acct := range accounts {
+		es = append(es, foundAccount{addr, acct})
+	}
+	addrs, accts := credits.Range(0, credits.Len())
+	for i := range addrs {
+		es = append(es, foundAccount{addrs[i], accts[i]})
+	}
+	return es
 }
 
 // opsRadixMin is the op count from which sortOpsByKey distributes by the

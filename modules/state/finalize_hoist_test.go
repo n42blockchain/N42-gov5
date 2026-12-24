@@ -26,6 +26,10 @@ type hoistRun struct {
 // behind the late list's back.
 var untrackedCredit = types.Address{0xab, 0xcd, 0xef}
 
+// hoistBlockLateCredits are credited with zero right before runHoistBlock's
+// root.
+var hoistBlockLateCredits []types.Address
+
 func runHoistBlock(t *testing.T, f *bulkFixture, hoist, untracked bool, fold int) hoistRun {
 	t.Helper()
 	defer SetFinalizeHoistForTest(hoist)()
@@ -34,6 +38,9 @@ func runHoistBlock(t *testing.T, f *bulkFixture, hoist, untracked bool, fold int
 	njHooks.beforeFold = func(ibs *IntraBlockState) { ibs.PrepareDetachHoist() }
 	njHooks.afterFold = func(ibs *IntraBlockState) { ibs.ArmDetachHoist() }
 	njHooks.beforeRoot = func(ibs *IntraBlockState) {
+		for _, a := range hoistBlockLateCredits {
+			ibs.AddBalance(a, new(uint256.Int))
+		}
 		if ibs.hoist != nil {
 			r.late = len(ibs.hoist.late)
 		}

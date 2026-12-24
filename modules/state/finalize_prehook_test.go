@@ -84,7 +84,7 @@ func runPrehookEdgeBlock(t *testing.T, nSenders, nRecipients, nTxs int) prehookO
 	ibs.SetAccountPrefetch(pf)
 	ibs.SetDetachedPendingCredits(true)
 	rc := &capturingRootComputer{}
-	ibs.SetRootComputer(rc)
+	ibs.SetRootComputer(testRootComputer(rc))
 	rules := &params.Rules{IsSpuriousDragon: true, IsByzantium: true, IsLondon: true}
 	for i := 0; i < nTxs; i++ {
 		s := senders[i%nSenders]
@@ -164,7 +164,7 @@ func comparePrehook(t *testing.T, tag string, want, got prehookOutcome) {
 	}
 	check("root accounts", want.accts, got.accts)
 	check("root storage", want.stor, got.stor)
-	check("post-state", want.post, got.post)
+	check("post-state", onePart(want.post), onePart(got.post))
 	check("read order", want.reads, got.reads)
 	check("state after the root", want.after, got.after)
 	check("last-resolved address", want.lastAddr, got.lastAddr)

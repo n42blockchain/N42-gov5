@@ -93,6 +93,8 @@ type pendingCredits struct {
 	addrs []types.Address
 	accts []*account.StateAccount
 	bis   []*BalanceIncrease // detached set while the root walk merges the dirty set
+	// indexed: the credits went into a CreditIndex and the lists are empty.
+	indexed bool
 }
 
 // release clears the detached marks once the dirty set is collected.

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
@@ -36,6 +37,33 @@ func SetPrehookCreditIndexForTest(on bool) func() {
 	prev := prehookCreditIndex
 	prehookCreditIndex = on
 	return func() { prehookCreditIndex = prev }
+}
+
+// indexCredits indexes d's credits for a root whose sorted dirty set is dirty,
+// and lists the ones that end empty. nil: the caller puts them into the map as
+// before. That is so when d isn't in address order, or holds a dirty address
+// (the detach leaves those out): a map would settle such a double entry, two
+// lists would give the root two operations for one key.
+func (s *IntraBlockState) indexCredits(d *pendingCredits, dirty []types.Address) (*CreditIndex, []types.Address) {
+	t0 := time.Now()
+	x, empty := newCreditIndex(d.addrs, d.accts)
+	if x == nil || x.holdsAny(dirty) {
+		creditIndexRefused.Add(1)
+		return nil, nil
+	}
+	s.rootPrep.Credits, s.rootPrep.CredIndex = x.Len(), time.Since(t0)
+	creditIndexTaken.Add(1)
+	return x, empty
+}
+
+// creditIndexTaken counts the roots with an index, creditIndexRefused those
+// whose credits were unfit for one (indexCredits), which must stay 0.
+var creditIndexTaken, creditIndexRefused atomic.Uint64
+
+// CreditIndexStats returns how many roots kept their credits in an index, and
+// how many could not because the credits were unfit for one (since start).
+func CreditIndexStats() (taken, refused uint64) {
+	return creditIndexTaken.Load(), creditIndexRefused.Load()
 }
 
 // CreditIndex is a read-only set of accounts, sorted by address. Any number of

@@ -39,10 +39,10 @@ func TestShardedOpsAreTodays(t *testing.T) {
 			storage[a] = map[types.Hash]*uint256.Int{k: uint256.NewInt(uint64(i)), {1}: nil}
 		}
 	}
-	want := buildRootOpsToday(accounts, storage)
+	want := buildRootOpsToday(accounts, nil, storage)
 	for _, w := range []int{2, 3, 16, 64} {
 		SetRootOpsWorkersForTest(w)
-		if d := diffOps(want, buildRootOpsToday(accounts, storage)); d != "" {
+		if d := diffOps(want, buildRootOpsToday(accounts, nil, storage)); d != "" {
 			t.Fatalf("%d workers: %s", w, d)
 		}
 		SetRootOpsWorkersForTest(0)
@@ -53,7 +53,7 @@ func TestShardedOpsAreTodays(t *testing.T) {
 // are ordered by the rest.
 func TestOpsBucketSortEqualPrefix(t *testing.T) {
 	rng := rand.New(rand.NewSource(6))
-	ops := buildAccountOps(map[types.Address]*account.StateAccount{}, 300)
+	ops := buildAccountOps(map[types.Address]*account.StateAccount{}, nil, 300)
 	for i := 0; i < 300; i++ {
 		op := accountOp(types.Address{byte(i), byte(i >> 8)}, nil)
 		copy(op.KeyHash[:8], []byte{7, 1, 2, 3, 4, 5, 6, byte(rng.Intn(3))})

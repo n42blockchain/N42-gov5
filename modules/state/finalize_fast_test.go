@@ -108,7 +108,7 @@ func runFFBlock(t *testing.T, seed int64, nAccts, nOps int, detach bool) *ffBloc
 		ibs = New(reader)
 	}
 	rc := &capturingRootComputer{}
-	ibs.SetRootComputer(rc)
+	ibs.SetRootComputer(testRootComputer(rc))
 	rules := &params.Rules{IsSpuriousDragon: true, IsByzantium: true, IsLondon: true}
 	pick := func() types.Address { return addr(rng.Intn(nAccts)) }
 	slot := func() types.Hash { return types.BytesToHash([]byte{byte(1 + rng.Intn(6))}) }

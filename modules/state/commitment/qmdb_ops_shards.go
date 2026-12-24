@@ -9,12 +9,14 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
 	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/modules/state"
 )
 
 // EnvRootOpsWorkers is the number of goroutines that build and sort a
@@ -43,11 +45,13 @@ func SetRootOpsWorkersForTest(n int) func() {
 // counts its ops by the first key byte, the counts give every part its place
 // in each of the 256 buckets, and the buckets are sorted one by one. A key
 // occurs once, so there is only one sorted list.
-func buildOpsSharded(accounts map[types.Address]*account.StateAccount,
+func buildOpsSharded(accounts map[types.Address]*account.StateAccount, credits *state.CreditIndex,
 	storage map[types.Address]map[types.Hash]*uint256.Int, workers int) []qmdb.Op {
 	parts := make([][]qmdb.Op, workers+1)
 	// The map can only be walked by one goroutine; the others hash and encode
 	// what it has found while it goes on.
+	// The accounts of credits need no walk: the workers take them by position.
+	var taken atomic.Int64
 	found := make(chan []foundAccount, len(accounts)/opsFoundBatch+1)
 	counts := make([][257]int, workers+1)
 	each := func(n int, fn func(i int)) {
@@ -60,8 +64,19 @@ func buildOpsSharded(accounts map[types.Address]*account.StateAccount,
 	}
 	each(workers+1, func(w int) {
 		if w < workers {
-			ops := make([]qmdb.Op, 0, len(accounts)/workers*5/4+opsFoundBatch)
+			ops := make([]qmdb.Op, 0, (len(accounts)+credits.Len())/workers*5/4+opsFoundBatch)
 			var vals opsValueBlock
+			for {
+				hi := int(taken.Add(opsFoundBatch))
+				lo := hi - opsFoundBatch
+				if lo >= credits.Len() {
+					break
+				}
+				addrs, accts := credits.Range(lo, min(hi, credits.Len()))
+				for i := range addrs {
+					ops = append(ops, vals.accountOp(addrs[i], accts[i]))
+				}
+			}
 			for batch := range found {
 				for _, e := range batch {
 					ops = append(ops, vals.accountOp(e.addr, e.acct))

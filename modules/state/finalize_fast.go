@@ -118,7 +118,7 @@ func (s *IntraBlockState) collectDirtyParallel(addrs []types.Address, accounts m
 		workers = 1
 	}
 	objs := make([]*stateObject, len(addrs))
-	if ins != nil {
+	if ins != nil || (d.indexed && prehookCutMode > 0) {
 		s.resolveDirtyObjects(addrs, objs, workers)
 	} else {
 		for i, addr := range addrs {

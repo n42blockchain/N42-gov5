@@ -270,7 +270,7 @@ type IntraBlockState struct {
 	// recent computeRootViaComputer call fed to the root computer, so the
 	// leader path can replay the sealed block onto the live tree byte-exactly
 	// (see LastRootDirtySet).
-	lastRootAccounts map[types.Address]*account.StateAccount
+	lastRootAccounts *RootAccounts
 	lastRootStorage  map[types.Address]map[types.Hash]*uint256.Int
 
 	// postLayers: the unwritten-parent snapshots layered on stateReader,
@@ -2036,7 +2036,26 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 	var accounts map[types.Address]*account.StateAccount
 	storage := make(map[types.Address]map[types.Hash]*uint256.Int)
 	var post *PostState
-	if prehookCutMode > 0 && finalizeFastOn && !ltEnabled && len(detached.addrs) > 0 &&
+	// N42_PREHOOK_CREDIT_INDEX (credit_index.go): the detached credits stay
+	// the sorted list they are, beside a map of the dirty set alone.
+	var dirtyAddrs []types.Address
+	var credits *CreditIndex
+	var emptyCredits []types.Address
+	if prehookCreditIndex && finalizeFastOn && !ltEnabled && len(detached.addrs) >= detachMinPending {
+		dirtyAddrs = sortedAddresses(s.stateObjectsDirty)
+		credits, emptyCredits = s.indexCredits(&detached, dirtyAddrs)
+	}
+	if credits != nil {
+		accounts = make(map[types.Address]*account.StateAccount, len(dirtyAddrs))
+		if s.rootPostHook != nil {
+			post = &PostState{accts: &RootAccounts{live: accounts, credits: credits}, storage: storage,
+				wiped: make(map[types.Address]struct{}), code: make(map[types.Hash][]byte)}
+			for _, addr := range emptyCredits {
+				post.wiped[addr] = struct{}{}
+			}
+		}
+		detached = pendingCredits{indexed: true} // nothing left to put in
+	} else if prehookCutMode > 0 && finalizeFastOn && !ltEnabled && len(detached.addrs) > 0 &&
 		len(s.stateObjectsDirty) >= finalizeFastMin {
 		credIns = startCreditInserts(&detached, len(s.stateObjectsDirty)+len(detached.addrs), storage, s.rootPostHook != nil)
 		rp.Cut = true
@@ -2054,7 +2073,9 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 		originalStorage = make(map[types.Address]map[types.Hash]*uint256.Int)
 	}
 
-	dirtyAddrs := sortedAddresses(s.stateObjectsDirty)
+	if dirtyAddrs == nil {
+		dirtyAddrs = sortedAddresses(s.stateObjectsDirty)
+	}
 	rp.Dirty = len(dirtyAddrs)
 	rp.Sort, tStep = stepSince(tStep)
 	if finalizeFastOn && !ltEnabled && len(dirtyAddrs) >= finalizeFastMin {
@@ -2259,7 +2280,7 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 			panic("state root computation failed (commitment+LtHash): " + err.Error())
 		}
 		s.ltHashRoot = ltRoot
-		s.lastRootAccounts, s.lastRootStorage = accounts, storage
+		s.lastRootAccounts, s.lastRootStorage = &RootAccounts{live: accounts}, storage
 		return jmtRoot
 	}
 
@@ -2267,7 +2288,17 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 	var err error
 	hint := s.rootOpsHint
 	s.rootOpsHint = nil
-	if hc, ok := s.rootComputer.(RootOpsHintedComputer); ok && hint != nil {
+	set := &RootAccounts{live: accounts, credits: credits}
+	if post != nil {
+		set = post.accts
+	}
+	ac, takesParts := s.rootComputer.(RootAccountsComputer)
+	if credits != nil && !takesParts {
+		accounts = set.Map()
+	}
+	if credits != nil && takesParts {
+		root, err = ac.ComputeRootAccounts(set, storage, hint)
+	} else if hc, ok := s.rootComputer.(RootOpsHintedComputer); ok && hint != nil {
 		root, err = hc.ComputeRootHinted(accounts, storage, hint)
 	} else {
 		root, err = s.rootComputer.ComputeRoot(accounts, storage)
@@ -2287,7 +2318,7 @@ func (s *IntraBlockState) computeRootViaComputer() types.Hash {
 	// collection is NOT guaranteed to be identical (the collection itself
 	// faults objects and merges journal dirties), and any extra no-op entry
 	// still consumes an append slot and shifts the root.
-	s.lastRootAccounts, s.lastRootStorage = accounts, storage
+	s.lastRootAccounts, s.lastRootStorage = set, storage
 	return root
 }
 
@@ -2431,7 +2462,7 @@ func (s *IntraBlockState) unchangedThisBlock(addr types.Address, obj *stateObjec
 // computeRootViaComputer call fed to the root computer (nil before any call).
 // Used to replay the leader's sealed block onto the live tree byte-exactly.
 func (s *IntraBlockState) LastRootDirtySet() (map[types.Address]*account.StateAccount, map[types.Address]map[types.Hash]*uint256.Int) {
-	return s.lastRootAccounts, s.lastRootStorage
+	return s.lastRootAccounts.Map(), s.lastRootStorage
 }
 
 // DirtyAccountData returns dirty accounts and their storage for leaf journal.

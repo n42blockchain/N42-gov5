@@ -37,6 +37,36 @@ func (mapStateReader) ReadAccountCodeSize(types.Address, types.Hash) (int, error
 type capturingRootComputer struct {
 	accts map[types.Address]*account.StateAccount
 	stor  map[types.Address]map[types.Hash]*uint256.Int
+	set   *RootAccounts // ComputeRootAccounts': the set as it is kept
+}
+
+// ComputeRootAccounts records the whole set, from its two parts.
+func (c *capturingRootComputer) ComputeRootAccounts(a *RootAccounts, s map[types.Address]map[types.Hash]*uint256.Int, _ any) (types.Hash, error) {
+	c.set = a
+	live, credits := a.Parts()
+	all := make(map[types.Address]*account.StateAccount, a.Len())
+	for addr, acc := range live {
+		all[addr] = acc
+	}
+	addrs, accts := credits.Range(0, credits.Len())
+	for i, addr := range addrs {
+		if _, twice := all[addr]; twice {
+			return types.Hash{}, fmt.Errorf("%x is in both parts", addr)
+		}
+		all[addr] = accts[i]
+	}
+	return c.ComputeRoot(all, s)
+}
+
+// onePart is ps with its accounts in one map, to compare post-states whose
+// accounts are kept differently.
+func onePart(ps *PostState) *PostState {
+	if ps == nil || ps.accts == nil {
+		return ps
+	}
+	c := *ps
+	c.accts = &RootAccounts{live: ps.accts.Map()}
+	return &c
 }
 
 func (c *capturingRootComputer) ComputeRoot(a map[types.Address]*account.StateAccount, s map[types.Address]map[types.Hash]*uint256.Int) (types.Hash, error) {

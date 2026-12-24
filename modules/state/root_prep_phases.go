@@ -38,6 +38,11 @@ type RootPrepPhases struct {
 	// the walk's wait for it (part of Loop).
 	Cut               bool
 	CredIns, CredJoin time.Duration
+	// Credits: N42_PREHOOK_CREDIT_INDEX left this many detached credits in an
+	// index instead of the map (0: not taken); CredIndex its build (part of
+	// Sort).
+	Credits   int
+	CredIndex time.Duration
 }
 
 // LastRootPrepPhases returns the split of this state's most recent root
