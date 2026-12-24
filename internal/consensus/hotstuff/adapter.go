@@ -539,7 +539,9 @@ func (h *HotStuff) verifyHeaderWithBatch(chain consensus.ChainHeaderReader, iHea
 			return consensus.ErrUnknownAncestor
 		}
 	}
-	// Sanity: the referenced parent must sit exactly one height below.
+	// The referenced parent must sit exactly one height below. No vote is given before this
+	// holds, so the height of a certified block follows from its chain: the comparison of two
+	// certified blocks by their own heights rests on it (later_certificate.go, d).
 	var wantParentNum uint256.Int
 	wantParentNum.Sub(header.Number, uint256.NewInt(1))
 	if parentHeader.Number == nil || parentHeader.Number.Cmp(&wantParentNum) != 0 {
