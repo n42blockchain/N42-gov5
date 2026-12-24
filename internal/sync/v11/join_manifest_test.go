@@ -10,6 +10,7 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
@@ -45,7 +46,7 @@ func snapPeer(name string, snap *Snapshot) *Peer {
 }
 
 func testSources(peers ...*Peer) *sources {
-	return &sources{ctx: context.Background(), timeout: time.Minute, peers: peers, faults: map[*Peer]int{}, kept: &kept{}, log: log.New()}
+	return &sources{ctx: context.Background(), timeout: time.Minute, slow: time.Minute, peers: peers, faults: map[*Peer]int{}, kept: &kept{}, log: log.New()}
 }
 
 // A first giver with a wrong next_slot costs only its turn: the next one gives the
@@ -275,5 +276,86 @@ func TestTwigsAnswerKeepsToTheBudget(t *testing.T) {
 		if chunks, end, err := ReadTwigs(&own, req); err != nil || len(chunks) == 0 || end == nil {
 			t.Errorf("budget %d, a server's answer: %d twigs, %v", tc.budget, len(chunks), err)
 		}
+	}
+}
+
+// slowPeer lets every answer of p take this long, with one entry only. A twig comes
+// with an END for the byte budget.
+func slowPeer(p *Peer, after time.Duration, asked *int) *Peer {
+	return &Peer{Name: p.Name, Open: func(ctx context.Context, proto string, raw []byte) (io.ReadCloser, error) {
+		*asked++
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(after):
+		}
+		switch proto {
+		case syncwire.ProtocolQMDBTwigs:
+			req, err := syncwire.DecodeTwigsRequest(raw)
+			if err != nil {
+				return nil, err
+			}
+			req.MaxBytes = 1
+			raw = req.Encode()
+		case syncwire.ProtocolQMDBManifest:
+			req, err := syncwire.DecodeManifestRequest(raw)
+			if err != nil {
+				return nil, err
+			}
+			req.Count = 1
+			raw = req.Encode()
+		}
+		return p.Open(ctx, proto, raw)
+	}}
+}
+
+// A source with short or slow answers is asked last, without a fault. When all of
+// them are slow with little in them, the step ends and keeps what was fetched.
+func TestSlowSourcesDoNotHoldAStep(t *testing.T) {
+	synctest.Test(t, testSlowSources) // on a clock of its own: the load of the machine is no part of it
+}
+
+func testSlowSources(t *testing.T) {
+	snap := testSnapshot(t, 19*syncwire.TwigSize+9, false)
+	roots := make([]syncwire.TwigRoots, len(snap.Twigs))
+	for i := range roots {
+		roots[i] = snap.Twigs[i].Roots
+	}
+	opts := JoinOptions{TwigBatch: 4, ManifestPage: 4}
+	var a, b int
+
+	short := snapPeer("short", snap)
+	src := testSources(&Peer{Name: "short", Open: func(ctx context.Context, proto string, raw []byte) (io.ReadCloser, error) {
+		r, err := slowPeer(short, 0, &a).Open(ctx, proto, raw)
+		if err != nil {
+			return nil, err
+		}
+		reply, err := io.ReadAll(r)
+		return io.NopCloser(bytes.NewReader(reply[:len(reply)-3])), err // the END is cut off
+	}}, snapPeer("next", snap))
+	if twigs, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || len(twigs) != 20 || a != 1 || len(src.faults) != 0 {
+		t.Errorf("short answers: asked %d times, %d twigs, %d with faults, %v", a, len(twigs), len(src.faults), err)
+	}
+
+	a = 0
+	src = testSources(slowPeer(snapPeer("slow", snap), 30*time.Second, &a))
+	src.slow = 20 * time.Second
+	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err == nil || settled(err) || a != poorAnswers || src.kept.n != poorAnswers {
+		t.Errorf("one slow source: asked %d times, %d twigs kept, %v", a, src.kept.n, err)
+	}
+	// Another one takes over before that.
+	a = 0
+	src = testSources(slowPeer(snapPeer("slow", snap), 30*time.Second, &a), snapPeer("next", snap))
+	src.slow = 20 * time.Second
+	if _, err := src.twigs(snap.PivotHash, snap.NextSlot, roots, opts); err != nil || a != 1 {
+		t.Errorf("a slow source and another one: asked %d times, %v", a, err)
+	}
+
+	// One source has a bounded time for all pages of the manifest.
+	a, b = 0, 0
+	src = testSources(slowPeer(snapPeer("slow", snap), 30*time.Second, &a), failing(snapPeer("next", snap), &b, nil, func(int) bool { return false }))
+	src.timeout = 40 * time.Second
+	if _, got, err := src.manifest(snap.Pivot, snap.PivotHash, snap.Root, opts); err != nil || len(got) != 20 || a != 14 || b == 0 {
+		t.Errorf("slow pages: asked %d and %d times, %d roots, %v", a, b, len(got), err)
 	}
 }
