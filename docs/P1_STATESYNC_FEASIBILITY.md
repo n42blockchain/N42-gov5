@@ -75,7 +75,7 @@ an unknown factor.
 
 A node serves its state only with `--sync.serve-state` (off by default, refused on a validator). Since then
 `prev` is let go when the next build begins, not when it ends, and two builds are at least 10 minutes
-apart. So a pivot chosen just before a refresh lives for at least 512 blocks, one build less than below.
+apart (30 seconds after a failed one while nothing is served). A build waits for the readers of `prev`. So a pivot chosen just before a refresh lives for at least 512 blocks, one build less than below.
 
 `Server` keeps `cur` and `prev` (server.go:191-192); refresh when head >= cur.Pivot + 512 (:242),
 build ~3 min, then cur -> prev. A pivot chosen just before a refresh stays servable for at least
