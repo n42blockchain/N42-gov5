@@ -67,19 +67,26 @@ func (e *ConsensusEngine) readMarker() (num uint64, hash types.Hash, present boo
 // noteSource takes a verified CommitQC into the vote rule. Caller must hold e.mu.
 func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 	if e.ch.commits.widens(qc.BlockHash, qc.View) {
-		marker := types.Hash{}
-		if e.ch.chain != nil {
-			marker = e.canonicalHeadHash()
-		}
-		e.ch.commits.note(qc.BlockHash, qc.View, func(h types.Hash) bool { return h == marker || e.heldCommit(h) })
-		if l := &e.ch.later; len(l.fresh) < maxLaterFresh {
-			l.fresh = append(l.fresh, qc.BlockHash)
-		}
+		e.noteViews(qc)
+		e.keepCommit(qc)
 	}
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
 	}
 	e.noteVerifiedCommit(qc.BlockHash, qc.View)
+}
+
+// noteViews keeps the view of a verified CommitQC for the comparison with later certificates.
+// Caller must hold e.mu.
+func (e *ConsensusEngine) noteViews(qc *QuorumCertificate) {
+	marker := types.Hash{}
+	if e.ch.chain != nil {
+		marker = e.canonicalHeadHash()
+	}
+	e.ch.commits.note(qc.BlockHash, qc.View, func(h types.Hash) bool { return h == marker || e.heldCommit(h) })
+	if l := &e.ch.later; len(l.fresh) < maxLaterFresh {
+		l.fresh = append(l.fresh, qc.BlockHash)
+	}
 }
 
 // sourceOfCommits reports whether the member has a source of the committed head or

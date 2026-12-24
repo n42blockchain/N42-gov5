@@ -2260,6 +2260,7 @@ func (s *Service) recoverState() error {
 	// The active epoch may have reached disk before its round checkpoint.
 	// Never seed an already-restored validator set back into an earlier epoch.
 	ce := s.engine.Engine()
+	s.loadKeptCommits(ce) // before a record is written, which writes the list too
 	if ce != nil {
 		epoch, length := ce.epochManager.CurrentEpoch(), ce.epochManager.epochLength
 		if epoch > 0 && length > 0 {
@@ -2347,6 +2348,7 @@ func (s *Service) recoverState() error {
 	tcDropped, jcDropped := ce.RestoreEntryCertificates(state.EntryTC, state.EntryJC)
 	qcDropped := ce.RestoreEntryQC(state.EntryQC)
 	undecidedDropped := ce.restoreUndecidedCommit(state.UndecidedCommit)
+	ce.noteKeptCommits()
 	if tcDropped || jcDropped || qcDropped || undecidedDropped {
 		if tcDropped {
 			state.EntryTC = nil

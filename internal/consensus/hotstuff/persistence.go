@@ -128,6 +128,9 @@ type ConsensusState struct {
 	// what they were when this state was taken, in memory only: see offOtherChain.
 	others *atomic.Pointer[[]types.Hash]
 	seen   *[]types.Hash
+	// kept is the engine's list of commits written beside the record, no part of it
+	// (kept_commits.go).
+	kept *atomic.Pointer[[]QuorumCertificate]
 
 	// SealReservedView/SealReservedHash reserve, on profile 1, the view of
 	// the last block this leader sealed and released (pushed or written,
@@ -202,6 +205,9 @@ type committedQCCheck func(qc *QuorumCertificate) (ok, checked bool)
 // two different certificates for the same view and block, the committed QC
 // that verifies under check (nil: no check, the incoming copy is kept).
 func saveConsensusStateChecked(tx kv.RwTx, state *ConsensusState, check committedQCCheck) error {
+	if err := state.saveKeptCommits(tx); err != nil {
+		return err
+	}
 	state, err := mergeMonotonic(tx, state, check)
 	if err != nil {
 		return err

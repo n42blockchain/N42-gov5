@@ -545,6 +545,8 @@ type ConsensusEngine struct {
 	// list is stored with the engine mutex held; the writers of the consensus record read
 	// it without (offOtherChain).
 	others atomic.Pointer[[]types.Hash]
+	// kept are the CommitQCs still to be compared, by view (kept_commits.go).
+	kept atomic.Pointer[[]QuorumCertificate]
 }
 
 // VoteJournal persists the engine's safety state. Implementations MUST make the
@@ -583,6 +585,7 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		VoteFloorPending:    e.floorPending,
 		LeastVoteFloor:      max(e.leastFloor, e.collectedFloor),
 		others:              &e.others,
+		kept:                &e.kept,
 		seen:                e.others.Load(),
 		SealReservedView:    e.sealReservedView,
 		SealReservedHash:    e.sealReservedHash,
