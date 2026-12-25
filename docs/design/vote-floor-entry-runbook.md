@@ -22,7 +22,7 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
     foreign datadir, a CP1 snapshot start, also after one start without a floor). Such a member signs
     nothing until it holds a commit above F, so it has to follow the others. Prep members never start that way: the launcher's `init` copies the source
     datadir's `chaindata/mdbx.dat`, and t-final-nowit carries the record (view 14,741,721, lock and
-    committed QC 14,741,720; `nowit/hsinspect-nowit.txt`). A build with `--consensus.replay-head` refuses
+    committed QC 14,741,720; `nowit/hsinspect-nowit.txt`). A build with `--consensus.first-start-head` refuses
     every start of a validator on that record, with or without a floor: it shows no vote, Timeout or floor
     of the key (docs/REPLAY_V2_PROFILE1.md, "The replay's consensus record is not a vote journal");
   - E is less than 200 views (`FloorEntryMinGap`) above the member's view, or the member is already at

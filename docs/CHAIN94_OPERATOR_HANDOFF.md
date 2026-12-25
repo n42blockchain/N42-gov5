@@ -89,26 +89,34 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   - The state is kept. All members get new datadirs, copies of one replay output
     with the same head (number and hash), and start with the same
     `--consensus.vote-floor F`, above every view that any of the keys may have
-    signed (section 5, "A floor for a lost record"), and with `--consensus.replay-head` (docs/REPLAY_V2_PROFILE1.md). The
+    signed (section 5, "A floor for a lost record"), and with `--consensus.first-start-head` (docs/REPLAY_V2_PROFILE1.md). The
     head of the output must not be below the highest block that any old datadir
     shows as committed. If the output ends lower, stop and ask.
   - The state may be given up, as on a test chain: a new genesis with another
     genesis hash, and new datadirs.
 
   Keep the old datadirs and their records as they are, and never start them again.
-- `--consensus.replay-head` may also be given while some members go on in their old datadirs, if the
-  chain stands at exactly this head. Show and write down all of this before the first start:
-  - The old datadir of every key was read, those of the running members too. None shows a certificate,
-    a vote, a commit vote or an own proposal for a block above the head. Timeouts and NewViews may be
-    higher. If one datadir cannot be read, do not give the flag: stop and ask.
-  - The old datadir of each member that begins anew is never started again, and its process is gone.
-  - The members that run are fewer than a quorum, and stay so until the new ones start.
-  - All that begin anew get the same F, above every view that any key may have signed.
-  - The chain's owner has named the head, F and the members in writing.
+- Some members may also begin anew with `--consensus.first-start-head` beside others that go on in their
+  old datadirs. P is the head that the flag names. C is the highest block that any old datadir shows as
+  committed or has a commit certificate for. Show and write down all of this before the first start:
+  1. The old datadir of every key was read, those of the members that go on too. C is P or stands on P.
+     Each member that goes on holds C and its certificate, with its lock at C or above. If a datadir
+     shows a first-round certificate above C, a member that goes on holds it too. If one datadir cannot be read, or
+     one of these does not hold: do not give the flag, stop and ask.
+  2. The members that go on use their own latest datadir, never a copy. All of them are up, and all of
+     them stay up until the phase ends.
+  3. The flag goes to so few members that no quorum can form without every member that goes on. With seven
+     members of which 0 and 1 go on, that is three members at most. All other members stay off.
+  4. The old datadir of each member that begins anew is never started again, and its process is gone.
+     All that begin anew get the same F, above every view that any key may have signed.
+  5. The chain's owner has named P, C, F and the members in writing.
+
+  The phase ends with the first commit above F that all running members hold. From then on nobody gets
+  the flag. The other members start after it, with F alone. If a member that goes on is lost before the
+  end, or one that began anew loses its datadir, stop all members and ask.
 
   A key gets the flag once, in whatever datadir: once it has signed after such a start, its next new
-  datadir starts with a floor alone. Once the chain has committed a block above the head, nobody
-  gets the flag any more. The datadir must be the output of a replay; one made by
+  datadir starts with a floor alone. The datadir must be the output of a replay; one made by
   `n42 init-snapshot` is refused.
 - With one vote store, a Timeout in view 1 leaves no other trace in the
   datadir, so floor 0 is given once, at the first start, and then removed. For
@@ -215,7 +223,7 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
 - Never start an older version on a data directory whose member waits, abstains or
   is halted.
 - While that file is there, a start with `--consensus.vote-floor 0` or
-  `--consensus.replay-head` that would end the member's abstention is refused,
+  `--consensus.first-start-head` that would end the member's abstention is refused,
   and nothing is written. Without the flag the member starts halted. A member
   with its own vote record starts halted also with a flag that was left in the
   command, unless it waits above an own message.
@@ -452,8 +460,7 @@ Each member goes through the steps below, inside the window.
    for a commit above the floor". If so many members abstain that no commit can
    be made, stop and ask the developers; section 2, on more than f members
    without a usable record, says why. Never go back to an older binary while
-   a member waits: the pin reads the record, but signs timeouts again and takes
-   the floor from reports alone. Never reuse a key that signed on another
+   a member waits: an older binary does not keep the wait. Never reuse a key that signed on another
    copy of the datadir. How to read F and q: see "Reading F and q" below.
    Three known limits of main after a restart. They cost a little time or a
    repeated request, need no action, and do not concern the pin:
