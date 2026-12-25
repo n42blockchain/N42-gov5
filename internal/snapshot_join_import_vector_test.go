@@ -149,13 +149,13 @@ func importVectorChain(t *testing.T, omitCounts bool) (*p1Fixture, string, *bloc
 		}
 		if uint64(i+1) == f.pivot {
 			// The state half of the bundle, read while P is the applied head.
-			if _, err := snapshotjoin.StageState(ctx, f.src.db, stage, snapshotjoin.ExportOptions{ChainID: f.cfg.ChainID.Uint64()}); err != nil {
+			if _, err := snapshotjoin.StageState(ctx, f.src.db, stage, snapshotjoin.ExportOptions{Format: snapshotjoin.ManifestFormat1, ChainID: f.cfg.ChainID.Uint64()}); err != nil {
 				t.Fatalf("stage the state at P: %v", err)
 			}
 		}
 	}
 	dir := filepath.Join(t.TempDir(), "bundle")
-	if _, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, dir, snapshotjoin.ExportOptions{OmitEmptyCounts: omitCounts}); err != nil {
+	if _, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, dir, snapshotjoin.ExportOptions{Format: snapshotjoin.ManifestFormat1, OmitEmptyCounts: omitCounts}); err != nil {
 		t.Fatalf("finish the bundle: %v", err)
 	}
 	return f, dir, f.blocks[f.pivot+1], sender
