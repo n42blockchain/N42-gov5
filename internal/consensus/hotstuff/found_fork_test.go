@@ -1040,7 +1040,7 @@ func TestHaltedStartWithoutACommitIsRefused(t *testing.T) {
 			{"floor 0, empty datadir", "--consensus.vote-floor 0", func(m *ffMember) {
 				m.db, m.flags = memdb.NewTestDB(t), floor(0)
 			}},
-			{"replayed head", "--consensus.replay-head", func(m *ffMember) {
+			{"replayed head", "--consensus.first-start-head", func(m *ffMember) {
 				m.update(func(tx kv.RwTx) error {
 					rawdb.WriteHeadHeaderHash(tx, m.chain[4].Hash())
 					if marked, err := SaveReplayState(tx, 4, rhState(m.commits[4])); err != nil || !marked {
@@ -1049,7 +1049,7 @@ func TestHaltedStartWithoutACommitIsRefused(t *testing.T) {
 					return nil
 				})
 				m.flags = func(s *Service) error {
-					return errors.Join(s.SetOperatorVoteFloor(24), s.SetOperatorReplayHead(m.chain[4].Hash()))
+					return errors.Join(s.SetOperatorVoteFloor(24), s.SetFirstStartHead(NamedHead{Number: m.chain[4].Number.Uint64(), Hash: m.chain[4].Hash()}))
 				}
 			}},
 		} {
@@ -1223,7 +1223,7 @@ func TestHaltedMemberWithItsRecordStarts(t *testing.T) {
 			},
 			"replayed head": func(m *ffMember) func(*Service) error {
 				return func(s *Service) error {
-					return errors.Join(s.SetOperatorVoteFloor(24), s.SetOperatorReplayHead(m.chain[4].Hash()))
+					return errors.Join(s.SetOperatorVoteFloor(24), s.SetFirstStartHead(NamedHead{Number: m.chain[4].Number.Uint64(), Hash: m.chain[4].Hash()}))
 				}
 			},
 		} {

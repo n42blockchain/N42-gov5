@@ -150,7 +150,7 @@ func (c leftOverFloor) play(t *testing.T, starts int, head *types.Hash, flagLeft
 			}
 		}) {
 			floorLeftOut = floorLeftOut || strings.Contains(line, "--consensus.vote-floor has no effect")
-			headLeftOut = headLeftOut || strings.Contains(line, "--consensus.replay-head has no effect")
+			headLeftOut = headLeftOut || strings.Contains(line, "--consensus.first-start-head has no effect")
 		}
 		// The first start puts a floor that binds into the record.
 		if want := c.LeftOut || k > 0; floorLeftOut != want {

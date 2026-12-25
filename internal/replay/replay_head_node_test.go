@@ -6,6 +6,7 @@ package replay
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,7 @@ import (
 )
 
 // A whole validator node starts on the output of a replay with
-// --consensus.vote-floor and --consensus.replay-head as a member locked on the
+// --consensus.vote-floor and --consensus.first-start-head as a member locked on the
 // replayed head, and the next start needs no flag.
 func TestNodeStartsFromTheReplayedHead(t *testing.T) {
 	env := p1xNewEnv(t, p1xEth(1000))
@@ -53,7 +54,7 @@ func TestNodeStartsFromTheReplayedHead(t *testing.T) {
 	start := func(floor *uint64, hash string, check func(*hotstuff.ConsensusState, *hotstuff.ReplayHead)) error {
 		cfg := &conf.Config{
 			NodeCfg: conf.NodeConfig{Profile: "n42", Chain: "private", DataDir: dir, KeyStoreDir: keys, Miner: true,
-				ConsensusNoMemberList: true, ConsensusVoteFloor: floor, ConsensusReplayHead: hash},
+				ConsensusNoMemberList: true, ConsensusVoteFloor: floor, ConsensusFirstStartHead: hash},
 			P2PCfg: &conf.P2PConfig{NoDiscovery: true, LocalIP: "127.0.0.1"},
 		}
 		cfg.MobileVerifyCfg = conf.DefaultMobileVerifyCfg() // no HTTP address
@@ -78,6 +79,6 @@ func TestNodeStartsFromTheReplayedHead(t *testing.T) {
 		require.Zero(t, st.LastVotedView)
 		require.Nil(t, mark)
 	}
-	require.NoError(t, start(&floor, head.hash.Hex(), member))
+	require.NoError(t, start(&floor, fmt.Sprintf("%d:%s", head.chainHead, head.hash.Hex()), member))
 	require.NoError(t, start(nil, "", member))
 }

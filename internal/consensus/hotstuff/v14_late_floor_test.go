@@ -40,7 +40,7 @@ func (n *lostNet) start(i int, db kv.RwDB, floor *uint64) error {
 	return n.startFrom(i, db, floor, nil)
 }
 
-// startFrom is start with --consensus.replay-head, nil for none.
+// startFrom is start with --consensus.first-start-head, nil for none.
 func (n *lostNet) startFrom(i int, db kv.RwDB, floor *uint64, head *types.Hash) error {
 	n.t.Helper()
 	e := n.fresh(i)
@@ -54,7 +54,7 @@ func (n *lostNet) startFrom(i int, db kv.RwDB, floor *uint64, head *types.Hash) 
 		}
 	}
 	if head != nil {
-		if err := s.SetOperatorReplayHead(*head); err != nil {
+		if err := s.SetFirstStartHead(NamedHead{Number: 1, Hash: *head}); err != nil {
 			n.t.Fatal(err)
 		}
 	}

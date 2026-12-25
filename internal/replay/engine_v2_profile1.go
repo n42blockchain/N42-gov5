@@ -98,7 +98,7 @@ func (e *EngineV2) p1Flush(tx kv.RwTx) error {
 	}
 	if !marked && !e.p1Unmarked {
 		e.p1Unmarked = true
-		log.Warn("Replay v2: the consensus record that was here has no replay mark, or a member used it; the output is not marked either, and no validator can start on its head with --consensus.replay-head. For that, replay into a new directory")
+		log.Warn("Replay v2: the consensus record that was here has no replay mark, or a member used it; the output is not marked either, and no validator can start on its head with --consensus.first-start-head. For that, replay into a new directory")
 	}
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], e.p1SrcTime)

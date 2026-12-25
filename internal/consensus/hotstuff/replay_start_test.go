@@ -84,7 +84,11 @@ func rsUpdate(t *testing.T, db kv.RwDB, f func(kv.RwTx) error) {
 
 // startFrom is start with the hash of the replayed head.
 func (n *opNode) startFrom(floor *uint64, hash types.Hash) error {
-	n.replayHead = &hash
+	return n.startFromHead(floor, NamedHead{Number: rsHead, Hash: hash})
+}
+
+func (n *opNode) startFromHead(floor *uint64, head NamedHead) error {
+	n.replayHead = &head
 	defer func() { n.replayHead = nil }()
 	return n.start(floor)
 }
@@ -132,7 +136,7 @@ func TestReplayStartFleet(t *testing.T) {
 					}
 					e, out, s := feMember(t, f.setup, i, f.dbs[i], floor, FloorEntryOff)
 					if named {
-						if err := s.SetOperatorReplayHead(head); err != nil {
+						if err := s.SetFirstStartHead(NamedHead{Number: rsHead, Hash: head}); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -207,6 +211,7 @@ func TestReplayStartRefusals(t *testing.T) {
 		change func(*testing.T, *opNode, []types.Hash)
 		floor  *uint64
 		hash   func([]types.Hash) types.Hash
+		number uint64 // rsHead for 0
 		want   string
 	}{
 		{name: "wrong hash", hash: func(h []types.Hash) types.Hash { return h[rsHead-1] }, want: "the head of the replay is block 5"},
@@ -264,13 +269,14 @@ func TestReplayStartRefusals(t *testing.T) {
 				}
 				return writeConsensusState(tx, saved)
 			})
-		}, hash: func(h []types.Hash) types.Hash { return h[rsHead-1] }, want: "not the replay's any more"},
+		}, hash: func(h []types.Hash) types.Hash { return h[rsHead-1] }, number: rsHead - 1, want: "not the replay's any more"},
 		{name: "PrepareQC in the mark", floor: opFloor(24), change: mark(func(t *testing.T, head *ReplayHead) {
 			head.QC = p1VoteQC(t, newTestSetup(t, 4), p1TestIdentity, rsHead, head.QC.BlockHash)
 		}), want: "does not verify"},
 		{name: "view of the CommitQC", floor: opFloor(24), change: mark(func(t *testing.T, head *ReplayHead) {
 			head.QC.View = 4
 		}), want: "names view 5"},
+		{name: "other number", floor: opFloor(24), number: rsHead + 1, want: "the head of the replay is block 5"},
 	} {
 		if c.floor == nil && c.name != "no floor" {
 			c.floor = opFloor(24)
@@ -287,7 +293,11 @@ func TestReplayStartRefusals(t *testing.T) {
 					hash = c.hash(hashes)
 				}
 				before := rsTable(t, n.db)
-				err := n.startFrom(c.floor, hash)
+				number := c.number
+				if number == 0 {
+					number = rsHead
+				}
+				err := n.startFromHead(c.floor, NamedHead{Number: number, Hash: hash})
 				if !errors.Is(err, ErrReplayStart) || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "nil") {
 					t.Fatalf("%v, want refused with %q", err, c.want)
 				}
@@ -372,7 +382,7 @@ func TestReplayStartRefusedByStart(t *testing.T) {
 	setup, db := newTestSetup(t, 4), memdb.NewTestDB(t)
 	rsOutput(t, setup, db)
 	_, _, s := feMember(t, setup, 1, db, opFloor(24), FloorEntryOff)
-	if err := s.SetOperatorReplayHead(types.Hash{1}); err != nil {
+	if err := s.SetFirstStartHead(NamedHead{Number: 1, Hash: types.Hash{1}}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "votes")
@@ -388,7 +398,7 @@ func TestReplayStartRefusedByStart(t *testing.T) {
 	}
 	head := rhHead(t, db).QC.BlockHash
 	_, _, s = feMember(t, setup, 1, db, opFloor(1008), FloorEntryDirect)
-	if err := s.SetOperatorReplayHead(head); err != nil {
+	if err := s.SetFirstStartHead(NamedHead{Number: rsHead, Hash: head}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Start(); !errors.Is(err, ErrReplayStart) || !strings.Contains(err.Error(), "floor-entry direct") {
@@ -522,10 +532,10 @@ func TestReplayStartOffProfile1(t *testing.T) {
 	base, _ := newTestServiceWithDB(t, setup)
 	rsOutput(t, setup, base.db)
 	s, _, _ := e7aService(t, setup, base)
-	if err := s.SetOperatorReplayHead(types.Hash{}); err == nil {
+	if err := s.SetFirstStartHead(NamedHead{Number: 1, Hash: types.Hash{}}); err == nil {
 		t.Fatal("a zero hash was taken")
 	}
-	if err := s.SetOperatorReplayHead(types.Hash{1}); err != nil {
+	if err := s.SetFirstStartHead(NamedHead{Number: 1, Hash: types.Hash{1}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.recoverState(); !errors.Is(err, ErrReplayStart) {
@@ -551,7 +561,7 @@ func TestReplayStartWithTheSameCommand(t *testing.T) {
 				head := rsOutput(t, n.setup, n.db)[rsHead]
 				for i, warnings := range []int{0, 1, 1} {
 					var err error
-					lines := testlog.Lines(t, "--consensus.replay-head has no effect", func() { err = n.startFrom(opFloor(24), head) })
+					lines := testlog.Lines(t, "--consensus.first-start-head has no effect", func() { err = n.startFrom(opFloor(24), head) })
 					if err != nil || len(lines) != warnings {
 						t.Fatalf("start %d: %v, %d warnings, want %d", i+1, err, len(lines), warnings)
 					}

@@ -166,10 +166,11 @@ type NodeConfig struct {
 	// valid (the key never signed anything).
 	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
 
-	// ConsensusReplayHead (--consensus.replay-head) is the hash of the replayed
-	// head that every member of a Profile-1 chain starts from; "" = unset. See
+	// ConsensusFirstStartHead (--consensus.first-start-head) names the replayed
+	// head that every member of a Profile-1 chain starts from, <number>:<hash>;
+	// "" = unset. Command line only: no config file reads or writes it. See
 	// docs/REPLAY_V2_PROFILE1.md, "Live continuation".
-	ConsensusReplayHead string `json:"consensus_replay_head,omitempty" yaml:"consensus_replay_head,omitempty"`
+	ConsensusFirstStartHead string `json:"-" yaml:"-"`
 
 	// ConsensusFloorFromReports (--consensus.floor-from-reports) lets a Profile-1
 	// validator without a vote floor take one from the view reports of the others.

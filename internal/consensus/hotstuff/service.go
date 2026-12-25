@@ -708,10 +708,10 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
-	// operatorReplayHead is --consensus.replay-head, nil = not set.
+	// firstStartHead is --consensus.first-start-head, nil = not set.
 	// replayStart: this start is from that head (replay_start.go).
-	operatorReplayHead *types.Hash
-	replayStart        bool
+	firstStartHead *NamedHead
+	replayStart    bool
 	// floorEntryMode is the --consensus.floor-entry prototype switch
 	// (floor_entry.go); off by default.
 	floorEntryMode FloorEntryMode

@@ -660,7 +660,7 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if err := checkVoteFloorNeedsMiner(&cfg.NodeCfg); err != nil {
 		return nil, err
 	}
-	if err := checkReplayHead(&cfg.NodeCfg); err != nil {
+	if err := checkFirstStartHead(&cfg.NodeCfg); err != nil {
 		return nil, err
 	}
 
@@ -2255,12 +2255,12 @@ func (n *Node) Start() error {
 				return fmt.Errorf("configure hotstuff vote floor: %w", err)
 			}
 		}
-		if v := n.config.NodeCfg.ConsensusReplayHead; v != "" {
-			hash, err := parseReplayHead(v)
+		if v := n.config.NodeCfg.ConsensusFirstStartHead; v != "" {
+			head, err := parseFirstStartHead(v)
 			if err != nil {
 				return err
 			}
-			if err := svc.SetOperatorReplayHead(hash); err != nil {
+			if err := svc.SetFirstStartHead(head); err != nil {
 				return fmt.Errorf("configure the start from a replayed head: %w", err)
 			}
 		}
@@ -2332,8 +2332,8 @@ func (n *Node) Start() error {
 		}
 	} else if n.config.NodeCfg.ConsensusVoteFloor != nil {
 		return errVoteFloorNoService
-	} else if n.config.NodeCfg.ConsensusReplayHead != "" {
-		return errReplayHeadNoService
+	} else if n.config.NodeCfg.ConsensusFirstStartHead != "" {
+		return errFirstStartNoService
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
 	}

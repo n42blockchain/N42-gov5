@@ -42,10 +42,6 @@ var guardedSettings = []guardedSetting{
 		},
 	},
 	{
-		key: "node.consensus_replay_head", flags: []string{"consensus.replay-head"},
-		value: func(c *conf.Config) string { return c.NodeCfg.ConsensusReplayHead }, canon: strings.ToLower,
-	},
-	{
 		key: "node.miner", flags: []string{"engine.miner", "mine"},
 		value: func(c *conf.Config) string { return strconv.FormatBool(c.NodeCfg.Miner) },
 	},

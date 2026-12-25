@@ -27,7 +27,6 @@ func overrideRun(t *testing.T, yaml string, args ...string) (conf.Config, error)
 				cfg.NodeCfg.ConsensusVoteFloor = &v
 				return nil
 			}},
-			&cli.StringFlag{Name: "consensus.replay-head", Destination: &cfg.NodeCfg.ConsensusReplayHead},
 			&cli.BoolFlag{Name: "engine.miner", Destination: &cfg.NodeCfg.Miner},
 			&cli.StringFlag{Name: "engine.etherbase", Destination: &cfg.Miner.Etherbase},
 			&cli.StringFlag{Name: "data.dir", Value: "./n42data", Destination: &cfg.NodeCfg.DataDir},
@@ -63,8 +62,6 @@ func TestConfigFileMustNotOverrideExplicitFlag(t *testing.T) {
 	}{
 		{"floor lowered", "node:\n  consensus_vote_floor: 50\n", []string{"--consensus.vote-floor", "100"},
 			[]string{`--consensus.vote-floor gives "100"`, `node.consensus_vote_floor "50"`}},
-		{"replayed head changed", "node:\n  consensus_replay_head: \"0xbb\"\n", []string{"--consensus.replay-head", "0xaa"},
-			[]string{`--consensus.replay-head gives "0xaa"`, `node.consensus_replay_head "0xbb"`}},
 		{"floor dropped", "node:\n  consensus_vote_floor: null\n", []string{"--consensus.vote-floor", "100"},
 			[]string{`--consensus.vote-floor gives "100"`, `node.consensus_vote_floor "unset"`}},
 		{"floor zero raised", "node:\n  consensus_vote_floor: 5\n", []string{"--consensus.vote-floor", "0"},

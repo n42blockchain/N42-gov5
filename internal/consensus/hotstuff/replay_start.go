@@ -3,12 +3,14 @@
 //
 // The start of a chain from the head of a replay (profile 1). All its members
 // start there together, so nobody else could make the commit that ends an
-// abstention. With a floor above 0 and --consensus.replay-head naming the
+// abstention. With a floor above 0 and --consensus.first-start-head naming the
 // replayed head, a member ends its abstention at the start instead, locked on
 // the CommitQC of that head. By naming the hash the operator states:
 //
 //	a. every member of the chain starts from this head, or from a state derived
-//	   from the run that starts here;
+//	   from the run that starts here, or some members go on in their old
+//	   directories under the conditions of docs/CHAIN94_OPERATOR_HANDOFF.md,
+//	   section 2;
 //	b. whatever any key signed above this head before is void: no directory
 //	   that holds it is ever started again, and none of its blocks was final;
 //	c. the floor is above every view in which any of the keys signed anything,
@@ -32,8 +34,8 @@ import (
 )
 
 var (
-	// ErrReplayStart: --consensus.replay-head does not fit this start.
-	ErrReplayStart = errors.New("consensus.replay-head refused")
+	// ErrReplayStart: --consensus.first-start-head does not fit this start.
+	ErrReplayStart = errors.New("consensus.first-start-head refused")
 	// ErrHaltedStart: a halted member is started with floor 0 or from a replayed head.
 	ErrHaltedStart = errors.New("start refused while the safety halt file is there")
 	// ErrUnmarkedReplay: the record reads like that of a replay which did not
@@ -41,14 +43,20 @@ var (
 	ErrUnmarkedReplay = errors.New("start refused (docs/REPLAY_V2_PROFILE1.md, \"The replay's consensus record is not a vote journal\")")
 )
 
-// SetOperatorReplayHead sets the hash of the replayed head that this start is
-// from (--consensus.replay-head). Call before Start, only when the operator set
+// NamedHead is a block as an operator names it.
+type NamedHead struct {
+	Number uint64
+	Hash   types.Hash
+}
+
+// SetFirstStartHead sets the replayed head that this start is from
+// (--consensus.first-start-head). Call before Start, only when the operator set
 // the knob.
-func (s *Service) SetOperatorReplayHead(hash types.Hash) error {
-	if hash == (types.Hash{}) {
+func (s *Service) SetFirstStartHead(head NamedHead) error {
+	if head.Hash == (types.Hash{}) {
 		return fmt.Errorf("%w: the hash is zero", ErrReplayStart)
 	}
-	s.operatorReplayHead = &hash
+	s.firstStartHead = &head
 	return nil
 }
 
@@ -67,7 +75,7 @@ func (s *Service) checkReplayRecord(merged bool) error {
 	s.replayStart = false
 	ce := s.consensusEngine()
 	if ce == nil || s.db == nil || ce.profile1SetSafe() == nil {
-		if s.operatorReplayHead != nil {
+		if s.firstStartHead != nil {
 			return fmt.Errorf("%w: only a validator of a profile-1 chain starts from a replayed head", ErrReplayStart)
 		}
 		return nil
@@ -91,7 +99,7 @@ func (s *Service) checkReplayRecord(merged bool) error {
 				"with a vote floor above every view this key may have signed; the member then signs after a commit above it. %s",
 				ErrUnmarkedReplay, st.LockedQC.View, workOutFloor)
 		}
-		if s.operatorReplayHead == nil {
+		if s.firstStartHead == nil {
 			if st == nil && s.safetyHalted.Load() && s.operatorVoteFloor != nil && *s.operatorVoteFloor == 0 {
 				return s.haltedStart("--consensus.vote-floor 0")
 			}
@@ -109,7 +117,7 @@ func (s *Service) checkReplayRecord(merged bool) error {
 				if s.operatorVoteFloor != nil {
 					floor = fmt.Sprint(*s.operatorVoteFloor)
 				}
-				log.Warn("hotstuff: --consensus.replay-head has no effect: this member has a vote record already. Remove the flag. "+oldCopyIsLost,
+				log.Warn("hotstuff: --consensus.first-start-head has no effect: this member has a vote record already. Remove the flag. "+oldCopyIsLost,
 					"highestSignedView", st.highestSigned(), "voteFloor", floor)
 			}
 			return nil
@@ -120,11 +128,11 @@ func (s *Service) checkReplayRecord(merged bool) error {
 		if s.floorEntryMode == FloorEntryDirect {
 			return fmt.Errorf("%w: not together with --consensus.floor-entry direct", ErrReplayStart)
 		}
-		if err := CheckReplayStart(tx, *s.operatorReplayHead, *s.operatorVoteFloor, ce.EnterRule(), ce.checkCommitQC); err != nil {
+		if err := CheckReplayStart(tx, *s.firstStartHead, *s.operatorVoteFloor, ce.EnterRule(), ce.checkCommitQC); err != nil {
 			return err
 		}
 		if s.safetyHalted.Load() {
-			return s.haltedStart("--consensus.replay-head")
+			return s.haltedStart("--consensus.first-start-head")
 		}
 		s.replayStart = true
 		return nil
@@ -143,9 +151,9 @@ func (e *ConsensusEngine) checkCommitQC(qc *QuorumCertificate) error {
 }
 
 // CheckReplayStart reports why a member cannot start from the replayed head
-// hash with floor: the database must be the output of a replay with that head,
+// named with floor: the database must be the output of a replay with that head,
 // unused, with nothing above the head. verify checks a CommitQC.
-func CheckReplayStart(tx kv.Tx, hash types.Hash, floor ViewNumber, rule EnterRule, verify func(*QuorumCertificate) error) error {
+func CheckReplayStart(tx kv.Tx, named NamedHead, floor ViewNumber, rule EnterRule, verify func(*QuorumCertificate) error) error {
 	refuse := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s", ErrReplayStart, fmt.Sprintf(format, args...))
 	}
@@ -161,8 +169,8 @@ func CheckReplayStart(tx kv.Tx, hash types.Hash, floor ViewNumber, rule EnterRul
 		return refuse("this data directory has no mark of a replay (docs/REPLAY_V2_PROFILE1.md, \"Live continuation\"); a replay of this version writes one, an output without it has to be made again")
 	}
 	view := head.QC.View
-	if head.QC.BlockHash != hash {
-		return refuse("the head of the replay is block %d %x, not %x", head.Number, head.QC.BlockHash, hash)
+	if head.Number != named.Number || head.QC.BlockHash != named.Hash {
+		return refuse("the head of the replay is block %d %x, not block %d %x", head.Number, head.QC.BlockHash, named.Number, named.Hash)
 	}
 	if !head.Unused(st) {
 		return refuse("the record is not the replay's any more: view %d, lock %d, committed %d, floor given or collected %d; a member that has a floor or saw a later view does not start this way",
@@ -269,9 +277,9 @@ func (s *Service) startFromReplayHead(ce *ConsensusEngine, state *ConsensusState
 	}
 	state.VoteFloor, state.VoteFloorPending, state.VoteFloorLocked = floor, false, true
 	ce.endAbstentionAtStart(floor)
-	log.Warn("hotstuff: start from the head of a replay (docs/REPLAY_V2_PROFILE1.md, \"Live continuation\"). The operator states: every member of the chain starts from this head or from a state derived from this run, or the chain stands at exactly this head; "+
+	log.Warn("hotstuff: start from the head of a replay (docs/REPLAY_V2_PROFILE1.md, \"Live continuation\"). The operator states: every member of the chain starts from this head or from a state derived from this run, or the conditions for members that go on hold (docs/CHAIN94_OPERATOR_HANDOFF.md, section 2); "+
 		"whatever any key signed above it before is void, and no directory that holds it is started again; the floor is above every view in which any of the keys signed anything, in any run. "+
-		"Remove --consensus.replay-head and --consensus.vote-floor from the start command now",
+		"Remove --consensus.first-start-head and --consensus.vote-floor from the start command now",
 		"head", state.LockedQC.BlockHash, "view", state.LockedQC.View, "floor", floor)
 	return nil
 }
@@ -293,7 +301,7 @@ func (s *Service) warnGivenFloorOnReplay() {
 	_ = s.db.View(s.ctx, func(tx kv.Tx) error {
 		if head, err := LoadReplayHead(tx); err == nil && head != nil {
 			log.Warn("hotstuff: this data directory is the output of a replay, and it is started with a vote floor alone: the member waits for the commit of a running chain. "+
-				"It can't be used for --consensus.replay-head any more", "head", head.QC.BlockHash, "number", head.Number)
+				"It can't be used for --consensus.first-start-head any more", "head", head.QC.BlockHash, "number", head.Number)
 		}
 		return nil
 	})

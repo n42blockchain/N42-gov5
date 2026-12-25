@@ -412,7 +412,7 @@ func (r floorReporter) reporter(t *testing.T, setup *testSetup) *ConsensusEngine
 	start := func(floor *uint64, head *types.Hash) (*ConsensusEngine, chan EngineOutput) {
 		e, out, s := feMember(t, setup, r.Member, db, floor, FloorEntryOff)
 		if head != nil {
-			if err := s.SetOperatorReplayHead(*head); err != nil {
+			if err := s.SetFirstStartHead(NamedHead{Number: 1, Hash: *head}); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -113,12 +113,13 @@ func TestP1TailBundle(t *testing.T) {
 		id, err := snapshotjoin.IdentityFor(env.g.Config, genesisHash)
 		require.NoError(t, err)
 		require.NoError(t, id.VerifyQC(&st.LastCommittedQC))
-		// A validator can start from this output with the hash of its head.
+		// A validator can start from this output with the number and the hash of its head.
 		rule := hotstuff.EnterRuleForChain(env.g.Config)
 		least := rule.VAT(h1.chainHead)
-		require.NoError(t, hotstuff.CheckReplayStart(tx, h1.hash, least, rule, id.VerifyQC))
-		require.ErrorIs(t, hotstuff.CheckReplayStart(tx, h1.hash, least-1, rule, id.VerifyQC), hotstuff.ErrReplayStart)
-		require.ErrorIs(t, hotstuff.CheckReplayStart(tx, h0.hash, least, rule, id.VerifyQC), hotstuff.ErrReplayStart)
+		require.NoError(t, hotstuff.CheckReplayStart(tx, hotstuff.NamedHead{Number: H + 1, Hash: h1.hash}, least, rule, id.VerifyQC))
+		require.ErrorIs(t, hotstuff.CheckReplayStart(tx, hotstuff.NamedHead{Number: H + 1, Hash: h1.hash}, least-1, rule, id.VerifyQC), hotstuff.ErrReplayStart)
+		require.ErrorIs(t, hotstuff.CheckReplayStart(tx, hotstuff.NamedHead{Number: H + 1, Hash: h0.hash}, least, rule, id.VerifyQC), hotstuff.ErrReplayStart)
+		require.ErrorIs(t, hotstuff.CheckReplayStart(tx, hotstuff.NamedHead{Number: H, Hash: h1.hash}, least, rule, id.VerifyQC), hotstuff.ErrReplayStart)
 		return nil
 	}))
 	db.Close()

@@ -156,10 +156,10 @@ var nodeFlg = []cli.Flag{
 		},
 	},
 	&cli.StringFlag{
-		Name:        "consensus.replay-head",
-		Usage:       "Hash of the replayed head that ALL members of a Profile-1 chain start from, together with --consensus.vote-floor above 0: the member signs from the start, locked on the CommitQC of that head, instead of waiting for a commit. You state by it: every member starts from this head or from a state derived from this run; whatever any key signed above it before is void, and no directory that holds it is ever started again; the floor is above every view in which any of the keys signed anything, in any run. Needs the unused output of a replay of this version; works once for a data directory, remove both flags afterwards; it is for one start of a key, not one for each copy: never put a copy of the output back for a key that has started, that member is lost and gets a new data directory with a floor alone; needs --engine.miner",
+		Name:        "consensus.first-start-head",
+		Usage:       "<number>:<hash> of the replayed head that ALL members of a Profile-1 chain start from, together with --consensus.vote-floor above 0: the member signs from the start, locked on the CommitQC of that head, instead of waiting for a commit. You state by it: every member starts from this head or from a state derived from this run, or the conditions for members that go on hold (docs/CHAIN94_OPERATOR_HANDOFF.md, section 2); whatever any key signed above it before is void, and no directory that holds it is ever started again; the floor is above every view in which any of the keys signed anything, in any run. Needs the unused output of a replay of this version; works once for a data directory, remove both flags afterwards; command line only; it is for one start of a key, not one for each copy: never put a copy of the output back for a key that has started, that member is lost and gets a new data directory with a floor alone; needs --engine.miner",
 		Category:    "NODE",
-		Destination: &DefaultConfig.NodeCfg.ConsensusReplayHead,
+		Destination: &DefaultConfig.NodeCfg.ConsensusFirstStartHead,
 	},
 	&cli.BoolFlag{
 		Name: "consensus.floor-from-reports",

@@ -251,9 +251,9 @@ func printRecord(r record) {
 		fmt.Println("  noSignature=true: the record shows no signature of the member's key; a profile-1 validator abstains on it at its next start, unless its separate vote store shows one")
 	}
 	if h := r.replay; h != nil {
-		use := "used by a member since, no start from it (--consensus.replay-head) any more"
+		use := "used by a member since, no start from it (--consensus.first-start-head) any more"
 		if h.Unused(s) {
-			use = "all members of a chain can start from it once (--consensus.replay-head)"
+			use = "all members of a chain can start from it once (--consensus.first-start-head)"
 		}
 		fmt.Printf("  replayHead=%d/%x: written by a replay, %s\n", h.Number, h.QC.BlockHash, use)
 	}

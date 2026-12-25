@@ -301,7 +301,7 @@ func TestFleetRestartsBeforeItsFirstSignatures(t *testing.T) {
 				}
 				e, out, s := feMember(t, f.setup, i, f.dbs[i], &floor, FloorEntryOff)
 				if replayed {
-					if err := s.SetOperatorReplayHead(head); err != nil {
+					if err := s.SetFirstStartHead(NamedHead{Number: rsHead, Hash: head}); err != nil {
 						t.Fatal(err)
 					}
 				}

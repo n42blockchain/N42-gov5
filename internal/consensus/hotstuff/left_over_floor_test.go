@@ -1,7 +1,7 @@
 // Copyright 2022-2026 The N42 Authors
 // This file is part of the N42 library.
 //
-// --consensus.vote-floor, alone or with --consensus.replay-head, left in the start
+// --consensus.vote-floor, alone or with --consensus.first-start-head, left in the start
 // command of a member with a record of its own.
 
 package hotstuff
@@ -169,10 +169,10 @@ func TestNewFloorBelowTheViewOfAnAbstainingMember(t *testing.T) {
 	}
 }
 
-// The warning about an ignored --consensus.replay-head names the highest view that the
+// The warning about an ignored --consensus.first-start-head names the highest view that the
 // record shows a signature in, and the floor. It is there only if the flag was ignored.
 func TestIgnoredReplayHeadIsNamedWithTheRecord(t *testing.T) {
-	const text = "--consensus.replay-head has no effect"
+	const text = "--consensus.first-start-head has no effect"
 	const old = "Check that this data directory is this member's own latest one and that the key has signed nowhere else since. If not, stop this member: its record then counts as LOST. A start of all members from one common stopped state is not meant"
 	hash := types.Hash{9}
 	for name, sign := range map[string]func(*ConsensusState, ViewNumber){

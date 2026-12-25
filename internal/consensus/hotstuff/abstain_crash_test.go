@@ -49,8 +49,8 @@ type opNode struct {
 	e     *ConsensusEngine
 	out   chan EngineOutput
 	left  int // writes before the process stops, negative for no stop
-	// replayHead is --consensus.replay-head of the next start.
-	replayHead *types.Hash
+	// replayHead is --consensus.first-start-head of the next start.
+	replayHead *NamedHead
 	dir        string // the data directory, which the halt file is in
 	asked      bool   // the engine asked for what arrived before an end
 	chain      *executionProducer
@@ -72,7 +72,7 @@ func (n *opNode) start(floor *uint64) error {
 	n.stop()
 	n.e, n.out, n.s = feMember(n.t, n.setup, 1, stoppingDB{n.db, &n.left}, floor, FloorEntryOff)
 	if n.replayHead != nil {
-		if err := n.s.SetOperatorReplayHead(*n.replayHead); err != nil {
+		if err := n.s.SetFirstStartHead(*n.replayHead); err != nil {
 			n.t.Fatal(err)
 		}
 	}
