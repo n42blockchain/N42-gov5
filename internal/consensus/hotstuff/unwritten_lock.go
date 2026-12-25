@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/n42blockchain/N42/log"
@@ -29,9 +30,20 @@ import (
 
 // Variables for the tests.
 var (
-	lockRetryEvery = time.Second
+	lockRetryEvery = newAtomicDuration(time.Second) // a timer may still run when a test ends
 	lockRetrySay   = 10 * time.Second
 )
+
+type atomicDuration struct{ atomic.Int64 }
+
+func newAtomicDuration(d time.Duration) *atomicDuration {
+	a := new(atomicDuration)
+	a.set(d)
+	return a
+}
+
+func (a *atomicDuration) get() time.Duration  { return time.Duration(a.Load()) }
+func (a *atomicDuration) set(d time.Duration) { a.Store(int64(d)) }
 
 var errLockUnwritten = errors.New("hotstuff: nothing is signed, the lock of the own commit vote is not on disk")
 
@@ -86,7 +98,7 @@ func (e *ConsensusEngine) writeLearned() error {
 func (e *ConsensusEngine) saySilent(err error) {
 	if now := time.Now(); now.Sub(e.unwritten.silentSaid) >= lockRetrySay {
 		e.unwritten.silentSaid = now
-		log.Error("hotstuff: SIGNING NOTHING, a commit learned could not be written; trying again", "every", lockRetryEvery, "err", err)
+		log.Error("hotstuff: SIGNING NOTHING, a commit learned could not be written; trying again", "every", lockRetryEvery.get(), "err", err)
 	}
 }
 
@@ -108,7 +120,7 @@ func (e *ConsensusEngine) sayUnwrittenLock(err error) {
 	if now := time.Now(); now.Sub(e.unwritten.said) >= lockRetrySay {
 		e.unwritten.said = now
 		log.Error("hotstuff: SIGNING NOTHING, the lock of the own commit vote could not be written; trying again",
-			"lockView", e.unwritten.qc.View, "blockHash", e.unwritten.qc.BlockHash, "every", lockRetryEvery, "err", err)
+			"lockView", e.unwritten.qc.View, "blockHash", e.unwritten.qc.BlockHash, "every", lockRetryEvery.get(), "err", err)
 	}
 }
 
@@ -117,7 +129,7 @@ func (e *ConsensusEngine) armLockRetry() {
 		return
 	}
 	e.unwritten.armed = true
-	time.AfterFunc(lockRetryEvery, func() {
+	time.AfterFunc(lockRetryEvery.get(), func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.unwritten.armed = false

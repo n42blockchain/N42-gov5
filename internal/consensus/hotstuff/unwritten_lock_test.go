@@ -29,13 +29,18 @@ func (j *ulJournal) JournalVote(st *ConsensusState) error {
 
 const ulView ViewNumber = 5000
 
+// setLockRetry sets lockRetryEvery and returns what sets it back.
+func setLockRetry(d time.Duration) (back func()) {
+	was := lockRetryEvery.get()
+	lockRetryEvery.set(d)
+	return func() { lockRetryEvery.set(was) }
+}
+
 // ulFailed is member idx whose record of the commit vote in ulView could not be written. The
 // timer that tries again does not run unless every is short.
 func ulFailed(t *testing.T, idx int, every time.Duration) (*aaEnv, *ulJournal) {
 	t.Helper()
-	was := lockRetryEvery
-	lockRetryEvery = every
-	t.Cleanup(func() { lockRetryEvery = was })
+	t.Cleanup(setLockRetry(every))
 	a, j := aaNew(t, idx, ulView, 1), &ulJournal{}
 	a.e.SetVoteJournal(j)
 	a.outs()
@@ -201,8 +206,7 @@ func TestRestartWithoutTheUnwrittenLock(t *testing.T) {
 // A commit learned since the last record is written before the next signature of any kind, once.
 // While the write fails nothing is signed.
 func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
-	defer func(d time.Duration) { lockRetryEvery = d }(lockRetryEvery)
-	lockRetryEvery = time.Hour
+	defer setLockRetry(time.Hour)()
 	r, j := newWaitingRig(t), &ulJournal{}
 	e := r.a.e
 	e.SetVoteJournal(j)
@@ -234,13 +238,7 @@ func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
 func TestMemberSaysWhyItIsSilentAndGoesOn(t *testing.T) {
 	r, j := newWaitingRig(t), &ulJournal{fail: true}
 	e := r.a.e
-	// The timer reads the variable under the engine's lock.
-	defer func(d time.Duration) {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		lockRetryEvery = d
-	}(lockRetryEvery)
-	lockRetryEvery = 5 * time.Millisecond
+	defer setLockRetry(5 * time.Millisecond)()
 	e.SetVoteJournal(j)
 	k := r.a.commitQC(4990)
 	e.noteHeaderCommit(&k)
