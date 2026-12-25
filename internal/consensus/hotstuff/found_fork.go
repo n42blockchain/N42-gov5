@@ -373,7 +373,7 @@ func (s *Service) haltOnFoundFork(dataDir string) func(evidence string) {
 	return func(evidence string) {
 		s.haltRecording.Add(1)
 		defer s.haltRecording.Add(-1)
-		first := s.haltInMemory()
+		first := s.haltOnTwoChains()
 		if on := s.forkNoted.Load(); !first && on != nil && wholeEvidence(*on) {
 			s.cleanRecordSoon()
 			return // the first evidence stays

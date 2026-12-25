@@ -40,14 +40,23 @@ func p1QC(t *testing.T, keys []common.SecretKey, vs *ValidatorSet, view ViewNumb
 	return *qc
 }
 
-// p1VoteQC is a PrepareQC of the genesis set (validators 0, 1, 2).
+// p1Quorum are the first members from on that make a quorum of the set.
+func p1Quorum(setup *testSetup, from int) []int {
+	signers := make([]int, setup.vs.QuorumSize())
+	for i := range signers {
+		signers[i] = from + i
+	}
+	return signers
+}
+
+// p1VoteQC is a PrepareQC of the genesis set (validators 0, 1, 2 of 4).
 func p1VoteQC(t *testing.T, setup *testSetup, id H2V4ChainIdentity, view ViewNumber, blockHash types.Hash) QuorumCertificate {
-	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4VoteSigningMessage(id, view, blockHash), 0, 1, 2)
+	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4VoteSigningMessage(id, view, blockHash), p1Quorum(setup, 0)...)
 }
 
 // p1CommitQC is a CommitQC of the genesis set (validators 0, 1, 2).
 func p1CommitQC(t *testing.T, setup *testSetup, id H2V4ChainIdentity, view ViewNumber, blockHash types.Hash) QuorumCertificate {
-	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4CommitSigningMessage(id, view, blockHash, types.Hash{}), 0, 1, 2)
+	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4CommitSigningMessage(id, view, blockHash, types.Hash{}), p1Quorum(setup, 0)...)
 }
 
 // p1Proposal is a proposal signed by proposer in the H2-v4 proposal domain.

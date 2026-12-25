@@ -56,18 +56,56 @@ func SafetyHaltFilePath(dataDir string) string {
 	return filepath.Join(dataDir, SafetyHaltFileName)
 }
 
-// writeSafetyHaltFile records the halt in dataDir and makes it durable: the
-// file is synced, then the directory entry. An existing file is kept, the
-// first conflict is the evidence; its mere presence is the halt. It is
-// synced again all the same, since the write that made it may have failed
-// half way.
-func writeSafetyHaltFile(dataDir, text string) error {
+// The text of a halt names its kind and says what the member does.
+const (
+	// forkHaltMark is in every halt file for commits on two chains, also in one that an
+	// earlier version wrote.
+	forkHaltMark = "A verified CommitQC named a block that does not extend this node's committed chain.\n"
+	// haltKind begins the line that names the kind.
+	haltKind    = "Kind of halt: "
+	haltedMeans = "The node starts halted while this file exists: it neither votes nor produces, and it answers no view report\n" +
+		"request. Leave this file and the datadir as they are, start nothing else with this member's key, and report it.\n"
+	secondSignerMeaning = haltKind + "SECOND SIGNER.\n" +
+		"For the second time a message with this member's signature is not in its record: another process or a copied\n" +
+		"directory signs with the same key.\n" + haltedMeans +
+		"The other signer has to be found first. After the halt the member does not sign at once: it waits for a new\n" +
+		"commit above every view heard, also those heard while it was halted.\n"
+	doubleSignatureMeaning = haltKind + "OWN DOUBLE SIGNATURE.\n" +
+		"This member's key signed two different blocks for one view.\n" + haltedMeans +
+		"The consensus database holds the evidence too (key own_heard_v1): without this file the next start halts again\n" +
+		"and writes it anew. What becomes of the key is decided by the chain's owner.\n"
+	ownExecutionMeaning = haltKind + "OWN EXECUTION DIFFERS.\n" +
+		"A committed block was refused by this node's own execution, also when it was checked again.\n" + haltedMeans +
+		"The cause has to be found first. The usual way on is a new data directory. The consensus database names the\n" +
+		"block too (key own_execution_v1): without this file the member sends nothing until its execution has taken\n" +
+		"that block, and halts again if it refuses it again.\n"
+)
+
+// haltFileMu is held while a halt file is read and written: halts of two kinds share it.
+var haltFileMu sync.Mutex
+
+// writeHaltFile records a halt in dataDir and makes it durable: the file is synced, then the
+// directory entry. The presence of the file is the halt, and what it says stays: the first
+// evidence of a kind is kept, and a halt whose mark is not in the file is added. To a text
+// that names no kind the halt for a found fork adds nothing: its evidence is in the stores. The
+// file is synced in any case, since the write that made it may have failed half way.
+func writeHaltFile(dataDir, text, mark string) error {
 	if dataDir == "" {
 		return errNoHaltDataDir
 	}
 	path := SafetyHaltFilePath(dataDir)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return errors.Join(err, syncHaltDir(dataDir)) // no text to add to
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(body, []byte(mark)) && (mark != forkHaltMark || bytes.Contains(body, []byte(haltKind))) {
+			return replaceHaltFile(dataDir, slices.Concat(body, []byte("\n"+text)))
+		}
 		if f, err = os.Open(path); err != nil {
 			return err
 		}
@@ -87,7 +125,7 @@ func writeSafetyHaltFile(dataDir, text string) error {
 // (halt_links.go, fork_evidence.go).
 func haltFileText(evidence, links string) string {
 	return fmt.Sprintf("time: %s\n%s\n"+
-		"A verified CommitQC named a block that does not extend this node's committed chain.\n"+
+		haltKind+"COMMITS ON TWO CHAINS.\n"+forkHaltMark+
 		"The node starts halted while this file exists: it neither votes nor produces,\n"+
 		"and it answers no view report request, so a member that lost its record gets no vote floor from it.\n"+
 		SafetyHaltAction+"\n%s",
@@ -196,6 +234,8 @@ func (r *haltRecord) stand() {
 func (r *haltRecord) file() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	haltFileMu.Lock()
+	defer haltFileMu.Unlock()
 	if r.filed {
 		return r.putRight()
 	}
@@ -211,7 +251,7 @@ func (r *haltRecord) file() error {
 	var err error
 	if text := haltFileText(r.evidence, links); r.ownCut() {
 		err = replaceHaltFile(r.dataDir, []byte(text))
-	} else if err = writeSafetyHaltFile(r.dataDir, text); errors.Is(err, errHaltFileCut) {
+	} else if err = writeHaltFile(r.dataDir, text, forkHaltMark); errors.Is(err, errHaltFileCut) {
 		r.cut = text
 	}
 	r.filed = err == nil || errors.Is(err, errNoHaltDataDir) // no use in trying again
@@ -288,11 +328,12 @@ func (r *haltRecord) fileMeanwhile(done <-chan struct{}, wait, every time.Durati
 // writeHaltAgain writes what is not on disk yet of a halt, and reports whether nothing is left
 // to write. The file is written also when the evidence cannot be, or takes too long.
 func (s *Service) writeHaltAgain() bool {
+	kinds := s.writeKindsAgain()
 	s.haltMu.Lock()
 	defer s.haltMu.Unlock()
 	r := s.haltUnwritten.Load()
 	if r == nil {
-		return true
+		return kinds
 	}
 	if !r.kept {
 		done := make(chan struct{})
@@ -320,7 +361,73 @@ func (s *Service) writeHaltAgain() bool {
 	}
 	s.cleanRecordSoon() // the engine has let go of the other chain by then
 	r.tried.Store(true)
-	return r.kept && (err == nil || errors.Is(err, errNoHaltDataDir)) && s.haltUnwritten.CompareAndSwap(r, nil)
+	return r.kept && (err == nil || errors.Is(err, errNoHaltDataDir)) && s.haltUnwritten.CompareAndSwap(r, nil) && kinds
+}
+
+// kindHalt is a halt of another kind than commits on two chains, still to be written.
+type kindHalt struct{ dataDir, evidence, meaning string }
+
+// write puts the halt into the file. The meaning comes last: a file that has it has all of
+// the halt.
+func (k kindHalt) write() error {
+	haltFileMu.Lock()
+	defer haltFileMu.Unlock()
+	return writeHaltFile(k.dataDir, fmt.Sprintf("time: %s\n%s\n%s", time.Now().UTC().Format(time.RFC3339), k.evidence, k.meaning), k.meaning)
+}
+
+// recordHalt reports whether the halt is in the file now. What fails is tried again.
+func (s *Service) recordHalt(k kindHalt) bool {
+	s.kindMu.Lock()
+	defer s.kindMu.Unlock()
+	s.kindsUnwritten.Add(1) // until it is in the file
+	err := k.write()
+	if err == nil {
+		s.kindsUnwritten.Add(-1)
+		return true
+	}
+	log.Error("hotstuff: safety halt NOT recorded on disk: only this process knows that it must stay halted, "+
+		"do not restart it", "err", err)
+	if errors.Is(err, errNoHaltDataDir) ||
+		slices.ContainsFunc(s.kindHalts, func(u kindHalt) bool { return u.meaning == k.meaning }) {
+		s.kindsUnwritten.Add(-1)
+		return false
+	}
+	if s.kindHalts = append(s.kindHalts, k); len(s.kindHalts) > 1 {
+		return false // the retries go on already
+	}
+	every := haltFileRetry
+	go func() {
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(every):
+			}
+			if s.writeKindsAgain() {
+				return
+			}
+		}
+	}()
+	return false
+}
+
+// writeKindsAgain writes the halts of recordHalt that are not on disk yet, and reports
+// whether none is left to write.
+func (s *Service) writeKindsAgain() bool {
+	s.kindMu.Lock()
+	defer s.kindMu.Unlock()
+	var left []kindHalt
+	for _, k := range s.kindHalts {
+		if err := k.write(); err != nil {
+			log.Error("hotstuff: safety halt still NOT recorded on disk", "err", err)
+			left = append(left, k)
+			continue
+		}
+		s.kindsUnwritten.Add(-1)
+		log.Warn("hotstuff: safety halt recorded on disk after a retry", "file", SafetyHaltFilePath(k.dataDir))
+	}
+	s.kindHalts = left
+	return len(left) == 0
 }
 
 // restoreSafetyHalt halts the node when dataDir holds the halt file, or when
@@ -338,10 +445,11 @@ func (s *Service) restoreSafetyHalt(dataDir string) {
 	s.haltBody = body
 	s.safetyHalted.Store(true)
 	metricSafetyHalted.Set(1)
+	s.conflictRecorded.Store(rerr != nil || bytes.Contains(body, []byte(forkHaltMark)))
 	if ce := s.consensusEngine(); ce != nil {
 		ce.takeHaltLinks(string(body))
 	}
-	log.Error("hotstuff: STARTING HALTED -- an earlier run met a conflicting commit. This node neither votes nor "+
-		"produces, and it answers no view report request. The file says what is on disk. "+SafetyHaltAction,
+	log.Error("hotstuff: STARTING HALTED -- an earlier run met a conflicting commit, a message with this key's signature that is not in the record, or a committed block that its own execution refused. This node neither votes nor "+
+		"produces, and it answers no view report request. The file names the kind of halt and says what is on disk. "+SafetyHaltAction,
 		"file", path, "err", errors.Join(err, rerr), "evidence", string(body[:min(len(body), maxHaltFileLogged)]))
 }

@@ -27,10 +27,10 @@ func (h *HotStuff) HasSigningKey() bool {
 
 func (e *ConsensusEngine) diskLatched() bool { return e.diskLow != nil && e.diskLow.Load() }
 
-// EvidenceUnwritten reports whether this member holds evidence of a fork that
+// EvidenceUnwritten reports whether this member holds evidence of a halt that
 // is not on disk yet. It takes no lock and asks no disk.
 func (s *Service) EvidenceUnwritten() bool {
-	if s.haltRecording.Load() > 0 {
+	if s.haltRecording.Load() > 0 || s.kindsUnwritten.Load() > 0 {
 		return true
 	}
 	r := s.haltUnwritten.Load()

@@ -153,10 +153,14 @@ func prepareInitGenesis(cliCtx *cli.Context) (*conf.Genesis, params.NetworkPrese
 	return genesis, preset
 }
 
-// refuseVoteFloorAtInit refuses --consensus.vote-floor on init and
+// refuseVoteFloorAtInit refuses --consensus.vote-floor and
+// --consensus.replay-head on init and
 // init-snapshot: they do not store it, and an operator who believes the
 // datadir now carries the floor would start the validator without one.
 func refuseVoteFloorAtInit(nodeCfg *conf.NodeConfig) error {
+	if nodeCfg.ConsensusReplayHead != "" {
+		return fmt.Errorf("--consensus.replay-head refused: init does not store it; give it to the validator start together with --engine.miner")
+	}
 	if nodeCfg.ConsensusVoteFloor == nil {
 		return nil
 	}

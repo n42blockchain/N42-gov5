@@ -160,6 +160,9 @@ var (
 	// Cutover preparation members start from a copy of the source datadir,
 	// which carries the record.
 	ErrFloorEntryNoJournal = errors.New("floor entry refused: no consensus record and not a CP1 snapshot start")
+	// ErrFloorEntryAbstaining: the member waits for a commit above the
+	// operator floor, and it has to follow the others to see one.
+	ErrFloorEntryAbstaining = errors.New("floor entry refused: the member abstains until a commit above the operator floor")
 )
 
 // EnterOperatorFloor is the direct floor entry (FloorEntryDirect), for

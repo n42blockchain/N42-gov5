@@ -73,6 +73,21 @@ func (r *arrivedRig) ends() ViewNumber {
 	return 0
 }
 
+// listStops waits until the service has forgotten what the list held.
+func (r *arrivedRig) listStops() {
+	r.t.Helper()
+	a := r.n.s.arrived
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		a.mu.Lock()
+		n := len(a.on) // cleared last
+		a.mu.Unlock()
+		if n == 0 && !a.watching() {
+			return
+		}
+	}
+	r.t.Fatal("the list does not stop")
+}
+
 func (r *arrivedRig) staysSilent(what string) {
 	r.t.Helper()
 	time.Sleep(100 * time.Millisecond)
@@ -225,9 +240,8 @@ func TestOwnVoteThatHasArrived(t *testing.T) {
 	}
 }
 
-// Every road looks at an own message before its age or its distance drops it. A
-// Vote, CommitVote or Proposal raises the view the commit must be above; a Timeout
-// raises the floor alone, however often it comes. Member 3 leads both views.
+// Every road looks at an own message before its age or its distance drops it. It raises
+// the view the commit must be above, however often it comes. Member 3 leads both views.
 func TestOwnMessagesOnEveryRoad(t *testing.T) {
 	roads := map[string]func(*arrivedRig, *ConsensusMsg){
 		"engine": func(r *arrivedRig, m *ConsensusMsg) {
@@ -267,10 +281,8 @@ func TestOwnMessagesOnEveryRoad(t *testing.T) {
 					t.Errorf("%s: %v of view %d: shown %d", name, typ, view, shown)
 				}
 				r.commit(r.floor + 1)
-				if typ != MsgTimeout {
-					r.staysSilent(name)
-					r.commit(view + 1)
-				}
+				r.staysSilent(name)
+				r.commit(view + 1)
 				if floor := r.ends(); floor < view {
 					t.Errorf("%s: %v of view %d: floor %d", name, typ, view, floor)
 				}
@@ -518,9 +530,64 @@ func TestArrivedListIsEmptied(t *testing.T) {
 	}
 	r.commit(r.floor + 1)
 	r.ends()
-	r.n.s.wg.Wait()
+	r.listStops()
 	r.validate(repeatTimeout(r.e, r.setup, 0), "b")
 	if n := len(r.n.s.arrived.listed()); n != 0 || r.n.s.arrived.watching() {
 		t.Fatalf("%d messages listed after the end", n)
+	}
+}
+
+// A later commit comes between the question and the answer. The end uses the highest one
+// whose block is on the own chain when the answer comes.
+func TestAbstentionEndsByALaterCommit(t *testing.T) {
+	for _, placed := range []bool{true, false} {
+		r := newArrivedRig(t)
+		asked := 0
+		r.e.setAbstentionGate(func() { asked++ })
+		first, later := r.floor+1, r.floor+5
+		r.commit(first)
+		if _, pending := r.e.VoteFloor(); !pending || asked != 1 {
+			t.Fatalf("pending %v, asked %d", pending, asked)
+		}
+		qc := p1CommitQC(t, r.setup, p1TestIdentity, later, types.Hash{0xc0, byte(later), byte(later >> 8)})
+		if placed {
+			r.commit(later)
+		} else if err := p1Deliver(r.e, MsgDecide, &Decide{View: later, BlockHash: qc.BlockHash, CommitQC: qc}); err != nil {
+			t.Fatal(err)
+		}
+		if _, pending := r.e.VoteFloor(); !pending || asked != 1 {
+			t.Fatalf("after the later commit: pending %v, asked %d", pending, asked)
+		}
+		r.e.answerAbstentionGate(true, 0)
+		want := first
+		if placed {
+			want = later
+		}
+		if floor := r.ends(); floor < later {
+			t.Fatalf("placed %v: floor %d, want the present view at least", placed, floor)
+		}
+		if st := r.j.load(t); st.LockedQC.View != want || !st.VoteFloorLocked {
+			t.Fatalf("placed %v: the record is locked on view %d, want %d", placed, st.LockedQC.View, want)
+		}
+	}
+}
+
+// Between the question and the answer an own vote from before shows up, above the commit
+// that the question was asked for. A later commit is above both and ends the abstention.
+func TestAbstentionEndsByALaterCommitOnly(t *testing.T) {
+	r := newArrivedRig(t)
+	r.e.setAbstentionGate(func() {})
+	first := r.floor + 1
+	r.commit(first)
+	r.e.noteOwnSigned(r.ownVote(MsgVote, first+2))
+	r.e.answerAbstentionGate(true, 0)
+	if _, pending := r.e.VoteFloor(); !pending {
+		t.Fatal("ended by a commit below an own vote")
+	}
+	r.commit(first)
+	r.commit(first + 4)
+	r.e.answerAbstentionGate(true, 0)
+	if floor := r.ends(); floor < first+4 || r.j.load(t).LockedQC.View != first+4 {
+		t.Fatalf("floor %d, lock of view %d", floor, r.j.load(t).LockedQC.View)
 	}
 }

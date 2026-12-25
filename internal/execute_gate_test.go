@@ -24,7 +24,7 @@ var executing = map[string][]string{
 	"executeImportBlock":      {"insertChain", "importOne"},
 	"writeBlockWithState":     {"insertChain", "WriteBlockWithState"},
 	"writeBlockWithStateMode": {"writeBlockWithState", "runPipeWrite"}, // runPipeWrite writes what importOne executed
-	"Process":                 {"executeImportBlock", "ProcessParallel"},
+	"Process":                 {"executeImportBlock", "ProcessParallel", "parentAgain"}, // parentAgain writes nothing
 	"ProcessParallel":         {"executeImportBlock"},
 }
 

@@ -408,7 +408,7 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 		// other peer: see msg_check.go and msg_passed.go. Nothing waits here,
 		// the router has noted the message as seen: a peer in debt waits
 		// before that (msg_wait.go).
-		on := s.arrived.add(arrival{from: from, data: m.Data})
+		on := s.arrived.add(arrival{from: from, data: m.Data, noted: true})
 		leave := s.checkCost.began(from)
 		give, forward, err := s.judgeAged(ce, msg, from)
 		leave()

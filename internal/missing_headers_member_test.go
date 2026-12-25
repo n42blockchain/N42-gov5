@@ -18,6 +18,7 @@ import (
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 	"github.com/n42blockchain/N42/internal/sync"
+	"github.com/n42blockchain/N42/lib/kv"
 )
 
 // voteNet is the consensus side of the network. It keeps the blocks this member's
@@ -73,9 +74,17 @@ func startMember(t *testing.T, c *internal.MemberChain, indexOnly, hold bool) *m
 	}, c.Blocks[memberMissing-1], hold)
 }
 
-// startMemberOn runs early after the start, before the sync service knows the consensus
-// service: Node.Start connects them in this order.
+// startMemberOn starts a member whose vote record names no commit, since most tests give
+// lower blocks commits of later views.
 func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingHeaders, named *block.Block, hold bool, early ...func(m *member)) *member {
+	t.Helper()
+	return startMemberFrom(t, c, miss, named, hold, hotstuff.GenesisQC(), early...)
+}
+
+// startMemberFrom starts a member with a vote record that is locked on and committed at last.
+// It runs early after the start, before the sync service knows the consensus service:
+// Node.Start connects them in this order.
+func startMemberFrom(t *testing.T, c *internal.MemberChain, miss internal.MissingHeaders, named *block.Block, hold bool, last hotstuff.QuorumCertificate, early ...func(m *member)) *member {
 	t.Helper()
 	byHash := map[types.Hash]*block.Block{c.Next.Hash(): c.Next, named.Hash(): named}
 	for _, b := range c.Blocks {
@@ -94,7 +103,11 @@ func startMemberOn(t *testing.T, c *internal.MemberChain, miss internal.MissingH
 	if err := m.svc.ConfigureVoteStore(filepath.Join(t.TempDir(), "votes"), c.Identity.GenesisHash, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.svc.SetOperatorVoteFloor(memberTop + 1); err != nil {
+	// The member's vote record: it signed up to the view after the last block.
+	n := uint64(len(c.Blocks))
+	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		return hotstuff.SaveConsensusState(tx, &hotstuff.ConsensusState{View: n + 1, LockedQC: last, LastCommittedQC: last, HighestTimeoutView: n + 1})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	m.svc.SetBlockProducer(chainCommitter{bc})

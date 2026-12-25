@@ -257,6 +257,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 		log.Error("hotstuff: not proposing, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("proposal", view, blockHash)
 	piggybacked := e.previousPrepareQC
 	e.previousPrepareQC = nil
 
@@ -278,6 +279,7 @@ func (e *ConsensusEngine) onBlockReady(blockHash types.Hash, txRootHash types.Ha
 
 	// Leader self-votes (GossipSub doesn't deliver back to sender).
 	if leaderSig, err := e.signLocked(e.voteSigningMessage(view, blockHash)); err == nil && e.voteCollector != nil {
+		e.logOwnSignature("vote", view, blockHash)
 		_ = e.voteCollector.AddVote(e.myIndex, leaderSig)
 	}
 
@@ -1111,6 +1113,7 @@ func (e *ConsensusEngine) processPrepareQC(pqc *PrepareQCMsg, mt msgTiming) erro
 		log.Error("hotstuff: not sending CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("commit_vote", view, pqc.BlockHash)
 	leader := e.LeaderForView(view, e.validatorSet())
 
 	commitVote := &CommitVote{
@@ -1154,6 +1157,7 @@ func (e *ConsensusEngine) sendVote(view ViewNumber, blockHash types.Hash) error 
 		log.Error("hotstuff: not sending vote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("vote", view, blockHash)
 
 	vote := &Vote{
 		View:      view,
@@ -1416,6 +1420,7 @@ func (e *ConsensusEngine) onBlockImported(blockHash types.Hash, actualTxRoot typ
 func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, _ types.Hash, parentHash types.Hash, prePersist bool) error {
 	e.rememberImportedAt(blockHash, parentHash, prePersist)
 	e.recordCommittedHeadParent(blockHash, parentHash)
+	defer e.placeAbstentionCommitLocked() // after the re-check of the waits
 	// An import can resolve a waiting vote's ancestry; re-check after this
 	// event's own work (committed_head_rule.go).
 	defer e.retryCommittedHeadWaits("import")
@@ -1485,6 +1490,7 @@ func (e *ConsensusEngine) onBlockImportedAt(blockHash types.Hash, _ types.Hash, 
 // block that failed on import (n42-rs found a rejected block keeping it:
 // a re-proposal of the hash was voted for unchecked).
 func (e *ConsensusEngine) onBlockRejected(blockHash types.Hash) {
+	e.executionWithholdsLocked() // it may be a committed one
 	// Profile 1 (Round-1 execution gate): a block that failed on import
 	// loses its executed record too, so it can never carry a prepare vote.
 	if e.forgetExecuted(blockHash) {

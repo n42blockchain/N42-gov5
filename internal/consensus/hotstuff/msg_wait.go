@@ -113,6 +113,7 @@ func (l *checkLine) hold(m heldMessage, limit int64) (dropped uint64) {
 	l.bytes += len(m.data)
 	for int64(len(l.held)) > limit || l.bytes > heldBytes && len(l.held) > 1 {
 		l.bytes -= len(l.held[0].data)
+		l.arrived.gaveWay(l.held[0])
 		l.held = slices.Delete(l.held, 0, 1)
 		dropped++
 	}
@@ -266,7 +267,9 @@ func (l *checkLine) noteShed(dropped uint64, from peer.ID, limit int64, configur
 // takeConsensusMessage is asked by the p2p layer for every consensus message
 // before the router notes it as seen. True: the router must not have it; it is
 // held here until its peer has paid for its failed checks. It runs on the
-// router's only loop and does nothing but counting and an append.
+// router's only loop and does nothing but counting and an append. While this member
+// abstains it also decodes small messages, and holds one that names this member's key, or
+// is too long to look at here: the router never notes one that nobody has checked.
 func (s *Service) takeConsensusMessage(from peer.ID, data []byte) bool {
 	b := s.checkCost
 	if b == nil {
@@ -275,10 +278,13 @@ func (s *Service) takeConsensusMessage(from peer.ID, data []byte) bool {
 	l, limit, configured := b.line(from)
 	now := time.Now()
 	if b.due(from, now) == 0 && l.mayPass(limit, now) {
-		if s.arrived.watching() {
-			l.noteRouted(heldMessage{from: from, data: data}, limit)
+		if !s.arrived.watching() {
+			return false
 		}
-		return false
+		if !s.arrived.mustCheckFirst(data) {
+			l.noteRouted(heldMessage{from: from, data: data}, limit)
+			return false
+		}
 	}
 	if dropped := l.hold(heldMessage{from: from, data: data}, limit); dropped > 0 {
 		l.noteShed(dropped, from, limit, configured)

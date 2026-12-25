@@ -69,6 +69,46 @@ func TestStartRefusesVoteFloorWithoutService(t *testing.T) {
 	}
 }
 
+func TestStartRefusesReplayHeadWithoutService(t *testing.T) {
+	cfg := nodeTMinimalConfig(t.TempDir())
+	n, err := NewNode(nodeTNewContext(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	n.config.NodeCfg.ConsensusReplayHead = "0x" + strings.Repeat("ab", 32)
+	if err := n.Start(); !errors.Is(err, errReplayHeadNoService) {
+		t.Fatalf("Start = %v, want %v", err, errReplayHeadNoService)
+	}
+}
+
+func TestReplayHeadFlag(t *testing.T) {
+	hash := "0x" + strings.Repeat("ab", 32)
+	for _, c := range []struct {
+		value string
+		miner bool
+		want  string
+	}{
+		{"", false, ""}, {hash, true, ""},
+		{hash, false, "without --engine.miner"},
+		{hash[2:], true, "want a block hash"}, {hash[:64], true, "want a block hash"}, {"0x" + strings.Repeat("zz", 32), true, "want a block hash"},
+	} {
+		err := checkReplayHead(&conf.NodeConfig{Miner: c.miner, ConsensusReplayHead: c.value})
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%q miner %v: %v, want %q", c.value, c.miner, err, c.want)
+		}
+	}
+	cfg := nodeTMinimalConfig(t.TempDir())
+	cfg.NodeCfg.ConsensusReplayHead = hash
+	if _, err := NewNode(nodeTNewContext(), cfg); err == nil || !strings.Contains(err.Error(), "--consensus.replay-head refused") {
+		t.Errorf("NewNode of a follower: %v", err)
+	}
+	err := checkVoteFloorConsensus(&conf.NodeConfig{Miner: true, ConsensusReplayHead: hash}, &params.ChainConfig{Consensus: params.Faker})
+	if err == nil || !strings.Contains(err.Error(), "--consensus.replay-head refused") {
+		t.Errorf("other consensus: %v", err)
+	}
+}
+
 func TestVoteFloorChecksAllowOtherStarts(t *testing.T) {
 	floor := uint64(42)
 	hs := &params.ChainConfig{Consensus: params.HotStuffConsensus}

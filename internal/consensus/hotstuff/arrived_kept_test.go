@@ -178,7 +178,7 @@ func TestCopiesAreForgottenAtTheEnd(t *testing.T) {
 	r.n.s.arrived.add(arrival{data: []byte{1}}).done()
 	r.commit(r.floor + 1)
 	r.ends()
-	r.n.s.wg.Wait()
+	r.listStops()
 	for range 100 {
 		give(1)
 	}
@@ -318,7 +318,7 @@ func answersRig(t *testing.T) (r *arrivedRig, held chan struct{}) {
 	held = make(chan struct{}, 1)
 	hold := func() { r.e.mu.Lock(); held <- struct{}{} }
 	body := vcTCBody(t, *r.timeout(repeatView + 1).Payload.(*TimeoutMessage).HighTC)
-	other := v14Responder(t, r.setup, 1, 0, GenesisQC())
+	other := v14Responder(t, r.setup, 2, 0, GenesisQC()) // not the signer of the Timeout
 	if err := other.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: *r.timeout(repeatView + 1)}); err != nil || other.CurrentView() != arrivedTC+1 {
 		t.Fatalf("view %d err %v", other.CurrentView(), err)
 	}
@@ -346,7 +346,7 @@ type answersP2P struct {
 // The answers to own requests are listed while they are handled, and taken off.
 func TestAnswersAreListedWhileHandled(t *testing.T) {
 	for name, ask := range map[string]func(*arrivedRig){
-		"view report": func(r *arrivedRig) { r.e.dropCollectedFloor(); r.n.s.startViewReports() },
+		"view report": func(r *arrivedRig) { r.e.dropFloor(true); r.n.s.floorFromReports = true; r.n.s.startViewReports() },
 		"view_cert": func(r *arrivedRig) {
 			r.n.s.startViewCerts()
 			r.n.s.viewCertClient.request(r.n.s.ctx, "p1", repeatView)
@@ -526,7 +526,7 @@ func TestThirdOwnMessageCounts(t *testing.T) {
 			h := types.Hash{0x70 + i}
 			// Nothing of the ones before counts, but the record of passed messages knows them.
 			r.e.mu.Lock()
-			r.e.shownFloor, r.e.leastFloor = 0, 0
+			r.e.shownFloor, r.e.leastFloor, r.e.ownHeard = 0, 0, nil
 			r.e.mu.Unlock()
 			vote := vtfVote(r.setup, r.e, w, arrivedSelf, h)
 			if known := r.n.s.passed.known(nameOf(vote), 0, time.Now()); known != (i == 2) {

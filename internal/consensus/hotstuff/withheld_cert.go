@@ -198,10 +198,16 @@ func (e *ConsensusEngine) answerLateTimeout(timeout *TimeoutMessage) error {
 	if ok || !e.verifyTimeoutSignature(e.p1Set, timeout) {
 		return nil // it can show one: the other member asks for it (view_cert)
 	}
+	if e.executionWithholdsLocked() {
+		return nil
+	}
 	signature, err := e.signLocked(e.timeoutSigningMessage(w))
 	if err != nil {
 		log.Error("hotstuff: not answering a late Timeout, the signature was refused", "view", w, "err", err)
 		return nil
+	}
+	if _, again := e.lateAnswered[w]; !again {
+		e.logOwnSignature("timeout", w, types.Hash{})
 	}
 	for v := range e.lateAnswered {
 		if view-v > lateTimeoutWindow {

@@ -22,8 +22,12 @@ func ledView(t *testing.T, v ViewNumber) (a *aaEnv, h types.Hash) {
 	h = aaHash(v)
 	a.e.mu.Lock()
 	a.e.commitCollector = NewVoteCollector(v, h, a.setup.vs.Len())
+	a.e.roundState.RecordCommitVoteHash(v, h) // recorded before it is sent
 	a.e.mu.Unlock()
 	a.commitVote(v, h, int(a.e.myIndex))
+	if _, silent := a.e.VoteFloor(); silent {
+		t.Fatal("the leader signs nothing")
+	}
 	a.outs()
 	return a, h
 }

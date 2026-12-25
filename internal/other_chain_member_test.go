@@ -104,14 +104,22 @@ func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) 
 	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, c.voteStore); err != nil {
 		t.Fatal(err)
 	}
-	floor, given := max(ocTop+1, c.floor), true
 	if c.givenFloor != nil {
-		floor, given = c.givenFloor()
-	}
-	if given {
-		if err := m.svc.SetOperatorVoteFloor(floor); err != nil {
-			t.Fatal(err)
+		if floor, given := c.givenFloor(); given {
+			if err := m.svc.SetOperatorVoteFloor(floor); err != nil {
+				t.Fatal(err)
+			}
 		}
+	} else if err := db.Update(context.Background(), func(tx kv.RwTx) error {
+		// The member's vote record: it signed up to this view.
+		st, err := hotstuff.LoadConsensusState(tx)
+		if err != nil || st != nil {
+			return err
+		}
+		top := max(ocTop+1, c.floor)
+		return hotstuff.SaveConsensusState(tx, &hotstuff.ConsensusState{View: top, LockedQC: hotstuff.GenesisQC(), LastCommittedQC: hotstuff.GenesisQC(), HighestTimeoutView: top})
+	}); err != nil {
+		t.Fatal(err)
 	}
 	m.svc.SetBlockProducer(chainCommitter{bc})
 	m.svc.SetCommitQCSource(s.RequestTipCommitQCs, s.CatchUpToCommitted, fetchForCommittedHead(s))

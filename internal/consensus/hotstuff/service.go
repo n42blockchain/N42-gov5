@@ -422,8 +422,8 @@ func (s *Service) ensureParentApplied(parentHash types.Hash) bool {
 // which "miner: work queue wait" reports from the other side. Observability
 // only -- no gate is skipped or reordered.
 func (s *Service) triggerBlockProduction(view ViewNumber, parentHash types.Hash) {
-	if s.safetyHalted.Load() {
-		log.Warn("hotstuff: not producing, node halted on a conflicting commit", "view", uint64(view))
+	if s.silenced() {
+		log.Warn("hotstuff: not producing, node halted", "view", uint64(view))
 		return
 	}
 	// Profile 1: a member that may not vote in view builds nothing for it.
@@ -708,12 +708,18 @@ type Service struct {
 	// (--consensus.vote-floor); nil = not set. Zero is a valid floor: a key
 	// that never signed anything (a fresh key on a fresh datadir).
 	operatorVoteFloor *ViewNumber
+	// operatorReplayHead is --consensus.replay-head, nil = not set.
+	// replayStart: this start is from that head (replay_start.go).
+	operatorReplayHead *types.Hash
+	replayStart        bool
 	// floorEntryMode is the --consensus.floor-entry prototype switch
 	// (floor_entry.go); off by default.
 	floorEntryMode FloorEntryMode
 	// viewReportMinFloor is CP1's VAT(q + 1) on a datadir started from a
 	// snapshot bundle (zero otherwise): the V14-1 floor is never below it.
 	viewReportMinFloor ViewNumber
+	// floorFromReports: see AllowFloorFromReports. Never on disk.
+	floorFromReports bool
 	// viewCertArmAtStart: this start sends no AM42 announce (journal-less or
 	// CP1), so R3(a) arms at the start view (view_cert draft 7).
 	viewCertArmAtStart bool
@@ -876,10 +882,27 @@ type Service struct {
 	forkNoted atomic.Pointer[[]QuorumCertificate]
 	// recordDirty asks watchRecord to clean the record (other_chain.go).
 	recordDirty chan struct{}
+	// executionHeld: the committed block that the own execution refused, in this run or an
+	// earlier one (own_execution.go). executionMu is held while it changes, together with
+	// its row; executionUnwritten: the row is still to be written.
+	executionHeld      atomic.Pointer[executionNote]
+	executionMu        sync.Mutex
+	executionUnwritten bool
+	// executionAsked wakes watchUndecidedCommit for a refusal that the engine met.
+	executionAsked chan struct{}
+	// conflictRecorded: a halt for commits on two chains is recorded, by this run or in the
+	// file that the start found.
+	conflictRecorded atomic.Bool
+	// kindHalts are the halts of other kinds that are not in the file yet, guarded by
+	// kindMu; kindsUnwritten is their number.
+	kindMu         sync.Mutex
+	kindHalts      []kindHalt
+	kindsUnwritten atomic.Int32
 	// restoreHalted is set when a lock kept unverified at restore failed a
 	// later authoritative check (AM50): no outbound consensus message, the
 	// service context is cancelled, and the failure marker refuses the next
-	// start.
+	// start. Also set, without the marker, when the end of an abstention
+	// reached one of two stores (errEndHalfWritten).
 	restoreHalted atomic.Bool
 }
 
@@ -1003,7 +1026,15 @@ func (s *Service) Start() error {
 	}
 	s.engine.Engine().SetRestoreFailureSink(s.restoreFailureSink)
 	s.restoreSafetyHalt(s.engine.DataDir())
+	if err := s.restoreExecutionNote(s.engine.DataDir()); err != nil {
+		return err
+	}
+	s.engine.Engine().setSafetyHalted(s.SafetyHalted)
+	s.guardExecution(s.engine.Engine())
 	s.engine.Engine().setForkHalt(s.haltOnFoundFork(s.engine.DataDir()))
+	if err := s.checkReplayRecord(false); err != nil {
+		return err
+	}
 	if err := s.openVoteStore(); err != nil {
 		return err
 	}
@@ -1031,6 +1062,7 @@ func (s *Service) Start() error {
 	if ce := s.engine.Engine(); ce != nil {
 		ce.SetVoteJournal(s)
 		s.guardAbstentionEnd(ce)
+		s.watchOwnMessages(ce)
 	}
 
 	// The CommitQCs in stored headers count like those of the record.
@@ -1042,6 +1074,7 @@ func (s *Service) Start() error {
 		s.takeSnapshotCommit(ce)
 		s.takeStoredCommits()
 		ce.compareLateCommits()
+		ce.waitAfterOwnHalt()
 		s.startViewQueued = ce.CurrentView() != view
 		s.commitConflictFound(ce.commitAgainstLock())
 	}
@@ -2034,6 +2067,14 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 	db, store := s.db, "main"
 	if s.voteDB != nil {
 		db, store = s.voteDB, "separate"
+		// Chaindata decides at a start whether this member abstains and whether
+		// a given floor counts (openVoteStore), so it holds the end before
+		// anything is signed, the bar of a given floor, and the return to it.
+		if state.endsAbstention || state.VoteFloorBarred || state.chaindataFirst {
+			if err := s.db.Update(s.ctx, func(tx kv.RwTx) error { return SaveConsensusState(tx, state) }); err != nil {
+				return err
+			}
+		}
 	}
 	write := func(tx kv.RwTx) error {
 		if err := SaveConsensusState(tx, state); err != nil {
@@ -2043,6 +2084,19 @@ func (s *Service) JournalVote(state *ConsensusState) error {
 			return saveVoteEpoch(tx, state.VoteEpoch)
 		}
 		return nil
+	}
+	if s.voteDB != nil && state.endsAbstention {
+		err := db.Update(s.ctx, write)
+		if err == nil {
+			return nil
+		}
+		// Chaindata has the end already, so what this member hears from now on
+		// could not make it wait again. The next start copies the end over.
+		s.restoreHalted.Store(true)
+		if s.cancel != nil {
+			s.cancel()
+		}
+		return fmt.Errorf("%w: %w", errEndHalfWritten, err)
 	}
 	if !journalTrace {
 		return db.Update(s.ctx, write)
@@ -2242,14 +2296,27 @@ func (s *Service) dropUnverifiedEntryCertificates(ce *ConsensusEngine) error {
 
 // recoverState loads persisted consensus state and reinitializes the engine.
 func (s *Service) recoverState() error {
+	if err := s.checkReplayRecord(true); err != nil {
+		return err
+	}
 	if err := s.recoverEpochState(); err != nil {
 		return err
 	}
 
 	var state *ConsensusState
+	var bare bool
+	var heard *ownHeard
 	if err := s.db.View(s.ctx, func(tx kv.Tx) error {
 		var err error
-		state, err = LoadConsensusState(tx)
+		if state, err = LoadConsensusState(tx); err != nil {
+			return err
+		}
+		if heard, err = loadOwnHeard(tx); err != nil {
+			return err
+		}
+		if ce := s.engine.Engine(); ce != nil && ce.profile1SetSafe() != nil && ce.isMember() {
+			bare, err = floorWithoutLock(tx, state)
+		}
 		return err
 	}); err != nil {
 		return err
@@ -2264,6 +2331,10 @@ func (s *Service) recoverState() error {
 	if state == nil {
 		state = &ConsensusState{LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()}
 	}
+	if ce := s.engine.Engine(); ce != nil {
+		ce.restoreOwnHeard(heard, state.View)
+	}
+	unsigned := bare || state.movedUnsigned() // before the start raises the view
 	// A lock or committed QC above the persisted view is no longer refused
 	// here: the AM48 1.5b repair below re-checks it. Records this binary
 	// writes through its own message flow never hold one (every crash point
@@ -2331,6 +2402,11 @@ func (s *Service) recoverState() error {
 			}
 		}
 		return err
+	}
+	if unsigned && ce.profile1SetSafe() != nil && ce.isMember() {
+		if err := s.abstainUnsigned(state); err != nil {
+			return err
+		}
 	}
 	if err := s.journalRestartPlan(state, plan); err != nil {
 		return fmt.Errorf("journal the restart entry (AM48 1.5b): %w", err)
@@ -3416,6 +3492,14 @@ func (s *Service) SetOperatorVoteFloor(floor uint64) error {
 	return nil
 }
 
+// AllowFloorFromReports is --consensus.floor-from-reports: for this start only, a
+// profile-1 member without a vote floor may take one from the view reports of the
+// others. Call before Start.
+func (s *Service) AllowFloorFromReports() {
+	log.Warn("hotstuff: --consensus.floor-from-reports: a member without a vote record takes its floor from the view reports of the others in this run. Nothing stores the flag; without it only an operator gives such a floor")
+	s.floorFromReports = true
+}
+
 // SetFloorEntryMode sets the --consensus.floor-entry prototype switch
 // (floor_entry.go). Call before Start.
 func (s *Service) SetFloorEntryMode(m FloorEntryMode) { s.floorEntryMode = m }
@@ -3444,6 +3528,9 @@ func (s *Service) applyFloorEntry(ce *ConsensusEngine, noRecord, fromCP1 bool) e
 			"view", ce.CurrentView(), "F", *s.operatorVoteFloor)
 		return fmt.Errorf("%w (F %d)", ErrFloorEntryNoJournal, *s.operatorVoteFloor)
 	}
+	if _, pending := ce.VoteFloor(); pending {
+		return fmt.Errorf("%w (F %d)", ErrFloorEntryAbstaining, *s.operatorVoteFloor)
+	}
 	from, to, err := ce.EnterOperatorFloor()
 	if err != nil {
 		return err
@@ -3462,8 +3549,11 @@ func (s *Service) applyFloorEntry(ce *ConsensusEngine, noRecord, fromCP1 bool) e
 
 // applyVoteFloor sets the AM43 vote floor at recovery: the journalled floor
 // (or abstention), raised by the operator floor, never lowered by it; with
-// no journal and no operator floor the node abstains until V14-1 signed
-// view reports give it VAT(N0) (startViewReports).
+// no journal and no operator floor the node abstains. V14-1 signed view reports
+// give it VAT(N0) only if this start allows that (AllowFloorFromReports).
+// On profile 1 a floor above 0 for a member without a complete record is only
+// written down as given; the member abstains until a commit above it
+// (abstain.go). The mark is the first write of such a start.
 // When no journal existed, the floor state is journalled at once, before
 // this node signs anything (AM43 item 4). With a journal, a floor raised
 // above the journalled one is written into the record at once too: waiting
@@ -3498,7 +3588,45 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 			}
 		}
 	}
-	if s.operatorVoteFloor != nil && (noJournal || state.VoteFloorPending) {
+	noRecord, profile1 := noJournal || state.VoteFloorPending, ce.profile1SetSafe() != nil
+	if noRecord && !s.replayStart {
+		if err := s.checkOnlyValidator(ce, state, fromQ); err != nil {
+			log.Error("hotstuff: start refused, the only validator has no complete vote record", "err", err)
+			return err
+		}
+	}
+	heard, waitsAbove := ce.ownHeardAbove()
+	if op := s.operatorVoteFloor; op != nil && profile1 && state.VoteFloorPending && waitsAbove {
+		err := fmt.Errorf("consensus.vote-floor %d refused: this member heard an own message of view %d that is not in its record and waits for a commit above that view, made by the other members; "+
+			"no floor from its operator takes the place of that. Start without the flag", *op, heard)
+		log.Error("hotstuff: operator vote floor refused", "err", err)
+		return err
+	}
+	if op := s.operatorVoteFloor; op != nil && profile1 && *op == 0 && state.VoteFloorPending && (state.LeastVoteFloor > 0 || state.showsSignature()) {
+		err := fmt.Errorf("consensus.vote-floor 0 refused: the record of this member holds the floor %d, given or collected before, or a signature (vote %d, commit vote %d, Timeout %d, block %d), so it does not say that the key never signed; "+
+			"start without the flag, or give a floor above EVERY view this key may have signed. %s", state.LeastVoteFloor, state.LastVotedView, state.LastCommitVotedView, state.HighestTimeoutView, state.SealReservedView, workOutFloor)
+		log.Error("hotstuff: operator vote floor refused", "err", err)
+		return err
+	}
+	// The same floor again, or a lower one, says nothing new: nothing was signed
+	// since the record took it, however far the member followed the others.
+	again := profile1 && s.operatorVoteFloor != nil && state.VoteFloorGiven && !state.VoteFloorBarred && *s.operatorVoteFloor <= state.LeastVoteFloor
+	if op := s.operatorVoteFloor; op != nil && profile1 && state.VoteFloorPending && !again {
+		least, why := state.LeastVoteFloor, "which this member collected, was given or signed in before"
+		if state.VoteFloorBarred {
+			why = "which does not count any more because a message was lost after it was given, or because an own message above it was heard"
+		}
+		if heard > 0 && heard >= least {
+			least, why = heard+1, fmt.Sprintf("since an own message of view %d was heard", heard)
+		}
+		if *op < least {
+			err := fmt.Errorf("consensus.vote-floor %d refused: the record of this member holds the floor %d, %s; "+
+				"work the floor out again, never below %d. %s", *op, state.LeastVoteFloor, why, least, workOutFloor)
+			log.Error("hotstuff: operator vote floor refused", "err", err)
+			return err
+		}
+	}
+	if s.operatorVoteFloor != nil && noRecord && !again {
 		if err := s.checkFloorAboveStoredBlocks(*s.operatorVoteFloor); err != nil {
 			log.Error("hotstuff: operator vote floor refused", "err", err)
 			return err
@@ -3511,27 +3639,60 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 	// certificate, so it says nothing about the key. Off profile 1 the entry
 	// into a view is not journalled at once, so there the recorded view can be
 	// behind the one the member reached.
-	if op := s.operatorVoteFloor; op != nil && (noJournal || state.VoteFloorPending) {
-		if least := max(state.View, JournalEnter(state, ce.EnterRule())); least > 1 && *op < least {
+	if op := s.operatorVoteFloor; op != nil && noRecord && !again {
+		least := max(state.View, JournalEnter(state, ce.EnterRule()))
+		if qc := state.UndecidedCommit; qc != nil {
+			least = max(least, qc.View+1)
+		}
+		if least > 1 && *op < least {
 			err := fmt.Errorf("consensus.vote-floor %d refused: this member has no complete vote record, is in view %d, and can enter view %d by the certificates in its record; "+
 				"give a floor above EVERY view this key may have signed (view %d is only the least that is possible), "+
-				"or start without the flag to go on abstaining", *op, state.View, least, least)
+				"or start without the flag to go on abstaining. %s", *op, state.View, least, least, workOutFloor)
 			log.Error("hotstuff: operator vote floor refused", "err", err)
 			return err
 		}
 	}
 	ce.RestoreVoteFloor(state.VoteFloor, state.VoteFloorPending)
-	ce.restoreLeastFloor(state.LeastVoteFloor)
+	ce.restoreLeastFloor(state.LeastVoteFloor, state.VoteFloorGiven, state.VoteFloorBarred)
+	// A start that brings the lock its key needs along with the floor ends the
+	// abstention here, before the floor is written down as one that waits.
+	if s.replayStart {
+		return s.startFromReplayHead(ce, state, *s.operatorVoteFloor)
+	}
 	if s.operatorVoteFloor != nil {
 		op := *s.operatorVoteFloor
 		if op == 0 && noJournal {
 			log.Warn("hotstuff: vote floor 0 accepted: the operator says that this key never signed anything on this genesis, not even a Timeout. REMOVE --consensus.vote-floor from the start command now: if the datadir is lost later, the same flag would allow a second vote")
 		}
 		before, _ := ce.VoteFloor()
+		if noJournal && profile1 && op > 0 {
+			ce.startAbstaining()
+		}
 		ce.SetOperatorVoteFloor(op)
-		after, _ := ce.VoteFloor()
-		log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
-			"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+		if op == 0 && noRecord && profile1 {
+			ce.noteFloorZero()
+		}
+		if after, pending := ce.VoteFloor(); pending && again {
+			log.Warn("hotstuff: --consensus.vote-floor has no effect: the record of this member has this floor or a higher one already. The member signs nothing until it holds a commit above that one, made by the other members. Remove the flag",
+				"operatorFloor", op, "floor", state.LeastVoteFloor, "view", state.View)
+		} else if pending {
+			log.Warn("hotstuff: operator vote floor: this member signs nothing until it holds a commit above it, made by the other members",
+				"operatorFloor", op, "floor", max(op, state.LeastVoteFloor), "journal", !noJournal)
+		} else if !noRecord && profile1 && state.View > op {
+			log.Warn("hotstuff: --consensus.vote-floor has no effect: the record of this member has passed it. Remove the flag",
+				"operatorFloor", op, "view", state.View, "journalFloor", before)
+		} else if !noRecord && profile1 {
+			// Start scripts read the floor in force from the line with these words and effectiveFloor.
+			text := "hotstuff: operator vote floor: it is not below the view of the record, and binds. "
+			if state.VoteFloor >= op {
+				text = fmt.Sprintf("hotstuff: operator vote floor: --consensus.vote-floor has no effect: the record holds this floor already; it still binds up to %d. Remove the flag. ", after)
+			}
+			log.Warn(text+oldCopyIsLost, "operatorFloor", op, "journalFloor", before, "effectiveFloor", after,
+				"highestSignedView", state.highestSigned(), "lockedQCView", state.LockedQC.View, "view", state.View)
+		} else {
+			log.Warn("hotstuff: operator vote floor (AM43 rule 7)", "operatorFloor", op,
+				"journalFloor", before, "effectiveFloor", after, "journal", !noJournal)
+		}
 	}
 	if fromQ {
 		floor, pending := ce.VoteFloor()
@@ -3540,18 +3701,30 @@ func (s *Service) applyVoteFloor(ce *ConsensusEngine, state *ConsensusState, noJ
 		case s.operatorVoteFloor != nil:
 			source = "operator"
 		case pending || noJournal:
-			source = "view-report (pending, abstaining)"
+			source = "none (pending, abstaining)"
+			if s.floorFromReports {
+				source = "view-report (pending, abstaining)"
+			}
 		}
 		log.Warn("hotstuff: vote floor at start (CP1 snapshot start)", "floor", floor, "q", q,
 			"minFloor", s.viewReportMinFloor, "source", source, "abstaining", pending || (noJournal && s.operatorVoteFloor == nil))
 	}
-	if err := s.applyFloorEntry(ce, noJournal || state.VoteFloorPending, fromQ); err != nil {
+	if err := s.applyFloorEntry(ce, noRecord, fromQ); err != nil {
 		return err
 	}
 	if !noJournal {
-		floor, _ := ce.VoteFloor()
+		floor, pending := ce.VoteFloor()
+		if s.operatorVoteFloor != nil && pending {
+			s.warnGivenFloorOnReplay()
+			if err := s.journalGivenFloor(*s.operatorVoteFloor, state.VoteFloorBarred); err != nil || !state.VoteFloorBarred {
+				return err
+			}
+			log.Warn("hotstuff: the floor before it did not count any more, because a message was lost or an own message above it was heard; the operator says that this one was worked out again since. REMOVE --consensus.vote-floor from the start command now: a flag that is left in would say it again at every start",
+				"operatorFloor", *s.operatorVoteFloor, "formerLeastFloor", state.LeastVoteFloor)
+			return nil
+		}
 		if s.operatorVoteFloor != nil && state.VoteFloorPending {
-			return s.endJournalledAbstention(floor)
+			return s.endJournalledAbstention(floor, profile1 && *s.operatorVoteFloor == 0)
 		}
 		if floor <= state.VoteFloor {
 			return nil
@@ -3616,20 +3789,19 @@ func (s *Service) raiseCP1StartView(state *ConsensusState) error {
 // serveViewReport is srv's handler, silent while a conflicting commit halts
 // this node, also after a restart with the halt file. Two conflicting commits
 // prove that the quorum rules were broken, or that this node's chain is wrong;
-// its certificates are then no base for another member's vote floor. A block
-// that this node's own execution refuses does not halt it and does not
-// silence it.
+// its certificates are then no base for another member's vote floor. The same
+// holds while a committed block that its own execution refused halts it.
 func (s *Service) serveViewReport(srv *ViewReportServer) func(types.Hash, peer.ID) ([]byte, bool) {
 	var logged sync.Once
 	return func(nonce types.Hash, from peer.ID) ([]byte, bool) {
-		if s.safetyHalted.Load() {
+		if s.silenced() {
 			logged.Do(func() {
-				log.Warn("hotstuff: view report requests are not answered, node halted on a conflicting commit", "from", from)
+				log.Warn("hotstuff: view report requests are not answered, node halted", "from", from)
 			})
 			return nil, false
 		}
 		body, ok := srv.Serve(nonce, from)
-		if !ok || s.safetyHalted.Load() { // halted while the report was built
+		if !ok || s.silenced() { // halted while the report was built
 			return nil, false
 		}
 		return body, true
@@ -3637,6 +3809,7 @@ func (s *Service) serveViewReport(srv *ViewReportServer) func(types.Hash, peer.I
 }
 
 // startViewReports serves V14-1 view reports on a profile-1 member, and,
+// with AllowFloorFromReports and
 // while the engine abstains (AM43), runs the requester rounds until a floor
 // is journalled. A transport without the protocol keeps the v1.3 behaviour.
 func (s *Service) startViewReports() {
@@ -3652,7 +3825,12 @@ func (s *Service) startViewReports() {
 	if _, pending := ce.VoteFloor(); !pending {
 		return
 	}
-	log.Warn("hotstuff: abstaining until 2f+1 signed view reports give a vote floor (V14-1) and a commit above it is held",
+	if !s.floorFromReports {
+		log.Warn("hotstuff: abstaining until a commit above the vote floor is held; the floor comes from the operator only (--consensus.vote-floor)")
+		return
+	}
+	ce.setFloorFromReports()
+	log.Warn("hotstuff: abstaining until a commit above the vote floor is held; 2f+1 signed view reports give a floor or raise it (V14-1)",
 		"minFloor", s.viewReportMinFloor)
 	s.wg.Add(1)
 	go func() {
@@ -3726,7 +3904,7 @@ type HeldBlockRepusher interface {
 func (s *Service) announceStartView(ce *ConsensusEngine, view ViewNumber) (sent, acted bool, err error) {
 	// A halted node announces nothing, at the start or when sync reports
 	// caught up: the re-push of a held block does not pass haltDropsOutput.
-	if s.safetyHalted.Load() {
+	if s.silenced() {
 		return false, false, nil
 	}
 	var (

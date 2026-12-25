@@ -826,6 +826,7 @@ func (e *ConsensusEngine) noteCommitted(qc *QuorumCertificate) {
 	if !e.profile1() || qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return
 	}
+	e.noteAbstentionCommitLocked(qc)
 	if e.ch.chain != nil && e.ch.src.known.view == 0 {
 		e.committedHead() // did the member wait for this one?
 	}

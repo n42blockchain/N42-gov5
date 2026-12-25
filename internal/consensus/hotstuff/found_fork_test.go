@@ -4,7 +4,9 @@
 package hotstuff
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -79,8 +81,17 @@ func (p ffProducer) CommitToCanonical(h types.Hash) error {
 			return errors.New("the block is not here")
 		}
 		rawdb.WriteHeadBlockHash(tx, h)
-		if err := rawdb.WriteCanonicalHash(tx, h, num); err != nil {
-			return err
+		// As the chain does: every block from the marker up becomes canonical.
+		marker := rawdb.ReadHeaderNumber(tx, rawdb.ReadHotStuffCommittedHead(tx))
+		if marker == nil { // damaged: only h
+			below := num - 1
+			marker = &below
+		}
+		for at := h; num > *marker; num-- {
+			if err := rawdb.WriteCanonicalHash(tx, at, num); err != nil {
+				return err
+			}
+			at = rawdb.ReadHeader(tx, at, num).ParentHash
 		}
 		return rawdb.WriteHotStuffCommittedHead(tx, h)
 	})
@@ -132,8 +143,9 @@ type ffMember struct {
 	haltDir  string
 	separate bool
 	started  bool
-	floor    uint64         // the operator's, at the first start
-	prepare  func(*Service) // before a start
+	floor    uint64               // the operator's, at the first start
+	prepare  func(*Service)       // before a start
+	flags    func(*Service) error // of the next starts
 	s        *Service
 	e        *ConsensusEngine
 	net      *ffNet
@@ -209,7 +221,7 @@ func (m *ffMember) store(h *block.Header) {
 func (m *ffMember) record(view ViewNumber, lock QuorumCertificate) {
 	m.t.Helper()
 	m.update(func(tx kv.RwTx) error {
-		return SaveConsensusState(tx, &ConsensusState{View: view, LockedQC: lock, LastCommittedQC: m.commits[4]})
+		return SaveConsensusState(tx, &ConsensusState{View: view, LockedQC: lock, LastCommittedQC: m.commits[4], HighestTimeoutView: 1})
 	})
 }
 
@@ -252,6 +264,11 @@ func (m *ffMember) tryStart() error {
 	}
 	if m.prepare != nil {
 		m.prepare(m.s)
+	}
+	if m.flags != nil {
+		if err := m.flags(m.s); err != nil {
+			m.t.Fatal(err)
+		}
 	}
 	return m.s.Start()
 }
@@ -838,6 +855,7 @@ func TestHaltFileCutShortIsAHalt(t *testing.T) {
 	for _, body := range []string{"", "time: 2026"} {
 		m := newFFMember(t, true, 26)
 		m.record(26, m.commits[4])
+		m.started = true // no floor 0
 		if err := os.WriteFile(SafetyHaltFilePath(m.haltDir), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -899,6 +917,79 @@ func TestLongComparisonGoesOnWhereItStopped(t *testing.T) {
 	}
 }
 
+// A member that abstains halts on a fork as others do, on disk too, and no commit ends
+// its abstention from then on, before and after a restart, also without the halt file.
+// Without a fork, a commit above the floor ends it.
+func TestAbstentionDoesNotEndAfterTheHalt(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		for _, order := range []string{"no fork", "stopped", "crashed"} {
+			t.Run(fmt.Sprintf("%s/separate=%v", order, separate), func(t *testing.T) {
+				fork := order != "no fork"
+				m := newFFMember(t, separate, 26)
+				m.started = true // no floor 0
+				m.update(func(tx kv.RwTx) error {
+					return SaveConsensusState(tx, &ConsensusState{View: 26, LockedQC: m.commits[4], LastCommittedQC: m.commits[4],
+						VoteFloorPending: true, VoteFloorGiven: true, LeastVoteFloor: 27})
+				})
+				abstains := func() bool { _, pending := m.e.VoteFloor(); return pending }
+				// commit brings block i, above the floor, with its CommitQC.
+				commit := func(i int) {
+					h := m.chain[i].Hash()
+					m.store(m.chain[i])
+					m.s.NotifyBlockImported(h, m.chain[i].ParentHash)
+					_ = p1Deliver(m.e, MsgDecide, &Decide{View: ViewNumber(22 + i), BlockHash: h, CommitQC: m.commits[i]})
+				}
+				stays := func(what string) {
+					t.Helper()
+					for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+						if !abstains() {
+							t.Fatalf("the abstention ends %s", what)
+						}
+					}
+				}
+				m.start()
+				stop := func() { m.stop(order == "crashed") }
+				defer func() { stop() }()
+				m.store(m.chain[5])
+				if fork {
+					m.decide(26, m.k.Hash(), m.kQC)
+					m.wait("the header is asked for", func() bool { return m.asked(m.k.Hash()) })
+					m.s.NotifyCommittedHeader(m.k)
+					if !m.s.SafetyHalted() || !strings.Contains(m.haltFile(), m.k.Hash().Hex()) {
+						t.Fatalf("halted %v, halt file %q", m.s.SafetyHalted(), m.haltFile())
+					}
+				}
+				commit(6)
+				if !fork {
+					m.wait("the end of the abstention", func() bool { return !abstains() })
+					return
+				}
+				stays("after the halt")
+				stop()
+				m.start()
+				if !m.s.SafetyHalted() {
+					t.Fatal("not halted after the restart")
+				}
+				commit(7)
+				stays("after a restart with the halt")
+				if n := m.net.count(); n != 0 {
+					t.Fatalf("%d messages sent", n)
+				}
+				stop()
+				if err := os.Remove(SafetyHaltFilePath(m.haltDir)); err != nil {
+					t.Fatal(err)
+				}
+				m.start() // the evidence in the stores halts it, too
+				if !m.s.SafetyHalted() {
+					t.Fatal("not halted without the file")
+				}
+				commit(8)
+				stays("without the file")
+			})
+		}
+	}
+}
+
 // Two commits far apart whose headers are here. The later certificate names the lower one: that
 // is proof by itself, and the halt comes before the way between them is gone. With the views the
 // other way round the headers have to show it, and the halt comes in a later round.
@@ -930,6 +1021,73 @@ func TestLongForkIsProvenByTheHeights(t *testing.T) {
 		}
 		if !strings.Contains(halts[0], low.Hex()) || !strings.Contains(halts[0], high.Hex()) {
 			t.Fatalf("evidence %q", halts[0])
+		}
+	}
+}
+
+// Floor 0 and a replayed head end an abstention without a commit. A halted member is
+// refused with either before anything is written, and starts halted without the flag.
+// With its record it needs neither: the flag ends nothing, and it starts halted.
+func TestHaltedStartWithoutACommitIsRefused(t *testing.T) {
+	floor := func(f uint64) func(*Service) error {
+		return func(s *Service) error { return s.SetOperatorVoteFloor(f) }
+	}
+	for _, separate := range []bool{false, true} {
+		for _, c := range []struct {
+			name, flag string
+			set        func(m *ffMember)
+		}{
+			{"floor 0, empty datadir", "--consensus.vote-floor 0", func(m *ffMember) {
+				m.db, m.flags = memdb.NewTestDB(t), floor(0)
+			}},
+			{"replayed head", "--consensus.replay-head", func(m *ffMember) {
+				m.update(func(tx kv.RwTx) error {
+					rawdb.WriteHeadHeaderHash(tx, m.chain[4].Hash())
+					if marked, err := SaveReplayState(tx, 4, rhState(m.commits[4])); err != nil || !marked {
+						return fmt.Errorf("marked %v, %w", marked, err)
+					}
+					return nil
+				})
+				m.flags = func(s *Service) error {
+					return errors.Join(s.SetOperatorVoteFloor(24), s.SetOperatorReplayHead(m.chain[4].Hash()))
+				}
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s/separate=%v", c.name, separate), func(t *testing.T) {
+				m := newFFMember(t, separate, 26)
+				m.t, m.started = t, true
+				c.set(m)
+				if err := os.WriteFile(SafetyHaltFilePath(m.haltDir), []byte("time: 2026\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				store := func() string {
+					b, err := os.ReadFile(filepath.Join(m.votes, "mdbx.dat"))
+					if err != nil && !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+					return fmt.Sprintf("%v %x", err == nil, sha256.Sum256(b))
+				}
+				table, votes := rsTable(t, m.db), store()
+				err := m.tryStart()
+				if err == nil {
+					m.stop(false)
+				}
+				if !errors.Is(err, ErrHaltedStart) || !strings.Contains(err.Error(), c.flag) || !strings.Contains(err.Error(), SafetyHaltFilePath(m.haltDir)) {
+					t.Fatalf("%v, want refused for %s", err, c.flag)
+				}
+				if !bytes.Equal(table, rsTable(t, m.db)) || votes != store() {
+					t.Fatal("the refused start wrote")
+				}
+				if _, err := os.Stat(m.votes); votes[0] == 'f' && !os.IsNotExist(err) {
+					t.Fatalf("the refused start made the vote store (%v)", err)
+				}
+				m.flags = nil
+				m.start()
+				defer m.stop(false)
+				if !m.s.SafetyHalted() || m.net.count() != 0 {
+					t.Fatalf("without the flag: halted %v, %d messages sent", m.s.SafetyHalted(), m.net.count())
+				}
+			})
 		}
 	}
 }
@@ -1054,5 +1212,37 @@ func TestEvidenceOnDiskNamesTheOtherPair(t *testing.T) {
 	certs, text, err := decodeForkEvidence(m.evidence())
 	if err != nil || len(certs) != 2 || strings.Contains(text, missing.Hex()) {
 		t.Fatalf("%d certificates, %v, evidence %q", len(certs), err, text)
+	}
+}
+
+func TestHaltedMemberWithItsRecordStarts(t *testing.T) {
+	for _, separate := range []bool{false, true} {
+		for name, flags := range map[string]func(m *ffMember) func(*Service) error{
+			"floor 0": func(*ffMember) func(*Service) error {
+				return func(s *Service) error { return s.SetOperatorVoteFloor(0) }
+			},
+			"replayed head": func(m *ffMember) func(*Service) error {
+				return func(s *Service) error {
+					return errors.Join(s.SetOperatorVoteFloor(24), s.SetOperatorReplayHead(m.chain[4].Hash()))
+				}
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/separate=%v", name, separate), func(t *testing.T) {
+				m := newFFMember(t, separate, 26)
+				m.t, m.started = t, true
+				m.record(26, m.commits[4])
+				m.start()
+				m.stop(false)
+				if err := os.WriteFile(SafetyHaltFilePath(m.haltDir), []byte("time: 2026\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				m.flags = flags(m)
+				m.start()
+				defer m.stop(false)
+				if m.abstains() || !m.s.SafetyHalted() || m.net.count() != 0 {
+					t.Fatalf("abstains %v, halted %v, %d messages sent", m.abstains(), m.s.SafetyHalted(), m.net.count())
+				}
+			})
+		}
 	}
 }

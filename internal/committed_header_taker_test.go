@@ -5,12 +5,9 @@ package internal_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
-	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/n42blockchain/N42/common/block"
 	prometheus "github.com/n42blockchain/N42/common/metrics"
@@ -18,11 +15,6 @@ import (
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
 )
-
-// Send is the request of a range: this peer serves blocks by hash only.
-func (f *fetchNet) Send(context.Context, interface{}, string, peer.ID) (network.Stream, error) {
-	return nil, errors.New("no ranges here")
-}
 
 // A follower without keys learns a verified commit of a block it does not have. Beside the
 // committed chain, however deep, the commit is refused and reported as a conflict, and the

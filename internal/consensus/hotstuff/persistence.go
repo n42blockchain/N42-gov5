@@ -44,6 +44,15 @@ const consensusStateHeaderV2 = 8 + 8 + 4 + 8 + 32 + 8 + 32
 // view(8) + hash(32).
 const sealReservationLen = 8 + 32
 
+// The flags byte after the vote floor.
+const (
+	voteFloorFlagPending = 1 << 0
+	voteFloorFlagGiven   = 1 << 1
+	voteFloorFlagZero    = 1 << 2
+	voteFloorFlagBarred  = 1 << 3
+	voteFloorFlagLocked  = 1 << 4
+)
+
 // ConsensusState holds the persisted consensus state for crash recovery.
 //
 // The LastVoted* fields are the durable record of this node's outstanding vote
@@ -90,11 +99,37 @@ type ConsensusState struct {
 	// after the undecided commit, u32-length-prefixed (8 bytes). Older decoders
 	// ignore it.
 	LeastVoteFloor ViewNumber
+	// VoteFloorGiven: the operator gave LeastVoteFloor, or a lower floor that
+	// was raised to it. After a restart a commit above it ends the abstention,
+	// without a new collection. Bit 1 of the flags byte, written only while the
+	// floor is pending. Older decoders ignore it.
+	VoteFloorGiven bool
+	// VoteFloorBarred: a message that names this member's key was lost unchecked, or an
+	// own message above the floor was heard, after the operator gave the floor, so that floor ends no abstention any more. A floor given anew does,
+	// or one from view reports. Bit 3 of the flags byte, written only while the
+	// floor is pending, never beside VoteFloorGiven. Older decoders ignore it.
+	VoteFloorBarred bool
+	// VoteFloorZero: the operator ended an abstention with floor 0, so the
+	// record is a member's although it may show no signature yet. Bit 2 of the
+	// flags byte, never written while the floor is pending. Profile 1 only.
+	// Older decoders ignore it.
+	VoteFloorZero bool
+	// VoteFloorLocked: VoteFloor came into force together with a lock that covers
+	// what the key may have forgotten: by a commit above the floor, or by the start
+	// from a replayed head. Bit 4 of the flags byte, written only beside a floor in
+	// force. Older decoders ignore it, and a record that they write is without it.
+	VoteFloorLocked bool
 	// endsAbstention marks, in memory only, the one write that ends an
 	// abstention (tryEndAbstentionLocked): the merge then takes the floor
 	// although the abstaining record is in a later view. The member signed
 	// nothing on the way there.
 	endsAbstention bool
+	// ownHeard is written beside the record, under a key of its own
+	// (own_heard.go). LoadConsensusState does not read it.
+	ownHeard *ownHeard
+	// chaindataFirst, in memory only: with a separate vote store the write goes to
+	// chaindata as well, before that store.
+	chaindataFirst bool
 
 	// EntryTC and EntryJC are the V14-1 durability records (JC amendment,
 	// AM38 item 9): the highest TC this node holds ("entered by TC") and the
@@ -210,6 +245,9 @@ func saveConsensusStateChecked(tx kv.RwTx, state *ConsensusState, check committe
 	if err := state.saveKeptCommits(tx); err != nil {
 		return err
 	}
+	if err := saveOwnHeard(tx, state.ownHeard); err != nil {
+		return err
+	}
 	state, err := mergeMonotonic(tx, state, check)
 	if err != nil {
 		return err
@@ -313,7 +351,7 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	// only the first and let the second run to the end of the buffer), so new
 	// trailing fields append without breaking an older decoder, which ignores
 	// them. highestTimeoutView (E7a) is the first such trailing field.
-	// AM43 then appends voteFloor(8) + flags(1) (bit 0: floor pending), and
+	// AM43 then appends voteFloor(8) + flags(1) (voteFloorFlag*), and
 	// V14-1 the entry certificates: tcLen(4) + tc + jcLen(4) + jc + qcLen(4)
 	// + qc. A decoder ignores whatever follows the last field it knows (a
 	// reader that knows only entry_tc and entry_jc skips entry_qc).
@@ -397,7 +435,19 @@ func writeConsensusState(tx kv.RwTx, state *ConsensusState) error {
 	binary.LittleEndian.PutUint64(buf[pos:], state.VoteFloor)
 	pos += 8
 	if state.VoteFloorPending {
-		buf[pos] = 1
+		buf[pos] = voteFloorFlagPending
+		if state.VoteFloorBarred {
+			buf[pos] |= voteFloorFlagBarred
+		} else if state.VoteFloorGiven && writeLeast {
+			buf[pos] |= voteFloorFlagGiven
+		}
+	} else {
+		if state.VoteFloorZero {
+			buf[pos] |= voteFloorFlagZero
+		}
+		if state.VoteFloorLocked && state.VoteFloor > 0 {
+			buf[pos] |= voteFloorFlagLocked
+		}
 	}
 	pos++
 	if entrySection {
@@ -546,6 +596,10 @@ func mergeConsensusStatesChecked(state, prev *ConsensusState, check committedQCC
 	if merged.VoteFloorPending {
 		merged.VoteFloor = 0
 	}
+	merged.VoteFloorBarred = merged.VoteFloorPending && (state.VoteFloorBarred || prev.VoteFloorBarred)
+	merged.VoteFloorGiven = merged.VoteFloorPending && !merged.VoteFloorBarred && (state.VoteFloorGiven || prev.VoteFloorGiven)
+	merged.VoteFloorZero = !merged.VoteFloorPending && (state.VoteFloorZero || prev.VoteFloorZero)
+	merged.VoteFloorLocked = !merged.VoteFloorPending && (state.VoteFloorLocked || prev.VoteFloorLocked)
 	// V14-1: the entry certificates are never lowered either. Each kind is
 	// kept at its highest view: VAT(t) is non-decreasing in t, and a JC
 	// enters min(view_i). A TC's HighQC counts for its enter() too (ruling
@@ -952,7 +1006,11 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 	switch rest := len(val) - next; {
 	case rest >= 9:
 		st.VoteFloor = binary.LittleEndian.Uint64(val[next:])
-		st.VoteFloorPending = val[next+8]&1 != 0
+		st.VoteFloorPending = val[next+8]&voteFloorFlagPending != 0
+		st.VoteFloorGiven = st.VoteFloorPending && val[next+8]&voteFloorFlagGiven != 0
+		st.VoteFloorBarred = st.VoteFloorPending && val[next+8]&voteFloorFlagBarred != 0
+		st.VoteFloorZero = !st.VoteFloorPending && val[next+8]&voteFloorFlagZero != 0
+		st.VoteFloorLocked = !st.VoteFloorPending && st.VoteFloor > 0 && val[next+8]&voteFloorFlagLocked != 0
 		next += 9
 	case rest != 0:
 		return nil, fmt.Errorf("hotstuff state corrupted: truncated vote_floor (%d bytes)", rest)
@@ -1050,6 +1108,7 @@ func decodeConsensusStateV2(val []byte) (*ConsensusState, error) {
 	}
 	st.LockedQC = *lockedQC
 	st.LastCommittedQC = *committedQC
+	st.VoteFloorGiven = st.VoteFloorGiven && !st.VoteFloorBarred && st.LeastVoteFloor > 0 // no floor was given then
 	return st, nil
 }
 

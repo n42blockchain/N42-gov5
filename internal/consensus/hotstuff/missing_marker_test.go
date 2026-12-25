@@ -44,7 +44,7 @@ func TestMissingMarkerIsWritten(t *testing.T) {
 				if err := tx.Delete(modules.HeadBlockKey, []byte("HotStuffCommittedHead")); err != nil {
 					return err
 				}
-				return SaveConsensusState(tx, &ConsensusState{View: 40, LockedQC: m.commits[4], LastCommittedQC: tc.last(m)})
+				return SaveConsensusState(tx, &ConsensusState{View: 40, LockedQC: m.commits[4], LastCommittedQC: tc.last(m), HighestTimeoutView: 1})
 			})
 			m.start()
 			defer m.stop(false)

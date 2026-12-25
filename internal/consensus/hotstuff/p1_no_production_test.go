@@ -99,8 +99,10 @@ func TestP1ServiceDoesNotBuildWhileAbstaining(t *testing.T) {
 		t.Fatal("speculative build not refused")
 	}
 
-	// Control: with an operator floor below the view the leader builds.
+	// Control: with the abstention ended at a floor below the view the leader
+	// builds.
 	ce.SetOperatorVoteFloor(view - 1)
+	endWithoutCommit(t, ce)
 	s.triggerBlockProduction(view, lock)
 	if len(producer.triggered) != 1 {
 		t.Fatalf("leader allowed to vote did not build (%d)", len(producer.triggered))

@@ -144,9 +144,10 @@ func TestAppliedHeadIsMarkedFromTheStore(t *testing.T) {
 	e.SetProfile1(setup.vs)
 	h.chainConfig = &params.ChainConfig{N42Profile: params.N42Profile1}
 	recSaveState(t, s, &ConsensusState{
-		View:            20,
-		LockedQC:        QuorumCertificate{View: 11, BlockHash: b10},
-		LastCommittedQC: QuorumCertificate{View: 11, BlockHash: b10},
+		View:               20,
+		LockedQC:           QuorumCertificate{View: 11, BlockHash: b10},
+		LastCommittedQC:    QuorumCertificate{View: 11, BlockHash: b10},
+		HighestTimeoutView: 1,
 	})
 	if err := s.recoverState(); err != nil {
 		t.Fatal(err)

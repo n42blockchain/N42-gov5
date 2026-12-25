@@ -5,6 +5,7 @@ package internal_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	gosync "sync"
@@ -52,6 +53,11 @@ func (f *fetchNet) Peers() *peers.Status              { return f.st }
 func (f *fetchNet) GetConfig() *conf.P2PConfig        { return &conf.P2PConfig{} }
 func (f *fetchNet) PubSub() *pubsub.PubSub            { return f.ps }
 func (f *fetchNet) Encoding() encoder.NetworkEncoding { return encoder.SszNetworkEncoder{} }
+
+// Send answers no request but a fetch by hash.
+func (f *fetchNet) Send(context.Context, any, string, peer.ID) (network.Stream, error) {
+	return nil, errors.New("no answer")
+}
 func (f *fetchNet) SetStreamHandler(topic string, fn network.StreamHandler) {
 	f.h.SetStreamHandler(protocol.ID(topic), fn)
 }

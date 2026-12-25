@@ -330,6 +330,7 @@ func TestCommittedHeadRuleR2Shape(t *testing.T) {
 				if err != nil {
 					t.Fatalf("start refused: %v", err)
 				}
+				endWithoutCommit(t, n.e)
 				if rule {
 					n.e.SetCommittedChain(chGenesisChain())
 				}

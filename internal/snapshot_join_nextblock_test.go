@@ -219,6 +219,24 @@ func TestSnapshotJoinNextBlockRefusals(t *testing.T) {
 		tamper func(dir string)
 		want   string
 	}{
+		{"not-listed", func(dir string) {
+			path := filepath.Join(dir, snapshotjoin.FileManifest)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m snapshotjoin.Manifest
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			delete(m.Files, snapshotjoin.FileNextBlock)
+			if raw, err = json.Marshal(&m); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, snapshotjoin.FileNextBlock + " is in the bundle and not listed"},
 		{"hash-differs", func(dir string) {
 			rewrite(t, dir, snapshotjoin.FileNextBlock, enc(other))
 		}, "is block"},

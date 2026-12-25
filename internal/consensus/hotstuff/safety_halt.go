@@ -64,7 +64,7 @@ func (s *Service) handleCommitConflict(err error, qcView ViewNumber, qcHash type
 		e.refuseCommit(qcHash)
 	}
 	metricConflictingCommit.Inc()
-	first := s.haltInMemory()
+	first := s.haltOnTwoChains()
 	if first {
 		evidence := fmt.Sprintf("source: %s\nincoming QC: view %d block %s\nincoming target number: %d\n"+
 			"conflict height: %d\ncommitted hash at height: %s\nincoming hash at height: %s\n"+
@@ -131,7 +131,7 @@ func (s *Service) haltDropsOutput(output EngineOutput) bool {
 			return true
 		}
 	}
-	if !s.safetyHalted.Load() && !s.restoreHalted.Load() {
+	if !s.silenced() && !s.restoreHalted.Load() {
 		return false
 	}
 	switch output.Type {

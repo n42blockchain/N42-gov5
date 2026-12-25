@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -35,6 +36,8 @@ type csStart struct {
 	recordedView    ViewNumber
 	carriesNoCommit bool
 	floor           ViewNumber
+	record          func(*ConsensusState) // changes the record before the start, if set
+	producer        BlockProducer         // of the service, if set
 }
 
 func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
@@ -63,7 +66,11 @@ func newCSStart(t *testing.T, carriesNoCommit bool) *csStart {
 func (c *csStart) start(lock QuorumCertificate) {
 	c.t.Helper()
 	if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveConsensusState(tx, &ConsensusState{View: c.recordedView, LockedQC: lock, LastCommittedQC: GenesisQC(), VoteFloor: c.floor})
+		st := &ConsensusState{View: c.recordedView, LockedQC: lock, LastCommittedQC: GenesisQC(), HighestTimeoutView: 1, VoteFloor: c.floor}
+		if c.record != nil {
+			c.record(st)
+		}
+		return SaveConsensusState(tx, st)
 	}); err != nil {
 		c.t.Fatal(err)
 	}
@@ -79,7 +86,10 @@ func (c *csStart) start(lock QuorumCertificate) {
 	if err := c.s.ConfigureVoteStore(filepath.Join(c.t.TempDir(), "votes"), p1StartGenesis, false); err != nil {
 		c.t.Fatal(err)
 	}
-	c.s.SetBlockProducer(&retryTestProducer{parents: c.built})
+	if c.producer == nil {
+		c.producer = &retryTestProducer{parents: c.built}
+	}
+	c.s.SetBlockProducer(c.producer)
 	c.s.SetCommitQCSource(func(context.Context) []TipCommitQC { c.asked <- struct{}{}; return c.answers }, nil,
 		func(h types.Hash) { c.fetched <- h })
 	if err := c.s.Start(); err != nil {
@@ -308,5 +318,83 @@ func TestStoredCommitBelowTheMarkerWithoutItsHeader(t *testing.T) {
 		if _, need, _ := c.e.WaitsForCommit(); len(need) != 0 {
 			t.Fatalf("far %v: still needs %x", far, need)
 		}
+	}
+}
+
+// unappliedProducer refuses a block that is not executed, as the block chain does.
+type unappliedProducer struct{ *retryTestProducer }
+
+func (unappliedProducer) CommitToCanonical(types.Hash) error { return errors.New("not executed") }
+
+// A stored commit is a commit like any other for a member that abstains: it ends the
+// abstention only above a floor that counts, and with its block executed. The CommitQC
+// in the header of an imported block does no more.
+func TestStoredCommitAtAnAbstainingMember(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		floor           ViewNumber // 0: a record without a signature
+		barred, applied bool
+		ends            bool
+	}{
+		{"above the floor, executed", 17, false, true, true},
+		{"above the floor, not executed", 17, false, false, false},
+		{"at the floor", 19, false, true, false},
+		{"below the floor", 30, false, true, false},
+		{"the floor is barred", 17, true, true, false},
+		{"no signature and no floor", 0, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCSStart(t, false)
+			c.recordedView = 10
+			c.commit = p1CommitQC(t, c.setup, csStartIdentity, 19, c.y)
+			z := csHeader(t, c.db, 3, c.y, 20, &c.commit)
+			if err := c.db.Update(context.Background(), func(tx kv.RwTx) error {
+				rawdb.WriteHeadBlockHash(tx, z)
+				if tc.applied {
+					return rawdb.WriteQMDBApplied(tx, 3, z)
+				}
+				return rawdb.WriteQMDBApplied(tx, 1, c.x)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.applied {
+				c.producer = unappliedProducer{&retryTestProducer{parents: c.built}}
+			}
+			c.record = func(st *ConsensusState) {
+				st.HighestTimeoutView = 0
+				if tc.floor > 0 {
+					st.VoteFloorPending, st.LeastVoteFloor = true, tc.floor
+					st.VoteFloorGiven, st.VoteFloorBarred = !tc.barred, tc.barred
+				}
+			}
+			c.start(c.vote(9, types.Hash{0x09}))
+			if lock := c.e.LockedQC().View; lock != 19 {
+				t.Fatalf("lock of view %d, want the stored commit", lock)
+			}
+			extra, err := BuildHeaderExtra(20, &c.commit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Below the commit, or the header has nothing to advance.
+			if err := c.db.Update(context.Background(), func(tx kv.RwTx) error { rawdb.WriteHeadBlockHash(tx, c.x); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			c.s.maybeCommitFromHeaderQC(extra)
+			p1Event(t, c.e, EventBlockImported, types.Hash{0x35}, types.Hash{})
+			wait := 300 * time.Millisecond
+			if tc.ends {
+				wait = 20 * time.Second
+			}
+			pending := true
+			for end := time.Now().Add(wait); pending && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+				_, pending = c.e.VoteFloor()
+			}
+			if pending == tc.ends {
+				t.Fatalf("abstains %v, want %v", pending, !tc.ends)
+			}
+			if _, err := c.e.signLockedForTest(); pending && err == nil {
+				t.Fatal("signs while it abstains")
+			}
+		})
 	}
 }

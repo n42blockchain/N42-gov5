@@ -12,6 +12,9 @@
 // The JSON is pinned under internal/testdata/profile1/vectors/V6;
 // N42_UPDATE_PROFILE1_FIXTURE=1 rewrites it and N42_PROFILE1_V6_OUT=<dir>
 // writes a copy elsewhere.
+//
+// consensus_messages_v6_2.json is the same with the leader entering the view by the TC
+// before its own NewView comes back to it. The other order is a case of its own there.
 
 package hotstuff
 
@@ -34,6 +37,7 @@ import (
 const (
 	v6Dir          = "../../testdata/profile1/vectors/V6"
 	v6File         = "consensus_messages_v6.json"
+	v6File2        = "consensus_messages_v6_2.json"
 	v6Readme       = "README.md"
 	v1VectorFile   = "../../testdata/profile1/vectors/V1/header_profile_v1.json"
 	v6EpochLength  = 10800 // AM22
@@ -90,6 +94,8 @@ type v6Size struct {
 
 type v6File_ struct {
 	Standard     string        `json:"standard"`
+	Replaces     string        `json:"replaces,omitempty"`
+	Changes      []string      `json:"changes,omitempty"`
 	Generator    string        `json:"generator"`
 	ChainID      uint64        `json:"chainId"`
 	GenesisHash  string        `json:"genesisHash"`
@@ -528,6 +534,10 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 		drainOutputs(ch)
 
 		l, lch := net.engine(t, id, int(nvLeader))
+		// The leader enters the view by the TC before it signs the NewView.
+		if err := l.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: tcView, TC: &tc}); err != nil || l.CurrentView() != nvView {
+			t.Fatalf("view %d, %v", l.CurrentView(), err)
+		}
 		if err := p1Deliver(l, MsgNewView, nv); err != nil {
 			t.Fatal(err)
 		}
@@ -624,7 +634,7 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := map[string][]byte{v6File: append(enc, '\n'), v6Readme: []byte(v6ReadmeText(out))}
+	files := map[string][]byte{v6File: append(enc, '\n'), v6Readme: []byte(v6ReadmeText(out)), v6File2: v6Second(t, net, id, nv, out)}
 	var dirs []string
 	if os.Getenv("N42_UPDATE_PROFILE1_FIXTURE") == "1" {
 		dirs = append(dirs, v6Dir)
@@ -654,6 +664,70 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 	t.Logf("V6: %d messages, %d verdicts, sizes n=4/100/512", len(out.Messages), len(out.Verdicts))
 }
 
+// v6Second is the second version of the file: only the verdicts on a leader that takes its
+// own NewView differ. nv is newview_tc_epoch_boundary.
+func v6Second(t *testing.T, net *v6Net, id H2V4ChainIdentity, nv *NewViewMsg, out v6File_) []byte {
+	t.Helper()
+	out.Replaces = v6File
+	out.Changes = []string{
+		"tc_leader_proposes_on_high_qc: the leader enters the view by the TC before its own NewView comes back to it. The first file has it take the NewView without having entered the view.",
+		"leader_takes_own_newview_of_a_view_not_entered is new: that order as a case of its own. Its verdict 'evidence' says that the key has signed elsewhere. It holds for a client that records the NewView, or the entry into its view, before the NewView leaves; for another one the message shows nothing.",
+		"All messages, sizes and other verdicts are those of the first file.",
+	}
+	l, ch := net.engine(t, id, int(nv.Leader))
+	beforeView, beforeLock := l.CurrentView(), l.LockedQC().View
+	if err := p1Deliver(l, MsgNewView, nv); err != nil {
+		t.Fatal(err)
+	}
+	drainOutputs(ch)
+	x := types.Hash{0x0b}
+	p1NoteOwnSeal(l, x, nv.View)
+	if err := l.ProcessEvent(ConsensusEvent{Type: EventBlockReady, Hash: x}); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range drainOutputs(ch) {
+		if o.Type == OutputBroadcast || o.Type == OutputSendToValidator {
+			t.Fatalf("the leader sends %+v", o)
+		}
+	}
+	// gov5 takes the TC. A client that does not is right too.
+	if view, lock := l.CurrentView(), l.LockedQC().View; view != nv.View || lock != nv.TimeoutCert.HighQC.View || view < beforeView || lock < beforeLock {
+		t.Fatalf("view %d to %d, lock %d to %d", beforeView, view, beforeLock, lock)
+	}
+	if l.collectedFloor != 0 || l.floorGiven {
+		t.Fatalf("the TC counts as an answer: floor %d, given %v", l.collectedFloor, l.floorGiven)
+	}
+	if h := l.ownHeard; !l.floorPending || h == nil || h.View != nv.View || h.Kind != ownNewViewKind || !h.Counts || l.leastFloor != nv.View {
+		t.Fatalf("pending %v, least floor %d, note %+v", l.floorPending, l.leastFloor, h)
+	}
+	verdicts := make([]v6Verdict, 0, len(out.Verdicts)+1)
+	for _, v := range out.Verdicts {
+		if v.Case == "tc_leader_proposes_on_high_qc" {
+			v.Input = fmt.Sprintf("the leader of view %d enters it by the TC of newview_tc_epoch_boundary; newview_tc_epoch_boundary, its own, comes back to it; then a block is ready", nv.View)
+			v.Steps = "enter by the TC; deliver; EventBlockReady"
+			verdicts = append(verdicts, v, v6Verdict{
+				Case:    "leader_takes_own_newview_of_a_view_not_entered",
+				Rules:   "own messages",
+				Input:   fmt.Sprintf("newview_tc_epoch_boundary to the leader of view %d at view 1, whose record has neither the entry into view %d nor a signature there; then a block is ready", nv.View, nv.View),
+				Steps:   "deliver; EventBlockReady",
+				Verdict: "evidence",
+				Outcome: fmt.Sprintf("the key has signed elsewhere: the leader proposes nothing and signs nothing until it holds a commit above view %d. Only for a client that records the NewView, or the entry into its view, before it leaves. Whether it takes the valid TC in the message is free; gov5 does, view %d and lock %d. In both cases the wait begins, nothing is signed, view and lock only go up, and the TC neither ends the wait nor counts as an answer to it", nv.View, nv.View, nv.TimeoutCert.HighQC.View),
+			})
+			continue
+		}
+		verdicts = append(verdicts, v)
+	}
+	if len(verdicts) != len(out.Verdicts)+1 {
+		t.Fatal("tc_leader_proposes_on_high_qc is missing")
+	}
+	out.Verdicts = verdicts
+	enc, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(enc, '\n')
+}
+
 func v6ReadmeText(v v6File_) string {
 	var b bytes.Buffer
 	b.WriteString(`# Vector V6: consensus messages (N42 mixed production standard, profile 1)
@@ -681,6 +755,8 @@ signers in the bitmap (validator index order = bitmap order = genesis list order
   - ` + "`sizes`" + `: QC/TC SSZ sizes and Decide/NewView wire sizes at n = 4, 100 and 512 (quorum signers 0..2f);
     for n = 100 the public keys and the full Decide and NewView wire bytes are included so another client can
     verify the aggregates (keys: sha256("n42-profile1-v6-validator-" || i), first byte cleared).
+- ` + "`consensus_messages_v6_2.json`" + `: the second version. Its ` + "`changes`" + ` says what differs from the first; the
+  table below is that of the first.
 
 ## Rules covered
 

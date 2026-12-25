@@ -17,4 +17,8 @@ func TestRefuseVoteFloorAtInit(t *testing.T) {
 			t.Fatalf("floor %d at init: %v", v, err)
 		}
 	}
+	err := refuseVoteFloorAtInit(&conf.NodeConfig{ConsensusReplayHead: "0x01"})
+	if err == nil || !strings.Contains(err.Error(), "--consensus.replay-head refused") {
+		t.Fatalf("replayed head at init: %v", err)
+	}
 }

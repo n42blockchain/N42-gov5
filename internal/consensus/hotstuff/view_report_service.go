@@ -163,7 +163,7 @@ type viewReportRoundResult struct {
 // RunViewReportCollection runs V14-1 rounds for an abstaining engine until
 // one completes and its floor is noted. It then starts no more rounds (each
 // would give a higher floor, and no commit would ever be above it), unless a message
-// is lost unchecked and the floor with it (dropCollectedFloor), and waits for
+// is lost unchecked and the floor with it (dropFloor), and waits for
 // the end of the abstention (abstain.go), or for ctx. Rounds overlap (a new one every RoundInterval,
 // each waiting up to ReplyTimeout), but each counts only its own replies.
 func RunViewReportCollection(ctx context.Context, e *ConsensusEngine, net ViewReportNetwork, cfg ViewReportConfig) {

@@ -48,6 +48,7 @@ type record struct {
 	state   *hotstuff.ConsensusState
 	journal int
 	ev      evidenceCount
+	replay  *hotstuff.ReplayHead
 }
 
 // evidenceCount counts the raw keys under "equivocation/" in HotStuffState by
@@ -179,6 +180,9 @@ func inspect(dir string) (record, error) {
 			return e
 		}
 		r.state = st
+		if r.replay, e = hotstuff.LoadReplayHead(tx); e != nil {
+			return e
+		}
 		if r.ev, e = countEvidence(tx); e != nil {
 			return e
 		}
@@ -220,13 +224,38 @@ func printRecord(r record) {
 		voteString(s.LastCommitVotedView, s.LastCommitVotedHash[:6]))
 	fmt.Printf("  highestTimeout=%d  sealReserved=%s\n",
 		s.HighestTimeoutView, voteString(s.SealReservedView, s.SealReservedHash[:6]))
+	if qc := s.EntryQC; qc != nil {
+		fmt.Printf("  entryCertificate=QC of view %d\n", qc.View)
+	}
+	if tc := s.EntryTC; tc != nil {
+		fmt.Printf("  entryCertificate=TC of view %d, its highQC of view %d\n", tc.View, tc.HighQC.View)
+	}
+	if jc := s.EntryJC; jc != nil {
+		fmt.Printf("  entryCertificate=JC of view %d\n", jc.View())
+	}
 	if qc := s.UndecidedCommit; qc != nil {
 		fmt.Printf("  undecidedCommit=%d/%x: a CommitQC for a block that is not known to be on this node's chain (normal if the member was stopped while catching up); compare the committed heads of the members before a restart\n",
 			qc.View, qc.BlockHash[:6])
 	}
 	fmt.Printf("  voteFloor=%d\n", s.VoteFloor)
+	if s.VoteFloorZero {
+		fmt.Printf("  startedWithFloorZero=true\n")
+	}
 	if s.VoteFloorPending {
-		fmt.Println("  voteFloorPending=true: not a vote journal, the views above do not show what the key signed; start with a vote floor above every view it signed")
+		fmt.Println("  voteFloorPending=true: not a vote journal, the views above do not show what the key signed; a vote floor has to be above every view it signed (docs/CHAIN94_OPERATOR_HANDOFF.md, \"A floor for a lost record\")")
+		if s.LeastVoteFloor > 0 {
+			fmt.Printf("  leastVoteFloor=%d givenByOperator=%v barredByALoss=%v\n", s.LeastVoteFloor, s.VoteFloorGiven, s.VoteFloorBarred)
+		}
+	}
+	if s.MovedUnsigned() {
+		fmt.Println("  noSignature=true: the record shows no signature of the member's key; a profile-1 validator abstains on it at its next start, unless its separate vote store shows one")
+	}
+	if h := r.replay; h != nil {
+		use := "used by a member since, no start from it (--consensus.replay-head) any more"
+		if h.Unused(s) {
+			use = "all members of a chain can start from it once (--consensus.replay-head)"
+		}
+		fmt.Printf("  replayHead=%d/%x: written by a replay, %s\n", h.Number, h.QC.BlockHash, use)
 	}
 	// A vote behind the lock is the shape a regressed write leaves behind: the
 	// node would consider itself free to vote again in a view it already

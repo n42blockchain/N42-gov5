@@ -178,6 +178,7 @@ func TestConsensusMsgProfile1AnswersUnchanged(t *testing.T) {
 	// This node's own Timeout for the view (validator 0, its real key).
 	own := func(e *ConsensusEngine) []byte {
 		e.mu.Lock()
+		e.roundState.RecordTimeoutView(view) // recorded before it is sent
 		to := &TimeoutMessage{View: view, HighQC: e.roundState.LockedQC().Clone(), Sender: e.myIndex}
 		to.Signature = e.secretKey.Sign(e.timeoutSigningMessage(view)).Marshal()
 		e.mu.Unlock()

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto/bls"
 	"github.com/n42blockchain/N42/log"
 )
@@ -60,7 +61,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 	}
 
 	e.timerEndedView = view
-	if e.silentLocked() {
+	if e.silentLocked() || e.executionWithholdsLocked() {
 		return e.silentTimeoutLocked(view, cause)
 	}
 
@@ -83,6 +84,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 			log.Error("hotstuff: not re-sending Timeout, the signature was refused", "view", view, "err", err)
 			return nil
 		}
+		e.logOwnSignature("timeout", view, types.Hash{})
 		timeoutMsg := &TimeoutMessage{
 			View:      view,
 			HighQC:    e.roundState.LockedQC().Clone(),
@@ -183,6 +185,7 @@ func (e *ConsensusEngine) sendTimeout(view ViewNumber, cause string) error {
 		log.Error("hotstuff: not sending Timeout, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("timeout", view, types.Hash{})
 
 	timeoutMsg := &TimeoutMessage{
 		View:      view,
@@ -772,7 +775,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		return nil
 	}
 
-	if e.silentLocked() {
+	if e.silentLocked() || e.executionWithholdsLocked() {
 		for _, observed := range targetTimeouts {
 			if e.roundState.CurrentView() != targetView {
 				return nil
@@ -830,6 +833,7 @@ func (e *ConsensusEngine) handleFutureViewTimeout(currentView ViewNumber, timeou
 		log.Error("hotstuff: not sending Timeout, the signature was refused", "view", targetView, "err", err)
 		return nil
 	}
+	e.logOwnSignature("timeout", targetView, types.Hash{})
 	ownTimeout := &TimeoutMessage{
 		View:      targetView,
 		HighQC:    e.roundState.LockedQC().Clone(),
@@ -1079,13 +1083,14 @@ func (e *ConsensusEngine) tryFormTCAndAdvance(currentView, nextView ViewNumber) 
 			return nil
 		}
 		nvSig, err := e.signLocked(e.newViewSigningMessage(nextView))
-		if errors.Is(err, errAbstaining) {
+		if errors.Is(err, errAbstaining) || errors.Is(err, errExecutionWithholds) {
 			return nil
 		}
 		if err != nil {
 			log.Error("hotstuff: not sending NewView, the signature was refused", "view", nextView, "err", err)
 			return nil
 		}
+		e.logOwnSignature("new_view", nextView, types.Hash{})
 		newView := &NewViewMsg{
 			View:        nextView,
 			TimeoutCert: *tc,

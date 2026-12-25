@@ -660,6 +660,9 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if err := checkVoteFloorNeedsMiner(&cfg.NodeCfg); err != nil {
 		return nil, err
 	}
+	if err := checkReplayHead(&cfg.NodeCfg); err != nil {
+		return nil, err
+	}
 
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
@@ -2244,9 +2247,21 @@ func (n *Node) Start() error {
 			n.p2pGenesisHash, os.Getenv("N42_SEPARATE_VOTE_DB") == "1"); err != nil {
 			return fmt.Errorf("configure hotstuff vote store: %w", err)
 		}
+		if n.config.NodeCfg.ConsensusFloorFromReports {
+			svc.AllowFloorFromReports()
+		}
 		if f := n.config.NodeCfg.ConsensusVoteFloor; f != nil {
 			if err := svc.SetOperatorVoteFloor(*f); err != nil {
 				return fmt.Errorf("configure hotstuff vote floor: %w", err)
+			}
+		}
+		if v := n.config.NodeCfg.ConsensusReplayHead; v != "" {
+			hash, err := parseReplayHead(v)
+			if err != nil {
+				return err
+			}
+			if err := svc.SetOperatorReplayHead(hash); err != nil {
+				return fmt.Errorf("configure the start from a replayed head: %w", err)
 			}
 		}
 		mode, err := hotstuff.ParseFloorEntryMode(n.config.NodeCfg.ConsensusFloorEntry)
@@ -2317,6 +2332,8 @@ func (n *Node) Start() error {
 		}
 	} else if n.config.NodeCfg.ConsensusVoteFloor != nil {
 		return errVoteFloorNoService
+	} else if n.config.NodeCfg.ConsensusReplayHead != "" {
+		return errReplayHeadNoService
 	} else if err := n.startHotStuffDecideFollower(); err != nil {
 		return err
 	}

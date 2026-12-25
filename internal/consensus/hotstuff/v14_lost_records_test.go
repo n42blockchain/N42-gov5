@@ -3,8 +3,8 @@
 //
 // V14-1 with S = max(vote record, vote floor): a member answers no view
 // request while its key may have signed in a view its certificates do not
-// cover. testdata/v14_lost_records_5.json is the cross-client vector file
-// "n42-v14-lost-records-5" (sha256: lostRecordsSHA256).
+// cover. testdata/v14_lost_records_7.json is the cross-client vector file
+// "n42-v14-lost-records-7" (sha256: lostRecordsSHA256).
 
 package hotstuff
 
@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	lostRecordsSHA256      = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25"
-	lostRecordsView1SHA256 = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204"
+	lostRecordsSHA256      = "f1964ea84b107506414637eb70cf71d387bc7d618f84f9eafc22a0e0706a41d3"
+	lostRecordsView1SHA256 = "fa693fd06c3d841d2d664fc8d8edd12c195fd3cf9f94ac48e3baf9215cea1b03"
 )
 
 type lostAnswer struct {
@@ -305,7 +305,7 @@ func (n *lostNet) startOver(view ViewNumber, floor uint64) error {
 // in. A trace of view 1 refuses the floors 0 and 1. Above them the member
 // starts and does not vote in view 1.
 func TestLostRecordOfViewOneVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_view1.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_view1_2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestLostRecordOfViewOneVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-view-1" || len(file.Vectors) != 2 {
+	if file.Schema != "n42-v14-lost-records-view-1-2" || len(file.Vectors) != 2 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	// votes offers block name of view 1 on genesis to member i.
@@ -371,7 +371,7 @@ func TestLostRecordOfViewOneVectors(t *testing.T) {
 
 // TestV14LostRecordVectors replays the cases on real engines.
 func TestV14LostRecordVectors(t *testing.T) {
-	raw, err := os.ReadFile("testdata/v14_lost_records_5.json")
+	raw, err := os.ReadFile("testdata/v14_lost_records_7.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestV14LostRecordVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-5" || len(file.Vectors) != 10 {
+	if file.Schema != "n42-v14-lost-records-7" || len(file.Vectors) != 12 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
 	for _, v := range file.Vectors {

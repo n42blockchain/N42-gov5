@@ -261,6 +261,9 @@ func (s *Service) openVoteStore() (retErr error) {
 		if e = validRecoveryState(journal); e != nil {
 			return e
 		}
+		if _, e = loadOwnHeard(tx); e != nil { // before anything is written
+			return e
+		}
 		epochs, e = readVoteEpoch(tx)
 		return e
 	})
@@ -305,14 +308,23 @@ func (s *Service) openVoteStore() (retErr error) {
 		if epochs.Active == nil {
 			return fmt.Errorf("independent vote store lost its active epoch")
 		}
-		if err = db.View(s.ctx, func(tx kv.Tx) (e error) { journal, e = LoadConsensusState(tx); return e }); err != nil {
+		if err = db.View(s.ctx, func(tx kv.Tx) error {
+			note, e := loadOwnHeard(tx)
+			if e != nil {
+				return e
+			}
+			if journal, e = LoadConsensusState(tx); e == nil && journal != nil {
+				journal.ownHeard = note // merged into chaindata below, the later note wins
+			}
+			return e
+		}); err != nil {
 			return fmt.Errorf("read independent vote store: %w", err)
 		}
 		// A vote store never ends the abstention that chaindata records: it can
 		// be an older one that was put back, and neither its floor nor its view
-		// says so (rule 5e). A crash before the floor reached chaindata looks the
-		// same, and the member abstains again. The record keeps the dropped floor
-		// as the least value of an operator floor.
+		// says so (rule 5e). JournalVote writes the end to chaindata first, and
+		// so does the start with the mark of a given floor. The record keeps the
+		// dropped floor as the least value of an operator floor.
 		reopened := false
 		err = s.db.Update(s.ctx, func(tx kv.RwTx) error {
 			main, e := LoadConsensusState(tx)
@@ -333,6 +345,23 @@ func (s *Service) openVoteStore() (retErr error) {
 					"floor", journal.VoteFloor, "storeView", journal.View, "view", main.View)
 				journal.LeastVoteFloor = max(journal.LeastVoteFloor, journal.VoteFloor)
 				journal.VoteFloor, journal.VoteFloorPending, reopened = 0, true, true
+			}
+			if reopened && main.VoteFloorGiven {
+				// The store shows an end that chaindata does not know of, so the
+				// floor given before it may be too low.
+				main.VoteFloorGiven = false
+				if e = writeConsensusState(tx, main); e != nil {
+					return e
+				}
+			}
+			if main != nil && main.VoteFloorPending && !main.VoteFloorGiven && journal.VoteFloorGiven {
+				journal.VoteFloorGiven, reopened = false, true
+			}
+			if main != nil && !main.VoteFloorZero && journal.VoteFloorZero {
+				journal.VoteFloorZero, reopened = false, true // chaindata decides this, too
+			}
+			if main != nil && !main.VoteFloorLocked && journal.VoteFloorLocked {
+				journal.VoteFloorLocked, reopened = false, true // and this
 			}
 			// Review finding E: of two copies of the same committed QC,
 			// the one that verifies wins, whichever store holds it.

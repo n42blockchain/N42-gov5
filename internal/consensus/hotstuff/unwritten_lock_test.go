@@ -232,10 +232,15 @@ func TestLearnedCommitIsWrittenBeforeASignature(t *testing.T) {
 // lockRetrySay why the member is silent, however often it is asked. Once the write succeeds, by
 // the timer and without any event, the log says that too, and the member signs.
 func TestMemberSaysWhyItIsSilentAndGoesOn(t *testing.T) {
-	defer func(d time.Duration) { lockRetryEvery = d }(lockRetryEvery)
-	lockRetryEvery = 5 * time.Millisecond
 	r, j := newWaitingRig(t), &ulJournal{fail: true}
 	e := r.a.e
+	// The timer reads the variable under the engine's lock.
+	defer func(d time.Duration) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		lockRetryEvery = d
+	}(lockRetryEvery)
+	lockRetryEvery = 5 * time.Millisecond
 	e.SetVoteJournal(j)
 	k := r.a.commitQC(4990)
 	e.noteHeaderCommit(&k)

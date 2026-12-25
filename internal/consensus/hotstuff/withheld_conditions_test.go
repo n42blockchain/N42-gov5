@@ -313,7 +313,7 @@ func TestRecoveryWithholdsByTheAppliedMarker(t *testing.T) {
 			}
 			tc := p1TC(t, setup, 495, p1VoteQC(t, setup, p1TestIdentity, 90, hashes[c.of]))
 			committed := p1CommitQC(t, setup, p1TestIdentity, 499, hashes[head])
-			recSaveState(t, base, &ConsensusState{View: 500, LockedQC: committed, LastCommittedQC: committed, EntryTC: &tc})
+			recSaveState(t, base, &ConsensusState{View: 500, LockedQC: committed, LastCommittedQC: committed, EntryTC: &tc, HighestTimeoutView: 1})
 			s, e, _ := e7aService(t, setup, base)
 			e.EnableH2V4(p1TestIdentity)
 			e.SetProfile1(setup.vs)

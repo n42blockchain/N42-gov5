@@ -4,9 +4,11 @@
 package hotstuff
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -20,17 +22,24 @@ func (e *ConsensusEngine) collected() ViewNumber {
 	return e.collectedFloor
 }
 
-// endWithoutCommit ends the abstention of e at its collected floor although no
+// endWithoutCommit ends the abstention of e at its collected or given floor although no
 // commit above it is here. It is for tests of the floor itself: it has to
 // protect the member after the end too.
 func endWithoutCommit(t *testing.T, e *ConsensusEngine) {
 	t.Helper()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.floorPending || e.collectedFloor == 0 {
+	if !e.floorPending || !e.hasFloorLocked() {
 		return
 	}
-	e.voteFloor, e.floorPending = max(e.voteFloor, e.collectedFloor), false
+	floor := e.collectedFloor
+	if e.floorGiven {
+		floor = max(floor, e.leastFloor)
+	}
+	e.voteFloor, e.floorPending, e.floorLocked = max(e.voteFloor, floor), false, true
+	if e.voteJournal == nil {
+		return
+	}
 	if err := e.voteJournal.JournalVote(e.snapshotState()); err != nil {
 		t.Error(err)
 	}
@@ -103,7 +112,7 @@ func TestAbstentionEndIsJournalledFirst(t *testing.T) {
 }
 
 // An operator floor below one that this member collected before, also before a
-// restart, is raised to it.
+// restart, is refused, floor 0 too: the key did sign. A commit has to be above both.
 func TestOperatorFloorIsNotBelowACollectedOne(t *testing.T) {
 	for _, op := range []uint64{0, 31, 32, 40} {
 		t.Run(fmt.Sprint(op), func(t *testing.T) {
@@ -117,13 +126,33 @@ func TestOperatorFloorIsNotBelowACollectedOne(t *testing.T) {
 			if floor, pending := n.engines[1].VoteFloor(); floor != 0 || !pending || n.engines[1].collected() != 0 {
 				t.Fatalf("after the restart: floor %d pending %v", floor, pending)
 			}
+			if op < 32 {
+				db := n.dbs[1]
+				before := floorRaw(t, db)
+				if err := n.start(1, db, &op); err == nil || !strings.Contains(err.Error(), "holds the floor 32") {
+					t.Fatalf("floor %d: %v, want refused", op, err)
+				}
+				if !bytes.Equal(floorRaw(t, db), before) {
+					t.Fatal("a refused floor changed the record")
+				}
+				return
+			}
 			n.restart(1, &op)
 			want := max(ViewNumber(op), 32)
 			for _, when := range []string{"at once", "after another restart"} {
-				if floor, pending := n.engines[1].VoteFloor(); floor != want || pending {
-					t.Fatalf("%s: floor %d pending %v, want %d", when, floor, pending, want)
+				e := n.engines[1]
+				if _, pending := e.VoteFloor(); !pending || e.leastFloor != want || !e.floorGiven {
+					t.Fatalf("%s: pending %v least %d given %v, want %d", when, pending, e.leastFloor, e.floorGiven, want)
 				}
 				n.restart(1, nil)
+			}
+			commitTo(t, n.setup, n.engines[1], want, types.Hash{0x61}, types.Hash{})
+			if _, pending := n.engines[1].VoteFloor(); !pending {
+				t.Fatalf("ended by a commit at the floor %d", want)
+			}
+			commitTo(t, n.setup, n.engines[1], want+1, types.Hash{0x62}, types.Hash{0x61})
+			if floor, pending := n.engines[1].VoteFloor(); pending || floor < want {
+				t.Fatalf("after a commit above %d: floor %d pending %v", want, floor, pending)
 			}
 		})
 	}
@@ -246,6 +275,28 @@ func TestAbstentionEndsByACommitQCInALock(t *testing.T) {
 	}
 }
 
+// A CommitQC that the record holds as the lock only, not as the committed QC,
+// ends the abstention too. From then on votes are held against it.
+func TestAbstentionEndTellsTheVoteRuleItsCommit(t *testing.T) {
+	n, block := newOpNode(t, false), types.Hash{13}
+	st := givenRecord(14, 11, true)
+	st.LockedQC = p1CommitQC(t, n.setup, p1TestIdentity, 13, block)
+	saveState(t, n.db, st)
+	n.mustStart(nil)
+	defer n.stop()
+	if _, pending := n.e.VoteFloor(); !pending || n.e.ch.aboveMarker != (types.Hash{}) {
+		t.Fatalf("pending %v, vote rule at %x before the block is here", pending, n.e.ch.aboveMarker)
+	}
+	p1Executed(t, n.e, block, types.Hash{12})
+	if n.e.ch.aboveMarker != (types.Hash{}) {
+		t.Fatal("the vote rule has the commit before the end is written")
+	}
+	n.answer()
+	if _, pending := n.e.VoteFloor(); pending || n.e.ch.aboveMarker != block {
+		t.Fatalf("pending %v, vote rule at %x, want %x", pending, n.e.ch.aboveMarker, block)
+	}
+}
+
 // The record can name a view that the engine does not know of, here by a
 // committed QC that does not verify. The end is written all the same.
 func TestEndIsWrittenOverAHigherRecord(t *testing.T) {
@@ -295,5 +346,56 @@ func TestEndRecordHoldsItsCommitAsLock(t *testing.T) {
 	}
 	if st := j.load(t); st.VoteFloorPending || st.LockedQC.View != 25 {
 		t.Fatalf("record: pending %v lock %d, want 25", st.VoteFloorPending, st.LockedQC.View)
+	}
+}
+
+// A restart between the collected floor and the first commit above it: the member
+// abstains anew and needs a new collection. Meanwhile it gives no vote above the floor
+// for a proposal whose justify is below the lock that the reports had shown.
+func TestRestartBeforeTheCommitStillAbstains(t *testing.T) {
+	const floor = 15
+	n := newLostNet(t)
+	n.fresh(1)
+	n.restart(1, nil)
+	e := n.engines[1]
+	shown := p1VoteQC(t, n.setup, p1TestIdentity, 12, types.Hash{0x12}) // its block is not here
+	if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 12, QC: &shown}); err != nil {
+		t.Fatal(err)
+	}
+	if got, set, err := e.SetViewReportFloor(0, floor); err != nil || !set || got != floor || e.LockedQC().View != 12 {
+		t.Fatalf("floor %d set %v err %v, lock %d", got, set, err, e.LockedQC().View)
+	}
+	record := loadState(t, n.dbs[1])
+
+	n.restart(1, nil)
+	if got, pending := n.engines[1].VoteFloor(); !pending || got != 0 {
+		t.Fatalf("after the restart: floor %d pending %v", got, pending)
+	}
+	if n.offer(1, "B") { // view 16, justify in view 8
+		t.Fatal("voted before a commit above the collected floor")
+	}
+	commitTo(t, n.setup, n.engines[1], 16, n.blocks["B"], n.blocks["P"])
+	if _, pending := n.engines[1].VoteFloor(); !pending {
+		t.Fatal("the restarted member ended its abstention without a new collection")
+	}
+	if _, _, err := n.engines[1].SetViewReportFloor(0, floor); err != nil {
+		t.Fatal(err)
+	}
+	commitTo(t, n.setup, n.engines[1], 25, types.Hash{0x25}, n.blocks["B"])
+	n.restart(1, nil)
+	if got, pending := n.engines[1].VoteFloor(); pending || got < floor || n.engines[1].LockedQC().View != 25 {
+		t.Fatalf("after the end and a restart: floor %d pending %v lock %d", got, pending, n.engines[1].LockedQC().View)
+	}
+
+	// The same record with the floor in force: only the abstention held the vote back.
+	record.VoteFloor, record.VoteFloorPending, record.VoteFloorLocked = floor, false, true
+	n = newLostNet(t)
+	n.fresh(1)
+	if err := n.dbs[1].Update(t.Context(), func(tx kv.RwTx) error { return writeConsensusState(tx, record) }); err != nil {
+		t.Fatal(err)
+	}
+	n.restart(1, nil)
+	if !n.offer(1, "B") {
+		t.Fatal("no vote: the proposal of this test does not show anything")
 	}
 }

@@ -203,6 +203,9 @@ func (e *ConsensusEngine) NoteCommittedOnOwnChain(hash types.Hash) {
 type undecidedCommitWatch struct {
 	since, alarmed time.Time
 	view           ViewNumber
+	executionAgain time.Time // no question to the own execution before
+	heldLogged     time.Time // the last line of endExecutionHold
+	unknownLogged  time.Time // and of a comparison that is not possible yet
 }
 
 // checkUndecidedCommit tries to place an undecided committed QC: it becomes
@@ -219,6 +222,7 @@ func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 		}
 		return
 	}
+	s.endExecutionHold(w, now)
 	qc, undecided := ce.UndecidedCommit()
 	if undecided {
 		if lc, ok := s.blockProducer.(CommitLineageChecker); ok {
@@ -233,7 +237,11 @@ func (s *Service) checkUndecidedCommit(w *undecidedCommitWatch, now time.Time) {
 			}
 		}
 	}
+	if (undecided || s.executionHeld.Load() != nil) && s.checkOwnExecution(w, ce, qc, now) {
+		return
+	}
 	if !undecided {
+		ce.commitsPlaced(&qc)
 		if !w.since.IsZero() {
 			log.Info("hotstuff: the committed block is on the own chain again, the record follows it", "view", qc.View, "block", qc.BlockHash)
 			metricUndecidedCommit.Set(0)
@@ -270,6 +278,8 @@ func (s *Service) watchUndecidedCommit(w *undecidedCommitWatch) {
 		case now := <-t.C:
 			s.checkUndecidedCommit(w, now)
 			s.retryDuePendingCommits(now)
+		case <-s.executionAsked:
+			s.checkUndecidedCommit(w, time.Now())
 		}
 	}
 }

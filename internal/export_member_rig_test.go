@@ -4,6 +4,7 @@
 package internal
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/n42blockchain/N42/internal/blspool"
 	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/consensus/hotstuff"
+	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
 
 	"github.com/holiman/uint256"
@@ -70,6 +72,55 @@ func (m *MemberChain) Later() *MemberChain {
 	c.later = LaterViews
 	c.Next = m.childInView(len(m.Blocks), len(m.Blocks)+2+LaterViews)
 	return &c
+}
+
+// Refused is a block on the last one that names another result of it, and a block on that.
+func (m *MemberChain) Refused() (refused, above *block.Block) {
+	n := len(m.Blocks)
+	r := m.c.results[n-1]
+	r.GasUsed++
+	refused = m.c.b.child(m.Blocks[n-1].Header().(*block.Header), r, nil)
+	return refused, m.c.b.child(refused.Header().(*block.Header), m.c.results[n-1], nil)
+}
+
+// Short is the chain before its block n+1, which is Next then. The rest is above it.
+func (m *MemberChain) Short(n int) (short *MemberChain, above []*block.Block) {
+	c, s := *m.c, *m
+	c.blocks = m.Blocks[:n]
+	s.c, s.Blocks, s.Next = &c, c.blocks, m.Blocks[n]
+	return &s, m.Blocks[n+1:]
+}
+
+// Sibling is a block beside Next that no member takes.
+func (m *MemberChain) Sibling(i int) *block.Block {
+	n := len(m.Blocks)
+	r := m.c.results[n-1]
+	r.GasUsed += uint64(1000 + i)
+	return m.c.b.child(m.Blocks[n-1].Header().(*block.Header), r, nil)
+}
+
+// StoreResult writes the result of the last block, a wrong one or the true one.
+func (m *MemberChain) StoreResult(t *testing.T, bc *BlockChain, wrong bool) {
+	t.Helper()
+	n := len(m.Blocks)
+	r := m.c.results[n-1]
+	if wrong {
+		r.GasUsed++
+	}
+	if err := bc.ChainDB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteExecutedResult(tx, m.Blocks[n-1].Hash(), r)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// RefusedForTest reports how many blocks are kept as refused, and whether h is with its body.
+func (bc *BlockChain) RefusedForTest(h types.Hash) (n int, body bool) {
+	list, _ := bc.refused.all()
+	for _, b := range list {
+		body = body || b.hash == h && b.blk != nil
+	}
+	return len(list), body
 }
 
 // Beside is another block at height n, on the same parent as the committed one.

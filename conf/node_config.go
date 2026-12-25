@@ -160,10 +160,21 @@ type NodeConfig struct {
 
 	// ConsensusVoteFloor is the AM43 rule 7 operator vote floor
 	// (--consensus.vote-floor): this validator key signed nothing above this
-	// view. It sets the HotStuff vote floor directly (no W0 collection) and
-	// never lowers a floor taken from an existing journal. nil = unset; zero
-	// is valid (the key never signed anything).
+	// view. It needs no W0 collection and never lowers a floor taken from an
+	// existing journal. A Profile-1 validator without a vote record still
+	// signs nothing until it holds a commit above it. nil = unset; zero is
+	// valid (the key never signed anything).
 	ConsensusVoteFloor *uint64 `json:"consensus_vote_floor,omitempty" yaml:"consensus_vote_floor,omitempty"`
+
+	// ConsensusReplayHead (--consensus.replay-head) is the hash of the replayed
+	// head that every member of a Profile-1 chain starts from; "" = unset. See
+	// docs/REPLAY_V2_PROFILE1.md, "Live continuation".
+	ConsensusReplayHead string `json:"consensus_replay_head,omitempty" yaml:"consensus_replay_head,omitempty"`
+
+	// ConsensusFloorFromReports (--consensus.floor-from-reports) lets a Profile-1
+	// validator without a vote floor take one from the view reports of the others.
+	// Command line only, for one start: no config file reads or writes it.
+	ConsensusFloorFromReports bool `json:"-" yaml:"-"`
 
 	// ConsensusFloorEntry (--consensus.floor-entry) selects the floor-entry
 	// prototype: "" or "off" (default, walk up by TCs), "direct" (enter the

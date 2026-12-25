@@ -77,6 +77,7 @@ func (e *ConsensusEngine) noteSource(qc *QuorumCertificate) {
 			e.commitAgainstCert(qc.BlockHash, qc.View, cert, qc)
 		}
 	}
+	e.noteUnplacedCommit(qc)
 	if k := &e.ch.src.known; qc.View > k.view {
 		k.hash, k.view = qc.BlockHash, qc.View
 	}

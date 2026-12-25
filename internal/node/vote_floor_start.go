@@ -17,9 +17,12 @@
 package node
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/params"
 )
@@ -37,10 +40,18 @@ func checkVoteFloorNeedsMiner(nodeCfg *conf.NodeConfig) error {
 		*nodeCfg.ConsensusVoteFloor)
 }
 
-// checkVoteFloorConsensus refuses an operator vote floor on a chain whose
-// consensus engine is not HotStuff: no other engine has a vote floor.
+// checkVoteFloorConsensus refuses an operator vote floor, or a replayed head, on
+// a chain whose consensus engine is not HotStuff: no other engine has a vote
+// floor.
 func checkVoteFloorConsensus(nodeCfg *conf.NodeConfig, chainConfig *params.ChainConfig) error {
-	if nodeCfg.ConsensusVoteFloor == nil || chainConfig == nil || chainConfig.Consensus == params.HotStuffConsensus {
+	if chainConfig == nil || chainConfig.Consensus == params.HotStuffConsensus {
+		return nil
+	}
+	if nodeCfg.ConsensusReplayHead != "" {
+		return fmt.Errorf("--consensus.replay-head refused: this chain runs consensus %q, only a %q validator starts from a replayed head",
+			chainConfig.Consensus, params.HotStuffConsensus)
+	}
+	if nodeCfg.ConsensusVoteFloor == nil {
 		return nil
 	}
 	return fmt.Errorf("--consensus.vote-floor %d refused: this chain runs consensus %q, only a %q validator has a vote floor; remove --consensus.vote-floor",
@@ -50,4 +61,31 @@ func checkVoteFloorConsensus(nodeCfg *conf.NodeConfig, chainConfig *params.Chain
 // errVoteFloorNoService is the last guard of Start: no HotStuff service is
 // started, so nothing would receive the floor.
 var errVoteFloorNoService = errors.New("--consensus.vote-floor refused: no HotStuff consensus service runs on this node " +
+	"(it needs --engine.miner and a HotStuff validator key)")
+
+// checkReplayHead refuses --consensus.replay-head on a node that is not started
+// as a validator, and a value that is not a hash.
+func checkReplayHead(nodeCfg *conf.NodeConfig) error {
+	if nodeCfg.ConsensusReplayHead == "" {
+		return nil
+	}
+	if !nodeCfg.Miner {
+		return errors.New("--consensus.replay-head refused: it has no effect without --engine.miner")
+	}
+	_, err := parseReplayHead(nodeCfg.ConsensusReplayHead)
+	return err
+}
+
+// parseReplayHead reads a full 0x hash. types.HexToHash pads and crops.
+func parseReplayHead(v string) (types.Hash, error) {
+	digits, prefixed := strings.CutPrefix(v, "0x")
+	b, err := hex.DecodeString(digits)
+	if !prefixed || err != nil || len(b) != types.HashLength {
+		return types.Hash{}, fmt.Errorf("--consensus.replay-head %q refused: want a block hash, 0x and %d hex digits", v, 2*types.HashLength)
+	}
+	return types.BytesToHash(b), nil
+}
+
+// errReplayHeadNoService is errVoteFloorNoService for the replayed head.
+var errReplayHeadNoService = errors.New("--consensus.replay-head refused: no HotStuff consensus service runs on this node " +
 	"(it needs --engine.miner and a HotStuff validator key)")

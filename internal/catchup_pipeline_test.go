@@ -54,6 +54,7 @@ type cupChain struct {
 	hs      *hotstuff.HotStuff
 	blocks  []*block.Block
 	results []rawdb.ExecutedResult
+	b       *p1Builder
 }
 
 func cupGenesis(t *testing.T) *conf.Genesis {
@@ -158,7 +159,7 @@ func buildCupChain(t *testing.T, n int) *cupChain {
 	b := &p1Builder{t: t, cfg: cfg, hs: hs, pool: pool, sks: v1SecretKeys(t),
 		identity: hotstuff.H2V4ChainIdentity{ChainID: cfg.ChainID.Uint64(), GenesisHash: genesis.Hash()},
 		key:      key, signer: transaction.LatestSignerForChainID(cfg.ChainID)}
-	c := &cupChain{cfg: cfg, genesis: genesis, hs: hs}
+	c := &cupChain{cfg: cfg, genesis: genesis, hs: hs, b: b}
 	src := startP1Node(t, srcDB, genesis, cfg, hs)
 
 	contract := crypto.CreateAddress(sender, 0)

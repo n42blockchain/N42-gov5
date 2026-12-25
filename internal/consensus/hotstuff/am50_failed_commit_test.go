@@ -144,7 +144,7 @@ func TestAM50FailedCommittedQCNotAProfile1Lock(t *testing.T) {
 	c := p1QC(t, setup.keys, setup.vs, 9, h, H2V4CommitSigningMessage(p1TestIdentity, 9, h, types.Hash{}), 0, 1, 2)
 	c.BlockHash = types.Hash{0x7e} // signed over another block
 	db := memdb.NewTestDB(t)
-	saveState(t, db, &ConsensusState{View: 5, LockedQC: GenesisQC(), LastCommittedQC: c})
+	saveState(t, db, &ConsensusState{View: 5, LockedQC: GenesisQC(), LastCommittedQC: c, HighestTimeoutView: 1})
 	e, _ := newP1Engine(t, setup, 0)
 	s := &Service{engine: &HotStuff{engine: e}, db: db, ctx: t.Context()}
 	if err := s.recoverState(); err != nil {

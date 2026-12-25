@@ -471,20 +471,46 @@ type ConsensusEngine struct {
 	floorPending bool
 	// collectedFloor is the highest floor this member collected from view
 	// reports while it abstains (abstain.go), 0 before that. leastFloor is the
-	// least operator floor of the record. reportersSeen is for the log only.
+	// least floor of the record; floorGiven: the operator gave it, or a lower one.
+	// reportersSeen is for the log only.
 	collectedFloor, leastFloor ViewNumber
+	floorGiven                 bool
+	floorFromReports           bool // Service.AllowFloorFromReports, for the log
+	floorBarred                bool // floorGiven before a message was lost unchecked
+	floorZero                  bool // floor 0 from the operator ended an abstention
+	floorLocked                bool // voteFloor came into force together with a lock, in this run
 	// leastUnwritten: leastFloor is not in the record yet, a write failed.
 	leastUnwritten bool
-	reportersSeen  int
+	// ownRaisedLogged is the time of the last line about one more own message (own_heard.go).
+	ownRaisedLogged time.Time
+	// ownHeard is the note of an own message that was signed elsewhere, nil for none
+	// (own_heard.go); restoredView is the view of the record at the start, and
+	// oldOwnLogged the time of the last line about an old own message. ownHalt and
+	// waitsAgain are the service's (setOwnHalt). heldView: after a halt for a second
+	// signer a commit up to this view does not end the wait (waitAfterOwnHalt).
+	ownHeard      *ownHeard
+	restoredView  ViewNumber
+	oldOwnLogged  time.Time
+	ownHalt       func(*ownHeard) (onDisk bool)
+	waitsAgain    func()
+	heldView      ViewNumber
+	reportersSeen int
+	// abstentionCommits are verified CommitQCs met while abstaining, whose blocks
+	// may come after later commits (noteAbstentionCommitLocked).
+	abstentionCommits []QuorumCertificate
 	// shownFloor is the highest view shown while this member abstains, by its own
 	// old messages or by certificates that waited outside the engine; the floor at
 	// the end covers it. endGate asks the service for the latter, endAsked: it has
 	// not answered yet, arrivedTaken: it has (abstain.go).
 	shownFloor             ViewNumber
 	endGate                func()
+	safetyHalted           func() bool   // the service's halt, nil without a service
+	execution              executionGate // committed blocks that the own execution refused (own_execution.go)
+	unplacedCommits        []commitName  // verified ones since the last on the own chain (own_execution.go)
+	placedCommit           ViewNumber    // the highest view of a commit on the own chain in this run
 	endAsked, arrivedTaken bool
 	// reportsFrom numbers the losses of an unchecked message while this member
-	// abstains (dropCollectedFloor). Only a round of view reports begun after the
+	// abstains (dropFloor). Only a round of view reports begun after the
 	// last one gives a floor; roundBegun: there is one. askedFrom is reportsFrom
 	// when endGate was asked.
 	reportsFrom, askedFrom uint64
@@ -527,6 +553,8 @@ type ConsensusEngine struct {
 	// lateAnswered is when Timeout(w) was last signed for a view below the own
 	// one, by w (answerLateTimeout). Guarded by e.mu.
 	lateAnswered map[ViewNumber]time.Time
+	// ownSigned is the last line of each kind (logOwnSignature). Guarded by e.mu.
+	ownSigned map[string]ownSignature
 
 	// reportsWithheldBelow is S of the V14-1 start rule when the journal
 	// started with E < S (first upgrade from v1.3, a v1.3 interlude, a
@@ -592,8 +620,13 @@ func (e *ConsensusEngine) snapshotState() *ConsensusState {
 		kept:                &e.kept,
 		forkKept:            &e.forkKept,
 		seen:                e.others.Load(),
+		VoteFloorGiven:      e.floorPending && e.floorGiven,
+		VoteFloorBarred:     e.floorPending && e.floorBarred,
+		VoteFloorZero:       e.floorZero,
+		VoteFloorLocked:     e.floorLocked,
 		SealReservedView:    e.sealReservedView,
 		SealReservedHash:    e.sealReservedHash,
+		ownHeard:            e.ownHeard,
 	}
 	if e.profile1() {
 		// V14-1 durability: the TC and JC this node holds (entered by TC,
@@ -705,7 +738,8 @@ var errTimedOutView = errors.New("hotstuff: vote refused (E7a timed-out view or 
 // vote and no CommitVote in view v (and, as the proposal is the leader's
 // Round-1 commitment, does not propose in v) -- and the AM43 vote floor: no
 // vote or proposal in a view <= the floor, none at all while abstaining
-// (journal missing, no operator floor). round names the refused step for the log and the metric.
+// (journal missing, no operator floor) -- and a committed block that the own execution
+// refused (own_execution.go). round names the refused step for the log and the metric.
 // Each (view, round) is logged and counted once; repeats log at Debug.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string) bool {
@@ -717,6 +751,8 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 		reason = "no_journal_abstain"
 	case view <= e.voteFloor:
 		reason = "vote_floor"
+	case e.executionWithholdsLocked():
+		reason = executionWithholds
 	default:
 		return false
 	}
@@ -741,6 +777,8 @@ func (e *ConsensusEngine) voteRefusedAfterTimeout(view ViewNumber, round string)
 	case "no_journal_abstain":
 		log.Warn("journal missing, no floor source, abstaining",
 			"view", view, "round", round, "reason", reason)
+	case executionWithholds:
+		log.Warn("hotstuff: vote refused, this member's execution refused a committed block", "view", view, "round", round, "reason", reason)
 	default:
 		log.Info("hotstuff: vote refused, view at or below the vote floor (AM43)",
 			"view", view, "round", round, "floor", e.voteFloor, "reason", reason)
@@ -961,6 +999,32 @@ func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) er
 	}
 	e.roundState.RecordCommitVoteHash(view, hash)
 	return nil
+}
+
+// ownSignature is what an own message was signed for; no block is the zero hash.
+type ownSignature struct {
+	view  ViewNumber
+	block types.Hash
+}
+
+// logOwnSignature writes one line for an own signature on profile 1. It is called when
+// the record that covers the signature is on disk and before the message leaves; the same
+// one sent again gives no new line. The text has the same form in every client. Caller
+// must hold e.mu.
+func (e *ConsensusEngine) logOwnSignature(kind string, view ViewNumber, block types.Hash) {
+	sig := ownSignature{view, block}
+	if last, ok := e.ownSigned[kind]; ok && last == sig || !e.profile1() || e.voteJournal == nil || !e.isMember() {
+		return
+	}
+	if e.ownSigned == nil {
+		e.ownSigned = make(map[string]ownSignature)
+	}
+	e.ownSigned[kind] = sig
+	name := "none"
+	if block != (types.Hash{}) {
+		name = block.Hex()
+	}
+	log.Info(fmt.Sprintf("own signature kind=%s view=%d block=%s", kind, view, name), "view", view)
 }
 
 type futureMsg struct {

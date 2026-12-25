@@ -109,7 +109,7 @@ func TestSafetyHaltTextsSayTheOrder(t *testing.T) {
 func TestSafetyHaltFileKeepsTheFirstEvidence(t *testing.T) {
 	dir := t.TempDir()
 	for _, e := range []string{"first", "second"} {
-		if err := writeSafetyHaltFile(dir, haltFileText(e, "")); err != nil {
+		if err := writeHaltFile(dir, haltFileText(e, ""), forkHaltMark); err != nil {
 			t.Fatal(err)
 		}
 	}

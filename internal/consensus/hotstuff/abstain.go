@@ -9,8 +9,9 @@
 // Timeout that hides that lock stays valid after the member is sound again. It
 // still follows the chain and asks for certificates.
 //
-// A floor collected from view reports does not end the abstention. It ends once
-// this member holds, durably and on its own chain, the block of a CommitQC of a
+// A floor is collected from view reports only in a start with
+// --consensus.floor-from-reports; without it the operator gives one. A collected
+// floor does not end the abstention. It ends once this member holds, durably and on its own chain, the block of a CommitQC of a
 // view above that floor. Every lock that the key may have forgotten is then
 // behind a committed block. The CommitQC becomes the lock, and the end is
 // written in the same record. A restart before that begins anew; the record
@@ -19,40 +20,86 @@
 // The end takes two steps in a running node. The commit asks for it; the service
 // gives the engine every message that has arrived by then (arrived.go); then the
 // engine ends it, if the commit is still above the floor. Nothing is signed or
-// written as ended in between. The floor at the end covers every view shown while
+// written as ended in between. The block of a commit may come after later commits, so
+// each commit is kept for its block. The floor at the end covers every view shown while
 // the member abstained, by two things only: a verified certificate, whose lock
-// counts by the usual rules, and a message this member signed itself, which is
-// from before the loss. A Vote, CommitVote or Proposal of its own also has to lie
-// below the commit: the proposer's own votes stay in its collectors, so that the
-// Proposal is the only trace of them. The view that another member claims shows
-// nothing.
+// counts by the usual rules, and a message with this member's own signature. The
+// view of the latter also has to lie below the commit (own_heard.go). The view that
+// another member claims shows nothing.
 //
-// A floor from the operator ends the abstention at the start, without a commit:
-// if a quorum lost its records, nobody could make one. The lock of such a member
-// comes from its record, which names only locks whose block is held here
-// (persistableLock), so there is no block to wait for.
+// A floor F > 0 from the operator does not end it either: it says where the key
+// may have signed, not what it was locked on. It needs no reports, and the
+// record says that it was given, so after a restart, with or without the flag,
+// a commit above it still ends the abstention. If reports give a floor too, the
+// higher one counts. Floor 0 says that the key never signed; it ends the
+// abstention at the start.
+//
+// While this member is halted, or has found commits on two chains, nothing ends it.
+//
+// If a message is lost unchecked, a collected floor does not count any more: the
+// member needs one from a round of view reports begun after that, or from the
+// operator, never lower than the one before. A floor from the operator is above all
+// that the key may have signed, so a lost message of anybody else shows nothing that it
+// needs. It stops counting only if the message names this member's key and no copy of it
+// may come any more (arrived.go). The operator then works it out anew and starts the
+// member with it. The record keeps this too.
+//
+// A member whose record has left genesis but shows no signature of its key, no
+// floor and no ended abstention abstains in the same way (abstainUnsigned).
 
 package hotstuff
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 
+	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/log"
 )
 
 // errAbstaining is returned by signLocked while a profile-1 member abstains.
 var errAbstaining = errors.New("hotstuff: abstaining, nothing is signed (ruling 52 h)")
 
+// errEndHalfWritten: with a separate vote store the end of an abstention reached
+// chaindata only. The process signs nothing any more and takes no event.
+var errEndHalfWritten = errors.New("hotstuff: the end of the abstention is in one of two stores")
+
 // silentLocked reports whether this member signs nothing because it abstains.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) silentLocked() bool { return e.floorPending && e.profile1() }
 
-// restoreLeastFloor takes up the least operator floor of the record. Must only
-// be called before the engine starts processing events.
-func (e *ConsensusEngine) restoreLeastFloor(floor ViewNumber) {
+// restoreLeastFloor takes up the least floor of the record, and whether the
+// operator gave one, or gave one that a loss barred. Must only be called before
+// the engine starts processing events.
+func (e *ConsensusEngine) restoreLeastFloor(floor ViewNumber, given, barred bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.leastFloor = max(e.leastFloor, floor)
+	e.floorGiven = e.floorGiven || given && floor > 0
+	e.floorBarred = barred
+}
+
+func (e *ConsensusEngine) setFloorFromReports() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.floorFromReports = true
+}
+
+// noteFloorZero puts into the records of this run that floor 0 from the operator
+// ended an abstention; the merge keeps it in later ones. Must only be called
+// before the engine starts processing events.
+func (e *ConsensusEngine) noteFloorZero() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.floorZero = true
+}
+
+// hasFloorLocked reports whether this abstaining member has a floor that a
+// commit can be above: a collected one of this run, a given one, or the view of an
+// own message signed elsewhere. Caller must hold e.mu.
+func (e *ConsensusEngine) hasFloorLocked() bool {
+	return e.collectedFloor > 0 || e.floorGiven || e.heardFloorLocked()
 }
 
 // noteViewReporters keeps the number of members seen in one round of view
@@ -66,16 +113,26 @@ func (e *ConsensusEngine) noteViewReporters(n int) {
 }
 
 // silentTimeoutLocked is what is left of sendTimeout while this member
-// abstains: the timer goes on, missing certificates are asked for, and a TC
+// abstains, or its execution refused a committed block: the timer goes on, missing certificates are asked for, and a TC
 // that the others made possible is formed. Caller must hold e.mu.
 func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) error {
-	if e.collectedFloor == 0 {
+	if !e.silentLocked() {
+		log.Warn("hotstuff: no Timeout is sent, this member's execution refused a committed block", "view", view)
+	} else if _, waits := e.ownHeardAboveLocked(); !e.hasFloorLocked() && !e.floorFromReports && waits {
+		log.Warn("abstaining: this member waited for a commit above an own message, and a message was lost since; no operator floor ends that wait, this member needs a new data directory",
+			"ownMessageView", e.ownHeard.Above, "leastFloor", e.leastFloor, "view", view)
+	} else if !e.hasFloorLocked() && !e.floorFromReports {
+		log.Warn("abstaining: this member has no vote floor and signs nothing, it needs one from its operator (--consensus.vote-floor)",
+			"view", view, "givenFloorBarred", e.floorBarred, "leastFloor", e.leastFloor)
+	} else if !e.hasFloorLocked() {
 		log.Warn("abstaining, waiting for view reports of a quorum of other members; operator floor possible",
-			"seen", e.reportersSeen, "view", view)
+			"seen", e.reportersSeen, "view", view, "givenFloorBarred", e.floorBarred, "leastFloor", e.leastFloor)
 	} else {
-		log.Warn("abstaining, waiting for a commit above the collected floor; operator floor possible",
-			"floor", max(e.collectedFloor, e.leastFloor), "seen", e.reportersSeen, "view", view, "committedQCView", e.roundState.LastCommittedQC().View)
+		log.Warn("abstaining, waiting for a commit above the floor, made by the other members",
+			"floor", max(e.collectedFloor, e.leastFloor), "givenByOperator", e.floorGiven, "collected", e.collectedFloor,
+			"seen", e.reportersSeen, "view", view, "committedQCView", e.roundState.LastCommittedQC().View)
 	}
+	e.writeLeastFloorLocked()
 	e.rearmBase(view)
 	e.noteOwnTimeout(view, cause)
 	e.fetchWithheldBlocksLocked()
@@ -86,12 +143,12 @@ func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) err
 }
 
 // tryEndAbstentionLocked ends the abstention if the condition holds now, against
-// the highest floor collected so far or kept in the record. It runs after every
+// the highest floor collected so far, given or kept in the record. It runs after every
 // event, not while a certificate is being adopted, because an adoption can still
 // be undone. If the record cannot be written the member goes on abstaining.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) tryEndAbstentionLocked() {
-	if !e.silentLocked() || e.collectedFloor == 0 || e.voteJournal == nil || e.restoreHalt != nil {
+	if !e.silentLocked() || !e.hasFloorLocked() || e.voteJournal == nil || e.restoreHalt != nil || e.forkedOrHaltedLocked() {
 		return
 	}
 	commit := e.persistableCommitted() // the highest one whose block is on the own chain
@@ -101,7 +158,7 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	if lock := e.roundState.LockedQC(); lock.View > max(commit.View, known) && !e.commitUnplaced(lock) && e.adoptedCommitQC(lock) {
 		commit = lock.Clone()
 	}
-	if commit.View <= known {
+	if commit.View <= max(known, e.heldView) {
 		return
 	}
 	if e.endGate != nil && !e.arrivedTaken {
@@ -119,16 +176,98 @@ func (e *ConsensusEngine) tryEndAbstentionLocked() {
 	// it gives no vote in the present one. By that the merge knows it from an
 	// older one: no snapshot taken before the end brings the abstention back.
 	e.voteFloor = max(e.voteFloor, known, e.shownFloor, e.roundState.CurrentView(), e.journalledEntryView, JournalEnter(e.snapshotState(), e.enterRuleLocked()))
-	e.floorPending = false
+	e.floorPending, e.floorLocked = false, true
 	st := e.snapshotState()
 	st.endsAbstention = true // also if the record names a view this member does not know of
 	if err := e.writeRecord(st); err != nil {
-		e.voteFloor, e.floorPending = prevFloor, true
+		e.voteFloor, e.floorPending, e.floorLocked = prevFloor, true, false
+		if errors.Is(err, errEndHalfWritten) {
+			e.restoreHalt = err
+			e.pacemaker.Stop()
+			log.Error("hotstuff: STOPPED: the end of the abstention is in chaindata, and the write into the vote store failed. "+
+				"This process signs nothing any more. Look at the disk, then start this node again", "floor", known, "commitView", commit.View, "err", err)
+			return
+		}
 		log.Error("hotstuff: the end of the abstention is not journalled, still abstaining", "floor", known, "commitView", commit.View, "err", err)
 		return
 	}
-	log.Warn("hotstuff: abstention ended by a commit above the collected floor (ruling 52 h)",
-		"collected", known, "floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
+	e.abstentionCommits = nil
+	e.noteCommitted(&commit) // the lock may be the only one that knows it
+	log.Warn("hotstuff: abstention ended by a commit above the collected or given floor",
+		"known", known, "givenByOperator", e.floorGiven, "floor", e.voteFloor, "commitView", commit.View, "block", commit.BlockHash, "lockedQCView", e.roundState.LockedQC().View, "view", e.roundState.CurrentView())
+}
+
+// maxAbstentionCommits bounds abstentionCommits. Past it the highest go: the blocks
+// of the lowest come first.
+const maxAbstentionCommits = 256
+
+// noteAbstentionCommitLocked keeps a verified CommitQC until its block is here, also
+// when a later one has come meanwhile. Caller must hold e.mu.
+func (e *ConsensusEngine) noteAbstentionCommitLocked(qc *QuorumCertificate) {
+	if !e.silentLocked() {
+		return
+	}
+	known := max(e.collectedFloor, e.leastFloor, e.persistedCommitted.View)
+	kept := slices.DeleteFunc(e.abstentionCommits, func(c QuorumCertificate) bool { return c.View <= known })
+	i, found := slices.BinarySearchFunc(kept, qc.View, func(c QuorumCertificate, v ViewNumber) int { return cmp.Compare(c.View, v) })
+	if qc.View > known && !found {
+		kept = slices.Insert(kept, i, qc.Clone())
+	}
+	e.abstentionCommits = kept[:min(len(kept), maxAbstentionCommits)]
+}
+
+// placeAbstentionCommitLocked runs at every import notice. The first kept commit above
+// the floor whose block is on the own chain becomes the committed QC of the record, which
+// tryEndAbstentionLocked asks for. Caller must hold e.mu.
+func (e *ConsensusEngine) placeAbstentionCommitLocked() {
+	if !e.silentLocked() || !e.hasFloorLocked() || len(e.abstentionCommits) == 0 || e.forkedOrHaltedLocked() {
+		return
+	}
+	var marker uint64
+	var present bool
+	if e.ch.chain != nil {
+		var err error
+		if marker, _, present, err = e.readMarker(); err != nil {
+			return
+		}
+	}
+	known := max(e.collectedFloor, e.leastFloor, e.persistedCommitted.View)
+	for i := range e.abstentionCommits {
+		if qc := &e.abstentionCommits[i]; qc.View > known && e.keptCommitPlaced(qc, marker, present) {
+			e.raisePersistedCommitted(qc)
+			return
+		}
+	}
+}
+
+// keptCommitPlaced reports whether the block of qc is on the own chain. Up to the marker
+// the canonical rows say it: a run of blocks can be imported with a notice for its last
+// one only, and a block beside the committed chain never counts. Above it the block must
+// have been imported here. Caller must hold e.mu.
+func (e *ConsensusEngine) keptCommitPlaced(qc *QuorumCertificate, marker uint64, present bool) bool {
+	if present {
+		if num, _, ok := e.ch.chain.HeaderInfo(qc.BlockHash); ok && num <= marker {
+			return e.canonicalAt(qc.BlockHash, num)
+		}
+	}
+	return !e.commitUnplaced(qc)
+}
+
+// forkedOrHaltedLocked reports whether verified commits on two chains were found, or
+// the service halted this member. Which commit is right is open then, so none ends an
+// abstention. The same holds while a halt for a second signer (own_heard.go) is not in
+// its file. Caller must hold e.mu.
+func (e *ConsensusEngine) forkedOrHaltedLocked() bool {
+	return e.ownHeard != nil && e.ownHeard.Halt == ownHaltOrdered || e.ch.forked != (types.Hash{}) || e.safetyHalted != nil && e.safetyHalted()
+}
+
+// setSafetyHalted gives the engine the service's answer to whether it is halted. It is
+// called with e.mu held and must not block. Must only be called before the engine
+// starts processing events.
+func (e *ConsensusEngine) setSafetyHalted(halted func() bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.safetyHalted = halted
 }
 
 // setAbstentionGate makes every end of an abstention wait for the answer of the
@@ -159,17 +298,38 @@ func (e *ConsensusEngine) answerAbstentionGate(ok bool, shown ViewNumber) {
 	e.tryEndAbstentionLocked()
 }
 
-// dropCollectedFloor is called when a message was lost unchecked while this member
-// abstains. A round of view reports begun before that gives no floor any more. The
-// floor dropped stays a least value of the next one, in the record too, and what was
-// shown stays covered. It reports whether this costs a round: a second loss before
-// the next round begins does not.
-func (e *ConsensusEngine) dropCollectedFloor() bool {
+// dropFloor is called when a message was lost unchecked while this member
+// abstains. A round of view reports begun before that gives no floor any more. A
+// floor given by the operator no longer counts if own: the message names this member's
+// key. The floor dropped stays a least
+// value of the next one, in the record too, and what was shown stays covered. It
+// reports whether this costs a round: a second loss before the next round begins
+// does not. After an own message a floor from the operator does not count from here on,
+// also if there was no floor yet.
+func (e *ConsensusEngine) dropFloor(own bool) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.silentLocked() || !e.roundBegun && e.collectedFloor == 0 {
+	if e.floorGiven && !own && e.collectedFloor == 0 && !e.roundBegun {
 		return false
 	}
+	if e.silentLocked() && e.ownHeard != nil && e.ownHeard.Early && (own || !e.floorGiven) {
+		note := *e.ownHeard
+		note.Seq, note.Early = note.Seq+1, false
+		e.ownHeard, e.leastUnwritten = &note, true
+		e.writeLeastFloorLocked()
+	}
+	if !e.silentLocked() || !e.roundBegun && !e.hasFloorLocked() {
+		return false
+	}
+	if e.floorGiven && own {
+		e.floorGiven, e.floorBarred, e.leastUnwritten = false, true, true
+	}
+	if e.ownHeard != nil && e.ownHeard.Counts {
+		note := *e.ownHeard
+		note.Seq, note.Counts = note.Seq+1, false
+		e.ownHeard, e.leastUnwritten = &note, true
+	}
+	e.writeLeastFloorLocked()
 	e.leastFloor = max(e.leastFloor, e.collectedFloor)
 	e.collectedFloor, e.roundBegun = 0, false
 	e.reportsFrom++
@@ -177,12 +337,12 @@ func (e *ConsensusEngine) dropCollectedFloor() bool {
 }
 
 // beginReportRound is called before a round of view reports draws its nonce; from
-// goes with the floor it gives. needed is false when a floor is collected already,
-// or the member does not abstain.
+// goes with the floor it gives. needed is false when a floor is collected already, the
+// member waits for a commit above an own message (own_heard.go), or it does not abstain.
 func (e *ConsensusEngine) beginReportRound() (from uint64, needed bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.floorPending || e.collectedFloor != 0 {
+	if !e.floorPending || e.collectedFloor != 0 || e.heardFloorLocked() {
 		return 0, false
 	}
 	e.roundBegun = true
@@ -215,49 +375,37 @@ func (e *ConsensusEngine) noteShownLocked(view ViewNumber) {
 }
 
 // noteOwnSigned takes in a message with this member's own signature, which the
-// caller verified.
+// caller verified (own_heard.go).
 func (e *ConsensusEngine) noteOwnSigned(msg *ConsensusMsg) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.noteOwnSignedLocked(msg)
+	if m, ok := ownSignedOf(msg); ok {
+		e.takeOwnLocked(m)
+	}
 }
 
-// noteOwnMessageLocked is noteOwnSignedLocked for a message that nobody has
-// checked yet. Caller must hold e.mu.
+// noteOwnMessageLocked is noteOwnSigned for a message that nobody has checked yet.
+// Caller must hold e.mu.
 func (e *ConsensusEngine) noteOwnMessageLocked(msg *ConsensusMsg) {
-	if !e.silentLocked() || !e.isMember() {
+	if i, ok := messageSenderIndex(msg); !ok || i != e.myIndex || !e.ownNeedsCheckLocked(msg) || e.verifySender(msg) != nil {
 		return
 	}
-	if i, ok := messageSenderIndex(msg); ok && i == e.myIndex && e.verifySender(msg) == nil {
-		e.noteOwnSignedLocked(msg)
+	if m, ok := ownSignedOf(msg); ok {
+		e.takeOwnLocked(m)
 	}
 }
 
-// noteOwnSignedLocked raises the floor to the view of a message that this member
-// signed before its record was lost. A Vote, CommitVote or Proposal raises the view
-// that the commit must be above as well; the record keeps that. Caller must hold e.mu.
-func (e *ConsensusEngine) noteOwnSignedLocked(msg *ConsensusMsg) {
-	view := messageView(*msg)
-	if !e.silentLocked() {
-		return
-	}
-	e.shownFloor = max(e.shownFloor, view)
-	voted := msg.Type == MsgVote || msg.Type == MsgCommitVote || msg.Type == MsgProposal
-	if voted && view > max(e.collectedFloor, e.leastFloor) {
-		e.leastFloor, e.leastUnwritten = view, true
-		log.Warn("hotstuff: an own vote from before this record; the abstention ends with a commit above it", "view", view, "type", msg.Type)
-	}
-	e.writeLeastFloorLocked()
-}
-
-// writeLeastFloorLocked puts the view of an own vote into the record. After a
-// failure the next own message or the next mark tries again. Caller must hold e.mu.
+// writeLeastFloorLocked puts the view of an own message, or the loss that bars a given
+// floor, into the record. After a failure the next own message, the next mark or the
+// timer tries again. Caller must hold e.mu.
 func (e *ConsensusEngine) writeLeastFloorLocked() {
-	if !e.leastUnwritten || e.voteJournal == nil || !e.silentLocked() {
+	if !e.leastUnwritten || e.voteJournal == nil || !e.silentLocked() || e.restoreHalt != nil {
 		return
 	}
-	if err := e.writeRecord(e.snapshotState()); err != nil {
-		log.Error("hotstuff: the view of an own vote is not in the record yet", "view", e.leastFloor, "err", err)
+	st := e.snapshotState()
+	st.chaindataFirst = e.ownHeard != nil
+	if err := e.writeRecord(st); err != nil {
+		log.Error("hotstuff: the least vote floor is not in the record yet", "floor", e.leastFloor, "givenFloorBarred", e.floorBarred, "err", err)
 		return
 	}
 	e.leastUnwritten = false

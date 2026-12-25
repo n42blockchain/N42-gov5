@@ -26,6 +26,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/layered"
 	"github.com/n42blockchain/N42/lib/qmdb"
+	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/state"
@@ -84,14 +85,20 @@ func (e *EngineV2) p1Init(tx kv.Tx) error {
 }
 
 // p1Flush persists, with the batch, what a restarted replay and a live
-// validator continue from: the consensus state locked on the head's CommitQC
-// and the last source time.
+// validator continue from: the consensus state locked on the head's CommitQC,
+// with the mark that a replay wrote it, and the last source time.
 func (e *EngineV2) p1Flush(tx kv.RwTx) error {
 	if e.p1LastQC == nil {
 		return nil
 	}
-	if err := hotstuff.SaveConsensusState(tx, ContinuationState(e.p1LastQC)); err != nil {
+	// The head's view is its number.
+	marked, err := hotstuff.SaveReplayState(tx, e.p1LastQC.View, ContinuationState(e.p1LastQC))
+	if err != nil {
 		return fmt.Errorf("save continuation consensus state: %w", err)
+	}
+	if !marked && !e.p1Unmarked {
+		e.p1Unmarked = true
+		log.Warn("Replay v2: the consensus record that was here has no replay mark, or a member used it; the output is not marked either, and no validator can start on its head with --consensus.replay-head. For that, replay into a new directory")
 	}
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], e.p1SrcTime)

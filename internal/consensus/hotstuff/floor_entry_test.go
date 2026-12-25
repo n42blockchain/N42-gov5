@@ -174,10 +174,11 @@ func TestFloorEntryEpochSets(t *testing.T) {
 }
 
 // feSeed writes the consensus record a member carries in a copy of the
-// source datadir (view, genesis lock): the start is not journal-less.
+// source datadir (view, genesis lock, a Timeout of its key): the start is not
+// journal-less.
 func feSeed(t *testing.T, db kv.RwDB, view ViewNumber) {
 	t.Helper()
-	saveState(t, db, &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC()})
+	saveState(t, db, &ConsensusState{View: view, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), HighestTimeoutView: 1})
 }
 
 // feFixedEM is a fixed-set epoch manager of setup (profile 1).
@@ -214,8 +215,9 @@ func TestFloorEntryOperatorOnly(t *testing.T) {
 
 	// Through the service: a floor journalled by an earlier operator start
 	// (switch off) does not enter on a start without the knob; a higher
-	// knob in this start does.
+	// knob in this start does. The member has a record: without one it abstains.
 	db := memdb.NewTestDB(t)
+	feSeed(t, db, 1)
 	start := func(floor *uint64, mode FloorEntryMode) (*ConsensusEngine, error) {
 		e, _, s := feMember(t, setup, 0, db, floor, mode)
 		err := s.recoverState()
@@ -350,9 +352,9 @@ func TestFloorEntryRefusals(t *testing.T) {
 	}
 }
 
-// R1: a direct start without a consensus record is refused unless it is a
-// CP1 snapshot start (then the start view is q + 1 and the gap rule
-// applies). With a record (the source-datadir copy) it enters.
+// R1: a direct start without a consensus record is refused, also on a CP1
+// snapshot: the member abstains with its floor until a commit above it. With a
+// record (the source-datadir copy) it enters.
 func TestFloorEntryNoJournalStart(t *testing.T) {
 	setup := newTestSetup(t, 7)
 	f := uint64(1008)
@@ -365,21 +367,17 @@ func TestFloorEntryNoJournalStart(t *testing.T) {
 	if e, err := start(db); !errors.Is(err, ErrFloorEntryNoJournal) || e.CurrentView() >= 1008 {
 		t.Fatalf("journal-less start: view %d err %v, want ErrFloorEntryNoJournal", e.CurrentView(), err)
 	}
-	// Journal-less CP1 start, q = 600: starts at q + 1, E - 601 = 407 >= 200, enters.
+	// Journal-less CP1 start, q = 600: abstains at q + 1, so refused, and
+	// nothing is written.
 	db = memdb.NewTestDB(t)
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error { return WriteCP1AnchorView(tx, 600) }); err != nil {
 		t.Fatal(err)
 	}
-	if e, err := start(db); err != nil || e.CurrentView() != 1008 {
-		t.Fatalf("CP1 start: view %d err %v, want 1008", e.CurrentView(), err)
+	if e, err := start(db); !errors.Is(err, ErrFloorEntryAbstaining) || e.CurrentView() != 601 {
+		t.Fatalf("CP1 start: view %d err %v, want ErrFloorEntryAbstaining", e.CurrentView(), err)
 	}
-	// Journal-less CP1 start, q = 900: q + 1 is 107 below E, refused as a gap.
-	db = memdb.NewTestDB(t)
-	if err := db.Update(context.Background(), func(tx kv.RwTx) error { return WriteCP1AnchorView(tx, 900) }); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := start(db); !errors.Is(err, ErrFloorEntryGap) {
-		t.Fatalf("CP1 start near E: %v, want ErrFloorEntryGap", err)
+	if st := storedState(t, db); st != nil {
+		t.Fatalf("the refused start wrote a record of view %d", st.View)
 	}
 	// The record of one start without a floor (abstaining): refused, and the
 	// record keeps its view and its mark.

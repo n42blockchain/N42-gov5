@@ -67,7 +67,7 @@ func keptKillMember(t *testing.T, root string, separate, fill bool) *ffMember {
 	m.k = ffHeader(t, 33, m.chain[32].Hash(), 500, nil)
 	if fill {
 		m.update(func(tx kv.RwTx) error {
-			return SaveConsensusState(tx, &ConsensusState{View: 700, LockedQC: m.commits[34], LastCommittedQC: m.commits[34]})
+			return SaveConsensusState(tx, &ConsensusState{View: 700, LockedQC: m.commits[34], LastCommittedQC: m.commits[34], HighestTimeoutView: 1})
 		})
 	}
 	return m

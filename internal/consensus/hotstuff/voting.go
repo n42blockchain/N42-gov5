@@ -385,6 +385,7 @@ func (e *ConsensusEngine) tryFormPrepareQC() error {
 		log.Error("hotstuff: not casting the leader's CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("commit_vote", view, blockHash)
 	if e.commitCollector != nil {
 		_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	}
@@ -428,6 +429,7 @@ func (e *ConsensusEngine) castLeaderSelfCommitVote(held *PrepareQCMsg) error {
 		log.Error("hotstuff: not casting the held leader CommitVote, the signature was refused", "view", view, "err", err)
 		return nil
 	}
+	e.logOwnSignature("commit_vote", view, blockHash)
 	_ = e.commitCollector.AddVote(e.myIndex, commitSig)
 	return e.tryFormCommitQC()
 }

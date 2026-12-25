@@ -341,6 +341,13 @@ func (s *Service) haltInMemory() bool {
 	return first
 }
 
+// haltOnTwoChains is haltInMemory for commits on two chains. It reports whether no such halt
+// was recorded before: a member that is halted for another reason records this one too.
+func (s *Service) haltOnTwoChains() bool {
+	s.haltInMemory()
+	return s.conflictRecorded.CompareAndSwap(false, true)
+}
+
 // newHalt is what is still to be written for a halt: the file for the first one, and the
 // evidence in the stores with the first one that has a certificate, and again with the first
 // that has both. It is nil if there is nothing to write. links begin with the lines of the
@@ -449,7 +456,7 @@ func (s *Service) restoreForkEvidence(stores []kv.RwDB) error {
 	if raw == nil && bad == nil {
 		return nil
 	}
-	s.haltInMemory()
+	s.haltOnTwoChains()
 	s.forkNoted.Store(&certs)
 	if raw == nil {
 		text = fmt.Sprintf("source: the evidence of a found fork at a start\nit cannot be read: %v\n%s", bad, haltStays)

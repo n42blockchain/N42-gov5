@@ -148,12 +148,26 @@ var nodeFlg = []cli.Flag{
 	},
 	&cli.Uint64Flag{
 		Name:     "consensus.vote-floor",
-		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (use when the consensus journal is lost and fewer than 2f+1 other members are up; never lowers a journalled floor); 0 = this key never signed anything on this genesis, not even a Timeout: every validator of a brand-new chain needs it at its first start, remove the flag afterwards; new datadirs for all members of a genesis on which they have signed: a new genesis, because they throw every lock away and a floor replaces none; only if no key ever cast a vote (a sent proposal is one), one common floor on all members, above every view any of them reached or timed out in; without a vote record a floor must be above the view of every stored block; needs --engine.miner",
+		Usage:    "AM43 operator vote floor: this validator key signed nothing above this view; casts no vote at or below it (never lowers a journalled floor); give it with the latest record of this member itself, or with the common start state of all members, never with an older copy of one member's data directory: that counts as a lost record, and the member gets a new data directory; without a vote record a Profile-1 validator signs nothing, with a floor above 0 too, until it holds a commit above the floor that the other members made, and the record keeps the floor; remove the flag after the first start, also for a floor above 0; after the alarm that the vote floor does not count any more, work the floor out again before you give it (docs/CHAIN94_OPERATOR_HANDOFF.md, \"A floor for a lost record\"); 0 = this key never signed anything on this genesis, not even a Timeout: every validator of a brand-new chain needs it at its first start; never start all members of a genesis on which they have signed with empty datadirs, whatever the floor: see docs/CHAIN94_OPERATOR_HANDOFF.md; without a vote record a floor must be above the view of every stored block; needs --engine.miner",
 		Category: "NODE",
 		Action: func(_ *cli.Context, v uint64) error {
 			DefaultConfig.NodeCfg.ConsensusVoteFloor = &v
 			return nil
 		},
+	},
+	&cli.StringFlag{
+		Name:        "consensus.replay-head",
+		Usage:       "Hash of the replayed head that ALL members of a Profile-1 chain start from, together with --consensus.vote-floor above 0: the member signs from the start, locked on the CommitQC of that head, instead of waiting for a commit. You state by it: every member starts from this head or from a state derived from this run; whatever any key signed above it before is void, and no directory that holds it is ever started again; the floor is above every view in which any of the keys signed anything, in any run. Needs the unused output of a replay of this version; works once for a data directory, remove both flags afterwards; it is for one start of a key, not one for each copy: never put a copy of the output back for a key that has started, that member is lost and gets a new data directory with a floor alone; needs --engine.miner",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusReplayHead,
+	},
+	&cli.BoolFlag{
+		Name: "consensus.floor-from-reports",
+		Usage: "Let a Profile-1 validator without a vote record take its vote floor from the view reports of 2f+1 other members. " +
+			"Without the flag it signs nothing until the operator gives a floor (--consensus.vote-floor). " +
+			"For test networks; command line only, needed again at each start; no effect without --engine.miner",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusFloorFromReports,
 	},
 	&cli.StringFlag{
 		Name:        "consensus.floor-entry",
@@ -179,7 +193,9 @@ var nodeFlg = []cli.Flag{
 	&cli.BoolFlag{
 		Name: "consensus.no-member-list",
 		Usage: "TEST NETWORKS ONLY: let a Profile-1 validator start without --consensus.member-peers. Any peer can then " +
-			"connect to it and send it consensus messages to check",
+			"connect to it and send it consensus messages to check. All connected peers beyond the first 64 share one " +
+			"place for messages that name this validator's key while it waits for a commit above its vote floor: too " +
+			"many of them there end the floor, and the validator goes on waiting",
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.ConsensusNoMemberList,
 	},

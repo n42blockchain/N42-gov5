@@ -2,8 +2,8 @@
 // This file is part of the N42 library.
 //
 // A floor that is given while a member abstains covers the views that the
-// member can enter by then. testdata/v14_lost_records_late_floor_4.json is the
-// cross-client vector file "n42-v14-lost-records-late-floor-4".
+// member can enter by then. testdata/v14_lost_records_late_floor_6.json is the
+// cross-client vector file "n42-v14-lost-records-late-floor-6".
 
 package hotstuff
 
@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,11 +31,17 @@ import (
 	"github.com/n42blockchain/N42/modules/rawdb"
 )
 
-const lateFloorSHA256 = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4"
+const lateFloorSHA256 = "285d32cb4ef851e2dbdbf563f9f601b3237c1cea509f4614f9d75cd567ebf342"
 
 // start starts member i over db as a node start does; floor nil is a start
 // without --consensus.vote-floor.
 func (n *lostNet) start(i int, db kv.RwDB, floor *uint64) error {
+	n.t.Helper()
+	return n.startFrom(i, db, floor, nil)
+}
+
+// startFrom is start with --consensus.replay-head, nil for none.
+func (n *lostNet) startFrom(i int, db kv.RwDB, floor *uint64, head *types.Hash) error {
 	n.t.Helper()
 	e := n.fresh(i)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -46,12 +53,23 @@ func (n *lostNet) start(i int, db kv.RwDB, floor *uint64) error {
 			n.t.Fatal(err)
 		}
 	}
+	if head != nil {
+		if err := s.SetOperatorReplayHead(*head); err != nil {
+			n.t.Fatal(err)
+		}
+	}
 	return s.recoverState()
 }
 
+// roundVotes counts the votes of the two rounds of a view.
+type roundVotes struct {
+	First  int `json:"first_round"`
+	Second int `json:"second_round"`
+}
+
 // votesAt offers member i block name of view, on P, and then its PrepareQC. It
-// returns the number of votes of both rounds.
-func (n *lostNet) votesAt(i int, name string, view ViewNumber, leader int) int {
+// returns the number of votes of each round.
+func (n *lostNet) votesAt(i int, name string, view ViewNumber, leader int) roundVotes {
 	n.t.Helper()
 	e, ch, h := n.engines[i], n.outs[i], n.blocks[name]
 	drainOutputs(ch)
@@ -60,9 +78,10 @@ func (n *lostNet) votesAt(i int, name string, view ViewNumber, leader int) int {
 	p1Event(n.t, e, EventBlockImported, n.blocks["P"], types.Hash{})
 	p1Executed(n.t, e, h, n.blocks["P"])
 	p1Event(n.t, e, EventBlockChecked, h, n.blocks["P"])
-	votes := p1Votes(ch, MsgVote)
+	votes := roundVotes{First: p1Votes(ch, MsgVote)}
 	_ = p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: view, BlockHash: h, QC: p1VoteQC(n.t, n.setup, p1TestIdentity, view, h)})
-	return votes + p1Votes(ch, MsgCommitVote)
+	votes.Second = p1Votes(ch, MsgCommitVote)
+	return votes
 }
 
 // blockingJournal holds the first write of a record in view until release.
@@ -80,33 +99,48 @@ func (j *blockingJournal) JournalVote(st *ConsensusState) error {
 	return j.VoteJournal.JournalVote(st)
 }
 
-func TestV14LateFloorVectors(t *testing.T) {
-	raw := readPinned(t, "testdata/v14_lost_records_late_floor_4.json", lateFloorSHA256)
-	type floorCase struct {
-		Floor       uint64 `json:"operator_floor"`
-		In16        int    `json:"votes_in_view_16"`
-		MayRefuse   bool   `json:"may_be_refused"`
-		In24Taken   int    `json:"votes_in_view_24_if_taken"`
-		In24Refused int    `json:"votes_in_view_24_if_refused"`
-	}
+// lateFloorCases decodes into cases the list named field in the last step of
+// the vector.
+func lateFloorCases(t *testing.T, vector, field string, cases any) {
+	t.Helper()
+	raw := readPinned(t, "testdata/v14_lost_records_late_floor_6.json", lateFloorSHA256)
 	var file struct {
 		Schema  string `json:"schema"`
 		Vectors []struct {
-			Steps []struct {
-				Floors []floorCase `json:"floors"`
-			} `json:"steps"`
+			Name  string                       `json:"name"`
+			Steps []map[string]json.RawMessage `json:"steps"`
 		} `json:"vectors"`
 	}
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != "n42-v14-lost-records-late-floor-4" || len(file.Vectors) != 6 ||
-		len(file.Vectors[0].Steps) != 5 || len(file.Vectors[1].Steps) != 5 {
+	if file.Schema != "n42-v14-lost-records-late-floor-6" || len(file.Vectors) != 7 {
 		t.Fatalf("schema %q, %d vectors", file.Schema, len(file.Vectors))
 	}
-	last := file.Vectors[0].Steps[4]
-	if len(last.Floors) != 4 {
-		t.Fatalf("%d floors", len(last.Floors))
+	for _, v := range file.Vectors {
+		if v.Name == vector {
+			if err := json.Unmarshal(v.Steps[len(v.Steps)-1][field], cases); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no vector %q", vector)
+}
+
+func TestV14LateFloorVectors(t *testing.T) {
+	type floorCase struct {
+		Floor     uint64                 `json:"operator_floor"`
+		MayRefuse bool                   `json:"may_be_refused"`
+		Abstains  bool                   `json:"abstains"`
+		In16      *roundVotes            `json:"votes_in_view_16"`
+		In24      map[string]*roundVotes `json:"votes_in_view_24"`
+	}
+	var floors [2][]floorCase
+	lateFloorCases(t, "a_floor_that_comes_after_the_certificate", "floors", &floors[0])
+	lateFloorCases(t, "a_floor_that_comes_while_the_view_is_being_entered", "floors", &floors[1])
+	if len(floors[0]) != 4 || len(floors[1]) != 4 {
+		t.Fatalf("%d and %d floors", len(floors[0]), len(floors[1]))
 	}
 
 	// back is member 1 after the loss: it voted A in view 16 with its old
@@ -130,102 +164,106 @@ func TestV14LateFloorVectors(t *testing.T) {
 		}
 		return n, db
 	}
-	for _, c := range last.Floors {
-		t.Run(fmt.Sprint(c.Floor), func(t *testing.T) {
-			n, db := back(t)
-			in24, before := c.In24Taken, floorRaw(t, db)
-			if err := n.start(1, db, &c.Floor); err != nil {
-				if !c.MayRefuse || !strings.Contains(err.Error(), "view 16") {
-					t.Fatalf("floor %d: %v", c.Floor, err)
-				}
-				if !bytes.Equal(floorRaw(t, db), before) {
-					t.Fatal("a refused floor changed the record")
-				}
-				in24 = c.In24Refused
-				if err := n.start(1, db, nil); err != nil {
-					t.Fatal(err)
-				}
-				if _, pending := n.engines[1].VoteFloor(); !pending {
-					t.Fatal("a refused floor ended the abstention")
-				}
+	// count offers B in view 16 and C in view 24. In the course "restarted" the
+	// member restarts between them and is offered B once more.
+	count := func(t *testing.T, n *lostNet, db kv.RwDB, c floorCase, course string) {
+		want := c.In24[course]
+		if c.In16 == nil || want == nil {
+			t.Fatalf("floor %d: no votes in the file", c.Floor)
+		}
+		check := func() {
+			if _, pending := n.engines[1].VoteFloor(); pending != c.Abstains {
+				t.Fatalf("abstains %v, want %v", pending, c.Abstains)
 			}
-			for _, when := range []string{"at once", "after a restart"} {
-				if got := n.votesAt(1, "B", 16, 2); got != c.In16 {
-					t.Fatalf("%s: %d votes in view 16, want %d", when, got, c.In16)
-				}
-				if err := n.start(1, db, nil); err != nil {
-					t.Fatal(err)
-				}
+		}
+		in16 := func() {
+			check()
+			if got := n.votesAt(1, "B", 16, 2); got != *c.In16 {
+				t.Fatalf("votes in view 16: %+v, want %+v", got, *c.In16)
 			}
-			n.receive(1, "TC", 16)
-			if view := n.engines[1].CurrentView(); view != 24 {
-				t.Fatalf("view %d, want 24", view)
-			}
-			if got := n.votesAt(1, "C", 24, 3); got != in24 {
-				t.Fatalf("%d votes in view 24, want %d", got, in24)
-			}
-		})
-	}
-	// The second vector: the floor comes while the entry into view 16 is being
-	// written. In gov5 only the floor from reports can come then; its lower
-	// bound stands for the vector's floor.
-	entering := file.Vectors[1].Steps[4]
-	if len(entering.Floors) != 4 {
-		t.Fatalf("%d floors while entering", len(entering.Floors))
-	}
-	for _, c := range entering.Floors {
-		t.Run(fmt.Sprintf("entering/%d", c.Floor), func(t *testing.T) {
-			n, db := newLostNet(t), memdb.NewTestDB(t)
-			n.blocks["C"] = types.Hash{0x43, 24}
+		}
+		in16()
+		if course == "restarted" {
 			if err := n.start(1, db, nil); err != nil {
 				t.Fatal(err)
 			}
-			e := n.engines[1]
-			j := &blockingJournal{VoteJournal: e.voteJournal, view: 16, writing: make(chan struct{}), release: make(chan struct{})}
-			e.SetVoteJournal(j)
-			entered, floored := make(chan error, 1), make(chan error, 1)
-			tc := p1TC(t, n.setup, 9, n.qc8)
-			go func() {
-				entered <- e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: 9, TC: &tc})
-			}()
-			<-j.writing // TC(9) is accepted, the entry into view 16 is not on disk
-			go func() {
-				_, set, err := e.SetViewReportFloor(0, ViewNumber(c.Floor))
-				if err == nil && !set {
-					err = errors.New("the floor was not set")
-				}
-				floored <- err
-			}()
-			select {
-			case err := <-floored:
-				t.Fatalf("a floor was set during the entry: %v", err)
-			case <-time.After(100 * time.Millisecond):
-			}
-			close(j.release)
-			if err := <-entered; err != nil {
-				t.Fatal(err)
-			}
-			if err := <-floored; err != nil {
-				t.Fatal(err)
-			}
-			endWithoutCommit(t, e) // the floor alone has to protect
-			if floor, pending := floorOf(t, db); floor != ViewNumber(max(c.Floor, 16)) || pending {
-				t.Fatalf("on disk: floor %d pending %v", floor, pending)
-			}
-			for _, when := range []string{"at once", "after a restart"} {
-				if got := n.votesAt(1, "B", 16, 2); got != c.In16 {
-					t.Fatalf("%s: %d votes in view 16, want %d", when, got, c.In16)
-				}
-				if err := n.start(1, db, nil); err != nil {
-					t.Fatal(err)
-				}
-			}
-			n.receive(1, "TC", 16)
-			if got := n.votesAt(1, "C", 24, 3); got != c.In24Taken {
-				t.Fatalf("%d votes in view 24, want %d", got, c.In24Taken)
-			}
-		})
+			in16()
+		}
+		n.receive(1, "TC", 16)
+		if view := n.engines[1].CurrentView(); view != 24 {
+			t.Fatalf("view %d, want 24", view)
+		}
+		if got := n.votesAt(1, "C", 24, 3); got != *want {
+			t.Fatalf("votes in view 24: %+v, want %+v", got, *want)
+		}
+		check()
 	}
+	courses := []string{"running", "restarted"}
+	each := func(prefix string, cases []floorCase, run func(*testing.T, floorCase, string)) {
+		for _, c := range cases {
+			for _, course := range courses {
+				t.Run(fmt.Sprintf("%s%d/%s", prefix, c.Floor, course), func(t *testing.T) { run(t, c, course) })
+			}
+		}
+	}
+	each("", floors[0], func(t *testing.T, c floorCase, course string) {
+		n, db := back(t)
+		before := floorRaw(t, db)
+		if err := n.start(1, db, &c.Floor); err != nil {
+			if !c.MayRefuse || !strings.Contains(err.Error(), "view 16") {
+				t.Fatalf("floor %d: %v", c.Floor, err)
+			}
+			if !bytes.Equal(floorRaw(t, db), before) {
+				t.Fatal("a refused floor changed the record")
+			}
+			if err := n.start(1, db, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		count(t, n, db, c, course)
+	})
+	// The second vector: the floor comes while the entry into view 16 is being
+	// written. In gov5 only the floor from reports can come then; its lower
+	// bound stands for the vector's floor.
+	each("entering/", floors[1], func(t *testing.T, c floorCase, course string) {
+		n, db := newLostNet(t), memdb.NewTestDB(t)
+		n.blocks["C"] = types.Hash{0x43, 24}
+		if err := n.start(1, db, nil); err != nil {
+			t.Fatal(err)
+		}
+		e := n.engines[1]
+		j := &blockingJournal{VoteJournal: e.voteJournal, view: 16, writing: make(chan struct{}), release: make(chan struct{})}
+		e.SetVoteJournal(j)
+		entered, floored := make(chan error, 1), make(chan error, 1)
+		tc := p1TC(t, n.setup, 9, n.qc8)
+		go func() {
+			entered <- e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: 9, TC: &tc})
+		}()
+		<-j.writing // TC(9) is accepted, the entry into view 16 is not on disk
+		go func() {
+			_, set, err := e.SetViewReportFloor(0, ViewNumber(c.Floor))
+			if err == nil && !set {
+				err = errors.New("the floor was not set")
+			}
+			floored <- err
+		}()
+		select {
+		case err := <-floored:
+			t.Fatalf("a floor was set during the entry: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(j.release)
+		if err := <-entered; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-floored; err != nil {
+			t.Fatal(err)
+		}
+		if st := journalDecode(t, floorRaw(t, db)); st.LeastVoteFloor != ViewNumber(max(c.Floor, 16)) || !st.VoteFloorPending {
+			t.Fatalf("on disk: floor %d pending %v", st.LeastVoteFloor, st.VoteFloorPending)
+		}
+		count(t, n, db, c, course)
+	})
 }
 
 // backInView16 is member 1 without its record: it abstains on a new database
@@ -377,8 +415,8 @@ func TestLateFloorCoversAStoredHeader(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.receive(1, "TC", 9)
-			if got := n.votesAt(1, "B", 16, 2); got != 0 {
-				t.Fatalf("%d votes in view 16", got)
+			if got := n.votesAt(1, "B", 16, 2); got != (roundVotes{}) {
+				t.Fatalf("%+v votes in view 16", got)
 			}
 		})
 	}
@@ -401,8 +439,8 @@ func TestLateFloorCoversAStoredHeader(t *testing.T) {
 			t.Fatalf("floor %d pending %v, want at least 16", floor, pending)
 		}
 		n.receive(1, "TC", 9)
-		if got := n.votesAt(1, "B", 16, 2); got != 0 {
-			t.Fatalf("%d votes in view 16", got)
+		if got := n.votesAt(1, "B", 16, 2); got != (roundVotes{}) {
+			t.Fatalf("%+v votes in view 16", got)
 		}
 	})
 	t.Run("not readable", func(t *testing.T) {
@@ -428,7 +466,7 @@ func TestLateFloorCoversAStoredHeader(t *testing.T) {
 // says so, stored its parent R. The floor is taken and stays far below the view of
 // an R that was not stored. Which R is stored: TestHeaderViewVectors in internal/sync.
 func TestLateFloorAfterAPulledChild(t *testing.T) {
-	raw := readPinned(t, "testdata/v14_lost_records_late_floor_4.json", lateFloorSHA256)
+	raw := readPinned(t, "testdata/v14_lost_records_late_floor_6.json", lateFloorSHA256)
 	var file struct {
 		Vectors []struct {
 			Name  string `json:"name"`
@@ -448,7 +486,7 @@ func TestLateFloorAfterAPulledChild(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	last := file.Vectors[len(file.Vectors)-1]
+	last := file.Vectors[5]
 	if last.Name != "a_child_without_a_view_lifts_no_bound" || len(last.Steps) != 4 || len(last.Steps[2].Pulls) != 4 {
 		t.Fatalf("vector %q with %d steps", last.Name, len(last.Steps))
 	}
@@ -491,8 +529,8 @@ func TestLateFloorAfterAPulledChild(t *testing.T) {
 			if err != nil {
 				t.Fatalf("pull %d: %v", i, err)
 			}
-			if got, pending := n.engines[1].VoteFloor(); pending || got != ViewNumber(floor) || got >= below {
-				t.Fatalf("pull %d: floor %d pending %v, want %d", i, got, pending, floor)
+			if st := loadState(t, db); !st.VoteFloorPending || !st.VoteFloorGiven || st.LeastVoteFloor != ViewNumber(floor) || st.LeastVoteFloor >= below {
+				t.Fatalf("pull %d: floor %d given %v pending %v, want %d", i, st.LeastVoteFloor, st.VoteFloorGiven, st.VoteFloorPending, floor)
 			}
 		}
 	}
@@ -501,11 +539,27 @@ func TestLateFloorAfterAPulledChild(t *testing.T) {
 // TestHigherFloorStopsARecordedVote is the fifth vector. In gov5 a vote is
 // recorded and handed out in one step under the engine lock, and an established
 // floor rises only at a restart. So no floor comes in between while the member
-// runs, and after the restart a recorded vote is not sent.
+// runs, and after the restart a recorded vote is not sent. The record is
+// complete, so the member does not abstain: it votes above the floor.
 func TestHigherFloorStopsARecordedVote(t *testing.T) {
-	for _, floor := range []uint64{16, 17} {
-		t.Run(fmt.Sprint(floor), func(t *testing.T) {
+	var cases []struct {
+		Floor    uint64      `json:"operator_floor"`
+		Abstains bool        `json:"abstains"`
+		In16     *roundVotes `json:"votes_in_view_16"`
+		In24     *roundVotes `json:"votes_in_view_24"`
+	}
+	lateFloorCases(t, "a_higher_floor_stops_what_is_on_its_way", "floors", &cases)
+	if len(cases) != 2 {
+		t.Fatalf("%d floors", len(cases))
+	}
+	for i := range 2 * len(cases) {
+		c, above, floor := cases[i/2], i%2 == 1, cases[i/2].Floor
+		t.Run(fmt.Sprintf("%d/above=%v", floor, above), func(t *testing.T) {
+			if c.In16 == nil || c.In24 == nil {
+				t.Fatal("no votes in the file")
+			}
 			n, db, zero := newLostNet(t), memdb.NewTestDB(t), uint64(0)
+			n.blocks["C"] = types.Hash{0x43, 24}
 			if err := n.start(1, db, &zero); err != nil {
 				t.Fatal(err)
 			}
@@ -513,8 +567,8 @@ func TestHigherFloorStopsARecordedVote(t *testing.T) {
 			e := n.engines[1]
 			j := &blockingJournal{VoteJournal: e.voteJournal, view: 16, writing: make(chan struct{}), release: make(chan struct{})}
 			e.SetVoteJournal(j)
-			voted, floored := make(chan int, 1), make(chan bool, 1)
-			go func() { voted <- n.votesAt(1, "B", 16, 2) }()
+			voted, floored := make(chan bool, 1), make(chan bool, 1)
+			go func() { voted <- n.offer(1, "B") }()
 			<-j.writing // the vote for B is being recorded
 			go func() {
 				_, set, _ := e.SetViewReportFloor(0, ViewNumber(floor))
@@ -526,21 +580,83 @@ func TestHigherFloorStopsARecordedVote(t *testing.T) {
 			case <-time.After(50 * time.Millisecond):
 			}
 			close(j.release)
-			if got := <-voted; got != 2 {
-				t.Fatalf("%d votes, want 2", got)
+			if !<-voted {
+				t.Fatal("no vote for B")
 			}
 			if <-floored {
 				t.Fatal("an established floor was raised without a restart")
 			}
-			// The stop came between the record and the sending.
+			// The stop came between the record and the sending. The PrepareQC of view
+			// 16 comes only now, so the vote of the second round is still open.
 			if err := n.start(1, db, &floor); err != nil {
 				t.Fatal(err)
 			}
-			if got := n.votesAt(1, "B", 16, 2); got != 0 {
-				t.Fatalf("%d votes in view 16 under floor %d", got, floor)
+			if _, pending := n.engines[1].VoteFloor(); pending != c.Abstains {
+				t.Fatalf("abstains %v, want %v", pending, c.Abstains)
+			}
+			if above {
+				n.receive(1, "TC", 16)
+				if got := n.votesAt(1, "C", 24, 3); got != *c.In24 {
+					t.Fatalf("votes in view 24: %+v, want %+v", got, *c.In24)
+				}
+				return
+			}
+			if got := n.votesAt(1, "B", 16, 2); got != *c.In16 {
+				t.Fatalf("votes in view 16: %+v, want %+v", got, *c.In16)
 			}
 			if e := n.engines[1]; e.ProductionRefused(16) == "" {
 				t.Fatal("a block of view 16 may be produced")
+			}
+		})
+	}
+}
+
+// TestRunningMemberKeepsItsLock is the seventh vector: a member that keeps
+// running after PrepareQC(16) gives C on QC(8) no vote in the first round. It
+// votes in the second one, on the verified PrepareQC(24).
+func TestRunningMemberKeepsItsLock(t *testing.T) {
+	var cases []struct {
+		Votes bool `json:"votes_for_B"`
+		Has   bool `json:"has_block_B"`
+		In24  struct {
+			First  int   `json:"first_round"`
+			Second []int `json:"second_round_one_of"`
+		} `json:"votes_in_view_24"`
+		Lock ViewNumber `json:"lock_at_the_end"`
+	}
+	lateFloorCases(t, "a_running_member_with_a_lock_keeps_it", "cases", &cases)
+	if len(cases) != 3 {
+		t.Fatalf("%d cases", len(cases))
+	}
+	for _, c := range cases {
+		t.Run(fmt.Sprintf("votes=%v/has=%v", c.Votes, c.Has), func(t *testing.T) {
+			n, zero := newLostNet(t), uint64(0)
+			n.blocks["C"] = types.Hash{0x43, 24}
+			if err := n.start(1, memdb.NewTestDB(t), &zero); err != nil {
+				t.Fatal(err)
+			}
+			n.hasBlock(1, "P")
+			n.receive(1, "TC", 9)
+			e, b := n.engines[1], n.blocks["B"]
+			if c.Votes {
+				if !n.offer(1, "B") {
+					t.Fatal("no vote for B")
+				}
+			} else if c.Has {
+				p1Executed(t, e, b, n.blocks["P"])
+			}
+			_ = p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: 16, BlockHash: b, QC: p1VoteQC(t, n.setup, p1TestIdentity, 16, b)})
+			n.hasBlock(1, "C")
+			n.receive(1, "TC", 16)
+			if view := e.CurrentView(); view != 24 {
+				t.Fatalf("view %d, want 24", view)
+			}
+			got := n.votesAt(1, "C", 24, 3)
+			if want := (roundVotes{c.In24.First, 1}); got != want || !slices.Contains(c.In24.Second, got.Second) {
+				t.Fatalf("votes in view 24: %+v, want %+v, in the file %+v", got, want, c.In24)
+			}
+			if lock := e.LockedQC().View; lock != c.Lock {
+				t.Fatalf("lock %d at the end, want %d", lock, c.Lock)
 			}
 		})
 	}
@@ -610,8 +726,8 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	if floor, pending := n.engines[1].VoteFloor(); floor != 0 || !pending {
 		t.Fatalf("floor %d pending %v, want 0 and abstaining", floor, pending)
 	}
-	if got := n.votesAt(1, "B", 16, 2); got != 0 {
-		t.Fatalf("%d votes in view 16", got)
+	if got := n.votesAt(1, "B", 16, 2); got != (roundVotes{}) {
+		t.Fatalf("%+v votes in view 16", got)
 	}
 	// PrepareQC(16) came with the offer above: 17 is the least floor now.
 	low, high := uint64(16), uint64(17)
@@ -621,6 +737,10 @@ func TestMergeKeepsAbstentionAboveAnOlderFloor(t *testing.T) {
 	if err := n.start(1, db, &high); err != nil {
 		t.Fatal(err)
 	}
+	if floor, pending := n.engines[1].VoteFloor(); floor != 0 || !pending {
+		t.Fatalf("floor %d pending %v, want abstaining with floor 17 given", floor, pending)
+	}
+	endWithoutCommit(t, n.engines[1])
 	if err := n.start(1, db, nil); err != nil {
 		t.Fatal(err)
 	}

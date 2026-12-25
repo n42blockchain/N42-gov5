@@ -92,6 +92,8 @@ type EngineV2 struct {
 	p1        *P1Sealer
 	p1LastQC  *hotstuff.QuorumCertificate
 	p1SrcTime uint64
+	// p1Unmarked: the target can't have the replay mark (p1Flush warned).
+	p1Unmarked bool
 	// Profile-1 outcome diagnostics (engine_v2_p1diag.go): the source
 	// receipts of the block being replayed, the senders that lost a
 	// transaction, and the recipients of transfers that halted on the

@@ -545,6 +545,9 @@ func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
 	if e.silentLocked() {
 		return nil, errAbstaining
 	}
+	if e.executionWithholdsLocked() {
+		return nil, errExecutionWithholds
+	}
 	if e.unwritten.qc != nil {
 		return nil, errLockUnwritten
 	}

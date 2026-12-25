@@ -23,6 +23,8 @@ signers in the bitmap (validator index order = bitmap order = genesis list order
   - `sizes`: QC/TC SSZ sizes and Decide/NewView wire sizes at n = 4, 100 and 512 (quorum signers 0..2f);
     for n = 100 the public keys and the full Decide and NewView wire bytes are included so another client can
     verify the aggregates (keys: sha256("n42-profile1-v6-validator-" || i), first byte cleared).
+- `consensus_messages_v6_2.json`: the second version. Its `changes` says what differs from the first; the
+  table below is that of the first.
 
 ## Rules covered
 

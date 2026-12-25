@@ -91,6 +91,11 @@ func (n whNet) startMember0(v *whVector) *ConsensusEngine {
 	r, highest := v.Record, n.qc(v.Record.Highest)
 	st := &ConsensusState{View: r.View, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), EntryQC: &highest,
 		VoteFloor: r.Floor, VoteFloorPending: r.Abstains}
+	if !r.Abstains {
+		// The file does not say what member 0 signed. A record that moved and shows
+		// no signature abstains, and these members do not.
+		st.HighestTimeoutView = 1
+	}
 	if r.Lock != nil {
 		st.LockedQC = n.qc(*r.Lock)
 		st.LastVotedView, st.LastVotedHash = r.Lock.View, n.hash(r.Lock.Block)

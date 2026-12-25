@@ -74,8 +74,9 @@ func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool, floor
 	}
 	state := func(what string) {
 		t.Helper()
-		if _, pending := e.VoteFloor(); pending != abstains {
-			t.Fatalf("%s: abstains %v, want %v", what, pending, abstains)
+		// A given floor ends no abstention by itself either.
+		if _, pending := e.VoteFloor(); pending != (abstains || floor > 0) {
+			t.Fatalf("%s: abstains %v, want %v", what, pending, abstains || floor > 0)
 		}
 	}
 	collect := func() {

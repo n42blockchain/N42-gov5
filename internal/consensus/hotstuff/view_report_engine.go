@@ -461,6 +461,9 @@ func (e *ConsensusEngine) setViewReportFloorLocked(n0, minFloor ViewNumber, send
 	if !e.floorPending {
 		return e.voteFloor, false, nil
 	}
+	if e.restoreHalt != nil {
+		return 0, false, e.restoreHalt
+	}
 	if e.voteJournal == nil {
 		return 0, false, errors.New("view report floor: no vote journal; the floor cannot be persisted")
 	}

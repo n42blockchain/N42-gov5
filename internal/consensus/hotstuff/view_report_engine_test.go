@@ -256,7 +256,7 @@ func TestViewReportResponderCertificate(t *testing.T) {
 func p1TC(t *testing.T, setup *testSetup, view ViewNumber, high QuorumCertificate) TimeoutCertificate {
 	t.Helper()
 	msg := H2V4TimeoutSigningMessage(p1TestIdentity, view)
-	q := p1QC(t, setup.keys, setup.vs, view, types.Hash{}, msg, 1, 2, 3)
+	q := p1QC(t, setup.keys, setup.vs, view, types.Hash{}, msg, p1Quorum(setup, 1)...)
 	return TimeoutCertificate{View: view, AggregateSignature: q.AggregateSignature, Signers: q.Signers, HighQC: high}
 }
 
@@ -606,6 +606,7 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 	if _, pending := e.VoteFloor(); !pending {
 		t.Fatal("journal-less start does not abstain")
 	}
+	s.AllowFloorFromReports()
 	s.startViewReports()
 	wait := func(what string, ok func() bool) {
 		t.Helper()
@@ -643,6 +644,7 @@ func TestViewReportServiceStartCollectsAndRestartKeepsFloor(t *testing.T) {
 	if err := s2.recoverState(); err != nil {
 		t.Fatal(err)
 	}
+	s2.AllowFloorFromReports()
 	s2.startViewReports()
 	s2.cancel()
 	s2.wg.Wait()

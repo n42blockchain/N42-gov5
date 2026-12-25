@@ -118,6 +118,7 @@ func TestUndecidedCommitThatConflictsHalts(t *testing.T) {
 func restartedMember(t *testing.T, setup *testSetup, st *ConsensusState, p *lineageProducer) (*Service, *ConsensusEngine) {
 	t.Helper()
 	base, _ := newTestServiceWithDB(t, setup)
+	st.HighestTimeoutView = max(st.HighestTimeoutView, 1) // without a signature it would abstain
 	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error { return SaveConsensusState(tx, st) }); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,9 @@ func TestRestoredCommitOfAnAppliedBlockIsImported(t *testing.T) {
 		if err := rawdb.WriteQMDBApplied(tx, 2, b.Hash()); err != nil {
 			return err
 		}
-		return SaveConsensusState(tx, e.SnapshotState())
+		st := e.SnapshotState()
+		st.HighestTimeoutView = 1
+		return SaveConsensusState(tx, st)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +321,7 @@ func TestStartHaltsOnARestoredConflict(t *testing.T) {
 	qc := p1CommitQC(t, setup, identity, 6, foreign)
 	db := memdb.NewTestDB(t)
 	if err := db.Update(context.Background(), func(tx kv.RwTx) error {
-		return SaveConsensusState(tx, &ConsensusState{View: 7, LockedQC: qc, LastCommittedQC: qc})
+		return SaveConsensusState(tx, &ConsensusState{View: 7, LockedQC: qc, LastCommittedQC: qc, HighestTimeoutView: 1})
 	}); err != nil {
 		t.Fatal(err)
 	}

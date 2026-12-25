@@ -257,7 +257,7 @@ func TestListKeepsNothingJudged(t *testing.T) {
 }
 
 // losesOne loses a message of from, at a place that is not the sender's.
-func (r *arrivedRig) losesOne(from peer.ID) { r.n.s.lostUnchecked(r.e, from) }
+func (r *arrivedRig) losesOne(from peer.ID) { r.n.s.lostUnchecked(r.e, from, false) }
 
 // collects plays a whole round of view reports; false when none is needed.
 func (r *arrivedRig) collects(n0 ViewNumber) bool {
@@ -300,8 +300,8 @@ func TestLossNeedsANewRound(t *testing.T) {
 	r.e.mu.Lock()
 	before := r.e.reportsFrom
 	r.e.mu.Unlock()
-	r.n.s.lostUnchecked(r.e, "b")
-	if r.e.dropCollectedFloor() || r.e.reportsFrom != before {
+	r.n.s.lostUnchecked(r.e, "b", false)
+	if r.e.dropFloor(true) || r.e.reportsFrom != before {
 		t.Error("a loss off abstention counts")
 	}
 }
@@ -397,7 +397,7 @@ func TestCollectionGoesOnAfterALoss(t *testing.T) {
 		}
 	}
 	collected()
-	if !e.dropCollectedFloor() {
+	if !e.dropFloor(true) {
 		t.Fatal("not dropped")
 	}
 	collected()
@@ -439,9 +439,12 @@ func TestOwnTimeoutByRequest(t *testing.T) {
 		t.Fatalf("answer %d", a)
 	}
 	r.commit(r.floor + 1)
-	if floor := r.ends(); floor != w {
-		t.Errorf("slot taken: floor %d, want %d", floor, w)
+	r.staysSilent("slot taken")
+	if st := r.j.load(t); st.LeastVoteFloor != w {
+		t.Errorf("slot taken: least floor %d, want %d", st.LeastVoteFloor, w)
 	}
+	r.commit(w + 1)
+	r.ends()
 
 	r = newArrivedRig(t)
 	m := own(repeatView + 40)
@@ -451,9 +454,12 @@ func TestOwnTimeoutByRequest(t *testing.T) {
 		t.Fatalf("answer %d", a)
 	}
 	r.commit(r.floor + 1)
-	if floor := r.ends(); floor != repeatView+40 {
-		t.Errorf("false certificate: floor %d, want %d", floor, repeatView+40)
+	r.staysSilent("false certificate")
+	if st := r.j.load(t); st.LeastVoteFloor != repeatView+40 {
+		t.Errorf("false certificate: least floor %d, want %d", st.LeastVoteFloor, repeatView+40)
 	}
+	r.commit(repeatView + 41)
+	r.ends()
 }
 
 // A QC from view_cert counts when it was verified, also if the engine cannot enter.
