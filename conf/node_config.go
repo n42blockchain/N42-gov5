@@ -172,6 +172,11 @@ type NodeConfig struct {
 	// docs/REPLAY_V2_PROFILE1.md, "Live continuation".
 	ConsensusFirstStartHead string `json:"-" yaml:"-"`
 
+	// ConsensusVoidViews (--consensus.void-views) names the views in which a Profile-1
+	// chain has no block and no certificate, <number>:<hash>:<L>:<F>; "" = unset, or
+	// the ones the data directory has. Command line only.
+	ConsensusVoidViews string `json:"-" yaml:"-"`
+
 	// ConsensusFloorFromReports (--consensus.floor-from-reports) lets a Profile-1
 	// validator without a vote floor take one from the view reports of the others.
 	// Command line only, for one start: no config file reads or writes it.

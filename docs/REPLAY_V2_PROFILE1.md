@@ -495,6 +495,18 @@ Continuing requires the hotstuff fix that counts the recovered committed head as
 
 Lean-genesis trial (`--prelude-threshold 100`, same blocks, 2026-11-28): the genesis has 41 alloc accounts (4 system contracts, 36 balance-only accounts >= 100 N, the funder; 9,092 bytes) instead of 2,841 (283,920 bytes). 2,729 accounts (60,656.97 N) moved to the prelude and 1 zero-balance account was deleted. The prelude is 221 blocks with 16,122 transfers (13,478 + 2,729 addresses, 85 in both files, summed). A clean replay with delta 1 plus the moved file gives 191,885 ok / 24 status 0 / 2 dropped / 191,883 status_match; a repair pass on top records 2 more credits (1 top-up of 1.5113 N at block 1,136,027, 1 precreate at block 1,266,733) and then reproduces 191,888 / 23 / 0 / 191,886. The full-chain fixed-point iteration therefore needs the usual extra pass for the lean genesis.
 
+### The views between the head and the floor
+
+No block and no certificate of a chain continued this way has a view above the view L of the head's CommitQC and at or below the floor F: the first block comes above F. The setting below makes every node hold to that:
+
+`--consensus.void-views <head number>:0x<head hash>:<L>:<F>`
+
+- Every node of the chain gets the same value: validators, followers, late members, seeds.
+- Certificates, votes and blocks of the views L+1 to F are refused by whatever road they come, and so is a message that carries such a certificate. Timeouts, NewViews and TCs of these views pass if their high QC is at or below L. The peer gets no strike. A counter (`n42_hotstuff_void_views_refused_total`) and one WARN a minute report the refusals.
+- The data directory keeps the value from the first start with it, and it holds without the flag from then on. A start with another value is refused; no command changes or removes it.
+- The start is refused if the directory holds a certificate, an own vote or a canonical block of these views, if the head's number, hash or L are not those that it has, or if `--consensus.vote-floor` is below F. The floor of a member is never below F.
+- Each start prints `void views <L+1> to <F> after head <number>:<hash>`; compare the line of all nodes. A node that does not have the head yet says so, and stops with an error later if L turns out to be wrong.
+
 ## Snapshot bundle from a replay output (`--p1-tail-bundle`, 2026-12-05)
 
 A snapshot bundle of pivot P needs header(P+1), whose Root is the state after P, and a commit QC reaching P+1. A replay output that ends at head H has neither. `--p1-tail-bundle <dir>` makes the bundle of H without live nodes, in three steps:

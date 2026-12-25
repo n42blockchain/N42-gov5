@@ -161,6 +161,15 @@ var nodeFlg = []cli.Flag{
 		Category:    "NODE",
 		Destination: &DefaultConfig.NodeCfg.ConsensusFirstStartHead,
 	},
+	&cli.StringFlag{
+		Name: "consensus.void-views",
+		Usage: "<number>:<hash>:<L>:<F>: the views above L up to F have no block and no certificate on this Profile-1 chain. " +
+			"<number>:<hash> is the head that the chain goes on from, L the view of its CommitQC, F the vote floor of the members. " +
+			"Certificates, votes and blocks of these views are refused by whatever road they come. Every node of the chain gets the same value: members, followers, late members, seeds. " +
+			"The data directory keeps it, so it holds without the flag from then on, and a start with another value is refused; command line only",
+		Category:    "NODE",
+		Destination: &DefaultConfig.NodeCfg.ConsensusVoidViews,
+	},
 	&cli.BoolFlag{
 		Name: "consensus.floor-from-reports",
 		Usage: "Let a Profile-1 validator without a vote record take its vote floor from the view reports of 2f+1 other members. " +

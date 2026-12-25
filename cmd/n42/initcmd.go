@@ -161,6 +161,9 @@ func refuseVoteFloorAtInit(nodeCfg *conf.NodeConfig) error {
 	if nodeCfg.ConsensusFirstStartHead != "" {
 		return fmt.Errorf("--consensus.first-start-head refused: init does not store it; give it to the validator start together with --engine.miner")
 	}
+	if nodeCfg.ConsensusVoidViews != "" {
+		return fmt.Errorf("--consensus.void-views refused: init does not store it; give it to the first start")
+	}
 	if nodeCfg.ConsensusVoteFloor == nil {
 		return nil
 	}

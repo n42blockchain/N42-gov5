@@ -21,4 +21,7 @@ func TestRefuseVoteFloorAtInit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--consensus.first-start-head refused") {
 		t.Fatalf("replayed head at init: %v", err)
 	}
+	if err := refuseVoteFloorAtInit(&conf.NodeConfig{ConsensusVoidViews: "1"}); err == nil || !strings.Contains(err.Error(), "consensus.void-views") {
+		t.Fatalf("void views at init: %v", err)
+	}
 }

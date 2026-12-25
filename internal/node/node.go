@@ -663,6 +663,11 @@ func NewNode(cliCtx *cli.Context, cfg *conf.Config) (*Node, error) {
 	if err := checkFirstStartHead(&cfg.NodeCfg); err != nil {
 		return nil, err
 	}
+	if v := cfg.NodeCfg.ConsensusVoidViews; v != "" {
+		if _, err := hotstuff.ParseVoidViews(v); err != nil {
+			return nil, err
+		}
+	}
 
 	configuredGenesis, err := resolveConfiguredGenesis(cfg, profile)
 	if err != nil {
@@ -2148,6 +2153,10 @@ func (n *Node) Start() error {
 	// Start ExEx manager after blockchain is running.
 	if n.exexManager != nil {
 		n.exexManager.Start(n.ctx)
+	}
+
+	if err := n.takeVoidViews(); err != nil {
+		return err
 	}
 
 	// CP1 next-block: before sync and consensus start.
