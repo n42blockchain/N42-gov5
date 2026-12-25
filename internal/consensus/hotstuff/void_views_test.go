@@ -462,6 +462,7 @@ func TestVoidStoreThatHoldsOne(t *testing.T) {
 	}
 	s := newVoidStore(t)
 	s.put(voidHeader(t, 8, vL+1, voidQC(vL, s.v.Hash)))
+	s.update(func(tx kv.RwTx) error { return rawdb.WriteHeadHeaderHash(tx, s.v.Hash) })
 	s.refused("the canonical block 8", &s.v, nil)
 
 	s = newVoidStore(t)
