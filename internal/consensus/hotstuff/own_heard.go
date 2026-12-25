@@ -8,7 +8,8 @@
 // view above the highest view of any kind in the record, and above every floor, was signed
 // somewhere else. A view report is in no record: it shows nothing. After such a message the
 // member signs nothing until it holds a commit above that view, as after a lost record
-// (abstain.go), whether it was signing or abstaining. That is on disk, beside the record
+// (abstain.go), whether it was signing or abstaining. If it was signing, the commit must
+// also be a new one, above the view that the member is in (waitAgainLocked). That is on disk, beside the record
 // and in the same transaction, before anything else is done; until the write succeeds the
 // member signs nothing either. The view takes the place of a floor that the operator gave.
 //
@@ -346,11 +347,16 @@ func (e *ConsensusEngine) hearLocked(m ownSigned, recorded *types.Hash) {
 	}
 }
 
-// waitAgainLocked puts a signing member back into the abstention, in memory. Caller
+// waitAgainLocked puts a signing member back into the abstention, in memory. The commit
+// that ends it must be above all that the member signed, the view it is in, and every
+// commit it holds now, also one whose block has no place yet: the own message can be of an
+// earlier view than these. The caller writes leastFloor, so it holds over a restart. Caller
 // must hold e.mu.
 func (e *ConsensusEngine) waitAgainLocked() {
 	voted, _, commit, _ := e.roundState.VoteCommitments()
-	e.leastFloor = max(e.leastFloor, e.collectedFloor, e.voteFloor, voted, commit, e.roundState.HighestTimeoutView(), e.sealReservedView)
+	e.leastFloor = max(e.leastFloor, e.collectedFloor, e.voteFloor, voted, commit, e.roundState.HighestTimeoutView(), e.sealReservedView,
+		e.roundState.CurrentView(), e.journalledEntryView, e.restoredView,
+		e.roundState.LastCommittedQC().View, e.persistedCommitted.View, e.ch.heard.View, e.roundState.LockedQC().View)
 	e.shownFloor = max(e.shownFloor, e.leastFloor)
 	e.voteFloor, e.collectedFloor, e.floorPending = 0, 0, true
 	e.floorGiven, e.floorBarred, e.floorZero, e.floorLocked = false, false, false, false

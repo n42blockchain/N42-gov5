@@ -82,12 +82,17 @@ func TestOwnKeyInACertificate(t *testing.T) {
 						t.Errorf("lines %q, want one that names the view", lines)
 					}
 					n.mustAbstain("at once")
-					if o := n.note(); o == nil || o.Kind != kind || o.View != V || o.Above != V || !o.Counts || o.Halt != ownHaltNone || len(o.Message) == 0 {
+					if o := n.note(); o == nil || o.Kind != kind || o.View != V || !o.Counts || o.Halt != ownHaltNone || len(o.Message) == 0 {
 						t.Fatalf("note %+v", o)
+					}
+					// A signing member also waits for one above the view that it is in.
+					above := n.note().Above
+					if above < V || name == "given floor" && above != V {
+						t.Fatalf("waits for a commit above %d", above)
 					}
 					n.mustStart(nil)
 					n.mustAbstain("after a restart")
-					n.comesBack(V)
+					n.comesBack(above)
 				})
 			}
 		}
@@ -217,7 +222,7 @@ func TestOwnCertificateNoteFromTheHaltFile(t *testing.T) {
 			defer n.stop()
 			n.takesCert(kind, 60, true, true)
 			n.mustAbstain("the first")
-			n.commit(61)
+			n.commit(n.note().Above + 1)
 			n.mustSign("after the first wait")
 			n.left = 0
 			n.takesCert(kind, 90, true, true)
