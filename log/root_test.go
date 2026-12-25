@@ -348,18 +348,21 @@ func BenchmarkLogInfo(b *testing.B) {
 	}
 }
 
-// TestConfigCoercesUnboundedBackups pins the coercion that keeps an error storm
-// from filling a server's disk. lumberjack reads MaxBackups==0 as "keep every
-// backup forever", which the config used to advertise as a valid choice.
-func TestConfigCoercesUnboundedBackups(t *testing.T) {
-	for _, in := range []int{0, -1} {
+// TestLogsAreBoundedByDefault pins the bounds that keep an error storm from
+// filling a server's disk: without them only for an operator who asks for 0,
+// "keep every backup".
+func TestLogsAreBoundedByDefault(t *testing.T) {
+	for in, want := range map[int]int{0: 0, -1: 10, 7: 7} {
 		cfg := conf.LoggerConfig{MaxBackups: in}
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate(%d): %v", in, err)
 		}
-		if cfg.MaxBackups <= 0 {
-			t.Fatalf("MaxBackups %d stayed unbounded after Validate (got %d)", in, cfg.MaxBackups)
+		if cfg.MaxBackups != want {
+			t.Fatalf("MaxBackups %d became %d, want %d", in, cfg.MaxBackups, want)
 		}
+	}
+	if def := conf.DefaultLoggerConfig(); def.MaxBackups <= 0 {
+		t.Fatalf("default MaxBackups is unbounded (%d)", def.MaxBackups)
 	}
 	if def := conf.DefaultLoggerConfig(); def.TotalSizeCap <= 0 {
 		t.Fatalf("default TotalSizeCap is unbounded (%d)", def.TotalSizeCap)

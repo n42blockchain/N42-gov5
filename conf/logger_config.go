@@ -49,11 +49,10 @@ type LoggerConfig struct {
 
 	// MaxBackups 保留的旧日志文件数量
 	//
-	// Validate coerces 0 to the default 10. Truly unlimited retention is not
-	// offered: it is the one setting under which an error storm can fill a
-	// server's disk and take the node down with it. This bound is the only one
-	// applied synchronously at rotation time — MaxAge prunes by day and
-	// TotalSizeCap sweeps on an interval, and neither stops a burst.
+	// 0 keeps every one. It is not the default, since an error storm can then
+	// fill a server's disk: this bound is the only one applied synchronously at
+	// rotation time — MaxAge prunes by day and TotalSizeCap sweeps on an
+	// interval, and neither stops a burst. A negative value becomes the default.
 	//
 	// 默认: 10
 	MaxBackups int `json:"max_count" yaml:"max_count"`
@@ -117,11 +116,10 @@ func (c *LoggerConfig) Validate() error {
 	if c.MaxSize <= 0 {
 		c.MaxSize = 100
 	}
-	// lumberjack reads 0 as "keep every backup", i.e. no bound at all. Log
-	// volume can rise by orders of magnitude during an error storm, so an
-	// unbounded setting is a path to a full disk and a dead server; do not
-	// offer it.
-	if c.MaxBackups <= 0 {
+	// 0 keeps every backup, as the flag says. The default is a bound, since an
+	// error storm can fill the disk; only an operator who asks for it goes
+	// without, and then TotalSizeCap is what still bounds the directory.
+	if c.MaxBackups < 0 {
 		c.MaxBackups = 10
 	}
 	if c.MaxAge < 0 {

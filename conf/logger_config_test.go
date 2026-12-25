@@ -98,6 +98,19 @@ func TestLoggerConfigValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "MaxBackups 0 keeps every backup",
+			config: LoggerConfig{
+				MaxSize:    100,
+				MaxBackups: 0,
+				MaxAge:     30,
+			},
+			expected: LoggerConfig{
+				MaxSize:    100,
+				MaxBackups: 0,
+				MaxAge:     30,
+			},
+		},
+		{
 			name: "negative MaxAge should be corrected",
 			config: LoggerConfig{
 				MaxSize:    100,
