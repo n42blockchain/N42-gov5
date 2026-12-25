@@ -47,6 +47,7 @@ func newAgeNet(t *testing.T) *ageNet {
 		e, out := newP1Engine(t, x.setup, i)
 		x.es, x.outs = append(x.es, e), append(x.outs, out)
 		p1LockOnParent(t, x.setup, e, x.parent.Hash())
+		e.roundState.RecordVote(1, x.parent.Hash()) // the lock has the votes of most of them
 		p1Executed(t, e, x.parent.Hash(), x.parent.ParentHash)
 	}
 	x.es[1].voteJournal = x.j
