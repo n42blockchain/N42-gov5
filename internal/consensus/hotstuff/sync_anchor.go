@@ -171,7 +171,7 @@ func (s *Service) voidGuard() *voidGuard {
 // anchor turns the result for a certificate of a void view into one that anchors
 // nothing and is no fault of the peer.
 func (g *voidGuard) anchor(r syncanchor.Result, qc *QuorumCertificate) syncanchor.Result {
-	if g.qc("certificate", qc) != nil {
+	if !g.unseenHead(qc) && g.qc("certificate", qc) != nil {
 		r.Verdict = syncanchor.NoQC
 	}
 	return r

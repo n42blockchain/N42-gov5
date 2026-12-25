@@ -217,9 +217,6 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 	if qc.View >= view {
 		return fmt.Errorf("%w: QC view %d is not below header view %d", ErrProfile1QC, qc.View, view)
 	}
-	if err := h.voids.Load().qc("certificate in a header", qc); err != nil {
-		return err
-	}
 	identity, err := h.profile1Identity(chain, batch)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
@@ -229,6 +226,11 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
 	}
 	msg := H2V4CommitSigningMessage(identity, qc.View, qc.BlockHash, types.Hash{})
+	voids := h.voids.Load()
+	voids.noteHead(qc, func() bool { return h.verifyProfile1QCSig(qc, vs, msg) == nil })
+	if err := voids.qc("certificate in a header", qc); err != nil {
+		return err
+	}
 	if err := h.verifyProfile1QCSig(qc, vs, msg); err != nil {
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)
 	}

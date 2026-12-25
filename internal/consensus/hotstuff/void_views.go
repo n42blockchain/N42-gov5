@@ -211,7 +211,16 @@ func (g *voidGuard) header(h block.IHeader) error {
 	if g.Has(view) {
 		return voidErr("block", view)
 	}
+	if g.unseenHead(qc) {
+		return nil // checkProfile1QC compares it with Low
+	}
 	return g.qc("certificate in a header", qc)
+}
+
+// unseenHead reports whether qc names the head while Low was not compared yet: such a
+// certificate goes on to where it is verified, so that a wrong Low is found.
+func (g *voidGuard) unseenHead(qc *QuorumCertificate) bool {
+	return g != nil && qc != nil && qc.BlockHash == g.Hash && !g.headSeen.Load()
 }
 
 // noteHead compares Low with the first verified CommitQC on the head. The caller

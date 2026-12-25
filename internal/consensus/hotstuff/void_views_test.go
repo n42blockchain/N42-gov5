@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -204,6 +205,63 @@ func TestVoidHeaders(t *testing.T) {
 	r := g.anchor(syncanchor.Result{Verdict: syncanchor.Unverified}, voidQC(vL+1, types.Hash{1}))
 	if r.Verdict != syncanchor.NoQC {
 		t.Error(r.Verdict)
+	}
+}
+
+// A node that ended below the head meets the head's CommitQC in the header of the next
+// block: a wrong Low stops it there, whichever way it is wrong.
+func TestVoidHeadInSyncedHeader(t *testing.T) {
+	const headView, childView = 5, 30
+	f := newP1Fixture(t)
+	head := f.seal(f.child(f.chainOf(4)[4], headView, nil))
+	f.chain.headers[5] = head
+	good := f.commitQC(headView, head.Hash(), []int{0, 1, 2}, true)
+	voteDomain := f.commitQC(headView, head.Hash(), []int{0, 1, 2}, false)
+	for name, c := range map[string]struct {
+		low      ViewNumber
+		qc       *QuorumCertificate
+		headSeen bool
+		stop, ok bool
+	}{
+		"right":                          {headView, good, false, false, true},
+		"too high":                       {headView + 3, good, false, true, true},
+		"too low":                        {headView - 2, good, false, true, false},
+		"too low, not a commit":          {headView - 2, voteDomain, false, false, false},
+		"too high, not a commit":         {headView + 3, voteDomain, false, false, false},
+		"another view once Low is known": {headView - 2, good, true, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stopped := make(chan error, 1)
+			hs := New(f.cfg.HotStuff, f.cfg)
+			hs.SetVoidViews(VoidViews{Number: 5, Hash: head.Hash(), Low: c.low, High: 20}, c.headSeen, func(err error) { stopped <- err })
+			child := f.seal(f.child(head, childView, c.qc))
+			// The gate before the import, then the import's own check.
+			if err := hs.RefusesHeader(child); (err != nil) != c.headSeen {
+				t.Fatalf("the gate: %v", err)
+			}
+			r := hs.voids.Load().anchor(syncanchor.Result{Verdict: syncanchor.Unverified}, c.qc)
+			if (r.Verdict == syncanchor.NoQC) != c.headSeen {
+				t.Fatalf("the anchor: %v", r.Verdict)
+			}
+			err := hs.VerifyHeader(f.chain, child, true)
+			if (err == nil) != c.ok {
+				t.Fatalf("the header: %v", err)
+			}
+			if !c.stop {
+				if hs.voids.Load().wrong.Load() != nil {
+					t.Fatal("stopped")
+				}
+				return
+			}
+			select {
+			case err := <-stopped:
+				if !errors.Is(err, ErrVoidViews) {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("a wrong Low did not stop the node")
+			}
+		})
 	}
 }
 
