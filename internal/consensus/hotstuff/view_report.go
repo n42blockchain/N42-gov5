@@ -402,6 +402,7 @@ func VerifyViewReport(body []byte, nonce types.Hash, self ValidatorIndex, id H2V
 // counted replies from 2f+1 distinct other members of that one
 // round; replies of different rounds are never combined.
 type ViewReportRound struct {
+	voids *voidGuard // refuses a report by its certificate
 	nonce types.Hash
 	self  ValidatorIndex
 	id    H2V4ChainIdentity
@@ -426,6 +427,9 @@ func (r *ViewReportRound) Nonce() types.Hash { return r.nonce }
 // same member does not count twice.
 func (r *ViewReportRound) Add(body []byte) (*VerifiedViewReport, error) {
 	rep, err := VerifyViewReport(body, r.nonce, r.self, r.id, r.vs, r.rule)
+	if err == nil {
+		err = r.voids.report(rep)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -1032,6 +1032,9 @@ func (s *Service) Start() error {
 	s.engine.Engine().setSafetyHalted(s.SafetyHalted)
 	s.guardExecution(s.engine.Engine())
 	s.engine.Engine().setForkHalt(s.haltOnFoundFork(s.engine.DataDir()))
+	if err := s.checkVoidStart(); err != nil {
+		return err
+	}
 	if err := s.checkReplayRecord(false); err != nil {
 		return err
 	}
@@ -1052,6 +1055,9 @@ func (s *Service) Start() error {
 		if err := s.recoverState(); err != nil {
 			return fmt.Errorf("recover durable consensus state: %w", err)
 		}
+	}
+	if err := s.applyVoidFloor(s.engine.Engine()); err != nil {
+		return err
 	}
 	if err := s.seedVoteStore(); err != nil {
 		return err

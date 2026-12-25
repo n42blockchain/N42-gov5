@@ -108,8 +108,8 @@ var _ syncanchor.Verifier = (*DecideFollower)(nil)
 
 // DecodeHeaderQC implements syncanchor.Verifier.
 func (f *DecideFollower) DecodeHeaderQC(extra []byte) syncanchor.Result {
-	r, _ := decodeSyncHeaderQC(extra)
-	return r
+	r, qc := decodeSyncHeaderQC(extra)
+	return f.hs.voids.Load().anchor(r, qc)
 }
 
 // VerifyHeaderQC implements syncanchor.Verifier: it verifies the certificate
@@ -118,6 +118,9 @@ func (f *DecideFollower) VerifyHeaderQC(extra []byte) syncanchor.Result {
 	r, qc := decodeSyncHeaderQC(extra)
 	if qc == nil {
 		return r
+	}
+	if v := f.hs.voids.Load().anchor(r, qc); v.Verdict != r.Verdict {
+		return v
 	}
 	return f.checkQC(qc)
 }

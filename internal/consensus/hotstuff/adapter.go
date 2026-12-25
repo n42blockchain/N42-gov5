@@ -113,6 +113,9 @@ type HotStuff struct {
 	// (am50_marker.go). Empty: no marker is checked or written.
 	dataDir string
 
+	// voids refuses what is of a void view (void_views.go); nil without the setting.
+	voids atomic.Pointer[voidGuard]
+
 	// diskLow is the signing latch of the disk guard (disk_latch.go).
 	diskLow atomic.Bool
 
@@ -320,6 +323,7 @@ func (h *HotStuff) InitEngine(validators []ValidatorInfo, faultTolerance uint32)
 		h.outputCh,
 	)
 	h.engine.diskLow = &h.diskLow
+	h.engine.voids.Store(h.voids.Load())
 	h.engine.leaderTenure = max(h.config.LeaderTenure, 1)
 	if on, from := rotateOnTimeoutFor(h.chainConfig, h.config); on {
 		h.engine.SetRotateOnTimeout(true, from)

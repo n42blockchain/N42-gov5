@@ -446,9 +446,21 @@ func (s *Service) consensusTopicValidator(enc encoder.NetworkEncoding, late chan
 // errNotJudged: the message waits, or was dropped, and nothing is known about it.
 var errNotJudged = errors.New("hotstuff: message not judged")
 
+// refuseVoid reports whether msg is of a void view. It is dropped at no charge to the
+// peer and not passed on.
+func (s *Service) refuseVoid(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) bool {
+	g := ce.voids.Load()
+	err := g.message(msg)
+	g.note(err, from.String())
+	return err != nil
+}
+
 // judgeAged is judgeMessage for a message from gossip, whose age counts: one
 // that is too late is not looked at, a late one is not passed on.
 func (s *Service) judgeAged(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID) (give, forward bool, err error) {
+	if s.refuseVoid(ce, msg, from) {
+		return false, false, nil
+	}
 	if err := s.noteOwnSigned(ce, msg, from); err != nil {
 		return false, false, err
 	}
@@ -466,6 +478,9 @@ func (s *Service) judgeAged(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID
 // errNotJudged it was not checked, and stays in the list of a member that abstains.
 // gossip is false for a message from a direct stream.
 func (s *Service) judgeMessage(ce *ConsensusEngine, msg *ConsensusMsg, from peer.ID, gossip bool) (give, forward bool, err error) {
+	if s.refuseVoid(ce, msg, from) {
+		return false, false, nil
+	}
 	name := nameOf(msg)
 	via := viaGossip
 	if !gossip {
@@ -582,7 +597,7 @@ func (s *Service) registerConsensusTopicValidator(topic string, enc encoder.Netw
 func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 	// A flood of false ones may not take every CPU of the follower.
 	turns := make(chan struct{}, 2)
-	return func(ctx context.Context, _ peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+	return func(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 		env, err := DecodeH2V4Gossip(m.Data, f.identity)
 		if err != nil {
 			if errors.Is(err, errH2V4IdentityMismatch) {
@@ -594,6 +609,10 @@ func (f *DecideFollower) decideTopicValidator() pubsub.ValidatorEx {
 			return pubsub.ValidationReject
 		}
 		if env.Message.Type != MsgDecide {
+			return pubsub.ValidationIgnore
+		}
+		if g := f.hs.voids.Load(); g.message(env.Message) != nil {
+			g.note(g.message(env.Message), from.String())
 			return pubsub.ValidationIgnore
 		}
 		d, ok := env.Message.Payload.(*Decide)

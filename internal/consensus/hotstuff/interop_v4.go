@@ -161,6 +161,9 @@ func (e *ConsensusEngine) verifyQCWithSet(qc *QuorumCertificate, vs *ValidatorSe
 	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
 		return err
 	}
+	if err := e.voids.Load().qc("QC", qc); err != nil {
+		return err
+	}
 	err := e.certCache.verifyQCCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
 	if err == nil {
 		e.nameByCert(qc)
@@ -171,6 +174,13 @@ func (e *ConsensusEngine) verifyQCWithSet(qc *QuorumCertificate, vs *ValidatorSe
 
 func (e *ConsensusEngine) verifyCommitQCWithSet(qc *QuorumCertificate, vs *ValidatorSet) error {
 	if err := e.profile1CertError(qc.View, len(qc.Signers)); err != nil {
+		return err
+	}
+	g := e.voids.Load()
+	g.noteHead(qc, func() bool {
+		return e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC") == nil
+	})
+	if err := g.qc("CommitQC", qc); err != nil {
 		return err
 	}
 	err := e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
@@ -209,6 +219,9 @@ func (e *ConsensusEngine) verifyTC(tc *TimeoutCertificate) error {
 // domain this chain runs.
 func (e *ConsensusEngine) verifyTCWithSet(tc *TimeoutCertificate, vs *ValidatorSet) error {
 	if err := e.profile1CertError(tc.View, len(tc.Signers)); err != nil {
+		return err
+	}
+	if err := e.voids.Load().tc("TC", tc); err != nil {
 		return err
 	}
 	err := e.certCache.verifyTCCached(tc, vs, e.timeoutSigningMessage(tc.View))

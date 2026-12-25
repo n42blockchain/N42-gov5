@@ -68,6 +68,13 @@ func (f *DecideFollower) verifyTipQC(qc *QuorumCertificate) error {
 	if qc == nil || qc.View == 0 || qc.BlockHash == (types.Hash{}) {
 		return errEmptyTipQC
 	}
+	g := f.hs.voids.Load()
+	g.noteHead(qc, func() bool {
+		return qc.SignerCount() >= f.set.QuorumSize() && VerifyH2V4CommitQC(f.identity, qc, f.set) == nil
+	})
+	if err := g.qc("CommitQC", qc); err != nil {
+		return err
+	}
 	if err := VerifyH2V4CommitQC(f.identity, qc, f.set); err != nil {
 		return err
 	}

@@ -274,6 +274,11 @@ func (f *DecideFollower) verifyDecide(env *H2V4Envelope) (*Decide, error) {
 	if n := decide.CommitQC.SignerCount(); n < f.set.QuorumSize() {
 		return nil, fmt.Errorf("H2-v4 Decide has %d signers, quorum is %d", n, f.set.QuorumSize())
 	}
+	g := f.hs.voids.Load()
+	g.noteHead(&decide.CommitQC, func() bool { return true })
+	if err := g.message(env.Message); err != nil {
+		return nil, err
+	}
 	return decide, nil
 }
 

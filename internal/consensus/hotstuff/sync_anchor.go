@@ -160,10 +160,27 @@ func decodeSyncHeaderQC(extra []byte) (syncanchor.Result, *QuorumCertificate) {
 	return syncanchor.Result{Verdict: syncanchor.Unverified, BlockHash: qc.BlockHash, View: qc.View}, qc
 }
 
+// voidGuard is the guard of the engine, nil without one.
+func (s *Service) voidGuard() *voidGuard {
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.voids.Load()
+}
+
+// anchor turns the result for a certificate of a void view into one that anchors
+// nothing and is no fault of the peer.
+func (g *voidGuard) anchor(r syncanchor.Result, qc *QuorumCertificate) syncanchor.Result {
+	if g.qc("certificate", qc) != nil {
+		r.Verdict = syncanchor.NoQC
+	}
+	return r
+}
+
 // DecodeHeaderQC implements syncanchor.Verifier.
 func (s *Service) DecodeHeaderQC(extra []byte) syncanchor.Result {
-	r, _ := decodeSyncHeaderQC(extra)
-	return r
+	r, qc := decodeSyncHeaderQC(extra)
+	return s.voidGuard().anchor(r, qc)
 }
 
 // VerifyHeaderQC implements syncanchor.Verifier: it verifies the QC embedded
@@ -183,6 +200,9 @@ func (s *Service) VerifyHeaderQC(extra []byte) syncanchor.Result {
 	if ce == nil {
 		r.Verdict = syncanchor.NoVerifier
 		return r
+	}
+	if v := ce.voids.Load().anchor(r, qc); v.Verdict != r.Verdict {
+		return v
 	}
 	wire, err := encodeQC(qc)
 	if err != nil {

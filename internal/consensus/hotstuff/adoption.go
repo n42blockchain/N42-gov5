@@ -71,6 +71,10 @@ type adoptSrc struct {
 // at VAT. It reports whether the view moved. A CommitQC also commits, whatever
 // message brought it (commitByQC). Caller must hold e.mu.
 func (e *ConsensusEngine) adoptQC(qc *QuorumCertificate, src adoptSrc) (bool, error) {
+	// Every road ends here, so this is the net below the checks at the doors.
+	if err := e.voids.Load().qc(src.name, qc); err != nil {
+		return false, err
+	}
 	if qc != nil {
 		e.compareOneView(qc)
 	}

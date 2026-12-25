@@ -103,6 +103,7 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 		return
 	}
 	round := NewViewReportRound(nonce, self, id, vs, rule)
+	round.voids = e.voids.Load()
 	defer func() { e.noteViewReporters(len(round.Senders())) }()
 	adopt := func(rep *VerifiedViewReport) {
 		if err := e.AdoptViewReport(rep); err != nil {
@@ -120,7 +121,7 @@ func runViewReportRound(ctx context.Context, e *ConsensusEngine, net ViewReportN
 		defer close(replies)
 		for reply := range net.RequestViewReports(ctx, nonce, cfg.ReplyTimeout) {
 			replies <- listedReply{reply, cfg.Listed(reply.From, func() {
-				if rep, err := VerifyViewReport(reply.Body, nonce, self, id, vs, rule); err == nil {
+				if rep, err := VerifyViewReport(reply.Body, nonce, self, id, vs, rule); err == nil && round.voids.report(rep) == nil {
 					adopt(rep)
 				}
 			})}

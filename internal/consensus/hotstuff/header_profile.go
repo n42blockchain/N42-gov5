@@ -217,6 +217,9 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 	if qc.View >= view {
 		return fmt.Errorf("%w: QC view %d is not below header view %d", ErrProfile1QC, qc.View, view)
 	}
+	if err := h.voids.Load().qc("certificate in a header", qc); err != nil {
+		return err
+	}
 	identity, err := h.profile1Identity(chain, batch)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrProfile1QC, err)

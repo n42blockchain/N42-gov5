@@ -471,6 +471,7 @@ type ConsensusEngine struct {
 	// floor) no vote or proposal at all. Journalled with the snapshot.
 	// Guarded by e.mu.
 	voteFloor    ViewNumber
+	voids        atomic.Pointer[voidGuard] // void_views.go
 	floorPending bool
 	// collectedFloor is the highest floor this member collected from view
 	// reports while it abstains (abstain.go), 0 before that. leastFloor is the
@@ -2795,6 +2796,9 @@ func (e *ConsensusEngine) crossEpochBoundary(boundary ViewNumber) (stop bool, er
 // Message processing
 
 func (e *ConsensusEngine) processMessage(msg ConsensusMsg, mt msgTiming) error {
+	if err := e.voids.Load().message(&msg); err != nil {
+		return err // refused at the door already, this is for the roads inside
+	}
 	e.noteOwnMessageLocked(&msg)
 	e.offerOlderCommits(&msg)
 	// AM36 item 5 (every mode): a malformed proposal is refused before the
