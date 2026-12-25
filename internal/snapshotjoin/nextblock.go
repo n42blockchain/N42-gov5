@@ -46,35 +46,41 @@ func DecodeNextBlock(cfg *params.ChainConfig, data []byte, next *block.Header) (
 
 // CheckNextBlock runs checks (a)-(e) of DecodeNextBlock on a decoded block.
 func CheckNextBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Header) error {
+	return checkBlock(cfg, blk, next, FileNextBlock, FileNextHeader)
+}
+
+// checkBlock runs the checks of DecodeNextBlock on the block of file and the
+// header of headerFile.
+func checkBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Header, file, headerFile string) error {
 	if next == nil {
-		return fmt.Errorf("%s: no next header to check it against", FileNextBlock)
+		return fmt.Errorf("%s: no header to check it against", file)
 	}
 	profile1 := cfg != nil && cfg.IsProfile1()
 	// (a)
 	if blk.Hash() != next.Hash() {
-		return fmt.Errorf("%s is block %x, %s is %x", FileNextBlock, blk.Hash(), FileNextHeader, next.Hash())
+		return fmt.Errorf("%s is block %x, %s is %x", file, blk.Hash(), headerFile, next.Hash())
 	}
 	// (b)
 	if got := nextTxRoot(cfg, blk); got != next.TxHash {
-		return fmt.Errorf("%s: transactions root %x, header %x", FileNextBlock, got, next.TxHash)
+		return fmt.Errorf("%s: transactions root %x, header %x", file, got, next.TxHash)
 	}
 	// (c) Mirrors the ommers-hash case of hotstuff's checkProfile1Constants
 	// (B3, header_profile.go). The anchor already binds the header; the
 	// check keeps the bundle reader independent of that.
 	if profile1 && next.UncleHash != (types.Hash{}) {
-		return fmt.Errorf("%s: %w: %s", FileNextBlock, hotstuff.ErrProfile1OmmersHash, next.UncleHash.Hex())
+		return fmt.Errorf("%s: %w: %s", file, hotstuff.ErrProfile1OmmersHash, next.UncleHash.Hex())
 	}
 	body, ok := blk.Body().(*block.Body)
 	if !ok || body == nil {
-		return fmt.Errorf("%s: block without a body", FileNextBlock)
+		return fmt.Errorf("%s: block without a body", file)
 	}
 	// (d)
 	if next.WithdrawalsHash != nil {
 		if got := hash.DeriveSha(block.Rewards(body.Rewards)); got != *next.WithdrawalsHash {
-			return fmt.Errorf("%s: rewards root %x, header withdrawalsRoot %x", FileNextBlock, got, *next.WithdrawalsHash)
+			return fmt.Errorf("%s: rewards root %x, header withdrawalsRoot %x", file, got, *next.WithdrawalsHash)
 		}
 	} else if len(body.Rewards) != 0 {
-		return fmt.Errorf("%s: the header has no withdrawalsRoot but the body carries %d rewards", FileNextBlock, len(body.Rewards))
+		return fmt.Errorf("%s: the header has no withdrawalsRoot but the body carries %d rewards", file, len(body.Rewards))
 	}
 	// (e) The same two conditions as checkProfile1BodyVerifiers and
 	// checkProfile1BodyZkProof (internal/profile1_tx.go), mirrored here:
@@ -82,10 +88,10 @@ func CheckNextBlock(cfg *params.ChainConfig, blk *block.Block, next *block.Heade
 	// package internal back. The fifth slot must be absent, not only empty.
 	if profile1 {
 		if n := len(body.Verifiers); n != 0 {
-			return fmt.Errorf("%s: profile 1: block body carries verifiers: %d", FileNextBlock, n)
+			return fmt.Errorf("%s: profile 1: block body carries verifiers: %d", file, n)
 		}
 		if body.ZkProof != nil {
-			return fmt.Errorf("%s: profile 1: block body carries a fifth slot: %d bytes", FileNextBlock, len(body.ZkProof))
+			return fmt.Errorf("%s: profile 1: block body carries a fifth slot: %d bytes", file, len(body.ZkProof))
 		}
 	}
 	return nil

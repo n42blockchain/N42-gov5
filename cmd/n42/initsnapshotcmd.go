@@ -63,6 +63,9 @@ rebuilt QMDB forest (deferred execution, k = 1) and the JSONL against the
 forest's live leaves, and refuses on any mismatch. The node then starts at
 head P and range-syncs the blocks above it. The datadir must be empty.
 
+The bundle is read by the rules of the format it names, n42-cp1-bundle/1 or
+n42-cp1-bundle/2. The command says what it did not check.
+
 With --from-peers instead of --bundle, the same bundle is fetched from
 running nodes over qmdb_status/1, commit_qc/1, bodies_by_range/2,
 qmdb_manifest/1, qmdb_twigs/1 and code_by_hash/1 (N42 sync standard §5),
@@ -156,8 +159,11 @@ func initSnapshot(cliCtx *cli.Context) error {
 	log.Info("Snapshot installed", "genesis", genesisBlock.Hash(), "pivot", res.Pivot, "hash", res.PivotHash,
 		"postStateRoot", res.Root, "accounts", res.Accounts, "storageSlots", res.Slots, "anchorView", res.AnchorView,
 		"anchorBlock", res.AnchorNumber, "nextBlockStored", res.NextBlockStored)
-	fmt.Printf("init-snapshot: genesis %s, head %d %s, post-state root %s (header(%d).Root), %d accounts, %d slots, %d live leaves, anchor QC view %d on block %d\n",
-		genesisBlock.Hash().Hex(), res.Pivot, res.PivotHash.Hex(), res.Root.Hex(), res.Pivot+1, res.Accounts, res.Slots, res.LiveLeaves, res.AnchorView, res.AnchorNumber)
+	fmt.Printf("init-snapshot: genesis %s, bundle format %s, head %d %s, post-state root %s (header(%d).Root), %d accounts, %d slots, %d live leaves, anchor QC view %d on block %d\n",
+		genesisBlock.Hash().Hex(), res.Format, res.Pivot, res.PivotHash.Hex(), res.Root.Hex(), res.Pivot+1, res.Accounts, res.Slots, res.LiveLeaves, res.AnchorView, res.AnchorNumber)
+	for _, line := range res.Remarks() {
+		fmt.Println(line)
+	}
 	return nil
 }
 

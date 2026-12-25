@@ -62,7 +62,9 @@ func runImportState(t *testing.T, tree *qmdb.Tree, rows ...string) (accounts, sl
 	m := &Manifest{Files: map[string]string{FileState: hex.EncodeToString(sum[:])}}
 	db := memdb.NewTestDB(t)
 	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
-		accounts, slots, err = importState(tx, tree, root, dir, m)
+		var got stateRows
+		got, err = importState(tx, tree, root, dir, m)
+		accounts, slots = got.accounts, got.slots
 		return nil
 	}))
 	return accounts, slots, err

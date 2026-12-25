@@ -579,7 +579,7 @@ func setManifestFormat(t *testing.T, dir, format string) {
 // The pre-CP1 manifest name is read by non-profile-1 tooling only.
 func TestReadBundleLegacyManifestName(t *testing.T) {
 	f := buildSnapshotJoinFixture(t)
-	if got := snapshotjoin.ManifestFormat; got != "n42-cp1-bundle/1" {
+	if got := snapshotjoin.ManifestFormat1; got != "n42-cp1-bundle/1" {
 		t.Fatalf("exported format %q", got)
 	}
 	dir := copyBundle(t, f.bundle)

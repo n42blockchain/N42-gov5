@@ -488,7 +488,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		}
 	}
 	m := &Manifest{
-		Format:        ManifestFormat,
+		Format:        ManifestFormat1,
 		ChainID:       st.ChainID,
 		GenesisHash:   st.GenesisHash.Hex(),
 		PivotNumber:   pivotNumber,

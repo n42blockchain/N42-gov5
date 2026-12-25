@@ -35,6 +35,7 @@ func TestBundleVectorSets(t *testing.T) {
 	}{
 		{"vectors-import-append-position-1", 11},
 		{"vectors-import-fields-1", 18},
+		{"vectors-import-bundle-2-1", 52},
 	} {
 		t.Run(set.name, func(t *testing.T) { runBundleVectorSet(t, filepath.Join(root, set.name), set.cases) })
 	}

@@ -10,6 +10,7 @@
 package snapshotjoin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -42,18 +44,30 @@ const (
 	// FileBlock is block P (header and body), gov5 RLP. gov5's importer
 	// stores it as the head block; n42-rs may ignore it.
 	FileBlock = "block.rlp"
-	// FileNextBlock is block P+1 (header and body), RLP, optional (CP1
-	// next-block amendment). When the manifest lists it, the importer
-	// checks it against next-header.rlp and stores it non-canonically so
-	// the node executes P+1 at start without a peer holding it.
+	// FileNextBlock is block P+1 (header and body), RLP; optional in the
+	// first layout (CP1 next-block amendment). When the manifest lists it,
+	// the importer checks it against next-header.rlp and stores it
+	// non-canonically so the node executes P+1 at start without a peer
+	// holding it.
 	FileNextBlock = "next-block.rlp"
+	// FileCodes holds every contract code of the state once (codes.go).
+	FileCodes = "codes.bin"
 	// FileManifest describes the bundle (Manifest).
 	FileManifest = "bundle.json"
 )
 
-// ManifestFormat names the bundle layout (CP1, the cross-client checkpoint
-// start). It is the only name a profile-1 import accepts.
-const ManifestFormat = "n42-cp1-bundle/1"
+// The names of the bundle layouts (CP1, the cross-client checkpoint start).
+// The name alone decides how a bundle is read. ManifestFormat2 adds codes.bin
+// and next_state_root, makes every field and all of bundleFiles2 mandatory and
+// names the certificate of P+1 only.
+const (
+	ManifestFormat1 = "n42-cp1-bundle/1"
+	ManifestFormat2 = "n42-cp1-bundle/2"
+)
+
+// bundleFiles2 are the files a ManifestFormat2 manifest lists, no more and no
+// fewer.
+var bundleFiles2 = []string{FileState, FileHeader, FileNextHeader, FileAnchor, FileBlock, FileNextBlock, FileQMDB, FileCodes}
 
 // LegacyManifestFormat is the name earlier gov5 builds wrote. Only
 // non-profile-1 tooling reads it; a profile-1 import refuses it.
@@ -70,6 +84,9 @@ type Manifest struct {
 	PivotNumber   uint64 `json:"pivot_number"`
 	PivotHash     string `json:"pivot_hash"`
 	PostStateRoot string `json:"post_state_root"`
+	// NextStateRoot is the state root after block P+1, as the exporter
+	// executed it. Of ManifestFormat2 only; an importer checks its form.
+	NextStateRoot string `json:"next_state_root,omitempty"`
 	DeferredDepth uint64 `json:"deferred_depth"`
 	RootLabel     string `json:"root_label"`
 	AnchorQCView  uint64 `json:"anchor_qc_view"`
@@ -138,8 +155,32 @@ func (m Manifest) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
-// UnmarshalJSON ignores counters that are not marked complete.
+// manifestFields are the names of bundle.json in ManifestFormat2, all of them
+// mandatory there. The first layout has the same but next_state_root.
+var manifestFields = []string{
+	"format", "chain_id", "genesis_hash", "pivot_number", "pivot_hash", "post_state_root", "next_state_root",
+	"deferred_depth", "root_label", "anchor_qc_view", "anchor_block_number", "anchor_block_hash", "anchor_domain",
+	"anchor_lowest_header", "accounts", "storage_slots", "qmdb_live_leaves", "qmdb_next_slot",
+	"empty_counts_complete", "empty_accounts", "empty_accounts_with_storage", "retained_empty", "files_sha256",
+}
+
+// UnmarshalJSON takes the names of manifestFields as they are spelled, ignores
+// any other, and ignores counters that are not marked complete.
 func (m *Manifest) UnmarshalJSON(raw []byte) error {
+	var names map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &names); err != nil {
+		return err
+	}
+	known, present := make(map[string]json.RawMessage), make(map[string]bool)
+	for _, name := range manifestFields {
+		if value, ok := names[name]; ok && string(value) != "null" {
+			known[name], present[name] = value, true
+		}
+	}
+	raw, err := json.Marshal(known)
+	if err != nil {
+		return err
+	}
 	var p plainManifest
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return err
@@ -148,20 +189,107 @@ func (m *Manifest) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return err
 	}
-	var names map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &names); err != nil {
-		return err
-	}
 	*m = Manifest(p)
-	m.present = make(map[string]bool, len(names))
-	for name, value := range names {
-		m.present[name] = string(value) != "null"
-	}
+	m.present = present
 	if m.EmptyCountsComplete {
 		if c.EmptyAccounts == nil || c.EmptyWithStorage == nil || c.RetainedEmpty == nil {
 			return errors.New("manifest: empty_counts_complete without all three counters")
 		}
 		m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty = *c.EmptyAccounts, *c.EmptyWithStorage, *c.RetainedEmpty
+	}
+	return nil
+}
+
+// checkManifest2 applies the rules a ManifestFormat2 manifest has by itself: no
+// name twice, every field there with its form, and exactly bundleFiles2.
+func checkManifest2(raw []byte, m *Manifest) error {
+	if err := refuseNamesTwice(raw); err != nil {
+		return err
+	}
+	for _, name := range manifestFields {
+		if !m.has(name) {
+			return fmt.Errorf("%s is missing", name)
+		}
+	}
+	for _, h := range []struct{ name, value string }{
+		{"genesis_hash", m.GenesisHash}, {"pivot_hash", m.PivotHash}, {"post_state_root", m.PostStateRoot},
+		{"next_state_root", m.NextStateRoot}, {"anchor_block_hash", m.AnchorHash},
+	} {
+		if _, err := parseSlotKey(h.value); err != nil {
+			return fmt.Errorf("%s is %q: %w", h.name, h.value, err)
+		}
+	}
+	if !m.EmptyCountsComplete {
+		return errors.New("empty_counts_complete is not true")
+	}
+	if m.PivotNumber < 2 {
+		return fmt.Errorf("pivot_number is %d, the least is 2", m.PivotNumber)
+	}
+	for _, name := range bundleFiles2 {
+		sum, ok := m.Files[name]
+		if !ok {
+			return fmt.Errorf("files_sha256 does not name %s", name)
+		}
+		if b, err := hex.DecodeString(sum); err != nil || len(b) != sha256.Size {
+			return fmt.Errorf("files_sha256: the sum of %s is %q, not 64 hex digits", name, sum)
+		}
+		m.Files[name] = strings.ToLower(sum)
+	}
+	if len(m.Files) != len(bundleFiles2) {
+		for name := range m.Files {
+			if !slices.Contains(bundleFiles2, name) {
+				return fmt.Errorf("files_sha256 names %q, which is no file of the bundle", name)
+			}
+		}
+	}
+	return nil
+}
+
+// refuseNamesTwice refuses a manifest with a name twice, in the object itself
+// or in files_sha256.
+func refuseNamesTwice(raw []byte) error {
+	if err := objectFields(raw, func(name string, value json.RawMessage) error {
+		if name != "files_sha256" {
+			return nil
+		}
+		if err := objectFields(value, func(string, json.RawMessage) error { return nil }); err != nil {
+			return fmt.Errorf("files_sha256: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// objectFields hands every name and value of the JSON object raw to f. It
+// refuses a name that stands twice, which encoding/json takes without a word.
+func objectFields(raw []byte, f func(name string, value json.RawMessage) error) error {
+	if !json.Valid(raw) {
+		return errors.New("not valid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return errors.New("not a JSON object")
+	}
+	seen := map[string]struct{}{}
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name := k.(string) // an object key is always a string
+		if _, twice := seen[name]; twice {
+			return fmt.Errorf("the name %q stands twice", name)
+		}
+		seen[name] = struct{}{}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		if err := f(name, value); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -184,11 +312,17 @@ type Bundle struct {
 	Block      []byte
 	// NextBlock is next-block.rlp, nil when the manifest does not list it.
 	NextBlock []byte
+	// Codes is codes.bin, of ManifestFormat2 only.
+	Codes []byte
+	// Ignored names the parts of ManifestFormat2 found in a bundle with an
+	// older name: not used and not checked.
+	Ignored []string
 }
 
-// ReadBundle reads dir and checks every file against the manifest digests.
-// profile1 says the target chain is profile 1, which accepts only
-// ManifestFormat; other tooling also accepts LegacyManifestFormat.
+// ReadBundle reads dir and checks every file against the manifest digests, by
+// the rules of the layout its manifest names. profile1 says the target chain is
+// profile 1, which accepts ManifestFormat1 and ManifestFormat2; other tooling
+// also accepts LegacyManifestFormat.
 func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 	b := &Bundle{Dir: dir}
 	raw, err := os.ReadFile(filepath.Join(dir, FileManifest))
@@ -202,51 +336,79 @@ func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 	if err := checkManifestFormat(m.Format, profile1); err != nil {
 		return nil, err
 	}
-	b.Manifest = m
-	for _, f := range []struct {
+	files := []struct {
 		name string
 		dst  *[]byte
-	}{{FileHeader, &b.Header}, {FileNextHeader, &b.NextHeader}, {FileQMDB, &b.QMDB}, {FileAnchor, &b.Anchor}, {FileBlock, &b.Block}} {
+	}{{FileHeader, &b.Header}, {FileNextHeader, &b.NextHeader}, {FileQMDB, &b.QMDB}, {FileAnchor, &b.Anchor}, {FileBlock, &b.Block}, {FileNextBlock, &b.NextBlock}, {FileCodes, &b.Codes}}
+	if m.Format == ManifestFormat2 {
+		if err := checkManifest2(raw, m); err != nil {
+			return nil, fmt.Errorf("bundle manifest: %w", err)
+		}
+	} else {
+		// A listed next-block.rlp must be present and match its digest, and on
+		// profile 1 one that is present must be listed (no silent fallback).
+		// codes.bin is no part of this layout.
+		files = files[:len(files)-1]
+		if _, listed := m.Files[FileNextBlock]; !listed {
+			files = files[:len(files)-1]
+			if profile1 {
+				if _, err := os.Lstat(filepath.Join(dir, FileNextBlock)); err == nil {
+					return nil, fmt.Errorf("bundle manifest: %s is in the bundle and not listed", FileNextBlock)
+				} else if !errors.Is(err, os.ErrNotExist) {
+					return nil, fmt.Errorf("bundle file: %w", err)
+				}
+			}
+		}
+		if b.Ignored, err = ignoredParts(dir, m); err != nil {
+			return nil, err
+		}
+	}
+	b.Manifest = m
+	for _, f := range files {
 		data, err := os.ReadFile(filepath.Join(dir, f.name))
 		if err != nil {
-			return nil, fmt.Errorf("bundle file: %w", err)
+			return nil, fmt.Errorf("bundle file: the manifest lists %s: %w", f.name, err)
 		}
 		if err := checkDigest(m, f.name, data); err != nil {
 			return nil, err
 		}
 		*f.dst = data
 	}
-	// Optional: a listed next-block.rlp must be present and match its digest,
-	// and on profile 1 one that is present must be listed (no silent fallback).
-	if _, listed := m.Files[FileNextBlock]; listed {
-		data, err := os.ReadFile(filepath.Join(dir, FileNextBlock))
-		if err != nil {
-			return nil, fmt.Errorf("bundle file: the manifest lists %s: %w", FileNextBlock, err)
-		}
-		if err := checkDigest(m, FileNextBlock, data); err != nil {
-			return nil, err
-		}
-		b.NextBlock = data
-	} else if profile1 {
-		if _, err := os.Lstat(filepath.Join(dir, FileNextBlock)); err == nil {
-			return nil, fmt.Errorf("bundle manifest: %s is in the bundle and not listed", FileNextBlock)
-		} else if !errors.Is(err, os.ErrNotExist) {
+	return b, nil
+}
+
+// ignoredParts names the parts of ManifestFormat2 that lie in a bundle with an
+// older name. They are neither used nor checked.
+func ignoredParts(dir string, m *Manifest) ([]string, error) {
+	var parts []string
+	_, listed := m.Files[FileCodes]
+	if !listed {
+		switch _, err := os.Lstat(filepath.Join(dir, FileCodes)); {
+		case err == nil:
+			listed = true
+		case !errors.Is(err, os.ErrNotExist):
 			return nil, fmt.Errorf("bundle file: %w", err)
 		}
 	}
-	return b, nil
+	if listed {
+		parts = append(parts, FileCodes)
+	}
+	if m.has("next_state_root") {
+		parts = append(parts, "next_state_root")
+	}
+	return parts, nil
 }
 
 func checkManifestFormat(format string, profile1 bool) error {
 	switch {
-	case format == ManifestFormat:
+	case format == ManifestFormat1, format == ManifestFormat2:
 		return nil
 	case format == LegacyManifestFormat && !profile1:
 		return nil
 	case format == LegacyManifestFormat:
-		return fmt.Errorf("bundle manifest: format %q is the pre-CP1 name, a profile-1 import reads only %q (re-export the bundle)", format, ManifestFormat)
+		return fmt.Errorf("bundle manifest: format %q is the pre-CP1 name, a profile-1 import reads only %q and %q (re-export the bundle)", format, ManifestFormat1, ManifestFormat2)
 	}
-	return fmt.Errorf("bundle manifest: format %q, this importer reads %q", format, ManifestFormat)
+	return fmt.Errorf("bundle manifest: format %q, this importer reads %q and %q", format, ManifestFormat1, ManifestFormat2)
 }
 
 func checkDigest(m *Manifest, name string, data []byte) error {

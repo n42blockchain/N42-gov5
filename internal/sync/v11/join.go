@@ -945,7 +945,7 @@ func emptyDir(dir string) error {
 func writeBundle(opts JoinOptions, chainID uint64, anchor *snapshotjoin.Anchor, pivotHdr, postHdr *block.Header, blk *block.Block,
 	qmdbBin []byte, rows []*plainRow, codes map[types.Hash][]byte, root types.Hash) (*snapshotjoin.Manifest, error) {
 	m := &snapshotjoin.Manifest{
-		Format: snapshotjoin.ManifestFormat, ChainID: chainID, GenesisHash: opts.Genesis.Hex(),
+		Format: snapshotjoin.ManifestFormat1, ChainID: chainID, GenesisHash: opts.Genesis.Hex(),
 		PivotNumber: pivotHdr.Number.Uint64(), PivotHash: pivotHdr.Hash().Hex(), PostStateRoot: root.Hex(), DeferredDepth: 1,
 		RootLabel:    "post_state_root is the state after executing pivot_number; it equals header(pivot_number+1).Root (deferred depth 1)",
 		AnchorQCView: uint64(anchor.QC.View), AnchorNumber: anchor.Headers[0].Number.Uint64(), AnchorHash: anchor.Headers[0].Hash().Hex(),

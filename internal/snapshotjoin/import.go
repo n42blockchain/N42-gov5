@@ -54,6 +54,24 @@ type Result struct {
 	// is stored (header and body, not canonical, not executed); the node
 	// executes it at start (InsertStoredNextBlock).
 	NextBlockStored bool
+	// Format is the name of the bundle's layout. Ignored names the parts the
+	// layout does not know, NotChecked those it knows and Import only read.
+	Format     string
+	Ignored    []string
+	NotChecked []string
+}
+
+// Remarks are the lines the operator is shown of an import: what was not
+// checked, and when the stored tree was.
+func (r *Result) Remarks() []string {
+	var lines []string
+	if len(r.Ignored) > 0 {
+		lines = append(lines, fmt.Sprintf("bundle format %s: ignored and NOT checked: %s", r.Format, strings.Join(r.Ignored, ", ")))
+	}
+	if len(r.NotChecked) > 0 {
+		lines = append(lines, fmt.Sprintf("bundle format %s: NOT checked: %s (block %d was not executed)", r.Format, strings.Join(r.NotChecked, ", "), r.Pivot+1))
+	}
+	return append(lines, "the stored tree was loaded again before the end of the import: its root and append position are the bundle's")
 }
 
 // stateTables are replaced wholesale by an import: the plain state, the
@@ -81,7 +99,10 @@ var stateTables = []string{
 //     with the same bytes, rows ascend by address, no slot is listed twice,
 //     and every live leaf, an empty account's included, is a row;
 //   - what the manifest says of the root, the anchor, the tree and the row
-//     counts is what the files hold, and qmdb_next_slot is there.
+//     counts is what the files hold, and qmdb_next_slot is there;
+//   - under ManifestFormat2 also: the QC names P+1 itself, both blocks carry
+//     nothing a root does not bind, codes.bin holds the codes of the live
+//     accounts and no other, and state.jsonl has the strict form (strictRow).
 //
 // It then writes the plain state and code from the JSONL, the QMDB forest,
 // headers max(P-255,1)..P as canonical, block P as the head (head, header,
@@ -111,6 +132,7 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		return nil, fmt.Errorf("the chain commits with %q, the bundle carries a QMDB forest", cfg.StateScheme)
 	}
 	m := b.Manifest
+	format2 := m.Format == ManifestFormat2
 	if m.ChainID != id.ChainID || !strings.EqualFold(m.GenesisHash, genesisHash.Hex()) {
 		return nil, fmt.Errorf("wrong chain: the bundle is for chain %d genesis %s, this datadir is chain %d genesis %s", m.ChainID, m.GenesisHash, id.ChainID, genesisHash.Hex())
 	}
@@ -148,6 +170,9 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if !cfg.IsDeferredExecution(nextHdr.Time) {
 		return nil, fmt.Errorf("block %d is not under deferred execution; the k = 1 label does not apply", pivot+1)
 	}
+	if a := anchor.Headers[0].Number.Uint64(); format2 && a != pivot+1 {
+		return nil, fmt.Errorf("%s names block %d, %s wants block %d", FileAnchor, a, ManifestFormat2, pivot+1)
+	}
 	root := nextHdr.Root
 	for _, h := range anchor.Headers {
 		if h.Difficulty != nil && !h.Difficulty.IsZero() {
@@ -173,6 +198,12 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	if body, ok := blk.Body().(*block.Body); ok && pivotHdr.WithdrawalsHash != nil {
 		if got := hash.DeriveSha(block.Rewards(body.Rewards)); got != *pivotHdr.WithdrawalsHash {
 			return nil, fmt.Errorf("%s: rewards root %x, header withdrawalsRoot %x", FileBlock, got, *pivotHdr.WithdrawalsHash)
+		}
+	}
+
+	if format2 {
+		if err := checkBlock(cfg, blk, pivotHdr, FileBlock, FileHeader); err != nil {
+			return nil, err
 		}
 	}
 
@@ -207,6 +238,12 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 		return nil, err
 	}
 
+	if format2 {
+		if err := checkCodes(b.Codes, tree); err != nil {
+			return nil, err
+		}
+	}
+
 	// Replace the genesis state.
 	for _, table := range stateTables {
 		if err := tx.ClearBucket(table); err != nil {
@@ -215,12 +252,21 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 
 	// The JSONL: checked row by row against the forest and written.
-	accounts, slots, err := importState(tx, tree, root, dir, m)
+	rows, err := importState(tx, tree, root, dir, m)
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(m.compare("accounts", m.Accounts, accounts), m.compare("storage_slots", m.StorageSlots, slots)); err != nil {
+	if err := errors.Join(m.compare("accounts", m.Accounts, rows.accounts), m.compare("storage_slots", m.StorageSlots, rows.slots)); err != nil {
 		return nil, err
+	}
+	if format2 {
+		if err := errors.Join(
+			m.compare("empty_accounts", m.EmptyAccounts, rows.empty),
+			m.compare("empty_accounts_with_storage", m.EmptyWithStorage, rows.emptyWithStorage),
+			m.compare("retained_empty", m.RetainedEmpty, rows.retainedEmpty),
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	// The forest, persisted as the node reloads it.
@@ -307,12 +353,15 @@ func Import(tx kv.RwTx, cfg *params.ChainConfig, genesisHash types.Hash, dir str
 	}
 	res := &Result{
 		FloorQ: q,
-		Pivot:  pivot, PivotHash: pivotHash, Root: root, Accounts: accounts, Slots: slots,
+		Pivot:  pivot, PivotHash: pivotHash, Root: root, Accounts: rows.accounts, Slots: rows.slots,
 		LiveLeaves: uint64(tree.LiveCount()), AnchorView: anchor.QC.View, AnchorNumber: anchor.Headers[0].Number.Uint64(), Headers: written,
-		NextBlockStored: nextBlk != nil,
+		NextBlockStored: nextBlk != nil, Format: m.Format, Ignored: b.Ignored,
+	}
+	if format2 {
+		res.NotChecked = []string{"next_state_root"}
 	}
 	logger.Info("snapshot bundle verified and installed", "pivot", pivot, "hash", pivotHash, "postStateRoot", root,
-		"accounts", accounts, "storageSlots", slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
+		"format", m.Format, "accounts", rows.accounts, "storageSlots", rows.slots, "liveLeaves", res.LiveLeaves, "anchorView", res.AnchorView,
 		"anchorBlock", res.AnchorNumber, "floorQ", q, "minVoteFloor", uint64(hotstuff.CP1MinFloor(q, hotstuff.EnterRuleForChain(cfg))), "headers", written, "nextBlockStored", res.NextBlockStored, "elapsed", time.Since(started).Round(time.Millisecond))
 	return res, nil
 }
@@ -409,13 +458,17 @@ type jsonRow struct {
 // as a matched leaf and pay for a missing row in the coverage rule.
 type rowStorage map[types.Hash]types.Hash
 
-func (s *rowStorage) UnmarshalJSON(data []byte) error {
+func (s *rowStorage) UnmarshalJSON(data []byte) error { return s.read(data, false) }
+
+// read reads a "storage" object. strict wants every value in the form of a key,
+// and none of zero: a zero slot is no leaf.
+func (s *rowStorage) read(data []byte, strict bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	open, err := dec.Token()
 	if err != nil {
 		return err
 	}
-	if open == nil {
+	if open == nil && !strict {
 		return nil // null: no storage
 	}
 	if open != json.Delim('{') {
@@ -442,9 +495,16 @@ func (s *rowStorage) UnmarshalJSON(data []byte) error {
 		if !ok {
 			return fmt.Errorf("storage value of slot %s is not a string", slot.Hex())
 		}
-		value, err := parseHash32(text)
+		parse := parseHash32
+		if strict {
+			parse = parseSlotKey
+		}
+		value, err := parse(text)
 		if err != nil {
 			return fmt.Errorf("storage value %q: %w", text, err)
+		}
+		if strict && value == (types.Hash{}) {
+			return fmt.Errorf("storage slot %s has the value zero", slot.Hex())
 		}
 		if _, dup := (*s)[slot]; dup {
 			return fmt.Errorf("storage slot %s is listed twice", slot.Hex())
@@ -452,6 +512,103 @@ func (s *rowStorage) UnmarshalJSON(data []byte) error {
 		(*s)[slot] = value
 	}
 	return nil
+}
+
+// strictRow reads an account line of ManifestFormat2: only the keys of jsonRow,
+// none twice, "address" there, and every value a string in the exporters' form
+// ("storage" an object). A missing balance or nonce is 0.
+func strictRow(line []byte) (*jsonRow, error) {
+	row := new(jsonRow)
+	hasAddress := false
+	err := objectFields(line, func(name string, value json.RawMessage) error {
+		if name == "storage" {
+			return row.Storage.read(value, true)
+		}
+		var text *string
+		if err := json.Unmarshal(value, &text); err != nil || text == nil {
+			return fmt.Errorf("%s is not a string", name)
+		}
+		switch name {
+		case "address":
+			raw, err := hexutil.Decode(*text)
+			if err != nil || len(raw) != types.AddressLength || (*text)[1] != 'x' {
+				return fmt.Errorf("address %q is not 0x and 40 hex digits", *text)
+			}
+			row.Address, hasAddress = types.BytesToAddress(raw), true
+		case "balance", "nonce":
+			if len(*text) < 3 || (*text)[:2] != "0x" {
+				return fmt.Errorf("%s %q is not a hex quantity", name, *text)
+			}
+			if name == "nonce" {
+				row.Nonce = value
+			} else {
+				row.Balance = value
+			}
+		case "code":
+			raw, err := hexutil.Decode(*text)
+			if err != nil || (*text)[1] != 'x' {
+				return errors.New("code is not 0x and hex digits, two a byte")
+			}
+			row.Code = raw
+		default:
+			return fmt.Errorf("unknown key %q", name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !hasAddress {
+		return nil, errors.New("no address")
+	}
+	return row, nil
+}
+
+// strictRoot reads the first line of ManifestFormat2: {"root": R} and no other
+// key.
+func strictRoot(line []byte) (types.Hash, error) {
+	var root *types.Hash
+	err := objectFields(line, func(name string, value json.RawMessage) error {
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil || name != "root" {
+			return fmt.Errorf("unexpected key or value %q", name)
+		}
+		h, err := parseSlotKey(text)
+		root = &h
+		return err
+	})
+	if err == nil && root == nil {
+		err = errors.New("no root")
+	}
+	if err != nil {
+		return types.Hash{}, err
+	}
+	return *root, nil
+}
+
+// strictLines is bufio.ScanLines that wants a newline at the end of the last
+// line and keeps every other byte.
+func strictLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return 0, nil, errors.New("the last line has no newline")
+	}
+	return 0, nil, nil
+}
+
+// maxStateLine is the longest line of state.jsonl, without its newline: an
+// account with all its storage is one line. No exporter writes a longer one.
+const maxStateLine = 64 << 20
+
+// stateRows are the counts of the account lines of state.jsonl.
+type stateRows struct {
+	accounts, slots uint64
+	// empty are the rows of accounts without nonce, balance and code,
+	// emptyWithStorage those of them with a slot; retainedEmpty are the live
+	// leaves of such accounts that have no row.
+	empty, emptyWithStorage, retainedEmpty uint64
 }
 
 // parseSlotKey reads a storage key: 0x and exactly 64 hex digits, the form
@@ -466,59 +623,78 @@ func parseSlotKey(s string) (types.Hash, error) {
 // importState streams the JSONL: every row authenticated by tree and written
 // as plain state, then the coverage rule. It checks the file against the
 // manifest digest at the end.
-func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Manifest) (uint64, uint64, error) {
+func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Manifest) (rows stateRows, err error) {
 	f, err := os.Open(filepath.Join(dir, FileState))
 	if err != nil {
-		return 0, 0, fmt.Errorf("bundle file: %w", err)
+		return rows, fmt.Errorf("bundle file: %w", err)
 	}
 	defer f.Close()
 	digest := newSHA256Reader(f)
 	scanner := bufio.NewScanner(digest)
-	scanner.Buffer(make([]byte, 1<<20), 64<<20)
+	scanner.Buffer(make([]byte, 1<<20), maxStateLine+1)
+	strict := m.Format == ManifestFormat2
+	if strict {
+		scanner.Split(strictLines)
+	}
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
-			return 0, 0, fmt.Errorf("%s: %w", FileState, err)
+			return rows, fmt.Errorf("%s: %w", FileState, err)
 		}
-		return 0, 0, fmt.Errorf("%s is empty", FileState)
+		return rows, fmt.Errorf("%s is empty", FileState)
 	}
 	var first struct {
 		Root *types.Hash `json:"root"`
 	}
-	if err := json.Unmarshal(scanner.Bytes(), &first); err != nil || first.Root == nil {
-		return 0, 0, fmt.Errorf("%s: the first line must be {\"root\": ...}", FileState)
+	if strict {
+		r, err := strictRoot(scanner.Bytes())
+		if err != nil {
+			return rows, fmt.Errorf("%s: the first line must be {\"root\": ...}: %w", FileState, err)
+		}
+		first.Root = &r
+	} else if err := json.Unmarshal(scanner.Bytes(), &first); err != nil || first.Root == nil {
+		return rows, fmt.Errorf("%s: the first line must be {\"root\": ...}", FileState)
 	}
 	if *first.Root != root {
-		return 0, 0, fmt.Errorf("%s root line %x is not header(P+1).Root %x", FileState, *first.Root, root)
+		return rows, fmt.Errorf("%s root line %x is not header(P+1).Root %x", FileState, *first.Root, root)
 	}
 	var (
-		accounts, slots, matched, emptyRows uint64
-		last                                *types.Address
-		line                                = 1
+		matched uint64
+		last    *types.Address
+		line    = 1
 	)
 	for scanner.Scan() {
 		line++
 		raw := bytes.TrimSpace(scanner.Bytes())
 		if len(raw) == 0 {
+			if strict {
+				return rows, fmt.Errorf("%s line %d is empty", FileState, line)
+			}
 			continue
 		}
-		var row jsonRow
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&row); err != nil {
-			return 0, 0, fmt.Errorf("%s line %d: %w", FileState, line, err)
+		row := new(jsonRow)
+		if strict {
+			if row, err = strictRow(raw); err != nil {
+				return rows, fmt.Errorf("%s line %d: %w", FileState, line, err)
+			}
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(row); err != nil {
+				return rows, fmt.Errorf("%s line %d: %w", FileState, line, err)
+			}
 		}
 		if last != nil && bytes.Compare(last[:], row.Address[:]) >= 0 {
-			return 0, 0, fmt.Errorf("%s line %d: address %s is not above %s (rows must ascend strictly)", FileState, line, row.Address, *last)
+			return rows, fmt.Errorf("%s line %d: address %s is not above %s (rows must ascend strictly)", FileState, line, row.Address, *last)
 		}
 		addr := row.Address
 		last = &addr
 		balance, err := parseQuantity(row.Balance)
 		if err != nil {
-			return 0, 0, fmt.Errorf("%s line %d: balance: %w", FileState, line, err)
+			return rows, fmt.Errorf("%s line %d: balance: %w", FileState, line, err)
 		}
 		nonce, err := parseQuantity(row.Nonce)
 		if err != nil || !nonce.IsUint64() {
-			return 0, 0, fmt.Errorf("%s line %d: nonce: %v", FileState, line, err)
+			return rows, fmt.Errorf("%s line %d: nonce: %v", FileState, line, err)
 		}
 		acct := account.NewAccount()
 		acct.Nonce = nonce.Uint64()
@@ -528,18 +704,21 @@ func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Ma
 		}
 		leaf := commitment.EncodeAccountValue(&acct)
 		if err := VerifyExportValue(tree, qmdb.Hash(commitment.AccountKeyHash(addr)), leaf); err != nil {
-			return 0, 0, fmt.Errorf("%s line %d: account %s is not authenticated by the QMDB root: it is not a live leaf with these bytes", FileState, line, addr)
+			return rows, fmt.Errorf("%s line %d: account %s is not authenticated by the QMDB root: it is not a live leaf with these bytes", FileState, line, addr)
 		}
 		matched++
 		if bytes.Equal(leaf, emptyAccountLeaf) {
-			emptyRows++
+			rows.empty++
+			if len(row.Storage) > 0 {
+				rows.emptyWithStorage++
+			}
 		}
 		if err := tx.Put(modules.Account, addr[:], leaf); err != nil {
-			return 0, 0, err
+			return rows, err
 		}
 		if len(row.Code) > 0 {
 			if err := tx.Put(modules.Code, acct.CodeHash[:], row.Code); err != nil {
-				return 0, 0, err
+				return rows, err
 			}
 		}
 		for slot, value := range row.Storage {
@@ -547,47 +726,48 @@ func importState(tx kv.RwTx, tree *qmdb.Tree, root types.Hash, dir string, m *Ma
 			if value == (types.Hash{}) {
 				// A zero slot is no leaf (D5); reth's dump may still list it.
 				if _, ok, err := tree.GetChecked(key); err != nil || ok {
-					return 0, 0, fmt.Errorf("%s line %d: storage %s %s is zero in the dump but live in the QMDB tree", FileState, line, addr, slot)
+					return rows, fmt.Errorf("%s line %d: storage %s %s is zero in the dump but live in the QMDB tree", FileState, line, addr, slot)
 				}
 				continue
 			}
 			if err := VerifyExportValue(tree, key, value[:]); err != nil {
-				return 0, 0, fmt.Errorf("%s line %d: storage %s %s is not authenticated by the QMDB root", FileState, line, addr, slot)
+				return rows, fmt.Errorf("%s line %d: storage %s %s is not authenticated by the QMDB root", FileState, line, addr, slot)
 			}
 			matched++
-			slots++
+			rows.slots++
 			trimmed := new(uint256.Int).SetBytes(value[:]).Bytes()
 			if err := tx.Put(modules.Storage, modules.PlainGenerateCompositeStorageKey(addr.Bytes(), slot.Bytes()), trimmed); err != nil {
-				return 0, 0, err
+				return rows, err
 			}
 		}
-		accounts++
+		rows.accounts++
 	}
 	if err := scanner.Err(); err != nil {
-		return 0, 0, fmt.Errorf("%s: %w", FileState, err)
+		return rows, fmt.Errorf("%s: %w", FileState, err)
 	}
 	if want, ok := m.Files[FileState]; !ok || digest.hex() != want {
-		return 0, 0, fmt.Errorf("bundle file %s: sha256 %s, manifest %s (damaged copy)", FileState, digest.hex(), want)
+		return rows, fmt.Errorf("bundle file %s: sha256 %s, manifest %s (damaged copy)", FileState, digest.hex(), want)
 	}
-	var retainedEmpty uint64
+	var emptyLeaves uint64
 	if err := tree.WalkLive(func(_ uint64, _ qmdb.Hash, value []byte) error {
 		if bytes.Equal(value, emptyAccountLeaf) {
-			retainedEmpty++
+			emptyLeaves++
 		}
 		return nil
 	}); err != nil {
-		return 0, 0, fmt.Errorf("count the empty-account leaves: %w", err)
+		return rows, fmt.Errorf("count the empty-account leaves: %w", err)
 	}
-	if err := checkCoverage(uint64(tree.LiveCount()), retainedEmpty, matched, emptyRows); err != nil {
-		return 0, 0, fmt.Errorf("%s does not cover the QMDB tree: %w", FileState, err)
+	if err := checkCoverage(uint64(tree.LiveCount()), emptyLeaves, matched, rows.empty); err != nil {
+		return rows, fmt.Errorf("%s does not cover the QMDB tree: %w", FileState, err)
 	}
 	// The root cannot show whether the source had a row for an empty leaf,
 	// and a missing row changes execution when the account is touched. No
 	// profile-1 block leaves such a leaf without a row (n42-rs refuses too).
-	if retainedEmpty != emptyRows {
-		return 0, 0, fmt.Errorf("%d of %d empty-account leaves have no row in %s: the bundle must not be used, export it again from a checked source", retainedEmpty-emptyRows, retainedEmpty, FileState)
+	rows.retainedEmpty = emptyLeaves - rows.empty
+	if rows.retainedEmpty != 0 {
+		return rows, fmt.Errorf("%d of %d empty-account leaves have no row in %s: the bundle must not be used, export it again from a checked source", rows.retainedEmpty, emptyLeaves, FileState)
 	}
-	return accounts, slots, nil
+	return rows, nil
 }
 
 // parseQuantity reads a JSON quantity: a "0x" hex string, a decimal string
