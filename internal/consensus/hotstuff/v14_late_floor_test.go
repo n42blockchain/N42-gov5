@@ -72,6 +72,7 @@ type roundVotes struct {
 func (n *lostNet) votesAt(i int, name string, view ViewNumber, leader int) roundVotes {
 	n.t.Helper()
 	e, ch, h := n.engines[i], n.outs[i], n.blocks[name]
+	n.setup.signsLast(i)
 	drainOutputs(ch)
 	_ = p1Deliver(e, MsgProposal, p1Proposal(n.setup, p1TestIdentity, view, h, n.qc8, leader)) // may be refused
 	e.noteProfile1HeaderView(h, view)

@@ -245,6 +245,7 @@ func TestRuling57TwoTCsAdopted(t *testing.T) {
 	v, f, nonce := loadV14R57(t)
 	for _, order := range [][2]int{{0, 1}, {1, 0}} {
 		e := f.v14T8Engine(t, 1, 9, GenesisQC(), nil)
+		signedUpTo(e, 40)
 		for _, i := range order {
 			tc, err := decodeCanonicalTC(v14Hex(t, "held cert", v.Responder[1].Held[i].Cert))
 			if err != nil {

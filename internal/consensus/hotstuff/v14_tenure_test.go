@@ -261,6 +261,10 @@ func (f *v14Fixture) v14T8Engine(t *testing.T, idx int, current ViewNumber, lock
 	e.mu.Unlock()
 	e.SetRotateOnTimeout(true, 0)
 	e.RestoreState(current, lock, GenesisQC(), 0)
+	signedUpTo(e, lock.View)
+	if tc != nil {
+		signedUpTo(e, max(tc.View, tc.HighQC.View))
+	}
 	e.RestoreEntryCertificates(tc, nil)
 	if got := e.EnterRule(); got != v14T8Rule {
 		t.Fatalf("engine rule %+v, want %+v", got, v14T8Rule)

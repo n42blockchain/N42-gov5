@@ -88,6 +88,7 @@ func (f *feFleet) start(i int, floor *uint64, mode FloorEntryMode) error {
 // over db, with floor and mode applied as node start applies them.
 func feMember(t *testing.T, setup *testSetup, i int, db kv.RwDB, floor *uint64, mode FloorEntryMode) (*ConsensusEngine, chan EngineOutput, *Service) {
 	t.Helper()
+	setup.engines = append(setup.engines, i)
 	em := NewEpochManagerWithLength(setup.vs, feEpoch)
 	em.SetFixedSet()
 	out := make(chan EngineOutput, 1<<14)

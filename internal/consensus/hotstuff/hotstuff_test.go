@@ -19,6 +19,9 @@ type testSetup struct {
 	validators []ValidatorInfo
 	vs         *ValidatorSet
 	f          uint32
+
+	// engines are the members that a test has made an engine of, in this order (p1Quorum).
+	engines []int
 }
 
 func newTestSetup(t *testing.T, n int) *testSetup {
@@ -44,6 +47,7 @@ func newTestSetup(t *testing.T, n int) *testSetup {
 
 func newTestEngine(t *testing.T, setup *testSetup, myIndex int) (*ConsensusEngine, chan EngineOutput) {
 	t.Helper()
+	setup.engines = append(setup.engines, myIndex)
 	outputCh := make(chan EngineOutput, 256)
 	engine := NewConsensusEngine(
 		ValidatorIndex(myIndex),

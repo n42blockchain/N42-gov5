@@ -537,6 +537,7 @@ func (e *ConsensusEngine) productionRefusedBlockLocked(view ViewNumber, blockHas
 	if !e.profile1() {
 		return ""
 	}
+	e.takeOwnCertLocked()
 	switch {
 	case view != 0 && view == e.entryJournalFailedView:
 		return "view_journal_failed"

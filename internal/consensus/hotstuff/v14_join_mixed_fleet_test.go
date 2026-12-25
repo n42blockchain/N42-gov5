@@ -75,6 +75,7 @@ func TestJoinLivenessMixedFleetPinTimeouts(t *testing.T) {
 	lock := p1QC(t, setup.keys, setup.vs, 5, lockHash, H2V4VoteSigningMessage(p1TestIdentity, 5, lockHash), 0, 1, 2, 3, 4)
 
 	joiner, out := newP1Engine(t, setup, 0)
+	signedUpTo(joiner, 5)
 	for _, v := range vec.Vectors {
 		pinBytes, _ := hex.DecodeString(v.Msg)
 		// Same signed bytes: the branch's base(4, view) is the pin's.
@@ -93,6 +94,7 @@ func TestJoinLivenessMixedFleetPinTimeouts(t *testing.T) {
 		// A branch member in the same state sends the very same bytes.
 		member, mout := newP1Engine(t, setup, v.Sender)
 		member.RestoreState(ViewNumber(v.View), lock, GenesisQC(), 0)
+		signedUpTo(member, 5)
 		member.mu.Lock()
 		err = member.sendTimeout(ViewNumber(v.View), "vector")
 		member.mu.Unlock()

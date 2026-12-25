@@ -12,13 +12,13 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-// p1TestTC is a TC for view signed by validators 0, 1, 2 in the H2-v4
-// timeout domain, with the genesis QC as high QC.
+// p1TestTC is a TC for view signed by p1Quorum in the H2-v4 timeout
+// domain, with the genesis QC as high QC.
 func p1TestTC(t *testing.T, setup *testSetup, view ViewNumber) *TimeoutCertificate {
 	t.Helper()
 	tc := NewTimeoutCollector(view, setup.vs.Len())
 	msg := H2V4TimeoutSigningMessage(p1TestIdentity, view)
-	for i := 0; i < setup.vs.QuorumSize(); i++ {
+	for _, i := range p1Quorum(setup) {
 		if err := tc.AddVerifiedTimeout(ValidatorIndex(i), setup.keys[i].Sign(msg), GenesisQC()); err != nil {
 			t.Fatalf("add timeout %d: %v", i, err)
 		}

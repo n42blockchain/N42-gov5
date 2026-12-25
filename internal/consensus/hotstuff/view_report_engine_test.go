@@ -105,9 +105,11 @@ func v14Requester(t *testing.T, setup *testSetup, idx int) (*ConsensusEngine, ch
 func v14Responder(t *testing.T, setup *testSetup, idx int, view ViewNumber, lock QuorumCertificate) *ConsensusEngine {
 	t.Helper()
 	e, _ := newP1Engine(t, setup, idx)
+	setup.engines = setup.engines[:len(setup.engines)-1] // it answers only
 	if view > 0 {
 		e.RestoreState(view, lock, GenesisQC(), 0)
 	}
+	signedUpTo(e, lock.View)
 	return e
 }
 
@@ -243,7 +245,9 @@ func TestViewReportResponderCertificate(t *testing.T) {
 	// A lock this node cannot verify is not reported (falls back to genesis).
 	bad := p1VoteQC(t, setup, id, 20, types.Hash{0x20})
 	bad.BlockHash = types.Hash{0x99}
-	check("unverifiable lock", v14Responder(t, setup, 0, 21, bad), ViewReportKindQCVote, 0, 1)
+	unverifiable := v14Responder(t, setup, 0, 0, GenesisQC())
+	unverifiable.RestoreState(21, bad, GenesisQC(), 0)
+	check("unverifiable lock", unverifiable, ViewReportKindQCVote, 0, 1)
 
 	// Not profile 1: no reports.
 	legacy, _ := newTestEngine(t, setup, 0)
@@ -256,7 +260,7 @@ func TestViewReportResponderCertificate(t *testing.T) {
 func p1TC(t *testing.T, setup *testSetup, view ViewNumber, high QuorumCertificate) TimeoutCertificate {
 	t.Helper()
 	msg := H2V4TimeoutSigningMessage(p1TestIdentity, view)
-	q := p1QC(t, setup.keys, setup.vs, view, types.Hash{}, msg, p1Quorum(setup, 1)...)
+	q := p1QC(t, setup.keys, setup.vs, view, types.Hash{}, msg, p1Quorum(setup)...)
 	return TimeoutCertificate{View: view, AggregateSignature: q.AggregateSignature, Signers: q.Signers, HighQC: high}
 }
 

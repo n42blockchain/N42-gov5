@@ -69,7 +69,7 @@ func leaderLockRow(t *testing.T, mode string, off int) {
 
 	w := ViewNumber(int64(v) + int64(off))
 	qcBlock := types.Hash{0x7A, byte(w)}
-	hqc := p1QC(t, setup.keys, setup.vs, w, qcBlock, voteMsg(w, qcBlock), 0, 1, 2)
+	hqc := p1QC(t, setup.keys, setup.vs, w, qcBlock, voteMsg(w, qcBlock), p1Quorum(setup)...)
 	sender := (leader + 1) % 4
 	tm := &TimeoutMessage{View: v + 1, HighQC: hqc, Sender: ValidatorIndex(sender),
 		Signature: setup.keys[sender].Sign(e.timeoutSigningMessage(v + 1)).Marshal()}

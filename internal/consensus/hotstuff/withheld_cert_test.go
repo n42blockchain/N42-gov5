@@ -88,6 +88,7 @@ func (n whNet) highQC(view ViewNumber) QuorumCertificate {
 
 func (n whNet) startMember0(v *whVector) *ConsensusEngine {
 	n.t.Helper()
+	n.setup.signsLast(0)
 	r, highest := v.Record, n.qc(v.Record.Highest)
 	st := &ConsensusState{View: r.View, LockedQC: GenesisQC(), LastCommittedQC: GenesisQC(), EntryQC: &highest,
 		VoteFloor: r.Floor, VoteFloorPending: r.Abstains}
@@ -140,6 +141,7 @@ func (n whNet) timeouts(i int) (out []*TimeoutMessage, fetched []types.Hash) {
 
 func (n whNet) give(i int, in []whTimeout) {
 	n.t.Helper()
+	n.setup.signsLast(i)
 	for _, x := range in {
 		if err := am38Deliver(n.t, n.engines[i], am38Timeout(n.setup, n.engines[i], x.View, x.Of, n.highQC(x.High))); err != nil {
 			n.t.Fatal(err)
@@ -323,6 +325,7 @@ func TestLateTimeoutAnswerOfAMemberThatJoined(t *testing.T) {
 		e.mu.Unlock()
 		e.SetRotateOnTimeout(true, 0)
 		e.SetVoteJournal(&dbVoteJournal{db: memdb.NewTestDB(t)})
+		signedUpTo(e, lock.View)
 		if err := e.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: lock.View, QC: &lock}); err != nil {
 			t.Fatal(err)
 		}

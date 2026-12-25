@@ -82,6 +82,7 @@ func TestOwnSignatureLines(t *testing.T) {
 			e.mu.Lock()
 			e.roundState.lockedQC = lock
 			e.mu.Unlock()
+			signedUpTo(e, view-1)
 			e.SetVoteJournal(journal(&recordingJournal{}))
 			e.noteProfile1HeaderView(b, view)
 			p1Event(t, e, EventBlockImported, parent, types.Hash{})

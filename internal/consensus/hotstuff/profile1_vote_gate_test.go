@@ -5,6 +5,7 @@ package hotstuff
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -40,23 +41,47 @@ func p1QC(t *testing.T, keys []common.SecretKey, vs *ValidatorSet, view ViewNumb
 	return *qc
 }
 
-// p1Quorum are the first members from on that make a quorum of the set.
-func p1Quorum(setup *testSetup, from int) []int {
-	signers := make([]int, setup.vs.QuorumSize())
-	for i := range signers {
-		signers[i] = from + i
+// p1Quorum are members that make a quorum of the set. Those that the test has an engine of
+// come last, and member 0, which most tests are, before them: a certificate with the own
+// key says that the member signed it.
+func p1Quorum(setup *testSetup) []int {
+	var signers []int
+	for i := range int(setup.vs.Len()) {
+		if m := (i + 1) % int(setup.vs.Len()); !slices.Contains(setup.engines, m) {
+			signers = append(signers, m)
+		}
 	}
+	for _, m := range setup.engines {
+		if !slices.Contains(signers, m) {
+			signers = append(signers, m)
+		}
+	}
+	signers = signers[:setup.vs.QuorumSize()]
+	slices.Sort(signers)
 	return signers
 }
 
-// p1VoteQC is a PrepareQC of the genesis set (validators 0, 1, 2 of 4).
-func p1VoteQC(t *testing.T, setup *testSetup, id H2V4ChainIdentity, view ViewNumber, blockHash types.Hash) QuorumCertificate {
-	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4VoteSigningMessage(id, view, blockHash), p1Quorum(setup, 0)...)
+// signsLast makes member i the last that p1Quorum takes.
+func (s *testSetup) signsLast(i int) {
+	s.engines = append(slices.DeleteFunc(s.engines, func(m int) bool { return m == i }), i)
 }
 
-// p1CommitQC is a CommitQC of the genesis set (validators 0, 1, 2).
+// signedUpTo gives e the record of a member that has signed up to view, and so in the
+// certificates up to there.
+func signedUpTo(e *ConsensusEngine, view ViewNumber) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.roundState.RecordTimeoutView(view)
+}
+
+// p1VoteQC is a PrepareQC of the genesis set (p1Quorum).
+func p1VoteQC(t *testing.T, setup *testSetup, id H2V4ChainIdentity, view ViewNumber, blockHash types.Hash) QuorumCertificate {
+	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4VoteSigningMessage(id, view, blockHash), p1Quorum(setup)...)
+}
+
+// p1CommitQC is a CommitQC of the genesis set (p1Quorum).
 func p1CommitQC(t *testing.T, setup *testSetup, id H2V4ChainIdentity, view ViewNumber, blockHash types.Hash) QuorumCertificate {
-	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4CommitSigningMessage(id, view, blockHash, types.Hash{}), p1Quorum(setup, 0)...)
+	return p1QC(t, setup.keys, setup.vs, view, blockHash, H2V4CommitSigningMessage(id, view, blockHash, types.Hash{}), p1Quorum(setup)...)
 }
 
 // p1Proposal is a proposal signed by proposer in the H2-v4 proposal domain.

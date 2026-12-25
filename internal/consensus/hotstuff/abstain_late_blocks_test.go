@@ -34,6 +34,7 @@ func lateMember(t *testing.T, given bool, top int) *ffMember {
 		for i := 1; i < len(m.setup.keys); i++ { // the member is 0
 			e := v14Responder(t, m.setup, i, 22, p1VoteQC(t, m.setup, csStartIdentity, 21, m.chain[4].Hash()))
 			e.EnableH2V4(csStartIdentity)
+			signedUpTo(e, 21) // it is among the signers of the lock
 			reports.addEngine(fmt.Sprint(i), e)
 		}
 		m.flags = func(s *Service) error {

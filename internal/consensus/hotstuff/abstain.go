@@ -148,6 +148,7 @@ func (e *ConsensusEngine) silentTimeoutLocked(view ViewNumber, cause string) err
 // be undone. If the record cannot be written the member goes on abstaining.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) tryEndAbstentionLocked() {
+	e.takeOwnCertLocked()
 	if !e.silentLocked() || !e.hasFloorLocked() || e.voteJournal == nil || e.restoreHalt != nil || e.forkedOrHaltedLocked() {
 		return
 	}

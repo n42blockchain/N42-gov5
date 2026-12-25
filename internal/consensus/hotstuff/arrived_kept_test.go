@@ -319,6 +319,7 @@ func answersRig(t *testing.T) (r *arrivedRig, held chan struct{}) {
 	hold := func() { r.e.mu.Lock(); held <- struct{}{} }
 	body := vcTCBody(t, *r.timeout(repeatView + 1).Payload.(*TimeoutMessage).HighTC)
 	other := v14Responder(t, r.setup, 2, 0, GenesisQC()) // not the signer of the Timeout
+	signedUpTo(other, arrivedTC)                         // but of the TC
 	if err := other.ProcessEvent(ConsensusEvent{Type: EventMessage, Msg: *r.timeout(repeatView + 1)}); err != nil || other.CurrentView() != arrivedTC+1 {
 		t.Fatalf("view %d err %v", other.CurrentView(), err)
 	}

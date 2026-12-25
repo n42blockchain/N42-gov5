@@ -226,6 +226,7 @@ func v6AtView(t *testing.T, e *ConsensusEngine, ch chan EngineOutput, view ViewN
 	if err != nil {
 		t.Fatal(err)
 	}
+	signedUpTo(e, view-1)
 	drainOutputs(ch)
 }
 
@@ -463,6 +464,9 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 	{
 		e, ch := net.engine(t, id, 0)
 		v6AtView(t, e, ch, 2)
+		e.mu.Lock()
+		e.roundState.RestoreVoteCommitments(2, h2, 0, zero) // its vote is in the QC
+		e.mu.Unlock()
 		err := p1Deliver(e, MsgPrepareQC, pqcMsg)
 		p1Event(t, e, EventBlockChecked, h2, h1)
 		p1Event(t, e, EventBlockImported, h1, zero)
@@ -534,6 +538,7 @@ func TestProfile1ConsensusVectorV6(t *testing.T) {
 		drainOutputs(ch)
 
 		l, lch := net.engine(t, id, int(nvLeader))
+		signedUpTo(l, tcView)
 		// The leader enters the view by the TC before it signs the NewView.
 		if err := l.AdoptViewReport(&VerifiedViewReport{Kind: ViewReportKindTC, CertView: tcView, TC: &tc}); err != nil || l.CurrentView() != nvView {
 			t.Fatalf("view %d, %v", l.CurrentView(), err)

@@ -58,6 +58,7 @@ type opNode struct {
 
 func newOpNode(t *testing.T, separate bool) *opNode {
 	n := &opNode{t: t, setup: newTestSetup(t, 4), db: memdb.NewTestDB(t), left: -1, dir: t.TempDir()}
+	n.setup.engines = []int{1}
 	if separate {
 		n.path = filepath.Join(t.TempDir(), "votes")
 	}

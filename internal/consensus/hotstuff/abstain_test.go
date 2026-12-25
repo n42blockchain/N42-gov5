@@ -49,6 +49,7 @@ func endWithoutCommit(t *testing.T, e *ConsensusEngine) {
 func commitTo(t *testing.T, setup *testSetup, e *ConsensusEngine, view ViewNumber, block, parent types.Hash) {
 	t.Helper()
 	p1Executed(t, e, block, parent)
+	setup.signsLast(int(e.MyIndex()))
 	qc := p1CommitQC(t, setup, p1TestIdentity, view, block)
 	if err := p1Deliver(e, MsgDecide, &Decide{View: view, BlockHash: block, CommitQC: qc}); err != nil {
 		t.Fatal(err)

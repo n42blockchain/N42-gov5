@@ -104,6 +104,7 @@ var lostParents = map[string]string{"P": "", "C": "P", "D": "C", "E": "D"}
 func newLostNet(t *testing.T) *lostNet {
 	n := &lostNet{t: t, setup: newTestSetup(t, 4), engines: make([]*ConsensusEngine, 4), outs: make([]chan EngineOutput, 4), dbs: make([]kv.RwDB, 4),
 		blocks: map[string]types.Hash{"P": {0x50, 8}, "A": {0x41, 16}, "B": {0x42, 16}, "C": {0x43, 32}, "D": {0x44, 33}, "E": {0x45, 41}}}
+	n.setup.signsLast(1) // the member that loses its record
 	n.qc8 = p1VoteQC(t, n.setup, p1TestIdentity, 8, n.blocks["P"])
 	for i := range n.engines {
 		n.fresh(i)
@@ -184,6 +185,7 @@ func (n *lostNet) checkEnd(k, i int, s lostStep) {
 
 func (n *lostNet) receive(i int, kind string, view ViewNumber) {
 	n.t.Helper()
+	n.setup.signsLast(i)
 	rep := &VerifiedViewReport{Kind: ViewReportKindQCVote, CertView: 8, QC: &n.qc8}
 	if name, ok := strings.CutPrefix(kind, "CommitQC "); ok {
 		qc := p1CommitQC(n.t, n.setup, p1TestIdentity, view, n.blocks[name])

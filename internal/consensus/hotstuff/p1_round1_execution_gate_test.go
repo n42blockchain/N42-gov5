@@ -362,6 +362,7 @@ func TestP1Round1RestartAbstainsThenVotesNextView(t *testing.T) {
 	e, out := newP1Engine(t, setup, idx)
 	e.RestoreState(r1xView, justify, QuorumCertificate{}, 0)
 	e.MarkImportedOnRecovery(parent, types.Hash{})
+	signedUpTo(e, r1xJustifyView)
 	drainOutputs(out)
 	if err := p1Deliver(e, MsgProposal, p1Proposal(setup, p1TestIdentity, r1xView, blk, justify, leader)); err != nil {
 		t.Fatal(err)

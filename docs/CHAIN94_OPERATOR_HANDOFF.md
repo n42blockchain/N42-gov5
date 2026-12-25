@@ -207,6 +207,8 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   copied directory" and the view. Look for it at once. A floor given before does not
   count any more: remove the flag. While the member waits, a start with any floor
   is refused.
+  A valid certificate that has this member among its signers counts like the message;
+  the line then says "in a certificate".
 - A start that is refused with "the note of an own message signed elsewhere is not
   readable" means that the consensus database is damaged. Leave the datadir as it
   is, start nothing else with this member's key, and report it.

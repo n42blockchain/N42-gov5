@@ -164,6 +164,7 @@ func (e *ConsensusEngine) verifyQCWithSet(qc *QuorumCertificate, vs *ValidatorSe
 	err := e.certCache.verifyQCCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash), "QC")
 	if err == nil {
 		e.nameByCert(qc)
+		e.noteOwnQC(ownVoteInCertKind, qc, vs)
 	}
 	return err
 }
@@ -175,6 +176,7 @@ func (e *ConsensusEngine) verifyCommitQCWithSet(qc *QuorumCertificate, vs *Valid
 	err := e.certCache.verifyQCCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash), "CommitQC")
 	if err == nil {
 		e.nameByCert(qc)
+		e.noteOwnQC(ownCommitVoteInCertKind, qc, vs)
 	}
 	return err
 }
@@ -187,10 +189,8 @@ func (e *ConsensusEngine) verifyQCAnyDomainWithSet(qc *QuorumCertificate, vs *Va
 	// A commit-domain QC fails the vote-domain check first; look both
 	// domains up in the cache before paying that failed pairing again.
 	if e.profile1CertError(qc.View, len(qc.Signers)) == nil &&
-		(e.certCache.qcCached(qc, vs, e.voteSigningMessage(qc.View, qc.BlockHash)) ||
-			e.certCache.qcCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash))) {
-		e.nameByCert(qc)
-		return nil
+		e.certCache.qcCached(qc, vs, e.commitSigningMessage(qc.View, qc.BlockHash)) {
+		return e.verifyCommitQCWithSet(qc, vs)
 	}
 	if err := e.verifyQCWithSet(qc, vs); err == nil {
 		return nil
@@ -199,10 +199,7 @@ func (e *ConsensusEngine) verifyQCAnyDomainWithSet(qc *QuorumCertificate, vs *Va
 }
 
 func (e *ConsensusEngine) verifyTC(tc *TimeoutCertificate) error {
-	if err := e.profile1CertError(tc.View, len(tc.Signers)); err != nil {
-		return err
-	}
-	return e.certCache.verifyTCCached(tc, e.validatorSet(), e.timeoutSigningMessage(tc.View))
+	return e.verifyTCWithSet(tc, e.validatorSet())
 }
 
 // verifyTCWithSet is verifyTC against an explicit validator set — the merge
@@ -214,7 +211,11 @@ func (e *ConsensusEngine) verifyTCWithSet(tc *TimeoutCertificate, vs *ValidatorS
 	if err := e.profile1CertError(tc.View, len(tc.Signers)); err != nil {
 		return err
 	}
-	return e.certCache.verifyTCCached(tc, vs, e.timeoutSigningMessage(tc.View))
+	err := e.certCache.verifyTCCached(tc, vs, e.timeoutSigningMessage(tc.View))
+	if err == nil {
+		e.noteOwnTC(tc, vs)
+	}
+	return err
 }
 
 // VerifyCommitQCWithResolvedSet verifies a CommitQC against the validator set

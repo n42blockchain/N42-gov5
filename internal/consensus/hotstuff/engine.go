@@ -553,6 +553,7 @@ type ConsensusEngine struct {
 	// lateAnswered is when Timeout(w) was last signed for a view below the own
 	// one, by w (answerLateTimeout). Guarded by e.mu.
 	lateAnswered map[ViewNumber]time.Time
+	ownCerts     ownCerts // own_cert.go
 	// ownSigned is the last line of each kind (logOwnSignature). Guarded by e.mu.
 	ownSigned map[string]ownSignature
 
@@ -896,6 +897,9 @@ func (e *ConsensusEngine) viewEntryDurable(view ViewNumber) bool {
 // safe direction. Returns an error when the record could not be persisted --
 // the caller MUST then not send the Timeout. Caller must hold e.mu.
 func (e *ConsensusEngine) journalTimeout(view ViewNumber) error {
+	if e.silencedByOwnCertLocked() {
+		return errAbstaining
+	}
 	e.roundState.RecordTimeoutView(view)
 	if e.voteJournal == nil || !e.isMember() || e.journalledTimeoutView >= view {
 		return nil
@@ -915,6 +919,9 @@ func (e *ConsensusEngine) journalTimeout(view ViewNumber) error {
 // is not on disk is exactly the failure that lets a restart equivocate.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) error {
+	if e.silencedByOwnCertLocked() {
+		return errAbstaining
+	}
 	// E7a, defense in depth: every caller checks voteRefusedAfterTimeout first.
 	if e.voteRefusedAfterTimeout(view, "prepare") {
 		return errTimedOutView
@@ -957,6 +964,9 @@ func (e *ConsensusEngine) journalPrepareVote(view ViewNumber, hash types.Hash) e
 // journalCommitVote is journalPrepareVote for the Round 2 (Commit) vote.
 // Caller must hold e.mu.
 func (e *ConsensusEngine) journalCommitVote(view ViewNumber, hash types.Hash) error {
+	if e.silencedByOwnCertLocked() {
+		return errAbstaining
+	}
 	if e.voteRefusedAfterTimeout(view, "commit") { // E7a, defense in depth
 		return errTimedOutView
 	}
@@ -1769,6 +1779,7 @@ func (e *ConsensusEngine) RestoreState(view ViewNumber, lockedQC, committedQC Qu
 	// state; RestoreVoteCommitments then only raises them.
 	e.roundState.RestoreVoteCommitments(prevVoted, prevVotedHash, prevCommitVoted, prevCommitVotedHash)
 	e.viewHint.Store(e.roundState.CurrentView())
+	e.ownCerts.restored = max(lockedQC.View, committedQC.View)
 	e.raisePersistedLock(&diskLock) // it came from disk
 	e.raisePersistedCommitted(&diskCommitted)
 	// AM33: c is restored from the snapshot, but the first view timer after a
@@ -2178,6 +2189,7 @@ func (e *ConsensusEngine) ProcessEvent(event ConsensusEvent) error {
 	if e.restoreHalt != nil {
 		return e.restoreHalt
 	}
+	e.takeOwnCertLocked()
 	defer e.tryEndAbstentionLocked() // after the re-check below
 	defer e.recheckRestoreMarksLocked()
 	// Note: an observer/removed node (myIndex==NonMemberIndex) is NOT blocked here.

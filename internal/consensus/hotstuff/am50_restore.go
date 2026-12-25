@@ -542,6 +542,7 @@ func (e *ConsensusEngine) signLocked(msg []byte) (common.Signature, error) {
 		metricRestoreSignRefused.Inc()
 		return nil, e.restoreHalt
 	}
+	e.takeOwnCertLocked()
 	if e.silentLocked() {
 		return nil, errAbstaining
 	}

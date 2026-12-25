@@ -37,6 +37,8 @@ func movedNode(t *testing.T, separate bool, move func(*testing.T, *testSetup, *C
 	rsOutput(t, n.setup, n.db)
 	st := loadState(t, n.db)
 	st.VoteFloorPending = false
+	commit := p1CommitQC(t, n.setup, p1TestIdentity, rsHead, st.LastCommittedQC.BlockHash) // without the own key
+	st.LockedQC, st.LastCommittedQC = commit, commit
 	move(t, n.setup, st)
 	if change != nil {
 		change(st)

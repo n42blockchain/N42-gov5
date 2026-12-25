@@ -296,6 +296,11 @@ func (f *csFleet) qc(commit bool, view ViewNumber, h types.Hash) QuorumCertifica
 	if commit {
 		msg = H2V4CommitSigningMessage(p1TestIdentity, view, h, types.Hash{})
 	}
+	if view < f.view {
+		for _, e := range f.engines[:min(5, len(f.engines))] { // the record of a signer
+			signedUpTo(e, view)
+		}
+	}
 	return p1QC(f.t, f.setup.keys, f.setup.vs, view, h, msg, 0, 1, 2, 3, 4)
 }
 

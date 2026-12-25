@@ -63,7 +63,7 @@ func qcEntryNode(t *testing.T, setup *testSetup) (*Service, *ConsensusEngine, ch
 // beyond the future window carrying a verified QC(qcView) on block.
 func qcJump(t *testing.T, setup *testSetup, e *ConsensusEngine, qcView ViewNumber, block types.Hash) QuorumCertificate {
 	t.Helper()
-	qc := p1QC(t, setup.keys, setup.vs, qcView, block, H2V4VoteSigningMessage(p1TestIdentity, qcView, block), 0, 1, 2)
+	qc := p1QC(t, setup.keys, setup.vs, qcView, block, H2V4VoteSigningMessage(p1TestIdentity, qcView, block), p1Quorum(setup)...)
 	if err := p1Deliver(e, MsgPrepareQC, &PrepareQCMsg{View: qcView, BlockHash: block, QC: qc}); err != nil {
 		t.Fatal(err)
 	}

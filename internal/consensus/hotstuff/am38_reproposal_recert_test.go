@@ -223,6 +223,7 @@ func am38RecertVoter(t *testing.T, setup *testSetup, idx int, view ViewNumber, t
 	v, out := newP1Engine(t, setup, idx)
 	v.leaderTenure = tenure
 	v.mu.Lock()
+	v.roundState.RecordTimeoutView(view - 1) // it is among the signers of the QC
 	err := v.advanceToView(view)
 	v.mu.Unlock()
 	if err != nil {

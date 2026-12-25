@@ -532,6 +532,12 @@ func (e *ConsensusEngine) takeFiledNote(note *ownHeard) error {
 		if err != nil {
 			return err
 		}
+		if o.inCert() {
+			if err := e.verifyOwnCertNote(o, msg); err != nil {
+				return err
+			}
+			continue
+		}
 		m, ok := ownSignedOf(msg)
 		if from, named := messageSenderIndex(msg); !ok || !named || from != e.myIndex || m.kind != o.Kind || m.view != o.View || m.block != o.Block {
 			return errors.New("it is not of the message beside it, or that is not this member's")

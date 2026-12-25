@@ -95,6 +95,7 @@ func runJoinCase(t *testing.T, setup *testSetup, c joinCase, p1 bool) joinRun {
 		start = e.CurrentView()
 	}
 	e.RestoreState(start, joinQC(t, setup, p1, c.lock), GenesisQC(), 0)
+	signedUpTo(e, max(c.lock, c.highQC))
 	high := joinQC(t, setup, p1, c.highQC)
 	var run joinRun
 	for i, d := range c.dels {

@@ -22,7 +22,7 @@ func whMember(t *testing.T, setup *testSetup, timeout ViewNumber) (*ConsensusEng
 	e.RestoreState(30, GenesisQC(), GenesisQC(), 0)
 	e.RestoreHighestTimeoutView(timeout)
 	block := types.Hash{0x29}
-	qc := p1QC(t, setup.keys, setup.vs, 29, block, H2V4VoteSigningMessage(p1TestIdentity, 29, block), 0, 1, 2, 3, 4)
+	qc := p1QC(t, setup.keys, setup.vs, 29, block, H2V4VoteSigningMessage(p1TestIdentity, 29, block), p1Quorum(setup)...)
 	e.RestoreEntryQC(&qc)
 	e.WithholdRestoredCertificates(nothingHeld)
 	e.SetVoteJournal(&dbVoteJournal{db: memdb.NewTestDB(t)})

@@ -43,6 +43,7 @@ func tcvNode(t *testing.T, setup *testSetup, p1 bool) (*Service, *ConsensusEngin
 		}
 	}
 	e7aAdvance(t, e, tcvAtView)
+	signedUpTo(e, tcvTCView)
 	drainOutputs(out)
 	e.mu.Lock()
 	defer e.mu.Unlock()

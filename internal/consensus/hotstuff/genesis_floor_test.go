@@ -38,6 +38,7 @@ func TestGenesisEndsNoAbstention(t *testing.T) {
 func genesisEndsNoAbstention(t *testing.T, abstains, restarts, again bool, floor uint64) {
 	const self, view = 3, ViewNumber(11) // it leads the view, and member 0 the next
 	setup, genesis := newTestSetup(t, 4), p1TestIdentity.GenesisHash
+	setup.engines = []int{self}
 	base, _ := newTestServiceWithDB(t, setup)
 	if err := base.db.Update(context.Background(), func(tx kv.RwTx) error {
 		rawdb.WriteHeaderNumber(tx, genesis, 0)
