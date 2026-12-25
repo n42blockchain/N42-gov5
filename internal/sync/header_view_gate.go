@@ -46,6 +46,15 @@ var refusedHeaderViews = promauto.NewCounter(prometheus.CounterOpts{
 	Help: "Blocks not stored because their header view is too high for the way they came in (rule 5e).",
 })
 
+// refusedHeader is the chain's refusal of a block by its header alone (its void views);
+// the chain counts and logs it. It is no fault of the peer.
+func refusedHeader(chain any, h block.IHeader) error {
+	if c, ok := chain.(interface{ RefusesHeader(block.IHeader) error }); ok {
+		return c.RefusesHeader(h)
+	}
+	return nil
+}
+
 func (s *Service) headerViewGate() HeaderViewGate {
 	if n := s.cfg.blockNamer; n != nil {
 		return n
@@ -90,6 +99,9 @@ func (s *Service) bodyFits(how string, blk block.IBlock) bool {
 // headerViewAtMost reports whether blk's header view is at most limit. A block
 // of number 0 is taken from no peer on profile 1: every node makes its own.
 func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) bool {
+	if refusedHeader(s.cfg.chain, blk.Header()) != nil {
+		return false
+	}
 	if blk.Number64().IsZero() && s.profile1Chain() {
 		return false
 	}
@@ -103,6 +115,9 @@ func (s *Service) headerViewAtMost(how string, blk block.IBlock, limit uint64) b
 // headerViewWithin compares the view of h with limit and returns both, the limit as
 // a number.
 func (s *Service) headerViewWithin(h block.IHeader, limit uint64) (view, most uint64, ok bool) {
+	if refusedHeader(s.cfg.chain, h) != nil {
+		return 0, limit, false
+	}
 	g := s.headerViewGate()
 	if g == nil || limit == anyView {
 		return 0, limit, true

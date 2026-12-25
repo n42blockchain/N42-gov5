@@ -314,6 +314,8 @@ type BlockChain struct {
 	futureGate futureInsertGate
 	// executeGate is asked before each block is executed (SetExecuteGate).
 	executeGate atomic.Pointer[func(header block.IHeader) error]
+	// headerRefusal refuses blocks by their header alone (SetHeaderRefusal).
+	headerRefusal atomic.Pointer[func(header block.IHeader) error]
 	// futureHook (AM42) is told about each block the future queue inserted,
 	// so the sync layer can notify consensus and run the profile-1 check.
 	futureHook         atomic.Pointer[func(block.IBlock)]

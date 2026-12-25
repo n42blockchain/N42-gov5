@@ -12,6 +12,7 @@ import (
 	types "github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/internal/p2p"
+	"github.com/n42blockchain/N42/internal/p2p/peers"
 	"github.com/n42blockchain/N42/internal/sync/syncwire"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/proto/sync_pb"
@@ -34,6 +35,20 @@ func SendBodiesByRangeRequest(ctx context.Context, chain common.IBlockChain, p2p
 // the blocks received before it are kept (the catch-up pipeline). Without it
 // ctx bounds only opening the stream, as before.
 func sendBodiesByRange(ctx context.Context, chain common.IBlockChain, p2pProvider p2p.SenderEncoder, pid peer.ID, req *sync_pb.BodiesByRangeRequest, blockProcessor BlockProcessor, cutOnCancel bool) ([]*types.Block, error) {
+	blocks, err := readBodiesByRange(ctx, p2pProvider, pid, req, blockProcessor, cutOnCancel)
+	for i, b := range blocks {
+		if b != nil && refusedHeader(chain, b.Header()) != nil {
+			// The peer has nothing more for this chain, and its height is no aim.
+			if p, ok := p2pProvider.(interface{ Peers() *peers.Status }); ok && p.Peers() != nil {
+				p.Peers().ForgetHeight(pid)
+			}
+			return blocks[:i], err
+		}
+	}
+	return blocks, err
+}
+
+func readBodiesByRange(ctx context.Context, p2pProvider p2p.SenderEncoder, pid peer.ID, req *sync_pb.BodiesByRangeRequest, blockProcessor BlockProcessor, cutOnCancel bool) ([]*types.Block, error) {
 	if req == nil || req.Step == 0 || req.Step > rangeLimit || req.Count == 0 || req.Count > maxRequestBlocks {
 		return nil, errors.New("invalid range count or step")
 	}

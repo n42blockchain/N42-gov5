@@ -144,3 +144,30 @@ func TestRefusedBlockIsNotExecuted(t *testing.T) {
 		})
 	}
 }
+
+// SetHeaderRefusal holds on every road too, before the block is looked up.
+func TestHeaderRefusal(t *testing.T) {
+	c := buildCupChain(t, 4)
+	node := cupOpen(t, cupScratch(t, "g"), c)
+	defer func() { node.bc.Close(); node.db.Close() }()
+	refused := c.blocks[2].Hash()
+	if err := node.bc.RefusesHeader(c.blocks[2].Header()); err != nil {
+		t.Fatal(err)
+	}
+	node.bc.SetHeaderRefusal(func(h block.IHeader) error {
+		if h.Hash() == refused {
+			return consensus.ErrVoidView
+		}
+		return nil
+	})
+	var blocks []block.IBlock
+	for _, b := range c.blocks {
+		blocks = append(blocks, b)
+	}
+	if _, err := node.bc.InsertChainAuthorized(blocks); !errors.Is(err, consensus.ErrVoidView) {
+		t.Fatalf("the refusal is not returned: %v", err)
+	}
+	if n, _ := node.bc.AppliedHeadForTest(); n != 2 {
+		t.Fatalf("applied %d, want 2", n)
+	}
+}

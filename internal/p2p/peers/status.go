@@ -37,12 +37,13 @@ import (
 	manet "github.com/multiformats/go-multiaddr/net"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/n42blockchain/N42/proto/sync_pb"
+	"github.com/n42blockchain/N42/common/utils"
 	"github.com/n42blockchain/N42/crypto/rand"
 	"github.com/n42blockchain/N42/internal/p2p/enr"
 	"github.com/n42blockchain/N42/internal/p2p/peers/peerdata"
 	"github.com/n42blockchain/N42/internal/p2p/peers/scorers"
 	"github.com/n42blockchain/N42/log"
+	"github.com/n42blockchain/N42/proto/sync_pb"
 )
 
 const (
@@ -237,6 +238,16 @@ func (p *Status) ConnState(pid peer.ID) (peerdata.PeerConnectionState, error) {
 // SetChainState sets the chain state of the given remote peer.
 func (p *Status) SetChainState(pid peer.ID, chainState *sync_pb.Status) {
 	p.scorers.PeerStatusScorer().SetPeerStatus(pid, chainState, nil)
+}
+
+// ForgetHeight makes the height that a peer announced 0 until its next status: its
+// blocks are not of this chain, so the height is no aim.
+func (p *Status) ForgetHeight(pid peer.ID) {
+	st, err := p.ChainState(pid)
+	if err != nil || st == nil {
+		return
+	}
+	p.SetChainState(pid, &sync_pb.Status{GenesisHash: st.GenesisHash, CurrentHeight: utils.ConvertUint256IntToH256(uint256.NewInt(0))})
 }
 
 // ChainState gets the chain state of the given remote peer.

@@ -26,6 +26,9 @@ func (bc *BlockChain) SetExecuteGate(may func(header block.IHeader) error) {
 
 // mayExecute asks the gate about blk. Caller holds bc.lock.
 func (bc *BlockChain) mayExecute(blk block.IBlock) error {
+	if err := bc.RefusesHeader(blk.Header()); err != nil {
+		return err
+	}
 	may := bc.executeGate.Load()
 	if may == nil {
 		return nil
@@ -34,4 +37,18 @@ func (bc *BlockChain) mayExecute(blk block.IBlock) error {
 		return nil // executed before
 	}
 	return (*may)(blk.Header())
+}
+
+// SetHeaderRefusal installs refuses, which tells why no block with a header may be
+// taken from a peer or executed. Call before anything is taken from the network.
+func (bc *BlockChain) SetHeaderRefusal(refuses func(header block.IHeader) error) {
+	bc.headerRefusal.Store(&refuses)
+}
+
+// RefusesHeader reports why a block with this header is not taken, nil if it may be.
+func (bc *BlockChain) RefusesHeader(header block.IHeader) error {
+	if refuses := bc.headerRefusal.Load(); refuses != nil {
+		return (*refuses)(header)
+	}
+	return nil
 }

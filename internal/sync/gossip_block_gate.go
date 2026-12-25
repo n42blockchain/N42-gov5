@@ -103,6 +103,9 @@ func (s *Service) cheapHeaderCheck(h *block.Header, topic bool) (*unaskedHeader,
 	if x.view == math.MaxUint64 {
 		return nil, rejected(errors.New("no view in the header"))
 	}
+	if err := refusedHeader(s.cfg.chain, h); err != nil {
+		return nil, ignored("void view", err)
+	}
 	low, sure, high := x.c.GossipViewWindow(h)
 	if topic && x.view < low {
 		return nil, ignored("stale", nil)

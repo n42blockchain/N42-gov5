@@ -71,6 +71,10 @@ var (
 	// block any more.
 	ErrMemberHalted = errors.New("this member is halted, no block is executed")
 
+	// ErrVoidView: the view is one of those in which the chain has no block and no
+	// certificate (--consensus.void-views). Such a block is not marked bad.
+	ErrVoidView = errors.New("void view")
+
 	// ErrBesideCommit: the block is not executed, as its chain is not shown to be
 	// the one of a verified commit known here.
 	ErrBesideCommit = errors.New("the block's chain is not shown to be the one of a known commit")
@@ -89,6 +93,7 @@ func IsInternalError(err error) bool {
 	switch {
 	case errors.Is(err, ErrInternal),
 		errors.Is(err, ErrMemberHalted),
+		errors.Is(err, ErrVoidView),
 		errors.Is(err, ErrBesideCommit),
 		errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
