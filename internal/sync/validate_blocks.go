@@ -108,7 +108,7 @@ func (s *Service) validateBlockPubSub(ctx context.Context, pid peer.ID, msg *pub
 
 	// Check if parent is a bad block and then reject the block.
 	if s.hasBadBlock(header.ParentHash) {
-		s.setBadBlock(ctx, blockHash)
+		s.setBadBranch(ctx, iBlock)
 		err := fmt.Errorf("received block with hash %#x that has an invalid parent %#x", blockHash, header.ParentHash)
 		log.Debug("Received block with an invalid parent", "err", err)
 		return pubsub.ValidationReject, err
@@ -139,6 +139,7 @@ func (s *Service) validateBlockPubSub(ctx context.Context, pid peer.ID, msg *pub
 
 // hasBadBlock returns true if the block is marked as a bad block.
 func (s *Service) hasBadBlock(root types.Hash) bool {
+	s.forgetBadBlocks()
 	s.badBlockLock.RLock()
 	defer s.badBlockLock.RUnlock()
 	_, seen := s.badBlockCache.Get(root)
@@ -147,12 +148,17 @@ func (s *Service) hasBadBlock(root types.Hash) bool {
 
 // setBadBlock marks the block as bad in the cache, unless the context is cancelled.
 func (s *Service) setBadBlock(ctx context.Context, root types.Hash) {
+	s.setBadBlockIf(ctx, root, func() bool { return true })
+}
+
+// setBadBlockIf asks still under the lock.
+func (s *Service) setBadBlockIf(ctx context.Context, root types.Hash, still func() bool) {
 	if n := s.cfg.blockImportNotifier; n != nil {
 		n.NotifyBlockRejected(root)
 	}
 	s.badBlockLock.Lock()
 	defer s.badBlockLock.Unlock()
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !still() {
 		return
 	}
 	log.Debug("Inserting in invalid block cache", "root", root)

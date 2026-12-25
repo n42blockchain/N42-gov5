@@ -244,7 +244,7 @@ func ReportAncestorHashUnknown(step string, err error) bool {
 		"step", step, "err", err,
 		"wayOut", "no verdict on the block. If this repeats after a restart, the header is lost and the data directory must be rebuilt from a bundle or a healthy copy. "+
 			"On a validator ask the coordinator of the network first: the vote record is inside this data directory, also with a separate vote store (hotstuff-votes), and rebuilding loses it. "+
-			"The key then needs a vote floor above every view it signed, and no second member may be rebuilt at the same time")
+			"The key then needs a vote floor above every view it signed (docs/CHAIN94_OPERATOR_HANDOFF.md, \"A floor for a lost record\"), and no second member may be rebuilt at the same time")
 	return true
 }
 

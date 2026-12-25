@@ -182,8 +182,8 @@ func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 		}
 		*f.dst = data
 	}
-	// Optional: only a listed next-block.rlp is read, and a listed one must
-	// be present and match its digest (no silent fallback).
+	// Optional: a listed next-block.rlp must be present and match its digest,
+	// and on profile 1 one that is present must be listed (no silent fallback).
 	if _, listed := m.Files[FileNextBlock]; listed {
 		data, err := os.ReadFile(filepath.Join(dir, FileNextBlock))
 		if err != nil {
@@ -193,6 +193,12 @@ func ReadBundle(dir string, profile1 bool) (*Bundle, error) {
 			return nil, err
 		}
 		b.NextBlock = data
+	} else if profile1 {
+		if _, err := os.Lstat(filepath.Join(dir, FileNextBlock)); err == nil {
+			return nil, fmt.Errorf("bundle manifest: %s is in the bundle and not listed", FileNextBlock)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("bundle file: %w", err)
+		}
 	}
 	return b, nil
 }

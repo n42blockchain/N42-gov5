@@ -373,6 +373,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 			break
 		} else if errors.Is(err, consensus.ErrExecutionInvalid) {
 			s.setBadBlock(s.ctx, cur.Hash())
+			s.noteRefusedBranch(pending...)
 			return
 		}
 		p, _ := s.cfg.chain.GetBlockByHash(cur.ParentHash())
@@ -396,6 +397,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 			s.notifyAppliedReplay(cur)
 			if errors.Is(err, consensus.ErrExecutionInvalid) {
 				s.setBadBlock(s.ctx, pending[i].Hash())
+				s.noteRefusedBranch(pending[:i]...)
 			}
 			log.Debug("fetch-on-miss: chain-align replay failed",
 				"number", pending[i].Number64().Uint64(),

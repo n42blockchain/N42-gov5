@@ -185,15 +185,15 @@ func TestHeaderViewBoundsWhatIsStored(t *testing.T) {
 	})
 }
 
-// The last vector of "n42-v14-lost-records-late-floor-4": block Q is pulled
+// The sixth vector of "n42-v14-lost-records-late-floor-5": block Q is pulled
 // for a PrepareQC, then its parent R. Its last step, a start with a floor, is
 // TestLateFloorAfterAPulledChild in internal/consensus/hotstuff.
 func TestHeaderViewVectors(t *testing.T) {
-	raw, err := os.ReadFile("../consensus/hotstuff/testdata/v14_lost_records_late_floor_4.json")
+	raw, err := os.ReadFile("../consensus/hotstuff/testdata/v14_lost_records_late_floor_5.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4"
+	const want = "e83ef9926ff40c60166e66545857803f07b2add8d94beea51de87c045551e9ba"
 	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != want {
 		t.Fatalf("vector file sha256 %x, want %s", sum, want)
 	}
@@ -212,13 +212,13 @@ func TestHeaderViewVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &file); err != nil {
 		t.Fatal(err)
 	}
-	last := file.Vectors[len(file.Vectors)-1]
-	if last.Name != "a_child_without_a_view_lifts_no_bound" || len(last.Steps) != 4 || len(last.Steps[2].Pulls) != 4 {
-		t.Fatalf("vector %q with %d steps", last.Name, len(last.Steps))
+	sixth := file.Vectors[5]
+	if sixth.Name != "a_child_without_a_view_lifts_no_bound" || len(sixth.Steps) != 4 || len(sixth.Steps[2].Pulls) != 4 {
+		t.Fatalf("vector %q with %d steps", sixth.Name, len(sixth.Steps))
 	}
 	r := harnessBlock(types.Hash{1}, 100, 0xaa)
 	q := harnessBlock(r.Hash(), 101, 0xaa)
-	for i, p := range last.Steps[2].Pulls {
+	for i, p := range sixth.Steps[2].Pulls {
 		n := &gateNotifier{views: map[types.Hash]uint64{r.Hash(): p.R, q.Hash(): math.MaxUint64}, limit: 10 + 50}
 		if p.Q != nil {
 			n.views[q.Hash()] = *p.Q

@@ -322,6 +322,7 @@ type BlockChain struct {
 	procInterrupt int32
 	futureBlocks  *lru.Cache[types.Hash, *block.Block]
 	strayHeaders  *lru.Cache[types.Hash, strayHeader] // headers of refused or parentless blocks (commit_conflict.go)
+	refused       refusedBlocks                       // blocks that the own execution refused (own_execution.go)
 	// conflictLog limits the line about a refused commit that is tried again.
 	conflictLog  consensus.RareLog
 	receiptCache *receiptsCache

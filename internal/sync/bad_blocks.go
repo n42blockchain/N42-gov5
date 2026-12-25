@@ -25,10 +25,38 @@ func (s *Service) rejectBadBlock(ctx context.Context, blk block.IBlock) bool {
 		return true
 	}
 	if s.hasBadBlock(blk.ParentHash()) {
-		s.setBadBlock(ctx, blk.Hash())
+		s.setBadBranch(ctx, blk)
 		return true
 	}
 	return false
+}
+
+// setBadBranch marks a block on a bad parent as bad.
+func (s *Service) setBadBranch(ctx context.Context, blk block.IBlock) {
+	s.noteRefusedBranch(blk)
+	s.setBadBlockIf(ctx, blk.Hash(), func() bool { return s.badBlockCache.Contains(blk.ParentHash()) })
+}
+
+// forgetBadBlocks empties the list of bad blocks when the chain may take a refused block
+// again. Its descendants are on the list too, and nothing else takes them off.
+func (s *Service) forgetBadBlocks() {
+	c, ok := s.cfg.chain.(interface{ RefusedBlocksAgain() uint64 })
+	if !ok || c.RefusedBlocksAgain() == s.refusedAgain.Load() {
+		return
+	}
+	s.badBlockLock.Lock()
+	defer s.badBlockLock.Unlock()
+	if n := c.RefusedBlocksAgain(); s.refusedAgain.Swap(n) != n {
+		s.badBlockCache.Purge()
+	}
+}
+
+// noteRefusedBranch gives the chain the headers of blocks on a refused one, which it never
+// sees: a commit of one of them tells that the refused one is committed.
+func (s *Service) noteRefusedBranch(blocks ...block.IBlock) {
+	if c, ok := s.cfg.chain.(interface{ NoteRefusedBranch(...block.IBlock) }); ok {
+		c.NoteRefusedBranch(blocks...)
+	}
 }
 
 func (s *Service) filterBadBlocks(ctx context.Context, blocks []block.IBlock) []block.IBlock {
@@ -124,6 +152,7 @@ func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IB
 			if err != nil && !errors.Is(err, internal.ErrCatchUpPipeFallback) {
 				if errors.Is(err, consensus.ErrExecutionInvalid) && n < len(blocks) {
 					s.setBadBlock(ctx, blocks[n].Hash())
+					s.noteRefusedBranch(blocks[n+1:]...)
 				}
 				if n < len(blocks) {
 					err = noteWrongCopy(blocks[n], err)
@@ -155,6 +184,7 @@ func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IB
 		if err != nil {
 			if errors.Is(err, consensus.ErrExecutionInvalid) {
 				s.setBadBlock(ctx, blocks[i].Hash())
+				s.noteRefusedBranch(blocks[i+1:]...)
 			}
 			return blocks, total, noteWrongCopy(blocks[i], err)
 		}

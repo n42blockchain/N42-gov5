@@ -221,9 +221,10 @@ type Service struct {
 	// fetchAligning holds the hashes a fetch-on-miss response is importing
 	// (FetchBlockByHash): other peers' copies of the same block are dropped.
 	fetchAligning sync.Map
-	seenBlockLock sync.RWMutex
-	badBlockLock  sync.RWMutex
-	badBlockCache *lru.Cache[types.Hash, bool]
+	seenBlockLock  sync.RWMutex
+	badBlockLock   sync.RWMutex
+	badBlockCache  *lru.Cache[types.Hash, bool]
+	refusedAgain   atomic.Uint64 // the chain's RefusedBlocksAgain at the last look
 
 	// fetch-on-miss per-hash rate limit (see fetchMissInterval).
 	fetchMissLock  sync.Mutex

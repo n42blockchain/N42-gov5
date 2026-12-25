@@ -347,6 +347,42 @@ func (m *Miner) CommitLineage(hash types.Hash) (onChain bool, err error) {
 	return false, nil
 }
 
+// HasRefusedBlocks is BlockChain.HasRefusedBlocks.
+func (m *Miner) HasRefusedBlocks() bool {
+	c, ok := m.worker.chain.(interface{ HasRefusedBlocks() bool })
+	return ok && c.HasRefusedBlocks()
+}
+
+// RefusedCommit is BlockChain.RefusedCommit.
+func (m *Miner) RefusedCommit(commits []types.Hash) (refused, commit types.Hash, err error) {
+	if c, ok := m.worker.chain.(interface {
+		RefusedCommit([]types.Hash) (types.Hash, types.Hash, error)
+	}); ok {
+		return c.RefusedCommit(commits)
+	}
+	return types.Hash{}, types.Hash{}, nil
+}
+
+// ExecutedHere is BlockChain.ExecutedHere.
+func (m *Miner) ExecutedHere(block types.Hash) (bool, error) {
+	if c, ok := m.worker.chain.(interface {
+		ExecutedHere(types.Hash) (bool, error)
+	}); ok {
+		return c.ExecutedHere(block)
+	}
+	return false, nil
+}
+
+// OwnExecutionDiffers is BlockChain.OwnExecutionDiffers.
+func (m *Miner) OwnExecutionDiffers(commits []types.Hash) (refused, commit types.Hash, evidence string, err error) {
+	if c, ok := m.worker.chain.(interface {
+		OwnExecutionDiffers([]types.Hash) (types.Hash, types.Hash, string, error)
+	}); ok {
+		return c.OwnExecutionDiffers(commits)
+	}
+	return types.Hash{}, types.Hash{}, "", nil
+}
+
 // CommitToCanonicalWith forwards an in-transaction hook to the chain, letting
 // consensus persist its state inside the canonicalization transaction instead
 // of opening a second one per committed block. Falls back to the plain call

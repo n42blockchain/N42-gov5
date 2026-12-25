@@ -3064,7 +3064,7 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 				return res, derr // a failed read of this node, not the block's fault
 			}
 			bc.reportBlock(blk, nil, derr)
-			return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, derr)
+			return res, bc.executionRefused(tx, concreteBlock, parentResultDiffers{derr})
 		}
 	}
 	pstart := time.Now()
@@ -3101,7 +3101,7 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 			return res, err
 		}
 		bc.reportBlock(blk, res.receipts, err)
-		return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
+		return res, bc.executionRefused(tx, concreteBlock, err)
 	}
 	ptime := time.Since(pstart)
 	res.dProcess = ptime
@@ -3118,7 +3118,7 @@ func (bc *BlockChain) executeImportBlock(tx kv.Tx, ibs *state.IntraBlockState, r
 			return res, fmt.Errorf("%w: block %d: state access: %w", consensus.ErrInternal, concreteHeader.Number.Uint64(), serr)
 		}
 		bc.reportBlock(blk, res.receipts, err)
-		return res, fmt.Errorf("%w: %w", consensus.ErrExecutionInvalid, err)
+		return res, bc.executionRefused(tx, concreteBlock, err)
 	}
 	vtime := time.Since(vstart)
 	res.dValidate = vtime

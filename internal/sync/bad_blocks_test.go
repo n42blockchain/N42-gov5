@@ -6,6 +6,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -22,7 +23,17 @@ type catchUpTestChain struct {
 	err         error
 	failedIndex int
 	insertCalls int
+	branch      []types.Hash // NoteRefusedBranch
+	again       uint64
 }
+
+func (c *catchUpTestChain) NoteRefusedBranch(blocks ...block.IBlock) {
+	for _, b := range blocks {
+		c.branch = append(c.branch, b.Hash())
+	}
+}
+
+func (c *catchUpTestChain) RefusedBlocksAgain() uint64 { return c.again }
 
 func (c *catchUpTestChain) InsertChain([]block.IBlock) (int, error) {
 	c.insertCalls++
@@ -108,6 +119,43 @@ func TestFilterBadBlocksPropagatesToDescendants(t *testing.T) {
 	}
 	if !svc.hasBadBlock(child.Hash()) || !svc.hasBadBlock(grandchild.Hash()) {
 		t.Fatal("bad ancestry was not propagated across fetched range")
+	}
+}
+
+// The chain gets the headers of the rest of a range that ends at a refused block.
+func TestRestOfARefusedRangeIsNoted(t *testing.T) {
+	refused := testBlock(1, types.Hash{4})
+	child := testBlock(2, refused.Hash())
+	grandchild := testBlock(3, child.Hash())
+	for _, authorized := range []bool{false, true} {
+		chain := &catchUpTestChain{err: fmtExecutionInvalid("nonce too low")}
+		svc := newBadBlockTestService(t, chain)
+		_, _, _ = svc.insertCatchUpBlocks(context.Background(), []block.IBlock{refused, child, grandchild}, authorized)
+		if !slices.Equal(chain.branch, []types.Hash{child.Hash(), grandchild.Hash()}) {
+			t.Fatalf("authorized %v: noted %x", authorized, chain.branch)
+		}
+	}
+}
+
+// Once the chain may take a refused block again it is no bad block any more, nor is one on it.
+func TestBadBlocksAreForgottenWithTheRefusal(t *testing.T) {
+	chain := &catchUpTestChain{}
+	svc := newBadBlockTestService(t, chain)
+	refused := testBlock(1, types.Hash{5})
+	child := testBlock(2, refused.Hash())
+	svc.setBadBlock(context.Background(), refused.Hash())
+	for range 2 {
+		if !svc.rejectBadBlock(context.Background(), child) || !svc.hasBadBlock(refused.Hash()) {
+			t.Fatal("not on the list")
+		}
+	}
+	chain.again++
+	if svc.rejectBadBlock(context.Background(), child) || svc.hasBadBlock(refused.Hash()) {
+		t.Fatal("still on the list")
+	}
+	svc.setBadBlock(context.Background(), refused.Hash())
+	if !svc.hasBadBlock(refused.Hash()) {
+		t.Fatal("refused again: not on the list")
 	}
 }
 
