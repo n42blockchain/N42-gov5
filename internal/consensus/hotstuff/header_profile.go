@@ -229,6 +229,12 @@ func (h *HotStuff) checkProfile1QC(chain consensus.ChainHeaderReader, header, pa
 	voids := h.voids.Load()
 	voids.noteHead(qc, func() bool { return h.verifyProfile1QCSig(qc, vs, msg) == nil })
 	if err := voids.qc("certificate in a header", qc); err != nil {
+		if voids.upToHead(header) {
+			target := lookupProfile1Header(chain, batch, qc.BlockHash)
+			if target != nil && target.Number != nil && h.verifyProfile1QCSig(qc, vs, msg) == nil {
+				voids.noteBelowHead(target.Number.Uint64(), qc)
+			}
+		}
 		return err
 	}
 	if err := h.verifyProfile1QCSig(qc, vs, msg); err != nil {

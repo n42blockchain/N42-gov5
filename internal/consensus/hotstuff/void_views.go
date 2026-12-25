@@ -192,14 +192,16 @@ func (g *voidGuard) message(msg *ConsensusMsg) error {
 	return nil
 }
 
-// header refuses a block of a void view, one with a certificate of a void view in
-// it, and another block at the head's height.
+// header refuses another block at the head's height, and above it a block of a void
+// view and one with a certificate of a void view in it. Up to the head there are no
+// blocks of void views, unless Low is wrong: checkProfile1QC finds that out.
 func (g *voidGuard) header(h block.IHeader) error {
 	hdr, ok := h.(*block.Header)
 	if g == nil || !ok || hdr == nil {
 		return nil
 	}
-	if hdr.Number != nil && hdr.Number.IsUint64() && hdr.Number.Uint64() == g.Number {
+	upToHead := g.upToHead(hdr)
+	if upToHead && hdr.Number.Uint64() == g.Number {
 		if hash := block.CopyHeader(hdr).Hash(); hash != g.Hash {
 			return voidErr(fmt.Sprintf("another block %x at the height %d of the head", hash[:4], g.Number), profile1HeaderView(hdr))
 		}
@@ -208,6 +210,9 @@ func (g *voidGuard) header(h block.IHeader) error {
 	if err != nil {
 		return nil // for the checks of the header
 	}
+	if upToHead {
+		return nil
+	}
 	if g.Has(view) {
 		return voidErr("block", view)
 	}
@@ -215,6 +220,10 @@ func (g *voidGuard) header(h block.IHeader) error {
 		return nil // checkProfile1QC compares it with Low
 	}
 	return g.qc("certificate in a header", qc)
+}
+
+func (g *voidGuard) upToHead(hdr *block.Header) bool {
+	return g != nil && hdr.Number != nil && hdr.Number.IsUint64() && hdr.Number.Uint64() <= g.Number
 }
 
 // unseenHead reports whether qc names the head while Low was not compared yet: such a
@@ -233,7 +242,19 @@ func (g *voidGuard) noteHead(qc *QuorumCertificate, verified func() bool) {
 		log.Info("hotstuff: void views: the CommitQC on the head is of the view that the setting names", "number", g.Number, "view", g.Low)
 		return
 	}
-	err := fmt.Errorf("%w: the CommitQC on block %d %#x is of view %d, the setting says %d", ErrVoidViews, g.Number, g.Hash[:], qc.View, g.Low)
+	g.stop(fmt.Errorf("%w: the CommitQC on block %d %#x is of view %d, the setting says %d", ErrVoidViews, g.Number, g.Hash[:], qc.View, g.Low))
+}
+
+// noteBelowHead takes a verified CommitQC on a block below the head. The head was
+// committed later, so Low can't be below its view.
+func (g *voidGuard) noteBelowHead(number uint64, qc *QuorumCertificate) {
+	if g == nil || number >= g.Number || !g.Has(qc.View) || g.headSeen.Swap(true) {
+		return
+	}
+	g.stop(fmt.Errorf("%w: block %d below the head %d has a CommitQC of view %d, the setting says %d for the head", ErrVoidViews, number, g.Number, qc.View, g.Low))
+}
+
+func (g *voidGuard) stop(err error) {
 	g.wrong.Store(&err)
 	log.Error("hotstuff: STOP: --consensus.void-views does not fit this chain. Make a new data directory and give the right values", "err", err)
 	if g.onWrong != nil {

@@ -236,6 +236,9 @@ func TestVoidHeadInSyncedHeader(t *testing.T) {
 			hs.SetVoidViews(VoidViews{Number: 5, Hash: head.Hash(), Low: c.low, High: 20}, c.headSeen, func(err error) { stopped <- err })
 			child := f.seal(f.child(head, childView, c.qc))
 			// The gate before the import, then the import's own check.
+			if err := hs.RefusesHeader(head); err != nil {
+				t.Fatalf("the head itself: %v", err)
+			}
 			if err := hs.RefusesHeader(child); (err != nil) != c.headSeen {
 				t.Fatalf("the gate: %v", err)
 			}
@@ -262,6 +265,49 @@ func TestVoidHeadInSyncedHeader(t *testing.T) {
 				t.Fatal("a wrong Low did not stop the node")
 			}
 		})
+	}
+}
+
+// A Low that is far too low lies below blocks before the head. They are not refused by
+// their views, or the node would never come to the head: a CommitQC on one of them stops it.
+func TestVoidLowBelowEarlierBlocks(t *testing.T) {
+	f := newP1Fixture(t)
+	chain := p1PrewarmChain(f, 5) // block N is of view N and has the CommitQC of N-1
+	head := chain[5]
+	stopped := make(chan error, 1)
+	hs := New(f.cfg.HotStuff, f.cfg)
+	hs.SetVoidViews(VoidViews{Number: 5, Hash: head.Hash(), Low: 2, High: 20}, false, func(err error) { stopped <- err })
+	for _, h := range chain[1:] {
+		if err := hs.RefusesHeader(h); err != nil {
+			t.Fatalf("the gate, block %d: %v", h.Number.Uint64(), err)
+		}
+	}
+	// A CommitQC of a void view on a block that isn't here stays refused and shows nothing,
+	// and neither does one that isn't signed.
+	old, bad := f.commitQC(3, types.Hash{9}, []int{0, 1, 2}, true), f.commitQC(3, chain[3].Hash(), []int{0, 1, 2}, false)
+	for _, qc := range []*QuorumCertificate{old, bad} {
+		if err := hs.VerifyHeader(f.chain, f.seal(f.child(chain[3], 4, qc)), true); !errors.Is(err, ErrVoidView) {
+			t.Fatal(err)
+		}
+	}
+	for _, h := range chain[1:4] {
+		if err := hs.VerifyHeader(f.chain, h, true); err != nil {
+			t.Fatalf("block %d: %v", h.Number.Uint64(), err)
+		}
+	}
+	if hs.voids.Load().wrong.Load() != nil {
+		t.Fatal("stopped too early")
+	}
+	if err := hs.VerifyHeader(f.chain, chain[4], true); !errors.Is(err, ErrVoidView) {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, ErrVoidViews) {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a wrong Low did not stop the node")
 	}
 }
 
