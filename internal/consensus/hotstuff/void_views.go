@@ -143,11 +143,16 @@ func (g *voidGuard) report(rep *VerifiedViewReport) error {
 	if g == nil || rep == nil {
 		return nil
 	}
-	err := g.qc("QC in a view report", rep.QC)
+	return g.cert(fmt.Sprintf("member %d", rep.Member), rep.QC, rep.TC)
+}
+
+// cert refuses an answer from a peer that brings qc or tc.
+func (g *voidGuard) cert(from string, qc *QuorumCertificate, tc *TimeoutCertificate) error {
+	err := g.qc("QC in an answer", qc)
 	if err == nil {
-		err = g.tc("TC in a view report", rep.TC)
+		err = g.tc("TC in an answer", tc)
 	}
-	g.note(err, fmt.Sprintf("member %d", rep.Member))
+	g.note(err, from)
 	return err
 }
 

@@ -137,6 +137,33 @@ func TestVoidCertificatesInEngine(t *testing.T) {
 	}
 }
 
+// The answers to view_cert and view_report: refused inside the range, and never a strike.
+func TestVoidAnswers(t *testing.T) {
+	setup := newTestSetup(t, 4)
+	for view, void := range voidBorders {
+		h := types.Hash{byte(view)}
+		vote, commit := p1VoteQC(t, setup, p1TestIdentity, view, h), p1CommitQC(t, setup, p1TestIdentity, view, h)
+		tc := TimeoutCertificate{View: vF + 2, HighQC: vote, AggregateSignature: make([]byte, 96), Signers: []bool{true, true, true, false}}
+		for name, body := range map[string][]byte{
+			"vote": vcQCBody(t, ViewReportKindQCVote, vote), "commit": vcQCBody(t, ViewReportKindQCCommit, commit), "TC": vcTCBody(t, tc),
+		} {
+			e, _ := newP1Engine(t, setup, 0)
+			signedUpTo(e, vF+10)
+			e.voids.Store(&voidGuard{VoidViews: testVoid(types.Hash{7})})
+			_, err := e.AcceptViewCert(body, 1)
+			if errors.Is(err, ErrVoidView) != void || void && ViewCertPenalizes(err) {
+				t.Errorf("%s of view %d: %v", name, view, err)
+			}
+		}
+		g := &voidGuard{VoidViews: testVoid(types.Hash{7})}
+		for _, rep := range []*VerifiedViewReport{{QC: &vote}, {TC: &tc}} {
+			if err := g.report(rep); errors.Is(err, ErrVoidView) != void || ViewReportPenalizes(err) {
+				t.Errorf("report of view %d: %v", view, err)
+			}
+		}
+	}
+}
+
 func voidHeader(t *testing.T, number uint64, view ViewNumber, qc *QuorumCertificate) *block.Header {
 	t.Helper()
 	extra, err := buildHeaderExtra(view, qc)

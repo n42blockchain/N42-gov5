@@ -98,6 +98,10 @@ func (e *ConsensusEngine) AcceptViewCert(body []byte, asked ViewNumber) (ViewCer
 	if err != nil {
 		return ViewCertReceipt{}, err
 	}
+	// No fault of the peer: it may not know the void views.
+	if err := e.voids.Load().cert("a peer asked for its view", qc, tc); err != nil {
+		return ViewCertReceipt{}, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.eventsStarted = true
