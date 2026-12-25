@@ -72,6 +72,8 @@ func TestAbstentionEndsWhileCommitsGoOn(t *testing.T) {
 				m := lateMember(t, given, int(late)+44)
 				begin, imported := time.Now(), 5
 				for i := 5; i < len(m.chain); {
+					// It may end just before the commit that this turn gives.
+					before := m.commits[i-1].View
 					now := float64(time.Since(begin)) / float64(tick)
 					switch {
 					case float64(imported-5)+late <= now && imported < i:
@@ -85,8 +87,8 @@ func TestAbstentionEndsWhileCommitsGoOn(t *testing.T) {
 						time.Sleep(tick / 20)
 					}
 					if !m.abstains() {
-						if floor, _ := m.e.VoteFloor(); floor <= m.commits[i-1].View {
-							t.Fatalf("floor %d, not above the last commit's view %d", floor, m.commits[i-1].View)
+						if floor, _ := m.e.VoteFloor(); floor <= before {
+							t.Fatalf("floor %d, not above the last commit's view %d", floor, before)
 						}
 						if st := storedState(t, m.db); st.VoteFloorPending || st.LockedQC.View <= 24 {
 							t.Fatalf("record: pending %v, lock of view %d", st.VoteFloorPending, st.LockedQC.View)
