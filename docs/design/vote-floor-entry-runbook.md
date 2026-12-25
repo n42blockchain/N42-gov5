@@ -18,10 +18,13 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
   back-off below the floor. It is not part of this procedure.
 - The binary enforces the scope as well (design note 2.1, step 1). A `direct` start is refused, and the
   start fails, in these cases:
-  - the datadir holds no consensus record, or only one marked as abstaining, and is not a CP1 snapshot
-    start (genesis sync, a wiped or foreign datadir, also after one start without a floor). Prep members never start that way: the launcher's `init` copies the source
+  - the datadir holds no consensus record, or only one marked as abstaining (genesis sync, a wiped or
+    foreign datadir, a CP1 snapshot start, also after one start without a floor). Such a member signs
+    nothing until it holds a commit above F, so it has to follow the others. Prep members never start that way: the launcher's `init` copies the source
     datadir's `chaindata/mdbx.dat`, and t-final-nowit carries the record (view 14,741,721, lock and
-    committed QC 14,741,720; `nowit/hsinspect-nowit.txt`);
+    committed QC 14,741,720; `nowit/hsinspect-nowit.txt`). A build with `--consensus.replay-head` refuses
+    every start of a validator on that record, with or without a floor: it shows no vote, Timeout or floor
+    of the key (docs/REPLAY_V2_PROFILE1.md, "The replay's consensus record is not a vote journal");
   - E is less than 200 views (`FloorEntryMinGap`) above the member's view, or the member is already at
     or past E. A member rebuilt near the network (an R5 CP1 start at q + 1) is caught here. The gap is
     measured from the member's own view, so a member with an old record far behind the network is
@@ -42,7 +45,7 @@ start together with the same operator floor F (`--consensus.vote-floor F`).
   seen, every restart of a prep member keeps its vote store and chain data (no `--consensus.vote-store`
   change, no wiped datadir). A member restarted without its journal is refused with the flag, and
   without it starts floor-pending at its old view and abstains. It gets **no** floor from view reports
-  before TC(E): every member at E withholds its reports until it holds TC(E). So it adds nothing to
+  before TC(E), with `--consensus.floor-from-reports` neither: every member at E withholds its reports until it holds TC(E). So it adds nothing to
   TC(E) and can turn a five-member start into a stall (section 4). Do not wait for the reports.
 
 ## 3. What to check at start
@@ -65,6 +68,8 @@ Each member logs exactly one WARN line when it enters the floor:
   or above E already (it entered before, or F is below its view). Restart it without
   `--consensus.floor-entry` and **keep `--consensus.vote-floor F`**: a refused start does not write F
   to the record, and without the floor the member may vote at or below F.
+- "floor entry refused: the member abstains until a commit above the operator floor": the datadir comes
+  from a snapshot and has no record of the key. Restart it without `--consensus.floor-entry`.
 - "floor entry refused: no consensus record and not a CP1 snapshot start": the datadir is not a copy
   of the source. Stop: it was not initialised by the launcher's `init`.
 - "floor entry refused: one-shot": this member already holds F in its

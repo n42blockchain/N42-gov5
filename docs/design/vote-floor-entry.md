@@ -43,7 +43,7 @@ With F the operator floor of **this** start, and E = FloorEntryView(F):
      member recovers far below the network, where the gap rule below would not catch it. Prep members
      never start this way: the N7 launcher's `init` copies the source `chaindata/mdbx.dat`, and
      t-final-nowit carries the record (view 14,741,721, `nowit/hsinspect-nowit.txt`). A journal-less
-     CP1 start (view q + 1) is left to the gap rule.
+     CP1 start is refused with `ErrFloorEntryAbstaining`: the member waits for a commit above F.
    - `ErrFloorEntryStarted`: the engine already handled an event, timer expiry, announce, view report
      (built, adopted, or setting the floor), view certificate or seal reservation. The entry runs only
      at recovery. The miner starts before the HotStuff service, so a seal reservation during
@@ -223,8 +223,8 @@ the pre-restart lock.
 sets it (`--consensus.vote-floor` in this start, which includes a refloor restart). A journalled floor
 (`RestoreVoteFloor`) never enters, nor a V14-1 floor (`SetViewReportFloorFrom`), nor anything a peer
 sends. Test: `TestFloorEntryOperatorOnly`. It covers a journalled floor, a view-report floor and a
-service restart without the knob. None of them enters; the knob does. `TestFloorEntryNoJournalStart` covers the journal-less refusal, a CP1 start that enters, a CP1 start
-too close to E, and a start with a record. `TestFloorEntryPeerTimeoutsInWindow`
+service restart without the knob. None of them enters; the knob does. `TestFloorEntryNoJournalStart` covers the journal-less refusal, a CP1 start
+(refused too, since the member abstains until a commit above F), and a start with a record. `TestFloorEntryPeerTimeoutsInWindow`
 sends peer Timeouts inside the 50-view window (view 60 from view 30, operator floor 1008): f senders
 move nothing, f + 1 move the node only by the ordinary weak-sync join to their view (60, not E), the
 floor stays the operator's, and a direct entry afterwards is refused as started.

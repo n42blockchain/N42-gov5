@@ -36,6 +36,9 @@ guaranteed byte-identical (source: /data/blockchain/gov5-work/p1mixed/PIN-gov5-a
   binary writes keys and markers the old one does not know (section 3), and a
   Profile-1 datadir is not safe to roll back by binary swap. Keep a copy of
   each datadir from before the first new-binary start if you need a way back.
+  Such copies go back only for all members together, from copies of one full
+  stop, with a floor, on the developers' word; never for one member alone
+  (section 5, step 4).
 
 ## 2. Start commands
 
@@ -76,36 +79,144 @@ n42 --chain private --profile n42 --data.dir <validator datadir> \
   says that its key never signed anything on this genesis, not even a Timeout.
   **Remove the flag after the first start.** Never give 0 to a key that may
   have signed: after a full wipe of the datadir nothing can detect the mistake.
-- This is about new datadirs for all members at once, not about one member that
-  lost its datadir. A new chain whose members only waited has signed Timeouts, and its old
-  timeout certificates still verify. To start it again with new datadirs, give
-  all members one common floor above every view that any of them reached or
-  timed out in. **This is safe only if no key ever cast a vote (Round 1 or
-  commit; a sent proposal is a Round 1 vote) on this genesis.** If any key voted, or nobody can prove that none
-  did, make a new genesis: new datadirs throw all locks away, and a floor does
-  not replace a lock.
+- Floor 0 is for keys that signed nothing on this genesis. If more than f members
+  of a chain that has run have no usable record, whether lost or refused or
+  because they abstain, stop and ask the developers. No floor alone brings them
+  back: each waits for a commit above its floor, and too few are left to make
+  one. The chain starts again in one of two ways only, on the written word of the
+  chain's owner, and never on the old genesis with empty datadirs, whatever the
+  floor:
+  - The state is kept. All members get new datadirs, copies of one replay output
+    with the same head (number and hash), and start with the same
+    `--consensus.vote-floor F`, above every view that any of the keys may have
+    signed (section 5, "A floor for a lost record"), and with `--consensus.replay-head` (docs/REPLAY_V2_PROFILE1.md). The
+    head of the output must not be below the highest block that any old datadir
+    shows as committed. If the output ends lower, stop and ask.
+  - The state may be given up, as on a test chain: a new genesis with another
+    genesis hash, and new datadirs.
+
+  Keep the old datadirs and their records as they are, and never start them again.
+- `--consensus.replay-head` may also be given while some members go on in their old datadirs, if the
+  chain stands at exactly this head. Show and write down all of this before the first start:
+  - The old datadir of every key was read, those of the running members too. None shows a certificate,
+    a vote, a commit vote or an own proposal for a block above the head. Timeouts and NewViews may be
+    higher. If one datadir cannot be read, do not give the flag: stop and ask.
+  - The old datadir of each member that begins anew is never started again, and its process is gone.
+  - The members that run are fewer than a quorum, and stay so until the new ones start.
+  - All that begin anew get the same F, above every view that any key may have signed.
+  - The chain's owner has named the head, F and the members in writing.
+
+  A key gets the flag once, in whatever datadir: once it has signed after such a start, its next new
+  datadir starts with a floor alone. Once the chain has committed a block above the head, nobody
+  gets the flag any more. The datadir must be the output of a replay; one made by
+  `n42 init-snapshot` is refused.
 - With one vote store, a Timeout in view 1 leaves no other trace in the
   datadir, so floor 0 is given once, at the first start, and then removed. For
   the stronger guarantee on a new chain, set `N42_SEPARATE_VOTE_DB=1` from the
   first start: then the record has two copies.
 - Without a vote record, a floor is refused when it is not above the highest
   view of the stored blocks. That view is only the least that is known. The
-  floor must be above every view the key may have signed. A follower that
-  becomes a validator gives a floor above its head.
+  floor must be above every view the key may have signed: section 5, "A floor for
+  a lost record". A follower that becomes a validator gives a floor above its
+  head.
+- A lost record beside a stored block whose header names a far view H: a floor up
+  to H is refused, and one above H is taken but waits until the chain passes H.
+  The way out is a new datadir without that block, synced or made from an export,
+  with a floor by the same section. The old datadir is kept and never started
+  again. Ask the coordinator before, and show in writing that no other process or
+  copy uses the key, how the floor was worked out, and that no member holds a
+  certificate of view H-1 or above.
+- A chain with one validator has nobody else to make the commit that a lost
+  record waits for. Such a start is refused; the chain begins anew with another
+  genesis.
 - A validator with a floor sends no view report until it holds a certificate
   that enters its floor or a later view. A validator that lost its record
-  needs reports from 2f+1 others, so it gets no floor from them while f or
-  more of the others are silent or down (4 validators: one; 7: two). It then
-  needs an operator floor.
+  gets no floor from view reports either: it signs nothing until its operator
+  gives one, and says so at intervals ("this member has no vote floor"). Only a
+  start with `--consensus.floor-from-reports`, for test networks, takes a floor
+  from the reports of 2f+1 others. Nothing stores that flag. After a restart a
+  floor collected before is only the least value of the next one.
+- A member that waits above the view of an own message, and lost a message
+  unchecked since, gets no floor from its operator in that data directory. The log
+  says "this member needs a new data directory". Its floor there has to be above
+  that view too (`ownMessageView` in the log line).
 - A stalled chain alone does not silence its validators: each holds the
-  certificate by which it entered the stalled view. A running validator is
-  silent only when it abstains, has a floor it has not passed, restarted in a
-  view above its certificates and signed there (before or after the restart),
-  stopped signing after a failed restore check, or is halted by a conflicting
-  commit (also after a restart with the halt file).
-- After a halt by a conflicting commit: The member stays halted; keep the
-  directory and the evidence file as they are and wait for the owner's written
-  word.
+  certificate by which it entered the stalled view.
+- A running validator signs nothing at all while
+  - it abstains: its record is lost, or it waits for a commit above the view of
+    an own message that is not in its record;
+  - it is halted, whatever the kind of halt, also after a restart with the halt
+    file;
+  - its own execution refused a committed block and has not taken it since, or
+    it refused a block and cannot tell yet whether that is a committed one;
+  - it has stopped signing: a restore check failed, or the end of a wait reached
+    only one of its two stores;
+  - its record cannot be written: each signature waits for that write.
+
+  A block whose build began before that may still be sealed; it does not leave the
+  node.
+
+  It gives no votes and no proposals, but may send Timeouts, while its view is not
+  above its floor, or while the last commit has no place on its chain. It answers
+  no view report request while the certificates it holds do not lead above
+  everything it has signed or above its floor, as after a restart in a view that
+  it signed in.
+- The file `<datadir>/hotstuff-safety-halt` means that the member is halted. It
+  neither votes nor produces while the file is there, also after a restart. The
+  file names the kind of halt, or each of them if there are more:
+  - COMMITS ON TWO CHAINS: the member found verified commits on two different
+    chains. Its evidence is in the consensus database too: without the file the
+    next start halts again. The member stays halted; keep the directory and the
+    evidence file as they are and wait for the owner's written word.
+  - SECOND SIGNER: for the second time a message with this member's signature was
+    not in its record. The other process or the copied directory has to be found
+    and stopped first. After the halt the member does not sign at once; it waits
+    for a new commit above every view heard.
+  - OWN DOUBLE SIGNATURE: the member's key signed two different blocks for one
+    view. Without the file the next start halts again and writes it anew. What
+    becomes of the key is decided by the chain's owner.
+  - OWN EXECUTION DIFFERS: the member's own execution refused a committed block,
+    also when it was checked again. The block that differs can be its parent; the
+    file has the results side by side. The cause has to be found first, and the
+    usual way on is a new datadir. Without the file the member signs nothing until
+    it has executed that block itself, and halts again if it refuses it again. A
+    snapshot from above the block does not help the old datadir: the log says then
+    that the block "is not executed here", and the member stays silent. In a new
+    datadir from such a bundle the member's old state is not there; the member
+    starts as one with a lost record. The member signs nothing from the moment on
+    in which it knows that a block it refused is committed, also before it has
+    halted and after a restart, until it has executed the block. The log says that
+    the block "is not executed here", or "could not be checked again yet" while
+    there is no verdict. If the fault was a passing one, the member takes the block
+    and goes on without a restart. A refused block that nobody commits silences the
+    member only while blocks are committed above the last one that it has, and it
+    cannot tell yet whether they build on the refused one. The log says then that
+    the refused blocks "could not be compared with the committed ones". That ends by
+    itself when the missing blocks or headers are here: look at the connections and
+    at how far the member is behind.
+
+  For all of them: keep the file and the datadir as they are, start nothing else
+  with this member's key, on no other datadir either, and report it. Nobody moves,
+  edits or deletes the file without the coordinator's written word.
+- With `N42_SEPARATE_VOTE_DB=1`, a log line with "STOPPED: the end of the abstention
+  is in chaindata" means that a write into the vote store failed. The process
+  signs nothing any more. Look at the disk first, then start the node again.
+- The first message with the member's signature that is not in its record does not
+  halt it: the member waits for a commit above the view of that message. The log
+  line has the words "this key has signed elsewhere; look for a second process or a
+  copied directory" and the view. Look for it at once. A floor given before does not
+  count any more: remove the flag. While the member waits, a start with any floor
+  is refused.
+- A start that is refused with "the note of an own message signed elsewhere is not
+  readable" means that the consensus database is damaged. Leave the datadir as it
+  is, start nothing else with this member's key, and report it.
+- Never start an older version on a data directory whose member waits, abstains or
+  is halted.
+- While that file is there, a start with `--consensus.vote-floor 0` or
+  `--consensus.replay-head` that would end the member's abstention is refused,
+  and nothing is written. Without the flag the member starts halted. A member
+  with its own vote record starts halted also with a flag that was left in the
+  command, unless it waits above an own message.
 
 Rules for a validator (`--engine.miner`):
 
@@ -289,6 +400,11 @@ A rolling, node-by-node order (one validator down at a time, so 3 of 4 keep
 quorum, checking the head after each node) is ONLY the rehearsed fallback. Use
 it when a single member must be redone inside the window, not as the plan.
 
+A member that has started with a floor is upgraded only after its record shows a
+signature of its own above that floor, and such members one at a time. Before
+that the newer version may make it wait for a commit of the others, and if more
+than f members wait together nobody can make one.
+
 Each member goes through the steps below, inside the window.
 
 1. **Stop the old process.** Find the real node pid (not a wrapper script):
@@ -309,16 +425,32 @@ Each member goes through the steps below, inside the window.
    members up): floor = max(VAT(q+1), F+1), where q is the bundle's highest
    verified certificate view and F is the highest VIEW the key has signed of any
    kind (vote, commit vote, proposal, timeout), read from the key's persisted
-   HotStuff state or logs. A plain in-place restart of an intact datadir needs
-   no floor; the floor is only for a start from a bundle or a copied datadir. A floor below VAT(q+1) is refused
+   HotStuff state or logs. With a lost record that is not enough: see "A floor for
+   a lost record" below. A plain in-place restart of an intact datadir needs
+   no floor. A floor goes onto the member's own latest record, or onto the
+   common start state of all members: one stopped state, or a bundle of it,
+   that all of them start from, as at the cutover. An older copy of one member's
+   datadir is a lost record, with or without a floor: do not start it. That
+   member gets a new datadir, synced from a peer or made from a bundle, and a
+   floor (docs/CHAIN94_OPERATOR_RULES.md, R1).
+   A floor below VAT(q+1) is refused
    (internal/consensus/hotstuff/cp1_floor.go:80-87). A key with no journal and
    no floor abstains. The pin still signs timeouts then. Main signs nothing at
-   all until it is given a floor, or until it has collected one from view
-   reports and holds a commit of a view above it, with the block
-   (hotstuff/abstain.go). While it waits it logs "abstaining, waiting for a
-   commit above the collected floor". If so many members abstain that no commit
-   can be made, only operator floors help. A rollback to the pin during such a
-   wait weakens it: the pin reads the record, but signs timeouts again and takes
+   all until it holds a commit of a view above its floor, with the block
+   (hotstuff/abstain.go). The floor comes from you. The other members have to make that
+   commit. Give the floor once and remove the flag after the first start, also
+   for a floor above 0: the record keeps the floor, and a restart needs no flag.
+   Lost messages of other members cost a floor from you nothing; a lost one that
+   names this member's own key can. While the member waits, the warning "messages
+   that name this member's key were dropped unchecked" names the peers that bring
+   too many of them. After the alarm "its vote floor does not count any more", work the floor out
+   again as "A floor for a lost record" below says before you give it, never
+   lower than before; the program cannot tell a flag that was left in from a
+   floor worked out again. While the member waits it logs "abstaining, waiting
+   for a commit above the floor". If so many members abstain that no commit can
+   be made, stop and ask the developers; section 2, on more than f members
+   without a usable record, says why. Never go back to an older binary while
+   a member waits: the pin reads the record, but signs timeouts again and takes
    the floor from reports alone. Never reuse a key that signed on another
    copy of the datadir. How to read F and q: see "Reading F and q" below.
    Three known limits of main after a restart. They cost a little time or a
@@ -379,6 +511,42 @@ sealReservedView (the proposal reserve). F is the maximum of the four.
    Then: floor = max(VAT(q+1), F+1).
 
 A plain in-place restart of an intact datadir needs no floor (step 4 above).
+
+### A floor for a lost record
+
+In this order:
+
+1. Stop the old process for good, and make sure that no copy of it runs. Read the
+   numbers only after that.
+2. Read at least 2f+1 OTHER members (7 validators: five). Of each take the higher
+   one of its present view and the view that its highest certificate enters. N is
+   the highest single value of all that were read, not a view that several of them
+   have reached and not the committed view. If fewer than 2f+1 others can be read,
+   give no floor: wait, or ask.
+3. The floor is at or above all of these:
+   - VAT(N), the view after a timeout of N: with a tenure of 8 the next multiple of
+     8 above N;
+   - N + 8, one leader tenure;
+   - one above every view found for the key itself, in any record, log or message
+     ("Reading F and q" above, and the messages that the other members logged);
+   - every floor ever given to the key;
+   - the view entered, if the member ever entered one without a certificate
+     (`--consensus.floor-entry direct`).
+
+A higher floor is always safe. It only makes the member wait longer.
+
+To read a running member:
+
+- its present view: the metric `hotstuff_current_view` on its metrics port, or
+  `view=` of `hotstuff-inspect -allow-running <datadir>`, whichever is higher;
+- what its certificates enter: `hotstuff-inspect` prints `lockedQC=`,
+  `committedQC=` and one line `entryCertificate=` for each certificate that it
+  entered by. A QC or JC of view v enters v + 1. A TC of view t enters VAT(t), or
+  the view after its highQC if that is higher.
+
+Example with 7 validators: the others show 9, 10, 10, 16 and 12. N is 16, VAT(N)
+and N + 8 are 24. If the log of the lost member shows a Timeout in view 30, the
+floor is at least 31.
 
 ## 6. Open issues to know
 

@@ -474,7 +474,22 @@ The audit checks every block for:
 
 Each batch writes the consensus state a validator resumes from: view = head + 1, and locked QC = committed QC = the head's CommitQC. It also writes the head's executed result.
 
-To continue, start the genesis validators on copies of the target with `--chain private --profile n42` and their BLS keys in the keystore and `--consensus.vote-floor` above every view those keys ever signed (see the note on the record's abstention mark below). They continue at the first view from the floor on, with committee evidence and QCs. `replay-v2-p1-audit --from <head+1>` then checks the new blocks.
+To continue, start the genesis validators on copies of the target with `--chain private --profile n42` and their BLS keys in the keystore, and give each of them two flags:
+
+- `--consensus.vote-floor F`, with F above every view those keys ever signed, in any run;
+- `--consensus.replay-head 0x<hash>`, the hash of the replayed head.
+
+By naming the hash the operator states three things that the program cannot check:
+
+1. Every member of the chain starts from this head, or from a state derived from the run that starts here. Or the chain stands at exactly this head, and the conditions in docs/CHAIN94_OPERATOR_HANDOFF.md, section 2, hold.
+2. Whatever any key signed above this head before is void: no directory that holds it is ever started again, and none of its blocks was given out as final.
+3. F is above every view in which any of the keys signed anything, in any run.
+
+The start checks the rest; a refused start ends nothing and gives no signature: the hash is that of the head in the replay's mark, its CommitQC verifies, F is at least the view that a Timeout in the head's view leads to, and the directory holds no block, view, signature, floor or certificate beyond the head. It then ends the abstention in one write, with the CommitQC of the head as the lock, and removes the mark. So it works once for a directory; afterwards the member is one like any other. Remove both flags then. If they are left in the command, the hash is ignored with a warning as long as the member has its vote record, and the start is refused once the record is lost. It can't be combined with `--consensus.floor-entry direct`.
+
+The start is once for a key, not once for each copy of the output. Never put a copy of the output back for a key that has started. After all members have started, delete all copies of the unused output, or name them as such. A member that loses its directory after its start is lost: it gets a new directory and a floor alone.
+
+The members continue at the first view from the floor on, with committee evidence and QCs. Below F they sign Timeouts, no votes. `replay-v2-p1-audit --from <head+1>` then checks the new blocks.
 
 Continuing requires the hotstuff fix that counts the recovered committed head as imported. Without it, a validator set restarted together from its committed head never votes.
 
@@ -510,9 +525,14 @@ With the marker present, the tool never signs again.
 
 ### The replay's consensus record is not a vote journal
 
-The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it without `--consensus.vote-floor` signs nothing until view reports of 2f+1 members give it a floor and it holds a commit of a view above that floor: the record cannot say what the key signed on the live chain. Start such a member with a floor above every view the key ever signed. Do not rely on the reports instead: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
+The record in a replay output holds the lock and the committed QC of the head and is marked as abstaining. A validator started on it signs nothing until it holds a commit of a view above its floor, made by the other members: the record cannot say what the key signed on the live chain. `--consensus.vote-floor` gives the floor. View reports of 2f+1 members can give one only in a start with `--consensus.floor-from-reports`, on a test network. Do not rely on the reports there: if enough members restart from the same replay output, their reports show the replayed head only, and the floor they give can lie below views the keys signed.
 
-- An output written before this mark existed does not carry it, and copying it or running `n42-drop-witness` on it does not add it. The operator's floor is then the only protection.
+- One member that joins a running chain from a replay output gets the floor alone. The whole set that starts from the output gets floor and hash, as above. After a start with the floor alone the hash is refused as long as the member abstains; later the flag has no effect and is warned about.
+- Beside the record lies the replay's own mark: number and CommitQC of the head. Every batch moves it. An output that an older version wrote, or that a member used, never gets it, also when a replay goes on in it. `hotstuff-inspect` prints it as `replayHead`.
+- An output without the mark can't be started with the hash. If its record is not marked as abstaining either, every start of a validator on it is refused, because it can't be told from a record that lost what the key signed. Make the output again with a replay of this version. The record of a member that an older version started, and that has only followed the chain since, can read the same; start that member on a new data directory with a floor above every view its key may have signed.
+- A validator's record that went on from there, or that a node wrote which only followed the chain, shows no signature of the key and no floor either. The validator then abstains as if the record were lost, until it holds a commit above its floor. A first start with floor 0, or with floor and hash, leaves its own mark in the record at once, so such a member can restart before its first signature.
+- The same holds for a record with a floor in force and no signature that doesn't say that the floor came with a lock. An older version wrote it when it started a member by a floor alone, or when such a member's abstention had just ended. The validator abstains, and the floor stays the least value of a later one; `hotstuff-inspect` prints `noSignature`. A record at genesis, with no block above it, is left as it is.
+- A `--consensus.vote-floor` that is still in the start command has no effect once the record has passed it, and is warned about. A floor above what the record covers binds. Remove the flag after the first start in either case.
 - Floor 0 means "this key never signed". It is refused on such an output, because its blocks name views. Every floor must be above the highest stored view.
 
 ### Operator rule: keys that signed a tail
@@ -521,6 +541,6 @@ The marker protects only the tailed output itself. A key that signed a tail bloc
 
 - by a fresh replay (same genesis and source) past H. That replay would sign a different block H+1;
 - on a copy of the output taken before the tail;
-- live without `--consensus.vote-floor` of at least H+2 (a floor must be above the highest stored view, here H+1). A node started from the tail bundle enforces at least VAT(H+2). With its own journal, a node continues from view H+2.
+- live without `--consensus.vote-floor` of at least H+2 (a floor must be above the highest stored view, here H+1; with `--consensus.replay-head` at least VAT(H+1)). A node started from the tail bundle enforces at least VAT(H+2). With its own journal, a node continues from view H+2.
 
 Never run the flag on a chain-94 output (the cutover freeze). The first real use on a replay output needs the coordinator's go, and it runs on a copy of the output, never the original.

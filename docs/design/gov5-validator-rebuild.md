@@ -68,7 +68,9 @@ member whose state is lost or doubtful stays down (R1), and the fleet runs witho
 6. **Start.**
    - Start the validator with `--consensus.vote-floor F`, the same flags as `start_validator`, under taskset.
    - Write FLOOR_SET, record the pid and its `Cpus_allowed_list`, and check
-     `operator vote floor ... effectiveFloor F` in the log.
+     `operator vote floor ... effectiveFloor F` in the log. A later build logs `operator vote floor: this
+     member signs nothing until it holds a commit above it` with `operatorFloor F` instead: the member then
+     signs its first message only after it has that commit with its block, and step 7 comes after it.
    - With the main build (39e133ea or later), the start logs the verified restart C or its absence, and the
      first durable marker write.
 7. **Confirm (R5).**
