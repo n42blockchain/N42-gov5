@@ -242,7 +242,7 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 			return err
 		}
 		buffered := bufio.NewWriterSize(out, 4<<20)
-		encoder := json.NewEncoder(buffered)
+		encoder := json.NewEncoder(stateLines{buffered})
 		encoder.SetEscapeHTML(false)
 		if err := encoder.Encode(map[string]string{"root": types.Hash(root).Hex()}); err != nil {
 			_ = out.Close()
@@ -734,6 +734,17 @@ func CheckExportDir(dir string) error {
 		}
 	}
 	return nil
+}
+
+// stateLines hands on the lines of state.jsonl, one a call as json.Encoder
+// writes them, and refuses one that no importer reads.
+type stateLines struct{ w io.Writer }
+
+func (l stateLines) Write(line []byte) (int, error) {
+	if len(line) > maxStateLine+1 {
+		return 0, fmt.Errorf("%s: a line of %d bytes, the most is %d", FileState, len(line)-1, maxStateLine)
+	}
+	return l.w.Write(line)
 }
 
 func closeSynced(f *os.File, w *bufio.Writer) error {

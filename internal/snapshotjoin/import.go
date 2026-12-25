@@ -599,7 +599,7 @@ func strictLines(data []byte, atEOF bool) (int, []byte, error) {
 }
 
 // maxStateLine is the longest line of state.jsonl, without its newline: an
-// account with all its storage is one line. No exporter writes a longer one.
+// account with all its storage is one line. The exporter refuses a longer one.
 const maxStateLine = 64 << 20
 
 // stateRows are the counts of the account lines of state.jsonl.
