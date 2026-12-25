@@ -185,7 +185,36 @@ func writeDataDirNetworkManifest(dataDir string, manifest dataDirNetworkManifest
 		return err
 	}
 	raw = append(raw, '\n')
-	return os.WriteFile(dataDirNetworkManifestPath(dataDir), raw, 0o644)
+	return writeFileSynced(dataDirNetworkManifestPath(dataDir), raw, 0o644)
+}
+
+// writeFileSynced replaces the file at path with raw. After a power cut the old
+// file is there or the whole new one.
+func writeFileSynced(path string, raw []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".partial-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(raw)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 func PersistEthereumGenesisHash(dataDir string, genesisHash types.Hash) error {
