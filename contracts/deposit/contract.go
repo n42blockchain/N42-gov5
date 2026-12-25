@@ -275,6 +275,8 @@ func (d *Deposit) handleDepositEvent(txHash types.Hash, data []byte, depositCont
 		return
 	}
 
+	// Only a real BLS key is stored: rawdb.GetDeposit takes any other for a
+	// damaged record, and a block that needs it is not executed.
 	publicKey, err := bls.PublicKeyFromBytes(pb)
 	if err != nil {
 		log.Warn("cannot unpack BLS publicKey", "publicKey", hexutil.Encode(pb), "err", err)

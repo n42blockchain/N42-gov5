@@ -139,7 +139,13 @@ func main() {
 				baseLow++
 			}
 			gasUsedPrev = h.GasUsed
-			if bd, ok := blk.Body().(*block.Body); ok && bd != nil && len(bd.Rewards) > 0 {
+			bd, _ := blk.Body().(*block.Body)
+			if bd != nil {
+				if _, err := bd.Unread(); err != nil {
+					return fmt.Errorf("block %d: the rewards do not read: %w", n, err)
+				}
+			}
+			if bd != nil && len(bd.Rewards) > 0 {
 				rewardBlocks++
 				for _, r := range bd.Rewards {
 					rewardEntries++
