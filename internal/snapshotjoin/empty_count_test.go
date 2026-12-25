@@ -164,7 +164,7 @@ func TestEmptyCountsWiring(t *testing.T) {
 // published either.
 func TestFinishBundleRefusesRetainedStage(t *testing.T) {
 	stage, dir := t.TempDir(), filepath.Join(t.TempDir(), "bundle")
-	raw, err := json.Marshal(&StagedState{EmptyCountsComplete: true, RetainedEmpty: 2})
+	raw, err := json.Marshal(&StagedState{Format: ManifestFormat2, EmptyCountsComplete: true, RetainedEmpty: 2})
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(stage, FileStage), raw, 0o644))
 	_, err = FinishBundle(context.Background(), nil, stage, dir, ExportOptions{})

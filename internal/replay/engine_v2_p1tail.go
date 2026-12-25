@@ -171,6 +171,8 @@ func (e *EngineV2) p1TailBundle(ctx context.Context) (*snapshotjoin.Manifest, er
 		if st.PivotNumber != marker.Pivot || st.PivotHash != marker.PivotHash {
 			return nil, fmt.Errorf("--p1-tail-bundle: the stage %s holds pivot %d %x, the tail marker names %d %x", stage, st.PivotNumber, st.PivotHash, marker.Pivot, marker.PivotHash)
 		}
+		// The stage was made for one format; its bundle has that one.
+		opts.Format = st.Format
 		m, err := snapshotjoin.FinishBundle(ctx, e.dstDB, stage, dir, opts)
 		if err != nil {
 			return nil, fmt.Errorf("--p1-tail-bundle: re-export of pivot %d from the stage %s: %w", marker.Pivot, stage, err)

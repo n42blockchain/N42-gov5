@@ -65,6 +65,9 @@ const (
 	ManifestFormat2 = "n42-cp1-bundle/2"
 )
 
+// minPivot2 is the least pivot of ManifestFormat2.
+const minPivot2 = 2
+
 // bundleFiles2 are the files a ManifestFormat2 manifest lists, no more and no
 // fewer.
 var bundleFiles2 = []string{FileState, FileHeader, FileNextHeader, FileAnchor, FileBlock, FileNextBlock, FileQMDB, FileCodes}
@@ -222,8 +225,8 @@ func checkManifest2(raw []byte, m *Manifest) error {
 	if !m.EmptyCountsComplete {
 		return errors.New("empty_counts_complete is not true")
 	}
-	if m.PivotNumber < 2 {
-		return fmt.Errorf("pivot_number is %d, the least is 2", m.PivotNumber)
+	if m.PivotNumber < minPivot2 {
+		return fmt.Errorf("pivot_number is %d, the least is %d", m.PivotNumber, minPivot2)
 	}
 	for _, name := range bundleFiles2 {
 		sum, ok := m.Files[name]

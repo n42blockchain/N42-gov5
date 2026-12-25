@@ -311,6 +311,12 @@ func newP1SourceChainFrom(t *testing.T, genesisJSON []byte) (*p1Fixture, types.A
 // are imported and committed, and keeps three more blocks for the joiner.
 func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
 	t.Helper()
+	return buildSnapshotJoinFixtureAs(t, snapshotjoin.ManifestFormat2)
+}
+
+// buildSnapshotJoinFixtureAs is buildSnapshotJoinFixture with a bundle of format.
+func buildSnapshotJoinFixtureAs(t *testing.T, format string) *p1Fixture {
+	t.Helper()
 	f, sender := newP1SourceChain(t)
 	f.pivot = 6
 	srcDB, cfg, genesis := f.src.db, f.cfg, f.genesis
@@ -363,7 +369,7 @@ func buildSnapshotJoinFixture(t *testing.T) *p1Fixture {
 	done := make(chan exported, 1)
 	go func() {
 		m, err := snapshotjoin.ExportBundle(context.Background(), srcDB, f.bundle, snapshotjoin.ExportOptions{
-			ChainID: cfg.ChainID.Uint64(), Wait: time.Minute, Poll: 20 * time.Millisecond,
+			Format: format, ChainID: cfg.ChainID.Uint64(), Wait: time.Minute, Poll: 20 * time.Millisecond,
 			OnStateRead: func(uint64, types.Hash) { close(stateRead) },
 		})
 		done <- exported{m, err}
@@ -421,7 +427,13 @@ func (f *p1Fixture) importInto(t *testing.T, db kv.RwDB, dir string, cfg *params
 }
 
 func TestSnapshotJoinRoundTrip(t *testing.T) {
-	f := buildSnapshotJoinFixture(t)
+	for _, format := range []string{snapshotjoin.ManifestFormat1, snapshotjoin.ManifestFormat2} {
+		t.Run(filepath.Base(format), func(t *testing.T) { snapshotJoinRoundTrip(t, format) })
+	}
+}
+
+func snapshotJoinRoundTrip(t *testing.T, format string) {
+	f := buildSnapshotJoinFixtureAs(t, format)
 	db := openP1DB(t, filepath.Join(t.TempDir(), "joiner"))
 	res, err := f.importInto(t, db, f.bundle, nil)
 	if err != nil {

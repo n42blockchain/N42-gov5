@@ -29,6 +29,9 @@ import (
 
 // ExportOptions tunes ExportBundle.
 type ExportOptions struct {
+	// Format names the layout to write: ManifestFormat2, which is the
+	// default, or ManifestFormat1.
+	Format string
 	// ChainID, when non-zero, must equal the source chain's ID.
 	ChainID uint64
 	// Wait bounds how long the exporter polls for header(P+1) and a commit
@@ -41,6 +44,7 @@ type ExportOptions struct {
 	// AllowLaterAnchor accepts an anchor QC that names a block above P+1.
 	// Without it the export fails: an importer that adopts the anchor QC
 	// only for P+1 starts without it (n42-26), so another pivot is needed.
+	// ManifestFormat2 has no such anchor.
 	AllowLaterAnchor bool
 	// Logger receives progress (default log.New()).
 	Logger log.Logger
@@ -54,12 +58,30 @@ type ExportOptions struct {
 	OmitEmptyCounts bool
 }
 
+// setFormat fills in the default format and refuses options it does not have.
+func (o *ExportOptions) setFormat() error {
+	switch o.Format {
+	case "":
+		o.Format = ManifestFormat2
+	case ManifestFormat1, ManifestFormat2:
+	default:
+		return fmt.Errorf("bundle format %q, the exporter writes %q and %q", o.Format, ManifestFormat1, ManifestFormat2)
+	}
+	if o.Format == ManifestFormat2 && (o.AllowLaterAnchor || o.OmitEmptyCounts) {
+		return fmt.Errorf("a bundle of format %s has the certificate of the block after the pivot and all counters", ManifestFormat2)
+	}
+	return nil
+}
+
 // ExportBundle writes the bundle of db's applied QMDB head P into dir. One
 // read transaction binds the JSONL, the portable snapshot and block P to
 // the same tree; later read transactions find header(P+1) and the commit QC
 // anchoring it. Nothing is published unless the tree's root equals
 // header(P+1).Root and the anchor verifies against the genesis set.
 func ExportBundle(ctx context.Context, db kv.RoDB, dir string, opts ExportOptions) (*Manifest, error) {
+	if err := opts.setFormat(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -89,6 +111,9 @@ const FileStage = "stage.json"
 // transaction, with their digests. FinishBundle completes it once the
 // anchor exists.
 type StagedState struct {
+	// Format is the layout the stage was made for; a stage without the name is
+	// one for ManifestFormat1.
+	Format       string     `json:"format,omitempty"`
 	ChainID      uint64     `json:"chain_id"`
 	GenesisHash  types.Hash `json:"genesis_hash"`
 	PivotNumber  uint64     `json:"pivot_number"`
@@ -107,8 +132,14 @@ type StagedState struct {
 	Files               map[string]string `json:"files_sha256"`
 }
 
-// stagedFiles are the files StageState writes.
-var stagedFiles = []string{FileState, FileQMDB, FileHeader, FileBlock}
+// stagedFiles are the files StageState writes for format.
+func stagedFiles(format string) []string {
+	files := []string{FileHeader, FileBlock, FileState, FileQMDB}
+	if format == ManifestFormat2 {
+		files = append(files, FileCodes)
+	}
+	return files
+}
 
 // ReadStagedState reads the record of a stage directory. A stage without
 // its record is incomplete.
@@ -121,14 +152,20 @@ func ReadStagedState(stage string) (*StagedState, error) {
 	if err := json.Unmarshal(raw, st); err != nil {
 		return nil, fmt.Errorf("staged state %s: %w", stage, err)
 	}
+	if st.Format == "" {
+		st.Format = ManifestFormat1
+	}
 	return st, nil
 }
 
 // StageState writes the state half of the bundle of db's applied QMDB head
 // P into stage (an existing, empty directory): the JSONL, the portable
-// snapshot, header(P) and block P, all from one read transaction, then
-// FileStage. Every file is synced before the record is written.
+// snapshot, header(P), block P and, for ManifestFormat2, the codes, all from one
+// read transaction, then FileStage. Every file is synced before the record is written.
 func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOptions) (*StagedState, error) {
+	if err := opts.setFormat(); err != nil {
+		return nil, err
+	}
 	if opts.Logger == nil {
 		opts.Logger = log.New()
 	}
@@ -138,7 +175,11 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		pivot      *block.Header
 		pivotBlock []byte
 		st         StagedState
+		codes      codeBook
 	)
+	if opts.Format == ManifestFormat2 {
+		st.Format, codes = opts.Format, codeBook{}
+	}
 	newFile := func(name string) (*os.File, error) {
 		return os.OpenFile(filepath.Join(stage, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	}
@@ -158,6 +199,9 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		}
 		if cfg == nil || cfg.ChainID == nil || !cfg.ChainID.IsUint64() {
 			return errors.New("the database has no chain config with a uint64 chain ID")
+		}
+		if codes != nil && number < minPivot2 {
+			return fmt.Errorf("the applied block is %d, the least pivot of %s is %d", number, ManifestFormat2, minPivot2)
 		}
 		if opts.ChainID != 0 && cfg.ChainID.Uint64() != opts.ChainID {
 			return fmt.Errorf("chain ID %d does not match the source chain config %d", opts.ChainID, cfg.ChainID.Uint64())
@@ -205,7 +249,7 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 			return err
 		}
 		var empties EmptyCounts
-		if st.Accounts, st.StorageSlots, err = ExportAccountsCounted(tx, tree, encoder, 0, opts.Logger, started, &empties); err != nil {
+		if st.Accounts, st.StorageSlots, err = exportAccounts(tx, tree, encoder, 0, opts.Logger, started, &empties, codes); err != nil {
 			_ = out.Close()
 			return err
 		}
@@ -216,6 +260,20 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		}
 		if err := closeSynced(out, buffered); err != nil {
 			return err
+		}
+		if codes != nil {
+			cf, err := newFile(FileCodes)
+			if err != nil {
+				return err
+			}
+			cbuf := bufio.NewWriterSize(cf, 1<<20)
+			if err := codes.write(cbuf); err != nil {
+				_ = cf.Close()
+				return err
+			}
+			if err := closeSynced(cf, cbuf); err != nil {
+				return err
+			}
 		}
 
 		// The portable snapshot of the same tree, labelled with the pivot.
@@ -255,7 +313,7 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 		}
 	}
 	st.Files = map[string]string{}
-	for _, name := range stagedFiles {
+	for _, name := range stagedFiles(opts.Format) {
 		d, err := fileDigest(filepath.Join(stage, name))
 		if err != nil {
 			return nil, err
@@ -285,6 +343,9 @@ func StageState(ctx context.Context, db kv.RoDB, stage string, opts ExportOption
 // stage, so a failed finish can be retried and every finish of the same
 // stage on the same chain writes the same bytes.
 func FinishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts ExportOptions) (*Manifest, error) {
+	if err := opts.setFormat(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -305,6 +366,9 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	st, err := ReadStagedState(stage)
 	if err != nil {
 		return nil, err
+	}
+	if opts.Format == ManifestFormat2 && st.Format != ManifestFormat2 {
+		return nil, fmt.Errorf("the stage %s was made for %s and has no %s, a bundle of %s needs it", stage, st.Format, FileCodes, ManifestFormat2)
 	}
 	// A stage written before StageState refused these.
 	if err := checkRetainedEmpty(st.RetainedEmpty); err != nil {
@@ -349,11 +413,16 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		post   *block.Header
 		anchor *Anchor
 		later  uint64 // the block a QC above P+1 names, when only that is stored
+		// nextRoot is the root after block P+1 as this node executed it, of
+		// ManifestFormat2 only; unready says what of that block is missing.
+		nextRoot types.Hash
+		unready  error
 	)
 	deadline := time.Now().Add(opts.Wait)
 	for {
 		err := db.View(ctx, func(tx kv.Tx) error {
 			var err error
+			unready = nil
 			if post, err = PostStateHeader(tx, cfg, pivot); err != nil {
 				return err
 			}
@@ -369,14 +438,21 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 				if lost {
 					return fmt.Errorf("pivot %d: %w: the lowest one names block %d", pivotNumber, ErrAnchorNotNext, n)
 				}
+				return nil
+			}
+			if opts.Format == ManifestFormat2 {
+				nextRoot, unready, err = executedNext(tx, post)
+				return err
 			}
 			return nil
 		})
 		switch {
-		case err == nil && anchor != nil:
+		case err == nil && anchor != nil && unready == nil:
 		case err == nil || errors.Is(err, ErrPostStateHeaderMissing):
 			if time.Now().After(deadline) {
-				if err == nil && later != 0 {
+				if err == nil && unready != nil {
+					err = unready
+				} else if err == nil && later != 0 {
 					err = fmt.Errorf("%w: the lowest one names block %d", ErrAnchorNotNext, later)
 				} else if err == nil {
 					err = errors.New("no commit QC reaching the pivot's next block is stored yet")
@@ -404,8 +480,8 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		return nil, err
 	}
 	// Block P+1, when its body is stored: bound to header(P+1) by the same
-	// checks an importer runs, so a bad file is never published. A missing
-	// body is no error; the bundle then omits the optional file.
+	// checks an importer runs, so a bad file is never published. Without a
+	// body a bundle of ManifestFormat1 omits the file.
 	var nextBlockRLP []byte
 	if err := db.View(ctx, func(tx kv.Tx) error {
 		blk := rawdb.ReadBlock(tx, post.Hash(), pivotNumber+1)
@@ -432,6 +508,9 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		return nil, err
 	}
 	if nextBlockRLP == nil {
+		if opts.Format == ManifestFormat2 {
+			return nil, fmt.Errorf("block %d has no stored body, %s wants %s", pivotNumber+1, ManifestFormat2, FileNextBlock)
+		}
 		opts.Logger.Info("snapshot bundle: block P+1 has no stored body; the bundle omits "+FileNextBlock, "number", pivotNumber+1)
 	}
 	if exportBeforePublish != nil {
@@ -468,7 +547,7 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	// before any of them is linked into the bundle: a damaged stage never
 	// reaches dir.
 	verified := map[string]string{}
-	for _, name := range []string{FileHeader, FileBlock, FileState, FileQMDB} {
+	for _, name := range stagedFiles(opts.Format) {
 		want, ok := st.Files[name]
 		if !ok {
 			return nil, fmt.Errorf("%s: the stage records no sha256 for it", name)
@@ -482,13 +561,13 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		}
 		verified[name] = d
 	}
-	for _, name := range []string{FileHeader, FileBlock, FileState, FileQMDB} {
+	for _, name := range stagedFiles(opts.Format) {
 		if err := place(filepath.Join(stage, name), filepath.Join(dir, name)); err != nil {
 			return nil, err
 		}
 	}
 	m := &Manifest{
-		Format:        ManifestFormat1,
+		Format:        opts.Format,
 		ChainID:       st.ChainID,
 		GenesisHash:   st.GenesisHash.Hex(),
 		PivotNumber:   pivotNumber,
@@ -507,10 +586,13 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 		NextSlot:      st.NextSlot,
 		Files:         map[string]string{},
 	}
+	if opts.Format == ManifestFormat2 {
+		m.NextStateRoot = nextRoot.Hex()
+	}
 	if !opts.OmitEmptyCounts {
 		m.setEmptyCounts(st)
 	}
-	published := []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock}
+	published := append(stagedFiles(opts.Format), FileNextHeader, FileAnchor)
 	if nextBlockRLP != nil {
 		published = append(published, FileNextBlock)
 	}
@@ -537,10 +619,38 @@ func finishBundle(ctx context.Context, db kv.RoDB, stage, dir string, opts Expor
 	if err := writeAtomic(filepath.Join(dir, FileManifest), append(raw, '\n')); err != nil {
 		return nil, err
 	}
-	opts.Logger.Info("snapshot bundle written", "dir", dir, "pivot", pivotNumber, "postStateRoot", st.Root,
+	opts.Logger.Info("snapshot bundle written", "format", m.Format, "dir", dir, "pivot", pivotNumber, "postStateRoot", st.Root,
 		"anchorView", anchor.QC.View, "anchorBlock", m.AnchorNumber, "headers", len(anchor.Headers),
 		"nextBlock", nextBlockRLP != nil, "elapsed", time.Since(started).Round(time.Millisecond))
 	return m, nil
+}
+
+// executedNext returns the state root after the block of header next, as this
+// node executed it. unready says what is still missing of the block. A header
+// above it that carries another root is an error.
+func executedNext(tx kv.Tx, next *block.Header) (root types.Hash, unready, err error) {
+	number, hash := next.Number.Uint64(), next.Hash()
+	if rawdb.ReadBlock(tx, hash, number) == nil {
+		return root, fmt.Errorf("block %d has no stored body", number), nil
+	}
+	result, ok, err := rawdb.ReadExecutedResult(tx, hash)
+	if err != nil {
+		return root, nil, fmt.Errorf("read the result of block %d: %w", number, err)
+	}
+	if !ok {
+		return root, fmt.Errorf("block %d is not executed yet", number), nil
+	}
+	above, err := rawdb.ReadCanonicalHash(tx, number+1)
+	if err != nil {
+		return root, nil, err
+	}
+	if above == (types.Hash{}) {
+		return result.Root, nil, nil
+	}
+	if h := rawdb.ReadHeader(tx, above, number+1); h != nil && h.ParentHash == hash && h.Root != result.Root {
+		return root, nil, fmt.Errorf("block %d left the root %x here, header(%d) carries %x", number, result.Root, number+1, h.Root)
+	}
+	return result.Root, nil, nil
 }
 
 // exportBeforePublish, set by tests, runs after the anchor verified and
@@ -618,7 +728,7 @@ func syncDir(dir string) error {
 // CheckExportDir refuses an export directory that already holds a bundle
 // file. A missing directory passes (ExportBundle creates it).
 func CheckExportDir(dir string) error {
-	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileNextBlock, FileManifest} {
+	for _, name := range []string{FileState, FileHeader, FileQMDB, FileNextHeader, FileAnchor, FileBlock, FileNextBlock, FileCodes, FileManifest} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			return fmt.Errorf("%s: %w", filepath.Join(dir, name), errBundleExists)
 		}

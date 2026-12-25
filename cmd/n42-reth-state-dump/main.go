@@ -57,17 +57,23 @@ func main() {
 	manifestPath := flag.String("manifest-out", "", "snapshot manifest output (default <out>.manifest.json)")
 	chainID := flag.Uint64("chain-id", 0, "expected chain ID; the export is refused when the source chain config differs (default 0: use the source chain's ID)")
 	limit := flag.Uint64("limit", 0, "test-only account limit; output is not a complete state when non-zero")
-	bundleDir := flag.String("bundle", "", "write the profile-1 snapshot bundle (JSONL, header(P), portable QMDB 0x03, header(P+1), commit QC, block P, bundle.json) into this empty directory instead of --out")
-	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1) and its commit QC (a running source node)")
-	laterAnchor := flag.Bool("allow-later-anchor", false, "with --bundle: accept a commit QC that names a block above P+1 when none names P+1 (n42-26 starts without such an anchor)")
+	bundleDir := flag.String("bundle", "", "write the profile-1 snapshot bundle (JSONL, header(P), portable QMDB 0x03, header(P+1), commit QC, block P, block P+1, codes, bundle.json) into this empty directory instead of --out")
+	bundleFormat := flag.Int("bundle-format", 2, "with --bundle: the layout, 2 for "+snapshotjoin.ManifestFormat2+" or 1 for "+snapshotjoin.ManifestFormat1)
+	anchorWait := flag.Duration("anchor-wait", 2*time.Minute, "with --bundle: how long to wait for header(P+1), its commit QC and, for layout 2, its execution (a running source node)")
+	laterAnchor := flag.Bool("allow-later-anchor", false, "with --bundle --bundle-format 1: accept a commit QC that names a block above P+1 when none names P+1 (n42-26 starts without such an anchor)")
 	flag.Parse()
 
 	if *bundleDir != "" {
 		if *dbPath == "" || *outPath != "" {
-			fmt.Fprintln(os.Stderr, "usage: n42-reth-state-dump --datadir <chaindata> --bundle <dir> [--anchor-wait 2m] [--allow-later-anchor]")
+			fmt.Fprintln(os.Stderr, "usage: n42-reth-state-dump --datadir <chaindata> --bundle <dir> [--bundle-format 2] [--anchor-wait 2m] [--allow-later-anchor]")
 			os.Exit(2)
 		}
-		if err := runBundle(*dbPath, *bundleDir, *chainID, *anchorWait, *laterAnchor); err != nil {
+		format, ok := map[int]string{1: snapshotjoin.ManifestFormat1, 2: snapshotjoin.ManifestFormat2}[*bundleFormat]
+		if !ok {
+			fmt.Fprintln(os.Stderr, "n42-reth-state-dump: --bundle-format is 1 or 2")
+			os.Exit(2)
+		}
+		if err := runBundle(*dbPath, *bundleDir, format, *chainID, *anchorWait, *laterAnchor); err != nil {
 			fmt.Fprintln(os.Stderr, "n42-reth-state-dump:", err)
 			os.Exit(1)
 		}
@@ -108,7 +114,7 @@ func openSource(dbPath string, logger log.Logger) (kv.RwDB, error) {
 // runBundle writes the profile-1 snapshot bundle of the source's applied
 // head. The source may be a running node: the state is read in one
 // transaction, the anchor appears once the pivot's successor is committed.
-func runBundle(dbPath, dir string, chainID uint64, wait time.Duration, laterAnchor bool) error {
+func runBundle(dbPath, dir, format string, chainID uint64, wait time.Duration, laterAnchor bool) error {
 	if err := validateExportPaths(dbPath, dir); err != nil {
 		return err
 	}
@@ -118,15 +124,15 @@ func runBundle(dbPath, dir string, chainID uint64, wait time.Duration, laterAnch
 		return fmt.Errorf("open source: %w", err)
 	}
 	defer db.Close()
-	m, err := snapshotjoin.ExportBundle(context.Background(), db, dir, snapshotjoin.ExportOptions{ChainID: chainID, Wait: wait, AllowLaterAnchor: laterAnchor, Logger: logger})
+	m, err := snapshotjoin.ExportBundle(context.Background(), db, dir, snapshotjoin.ExportOptions{Format: format, ChainID: chainID, Wait: wait, AllowLaterAnchor: laterAnchor, Logger: logger})
 	if errors.Is(err, snapshotjoin.ErrAnchorNotNext) {
-		return fmt.Errorf("%w (export again: the pivot is then the new applied head; or pass --allow-later-anchor)", err)
+		return fmt.Errorf("%w (export again: the pivot is then the new applied head; or pass --bundle-format 1 --allow-later-anchor)", err)
 	}
 	if err != nil {
 		return err
 	}
-	fmt.Printf("bundle %s: chain %d pivot %d %s post-state root %s (= header(%d).Root), anchor QC view %d on block %d, %d accounts, %d slots, %d live leaves, %d empty accounts, %d empty accounts with storage, %d retained empty\n",
-		dir, m.ChainID, m.PivotNumber, m.PivotHash, m.PostStateRoot, m.PivotNumber+1, m.AnchorQCView, m.AnchorNumber, m.Accounts, m.StorageSlots, m.LiveLeaves, m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty)
+	fmt.Printf("bundle %s: format %s, chain %d pivot %d %s post-state root %s (= header(%d).Root), anchor QC view %d on block %d, %d accounts, %d slots, %d live leaves, %d empty accounts, %d empty accounts with storage, %d retained empty\n",
+		dir, m.Format, m.ChainID, m.PivotNumber, m.PivotHash, m.PostStateRoot, m.PivotNumber+1, m.AnchorQCView, m.AnchorNumber, m.Accounts, m.StorageSlots, m.LiveLeaves, m.EmptyAccounts, m.EmptyWithStorage, m.RetainedEmpty)
 	return nil
 }
 

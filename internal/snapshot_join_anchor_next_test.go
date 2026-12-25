@@ -55,7 +55,7 @@ func TestExportInsistsOnTheNextBlocksCertificate(t *testing.T) {
 	if d := time.Since(start); d > 30*time.Second {
 		t.Fatalf("the refusal took %s", d)
 	}
-	m, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, filepath.Join(t.TempDir(), "later"), snapshotjoin.ExportOptions{AllowLaterAnchor: true})
+	m, err := snapshotjoin.FinishBundle(ctx, f.src.db, stage, filepath.Join(t.TempDir(), "later"), snapshotjoin.ExportOptions{Format: snapshotjoin.ManifestFormat1, AllowLaterAnchor: true})
 	if err != nil {
 		t.Fatal(err)
 	}

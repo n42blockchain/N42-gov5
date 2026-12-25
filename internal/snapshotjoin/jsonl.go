@@ -55,6 +55,12 @@ type EmptyCounts struct {
 // ExportAccountsCounted is ExportAccounts that also counts the empty
 // accounts it writes into counts (nil to skip).
 func ExportAccountsCounted(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint64, logger log.Logger, started time.Time, counts *EmptyCounts) (uint64, uint64, error) {
+	return exportAccounts(tx, tree, encoder, limit, logger, started, counts, nil)
+}
+
+// exportAccounts is ExportAccountsCounted that also collects the codes of the
+// accounts it writes in codes (nil to skip).
+func exportAccounts(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, limit uint64, logger log.Logger, started time.Time, counts *EmptyCounts, codes codeBook) (uint64, uint64, error) {
 	accountCursor, err := tx.Cursor(modules.Account)
 	if err != nil {
 		return 0, 0, fmt.Errorf("open Account cursor: %w", err)
@@ -153,6 +159,9 @@ func ExportAccountsCounted(tx kv.Tx, tree *qmdb.Tree, encoder *json.Encoder, lim
 				return accounts, slots, fmt.Errorf("bytecode hash mismatch for account %x", address)
 			}
 			item.Code = "0x" + hex.EncodeToString(code)
+			if codes != nil {
+				codes.add(stateAccount.CodeHash, code)
+			}
 		}
 		if err := encoder.Encode(&item); err != nil {
 			return accounts, slots, fmt.Errorf("encode account %x: %w", address, err)

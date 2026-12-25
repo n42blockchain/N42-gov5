@@ -157,10 +157,10 @@ func TestSnapshotJoinNextBlock(t *testing.T) {
 	}
 }
 
-// A bundle without the entry imports as before: nothing above P is stored
+// A bundle of the first layout without the entry imports as before: nothing above P is stored
 // and the gate does not act.
 func TestSnapshotJoinWithoutNextBlock(t *testing.T) {
-	f := buildSnapshotJoinFixture(t)
+	f := buildSnapshotJoinFixtureAs(t, snapshotjoin.ManifestFormat1)
 	dir := copyBundle(t, f.bundle)
 	if err := os.Remove(filepath.Join(dir, snapshotjoin.FileNextBlock)); err != nil {
 		t.Fatal(err)
@@ -229,6 +229,7 @@ func TestSnapshotJoinNextBlockRefusals(t *testing.T) {
 			if err := json.Unmarshal(raw, &m); err != nil {
 				t.Fatal(err)
 			}
+			m.Format = snapshotjoin.ManifestFormat1
 			delete(m.Files, snapshotjoin.FileNextBlock)
 			if raw, err = json.Marshal(&m); err != nil {
 				t.Fatal(err)
@@ -403,11 +404,12 @@ func TestSnapshotJoinExportRefusesBadNextBlock(t *testing.T) {
 	// A stage of the fixture's state half (what StageState wrote).
 	stage := t.TempDir()
 	st := snapshotjoin.StagedState{
+		Format:  m.Format,
 		ChainID: m.ChainID, GenesisHash: types.HexToHash(m.GenesisHash), PivotNumber: m.PivotNumber,
 		PivotHash: types.HexToHash(m.PivotHash), Root: types.HexToHash(m.PostStateRoot), NextSlot: m.NextSlot,
 		LiveLeaves: m.LiveLeaves, Accounts: m.Accounts, StorageSlots: m.StorageSlots, Files: map[string]string{},
 	}
-	for _, name := range []string{snapshotjoin.FileState, snapshotjoin.FileQMDB, snapshotjoin.FileHeader, snapshotjoin.FileBlock} {
+	for _, name := range []string{snapshotjoin.FileState, snapshotjoin.FileQMDB, snapshotjoin.FileHeader, snapshotjoin.FileBlock, snapshotjoin.FileCodes} {
 		data, err := os.ReadFile(filepath.Join(f.bundle, name))
 		if err != nil {
 			t.Fatal(err)
