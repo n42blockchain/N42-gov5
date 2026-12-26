@@ -2315,6 +2315,9 @@ func (n *Node) Start() error {
 			realBC.SetUnwoundHook(svc.NotifyBlocksUnwound)
 			realBC.SetExecuteGate(svc.MayExecuteBlock)
 		}
+		// Before Start too: the engine fetches a proposed block by hash when it is
+		// missing locally (fetch-on-miss).
+		svc.SetBlockFetcher(n.sync)
 		n.guardedService.Store(svc)
 		if err := svc.Start(); err != nil {
 			// A consensus service that failed to start (topic-join / gossip
@@ -2326,16 +2329,14 @@ func (n *Node) Start() error {
 		}
 		n.hotstuffService = svc
 
-		// Wire sync layer → HotStuff: notify engine when blocks are imported, and
-		// let the engine fetch a proposed block by hash when it's missing locally
-		// (fetch-on-miss).
+		// Wire sync layer → HotStuff: notify engine when blocks are imported.
 		n.sync.SetBlockImportNotifier(svc)
-		svc.SetBlockFetcher(n.sync)
 
 		// Early-vote path: the blockchain notifies consensus the moment a
 		// block's execution and validation succeed, so the vote round overlaps
 		// the block's persistence (deduplicated against the post-import notify
-		// above).
+		// above). After Start, which restores what the engine needs before the
+		// first event.
 		if realBC, ok := n.blockChain.(*internal.BlockChain); ok {
 			realBC.SetExecutedHook(svc.NotifyBlockExecuted)
 		}

@@ -245,7 +245,11 @@ func (bc *BlockChain) SetSenderHintSource(s SenderHintSource) {
 // profile-1 chain only the prepare vote may follow it; the commit vote waits
 // for the post-persist import notice (AM35).
 func (bc *BlockChain) SetExecutedHook(h func(hash, txHash, parentHash types.Hash, number uint64, extra []byte)) {
-	bc.executedHook = h
+	if h == nil {
+		bc.executedHook.Store(nil)
+		return
+	}
+	bc.executedHook.Store(&h)
 	log.Info("Executed hook attached; consensus votes will not wait for block persistence")
 }
 
@@ -256,7 +260,11 @@ func (bc *BlockChain) SetExecutedHook(h func(hash, txHash, parentHash types.Hash
 // marks are dropped before the incoming block (or a re-import of a reverted
 // one) can deliver a new import notice. A rolled-back unwind never calls it.
 func (bc *BlockChain) SetUnwoundHook(h func(hashes []types.Hash)) {
-	bc.unwoundHook = h
+	if h == nil {
+		bc.unwoundHook.Store(nil)
+		return
+	}
+	bc.unwoundHook.Store(&h)
 }
 
 // WaitBlockPersisted blocks until the given block's header is readable (its
@@ -2831,10 +2839,10 @@ func (bc *BlockChain) insertChain(chain []block.IBlock, authorizedSwitch bool) (
 		// the ~150-250ms persistence below instead of waiting behind it. A
 		// writeBlockWithState failure after this is a local durability
 		// problem (the node re-imports on recovery), not a vote-safety one.
-		if bc.executedHook != nil {
+		if hook := bc.executedHook.Load(); hook != nil {
 			if hdr, ok := blk.Header().(*block.Header); ok && hdr != nil {
 				h, th, ph, num, extra := blk.Hash(), blk.TxHash(), hdr.ParentHash, hdr.Number.Uint64(), hdr.Extra
-				go bc.executedHook(h, th, ph, num, extra)
+				go (*hook)(h, th, ph, num, extra)
 			}
 		}
 
@@ -3800,8 +3808,8 @@ func (bc *BlockChain) ensureQMDBTreeAtParent(blk block.IBlock) error {
 			bc.clearReadThroughCache()
 			// As after any unwind: their import marks no longer stand for an
 			// applied block (AM35).
-			if len(reverted) > 0 && bc.unwoundHook != nil {
-				bc.unwoundHook(reverted)
+			if hook := bc.unwoundHook.Load(); len(reverted) > 0 && hook != nil {
+				(*hook)(reverted)
 			}
 			return fmt.Errorf("tree root %x matches header %d, not the incoming parent %d — PlainState and marker realigned to the tree",
 				treeRoot[:8], target, pHdr.Number.Uint64())
@@ -4157,8 +4165,8 @@ func (bc *BlockChain) unwindForReimport(n uint64, parentHash types.Hash, authori
 		// The unwind is durable: tell consensus which applied blocks it
 		// reverted, so their import marks no longer stand in for a durable
 		// execution (AM35).
-		if len(reverted) > 0 && bc.unwoundHook != nil {
-			bc.unwoundHook(reverted)
+		if hook := bc.unwoundHook.Load(); len(reverted) > 0 && hook != nil {
+			(*hook)(reverted)
 		}
 	}
 	return err

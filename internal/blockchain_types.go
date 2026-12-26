@@ -201,14 +201,14 @@ type BlockChain struct {
 	// executedHook, when set, fires the moment a block's execution and state
 	// validation succeed during import — BEFORE writeBlockWithState. Wired to
 	// the consensus early-vote path so the vote round overlaps persistence.
-	executedHook func(hash, txHash, parentHash types.Hash, number uint64, extra []byte)
+	executedHook atomic.Pointer[func(hash, txHash, parentHash types.Hash, number uint64, extra []byte)]
 
 	// unwoundHook, when set, receives the hashes of the applied blocks a
 	// branch-switch unwind reverted, after the unwind transaction committed.
 	// Wired to the consensus engine so its per-block import marks are
 	// dropped: a reverted block's state, receipts and applied marker are
 	// gone, and a re-proposal of it must wait for a new durable import.
-	unwoundHook func(hashes []types.Hash)
+	unwoundHook atomic.Pointer[func(hashes []types.Hash)]
 
 	insertLock    chan struct{}
 	latestBlockCh chan block.IBlock

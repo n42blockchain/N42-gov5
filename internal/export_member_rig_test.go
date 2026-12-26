@@ -254,6 +254,3 @@ func (m *MemberChain) TimeoutOn(view uint64, b *block.Block) *hotstuff.TimeoutMe
 	return &hotstuff.TimeoutMessage{View: view, HighQC: m.PrepareQC(view, b.ParentHash()), Sender: 1,
 		Signature: m.b.sks[1].Sign(hotstuff.H2V4TimeoutSigningMessage(m.Identity, view)).Marshal()}
 }
-
-// RaceEnabledForTest is raceEnabled.
-func RaceEnabledForTest() bool { return raceEnabled }

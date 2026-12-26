@@ -78,10 +78,11 @@ func TestBlockChainSetExecutedHook(t *testing.T) {
 	bc.SetExecutedHook(func(hash, txHash, parentHash types.Hash, number uint64, extra []byte) {
 		called = true
 	})
-	if bc.executedHook == nil {
+	hook := bc.executedHook.Load()
+	if hook == nil {
 		t.Fatalf("expected executedHook set")
 	}
-	bc.executedHook(types.Hash{}, types.Hash{}, types.Hash{}, 1, nil)
+	(*hook)(types.Hash{}, types.Hash{}, types.Hash{}, 1, nil)
 	if !called {
 		t.Fatalf("expected hook invoked")
 	}

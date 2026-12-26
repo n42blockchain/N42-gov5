@@ -77,9 +77,6 @@ func TestFollowerReportsACommitBesideItsChain(t *testing.T) {
 // takes it then, so the fetch does not count as done: once the two are connected the rule
 // gets the header, and the member votes again, or halts where the commit is beside the chain.
 func TestMemberAsksBeforeItsHeadersAreTaken(t *testing.T) {
-	if internal.RaceEnabledForTest() {
-		t.Skip("an import that runs while SetBlockImportNotifier writes its plain field is a data race of its own")
-	}
 	early := func(m *member) {
 		before := m.heads()
 		m.sync.FetchForCommittedHead(m.lost)

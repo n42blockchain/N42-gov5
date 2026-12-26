@@ -34,6 +34,7 @@ type ocChain struct {
 	floor      uint64 // the vote floor given at a start, at least ocTop+1
 	// givenFloor stands for floor where it is set: the floor given at the next start, if any.
 	givenFloor func() (floor uint64, given bool)
+	during     func(m *ocMember) // runs inside the start of the service
 }
 
 func (c ocChain) withVoteStore(on bool) *ocChain {
@@ -99,7 +100,11 @@ func (c *ocChain) start(t *testing.T, datadir, halt string, hold ...types.Hash) 
 	hs.SetDataDir(halt)
 	hs.SetCommittedChain(hotstuff.NewDBCommittedChain(context.Background(), db))
 	m.net = voteNet{peer.net, make(chan types.Hash, 64)}
-	m.svc = hotstuff.NewService(hs, m.net, db, "/consensus", "/direct")
+	var net hotstuff.P2PPublisher = m.net
+	if c.during != nil {
+		net = startNet{m.net, func() { c.during(m) }}
+	}
+	m.svc = hotstuff.NewService(hs, net, db, "/consensus", "/direct")
 	m.svc.SetH2V4Identity(c.Identity)
 	if err := m.svc.ConfigureVoteStore(filepath.Join(halt, "votes"), c.Identity.GenesisHash, c.voteStore); err != nil {
 		t.Fatal(err)
