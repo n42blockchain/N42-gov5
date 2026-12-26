@@ -273,6 +273,11 @@ func TestProfile1DeferredTxPlanRefuses(t *testing.T) {
 // for that reason.
 func TestProfile1ValidateBodyRefusesTypes(t *testing.T) {
 	bc, genesis, _ := newReaderTestChain(t)
+	// The Ethereum encoding has no type 0x05, so the header's root needs the
+	// native one, whatever an earlier test left in the process.
+	saved := block.UseEthereumTxRoot
+	block.UseEthereumTxRoot = false
+	defer func() { block.UseEthereumTxRoot = saved }()
 	from := types.HexToAddress("0x4444444444444444444444444444444444444444")
 	for _, typ := range []uint8{transaction.BlobTxType, transaction.PostQuantumTxType} {
 		txs := []*transaction.Transaction{profile1TypedTx(transaction.DynamicFeeTxType, from), profile1TypedTx(typ, from)}

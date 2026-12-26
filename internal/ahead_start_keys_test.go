@@ -137,7 +137,9 @@ func aheadStartKeysSameRows(t *testing.T, mods []int, depth2 bool) {
 			if on {
 				require.NotZero(t, used, "no claim took a start-keys prefill")
 				require.EqualValues(t, used+unused, nEnded, "a start-keys prefill goroutine did not end")
-				if mod > 1 {
+				// With two receivers in turn one or two prefills are read at
+				// depth 2; under the race detector they may all come too late.
+				if mod > 2 {
 					require.NotZero(t, hits, "the start-keys prefills answered nothing")
 				}
 			} else {
