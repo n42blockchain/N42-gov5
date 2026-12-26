@@ -590,7 +590,13 @@ func TestHaltFileNamesEachKind(t *testing.T) {
 		fork()
 		fork()
 		n.hears(MsgCommitVote, 48, types.Hash{0xef})
-		for _, what := range []string{"at once", "after a restart"} {
+		// The halt for a found fork is written in the background.
+		for end := time.Now().Add(20 * time.Second); n.s.haltUnwritten.Load() != nil; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the halt is not written")
+			}
+		}
+		for _, what := range []string{"once written", "after a restart"} {
 			for _, kind := range append(kinds, "source: the fork", types.Hash{0xee}.Hex()) {
 				if body := n.haltFileSays(kind); strings.Count(body, "Kind of halt:") != 2 {
 					t.Fatalf("fork first %v, %s: file %q", forkFirst, what, body)
