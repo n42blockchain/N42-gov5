@@ -15,8 +15,8 @@
 // along with the N42 library. If not, see <http://www.gnu.org/licenses/>.
 //
 // EIP-2537 BLS12-381 precompiles: G1/G2 add and multi-exp, pairing check
-// and field-to-curve mapping. decodeG1PointInSubgroup and
-// decodeG2PointInSubgroup parse encoded points and reject those outside
+// and field-to-curve mapping. decodePointG1Gnark and
+// decodePointG2Gnark parse encoded points and reject those outside
 // the correct prime-order subgroup. bls12381MultiExpGas implements the
 // discount table for multi-scalar multiplication gas. Errors cover
 // invalid input length, bad field element encodings, and subgroup
@@ -28,8 +28,10 @@ import (
 	"errors"
 	"math/big"
 
+	"github.com/consensys/gnark-crypto/ecc"
 	gnarkbls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 
 	"github.com/n42blockchain/N42/crypto/bls12381"
 	"github.com/n42blockchain/N42/params"
@@ -38,31 +40,14 @@ import (
 var (
 	errBLS12381InvalidInputLength          = errors.New("invalid input length")
 	errBLS12381InvalidFieldElementTopBytes = errors.New("invalid field element top bytes")
+	errBLS12381PointNotOnCurve             = errors.New("point is not on curve")
 	errBLS12381G1PointSubgroup             = errors.New("g1 point is not on correct subgroup")
 	errBLS12381G2PointSubgroup             = errors.New("g2 point is not on correct subgroup")
 )
 
-func decodeG1PointInSubgroup(g *bls12381.G1, in []byte) (*bls12381.PointG1, error) {
-	point, err := g.DecodePoint(in)
-	if err != nil {
-		return nil, err
-	}
-	if !g.InCorrectSubgroup(point) {
-		return nil, errBLS12381G1PointSubgroup
-	}
-	return point, nil
-}
-
-func decodeG2PointInSubgroup(g *bls12381.G2, in []byte) (*bls12381.PointG2, error) {
-	point, err := g.DecodePoint(in)
-	if err != nil {
-		return nil, err
-	}
-	if !g.InCorrectSubgroup(point) {
-		return nil, errBLS12381G2PointSubgroup
-	}
-	return point, nil
-}
+// bls12381FewPairs: below so many pairs the products are computed one by one, which is
+// faster there.
+const bls12381FewPairs = 5
 
 func bls12381MultiExpGas(inputLen, pairSize int, mulGas uint64, discounts []uint64) uint64 {
 	k := inputLen / pairSize
@@ -114,16 +99,7 @@ func (c *bls12381G1Mul) Run(input []byte) ([]byte, error) {
 	if len(input) != 160 {
 		return nil, errBLS12381InvalidInputLength
 	}
-	g := bls12381.NewG1()
-	p0, err := decodeG1PointInSubgroup(g, input[:128])
-	if err != nil {
-		return nil, err
-	}
-	e := new(big.Int).SetBytes(input[128:])
-
-	r := g.New()
-	g.MulScalar(r, p0, e)
-	return g.EncodePoint(r), nil
+	return (&bls12381G1MultiExp{}).Run(input)
 }
 
 // bls12381G1MultiExp implements EIP-2537 G1MultiExp precompile.
@@ -139,25 +115,29 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 		return nil, errBLS12381InvalidInputLength
 	}
 
-	g := bls12381.NewG1()
-	points := make([]*bls12381.PointG1, k)
-	scalars := make([]*big.Int, k)
-	for i := 0; i < k; i++ {
-		off := 160 * i
-		t0, t1, t2 := off, off+128, off+160
-		point, err := decodeG1PointInSubgroup(g, input[t0:t1])
-		if err != nil {
+	points := make([]gnarkbls12381.G1Affine, k)
+	scalars := make([]fr.Element, k) // reduced, the points have this order
+	for i := range points {
+		in := input[160*i : 160*(i+1)]
+		if err := decodePointG1Gnark(&points[i], in[:128]); err != nil {
 			return nil, err
 		}
-		points[i] = point
-		scalars[i] = new(big.Int).SetBytes(input[t1:t2])
+		scalars[i].SetBytes(in[128:])
 	}
 
-	r := g.New()
-	if _, err := g.MultiExp(r, points, scalars); err != nil {
+	var r gnarkbls12381.G1Jac
+	if k < bls12381FewPairs {
+		var e big.Int
+		for i := range points {
+			var p gnarkbls12381.G1Jac
+			p.FromAffine(&points[i])
+			r.AddAssign(p.ScalarMultiplication(&p, scalars[i].BigInt(&e)))
+		}
+	} else if _, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{NbTasks: 1}); err != nil {
 		return nil, err
 	}
-	return g.EncodePoint(r), nil
+	var a gnarkbls12381.G1Affine
+	return encodePointG1Gnark(a.FromJacobian(&r)), nil
 }
 
 // bls12381G2Add implements EIP-2537 G2Add precompile.
@@ -197,16 +177,7 @@ func (c *bls12381G2Mul) Run(input []byte) ([]byte, error) {
 	if len(input) != 288 {
 		return nil, errBLS12381InvalidInputLength
 	}
-	g := bls12381.NewG2()
-	p0, err := decodeG2PointInSubgroup(g, input[:256])
-	if err != nil {
-		return nil, err
-	}
-	e := new(big.Int).SetBytes(input[256:])
-
-	r := g.New()
-	g.MulScalar(r, p0, e)
-	return g.EncodePoint(r), nil
+	return (&bls12381G2MultiExp{}).Run(input)
 }
 
 // bls12381G2MultiExp implements EIP-2537 G2MultiExp precompile.
@@ -222,25 +193,29 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 		return nil, errBLS12381InvalidInputLength
 	}
 
-	g := bls12381.NewG2()
-	points := make([]*bls12381.PointG2, k)
-	scalars := make([]*big.Int, k)
-	for i := 0; i < k; i++ {
-		off := 288 * i
-		t0, t1, t2 := off, off+256, off+288
-		point, err := decodeG2PointInSubgroup(g, input[t0:t1])
-		if err != nil {
+	points := make([]gnarkbls12381.G2Affine, k)
+	scalars := make([]fr.Element, k) // reduced, the points have this order
+	for i := range points {
+		in := input[288*i : 288*(i+1)]
+		if err := decodePointG2Gnark(&points[i], in[:256]); err != nil {
 			return nil, err
 		}
-		points[i] = point
-		scalars[i] = new(big.Int).SetBytes(input[t1:t2])
+		scalars[i].SetBytes(in[256:])
 	}
 
-	r := g.New()
-	if _, err := g.MultiExp(r, points, scalars); err != nil {
+	var r gnarkbls12381.G2Jac
+	if k < bls12381FewPairs {
+		var e big.Int
+		for i := range points {
+			var p gnarkbls12381.G2Jac
+			p.FromAffine(&points[i])
+			r.AddAssign(p.ScalarMultiplication(&p, scalars[i].BigInt(&e)))
+		}
+	} else if _, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{NbTasks: 1}); err != nil {
 		return nil, err
 	}
-	return g.EncodePoint(r), nil
+	var a gnarkbls12381.G2Affine
+	return encodePointG2Gnark(a.FromJacobian(&r)), nil
 }
 
 // bls12381Pairing implements EIP-2537 Pairing precompile.
@@ -340,6 +315,39 @@ func decodeBLS12381FieldElementGnark(in []byte) (fp.Element, error) {
 	var res [48]byte
 	copy(res[:], in[16:])
 	return fp.BigEndian.Element(&res)
+}
+
+// decodePointG1Gnark reads a point of the subgroup.
+func decodePointG1Gnark(p *gnarkbls12381.G1Affine, in []byte) (err error) {
+	if p.X, err = decodeBLS12381FieldElementGnark(in[:64]); err != nil {
+		return err
+	}
+	if p.Y, err = decodeBLS12381FieldElementGnark(in[64:]); err != nil {
+		return err
+	}
+	if !p.IsOnCurve() {
+		return errBLS12381PointNotOnCurve
+	}
+	if !p.IsInSubGroup() {
+		return errBLS12381G1PointSubgroup
+	}
+	return nil
+}
+
+// decodePointG2Gnark reads a point of the subgroup.
+func decodePointG2Gnark(p *gnarkbls12381.G2Affine, in []byte) (err error) {
+	for i, e := range []*fp.Element{&p.X.A0, &p.X.A1, &p.Y.A0, &p.Y.A1} {
+		if *e, err = decodeBLS12381FieldElementGnark(in[64*i : 64*(i+1)]); err != nil {
+			return err
+		}
+	}
+	if !p.IsOnCurve() {
+		return errBLS12381PointNotOnCurve
+	}
+	if !p.IsInSubGroup() {
+		return errBLS12381G2PointSubgroup
+	}
+	return nil
 }
 
 func encodePointG1Gnark(p *gnarkbls12381.G1Affine) []byte {
