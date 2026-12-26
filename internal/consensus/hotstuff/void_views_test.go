@@ -195,6 +195,15 @@ func TestVoidHeaders(t *testing.T) {
 	if err := g.header(voidHeader(t, 7, vL, voidQC(vL-2, types.Hash{6}))); !errors.Is(err, ErrVoidView) {
 		t.Errorf("another block at the head's height: %v", err)
 	}
+	child := voidHeader(t, 8, vF+1, nil)
+	child.ParentHash = types.Hash{7}
+	if err := g.header(child); !errors.Is(err, ErrVoidView) {
+		t.Errorf("child of another head: %v", err)
+	}
+	child.ParentHash = head.Hash()
+	if err := g.header(child); err != nil {
+		t.Errorf("child of the configured head: %v", err)
+	}
 	if err := (*voidGuard)(nil).header(voidHeader(t, 9, vL+1, nil)); err != nil {
 		t.Error(err)
 	}
@@ -439,7 +448,9 @@ func TestTakeVoidViews(t *testing.T) {
 		s.refused("never changes", &other, nil)
 	}
 	// The chain goes on above F.
-	s.put(voidHeader(t, 8, vF+1, voidQC(vL, s.v.Hash)))
+	child := voidHeader(t, 8, vF+1, voidQC(vL, s.v.Hash))
+	child.ParentHash = s.v.Hash
+	s.put(child)
 	s.record(func(st *ConsensusState) { st.LockedQC = *voidQC(vF+1, types.Hash{8}); st.HighestTimeoutView = vL + 3 })
 	if _, _, err := s.take(nil, nil); err != nil {
 		t.Fatal(err)
@@ -461,7 +472,9 @@ func TestVoidStoreThatHoldsOne(t *testing.T) {
 		s.refused(name, &s.v, nil)
 	}
 	s := newVoidStore(t)
-	s.put(voidHeader(t, 8, vL+1, voidQC(vL, s.v.Hash)))
+	child := voidHeader(t, 8, vL+1, voidQC(vL, s.v.Hash))
+	child.ParentHash = s.v.Hash
+	s.put(child)
 	s.update(func(tx kv.RwTx) error { return rawdb.WriteHeadHeaderHash(tx, s.v.Hash) })
 	s.refused("the canonical block 8", &s.v, nil)
 
@@ -480,6 +493,15 @@ func TestVoidStoreThatHoldsOne(t *testing.T) {
 	s = newVoidStore(t)
 	s.refused("the snapshot's anchor", &s.v, in)
 	s.refused("the snapshot's header", &s.v, voidQC(vF+1, types.Hash{1}), voidHeader(t, 9, vL+2, nil))
+}
+
+func TestVoidChildCannotExtendAnotherHead(t *testing.T) {
+	s := newVoidStore(t)
+	child := voidHeader(t, 8, vF+1, nil)
+	child.ParentHash = types.Hash{7}
+	s.refused("parent", &s.v, voidQC(vF+1, child.Hash()), child)
+	s.put(child)
+	s.refused("parent", &s.v, nil)
 }
 
 func TestVoidAnchorCannotReplaceCanonicalHead(t *testing.T) {
@@ -505,7 +527,9 @@ func TestVoidHeadElsewhere(t *testing.T) {
 	if _, at, err := s.take(nil, nil); err != nil || at != VoidHeadNotHere {
 		t.Fatal(at, err)
 	}
-	s.put(voidHeader(t, 8, vF+1, voidQC(vL, v.Hash)))
+	child := voidHeader(t, 8, vF+1, voidQC(vL, v.Hash))
+	child.ParentHash = v.Hash
+	s.put(child)
 	if _, at, err := s.take(nil, nil); err != nil || at != VoidHeadChecked {
 		t.Fatal(at, err)
 	}

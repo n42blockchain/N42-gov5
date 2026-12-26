@@ -192,13 +192,22 @@ func (g *voidGuard) message(msg *ConsensusMsg) error {
 	return nil
 }
 
-// header refuses another block at the head's height, and above it a block of a void
+// A direct child identifies the head even when sync or a snapshot starts above it.
+func (v *VoidViews) wrongParent(h *block.Header) bool {
+	return h.Number != nil && h.Number.IsUint64() && h.Number.Uint64() > v.Number &&
+		h.Number.Uint64()-1 == v.Number && h.ParentHash != v.Hash
+}
+
+// header refuses another head or its direct child, and above it a block of a void
 // view and one with a certificate of a void view in it. Up to the head there are no
 // blocks of void views, unless Low is wrong: checkProfile1QC finds that out.
 func (g *voidGuard) header(h block.IHeader) error {
 	hdr, ok := h.(*block.Header)
 	if g == nil || !ok || hdr == nil {
 		return nil
+	}
+	if g.wrongParent(hdr) {
+		return voidErr("block with another head as parent", profile1HeaderView(hdr))
 	}
 	upToHead := g.upToHead(hdr)
 	if upToHead && hdr.Number.Uint64() == g.Number {

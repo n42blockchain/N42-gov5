@@ -132,6 +132,9 @@ func (v *VoidViews) fits(tx kv.Tx, anchorQC *QuorumCertificate, anchorHeaders []
 		}
 	}
 	for place, h := range headers {
+		if v.wrongParent(h) {
+			return refuse("%s has parent %#x, the setting names %#x", place, h.ParentHash[:], v.Hash[:])
+		}
 		view, qc, _, err := decodeProfile1Extra(h.Extra)
 		if err != nil {
 			continue // the genesis has no view
