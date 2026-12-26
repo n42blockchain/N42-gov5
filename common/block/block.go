@@ -307,6 +307,21 @@ func TxRootAt(txs []*transaction.Transaction, blockTime uint64) types.Hash {
 	return TxRoot(txs)
 }
 
+// SetRootRules sets the three process-wide rules above for one chain. It writes
+// only what changes: several chains of the same rules can then live in one
+// process, and starting one does not write under the readers of another.
+func SetRootRules(ethereumTxRoot bool, txRootBlake3Time, deferredExecutionTime uint64) {
+	if UseEthereumTxRoot != ethereumTxRoot {
+		UseEthereumTxRoot = ethereumTxRoot
+	}
+	if TxRootBlake3Time != txRootBlake3Time {
+		TxRootBlake3Time = txRootBlake3Time
+	}
+	if DeferredExecutionTime != deferredExecutionTime {
+		DeferredExecutionTime = deferredExecutionTime
+	}
+}
+
 func (b *Block) Header() IHeader {
 	return CopyHeader(b.header)
 }

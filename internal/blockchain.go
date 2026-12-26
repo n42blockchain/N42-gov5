@@ -90,10 +90,9 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 	// (block.TxRoot -> DeriveShaErigon); native N42 schemes retain the legacy
 	// proto keccak-concat root for historical hash continuity. Must be set
 	// before any block is produced or validated.
-	block.UseEthereumTxRoot = config != nil && (config.StateScheme == string(params.StateCommitmentPresetQMDB) || config.StateScheme == string(params.StateCommitmentPresetEthereumMPT))
-	block.TxRootBlake3Time = txRootBlake3Time(config)
-	block.DeferredExecutionTime = deferredExecutionTime(config)
-	if block.DeferredExecutionTime != 0 && !nativeQMDBChain(config) {
+	ethereumTxRoot := config != nil && (config.StateScheme == string(params.StateCommitmentPresetQMDB) || config.StateScheme == string(params.StateCommitmentPresetEthereumMPT))
+	block.SetRootRules(ethereumTxRoot, txRootBlake3Time(config), deferredExecutionTime(config))
+	if deferredExecutionTime(config) != 0 && !nativeQMDBChain(config) {
 		cancel()
 		return nil, errors.New("deferredExecutionTime is set but the chain is not the native QMDB chain: the stored execution results and the applied marker it relies on exist only there")
 	}
