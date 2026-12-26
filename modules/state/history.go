@@ -96,7 +96,9 @@ func FindByHistory(tx kv.Tx, indexC kv.Cursor, changesC kv.CursorDupSort, storag
 			if !errors.Is(err, changeset.ErrNotFound) {
 				return nil, fmt.Errorf("finding %x in the changeset %d: %w", key, changeSetBlock, err)
 			}
-			return nil, ethdb.ErrKeyNotFound
+			// The entry is of a block that was undone, and the one in its place has
+			// no change of key: the next entry counts.
+			return FindByHistory(tx, indexC, changesC, storage, key, changeSetBlock+1)
 		}
 	} else {
 		return nil, ethdb.ErrKeyNotFound

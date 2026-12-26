@@ -74,12 +74,19 @@ func FindAccount(c kv.CursorDupSort, blockNumber uint64, key []byte) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	if v == nil { // the block has no change of key or of one behind it
+		if any, _, err := c.SeekExact(k); err != nil {
+			return nil, err
+		} else if any != nil {
+			return nil, ErrNotFound
+		}
+	}
 	_, k, v, err = DecodeAccounts(k, v)
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.HasPrefix(k, key) {
-		return nil, nil
+		return nil, ErrNotFound
 	}
 	return v, nil
 }

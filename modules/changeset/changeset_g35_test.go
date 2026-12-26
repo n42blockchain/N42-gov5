@@ -8,6 +8,7 @@ package changeset
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/n42blockchain/N42/common/types"
@@ -235,14 +236,12 @@ func TestG35FindAccount(t *testing.T) {
 		t.Fatalf("expected %q got %q", val, got)
 	}
 
-	// Mismatched prefix -> nil, nil.
+	// Mismatched prefix: the block has no change of this account, which is not the
+	// same as an account that was empty before.
 	c2 := &fakeDupCursor{ret: append(append([]byte{}, types.Address{1}.Bytes()...), val...)}
 	got2, err := FindAccount(c2, 3, addr.Bytes())
-	if err != nil {
-		t.Fatalf("FindAccount mismatch case: %v", err)
-	}
-	if got2 != nil {
-		t.Fatalf("expected nil for non-matching prefix, got %v", got2)
+	if !errors.Is(err, ErrNotFound) || got2 != nil {
+		t.Fatalf("FindAccount mismatch case: %v, %v, want %v", got2, err, ErrNotFound)
 	}
 }
 

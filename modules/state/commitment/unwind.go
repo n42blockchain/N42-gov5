@@ -35,6 +35,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules"
 	"github.com/n42blockchain/N42/modules/changeset"
+	"github.com/n42blockchain/N42/modules/ethdb/bitmapdb"
 )
 
 // UnwindHashedCanonical reverts hashed-canonical state from block `from` down to
@@ -178,8 +179,8 @@ func deleteBlockChangeset(tx kv.RwTx, n uint64) error {
 
 // UnwindPlainStateBlock reverts block n's PLAIN state (modules.Account /
 // modules.Storage) using the block's changeset pre-values, then deletes the
-// consumed changeset rows. This is the world-state half of a HotStuff
-// same-height sibling switch (the QMDB tree half is
+// consumed changeset rows and the block's entries in the history index. This is
+// the world-state half of a HotStuff same-height sibling switch (the QMDB tree half is
 // QMDBRootComputer.RevertBlock): the re-executed sibling must read the
 // PARENT's PlainState, not the orphaned block's leftovers — an un-reverted key
 // the sibling doesn't re-touch would silently keep the loser's value.
@@ -216,9 +217,19 @@ func UnwindPlainStateBlock(tx kv.RwTx, n uint64) error {
 			return err
 		}
 	}
+	// The history index must not name block n for these keys either: the block that
+	// takes its place need not touch them.
+	for addr := range accounts {
+		if err := bitmapdb.TruncateRange64(tx, modules.AccountsHistory, addr[:], n); err != nil {
+			return err
+		}
+	}
 	for addr, slots := range storage {
 		for slot, val := range slots {
 			ck := modules.PlainGenerateCompositeStorageKey(addr.Bytes(), slot.Bytes())
+			if err := bitmapdb.TruncateRange64(tx, modules.StorageHistory, ck, n); err != nil {
+				return err
+			}
 			if val == nil || val.IsZero() {
 				if err := tx.Delete(modules.Storage, ck); err != nil {
 					return err
