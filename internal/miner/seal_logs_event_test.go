@@ -35,10 +35,11 @@ func (f *mnTChainFixture) mnTLogCreate(tb testing.TB, senderIdx int) *transactio
 }
 
 // sealLogsEvents seals one block holding a log on a chain of the given
-// consensus and returns how many NewLogsEvent the seal produced. The engine
+// consensus and returns how many NewLogsEvent the seal produced, and whether
+// its head event calls the block a candidate. The engine
 // type decides (internal.LogsEventAtCommit), so the chain runs an engine of
 // that type, not just a config naming it.
-func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
+func sealLogsEvents(t *testing.T, ctype params.ConsensusType) (n int, candidate bool) {
 	var engine consensus.Engine = mnTFakerEngine{}
 	if ctype == params.HotStuffConsensus {
 		engine = leadHSEngine{}
@@ -48,6 +49,10 @@ func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
 	sub, err := event.GlobalEvent.Subscribe(ch)
 	require.NoError(t, err)
 	defer sub.Unsubscribe()
+	heads := make(chan common.ChainHighestBlock, 4)
+	headSub, err := event.GlobalEvent.Subscribe(heads)
+	require.NoError(t, err)
+	defer headSub.Unsubscribe()
 
 	w := mnTBareWorker(t, f, &mnTStubTxsPool{pending: mnTByAddr(f.Senders[0], f.mnTLogCreate(t, 0))})
 	w.coinbase = f.Coinbase
@@ -58,7 +63,7 @@ func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
 	w.mu.Unlock()
 	w.handleSealed(tk.block)
 
-	n := 0
+	seen := false
 	timeout := time.After(300 * time.Millisecond)
 	for {
 		select {
@@ -66,8 +71,13 @@ func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
 			if len(ev.Logs) > 0 && ev.Logs[0].BlockNumber.Uint64() == tk.block.Number64().Uint64() {
 				n++
 			}
+		case ev := <-heads:
+			if ev.Block.Hash() == tk.block.Hash() {
+				seen, candidate = true, ev.Candidate
+			}
 		case <-timeout:
-			return n
+			require.True(t, seen, "no head event for the sealed block")
+			return n, candidate
 		}
 	}
 }
@@ -75,12 +85,12 @@ func sealLogsEvents(t *testing.T, ctype params.ConsensusType) int {
 // On HotStuff a sealed block is only a candidate: the leader announces no
 // logs for it at seal time (it may never commit; a committed block's logs
 // are announced by the chain's commit path). Other chains keep announcing
-// at seal time.
+// at seal time. The head event of the seal says the same.
 func TestSealedBlockLogsEvent(t *testing.T) {
-	if n := sealLogsEvents(t, params.HotStuffConsensus); n != 0 {
-		t.Errorf("HotStuff leader announced %d log events for a sealed, uncommitted block", n)
+	if n, candidate := sealLogsEvents(t, params.HotStuffConsensus); n != 0 || !candidate {
+		t.Errorf("HotStuff leader announced %d log events for a sealed, uncommitted block, candidate %v", n, candidate)
 	}
-	if n := sealLogsEvents(t, params.Faker); n != 1 {
-		t.Errorf("non-HotStuff seal announced %d log events, want 1", n)
+	if n, candidate := sealLogsEvents(t, params.Faker); n != 1 || candidate {
+		t.Errorf("non-HotStuff seal announced %d log events, want 1; candidate %v", n, candidate)
 	}
 }

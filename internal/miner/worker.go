@@ -1276,7 +1276,7 @@ func (w *worker) writeAndFinish(job *writeJob) bool {
 		// TrySend: this runs on the leader's seal path (resultLoop or the
 		// async writer). A full head subscriber has its oldest queued head
 		// replaced by this one; none is waited for (see Event.TrySend).
-		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *concrete, Inserted: true})
+		event.GlobalEvent.TrySend(common.ChainHighestBlock{Block: *concrete, Inserted: true, Candidate: internal.LogsEventAtCommit(w.engine)})
 	}
 	return true
 }

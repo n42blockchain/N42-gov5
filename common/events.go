@@ -59,6 +59,9 @@ type DownloaderFinishEvent struct{}
 type ChainHighestBlock struct {
 	Block    block.Block
 	Inserted bool
+	// Candidate is set for an own sealed block that consensus hasn't committed: it is
+	// not the head yet and may never be. Its commit sends a second event without it.
+	Candidate bool
 }
 
 // MinedEntireEvent is sent when a block is mined with its entire state.

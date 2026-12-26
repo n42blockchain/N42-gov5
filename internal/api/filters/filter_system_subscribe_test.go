@@ -224,6 +224,21 @@ func TestHandleChainEventDeliversHeader(t *testing.T) {
 		t.Fatal("did not expect a header for a non-inserted chain event")
 	default:
 	}
+
+	// Nor is a sealed block a head before its commit, which then sends it once.
+	es.chainCh <- common.ChainHighestBlock{Block: *bPtr, Inserted: true, Candidate: true}
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-headers:
+		t.Fatal("did not expect a header for a block that isn't committed")
+	default:
+	}
+	es.chainCh <- common.ChainHighestBlock{Block: *bPtr, Inserted: true}
+	select {
+	case <-headers:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the committed head")
+	}
 }
 
 func TestUninstallMinedAndPendingLogsSubscription(t *testing.T) {

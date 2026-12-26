@@ -577,7 +577,7 @@ func (es *EventSystem) eventLoop() {
 		case ev := <-es.pendingLogsCh:
 			es.handlePendingLogs(index, ev)
 		case ev := <-es.chainCh:
-			if ev.Inserted {
+			if ev.Inserted && !ev.Candidate { // a subscriber must find the head it is told of
 				es.handleChainEvent(index, ev)
 			}
 
