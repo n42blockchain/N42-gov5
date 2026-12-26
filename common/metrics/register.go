@@ -73,6 +73,35 @@ func (c intCounter) Get() uint64 {
 	return uint64(m.GetGauge().GetValue())
 }
 
+// counter lets one goroutine at a time set or lower a value: the library's Set
+// reads the old value without an atomic load, and lowering marks the counter as
+// a gauge. Inc is the library's own and takes no lock.
+type counter struct {
+	*vm.Counter
+	mu sync.Mutex
+}
+
+func (c *counter) Dec() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Counter.Dec()
+}
+
+func (c *counter) Add(n int) {
+	if n < 0 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
+	c.Counter.Add(n)
+}
+
+// Set moves the value to n by an atomic addition of the difference.
+func (c *counter) Set(n uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Counter.Add(int(n - c.Counter.Get()))
+}
+
 func GetOrCreateCounter(s string, isGauge ...bool) Counter {
 	e, _ := counterCache.LoadOrStore(s, &counterEntry{})
 	entry := e.(*counterEntry)
@@ -82,10 +111,10 @@ func GetOrCreateCounter(s string, isGauge ...bool) Counter {
 			entry.c = intCounter{counter}
 			return
 		}
-		counter := vm.GetOrCreateCounter(s, isGauge...)
-		DefaultRegistry.Register(s, counter)
+		c := vm.GetOrCreateCounter(s, isGauge...)
+		DefaultRegistry.Register(s, c)
 		vm.GetDefaultSet().UnregisterMetric(s)
-		entry.c = counter
+		entry.c = &counter{Counter: c}
 	})
 	return entry.c
 }
