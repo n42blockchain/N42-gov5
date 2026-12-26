@@ -198,6 +198,15 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		}
 		s.peers.SetTrusted(ids)
 	}
+	// The operator let these in by name (--p2p.allow-peers): keep them too. They
+	// are no validators, so their scores and heights count as before. The node
+	// refuses to start with an entry that can't be read.
+	if ids, err := ParsePeerIDs(cfg.AllowPeers); err == nil {
+		for _, id := range ids {
+			s.host.ConnManager().Protect(id, "allowed")
+		}
+		s.peers.SetKept(ids)
+	}
 
 	return s, nil
 }

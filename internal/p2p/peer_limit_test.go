@@ -101,11 +101,13 @@ func TestStaticPeersAreProtectedFromTrimming(t *testing.T) {
 
 // Members of --consensus.member-peers are kept like the peers of --p2p.peer:
 // over the peer limit others are let go, however the member's entry is written.
+// Those of --p2p.allow-peers are kept as well, without a member's other rights.
 func TestListedMembersAreKeptOverThePeerLimit(t *testing.T) {
-	first, second, third, stranger := alLive(t, nil), alLive(t, nil), alLive(t, nil), alLive(t, nil)
+	first, second, third, allowed, stranger := alLive(t, nil), alLive(t, nil), alLive(t, nil), alLive(t, nil), alLive(t, nil)
 	dir := t.TempDir()
 	s, err := NewService(context.Background(), types.Hash{0x94}, &conf.P2PConfig{
 		DataDir: dir, LocalIP: "127.0.0.1", MaxPeers: 1, NoDiscovery: true,
+		AllowPeers: []string{allowed.host.ID().String()},
 	}, conf.NodeConfig{DataDir: dir, ConsensusMemberPeers: []string{
 		"0=" + first.host.ID().String() + ", " + second.host.ID().String(),
 		"2=/ip4/127.0.0.1/tcp/1/p2p/" + third.host.ID().String(), "not a peer id",
@@ -114,9 +116,9 @@ func TestListedMembersAreKeptOverThePeerLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.host.Close() })
-	for _, c := range []*Service{first, second, third, stranger} {
-		pid, member := c.host.ID(), c != stranger
-		if s.isProtectedPeer(pid) != member || s.host.ConnManager().IsProtected(pid, "") != member {
+	for _, c := range []*Service{first, second, third, allowed, stranger} {
+		pid, member := c.host.ID(), c != stranger && c != allowed
+		if s.isProtectedPeer(pid) != member || s.host.ConnManager().IsProtected(pid, "") != (c != stranger) {
 			t.Errorf("member %v: exempt %v, protected %v", member, s.isProtectedPeer(pid), s.host.ConnManager().IsProtected(pid, ""))
 		}
 		s.peers.Add(nil, pid, nil, network.DirInbound)

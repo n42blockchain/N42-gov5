@@ -90,6 +90,9 @@ type Status struct {
 	// degrading the mesh until consensus loses quorum. Set once at startup
 	// (SetTrusted) before any connection; read-only afterwards.
 	trusted map[peer.ID]struct{}
+	// kept peers are not pruned either, but scored like any other peer and not
+	// counted as validators. Set once, like trusted.
+	kept map[peer.ID]struct{}
 }
 
 // StatusConfig represents peer status service params.
@@ -373,6 +376,15 @@ func (p *Status) SetTrusted(ids []peer.ID) {
 func (p *Status) IsTrusted(pid peer.ID) bool {
 	_, ok := p.trusted[pid]
 	return ok
+}
+
+// SetKept exempts peers from pruning only. Call once at startup before
+// connections exist.
+func (p *Status) SetKept(ids []peer.ID) {
+	p.kept = make(map[peer.ID]struct{}, len(ids))
+	for _, id := range ids {
+		p.kept[id] = struct{}{}
+	}
 }
 
 // isBad is the lock-free version of IsBad.
@@ -724,6 +736,9 @@ func (p *Status) PeersToPrune() []peer.ID {
 		// and produced a view-timeout cluster every ~33 views. Trust exemption
 		// already covers scoring (SetTrusted); pruning must honor it too.
 		if _, trusted := p.trusted[pid]; trusted {
+			continue
+		}
+		if _, kept := p.kept[pid]; kept {
 			continue
 		}
 		if peerData.ConnState == PeerConnected &&
