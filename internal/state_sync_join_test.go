@@ -256,6 +256,10 @@ func TestStateSyncJoinFromPeers(t *testing.T) {
 	}
 }
 
+// noWait is a request timeout below the time that the busy peers of these tests name
+// with RATE_LIMITED, so that the join gives them up at once.
+const noWait = 5 * time.Second
+
 // A pivot that can't be fetched is not the end of the join: the next one on offer
 // is taken, and after all of them the peers are asked again.
 func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
@@ -265,7 +269,7 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		m, err := v11.FetchBundle(ctx, peers, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
-			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: rounds})
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: rounds, RequestTimeout: noWait})
 		if err == nil && m.PivotNumber != 8 {
 			t.Errorf("pivot %d", m.PivotNumber)
 		}
@@ -309,7 +313,7 @@ func TestStateSyncJoinGoesOnToAnotherPivot(t *testing.T) {
 	for name, bad := range map[string]func(proto string, reply []byte) []byte{
 		"rate limited": func(proto string, reply []byte) []byte {
 			if proto == syncwire.ProtocolQMDBManifest {
-				return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+				return syncwire.AppendError(nil, syncwire.CodeRateLimited, "10000")
 			}
 			return reply
 		},
@@ -412,7 +416,7 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 			switch {
 			case proto == syncwire.ProtocolCodeByHash:
 				if asked++; asked <= tc.fails {
-					return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+					return syncwire.AppendError(nil, syncwire.CodeRateLimited, "10000")
 				}
 			case proto == syncwire.ProtocolQMDBManifest && asked > 0:
 				if later++; tc.gone {
@@ -431,7 +435,7 @@ func TestStateSyncJoinHoldsItsPivot(t *testing.T) {
 			return reply
 		})
 		m, err := v11.FetchBundle(context.Background(), []*v11.Peer{peer}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
-			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8, Progress: tc.enough, Far: 4})
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: time.Millisecond, Rounds: 8, Progress: tc.enough, Far: 4, RequestTimeout: noWait})
 		if (err == nil) != tc.ok || asked != tc.asked || later != tc.later || tc.ok && m.PivotNumber != 8 {
 			t.Errorf("%s: %d code requests, want %d; %d manifests later, want %d: %v", tc.name, asked, tc.asked, later, tc.later, err)
 		}
@@ -485,13 +489,13 @@ func TestStateSyncJoinPausesGrow(t *testing.T) {
 		case syncwire.ProtocolQMDBStatus:
 			at = append(at, time.Now())
 		case syncwire.ProtocolQMDBManifest:
-			return syncwire.AppendError(nil, syncwire.CodeRateLimited, "1000")
+			return syncwire.AppendError(nil, syncwire.CodeRateLimited, "10000")
 		}
 		return reply
 	})
 	fetch := func(ctx context.Context, pause time.Duration, rounds int) error {
 		_, err := v11.FetchBundle(ctx, []*v11.Peer{busy}, v11.JoinOptions{Config: f.cfg, Genesis: f.genesis.Hash(),
-			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: pause, Rounds: rounds})
+			Dir: filepath.Join(t.TempDir(), "fetched"), Pause: pause, Rounds: rounds, RequestTimeout: noWait})
 		return err
 	}
 	const pause = 20 * time.Millisecond
