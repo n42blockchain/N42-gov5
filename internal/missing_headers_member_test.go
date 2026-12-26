@@ -216,6 +216,7 @@ func TestMemberWithAMissingHeaderWaitsForIt(t *testing.T) {
 		}
 		m.peer.hold(m.lost, false)
 		waitUntil(t, "nothing is missing any more", func() bool { return !m.needs() })
+		time.Sleep(500 * time.Millisecond) // the round that ended the wait may still send its request
 		asked := m.peer.requests(m.lost)
 		time.Sleep(4500 * time.Millisecond) // two more rounds
 		if n := m.peer.requests(m.lost) - asked; n != 0 {
