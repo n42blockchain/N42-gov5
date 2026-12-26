@@ -80,7 +80,8 @@ func SetEarliestTagDistinct(on bool) { earliestTagDistinct.Store(on) }
 
 func (bn *BlockNumber) UnmarshalJSON(data []byte) error {
 	input := strings.TrimSpace(string(data))
-	if len(input) >= 2 && input[0] == '"' && input[len(input)-1] == '"' {
+	quoted := len(input) >= 2 && input[0] == '"' && input[len(input)-1] == '"'
+	if quoted {
 		input = input[1 : len(input)-1]
 	}
 
@@ -105,7 +106,13 @@ func (bn *BlockNumber) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 
-	blckNum, err := DecodeUint64(input)
+	var blckNum uint64
+	var err error
+	if !quoted && len(input) > 0 && input[0] >= '0' && input[0] <= '9' && !strings.HasPrefix(input, "0x") {
+		blckNum, err = strconv.ParseUint(input, 10, 64) // a plain JSON number, as Otterscan sends it
+	} else {
+		blckNum, err = DecodeUint64(input)
+	}
 	if err != nil {
 		return err
 	}

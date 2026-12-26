@@ -20,6 +20,12 @@ func TestBlockNumberUnmarshalJSON(t *testing.T) {
 		{`"finalized"`, FinalizedBlockNumber, false},
 		{`"safe"`, SafeBlockNumber, false},
 		{`"0x10"`, BlockNumber(16), false},
+		{`91`, BlockNumber(91), false},
+		{`0`, BlockNumber(0), false},
+		{`"91"`, 0, true},
+		{`91.5`, 0, true},
+		{`-1`, 0, true},
+		{`9223372036854775808`, 0, true},
 		{`"bogus"`, 0, true},
 	}
 	for _, c := range cases {
