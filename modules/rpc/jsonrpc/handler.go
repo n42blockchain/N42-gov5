@@ -295,6 +295,17 @@ func (h *handler) handleResponse(msg *jsonrpcMessage) {
 	op.resp <- msg
 }
 
+// maxTextForLog is how much of a call's parameters or result a log line takes: a refused
+// transaction can be as long as the largest request.
+const maxTextForLog = 512
+
+func textForLog[T ~string | ~[]byte](text T) string {
+	if len(text) <= maxTextForLog {
+		return string(text)
+	}
+	return fmt.Sprintf("%s… (%d bytes)", string(text[:maxTextForLog]), len(text))
+}
+
 func (h *handler) handleCallMsg(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage {
 	start := time.Now()
 	switch {
@@ -317,13 +328,17 @@ func (h *handler) handleCallMsg(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessa
 		logFields := []interface{}{
 			"reqid", idForLog{msg.ID},
 			"t", time.Since(start),
-			"p", string(msg.Params),
-			"r", string(resp.Result),
+			"p", textForLog(msg.Params),
+			"r", textForLog(resp.Result),
 		}
 		if resp.Error != nil {
-			logFields = append(logFields, "err", resp.Error.Message)
-			if resp.Error.Data != nil {
-				logFields = append(logFields, "errdata", resp.Error.Data)
+			logFields = append(logFields, "err", textForLog(resp.Error.Message))
+			switch data := resp.Error.Data.(type) {
+			case nil:
+			case string:
+				logFields = append(logFields, "errdata", textForLog(data))
+			default:
+				logFields = append(logFields, "errdata", data)
 			}
 			h.log.Warn("Served "+msg.Method, logFields...)
 			tracing.SetSpanError(span, fmt.Errorf("%s", resp.Error.Message))
