@@ -44,6 +44,7 @@ import (
 	"github.com/n42blockchain/N42/internal"
 	"github.com/n42blockchain/N42/internal/tracers/logger"
 	"github.com/n42blockchain/N42/internal/vm"
+	"github.com/n42blockchain/N42/lib/common/fixedgas"
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/modules/rawdb"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
@@ -527,8 +528,18 @@ func (s *BlockChainAPI) CreateAccessList(ctx context.Context, args TransactionAr
 	}
 
 	// Create message
+	given := args
 	if err := args.setDefaults(ctx, s.api); err != nil {
-		return nil, err
+		if given.Gas != nil {
+			return nil, err
+		}
+		// The gas of a call that fails can't be estimated. It has a list too.
+		gas := hexutil.Uint64(fixedgas.MaxTxnGasLimit)
+		args = given
+		args.Gas = &gas
+		if err := args.setDefaults(ctx, s.api); err != nil {
+			return nil, err
+		}
 	}
 	msg, err := args.ToMessage(s.api.RPCGasCap(), headerBaseFeeBig(header))
 	if err != nil {

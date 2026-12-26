@@ -141,3 +141,20 @@ func TestCreateAccessListForValueTransfer(t *testing.T) {
 	require.NotNil(t, res)
 	require.Empty(t, res.Error)
 }
+
+// A call that fails has an access list, its gas and the reason in the answer.
+func TestCreateAccessListForFailingCall(t *testing.T) {
+	fx := apiXGetChainFixture(t)
+	bcAPI := NewBlockChainAPI(apiXNewAPIForFixture(fx))
+	one := (*hexutil.Big)(big.NewInt(1))
+	// SLOAD(7), then INVALID or REVERT(0, 0) as the code of a creation.
+	for code, reason := range map[string]string{"0x60075450fe": "invalid opcode", "0x6007545060006000fd": "reverted"} {
+		data := hexutil.Bytes(hexutil.MustDecode(code))
+		res, err := bcAPI.CreateAccessList(context.Background(), TransactionArgs{
+			From: avmtypes.FromastAddress(&fx.Senders[0]), Data: &data, MaxPriorityFeePerGas: one, MaxFeePerGas: one}, nil)
+		require.NoError(t, err)
+		require.Contains(t, res.Error, reason)
+		require.NotNil(t, res.Accesslist)
+		require.NotZero(t, res.GasUsed)
+	}
+}
