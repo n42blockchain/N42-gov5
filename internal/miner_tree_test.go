@@ -34,7 +34,7 @@ func newBuilderChain(t *testing.T, n, window uint64) *builderChain {
 	c := &builderChain{histProofChain: newHistProofChain(t, n, window), t: t}
 	c.bc = &BlockChain{ChainDB: c.db, ctx: context.Background(), qmdbEnabled: true, qmdbRootComputer: c.rc,
 		qmdbHistoryRequested: true, chainConfig: &params.ChainConfig{}, engine: transferTestEngine{}}
-	c.bc.blockCache = newBlockLRU(4, 4, 1)
+	c.bc.blockCache = newBlockLRU(4, 4, 0, 1)
 	c.bc.tdCache, _ = lru.New[types.Hash, *uint256.Int](4)
 	c.bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
 	c.view(func(tx kv.Tx) {

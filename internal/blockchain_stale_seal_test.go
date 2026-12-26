@@ -119,7 +119,7 @@ func TestLeaderWriteRefusesARootTheLiveTreeDoesNotReproduce(t *testing.T) {
 			bc := &BlockChain{ChainDB: db, ctx: context.Background(), chainConfig: &params.ChainConfig{},
 				engine: transferTestEngine{}}
 			bc.SetQMDBRootComputer(live)
-			bc.blockCache = newBlockLRU(4, 4, 1)
+			bc.blockCache = newBlockLRU(4, 4, 0, 1)
 			bc.tdCache, _ = lru.New[types.Hash, *uint256.Int](4)
 			bc.futureBlocks, _ = lru.New[types.Hash, *block.Block](4)
 			parent := types.Hash{0xAA}

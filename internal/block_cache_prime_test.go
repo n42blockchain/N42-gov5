@@ -84,7 +84,7 @@ func TestCommitToCanonicalPrimesBlockCacheWhenEnabled(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			cache := newBlockLRU(2, 0, 0)
+			cache := newBlockLRU(2, 0, 0, 0)
 			bc := &BlockChain{ChainDB: db, ctx: ctx, blockCache: cache}
 			bc.currentBlock.Store(parent)
 

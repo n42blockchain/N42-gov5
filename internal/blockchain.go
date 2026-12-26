@@ -124,7 +124,7 @@ func NewBlockChain(ctx context.Context, genesisBlock block.IBlock, engine consen
 		return nil, err
 	}
 
-	blockCache := newBlockLRU(blockCacheLimit, blockCacheMaxTxs, blockCacheMinBlocks)
+	blockCache := newBlockLRU(blockCacheLimit, blockCacheMaxTxs, blockCacheMaxBytes, blockCacheMinBlocks)
 	futureBlocks, _ := lru.New[types.Hash, *block.Block](maxFutureBlocks)
 	strayHeaders, _ := lru.New[types.Hash, strayHeader](maxStrayHeaders)
 	receiptsCache := newReceiptsCache(receiptsCacheLimit, receiptsCacheBudget)

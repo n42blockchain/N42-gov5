@@ -53,7 +53,7 @@ func TestHasBlockAndStateMatchesReadBlockPredicate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cache := newBlockLRU(16, 0, 0)
+	cache := newBlockLRU(16, 0, 0, 0)
 	bc := &BlockChain{ChainDB: db, ctx: ctx, blockCache: cache}
 
 	cases := []struct {

@@ -120,7 +120,7 @@ func TestValidateBodyAcceptsShanghaiBlockBuiltWithLegacyTxRoot(t *testing.T) {
 		ReceiptHash: hash.DeriveSha(block.Receipts(nil)),
 	}
 	blk := testConcreteBlock(header, &block.Body{Txs: []*transaction.Transaction{tx}})
-	blockCache := newBlockLRU(1, 0, 0)
+	blockCache := newBlockLRU(1, 0, 0, 0)
 	validator := &BlockValidator{
 		bc: &BlockChain{
 			ctx:        context.Background(),
