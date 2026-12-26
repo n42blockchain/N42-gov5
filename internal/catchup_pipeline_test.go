@@ -659,6 +659,7 @@ const (
 	cupCrashDirEnv   = "N42_CUP_CRASH_DIR"
 	cupCrashDeferEnv = "N42_CUP_CRASH_DEFER"
 	cupCrashBatchEnv = "N42_CUP_CRASH_BATCH"
+	cupCrashStopEnv  = "N42_CUP_CRASH_STOP" // stand still at this block's notice
 	cupCrashBlocks   = 40
 )
 
@@ -682,6 +683,7 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 		defer n.bc.DeferHistoryForCatchUp()()
 	}
 	k, _ := strconv.Atoi(os.Getenv(cupCrashBatchEnv))
+	stop, _ := strconv.Atoi(os.Getenv(cupCrashStopEnv))
 	n.bc.SetCatchUpPipelineBatch(k)
 	an, _ := cupApplied(t, n)
 	fmt.Printf("resume %d\n", an)
@@ -713,6 +715,10 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 		s0 := start
 		k, err := n.bc.InsertChainCatchUpPipelined(seg, false, func(i int) {
 			g := s0 + i
+			if g > 0 && g+1 == stop {
+				fmt.Printf("stopped %d\n", stop)
+				time.Sleep(time.Hour)
+			}
 			if g > 0 {
 				_ = n.bc.CommitToCanonical(c.blocks[g-1].Hash())
 			}
@@ -724,6 +730,10 @@ func TestCatchUpPipelineCrashChild(t *testing.T) {
 		}
 		start += k
 	}
+	// A kill between the last batch's transaction and its notices leaves the
+	// resumed run nothing to import, and so nothing that commits. A node
+	// commits with the next block; here the newest commit is repeated.
+	_ = n.bc.CommitToCanonical(c.blocks[len(c.blocks)-2].Hash())
 	fmt.Println("done")
 	time.Sleep(time.Hour)
 }
@@ -928,6 +938,64 @@ func cupCrash(t *testing.T, c *cupChain, k int, deferHist bool) {
 	want := cupDump(t, serial.db)
 	db := openP1DB(t, dir)
 	cupRequireSameTables(t, want, cupDump(t, db))
+}
+
+// TestCatchUpPipelineCrashBeforeCommits kills the import when its last batch is
+// durable and none of that batch's blocks is committed yet. After the restart
+// nothing is left to import. The committed head then stands below the applied
+// block, and the lookup rows end at it; the next commit fills both.
+func TestCatchUpPipelineCrashBeforeCommits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns child processes")
+	}
+	c := buildCupChain(t, cupCrashBlocks)
+	for _, k := range []int{1, 8} {
+		t.Run(fmt.Sprintf("batch%d", k), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "crash")
+			// With batches the notice of the first block of the last one, else
+			// that of the last block.
+			at := cupCrashBlocks
+			if k > 1 {
+				at = cupCrashBlocks - k + 1
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCatchUpPipelineCrashChild$", "-test.v")
+			cmd.Env = append(os.Environ(), cupCrashDirEnv+"="+dir, fmt.Sprintf("%s=%d", cupCrashBatchEnv, k), fmt.Sprintf("%s=%d", cupCrashStopEnv, at))
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			seen := false
+			for sc := bufio.NewScanner(out); !seen && sc.Scan(); {
+				seen = sc.Text() == fmt.Sprintf("stopped %d", at)
+			}
+			_ = cmd.Process.Signal(syscall.SIGKILL)
+			_ = cmd.Wait()
+			if !seen {
+				t.Fatalf("the child never reached the notice of block %d", at)
+			}
+			if an := cupCrashCheck(t, dir, c); an != uint64(cupCrashBlocks) {
+				t.Fatalf("applied %d, want %d", an, cupCrashBlocks)
+			}
+			serial := cupOpen(t, filepath.Join(t.TempDir(), "serial"), c)
+			cupSerial(t, serial, c, 0)
+			want := cupDump(t, serial.db)
+
+			n := cupOpen(t, dir, c)
+			if head := n.bc.CurrentBlock().Number64().Uint64(); head != uint64(at-2) {
+				t.Fatalf("committed head %d after the kill, want %d", head, at-2)
+			}
+			if got := len(cupDump(t, n.db)[modules.TxLookup]); got >= len(want[modules.TxLookup]) {
+				t.Fatalf("%d lookup rows after the kill, a serial import has %d: the kill missed its place", got, len(want[modules.TxLookup]))
+			}
+			if err := n.bc.CommitToCanonical(c.blocks[cupCrashBlocks-2].Hash()); err != nil {
+				t.Fatal(err)
+			}
+			cupRequireSameTables(t, want, cupDump(t, n.db))
+		})
+	}
 }
 
 // TestCatchUpPipelineDeferredHistory: with --sync.defer-history as well, the
