@@ -54,7 +54,7 @@ func (n *Node) takeVoidViews() error {
 	case hotstuff.VoidHeadBelow:
 		log.Warn(fmt.Sprintf("void views: head %d is below this store and was not checked", v.Number))
 	case hotstuff.VoidHeadNotHere:
-		log.Warn(fmt.Sprintf("void views: head %d is not here yet", v.Number))
+		log.Warn(fmt.Sprintf("void views: head %d or its CommitQC is not here", v.Number))
 	}
 	hs.SetVoidViews(*v, head != hotstuff.VoidHeadNotHere, func(error) {
 		// The line that names the values is written already.

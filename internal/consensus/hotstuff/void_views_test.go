@@ -482,13 +482,31 @@ func TestVoidStoreThatHoldsOne(t *testing.T) {
 	s.refused("the snapshot's header", &s.v, voidQC(vF+1, types.Hash{1}), voidHeader(t, 9, vL+2, nil))
 }
 
+func TestVoidAnchorCannotReplaceCanonicalHead(t *testing.T) {
+	s := &voidStore{T: t, db: memdb.NewTestDB(t)}
+	s.put(voidHeader(t, 7, vL-1, nil))
+	head := voidHeader(t, 7, vL, nil)
+	v := testVoid(head.Hash())
+	s.refused("canonical", &v, voidQC(vL, v.Hash), head)
+}
+
 // Stores that do not hold the head.
 func TestVoidHeadElsewhere(t *testing.T) {
 	head := voidHeader(t, 7, vL, voidQC(vL-1, types.Hash{6}))
 	v := testVoid(head.Hash())
 	empty := func() *voidStore { return &voidStore{T: t, db: memdb.NewTestDB(t), head: head, v: v} }
 
-	if _, at, err := empty().take(&v, nil); err != nil || at != VoidHeadNotHere {
+	s := empty()
+	if _, at, err := s.take(&v, nil); err != nil || at != VoidHeadNotHere {
+		t.Fatal(at, err)
+	}
+	// A restart between the head and its certificate must still check Low.
+	s.put(head)
+	if _, at, err := s.take(nil, nil); err != nil || at != VoidHeadNotHere {
+		t.Fatal(at, err)
+	}
+	s.put(voidHeader(t, 8, vF+1, voidQC(vL, v.Hash)))
+	if _, at, err := s.take(nil, nil); err != nil || at != VoidHeadChecked {
 		t.Fatal(at, err)
 	}
 	// A bundle whose anchor is the head: it is no canonical block yet.

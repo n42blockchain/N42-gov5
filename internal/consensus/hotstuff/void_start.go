@@ -36,7 +36,7 @@ type VoidHead int
 const (
 	VoidHeadChecked VoidHead = iota // its hash and view are right
 	VoidHeadBelow                   // the store begins above it
-	VoidHeadNotHere                 // the store ends below it
+	VoidHeadNotHere                 // the store lacks the head or its CommitQC
 )
 
 // StoredCert is a certificate that a store holds, and the place it lies in.
@@ -158,6 +158,9 @@ func (v *VoidViews) fits(tx kv.Tx, anchorQC *QuorumCertificate, anchorHeaders []
 		}
 		number := h.Number.Uint64()
 		if top = max(top, number); number == v.Number {
+			if headHash != (types.Hash{}) && headHash != h.Hash() {
+				return refuse("the snapshot disagrees with the canonical hash at block %d", number)
+			}
 			headHash = h.Hash()
 		}
 		if low == nil || number < low.Number.Uint64() {
@@ -177,7 +180,11 @@ func (v *VoidViews) fits(tx kv.Tx, anchorQC *QuorumCertificate, anchorHeaders []
 				}
 			}
 		}
-		if !known && !taken {
+		if !known {
+			if taken {
+				// The setting can predate both the head and its certificate.
+				return VoidHeadNotHere, nil
+			}
 			return refuse("no certificate on the head %d is stored here, so its view %d can't be checked", v.Number, v.Low)
 		}
 		return VoidHeadChecked, nil
