@@ -13,6 +13,7 @@ import (
 
 	"github.com/holiman/uint256"
 
+	"github.com/n42blockchain/N42/common"
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/transaction"
@@ -86,9 +87,9 @@ func environmentCode() (code []byte, words int) {
 	return code, words
 }
 
-// environmentChain is a chain on the HotStuff engine with every fork active and
-// code at probe.
-func environmentChain(t *testing.T, probe types.Address, code []byte) *mnTChainFixture {
+// environmentChain is a chain on the HotStuff engine with every fork active,
+// unless change says otherwise, and code at probe.
+func environmentChain(t *testing.T, probe types.Address, code []byte, change ...func(*params.ChainConfig)) *mnTChainFixture {
 	t.Helper()
 	engineCfg := new(params.ChainConfig)
 	engine := hotstuff.New(nil, engineCfg)
@@ -107,6 +108,9 @@ func environmentChain(t *testing.T, probe types.Address, code []byte) *mnTChainF
 		alloc[vm2.BuilderDepositRequestsAddress] = conf.GenesisAccount{Balance: "0x0", Nonce: 1, Code: []byte{0x00}}
 		alloc[vm2.BuilderExitRequestsAddress] = conf.GenesisAccount{Balance: "0x0", Nonce: 1, Code: []byte{0x00}}
 		alloc[probe] = conf.GenesisAccount{Balance: "0x7", Nonce: 1, Code: code}
+		for _, c := range change {
+			c(cfg)
+		}
 		*engineCfg = *cfg
 	})
 }
@@ -231,10 +235,20 @@ func TestFollowerCreditsTheAddressOfTheLeader(t *testing.T) {
 // the state below it, as a follower does.
 func leadAndFollow(t *testing.T, f *mnTChainFixture, txs []*transaction.Transaction) (led *task, blk *block.Block, receipts block.Receipts) {
 	t.Helper()
-	w := mnTBareWorker(t, f, &mnTStubTxsPool{pending: mnTByAddr(f.Senders[0], txs...)})
+	return leadAndFollowPool(t, f, &mnTStubTxsPool{pending: mnTByAddr(f.Senders[0], txs...)}, len(txs))
+}
+
+// leadAndFollowPool is leadAndFollow with the leader's pool given; the block must
+// have want transactions.
+func leadAndFollowPool(t *testing.T, f *mnTChainFixture, pool common.ITxsPool, want int, set ...func(*worker)) (led *task, blk *block.Block, receipts block.Receipts) {
+	t.Helper()
+	w := mnTBareWorker(t, f, pool)
 	w.coinbase, w.resubmitAdjustCh = f.Coinbase, make(chan *intervalAdjust, 10)
+	for _, s := range set {
+		s(w)
+	}
 	atomic.StoreInt32(&w.running, 1)
-	if err := w.commitWork(nil, false, time.Now().Unix(), types.Hash{}, false, time.Time{}); err != nil {
+	if err := w.commitWorkGuarded(&newWorkReq{base: w.committedBase(), timestamp: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -242,8 +256,8 @@ func leadAndFollow(t *testing.T, f *mnTChainFixture, txs []*transaction.Transact
 	default:
 		t.Fatal("no block was built")
 	}
-	if len(led.receipts) != len(txs) {
-		t.Fatalf("%d transactions in the block, want %d", len(led.receipts), len(txs))
+	if len(led.receipts) != want {
+		t.Fatalf("%d transactions in the block, want %d", len(led.receipts), want)
 	}
 
 	raw, err := rlp.EncodeToBytes(led.block)

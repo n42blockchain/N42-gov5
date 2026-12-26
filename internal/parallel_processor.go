@@ -210,17 +210,19 @@ var ErrParallelNotApplicable = errors.New("parallel build not applicable")
 
 // parallelRun is the outcome of one Block-STM execution of a transaction
 // list. In strict mode every transaction succeeded; in lenient mode the
-// failed ones (a nonce, funds or gas pre-check) are dropped -- they wrote
+// failed ones (a nonce, funds or gas pre-check, or logs no valid block may
+// contain: Invalidating) are dropped -- they wrote
 // nothing, so the state is exactly what the survivors alone produce -- and
 // Included/Receipts hold the survivors in order with cumulative gas and
 // indices renumbered.
 type parallelRun struct {
-	Included []*transaction.Transaction
-	Receipts block.Receipts
-	Logs     []*block.Log
-	UsedGas  uint64
-	Failed   int
-	Nopay    map[types.Address]*uint256.Int
+	Included     []*transaction.Transaction
+	Receipts     block.Receipts
+	Logs         []*block.Log
+	UsedGas      uint64
+	Failed       int
+	Invalidating []types.Hash
+	Nopay        map[types.Address]*uint256.Int
 }
 
 // parallelRulesUnsupported reports whether h runs under rules the parallel
@@ -444,6 +446,10 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 		wc.evm = vm2.NewEVM(blockContext, evmtypes.TxContext{}, wc.ibs, chainConfig, cfg)
 		return wc, tx.Rollback, nil
 	}
+	var check logCheck
+	if lenient {
+		check = builderLogCheck(chainConfig, concreteHeader)
+	}
 	executor = parallel.NewExecutorWithWorkerSetup(numTxs, parallelWorkers(), setup, func(ctx any, txIndex int, rw *parallel.ReadWriteSet) error {
 		tx := txs[txIndex]
 		wc, ok := ctx.(*workerCtx)
@@ -476,7 +482,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 				fees = append(fees, deferredFee{recipient: recipient, amount: amount.Clone()})
 			}
 		}
-		receipt, gasUsed, logs, err := parallelApplyTx(chainConfig, p.engine, gp, txIBS, pWriter, concreteHeader, tx, vmenv, cfg, sink, signer)
+		receipt, gasUsed, logs, err := parallelApplyTx(chainConfig, p.engine, gp, txIBS, pWriter, concreteHeader, tx, vmenv, cfg, sink, signer, check)
 		if serr := txIBS.Error(); serr != nil {
 			// A failed read was served as an empty value: whatever the
 			// transaction returned says nothing about it.
@@ -576,7 +582,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	}
 
 	// Strict: any transaction failure fails the block. Lenient: a failed
-	// candidate wrote nothing (the failure is a pre-check, before FinalizeTx),
+	// candidate wrote nothing (the failure is a check before FinalizeTx),
 	// so it is dropped and the survivors are renumbered.
 	failed := 0
 	// Why the lenient run dropped what it dropped. Round 35r's A2 leg had a
@@ -585,6 +591,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	// reason. Counted by class so the log line answers that next time.
 	var failNonceLow, failNonceHigh, failFunds, failFeeCap, failOther int
 	var failSample error
+	var invalidating []types.Hash
 	for i, r := range results {
 		if r.Err == nil {
 			continue
@@ -594,6 +601,9 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 				i, concreteHeader.Number.Uint64(), txs[i].Hash().String(), r.Err)
 		}
 		failed++
+		if errors.Is(r.Err, ErrTxInvalidatesBlock) {
+			invalidating = append(invalidating, txs[i].Hash())
+		}
 		switch {
 		case errors.Is(r.Err, ErrNonceTooLow):
 			failNonceLow++
@@ -813,7 +823,7 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 			"wkWallMaxMs", wkStats.WallMaxMs, "wkWallMinMs", wkStats.WallMinMs, "wkWallMeanMs", wkStats.WallMeanMs, "wkQMax", wkStats.QMax, "wkQMin", wkStats.QMin, "wkSetupMs", wkStats.SetupMs, "wkMvsWrMs", wkStats.MvsWriteMs, "wkMvsDelMs", wkStats.MvsDeleteMs)
 	}
 
-	return &parallelRun{Included: included, Receipts: receipts, Logs: allLogs, UsedGas: usedGas, Failed: failed, Nopay: nopay}, nil
+	return &parallelRun{Included: included, Receipts: receipts, Logs: allLogs, UsedGas: usedGas, Failed: failed, Invalidating: invalidating, Nopay: nopay}, nil
 }
 
 // parallelApplyTx executes a single transaction in the parallel context.
@@ -831,6 +841,7 @@ func parallelApplyTx(
 	cfg vm2.Config,
 	sink FeeSink,
 	signer transaction.Signer,
+	check logCheck,
 ) (*block.Receipt, uint64, []*block.Log, error) {
 	headerNumber, err := requireHeaderNumber(header, "header number unavailable")
 	if err != nil {
@@ -858,6 +869,11 @@ func parallelApplyTx(
 		return nil, 0, nil, err
 	}
 
+	if check != nil { // before anything is written
+		if err = check(ibs.GetLogs(tx.Hash())); err != nil {
+			return nil, 0, nil, err
+		}
+	}
 	if err = ibs.FinalizeTx(rules, stateWriter); err != nil {
 		return nil, 0, nil, err
 	}

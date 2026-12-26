@@ -2436,6 +2436,15 @@ func (w *worker) workLoop(recommit time.Duration) error {
 	}
 }
 
+// dropInvalidating takes a transaction that would make its block invalid out of
+// the pool, so that the next build does not run it again.
+func (w *worker) dropInvalidating(h types.Hash, err error) {
+	log.Warn("miner: transaction left out, it would make the block invalid", "hash", h, "err", err)
+	if pool, ok := w.txsPool.(interface{ DropTx(types.Hash) }); ok {
+		pool.DropTx(h)
+	}
+}
+
 // parallelFillEnabled gates the builder's Block-STM fill (N42_MINER_PARALLEL_FILL=1).
 func parallelFillEnabled() bool { return os.Getenv("N42_MINER_PARALLEL_FILL") == "1" }
 
@@ -2622,7 +2631,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		if balCap != nil {
 			balCap.BeginTx(txn.Hash())
 		}
-		receipt, _, err := internal.ApplyTransactionWithEVM(vmenv, w.chainConfig, w.engine, env.gasPool, ibs, writer, env.header, txn, &header.GasUsed, vmConfig)
+		receipt, _, err := internal.ApplyTransactionForBuild(vmenv, w.chainConfig, w.engine, env.gasPool, ibs, writer, env.header, txn, &header.GasUsed, vmConfig)
 		if err != nil {
 			if balCap != nil {
 				balCap.DiscardTx()
@@ -2883,7 +2892,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			// recorder, and drop candidates that fail their pre-check.
 			markReadLogDiverged(ibs)
 			tRun := time.Now()
-			included, receipts, usedGas, failed, perr := bc.BuildParallel(header, candidates, ibs, blockHashes.Get)
+			included, receipts, usedGas, failed, invalidating, perr := bc.BuildParallel(header, candidates, ibs, blockHashes.Get)
+			for _, h := range invalidating {
+				w.dropInvalidating(h, internal.ErrTxInvalidatesBlock)
+			}
 			if perr == nil && failed > 0 && w.chainConfig.IsDeferredExecution(header.Time) {
 				// Diagnostic: the pick admitted every candidate by the vote
 				// check; a dropped one must not have broken it.
@@ -3013,6 +3025,10 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 			// later nonces are gated behind it.
 			popIncl++
 			txSet.Pop()
+		case errors.Is(err, internal.ErrTxInvalidatesBlock):
+			popOther++
+			w.dropInvalidating(tx.Hash(), err)
+			txSet.Pop() // the later nonces are gated behind it
 		case errors.Is(err, consensus.ErrInternal):
 			// A fault of this node, not of the transaction; the later nonces
 			// would need the same reads.

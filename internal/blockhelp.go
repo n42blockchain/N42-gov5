@@ -19,6 +19,7 @@ package internal
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -172,6 +173,31 @@ func CollectDepositExecutionRequests(receipts block.Receipts, depositContract ty
 		}
 	}
 	return appendExecutionRequest(nil, vm.DepositRequestType, serialized), nil
+}
+
+// ErrTxInvalidatesBlock marks a transaction that runs, but whose logs no valid
+// block may contain. Only a builder gets it, and leaves the transaction out.
+var ErrTxInvalidatesBlock = errors.New("transaction makes its block invalid")
+
+// logCheck judges a transaction by its logs before its state is finalized.
+type logCheck func([]*block.Log) error
+
+// builderLogCheck is the block end's rule for logs (EIP-6110), asked for each
+// transaction. A follower asks it once, for the whole block.
+func builderLogCheck(config *params.ChainConfig, header *block.Header) logCheck {
+	if !config.IsPrague(header.Time) {
+		return nil
+	}
+	contract := config.DepositContract()
+	return func(logs []*block.Log) error {
+		if len(logs) == 0 {
+			return nil
+		}
+		if _, err := CollectDepositExecutionRequests(block.Receipts{{Logs: logs}}, contract); err != nil {
+			return fmt.Errorf("%w: %w", ErrTxInvalidatesBlock, err)
+		}
+		return nil
+	}
 }
 
 // ProcessBeaconBlockRoot applies the EIP-4788 system call before block transaction execution.

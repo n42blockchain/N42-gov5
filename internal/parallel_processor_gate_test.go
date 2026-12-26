@@ -35,7 +35,7 @@ func TestBuildParallelRejectsTxTouchingFeeRecipient(t *testing.T) {
 
 func TestBlockChainBuildParallelRejectsNonStateProcessor(t *testing.T) {
 	bc := &BlockChain{} // process is nil, not a *StateProcessor
-	_, _, _, _, err := bc.BuildParallel(&block.Header{}, nil, nil, nil)
+	_, _, _, _, _, err := bc.BuildParallel(&block.Header{}, nil, nil, nil)
 	if err != ErrParallelNotApplicable {
 		t.Fatalf("BuildParallel() with no process = %v, want ErrParallelNotApplicable", err)
 	}

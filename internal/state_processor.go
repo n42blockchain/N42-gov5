@@ -393,7 +393,7 @@ func HeaderGasUsed(config *params.ChainConfig, header *block.Header, gp *common.
 }
 
 // applyTransaction applies a single transaction and returns its receipt.
-func applyTransaction(config *params.ChainConfig, engine consensus.Engine, gp *common.GasPool, ibs *state.IntraBlockState, stateWriter state.StateWriter, header *block.Header, tx *transaction.Transaction, usedGas *uint64, evm vm2.VMInterface, cfg vm2.Config) (*block.Receipt, []byte, error) {
+func applyTransaction(config *params.ChainConfig, engine consensus.Engine, gp *common.GasPool, ibs *state.IntraBlockState, stateWriter state.StateWriter, header *block.Header, tx *transaction.Transaction, usedGas *uint64, evm vm2.VMInterface, cfg vm2.Config, check logCheck) (*block.Receipt, []byte, error) {
 	headerNumber, err := requireHeaderNumber(header, "header number unavailable")
 	if err != nil {
 		return nil, nil, err
@@ -416,6 +416,11 @@ func applyTransaction(config *params.ChainConfig, engine consensus.Engine, gp *c
 	result, err := ApplyMessage(evm, &msg, gp, true, false)
 	if err != nil {
 		return nil, nil, err
+	}
+	if check != nil { // while the journal can still undo the transaction
+		if err = check(ibs.GetLogs(tx.Hash())); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err = ibs.FinalizeTx(rules, stateWriter); err != nil {
 		return nil, nil, err
@@ -452,7 +457,7 @@ func ApplyTransaction(config *params.ChainConfig, blockHashFunc func(n uint64) t
 	blockContext := NewEVMBlockContext(header, blockHashFunc, engine, config, author)
 	vmenv := vm2.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, cfg)
 
-	return applyTransaction(config, engine, gp, ibs, stateWriter, header, tx, usedGas, vmenv, cfg)
+	return applyTransaction(config, engine, gp, ibs, stateWriter, header, tx, usedGas, vmenv, cfg, nil)
 }
 
 // ApplyTransactionWithEVM applies a transaction reusing a pre-built EVM.
@@ -461,7 +466,14 @@ func ApplyTransaction(config *params.ChainConfig, blockHashFunc func(n uint64) t
 // are reset via EVM.Reset before execution. Used by block execution, mining,
 // and witness replay to avoid constructing an interpreter per transaction.
 func ApplyTransactionWithEVM(evm vm2.VMInterface, config *params.ChainConfig, engine consensus.Engine, gp *common.GasPool, ibs *state.IntraBlockState, stateWriter state.StateWriter, header *block.Header, tx *transaction.Transaction, usedGas *uint64, cfg vm2.Config) (*block.Receipt, []byte, error) {
-	return applyTransaction(config, engine, gp, ibs, stateWriter, header, tx, usedGas, evm, cfg)
+	return applyTransaction(config, engine, gp, ibs, stateWriter, header, tx, usedGas, evm, cfg, nil)
+}
+
+// ApplyTransactionForBuild is ApplyTransactionWithEVM for a block builder: a
+// transaction whose logs would make the block invalid gives
+// ErrTxInvalidatesBlock. The caller reverts to its snapshot, as after any error.
+func ApplyTransactionForBuild(evm vm2.VMInterface, config *params.ChainConfig, engine consensus.Engine, gp *common.GasPool, ibs *state.IntraBlockState, stateWriter state.StateWriter, header *block.Header, tx *transaction.Transaction, usedGas *uint64, cfg vm2.Config) (*block.Receipt, []byte, error) {
+	return applyTransaction(config, engine, gp, ibs, stateWriter, header, tx, usedGas, evm, cfg, builderLogCheck(config, header))
 }
 
 // NewStateReaderWriter creates a new state reader and writer pair.

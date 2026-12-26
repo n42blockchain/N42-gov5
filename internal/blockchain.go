@@ -489,17 +489,18 @@ func (bc *BlockChain) QMDBEnabled() bool { return bc.qmdbEnabled }
 // per block.
 // BuildParallel runs the builder's candidate list through Block-STM on ibs
 // (lenient: failed candidates are dropped) and returns the survivors with
-// their receipts. See StateProcessor.BuildParallel.
-func (bc *BlockChain) BuildParallel(header *block.Header, txs []*transaction.Transaction, ibs *state.IntraBlockState, blockHashFunc func(n uint64) types.Hash) (included []*transaction.Transaction, receipts block.Receipts, usedGas uint64, failed int, err error) {
+// their receipts, and those dropped because they would make the block
+// invalid. See StateProcessor.BuildParallel.
+func (bc *BlockChain) BuildParallel(header *block.Header, txs []*transaction.Transaction, ibs *state.IntraBlockState, blockHashFunc func(n uint64) types.Hash) (included []*transaction.Transaction, receipts block.Receipts, usedGas uint64, failed int, invalidating []types.Hash, err error) {
 	sp, ok := bc.process.(*StateProcessor)
 	if !ok || sp == nil {
-		return nil, nil, 0, 0, ErrParallelNotApplicable
+		return nil, nil, 0, 0, nil, ErrParallelNotApplicable
 	}
 	run, err := sp.BuildParallel(header, txs, ibs, blockHashFunc)
 	if err != nil {
-		return nil, nil, 0, 0, err
+		return nil, nil, 0, 0, nil, err
 	}
-	return run.Included, run.Receipts, run.UsedGas, run.Failed, nil
+	return run.Included, run.Receipts, run.UsedGas, run.Failed, run.Invalidating, nil
 }
 
 // logStartupStateFingerprint prints, on every node, what the startup repair

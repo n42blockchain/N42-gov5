@@ -60,14 +60,14 @@ func TestFinalizeBlockExecutionRejectsNilHeaderNumber(t *testing.T) {
 }
 
 func TestApplyTransactionRejectsNilHeaderNumber(t *testing.T) {
-	_, _, err := applyTransaction(&params.ChainConfig{}, nil, nil, nil, nil, &block.Header{}, nil, nil, nil, vm2.Config{})
+	_, _, err := applyTransaction(&params.ChainConfig{}, nil, nil, nil, nil, &block.Header{}, nil, nil, nil, vm2.Config{}, nil)
 	if err == nil || err.Error() != "header number unavailable" {
 		t.Fatalf("applyTransaction() error = %v", err)
 	}
 }
 
 func TestParallelApplyTxRejectsNilHeaderNumber(t *testing.T) {
-	_, _, _, err := parallelApplyTx(&params.ChainConfig{}, nil, nil, nil, nil, &block.Header{}, nil, nil, vm2.Config{}, nil, nil)
+	_, _, _, err := parallelApplyTx(&params.ChainConfig{}, nil, nil, nil, nil, &block.Header{}, nil, nil, vm2.Config{}, nil, nil, nil)
 	if err == nil || err.Error() != "header number unavailable" {
 		t.Fatalf("parallelApplyTx() error = %v", err)
 	}
