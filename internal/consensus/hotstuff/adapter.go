@@ -830,6 +830,12 @@ func (h *HotStuff) Prepare(chain consensus.ChainHeaderReader, iHeader block.IHea
 	if header.ParentBeaconRoot == nil && h.chainConfig != nil && h.chainConfig.IsCancunAt(header.Number.Uint64(), header.Time) {
 		header.ParentBeaconRoot = new(types.Hash)
 	}
+	// EIP-7843: the slot is part of what the transactions see, so it stands in
+	// the header before they run.
+	if h.chainConfig != nil && h.chainConfig.IsGlamsterdam(header.Time) {
+		slot := NativeSlotNumber(header)
+		header.SlotNumber = &slot
+	}
 
 	return nil
 }
