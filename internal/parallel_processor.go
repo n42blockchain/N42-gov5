@@ -740,6 +740,9 @@ func (p *StateProcessor) runParallel(concreteHeader *block.Header, blockHash typ
 	totals := make(map[types.Address]*uint256.Int, len(feeRecipients))
 	var order []types.Address
 	for i := 0; i < numTxs; i++ {
+		if results[i].Err != nil {
+			continue // dropped: it pays nothing, even if it ran
+		}
 		for _, f := range txResults[i].fees {
 			t, ok := totals[f.recipient]
 			if !ok {
