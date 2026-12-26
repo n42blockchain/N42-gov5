@@ -283,6 +283,13 @@ func RPCMarshalHeader(head block.IHeader, cfg *params.ChainConfig) map[string]in
 	return result
 }
 
+// MarshalHeader renders the header of a new head, for newHeads.
+func (n *API) MarshalHeader(head block.IHeader) map[string]interface{} {
+	fields := RPCMarshalHeader(head, n.GetChainConfig())
+	delete(fields, "withdrawals") // a list of the body, not known here
+	return fields
+}
+
 // rpcBlockSize returns the length of the block's wire encoding
 // (block.Block.EncodeRLP: header and full body).
 func rpcBlockSize(b block.IBlock) (uint64, bool) {

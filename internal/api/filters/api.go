@@ -280,7 +280,7 @@ func (filterApi *FilterAPI) NewHeads(ctx context.Context) (*jsonrpc.Subscription
 		for {
 			select {
 			case h := <-headers:
-				notifier.Notify(rpcSub.ID, avmtypes.FromN42Header(h))
+				notifier.Notify(rpcSub.ID, filterApi.pushedHeader(h))
 			case <-rpcSub.Err():
 				headersSub.Unsubscribe()
 				return
@@ -292,6 +292,22 @@ func (filterApi *FilterAPI) NewHeads(ctx context.Context) (*jsonrpc.Subscription
 	}()
 
 	return rpcSub, nil
+}
+
+// headerMarshaler is an Api that renders a header as its own calls do.
+type headerMarshaler interface {
+	MarshalHeader(h block.IHeader) map[string]interface{}
+}
+
+// pushedHeader is what a newHeads subscriber gets: the header with the block's own hash, so
+// that the subscriber can look the block up and link it to the next one.
+func (filterApi *FilterAPI) pushedHeader(h block.IHeader) interface{} {
+	if m, ok := filterApi.api.(headerMarshaler); ok {
+		if fields := m.MarshalHeader(h); fields != nil {
+			return fields
+		}
+	}
+	return avmtypes.FromN42Header(h)
 }
 
 // Logs creates a subscription that fires for all new log that match the given filter criteria.
