@@ -566,6 +566,14 @@ func (pool *TxsPool) add(tx *transaction.Transaction, local bool, accounts map[t
 	return replaced, nil
 }
 
+// DropTx takes one transaction out of the pool; the sender's later ones go back
+// to the queue.
+func (pool *TxsPool) DropTx(hash types.Hash) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.removeTx(hash, true)
+}
+
 // removeTx removes a single transaction from the queue, moving all subsequent
 // transactions back to the future queue.
 func (pool *TxsPool) removeTx(hash types.Hash, outofbound bool) {

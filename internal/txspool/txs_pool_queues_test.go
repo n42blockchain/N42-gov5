@@ -340,3 +340,28 @@ func TestAccountsForEmptyInputs(t *testing.T) {
 		t.Fatalf("expected nil for empty input, got %v", got)
 	}
 }
+
+// A dropped transaction is gone, and the sender's later ones wait again.
+func TestDropTx(t *testing.T) {
+	pool, _ := newTestQueuesPool(t)
+	addr := types.Address{0x03}
+	txs := []*transaction.Transaction{newTestTxWithFrom(0, 10, addr), newTestTxWithFrom(1, 10, addr), newTestTxWithFrom(2, 10, addr)}
+	for _, tx := range txs {
+		pool.all.Add(tx, false)
+		pool.priced.Put(tx, false)
+		if !pool.promoteTx(addr, tx.Hash(), tx) {
+			t.Fatal("not promoted")
+		}
+	}
+	pool.DropTx(txs[1].Hash())
+	pool.DropTx(types.Hash{0xff}) // unknown: nothing happens
+	if pool.Has(txs[1].Hash()) || !pool.Has(txs[0].Hash()) || !pool.Has(txs[2].Hash()) {
+		t.Error("the wrong transaction was dropped")
+	}
+	if p, q := pool.pending[addr].Len(), pool.queue[addr].Len(); p != 1 || q != 1 {
+		t.Errorf("%d pending and %d queued, want 1 and 1", p, q)
+	}
+	if n := pool.Nonce(addr); n != 1 {
+		t.Errorf("next nonce %d, want 1", n)
+	}
+}
