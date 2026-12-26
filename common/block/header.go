@@ -446,9 +446,26 @@ func (h *Header) parseTrailer(t []byte) {
 	_ = pos
 }
 
+// CopyHeader returns a deep copy of h without its remembered hash. It names
+// the fields one by one, because a copy of the whole struct would read that
+// hash while another goroutine may be storing it. A new field belongs here too
+// (TestCopyHeaderTakesEveryField).
 func CopyHeader(h *Header) *Header {
-	cpy := *h
-	cpy.hash = atomic.Value{}
+	cpy := Header{
+		ParentHash:  h.ParentHash,
+		UncleHash:   h.UncleHash,
+		Coinbase:    h.Coinbase,
+		Root:        h.Root,
+		TxHash:      h.TxHash,
+		ReceiptHash: h.ReceiptHash,
+		Bloom:       h.Bloom,
+		GasLimit:    h.GasLimit,
+		GasUsed:     h.GasUsed,
+		Time:        h.Time,
+		Extra:       h.Extra,
+		MixDigest:   h.MixDigest,
+		Nonce:       h.Nonce,
+	}
 
 	cpy.Difficulty = uint256.NewInt(0)
 	if h.Difficulty != nil {
