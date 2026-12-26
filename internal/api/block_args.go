@@ -146,6 +146,9 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 			}
 		}
 		fields["rewards"] = rewards
+		if w := rewardWithdrawals(cfg, uint256ToUint64OrZero(block.Number64()), body); len(w) > 0 {
+			fields["withdrawals"] = w
+		}
 	}
 
 	td := chain.GetTd(block.Hash(), block.Number64())
@@ -158,6 +161,28 @@ func RPCMarshalBlock(block block.IBlock, chain common.IBlockChain, cfg *params.C
 	fields["uncles"] = uncleHashes
 
 	return fields, nil
+}
+
+// rewardWithdrawals shows the rewards of a Profile 1 block as withdrawals, the
+// form explorers read. It is display only: blocks and roots don't change. An
+// explorer takes the index as unique in the whole chain, and a block has at
+// most two rewards, so the index is 2 x height + place. Amounts are in gwei.
+func rewardWithdrawals(cfg *params.ChainConfig, number uint64, body block.IBody) []*Withdrawal {
+	if body == nil || !cfg.IsProfile1() || cfg.HotStuff == nil || cfg.HotStuff.EthELCompat {
+		return nil
+	}
+	var list []*Withdrawal
+	for i, r := range body.Reward() {
+		if r == nil || r.Amount == nil || r.Amount.IsZero() {
+			continue
+		}
+		list = append(list, &Withdrawal{
+			Index:   hexutil.Uint64(2*number + uint64(i)),
+			Address: r.Address,
+			Amount:  hexutil.Uint64(new(uint256.Int).Div(r.Amount, uint256.NewInt(params.GWei)).Uint64()),
+		})
+	}
+	return list
 }
 
 // newRPCTransactionFromBlockHash returns a transaction that will serialize to the RPC representation.
