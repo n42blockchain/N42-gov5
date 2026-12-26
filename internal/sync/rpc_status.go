@@ -239,7 +239,7 @@ func (s *Service) statusRPCHandler(ctx context.Context, msg interface{}, stream 
 // briefly (statusKickTries x statusKickEvery) until a catch-up moves the head
 // or the head reaches the advertised height. One kicker runs at a time.
 func (s *Service) catchUpOnStatus(m *sync_pb.Status) {
-	if s.cfg.blockImportNotifier == nil || m == nil {
+	if s.importNotifier() == nil || m == nil {
 		return
 	}
 	self := currentBlockNumber(s.cfg.chain)

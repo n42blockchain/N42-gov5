@@ -117,7 +117,7 @@ func (s *Service) FetchBlockByHash(hash types.Hash) { s.fetchBlockByHash(hash, a
 // nobody takes headers, on a node without a consensus service or before it is set, it is
 // FetchBlockByHash: the import finds a block beside the committed chain.
 func (s *Service) FetchForCommittedHead(hash types.Hash) {
-	n, ok := s.cfg.blockImportNotifier.(CommittedHeaderNotifier)
+	n, ok := s.importNotifier().(CommittedHeaderNotifier)
 	if !ok {
 		s.FetchBlockByHash(hash)
 		return
@@ -323,7 +323,7 @@ func (s *Service) BlockApplied(hash types.Hash, number uint64) bool {
 // notifyAppliedReplay reports the last block a chain-align replay applied when
 // it stopped short of its target.
 func (s *Service) notifyAppliedReplay(blk block.IBlock) {
-	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+	if n := s.importNotifier(); n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 }
@@ -346,7 +346,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 	// the engine. A block that is merely STORED falls through to the
 	// walk-back — it still needs its ancestors executed.
 	if s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
-		if n := s.cfg.blockImportNotifier; n != nil {
+		if n := s.importNotifier(); n != nil {
 			n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 		}
 		s.profile1CheckImported(blk)
@@ -418,7 +418,7 @@ func (s *Service) alignAndImport(blk block.IBlock, maxView uint64) {
 		return
 	}
 	log.Info("fetch-on-miss: aligned and imported", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "walkback", len(pending))
-	if n := s.cfg.blockImportNotifier; n != nil {
+	if n := s.importNotifier(); n != nil {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	s.profile1CheckImported(blk)

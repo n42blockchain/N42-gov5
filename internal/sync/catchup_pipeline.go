@@ -38,7 +38,7 @@ const catchUpPipeMaxRun = 128
 // loop keeps. It returns how many blocks are imported and reported; the
 // error is the chain's (internal.ErrCatchUpPipeFallback: continue serially).
 func (s *Service) insertCatchUpPipelined(pc catchUpPipeliner, blocks []block.IBlock, authorized bool, commits *rangeCommits) (int, error) {
-	notifier := s.cfg.blockImportNotifier
+	notifier := s.importNotifier()
 	splitter, _ := notifier.(catchUpPipelineSplitter)
 	split := func(a, b block.IHeader) bool {
 		if splitter == nil {

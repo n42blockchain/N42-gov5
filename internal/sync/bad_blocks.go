@@ -107,9 +107,9 @@ func (s *Service) insertCatchUpBlocksMode(ctx context.Context, blocks []block.IB
 // noteCertifiedRange tells the consensus service, or the source of the block names on a node
 // without one, that every block of an anchored range is at or below a certified one.
 func (s *Service) noteCertifiedRange(blocks []block.IBlock, anchored bool) {
-	to, ok := s.cfg.blockImportNotifier.(CertifiedRangeTaker)
+	to, ok := s.importNotifier().(CertifiedRangeTaker)
 	if !ok {
-		to, ok = s.cfg.blockNamer.(CertifiedRangeTaker)
+		to, ok = s.blockNamer().(CertifiedRangeTaker)
 	}
 	if !ok || !anchored || len(blocks) == 0 {
 		return
@@ -138,7 +138,7 @@ func (s *Service) insertCatchUpBlocksThen(ctx context.Context, blocks []block.IB
 	// mirrors the live push path and lets a lagging node catch up ACROSS
 	// reconfigurations. Verify/execute of a single sequential block is equivalent
 	// to the batch; only the ordering relative to engine advancement changes.
-	notifier := s.cfg.blockImportNotifier
+	notifier := s.importNotifier()
 	if release := s.deferCatchUpHistory(blocks); release != nil {
 		defer release()
 	}

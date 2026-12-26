@@ -46,7 +46,7 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 	// deferredCheck below are completely unaffected either way.
 	pid := stream.Conn().RemotePeer()
 	notify := func(h *block.Header) {
-		if n := s.cfg.blockImportNotifier; n != nil && h.Number != nil {
+		if n := s.importNotifier(); n != nil && h.Number != nil {
 			n.NotifyBlockHeaderKnown(h.Hash(), h.ParentHash, h.Number.Uint64())
 		}
 	}
@@ -84,7 +84,7 @@ func (s *Service) blockPushStreamHandler(stream network.Stream) {
 	// import-gated vote (alignment is driven by the engine's per-proposal
 	// fetch-on-miss, not by every re-push, to avoid unwind storms).
 	if s.cfg.chain.HasBlock(blk.Hash(), blk.Number64().Uint64()) {
-		if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+		if n := s.importNotifier(); n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 			n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 		}
 		s.profile1CheckImported(blk)
@@ -282,7 +282,7 @@ func (s *Service) importPushed(blk *block.Block, concurrent bool) {
 	// pushed block never triggers EventBlockImported and the round stalls.
 	// A nil insert error is not proof of execution (future-queued blocks
 	// return nil too) — require applied-state evidence.
-	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+	if n := s.importNotifier(); n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	s.profile1CheckImported(blk)
@@ -300,7 +300,7 @@ func (s *Service) forgetDeferredAttempts(hash types.Hash) {
 // applied yet is kept and checked again when the parent lands.
 func (s *Service) deferredCheck(blk block.IBlock) {
 	checker, ok := s.cfg.chain.(DeferredBlockChecker)
-	if !ok || s.cfg.blockImportNotifier == nil {
+	if !ok || s.importNotifier() == nil {
 		return
 	}
 	if s.syncOwnsHeight(blk.Number64().Uint64()) {
@@ -340,7 +340,7 @@ func (s *Service) deferredCheck(blk block.IBlock) {
 	}
 	if err == nil {
 		log.Info("deferred check: block passes, vote may proceed before its import", "number", blk.Number64().Uint64(), "hash", blk.Hash().Hex()[:12], "tMs", time.Now().UnixMilli())
-		s.cfg.blockImportNotifier.NotifyBlockChecked(blk.Hash(), blk.ParentHash())
+		s.importNotifier().NotifyBlockChecked(blk.Hash(), blk.ParentHash())
 		return
 	}
 	if retry {

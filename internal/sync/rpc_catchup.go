@@ -778,7 +778,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 			// (observed live: +1 block per round with a full replay each time).
 			// If the guessed tail didn't actually land, CommitToCanonical skips
 			// it harmlessly (block not in DB).
-			if n := s.cfg.blockImportNotifier; n != nil && imported > 0 && imported <= len(blocks) {
+			if n := s.importNotifier(); n != nil && imported > 0 && imported <= len(blocks) {
 				tail := blocks[imported-1]
 				n.NotifyBlockImported(tail.Hash(), tail.TxHash())
 			}
@@ -789,7 +789,7 @@ func (s *Service) catchUpRangeTo(req *sync_pb.BodiesByRangeRequest, peers []peer
 		// node advances its committed head exclusively via the header-embedded
 		// CommitQC processed by NotifyBlockImported; the commit walk back-fills
 		// the whole imported range from the tail block's QC.
-		if n := s.cfg.blockImportNotifier; n != nil {
+		if n := s.importNotifier(); n != nil {
 			tail := blocks[len(blocks)-1]
 			n.NotifyBlockImported(tail.Hash(), tail.TxHash())
 		}
@@ -850,7 +850,7 @@ func (s *Service) HeightBehind() uint64 {
 // classic chains rely on InitialSync's resyncIfBehind. CatchUp self-guards
 // against concurrent runs and is a no-op when we are not behind.
 func (s *Service) catchUpTick() {
-	if s.cfg.blockImportNotifier == nil {
+	if s.importNotifier() == nil {
 		return
 	}
 	s.observeSyncMode(false) // S5 time sample (no-op with the pipeline off)

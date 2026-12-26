@@ -110,14 +110,37 @@ type config struct {
 	txPool              TxPool              // transaction pool for gossiped txs (nil disables)
 	txGossipEnabled     bool                // enable GossipSub transaction subscription
 	serveState          bool                // WithStateServing
-	blockImportNotifier BlockImportNotifier // notified after gossip block import (HotStuff)
-	blockNamer          BlockNamer          // names blocks where there is no notifier
+	blockImportNotifier BlockImportNotifier // notified after gossip block import (HotStuff); read by importNotifier
+	blockNamer          BlockNamer          // names blocks where there is no notifier; read by the method of this name
+}
+
+// consensusSide is what SetBlockImportNotifier or SetBlockNamer connected.
+type consensusSide struct {
+	notifier BlockImportNotifier
+	namer    BlockNamer
+}
+
+// importNotifier returns the consensus service, nil if there is none. The service may be
+// connected while requests are already being served.
+func (s *Service) importNotifier() BlockImportNotifier {
+	if c := s.consensus.Load(); c != nil {
+		return c.notifier
+	}
+	return s.cfg.blockImportNotifier
+}
+
+// blockNamer returns what names the blocks where there is no consensus service, or nil.
+func (s *Service) blockNamer() BlockNamer {
+	if c := s.consensus.Load(); c != nil {
+		return c.namer
+	}
+	return s.cfg.blockNamer
 }
 
 // SetBlockImportNotifier sets the notifier dynamically (used when HotStuff
 // service is created after the sync service).
 func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
-	s.cfg.blockImportNotifier, s.cfg.blockNamer = n, nil
+	s.consensus.Store(&consensusSide{notifier: n})
 	if n == nil {
 		s.unnamed.Store(nil)
 		return
@@ -132,10 +155,10 @@ func (s *Service) SetBlockImportNotifier(n BlockImportNotifier) {
 // n starts no height-based catch-up, and is told of an executed block only as an
 // AppliedBlockListener.
 func (s *Service) SetBlockNamer(n BlockNamer) {
-	if s.cfg.blockImportNotifier != nil {
+	if s.importNotifier() != nil {
 		return
 	}
-	s.cfg.blockNamer = n
+	s.consensus.Store(&consensusSide{namer: n})
 	s.startUnnamedGate(n)
 	if _, commits := n.(ExecutedBlockCommitter); s.profile1Chain() && (s.anchorVerifier() == nil || !commits) {
 		log.Error("ALARM sync: ranges are not checked against their certificates, or not committed: a needed connection is missing",
@@ -146,6 +169,8 @@ func (s *Service) SetBlockNamer(n BlockNamer) {
 // Service is responsible for handling all runtime p2p related operations as the
 // main entry point for network messages.
 type Service struct {
+	// consensus replaces the notifier and the namer of cfg once one is set.
+	consensus atomic.Pointer[consensusSide]
 	// statusKick: a catchUpOnStatus kicker is running (rpc_status.go).
 	statusKick atomic.Bool
 	// catchUpPrefetch: the window fetched ahead of the import (catchup_prefetch.go).
@@ -316,7 +341,7 @@ func NewService(ctx context.Context, opts ...Option) (*Service, error) {
 	if r.profile1Chain() {
 		r.bodies.size = r.longestBody()
 	}
-	if n := r.cfg.blockImportNotifier; n != nil {
+	if n := r.importNotifier(); n != nil {
 		r.startUnnamedGate(n)
 	}
 

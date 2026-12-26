@@ -62,7 +62,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	// Notify the engine (idempotently, deduped downstream) only when the block
 	// is actually APPLIED — body presence alone must not unlock a vote.
 	if s.cfg.chain.HasBlock(blockHash, blockNumber.Uint64()) {
-		if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
+		if n := s.importNotifier(); n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
 			n.NotifyBlockImported(blockHash, blk.TxHash())
 		}
 		s.profile1CheckImported(blk)
@@ -100,7 +100,7 @@ func (s *Service) blockSubscriber(ctx context.Context, data any) error {
 	// This allows validators to vote on proposals that reference this block.
 	// A nil insert error is not proof of execution (future-queued blocks
 	// return nil too) — require applied-state evidence.
-	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
+	if n := s.importNotifier(); n != nil && s.blockApplied(blockHash, blockNumber.Uint64()) {
 		n.NotifyBlockImported(blockHash, blk.TxHash())
 	}
 	s.profile1CheckImported(blk)

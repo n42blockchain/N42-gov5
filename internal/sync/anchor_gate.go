@@ -101,10 +101,10 @@ func shouldWarnUnknownEpoch(epoch uint64, now time.Time) bool {
 // source of the block names on a node without one. It is nil when there is
 // neither (the gate then stays inactive).
 func (s *Service) anchorVerifier() syncanchor.Verifier {
-	if v, ok := s.cfg.blockImportNotifier.(syncanchor.Verifier); ok {
+	if v, ok := s.importNotifier().(syncanchor.Verifier); ok {
 		return v
 	}
-	if v, ok := s.cfg.blockNamer.(syncanchor.Verifier); ok {
+	if v, ok := s.blockNamer().(syncanchor.Verifier); ok {
 		return v
 	}
 	return nil

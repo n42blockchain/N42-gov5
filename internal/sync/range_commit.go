@@ -43,7 +43,7 @@ type rangeCommits struct {
 }
 
 func (s *Service) newRangeCommits(anchored bool) *rangeCommits {
-	to, ok := s.cfg.blockNamer.(ExecutedBlockCommitter)
+	to, ok := s.blockNamer().(ExecutedBlockCommitter)
 	if !ok || !anchored {
 		return nil
 	}

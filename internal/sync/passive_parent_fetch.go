@@ -172,7 +172,7 @@ func (s *Service) importPassive(blk block.IBlock, maxView uint64, depth int) {
 			"hash", blk.Hash().Hex()[:12], "err", err)
 		return
 	}
-	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+	if n := s.importNotifier(); n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	if s.UnnamedBlocksBounded() {

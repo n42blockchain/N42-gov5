@@ -27,7 +27,7 @@ const caughtUpGap = 2
 // ready to be voted on. Called once per catch-up worker exit and on the S5
 // Range -> Live transition.
 func (s *Service) notifyCaughtUp(why string) {
-	n, ok := s.cfg.blockImportNotifier.(CaughtUpNotifier)
+	n, ok := s.importNotifier().(CaughtUpNotifier)
 	if !ok || n == nil {
 		return
 	}
@@ -52,7 +52,7 @@ func (s *Service) onFutureInserted(blk block.IBlock) {
 	if blk == nil {
 		return
 	}
-	if n := s.cfg.blockImportNotifier; n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
+	if n := s.importNotifier(); n != nil && s.blockApplied(blk.Hash(), blk.Number64().Uint64()) {
 		n.NotifyBlockImported(blk.Hash(), blk.TxHash())
 	}
 	s.profile1CheckImported(blk)

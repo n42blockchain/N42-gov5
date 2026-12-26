@@ -45,7 +45,7 @@ func (s *Service) profile1CheckImported(blk block.IBlock) {
 		// A leader proposes one block again in later views while a height
 		// stalls. The engine may have dropped its record of the check since;
 		// the check is not repeated, but the engine is told again.
-		if n, ok := s.cfg.blockImportNotifier.(PassedBlockNotifier); ok && passed {
+		if n, ok := s.importNotifier().(PassedBlockNotifier); ok && passed {
 			n.NotifyBlockPassedEarlier(blk.Header())
 		}
 		return

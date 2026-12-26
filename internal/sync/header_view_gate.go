@@ -56,10 +56,10 @@ func refusedHeader(chain any, h block.IHeader) error {
 }
 
 func (s *Service) headerViewGate() HeaderViewGate {
-	if n := s.cfg.blockNamer; n != nil {
+	if n := s.blockNamer(); n != nil {
 		return n
 	}
-	g, _ := s.cfg.blockImportNotifier.(HeaderViewGate)
+	g, _ := s.importNotifier().(HeaderViewGate)
 	return g
 }
 

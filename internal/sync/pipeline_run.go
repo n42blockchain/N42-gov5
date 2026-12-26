@@ -144,7 +144,7 @@ func (s *Service) pipelineCatchUp(target uint64) (string, uint64) {
 	r.cond = gosync.NewCond(&r.mu)
 	r.progressHead = head.Number64().Uint64()
 	r.resetCursor()
-	if s.cfg.blockNamer != nil && r.cursor > target && s.anchors.tailLen() > 0 {
+	if s.blockNamer() != nil && r.cursor > target && s.anchors.tailLen() > 0 {
 		// The held tail reaches a certified target and is not anchored by it: it
 		// is of another branch. Fetch the heights again.
 		s.anchors.dropTail()

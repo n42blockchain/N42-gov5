@@ -153,7 +153,7 @@ func (s *Service) setBadBlock(ctx context.Context, root types.Hash) {
 
 // setBadBlockIf asks still under the lock.
 func (s *Service) setBadBlockIf(ctx context.Context, root types.Hash, still func() bool) {
-	if n := s.cfg.blockImportNotifier; n != nil {
+	if n := s.importNotifier(); n != nil {
 		n.NotifyBlockRejected(root)
 	}
 	s.badBlockLock.Lock()
