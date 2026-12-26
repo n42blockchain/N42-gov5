@@ -271,9 +271,13 @@ func (miner *MinerAPI) Mining() bool {
 	return false
 }
 
-// SetEtherbase sets the etherbase (coinbase/reward) address for block production.
+// SetEtherbase sets the etherbase (coinbase/reward) address for block production. A
+// HotStuff validator's blocks name its own address, so there is nothing to set there.
 func (miner *MinerAPI) SetEtherbase(etherbase types.Address) bool {
 	if miner.api != nil {
+		if cfg := miner.api.GetChainConfig(); cfg != nil && cfg.Consensus == params.HotStuffConsensus {
+			return false
+		}
 		if m := miner.api.miner; m != nil {
 			m.SetCoinbase(etherbase)
 			return true

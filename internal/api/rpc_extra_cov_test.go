@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/n42blockchain/N42/common/hexutil"
+	"github.com/n42blockchain/N42/params"
 )
 
 func TestAdminAPI_NoopMethods(t *testing.T) {
@@ -125,4 +126,14 @@ func TestDebugAPI_MiscNoops(t *testing.T) {
 	}
 	d.SetBlockProfileRate(0)
 	d.SetMutexProfileFraction(0)
+}
+
+// The method says that it sets nothing where a block names its signer.
+func TestMinerAPI_SetEtherbase(t *testing.T) {
+	for kind, want := range map[params.ConsensusType]bool{params.Faker: true, params.HotStuffConsensus: false} {
+		m := NewMinerAPI(&API{chainConfig: &params.ChainConfig{Consensus: kind}, miner: &fakeMinerAdmin{}})
+		if got := m.SetEtherbase([20]byte{1}); got != want {
+			t.Errorf("%s: %v, want %v", kind, got, want)
+		}
+	}
 }

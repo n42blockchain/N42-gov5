@@ -3182,7 +3182,13 @@ func (w *worker) prepareWork(param *generateParams) (*environment, error) {
 		return nil, err
 	}
 
-	return w.makeEnv(parent, header, param.coinbase), nil
+	// The address that the others will credit, if the engine knows it before the
+	// seal: HotStuff puts its signer into the header, whatever the miner's own is.
+	coinbase := param.coinbase
+	if author, err := w.engine.Author(header); err == nil && author != (types.Address{}) {
+		coinbase = author
+	}
+	return w.makeEnv(parent, header, coinbase), nil
 }
 
 func (w *worker) makeEnv(parent *block.Header, header *block.Header, coinbase types.Address) *environment {

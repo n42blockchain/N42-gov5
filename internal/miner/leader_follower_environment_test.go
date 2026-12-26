@@ -200,6 +200,33 @@ func TestFollowerStoresTheSlotOfTheLeader(t *testing.T) {
 	}
 }
 
+// The leader runs its block with the address that the header names, also if the miner
+// has been given another one.
+func TestFollowerCreditsTheAddressOfTheLeader(t *testing.T) {
+	probe := types.HexToAddress("0xe0e0")
+	f := environmentChain(t, probe, []byte{0x41, 0x5f, 0x55}) // COINBASE PUSH0 SSTORE
+	f.Coinbase = types.HexToAddress("0xdd")
+	tx, err := transaction.SignNewTx(f.SenderKeys[0], transaction.LatestSignerForChainID(f.Config.ChainID), &transaction.DynamicFeeTx{
+		ChainID: uint256.MustFromBig(f.Config.ChainID), GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(1e12), Gas: 1_000_000, To: &probe, Value: new(uint256.Int),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.SetFrom(f.Senders[0])
+	_, blk, _ := leadAndFollow(t, f, []*transaction.Transaction{tx})
+	importLed(t, f, blk)
+	if err := f.DB.View(context.Background(), func(db kv.Tx) error {
+		var got uint256.Int
+		state.New(state.NewPlainStateReader(db)).GetState(probe, new(types.Hash), &got)
+		if named := blk.Header().(*block.Header).Coinbase; types.Address(got.Bytes20()) != named {
+			t.Errorf("the contract saw %s, the header names %s", got.Hex(), named)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // leadAndFollow builds a block of txs as the leader and runs it from its bytes on
 // the state below it, as a follower does.
 func leadAndFollow(t *testing.T, f *mnTChainFixture, txs []*transaction.Transaction) (led *task, blk *block.Block, receipts block.Receipts) {
