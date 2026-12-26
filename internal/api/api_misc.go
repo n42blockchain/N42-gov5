@@ -68,6 +68,45 @@ type feeHistoryResult struct {
 	Reward       [][]*hexutil.Big `json:"reward,omitempty"`
 	BaseFee      []*hexutil.Big   `json:"baseFeePerGas,omitempty"`
 	GasUsedRatio []float64        `json:"gasUsedRatio"`
+
+	BlobBaseFee      []*hexutil.Big `json:"baseFeePerBlobGas,omitempty"`
+	BlobGasUsedRatio []float64      `json:"blobGasUsedRatio,omitempty"`
+}
+
+// blobFeeHistory adds the blob price of the blocks of r and of the one after them, and the
+// share of the blob gas each used. A block before Cancun has the price 0.
+func (s *n42API) blobFeeHistory(ctx context.Context, r *feeHistoryResult) error {
+	cfg := s.api.GetChainConfig()
+	if cfg == nil || cfg.CancunTime == nil || r.OldestBlock == nil || len(r.GasUsedRatio) == 0 {
+		return nil
+	}
+	next := new(hexutil.Big)
+	first := (*big.Int)(r.OldestBlock).Int64()
+	for i := range r.GasUsedRatio {
+		h, err := s.api.HeaderByNumber(ctx, jsonrpc.BlockNumber(first+int64(i)))
+		if err != nil {
+			return err
+		}
+		fee, ratio := next, 0.0 // a block that is not here: the price its parent gives
+		if h != nil {
+			if fee = new(hexutil.Big); h.ExcessBlobGas != nil {
+				fee = (*hexutil.Big)(s.api.headerBlobFee(h).ToBig())
+				var used uint64
+				if h.BlobGasUsed != nil {
+					used = *h.BlobGasUsed
+				}
+				if most := cfg.BlobMaxGasPerBlock(h.Time); most > 0 {
+					ratio = float64(used) / float64(most)
+				}
+				excess := cfg.CalcExcessBlobGasWithBaseFee(*h.ExcessBlobGas, used, h.BaseFee, h.Time)
+				next = (*hexutil.Big)(cfg.CalcBlobFee(excess, h.Time).ToBig())
+			}
+		}
+		r.BlobBaseFee = append(r.BlobBaseFee, fee)
+		r.BlobGasUsedRatio = append(r.BlobGasUsedRatio, ratio)
+	}
+	r.BlobBaseFee = append(r.BlobBaseFee, next)
+	return nil
 }
 
 // FeeHistory returns the fee market history.
@@ -113,6 +152,9 @@ func (s *n42API) FeeHistory(ctx context.Context, blockCount jsonrpc.DecimalOrHex
 		for i, v := range baseFee {
 			results.BaseFee[i] = (*hexutil.Big)(v)
 		}
+	}
+	if err := s.blobFeeHistory(ctx, results); err != nil {
+		return nil, err
 	}
 	return results, nil
 }
