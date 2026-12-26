@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/n42blockchain/N42/common/account"
@@ -78,6 +79,7 @@ type sources struct {
 	timeout time.Duration // one request
 	slow    time.Duration // JoinOptions.SlowAnswer
 	until   time.Time     // end of the turn of the source that is asked
+	waited  time.Duration // how long the last call waited because the source asked for it
 	poor    int           // slow answers with little in them, one after the other
 	from    time.Time     // when the bytes of rated began to count
 	rated   uint64        // bytes in answers since then
@@ -92,14 +94,61 @@ type sources struct {
 // as a multiple of the time for one.
 const turnRequests = 10
 
-func (s *sources) call(f func(ctx context.Context) error) error {
-	end := time.Now().Add(s.timeout)
-	if s.until.Before(end) {
-		end = s.until
+func (s *sources) call(f func(ctx context.Context) error) (err error) {
+	s.waited, err = request(s.ctx, s.timeout, s.until, f)
+	return err
+}
+
+// The time a source names with RATE_LIMITED counts within these bounds.
+const (
+	minRetryAfter = 10 * time.Millisecond
+	maxRetryAfter = 10 * time.Second
+)
+
+// request makes one request, which ends at until at the latest. A source that answers
+// RATE_LIMITED is asked again after the time it names, for as long as one request may
+// take. waited is the time before the last attempt.
+func request(ctx context.Context, timeout time.Duration, until time.Time, f func(ctx context.Context) error) (waited time.Duration, err error) {
+	began := time.Now()
+	for {
+		end := time.Now().Add(timeout)
+		if until.Before(end) {
+			end = until
+		}
+		c, cancel := context.WithDeadline(ctx, end)
+		err = f(c)
+		cancel()
+		if !rateLimited(err) {
+			return waited, err
+		}
+		after := retryAfter(err)
+		if again := time.Now().Add(after); again.After(until) || again.After(began.Add(timeout)) {
+			return waited, err
+		}
+		if stopped := sleep(ctx, after); stopped != nil {
+			return waited, stopped
+		}
+		waited = time.Since(began)
 	}
-	c, cancel := context.WithDeadline(s.ctx, end)
-	defer cancel()
-	return f(c)
+}
+
+func rateLimited(err error) bool {
+	var code *syncwire.CodeError
+	return errors.As(err, &code) && code.Code == syncwire.CodeRateLimited
+}
+
+// retryAfter is the time in a RATE_LIMITED answer, which is in decimal milliseconds.
+// Without a number it is a second.
+func retryAfter(err error) time.Duration {
+	var code *syncwire.CodeError
+	if !errors.As(err, &code) {
+		return 0
+	}
+	ms, bad := strconv.ParseUint(code.Msg, 10, 32)
+	if bad != nil {
+		return time.Second
+	}
+	return min(max(time.Duration(ms)*time.Millisecond, minRetryAfter), maxRetryAfter)
 }
 
 // poorAnswers is how many slow answers with little in them end a step.
@@ -157,10 +206,10 @@ func (s *sources) toEnd() *Peer {
 
 // askLast moves the first peer behind the others. A hollow last twig and a missing
 // code count against nobody: an honest server can have no records for the one, and
-// not have the other or not give it for its size.
+// not have the other or not give it for its size. RATE_LIMITED is no fault either.
 func (s *sources) askLast(err error) {
 	p := s.toEnd()
-	if !errors.Is(err, syncwire.ErrHollowLastTwig) && !errors.Is(err, errCodeMissing) {
+	if !errors.Is(err, syncwire.ErrHollowLastTwig) && !errors.Is(err, errCodeMissing) && !rateLimited(err) {
 		s.faults[p]++
 	}
 }
@@ -435,7 +484,7 @@ func (s *sources) twigs(pivotHash types.Hash, nextSlot uint64, roots []syncwire.
 			if err := s.call(func(c context.Context) (err error) { chunks, end, err = p.Twigs(c, req); return }); err != nil {
 				return err
 			}
-			took = time.Since(began)
+			took = time.Since(began) - s.waited
 			if len(chunks) == 0 { // an END alone says nothing wrong
 				return fmt.Errorf("no twig from %d", first)
 			}
@@ -648,10 +697,8 @@ func (o *offer) first(offers []*offer) []*offer {
 func askPivots(ctx context.Context, peers []*Peer, opts JoinOptions, lg log.Logger) (offers []*offer) {
 	at := map[pivotID]*offer{}
 	for _, p := range peers {
-		c, cancel := context.WithTimeout(ctx, opts.RequestTimeout)
-		st, err := p.Status(c)
-		cancel()
-		if err != nil {
+		var st syncwire.QMDBStatus
+		if _, err := request(ctx, opts.RequestTimeout, time.Now().Add(opts.RequestTimeout), func(c context.Context) (err error) { st, err = p.Status(c); return }); err != nil {
 			lg.Warn("state sync: status failed", "peer", p, "err", err)
 			continue
 		}
@@ -844,7 +891,7 @@ func (s *sources) fetchCodes(need map[types.Hash]bool) error {
 				}
 				codes[types.Hash(h)] = code
 			}
-			took, size, n = time.Since(began), codeSize(got), len(got)
+			took, size, n = time.Since(began)-s.waited, codeSize(got), len(got)
 			return nil
 		}); err != nil {
 			return err

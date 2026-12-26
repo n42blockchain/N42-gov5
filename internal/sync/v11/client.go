@@ -192,7 +192,7 @@ func (p *Peer) Code(ctx context.Context, hashes []syncwire.Hash) (out [][]byte, 
 }
 
 // ReadCode reads up to n code_by_hash/1 chunks, fewer if the answer ends
-// after a whole one.
+// after a whole one or with an error of the server.
 func ReadCode(r io.Reader, n int) ([][]byte, error) {
 	out := make([][]byte, 0, n)
 	for i := 0; i < n; i++ {
@@ -209,7 +209,10 @@ func ReadCode(r io.Reader, n int) ([][]byte, error) {
 		case syncwire.CodeResourceUnavailable:
 			out = append(out, nil)
 		default:
-			return out, &syncwire.CodeError{Code: c.Code, Msg: string(c.Payload)}
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, &syncwire.CodeError{Code: c.Code, Msg: string(c.Payload)}
 		}
 	}
 	return out, nil
