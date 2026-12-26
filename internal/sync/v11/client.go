@@ -176,7 +176,9 @@ func ReadTwigs(r io.Reader, req syncwire.TwigsRequest) ([]syncwire.TwigChunk, *s
 }
 
 // Code asks for code_by_hash/1: one entry per hash, nil when the server
-// lacks it. The bytes are unverified (the caller checks keccak).
+// lacks it. A server may end its answer early: the entries are then those of
+// the first hashes, at least one. The bytes are unverified (the caller checks
+// keccak).
 func (p *Peer) Code(ctx context.Context, hashes []syncwire.Hash) (out [][]byte, err error) {
 	req, err := syncwire.EncodeCodeRequest(hashes)
 	if err != nil {
@@ -189,7 +191,8 @@ func (p *Peer) Code(ctx context.Context, hashes []syncwire.Hash) (out [][]byte, 
 	return out, err
 }
 
-// ReadCode reads n code_by_hash/1 chunks.
+// ReadCode reads up to n code_by_hash/1 chunks, fewer if the answer ends
+// after a whole one.
 func ReadCode(r io.Reader, n int) ([][]byte, error) {
 	out := make([][]byte, 0, n)
 	for i := 0; i < n; i++ {
@@ -208,9 +211,6 @@ func ReadCode(r io.Reader, n int) ([][]byte, error) {
 		default:
 			return out, &syncwire.CodeError{Code: c.Code, Msg: string(c.Payload)}
 		}
-	}
-	for len(out) < n {
-		out = append(out, nil)
 	}
 	return out, nil
 }

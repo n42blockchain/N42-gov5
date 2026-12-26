@@ -155,11 +155,12 @@ func (s *sources) toEnd() *Peer {
 	return p
 }
 
-// askLast moves the first peer behind the others. A hollow last twig counts
-// against nobody: an honest server can have no records for it.
+// askLast moves the first peer behind the others. A hollow last twig and a missing
+// code count against nobody: an honest server can have no records for the one, and
+// not have the other or not give it for its size.
 func (s *sources) askLast(err error) {
 	p := s.toEnd()
-	if !errors.Is(err, syncwire.ErrHollowLastTwig) {
+	if !errors.Is(err, syncwire.ErrHollowLastTwig) && !errors.Is(err, errCodeMissing) {
 		s.faults[p]++
 	}
 }
@@ -799,6 +800,22 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 		}
 	}
 	codes := src.kept.codes
+	if err := src.fetchCodes(need); err != nil {
+		return nil, err
+	}
+
+	return &pivotState{pivotID: at, anchor: anchor, pivotHdr: pivotHdr, postHdr: postHdr, blk: blk, nextSlot: nextSlot,
+		twigs: twigs, rows: rows, slots: slots, live: live, codes: codes, codeCount: len(need)}, nil
+}
+
+// errCodeMissing is the answer of a source that doesn't have a code, or one it can't
+// give for its size.
+var errCodeMissing = errors.New("code missing")
+
+// fetchCodes puts the codes of need that aren't there yet into kept.codes. Where an
+// answer ends early, the rest is asked for again.
+func (s *sources) fetchCodes(need map[types.Hash]bool) error {
+	codes := s.kept.codes
 	var want []syncwire.Hash
 	for h := range need {
 		if codes[h] == nil {
@@ -807,41 +824,37 @@ func fetchPivot(src *sources, id *snapshotjoin.Identity, at pivotID, opts JoinOp
 	}
 	sort.Slice(want, func(i, j int) bool { return bytes.Compare(want[i][:], want[j][:]) < 0 })
 	for len(want) > 0 {
-		n := len(want)
-		if n > syncwire.MaxCodeHashes {
-			n = syncwire.MaxCodeHashes
-		}
-		batch := want[:n]
+		batch := want[:min(len(want), syncwire.MaxCodeHashes)]
 		var took time.Duration
 		var size uint64
-		if err := src.try("code", func(p *Peer) error {
+		var n int
+		if err := s.try("code", func(p *Peer) error {
 			var got [][]byte
 			began := time.Now()
-			if err := call(func(c context.Context) (err error) { got, err = p.Code(c, batch); return }); err != nil {
+			if err := s.call(func(c context.Context) (err error) { got, err = p.Code(c, batch); return }); err != nil {
 				return err
 			}
-			for i, h := range batch {
-				if got[i] == nil {
-					return fmt.Errorf("code %x missing", h)
+			for i, code := range got {
+				h := batch[i]
+				if code == nil {
+					return fmt.Errorf("%w: %x", errCodeMissing, h)
 				}
-				if crypto.Keccak256Hash(got[i]) != types.Hash(h) {
+				if crypto.Keccak256Hash(code) != types.Hash(h) {
 					return refused("code %x does not hash to its key", h)
 				}
-				codes[types.Hash(h)] = got[i]
+				codes[types.Hash(h)] = code
 			}
-			took, size = time.Since(began), codeSize(got)
+			took, size, n = time.Since(began), codeSize(got), len(got)
 			return nil
 		}); err != nil {
-			return nil, err
+			return err
 		}
-		if err := src.pace(took, size, false, false); err != nil && n < len(want) {
-			return nil, err
+		if err := s.pace(took, size, n < len(batch), false); err != nil && n < len(want) {
+			return err
 		}
 		want = want[n:]
 	}
-
-	return &pivotState{pivotID: at, anchor: anchor, pivotHdr: pivotHdr, postHdr: postHdr, blk: blk, nextSlot: nextSlot,
-		twigs: twigs, rows: rows, slots: slots, live: live, codes: codes, codeCount: len(need)}, nil
+	return nil
 }
 
 // bundle writes the state to opts.Dir.

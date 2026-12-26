@@ -66,7 +66,7 @@ const (
 	MaxTwigReplyBytes         = 64 << 20
 	MaxRecordValue            = 16 << 20
 	MaxCodeHashes             = 256
-	MaxCodeBytes              = 24576 * 2
+	MaxCodeBytes              = 65536 // one code, the limit of deployed code under Amsterdam
 	TwigSize                  = 2048
 	TwigBitsLen               = TwigSize / 8
 	FlagHeadersOnly    uint64 = 1
