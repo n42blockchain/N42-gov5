@@ -101,21 +101,6 @@ func (c *BALCapture) DiscardTx() {
 	c.cur = nil
 }
 
-// Snapshot returns a capture checkpoint for an atomic group such as an MEV
-// bundle. RevertToSnapshot removes all buckets added after it.
-func (c *BALCapture) Snapshot() int {
-	return len(c.txs)
-}
-
-func (c *BALCapture) RevertToSnapshot(snapshot int) {
-	if snapshot < 0 || snapshot > len(c.txs) {
-		return
-	}
-	c.txs = c.txs[:snapshot]
-	c.hashes = c.hashes[:snapshot]
-	c.cur = nil
-}
-
 // BALFor builds the canonical block access list for the finally-included
 // transactions, in block order. Buckets whose tx is not in order (reverted or
 // dropped during block building) are excluded; when a tx hash was captured more

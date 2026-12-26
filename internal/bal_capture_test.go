@@ -172,23 +172,6 @@ func TestBALCaptureFailedDuplicateDoesNotReplaceIncludedTx(t *testing.T) {
 	}
 }
 
-func TestBALCaptureBundleRollback(t *testing.T) {
-	hA, hB := balSlot(0xa1), balSlot(0xb2)
-	c := NewBALCapture(state.NewNoopWriter())
-	feedTx(c, hA, balAddr(0x01), balSlot(0x02), 100, 1)
-	snap := c.Snapshot()
-	feedTx(c, hB, balAddr(0x02), balSlot(0x03), 200, 1)
-	c.RevertToSnapshot(snap)
-
-	withRollback, _ := c.HashFor([]types.Hash{hA})
-	clean := NewBALCapture(state.NewNoopWriter())
-	feedTx(clean, hA, balAddr(0x01), balSlot(0x02), 100, 1)
-	want, _ := clean.HashFor([]types.Hash{hA})
-	if withRollback != want {
-		t.Fatalf("rolled-back bundle leaked into BAL: got %s want %s", withRollback.Hex(), want.Hex())
-	}
-}
-
 // TestBALCaptureOrderMatters checks tx ordering changes the hash (tx index binds).
 func TestBALCaptureOrderMatters(t *testing.T) {
 	hA := balSlot(0xa1)

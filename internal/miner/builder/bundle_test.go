@@ -17,6 +17,7 @@
 package builder
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -168,5 +169,66 @@ func TestBundleValidation(t *testing.T) {
 	// No block number.
 	if err := pool.AddBundle(&Bundle{Txs: []*transaction.Transaction{makeTx(0, 1)}}); err != ErrBundleBlockRange {
 		t.Fatalf("expected ErrBundleBlockRange, got %v", err)
+	}
+}
+
+func TestBundlePoolBounds(t *testing.T) {
+	add := func(p *BundlePool, number uint64, data int) error {
+		return p.AddBundle(&Bundle{BlockNumber: number, Txs: []*transaction.Transaction{transaction.NewTx(&transaction.DynamicFeeTx{
+			GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(1), Value: new(uint256.Int), Data: make([]byte, data),
+		})}})
+	}
+	pool := NewBundlePool()
+	for n := uint64(1); n <= MaxTotalBundles; n++ {
+		if err := add(pool, 1000*n, 0); err != nil {
+			t.Fatalf("bundle %d: %v", n, err)
+		}
+	}
+	if err := add(pool, 7, 0); !errors.Is(err, ErrBundlePoolFull) {
+		t.Fatalf("one more bundle: %v, want %v", err, ErrBundlePoolFull)
+	}
+	for _, b := range pool.bundles[1000] {
+		b.SubmittedAt = b.SubmittedAt.Add(-2 * BundleExpiry)
+	}
+	if err := add(pool, 7, 0); err != nil {
+		t.Fatalf("an expired bundle keeps its place: %v", err)
+	}
+
+	pool = NewBundlePool()
+	for n := uint64(1); n <= 31; n++ {
+		if err := add(pool, n, 1<<20); err != nil {
+			t.Fatalf("bundle %d of 1 MiB: %v", n, err)
+		}
+	}
+	if err := add(pool, 40, 1<<20); !errors.Is(err, ErrBundlePoolFull) {
+		t.Fatalf("bytes above the bound: %v, want %v", err, ErrBundlePoolFull)
+	}
+	if err := add(pool, 40, 1000); err != nil {
+		t.Fatalf("a small bundle has room: %v", err)
+	}
+}
+
+func TestBundlePoolCloseBlock(t *testing.T) {
+	pool := NewBundlePool()
+	add := func(number uint64) error {
+		return pool.AddBundle(&Bundle{BlockNumber: number, Txs: []*transaction.Transaction{makeTx(0, 1)}})
+	}
+	for _, n := range []uint64{5, 6} {
+		if err := add(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool.CloseBlock(5)
+	if got := len(pool.GetBundles(5, 0)); got != 0 {
+		t.Errorf("%d bundles for a closed block", got)
+	}
+	if got := len(pool.GetBundles(6, 0)); got != 1 {
+		t.Errorf("%d bundles for the next block, want 1", got)
+	}
+	if err := add(5); !errors.Is(err, ErrBundleBlockRange) {
+		t.Errorf("a bundle for a closed block: %v", err)
+	}
+	if err := add(6); err != nil {
+		t.Errorf("a bundle for the next block: %v", err)
 	}
 }

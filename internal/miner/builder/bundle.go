@@ -24,6 +24,7 @@ package builder
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,6 +38,7 @@ var (
 	ErrBundleEmpty      = errors.New("bundle has no transactions")
 	ErrBundleTooLarge   = errors.New("bundle exceeds max transactions")
 	ErrBundleBlockRange = errors.New("bundle block number out of range")
+	ErrBundlePoolFull   = errors.New("bundle pool is full")
 )
 
 const (
@@ -45,6 +47,11 @@ const (
 
 	// MaxPendingBundles is the maximum number of pending bundles per block.
 	MaxPendingBundles = 256
+
+	// MaxTotalBundles and MaxTotalBundleBytes bound the pool over all blocks. A
+	// target block can lie far ahead, and a node that builds none prunes none.
+	MaxTotalBundles     = 1024
+	MaxTotalBundleBytes = 32 << 20
 
 	// BundleExpiry is how long a bundle lives without being included.
 	BundleExpiry = 5 * time.Minute
@@ -61,12 +68,14 @@ type Bundle struct {
 	RevertingTxHashes []types.Hash               // Tx hashes allowed to revert without failing bundle
 	SubmittedAt       time.Time                  // When the bundle was received
 	BundlePrice       *uint256.Int               // Total tip offered by bundle (computed)
+	size              int                        // Bytes that count for MaxTotalBundleBytes (computed)
 }
 
 // BundlePool manages pending transaction bundles for block construction.
 type BundlePool struct {
 	mu      sync.RWMutex
 	bundles map[uint64][]*Bundle // blockNumber → pending bundles
+	closed  uint64               // no bundle is taken for this block or one below
 }
 
 // NewBundlePool creates a new bundle pool.
@@ -88,6 +97,14 @@ func (bp *BundlePool) AddBundle(bundle *Bundle) error {
 		return ErrBundleBlockRange
 	}
 	bundle.SubmittedAt = time.Now()
+	bundle.size = len(bundle.RevertingTxHashes) * types.HashLength
+	for _, tx := range bundle.Txs {
+		n, err := tx.EncodedSize()
+		if err != nil {
+			return err
+		}
+		bundle.size += n
+	}
 
 	// Compute total bundle tip.
 	totalTip := new(uint256.Int)
@@ -102,6 +119,10 @@ func (bp *BundlePool) AddBundle(bundle *Bundle) error {
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 
+	if bundle.BlockNumber <= bp.closed {
+		return ErrBundleBlockRange
+	}
+	bp.dropExpired(bundle.SubmittedAt)
 	bundles := bp.bundles[bundle.BlockNumber]
 	if len(bundles) >= MaxPendingBundles {
 		// Evict lowest-priced bundle if new one pays more.
@@ -114,8 +135,14 @@ func (bp *BundlePool) AddBundle(bundle *Bundle) error {
 		if bundle.BundlePrice.Cmp(bundles[minIdx].BundlePrice) <= 0 {
 			return nil // New bundle not profitable enough
 		}
+		if _, size := bp.total(); size-bundles[minIdx].size+bundle.size > MaxTotalBundleBytes {
+			return ErrBundlePoolFull
+		}
 		bundles[minIdx] = bundle
 	} else {
+		if n, size := bp.total(); n >= MaxTotalBundles || size+bundle.size > MaxTotalBundleBytes {
+			return ErrBundlePoolFull
+		}
 		bp.bundles[bundle.BlockNumber] = append(bundles, bundle)
 	}
 	return nil
@@ -155,6 +182,40 @@ func (bp *BundlePool) GetBundles(blockNumber uint64, blockTimestamp uint64) []*B
 	}
 
 	return valid
+}
+
+// CloseBlock drops the bundles for the given block and takes no more for it or for one
+// below it.
+func (bp *BundlePool) CloseBlock(number uint64) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	bp.closed = max(bp.closed, number)
+	delete(bp.bundles, number)
+}
+
+// total counts the bundles and their bytes. Caller must hold bp.mu.
+func (bp *BundlePool) total() (n, size int) {
+	for _, bundles := range bp.bundles {
+		n += len(bundles)
+		for _, b := range bundles {
+			size += b.size
+		}
+	}
+	return n, size
+}
+
+// dropExpired removes the bundles that GetBundles does not give out any more. Caller
+// must hold bp.mu.
+func (bp *BundlePool) dropExpired(now time.Time) {
+	for number, bundles := range bp.bundles {
+		bundles = slices.DeleteFunc(bundles, func(b *Bundle) bool { return now.Sub(b.SubmittedAt) > BundleExpiry })
+		if len(bundles) == 0 {
+			delete(bp.bundles, number)
+		} else {
+			bp.bundles[number] = bundles
+		}
+	}
 }
 
 // PruneBundles removes bundles for blocks older than the given number.

@@ -362,7 +362,11 @@ const (
 )
 
 var (
-	errBlockInterruptedByNewHead  = errors.New("new head arrived while building block")
+	errBlockInterruptedByNewHead = errors.New("new head arrived while building block")
+	// errBundleFailed ends a build in which a bundle failed after some of its
+	// transactions had run. The build is repeated once, without bundles.
+	errBundleFailed = errors.New("a bundle failed after some of its transactions had run")
+
 	errBlockInterruptedByRecommit = errors.New("recommit interrupt while building block")
 	errBlockInterruptedByTimeout  = errors.New("timeout while building block")
 )
@@ -671,7 +675,14 @@ func (w *worker) commitWorkGuarded(req *newWorkReq) (err error) {
 			err = fmt.Errorf("panic in miner build: %v", r)
 		}
 	}()
-	return w.commitWorkFrom(req.base, req.interrupt, req.noempty, req.timestamp, req.parentHash, req.speculative, req.enqueuedAt)
+	build := func() error {
+		return w.commitWorkFrom(req.base, req.interrupt, req.noempty, req.timestamp, req.parentHash, req.speculative, req.enqueuedAt)
+	}
+	if err = build(); errors.Is(err, errBundleFailed) {
+		log.Warn("miner: a bundle failed after its first transactions ran, building again without bundles")
+		err = build()
+	}
+	return err
 }
 
 func (w *worker) resultLoop() error {
@@ -2685,18 +2696,8 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				}
 				continue
 			}
-			// Try to commit entire bundle atomically.
-			snap := ibs.Snapshot()
-			gasSnap := *env.gasPool
-			gasUsedSnap := header.GasUsed
+			// The bundle is committed as a whole or not at all.
 			startTxCount := len(env.txs)
-			startReceiptCount := len(env.receipts)
-			startTCount := env.tcount
-			inclSnap := incl.Snapshot()
-			balSnap := 0
-			if balCap != nil {
-				balSnap = balCap.Snapshot()
-			}
 			bundleOk := true
 
 			for _, tx := range bundle.Txs {
@@ -2711,21 +2712,16 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 				env.tcount++
 			}
 
-			if bundleOk {
+			switch {
+			case bundleOk:
 				sizeLimiter.add(bundleSize)
-			} else {
-				// Revert entire bundle.
-				markReadLogDiverged(ibs)
-				ibs.RevertToSnapshot(snap)
-				*env.gasPool = gasSnap
-				header.GasUsed = gasUsedSnap
-				env.txs = env.txs[:startTxCount]
-				env.receipts = env.receipts[:startReceiptCount]
-				env.tcount = startTCount
-				incl.RevertToSnapshot(inclSnap)
-				if balCap != nil {
-					balCap.RevertToSnapshot(balSnap)
-				}
+			case len(env.txs) > startTxCount:
+				// The end of a transaction drops the journal, so those of this
+				// bundle that ran cannot be undone. Only a new build is without
+				// them. It takes no bundle at all: else each bundle of this block
+				// could cost one more build.
+				w.bundlePool.CloseBlock(blockNumber)
+				return errBundleFailed
 			}
 		}
 	}
