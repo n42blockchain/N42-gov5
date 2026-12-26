@@ -1,8 +1,10 @@
 package p2p
 
 import (
+	"maps"
 	"net"
 	"runtime"
+	"strings"
 
 	"github.com/libp2p/go-libp2p/core/control"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -25,22 +27,56 @@ const (
 	highWatermarkBuffer = 10
 )
 
-// isProtectedPeer reports whether pid is a configured static peer — the
-// permanent mesh of a fixed validator set. Protected peers bypass bad-score
+// isProtectedPeer reports whether pid is a configured static peer or a listed
+// consensus member — the permanent mesh of a fixed validator set. Protected peers bypass bad-score
 // rejection: a transient scoring episode (status revalidation timeouts under
 // import load, rate-limit penalties) must never permanently exile a validator,
 // or the mesh only ever degrades until consensus loses quorum. The map is
 // populated once in NewService before any connection exists (lock-free reads).
 func (s *Service) isProtectedPeer(pid peer.ID) bool {
-	_, ok := s.protectedPeers[pid]
+	if _, ok := s.protectedPeers[pid]; ok {
+		return true
+	}
+	_, ok := s.memberPeers[pid]
 	return ok
 }
 
-// missesProtectedPeer reports whether a configured static peer is not connected.
+// allProtectedPeers is every id isProtectedPeer is true for.
+func (s *Service) allProtectedPeers() map[peer.ID]struct{} {
+	all := maps.Clone(s.memberPeers)
+	if all == nil {
+		all = make(map[peer.ID]struct{}, len(s.protectedPeers))
+	}
+	maps.Copy(all, s.protectedPeers)
+	return all
+}
+
+// listedMembers are the peer ids of --consensus.member-peers (<index>=<peer id>
+// or <peer id>). An entry that can't be read is left to the node, which refuses
+// to start with it.
+func listedMembers(entries []string) map[peer.ID]struct{} {
+	members := make(map[peer.ID]struct{})
+	for _, raw := range entries {
+		for _, e := range strings.Split(raw, ",") {
+			ids, err := ParsePeerIDs([]string{e[strings.IndexByte(e, '=')+1:]})
+			if err != nil {
+				continue
+			}
+			for _, id := range ids {
+				members[id] = struct{}{}
+			}
+		}
+	}
+	return members
+}
+
+// missesProtectedPeer reports whether a protected peer is not connected.
 func (s *Service) missesProtectedPeer() bool {
-	for pid := range s.protectedPeers {
-		if pid != s.host.ID() && s.host.Network().Connectedness(pid) != network.Connected {
-			return true
+	for _, set := range []map[peer.ID]struct{}{s.protectedPeers, s.memberPeers} {
+		for pid := range set {
+			if pid != s.host.ID() && s.host.Network().Connectedness(pid) != network.Connected {
+				return true
+			}
 		}
 	}
 	return false

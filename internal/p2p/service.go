@@ -58,6 +58,9 @@ type Service struct {
 	handshakeReady chan struct{}
 	handshakeOnce  sync.Once
 	protectedPeers map[peer.ID]struct{}
+	// memberPeers are the consensus members of --consensus.member-peers. They are
+	// protected like protectedPeers, which have an address besides.
+	memberPeers map[peer.ID]struct{}
 	// deniedPeers maps a peer id to the time its local deny ends
 	// (DenyPeerFor); the gater refuses it until then.
 	deniedPeers sync.Map
@@ -102,6 +105,7 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 		joinedTopics:   make(map[string]*pubsub.Topic, len(gossipTopics)),
 		genesisHash:    genesisHash,
 		protectedPeers: make(map[peer.ID]struct{}),
+		memberPeers:    listedMembers(nodeCfg.ConsensusMemberPeers),
 	}
 	s.isPreGenesis.Store(true)
 
@@ -179,14 +183,14 @@ func NewService(ctx context.Context, genesisHash types.Hash, cfg *conf.P2PConfig
 			},
 		},
 	})
-	// Static peers are trusted at the scoring layer too: IsBad drives BOTH the
+	// Static peers and consensus members are trusted at the scoring layer too: IsBad drives BOTH the
 	// gater's reconnect rejection AND the sync layer's goodbye+disconnect on
 	// status revalidation — exempting only the gater still let transient score
 	// episodes disconnect validators every few seconds (observed live: mesh
 	// oscillating 6→4→6 with gossip losing proposals during churn).
-	if len(s.protectedPeers) > 0 {
-		ids := make([]peer.ID, 0, len(s.protectedPeers))
-		for id := range s.protectedPeers {
+	if protected := s.allProtectedPeers(); len(protected) > 0 {
+		ids := make([]peer.ID, 0, len(protected))
+		for id := range protected {
 			ids = append(ids, id)
 			// Nor may the connection manager close them when strangers hold
 			// too many connections: it trims those with the fewest streams.

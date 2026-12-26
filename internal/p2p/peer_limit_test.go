@@ -13,6 +13,7 @@ import (
 
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/conf"
+	"github.com/n42blockchain/N42/internal/p2p/peers"
 )
 
 // limitConnected waits up to d for a connection that s keeps to pid.
@@ -95,5 +96,36 @@ func TestStaticPeersAreProtectedFromTrimming(t *testing.T) {
 		if s.isProtectedPeer(pid) != want || s.host.ConnManager().IsProtected(pid, "") != want {
 			t.Fatalf("static %v: exempt %v, protected %v", want, s.isProtectedPeer(pid), s.host.ConnManager().IsProtected(pid, ""))
 		}
+	}
+}
+
+// Members of --consensus.member-peers are kept like the peers of --p2p.peer:
+// over the peer limit others are let go, however the member's entry is written.
+func TestListedMembersAreKeptOverThePeerLimit(t *testing.T) {
+	first, second, third, stranger := alLive(t, nil), alLive(t, nil), alLive(t, nil), alLive(t, nil)
+	dir := t.TempDir()
+	s, err := NewService(context.Background(), types.Hash{0x94}, &conf.P2PConfig{
+		DataDir: dir, LocalIP: "127.0.0.1", MaxPeers: 1, NoDiscovery: true,
+	}, conf.NodeConfig{DataDir: dir, ConsensusMemberPeers: []string{
+		"0=" + first.host.ID().String() + ", " + second.host.ID().String(),
+		"2=/ip4/127.0.0.1/tcp/1/p2p/" + third.host.ID().String(), "not a peer id",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.host.Close() })
+	for _, c := range []*Service{first, second, third, stranger} {
+		pid, member := c.host.ID(), c != stranger
+		if s.isProtectedPeer(pid) != member || s.host.ConnManager().IsProtected(pid, "") != member {
+			t.Errorf("member %v: exempt %v, protected %v", member, s.isProtectedPeer(pid), s.host.ConnManager().IsProtected(pid, ""))
+		}
+		s.peers.Add(nil, pid, nil, network.DirInbound)
+		s.peers.SetConnectionState(pid, peers.PeerConnected)
+	}
+	if got := s.peers.PeersToPrune(); len(got) != 1 || got[0] != stranger.host.ID() {
+		t.Errorf("to let go: %v, want only the stranger %v", got, stranger.host.ID())
+	}
+	if len(s.protectedPeers) != 0 {
+		t.Error("a member without --p2p.peer counts as one this node can dial")
 	}
 }
