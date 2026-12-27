@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/big"
 	"reflect"
+	"regexp"
 	"runtime"
 	"testing"
 
@@ -29,12 +30,16 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
+// closureName matches a closure's name; its number and the callers before the
+// function that makes it depend on the Go version.
+var closureName = regexp.MustCompile(`\.(?:\w+\.)*(\w+)\.func[0-9.]+$`)
+
 func funcName(f interface{}) string {
 	v := reflect.ValueOf(f)
 	if v.IsNil() {
 		return "-"
 	}
-	return runtime.FuncForPC(v.Pointer()).Name()
+	return closureName.ReplaceAllString(runtime.FuncForPC(v.Pointer()).Name(), ".$1.func")
 }
 
 func opString(op *operation) string {
@@ -73,8 +78,8 @@ func TestGlamsterdamTablesPinned(t *testing.T) {
 		jt   JumpTable
 		want string
 	}{
-		{"glamsterdam", newGlamsterdamInstructionSet(), "b8d48f9f7cad10ede1fcbb2d0924441c88d6fc2ae7a2909c60cfc5569f30fed6"},
-		{"glamsterdam-eof", newGlamsterdamEOFInstructionSet(), "1d91a6025d6dd048730b3b2773573cd750a64238b2c385bc2b1b88f53d67dcce"},
+		{"glamsterdam", newGlamsterdamInstructionSet(), "4fb8bcc5eea9c84e30587fcbaf7766c5f719f3b06492923bf1e2c1d04fa2b1a8"},
+		{"glamsterdam-eof", newGlamsterdamEOFInstructionSet(), "6b159908ba416723c6f5c421623917eb86dd4da1b52d569cb3bbd974738596cf"},
 	} {
 		if got := jumpTableFingerprint(tc.jt); got != tc.want {
 			t.Errorf("%s fingerprint %s, want %s", tc.name, got, tc.want)
