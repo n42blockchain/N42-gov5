@@ -147,6 +147,7 @@ func flags() []cli.Flag {
 		&cli.StringFlag{Name: "publicrpc.host", Value: "127.0.0.1", Usage: "Public JSON-RPC listen host"},
 		&cli.IntFlag{Name: "publicrpc.port", Value: 20015, Usage: "Public JSON-RPC listen port"},
 		&cli.StringFlag{Name: "publicrpc.mode", Value: "archive", Usage: "Data-availability mode for RPC capability gating: archive|full|m1|m0"},
+		&cli.BoolFlag{Name: "publicrpc.admin", Usage: "Serve admin_addPeer on the public JSON-RPC endpoint; anyone who can reach it can then add devp2p peers"},
 		&cli.StringFlag{Name: "publicrpc.datc", Usage: "DATC archive directory (archive-plus tier): serve eth_getProof at any height below its head from it"},
 		&cli.StringFlag{Name: "publicrpc.datc.headers", Usage: "headerc freezer directory with the stateRoots to verify DATC proofs against where this node holds no header (a snapshot-bootstrapped node has none of the old ones)"},
 		&cli.StringFlag{Name: "publicrpc.datc.verify", Value: "header", Usage: "Check DATC proofs against this node's header stateRoot before serving: header (when the node has the header) | strict (refuse without one) | off"},
@@ -414,6 +415,7 @@ func run(c *cli.Context) error {
 	}
 	txPool := ethel.NewMemoryTxPool()
 	var engineService *engineapi.Service
+	var p2pService *eldevp2p.Service
 	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
 		engineService = engineapi.New(cfg.EngineAPI, n.ChainConfig(), n.Engine(), n.RwDB(), n.OutFreezer())
 		engineService.SetTxPool(txPool)
@@ -428,23 +430,6 @@ func run(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
-		svc, err := publicrpc.New(publicrpc.Config{
-			Enabled:         c.Bool("publicrpc.enabled"),
-			Host:            c.String("publicrpc.host"),
-			Port:            c.Int("publicrpc.port"),
-			Mode:            publicrpc.ParseMode(c.String("publicrpc.mode")),
-			HashedCanonical: c.Bool("hashed-canonical"),
-			DATCDir:         c.String("publicrpc.datc"),
-			DATCVerify:      datcVerify,
-			DATCHeaders:     c.String("publicrpc.datc.headers"),
-		}, n.ChainConfig(), n.Engine(), n.RwDB(), txPool)
-		if err != nil {
-			log.Error("eth-el: public RPC init failed", "err", err)
-			return publicrpc.Disabled()
-		}
-		return svc
-	})
 
 	// EL devp2p service — bypasses the CL entirely. Dials Ethereum mainnet
 	// peers on TCP 30303 directly so eth-el can catch up its head from EL
@@ -498,19 +483,42 @@ func run(c *cli.Context) error {
 		if cfg.Genesis != nil {
 			if h, err := internalcore.EthereumCompatibleGenesisHash(cfg.Genesis); err != nil {
 				log.Error("eth-el: custom genesis hash unavailable", "err", err)
-				return eldevp2p.New(eldcfg, n, types.Hash{}, cfg.Genesis.Timestamp)
+				p2pService = eldevp2p.New(eldcfg, n, types.Hash{}, cfg.Genesis.Timestamp)
+				return p2pService
 			} else {
 				genesisHash = h
 				genesisTime = cfg.Genesis.Timestamp
 			}
 		}
 		service := eldevp2p.New(eldcfg, n, genesisHash, genesisTime)
+		p2pService = service
 		service.SetTxPool(txPool)
 		if engineService != nil {
 			service.SetEngineSyncBridge(engineService.HasBlockHash, engineService.ImportSyncedBlock)
 			engineService.SetMissingAncestorObserver(service.RequestMissingAncestor)
 		}
 		return service
+	})
+
+	// After devp2p, whose peers it reports.
+	node.RegisterFactory(func(n *ethel.Node) ethel.Service {
+		svc, err := publicrpc.New(publicrpc.Config{
+			Enabled:         c.Bool("publicrpc.enabled"),
+			Host:            c.String("publicrpc.host"),
+			Port:            c.Int("publicrpc.port"),
+			Mode:            publicrpc.ParseMode(c.String("publicrpc.mode")),
+			HashedCanonical: c.Bool("hashed-canonical"),
+			DATCDir:         c.String("publicrpc.datc"),
+			DATCVerify:      datcVerify,
+			DATCHeaders:     c.String("publicrpc.datc.headers"),
+			Peers:           p2pService,
+			Admin:           c.Bool("publicrpc.admin"),
+		}, n.ChainConfig(), n.Engine(), n.RwDB(), txPool)
+		if err != nil {
+			log.Error("eth-el: public RPC init failed", "err", err)
+			return publicrpc.Disabled()
+		}
+		return svc
 	})
 
 	ctx, cancel := withShutdown()

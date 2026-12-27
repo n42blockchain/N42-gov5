@@ -64,6 +64,12 @@ func (s *Service) Start(context.Context) error {
 
 func (s *Service) Stop() error { return nil }
 
+func (s *Service) AddPeer(string) error {
+	return errors.New("eldevp2p requires building with -tags n42el")
+}
+
+func (s *Service) PeerCount() int { return 0 }
+
 func (s *Service) SetEngineSyncBridge(EngineBlockKnownFunc, EngineBlockImporter) {}
 
 func (s *Service) SetTxPool(common.ITxsPool) {}

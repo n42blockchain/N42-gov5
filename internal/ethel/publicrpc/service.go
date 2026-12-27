@@ -37,6 +37,7 @@ import (
 	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 
+	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 )
 
@@ -65,6 +66,30 @@ type Config struct {
 	// DATCHeaders is an optional headerc freezer directory: the stateRoots to
 	// verify against for heights whose header this node does not hold.
 	DATCHeaders string
+	// Peers is the devp2p service: net_peerCount reports its peers and, with
+	// Admin, admin_addPeer adds one. Admin is off by default because this
+	// endpoint has no authentication.
+	Peers PeerSet
+	Admin bool
+}
+
+// PeerSet is the part of the devp2p service the public RPC uses.
+type PeerSet interface {
+	AddPeer(url string) error
+	PeerCount() int
+}
+
+type netPeersAPI struct{ peers PeerSet }
+
+func (a netPeersAPI) PeerCount() hexutil.Uint { return hexutil.Uint(a.peers.PeerCount()) }
+
+type adminAPI struct{ peers PeerSet }
+
+func (a adminAPI) AddPeer(url string) (bool, error) {
+	if err := a.peers.AddPeer(url); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Service is the public RPC server lifecycle.
@@ -125,6 +150,17 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 		case "eth", "web3", "net":
 			if err := srv.RegisterName(a.Namespace, a.Service); err != nil {
 				return nil, fmt.Errorf("register %s: %w", a.Namespace, err)
+			}
+		}
+	}
+	if cfg.Peers != nil {
+		// Replaces the shared handler's net_peerCount, which has no p2p here.
+		if err := srv.RegisterName("net", netPeersAPI{cfg.Peers}); err != nil {
+			return nil, fmt.Errorf("register net: %w", err)
+		}
+		if cfg.Admin {
+			if err := srv.RegisterName("admin", adminAPI{cfg.Peers}); err != nil {
+				return nil, fmt.Errorf("register admin: %w", err)
 			}
 		}
 	}

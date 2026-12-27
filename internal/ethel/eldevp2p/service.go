@@ -295,6 +295,9 @@ func (s *Service) Stop() error {
 	return nil
 }
 
+// AddPeer adds a static peer by its enode URL.
+func (s *Service) AddPeer(url string) error { return s.server.AddPeer(url) }
+
 // PeerCount returns the live devp2p peer count, or zero when the service is
 // disabled or stopped. Useful for diagnostics endpoints.
 func (s *Service) PeerCount() int {
