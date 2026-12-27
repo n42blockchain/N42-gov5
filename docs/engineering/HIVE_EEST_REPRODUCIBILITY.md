@@ -1,5 +1,10 @@
 # Hive/EEST 可重复复测说明
 
+> **Provenance (2026-12-27).** The August 2026 results below were obtained with locally modified copies of Hive
+> (`b54317a81e9a226f5899eba2fb27f4a01ff21ffc`) and EEST (`e78efc220fd6cebdaa131435167f43c3b83236ea`). Neither commit exists in the
+> upstream repositories. The figures are kept as a record; they are not results of the unmodified upstream tools and cannot be
+> reproduced from upstream alone. A rerun with upstream Hive is pending.
+
 ## 当前结论
 
 为通过 Hive/EEST 而做的必要代码修改都已提交到当前验证分支或对应的嵌套测试仓库，不只存在于本地工作树。最终复测记录显示三个仓库均无 tracked changes；Hive client 快照和构建目录是预期的未跟踪运行产物。
