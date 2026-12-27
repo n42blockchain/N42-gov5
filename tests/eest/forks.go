@@ -74,6 +74,9 @@ const (
 	bpo5
 	// amsterdam follows BPO2 on the fixture schedule; BPO3-5 stay off.
 	amsterdam
+	// amsterdamBPO is a blob-parameter fork after Amsterdam. The fixtures name
+	// it by what it does to the blob count; here it takes the BPO3 slot.
+	amsterdamBPO
 )
 
 // forkByName lists the single-fork network names fixtures use.
@@ -81,7 +84,9 @@ var forkByName = map[string]fork{
 	"Frontier":          frontier,
 	"Homestead":         homestead,
 	"EIP150":            eip150,
+	"TangerineWhistle":  eip150,
 	"EIP158":            eip158,
+	"SpuriousDragon":    eip158,
 	"Byzantium":         byzantium,
 	"Constantinople":    constantinople,
 	"ConstantinopleFix": petersburg,
@@ -104,6 +109,9 @@ var forkByName = map[string]fork{
 	"BPO4":              bpo4,
 	"BPO5":              bpo5,
 	"Amsterdam":         amsterdam,
+
+	"AmsterdamBPOIncrease": amsterdamBPO,
+	"AmsterdamBPODecrease": amsterdamBPO,
 }
 
 // transition is a network that runs fork `from` at genesis and switches to
@@ -134,6 +142,9 @@ var transitions = map[string]transition{
 	"BPO3ToBPO4AtTime15k":            {from: bpo3, to: bpo4, atTime: 15_000},
 	"BPO4ToBPO5AtTime15k":            {from: bpo4, to: bpo5, atTime: 15_000},
 	"BPO2ToAmsterdamAtTime15k":       {from: bpo2, to: amsterdam, atTime: 15_000},
+
+	"AmsterdamToBPOIncreaseAtTime15k": {from: amsterdam, to: amsterdamBPO, atTime: 15_000},
+	"AmsterdamToBPODecreaseAtTime15k": {from: amsterdam, to: amsterdamBPO, atTime: 15_000},
 }
 
 // DefaultForks is the set the runners execute when EnvForks is unset:
@@ -303,10 +314,10 @@ func activate(cfg *params.ChainConfig, f fork, atBlock, atTime uint64) {
 	if f >= bpo3 && f != amsterdam {
 		tm(&cfg.BPO3Time)
 	}
-	if f >= bpo4 && f != amsterdam {
+	if f >= bpo4 && f < amsterdam {
 		tm(&cfg.BPO4Time)
 	}
-	if f >= bpo5 && f != amsterdam {
+	if f >= bpo5 && f < amsterdam {
 		tm(&cfg.BPO5Time)
 	}
 	if f >= amsterdam {
@@ -340,6 +351,8 @@ func blobSchedule(raw map[string]FixtureBlobConfig) (*params.BlobSchedule, error
 			out.BPO5 = bc
 		case "Amsterdam":
 			out.Amsterdam = bc
+		case "AmsterdamBPOIncrease", "AmsterdamBPODecrease":
+			out.BPO3 = bc
 		default:
 			return nil, fmt.Errorf("unknown blobSchedule fork %q", name)
 		}
