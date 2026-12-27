@@ -1,5 +1,5 @@
 # Build
-FROM golang:1.26.1-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 RUN apk add --no-cache build-base linux-headers git bash ca-certificates libstdc++
 

@@ -1,11 +1,11 @@
 module github.com/n42blockchain/N42
 
-go 1.26.8
+go 1.26.12
 
 require (
 	github.com/RoaringBitmap/roaring v1.9.4
 	github.com/VictoriaMetrics/metrics v1.45.1
-	github.com/btcsuite/btcd/btcec/v2 v2.5.0
+	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
 	github.com/cespare/cp v1.1.1
 	github.com/consensys/gnark-crypto v0.22.0
@@ -65,7 +65,7 @@ require (
 )
 
 require (
-	github.com/anacrolix/torrent v1.63.0
+	github.com/anacrolix/torrent v1.66.2
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/containerd/cgroups/v3 v3.1.3
 	github.com/crate-crypto/go-eth-kzg v1.5.0
