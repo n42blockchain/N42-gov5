@@ -459,8 +459,9 @@ func validateWireBlockBody(blk *block.Block, cfg *params.ChainConfig) error {
 
 // validateWireBlockForkFields checks what a wire block body must agree with
 // in its header, which a payload gets from its versioned shape instead: no
-// blob fields before Cancun, and from Shanghai a withdrawalsRoot that commits
-// to the withdrawals the body carries.
+// blob fields before Cancun, the block access list hash and the slot number
+// exactly from Amsterdam, and from Shanghai a withdrawalsRoot that commits to
+// the withdrawals the body carries.
 func validateWireBlockForkFields(blk *block.Block, withdrawals []*Withdrawal, cfg *params.ChainConfig) error {
 	if blk == nil || cfg == nil {
 		return nil
@@ -472,6 +473,18 @@ func validateWireBlockForkFields(blk *block.Block, withdrawals []*Withdrawal, cf
 	number := header.Number.Uint64()
 	if !cfg.IsCancunAt(number, header.Time) && (header.BlobGasUsed != nil || header.ExcessBlobGas != nil || header.ParentBeaconRoot != nil) {
 		return errors.New("blob header fields present before Cancun")
+	}
+	// The block hash is computed from the fields the fork has, so a field too
+	// many or too few must be refused here.
+	if cfg.UsesEIP7928AccessList(header.Time) {
+		if header.BlockAccessListHash == nil {
+			return errors.New("missing blockAccessListHash")
+		}
+		if header.SlotNumber == nil {
+			return errors.New("missing slotNumber")
+		}
+	} else if header.BlockAccessListHash != nil || header.SlotNumber != nil {
+		return errors.New("blockAccessListHash or slotNumber present before Amsterdam")
 	}
 	if cfg.IsShanghaiAt(number, header.Time) {
 		if header.WithdrawalsHash == nil {

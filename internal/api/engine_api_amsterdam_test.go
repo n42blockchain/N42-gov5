@@ -2,15 +2,18 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/params"
 )
 
 func amsterdamTestPayload(ts uint64) *ExecutionPayloadAmsterdam {
@@ -94,4 +97,73 @@ func TestAmsterdamPayloadFieldsEnterBlockHash(t *testing.T) {
 	require.NotEqual(t, h, ethCompatibleEngineBlockHash(other, cfg, opts))
 	otherSlot := (&amsterdamPayloadFields{blockAccessList: []byte{0xc0}, slotNumber: 8}).apply(blk)
 	require.NotEqual(t, h, ethCompatibleEngineBlockHash(otherSlot, cfg, opts))
+}
+
+// newPayloadV4 refuses a payload that carries an Amsterdam field, as decoded
+// from the request; the same payload without them passes the check.
+func TestEngineNewPayloadV4RefusesAmsterdamFields(t *testing.T) {
+	t.Parallel()
+
+	api, _ := newMainnetEngineTestAPI(t, mainnetOsakaTS)
+	v4 := NewEngineAPIv4(NewBlockChainAPI(api))
+	root := types.Hash{0x05}
+	plain, err := json.Marshal(&amsterdamTestPayload(mainnetOsakaTS).ExecutionPayloadV4)
+	require.NoError(t, err)
+	require.NotContains(t, string(plain), "slotNumber")
+	require.NotContains(t, string(plain), "blockAccessList")
+
+	send := func(field, value string) error {
+		var m map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(plain, &m))
+		if field != "" {
+			m[field] = json.RawMessage(value)
+		}
+		raw, err := json.Marshal(m)
+		require.NoError(t, err)
+		var p ExecutionPayloadV4
+		require.NoError(t, json.Unmarshal(raw, &p))
+		_, err = v4.NewPayloadV4(context.Background(), &p, []types.Hash{}, &root, []hexutil.Bytes{})
+		return err
+	}
+	require.NoError(t, send("", ""))
+	require.NoError(t, send("slotNumber", "null"))
+	requireEngineErrorCode(t, send("slotNumber", `"0x0"`), -32602)
+	requireEngineErrorCode(t, send("blockAccessList", `"0xc0"`), -32602)
+	requireEngineErrorCode(t, send("blockAccessList", `"0x"`), -32602)
+}
+
+// A block from the wire has the block access list hash and the slot number
+// from Amsterdam on, and neither before.
+func TestWireBlockAmsterdamHeaderFields(t *testing.T) {
+	t.Parallel()
+
+	const fork = 1000
+	zero := new(big.Int)
+	cfg := &params.ChainConfig{ChainID: big.NewInt(1), LondonBlock: zero, GlamsterdamTime: big.NewInt(fork)}
+	require.True(t, cfg.UsesEIP7928AccessList(fork))
+	hash, slot := &types.Hash{1}, new(uint64)
+	for _, tc := range []struct {
+		name string
+		time uint64
+		hash *types.Hash
+		slot *uint64
+		ok   bool
+	}{
+		{"before, none", fork - 1, nil, nil, true},
+		{"before, list hash", fork - 1, hash, nil, false},
+		{"before, slot", fork - 1, nil, slot, false},
+		{"after, both", fork, hash, slot, true},
+		{"after, no slot", fork, hash, nil, false},
+		{"after, no list hash", fork, nil, slot, false},
+	} {
+		header := &block.Header{Number: uint256.NewInt(1), Difficulty: new(uint256.Int), Time: tc.time, BlockAccessListHash: tc.hash, SlotNumber: tc.slot}
+		if tc.time >= fork {
+			root := withdrawalsRoot(nil)
+			header.WithdrawalsHash = &root
+		}
+		blk := block.NewBlockFromStorage(types.Hash{}, header, &block.Body{})
+		if err := validateWireBlockForkFields(blk, nil, cfg); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
 }

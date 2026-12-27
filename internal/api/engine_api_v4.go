@@ -66,6 +66,11 @@ type ExecutionPayloadV4 struct {
 	DepositRequests       []DepositRequest       `json:"depositRequests,omitempty"`
 	WithdrawalRequests    []WithdrawalRequest    `json:"withdrawalRequests,omitempty"`
 	ConsolidationRequests []ConsolidationRequest `json:"consolidationRequests,omitempty"`
+
+	// Amsterdam fields, which belong to newPayloadV5. They are decoded here
+	// only so that newPayloadV4 can refuse a payload that carries them.
+	BlockAccessList hexutil.Bytes   `json:"blockAccessList,omitempty"`
+	SlotNumber      *hexutil.Uint64 `json:"slotNumber,omitempty"`
 }
 
 // DepositRequest represents a validator deposit request (EIP-6110)
@@ -180,6 +185,12 @@ func (e *EngineAPIv4) NewPayloadV4(
 ) (*PayloadStatusV1, error) {
 	if payload == nil {
 		return invalidPayloadResponse("missing execution payload"), nil
+	}
+	switch {
+	case payload.SlotNumber != nil:
+		return nil, &engineInvalidParamsError{msg: "slotNumber before amsterdam"}
+	case payload.BlockAccessList != nil:
+		return nil, &engineInvalidParamsError{msg: "blockAccessList before amsterdam"}
 	}
 
 	// Engine API spec: newPayloadV4 is for Prague and Osaka payloads.
