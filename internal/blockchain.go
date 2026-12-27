@@ -1264,6 +1264,7 @@ func (bc *BlockChain) Close() error {
 	if fn := bc.lagExec.drainedHook.Load(); fn != nil {
 		(*fn)()
 	}
+	bc.lagPipeClose()
 	bc.cancel()
 	bc.wg.Wait()
 	if bc.freezer != nil {

@@ -178,6 +178,9 @@ type lagPipeline struct {
 	// They share the block's transaction objects (the sender cache), so no
 	// other execution of the same block starts until they finish.
 	draining []*aheadExec
+	// closed: the chain is closing (lagPipeClose); no run opens a read
+	// transaction from then on.
+	closed atomic.Bool
 
 	seq       uint64 // ahead executions launched (under mu)
 	launched  atomic.Uint64
@@ -857,6 +860,10 @@ func (bc *BlockChain) runAhead(a *aheadExec, par *lagPipeParent) {
 	if fn := lagPipeAheadClaimedForTest; fn != nil {
 		fn(bc, a.blk)
 	}
+	if a.pipe.closed.Load() {
+		a.err = errLagPipeClosed
+		return
+	}
 	tx, err := bc.ChainDB.BeginRo(bc.ctx)
 	if err != nil {
 		a.err = err
@@ -1165,6 +1172,38 @@ func (bc *BlockChain) lagPipeReset() {
 	if a := p.spec; a != nil {
 		p.spec = nil
 		p.discardLocked(a, &p.discReset)
+	}
+}
+
+var errLagPipeClosed = errors.New("lag pipeline: the chain is closing")
+
+// lagPipeCloseWait bounds lagPipeClose, so a stuck run cannot hang the
+// shutdown here (the store's own close would still wait for it).
+const lagPipeCloseWait = 10 * time.Second
+
+// lagPipeClose drops the ahead executions no import will take any more and
+// waits for their read transactions to end: the store's close waits for
+// every open transaction. closed is set before the drop, so a run either is
+// dropped here or finds it set and opens nothing.
+func (bc *BlockChain) lagPipeClose() {
+	p := &bc.lagPipe
+	p.closed.Store(true)
+	bc.lagPipeReset()
+	p.mu.Lock()
+	runs := append([]*aheadExec(nil), p.draining...)
+	p.mu.Unlock()
+	deadline := time.Now().Add(lagPipeCloseWait)
+	for _, a := range runs {
+		select {
+		case <-a.done:
+		case <-time.After(time.Until(deadline)):
+		}
+	}
+	for p.openTxs.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := p.openTxs.Load(); n != 0 {
+		log.Warn("lag pipeline: ahead executions still hold read transactions at close", "open", n)
 	}
 }
 
