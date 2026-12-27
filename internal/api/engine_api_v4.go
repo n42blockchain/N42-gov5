@@ -372,7 +372,7 @@ func (e *EngineAPIv4) newPayloadV4(
 		if e.v1.missingAncestorObserver != nil {
 			e.v1.missingAncestorObserver(payload.ParentHash)
 		}
-		return acceptedPayloadResponse(), nil
+		return syncingPayloadResponse(), nil
 	}
 	if e.v1.stateAdapter != nil {
 		return e.v1.executeOrValidateWithBody(blk, blockHash, payload.ParentHash, parentBeaconBlockRoot, executionRequests, body)

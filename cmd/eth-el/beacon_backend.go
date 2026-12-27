@@ -664,7 +664,8 @@ func (b *ethELBackend) insertBlockViaNewPayload(ctx context.Context, blk *deptyp
 		return errors.New("eth-el: NewPayloadV4 returned nil status")
 	}
 	switch status.Status {
-	case api.PayloadStatusValid, api.PayloadStatusAccepted:
+	case api.PayloadStatusValid, api.PayloadStatusAccepted, api.PayloadStatusSyncing:
+		// ACCEPTED and SYNCING: the block is kept, but not validated yet.
 		return nil
 	case api.PayloadStatusInvalid:
 		msg := "invalid"
@@ -672,11 +673,6 @@ func (b *ethELBackend) insertBlockViaNewPayload(ctx context.Context, blk *deptyp
 			msg = *status.ValidationError
 		}
 		return fmt.Errorf("eth-el: payload INVALID: %s", msg)
-	case api.PayloadStatusSyncing:
-		// SYNCING from a single-block insert means EL doesn't have
-		// parent state. For historical import this is a hard error —
-		// Caplin is expected to push blocks in order.
-		return errors.New("eth-el: payload SYNCING (parent state missing)")
 	}
 	return fmt.Errorf("eth-el: unexpected payload status %q", status.Status)
 }

@@ -523,7 +523,7 @@ func TestNewPayloadV1ReturnsParentLatestValidHashForInvalidGasLimit(t *testing.T
 	}
 }
 
-func TestNewPayloadV1AcceptsPayloadWithMissingParent(t *testing.T) {
+func TestNewPayloadV1SyncingForPayloadWithMissingParent(t *testing.T) {
 	t.Parallel()
 
 	api, _ := newEnginePayloadTestAPI()
@@ -556,8 +556,8 @@ func TestNewPayloadV1AcceptsPayloadWithMissingParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPayloadV1() error = %v", err)
 	}
-	if resp.Status != PayloadStatusAccepted {
-		t.Fatalf("NewPayloadV1().Status = %q, want %q", resp.Status, PayloadStatusAccepted)
+	if resp.Status != PayloadStatusSyncing {
+		t.Fatalf("NewPayloadV1().Status = %q, want %q", resp.Status, PayloadStatusSyncing)
 	}
 	if resp.LatestValidHash != nil {
 		t.Fatalf("NewPayloadV1().LatestValidHash = %v, want nil", *resp.LatestValidHash)
@@ -567,7 +567,7 @@ func TestNewPayloadV1AcceptsPayloadWithMissingParent(t *testing.T) {
 	}
 }
 
-func TestForkchoiceUpdatedV1ReturnsSyncingForAcceptedPayload(t *testing.T) {
+func TestForkchoiceUpdatedV1ReturnsSyncingForUnvalidatedPayload(t *testing.T) {
 	t.Parallel()
 
 	api, _ := newEnginePayloadTestAPI()
@@ -600,8 +600,8 @@ func TestForkchoiceUpdatedV1ReturnsSyncingForAcceptedPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPayloadV1() error = %v", err)
 	}
-	if resp.Status != PayloadStatusAccepted {
-		t.Fatalf("NewPayloadV1().Status = %q, want %q", resp.Status, PayloadStatusAccepted)
+	if resp.Status != PayloadStatusSyncing {
+		t.Fatalf("NewPayloadV1().Status = %q, want %q", resp.Status, PayloadStatusSyncing)
 	}
 
 	fcResp, err := engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{
@@ -621,7 +621,7 @@ func TestForkchoiceUpdatedV1ReturnsSyncingForAcceptedPayload(t *testing.T) {
 	}
 }
 
-func TestNewPayloadV1AcceptedPayloadDoesNotBecomeKnownParent(t *testing.T) {
+func TestNewPayloadV1UnvalidatedPayloadDoesNotBecomeKnownParent(t *testing.T) {
 	t.Parallel()
 
 	api, _ := newEnginePayloadTestAPI()
@@ -653,8 +653,8 @@ func TestNewPayloadV1AcceptedPayloadDoesNotBecomeKnownParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPayloadV1(parent) error = %v", err)
 	}
-	if parentResp.Status != PayloadStatusAccepted {
-		t.Fatalf("NewPayloadV1(parent).Status = %q, want %q", parentResp.Status, PayloadStatusAccepted)
+	if parentResp.Status != PayloadStatusSyncing {
+		t.Fatalf("NewPayloadV1(parent).Status = %q, want %q", parentResp.Status, PayloadStatusSyncing)
 	}
 
 	child := &ExecutionPayloadV1{
@@ -680,8 +680,8 @@ func TestNewPayloadV1AcceptedPayloadDoesNotBecomeKnownParent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPayloadV1(child) error = %v", err)
 	}
-	if childResp.Status != PayloadStatusAccepted {
-		t.Fatalf("NewPayloadV1(child).Status = %q, want %q", childResp.Status, PayloadStatusAccepted)
+	if childResp.Status != PayloadStatusSyncing {
+		t.Fatalf("NewPayloadV1(child).Status = %q, want %q", childResp.Status, PayloadStatusSyncing)
 	}
 	if childResp.LatestValidHash != nil {
 		t.Fatalf("NewPayloadV1(child).LatestValidHash = %v, want nil", *childResp.LatestValidHash)

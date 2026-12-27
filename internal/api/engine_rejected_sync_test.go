@@ -34,8 +34,8 @@ func TestSyncedForkBlockNotifiesMissingAncestorObserver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Status != PayloadStatusAccepted {
-		t.Fatalf("status = %s, want %s", status.Status, PayloadStatusAccepted)
+	if status.Status != PayloadStatusSyncing {
+		t.Fatalf("status = %s, want %s", status.Status, PayloadStatusSyncing)
 	}
 	if notified != parent {
 		t.Fatalf("notified hash = %s, want %s", notified, parent)
@@ -84,8 +84,8 @@ func TestUnknownPayloadNotifiesMissingAncestorObserver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Status != PayloadStatusAccepted {
-		t.Fatalf("status = %s, want %s", status.Status, PayloadStatusAccepted)
+	if status.Status != PayloadStatusSyncing {
+		t.Fatalf("status = %s, want %s", status.Status, PayloadStatusSyncing)
 	}
 	if notified != parent {
 		t.Fatalf("notified hash = %s, want %s", notified, parent)

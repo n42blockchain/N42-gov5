@@ -1014,7 +1014,7 @@ func (e *EngineAPIV1) executeOrValidateWithBody(blk block.IBlock, blockHash, par
 		if e.missingAncestorObserver != nil {
 			e.missingAncestorObserver(parentHash)
 		}
-		return acceptedPayloadResponse(), nil
+		return syncingPayloadResponse(), nil
 	}
 
 	// ETH EL mode: execute and persist.
@@ -1127,6 +1127,8 @@ func acceptedPayloadResponse() *PayloadStatusV1 {
 	}
 }
 
+// syncingPayloadResponse answers a payload whose parent is not known, and
+// which therefore cannot be validated yet.
 func syncingPayloadResponse() *PayloadStatusV1 {
 	return &PayloadStatusV1{
 		Status: PayloadStatusSyncing,
