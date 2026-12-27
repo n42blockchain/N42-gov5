@@ -32,7 +32,7 @@ const (
 	// holds state_tests/, blockchain_tests/, ...). Unset = runners skip.
 	EnvDir = "N42_EEST_DIR"
 	// EnvForks optionally narrows the forks to run (comma-separated network
-	// names). Unset = DefaultForks.
+	// names, or "all" for every network with a mapping). Unset = DefaultForks.
 	EnvForks = "N42_EEST_FORKS"
 	// EnvFilter optionally restricts runs to fixture files whose path
 	// (relative to the suite directory, slash-separated) contains it.
@@ -403,6 +403,9 @@ func SelectedForks() map[string]bool {
 	names := DefaultForks
 	if v := strings.TrimSpace(os.Getenv(EnvForks)); v != "" {
 		names = strings.Split(v, ",")
+		if v == "all" {
+			names = Networks()
+		}
 	}
 	out := make(map[string]bool, len(names))
 	for _, n := range names {

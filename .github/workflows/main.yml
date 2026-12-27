@@ -65,6 +65,27 @@ jobs:
       - name: Build
         run: make build
 
+  eest-state:
+    name: EEST state tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Cache the fixtures
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/n42-eest
+          key: eest-${{ hashFiles('scripts/eest_state.sh') }}
+
+      - name: Run the state tests
+        run: make eest-state
+
   test:
     name: Test
     runs-on: ubuntu-latest

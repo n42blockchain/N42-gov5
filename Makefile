@@ -240,6 +240,12 @@ test-pin-source:
 	N42_REQUIRE_PIN_SOURCE=1 $(GO) test -tags $(BUILD_TAGS) -count=1 \
 		-run 'TestFloorEntryPinDecoderSource|TestFloorEntryRecordPinLayout' ./internal/consensus/hotstuff/
 
+# Ethereum execution-spec state tests (fetched once, about 1 GB). Fails, rather
+# than skips, when a case is missing, skipped or wrong.
+.PHONY: eest-state
+eest-state:
+	@bash ./scripts/eest_state.sh
+
 eest-log:
 	@if [ -z "$(LOG)" ]; then echo "Usage: make eest-log LOG=/abs/path/to/pytest.log"; exit 1; fi
 	@bash ./scripts/check_eest_log.sh "$(LOG)"
@@ -393,7 +399,7 @@ install: go-version
 ci: build test vet
 
 # 完整 CI（包含 lint 和 race）
-ci-full: build test vet lint race-core
+ci-full: build test eest-state vet lint race-core
 
 # =============================================================================
 # 帮助信息 (Help)
