@@ -239,3 +239,32 @@ func TestValidateGenesisAllocStorageOnly(t *testing.T) {
 		})
 	}
 }
+
+// An Ethereum genesis at slot 0 keeps the slot number as an explicit zero, so
+// that the stored hash is the network's. An N42 chain's genesis is unchanged.
+func TestGenesisBlockAmsterdamSlotZero(t *testing.T) {
+	t.Parallel()
+
+	at0 := big.NewInt(0)
+	build := func(cfg *params.ChainConfig) *block.Header {
+		blk, _, err := (&GenesisBlock{GenesisConfig: &conf.Genesis{Config: cfg, Alloc: conf.GenesisAlloc{}}}).ToBlock()
+		if err != nil {
+			t.Fatalf("ToBlock() error = %v", err)
+		}
+		return blk.Header().(*block.Header)
+	}
+	header := build(&params.ChainConfig{CancunBlock: at0, PragueTime: at0, OsakaTime: at0, GlamsterdamTime: at0})
+	if header.SlotNumber == nil || *header.SlotNumber != 0 {
+		t.Fatalf("SlotNumber = %v, want an explicit 0", header.SlotNumber)
+	}
+	without := block.CopyHeader(header)
+	without.SlotNumber = nil
+	without.ResetHashCache()
+	if header.Hash() == without.Hash() {
+		t.Fatal("the slot number does not enter the genesis hash")
+	}
+	native := build(&params.ChainConfig{CancunBlock: at0, PragueTime: at0, OsakaTime: at0, GlamsterdamTime: at0, Consensus: params.HotStuffConsensus})
+	if native.SlotNumber != nil {
+		t.Fatalf("N42 native genesis SlotNumber = %d, want none", *native.SlotNumber)
+	}
+}

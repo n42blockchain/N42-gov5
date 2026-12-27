@@ -301,6 +301,11 @@ func (g *GenesisBlock) ToBlock() (*block.Block, *state.IntraBlockState, error) {
 			balHash := hash.EmptyUncleHash // keccak256(rlp([]))
 			head.BlockAccessListHash = &balHash
 			head.SlotNumber = uint64Ptr(g.GenesisConfig.SlotNumber)
+			if head.SlotNumber == nil && cfg.UsesEIP7928AccessList(uint64(g.GenesisConfig.Timestamp)) {
+				// The slot number is the last header field: a missing one
+				// is left out of the encoding, unlike an explicit zero.
+				head.SlotNumber = new(uint64)
+			}
 		}
 	}
 
