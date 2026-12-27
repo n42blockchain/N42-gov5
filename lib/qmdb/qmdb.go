@@ -90,7 +90,7 @@ func hashLeaf(keyHash Hash, value []byte) Hash {
 		if total <= 64 {
 			words := guts.CompressNode(guts.Node{
 				CV:       guts.IV,
-				Block:    guts.BytesToWords(*(*[64]byte)(m[0:64])),
+				Block:    guts.PadBlock(m[:64]),
 				BlockLen: uint32(total),
 				Flags:    guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagRoot,
 			})
@@ -100,13 +100,13 @@ func hashLeaf(keyHash Hash, value []byte) Hash {
 		}
 		cv := guts.ChainingValue(guts.Node{
 			CV:       guts.IV,
-			Block:    guts.BytesToWords(*(*[64]byte)(m[0:64])),
+			Block:    guts.PadBlock(m[:64]),
 			BlockLen: 64,
 			Flags:    guts.FlagChunkStart,
 		})
 		words := guts.CompressNode(guts.Node{
 			CV:       cv,
-			Block:    guts.BytesToWords(*(*[64]byte)(m[64:128])),
+			Block:    guts.PadBlock(m[64:]),
 			BlockLen: uint32(total - 64),
 			Flags:    guts.FlagChunkEnd | guts.FlagRoot,
 		})
@@ -138,7 +138,7 @@ func hashNode(l, r Hash) Hash {
 	copy(block[32:], r[:])
 	words := guts.CompressNode(guts.Node{
 		CV:       guts.IV,
-		Block:    guts.BytesToWords(block),
+		Block:    guts.PadBlock(block[:]),
 		BlockLen: 64,
 		Flags:    guts.FlagChunkStart | guts.FlagChunkEnd | guts.FlagRoot,
 	})
