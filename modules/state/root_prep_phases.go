@@ -31,6 +31,7 @@ type RootPrepPhases struct {
 	// goroutine, HoistRun that goroutine's run (from its arm), HoistGap
 	// the time from its arm to the root's take.
 	HoistWait, HoistRun, HoistGap time.Duration
+	HoistParts                    HoistParts
 	// Objs: the parallel walk's object resolution (part of Loop).
 	Objs time.Duration
 	// Cut: N42_PREHOOK_CUT moved the detached credits' inserts to their own

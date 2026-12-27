@@ -23,7 +23,7 @@ func logPerfSwitches() {
 		"entryPack", qmdb.EntryPackOn(),
 		"changesetPack", changeset.Packed(),
 		"historyFoldWorkers", foldWorkers, "historyFoldBehindMax", foldBehind,
-		"prepMarkLive", state.PrepMarkLiveOn(), "prepFromHoist", state.PrepFromHoistOn(),
+		"prepMarkLive", state.PrepMarkLiveOn(), "prepFromHoist", state.PrepFromHoistOn(), "hoistSortWorkers", state.HoistSortWorkers(), "hoistLookupWorkers", state.HoistLookupWorkers(),
 		"prehookCreditIndex", state.PrehookCreditIndexOn(),
 		"qflushReady", internal.LagWriteQFlushReady(),
 		"shardDeact", qmdb.ShardDeactWorkers, "shardFold", qmdb.ShardFoldWorkers,

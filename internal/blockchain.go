@@ -3114,6 +3114,10 @@ func (bc *BlockChain) insertChainMode(chain []block.IBlock, authorizedSwitch boo
 						// fDetach's parts: the wait for the hoisted goroutine,
 						// its run from the arm, and the arm-to-take gap.
 						fields = append(fields, "fHoistWait", rp.HoistWait, "fHoistRun", rp.HoistRun, "fHoistGap", rp.HoistGap)
+						hp := rp.HoistParts
+						fields = append(fields, "fHoistStart", hp.Start, "fHoistSort", hp.Sort, "fHoistDedupe", hp.Dedupe,
+							"fHoistAlloc", hp.Alloc, "fHoistLookup", hp.Lookup, "fHoistLastStart", hp.LastStart,
+							"fHoistBusy", hp.Busy, "fHoistListed", hp.Listed, "fHoistCredits", hp.Credits, "fHoistWorkers", hp.Workers)
 					}
 				}
 				// fLoop's object resolution; N42_PREHOOK_CUT's credit inserts

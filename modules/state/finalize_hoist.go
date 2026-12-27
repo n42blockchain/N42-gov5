@@ -6,6 +6,7 @@ package state
 import (
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,6 +86,7 @@ type detachHoist struct {
 	done  chan struct{}
 	armAt time.Time     // when ArmDetachHoist started the goroutine
 	took  time.Duration // the goroutine's run (written before done)
+	parts HoistParts    // its steps (written before done)
 	// Written by the goroutine, read after done.
 	addrs []types.Address        // the fold's credits, sorted and distinct
 	base  []account.StateAccount // the normalised base account where has
@@ -145,9 +147,21 @@ func (s *IntraBlockState) noteHoistInsert(addr types.Address) {
 func (h *detachHoist) run(addrs []types.Address, accts map[types.Address]*account.StateAccount, known KnownAccounts) {
 	defer close(h.done)
 	defer func() { h.took = time.Since(h.armAt) }()
-	sortAddresses(addrs)
+	t0 := time.Now()
+	h.parts.Start = t0.Sub(h.armAt)
+	h.parts.Listed = len(addrs)
+	if w := hoistSortWorkers; w > 1 {
+		sortAddressesParallel(addrs, w)
+	} else {
+		sortAddresses(addrs)
+	}
+	t1 := time.Now()
+	h.parts.Sort = t1.Sub(t0)
 	addrs = dedupeSortedAddresses(addrs)
+	t2 := time.Now()
+	h.parts.Dedupe = t2.Sub(t1)
 	n := len(addrs)
+	h.parts.Credits = n
 	h.addrs = addrs
 	h.base = make([]account.StateAccount, n)
 	h.has = make([]bool, n)
@@ -156,12 +170,23 @@ func (h *detachHoist) run(addrs []types.Address, accts map[types.Address]*accoun
 	if h.keep {
 		h.old.init(n, per)
 	}
+	t3 := time.Now()
+	h.parts.Alloc = t3.Sub(t2)
+	var lastStart, busy atomic.Int64
 	var wg sync.WaitGroup
 	for lo := 0; lo < n; lo += per {
 		hi := min(lo+per, n)
 		wg.Add(1)
+		h.parts.Workers++
 		go func(lo, hi int) {
 			defer wg.Done()
+			tw := time.Now()
+			defer func() { busy.Add(int64(time.Since(tw))) }()
+			for d := int64(tw.Sub(t3)); ; {
+				if old := lastStart.Load(); d <= old || lastStart.CompareAndSwap(old, d) {
+					break
+				}
+			}
 			for i := lo; i < hi; i++ {
 				b, ok := lookupSeededIn(accts, known, addrs[i])
 				if h.keep {
@@ -176,11 +201,62 @@ func (h *detachHoist) run(addrs []types.Address, accts map[types.Address]*accoun
 		}(lo, hi)
 	}
 	wg.Wait()
+	h.parts.Lookup = time.Since(t3)
+	h.parts.LastStart, h.parts.Busy = time.Duration(lastStart.Load()), time.Duration(busy.Load())
+}
+
+// HoistParts times the hoisted goroutine's steps. Lookup is the wall time of the
+// workers' step (each looks its credits' accounts up, copies them and, with
+// N42_PREP_FROM_HOIST, encodes the old values), LastStart when the last worker
+// got to run, Busy the sum of the workers' times.
+type HoistParts struct {
+	Start, Sort, Dedupe, Alloc, Lookup, LastStart, Busy time.Duration
+	Listed, Credits, Workers                            int
+}
+
+// hoistSortWorkers is N42_HOIST_SORT_WORKERS (default 0: one goroutine sorts the
+// hoist's credits). The sorted list is the same.
+var hoistSortWorkers = parseHoistWorkers(os.Getenv("N42_HOIST_SORT_WORKERS"))
+
+// hoistLookupWorkers is N42_HOIST_LOOKUP_WORKERS (default 0: finalizeWorkerCap):
+// a higher limit for the goroutines that look the hoist's credits up.
+var hoistLookupWorkers = parseHoistWorkers(os.Getenv("N42_HOIST_LOOKUP_WORKERS"))
+
+// HoistLookupWorkers reports N42_HOIST_LOOKUP_WORKERS.
+func HoistLookupWorkers() int { return hoistLookupWorkers }
+
+// SetHoistLookupWorkersForTest sets the look-ups' limit and returns the restore.
+func SetHoistLookupWorkersForTest(n int) func() {
+	prev := hoistLookupWorkers
+	hoistLookupWorkers = n
+	return func() { hoistLookupWorkers = prev }
+}
+
+func parseHoistWorkers(v string) int {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 2 {
+		return 0
+	}
+	return min(n, 64)
+}
+
+// HoistSortWorkers reports N42_HOIST_SORT_WORKERS.
+func HoistSortWorkers() int { return hoistSortWorkers }
+
+// SetHoistSortWorkersForTest sets the sort's worker count and returns the restore.
+func SetHoistSortWorkersForTest(n int) func() {
+	prev := hoistSortWorkers
+	hoistSortWorkers = n
+	return func() { hoistSortWorkers = prev }
 }
 
 func hoistWorkers(n int) int {
 	workers := runtime.GOMAXPROCS(0)
-	if c := finalizeWorkerCap(); workers > c {
+	c := finalizeWorkerCap()
+	if hoistLookupWorkers > c {
+		c = hoistLookupWorkers
+	}
+	if workers > c {
 		workers = c
 	}
 	if w := n / 1024; w < workers {
@@ -254,6 +330,7 @@ func (s *IntraBlockState) takeDetachHoist(ltEnabled bool) (pendingCredits, []typ
 	<-h.done
 	s.rootPrep.HoistWait = time.Since(tWait)
 	s.rootPrep.HoistRun = h.took
+	s.rootPrep.HoistParts = h.parts
 	s.rootPrep.HoistGap = tWait.Sub(h.armAt)
 
 	// The universe: the fold's credits merged with the late inserts.
