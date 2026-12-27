@@ -9,6 +9,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	avmtypes "github.com/n42blockchain/N42/common/avmtypes"
+	"github.com/stretchr/testify/require"
+
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/transaction"
@@ -194,11 +196,13 @@ func TestForkchoiceUpdatedV1RejectsInvalidForkchoiceState(t *testing.T) {
 	api.engineOverlay.stageBlock(valid, validHash, nil, nil, false)
 	api.engineOverlay.stageBlock(orphan, orphanHash, nil, nil, false)
 
-	_, err := engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{
+	// -38002 is for a valid head; one with a missing parent is still syncing.
+	resp, err := engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{
 		HeadBlockHash: orphanHash,
 		SafeBlockHash: ethCompatibleBlockHash(genesis, cfg),
 	}, nil)
-	requireEngineErrorCode(t, err, -38002)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusSyncing, resp.PayloadStatus.Status)
 
 	api.engineOverlay.importBlock(valid, validHash, nil)
 	unknownHash := types.HexToHash("0x9999")

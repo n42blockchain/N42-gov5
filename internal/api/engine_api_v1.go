@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/n42blockchain/N42/common/block"
 	"github.com/n42blockchain/N42/common/hexutil"
@@ -719,6 +720,11 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 	if head == nil {
 		return nil, types.Hash{}, syncingForkchoiceResponse(), nil
 	}
+	if complete, err := e.validateStagedBranch(state.HeadBlockHash); err != nil {
+		return nil, types.Hash{}, nil, err
+	} else if !complete {
+		return nil, types.Hash{}, syncingForkchoiceResponse(), nil
+	}
 	if err := e.validateForkchoiceState(state); err != nil {
 		return nil, types.Hash{}, nil, err
 	}
@@ -779,6 +785,54 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 		}
 	}
 	return head, headHash, nil, nil
+}
+
+// validateStagedBranch executes the payloads up to head that arrived before
+// their parents and are still unvalidated. It returns false while an ancestor
+// is missing, and asks for that one again. An invalid payload is recorded as
+// rejected; the caller finds it there.
+func (e *EngineAPIV1) validateStagedBranch(head types.Hash) (bool, error) {
+	overlay := e.overlay()
+	var hashes []types.Hash
+	for hash := head; !overlay.blockValidated(hash) && e.canonicalHeader(hash) == nil; {
+		if _, rejected := overlay.rejectedLatestValidHash(hash); rejected {
+			return true, nil
+		}
+		header := blockHeader(overlay.blockByHash(hash))
+		if header == nil {
+			if hash == head {
+				return true, nil // not staged: an unknown head
+			}
+			if e.missingAncestorObserver != nil {
+				e.missingAncestorObserver(hash)
+			}
+			return false, nil
+		}
+		hashes = append(hashes, hash)
+		hash = header.ParentHash
+	}
+	for _, hash := range slices.Backward(hashes) {
+		staged := overlay.blockByHash(hash)
+		header := blockHeader(staged)
+		if header == nil {
+			return false, nil // evicted meanwhile
+		}
+		body := overlay.payloadBodyByHash(hash)
+		var requests []hexutil.Bytes
+		if body != nil {
+			requests = body.executionRequests
+		}
+		// A copy: execution seals the block.
+		blk := block.NewBlock(header, staged.Transactions())
+		status, err := e.executeOrValidateWithBody(blk, hash, header.ParentHash, header.ParentBeaconRoot, requests, body)
+		if err != nil {
+			return false, err
+		}
+		if status.Status != PayloadStatusValid {
+			return status.Status == PayloadStatusInvalid, nil
+		}
+	}
+	return true, nil
 }
 
 func (e *EngineAPIV1) persistForkchoiceHead(headHash types.Hash) error {

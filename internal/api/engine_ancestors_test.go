@@ -186,6 +186,68 @@ func TestNewPayloadBlockHashFollowsItsOwnBranch(t *testing.T) {
 	}
 }
 
+// TestForkchoiceValidatesPayloadsThatCameBeforeTheirParents: a syncing node
+// gets the target first and its ancestors later. Until they are there the
+// update answers SYNCING and asks for the missing one, also with a known
+// finalized block; then it executes what was waiting.
+func TestForkchoiceValidatesPayloadsThatCameBeforeTheirParents(t *testing.T) {
+	modules.N42Init()
+	prevTables := kv.ChaindataTablesCfg
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	t.Cleanup(func() { kv.ChaindataTablesCfg = prevTables })
+
+	zero := func() *big.Int { return big.NewInt(0) }
+	cfg := &params.ChainConfig{
+		ChainID: big.NewInt(1), Consensus: params.Faker, HomesteadBlock: zero(), TangerineWhistleBlock: zero(),
+		SpuriousDragonBlock: zero(), ByzantiumBlock: zero(), ConstantinopleBlock: zero(), PetersburgBlock: zero(),
+		IstanbulBlock: zero(), BerlinBlock: zero(), LondonBlock: zero(),
+	}
+	b := newBranchNode(t, cfg, nil, true)
+	b1 := b.build(t, b.genesis, 10, 0xb1, nil)
+	b2 := b.build(t, b1.BlockHash, 20, 0xb2, nil)
+	b3 := b.build(t, b2.BlockHash, 30, 0xb3, nil)
+
+	for _, badTarget := range []bool{false, true} {
+		target := *b3
+		if badTarget {
+			target.StateRoot = types.Hash{0xbd}
+			blk, err := executionPayloadV1ToBlock(&target)
+			require.NoError(t, err)
+			target.BlockHash = ethCompatibleBlockHash(blk, cfg)
+		}
+		a := newBranchNode(t, cfg, nil, true)
+		var asked []types.Hash
+		a.engine.SetMissingAncestorObserver(func(hash types.Hash) { asked = append(asked, hash) })
+		update := func() PayloadStatusV1 {
+			resp, err := a.engine.ForkchoiceUpdatedV1(context.Background(), &ForkchoiceStateV1{
+				HeadBlockHash: target.BlockHash, SafeBlockHash: target.BlockHash, FinalizedBlockHash: a.genesis,
+			}, nil)
+			require.NoError(t, err)
+			return resp.PayloadStatus
+		}
+		for _, p := range []*ExecutionPayloadV1{&target, b2} {
+			status, err := a.engine.NewPayloadV1(context.Background(), p)
+			require.NoError(t, err)
+			require.Equal(t, PayloadStatusSyncing, status.Status)
+		}
+		asked = nil
+		require.Equal(t, PayloadStatusSyncing, update().Status)
+		require.Equal(t, []types.Hash{b1.BlockHash}, asked)
+		require.Equal(t, a.genesis, a.adapter.CurrentHeadHash())
+
+		a.requireValid(t, b1)
+		status := update()
+		if badTarget {
+			require.Equal(t, PayloadStatusInvalid, status.Status)
+			require.Equal(t, b2.BlockHash, *status.LatestValidHash)
+			require.Equal(t, a.genesis, a.adapter.CurrentHeadHash())
+			continue
+		}
+		require.Equal(t, PayloadStatusValid, status.Status)
+		require.Equal(t, target.BlockHash, a.adapter.CurrentHeadHash())
+	}
+}
+
 // TestNewPayloadBlockHashAboveASnapshot: a node that starts at a snapshot has
 // the canonical row of its start block and no header there. The Engine API
 // answers BLOCKHASH below it with the header freezer, and with an error, not
