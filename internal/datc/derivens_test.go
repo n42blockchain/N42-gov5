@@ -6,6 +6,7 @@ package datc
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math/rand"
 	"testing"
 
@@ -168,8 +169,10 @@ func TestE2E_WeeklyExtension(t *testing.T) {
 	if after := tableRows(t, db, tDatcStoNode); after != nodesBefore {
 		t.Fatalf("--sto-depth 0 still wrote storage node records: %d -> %d", nodesBefore, after)
 	}
-	if err := deriveNS(out, out, contracts, 4, 16, deriveOpts{extendFrom: seam}); err != nil {
-		t.Fatalf("derive-ns --from %d: %v", seam, err)
+	open := len(segFiles.m) // other tests of the package may hold some
+	runDeriveNS([]string{"--out", out, "--from", fmt.Sprint(seam), "--workers", "4"})
+	if n := len(segFiles.m); n != open {
+		t.Fatalf("derive-ns: %d segments open, %d before it", n, open)
 	}
 	if err := deriveNS(out, out, contracts, 4, 16, deriveOpts{extendFrom: 100}); err == nil {
 		t.Fatal("an extension that starts below a contract's last rung must be refused")

@@ -482,11 +482,12 @@ func runDeriveNS(args []string) {
 		}()
 	}
 	// Every worker reads the same storage segments: load their indexes once
-	// and keep them for the run.
-	if _, err := preloadSegFiles(*out, 32); err != nil {
+	// and keep them until the finalize.
+	hold, err := holdSegFiles(*out, 32)
+	if err != nil {
 		die("preload: %v", err)
 	}
-	if err := deriveNS(*out, *dst, contracts, *workers, *nSamples, deriveOpts{earlyOnly: *earlyOnly, extendFrom: *extendFrom}); err != nil {
+	if err := deriveNS(*out, *dst, contracts, *workers, *nSamples, deriveOpts{earlyOnly: *earlyOnly, extendFrom: *extendFrom, hold: hold}); err != nil {
 		pprof.StopCPUProfile()
 		die("derive-ns: %v", err)
 	}
@@ -503,6 +504,8 @@ type deriveOpts struct {
 	// records of blocks >= extendFrom; rungs and partitions are history and
 	// stay as they are.
 	extendFrom uint64
+	// hold: segments kept open for the reads, released before the finalize.
+	hold *segHold
 }
 
 func deriveNS(out, dst string, contracts []deriveContract, workers, nSamples int, opts deriveOpts) error {
@@ -739,6 +742,10 @@ func deriveNS(out, dst string, contracts []deriveContract, workers, nSamples int
 	}
 	fmt.Printf("[derive-ns] roots checked against sr: %d ok, %d not checkable (stage without records, or a single-child node)\n", checked, skipped)
 
+	// Windows cannot replace a segment that this process still holds open.
+	if opts.hold != nil {
+		opts.hold.release()
+	}
 	if err := finalizeLeafSegments(dst); err != nil {
 		return fmt.Errorf("finalize: %v", err)
 	}
