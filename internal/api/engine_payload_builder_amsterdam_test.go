@@ -22,6 +22,7 @@ import (
 	"github.com/n42blockchain/N42/lib/kv"
 	"github.com/n42blockchain/N42/lib/kv/memdb"
 	"github.com/n42blockchain/N42/modules"
+	"github.com/n42blockchain/N42/modules/state"
 	"github.com/n42blockchain/N42/params"
 	"github.com/n42blockchain/N42/tests/eest"
 )
@@ -353,5 +354,26 @@ func TestNewPayloadV4AnyForkAmsterdam(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, PayloadStatusInvalid, status.Status)
 		})
+	}
+}
+
+// The two Prague system calls at a block's end must not leave an empty system
+// address in Ethereum's state root; an N42 chain keeps it.
+func TestEthereumBlockEndRemovesEmptySystemAddress(t *testing.T) {
+	bt := newAmsterdamBuildTest(t)
+	cfg, err := eest.ChainConfig("Osaka", nil)
+	require.NoError(t, err)
+	native := *cfg
+	native.Consensus = params.HotStuffConsensus
+	for _, tc := range []struct {
+		cfg  *params.ChainConfig
+		kept bool
+	}{{cfg, false}, {&native, true}} {
+		header := &block.Header{Number: uint256.NewInt(1), Time: 2, GasLimit: 60_000_000, BaseFee: uint256.NewInt(7), Difficulty: new(uint256.Int), ExcessBlobGas: new(uint64)}
+		require.NoError(t, withParentState(bt.api.db, 0, nil, func(_ kv.Tx, _ state.StateReader, ibs *state.IntraBlockState) error {
+			_, err := processEthereumBlockEnd(nil, tc.cfg, ibs, header, bt.api.engine)
+			require.Equal(t, tc.kept, ibs.Exist(state.SystemAddress))
+			return err
+		}))
 	}
 }

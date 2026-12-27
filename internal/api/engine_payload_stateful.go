@@ -16,6 +16,7 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
 	internalcore "github.com/n42blockchain/N42/internal"
+	"github.com/n42blockchain/N42/internal/consensus"
 	"github.com/n42blockchain/N42/internal/consensus/misc"
 	"github.com/n42blockchain/N42/internal/ethel"
 	"github.com/n42blockchain/N42/internal/miner/builder"
@@ -142,6 +143,20 @@ func finalizeExecutionStateChanges(cfg *params.ChainConfig, header *block.Header
 		return nil
 	}
 	return ibs.FinalizeTx(rules, state.NewNoopWriter())
+}
+
+// processEthereumBlockEnd is ProcessExecutionBlockEnd for Ethereum's state
+// root. The second Prague system call recreates the empty system address
+// without marking it dirty, so FinalizeTx leaves it alive and IntermediateRoot
+// gives it a leaf. Touch it once more to have it removed (EIP-161). N42 chains
+// keep that leaf, Aura chains the account, and Amsterdam never touches it.
+func processEthereumBlockEnd(receipts block.Receipts, cfg *params.ChainConfig, ibs *state.IntraBlockState, header *block.Header, engine consensus.Engine) ([]hexutil.Bytes, error) {
+	requests, err := internalcore.ProcessExecutionBlockEnd(receipts, cfg, ibs, header, engine)
+	if err != nil || cfg == nil || !cfg.IsPrague(header.Time) || cfg.IsGlamsterdam(header.Time) || cfg.IsN42Native() || cfg.UsesAuraRules() {
+		return requests, err
+	}
+	ibs.AddBalance(state.SystemAddress, new(uint256.Int))
+	return requests, finalizeExecutionStateChanges(cfg, header, ibs)
 }
 
 func prepareStatefulPayloadHeader(cfg *params.ChainConfig, parentHeader, header *block.Header, withdrawals []*Withdrawal, parentBeaconRoot *types.Hash) {
@@ -276,7 +291,7 @@ func (e *EngineAPIV1) executePayloadOnParentStateWithWithdrawals(blk block.IBloc
 		}
 		ibs.SetBlockAccessIndex(uint64(len(concreteBlock.Transactions())) + 1)
 		applyExecutionWithdrawals(ibs, withdrawals)
-		actualRequests, err := internalcore.ProcessExecutionBlockEnd(receipts, cfg, ibs, header, e.api.api.engine)
+		actualRequests, err := processEthereumBlockEnd(receipts, cfg, ibs, header, e.api.api.engine)
 		if err != nil {
 			return err
 		}
@@ -374,7 +389,7 @@ func (e *EngineAPIV1) buildExecutionPayloadStatefulWithSlot(parent block.IBlock,
 		if err := finalizeExecutionStateChanges(e.chainConfig(), header, ibs); err != nil {
 			return err
 		}
-		actualRequests, err := internalcore.ProcessExecutionBlockEnd(receipts, e.chainConfig(), ibs, header, e.api.api.engine)
+		actualRequests, err := processEthereumBlockEnd(receipts, e.chainConfig(), ibs, header, e.api.api.engine)
 		if err != nil {
 			return err
 		}

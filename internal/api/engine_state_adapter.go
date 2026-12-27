@@ -939,7 +939,7 @@ func (a *EngineStateAdapter) executePayloadDetailedModeWithParent(blk *block.Blo
 	ibs.SetBlockAccessIndex(uint64(len(blk.Transactions())) + 1)
 	applyExecutionWithdrawals(ibs, withdrawals)
 	var actualRequests []hexutil.Bytes
-	if actualRequests, err = internalcore.ProcessExecutionBlockEnd(receipts, a.chainCfg, ibs, header, a.engine); err != nil {
+	if actualRequests, err = processEthereumBlockEnd(receipts, a.chainCfg, ibs, header, a.engine); err != nil {
 		return nil, executionError(ibs, err)
 	}
 	if specBAL {
