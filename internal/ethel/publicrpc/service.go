@@ -79,13 +79,15 @@ type PeerSet interface {
 	PeerCount() int
 }
 
-type netPeersAPI struct{ peers PeerSet }
+// NetPeersAPI serves net_peerCount from the devp2p service.
+type NetPeersAPI struct{ peers PeerSet }
 
-func (a netPeersAPI) PeerCount() hexutil.Uint { return hexutil.Uint(a.peers.PeerCount()) }
+func (a NetPeersAPI) PeerCount() hexutil.Uint { return hexutil.Uint(a.peers.PeerCount()) }
 
-type adminAPI struct{ peers PeerSet }
+// AdminAPI serves admin_addPeer.
+type AdminAPI struct{ peers PeerSet }
 
-func (a adminAPI) AddPeer(url string) (bool, error) {
+func (a AdminAPI) AddPeer(url string) (bool, error) {
 	if err := a.peers.AddPeer(url); err != nil {
 		return false, err
 	}
@@ -155,11 +157,11 @@ func New(cfg Config, chainCfg *params.ChainConfig, engine consensus.Engine, db k
 	}
 	if cfg.Peers != nil {
 		// Replaces the shared handler's net_peerCount, which has no p2p here.
-		if err := srv.RegisterName("net", netPeersAPI{cfg.Peers}); err != nil {
+		if err := srv.RegisterName("net", NetPeersAPI{cfg.Peers}); err != nil {
 			return nil, fmt.Errorf("register net: %w", err)
 		}
 		if cfg.Admin {
-			if err := srv.RegisterName("admin", adminAPI{cfg.Peers}); err != nil {
+			if err := srv.RegisterName("admin", AdminAPI{cfg.Peers}); err != nil {
 				return nil, fmt.Errorf("register admin: %w", err)
 			}
 		}

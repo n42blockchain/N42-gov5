@@ -25,6 +25,7 @@ import (
 	"github.com/n42blockchain/N42/internal/debug"
 	"github.com/n42blockchain/N42/internal/distributed/coprocessor"
 	"github.com/n42blockchain/N42/internal/ethel/engineapi"
+	"github.com/n42blockchain/N42/internal/ethel/publicrpc"
 	"github.com/n42blockchain/N42/internal/mev"
 	"github.com/n42blockchain/N42/internal/mobileverify"
 	"github.com/n42blockchain/N42/internal/tracers"
@@ -56,6 +57,7 @@ var rpcServices = []any{
 	(*debug.HandlerT)(nil), (*apos.API)(nil), (*apoa.API)(nil), (*hotstuff.API)(nil),
 	(*gateway.API)(nil), (*coprocessor.API)(nil), (*mobileverify.API)(nil),
 	(*engineapi.EthAPIMinimal)(nil), (*engineapi.NetAPIMinimal)(nil), (*engineapi.Web3APIMinimal)(nil),
+	(*publicrpc.NetPeersAPI)(nil), (*publicrpc.AdminAPI)(nil),
 }
 
 // pushedPayloads are subscription payloads, which method signatures do not

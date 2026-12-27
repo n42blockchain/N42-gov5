@@ -122,7 +122,7 @@ var otherRegistrationForms = map[string]map[string]int{
 		"cmd/clef/main.go":                    1,
 		"cmd/rpcdaemon/main.go":               2,
 		"internal/ethel/engineapi/service.go": 4,
-		"internal/ethel/publicrpc/service.go": 2,
+		"internal/ethel/publicrpc/service.go": 4,
 		"internal/node/node.go":               1,
 		"internal/node/rpcstack.go":           1,
 		"modules/rpc/jsonrpc/endpoints.go":    1,
