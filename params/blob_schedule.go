@@ -73,8 +73,16 @@ func (c *ChainConfig) blobConfigForTimestamp(time uint64) *BlobConfig {
 	if c == nil || c.BlobSchedule == nil {
 		return nil
 	}
+	amsterdam := c.IsGlamsterdam(time) && c.BlobSchedule.Amsterdam != nil
 	switch {
-	case c.IsGlamsterdam(time) && c.BlobSchedule.Amsterdam != nil:
+	// A blob-parameter fork scheduled at or after Amsterdam replaces its values.
+	case amsterdam && c.IsBPO5(time) && c.BlobSchedule.BPO5 != nil && c.fromAmsterdam(c.BPO5Time):
+		return c.BlobSchedule.BPO5
+	case amsterdam && c.IsBPO4(time) && c.BlobSchedule.BPO4 != nil && c.fromAmsterdam(c.BPO4Time):
+		return c.BlobSchedule.BPO4
+	case amsterdam && c.IsBPO3(time) && c.BlobSchedule.BPO3 != nil && c.fromAmsterdam(c.BPO3Time):
+		return c.BlobSchedule.BPO3
+	case amsterdam:
 		return c.BlobSchedule.Amsterdam
 	case c.IsBPO5(time) && c.BlobSchedule.BPO5 != nil:
 		return c.BlobSchedule.BPO5
@@ -95,6 +103,15 @@ func (c *ChainConfig) blobConfigForTimestamp(time uint64) *BlobConfig {
 	default:
 		return nil
 	}
+}
+
+// fromAmsterdam reports whether a fork time is at or after the Amsterdam fork.
+func (c *ChainConfig) fromAmsterdam(t *big.Int) bool {
+	at := c.GlamsterdamTime
+	if at == nil {
+		at = c.AmsterdamTime
+	}
+	return t != nil && at != nil && t.Cmp(at) >= 0
 }
 
 func (c *ChainConfig) defaultBlobConfigName(time uint64) string {

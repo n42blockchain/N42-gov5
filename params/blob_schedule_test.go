@@ -130,3 +130,23 @@ func TestCalcExcessBlobGasWithBaseFeeKeepsBelowTargetAtZero(t *testing.T) {
 		t.Fatalf("CalcExcessBlobGasWithBaseFee(osaka reserve active below target) = %d, want 0", got)
 	}
 }
+
+func TestBlobScheduleAfterAmsterdam(t *testing.T) {
+	blobs := func(n uint64) *BlobConfig { return &BlobConfig{Target: &n, Max: &n, BaseFeeUpdateFraction: &n} }
+	cfg := &ChainConfig{
+		LondonBlock: new(big.Int), CancunTime: new(big.Int), PragueTime: new(big.Int), OsakaTime: new(big.Int),
+		BPO2Time: big.NewInt(10), GlamsterdamTime: big.NewInt(20), BPO3Time: big.NewInt(30),
+		BlobSchedule: &BlobSchedule{Osaka: blobs(1), BPO2: blobs(2), Amsterdam: blobs(3), BPO3: blobs(4)},
+	}
+	for at, want := range map[uint64]uint64{5: 1, 15: 2, 25: 3, 30: 4, 99: 4} {
+		if got := cfg.BlobMaxBlobsPerBlock(at); got != want {
+			t.Errorf("time %d: %d blobs, want %d", at, got, want)
+		}
+	}
+	cfg.BPO3Time = big.NewInt(15) // before Amsterdam: Amsterdam's own values hold from 20
+	for at, want := range map[uint64]uint64{15: 4, 20: 3, 99: 3} {
+		if got := cfg.BlobMaxBlobsPerBlock(at); got != want {
+			t.Errorf("BPO3 before Amsterdam, time %d: %d blobs, want %d", at, got, want)
+		}
+	}
+}
