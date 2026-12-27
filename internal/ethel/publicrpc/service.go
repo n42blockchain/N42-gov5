@@ -211,6 +211,14 @@ func (s *Service) Start(_ context.Context) error {
 	return nil
 }
 
+// Addr is the address the service listens on, nil before Start.
+func (s *Service) Addr() net.Addr {
+	if s.listener == nil {
+		return nil
+	}
+	return s.listener.Addr()
+}
+
 // Stop shuts the server down, then releases the DATC archive (its database
 // closes only once no proof is in flight).
 func (s *Service) Stop() error {

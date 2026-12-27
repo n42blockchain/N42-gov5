@@ -23,6 +23,7 @@
 //   - blockchain_tests_engine: each engineNewPayloads entry is sent to the
 //     engine_newPayloadVN method the fixture names, followed by the named
 //     engine_forkchoiceUpdatedVN for valid payloads.
+//   - blockchain_tests_engine_reorg: see eest_reorg_test.go.
 //
 // A block or payload with expectException / validationError must be
 // rejected; every other one must be VALID. Finally the head must be the
@@ -105,8 +106,9 @@ type eestBlockchainFixture struct {
 	PostState         map[types.Address]eestAccountJSON `json:"postState"`
 	PostStateHash     *types.Hash                       `json:"postStateHash"`
 	LastBlockHash     types.Hash                        `json:"lastblockhash"`
-	Blocks            []eestBlockJSON                   `json:"blocks"`
+	Blocks            json.RawMessage                   `json:"blocks"`
 	EngineNewPayloads []eestEngineCallJSON              `json:"engineNewPayloads"`
+	Steps             []eestReorgStep                   `json:"steps"`
 }
 
 func TestEESTBlockchainTests(t *testing.T) {
@@ -115,6 +117,10 @@ func TestEESTBlockchainTests(t *testing.T) {
 
 func TestEESTBlockchainEngineTests(t *testing.T) {
 	runEESTBlockchainSuite(t, "blockchain_tests_engine", "engine")
+}
+
+func TestEESTBlockchainEngineReorgTests(t *testing.T) {
+	runEESTBlockchainSuite(t, "blockchain_tests_engine_reorg", "reorg")
 }
 
 // eestHarnessSkip marks a fixture the harness cannot run.
@@ -164,7 +170,7 @@ func runEESTBlockchainSuite(t *testing.T, suite, label string) {
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				err := eest.Guard(func() error { return runEESTBlockchainFixture(dbDir, &j.fx, label == "engine") })
+				err := eest.Guard(func() error { return runEESTBlockchainFixture(dbDir, &j.fx, label) })
 				var skipErr eestHarnessSkip
 				mu.Lock()
 				switch {
@@ -211,6 +217,8 @@ func runEESTBlockchainSuite(t *testing.T, suite, label string) {
 // eestNode is one eth-el Engine API stack over a fresh chaindata.
 type eestNode struct {
 	db   kv.RwDB
+	core *API
+	pool *ethel.MemoryTxPool
 	cfg  *params.ChainConfig
 	v1   *EngineAPIV1
 	blob *EngineAPIBlob
@@ -255,9 +263,10 @@ func newEESTNode(dbDir string, fx *eestBlockchainFixture) (*eestNode, error) {
 	}
 
 	engine := ethel.NewEthReplayEngine(cfg)
-	core := NewAPI(nil, db, engine, nil, nil, cfg)
+	pool := ethel.NewMemoryTxPool()
+	core := NewAPI(nil, db, engine, pool, nil, cfg)
 	adapter := NewEngineStateAdapter(db, nil, cfg, engine).WithHeadMarker(true)
-	n := &eestNode{db: db, cfg: cfg}
+	n := &eestNode{db: db, core: core, pool: pool, cfg: cfg}
 	for _, a := range EngineAPIs(core) {
 		switch svc := a.Service.(type) {
 		case *EngineAPIV1:
@@ -348,14 +357,17 @@ func eestAlloc(pre map[types.Address]eestAccountJSON) (conf.GenesisAlloc, error)
 	return alloc, nil
 }
 
-func runEESTBlockchainFixture(dbDir string, fx *eestBlockchainFixture, engineMode bool) error {
+func runEESTBlockchainFixture(dbDir string, fx *eestBlockchainFixture, label string) error {
 	n, err := newEESTNode(dbDir, fx)
 	if err != nil {
 		return err
 	}
 	defer n.db.Close()
 
-	if engineMode {
+	switch label {
+	case "reorg":
+		return runEESTReorgSteps(n, fx)
+	case "engine":
 		if len(fx.EngineNewPayloads) == 0 {
 			return eestHarnessSkip{"no engineNewPayloads"}
 		}
@@ -364,10 +376,14 @@ func runEESTBlockchainFixture(dbDir string, fx *eestBlockchainFixture, engineMod
 				return fmt.Errorf("payload %d/%d: %w", i+1, len(fx.EngineNewPayloads), err)
 			}
 		}
-	} else {
-		for i := range fx.Blocks {
-			if err := n.importBlock(&fx.Blocks[i]); err != nil {
-				return fmt.Errorf("block %d/%d: %w", i+1, len(fx.Blocks), err)
+	default:
+		var blocks []eestBlockJSON
+		if err := json.Unmarshal(fx.Blocks, &blocks); err != nil {
+			return err
+		}
+		for i := range blocks {
+			if err := n.importBlock(&blocks[i]); err != nil {
+				return fmt.Errorf("block %d/%d: %w", i+1, len(blocks), err)
 			}
 		}
 	}
