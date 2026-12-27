@@ -353,3 +353,33 @@ func TestRotor_BroadcastViaRelays_AllSendsFail_FallsBack(t *testing.T) {
 		t.Errorf("fallbackUsed = %d, want 1", rotor.fallbackUsed.Load())
 	}
 }
+
+type waitingDirectSender struct{ gossiped *bool }
+
+func (w waitingDirectSender) SendRawDirect(context.Context, []byte, string, peer.ID) error {
+	if !*w.gossiped {
+		return errors.New("a direct send began before the gossip broadcast")
+	}
+	return nil
+}
+
+// The gossip broadcast must not wait for the direct sends.
+func TestRotor_BroadcastViaRelays_GossipsFirst(t *testing.T) {
+	rotor := NewRotor(3)
+	vs := newTestValidatorSet(7)
+	for i := 1; i < int(vs.Len()); i++ {
+		addr, _ := vs.GetAddress(ValidatorIndex(i))
+		rotor.RegisterValidator(addr, peer.ID("peer-"+string(rune('A'+i))))
+	}
+	gossiped := false
+	if err := rotor.BroadcastViaRelays(
+		context.Background(), 1, vs, 0,
+		waitingDirectSender{&gossiped}, "/rpc/test", func([]byte) error { gossiped = true; return nil },
+		[]byte("test"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got := rotor.directSends.Load(); got != 3 {
+		t.Fatalf("%d of 3 direct sends came after the gossip broadcast", got)
+	}
+}

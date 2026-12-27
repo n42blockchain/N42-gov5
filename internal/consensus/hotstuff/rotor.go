@@ -228,11 +228,12 @@ func (r *Rotor) SelectRelays(view ViewNumber, vs *ValidatorSet, leader Validator
 
 // BroadcastViaRelays sends a proposal through the Rotor relay network.
 //
-// The leader sends directly to each relay node via libp2p stream. If any relay
-// send fails, the system falls back to GossipSub broadcast for reliability.
+// The proposal goes out by GossipSub first and then directly to each relay node
+// via libp2p stream. The direct sends are an extra road and the broadcast
+// doesn't depend on them.
 //
-// When directSender is nil or no relay peers are registered, immediately falls
-// back to gossip broadcast.
+// When directSender is nil or no relay peers are registered, only gossip is
+// used.
 func (r *Rotor) BroadcastViaRelays(
 	ctx context.Context,
 	view ViewNumber,
@@ -267,6 +268,8 @@ func (r *Rotor) BroadcastViaRelays(
 		"registeredPeers", r.RegisteredCount(),
 	)
 
+	gossipErr := gossipFallback(data)
+
 	// Send to each relay node directly. Track failures.
 	var (
 		sent   int
@@ -297,23 +300,21 @@ func (r *Rotor) BroadcastViaRelays(
 	}
 
 	// If we reached at least one relay, consider it a success.
-	// Relays will forward to their targets. The leader also participates
-	// in gossip as a safety net.
+	// Relays will forward to their targets.
 	if sent > 0 {
 		log.Debug("rotor: relay send complete",
 			"sent", sent, "failed", failed, "total", len(assignments))
-		// Also broadcast via gossip as safety net.
-		if err := gossipFallback(data); err != nil {
-			log.Warn("rotor: gossip safety net failed", "err", err)
+		if gossipErr != nil {
+			log.Warn("rotor: gossip safety net failed", "err", gossipErr)
 		}
 		return nil
 	}
 
-	// All relay sends failed — full gossip fallback.
+	// All relay sends failed: gossip alone carries the proposal.
 	r.fallbackUsed.Add(1)
 	log.Warn("rotor: all relay sends failed, using gossip fallback",
 		"view", view, "failed", failed, "errs", strings.Join(errs, "; "))
-	return gossipFallback(data)
+	return gossipErr
 }
 
 // ForwardToTargets is called by relay nodes to forward a received proposal
