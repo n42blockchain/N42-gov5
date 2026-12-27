@@ -8,6 +8,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -181,4 +182,26 @@ func TestBlobTxIncludableInPayload(t *testing.T) {
 	require.False(t, blobTxIncludableInPayload(bare, true))
 	require.False(t, blobTxIncludableInPayload(bare, false))
 	require.True(t, blobTxIncludableInPayload(legacy, true))
+}
+
+// A built payload without execution requests is answered with an empty array.
+func TestEngineGetPayloadRequestsAreNeverNull(t *testing.T) {
+	api, _ := newMainnetEngineTestAPI(t, mainnetOsakaTS)
+	v4 := NewEngineAPIv4(NewBlockChainAPI(api))
+	pragueID, osakaID := PayloadID{0x61}, PayloadID{0x62}
+	for id, ts := range map[PayloadID]uint64{pragueID: mainnetPragueTS + 12, osakaID: mainnetOsakaTS + 12} {
+		api.engineOverlay.storeBuiltPayload(id, &engineBuiltPayload{
+			v4:          &ExecutionPayloadV4{BlockNumber: 22_000_001, Timestamp: hexutil.Uint64(ts)},
+			blobsBundle: emptyBlobsBundle(),
+		})
+	}
+	prague, err := v4.GetPayloadV4(context.Background(), pragueID)
+	require.NoError(t, err)
+	osaka, err := v4.GetPayloadV5(context.Background(), osakaID)
+	require.NoError(t, err)
+	for _, resp := range []any{prague, osaka} {
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `"executionRequests":[]`)
+	}
 }

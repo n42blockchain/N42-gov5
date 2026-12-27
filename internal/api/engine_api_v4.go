@@ -403,7 +403,7 @@ func (e *EngineAPIv4) GetPayloadV4(ctx context.Context, payloadID PayloadID) (*G
 			BlockValue:            enginePayloadBlockValue(built.blockValue),
 			BlobsBundle:           built.blobsBundle,
 			ShouldOverrideBuilder: false,
-			ExecutionRequests:     cloneHexutilBytesList(built.executionRequests),
+			ExecutionRequests:     executionRequestsList(built.executionRequests),
 		}, nil
 	}
 	return nil, errPayloadNotFound

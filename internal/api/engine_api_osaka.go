@@ -59,7 +59,7 @@ func (e *EngineAPIv4) GetPayloadV5(ctx context.Context, payloadID PayloadID) (*G
 		BlockValue:            enginePayloadBlockValue(built.blockValue),
 		BlobsBundle:           bundle,
 		ShouldOverrideBuilder: false,
-		ExecutionRequests:     cloneHexutilBytesList(built.executionRequests),
+		ExecutionRequests:     executionRequestsList(built.executionRequests),
 	}, nil
 }
 

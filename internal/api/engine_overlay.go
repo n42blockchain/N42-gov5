@@ -807,6 +807,15 @@ func executionRequestsHash(requests []hexutil.Bytes) types.Hash {
 	return internalcore.ExecutionRequestsHash(requests)
 }
 
+// executionRequestsList copies a built payload's execution requests for a
+// getPayload response, where the field is an array and never null.
+func executionRequestsList(requests []hexutil.Bytes) []hexutil.Bytes {
+	if requests == nil {
+		return []hexutil.Bytes{}
+	}
+	return cloneHexutilBytesList(requests)
+}
+
 func cloneHexutilBytesList(values []hexutil.Bytes) []hexutil.Bytes {
 	if values == nil {
 		return nil

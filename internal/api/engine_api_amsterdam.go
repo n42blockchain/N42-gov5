@@ -133,10 +133,6 @@ func (e *EngineAPIv4) GetPayloadV6(ctx context.Context, payloadID PayloadID) (*G
 		return nil, err
 	}
 	slot := *built.slotNumber
-	requests := cloneHexutilBytesList(built.executionRequests)
-	if requests == nil {
-		requests = []hexutil.Bytes{} // an array, never null
-	}
 	return &GetPayloadResponseV6{
 		ExecutionPayload: &ExecutionPayloadAmsterdam{
 			ExecutionPayloadV4: *built.v4,
@@ -146,6 +142,6 @@ func (e *EngineAPIv4) GetPayloadV6(ctx context.Context, payloadID PayloadID) (*G
 		BlockValue:            enginePayloadBlockValue(built.blockValue),
 		BlobsBundle:           bundle,
 		ShouldOverrideBuilder: false,
-		ExecutionRequests:     requests,
+		ExecutionRequests:     executionRequestsList(built.executionRequests),
 	}, nil
 }
