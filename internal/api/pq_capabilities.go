@@ -1,8 +1,12 @@
 package api
 
+// PQAPI answers n42_getPQCapabilities. Unlike the rest of the n42 namespace it
+// is offered on every endpoint: a wallet asks before it sends anything.
+type PQAPI struct{ api *API }
+
 // GetPQCapabilities lets wallets distinguish a configured Falcon transaction
 // network from a legacy endpoint. No transaction or signing material is sent.
-func (s *ConsensusAPI) GetPQCapabilities() map[string]interface{} {
+func (s *PQAPI) GetPQCapabilities() map[string]interface{} {
 	out := map[string]interface{}{"protocol": "n42-pq-v1", "transactionType": "0x05", "algorithm": "Falcon-512",
 		"signatureEncoding": "padded-666", "publicKeyMode": 0, "enabled": false}
 	if s == nil || s.api == nil || s.api.GetChainConfig() == nil {

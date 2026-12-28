@@ -311,6 +311,9 @@ func (api *API) Apis() []jsonrpc.API {
 		}, {
 			Namespace: "n42",
 			Service:   NewConsensusAPI(api),
+		}, {
+			Namespace: "n42",
+			Service:   &PQAPI{api},
 		},
 	}
 }

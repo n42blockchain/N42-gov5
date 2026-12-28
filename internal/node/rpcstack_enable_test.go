@@ -4,6 +4,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	n42api "github.com/n42blockchain/N42/internal/api"
+	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
 
 func TestHTTPServerEnableDisableRPC(t *testing.T) {
@@ -55,4 +58,19 @@ func TestHTTPServerStopNoListenerIsNoop(t *testing.T) {
 func TestRegisterApisFromWhitelistSkipsUnlistedModules(t *testing.T) {
 	// exposeAll=false and no modules whitelisted -> nothing registered, no error.
 	require.NoError(t, RegisterApisFromWhitelist(nil, nil, nil, false))
+}
+
+// The wallet's question is answered on an endpoint that does not list n42; the
+// rest of that namespace is not.
+func TestPQCapabilitiesOfferedWithoutN42Module(t *testing.T) {
+	srv := jsonrpc.NewServer()
+	defer srv.Stop()
+	require.NoError(t, RegisterApisFromWhitelist((&n42api.API{}).Apis(), []string{"web3"}, srv, false))
+	client := jsonrpc.DialInProc(srv)
+	defer client.Close()
+	var caps map[string]interface{}
+	require.NoError(t, client.Call(&caps, "n42_getPQCapabilities"))
+	require.Equal(t, "n42-pq-v1", caps["protocol"])
+	require.Equal(t, false, caps["enabled"])
+	require.ErrorContains(t, client.Call(nil, "n42_getCommittee", "latest"), "does not exist")
 }

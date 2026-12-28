@@ -40,6 +40,7 @@ import (
 	"github.com/rs/cors"
 
 	"github.com/n42blockchain/N42/conf"
+	n42api "github.com/n42blockchain/N42/internal/api"
 	"github.com/n42blockchain/N42/log"
 	"github.com/n42blockchain/N42/modules/rpc/jsonrpc"
 )
@@ -624,7 +625,8 @@ func RegisterApisFromWhitelist(apis []jsonrpc.API, modules []string, srv *jsonrp
 		whitelist[module] = true
 	}
 	for _, api := range apis {
-		if exposeAll || whitelist[api.Namespace] {
+		_, always := api.Service.(*n42api.PQAPI)
+		if exposeAll || always || whitelist[api.Namespace] {
 			if err := srv.RegisterName(api.Namespace, api.Service); err != nil {
 				return err
 			}
