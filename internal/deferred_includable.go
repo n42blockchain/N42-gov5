@@ -310,6 +310,7 @@ type deferredTxRules struct {
 	// blockGas is the declared gas of the transactions accepted so far; the
 	// caller adds a transaction's gas once it takes it (take).
 	blockGas uint64
+	pqTxs    uint64 // of type 0x05 accepted so far
 	// senders and authorities are the senders and the recovered EIP-7702
 	// authorities of the transactions accepted so far (the authority rule).
 	senders     map[types.Address]struct{}
@@ -334,6 +335,9 @@ func newDeferredTxRules(config *params.ChainConfig, hdr *block.Header) *deferred
 // its authorities.
 func (r *deferredTxRules) take(t *transaction.Transaction, from types.Address, kind deferredTxKind) {
 	r.blockGas += t.Gas()
+	if t.Type() == transaction.PostQuantumTxType {
+		r.pqTxs++
+	}
 	r.senders[from] = struct{}{}
 	for _, a := range kind.authorities {
 		r.authorities[a] = struct{}{}
@@ -380,6 +384,9 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 	number, config, rules := r.number, r.config, r.rules
 	if t.Gas() > r.gasLimit-r.blockGas {
 		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d exceeds its gas limit at tx %d", number, i)
+	}
+	if t.Type() == transaction.PostQuantumTxType && r.pqTxs >= r.gasLimit/params.GasPerPQTx {
+		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, ErrTooManyPQTxs)
 	}
 	if len(t.BlobHashes()) > 0 {
 		// Blob fees and their balance charge are not modelled here.

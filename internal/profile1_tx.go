@@ -45,6 +45,11 @@ func CheckProfile1TxType(config *params.ChainConfig, number uint64, typ uint8) e
 	return fmt.Errorf("%w: %w: type 0x%02x", ErrTxTypeNotSupported, ErrTxTypeNotInProfile1, typ)
 }
 
+// ErrTooManyPQTxs: a Profile-1 block with more than gasLimit/GasPerPQTx
+// transactions of type 0x05 (standard PQ-1, amendment 6). Their keys and
+// signatures cost no gas, so their number is bounded instead.
+var ErrTooManyPQTxs = errors.New("profile 1: too many type 0x05 transactions in the block")
+
 // ErrProfile1Unprotected: a legacy transaction without a chain id
 // (pre-EIP-155, v = 27 or 28) on a Standard Profile 1 chain.
 var ErrProfile1Unprotected = errors.New("profile 1: legacy transaction without a chain id")

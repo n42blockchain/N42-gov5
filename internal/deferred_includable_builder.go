@@ -151,7 +151,7 @@ func (c *DeferredIncludability) Take(a *DeferredAdmit) {
 		return
 	}
 	r := c.rules
-	prevGas, prevCount := r.blockGas, c.count
+	prevGas, prevPQ, prevCount := r.blockGas, r.pqTxs, c.count
 	prevSender, had := c.senders[a.from]
 	_, senderSeen := r.senders[a.from]
 	var newAuths []types.Address
@@ -165,7 +165,7 @@ func (c *DeferredIncludability) Take(a *DeferredAdmit) {
 	r.take(a.tx, a.from, a.kind)
 	c.count++
 	c.journal = append(c.journal, func() {
-		r.blockGas, c.count = prevGas, prevCount
+		r.blockGas, r.pqTxs, c.count = prevGas, prevPQ, prevCount
 		if !senderSeen {
 			delete(r.senders, a.from)
 		}

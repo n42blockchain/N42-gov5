@@ -142,6 +142,7 @@ const (
 	// value/access parts for CREATE_ACCESS.
 	TxBaseCostEIP2780     uint64 = 12000 // ECDSA recovery + sender access/write + inclusion
 	TxColdAccountEIP2780  uint64 = 3000  // recipient account touch (== ColdAccountAccessEIP8038)
+	GasPerPQTx            uint64 = 80000 // a block holds at most gasLimit/GasPerPQTx transactions of type 0x05
 	TxValueCostEIP2780    uint64 = 6000  // recipient balance write + transfer log
 	TxAuthBaseCostEIP2780 uint64 = 7816  // per EIP-7702 authorization, intrinsic part
 	CreateAccessEIP8038   uint64 = 12000 // ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS, charged on creation
