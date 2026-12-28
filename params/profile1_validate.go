@@ -62,7 +62,7 @@ var (
 		"chainId", "n42Profile", "terminalTotalDifficultyPassed",
 		"consensus", "stateScheme", "hotstuff",
 	}, profile1ZeroForkKeys...)
-	profile1ConfigOptionalKeys = []string{"blobSchedule"}
+	profile1ConfigOptionalKeys = []string{"blobSchedule", "pqTxBlock"}
 	profile1HotStuffKeys       = []string{
 		"validators", "leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs",
 		"epochLength", "deferredExecutionDepth", "gasLimit", "maxBlockBytes",

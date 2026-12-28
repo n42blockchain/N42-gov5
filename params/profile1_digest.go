@@ -37,8 +37,9 @@ import (
 	"github.com/n42blockchain/N42/common/types"
 )
 
-// Profile1ConfigDigestVersion is the only configDigest encoding version this
-// client implements (AM39).
+// Profile1ConfigDigestVersion is the configDigest encoding version of a config
+// without pqTxBlock (AM39). With the key the version is one higher and the
+// height follows as the last 8 bytes (standard PQ-1, amendment 1).
 const Profile1ConfigDigestVersion = 1
 
 // Profile1ConfigDigestMagic prefixes the configDigest pre-image.
@@ -90,9 +91,10 @@ type profile1DigestFields struct {
 	pool          [3]uint64
 	reward        *uint256.Int
 	faucetAddress [20]byte
+	pqTxBlock     *uint64
 }
 
-// encode returns the configDigest pre-image (version 1).
+// encode returns the configDigest pre-image.
 func (f *profile1DigestFields) encode() []byte {
 	var b bytes.Buffer
 	u64 := func(v uint64) {
@@ -112,7 +114,11 @@ func (f *profile1DigestFields) encode() []byte {
 		b.WriteString(s)
 	}
 	b.WriteString(Profile1ConfigDigestMagic)
-	b.WriteByte(Profile1ConfigDigestVersion)
+	if f.pqTxBlock == nil {
+		b.WriteByte(Profile1ConfigDigestVersion)
+	} else {
+		b.WriteByte(Profile1ConfigDigestVersion + 1)
+	}
 	u64(f.chainID)
 	b.WriteByte(f.profile)
 	for _, v := range f.forkBlocks {
@@ -149,6 +155,9 @@ func (f *profile1DigestFields) encode() []byte {
 	}
 	u256(f.reward)
 	b.Write(f.faucetAddress[:])
+	if f.pqTxBlock != nil {
+		u64(*f.pqTxBlock)
+	}
 	return b.Bytes()
 }
 
@@ -337,6 +346,13 @@ func Profile1ConfigDigestJSON(rawConfig []byte) (types.Hash, []byte, error) {
 	}
 	f.reward = big256(hs["devBlockReward"], "hotstuff.devBlockReward")
 	fixed(hs["devFaucetAddress"], "hotstuff.devFaucetAddress", f.faucetAddress[:])
+	if raw, ok := cfg["pqTxBlock"]; ok {
+		if v := bytes.TrimSpace(raw); len(v) > 0 && v[0] == '"' {
+			errs = append(errs, fmt.Errorf("config.pqTxBlock must be a JSON number, got %s", v))
+		}
+		n := num(raw, "pqTxBlock", 64)
+		f.pqTxBlock = &n
+	}
 	if err := errors.Join(errs...); err != nil {
 		return types.Hash{}, nil, err
 	}
@@ -428,6 +444,10 @@ func (c *ChainConfig) Profile1ConfigDigest() (types.Hash, []byte, error) {
 		if len(s) > 255 || !isASCII(s) {
 			errs = append(errs, fmt.Errorf("config string %q must be ASCII of at most 255 bytes", s))
 		}
+	}
+	if c.PQTxBlock != nil {
+		n := u64(c.PQTxBlock, "pqTxBlock")
+		f.pqTxBlock = &n
 	}
 	h := c.HotStuff
 	if h == nil {
