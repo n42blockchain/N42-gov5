@@ -557,7 +557,7 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 		if isBlobTx {
 			typ = transaction.BlobTxType
 		}
-		if err := CheckProfile1TxType(cfg, typ); err != nil {
+		if err := CheckProfile1TxType(cfg, st.evm.Context().BlockNumber, typ); err != nil {
 			return fmt.Errorf("%w (sender %v)", err, st.msg.From().Hex())
 		}
 	}

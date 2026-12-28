@@ -103,7 +103,7 @@ func v4Judge(t *testing.T, alloc map[types.Address]conf.GenesisAccount, name, ru
 	if err != nil {
 		return fail("decode")
 	}
-	if c.TypeRule = v4CheckOf(CheckProfile1TxType(r.cfg, tx.Type())); !c.TypeRule.OK {
+	if c.TypeRule = v4CheckOf(CheckProfile1TxType(r.cfg, 1, tx.Type())); !c.TypeRule.OK {
 		return fail("typeRule")
 	}
 	_, err = deferredTxPlan(r.cfg, header, []*transaction.Transaction{tx})
@@ -216,7 +216,7 @@ func TestProfile1VectorV4(t *testing.T) {
 	}
 	// Every type byte the decoder accepts is still held to the type rule.
 	for _, typ := range []uint8{transaction.BlobTxType, transaction.PostQuantumTxType, 0x50, 0x51, 0x5f} {
-		if err := CheckProfile1TxType(cfg, typ); !errors.Is(err, ErrTxTypeNotInProfile1) {
+		if err := CheckProfile1TxType(cfg, 1, typ); !errors.Is(err, ErrTxTypeNotInProfile1) {
 			t.Errorf("type 0x%02x passes the type rule: %v", typ, err)
 		}
 	}

@@ -416,7 +416,7 @@ func verifyBlockSendersHinted(signer transaction.Signer, txs []*transaction.Tran
 		// (Legacy records whose signature lives in the unverifiable `Sign`
 		// blob land here too; they are rejected with a named cause rather
 		// than silently trusted.)
-		if v, r, sv := tx.RawSignatureValues(); v == nil || r == nil || sv == nil {
+		if v, r, sv := tx.RawSignatureValues(); tx.Type() != transaction.PostQuantumTxType && (v == nil || r == nil || sv == nil) {
 			report(i, fmt.Errorf("tx %d declares sender %s but carries no signature values (V/R/S)", i, declared.Hex()))
 			return
 		}

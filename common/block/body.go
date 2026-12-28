@@ -173,7 +173,11 @@ func (b *Body) SendersFromTxs() []types.Address {
 		// populates the tx cache, so the recovery cost is paid once.
 		// An unrecoverable sender leaves the zero address; such a transaction
 		// cannot pass body validation anyway (invalid signature).
-		if from, err := transaction.Sender(transaction.LatestSignerForChainID(tx.ChainId().ToBig()), tx); err == nil {
+		signer := transaction.LatestSignerForChainID(tx.ChainId().ToBig())
+		if tx.Type() == transaction.PostQuantumTxType {
+			signer = transaction.NewFalconTransactionSigner(tx.ChainId().ToBig())
+		}
+		if from, err := transaction.Sender(signer, tx); err == nil {
 			senders[i] = from
 		}
 	}

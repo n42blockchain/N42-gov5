@@ -112,6 +112,9 @@ func MakeSignerWithTimestamp(config *params.ChainConfig, blockNumber *big.Int, t
 		blockNum = blockNumber.Uint64()
 	}
 	rules := config.RulesWithTimestamp(blockNum, timestamp)
+	if rules.IsLondon && config.IsPQTx(blockNum) {
+		return NewFalconTransactionSigner(config.ChainID)
+	}
 	switch {
 	case rules.IsLondon:
 		if config.ChainID == nil {
@@ -208,10 +211,21 @@ func CachedSender(signer Signer, tx *Transaction) (types.Address, bool) {
 	if signer == nil || tx == nil {
 		return types.Address{}, false
 	}
-	return senderCacheGet(tx.Hash(), signer)
+	return senderCacheGet(tx.Hash(), signerFor(signer, tx))
+}
+
+// signerFor returns the signer a memo of tx is kept under. For every type but
+// 0x05 the Falcon signer is its London signer, so a sender recovered under
+// either one (the pool uses London) serves both.
+func signerFor(signer Signer, tx *Transaction) Signer {
+	if s, ok := signer.(PostQuantumSigner); ok && tx.Type() != PostQuantumTxType {
+		return s.londonSigner
+	}
+	return signer
 }
 
 func RecoverSenderFromSig(signer Signer, tx *Transaction) (types.Address, error) {
+	signer = signerFor(signer, tx)
 	hash := tx.Hash()
 	if addr, ok := senderCacheGet(hash, signer); ok {
 		return addr, nil
@@ -225,6 +239,7 @@ func RecoverSenderFromSig(signer Signer, tx *Transaction) (types.Address, error)
 }
 
 func Sender(signer Signer, tx *Transaction) (types.Address, error) {
+	signer = signerFor(signer, tx)
 	if sc := tx.from.Load(); sc != nil {
 		sigCache := sc.(sigCache)
 		// If the signer used to derive from in a previous

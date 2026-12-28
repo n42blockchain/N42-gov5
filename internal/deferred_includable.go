@@ -211,7 +211,7 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 			if err := CheckProfile1FeeWidth(config, t); err != nil {
 				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 			}
-			if err := CheckProfile1TxType(config, t.Type()); err != nil {
+			if err := CheckProfile1TxType(config, number, t.Type()); err != nil {
 				return nil, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 			}
 			if err := CheckProfile1Protected(config, t); err != nil {

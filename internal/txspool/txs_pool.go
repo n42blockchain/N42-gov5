@@ -678,7 +678,8 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	}
 	// Standard Profile 1 admits types 0, 1, 2 and 4 only; block validity
 	// refuses the rest, so the pool (and the ingest, which feeds it) does too.
-	if err := internal.CheckProfile1TxType(pool.chainconfig, tx.Type()); err != nil {
+	next, _ := pool.nextBlockNumber()
+	if err := internal.CheckProfile1TxType(pool.chainconfig, next, tx.Type()); err != nil {
 		return err
 	}
 	// Profile 1 refuses a legacy transaction without a chain id, as the
@@ -817,6 +818,16 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	return nil
 }
 
+// nextBlockNumber is the height of the block a transaction admitted now can be
+// included in at the earliest; false without a head.
+func (pool *TxsPool) nextBlockNumber() (uint64, bool) {
+	head := currentBlock(pool.bc)
+	if head == nil || head.Number64() == nil {
+		return 0, false
+	}
+	return head.Number64().Uint64() + 1, true
+}
+
 // validateSender verifies that the transaction signature is valid and, when the
 // transaction declares a sender, that it is the one the signature recovers to.
 //
@@ -829,6 +840,18 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 // now filled in from the recovery, and a present one still has to match.
 func (pool *TxsPool) validateSender(tx *transaction.Transaction) bool {
 	declaredFrom := tx.From()
+	if tx.Type() == transaction.PostQuantumTxType {
+		next, ok := pool.nextBlockNumber()
+		if !ok || !pool.eip1559 || !pool.chainconfig.IsPQTx(next) {
+			return false
+		}
+		sender, err := transaction.Sender(transaction.NewFalconTransactionSigner(pool.chainconfig.ChainID), tx)
+		if err != nil || (declaredFrom != nil && sender != *declaredFrom) {
+			return false
+		}
+		tx.SetFrom(sender)
+		return true
+	}
 
 	v, r, s := tx.RawSignatureValues()
 	if v == nil || r == nil || s == nil {

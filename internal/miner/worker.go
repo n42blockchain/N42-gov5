@@ -2857,7 +2857,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 					continue
 				}
 				if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
-					internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+					internal.CheckProfile1TxType(w.chainConfig, env.header.Number.Uint64(), tx.Type()) != nil {
 					txSet.Pop() // invalid on a Profile-1 chain: never packed
 					continue
 				}
@@ -2969,7 +2969,7 @@ func (w *worker) fillTransactions(interrupt *atomic.Int32, env *environment, ibs
 		}
 
 		if internal.CheckProfile1FeeWidth(w.chainConfig, tx) != nil ||
-			internal.CheckProfile1TxType(w.chainConfig, tx.Type()) != nil {
+			internal.CheckProfile1TxType(w.chainConfig, env.header.Number.Uint64(), tx.Type()) != nil {
 			// Invalid on a Profile-1 chain (block validity refuses it): skip
 			// the account without executing it, as the parallel fill does.
 			txSet.Pop()

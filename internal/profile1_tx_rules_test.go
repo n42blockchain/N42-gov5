@@ -146,7 +146,7 @@ func TestCheckProfile1TxType(t *testing.T) {
 	p1 := profile1RulesTestConfig()
 	for typ := 0; typ <= 0xff; typ++ {
 		allowed := typ == 0 || typ == 1 || typ == 2 || typ == 4
-		err := CheckProfile1TxType(p1, uint8(typ))
+		err := CheckProfile1TxType(p1, 1, uint8(typ))
 		if allowed != (err == nil) {
 			t.Fatalf("type 0x%02x: err = %v, allowed %v", typ, err, allowed)
 		}
@@ -157,9 +157,24 @@ func TestCheckProfile1TxType(t *testing.T) {
 			t.Fatalf("type 0x%02x: blob error %v", typ, got)
 		}
 		for _, other := range []*params.ChainConfig{nil, testStateTransitionChainConfig(), nativeShapeTestConfig()} {
-			if err := CheckProfile1TxType(other, uint8(typ)); err != nil {
+			if err := CheckProfile1TxType(other, 1, uint8(typ)); err != nil {
 				t.Fatalf("type 0x%02x outside the profile: %v", typ, err)
 			}
+		}
+	}
+}
+
+// Standard PQ-1: type 5 is valid from pqTxBlock on, no other type changes.
+func TestCheckProfile1TxTypeFromPQTxBlock(t *testing.T) {
+	cfg := *profile1RulesTestConfig()
+	cfg.PQTxBlock = big.NewInt(50)
+	for typ := 0; typ <= 0xff; typ++ {
+		old := CheckProfile1TxType(profile1RulesTestConfig(), 50, uint8(typ)) == nil
+		if got := CheckProfile1TxType(&cfg, 49, uint8(typ)) == nil; got != old {
+			t.Fatalf("type 0x%02x at 49: allowed %v, want %v", typ, got, old)
+		}
+		if got := CheckProfile1TxType(&cfg, 50, uint8(typ)) == nil; got != (old || typ == transaction.PostQuantumTxType) {
+			t.Fatalf("type 0x%02x at 50: allowed %v", typ, got)
 		}
 	}
 }

@@ -27,14 +27,16 @@ import (
 	"github.com/n42blockchain/N42/params"
 )
 
-// CheckProfile1TxType refuses a transaction type that is not valid on a
-// Standard Profile 1 chain (standard section 2(c), C1-C4). It is the one
+// CheckProfile1TxType refuses a transaction type that is not valid in block
+// number of a Standard Profile 1 chain (standard section 2(c), C1-C4; type 5
+// from pqTxBlock on, standard PQ-1). It is the one
 // rule the pool, the builder, block validity, the deferred includability
 // check and execution apply; a chain outside the profile is never refused
 // here. The error wraps ErrTxTypeNotSupported and ErrTxTypeNotInProfile1,
 // and ErrBlobTxOnNativeChain for type 3.
-func CheckProfile1TxType(config *params.ChainConfig, typ uint8) error {
-	if !config.IsProfile1() || transaction.Profile1TxTypeAllowed(typ) {
+func CheckProfile1TxType(config *params.ChainConfig, number uint64, typ uint8) error {
+	if !config.IsProfile1() || transaction.Profile1TxTypeAllowed(typ) ||
+		(typ == transaction.PostQuantumTxType && config.IsPQTx(number)) {
 		return nil
 	}
 	if typ == transaction.BlobTxType {

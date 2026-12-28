@@ -187,7 +187,7 @@ func (v *BlockValidator) validateBodyTxs(b block.IBlock, blockNum uint64) error 
 			if err := CheckProfile1FeeWidth(v.config, tx); err != nil {
 				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
 			}
-			if err := CheckProfile1TxType(v.config, tx.Type()); err != nil {
+			if err := CheckProfile1TxType(v.config, blockNum, tx.Type()); err != nil {
 				return fmt.Errorf("block %d tx %d: %w", blockNum, i, err)
 			}
 		}
