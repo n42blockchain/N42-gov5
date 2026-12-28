@@ -916,26 +916,6 @@ A client-paced stream cannot be lossless without letting the client stall
 the node. A consumer that needs every block reads blocks by number
 (`eth_getBlockByNumber`, `eth_getLogs` over the range).
 
-## Falcon-512 signature verification is forgeable (reported 2026-09-06, scheduled later)
-
-`crypto/falcon/` is a simplified Falcon: `computeNTRUComplement`
-(`crypto/falcon/internal.go`) is marked "a simplified version for
-demonstration", and `falcon.Verify` (`crypto/falcon/falcon.go`) accepts
-signatures the reference verifier would reject. A signature that passes
-`Verify` can be produced without the private key.
-
-Blast radius: the 0x14 precompile (`internal/vm/pq_contracts.go`,
-`falconVerify`, gas 3500) and any account or transaction type whose
-`SigAlgo` selects Falcon. The precompile is not in the standard fork maps
-and activates only through `ChainConfig.PQPrecompilesTime`, so no live chain
-is exposed today; `docs/DEVLOG.md` still lists Falcon-512 as production ready
-and must not be believed until this is closed.
-
-Done means: a verifier that matches the NIST Falcon-512 reference on the KAT
-vectors (accepts every valid vector, rejects every mutated one), or the
-precompile refuses Falcon until then. Scheduled after the qs throughput
-work; do not enable `PQPrecompilesTime` on any chain before it lands.
-
 ## QMDB live-tree reload is O(history) (2026-09-06)
 
 `ReloadForBuild` replays the entry log, so a node's start time grows with
