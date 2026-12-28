@@ -219,12 +219,15 @@ func (b *ethELBackend) initAPIs() error {
 			switch svc := a.Service.(type) {
 			case *api.EngineAPIV1:
 				svc.SetStateAdapter(b.stateAdpt)
+				svc.EnableEthELReorgDepth()
 				b.engineV1 = svc
 			case *api.EngineAPIBlob:
 				svc.SetStateAdapter(b.stateAdpt)
+				svc.EnableEthELReorgDepth()
 				b.engineBlob = svc
 			case *api.EngineAPIv4:
 				svc.SetStateAdapter(b.stateAdpt)
+				svc.EnableEthELReorgDepth()
 				b.engineV4 = svc
 			}
 		}

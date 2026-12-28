@@ -180,6 +180,12 @@ func (e *EngineAPIBlob) SetStateAdapter(adapter *EngineStateAdapter) {
 	}
 }
 
+func (e *EngineAPIBlob) EnableEthELReorgDepth() {
+	if v1 := e.v1(); v1 != nil {
+		v1.EnableEthELReorgDepth()
+	}
+}
+
 func (e *EngineAPIBlob) SetMissingAncestorObserver(observer func(types.Hash)) {
 	if v1 := e.v1(); v1 != nil {
 		v1.SetMissingAncestorObserver(observer)

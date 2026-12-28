@@ -2364,10 +2364,13 @@ func (n *Node) Start() error {
 				switch svc := engineAPIs[i].Service.(type) {
 				case *api.EngineAPIV1:
 					svc.SetStateAdapter(adapter)
+					svc.EnableEthELReorgDepth()
 				case *api.EngineAPIBlob:
 					svc.SetStateAdapter(adapter)
+					svc.EnableEthELReorgDepth()
 				case *api.EngineAPIv4:
 					svc.SetStateAdapter(adapter)
+					svc.EnableEthELReorgDepth()
 				}
 			}
 		}

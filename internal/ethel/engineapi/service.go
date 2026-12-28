@@ -125,12 +125,15 @@ func (s *Service) Start(_ context.Context) error {
 		case *api.EngineAPIV1:
 			s.v1 = svc
 			svc.SetStateAdapter(s.adapter)
+			svc.EnableEthELReorgDepth()
 			svc.SetMissingAncestorObserver(s.missingAncestorObserver)
 		case *api.EngineAPIBlob:
 			svc.SetStateAdapter(s.adapter)
+			svc.EnableEthELReorgDepth()
 			svc.SetMissingAncestorObserver(s.missingAncestorObserver)
 		case *api.EngineAPIv4:
 			svc.SetStateAdapter(s.adapter)
+			svc.EnableEthELReorgDepth()
 			svc.SetMissingAncestorObserver(s.missingAncestorObserver)
 		}
 	}

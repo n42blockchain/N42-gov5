@@ -1300,37 +1300,45 @@ func (a *EngineStateAdapter) canonicalBlockNumber(engineHash types.Hash) (uint64
 }
 
 // canonicalAncestor reports whether engineHash is a canonical block below the
-// current head, how many blocks below it is, and whether it is at or below
-// the forkchoice finalized block.
-func (a *EngineStateAdapter) canonicalAncestor(engineHash types.Hash) (depth uint64, finalized, ok bool, err error) {
+// current head, how many blocks below it is, whether it is at or below the
+// forkchoice finalized block, and whether it is below the state-prune horizon
+// (its unwind changesets are gone).
+func (a *EngineStateAdapter) canonicalAncestor(engineHash types.Hash) (depth uint64, finalized, prunedBelow, ok bool, err error) {
 	tx, err := a.db.BeginRo(context.Background())
 	if err != nil {
-		return 0, false, false, err
+		return 0, false, false, false, err
 	}
 	defer tx.Rollback()
 
 	storedHash, err := a.resolveCanonicalStoredHash(tx, engineHash)
 	if err != nil || storedHash == (types.Hash{}) {
-		return 0, false, false, err
+		return 0, false, false, false, err
 	}
 	number := rawdb.ReadHeaderNumber(tx, storedHash)
 	if number == nil {
-		return 0, false, false, nil
+		return 0, false, false, false, nil
 	}
 	canonicalHash, err := rawdb.ReadCanonicalHash(tx, *number)
 	if err != nil || canonicalHash != storedHash {
-		return 0, false, false, err
+		return 0, false, false, false, err
 	}
 	headNumber := rawdb.ReadHeaderNumber(tx, rawdb.ReadHeadBlockHash(tx))
 	if headNumber == nil || *number >= *headNumber {
-		return 0, false, false, nil
+		return 0, false, false, false, nil
 	}
 	if finalizedHash := rawdb.ReadForkchoiceFinalizedHash(tx); finalizedHash != (types.Hash{}) {
 		if fin := rawdb.ReadHeaderNumber(tx, finalizedHash); fin != nil && *number <= *fin {
 			finalized = true
 		}
 	}
-	return *headNumber - *number, finalized, true, nil
+	// A rewind to a target below the state-prune horizon cannot be served:
+	// the changesets to unwind there are gone (see pruner.RaiseStatePrunedBelow).
+	if horizon, hok, herr := rawdb.ReadStatePrunedBelow(tx); herr != nil {
+		return 0, false, false, false, herr
+	} else if hok && *number < horizon {
+		prunedBelow = true
+	}
+	return *headNumber - *number, finalized, prunedBelow, true, nil
 }
 
 // reorgCanonicalTo unwinds the persisted world state and canonical index to a
@@ -1360,6 +1368,17 @@ func (a *EngineStateAdapter) reorgCanonicalTo(engineHash types.Hash) error {
 	}
 	if canonicalHash != storedHash {
 		return fmt.Errorf("reorg target is not canonical: %s", engineHash.Hex())
+	}
+
+	// Refuse a rewind below the state-prune horizon before any write: the
+	// changesets needed to unwind there have been pruned, and readBlockChangeset
+	// would silently return empty rows (a wrong state) rather than fail. The
+	// surrounding single tx rolls back on this error, so the head and state are
+	// left unchanged. The forkchoice caller rejects this earlier with -38006.
+	if horizon, ok, err := rawdb.ReadStatePrunedBelow(tx); err != nil {
+		return err
+	} else if ok && *targetNum < horizon {
+		return fmt.Errorf("reorg target block %d is below the state-prune horizon %d", *targetNum, horizon)
 	}
 
 	currentHash := rawdb.ReadHeadBlockHash(tx)

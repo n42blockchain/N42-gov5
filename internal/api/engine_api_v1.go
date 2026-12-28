@@ -85,6 +85,11 @@ type EngineAPIV1 struct {
 	api                     *BlockChainAPI
 	stateAdapter            *EngineStateAdapter // optional: when set, NewPayload persists state (ETH EL mode)
 	missingAncestorObserver func(types.Hash)
+	// maxReorgDepth caps how far a forkchoice update may rewind the head to a
+	// canonical ancestor. Defaults to maxForkchoiceReorgDepth (N42 chains);
+	// SetStateAdapter raises it for ETH EL mode, where the retained history is
+	// the real limit (see canonicalAncestor / reorgCanonicalTo).
+	maxReorgDepth uint64
 }
 
 type canonicalTransactionRemover interface {
@@ -93,7 +98,7 @@ type canonicalTransactionRemover interface {
 
 // NewEngineAPIV1 creates a new Engine API v1/v2 handler.
 func NewEngineAPIV1(api *BlockChainAPI) *EngineAPIV1 {
-	return &EngineAPIV1{api: api}
+	return &EngineAPIV1{api: api, maxReorgDepth: maxForkchoiceReorgDepth}
 }
 
 // SetStateAdapter enables persistent state execution for ETH EL mode.
@@ -102,6 +107,17 @@ func (e *EngineAPIV1) SetStateAdapter(adapter *EngineStateAdapter) {
 	if adapter != nil {
 		adapter.stagedHeader = e.stagedHeader
 	}
+}
+
+// EnableEthELReorgDepth removes the fixed forkchoice reorg-depth cap. ETH EL
+// replays canonical blocks from history, so a forkchoice update may rewind as
+// far as the retained history allows (the Hive engine tests reset a reused
+// client to genesis between tests). With the cap off the retained history is
+// the limit: a rewind below the state-prune horizon is still refused with
+// -38006 before any write (see resolveForkchoiceState / reorgCanonicalTo).
+// Call it only when wiring the ETH EL engine; N42 chains keep the default.
+func (e *EngineAPIV1) EnableEthELReorgDepth() {
+	e.maxReorgDepth = maxReorgDepthUnlimited
 }
 
 // stagedHeader returns the header of a payload in the overlay, nil if it is not
@@ -259,8 +275,14 @@ func supportedEngineForks() []string {
 const engineRejectedAncestorReason = "links to previously rejected block"
 
 // maxForkchoiceReorgDepth is how many blocks a forkchoice update may move the
-// head back to a canonical ancestor, as geth's maxReorgDepth.
+// head back to a canonical ancestor, as geth's maxReorgDepth. It is the default
+// for N42 chains; ETH EL raises the per-handler limit to maxReorgDepthUnlimited.
 const maxForkchoiceReorgDepth = 32
+
+// maxReorgDepthUnlimited disables the fixed depth cap. ETH EL uses it so the
+// retained history is the only limit; a rewind below the state-prune horizon is
+// still refused with -38006 before any write.
+const maxReorgDepthUnlimited = ^uint64(0)
 
 // NewPayloadV1 processes a Paris execution payload.
 func (e *EngineAPIV1) NewPayloadV1(ctx context.Context, payload *ExecutionPayloadV1) (*PayloadStatusV1, error) {
@@ -743,15 +765,20 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 		// back, unless that is maxForkchoiceReorgDepth blocks or more.
 		rewind := false
 		if e.stateAdapter != nil {
-			depth, finalized, ok, err := e.stateAdapter.canonicalAncestor(state.HeadBlockHash)
+			depth, finalized, prunedBelow, ok, err := e.stateAdapter.canonicalAncestor(state.HeadBlockHash)
 			if err != nil {
 				return nil, types.Hash{}, nil, err
 			}
 			switch {
 			case ok && finalized:
 				return nil, types.Hash{}, validForkchoiceResponse(state.HeadBlockHash, nil), nil
-			case ok && depth >= maxForkchoiceReorgDepth:
-				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d exceeds limit %d", depth, maxForkchoiceReorgDepth)}
+			case ok && prunedBelow:
+				// The changesets needed to unwind to this ancestor have been
+				// pruned; refuse before any write rather than reconstruct a
+				// wrong state from the half-pruned history.
+				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d below the state-prune horizon", depth)}
+			case ok && depth >= e.maxReorgDepth:
+				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d exceeds limit %d", depth, e.maxReorgDepth)}
 			}
 			rewind = ok
 		}

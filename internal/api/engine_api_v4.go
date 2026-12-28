@@ -158,6 +158,18 @@ func (e *EngineAPIv4) SetStateAdapter(adapter *EngineStateAdapter) {
 	}
 }
 
+func (e *EngineAPIv4) EnableEthELReorgDepth() {
+	if e == nil {
+		return
+	}
+	if e.blob != nil {
+		e.blob.EnableEthELReorgDepth()
+	}
+	if e.v1 != nil {
+		e.v1.EnableEthELReorgDepth()
+	}
+}
+
 func (e *EngineAPIv4) SetMissingAncestorObserver(observer func(types.Hash)) {
 	if e == nil {
 		return
