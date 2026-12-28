@@ -86,9 +86,10 @@ type EngineAPIV1 struct {
 	stateAdapter            *EngineStateAdapter // optional: when set, NewPayload persists state (ETH EL mode)
 	missingAncestorObserver func(types.Hash)
 	// maxReorgDepth caps how far a forkchoice update may rewind the head to a
-	// canonical ancestor. Defaults to maxForkchoiceReorgDepth (N42 chains);
-	// SetStateAdapter raises it for ETH EL mode, where the retained history is
-	// the real limit (see canonicalAncestor / reorgCanonicalTo).
+	// canonical ancestor. Zero means unset and is read as maxForkchoiceReorgDepth
+	// (N42 chains, and the blob/v4 inner v1 built by struct literal);
+	// EnableEthELReorgDepth raises it for ETH EL mode, where the retained history
+	// is the real limit (see canonicalAncestor / reorgCanonicalTo).
 	maxReorgDepth uint64
 }
 
@@ -769,6 +770,14 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 			if err != nil {
 				return nil, types.Hash{}, nil, err
 			}
+			// A zero field means "unset": fall back to the default cap so that
+			// the blob/v4 handlers, whose inner v1 is built by struct literal
+			// (NewEngineAPIBlob / NewEngineAPIv4), keep N42's 32 rather than
+			// refusing every reorg. EnableEthELReorgDepth sets a non-zero cap.
+			limit := e.maxReorgDepth
+			if limit == 0 {
+				limit = maxForkchoiceReorgDepth
+			}
 			switch {
 			case ok && finalized:
 				return nil, types.Hash{}, validForkchoiceResponse(state.HeadBlockHash, nil), nil
@@ -777,8 +786,8 @@ func (e *EngineAPIV1) resolveForkchoiceState(state *ForkchoiceStateV1) (block.IB
 				// pruned; refuse before any write rather than reconstruct a
 				// wrong state from the half-pruned history.
 				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d below the state-prune horizon", depth)}
-			case ok && depth >= e.maxReorgDepth:
-				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d exceeds limit %d", depth, e.maxReorgDepth)}
+			case ok && depth >= limit:
+				return nil, types.Hash{}, nil, &engineTooDeepReorgError{msg: fmt.Sprintf("reorg depth %d exceeds limit %d", depth, limit)}
 			}
 			rewind = ok
 		}
