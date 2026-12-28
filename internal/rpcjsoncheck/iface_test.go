@@ -40,6 +40,7 @@ func init() {
 		"api.DebugAPI.GetBadBlocks[][].Block{}",
 		"api.OtterscanAPI.GetBlockDetails[].Block{}", "api.OtterscanAPI.GetBlockTransactions[].FullBlock{}",
 		"api.OtterscanAPI.SearchTransactionsAfter[].Txs[]{}", "api.OtterscanAPI.SearchTransactionsBefore[].Txs[]{}")
+	allowedInterfaceResults["api.PQAPI.GetPQCapabilities{}"] = "strings, one int and one bool"
 	group("eth_syncing: false or a map of uint64/hexutil quantities",
 		"api.BlockChainAPI.Syncing", "engineapi.EthAPIMinimal.Syncing")
 	group("tracer results: json.RawMessage from the tracer, or ExecutionResult with hex-encoded StructLog",
@@ -94,7 +95,7 @@ func checkInterfaceResults(t *testing.T, found []string) {
 // fails TestRPCRegistrationSitesArePinned until the service type is added to
 // rpcServices and the count updated here.
 var registrationSites = map[string]int{
-	"internal/api/api.go":                    9,
+	"internal/api/api.go":                    10,
 	"internal/api/bridge_api.go":             1,
 	"internal/api/engine_api_v1.go":          3,
 	"internal/api/otterscan_api.go":          1,

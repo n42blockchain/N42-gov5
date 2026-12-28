@@ -48,7 +48,7 @@ var (
 var rpcServices = []any{
 	(*api.BlockChainAPI)(nil), api.NewN42API(nil), (*api.TransactionAPI)(nil),
 	(*api.Web3API)(nil), (*api.NetAPI)(nil), (*api.DebugAPI)(nil), (*api.TxsPoolAPI)(nil),
-	(*api.ConsensusAPI)(nil), (*api.AdminAPI)(nil), (*api.PersonalAPI)(nil),
+	(*api.ConsensusAPI)(nil), (*api.PQAPI)(nil), (*api.AdminAPI)(nil), (*api.PersonalAPI)(nil),
 	(*api.MinerAPI)(nil), (*api.RPCAPI)(nil), (*api.BundlerAPI)(nil), (*api.MevAPI)(nil),
 	(*api.SnapshotAPI)(nil), (*api.WitnessAPI)(nil), (*api.HotStuffReconfigAPI)(nil),
 	(*api.EngineAPIV1)(nil), (*api.EngineAPIBlob)(nil), (*api.EngineAPIv4)(nil),
