@@ -157,6 +157,17 @@ type RPCTransaction struct {
 	AuthorizationList []RPCAuthorization `json:"authorizationList,omitempty"`
 	// YParity for EIP-2718+ typed transactions
 	YParity *hexutil.Uint64 `json:"yParity,omitempty"`
+	// Falcon-512 transaction (type 0x05); nil for every other type
+	*rpcFalconFields
+}
+
+// rpcFalconFields are the fields only a type 0x05 transaction has. Its
+// signature is not V, R, S, which stay null.
+type rpcFalconFields struct {
+	AlgType    hexutil.Uint64 `json:"algType"`
+	PubkeyMode hexutil.Uint64 `json:"pubkeyMode"`
+	Pubkey     hexutil.Bytes  `json:"pubkey"`
+	Signature  hexutil.Bytes  `json:"signature"`
 }
 
 // from retrieves the transaction sender address.
@@ -480,6 +491,9 @@ func rpcTransactionFrom(tx *transaction.Transaction) avmcommon.Address {
 		return *avmtypes.FromastAddress(from)
 	}
 	signer := transaction.LatestSignerForChainID(uint256ToBigOrZero(tx.ChainId()))
+	if tx.Type() == transaction.PostQuantumTxType {
+		signer = transaction.NewFalconTransactionSigner(uint256ToBigOrZero(tx.ChainId()))
+	}
 	from, err := transaction.Sender(signer, tx)
 	if err != nil {
 		return zero
@@ -575,6 +589,10 @@ func newRPCTransaction(tx *transaction.Transaction, blockHash types.Hash, blockN
 
 	case transaction.PostQuantumTxType:
 		setDynamicFeeFields(result, tx, v, baseFee, blockHash)
+		if pq := tx.GetPostQuantumTx(); pq != nil {
+			result.rpcFalconFields = &rpcFalconFields{AlgType: hexutil.Uint64(pq.SigAlgo), PubkeyMode: hexutil.Uint64(pq.PubKeyMode),
+				Pubkey: pq.PubKeyData, Signature: pq.PQSignature}
+		}
 	}
 	return result
 }

@@ -58,6 +58,16 @@ func (s *TransactionAPI) GetTransactionCount(ctx context.Context, address avmcom
 
 }
 
+// admissionSigner is the signer of the head's fork rules; type 0x05 is
+// admitted as soon as the next block may carry it.
+func admissionSigner(config *params.ChainConfig, head *uint256.Int, time uint64) transaction.Signer {
+	number := uint256ToBigOrZero(head)
+	if config.IsPQTx(number.Uint64() + 1) {
+		return transaction.NewFalconTransactionSigner(config.ChainID)
+	}
+	return transaction.MakeSignerWithTimestamp(config, number, time)
+}
+
 func (s *TransactionAPI) SendRawTransaction(ctx context.Context, input hexutil.Bytes) (avmcommon.Hash, error) {
 	if len(input) == 0 {
 		return avmcommon.Hash{}, errors.New("empty transaction data")
@@ -83,7 +93,7 @@ func (s *TransactionAPI) SendRawTransaction(ctx context.Context, input hexutil.B
 	if err := validatePooledBlobTransaction(tx, rules); err != nil {
 		return avmcommon.Hash{}, err
 	}
-	signer := transaction.MakeSignerWithTimestamp(s.api.GetChainConfig(), uint256ToBigOrZero(header.Number64()), currentBlock.Time())
+	signer := admissionSigner(s.api.GetChainConfig(), header.Number64(), currentBlock.Time())
 	// S59 (docs/QS_BLOCK_TIME_BUDGET.md 6fa): N42_HINT_RECOVERY_POOL routes
 	// this single-tx recovery to the same bounded, dedicated pool the hint
 	// feed uses (unset = today, inline on this connection's own goroutine);
@@ -150,7 +160,7 @@ func (s *TransactionAPI) BatchRawTransaction(ctx context.Context, inputs []hexut
 	// single endpoint. A batch also engages the pool's parallel sender
 	// pre-warm, which a size-1 add cannot.
 	poolSigner := transaction.LatestSignerForChainID(s.api.GetChainConfig().ChainID)
-	signer := transaction.MakeSignerWithTimestamp(s.api.GetChainConfig(), uint256ToBigOrZero(header.Number64()), currentBlock.Time())
+	signer := admissionSigner(s.api.GetChainConfig(), header.Number64(), currentBlock.Time())
 	// S53 (docs/QS_BLOCK_TIME_BUDGET.md 6f6): decode + sender recovery (the
 	// ~50us/tx ECDSA cost) spread over N42_INGEST_WORKERS instead of one
 	// goroutine doing all 200 entries serially -- off (0/1) reproduces
