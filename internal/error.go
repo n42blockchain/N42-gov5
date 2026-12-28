@@ -113,8 +113,8 @@ var (
 	ErrMaxInitCodeSizeExceeded = errors.New("max initcode size exceeded")
 
 	// ErrTxTypeNotInProfile1 is returned for a transaction whose type is not
-	// valid on an N42 Standard Profile 1 chain: only types 0, 1, 2 and 4 are
-	// (transaction.Profile1TxTypeAllowed).
+	// valid on an N42 Standard Profile 1 chain: types 0, 1, 2 and 4 are, and
+	// 0x05 from pqTxBlock on (CheckProfile1TxType).
 	ErrTxTypeNotInProfile1 = errors.New("transaction type is not valid on an N42 Profile-1 chain")
 
 	// ErrBlobTxOnNativeChain is returned for a blob (type-3) transaction on

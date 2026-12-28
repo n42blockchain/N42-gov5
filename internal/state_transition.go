@@ -549,7 +549,7 @@ func (st *StateTransition) preCheck(gasBailout bool) error {
 		}
 	}
 	if cfg := st.evm.ChainConfig(); cfg.IsProfile1() {
-		// Standard Profile 1 admits types 0, 1, 2 and 4 only (C1-C4).
+		// Standard Profile 1 admits types 0, 1, 2 and 4, and 0x05 from pqTxBlock on.
 		typ := uint8(transaction.LegacyTxType)
 		if m, ok := st.msg.(txTypeMessage); ok {
 			typ = m.TxType()

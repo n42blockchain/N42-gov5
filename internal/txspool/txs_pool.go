@@ -676,7 +676,7 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if err := internal.CheckProfile1FeeWidth(pool.chainconfig, tx); err != nil {
 		return err
 	}
-	// Standard Profile 1 admits types 0, 1, 2 and 4 only; block validity
+	// Standard Profile 1 admits types 0, 1, 2 and 4, and 0x05 from pqTxBlock on; block validity
 	// refuses the rest, so the pool (and the ingest, which feeds it) does too.
 	next, _ := pool.nextBlockNumber()
 	if err := internal.CheckProfile1TxType(pool.chainconfig, next, tx.Type()); err != nil {

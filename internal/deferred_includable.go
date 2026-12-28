@@ -200,7 +200,7 @@ func deferredTxPlan(config *params.ChainConfig, hdr *block.Header, txs []*transa
 	}
 	number := hdr.Number.Uint64()
 	if config.IsProfile1() {
-		// Standard Profile 1 admits types 0, 1, 2 and 4 only (C1-C4), and
+		// Standard Profile 1 admits types 0, 1, 2 and 4, and 0x05 from pqTxBlock on, and
 		// a legacy transaction only with a chain id; a refused one is not
 		// includable, checked before any sender is recovered.
 		for i, t := range txs {
