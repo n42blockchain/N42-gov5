@@ -59,6 +59,8 @@ type frameRun struct {
 	// corpusNoCache (-corpus-nocache): writeCorpus syncs the file and drops it
 	// from the page cache, and the corpus reader drops what it has streamed.
 	corpusNoCache bool
+	// pace, when set, keeps this generator within a window of the others.
+	pace *framePace
 
 	presigned, streamed                                  atomic.Int64
 	frames, txs, busy, failed, conns, rejected, timeouts atomic.Int64
@@ -207,6 +209,9 @@ func (fr *frameRun) run(progress bool) frameResult {
 			}()
 			var buf []byte
 			for j := range chans[p] {
+				if fr.pace != nil {
+					fr.pace.wait(j.k)
+				}
 				sem <- struct{}{}
 				var ok bool
 				ok, buf = fr.sendTo(&conn, p, j.k, j.raw, j.ntx, buf)
@@ -215,6 +220,9 @@ func (fr *frameRun) run(progress bool) frameResult {
 					j.failed.Store(true)
 				}
 				if j.pending.Add(-1) == 0 {
+					if fr.pace != nil {
+						fr.pace.accepted(j.k)
+					}
 					if j.failed.Load() {
 						fr.failed.Add(int64(j.ntx))
 					} else {

@@ -756,6 +756,10 @@ func main() {
 	checkCorpusFile := flag.String("check-corpus", "", "read a corpus made with -presign-only and the same flags, recover every sender and compare every transaction with its place, print the counts and exit")
 	presignReuse := flag.Bool("presign-reuse", false, "with -presign: if the file already holds a complete corpus for this exact run (same frame shape, gateway, start nonces and sampled signed transactions: see corpusFingerprint), stream it instead of signing again. Legs that reseed the same chain state and flood the same senders produce byte-identical corpora, so a harness that keeps the file across legs signs once per round")
 	corpusNoCache := flag.Bool("corpus-nocache", false, "with -presign/-replay: keep the corpus out of the page cache -- sync and drop it after -presign writes it, and drop what has been streamed every 64 MB (posix_fadvise DONTNEED). A corpus kept across legs (-presign-reuse) otherwise holds tens of GB of page cache through the measured windows")
+	paceFile := flag.String("pace-file", "", "with -frames and one frame peer: a file shared by -pace-of generators; none sends a frame more than -pace-window frames ahead of the slowest, so every block draws on all of them. It must be new for every run")
+	paceIndex := flag.Int("pace-index", 0, "with -pace-file: which of the generators this is")
+	paceOf := flag.Int("pace-of", 1, "with -pace-file: how many generators share it")
+	paceWindow := flag.Int64("pace-window", 13, "with -pace-file: how many frames a generator may be ahead of the slowest")
 	replayFile := flag.String("replay", "", "with -frames: stream a corpus written by -presign (same -senders/-pertx/-frame-peers/-frame-broadcast/-sender-offset, nonces unchanged) and sign nothing; combine with -skip-funding. Depth-by-nonce pacing needs the same process to have probed nonces, so prefer -presign for that")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the whole run to this file")
 	flag.Parse()
@@ -1420,6 +1424,18 @@ func main() {
 			workers:      *signWorkers,
 			frameSenders: *frameSenders,
 			senderAt:     senderAt,
+		}
+		if *paceFile != "" {
+			var err error
+			if len(fr.peers) != 1 {
+				err = fmt.Errorf("pace: needs one frame peer, have %d", len(fr.peers))
+			} else {
+				fr.pace, err = openPace(*paceFile, *paceIndex, *paceOf, *paceWindow)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
+				os.Exit(1)
+			}
 		}
 		if *replayFile != "" {
 			c, err := openCorpus(*replayFile)
