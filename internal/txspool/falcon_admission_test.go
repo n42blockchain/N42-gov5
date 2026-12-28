@@ -55,6 +55,13 @@ func TestFalconAdmissionRequiresActivationAndVerifiedSender(t *testing.T) {
 			if tc.want && tx.From() == nil {
 				t.Fatal("verified sender missing")
 			}
+			if tc.want {
+				auth, _ := newAuthTestPool()
+				auth.chainconfig = pool.chainconfig
+				if err := auth.validateAuth(tx); err != nil {
+					t.Fatalf("in-flight check of a verified transaction: %v", err)
+				}
+			}
 		})
 	}
 }

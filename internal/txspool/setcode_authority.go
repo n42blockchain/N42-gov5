@@ -130,7 +130,11 @@ func (pool *TxsPool) validateAuth(tx *transaction.Transaction) error {
 // most one in-flight executable transaction — no stacked or gapped nonces.
 // Mirrors go-ethereum legacypool.checkDelegationLimit. Caller holds pool.mu.
 func (pool *TxsPool) checkDelegationLimit(tx *transaction.Transaction) error {
-	from, err := transaction.Sender(transaction.LatestSignerForChainID(pool.chainconfig.ChainID), tx)
+	signer := transaction.LatestSignerForChainID(pool.chainconfig.ChainID)
+	if tx.Type() == transaction.PostQuantumTxType {
+		signer = transaction.NewFalconTransactionSigner(pool.chainconfig.ChainID)
+	}
+	from, err := transaction.Sender(signer, tx)
 	if err != nil {
 		return ErrInvalidSender
 	}
