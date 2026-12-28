@@ -244,6 +244,29 @@ func TestAmsterdamForkchoiceUpdatedV4GetPayloadV6RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, PayloadStatusValid, status.Status, statusString(status))
 
+	// An access list that is not valid RLP, in a payload whose block hash
+	// commits to it: INVALID with a null latestValidHash, though the parent is
+	// known. A child of that payload names the last valid ancestor.
+	malformed := *payload
+	malformed.BlockAccessList = hexutil.Bytes{0xc1}
+	blk, err := executionPayloadV4ToBlock(&malformed.ExecutionPayloadV4)
+	require.NoError(t, err)
+	blk = applyExecutionPayloadForkFields(blk, nil, nil, nil, &beaconRoot, got.ExecutionRequests)
+	blk = (&amsterdamPayloadFields{blockAccessList: malformed.BlockAccessList, slotNumber: uint64(slot)}).apply(blk)
+	requestsHash := executionRequestsHash(got.ExecutionRequests)
+	malformed.BlockHash = ethCompatibleEngineBlockHash(blk, bt.api.chainConfig, enginePayloadHashOptions{
+		includeWithdrawals: true, withdrawals: malformed.Withdrawals, includeBlobFields: true,
+		parentBeaconRoot: &beaconRoot, requestsHash: &requestsHash,
+	})
+	status, err = v4.NewPayloadV5(ctx, &malformed, []types.Hash{}, &beaconRoot, got.ExecutionRequests)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusInvalid, status.Status)
+	require.Contains(t, statusString(status), "invalid block access list")
+	require.Nil(t, status.LatestValidHash)
+	latestValid, rejected := v4.v1.rejectedAncestorLatestValidHash(malformed.BlockHash)
+	require.True(t, rejected)
+	require.Equal(t, bt.headHash, *latestValid)
+
 	// A different access list breaks the block hash.
 	tampered := *payload
 	tampered.BlockAccessList = append(hexutil.Bytes(nil), payload.BlockAccessList...)

@@ -343,7 +343,11 @@ func (e *EngineAPIv4) newPayloadV4(
 	}
 	if amsterdam != nil && amsterdam.blockAccessListHash == nil {
 		if _, err := bal.Decode(amsterdam.blockAccessList); err != nil {
-			return e.v1.invalidPayloadStatus("invalid block access list: "+err.Error(), blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body), nil
+			// engine_newPayloadV5 rule 3: null for this payload, while a
+			// descendant is still answered with the last valid ancestor.
+			status := e.v1.invalidPayloadStatus("invalid block access list: "+err.Error(), blk, blockHash, latestValidHashForParent(payload.ParentHash, parent), body)
+			status.LatestValidHash = nil
+			return status, nil
 		}
 	}
 	if err := validateExecutionPayloadBlobHeader(blockHeader(blk), parent, e.v1.chainConfig()); err != nil {
