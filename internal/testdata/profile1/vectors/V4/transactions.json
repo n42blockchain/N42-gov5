@@ -162,7 +162,7 @@
       "refusedAt": "decode",
       "decode": {
         "ok": false,
-        "error": "unsupported ethereum tx type: 0x05"
+        "error": "rlp: input string too long for uint8, decoding into (transaction.pqTxRLP).PubKeyMode"
       }
     },
     {

@@ -26,7 +26,8 @@
       "terminalTotalDifficultyPassed"
     ],
     "optional": [
-      "blobSchedule"
+      "blobSchedule",
+      "pqTxBlock"
     ]
   },
   "config.hotstuff": {
