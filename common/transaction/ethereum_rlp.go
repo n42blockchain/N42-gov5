@@ -317,9 +317,24 @@ func decodeEthereumTransaction(data []byte) (*Transaction, error) {
 			S:          dec.S,
 		}), nil
 	default:
-		return nil, fmt.Errorf("unsupported ethereum tx type: 0x%02x", data[0])
+		if data[0] > 0x7f {
+			return nil, fmt.Errorf("not a transaction: first byte 0x%02x", data[0])
+		}
+		return nil, unknownTxTypeError(data[0])
 	}
 }
+
+// unknownTxTypeError reports an EIP-2718 type byte this build does not know. Its
+// message is the historical one that vector files pin, while errors.Is matches
+// ErrTxTypeNotSupported so the gossip validator ignores (rather than rejects) a
+// message whose only fault is a type the node does not implement.
+type unknownTxTypeError byte
+
+func (e unknownTxTypeError) Error() string {
+	return fmt.Sprintf("unsupported ethereum tx type: 0x%02x", byte(e))
+}
+
+func (unknownTxTypeError) Is(target error) bool { return target == ErrTxTypeNotSupported }
 
 // EncodeEthereumTransaction encodes a transaction into the standard Ethereum
 // raw transaction format used by Engine API payloads.

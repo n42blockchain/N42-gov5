@@ -76,7 +76,7 @@ func (s *Service) registerSubscribers(digest [4]byte) {
 		// filter) — the old unconditional log masked a dead tx pipeline.
 		if sub := s.subscribe(
 			p2p.TransactionTopicFormat,
-			s.noopValidator,
+			s.validateTransactions,
 			s.txSubscriber,
 			digest,
 		); sub != nil {

@@ -5,11 +5,15 @@ import (
 	"context"
 	"testing"
 
+	"github.com/golang/snappy"
 	"github.com/holiman/uint256"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
 	"github.com/n42blockchain/N42/common/transaction"
 	"github.com/n42blockchain/N42/common/types"
 	"github.com/n42blockchain/N42/crypto"
+	"github.com/n42blockchain/N42/internal/p2p"
 )
 
 type syncURecordingTxPool struct {
@@ -51,18 +55,14 @@ func newSignedTestTx(t *testing.T, nonce uint64) *transaction.Transaction {
 }
 
 // TestTxSubscriberAcceptsSingleTransaction covers txSubscriber's single
-// (non-batch) RLP decode path and the pool-accepted counting branch.
+// path and the pool-accepted counting branch.
 func TestTxSubscriberAcceptsSingleTransaction(t *testing.T) {
 	tx := newSignedTestTx(t, 1)
-	rlpBytes, err := transaction.EncodeEthereumTransaction(tx)
-	if err != nil {
-		t.Fatalf("EncodeEthereumTransaction: %v", err)
-	}
 
 	pool := &syncURecordingTxPool{}
 	svc := &Service{cfg: &config{txPool: pool}}
 
-	if err := svc.txSubscriber(context.Background(), &rawSSZBytes{data: rlpBytes}); err != nil {
+	if err := svc.txSubscriber(context.Background(), []*transaction.Transaction{tx}); err != nil {
 		t.Fatalf("txSubscriber: %v", err)
 	}
 	if len(pool.added) != 1 || pool.added[0].Hash() != tx.Hash() {
@@ -78,18 +78,52 @@ func TestTxSubscriberIgnoresWrongDataType(t *testing.T) {
 	}
 }
 
-// TestTxSubscriberSwallowsDecodeError covers the undecodable-payload branch:
-// neither a valid batch nor a valid single transaction, so the message is
-// dropped without penalizing the peer (nil error, no pool call).
-func TestTxSubscriberSwallowsDecodeError(t *testing.T) {
-	pool := &syncURecordingTxPool{}
-	svc := &Service{cfg: &config{txPool: pool}}
-	garbage := bytes.Repeat([]byte{0xff}, 16)
-	if err := svc.txSubscriber(context.Background(), &rawSSZBytes{data: garbage}); err != nil {
-		t.Fatalf("txSubscriber() on garbage payload = %v, want nil", err)
+// The topic check hands the decoded transactions on, rejects what does not
+// decode and ignores a transaction type this node does not know.
+func TestValidateTransactions(t *testing.T) {
+	svc := &Service{cfg: &config{p2p: newFakeP2P(t)}}
+	raw := func(nonce uint64) []byte {
+		b, err := transaction.EncodeEthereumTransaction(newSignedTestTx(t, nonce))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
-	if len(pool.added) != 0 {
-		t.Fatalf("expected no pool calls for an undecodable payload, got %v", pool.added)
+	batch := func(raws ...[]byte) []byte {
+		b, err := encodeTxBatch(raws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	good, unknown := batch(raw(1), raw(2)), []byte{0x44, 0xc0}
+	for _, c := range []struct {
+		name string
+		data []byte
+		want pubsub.ValidationResult
+		txs  int
+	}{
+		{"one transaction", raw(3), pubsub.ValidationAccept, 1},
+		{"batch", good, pubsub.ValidationAccept, 2},
+		{"truncated batch", good[:len(good)-1], pubsub.ValidationReject, 0},
+		{"garbage", bytes.Repeat([]byte{0xff}, 16), pubsub.ValidationReject, 0},
+		{"byte string", []byte{0x90}, pubsub.ValidationReject, 0},
+		{"garbage in a batch", batch(raw(4), []byte{0x02, 0x01}), pubsub.ValidationReject, 0},
+		{"single message over the cap", make([]byte, txBatchMaxBytes+1), pubsub.ValidationIgnore, 0},
+		{"unknown type", unknown, pubsub.ValidationIgnore, 0},
+		{"unknown type among good ones", batch(raw(5), unknown, raw(6)), pubsub.ValidationIgnore, 0},
+	} {
+		topic := svc.addDigestToTopic(p2p.TransactionTopicFormat, [4]byte{}) + svc.cfg.p2p.Encoding().ProtocolSuffix()
+		msg := &pubsub.Message{Message: &pubsubpb.Message{Topic: &topic, Data: snappy.Encode(nil, c.data)}}
+		got, err := svc.validateTransactions(context.Background(), "", msg)
+		txs, _ := msg.ValidatorData.([]*transaction.Transaction)
+		if err != nil || got != c.want || len(txs) != c.txs {
+			t.Errorf("%s: %v with %d transactions, err %v; want %v with %d", c.name, got, len(txs), err, c.want, c.txs)
+		}
+	}
+	topic := svc.addDigestToTopic(p2p.TransactionTopicFormat, [4]byte{}) + svc.cfg.p2p.Encoding().ProtocolSuffix()
+	if got, _ := svc.validateTransactions(context.Background(), "", &pubsub.Message{Message: &pubsubpb.Message{Topic: &topic, Data: good}}); got != pubsub.ValidationReject {
+		t.Errorf("not Snappy: %v", got)
 	}
 }
 
@@ -97,14 +131,10 @@ func TestTxSubscriberSwallowsDecodeError(t *testing.T) {
 // branch when the pool returns an error for an accepted-into-pool call.
 func TestTxSubscriberLogsRejectedTransactions(t *testing.T) {
 	tx := newSignedTestTx(t, 2)
-	rlpBytes, err := transaction.EncodeEthereumTransaction(tx)
-	if err != nil {
-		t.Fatalf("EncodeEthereumTransaction: %v", err)
-	}
 	pool := &syncURecordingTxPool{errs: []error{context.DeadlineExceeded}}
 	svc := &Service{cfg: &config{txPool: pool}}
 
-	if err := svc.txSubscriber(context.Background(), &rawSSZBytes{data: rlpBytes}); err != nil {
+	if err := svc.txSubscriber(context.Background(), []*transaction.Transaction{tx}); err != nil {
 		t.Fatalf("txSubscriber: %v", err)
 	}
 	if len(pool.added) != 1 {
