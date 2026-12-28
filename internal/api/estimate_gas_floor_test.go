@@ -40,9 +40,9 @@ func TestDoEstimateGasCoversGlamsterdamCalldataFloor(t *testing.T) {
 	}
 	gas, err := DoEstimateGas(context.Background(), api, args, apiXLatest(), rpcGasCap)
 	require.NoError(t, err)
-	require.NoError(t, internal.CheckGlamsterdamFloorAndCap(from, &to, nil, data, nil, uint64(gas), 0),
+	require.NoError(t, internal.CheckGlamsterdamFloorAndCap(from, &to, nil, data, nil, uint64(gas), 0, 0),
 		"estimate %d must meet the includability floor", gas)
-	require.Error(t, internal.CheckGlamsterdamFloorAndCap(from, &to, nil, data, nil, uint64(gas)-1, 0),
+	require.Error(t, internal.CheckGlamsterdamFloorAndCap(from, &to, nil, data, nil, uint64(gas)-1, 0, 0),
 		"estimate %d must be the floor itself: the call executes for less", gas)
 }
 
