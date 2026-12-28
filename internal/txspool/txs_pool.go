@@ -761,7 +761,6 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	if err != nil {
 		return err
 	}
-	intrGas += transaction.SignatureGas(tx.Type())
 	if tx.Gas() < intrGas {
 		return internal.ErrIntrinsicGas
 	}
@@ -769,7 +768,7 @@ func (pool *TxsPool) validateTx(tx *transaction.Transaction, local bool, account
 	// floor) are static includability rules; a transaction breaking them is
 	// never included, so refuse it here with the same computation.
 	if isGlamsterdam && pool.chainconfig.IsProfile1() {
-		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas, transaction.SignatureGas(tx.Type())); err != nil {
+		if err := internal.CheckGlamsterdamFloorAndCap(addr, tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.Gas(), intrGas); err != nil {
 			return err
 		}
 	}

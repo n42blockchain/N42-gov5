@@ -57,15 +57,13 @@ var (
 
 // CheckGlamsterdamFloorAndCap applies the static Glamsterdam calldata-floor
 // and execution-gas-cap rules of the includability check to a transaction
-// with limit gas, intrinsic cost ig (sigGas included) and
-// transaction.SignatureGas sigGas. The deferred vote check and the
+// with limit gas and intrinsic cost ig. The deferred vote check and the
 // transaction pool share it so the pool refuses what a block never includes.
-func CheckGlamsterdamFloorAndCap(from types.Address, to *types.Address, value *uint256.Int, data []byte, accessList transaction.AccessList, gas, ig, sigGas uint64) error {
+func CheckGlamsterdamFloorAndCap(from types.Address, to *types.Address, value *uint256.Int, data []byte, accessList transaction.AccessList, gas, ig uint64) error {
 	floor, err := floorDataGasAmsterdam(from, to, value, data, accessList)
 	if err != nil {
 		return fmt.Errorf("floor data gas: %w", err)
 	}
-	floor += sigGas
 	if gas < floor {
 		return fmt.Errorf("%w: %w: have %d, want %d", ErrProfile1FloorGas, ErrFloorDataGas, gas, floor)
 	}
@@ -421,7 +419,6 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 	if err != nil {
 		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 	}
-	ig += transaction.SignatureGas(t.Type())
 	if ig > t.Gas() {
 		return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: intrinsic gas %d exceeds gas limit %d", number, i, ig, t.Gas())
 	}
@@ -429,7 +426,7 @@ func (r *deferredTxRules) check(i int, t *transaction.Transaction, from types.Ad
 		// The EIP-7623/7976 calldata floor and the cap on the intrinsic
 		// cost and the floor, as execution applies them
 		// (transitionAmsterdam, same helper).
-		if err := CheckGlamsterdamFloorAndCap(from, t.To(), value, t.Data(), t.AccessList(), t.Gas(), ig, transaction.SignatureGas(t.Type())); err != nil {
+		if err := CheckGlamsterdamFloorAndCap(from, t.To(), value, t.Data(), t.AccessList(), t.Gas(), ig); err != nil {
 			return deferredTxKind{}, fmt.Errorf("deferred execution: block %d tx %d: %w", number, i, err)
 		}
 	}

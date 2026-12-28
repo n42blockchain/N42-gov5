@@ -33,7 +33,6 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/n42blockchain/N42/common/hash"
 	"github.com/n42blockchain/N42/common/types"
-	"github.com/n42blockchain/N42/params"
 )
 
 // PostQuantumTxType is the transaction type for post-quantum transactions
@@ -108,15 +107,6 @@ type PostQuantumTx struct {
 }
 
 func (tx *PostQuantumTx) txType() byte { return PostQuantumTxType }
-
-// SignatureGas is what a transaction of type typ owes for its key and
-// signature, on top of its intrinsic gas and of its calldata floor.
-func SignatureGas(typ uint8) uint64 {
-	if typ == PostQuantumTxType {
-		return params.TxPQSignatureGas
-	}
-	return 0
-}
 
 func (tx *PostQuantumTx) copy() TxData {
 	cpy := &PostQuantumTx{

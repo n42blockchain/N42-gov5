@@ -98,7 +98,6 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 	if err != nil {
 		return nil, err
 	}
-	intrinsic += st.signatureGas()
 	if st.gas < intrinsic {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gas, intrinsic)
 	}
@@ -106,7 +105,6 @@ func (st *StateTransition) transitionAmsterdam(refunds bool, gasBailout bool) (*
 	if err != nil {
 		return nil, err
 	}
-	floorDataGas += st.signatureGas()
 	if st.initialGas < floorDataGas {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrFloorDataGas, st.initialGas, floorDataGas)
 	}

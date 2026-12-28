@@ -169,13 +169,6 @@ type txTypeMessage interface {
 	TxType() uint8
 }
 
-func (st *StateTransition) signatureGas() uint64 {
-	if m, ok := st.msg.(txTypeMessage); ok {
-		return transaction.SignatureGas(m.TxType())
-	}
-	return 0
-}
-
 // setCodeTxMessage is implemented by *transaction.Message. It tells a set-code
 // transaction with an empty authorization list apart from other messages.
 type setCodeTxMessage interface {
@@ -659,7 +652,6 @@ func (st *StateTransition) TransitionDb(refunds bool, gasBailout bool) (*Executi
 	if err != nil {
 		return nil, err
 	}
-	gas += st.signatureGas()
 	if st.gas < gas {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gas, gas)
 	}
@@ -668,7 +660,7 @@ func (st *StateTransition) TransitionDb(refunds bool, gasBailout bool) (*Executi
 	// EIP-7623: Floor data gas for Prague/Pectra
 	var floorDataGas uint64
 	if rules.IsPrague {
-		floorDataGas = vm2.FloorDataGas(st.data, rules.IsGlamsterdam) + st.signatureGas()
+		floorDataGas = vm2.FloorDataGas(st.data, rules.IsGlamsterdam)
 		if st.initialGas < floorDataGas {
 			return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.initialGas, floorDataGas)
 		}
