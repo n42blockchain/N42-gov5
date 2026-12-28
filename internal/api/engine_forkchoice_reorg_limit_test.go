@@ -128,3 +128,50 @@ func TestEngineForkchoiceReorgBelowPrunedHorizonRefused(t *testing.T) {
 	require.Equal(t, PayloadStatusValid, resp.PayloadStatus.Status)
 	require.Equal(t, hashes[20], adapter.CurrentHeadHash())
 }
+
+// TestEngineForkchoiceDefaultCapV3V4 verifies that a node WITHOUT the ETH EL
+// setting, driven through the V3 (blob) and V4 handlers — whose inner v1 is
+// built by struct literal (NewEngineAPIBlob / NewEngineAPIv4), so its
+// maxReorgDepth field is zero — keeps N42's default 32-block cap rather than
+// refusing every reorg: a small rewind succeeds and a 32-deep rewind is refused
+// with -38006. A head-move forkchoice update (nil attrs) exercises the cap on a
+// pre-Cancun chain because both handlers run resolveForkchoiceState before the
+// fork gate.
+func TestEngineForkchoiceDefaultCapV3V4(t *testing.T) {
+	const n = 36
+	engine, adapter, _, hashes := buildReorgTestChain(t, n)
+	// No EnableEthELReorgDepth: a default (N42) node.
+	bcAPI := engine.api
+	blob := NewEngineAPIBlob(bcAPI)
+	blob.SetStateAdapter(adapter)
+	v4 := NewEngineAPIv4(bcAPI)
+	v4.SetStateAdapter(adapter)
+	ctx := context.Background()
+	finalized := hashes[2]
+
+	toTip := func() {
+		_, err := engine.ForkchoiceUpdatedV1(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n], FinalizedBlockHash: finalized}, nil)
+		require.NoError(t, err)
+		require.Equal(t, hashes[n], adapter.CurrentHeadHash())
+	}
+
+	// V3 (blob): a small rewind moves the head; 32 blocks back is refused.
+	resp3, err := blob.ForkchoiceUpdatedV3(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-3], FinalizedBlockHash: finalized}, nil)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, resp3.PayloadStatus.Status)
+	require.Equal(t, hashes[n-3], adapter.CurrentHeadHash())
+	toTip()
+	_, err = blob.ForkchoiceUpdatedV3(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-32], FinalizedBlockHash: finalized}, nil)
+	requireEngineErrorCode(t, err, -38006)
+	require.Equal(t, hashes[n], adapter.CurrentHeadHash())
+
+	// V4: same, through the v4 handler's own inner v1.
+	resp4, err := v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-4], FinalizedBlockHash: finalized}, nil)
+	require.NoError(t, err)
+	require.Equal(t, PayloadStatusValid, resp4.PayloadStatus.Status)
+	require.Equal(t, hashes[n-4], adapter.CurrentHeadHash())
+	toTip()
+	_, err = v4.ForkchoiceUpdatedV4(ctx, &ForkchoiceStateV1{HeadBlockHash: hashes[n-32], FinalizedBlockHash: finalized}, nil)
+	requireEngineErrorCode(t, err, -38006)
+	require.Equal(t, hashes[n], adapter.CurrentHeadHash())
+}
