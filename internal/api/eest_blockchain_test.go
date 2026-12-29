@@ -160,6 +160,8 @@ func runEESTBlockchainSuite(t *testing.T, suite, label string) {
 	var (
 		mu               sync.Mutex
 		pass, fail, skip int
+		skipped          = map[string]int{} // by network and reason
+		unselected       = map[string]int{} // by network
 		wg               sync.WaitGroup
 	)
 	jobs := make(chan job, 64)
@@ -176,6 +178,7 @@ func runEESTBlockchainSuite(t *testing.T, suite, label string) {
 				switch {
 				case errors.As(err, &skipErr):
 					skip++
+					skipped[j.fx.Network+": "+skipErr.reason]++
 					report.Record(label, j.fx.Network, j.rel, j.name, "skip", err.Error())
 				case err != nil:
 					fail++
@@ -206,12 +209,21 @@ func runEESTBlockchainSuite(t *testing.T, suite, label string) {
 		for name, fx := range fixtures {
 			if forks[fx.Network] {
 				jobs <- job{rel: rel, name: name, fx: fx}
+			} else {
+				unselected[fx.Network]++
 			}
 		}
 	}
 	close(jobs)
 	wg.Wait()
-	t.Logf("EEST %s: %d passed, %d failed, %d skipped", suite, pass, fail, skip)
+	t.Logf("EEST %s: %d passed, %d failed, %d skipped %v; networks not selected: %v", suite, pass, fail, skip, skipped, unselected)
+	want, err := eest.ExpectedSkips()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skip != want {
+		t.Errorf("EEST %s: %d cases skipped, %d expected: %v", suite, skip, want, skipped)
+	}
 }
 
 // eestNode is one eth-el Engine API stack over a fresh chaindata.

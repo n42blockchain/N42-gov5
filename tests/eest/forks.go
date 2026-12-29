@@ -43,6 +43,9 @@ const (
 	// EnvReport optionally names a TSV file that receives one line per
 	// executed case (suite, fork, file, test, status, error).
 	EnvReport = "N42_EEST_REPORT"
+	// EnvSkips is how many selected cases the harness is expected to skip.
+	// Default 0: a run that skips another number of cases fails.
+	EnvSkips = "N42_EEST_SKIPS"
 )
 
 // fork is one rung of the Ethereum fork ladder, in activation order.
@@ -414,6 +417,19 @@ func SelectedForks() map[string]bool {
 		}
 	}
 	return out
+}
+
+// ExpectedSkips returns the number of cases EnvSkips allows the harness to skip.
+func ExpectedSkips() (int, error) {
+	v := strings.TrimSpace(os.Getenv(EnvSkips))
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", EnvSkips, err)
+	}
+	return n, nil
 }
 
 // FixtureFiles lists the JSON files under dir/suite, sorted, after applying
