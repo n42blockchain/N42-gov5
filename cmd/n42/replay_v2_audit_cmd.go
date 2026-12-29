@@ -6,13 +6,19 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/holiman/uint256"
 	"github.com/urfave/cli/v2"
 
+	"github.com/n42blockchain/N42/common/account"
 	"github.com/n42blockchain/N42/common/block"
+	"github.com/n42blockchain/N42/common/math"
+	"github.com/n42blockchain/N42/common/types"
+	"github.com/n42blockchain/N42/conf"
 	"github.com/n42blockchain/N42/internal/replay"
 	"github.com/n42blockchain/N42/internal/snapshotjoin"
 	"github.com/n42blockchain/N42/lib/kv"
@@ -171,8 +177,62 @@ func runReplayV2Audit(cliCtx *cli.Context) error {
 		}
 		plainQMDB = fmt.Sprintf("plain/QMDB match (%d accounts, %d slots, %d live keys)", report.Accounts, report.Slots, report.Live)
 	}
+	var money []string
+	if err := db.View(context.Background(), func(tx kv.Tx) error {
+		var err error
+		money, err = p1AuditMoney(tx, g)
+		return err
+	}); err != nil {
+		return fmt.Errorf("FAIL balances outside the source: %w", err)
+	}
+	for _, l := range money {
+		fmt.Println(l)
+	}
 	pc := g.Config.HotStuff.CommitteePool
 	fmt.Printf("PASS: blocks %d-%d (%d txs) audited in %s with %d workers: codecs, profile-1 header rules, vote gate, CommitQC + seal, body commitments, committee evidence (pool %d, committee %d); %s; max slot gap %ds; genesis %s head time %d\n",
 		from, head, txs, time.Since(start).Round(time.Second), workers, pc.PoolSize, pc.CommitteeSize, plainQMDB, maxGap, genesis.Hash().Hex(), headTime)
 	return nil
+}
+
+// p1AuditMoney names the balances the source does not have, as they are in
+// the target's state: what is left on each account the genesis gave money to
+// (the funder is one) and the tips on the validators' addresses.
+func p1AuditMoney(tx kv.Getter, g *conf.Genesis) ([]string, error) {
+	balance := func(a types.Address) (*uint256.Int, error) {
+		enc, err := tx.GetOne(modules.Account, a[:])
+		if err != nil || len(enc) == 0 {
+			return new(uint256.Int), err
+		}
+		var acc account.StateAccount
+		if err := acc.DecodeForStorage(enc); err != nil {
+			return nil, fmt.Errorf("account %s: %w", a.Hex(), err)
+		}
+		return &acc.Balance, nil
+	}
+	var out []string
+	for a, ga := range g.Alloc {
+		had, ok := math.ParseBig256(ga.Balance)
+		if ga.Balance != "" && !ok {
+			return nil, fmt.Errorf("genesis balance %q of %s", ga.Balance, a.Hex())
+		}
+		if had == nil || had.Sign() == 0 {
+			continue
+		}
+		has, err := balance(a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("genesis account %s: %s wei at block 0, %s wei now", a.Hex(), had, has.Dec()))
+	}
+	slices.Sort(out)
+	sum := new(uint256.Int)
+	for _, v := range g.Config.HotStuff.Validators {
+		has, err := balance(types.HexToAddress(v.Address))
+		if err != nil {
+			return nil, err
+		}
+		sum.Add(sum, has)
+		out = append(out, fmt.Sprintf("validator %s: %s wei", v.Address, has.Dec()))
+	}
+	return append(out, fmt.Sprintf("validators together: %s wei", sum.Dec())), nil
 }
